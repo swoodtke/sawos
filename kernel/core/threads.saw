@@ -258,8 +258,13 @@ public(package) struct ThreadSlot {
     public(package) lock_at: UInt,
     /// The thread the lock's word named at the park (slot + 1; 0 =
     /// parked on no lock): the holder this thread raises for as long as it
-    /// is parked there.
+    /// is parked there. A hand-off moves the waiters that stay parked to the
+    /// thread it gives the lock to.
     public(package) lock_holder: Int,
+    /// When this thread parked on its lock, as `LOCK_PARKS` stood at the
+    /// park; it means nothing unless `lock_holder` is set. Of the waiters a
+    /// hand-off could choose at one level, the lowest has waited longest.
+    public(package) lock_seq: UInt64,
     /// The user address of the thread's wait word (spec §7), the doubleword
     /// `WAIT_WORD_OP` registered, or 0 when none is: a thread with none parks
     /// plain. The kernel reads the word once per op, at the op's first park.
@@ -341,7 +346,7 @@ unsafe static var THREADS: ThreadTable = ThreadTable(slab: Slab<ThreadSlot, MAX_
                         wait_buf: 0, call_pipe: 0, call_claim: 0,
                         call_word: 0, call_src: 0, call_len: 0, latency_irq: 0,
                         latency_from: 0,
-                        lock_at: 0, lock_holder: 0, wait_word: 0,
+                        lock_at: 0, lock_holder: 0, lock_seq: 0, wait_word: 0,
                         wait_clock: false, wake_latched: false,
                         park_wakeable: false, park_deadline: UInt64.max,
                         refs: 0, generation: 0); MAX_THREADS],
@@ -430,6 +435,11 @@ public(package) unsafe static var SLICE_ENDED: Bool = false
 /// lives in the slot. So the slot is freed there, after that save and the
 /// choice of the next thread, and not by the op.
 public(package) unsafe static var PENDING_FREE: ThreadIndex = NO_THREAD
+
+/// How many lock parks there have been: each `LOCK_WAIT_OP` park stamps the
+/// count into the waiter's `lock_seq` and moves it on. 64 bits, so it never
+/// wraps and an older park's stamp is always the lower.
+public(package) unsafe static var LOCK_PARKS: UInt64 = 0
 
 /// Ticks left in the running thread's slice.
 public(package) unsafe static var SLICE_LEFT: UInt = 0
@@ -803,6 +813,7 @@ public(package) func free_thread_slot(t: ThreadIndex) unsafe {
                             call_word: 0, call_src: 0, call_len: 0,
                             latency_irq: 0,
                             latency_from: 0, lock_at: 0, lock_holder: 0,
+                            lock_seq: 0,
                             wait_word: 0, wait_clock: false,
                             wake_latched: false, park_wakeable: false,
                             park_deadline: UInt64.max, refs: 0,

@@ -26,7 +26,7 @@ import sos.floor.{SYSTEM_HANDLE, checked, background_close, background_drive,
                   sos_handle_info,
                   sos_handle_release, sos_system_clock_get, sos_clock_now,
                   sos_wait_word, sos_thread_wake, sos_park, sos_thread_id,
-                  sos_lock_wait, sos_lock_wake}
+                  sos_lock_wait, sos_lock_hand_off}
 
 // The calling thread's own word: the thread register, read and written by the
 // user HAL (`hal/<arch>/user/syscall.c`). The kernel keeps it per thread and
@@ -708,29 +708,38 @@ public(package) static NOT_HELD: UInt = UInt.max
 
 /// Take the lock whose word is at `lock`: swap the word from 0 to the
 /// caller's ID, and while another thread holds it, wait in the kernel
-/// (`sos_lock_wait`), which sets the waiters bit and raises the holder, then
-/// swap again. Answers `SosStatus.Ok` once the caller holds it, and the
-/// kernel's refusal otherwise: `Revoked` for a holder that exited, and on a
-/// wakeable wait word `Woken` or `TimedOut`. A lock the caller holds ends the
-/// process. The wait word is left as the thread has it.
+/// (`sos_lock_wait`), which sets the waiters bit and raises the holder. A
+/// wait answered `Ok` with the caller's own ID in the word, the bit aside,
+/// was a hand-off, and the caller holds the lock; any other `Ok` answered
+/// without a park, and the caller swaps again. Answers `SosStatus.Ok` once
+/// the caller holds it, and the kernel's refusal otherwise: `Revoked` for a
+/// holder that exited, and on a wakeable wait word `Woken` or `TimedOut`. A
+/// lock the caller holds ends the process. The wait word is left as the
+/// thread has it.
 public(package) func lock_take(lock: UInt) unsafe -> UInt {
     let word = lock as UnsafePointer<Atomic<Int>>
-    let me = Int.from(truncating: own_thread_id())
-    while not word[0].compare_exchange(0, me) {
+    let me = own_thread_id()
+    while not word[0].compare_exchange(0, Int.from(truncating: me)) {
         let status = sos_lock_wait(lock)
         if status != (SosStatus.Ok as UInt) {
             return status
         }
+        if (UInt.from(truncating: word[0].load()) & ~LOCK_WAITERS_BIT) == me {
+            break
+        }
+        // The wait answered without parking: the lock was given back
+        // between this thread's swap and its trap, which takes this thread
+        // preempted there, by a tick or an interrupt, or a second core.
     }
     SosStatus.Ok as UInt
 }
 
 /// Give back the lock whose word is at `lock`: swap the word from the
 /// caller's ID to 0 with no trap, or, when the kernel has set the waiters
-/// bit, from the caller's ID with the bit to 0 and then trap once to answer
-/// the waiters (`sos_lock_wake`). Answers the wake's status, or `NOT_HELD`
-/// when the caller does not hold the lock, which the caller reports in its
-/// own words.
+/// bit, trap once with the word as it is (`sos_lock_hand_off`), and the
+/// kernel gives the lock to the highest thread waiting for it. Answers the
+/// hand-off's status, or `NOT_HELD` when the caller does not hold the lock,
+/// which the caller reports in its own words.
 ///
 /// Only the kernel sets the bit, and only in a word naming the holder, so a
 /// first swap that fails leaves the word either the caller's ID with the bit
@@ -741,11 +750,10 @@ public(package) func lock_give(lock: UInt) unsafe -> UInt {
     if word[0].compare_exchange(Int.from(truncating: me), 0) {
         return SosStatus.Ok as UInt
     }
-    let waited = Int.from(truncating: me | LOCK_WAITERS_BIT)
-    if not word[0].compare_exchange(waited, 0) {
+    if UInt.from(truncating: word[0].load()) != (me | LOCK_WAITERS_BIT) {
         return NOT_HELD
     }
-    sos_lock_wake(lock)
+    sos_lock_hand_off(lock)
 }
 
 /// std's lock seam: take the one-word lock at `state` (spec §7).
@@ -777,9 +785,9 @@ func rt_lock_acquire(state: UnsafePointer<Int>) unsafe {
     panic("sos: the lock at {}: the wait answered Ok", lock)
 }
 
-/// std's lock seam: give the one-word lock at `state` back, answering the
-/// threads waiting for it. A thread that does not hold it panics, naming the
-/// lock.
+/// std's lock seam: give the one-word lock at `state` back, handing it to
+/// the highest thread waiting for it. A thread that does not hold it panics,
+/// naming the lock.
 @export("__saw_rt_lock_release")
 func rt_lock_release(state: UnsafePointer<Int>) unsafe {
     let status = lock_give(state as UInt)
@@ -788,7 +796,7 @@ func rt_lock_release(state: UnsafePointer<Int>) unsafe {
               state as UInt)
     }
     try checked(status) catch {
-        panic("sos: the lock at {}: the wake answered {}", state as UInt,
+        panic("sos: the lock at {}: the hand-off answered {}", state as UInt,
               error)
     }
 }

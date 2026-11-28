@@ -2448,8 +2448,14 @@ def _console_line(n):
 # 126, 127 and 128 bytes (with its line break, a line of 127 bytes is past
 # `LINE_CHUNK`, one piece), and 200 bytes written with no line break, then
 # ended; a posted line and, after the flush, a line through the kernel's debug
-# print; the burst; the lines printed with the `Handle` row full; and each
-# thread's lines of two pieces, the first thread's first.
+# print; the burst; the lines printed with the `Handle` row full; and the
+# threads' lines of two pieces, each whole. The first thread parks in a call
+# at its ninth line, the first past the ring's `PIPE_INFLIGHT` pieces,
+# holding the output lock, and the second parks waiting for the lock. The
+# first's give after that line hands the lock to the second, whose give after
+# its first line hands it back, the first being parked waiting for it by
+# then: the first thread's nine lines, the second's first, the first's last,
+# then the rest of the second's.
 _CONSOLE_LINES = [
     "SOS consolelines: the set lists the console's record, taken",
     "SOS consolelines: lines of 0, 1, 126, 127 and 128 bytes",
@@ -2467,7 +2473,8 @@ _CONSOLE_LINES = [
     "SOS consolelines: a second line with the row full",
     "SOS consolelines: 6 siblings let go",
     *[f"SOS consolelines: thread {t} line {i}: " + "x" * 200
-      for t in (1, 2) for i in range(1, 11)],
+      for t, i in [(1, i) for i in range(1, 10)] + [(2, 1), (1, 10)]
+      + [(2, i) for i in range(2, 11)]],
     "SOS consolelines: joined threads 1 and 2",
     "SOS consolelines: done",
 ]
@@ -2517,7 +2524,8 @@ def _console_print_cases(files):
             # lines with the `Handle` row full each go as a call, which mints
             # no claim. The first thread fills the ring inside a line and
             # parks in a call holding the output lock, so the second waits
-            # for the lock, parked, and its lines come after.
+            # for the lock, parked, and each give the two make while the
+            # other waits hands the lock over (`_CONSOLE_LINES`).
             #
             # Root and the driver print through the kernel's debug print.
             # The driver counts the messages: the record's line, the
@@ -4662,7 +4670,14 @@ TEST_CASES = [
         # once; an acyclic lock order makes no fault; a holder with no block
         # is raised like any; a holder's exit answers its waiter `Revoked`;
         # the word is the holder's ID, with the waiters bit once a thread
-        # waits, and a give with the bit clear makes no trap.
+        # waits, and a give with the bit clear makes no trap. A give with the
+        # bit set hands the lock to one waiter, so a holder that gives and
+        # takes again cannot barge past it; the highest waiter is chosen and
+        # the others stay parked, each answered once; of equal waiters the
+        # first parked, whichever slot it is in; the bit stays while waiters
+        # remain; and a waiter whose park ended early, here by a wake, is
+        # passed by, as one ended by its deadline is, both through
+        # `end_park`.
         "name": "lock_word",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": LOCK_WORD_PKG,
@@ -4696,6 +4711,23 @@ TEST_CASES = [
             "SOS lockword: waiters bit: given back, the word is 0\n",
             "SOS lockword: waiters bit: 100 takes and gives made 0 "
             "syscalls\n",
+            "SOS lockword: no barging: W waits for the lock G holds\n",
+            "SOS lockword: no barging: W took the lock after G's give 1\n",
+            "SOS lockword: one wakes: W3 took the lock, waits answered: 1\n",
+            "SOS lockword: one wakes: W3 holds the word with the bit: true\n",
+            "SOS lockword: one wakes: W2 took the lock, waits answered: 1\n",
+            "SOS lockword: one wakes: W2 holds the word with the bit: true\n",
+            "SOS lockword: one wakes: W1 took the lock, waits answered: 1\n",
+            "SOS lockword: one wakes: W1 holds the word with the bit: "
+            "false\n",
+            "SOS lockword: tie: B took the lock\n",
+            "SOS lockword: tie: A took the lock\n",
+            "SOS lockword: tie low: A took the lock\n",
+            "SOS lockword: tie low: B took the lock\n",
+            "SOS lockword: early end: E's take answered Woken\n",
+            "SOS lockword: early end: T gives the lock back\n",
+            "SOS lockword: early end: W took the lock, the word W's ID alone: "
+            "true\n",
             "SOS lockword: done\n",
         ],
         "expect_clean_exit": True,
@@ -4731,10 +4763,10 @@ TEST_CASES = [
             "SOS lockchild: two locks: L done\n",
             "SOS lockchild: two locks: Z\n",
             "SOS lock: two locks ended status=65536\n",
-            "SOS lockchild: wake all: L gives\n",
-            "SOS lockchild: wake all: W2\n",
-            "SOS lockchild: wake all: W1\n",
-            "SOS lock: wake all ended status=65536\n",
+            "SOS lockchild: two waiters: L gives\n",
+            "SOS lockchild: two waiters: W2\n",
+            "SOS lockchild: two waiters: W1\n",
+            "SOS lock: two waiters ended status=65536\n",
             "SOS lockchild: holder exits: L exits holding the lock\n",
             "SOS lockchild: holder exits: H's raw wait answered 8\n",
             "SOS lockchild: holder exits: H's next take answered Revoked\n",
@@ -4770,16 +4802,25 @@ TEST_CASES = [
             "SOS lockchild: uncontended: 100 takes and gives made 0 "
             "syscalls\n",
             "SOS lock: uncontended ended status=65536\n",
+            "SOS lockchild: moves: W took A\n",
+            "SOS lockchild: moves: H\n",
+            "SOS lockchild: moves: W gives A\n",
+            "SOS lockchild: moves: X\n",
+            "SOS lockchild: moves: Y\n",
+            "SOS lock: moves ended status=65536\n",
             "SOS lockchild: stale: V's wait answered 0\n",
-            "SOS lockchild: stale: Y\n",
-            "SOS lockchild: stale: U\n",
+            "SOS lockchild: stale: W's wait answered 0\n",
+            "SOS lockchild: stale: P\n",
             "SOS lockchild: stale: X\n",
+            "SOS lockchild: stale: Y\n",
             "SOS lock: stale ended status=65536\n",
-            "SOS lockchild: wake address: D first\n",
-            "SOS lockchild: wake address: the main thread woke B: 0\n",
-            "SOS lockchild: wake address: D second\n",
-            "SOS lockchild: wake address: W's wait for A answered 0\n",
-            "SOS lock: wake address ended status=65536\n",
+            "SOS lockchild: hand-off address: D first\n",
+            "SOS lockchild: hand-off address: the main thread handed B off: "
+            "0, B's word 0\n",
+            "SOS lockchild: hand-off address: D second\n",
+            "SOS lockchild: hand-off address: W's wait for A answered 0, W "
+            "holds A: true\n",
+            "SOS lock: hand-off address ended status=65536\n",
             "SOS lockchild: highest: L gives C\n",
             "SOS lockchild: highest: H\n",
             "SOS lockchild: highest: L gives B\n",
@@ -4844,14 +4885,20 @@ TEST_CASES = [
             "SOS lockraw: last word: W took the lock\n",
             "SOS lockraw: last word: given back, the word is 0\n",
             "SOS lock: last word ended status=65536\n",
-            "SOS lockraw: wake unaligned: waking a word one byte off\n",
+            "SOS lockraw: hand-off unaligned: a word one byte off\n",
             "SOS: process fault: buffer is not word-aligned "
             "process={one}",
-            "SOS lock: wake unaligned ended status=131082\n",
-            "SOS lockraw: wake readonly: waking a word in a string literal\n",
+            "SOS lock: hand-off unaligned ended status=131082\n",
+            "SOS lockraw: hand-off readonly: a word in a string literal\n",
             "SOS: process fault: buffer is outside the process's memory "
             "process={one}",
-            "SOS lock: wake readonly ended status=131083\n",
+            "SOS lock: hand-off readonly ended status=131083\n",
+            "SOS lockraw: hand-off free: a word of 0\n",
+            "SOS: process fault: object in the wrong state process={one}",
+            "SOS lock: hand-off free ended status=131077\n",
+            "SOS lockraw: hand-off no bit: this thread's ID without the bit\n",
+            "SOS: process fault: object in the wrong state process={one}",
+            "SOS lock: hand-off no bit ended status=131077\n",
             "SOS lockraw: raw thread: L releases\n",
             "SOS lockraw: raw thread: W took the lock\n",
             "SOS lockraw: raw thread: M\n",
@@ -4862,11 +4909,12 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
-        # A wake answers only threads of the waker's process (spec §7): root
-        # and `lock-raw` share a piece of the pool, root's thread W waits on
-        # a lock there, and the child wakes the lock's word at its own
-        # address for it, which on riscv32 and the flat profile is W's. W
-        # stays parked until root gives the lock back. Then `torn`: a thread
+        # A hand-off chooses only among threads of its caller's process (spec
+        # §7): root and `lock-raw` share a piece of the pool, root's thread W
+        # waits on a lock there, and the child hands off the lock's word at
+        # its own address, which on riscv32 and the flat profile is W's,
+        # writing its own ID there first and putting root's word back after.
+        # W stays parked until root gives the lock back. Then `torn`: a thread
         # parked on a lock, whose process is killed while root holds its
         # handle, names no holder, so the exit of the next thread in its
         # holder's old slot answers nobody. Then waits whose owner is a dead
@@ -4875,20 +4923,21 @@ TEST_CASES = [
         # `Revoked`. `tests/lock-root` says how each round is made. A killed
         # child's status word is `Killed` (3) << 16 with the code 9, and a
         # faulted one `Faulted` (2) << 16 with `BadArg` 9.
-        "name": "lock_foreign_wake",
+        "name": "lock_foreign_hand_off",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": LOCK_ROOT_PKG,
         "children": [LOCK_RAW_PKG],
         "pool": True,
         "expect_out": [
             "{banner}",
-            "SOS lockraw: foreign wake: the wake answered 0\n",
-            "SOS lock: foreign wake ended status=65536\n",
-            "SOS lock: foreign wake: root gives the lock back\n",
-            "SOS lock: foreign wake: W's wait answered 0\n",
-            "SOS lock: foreign wake: W took the lock\n",
-            "SOS lock: foreign wake: root after the give\n",
-            "SOS lock: foreign wake: R\n",
+            "SOS lockraw: foreign hand-off: the hand-off answered 0, the "
+            "word 0\n",
+            "SOS lock: foreign hand-off ended status=65536\n",
+            "SOS lock: foreign hand-off: root gives the lock back\n",
+            "SOS lock: foreign hand-off: W's wait answered 0\n",
+            "SOS lock: foreign hand-off: W holds the lock\n",
+            "SOS lock: foreign hand-off: root after the give\n",
+            "SOS lock: foreign hand-off: R\n",
             "SOS lockraw: torn: H holds the lock\n",
             "SOS lockraw: torn: W waits for H's lock\n",
             "SOS lock: torn ended status=196617\n",

@@ -27,9 +27,9 @@
 //             X; its give of A brings it back to `Low`, and M takes the
 //             processor from it, so it resumes at the head of `Low`, ahead of
 //             Z: L gives B, H, L gives A, M, X, L done, Z
-//   WAKE ALL  L holds A and is parked; W1 (`Rt0`) and W2 (`Rt1`) wait for
-//             it. L's give answers both, and the higher runs first: L gives,
-//             W2, W1
+//   TWO WAITERS  L holds A and is parked; W1 (`Rt0`) and W2 (`Rt1`) wait
+//             for it. L's give hands A to the higher, W2, and W1 stays
+//             parked until W2's give hands it on: L gives, W2, W1
 //   HOLDER EXITS  L holds A and is parked; H (`Rt0`) waits for it through
 //             the raw op. L exits holding it: H's wait answers `Revoked`
 //             (8), and so does its next take
@@ -47,32 +47,46 @@
 //   RELOCK    the main thread takes A twice: the `BadState` fault
 //   GIVE UNHELD   the main thread gives back a lock it does not hold: a panic
 //   UNCONTENDED   W (`Low`) waits for A while the main thread holds it, and
-//             the main thread's give answers it: W's wait set the waiters
-//             bit, and the give swaps it away with the word. The give leaves
-//             the main thread at its own level, above W, so its line comes
-//             first. Then 100 takes and gives make no syscall
-//   STALE     A (`Low`) takes K and writes its word back to 0, as a give
-//             does before it traps. U (`High`) takes B and parks; X
-//             (`Rt0`) takes K and waits for B, raising U to 4; V (`Rt1`)
-//             waits for K, raising X and, through X, U to 5. A's wake
-//             answers V, whose holder is X, not A, and V does not wait
-//             again: X comes back to 4, and U, still waited for by X alone,
-//             to 4 too. The main thread readies U and then Y (`Rt1`): the
-//             raise V's wait made ended with it, down the chain, so Y runs
-//             before U, and U's give then runs X
+//             the main thread's give hands it to W: W's wait set the waiters
+//             bit, and the hand-off writes W's ID without it, since nobody
+//             else waits. The give leaves the main thread at its own level,
+//             above W, so its line comes first. Then 100 takes and gives make
+//             no syscall
+//   MOVES     L (`Low`) holds A and is parked. W (`Low`) takes K and waits
+//             for A; H (`Rt1`) waits for K, raising W and, through W, L to
+//             5; X (`Rt0`) waits for A. The main thread readies L and Y
+//             (`High`). L's give hands A to W, the higher of A's waiters, and
+//             X stays parked, now naming W as its holder. W's give of K hands
+//             K to H, and leaves W at X's level, 4, above Y: W took A, H, W
+//             gives A, X, then Y
+//   STALE     a lock's word written by hand leaves its waiters naming
+//             holders that no longer hold it. A (`Background`) takes K and
+//             starts X (`High`), which takes K too, since A wrote K's word
+//             back to 0, and parks; V (`Rt1`) waits for K through the raw
+//             op, naming X and raising it to 5. A writes the word to 0 again
+//             and starts Y (`Low`), which takes K and parks, and W (`Rt0`),
+//             which waits for K naming Y and raises it to 4. A then writes
+//             its own ID with the waiters bit into the word and hands K off:
+//             V is chosen, and W stays parked, now naming V. Neither X nor Y
+//             is waited for any more, so each comes back to its own level.
+//             V's give hands K on to W. Once A has exited, the main thread
+//             readies X and Y and starts P (`Rt0`): V, W, then P, X and Y by
+//             their own levels
 //   HIGHEST   L holds A, B and C and is parked; M (`Rt0`) waits for A, N
 //             (`High`) for B and H (`Rt1`) for C. The main thread readies L
 //             and X (`Rt0`). L's give of C runs H and leaves L the highest of
 //             its two remaining waiters' levels, M's 4, not N's 3: at the head
 //             of level 4, ahead of X. L gives C, H, L gives B, L gives A, then
 //             X and M at 4, N at 3
-//   WAKE ADDRESS  the main thread holds A, and W (`Rt0`) waits for A through
-//             the raw op. The driver prints its first line and readies the
-//             main thread, which wakes B, a lock nobody waits for, and parks
-//             until the driver's second line: a wake answers only the
-//             threads parked on its own lock, so W stays parked until the
-//             main thread gives A back: D first, the wake of B, D second,
-//             then W's line
+//   HAND-OFF ADDRESS  the main thread holds A and B, and W (`Rt0`) waits for
+//             A through the raw op. The driver prints its first line and
+//             readies the main thread, which writes B's word as its own ID
+//             with the waiters bit, as though a thread waited for B, hands B
+//             off and parks until the driver's second line. A hand-off
+//             chooses among the threads parked on its own lock, so it finds
+//             nobody and frees B, and W stays parked until the main thread
+//             gives A back: D first, the hand-off of B, D second, then W's
+//             line, its wait answered `Ok` with its own ID in A's word
 //
 // A role that comes back from what should have ended it panics naming it.
 // Every line goes out through the kernel's debug print, which never parks,
@@ -80,7 +94,8 @@
 // prints.
 
 import sos.{BootSet, Event, Thread, Waiter, Lock, Priority, Section,
-            SosStatus, sos_lock_wait, sos_lock_wake}
+            SosStatus, sos_lock_wait, sos_lock_hand_off, sos_thread_id,
+            LOCK_WAITERS_BIT}
 import sosmain
 
 static TAG_ROLE: UInt = 40
@@ -89,7 +104,7 @@ static KEY_GATE: UInt = 7
 static ROLE_INHERIT: UInt = 1
 static ROLE_CHAIN: UInt = 2
 static ROLE_TWO_LOCKS: UInt = 3
-static ROLE_WAKE_ALL: UInt = 4
+static ROLE_TWO_WAITERS: UInt = 4
 static ROLE_HOLDER_EXITS: UInt = 5
 static ROLE_CYCLE: UInt = 6
 static ROLE_FOUR: UInt = 7
@@ -98,8 +113,9 @@ static ROLE_IN_SECTION: UInt = 9
 static ROLE_RELOCK: UInt = 10
 static ROLE_GIVE_UNHELD: UInt = 11
 static ROLE_UNCONTENDED: UInt = 12
-static ROLE_STALE: UInt = 13
-static ROLE_WAKE_ADDRESS: UInt = 15
+static ROLE_MOVES: UInt = 13
+static ROLE_STALE: UInt = 14
+static ROLE_HAND_OFF_ADDRESS: UInt = 15
 static ROLE_HIGHEST: UInt = 16
 
 static LOCK_A: Lock
@@ -129,6 +145,8 @@ unsafe static var DRIVER: UInt = 0
 /// until a thread has set its part of the scene, by address.
 unsafe static var GO: UInt = 0
 unsafe static var READY: UInt = 0
+/// A second gate a parked thread waits on, by address.
+unsafe static var GO_Y: UInt = 0
 
 /// How many holders `FOUR` and `FIVE` chain.
 unsafe static var HOLDERS: Int = 0
@@ -154,8 +172,8 @@ func main() -> Result<Int, SosStatus> {
         try two_locks()
         return 0
     }
-    if role == ROLE_WAKE_ALL {
-        try wake_all()
+    if role == ROLE_TWO_WAITERS {
+        try two_waiters()
         return 0
     }
     if role == ROLE_HOLDER_EXITS {
@@ -188,12 +206,16 @@ func main() -> Result<Int, SosStatus> {
         try uncontended()
         return 0
     }
+    if role == ROLE_MOVES {
+        try moves()
+        return 0
+    }
     if role == ROLE_STALE {
         try stale()
         return 0
     }
-    if role == ROLE_WAKE_ADDRESS {
-        try wake_address()
+    if role == ROLE_HAND_OFF_ADDRESS {
+        try hand_off_address()
         return 0
     }
     if role == ROLE_HIGHEST {
@@ -474,10 +496,10 @@ func two_z(arg: UInt) sync -> UInt {
 }
 
 // -----------------------------------------------------------------------------
-// WAKE ALL
+// TWO WAITERS
 // -----------------------------------------------------------------------------
 
-func wake_all() unsafe -> Result<Void, SosStatus> {
+func two_waiters() unsafe -> Result<Void, SosStatus> {
     var go = try gate()
     GO = gate_at(&var go)
     var l = try spawn(all_l, 0, 0)
@@ -500,15 +522,15 @@ func all_l(arg: UInt) sync -> UInt {
 }
 
 func all_l_body() unsafe sync {
-    take(&LOCK_A, "wake all")
-    pass(GO, "wake all")
-    print("SOS lockchild: wake all: L gives")
+    take(&LOCK_A, "two waiters")
+    pass(GO, "two waiters")
+    print("SOS lockchild: two waiters: L gives")
     LOCK_A.give()
 }
 
 func all_w(which: UInt) sync -> UInt {
-    take(&LOCK_A, "wake all")
-    print("SOS lockchild: wake all: W{}", which)
+    take(&LOCK_A, "two waiters")
+    print("SOS lockchild: two waiters: W{}", which)
     LOCK_A.give()
     0
 }
@@ -734,35 +756,113 @@ func uncontended_w(arg: UInt) sync -> UInt {
 }
 
 // -----------------------------------------------------------------------------
+// MOVES
+// -----------------------------------------------------------------------------
+
+func moves() unsafe -> Result<Void, SosStatus> {
+    var go = try gate()
+    GO = gate_at(&var go)
+    var l = try spawn(moves_l, 0, 0)
+    var w = try spawn(moves_w, 0, 1)
+    var h = try spawn(moves_h, 0, 2)
+    var x = try spawn(moves_x, 0, 3)
+    let y = try spawn(moves_y, 0, 4)
+    cast(0, &var l, Priority.Low)
+    cast(1, &var w, Priority.Low)
+    cast(2, &var h, Priority.Rt1)
+    cast(3, &var x, Priority.Rt0)
+    let d = try drive_scene(5)
+    try y.start(band: Priority.High)
+    try go.event.signal(bits: 1)
+    try join(&l)
+    try join(&w)
+    try join(&h)
+    try join(&x)
+    try join(&y)
+    try join(&d)
+}
+
+func moves_l(arg: UInt) sync -> UInt {
+    moves_l_body()
+    0
+}
+
+func moves_l_body() unsafe sync {
+    take(&LOCK_A, "moves")
+    pass(GO, "moves")
+    LOCK_A.give()
+}
+
+func moves_w(arg: UInt) sync -> UInt {
+    take(&LOCK_K, "moves")
+    take(&LOCK_A, "moves")
+    print("SOS lockchild: moves: W took A")
+    LOCK_K.give()
+    print("SOS lockchild: moves: W gives A")
+    LOCK_A.give()
+    0
+}
+
+func moves_h(arg: UInt) sync -> UInt {
+    take(&LOCK_K, "moves")
+    print("SOS lockchild: moves: H")
+    LOCK_K.give()
+    0
+}
+
+func moves_x(arg: UInt) sync -> UInt {
+    take(&LOCK_A, "moves")
+    print("SOS lockchild: moves: X")
+    LOCK_A.give()
+    0
+}
+
+func moves_y(arg: UInt) sync -> UInt {
+    print("SOS lockchild: moves: Y")
+    0
+}
+
+// -----------------------------------------------------------------------------
 // STALE
 // -----------------------------------------------------------------------------
 
 func stale() unsafe -> Result<Void, SosStatus> {
     var go = try gate()
     GO = gate_at(&var go)
-    var ready = try gate()
-    READY = gate_at(&var ready)
-    let a = try spawn(stale_a, 0, 0)
+    var go_y = try gate()
+    GO_Y = gate_at(&var go_y)
     var x = try spawn(stale_x, 0, 1)
-    var v = try spawn(stale_v, 0, 2)
-    let y = try spawn(stale_y, 0, 3)
-    var u = try spawn(stale_u, 0, 4)
-    cast(0, &var u, Priority.High)
-    cast(1, &var x, Priority.Rt0)
-    cast(2, &var v, Priority.Rt1)
-    try a.start(band: Priority.Low)
-    let _ = try ready.waiter.wait()
+    var v = try spawn(stale_waiter, 0, 2)
+    var y = try spawn(stale_y, 0, 3)
+    var w = try spawn(stale_waiter, 1, 4)
+    let p = try spawn(stale_p, 0, 5)
+    cast(0, &var x, Priority.High)
+    cast(1, &var v, Priority.Rt1)
+    cast(2, &var y, Priority.Low)
+    cast(3, &var w, Priority.Rt0)
+    let a = try spawn(stale_a, 0, 0)
+    try a.start(band: Priority.Background)
+    try join(&a)
     try go.event.signal(bits: 1)
-    try y.start(band: Priority.Rt1)
-    try join(&y)
+    try go_y.event.signal(bits: 1)
+    try p.start(band: Priority.Rt0)
     try join(&x)
     try join(&v)
-    try join(&a)
-    try join(&u)
+    try join(&y)
+    try join(&w)
+    try join(&p)
 }
 
 func lock_k() unsafe -> UInt {
     ((&LOCK_K) as UnsafePointer<Lock>) as UInt
+}
+
+/// Start the cast's thread `i`, which runs until it parks.
+func start_cast(i: Int) unsafe sync {
+    let t = CAST[i] as UnsafePointer<Thread>
+    try t[0].start(band: CAST_BAND[i]) catch {
+        panic("SOS lockchild: stale: the start was refused: {}", error)
+    }
 }
 
 func stale_a(arg: UInt) sync -> UInt {
@@ -770,19 +870,25 @@ func stale_a(arg: UInt) sync -> UInt {
     0
 }
 
-/// A takes K and puts its word back to 0 without a trap, then starts U,
-/// X and V in turn, each running until it parks, and wakes K's waiters.
+/// A: K's word written to 0 under X and V, then under Y and W, and then to
+/// A's own ID with the bit, for a hand-off.
 func stale_a_body() unsafe sync {
+    let k = lock_k() as UnsafePointer<UInt>
     take(&LOCK_K, "stale")
-    (lock_k() as UnsafePointer<UInt>)[0] = 0
-    drive()
-    let status = sos_lock_wake(lock_k())
+    k[0] = 0
+    start_cast(0)
+    start_cast(1)
+    k[0] = 0
+    start_cast(2)
+    start_cast(3)
+    k[0] = sos_thread_id() | LOCK_WAITERS_BIT
+    let status = sos_lock_hand_off(lock_k())
     if status != (SosStatus.Ok as UInt) {
-        panic("SOS lockchild: stale: the wake answered {}", status)
+        panic("SOS lockchild: stale: the hand-off answered {}", status)
     }
-    open(READY, "stale")
 }
 
+/// X and Y: take K while its word is 0, and park on a gate.
 func stale_x(arg: UInt) sync -> UInt {
     stale_x_body()
     0
@@ -790,38 +896,40 @@ func stale_x(arg: UInt) sync -> UInt {
 
 func stale_x_body() unsafe sync {
     take(&LOCK_K, "stale")
-    take(&LOCK_B, "stale")
-    LOCK_B.give()
-    LOCK_K.give()
+    pass(GO, "stale")
     print("SOS lockchild: stale: X")
 }
 
-func stale_u(arg: UInt) sync -> UInt {
-    stale_u_body()
-    0
-}
-
-/// U holds B, parked until the main thread readies it.
-func stale_u_body() unsafe sync {
-    take(&LOCK_B, "stale")
-    pass(GO, "stale")
-    print("SOS lockchild: stale: U")
-    LOCK_B.give()
-}
-
-func stale_v(arg: UInt) sync -> UInt {
-    stale_v_body()
-    0
-}
-
-/// One wait for K, which X holds, and no second one.
-func stale_v_body() unsafe sync {
-    let status = sos_lock_wait(lock_k())
-    print("SOS lockchild: stale: V's wait answered {}", status)
-}
-
 func stale_y(arg: UInt) sync -> UInt {
+    stale_y_body()
+    0
+}
+
+func stale_y_body() unsafe sync {
+    take(&LOCK_K, "stale")
+    pass(GO_Y, "stale")
     print("SOS lockchild: stale: Y")
+}
+
+/// V (0) and W (1): one wait for K through the raw op, answered by a
+/// hand-off, and a give.
+func stale_waiter(which: UInt) sync -> UInt {
+    stale_waiter_body(which)
+    0
+}
+
+func stale_waiter_body(which: UInt) unsafe sync {
+    let status = sos_lock_wait(lock_k())
+    if which == 0 {
+        print("SOS lockchild: stale: V's wait answered {}", status)
+    } else {
+        print("SOS lockchild: stale: W's wait answered {}", status)
+    }
+    LOCK_K.give()
+}
+
+func stale_p(arg: UInt) sync -> UInt {
+    print("SOS lockchild: stale: P")
     0
 }
 
@@ -830,22 +938,26 @@ func lock_a() unsafe -> UInt {
 }
 
 // -----------------------------------------------------------------------------
-// WAKE ADDRESS
+// HAND-OFF ADDRESS
 // -----------------------------------------------------------------------------
 
-func wake_address() unsafe -> Result<Void, SosStatus> {
+func hand_off_address() unsafe -> Result<Void, SosStatus> {
     var go = try gate()
     GO = gate_at(&var go)
     var ready = try gate()
     READY = gate_at(&var ready)
-    take(&LOCK_A, "wake address")
+    take(&LOCK_A, "hand-off address")
+    take(&LOCK_B, "hand-off address")
     let w = try spawn(address_w, 0, 0)
     let d = try spawn(address_d, 0, 1)
     try w.start(band: Priority.Rt0)
     try d.start(band: Priority.Background)
     let _ = try go.waiter.wait()
-    let status = sos_lock_wake(lock_b())
-    print("SOS lockchild: wake address: the main thread woke B: {}", status)
+    let b = lock_b() as UnsafePointer<UInt>
+    b[0] = sos_thread_id() | LOCK_WAITERS_BIT
+    let status = sos_lock_hand_off(lock_b())
+    print("SOS lockchild: hand-off address: the main thread handed B off: {}, B's word {}",
+          status, b[0])
     let _ = try ready.waiter.wait()
     LOCK_A.give()
     try join(&w)
@@ -857,15 +969,23 @@ func lock_b() unsafe -> UInt {
 }
 
 /// One wait for A through the raw op, as a parked thread the main thread's
-/// wake of another lock must not answer.
+/// hand-off of another lock must not answer.
 func raw_wait_a() unsafe sync -> UInt {
     sos_lock_wait(lock_a())
 }
 
 func address_w(arg: UInt) sync -> UInt {
-    print("SOS lockchild: wake address: W's wait for A answered {}",
-          raw_wait_a())
+    address_w_body()
     0
+}
+
+/// W's wait, then whether A's word names W: the hand-off made W the holder,
+/// and W exits holding A, which nobody waits for.
+func address_w_body() unsafe sync {
+    let status = raw_wait_a()
+    let holder = (lock_a() as UnsafePointer<UInt>)[0] & ~LOCK_WAITERS_BIT
+    print("SOS lockchild: hand-off address: W's wait for A answered {}, W holds A: {}",
+          status, holder == sos_thread_id())
 }
 
 func address_d(arg: UInt) sync -> UInt {
@@ -874,10 +994,10 @@ func address_d(arg: UInt) sync -> UInt {
 }
 
 func address_d_body() unsafe sync {
-    print("SOS lockchild: wake address: D first")
-    open(GO, "wake address")
-    print("SOS lockchild: wake address: D second")
-    open(READY, "wake address")
+    print("SOS lockchild: hand-off address: D first")
+    open(GO, "hand-off address")
+    print("SOS lockchild: hand-off address: D second")
+    open(READY, "hand-off address")
 }
 
 // -----------------------------------------------------------------------------

@@ -20,7 +20,7 @@ import sosabi.{SosStatus, SystemOp, ProcessOp, ThreadOp, Priority, EventOp,
                MappingOp,
                PipeInletOp, PipeOutletOp, PipeReplyOp, PipeRequestOp,
                RELEASE_OP, MINT_OP, INFO_OP, PANIC_OP, THREAD_ID_OP,
-               LOCK_WAIT_OP, LOCK_WAKE_OP, WAIT_WORD_OP, THREAD_WAKE_OP,
+               LOCK_WAIT_OP, LOCK_HAND_OFF_OP, WAIT_WORD_OP, THREAD_WAKE_OP,
                PARK_OP, NO_HANDLE, HandleInfo,
                HandleKind}
 import sosrt.{section_enter, section_leave, section_registered,
@@ -435,17 +435,20 @@ public func sos_thread_id() unsafe -> UInt {
 /// lock of its own process. `sos_lock_take` is the whole take, swap included.
 ///
 /// The kernel sets the waiters bit in the word before the caller parks, so
-/// the holder's give finds it and wakes. A holder that is a thread of this
-/// process is raised to the caller's level while the caller parks, and the
-/// answer is `SosStatus.Ok` once it gives the lock back, after which the
-/// caller swaps again. A lock already free answers
-/// `Ok` at once. A holder that has exited answers `SosStatus.Revoked`, and so
-/// does a wait parked on one when it exits. A wait that would park reads the
-/// caller's wait word (`sos_wait_word`): on a wakeable word it answers
-/// `SosStatus.Woken` for a wake, latched or made while it is parked, and
-/// `SosStatus.TimedOut` at the word's deadline, and the holder is brought
-/// back to its own level; a finite deadline from a thread registered with no
-/// Clock terminates the caller (`AccessDenied`).
+/// the holder's give finds it and hands the lock off. A holder that is a
+/// thread of this process is raised to the caller's level while the caller
+/// parks. The answer is `SosStatus.Ok` in two cases, which the word tells
+/// apart: a hand-off chose the caller, and the word holds the caller's own
+/// ID, with the bit while other threads still wait, so the caller holds the
+/// lock; or the lock was free or given back before the caller parked, and
+/// the caller swaps again. A holder that has exited answers
+/// `SosStatus.Revoked`, and so does a wait parked on one when it exits. A
+/// wait that would park reads the caller's wait word (`sos_wait_word`): on a
+/// wakeable word it answers `SosStatus.Woken` for a wake, latched or made
+/// while it is parked, and `SosStatus.TimedOut` at the word's deadline,
+/// without the lock, and the holder is brought back to its own level; a
+/// finite deadline from a thread registered with no Clock terminates the
+/// caller (`AccessDenied`).
 ///
 /// Terminating the caller, decided in this order: a `lock` that is not
 /// word-aligned, a word the kernel cannot write, a word holding the caller's
@@ -461,16 +464,24 @@ public func sos_lock_wait(lock: UInt) -> UInt {
     sos_syscall1(NO_HANDLE, LOCK_WAIT_OP, lock)
 }
 
-/// Answer every thread of this process parked on the lock whose word is at
-/// `lock`, which the caller gave back, swapping the word to 0, and found its
-/// waiters bit set (spec §7), and bring each holder they named back to the
-/// level its remaining waiters owe it. The word is not written. Made with no
-/// handle, as `sos_lock_wait` is; a `lock` that is not word-aligned, or a word
-/// the kernel cannot write, terminates the caller. `sos_lock_give` is the
-/// whole give.
-@export("sos_lock_wake")
-public func sos_lock_wake(lock: UInt) -> UInt {
-    sos_syscall1(NO_HANDLE, LOCK_WAKE_OP, lock)
+/// Give back the in-process lock whose word is at `lock`, which the caller
+/// holds with the waiters bit set (spec §7), to the thread waiting for it
+/// longest at the highest level: the kernel writes that thread's ID into the
+/// word, with the bit while other threads still wait, and answers only that
+/// thread, which runs holding the lock. The others stay parked, now raising
+/// the new holder, and the caller comes back to the level its remaining
+/// waiters on other locks owe it. With no thread waiting, the wait of each
+/// having ended early, the kernel writes 0. Nothing can take the lock between
+/// this call and the new holder's run.
+///
+/// Answers `SosStatus.Ok`. Made with no handle, as `sos_lock_wait` is.
+/// Terminating the caller: a `lock` that is not word-aligned, a word the
+/// kernel cannot write, and a word other than the caller's own ID with the
+/// bit (`BadState`: the caller does not hold the lock, or nobody waits for
+/// it and a swap gives it back). `sos_lock_give` is the whole give.
+@export("sos_lock_hand_off")
+public func sos_lock_hand_off(lock: UInt) -> UInt {
+    sos_syscall1(NO_HANDLE, LOCK_HAND_OFF_OP, lock)
 }
 
 /// Register the calling thread's wait word (spec §7): the eight-aligned

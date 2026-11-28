@@ -3288,7 +3288,7 @@ have no field.
   it names no object and is intercepted before the lookup, with `NO_HANDLE`
   in the handle register (§8). It takes its number from the band so that no
   per-kind table can grow into it, and every table stays below it.
-  `THREAD_ID_OP` (`0xFFFB`), `LOCK_WAIT_OP` (`0xFFFA`), `LOCK_WAKE_OP`
+  `THREAD_ID_OP` (`0xFFFB`), `LOCK_WAIT_OP` (`0xFFFA`), `LOCK_HAND_OFF_OP`
   (`0xFFF9`), `WAIT_WORD_OP` (`0xFFF8`), `THREAD_WAKE_OP` (`0xFFF7`) and
   `PARK_OP` (`0xFFF6`) continue the band on the same terms (§7), and every
   table stays below the lowest of them.
@@ -3822,7 +3822,7 @@ word it is looked up as every op is, and no kind's table reaches it.
 | `PANIC_OP` | `0xFFFC` | ends the caller as a panic (§8) |
 | `THREAD_ID_OP` | `0xFFFB` | answers the calling thread's ID (§7) |
 | `LOCK_WAIT_OP` | `0xFFFA` | sets the waiters bit in the word of an in-process lock found held, and waits for it (§7) |
-| `LOCK_WAKE_OP` | `0xFFF9` | answers the threads parked on a lock whose word was given back with its waiters bit set (§7) |
+| `LOCK_HAND_OFF_OP` | `0xFFF9` | gives a lock the caller holds with its waiters bit set to the highest thread parked on it, the longest parked of those, and answers that thread alone (§7) |
 | `WAIT_WORD_OP` | `0xFFF8` | registers, or with 0 unregisters, the calling thread's wait word, with a Monotonic Clock handle carrying `ClockRight.Read` or with none (§7) |
 | `THREAD_WAKE_OP` | `0xFFF7` | wakes a thread of the caller's process by its ID (§7) |
 | `PARK_OP` | `0xFFF6` | parks the caller on nothing, until its deadline or a wake (§7) |
@@ -4546,34 +4546,61 @@ arm their own.
   (§10.1). The kernel keeps no record per lock: each parked waiter names the
   word's address and the holder it found there.
   - **Acquire** is a compare-and-swap of 0 to the caller's own ID, with no
-    trap. One that fails makes `LOCK_WAIT_OP(addr)` and swaps again once it
-    answers `Ok`.
+    trap. One that fails makes `LOCK_WAIT_OP(addr)`. The wait's `Ok` has two
+    meanings, and the word tells them apart, read again after the wait: the
+    caller's own ID, the bit aside, means a hand-off (below) made it the
+    holder, and the take is done; anything else means the wait answered
+    without parking, the lock having been given back or taken by another
+    meanwhile, and the caller swaps again. No thread but the caller writes
+    its own ID, and the kernel writes it only in a hand-off to it.
   - **Release** is a compare-and-swap of the caller's own ID to 0, with no
     trap, when the waiters bit is clear. When the kernel has set it, the
-    holder swaps its ID with the bit to 0 and then makes `LOCK_WAKE_OP(addr)`.
-    Only the kernel sets the bit, and only in a word naming the holder, so a
-    first swap that fails finds either the holder's ID with the bit or a lock
-    the caller does not hold.
+    holder leaves the word as it is, its ID with the bit, and makes
+    `LOCK_HAND_OFF_OP(addr)`. Only the kernel sets the bit, and only in a
+    word naming the holder, so a first swap that fails finds either the
+    holder's ID with the bit or a lock the caller does not hold.
   - **The wait** reads the word through the copy-in door in the same trap
     as the park. A word naming a live thread of the caller's process sets
     the waiters bit in the word with a compare-and-swap on the process's
     memory, retried while the word names the same holder, parks the caller
     and raises the holder to the caller's level, and the holder of whatever
     lock that holder is parked on, and so on along the chain, until it gives
-    the lock back. A word that names another holder or none by then was
-    given back meanwhile, and the wait answers `Ok`. A thread's level is the
-    highest of the level its band gave it at its start and the levels of the
-    threads parked naming it as their holder; a raised thread that is ready
-    moves to its new level's list, and one raised while parked elsewhere is
-    woken onto it.
-  - **The wake** answers every thread of the caller's process parked on the
-    word with `Ok`, in slot order, and brings each holder they named back to
-    the highest of its base level and its remaining waiters'. It writes
-    nothing: the give swapped the word to 0, bit and all. The woken go onto
-    their levels' lists, so the highest runs first and takes the lock with
-    its swap; the others find it held, set the bit again and wait again. A
-    give that lowers the giver below a ready thread gives the processor up at
-    its return.
+    the lock back. The park records its place in the order of lock parks, a
+    count the kernel keeps and stamps into the waiter's slot. A word that
+    names another holder or none by then was given back meanwhile, and the
+    wait answers `Ok`. A thread's level is the highest of the level its band
+    gave it at its start and the levels of the threads parked naming it as
+    their holder; a raised thread that is ready moves to its new level's
+    list, and one raised while parked elsewhere is woken onto it.
+  - **The hand-off** gives the lock to one waiter, in one trap: the read of the
+    word, the choice, the write and the wake. It chooses among the threads of
+    the caller's process parked on the word the one at the highest level, and of
+    those the one that parked first, by the order the waits stamped. A thread
+    whose park ended early, at its deadline or at a wake, or that has exited, is
+    parked on the word no longer and is never chosen. The word becomes the
+    chosen thread's ID, with the waiters bit while other threads stay parked on
+    the word and without it once none does, written with a compare-and-swap that
+    expects the caller's own ID with the bit; or 0, when no thread is parked
+    there. The chosen thread alone is answered `Ok`, as the holder, and readied;
+    the others stay parked, now naming it as their holder, so they raise it, and
+    the giver is brought back to the highest of its base level and its waiters'
+    on other locks. A give that lowers the giver below a ready thread gives the
+    processor up at its return.
+  - **No barging.** From the hand-off's trap on, the word names the new
+    holder, so no thread can take the lock between a contended release and
+    the new holder's run: a thread that finds the word nonzero waits, and
+    one at the giver's level that gives and takes again at once parks behind
+    the thread it handed the lock to. A waiter is never woken only to wait
+    again.
+  - **The order holds from the park on.** A taker whose swap failed is not
+    yet in the order: the kernel, not the taker, sets the waiters bit, in the
+    same trap as the park, so between the taker's swap and its trap the
+    holder can give the lock back with a swap and take it again, and another
+    thread can take it. The wait reads the word fresh, so the taker then
+    swaps again, or parks behind whoever holds the lock now. Once it has
+    parked, every hand-off chooses by level and then by park order, so its
+    wait ends after the waiters above it and the ones at its level that
+    parked before it.
   - **A lock is handed on where it is given back.** The waiters park on the
     lock's own word, so a lock given back while its holder holds others is
     handed on at once, and a lock order with no cycle never closes the
@@ -4585,13 +4612,17 @@ arm their own.
     lock is named in its word, and a waiter above it raises it.
   - **No give is lost.** The bit is set before the park and in the word the
     give swaps, so a give before the wait's swap makes that swap fail and is
-    answered `Ok`, and one after it finds the bit set and traps to wake. On
-    one core the wait's read, its swap and its park are one trap with
-    interrupts masked. On two cores the wake's trap is served under the
-    kernel's one lock, so it comes either before the wait's trap, which then
-    finds the word 0 or its swap failing, or after the park, which it
-    answers: unlike a lock whose waiters flag sits in a second word, no give
-    can fall between the waiter's read of the holder and its park.
+    answered `Ok`, and one after it finds the bit set and traps to hand the
+    lock off. On one core the wait's read, its swap and its park are one
+    trap with interrupts masked. On two cores the hand-off's trap is served
+    under the kernel's one lock, so it comes either before the wait's trap
+    or after the park. Before it, the wait reads the word the hand-off left:
+    usually the new holder's ID, and the waiter parks behind that holder,
+    or 0 when no other thread waited, and the waiter swaps again; a
+    hand-off between the wait's read and its swap makes the swap fail.
+    After the park, the hand-off can choose the waiter: unlike a lock whose
+    waiters flag sits in a second word, no give can fall between the
+    waiter's read of the holder and its park.
 
   Both ops are made with `NO_HANDLE` and need no right: they act only on the
   calling thread and a lock of its own process, and a thread that holds no
@@ -4604,10 +4635,16 @@ arm their own.
   word outside one writable row is the copy-out door's fault, so no wait
   parks on a word the door refuses at the wait. A row can be unmapped while
   a thread is parked on a word in it; the holder's give then faults, at its
-  own swap or at the wake's check, and the process ends, so no waiter is
-  left parked for good. Then `LOCK_WAIT_OP` reads the word: 0 answers `Ok`
-  at once, and the caller swaps again; the caller's own ID, the waiters bit
-  aside, is the `BadState` fault, since the lock is not recursive. Otherwise the word without its waiters bit is decoded as an ID.
+  own swap or at the hand-off's check, and the process ends, so no waiter
+  is left parked for good. `LOCK_HAND_OFF_OP` then holds the word to the
+  caller's own ID with the waiters bit: any other word, 0 or another
+  thread's ID or the caller's without the bit, is the `BadState` fault,
+  since the caller does not hold the lock or nobody waits for it. The word
+  is not written and no waiter is chosen; the fault ends the process, its
+  waiters with it. Then `LOCK_WAIT_OP` reads the word: 0 answers `Ok` at
+  once, and the caller swaps again; the caller's own ID, the waiters bit
+  aside, is the `BadState` fault, since the lock is not recursive.
+  Otherwise the word without its waiters bit is decoded as an ID.
   An ID whose generation is its slot's names that slot's thread: one that
   has run and not exited is the holder if it is the caller's process's; one
   that has exited answers `Revoked` if it is the caller's process's or its
@@ -4647,10 +4684,11 @@ arm their own.
   - **exactly 2^19** (2^20 on arm64): the ID names the slot as it is now,
     and is answered by the rules above for whatever is there. When that is
     X, a live thread of the waiter's process, the waiter sets the bit in the
-    word, parks naming X and raises X, though X does not hold the lock. The waiter is answered only by a
-    give of that word or by X's exit. X's own take of that lock then finds
-    its ID with the bit, the `BadState` fault, and X's give of it, which
-    would otherwise panic, swaps the word to 0 and wakes the waiter.
+    word, parks naming X and raises X, though X does not hold the lock. The
+    waiter is answered only by a give of that word or by X's exit. X's own
+    take of that lock then finds its ID with the bit, the `BadState` fault,
+    and X's give of it, which would otherwise panic, hands the lock to the
+    waiter.
 - **Locks are process-local.** The kernel does not check whether a lock
   word's memory is mapped by another process. A wait that finds a thread of
   another live process as the holder is the `BadArg` fault of the waiter
@@ -4659,7 +4697,7 @@ arm their own.
   shared across processes is caught loudly, though only once a wait meets
   such a holder. A dead process's threads name no process: one that exited
   answers `Revoked` and an invalid one is the `BadArg` fault, with no line.
-  A wake answers only the waker's own process's threads.
+  A hand-off chooses only among its caller's own process's threads.
 - **The runtime's lock seams.** Saw's runtime lock seams
   (`__saw_rt_lock_acquire` and `__saw_rt_lock_release`, which std's channels
   and `Mutex` take) are this lock on the word std gives each lock, with the
@@ -4676,7 +4714,10 @@ arm their own.
     or `TimedOut`, and a wake made meanwhile stays latched for the thread's
     next wakeable park. The seam never writes the word: it is 0 whenever a
     seam runs, since a driving wrapper (§10.1) writes it only around its own
-    op, after the tasks it ran have run.
+    op, after the tasks it ran have run. A program that arms the word itself
+    with `sos_wait_word` must not hold it armed across a runtime lock: a
+    seam's wait then parks wakeable and can answer `Woken` or `TimedOut`,
+    which panics.
   - **No give of a lock not held.** A release that finds neither the
     caller's ID nor its ID with the bit panics, naming the lock.
 - **The lock's `sos` side.** `sos.Lock` is one word of its own, taken and
@@ -4684,9 +4725,10 @@ arm their own.
   the thread's start and keeps in its block (every thread a `main` program
   or `thread_create(run:)` makes); a thread with no block asks the kernel at
   each take. The floor exports `sos_lock_take` and `sos_lock_give` over any
-  lock word's address, `sos_thread_id`, `sos_lock_wait` and `sos_lock_wake`,
-  and `sos` exports `LOCK_WAITERS_BIT`. `Revoked` comes back from `take` as
-  the error, and a give of a lock the caller does not hold panics.
+  lock word's address, `sos_thread_id`, `sos_lock_wait` and
+  `sos_lock_hand_off`, and `sos` exports `LOCK_WAITERS_BIT`. `Revoked`
+  comes back from `take` as the error, and a give of a lock the caller does
+  not hold panics.
 - **The runtime's locks.** Each window of the runtime's arena and of its
   pool heaps keeps its spin lock, which excludes, and runs inside the
   process's section once the word is registered, which defers the holder's
@@ -4700,11 +4742,17 @@ arm their own.
   one word holding the holder's thread ID, for every thread, a thread with
   no block included; the recursion depth is the runtime's and only the
   holder touches it, a thread finding its own ID in the word, the bit aside,
-  counting a take; every waiter parks with `LOCK_WAIT_OP`; and the last
-  give of a lock whose waiters bit is set swaps the word to 0 and answers
-  them with `LOCK_WAKE_OP`. A wait that answers `Revoked`, the holder having
-  exited holding the lock, panics, naming the output lock. The panic sink
-  takes the lock and never gives it back.
+  counting a take; every waiter parks with `LOCK_WAIT_OP`, and holds the
+  lock when its wait answers `Ok` with its own ID in the word; and the last
+  give of a lock whose waiters bit is set hands it to a waiter with
+  `LOCK_HAND_OFF_OP`. A wait that answers `Revoked`, the holder having
+  exited holding the lock, panics, naming the output lock. The output
+  lock's wait reads every answer but `Ok` as that one, so a thread that
+  prints with its wait word armed (`sos_wait_word`) while a sibling holds
+  the output lock can be answered `Woken` or `TimedOut` and panic with the
+  holder-exited line: a program that arms the word itself disarms it
+  before it prints, as before it takes a runtime lock (above). The panic
+  sink takes the lock and never gives it back.
 - **Deadlines and wakes: the wait word.** A thread may register one doubleword
   in its own memory with `WAIT_WORD_OP(addr, clock)`, made with `NO_HANDLE` as
   the lock's ops are, and so are `PARK_OP` and `THREAD_WAKE_OP` (below). The
@@ -4754,9 +4802,9 @@ arm their own.
   Each op's section says what its early end leaves: `Wait` (§2.2), `Call`,
   `Resolve` and `ReplyWait` (§2.1), `Join` (§8). A `LOCK_WAIT_OP` that ends
   early is taken off its holder, and the holder is brought back to the
-  highest of its base level and its remaining waiters'; the waiters bit
-  stays set, so the holder's give makes one `LOCK_WAKE_OP` that answers
-  nobody, which is harmless.
+  highest of its base level and its remaining waiters'. The waiters bit
+  stays set, so the holder's give makes `LOCK_HAND_OFF_OP`, which passes the
+  thread by and, when no other thread is parked on the word, writes 0.
 - **The wait word's answers.** `WAIT_WORD_OP(addr, clock)` registers the
   calling thread's word; a later registration replaces the earlier one, its
   Clock or the lack of one included. In the order they are decided:
@@ -4796,7 +4844,7 @@ arm their own.
   that the line would diagnose, and the fault line names the process. A
   thread may wake itself, which sets its own latch.
 - **Who may wake whom.** A thread of the same process, by ID, with no handle
-  and no right, on `LOCK_WAKE_OP`'s terms: the op acts only inside the
+  and no right, on `LOCK_HAND_OFF_OP`'s terms: the op acts only inside the
   caller's process, whose threads already share every byte, and a thread
   that holds no Thread handle of its own must still be able to wake and be
   woken.
@@ -4960,7 +5008,7 @@ reads one word for every such end, and what a panic does is the kernel's.
 fixed-width word (kind in the high bits — `Running` beside the three below —
 code in the low). Thread `Start`/`Join`/`Exit`/`Yield`; `Start` carries the
 thread's band (§7). Every thread has an ID, and `LOCK_WAIT_OP` and
-`LOCK_WAKE_OP` are the in-process lock (§7), and `WAIT_WORD_OP`,
+`LOCK_HAND_OFF_OP` are the in-process lock (§7), and `WAIT_WORD_OP`,
 `THREAD_WAKE_OP` and `PARK_OP` the wait word's ops (§7).
 A joiner parks on the target's list and is answered exactly once through the
 funnel §2.2 describes. A joiner whose wait word is wakeable (§7) can be

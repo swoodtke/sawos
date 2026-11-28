@@ -16,16 +16,19 @@
 // simple map but for `raw thread`, which it shares, and is told root's main
 // thread's ID.
 //
-// Given `lock-raw`'s regions and the pool, root runs `foreign wake`. It maps a
-// piece of the pool into itself and takes a lock there through the C floor,
-// and its thread W, at `High`, waits for it and parks. The child, given the
-// same piece, wakes the lock's word at its own address for them, which on a
-// profile that places both at one address is the address W waits on. The
-// wake answers threads of the waker's process only and writes nothing, so W
-// stays parked until root gives the lock back, and root's give finds the
-// waiters bit W's wait set: the child's line and root's, then W's. R, a
-// thread of root's at `Low`, is ready across the give, which brings root back
-// to its own level, above R: root's line after W's, then R's.
+// Given `lock-raw`'s regions and the pool, root runs `foreign hand-off`. It
+// maps a piece of the pool into itself and takes a lock there through the C
+// floor, and its thread W, at `High`, waits for it and parks. The child,
+// given the same piece, hands off the lock's word at its own address, which
+// on a profile that places both at one address is the address W waits on,
+// writing its own ID with the bit there first and putting root's word back
+// after. A hand-off chooses among the threads of its caller's process only,
+// so it finds nobody, and W stays parked until root gives the lock back:
+// root's give finds the waiters bit W's wait set and hands the lock to W,
+// whose wait answers `Ok` with its own ID in the word. The child's line and
+// root's, then W's. R, a thread of root's at `Low`, is ready across the give,
+// which brings root back to its own level, above R: root's line after W's,
+// then R's.
 //
 // Then `torn`: `lock-raw`, mapped with `Normal` at 7, holds a lock and sends
 // root a stack top; root makes W in it on that stack and starts it, and W
@@ -58,7 +61,7 @@
 
 import sos.{Process, Memory, Pool, Thread, Event, BootSet, Priority,
             SosStatus, SystemRight, MapAccess, QuotaKind, sos_lock_take,
-            sos_lock_give, sos_lock_wait, sos_thread_id}
+            sos_lock_give, sos_lock_wait, sos_thread_id, LOCK_WAITERS_BIT}
 import sosmain
 
 /// A status no arm of this case can produce honestly.
@@ -68,7 +71,7 @@ static BUG: SosStatus = SosStatus.BadImage
 /// `lock-raw`'s images and then their RAM; `lock-raw`'s image, RAM and the
 /// pool.
 static INHERIT_ONLY: Int = 2
-static FOREIGN_WAKE: Int = 3
+static FOREIGN_HAND_OFF: Int = 3
 static TAG_IMAGE: UInt = 0
 static TAG_RAM: UInt = 1
 static TAG_POOL: UInt = 2
@@ -102,7 +105,7 @@ static CHILD_HANDLES: UInt16 = 24
 static ROLE_INHERIT: UInt = 1
 static ROLE_CHAIN: UInt = 2
 static ROLE_TWO_LOCKS: UInt = 3
-static ROLE_WAKE_ALL: UInt = 4
+static ROLE_TWO_WAITERS: UInt = 4
 static ROLE_HOLDER_EXITS: UInt = 5
 static ROLE_CYCLE: UInt = 6
 static ROLE_FOUR: UInt = 7
@@ -111,8 +114,9 @@ static ROLE_IN_SECTION: UInt = 9
 static ROLE_RELOCK: UInt = 10
 static ROLE_GIVE_UNHELD: UInt = 11
 static ROLE_UNCONTENDED: UInt = 12
-static ROLE_STALE: UInt = 13
-static ROLE_WAKE_ADDRESS: UInt = 15
+static ROLE_MOVES: UInt = 13
+static ROLE_STALE: UInt = 14
+static ROLE_HAND_OFF_ADDRESS: UInt = 15
 static ROLE_HIGHEST: UInt = 16
 
 /// `lock-raw`'s roles.
@@ -128,8 +132,8 @@ static RAW_FOREIGN: UInt = 9
 static RAW_UNALIGNED: UInt = 10
 static RAW_READONLY: UInt = 11
 static RAW_LAST_WORD: UInt = 12
-static RAW_WAKE_UNALIGNED: UInt = 13
-static RAW_FOREIGN_WAKE: UInt = 14
+static RAW_HAND_OFF_UNALIGNED: UInt = 13
+static RAW_FOREIGN_HAND_OFF: UInt = 14
 static RAW_RAW_THREAD: UInt = 15
 static RAW_TORN: UInt = 16
 static RAW_LAST_SLOT: UInt = 17
@@ -138,15 +142,17 @@ static RAW_ID_AND_EXIT: UInt = 19
 static RAW_ID_AND_PARK: UInt = 20
 static RAW_OWN_BIT: UInt = 21
 static RAW_BIT_ALONE: UInt = 22
-static RAW_WAKE_READONLY: UInt = 23
+static RAW_HAND_OFF_READONLY: UInt = 23
+static RAW_HAND_OFF_FREE: UInt = 24
+static RAW_HAND_OFF_NO_BIT: UInt = 25
 
 static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
                                | SystemRight.Transfer)
 
 static RW: UInt32 = MapAccess.Read | MapAccess.Write
 
-/// The piece of the pool `foreign wake` shares: whole pages, so whole grains
-/// on every profile.
+/// The piece of the pool `foreign hand-off` shares: whole pages, so whole
+/// grains on every profile.
 static PIECE_LEN: UInt = 0x2000
 
 /// W's and R's stacks. A thread that prints wants 4 KiB at least.
@@ -171,7 +177,7 @@ func main() -> Result<Void, SosStatus> {
         let img = take_memory(&var set, TAG_IMAGE)
         let ram = take_memory(&var set, TAG_RAM)
         try typed(&img, &ram, "inherit", ROLE_INHERIT)
-    } else if set.len() == FOREIGN_WAKE {
+    } else if set.len() == FOREIGN_HAND_OFF {
         let img = take_memory(&var set, TAG_IMAGE)
         let ram = take_memory(&var set, TAG_RAM)
         guard var pool_rec = set.take(TAG_POOL) else {
@@ -180,7 +186,7 @@ func main() -> Result<Void, SosStatus> {
         guard let pool = pool_rec.take_pool() else {
             panic("SOS lock: the record under tag {} is no Pool", TAG_POOL)
         }
-        try foreign_wake(&img, &ram, &pool)
+        try foreign_hand_off(&img, &ram, &pool)
         try torn(&img, &ram)
         try dead_exited(&img, &ram)
         try foreign_exited(&img, &ram)
@@ -200,7 +206,7 @@ func main() -> Result<Void, SosStatus> {
 func typed_rounds(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
     try typed(&img, &ram, "chain", ROLE_CHAIN)
     try typed(&img, &ram, "two locks", ROLE_TWO_LOCKS)
-    try typed(&img, &ram, "wake all", ROLE_WAKE_ALL)
+    try typed(&img, &ram, "two waiters", ROLE_TWO_WAITERS)
     try typed(&img, &ram, "holder exits", ROLE_HOLDER_EXITS)
     try typed(&img, &ram, "cycle", ROLE_CYCLE)
     try typed(&img, &ram, "four", ROLE_FOUR)
@@ -209,8 +215,9 @@ func typed_rounds(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
     try typed(&img, &ram, "relock", ROLE_RELOCK)
     try typed(&img, &ram, "give unheld", ROLE_GIVE_UNHELD)
     try typed(&img, &ram, "uncontended", ROLE_UNCONTENDED)
+    try typed(&img, &ram, "moves", ROLE_MOVES)
     try typed(&img, &ram, "stale", ROLE_STALE)
-    try typed(&img, &ram, "wake address", ROLE_WAKE_ADDRESS)
+    try typed(&img, &ram, "hand-off address", ROLE_HAND_OFF_ADDRESS)
     try typed(&img, &ram, "highest", ROLE_HIGHEST)
     return
 }
@@ -231,8 +238,10 @@ func raw_rounds(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
     try raw(&img, &ram, "unaligned", RAW_UNALIGNED, false)
     try raw(&img, &ram, "readonly", RAW_READONLY, false)
     try raw(&img, &ram, "last word", RAW_LAST_WORD, false)
-    try raw(&img, &ram, "wake unaligned", RAW_WAKE_UNALIGNED, false)
-    try raw(&img, &ram, "wake readonly", RAW_WAKE_READONLY, false)
+    try raw(&img, &ram, "hand-off unaligned", RAW_HAND_OFF_UNALIGNED, false)
+    try raw(&img, &ram, "hand-off readonly", RAW_HAND_OFF_READONLY, false)
+    try raw(&img, &ram, "hand-off free", RAW_HAND_OFF_FREE, false)
+    try raw(&img, &ram, "hand-off no bit", RAW_HAND_OFF_NO_BIT, false)
     try raw(&img, &ram, "raw thread", RAW_RAW_THREAD, true)
     return
 }
@@ -322,10 +331,10 @@ func ended(child: Process, round: String) -> Result<Void, SosStatus> {
 }
 
 // -----------------------------------------------------------------------------
-// foreign wake
+// foreign hand-off
 // -----------------------------------------------------------------------------
 
-func foreign_wake(img: &Memory, ram: &Memory,
+func foreign_hand_off(img: &Memory, ram: &Memory,
                   pool: &Pool) unsafe -> Result<Void, SosStatus> {
     let piece = try pool.allocate(len: PIECE_LEN)
     let mine = try sosmain.context().process().map(memory: &piece, access: RW)
@@ -337,18 +346,18 @@ func foreign_wake(img: &Memory, ram: &Memory,
     try w.start(band: Priority.High)
     let child = try sosmain.context().system().process_create(image: &img,
                                                              memory: &ram)
-    try tell(&child, TAG_ROLE, RAW_FOREIGN_WAKE)
+    try tell(&child, TAG_ROLE, RAW_FOREIGN_HAND_OFF)
     let theirs = try child.map(memory: &piece, access: RW)
     try tell(&child, TAG_ADDR, try theirs.base())
     try start(&child)
-    try ended(move child, "foreign wake")
-    print("SOS lock: foreign wake: root gives the lock back")
+    try ended(move child, "foreign hand-off")
+    print("SOS lock: foreign hand-off: root gives the lock back")
     let r = try sosmain.context().process().thread_create(run: foreign_r,
                                                          arg: 0,
                                                          stack_top: top_r())
     try r.start(band: Priority.Low)
     try taken(sos_lock_give(at))
-    print("SOS lock: foreign wake: root after the give")
+    print("SOS lock: foreign hand-off: root after the give")
     let _ = try w.join()
     let _ = try r.join()
     return
@@ -503,7 +512,7 @@ func torn_b(arg: UInt) sync -> UInt {
 }
 
 func foreign_r(arg: UInt) sync -> UInt {
-    print("SOS lock: foreign wake: R")
+    print("SOS lock: foreign hand-off: R")
     0
 }
 
@@ -514,7 +523,8 @@ func taken(status: UInt) -> Result<Void, SosStatus> {
     return
 }
 
-/// W: one wait for the lock at `at`, which root holds, and then a take.
+/// W: one wait for the lock at `at`, which root holds, answered by root's
+/// hand-off, which leaves W's ID in the word.
 func foreign_w(at: UInt) sync -> UInt {
     foreign_w_body(at)
     0
@@ -522,10 +532,11 @@ func foreign_w(at: UInt) sync -> UInt {
 
 func foreign_w_body(at: UInt) unsafe sync {
     let status = sos_lock_wait(at)
-    print("SOS lock: foreign wake: W's wait answered {}", status)
-    if sos_lock_take(at) != (SosStatus.Ok as UInt) {
-        panic("SOS lock: foreign wake: W's take was refused")
+    print("SOS lock: foreign hand-off: W's wait answered {}", status)
+    let holder = (at as UnsafePointer<UInt>)[0] & ~LOCK_WAITERS_BIT
+    if holder != sos_thread_id() {
+        panic("SOS lock: foreign hand-off: the word does not name W")
     }
-    print("SOS lock: foreign wake: W took the lock")
+    print("SOS lock: foreign hand-off: W holds the lock")
     let _ = sos_lock_give(at)
 }

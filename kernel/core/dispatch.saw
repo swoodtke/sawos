@@ -141,7 +141,7 @@ import sosabi.{
     PANIC_OP,
     THREAD_ID_OP,
     LOCK_WAIT_OP,
-    LOCK_WAKE_OP,
+    LOCK_HAND_OFF_OP,
     LOCK_WAITERS_BIT,
     WAIT_WORD_OP,
     THREAD_WAKE_OP,
@@ -280,6 +280,7 @@ import kcore.refs.{PipeMsgPrefix, PipeTakePrefix, deliver_attachment, end_park,
                    unref_object, unref_waitable, wake_one_waiter}
 import kcore.threads.{
     CURRENT_THREAD,
+    LOCK_PARKS,
     NEED_RESCHED,
     SIMPLE_BAND_MAP,
     threads,
@@ -378,7 +379,8 @@ import kcore.sched.{
     exit_thread,
     fault_process,
     fault_trap,
-    lock_wake,
+    lock_hand_off,
+    lock_next_holder,
     pick_next,
     section_held,
     stamp_interrupt_latency,
@@ -1765,7 +1767,8 @@ func process_start(caller: Int, child: Int,
                                call_pipe: 0, call_claim: 0, call_word: 0,
                                call_src: 0,
                                call_len: 0, latency_irq: 0, latency_from: 0,
-                               lock_at: 0, lock_holder: 0, wait_word: 0,
+                               lock_at: 0, lock_holder: 0, lock_seq: 0,
+                               wait_word: 0,
                                wait_clock: false, wake_latched: false,
                                park_wakeable: false, park_deadline: UInt64.max,
                                refs: 0,
@@ -2214,7 +2217,8 @@ func thread_create(p: Int, owner: Int, entry: UInt, stack_top: UInt,
                                call_pipe: 0, call_claim: 0, call_word: 0,
                                call_src: 0,
                                call_len: 0, latency_irq: 0, latency_from: 0,
-                               lock_at: 0, lock_holder: 0, wait_word: 0,
+                               lock_at: 0, lock_holder: 0, lock_seq: 0,
+                               wait_word: 0,
                                wait_clock: false, wake_latched: false,
                                park_wakeable: false, park_deadline: UInt64.max,
                                refs: 1,
@@ -2402,18 +2406,25 @@ func lock_word(p: Int, addr: UInt) unsafe -> UInt {
 /// (`copy_out_swap`) that expects the word as read, retried while the word
 /// still names the same holder; a word that names another, or none, was
 /// given back meanwhile, and the caller is answered `Ok` to swap again. Then
-/// the caller parks: the lock and the holder are recorded in its slot, and
-/// the chain is raised to its level. A parked waiter is answered by a wake
-/// with `Ok` or by its holder's exit with `Revoked`, and a wakeable one by
-/// its deadline or another thread's wake (`end_park`), which lowers the
-/// holder again. A park while the caller's section is held is `ktrap`'s
-/// `SectionHeld`, as every park is. A caller with no thread, a harness
-/// kernel's, has nothing to wait with: the `BadState` fault.
+/// the caller parks: the lock, the holder and the park's place in the order
+/// of lock parks (`LOCK_PARKS`) are recorded in its slot, and the chain is
+/// raised to its level. A parked waiter is answered by a hand-off that
+/// chooses it with `Ok`, the word then naming it as the holder, or by its
+/// holder's exit with `Revoked`, and a wakeable one by its deadline or
+/// another thread's wake (`end_park`), which lowers the holder again. A park
+/// while the caller's section is held is `ktrap`'s `SectionHeld`, as every
+/// park is. A caller with no thread, a harness kernel's, has nothing to wait
+/// with: the `BadState` fault.
+///
+/// Every `Ok` leaves the word to tell the caller which it is: its own ID,
+/// the bit aside, after a hand-off, and anything else, to swap again, after
+/// an answer without a park. No other thread writes the caller's ID.
 ///
 /// The bit is set before the park and in the word the holder's give swaps,
 /// so no give is lost: a give before the swap here makes the swap fail and
-/// is answered `Ok`, and one after it finds the bit set and traps to wake,
-/// which the kernel serves only once this trap has parked the caller.
+/// is answered `Ok`, and one after it finds the bit set and traps to hand
+/// the lock off, which the kernel serves only once this trap has parked the
+/// caller.
 func lock_wait(p: Int, addr: UInt) unsafe -> SyscallResult {
     let me = CURRENT_THREAD
     if me == NO_THREAD {
@@ -2450,9 +2461,12 @@ func lock_wait(p: Int, addr: UInt) unsafe -> SyscallResult {
             return op_ok()
         }
     }
+    let seq = LOCK_PARKS
+    LOCK_PARKS = seq + 1
     let level = borrow var thread = threads().at(me) {
         thread.lock_at = addr
         thread.lock_holder = holder + 1
+        thread.lock_seq = seq
         thread.state = ThreadState.Blocked
         NEED_RESCHED = true
         thread.level
@@ -2589,32 +2603,55 @@ func lock_chain_check(p: Int, holder: Int) unsafe {
     }
 }
 
-/// `LOCK_WAKE_OP(addr)`: the caller gave the lock whose word is at `addr`
-/// back and found its waiters bit set (spec §7). Made with no handle, as the
-/// wait is.
+/// `LOCK_HAND_OFF_OP(addr)`: the caller gives back the lock whose word is at
+/// `addr`, holding it with the waiters bit set (spec §7). Made with no
+/// handle, as the wait is. Its read of the word, its choice, its write and
+/// its wake are one trap, so no thread takes the lock between the give and
+/// the new holder's run.
 ///
 /// The word is held to `lock_word_check` first: a word the door refuses (an
 /// `addr` not word-aligned, `BadAlign`, or a word outside a writable row) is
-/// its fault, and no thread can be parked on such a word. Then every thread of
-/// the caller's process parked on `addr` is answered `Ok` and readied, each
-/// at its own level, so the highest runs first and takes the lock with its
-/// swap; the others find it held and wait again, setting the bit anew. The
-/// word itself is not written: the give swapped it to 0, bit and all.
+/// its fault. Then the lock goes to the highest thread of the caller's
+/// process parked on `addr`, and of those to the one that parked first
+/// (`lock_next_holder`): the word becomes that thread's ID, with the waiters
+/// bit while other threads stay parked on it and without it once none does,
+/// or 0 when no thread is parked there, a waiter whose park ended early
+/// included. The word is written with a compare-and-swap that expects the
+/// caller's own ID with the bit; any other word is the `BadState` fault,
+/// since the caller does not hold the lock, made before any waiter is
+/// chosen, and it ends the process and its waiters with it.
 ///
-/// The wake brings each holder a waiter named back to what its remaining
-/// waiters owe it. Every thread that raised the caller through this lock was
-/// parked on it naming the caller, so the caller is lowered there and needs
-/// no recompute of its own; one raised by waiters on other locks keeps that
-/// raise. A caller now below a ready thread gives the processor up at this
-/// call's return. A caller with no thread, a harness kernel's, has nothing to
-/// wake for: the `BadState` fault.
-func lock_wake_op(p: Int, addr: UInt) unsafe -> SyscallResult {
-    if CURRENT_THREAD == NO_THREAD {
+/// The chosen thread is answered `Ok` as the holder and readied, and the
+/// threads still parked name it as their holder (`lock_hand_off`), which
+/// raises it to the highest of them and brings the caller back to what its
+/// remaining waiters on other locks owe it. A caller now below a ready
+/// thread gives the processor up at this call's return. A caller with no
+/// thread, a harness kernel's, has nothing to give: the `BadState` fault.
+func lock_hand_off_op(p: Int, addr: UInt) unsafe -> SyscallResult {
+    let me = CURRENT_THREAD
+    if me == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
     lock_word_check(p, addr)
-    lock_wake(p, addr)
-    if ready_above(threads().at(CURRENT_THREAD).level) {
+    let (next, more) = lock_next_holder(p, addr)
+    var word: UInt = 0
+    if next != NO_THREAD {
+        word = thread_id(next)
+        if more {
+            word = word | LOCK_WAITERS_BIT
+        }
+    }
+    let held = thread_id(me) | LOCK_WAITERS_BIT
+    let set = try copy_out_swap(ProcessIndex(p), addr, held, word) catch {
+        fault_process(p, error)
+    }
+    if not set {
+        fault_process(p, FaultReason.BadState)
+    }
+    if next != NO_THREAD {
+        lock_hand_off(p, addr, me, next)
+    }
+    if ready_above(threads().at(me).level) {
         NEED_RESCHED = true
     }
     op_ok()
@@ -2784,9 +2821,9 @@ func wait_word_op(p: Int, addr: UInt, clock: UInt) unsafe -> SyscallResult {
 }
 
 /// `THREAD_WAKE_OP(id)`: wake thread `id` of the caller's process (spec §7).
-/// Made with no handle and needing no right, on `LOCK_WAKE_OP`'s terms: it
-/// acts only inside the caller's process, whose threads already share every
-/// byte.
+/// Made with no handle and needing no right, on `LOCK_HAND_OFF_OP`'s terms:
+/// it acts only inside the caller's process, whose threads already share
+/// every byte.
 ///
 /// The ID is decoded as a lock's owner is (`thread_named`), with no line: a
 /// thread that has exited answers `Revoked`, and anything that is no thread
@@ -6163,8 +6200,8 @@ func dispatch(handle: UInt, op: UInt,
         if op == LOCK_WAIT_OP {
             return lock_wait(p, arg0)
         }
-        if op == LOCK_WAKE_OP {
-            return lock_wake_op(p, arg0)
+        if op == LOCK_HAND_OFF_OP {
+            return lock_hand_off_op(p, arg0)
         }
         if op == WAIT_WORD_OP {
             return wait_word_op(p, arg0, arg1)

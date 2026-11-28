@@ -1,8 +1,9 @@
 // The one-word lock (spec §7), played by a root's own threads. Root's
-// manifest puts its main thread at `Normal`, level 2, with `Low` at 1 and
-// `High` at 3. This image's kernel arms no tick, so every switch is one a
-// thread makes: a start or a wake of a thread above the running one, a give
-// that lowers the giver below a ready thread, a park, a yield or an exit. The
+// manifest puts its main thread at `Normal`, level 2, with `Low` at 1, `High`
+// at 3, `Rt0` at 4 and `Rt1` at 5. This image's kernel arms no tick, so every
+// switch is one a thread makes: a start or a wake of a thread above the
+// running one, a give that lowers the giver below a ready thread, a park, a
+// yield or an exit. The
 // main thread starts each round's first thread below itself and joins it, so
 // the round runs while the main thread is parked. At one level a yield
 // returns once every thread that was ready at it has run until it parked,
@@ -29,11 +30,41 @@
 //   WAITERS BIT  the main thread's ID has no waiters bit. It takes the lock,
 //                which leaves its word its ID alone; W (`High`) waits for it,
 //                and the word then holds the main thread's ID with the bit.
-//                The main thread's give swaps it to 0 and answers W, which
-//                takes the lock and gives it back. Then 100 takes and gives
-//                with nobody waiting make no syscall
+//                The main thread's give hands the lock to W, which gives it
+//                back. Then 100 takes and gives with nobody waiting make no
+//                syscall
+//   NO BARGING   G (`Low`) takes the lock and yields; W (`Low`), started
+//                after it, runs until it parks waiting for it. G then gives
+//                the lock back and takes it again, three times over, without
+//                yielding: its first give hands the lock to W, so G's take
+//                that follows parks, and W runs holding the lock after G's
+//                first give
+//   ONE WAKES    T (`Low`) takes the lock and starts W1 (`High`), W2
+//                (`Rt0`) and W3 (`Rt1`), each of which runs at once and
+//                parks waiting for it, counting each answer its waits get.
+//                T's give hands the lock to W3, which parks on a gate while
+//                it holds it, and T exits. Only W3 was answered, so W1 and W2
+//                stay parked rather than running to wait again, and the main
+//                thread opens the gate: W3, W2 and W1 each take the lock
+//                after one wait. While W1 waits the word keeps the bit, and
+//                the hand-off to W1, the last, clears it
+//   TIE          T (`Low`) takes the lock and starts B (`High`), which runs
+//                at once and parks waiting for it, raising T to 3, and then A
+//                (`High`), made before B and so in the lower slot. A, at T's
+//                level now, runs at T's yield and parks too. T's give hands
+//                the lock to B, which parked first: B, then A
+//   TIE LOW      the same with A, in the lower slot, parking first: A, then
+//                B. With TIE, it tells park order from either slot order
+//   EARLY END    T (`Low`) takes the lock and starts W (`High`), which waits
+//                for it plain, and E (`Rt1`), which waits wakeable. T wakes
+//                E, whose take answers `Woken` and which then parks on a
+//                gate. T's give passes E by and hands the lock to W, the one
+//                thread still waiting, and the word is W's ID without the
+//                bit. A park ended at its deadline is taken off the lock by
+//                the same path as one ended by a wake (`end_park`)
 
-import sos.{Lock, Priority, SosStatus, Thread, LOCK_WAITERS_BIT, sos_thread_id}
+import sos.{Lock, Priority, SosStatus, Thread, Event, Waiter, LOCK_WAITERS_BIT,
+            sos_thread_id, sos_lock_wait, sos_wait_word, sos_thread_wake}
 import sosmain
 
 extern "C" {
@@ -48,19 +79,41 @@ static LOCK_M3: Lock
 static LOCK_N: Lock
 static LOCK_X: Lock
 static LOCK_Y: Lock
+static LOCK_G: Lock
+static LOCK_C: Lock
+static LOCK_T: Lock
+static LOCK_E: Lock
 
 /// `NESTED`'s W has taken B.
 static W_GOT_B: Atomic<Int> = Atomic(0)
 
-/// Three threads' stacks, besides the main thread's. A thread that prints
+/// Four threads' stacks, besides the main thread's. A thread that prints
 /// wants 4 KiB at least.
 static STACK_WORDS: Int = 1024
-static STACKS: Int = 3
+static STACKS: Int = 4
 unsafe static var STACK: [UInt; STACK_WORDS * STACKS] = [0; STACK_WORDS * STACKS]
 
 /// The Threads a round's first thread starts, by address.
 unsafe static var STARTS_W: UInt = 0
 unsafe static var STARTS_M: UInt = 0
+unsafe static var STARTS_X: UInt = 0
+
+/// `NO BARGING`'s count of G's gives so far.
+static GIVES: Atomic<Int> = Atomic(0)
+
+/// The gate a round's thread parks on while it holds the lock or after its
+/// wait ended, by address.
+unsafe static var GATE: UInt = 0
+
+/// `EARLY END`'s E: its ID, for T's wake, and its wait word.
+unsafe static var E_ID: UInt = 0
+unsafe static var E_WORD: UInt64 = 0
+
+/// The word a wait word's registration names no Clock with.
+static NO_CLOCK: UInt = 0
+
+/// A wait word that parks wakeable with no deadline.
+static NEVER: UInt64 = 0xFFFF_FFFF_FFFF_FFFF
 
 /// The takes and gives `WAITERS BIT` counts.
 static ROUNDS: Int = 100
@@ -77,14 +130,25 @@ func main() -> Result<Void, SosStatus> {
     try no_block()
     try holder_exits()
     try waiters_bit()
+    try no_barging()
+    try one_wakes()
+    try tie(false)
+    try tie(true)
+    try early_end()
     print("SOS lockword: done")
     return
 }
 
-/// A thread of this process that runs `run(arg)` on stack `i`.
+/// A thread of this process that runs `run(0)` on stack `i`.
 func spawn(run: FuncPointer<(UInt) sync -> UInt>,
            i: Int) -> Result<Thread, SosStatus> {
-    sosmain.context().process().thread_create(run: run, arg: 0,
+    spawn_with(run, 0, i)
+}
+
+/// A thread of this process that runs `run(arg)` on stack `i`.
+func spawn_with(run: FuncPointer<(UInt) sync -> UInt>, arg: UInt,
+                i: Int) -> Result<Thread, SosStatus> {
+    sosmain.context().process().thread_create(run: run, arg: arg,
                                               stack_top: top(i))
 }
 
@@ -337,4 +401,290 @@ func bit_w_body() unsafe sync {
     take(&LOCK_Y, "waiters bit")
     print("SOS lockword: waiters bit: W took the lock")
     LOCK_Y.give()
+}
+
+// -----------------------------------------------------------------------------
+// The hand-off's rounds
+// -----------------------------------------------------------------------------
+
+/// An Event and a Waiter attached to it: a thread parks on the Waiter until
+/// another signals the Event.
+struct Gate {
+    event: Event,
+    waiter: Waiter,
+}
+
+extension Gate: NoCopy {}
+
+func gate() -> Result<Gate, SosStatus> {
+    let event = try sosmain.context().process().event_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &event, key: 1)
+    return Gate(event: move event, waiter: move waiter)
+}
+
+func gate_at(gate: &var Gate) unsafe -> UInt {
+    ((&var gate) as UnsafePointer<Gate>) as UInt
+}
+
+/// Park on `GATE` until it is signalled.
+func pass(who: String) unsafe sync {
+    let g = GATE as UnsafePointer<Gate>
+    let _ = try g[0].waiter.wait() catch {
+        panic("SOS lockword: {}: the gate's wait was refused: {}", who, error)
+    }
+}
+
+/// The address of `lock`'s word.
+func word_of(lock: &Lock) unsafe -> UInt {
+    (lock as UnsafePointer<Lock>) as UInt
+}
+
+/// The word of the lock at `at`.
+func word_at(at: UInt) unsafe -> UInt {
+    (at as UnsafePointer<UInt>)[0]
+}
+
+/// Take the lock at `at` as `Lock.take` does, and answer how many times the
+/// kernel answered a wait for it.
+func counted_take(at: UInt, who: String) unsafe sync -> Int {
+    let word = at as UnsafePointer<Atomic<Int>>
+    let me = sos_thread_id()
+    var waits: Int = 0
+    while not word[0].compare_exchange(0, Int.from(truncating: me)) {
+        let status = sos_lock_wait(at)
+        if status != (SosStatus.Ok as UInt) {
+            panic("SOS lockword: {}: the wait answered {}", who, status)
+        }
+        waits = waits + 1
+        if (word_at(at) & ~LOCK_WAITERS_BIT) == me {
+            break
+        }
+    }
+    waits
+}
+
+// -----------------------------------------------------------------------------
+// NO BARGING
+// -----------------------------------------------------------------------------
+
+/// The gives and takes G makes while W waits.
+static BARGES: Int = 3
+
+func no_barging() -> Result<Void, SosStatus> {
+    let g = try spawn(barging_g, 0)
+    let w = try spawn(barging_w, 1)
+    try g.start(band: Priority.Low)
+    try w.start(band: Priority.Low)
+    try join(&g)
+    try join(&w)
+}
+
+func barging_g(arg: UInt) sync -> UInt {
+    take(&LOCK_G, "no barging")
+    __saw_rt_thread_yield()
+    var i: Int = 1
+    while i <= BARGES {
+        GIVES.store(i)
+        LOCK_G.give()
+        take(&LOCK_G, "no barging")
+        i = i + 1
+    }
+    LOCK_G.give()
+    0
+}
+
+func barging_w(arg: UInt) sync -> UInt {
+    print("SOS lockword: no barging: W waits for the lock G holds")
+    take(&LOCK_G, "no barging")
+    print("SOS lockword: no barging: W took the lock after G's give {}",
+          GIVES.load())
+    LOCK_G.give()
+    0
+}
+
+// -----------------------------------------------------------------------------
+// ONE WAKES
+// -----------------------------------------------------------------------------
+
+func one_wakes() unsafe -> Result<Void, SosStatus> {
+    var held = try gate()
+    GATE = gate_at(&var held)
+    var w1 = try spawn_with(one_w, 1, 1)
+    var w2 = try spawn_with(one_w, 2, 2)
+    var w3 = try spawn_with(one_w, 3, 3)
+    STARTS_W = address_of(&var w1)
+    STARTS_M = address_of(&var w2)
+    STARTS_X = address_of(&var w3)
+    let t = try spawn(one_t, 0)
+    try t.start(band: Priority.Low)
+    try join(&t)
+    try held.event.signal(bits: 1)
+    try join(&w3)
+    try join(&w2)
+    try join(&w1)
+    return
+}
+
+func one_t(arg: UInt) sync -> UInt {
+    one_t_body()
+    0
+}
+
+func one_t_body() unsafe sync {
+    take(&LOCK_C, "one wakes")
+    start_at(STARTS_W, Priority.High, "one wakes")
+    start_at(STARTS_M, Priority.Rt0, "one wakes")
+    start_at(STARTS_X, Priority.Rt1, "one wakes")
+    LOCK_C.give()
+}
+
+/// W1, W2 or W3: take the lock, counting the answers, and report them and
+/// whether the word kept the bit; W3 parks on the gate while it holds it.
+func one_w(which: UInt) sync -> UInt {
+    one_w_body(which)
+    0
+}
+
+func one_w_body(which: UInt) unsafe sync {
+    let at = word_of(&LOCK_C)
+    let waits = counted_take(at, "one wakes")
+    print("SOS lockword: one wakes: W{} took the lock, waits answered: {}",
+          which, waits)
+    print("SOS lockword: one wakes: W{} holds the word with the bit: {}",
+          which, (word_at(at) & LOCK_WAITERS_BIT) != 0)
+    if which == 3 {
+        pass("one wakes")
+    }
+    LOCK_C.give()
+}
+
+// -----------------------------------------------------------------------------
+// TIE
+// -----------------------------------------------------------------------------
+
+/// `TIE`, or with `low_first` `TIE LOW`: A, made first and so in the lower
+/// slot, parks second or first.
+func tie(low_first: Bool) unsafe -> Result<Void, SosStatus> {
+    let base: UInt = if low_first { 2 } else { 0 }
+    var a = try spawn_with(tie_w, base + 1, 1)
+    var b = try spawn_with(tie_w, base + 2, 2)
+    if low_first {
+        STARTS_W = address_of(&var a)
+        STARTS_M = address_of(&var b)
+    } else {
+        STARTS_W = address_of(&var b)
+        STARTS_M = address_of(&var a)
+    }
+    let t = try spawn(tie_t, 0)
+    try t.start(band: Priority.Low)
+    try join(&t)
+    try join(&b)
+    try join(&a)
+}
+
+func tie_t(arg: UInt) sync -> UInt {
+    tie_t_body()
+    0
+}
+
+func tie_t_body() unsafe sync {
+    take(&LOCK_T, "tie")
+    start_at(STARTS_W, Priority.High, "tie")
+    start_at(STARTS_M, Priority.High, "tie")
+    __saw_rt_thread_yield()
+    LOCK_T.give()
+}
+
+/// A (1) or B (2) of `TIE`, A (3) or B (4) of `TIE LOW`.
+func tie_w(which: UInt) sync -> UInt {
+    take(&LOCK_T, "tie")
+    if which == 1 {
+        print("SOS lockword: tie: A took the lock")
+    } else if which == 2 {
+        print("SOS lockword: tie: B took the lock")
+    } else if which == 3 {
+        print("SOS lockword: tie low: A took the lock")
+    } else {
+        print("SOS lockword: tie low: B took the lock")
+    }
+    LOCK_T.give()
+    0
+}
+
+// -----------------------------------------------------------------------------
+// EARLY END
+// -----------------------------------------------------------------------------
+
+func early_end() unsafe -> Result<Void, SosStatus> {
+    var ended = try gate()
+    GATE = gate_at(&var ended)
+    var w = try spawn(early_w, 1)
+    var e = try spawn(early_e, 2)
+    STARTS_W = address_of(&var w)
+    STARTS_M = address_of(&var e)
+    let t = try spawn(early_t, 0)
+    try t.start(band: Priority.Low)
+    try join(&t)
+    try join(&w)
+    try ended.event.signal(bits: 1)
+    try join(&e)
+}
+
+func early_t(arg: UInt) sync -> UInt {
+    early_t_body()
+    0
+}
+
+func early_t_body() unsafe sync {
+    take(&LOCK_E, "early end")
+    start_at(STARTS_W, Priority.High, "early end")
+    start_at(STARTS_M, Priority.Rt1, "early end")
+    let woke = sos_thread_wake(E_ID)
+    if woke != (SosStatus.Ok as UInt) {
+        panic("SOS lockword: early end: T's wake of E answered {}", woke)
+    }
+    print("SOS lockword: early end: T gives the lock back")
+    LOCK_E.give()
+}
+
+func early_w(arg: UInt) sync -> UInt {
+    early_w_body()
+    0
+}
+
+func early_w_body() unsafe sync {
+    take(&LOCK_E, "early end")
+    let word = word_at(word_of(&LOCK_E))
+    print("SOS lockword: early end: W took the lock, the word W's ID alone: {}",
+          word == sos_thread_id())
+    LOCK_E.give()
+}
+
+func early_e(arg: UInt) sync -> UInt {
+    early_e_body()
+    0
+}
+
+func early_e_body() unsafe sync {
+    E_ID = sos_thread_id()
+    E_WORD = NEVER
+    let at = ((&var E_WORD) as UnsafePointer<UInt64>) as UInt
+    let registered = sos_wait_word(at, NO_CLOCK)
+    if registered != (SosStatus.Ok as UInt) {
+        panic("SOS lockword: early end: E's wait word was refused: {}",
+              registered)
+    }
+    let answer = match LOCK_E.take() {
+        case Ok(_) -> "Ok",
+        case Err(e) -> {
+            match e {
+                case Woken -> "Woken",
+                case _ -> "another status",
+            }
+        },
+    }
+    let _ = sos_wait_word(0, NO_CLOCK)
+    print("SOS lockword: early end: E's take answered {}", answer)
+    pass("early end")
 }

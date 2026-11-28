@@ -7,10 +7,11 @@
 //! and giving back one nobody waits for are a compare-and-swap each, with no
 //! trap. A thread that finds the lock held parks in the kernel
 //! (`LOCK_WAIT_OP`), which sets the bit and raises the holder to the waiter's
-//! level until it gives the lock back; a give that finds the bit set swaps
-//! the word to 0 and traps once (`LOCK_WAKE_OP`) to answer the waiters. Both
-//! are made with no handle, so every thread can take a lock, one with no
-//! Thread handle of its own included.
+//! level until it gives the lock back; a give that finds the bit set traps
+//! once (`LOCK_HAND_OFF_OP`), and the kernel gives the lock to the highest
+//! waiter, the longest waiting of those, which runs holding it. Both are
+//! made with no handle, so every thread can take a lock, one with no Thread
+//! handle of its own included.
 //!
 //! A thread's identity here is its ID, which its block keeps, read once at
 //! the thread's start (every thread a `main` program or `thread_create(run:)`
@@ -83,12 +84,14 @@ extension Lock {
         checked(sos_lock_take(self.address()))
     }
 
-    /// Give the lock back, answering the threads waiting for it. Giving back
-    /// a lock the calling thread does not hold panics.
+    /// Give the lock back. While threads wait for it, the highest of them,
+    /// and of those the one that waited longest, holds it when it runs, and
+    /// no other thread can take it before. Giving back a lock the calling
+    /// thread does not hold panics.
     public func give(&self) {
         let status = sos_lock_give(self.address())
         if status != STATUS_OK {
-            panic("sos: Lock.give: the kernel refused the wake: {}", status)
+            panic("sos: Lock.give: the kernel refused the hand-off: {}", status)
         }
     }
 
@@ -100,12 +103,13 @@ extension Lock {
 
 /// Take the lock whose word is at `lock` (spec §7): swap the word from 0 to
 /// the caller's ID, and while another thread holds it, wait in the kernel
-/// (`sos_lock_wait`), which sets the waiters bit and raises the holder, then
-/// swap again. Answers `SosStatus.Ok` once the caller holds it,
-/// `SosStatus.Revoked` when its holder exited holding it, and, on a wakeable
-/// wait word, `SosStatus.Woken` or `SosStatus.TimedOut` without it, as
-/// `sos_lock_wait` answers them. Taking a lock the caller holds ends the
-/// process.
+/// (`sos_lock_wait`), which sets the waiters bit and raises the holder. A
+/// wait answered `Ok` with the caller's own ID in the word was a hand-off,
+/// and the caller holds the lock; any other `Ok` swaps again. Answers
+/// `SosStatus.Ok` once the caller holds it, `SosStatus.Revoked` when its
+/// holder exited holding it, and, on a wakeable wait word, `SosStatus.Woken`
+/// or `SosStatus.TimedOut` without it, as `sos_lock_wait` answers them.
+/// Taking a lock the caller holds ends the process.
 @export("sos_lock_take")
 public func sos_lock_take(lock: UInt) unsafe -> UInt {
     lock_take(lock)
@@ -113,8 +117,8 @@ public func sos_lock_take(lock: UInt) unsafe -> UInt {
 
 /// Give back the lock whose word is at `lock` (spec §7): swap the word from
 /// the caller's ID to 0 with no trap, or, when the kernel has set the waiters
-/// bit, from the caller's ID with the bit to 0 and then trap once to answer
-/// the waiters (`sos_lock_wake`). Answers `SosStatus.Ok`. Giving back a lock
+/// bit, trap once (`sos_lock_hand_off`), and the kernel gives the lock to the
+/// highest thread waiting for it. Answers `SosStatus.Ok`. Giving back a lock
 /// the caller does not hold panics.
 ///
 /// Only the kernel sets the bit, and only in a word naming the holder, so a

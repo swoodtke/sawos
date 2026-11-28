@@ -502,10 +502,13 @@ func rt_dealloc(ptr: UnsafePointer<Int8>, size: UInt, align: UInt) unsafe {
 // compare-and-swap each with no trap. A thread that finds the lock held
 // parks through the `sos_rt_lock_wait` hook, which sets the bit, raises the
 // holder to the waiter's level and answers when the holder gives the lock
-// back; the last give of a lock whose bit is set swaps the word to 0 and
-// answers its waiters through `sos_rt_lock_wake`. Every waiter parks, a
-// thread with no block included. This is `sos.Lock`'s protocol, written here
-// because `sos` sits above this module.
+// back; the last give of a lock whose bit is set traps through
+// `sos_rt_lock_hand_off`, and the kernel gives the lock to the highest
+// waiter, writing its ID into the word, and answers that waiter alone. A
+// waiter answered `Ok` finds its own ID in the word when it was handed the
+// lock, and swaps again otherwise. Every waiter parks, a thread with no
+// block included. This is `sos.Lock`'s protocol, written here because `sos`
+// sits above this module.
 //
 // The recursion depth is this module's, and only the holder touches it: a
 // thread that finds its own ID in the word, the bit aside, counts a take,
@@ -518,7 +521,7 @@ func rt_dealloc(ptr: UnsafePointer<Int8>, size: UInt, align: UInt) unsafe {
 // holder, and the report goes on without the lock, once.
 //
 // The kernel answers the wait with a refusal, being one context that never
-// finds the lock held by another, and the wake with nothing.
+// finds the lock held by another, and the hand-off with nothing.
 //
 // The ABI's claim priority (a claim is served before plain writes) and its
 // bound on a claim's wait are not kept: the only claimer is the panic sink,
@@ -527,7 +530,7 @@ func rt_dealloc(ptr: UnsafePointer<Int8>, size: UInt, align: UInt) unsafe {
 extern "C" {
     func sos_rt_thread_id() -> Int
     func sos_rt_lock_wait(lock: UInt) -> UInt
-    func sos_rt_lock_wake(lock: UInt) -> UInt
+    func sos_rt_lock_hand_off(lock: UInt) -> UInt
 }
 
 /// The runtime's answer to std's thread-yield seam, which a `SpinLock` calls
@@ -582,6 +585,12 @@ public func rt_output_lock() unsafe {
             output_revoked()
             return
         }
+        if (OUTPUT.load() & ~waiters_bit()) == me {
+            break
+        }
+        // The wait answered without parking: the lock was given back
+        // between this thread's swap and its trap, which takes this thread
+        // preempted there, by a tick or an interrupt, or a second core.
     }
     OUTPUT_DEPTH.store(1)
 }
@@ -594,9 +603,10 @@ func output_revoked() {
     }
 }
 
-/// Give the output lock back once: the last give of a holder frees it, and
-/// answers the threads waiting for it when the kernel has set the waiters
-/// bit. A give by a thread that does not hold the lock changes nothing.
+/// Give the output lock back once: the last give of a holder frees it, or,
+/// when the kernel has set the waiters bit, has the kernel hand it to the
+/// highest waiter. A give by a thread that does not hold the lock changes
+/// nothing.
 @export("__saw_rt_output_unlock")
 public func rt_output_unlock() unsafe {
     let me = sos_rt_thread_id()
@@ -612,9 +622,9 @@ public func rt_output_unlock() unsafe {
     if OUTPUT.compare_exchange(me, 0) {
         return
     }
-    // Only the kernel changes a held word, and only to set the bit.
-    let _ = OUTPUT.compare_exchange(me | waiters_bit(), 0)
-    let _ = sos_rt_lock_wake(output_word())
+    // Only the kernel changes a held word, and only to set the bit, so the
+    // word is the holder's ID with the bit, which the hand-off expects.
+    let _ = sos_rt_lock_hand_off(output_word())
 }
 
 // -----------------------------------------------------------------------------

@@ -556,17 +556,20 @@ func ready_sibling(t: ThreadIndex, p: Int) -> Bool {
 // top bit) set by the kernel once a thread waits. The process takes and gives
 // back a lock nobody waits for with compare-and-swaps and no trap; the kernel
 // sees a lock only when a thread finds it held (`LOCK_WAIT_OP`) and when a
-// holder gives it back with the bit set (`LOCK_WAKE_OP`).
+// holder gives it back with the bit set (`LOCK_HAND_OFF_OP`).
 //
 // The kernel keeps no record per lock. A thread parked on one names the lock
-// (`ThreadSlot.lock_at`) and the holder its word resolved to
-// (`ThreadSlot.lock_holder`), and a thread's level is the highest of its base
-// level and the levels of the threads parked naming it as their holder. A
-// wait raises the holder to the waiter's level, and the holder of whatever
-// lock that holder is parked on, and so on along the chain; a wake answers
-// the lock's waiters and brings each holder they named back to what its
-// remaining waiters owe it. Every thread involved is of one process, so a
-// thread is never raised above a level its own process's map gives.
+// (`ThreadSlot.lock_at`), the holder its word resolved to
+// (`ThreadSlot.lock_holder`) and when it parked (`ThreadSlot.lock_seq`), and
+// a thread's level is the highest of its base level and the levels of the
+// threads parked naming it as their holder. A wait raises the holder to the
+// waiter's level, and the holder of whatever lock that holder is parked on,
+// and so on along the chain. A hand-off gives the lock to one waiter, the
+// highest and then the longest parked, in the word and in the slots: the
+// others stay parked naming it, and the giver comes back to what its
+// remaining waiters on other locks owe it. Every thread involved is of one
+// process, so a thread is never raised above a level its own process's map
+// gives.
 //
 // No wait closes a cycle: the wait's walk refuses one that would come back to
 // the caller, and one that would pass `LOCK_CHAIN_MAX` holders, as the
@@ -598,31 +601,85 @@ func lock_unpark(w: ThreadIndex, result: SyscallResult) unsafe {
     ready_push(w)
 }
 
-/// `LOCK_WAKE_OP`'s work: answer `Ok` to every thread of process `p`
-/// parked on the lock at user address `addr`, in slot order, and bring each
-/// holder one of them named back to what its remaining waiters owe it.
-///
-/// Every waiter is answered, not only those naming the caller: the caller's
-/// give swapped the word to 0, waiters bit and all, so a thread left parked
-/// would never be answered. One parked behind a thread that took the lock
-/// between the caller's give and its trap finds it held again and waits
-/// again, raising that holder anew.
-public(package) func lock_wake(p: Int, addr: UInt) {
+/// Whether thread `w` is parked on the lock at user address `addr` of process
+/// `p`. A park that ended early, at its deadline or at a wake, names no
+/// holder.
+func parked_on(w: ThreadIndex, p: Int, addr: UInt) -> Bool {
+    borrow var waiter = threads().at(w) {
+        if waiter.lock_holder == 0 || waiter.lock_at != addr ||
+           waiter.process != p {
+            return false
+        }
+        match waiter.state {
+            case Blocked -> true,
+            case _ -> false,
+        }
+    }
+}
+
+/// The thread a hand-off of the lock at user address `addr` of process `p`
+/// gives it to, and whether other threads stay parked on it: of the threads
+/// parked there, the one at the highest level, and of those the one that
+/// parked first (`lock_seq`). `NO_THREAD` when none is parked.
+public(package) func lock_next_holder(p: Int,
+                                      addr: UInt) -> (ThreadIndex, Bool) {
+    var next = NO_THREAD
+    var level: UInt8 = 0
+    var seq: UInt64 = 0
+    var parked: Int = 0
     var w: Int = 0
     while w < threads().capacity() {
-        let holder = borrow var waiter = threads().at(ThreadIndex(w)) {
-            if waiter.lock_holder != 0 && waiter.lock_at == addr && waiter.process == p {
-                ThreadIndex(waiter.lock_holder - 1)
-            } else {
-                NO_THREAD
+        if parked_on(ThreadIndex(w), p, addr) {
+            parked = parked + 1
+            let (l, s) = borrow var waiter = threads().at(ThreadIndex(w)) {
+                (waiter.level, waiter.lock_seq)
             }
-        }
-        if holder != NO_THREAD {
-            lock_unpark(ThreadIndex(w), op_ok())
-            lock_recompute(holder)
+            if next == NO_THREAD || l > level || (l == level && s < seq) {
+                next = ThreadIndex(w)
+                level = l
+                seq = s
+            }
         }
         w = w + 1
     }
+    (next, parked > 1)
+}
+
+/// `LOCK_HAND_OFF_OP`'s work once the word names `next`: answer `next`, the
+/// thread `lock_next_holder` chose, `Ok` as the lock's holder and ready it,
+/// and move every thread still parked on the lock to `next` as their holder.
+/// Then each level is brought to what it is owed: `next`'s, which those
+/// waiters now raise, and the caller's, `giver`'s, which they no longer do.
+///
+/// A waiter, `next` or one still parked, that named a holder other than
+/// `giver`, which only a word the process wrote by hand can leave, has that
+/// holder recomputed too, since it raises it no longer.
+///
+/// `unsafe` though it names nothing unsafe: `next` must be parked on the
+/// lock at `addr`.
+public(package) func lock_hand_off(p: Int, addr: UInt, giver: ThreadIndex,
+                                   next: ThreadIndex) unsafe {
+    let named = ThreadIndex(threads().at(next).lock_holder - 1)
+    lock_unpark(next, op_ok())
+    var w: Int = 0
+    while w < threads().capacity() {
+        if parked_on(ThreadIndex(w), p, addr) {
+            let was = borrow var waiter = threads().at(ThreadIndex(w)) {
+                let old = ThreadIndex(waiter.lock_holder - 1)
+                waiter.lock_holder = next + 1
+                old
+            }
+            if was != giver {
+                lock_recompute(was)
+            }
+        }
+        w = w + 1
+    }
+    if named != giver {
+        lock_recompute(named)
+    }
+    lock_recompute(next)
+    lock_recompute(giver)
 }
 
 /// Answer every thread parked on a lock thread `slot` holds with `Revoked`:
@@ -741,7 +798,7 @@ func invalidate_thread(t: ThreadIndex, p: Int) unsafe {
                             call_claim: 0, call_word: 0,
                             call_src: 0, call_len: 0,
                             latency_irq: 0, latency_from: 0, lock_at: 0,
-                            lock_holder: 0, wait_word: 0,
+                            lock_holder: 0, lock_seq: 0, wait_word: 0,
                             wait_clock: false, wake_latched: false,
                             park_wakeable: false, park_deadline: UInt64.max,
                             refs: refs,
@@ -1821,10 +1878,10 @@ public func kernel_lock_wait(lock: UInt) -> UInt {
     1
 }
 
-/// The kernel's answer to `sosrt`'s lock wake hook: nothing, because nothing
-/// ever waits on the kernel's output lock.
-@export("sos_rt_lock_wake")
-public func kernel_lock_wake(lock: UInt) -> UInt {
+/// The kernel's answer to `sosrt`'s lock hand-off hook: nothing, because
+/// nothing ever waits on the kernel's output lock.
+@export("sos_rt_lock_hand_off")
+public func kernel_lock_hand_off(lock: UInt) -> UInt {
     0
 }
 

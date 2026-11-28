@@ -41,20 +41,30 @@
 //              thread takes it and starts W, at its own level, and yields: W
 //              finds it held and waits, and the kernel's swap sets the
 //              waiters bit there, since a lock is one word and nothing past
-//              it is read or written. This thread's give answers W, which
-//              takes the lock and gives it back. The word is the arena's, and
-//              is put back after
+//              it is read or written. This thread's give hands the lock to
+//              W, the kernel writing W's ID there, and W gives it back. The
+//              word is the arena's, and is put back after
 //   OWN BIT    a wait whose word is this thread's ID with the waiters bit:
 //              the `BadState` fault, the bit aside
 //   BIT ALONE  a wait whose word is the waiters bit alone, which names no
 //              thread: the `BadArg` fault
-//   WAKE READONLY  a wake for a word inside a string literal: the
+//   HAND-OFF READONLY  a hand-off for a word inside a string literal: the
 //              `BadBuffer` fault
-//   WAKE UNALIGNED  a wake one byte past a word: the `BadAlign` fault
-//   FOREIGN WAKE  a wake at the address under `TAG_ADDR`, in memory its
-//              launcher shares with it, where a thread of its launcher waits
-//              on a lock at the same physical words: `Ok`, and the launcher's
-//              thread stays parked
+//   HAND-OFF UNALIGNED  a hand-off one byte past a word: the `BadAlign`
+//              fault
+//   HAND-OFF FREE  a hand-off of a free lock, its word 0: the `BadState`
+//              fault, since the caller does not hold it
+//   HAND-OFF NO BIT  a hand-off of a lock this thread holds with the waiters
+//              bit clear: the `BadState` fault, since only a word with the
+//              bit is handed off
+//   FOREIGN HAND-OFF  a hand-off at the address under `TAG_ADDR`, in memory
+//              its launcher shares with it, where a thread of its launcher
+//              waits on a lock at the same physical words. The word, its
+//              launcher's main thread's ID with the bit, is put aside, and
+//              this thread's own ID with the bit written in its place for the
+//              hand-off: `Ok`, the word 0, since no thread of this process
+//              waits there, and the launcher's thread stays parked. The
+//              launcher's word is put back after
 //   RAW THREAD  L (`Low`), with no block, takes A through the kernel's ID
 //              and starts W (`Rt0`) and M (`High`). W waits for A, which
 //              raises L to 4, so M's start does not take the processor from
@@ -83,7 +93,7 @@ import sos.{System, SosStatus, ThreadRight, ALL_RIGHTS, Priority,
             sos_process_exit, sos_process_thread_create, sos_event_receive,
             sos_handle_mint, sos_handle_release, sos_thread_start,
             sos_thread_start_band, sos_thread_join, sos_thread_exit,
-            sos_thread_id, sos_lock_wait, sos_lock_wake, sos_lock_take,
+            sos_thread_id, sos_lock_wait, sos_lock_hand_off, sos_lock_take,
             sos_lock_give, sos_process_stats, sos_event_signal,
             sos_process_thread_self, sos_thread_yield, LOCK_WAITERS_BIT}
 
@@ -104,8 +114,8 @@ static ROLE_FOREIGN: UInt = 9
 static ROLE_UNALIGNED: UInt = 10
 static ROLE_READONLY: UInt = 11
 static ROLE_LAST_WORD: UInt = 12
-static ROLE_WAKE_UNALIGNED: UInt = 13
-static ROLE_FOREIGN_WAKE: UInt = 14
+static ROLE_HAND_OFF_UNALIGNED: UInt = 13
+static ROLE_FOREIGN_HAND_OFF: UInt = 14
 static ROLE_RAW_THREAD: UInt = 15
 static ROLE_TORN: UInt = 16
 static ROLE_LAST_SLOT: UInt = 17
@@ -114,7 +124,9 @@ static ROLE_ID_AND_EXIT: UInt = 19
 static ROLE_ID_AND_PARK: UInt = 20
 static ROLE_OWN_BIT: UInt = 21
 static ROLE_BIT_ALONE: UInt = 22
-static ROLE_WAKE_READONLY: UInt = 23
+static ROLE_HAND_OFF_READONLY: UInt = 23
+static ROLE_HAND_OFF_FREE: UInt = 24
+static ROLE_HAND_OFF_NO_BIT: UInt = 25
 
 /// The threads `LAST SLOT` makes and never starts, below T.
 static FILLERS: Int = 5
@@ -585,10 +597,15 @@ func last_word_w_body() unsafe sync -> Never {
     while { }
 }
 
-/// `FOREIGN WAKE`.
-func foreign_wake() unsafe -> UInt {
-    let status = sos_lock_wake(ADDR)
-    print("SOS lockraw: foreign wake: the wake answered {}", status)
+/// `FOREIGN HAND-OFF`.
+func foreign_hand_off() unsafe -> UInt {
+    let shared = ADDR as UnsafePointer<UInt>
+    let kept = shared[0]
+    shared[0] = sos_thread_id() | LOCK_WAITERS_BIT
+    let status = sos_lock_hand_off(ADDR)
+    print("SOS lockraw: foreign hand-off: the hand-off answered {}, the word {}",
+          status, shared[0])
+    shared[0] = kept
     0
 }
 
@@ -644,14 +661,22 @@ func _start(boot_handle: UInt) unsafe {
     } else if ROLE == ROLE_BIT_ALONE {
         print("SOS lockraw: bit alone: a word holding the waiters bit alone")
         wait_for("bit alone", LOCK_WAITERS_BIT)
-    } else if ROLE == ROLE_WAKE_READONLY {
-        print("SOS lockraw: wake readonly: waking a word in a string literal")
-        let _ = sos_lock_wake(readonly_word())
-    } else if ROLE == ROLE_WAKE_UNALIGNED {
-        print("SOS lockraw: wake unaligned: waking a word one byte off")
-        let _ = sos_lock_wake(word() + 1)
-    } else if ROLE == ROLE_FOREIGN_WAKE {
-        code = foreign_wake()
+    } else if ROLE == ROLE_HAND_OFF_READONLY {
+        print("SOS lockraw: hand-off readonly: a word in a string literal")
+        let _ = sos_lock_hand_off(readonly_word())
+    } else if ROLE == ROLE_HAND_OFF_UNALIGNED {
+        print("SOS lockraw: hand-off unaligned: a word one byte off")
+        let _ = sos_lock_hand_off(word() + 1)
+    } else if ROLE == ROLE_HAND_OFF_FREE {
+        print("SOS lockraw: hand-off free: a word of 0")
+        own(0)
+        let _ = sos_lock_hand_off(word())
+    } else if ROLE == ROLE_HAND_OFF_NO_BIT {
+        print("SOS lockraw: hand-off no bit: this thread's ID without the bit")
+        own(sos_thread_id())
+        let _ = sos_lock_hand_off(word())
+    } else if ROLE == ROLE_FOREIGN_HAND_OFF {
+        code = foreign_hand_off()
     } else if ROLE == ROLE_RAW_THREAD {
         code = raw_thread(proc)
     } else if ROLE == ROLE_TORN {
