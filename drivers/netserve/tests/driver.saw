@@ -1,0 +1,134 @@
+// The driver's side: a UDP Recv held across the driver's end, or made after
+// it, answered Down; a driver gone before the link ever came up, which
+// readies the server so its clients are answered Down; frames rung for once
+// per event, however many; and a doorbell the pipe has no room for owed, not
+// waited for, and rung at the next event.
+
+import netserve.bench.{Bench, ECHO_PORT, peer_ip, static_setup}
+import netserve.fake.{jam, tx_rung}
+import sockproto.{SockBody, SockOp, SockStatus, if_status_reply, opened_reply}
+import netstack.{SocketAddr}
+import pktring.{SlotRange}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func refused(b: &Bench, k: Int, status: SockStatus) -> Bool {
+    b.answered(k) && b.reply_len(k) == 1 && b.status(k) == status as UInt8
+}
+
+func opened_id(b: &Bench, k: Int) -> UInt8 {
+    let f = b.reply(k)
+    let o = try! opened_reply(&f)
+    o.id
+}
+
+func echo() -> SocketAddr {
+    SocketAddr(addr: peer_ip(), port: ECHO_PORT)
+}
+
+/// A UDP `Recv` held when the driver goes, and one made after, are `Down`.
+func udp_recv_down() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let u = b.udp_open(0, 5000)
+    b.pump()
+    let id = opened_id(&b, u)
+    let held = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(b.pending(held), "a Recv with nothing kept is held")
+    b.cut_link()
+    b.tick(5000)
+    check(refused(&b, held, SockStatus.Down), "the driver gone, the held Recv is Down")
+    let after = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(refused(&b, after, SockStatus.Down), "and a Recv after it")
+}
+
+/// The driver gone before the link came up: the server is ready, so its
+/// clients are served, and an op that needs the interface is `Down`.
+func gone_before_link_up() {
+    var b = Bench(clients: 2, setup: static_setup(), started: false)
+    let a = b.attach(0)
+    b.pump()
+    check(not b.server.value().ready() && not b.answered(a),
+          "before the link is up, nothing is served")
+    b.cut_link()
+    check(b.server.value().ready(), "the driver gone, the server is ready")
+    check(b.answered(a) && b.status(a) == SockStatus.Ok as UInt8, "the Attach is answered")
+    var body = SockBody.empty()
+    var n = body.if_status()
+    let st = b.post(0, body, n)
+    var addr: [UInt8; 4] = [0; 4]
+    peer_ip().write(&var addr, 0)
+    var cb = SockBody.empty()
+    n = cb.tcp_connect(&addr, ECHO_PORT)
+    let c = b.post(0, cb, n)
+    let u = b.udp_open(0, 5000)
+    b.pump()
+    let sf = b.reply(st)
+    check(not (try! if_status_reply(&sf)).up, "IfStatus says down")
+    check(refused(&b, c, SockStatus.Down), "TcpConnect is Down")
+    let r = b.socket_op(0, SockOp.Recv, opened_id(&b, u))
+    b.pump()
+    check(refused(&b, r, SockStatus.Down), "a UDP Recv is Down")
+    b.gone(0)
+    b.gone(1)
+    check(b.server.value().idle(), "its clients gone, it is idle")
+}
+
+/// One `Send` of three datagrams rings `Tx` once.
+func doorbells_coalesced() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let u = b.udp_open(0, 5000)
+    b.pump()
+    let id = opened_id(&b, u)
+    let _ = b.send_text(0, id, echo(), "1")
+    b.pump()
+    let before = tx_rung(b.link)
+    let s1 = b.publish_text_datagram(0, echo(), "a")
+    let _ = b.publish_text_datagram(0, echo(), "b")
+    let s3 = b.publish_text_datagram(0, echo(), "c")
+    var body = SockBody.empty()
+    let n = body.send(id, SlotRange(first: s1.first, count: 3))
+    let k = b.post(0, body, n)
+    b.pump()
+    check(refused(&b, k, SockStatus.Ok) && s3.count == 1, "the Send of three")
+    check(tx_rung(b.link) == before + 1, "three frames, one Tx")
+}
+
+/// A `Tx` the pipe has no room for is owed: the frame goes out all the same,
+/// and the doorbell is rung at the next event.
+func doorbell_owed() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let u = b.udp_open(0, 5000)
+    b.pump()
+    let id = opened_id(&b, u)
+    let _ = b.send_text(0, id, echo(), "warm")
+    b.pump()
+    let before = tx_rung(b.link)
+    jam(b.link, true)
+    let _ = b.send_text(0, id, echo(), "jammed")
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(tx_rung(b.link) == before, "a Tx the pipe refuses is not rung")
+    check(b.answered(r), "and the frame went out, its echo back")
+    check(not b.server.value().driver_lost(), "a full pipe is no lost driver")
+    jam(b.link, false)
+    b.tick(100)
+    check(tx_rung(b.link) == before + 1, "the owed Tx is rung at the next event")
+}
+
+func main() {
+    udp_recv_down()
+    gone_before_link_up()
+    doorbells_coalesced()
+    doorbell_owed()
+}

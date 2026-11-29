@@ -22,6 +22,21 @@
 //!     tcp_echo `ping`, and a TCP echo server on port 7 for one connection:
 //!              the guest opens it, each segment of data is sent back as it
 //!              comes, and the guest's FIN is answered with the peer's
+//!     svc      what a stack serving applications meets: `dhcp`, `dns`, a
+//!              UDP echo on port 7 (each datagram sent back to its sender),
+//!              and `tcp_echo`, whose connection a guest's reset ends (`tcp
+//!              reset`) and whose SYN to any other port is refused with a
+//!              reset. A frame the guest sends again (an ARP request already
+//!              answered, a DHCP message of a transaction already answered, a
+//!              DNS query already answered, a TCP segment already taken) is
+//!              answered as the first was, and neither logged nor counted: a
+//!              guest with a clock retransmits when a host stall delays an
+//!              answer, and the log is the same whether it did or not. A
+//!              datagram `dial N` to port 7 has the peer open a TCP
+//!              connection of its own to the guest's port N, from
+//!              `DIAL_PORT`: once the handshake is done it sends the guest's
+//!              sender the datagram `dialed`, and a reset from the guest ends
+//!              it (`tcp dial reset`)
 //!
 //! Anything else a script handles is logged as `peer: unexpected: ...`,
 //! naming what was wrong. Frames are written and checked with this file's
@@ -79,6 +94,11 @@ static TCP_ACK: UInt = 0x10
 /// The echo server's initial sequence number, the window it offers and the
 /// segment size it states on its SYN,ACK.
 public static ECHO_ISS: UInt = 0x0100_0000
+
+/// The port the peer's own connection to the guest comes from, and its
+/// initial sequence number.
+public static DIAL_PORT: UInt = 40000
+public static DIAL_ISS: UInt = 0x0200_0000
 static ECHO_WINDOW: UInt = 8192
 static ECHO_MSS: UInt = 1460
 
@@ -96,7 +116,8 @@ public enum Script {
     case Dhcp,
     case DhcpRetry,
     case Dns,
-    case TcpEcho
+    case TcpEcho,
+    case Svc
 }
 
 extension Script {
@@ -111,6 +132,7 @@ extension Script {
         if name.equals("dhcp_retry") { return Script.DhcpRetry }
         if name.equals("dns") { return Script.Dns }
         if name.equals("tcp_echo") { return Script.TcpEcho }
+        if name.equals("svc") { return Script.Svc }
         None
     }
 
@@ -119,6 +141,7 @@ extension Script {
         match self {
             case Dhcp -> true,
             case DhcpRetry -> true,
+            case Svc -> true,
             case _ -> false,
         }
     }
@@ -135,6 +158,7 @@ extension Script {
     func serves_dns(&self) -> Bool {
         match self {
             case Dns -> true,
+            case Svc -> true,
             case _ -> false,
         }
     }
@@ -172,6 +196,17 @@ extension Script {
     func echoes_tcp(&self) -> Bool {
         match self {
             case TcpEcho -> true,
+            case Svc -> true,
+            case _ -> false,
+        }
+    }
+
+    /// Whether the script echoes UDP datagrams to port 7, answers a frame
+    /// sent again without a line, and takes a guest's reset as the end of
+    /// its TCP connection.
+    func serves_sockets(&self) -> Bool {
+        match self {
+            case Svc -> true,
             case _ -> false,
         }
     }
@@ -189,6 +224,27 @@ enum EchoState {
     case LastAck,
     /// The peer's FIN acknowledged.
     case Closed
+}
+
+/// Where the peer's own connection to the guest is.
+enum DialState {
+    /// None asked for.
+    case Idle,
+    /// The SYN sent.
+    case SynSent,
+    /// The handshake done.
+    case Established,
+    /// The guest reset it.
+    case Reset
+}
+
+/// The peer's own connection to the guest: the guest's port, the sequence
+/// number expected from it, and where the `dialed` datagram goes.
+struct Dial {
+    state: DialState,
+    port: UInt,
+    rcv_nxt: UInt,
+    notify_port: UInt,
 }
 
 /// The echo server's connection: the guest's port, and the next sequence
@@ -229,20 +285,71 @@ extension Handled {
 public struct Peer {
     script: Script,
     frames: Int,
+    /// The frames a guest sent again, which `svc` does not count.
+    repeats: Int,
     /// The DISCOVERs heard.
     discovers: Int,
     echo: Echo,
+    dial: Dial,
+    /// What `svc` has answered once: each ARP sender's address, each DHCP
+    /// message's type and transaction id, each DNS query's id, and each SYN
+    /// to a closed port by its ports and sequence number.
+    arp_seen: Seen,
+    dhcp_seen: Seen,
+    dns_seen: Seen,
+    syn_seen: Seen,
+}
+
+/// The most of one kind `svc` remembers answering: past it a frame is
+/// answered and logged as a first.
+static SEEN_MAX: Int = 32
+
+/// What `svc` has answered once, of one kind.
+struct Seen {
+    items: [UInt; SEEN_MAX],
+    count: Int,
+}
+
+extension Seen {
+    static func none() -> Seen {
+        Seen(items: [0; SEEN_MAX], count: 0)
+    }
+}
+
+/// Whether `seen` holds `x`, which it is given when it does not: a frame of
+/// `svc` answered before.
+func seen_before(seen: &var Seen, x: UInt) -> Bool {
+    var i = 0
+    while i < seen.count {
+        if seen.items[i] == x { return true }
+        i = i + 1
+    }
+    if seen.count < SEEN_MAX {
+        seen.items[seen.count] = x
+        seen.count = seen.count + 1
+    }
+    false
 }
 
 extension Peer {
     public init(script: Script) -> Peer {
-        Peer(script: script, frames: 0, discovers: 0,
-             echo: Echo(state: EchoState.Listen, port: 0, rcv_nxt: 0, snd_nxt: 0))
+        Peer(script: script, frames: 0, repeats: 0, discovers: 0,
+             echo: Echo(state: EchoState.Listen, port: 0, rcv_nxt: 0, snd_nxt: 0),
+             dial: Dial(state: DialState.Idle, port: 0, rcv_nxt: 0, notify_port: 0),
+             arp_seen: Seen.none(), dhcp_seen: Seen.none(), dns_seen: Seen.none(),
+             syn_seen: Seen.none())
     }
 
-    /// The frames received so far.
+    /// The frames received so far, but those `svc` took as sent again.
     public func count(&self) -> Int {
-        self.frames
+        self.frames - self.repeats
+    }
+
+    /// A frame of `svc` sent again: answered by `out` as it was before, and
+    /// not counted or logged.
+    func repeated(&var self, out: &var Handled) {
+        self.repeats = self.repeats + 1
+        out.lines.clear()
     }
 
     /// What the peer says before any guest frame, when the harness says the
@@ -290,7 +397,7 @@ extension Peer {
         move out
     }
 
-    func arp(&self, frame: &Data, out: &var Handled) {
+    func arp(&var self, frame: &Data, out: &var Handled) {
         let n = frame.len()
         if n < ETHER_BYTES + ARP_BYTES {
             out.unexpected("an ARP frame of {n} bytes")
@@ -316,6 +423,9 @@ extension Peer {
         let tip = be32(&frame, 38)
         if sip == tip {
             out.line("arp announce {ip_text(sip)} at {mac_text(smac)}")
+            if self.script.serves_sockets() && seen_before(&var self.arp_seen, sip | (1 << 40)) {
+                self.repeated(&var out)
+            }
             return
         }
         if tip != PEER_IP {
@@ -337,6 +447,9 @@ extension Peer {
         out.reply(r)
         let who = "{ip_text(sip)} at {mac_text(smac)}"
         out.line("arp request for {ip_text(PEER_IP)} from {who}, answered")
+        if self.script.serves_sockets() && seen_before(&var self.arp_seen, sip) {
+            self.repeated(&var out)
+        }
     }
 
     func ipv4(&var self, frame: &Data, out: &var Handled) {
@@ -456,6 +569,18 @@ extension Peer {
             self.dns(&frame, at + 8, body - 8, src, sport, &var out)
             return
         }
+        if dport == ECHO_PORT && self.script.serves_sockets() {
+            if let n = dial_port(&frame, at + 8, body - 8) {
+                self.start_dial(src, sport, n, mac_at(&frame, 6), &var out)
+                return
+            }
+            var payload = Data()
+            put_from(&var payload, &frame, at + 8, body - 8)
+            out.reply(udp_datagram(mac_at(&frame, 6), src, ECHO_PORT, sport, &payload))
+            let bytes = body - 8
+            out.line("udp {bytes} bytes from {ip_text(src)}:{sport} to port 7, echoed")
+            return
+        }
         if not self.script.bursts() || dport != ECHO_PORT {
             out.unexpected("a UDP datagram to port {dport}")
             return
@@ -527,6 +652,15 @@ extension Peer {
             return
         }
         let who = mac_text(mac)
+        let again = self.script.serves_sockets() &&
+                    seen_before(&var self.dhcp_seen, (kind << 32) | xid)
+        self.dhcp_answer(kind, xid, flags, ciaddr, mac, requested, server, who, &var out)
+        if again { self.repeated(&var out) }
+    }
+
+    /// The answer to a DHCP message of type `kind`, as `dhcp` read it.
+    func dhcp_answer(&var self, kind: UInt, xid: UInt, flags: UInt, ciaddr: UInt, mac: UInt,
+                     requested: UInt, server: UInt, who: String, out: &var Handled) {
         if kind == 1 {
             self.discovers = self.discovers + 1
             if self.script.drops_first_discover() && self.discovers == 1 {
@@ -555,7 +689,7 @@ extension Peer {
     }
 
     /// A DNS query of `len` bytes at `at` in `frame`, from `src`:`sport`.
-    func dns(&self, frame: &Data, at: Int, len: Int, src: UInt, sport: UInt,
+    func dns(&var self, frame: &Data, at: Int, len: Int, src: UInt, sport: UInt,
              out: &var Handled) {
         if (be16(&frame, at + 2) & 0xF800) != 0 ||
            be16(&frame, at + 4) != 1 || be16(&frame, at + 6) != 0 {
@@ -640,6 +774,9 @@ extension Peer {
             out.line("dns query {name} from {who}, no such name")
         }
         out.reply(udp_datagram(mac_at(&frame, 6), src, DNS_PORT, sport, &r))
+        if self.script.serves_sockets() && seen_before(&var self.dns_seen, id) {
+            self.repeated(&var out)
+        }
     }
 }
 
@@ -747,15 +884,30 @@ extension Peer {
         }
         let sport = be16(&frame, at)
         let dport = be16(&frame, at + 2)
-        if dport != ECHO_PORT {
-            out.unexpected("a TCP segment to port {dport}")
-            return
-        }
         let seq = be32(&frame, at + 4)
         let ack = be32(&frame, at + 8)
         let flags = byte_at(&frame, at + 13)
         let data = body - offset
         let smac = mac_at(&frame, 6)
+        if self.script.serves_sockets() && dport == DIAL_PORT {
+            self.dialed(src, sport, seq, ack, flags, smac, &var out)
+            return
+        }
+        if dport != ECHO_PORT {
+            if self.script.serves_sockets() && flags == TCP_SYN && data == 0 {
+                // RFC 9293 §3.10.7.1: a SYN to no listener is reset, its
+                // sequence number acknowledged.
+                let segment = tcp_segment_from(dport, src, sport, 0, (seq + 1) & 0xFFFF_FFFF,
+                                               TCP_RST | TCP_ACK, false, &frame, 0, 0)
+                out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
+                out.line("tcp syn from {ip_text(src)}:{sport} to port {dport}, refused")
+                let syn = (dport << 48) | (sport << 32) | seq
+                if seen_before(&var self.syn_seen, syn) { self.repeated(&var out) }
+                return
+            }
+            out.unexpected("a TCP segment to port {dport}")
+            return
+        }
         match self.echo.state {
             case Listen -> {
                 if flags != TCP_SYN || data != 0 {
@@ -777,7 +929,16 @@ extension Peer {
             out.unexpected("a TCP segment from port {sport}")
             return
         }
+        if self.script.serves_sockets() && self.tcp_again(src, sport, seq, flags, data, smac,
+                                                          &var out) {
+            return
+        }
         if (flags & TCP_RST) != 0 {
+            if self.script.serves_sockets() {
+                self.echo.state = EchoState.Closed
+                out.line("tcp reset")
+                return
+            }
             out.unexpected("a TCP reset")
             return
         }
@@ -838,6 +999,45 @@ extension Peer {
     }
 }
 
+extension Peer {
+    /// Whether a segment from the guest is one the echo server took before,
+    /// sent again: a SYN it answered, or data or a FIN it acknowledged. Each
+    /// is answered as it was, and is not logged or counted.
+    func tcp_again(&var self, src: UInt, sport: UInt, seq: UInt, flags: UInt, data: Int,
+                   smac: UInt, out: &var Handled) -> Bool {
+        if (flags & TCP_RST) != 0 { return false }
+        let fin = (flags & TCP_FIN) != 0
+        let syn_again = flags == TCP_SYN && data == 0 &&
+                        ((seq + 1) & 0xFFFF_FFFF) == self.echo.rcv_nxt
+        var span = data as UInt
+        if fin { span = span + 1 }
+        let behind = (self.echo.rcv_nxt &- seq) & 0xFFFF_FFFF
+        let old = (flags & TCP_SYN) == 0 && span > 0 && behind != 0 && behind < 0x8000_0000 &&
+                  span <= behind
+        if not syn_again && not old { return false }
+        let none = Data()
+        let segment = match self.echo.state {
+            case SynReceived -> tcp_segment(src, sport, ECHO_ISS, self.echo.rcv_nxt,
+                                            TCP_SYN | TCP_ACK, true, &none, 0, 0),
+            case LastAck -> tcp_segment(src, sport, self.echo.snd_nxt - 1, self.echo.rcv_nxt,
+                                        TCP_FIN | TCP_ACK, false, &none, 0, 0),
+            case Closed -> tcp_segment(src, sport, self.echo.snd_nxt - 1, self.echo.rcv_nxt,
+                                       TCP_FIN | TCP_ACK, false, &none, 0, 0),
+            case _ -> tcp_segment(src, sport, self.echo.snd_nxt, self.echo.rcv_nxt, TCP_ACK,
+                                  false, &none, 0, 0),
+        }
+        if syn_again {
+            match self.echo.state {
+                case SynReceived -> {},
+                case _ -> { return false },
+            }
+        }
+        out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
+        self.repeated(&var out)
+        true
+    }
+}
+
 /// The checksum sum of a TCP segment of `len` bytes at `at`, with its
 /// pseudo-header; 0xFFFF when the segment's checksum field is good.
 func tcp_sum(frame: &Data, at: Int, len: Int, src: UInt, dst: UInt) -> UInt {
@@ -854,9 +1054,15 @@ func tcp_sum(frame: &Data, at: Int, len: Int, src: UInt, dst: UInt) -> UInt {
 /// and `len` bytes of `data` from `from`.
 func tcp_segment(dst: UInt, dport: UInt, seq: UInt, ack: UInt, flags: UInt,
                  mss: Bool, data: &Data, from: Int, len: Int) -> Data {
+    tcp_segment_from(ECHO_PORT, dst, dport, seq, ack, flags, mss, &data, from, len)
+}
+
+/// `tcp_segment` from the peer's port `sport`.
+func tcp_segment_from(sport: UInt, dst: UInt, dport: UInt, seq: UInt, ack: UInt, flags: UInt,
+                      mss: Bool, data: &Data, from: Int, len: Int) -> Data {
     let header = if mss { TCP_BYTES + 4 } else { TCP_BYTES }
     var seg = Data()
-    put16(&var seg, ECHO_PORT)
+    put16(&var seg, sport)
     put16(&var seg, dport)
     put32(&var seg, seq)
     put32(&var seg, ack)
@@ -877,6 +1083,103 @@ func tcp_segment(dst: UInt, dport: UInt, seq: UInt, ack: UInt, flags: UInt,
     put16(&var sealed, sum)
     put_from(&var sealed, &seg, 18, seg.len() - 18)
     sealed
+}
+
+extension Peer {
+    /// Opens the peer's own connection to the guest's `port` at `src`: its
+    /// SYN, from `DIAL_PORT`. `notify` is the port the `dialed` datagram
+    /// goes to.
+    func start_dial(&var self, src: UInt, notify: UInt, port: UInt, smac: UInt,
+                    out: &var Handled) {
+        let none = Data()
+        self.dial = Dial(state: DialState.SynSent, port: port, rcv_nxt: 0, notify_port: notify)
+        let syn = tcp_segment_from(DIAL_PORT, src, port, DIAL_ISS, 0, TCP_SYN, true, &none, 0, 0)
+        out.reply(ipv4_frame(smac, PROTO_TCP, src, &syn))
+        out.line("tcp dial to {ip_text(src)}:{port}")
+    }
+
+    /// A segment to `DIAL_PORT`: the guest's SYN,ACK, answered with the
+    /// handshake's ACK and the `dialed` datagram, or its reset. The SYN,ACK
+    /// again is answered again, quietly.
+    func dialed(&var self, src: UInt, sport: UInt, seq: UInt, ack: UInt, flags: UInt,
+                smac: UInt, out: &var Handled) {
+        if sport != self.dial.port {
+            out.unexpected("a TCP segment to port {DIAL_PORT} from port {sport}")
+            return
+        }
+        if (flags & TCP_RST) != 0 {
+            self.dial.state = DialState.Reset
+            out.line("tcp dial reset")
+            return
+        }
+        let synack = flags == (TCP_SYN | TCP_ACK) && ack == DIAL_ISS + 1
+        match self.dial.state {
+            case SynSent -> {
+                if not synack {
+                    out.unexpected("TCP flags {flags} on the dial's SYN")
+                    return
+                }
+                self.dial.rcv_nxt = (seq + 1) & 0xFFFF_FFFF
+                self.dial.state = DialState.Established
+                self.dial_ack(src, smac, &var out)
+                var payload = Data()
+                put_from_text(&var payload, "dialed")
+                out.reply(udp_frame(smac, src, self.dial.notify_port, &payload))
+                out.line("tcp dial established")
+            },
+            case Established -> {
+                if synack && ((seq + 1) & 0xFFFF_FFFF) == self.dial.rcv_nxt {
+                    self.dial_ack(src, smac, &var out)
+                    self.repeated(&var out)
+                    return
+                }
+                if (flags & (TCP_SYN | TCP_FIN)) != 0 {
+                    out.unexpected("TCP flags {flags} on the dial")
+                }
+            },
+            case _ -> out.unexpected("a TCP segment to port {DIAL_PORT}"),
+        }
+    }
+
+    /// The dial's ACK of what the guest sent.
+    func dial_ack(&self, src: UInt, smac: UInt, out: &var Handled) {
+        let none = Data()
+        let segment = tcp_segment_from(DIAL_PORT, src, self.dial.port, DIAL_ISS + 1,
+                                       self.dial.rcv_nxt, TCP_ACK, false, &none, 0, 0)
+        out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
+    }
+}
+
+/// The `N` of a payload `dial N`: decimal digits only, a port.
+func dial_port(frame: &Data, at: Int, len: Int) -> UInt? {
+    let prefix = "dial "
+    let plen = prefix.len()
+    if len <= plen {
+        return None
+    }
+    var i = 0
+    while i < plen {
+        if byte_at(&frame, at + i) != (prefix.byte_at(i) as UInt) {
+            return None
+        }
+        i = i + 1
+    }
+    var n: UInt = 0
+    while i < len {
+        let c = byte_at(&frame, at + i)
+        if c < 0x30 || c > 0x39 {
+            return None
+        }
+        n = n * 10 + (c - 0x30)
+        if n > 0xFFFF {
+            return None
+        }
+        i = i + 1
+    }
+    if n == 0 {
+        return None
+    }
+    n
 }
 
 /// The `N` of a payload `burst N`: decimal digits only, 1 to `BURST_MAX`.

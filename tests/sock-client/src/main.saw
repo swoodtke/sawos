@@ -1,0 +1,604 @@
+//! The applications of the `svc-net` cases: a `sockproto` client with no
+//! stack of its own, whose one application is a build input (`sockcase`).
+//! Each attaches to `svc-net` with a ring of its heap's, does its one thing
+//! against the network peer, prints what it sees and ends by itself. A step
+//! that does not come out as the application expects is a line naming it and
+//! exit 1. The applications:
+//!
+//!   - `udp_echo`   the interface's addresses, a UDP socket, a datagram to
+//!                  the peer's echo port and its echo back, and the close.
+//!   - `tcp_echo`   a TCP connection to the peer's echo port: a message
+//!                  written and read back, and the close.
+//!   - `tcp_dies`   the same connection and echo, and the process ends with
+//!                  the socket open.
+//!   - `refusals`   the protocol's refusals, each through `svc-net`, and on
+//!                  the second connection an `Attach` whose ring is shorter
+//!                  than its layout, which ends that connection alone.
+//!   - `driver_gone` in an image whose driver is gone before the link came
+//!                  up: the interface down, and `Down` for what needs it.
+//!   - `accept_dropped` a listener the peer connects to, and an `Accept` on
+//!                  it whose claim is dropped before `svc-net` takes it: the
+//!                  connection, which the application never learns of, is
+//!                  aborted, and its id is free.
+//!
+//! Every wait is a held call `svc-net` answers for something the peer sent,
+//! or a call it answers at once; nothing here reads the clock.
+
+import sos.{Heap, MapAccess, Mapping, PipeHandles, PipeInlet, PipeMsg, PipeReply,
+            SosStatus, PIPE_BODY_BYTES}
+import pktring.{Endpoint, Layout, RingError, SharedWindow, SlotRange}
+import sockproto
+import sockproto.{Frame, Name, Opened, SockBody, SockError, SockOp, SockStatus, attach_reply,
+                  datagram, empty_reply, if_status_reply, listening_reply, opened_reply,
+                  put_datagram_header, received_reply, resolved_reply}
+import sockcase.{name}
+import sosmain
+
+static_assert(sockproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+static TAG_SOCKETS: UInt = 2
+static TAG_SPARE: UInt = 3
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// The slots it asks for, each way.
+static SLOTS: UInt16 = 4
+
+/// A slot, as an array length.
+static SLOT: Int = 2048
+
+static_assert(sockproto.SLOT_BYTES == 2048, "a slot buffer is one slot")
+
+/// A page: what a heap share is made of, on every board.
+static PAGE: UInt = 0x1000
+
+/// The peer, and the port its echo servers answer on.
+func peer() -> [UInt8; 4] { [10, 0, 2, 2] }
+static ECHO_PORT: UInt16 = 7
+
+// =============================================================================
+// Words for the transcript
+// =============================================================================
+
+/// An address, dotted.
+struct AddrText {
+    addr: [UInt8; 4],
+}
+
+extension AddrText: Printable {
+    func format(&self, into: &var StringBuilder) {
+        var i = 0
+        while i < 4 {
+            if i > 0 { try! into.append(b: Byte(0x2E)) }
+            try! into.append(value: self.addr[i] as UInt)
+            i = i + 1
+        }
+    }
+}
+
+/// The first `len` bytes of a slot, as text.
+struct Text {
+    bytes: [UInt8; 64],
+    len: Int,
+}
+
+extension Text {
+    static func of(data: &[UInt8]) -> Text {
+        var t = Text(bytes: [0; 64], len: 0)
+        while t.len < data.len() && t.len < 64 {
+            t.bytes[t.len] = data[t.len]
+            t.len = t.len + 1
+        }
+        t
+    }
+
+    static func from(text: String) -> Text {
+        var t = Text(bytes: [0; 64], len: 0)
+        while t.len < text.len() && t.len < 64 {
+            t.bytes[t.len] = text.byte_at(t.len)
+            t.len = t.len + 1
+        }
+        t
+    }
+
+    func equals(&self, other: &Text) -> Bool {
+        if self.len != other.len { return false }
+        var i = 0
+        while i < self.len {
+            if self.bytes[i] != other.bytes[i] { return false }
+            i = i + 1
+        }
+        true
+    }
+}
+
+extension Text: Printable {
+    func format(&self, into: &var StringBuilder) {
+        var i = 0
+        while i < self.len {
+            try! into.append(b: Byte(self.bytes[i]))
+            i = i + 1
+        }
+    }
+}
+
+/// What stopped a step.
+enum Failure {
+    /// The pipe refused, `svc-net`'s end gone among others.
+    case Pipe(status: SosStatus),
+    /// `svc-net` refused, or answered what no reply can be.
+    case Sock(error: SockError),
+    /// The ring failed a check.
+    case Ring(error: RingError),
+}
+
+extension Failure: Printable {
+    func format(&self, into: &var StringBuilder) {
+        match self {
+            case Pipe(status) -> status.format(&var into),
+            case Sock(error) -> error.format(&var into),
+            case Ring(error) -> error.format(&var into),
+        }
+    }
+}
+
+func failed<E: Printable>(what: String, why: &E) -> Int {
+    print("SOS sockclient: {}: {}", what, why)
+    EXIT_FAILED
+}
+
+func failed_plainly(what: String) -> Int {
+    print("SOS sockclient: {}", what)
+    EXIT_FAILED
+}
+
+/// What a request was answered with: the refusal's words, or that it was
+/// accepted.
+func said<T>(what: String, r: Result<T, SockError>) {
+    match r {
+        case Ok(_) -> print("SOS sockclient: {}: accepted", what),
+        case Err(e) -> print("SOS sockclient: {}: {}", what, e),
+    }
+}
+
+/// What a request was answered with, when the answer is the pipe's own.
+func said_failure(what: String, r: Result<Frame, Failure>) {
+    match r {
+        case Ok(_) -> print("SOS sockclient: {}: answered", what),
+        case Err(e) -> print("SOS sockclient: {}: {}", what, e),
+    }
+}
+
+// =============================================================================
+// The connection
+// =============================================================================
+
+/// A reply's bytes, for the protocol's decoders.
+func frame_of(m: &PipeMsg) -> Result<Frame, Failure> {
+    try Frame(len: m.len, body: m.bytes) catch {
+        return Failure.Sock(SockError.Malformed(error))
+    }
+}
+
+/// A call on `inlet`: the request, and its reply decoded far enough for the
+/// protocol's own decoders.
+func call(inlet: &PipeInlet, body: &SockBody, n: UInt) -> Result<Frame, Failure> {
+    let reply = try inlet.send(body: &body.bytes, len: n) catch { return Failure.Pipe(error) }
+    let frame = try frame_of(&reply)
+    let _ = move reply
+    return frame
+}
+
+/// A held call's claim, answered: its reply decoded.
+func resolve(claim: PipeReply) -> Result<Frame, Failure> {
+    var c = move claim
+    let reply = try (move c).resolve() catch { return Failure.Pipe(error) }
+    let frame = try frame_of(&reply)
+    let _ = move reply
+    return frame
+}
+
+/// The application's connection to `svc-net`: its inlet, its end of the
+/// ring, and the ring's mapping.
+struct Conn {
+    inlet: PipeInlet,
+    end: Endpoint<SharedWindow>,
+    view: Mapping,
+}
+
+extension Conn: NoCopy {}
+
+extension Conn {
+    func call(&self, body: &SockBody, n: UInt) -> Result<Frame, Failure> {
+        call(&self.inlet, &body, n)
+    }
+
+    /// A request of `op` naming socket `id`: `Recv`, `Accept` or `Close`.
+    func socket_op(&self, op: SockOp, id: UInt8) -> Result<Frame, Failure> {
+        var body = SockBody.empty()
+        let n = body.raw(op as UInt8, 1)
+        body.bytes[1] = id
+        self.call(&body, n)
+    }
+
+    /// Writes `len` bytes of `slot` into the next `ToServer` slot, publishes
+    /// it and sends its `Send` for socket `id`.
+    func send_slot(&var self, id: UInt8, slot: &[UInt8; SLOT],
+                   len: UInt) -> Result<Void, Failure> {
+        let _ = try self.end.send(&slot, len) catch { return Failure.Ring(error) }
+        let range = try self.end.publish() catch { return Failure.Ring(error) }
+        var body = SockBody.empty()
+        let n = body.send(id, range)
+        let frame = try self.call(&body, n)
+        try empty_reply(&frame) catch { return Failure.Sock(error) }
+        return
+    }
+
+    /// `text` to socket `id`, as a datagram to `addr`'s `port` when `udp`.
+    func send_text(&var self, id: UInt8, udp: Bool, addr: [UInt8; 4], port: UInt16,
+                   text: &Text) -> Result<Void, Failure> {
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        var at = 0
+        if udp { at = put_datagram_header(&var slot, &addr, port) as Int }
+        var i = 0
+        while i < text.len {
+            slot[at + i] = text.bytes[i]
+            i = i + 1
+        }
+        self.send_slot(id, &slot, (at + text.len) as UInt)
+    }
+
+    /// `Recv` on socket `id`, waiting for its answer, and the slots it names
+    /// taken and given back: their bytes, a datagram's payload when `udp`, and
+    /// the last datagram's source.
+    func recv(&var self, id: UInt8, udp: Bool, got: &var Text,
+              from: &var [UInt8; 4]) -> Result<UInt16, Failure> {
+        let frame = try self.socket_op(SockOp.Recv, id)
+        let range = try received_reply(&frame) catch { return Failure.Sock(error) }
+        let _ = try self.end.poll() catch { return Failure.Ring(error) }
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        var k: UInt16 = 0
+        while k < range.count {
+            let n = try self.end.receive(&var slot) catch { return Failure.Ring(error) }
+            var at = 0
+            var len = n as Int
+            if udp {
+                let d = try datagram(&slot, n) catch {
+                    return Failure.Sock(SockError.Malformed(error))
+                }
+                from = d.addr
+                at = d.payload_at as Int
+                len = d.payload_len as Int
+            }
+            var i = 0
+            while i < len && got.len < 64 {
+                got.bytes[got.len] = slot[at + i]
+                got.len = got.len + 1
+                i = i + 1
+            }
+            k = k + 1
+        }
+        let _ = try self.end.release() catch { return Failure.Ring(error) }
+        return range.count
+    }
+}
+
+/// The window over a ring laid out as `shape` in a mapping at `at` of `len`
+/// bytes.
+func window_at(at: UInt, len: UInt, shape: &Layout) unsafe -> Result<SharedWindow, RingError> {
+    SharedWindow(at: at as UnsafePointer<UInt32>, len: len, layout: &shape)
+}
+
+/// `len` rounded up to whole pages.
+func pages(len: UInt) -> UInt {
+    (len + PAGE - 1) & ~(PAGE - 1)
+}
+
+/// `Attach` on `inlet` with a ring of `SLOTS` slots each way, laid out in a
+/// share of this process's heap and mapped here before it is given. Answers
+/// the connection, or the exit code.
+func attach(inlet: PipeInlet) -> Result<Conn, Int> {
+    let shape = try sockproto.layout(SLOTS, SLOTS) catch { return failed("the layout", &error) }
+    let memory = try Heap<0>().share(len: pages(shape.bytes())) catch {
+        return failed("the ring", &error)
+    }
+    let view = try sosmain.context().process().map(memory: &memory, access: RW) catch {
+        return failed("the ring's mapping", &error)
+    }
+    let at = try view.base() catch { return failed("the ring's base", &error) }
+    let len = try view.len() catch { return failed("the ring's length", &error) }
+    let window = try window_at(at, len, &shape) catch { return failed("the ring", &error) }
+    let end = Endpoint.client(window, shape)
+    var handles = PipeHandles.none()
+    handles.put(at: 0, memory: move memory)
+    var body = SockBody.empty()
+    let n = body.attach(SLOTS, SLOTS)
+    let reply = try inlet.send_with(body: &body.bytes, len: n, handles: &var handles) catch {
+        return failed("attach", &error)
+    }
+    let frame = try frame_of(&reply) catch { return failed("attach", &error) }
+    let counts = try attach_reply(&frame) catch { return failed("attach", &error) }
+    let _ = move reply
+    report_attached(counts.to_server, counts.to_client)
+    return Conn(inlet: move inlet, end: end, view: move view)
+}
+
+func report_attached(to_server: UInt16, to_client: UInt16) {
+    print("SOS sockclient: attached, slots {} and {}", to_server, to_client)
+}
+
+// =============================================================================
+// The program
+// =============================================================================
+
+/// The worker's stack: a slot is held at a few levels of a step, more than
+/// the main thread's stack holds.
+static WORK_STACK_WORDS: Int = 8192
+unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
+
+func work_stack_top() unsafe -> UInt {
+    let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+    base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Int {
+    let worker = try sosmain.context().process().thread_create(run: work, arg: 0,
+                                                             stack_top: work_stack_top()) catch {
+        return failed("the worker", &error)
+    }
+    try worker.start() catch { return failed("the worker's start", &error) }
+    let code = try worker.join() catch { return failed("the worker's end", &error) }
+    code as Int
+}
+
+/// The application, on the worker's stack. It ends the process itself,
+/// still holding its connections: `svc-net` hears of its end at the teardown,
+/// after the kernel's line for the exit.
+func work(arg: UInt) sync -> UInt {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_SOCKETS) else { return no_record(TAG_SOCKETS) as UInt }
+    guard let inlet = record.take_inlet() else { return no_record(TAG_SOCKETS) as UInt }
+    guard var spare_record = set.take(TAG_SPARE) else { return no_record(TAG_SPARE) as UInt }
+    guard let spare = spare_record.take_inlet() else { return no_record(TAG_SPARE) as UInt }
+    let code = application(move inlet, move spare) as UInt
+    try sosmain.context().process().exit(code) catch { return failed("exit", &error) as UInt }
+    code
+}
+
+func no_record(tag: UInt) -> Int {
+    print("SOS sockclient: no inlet under tag {}", tag)
+    EXIT_FAILED
+}
+
+func application(inlet: PipeInlet, spare: PipeInlet) -> Int {
+    let which = name()
+    if which.equals("refusals") { return refusals(move inlet, move spare) }
+    var conn = try attach(move inlet) catch { return error }
+    if which.equals("udp_echo") { return udp_echo(&var conn) }
+    if which.equals("tcp_echo") { return tcp_echo(&var conn, true) }
+    if which.equals("tcp_dies") { return tcp_echo(&var conn, false) }
+    if which.equals("driver_gone") { return driver_gone(&var conn) }
+    if which.equals("accept_dropped") { return accept_dropped(&var conn) }
+    print("SOS sockclient: no application named {}", which)
+    EXIT_FAILED
+}
+
+func report_interface(addr: [UInt8; 4], gateway: [UInt8; 4], dns: [UInt8; 4], mtu: UInt16) {
+    print("SOS sockclient: interface {} gateway {} dns {} mtu {}", AddrText(addr: addr),
+          AddrText(addr: gateway), AddrText(addr: dns), mtu)
+}
+
+func report_opened(kind: String, o: &Opened) {
+    print("SOS sockclient: {} socket {} on port {}", kind, o.id, o.port)
+}
+
+func report_echo(kind: String, from: [UInt8; 4], port: UInt16, text: &Text) {
+    print("SOS sockclient: {} echo from {}:{}: {}", kind, AddrText(addr: from), port, text)
+}
+
+func report_read(text: &Text) {
+    print("SOS sockclient: tcp read back: {}", text)
+}
+
+/// The interface, a UDP socket, a datagram to the peer's echo and its echo,
+/// and the close.
+func udp_echo(c: &var Conn) -> Int {
+    var body = SockBody.empty()
+    var n = body.if_status()
+    let sf = try c.call(&body, n) catch { return failed("if_status", &error) }
+    let st = try if_status_reply(&sf) catch { return failed("if_status", &error) }
+    if not st.up { return failed_plainly("the interface is down") }
+    report_interface(st.addr, st.gateway, st.dns, st.mtu)
+    n = body.udp_open(0)
+    let of = try c.call(&body, n) catch { return failed("udp_open", &error) }
+    let o = try opened_reply(&of) catch { return failed("udp_open", &error) }
+    report_opened("udp", &o)
+    let text = Text.from("hello over udp")
+    try c.send_text(o.id, true, peer(), ECHO_PORT, &text) catch { return failed("send", &error) }
+    var got = Text(bytes: [0; 64], len: 0)
+    var from: [UInt8; 4] = [0; 4]
+    let _ = try c.recv(o.id, true, &var got, &var from) catch { return failed("recv", &error) }
+    if not got.equals(&text) { return failed("the echo", &got) }
+    report_echo("udp", from, ECHO_PORT, &got)
+    let cf = try c.socket_op(SockOp.Close, o.id) catch { return failed("close", &error) }
+    try empty_reply(&cf) catch { return failed("close", &error) }
+    print("SOS sockclient: udp closed")
+    EXIT_OK
+}
+
+/// A TCP connection to the peer's echo, a message written and read back,
+/// and the close, or, unless `closes`, the end of the process with the
+/// socket open.
+func tcp_echo(c: &var Conn, closes: Bool) -> Int {
+    var body = SockBody.empty()
+    let to = peer()
+    let n = body.tcp_connect(&to, ECHO_PORT)
+    let of = try c.call(&body, n) catch { return failed("tcp_connect", &error) }
+    let o = try opened_reply(&of) catch { return failed("tcp_connect", &error) }
+    report_opened("tcp", &o)
+    let text = Text.from("hello over tcp")
+    try c.send_text(o.id, false, peer(), ECHO_PORT, &text) catch { return failed("send", &error) }
+    var got = Text(bytes: [0; 64], len: 0)
+    var from: [UInt8; 4] = [0; 4]
+    while got.len < text.len {
+        let _ = try c.recv(o.id, false, &var got, &var from) catch { return failed("recv", &error) }
+    }
+    if not got.equals(&text) { return failed("the echo", &got) }
+    report_read(&got)
+    if not closes {
+        print("SOS sockclient: leaving with the connection open")
+        return EXIT_OK
+    }
+    let cf = try c.socket_op(SockOp.Close, o.id) catch { return failed("close", &error) }
+    try empty_reply(&cf) catch { return failed("close", &error) }
+    print("SOS sockclient: tcp closed")
+    EXIT_OK
+}
+
+/// The protocol's refusals through `svc-net`, in its status order, each
+/// line saying what a request was answered.
+func refusals(inlet: PipeInlet, spare: PipeInlet) -> Int {
+    var body = SockBody.empty()
+    var n = body.if_status()
+    var f = try call(&inlet, &body, n) catch { return failed("if_status", &error) }
+    said("if_status before attach", if_status_reply(&f))
+    n = body.raw(99, 0)
+    f = try call(&inlet, &body, n) catch { return failed("an op that is none", &error) }
+    said("an op that is none", empty_reply(&f))
+    var c = try attach(move inlet) catch { return error }
+    n = body.attach(SLOTS, SLOTS)
+    f = try c.call(&body, n) catch { return failed("attach", &error) }
+    said("a second attach", attach_reply(&f))
+    f = try c.socket_op(SockOp.Recv, 3) catch { return failed("recv", &error) }
+    said("recv on no socket", received_reply(&f))
+    n = body.udp_open(5000)
+    f = try c.call(&body, n) catch { return failed("udp_open", &error) }
+    let udp = try opened_reply(&f) catch { return failed("udp_open", &error) }
+    report_opened("udp", &udp)
+    f = try c.call(&body, n) catch { return failed("udp_open", &error) }
+    said("udp_open of a port bound", opened_reply(&f))
+    f = try c.socket_op(SockOp.Accept, udp.id) catch { return failed("accept", &error) }
+    said("accept on a udp socket", empty_reply(&f))
+    n = body.tcp_listen(8080)
+    f = try c.call(&body, n) catch { return failed("tcp_listen", &error) }
+    let listener = try listening_reply(&f) catch { return failed("tcp_listen", &error) }
+    print("SOS sockclient: tcp listener {} on port 8080", listener)
+    f = try c.socket_op(SockOp.Recv, listener) catch { return failed("recv", &error) }
+    said("recv on a listener", received_reply(&f))
+    // A `Recv` held, then a second on the same socket.
+    n = body.recv(udp.id)
+    let held = try c.inlet.post(body: &body.bytes, len: n) catch {
+        return failed("a held recv", &error)
+    }
+    f = try c.socket_op(SockOp.Recv, udp.id) catch { return failed("recv", &error) }
+    said("a second recv", received_reply(&f))
+    f = try c.socket_op(SockOp.Close, udp.id) catch { return failed("close", &error) }
+    said("close", empty_reply(&f))
+    let answered = resolve(move held)
+    match answered {
+        case Ok(frame) -> said("the held recv after the close", received_reply(&frame)),
+        case Err(why) -> { return failed("the held recv", &why) },
+    }
+    n = body.send(udp.id, SlotRange(first: 0, count: 1))
+    f = try c.call(&body, n) catch { return failed("send", &error) }
+    said("send of slots not published", empty_reply(&f))
+    var nine = SockBody.empty()
+    let to = peer()
+    n = nine.tcp_connect(&to, 9)
+    f = try c.call(&nine, n) catch { return failed("tcp_connect", &error) }
+    said("tcp_connect to a closed port", opened_reply(&f))
+    let known = try Name(text: "sawos.test") catch { return failed_plainly("a name refused") }
+    n = body.resolve(&known)
+    f = try c.call(&body, n) catch { return failed("resolve", &error) }
+    let addr = try resolved_reply(&f) catch { return failed("resolve", &error) }
+    print("SOS sockclient: resolve sawos.test: {}", AddrText(addr: addr))
+    let unknown = try Name(text: "nope.test") catch { return failed_plainly("a name refused") }
+    n = body.resolve(&unknown)
+    f = try c.call(&body, n) catch { return failed("resolve", &error) }
+    said("resolve nope.test", resolved_reply(&f))
+    short_ring(move spare)
+}
+
+/// On the second connection: an `Attach` whose ring is one page, shorter
+/// than its layout, which ends that connection, so the next call answers
+/// `PeerClosed`.
+func short_ring(inlet: PipeInlet) -> Int {
+    let page = try Heap<0>().share(len: PAGE) catch { return failed("the page", &error) }
+    var handles = PipeHandles.none()
+    handles.put(at: 0, memory: move page)
+    var body = SockBody.empty()
+    var n = body.attach(SLOTS, SLOTS)
+    let reply = try inlet.send_with(body: &body.bytes, len: n, handles: &var handles) catch {
+        return failed("attach of a short ring", &error)
+    }
+    let frame = try frame_of(&reply) catch { return failed("attach of a short ring", &error) }
+    let _ = move reply
+    said("spare: attach of a short ring", attach_reply(&frame))
+    n = body.if_status()
+    said_failure("spare: if_status after it", call(&inlet, &body, n))
+    EXIT_OK
+}
+
+/// The driver gone before the link came up: `svc-net` serves all the same,
+/// the interface is down, and an operation that needs it is `Down`.
+func driver_gone(c: &var Conn) -> Int {
+    var body = SockBody.empty()
+    var n = body.if_status()
+    let sf = try c.call(&body, n) catch { return failed("if_status", &error) }
+    let st = try if_status_reply(&sf) catch { return failed("if_status", &error) }
+    if st.up { return failed_plainly("the interface is up") }
+    print("SOS sockclient: the interface is down")
+    n = body.udp_open(0)
+    let of = try c.call(&body, n) catch { return failed("udp_open", &error) }
+    let o = try opened_reply(&of) catch { return failed("udp_open", &error) }
+    report_opened("udp", &o)
+    let rf = try c.socket_op(SockOp.Recv, o.id) catch { return failed("recv", &error) }
+    said("recv with the driver gone", received_reply(&rf))
+    let to = peer()
+    n = body.tcp_connect(&to, ECHO_PORT)
+    let cf = try c.call(&body, n) catch { return failed("tcp_connect", &error) }
+    said("tcp_connect with the driver gone", opened_reply(&cf))
+    EXIT_OK
+}
+
+/// The port the peer dials.
+static DIAL_PORT: UInt16 = 8080
+
+/// A listener the peer connects to, told by a datagram once its handshake is
+/// done, so the connection waits in the listener when the `Accept` comes. The
+/// `Accept` is posted and its claim dropped before `svc-net` runs, so its
+/// answer, made as it takes the request, lands nowhere: the connection is
+/// aborted and its id freed, which the next socket's id shows.
+func accept_dropped(c: &var Conn) -> Int {
+    var body = SockBody.empty()
+    var n = body.tcp_listen(DIAL_PORT)
+    let lf = try c.call(&body, n) catch { return failed("tcp_listen", &error) }
+    let listener = try listening_reply(&lf) catch { return failed("tcp_listen", &error) }
+    print("SOS sockclient: tcp listener {} on port {}", listener, DIAL_PORT)
+    n = body.udp_open(0)
+    let of = try c.call(&body, n) catch { return failed("udp_open", &error) }
+    let o = try opened_reply(&of) catch { return failed("udp_open", &error) }
+    report_opened("udp", &o)
+    let ask = Text.from("dial 8080")
+    try c.send_text(o.id, true, peer(), ECHO_PORT, &ask) catch { return failed("send", &error) }
+    var got = Text(bytes: [0; 64], len: 0)
+    var from: [UInt8; 4] = [0; 4]
+    let _ = try c.recv(o.id, true, &var got, &var from) catch { return failed("recv", &error) }
+    if not got.equals(&Text.from("dialed")) { return failed("the peer's word", &got) }
+    print("SOS sockclient: the peer dialed {}", DIAL_PORT)
+    n = body.accept(listener)
+    let claim = try c.inlet.post(body: &body.bytes, len: n) catch {
+        return failed("accept", &error)
+    }
+    let _ = move claim
+    n = body.if_status()
+    let _ = try c.call(&body, n) catch { return failed("if_status", &error) }
+    n = body.udp_open(0)
+    let nf = try c.call(&body, n) catch { return failed("udp_open", &error) }
+    let next = try opened_reply(&nf) catch { return failed("udp_open", &error) }
+    report_opened("udp", &next)
+    EXIT_OK
+}

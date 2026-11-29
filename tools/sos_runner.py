@@ -1158,6 +1158,40 @@ NET_CLIENT_ATTACHED = ("SOS netclient: attached, mac 52:54:00:12:34:56, "
                        "mtu 1500, slots 8 and 8")
 NET_DRIVER_GONE = "SOS netdrv: client gone: device reset, ring unmapped"
 
+# The `svc-net` cases' lines: the driver up, `svc-net` attached to it and its
+# interface up, and the end of every image they boot, in the order each causes
+# the next: the application's exit, its connection gone at `svc-net`, `svc-net`
+# idle and its exit, then the driver's. The driver's counts and root's lines
+# for the application and `svc-net` are left out: a frame sent again moves the
+# one, and where the other lands among `svc-net`'s lines is the scheduler's.
+NET_SVC_UP = [
+    *NET_DRIVER_UP,
+    "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+]
+NET_SVC_STATIC = ("SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway "
+                  "10.0.2.2 dns 10.0.2.2, static")
+
+
+def net_svc_end(aborted, ring_faults):
+    """The end of a `svc-net` image, `svc-net` having aborted `aborted` TCP
+    connections and listeners and ended `ring_faults` connections for a value
+    of their rings."""
+    return ["SOS: process exit: code={zero} process={three}",
+            "SOS svcnet: connection 0 gone",
+            f"SOS svcnet: idle: aborted={aborted} ring_faults={ring_faults} "
+            "rings_refused=0 short=0 dropped=0",
+            "SOS: process exit: code={zero} process={two}",
+            NET_DRIVER_GONE,
+            "SOS: process exit: code={zero} process={one}",
+            "root: net ended status=65536"]
+
+
+NET_SVC_PEER_UP = [
+    "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+    "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, "
+    "answered",
+]
+
 # The client's lines for a scenario that ends with one ping, and the driver's
 # for the client's end after it: the frames are the announcement, the ARP
 # request and the echo request, and the replies the ARP reply and the echo
@@ -18847,6 +18881,258 @@ TEST_CASES = [
         ],
         "expect_clean_exit": True,
     },
+    # `svc-net`, the stack as a server of `sockproto`, between the virtio
+    # network driver and one application of `tests/sock-client`, against the
+    # peer's `svc` script. `svc-net` runs the stack's clock on a Timer, so a
+    # host stall that delays an answer past a retransmission timeout has the
+    # guest send a frame again: the peer answers it as it did the first, and
+    # neither logs nor counts it, so its log is the same either way: an ARP
+    # request, a DHCP message, a DNS query (every retry of a `Resolve` is
+    # answered as the first was) and a TCP segment or SYN. No line this
+    # asserts counts anything that accrues with time. The application's end,
+    # every connection's, and `svc-net`'s idle follow from what each side did,
+    # never from a clock.
+    #
+    # Two answers are given up on, and a stall longer than either reddens a
+    # case: a frame waiting on the peer's address is dropped after
+    # `arp.PENDING_TIMEOUT_MS` (3 s; TCP sends again, a UDP datagram is lost),
+    # and a `Resolve` is answered `TimedOut` after `DNS_TRIES` tries
+    # `DNS_RETRY_MS` apart (3 s) with no answer taken. A stall of the peer's
+    # process does it, and so does one of the whole host, after which the
+    # guest's clock has jumped: `svc-net` takes the frames the driver
+    # published before it ages anything, so what arrived in the stall is not
+    # given up on.
+    {
+        # A UDP echo through `svc-net`, whose interface comes up by DHCP, its
+        # default: the DISCOVER and the REQUEST from 0.0.0.0, the lease, then
+        # the announcement. The application reads the interface's addresses,
+        # opens a socket, sends a datagram to the peer's echo port and takes
+        # its echo with its source, and closes. `svc-net` ends once every
+        # connection has: the application's, and the second, which no
+        # application attached.
+        "name": "net_svc_udp",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_svc_udp.toml",
+                       "riscv32-flat": "net_svc_udp_flat.toml",
+                       "arm64": "net_svc_udp_arm64.toml"},
+        "net": {"script": "svc"},
+        "expect_out": ["{banner}",
+                       *NET_SVC_UP,
+                       "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 "
+                       "gateway 10.0.2.2 dns 10.0.2.3, by dhcp",
+                       "SOS sockclient: attached, slots 4 and 4",
+                       "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 "
+                       "dns 10.0.2.3 mtu 1500",
+                       "SOS sockclient: udp socket 0 on port 49152",
+                       "SOS sockclient: udp echo from 10.0.2.2:7: hello over "
+                       "udp",
+                       "SOS sockclient: udp closed",
+                       *net_svc_end(0, 0)],
+        "expect_peer": [
+            "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+            "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+            *NET_SVC_PEER_UP,
+            "peer: udp 14 bytes from 10.0.2.15:49152 to port 7, echoed",
+            "peer: closed after 5 frames",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
+        # A TCP echo through `svc-net`: the connection held until the
+        # handshake is done, a message written and read back, and the close.
+        # The application ends at once; `svc-net` ends only when the close it
+        # asked for has reached TIME-WAIT, the peer's FIN acknowledged.
+        "name": "net_svc_tcp",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_svc_tcp.toml",
+                       "riscv32-flat": "net_svc_tcp_flat.toml",
+                       "arm64": "net_svc_tcp_arm64.toml"},
+        "net": {"script": "svc"},
+        "expect_out": ["{banner}",
+                       *NET_SVC_UP,
+                       NET_SVC_STATIC,
+                       "SOS sockclient: attached, slots 4 and 4",
+                       "SOS sockclient: tcp socket 0 on port 49152",
+                       "SOS sockclient: tcp read back: hello over tcp",
+                       "SOS sockclient: tcp closed",
+                       *net_svc_end(0, 0)],
+        "expect_peer": [
+            *NET_SVC_PEER_UP,
+            "peer: tcp syn from 10.0.2.15:49152 to port 7, answered",
+            "peer: tcp established",
+            "peer: tcp 14 bytes, echoed",
+            "peer: tcp fin, answered with fin",
+            "peer: tcp closed",
+            "peer: closed after 8 frames",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
+        # The application ends holding a TCP connection to the peer's echo.
+        # Its end is its connection's peer-closed, which closes every socket
+        # it held: `svc-net` aborts the connection, and the peer sees the
+        # reset. `svc-net` ends once the reset has gone out.
+        "name": "net_svc_client_dies",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_svc_client_dies.toml",
+                       "riscv32-flat": "net_svc_client_dies_flat.toml",
+                       "arm64": "net_svc_client_dies_arm64.toml"},
+        "net": {"script": "svc"},
+        "expect_out": ["{banner}",
+                       *NET_SVC_UP,
+                       NET_SVC_STATIC,
+                       "SOS sockclient: attached, slots 4 and 4",
+                       "SOS sockclient: tcp socket 0 on port 49152",
+                       "SOS sockclient: tcp read back: hello over tcp",
+                       "SOS sockclient: leaving with the connection open",
+                       *net_svc_end(1, 0)],
+        "expect_peer": [
+            *NET_SVC_PEER_UP,
+            "peer: tcp syn from 10.0.2.15:49152 to port 7, answered",
+            "peer: tcp established",
+            "peer: tcp 14 bytes, echoed",
+            "peer: tcp reset",
+            "peer: closed after 7 frames",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
+        # The protocol's refusals through a real connection, each line the
+        # status a request was answered (`drivers/netserve/tests` holds every
+        # one, in order, on the host): before `Attach`, a second `Attach`, no
+        # socket, a port bound, the wrong kind, a second held call, a held
+        # call a `Close` answers, slots not published, a connection refused,
+        # and a name not found beside one found. Last, on the second
+        # connection, an `Attach` whose ring is a page, shorter than its
+        # layout: `svc-net` ends that connection, counted, and its next call
+        # answers `PeerClosed`.
+        "name": "net_svc_refusals",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_svc_refusals.toml",
+                       "riscv32-flat": "net_svc_refusals_flat.toml",
+                       "arm64": "net_svc_refusals_arm64.toml"},
+        "net": {"script": "svc"},
+        "expect_out": ["{banner}",
+                       *NET_SVC_UP,
+                       NET_SVC_STATIC,
+                       "SOS sockclient: if_status before attach: refused: "
+                       "NotAttached",
+                       "SOS sockclient: an op that is none: refused: BadOp",
+                       "SOS sockclient: attached, slots 4 and 4",
+                       "SOS sockclient: a second attach: refused: Attached",
+                       "SOS sockclient: recv on no socket: refused: NoSocket",
+                       "SOS sockclient: udp socket 0 on port 5000",
+                       "SOS sockclient: udp_open of a port bound: refused: "
+                       "InUse",
+                       "SOS sockclient: accept on a udp socket: refused: "
+                       "WrongKind",
+                       "SOS sockclient: tcp listener 1 on port 8080",
+                       "SOS sockclient: recv on a listener: refused: "
+                       "WrongKind",
+                       "SOS sockclient: a second recv: refused: Busy",
+                       "SOS sockclient: close: accepted",
+                       "SOS sockclient: the held recv after the close: "
+                       "refused: NoSocket",
+                       "SOS sockclient: send of slots not published: "
+                       "refused: BadArg",
+                       "SOS sockclient: tcp_connect to a closed port: "
+                       "refused: Refused",
+                       "SOS sockclient: resolve sawos.test: 10.0.2.7",
+                       "SOS sockclient: resolve nope.test: refused: NotFound",
+                       # `svc-net` replies, then ends the connection, before
+                       # the application, at its level, runs again.
+                       "SOS svcnet: connection 1 ended",
+                       "SOS sockclient: spare: attach of a short ring: "
+                       "refused: BadArg",
+                       "SOS sockclient: spare: if_status after it: the other "
+                       "end of this connection is gone",
+                       # The listener, aborted when the client went.
+                       *net_svc_end(1, 1)],
+        "expect_peer": [
+            *NET_SVC_PEER_UP,
+            "peer: tcp syn from 10.0.2.15:49152 to port 9, refused",
+            "peer: dns query sawos.test from 10.0.2.15, answered 10.0.2.7",
+            "peer: dns query nope.test from 10.0.2.15, no such name",
+            "peer: closed after 5 frames",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
+        # The driver gone before the link ever came up: its `netdrvcase`
+        # (`tests/images/svcnet/driver_stops.saw`) has it answer `svc-net`'s
+        # `Attach` and stop, so `svc-net`'s first `WaitEvent` answers that the
+        # driver is gone, whichever of the two comes first. `svc-net` serves
+        # its connections all the same (`Server.ready`): the application's
+        # `Attach` is answered, the interface is down, and a UDP `Recv` and a
+        # `TcpConnect` are `Down`. Its end is seen, and `svc-net` ends.
+        "name": "net_svc_driver_gone",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_svc_driver_gone.toml",
+                       "riscv32-flat": "net_svc_driver_gone_flat.toml",
+                       "arm64": "net_svc_driver_gone_arm64.toml"},
+        "net": {"script": "svc"},
+        "expect_out": ["{banner}",
+                       *NET_DRIVER_UP,
+                       "SOS netdrv: stopped after the attach, as the image "
+                       "asks: device reset",
+                       "SOS svcnet: the driver is gone: the interface is down",
+                       "SOS sockclient: attached, slots 4 and 4",
+                       "SOS sockclient: the interface is down",
+                       "SOS sockclient: udp socket 0 on port 49152",
+                       "SOS sockclient: recv with the driver gone: refused: "
+                       "Down",
+                       "SOS sockclient: tcp_connect with the driver gone: "
+                       "refused: Down",
+                       "SOS: process exit: code={zero} process={three}",
+                       "SOS svcnet: connection 0 gone",
+                       "SOS svcnet: idle: aborted=0 ring_faults=0 "
+                       "rings_refused=0 short=0 dropped=0",
+                       "SOS: process exit: code={zero} process={two}"],
+        "expect_peer": ["peer: closed after 0 frames"],
+        "expect_clean_exit": True,
+    },
+    {
+        # An `Accept` answered into a claim the client dropped. The peer
+        # dials the application's listener (its `svc` script's `dial 8080`)
+        # and says so once the handshake is done, so the connection waits in
+        # the listener. The application posts an `Accept` and drops its claim
+        # before `svc-net` runs; `svc-net` answers it as it takes it, before
+        # it waits again, so the reply lands nowhere whatever order the
+        # Waiter would report in (`Server.undelivered`): the connection the
+        # application never learned of is aborted, the peer sees the reset,
+        # and its id is the next socket's.
+        "name": "net_svc_accept_dropped",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_svc_accept_dropped.toml",
+                       "riscv32-flat": "net_svc_accept_dropped_flat.toml",
+                       "arm64": "net_svc_accept_dropped_arm64.toml"},
+        "net": {"script": "svc"},
+        "expect_out": ["{banner}",
+                       *NET_SVC_UP,
+                       NET_SVC_STATIC,
+                       "SOS sockclient: attached, slots 4 and 4",
+                       "SOS sockclient: tcp listener 0 on port 8080",
+                       "SOS sockclient: udp socket 1 on port 49152",
+                       "SOS sockclient: the peer dialed 8080",
+                       # The aborted connection's id, free again.
+                       "SOS sockclient: udp socket 2 on port 49153",
+                       # It, and the listener when the client went.
+                       *net_svc_end(2, 0)],
+        "expect_peer": [
+            *NET_SVC_PEER_UP,
+            "peer: tcp dial to 10.0.2.15:8080",
+            "peer: tcp dial established",
+            "peer: tcp dial reset",
+            "peer: closed after 5 frames",
+        ],
+        "expect_clean_exit": True,
+    },
     {
         # A DHCP client with no address (`tests/net-client`, `dhcp`): the
         # stack sends the DISCOVER from 0.0.0.0 to the broadcast, takes the
@@ -20349,6 +20635,7 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "wlanproto"),
                 os.path.join(DRIVERS_DIR, "sockproto"),
                 os.path.join(DRIVERS_DIR, "netstack"),
+                os.path.join(DRIVERS_DIR, "netserve"),
                 os.path.join(DRIVERS_DIR, "virtio"),
                 NETPEER_DIR,
                 os.path.dirname(SOSRT_DIR)]

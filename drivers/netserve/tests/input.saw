@@ -1,0 +1,143 @@
+// A shared ring is input (rule 5.2). A client's: its ToServer head past the
+// index range, a slot's length word past the slot, a datagram shorter than
+// its header, its ToClient tail past the range, and a mapping shorter than
+// its layout at Attach, each ending that connection alone, counted, with its
+// held calls answered PeerClosed and every other connection served on. The
+// driver's: its head past the range takes the interface down, counted.
+
+import netserve.bench.{Bench, ECHO_PORT, peer_ip}
+import netserve.fake.{peek, poke}
+import sockproto.{SockBody, SockOp, SockStatus, opened_reply}
+import pktring.{Layout, Ring, SlotRange}
+import netstack.{SocketAddr}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func echo() -> SocketAddr {
+    SocketAddr(addr: peer_ip(), port: ECHO_PORT)
+}
+
+/// Attach and a UDP socket on connection `conn`: its id.
+func open(b: &var Bench, conn: Int, port: UInt16) -> UInt8 {
+    let _ = b.attach(conn)
+    let k = b.udp_open(conn, port)
+    b.pump()
+    let f = b.reply(k)
+    let o = try! opened_reply(&f)
+    o.id
+}
+
+/// Connection 1 still echoes.
+func other_served(b: &var Bench) -> Bool {
+    let id = open(&var b, 1, 6000)
+    let _ = b.send_text(1, id, echo(), "still")
+    let r = b.socket_op(1, SockOp.Recv, id)
+    b.pump()
+    b.answered(r) && b.status(r) == SockStatus.Ok as UInt8
+}
+
+func send_range(b: &var Bench, conn: Int, id: UInt8, range: SlotRange) -> Int {
+    var body = SockBody.empty()
+    let n = body.send(id, range)
+    b.post(conn, body, n)
+}
+
+func head_past() {
+    var b = Bench.standard()
+    let id = open(&var b, 0, 5000)
+    let held = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    let shape = b.layout_of(0)
+    poke(b.store_of(0), shape.head_offset(Ring.ToServer), 2 * 4 + 3)
+    let s = send_range(&var b, 0, id, SlotRange(first: 0, count: 1))
+    let after = b.udp_open(0, 5001)
+    b.pump()
+    check(b.answered(s) && b.status(s) == SockStatus.BadArg as UInt8,
+          "the Send that met the fault is BadArg")
+    check(b.ended[0], "the connection is ended")
+    check(b.closed(held) && b.closed(after), "its held call and its next request: PeerClosed")
+    check(b.server.value().counts().faults.index_past_count == 1, "counted by its check")
+    check(other_served(&var b), "another connection is served on")
+}
+
+func length_past() {
+    var b = Bench.standard()
+    let id = open(&var b, 0, 5000)
+    let shape = b.layout_of(0)
+    poke(b.store_of(0), shape.length_offset(Ring.ToServer, 0), 4096)
+    poke(b.store_of(0), shape.head_offset(Ring.ToServer), 1)
+    let _ = send_range(&var b, 0, id, SlotRange(first: 0, count: 1))
+    b.pump()
+    check(b.ended[0], "a length past the slot ends the connection")
+    check(b.server.value().counts().faults.length_past_slot == 1, "counted by its check")
+    check(other_served(&var b), "another connection is served on")
+}
+
+func short_datagram() {
+    var b = Bench.standard()
+    let id = open(&var b, 0, 5000)
+    // Three bytes: a slot of text and no destination.
+    let _ = b.send_text(0, id, None, "abc")
+    b.pump()
+    check(b.ended[0], "a datagram shorter than its header ends the connection")
+    check(b.server.value().counts().datagrams_short == 1, "counted")
+    check(other_served(&var b), "another connection is served on")
+}
+
+func tail_past() {
+    var b = Bench.standard()
+    let id = open(&var b, 0, 5000)
+    let _ = b.send_text(0, id, echo(), "kept")
+    b.pump()
+    let shape = b.layout_of(0)
+    poke(b.store_of(0), shape.tail_offset(Ring.ToClient), 2 * 4 + 1)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(b.ended[0] && b.closed(r), "a tail past the range ends the connection")
+    check(b.server.value().counts().faults.index_past_count == 1, "counted by its check")
+}
+
+func short_memory() {
+    var b = Bench.standard()
+    let a = b.attach_with(0, 4, 4, true)
+    let after = b.udp_open(0, 5000)
+    b.pump()
+    check(b.answered(a) && b.status(a) == SockStatus.BadArg as UInt8,
+          "a ring shorter than its layout is BadArg")
+    check(b.ended[0] && b.closed(after), "and ends the connection")
+    check(b.server.value().counts().faults.short_memory == 1, "counted")
+    check(other_served(&var b), "another connection is served on")
+}
+
+func driver_head_past() {
+    var b = Bench.standard()
+    let shape = try! Layout(slot_bytes: 2048, to_server: 8, to_client: 8)
+    poke(b.dev_store, shape.head_offset(Ring.ToClient), 2 * 8 + 5)
+    b.server.value().frames(b.now)
+    check(b.server.value().driver_lost(), "a driver's head past the range loses the driver")
+    check(not b.server.value().is_up(), "and takes the interface down")
+    check(b.server.value().counts().faults.index_past_count == 1, "counted by its check")
+    let _ = b.attach(0)
+    var body = SockBody.empty()
+    var addr: [UInt8; 4] = [0; 4]
+    peer_ip().write(&var addr, 0)
+    let n = body.tcp_connect(&addr, ECHO_PORT)
+    let c = b.post(0, body, n)
+    b.pump()
+    check(b.answered(c) && b.status(c) == SockStatus.Down as UInt8, "TcpConnect is Down")
+}
+
+func main() {
+    head_past()
+    length_past()
+    short_datagram()
+    tail_past()
+    short_memory()
+    driver_head_past()
+}

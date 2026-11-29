@@ -1,0 +1,160 @@
+// Resolve through the server against the peer's DNS server: a name it knows
+// answered with its address, one it does not with NotFound, a second Resolve
+// while one is held Busy; a server that never answers asked again each
+// DNS_RETRY_MS and given up TimedOut after DNS_TRIES; and Down once the
+// driver is gone.
+
+import netserve.{DNS_RETRY_MS, DNS_TRIES}
+import netserve.bench.{Bench, known_addr, known_name}
+import sockproto.{Name, SockBody, SockStatus, resolved_reply}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func refused(b: &Bench, k: Int, status: SockStatus) -> Bool {
+    b.answered(k) && b.reply_len(k) == 1 && b.status(k) == status as UInt8
+}
+
+func resolve(b: &var Bench, conn: Int, text: String) -> Int {
+    let name = try! Name(text: text)
+    var body = SockBody.empty()
+    let n = body.resolve(&name)
+    b.post(conn, body, n)
+}
+
+func answers() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let k = resolve(&var b, 0, known_name())
+    b.pump()
+    let f = b.reply(k)
+    let addr = try! resolved_reply(&f)
+    var want: [UInt8; 4] = [0; 4]
+    known_addr().write(&var want, 0)
+    check(addr == want, "a known name's address")
+    let none = resolve(&var b, 0, "nope.test")
+    b.pump()
+    check(refused(&b, none, SockStatus.NotFound), "an unknown name is NotFound")
+}
+
+func retries() {
+    var b = Bench.standard()
+    b.dns_answers = false
+    let _ = b.attach(0)
+    let k = resolve(&var b, 0, known_name())
+    let busy = resolve(&var b, 0, known_name())
+    b.pump()
+    check(b.pending(k), "a Resolve no one answers is held")
+    check(refused(&b, busy, SockStatus.Busy), "a second Resolve is Busy")
+    var tries: UInt32 = 1
+    while tries < DNS_TRIES {
+        b.tick(DNS_RETRY_MS)
+        check(b.pending(k), "still held while tries are left")
+        tries = tries + 1
+    }
+    b.tick(DNS_RETRY_MS)
+    check(refused(&b, k, SockStatus.TimedOut), "given up after the last try")
+    b.dns_answers = true
+    let after = resolve(&var b, 0, known_name())
+    b.pump()
+    check(b.answered(after) && b.status(after) == SockStatus.Ok as UInt8,
+          "the next Resolve is asked afresh")
+}
+
+func down() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    b.cut_link()
+    let k = resolve(&var b, 0, known_name())
+    b.pump()
+    check(refused(&b, k, SockStatus.Down), "Resolve with no interface is Down")
+}
+
+/// A name of a label past 63 bytes, which `sockproto` carries and a DNS
+/// query cannot.
+func long_label() -> String {
+    var t = ""
+    var i = 0
+    while i < 64 {
+        t = "{t}a"
+        i = i + 1
+    }
+    "{t}.test"
+}
+
+/// The source port of the first query the peer heard on a fresh bench, one
+/// malformed `Resolve` first when `bad_first`.
+func first_port(bad_first: Bool) -> UInt16 {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    if bad_first {
+        let _ = resolve(&var b, 0, long_label())
+        b.pump()
+    }
+    let _ = resolve(&var b, 0, known_name())
+    b.pump()
+    b.dns_ports[0]
+}
+
+/// Each query's source port is drawn from the dynamic range, not the next
+/// free one, so two in a row are not neighbours.
+func drawn_ports() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let one = resolve(&var b, 0, known_name())
+    b.pump()
+    let two = resolve(&var b, 0, known_name())
+    b.pump()
+    check(b.answered(one) && b.answered(two), "two names resolved")
+    let p1 = b.dns_ports[0]
+    let p2 = b.dns_ports[1]
+    check(p1 >= 49152 && p2 >= 49152, "both ports in the dynamic range")
+    check(p1 != 49152 && p2 != p1 + 1 && p2 != p1, "drawn, not taken in turn")
+}
+
+/// A name the query refuses is `BadArg` before `Busy`, `NoRoom` and `Down`,
+/// and draws nothing.
+func bad_name_first() {
+    var b = Bench.standard()
+    b.dns_answers = false
+    let _ = b.attach(0)
+    let held = resolve(&var b, 0, known_name())
+    let bad = resolve(&var b, 0, long_label())
+    b.pump()
+    check(b.pending(held), "a Resolve held")
+    check(refused(&b, bad, SockStatus.BadArg), "a bad name is BadArg, not Busy")
+    b.cut_link()
+    let down = resolve(&var b, 0, long_label())
+    b.pump()
+    check(refused(&b, down, SockStatus.BadArg), "and not Down")
+    check(first_port(true) == first_port(false), "a refused name draws nothing")
+}
+
+/// An abandoned `Resolve` holds nothing: the next is asked, not `Busy`.
+func abandoned_resolve() {
+    var b = Bench.standard()
+    b.dns_answers = false
+    let _ = b.attach(0)
+    let k = resolve(&var b, 0, known_name())
+    b.pump()
+    b.abandon(k)
+    b.dns_answers = true
+    let next = resolve(&var b, 0, known_name())
+    b.pump()
+    check(b.answered(next) && b.status(next) == SockStatus.Ok as UInt8,
+          "an abandoned Resolve holds nothing")
+}
+
+func main() {
+    drawn_ports()
+    bad_name_first()
+    abandoned_resolve()
+    answers()
+    retries()
+    down()
+}

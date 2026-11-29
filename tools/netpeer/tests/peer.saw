@@ -4,7 +4,7 @@
 // own byte code, not by src/wire.saw.
 
 import std.data.{Data}
-import netpeer.peer.{ECHO_ISS, Peer, Script, Handled}
+import netpeer.peer.{DIAL_ISS, DIAL_PORT, ECHO_ISS, Peer, Script, Handled}
 
 static GUEST_MAC: UInt = 0x5254_0012_3456
 static PEER_MAC: UInt = 0x5255_0A00_0202
@@ -1515,6 +1515,129 @@ func fixed_ip(frame: &Data) -> Data {
     out
 }
 
+// ---- svc --------------------------------------------------------------------
+
+/// Whether `r` is a UDP echo of `text` from port 7 to the guest's 49152.
+func udp_echo_is(r: &Data, text: String) -> Bool {
+    if at(&r, 23, 1) != 17 || at(&r, 30, 4) != GUEST_IP || at(&r, 34, 2) != 7 ||
+       at(&r, 36, 2) != 49152 || at(&r, 38, 2) != ((8 + text.len()) as UInt) {
+        return false
+    }
+    var i = 0
+    while i < text.len() {
+        if at(&r, 42 + i, 1) != (text.byte_at(i) as UInt) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// `svc`: the UDP echo, a SYN to a closed port refused with a reset, a
+/// guest's reset ending the connection, and each frame the guest sends again
+/// answered as before, neither logged nor counted.
+func svc_tests() {
+    check(known("svc"), "svc is a script")
+    var p = Peer(script: Script.Svc)
+    let ask = ArpSpec.request(PEER_IP).frame()
+    let first = p.handle(&ask)
+    lines_are(&first, &one(arp_line()), "svc: an ARP request")
+    let again = p.handle(&ask)
+    check(again.lines.len() == 0 && again.replies.len() == 1,
+          "svc: the request again is answered quietly")
+    let hello = IpSpec.to_peer(17).frame(&udp(49152, 7, "hello", 0, 1))
+    let u = p.handle(&hello)
+    lines_are(&u, &one("peer: udp 5 bytes from 10.0.2.15:49152 to port 7, echoed"),
+              "svc: a datagram to port 7")
+    check(u.replies.len() == 1 && udp_echo_is(&(u.replies.get(0) ?? Data()), "hello"),
+          "svc: is sent back")
+    let other = IpSpec.to_peer(17).frame(&udp(49152, 8, "x", 0, 1))
+    refused(Script.Svc, &other, "a UDP datagram to port 8", "svc: another port")
+    let dhcp_first = p.handle(&broadcast_frame(&DhcpSpec.discover().message()))
+    let dhcp_again = p.handle(&broadcast_frame(&DhcpSpec.discover().message()))
+    check(dhcp_first.lines.len() == 1 && dhcp_again.lines.len() == 0 &&
+          dhcp_again.replies.len() == 1, "svc: a DISCOVER again is answered quietly")
+    let query = DnsSpec.asking("sawos.test").message()
+    let dns_first = p.handle(&dns_frame(&query))
+    let dns_again = p.handle(&dns_frame(&query))
+    check(dns_first.lines.len() == 1 && dns_again.lines.len() == 0 &&
+          dns_again.replies.len() == 1, "svc: a query again is answered quietly")
+    check(p.count() == 4, "svc: what was sent again is not counted")
+
+    var t = Peer(script: Script.Svc)
+    var nine = TcpSpec.of(1000, 0, SYN, "")
+    nine.dport = 9
+    let r9 = say(&var t, nine)
+    lines_are(&r9, &one("peer: tcp syn from 10.0.2.15:49152 to port 9, refused"),
+              "svc: a SYN to a closed port")
+    let reset = r9.replies.get(0) ?? Data()
+    check(r9.replies.len() == 1 && at(&reset, 34, 2) == 9 && at(&reset, 36, 2) == 49152 &&
+          at(&reset, 38, 4) == 0 && at(&reset, 42, 4) == 1001 && at(&reset, 47, 1) == (RST | ACK),
+          "svc: is reset, its SYN acknowledged")
+    let r9_again = say(&var t, nine)
+    check(r9_again.lines.len() == 0 && r9_again.replies.len() == 1,
+          "svc: the SYN again is reset again, quietly")
+    let syn = say(&var t, TcpSpec.of(1000, 0, SYN, ""))
+    check(syn.lines.len() == 1, "svc: the echo's SYN")
+    let syn2 = say(&var t, TcpSpec.of(1000, 0, SYN, ""))
+    check(syn2.lines.len() == 0 && syn2.replies.len() == 1 &&
+          tcp_reply_is(&(syn2.replies.get(0) ?? Data()), ECHO_ISS, 1001, SYN | ACK, true, ""),
+          "svc: the SYN again is answered with the SYN,ACK, quietly")
+    let _ = say(&var t, TcpSpec.of(1001, ECHO_ISS + 1, ACK, ""))
+    let hi = say(&var t, TcpSpec.of(1001, ECHO_ISS + 1, ACK | PSH, "hi"))
+    check(hi.lines.len() == 1 && hi.replies.len() == 1, "svc: data is echoed")
+    let hi2 = say(&var t, TcpSpec.of(1001, ECHO_ISS + 1, ACK | PSH, "hi"))
+    check(hi2.lines.len() == 0 && hi2.replies.len() == 1 &&
+          tcp_reply_is(&(hi2.replies.get(0) ?? Data()), ECHO_ISS + 3, 1003, ACK, false, ""),
+          "svc: the data again is acknowledged, not echoed again")
+    check(t.count() == 4, "svc: the SYNs and the data sent again are not counted")
+    refuses(&var t, TcpSpec.of(1004, ECHO_ISS + 3, ACK, ""), "a TCP segment at 1004, not 1003",
+            "svc: a segment ahead is still refused")
+    let rst = say(&var t, TcpSpec.of(1003, ECHO_ISS + 3, RST | ACK, ""))
+    lines_are(&rst, &one("peer: tcp reset"), "svc: a guest's reset")
+    check(rst.replies.len() == 0, "svc: is not answered")
+    refuses(&var t, TcpSpec.of(1003, ECHO_ISS + 3, ACK, ""), "a TCP segment after the close",
+            "svc: the reset ends the connection")
+
+    // A dial: the peer's own connection to the guest's port 8080.
+    var d = Peer(script: Script.Svc)
+    let ask_dial = IpSpec.to_peer(17).frame(&udp(49152, 7, "dial 8080", 0, 1))
+    let dial = d.handle(&ask_dial)
+    lines_are(&dial, &one("peer: tcp dial to 10.0.2.15:8080"), "svc: a dial")
+    let syn_out = dial.replies.get(0) ?? Data()
+    check(dial.replies.len() == 1 && at(&syn_out, 34, 2) == DIAL_PORT &&
+          at(&syn_out, 36, 2) == 8080 && at(&syn_out, 38, 4) == DIAL_ISS &&
+          at(&syn_out, 47, 1) == SYN, "svc: the dial's SYN")
+    var synack = TcpSpec.of(5000, DIAL_ISS + 1, SYN | ACK, "")
+    synack.sport = 8080
+    synack.dport = DIAL_PORT
+    let up = say(&var d, synack)
+    lines_are(&up, &one("peer: tcp dial established"), "svc: the guest's SYN,ACK")
+    let ack_out = up.replies.get(0) ?? Data()
+    let note = up.replies.get(1) ?? Data()
+    check(up.replies.len() == 2 && at(&ack_out, 38, 4) == DIAL_ISS + 1 &&
+          at(&ack_out, 42, 4) == 5001 && at(&ack_out, 47, 1) == ACK,
+          "svc: is acknowledged")
+    check(at(&note, 23, 1) == 17 && at(&note, 36, 2) == 49152 && at(&note, 42, 6) == 0x6469_616C_6564,
+          "svc: and the guest's sender told `dialed`")
+    let synack_again = say(&var d, synack)
+    check(synack_again.lines.len() == 0 && synack_again.replies.len() == 1,
+          "svc: a SYN,ACK again, quietly")
+    var dial_reset = TcpSpec.of(5001, DIAL_ISS + 1, RST, "")
+    dial_reset.sport = 8080
+    dial_reset.dport = DIAL_PORT
+    let gone = say(&var d, dial_reset)
+    lines_are(&gone, &one("peer: tcp dial reset"), "svc: the guest resets the dial")
+    check(d.count() == 3, "svc: the SYN,ACK again is not counted")
+
+    var f = Peer(script: Script.Svc)
+    let _ = say(&var f, TcpSpec.of(1000, 0, SYN, ""))
+    let _ = say(&var f, TcpSpec.of(1001, ECHO_ISS + 1, ACK, ""))
+    let _ = say(&var f, TcpSpec.of(1001, ECHO_ISS + 1, FIN | ACK, ""))
+    let fin2 = say(&var f, TcpSpec.of(1001, ECHO_ISS + 1, FIN | ACK, ""))
+    check(fin2.lines.len() == 0 && fin2.replies.len() == 1 &&
+          tcp_reply_is(&(fin2.replies.get(0) ?? Data()), ECHO_ISS + 1, 1002, FIN | ACK, false, ""),
+          "svc: the FIN again is answered with the peer's, quietly")
+}
+
 func main() {
     greeting_tests()
     arp_tests()
@@ -1527,4 +1650,5 @@ func main() {
     dns_tests()
     dns_refusals()
     tcp_tests()
+    svc_tests()
 }

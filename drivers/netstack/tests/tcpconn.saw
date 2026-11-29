@@ -1201,7 +1201,46 @@ func pair() {
           b.table.state(ib2) == State.TimeWait, "the second FIN")
 }
 
+/// A table full of TIME-WAIT: a new connection takes the slot of the one
+/// longest in TIME-WAIT, whose id then names nothing, and the others stay.
+func time_wait_recycled() {
+    var a = End(table: Table.empty(), out: Recorder.fresh(), isn: FixedIsn.of(1000))
+    var b = End(table: Table.empty(), out: Recorder.fresh(), isn: FixedIsn.of(9000))
+    let a_end = SocketAddr(addr: ip_a(), port: 80)
+    let _ = try! a.table.listen(80)
+    var ids = Vector<ConnId>()
+    var k = 0
+    while k < CONNECTIONS {
+        let now = (k as UInt64) * 1000
+        let b_end = SocketAddr(addr: ip_b(), port: 5000 + (k as UInt16))
+        let ib = try! b.table.connect(b_end, a_end, now, &var b.isn, &var b.out)
+        deliver(&var b.out, &var a, now)
+        deliver(&var a.out, &var b, now)
+        deliver(&var b.out, &var a, now)
+        let ia = a.table.find(a_end, b_end)!
+        let _ = b.table.close(ib, now, &var b.out)
+        deliver(&var b.out, &var a, now)
+        deliver(&var a.out, &var b, now)
+        let _ = a.table.close(ia, now, &var a.out)
+        deliver(&var a.out, &var b, now)
+        deliver(&var b.out, &var a, now)
+        check(b.table.state(ib) == State.TimeWait, "each closed first by B: TIME-WAIT")
+        try! ids.push(ib)
+        k = k + 1
+    }
+    let now = (CONNECTIONS as UInt64) * 1000
+    let late = SocketAddr(addr: ip_b(), port: 6000)
+    let taken = match b.table.connect(late, a_end, now, &var b.isn, &var b.out) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+    check(taken, "a full table of TIME-WAIT takes a new connection")
+    check(b.table.state(ids[0]) == State.Closed, "in the oldest TIME-WAIT's slot")
+    check(b.table.state(ids[CONNECTIONS - 1]) == State.TimeWait, "the newest stays")
+}
+
 func main() {
+    time_wait_recycled()
     opening()
     closing_transitions()
     resets()

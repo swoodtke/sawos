@@ -1,0 +1,167 @@
+//! A fake ring memory and a fake link, for hosted tests.
+//!
+//! A ring's memory is a store in a static pool, named by its index, so both
+//! ends of a ring (an `Endpoint` the server holds and one the test holds) and
+//! the test itself reach the same words, and the test can write what a
+//! hostile peer would (`poke`). A link is a record in a static table that
+//! counts its doorbells, and that the test can mark gone (`cut`) or out of
+//! room (`jam`).
+
+import pktring.{Shared, SlotRange}
+import netserve.link.{Link, LinkError}
+
+/// The words of one store: a ring of sixteen 2048-byte slots each way, and
+/// its header.
+public static STORE_WORDS: Int = 16_448
+
+/// The stores one test program may make.
+static STORES: Int = 128
+
+/// The links one test program may make.
+static LINKS: Int = 32
+
+struct Store {
+    words: [UInt32; STORE_WORDS],
+}
+
+unsafe static var POOL: [Store; STORES] = [Store(words: [0; STORE_WORDS]); STORES]
+unsafe static var USED: Int = 0
+
+/// A ring's memory in the pool, read and written as an `Endpoint` does.
+public struct FakeMemory {
+    at: Int,
+}
+
+extension FakeMemory {
+    /// A fresh store, its words zero.
+    public static func fresh() -> FakeMemory {
+        FakeMemory(at: claim_store())
+    }
+
+    /// The memory of store `at`, which another end already uses.
+    public static func at(store: Int) -> FakeMemory {
+        FakeMemory(at: store)
+    }
+
+    /// The store's index, for `poke` and `peek`.
+    public func store(&self) -> Int {
+        self.at
+    }
+}
+
+func claim_store() unsafe -> Int {
+    if USED == STORES { panic("fake: every store is taken") }
+    let at = USED
+    USED = USED + 1
+    POOL[at].words = [0; STORE_WORDS]
+    at
+}
+
+func word_at(offset: UInt) -> Int {
+    (offset / 4) as Int
+}
+
+extension FakeMemory: Shared {
+    func load(&var self, offset: UInt) unsafe -> UInt32 {
+        POOL[self.at].words[word_at(offset)]
+    }
+
+    func store(&var self, offset: UInt, word: UInt32) unsafe {
+        POOL[self.at].words[word_at(offset)] = word
+    }
+}
+
+/// Writes `value` at `offset` of store `at`, as a hostile peer would.
+public func poke(at: Int, offset: UInt, value: UInt32) unsafe {
+    POOL[at].words[word_at(offset)] = value
+}
+
+/// The word at `offset` of store `at`.
+public func peek(at: Int, offset: UInt) unsafe -> UInt32 {
+    POOL[at].words[word_at(offset)]
+}
+
+struct LinkState {
+    tx: UInt32,
+    rx_return: UInt32,
+    asked: UInt32,
+    gone: Bool,
+    /// The pipe has no room: every request answers `Full`.
+    jammed: Bool,
+}
+
+unsafe static var LINK_TABLE: [LinkState; LINKS] = [LinkState(tx: 0, rx_return: 0, asked: 0, gone: false, jammed: false); LINKS]
+unsafe static var LINKS_USED: Int = 0
+
+/// A link whose doorbells are counted, and which a test can cut.
+public struct FakeLink {
+    at: Int,
+}
+
+extension FakeLink {
+    /// A fresh link, never cut.
+    public static func fresh() -> FakeLink {
+        FakeLink(at: claim_link())
+    }
+
+    /// The link's index, for `cut` and the counts.
+    public func index(&self) -> Int {
+        self.at
+    }
+}
+
+func claim_link() unsafe -> Int {
+    if LINKS_USED == LINKS { panic("fake: every link is taken") }
+    let at = LINKS_USED
+    LINKS_USED = LINKS_USED + 1
+    LINK_TABLE[at] = LinkState(tx: 0, rx_return: 0, asked: 0, gone: false, jammed: false)
+    at
+}
+
+/// Marks link `at` gone: every later doorbell answers `Gone`.
+public func cut(at: Int) unsafe {
+    LINK_TABLE[at].gone = true
+}
+
+/// Link `at`'s pipe has no room while `on`: each request answers `Full`.
+public func jam(at: Int, on: Bool) unsafe {
+    LINK_TABLE[at].jammed = on
+}
+
+/// The `Tx` doorbells link `at` took.
+public func tx_rung(at: Int) unsafe -> UInt32 {
+    LINK_TABLE[at].tx
+}
+
+/// The `WaitEvent`s link `at` was asked for.
+public func events_asked(at: Int) unsafe -> UInt32 {
+    LINK_TABLE[at].asked
+}
+
+/// The `RxReturn` doorbells link `at` took.
+public func rx_returned(at: Int) unsafe -> UInt32 {
+    LINK_TABLE[at].rx_return
+}
+
+extension FakeLink: Link {
+    func tx(&var self, range: SlotRange) unsafe -> Result<Void, LinkError> {
+        if LINK_TABLE[self.at].gone { return LinkError.Gone }
+        if LINK_TABLE[self.at].jammed { return LinkError.Full }
+        LINK_TABLE[self.at].tx = LINK_TABLE[self.at].tx + 1
+        return
+    }
+
+    func rx_return(&var self, range: SlotRange) unsafe -> Result<Void, LinkError> {
+        if LINK_TABLE[self.at].gone { return LinkError.Gone }
+        if LINK_TABLE[self.at].jammed { return LinkError.Full }
+        LINK_TABLE[self.at].rx_return = LINK_TABLE[self.at].rx_return + 1
+        return
+    }
+
+    func next_event(&var self) unsafe -> Result<Void, LinkError> {
+        if LINK_TABLE[self.at].gone { return LinkError.Gone }
+        if LINK_TABLE[self.at].jammed { return LinkError.Full }
+        LINK_TABLE[self.at].asked = LINK_TABLE[self.at].asked + 1
+        return
+    }
+}

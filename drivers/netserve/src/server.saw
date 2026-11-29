@@ -1,0 +1,1868 @@
+//! The server: one stack on the driver's ring, and the applications'
+//! connections to it.
+//!
+//! `Server` decides everything `svc-net` decides and touches no kernel
+//! object. A request is a `sockproto.Frame` in and a reply in a `SockBody`
+//! out; a frame crosses in the driver's ring, which the server holds as the
+//! client end of an `Endpoint`, and its doorbells go through the `Link`. The
+//! process owns the obligations, and the server names a held one by its
+//! connection and a slot: a socket's id, or `RESOLVE_SLOT`.
+//!
+//! # The process's loop
+//!
+//! ```text
+//! the driver's next event:        server.ask_event(now), once each is answered
+//! the link comes up:              server.start(now)
+//! a request on connection c:
+//!     match server.request(c, frame, now, body):
+//!         Now(len)     reply with body[0..len]
+//!         Held(slot)   keep the obligation under (c, slot)
+//!         Attach(l)    map the ring the message carries, check it holds l:
+//!                      reply with server.attach(c, end, body) bytes, or
+//!                      `BadArg` and server.ring_refused(c, why, now)
+//! the driver published frames:    server.frames(now)
+//! the clock:                      server.tick(now)
+//! the driver's link:              server.link(up)
+//! the driver's end gone:          server.driver_gone(now)
+//! connection c's client gone:     server.gone(c, now)
+//! a held claim dropped:           server.abandon(c, slot, now)
+//! after each of them:
+//!     while let a = server.next_answer(now, body):
+//!         reply with body[0..a.len] to the obligation (a.conn, a.slot)
+//!     while let c = server.take_ended(): end connection c
+//! ```
+//!
+//! A held call is answered only from `next_answer`, which looks at each one
+//! afresh: a `Recv` when the socket has data or its stream ended and the
+//! connection's ring has room, an `Accept` when the listener has a connection
+//! and the connection an id free, a `TcpConnect` when the handshake is done
+//! or failed, a `Resolve` when the DNS server answered or the retries ran
+//! out. A socket the client closed answers its held call `NoSocket`.
+//!
+//! # A shared ring is input
+//!
+//! Every field of a client's ring and of the driver's is read through
+//! `pktring.Endpoint` (rule 5.2): an index once, checked against the slot
+//! count; a length once, checked against the slot; a slot copied out with the
+//! checked length before anything parses it, so a datagram's header is read
+//! from the private copy (`sockproto.datagram`). A value that fails a check
+//! ends the connection it came from, counted (`Counts.faults`), and is never a
+//! fault of the server: a client's ends that client's connection, and the
+//! driver's ends the interface, as the driver's end would.
+//!
+//! # The order of the data
+//!
+//! Each ring is FIFO. A `Send` names the next slots the client published and
+//! has not yet named (`BadArg` otherwise), and the server takes them in that
+//! order: a UDP slot is sent at once, and a TCP slot as the connection's send
+//! buffer takes it, so a TCP socket whose peer stops reading holds the slots
+//! behind it in the ring. A refused `Send`'s slots are taken and dropped, so
+//! the ring stays in step. The other way, the server writes into a client's
+//! ring only to answer a `Recv`, so the slots an answer names are the next
+//! ones the client takes. TCP data waits in the stack's receive buffer, whose
+//! window holds the peer back; a UDP datagram for a socket with no room to
+//! answer waits in the connection's backlog (`BACKLOG`), and one that finds
+//! it full is dropped and counted.
+//!
+//! # A client's end, and the driver's
+//!
+//! A client gone, or a connection the server ended, closes every socket it
+//! held: a UDP socket's port is freed, and a TCP connection or listener is
+//! aborted, its peer reset. That includes a socket the client closed whose
+//! data was still in the ring: the ring goes with the client, so the data
+//! cannot follow, and the reset says so. A closed socket whose data had all
+//! been taken is the stack's by then, and its FIN follows its data. The
+//! driver's end gone takes the address away and aborts every TCP connection;
+//! every later operation that needs the interface answers `Down`, and a UDP
+//! `Recv` with nothing kept for it is answered `Down` too.
+//!
+//! # What is shared
+//!
+//! The stack's TCP connections (`tcpconn.CONNECTIONS`), its UDP sockets
+//! (`udp.SOCKETS`) and its queue of frames waiting on an address are one pool
+//! for every connection, taken first come: no connection has a share of its
+//! own. A full TCP table gives a new connection the slot of the one longest
+//! in TIME-WAIT (`netstack.tcpconn`), so closed connections do not hold it.
+
+import pktring.{Endpoint, FaultCounts, Layout, MAX_SLOTS, Ring, RingError, Shared, SlotRange}
+import sockproto
+import sockproto.{Accepted, Frame, InterfaceStatus, Opened, RingCounts, SockBody,
+                  SockStatus, MAX_SOCKETS, SLOT_BYTES, datagram, put_datagram_header}
+import netstack.{CallError, Config, ConnId, Delivery, Ipv4Addr, MacAddr, OpenError, Sink,
+                 SinkError, SocketAddr, Stack, MAX_UDP_DATA}
+import netstack.bytes.{count_up, put_bytes}
+import netstack.dhcp
+import netstack.dns
+import netstack.isn.{KEY_BYTES, siphash}
+import netstack.tcpconn
+import netstack.tcpconn.{State}
+import netstack.udp
+import netstack.udp.{BindError, EPHEMERAL_FIRST, EPHEMERAL_LAST}
+import netserve.link.{Link, LinkError, Setup}
+
+// =============================================================================
+// Sizes
+// =============================================================================
+
+/// A slot's bytes, in a client's ring and in the driver's, as an array
+/// length.
+public static SLOT: Int = 2048
+
+static_assert(SLOT_BYTES == 2048, "a slot buffer holds one sockproto slot")
+
+/// The sockets one connection holds: `sockproto.MAX_SOCKETS`, as an array
+/// length.
+public static SOCKETS: Int = 16
+
+static_assert(SOCKETS == MAX_SOCKETS as Int, "an id names one of the sockets")
+
+/// The held-call slot of a connection's `Resolve`, past its sockets'.
+public static RESOLVE_SLOT: Int = 16
+
+/// The calls the server holds for one connection at once. Past it a call
+/// that would be held is answered `NoRoom`: each held obligation is a handle
+/// in the process's table, which is short.
+public static MAX_HELD: Int = 4
+
+/// The datagrams a connection keeps for its sockets until a `Recv` takes
+/// them.
+public static BACKLOG: Int = 4
+
+/// The wait for a DNS answer before the query is sent again, and the tries
+/// before a `Resolve` is answered `TimedOut`.
+public static DNS_RETRY_MS: UInt64 = 1000
+public static DNS_TRIES: UInt32 = 3
+
+/// The ports a query draws before it takes the next free one.
+static PORT_DRAWS: Int = 8
+
+/// The most slots a ring has, as an array length.
+static RING_SLOTS: Int = 256
+
+static_assert(MAX_SLOTS == 256, "a ring's claimed slots fit `RING_SLOTS`")
+
+/// A claimed slot no open socket owns: taken, and dropped.
+static NO_SOCKET: UInt8 = 0xFF
+
+/// The owner of a stack socket that is no connection's, and the DHCP
+/// client's.
+static OWNER_NONE: Int = -1
+static OWNER_DHCP: Int = -2
+
+/// The UDP sockets the stack has, as an array length.
+static UDP_SOCKETS: Int = 16
+
+static_assert(UDP_SOCKETS == udp.SOCKETS, "an owner for each of the stack's UDP sockets")
+
+/// The TCP connections the stack has, as an array length.
+static TCP_CONNECTIONS: Int = 8
+
+static_assert(TCP_CONNECTIONS == tcpconn.CONNECTIONS, "a closing connection for each the stack has")
+
+// =============================================================================
+// What the process sees
+// =============================================================================
+
+/// What a request comes to.
+public enum Served {
+    /// Answered: the reply is the first `len` bytes of the body.
+    case Now(len: UInt),
+    /// Kept: the process holds the obligation under the connection and this
+    /// slot, and `next_answer` answers it.
+    case Held(slot: Int),
+    /// An `Attach` that passed its checks: the process maps the ring the
+    /// message carries and gives it to `attach`, or refuses it.
+    case Attach(layout: Layout),
+}
+
+/// A held call answered, in the body `next_answer` was given.
+public struct Answer {
+    public conn: Int,
+    public slot: Int,
+    public len: UInt,
+    /// The socket the answer hands the client, a `TcpConnect`'s or an
+    /// `Accept`'s, or -1. One whose reply does not land goes to
+    /// `undelivered`.
+    public opened: Int,
+}
+
+/// What the server counted.
+public struct Counts {
+    /// The connections ended for a value of a ring that failed a check, by
+    /// the check, the driver's among them.
+    public faults: FaultCounts,
+    /// `Attach`es whose Memory could not be mapped as a ring: no `Map`, or a
+    /// mapping the kernel refused.
+    public rings_refused: UInt32,
+    /// Datagrams for a socket whose connection's backlog was full.
+    public datagrams_dropped: UInt32,
+    /// Datagrams a client sent that the stack refused: no route, a bad
+    /// destination, a link with no room.
+    public datagrams_unsent: UInt32,
+    /// Datagrams a client sent whose slot was shorter than its header, each
+    /// of which ended its connection.
+    public datagrams_short: UInt32,
+    /// Slots taken for no socket: a refused `Send`'s, a closed socket's, or
+    /// a socket's while the interface was down.
+    public slots_dropped: UInt32,
+    /// TCP connections and listeners aborted for a client's end or the
+    /// driver's.
+    public aborted: UInt32,
+    /// Answers whose obligation was abandoned (`abandon`).
+    public abandoned: UInt32,
+}
+
+extension Counts {
+    static func zero() -> Counts {
+        Counts(faults: FaultCounts.zero(), rings_refused: 0, datagrams_dropped: 0,
+               datagrams_unsent: 0, datagrams_short: 0, slots_dropped: 0, aborted: 0,
+               abandoned: 0)
+    }
+}
+
+// =============================================================================
+// A connection's state
+// =============================================================================
+
+/// What a socket is.
+enum Kind {
+    case Free,
+    case Udp,
+    case Tcp,
+    case Listener,
+}
+
+@synthesize
+extension Kind: Equatable {}
+
+/// The call a socket holds.
+enum Hold {
+    case Nothing,
+    case Recv,
+    case Accept,
+    case Connect,
+}
+
+@synthesize
+extension Hold: Equatable {}
+
+struct Socket {
+    kind: Kind,
+    /// The stack's UDP socket, for a UDP socket.
+    udp: UInt8,
+    /// The stack's connection or listener, for a TCP socket.
+    tcp: ConnId?,
+    port: UInt16,
+    hold: Hold,
+    /// Closed by the client: its id names nothing, and it goes once its
+    /// slots have drained.
+    closing: Bool,
+}
+
+extension Socket {
+    static func free() -> Socket {
+        Socket(kind: Kind.Free, udp: 0, tcp: None, port: 0, hold: Hold.Nothing,
+               closing: false)
+    }
+
+    /// Whether the id names an open socket.
+    func open(&self) -> Bool {
+        self.kind != Kind.Free && not self.closing
+    }
+}
+
+/// A `Resolve` in flight: the query, the stack socket it asks from, and the
+/// answer once there is one.
+struct Resolving {
+    query: dns.Query,
+    udp: UInt8,
+    sent_at: UInt64,
+    tries: UInt32,
+    done: Bool,
+    status: SockStatus,
+    addr: [UInt8; 4],
+}
+
+/// A client's ring, attached. `NoCopy`, so a `match` arm over `Attached?`
+/// binds the ring itself: a copy would act on cursors the ring has moved
+/// past.
+struct Attached<M: Shared> {
+    end: Endpoint<M>,
+}
+
+extension Attached<M: Shared>: NoCopy {}
+
+/// One connection: its ring, its sockets and the slots it sent that are not
+/// yet taken.
+struct Client<M: Shared> {
+    /// The client's end is there and the server has not ended it.
+    live: Bool,
+    /// A ring was attached, whether or not it still is.
+    was_attached: Bool,
+    ring: Attached<M>?,
+    sockets: [Socket; SOCKETS],
+    /// The socket each slot the client named in a `Send` is for, in ring
+    /// order, from `claim_head`.
+    claims: [UInt8; RING_SLOTS],
+    claim_head: Int,
+    claim_count: Int,
+    /// The slot last taken, privately: a TCP slot the stack has taken
+    /// `carry_at` bytes of, for `carry_for`, or a datagram being sent.
+    carry: [UInt8; SLOT],
+    carry_len: Int,
+    carry_at: Int,
+    carry_for: UInt8,
+    resolving: Resolving?,
+    /// Each socket whose held call a `Close` cut short, and which
+    /// `next_answer` answers `NoSocket`.
+    cancelled: [Bool; SOCKETS],
+    /// Ended by the server, and not yet taken by the process.
+    ended: Bool,
+}
+
+extension Client<M: Shared>: NoCopy {}
+
+extension Client<M: Shared> {
+    static func fresh() -> Client<M> {
+        Client(live: true, was_attached: false, ring: None, sockets: [Socket.free(); SOCKETS],
+               claims: [0; RING_SLOTS], claim_head: 0, claim_count: 0, carry: [0; SLOT],
+               carry_len: 0, carry_at: 0, carry_for: NO_SOCKET, resolving: None,
+               cancelled: [false; SOCKETS], ended: false)
+    }
+
+    func attached(&self) -> Bool {
+        self.ring.is_some()
+    }
+
+    /// The calls held for the connection: its sockets', its `Resolve`, and
+    /// each a `Close` cut short whose answer is still to go.
+    func held(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < SOCKETS {
+            if self.sockets[i].hold != Hold.Nothing { n = n + 1 }
+            if self.cancelled[i] { n = n + 1 }
+            i = i + 1
+        }
+        if self.resolving.is_some() { n = n + 1 }
+        n
+    }
+
+    /// The lowest id no socket has, or `None`.
+    func free_id(&self) -> UInt8? {
+        var i = 0
+        while i < SOCKETS {
+            if self.sockets[i].kind == Kind.Free { return i as UInt8 }
+            i = i + 1
+        }
+        None
+    }
+
+    /// Whether a slot the client named is still to be taken for `id`, or is
+    /// being sent for it.
+    func has_claims(&self, id: UInt8) -> Bool {
+        if self.carry_for == id { return true }
+        var k = 0
+        while k < self.claim_count {
+            if self.claims[(self.claim_head + k) % RING_SLOTS] == id { return true }
+            k = k + 1
+        }
+        false
+    }
+
+    /// Whether the `range.count` slots from `range.first` are the next ones
+    /// the client published and has not named in a `Send`. A fatal ring
+    /// error is the ring's.
+    func claim(&var self, range: SlotRange) -> Result<Bool, RingError> {
+        let published = match self.ring {
+            case Some(var a) -> {
+                let slots = a.end.layout().slots(a.end.in_ring())
+                if not range.fits(slots) { return false }
+                let p = try a.end.poll() catch {
+                    if error.is_fatal() { return error }
+                    SlotRange(first: 0, count: 0)
+                }
+                (p, slots)
+            },
+            case None -> { return false },
+        }
+        let (p, slots) = published
+        let next = ((p.first as UInt32) + (self.claim_count as UInt32)) % slots
+        let unnamed = (p.count as Int) - self.claim_count
+        if (range.first as UInt32) != next || (range.count as Int) > unnamed { return false }
+        return true
+    }
+
+    /// Gives every slot claimed for `id` to no socket: they are taken and
+    /// dropped.
+    func disown(&var self, id: UInt8) {
+        var k = 0
+        while k < self.claim_count {
+            let at = (self.claim_head + k) % RING_SLOTS
+            if self.claims[at] == id { self.claims[at] = NO_SOCKET }
+            k = k + 1
+        }
+    }
+
+    /// Records `count` slots, just checked by `claim`, as `owner`'s.
+    func record(&var self, count: UInt16, owner: UInt8) {
+        var k: UInt16 = 0
+        while k < count {
+            self.claims[(self.claim_head + self.claim_count) % RING_SLOTS] = owner
+            self.claim_count = self.claim_count + 1
+            k = k + 1
+        }
+    }
+
+    /// Copies the next claimed slot into `carry`, gives it back to the
+    /// client, and answers the socket it is for.
+    func take(&var self) -> Result<UInt8, RingError> {
+        let owner = self.claims[self.claim_head]
+        let n = match self.ring {
+            case Some(var a) -> {
+                let n = try a.end.receive(&var self.carry)
+                let _ = try a.end.release() catch {
+                    if error.is_fatal() { return error }
+                    SlotRange(first: 0, count: 0)
+                }
+                n
+            },
+            case None -> { return RingError.Empty },
+        }
+        self.claim_head = (self.claim_head + 1) % RING_SLOTS
+        self.claim_count = self.claim_count - 1
+        self.carry_len = n as Int
+        self.carry_at = 0
+        return owner
+    }
+
+    /// The free slots of the ring the server fills, the client's tail read
+    /// afresh.
+    func room(&var self) -> Result<UInt32, RingError> {
+        match self.ring {
+            case Some(var a) -> { return a.end.room() },
+            case None -> { return 0 },
+        }
+    }
+
+    /// Writes the first `len` bytes of `packet` into the next free slot of
+    /// the ring the server fills.
+    func put<const N: Int>(&var self, packet: &[UInt8; N], len: UInt) -> Result<Void, RingError> {
+        match self.ring {
+            case Some(var a) -> {
+                let _ = try a.end.send(&packet, len)
+                return
+            },
+            case None -> { return RingError.Full },
+        }
+    }
+
+    /// Shows the client every slot `put` filled: the range a `Recv`
+    /// answers.
+    func publish(&var self) -> Result<SlotRange, RingError> {
+        match self.ring {
+            case Some(var a) -> { return a.end.publish() },
+            case None -> { return RingError.Empty },
+        }
+    }
+
+    /// Forgets the ring and every slot named in it.
+    func detach(&var self) {
+        self.ring = None
+        self.cancelled = [false; SOCKETS]
+        self.claim_head = 0
+        self.claim_count = 0
+        self.carry_for = NO_SOCKET
+    }
+}
+
+/// A datagram kept for a socket until a `Recv` takes it.
+struct Kept {
+    id: UInt8,
+    from: SocketAddr,
+    len: Int,
+    data: [UInt8; MAX_UDP_DATA],
+}
+
+extension Kept {
+    static func empty() -> Kept {
+        Kept(id: 0, from: SocketAddr(addr: Ipv4Addr.unspecified(), port: 0), len: 0,
+             data: [0; MAX_UDP_DATA])
+    }
+}
+
+/// One datagram for the server's own use, the DHCP client's or a
+/// `Resolve`'s, until it is taken.
+struct Inbox {
+    full: Bool,
+    from: SocketAddr,
+    len: Int,
+    data: [UInt8; MAX_UDP_DATA],
+}
+
+extension Inbox {
+    static func empty() -> Inbox {
+        Inbox(full: false, from: SocketAddr(addr: Ipv4Addr.unspecified(), port: 0), len: 0,
+              data: [0; MAX_UDP_DATA])
+    }
+
+    /// Keeps `data` from `from`, unless a datagram is kept already.
+    func put(&var self, data: &[UInt8], from: SocketAddr) -> Result<Void, SinkError> {
+        if self.full || data.len() > MAX_UDP_DATA { return SinkError.Full }
+        put_bytes(&var self.data, 0, &data)
+        self.len = data.len()
+        self.from = from
+        self.full = true
+        return
+    }
+}
+
+/// What a connection was handed that is not yet in its ring: its sockets'
+/// datagrams, and its `Resolve`'s answer.
+struct Incoming {
+    kept: [Kept; BACKLOG],
+    count: Int,
+    dns: Inbox,
+}
+
+extension Incoming {
+    static func empty() -> Incoming {
+        Incoming(kept: [Kept.empty(); BACKLOG], count: 0, dns: Inbox.empty())
+    }
+
+    /// Keeps a datagram for socket `id`, or answers `Full` when the backlog
+    /// is.
+    func keep(&var self, id: UInt8, from: SocketAddr, data: &[UInt8]) -> Result<Void, SinkError> {
+        if self.count == BACKLOG || data.len() > MAX_UDP_DATA { return SinkError.Full }
+        self.kept[self.count].id = id
+        self.kept[self.count].from = from
+        self.kept[self.count].len = data.len()
+        put_bytes(&var self.kept[self.count].data, 0, &data)
+        self.count = self.count + 1
+        return
+    }
+
+    /// The oldest datagram kept for `id`, or `None`.
+    func first_for(&self, id: UInt8) -> Int? {
+        var k = 0
+        while k < self.count {
+            if self.kept[k].id == id { return k }
+            k = k + 1
+        }
+        None
+    }
+
+    /// Drops datagram `k`, keeping the rest in order.
+    func remove(&var self, k: Int) {
+        var i = k
+        while i + 1 < self.count {
+            self.kept[i] = self.kept[i + 1]
+            i = i + 1
+        }
+        self.count = self.count - 1
+    }
+
+    /// Drops every datagram kept for `id`.
+    func forget(&var self, id: UInt8) {
+        while let k = self.first_for(id) { self.remove(k) }
+    }
+}
+
+/// Whose a stack UDP socket is: a connection's socket or its resolver, the
+/// DHCP client's, or no one's.
+struct Owner {
+    conn: Int,
+    socket: Int,
+}
+
+extension Owner {
+    static func none() -> Owner {
+        Owner(conn: OWNER_NONE, socket: 0)
+    }
+}
+
+// =============================================================================
+// The stack's sink: the driver's ring and what is handed up
+// =============================================================================
+
+/// Where the stack's output goes: frames into the driver's ring, datagrams to
+/// the connections' backlogs and the server's inboxes. It is the stack's
+/// `Sink`, so it is apart from the connections' rings, which a call into the
+/// stack never reaches.
+struct Io<M: Shared, L: Link> {
+    dev: Endpoint<M>,
+    link: L,
+    link_up: Bool,
+    /// The driver's end is gone, or its ring failed a check.
+    lost: Bool,
+    /// The check the driver's ring failed, until the server counts it.
+    fault: RingError?,
+    owners: [Owner; UDP_SOCKETS],
+    incoming: Vector<Incoming>,
+    dhcp_in: Inbox,
+    counts: Counts,
+    /// The slots a `Tx` or an `RxReturn` is owed for: published or released,
+    /// and not yet rung for because the pipe had no room. A count of none is
+    /// nothing owed.
+    tx_owed: SlotRange,
+    rx_owed: SlotRange,
+}
+
+extension Io<M: Shared, L: Link>: NoCopy {}
+
+/// `pending` with `later` after it, at most `slots`: a doorbell names the
+/// slots it rings for, and the ring's words say the same or more.
+func merge(pending: SlotRange, later: SlotRange, slots: UInt32) -> SlotRange {
+    if pending.count == 0 { return later }
+    let total = (pending.count as UInt32) + (later.count as UInt32)
+    let count: UInt16 = if total > slots { slots as UInt16 } else { total as UInt16 }
+    SlotRange(first: pending.first, count: count)
+}
+
+extension Io<M: Shared, L: Link> {
+    /// Publishes every frame written since the last call, and rings each
+    /// doorbell owed, once: a doorbell the pipe has no room for stays owed
+    /// for the next call, and the serving thread never waits on the driver.
+    /// The driver reads the ring on its own interrupts too, so an owed `Tx`
+    /// delays a frame and loses none.
+    func flush(&var self) {
+        if self.lost { return }
+        let published = try self.dev.publish() catch {
+            if error.is_fatal() { self.dev_failed(error) }
+            SlotRange(first: 0, count: 0)
+        }
+        let slots = self.dev.layout().slots(self.dev.out_ring())
+        if published.count != 0 { self.tx_owed = merge(self.tx_owed, published, slots) }
+        if self.tx_owed.count != 0 {
+            try self.link.tx(self.tx_owed) catch {
+                if error == LinkError.Gone { self.lost = true }
+                return
+            }
+            self.tx_owed = SlotRange(first: 0, count: 0)
+        }
+        if self.rx_owed.count != 0 {
+            try self.link.rx_return(self.rx_owed) catch {
+                if error == LinkError.Gone { self.lost = true }
+                return
+            }
+            self.rx_owed = SlotRange(first: 0, count: 0)
+        }
+    }
+
+    /// The driver's ring failed a check: latched for the server to act on.
+    func dev_failed(&var self, error: RingError) {
+        if self.fault.is_none() && not self.lost { self.fault = error }
+        self.lost = true
+    }
+}
+
+extension Io<M: Shared, L: Link>: Sink {
+    /// Writes `frame` into the next `ToServer` slot of the driver's ring,
+    /// which `flush` publishes and rings `Tx` for with the rest. A full ring
+    /// is the stack's drop.
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        if self.lost || frame.len() > SLOT { return SinkError.Full }
+        var buf: [UInt8; SLOT] = [0; SLOT]
+        put_bytes(&var buf, 0, &frame)
+        let _ = try self.dev.send(&buf, frame.len() as UInt) catch {
+            if error.is_fatal() { self.dev_failed(error) }
+            return SinkError.Full
+        }
+        return
+    }
+
+    /// Keeps a datagram for its owner; one for no owner, or for a backlog
+    /// that is full, is the stack's drop.
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        match delivery {
+            case Datagram(id, from) -> {
+                let owner = self.owners[id as Int]
+                if owner.conn == OWNER_DHCP { return self.dhcp_in.put(&data, from) }
+                if owner.conn < 0 { return SinkError.Full }
+                if owner.socket == RESOLVE_SLOT {
+                    return self.incoming[owner.conn].dns.put(&data, from)
+                }
+                try self.incoming[owner.conn].keep(owner.socket as UInt8, from, &data) catch {
+                    self.counts.datagrams_dropped = count_up(self.counts.datagrams_dropped)
+                    return SinkError.Full
+                }
+                return
+            },
+            // The server sends no echo requests.
+            case EchoReply(_, _, _) -> { return SinkError.Full },
+        }
+    }
+}
+
+// =============================================================================
+// The server
+// =============================================================================
+
+/// One interface's stack, served to `clients` connections.
+public struct Server<M: Shared, L: Link> {
+    private stack: Stack,
+    private io: Io<M, L>,
+    private clients: Vector<Client<M>>,
+    private setup: Setup,
+    private mtu: UInt16,
+    private dhcp: dhcp.Client?,
+    /// The DNS server `Resolve` asks: the static one, or the lease's.
+    private dns_server: Ipv4Addr,
+    /// The key the TCP sequence numbers are drawn with, which also draws the
+    /// DHCP transaction id and each query's id, so neither is guessable.
+    private k0: UInt64,
+    private k1: UInt64,
+    private draws: UInt64,
+    /// The TCP connections a client closed, which go on to their end after
+    /// the socket is gone.
+    private closing: [ConnId?; TCP_CONNECTIONS],
+}
+
+extension Server<M: Shared, L: Link>: NoCopy {}
+
+/// The eight bytes of `key` from `at`, least significant first.
+func le64(key: &[UInt8; KEY_BYTES], at: Int) -> UInt64 {
+    var v: UInt64 = 0
+    var i = 7
+    while i >= 0 {
+        v = (v << 8) | (key[at + i] as UInt64)
+        i = i - 1
+    }
+    v
+}
+
+/// The bytes of an address.
+func addr_bytes(addr: Ipv4Addr) -> [UInt8; 4] {
+    var b: [UInt8; 4] = [0; 4]
+    addr.write(&var b, 0)
+    b
+}
+
+/// The status a refused open answers.
+func open_status(error: OpenError) -> SockStatus {
+    match error {
+        case BadAddress -> SockStatus.Unreachable,
+        case InUse -> SockStatus.InUse,
+        case Full -> SockStatus.NoRoom,
+        case NotListening -> SockStatus.WrongKind,
+        case NotConfigured -> SockStatus.Down,
+        case NoSecret -> SockStatus.Down,
+    }
+}
+
+/// The status a TCP connection that ended answers a `Recv` or a
+/// `TcpConnect` with.
+func ended_status(error: CallError) -> SockStatus {
+    match error {
+        case Reset -> SockStatus.Refused,
+        case TimedOut -> SockStatus.TimedOut,
+        case _ -> SockStatus.Ended,
+    }
+}
+
+extension Server<M: Shared, L: Link> {
+    /// A server for the interface `mac` of `mtu`, on the driver's ring `dev`
+    /// whose doorbells are `link`, for `clients` connections, its address to
+    /// come by `setup` and its TCP sequence numbers keyed by `key`. Nothing
+    /// is sent before `start`.
+    ///
+    /// `dev`'s slots are at most `SLOT` bytes; larger is a caller's bug, and
+    /// panics.
+    public init(mac: MacAddr, mtu: UInt16, dev: Endpoint<M>, link: L, setup: Setup,
+                key: &[UInt8; KEY_BYTES], clients: Int) -> Server<M, L> {
+        if (dev.layout().slot_bytes() as Int) > SLOT {
+            panic("Server: the driver's slots are larger than {}", SLOT)
+        }
+        var stack = Stack(mac: mac)
+        stack.tcp_secret(&key)
+        var list = Vector<Client<M>>()
+        var incoming = Vector<Incoming>()
+        var i = 0
+        while i < clients {
+            try! list.push(Client<M>.fresh())
+            try! incoming.push(Incoming.empty())
+            i = i + 1
+        }
+        let io = Io(dev: dev, link: move link, link_up: false, lost: false, fault: None,
+                    owners: [Owner.none(); UDP_SOCKETS], incoming: move incoming,
+                    dhcp_in: Inbox.empty(), counts: Counts.zero(),
+                    tx_owed: SlotRange(first: 0, count: 0),
+                    rx_owed: SlotRange(first: 0, count: 0))
+        let dns_server = match setup {
+            case Static(_, dns) -> dns,
+            case Dhcp(_) -> Ipv4Addr.unspecified(),
+        }
+        Server(stack: stack, io: move io, clients: move list, setup: setup, mtu: mtu, dhcp: None,
+               dns_server: dns_server, k0: le64(&key, 0), k1: le64(&key, 8), draws: 0,
+               closing: [None; TCP_CONNECTIONS])
+    }
+
+    // -------------------------------------------------------------------------
+    // What the process reads
+    // -------------------------------------------------------------------------
+
+    /// Whether the interface is up: it has an address, its link is up and
+    /// the driver's end is there.
+    public func is_up(&self) -> Bool {
+        self.stack.config().is_some() && self.io.link_up && not self.io.lost
+    }
+
+    /// The interface's configuration, or `None` while it has none.
+    public func config(&self) -> Config? {
+        self.stack.config()
+    }
+
+    /// The DNS server `Resolve` asks, 0.0.0.0 while there is none.
+    public func resolver(&self) -> Ipv4Addr {
+        self.dns_server
+    }
+
+    /// Whether the driver's end is gone, or its ring failed a check.
+    public func driver_lost(&self) -> Bool {
+        self.io.lost
+    }
+
+    /// Whether the process should serve the connections: once the
+    /// interface is up, or once the driver is gone, so that its clients are
+    /// answered `Down` and their ends are seen.
+    public func ready(&self) -> Bool {
+        self.is_up() || self.io.lost
+    }
+
+    /// What the server counted.
+    public func counts(&self) -> Counts {
+        self.io.counts
+    }
+
+    /// Sets what the server counted: for a test that reaches the counts' top
+    /// without counting four billion events.
+    public func preset_counts(&var self, counts: Counts) {
+        self.io.counts = counts
+    }
+
+    /// Whether connection `conn` has a ring attached.
+    public func attached(&self, conn: Int) -> Bool {
+        self.clients[conn].attached()
+    }
+
+    /// Whether connection `conn` ever had a ring attached.
+    public func attached_once(&self, conn: Int) -> Bool {
+        self.clients[conn].was_attached
+    }
+
+    /// Whether nothing is left for the server to do for anyone: no client's
+    /// end is there, every TCP connection a client closed has ended or
+    /// reached TIME-WAIT, and every frame put in the driver's ring has gone
+    /// out, or the driver is gone.
+    public func idle(&var self) -> Bool {
+        var c = 0
+        while c < self.clients.len() {
+            if self.clients[c].live { return false }
+            c = c + 1
+        }
+        var i = 0
+        while i < TCP_CONNECTIONS {
+            if let id = self.closing[i] {
+                let state = self.stack.tcp_state(id)
+                if state != State.Closed && state != State.TimeWait { return false }
+            }
+            i = i + 1
+        }
+        if self.io.lost { return true }
+        let slots = self.io.dev.layout().slots(self.io.dev.out_ring())
+        let room = try self.io.dev.room() catch { return true }
+        room == slots
+    }
+
+    /// The next connection the server ended, for the process to end: its
+    /// ring failed a check, or it was refused at `Attach`.
+    public func take_ended(&var self) -> Int? {
+        var c = 0
+        while c < self.clients.len() {
+            if self.clients[c].ended {
+                self.clients[c].ended = false
+                return c
+            }
+            c = c + 1
+        }
+        None
+    }
+
+    // -------------------------------------------------------------------------
+    // The interface
+    // -------------------------------------------------------------------------
+
+    /// The link is up: the interface takes its static configuration, or its
+    /// DHCP client sends the first DISCOVER.
+    public func start(&var self, now: UInt64) {
+        self.io.link_up = true
+        let setup = self.setup
+        match setup {
+            case Static(config, _) -> self.stack.configure(config, &var self.io),
+            case Dhcp(first) -> {
+                let opened = try self.stack.udp_open(dhcp.CLIENT_PORT) catch {
+                    panic("Server.start: the DHCP client's port is taken")
+                }
+                self.io.owners[opened.id as Int] = Owner(conn: OWNER_DHCP, socket: opened.id as Int)
+                let xid = self.draw()
+                self.dhcp = dhcp.Client(self.stack.mac(), xid, first)
+                self.dhcp_step(now)
+            },
+        }
+        self.after(now)
+    }
+
+    /// Asks the driver for its next event. `Full` when the pipe has no room
+    /// for the request now, and the process asks again later; `Gone` when the
+    /// driver's end is gone, which loses the driver.
+    public func ask_event(&var self, now: UInt64) -> Result<Void, LinkError> {
+        if self.io.lost { return LinkError.Gone }
+        try self.io.link.next_event() catch {
+            if error == LinkError.Gone {
+                self.io.lost = true
+                self.after(now)
+            }
+            return error
+        }
+        return
+    }
+
+    /// The driver says the link is `up`.
+    public func link(&var self, up: Bool) {
+        self.io.link_up = up
+    }
+
+    /// The driver's end is gone: the interface has no address, every TCP
+    /// connection is aborted, and nothing is sent again.
+    public func driver_gone(&var self, now: UInt64) {
+        self.io.lost = true
+        self.after(now)
+    }
+
+    /// Takes every frame the driver published, gives the slots back, and
+    /// does what they call for.
+    public func frames(&var self, now: UInt64) {
+        self.receive(now)
+        self.after(now)
+    }
+
+    /// Ages what waits on time at `now`: the frames the driver published
+    /// first, then the DHCP client, a `Resolve`'s retries, and the stack's
+    /// timers.
+    public func tick(&var self, now: UInt64) {
+        self.receive(now)
+        self.retry_resolves(now)
+        self.stack.poll(now, &var self.io)
+        self.after(now)
+    }
+
+    func receive(&var self, now: UInt64) {
+        if self.io.lost { return }
+        let _ = try self.io.dev.poll() catch {
+            if error.is_fatal() {
+                self.io.dev_failed(error)
+                return
+            }
+            SlotRange(first: 0, count: 0)
+        }
+        var frame: [UInt8; SLOT] = [0; SLOT]
+        var got = 0
+        while {
+            let n = try self.io.dev.receive(&var frame) catch {
+                if error.is_fatal() {
+                    self.io.dev_failed(error)
+                    return
+                }
+                break
+            }
+            self.stack.receive(&frame[..(n as Int)], now, &var self.io)
+            got = got + 1
+        }
+        if got == 0 { return }
+        let range = try self.io.dev.release() catch {
+            if error.is_fatal() { self.io.dev_failed(error) }
+            return
+        }
+        let slots = self.io.dev.layout().slots(self.io.dev.in_ring())
+        self.io.rx_owed = merge(self.io.rx_owed, range, slots)
+    }
+
+    /// What every event ends with: the driver's loss acted on, the DHCP
+    /// client's step, each connection's slots taken and its answers read.
+    func after(&var self, now: UInt64) {
+        self.dhcp_step(now)
+        var c = 0
+        while c < self.clients.len() {
+            if self.clients[c].attached() {
+                self.drain(c, now)
+                self.take_dns(c)
+                self.finish_closes(c, now)
+            }
+            c = c + 1
+        }
+        self.check_lost(now)
+        self.io.flush()
+    }
+
+    /// The driver's loss, once: counted when its ring failed a check, the
+    /// address taken away and every TCP connection aborted.
+    func check_lost(&var self, now: UInt64) {
+        if not self.io.lost { return }
+        if let error = self.io.fault {
+            self.io.counts.faults.record(&error)
+            self.io.fault = None
+        }
+        if self.stack.config().is_none() && self.dhcp.is_none() { return }
+        self.stack.deconfigure()
+        self.dhcp = None
+        self.abort_all(now)
+    }
+
+    /// Aborts every TCP connection and listener a socket holds, and every
+    /// one a client closed.
+    func abort_all(&var self, now: UInt64) {
+        var c = 0
+        while c < self.clients.len() {
+            var id = 0
+            while id < SOCKETS {
+                let s = self.clients[c].sockets[id]
+                if s.kind == Kind.Tcp || s.kind == Kind.Listener {
+                    if let tcp = s.tcp {
+                        let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+                        self.io.counts.aborted = count_up(self.io.counts.aborted)
+                    }
+                    self.clients[c].sockets[id].tcp = None
+                }
+                id = id + 1
+            }
+            c = c + 1
+        }
+        var i = 0
+        while i < TCP_CONNECTIONS {
+            if let tcp = self.closing[i] {
+                if self.stack.tcp_state(tcp) != State.Closed {
+                    let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+                    self.io.counts.aborted = count_up(self.io.counts.aborted)
+                }
+            }
+            self.closing[i] = None
+            i = i + 1
+        }
+    }
+
+    /// A draw from the key: a number no host without the key can guess
+    /// within one boot. Each is the keyed hash of a count from zero, so one
+    /// boot of an image draws what the last drew (`svc-net`'s docs).
+    func draw(&var self) -> UInt32 {
+        self.draws = self.draws &+ 1
+        var tag: [UInt8; 12] = [0; 12]
+        tag[0] = 0x73
+        tag[1] = 0x76
+        tag[2] = 0x63
+        var i = 0
+        while i < 8 {
+            tag[4 + i] = UInt8.from(truncating: self.draws >> ((8 * i) as UInt64))
+            i = i + 1
+        }
+        UInt32.from(truncating: siphash(self.k0, self.k1, &tag))
+    }
+
+    /// The DHCP client's next step: the reply it was handed, then whatever
+    /// it has due.
+    func dhcp_step(&var self, now: UInt64) {
+        guard let held = self.dhcp else { return }
+        var client = held
+        if self.io.dhcp_in.full {
+            self.io.dhcp_in.full = false
+            // A reply the client refuses changes nothing.
+            let step = try client.receive(now, &self.io.dhcp_in.data[..self.io.dhcp_in.len],
+                                          self.io.dhcp_in.from.addr) catch { dhcp.Step.Idle }
+            self.dhcp_took(step, now)
+        }
+        var out: [UInt8; dhcp.MESSAGE_BYTES] = [0; dhcp.MESSAGE_BYTES]
+        while {
+            let step = client.poll(now, &var out)
+            match step {
+                case Idle -> break,
+                case Send(len, to) -> {
+                    let dest = SocketAddr(addr: to, port: dhcp.SERVER_PORT)
+                    let socket = self.dhcp_socket()
+                    let _ = self.stack.udp_send(socket, dest, &out[..len], now, &var self.io)
+                    break
+                },
+                case _ -> self.dhcp_took(step, now),
+            }
+        }
+        self.dhcp = client
+    }
+
+    /// The DHCP client's own socket.
+    func dhcp_socket(&self) -> UInt8 {
+        var i = 0
+        while i < UDP_SOCKETS {
+            if self.io.owners[i].conn == OWNER_DHCP { return i as UInt8 }
+            i = i + 1
+        }
+        panic("Server: the DHCP client has no socket")
+    }
+
+    /// A lease begun or renewed configures the interface; a lease lost takes
+    /// its address away and aborts what was connected from it.
+    func dhcp_took(&var self, step: dhcp.Step, now: UInt64) {
+        match step {
+            case Leased(lease) -> {
+                self.stack.configure(lease.config, &var self.io)
+                self.dns_server = lease.dns
+            },
+            case Lost -> {
+                self.stack.deconfigure()
+                self.dns_server = Ipv4Addr.unspecified()
+                self.abort_all(now)
+            },
+            case _ -> {},
+        }
+    }
+
+    /// The interface's state, as `IfStatus` answers it.
+    func if_status(&self) -> InterfaceStatus {
+        let none = Ipv4Addr.unspecified()
+        let cfg = self.stack.config()
+        let addr = if let c = cfg { c.addr() } else { none }
+        let netmask = if let c = cfg { c.netmask() } else { none }
+        let gateway = if let c = cfg { c.gateway() } else { none }
+        InterfaceStatus(up: self.is_up(), addr: addr_bytes(addr), netmask: addr_bytes(netmask),
+                        gateway: addr_bytes(gateway), dns: addr_bytes(self.dns_server),
+                        mtu: self.mtu, mac: self.stack.mac().octets)
+    }
+
+    // -------------------------------------------------------------------------
+    // Connections
+    // -------------------------------------------------------------------------
+
+    /// Gives connection `conn` the ring `end` it asked for at `Attach`, and
+    /// answers the `Attach` in `body`.
+    public func attach(&var self, conn: Int, end: Endpoint<M>, body: &var SockBody) -> UInt {
+        let shape = end.layout()
+        self.clients[conn].ring = Attached(end: end)
+        self.clients[conn].was_attached = true
+        let counts = RingCounts(to_server: shape.slots(Ring.ToServer) as UInt16,
+                                to_client: shape.slots(Ring.ToClient) as UInt16)
+        body.ok_attach(&counts)
+    }
+
+    /// Connection `conn`'s `Attach` carried no ring the server could use:
+    /// counted, as `why` when its mapping was shorter than its layout, and
+    /// the connection ended.
+    public func ring_refused(&var self, conn: Int, why: RingError?, now: UInt64) {
+        if let e = why {
+            self.io.counts.faults.record(&e)
+        } else {
+            self.io.counts.rings_refused = count_up(self.io.counts.rings_refused)
+        }
+        self.end(conn, now)
+        self.after(now)
+    }
+
+    /// Connection `conn`'s client end is gone: every socket it held is
+    /// closed, a TCP one aborted.
+    public func gone(&var self, conn: Int, now: UInt64) {
+        self.close_all(conn, now)
+        self.clients[conn].live = false
+        self.after(now)
+    }
+
+    /// The claim behind the call held under `conn` and `slot` was dropped.
+    /// An abandoned `TcpConnect` aborts its connection and frees its id,
+    /// which the client never learned; any other held call is forgotten.
+    public func abandon(&var self, conn: Int, slot: Int, now: UInt64) {
+        if slot == RESOLVE_SLOT {
+            self.end_resolve(conn)
+        } else if slot >= 0 && slot < SOCKETS {
+            let s = self.clients[conn].sockets[slot]
+            if s.hold == Hold.Connect {
+                if let tcp = s.tcp { let _ = self.stack.tcp_abort(tcp, now, &var self.io) }
+                self.clients[conn].sockets[slot] = Socket.free()
+            } else {
+                self.clients[conn].sockets[slot].hold = Hold.Nothing
+            }
+        }
+        self.io.counts.abandoned = count_up(self.io.counts.abandoned)
+        self.after(now)
+    }
+
+    /// The reply of an answer that opened socket `opened` of connection
+    /// `conn` did not land: its claim was dropped, which the abandonment the
+    /// process might have been told first would have said. The client never
+    /// learned the id, so the connection is aborted and the id freed.
+    public func undelivered(&var self, conn: Int, opened: Int, now: UInt64) {
+        if opened >= 0 && opened < SOCKETS {
+            if let tcp = self.clients[conn].sockets[opened].tcp {
+                let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+                self.io.counts.aborted = count_up(self.io.counts.aborted)
+            }
+            self.clients[conn].sockets[opened] = Socket.free()
+        }
+        self.io.counts.abandoned = count_up(self.io.counts.abandoned)
+        self.after(now)
+    }
+
+    /// The server ends connection `conn`: its sockets are closed as a gone
+    /// client's are, and the process is told (`take_ended`).
+    func end(&var self, conn: Int, now: UInt64) {
+        if not self.clients[conn].live { return }
+        self.close_all(conn, now)
+        self.clients[conn].live = false
+        self.clients[conn].ended = true
+    }
+
+    /// A value of connection `conn`'s ring failed a check: counted, and the
+    /// connection ended.
+    func ring_fault(&var self, conn: Int, error: RingError, now: UInt64) {
+        self.io.counts.faults.record(&error)
+        self.end(conn, now)
+    }
+
+    /// Closes every socket of connection `conn`, a TCP one by abort, and
+    /// forgets its ring.
+    func close_all(&var self, conn: Int, now: UInt64) {
+        var id = 0
+        while id < SOCKETS {
+            let s = self.clients[conn].sockets[id]
+            match s.kind {
+                case Udp -> self.free_udp(s.udp),
+                case Free -> {},
+                case _ -> {
+                    if let tcp = s.tcp {
+                        if self.stack.tcp_state(tcp) != State.Closed {
+                            let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+                            self.io.counts.aborted = count_up(self.io.counts.aborted)
+                        }
+                    }
+                },
+            }
+            self.clients[conn].sockets[id] = Socket.free()
+            id = id + 1
+        }
+        self.end_resolve(conn)
+        self.io.incoming[conn].count = 0
+        self.io.incoming[conn].dns.full = false
+        self.clients[conn].detach()
+    }
+
+    /// Frees the stack's UDP socket `udp`.
+    func free_udp(&var self, udp: UInt8) {
+        let _ = self.stack.udp_close(udp)
+        self.io.owners[udp as Int] = Owner.none()
+    }
+
+    // -------------------------------------------------------------------------
+    // Requests
+    // -------------------------------------------------------------------------
+
+    /// One request on connection `conn` at `now`: answered in `body`, held,
+    /// or an `Attach` for the process to map (`Served`).
+    ///
+    /// The statuses are `sockproto`'s, in its order: the wire's `BadOp` and
+    /// `BadArg`, then `NotAttached` and `Attached`, then a `Send`'s range
+    /// against the ring (`BadArg`), then `NoSocket`, `WrongKind` and `Busy`,
+    /// then each op's own.
+    public func request(&var self, conn: Int, frame: &Frame, now: UInt64,
+                        body: &var SockBody) -> Served {
+        let served = self.decide(conn, &frame, now, &var body)
+        self.after(now)
+        served
+    }
+
+    func decide(&var self, conn: Int, frame: &Frame, now: UInt64,
+                body: &var SockBody) -> Served {
+        let req = try frame.request() catch { return Served.Now(body.refuse(error.status())) }
+        if not self.clients[conn].attached() {
+            match req {
+                case Attach(to_server, to_client) -> {
+                    let shape = try sockproto.layout(to_server, to_client) catch {
+                        return Served.Now(body.refuse(SockStatus.BadArg))
+                    }
+                    return Served.Attach(shape)
+                },
+                case _ -> { return Served.Now(body.refuse(SockStatus.NotAttached)) },
+            }
+        }
+        match req {
+            case Attach(_, _) -> Served.Now(body.refuse(SockStatus.Attached)),
+            case UdpOpen(port) -> self.udp_open(conn, port, &var body),
+            case TcpConnect(addr, port) -> self.tcp_connect(conn, addr, port, now, &var body),
+            case TcpListen(port) -> self.tcp_listen(conn, port, now, &var body),
+            case Accept(id) -> self.accept(conn, id, &var body),
+            case Send(id, range) -> self.send(conn, id, range, now, &var body),
+            case Recv(id) -> self.recv(conn, id, &var body),
+            case Close(id) -> self.close(conn, id, now, &var body),
+            case Resolve(name) -> self.resolve(conn, &name, now, &var body),
+            case IfStatus -> {
+                let status = self.if_status()
+                Served.Now(body.ok_if_status(&status))
+            },
+        }
+    }
+
+    /// The status that refuses `id` for an op on an open socket that is
+    /// not a listener (`listener` false) or is one (`listener` true), or
+    /// `Ok`.
+    func socket_status(&self, conn: Int, id: UInt8, listener: Bool) -> SockStatus {
+        let s = self.clients[conn].sockets[id as Int]
+        if not s.open() { return SockStatus.NoSocket }
+        if (s.kind == Kind.Listener) != listener { return SockStatus.WrongKind }
+        if s.hold != Hold.Nothing { return SockStatus.Busy }
+        SockStatus.Ok
+    }
+
+    func udp_open(&var self, conn: Int, port: UInt16, body: &var SockBody) -> Served {
+        let opened = try self.stack.udp_open(port) catch {
+            return match error {
+                case InUse(_) -> refuse(&var body, SockStatus.InUse),
+                case Full -> refuse(&var body, SockStatus.NoRoom),
+            }
+        }
+        guard let id = self.clients[conn].free_id() else {
+            let _ = self.stack.udp_close(opened.id)
+            return refuse(&var body, SockStatus.NoRoom)
+        }
+        self.clients[conn].sockets[id as Int] = Socket(kind: Kind.Udp, udp: opened.id, tcp: None,
+                                                       port: opened.port, hold: Hold.Nothing,
+                                                       closing: false)
+        self.io.owners[opened.id as Int] = Owner(conn: conn, socket: id as Int)
+        let answer = Opened(id: id, port: opened.port)
+        Served.Now(body.ok_opened(&answer))
+    }
+
+    func tcp_connect(&var self, conn: Int, addr: [UInt8; 4], port: UInt16, now: UInt64,
+                     body: &var SockBody) -> Served {
+        guard let id = self.clients[conn].free_id() else {
+            return refuse(&var body, SockStatus.NoRoom)
+        }
+        if self.clients[conn].held() >= MAX_HELD { return refuse(&var body, SockStatus.NoRoom) }
+        if not self.is_up() { return refuse(&var body, SockStatus.Down) }
+        let to = SocketAddr(addr: Ipv4Addr(bytes: &addr, at: 0), port: port)
+        let tcp = try self.stack.tcp_connect(to, now, &var self.io) catch {
+            return refuse(&var body, open_status(error))
+        }
+        let local = try self.stack.tcp_status(tcp) catch {
+            return refuse(&var body, ended_status(error))
+        }
+        self.clients[conn].sockets[id as Int] = Socket(kind: Kind.Tcp, udp: 0, tcp: tcp,
+                                                       port: local.local.port,
+                                                       hold: Hold.Connect, closing: false)
+        Served.Held(id as Int)
+    }
+
+    func tcp_listen(&var self, conn: Int, port: UInt16, now: UInt64,
+                    body: &var SockBody) -> Served {
+        let tcp = try self.stack.tcp_listen(port) catch {
+            return refuse(&var body, open_status(error))
+        }
+        guard let id = self.clients[conn].free_id() else {
+            let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+            return refuse(&var body, SockStatus.NoRoom)
+        }
+        self.clients[conn].sockets[id as Int] = Socket(kind: Kind.Listener, udp: 0, tcp: tcp,
+                                                       port: port, hold: Hold.Nothing,
+                                                       closing: false)
+        Served.Now(body.ok_listening(id))
+    }
+
+    func accept(&var self, conn: Int, id: UInt8, body: &var SockBody) -> Served {
+        let status = self.socket_status(conn, id, true)
+        if status != SockStatus.Ok { return refuse(&var body, status) }
+        if self.clients[conn].held() >= MAX_HELD { return refuse(&var body, SockStatus.NoRoom) }
+        self.clients[conn].sockets[id as Int].hold = Hold.Accept
+        Served.Held(id as Int)
+    }
+
+    func recv(&var self, conn: Int, id: UInt8, body: &var SockBody) -> Served {
+        let status = self.socket_status(conn, id, false)
+        if status != SockStatus.Ok { return refuse(&var body, status) }
+        if self.clients[conn].held() >= MAX_HELD { return refuse(&var body, SockStatus.NoRoom) }
+        self.clients[conn].sockets[id as Int].hold = Hold.Recv
+        Served.Held(id as Int)
+    }
+
+    func send(&var self, conn: Int, id: UInt8, range: SlotRange, now: UInt64,
+              body: &var SockBody) -> Served {
+        let named = try self.clients[conn].claim(range) catch {
+            self.ring_fault(conn, error, now)
+            return refuse(&var body, SockStatus.BadArg)
+        }
+        if not named { return refuse(&var body, SockStatus.BadArg) }
+        let s = self.clients[conn].sockets[id as Int]
+        // The slots are the client's next, whoever they are for: a refused
+        // `Send`'s are taken and dropped, so the ring stays in step.
+        var status = SockStatus.Ok
+        if not s.open() {
+            status = SockStatus.NoSocket
+        } else if s.kind == Kind.Listener {
+            status = SockStatus.WrongKind
+        } else if not self.is_up() {
+            status = SockStatus.Down
+        }
+        let owner = if status == SockStatus.Ok { id } else { NO_SOCKET }
+        self.clients[conn].record(range.count, owner)
+        Served.Now(body.refuse(status))
+    }
+
+    func close(&var self, conn: Int, id: UInt8, now: UInt64, body: &var SockBody) -> Served {
+        let s = self.clients[conn].sockets[id as Int]
+        if not s.open() { return refuse(&var body, SockStatus.NoSocket) }
+        if s.hold != Hold.Nothing {
+            self.clients[conn].cancelled[id as Int] = true
+            self.clients[conn].sockets[id as Int].hold = Hold.Nothing
+        }
+        self.clients[conn].sockets[id as Int].closing = true
+        // A datagram the client sent and the server has not taken is
+        // dropped; a TCP socket's data goes before its FIN.
+        if s.kind == Kind.Udp { self.clients[conn].disown(id) }
+        Served.Now(body.ok())
+    }
+
+    func resolve(&var self, conn: Int, name: &sockproto.Name, now: UInt64,
+                 body: &var SockBody) -> Served {
+        // The name first: one the query refuses is `BadArg` before anything
+        // is held, drawn or bound.
+        let bytes = name.bytes()
+        var query = try dns.Query(0, Ipv4Addr.unspecified(), &bytes[..(name.len() as Int)]) catch {
+            return refuse(&var body, SockStatus.BadArg)
+        }
+        if self.clients[conn].resolving.is_some() { return refuse(&var body, SockStatus.Busy) }
+        if self.clients[conn].held() >= MAX_HELD { return refuse(&var body, SockStatus.NoRoom) }
+        let udp = try self.query_socket() catch { return refuse(&var body, SockStatus.NoRoom) }
+        let server = self.dns_server
+        if not self.is_up() || server.is_unspecified() {
+            let _ = self.stack.udp_close(udp)
+            return refuse(&var body, SockStatus.Down)
+        }
+        query.id = UInt16.from(truncating: self.draw())
+        query.server = server
+        self.io.owners[udp as Int] = Owner(conn: conn, socket: RESOLVE_SLOT)
+        self.io.incoming[conn].dns.full = false
+        self.clients[conn].resolving = Resolving(query: query, udp: udp, sent_at: now,
+                                                 tries: 0, done: false,
+                                                 status: SockStatus.Ok, addr: [0; 4])
+        self.ask(conn, now)
+        Served.Held(RESOLVE_SLOT)
+    }
+
+    /// A UDP socket for a query, on a port drawn from the dynamic range
+    /// (RFC 5452 §9.2), so the port a query comes from is as hard to guess
+    /// as its id. A drawn port in use is drawn again, a few times, before
+    /// the next free one is taken; `Full` when the stack has no socket.
+    func query_socket(&var self) -> Result<UInt8, BindError> {
+        let span = (EPHEMERAL_LAST - EPHEMERAL_FIRST) as UInt32 + 1
+        var tries = 0
+        while tries < PORT_DRAWS {
+            let port = EPHEMERAL_FIRST + UInt16.from(truncating: self.draw() % span)
+            let opened = try self.stack.udp_open(port) catch {
+                if error == BindError.Full { return error }
+                tries = tries + 1
+                continue
+            }
+            return opened.id
+        }
+        let opened = try self.stack.udp_open(0)
+        return opened.id
+    }
+
+    /// Sends connection `conn`'s query, once more.
+    func ask(&var self, conn: Int, now: UInt64) {
+        guard let held = self.clients[conn].resolving else { return }
+        var r = held
+        var out: [UInt8; dns.MAX_QUERY_BYTES] = [0; dns.MAX_QUERY_BYTES]
+        let n = r.query.write(&var out)
+        let to = SocketAddr(addr: r.query.server, port: dns.PORT)
+        let _ = self.stack.udp_send(r.udp, to, &out[..n], now, &var self.io)
+        r.tries = r.tries + 1
+        r.sent_at = now
+        self.clients[conn].resolving = r
+    }
+
+    /// Ends connection `conn`'s `Resolve`, freeing its socket.
+    func end_resolve(&var self, conn: Int) {
+        let held = self.clients[conn].resolving
+        if let r = held {
+            self.free_udp(r.udp)
+            self.clients[conn].resolving = None
+            self.io.incoming[conn].dns.full = false
+        }
+    }
+
+    /// Reads the DNS server's answer to connection `conn`'s query, if one
+    /// came.
+    func take_dns(&var self, conn: Int) {
+        guard let held = self.clients[conn].resolving else { return }
+        var r = held
+        if r.done || not self.io.incoming[conn].dns.full { return }
+        self.io.incoming[conn].dns.full = false
+        let len = self.io.incoming[conn].dns.len
+        let from = self.io.incoming[conn].dns.from
+        let said = try r.query.parse(&self.io.incoming[conn].dns.data[..len], from) catch {
+            // Not an answer to this query: it waits on.
+            return
+        }
+        r.done = true
+        match said {
+            case Found(address, _) -> {
+                r.status = SockStatus.Ok
+                r.addr = addr_bytes(address)
+            },
+            case _ -> { r.status = SockStatus.NotFound },
+        }
+        self.clients[conn].resolving = r
+    }
+
+    /// Sends each unanswered query again after `DNS_RETRY_MS`, and gives
+    /// one up after `DNS_TRIES`.
+    func retry_resolves(&var self, now: UInt64) {
+        var c = 0
+        while c < self.clients.len() {
+            let held = self.clients[c].resolving
+            if let r = held {
+                if not r.done && now >= r.sent_at && now - r.sent_at >= DNS_RETRY_MS {
+                    if r.tries >= DNS_TRIES {
+                        var given_up = r
+                        given_up.done = true
+                        given_up.status = SockStatus.TimedOut
+                        self.clients[c].resolving = given_up
+                    } else {
+                        self.ask(c, now)
+                    }
+                }
+            }
+            c = c + 1
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // The data
+    // -------------------------------------------------------------------------
+
+    /// Takes connection `conn`'s claimed slots in order, as far as the stack
+    /// takes them.
+    func drain(&var self, conn: Int, now: UInt64) {
+        while self.clients[conn].attached() {
+            if self.clients[conn].carry_for != NO_SOCKET {
+                if not self.write_carry(conn, now) { return }
+                continue
+            }
+            if self.clients[conn].claim_count == 0 { return }
+            let owner = try self.clients[conn].take() catch {
+                self.ring_fault(conn, error, now)
+                return
+            }
+            if owner == NO_SOCKET {
+                self.io.counts.slots_dropped = count_up(self.io.counts.slots_dropped)
+                continue
+            }
+            let s = self.clients[conn].sockets[owner as Int]
+            match s.kind {
+                case Udp -> self.send_datagram(conn, s.udp, now),
+                case Tcp -> { self.clients[conn].carry_for = owner },
+                case _ -> {
+                    self.io.counts.slots_dropped = count_up(self.io.counts.slots_dropped)
+                },
+            }
+        }
+    }
+
+    /// Sends the datagram in connection `conn`'s carry from UDP socket `udp`.
+    /// A slot shorter than a datagram's header ends the connection.
+    func send_datagram(&var self, conn: Int, udp: UInt8, now: UInt64) {
+        let len = self.clients[conn].carry_len as UInt
+        let d = try datagram(&self.clients[conn].carry, len) catch {
+            self.io.counts.datagrams_short = count_up(self.io.counts.datagrams_short)
+            self.end(conn, now)
+            return
+        }
+        if not self.is_up() {
+            self.io.counts.slots_dropped = count_up(self.io.counts.slots_dropped)
+            return
+        }
+        let to = SocketAddr(addr: Ipv4Addr(bytes: &d.addr, at: 0), port: d.port)
+        let at = d.payload_at as Int
+        let end = at + (d.payload_len as Int)
+        try self.stack.udp_send(udp, to, &self.clients[conn].carry[at..end], now,
+                                &var self.io) catch {
+            self.io.counts.datagrams_unsent = count_up(self.io.counts.datagrams_unsent)
+        }
+    }
+
+    /// Writes what is left of connection `conn`'s carry to its TCP socket.
+    /// False while the connection's send buffer is full and some is left.
+    func write_carry(&var self, conn: Int, now: UInt64) -> Bool {
+        let owner = self.clients[conn].carry_for
+        let s = self.clients[conn].sockets[owner as Int]
+        let at = self.clients[conn].carry_at
+        let len = self.clients[conn].carry_len
+        guard let tcp = s.tcp else {
+            self.clients[conn].carry_for = NO_SOCKET
+            self.io.counts.slots_dropped = count_up(self.io.counts.slots_dropped)
+            return true
+        }
+        if at >= len {
+            self.clients[conn].carry_for = NO_SOCKET
+            return true
+        }
+        let n = try self.stack.tcp_write(tcp, &self.clients[conn].carry[at..len], now,
+                                         &var self.io) catch {
+            if error == CallError.WouldBlock { return false }
+            self.clients[conn].carry_for = NO_SOCKET
+            self.io.counts.slots_dropped = count_up(self.io.counts.slots_dropped)
+            return true
+        }
+        self.clients[conn].carry_at = at + n
+        if at + n >= len {
+            self.clients[conn].carry_for = NO_SOCKET
+            return true
+        }
+        false
+    }
+
+    /// Ends each socket of connection `conn` the client closed, once its
+    /// slots have drained: a UDP socket's port is freed, and a TCP
+    /// connection's FIN follows its data.
+    func finish_closes(&var self, conn: Int, now: UInt64) {
+        var id = 0
+        while id < SOCKETS {
+            let s = self.clients[conn].sockets[id]
+            if s.closing && not self.clients[conn].has_claims(id as UInt8) {
+                match s.kind {
+                    case Udp -> {
+                        self.free_udp(s.udp)
+                        self.io.incoming[conn].forget(id as UInt8)
+                    },
+                    case _ -> {
+                        if let tcp = s.tcp {
+                            let _ = self.stack.tcp_close(tcp, now, &var self.io)
+                            self.linger(tcp)
+                        }
+                    },
+                }
+                self.clients[conn].sockets[id] = Socket.free()
+            }
+            id = id + 1
+        }
+    }
+
+    /// Keeps `tcp`, a connection a client closed, until it ends.
+    func linger(&var self, tcp: ConnId) {
+        var i = 0
+        while i < TCP_CONNECTIONS {
+            let free = if let held = self.closing[i] {
+                self.stack.tcp_state(held) == State.Closed
+            } else {
+                true
+            }
+            if free {
+                self.closing[i] = tcp
+                return
+            }
+            i = i + 1
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Answers
+    // -------------------------------------------------------------------------
+
+    /// The next held call that can be answered at `now`, its answer in
+    /// `body`, or `None`.
+    public func next_answer(&var self, now: UInt64, body: &var SockBody) -> Answer? {
+        var c = 0
+        while c < self.clients.len() {
+            if self.clients[c].attached() {
+                var id = 0
+                while id < SOCKETS {
+                    let hold = self.clients[c].sockets[id].hold
+                    if let len = self.answer_socket(c, id, now, &var body) {
+                        var opened = -1
+                        if body.bytes[0] == SockStatus.Ok as UInt8 {
+                            if hold == Hold.Connect { opened = id }
+                            if hold == Hold.Accept { opened = body.bytes[1] as Int }
+                        }
+                        return Answer(conn: c, slot: id, len: len, opened: opened)
+                    }
+                    id = id + 1
+                }
+                if let len = self.answer_resolve(c, &var body) {
+                    return Answer(conn: c, slot: RESOLVE_SLOT, len: len, opened: -1)
+                }
+            }
+            c = c + 1
+        }
+        // Reading may have sent an acknowledgment, and a ring fault a reset.
+        self.io.flush()
+        None
+    }
+
+    func answer_socket(&var self, conn: Int, id: Int, now: UInt64, body: &var SockBody) -> UInt? {
+        if self.clients[conn].cancelled[id] {
+            self.clients[conn].cancelled[id] = false
+            return body.refuse(SockStatus.NoSocket)
+        }
+        let s = self.clients[conn].sockets[id]
+        if s.hold == Hold.Nothing { return None }
+        match s.hold {
+            case Recv -> {
+                if s.kind == Kind.Udp { return self.answer_datagrams(conn, id, now, &var body) }
+                return self.answer_stream(conn, id, now, &var body)
+            },
+            case Accept -> { return self.answer_accept(conn, id, &var body) },
+            case Connect -> { return self.answer_connect(conn, id, &var body) },
+            case Nothing -> { return None },
+        }
+    }
+
+    /// A UDP socket's `Recv`: every datagram kept for it that the ring has
+    /// room for, one to a slot, each opening with its source.
+    func answer_datagrams(&var self, conn: Int, id: Int, now: UInt64,
+                          body: &var SockBody) -> UInt? {
+        if self.io.incoming[conn].first_for(id as UInt8).is_none() {
+            // Nothing kept, and nothing more can come.
+            if not self.io.lost { return None }
+            self.clients[conn].sockets[id].hold = Hold.Nothing
+            return body.refuse(SockStatus.Down)
+        }
+        var room = try self.clients[conn].room() catch {
+            self.ring_fault(conn, error, now)
+            return None
+        }
+        if room == 0 { return None }
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        while room > 0 {
+            guard let k = self.io.incoming[conn].first_for(id as UInt8) else { break }
+            let from = self.io.incoming[conn].kept[k].from
+            let n = self.io.incoming[conn].kept[k].len
+            let source = addr_bytes(from.addr)
+            let at = put_datagram_header(&var slot, &source, from.port) as Int
+            put_bytes(&var slot, at, &self.io.incoming[conn].kept[k].data[..n])
+            try self.clients[conn].put(&slot, (at + n) as UInt) catch {
+                self.ring_fault(conn, error, now)
+                return None
+            }
+            self.io.incoming[conn].remove(k)
+            room = room - 1
+        }
+        let range = try self.clients[conn].publish() catch {
+            self.ring_fault(conn, error, now)
+            return None
+        }
+        self.clients[conn].sockets[id].hold = Hold.Nothing
+        body.ok_received(range)
+    }
+
+    /// A TCP socket's `Recv`: what the connection received, in as many slots
+    /// as the ring has room for; `Ended` once the peer has closed and nothing
+    /// is left.
+    func answer_stream(&var self, conn: Int, id: Int, now: UInt64,
+                       body: &var SockBody) -> UInt? {
+        guard let tcp = self.clients[conn].sockets[id].tcp else {
+            self.clients[conn].sockets[id].hold = Hold.Nothing
+            return body.refuse(if self.is_up() { SockStatus.Ended } else { SockStatus.Down })
+        }
+        var room = try self.clients[conn].room() catch {
+            self.ring_fault(conn, error, now)
+            return None
+        }
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        var wrote = 0
+        var status = SockStatus.Ok
+        while room > 0 {
+            let got = try self.stack.tcp_read(tcp, &var slot[0..SLOT], now, &var self.io) catch {
+                if error != CallError.WouldBlock { status = ended_status(error) }
+                break
+            }
+            if got == 0 {
+                status = SockStatus.Ended
+                break
+            }
+            try self.clients[conn].put(&slot, got as UInt) catch {
+                self.ring_fault(conn, error, now)
+                return None
+            }
+            wrote = wrote + 1
+            room = room - 1
+        }
+        if wrote > 0 {
+            let range = try self.clients[conn].publish() catch {
+                self.ring_fault(conn, error, now)
+                return None
+            }
+            self.clients[conn].sockets[id].hold = Hold.Nothing
+            return body.ok_received(range)
+        }
+        if status == SockStatus.Ok { return None }
+        self.clients[conn].sockets[id].hold = Hold.Nothing
+        body.refuse(status)
+    }
+
+    /// A listener's `Accept`: the next connection it took in, under an id of
+    /// its own, while the connection has one free.
+    func answer_accept(&var self, conn: Int, id: Int, body: &var SockBody) -> UInt? {
+        guard let listener = self.clients[conn].sockets[id].tcp else {
+            self.clients[conn].sockets[id].hold = Hold.Nothing
+            return body.refuse(SockStatus.Down)
+        }
+        guard let fresh = self.clients[conn].free_id() else { return None }
+        let tcp = try self.stack.tcp_accept(listener) catch {
+            if error == CallError.WouldBlock { return None }
+            self.clients[conn].sockets[id].hold = Hold.Nothing
+            return body.refuse(SockStatus.Down)
+        }
+        let status = try self.stack.tcp_status(tcp) catch {
+            self.clients[conn].sockets[id].hold = Hold.Nothing
+            return body.refuse(ended_status(error))
+        }
+        self.clients[conn].sockets[fresh as Int] = Socket(kind: Kind.Tcp, udp: 0, tcp: tcp,
+                                                          port: status.local.port,
+                                                          hold: Hold.Nothing, closing: false)
+        self.clients[conn].sockets[id].hold = Hold.Nothing
+        let accepted = Accepted(id: fresh, addr: addr_bytes(status.remote.addr),
+                                port: status.remote.port)
+        body.ok_accepted(&accepted)
+    }
+
+    /// A `TcpConnect`: the connection's id and port once its handshake is
+    /// done, or why it ended; an id whose connection ended is free again.
+    func answer_connect(&var self, conn: Int, id: Int, body: &var SockBody) -> UInt? {
+        let s = self.clients[conn].sockets[id]
+        guard let tcp = s.tcp else {
+            self.clients[conn].sockets[id] = Socket.free()
+            return body.refuse(SockStatus.Down)
+        }
+        let state = self.stack.tcp_state(tcp)
+        if state == State.SynSent || state == State.SynReceived { return None }
+        if state == State.Closed {
+            let why = match self.stack.tcp_status(tcp) {
+                case Ok(_) -> SockStatus.Unreachable,
+                case Err(e) -> {
+                    if e == CallError.NoConnection { SockStatus.Unreachable } else { ended_status(e) }
+                },
+            }
+            self.clients[conn].sockets[id] = Socket.free()
+            return body.refuse(if self.is_up() { why } else { SockStatus.Down })
+        }
+        self.clients[conn].sockets[id].hold = Hold.Nothing
+        let answer = Opened(id: id as UInt8, port: s.port)
+        body.ok_opened(&answer)
+    }
+
+    /// Connection `conn`'s `Resolve`, once it has its answer.
+    func answer_resolve(&var self, conn: Int, body: &var SockBody) -> UInt? {
+        guard let r = self.clients[conn].resolving else { return None }
+        if not r.done { return None }
+        self.end_resolve(conn)
+        if r.status != SockStatus.Ok { return body.refuse(r.status) }
+        body.ok_resolved(&r.addr)
+    }
+}
+
+/// A refusal: `status` alone.
+func refuse(body: &var SockBody, status: SockStatus) -> Served {
+    Served.Now(body.refuse(status))
+}

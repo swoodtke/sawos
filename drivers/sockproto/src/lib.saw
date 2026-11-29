@@ -83,6 +83,60 @@
 //! by `map` with the status `NoResource`: the stack counts it and ends the
 //! connection. An application's death is the connection's peer-closed, which
 //! closes every socket it held.
+//!
+//! # What the stack settles
+//!
+//! The stack (`svc-net`, whose decisions are `netserve`'s) settles what the
+//! protocol leaves open:
+//!
+//!   - `Attach` with no handle is `BadArg` and keeps the connection, so the
+//!     client may attach again; a handle on any other request is released
+//!     unread. A `Send`'s range is checked against the ring after
+//!     `NotAttached` and `Attached`, as `BadArg`: it must name the next slots
+//!     the client published and no earlier `Send` named.
+//!   - `Send` is answered at once. Its slots are taken in ring order: a UDP
+//!     slot is sent then, a TCP slot as the connection's send buffer takes
+//!     it, so a TCP socket whose peer stops reading holds the slots behind
+//!     it, and the client learns its room from the ring (`Endpoint.room`). A
+//!     refused `Send`'s slots, and a socket's sent while there is no
+//!     interface (`Down`), are taken and dropped, so the ring stays in step.
+//!     A slot shorter than a datagram's header ends the connection.
+//!   - The stack writes the `ToClient` ring only to answer a `Recv`, so the
+//!     slots an answer names are the next the client takes. A UDP datagram
+//!     waits in a backlog of a few for its socket's `Recv`, and one that
+//!     finds it full is dropped and counted. A TCP `Recv` is answered with
+//!     what was received, `Ended` once the peer has closed and nothing is
+//!     left or the connection was given up in an orderly way, `Refused` after
+//!     a reset and `TimedOut` after its retransmissions.
+//!   - A `TcpConnect` to a destination the interface cannot send to, or
+//!     whose connection was aborted under it, is `Unreachable`; with no
+//!     interface it is `Down`. An `Accept` on a listener the stack aborted
+//!     (the driver gone) is `Down`.
+//!   - `Close` answers a call held on the socket `NoSocket`. A UDP socket's
+//!     datagrams not yet taken are dropped, and a TCP connection's data goes
+//!     before its FIN; its id is free once that data is taken. A connection
+//!     the client closed goes on to its end after the socket is gone.
+//!   - `Resolve` checks its name first: one a DNS query cannot carry is
+//!     `BadArg`. It is held until the DNS server answers, or `TimedOut` after
+//!     its retries: `NotFound` for any answer with no address. A second while
+//!     one is held is `Busy`; with no interface or no DNS server it is
+//!     `Down`. Its query's id and source port are both drawn.
+//!   - The stack holds a few calls per connection at once
+//!     (`netserve.MAX_HELD`): past them a call that would be held is
+//!     `NoRoom`. A held call whose claim the client drops is forgotten; an
+//!     abandoned `TcpConnect` aborts its connection and frees its id, which
+//!     the client never learned.
+//!   - A client gone closes every socket it held, a TCP connection or
+//!     listener by abort, so its peer is reset: a socket it closed whose
+//!     data was still in the ring included.
+//!   - With the driver gone, a UDP `Recv` with nothing kept for it is
+//!     `Down`, as a TCP one is.
+//!   - The stack's capacity is shared by every application, first come,
+//!     with no share of its own for any connection: its 8 TCP connections
+//!     and listeners, its 16 UDP sockets (a `Resolve` takes one while it is
+//!     held), and its queue of 4 frames waiting on an address. A full TCP
+//!     table gives a new connection the slot of the one longest in
+//!     TIME-WAIT.
 
 import pktring.{Layout, LayoutError, MAX_SLOTS, SlotRange}
 

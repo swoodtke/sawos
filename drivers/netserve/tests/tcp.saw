@@ -1,0 +1,408 @@
+// TCP through the server against the peer's echo: a TcpConnect held until
+// the handshake is done, data sent and echoed back, the client's close
+// taking the connection to TIME-WAIT; Ended once the peer closed first; a
+// connection refused; a listener's Accept held until the peer connects; a
+// client gone holding a connection, which is aborted and its peer reset; an
+// abandoned TcpConnect, whose id is free again; and when the server is idle.
+
+import netserve.bench.{Bench, ECHO_PORT, Got, guest_ip, peer_ip}
+import sockproto.{SockBody, SockOp, SockStatus, accepted_reply, listening_reply, opened_reply,
+                  received_reply}
+import netstack.{CallError, Ipv4Addr, SocketAddr}
+import netstack.tcpconn.{State}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func same(got: &Got, text: String) -> Bool {
+    if got.len != text.len() { return false }
+    var i = 0
+    while i < got.len {
+        if got.bytes[i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+func refused(b: &Bench, k: Int, status: SockStatus) -> Bool {
+    b.answered(k) && b.reply_len(k) == 1 && b.status(k) == status as UInt8
+}
+
+/// `TcpConnect` on connection `conn` to `addr`'s `port`.
+func connect_to(b: &var Bench, conn: Int, addr: Ipv4Addr, port: UInt16) -> Int {
+    var body = SockBody.empty()
+    var bytes: [UInt8; 4] = [0; 4]
+    addr.write(&var bytes, 0)
+    let n = body.tcp_connect(&bytes, port)
+    b.post(conn, body, n)
+}
+
+func connected_id(b: &Bench, k: Int) -> UInt8 {
+    let f = b.reply(k)
+    let o = try! opened_reply(&f)
+    o.id
+}
+
+func slots(b: &Bench, k: Int) -> UInt16 {
+    let f = b.reply(k)
+    let range = try! received_reply(&f)
+    range.count
+}
+
+func echoed() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    let f = b.reply(c)
+    let opened = try! opened_reply(&f)
+    check(opened.id == 0 && opened.port == 49152, "TcpConnect answers the id and the local port")
+    check(b.peer_connections() == 1 && b.peer_state(0) == State.Established,
+          "the peer has the connection")
+    let s = b.send_text(0, opened.id, None, "hello over tcp")
+    let r = b.socket_op(0, SockOp.Recv, opened.id)
+    b.pump()
+    check(refused(&b, s, SockStatus.Ok), "the Send is Ok")
+    let got = b.take(0, slots(&b, r), false)
+    check(same(&got, "hello over tcp"), "the echo comes back")
+    check(not b.server.value().idle(), "a live client keeps the server busy")
+    let close = b.socket_op(0, SockOp.Close, opened.id)
+    b.pump()
+    check(refused(&b, close, SockStatus.Ok), "Close is Ok")
+    check(b.peer_state(0) == State.Closed || b.peer_state(0) == State.LastAck,
+          "the peer saw the FIN and sent its own")
+    b.gone(0)
+    b.gone(1)
+    check(b.server.value().idle(), "every client gone, the close done: idle")
+}
+
+func ended() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    let id = connected_id(&b, c)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(b.pending(r), "a Recv with nothing received is held")
+    b.peer_close(0)
+    check(refused(&b, r, SockStatus.Ended), "the peer's FIN answers it Ended")
+    let again = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(refused(&b, again, SockStatus.Ended), "and every later Recv")
+}
+
+func refused_connect() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let c = connect_to(&var b, 0, peer_ip(), 9)
+    b.pump()
+    check(refused(&b, c, SockStatus.Refused), "a port with no listener answers Refused")
+    let next = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    check(connected_id(&b, next) == 0, "and its id is free again")
+}
+
+func accepted() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    var body = SockBody.empty()
+    let n = body.tcp_listen(80)
+    let l = b.post(0, body, n)
+    b.pump()
+    let lf = b.reply(l)
+    let lid = try! listening_reply(&lf)
+    let a = b.socket_op(0, SockOp.Accept, lid)
+    b.pump()
+    check(b.pending(a), "Accept with no connection is held")
+    b.peer_connect(80)
+    let af = b.reply(a)
+    let acc = try! accepted_reply(&af)
+    var peer: [UInt8; 4] = [0; 4]
+    peer_ip().write(&var peer, 0)
+    check(acc.id == 1 && acc.addr == peer && acc.port == 49152,
+          "the peer's connection, under an id of its own")
+    let s = b.send_text(0, acc.id, None, "accepted")
+    let r = b.socket_op(0, SockOp.Recv, acc.id)
+    b.pump()
+    check(refused(&b, s, SockStatus.Ok), "data to the accepted socket")
+    let got = b.take(0, slots(&b, r), false)
+    check(same(&got, "accepted"), "and the peer's echo of it")
+}
+
+func client_gone() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let u = b.udp_open(0, 5000)
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    let _ = connected_id(&b, c)
+    let r = b.socket_op(0, SockOp.Recv, 1)
+    b.pump()
+    check(b.pending(r), "a Recv held when the client goes")
+    b.gone(0)
+    check(b.closed(r), "its claim answers PeerClosed")
+    check(b.peer_refusal(0) == CallError.Reset, "the peer's connection is reset")
+    check(b.server.value().counts().aborted == 1, "one connection aborted")
+    let _ = b.attach(1)
+    let reopen = b.udp_open(1, 5000)
+    b.pump()
+    check(b.answered(reopen) && b.status(reopen) == SockStatus.Ok as UInt8,
+          "the gone client's port is free")
+    b.gone(1)
+    check(b.server.value().idle(), "idle")
+}
+
+func abandoned_connect() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    // Off the subnet, through the peer, which forwards nothing.
+    let c = connect_to(&var b, 0, Ipv4Addr(a: 10, b: 0, c: 3, d: 1), ECHO_PORT)
+    b.pump()
+    check(b.pending(c), "a TcpConnect no one answers is held")
+    b.abandon(c)
+    let u = b.udp_open(0, 5000)
+    b.pump()
+    let f = b.reply(u)
+    let o = try! opened_reply(&f)
+    check(o.id == 0, "the abandoned connection's id is free again")
+}
+
+/// The driver's end gone: the interface down, every TCP connection aborted,
+/// a held Recv on one answered Down, and a listener's Accept too.
+func driver_gone() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    var body = SockBody.empty()
+    let n = body.tcp_listen(80)
+    let l = b.post(0, body, n)
+    b.pump()
+    let id = connected_id(&b, c)
+    let lf = b.reply(l)
+    let lid = try! listening_reply(&lf)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    let a = b.socket_op(0, SockOp.Accept, lid)
+    b.pump()
+    check(b.pending(r) && b.pending(a), "a Recv and an Accept held")
+    b.cut_link()
+    check(not b.server.value().is_up(), "the interface is down")
+    check(refused(&b, r, SockStatus.Down), "the held Recv is Down")
+    check(refused(&b, a, SockStatus.Down), "the held Accept is Down")
+    check(b.server.value().counts().aborted == 2, "the connection and the listener aborted")
+    b.gone(0)
+    b.gone(1)
+    check(b.server.value().idle(), "with the driver gone, nothing is left to send")
+}
+
+/// The server is not idle while a connection a client closed is still
+/// closing, nor while a frame it sent is in the driver's ring.
+func idle_waits() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    let id = connected_id(&b, c)
+    b.peer_deaf = true
+    let _ = b.socket_op(0, SockOp.Close, id)
+    b.pump()
+    b.gone(0)
+    b.gone(1)
+    check(not b.server.value().idle(), "a FIN the peer has not answered keeps it busy")
+
+    var u = Bench.standard()
+    let _ = u.attach(0)
+    let k = u.udp_open(0, 5000)
+    u.pump()
+    let f = u.reply(k)
+    let o = try! opened_reply(&f)
+    u.driver_stopped = true
+    let _ = u.send_text(0, o.id, SocketAddr(addr: peer_ip(), port: ECHO_PORT), "late")
+    u.pump()
+    u.gone(0)
+    u.gone(1)
+    check(not u.server.value().idle(), "a frame in the driver's ring keeps it busy")
+    u.driver_stopped = false
+    u.pump()
+    check(u.server.value().idle(), "and once it is taken, it is idle")
+}
+
+/// A `TcpConnect` answered into a claim the client dropped before the
+/// process heard: the connection is aborted, its peer reset, its id free.
+func undelivered_connect() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    b.pump()
+    b.driver_stopped = true
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    b.drop_claim(c)
+    b.driver_stopped = false
+    b.pump()
+    check(not b.answered(c), "the answer did not land")
+    check(b.server.value().counts().aborted == 1, "the orphaned connection is aborted")
+    check(b.peer_connections() == 0, "its reset reached the peer before its accept")
+    let next = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    check(connected_id(&b, next) == 0, "and its id is free")
+}
+
+/// An `Accept` answered into a dropped claim: the accepted connection is
+/// aborted.
+func undelivered_accept() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    var body = SockBody.empty()
+    let n = body.tcp_listen(80)
+    let l = b.post(0, body, n)
+    b.pump()
+    let lf = b.reply(l)
+    let lid = try! listening_reply(&lf)
+    let a = b.socket_op(0, SockOp.Accept, lid)
+    b.pump()
+    b.drop_claim(a)
+    b.peer_connect(80)
+    check(not b.answered(a), "the answer did not land")
+    check(b.peer_refusal(0) == CallError.Reset, "the accepted connection is aborted")
+    let again = b.socket_op(0, SockOp.Accept, lid)
+    b.pump()
+    check(b.pending(again), "the listener takes another Accept")
+}
+
+/// Nine `TcpConnect`s, each abandoned before its handshake, in a table of
+/// eight: each abandoned one was aborted, so the ninth is held, not refused.
+func abandoned_connects_abort() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    b.pump()
+    b.peer_deaf = true
+    var k = 0
+    while k < 8 {
+        let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+        b.pump()
+        check(b.pending(c), "a connect no one answers is held")
+        b.abandon(c)
+        k = k + 1
+    }
+    let ninth = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    check(b.pending(ninth), "the ninth is held: the abandoned ones were aborted")
+}
+
+/// An abandoned `Accept` or `Recv` holds nothing: the next on the socket is
+/// held, not `Busy`.
+func abandonments() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    var body = SockBody.empty()
+    let n = body.tcp_listen(80)
+    let l = b.post(0, body, n)
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    let lf = b.reply(l)
+    let lid = try! listening_reply(&lf)
+    let id = connected_id(&b, c)
+    let a = b.socket_op(0, SockOp.Accept, lid)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    b.abandon(a)
+    b.abandon(r)
+    let a2 = b.socket_op(0, SockOp.Accept, lid)
+    let r2 = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(b.pending(a2), "an abandoned Accept holds nothing")
+    check(b.pending(r2), "an abandoned Recv holds nothing")
+}
+
+/// A connection to a peer that does not read, given six full slots: its
+/// window and the send buffer take what they can, and the slots behind stay
+/// in the client's ring, every `Send` answered.
+func backpressured(b: &var Bench) -> UInt8 {
+    let _ = b.attach(0)
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    let id = connected_id(&b, c)
+    b.peer_reads = false
+    var k = 0
+    while k < 4 {
+        let s = b.send_fill(0, id, 2048)
+        b.pump()
+        check(refused(&b, s, SockStatus.Ok), "a full slot is sent")
+        k = k + 1
+    }
+    let _ = b.send_fill(0, id, 2048)
+    let _ = b.send_fill(0, id, 2048)
+    b.pump()
+    b.tick(300)
+    id
+}
+
+func backpressure_holds() {
+    var b = Bench.standard()
+    let _ = backpressured(&var b)
+    check(b.room_of(0) == 2, "the slots behind a full connection stay in the ring")
+    b.peer_reads = true
+    var t = 0
+    while t < 20 && b.peer_bytes < 6 * 2048 {
+        b.tick(300)
+        t = t + 1
+    }
+    check(b.peer_bytes == 6 * 2048 && b.room_of(0) == 4,
+          "once the peer reads, every slot goes, in order")
+}
+
+/// `Close` with slots undrained: the id stays taken until they go, and the
+/// FIN follows them.
+func close_undrained() {
+    var b = Bench.standard()
+    let id = backpressured(&var b)
+    let close = b.socket_op(0, SockOp.Close, id)
+    let u = b.udp_open(0, 5000)
+    b.pump()
+    check(refused(&b, close, SockStatus.Ok), "Close is Ok")
+    let f = b.reply(u)
+    check((try! opened_reply(&f)).id != id, "the closing socket's id is still taken")
+    b.peer_reads = true
+    var t = 0
+    while t < 20 && b.peer_state(0) == State.Established {
+        b.tick(300)
+        t = t + 1
+    }
+    check(b.peer_bytes == 6 * 2048, "every slot reached the peer before the FIN")
+    // The peer's own FIN waits behind the echo, which the application never
+    // reads: its reading the end of the stream is the orderly close.
+    let st = b.peer_state(0)
+    check((st == State.CloseWait || st == State.LastAck || st == State.Closed) &&
+          b.peer_refusal(0) != CallError.Reset, "and the close was orderly")
+}
+
+/// The client gone with slots undrained: its connection is reset.
+func gone_undrained() {
+    var b = Bench.standard()
+    let _ = backpressured(&var b)
+    b.gone(0)
+    check(b.peer_refusal(0) == CallError.Reset, "a gone client's connection is reset")
+}
+
+func main() {
+    undelivered_connect()
+    undelivered_accept()
+    abandoned_connects_abort()
+    abandonments()
+    backpressure_holds()
+    close_undrained()
+    gone_undrained()
+    idle_waits()
+    driver_gone()
+    echoed()
+    ended()
+    refused_connect()
+    accepted()
+    client_gone()
+    abandoned_connect()
+}

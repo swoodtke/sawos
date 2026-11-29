@@ -1,0 +1,834 @@
+//! svc-net: the TCP/IP stack as a process, a `netdevproto` client of the
+//! network driver and a `sockproto` server for the applications.
+//!
+//! Every decision is `netserve.Server`'s: the stack, the sockets, the rings'
+//! checks, the order of the data and the held calls. This file is the process
+//! around it: the driver's pipe and ring, each application's connection and
+//! ring, the Waiter and the clock.
+//!
+//! # Start
+//!
+//! The driver is attached first (`Attach` of `DEV_SLOTS` each way): its reply
+//! carries the ring, which is checked as input (it carries `Map`, its mapping
+//! holds the layout) and mapped. The server is made on it with the
+//! interface's `netconfig` setup and the key `netsecret` gives, and the
+//! driver is asked for its first event. The first `LinkUp` starts the
+//! interface: a static configuration at once, or a DHCP client whose lease
+//! brings it up. Only then is each connection's server end given to the
+//! Waiter, so an application's requests wait in its pipe until the interface
+//! has an address, and a line says it is up. A driver gone before that
+//! readies the server too (`Server.ready`): the connections are served, an
+//! operation that needs the interface answers `Down`, and the applications'
+//! ends are seen, so the process can end.
+//!
+//! # The loop
+//!
+//! One thread, and every delivery through the Waiter: a request on a
+//! connection, a connection's client end gone, the driver's answer to the
+//! held `WaitEvent`, a held call's claim dropped, and the Timer, which fires
+//! every `POLL_MS` and runs the stack's clock (`Server.tick`). After each,
+//! every held call that can be answered is, every connection the server ended
+//! is ended, and the next `WaitEvent` is asked for once the last is answered.
+//!
+//! A held call's obligation is kept with its connection and slot, and
+//! attached to the Waiter one-shot under a key of its own, so a claim the
+//! application drops is a delivery. Answers for one slot go to the oldest
+//! obligation held under it. The drop and an answer can cross: the answer
+//! may be made before the abandonment is delivered, and its reply then does
+//! not land. A reply that does not land for a `TcpConnect` or an `Accept` is
+//! taken as the abandonment (`Server.undelivered`), which aborts the
+//! connection the client never learned of, whichever the Waiter reports
+//! first.
+//!
+//! The driver's doorbells never wait: each is a tell posted once per event
+//! for every frame written in it, and one the pipe has no room for is owed
+//! to the next event (`Link`'s `Full`). The driver reads its ring on its
+//! own interrupts too, so an owed doorbell delays frames and loses none, and
+//! a client's burst cannot stall the other clients behind the driver.
+//!
+//! The handle quota is the most the loop holds at once: its records, its
+//! Process, two Threads, the Waiter and its sibling, the Clock and the Timer,
+//! three Mappings, `MAX_HELD` obligations for each connection, a delivered
+//! request with its `PIPE_MSG_HANDLES`, and a tell's claim. So a delivery is
+//! never refused for want of table room, and an error from `wait` is a
+//! kernel's skew, which ends the process with a line.
+//!
+//! # A connection's end
+//!
+//! A connection ends when its client end is gone or the server ends it (a
+//! value of its ring that failed a check, or a ring refused at `Attach`): its
+//! server end leaves the Waiter, so every claim on it answers `PeerClosed`,
+//! its held obligations are dropped, and its ring is unmapped. The driver's
+//! end gone, or its ring failing a check, takes the interface down; the
+//! connections are served on, and an operation that needs the interface
+//! answers `Down`.
+//!
+//! The process ends, exit 0, when every connection has ended and nothing is
+//! left to send (`Server.idle`): every TCP connection a client closed has
+//! ended or reached TIME-WAIT, and every frame in the driver's ring has gone
+//! out. A kernel call that fails while serving is a line, and exit 1.
+//!
+//! # A hazard: the same numbers every boot
+//!
+//! The kernel has no source of randomness, so every number the server draws
+//! is the keyed hash of a count from zero, under the image's `netsecret`:
+//! the DHCP transaction id, each DNS query's id and source port, and the TCP
+//! initial sequence numbers (`netstack.isn`, whose clock part also counts
+//! from boot). Within a boot a host without the key cannot guess them; from
+//! one boot of an image to the next they repeat, so a host that watched one
+//! boot can forge the next boot's DHCP and DNS answers, and guess its
+//! sequence numbers. It stands until the kernel gives a random source.
+
+import sos.{AttachMode, Clock, MapAccess, Mapping, Memory, MemoryRight, PipeInlet,
+            PipeMsg, PipeOutlet, PipeRequest, SosStatus, Timer, WaitResult, Waiter,
+            PIPE_BODY_BYTES, PIPE_MSG_HANDLES}
+import pktring.{Endpoint, Layout, RingError, SharedWindow, SlotRange}
+import netdevproto
+import netdevproto.{AttachInfo, NetdevBody, NetdevError, attach_reply, event_reply}
+import sockproto
+import sockproto.{SockBody, SockStatus}
+import netstack.{Config, Ipv4Addr, MacAddr}
+import netserve.{Counts, Keys, Link, LinkError, Server, MAX_HELD}
+import netconfig.{setup}
+import netsecret.{key}
+import sosmain
+
+static_assert(netdevproto.BODY_BYTES == PIPE_BODY_BYTES, "the driver's wire's body is the kernel's")
+static_assert(sockproto.BODY_BYTES == PIPE_BODY_BYTES, "the sockets wire's body is the kernel's")
+
+// =============================================================================
+// The declaration's records, and the Waiter's keys
+// =============================================================================
+
+static TAG_NETDEV: UInt = 2
+
+/// The connections' server ends, each under its own tag from this one.
+static TAG_SOCKETS: UInt = 3
+
+/// The connections the process serves: one per `serve` record.
+static CLIENTS: Int = 2
+
+static KEY_EVENT: UInt = 1
+static KEY_TIMER: UInt = 2
+/// Connection `c`'s server end is attached under `KEY_OUTLET + c`.
+static KEY_OUTLET: UInt = 16
+/// Each held obligation under a key of its own, from this one, of
+/// `HELD_KEYS` (`netserve.Keys`).
+static KEY_HELD: UInt = 1024
+static HELD_KEYS: UInt = 1 << 20
+
+/// The most obligations held at once: `MAX_HELD` for each connection.
+static HELD_MOST: Int = 8
+
+static_assert(HELD_MOST == CLIENTS * MAX_HELD, "an obligation for each call held")
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// The driver's ring: this many slots each way.
+static DEV_SLOTS: UInt16 = 8
+
+/// The Timer's period, which is the stack's clock's resolution.
+static POLL_MS: UInt64 = 100
+
+// =============================================================================
+// Words for the transcript
+// =============================================================================
+
+/// A MAC address as six colon-separated pairs of hex digits.
+struct MacText {
+    octets: [UInt8; 6],
+}
+
+func hex_digit(nibble: UInt8) -> Byte {
+    if nibble < 10 { Byte(0x30 + nibble) } else { Byte(0x61 + nibble - 10) }
+}
+
+extension MacText: Printable {
+    func format(&self, into: &var StringBuilder) {
+        var i = 0
+        while i < 6 {
+            if i > 0 { try! into.append(b: Byte(0x3A)) }
+            try! into.append(b: hex_digit(self.octets[i] >> 4))
+            try! into.append(b: hex_digit(self.octets[i] & 0x0F))
+            i = i + 1
+        }
+    }
+}
+
+/// An IPv4 address, dotted.
+struct IpText {
+    addr: Ipv4Addr,
+}
+
+extension IpText: Printable {
+    func format(&self, into: &var StringBuilder) {
+        let v = self.addr.value
+        try! into.append(value: ((v >> 24) & 0xFF) as UInt)
+        try! into.append(b: Byte(0x2E))
+        try! into.append(value: ((v >> 16) & 0xFF) as UInt)
+        try! into.append(b: Byte(0x2E))
+        try! into.append(value: ((v >> 8) & 0xFF) as UInt)
+        try! into.append(b: Byte(0x2E))
+        try! into.append(value: (v & 0xFF) as UInt)
+    }
+}
+
+// Every line is printed by a function of its own: a `print` renders its
+// arguments into scratch in the frame of the function it is written in, so
+// a function holding many of them would hold all their scratch at once.
+
+func failed<E: Printable>(what: String, why: &E) -> UInt {
+    print("SOS svcnet: {}: {}", what, why)
+    EXIT_FAILED
+}
+
+func failed_plainly(what: String) -> UInt {
+    print("SOS svcnet: {}", what)
+    EXIT_FAILED
+}
+
+func report_attached(info: &AttachInfo) {
+    print("SOS svcnet: driver attached, mac {}, mtu {}", MacText(octets: info.mac), info.mtu)
+}
+
+func report_up(config: &Config, dns: Ipv4Addr, dhcp: Bool) {
+    print("SOS svcnet: up {} netmask {} gateway {} dns {}, {}", IpText(addr: config.addr()),
+          IpText(addr: config.netmask()), IpText(addr: config.gateway()), IpText(addr: dns),
+          if dhcp { "by dhcp" } else { "static" })
+}
+
+func report_driver_lost() {
+    print("SOS svcnet: the driver is gone: the interface is down")
+}
+
+func report_ended(conn: Int) {
+    print("SOS svcnet: connection {} ended", conn)
+}
+
+func report_gone(conn: Int) {
+    print("SOS svcnet: connection {} gone", conn)
+}
+
+func report_idle(c: &Counts) {
+    print("SOS svcnet: idle: aborted={} ring_faults={} rings_refused={} short={} dropped={}",
+          c.aborted, c.faults.total(), c.rings_refused, c.datagrams_short, c.slots_dropped)
+}
+
+// =============================================================================
+// The driver's pipe, as the server sees it
+// =============================================================================
+
+/// The driver's connection: tells for the doorbells, and the held
+/// `WaitEvent`, whose claim is given to the Waiter.
+struct PipeLink {
+    inlet: PipeInlet,
+    waiter: Waiter,
+}
+
+extension PipeLink: NoCopy {}
+
+/// A tell: posted, and its claim dropped. A post refused for a full ring or
+/// no room for the claim is `Full`, and the server rings again at its next
+/// event; it never waits for the driver.
+func tell(inlet: &PipeInlet, body: &NetdevBody, n: UInt) -> Result<Void, LinkError> {
+    let claim = try inlet.post(body: &body.bytes, len: n) catch {
+        if error == SosStatus.WouldBlock || error == SosStatus.QuotaExceeded ||
+           error == SosStatus.NoResource {
+            return LinkError.Full
+        }
+        return LinkError.Gone
+    }
+    let _ = move claim
+    return
+}
+
+extension PipeLink: Link {
+    func tx(&var self, range: SlotRange) -> Result<Void, LinkError> {
+        var body = NetdevBody.empty()
+        let n = body.tx(range)
+        tell(&self.inlet, &body, n)
+    }
+
+    func rx_return(&var self, range: SlotRange) -> Result<Void, LinkError> {
+        var body = NetdevBody.empty()
+        let n = body.rx_return(range)
+        tell(&self.inlet, &body, n)
+    }
+
+    /// Posts a `WaitEvent` and gives its claim to the Waiter, whose delivery
+    /// is the answer. A post the pipe has no room for now is `Full`.
+    func next_event(&var self) -> Result<Void, LinkError> {
+        var body = NetdevBody.empty()
+        let n = body.wait_event()
+        let claim = try self.inlet.post(body: &body.bytes, len: n) catch {
+            if error == SosStatus.PeerClosed { return LinkError.Gone }
+            return LinkError.Full
+        }
+        try self.waiter.give(reply: move claim, key: KEY_EVENT) catch {
+            let (_, back) = move error
+            let _ = move back
+            return LinkError.Full
+        }
+        return
+    }
+}
+
+// =============================================================================
+// The serving state
+// =============================================================================
+
+/// An obligation the server holds a call under: its connection and slot,
+/// the Waiter key its abandonment comes under, and its order among them.
+struct Held {
+    conn: Int,
+    slot: Int,
+    key: UInt,
+    seq: UInt64,
+    request: PipeRequest,
+}
+
+extension Held: NoCopy {}
+
+extension Held {
+    /// The obligation, to answer.
+    func open(&var self) consumes -> PipeRequest {
+        move self.request
+    }
+}
+
+/// Everything the loop keeps.
+struct Shell {
+    server: Box<Server<SharedWindow, PipeLink>>,
+    waiter: Waiter,
+    clock: Clock,
+    timer: Timer,
+    /// The driver ring's mapping, kept for the process's life.
+    dev_view: Mapping,
+    /// Each connection's server end until the interface is up and it is
+    /// given to the Waiter, and its ring's mapping once attached.
+    outlets: Vector<PipeOutlet?>,
+    views: Vector<Mapping?>,
+    /// Each connection's end, once it has ended.
+    over: Vector<Bool>,
+    held: Vector<Held>,
+    /// The keys obligations are attached under, past any still held.
+    keys: Keys,
+    next_seq: UInt64,
+    serving: Bool,
+    started: Bool,
+    /// A `WaitEvent` is owed: the last was answered and the next not yet
+    /// posted.
+    event_owed: Bool,
+    driver_reported: Bool,
+}
+
+extension Shell: NoCopy {}
+
+/// Answers `request` with the first `n` bytes of `body`, and says whether
+/// the reply landed. One that does not, to a claim the client dropped, has
+/// discharged the obligation all the same.
+func answer(request: PipeRequest, body: &SockBody, n: UInt) -> Bool {
+    var r = move request
+    match (move r).reply(body: &body.bytes, len: n) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+/// Answers `request` with `status` alone.
+func answer_status(request: PipeRequest, status: SockStatus) {
+    var body = SockBody.empty()
+    let n = body.refuse(status)
+    let _ = answer(move request, &body, n)
+}
+
+extension Shell {
+    /// The time on the process's clock, in milliseconds.
+    func now(&self) -> Result<UInt64, SosStatus> {
+        let ns = try self.clock.now()
+        return ns / 1_000_000
+    }
+
+    /// Keeps `request`, held by the server under `conn` and `slot`.
+    func hold(&var self, conn: Int, slot: Int, request: PipeRequest) -> Result<Void, SosStatus> {
+        var in_use: [UInt; HELD_MOST] = [0; HELD_MOST]
+        var n = 0
+        while n < self.held.len() && n < HELD_MOST {
+            in_use[n] = self.held[n].key
+            n = n + 1
+        }
+        let key = self.keys.next(&in_use[..n])
+        try self.waiter.add(request: &request, key: key, mode: AttachMode.OneShot)
+        self.next_seq = self.next_seq + 1
+        try! self.held.push(Held(conn: conn, slot: slot, key: key, seq: self.next_seq,
+                                 request: move request))
+        return
+    }
+
+    /// The oldest obligation held under `conn` and `slot`, taken out.
+    func take_held(&var self, conn: Int, slot: Int) -> Held? {
+        var found = -1
+        var i = 0
+        while i < self.held.len() {
+            if self.held[i].conn == conn && self.held[i].slot == slot &&
+               (found < 0 || self.held[i].seq < self.held[found].seq) {
+                found = i
+            }
+            i = i + 1
+        }
+        if found < 0 { return None }
+        self.held.swap(found, self.held.len() - 1)
+        self.held.pop()
+    }
+
+    /// The obligation attached under `key`, taken out.
+    func take_key(&var self, key: UInt) -> Held? {
+        var i = 0
+        while i < self.held.len() {
+            if self.held[i].key == key {
+                self.held.swap(i, self.held.len() - 1)
+                return self.held.pop()
+            }
+            i = i + 1
+        }
+        None
+    }
+
+    /// Every held call that can be answered, answered; every connection the
+    /// server ended, ended; the interface's serving begun once it is up; and
+    /// the next `WaitEvent` asked for.
+    func settle(&var self, now: UInt64) -> Result<Void, SosStatus> {
+        var body = SockBody.empty()
+        while let a = self.server.value().next_answer(now, &var body) {
+            guard let h = self.take_held(a.conn, a.slot) else {
+                panic("svc-net: an answer for connection {} slot {}, which holds nothing", a.conn,
+                      a.slot)
+            }
+            var held = move h
+            if not answer((move held).open(), &body, a.len) && a.opened >= 0 {
+                self.server.value().undelivered(a.conn, a.opened, now)
+            }
+        }
+        while let c = self.server.value().take_ended() {
+            report_ended(c)
+            try self.end_conn(c)
+        }
+        if not self.serving && self.server.value().ready() { try self.serve_outlets() }
+        if self.server.value().driver_lost() && not self.driver_reported {
+            self.driver_reported = true
+            self.event_owed = false
+            report_driver_lost()
+        }
+        if self.event_owed {
+            try self.server.value().ask_event(now) catch {
+                if error == LinkError.Gone { self.event_owed = false }
+                return
+            }
+            self.event_owed = false
+        }
+        return
+    }
+
+    /// The server is ready: says the interface is up when it is, and gives
+    /// each connection's server end to the Waiter.
+    func serve_outlets(&var self) -> Result<Void, SosStatus> {
+        self.serving = true
+        if let config = self.server.value().config() {
+            let by_dhcp = match setup() {
+                case Dhcp(_) -> true,
+                case Static(_, _) -> false,
+            }
+            report_up(&config, self.server.value().resolver(), by_dhcp)
+        }
+        var c = 0
+        while c < CLIENTS {
+            if let outlet = self.outlets[c].take() {
+                try self.waiter.give(outlet: move outlet, key: KEY_OUTLET + (c as UInt),
+                                     mode: AttachMode.Persistent) catch {
+                    let (why, back) = move error
+                    let _ = move back
+                    return why
+                }
+            }
+            c = c + 1
+        }
+        return
+    }
+
+    /// Ends connection `conn`: its server end leaves the Waiter, its held
+    /// obligations are dropped and its ring is unmapped. An obligation's
+    /// attachment goes first: while it stands, dropping the handle is not
+    /// the drop the client's claim answers `PeerClosed` for.
+    func end_conn(&var self, conn: Int) -> Result<Void, SosStatus> {
+        if self.over[conn] { return }
+        self.over[conn] = true
+        try self.waiter.remove(KEY_OUTLET + (conn as UInt))
+        var i = 0
+        while i < self.held.len() {
+            if self.held[i].conn == conn {
+                let key = self.held[i].key
+                try self.waiter.remove(key)
+                if let h = self.take_key(key) { let _ = move h }
+            } else {
+                i = i + 1
+            }
+        }
+        if let view = self.views[conn].take() { try view.unmap() }
+        return
+    }
+
+    /// Whether every connection has ended and the server has nothing left
+    /// to do.
+    func done(&var self) -> Bool {
+        var c = 0
+        while c < CLIENTS {
+            if not self.over[c] { return false }
+            c = c + 1
+        }
+        self.server.value().idle()
+    }
+
+    /// The driver answered the held `WaitEvent`, or never will.
+    func event(&var self, wake: WaitResult, now: UInt64) {
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Reply(outcome) -> {
+                if not outcome.arrived() {
+                    self.server.value().driver_gone(now)
+                    return
+                }
+                var bytes: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+                var i = 0
+                while i < (outcome.len() as Int) {
+                    bytes[i] = outcome.byte(i)
+                    i = i + 1
+                }
+                let frame = try netdevproto.Frame(len: outcome.len(), body: bytes) catch {
+                    self.server.value().driver_gone(now)
+                    return
+                }
+                let ev = try event_reply(&frame) catch {
+                    self.server.value().driver_gone(now)
+                    return
+                }
+                self.event_owed = true
+                match ev {
+                    case LinkUp -> {
+                        if self.started {
+                            self.server.value().link(true)
+                        } else {
+                            self.started = true
+                            self.server.value().start(now)
+                        }
+                    },
+                    case LinkDown -> self.server.value().link(false),
+                    case RxReady(_) -> self.server.value().frames(now),
+                    case TxDone(_) -> {},
+                }
+            },
+            case _ -> {},
+        }
+    }
+
+    /// A delivery on connection `conn`'s server end.
+    func outlet(&var self, conn: Int, wake: WaitResult, now: UInt64) -> Result<Void, SosStatus> {
+        if kind_of(&wake) == KIND_GONE {
+            self.server.value().gone(conn, now)
+            if not self.over[conn] && self.server.value().attached_once(conn) {
+                report_gone(conn)
+            }
+            try self.end_conn(conn)
+            return
+        }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> { try self.message(conn, move m, move r, now) },
+            case _ -> { return SosStatus.Unknown },
+        }
+        return
+    }
+
+    /// One request: decoded, refused or served, and answered or held.
+    func message(&var self, conn: Int, m: PipeMsg, request: PipeRequest,
+                 now: UInt64) -> Result<Void, SosStatus> {
+        var msg = move m
+        // An `Attach`'s ring rides in slot 0; any other handle a message
+        // carries is released before anything acts on it.
+        var ring: Memory? = None
+        if let handle = msg.handles[0].take() {
+            match handle {
+                case Memory(memory) -> { ring = move memory },
+                case _ -> {},
+            }
+        }
+        let len = msg.len
+        let bytes = msg.bytes
+        let _ = move msg
+        let frame = try sockproto.Frame(len: len, body: bytes) catch {
+            answer_status(move request, error.status())
+            return
+        }
+        var body = SockBody.empty()
+        let served = self.server.value().request(conn, &frame, now, &var body)
+        match served {
+            case Now(n) -> { let _ = answer(move request, &body, n) },
+            case Held(slot) -> { try self.hold(conn, slot, move request) },
+            case Attach(shape) -> self.attach(conn, shape, move ring, move request, now),
+        }
+        return
+    }
+
+    /// An `Attach` the server took: the ring it carries, checked as input
+    /// and mapped, or `BadArg`. A message with no ring keeps its connection;
+    /// one whose ring cannot be used ends it.
+    func attach(&var self, conn: Int, shape: Layout, ring: Memory?, request: PipeRequest,
+                now: UInt64) {
+        var given = move ring
+        guard let memory = given.take() else {
+            answer_status(move request, SockStatus.BadArg)
+            return
+        }
+        let rights = try memory.rights() catch { 0 }
+        if (rights & (MemoryRight.Map as UInt32)) == 0 {
+            answer_status(move request, SockStatus.BadArg)
+            self.server.value().ring_refused(conn, None, now)
+            return
+        }
+        let view = try sosmain.context().process().map(memory: &memory, access: RW) catch {
+            answer_status(move request, SockStatus.BadArg)
+            self.server.value().ring_refused(conn, None, now)
+            return
+        }
+        let at = try view.base() catch { 0 }
+        let len = try view.len() catch { 0 }
+        let window = try window_at(at, len, &shape) catch {
+            let why = error
+            let _ = view.unmap()
+            answer_status(move request, SockStatus.BadArg)
+            self.server.value().ring_refused(conn, why, now)
+            return
+        }
+        var body = SockBody.empty()
+        let n = self.server.value().attach(conn, Endpoint.server(window, shape), &var body)
+        self.views[conn] = move view
+        let _ = answer(move request, &body, n)
+    }
+
+    /// The claim behind the obligation attached under `key` was dropped.
+    func abandoned(&var self, key: UInt, now: UInt64) {
+        guard let h = self.take_key(key) else { return }
+        self.server.value().abandon(h.conn, h.slot, now)
+        let _ = move h
+    }
+}
+
+/// The window over a ring laid out as `shape` in a mapping at `at` of `len`
+/// bytes: refused when the mapping is shorter than the layout.
+func window_at(at: UInt, len: UInt, shape: &Layout) unsafe -> Result<SharedWindow, RingError> {
+    SharedWindow(at: at as UnsafePointer<UInt32>, len: len, layout: &shape)
+}
+
+static KIND_MESSAGE: Int = 0
+static KIND_GONE: Int = 1
+static KIND_OTHER: Int = 2
+
+func kind_of(r: &WaitResult) -> Int {
+    match r.what {
+        case Message(_, _) -> KIND_MESSAGE,
+        case Readable(state) -> match state {
+            case PeerGone -> KIND_GONE,
+            case Msg -> KIND_OTHER,
+        },
+        case _ -> KIND_OTHER,
+    }
+}
+
+// =============================================================================
+// Start
+// =============================================================================
+
+/// The worker's stack. Building the server holds copies of its stack in the
+/// frame that boxes it, and a frame received or sent is held at several
+/// levels of the stack and the server, more than the main thread's stack
+/// holds; the main thread only starts the worker and joins it.
+static WORK_STACK_WORDS: Int = 65536
+unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
+
+func work_stack_top() unsafe -> UInt {
+    let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+    base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Int {
+    let worker = try sosmain.context().process().thread_create(run: work, arg: 0,
+                                                             stack_top: work_stack_top()) catch {
+        return failed("the worker", &error) as Int
+    }
+    try worker.start() catch { return failed("the worker's start", &error) as Int }
+    let code = try worker.join() catch { return failed("the worker's end", &error) as Int }
+    code as Int
+}
+
+/// The process, on the worker's stack. It ends the process itself, so the
+/// driver hears of its end at the teardown, after the kernel's line for the
+/// exit.
+func work(arg: UInt) sync -> UInt {
+    let code = run()
+    try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
+    code
+}
+
+func run() -> UInt {
+    var set = sosmain.take_boot_set()
+    guard var netdev = set.take(TAG_NETDEV) else { return no_record("PipeInlet", TAG_NETDEV) }
+    guard let inlet = netdev.take_inlet() else { return no_record("PipeInlet", TAG_NETDEV) }
+    var outlets = Vector<PipeOutlet?>()
+    var c = 0
+    while c < CLIENTS {
+        let tag = TAG_SOCKETS + (c as UInt)
+        guard var record = set.take(tag) else { return no_record("PipeOutlet", tag) }
+        guard let outlet = record.take_outlet() else { return no_record("PipeOutlet", tag) }
+        try! outlets.push(move outlet)
+        c = c + 1
+    }
+    var shell = try start(move inlet, move outlets) catch { return error }
+    serve(&var shell)
+}
+
+func no_record(kind: String, tag: UInt) -> UInt {
+    print("SOS svcnet: no {} under tag {}", kind, tag)
+    EXIT_FAILED
+}
+
+/// The driver's ring: what `Attach` answered, its mapping and the client end.
+struct DevRing {
+    info: AttachInfo,
+    view: Mapping,
+    end: Endpoint<SharedWindow>,
+}
+
+extension DevRing: NoCopy {}
+
+extension DevRing {
+    func open(&var self) consumes -> (AttachInfo, Mapping, Endpoint<SharedWindow>) {
+        (self.info, move self.view, self.end)
+    }
+}
+
+/// Attaches to the driver, and checks and maps the ring its reply carries.
+func attach_driver(inlet: &PipeInlet) -> Result<DevRing, UInt> {
+    var body = NetdevBody.empty()
+    let n = body.attach(DEV_SLOTS, DEV_SLOTS)
+    var reply = try inlet.send(body: &body.bytes, len: n) catch {
+        return failed("the driver's attach", &error)
+    }
+    var handles: UInt = 0
+    var i = 0
+    while i < PIPE_MSG_HANDLES {
+        if reply.handles[i].is_some() { handles = handles + 1 }
+        i = i + 1
+    }
+    let frame = try netdevproto.Frame(len: reply.len, body: reply.bytes, handles: handles) catch {
+        let why = NetdevError.Malformed(error)
+        return failed("the driver's attach", &why)
+    }
+    let info = try attach_reply(&frame) catch { return failed("the driver's attach", &error) }
+    guard let handle = reply.handles[0].take() else {
+        return failed_plainly("the driver's attach: no ring in the reply")
+    }
+    let ring = match handle {
+        case Memory(m) -> move m,
+        case _ -> { return failed_plainly("the driver's attach: the reply's handle is no Memory") },
+    }
+    let rights = try ring.rights() catch { return failed("the driver's ring's rights", &error) }
+    if (rights & (MemoryRight.Map as UInt32)) == 0 {
+        return failed_plainly("the driver's ring does not carry Map")
+    }
+    let view = try sosmain.context().process().map(memory: &ring, access: RW) catch {
+        return failed("the driver's ring's mapping", &error)
+    }
+    let at = try view.base() catch { return failed("the driver's ring's base", &error) }
+    let len = try view.len() catch { return failed("the driver's ring's length", &error) }
+    let shape = try netdevproto.layout(info.to_server, info.to_client) catch {
+        return failed("the driver's ring's layout", &error)
+    }
+    let window = try window_at(at, len, &shape) catch { return failed("the driver's ring", &error) }
+    report_attached(&info)
+    return DevRing(info: info, view: move view, end: Endpoint.client_given(window, shape))
+}
+
+/// The server, on the heap: it holds the stack.
+func boxed(server: Server<SharedWindow, PipeLink>) unsafe -> Result<Box<Server<SharedWindow, PipeLink>>, AllocError> {
+    Box<Server<SharedWindow, PipeLink>>.make(move server)
+}
+
+/// Attaches to the driver, makes the server, the Waiter and the Timer, and
+/// asks the driver for its first event.
+func start(inlet: PipeInlet, outlets: Vector<PipeOutlet?>) -> Result<Shell, UInt> {
+    let dev = try attach_driver(&inlet)
+    let (info, dev_view, end) = (move dev).open()
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the Waiter", &error)
+    }
+    let link_waiter = try waiter.mint() catch { return failed("the Waiter's sibling", &error) }
+    let secret = key()
+    let link = PipeLink(inlet: move inlet, waiter: move link_waiter)
+    let server = try boxed(Server(MacAddr(octets: info.mac), info.mtu, end,
+                                  move link, setup(), &secret, CLIENTS)) catch {
+        return failed_plainly("no room for the server")
+    }
+    let clock = try sosmain.context().system().clock_get() catch {
+        return failed("the clock", &error)
+    }
+    let timer = try clock.timer_create() catch { return failed("the Timer", &error) }
+    try waiter.add(timer: &timer, key: KEY_TIMER) catch { return failed("the Timer's attach", &error) }
+    try timer.arm(after_ns: POLL_MS * 1_000_000, interval_ns: POLL_MS * 1_000_000) catch {
+        return failed("the Timer's arm", &error)
+    }
+    var views = Vector<Mapping?>()
+    var over = Vector<Bool>()
+    var c = 0
+    while c < CLIENTS {
+        try! views.push(None)
+        try! over.push(false)
+        c = c + 1
+    }
+    var shell = Shell(server: move server, waiter: move waiter, clock: move clock,
+                      timer: move timer, dev_view: move dev_view, outlets: move outlets,
+                      views: move views, over: move over, held: Vector<Held>(),
+                      keys: Keys(KEY_HELD, HELD_KEYS), next_seq: 0,
+                      serving: false, started: false, event_owed: true, driver_reported: false)
+    let now = try shell.now() catch { return failed("the clock", &error) }
+    try shell.settle(now) catch { return failed("the start", &error) }
+    return move shell
+}
+
+/// Every delivery, until every connection has ended and the server is idle.
+func serve(s: &var Shell) -> UInt {
+    while {
+        let wake = try s.waiter.wait() catch { return failed("wait", &error) }
+        let now = try s.now() catch { return failed("the clock", &error) }
+        let key = wake.key
+        if key == KEY_TIMER {
+            s.server.value().tick(now)
+        } else if key == KEY_EVENT {
+            s.event(move wake, now)
+        } else if key >= KEY_OUTLET && key < KEY_OUTLET + (CLIENTS as UInt) {
+            try s.outlet((key - KEY_OUTLET) as Int, move wake, now) catch {
+                return failed("a connection", &error)
+            }
+        } else if key >= KEY_HELD {
+            s.abandoned(key, now)
+        }
+        try s.settle(now) catch { return failed("serving", &error) }
+        if s.done() { break }
+    }
+    let counts = s.server.value().counts()
+    report_idle(&counts)
+    EXIT_OK
+}

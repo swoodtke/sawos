@@ -1,0 +1,788 @@
+//! A model of the process's loop over the fakes, with a second stack as the
+//! peer, for hosted tests.
+//!
+//! The bench is `svc-net` and everything around it: the network driver (the
+//! far end of the server's ring, carrying frames to the peer and back), the
+//! peer (a `netstack.Stack` at `peer_ip()` with a UDP echo and a TCP echo on
+//! `ECHO_PORT`), and the applications (each connection's far end of its ring,
+//! and the requests the test posts on it). `pump` serves the posted requests
+//! in order, carries frames both ways until nothing moves, and hands each
+//! answer to the request it answers, as the process does with its held
+//! obligations.
+//!
+//! Time moves only at `tick`, which also runs the peer's timers.
+
+import pktring.{Endpoint, Layout, RingError, SlotRange}
+import sockproto
+import sockproto.{Frame, SockBody, datagram, put_datagram_header}
+import netstack.{CallError, Config, ConnId, Delivery, Ipv4Addr, MacAddr, Sink, SinkError,
+                 SocketAddr, Stack}
+import netstack.bytes.{put_bytes}
+import netstack.tcpconn.{State}
+import netserve.fake.{FakeLink, FakeMemory, cut}
+import netserve.link.{Setup}
+import netserve.server.{Answer, Server, SLOT}
+
+/// The guest's and the peer's addresses, on 10.0.2.0/24.
+public func guest_mac() -> MacAddr { MacAddr(octets: [0x52, 0x54, 0, 0x12, 0x34, 0x56]) }
+public func peer_mac() -> MacAddr { MacAddr(octets: [0x52, 0x55, 0x0A, 0, 2, 2]) }
+public func guest_ip() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 2, d: 15) }
+public func peer_ip() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 2, d: 2) }
+public func netmask() -> Ipv4Addr { Ipv4Addr(a: 255, b: 255, c: 255, d: 0) }
+
+/// The port the peer echoes UDP and TCP on.
+public static ECHO_PORT: UInt16 = 7
+
+/// The port the peer's DNS server answers on, and the one name it knows,
+/// with its address.
+public static DNS_PORT: UInt16 = 53
+public func known_name() -> String { "sawos.test" }
+public func known_addr() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 2, d: 7) }
+
+/// The driver's ring: this many slots each way.
+public static DRIVER_SLOTS: UInt32 = 8
+
+/// A client's ring: this many slots each way, unless a test asks for other.
+public static CLIENT_SLOTS: UInt16 = 4
+
+static FRAME_BYTES: Int = 1514
+
+/// The interface the bench's server is given unless a test gives another.
+public func static_setup() -> Setup {
+    Setup.Static(try! Config(addr: guest_ip(), netmask: netmask(), gateway: peer_ip()),
+                 peer_ip())
+}
+
+/// A frame on the wire.
+struct WireFrame {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+/// A datagram the peer's echo heard.
+struct Heard {
+    from: SocketAddr,
+    len: Int,
+    data: [UInt8; FRAME_BYTES],
+}
+
+/// The peer's side of the wire: the frames it sent the guest, from `head`,
+/// and the datagrams its UDP echo and its DNS server heard.
+struct Wire {
+    frames: Vector<WireFrame>,
+    head: Int,
+    heard: Vector<Heard>,
+    asked: Vector<Heard>,
+    dns_id: UInt8,
+}
+
+extension Wire: NoCopy {}
+
+extension Wire: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        var f = WireFrame(len: frame.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var f.bytes, 0, &frame)
+        try! self.frames.push(f)
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        match delivery {
+            case Datagram(id, from) -> {
+                var h = Heard(from: from, len: data.len(), data: [0; FRAME_BYTES])
+                put_bytes(&var h.data, 0, &data)
+                if id == self.dns_id { try! self.asked.push(h) } else { try! self.heard.push(h) }
+            },
+            case _ -> {},
+        }
+        return
+    }
+}
+
+/// A request the test posted, and its answer once it has one.
+public struct Req {
+    conn: Int,
+    body: SockBody,
+    len: UInt,
+    /// An `Attach` whose ring the process finds short, or cannot map.
+    short: Bool,
+    unmapped: Bool,
+    served: Bool,
+    held: Bool,
+    slot: Int,
+    answered: Bool,
+    /// The connection ended before it was answered: `PeerClosed`.
+    closed: Bool,
+    abandoned: Bool,
+    /// The client dropped the claim, and the process has not yet been told:
+    /// an answer to it does not land.
+    dropped: Bool,
+    reply: SockBody,
+    reply_len: UInt,
+}
+
+/// What a `Recv`'s slots held: the bytes of each and, for a datagram, its
+/// source.
+public struct Got {
+    public slots: Int,
+    public len: Int,
+    public bytes: [UInt8; SLOT],
+    public from: SocketAddr,
+}
+
+public struct Bench {
+    public server: Box<Server<FakeMemory, FakeLink>>,
+    /// The driver's end of the server's ring.
+    driver: Endpoint<FakeMemory>,
+    /// The server's link and the driver ring's store.
+    public link: Int,
+    public dev_store: Int,
+    public peer: Stack,
+    wire: Wire,
+    peer_udp: UInt8,
+    peer_dns: UInt8,
+    /// Whether the peer's DNS server answers.
+    public dns_answers: Bool,
+    peer_listener: ConnId,
+    peer_conns: Vector<ConnId>,
+    peer_done: Vector<Bool>,
+    /// Each connection's application end of its ring, and the ring's store.
+    ends: Vector<Endpoint<FakeMemory>>,
+    public stores: Vector<Int>,
+    /// Whether the server ended each connection, or its client went.
+    public ended: Vector<Bool>,
+    reqs: Vector<Req>,
+    public now: UInt64,
+    /// The driver takes no frame from the server's ring while set.
+    public driver_stopped: Bool,
+    /// The peer hears no frame the driver takes while set: each is dropped.
+    public peer_deaf: Bool,
+    /// The peer's TCP echo reads what it received while set.
+    public peer_reads: Bool,
+    /// The bytes the peer's TCP echo read.
+    public peer_bytes: Int,
+    /// The source port of each query the peer's DNS server heard.
+    public dns_ports: Vector<UInt16>,
+    /// The process serves requests only once the server is ready, as
+    /// `svc-net` gives the connections to its Waiter only then.
+    serving: Bool,
+}
+
+extension Bench: NoCopy {}
+
+/// A layout of `to_server` and `to_client` slots, which sockproto takes.
+public func ring_layout(to_server: UInt16, to_client: UInt16) -> Layout {
+    try! sockproto.layout(to_server, to_client)
+}
+
+/// The server, boxed: it holds the stack, more than a frame should.
+func boxed(server: Server<FakeMemory, FakeLink>) unsafe -> Box<Server<FakeMemory, FakeLink>> {
+    try! Box<Server<FakeMemory, FakeLink>>.make(move server)
+}
+
+extension Bench {
+    /// A bench of `clients` connections whose server's interface comes by
+    /// `setup`, with the link up and the server started.
+    public init(clients: Int, setup: Setup) -> Bench {
+        var b = Bench(clients: clients, setup: setup, started: false)
+        b.server.value().start(0)
+        b.pump()
+        move b
+    }
+
+    /// A bench of `clients` connections whose server's interface comes by
+    /// `setup`, the driver not yet having said the link is up.
+    public init(clients: Int, setup: Setup, started: Bool) -> Bench {
+        let dev_mem = FakeMemory.fresh()
+        let dev_store = dev_mem.store()
+        let shape = try! Layout(slot_bytes: 2048, to_server: DRIVER_SLOTS, to_client: DRIVER_SLOTS)
+        let driver = Endpoint.server_laid_out(FakeMemory.at(dev_store), shape)
+        let link = FakeLink.fresh()
+        let link_at = link.index()
+        let key: [UInt8; 16] = [0x5A; 16]
+        let server = boxed(Server(guest_mac(), 1500, Endpoint.client_given(dev_mem, shape),
+                                  move link, setup, &key, clients))
+        var peer = Stack(mac: peer_mac())
+        let peer_key: [UInt8; 16] = [0xA5; 16]
+        peer.tcp_secret(&peer_key)
+        var wire = Wire(frames: Vector<WireFrame>(), head: 0, heard: Vector<Heard>(),
+                        asked: Vector<Heard>(), dns_id: 0xFF)
+        peer.configure(try! Config(addr: peer_ip(), netmask: netmask(), gateway: guest_ip()),
+                       &var wire)
+        let udp = try! peer.udp_open(ECHO_PORT)
+        let dns = try! peer.udp_open(DNS_PORT)
+        wire.dns_id = dns.id
+        let listener = try! peer.tcp_listen(ECHO_PORT)
+        // The peer's announcement is no frame the guest is waiting for.
+        wire.frames.clear()
+        var ends = Vector<Endpoint<FakeMemory>>()
+        var stores = Vector<Int>()
+        var ended = Vector<Bool>()
+        var i = 0
+        while i < clients {
+            let mem = FakeMemory.fresh()
+            try! stores.push(mem.store())
+            try! ends.push(Endpoint.client(mem, ring_layout(CLIENT_SLOTS, CLIENT_SLOTS)))
+            try! ended.push(false)
+            i = i + 1
+        }
+        var b = Bench(server: move server, driver: driver, link: link_at, dev_store: dev_store,
+                      peer: peer, wire: move wire, peer_udp: udp.id, peer_dns: dns.id,
+                      dns_answers: true, peer_listener: listener,
+                      peer_conns: Vector<ConnId>(), peer_done: Vector<Bool>(), ends: move ends,
+                      stores: move stores, ended: move ended, reqs: Vector<Req>(), now: 0,
+                      driver_stopped: false, peer_deaf: false, peer_reads: true,
+                      peer_bytes: 0, dns_ports: Vector<UInt16>(), serving: false)
+        if started { b.server.value().start(0) }
+        b.pump()
+        move b
+    }
+
+    /// Two connections, the interface 10.0.2.15/24 by its static setup.
+    public static func standard() -> Bench {
+        Bench(clients: 2, setup: static_setup())
+    }
+
+    // -------------------------------------------------------------------------
+    // The applications
+    // -------------------------------------------------------------------------
+
+    /// Posts the first `len` bytes of `body` on connection `conn`, and
+    /// answers the request's number.
+    public func post(&var self, conn: Int, body: SockBody, len: UInt) -> Int {
+        try! self.reqs.push(Req(conn: conn, body: body, len: len, short: false, unmapped: false,
+                                served: false,
+                                held: false, slot: 0, answered: false, closed: false,
+                                abandoned: false, dropped: false, reply: SockBody.empty(),
+                                reply_len: 0))
+        self.reqs.len() - 1
+    }
+
+    /// `Attach` on connection `conn`, its ring laid out anew with
+    /// `to_server` and `to_client` slots; `short` when the process finds
+    /// its mapping shorter than its layout.
+    public func attach_with(&var self, conn: Int, to_server: UInt16, to_client: UInt16,
+                            short: Bool) -> Int {
+        let mem = FakeMemory.fresh()
+        self.stores[conn] = mem.store()
+        self.ends[conn] = Endpoint.client(mem, ring_layout(to_server, to_client))
+        var body = SockBody.empty()
+        let n = body.attach(to_server, to_client)
+        let k = self.post(conn, body, n)
+        self.reqs[k].short = short
+        k
+    }
+
+    /// `Attach` on connection `conn` whose Memory the process cannot map.
+    public func attach_unmapped(&var self, conn: Int) -> Int {
+        let k = self.attach(conn)
+        self.reqs[k].unmapped = true
+        k
+    }
+
+    /// `Attach` on connection `conn`, the standard ring.
+    public func attach(&var self, conn: Int) -> Int {
+        self.attach_with(conn, CLIENT_SLOTS, CLIENT_SLOTS, false)
+    }
+
+    /// `UdpOpen(port)` on connection `conn`.
+    public func udp_open(&var self, conn: Int, port: UInt16) -> Int {
+        var body = SockBody.empty()
+        let n = body.udp_open(port)
+        self.post(conn, body, n)
+    }
+
+    /// Writes `text` into connection `conn`'s next `ToServer` slot, as a
+    /// datagram to `to` unless `to` is `None`, publishes it and posts its
+    /// `Send` for socket `id`.
+    public func send_text(&var self, conn: Int, id: UInt8, to: SocketAddr?,
+                          text: String) -> Int {
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        var at = 0
+        if let dest = to {
+            var addr: [UInt8; 4] = [0; 4]
+            dest.addr.write(&var addr, 0)
+            at = put_datagram_header(&var slot, &addr, dest.port) as Int
+        }
+        var i = 0
+        while i < text.len() {
+            slot[at + i] = text.byte_at(i)
+            i = i + 1
+        }
+        let _ = try! self.ends[conn].send(&slot, (at + text.len()) as UInt)
+        let range = try! self.ends[conn].publish()
+        var body = SockBody.empty()
+        let n = body.send(id, range)
+        self.post(conn, body, n)
+    }
+
+    /// Writes `text` into connection `conn`'s next `ToServer` slot and
+    /// publishes it, naming it in no `Send`; answers the slots published.
+    public func publish_text(&var self, conn: Int, text: String) -> SlotRange {
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        var i = 0
+        while i < text.len() {
+            slot[i] = text.byte_at(i)
+            i = i + 1
+        }
+        let _ = try! self.ends[conn].send(&slot, text.len() as UInt)
+        try! self.ends[conn].publish()
+    }
+
+    /// Writes `text` into connection `conn`'s next `ToServer` slot as a
+    /// datagram to `to` and publishes it, naming it in no `Send`; answers
+    /// the slots published.
+    public func publish_text_datagram(&var self, conn: Int, to: SocketAddr,
+                                      text: String) -> SlotRange {
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        var addr: [UInt8; 4] = [0; 4]
+        to.addr.write(&var addr, 0)
+        let at = put_datagram_header(&var slot, &addr, to.port) as Int
+        var i = 0
+        while i < text.len() {
+            slot[at + i] = text.byte_at(i)
+            i = i + 1
+        }
+        let _ = try! self.ends[conn].send(&slot, (at + text.len()) as UInt)
+        try! self.ends[conn].publish()
+    }
+
+    /// Writes `len` bytes of 0x55 into connection `conn`'s next `ToServer`
+    /// slot, publishes it and posts its `Send` for TCP socket `id`.
+    public func send_fill(&var self, conn: Int, id: UInt8, len: Int) -> Int {
+        let slot: [UInt8; SLOT] = [0x55; SLOT]
+        let _ = try! self.ends[conn].send(&slot, len as UInt)
+        let range = try! self.ends[conn].publish()
+        var body = SockBody.empty()
+        let n = body.send(id, range)
+        self.post(conn, body, n)
+    }
+
+    /// A request carrying op `op` and the socket id `id`: `Recv`, `Accept`
+    /// or `Close`.
+    public func socket_op(&var self, conn: Int, op: sockproto.SockOp, id: UInt8) -> Int {
+        var body = SockBody.empty()
+        let n = body.raw(op as UInt8, 1)
+        body.bytes[1] = id
+        self.post(conn, body, n)
+    }
+
+    /// Takes the `count` slots a `Recv` answered on connection `conn`, a
+    /// datagram's when `datagrams`, and gives them back.
+    public func take(&var self, conn: Int, count: UInt16, datagrams: Bool) -> Got {
+        var got = Got(slots: 0, len: 0, bytes: [0; SLOT],
+                      from: SocketAddr(addr: Ipv4Addr.unspecified(), port: 0))
+        let _ = try self.ends[conn].poll() catch { SlotRange(first: 0, count: 0) }
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        var k: UInt16 = 0
+        while k < count {
+            let n = try! self.ends[conn].receive(&var slot)
+            var at = 0
+            var len = n as Int
+            if datagrams {
+                let d = try! datagram(&slot, n)
+                got.from = SocketAddr(addr: Ipv4Addr(bytes: &d.addr, at: 0), port: d.port)
+                at = d.payload_at as Int
+                len = d.payload_len as Int
+            }
+            put_bytes(&var got.bytes, got.len, &slot[at..(at + len)])
+            got.len = got.len + len
+            got.slots = got.slots + 1
+            k = k + 1
+        }
+        let _ = try self.ends[conn].release() catch { SlotRange(first: 0, count: 0) }
+        got
+    }
+
+    /// The application's end of connection `conn`'s ring, for a test to
+    /// break.
+    public func store_of(&self, conn: Int) -> Int {
+        self.stores[conn]
+    }
+
+    /// Connection `conn`'s ring's layout.
+    public func layout_of(&self, conn: Int) -> Layout {
+        self.ends[conn].layout()
+    }
+
+    // -------------------------------------------------------------------------
+    // Answers
+    // -------------------------------------------------------------------------
+
+    /// Whether request `k` is answered.
+    public func answered(&self, k: Int) -> Bool {
+        self.reqs[k].answered
+    }
+
+    /// Whether request `k` is held and not answered.
+    public func pending(&self, k: Int) -> Bool {
+        self.reqs[k].held && not self.reqs[k].answered && not self.reqs[k].closed
+    }
+
+    /// Whether request `k`'s connection ended before it was answered.
+    public func closed(&self, k: Int) -> Bool {
+        self.reqs[k].closed
+    }
+
+    /// Request `k`'s status byte.
+    public func status(&self, k: Int) -> UInt8 {
+        if not self.reqs[k].answered { panic("Bench.status: request {} is not answered", k) }
+        self.reqs[k].reply.bytes[0]
+    }
+
+    /// Request `k`'s reply, for `sockproto`'s decoders.
+    public func reply(&self, k: Int) -> Frame {
+        if not self.reqs[k].answered { panic("Bench.reply: request {} is not answered", k) }
+        try! Frame(len: self.reqs[k].reply_len, body: self.reqs[k].reply.bytes)
+    }
+
+    /// The length of request `k`'s reply.
+    public func reply_len(&self, k: Int) -> UInt {
+        self.reqs[k].reply_len
+    }
+
+    /// The client drops request `k`'s claim, and the process hears of it
+    /// only after the server's answer, which does not land.
+    public func drop_claim(&var self, k: Int) {
+        if self.pending(k) { self.reqs[k].dropped = true }
+    }
+
+    /// The free slots of connection `conn`'s `ToServer` ring, as the
+    /// application sees them.
+    public func room_of(&var self, conn: Int) -> UInt32 {
+        try! self.ends[conn].room()
+    }
+
+    /// The client drops request `k`'s claim.
+    public func abandon(&var self, k: Int) {
+        if self.pending(k) {
+            self.reqs[k].abandoned = true
+            let conn = self.reqs[k].conn
+            let slot = self.reqs[k].slot
+            self.server.value().abandon(conn, slot, self.now)
+            self.pump()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // The loop
+    // -------------------------------------------------------------------------
+
+    /// Serves every posted request in order, and carries frames and answers
+    /// until nothing moves.
+    public func pump(&var self) {
+        var turns = 0
+        while {
+            var moved = false
+            if not self.serving { self.serving = self.server.value().ready() }
+            var k = 0
+            while self.serving && k < self.reqs.len() {
+                if not self.reqs[k].served {
+                    // The process reads the answers after each request.
+                    self.serve(k)
+                    let _ = self.answers()
+                    moved = true
+                }
+                k = k + 1
+            }
+            if self.network() { moved = true }
+            if self.answers() { moved = true }
+            if not moved { break }
+            turns = turns + 1
+            if turns > 1000 { panic("Bench.pump: the conversation does not end") }
+        }
+    }
+
+    /// Moves the clock on by `ms`, runs the peer's timers and the server's,
+    /// and pumps.
+    public func tick(&var self, ms: UInt64) {
+        self.now = self.now + ms
+        self.peer.poll(self.now, &var self.wire)
+        self.server.value().tick(self.now)
+        self.pump()
+    }
+
+    /// Connection `conn`'s client end goes.
+    public func gone(&var self, conn: Int) {
+        self.server.value().gone(conn, self.now)
+        self.close_conn(conn)
+        self.pump()
+    }
+
+    /// The driver's end goes.
+    public func cut_link(&var self) {
+        cut(self.link)
+        self.server.value().driver_gone(self.now)
+        self.pump()
+    }
+
+    func serve(&var self, k: Int) {
+        self.reqs[k].served = true
+        let conn = self.reqs[k].conn
+        if self.ended[conn] {
+            self.reqs[k].closed = true
+            return
+        }
+        let frame = try! Frame(len: self.reqs[k].len, body: self.reqs[k].body.bytes)
+        var body = SockBody.empty()
+        let served = self.server.value().request(conn, &frame, self.now, &var body)
+        match served {
+            case Now(len) -> self.give(k, &body, len),
+            case Held(slot) -> {
+                self.reqs[k].held = true
+                self.reqs[k].slot = slot
+            },
+            case Attach(shape) -> {
+                if self.reqs[k].short || self.reqs[k].unmapped {
+                    let n = body.refuse(sockproto.SockStatus.BadArg)
+                    self.give(k, &body, n)
+                    let why: RingError? = if self.reqs[k].short {
+                        RingError.ShortMemory(16)
+                    } else {
+                        None
+                    }
+                    self.server.value().ring_refused(conn, why, self.now)
+                } else {
+                    let end = Endpoint.server(FakeMemory.at(self.stores[conn]), shape)
+                    let n = self.server.value().attach(conn, end, &var body)
+                    self.give(k, &body, n)
+                }
+            },
+        }
+        self.take_ended()
+    }
+
+    func give(&var self, k: Int, body: &SockBody, len: UInt) {
+        self.reqs[k].answered = true
+        self.reqs[k].reply = body
+        self.reqs[k].reply_len = len
+    }
+
+    /// Every connection the server ended: its held calls answer
+    /// `PeerClosed`.
+    func take_ended(&var self) {
+        while let conn = self.server.value().take_ended() { self.close_conn(conn) }
+    }
+
+    func close_conn(&var self, conn: Int) {
+        self.ended[conn] = true
+        var k = 0
+        while k < self.reqs.len() {
+            if self.reqs[k].conn == conn && self.pending(k) { self.reqs[k].closed = true }
+            k = k + 1
+        }
+    }
+
+    /// Hands each answer the server has to the request it answers.
+    func answers(&var self) -> Bool {
+        var moved = false
+        var body = SockBody.empty()
+        while let a = self.server.value().next_answer(self.now, &var body) {
+            guard let k = self.held_for(&a) else {
+                panic("Bench: an answer for connection {} slot {}, which holds nothing", a.conn,
+                      a.slot)
+            }
+            if self.reqs[k].dropped {
+                self.reqs[k].abandoned = true
+                self.server.value().undelivered(a.conn, a.opened, self.now)
+            } else {
+                self.give(k, &body, a.len)
+            }
+            moved = true
+        }
+        self.take_ended()
+        moved
+    }
+
+    /// The oldest request held under `a`'s connection and slot.
+    func held_for(&self, a: &Answer) -> Int? {
+        var k = 0
+        while k < self.reqs.len() {
+            if self.pending(k) && not self.reqs[k].abandoned && self.reqs[k].conn == a.conn &&
+               self.reqs[k].slot == a.slot {
+                return k
+            }
+            k = k + 1
+        }
+        None
+    }
+
+    /// The driver and the peer: what the server sent goes to the peer, the
+    /// peer's applications answer, and what the peer sent goes to the server
+    /// as the ring has room. Answers whether anything moved.
+    func network(&var self) -> Bool {
+        var moved = false
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        let _ = try self.driver.poll() catch { SlotRange(first: 0, count: 0) }
+        var took = 0
+        while not self.driver_stopped {
+            let n = try self.driver.receive(&var slot) catch { break }
+            if not self.peer_deaf {
+                self.peer.receive(&slot[..(n as Int)], self.now, &var self.wire)
+            }
+            took = took + 1
+        }
+        if took > 0 {
+            let _ = try self.driver.release() catch { SlotRange(first: 0, count: 0) }
+            moved = true
+        }
+        if self.peer_apps() { moved = true }
+        var put = 0
+        while self.wire.head < self.wire.frames.len() {
+            let f = self.wire.frames[self.wire.head]
+            put_bytes(&var slot, 0, &f.bytes[..f.len])
+            let _ = try self.driver.send(&slot, f.len as UInt) catch { break }
+            self.wire.head = self.wire.head + 1
+            put = put + 1
+        }
+        if self.wire.head == self.wire.frames.len() {
+            self.wire.frames.clear()
+            self.wire.head = 0
+        }
+        if put > 0 {
+            let _ = try self.driver.publish() catch { SlotRange(first: 0, count: 0) }
+            self.server.value().frames(self.now)
+            moved = true
+        }
+        self.take_ended()
+        moved
+    }
+
+    /// The peer's UDP echo sends back each datagram it heard; its TCP echo
+    /// takes in each connection, sends back what each received, and closes
+    /// each the guest closed.
+    func peer_apps(&var self) -> Bool {
+        var moved = false
+        var i = 0
+        while i < self.wire.heard.len() {
+            let h = self.wire.heard[i]
+            let _ = self.peer.udp_send(self.peer_udp, h.from, &h.data[..h.len], self.now,
+                                       &var self.wire)
+            moved = true
+            i = i + 1
+        }
+        self.wire.heard.clear()
+        i = 0
+        while i < self.wire.asked.len() {
+            let q = self.wire.asked[i]
+            try! self.dns_ports.push(q.from.port)
+            if self.dns_answers {
+                var out: [UInt8; FRAME_BYTES] = [0; FRAME_BYTES]
+                let n = dns_answer(&q.data, q.len, &var out)
+                let _ = self.peer.udp_send(self.peer_dns, q.from, &out[..n], self.now,
+                                           &var self.wire)
+            }
+            moved = true
+            i = i + 1
+        }
+        self.wire.asked.clear()
+        while let c = try? self.peer.tcp_accept(self.peer_listener) {
+            try! self.peer_conns.push(c)
+            try! self.peer_done.push(false)
+            moved = true
+        }
+        var buf: [UInt8; SLOT] = [0; SLOT]
+        var c = 0
+        while c < self.peer_conns.len() {
+            let id = self.peer_conns[c]
+            if not self.peer_done[c] && self.peer_reads {
+                let got = try self.peer.tcp_read(id, &var buf[0..SLOT], self.now,
+                                                 &var self.wire) catch {
+                    if error != CallError.WouldBlock { self.peer_done[c] = true }
+                    0
+                }
+                if got > 0 {
+                    self.peer_bytes = self.peer_bytes + got
+                    let _ = self.peer.tcp_write(id, &buf[0..got], self.now, &var self.wire)
+                    moved = true
+                } else if self.peer.tcp_state(id) == State.CloseWait {
+                    let _ = self.peer.tcp_close(id, self.now, &var self.wire)
+                    self.peer_done[c] = true
+                    moved = true
+                }
+            }
+            c = c + 1
+        }
+        moved
+    }
+
+    /// The state of the peer's `k`th connection, in the order it took them
+    /// in.
+    public func peer_state(&self, k: Int) -> State {
+        self.peer.tcp_state(self.peer_conns[k])
+    }
+
+    /// Why the peer's `k`th connection's calls are refused, if they are.
+    public func peer_refusal(&self, k: Int) -> CallError? {
+        match self.peer.tcp_status(self.peer_conns[k]) {
+            case Ok(_) -> None,
+            case Err(e) -> e,
+        }
+    }
+
+    /// The connections the peer took in or opened.
+    public func peer_connections(&self) -> Int {
+        self.peer_conns.len()
+    }
+
+    /// The peer opens a TCP connection to the guest's `port`, its echo
+    /// serving it as one it took in.
+    public func peer_connect(&var self, port: UInt16) {
+        let to = SocketAddr(addr: guest_ip(), port: port)
+        let id = try! self.peer.tcp_connect(to, self.now, &var self.wire)
+        try! self.peer_conns.push(id)
+        try! self.peer_done.push(false)
+        self.pump()
+    }
+
+    /// The peer closes its `k`th connection.
+    public func peer_close(&var self, k: Int) {
+        let _ = self.peer.tcp_close(self.peer_conns[k], self.now, &var self.wire)
+        self.peer_done[k] = true
+        self.pump()
+    }
+}
+
+/// The DNS server's answer to the query in the first `len` bytes of `q`,
+/// written into `out`: `known_name()`'s address, or NXDOMAIN for any other
+/// name. Answers its length.
+func dns_answer(q: &[UInt8; FRAME_BYTES], len: Int, out: &var [UInt8; FRAME_BYTES]) -> Int {
+    put_bytes(&var out, 0, &q[..len])
+    // The question's name, from byte 12 to its root, against the known one.
+    var at = 12
+    var text: [UInt8; 64] = [0; 64]
+    var tn = 0
+    while at < len && q[at] != 0 {
+        let label = q[at] as Int
+        if tn > 0 {
+            text[tn] = 0x2E
+            tn = tn + 1
+        }
+        var i = 0
+        while i < label && tn < 64 {
+            text[tn] = q[at + 1 + i]
+            tn = tn + 1
+            i = i + 1
+        }
+        at = at + 1 + label
+    }
+    var known = tn == known_name().len()
+    var i = 0
+    while known && i < tn {
+        if text[i] != known_name().byte_at(i) { known = false }
+        i = i + 1
+    }
+    out[2] = 0x81
+    out[3] = if known { 0x80 } else { 0x83 }
+    out[7] = if known { 1 } else { 0 }
+    if not known { return len }
+    var n = len
+    let answer: [UInt8; 16] = [0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0x01, 0x2C, 0, 4, 10, 0, 2, 7]
+    i = 0
+    while i < 16 {
+        out[n] = answer[i]
+        n = n + 1
+        i = i + 1
+    }
+    n
+}

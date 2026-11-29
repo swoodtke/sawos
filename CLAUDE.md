@@ -75,16 +75,22 @@ drivers/           # userspace device drivers and the protocol packages their
                    # virtio/ is the virtio-mmio transport and split queues
                    # behind `Registers` and `Dma` traits, with a fake device
                    # for its hosted tests, and svc-virtio-net/ the network
-                   # driver over it, serving netdevproto from memory it pins
-                   # uartcore/ is the UART drivers' hosted core: the receive
-                   # and transmit rings, gap marks, held reads and writes,
-                   # sync marks and the serve state machine, over a
-                   # `UartDevice` trait, with a fake UART and a model of a
-                   # driver's loop for its hosted tests; svc-uart-esp32s3/ is
-                   # the ESP32-S3's UART0 driver on it, interrupt-driven both
-                   # ways, which holds the console claim while it serves and
-                   # whose rings and thresholds are its build input
-                   # `uartconfig`
+                   # driver over it, serving netdevproto from memory it pins;
+                   # netserve/ is the network server's hosted core: one
+                   # netstack on a driver's ring, served to applications as
+                   # sockproto, over a `Link` trait, with fake rings and a
+                   # model of the process's loop (a second stack the peer)
+                   # for its hosted tests, and svc-net/ the process around
+                   # it, whose interface setup and key are its build inputs
+                   # `netconfig` and `netsecret`. uartcore/ is the UART
+                   # drivers' hosted core: the receive and transmit rings,
+                   # gap marks, held reads and writes, sync marks and the
+                   # serve state machine, over a `UartDevice` trait, with a
+                   # fake UART and a model of a driver's loop for its hosted
+                   # tests; svc-uart-esp32s3/ is the ESP32-S3's UART0 driver
+                   # on it, interrupt-driven both ways, which holds the
+                   # console claim while it serves and whose rings and
+                   # thresholds are its build input `uartconfig`
 rt/common/         # `sosrt`: the SOS runtime, arch-free + role-free Saw
 rt/common_c/       # support.c — the arena accessors + word atomics, one copy
 rt/main/           # `sosmain`: the `_start` of a program written with `main`
@@ -165,7 +171,8 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/uartcore/`,
 `drivers/pktring/`, `drivers/netdevproto/`, `drivers/hciproto/`,
 `drivers/wlanproto/`, `drivers/sockproto/`, `drivers/netstack/`,
-`drivers/virtio/`, `tools/netpeer/` and `rt/common/`, the runtime's heap),
+`drivers/netserve/`, `drivers/virtio/`, `tools/netpeer/` and `rt/common/`,
+the runtime's heap),
 which need no emulator and print nothing when they pass. Per profile it writes
 a profile description (JSON) and calls `sosimage native`, then `sosimage board`
 on the profile's `hal/<profile>/board.toml`,

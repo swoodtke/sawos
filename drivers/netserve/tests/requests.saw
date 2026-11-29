@@ -1,0 +1,266 @@
+// The requests: each status the server answers, in the protocol's order
+// (the wire's BadOp and BadArg, then NotAttached and Attached, a Send's range
+// against the ring, NoSocket, WrongKind and Busy, then each op's own), and
+// the answers of the ops that need no peer: UdpOpen, TcpListen, Close and
+// IfStatus.
+
+import netserve.{MAX_HELD}
+import netserve.bench.{Bench, CLIENT_SLOTS, guest_ip, peer_ip}
+import sockproto.{SockBody, SockOp, SockStatus, attach_reply, if_status_reply, listening_reply,
+                  opened_reply}
+import pktring.{SlotRange}
+import netstack.{Ipv4Addr, SocketAddr}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// Whether request `k` was answered `status` and nothing else.
+func refused(b: &Bench, k: Int, status: SockStatus) -> Bool {
+    b.answered(k) && b.reply_len(k) == 1 && b.status(k) == status as UInt8
+}
+
+func raw(b: &var Bench, conn: Int, op: UInt8, payload: UInt) -> Int {
+    var body = SockBody.empty()
+    let n = body.raw(op, payload)
+    b.post(conn, body, n)
+}
+
+func listen(b: &var Bench, conn: Int, port: UInt16) -> Int {
+    var body = SockBody.empty()
+    let n = body.tcp_listen(port)
+    b.post(conn, body, n)
+}
+
+func connect(b: &var Bench, conn: Int, port: UInt16) -> Int {
+    var body = SockBody.empty()
+    var addr: [UInt8; 4] = [0; 4]
+    peer_ip().write(&var addr, 0)
+    let n = body.tcp_connect(&addr, port)
+    b.post(conn, body, n)
+}
+
+func opened_id(b: &Bench, k: Int) -> UInt8 {
+    let f = b.reply(k)
+    let o = try! opened_reply(&f)
+    o.id
+}
+
+/// The wire's refusals come before `NotAttached`, and `NotAttached` before
+/// anything an op would answer.
+func before_attach() {
+    var b = Bench.standard()
+    let empty = b.post(0, SockBody.empty(), 0)
+    let unknown = raw(&var b, 0, 99, 0)
+    let long_open = raw(&var b, 0, SockOp.UdpOpen as UInt8, 3)
+    let id_past = b.socket_op(0, SockOp.Recv, 20)
+    let port_zero = listen(&var b, 0, 0)
+    var zero = SockBody.empty()
+    let zn = zero.attach(0, CLIENT_SLOTS)
+    let zero_slots = b.post(0, zero, zn)
+    let early_open = b.udp_open(0, 5000)
+    let early_recv = b.socket_op(0, SockOp.Recv, 0)
+    let early_status = raw(&var b, 0, SockOp.IfStatus as UInt8, 0)
+    b.pump()
+    check(refused(&b, empty, SockStatus.BadOp), "a message of no bytes is BadOp")
+    check(refused(&b, unknown, SockStatus.BadOp), "an op that is none is BadOp")
+    check(refused(&b, long_open, SockStatus.BadOp), "a length its op does not have is BadOp")
+    check(refused(&b, id_past, SockStatus.BadArg), "an id past the most is BadArg, not NotAttached")
+    check(refused(&b, port_zero, SockStatus.BadArg), "a listen on port 0 is BadArg")
+    check(refused(&b, zero_slots, SockStatus.BadArg), "an Attach of no slots is BadArg")
+    check(refused(&b, early_open, SockStatus.NotAttached), "UdpOpen before Attach")
+    check(refused(&b, early_recv, SockStatus.NotAttached), "Recv before Attach")
+    check(refused(&b, early_status, SockStatus.NotAttached), "IfStatus before Attach")
+    check(not b.server.value().attached(0), "nothing attached")
+
+    let a = b.attach(0)
+    var again = SockBody.empty()
+    let an = again.attach(CLIENT_SLOTS, CLIENT_SLOTS)
+    let second = b.post(0, again, an)
+    var bad = SockBody.empty()
+    let bn = bad.attach(0, CLIENT_SLOTS)
+    let second_bad = b.post(0, bad, bn)
+    b.pump()
+    let f = b.reply(a)
+    let counts = try! attach_reply(&f)
+    check(counts.to_server == CLIENT_SLOTS && counts.to_client == CLIENT_SLOTS,
+          "Attach answers the ring's counts")
+    check(refused(&b, second, SockStatus.Attached), "a second Attach is Attached")
+    check(refused(&b, second_bad, SockStatus.BadArg), "BadArg comes before Attached")
+    check(not b.closed(second), "the connection stays")
+}
+
+/// The socket checks: NoSocket before WrongKind before Busy, and the ops'
+/// own after them.
+func socket_checks() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let missing = b.socket_op(0, SockOp.Recv, 3)
+    let missing_accept = b.socket_op(0, SockOp.Accept, 9)
+    let missing_close = b.socket_op(0, SockOp.Close, 5)
+    let u = b.udp_open(0, 5000)
+    b.pump()
+    check(refused(&b, missing, SockStatus.NoSocket), "Recv on no socket is NoSocket")
+    check(refused(&b, missing_accept, SockStatus.NoSocket), "Accept on no socket is NoSocket")
+    check(refused(&b, missing_close, SockStatus.NoSocket), "Close on no socket is NoSocket")
+    let f = b.reply(u)
+    let opened = try! opened_reply(&f)
+    check(opened.id == 0 && opened.port == 5000, "UdpOpen answers the lowest id and its port")
+
+    let dup = b.udp_open(0, 5000)
+    let dup_other = b.udp_open(1, 5000)
+    let r1 = b.socket_op(0, SockOp.Recv, 0)
+    let wrong = b.socket_op(0, SockOp.Accept, 0)
+    let r2 = b.socket_op(0, SockOp.Recv, 0)
+    b.pump()
+    check(refused(&b, dup, SockStatus.InUse), "a port bound already is InUse")
+    check(refused(&b, dup_other, SockStatus.NotAttached),
+          "a connection not attached is NotAttached")
+    check(b.pending(r1), "a Recv with nothing to take is held")
+    check(refused(&b, wrong, SockStatus.WrongKind),
+          "Accept on a UDP socket that holds a call is WrongKind, not Busy")
+    check(refused(&b, r2, SockStatus.Busy), "a second held call is Busy")
+
+    let l = listen(&var b, 0, 80)
+    let l_again = listen(&var b, 0, 80)
+    b.pump()
+    let lf = b.reply(l)
+    let lid = try! listening_reply(&lf)
+    check(lid == 1, "TcpListen answers the next id")
+    check(refused(&b, l_again, SockStatus.InUse), "a second listener on a port is InUse")
+    let recv_listener = b.socket_op(0, SockOp.Recv, lid)
+    let send_listener = b.send_text(0, lid, None, "x")
+    let past = SlotRange(first: 3, count: 1)
+    var pb = SockBody.empty()
+    let pn = pb.send(0, past)
+    let send_unpublished = b.post(0, pb, pn)
+    b.pump()
+    check(refused(&b, recv_listener, SockStatus.WrongKind), "Recv on a listener is WrongKind")
+    check(refused(&b, send_listener, SockStatus.WrongKind), "Send to a listener is WrongKind")
+    check(refused(&b, send_unpublished, SockStatus.BadArg),
+          "a Send of slots the client did not publish is BadArg")
+    // One slot published and not named: a range from another slot, and one
+    // of two slots, are each BadArg.
+    let _ = b.publish_text(0, "x")
+    var wb = SockBody.empty()
+    let wn = wb.send(0, SlotRange(first: 2, count: 1))
+    let wrong_first = b.post(0, wb, wn)
+    var tb = SockBody.empty()
+    let tn = tb.send(0, SlotRange(first: 1, count: 2))
+    let too_many = b.post(0, tb, tn)
+    b.pump()
+    check(refused(&b, wrong_first, SockStatus.BadArg), "a Send from a slot not next is BadArg")
+    check(refused(&b, too_many, SockStatus.BadArg), "a Send of more slots than published is BadArg")
+    check(b.server.value().counts().slots_dropped == 1, "the refused Send's slot is dropped")
+
+    // Every id taken: two are, fourteen more UDP sockets take the rest.
+    var port: UInt16 = 6000
+    var k = 0
+    while k < 14 {
+        let _ = b.udp_open(0, port)
+        port = port + 1
+        k = k + 1
+    }
+    let full = b.udp_open(0, 7000)
+    let full_listen = listen(&var b, 0, 81)
+    let full_connect = connect(&var b, 0, 7)
+    let full_taken = b.udp_open(0, 5000)
+    b.pump()
+    check(refused(&b, full, SockStatus.NoRoom), "a seventeenth socket is NoRoom")
+    check(refused(&b, full_listen, SockStatus.NoRoom), "a listener past the ids is NoRoom")
+    check(refused(&b, full_connect, SockStatus.NoRoom), "a connection past the ids is NoRoom")
+    check(refused(&b, full_taken, SockStatus.InUse), "InUse comes before NoRoom")
+
+    // Close answers the held call `NoSocket`, and frees the id and the port.
+    let c = b.socket_op(0, SockOp.Close, 0)
+    let c_again = b.socket_op(0, SockOp.Close, 0)
+    let reopen = b.udp_open(0, 5000)
+    b.pump()
+    check(refused(&b, c, SockStatus.Ok), "Close is Ok")
+    check(refused(&b, r1, SockStatus.NoSocket), "the closed socket's held Recv is NoSocket")
+    check(refused(&b, c_again, SockStatus.NoSocket), "a second Close is NoSocket")
+    check(opened_id(&b, reopen) == 0, "the id and the port are free again")
+}
+
+/// IfStatus says the interface's addresses, and `Down` follows the driver.
+func interface() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let s = raw(&var b, 0, SockOp.IfStatus as UInt8, 0)
+    b.pump()
+    let f = b.reply(s)
+    let st = try! if_status_reply(&f)
+    var guest: [UInt8; 4] = [0; 4]
+    guest_ip().write(&var guest, 0)
+    var peer: [UInt8; 4] = [0; 4]
+    peer_ip().write(&var peer, 0)
+    check(st.up, "the interface is up")
+    check(st.addr == guest && st.gateway == peer && st.dns == peer, "its addresses")
+    check(st.netmask[0] == 255 && st.netmask[3] == 0, "its netmask")
+    check(st.mtu == 1500 && st.mac[0] == 0x52 && st.mac[5] == 0x56, "its MTU and MAC address")
+
+    // The link down: the interface is down until it is up again.
+    b.server.value().link(false)
+    let link_down = connect(&var b, 0, 7)
+    b.pump()
+    check(refused(&b, link_down, SockStatus.Down), "TcpConnect with the link down is Down")
+    b.server.value().link(true)
+
+    b.cut_link()
+    let down = raw(&var b, 0, SockOp.IfStatus as UInt8, 0)
+    let c = connect(&var b, 0, 7)
+    let open = b.udp_open(0, 5000)
+    b.pump()
+    let df = b.reply(down)
+    check(not (try! if_status_reply(&df)).up, "the driver gone, the interface is down")
+    check(refused(&b, c, SockStatus.Down), "TcpConnect with no interface is Down")
+    let u = opened_id(&b, open)
+    let sent = b.send_text(0, u, SocketAddr(addr: peer_ip(), port: 7), "x")
+    b.pump()
+    check(refused(&b, sent, SockStatus.Down), "Send with no interface is Down")
+    check(b.server.value().counts().slots_dropped == 1, "and its slot is dropped")
+}
+
+/// The calls held for one connection stop at `MAX_HELD`: past it a call
+/// that would be held is NoRoom, and a held call answered makes room.
+func held_cap() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    var port: UInt16 = 5000
+    var k = 0
+    while k < MAX_HELD + 1 {
+        let _ = b.udp_open(0, port)
+        port = port + 1
+        k = k + 1
+    }
+    b.pump()
+    var held = Vector<Int>()
+    var id: UInt8 = 0
+    while (id as Int) < MAX_HELD {
+        try! held.push(b.socket_op(0, SockOp.Recv, id))
+        id = id + 1
+    }
+    let over = b.socket_op(0, SockOp.Recv, id)
+    let other = b.udp_open(1, 5000)
+    b.pump()
+    check(b.pending(held[0]) && b.pending(held[MAX_HELD - 1]), "MAX_HELD calls are held")
+    check(refused(&b, over, SockStatus.NoRoom), "one more is NoRoom")
+    check(refused(&b, other, SockStatus.NotAttached), "another connection's own checks")
+    let close = b.socket_op(0, SockOp.Close, 0)
+    let again = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(refused(&b, close, SockStatus.Ok) && refused(&b, held[0], SockStatus.NoSocket),
+          "a Close answers its socket's held call")
+    check(b.pending(again), "which makes room for another")
+}
+
+func main() {
+    before_attach()
+    socket_checks()
+    interface()
+    held_cap()
+}

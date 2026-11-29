@@ -1,0 +1,156 @@
+// The server's limits: every count held at its top rather than ending the
+// stack; a TCP table full of TIME-WAIT taking its oldest for a new
+// connection, so eight short exchanges leave a ninth connection, and
+// another client's, room; and the calls held for one connection stopping at
+// MAX_HELD on every op that holds one.
+
+import netserve.{Counts, MAX_HELD}
+import netserve.bench.{Bench, ECHO_PORT, peer_ip}
+import sockproto.{Name, SockBody, SockOp, SockStatus, listening_reply, opened_reply}
+import pktring.{FaultCounts}
+import netstack.{Ipv4Addr, SocketAddr}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func refused(b: &Bench, k: Int, status: SockStatus) -> Bool {
+    b.answered(k) && b.reply_len(k) == 1 && b.status(k) == status as UInt8
+}
+
+func connect_to(b: &var Bench, conn: Int, addr: Ipv4Addr, port: UInt16) -> Int {
+    var body = SockBody.empty()
+    var bytes: [UInt8; 4] = [0; 4]
+    addr.write(&var bytes, 0)
+    let n = body.tcp_connect(&bytes, port)
+    b.post(conn, body, n)
+}
+
+func opened_id(b: &Bench, k: Int) -> UInt8 {
+    let f = b.reply(k)
+    let o = try! opened_reply(&f)
+    o.id
+}
+
+static TOP: UInt32 = 0xFFFF_FFFF
+
+/// Every count at its top, each then counted once more: none panics, and
+/// each stays at its top.
+func counts_saturate() {
+    var b = Bench.standard()
+    let top = Counts(faults: FaultCounts(index_past_count: 0, index_out_of_order: 0,
+                                         length_past_slot: 0, short_memory: 0),
+                     rings_refused: TOP, datagrams_dropped: TOP, datagrams_unsent: TOP,
+                     datagrams_short: TOP, slots_dropped: TOP, aborted: TOP, abandoned: TOP)
+    b.server.value().preset_counts(top)
+    let _ = b.attach(0)
+    let u = b.udp_open(0, 5000)
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    let id = opened_id(&b, u)
+    // A slot to an id never opened, and a datagram the stack refuses.
+    let _ = b.send_text(0, 9, None, "x")
+    let _ = b.send_text(0, id, SocketAddr(addr: Ipv4Addr.unspecified(), port: 7), "x")
+    b.pump()
+    // Five echoes for a backlog of four.
+    var k = 0
+    while k < 5 {
+        let _ = b.send_text(0, id, SocketAddr(addr: peer_ip(), port: ECHO_PORT), "e")
+        b.pump()
+        k = k + 1
+    }
+    let r = b.socket_op(0, SockOp.Recv, opened_id(&b, c))
+    b.pump()
+    b.abandon(r)
+    let _ = b.attach_unmapped(1)
+    b.pump()
+    b.gone(0)
+    let got = b.server.value().counts()
+    check(got.slots_dropped == TOP && got.datagrams_unsent == TOP &&
+          got.datagrams_dropped == TOP && got.abandoned == TOP && got.aborted == TOP &&
+          got.rings_refused == TOP, "every count stays at its top")
+
+    var s = Bench.standard()
+    s.server.value().preset_counts(top)
+    let _ = s.attach(0)
+    let su = s.udp_open(0, 5000)
+    s.pump()
+    let _ = s.send_text(0, opened_id(&s, su), None, "abc")
+    s.pump()
+    check(s.server.value().counts().datagrams_short == TOP, "a short datagram's count too")
+}
+
+/// Eight short exchanges, each closed by the client, fill the stack's TCP
+/// table with TIME-WAIT: a ninth connection takes the oldest's slot, and so
+/// does another client's.
+func timewait_recycled() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let _ = b.attach(1)
+    b.pump()
+    var k = 0
+    while k < 8 {
+        let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+        b.pump()
+        let id = opened_id(&b, c)
+        let close = b.socket_op(0, SockOp.Close, id)
+        b.pump()
+        check(refused(&b, close, SockStatus.Ok), "a close")
+        k = k + 1
+    }
+    let ninth = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    b.pump()
+    check(b.answered(ninth) && b.status(ninth) == SockStatus.Ok as UInt8,
+          "the ninth connect succeeds")
+    b.tick(5000)
+    let other = connect_to(&var b, 1, peer_ip(), ECHO_PORT)
+    b.pump()
+    check(b.answered(other) && b.status(other) == SockStatus.Ok as UInt8,
+          "and another client's after it")
+}
+
+/// With `MAX_HELD` calls held, a `TcpConnect`, an `Accept` and a `Resolve`
+/// that would be held are each `NoRoom`.
+func held_cap_everywhere() {
+    var b = Bench.standard()
+    b.dns_answers = false
+    let _ = b.attach(0)
+    var body = SockBody.empty()
+    let ln = body.tcp_listen(80)
+    let l = b.post(0, body, ln)
+    var port: UInt16 = 5000
+    var k = 0
+    while k < MAX_HELD {
+        let _ = b.udp_open(0, port)
+        port = port + 1
+        k = k + 1
+    }
+    b.pump()
+    let lf = b.reply(l)
+    let listener = try! listening_reply(&lf)
+    var id: UInt8 = 1
+    while (id as Int) <= MAX_HELD {
+        let _ = b.socket_op(0, SockOp.Recv, id)
+        id = id + 1
+    }
+    let c = connect_to(&var b, 0, peer_ip(), ECHO_PORT)
+    let a = b.socket_op(0, SockOp.Accept, listener)
+    let name = try! Name(text: "sawos.test")
+    var rb = SockBody.empty()
+    let rn = rb.resolve(&name)
+    let r = b.post(0, rb, rn)
+    b.pump()
+    check(refused(&b, c, SockStatus.NoRoom), "a TcpConnect past MAX_HELD is NoRoom")
+    check(refused(&b, a, SockStatus.NoRoom), "an Accept past MAX_HELD is NoRoom")
+    check(refused(&b, r, SockStatus.NoRoom), "a Resolve past MAX_HELD is NoRoom")
+}
+
+func main() {
+    counts_saturate()
+    timewait_recycled()
+    held_cap_everywhere()
+}

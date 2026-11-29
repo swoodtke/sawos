@@ -54,6 +54,12 @@
 //! value of the device's that fails one (exit 3), and a reset that never reads
 //! as complete (exit 4, leaving every pin). A kernel call that fails while
 //! serving stops the device as a device fault does.
+//!
+//! The build input `netdrvcase` is for a test that needs a driver gone at a
+//! point of its own choosing: every image but such a test's takes
+//! `config/default.saw`, which serves. One whose `stops_after_attach()` is
+//! true answers the first `Attach` and then gives the device up, exit 0, so
+//! its client meets the driver's end before any event.
 
 import sos.{AttachMode, BootSet, Interrupt, IoMemory, MapAccess, Mapping, Memory, MemoryRight,
             OutletLevel, PhysicalRange, PipeHandles, PipeMsg, PipeOutlet, PipeRequest, Pool,
@@ -67,6 +73,7 @@ import virtio.transport.{F_MTU, F_ORDER_PLATFORM, F_STATUS, REGISTER_CONFIG}
 import pktring.{Endpoint, Layout, MAX_SLOTS, Ring, RingError, SharedWindow, SlotRange}
 import netdevproto.{AttachInfo, BODY_BYTES, ETHERNET_HEADER_BYTES, Frame, NetdevBody, NetdevEvent,
                     NetdevRequest, NetdevStats, NetdevStatus, SLOT_BYTES, layout}
+import netdrvcase.{stops_after_attach}
 import sosmain
 
 static_assert(BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
@@ -525,6 +532,8 @@ extension Server: NoCopy {}
 enum Stop {
     /// The terminal level: every client end is gone.
     case ClientGone,
+    /// The image's `netdrvcase` stops the driver after the first `Attach`.
+    case Asked,
     /// A value of the client's ring failed a check.
     case RingFault(error: RingError),
     /// A value of the device's failed a check.
@@ -722,6 +731,12 @@ func finish(s: &var Server, att: &var Attached?, stop: Stop) -> UInt32 {
             report_counts(&s)
             return code
         },
+        case Asked -> {
+            let code = give_up(&var s.lc, &var s.hw, Shutdown.ClientGone)
+            report_asked()
+            report_counts(&s)
+            return code
+        },
         case RingFault(error) -> {
             s.stats.ring_faults = s.stats.ring_faults + 1
             let code = give_up(&var s.lc, &var s.hw, Shutdown.RingFault)
@@ -748,6 +763,10 @@ func finish(s: &var Server, att: &var Attached?, stop: Stop) -> UInt32 {
             return code
         },
     }
+}
+
+func report_asked() {
+    print("SOS netdrv: stopped after the attach, as the image asks: device reset")
 }
 
 func report_counts(s: &Server) {
@@ -965,6 +984,7 @@ func attach(s: &var Server, att: &var Attached?, to_server: UInt16, to_client: U
     // made and attached, and the client's next request, or its end, settles
     // it.
     let _ = (move r).reply_with(body: &body.bytes, len: n, handles: &var handles)
+    if stops_after_attach() { return Stop.Asked }
     return
 }
 

@@ -1,0 +1,124 @@
+// UDP through the server against the peer's echo: a datagram sent and its
+// echo received with its source; datagrams kept for a socket with no Recv,
+// in order, and one past the backlog dropped and counted; a client whose ring
+// is full held alone while another's datagrams go on.
+
+import netserve.bench.{Bench, ECHO_PORT, Got, peer_ip}
+import sockproto.{SockBody, SockOp, SockStatus, opened_reply, received_reply}
+import netstack.{SocketAddr}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func same(got: &Got, text: String) -> Bool {
+    if got.len != text.len() { return false }
+    var i = 0
+    while i < got.len {
+        if got.bytes[i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+func echo() -> SocketAddr {
+    SocketAddr(addr: peer_ip(), port: ECHO_PORT)
+}
+
+/// Attach and a UDP socket on connection `conn`: its id.
+func open(b: &var Bench, conn: Int, port: UInt16) -> UInt8 {
+    let _ = b.attach(conn)
+    let k = b.udp_open(conn, port)
+    b.pump()
+    let f = b.reply(k)
+    let o = try! opened_reply(&f)
+    o.id
+}
+
+/// The slots request `k`, a `Recv`, answered.
+func slots(b: &Bench, k: Int) -> UInt16 {
+    let f = b.reply(k)
+    let range = try! received_reply(&f)
+    range.count
+}
+
+func echoed() {
+    var b = Bench.standard()
+    let id = open(&var b, 0, 0)
+    let s = b.send_text(0, id, echo(), "hello over udp")
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(b.status(s) == SockStatus.Ok as UInt8, "the Send is Ok")
+    check(b.answered(r), "the Recv is answered with the echo")
+    let got = b.take(0, slots(&b, r), true)
+    check(got.slots == 1 && same(&got, "hello over udp"), "the echo's bytes")
+    check(got.from.addr == peer_ip() && got.from.port == ECHO_PORT, "the echo's source")
+    let again = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(b.pending(again), "a Recv with nothing kept is held")
+}
+
+func backlog() {
+    var b = Bench.standard()
+    let id = open(&var b, 0, 5000)
+    let _ = b.send_text(0, id, echo(), "1")
+    let _ = b.send_text(0, id, echo(), "2")
+    let _ = b.send_text(0, id, echo(), "3")
+    let _ = b.send_text(0, id, echo(), "4")
+    b.pump()
+    let _ = b.send_text(0, id, echo(), "5")
+    b.pump()
+    check(b.server.value().counts().datagrams_dropped == 1,
+          "a datagram past the backlog is dropped and counted")
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(slots(&b, r) == 4, "one Recv takes every kept datagram the ring has room for")
+    let got = b.take(0, 4, true)
+    check(same(&got, "1234"), "in the order they came")
+}
+
+func slow_client() {
+    var b = Bench.standard()
+    let slow = open(&var b, 0, 5000)
+    let quick = open(&var b, 1, 5001)
+    // The slow client's ring fills, and it takes nothing out of it.
+    let _ = b.send_text(0, slow, echo(), "a")
+    let _ = b.send_text(0, slow, echo(), "b")
+    let _ = b.send_text(0, slow, echo(), "c")
+    let _ = b.send_text(0, slow, echo(), "d")
+    let full = b.socket_op(0, SockOp.Recv, slow)
+    b.pump()
+    check(slots(&b, full) == 4, "the slow client's ring is full")
+    let _ = b.send_text(0, slow, echo(), "e")
+    let stuck = b.socket_op(0, SockOp.Recv, slow)
+    b.pump()
+    check(b.pending(stuck), "a Recv with no room in the ring is held")
+    // The other client is not.
+    let s = b.send_text(1, quick, echo(), "quick")
+    let r = b.socket_op(1, SockOp.Recv, quick)
+    b.pump()
+    check(b.status(s) == SockStatus.Ok as UInt8 && b.answered(r),
+          "another connection's datagrams go on")
+    let got = b.take(1, slots(&b, r), true)
+    check(same(&got, "quick"), "its echo")
+    // Once the slow client takes its slots, its next request lets the held
+    // Recv through.
+    let _ = b.take(0, 4, true)
+    var body = SockBody.empty()
+    let n = body.if_status()
+    let _ = b.post(0, body, n)
+    b.pump()
+    check(b.answered(stuck), "the held Recv is answered once the ring has room")
+    let late = b.take(0, slots(&b, stuck), true)
+    check(same(&late, "e"), "with the datagram kept for it")
+}
+
+func main() {
+    echoed()
+    backlog()
+    slow_client()
+}
