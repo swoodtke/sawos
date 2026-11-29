@@ -88,6 +88,18 @@ QEMU suite runs are serialized machine-wide through a directory lock at
 - Before you finish, make sure no QEMU or runner of yours is still running,
   and say in your report how you ran the suite.
 
+## Before you report (owner's standing order)
+
+Your work isn't complete while any command you started is still pending.
+Before your final report, stop every background shell, task or watch you
+started:
+- stop each with `TaskStop`, including a lock wait you no longer need;
+- then confirm that none of yours is still running;
+- say so in the report.
+
+A report sent with a command still pending leaves an orphan behind that
+waits forever. If a run is still worth waiting for, wait for it, then report.
+
 ## Deliverable
 
 - One commit on top of current main, with the message the notes give. No
