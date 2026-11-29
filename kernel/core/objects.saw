@@ -85,16 +85,19 @@ import kcore.limits.{
     NO_IOMEMORY,
     NO_MAPPING,
     NO_MEMORY,
+    NO_EXCHANGE,
     NO_PIPE,
     NO_PROCESS,
     PIPE_INFLIGHT,
     BlockIndex,
     BodyIndex,
+    ExchangeIndex,
     FreeRangeIndex,
     HandleIndex,
     IoMemoryIndex,
     MappingIndex,
     MemoryIndex,
+    PipeIndex,
     ProcessIndex,
 }
 import kcore.diag.{fatal_kernel}
@@ -975,11 +978,11 @@ public(package) func quota_credit(p: ProcessIndex, kind: QuotaKind) {
 /// dead process's ledger or came back at the invalidation. A disowned object's
 /// free credits nobody, so a refund can never reach a later occupant of the
 /// dead process's record.
-public(package) func credit_shared(owner: Int, kind: QuotaKind) unsafe {
+public(package) func credit_shared(owner: ProcessIndex, kind: QuotaKind) unsafe {
     if owner == NO_PROCESS {
         return
     }
-    quota_credit(ProcessIndex(owner), kind)
+    quota_credit(owner, kind)
 }
 
 /// Forget process `p`'s ledger. Called by the teardown.
@@ -1983,7 +1986,7 @@ public(package) func memory_release_if_idle(slot: MemoryIndex) unsafe {
             }
         }
         let owner = borrow var r = memories().at(at) {
-            let owner = r.process
+            let owner = ProcessIndex(r.process)
             r = MemorySlot.vacant()
             owner
         }
@@ -2020,7 +2023,7 @@ public(package) func memory_retire_donated(slot: MemoryIndex) unsafe {
         pool_drop_nodes(slot)
     }
     let owner = borrow var r = memories().at(slot) {
-        let owner = r.process
+        let owner = ProcessIndex(r.process)
         r = MemorySlot.vacant()
         owner
     }
@@ -2282,7 +2285,7 @@ public(package) func compact_mapping_rows(target: ProcessIndex,
 //
 // The staging is separate storage, not a field of the slot. A ring of
 // `PIPE_INFLIGHT` slots at `PIPE_BODY_BYTES` each is kilobytes per connection,
-// and a slot struct holding one would make every `PIPES[slot] = PipeSlot(...)`
+// and a slot struct holding one would make every write of a whole `PipeSlot`
 // a multi-kilobyte memset inside a syscall. The slot carries the numbers that
 // describe the ring, not the ring itself. The storage is an all-zero
 // initializer and so lands in `.bss`, costing no image bytes.
@@ -2427,10 +2430,42 @@ public(package) struct PipeSlot {
     public(package) taken: UInt,
 }
 
+/// The Pipe table: the slab, reached only by a `PipeIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct PipeTable {
+    private slab: Slab<PipeSlot, MAX_PIPES>,
+}
+
+extension PipeTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: PipeIndex) borrows -> &var PipeSlot {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<PipeSlot>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
 /// `MAX_PIPES` is the inline extent; a `SlabKind.Pipes` donation adds
 /// connections and the exchanges that belong to them (see `EXCHANGES` for why
 /// the two chains cannot come apart).
-public(package) unsafe static var PIPES: Slab<PipeSlot, MAX_PIPES> = Slab<PipeSlot, MAX_PIPES>(
+unsafe static var PIPES: PipeTable = PipeTable(slab: Slab<PipeSlot, MAX_PIPES>(
     inline: [PipeSlot(state: SlotState.Free, process: 0, staged: 0,
                       inlet_attachment: 0, outlet_attachment: 0,
                       inlet_refs: 0, outlet_refs: 0, taken: 0);
@@ -2439,13 +2474,19 @@ public(package) unsafe static var PIPES: Slab<PipeSlot, MAX_PIPES> = Slab<PipeSl
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_PIPES)
+    total: MAX_PIPES))
+
+/// The Pipe table, lent whole: the one function that names `PIPES`,
+/// on `process_records()`'s terms.
+public(package) func pipes() unsafe sync borrows(sync, PIPES) -> &var PipeTable {
+    lend PIPES
+}
 
 /// Ring slots the inline extent holds: one row per (connection, ring slot)
 /// pair, which is what an exchange index names.
 ///
-/// It is `EXCHANGES`' inline size, not the machine's exchange count; scans read
-/// `EXCHANGES.capacity()`.
+/// It is the exchange table's inline size, not the machine's exchange count;
+/// scans read `exchanges().capacity()`.
 public(package) static PIPE_EXCHANGES: Int = MAX_PIPES * PIPE_INFLIGHT
 
 // =============================================================================
@@ -2596,8 +2637,8 @@ public(package) func no_staged_ref() -> StagedRef {
 // `pipe_reply_status`, `deliver_take`) do one bounds check on the flat `x`,
 // with no division and no second lookup. Don't fold the exchanges into
 // `PipeSlot` as an inline ring: every access would become
-// `PIPES[x / PIPE_INFLIGHT].ex[x % PIPE_INFLIGHT]`, two bounds checks and a
-// division on the hottest paths.
+// `pipes().at(x / PIPE_INFLIGHT).ex[x % PIPE_INFLIGHT]`, two bounds checks
+// and a division on the hottest paths.
 //
 // Zero is the free exchange. `ExchangeState.Free` is 0 and `ObjType.Unbound` is
 // 0, so a zeroed record is a free slot with an empty ledger. That lets
@@ -2687,7 +2728,7 @@ public(package) struct Exchange {
 extension Exchange {
     /// This exchange's body bytes, as an address the copy movers can use.
     ///
-    /// It is a method because `&var EXCHANGES[x].body` is not spellable: a
+    /// It is a method because `&var exchanges().at(x).body` is not spellable: a
     /// `borrows` accessor lends a place, and Saw will not take a reference to a
     /// field of one (``can only take reference to a variable, field, or array
     /// element``). Inside a `&var self` method the receiver arrives by pointer,
@@ -2699,9 +2740,41 @@ extension Exchange {
     }
 }
 
+/// The Exchange table: the slab, reached only by an `ExchangeIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct ExchangeTable {
+    private slab: Slab<Exchange, PIPE_EXCHANGES>,
+}
+
+extension ExchangeTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: ExchangeIndex) borrows -> &var Exchange {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<Exchange>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
 /// Every exchange in the machine. A chain in lockstep with `PIPES`; see the
 /// block header above for why "lockstep" is arithmetic rather than bookkeeping.
-public(package) unsafe static var EXCHANGES: Slab<Exchange, PIPE_EXCHANGES> = Slab<Exchange, PIPE_EXCHANGES>(
+unsafe static var EXCHANGES: ExchangeTable = ExchangeTable(slab: Slab<Exchange, PIPE_EXCHANGES>(
     inline: [Exchange(state: ExchangeState.Free, len: 0, reply_refs: 0,
                       request_refs: 0, reply_attach: 0, request_attach: 0,
                       caller: 0, sender_pid: 0, sender_rec: 0, next: 0,
@@ -2713,16 +2786,29 @@ public(package) unsafe static var EXCHANGES: Slab<Exchange, PIPE_EXCHANGES> = Sl
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: PIPE_EXCHANGES)
+    total: PIPE_EXCHANGES))
+
+/// The Exchange table, lent whole: the one function that names `EXCHANGES`,
+/// on `process_records()`'s terms.
+public(package) func exchanges() unsafe sync borrows(sync, EXCHANGES) -> &var ExchangeTable {
+    lend EXCHANGES
+}
 
 /// Record that process `p` sent the message exchange `x` now holds.
 ///
 /// Called by each op that sends, with the process whose thread made the op (a
 /// parked call's caller, not whoever is current when it is staged). Neither
 /// field is a counted reference.
-public(package) func stamp_sender(x: Int, p: ProcessIndex) unsafe {
-    EXCHANGES[x].sender_pid = process_records().at(p).pid
-    EXCHANGES[x].sender_rec = p
+///
+/// `unsafe` though it names nothing unsafe: the pid and record written here
+/// are what the receiver is handed as the sender, so `p` must be the process
+/// that made the op, or a message would name a sender that never sent it.
+public(package) func stamp_sender(x: ExchangeIndex, p: ProcessIndex) unsafe {
+    let pid = process_records().at(p).pid
+    borrow var e = exchanges().at(x) {
+        e.sender_pid = pid
+        e.sender_rec = p
+    }
 }
 
 /// Is exchange `x`'s sender still a live process?
@@ -2730,10 +2816,12 @@ public(package) func stamp_sender(x: Int, p: ProcessIndex) unsafe {
 /// The record at the stored index must be neither free nor `Gone` and must
 /// still hold the stored pid. A reclaimed record holds no pid and a reused one
 /// holds another, so both fail like a dead one.
-public(package) func sender_alive(x: Int) unsafe -> Bool {
-    let r = EXCHANGES[x].sender_rec
+public(package) func sender_alive(x: ExchangeIndex) -> Bool {
+    let (r, sender_pid) = borrow var e = exchanges().at(x) {
+        (e.sender_rec, e.sender_pid)
+    }
     borrow var record = process_records().at(ProcessIndex(r)) {
-        if record.pid != EXCHANGES[x].sender_pid {
+        if record.pid != sender_pid {
             return false
         }
         match record.state {
@@ -2749,15 +2837,17 @@ public(package) func sender_alive(x: Int) unsafe -> Bool {
 /// A count, not a re-validation: the refs are the kernel's own, so staleness
 /// cannot exist and the answer is a scan of `PIPE_MSG_HANDLES` tags. The
 /// rendezvous pre-flights the taker's table against it.
-public(package) func staged_count(x: Int) unsafe -> Int {
+public(package) func staged_count(x: ExchangeIndex) -> Int {
     var live: Int = 0
     var i: Int = 0
-    while i < PIPE_MSG_HANDLES {
-        match EXCHANGES[x].held[i].obj_type {
-            case Unbound -> {},
-            case _ -> { live = live + 1 },
+    borrow var e = exchanges().at(x) {
+        while i < PIPE_MSG_HANDLES {
+            match e.held[i].obj_type {
+                case Unbound -> {},
+                case _ -> { live = live + 1 },
+            }
+            i = i + 1
         }
-        i = i + 1
     }
     live
 }
@@ -2770,48 +2860,47 @@ public(package) func staged_count(x: Int) unsafe -> Int {
 /// caller must either mint each ref into a table or release each ref; doing
 /// neither leaks a reference. Every call site is named in `kcore.refs`'
 /// rendezvous header.
-public(package) func take_staged(x: Int) unsafe -> StagedRefs {
+public(package) func take_staged(x: ExchangeIndex) unsafe -> StagedRefs {
     var out = StagedRefs(slots: [StagedRef(obj_type: ObjType.Unbound,
                                            rights: 0, target: 0);
                                  PIPE_MSG_HANDLES])
     var i: Int = 0
-    while i < PIPE_MSG_HANDLES {
-        out.slots[i] = EXCHANGES[x].held[i]
-        EXCHANGES[x].held[i] = no_staged_ref()
-        i = i + 1
+    borrow var e = exchanges().at(x) {
+        while i < PIPE_MSG_HANDLES {
+            out.slots[i] = e.held[i]
+            e.held[i] = no_staged_ref()
+            i = i + 1
+        }
     }
     out
 }
 
-/// "No exchange": the sentinel a full ring answers with.
-public(package) static NO_EXCHANGE: Int = -1
-
 /// Which connection exchange `x` belongs to.
-public(package) func exchange_pipe(x: Int) -> Int {
-    x / PIPE_INFLIGHT
+public(package) func exchange_pipe(x: ExchangeIndex) -> PipeIndex {
+    PipeIndex(x / PIPE_INFLIGHT)
 }
 
 /// Which ring slot of that connection it is.
-public(package) func exchange_index(x: Int) -> Int {
+public(package) func exchange_index(x: ExchangeIndex) -> Int {
     x % PIPE_INFLIGHT
 }
 
 /// The exchange index of connection `c`'s ring slot `i`: the flat arithmetic
 /// every per-exchange access is indexed by, and the identity
 /// `ObjType.PipeReply` and `ObjType.PipeRequest` handle entries carry.
-public(package) func pipe_exchange_at(c: Int, i: Int) -> Int {
-    c * PIPE_INFLIGHT + i
+public(package) func pipe_exchange_at(c: PipeIndex, i: Int) -> ExchangeIndex {
+    ExchangeIndex(c * PIPE_INFLIGHT + i)
 }
 
 /// Take a free Pipe slot, or `NO_PIPE` when the slab is full.
-public(package) func alloc_pipe() unsafe -> Int {
-    var i: Int = 0
-    while i < PIPES.capacity() {
-        match PIPES[i].state {
+public(package) func alloc_pipe() -> PipeIndex {
+    var i = PipeIndex(0)
+    while i < pipes().capacity() {
+        match pipes().at(i).state {
             case Free -> { return i },
             case Live -> {},
         }
-        i = i + 1
+        i = PipeIndex(i + 1)
     }
     NO_PIPE
 }
@@ -2819,7 +2908,7 @@ public(package) func alloc_pipe() unsafe -> Int {
 /// The kernel address of exchange `x`'s body slot.
 ///
 /// There is no new funnel here: this is the address of a field of the slot
-/// `EXCHANGES[x]` lends, so it reaches donated memory through
+/// `exchanges().at(x)` lends, so it reaches donated memory through
 /// `Slab.extent_addr` and nothing else. There is no second `phys_to_virt`,
 /// because there is no second dereference of a stored physical base. A missed
 /// conversion would be a hard fault on a translating profile and invisible on
@@ -2831,8 +2920,8 @@ public(package) func alloc_pipe() unsafe -> Int {
 /// One slot carries both bodies, one at a time: the request on the way in, then
 /// the reply written over it. Nothing is owed to the request bytes once the
 /// taker has copied them out.
-public(package) func exchange_body_addr(x: Int) unsafe -> UInt {
-    EXCHANGES[x].body_addr()
+public(package) func exchange_body_addr(x: ExchangeIndex) unsafe -> UInt {
+    exchanges().at(x).body_addr()
 }
 
 /// Take a free ring slot of connection `c`, or `NO_EXCHANGE` when every one of
@@ -2846,11 +2935,11 @@ public(package) func exchange_body_addr(x: Int) unsafe -> UInt {
 /// A scan rather than a cursor, as `alloc_pipe` is: exchanges settle in
 /// whatever order their two holders act, so the free slots are not contiguous.
 /// It is bounded by `PIPE_INFLIGHT`, which `kcore.limits`' audit note covers.
-public(package) func alloc_exchange(c: Int) unsafe -> Int {
+public(package) func alloc_exchange(c: PipeIndex) -> ExchangeIndex {
     var i: Int = 0
     while i < PIPE_INFLIGHT {
         let x = pipe_exchange_at(c, i)
-        match EXCHANGES[x].state {
+        match exchanges().at(x).state {
             case Free -> { return x },
             case _ -> {},
         }
@@ -2866,10 +2955,10 @@ public(package) func alloc_exchange(c: Int) unsafe -> Int {
 /// would hand it to whoever asked instead of to whoever posts. The same bounded
 /// walk with no side effect is §2.2's level-triggering implemented rather than
 /// maintained, as in `waiter_ready_attachment`.
-public(package) func pipe_has_room(c: Int) unsafe -> Bool {
+public(package) func pipe_has_room(c: PipeIndex) -> Bool {
     var i: Int = 0
     while i < PIPE_INFLIGHT {
-        match EXCHANGES[pipe_exchange_at(c, i)].state {
+        match exchanges().at(pipe_exchange_at(c, i)).state {
             case Free -> { return true },
             case _ -> {},
         }
@@ -2883,39 +2972,53 @@ public(package) func pipe_has_room(c: Int) unsafe -> Bool {
 ///
 /// The walk to the tail is bounded by `PIPE_INFLIGHT` and buys the absence of a
 /// tail index, which two paths would otherwise have to keep in step.
-public(package) func stage_push(c: Int, x: Int) unsafe {
-    EXCHANGES[x].next = 0
-    if PIPES[c].staged == 0 {
-        PIPES[c].staged = x + 1
+///
+/// `unsafe` though it names nothing unsafe: `x` must be a staged exchange of
+/// `c`'s own ring that is on no list, or the list would loop or lose a node.
+public(package) func stage_push(c: PipeIndex, x: ExchangeIndex) unsafe {
+    exchanges().at(x).next = 0
+    let head = pipes().at(c).staged
+    if head == 0 {
+        pipes().at(c).staged = x + 1
         return
     }
-    var cur = PIPES[c].staged - 1
-    while EXCHANGES[cur].next != 0 {
-        cur = EXCHANGES[cur].next - 1
+    var cur = ExchangeIndex(head - 1)
+    var next = exchanges().at(cur).next
+    while next != 0 {
+        cur = ExchangeIndex(next - 1)
+        next = exchanges().at(cur).next
     }
-    EXCHANGES[cur].next = x + 1
+    exchanges().at(cur).next = x + 1
 }
 
 /// The oldest staged exchange of connection `c`, or `NO_EXCHANGE` when nothing
 /// is staged. Looks and does not remove: a take mints its obligation before it
 /// consumes anything, so the refusal path must leave the list as it found it.
-public(package) func stage_peek(c: Int) unsafe -> Int {
-    if PIPES[c].staged == 0 {
+public(package) func stage_peek(c: PipeIndex) -> ExchangeIndex {
+    let head = pipes().at(c).staged
+    if head == 0 {
         return NO_EXCHANGE
     }
-    PIPES[c].staged - 1
+    ExchangeIndex(head - 1)
 }
 
 /// Remove the oldest staged exchange from the list. Called only once the take
 /// that asked for it can no longer be refused.
-public(package) func stage_pop(c: Int) unsafe {
-    let head = PIPES[c].staged
+///
+/// `unsafe` though it names nothing unsafe: the caller owes the take that
+/// consumes the head, since the message leaves the list and counts as handed
+/// over.
+public(package) func stage_pop(c: PipeIndex) unsafe {
+    let head = pipes().at(c).staged
     if head == 0 {
         return
     }
-    PIPES[c].staged = EXCHANGES[head - 1].next
-    EXCHANGES[head - 1].next = 0
-    PIPES[c].taken = PIPES[c].taken &+ 1
+    let first = ExchangeIndex(head - 1)
+    pipes().at(c).staged = exchanges().at(first).next
+    exchanges().at(first).next = 0
+    borrow var pipe = pipes().at(c) {
+        pipe.taken = pipe.taken &+ 1
+    }
 }
 
 /// Is every ring slot of connection `c` free, with no exchange left in it?
@@ -2926,10 +3029,10 @@ public(package) func stage_pop(c: Int) unsafe {
 /// that claim a recycled connection. This predicate stops it; it is a scan
 /// rather than a third column for `alloc_pipe`'s reason (the same bounded walk,
 /// and a maintained count would be one more thing to keep in step).
-public(package) func pipe_idle(c: Int) unsafe -> Bool {
+public(package) func pipe_idle(c: PipeIndex) -> Bool {
     var i: Int = 0
     while i < PIPE_INFLIGHT {
-        match EXCHANGES[pipe_exchange_at(c, i)].state {
+        match exchanges().at(pipe_exchange_at(c, i)).state {
             case Free -> {},
             case _ -> { return false },
         }
@@ -2947,20 +3050,26 @@ public(package) func pipe_idle(c: Int) unsafe -> Bool {
 /// The precondition is both columns at zero and `pipe_idle`: no endpoint names
 /// it and no exchange lives in it, so the ring slots are already `Free` and
 /// there is nothing to unwind here.
-public(package) func free_pipe(slot: Int) unsafe {
+public(package) func free_pipe(slot: PipeIndex) unsafe {
     // Neither end can be attached here. An attachment is a counted reference on
     // the end it watches, so a connection whose columns are both zero has no
     // watcher on either side; if this fires, the ledger and the wait machinery
     // disagreed and a Waiter would be watching a recycled slot (see
     // `free_object`).
-    if PIPES[slot].inlet_attachment != 0 || PIPES[slot].outlet_attachment != 0 {
+    let attached = borrow var pipe = pipes().at(slot) {
+        pipe.inlet_attachment != 0 || pipe.outlet_attachment != 0
+    }
+    if attached {
         fatal_kernel("a pipe reached zero references while attached",
                      slot as UInt)
     }
-    let owner = PIPES[slot].process
-    PIPES[slot] = PipeSlot(state: SlotState.Free, process: 0, staged: 0,
-                           inlet_attachment: 0, outlet_attachment: 0,
-                           inlet_refs: 0, outlet_refs: 0, taken: 0)
+    let owner = borrow var pipe = pipes().at(slot) {
+        let owner = ProcessIndex(pipe.process)
+        pipe = PipeSlot(state: SlotState.Free, process: 0, staged: 0,
+                        inlet_attachment: 0, outlet_attachment: 0,
+                        inlet_refs: 0, outlet_refs: 0, taken: 0)
+        owner
+    }
     credit_shared(owner, QuotaKind.Pipe)
 }
 
@@ -2972,13 +3081,16 @@ public(package) func free_pipe(slot: Int) unsafe {
 /// claim (§2.1's tell idiom: post, drop the claim, and the server still
 /// receives the message). Once the outlet column is zero nobody can ever take
 /// it, so the message is owed to nobody and the slot may go.
-public(package) func exchange_can_settle(x: Int) unsafe -> Bool {
-    if EXCHANGES[x].reply_refs != 0 || EXCHANGES[x].request_refs != 0 {
+public(package) func exchange_can_settle(x: ExchangeIndex) -> Bool {
+    let (reply_refs, request_refs, state) = borrow var e = exchanges().at(x) {
+        (e.reply_refs, e.request_refs, e.state)
+    }
+    if reply_refs != 0 || request_refs != 0 {
         return false
     }
-    match EXCHANGES[x].state {
+    match state {
         case Free -> false,
-        case Staged -> PIPES[exchange_pipe(x)].outlet_refs == 0,
+        case Staged -> pipes().at(exchange_pipe(x)).outlet_refs == 0,
         case Taken -> true,
         case Replied -> true,
         // A discharged exchange owes nothing: the answer has already been
@@ -3007,40 +3119,46 @@ public(package) func exchange_can_settle(x: Int) unsafe -> Bool {
 /// the exchange already `Free`. The ordering matters: a release can take a pipe
 /// endpoint to zero and cascade back into this function, and by then there is
 /// nothing left here to corrupt.
-public(package) func exchange_settle(x: Int) unsafe -> StagedRefs {
+public(package) func exchange_settle(x: ExchangeIndex) unsafe -> StagedRefs {
     // Neither half can be attached here (`free_pipe`'s assert one level down):
     // an attachment is a counted reference on the column it watches, so both
     // columns at zero means nobody is watching either. If this fired, a Waiter
     // would be holding a level on a ring slot the next `Post` is about to
     // write.
-    if EXCHANGES[x].reply_attach != 0 || EXCHANGES[x].request_attach != 0 {
+    let attached = borrow var e = exchanges().at(x) {
+        e.reply_attach != 0 || e.request_attach != 0
+    }
+    if attached {
         fatal_kernel("an exchange settled while attached", x as UInt)
     }
     // No thread can be parked on it either: a fused caller counts on the claim
     // column, so both columns at zero means nobody is parked. A parked caller
     // is on no list at all, so a settle that lost one would strand a thread
     // nothing could ever reach again.
-    if EXCHANGES[x].caller != 0 {
+    if exchanges().at(x).caller != 0 {
         fatal_kernel("an exchange settled with a caller parked on it", x as UInt)
     }
     // The held references come out first and are released last: collected here
     // so the ledger is already empty for anything the caller's release cascades
     // into, handed back so the release happens where releases live.
     let held = take_staged(x)
-    EXCHANGES[x].state = ExchangeState.Free
-    EXCHANGES[x].reply_refs = 0
-    EXCHANGES[x].request_refs = 0
-    EXCHANGES[x].len = 0
-    EXCHANGES[x].sender_pid = 0
-    EXCHANGES[x].sender_rec = 0
-    EXCHANGES[x].next = 0
+    borrow var e = exchanges().at(x) {
+        e.state = ExchangeState.Free
+        e.reply_refs = 0
+        e.request_refs = 0
+        e.len = 0
+        e.sender_pid = 0
+        e.sender_rec = 0
+        e.next = 0
+    }
 
     let c = exchange_pipe(x)
-    match PIPES[c].state {
+    match pipes().at(c).state {
         case Free -> {},
         case Live -> {
-            if (PIPES[c].inlet_refs == 0 && PIPES[c].outlet_refs == 0
-                && pipe_idle(c)) {
+            let unnamed = (pipes().at(c).inlet_refs == 0
+                           && pipes().at(c).outlet_refs == 0)
+            if unnamed && pipe_idle(c) {
                 free_pipe(c)
             }
         },

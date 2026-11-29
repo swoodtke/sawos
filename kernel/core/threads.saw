@@ -529,7 +529,8 @@ public(package) func ready_push(slot: ThreadIndex) unsafe {
     }
     READY_TAIL[level] = slot + 1
     READY_BITS = READY_BITS | level_bit(level)
-    if a_thread_is_running() && not process_ending(threads().at(slot).process) {
+    if (a_thread_is_running()
+        && not process_ending(ProcessIndex(threads().at(slot).process))) {
         let running = threads().at(CURRENT_THREAD).level
         if threads().at(slot).level > running {
             NEED_RESCHED = true
@@ -538,8 +539,8 @@ public(package) func ready_push(slot: ThreadIndex) unsafe {
 }
 
 /// Whether process `p`'s teardown has begun: its record is `Gone`.
-func process_ending(p: Int) -> Bool {
-    match process_records().at(ProcessIndex(p)).state {
+func process_ending(p: ProcessIndex) -> Bool {
+    match process_records().at(p).state {
         case Gone -> true,
         case _ -> false,
     }
@@ -689,7 +690,7 @@ func ready_move(slot: ThreadIndex, level: UInt8) unsafe {
 /// whatever was donated; finite), each an O(1) body. The ready lists are state
 /// the IRQ path writes (`ready_push` from a wake), so a delivery landing
 /// mid-walk would be an in-flight invariant.
-public(package) func ready_remove_process(p: Int) unsafe {
+public(package) func ready_remove_process(p: ProcessIndex) unsafe {
     var level: Int = 0
     while level < SYSTEM_LEVELS {
         // Slot + 1 throughout, matching the list's own encoding: 0 means "no
@@ -781,13 +782,13 @@ public(package) func band_map_highest(map: UInt32) -> UInt8 {
 
 /// Take a free thread slot, or `NO_THREAD` when the slab is empty.
 public(package) func alloc_thread() -> ThreadIndex {
-    var i: Int = 0
+    var i = ThreadIndex(0)
     while i < threads().capacity() {
-        match threads().at(ThreadIndex(i)).state {
-            case Free -> { return ThreadIndex(i) },
+        match threads().at(i).state {
+            case Free -> { return i },
             case _ -> {},
         }
-        i = i + 1
+        i = ThreadIndex(i + 1)
     }
     NO_THREAD
 }
@@ -863,11 +864,11 @@ public(package) func id_generation(id: UInt) -> UInt {
 }
 
 /// How many of a process's threads have not exited.
-public(package) func live_threads(p: Int) -> Int {
+public(package) func live_threads(p: ProcessIndex) -> Int {
     var live: Int = 0
-    var i: Int = 0
+    var i = ThreadIndex(0)
     while i < threads().capacity() {
-        borrow var thread = threads().at(ThreadIndex(i)) {
+        borrow var thread = threads().at(i) {
             if thread.process == p {
                 match thread.state {
                     case Free -> {},
@@ -877,7 +878,7 @@ public(package) func live_threads(p: Int) -> Int {
                 }
             }
         }
-        i = i + 1
+        i = ThreadIndex(i + 1)
     }
     live
 }
@@ -894,12 +895,12 @@ public(package) func live_threads(p: Int) -> Int {
 ///
 /// `unsafe` though it names nothing unsafe: `p` must be dying, or its threads
 /// parked in a join would be left with nothing to wake them.
-public(package) func unjoin_process(p: Int) unsafe {
-    var t: Int = 0
+public(package) func unjoin_process(p: ProcessIndex) unsafe {
+    var t = ThreadIndex(0)
     while t < threads().capacity() {
         // Slot + 1 throughout, matching the list's own encoding.
         var prev: Int = 0
-        var cur = threads().at(ThreadIndex(t)).joiners
+        var cur = threads().at(t).joiners
         while cur != 0 {
             let slot = ThreadIndex(cur - 1)
             let (next, theirs) = borrow var node = threads().at(slot) {
@@ -907,7 +908,7 @@ public(package) func unjoin_process(p: Int) unsafe {
             }
             if theirs {
                 if prev == 0 {
-                    threads().at(ThreadIndex(t)).joiners = next
+                    threads().at(t).joiners = next
                 } else {
                     threads().at(ThreadIndex(prev - 1)).link = next
                 }
@@ -917,7 +918,7 @@ public(package) func unjoin_process(p: Int) unsafe {
             }
             cur = next
         }
-        t = t + 1
+        t = ThreadIndex(t + 1)
     }
 }
 
@@ -958,14 +959,14 @@ extension ThreadSlot {
 /// the thread slab, as the Timers' half scans theirs.
 public(package) func earliest_park_deadline(soonest: UInt64) -> UInt64 {
     var next = soonest
-    var t: Int = 0
+    var t = ThreadIndex(0)
     while t < threads().capacity() {
-        borrow var thread = threads().at(ThreadIndex(t)) {
+        borrow var thread = threads().at(t) {
             if thread.deadline_before(next) {
                 next = thread.park_deadline
             }
         }
-        t = t + 1
+        t = ThreadIndex(t + 1)
     }
     next
 }
@@ -974,15 +975,15 @@ public(package) func earliest_park_deadline(soonest: UInt64) -> UInt64 {
 /// was on one. A walk of every thread's list with a trailing pointer, as
 /// `unjoin_process` makes: a thread is on at most one list.
 public(package) func unjoin_thread(t: ThreadIndex) -> Bool {
-    var target: Int = 0
+    var target = ThreadIndex(0)
     while target < threads().capacity() {
         var prev: Int = 0
-        var cur = threads().at(ThreadIndex(target)).joiners
+        var cur = threads().at(target).joiners
         while cur != 0 {
             let next = threads().at(ThreadIndex(cur - 1)).link
             if cur == t + 1 {
                 if prev == 0 {
-                    threads().at(ThreadIndex(target)).joiners = next
+                    threads().at(target).joiners = next
                 } else {
                     threads().at(ThreadIndex(prev - 1)).link = next
                 }
@@ -992,7 +993,7 @@ public(package) func unjoin_thread(t: ThreadIndex) -> Bool {
             prev = cur
             cur = next
         }
-        target = target + 1
+        target = ThreadIndex(target + 1)
     }
     false
 }
@@ -1029,14 +1030,14 @@ public(package) func lock_raise(holder: ThreadIndex, level: UInt8) {
 /// thread slab, since the kernel keeps no list of a holder's waiters.
 func lock_owed(t: ThreadIndex) -> UInt8 {
     var level = threads().at(t).base_level
-    var w: Int = 0
+    var w = ThreadIndex(0)
     while w < threads().capacity() {
-        borrow var waiter = threads().at(ThreadIndex(w)) {
+        borrow var waiter = threads().at(w) {
             if waiter.lock_holder == t + 1 && waiter.level > level {
                 level = waiter.level
             }
         }
-        w = w + 1
+        w = ThreadIndex(w + 1)
     }
     level
 }
@@ -1063,9 +1064,9 @@ public(package) func lock_recompute(t: ThreadIndex) {
 /// The calling process: the process of the running thread. Before there are
 /// threads it is process 0, the only one there is (harness kernels that enter
 /// user mode with no object model still make syscalls).
-public(package) func calling_process() unsafe -> Int {
+public(package) func calling_process() unsafe -> ProcessIndex {
     if CURRENT_THREAD == NO_THREAD {
-        return 0
+        return ProcessIndex(0)
     }
-    threads().at(CURRENT_THREAD).process
+    ProcessIndex(threads().at(CURRENT_THREAD).process)
 }

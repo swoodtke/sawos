@@ -21,7 +21,9 @@ import sosabi.{EventMode, InletLevel, NO_HANDLE, OutletLevel, ReplyLevel,
 import kcore.limits.{
     AttachmentIndex,
     EventIndex,
+    ExchangeIndex,
     InterruptIndex,
+    PipeIndex,
     ProcessIndex,
     ThreadIndex,
     TimerIndex,
@@ -40,13 +42,13 @@ import kcore.limits.{
 import kcore.diag.{fatal_kernel}
 import kcore.slab.{Slab}
 import kcore.objects.{
-    EXCHANGES,
     ExchangeState,
-    PIPES,
     SlotState,
     exchange_body_addr,
     exchange_pipe,
+    exchanges,
     pipe_has_room,
+    pipes,
 }
 import kcore.threads.{NEED_RESCHED, threads, ThreadState}
 import kcore.time.{catch_up_timer, saturating_add, timers}
@@ -624,7 +626,7 @@ public(package) func accumulate(slot: EventIndex, bits: UInt) {
 // copy-out) is kind-blind and appears exactly once below.
 
 /// Which attachment names this waitable (slot + 1), or 0.
-public(package) func waitable_attachment(kind: WaitableKind, slot: Int) unsafe -> Int {
+public(package) func waitable_attachment(kind: WaitableKind, slot: Int) -> Int {
     match kind {
         case Event -> events().at(EventIndex(slot)).attachment,
         case Interrupt -> interrupts().at(InterruptIndex(slot)).attachment,
@@ -632,25 +634,35 @@ public(package) func waitable_attachment(kind: WaitableKind, slot: Int) unsafe -
         case Process -> process_records().at(ProcessIndex(slot)).attachment,
         // Two kinds over one connection row; the kind says which field, as in
         // `ref_object` for the two reference columns.
-        case PipeOutlet -> PIPES[slot].outlet_attachment,
-        case PipeInlet -> PIPES[slot].inlet_attachment,
+        case PipeOutlet -> pipes().at(PipeIndex(slot)).outlet_attachment,
+        case PipeInlet -> pipes().at(PipeIndex(slot)).inlet_attachment,
         // Two kinds over one exchange.
-        case PipeReply -> EXCHANGES[slot].reply_attach,
-        case PipeRequest -> EXCHANGES[slot].request_attach,
+        case PipeReply -> exchanges().at(ExchangeIndex(slot)).reply_attach,
+        case PipeRequest -> exchanges().at(ExchangeIndex(slot)).request_attach,
     }
 }
 
 /// Record (or clear, with 0) which attachment names this waitable.
+///
+/// `unsafe` though it names nothing unsafe: the field is the waitable's only
+/// link to its Waiter, so the caller owes the attachment it names, or a
+/// delivery would reach a Waiter that never attached it.
 public(package) func set_waitable_attachment(kind: WaitableKind, slot: Int, a: Int) unsafe {
     match kind {
         case Event -> { events().at(EventIndex(slot)).attachment = a },
         case Interrupt -> { interrupts().at(InterruptIndex(slot)).attachment = a },
         case Timer -> { timers().at(TimerIndex(slot)).attachment = a },
         case Process -> { process_records().at(ProcessIndex(slot)).attachment = a },
-        case PipeOutlet -> { PIPES[slot].outlet_attachment = a },
-        case PipeInlet -> { PIPES[slot].inlet_attachment = a },
-        case PipeReply -> { EXCHANGES[slot].reply_attach = a },
-        case PipeRequest -> { EXCHANGES[slot].request_attach = a },
+        case PipeOutlet -> {
+            pipes().at(PipeIndex(slot)).outlet_attachment = a
+        },
+        case PipeInlet -> { pipes().at(PipeIndex(slot)).inlet_attachment = a },
+        case PipeReply -> {
+            exchanges().at(ExchangeIndex(slot)).reply_attach = a
+        },
+        case PipeRequest -> {
+            exchanges().at(ExchangeIndex(slot)).request_attach = a
+        },
     }
 }
 
@@ -668,7 +680,7 @@ public(package) func set_waitable_attachment(kind: WaitableKind, slot: Int, a: I
 /// being freed,
 /// and it cannot be freed while somebody is attached to it. So the level a
 /// death raises stays raised for as long as anyone can observe it.
-public(package) func waitable_ready(kind: WaitableKind, slot: Int) unsafe -> Bool {
+public(package) func waitable_ready(kind: WaitableKind, slot: Int) -> Bool {
     match kind {
         case Event -> events().at(EventIndex(slot)).word != 0,
         case Interrupt -> {
@@ -707,13 +719,19 @@ public(package) func waitable_ready(kind: WaitableKind, slot: Int) unsafe -> Boo
         // inlet left is readable too (the waiter is told `PeerGone`). This is
         // the order `pipe_take` reads. Both halves are the connection's own
         // state, so the level is derived and maintained nowhere.
-        case PipeOutlet -> PIPES[slot].staged != 0 || PIPES[slot].inlet_refs == 0,
+        case PipeOutlet -> {
+            borrow var pipe = pipes().at(PipeIndex(slot)) {
+                pipe.staged != 0 || pipe.inlet_refs == 0
+            }
+        },
         // Room, or nobody to take. Mirrors the above and reads in `pipe_post`'s
         // order: the outlet column at zero is the stronger fact, so a poster
         // woken by it learns that posting is over rather than that there is
         // space.
-        case PipeInlet -> (PIPES[slot].outlet_refs == 0
-                           || pipe_has_room(slot)),
+        case PipeInlet -> {
+            (pipes().at(PipeIndex(slot)).outlet_refs == 0
+             || pipe_has_room(PipeIndex(slot)))
+        },
         // The answer is here, or it never will be. This is `pipe_resolve`'s
         // split: `Replied` has the bytes; a `Taken` exchange whose obligation
         // column fell was abandoned by the server; a `Staged` one whose
@@ -721,10 +739,11 @@ public(package) func waitable_ready(kind: WaitableKind, slot: Int) unsafe -> Boo
         // not ready (the answer was already delivered) and `Free` names no
         // exchange a handle could hold.
         case PipeReply -> {
-            match EXCHANGES[slot].state {
+            let x = ExchangeIndex(slot)
+            match exchanges().at(x).state {
                 case Replied -> true,
-                case Taken -> EXCHANGES[slot].request_refs == 0,
-                case Staged -> PIPES[exchange_pipe(slot)].outlet_refs == 0,
+                case Taken -> exchanges().at(x).request_refs == 0,
+                case Staged -> pipes().at(exchange_pipe(x)).outlet_refs == 0,
                 case Settled -> false,
                 case Free -> false,
             }
@@ -734,8 +753,9 @@ public(package) func waitable_ready(kind: WaitableKind, slot: Int) unsafe -> Boo
         // `Staged` has not minted it, and `Replied` / `Settled` are past it.
         // Terminal, because a reply column that reached zero can never rise.
         case PipeRequest -> {
-            match EXCHANGES[slot].state {
-                case Taken -> EXCHANGES[slot].reply_refs == 0,
+            let x = ExchangeIndex(slot)
+            match exchanges().at(x).state {
+                case Taken -> exchanges().at(x).reply_refs == 0,
                 case Replied -> false,
                 case Settled -> false,
                 case Staged -> false,
@@ -794,7 +814,7 @@ public(package) func waitable_answer(kind: WaitableKind, slot: Int) unsafe -> Wa
         // two never disagree.
         case PipeOutlet -> {
             var level = OutletLevel.PeerGone
-            if PIPES[slot].staged != 0 {
+            if pipes().at(PipeIndex(slot)).staged != 0 {
                 level = OutletLevel.Msg
             }
             WaitAnswer(tag: WaitTag.Readable, payload: level as UInt,
@@ -803,7 +823,7 @@ public(package) func waitable_answer(kind: WaitableKind, slot: Int) unsafe -> Wa
         // `PeerGone` first, mirroring `pipe_post`.
         case PipeInlet -> {
             var level = InletLevel.Room
-            if PIPES[slot].outlet_refs == 0 {
+            if pipes().at(PipeIndex(slot)).outlet_refs == 0 {
                 level = InletLevel.PeerGone
             }
             WaitAnswer(tag: WaitTag.Room, payload: level as UInt,
@@ -814,11 +834,12 @@ public(package) func waitable_answer(kind: WaitableKind, slot: Int) unsafe -> Wa
         // ready state is the abandonment `pipe_resolve` reports, with nothing
         // to copy.
         case PipeReply -> {
-            match EXCHANGES[slot].state {
+            let x = ExchangeIndex(slot)
+            match exchanges().at(x).state {
                 case Replied -> WaitAnswer(
                     tag: WaitTag.Reply, payload: ReplyLevel.Data as UInt,
-                    body_len: EXCHANGES[slot].len as UInt,
-                    body_src: exchange_body_addr(slot)),
+                    body_len: exchanges().at(x).len as UInt,
+                    body_src: exchange_body_addr(x)),
                 case _ -> WaitAnswer(tag: WaitTag.Reply,
                                      payload: ReplyLevel.PeerClosed as UInt,
                                      body_len: 0, body_src: 0),
@@ -854,6 +875,10 @@ public(package) func waitable_answer(kind: WaitableKind, slot: Int) unsafe -> Wa
 ///     own, while a death has no end. Consuming a death reports it and nothing
 ///     un-dies, so the next wait on the same attachment answers the same §8
 ///     word, and a waiter attaching after the death is told at once.
+///
+/// `unsafe` though it names nothing unsafe: it spends the level, so the
+/// caller owes a delivery of this waitable's answer, or a word or a reply
+/// would be lost unread.
 public(package) func waitable_consume(kind: WaitableKind, slot: Int) unsafe {
     match kind {
         // Read-and-clear is one act: `deliver_attachment` read the word a few
@@ -886,7 +911,9 @@ public(package) func waitable_consume(kind: WaitableKind, slot: Int) unsafe {
         // answer out a second time. With it, a later `Resolve` is `PeerClosed`
         // and the slot goes back when the columns fall. It runs for abandoned
         // deliveries too: that claim has been told no answer will come.
-        case PipeReply -> { EXCHANGES[slot].state = ExchangeState.Settled },
+        case PipeReply -> {
+            exchanges().at(ExchangeIndex(slot)).state = ExchangeState.Settled
+        },
     }
 }
 
@@ -961,7 +988,7 @@ public(package) func waiter_ready_attachment(w: WaiterIndex) -> AttachmentIndex 
 ///
 /// `unsafe` though it names nothing unsafe: `p` must be dying, or a thread of a
 /// live process would be left parked on no list, and its wait never answered.
-public(package) func unblock_process(p: Int) unsafe {
+public(package) func unblock_process(p: ProcessIndex) unsafe {
     var w = WaiterIndex(0)
     while w < waiters().capacity() {
         match waiters().at(w).state {
@@ -1033,9 +1060,9 @@ public(package) func unblock_thread(t: ThreadIndex) -> Bool {
 
 /// Park the running thread on `w`'s blocked list, remembering where its record
 /// goes. `dst` has already been through `copy_out_check`.
-public(package) func block_on_wait(slot: Int, w: WaiterIndex,
+public(package) func block_on_wait(slot: ThreadIndex, w: WaiterIndex,
                                    dst: UInt) unsafe {
-    borrow var thread = threads().at(ThreadIndex(slot)) {
+    borrow var thread = threads().at(slot) {
         thread.state = ThreadState.Blocked
         thread.wait_buf = dst
         thread.link = waiters().at(w).blocked
@@ -1068,9 +1095,10 @@ public(package) func block_on_wait(slot: Int, w: WaiterIndex,
 /// `src`/`len` are the message the caller has not staged yet, and `dst` is
 /// where its reply will go. Both addresses were validated at the call, while
 /// the caller was the running process, and are validated again at the wake.
-public(package) func block_on_call_room(slot: Int, c: Int, src: UInt, len: UInt,
+public(package) func block_on_call_room(slot: ThreadIndex, c: PipeIndex,
+                                        src: UInt, len: UInt,
                                         dst: UInt) unsafe {
-    borrow var thread = threads().at(ThreadIndex(slot)) {
+    borrow var thread = threads().at(slot) {
         thread.state = ThreadState.Blocked
         thread.wait_buf = dst
         thread.call_pipe = c + 1
@@ -1093,9 +1121,13 @@ public(package) func block_on_call_room(slot: Int, c: Int, src: UInt, len: UInt,
 /// `block_on_call_reply`. It is reached by the op, which is the thread being
 /// parked and wants one, and by the room resume, which runs in whichever thread
 /// freed the slot and must not preempt itself for somebody else's park.
-public(package) func tie_call_reply(slot: Int, x: Int, dst: UInt,
-                                    word: UInt) unsafe {
-    borrow var thread = threads().at(ThreadIndex(slot)) {
+///
+/// `unsafe` though it names nothing unsafe: the caller owes the claim
+/// reference the tie stands for, and `x` must have no thread tied already, or
+/// a reply would wake the wrong thread.
+public(package) func tie_call_reply(slot: ThreadIndex, x: ExchangeIndex,
+                                    dst: UInt, word: UInt) unsafe {
+    borrow var thread = threads().at(slot) {
         thread.state = ThreadState.Blocked
         thread.wait_buf = dst
         thread.call_pipe = 0
@@ -1104,12 +1136,12 @@ public(package) func tie_call_reply(slot: Int, x: Int, dst: UInt,
         thread.call_src = 0
         thread.call_len = 0
     }
-    EXCHANGES[x].caller = slot + 1
+    exchanges().at(x).caller = slot + 1
 }
 
 /// The running thread's version: tie, and request the switch it now needs.
-public(package) func block_on_call_reply(slot: Int, x: Int, dst: UInt,
-                                         word: UInt) unsafe {
+public(package) func block_on_call_reply(slot: ThreadIndex, x: ExchangeIndex,
+                                         dst: UInt, word: UInt) unsafe {
     tie_call_reply(slot, x, dst, word)
     NEED_RESCHED = true
 }
@@ -1118,10 +1150,14 @@ public(package) func block_on_call_reply(slot: Int, x: Int, dst: UInt,
 /// state, both directions of the tie, the borrowed word and the buffer. It
 /// does not touch the reference the claim held, nor a borrowed handle; each
 /// caller owns those decisions.
-public(package) func clear_pending_call(slot: Int) unsafe {
-    borrow var thread = threads().at(ThreadIndex(slot)) {
+///
+/// `unsafe` though it names nothing unsafe: it forgets the tie whatever the
+/// thread is doing, so `slot` must be the thread whose call is over, or a
+/// parked caller would be left with nothing to answer it.
+public(package) func clear_pending_call(slot: ThreadIndex) unsafe {
+    borrow var thread = threads().at(slot) {
         if thread.call_claim != 0 {
-            EXCHANGES[thread.call_claim - 1].caller = 0
+            exchanges().at(ExchangeIndex(thread.call_claim - 1)).caller = 0
         }
         thread.call_pipe = 0
         thread.call_claim = 0
@@ -1137,13 +1173,13 @@ public(package) func clear_pending_call(slot: Int) unsafe {
 /// This is the scan the park comment above describes. It answers the
 /// lowest-indexed waiter rather than the longest-waiting one, the same fairness
 /// a ready list's push order has.
-public(package) func call_room_waiter(c: Int) -> Int {
-    var t: Int = 0
+public(package) func call_room_waiter(c: PipeIndex) -> ThreadIndex {
+    var t = ThreadIndex(0)
     while t < threads().capacity() {
-        if threads().at(ThreadIndex(t)).call_pipe == c + 1 {
+        if threads().at(t).call_pipe == c + 1 {
             return t
         }
-        t = t + 1
+        t = ThreadIndex(t + 1)
     }
     NO_THREAD
 }

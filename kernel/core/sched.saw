@@ -157,10 +157,10 @@ func run_thread(next: ThreadIndex) unsafe -> UInt {
         SLICE_LEFT = SLICE_TICKS
         NEED_RESCHED = false
         SLICE_ENDED = false
-        thread.process
+        ProcessIndex(thread.process)
     }
     if np != LAST_PROT_PROCESS {
-        load_domain(ProcessIndex(np))
+        load_domain(np)
     }
     let frame = frame_slot(next)
     hal.fp_switch_in(frame)
@@ -419,16 +419,16 @@ func resume_after_death() unsafe -> Never {
 
 /// Whether process `p` holds its section: it registered a word, and the
 /// depth reads nonzero. `p` is live.
-public(package) func section_held(p: Int) unsafe -> Bool {
-    let at = processes().at(body_of(ProcessIndex(p))).section_at
+public(package) func section_held(p: ProcessIndex) unsafe -> Bool {
+    let at = processes().at(body_of(p)).section_at
     at != 0 && UnsafeMemory<UInt, Normal>(at).read() != 0
 }
 
 /// Whether live process `p` holds its section, and when it does not, clear
 /// its pending flag and forget its holder: the scheduler found the section
 /// left, so nothing is held back by it any more.
-func section_check(p: Int) unsafe -> Bool {
-    let b = body_of(ProcessIndex(p))
+func section_check(p: ProcessIndex) unsafe -> Bool {
+    let b = body_of(p)
     borrow var body = processes().at(b) {
         let at = body.section_at
         if at == 0 {
@@ -444,8 +444,8 @@ func section_check(p: Int) unsafe -> Bool {
 }
 
 /// Tell body `b`'s process that its section held a sibling back.
-func section_defer(b: Int) unsafe {
-    UnsafeMemory<UInt, Normal>(processes().at(BodyIndex(b)).section_at + word_bytes()).write(1)
+func section_defer(b: BodyIndex) unsafe {
+    UnsafeMemory<UInt, Normal>(processes().at(b).section_at + word_bytes()).write(1)
 }
 
 /// The first place: running thread `cur` is leaving the processor. Whether it
@@ -465,11 +465,11 @@ func section_defer(b: Int) unsafe {
 /// at every slice's end for as long as the section is held, and that thread
 /// would never get its turn.
 func section_keeps(cur: ThreadIndex) unsafe -> Bool {
-    let p = threads().at(cur).process
+    let p = ProcessIndex(threads().at(cur).process)
     if not section_check(p) {
         return false
     }
-    let b = body_of(ProcessIndex(p))
+    let b = body_of(p)
     processes().at(b).section_holder = cur + 1
     if not defers_to(cur, ready_peek()) {
         return false
@@ -491,7 +491,7 @@ func defers_to(cur: ThreadIndex, next: ThreadIndex) -> Bool {
     if next == NO_THREAD {
         return false
     }
-    let p = threads().at(cur).process
+    let p = ProcessIndex(threads().at(cur).process)
     if threads().at(next).process != p {
         return false
     }
@@ -517,11 +517,11 @@ func defers_to(cur: ThreadIndex, next: ThreadIndex) -> Bool {
 /// `unsafe` though it names nothing unsafe: `next` must be the thread just
 /// taken off the ready lists, since it is queued again whatever its state.
 func section_displaces(next: ThreadIndex) unsafe -> ThreadIndex {
-    let p = threads().at(next).process
+    let p = ProcessIndex(threads().at(next).process)
     if not section_check(p) {
         return next
     }
-    let b = body_of(ProcessIndex(p))
+    let b = body_of(p)
     let h = borrow var body = processes().at(b) {
         let h = ThreadIndex(body.section_holder - 1)
         if h == next {
@@ -543,7 +543,7 @@ func section_displaces(next: ThreadIndex) unsafe -> ThreadIndex {
 }
 
 /// Whether slot `t` is a ready thread of process `p`.
-func ready_sibling(t: ThreadIndex, p: Int) -> Bool {
+func ready_sibling(t: ThreadIndex, p: ProcessIndex) -> Bool {
     borrow var thread = threads().at(t) {
         if thread.process != p {
             return false
@@ -612,7 +612,7 @@ func lock_unpark(w: ThreadIndex, result: SyscallResult) unsafe {
 /// Whether thread `w` is parked on the lock at user address `addr` of process
 /// `p`. A park that ended early, at its deadline or at a wake, names no
 /// holder.
-func parked_on(w: ThreadIndex, p: Int, addr: UInt) -> Bool {
+func parked_on(w: ThreadIndex, p: ProcessIndex, addr: UInt) -> Bool {
     borrow var waiter = threads().at(w) {
         if waiter.lock_holder == 0 || waiter.lock_at != addr ||
            waiter.process != p {
@@ -629,26 +629,26 @@ func parked_on(w: ThreadIndex, p: Int, addr: UInt) -> Bool {
 /// gives it to, and whether other threads stay parked on it: of the threads
 /// parked there, the one at the highest level, and of those the one that
 /// parked first (`lock_seq`). `NO_THREAD` when none is parked.
-public(package) func lock_next_holder(p: Int,
+public(package) func lock_next_holder(p: ProcessIndex,
                                       addr: UInt) -> (ThreadIndex, Bool) {
     var next = NO_THREAD
     var level: UInt8 = 0
     var seq: UInt64 = 0
     var parked: Int = 0
-    var w: Int = 0
+    var w = ThreadIndex(0)
     while w < threads().capacity() {
-        if parked_on(ThreadIndex(w), p, addr) {
+        if parked_on(w, p, addr) {
             parked = parked + 1
-            let (l, s) = borrow var waiter = threads().at(ThreadIndex(w)) {
+            let (l, s) = borrow var waiter = threads().at(w) {
                 (waiter.level, waiter.lock_seq)
             }
             if next == NO_THREAD || l > level || (l == level && s < seq) {
-                next = ThreadIndex(w)
+                next = w
                 level = l
                 seq = s
             }
         }
-        w = w + 1
+        w = ThreadIndex(w + 1)
     }
     (next, parked > 1)
 }
@@ -665,14 +665,14 @@ public(package) func lock_next_holder(p: Int,
 ///
 /// `unsafe` though it names nothing unsafe: `next` must be parked on the
 /// lock at `addr`.
-public(package) func lock_hand_off(p: Int, addr: UInt, giver: ThreadIndex,
+public(package) func lock_hand_off(p: ProcessIndex, addr: UInt, giver: ThreadIndex,
                                    next: ThreadIndex) unsafe {
     let named = ThreadIndex(threads().at(next).lock_holder - 1)
     lock_unpark(next, op_ok())
-    var w: Int = 0
+    var w = ThreadIndex(0)
     while w < threads().capacity() {
-        if parked_on(ThreadIndex(w), p, addr) {
-            let was = borrow var waiter = threads().at(ThreadIndex(w)) {
+        if parked_on(w, p, addr) {
+            let was = borrow var waiter = threads().at(w) {
                 let old = ThreadIndex(waiter.lock_holder - 1)
                 waiter.lock_holder = next + 1
                 old
@@ -681,7 +681,7 @@ public(package) func lock_hand_off(p: Int, addr: UInt, giver: ThreadIndex,
                 lock_recompute(was)
             }
         }
-        w = w + 1
+        w = ThreadIndex(w + 1)
     }
     if named != giver {
         lock_recompute(named)
@@ -699,12 +699,12 @@ public(package) func lock_hand_off(p: Int, addr: UInt, giver: ThreadIndex,
 /// `unsafe` though it names nothing unsafe: `slot` must be exiting, since its
 /// waiters are answered as if the lock were gone.
 func lock_revoke_waiters(slot: ThreadIndex) unsafe {
-    var w: Int = 0
+    var w = ThreadIndex(0)
     while w < threads().capacity() {
-        if threads().at(ThreadIndex(w)).lock_holder == slot + 1 {
-            lock_unpark(ThreadIndex(w), op_status(SosStatus.Revoked))
+        if threads().at(w).lock_holder == slot + 1 {
+            lock_unpark(w, op_status(SosStatus.Revoked))
         }
-        w = w + 1
+        w = ThreadIndex(w + 1)
     }
 }
 
@@ -751,8 +751,8 @@ public(package) func exit_thread(slot: ThreadIndex, code: UInt, handle: UInt) un
     lock_revoke_waiters(slot)
 
     // The process is read once, here: the slot may be freed before the switch.
-    let p = threads().at(slot).process
-    unbind_handle(ProcessIndex(p), handle_word_index(handle))
+    let p = ProcessIndex(threads().at(slot).process)
+    unbind_handle(p, handle_word_index(handle))
     let _ = drop_reference(ObjType.Thread, slot)
 
     // The last thread out ends the process, carrying its own exit code (the
@@ -788,7 +788,7 @@ public(package) func exit_thread(slot: ThreadIndex, code: UInt, handle: UInt) un
 ///
 /// `unsafe` though it names nothing unsafe: `p` becomes the slot's owner, so it
 /// must be the process `t` runs in.
-func invalidate_thread(t: ThreadIndex, p: Int) unsafe {
+func invalidate_thread(t: ThreadIndex, p: ProcessIndex) unsafe {
     var j = threads().at(t).joiners
     while j != 0 {
         let waiter = ThreadIndex(j - 1)
@@ -797,7 +797,7 @@ func invalidate_thread(t: ThreadIndex, p: Int) unsafe {
         threads().at(waiter).state = ThreadState.Runnable
         ready_push(waiter)
     }
-    quota_credit(ProcessIndex(p), QuotaKind.Thread)
+    quota_credit(p, QuotaKind.Thread)
     borrow var thread = threads().at(t) {
         let refs = thread.refs
         thread = ThreadSlot(state: ThreadState.Invalid, level: 0,
@@ -840,9 +840,9 @@ func invalidate_thread(t: ThreadIndex, p: Int) unsafe {
 /// teardown's release frees it or its disown leaves it owned by nobody. Every
 /// later op through a handle onto it answers `Revoked`, and its last handle
 /// frees it.
-func invalidate_waiter(w: WaiterIndex, p: Int, is_caller: Bool,
+func invalidate_waiter(w: WaiterIndex, p: ProcessIndex, is_caller: Bool,
                        counts: &var TeardownCounts) unsafe {
-    quota_credit(ProcessIndex(p), QuotaKind.Waiter)
+    quota_credit(p, QuotaKind.Waiter)
     var cur = borrow var waiter = waiters().at(w) {
         waiter.state = WaiterState.Invalid
         let head = waiter.attached
@@ -880,9 +880,9 @@ func invalidate_waiter(w: WaiterIndex, p: Int, is_caller: Bool,
 ///
 /// The Timer keeps its owner until the teardown's disown, as an invalidated
 /// thread does, and for the same reason.
-func invalidate_timer(t: TimerIndex, p: Int) unsafe {
+func invalidate_timer(t: TimerIndex, p: ProcessIndex) unsafe {
     timers().at(t).disarm()
-    quota_credit(ProcessIndex(p), QuotaKind.Timer)
+    quota_credit(p, QuotaKind.Timer)
     timers().at(t).state = TimerState.Invalid
     notify_ready(WaitableKind.Timer, t)
 }
@@ -913,12 +913,12 @@ extension TeardownCounts {
 
 /// The process object `slot` of `kind` names as its owner, for the four kinds
 /// the teardown line counts, and `NO_PROCESS` for any other kind.
-func counted_owner(kind: ObjType, slot: Int) -> Int {
+func counted_owner(kind: ObjType, slot: Int) -> ProcessIndex {
     match kind {
-        case Thread -> threads().at(ThreadIndex(slot)).process,
-        case Event -> events().at(EventIndex(slot)).process,
-        case Waiter -> waiters().at(WaiterIndex(slot)).process,
-        case Timer -> timers().at(TimerIndex(slot)).process,
+        case Thread -> ProcessIndex(threads().at(ThreadIndex(slot)).process),
+        case Event -> ProcessIndex(events().at(EventIndex(slot)).process),
+        case Waiter -> ProcessIndex(waiters().at(WaiterIndex(slot)).process),
+        case Timer -> ProcessIndex(timers().at(TimerIndex(slot)).process),
         case _ -> NO_PROCESS,
     }
 }
@@ -940,7 +940,7 @@ func counted_owner(kind: ObjType, slot: Int) -> Int {
 ///
 /// `unsafe` though it names nothing unsafe: the caller owes the reference it
 /// drops, or the object could be freed while something still names it.
-func release_held(kind: ObjType, slot: Int, p: Int, is_caller: Bool,
+func release_held(kind: ObjType, slot: Int, p: ProcessIndex, is_caller: Bool,
                   counts: &var TeardownCounts) unsafe {
     let owned = counted_owner(kind, slot) == p
     if not drop_reference(kind, slot) {
@@ -986,10 +986,10 @@ func release_held(kind: ObjType, slot: Int, p: Int, is_caller: Bool,
 ///
 /// `unsafe` though it names nothing unsafe: `p` must be dying, or a live
 /// Mapping's target would become nobody while its row stands.
-func disown_bound(p: Int) unsafe {
-    var t: Int = 0
+func disown_bound(p: ProcessIndex) unsafe {
+    var t = ThreadIndex(0)
     while t < threads().capacity() {
-        borrow var thread = threads().at(ThreadIndex(t)) {
+        borrow var thread = threads().at(t) {
             match thread.state {
                 case Exited -> {
                     if thread.process == p {
@@ -1004,7 +1004,7 @@ func disown_bound(p: Int) unsafe {
                 case _ -> {},
             }
         }
-        t = t + 1
+        t = ThreadIndex(t + 1)
     }
     var w = WaiterIndex(0)
     while w < waiters().capacity() {
@@ -1117,7 +1117,7 @@ func disown_bound(p: Int) unsafe {
 /// process's count to zero only raises `UNSTARTED_PENDING`
 /// (`reclaim_process_record`), and `drain_unstarted` runs those teardowns one
 /// after another, never inside one.
-func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
+func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
                       is_caller: Bool) unsafe -> TeardownCounts {
     // A console claim is the claimant's and ends at its teardown, whatever
     // ended it (spec §9a), before anything about the death is written. Then
@@ -1127,7 +1127,7 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     let printed = not console_claimed() || p == ROOT_PROCESS
     // Whatever end this process was owed, it is having one: a fault left
     // pending must not outlive the record it was written on.
-    borrow var record = process_records().at(ProcessIndex(p)) {
+    borrow var record = process_records().at(p) {
         record.doom = 0
         record.state = ProcessState.Gone
         record.exit_kind = kind
@@ -1137,7 +1137,7 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     // The teardown's own reference, dropped at the end (see above). It is taken
     // before the notify, which is the first thing that can drop another.
     ref_object(ObjType.Process, p)
-    let body = if has_body(ProcessIndex(p)) { body_of(ProcessIndex(p)) } else { NO_BODY }
+    let body = if has_body(p) { body_of(p) } else { NO_BODY }
     var counts = TeardownCounts(closed: 0, threads: 0, events: 0, waiters: 0,
                                 interrupts: 0, timers: 0)
 
@@ -1192,7 +1192,7 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     // abandoned-by-client and answers `Err(PeerClosed)`.
     // `release_pending_calls` carries the two-pass argument for why its own
     // unrefs cannot find a thread of this process either.
-    release_pending_calls(ProcessIndex(p))
+    release_pending_calls(p)
 
     // Then the dying process's threads come off every list a thread parks on,
     // so no wake can find one of them:
@@ -1249,28 +1249,28 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     //     and the one waiting in `PENDING_FREE` are left to `pick_next`
     //     (`spared`): the caller is still using the first and has promised the
     //     second to the switch.
-    var t: Int = 0
+    var t = ThreadIndex(0)
     while t < threads().capacity() {
-        if threads().at(ThreadIndex(t)).process == p {
-            match threads().at(ThreadIndex(t)).state {
+        if threads().at(t).process == p {
+            match threads().at(t).state {
                 case Free -> {},
                 case Invalid -> {},
                 case Exited -> {
-                    if threads().at(ThreadIndex(t)).refs == 0 && not spared(ThreadIndex(t), is_caller) {
+                    if threads().at(t).refs == 0 && not spared(t, is_caller) {
                         free_object(ObjType.Thread, t)
                         counts.count_freed(ObjType.Thread)
                     }
                 },
                 case _ -> {
-                    invalidate_thread(ThreadIndex(t), p)
-                    if threads().at(ThreadIndex(t)).refs == 0 {
+                    invalidate_thread(t, p)
+                    if threads().at(t).refs == 0 {
                         free_object(ObjType.Thread, t)
                         counts.count_freed(ObjType.Thread)
                     }
                 },
             }
         }
-        t = t + 1
+        t = ThreadIndex(t + 1)
     }
     // For the caller's own process the running thread was one of the slots
     // just invalidated or freed (`Exited` when its own exit ended the process)
@@ -1388,7 +1388,7 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
         match entry.obj_type {
             case Unbound -> {},
             case _ -> {
-                unbind_handle(ProcessIndex(p), h)
+                unbind_handle(p, h)
                 counts.closed = counts.closed + 1
                 match entry.obj_type {
                     case Interrupt -> {
@@ -1417,7 +1417,7 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     // references and can free a region, so that free finds the region already
     // disowned.
     disown_bound(p)
-    disown_shared(ProcessIndex(p))
+    disown_shared(p)
 
     // ---- Step 4: the body's own parts, and the ledger. ----
     //
@@ -1429,20 +1429,20 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
         // teardown has begun (`ktrap` attributes to the current thread, and
         // this process has none left), so the copy is final. The row itself
         // stays as it is until a create reuses the body and clears it.
-        process_records().at(ProcessIndex(p)).final_stats = stats_read(body)
+        process_records().at(p).final_stats = stats_read(body)
 
         // The protection rows go with the body, and `LAST_PROT_PROCESS` is
         // invalidated with them, so a later process landing in this record or
         // this body cannot compare equal to a domain that is no longer
         // installed.
-        clear_domain(ProcessIndex(p))
+        clear_domain(p)
 
         // The boot set, undrained records included. Every record names a
         // handle in the table the close-all already emptied, so what remains is
         // a count and a cursor. It must be reset because the body is reused,
         // and the next process in it would otherwise drain handles that are
         // not its own.
-        clear_boot_handles(ProcessIndex(p))
+        clear_boot_handles(p)
     }
 
     // The quota ledger dies with the process. The charge of an object a peer
@@ -1454,7 +1454,7 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     // next occupant of the record does not inherit an allowance. A mapping row
     // in another process's domain is credited to that target when its row goes
     // (its own `Unmap` or teardown).
-    quota_clear(ProcessIndex(p))
+    quota_clear(p)
 
     // The body goes back for the next create, and the record stops naming it
     // (spec §2.10's disown of the record's own link). A create takes a reused
@@ -1476,9 +1476,9 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
             }
             e = HandleIndex(e + 1)
         }
-        free_handle_blocks(ProcessIndex(p))
+        free_handle_blocks(p)
         processes().at(body).live = false
-        unlink_body(ProcessIndex(p))
+        unlink_body(p)
     }
 
     // The teardown's own reference goes, which reclaims the record if nothing
@@ -1491,7 +1491,7 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     //
     // The counts go into the death record first, while the record is still
     // the dying process's.
-    borrow var record = process_records().at(ProcessIndex(p)) {
+    borrow var record = process_records().at(p) {
         record.death.handles = counts.closed as UInt64
         record.death.threads = counts.threads as UInt64
         record.death.events = counts.events as UInt64
@@ -1512,7 +1512,7 @@ func spared(t: ThreadIndex, is_caller: Bool) unsafe -> Bool {
 
 /// Print the teardown line for process `p`, unless a console claim holds it
 /// back (`death_line`).
-func report_teardown(counts: TeardownCounts, p: Int) unsafe {
+func report_teardown(counts: TeardownCounts, p: ProcessIndex) unsafe {
     if not death_line(p) {
         return
     }
@@ -1559,7 +1559,7 @@ func report_teardown(counts: TeardownCounts, p: Int) unsafe {
 /// `machine_status` is what the emulator exits with, which for a fault is the
 /// kernel's own vocabulary rather than anything the process chose. It is read
 /// only on the process-0 arm.
-public(package) func end_process(p: Int, kind: ProcessStatusKind, code: UInt,
+public(package) func end_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
                  machine_status: UInt) unsafe -> Never {
     let counts = teardown_process(p, kind, code, true)
     report_teardown(counts, p)
@@ -1593,7 +1593,7 @@ public(package) func end_process(p: Int, kind: ProcessStatusKind, code: UInt,
 /// writes one. No reader can exist: the count is zero, so there is no handle or
 /// attachment to read it through, and the record is `Free` again when this
 /// returns.
-func end_unstarted(p: Int) unsafe {
+func end_unstarted(p: ProcessIndex) unsafe {
     let counts = teardown_process(p, ProcessStatusKind.Exited, 0, false)
     report_teardown(counts, p)
 }
@@ -1615,7 +1615,7 @@ func end_unstarted(p: Int) unsafe {
 /// killed-root status, whatever code the killer passed, with nothing else
 /// ended first: every other process dies with the machine, uncounted. The call
 /// does not return for root.
-public(package) func kill_process(p: Int, code: UInt) unsafe {
+public(package) func kill_process(p: ProcessIndex, code: UInt) unsafe {
     record_cause(p, DeathCause.Killed)
     let counts = teardown_process(p, ProcessStatusKind.Killed, code, false)
     report_teardown(counts, p)
@@ -1640,9 +1640,9 @@ public(package) func kill_process(p: Int, code: UInt) unsafe {
 public(package) func drain_unstarted() unsafe {
     while UNSTARTED_PENDING {
         UNSTARTED_PENDING = false
-        var r: Int = 0
+        var r = ProcessIndex(0)
         while r < process_records().capacity() {
-            let unnamed = borrow var record = process_records().at(ProcessIndex(r)) {
+            let unnamed = borrow var record = process_records().at(r) {
                 match record.state {
                     case Created -> record.refs == 0,
                     case _ -> false,
@@ -1651,7 +1651,7 @@ public(package) func drain_unstarted() unsafe {
             if unnamed {
                 end_unstarted(r)
             }
-            r = r + 1
+            r = ProcessIndex(r + 1)
         }
     }
 }
@@ -1670,7 +1670,7 @@ public(package) func drain_unstarted() unsafe {
 /// Where this runs matters: it is called only from `drain_doomed`, at a point
 /// no delivery or teardown is in the middle of, since a teardown inside a walk
 /// of the tables would corrupt the walk.
-func end_doomed(p: Int, why: FaultReason) unsafe {
+func end_doomed(p: ProcessIndex, why: FaultReason) unsafe {
     if owns_current_thread(p) || p == ROOT_PROCESS {
         fault_process(p, why)
     }
@@ -1682,7 +1682,7 @@ func end_doomed(p: Int, why: FaultReason) unsafe {
 }
 
 /// Whether process `p` owns the thread the scheduler is running.
-func owns_current_thread(p: Int) unsafe -> Bool {
+func owns_current_thread(p: ProcessIndex) unsafe -> Bool {
     if CURRENT_THREAD == NO_THREAD {
         return false
     }
@@ -1691,8 +1691,8 @@ func owns_current_thread(p: Int) unsafe -> Bool {
 
 /// Take the fault process `r` is owed and end it with it. A record that is not
 /// `Running` owes nothing: its own end already cleared the debt.
-func pay_doom(r: Int) {
-    let (owed, state) = borrow var record = process_records().at(ProcessIndex(r)) {
+func pay_doom(r: ProcessIndex) {
+    let (owed, state) = borrow var record = process_records().at(r) {
         let owed = record.doom
         record.doom = 0
         (owed, record.state)
@@ -1725,16 +1725,17 @@ func pay_doom(r: Int) {
 func drain_doomed() unsafe {
     while DOOM_PENDING {
         DOOM_PENDING = false
-        var r: Int = 0
+        var r = ProcessIndex(0)
         while r < process_records().capacity() {
-            if process_records().at(ProcessIndex(r)).doom != 0 && not owns_current_thread(r) {
+            if process_records().at(r).doom != 0 && not owns_current_thread(r) {
                 pay_doom(r)
             }
-            r = r + 1
+            r = ProcessIndex(r + 1)
         }
         if CURRENT_THREAD != NO_THREAD {
-            let running = threads().at(CURRENT_THREAD).process
-            if running != NO_PROCESS && process_records().at(ProcessIndex(running)).doom != 0 {
+            let running = ProcessIndex(threads().at(CURRENT_THREAD).process)
+            if (running != NO_PROCESS
+                && process_records().at(running).doom != 0) {
                 pay_doom(running)
             }
         }
@@ -1760,7 +1761,7 @@ public(package) func drain_deaths() unsafe {
 /// wrong, so it ends, and the kernel stays up to say so. Never returns: into a
 /// stopped machine when root is the one that was wrong, and into whatever runs
 /// next when it was a child.
-public(package) func fault_process(p: Int, reason: FaultReason) unsafe -> Never {
+public(package) func fault_process(p: ProcessIndex, reason: FaultReason) unsafe -> Never {
     record_cause(p, DeathCause.Fault)
     end_with_fault(p, reason)
 }
@@ -1768,7 +1769,7 @@ public(package) func fault_process(p: Int, reason: FaultReason) unsafe -> Never 
 /// `fault_process` for a death whose record the caller has already written:
 /// the fault's line, then the end. A lock wait that names another process's
 /// thread is one (`DeathCause.LockOwner`).
-public(package) func end_with_fault(p: Int, reason: FaultReason) unsafe -> Never {
+public(package) func end_with_fault(p: ProcessIndex, reason: FaultReason) unsafe -> Never {
     report_fault(p, reason)
     end_process(p, ProcessStatusKind.Faulted, (reason as UInt8) as UInt,
                 ExitCode.ProcessFault as UInt)
@@ -1776,7 +1777,7 @@ public(package) func end_with_fault(p: Int, reason: FaultReason) unsafe -> Never
 
 /// The console line for a process ended by `reason`: the reason reads first, so
 /// the process number follows it.
-func report_fault(p: Int, reason: FaultReason) unsafe {
+func report_fault(p: ProcessIndex, reason: FaultReason) unsafe {
     if not death_line(p) {
         return
     }
@@ -1798,14 +1799,14 @@ public(package) func fault_trap(tag: String, cause: UInt, epc: UInt, tval: UInt)
     // No process object: the harness kernels that enter user mode directly,
     // where the trap stops the machine.
     let p = if CURRENT_THREAD != NO_THREAD {
-        threads().at(CURRENT_THREAD).process
+        ProcessIndex(threads().at(CURRENT_THREAD).process)
     } else {
         NO_PROCESS
     }
     if p == NO_PROCESS {
         console_stop()
     } else {
-        borrow var record = process_records().at(ProcessIndex(p)) {
+        borrow var record = process_records().at(p) {
             record.death.cause = (DeathCause.Trap as UInt8) as UInt64
             record.death.trap_cause = cause as UInt64
             record.death.trap_pc = epc as UInt64
@@ -1839,8 +1840,8 @@ public(package) func fault_trap(tag: String, cause: UInt, epc: UInt, tval: UInt)
 /// it, and the lines about the death are written. Root's end stops the
 /// machine, so a claim root holds is ended as a stop ends one, its line
 /// masked (`console_stop`).
-func end_claim_of(p: Int) unsafe {
-    let pid = process_records().at(ProcessIndex(p)).pid
+func end_claim_of(p: ProcessIndex) unsafe {
+    let pid = process_records().at(p).pid
     if not console_held_by(p, pid) {
         return
     }
@@ -1858,7 +1859,7 @@ func end_claim_of(p: Int) unsafe {
 /// claim (`console_stop`). The claimant's end ends its claim first. Any
 /// other process's line, while a claim stands, is held back and counted, and
 /// its death record is where it is kept (`DeathRecord.printed`).
-public(package) func death_line(p: Int) unsafe -> Bool {
+public(package) func death_line(p: ProcessIndex) unsafe -> Bool {
     if p == ROOT_PROCESS {
         console_stop()
         return true
@@ -1868,8 +1869,8 @@ public(package) func death_line(p: Int) unsafe -> Bool {
 }
 
 /// Record how process `p` is ending, before its first line is written.
-public(package) func record_cause(p: Int, cause: DeathCause) unsafe {
-    process_records().at(ProcessIndex(p)).death.cause = (cause as UInt8) as UInt64
+public(package) func record_cause(p: ProcessIndex, cause: DeathCause) unsafe {
+    process_records().at(p).death.cause = (cause as UInt8) as UInt64
 }
 
 /// The kernel's answer to `sosrt`'s lock-owner hook, which std's `SpinLock`
