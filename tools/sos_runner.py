@@ -4281,20 +4281,22 @@ TEST_CASES = [
     },
     {
         # The runtime's lock-owner seam, which std's `SpinLock` records as a
-        # lock's owner: three threads of one process each ask which thread
-        # they are, the workers again after a yield has run the other, and
-        # the initial thread again after both are joined. Each answer must be
-        # nonzero, each thread's two must agree, and the three threads' must
-        # differ. A process keeps the answer in the thread register, so a
-        # kernel that did not carry that register per thread hands a worker
-        # the other's answer after the yield. No tick, so the switches are
-        # the yields. It runs on every profile and on the ESP32-S3.
+        # lock's owner: five threads of one process, three with no block and two
+        # made with `thread_create(run:)`, which have one, each ask which thread
+        # they are, the workers again after a yield has run another, and the
+        # initial thread again after the workers are joined. Each answer must be
+        # nonzero with its top bit clear (std's `Mutex` records `(answer << 1) |
+        # 1`), each thread's two must agree, and the five threads' must differ.
+        # A process keeps the answer in the thread register, so a kernel that
+        # did not carry that register per thread hands a worker the other's
+        # answer after the yield. No tick, so the switches are the yields. It
+        # runs on every profile and on the ESP32-S3.
         "name": "lock_owner",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": LOCK_OWNER_PKG,
         "expect_out": ["{banner}",
-                       "SOS lockowner: three threads, three owners, kept "
-                       "across switches"],
+                       "SOS lockowner: five threads, five owners, kept "
+                       "across switches, top bit clear"],
         "expect_clean_exit": True,
     },
     {

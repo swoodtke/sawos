@@ -4250,25 +4250,30 @@ default heap, which serves the global allocator ahead of the arena, and named
 heaps a program allocates from explicitly. A heap grows up from its pool's
 front, one allocation and one row extended in place, and never gives memory
 back; the program takes shareable memory from the pool's back. A heap that
-cannot grow answers null. The runtime allocates nothing before the program
-runs. The
-third hook answers `SpinLock`'s question of which thread is asking: a process
-keeps the answer in the thread's thread register, which the kernel carries
-per thread on every profile, and the kernel, one context, answers one
-constant. A thread that has a block (the main thread of a program written
-with `main`) answers with the block's address, which its start-up writes
-there first; any other is numbered on first ask, with an odd number, so no
-number is a block's address. The output lock's hooks answer the caller's
-thread ID (a process's block keeps it, and a thread with none asks the
-kernel), a wait on the lock's words and a wake of their waiters: a process
-makes the two kernel ops, and the kernel refuses the wait and does nothing
-for the wake, never finding the lock held by another. A section's last
-leave yields through the calling thread's own Thread handle, which its block
-holds. `print`'s lines and a task dump are written whole under the output
-lock, which is recursive and which a panic takes and keeps (§7). A thread
-context is built in Saw (`frame_init`, and a `resume_frame` that branches
-into the trap entry's own restore path), so no register-clearing prologue is
-needed in assembly.
+cannot grow answers null. The runtime allocates nothing before the program runs.
+The third hook answers `SpinLock`'s question of which thread is asking: a
+process keeps the answer in the thread's thread register, which the kernel
+carries per thread on every profile, and the kernel, one context, answers one
+constant. The register keeps the block's address, for a thread that has a block
+(the main thread of a program written with `main`), which its start-up writes
+there first, and for any other an odd number it is given on first ask, so no
+number is a block's address. The answer is that word with its top bit made
+clear, because std's `Mutex`, from the sawlang release with task-aware locks,
+records a thread as `(answer << 1) | 1`, while `SpinLock` records the answer as
+it is: a block's address shifted right by one, which stays even and distinct,
+and an odd number masked to `((n mod 2^(w-2)) << 1) | 1`, which stays odd and so
+never equals a block's. Every answer is nonzero with its top bit clear and
+distinct between two threads of a process; the kernel's constant 1 qualifies.
+The output lock's hooks answer the caller's thread ID (a process's block keeps
+it, and a thread with none asks the kernel), a wait on the lock's words and a
+wake of their waiters: a process makes the two kernel ops, and the kernel
+refuses the wait and does nothing for the wake, never finding the lock held by
+another. A section's last leave yields through the calling thread's own Thread
+handle, which its block holds. `print`'s lines and a task dump are written whole
+under the output lock, which is recursive and which a panic takes and keeps
+(§7). A thread context is built in Saw (`frame_init`, and a `resume_frame` that
+branches into the trap entry's own restore path), so no register-clearing
+prologue is needed in assembly.
 
 **The panic path is check-free by construction.** The console writer the runtime
 seams call is Saw, and it is check-free by construction rather than by

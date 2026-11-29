@@ -181,27 +181,41 @@ func rt_abort(ptr: UnsafePointer<Int8>, len: UInt,
 /// The last thread number this process handed out; zero names none.
 static LAST_OWNER: Atomic<Int> = Atomic(0)
 
-/// Which thread is asking, for `sosrt`'s lock-owner seam: nonzero, and
-/// distinct between any two threads of this process.
+/// Which thread is asking, for `sosrt`'s lock-owner seam: nonzero, with its
+/// top bit clear, and distinct between any two threads of this process.
 ///
 /// A thread's word is its identity when it has one: its block's address, or a
 /// number an earlier call gave it. A thread with none takes the next number,
 /// made odd so that no number equals a block's address, and keeps it in its
-/// thread register. It allocates nothing and cannot panic. Two processes
-/// number their threads independently, so a lock in memory two processes
-/// share is not told apart by it. The count is a word, so on a 32-bit profile
-/// it wraps after 2^31 first asks in one process and numbers repeat from
-/// there.
+/// thread register. The register keeps what the thread has, and the answer is
+/// that word through `owner_answer`. It allocates nothing and cannot panic.
+/// Two processes number their threads independently, so a lock in memory two
+/// processes share is not told apart by it. A count past 2^(w-2) first asks
+/// in one process wraps, and numbers repeat from there.
 @export("sos_rt_lock_owner")
 func rt_lock_owner() unsafe -> Int {
     let word = thread_word()
     if word != 0 {
-        return Int.from(truncating: word)
+        return owner_answer(word)
     }
     let number = LAST_OWNER.fetch_add(1) &+ 1
     let fresh = (UInt.from(truncating: number) << 1) | 1
     set_thread_word(fresh)
-    Int.from(truncating: fresh)
+    owner_answer(fresh)
+}
+
+/// The lock-owner answer for a thread register's `word`: nonzero, top bit
+/// clear, distinct between two threads of a process.
+///
+/// An even word is a block's address, which is word-aligned, so its shift by
+/// one stays even and keeps the addresses apart. An odd word is a counted
+/// thread's `(n << 1) | 1`, and the mask drops its top bit, which leaves
+/// `((n mod 2^(w-2)) << 1) | 1`: odd, so it never equals a block's answer.
+func owner_answer(word: UInt) -> Int {
+    if (word & 1) == 0 {
+        return Int.from(truncating: word >> 1)
+    }
+    Int.from(truncating: word & (UInt.max >> 1))
 }
 
 /// Give the processor up when the section held a thread back: the section's
