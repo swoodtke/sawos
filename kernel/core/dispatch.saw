@@ -171,6 +171,9 @@ import kcore.limits.{
     NO_WAITER,
     LOCK_CHAIN_MAX,
     PIPE_INFLIGHT,
+    IoMemoryIndex,
+    MappingIndex,
+    MemoryIndex,
     ProcessIndex,
     ThreadIndex,
 }
@@ -191,12 +194,12 @@ import kcore.pslot.{HandleEntry, processes, process_records, ProcessState,
 import kcore.objects.{
     ClockObject,
     EventObject,
-    IOMEMORIES,
+    iomemories,
     InterruptObject,
     IoMemoryObject,
     IoMemorySlot,
-    MAPPINGS,
-    MEMORIES,
+    mappings,
+    memories,
     memory_pin_account,
     memory_retire_donated,
     MappingObject,
@@ -1273,13 +1276,13 @@ func process_quota_get(p: Int, target: Int, raw: UInt) unsafe -> SyscallResult {
 /// `SystemRight.ProcessCreate` on the caller's System handle, already checked;
 /// these handles are the operation's arguments. Ops that do ask what a holder
 /// may do with a region (`Map`) go through `MemoryObject.allows`.
-func memory_arg(p: Int, handle: UInt) unsafe -> Int {
+func memory_arg(p: Int, handle: UInt) unsafe -> MemoryIndex {
     let entry = lookup_handle(ProcessIndex(p), handle)
     match entry.obj_type {
         case Memory -> {
             let mem = MemoryObject(handle: MemoryHandle(handle),
                                    rights: entry.rights, slot: entry.target)
-            mem.slot
+            MemoryIndex(mem.slot)
         },
         case Unbound -> fault_process(p, FaultReason.BadHandle),
         case _ -> fault_process(p, FaultReason.BadHandle),
@@ -1344,31 +1347,37 @@ func slab_donate(p: Int, raw_kind: UInt, handle: UInt) unsafe -> SyscallResult {
     // Only a region with bytes is asked: an empty one has none the kernel
     // could write, and goes on to the `NoResource` a region too small for a
     // slot answers.
-    let region_base = MEMORIES[slot].base
-    let region_len = MEMORIES[slot].len
+    let (region_base, region_len) = borrow var region = memories().at(slot) {
+        (region.base, region.len)
+    }
     if (region_len != 0
         && (region_wraps(region_base, region_len)
             || not hal.map_source_ok(region_base, region_base + region_len))) {
         fault_process(p, FaultReason.BadArg)
     }
 
-    if MEMORIES[slot].refs != 1 {
+    let (refs, maps, pinned, out) = borrow var region = memories().at(slot) {
+        (region.refs, region.maps, region.pinned,
+         region.pool == slot && region.out_bytes != 0)
+    }
+    if refs != 1 {
         fault_process(p, FaultReason.BadState)
     }
-    if MEMORIES[slot].maps != 0 {
+    if maps != 0 {
         fault_process(p, FaultReason.BadState)
     }
     // A pinned allocation's bytes are a device's to write, so they never back
     // a slab.
-    if MEMORIES[slot].pinned {
+    if pinned {
         fault_process(p, FaultReason.BadState)
     }
-    if MEMORIES[slot].pool == slot && MEMORIES[slot].out_bytes != 0 {
+    if out {
         fault_process(p, FaultReason.BadState)
     }
 
-    let base = MEMORIES[slot].base
-    let len = MEMORIES[slot].len
+    let (base, len) = borrow var region = memories().at(slot) {
+        (region.base, region.len)
+    }
     let (stride_i, align_i, room, headroom) = slab_geometry(kind)
     let stride = stride_i as UInt
     let align = align_i as UInt
@@ -1436,11 +1445,11 @@ func slab_donate(p: Int, raw_kind: UInt, handle: UInt) unsafe -> SyscallResult {
 /// Memory, whose slot is a Memory slot either way. A word that names nothing,
 /// or names any other kind, is the `BadHandle` fault, as for `memory_arg`. No
 /// right of the handle is spent; `SystemRight.SlabDonate` is the authority.
-func donation_arg(p: Int, handle: UInt) unsafe -> Int {
+func donation_arg(p: Int, handle: UInt) unsafe -> MemoryIndex {
     let entry = lookup_handle(ProcessIndex(p), handle)
     match entry.obj_type {
-        case Memory -> entry.target,
-        case Pool -> entry.target,
+        case Memory -> MemoryIndex(entry.target),
+        case Pool -> MemoryIndex(entry.target),
         case _ -> fault_process(p, FaultReason.BadHandle),
     }
 }
@@ -1502,10 +1511,12 @@ func process_create(p: Int, image_handle: UInt, memory_handle: UInt,
         return op_status(SosStatus.Revoked)
     }
 
-    let img_base = MEMORIES[img].base
-    let img_len = MEMORIES[img].len
-    let dst_base = MEMORIES[dst].base
-    let dst_len = MEMORIES[dst].len
+    let (img_base, img_len) = borrow var image = memories().at(img) {
+        (image.base, image.len)
+    }
+    let (dst_base, dst_len) = borrow var dest = memories().at(dst) {
+        (dest.base, dest.len)
+    }
 
     if region_wraps(img_base, img_len) || region_wraps(dst_base, dst_len) {
         return op_status(SosStatus.BadImage)
@@ -3658,7 +3669,7 @@ func release_handle(p: Int, word: UInt, entry: HandleEntry) unsafe -> SyscallRes
 func object_invalid(kind: ObjType, slot: Int) unsafe -> Bool {
     match kind {
         case Thread -> threads().at(ThreadIndex(slot)).state == ThreadState.Invalid,
-        case Mapping -> MAPPINGS[slot].row == ROW_TARGET_DIED,
+        case Mapping -> mappings().at(MappingIndex(slot)).row == ROW_TARGET_DIED,
         case Waiter -> waiter_invalid(slot),
         case Timer -> timer_invalid(slot),
         // No handle names an invalid Interrupt (releasing the last name is what
@@ -4079,7 +4090,7 @@ func map_target(p: Int, handle: UInt) unsafe -> Int {
 /// nothing to keep; a device row's caller passes zero.
 func install_row(p: Int, t: Int, base: UInt, top: UInt, room: UInt,
                  perms: UInt8, device: Bool,
-                 region: Int) unsafe -> SyscallResult {
+                 region: MemoryIndex) unsafe -> SyscallResult {
     match process_records().at(ProcessIndex(t)).state {
         case Gone -> { return op_status(SosStatus.Revoked) },
         case _ -> {},
@@ -4148,8 +4159,8 @@ func install_row(p: Int, t: Int, base: UInt, top: UInt, room: UInt,
     let row = processes().at(target_body).grant_count
     record_grant(ProcessIndex(t), va_base, va_top, base, perms, device, region)
     processes().at(target_body).grants[row].room = kept
-    MAPPINGS[slot] = MappingSlot(state: SlotState.Live, process: p, target: t,
-                                 row: row, refs: 1)
+    mappings().at(slot) = MappingSlot(state: SlotState.Live, process: p,
+                                      target: t, row: row, refs: 1)
     quota_charge(ProcessIndex(t), QuotaKind.Mapping)
     domain_changed(ProcessIndex(t))
     op_value(handle)
@@ -4165,6 +4176,7 @@ func memory_op(raw_op: UInt, obj: &MemoryObject, arg0: UInt, arg1: UInt,
 
 func memory_op_decoded(op: MemoryOp, obj: &MemoryObject, arg0: UInt, arg1: UInt,
                        arg2: UInt, p: Int) unsafe -> SyscallResult {
+    let region = MemoryIndex(obj.slot)
     match op {
         // Map: install this region in a domain and answer with the Mapping.
         // `arg0` is the target Process handle, `arg1` the `MapAccess` bits and
@@ -4216,8 +4228,9 @@ func memory_op_decoded(op: MemoryOp, obj: &MemoryObject, arg0: UInt, arg1: UInt,
             // frames, so the question is whether the board can hand them to a
             // user domain at all. The virtual half is answered in
             // `install_row`.
-            let base = MEMORIES[obj.slot].base
-            let len = MEMORIES[obj.slot].len
+            let (base, len) = borrow var r = memories().at(region) {
+                (r.base, r.len)
+            }
             if len == 0 || region_wraps(base, len) {
                 return op_status(SosStatus.NoResource)
             }
@@ -4229,7 +4242,7 @@ func memory_op_decoded(op: MemoryOp, obj: &MemoryObject, arg0: UInt, arg1: UInt,
                 return op_status(SosStatus.NoResource)
             }
             install_row(p, t, base, top, room, grant_perms(access), false,
-                        obj.slot)
+                        region)
         },
         // Extend: grow this allocation in place by `arg0` bytes, the front of
         // its pool's unspent frontier. The answers, in spec §2.5's order: no
@@ -4252,7 +4265,10 @@ func memory_op_decoded(op: MemoryOp, obj: &MemoryObject, arg0: UInt, arg1: UInt,
                 fault_process(p, FaultReason.AccessDenied)
             }
             let len = arg0
-            if len == 0 || (len % MEMORIES[obj.slot].granularity) != 0 {
+            let (grain, pinned, home) = borrow var r = memories().at(region) {
+                (r.granularity, r.pinned, r.pool)
+            }
+            if len == 0 || (len % grain) != 0 {
                 fault_process(p, FaultReason.BadArg)
             }
             // A pinned allocation's range is what a device was told, so it
@@ -4260,28 +4276,32 @@ func memory_op_decoded(op: MemoryOp, obj: &MemoryObject, arg0: UInt, arg1: UInt,
             // the one kind of allocation minted with `Extend`, is never minted
             // with `Physical` and has no sibling, so nothing could have pinned
             // it. The guard keeps the promise if that ever changes.
-            if MEMORIES[obj.slot].pinned {
+            if pinned {
                 fault_process(p, FaultReason.BadState)
             }
             // Only a `Front` cut is minted with `Extend`, and no derivation
             // adds it, so an allocation that carries it names a live pool: a
             // pool does not free while anything allocated from it is out.
-            let pool = MEMORIES[obj.slot].pool
+            let pool = MemoryIndex(home)
             if pool == NO_MEMORY {
                 fatal_kernel("an allocation that may extend names no pool",
-                             obj.slot as UInt)
+                             region as UInt)
                 // `fatal_kernel` stops the machine but is not declared
                 // `-> Never`, so the scope has to exit itself.
                 return op_status(SosStatus.NoMemory)
             }
-            let end = MEMORIES[obj.slot].base + MEMORIES[obj.slot].len
-            if MEMORIES[pool].base != end || MEMORIES[pool].len < len {
-                return op_status(SosStatus.NoMemory)
+            let end = borrow var r = memories().at(region) { r.base + r.len }
+            borrow var pl = memories().at(pool) {
+                if pl.base != end || pl.len < len {
+                    return op_status(SosStatus.NoMemory)
+                }
+                pl.base = pl.base + len
+                pl.len = pl.len - len
+                pl.out_bytes = pl.out_bytes + len
             }
-            MEMORIES[pool].base = MEMORIES[pool].base + len
-            MEMORIES[pool].len = MEMORIES[pool].len - len
-            MEMORIES[pool].out_bytes = MEMORIES[pool].out_bytes + len
-            MEMORIES[obj.slot].len = MEMORIES[obj.slot].len + len
+            borrow var r = memories().at(region) {
+                r.len = r.len + len
+            }
             op_ok()
         },
         // Pin: take this allocation's one hardware reference and copy its
@@ -4308,14 +4328,15 @@ func memory_op_decoded(op: MemoryOp, obj: &MemoryObject, arg0: UInt, arg1: UInt,
             if let why = copy_out_check(ProcessIndex(p), dst, bytes) {
                 fault_process(p, why)
             }
-            if MEMORIES[obj.slot].pinned {
+            let (pinned, contig, base, len) = borrow var r = memories().at(region) {
+                (r.pinned, r.contiguous, r.base, r.len)
+            }
+            if pinned {
                 fault_process(p, FaultReason.BadState)
             }
-            if not MEMORIES[obj.slot].contiguous {
+            if not contig {
                 return op_status(SosStatus.NoResource)
             }
-            let base = MEMORIES[obj.slot].base
-            let len = MEMORIES[obj.slot].len
             if (len == 0 || region_wraps(base, len)
                 || not hal.map_source_ok(base, base + len)) {
                 return op_status(SosStatus.NoResource)
@@ -4328,9 +4349,11 @@ func memory_op_decoded(op: MemoryOp, obj: &MemoryObject, arg0: UInt, arg1: UInt,
                 // process's rows.
                 fault_process(p, why)
             }
-            MEMORIES[obj.slot].pinned = true
-            MEMORIES[obj.slot].pinner = process_records().at(ProcessIndex(p)).pid
-            memory_pin_account(obj.slot, true)
+            borrow var r = memories().at(region) {
+                r.pinned = true
+                r.pinner = process_records().at(ProcessIndex(p)).pid
+            }
+            memory_pin_account(region, true)
             stats_pin_raise(body_of(ProcessIndex(p)), len)
             op_ok()
         },
@@ -4345,16 +4368,18 @@ func memory_op_decoded(op: MemoryOp, obj: &MemoryObject, arg0: UInt, arg1: UInt,
             if not obj.allows(MemoryRight.Physical) {
                 fault_process(p, FaultReason.AccessDenied)
             }
-            if not MEMORIES[obj.slot].pinned {
+            if not memories().at(region).pinned {
                 fault_process(p, FaultReason.BadState)
             }
-            memory_pin_account(obj.slot, false)
-            let owner = record_of_pid(MEMORIES[obj.slot].pinner)
+            memory_pin_account(region, false)
+            let owner = record_of_pid(memories().at(region).pinner)
             if owner != NO_PROCESS && has_body(owner) {
-                stats_pin_lower(body_of(owner), MEMORIES[obj.slot].len)
+                stats_pin_lower(body_of(owner), memories().at(region).len)
             }
-            MEMORIES[obj.slot].pinned = false
-            MEMORIES[obj.slot].pinner = 0
+            borrow var r = memories().at(region) {
+                r.pinned = false
+                r.pinner = 0
+            }
             op_ok()
         },
     }
@@ -4392,8 +4417,8 @@ static_assert(sizeof<PoolAvailableRecord>()
 /// its `granularity` field, and that is the one granularity it accepts. A
 /// set of one power of two is that number read as a bit set, so the word is
 /// the field. It is never empty, and it does not change over the pool's life.
-func pool_granularities(slot: Int) unsafe -> UInt {
-    MEMORIES[slot].granularity
+func pool_granularities(slot: MemoryIndex) -> UInt {
+    memories().at(slot).granularity
 }
 
 /// Resolve the granularity word a caller passed to a pool op, or end the
@@ -4401,7 +4426,7 @@ func pool_granularities(slot: Int) unsafe -> UInt {
 /// bit, and any other word must be a single bit the set holds. Anything else
 /// is the `BadArg` fault, because the caller can read the set first
 /// (`Available` with zero is legal through any handle that may allocate).
-func pool_granularity(p: Int, slot: Int, word: UInt) unsafe -> UInt {
+func pool_granularity(p: Int, slot: MemoryIndex, word: UInt) unsafe -> UInt {
     let set = pool_granularities(slot)
     if set == 0 {
         fatal_kernel("a pool accepts no granularity", slot as UInt)
@@ -4428,6 +4453,7 @@ func pool_op(raw_op: UInt, obj: &PoolObject, arg0: UInt, arg1: UInt,
 
 func pool_op_decoded(op: PoolOp, obj: &PoolObject, arg0: UInt, arg1: UInt,
                      arg2: UInt, p: Int) unsafe -> SyscallResult {
+    let pool = MemoryIndex(obj.slot)
     match op {
         // Allocate: a new `Memory` over `arg0` bytes of this pool, made of
         // units of the granularity `arg1` names, from where the
@@ -4469,7 +4495,7 @@ func pool_op_decoded(op: PoolOp, obj: &PoolObject, arg0: UInt, arg1: UInt,
                 fault_process(p, FaultReason.AccessDenied)
             }
             let len = arg0
-            let unit = pool_granularity(p, obj.slot, arg1)
+            let unit = pool_granularity(p, pool, arg1)
             guard let from = AllocateFrom.from(raw: arg2 & ALLOCATE_FROM_BITS)
             else {
                 fault_process(p, FaultReason.BadArg)
@@ -4485,7 +4511,7 @@ func pool_op_decoded(op: PoolOp, obj: &PoolObject, arg0: UInt, arg1: UInt,
             if not quota_room(ProcessIndex(p), QuotaKind.Memory) {
                 return op_status(SosStatus.QuotaExceeded)
             }
-            if not pool_can_serve(obj.slot, len, from) {
+            if not pool_can_serve(pool, len, from) {
                 return op_status(SosStatus.NoMemory)
             }
             let slot = alloc_memory()
@@ -4502,17 +4528,15 @@ func pool_op_decoded(op: PoolOp, obj: &PoolObject, arg0: UInt, arg1: UInt,
             if handle == NO_HANDLE {
                 return op_status(mint_refusal(ProcessIndex(p)))
             }
-            let base = pool_cut(obj.slot, len, from)
+            let base = pool_cut(pool, len, from)
             let contiguous = (flags & contiguous_bit) != 0
-            MEMORIES[slot] = MemorySlot(state: SlotState.Live, process: p,
-                                        base: base, len: len, refs: 1, maps: 0,
-                                        pool: obj.slot, granularity: unit,
-                                        parent: NO_MEMORY, lent_base: 0,
-                                        lent_len: 0, depth: 0, free_head: 0,
-                                        out_bytes: 0,
-                                        contiguous: contiguous,
-                                        pinned: false, pinner: 0,
-                                        pinned_bytes: 0, quarantined_bytes: 0)
+            memories().at(slot) = MemorySlot(
+                state: SlotState.Live, process: p, base: base, len: len,
+                refs: 1, maps: 0, pool: pool, granularity: unit,
+                parent: NO_MEMORY, lent_base: 0, lent_len: 0, depth: 0,
+                free_head: 0, out_bytes: 0, contiguous: contiguous,
+                pinned: false, pinner: 0, pinned_bytes: 0,
+                quarantined_bytes: 0)
             quota_charge(ProcessIndex(p), QuotaKind.Memory)
             op_value(handle)
         },
@@ -4529,7 +4553,7 @@ func pool_op_decoded(op: PoolOp, obj: &PoolObject, arg0: UInt, arg1: UInt,
             if not obj.allows(PoolRight.Allocate) {
                 fault_process(p, FaultReason.AccessDenied)
             }
-            let unit = pool_granularity(p, obj.slot, arg0)
+            let unit = pool_granularity(p, pool, arg0)
             let dst = arg1
             let bytes = pool_available_record_bytes() as UInt
             if arg2 < bytes {
@@ -4538,12 +4562,14 @@ func pool_op_decoded(op: PoolOp, obj: &PoolObject, arg0: UInt, arg1: UInt,
             if let why = copy_out_check(ProcessIndex(p), dst, bytes) {
                 fault_process(p, why)
             }
-            let (total, largest) = pool_available(obj.slot, unit)
-            let set = pool_granularities(obj.slot)
+            let (total, largest) = pool_available(pool, unit)
+            let set = pool_granularities(pool)
+            let (pinned, quarantined) = borrow var pl = memories().at(pool) {
+                (pl.pinned_bytes, pl.quarantined_bytes)
+            }
             var rec = PoolAvailableRecord(
                 total: total, largest: largest, granularities: set,
-                pinned: MEMORIES[obj.slot].pinned_bytes,
-                quarantined: MEMORIES[obj.slot].quarantined_bytes)
+                pinned: pinned, quarantined: quarantined)
             let src = (&var rec) as UnsafePointer<PoolAvailableRecord>
             if let why = copy_out(ProcessIndex(p), dst, src as UInt, bytes) {
                 // Unreachable for `PipeCreate`'s reason: the same destination
@@ -4566,6 +4592,7 @@ func iomemory_op(raw_op: UInt, obj: &IoMemoryObject, arg0: UInt,
 
 func iomemory_op_decoded(op: IoMemoryOp, obj: &IoMemoryObject, arg0: UInt,
                          arg1: UInt, p: Int) unsafe -> SyscallResult {
+    let window = IoMemoryIndex(obj.slot)
     match op {
         // Carve leaves the parent alone, unlike a pool's `Allocate` (spec
         // §2.5): MMIO is pinned, a fixed region may be handed out many times,
@@ -4589,11 +4616,11 @@ func iomemory_op_decoded(op: IoMemoryOp, obj: &IoMemoryObject, arg0: UInt,
             }
             let offset = arg0
             let len = arg1
-            let parent_len = IOMEMORIES[obj.slot].len
+            let parent_len = iomemories().at(window).len
             if len == 0 || offset > parent_len || len > parent_len - offset {
                 fault_process(p, FaultReason.BadArg)
             }
-            let base = IOMEMORIES[obj.slot].base + offset
+            let base = iomemories().at(window).base + offset
             if not hal.device_window_ok(base, len) {
                 fault_process(p, FaultReason.BadArg)
             }
@@ -4611,8 +4638,9 @@ func iomemory_op_decoded(op: IoMemoryOp, obj: &IoMemoryObject, arg0: UInt,
             if handle == NO_HANDLE {
                 return op_status(mint_refusal(ProcessIndex(p)))
             }
-            IOMEMORIES[slot] = IoMemorySlot(state: SlotState.Live, process: p,
-                                            base: base, len: len, refs: 1)
+            iomemories().at(slot) = IoMemorySlot(state: SlotState.Live,
+                                                 process: p, base: base,
+                                                 len: len, refs: 1)
             quota_charge(ProcessIndex(p), QuotaKind.IoMemory)
             op_value(handle)
         },
@@ -4626,8 +4654,9 @@ func iomemory_op_decoded(op: IoMemoryOp, obj: &IoMemoryObject, arg0: UInt,
                 fault_process(p, FaultReason.AccessDenied)
             }
             let t = map_target(p, arg0)
-            let base = IOMEMORIES[obj.slot].base
-            let len = IOMEMORIES[obj.slot].len
+            let (base, len) = borrow var w = iomemories().at(window) {
+                (w.base, w.len)
+            }
             if not hal.device_window_ok(base, len) {
                 fault_process(p, FaultReason.BadArg)
             }
@@ -4662,11 +4691,13 @@ func mapping_row_asked(obj: &MappingObject, p: Int) unsafe -> Int {
     if not obj.allows(MappingRight.Base) {
         fault_process(p, FaultReason.AccessDenied)
     }
-    match MAPPINGS[obj.slot].state {
-        case Live -> {},
-        case Free -> fault_process(p, FaultReason.BadState),
+    let mapping = MappingIndex(obj.slot)
+    let (live, row) = borrow var m = mappings().at(mapping) {
+        (m.state == SlotState.Live, m.row)
     }
-    let row = MAPPINGS[obj.slot].row
+    if not live {
+        fault_process(p, FaultReason.BadState)
+    }
     if row == NO_ROW {
         fault_process(p, FaultReason.BadState)
     }
@@ -4675,6 +4706,7 @@ func mapping_row_asked(obj: &MappingObject, p: Int) unsafe -> Int {
 
 func mapping_op_decoded(op: MappingOp, obj: &MappingObject, arg0: UInt,
                         p: Int) unsafe -> SyscallResult {
+    let mapping = MappingIndex(obj.slot)
     match op {
         // Unmap: only a mapping unmaps (§2.5).
         //
@@ -4706,23 +4738,26 @@ func mapping_op_decoded(op: MappingOp, obj: &MappingObject, arg0: UInt,
             if not obj.allows(MappingRight.Unmap) {
                 fault_process(p, FaultReason.AccessDenied)
             }
-            match MAPPINGS[obj.slot].state {
-                case Live -> {},
-                case Free -> fault_process(p, FaultReason.BadState),
+            let (live, row) = borrow var m = mappings().at(mapping) {
+                (m.state == SlotState.Live, m.row)
             }
-            let row = MAPPINGS[obj.slot].row
+            if not live {
+                fault_process(p, FaultReason.BadState)
+            }
             if row == ROW_TARGET_DIED {
                 return op_status(SosStatus.Revoked)
             }
             if row == NO_ROW {
                 fault_process(p, FaultReason.BadState)
             }
-            let t = MAPPINGS[obj.slot].target
+            let t = mappings().at(mapping).target
             remove_grant(ProcessIndex(t), row)
             // The husk names nobody, as the target's teardown leaves one: a
             // Mapping names its target only while it has a row there.
-            MAPPINGS[obj.slot].row = NO_ROW
-            MAPPINGS[obj.slot].target = NO_PROCESS
+            borrow var m = mappings().at(mapping) {
+                m.row = NO_ROW
+                m.target = NO_PROCESS
+            }
             // The credit follows the row, not the slot. The mapping quota
             // counts rows installed in the target's domain, so this is where
             // one comes back, not `free_object`, which frees the slot and may
@@ -4730,7 +4765,7 @@ func mapping_op_decoded(op: MappingOp, obj: &MappingObject, arg0: UInt,
             // husk that consumes nothing, and the ledger says so from this line
             // onward.
             quota_credit(ProcessIndex(t), QuotaKind.Mapping)
-            compact_mapping_rows(t, row)
+            compact_mapping_rows(ProcessIndex(t), row)
             domain_changed(ProcessIndex(t))
             op_ok()
         },
@@ -4752,7 +4787,7 @@ func mapping_op_decoded(op: MappingOp, obj: &MappingObject, arg0: UInt,
             // The record is what is read, not the hardware: the grant record is
             // authoritative, and the row's user base is the number the target's
             // own instructions will issue.
-            let t = MAPPINGS[obj.slot].target
+            let t = mappings().at(mapping).target
             op_value(processes().at(body_of(ProcessIndex(t))).grants[row].base)
         },
         // Len: how many bytes the row grants from its base, the answer a
@@ -4768,7 +4803,7 @@ func mapping_op_decoded(op: MappingOp, obj: &MappingObject, arg0: UInt,
             if row == ROW_TARGET_DIED {
                 return op_status(SosStatus.Revoked)
             }
-            let t = MAPPINGS[obj.slot].target
+            let t = mappings().at(mapping).target
             let g = processes().at(body_of(ProcessIndex(t))).grants[row]
             op_value(g.top - g.base)
         },
@@ -4800,11 +4835,12 @@ func mapping_op_decoded(op: MappingOp, obj: &MappingObject, arg0: UInt,
             if not obj.allows(MappingRight.Grow) {
                 fault_process(p, FaultReason.AccessDenied)
             }
-            match MAPPINGS[obj.slot].state {
-                case Live -> {},
-                case Free -> fault_process(p, FaultReason.BadState),
+            let (live, row) = borrow var m = mappings().at(mapping) {
+                (m.state == SlotState.Live, m.row)
             }
-            let row = MAPPINGS[obj.slot].row
+            if not live {
+                fault_process(p, FaultReason.BadState)
+            }
             if row == NO_ROW {
                 fault_process(p, FaultReason.BadState)
             }
@@ -4815,7 +4851,7 @@ func mapping_op_decoded(op: MappingOp, obj: &MappingObject, arg0: UInt,
             if row == ROW_TARGET_DIED {
                 return op_status(SosStatus.Revoked)
             }
-            let t = MAPPINGS[obj.slot].target
+            let t = mappings().at(mapping).target
             let b = body_of(ProcessIndex(t))
             let grant = processes().at(b).grants[row]
             if grant.region == NO_MEMORY {
@@ -4824,8 +4860,9 @@ func mapping_op_decoded(op: MappingOp, obj: &MappingObject, arg0: UInt,
             // A row grants bytes of its allocation and no others, so its
             // physical top lies within the allocation's range.
             let pa_top = grant.pa + (grant.top - grant.base)
-            let end = (MEMORIES[grant.region].base
-                       + MEMORIES[grant.region].len)
+            let end = borrow var r = memories().at(MemoryIndex(grant.region)) {
+                r.base + r.len
+            }
             if len > end - pa_top {
                 return op_status(SosStatus.NoMemory)
             }

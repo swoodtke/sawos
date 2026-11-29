@@ -90,7 +90,11 @@ import kcore.limits.{
     PIPE_INFLIGHT,
     BlockIndex,
     BodyIndex,
+    FreeRangeIndex,
     HandleIndex,
+    IoMemoryIndex,
+    MappingIndex,
+    MemoryIndex,
     ProcessIndex,
 }
 import kcore.diag.{fatal_kernel}
@@ -1127,7 +1131,7 @@ public(package) func install_quota_limits(p: ProcessIndex, root: Bool, free_rows
     // this negative, and a negative allowance is not a number — zero is.
     let rows = if free_rows < 0 { 0 } else { free_rows }
     let want = if root {
-        MAPPINGS.capacity()
+        mappings().capacity()
     } else {
         child_quota_default(QuotaKind.Mapping) as Int
     }
@@ -1268,10 +1272,42 @@ extension MemorySlot {
     }
 }
 
+/// The Memory table: the slab, reached only by a `MemoryIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct MemoryTable {
+    private slab: Slab<MemorySlot, MAX_MEMORIES>,
+}
+
+extension MemoryTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: MemoryIndex) borrows -> &var MemorySlot {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<MemorySlot>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
 // `MAX_MEMORIES` is the length of the inline extent; donated extents add slots.
 // A Memory slot is the object: donating slots raises how many regions can exist
 // at once without adding a byte to any pool.
-public(package) unsafe static var MEMORIES: Slab<MemorySlot, MAX_MEMORIES> = Slab<MemorySlot, MAX_MEMORIES>(
+unsafe static var MEMORIES: MemoryTable = MemoryTable(slab: Slab<MemorySlot, MAX_MEMORIES>(
     inline: [MemorySlot(state: SlotState.Free, process: 0, base: 0, len: 0,
                         refs: 0, maps: 0, pool: NO_MEMORY, granularity: 0,
                         parent: NO_MEMORY, lent_base: 0, lent_len: 0,
@@ -1283,17 +1319,23 @@ public(package) unsafe static var MEMORIES: Slab<MemorySlot, MAX_MEMORIES> = Sla
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_MEMORIES)
+    total: MAX_MEMORIES))
+
+/// The Memory table, lent whole: the one function that names `MEMORIES`,
+/// on `process_records()`'s terms.
+public(package) func memories() unsafe sync borrows(sync, MEMORIES) -> &var MemoryTable {
+    lend MEMORIES
+}
 
 /// Take a free Memory slot, or `NO_MEMORY` when the slab is full.
-public(package) func alloc_memory() unsafe -> Int {
-    var i: Int = 0
-    while i < MEMORIES.capacity() {
-        match MEMORIES[i].state {
+public(package) func alloc_memory() -> MemoryIndex {
+    var i = MemoryIndex(0)
+    while i < memories().capacity() {
+        match memories().at(i).state {
             case Free -> { return i },
             case Live -> {},
         }
-        i = i + 1
+        i = MemoryIndex(i + 1)
     }
     NO_MEMORY
 }
@@ -1348,39 +1390,78 @@ public(package) struct FreeRange {
     public(package) next: Int,
 }
 
+/// The free-range table: the slab, reached only by a `FreeRangeIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct FreeRangeTable {
+    private slab: Slab<FreeRange, MAX_FREE_RANGES>,
+}
+
+extension FreeRangeTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: FreeRangeIndex) borrows -> &var FreeRange {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<FreeRange>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
 // A donatable slab: a returned range that touches neither a free neighbour nor
 // the frontier and finds no node is lost to its pool, because release is
 // infallible. Donating nodes lets the same release find a node and the bytes
 // come home.
 //
-// It is `public(package)` because the donation dispatch names every donatable
-// slab in one `match` and sits above `waitables`, so it cannot live in this
-// file.
-public(package) unsafe static var FREE_RANGES: Slab<FreeRange, MAX_FREE_RANGES> = Slab<FreeRange, MAX_FREE_RANGES>(
+// `free_ranges()` is `public(package)` because the donation dispatch names
+// every donatable slab in one `match` and sits above `waitables`, so it cannot
+// live in this file.
+unsafe static var FREE_RANGES: FreeRangeTable = FreeRangeTable(slab: Slab<FreeRange, MAX_FREE_RANGES>(
     inline: [FreeRange(state: SlotState.Free, base: 0, len: 0,
                        next: 0); MAX_FREE_RANGES],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_FREE_RANGES)
+    total: MAX_FREE_RANGES))
+
+/// The free-range table, lent whole: the one function that names `FREE_RANGES`,
+/// on `process_records()`'s terms.
+public(package) func free_ranges() unsafe sync borrows(sync, FREE_RANGES) -> &var FreeRangeTable {
+    lend FREE_RANGES
+}
 
 /// Take a free node, or `NO_FREE_RANGE` when the slab is full.
-func alloc_free_range() unsafe -> Int {
-    var i: Int = 0
-    while i < FREE_RANGES.capacity() {
-        match FREE_RANGES[i].state {
+func alloc_free_range() -> FreeRangeIndex {
+    var i = FreeRangeIndex(0)
+    while i < free_ranges().capacity() {
+        match free_ranges().at(i).state {
             case Free -> { return i },
             case Live -> {},
         }
-        i = i + 1
+        i = FreeRangeIndex(i + 1)
     }
     NO_FREE_RANGE
 }
 
 /// Give one node back.
-func free_free_range(n: Int) unsafe {
-    FREE_RANGES[n] = FreeRange(state: SlotState.Free, base: 0, len: 0, next: 0)
+func free_free_range(n: FreeRangeIndex) unsafe {
+    free_ranges().at(n) = FreeRange(state: SlotState.Free, base: 0, len: 0,
+                                    next: 0)
 }
 
 /// The longest part of `[base, base + len)` that starts and ends on multiples
@@ -1404,18 +1485,23 @@ func aligned_run(base: UInt, len: UInt, g: UInt) -> UInt {
 /// One walk of the free list, bounded by the node slab's capacity, the walk
 /// `pool_can_serve` makes. Bytes lost for want of a node are on no list and
 /// are not counted, and nothing out on loan is.
-public(package) func pool_available(pool: Int, g: UInt) unsafe -> (UInt, UInt) {
-    var total = aligned_run(MEMORIES[pool].base, MEMORIES[pool].len, g)
+public(package) func pool_available(pool: MemoryIndex, g: UInt) -> (UInt, UInt) {
+    let (frontier, head) = borrow var m = memories().at(pool) {
+        (aligned_run(m.base, m.len, g), m.free_head)
+    }
+    var total = frontier
     var largest = total
-    var cur = MEMORIES[pool].free_head
+    var cur = head
     while cur != 0 {
-        let n = cur - 1
-        let run = aligned_run(FREE_RANGES[n].base, FREE_RANGES[n].len, g)
+        let n = FreeRangeIndex(cur - 1)
+        let (run, after) = borrow var node = free_ranges().at(n) {
+            (aligned_run(node.base, node.len, g), node.next)
+        }
         total = total + run
         if run > largest {
             largest = run
         }
-        cur = FREE_RANGES[n].next
+        cur = after
     }
     (total, largest)
 }
@@ -1428,9 +1514,9 @@ public(package) func pool_available(pool: Int, g: UInt) unsafe -> (UInt, UInt) {
 /// out `len` bytes in one range, which is what an allocation is, not whether
 /// it holds that many in total. Two non-adjacent halves of the ask answer no:
 /// that is fragmentation rather than exhaustion.
-public(package) func pool_can_serve(pool: Int, len: UInt,
-                                    from: AllocateFrom) unsafe -> Bool {
-    if MEMORIES[pool].len >= len {
+public(package) func pool_can_serve(pool: MemoryIndex, len: UInt,
+                                    from: AllocateFrom) -> Bool {
+    if memories().at(pool).len >= len {
         return true
     }
     match from {
@@ -1438,13 +1524,13 @@ public(package) func pool_can_serve(pool: Int, len: UInt,
         case Any -> {},
         case Back -> {},
     }
-    var cur = MEMORIES[pool].free_head
+    var cur = memories().at(pool).free_head
     while cur != 0 {
-        let n = cur - 1
-        if FREE_RANGES[n].len >= len {
+        let n = FreeRangeIndex(cur - 1)
+        if free_ranges().at(n).len >= len {
             return true
         }
-        cur = FREE_RANGES[n].next
+        cur = free_ranges().at(n).next
     }
     false
 }
@@ -1461,36 +1547,41 @@ public(package) func pool_can_serve(pool: Int, len: UInt,
 /// The caller has asked `pool_can_serve` and been told yes. A wall reached with
 /// the check passed is the kernel's bug, so it stops the machine rather than
 /// inventing a status.
-public(package) func pool_cut(pool: Int, len: UInt,
+public(package) func pool_cut(pool: MemoryIndex, len: UInt,
                               from: AllocateFrom) unsafe -> UInt {
     let base = match from {
         case Any -> pool_cut_first_fit(pool, len),
         case Front -> pool_cut_frontier(pool, len, false),
         case Back -> pool_cut_last_fit(pool, len),
     }
-    MEMORIES[pool].out_bytes = MEMORIES[pool].out_bytes + len
+    borrow var m = memories().at(pool) {
+        m.out_bytes = m.out_bytes + len
+    }
     base
 }
 
 /// The front of the first range on pool `pool`'s list that holds `len`, else
 /// the front of its frontier.
-func pool_cut_first_fit(pool: Int, len: UInt) unsafe -> UInt {
-    var prev: Int = NO_FREE_RANGE
-    var cur = MEMORIES[pool].free_head
+func pool_cut_first_fit(pool: MemoryIndex, len: UInt) unsafe -> UInt {
+    var prev = NO_FREE_RANGE
+    var cur = memories().at(pool).free_head
     while cur != 0 {
-        let n = cur - 1
-        if FREE_RANGES[n].len >= len {
+        let n = FreeRangeIndex(cur - 1)
+        if free_ranges().at(n).len >= len {
             // The front of the hole, as the cursor hands out its own front.
-            let base = FREE_RANGES[n].base
-            FREE_RANGES[n].base = base + len
-            FREE_RANGES[n].len = FREE_RANGES[n].len - len
-            if FREE_RANGES[n].len == 0 {
+            let (base, emptied) = borrow var node = free_ranges().at(n) {
+                let base = node.base
+                node.base = base + len
+                node.len = node.len - len
+                (base, node.len == 0)
+            }
+            if emptied {
                 pool_unlink_range(pool, prev, n)
             }
             return base
         }
         prev = n
-        cur = FREE_RANGES[n].next
+        cur = free_ranges().at(n).next
     }
     pool_cut_frontier(pool, len, false)
 }
@@ -1500,26 +1591,28 @@ func pool_cut_first_fit(pool: Int, len: UInt) unsafe -> UInt {
 ///
 /// The list is sorted by base, so the last range that holds `len` is the
 /// highest. Cutting from a range's top only shortens it, so it needs no node.
-func pool_cut_last_fit(pool: Int, len: UInt) unsafe -> UInt {
-    var prev: Int = NO_FREE_RANGE
-    var fit: Int = NO_FREE_RANGE
-    var fit_prev: Int = NO_FREE_RANGE
-    var cur = MEMORIES[pool].free_head
+func pool_cut_last_fit(pool: MemoryIndex, len: UInt) unsafe -> UInt {
+    var prev = NO_FREE_RANGE
+    var fit = NO_FREE_RANGE
+    var fit_prev = NO_FREE_RANGE
+    var cur = memories().at(pool).free_head
     while cur != 0 {
-        let n = cur - 1
-        if FREE_RANGES[n].len >= len {
+        let n = FreeRangeIndex(cur - 1)
+        if free_ranges().at(n).len >= len {
             fit = n
             fit_prev = prev
         }
         prev = n
-        cur = FREE_RANGES[n].next
+        cur = free_ranges().at(n).next
     }
     if fit == NO_FREE_RANGE {
         return pool_cut_frontier(pool, len, true)
     }
-    FREE_RANGES[fit].len = FREE_RANGES[fit].len - len
-    let base = FREE_RANGES[fit].base + FREE_RANGES[fit].len
-    if FREE_RANGES[fit].len == 0 {
+    let (base, emptied) = borrow var node = free_ranges().at(fit) {
+        node.len = node.len - len
+        (node.base + node.len, node.len == 0)
+    }
+    if emptied {
         pool_unlink_range(pool, fit_prev, fit)
     }
     base
@@ -1527,29 +1620,32 @@ func pool_cut_last_fit(pool: Int, len: UInt) unsafe -> UInt {
 
 /// `len` bytes off pool `pool`'s unspent frontier: off its top when `top`,
 /// otherwise off its front.
-func pool_cut_frontier(pool: Int, len: UInt, top: Bool) unsafe -> UInt {
-    if MEMORIES[pool].len < len {
+func pool_cut_frontier(pool: MemoryIndex, len: UInt, top: Bool) unsafe -> UInt {
+    if memories().at(pool).len < len {
         fatal_kernel("an allocation cut bytes its pool does not have", len)
         // `fatal_kernel` stops the machine but is not declared `-> Never`, so
         // the scope has to exit itself.
         return 0
     }
-    MEMORIES[pool].len = MEMORIES[pool].len - len
-    if top {
-        return MEMORIES[pool].base + MEMORIES[pool].len
+    borrow var m = memories().at(pool) {
+        m.len = m.len - len
+        if top {
+            return m.base + m.len
+        }
+        let base = m.base
+        m.base = base + len
+        base
     }
-    let base = MEMORIES[pool].base
-    MEMORIES[pool].base = base + len
-    base
 }
 
 /// Take node `n` off pool `pool`'s list, where `prev` is the node before it
 /// (`NO_FREE_RANGE` when `n` is the head), and give it back to the slab.
-func pool_unlink_range(pool: Int, prev: Int, n: Int) unsafe {
+func pool_unlink_range(pool: MemoryIndex, prev: FreeRangeIndex,
+                       n: FreeRangeIndex) unsafe {
     if prev == NO_FREE_RANGE {
-        MEMORIES[pool].free_head = FREE_RANGES[n].next
+        memories().at(pool).free_head = free_ranges().at(n).next
     } else {
-        FREE_RANGES[prev].next = FREE_RANGES[n].next
+        free_ranges().at(prev).next = free_ranges().at(n).next
     }
     free_free_range(n)
 }
@@ -1563,40 +1659,45 @@ func pool_unlink_range(pool: Int, prev: Int, n: Int) unsafe {
 /// fragmented, not as long as it is busy. A range that touches the frontier
 /// never reaches here (`pool_return` folds it in first), so the neighbour
 /// above is always a node.
-func pool_insert_range(pool: Int, base: UInt, len: UInt) unsafe {
-    var prev: Int = NO_FREE_RANGE
-    var cur = MEMORIES[pool].free_head
+func pool_insert_range(pool: MemoryIndex, base: UInt, len: UInt) unsafe {
+    var prev = NO_FREE_RANGE
+    var cur = memories().at(pool).free_head
     while cur != 0 {
-        let n = cur - 1
-        if FREE_RANGES[n].base > base {
+        let n = FreeRangeIndex(cur - 1)
+        if free_ranges().at(n).base > base {
             break
         }
         prev = n
-        cur = FREE_RANGES[n].next
+        cur = free_ranges().at(n).next
     }
-    let next = if cur == 0 { NO_FREE_RANGE } else { cur - 1 }
+    let next = if cur == 0 { NO_FREE_RANGE } else { FreeRangeIndex(cur - 1) }
 
     var b = base
     var l = len
-    var into: Int = NO_FREE_RANGE
+    var into = NO_FREE_RANGE
     if prev != NO_FREE_RANGE {
-        if FREE_RANGES[prev].base + FREE_RANGES[prev].len == b {
-            FREE_RANGES[prev].len = FREE_RANGES[prev].len + l
-            b = FREE_RANGES[prev].base
-            l = FREE_RANGES[prev].len
-            into = prev
+        borrow var below = free_ranges().at(prev) {
+            if below.base + below.len == b {
+                below.len = below.len + l
+                b = below.base
+                l = below.len
+                into = prev
+            }
         }
     }
     if next != NO_FREE_RANGE {
-        if b + l == FREE_RANGES[next].base {
+        if b + l == free_ranges().at(next).base {
             if into == NO_FREE_RANGE {
-                FREE_RANGES[next].base = b
-                FREE_RANGES[next].len = FREE_RANGES[next].len + l
+                borrow var above = free_ranges().at(next) {
+                    above.base = b
+                    above.len = above.len + l
+                }
                 into = next
             } else {
                 // Three into one; the node in the middle comes back.
-                FREE_RANGES[into].len = FREE_RANGES[into].len + FREE_RANGES[next].len
-                FREE_RANGES[into].next = FREE_RANGES[next].next
+                free_ranges().at(into).len = (free_ranges().at(into).len
+                                              + free_ranges().at(next).len)
+                free_ranges().at(into).next = free_ranges().at(next).next
                 free_free_range(next)
             }
         }
@@ -1613,11 +1714,12 @@ func pool_insert_range(pool: Int, base: UInt, len: UInt) unsafe {
         // falling by their length.
         return
     }
-    FREE_RANGES[n] = FreeRange(state: SlotState.Live, base: b, len: l, next: cur)
+    free_ranges().at(n) = FreeRange(state: SlotState.Live, base: b, len: l,
+                                    next: cur)
     if prev == NO_FREE_RANGE {
-        MEMORIES[pool].free_head = n + 1
+        memories().at(pool).free_head = n + 1
     } else {
-        FREE_RANGES[prev].next = n + 1
+        free_ranges().at(prev).next = n + 1
     }
 }
 
@@ -1631,22 +1733,28 @@ func pool_insert_range(pool: Int, base: UInt, len: UInt) unsafe {
 /// node above is looked for. The coalescing invariant leaves no two free
 /// ranges adjacent, so the node beyond one just absorbed cannot also be
 /// touching.
-func pool_fold_frontier(pool: Int) unsafe {
-    var prev: Int = NO_FREE_RANGE
-    var cur = MEMORIES[pool].free_head
+func pool_fold_frontier(pool: MemoryIndex) unsafe {
+    var prev = NO_FREE_RANGE
+    var cur = memories().at(pool).free_head
     while cur != 0 {
-        let n = cur - 1
-        let next = FREE_RANGES[n].next
-        let top = MEMORIES[pool].base + MEMORIES[pool].len
-        if FREE_RANGES[n].base > top {
-            return
+        let n = FreeRangeIndex(cur - 1)
+        let (next, below, above) = borrow var m = memories().at(pool), var fr = free_ranges().at(n) {
+            let top = m.base + m.len
+            if fr.base > top {
+                return
+            }
+            (fr.next, fr.base + fr.len == m.base, fr.base == top)
         }
-        if FREE_RANGES[n].base + FREE_RANGES[n].len == MEMORIES[pool].base {
-            MEMORIES[pool].base = FREE_RANGES[n].base
-            MEMORIES[pool].len = MEMORIES[pool].len + FREE_RANGES[n].len
+        if below {
+            borrow var m = memories().at(pool), var fr = free_ranges().at(n) {
+                m.base = fr.base
+                m.len = m.len + fr.len
+            }
             pool_unlink_range(pool, prev, n)
-        } else if FREE_RANGES[n].base == top {
-            MEMORIES[pool].len = MEMORIES[pool].len + FREE_RANGES[n].len
+        } else if above {
+            borrow var m = memories().at(pool), var fr = free_ranges().at(n) {
+                m.len = m.len + fr.len
+            }
             pool_unlink_range(pool, prev, n)
         } else {
             prev = n
@@ -1667,12 +1775,12 @@ func pool_fold_frontier(pool: Int) unsafe {
 /// one now touches the frontier. Any other range goes on the list, and there
 /// the fold finds nothing to do: that range does not touch the frontier, and
 /// between two calls here no listed range does.
-func pool_return(pool: Int, base: UInt, len: UInt) unsafe {
+func pool_return(pool: MemoryIndex, base: UInt, len: UInt) unsafe {
     // A pool that is not there is a kernel bug, not a case to handle: a pool's
     // own release refuses while any of its bytes are out (see
     // `memory_release_if_idle`), so every live back-reference names a live
     // pool.
-    match MEMORIES[pool].state {
+    match memories().at(pool).state {
         case Live -> {},
         case Free -> {
             fatal_kernel("a region returned its range to a pool that is gone",
@@ -1680,17 +1788,24 @@ func pool_return(pool: Int, base: UInt, len: UInt) unsafe {
             return
         },
     }
-    if MEMORIES[pool].out_bytes < len {
+    if memories().at(pool).out_bytes < len {
         fatal_kernel("a pool got back more bytes than it ever lent", len)
         return
     }
-    MEMORIES[pool].out_bytes = MEMORIES[pool].out_bytes - len
-    if base + len == MEMORIES[pool].base {
-        MEMORIES[pool].base = base
-        MEMORIES[pool].len = MEMORIES[pool].len + len
-    } else if base == MEMORIES[pool].base + MEMORIES[pool].len {
-        MEMORIES[pool].len = MEMORIES[pool].len + len
-    } else {
+    let joined = borrow var m = memories().at(pool) {
+        m.out_bytes = m.out_bytes - len
+        if base + len == m.base {
+            m.base = base
+            m.len = m.len + len
+            true
+        } else if base == m.base + m.len {
+            m.len = m.len + len
+            true
+        } else {
+            false
+        }
+    }
+    if not joined {
         pool_insert_range(pool, base, len)
     }
     pool_fold_frontier(pool)
@@ -1700,15 +1815,15 @@ func pool_return(pool: Int, base: UInt, len: UInt) unsafe {
 ///
 /// Reached only when the pool itself is going. The bytes those nodes described
 /// die with the pool.
-func pool_drop_nodes(pool: Int) unsafe {
-    var cur = MEMORIES[pool].free_head
+func pool_drop_nodes(pool: MemoryIndex) unsafe {
+    var cur = memories().at(pool).free_head
     while cur != 0 {
-        let n = cur - 1
-        let next = FREE_RANGES[n].next
+        let n = FreeRangeIndex(cur - 1)
+        let next = free_ranges().at(n).next
         free_free_range(n)
         cur = next
     }
-    MEMORIES[pool].free_head = 0
+    memories().at(pool).free_head = 0
 }
 
 /// A grant row now names region `region`. Count it.
@@ -1718,60 +1833,72 @@ func pool_drop_nodes(pool: Int) unsafe {
 /// call sites in `process` unconditional. A child's image rows name the
 /// regions they grant: its destination for the copied segments and the stack,
 /// its image for the segments used in place.
-public(package) func ref_region_row(region: Int) unsafe {
+public(package) func ref_region_row(region: MemoryIndex) unsafe {
     if region == NO_MEMORY {
         return
     }
-    MEMORIES[region].maps = MEMORIES[region].maps + 1
+    borrow var r = memories().at(region) {
+        r.maps = r.maps + 1
+    }
 }
 
 /// A grant row that named region `region` is gone, from an `Unmap` or from the
 /// target's teardown. Count it out, and release the region if that was its
 /// second zero.
-public(package) func unref_region_row(region: Int) unsafe {
+public(package) func unref_region_row(region: MemoryIndex) unsafe {
     if region == NO_MEMORY {
         return
     }
-    if MEMORIES[region].maps == 0 {
+    if memories().at(region).maps == 0 {
         // Invariant: a region does not free while a row names it, so no row can
         // outlive the slot it points at and be found here.
         fatal_kernel("a grant row was removed from a region with no rows",
                      region as UInt)
         return
     }
-    MEMORIES[region].maps = MEMORIES[region].maps - 1
+    borrow var r = memories().at(region) {
+        r.maps = r.maps - 1
+    }
     memory_release_if_idle(region)
 }
 
 /// Count the pinned allocation `slot`, whose last name has just gone, in its
 /// pool's quarantined bytes. The release reaches this once: after it nothing
 /// names the slot, so nothing releases it again.
-func memory_quarantine(slot: Int) unsafe {
-    let pool = MEMORIES[slot].pool
+func memory_quarantine(slot: MemoryIndex) {
+    let pool = MemoryIndex(memories().at(slot).pool)
     if pool != NO_MEMORY {
-        MEMORIES[pool].quarantined_bytes = (MEMORIES[pool].quarantined_bytes
-                                            + MEMORIES[slot].len)
+        let len = memories().at(slot).len
+        borrow var p = memories().at(pool) {
+            p.quarantined_bytes = p.quarantined_bytes + len
+        }
     }
 }
 
 /// Count `slot` in its pool's pinned bytes, or take it out of them: the pool's
 /// side of `MemoryOp.Pin` and `MemoryOp.Unpin`.
-public(package) func memory_pin_account(slot: Int, pinning: Bool) unsafe {
-    let pool = MEMORIES[slot].pool
-    let len = MEMORIES[slot].len
+public(package) func memory_pin_account(slot: MemoryIndex,
+                                        pinning: Bool) {
+    let (pool, len) = borrow var s = memories().at(slot) {
+        (MemoryIndex(s.pool), s.len)
+    }
     if pinning {
         if pool != NO_MEMORY {
-            MEMORIES[pool].pinned_bytes = MEMORIES[pool].pinned_bytes + len
+            borrow var p = memories().at(pool) {
+                p.pinned_bytes = p.pinned_bytes + len
+            }
         }
         return
     }
     if pool != NO_MEMORY {
-        if MEMORIES[pool].pinned_bytes < len {
+        if memories().at(pool).pinned_bytes < len {
             fatal_kernel("an unpin lowered a pool's pinned bytes below zero",
                          pool as UInt)
             return
         }
-        MEMORIES[pool].pinned_bytes = MEMORIES[pool].pinned_bytes - len
+        borrow var p = memories().at(pool) {
+            p.pinned_bytes = p.pinned_bytes - len
+        }
     }
 }
 
@@ -1808,34 +1935,39 @@ public(package) func memory_pin_account(slot: Int, pinning: Bool) unsafe {
 /// minted at boot with no `parent`, so the walk ends at the first pool it
 /// reaches. An allocation minted at boot names no pool, so its bytes go nowhere
 /// and the walk ends with it.
-public(package) func memory_release_if_idle(slot: Int) unsafe {
+public(package) func memory_release_if_idle(slot: MemoryIndex) unsafe {
     var at = slot
     while {
-        match MEMORIES[at].state {
-            case Free -> { return },
-            case Live -> {},
+        let (pinned, pool) = borrow var r = memories().at(at) {
+            match r.state {
+                case Free -> { return },
+                case Live -> {},
+            }
+            if r.refs != 0 {
+                return
+            }
+            if r.maps != 0 {
+                return
+            }
+            (r.pinned, MemoryIndex(r.pool))
         }
-        if MEMORIES[at].refs != 0 {
-            return
-        }
-        if MEMORIES[at].maps != 0 {
-            return
-        }
-        if MEMORIES[at].pinned {
+        if pinned {
             // Nothing names it any more: it is quarantined, once.
             memory_quarantine(at)
             return
         }
-        let pool = MEMORIES[at].pool
         var next = pool
         if pool == at {
-            if MEMORIES[at].out_bytes != 0 {
+            if memories().at(at).out_bytes != 0 {
                 return
             }
             pool_drop_nodes(at)
-            next = MEMORIES[at].parent
+            let (parent, lent_base, lent_len) = borrow var r = memories().at(at) {
+                (MemoryIndex(r.parent), r.lent_base, r.lent_len)
+            }
+            next = parent
             if next != NO_MEMORY {
-                pool_return(next, MEMORIES[at].lent_base, MEMORIES[at].lent_len)
+                pool_return(next, lent_base, lent_len)
             }
         } else {
             // The row is already gone by the time the bytes move, and the order
@@ -1844,11 +1976,17 @@ public(package) func memory_release_if_idle(slot: Int) unsafe {
             // be handed to a new owner while a domain still grants it to the
             // old one.
             if pool != NO_MEMORY {
-                pool_return(pool, MEMORIES[at].base, MEMORIES[at].len)
+                let (base, len) = borrow var r = memories().at(at) {
+                    (r.base, r.len)
+                }
+                pool_return(pool, base, len)
             }
         }
-        let owner = MEMORIES[at].process
-        MEMORIES[at] = MemorySlot.vacant()
+        let owner = borrow var r = memories().at(at) {
+            let owner = r.process
+            r = MemorySlot.vacant()
+            owner
+        }
         credit_shared(owner, QuotaKind.Memory)
         if next == NO_MEMORY {
             return
@@ -1877,12 +2015,15 @@ public(package) func memory_release_if_idle(slot: Int) unsafe {
 /// There is no `refs`/`maps` test here and there must not be: the caller
 /// checked both, and reaching this function is the statement that the region is
 /// the kernel's.
-public(package) func memory_retire_donated(slot: Int) unsafe {
-    if MEMORIES[slot].pool == slot {
+public(package) func memory_retire_donated(slot: MemoryIndex) unsafe {
+    if memories().at(slot).pool == slot {
         pool_drop_nodes(slot)
     }
-    let owner = MEMORIES[slot].process
-    MEMORIES[slot] = MemorySlot.vacant()
+    let owner = borrow var r = memories().at(slot) {
+        let owner = r.process
+        r = MemorySlot.vacant()
+        owner
+    }
     credit_shared(owner, QuotaKind.Memory)
 }
 
@@ -1910,27 +2051,65 @@ public(package) struct IoMemorySlot {
     public(package) refs: UInt16,
 }
 
+/// The IoMemory table: the slab, reached only by an `IoMemoryIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct IoMemoryTable {
+    private slab: Slab<IoMemorySlot, MAX_IOMEMORIES>,
+}
+
+extension IoMemoryTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: IoMemoryIndex) borrows -> &var IoMemorySlot {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<IoMemorySlot>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
 // Donated extents add slots, not device windows: the floor was chosen against
 // the number of windows a board has, so donating buys a machine that carves one
 // peripheral into many views, not one with more peripherals.
-public(package) unsafe static var IOMEMORIES: Slab<IoMemorySlot, MAX_IOMEMORIES> = Slab<IoMemorySlot, MAX_IOMEMORIES>(
+unsafe static var IOMEMORIES: IoMemoryTable = IoMemoryTable(slab: Slab<IoMemorySlot, MAX_IOMEMORIES>(
     inline: [IoMemorySlot(state: SlotState.Free, process: 0, base: 0, len: 0,
                           refs: 0); MAX_IOMEMORIES],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_IOMEMORIES)
+    total: MAX_IOMEMORIES))
+
+/// The IoMemory table, lent whole: the one function that names `IOMEMORIES`,
+/// on `process_records()`'s terms.
+public(package) func iomemories() unsafe sync borrows(sync, IOMEMORIES) -> &var IoMemoryTable {
+    lend IOMEMORIES
+}
 
 /// Take a free IoMemory slot, or `NO_IOMEMORY` when the slab is full.
-public(package) func alloc_iomemory() unsafe -> Int {
-    var i: Int = 0
-    while i < IOMEMORIES.capacity() {
-        match IOMEMORIES[i].state {
+public(package) func alloc_iomemory() -> IoMemoryIndex {
+    var i = IoMemoryIndex(0)
+    while i < iomemories().capacity() {
+        match iomemories().at(i).state {
             case Free -> { return i },
             case Live -> {},
         }
-        i = i + 1
+        i = IoMemoryIndex(i + 1)
     }
     NO_IOMEMORY
 }
@@ -1998,27 +2177,65 @@ public(package) struct MappingSlot {
     public(package) refs: UInt16,
 }
 
+/// The Mapping table: the slab, reached only by a `MappingIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct MappingTable {
+    private slab: Slab<MappingSlot, MAX_MAPPINGS>,
+}
+
+extension MappingTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: MappingIndex) borrows -> &var MappingSlot {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<MappingSlot>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
 // Donated extents let more mappings exist across processes; they do not let one
 // process install more, because the rows are a per-domain hardware budget
 // (`hal.GRANT_ROW_BUDGET`) that no donation touches.
-public(package) unsafe static var MAPPINGS: Slab<MappingSlot, MAX_MAPPINGS> = Slab<MappingSlot, MAX_MAPPINGS>(
+unsafe static var MAPPINGS: MappingTable = MappingTable(slab: Slab<MappingSlot, MAX_MAPPINGS>(
     inline: [MappingSlot(state: SlotState.Free, process: 0, target: 0,
                          row: NO_ROW, refs: 0); MAX_MAPPINGS],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_MAPPINGS)
+    total: MAX_MAPPINGS))
+
+/// The Mapping table, lent whole: the one function that names `MAPPINGS`,
+/// on `process_records()`'s terms.
+public(package) func mappings() unsafe sync borrows(sync, MAPPINGS) -> &var MappingTable {
+    lend MAPPINGS
+}
 
 /// Take a free Mapping slot, or `NO_MAPPING` when the slab is full.
-public(package) func alloc_mapping() unsafe -> Int {
-    var i: Int = 0
-    while i < MAPPINGS.capacity() {
-        match MAPPINGS[i].state {
+public(package) func alloc_mapping() -> MappingIndex {
+    var i = MappingIndex(0)
+    while i < mappings().capacity() {
+        match mappings().at(i).state {
             case Free -> { return i },
             case Live -> {},
         }
-        i = i + 1
+        i = MappingIndex(i + 1)
     }
     NO_MAPPING
 }
@@ -2030,18 +2247,21 @@ public(package) func alloc_mapping() unsafe -> Int {
 /// This is the only index-sensitive fixup in the kernel: `load_domain` is the
 /// one place a row's position means anything to the hardware, and this slab is
 /// the one place a position is remembered across a syscall.
-public(package) func compact_mapping_rows(target: Int, removed: Int) unsafe {
-    var i: Int = 0
-    while i < MAPPINGS.capacity() {
-        match MAPPINGS[i].state {
-            case Live -> {
-                if MAPPINGS[i].target == target && MAPPINGS[i].row > removed {
-                    MAPPINGS[i].row = MAPPINGS[i].row - 1
-                }
-            },
-            case Free -> {},
+public(package) func compact_mapping_rows(target: ProcessIndex,
+                                          removed: Int) unsafe {
+    var i = MappingIndex(0)
+    while i < mappings().capacity() {
+        borrow var m = mappings().at(i) {
+            match m.state {
+                case Live -> {
+                    if m.target == target && m.row > removed {
+                        m.row = m.row - 1
+                    }
+                },
+                case Free -> {},
+            }
         }
-        i = i + 1
+        i = MappingIndex(i + 1)
     }
 }
 

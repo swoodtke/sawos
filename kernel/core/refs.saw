@@ -82,7 +82,8 @@ import sosabi.{EventMode, FaultReason, NO_HANDLE, CALL_NOT_STAGED, ObjType,
                rights_allow_transfer,
                pipe_msg_record_bytes, wait_meta_end_bytes, wait_prefix_bytes,
                wait_record_bytes}
-import kcore.limits.{MAX_IOMEMORIES, MAX_MEMORIES,
+import kcore.limits.{IoMemoryIndex, MAX_IOMEMORIES, MAX_MEMORIES,
+                     MappingIndex, MemoryIndex,
                      NO_PROCESS, NO_THREAD, PIPE_INFLIGHT, ProcessIndex,
                      ThreadIndex}
 import kcore.diag.{ExitCode, fatal, fatal_kernel}
@@ -97,10 +98,10 @@ import kcore.objects.{
     ExchangeState,
     StagedRef,
     StagedRefs,
-    IOMEMORIES,
+    iomemories,
     IoMemorySlot,
-    MAPPINGS,
-    MEMORIES,
+    mappings,
+    memories,
     MappingSlot,
     NO_EXCHANGE,
     NO_ROW,
@@ -182,12 +183,28 @@ public(package) func ref_object(kind: ObjType, slot: Int) unsafe {
         case Waiter -> { WAITERS[slot].refs = WAITERS[slot].refs + 1 },
         case Interrupt -> { INTERRUPTS[slot].refs = INTERRUPTS[slot].refs + 1 },
         case Timer -> { TIMERS[slot].refs = TIMERS[slot].refs + 1 },
-        case Memory -> { MEMORIES[slot].refs = MEMORIES[slot].refs + 1 },
+        case Memory -> {
+            borrow var r = memories().at(MemoryIndex(slot)) {
+                r.refs = r.refs + 1
+            }
+        },
         // A pool and an allocation count on the same column of one slab: a
         // pool's slot is a Memory slot.
-        case Pool -> { MEMORIES[slot].refs = MEMORIES[slot].refs + 1 },
-        case IoMemory -> { IOMEMORIES[slot].refs = IOMEMORIES[slot].refs + 1 },
-        case Mapping -> { MAPPINGS[slot].refs = MAPPINGS[slot].refs + 1 },
+        case Pool -> {
+            borrow var r = memories().at(MemoryIndex(slot)) {
+                r.refs = r.refs + 1
+            }
+        },
+        case IoMemory -> {
+            borrow var w = iomemories().at(IoMemoryIndex(slot)) {
+                w.refs = w.refs + 1
+            }
+        },
+        case Mapping -> {
+            borrow var m = mappings().at(MappingIndex(slot)) {
+                m.refs = m.refs + 1
+            }
+        },
         case Process -> {
             borrow var record = process_records().at(ProcessIndex(slot)) {
                 record.refs = record.refs + 1
@@ -298,24 +315,32 @@ public(package) func drop_reference(kind: ObjType, slot: Int) unsafe -> Bool {
             TIMERS[slot].refs == 0
         },
         case Memory -> {
-            if MEMORIES[slot].refs == 0 { return false }
-            MEMORIES[slot].refs = MEMORIES[slot].refs - 1
-            MEMORIES[slot].refs == 0
+            borrow var r = memories().at(MemoryIndex(slot)) {
+                if r.refs == 0 { return false }
+                r.refs = r.refs - 1
+                r.refs == 0
+            }
         },
         case Pool -> {
-            if MEMORIES[slot].refs == 0 { return false }
-            MEMORIES[slot].refs = MEMORIES[slot].refs - 1
-            MEMORIES[slot].refs == 0
+            borrow var r = memories().at(MemoryIndex(slot)) {
+                if r.refs == 0 { return false }
+                r.refs = r.refs - 1
+                r.refs == 0
+            }
         },
         case IoMemory -> {
-            if IOMEMORIES[slot].refs == 0 { return false }
-            IOMEMORIES[slot].refs = IOMEMORIES[slot].refs - 1
-            IOMEMORIES[slot].refs == 0
+            borrow var w = iomemories().at(IoMemoryIndex(slot)) {
+                if w.refs == 0 { return false }
+                w.refs = w.refs - 1
+                w.refs == 0
+            }
         },
         case Mapping -> {
-            if MAPPINGS[slot].refs == 0 { return false }
-            MAPPINGS[slot].refs = MAPPINGS[slot].refs - 1
-            MAPPINGS[slot].refs == 0
+            borrow var m = mappings().at(MappingIndex(slot)) {
+                if m.refs == 0 { return false }
+                m.refs = m.refs - 1
+                m.refs == 0
+            }
         },
         // The pipe arms answer about more than their own column's zero. A
         // connection frees when both ends have gone, so each arm decrements its
@@ -777,20 +802,23 @@ public(package) func free_object(kind: ObjType, slot: Int) unsafe {
             // `unref_region_row` frees it when the last row goes. The callers
             // do not care: `unref_object` and the teardown's release ask
             // nothing about the outcome, since a row is a namer.
-            memory_release_if_idle(slot)
+            memory_release_if_idle(MemoryIndex(slot))
         },
         case Pool -> {
             // A pool frees at its handles' zero only once nothing it allocated
             // is out: its outstanding bytes are its third count, and the last
             // allocation to come home releases it (`memory_release_if_idle`).
-            memory_release_if_idle(slot)
+            memory_release_if_idle(MemoryIndex(slot))
         },
         case IoMemory -> {
             // MMIO is pinned, so this touches no hardware. What actually
             // revokes a driver's reach is the row, and a row is a Mapping.
-            let owner = IOMEMORIES[slot].process
-            IOMEMORIES[slot] = IoMemorySlot(state: SlotState.Free, process: 0,
-                                            base: 0, len: 0, refs: 0)
+            let owner = borrow var w = iomemories().at(IoMemoryIndex(slot)) {
+                let owner = w.process
+                w = IoMemorySlot(state: SlotState.Free, process: 0, base: 0,
+                                 len: 0, refs: 0)
+                owner
+            }
             credit_shared(owner, QuotaKind.IoMemory)
         },
         case Mapping -> {
@@ -807,8 +835,9 @@ public(package) func free_object(kind: ObjType, slot: Int) unsafe {
             // credits it, the target's teardown zeroes it, and a leaked row
             // stays charged while installed. That keeps `quota_used` and
             // `grant_count` in step and `install_row`'s `fatal` unreachable.
-            MAPPINGS[slot] = MappingSlot(state: SlotState.Free, process: 0,
-                                         target: 0, row: NO_ROW, refs: 0)
+            mappings().at(MappingIndex(slot)) = MappingSlot(
+                state: SlotState.Free, process: 0, target: 0, row: NO_ROW,
+                refs: 0)
         },
         case Process -> {
             // A process is a waitable, so reaching zero asserts the same
@@ -932,15 +961,15 @@ public(package) func disown_shared(p: ProcessIndex) unsafe {
         disown_event(e, p)
         e = e + 1
     }
-    var m: Int = 0
-    while m < MEMORIES.capacity() {
+    var m = MemoryIndex(0)
+    while m < memories().capacity() {
         disown_region(m, p)
-        m = m + 1
+        m = MemoryIndex(m + 1)
     }
-    var io: Int = 0
-    while io < IOMEMORIES.capacity() {
+    var io = IoMemoryIndex(0)
+    while io < iomemories().capacity() {
         disown_window(io, p)
-        io = io + 1
+        io = IoMemoryIndex(io + 1)
     }
     var c: Int = 0
     while c < PIPES.capacity() {
@@ -953,12 +982,14 @@ public(package) func disown_shared(p: ProcessIndex) unsafe {
 /// with no handle left may still be live: a mapped region keeps its slot, and
 /// so does a pool with allocations out. A pool is charged as an allocation is,
 /// so this covers both kinds of Memory slot.
-func disown_region(m: Int, p: ProcessIndex) unsafe {
-    match MEMORIES[m].state {
-        case Free -> {},
-        case Live -> {
-            if MEMORIES[m].process == p { MEMORIES[m].process = NO_PROCESS }
-        },
+func disown_region(m: MemoryIndex, p: ProcessIndex) {
+    borrow var r = memories().at(m) {
+        match r.state {
+            case Free -> {},
+            case Live -> {
+                if r.process == p { r.process = NO_PROCESS }
+            },
+        }
     }
 }
 
@@ -973,14 +1004,14 @@ func disown_event(e: Int, p: ProcessIndex) unsafe {
 }
 
 /// Disown window `io` if dying process `p` is still charged for it.
-func disown_window(io: Int, p: ProcessIndex) unsafe {
-    match IOMEMORIES[io].state {
-        case Free -> {},
-        case Live -> {
-            if IOMEMORIES[io].process == p {
-                IOMEMORIES[io].process = NO_PROCESS
-            }
-        },
+func disown_window(io: IoMemoryIndex, p: ProcessIndex) {
+    borrow var w = iomemories().at(io) {
+        match w.state {
+            case Free -> {},
+            case Live -> {
+                if w.process == p { w.process = NO_PROCESS }
+            },
+        }
     }
 }
 
