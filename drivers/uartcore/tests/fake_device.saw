@@ -4,10 +4,11 @@
 // programmed or the cause enabled with it already below), reported only
 // while enabled, and held until cleared; the receive cause is set by an
 // arriving byte (and by its idle timeout, which a knob turns off); a byte
-// that finds the receive FIFO full is dropped with the overrun cause raised;
-// the error causes hold until cleared. `arm` runs an action at the start of
-// a chosen call. Then the one way a test breaks it that touches the core: a
-// transmit count that lags.
+// that finds the receive FIFO full is dropped with the overrun cause raised,
+// or, in the overwriting FIFO, stored over the oldest unread slot; a discard
+// empties the FIFO; the error causes hold until cleared. `arm` runs an
+// action at the start of a chosen call. Then the one way a test breaks it
+// that touches the core: a transmit count that lags.
 
 import uartcore.{EV_OVERRUN, EV_PARITY, EV_RX, EV_TX, UartDevice}
 import uartcore.bench.{Bench}
@@ -95,6 +96,28 @@ func overrun_and_errors() {
     check((u.events() & EV_PARITY) != 0, "an error is reported")
     u.clear_events(EV_PARITY | EV_OVERRUN)
     check((u.events() & (EV_PARITY | EV_OVERRUN)) == 0, "until it is cleared")
+    check(u.rx_pop() == 0 && u.rx_pop() == 1, "the dropped byte left the FIFO whole")
+    check(u.discard_rx() == 126 && u.rx_count() == 0, "a discard empties it")
+    u.feed(9)
+    check(u.rx_count() == 1 && u.rx_pop() == 9, "and the next byte is the first")
+}
+
+/// The overwriting FIFO: a byte that finds it full is stored over the
+/// oldest unread slot and the count stays full, so the pops return the
+/// newest bytes ahead of the older ones.
+func overwriting_fifo() {
+    var u = FakeUart.overwriting()
+    u.feed_run(0, 128)
+    u.feed_run(200, 3)
+    check((u.events() & EV_OVERRUN) != 0, "an overflow raises the overrun")
+    check(u.rx_count() == 128, "the count stays full")
+    check(u.rx_pop() == 200 && u.rx_pop() == 201 && u.rx_pop() == 202,
+          "the newest bytes come first")
+    check(u.rx_pop() == 3, "then the oldest that were not overwritten")
+    check(u.discard_rx() == 124 && u.rx_count() == 0 && u.discards == 1,
+          "a discard empties it")
+    u.feed(7)
+    check(u.rx_pop() == 7, "and the next byte is the first")
 }
 
 /// `arm` runs its action at the start of the chosen call, once.
@@ -158,6 +181,7 @@ func main() {
     transmit_level()
     receive_cause()
     overrun_and_errors()
+    overwriting_fifo()
     armed_actions()
     lagging_count()
 }

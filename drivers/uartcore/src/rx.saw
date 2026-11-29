@@ -1,9 +1,9 @@
 //! The receive ring and its one gap mark.
 //!
 //! Bytes come in at the tail and go out at the head. Anything that is not a
-//! clean byte (a byte the ring had no room for, bytes the device dropped, a
-//! parity, frame or break error) is an event, and an event is reported in
-//! band, at one place, by a mark.
+//! clean byte (a byte the ring had no room for, the bytes of a device FIFO
+//! that overflowed, a parity, frame or break error) is an event, and an event
+//! is reported in band, at one place, by a mark.
 //!
 //! # One mark at a time
 //!
@@ -27,7 +27,8 @@ public func sat(a: UInt32, by: UInt32) -> UInt32 {
 
 /// What a mark carries: the events counted since the previous mark.
 public struct Counts {
-    /// Bytes lost, at least: a device overrun counts as one.
+    /// Bytes lost, at least: a device overrun counts the bytes its FIFO held
+    /// and one more, the byte that overflowed it.
     public lost: UInt32,
     public frame: UInt32,
     public parity: UInt32,
@@ -65,9 +66,10 @@ public enum Input {
 
 /// The totals since the ring was made, which a `Stats` reports.
 public struct RxTotals {
-    /// Bytes taken out of the device, kept or dropped.
+    /// Bytes taken out of the device, kept, dropped or discarded.
     public received: UInt32,
-    /// Bytes dropped by the ring, and one per overrun the device reported.
+    /// Bytes dropped by the ring, and those of a device FIFO that
+    /// overflowed: the bytes it held and one more per overrun.
     public lost: UInt32,
     public frame: UInt32,
     public parity: UInt32,
@@ -127,12 +129,32 @@ extension Rx<N> {
         self.count = self.count + 1
     }
 
-    /// The device reported that it dropped bytes. It does not say how many, so
-    /// this is at least one.
-    public func overrun(&var self) {
+    /// The device's FIFO overflowed and was emptied, discarding `n` bytes.
+    /// Those and at least one more, the byte that overflowed it, are lost, at
+    /// the tail: after every byte accepted, before every byte that comes
+    /// after.
+    public func discarded(&var self, n: Int) {
+        assert(n >= 0, "a discard is a count")
+        let k = n as UInt32
+        self.totals.received = sat(self.totals.received, k)
         self.marked = true
-        self.pend.lost = sat(self.pend.lost, 1)
-        self.totals.lost = sat(self.totals.lost, 1)
+        self.pend.lost = sat(sat(self.pend.lost, k), 1)
+        self.totals.lost = sat(sat(self.totals.lost, k), 1)
+    }
+
+    /// Takes back the newest buffered bytes, leaving `kept`, and counts them
+    /// lost at the tail: the interrupt that accepted them found the device's
+    /// FIFO had overflowed while it popped them, so none of them is whole for
+    /// certain. No read runs inside an interrupt, so the bytes taken back are
+    /// exactly those accepted since `buffered` answered `kept`.
+    public func withdraw(&var self, kept: Int) {
+        assert(kept >= 0 && kept <= self.count, "a withdrawal leaves what was kept")
+        let k = (self.count - kept) as UInt32
+        if k == 0 { return }
+        self.count = kept
+        self.marked = true
+        self.pend.lost = sat(self.pend.lost, k)
+        self.totals.lost = sat(self.totals.lost, k)
     }
 
     public func frame_error(&var self) {

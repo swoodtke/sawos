@@ -62,6 +62,21 @@
 // to drain (`Core.begin_drain`) and returns. An RX timeout is "look", never a
 // byte: the core drains what the count says, which may be nothing.
 //
+// # An overflow
+//
+// UART0's receive FIFO goes on storing into a full FIFO over its unread
+// slots, so after an overflow its count reads 128 and a pop would return the
+// newest bytes ahead of the oldest. `RXFIFO_OVF` is therefore the core's
+// overrun, and the device's `discard_rx` resets the FIFO (`CONF0`'s
+// `RXFIFO_RST`, set and cleared, as ESP-IDF does) instead of popping it:
+// the core discards it before any pop when the interrupt's first read of
+// `INT_ST` shows the overflow, and takes back the bytes of the service when
+// a read after its pops does, so the client gets a `Lost` mark counting the
+// FIFO's bytes and one more, after the bytes taken before the overflow, and
+// no byte of the overflowed FIFO (`uartcore.device`). `start_uart` leaves an
+// overflow raised before the driver started, so the first service resets
+// that FIFO too.
+//
 // `uartconfig` sizes the rings and sets the thresholds and the held-request
 // limits (`config/default.saw` names every key). Two keys are for tests
 // only: `STALL_AFTER`, the number of messages the driver takes before it stops
@@ -83,8 +98,9 @@ import esp32s3io.{UartPort, UartRegister, INT_BRK_DET, INT_FRM_ERR, INT_PARITY_E
                   INT_RXFIFO_FULL, INT_RXFIFO_OVF, INT_RXFIFO_TOUT, INT_TXFIFO_EMPTY,
                   TX_EMPTY_MAX, UART_FIFO_BYTES, count_up, start_uart, uart_fifo,
                   uart_int_clr, uart_int_ena,
-                  uart_int_st, uart_rxfifo_cnt, uart_set_tx_interrupt,
-                  uart_set_tx_threshold, uart_status, uart_txfifo_cnt}
+                  uart_int_st, uart_reset_rx_fifo, uart_rxfifo_cnt,
+                  uart_set_tx_interrupt, uart_set_tx_threshold, uart_status,
+                  uart_txfifo_cnt}
 import uartconfig
 import sosmain
 
@@ -231,6 +247,14 @@ extension Uart0: UartDevice {
     /// A read of `FIFO` pops the receiver.
     func rx_pop(&var self) -> UInt8 {
         (self.read_word(uart_fifo()) & 0xFF) as UInt8
+    }
+
+    /// `STATUS`'s receive count, then the FIFO reset (`CONF0.RXFIFO_RST`
+    /// set and cleared). An overflowed FIFO's count reads full and its slots
+    /// hold the newest bytes over the oldest unread ones, so it is reset,
+    /// never popped.
+    func discard_rx(&var self) -> Int {
+        uart_reset_rx_fifo(&var self) as Int
     }
 
     func tx_count(&var self) -> Int {

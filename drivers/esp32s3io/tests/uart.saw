@@ -45,7 +45,8 @@ func expect(what: String, got: String, want: Vector<String>) {
 // at the store to `INT_CLR` that follows it, after the clear has taken effect.
 // `raw` is the raw interrupt bits, which `INT_ST` shows and `INT_CLR` clears;
 // a `FIFO` read returns bits above the byte, as the register's reserved bits
-// may. Every access is a line of `log`.
+// may. A store to `CONF0` with `RXFIFO_RST` (bit 17) set empties the
+// receiver. Every access is a line of `log`.
 struct Fake {
     log: Vector<String>
     rx: Vector<UInt8>
@@ -109,7 +110,10 @@ extension Fake: UartPort {
 
     func write_word(&var self, reg: UartRegister, word: UInt32) {
         try! self.log.push("write {hex(reg.address())} <- {hex(word)}")
-        if reg == uart_conf0() { self.conf0 = word }
+        if reg == uart_conf0() {
+            self.conf0 = word
+            if (word & (1 << 17)) != 0 { self.rx_at = self.rx.len() }
+        }
         if reg == uart_conf1() { self.conf1 = word }
         if reg == uart_mem_conf() { self.mem_conf = word }
         if reg == uart_int_clr() {
@@ -274,7 +278,7 @@ func main() {
     up.mem_conf = 0x1800_0001
     check(accepted(start_uart(&var up, 64, 32, 30)), "start_uart accepts the defaults")
     expect("start_uart", up.lines(), [
-        "write 0x60000010 <- 0x0000019d",   // INT_CLR, the receive bits
+        "write 0x60000010 <- 0x0000018d",   // INT_CLR, the receive bits but OVF
         "read 0x60000020",
         "write 0x60000020 <- 0x0000001c",   // CONF0
         "read 0x60000060",
@@ -322,6 +326,7 @@ func main() {
         "read 0x6000001c",                  // STATUS: 0
         "write 0x60000010 <- 0x00000101",   // INT_CLR, FULL and TOUT
         "read 0x6000001c",                  // STATUS: 0 again
+        "read 0x60000008",                  // INT_ST: no overflow meanwhile
     ])
     check(got.bytes.len() == 4 && got.bytes.get(0)! == 1 && got.bytes.get(3)! == 4,
           "the bytes, in order, and only their low eight bits")
@@ -364,6 +369,7 @@ func main() {
         "read 0x6000001c",
         "write 0x60000010 <- 0x00000001",   // INT_CLR, the level
         "read 0x6000001c",
+        "read 0x60000008",
     ])
 
     // Errors with the FIFO empty: each is seen and cleared, the transmit
@@ -374,8 +380,14 @@ func main() {
     let found = service_rx(&var bad, &var none)
     expect("service_rx, errors", bad.lines(), [
         "read 0x60000008",
-        "write 0x60000010 <- 0x0000009c",
+        "write 0x60000010 <- 0x0000008c",   // INT_CLR, the damage
+        "read 0x6000001c",                  // the overflow: the count, 0
+        "read 0x60000020",
+        "write 0x60000020 <- 0x00020000",   // CONF0, RXFIFO_RST set
+        "write 0x60000020 <- 0x00000000",   // and clear
+        "write 0x60000010 <- 0x00000010",   // INT_CLR, the overflow, after
         "read 0x6000001c",
+        "read 0x60000008",
     ])
     check(found.popped == 0 && found.overflowed() && found.parity() && found.frame()
           && found.broke(), "each error seen")
@@ -395,8 +407,71 @@ func main() {
         "read 0x6000001c",
         "write 0x60000010 <- 0x00000100",
         "read 0x6000001c",
+        "read 0x60000008",
     ])
     check(empty.popped == 0 && empty.any(), "a timeout with no byte")
+
+    // An overflow the snapshot shows: the FIFO is reset before any pop, with
+    // CONF0's other bits kept, and the overflow is cleared after the reset.
+    // Nothing it held reaches the sink; a byte that lands after the reset
+    // does.
+    var ovf = Fake.fresh()
+    ovf.raw = INT_RXFIFO_OVF | INT_RXFIFO_FULL
+    ovf.conf0 = 0x0000_001C
+    try! ovf.rx.push(1)
+    try! ovf.rx.push(2)
+    try! ovf.rx.push(3)
+    ovf.after_clear = 7
+    var ovf_got = Collect(bytes: Vector<UInt8>())
+    let ovf_done = service_rx(&var ovf, &var ovf_got)
+    expect("service_rx, an overflow", ovf.lines(), [
+        "read 0x60000008",
+        "read 0x6000001c",                  // the count at the reset: 3
+        "read 0x60000020",
+        "write 0x60000020 <- 0x0002001c",   // CONF0, RXFIFO_RST set
+        "write 0x60000020 <- 0x0000001c",   // and clear, the rest as read
+        "write 0x60000010 <- 0x00000010",   // INT_CLR, the overflow
+        "read 0x6000001c",                  // 1: the byte after the reset
+        "read 0x60000000",
+        "read 0x6000001c",
+        "write 0x60000010 <- 0x00000001",   // INT_CLR, the level
+        "read 0x6000001c",
+        "read 0x60000008",
+    ])
+    check(ovf_got.bytes.len() == 1 && ovf_got.bytes.get(0)! == 7,
+          "only the byte that came after the reset")
+    check(ovf_done.discarded() == 3 && ovf_done.popped == 1, "three discarded, one popped")
+    check(ovf_done.overflowed() && not ovf_done.overflowed_while_popping(),
+          "the overflow was before the service")
+
+    // An overflow that rises while the service pops: the last INT_ST read
+    // sees it, the FIFO is reset and the service says its bytes are suspect.
+    var mid = Fake.fresh()
+    mid.raw = INT_RXFIFO_FULL
+    try! mid.rx.push(1)
+    mid.more = 2
+    mid.more_bits = INT_RXFIFO_OVF
+    var mid_got = Collect(bytes: Vector<UInt8>())
+    let mid_done = service_rx(&var mid, &var mid_got)
+    expect("service_rx, an overflow while popping", mid.lines(), [
+        "read 0x60000008",
+        "read 0x6000001c",
+        "read 0x60000000",
+        "read 0x6000001c",                  // a byte lands, and the overflow
+        "read 0x60000000",
+        "read 0x6000001c",
+        "write 0x60000010 <- 0x00000001",
+        "read 0x6000001c",
+        "read 0x60000008",                  // INT_ST: the overflow
+        "read 0x6000001c",
+        "read 0x60000020",
+        "write 0x60000020 <- 0x00020000",
+        "write 0x60000020 <- 0x00000000",
+        "write 0x60000010 <- 0x00000010",
+    ])
+    check(mid_done.overflowed_while_popping() && mid_done.popped == 2,
+          "the late overflow is reported")
+    check((mid.raw & INT_RXFIFO_OVF) == 0, "and cleared")
 
     // No receive interrupt: INT_ST alone is read, and nothing written.
     var quiet = Fake.fresh()

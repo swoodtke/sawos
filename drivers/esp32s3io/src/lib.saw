@@ -958,7 +958,8 @@ public func uart_int_ena() -> UartRegister { UartRegister(offset: UART_INT_ENA_O
 public func uart_int_clr() -> UartRegister { UartRegister(offset: UART_INT_CLR_OFFSET) }
 /// `STATUS`: the two FIFOs' counts (read-only).
 public func uart_status() -> UartRegister { UartRegister(offset: UART_STATUS_OFFSET) }
-/// `CONF0`: the frame's format, and whether a damaged byte is stored.
+/// `CONF0`: the frame's format, whether a damaged byte is stored, and the
+/// receive FIFO's reset.
 public func uart_conf0() -> UartRegister { UartRegister(offset: UART_CONF0_OFFSET) }
 /// `CONF1`: the FIFO thresholds and the receive timeout's enable.
 public func uart_conf1() -> UartRegister { UartRegister(offset: UART_CONF1_OFFSET) }
@@ -1019,6 +1020,11 @@ static CONF1_RX_FLOW_BITS: UInt32 = (1 << 20) | (1 << 21) | (1 << 22)
 // parity or frame error instead of storing it. The driver clears it, so a
 // damaged byte is delivered and its error reported at a mark. 0 at reset.
 static CONF0_ERR_WR_MASK: UInt32 = 1 << 26
+
+// `CONF0`'s `RXFIFO_RST`, bit 17: set, the receive FIFO is reset (ESP-IDF
+// v5.4.1's `uart_reg.h`, and `uart_ll_rxfifo_rst`, which sets it and clears
+// it again). 0 at reset, and every write here leaves it 0.
+static CONF0_RXFIFO_RST: UInt32 = 1 << 17
 
 // `MEM_CONF`'s receive timeout, in bit times, in bits 26:17.
 static MEM_CONF_RX_TOUT_SHIFT: UInt32 = 17
@@ -1130,7 +1136,8 @@ public trait UartPort {
 
 /// Brings the receiver up through `port`, after `check_uart_thresholds` has
 /// passed the three values, and writes nothing if it refuses them. The
-/// receive interrupts' raw bits are cleared first; then `CONF0`'s
+/// receive interrupts' raw bits but the overflow's are cleared first; then
+/// `CONF0`'s
 /// `ERR_WR_MASK` is cleared, so a damaged byte is stored; then the timeout's
 /// length and the FIFOs' sizes (`MEM_CONF`), and the thresholds with the
 /// timeout's enable and the overflow and flow-control bits clear (`CONF1`),
@@ -1144,11 +1151,13 @@ public trait UartPort {
 /// frame's format in `CONF0` among them); every bit it relies on is written,
 /// whatever its reset value. `INT_ENA` is the driver's whole, written as
 /// `uart_int_ena_word` says. The FIFOs are not reset, so bytes the console
-/// stored or the terminal sent before the driver started are delivered.
+/// stored or the terminal sent before the driver started are delivered,
+/// unless the receive FIFO overflowed before then: its overflow bit is left
+/// raised, so the first service resets the FIFO rather than pop it.
 public func start_uart<P: UartPort>(port: &var P, rx_full: UInt32, tx_empty: UInt32,
                                     rx_timeout_bits: UInt32) -> Result<Void, ConfigError> {
     try check_uart_thresholds(rx_full, tx_empty, rx_timeout_bits)
-    port.write_word(uart_int_clr(), INT_RX)
+    port.write_word(uart_int_clr(), INT_RX ^ INT_RXFIFO_OVF)
     let conf0 = port.read_word(uart_conf0())
     port.write_word(uart_conf0(), uart_conf0_word(conf0))
     let mem = port.read_word(uart_mem_conf())
@@ -1159,23 +1168,50 @@ public func start_uart<P: UartPort>(port: &var P, rx_full: UInt32, tx_empty: UIn
     return
 }
 
+/// Empties the receive FIFO through `port`, as ESP-IDF does when it
+/// overflows: `STATUS` read for the count, then `CONF0` read and written
+/// with `RXFIFO_RST` set, then written again with it clear, every other bit
+/// as read. Answers the count, the bytes the reset discarded (a byte that
+/// lands between the read and the reset is discarded too, uncounted).
+///
+/// An overflowed FIFO is reset and never popped. The part keeps storing into
+/// a full FIFO over its unread slots, so its count reads full and the bytes
+/// a pop would return are the newest ones ahead of the oldest, out of order.
+public func uart_reset_rx_fifo<P: UartPort>(port: &var P) -> UInt32 {
+    let held = uart_rxfifo_cnt(port.read_word(uart_status()))
+    let conf0 = port.read_word(uart_conf0())
+    port.write_word(uart_conf0(), conf0 | CONF0_RXFIFO_RST)
+    port.write_word(uart_conf0(), conf0 & ~CONF0_RXFIFO_RST)
+    held
+}
+
 /// Where a service puts the bytes it pops from the receiver.
 public trait RxSink {
     func put(&var self, b: UInt8)
 }
 
 /// What one receive service found: the interrupts it saw (`INT_ST`'s
-/// receive bits) and how many bytes it popped.
+/// receive bits), how many bytes it popped, how many its resets discarded,
+/// and whether the FIFO overflowed while it popped.
 public struct RxServiced {
     status: UInt32
     popped: UInt32
+    discarded: UInt32
+    late: Bool
 }
 
 extension RxServiced {
     /// Whether the service saw any receive interrupt.
     public func any(&self) -> Bool { self.status != 0 }
-    /// Whether the receive FIFO overflowed.
-    public func overflowed(&self) -> Bool { (self.status & INT_RXFIFO_OVF) != 0 }
+    /// Whether the receive FIFO overflowed, before the service or during it.
+    public func overflowed(&self) -> Bool {
+        self.late || (self.status & INT_RXFIFO_OVF) != 0
+    }
+    /// Whether it overflowed while the service popped it, so the bytes the
+    /// service put in its sink may be the overflowed FIFO's.
+    public func overflowed_while_popping(&self) -> Bool { self.late }
+    /// The bytes the service's resets discarded.
+    public func discarded(&self) -> UInt32 { self.discarded }
     /// Whether a parity error was seen.
     public func parity(&self) -> Bool { (self.status & INT_PARITY_ERR) != 0 }
     /// Whether a frame error was seen.
@@ -1188,6 +1224,22 @@ extension RxServiced {
 /// happened: a byte's damage and an overflow. A level (`INT_RXFIFO_FULL`,
 /// `INT_RXFIFO_TOUT`) is raised by a condition and is only ever "look".
 static INT_RX_EVENTS: UInt32 = INT_PARITY_ERR | INT_FRM_ERR | INT_RXFIFO_OVF | INT_BRK_DET
+
+/// The events that are a byte's damage, which the service clears before any
+/// pop: every event but the overflow.
+static INT_RX_DAMAGE: UInt32 = INT_PARITY_ERR | INT_FRM_ERR | INT_BRK_DET
+
+/// Resets the receive FIFO, then clears its overflow bit; answers the bytes
+/// the reset discarded. The clear comes after the reset: a full FIFO
+/// overflows again at every byte that arrives, so an earlier clear would be
+/// raised again before the reset, and the next service would reset a FIFO
+/// holding only bytes that came after this one. An emptied FIFO cannot
+/// overflow before the clear.
+func reset_overflowed<P: UartPort>(port: &var P) -> UInt32 {
+    let discarded = uart_reset_rx_fifo(&var port)
+    port.write_word(uart_int_clr(), INT_RXFIFO_OVF)
+    discarded
+}
 
 /// Pops `STATUS`'s receive count of bytes into `sink`, and reads the count
 /// again until it is 0, so a byte that arrives meanwhile is taken too.
@@ -1210,18 +1262,29 @@ func drain_rx<P: UartPort, S: RxSink>(port: &var P, sink: &var S) -> UInt32 {
 /// The receive half of the interrupt service, through `port`: read `INT_ST`;
 /// for any receive interrupt, in this order:
 ///
-///   - store to `INT_CLR` the events it showed, before any byte is popped,
-///     so an event that rises while draining stays raised and fires again,
-///     and is never erased by a clear that came after it;
+///   - store to `INT_CLR` the damage it showed (parity, frame, break),
+///     before any byte is popped, so an event that rises while draining
+///     stays raised and fires again, and is never erased by a clear that
+///     came after it;
+///   - if it showed an overflow, reset the receive FIFO and then clear the
+///     overflow (`reset_overflowed`), popping nothing the FIFO held;
 ///   - drain the receiver to 0 (`drain_rx`);
 ///   - store to `INT_CLR` the levels it showed (`FULL`, `TOUT`), now that
 ///     the FIFO is below them, and drain once more into the same batch, for
 ///     the byte that arrived before the clear and that no later level would
-///     report.
+///     report;
+///   - read `INT_ST` again, and if the FIFO overflowed meanwhile, reset it
+///     and clear the overflow as above.
+///
+/// After an overflow the snapshot showed, every byte in `sink` arrived after
+/// the reset. After one found by the last read (`overflowed_while_popping`),
+/// the bytes this service put in `sink` may be the overflowed FIFO's, and
+/// the caller discards them: a byte is whole only if a read of `INT_ST`
+/// after its pop showed no overflow.
 ///
 /// No bit it did not see is stored, and a clear whose set is empty is not
 /// stored. A bit that rises after the `INT_ST` read is left for the next
-/// service.
+/// service, the overflow's but for the last read.
 ///
 /// A timeout may be seen with the FIFO empty, which pops nothing. A service
 /// that sees no receive interrupt touches no register but `INT_ST`. The
@@ -1230,11 +1293,15 @@ func drain_rx<P: UartPort, S: RxSink>(port: &var P, sink: &var S) -> UInt32 {
 public func service_rx<P: UartPort, S: RxSink>(port: &var P, sink: &var S) -> RxServiced {
     let status = port.read_word(uart_int_st()) & INT_RX
     if status == 0 {
-        return RxServiced(status: 0, popped: 0)
+        return RxServiced(status: 0, popped: 0, discarded: 0, late: false)
     }
-    let events = status & INT_RX_EVENTS
-    if events != 0 {
-        port.write_word(uart_int_clr(), events)
+    let damage = status & INT_RX_DAMAGE
+    if damage != 0 {
+        port.write_word(uart_int_clr(), damage)
+    }
+    var discarded: UInt32 = 0
+    if (status & INT_RXFIFO_OVF) != 0 {
+        discarded = reset_overflowed(&var port)
     }
     var popped = drain_rx(&var port, &var sink)
     let levels = status & ~INT_RX_EVENTS
@@ -1242,7 +1309,12 @@ public func service_rx<P: UartPort, S: RxSink>(port: &var P, sink: &var S) -> Rx
         port.write_word(uart_int_clr(), levels)
         popped = popped + drain_rx(&var port, &var sink)
     }
-    RxServiced(status: status, popped: popped)
+    var late = false
+    if (port.read_word(uart_int_st()) & INT_RXFIFO_OVF) != 0 {
+        discarded = discarded + reset_overflowed(&var port)
+        late = true
+    }
+    RxServiced(status: status, popped: popped, discarded: discarded, late: late)
 }
 
 /// Where a fill takes the bytes it stores to the transmitter.

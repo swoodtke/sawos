@@ -272,47 +272,77 @@ extension Core<T, R> {
     ///
     /// Receive reads the causes once and works from that snapshot:
     ///
-    ///   1. It clears the error causes it saw (overrun, parity, frame,
-    ///      break) before any pop. An error is an event, raised once; one
-    ///      that is raised during the drain is a new event and stays raised
-    ///      for the next service, which marks it after the bytes popped
-    ///      here. The bytes after a mark still arrived whole.
-    ///   2. It pops what the count names, the first batch, and counts the
-    ///      snapshot's errors there: an overrun or an error is a position in
-    ///      the stream, so a byte that arrives during the rest of the drain
-    ///      is dropped behind its mark.
+    ///   1. It clears the damage causes it saw (parity, frame, break) before
+    ///      any pop. Damage is an event, raised once; one that is raised
+    ///      during the drain is a new event and stays raised for the next
+    ///      service, which marks it after the bytes popped here. The bytes
+    ///      after a mark still arrived whole.
+    ///   2. With an overrun in the snapshot it pops nothing the FIFO holds:
+    ///      it discards the FIFO, then clears the overrun, and the `Lost`
+    ///      mark stands after every byte taken before this service
+    ///      (`discard`). Without one it pops what the count names, the first
+    ///      batch. Either way it then counts the snapshot's damage: an error
+    ///      is a position in the stream, so a byte that arrives during the
+    ///      rest of the drain is dropped behind its mark.
     ///   3. It drains until the count is zero.
     ///   4. It clears the level cause it saw (the receive level), and drains
     ///      again into the same batch. The clear wipes the wakeup of a byte
     ///      that arrived after the last count read, and this second drain
     ///      takes it; a byte that arrives after it raises the cause again.
+    ///   5. It reads the causes again. An overrun there rose while it popped,
+    ///      so the bytes it kept in this service may be the overflowed FIFO's:
+    ///      they are withdrawn from the ring and the FIFO is discarded as in
+    ///      2. A byte that reaches a reader therefore was popped before a
+    ///      read of the causes that showed no overrun (`uartcore.device`).
     ///
-    /// Clearing the errors after the drain instead would pop a damaged byte
+    /// Clearing the damage after the drain instead would pop a damaged byte
     /// that arrived between the clear and the drain into this batch, whose
     /// error the snapshot already counted, and its raised bit would make a
     /// second mark at the next service.
     public func service<D: UartDevice>(&var self, dev: &var D) {
         let ev = dev.events()
         if (ev & EV_RECEIVE) != 0 {
-            let errors = ev & EV_ERRORS
-            if errors != 0 { dev.clear_events(errors) }
+            self.service_rx(&var dev, ev)
+        }
+        self.tx.service(&var dev)
+    }
+
+    /// The receive half of `service`, from the snapshot `ev`.
+    func service_rx<D: UartDevice>(&var self, dev: &var D, ev: UInt32) {
+        let damage = ev & (EV_ERRORS ^ EV_OVERRUN)
+        if damage != 0 { dev.clear_events(damage) }
+        let kept = self.rx.buffered()
+        if (ev & EV_OVERRUN) != 0 {
+            self.discard(&var dev)
+        } else {
             let first = dev.rx_count()
             var i = 0
             while i < first {
                 self.rx.accept(dev.rx_pop())
                 i = i + 1
             }
-            if (ev & EV_OVERRUN) != 0 { self.rx.overrun() }
-            if (ev & EV_PARITY) != 0 { self.rx.parity_error() }
-            if (ev & EV_FRAME) != 0 { self.rx.frame_error() }
-            if (ev & EV_BREAK) != 0 { self.rx.break_seen() }
-            self.drain_rx(&var dev)
-            if (ev & EV_RX) != 0 {
-                dev.clear_events(EV_RX)
-                self.drain_rx(&var dev)
-            }
         }
-        self.tx.service(&var dev)
+        if (ev & EV_PARITY) != 0 { self.rx.parity_error() }
+        if (ev & EV_FRAME) != 0 { self.rx.frame_error() }
+        if (ev & EV_BREAK) != 0 { self.rx.break_seen() }
+        self.drain_rx(&var dev)
+        if (ev & EV_RX) != 0 {
+            dev.clear_events(EV_RX)
+            self.drain_rx(&var dev)
+        }
+        if (dev.events() & EV_OVERRUN) != 0 {
+            self.rx.withdraw(kept)
+            self.discard(&var dev)
+        }
+    }
+
+    /// Discards the device's receive FIFO, then clears the overrun, and marks
+    /// the loss at the ring's tail. The clear comes after the discard, which
+    /// leaves the FIFO empty and so unable to overflow again before it.
+    func discard<D: UartDevice>(&var self, dev: &var D) {
+        let n = dev.discard_rx()
+        dev.clear_events(EV_OVERRUN)
+        self.rx.discarded(n)
     }
 
     /// Pops the receive FIFO until its count reads zero.

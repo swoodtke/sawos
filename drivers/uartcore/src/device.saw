@@ -33,6 +33,29 @@
 //! programmed, with the FIFO already below the level, so a `Sync` whose mark
 //! has passed is never left waiting for a transition that already happened.
 //!
+//! # An overrun
+//!
+//! A receive FIFO that overflows either drops each byte that finds it full
+//! (a 16550's, a PL011's) or goes on storing over its unread slots (the
+//! ESP32-S3's UART0, whose count then reads full while its slots hold the
+//! newest bytes ahead of the oldest). The core cannot tell a whole byte from
+//! an overwritten one, so it delivers no byte of a FIFO that overflowed:
+//!
+//!   - an overrun the service's first read of the causes shows is handled
+//!     before any pop: the core calls `discard_rx`, then clears the cause,
+//!     and places the `Lost` mark there, after every byte it took before;
+//!   - an overrun that rises while the core pops is found by a second read of
+//!     the causes after its last pop, and the bytes of that service are
+//!     withdrawn from the ring before the same discard, so a byte is kept
+//!     only when a read after its pop found no overrun.
+//!
+//! So a device reports `EV_OVERRUN` from its overflow until the core clears
+//! it, and the core clears it only after `discard_rx`. The clear comes after
+//! the discard because a full FIFO overflows again at every byte that
+//! arrives: a clear before it would be undone before the discard, and the
+//! next service would discard bytes that came after this one. An emptied
+//! FIFO cannot overflow before the clear.
+//!
 //! # Order
 //!
 //! Every access of the interrupt's service comes before the driver
@@ -48,7 +71,8 @@ public static EV_RX: UInt32 = 1
 /// The transmit FIFO holds fewer bytes than the programmed level.
 public static EV_TX: UInt32 = 2
 
-/// The receive FIFO overran: the device dropped bytes it does not count.
+/// The receive FIFO overflowed: bytes were lost, and the device does not say
+/// how many.
 public static EV_OVERRUN: UInt32 = 4
 
 /// A received byte had a bad parity bit.
@@ -75,6 +99,11 @@ public trait UartDevice {
     /// Takes the oldest byte out of the receive FIFO. Called only when
     /// `rx_count` is above zero.
     func rx_pop(&var self) -> UInt8
+
+    /// Empties the receive FIFO, discarding what it holds, and answers how
+    /// many bytes that was by its count. The core calls it on an overrun,
+    /// before any pop, and none of those bytes is delivered.
+    func discard_rx(&var self) -> Int
 
     /// The bytes the transmit FIFO holds. A device that cannot say answers
     /// zero, and the core's fill cap is what paces it then.

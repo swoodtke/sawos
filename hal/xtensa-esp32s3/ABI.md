@@ -587,6 +587,7 @@ from `soc_caps.h` (`SOC_UART_FIFO_LEN`, 128) and the access rules from
 +0x0C  INT_ENA   which interrupts reach the line
 +0x10  INT_CLR   a bit stored here clears that interrupt's raw bit
 +0x1C  STATUS    RXFIFO_CNT bits 9:0, TXFIFO_CNT bits 25:16
++0x20  CONF0     RXFIFO_RST 17, TXFIFO_RST 18, ERR_WR_MASK 26
 +0x24  CONF1     RXFIFO_FULL_THRHD 9:0, TXFIFO_EMPTY_THRHD 19:10, RX_TOUT_EN 23
 +0x60  MEM_CONF  RX_TOUT_THRHD 26:17, in bit times
 ```
@@ -597,23 +598,26 @@ set a driver takes is every one of them but TXFIFO_EMPTY (0x19D); the
 transmit one is enabled only while bytes wait to be sent.
 
 **Not touched.** `CLKDIV` and `CLK_CONF` are the console key's (§14i), and
-`CONF0`'s FIFO resets are left alone: the transmit FIFO may hold the kernel's
-last bytes and the receive FIFO bytes typed before the driver started, which
-the driver delivers.
+`CONF0`'s FIFO resets are left alone at bring-up: the transmit FIFO may hold
+the kernel's last bytes and the receive FIFO bytes typed before the driver
+started, which the driver delivers. The receive FIFO is reset only when it
+has overflowed (below).
 
 **Bring-up**, in order, after the three values pass the driver's checks (a
-receive threshold of 1 to 127, a transmit threshold of 1 to 128, a timeout of
-1 to 1023 bit times; a refusal writes nothing): `INT_CLR` of the receive set;
-`CONF0` read, then written with `ERR_WR_MASK` (bit 26) clear and every other
-bit as read; `MEM_CONF` the same with the timeout and `RX_SIZE` and `TX_SIZE`
-(bits 3:1 and 6:4) at one 128-byte block each; `CONF1` the same with the two
-thresholds, RX_TOUT_EN, and `DIS_RX_DAT_OVF`, `RX_TOUT_FLOW_DIS` and
-`RX_FLOW_EN` (bits 20 to 22) clear; then `INT_ENA` of the receive set. The
-clear comes first so a timeout that bytes left in the FIFO raise while the
-registers are configured is not erased. Each register keeps every bit the
-driver does not rely on, except `INT_ENA`, which the driver owns whole and
-writes as a word; each field written is masked to its width, so a value past
-it cannot reach `MEM_FORCE_PD` (MEM_CONF bit 27) or the field beside it.
+receive threshold of 1 to 127, a transmit threshold of 1 to 128, a timeout of 1
+to 1023 bit times; a refusal writes nothing): `INT_CLR` of the receive set but
+RXFIFO_OVF (0x18D), so an overflow from before the driver started is still
+raised at its first service, which resets that FIFO; `CONF0` read, then written
+with `ERR_WR_MASK` (bit 26) clear and every other bit as read; `MEM_CONF` the
+same with the timeout and `RX_SIZE` and `TX_SIZE` (bits 3:1 and 6:4) at one
+128-byte block each; `CONF1` the same with the two thresholds, RX_TOUT_EN, and
+`DIS_RX_DAT_OVF`, `RX_TOUT_FLOW_DIS` and `RX_FLOW_EN` (bits 20 to 22) clear;
+then `INT_ENA` of the receive set. The clear comes first so a timeout that
+bytes left in the FIFO raise while the registers are configured is not erased.
+Each register keeps every bit the driver does not rely on, except `INT_ENA`,
+which the driver owns whole and writes as a word; each field written is masked
+to its width, so a value past it cannot reach `MEM_FORCE_PD` (MEM_CONF bit 27)
+or the field beside it.
 
 **What the driver relies on, it writes**, whatever the reset value: a damaged
 byte stored (`ERR_WR_MASK` 0, so its error is reported at a mark after it),
@@ -624,15 +628,40 @@ FIFOs are 128 bytes whatever it says. Left alone are the frame's format in
 `CONF0` and the divisor, which are the console key's.
 
 **The receive service**, before the line is acknowledged: `INT_ST` read; for
-any receive bit, in this order, `INT_CLR` of the events it showed (parity,
-frame, overflow, break) before any byte is popped; `STATUS.RXFIFO_CNT` read
-and that many `FIFO` reads, the count read again until it is 0; `INT_CLR` of
-the levels it showed (FULL, TOUT) and the drain once more into the same
-batch. An event that rises while draining is therefore never erased by a
-clear that came after it, and stays raised for the next service; and the byte
-that landed at the level's clear is in the batch. No bit the service did not
-see is cleared. Every register access comes before the acknowledgement (spec
-§9). A timeout is treated as "look": it may be raised with the FIFO empty.
+any receive bit, in this order, `INT_CLR` of the damage it showed (parity,
+frame, break) before any byte is popped; if it showed RXFIFO_OVF, the receive
+FIFO reset and then `INT_CLR` of RXFIFO_OVF, with no byte of it popped;
+`STATUS.RXFIFO_CNT` read and that many `FIFO` reads, the count read again until
+it is 0; `INT_CLR` of the levels it showed (FULL, TOUT) and the drain once more
+into the same batch; then `INT_ST` read again, and if RXFIFO_OVF rose
+meanwhile, the reset and its clear once more, and the bytes the service popped
+are not delivered. An event that rises while draining is therefore never erased
+by a clear that came after it, and stays raised for the next service; and the
+byte that landed at the level's clear is in the batch. No bit the service did
+not see is cleared. Every register access comes before the acknowledgement
+(spec §9). A timeout is treated as "look": it may be raised with the FIFO
+empty.
+
+**An overflow.** RXFIFO_OVF rises when a byte arrives at a full receive FIFO
+(`uart_reg.h`: "when receiver receives more data than the FIFO can store"). The
+part does not drop that byte: it goes on storing over the FIFO's unread slots,
+and `RXFIFO_CNT` stays at 128. A board run showed it: at 921600 baud with the
+`rom` clock and flash keys, a 200-character paste came back as its characters
+129 to 200 and the CR, then 74 to 128, the newest bytes in the slots ahead of
+the oldest unread ones. ESP-IDF resets the receive FIFO on the overflow
+interrupt (`esp_driver_uart/src/uart.c`, "When fifo overflows, we reset the
+fifo.", by `uart_hal_rxfifo_rst`), then clears it; on the S3
+`uart_ll_rxfifo_rst` sets `CONF0.RXFIFO_RST` (bit 17) and clears it again. The
+driver does the same (`esp32s3io`'s `uart_reset_rx_fifo`: `STATUS` read for the
+count, then `CONF0` read and written with bit 17 set, then clear, every other
+bit as read), and clears RXFIFO_OVF only after the reset: a full FIFO overflows
+again at every byte that arrives, so a clear before it would be raised again at
+once, and the next service would reset a FIFO of bytes that came after. No byte
+of a FIFO that overflowed is delivered. The client gets one `Lost` mark
+counting the FIFO's bytes and one more, after the bytes taken before the
+overflow; the bytes the same service drains after the reset are dropped behind
+the mark and counted into it, and those that arrive once the mark is read
+follow it in order.
 
 **The transmit service** stores whole words to `FIFO` after one `STATUS`
 read, as many as 128 less `TXFIFO_CNT`, and never reads `FIFO`, whose read
@@ -687,7 +716,8 @@ with a person at the terminal; and the errors.
 device: `INT_ST`'s bits map onto the core's causes (FULL and TOUT both onto
 its receive level, which it takes as "look"), `STATUS`'s two counts are the
 FIFOs' fills, and the transmit level is `TXFIFO_EMPTY_THRHD`, which it
-writes 1 to 128 whatever the core asks. It brings the UART up with
+writes 1 to 128 whatever the core asks. RXFIFO_OVF is the core's overrun,
+and the device's discard is the reset above. It brings the UART up with
 `start_uart` at its build input's thresholds, attaches source 27 and its
 connection's outlet to one Waiter, claims the console (spec §9a), and serves
 from one thread at `Rt0`; every register access of an interrupt comes before
@@ -717,14 +747,15 @@ What the S3 smoke's `uart_s3_*` cases showed on the emulator:
 - A stop under the claim (a root's panic, `root_panic_claimed`) writes its
   lines after the driver's last bytes, with nothing lost between.
 
-What only a part can show: the FIFO draining at the wire's rate, so a
-nonzero `TXFIFO_CNT`, a ring that fills under one writer and the empty
-threshold's timing; `RXFIFO_OVF` at a high rate; the timeout with a person
-at the terminal; parity, frame and break errors reported as `Garbled`; a stop
-taking the console back while the FIFO still holds the driver's bytes; the
-extra interrupt per top-up that clearing TXFIFO_EMPTY before the fill costs
-(the report's `interrupts=`); the bits the bring-up writes, read back; and
-what the console costs the CPU against the kernel's synchronous console.
+What only a part can show: the FIFO draining at the wire's rate, so a nonzero
+`TXFIFO_CNT`, a ring that fills under one writer and the empty threshold's
+timing; `RXFIFO_OVF` at a high rate, and that the reset discards the overflowed
+FIFO so no stale byte follows the `Lost` mark; the timeout with a person at the
+terminal; parity, frame and break errors reported as `Garbled`; a stop taking
+the console back while the FIFO still holds the driver's bytes; the extra
+interrupt per top-up that clearing TXFIFO_EMPTY before the fill costs (the
+report's `interrupts=`); the bits the bring-up writes, read back; and what the
+console costs the CPU against the kernel's synchronous console.
 
 ---
 

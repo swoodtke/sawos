@@ -1,0 +1,149 @@
+// An overflow on a FIFO that overwrites, as the ESP32-S3's does: its slots
+// hold the newest bytes over the oldest unread ones, so no byte of it is
+// delivered. The FIFO is discarded, the `Lost` mark stands after the bytes
+// taken before the overflow and counts the discarded ones and one more, and
+// the bytes that arrive after the discard are delivered in order once the
+// mark is read. An overflow that rises while the service pops is found after
+// the pops, and the bytes of that service are taken back. The overrun is
+// cleared after the discard, so a byte that arrives at the clear is not
+// taken for a second overflow.
+
+import uartcore.{Config, EV_OVERRUN, UartDevice}
+import uartcore.bench.{Bench}
+import uartcore.fake.{CALL_EVENTS, CALL_RX_COUNT, FakeUart}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func read<const R: Int>(b: &var Bench<64, R>) -> Int {
+    let id = b.post_read()
+    b.pump()
+    id
+}
+
+func overwriting() -> Bench<64, 256> {
+    Bench<64, 256>.over(Config.standard(), FakeUart.overwriting())
+}
+
+/// Reads `n` bytes and checks they are `first`, `first + 1`, and so on.
+func read_run(b: &var Bench<64, 256>, first: Int, n: Int, what: String) {
+    var i = 0
+    while i < n {
+        let id = read(&var b)
+        check(b.reply_len(id) == 2 && b.reply_byte(id, 1) == ((first + i) % 256) as UInt8,
+              what)
+        i = i + 1
+    }
+}
+
+/// Reads the mark, and checks it is `Lost` with `lost` bytes.
+func read_lost(b: &var Bench<64, 256>, lost: UInt32, what: String) {
+    let m = read(&var b)
+    check(b.reply_byte(m, 0) == 4 && b.reply_word(m, 1) == lost, what)
+}
+
+/// The bytes after the mark: none is buffered, and those that arrive next
+/// are delivered in order.
+func then_in_order(b: &var Bench<64, 256>) {
+    let held = read(&var b)
+    check(not b.answered(held), "nothing of the overflowed FIFO follows the mark")
+    b.uart.feed_run(50, 3)
+    b.interrupt()
+    check(b.answered(held) && b.reply_byte(held, 1) == 50,
+          "the first byte after the discard answers the held Read")
+    read_run(&var b, 51, 2, "the rest in order")
+}
+
+/// The FIFO holds older bytes and overflows before the service looks.
+func overflow_before_the_service() {
+    var b = overwriting()
+    b.uart.feed_run(0, 10)
+    b.interrupt()
+    check(b.core.rx.buffered() == 10, "ten bytes are taken before the overflow")
+    b.uart.feed_run(100, 133)
+    check(b.uart.rx_n == 128, "the count stays full")
+    b.interrupt()
+    read_run(&var b, 0, 10, "the bytes taken before, in order")
+    read_lost(&var b, 129, "then the mark, Lost, counting 129")
+    check(b.uart.discards == 1 && b.uart.rx_n == 0, "the FIFO was discarded, not popped")
+    check(b.core.rx.totals.lost == 129, "its 128 and the one that overflowed it")
+    check(b.core.rx.totals.received == 138, "the ten and the 128 were received")
+    then_in_order(&var b)
+}
+
+/// Bytes that arrive after the discard, in the same service, are behind the
+/// mark: dropped and counted into it.
+func bytes_at_the_discard() {
+    var b = overwriting()
+    b.uart.feed_run(100, 130)
+    b.uart.arm(CALL_RX_COUNT, 1, 2, 7, 0, 0)
+    b.interrupt()
+    check(b.uart.rx_n == 0, "the two after the discard were drained")
+    check(b.core.rx.buffered() == 0 && b.core.rx.totals.lost == 131,
+          "and counted with the 129")
+    read_lost(&var b, 131, "one mark of 131")
+    then_in_order(&var b)
+}
+
+/// The service's snapshot shows no overflow; the FIFO is full, and bytes
+/// that land at its count read overwrite it. The pops return the newest
+/// ahead of the oldest, the read after the pops finds the overrun, and every
+/// byte of the service is taken back.
+func overflow_while_popping() {
+    var b = overwriting()
+    b.uart.feed_run(0, 10)
+    b.interrupt()
+    b.uart.feed_run(100, 128)
+    b.uart.arm(CALL_RX_COUNT, 1, 3, 228, 0, 0)
+    b.interrupt()
+    read_run(&var b, 0, 10, "the bytes taken before, in order")
+    read_lost(&var b, 129, "then the mark, Lost, counting 129")
+    check(b.uart.discards == 1, "the FIFO was discarded after the pops")
+    check(b.core.rx.totals.lost == 129, "the 128 popped and one")
+    then_in_order(&var b)
+}
+
+/// The overrun is cleared after the discard. The FIFO overflows while the
+/// service drains it and is found full by the read after the pops; a byte
+/// arrives as the overrun's clear takes effect. Cleared after the reset, the
+/// byte lands in an empty FIFO and is the first after the mark. Cleared
+/// before it, the byte would find the FIFO still full and raise the overrun
+/// again, and the next service would discard the good bytes that arrived
+/// after the reset.
+func overrun_cleared_after_the_discard() {
+    var b = overwriting()
+    let first = read(&var b)
+    let second = read(&var b)
+    check(not b.answered(first) && not b.answered(second), "two Reads are held")
+    b.uart.feed_run(100, 5)
+    // The bench's look at the line, the service's snapshot, then the read
+    // after the pops: 130 bytes land there, and the FIFO overflows full.
+    b.uart.arm(CALL_EVENTS, 3, 130, 110, 0, 0)
+    b.uart.after_overrun_clear(60, 1)
+    b.interrupt()
+    check(b.answered(first) && b.reply_byte(first, 0) == 4 &&
+          b.reply_word(first, 1) == 134,
+          "the first Read gets the mark: the five popped, the 128 and one")
+    check(not b.answered(second), "the second waits")
+    let overrun_left = (b.uart.events() & EV_OVERRUN) != 0
+    b.uart.feed_run(61, 2)
+    b.interrupt()
+    check(b.answered(second) && b.reply_len(second) == 2 &&
+          b.reply_byte(second, 1) == 60,
+          "the second Read gets the byte that arrived at the clear")
+    read_run(&var b, 61, 2, "and the bytes after it, in order")
+    check(not overrun_left, "no overrun stood after the first service")
+    check(b.uart.discards == 1 && b.core.rx.totals.lost == 134,
+          "one discard, and nothing more lost")
+}
+
+func main() {
+    overflow_before_the_service()
+    bytes_at_the_discard()
+    overflow_while_popping()
+    overrun_cleared_after_the_discard()
+}

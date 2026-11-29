@@ -4,7 +4,8 @@
 //! The transmit FIFO drains only when the test says so (`drain`), and what it
 //! drains goes to `wire`, so the test holds the order bytes left in. The
 //! receive FIFO fills only when the test says so (`feed`), and a byte that
-//! finds it full is dropped with the overrun cause raised, as a device does.
+//! finds it full is dropped with the overrun cause raised, as a 16550 or a
+//! PL011 does. `discard_rx` empties it, and `discards` counts the calls.
 //!
 //! # The causes are latches
 //!
@@ -26,9 +27,12 @@
 //! # Between two reads
 //!
 //! `arm` schedules one action at the start of the n-th call of one kind (a
-//! count read, a clear): some bytes arrive, a cause is raised, the wire takes
-//! bytes. A driver reads a count and then acts on it, and what the device
-//! does between the two is exactly what such a call changes.
+//! count read, a read of the causes, a clear): some bytes arrive, a cause is
+//! raised, the wire takes bytes. A driver reads a count and then acts on it,
+//! and what the device does between the two is exactly what such a call
+//! changes. `after_overrun_clear` has bytes arrive just after the next clear
+//! of the overrun takes effect, as they do on a line that goes on sending: a
+//! FIFO still full then overflows again and raises the overrun anew.
 //!
 //! It refuses what a driver must never do, by panicking: a pop from an empty
 //! receive FIFO, a transmit level outside one to the FIFO's depth. It counts
@@ -42,7 +46,11 @@
 //!   - `stuck_count`: the transmit count reads a fixed value whatever the
 //!     FIFO holds, a device whose count lags;
 //!   - `no_timeout`: a byte below the full level raises no receive cause, a
-//!     device whose idle timeout is not enabled.
+//!     device whose idle timeout is not enabled;
+//!   - `FakeUart.overwriting()`: a byte that finds the receive FIFO full is
+//!     stored over its oldest unread slot, the next over the one after, and
+//!     the count stays full, as the ESP32-S3's UART0 does; a pop then
+//!     returns the newest bytes ahead of the older ones.
 
 import uartcore.device.{EV_BREAK, EV_FRAME, EV_OVERRUN, EV_PARITY, EV_RX, EV_TX,
                         UartDevice}
@@ -60,6 +68,7 @@ static LEVELS_MAX: Int = 64
 public static CALL_RX_COUNT: Int = 1
 public static CALL_TX_COUNT: Int = 2
 public static CALL_CLEAR: Int = 3
+public static CALL_EVENTS: Int = 4
 
 public struct FakeUart {
     // Transmit.
@@ -80,10 +89,14 @@ public struct FakeUart {
     /// Every byte the wire took, in order.
     public wire: [UInt8; WIRE_MAX],
     public wire_len: Int,
-    // Receive.
+    // Receive. `rx_wr` is where the next byte is stored: `rx_head + rx_n`
+    // until an overwriting FIFO overflows.
     rx_fifo: [UInt8; FIFO_BYTES],
     rx_head: Int,
+    rx_wr: Int,
     public rx_n: Int,
+    /// The calls of `discard_rx`.
+    public discards: Int,
     // The latched causes.
     raw: UInt32,
     // The scheduled action.
@@ -94,11 +107,15 @@ public struct FakeUart {
     arm_feed_first: UInt8,
     arm_raw: UInt32,
     arm_drain: Int,
+    // The bytes that arrive after the next clear of the overrun.
+    clear_feed_n: Int,
+    clear_feed_first: UInt8,
     // Misbehaviors.
     public instant: Bool,
     public stuck_count: Int,
     public no_timeout: Bool,
     public full_level: Int,
+    public overwrite: Bool,
 }
 
 extension FakeUart {
@@ -109,11 +126,21 @@ extension FakeUart {
                  tx_enabled: false, tx_level: 0, tx_overflow: 0, stored: 0,
                  enables: 0, disables: 0, levels: [0; LEVELS_MAX],
                  level_writes: 0, wire: [0; WIRE_MAX], wire_len: 0,
-                 rx_fifo: [0; FIFO_BYTES], rx_head: 0, rx_n: 0, raw: 0,
+                 rx_fifo: [0; FIFO_BYTES], rx_head: 0, rx_wr: 0, rx_n: 0,
+                 discards: 0, raw: 0,
                  armed_call: 0, armed_at: 0, armed_seen: 0, arm_feed_n: 0,
                  arm_feed_first: 0, arm_raw: 0, arm_drain: 0,
+                 clear_feed_n: 0, clear_feed_first: 0,
                  instant: false, stuck_count: -1, no_timeout: false,
-                 full_level: 64)
+                 full_level: 64, overwrite: false)
+    }
+
+    /// The ESP32-S3's receive FIFO: a byte that finds it full is stored over
+    /// the oldest unread slot.
+    public static func overwriting() -> FakeUart {
+        var u = FakeUart.hardware()
+        u.overwrite = true
+        u
     }
 
     /// The emulator's UART: the count reads zero and the wire takes every
@@ -158,14 +185,20 @@ extension FakeUart {
         self.wire_len = self.wire_len + 1
     }
 
-    /// A byte arrives on the line. A full FIFO drops it and raises the
-    /// overrun cause.
+    /// A byte arrives on the line. A full FIFO raises the overrun cause and
+    /// drops it, or stores it over the slot `rx_wr` names when it
+    /// overwrites.
     public func feed(&var self, b: UInt8) {
         if self.rx_n >= FIFO_BYTES {
             self.raw = self.raw | EV_OVERRUN
+            if self.overwrite {
+                self.rx_fifo[self.rx_wr] = b
+                self.rx_wr = (self.rx_wr + 1) % FIFO_BYTES
+            }
             return
         }
-        self.rx_fifo[(self.rx_head + self.rx_n) % FIFO_BYTES] = b
+        self.rx_fifo[self.rx_wr] = b
+        self.rx_wr = (self.rx_wr + 1) % FIFO_BYTES
         self.rx_n = self.rx_n + 1
         if self.rx_n >= self.full_level || not self.no_timeout {
             self.raw = self.raw | EV_RX
@@ -191,7 +224,8 @@ extension FakeUart {
     public func inject_break(&var self) { self.raw = self.raw | EV_BREAK }
 
     /// Schedules one action for the start of the `at`-th call of kind `call`
-    /// from now (`CALL_RX_COUNT`, `CALL_TX_COUNT` or `CALL_CLEAR`): `feed_n`
+    /// from now (`CALL_RX_COUNT`, `CALL_TX_COUNT`, `CALL_CLEAR` or
+    /// `CALL_EVENTS`): `feed_n`
     /// bytes arrive, counting up from `feed_first`; the causes in `raw` are
     /// raised; and the wire takes `drain` bytes. The call then runs as it
     /// would have.
@@ -204,6 +238,13 @@ extension FakeUart {
         self.arm_feed_first = feed_first
         self.arm_raw = raw
         self.arm_drain = drain
+    }
+
+    /// Has `n` bytes arrive, counting up from `first`, just after the next
+    /// clear that includes the overrun has taken effect, once.
+    public func after_overrun_clear(&var self, first: UInt8, n: Int) {
+        self.clear_feed_first = first
+        self.clear_feed_n = n
     }
 
     /// Counts a call of kind `call`, and runs the scheduled action when it is
@@ -247,6 +288,16 @@ extension FakeUart: UartDevice {
         b
     }
 
+    /// A reset: the FIFO is empty from the next slot on. The causes are left
+    /// as they are.
+    func discard_rx(&var self) -> Int {
+        let n = self.rx_n
+        self.rx_n = 0
+        self.rx_head = self.rx_wr
+        self.discards = self.discards + 1
+        n
+    }
+
     func tx_count(&var self) -> Int {
         self.tick(CALL_TX_COUNT)
         if self.instant { return 0 }
@@ -272,6 +323,7 @@ extension FakeUart: UartDevice {
     }
 
     func events(&var self) -> UInt32 {
+        self.tick(CALL_EVENTS)
         if self.tx_enabled {
             self.raw
         } else {
@@ -282,6 +334,11 @@ extension FakeUart: UartDevice {
     func clear_events(&var self, bits: UInt32) {
         self.tick(CALL_CLEAR)
         self.raw = self.raw & (0xFFFF_FFFF ^ bits)
+        if (bits & EV_OVERRUN) != 0 && self.clear_feed_n > 0 {
+            let n = self.clear_feed_n
+            self.clear_feed_n = 0
+            self.feed_run(self.clear_feed_first, n)
+        }
     }
 
     func tx_interrupt(&var self, on: Bool) {
