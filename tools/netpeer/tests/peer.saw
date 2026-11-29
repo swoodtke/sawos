@@ -4,7 +4,8 @@
 // own byte code, not by src/wire.saw.
 
 import std.data.{Data}
-import netpeer.peer.{DIAL_ISS, DIAL_PORT, ECHO_ISS, Peer, Script, Handled}
+import netpeer.peer.{DIAL_ISS, DIAL_PORT, DROP_MSS, DROPPED_SEGMENT, ECHO_ISS, Peer,
+                     Script, Handled}
 
 static GUEST_MAC: UInt = 0x5254_0012_3456
 static PEER_MAC: UInt = 0x5255_0A00_0202
@@ -1258,8 +1259,10 @@ func dnsf(spec: &DnsSpec) -> Data {
 static GUEST_PORT: UInt = 49152
 
 /// A guest's TCP segment from `sport` to `dport` at `seq` acknowledging `ack`
-/// with `flags`, data offset `offset` bytes (options zero), carrying `text`.
-/// `break_sum` breaks its checksum.
+/// with `flags`, data offset `offset` bytes (options zero), carrying `text`
+/// and then `len` bytes of the stream's pattern from offset `from`, the one
+/// at `wrong` of them (unless it is -1) off by one. `break_sum` breaks its
+/// checksum.
 struct TcpSpec {
     sport: UInt,
     dport: UInt,
@@ -1268,13 +1271,26 @@ struct TcpSpec {
     flags: UInt,
     offset: Int,
     text: String,
+    from: Int,
+    len: Int,
+    wrong: Int,
     break_sum: Bool,
 }
 
 extension TcpSpec {
     static func of(seq: UInt, ack: UInt, flags: UInt, text: String) -> TcpSpec {
         TcpSpec(sport: GUEST_PORT, dport: 7, seq: seq, ack: ack, flags: flags,
-                offset: 20, text: text, break_sum: false)
+                offset: 20, text: text, from: 0, len: 0, wrong: -1,
+                break_sum: false)
+    }
+
+    /// A segment to the dropping sink's port with `len` bytes of the
+    /// pattern from `from`.
+    static func sink(seq: UInt, ack: UInt, flags: UInt, from: Int,
+                     len: Int) -> TcpSpec {
+        TcpSpec(sport: GUEST_PORT, dport: 9, seq: seq, ack: ack, flags: flags,
+                offset: 20, text: "", from: from, len: len, wrong: -1,
+                break_sum: false)
     }
 
     func bytes(&self, field: UInt) -> Data {
@@ -1292,6 +1308,14 @@ extension TcpSpec {
             put(&var t, 0, 1)
         }
         put_text(&var t, self.text)
+        var i = 0
+        while i < self.len {
+            let k = self.from + i
+            let b = (k * 7 + 1) % 256
+            let v = if i == self.wrong { (b + 1) % 256 } else { b }
+            put(&var t, v as UInt, 1)
+            i = i + 1
+        }
         t
     }
 
@@ -1314,7 +1338,14 @@ extension TcpSpec {
 /// checksum that verifies.
 func tcp_reply_is(r: &Data, seq: UInt, ack: UInt, flags: UInt, mss: Bool,
                   text: String) -> Bool {
-    let header = if mss { 24 } else { 20 }
+    tcp_reply_from(&r, 7, seq, ack, flags, if mss { 1460 } else { 0 }, text)
+}
+
+/// `tcp_reply_is` from `port`, the segment size option stating `mss` unless
+/// it is 0.
+func tcp_reply_from(r: &Data, port: UInt, seq: UInt, ack: UInt, flags: UInt,
+                    mss: UInt, text: String) -> Bool {
+    let header = if mss != 0 { 24 } else { 20 }
     let total = 20 + header + text.len()
     if at(&r, 0, 6) != GUEST_MAC || at(&r, 6, 6) != PEER_MAC ||
        at(&r, 12, 2) != IPV4 || at(&r, 16, 2) != (total as UInt) ||
@@ -1329,7 +1360,7 @@ func tcp_reply_is(r: &Data, seq: UInt, ack: UInt, flags: UInt, mss: Bool,
         print("a TCP checksum that does not verify")
         return false
     }
-    if at(&r, t, 2) != 7 || at(&r, t + 2, 2) != GUEST_PORT ||
+    if at(&r, t, 2) != port || at(&r, t + 2, 2) != GUEST_PORT ||
        at(&r, t + 4, 4) != seq || at(&r, t + 8, 4) != ack ||
        at(&r, t + 12, 1) != ((header / 4) as UInt) << 4 ||
        at(&r, t + 13, 1) != flags || at(&r, t + 14, 2) != 8192 ||
@@ -1337,7 +1368,7 @@ func tcp_reply_is(r: &Data, seq: UInt, ack: UInt, flags: UInt, mss: Bool,
         print("seq {at(&r, t + 4, 4)} ack {at(&r, t + 8, 4)} flags {at(&r, t + 13, 1)}")
         return false
     }
-    if mss && at(&r, t + 20, 4) != 0x0204_05B4 {
+    if mss != 0 && at(&r, t + 20, 4) != (0x0204_0000 | mss) {
         return false
     }
     var i = 0
@@ -1471,6 +1502,133 @@ func tcp_tests() {
     let _ = say(&var closing, TcpSpec.of(1001, ECHO_ISS + 1, FIN | ACK, ""))
     refuses(&var closing, TcpSpec.of(1002, ECHO_ISS + 2, ACK, "x"),
             "data after the close", "data in LAST-ACK")
+}
+
+// ---- the dropping sink ------------------------------------------------------
+
+/// The guest's segment `k` of 256 bytes to the sink, its stream starting
+/// at 1001.
+func seg(k: Int) -> TcpSpec {
+    TcpSpec.sink(1001 + ((256 * k) as UInt), ECHO_ISS + 1, ACK, 256 * k, 256)
+}
+
+/// The sink with its handshake done.
+func sink_up() -> Peer {
+    var p = Peer(script: Script.TcpDrop)
+    let _ = say(&var p, TcpSpec.sink(1000, 0, SYN, 0, 0))
+    let _ = say(&var p, TcpSpec.sink(1001, ECHO_ISS + 1, ACK, 0, 0))
+    p
+}
+
+/// The sink after segments 0 to 3, and 4 dropped.
+func sink_dropped() -> Peer {
+    var p = sink_up()
+    var k = 0
+    while k < 5 {
+        let _ = say(&var p, seg(k))
+        k = k + 1
+    }
+    p
+}
+
+/// Whether `h` is one acknowledgment of `ack` from the sink, and no line.
+func sink_acked(h: &Handled, ack: UInt) -> Bool {
+    h.lines.len() == 0 && h.replies.len() == 1 &&
+        tcp_reply_from(&(h.replies.get(0) ?? Data()), 9, ECHO_ISS + 1, ack, ACK,
+                       0, "")
+}
+
+func sink_tests() {
+    check(known("tcp_drop"), "tcp_drop")
+    var p = Peer(script: Script.TcpDrop)
+    let syn = say(&var p, TcpSpec.sink(1000, 0, SYN, 0, 0))
+    lines_are(&syn, &one("peer: tcp syn from 10.0.2.15:49152 to port 9, answered"),
+              "the sink's syn")
+    check(syn.replies.len() == 1 &&
+          tcp_reply_from(&(syn.replies.get(0) ?? Data()), 9, ECHO_ISS, 1001,
+                         SYN | ACK, DROP_MSS, ""), "the SYN,ACK states 256")
+    let est = say(&var p, TcpSpec.sink(1001, ECHO_ISS + 1, ACK, 0, 0))
+    lines_are(&est, &one("peer: tcp established"), "the sink's handshake")
+    var k = 0
+    while k < 4 {
+        let h = say(&var p, seg(k))
+        check(sink_acked(&h, 1001 + ((256 * (k + 1)) as UInt)),
+              "each segment in order is acknowledged")
+        k = k + 1
+    }
+    let drop = say(&var p, seg(4))
+    lines_are(&drop, &one("peer: tcp segment at byte 1024 dropped"), "the drop")
+    check(drop.replies.len() == 0 && DROPPED_SEGMENT == 5,
+          "the fifth is not acknowledged")
+    k = 5
+    while k < 8 {
+        let h = say(&var p, seg(k))
+        check(sink_acked(&h, 2025), "past the hole: a duplicate acknowledgment")
+        k = k + 1
+    }
+    let again = say(&var p, seg(4))
+    lines_are(&again,
+              &one("peer: tcp byte 1024 sent again after three duplicate acknowledgments"),
+              "the hole filled")
+    check(again.replies.len() == 1 &&
+          tcp_reply_from(&(again.replies.get(0) ?? Data()), 9, ECHO_ISS + 1, 3049,
+                         ACK, 0, ""), "everything held is acknowledged with it")
+    let next = say(&var p, seg(8))
+    check(sink_acked(&next, 3305), "and the stream goes on")
+    let fin = say(&var p, TcpSpec.sink(3305, ECHO_ISS + 1, FIN | ACK, 0, 0))
+    lines_are(&fin, &one("peer: tcp fin after 2304 bytes of the pattern, answered with fin"),
+              "the sink's FIN")
+    check(fin.replies.len() == 1 &&
+          tcp_reply_from(&(fin.replies.get(0) ?? Data()), 9, ECHO_ISS + 1, 3306,
+                         FIN | ACK, 0, ""), "answered with the peer's")
+    let last = say(&var p, TcpSpec.sink(3306, ECHO_ISS + 2, ACK, 0, 0))
+    lines_are(&last, &one("peer: tcp closed"), "the sink's last ACK")
+
+    // The refusals, each by one check.
+    var early = sink_dropped()
+    let _ = say(&var early, seg(5))
+    let _ = say(&var early, seg(6))
+    let few = say(&var early, seg(4))
+    lines_are(&few,
+              &one("peer: unexpected: byte 1024 sent again after 2 duplicate acknowledgments"),
+              "too few duplicates")
+    check(few.replies.len() == 1, "the hole is filled all the same")
+    var old = sink_up()
+    let _ = say(&var old, seg(0))
+    refuses(&var old, seg(0), "a TCP segment at byte 0 sent again", "a segment again")
+    var twice = sink_dropped()
+    let _ = say(&var twice, seg(5))
+    refuses(&var twice, seg(5), "a TCP segment at byte 1280 sent again",
+            "a held segment again")
+    var full = sink_dropped()
+    k = 5
+    while k < 21 {
+        let _ = say(&var full, seg(k))
+        k = k + 1
+    }
+    refuses(&var full, seg(21), "more segments past a hole than the peer holds",
+            "the holding full")
+    var wrong = sink_up()
+    var bad = seg(0)
+    bad.wrong = 3
+    refuses(&var wrong, bad, "byte 3 of the stream is 23, not 22", "a byte off the pattern")
+    var past = sink_dropped()
+    var late_fin = seg(5)
+    late_fin.flags = FIN | ACK
+    refuses(&var past, late_fin, "a TCP FIN past a hole", "a FIN past a hole")
+    var early_fin = sink_dropped()
+    let _ = say(&var early_fin, seg(5))
+    refuses(&var early_fin, TcpSpec.sink(2025, ECHO_ISS + 1, FIN | ACK, 0, 0),
+            "a TCP FIN before the segments held", "a FIN with segments held")
+    var stray = sink_up()
+    refuses(&var stray, TcpSpec.sink(1301, ECHO_ISS + 1, ACK, 0, 0),
+            "a TCP segment at byte 300, not 0", "an ACK out of place")
+    var wrong_ack = sink_up()
+    refuses(&var wrong_ack, TcpSpec.sink(1001, ECHO_ISS + 2, ACK, 0, 256),
+            "a TCP acknowledgment of 16777218, not 16777217", "the sink's acknowledgment")
+    var to_echo = Peer(script: Script.TcpDrop)
+    refuses(&var to_echo, TcpSpec.of(1000, 0, SYN, ""), "a TCP segment to port 7",
+            "the sink's port")
 }
 
 /// `frame` with its IPv4 total length set to what it holds and the header's
@@ -1651,4 +1809,5 @@ func main() {
     dns_refusals()
     tcp_tests()
     svc_tests()
+    sink_tests()
 }

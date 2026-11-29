@@ -37,6 +37,9 @@
 //!                          knows (one by a CNAME) and one it does not.
 //!   - `tcp_echo`           a TCP connection to the peer's echo port: a
 //!                          message written and read back, and the close.
+//!   - `tcp_drop`           a TCP connection to the peer's dropping sink: a
+//!                          stream longer than the send buffer written, one of
+//!                          its segments lost and sent again, and the close.
 //!
 //! Nothing here keeps time but `dhcp_retry`: every stack call is given
 //! `now = 0`, and `poll` is never called. Each wait is on an event the driver
@@ -102,6 +105,13 @@ static BURST_PORT: UInt16 = 7
 
 /// The port the peer's `tcp_echo` script serves.
 static TCP_ECHO_PORT: UInt16 = 7
+
+/// The port the peer's `tcp_drop` script serves, the stream written to it,
+/// and the writes it goes in: of the peer's segment size, so every segment
+/// is a whole one.
+static TCP_DROP_PORT: UInt16 = 9
+static TCP_DROP_BYTES: Int = 4096
+static TCP_DROP_CHUNK: Int = 256
 
 // =============================================================================
 // Words for the transcript
@@ -553,6 +563,7 @@ func scenario(inlet: PipeInlet) -> Int {
     if which.equals("dhcp_retry") { return dhcp_flow(&var link, true) }
     if which.equals("dns") { return dns_flow(&var link) }
     if which.equals("tcp_echo") { return tcp_echo(&var link) }
+    if which.equals("tcp_drop") { return tcp_drop(&var link) }
     no_scenario(which)
 }
 
@@ -1301,6 +1312,87 @@ func tcp_echo(l: &var Link) -> Int {
     var back = Text(bytes: [0; 64], len: 0)
     try read_back(&var l, &var stack.value(), id, &var back, n) catch { return error }
     report_tcp_read(&back)
+    try stack.value().tcp_close(id, 0, &var l) catch { return failed("tcp_close", &error) }
+    if let f = l.failed.take() { return failed("tcp_close", &f) }
+    try await_tcp(&var l, &var stack.value(), id, State.TimeWait) catch { return error }
+    print("SOS netclient: tcp TIME-WAIT")
+    var data: [UInt8; ECHO_BYTES] = [0; ECHO_BYTES]
+    try stack.value().ping(peer, IDENT, 1, &data, 0, &var l) catch { return failed("ping", &error) }
+    if let f = l.failed.take() { return failed("ping", &f) }
+    try await_reply(&var l, &var stack.value(), 1) catch { return error }
+    report_reply(1, &l)
+    let stats = try driver_stats(&l) catch { return error }
+    report_stats(&stats)
+    report_drops(drops(&stack.value()))
+    report_tcp_drops(tcp_drops(&stack.value()))
+    EXIT_OK
+}
+
+/// Waits for the driver's next event and hands `stack` the frames it
+/// published, if it names any.
+func await_frames(l: &var Link, stack: &var Stack) -> Result<Void, Int> {
+    let event = try l.wait_event() catch { return failed("wait_event", &error) }
+    match event {
+        case RxReady(_) -> {
+            try l.receive_all(&var stack) catch { return failed("receive", &error) }
+            if let f = l.failed.take() { return failed("transmit", &f) }
+        },
+        case _ -> {},
+    }
+    return
+}
+
+/// The byte at offset `k` of the stream written to the dropping sink, which
+/// the peer checks every byte against.
+func drop_pattern(k: Int) -> UInt8 {
+    ((k * 7 + 1) % 256) as UInt8
+}
+
+/// A TCP connection to the peer's dropping sink, which drops one segment of
+/// the stream and acknowledges what comes after it with duplicates. The
+/// stream is written as the send buffer has room, and closed once all of it
+/// is acknowledged, so the FIN goes alone. Nothing here passes a time or
+/// calls `poll`, so no retransmission timer runs: only a fast retransmit can
+/// send the lost segment again, and the peer says when it saw one.
+func tcp_drop(l: &var Link) -> Int {
+    try link_up(&l) catch { return error }
+    var stack = try start_stack(&var l) catch { return error }
+    let key: [UInt8; 16] = [0x5A; 16]
+    stack.value().tcp_secret(&key)
+    let peer = Ipv4Addr(10, 0, 2, 2)
+    let to = SocketAddr(addr: peer, port: TCP_DROP_PORT)
+    let id = try stack.value().tcp_connect(to, 0, &var l) catch {
+        return failed("tcp_connect", &error)
+    }
+    if let f = l.failed.take() { return failed("tcp_connect", &f) }
+    try await_tcp(&var l, &var stack.value(), id, State.Established) catch { return error }
+    print("SOS netclient: tcp connected to 10.0.2.2:9")
+    var chunk: [UInt8; TCP_DROP_CHUNK] = [0; TCP_DROP_CHUNK]
+    var written = 0
+    while written < TCP_DROP_BYTES {
+        var i = 0
+        while i < TCP_DROP_CHUNK {
+            chunk[i] = drop_pattern(written + i)
+            i = i + 1
+        }
+        let n = try stack.value().tcp_write(id, &chunk, 0, &var l) catch {
+            if error != CallError.WouldBlock { return failed("tcp_write", &error) }
+            0
+        }
+        if let f = l.failed.take() { return failed("tcp_write", &f) }
+        written = written + n
+        if n == 0 {
+            try await_frames(&var l, &var stack.value()) catch { return error }
+        }
+    }
+    while {
+        let status = try stack.value().tcp_status(id) catch {
+            return failed("tcp_status", &error)
+        }
+        if status.queued == 0 { break }
+        try await_frames(&var l, &var stack.value()) catch { return error }
+    }
+    print("SOS netclient: tcp wrote {} bytes, all acknowledged", written)
     try stack.value().tcp_close(id, 0, &var l) catch { return failed("tcp_close", &error) }
     if let f = l.failed.take() { return failed("tcp_close", &f) }
     try await_tcp(&var l, &var stack.value(), id, State.TimeWait) catch { return error }

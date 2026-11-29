@@ -4,7 +4,9 @@
 // timer firing, backing off and giving up, with Karn's rule on what is
 // measured; the SYN, the SYN,ACK and the FIN sent again; a connection in
 // SYN-RECEIVED reclaimed; the silly window rules on both sides; what a sink
-// refuses staying owed; and the calls' refusals.
+// refuses staying owed; the calls' refusals; and congestion control: slow
+// start, congestion avoidance, the timeout's collapse, fast retransmit and
+// NewReno's recovery, the restart after idle, and the bounds on the window.
 //
 // A is the table under test at 10.0.0.1, port 80, initial sequence number
 // 1000. B is the peer at 10.0.0.2, port 5000, initial sequence number 9000.
@@ -16,9 +18,10 @@ import netstack.addr.{Ipv4Addr, SocketAddr}
 import netstack.tcp
 import netstack.tcp.{ACK, FIN, Header, PSH, RST, SYN, TcpDrop}
 import netstack.tcpconn.{
-    CallError, ConnId, DATA_RETRIES, HANDSHAKE_RTO_MS, IsnSource, MAX_RTO_MS,
-    MIN_RTO_MS, MIN_SEND_MSS, RECEIVE_BUFFER, SEND_BUFFER, SWS_OVERRIDE_MS,
-    SYN_ACK_RETRIES, SYN_RETRIES, SegmentError, SegmentSink, State, Status, Table,
+    CallError, ConnId, DATA_RETRIES, HANDSHAKE_RTO_MS, IsnSource, MAX_CWND,
+    MAX_RTO_MS, MIN_RTO_MS, MIN_SEND_MSS, RECEIVE_BUFFER, SEND_BUFFER,
+    SWS_OVERRIDE_MS, SYN_ACK_RETRIES, SYN_RETRIES, SegmentError, SegmentSink,
+    State, Status, Table,
 }
 
 /// Holds `ok`, naming what failed when it does not.
@@ -69,6 +72,12 @@ func w(seq: UInt32, ack: UInt32, flags: UInt8, window: UInt16, from: Int,
        n: Int, sum: UInt16) -> Want {
     Want(seq: seq, ack: ack, flags: flags, window: window, from: from, n: n,
          sum: sum)
+}
+
+/// A's `k`th segment of 100 bytes, from offset `100 * k`, acknowledging
+/// 9001 and offering the whole receive buffer.
+func hundred(k: Int, flags: UInt8, sum: UInt16) -> Want {
+    w(1001 + ((100 * k) as UInt32), 9001, flags, 4096, 100 * k, 100, sum)
 }
 
 static SEG_BYTES: Int = 1500
@@ -762,6 +771,8 @@ func handshake_retransmitted() {
     let s = r.status()
     check(s.srtt_ms == 0 && s.rto_ms == HANDSHAKE_RTO_MS,
           "no measurement of a resent SYN, and data starts at three seconds")
+    check(s.cwnd == 1460 && s.ssthresh == MAX_CWND,
+          "and the congestion window at one segment, the threshold untouched")
 
     // A SYN never answered: given up after its retries.
     var g = Rig.fresh(MIN_RTO_MS)
@@ -1172,6 +1183,19 @@ func passive_handshake_rto() {
     check(taken(r.feed_at(&from_b(9001, 1001, ACK), 1500)) &&
           r.state() == State.Established &&
           r.status().rto_ms == HANDSHAKE_RTO_MS, "data starts at three seconds")
+    check(r.status().cwnd == 536, "and the congestion window at one segment")
+
+    // A SYN,ACK sent again for the peer's SYN repeated was lost as surely:
+    // one segment too, and the round trip not measured from the first.
+    var again = listening()
+    let _ = again.feed(&from_b(9000, 0, SYN))
+    again.id = again.table.find(end_a(), end_b())!
+    again.out.forget()
+    check(taken(again.feed_at(&from_b(9000, 0, SYN), 500)) &&
+          again.out.got_bytes(&A_SYN_ACK), "the SYN,ACK for the SYN again")
+    check(taken(again.feed_at(&from_b(9001, 1001, ACK), 600)) &&
+          again.status().cwnd == 536 && again.status().srtt_ms == 0,
+          "one segment, and nothing measured")
 }
 
 /// A read into no bytes is refused, whether data waits or the stream ended.
@@ -1184,7 +1208,649 @@ func read_no_room() {
           is_ok(r.read_at(1, 0), 0), "the end is 0 only with room for data")
 }
 
+// -----------------------------------------------------------------------------
+// Congestion control
+// -----------------------------------------------------------------------------
+
+/// Four segments of 100 in flight, the congestion window at its initial four.
+func four_in_flight() -> Rig {
+    var r = connected(100, 8192, MIN_RTO_MS, 0)
+    let _ = r.write(400)
+    r.out.forget()
+    r
+}
+
+/// Six segments of 100 in flight from 1401, the congestion window grown to
+/// 600 by the ACK of the initial four, which measured a round trip of 10.
+func six_in_flight() -> Rig {
+    var r = four_in_flight()
+    let _ = r.feed_at(&from_b(9001, 1401, ACK), 10)
+    let _ = r.write_at(600, 10)
+    r.out.forget()
+    r
+}
+
+/// `six_in_flight` after three duplicate acknowledgments: in fast recovery,
+/// the first of the six sent again and forgotten.
+func recovering() -> Rig {
+    var r = six_in_flight()
+    let dup = from_b(9001, 1401, ACK)
+    let _ = r.feed_at(&dup, 20)
+    let _ = r.feed_at(&dup, 21)
+    let _ = r.feed_at(&dup, 22)
+    check(r.status().recovering, "three duplicates start a recovery")
+    r.out.forget()
+    r
+}
+
+/// Slow start (RFC 5681 §3.1): the initial window, and growth by what each
+/// ACK covers, two segments at most (RFC 3465).
+func slow_start() {
+    let big = connected(1460, 8192, MIN_RTO_MS, 0)
+    check(big.status().cwnd == 4380 && big.status().ssthresh == MAX_CWND,
+          "three segments of 1460 at first, the threshold at its top")
+    check(connected(None, 8192, MIN_RTO_MS, 0).status().cwnd == 2144,
+          "four of 536")
+    check(connected(1095, 8192, MIN_RTO_MS, 0).status().cwnd == 4380 &&
+          connected(1096, 8192, MIN_RTO_MS, 0).status().cwnd == 3288,
+          "four of 1095, three of 1096")
+    var r = connected(100, 8192, MIN_RTO_MS, 0)
+    check(r.status().cwnd == 400, "four of 100")
+    check(r.write(1000) == 1000, "ten segments' worth")
+    let first: [Want; 4] = [
+        hundred(0, ACK, 0x09DF), hundred(1, ACK, 0x4FC1),
+        hundred(2, ACK, 0x95A4), hundred(3, ACK, 0xDD88),
+    ]
+    check(r.out.got(&first),
+          "the congestion window, smaller than the peer's, holds the flight")
+    let second: [Want; 2] = [hundred(4, ACK, 0x276E), hundred(5, ACK, 0x6E51)]
+    check(taken(r.feed_at(&from_b(9001, 1101, ACK), 10)) && r.out.got(&second) &&
+          r.status().cwnd == 500, "a segment's ACK grows it by a segment")
+    let third: [Want; 4] = [
+        hundred(6, ACK, 0xB433), hundred(7, ACK, 0xFC19),
+        hundred(8, ACK, 0x45FE), hundred(9, ACK | PSH, 0x8BD8),
+    ]
+    check(taken(r.feed_at(&from_b(9001, 1401, ACK), 20)) && r.out.got(&third) &&
+          r.status().cwnd == 700, "three segments' ACK grows it by two")
+}
+
+/// The peer's window, when it is the smaller, holds the flight instead.
+func both_windows() {
+    var r = connected(100, 250, MIN_RTO_MS, 0)
+    check(r.write(1000) == 1000 && r.status().cwnd == 400, "the write")
+    let two: [Want; 2] = [hundred(0, ACK, 0x09DF), hundred(1, ACK, 0x4FC1)]
+    check(r.out.got(&two), "what the peer's window holds")
+}
+
+/// A timeout (RFC 5681 §3.1): the threshold half the flight, the window one
+/// segment; the slow start after it grows a segment an ACK at most; and
+/// congestion avoidance grows a segment for each window acknowledged.
+func timeout_collapse() {
+    var r = four_in_flight()
+    let _ = r.feed_at(&from_b(9001, 1401, ACK), 10)
+    check(is_ok(r.write_at(600, 10), 600) && r.out.count == 6 &&
+          r.status().cwnd == 600, "six segments in flight")
+    r.out.forget()
+    r.poll(1009)
+    check(r.out.silent(), "not before the timeout")
+    r.poll(1010)
+    let first: [Want; 1] = [hundred(4, ACK, 0x276E)]
+    check(r.out.got(&first) && r.status().cwnd == 100 &&
+          r.status().ssthresh == 300,
+          "the timeout: the threshold half the flight, the window a segment")
+    let two: [Want; 2] = [hundred(5, ACK, 0x6E51), hundred(6, ACK, 0xB433)]
+    check(taken(r.feed_at(&from_b(9001, 1501, ACK), 1020)) && r.out.got(&two) &&
+          r.status().cwnd == 200, "a segment's ACK grows it by one")
+    let three: [Want; 3] = [
+        hundred(7, ACK, 0xFC19), hundred(8, ACK, 0x45FE),
+        hundred(9, ACK | PSH, 0x8BD8),
+    ]
+    check(taken(r.feed_at(&from_b(9001, 1701, ACK), 1030)) &&
+          r.out.got(&three) && r.status().cwnd == 300,
+          "after a timeout, two segments' ACK grows it by one too")
+    check(taken(r.feed_at(&from_b(9001, 1801, ACK), 1040)) &&
+          taken(r.feed_at(&from_b(9001, 1901, ACK), 1050)) &&
+          r.status().cwnd == 300, "at the threshold, less than a window acked")
+    check(taken(r.feed_at(&from_b(9001, 2001, ACK), 1060)) && r.out.silent() &&
+          r.status().cwnd == 400, "a window acknowledged grows it a segment")
+    let four: [Want; 4] = [
+        hundred(10, ACK, 0xD2C3), hundred(11, ACK, 0x1BAA),
+        hundred(12, ACK, 0x638E), hundred(13, ACK | PSH, 0xAA68),
+    ]
+    check(is_ok(r.write_at(400, 1070), 400) && r.out.got(&four),
+          "and four go")
+    // What an ACK covers past a window counts towards the next one.
+    let _ = r.feed_at(&from_b(9001, 2101, ACK), 1080)
+    let _ = r.write_at(100, 1080)
+    let _ = r.feed_at(&from_b(9001, 2501, ACK), 1090)
+    check(r.status().cwnd == 500, "a window and a segment acknowledged")
+    let _ = r.write_at(500, 1100)
+    let _ = r.feed_at(&from_b(9001, 2901, ACK), 1110)
+    check(r.status().cwnd == 600, "the segment past it counted")
+
+    // An ACK of everything the timeout had in flight ends its slow growth.
+    var whole = six_in_flight()
+    whole.poll(1010)
+    check(taken(whole.feed_at(&from_b(9001, 2001, ACK), 1020)) &&
+          whole.status().cwnd == 200, "all six acknowledged: one segment more")
+    check(is_ok(whole.write_at(200, 1030), 200) &&
+          taken(whole.feed_at(&from_b(9001, 2201, ACK), 1040)) &&
+          whole.status().cwnd == 400, "past them, two segments' ACK adds two")
+
+    // The same segment timed out again: the flight, and the threshold, as
+    // before.
+    var again = six_in_flight()
+    again.poll(1010)
+    check(again.status().ssthresh == 300, "the first timeout")
+    again.poll(3010)
+    check(again.status().ssthresh == 300 && again.status().retries == 2 &&
+          again.status().cwnd == 100, "the second keeps the threshold")
+}
+
+/// Fast retransmit (RFC 5681 §3.2): the third duplicate sends the earliest
+/// segment again, and a fourth inflates the window and sends nothing again;
+/// a storm of them inflates it once for each segment that was in flight.
+func fast_retransmit() {
+    var r = six_in_flight()
+    let dup = from_b(9001, 1401, ACK)
+    check(taken(r.feed_at(&dup, 20)) && taken(r.feed_at(&dup, 21)) &&
+          r.out.silent() && r.status().dupacks == 2 && not r.status().recovering,
+          "two duplicates send nothing")
+    let resent: [Want; 1] = [hundred(4, ACK, 0x276E)]
+    check(taken(r.feed_at(&dup, 22)) && r.out.got(&resent),
+          "the third sends the earliest again")
+    let s = r.status()
+    check(s.recovering && s.ssthresh == 300 && s.cwnd == 600 &&
+          s.snd_nxt == 2001,
+          "half the flight, three segments above it, and SND.NXT kept")
+    check(taken(r.feed_at(&dup, 23)) && r.out.silent() && r.status().cwnd == 700,
+          "a fourth inflates the window and is not sent again")
+    var k = 0
+    while k < 100 {
+        let _ = r.feed_at(&dup, 24)
+        k = k + 1
+    }
+    check(r.out.silent() && r.status().cwnd == 900 && r.status().recovering,
+          "a storm inflates it by the six segments that were in flight")
+    let fresh: [Want; 3] = [
+        hundred(10, ACK, 0xD2C3), hundred(11, ACK, 0x1BAA),
+        hundred(12, ACK | PSH, 0x6386),
+    ]
+    check(is_ok(r.write_at(300, 25), 300) && r.out.got(&fresh),
+          "what the inflated window holds goes")
+
+    // A segment the sink refuses is owed.
+    var o = six_in_flight()
+    let _ = o.feed_at(&dup, 20)
+    let _ = o.feed_at(&dup, 21)
+    o.out.room = 0
+    check(taken(o.feed_at(&dup, 22)) && o.out.silent(), "the sink refuses it")
+    o.out.room = 1_000_000
+    check(taken(o.table.output(22, &var o.out)) && o.out.got(&resent),
+          "and it goes with the next output")
+    // Or a timeout sends it, once.
+    var t = six_in_flight()
+    let _ = t.feed_at(&dup, 20)
+    let _ = t.feed_at(&dup, 21)
+    t.out.room = 0
+    let _ = t.feed_at(&dup, 22)
+    t.out.room = 1_000_000
+    t.poll(1010)
+    check(t.out.got(&resent) && not t.status().recovering,
+          "a timeout before the next output sends it once")
+
+    // What goes again stays inside the peer's window.
+    var narrow = six_in_flight()
+    let shut = from_b(9001, 1401, ACK, 0, 50)
+    check(taken(narrow.feed_at(&shut, 15)) && narrow.status().dupacks == 0,
+          "the peer's window narrows to 50")
+    let _ = narrow.feed_at(&shut, 20)
+    let _ = narrow.feed_at(&shut, 21)
+    let fifty: [Want; 1] = [w(1401, 9001, ACK, 4096, 400, 50, 0x537A)]
+    check(taken(narrow.feed_at(&shut, 22)) && narrow.out.got(&fifty),
+          "fifty bytes of the earliest segment go again")
+
+    // With the peer's window shut it is owed until the window opens.
+    var closed = six_in_flight()
+    let zero = from_b(9001, 1401, ACK, 0, 0)
+    let _ = closed.feed_at(&zero, 15)
+    let _ = closed.feed_at(&zero, 20)
+    let _ = closed.feed_at(&zero, 21)
+    check(taken(closed.feed_at(&zero, 22)) && closed.out.silent() &&
+          closed.status().recovering, "nothing goes into a shut window")
+    check(taken(closed.feed_at(&dup, 23)) && closed.out.got(&resent),
+          "and it goes when the window opens")
+
+    // The FIN goes again with the last of the data, or alone.
+    k = 0
+    while k < 2 {
+        var f = four_in_flight()
+        let fin: [Want; 1] = [w(1401, 9001, FIN | ACK, 4096, 0, 0, 0x4F57)]
+        check(taken(f.table.close(f.id, 0, &var f.out)) && f.out.got(&fin),
+              "the FIN behind the data")
+        let una: UInt32 = if k == 0 { 1301 } else { 1401 }
+        let at_una = from_b(9001, una, ACK)
+        let _ = f.feed(&at_una)
+        let _ = f.feed(&at_una)
+        let _ = f.feed(&at_una)
+        if k == 0 {
+            let tail: [Want; 1] = [w(1301, 9001, ACK | PSH | FIN, 4096, 300, 100,
+                                     0xDD7F)]
+            check(taken(f.feed(&at_una)) && f.out.got(&tail),
+                  "the last segment and the FIN go again")
+        } else {
+            check(taken(f.feed(&at_una)) && f.out.got(&fin),
+                  "the FIN goes again alone")
+        }
+        k = k + 1
+    }
+}
+
+/// RFC 5681 §2: a duplicate is an ACK of SND.UNA, with data in flight, no
+/// data, no FIN, and the window offered before.
+func duplicates_defined() {
+    var idle = connected(100, 8192, MIN_RTO_MS, 0)
+    let _ = idle.feed(&from_b(9001, 1001, ACK))
+    check(idle.status().dupacks == 0, "nothing in flight")
+    var data = four_in_flight()
+    let _ = data.feed(&from_b(9001, 1001, ACK, 10))
+    check(data.status().dupacks == 0, "data on it")
+    var fin = four_in_flight()
+    let _ = fin.feed(&from_b(9001, 1001, FIN | ACK))
+    check(fin.status().dupacks == 0, "a FIN on it")
+    var moved = four_in_flight()
+    let _ = moved.feed(&from_b(9001, 1001, ACK, 0, 4000))
+    check(moved.status().dupacks == 0, "another window")
+    var old = four_in_flight()
+    let _ = old.feed(&from_b(9001, 1101, ACK))
+    let _ = old.feed(&from_b(9001, 1001, ACK))
+    check(old.status().dupacks == 0, "an acknowledgment before SND.UNA")
+    var early = listening()
+    let _ = early.feed(&from_b(9000, 0, SYN))
+    early.id = early.table.find(end_a(), end_b())!
+    let _ = early.table.close(early.id, 0, &var early.out)
+    let _ = early.feed(&from_b(9001, 1000, ACK))
+    check(early.status().dupacks == 0 && early.state() == State.FinWait1,
+          "before the SYN is acknowledged")
+    var one = four_in_flight()
+    let _ = one.feed(&from_b(9001, 1001, ACK))
+    check(one.status().dupacks == 1, "and a duplicate")
+    let _ = one.feed(&from_b(9001, 1001, ACK))
+    let _ = one.feed(&from_b(9001, 1101, ACK))
+    check(one.status().dupacks == 0, "an ACK of new data starts the count again")
+}
+
+/// NewReno's partial acknowledgment (RFC 6582 §3.2 step 5): the next hole
+/// goes, the window less what was acknowledged and a segment back for a
+/// segment's worth, and only the first restarts the timer.
+func partial_ack() {
+    var r = recovering()
+    let hole: [Want; 1] = [hundred(6, ACK, 0xB433)]
+    check(taken(r.feed_at(&from_b(9001, 1601, ACK), 30)) && r.out.got(&hole) &&
+          r.status().recovering && r.status().cwnd == 500,
+          "two segments acknowledged: the next hole, and a segment less")
+    let next: [Want; 1] = [hundred(7, ACK, 0xFC19)]
+    check(taken(r.feed_at(&from_b(9001, 1701, ACK), 500)) && r.out.got(&next) &&
+          r.status().cwnd == 500, "one segment acknowledged: none less")
+    let half: [Want; 1] = [w(1751, 9001, ACK, 4096, 750, 100, 0xA08A)]
+    check(taken(r.feed_at(&from_b(9001, 1751, ACK), 600)) && r.out.got(&half) &&
+          r.status().cwnd == 450, "half a segment: that much less")
+    r.poll(1029)
+    check(r.out.silent(), "the first partial acknowledgment restarted the timer")
+    r.poll(1030)
+    check(r.out.got(&half) && not r.status().recovering &&
+          r.status().cwnd == 100, "and the later ones did not")
+}
+
+/// NewReno's full acknowledgment (RFC 6582 §3.2 step 3): recovery ends, the
+/// window the threshold or, less, the flight and a segment, and the timer
+/// restarted; and duplicates start a recovery again only once an ACK has
+/// passed what the last one began with (step 1).
+func full_ack() {
+    var r = recovering()
+    check(taken(r.feed_at(&from_b(9001, 2001, ACK), 100)) && r.out.silent() &&
+          not r.status().recovering && r.status().cwnd == 200,
+          "nothing in flight: a segment's window and one more")
+    // SRTT is 1 after the handshake's 0 and the first flight's 10; the
+    // segment sent again, acknowledged at 90, would make it 12.
+    check(r.status().srtt_ms == 1, "the segment sent again is not measured")
+
+    var l = recovering()
+    let dup = from_b(9001, 1401, ACK)
+    check(is_ok(l.write_at(300, 30), 300) && l.out.silent(), "new data waits")
+    let new_data: [Want; 3] = [
+        hundred(10, ACK, 0xD2C3), hundred(11, ACK, 0x1BAA),
+        hundred(12, ACK | PSH, 0x6386),
+    ]
+    let _ = l.feed_at(&dup, 31)
+    let _ = l.feed_at(&dup, 32)
+    let _ = l.feed_at(&dup, 33)
+    check(l.out.got(&new_data), "each duplicate lets a segment go")
+    l.out.room = 0
+    check(taken(l.feed_at(&from_b(9001, 1501, ACK), 40)) && l.out.silent(),
+          "a partial acknowledgment, its segment refused")
+    l.out.room = 1_000_000
+    check(taken(l.feed_at(&from_b(9001, 2001, ACK), 100)) && l.out.silent() &&
+          not l.status().recovering && l.status().cwnd == 300 &&
+          l.status().dupacks == 0,
+          "three in flight: the threshold, nothing owed, no duplicates")
+    l.poll(1040)
+    check(l.out.silent(), "the full acknowledgment restarted the timer")
+    let at_recover = from_b(9001, 2001, ACK)
+    let _ = l.feed_at(&at_recover, 110)
+    let _ = l.feed_at(&at_recover, 111)
+    check(taken(l.feed_at(&at_recover, 112)) && l.out.silent() &&
+          not l.status().recovering,
+          "duplicates of the full acknowledgment start no recovery")
+    let _ = l.feed_at(&from_b(9001, 2101, ACK), 120)
+    let again = from_b(9001, 2101, ACK)
+    let resent: [Want; 1] = [hundred(11, ACK, 0x1BAA)]
+    let _ = l.feed_at(&again, 130)
+    let _ = l.feed_at(&again, 131)
+    check(taken(l.feed_at(&again, 132)) && l.out.got(&resent) &&
+          l.status().recovering, "past it, a new loss, a new recovery")
+    let next: [Want; 1] = [hundred(12, ACK | PSH, 0x6386)]
+    check(taken(l.feed_at(&from_b(9001, 2201, ACK), 200)) && l.out.got(&next),
+          "its first partial acknowledgment")
+    l.poll(1199)
+    check(l.out.silent(), "restarts the timer, as the last recovery's did")
+    l.poll(1200)
+    check(l.out.got(&next), "until it expires")
+}
+
+/// Congestion avoidance's count of bytes towards a segment starts again
+/// after a timeout, and after a recovery.
+func avoidance_counted() {
+    var r = four_in_flight()
+    r.poll(1000)
+    let _ = r.feed_at(&from_b(9001, 1101, ACK), 1010)
+    let _ = r.feed_at(&from_b(9001, 1201, ACK), 1020)
+    check(r.status().cwnd == 200 && r.status().ssthresh == 200,
+          "half a window counted in avoidance")
+    r.out.forget()
+    r.poll(3020)
+    let _ = r.feed_at(&from_b(9001, 1301, ACK), 3030)
+    let _ = r.feed_at(&from_b(9001, 1401, ACK), 3040)
+    check(r.status().cwnd == 200, "after a timeout, half a window again")
+    r.out.forget()
+    check(is_ok(r.write_at(400, 3050), 400) && r.out.count == 2,
+          "two segments in flight")
+    let _ = r.feed_at(&from_b(9001, 1451, ACK), 3055)
+    check(r.status().cwnd == 200, "half a segment more counted")
+    let dup = from_b(9001, 1451, ACK)
+    let _ = r.feed_at(&dup, 3060)
+    let _ = r.feed_at(&dup, 3061)
+    let _ = r.feed_at(&dup, 3062)
+    check(r.status().recovering, "a recovery")
+    let _ = r.feed_at(&from_b(9001, 1601, ACK), 3070)
+    check(not r.status().recovering && r.status().cwnd == 200, "ended")
+    let _ = r.feed_at(&from_b(9001, 1701, ACK), 3080)
+    check(r.status().cwnd == 200, "and after it, half a window again")
+}
+
+/// A partial acknowledgment of most of the flight deflates the window to a
+/// segment, and so do many of less than a segment each: never below it.
+func deflation_floor() {
+    var k = 0
+    while k < 2 {
+        var r = connected(1, 8192, MIN_RTO_MS, 0)
+        check(r.write(2048) == 2048, "thirty-two segments of 64")
+        var at: UInt32 = 1001
+        var i = 0
+        while i < 14 {
+            at = at + 64
+            let _ = r.feed(&from_b(9001, at, ACK))
+            i = i + 1
+        }
+        let s = r.status()
+        check(s.cwnd == 1152 && s.snd_nxt == 3049, "eighteen in flight")
+        let dup = from_b(9001, at, ACK)
+        let _ = r.feed(&dup)
+        let _ = r.feed(&dup)
+        let _ = r.feed(&dup)
+        check(r.status().recovering && r.status().cwnd == 768, "a recovery")
+        if k == 0 {
+            let _ = r.feed(&from_b(9001, at + 17 * 64, ACK))
+            check(r.status().recovering && r.status().cwnd == 64,
+                  "seventeen segments acknowledged: one left")
+        } else {
+            i = 0
+            while i < 13 {
+                at = at + 63
+                let _ = r.feed(&from_b(9001, at, ACK))
+                i = i + 1
+            }
+            check(r.status().recovering && r.status().cwnd == 64,
+                  "less than a segment at a time: one left")
+        }
+        k = k + 1
+    }
+}
+
+/// After a timeout, duplicates start no recovery until an acknowledgment
+/// passes what was sent before it (RFC 6582 §3.2 step 1): an ACK of SND.MAX
+/// at the timeout is not enough.
+func recovery_held() {
+    var r = four_in_flight()
+    r.poll(1000)
+    let _ = r.feed_at(&from_b(9001, 1101, ACK), 1005)
+    r.out.forget()
+    let dup = from_b(9001, 1101, ACK)
+    let _ = r.feed_at(&dup, 1010)
+    let _ = r.feed_at(&dup, 1011)
+    check(taken(r.feed_at(&dup, 1012)) && r.out.silent() &&
+          not r.status().recovering && r.status().dupacks == 3,
+          "three duplicates after a timeout, and an ACK short of SND.MAX")
+    let _ = r.feed_at(&from_b(9001, 1401, ACK), 1100)
+    check(is_ok(r.write_at(200, 1100), 200) && r.out.count == 2,
+          "what was sent before acknowledged, and more sent")
+    r.out.forget()
+    let at_recover = from_b(9001, 1401, ACK)
+    let _ = r.feed_at(&at_recover, 1110)
+    let _ = r.feed_at(&at_recover, 1111)
+    check(taken(r.feed_at(&at_recover, 1112)) && r.out.silent() &&
+          not r.status().recovering,
+          "duplicates of an ACK at SND.MAX of the timeout start none")
+    let _ = r.feed_at(&from_b(9001, 1501, ACK), 1120)
+    r.out.forget()
+    let past = from_b(9001, 1501, ACK)
+    let resent: [Want; 1] = [w(1501, 9001, ACK | PSH, 4096, 500, 100, 0x6E49)]
+    let _ = r.feed_at(&past, 1130)
+    let _ = r.feed_at(&past, 1131)
+    check(taken(r.feed_at(&past, 1132)) && r.out.got(&resent) &&
+          r.status().recovering, "duplicates of an ACK past it start one")
+
+    // The same after a timeout with holes the retransmissions fill: the
+    // duplicates of those copies acknowledge SND.MAX of the timeout, and
+    // start nothing.
+    var c = connected(1, 8192, MIN_RTO_MS, 0)
+    let _ = c.write(2048)
+    var at: UInt32 = 1001
+    var i = 0
+    while i < 14 {
+        at = at + 64
+        let _ = c.feed(&from_b(9001, at, ACK))
+        i = i + 1
+    }
+    check(c.write(640) == 640, "more waiting behind the flight")
+    c.poll(1000)
+    let after_rto = c.status()
+    let _ = c.feed_at(&from_b(9001, 1961, ACK), 1001)
+    let _ = c.feed_at(&from_b(9001, 2025, ACK), 1002)
+    let _ = c.feed_at(&from_b(9001, 2089, ACK), 1003)
+    let _ = c.feed_at(&from_b(9001, 3049, ACK), 1004)
+    c.out.forget()
+    let copies = from_b(9001, 3049, ACK)
+    let _ = c.feed_at(&copies, 1005)
+    let _ = c.feed_at(&copies, 1006)
+    let _ = c.feed_at(&copies, 1007)
+    let s = c.status()
+    check(s.snd_una == 3049 && s.dupacks == 3 && not s.recovering &&
+          s.ssthresh == after_rto.ssthresh && c.out.silent(),
+          "the copies' duplicates start no recovery")
+}
+
+/// Restart after idle (RFC 5681 §4.1): nothing sent for longer than the
+/// timeout takes the window down to the initial window, and never up.
+func restart_idle() {
+    var k = 0
+    while k < 2 {
+        // Grown to 700 by the ACKs of a flight at 0 and a segment at 500.
+        var r = four_in_flight()
+        let _ = r.feed_at(&from_b(9001, 1401, ACK), 10)
+        let _ = r.write_at(100, 500)
+        let _ = r.feed_at(&from_b(9001, 1501, ACK), 510)
+        r.out.forget()
+        check(r.status().cwnd == 700, "the window grown")
+        if k == 0 {
+            check(is_ok(r.write_at(800, 1500), 800) && r.out.count == 7,
+                  "idle for the timeout, not longer: the window holds")
+        } else {
+            check(is_ok(r.write_at(800, 1501), 800) && r.out.count == 4 &&
+                  r.status().cwnd == 400, "idle for longer: the initial window")
+        }
+        k = k + 1
+    }
+    var low = four_in_flight()
+    low.poll(1000)
+    let _ = low.feed_at(&from_b(9001, 1401, ACK), 1100)
+    low.out.forget()
+    check(low.status().cwnd == 200, "a window under the initial one")
+    check(is_ok(low.write_at(400, 10_000), 400) && low.out.count == 2 &&
+          low.status().cwnd == 200, "is not raised by the restart")
+
+    // A flight whose ACKs still come in is not idle, however long since the
+    // last send: here the timeout is a millisecond, and nothing is timed.
+    var clocked = connected(100, 8192, 0, 0)
+    let _ = clocked.write(400)
+    let _ = clocked.feed_at(&from_b(9001, 1101, ACK), 0)
+    let _ = clocked.feed_at(&from_b(9001, 1201, ACK), 50)
+    check(clocked.status().rto_ms == 1 && clocked.status().cwnd == 600,
+          "ACKs long after the send still grow it")
+}
+
+/// What fast recovery sends again stops at SND.MAX: bytes written and not
+/// sent stay unsent, and go once, after.
+func resend_sent_only() {
+    var r = connected(100, 8192, MIN_RTO_MS, 0)
+    let first: [Want; 1] = [w(1001, 9001, ACK | PSH, 4096, 0, 50, 0xC573)]
+    check(r.write(50) == 50 && r.out.got(&first), "fifty bytes go")
+    check(r.write(30) == 30 && r.out.silent(), "thirty wait behind them")
+    let dup = from_b(9001, 1001, ACK)
+    let _ = r.feed(&dup)
+    let _ = r.feed(&dup)
+    let fifty: [Want; 1] = [w(1001, 9001, ACK, 4096, 0, 50, 0xC57B)]
+    check(taken(r.feed(&dup)) && r.out.got(&fifty) &&
+          r.status().snd_nxt == 1051, "the fifty go again, alone")
+    let tail: [Want; 1] = [w(1051, 9001, ACK | PSH, 4096, 50, 30, 0xF9CF)]
+    check(taken(r.feed(&from_b(9001, 1051, ACK))) && r.out.got(&tail),
+          "then the thirty, once")
+
+    // A FIN the sink refused has not been sent: the data's last segment goes
+    // again without it, and the FIN after.
+    var f = four_in_flight()
+    f.out.room = 0
+    let _ = f.table.close(f.id, 0, &var f.out)
+    let _ = f.feed(&from_b(9001, 1301, ACK))
+    let at = from_b(9001, 1301, ACK)
+    let _ = f.feed(&at)
+    let _ = f.feed(&at)
+    f.out.room = 1_000_000
+    let both: [Want; 2] = [
+        w(1301, 9001, ACK | PSH, 4096, 300, 100, 0xDD80),
+        w(1401, 9001, FIN | ACK, 4096, 0, 0, 0x4F57),
+    ]
+    check(taken(f.feed(&at)) && f.out.got(&both),
+          "the last segment again, then the FIN for the first time")
+}
+
+/// The inflation's count of segments in flight rounds up: three and a half
+/// segments are four.
+func inflation_rounds_up() {
+    var r = connected(100, 8192, MIN_RTO_MS, 0)
+    let _ = r.write(50)
+    let _ = r.write(300)
+    check(r.status().snd_nxt == 1351, "350 bytes in flight")
+    let dup = from_b(9001, 1001, ACK)
+    let _ = r.feed(&dup)
+    let _ = r.feed(&dup)
+    let _ = r.feed(&dup)
+    check(r.status().recovering && r.status().cwnd == 500, "a recovery")
+    let _ = r.feed(&dup)
+    let _ = r.feed(&dup)
+    check(r.status().cwnd == 600, "one inflation past the three")
+}
+
+/// A connection in a TIME-WAIT slot the table takes again starts afresh:
+/// none of the old one's threshold, window or hold on duplicates, which a
+/// timeout had set, carries over.
+func recycled_slot() {
+    var r = four_in_flight()
+    let _ = r.table.close(r.id, 0, &var r.out)
+    r.poll(1000)
+    let _ = r.feed_at(&from_b(9001, 1402, FIN | ACK), 1100)
+    check(r.status().ssthresh == 200 && r.status().cwnd == 200 &&
+          r.state() == State.TimeWait,
+          "the first connection timed out with its FIN, and is in TIME-WAIT")
+    var port: UInt16 = 5001
+    while port <= 5007 {
+        let now = 2000 + (port as UInt64)
+        let peer = SocketAddr(addr: ip_b(), port: port)
+        let id = try! r.table.connect(end_a(), peer, now, &var r.isn, &var r.out)
+        let _ = r.feed_at(&from_b(9000, 1001, SYN | ACK, 0, 8192, 0, port, 100), now)
+        let _ = r.table.close(id, now, &var r.out)
+        let _ = r.feed_at(&from_b(9001, 1002, FIN | ACK, 0, 8192, 0, port), now)
+        check(r.table.state(id) == State.TimeWait, "each of the others in TIME-WAIT")
+        port = port + 1
+    }
+    let old = r.id
+    let late = SocketAddr(addr: ip_b(), port: 6000)
+    r.id = try! r.table.connect(end_a(), late, 3000, &var r.isn, &var r.out)
+    check(r.table.state(old) == State.Closed, "the first one's slot is taken")
+    let _ = r.feed_at(&from_b(9000, 1001, SYN | ACK, 0, 8192, 0, 6000, 100), 3000)
+    let s = r.status()
+    check(s.cwnd == 400 && s.ssthresh == MAX_CWND && s.dupacks == 0 &&
+          not s.recovering, "the new one opens at the initial window")
+    r.out.forget()
+    let _ = r.write_at(400, 3000)
+    let dup = from_b(9001, 1001, ACK, 0, 8192, 0, 6000)
+    let _ = r.feed_at(&dup, 3010)
+    let _ = r.feed_at(&dup, 3011)
+    let _ = r.feed_at(&dup, 3012)
+    check(r.status().recovering, "and its duplicates are not held")
+}
+
+/// The window grows no further than `MAX_CWND`, which no peer's window
+/// passes.
+func window_cap() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    var acked: UInt32 = 1001
+    var k = 0
+    while k < 50 {
+        let _ = r.write(1460)
+        acked = acked + 1460
+        let _ = r.feed(&from_b(9001, acked, ACK))
+        k = k + 1
+    }
+    check(r.status().cwnd == MAX_CWND, "the window at its top")
+}
+
 func main() {
+    slow_start()
+    both_windows()
+    timeout_collapse()
+    fast_retransmit()
+    duplicates_defined()
+    partial_ack()
+    full_ack()
+    recovery_held()
+    avoidance_counted()
+    deflation_floor()
+    restart_idle()
+    resend_sent_only()
+    inflation_rounds_up()
+    recycled_slot()
+    window_cap()
     closing_sends()
     round_to_iss()
     resend_in_window()

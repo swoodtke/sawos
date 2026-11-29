@@ -58,8 +58,41 @@
 //! `SWS_OVERRIDE_MS`. `close` queues a FIN behind the data. Data written
 //! before the handshake ends waits for the SYN's acknowledgment, and a FIN
 //! behind it waits too; a close in SYN-RECEIVED with nothing queued sends its
-//! FIN at once (RFC 9293 §3.10.4). There is no congestion control: the peer's
-//! window is the only limit on what is in flight.
+//! FIN at once (RFC 9293 §3.10.4). What is in flight is limited by the peer's
+//! window and the congestion window both.
+//!
+//! # Congestion control
+//!
+//! RFC 5681, with RFC 6582's NewReno for recovery, counted in bytes. The
+//! congestion window starts at RFC 5681 §3.1's initial window, or at one
+//! segment when the SYN or SYN,ACK had to be sent again, and the slow start
+//! threshold at `MAX_CWND`. Below the threshold the window grows by the bytes
+//! each ACK covers, at most two segments' worth (RFC 3465's byte counting),
+//! or one for each ACK up to the one that covers what was sent before a
+//! timeout (RFC 3465 §2.3); at or above it, by one segment for each window's
+//! worth of bytes acknowledged. A timeout sets the threshold to half the
+//! flight, two segments at the least, and takes the window to one segment
+//! (§3.1, equation 4). A connection with nothing in flight that has sent
+//! nothing for longer than the timeout starts again from the initial window,
+//! or stays below it (§4.1); one whose ACKs still come in is not idle.
+//!
+//! A duplicate acknowledgment is RFC 5681 §2's: data in flight, none on the
+//! segment, neither SYN nor FIN, an acknowledgment of SND.UNA and the window
+//! the peer last offered. The third sends the earliest unacknowledged segment
+//! again and enters fast recovery (§3.2): the threshold as after a timeout,
+//! the window three segments above it, and a segment more for each duplicate
+//! after, up to as many segments as were in flight, which bounds what a
+//! stream of forged duplicates can do (§3.2's note). An acknowledgment short
+//! of everything sent when recovery began sends the next hole and stays
+//! (RFC 6582 §3.2 step 5); one that covers it leaves, the window down to the
+//! threshold, or to the flight and a segment where that is less (step 3).
+//! After a recovery or a timeout, duplicates start no recovery until an
+//! acknowledgment passes everything sent before it began (step 1). The price
+//! is the one RFC 6582 §4 names: when the first segment sent after that is
+//! lost, its duplicates acknowledge no more than it, and only a timeout sends
+//! it again; §4's heuristics are not used. Only `MAX_CWND` and one segment
+//! bound the window: no window a peer offers is larger, and with less nothing
+//! could be sent. Limited transmit (RFC 3042) is not done.
 //!
 //! # Receiving
 //!
@@ -101,9 +134,11 @@
 //! slots such SYNs hold: a stream of them, one per slot in each half minute,
 //! still keeps every slot taken.
 //!
-//! Not here: congestion control, keeping out-of-order data, probing a
-//! window that stays closed, keepalives, and FIN-WAIT-2's and TIME-WAIT's
-//! fuller handling.
+//! A retransmission that fast recovery calls for goes inside the peer's
+//! window, leaves SND.NXT where it is, and is not measured either (Karn).
+//!
+//! Not here: keeping out-of-order data, probing a window that stays closed,
+//! keepalives, and FIN-WAIT-2's and TIME-WAIT's fuller handling.
 //!
 //! # Output
 //!
@@ -117,7 +152,7 @@
 //! acknowledgment with no data, and a reset, carry SND.MAX.
 
 import netstack.addr.{Ipv4Addr, SocketAddr}
-import netstack.bytes.{elapsed}
+import netstack.bytes.{count_up, elapsed}
 import netstack.ether
 import netstack.ipv4
 import netstack.tcp
@@ -188,6 +223,18 @@ public static DATA_RETRIES: UInt32 = 8
 /// flight, before what fits in the window goes anyway (RFC 9293 §3.8.6.2.1's
 /// override timeout).
 public static SWS_OVERRIDE_MS: UInt64 = 200
+
+/// The largest congestion window, and the slow start threshold's start (RFC
+/// 5681 §3.1's "arbitrarily high"): the largest window a peer can offer, so
+/// a larger congestion window could never be used.
+public static MAX_CWND: UInt64 = 65535
+
+/// The duplicate acknowledgments that call for a fast retransmit (RFC 5681
+/// §3.2).
+public static DUPACK_THRESHOLD: UInt32 = 3
+
+static_assert(tcp.OFFERED_MSS <= 2190,
+              "the initial window's largest segment size is 2190")
 
 /// A connection's state (RFC 9293 §3.3.2). A slot that holds no connection
 /// is CLOSED.
@@ -379,6 +426,14 @@ public struct Status {
     public rttvar_ms: UInt64,
     /// The retransmissions since anything new was acknowledged.
     public retries: UInt32,
+    /// The congestion window and the slow start threshold, in bytes.
+    public cwnd: UInt64,
+    public ssthresh: UInt64,
+    /// The duplicate acknowledgments since anything new was acknowledged
+    /// outside a recovery, which a partial acknowledgment keeps.
+    public dupacks: UInt32,
+    /// In fast recovery.
+    public recovering: Bool,
 }
 
 /// Whether `a` comes before `b` in sequence space, which wraps: within half
@@ -415,6 +470,14 @@ func send_mss(offered: UInt16?) -> UInt16 {
     } else {
         tcp.OFFERED_MSS
     }
+}
+
+/// RFC 5681 §3.1's initial window, equation 1, for segments of `smss`
+/// bytes: three segments above 1095 bytes, four at or below. A segment is
+/// never above 2190 bytes here, where it would be two.
+func initial_window(smss: UInt16) -> UInt64 {
+    let s = smss as UInt64
+    if s > 1095 { 3 * s } else { 4 * s }
 }
 
 /// The ephemeral port after `port`, wrapping from the last to the first.
@@ -455,8 +518,8 @@ func reset_reply<S: SegmentSink>(local: SocketAddr, remote: SocketAddr,
 enum Push {
     /// What the window and the silly window rule allow.
     case Normal,
-    /// One segment from SND.NXT, whatever the window and the rule say: the
-    /// retransmission a timeout calls for.
+    /// One segment from SND.NXT, inside both windows whatever the silly
+    /// window rule says: the retransmission a timeout calls for.
     case Resend,
     /// What the window allows, the silly window rule overridden.
     case Override,
@@ -534,8 +597,12 @@ struct Connection {
     /// when.
     held: Bool,
     held_at: UInt64,
-    /// The SYN or the SYN,ACK was sent again.
+    /// The SYN or the SYN,ACK was sent again on a timeout.
     handshake_resent: Bool,
+    /// The SYN or the SYN,ACK was sent again, on a timeout or to answer the
+    /// peer's SYN repeated: one of them was lost, and the congestion window
+    /// opens at one segment.
+    handshake_lost: Bool,
     /// The SYN, or SYN,ACK, is to be sent: it has not been, or a timeout
     /// calls for it again.
     syn_owed: Bool,
@@ -543,6 +610,39 @@ struct Connection {
     syn_acked: Bool,
     /// The connection was aborted and its reset has not gone yet.
     reset_owed: Bool,
+    /// When a segment that takes sequence space last went.
+    sent_at: UInt64,
+
+    /// The congestion window and the slow start threshold, in bytes, and the
+    /// bytes acknowledged in congestion avoidance towards the window's next
+    /// segment.
+    cwnd: UInt64,
+    ssthresh: UInt64,
+    avoid_acked: UInt64,
+    /// Duplicate acknowledgments since anything new was acknowledged outside
+    /// a recovery: a partial acknowledgment keeps the count.
+    dupacks: UInt32,
+    /// In fast recovery.
+    recovering: Bool,
+    /// SND.MAX when the last recovery or timeout began (RFC 6582's
+    /// `recover`), and whether an acknowledgment is yet to pass it: until
+    /// one does, duplicates start no recovery (RFC 6582 §3.2 step 1). A
+    /// recovery lasts until an acknowledgment covers `recover`, or a
+    /// timeout.
+    recover: UInt32,
+    recover_held: Bool,
+    /// A timeout's acknowledgments are coming in, up to the one that covers
+    /// `recover`: each grows slow start by a segment at most, since it may
+    /// cover data the peer had before the timeout sent it again (RFC 3465
+    /// §2.3).
+    after_timeout: Bool,
+    /// The segments' worth this recovery may still inflate the window by.
+    inflation_left: UInt64,
+    /// A partial acknowledgment was taken in this recovery.
+    partial_taken: Bool,
+    /// The earliest unacknowledged segment is to be sent again, as a
+    /// duplicate or partial acknowledgment calls for.
+    resend_owed: Bool,
 
     /// For a connection a listener spawned, the listener's slot, and whether
     /// `accept` has handed it out. A listener that ends aborts what it
@@ -568,8 +668,14 @@ extension Connection {
                    srtt: 0, rttvar: 0, sampled: false, timer_on: false,
                    timer_from: 0, retries: 0, timing: false, timed_seq: 0,
                    timed_at: 0, held: false, held_at: 0,
-                   handshake_resent: false, syn_owed: false,
-                   syn_acked: false, reset_owed: false, listener: -1,
+                   handshake_resent: false, handshake_lost: false,
+                   syn_owed: false,
+                   syn_acked: false, reset_owed: false, sent_at: 0, cwnd: 0,
+                   ssthresh: MAX_CWND, avoid_acked: 0, dupacks: 0,
+                   recovering: false, recover: 0, recover_held: false,
+                   after_timeout: false,
+                   inflation_left: 0, partial_taken: false,
+                   resend_owed: false, listener: -1,
                    accepted: false)
     }
 
@@ -671,6 +777,147 @@ extension Connection {
         }
     }
 
+    /// The largest segment sent, as congestion control counts: bytes.
+    func smss(&self) -> UInt64 {
+        self.send_mss as UInt64
+    }
+
+    /// Sets the congestion window to `w`, held between a segment and
+    /// `MAX_CWND`. Partial acknowledgments of less than a segment each can
+    /// deflate a window further than that.
+    func set_cwnd(&var self, w: UInt64) {
+        let floor = self.smss()
+        self.cwnd = if w < floor {
+            floor
+        } else if w > MAX_CWND {
+            MAX_CWND
+        } else {
+            w
+        }
+    }
+
+    /// RFC 5681's FlightSize: what is sent and not acknowledged.
+    func flight_size(&self) -> UInt64 {
+        (self.snd_max &- self.snd_una) as UInt64
+    }
+
+    /// The slow start threshold after a loss (RFC 5681 equation 4): half the
+    /// flight, but two segments at the least.
+    func loss_threshold(&self) -> UInt64 {
+        let half = self.flight_size() / 2
+        let least = 2 * self.smss()
+        if half > least { half } else { least }
+    }
+
+    /// How much more the congestion window lets go beyond what is in flight
+    /// from SND.UNA to SND.NXT.
+    func congestion_room(&self) -> Int {
+        let flight = (self.snd_nxt &- self.snd_una) as UInt64
+        if flight < self.cwnd { (self.cwnd - flight) as Int } else { 0 }
+    }
+
+    /// RFC 5681 §2's duplicate acknowledgment: a segment with no data,
+    /// neither SYN nor FIN, acknowledging SND.UNA with the window last
+    /// offered, while data is in flight. A SYN is not looked for: none
+    /// reaches here without data, since `arrive` ends the connection on one
+    /// in the window, keeps one before it only for the data it carries into
+    /// the window, and takes a simultaneous open's SYN,ACK only when it
+    /// acknowledges the SYN.
+    func is_duplicate(&self, header: &Header, data: Int) -> Bool {
+        self.syn_acked && self.snd_una != self.snd_max && data == 0 &&
+            not header.has(FIN) && header.ack == self.snd_una &&
+            header.window == self.snd_wnd
+    }
+
+    /// Takes in a duplicate acknowledgment. In recovery it inflates the
+    /// window by a segment, while the recovery has inflations left (RFC 5681
+    /// §3.2 step 4 and its note). Otherwise the third enters fast retransmit
+    /// and fast recovery (steps 2 and 3), unless no acknowledgment has
+    /// passed `recover` since the last recovery or timeout (RFC 6582 §3.2
+    /// step 1).
+    func take_duplicate(&var self) {
+        self.dupacks = count_up(self.dupacks)
+        let smss = self.smss()
+        if self.recovering {
+            if self.inflation_left > 0 {
+                self.inflation_left = self.inflation_left - 1
+                self.set_cwnd(self.cwnd + smss)
+            }
+            return
+        }
+        if self.dupacks != DUPACK_THRESHOLD || self.recover_held {
+            return
+        }
+        // The window may be inflated once for each segment in flight: three
+        // now, the rest by the duplicates to come.
+        let segments = (self.flight_size() + smss - 1) / smss
+        self.inflation_left = if segments > 3 { segments - 3 } else { 0 }
+        self.ssthresh = self.loss_threshold()
+        self.set_cwnd(self.ssthresh + 3 * smss)
+        self.avoid_acked = 0
+        self.recovering = true
+        self.partial_taken = false
+        self.recover = self.snd_max
+        self.recover_held = true
+        self.resend_owed = true
+    }
+
+    /// Takes the acknowledgment of `acked` new bytes, up to `ack`, into the
+    /// congestion window, the SYN's excepted. Answers whether the
+    /// retransmission timer restarts, which in recovery only the first
+    /// partial acknowledgment does (RFC 6582 §3.2 step 5).
+    func congestion_ack(&var self, ack: UInt32, acked: UInt64) -> Bool {
+        let after_timeout = self.after_timeout
+        if self.after_timeout && seq_le(self.recover, ack) {
+            self.after_timeout = false
+        }
+        if self.recover_held && seq_lt(self.recover, ack) {
+            self.recover_held = false
+        }
+        let smss = self.smss()
+        if self.recovering {
+            if seq_le(self.recover, ack) {
+                // A full acknowledgment deflates the window: to the
+                // threshold, or to the flight and a segment where that is
+                // less (RFC 6582 §3.2 step 3's first choice).
+                self.recovering = false
+                self.dupacks = 0
+                self.resend_owed = false
+                let flight = self.flight_size()
+                let deflated = smss + if flight > smss { flight } else { smss }
+                let threshold = self.ssthresh
+                self.set_cwnd(if deflated < threshold { deflated } else {
+                    threshold
+                })
+                return true
+            }
+            // A partial acknowledgment: the window less what it covers, and
+            // a segment back for a segment's worth; the next hole goes.
+            let less = if self.cwnd > acked { self.cwnd - acked } else { 0 }
+            self.set_cwnd(if acked >= smss { less + smss } else { less })
+            self.resend_owed = true
+            let first = not self.partial_taken
+            self.partial_taken = true
+            return first
+        }
+        self.dupacks = 0
+        if self.cwnd < self.ssthresh {
+            // Avoidance counts afresh once slow start ends, as it does after
+            // every timeout, which leaves the window under the threshold.
+            self.avoid_acked = 0
+            let limit = if after_timeout { smss } else { 2 * smss }
+            let grow = if acked < limit { acked } else { limit }
+            self.set_cwnd(self.cwnd + grow)
+        } else {
+            self.avoid_acked = self.avoid_acked + acked
+            if self.avoid_acked >= self.cwnd {
+                self.avoid_acked = self.avoid_acked - self.cwnd
+                self.set_cwnd(self.cwnd + smss)
+            }
+        }
+        true
+    }
+
     /// RFC 9293 §3.10.7.3: a segment for a connection in SYN-SENT.
     func arrive_syn_sent<S: SegmentSink>(
             &var self, header: &Header, data: &[UInt8], now: UInt64,
@@ -733,6 +980,9 @@ extension Connection {
         if self.state == State.SynReceived && syn && not rst &&
            seq == self.irs {
             if not header.has(ACK) {
+                // The SYN,ACK goes again, unmeasured (Karn).
+                self.handshake_lost = true
+                self.timing = false
                 self.send_syn_ack(&var sink)
                 return
             }
@@ -799,8 +1049,11 @@ extension Connection {
             self.send_ack(&var sink)
             return TcpDrop.AckUnsent
         }
+        // A duplicate is told by the window before this segment moves it.
         if seq_lt(self.snd_una, header.ack) {
             self.take_ack(header.ack, now)
+        } else if self.is_duplicate(&header, bytes) {
+            self.take_duplicate()
         }
         // The window moves with a segment no older than the one that last
         // moved it, unless its acknowledgment is a duplicate, below SND.UNA.
@@ -865,8 +1118,11 @@ extension Connection {
     /// Takes in an acknowledgment of `ack`, past SND.UNA and at most
     /// SND.MAX: frees the data it covers, measures the round trip when it
     /// covers the segment being timed, and restarts the timer for what is
-    /// still unacknowledged, or stops it (RFC 6298 §5.2, §5.3).
+    /// still unacknowledged, or stops it (RFC 6298 §5.2, §5.3), as congestion
+    /// control allows.
     func take_ack(&var self, ack: UInt32, now: UInt64) {
+        let acked = (ack &- self.snd_una) as UInt64
+        let synchronized = self.syn_acked
         if seq_lt(self.data_seq, ack) {
             let covered = (ack &- self.data_seq) as Int
             let n = covered.min(self.send_len)
@@ -884,9 +1140,20 @@ extension Connection {
             self.sample(elapsed(now, self.timed_at))
         }
         self.retries = 0
+        // The SYN's acknowledgment opens the congestion window: the initial
+        // window, or one segment when the SYN or SYN,ACK was sent again (RFC
+        // 5681 §3.1).
+        var restart = true
+        if synchronized {
+            restart = self.congestion_ack(ack, acked)
+        } else if self.handshake_lost {
+            self.set_cwnd(self.smss())
+        } else {
+            self.set_cwnd(initial_window(self.send_mss))
+        }
         if self.snd_una == self.snd_max {
             self.timer_on = false
-        } else {
+        } else if restart {
             self.timer_from = now
         }
     }
@@ -1005,6 +1272,7 @@ extension Connection {
         if seq_lt(self.snd_max, self.snd_nxt) {
             self.snd_max = self.snd_nxt
         }
+        self.sent_at = now
         if not self.timer_on {
             self.timer_on = true
             self.timer_from = now
@@ -1053,11 +1321,59 @@ extension Connection {
         return
     }
 
+    /// Sends the earliest unacknowledged segment again, inside the peer's
+    /// window whatever the congestion window says, and leaves SND.NXT where
+    /// it was: the retransmission a duplicate or partial acknowledgment calls
+    /// for. It carries nothing past SND.MAX: only what was sent before. A
+    /// measurement of that segment is dropped (Karn). While the peer's window
+    /// is shut it stays owed.
+    func resend_first<S: SegmentSink>(
+            &var self, now: UInt64,
+            sink: &var S) -> Result<Void, SegmentError> {
+        // Owed only in recovery, so SND.UNA is short of SND.MAX and the FIN,
+        // if it was sent, is not acknowledged: `off` is within the buffer.
+        let off = (self.snd_una &- self.data_seq) as Int
+        let left = self.send_len - off
+        let before = (self.snd_max &- self.snd_una) as Int
+        let fin_sent = before > left
+        let mss = self.send_mss as Int
+        let n = left.min(before).min(mss).min(self.snd_wnd as Int)
+        var flags = ACK
+        var occupied = n as UInt32
+        if off + n == self.send_len {
+            if n > 0 {
+                flags = flags | PSH
+            }
+            if fin_sent {
+                flags = flags | FIN
+                occupied = occupied + 1
+            }
+        }
+        if occupied == 0 {
+            return
+        }
+        if self.timing && seq_lt(self.timed_seq, self.snd_una &+ occupied) {
+            self.timing = false
+        }
+        // In recovery SND.NXT is SND.MAX, which the segment sent again
+        // stops at.
+        let resume = self.snd_nxt
+        self.snd_nxt = self.snd_una
+        let sent = self.send_data(off, n, flags, now, &var sink)
+        self.snd_nxt = resume
+        try sent
+        self.resend_owed = false
+        return
+    }
+
     /// Sends what the connection owes, as `push` allows: the SYN or SYN,ACK
-    /// while it is owed; then data, once the SYN is acknowledged;
-    /// then the FIN, once all the data is sent; and an acknowledgment alone
-    /// when one is owed and nothing else carried it. Stops at the first
-    /// segment the sink refuses, which stays owed.
+    /// while it is owed; then a retransmission fast recovery owes; then data,
+    /// once the SYN is acknowledged, as far as both windows go; then the FIN,
+    /// once all the data is sent; and an acknowledgment alone when one is
+    /// owed and nothing else carried it. Stops at the first segment the sink
+    /// refuses, which stays owed. A connection with nothing in flight that
+    /// has sent nothing for longer than the timeout takes its congestion
+    /// window back to the initial window first (RFC 5681 §4.1).
     func output<S: SegmentSink>(&var self, now: UInt64, sink: &var S,
                                 push: Push) -> Result<Void, SegmentError> {
         if self.state == State.Closed {
@@ -1086,16 +1402,26 @@ extension Connection {
         if self.state == State.SynSent || self.state == State.SynReceived {
             return
         }
+        if self.resend_owed {
+            try self.resend_first(now, &var sink)
+        }
+        if self.snd_una == self.snd_max &&
+           elapsed(now, self.sent_at) > self.rto {
+            let restart = initial_window(self.send_mss)
+            if self.cwnd > restart {
+                self.cwnd = restart
+            }
+        }
         while {
             let off = (self.snd_nxt &- self.data_seq) as Int
             let fin_sent = off > self.send_len
             let unsent = if fin_sent { 0 } else { self.send_len - off }
             if unsent > 0 && self.syn_acked {
-                let usable = self.usable()
+                let room = self.usable().min(self.congestion_room())
                 let mss = self.send_mss as Int
-                let n = unsent.min(mss).min(usable)
+                let n = unsent.min(mss).min(room)
                 let idle = self.snd_nxt == self.snd_una
-                let fits = n == mss || (idle && unsent <= usable) ||
+                let fits = n == mss || (idle && unsent <= room) ||
                     (idle && 2 * n >= (self.max_wnd as Int))
                 if n > 0 && (fits || push != Push.Normal) {
                     let last = off + n == self.send_len
@@ -1155,7 +1481,9 @@ extension Connection {
     /// The retransmission timer expired at `now` (RFC 6298 §5.4–5.6): the
     /// connection is given up once it has had its retries; otherwise the
     /// timeout doubles, the measurement in progress is dropped, and the
-    /// earliest unacknowledged segment goes again.
+    /// earliest unacknowledged segment goes again. Once the SYN is
+    /// acknowledged, the threshold goes to half the flight, the congestion
+    /// window to a segment, and recovery ends (RFC 5681 §3.1, RFC 6582 §3.2).
     func expire<S: SegmentSink>(&var self, now: UInt64, sink: &var S) {
         let handshake = not self.syn_acked
         let limit = if not handshake {
@@ -1178,7 +1506,21 @@ extension Connection {
         self.timing = false
         if handshake {
             self.handshake_resent = true
+            self.handshake_lost = true
             self.syn_owed = true
+        } else {
+            // RFC 5681 §3.1 holds the threshold on a segment's later
+            // timeouts. Only a resend that carries bytes not sent before
+            // changes the flight, and that only when less than a segment was
+            // in flight, when half of either flight is under two segments:
+            // the threshold comes out the same.
+            self.ssthresh = self.loss_threshold()
+            self.set_cwnd(self.smss())
+            self.recovering = false
+            self.recover = self.snd_max
+            self.recover_held = true
+            self.after_timeout = true
+            self.resend_owed = false
         }
         self.snd_nxt = self.snd_una
         self.timer_from = now
@@ -1320,7 +1662,9 @@ extension Connection {
                rcv_wnd: self.window(), send_mss: self.send_mss,
                received: self.received, readable: self.recv_len,
                queued: self.send_len, rto_ms: self.rto, srtt_ms: self.srtt,
-               rttvar_ms: self.rttvar, retries: self.retries)
+               rttvar_ms: self.rttvar, retries: self.retries, cwnd: self.cwnd,
+               ssthresh: self.ssthresh, dupacks: self.dupacks,
+               recovering: self.recovering)
     }
 }
 

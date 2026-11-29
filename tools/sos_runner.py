@@ -19134,6 +19134,70 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # A TCP stream through the stack to the peer's dropping sink, which
+        # offers 256-byte segments, drops the fifth data segment and answers
+        # each later one with a duplicate acknowledgment, keeping it. The
+        # client writes 4096 bytes in writes of a segment and never calls
+        # `poll`, so no retransmission timer runs; only a fast retransmit can
+        # send the lost segment again. The initial window is four segments,
+        # and the next four wait in the send buffer from the first writes;
+        # the ACKs of the first two send them, and the peer has sent all four
+        # ACKs before it sees the fifth, so at least three segments follow
+        # the lost one and three duplicates come by construction. The peer
+        # says the segment came again after at least three duplicates and
+        # that the stream arrived whole and in order, never when. Since the
+        # construction makes three certain, a lower threshold would pass here
+        # too: the hosted `fast_retransmit` in drivers/netstack/tests pins
+        # it, and this case shows the retransmission recovers the stream
+        # through the driver and the device. The client closes
+        # once everything is acknowledged, so the FIN goes alone, and every
+        # data segment is a whole one: sixteen and the retransmission. With
+        # the announcement, the ARP request, the SYN, the handshake's ACK, the
+        # FIN, the ACK of the peer's FIN and the echo request the client
+        # sends 24 frames, and takes the ARP reply, the SYN,ACK, an ACK of
+        # each data segment that arrives, the peer's FIN and the echo reply.
+        "name": "net_tcp_drop",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_tcp_drop.toml",
+                       "riscv32-flat": "net_tcp_drop_flat.toml",
+                       "arm64": "net_tcp_drop_arm64.toml"},
+        "net": {"script": "tcp_drop"},
+        "expect_out": ["{banner}",
+                       *NET_DRIVER_UP,
+                       NET_CLIENT_ATTACHED,
+                       "SOS netclient: link up",
+                       "SOS netclient: tcp connected to 10.0.2.2:9",
+                       "SOS netclient: tcp wrote 4096 bytes, all acknowledged",
+                       "SOS netclient: tcp TIME-WAIT",
+                       "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+                       "SOS netclient: driver rx=20 rx_dropped=0 tx=24 "
+                       "tx_errors=0 ring_faults=0",
+                       "SOS netclient: stack drops=0",
+                       "SOS netclient: tcp drops=0",
+                       "SOS: process exit: code={zero} process={two}",
+                       NET_DRIVER_GONE,
+                       "SOS netdrv: rx=20 tx=24 tx_errors=0 ring_faults=0 "
+                       "abandoned=0",
+                       "SOS: process exit: code={zero} process={one}",
+                       "root: net ended status=65536"],
+        "expect_peer": [
+            "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+            "peer: arp request for 10.0.2.2 from 10.0.2.15 at "
+            "52:54:00:12:34:56, answered",
+            "peer: tcp syn from 10.0.2.15:49152 to port 9, answered",
+            "peer: tcp established",
+            "peer: tcp segment at byte 1024 dropped",
+            "peer: tcp byte 1024 sent again after three duplicate "
+            "acknowledgments",
+            "peer: tcp fin after 4096 bytes of the pattern, answered with fin",
+            "peer: tcp closed",
+            "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+            "peer: closed after 24 frames",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
         # A DHCP client with no address (`tests/net-client`, `dhcp`): the
         # stack sends the DISCOVER from 0.0.0.0 to the broadcast, takes the
         # peer's OFFER, sends the REQUEST naming it and takes the ACK, and the

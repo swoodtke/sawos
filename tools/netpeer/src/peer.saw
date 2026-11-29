@@ -37,6 +37,16 @@
 //!              `DIAL_PORT`: once the handshake is done it sends the guest's
 //!              sender the datagram `dialed`, and a reset from the guest ends
 //!              it (`tcp dial reset`)
+//!     tcp_drop `ping`, and a TCP sink on port 9 for one connection, offering
+//!              segments of `DROP_MSS`: it drops the `DROPPED_SEGMENT`th data
+//!              segment the first time it comes, keeps what arrives past a
+//!              hole and answers it with a duplicate acknowledgment, checks
+//!              every byte is the guest's `pattern`, and answers the FIN with
+//!              its own. That the dropped segment came again after at least
+//!              three duplicate acknowledgments is a line; after fewer, or any
+//!              other segment sent again, it is unexpected. A guest that sends
+//!              enough behind the hole always meets the three, so the line
+//!              shows a retransmission, not the guest's threshold
 //!
 //! Anything else a script handles is logged as `peer: unexpected: ...`,
 //! naming what was wrong. Frames are written and checked with this file's
@@ -102,6 +112,19 @@ public static DIAL_ISS: UInt = 0x0200_0000
 static ECHO_WINDOW: UInt = 8192
 static ECHO_MSS: UInt = 1460
 
+/// The dropping sink's port, the segment size it states, small enough that
+/// a guest's send buffer holds the four segments a fast retransmit needs in
+/// flight, and which of the guest's data segments it drops.
+static DISCARD_PORT: UInt = 9
+public static DROP_MSS: UInt = 256
+public static DROPPED_SEGMENT: Int = 5
+
+/// The duplicate acknowledgments that call for a fast retransmit.
+static DUPLICATES: Int = 3
+
+/// The out-of-order segments the sink holds at once.
+static HELD: Int = 16
+
 static TCP_BYTES: Int = 20
 
 /// The most datagrams one `burst` may ask for.
@@ -117,7 +140,8 @@ public enum Script {
     case DhcpRetry,
     case Dns,
     case TcpEcho,
-    case Svc
+    case Svc,
+    case TcpDrop
 }
 
 extension Script {
@@ -133,6 +157,7 @@ extension Script {
         if name.equals("dns") { return Script.Dns }
         if name.equals("tcp_echo") { return Script.TcpEcho }
         if name.equals("svc") { return Script.Svc }
+        if name.equals("tcp_drop") { return Script.TcpDrop }
         None
     }
 
@@ -193,12 +218,32 @@ extension Script {
         }
     }
 
-    func echoes_tcp(&self) -> Bool {
+    /// Whether the script serves TCP: the echo server, or the dropping sink.
+    func serves_tcp(&self) -> Bool {
         match self {
             case TcpEcho -> true,
             case Svc -> true,
+            case TcpDrop -> true,
             case _ -> false,
         }
+    }
+
+    /// Whether the script is the dropping sink.
+    func drops_tcp(&self) -> Bool {
+        match self {
+            case TcpDrop -> true,
+            case _ -> false,
+        }
+    }
+
+    /// The port the script's TCP server listens on.
+    func tcp_port(&self) -> UInt {
+        if self.drops_tcp() { DISCARD_PORT } else { ECHO_PORT }
+    }
+
+    /// The segment size the script's SYN,ACK states.
+    func tcp_mss(&self) -> UInt {
+        if self.drops_tcp() { DROP_MSS } else { ECHO_MSS }
     }
 
     /// Whether the script echoes UDP datagrams to port 7, answers a frame
@@ -212,13 +257,13 @@ extension Script {
     }
 }
 
-/// Where the echo server's one connection is.
+/// Where the TCP server's one connection is.
 enum EchoState {
     /// No SYN yet.
     case Listen,
     /// The SYN answered with SYN,ACK.
     case SynReceived,
-    /// The handshake done: data is echoed.
+    /// The handshake done: data is echoed, or taken in.
     case Established,
     /// The guest's FIN answered with the peer's.
     case LastAck,
@@ -247,13 +292,90 @@ struct Dial {
     notify_port: UInt,
 }
 
-/// The echo server's connection: the guest's port, and the next sequence
+/// The TCP server's connection: the guest's port, and the next sequence
 /// number each way.
 struct Echo {
     state: EchoState,
     port: UInt,
     rcv_nxt: UInt,
     snd_nxt: UInt,
+}
+
+/// What the dropping sink keeps beside `Echo`: where the guest's data
+/// starts, the segment it dropped, and what arrived past the hole.
+struct Sink {
+    /// The sequence number of the guest's first byte of data.
+    first: UInt,
+    /// The data segments that arrived, the dropped one included.
+    segments: Int,
+    /// The segment was dropped, and where it begins.
+    dropped: Bool,
+    dropped_seq: UInt,
+    /// The dropped segment came again.
+    resent: Bool,
+    /// The duplicate acknowledgments sent between the drop and that.
+    duplicates: Int,
+    /// Out-of-order segments held: where each begins, as an offset in the
+    /// stream, and its length.
+    held_at: [Int; HELD],
+    held_len: [Int; HELD],
+    held: Int,
+}
+
+extension Sink {
+    static func fresh(first: UInt) -> Sink {
+        Sink(first: first, segments: 0, dropped: false, dropped_seq: 0,
+             resent: false, duplicates: 0, held_at: [0; HELD],
+             held_len: [0; HELD], held: 0)
+    }
+
+    /// The offset in the stream of sequence number `seq`.
+    func offset(&self, seq: UInt) -> Int {
+        ((seq - self.first) & 0xFFFF_FFFF) as Int
+    }
+
+    /// Whether a segment from offset `at` is held.
+    func holds(&self, at: Int) -> Bool {
+        var i = 0
+        while i < self.held {
+            if self.held_at[i] == at {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    /// The offset past what is held from `next` on without a gap, the held
+    /// segments it passes forgotten.
+    func take_held(&var self, next: Int) -> Int {
+        var to = next
+        var moved = true
+        while moved {
+            moved = false
+            var i = 0
+            while i < self.held {
+                if self.held_at[i] <= to {
+                    let end = self.held_at[i] + self.held_len[i]
+                    if end > to {
+                        to = end
+                    }
+                    self.held = self.held - 1
+                    self.held_at[i] = self.held_at[self.held]
+                    self.held_len[i] = self.held_len[self.held]
+                    moved = true
+                } else {
+                    i = i + 1
+                }
+            }
+        }
+        to
+    }
+}
+
+/// The byte at offset `k` of the stream a `tcp_drop` guest sends.
+public func pattern(k: Int) -> UInt {
+    ((k * 7 + 1) % 256) as UInt
 }
 
 /// What one frame caused: the frames to send, and the lines to log.
@@ -298,6 +420,7 @@ public struct Peer {
     dhcp_seen: Seen,
     dns_seen: Seen,
     syn_seen: Seen,
+    sink: Sink,
 }
 
 /// The most of one kind `svc` remembers answering: past it a frame is
@@ -337,7 +460,7 @@ extension Peer {
              echo: Echo(state: EchoState.Listen, port: 0, rcv_nxt: 0, snd_nxt: 0),
              dial: Dial(state: DialState.Idle, port: 0, rcv_nxt: 0, notify_port: 0),
              arp_seen: Seen.none(), dhcp_seen: Seen.none(), dns_seen: Seen.none(),
-             syn_seen: Seen.none())
+             syn_seen: Seen.none(), sink: Sink.fresh(0))
     }
 
     /// The frames received so far, but those `svc` took as sent again.
@@ -502,7 +625,7 @@ extension Peer {
             self.icmp(&frame, src, body, &var out)
         } else if proto == PROTO_UDP {
             self.udp(&frame, src, dst, body, &var out)
-        } else if proto == PROTO_TCP && self.script.echoes_tcp() {
+        } else if proto == PROTO_TCP && self.script.serves_tcp() {
             self.tcp(&frame, src, body, &var out)
         } else {
             out.unexpected("IPv4 protocol {proto}")
@@ -864,9 +987,9 @@ func dhcp_frame(mac: UInt, xid: UInt, flags: UInt, ciaddr: UInt,
 }
 
 extension Peer {
-    /// A TCP segment of `body` bytes from `src` to the echo server, which
-    /// takes one connection through its handshake, its data and its close,
-    /// and logs anything else as unexpected.
+    /// A TCP segment of `body` bytes from `src` to the echo server or the
+    /// dropping sink, which takes one connection through its handshake, its
+    /// data and its close, and logs anything else as unexpected.
     func tcp(&var self, frame: &Data, src: UInt, body: Int, out: &var Handled) {
         let at = ETHER_BYTES + IPV4_BYTES
         if body < TCP_BYTES {
@@ -893,7 +1016,8 @@ extension Peer {
             self.dialed(src, sport, seq, ack, flags, smac, &var out)
             return
         }
-        if dport != ECHO_PORT {
+        let port = self.script.tcp_port()
+        if dport != port {
             if self.script.serves_sockets() && flags == TCP_SYN && data == 0 {
                 // RFC 9293 §3.10.7.1: a SYN to no listener is reset, its
                 // sequence number acknowledged.
@@ -917,10 +1041,13 @@ extension Peer {
                 self.echo = Echo(state: EchoState.SynReceived, port: sport,
                                  rcv_nxt: (seq + 1) & 0xFFFF_FFFF,
                                  snd_nxt: ECHO_ISS + 1)
-                let segment = tcp_segment(src, sport, ECHO_ISS, self.echo.rcv_nxt,
-                                          TCP_SYN | TCP_ACK, true, &frame, 0, 0)
+                self.sink = Sink.fresh(self.echo.rcv_nxt)
+                let segment = tcp_segment_mss(port, src, sport, ECHO_ISS,
+                                              self.echo.rcv_nxt, TCP_SYN | TCP_ACK,
+                                              self.script.tcp_mss(), &frame, 0, 0)
                 out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
-                out.line("tcp syn from {ip_text(src)}:{sport} to port 7, answered")
+                let from = "{ip_text(src)}:{sport}"
+                out.line("tcp syn from {from} to port {port}, answered")
                 return
             },
             case _ -> {},
@@ -946,15 +1073,20 @@ extension Peer {
             out.unexpected("TCP flags {flags} on the connection")
             return
         }
-        if seq != self.echo.rcv_nxt {
-            out.unexpected("a TCP segment at {seq}, not {self.echo.rcv_nxt}")
-            return
-        }
         if ack != self.echo.snd_nxt {
             out.unexpected("a TCP acknowledgment of {ack}, not {self.echo.snd_nxt}")
             return
         }
         let fin = (flags & TCP_FIN) != 0
+        if self.script.drops_tcp() && self.echo.state == EchoState.Established {
+            self.sink_segment(&frame, at + offset, data, seq, fin, src, smac,
+                              &var out)
+            return
+        }
+        if seq != self.echo.rcv_nxt {
+            out.unexpected("a TCP segment at {seq}, not {self.echo.rcv_nxt}")
+            return
+        }
         match self.echo.state {
             case SynReceived -> {
                 if data != 0 || fin {
@@ -996,6 +1128,112 @@ extension Peer {
             },
             case _ -> out.unexpected("a TCP segment after the close"),
         }
+    }
+}
+
+extension Peer {
+    /// Takes the guest's FIN, and answers it with the peer's.
+    func answer_fin(&var self, frame: &Data, src: UInt, smac: UInt,
+                    out: &var Handled) {
+        self.echo.rcv_nxt = (self.echo.rcv_nxt + 1) & 0xFFFF_FFFF
+        let segment = tcp_segment_mss(self.script.tcp_port(), src, self.echo.port,
+                                      self.echo.snd_nxt, self.echo.rcv_nxt,
+                                      TCP_FIN | TCP_ACK, 0, &frame, 0, 0)
+        self.echo.snd_nxt = self.echo.snd_nxt + 1
+        self.echo.state = EchoState.LastAck
+        out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
+    }
+
+    /// The dropping sink's established connection: a segment from `src` at
+    /// `seq` with `data` bytes at `at` of `frame`, and a FIN when `fin`,
+    /// whose acknowledgment the caller has checked.
+    func sink_segment(&var self, frame: &Data, at: Int, data: Int, seq: UInt,
+                      fin: Bool, src: UInt, smac: UInt, out: &var Handled) {
+        let start = self.sink.offset(seq)
+        let next = self.sink.offset(self.echo.rcv_nxt)
+        if data != 0 {
+            self.sink.segments = self.sink.segments + 1
+            if not self.sink.dropped && self.sink.segments == DROPPED_SEGMENT {
+                self.sink.dropped = true
+                self.sink.dropped_seq = seq
+                out.line("tcp segment at byte {start} dropped")
+                return
+            }
+            if start < next {
+                out.unexpected("a TCP segment at byte {start} sent again")
+                return
+            }
+            var i = 0
+            while i < data {
+                let k = start + i
+                let got = byte_at(&frame, at + i)
+                if got != pattern(k) {
+                    out.unexpected("byte {k} of the stream is {got}, not {pattern(k)}")
+                    return
+                }
+                i = i + 1
+            }
+            if start > next {
+                if fin {
+                    out.unexpected("a TCP FIN past a hole")
+                    return
+                }
+                if self.sink.holds(start) {
+                    out.unexpected("a TCP segment at byte {start} sent again")
+                    return
+                }
+                if self.sink.held == HELD {
+                    out.unexpected("more segments past a hole than the peer holds")
+                    return
+                }
+                self.sink.held_at[self.sink.held] = start
+                self.sink.held_len[self.sink.held] = data
+                self.sink.held = self.sink.held + 1
+                if self.sink.dropped && not self.sink.resent {
+                    self.sink.duplicates = self.sink.duplicates + 1
+                }
+                self.acknowledge(&frame, src, smac, &var out)
+                return
+            }
+            if self.sink.dropped && not self.sink.resent &&
+               seq == self.sink.dropped_seq {
+                self.sink.resent = true
+                let n = self.sink.duplicates
+                let again = "byte {start} sent again after"
+                if n >= DUPLICATES {
+                    out.line("tcp {again} three duplicate acknowledgments")
+                } else {
+                    out.unexpected("{again} {n} duplicate acknowledgments")
+                }
+            }
+            let to = self.sink.take_held(start + data)
+            self.echo.rcv_nxt = (self.sink.first + (to as UInt)) & 0xFFFF_FFFF
+        } else if start != next {
+            out.unexpected("a TCP segment at byte {start}, not {next}")
+            return
+        }
+        if fin {
+            let total = self.sink.offset(self.echo.rcv_nxt)
+            if self.sink.held != 0 {
+                out.unexpected("a TCP FIN before the segments held")
+                return
+            }
+            self.answer_fin(&frame, src, smac, &var out)
+            out.line("tcp fin after {total} bytes of the pattern, answered with fin")
+            return
+        }
+        if data != 0 {
+            self.acknowledge(&frame, src, smac, &var out)
+        }
+    }
+
+    /// Acknowledges what has arrived in order.
+    func acknowledge(&self, frame: &Data, src: UInt, smac: UInt,
+                     out: &var Handled) {
+        let segment = tcp_segment_mss(self.script.tcp_port(), src, self.echo.port,
+                                      self.echo.snd_nxt, self.echo.rcv_nxt, TCP_ACK,
+                                      0, &frame, 0, 0)
+        out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
     }
 }
 
@@ -1060,7 +1298,14 @@ func tcp_segment(dst: UInt, dport: UInt, seq: UInt, ack: UInt, flags: UInt,
 /// `tcp_segment` from the peer's port `sport`.
 func tcp_segment_from(sport: UInt, dst: UInt, dport: UInt, seq: UInt, ack: UInt, flags: UInt,
                       mss: Bool, data: &Data, from: Int, len: Int) -> Data {
-    let header = if mss { TCP_BYTES + 4 } else { TCP_BYTES }
+    tcp_segment_mss(sport, dst, dport, seq, ack, flags, if mss { ECHO_MSS } else { 0 },
+                    &data, from, len)
+}
+
+/// `tcp_segment_from`, the segment size option stating `mss` unless it is 0.
+func tcp_segment_mss(sport: UInt, dst: UInt, dport: UInt, seq: UInt, ack: UInt, flags: UInt,
+                     mss: UInt, data: &Data, from: Int, len: Int) -> Data {
+    let header = if mss != 0 { TCP_BYTES + 4 } else { TCP_BYTES }
     var seg = Data()
     put16(&var seg, sport)
     put16(&var seg, dport)
@@ -1071,10 +1316,10 @@ func tcp_segment_from(sport: UInt, dst: UInt, dport: UInt, seq: UInt, ack: UInt,
     put16(&var seg, ECHO_WINDOW)
     put16(&var seg, 0)
     put16(&var seg, 0)
-    if mss {
+    if mss != 0 {
         put8(&var seg, 2)
         put8(&var seg, 4)
-        put16(&var seg, ECHO_MSS)
+        put16(&var seg, mss)
     }
     put_from(&var seg, &data, from, len)
     let sum = 0xFFFF - tcp_sum(&seg, 0, seg.len(), PEER_IP, dst)
