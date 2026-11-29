@@ -34,11 +34,16 @@ import kcore.limits.{
     NO_PROCESS,
     NO_THREAD,
     ROOT_PROCESS,
+    AttachmentIndex,
     BodyIndex,
+    EventIndex,
     HandleIndex,
+    InterruptIndex,
     MappingIndex,
     ProcessIndex,
     ThreadIndex,
+    TimerIndex,
+    WaiterIndex,
 }
 import kcore.result.{SyscallResult, op_ok, op_status, op_value, write_result}
 import kcore.mem.{word_bytes}
@@ -93,18 +98,18 @@ import kcore.threads.{
     set_level,
     unjoin_process,
 }
-import kcore.time.{TIMERS, TimerState, reprogram_timer}
+import kcore.time.{TimerState, reprogram_timer, timers}
 import kcore.waitables.{
-    ATTACHMENTS,
     Attachment,
-    EVENTS,
-    INTERRUPTS,
-    WAITERS,
     WaitableKind,
     WaiterSlot,
     WaiterState,
+    attachments,
+    events,
+    interrupts,
     set_waitable_attachment,
     unblock_process,
+    waiters,
 }
 import kcore.process.{DOOM_PENDING, UNSTARTED_PENDING, clear_domain,
                       load_domain}
@@ -198,8 +203,8 @@ public(package) func stamp_interrupt_latency() unsafe {
         thread.latency_irq = 0
         (mark, from)
     }
-    let i = mark - 1
-    if from < INTERRUPTS[i].bound_at {
+    let i = InterruptIndex(mark - 1)
+    if from < interrupts().at(i).bound_at {
         return
     }
     let now = hal.timer_now_ns()
@@ -207,9 +212,11 @@ public(package) func stamp_interrupt_latency() unsafe {
     if now > from {
         took = now - from
     }
-    INTERRUPTS[i].fires = INTERRUPTS[i].fires &+ 1
-    if took > INTERRUPTS[i].worst_ns {
-        INTERRUPTS[i].worst_ns = took
+    borrow var interrupt = interrupts().at(i) {
+        interrupt.fires = interrupt.fires &+ 1
+        if took > interrupt.worst_ns {
+            interrupt.worst_ns = took
+        }
     }
 }
 
@@ -833,21 +840,24 @@ func invalidate_thread(t: ThreadIndex, p: Int) unsafe {
 /// teardown's release frees it or its disown leaves it owned by nobody. Every
 /// later op through a handle onto it answers `Revoked`, and its last handle
 /// frees it.
-func invalidate_waiter(w: Int, p: Int, is_caller: Bool,
+func invalidate_waiter(w: WaiterIndex, p: Int, is_caller: Bool,
                        counts: &var TeardownCounts) unsafe {
     quota_credit(ProcessIndex(p), QuotaKind.Waiter)
-    WAITERS[w].state = WaiterState.Invalid
-    var cur = WAITERS[w].attached
-    WAITERS[w].attached = 0
+    var cur = borrow var waiter = waiters().at(w) {
+        waiter.state = WaiterState.Invalid
+        let head = waiter.attached
+        waiter.attached = 0
+        head
+    }
     while cur != 0 {
-        let a = cur - 1
-        let next = ATTACHMENTS[a].link
-        let watched = ATTACHMENTS[a].kind
-        let watched_slot = ATTACHMENTS[a].target
-        ATTACHMENTS[a] = Attachment(state: SlotState.Free,
-                                    kind: WaitableKind.Event, target: 0,
-                                    waiter: 0, key: 0, oneshot: false,
-                                    owns: false, link: 0)
+        let a = AttachmentIndex(cur - 1)
+        let (next, watched, watched_slot) = borrow var att = attachments().at(a) {
+            (att.link, att.kind, att.target)
+        }
+        attachments().at(a) = Attachment(state: SlotState.Free,
+                                         kind: WaitableKind.Event, target: 0,
+                                         waiter: 0, key: 0, oneshot: false,
+                                         owns: false, link: 0)
         set_waitable_attachment(watched, watched_slot, 0)
         release_held(waitable_obj_type(watched), watched_slot, p, is_caller,
                      &var counts)
@@ -870,10 +880,10 @@ func invalidate_waiter(w: Int, p: Int, is_caller: Bool,
 ///
 /// The Timer keeps its owner until the teardown's disown, as an invalidated
 /// thread does, and for the same reason.
-func invalidate_timer(t: Int, p: Int) unsafe {
-    TIMERS[t].disarm()
+func invalidate_timer(t: TimerIndex, p: Int) unsafe {
+    timers().at(t).disarm()
     quota_credit(ProcessIndex(p), QuotaKind.Timer)
-    TIMERS[t].state = TimerState.Invalid
+    timers().at(t).state = TimerState.Invalid
     notify_ready(WaitableKind.Timer, t)
 }
 
@@ -903,12 +913,12 @@ extension TeardownCounts {
 
 /// The process object `slot` of `kind` names as its owner, for the four kinds
 /// the teardown line counts, and `NO_PROCESS` for any other kind.
-func counted_owner(kind: ObjType, slot: Int) unsafe -> Int {
+func counted_owner(kind: ObjType, slot: Int) -> Int {
     match kind {
         case Thread -> threads().at(ThreadIndex(slot)).process,
-        case Event -> EVENTS[slot].process,
-        case Waiter -> WAITERS[slot].process,
-        case Timer -> TIMERS[slot].process,
+        case Event -> events().at(EventIndex(slot)).process,
+        case Waiter -> waiters().at(WaiterIndex(slot)).process,
+        case Timer -> timers().at(TimerIndex(slot)).process,
         case _ -> NO_PROCESS,
     }
 }
@@ -973,6 +983,9 @@ func release_held(kind: ObjType, slot: Int, p: Int, is_caller: Bool,
 /// so every handle onto one is in `p`'s own table, and the release has freed
 /// them all. One still naming `p` as its holder is a kernel bug, and it stops
 /// the machine.
+///
+/// `unsafe` though it names nothing unsafe: `p` must be dying, or a live
+/// Mapping's target would become nobody while its row stands.
 func disown_bound(p: Int) unsafe {
     var t: Int = 0
     while t < threads().capacity() {
@@ -993,29 +1006,33 @@ func disown_bound(p: Int) unsafe {
         }
         t = t + 1
     }
-    var w: Int = 0
-    while w < WAITERS.capacity() {
-        match WAITERS[w].state {
-            case Invalid -> {
-                if WAITERS[w].process == p {
-                    WAITERS[w].process = NO_PROCESS
-                }
-            },
-            case _ -> {},
+    var w = WaiterIndex(0)
+    while w < waiters().capacity() {
+        borrow var waiter = waiters().at(w) {
+            match waiter.state {
+                case Invalid -> {
+                    if waiter.process == p {
+                        waiter.process = NO_PROCESS
+                    }
+                },
+                case _ -> {},
+            }
         }
-        w = w + 1
+        w = WaiterIndex(w + 1)
     }
-    var tm: Int = 0
-    while tm < TIMERS.capacity() {
-        match TIMERS[tm].state {
-            case Invalid -> {
-                if TIMERS[tm].process == p {
-                    TIMERS[tm].process = NO_PROCESS
-                }
-            },
-            case _ -> {},
+    var tm = TimerIndex(0)
+    while tm < timers().capacity() {
+        borrow var timer = timers().at(tm) {
+            match timer.state {
+                case Invalid -> {
+                    if timer.process == p {
+                        timer.process = NO_PROCESS
+                    }
+                },
+                case _ -> {},
+            }
         }
-        tm = tm + 1
+        tm = TimerIndex(tm + 1)
     }
     var mp = MappingIndex(0)
     while mp < mappings().capacity() {
@@ -1201,18 +1218,19 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     // the invalidation has cleared, miss its row and drop its reference, and
     // the walk would drop it again. With every list empty, such a wake finds
     // nobody and delivers nothing.
-    var wr: Int = 0
-    while wr < WAITERS.capacity() {
-        match WAITERS[wr].state {
-            case Live -> {
-                if WAITERS[wr].process == p {
-                    revoke_blocked(wr)
-                }
-            },
-            case Invalid -> {},
-            case Free -> {},
+    var wr = WaiterIndex(0)
+    while wr < waiters().capacity() {
+        let mine = borrow var waiter = waiters().at(wr) {
+            match waiter.state {
+                case Live -> waiter.process == p,
+                case Invalid -> false,
+                case Free -> false,
+            }
         }
-        wr = wr + 1
+        if mine {
+            revoke_blocked(wr)
+        }
+        wr = WaiterIndex(wr + 1)
     }
 
     // The threads. The close-all has not run, so a count here is every name
@@ -1268,18 +1286,19 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     // list taken apart, with every reference a row held released
     // (`invalidate_waiter`). The Waiter itself is freed when its last handle
     // goes, in the close-all below if this process held it.
-    var w: Int = 0
-    while w < WAITERS.capacity() {
-        match WAITERS[w].state {
-            case Live -> {
-                if WAITERS[w].process == p {
-                    invalidate_waiter(w, p, is_caller, &var counts)
-                }
-            },
-            case Invalid -> {},
-            case Free -> {},
+    var w = WaiterIndex(0)
+    while w < waiters().capacity() {
+        let mine = borrow var waiter = waiters().at(w) {
+            match waiter.state {
+                case Live -> waiter.process == p,
+                case Invalid -> false,
+                case Free -> false,
+            }
         }
-        w = w + 1
+        if mine {
+            invalidate_waiter(w, p, is_caller, &var counts)
+        }
+        w = WaiterIndex(w + 1)
     }
 
     // The Timers, after the Waiters, so that an invalidated Timer's
@@ -1287,18 +1306,19 @@ func teardown_process(p: Int, kind: ProcessStatusKind, code: UInt,
     // deadlines stop: a dead process's armed deadline is one the kernel would
     // otherwise keep waking itself for, with nobody left to tell, and the
     // reprogram after the pass takes the comparator back.
-    var tm: Int = 0
-    while tm < TIMERS.capacity() {
-        match TIMERS[tm].state {
-            case Live -> {
-                if TIMERS[tm].process == p {
-                    invalidate_timer(tm, p)
-                }
-            },
-            case Invalid -> {},
-            case Free -> {},
+    var tm = TimerIndex(0)
+    while tm < timers().capacity() {
+        let mine = borrow var timer = timers().at(tm) {
+            match timer.state {
+                case Live -> timer.process == p,
+                case Invalid -> false,
+                case Free -> false,
+            }
         }
-        tm = tm + 1
+        if mine {
+            invalidate_timer(tm, p)
+        }
+        tm = TimerIndex(tm + 1)
     }
     reprogram_timer()
 

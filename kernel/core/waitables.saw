@@ -19,8 +19,13 @@ import hal
 import sosabi.{EventMode, InletLevel, NO_HANDLE, OutletLevel, ReplyLevel,
                WaitTag, process_status_word}
 import kcore.limits.{
+    AttachmentIndex,
+    EventIndex,
+    InterruptIndex,
     ProcessIndex,
     ThreadIndex,
+    TimerIndex,
+    WaiterIndex,
     MAX_ATTACHMENTS,
     MAX_EVENTS,
     MAX_INTERRUPTS,
@@ -44,7 +49,7 @@ import kcore.objects.{
     pipe_has_room,
 }
 import kcore.threads.{NEED_RESCHED, threads, ThreadState}
-import kcore.time.{TIMERS, catch_up_timer, saturating_add}
+import kcore.time.{catch_up_timer, saturating_add, timers}
 // Process is a waitable kind, so the per-kind matrix below reads the process
 // slot. `process` must not import this module.
 import kcore.pslot.{process_records, ProcessState}
@@ -202,14 +207,17 @@ public(package) struct InterruptSlot {
 /// field (`detach_attachment`, the Waiter's free cascade, a Waiter's
 /// invalidation in a teardown), so a drop that arrives with the field set is a
 /// name going and one that arrives with it clear is the attachment going.
-public(package) func interrupt_names(slot: Int) unsafe -> UInt16 {
-    if INTERRUPTS[slot].attachment != 0 {
-        if INTERRUPTS[slot].refs == 0 {
+public(package) func interrupt_names(slot: InterruptIndex) -> UInt16 {
+    let (attached, refs) = borrow var interrupt = interrupts().at(slot) {
+        (interrupt.attachment != 0, interrupt.refs)
+    }
+    if attached {
+        if refs == 0 {
             fatal_kernel("an attached interrupt has no references", slot as UInt)
         }
-        return INTERRUPTS[slot].refs - 1
+        return refs - 1
     }
-    INTERRUPTS[slot].refs
+    refs
 }
 
 /// Where a Waiter is in its life (spec §2.10).
@@ -301,30 +309,138 @@ public(package) struct Attachment {
     public(package) link: Int,
 }
 
-// Each slab is a `Slab<T, N>`: the array is extent 0 and `MAX_<KIND>` is the
-// compiled floor. `EVENTS[i]` names slot `i` (the accessor lends the slot where
-// it sits). Loop bounds read `capacity()` so that a donated slot is one the
-// allocator can find.
+// Each table wraps a `Slab<T, N>`: the array is extent 0 and `MAX_<KIND>` is
+// the compiled floor. `events().at(i)` names slot `i` (the accessor lends the
+// slot where it sits). Loop bounds read `capacity()` so that a donated slot is
+// one the allocator can find.
 
-public(package) unsafe static var EVENTS: Slab<EventSlot, MAX_EVENTS> = Slab<EventSlot, MAX_EVENTS>(
+/// The Event table: the slab, reached only by an `EventIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct EventTable {
+    private slab: Slab<EventSlot, MAX_EVENTS>,
+}
+
+extension EventTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: EventIndex) borrows -> &var EventSlot {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<EventSlot>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
+unsafe static var EVENTS: EventTable = EventTable(slab: Slab<EventSlot, MAX_EVENTS>(
     inline: [EventSlot(state: SlotState.Free, process: 0, mode: EventMode.Or,
                        word: 0, attachment: 0, refs: 0); MAX_EVENTS],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_EVENTS)
+    total: MAX_EVENTS))
 
-public(package) unsafe static var WAITERS: Slab<WaiterSlot, MAX_WAITERS> = Slab<WaiterSlot, MAX_WAITERS>(
+/// The Event table, lent whole: the one function that names `EVENTS`,
+/// on `process_records()`'s terms.
+public(package) func events() unsafe sync borrows(sync, EVENTS) -> &var EventTable {
+    lend EVENTS
+}
+
+/// The Waiter table: the slab, reached only by a `WaiterIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct WaiterTable {
+    private slab: Slab<WaiterSlot, MAX_WAITERS>,
+}
+
+extension WaiterTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: WaiterIndex) borrows -> &var WaiterSlot {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<WaiterSlot>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
+unsafe static var WAITERS: WaiterTable = WaiterTable(slab: Slab<WaiterSlot, MAX_WAITERS>(
     inline: [WaiterSlot(state: WaiterState.Free, process: 0, attached: 0,
                         blocked: 0, refs: 0); MAX_WAITERS],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_WAITERS)
+    total: MAX_WAITERS))
 
-public(package) unsafe static var INTERRUPTS: Slab<InterruptSlot, MAX_INTERRUPTS> = Slab<InterruptSlot, MAX_INTERRUPTS>(
+/// The Waiter table, lent whole: the one function that names `WAITERS`,
+/// on `process_records()`'s terms.
+public(package) func waiters() unsafe sync borrows(sync, WAITERS) -> &var WaiterTable {
+    lend WAITERS
+}
+
+/// The Interrupt table: the slab, reached only by an `InterruptIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct InterruptTable {
+    private slab: Slab<InterruptSlot, MAX_INTERRUPTS>,
+}
+
+extension InterruptTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: InterruptIndex) borrows -> &var InterruptSlot {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<InterruptSlot>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
+unsafe static var INTERRUPTS: InterruptTable = InterruptTable(slab: Slab<InterruptSlot, MAX_INTERRUPTS>(
     inline: [InterruptSlot(state: InterruptState.Free, line: 0,
                            pending: false, fired_at: 0, bound_at: 0, fires: 0,
                            worst_ns: 0,
@@ -334,9 +450,47 @@ public(package) unsafe static var INTERRUPTS: Slab<InterruptSlot, MAX_INTERRUPTS
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_INTERRUPTS)
+    total: MAX_INTERRUPTS))
 
-public(package) unsafe static var ATTACHMENTS: Slab<Attachment, MAX_ATTACHMENTS> = Slab<Attachment, MAX_ATTACHMENTS>(
+/// The Interrupt table, lent whole: the one function that names `INTERRUPTS`,
+/// on `process_records()`'s terms.
+public(package) func interrupts() unsafe sync borrows(sync, INTERRUPTS) -> &var InterruptTable {
+    lend INTERRUPTS
+}
+
+/// The Attachment table: the slab, reached only by an `AttachmentIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct AttachmentTable {
+    private slab: Slab<Attachment, MAX_ATTACHMENTS>,
+}
+
+extension AttachmentTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: AttachmentIndex) borrows -> &var Attachment {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<Attachment>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
+unsafe static var ATTACHMENTS: AttachmentTable = AttachmentTable(slab: Slab<Attachment, MAX_ATTACHMENTS>(
     inline: [Attachment(state: SlotState.Free, kind: WaitableKind.Event,
                         target: 0, waiter: 0, key: 0, oneshot: false,
                         owns: false, link: 0); MAX_ATTACHMENTS],
@@ -344,58 +498,64 @@ public(package) unsafe static var ATTACHMENTS: Slab<Attachment, MAX_ATTACHMENTS>
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_ATTACHMENTS)
+    total: MAX_ATTACHMENTS))
+
+/// The Attachment table, lent whole: the one function that names `ATTACHMENTS`,
+/// on `process_records()`'s terms.
+public(package) func attachments() unsafe sync borrows(sync, ATTACHMENTS) -> &var AttachmentTable {
+    lend ATTACHMENTS
+}
 
 /// Take a free event slot, or `NO_EVENT` when the slab is empty.
-public(package) func alloc_event() unsafe -> Int {
-    var i: Int = 0
-    while i < EVENTS.capacity() {
-        match EVENTS[i].state {
+public(package) func alloc_event() -> EventIndex {
+    var i = EventIndex(0)
+    while i < events().capacity() {
+        match events().at(i).state {
             case Free -> { return i },
             case Live -> {},
         }
-        i = i + 1
+        i = EventIndex(i + 1)
     }
     NO_EVENT
 }
 
 /// Take a free waiter slot, or `NO_WAITER` when the slab is empty.
-public(package) func alloc_waiter() unsafe -> Int {
-    var i: Int = 0
-    while i < WAITERS.capacity() {
-        match WAITERS[i].state {
+public(package) func alloc_waiter() -> WaiterIndex {
+    var i = WaiterIndex(0)
+    while i < waiters().capacity() {
+        match waiters().at(i).state {
             case Free -> { return i },
             case Live -> {},
             case Invalid -> {},
         }
-        i = i + 1
+        i = WaiterIndex(i + 1)
     }
     NO_WAITER
 }
 
 /// Take a free interrupt slot, or `NO_INTERRUPT` when the slab is empty.
-public(package) func alloc_interrupt() unsafe -> Int {
-    var i: Int = 0
-    while i < INTERRUPTS.capacity() {
-        match INTERRUPTS[i].state {
+public(package) func alloc_interrupt() -> InterruptIndex {
+    var i = InterruptIndex(0)
+    while i < interrupts().capacity() {
+        match interrupts().at(i).state {
             case Free -> { return i },
             case Live -> {},
             case Invalid -> {},
         }
-        i = i + 1
+        i = InterruptIndex(i + 1)
     }
     NO_INTERRUPT
 }
 
 /// Take a free attachment slot, or `NO_ATTACHMENT` when the slab is empty.
-public(package) func alloc_attachment() unsafe -> Int {
-    var i: Int = 0
-    while i < ATTACHMENTS.capacity() {
-        match ATTACHMENTS[i].state {
+public(package) func alloc_attachment() -> AttachmentIndex {
+    var i = AttachmentIndex(0)
+    while i < attachments().capacity() {
+        match attachments().at(i).state {
             case Free -> { return i },
             case Live -> {},
         }
-        i = i + 1
+        i = AttachmentIndex(i + 1)
     }
     NO_ATTACHMENT
 }
@@ -430,14 +590,16 @@ public(package) func alloc_attachment() unsafe -> Int {
 /// The sum saturates rather than wrapping: a producer faster than its consumer
 /// must not roll a full count back through zero, because zero means "not ready"
 /// and a wrap would make a saturated event go quiet.
-public(package) func accumulate(slot: Int, bits: UInt) unsafe {
-    match EVENTS[slot].mode {
-        case Or -> {
-            EVENTS[slot].word = EVENTS[slot].word | bits
-        },
-        case SaturatingSum -> {
-            EVENTS[slot].word = saturating_add(EVENTS[slot].word, bits)
-        },
+public(package) func accumulate(slot: EventIndex, bits: UInt) {
+    borrow var event = events().at(slot) {
+        match event.mode {
+            case Or -> {
+                event.word = event.word | bits
+            },
+            case SaturatingSum -> {
+                event.word = saturating_add(event.word, bits)
+            },
+        }
     }
 }
 
@@ -464,9 +626,9 @@ public(package) func accumulate(slot: Int, bits: UInt) unsafe {
 /// Which attachment names this waitable (slot + 1), or 0.
 public(package) func waitable_attachment(kind: WaitableKind, slot: Int) unsafe -> Int {
     match kind {
-        case Event -> EVENTS[slot].attachment,
-        case Interrupt -> INTERRUPTS[slot].attachment,
-        case Timer -> TIMERS[slot].attachment,
+        case Event -> events().at(EventIndex(slot)).attachment,
+        case Interrupt -> interrupts().at(InterruptIndex(slot)).attachment,
+        case Timer -> timers().at(TimerIndex(slot)).attachment,
         case Process -> process_records().at(ProcessIndex(slot)).attachment,
         // Two kinds over one connection row; the kind says which field, as in
         // `ref_object` for the two reference columns.
@@ -481,9 +643,9 @@ public(package) func waitable_attachment(kind: WaitableKind, slot: Int) unsafe -
 /// Record (or clear, with 0) which attachment names this waitable.
 public(package) func set_waitable_attachment(kind: WaitableKind, slot: Int, a: Int) unsafe {
     match kind {
-        case Event -> { EVENTS[slot].attachment = a },
-        case Interrupt -> { INTERRUPTS[slot].attachment = a },
-        case Timer -> { TIMERS[slot].attachment = a },
+        case Event -> { events().at(EventIndex(slot)).attachment = a },
+        case Interrupt -> { interrupts().at(InterruptIndex(slot)).attachment = a },
+        case Timer -> { timers().at(TimerIndex(slot)).attachment = a },
         case Process -> { process_records().at(ProcessIndex(slot)).attachment = a },
         case PipeOutlet -> { PIPES[slot].outlet_attachment = a },
         case PipeInlet -> { PIPES[slot].inlet_attachment = a },
@@ -508,23 +670,27 @@ public(package) func set_waitable_attachment(kind: WaitableKind, slot: Int, a: I
 /// death raises stays raised for as long as anyone can observe it.
 public(package) func waitable_ready(kind: WaitableKind, slot: Int) unsafe -> Bool {
     match kind {
-        case Event -> EVENTS[slot].word != 0,
+        case Event -> events().at(EventIndex(slot)).word != 0,
         case Interrupt -> {
-            match INTERRUPTS[slot].state {
-                case Live -> INTERRUPTS[slot].pending,
-                case Invalid -> true,
-                // A freed Interrupt has no attachment and no handle, so
-                // nothing asks; it is not ready.
-                case Free -> false,
+            borrow var interrupt = interrupts().at(InterruptIndex(slot)) {
+                match interrupt.state {
+                    case Live -> interrupt.pending,
+                    case Invalid -> true,
+                    // A freed Interrupt has no attachment and no handle, so
+                    // nothing asks; it is not ready.
+                    case Free -> false,
+                }
             }
         },
         case Timer -> {
-            match TIMERS[slot].state {
-                case Live -> TIMERS[slot].fires != 0,
-                case Invalid -> true,
-                // A freed Timer has no attachment and no handle, so nothing
-                // asks; it is not ready.
-                case Free -> false,
+            borrow var timer = timers().at(TimerIndex(slot)) {
+                match timer.state {
+                    case Live -> timer.fires != 0,
+                    case Invalid -> true,
+                    // A freed Timer has no attachment and no handle, so
+                    // nothing asks; it is not ready.
+                    case Free -> false,
+                }
             }
         },
         case Process -> {
@@ -599,20 +765,23 @@ public(package) func waitable_ready(kind: WaitableKind, slot: Int) unsafe -> Boo
 /// word-payload delivery copies none of it.
 public(package) func waitable_answer(kind: WaitableKind, slot: Int) unsafe -> WaitAnswer {
     match kind {
-        case Event -> WaitAnswer(tag: WaitTag.Event, payload: EVENTS[slot].word,
+        case Event -> WaitAnswer(tag: WaitTag.Event,
+                                 payload: events().at(EventIndex(slot)).word,
                                  body_len: 0, body_src: 0),
         case Interrupt -> {
             var line = hal.IRQ_NONE
-            match INTERRUPTS[slot].state {
-                case Live -> { line = INTERRUPTS[slot].line },
-                case Invalid -> {},
-                case Free -> {},
+            borrow var interrupt = interrupts().at(InterruptIndex(slot)) {
+                match interrupt.state {
+                    case Live -> { line = interrupt.line },
+                    case Invalid -> {},
+                    case Free -> {},
+                }
             }
             WaitAnswer(tag: WaitTag.Interrupt, payload: line,
                        body_len: 0, body_src: 0)
         },
         case Timer -> WaitAnswer(tag: WaitTag.Timer,
-                                 payload: TIMERS[slot].fires,
+                                 payload: timers().at(TimerIndex(slot)).fires,
                                  body_len: 0, body_src: 0),
         case Process -> WaitAnswer(
             tag: WaitTag.Process,
@@ -690,9 +859,9 @@ public(package) func waitable_consume(kind: WaitableKind, slot: Int) unsafe {
         // Read-and-clear is one act: `deliver_attachment` read the word a few
         // lines earlier in the same interrupts-masked region, so no signal can
         // land between the read and this clear.
-        case Event -> { EVENTS[slot].word = 0 },
+        case Event -> { events().at(EventIndex(slot)).word = 0 },
         case Interrupt -> {},
-        case Timer -> { TIMERS[slot].fires = 0 },
+        case Timer -> { timers().at(TimerIndex(slot)).fires = 0 },
         // Terminal level; see the docstring. There is nothing a death could
         // honestly write here.
         case Process -> {},
@@ -746,30 +915,33 @@ public(package) struct WaitAnswer {
 /// waitable that goes back to not-ready cannot leave a stale entry behind. It
 /// is O(attachments) and runs with interrupts masked, so its length is
 /// interrupt latency.
-public(package) func waiter_ready_attachment(w: Int) unsafe -> Int {
+public(package) func waiter_ready_attachment(w: WaiterIndex) -> AttachmentIndex {
     // A Timer is brought up to the clock before it is asked (`catch_up_timer`),
     // so a wait reports a count as of the wait. The clock is read once, at the
     // first Timer the scan reaches, and every Timer after it is judged against
     // that reading.
     var now: UInt64 = 0
     var read = false
-    var cur = WAITERS[w].attached
+    var cur = waiters().at(w).attached
     while cur != 0 {
-        let a = cur - 1
-        match ATTACHMENTS[a].kind {
+        let a = AttachmentIndex(cur - 1)
+        let (kind, target) = borrow var attachment = attachments().at(a) {
+            (attachment.kind, attachment.target)
+        }
+        match kind {
             case Timer -> {
                 if not read {
                     now = hal.timer_now_ns()
                     read = true
                 }
-                catch_up_timer(ATTACHMENTS[a].target, now)
+                catch_up_timer(TimerIndex(target), now)
             },
             case _ -> {},
         }
-        if waitable_ready(ATTACHMENTS[a].kind, ATTACHMENTS[a].target) {
+        if waitable_ready(kind, target) {
             return a
         }
-        cur = ATTACHMENTS[a].link
+        cur = attachments().at(a).link
     }
     NO_ATTACHMENT
 }
@@ -786,14 +958,17 @@ public(package) func waiter_ready_attachment(w: Int) unsafe -> Int {
 /// (`release_pending_calls`, which says why those drops reach no thread of
 /// `p`). A walk with a trailing pointer, as `unjoin_process` does: a thread is
 /// on at most one list.
+///
+/// `unsafe` though it names nothing unsafe: `p` must be dying, or a thread of a
+/// live process would be left parked on no list, and its wait never answered.
 public(package) func unblock_process(p: Int) unsafe {
-    var w: Int = 0
-    while w < WAITERS.capacity() {
-        match WAITERS[w].state {
+    var w = WaiterIndex(0)
+    while w < waiters().capacity() {
+        match waiters().at(w).state {
             case Live -> {
                 // Slot + 1 throughout, matching the list's own encoding.
                 var prev: Int = 0
-                var cur = WAITERS[w].blocked
+                var cur = waiters().at(w).blocked
                 while cur != 0 {
                     let slot = ThreadIndex(cur - 1)
                     let (next, theirs) = borrow var node = threads().at(slot) {
@@ -801,7 +976,7 @@ public(package) func unblock_process(p: Int) unsafe {
                     }
                     if theirs {
                         if prev == 0 {
-                            WAITERS[w].blocked = next
+                            waiters().at(w).blocked = next
                         } else {
                             threads().at(ThreadIndex(prev - 1)).link = next
                         }
@@ -817,7 +992,7 @@ public(package) func unblock_process(p: Int) unsafe {
             case Invalid -> {},
             case Free -> {},
         }
-        w = w + 1
+        w = WaiterIndex(w + 1)
     }
 }
 
@@ -825,18 +1000,18 @@ public(package) func unblock_process(p: Int) unsafe {
 /// whether it was on one: a `Wait` ending early (spec §2.2), which leaves the
 /// Waiter's other parked threads where they were. A walk of every live
 /// Waiter's list with a trailing pointer, as `unblock_process` makes.
-public(package) func unblock_thread(t: ThreadIndex) unsafe -> Bool {
-    var w: Int = 0
-    while w < WAITERS.capacity() {
-        match WAITERS[w].state {
+public(package) func unblock_thread(t: ThreadIndex) -> Bool {
+    var w = WaiterIndex(0)
+    while w < waiters().capacity() {
+        match waiters().at(w).state {
             case Live -> {
                 var prev: Int = 0
-                var cur = WAITERS[w].blocked
+                var cur = waiters().at(w).blocked
                 while cur != 0 {
                     let next = threads().at(ThreadIndex(cur - 1)).link
                     if cur == t + 1 {
                         if prev == 0 {
-                            WAITERS[w].blocked = next
+                            waiters().at(w).blocked = next
                         } else {
                             threads().at(ThreadIndex(prev - 1)).link = next
                         }
@@ -851,20 +1026,21 @@ public(package) func unblock_thread(t: ThreadIndex) unsafe -> Bool {
             case Invalid -> {},
             case Free -> {},
         }
-        w = w + 1
+        w = WaiterIndex(w + 1)
     }
     false
 }
 
 /// Park the running thread on `w`'s blocked list, remembering where its record
 /// goes. `dst` has already been through `copy_out_check`.
-public(package) func block_on_wait(slot: Int, w: Int, dst: UInt) unsafe {
+public(package) func block_on_wait(slot: Int, w: WaiterIndex,
+                                   dst: UInt) unsafe {
     borrow var thread = threads().at(ThreadIndex(slot)) {
         thread.state = ThreadState.Blocked
         thread.wait_buf = dst
-        thread.link = WAITERS[w].blocked
+        thread.link = waiters().at(w).blocked
     }
-    WAITERS[w].blocked = slot + 1
+    waiters().at(w).blocked = slot + 1
     NEED_RESCHED = true
 }
 
@@ -977,14 +1153,17 @@ public(package) func call_room_waiter(c: Int) -> Int {
 /// The key is the attachment's name, so the set is a table keyed by it rather
 /// than a bag: `Remove` names an attachment this way, and `Add` uses the same
 /// walk to refuse a duplicate. Both rest on keys being unique per Waiter.
-public(package) func attached_by_key(w: Int, key: UInt) unsafe -> Int {
-    var cur = WAITERS[w].attached
+public(package) func attached_by_key(w: WaiterIndex,
+                                     key: UInt) -> AttachmentIndex {
+    var cur = waiters().at(w).attached
     while cur != 0 {
-        let a = cur - 1
-        if ATTACHMENTS[a].key == key {
-            return a
+        let a = AttachmentIndex(cur - 1)
+        borrow var attachment = attachments().at(a) {
+            if attachment.key == key {
+                return a
+            }
+            cur = attachment.link
         }
-        cur = ATTACHMENTS[a].link
     }
     NO_ATTACHMENT
 }
@@ -992,23 +1171,28 @@ public(package) func attached_by_key(w: Int, key: UInt) unsafe -> Int {
 /// Take attachment `a` off waiter `w`'s list, clear the waitable's back
 /// pointer, and return the slot to the slab. The caller has established that it
 /// is on that list.
-public(package) func detach_attachment(w: Int, a: Int) unsafe {
+public(package) func detach_attachment(w: WaiterIndex,
+                                       a: AttachmentIndex) unsafe {
     var prev: Int = 0
-    var cur = WAITERS[w].attached
+    var cur = waiters().at(w).attached
     while cur != 0 {
-        let slot = cur - 1
-        let next = ATTACHMENTS[slot].link
+        let slot = AttachmentIndex(cur - 1)
+        let next = attachments().at(slot).link
         if slot == a {
             if prev == 0 {
-                WAITERS[w].attached = next
+                waiters().at(w).attached = next
             } else {
-                ATTACHMENTS[prev - 1].link = next
+                attachments().at(AttachmentIndex(prev - 1)).link = next
             }
-            set_waitable_attachment(ATTACHMENTS[a].kind, ATTACHMENTS[a].target, 0)
-            ATTACHMENTS[a] = Attachment(state: SlotState.Free,
-                                        kind: WaitableKind.Event, target: 0,
-                                        waiter: 0, key: 0, oneshot: false,
-                                        owns: false, link: 0)
+            let (kind, target) = borrow var attachment = attachments().at(a) {
+                (attachment.kind, attachment.target)
+            }
+            set_waitable_attachment(kind, target, 0)
+            attachments().at(a) = Attachment(state: SlotState.Free,
+                                             kind: WaitableKind.Event,
+                                             target: 0, waiter: 0, key: 0,
+                                             oneshot: false, owns: false,
+                                             link: 0)
             return
         }
         prev = cur
@@ -1022,20 +1206,22 @@ public(package) func detach_attachment(w: Int, a: Int) unsafe {
 /// separate line-to-slot map would be a second description of the same fact:
 /// the bindings are already in the table, and `interrupt_bind` refuses a double
 /// bind using this same walk.
-public(package) func interrupt_by_line(line: UInt) unsafe -> Int {
-    var i: Int = 0
-    while i < INTERRUPTS.capacity() {
-        match INTERRUPTS[i].state {
-            case Live -> {
-                if INTERRUPTS[i].line == line {
-                    return i
-                }
-            },
-            // Unbound: its line may belong to another Interrupt by now.
-            case Invalid -> {},
-            case Free -> {},
+public(package) func interrupt_by_line(line: UInt) -> InterruptIndex {
+    var i = InterruptIndex(0)
+    while i < interrupts().capacity() {
+        borrow var interrupt = interrupts().at(i) {
+            match interrupt.state {
+                case Live -> {
+                    if interrupt.line == line {
+                        return i
+                    }
+                },
+                // Unbound: its line may belong to another Interrupt by now.
+                case Invalid -> {},
+                case Free -> {},
+            }
         }
-        i = i + 1
+        i = InterruptIndex(i + 1)
     }
     NO_INTERRUPT
 }

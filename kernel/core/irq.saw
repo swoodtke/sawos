@@ -13,7 +13,8 @@
 
 import hal
 import sosabi.{SosStatus}
-import kcore.limits.{MAX_INTERRUPTS, MAX_TIMERS, NO_INTERRUPT, ThreadIndex}
+import kcore.limits.{InterruptIndex, MAX_INTERRUPTS, MAX_TIMERS, NO_INTERRUPT,
+                     ThreadIndex, TimerIndex}
 import kcore.diag.{console, console_line}
 import kcore.threads.{
     NEED_RESCHED,
@@ -23,9 +24,9 @@ import kcore.threads.{
     a_thread_is_running,
     threads,
 }
-import kcore.time.{NEVER_NS, NEXT_TICK_NS, TICK_PERIOD_NS, TIMERS,
-    reprogram_timer, timer_programming_spent}
-import kcore.waitables.{INTERRUPTS, WaitableKind, interrupt_by_line}
+import kcore.time.{NEVER_NS, NEXT_TICK_NS, TICK_PERIOD_NS,
+    reprogram_timer, timer_programming_spent, timers}
+import kcore.waitables.{WaitableKind, interrupt_by_line, interrupts}
 import kcore.refs.{end_park, notify_ready}
 
 /// Fire every Timer whose deadline `now` has reached.
@@ -35,20 +36,21 @@ import kcore.refs.{end_park, notify_ready}
 /// inert anyway. The same holds for every loop it reaches (the wake walks and
 /// the attachment unlinks under `notify_ready`). The bound is the Timer slab's
 /// `capacity()`, of O(1) work per slot.
-func expire_timers(now: UInt64) unsafe {
-    var i: Int = 0
-    while i < TIMERS.capacity() {
-        match TIMERS[i].state {
-            case Live -> {
-                if TIMERS[i].is_due(now) {
-                    fire_timer(i, now)
-                }
-            },
-            // Disarmed by its invalidation, so nothing is ever due.
-            case Invalid -> {},
-            case Free -> {},
+func expire_timers(now: UInt64) {
+    var i = TimerIndex(0)
+    while i < timers().capacity() {
+        let due = borrow var timer = timers().at(i) {
+            match timer.state {
+                case Live -> timer.is_due(now),
+                // Disarmed by its invalidation, so nothing is ever due.
+                case Invalid -> false,
+                case Free -> false,
+            }
         }
-        i = i + 1
+        if due {
+            fire_timer(i, now)
+        }
+        i = TimerIndex(i + 1)
     }
 }
 
@@ -74,8 +76,8 @@ func expire_parks(now: UInt64) unsafe {
 /// division, arithmetic on one slot's own fields and so a safe function. What
 /// is left here is the half that reaches the rest of the kernel: the slab index
 /// and the wake.
-func fire_timer(slot: Int, now: UInt64) unsafe {
-    TIMERS[slot].fire(now)
+func fire_timer(slot: TimerIndex, now: UInt64) {
+    timers().at(slot).fire(now)
     notify_ready(WaitableKind.Timer, slot)
 }
 
@@ -300,7 +302,7 @@ static IDLE_PC: UInt = 0
 /// unmasked line with nobody to ack it would re-fire forever. This is also the
 /// path the interrupt-controller bring-up case exercises, which keeps
 /// `irq_raise_selftest_line` meaningful with no Interrupt object involved.
-func on_external_irq(line: UInt) unsafe {
+func on_external_irq(line: UInt) {
     let irq = interrupt_by_line(line)
     if irq == NO_INTERRUPT {
         if console_line() {
@@ -311,8 +313,11 @@ func on_external_irq(line: UInt) unsafe {
         }
         return
     }
-    INTERRUPTS[irq].fired_at = hal.timer_now_ns()
-    INTERRUPTS[irq].pending = true
+    let now = hal.timer_now_ns()
+    borrow var interrupt = interrupts().at(irq) {
+        interrupt.fired_at = now
+        interrupt.pending = true
+    }
     notify_ready(WaitableKind.Interrupt, irq)
 }
 
@@ -435,29 +440,31 @@ func idle_poll() unsafe {
 ///     deadlock, and answering `false` here is correct. Don't add an arm
 ///     counting live processes: it turns exactly this mistake into a silent
 ///     hang.
-public(package) func has_external_wake_source() unsafe -> Bool {
-    var i: Int = 0
-    while i < INTERRUPTS.capacity() {
-        match INTERRUPTS[i].state {
+public(package) func has_external_wake_source() -> Bool {
+    var i = InterruptIndex(0)
+    while i < interrupts().capacity() {
+        match interrupts().at(i).state {
             case Live -> { return true },
             // Unbound, so its line wakes nobody.
             case Invalid -> {},
             case Free -> {},
         }
-        i = i + 1
+        i = InterruptIndex(i + 1)
     }
-    var t: Int = 0
-    while t < TIMERS.capacity() {
-        match TIMERS[t].state {
-            case Live -> {
-                if TIMERS[t].armed {
-                    return true
-                }
-            },
-            case Invalid -> {},
-            case Free -> {},
+    var t = TimerIndex(0)
+    while t < timers().capacity() {
+        borrow var timer = timers().at(t) {
+            match timer.state {
+                case Live -> {
+                    if timer.armed {
+                        return true
+                    }
+                },
+                case Invalid -> {},
+                case Free -> {},
+            }
         }
-        t = t + 1
+        t = TimerIndex(t + 1)
     }
     var th: Int = 0
     while th < threads().capacity() {

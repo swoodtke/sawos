@@ -82,10 +82,11 @@ import sosabi.{EventMode, FaultReason, NO_HANDLE, CALL_NOT_STAGED, ObjType,
                rights_allow_transfer,
                pipe_msg_record_bytes, wait_meta_end_bytes, wait_prefix_bytes,
                wait_record_bytes}
-import kcore.limits.{IoMemoryIndex, MAX_IOMEMORIES, MAX_MEMORIES,
+import kcore.limits.{AttachmentIndex, EventIndex, InterruptIndex,
+                     IoMemoryIndex, MAX_IOMEMORIES, MAX_MEMORIES,
                      MappingIndex, MemoryIndex,
                      NO_PROCESS, NO_THREAD, PIPE_INFLIGHT, ProcessIndex,
-                     ThreadIndex}
+                     ThreadIndex, TimerIndex, WaiterIndex}
 import kcore.diag.{ExitCode, fatal, fatal_kernel}
 import kcore.result.{op_ok, op_status, op_status_value, op_value,
                      write_result}
@@ -134,25 +135,24 @@ import kcore.objects.{
     table_room,
     unbind_handle,
 }
-import kcore.time.{TIMERS, TimerSlot, TimerState, reprogram_timer}
+import kcore.time.{TimerSlot, TimerState, reprogram_timer, timers}
 import kcore.waitables.{
-    ATTACHMENTS,
     Attachment,
-    EVENTS,
     EventSlot,
-    INTERRUPTS,
     InterruptSlot,
     InterruptState,
-    WAITERS,
     WaitAnswer,
     WaitableKind,
     WaiterSlot,
     WaiterState,
     accumulate,
+    attachments,
     call_room_waiter,
     clear_pending_call,
     tie_call_reply,
     detach_attachment,
+    events,
+    interrupts,
     unblock_thread,
     interrupt_names,
     set_waitable_attachment,
@@ -160,6 +160,7 @@ import kcore.waitables.{
     waitable_attachment,
     waitable_consume,
     waitable_ready,
+    waiters,
 }
 import kcore.process.{copy_in, copy_in_check, copy_out, copy_out_check,
                       doom_process, reclaim_process_record}
@@ -179,10 +180,26 @@ import kcore.process.{copy_in, copy_in_check, copy_out, copy_out_check,
 ///   - `Unbound` names nothing, so binding it never happens.
 public(package) func ref_object(kind: ObjType, slot: Int) unsafe {
     match kind {
-        case Event -> { EVENTS[slot].refs = EVENTS[slot].refs + 1 },
-        case Waiter -> { WAITERS[slot].refs = WAITERS[slot].refs + 1 },
-        case Interrupt -> { INTERRUPTS[slot].refs = INTERRUPTS[slot].refs + 1 },
-        case Timer -> { TIMERS[slot].refs = TIMERS[slot].refs + 1 },
+        case Event -> {
+            borrow var e = events().at(EventIndex(slot)) {
+                e.refs = e.refs + 1
+            }
+        },
+        case Waiter -> {
+            borrow var w = waiters().at(WaiterIndex(slot)) {
+                w.refs = w.refs + 1
+            }
+        },
+        case Interrupt -> {
+            borrow var i = interrupts().at(InterruptIndex(slot)) {
+                i.refs = i.refs + 1
+            }
+        },
+        case Timer -> {
+            borrow var t = timers().at(TimerIndex(slot)) {
+                t.refs = t.refs + 1
+            }
+        },
         case Memory -> {
             borrow var r = memories().at(MemoryIndex(slot)) {
                 r.refs = r.refs + 1
@@ -269,14 +286,18 @@ func pipe_frees_now(slot: Int) unsafe -> Bool {
 public(package) func drop_reference(kind: ObjType, slot: Int) unsafe -> Bool {
     match kind {
         case Event -> {
-            if EVENTS[slot].refs == 0 { return false }
-            EVENTS[slot].refs = EVENTS[slot].refs - 1
-            EVENTS[slot].refs == 0
+            borrow var e = events().at(EventIndex(slot)) {
+                if e.refs == 0 { return false }
+                e.refs = e.refs - 1
+                e.refs == 0
+            }
         },
         case Waiter -> {
-            if WAITERS[slot].refs == 0 { return false }
-            WAITERS[slot].refs = WAITERS[slot].refs - 1
-            WAITERS[slot].refs == 0
+            borrow var w = waiters().at(WaiterIndex(slot)) {
+                if w.refs == 0 { return false }
+                w.refs = w.refs - 1
+                w.refs == 0
+            }
         },
         // The one kind whose last name is not its last reference: an
         // attachment is a reference and not a name. The drop that takes the
@@ -289,30 +310,38 @@ public(package) func drop_reference(kind: ObjType, slot: Int) unsafe -> Bool {
         // which frees the slot under us. The state is read again afterwards
         // for that, as `PipeInlet`'s arm does for its connection.
         case Interrupt -> {
-            if INTERRUPTS[slot].refs == 0 {
+            let i = InterruptIndex(slot)
+            if interrupts().at(i).refs == 0 {
                 fatal_kernel("an interrupt reference was dropped twice",
                              slot as UInt)
             }
-            INTERRUPTS[slot].refs = INTERRUPTS[slot].refs - 1
-            match INTERRUPTS[slot].state {
+            let state = borrow var interrupt = interrupts().at(i) {
+                interrupt.refs = interrupt.refs - 1
+                interrupt.state
+            }
+            match state {
                 case Live -> {
-                    if interrupt_names(slot) == 0 {
-                        destroy_interrupt(slot)
+                    if interrupt_names(i) == 0 {
+                        destroy_interrupt(i)
                     }
                 },
                 case Invalid -> {},
                 case Free -> {},
             }
-            match INTERRUPTS[slot].state {
-                case Free -> false,
-                case Live -> false,
-                case Invalid -> INTERRUPTS[slot].refs == 0,
+            borrow var interrupt = interrupts().at(i) {
+                match interrupt.state {
+                    case Free -> false,
+                    case Live -> false,
+                    case Invalid -> interrupt.refs == 0,
+                }
             }
         },
         case Timer -> {
-            if TIMERS[slot].refs == 0 { return false }
-            TIMERS[slot].refs = TIMERS[slot].refs - 1
-            TIMERS[slot].refs == 0
+            borrow var t = timers().at(TimerIndex(slot)) {
+                if t.refs == 0 { return false }
+                t.refs = t.refs - 1
+                t.refs == 0
+            }
         },
         case Memory -> {
             borrow var r = memories().at(MemoryIndex(slot)) {
@@ -489,10 +518,12 @@ public(package) func drop_reference(kind: ObjType, slot: Int) unsafe -> Bool {
 /// The delivery may free the slot (a one-shot attachment detaches at it), so
 /// this function reads nothing after the notify, and its caller
 /// (`drop_reference`) re-reads the state and `refs` to learn whether it did.
-func destroy_interrupt(slot: Int) unsafe {
-    hal.irq_mask(INTERRUPTS[slot].line)
-    INTERRUPTS[slot].state = InterruptState.Invalid
-    INTERRUPTS[slot].pending = false
+func destroy_interrupt(slot: InterruptIndex) unsafe {
+    hal.irq_mask(interrupts().at(slot).line)
+    borrow var interrupt = interrupts().at(slot) {
+        interrupt.state = InterruptState.Invalid
+        interrupt.pending = false
+    }
     notify_ready(WaitableKind.Interrupt, slot)
 }
 
@@ -555,9 +586,15 @@ public(package) func unref_object(kind: ObjType, slot: Int) unsafe {
 /// one Waiter and a readiness feeds only one of them, but here the thing they
 /// all wait on has ceased to exist, so every one is answered. It is
 /// process-blind, like every wake.
-public(package) func revoke_blocked(w: Int) unsafe {
-    var cur = WAITERS[w].blocked
-    WAITERS[w].blocked = 0
+///
+/// `unsafe` though it names nothing unsafe: `w` must be ceasing to exist, or
+/// threads parked on a live Waiter are answered `Revoked` for nothing.
+public(package) func revoke_blocked(w: WaiterIndex) unsafe {
+    var cur = borrow var waiter = waiters().at(w) {
+        let head = waiter.blocked
+        waiter.blocked = 0
+        head
+    }
     while cur != 0 {
         let slot = ThreadIndex(cur - 1)
         // Read the link before `ready_push` takes the field for the ready
@@ -679,14 +716,17 @@ public(package) func free_object(kind: ObjType, slot: Int) unsafe {
             // An attached event cannot be here: an attachment is a counted
             // reference, so zero means nothing is watching. If this fires, the
             // count and the wait machinery disagree.
-            if EVENTS[slot].attachment != 0 {
+            let event = EventIndex(slot)
+            let (attached, owner) = borrow var e = events().at(event) {
+                (e.attachment != 0, e.process)
+            }
+            if attached {
                 fatal_kernel("an event reached zero references while attached",
                              slot as UInt)
             }
-            let owner = EVENTS[slot].process
-            EVENTS[slot] = EventSlot(state: SlotState.Free, process: 0,
-                                     mode: EventMode.Or, word: 0,
-                                     attachment: 0, refs: 0)
+            events().at(event) = EventSlot(state: SlotState.Free, process: 0,
+                                           mode: EventMode.Or, word: 0,
+                                           attachment: 0, refs: 0)
             credit_shared(owner, QuotaKind.Event)
         },
         case Waiter -> {
@@ -711,23 +751,25 @@ public(package) func free_object(kind: ObjType, slot: Int) unsafe {
             // the cascade has already freed, miss its row and drop its
             // reference, which the cascade would then drop a second time. With
             // the list empty, the wake finds nobody and nothing is delivered.
-            revoke_blocked(slot)
+            let waiter = WaiterIndex(slot)
+            revoke_blocked(waiter)
 
             // The one cascade. A Waiter's attachments are references it holds,
             // so its death releases them, and each release may take a waitable
             // to zero, which frees and credits through this function. The list
             // is walked whole rather than through `detach_attachment`, because
             // there is no list left to unlink from.
-            var cur = WAITERS[slot].attached
+            var cur = waiters().at(waiter).attached
             while cur != 0 {
-                let a = cur - 1
-                let next = ATTACHMENTS[a].link
-                let watched = ATTACHMENTS[a].kind
-                let target = ATTACHMENTS[a].target
-                ATTACHMENTS[a] = Attachment(state: SlotState.Free,
-                                            kind: WaitableKind.Event, target: 0,
-                                            waiter: 0, key: 0, oneshot: false,
-                                            owns: false, link: 0)
+                let a = AttachmentIndex(cur - 1)
+                let (next, watched, target) = borrow var att = attachments().at(a) {
+                    (att.link, att.kind, att.target)
+                }
+                attachments().at(a) = Attachment(state: SlotState.Free,
+                                                 kind: WaitableKind.Event,
+                                                 target: 0, waiter: 0, key: 0,
+                                                 oneshot: false, owns: false,
+                                                 link: 0)
                 set_waitable_attachment(watched, target, 0)
                 unref_waitable(watched, target)
                 cur = next
@@ -735,26 +777,29 @@ public(package) func free_object(kind: ObjType, slot: Int) unsafe {
 
             // An invalid Waiter's lists are already empty and its charge came
             // back at the invalidation, so only a live one is credited.
-            let owner = WAITERS[slot].process
-            let refund = match WAITERS[slot].state {
-                case Live -> true,
-                case _ -> false,
+            let (owner, refund) = borrow var w = waiters().at(waiter) {
+                (w.process, match w.state {
+                    case Live -> true,
+                    case _ -> false,
+                })
             }
             // A reused slot starts with an empty blocked list, so the next
             // Waiter in this slot cannot inherit any thread. The wake above is
             // what makes the list honestly empty.
-            WAITERS[slot] = WaiterSlot(state: WaiterState.Free, process: 0,
-                                       attached: 0, blocked: 0, refs: 0)
+            waiters().at(waiter) = WaiterSlot(state: WaiterState.Free,
+                                              process: 0, attached: 0,
+                                              blocked: 0, refs: 0)
             if refund {
                 credit_shared(owner, QuotaKind.Waiter)
             }
         },
         case Interrupt -> {
-            if INTERRUPTS[slot].attachment != 0 {
+            let interrupt = InterruptIndex(slot)
+            if interrupts().at(interrupt).attachment != 0 {
                 fatal_kernel("an interrupt reached zero references while attached",
                              slot as UInt)
             }
-            match INTERRUPTS[slot].state {
+            match interrupts().at(interrupt).state {
                 case Invalid -> {},
                 case Live -> {
                     fatal_kernel("a bound interrupt was freed", slot as UInt)
@@ -764,28 +809,29 @@ public(package) func free_object(kind: ObjType, slot: Int) unsafe {
                 },
             }
             // No quota is credited: an Interrupt is charged to nobody.
-            INTERRUPTS[slot] = InterruptSlot(state: InterruptState.Free, line: 0,
-                                             pending: false, fired_at: 0,
-                                             bound_at: 0, fires: 0,
-                                             worst_ns: 0,
-                                             attachment: 0, refs: 0)
+            interrupts().at(interrupt) = InterruptSlot(
+                state: InterruptState.Free, line: 0, pending: false,
+                fired_at: 0, bound_at: 0, fires: 0, worst_ns: 0, attachment: 0,
+                refs: 0)
         },
         case Timer -> {
-            if TIMERS[slot].attachment != 0 {
+            let timer = TimerIndex(slot)
+            // An invalid Timer's charge came back at the invalidation, so only
+            // a live one is credited.
+            let (attached, owner, refund) = borrow var t = timers().at(timer) {
+                (t.attachment != 0, t.process, match t.state {
+                    case Live -> true,
+                    case _ -> false,
+                })
+            }
+            if attached {
                 fatal_kernel("a timer reached zero references while attached",
                              slot as UInt)
             }
-            // An invalid Timer's charge came back at the invalidation, so only
-            // a live one is credited.
-            let owner = TIMERS[slot].process
-            let refund = match TIMERS[slot].state {
-                case Live -> true,
-                case _ -> false,
-            }
-            TIMERS[slot] = TimerSlot(state: TimerState.Free, process: 0, clock: 0,
-                                     armed: false, deadline_ns: 0,
-                                     interval_ns: 0, fires: 0, attachment: 0,
-                                     refs: 0)
+            timers().at(timer) = TimerSlot(state: TimerState.Free, process: 0,
+                                           clock: 0, armed: false,
+                                           deadline_ns: 0, interval_ns: 0,
+                                           fires: 0, attachment: 0, refs: 0)
             reprogram_timer()
             if refund {
                 credit_shared(owner, QuotaKind.Timer)
@@ -956,10 +1002,10 @@ public(package) func free_object(kind: ObjType, slot: Int) unsafe {
 /// dropped when the teardown clears the domain) credits nobody, and the ledger
 /// is cleared either way.
 public(package) func disown_shared(p: ProcessIndex) unsafe {
-    var e: Int = 0
-    while e < EVENTS.capacity() {
+    var e = EventIndex(0)
+    while e < events().capacity() {
         disown_event(e, p)
-        e = e + 1
+        e = EventIndex(e + 1)
     }
     var m = MemoryIndex(0)
     while m < memories().capacity() {
@@ -994,12 +1040,14 @@ func disown_region(m: MemoryIndex, p: ProcessIndex) {
 }
 
 /// Disown Event `e` if dying process `p` is still charged for it.
-func disown_event(e: Int, p: ProcessIndex) unsafe {
-    match EVENTS[e].state {
-        case Free -> {},
-        case Live -> {
-            if EVENTS[e].process == p { EVENTS[e].process = NO_PROCESS }
-        },
+func disown_event(e: EventIndex, p: ProcessIndex) {
+    borrow var event = events().at(e) {
+        match event.state {
+            case Free -> {},
+            case Live -> {
+                if event.process == p { event.process = NO_PROCESS }
+            },
+        }
     }
 }
 
@@ -1601,9 +1649,9 @@ func reply_carries_handles(kind: WaitableKind, answer: &WaitAnswer) -> Bool {
 /// delivered to a consuming attachment takes the claim column to zero, which
 /// settles the ring slot, which may free the `PIPES` row. Nothing after the
 /// detach reads any of that (the answer, key and waiter were all taken before
-/// it), which is the reentrancy argument. For the same reason `ATTACHMENTS[a]`
-/// is read up front: afterwards the slot is `Free` and belongs to whoever
-/// allocates next.
+/// it), which is the reentrancy argument. For the same reason
+/// `attachments().at(a)` is read up front: afterwards the slot is `Free` and
+/// belongs to whoever allocates next.
 ///
 /// It can refuse. A delivery carrying handles must mint them into the waiting
 /// process's table, and a full table is a condition, not a bug, so this answers
@@ -1614,13 +1662,12 @@ func reply_carries_handles(kind: WaitableKind, answer: &WaitAnswer) -> Bool {
 /// message. This has `revoke_blocked`'s shape: a delivered wake with a
 /// distinguishable status and no record.
 public(package) func deliver_attachment(p: ProcessIndex, t: Int, dst: UInt,
-                                         a: Int) unsafe -> SosStatus {
-    let kind = ATTACHMENTS[a].kind
-    let target = ATTACHMENTS[a].target
-    let key = ATTACHMENTS[a].key
-    let waiter = ATTACHMENTS[a].waiter
-    let owns = ATTACHMENTS[a].owns
-    let ends = ATTACHMENTS[a].oneshot || delivery_consumes(kind)
+                                        a: AttachmentIndex) unsafe -> SosStatus {
+    let (kind, target, key, waiter, owns, oneshot) = borrow var att = attachments().at(a) {
+        (att.kind, att.target, att.key, WaiterIndex(att.waiter), att.owns,
+         att.oneshot)
+    }
+    let ends = oneshot || delivery_consumes(kind)
 
     if outlet_take_delivery(kind, target, owns) {
         return deliver_take(p, dst, key, waiter, a, target, ends)
@@ -1675,17 +1722,18 @@ public(package) func deliver_attachment(p: ProcessIndex, t: Int, dst: UInt,
 /// pass `CURRENT_THREAD`, which is set before any process runs and cleared
 /// only as the machine stops. The guard keeps a missing one from indexing
 /// the slab; no case reaches it.
-func mark_interrupt_latency(kind: WaitableKind, target: Int, t: Int) unsafe {
+func mark_interrupt_latency(kind: WaitableKind, target: Int, t: Int) {
     if t == NO_THREAD {
         return
     }
     match kind {
         case Interrupt -> {
+            let interrupt = InterruptIndex(target)
             borrow var thread = threads().at(ThreadIndex(t)) {
                 thread.latency_irq = target + 1
-                thread.latency_from = INTERRUPTS[target].fired_at
+                thread.latency_from = interrupts().at(interrupt).fired_at
             }
-            INTERRUPTS[target].fired_at = 0
+            interrupts().at(interrupt).fired_at = 0
         },
         case _ -> {},
     }
@@ -1709,8 +1757,8 @@ func mark_interrupt_latency(kind: WaitableKind, target: Int, t: Int) unsafe {
 /// The staged message leaves the list and stays in the ring, as with a `Take`:
 /// the exchange is `Taken`, its slot is held by the obligation just minted, and
 /// the reply travels back through the same slot.
-func deliver_take(p: ProcessIndex, dst: UInt, key: UInt, waiter: Int, a: Int, c: Int,
-                  ends: Bool) unsafe -> SosStatus {
+func deliver_take(p: ProcessIndex, dst: UInt, key: UInt, waiter: WaiterIndex,
+                  a: AttachmentIndex, c: Int, ends: Bool) unsafe -> SosStatus {
     let x = stage_peek(c)
     if x == NO_EXCHANGE {
         // Unreachable: `outlet_take_delivery` established that something is
@@ -1795,11 +1843,12 @@ func deliver_take(p: ProcessIndex, dst: UInt, key: UInt, waiter: Int, a: Int, c:
 /// The thread leaves the blocked list before the delivery, so cascades from the
 /// delivery (which can free objects and whole connections) cannot reach a walk
 /// this function has already finished.
-public(package) func wake_one_waiter(w: Int, a: Int) unsafe {
-    while WAITERS[w].blocked != 0 {
-        let slot = ThreadIndex(WAITERS[w].blocked - 1)
+public(package) func wake_one_waiter(w: WaiterIndex,
+                                     a: AttachmentIndex) unsafe {
+    while waiters().at(w).blocked != 0 {
+        let slot = ThreadIndex(waiters().at(w).blocked - 1)
         let (p, dst) = borrow var thread = threads().at(slot) {
-            WAITERS[w].blocked = thread.link
+            waiters().at(w).blocked = thread.link
             thread.link = 0
             let p = thread.process
             let dst = thread.wait_buf
@@ -1833,12 +1882,18 @@ public(package) func wake_one_waiter(w: Int, a: Int) unsafe {
 /// Event's `Signal`, an Interrupt's line firing, a Timer's expiry, a process
 /// ending and a pipe's levels. None of them knows anything about waiters
 /// beyond the attachment field.
+///
+/// `unsafe` though it names nothing unsafe: the caller must have made the
+/// waitable ready, or the Waiter is woken with a record for a level that is not
+/// raised, and the delivery spends what it carried.
 public(package) func notify_ready(kind: WaitableKind, slot: Int) unsafe {
     let a = waitable_attachment(kind, slot)
     if a == 0 {
         return
     }
-    wake_one_waiter(ATTACHMENTS[a - 1].waiter, a - 1)
+    let attachment = AttachmentIndex(a - 1)
+    let waiter = WaiterIndex(attachments().at(attachment).waiter)
+    wake_one_waiter(waiter, attachment)
 }
 
 /// `notify_ready` for a caller that has not established readiness: ask first.
@@ -2276,12 +2331,12 @@ public(package) func release_pending_calls(p: ProcessIndex) unsafe {
 
 /// Spec §2.4's signal: accumulate, never block, and tell the Waiter if there is
 /// one.
-public(package) func signal_event(slot: Int, bits: UInt) unsafe {
+public(package) func signal_event(slot: EventIndex, bits: UInt) {
     accumulate(slot, bits)
     // A signal of nothing is not a readiness. Both modes can produce it —
     // `signal(0)` in either — and reporting it would wake a waiter for a word
     // it would then read as empty.
-    if EVENTS[slot].word == 0 {
+    if events().at(slot).word == 0 {
         return
     }
     notify_ready(WaitableKind.Event, slot)

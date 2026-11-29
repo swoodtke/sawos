@@ -9,7 +9,8 @@
 
 import hal
 import sosabi.{ClockType}
-import kcore.limits.{CLOCK_KINDS, MAX_SLAB_EXTENTS, MAX_TIMERS, NO_TIMER}
+import kcore.limits.{CLOCK_KINDS, MAX_SLAB_EXTENTS, MAX_TIMERS, NO_TIMER,
+                     TimerIndex}
 import kcore.slab.{Slab}
 import kcore.threads.{earliest_park_deadline}
 
@@ -76,8 +77,8 @@ public(package) enum TimerState: UInt8 {
 ///
 /// What you can do to a Timer lives in this type's extension, beside the ops
 /// that call it: `arm`, `disarm`, `is_due`, `sooner_of`, `fire`. Those are safe
-/// functions; the `unsafe` on the ops around them is the slab's, not the
-/// timer's.
+/// functions, as the table's `at` is, so an op around them is `unsafe` only for
+/// what else it reaches.
 public(package) struct TimerSlot {
     public(package) state: TimerState,
     /// The process that created this Timer and is charged for it, or
@@ -126,12 +127,44 @@ public(package) func clock_slot(kind: ClockType) -> Int {
     (kind as UInt) as Int
 }
 
+/// The Timer table: the slab, reached only by a `TimerIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct TimerTable {
+    private slab: Slab<TimerSlot, MAX_TIMERS>,
+}
+
+extension TimerTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: TimerIndex) borrows -> &var TimerSlot {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<TimerSlot>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
 // An extent chain: `MAX_TIMERS` is extent 0's length and the compiled floor;
 // `capacity()` is what every scan reads. `CLOCKS` above is deliberately not
 // one: it is a census of domains rather than a slab (nothing is allocated in it
 // and the slot is the ordinal), so there is no shortage for a donation to
 // relieve.
-public(package) unsafe static var TIMERS: Slab<TimerSlot, MAX_TIMERS> = Slab<TimerSlot, MAX_TIMERS>(
+unsafe static var TIMERS: TimerTable = TimerTable(slab: Slab<TimerSlot, MAX_TIMERS>(
     inline: [TimerSlot(state: TimerState.Free, process: 0, clock: 0, armed: false,
                        deadline_ns: 0, interval_ns: 0, fires: 0,
                        attachment: 0, refs: 0); MAX_TIMERS],
@@ -139,22 +172,28 @@ public(package) unsafe static var TIMERS: Slab<TimerSlot, MAX_TIMERS> = Slab<Tim
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
     ext_count: 0,
-    total: MAX_TIMERS)
+    total: MAX_TIMERS))
+
+/// The Timer table, lent whole: the one function that names `TIMERS`,
+/// on `process_records()`'s terms.
+public(package) func timers() unsafe sync borrows(sync, TIMERS) -> &var TimerTable {
+    lend TIMERS
+}
 
 // No function allocates a Clock. A Clock is kernel-eternal and its slot is its
 // domain's ordinal (`clock_slot`), so there is nothing to take and nothing to
 // run out of; `System.ClockGet` mints a handle and never an object.
 
 /// Take a free timer slot, or `NO_TIMER` when the slab is empty.
-public(package) func alloc_timer() unsafe -> Int {
-    var i: Int = 0
-    while i < TIMERS.capacity() {
-        match TIMERS[i].state {
+public(package) func alloc_timer() -> TimerIndex {
+    var i = TimerIndex(0)
+    while i < timers().capacity() {
+        match timers().at(i).state {
             case Free -> { return i },
             case Live -> {},
             case Invalid -> {},
         }
-        i = i + 1
+        i = TimerIndex(i + 1)
     }
     NO_TIMER
 }
@@ -188,17 +227,14 @@ func fires_word(n: UInt64) -> UInt {
 // -----------------------------------------------------------------------------
 //
 // Every multi-field operation on a timer is a method on the slot, and the ops
-// below index the slab and call one (`TIMERS[slot].fire(now)`).
+// below index the table and call one (`timers().at(slot).fire(now)`).
 //
-// The `unsafe` effect retreats to the call sites. `TIMERS` is an `unsafe static
-// var`, so every function that names it is `unsafe`, but `TimerSlot` is an
-// ordinary safe type, so a body working through `self` is a safe function. What
-// is left inside an unsafe body is the indexing, which is where the compound
-// global state is.
+// `TimerSlot` is an ordinary safe type, so a body working through `self` is a
+// safe function, and the table's `at` is safe too.
 //
-// A single field access is left alone (`TIMERS[t].armed` in the idle rule, the
-// whole-slot writes in `timer_create` and teardown): wrapping one load in a
-// method adds a name for nothing.
+// A single field access is left alone (the whole-slot writes in
+// `timer_create` and teardown): wrapping one load in a method adds a name for
+// nothing.
 
 extension TimerSlot {
     /// Replace this timer's whole schedule: fire at `deadline`, then every
@@ -309,33 +345,42 @@ extension TimerSlot {
 /// was waiting on may be the one counted here, and left waiting on it while
 /// nothing else is due, the hardware would raise an interrupt that finds
 /// nothing due.
-public(package) func catch_up_timer(slot: Int, now: UInt64) unsafe {
-    match TIMERS[slot].state {
-        case Live -> {
-            if TIMERS[slot].is_due(now) {
-                TIMERS[slot].fire(now)
-                reprogram_timer()
-            }
-        },
-        // Disarmed by its invalidation, so nothing is ever due.
-        case Invalid -> {},
-        case Free -> {},
+public(package) func catch_up_timer(slot: TimerIndex, now: UInt64) {
+    let fired = borrow var timer = timers().at(slot) {
+        match timer.state {
+            case Live -> {
+                if timer.is_due(now) {
+                    timer.fire(now)
+                    true
+                } else {
+                    false
+                }
+            },
+            // Disarmed by its invalidation, so nothing is ever due.
+            case Invalid -> false,
+            case Free -> false,
+        }
+    }
+    if fired {
+        reprogram_timer()
     }
 }
 
 /// The earliest deadline any armed Timer is waiting on, or `soonest` if none is
 /// sooner. The Timer half of `reprogram_timer`'s question.
-func earliest_timer_deadline(soonest: UInt64) unsafe -> UInt64 {
+func earliest_timer_deadline(soonest: UInt64) -> UInt64 {
     var next = soonest
-    var i: Int = 0
-    while i < TIMERS.capacity() {
-        match TIMERS[i].state {
-            case Live -> { next = TIMERS[i].sooner_of(next) },
-            // Disarmed by its invalidation, so it owes no deadline.
-            case Invalid -> {},
-            case Free -> {},
+    var i = TimerIndex(0)
+    while i < timers().capacity() {
+        borrow var timer = timers().at(i) {
+            match timer.state {
+                case Live -> { next = timer.sooner_of(next) },
+                // Disarmed by its invalidation, so it owes no deadline.
+                case Invalid -> {},
+                case Free -> {},
+            }
         }
-        i = i + 1
+        i = TimerIndex(i + 1)
     }
     next
 }
