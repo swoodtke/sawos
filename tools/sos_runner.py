@@ -295,6 +295,7 @@ TASK_CROSS_THREAD_WAKE_PKG = os.path.join(TESTS_DIR, "task-cross-thread-wake")
 SLEEP_NS_DIRECT_PKG = os.path.join(TESTS_DIR, "sleep-ns-direct")
 REACTOR_FIRST_POLL_PKG = os.path.join(TESTS_DIR, "reactor-first-poll")
 TASK_CHANNEL_WAKE_PKG = os.path.join(TESTS_DIR, "task-channel-wake")
+TASK_MUTEX_PARK_PKG = os.path.join(TESTS_DIR, "task-mutex-park")
 LOCK_MUTEX_INHERIT_PKG = os.path.join(TESTS_DIR, "lock-mutex-inherit")
 LOCK_LAUNCH_PKG = os.path.join(TESTS_DIR, "lock-launch")
 CHILD_LOCK_RECURSION_PKG = os.path.join(TESTS_DIR, "child-lock-recursion")
@@ -1106,6 +1107,7 @@ CHILD_MAIN_LEND_PROCESS_PKG = os.path.join(TESTS_DIR,
 # refuses; and a `_start` root whose second thread waits on the output lock.
 MAIN_UNIMPORTED_PKG = os.path.join(TESTS_DIR, "main-unimported")
 LOCK_WAIT_PKG = os.path.join(TESTS_DIR, "lock-wait")
+LOCK_TRY_PKG = os.path.join(TESTS_DIR, "lock-try")
 RT_ARENA_PKG = os.path.join(TESTS_DIR, "rt-arena")
 RT_LAZY_PKG = os.path.join(TESTS_DIR, "rt-lazy")
 RT_OUTPUT_PKG = os.path.join(TESTS_DIR, "rt-output")
@@ -5250,6 +5252,20 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # std's Mutex between `main` and a task of its thread: `main` holds
+        # it across a wait that drives the task, which parks on it and takes
+        # it once `main` gives it back. `tests/task-mutex-park` says how.
+        "name": "task_mutex_park",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": TASK_MUTEX_PARK_PKG,
+        "expect_out": ["{banner}",
+                       "SOS taskmutex: the wait returned, and the task has "
+                       "not entered: true\n",
+                       "SOS taskmutex: the task holds the mutex, after "
+                       "main's count 1\n"],
+        "expect_clean_exit": True,
+    },
+    {
         # std's Mutex between three threads: a waiter above the holder, which
         # is inside its window, raises it through the lock seams, and holds
         # the mutex once the window closes. `tests/lock-mutex-inherit` says
@@ -5320,6 +5336,20 @@ TEST_CASES = [
                        f"SOS heaplaunch: lock ended "
                        f"status={STATUS_PANICKED}\n",
                        "SOS heaplaunch: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The runtime's try seam, declared by the program itself: it takes a
+        # free word and answers busy for the caller's own hold, another
+        # thread's, and a word with the waiters bit, and a lock it took goes
+        # to a waiter parked in the acquire. `tests/lock-try` says how.
+        "name": "lockseam_try",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": LOCK_TRY_PKG,
+        "expect_out": ["{banner}",
+                       "SOS locktry: the try took a free lock, refused a "
+                       "held one and a word with the waiters bit, and gave "
+                       "a try's lock to a parked waiter\n"],
         "expect_clean_exit": True,
     },
     {
@@ -26980,9 +27010,10 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                      "task_cross_thread_wake", "sleep_ns_direct",
                      "reactor_first_poll", "task_bounded_waits",
                      "bounded_send_table_full", "bounded_send_room",
-                     "task_channel_wake", "lockseam_mutex_inherit",
+                     "task_channel_wake", "task_mutex_park",
+                     "lockseam_mutex_inherit",
                      "lockseam_recursion", "lockseam_recursion_bare",
-                     "lockseam_revoked",
+                     "lockseam_revoked", "lockseam_try",
                      *[f"stack_peak_{b}" for b in STACK_PEAK_S3_BASES],
                      "death_record", "console_claim", "pipe_taken"]
     by_name = {c["name"]: c for c in TEST_CASES}

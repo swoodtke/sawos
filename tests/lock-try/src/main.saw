@@ -1,0 +1,215 @@
+// The runtime's try seam (spec §7, §10.1): one compare-and-swap of the lock's
+// word from 0 to the caller's ID. The program declares the seam itself and
+// drives it from two threads that have no block (a `_start` root and one
+// worker), so each thread's ID comes from the kernel. No tick is armed, so
+// every switch is a yield, and each step waits on what the other thread did:
+// a step counter, or the waiters bit the kernel sets in the word.
+//
+//   * a free word: 1, and the word holds the caller's ID;
+//   * the caller's own hold: 0, no panic, the word unchanged;
+//   * another thread's hold: 0, and 1 once that thread has released;
+//   * a word with the waiters bit, alone or with an ID: 0, and unchanged;
+//   * a lock the try took, released while the worker is parked in
+//     `__saw_rt_lock_acquire`: the worker gets it.
+//
+// A pass reads
+//
+//   SOS locktry: the try took a free lock, refused a held one and a word with
+//   the waiters bit, and gave a try's lock to a parked waiter
+//
+// on one line, and a failure prints each check that did not hold.
+
+import sos.{System, SosStatus, Thread, LOCK_WAITERS_BIT}
+
+extern "C" {
+    func __saw_rt_lock_acquire(state: UnsafePointer<Int>)
+    func __saw_rt_lock_release(state: UnsafePointer<Int>)
+    func __saw_rt_lock_try_acquire(state: UnsafePointer<Int>) -> Int
+}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+static EXIT_WORKER: UInt = 7
+
+/// The lock under test.
+unsafe static var LOCK: Int = 0
+
+/// A lock the threads use only to learn their own IDs, which a held word
+/// shows.
+unsafe static var SCRATCH: Int = 0
+
+/// The boot handle, parked by the initial thread for the worker; zero until
+/// then, which is how an entry tells the initial thread from the worker.
+unsafe static var BOOT_HANDLE: UInt = 0
+
+/// The step the threads are at. The initial thread moves it to an odd number,
+/// the worker to an even one.
+static STEP: Atomic<Int> = Atomic(0)
+
+/// The number of checks that did not hold.
+static FAILED: Atomic<Int> = Atomic(0)
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+/// Every profile wants a 16-byte-aligned stack pointer.
+static STACK_ALIGN: UInt = 16
+
+func lock_ptr() unsafe -> UnsafePointer<Int> {
+    (&var LOCK) as UnsafePointer<Int>
+}
+
+func scratch_ptr() unsafe -> UnsafePointer<Int> {
+    (&var SCRATCH) as UnsafePointer<Int>
+}
+
+/// The lock's word, read atomically.
+func word() unsafe -> Int {
+    (lock_ptr() as UnsafePointer<Atomic<Int>>)[0].load()
+}
+
+func set_word(value: Int) unsafe {
+    (lock_ptr() as UnsafePointer<Atomic<Int>>)[0].store(value)
+}
+
+func bit() -> Int {
+    Int.from(truncating: LOCK_WAITERS_BIT)
+}
+
+/// The calling thread's ID, as a lock's word holds it.
+func own_id() unsafe -> Int {
+    __saw_rt_lock_acquire(scratch_ptr())
+    let id = (scratch_ptr() as UnsafePointer<Atomic<Int>>)[0].load()
+    __saw_rt_lock_release(scratch_ptr())
+    id
+}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        FAILED.fetch_add(1)
+        print("SOS locktry: failed: {}", what)
+    }
+}
+
+func stack_top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    let top = base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+    top - (top % STACK_ALIGN)
+}
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    if BOOT_HANDLE != 0 {
+        worker()
+        return
+    }
+    BOOT_HANDLE = boot_handle
+    let system = System(boot_handle: boot_handle)
+    try initial(&system) catch {
+        print("SOS locktry: refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.shutdown(if FAILED.load() == 0 { EXIT_OK } else { EXIT_FAILED })
+}
+
+/// Park on `step` until the worker has moved the counter to it.
+func wait_step(me: &Thread, step: Int) -> Result<Void, SosStatus> {
+    while STEP.load() != step {
+        try me.yield_now()
+    }
+    return
+}
+
+func initial(system: &System) unsafe -> Result<Void, SosStatus> {
+    let proc = try system.process_self()
+    let me = try proc.thread_self()
+    let w = try proc.thread_create(stack_top: stack_top(), arg: 0)
+    let mine = own_id()
+
+    // A free word.
+    check(__saw_rt_lock_try_acquire(lock_ptr()) == 1, "a free word: answer 1")
+    check(word() == mine, "a free word: the word holds the caller's ID")
+
+    // The caller's own hold: busy, and the word as it was.
+    check(__saw_rt_lock_try_acquire(lock_ptr()) == 0,
+          "the caller's own hold: answer 0")
+    check(word() == mine, "the caller's own hold: the word unchanged")
+    __saw_rt_lock_release(lock_ptr())
+    check(word() == 0, "a lock a try took is given back by the release")
+
+    // Another thread's hold.
+    try w.start()
+    STEP.store(1)
+    try wait_step(&me, 2)
+    let theirs = word()
+    check(theirs != 0 && theirs != mine, "the worker holds the lock")
+    check(__saw_rt_lock_try_acquire(lock_ptr()) == 0,
+          "another thread's hold: answer 0")
+    check(word() == theirs, "another thread's hold: the word unchanged")
+    STEP.store(3)
+    try wait_step(&me, 4)
+    check(__saw_rt_lock_try_acquire(lock_ptr()) == 1,
+          "after the holder released: answer 1")
+    __saw_rt_lock_release(lock_ptr())
+
+    // The waiters bit, alone and with an ID.
+    set_word(bit())
+    check(__saw_rt_lock_try_acquire(lock_ptr()) == 0,
+          "the waiters bit alone: answer 0")
+    check(word() == bit(), "the waiters bit alone: the word unchanged")
+    set_word(theirs | bit())
+    check(__saw_rt_lock_try_acquire(lock_ptr()) == 0,
+          "another thread's ID with the bit: answer 0")
+    check(word() == (theirs | bit()), "another thread's ID with the bit: unchanged")
+    set_word(mine | bit())
+    check(__saw_rt_lock_try_acquire(lock_ptr()) == 0,
+          "the caller's ID with the bit: answer 0")
+    check(word() == (mine | bit()), "the caller's ID with the bit: unchanged")
+    set_word(0)
+
+    // A lock the try took, given to a parked waiter.
+    check(__saw_rt_lock_try_acquire(lock_ptr()) == 1, "the try takes the lock again")
+    STEP.store(5)
+    while word() != (mine | bit()) {
+        try me.yield_now()
+    }
+    __saw_rt_lock_release(lock_ptr())
+    try wait_step(&me, 6)
+    check(word() == theirs, "the parked worker holds the lock the try took")
+    STEP.store(7)
+    let code = try w.join()
+    check(code == EXIT_WORKER, "the worker exited with its code")
+    check(word() == 0, "the lock is free at the end")
+    if FAILED.load() == 0 {
+        print("SOS locktry: the try took a free lock, refused a held one and a word with the waiters bit, and gave a try's lock to a parked waiter")
+    }
+    return
+}
+
+/// The worker: hold the lock while the initial thread tries it, give it
+/// back, then park on it while the initial thread holds a try's lock.
+func worker() unsafe {
+    let system = System(boot_handle: BOOT_HANDLE)
+    let proc = try system.process_self() catch { return }
+    let me = try proc.thread_self() catch { return }
+    while STEP.load() != 1 {
+        let _ = me.yield_now()
+    }
+    __saw_rt_lock_acquire(lock_ptr())
+    STEP.store(2)
+    while STEP.load() != 3 {
+        let _ = me.yield_now()
+    }
+    __saw_rt_lock_release(lock_ptr())
+    STEP.store(4)
+    while STEP.load() != 5 {
+        let _ = me.yield_now()
+    }
+    __saw_rt_lock_acquire(lock_ptr())
+    STEP.store(6)
+    while STEP.load() != 7 {
+        let _ = me.yield_now()
+    }
+    __saw_rt_lock_release(lock_ptr())
+    let _ = (move me).exit(EXIT_WORKER)
+}

@@ -1,0 +1,101 @@
+// A std `Mutex` between `main` and a task of its thread (spec §10.1). `main`
+// holds the mutex across `Waiter.wait`, which drives the thread's tasks: the
+// task finds the mutex held by its own thread and parks on it instead of
+// panicking with a re-entry. The wait returns once a second thread, which
+// waits for the task to be about to take the mutex, signals the event it
+// waits on; `main` then gives the mutex back, and the task, woken by the
+// release, takes it:
+//
+//   SOS taskmutex: the wait returned, and the task has not entered: true
+//   SOS taskmutex: the task holds the mutex, after main's count 1
+//
+// The task sets its mark and takes the mutex with no suspension between, so
+// by the time the wait returns the task has parked or has panicked, and a
+// panic ends the process before either line.
+
+import sos.{SosStatus, Event, Waiter}
+import sosmain
+import std.mutex.{Mutex}
+
+extern "C" {
+    func __saw_rt_thread_yield()
+}
+
+/// The mutex, over the count of takes that have finished.
+static GUARD: Mutex<Int>
+
+/// The task's progress: 1 once it is about to take the mutex, 2 inside it.
+static STAGE: Atomic<Int> = Atomic(0)
+
+/// An Event and a Waiter attached to it.
+struct Gate {
+    event: Event,
+    waiter: Waiter,
+}
+
+extension Gate: NoCopy {}
+
+unsafe static var GATE: UInt = 0
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top() unsafe -> UInt {
+    ((&var STACK) as UnsafePointer<UInt>) as UInt +
+        (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func gate() -> Result<Gate, SosStatus> {
+    let event = try sosmain.context().process().event_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &event, key: 1)
+    return Gate(event: move event, waiter: move waiter)
+}
+
+/// The task: take the mutex main holds.
+func take_it() {
+    STAGE.store(1)
+    borrow var count = GUARD.lock() {
+        STAGE.store(2)
+        print("SOS taskmutex: the task holds the mutex, after main's count {}",
+              count)
+        count = count + 1
+    }
+}
+
+/// The second thread: signal the event once the task is about to take the
+/// mutex.
+func signal_run(arg: UInt) unsafe sync -> UInt {
+    while STAGE.load() == 0 {
+        __saw_rt_thread_yield()
+    }
+    let g = GATE as UnsafePointer<Gate>
+    let _ = g[0].event.signal(bits: 1)
+    0
+}
+
+/// Hold the mutex across the wait, which drives the task.
+func hold_across_wait(g: &var Gate) {
+    borrow var count = GUARD.lock() {
+        let _ = try g.waiter.wait() catch {
+            print("SOS taskmutex: the wait was refused: {}", error)
+            return
+        }
+        print("SOS taskmutex: the wait returned, and the task has not entered: {}",
+              STAGE.load() == 1)
+        count = count + 1
+    }
+}
+
+func main() unsafe -> Result<Void, SosStatus> {
+    var g = try gate()
+    GATE = ((&var g) as UnsafePointer<Gate>) as UInt
+    let signaller = try sosmain.context().process().thread_create(
+        run: signal_run, arg: 0, stack_top: top())
+    try signaller.start()
+    let task = Task.spawn(take_it())
+    hold_across_wait(&var g)
+    task.join()
+    let _ = try signaller.join()
+    return
+}

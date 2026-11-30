@@ -785,6 +785,32 @@ func rt_lock_acquire(state: UnsafePointer<Int>) unsafe {
     panic("sos: the lock at {}: the wait answered Ok", lock)
 }
 
+/// std's lock seam: try the one-word lock at `state` once. Answers 1 when the
+/// caller took it and 0 when it did not; it never traps, parks or panics.
+///
+/// It is one compare-and-swap of the word from 0 to the caller's ID, so the
+/// lock a try takes is the one `__saw_rt_lock_acquire` takes, and
+/// `__saw_rt_lock_release` gives it back, handing it to a waiter if the
+/// kernel has set the waiters bit. A word holding any other value is busy: a
+/// thread's ID, with the bit or without, and the caller's own ID too. A busy
+/// answer is not a re-take, so unlike the acquire a try on a lock the caller
+/// holds answers 0 and leaves the word as it was.
+///
+/// The swap is sequentially consistent on both outcomes, as every `Atomic`
+/// operation is, which is more than the seam needs: the runtime contract asks
+/// only for an atomic read of the word and an acquire on success, because
+/// std orders the try itself, with a sequentially consistent fence before a
+/// waiter's retry and another after its release.
+@export("__saw_rt_lock_try_acquire")
+func rt_lock_try_acquire(state: UnsafePointer<Int>) unsafe -> Int {
+    let word = state as UnsafePointer<Atomic<Int>>
+    let me = Int.from(truncating: own_thread_id())
+    if word[0].compare_exchange(0, me) {
+        return 1
+    }
+    0
+}
+
 /// std's lock seam: give the one-word lock at `state` back, handing it to
 /// the highest thread waiting for it. A thread that does not hold it panics,
 /// naming the lock.

@@ -4725,6 +4725,19 @@ arm their own.
     which panics.
   - **No give of a lock not held.** A release that finds neither the
     caller's ID nor its ID with the bit panics, naming the lock.
+  - **A try that never waits.** `__saw_rt_lock_try_acquire` makes one
+    compare-and-swap of the word from 0 to the caller's ID and answers 1 if it
+    took the lock and 0 if not. It never traps, parks or panics. A word
+    holding another thread's ID is busy, with the waiters bit or without, and
+    so is a word holding the caller's own ID: a busy answer is not a re-take,
+    so the try leaves the word as it was and does not panic, unlike the
+    acquire. A lock a try took is the same lock: `__saw_rt_lock_release` gives
+    it back, and hands it to a parked waiter if the kernel set the bit. The
+    swap is sequentially consistent on both outcomes, which is more than the
+    seam needs: sawlang's `runtime/ABI.md` asks only for an atomic read of the
+    word and an acquire on success, because std orders the try itself, with a
+    sequentially consistent fence before a waiter's retry and another after
+    its release.
 - **The lock's `sos` side.** `sos.Lock` is one word of its own, taken and
   given back with the calling thread's ID, which the runtime reads once at
   the thread's start and keeps in its block (every thread a `main` program
@@ -5735,8 +5748,10 @@ since the wrappers drive (below).
     returns early, which a poll is allowed to do.
 - **`lock_acquire` / `lock_release`:** §7's lock, over the word std gives
   each lock, built as the take and give `sos.Lock` makes: the same two
-  functions, so the seams and `sos.Lock` cannot differ. The rules of the
-  seams' panics and wait are §7's "The runtime's lock seams". The identity
+  functions, so the seams and `sos.Lock` cannot differ. The try seam,
+  `lock_try_acquire`, is one compare-and-swap of the word and makes no trap.
+  The rules of the seams' panics and wait are §7's "The runtime's lock
+  seams". The identity
   is the thread's ID, from its block, or from `THREAD_ID_OP` on a thread with
   no block; a panic names the lock by its address. Neither seam drives, and
   neither makes anything but floor ops and atomics.
