@@ -1,13 +1,15 @@
 # Design: a source of randomness for SOS
 
-Revision 2, Dec 3. A design only: nothing here is built until the owner and
+Revision 3, Dec 3. A design only: nothing here is built until the owner and
 the reviewer have read it. The owner's ruling (Nov 29) is that SOS provides a
 randomness generator; this says which, where, how it is granted, and what
 moves to it. The owner's rulings of Dec 3 are folded into §0 and the sections
 they settle.
 
 Markers. **[read F:L]** is taken from that file and those lines. Paths are
-from the sawos root at `2f5db7ea` (main). `IDF/` is ESP-IDF tag v5.4.1;
+from the sawos root at `2f5db7ea`. GitHub's main is `f3b4d0c1`, which
+differs from `2f5db7ea` only in `.sawtracker/` (`git diff --stat`), so every
+mark holds on both. `IDF/` is ESP-IDF tag v5.4.1;
 `TRM` is the ESP32-S3 Technical Reference Manual, version 1.8, by its printed
 page; `EQEMU/` is Espressif's QEMU fork, branch `esp-develop`; `ZK` is the
 RISC-V ISA manual's `src/unpriv/zk.adoc` on `main` as fetched Dec 3; `LINUX`
@@ -20,7 +22,9 @@ The TRM marks are revision 1's reading of version 1.8; the copy fetched for
 this revision could not be rendered here, and none of those marks is relied
 on for a number a unit builds. Every other source was fetched into the
 scratchpad's `rng/` (`idf/`, `trm/`, `qemusrc/`, `riscvspec/`, `rfc/`,
-`linux/`); the probes of this revision and their output are in `rng2/probe/`.
+`linux/`), and the IDF files first read for this revision into `rng2/idf/`
+at the same tag (`sar_ctrl_ll.h`, `systimer_reg.h`, the S3's `soc/rtc.h`);
+the probes and their output are in `rng2/probe/` and `rng2/p14/`.
 
 ## 0. The decisions, in one place
 
@@ -48,15 +52,23 @@ scratchpad's `rng/` (`idf/`, `trm/`, `qemusrc/`, `riscvspec/`, `rfc/`,
    holds on every board: a riscv32 CPU without Zkr takes the seed read's
    illegal-instruction trap behind a vector of the probe's own, not
    `kernel_fault` [probed, P11]; arm64 reads `ID_AA64ISAR0_EL1` before it
-   reads `RNDRRS` [probed, P12]; the C3 never executes the CSR (§1.4).
-6. **On the S3 the HAL turns the entropy sources on** (§1.1): the RNG's
-   clock gate; `RTC_CNTL_DIG_CLK8M_EN`, claimed by the kernel for the whole
-   run; and the SAR ADC for the boot's seed only, ESP-IDF's bootloader
-   sequence through the ROM's analog-bus routine (owner, Dec 3).
+   reads `RNDRRS` [probed, P12]; the C3 never executes the CSR (§1.4). The
+   gate holds both: `random_no_source` boots riscv32 and the flat profile on
+   `-cpu rv32` and arm64 on `-cpu cortex-a53` (§6.2). A source that fails
+   later, at run time, prints one line too, and the generator goes on from
+   its key (§3.3).
+6. **On the S3 the HAL turns the entropy sources on** (§1.1): it starts
+   SYSTIMER, whose readings pace the samples; sets the RNG's clock gate;
+   powers RC_FAST as ESP-IDF's `clk_ll_rc_fast_enable` does and waits for it;
+   sets `RTC_CNTL_DIG_CLK8M_EN`, claimed by the kernel for the whole run; and
+   opens the SAR ADC for the boot's seed only, ESP-IDF's bootloader sequence
+   through the ROM's analog-bus routine (owner, Dec 3).
 7. **A draw before the pool holds `SEED_BITS` (256) credited bits answers
    `SosStatus.Unseeded` and writes nothing** (§3.5). It is a retryable
    status: every draw also mixes one sample of the source, so a draw on a
-   live source makes progress.
+   live source makes progress. **The clock is never hashed into the pool**:
+   it only times reseeds (§3.4), so two boots draw differently only if the
+   source's samples differ.
 8. **The API is two System ops** (§4): `SystemOp.RandomFill(address, len)`
    on `SystemRight.Random`, up to `RANDOM_FILL_MAX` (256) bytes a call, and
    `SystemOp.EntropyAdd(address, len, credit)` on `SystemRight.EntropyAdd`.
@@ -71,21 +83,26 @@ scratchpad's `rng/` (`idf/`, `trm/`, `qemusrc/`, `riscvspec/`, `rfc/`,
     wrappers are the API, and a seam is requested of the sawlang lead
     (§4.5).
 12. **`netsecret` is dropped and the network server draws its secret**
-    (owner, Dec 3; §5): `svc-net` draws 32 bytes at start, retrying on
-    `Unseeded`; half keys the TCP ISNs and half the server's draws (the DHCP
-    xid, the DNS ids and the DNS source ports, which already come from
-    those draws).
+    (owner, Dec 3; §5): `svc-net` draws `netserve.SECRET_BYTES` (32) at
+    start, retrying on `Unseeded` on the one Timer it already has; half keys
+    the TCP ISNs and half the server's draws (the DHCP xid, the DNS ids and
+    the DNS source ports, which already come from those draws). RFC 6056's
+    ephemeral ports are U8, written to move to networking whole (Q2).
 13. **Tests assert no random value** (§6): two boots of one image draw
     differently (the runner compares, nothing is expected), the unseeded
     and refusal paths run on a kernel entry that never samples, so every
     count is exact by construction, and the crypto is pinned by its RFCs'
-    vectors, hosted.
+    vectors, hosted. A gate line that printed an ephemeral port names the
+    range instead of the number once the ports are drawn (U8). The runner
+    refuses QEMU's `-seed` in any command it builds, since it would make
+    two boots' sources repeat (§1.5).
 14. **On the Flat tier any process can read and write the generator's
     state** (§3.7): on the flat profile and the S3 a fill's promises hold
     against remote parties only. That is the tier's disclaimer, stated.
 15. **Every temporary that held key material is wiped with volatile stores**
     (§3.6): the ChaCha state and blocks, the extraction's seed and next key,
-    the kernel's fill buffer and the `sos` wrapper's buffer.
+    the kernel's fill buffer and the `sos` wrapper's buffer. The full run
+    holds the wipe's IR to `store volatile` (§6.1).
 
 ## 1. The sources, per board
 
@@ -139,7 +156,9 @@ bootloader [read hal/xtensa-esp32s3/ABI.md:139-199], so nothing has called
   oscillator's own power is `RTC_CNTL_ENB_CK8M` (bit 6, reset 0, which is
   "not disabled") and `RTC_CNTL_CK8M_FORCE_PD` (bit 25, reset 0) in the same
   word [read rtc_cntl_reg.h:1326-1328, 1379-1382]. Whether the ROM changes
-  any of the three on the way to a direct boot is UNVERIFIED (B1, §6.4).
+  any of the three on the way to a direct boot is UNVERIFIED (B1, §6.4); the
+  HAL writes all three whatever it finds (below), so the answer changes what
+  B1 reports and not what the kernel credits.
 - The SAR ADC is off, and its analog bus is held off: the HAL's clock
   bring-up and the ROM's own analog-bus reads leave `ANA_CONFIG_REG`
   holding every analog block's bus off, "the SAR ADC's (bit 18,
@@ -153,21 +172,54 @@ So on a board today the register reads, by the TRM, **pseudo-random if the
 ROM leaves `DIG_CLK8M_EN` clear, and RC_FAST-sourced if it sets it**. B1's
 print of the bit before the HAL's first write settles which (§6.4).
 
-**What the HAL does.** At boot, in `entropy_init`, before the seed:
+**What the HAL does.** At boot, in `entropy_init`, before the seed, in this
+order:
 
+0. **Start SYSTIMER** (`Systimer().start()`, which sets `CLK_EN` and
+   `UNIT0_WORK_EN` and is idempotent [read hal/xtensa-esp32s3/kernel/
+   lib.saw:1170-1175]). The waits below and the samples' pacing read
+   `timer_now_ns`, whose `now` polls `VALUE_VALID` without a bound [read
+   lib.saw:1182-1188, 1243-1245], and on the plain S3 at the profile's clock
+   key, `rom` [read hal/xtensa-esp32s3/board.toml:139-140], nothing has
+   started the counter by then: `clock_init` at `rom` writes nothing [read
+   hal/xtensa-esp32s3/ABI.md:2976-2978], the S3's `memory_init` is empty
+   [read lib.saw:2360-2361], and the kernel's own `start` runs only on the
+   deadline path, which the loader reaches after `random_init`, and in two
+   PSRAM helpers [read lib.saw:1253-1259, 1902-1907, 2578-2582]. IDF's
+   register file gives `UNIT0_WORK_EN` a reset value of 1 and `CLK_EN`, the
+   register file's clock gate, 0 [read rng2/IDF/components/soc/esp32s3/
+   register/soc/systimer_reg.h:81-94]; whether the counter's update
+   handshake answers with `CLK_EN` clear is a silicon fact the code cannot
+   settle, so the HAL does not rely on it. **The ordering requirement:**
+   `entropy_init` starts SYSTIMER before its first `timer_now_ns`.
 1. Set `SYSTEM_WIFI_CLK_RNG_EN`, as IDF's bootloader does whatever the reset
    value [read bootloader_random_esp32s3.c:19].
-2. Set `RTC_CNTL_DIG_CLK8M_EN`, and leave it set for the run: RC_FAST becomes
-   a continuous source for the fills' samples [read
-   bootloader_random_esp32s3.c:23]. **The kernel owns the bit**: no driver
-   may clear it, and the S3 HAL's `ABI.md` says so beside the register. In
-   IDF, drivers that clock from RC_FAST share it through a reference count
-   whose last release clears it [read IDF/components/esp_hw_support/
-   clk_ctrl_os.c:38-77]; a sawos driver written after IDF's would turn the
-   fills' source off, and the repetition test (§3.3) would not see it, since
-   the register goes on answering pseudo-random words. A driver that needs
-   RC_FAST for the digital core sets the bit and never clears it.
-3. Turn the SAR ADC's digital controller on to read an internal reference,
+2. **Power RC_FAST, as IDF's `rtc_clk_8m_enable(true, …)` does**: clear
+   `RTC_CNTL_ENB_CK8M` (bit 6) in `RTC_CNTL_CLK_CONF_REG`, set
+   `RTC_CNTL_CK8M_WAIT` (bits 13:6 of `RTC_CNTL_TIMER1_REG`, 0x6000_801C) to
+   `CLK_LL_RC_FAST_ENABLE_WAIT_DEFAULT` (5), then wait
+   `SOC_DELAY_RC_FAST_ENABLE` (50 µs) [read IDF/components/esp_hw_support/
+   port/esp32s3/rtc_clk.c:89-93; IDF/components/hal/esp32s3/include/hal/
+   clk_tree_ll.h:37-38, 137-141; rng2/IDF/components/esp_hw_support/port/
+   esp32s3/include/soc/rtc.h:81; IDF/components/soc/esp32s3/register/soc/
+   rtc_cntl_reg.h:266, 279-284]. Also clear `RTC_CNTL_CK8M_FORCE_PD`
+   (bit 25), which IDF's path leaves at its reset value of 0 [read
+   rtc_cntl_reg.h:1326-1328]: the design's own write, so a ROM that left the
+   oscillator forced down cannot leave RC_FAST off while the kernel credits
+   it. Each write reads the word first: `CLK_CONF` also holds the RC_FAST
+   divider and tuning fields.
+3. Set `RTC_CNTL_DIG_CLK8M_EN`, wait `SOC_DELAY_RC_FAST_DIGI_SWITCH` (5 µs), as
+   `rtc_dig_clk8m_enable` does [read rtc_clk.c:459-462; rtc.h:82], and leave it
+   set for the run: RC_FAST becomes a continuous source for the fills' samples
+   [read bootloader_random_esp32s3.c:23]. **The kernel owns the bit**: no driver
+   may clear it, and the S3 HAL's `ABI.md` says so beside the register. In IDF,
+   drivers that clock from RC_FAST share it through a reference count whose last
+   release clears it [read IDF/components/esp_hw_support/clk_ctrl_os.c:38-77];
+   a sawos driver written after IDF's would turn the fills' source off, and the
+   repetition test (§3.3) would not see it, since the register goes on answering
+   pseudo-random words. A driver that needs RC_FAST for the digital core sets
+   the bit and never clears it.
+4. Turn the SAR ADC's digital controller on to read an internal reference,
    IDF's `bootloader_random_enable` [read bootloader_random_esp32s3.c:25-74],
    take the boot's seed, then turn it off with `bootloader_random_disable`'s
    sequence [read bootloader_random_esp32s3.c:78-96]. That is 26 register
@@ -199,15 +251,22 @@ the part.
 
 **What the window leaves.** The disable sequence clears
 `SYSTEM_APB_SARADC_CLK_EN` and sets `SYSTEM_APB_SARADC_RST` (bit 28 of
-`PERIP_CLK_EN0` and of `PERIP_RST_EN0`), both away from their reset values,
-1 and 0 [read bootloader_random_esp32s3.c:93-96; IDF/components/soc/esp32s3/
+`PERIP_CLK_EN0` and of `PERIP_RST_EN0`), both away from their reset values, 1
+and 0 [read bootloader_random_esp32s3.c:93-96; IDF/components/soc/esp32s3/
 register/soc/system_reg.h:105, 124-126, 367, 386-388]. So after boot the SAR
-ADC's digital part is gated and held in reset, and its power is forced off.
-A later ADC or temperature-sensor driver must ungate it and release the
-reset in those shared words, as the LEDC's enable already does for its own
-bit [read hal/xtensa-esp32s3/ABI.md:1916-1918]. The S3 unit records this in
-the HAL's `ABI.md`. IDF says the same of its own sequence: the disable must
-run before the ADC is used [read random.rst:37-41].
+ADC's digital part is gated and held in reset, and its power is returned to FSM
+control: the disable writes `SENS_FORCE_XPD_SAR` (bits 30:29 of
+`SENS_SAR_POWER_XPD_SAR_REG`) to 0, its reset value [read
+bootloader_random_esp32s3.c:87; IDF/components/soc/esp32s3/register/soc/
+sens_reg.h:399, 406-411], which IDF's `sar_ctrl_ll_set_power_mode` writes for
+`SAR_CTRL_LL_POWER_FSM`, against 3 for `ON` and 2 for `OFF` [read
+rng2/IDF/components/hal/esp32s3/include/hal/sar_ctrl_ll.h:49-61]. The HAL writes
+0, as the bootloader does, so the window leaves the power control as reset left
+it. A later ADC or temperature-sensor driver must ungate the digital part and
+release its reset in those shared words, as the LEDC's enable already does for
+its own bit [read hal/xtensa-esp32s3/ABI.md:1916-1918]. The S3 unit records
+this in the HAL's `ABI.md`. IDF says the same of its own sequence: the disable
+must run before the ADC is used [read random.rst:37-41].
 
 Once the radio exists (networking's R-track), the high-speed ADC feeds the
 register as well, and nothing here changes: the fills' samples draw on a
@@ -243,7 +302,12 @@ ADC's block (0x6004_0000) and SENS (0x6000_8800) are not among the
 emulator's devices, so they read 0 and drop writes [read hal/xtensa-esp32s3/
 ABI.md:338-371]; that the ROM's analog-bus routine returns on the emulator
 for the SAR's block, as it does for the BBPLL's, is UNVERIFIED, and the SAR
-unit's first S3 smoke boot answers it. **So the emulator shows the plumbing
+unit's first S3 smoke boot answers it. RTC_CNTL is a device of the
+emulator's (`misc.esp32s3.rtc_cntl`, 0x6000_8000-0x6000_81FF [read
+hal/xtensa-esp32s3/ABI.md:349]); whether it keeps what §1.1's steps 2 and 3
+write to `CLK_CONF` and `TIMER1` is UNVERIFIED, and nothing depends on it,
+since the HAL waits on SYSTIMER and reads neither word back but to report
+it. **So the emulator shows the plumbing
 and nothing about entropy**: not whether the HAL's writes enable anything,
 not the pseudo-random state, not the pacing's worth. Only a board shows
 those (§6.4).
@@ -284,22 +348,34 @@ which stops the machine [read hal/riscv32/kernel/boot.S:58-77]. So the first
 read is a probe that installs a vector of its own for that one instruction:
 
 ```
+    .section .text.seed, "ax", @progbits
+    .globl sos_seed_read
+    .balign 4
 sos_seed_read:              # a0 = the seed word, a1 = 1 if it trapped
     csrr  t0, mtvec
-    la    t1, seed_trap     # 4-byte aligned: mtvec's low bits are its mode
+    la    t1, seed_trap
     csrw  mtvec, t1
     li    a1, 0
     csrrw a0, seed, x0      # 4 bytes, never compressed
     csrw  mtvec, t0
     ret
-seed_trap:                  # the only trap the one instruction can take
-    csrr  t2, mepc
+    .balign 4               # mtvec's low two bits are its mode, and under
+seed_trap:                  # rv32imac the code before may end on 2 bytes
+    csrr  t2, mepc          # the only trap the one instruction can take
     addi  t2, t2, 4
     csrw  mepc, t2
     li    a0, 0
     li    a1, 1
     mret
 ```
+
+The section is its own, as `trap.S`'s `.text.trap` and `.text.enter` are
+[read hal/riscv32-common/kernel/trap.S:50-52, 175], so a board that never
+calls the probe loses it to `--gc-sections`: both boards' scripts gather
+`*(.text .text.*)` with only `.text.boot` kept [read hal/riscv32/kernel/
+virt.ld:92-94; hal/riscv32-esp32c3/kernel/esp32c3.ld:115-117]. The
+assembler takes the `seed` name under the gate's `-march=rv32imac_zicsr`,
+with no `zkr` (it encodes 0x0150_1573) [probed, P16].
 
 Interrupts are masked at boot, so the illegal-instruction exception is the
 only trap the instruction can raise. P11 ran exactly this on `-cpu rv32`: the
@@ -392,11 +468,14 @@ runner (`SAWLANG_ROOT` at v0.24.6, main `869ba1e0`) through a `$PATH` shim
 that swapped the CPU. Their scripts and raw output are no longer in the
 scratchpad; the table keeps what they showed.
 
-P11 to P13 ran for this revision, under `.leadwork/locked.sh` where they
-boot QEMU, on QEMU 11.1.3. Each program is assembled with Homebrew's
-`clang-23` and linked with `ld.lld`; the sources, scripts and output are in
-`rng2/probe/` (`seed.S` and `run_p11.sh`, `rndr.S` and `run_p12.sh`,
-`wipe.saw`).
+P11 to P13 ran for revision 2 and P14 to P16 for this one, under
+`.leadwork/locked.sh` where they boot QEMU, on QEMU 11.1.3. Each program is
+assembled with Homebrew's `clang-23` and linked with `ld.lld`; the sources,
+scripts and output are in `rng2/probe/` (`seed.S` and `run_p11.sh`, `rndr.S`
+and `run_p12.sh`, `wipe.saw`, `run_p15.sh` and `p15.txt`, `p16.S`) and
+`rng2/p14/` (`probe.saw`, the `dev/` and `norm/` copies of `rt/common/src`
+with the wipe module, and their `.ll`, `.o` and `.dis`). P14 and P16 run no
+emulator. The `sawc` of P13 and P14 is the pin's, v0.24.7.
 
 | probe | what it ran | what it showed |
 |---|---|---|
@@ -413,17 +492,30 @@ boot QEMU, on QEMU 11.1.3. Each program is assembled with Homebrew's
 | P11 | `seed.S` on `-M virt -bios none`: §1.2's probe four times in M-mode, a check that `mtvec` is the program's own again, then one `csrrw a0, seed, x0` from U-mode (PMP entry 0 granting all, `mseccfg` untouched); on `-cpu rv32` once and `rv32,zkr=on` twice | `rv32`: four reads trapped and were caught (`a1` = 1), `mtvec` restored; `zkr=on`: ES16 words, all different, e.g. 0x8000_71EA, 0x8000_FEA0 on one boot and 0x8000_6A67, 0x8000_90E1 on the next; U-mode: illegal instruction, mcause 2, on both CPUs |
 | P12 | `rndr.S` on `-M virt,gic-version=2 -semihosting`: `ID_AA64ISAR0_EL1`, `RNDRRS` twice at EL1, then `eret` to EL0, `RNDR` and `RNDRRS` there, then `svc 0`; on `neoverse-v1` twice and `cortex-a53` once | neoverse-v1: ISAR0 0x1011_1111_1021_2120; four EL1 values, all different, NZCV 0; at EL0 both reads succeeded (NZCV 0) and ESR_EL1 was 0x5600_0000, the `svc`; a53: ISAR0 0x0000_0000_0001_1120, and `RNDRRS` was undefined (ESR_EL1 0x0200_0000 at the `mrs`) |
 | P13 | `wipe.saw`: a 32-byte stack key wiped through `UnsafeMemory<UInt32, Device>` views and, in a second function, through `Normal` views; `sawc build --freestanding --target riscv32-unknown-none-elf -O2`, the object disassembled, and the IR emitted with `--emit-ll` | the IR's Device writes are `store volatile`; at -O2 the Device wipe kept all eight stores and the Normal wipe lost one |
+| P14 | U2's `sosrt.wipe` as §3.6 gives it (a word loop and a byte loop) in a copy of `rt/common/src`, once with `Device` views and once with `Normal`, called on a 32-byte stack key from another module; `sawc build -O2 --freestanding --target riscv32-unknown-none-elf --module-path sosrt=<copy> --emit-ll`, then `-c` and the object disassembled | the IR defines `saw sosrt.wipe.wipe(address: UInt, bytes: UInt)` with 2 `store volatile` (Device) and 0 (Normal), 14 stores each; both objects kept all eight `sw zero`, the stores' overflow checks keeping them, so only the IR tells the mutant apart |
+| P15 | `rndr.S` on `neoverse-v1` with `-seed 7` twice and `-seed 8`; `seed.S` on `rv32,zkr=on` with `-seed 7` twice | arm64: the two `-seed 7` boots read the same `RNDRRS`, `RNDR` values (0x2578_082A_F4E7_1EC6 first), `-seed 8` others; riscv32: the same four ES16 words both boots (0x8000_3828 first) |
+| P16 | `csrrw a0, seed, x0` in a `.text.seed` section, assembled with `clang-23 --target=riscv32-unknown-none-elf -march=rv32imac_zicsr` and with `…_zkr` | both assemble; the word is 0x0150_1573 |
 
 **What the emulators can show**, then: that the kernel reads its source,
 seeds, refuses before it is seeded, survives a CPU without the source, and
 that two boots differ. **What they cannot**: any source's entropy, since
 every one of them is the host's `getrandom`; the S3's enabling writes and
 its pseudo-random state; the cost of a draw on a part. QEMU's `-seed N`
-makes the riscv32 seed CSR repeat [probed, P3], and the device tree's
-`rng-seed` too (the reviewer's probe of Dec 3). It makes a boot's draws
-repeat, not the run: an ISN's clock term, and the order and timing of draws,
-follow the host's clock and scheduling. The two-boot case fails closed under
-it, since equal draws are red (§6.2).
+makes the riscv32 seed CSR repeat [probed, P3, P15], arm64's `RNDR` and
+`RNDRRS` [probed, P15], and the device tree's `rng-seed` too (the reviewer's
+probe of Dec 3). It makes a boot's draws repeat, not the run: an ISN's clock
+term, and the order and timing of draws, follow the host's clock and
+scheduling.
+
+**The guard against it is twofold.** The boot's key is a function of the
+source's samples alone, since the clock is never hashed (§3.4), and on
+riscv32 and arm64 the boot takes a fixed number of samples (32 and 8, §3.3),
+so under `-seed` two boots draw the same and `random_boots_differ` is red
+(§6.2). On the S3 the boot folds every read in a gap whose length follows
+the host (§1.1), so its draws would differ under `-seed` and the case could
+not tell. So the runner also refuses `-seed` outright: one helper builds
+every gate command's arguments and refuses it, and the S3 smoke refuses it
+in `_boot_esp32s3`'s extra arguments (U4).
 
 ## 2. Where the generator lives
 
@@ -545,7 +637,7 @@ reseeded   the Monotonic time of the last extraction, ns
 last       the last Fresh sample's test word, and whether there is one
 run        how many Fresh samples in a row had that test word
 failed     Bool: the source failed its repetition test this boot
-dead       Bool: the source said it is dead (Zkr's DEAD), or there is none
+dead       Bool: the source said it is dead (Zkr's DEAD)
 ```
 
 About 190 bytes. The constants:
@@ -577,11 +669,11 @@ It must precede `load_root_and_enter`, whose first read of the payload
 closes the S3's ROM door (§1.1); nothing else orders it. Interrupts are
 masked throughout, as at every step of boot.
 
-1. `hal.entropy_init()`: the board's source brought up for the boot (the S3's
-   three steps of §1.1; Zkr's probe on riscv32 `virt`; the ID check on
+1. `hal.entropy_init()`: the board's source brought up for the boot (§1.1's
+   steps 0 to 4 on the S3; Zkr's probe on riscv32 `virt`; the ID check on
    arm64), answering whether there is a source. No source: print the line
    (step 4) and return; no sample is ever taken.
-2. Until the generator is seeded, the source is dead or failed, or
+2. Until the generator is seeded, the source is down (below), or
    `BOOT_SAMPLE_LIMIT` samples have been taken: `hal.entropy_sample(wait:
    true)` and `Drbg.mix` of it. With `wait` the S3's sample waits out the
    gap, folding meanwhile, as IDF's loops do [read hw_random.c:81-84], so on
@@ -592,10 +684,22 @@ masked throughout, as at every step of boot.
    `no source`, `the source is dead`, `the source failed its repetition
    test` or `too few samples`, and go on. A seeded boot prints nothing.
 
-The kernel remembers whether the source is up (`entropy_init` found one and
-it has not died or failed). **Only then does a fill take a sample**; so a
-kernel that never ran `random_init`, as every harness entry in `tests/` is,
-never samples and is never seeded by the HAL.
+**The source is up** while `entropy_init` found one and no sample has taken it
+down: a `Dead` sample, or the repetition test's failure. **Only an up source is
+sampled**, at boot or by a fill, so a kernel that never ran `random_init`, as no
+harness entry in `tests/` does but `stack_peak.saw`, never samples and is never
+seeded by the HAL. `Drbg.mix` answers a `MixOutcome`: `Mixed`, or `Down(reason)`
+on the one call whose sample took the source down, that sample hashed in at
+credit 0. The kernel clears its up flag on `Down` and samples no more.
+
+**A source that goes down at run time** prints one line, `SOS: random source
+down: REASON`, with `the source is dead` or `the source failed its
+repetition test`, from the fill whose sample took it down; since only an up
+source is sampled, the line comes once. The generator goes on serving fills
+from its key; reseeds come only from `EntropyAdd` after that. No gate source
+can be made to fail on demand, so the line has no case: the hosted rows pin
+that `mix` reports the transition once (§6.1), and the kernel's print is the
+one `if` on it.
 
 **The HAL seam**, on every HAL and re-exported by every facade (the flat
 profile's and the S3-R8's included), with the sample type in `sosrt.drbg`:
@@ -647,10 +751,11 @@ last one's extends the run and credits 0; a run reaching the cutoff
 next boot. That is 4 for Zkr (H = 8), 2 for arm64 (H = 32), 6 for the S3
 with the SAR on (H = 4) and 21 with RC_FAST alone (H = 1). `last` starts
 empty, so the first `Fresh` sample is never a repeat; `Pending` and `Dead`
-samples neither extend nor break a run. A failed source's samples are still
-hashed in, credited 0. It catches a stuck register or a dead bus; it cannot
-tell a pseudo-random register from a true one, which is why the S3's
-enabling is checked on the board (§6.4). **`EntropyAdd` is not a sample**:
+samples neither extend nor break a run. `Drbg.mix` given a sample after the
+failure, which the kernel never does, hashes it in at credit 0. The test
+catches a stuck register or a dead bus; it cannot tell a pseudo-random
+register from a true one, which is why the S3's enabling is checked on the
+board (§6.4). **`EntropyAdd` is not a sample**:
 its credit counts whatever the source's state, so a board whose source
 failed can still be seeded by a feeder.
 
@@ -673,10 +778,19 @@ An **extraction** finalizes the pool to a 32-byte `seed`, then:
 credit reaches `SEED_BITS`, at boot or at whatever later call brings it
 there; a later one when the credit is at least `SEED_BITS` and the time is at
 least `RESEED_INTERVAL_NS` after the last. The kernel has no thread of its
-own, so **every fill takes one sample** when the source is up and mixes it
-with the clock's reading, credited 0; on a board with a continuous source
-that is what fills the pool for the next reseed. So a fill costs one sample
-read and, at most once a minute, an extraction.
+own, so **every fill takes one sample** when the source is up and mixes it,
+credited as the board claims; on a board with a continuous source that is
+what fills the pool for the next reseed. So a fill costs one sample read
+and, at most once a minute, an extraction.
+
+**The clock is not hashed.** `mix` and `add` take the time only to decide
+whether an extraction may run; nothing hashes it into the pool. A reading of
+the clock at boot is nearly the same every boot on a part (SYSTIMER counts
+from reset through the same code) and follows the host on an emulator, so it
+would add little on the S3 and would make two emulated boots differ whatever
+the source did, which is the thing `random_boots_differ` checks (§6.2). A
+hosted row holds it: identical samples at different times seed identically
+(§6.1).
 
 **What reseeding is for.** One extraction of 256 credited bits is enough for
 every draw of a boot; a reseed limits what a compromise of the state reveals
@@ -729,8 +843,10 @@ which writes zero words through `UnsafeMemory<UInt32, Device>` views: a
 Device view's
 write is volatile, so the compiler emits every store even into memory it
 can see is dead; at -O2 a Device wipe of a stack key kept all eight stores
-where a `Normal` one lost one [probed, P13]. What the compiler spilled to
-the stack outside these buffers is not wiped, as in Linux.
+where a `Normal` one lost one [probed, P13]. A value test cannot tell the
+two apart, so the full run holds the wipe's IR to `store volatile` (§6.1)
+[probed, P14]. What the compiler spilled to the stack outside these buffers
+is not wiped, as in Linux.
 
 ### 3.7 What the Flat tier does to it
 
@@ -922,21 +1038,35 @@ tag a "not now, try again" answers with. Nothing here waits on it.
 
 **What moves.**
 
-1. **`svc-net` draws a 32-byte secret at its start**, through
-   `system.random_fill`, before it makes the server; its System record gains
-   `random` [read drivers/svc-net/process.toml:12-16]. **On `Unseeded` it
-   waits and retries**: it prints one line the first time, `svc-net:
-   waiting for the kernel's random seed`, and retries every
-   `SEED_RETRY_MS` (100) on a one-shot Timer of its own, without end. Each
-   retry mixes one sample in the kernel, so a slow source seeds; on a dead
-   one the network never comes up, and the kernel's boot line has said why.
-2. **`netserve.Server.init` takes the secret**, `&[UInt8; SECRET_BYTES]`
-   (32): bytes 0 to 15 key the stack's ISNs through `tcp_secret`, as the
-   whole key does now, and bytes 16 to 31 key the server's draws. Two keys
-   because the ISN's F and the draw are two uses of one function on inputs
-   of the same length (a four-tuple is 12 bytes, and so is a draw's tag).
-   The draws are unchanged otherwise: SipHash is a PRF, so under a key new
-   each boot its outputs are unpredictable and differ between boots.
+1. **`svc-net` draws its secret at its start**, `netserve.SECRET_BYTES`
+   through `system.random_fill`, before it makes the server; its System
+   record gains `random` [read drivers/svc-net/process.toml:12-16]. **On
+   `Unseeded` it waits and retries**: it prints one line the first time,
+   `svc-net: waiting for the kernel's random seed`, and retries every
+   `SEED_RETRY_MS` (100), without end. Each retry mixes one sample in the
+   kernel, so a slow source seeds; on a dead one the network never comes
+   up, and the kernel's boot line has said why.
+
+   **The retry runs on the Timer `svc-net` already makes**, so its quota of
+   one Timer stands [read drivers/svc-net/process.toml:50-54]. Today `start`
+   makes the server first and then the Waiter's Timer, armed periodic
+   [read drivers/svc-net/src/main.saw:772-792]; the draw needs the Timer
+   before the server, so `start` makes the Waiter, the clock and the Timer
+   first and attaches the Timer, arms it one-shot for each retry and waits
+   on the Waiter, which holds nothing else yet, then makes the server and
+   arms the Timer periodic as now. A second Timer would not fit the quota
+   while the first lives; a closed one would return its charge, since the
+   kernel credits a live Timer's charge back when its last reference goes
+   (the handle and any Waiter's attachment) [read kernel/core/
+   refs.saw:735-743, 848-869; charged at creation, kernel/core/
+   dispatch.saw:3109-3127], but the one Timer is simpler.
+2. **`netserve.Server.init` takes the secret**, `&[UInt8; SECRET_BYTES]` (32,
+   and 64 with U8): bytes 0 to 15 key the stack's ISNs through `tcp_secret`, as
+   the whole key does now, and bytes 16 to 31 key the server's draws. Two keys
+   because the ISN's F and the draw are two uses of one function on inputs of
+   the same length (a four-tuple is 12 bytes, and so is a draw's tag). The draws
+   are unchanged otherwise: SipHash is a PRF, so under a key new each boot its
+   outputs are unpredictable and differ between boots.
 3. **`netsecret` is dropped**: the input in `svc-net`'s `process.toml`, the
    `import netsecret`, `tests/images/svcnet/secret.saw`, and the input in
    every image that names it (18 in `tests/images/` today, by a search).
@@ -948,11 +1078,24 @@ tag a "not now, try again" answers with. Nothing here waits on it.
 be hard to guess. UDP's `bind(0)` takes Algorithm 1, a drawn port for each
 search start [read RFC6056 §3.3.1]. TCP takes Algorithm 4, the double hash
 Linux uses: an offset F of (local address, remote address, remote port) under
-one key, plus a per-bucket counter indexed by G of the same under another,
-each bucket starting from a draw [read RFC6056 §3.3.4 and its comparison,
-§3.3.6]. Algorithm 3 alone would give successive connections to one remote
-sequential ports. The stack needs a key of its own for this: `Stack.ports`
-takes 32 bytes (F's key and G's), and `svc-net`'s secret grows to 64.
+one key, plus a per-bucket counter indexed by G of the same under another
+[read RFC6056 §3.3.4 and its comparison, §3.3.6]. Algorithm 3 alone would
+give successive connections to one remote sequential ports. The stack has
+no randomness of its own, so its "random" values are SipHash under keys it
+is given: `Stack.port_secret` takes 32 bytes (F's key and G's), UDP's start
+is F's key over a count of binds, and each of TCP's buckets starts at G's
+key over its index, where the RFC draws it at boot. Until the key is given,
+a bind to port 0 and a connect are refused `NoSecret`, as a connect is now
+until the ISN key is (U8). `netserve.SECRET_BYTES` grows to 64, the last 32
+the ports', so `svc-net` changes nothing for it.
+
+**The gate's port lines.** Twelve expected lines name 49152 or 49153 today,
+the sequential search's first ports, through the application's and the
+peer's logs (U8). Once ports are drawn they would be values of the
+generator, so the application and the peer print `ephemeral` for a port in
+the dynamic range, any other port stays a number, and the one case that
+opened two sockets in a row asserts that their ports differ, which the
+stack guarantees while the first is bound (U8).
 
 **The radio's adapter** (networking's R2b) has a `random` entry, planned as
 a direct read of `WDEV_RND_REG` [read .leadwork/networking.md:394]. It
@@ -991,13 +1134,27 @@ deterministic function on a fixed input is not a random value.
 | a repeat credits 0; `Pending` samples between two equal `Fresh` ones neither break nor extend the run; the first `Fresh` sample is never a repeat | `Pending` counts, or `last` starts at a value |
 | after a failure, `Fresh` samples credit 0 and an add's credit still counts | a failed source is credited, or blocks a feeder |
 | a `Dead` sample ends crediting; the credit is held at `2 * SEED_BITS` | it overflows or wraps |
-| `wipe` leaves every byte of a buffer zero | a byte survives |
+| `mix` answers `Down` on the sample that fails the repetition test and on a `Dead` one, each with its reason, and `Mixed` on every call before and after | the transition is missed, or reported twice |
+| two `Drbg`s fed the same samples, one at times 0, 1, 2, … ns and one at 10^9 ns later each, fill the same bytes after seeding | the clock is hashed into the pool |
+| `wipe` leaves every byte of a buffer zero, for lengths 0 to 9 and 32 at a word-aligned address | a byte survives, or the tail loop is off by one |
+
+**Volatility.** A `Normal` view also zeroes the buffer, so no row above can see
+it. The full run (`make sos-test`) compiles `tests/wipe_volatile.saw`, a
+function that wipes a 32-byte stack key through `sosrt.wipe`, with `sawc build
+-O2 --freestanding --target riscv32-unknown-none-elf --module-path
+sosrt=rt/common/src --emit-ll tests/wipe_volatile.saw`, which prints the IR, and
+fails unless the definition whose name contains `sosrt.wipe.wipe(` holds `store
+volatile` [probed, P14: 2 with Device views, 0 with Normal]. The object code
+cannot be the check: at -O2 both kept every store in that probe.
 
 **Mutants**, each a one-line change run against `blade test`: a rotation
 constant in ChaCha's quarter-round or BLAKE2s's G; a round dropped; the
 rekey dropped; the old key left out of an extraction; `>` for `>=` at the
 seed threshold; the run not reset by a new value; `Pending` counted in the
-run; the cutoff fixed at 4; the cap removed. Each must turn a row red.
+run; the cutoff fixed at 4; the cap removed; `Down` answered on every call
+after the failure; `now_ns` hashed into the pool in `mix`. Each must turn a
+row red. The wipe's views changed to `Normal` must fail the volatility
+check.
 
 ### 6.2 The gate (riscv32, arm64, riscv32-flat) and the S3 smoke
 
@@ -1007,40 +1164,62 @@ run; the cutoff fixed at 4; the cap removed. Each must turn a row red.
   tests/threads_fast_tick.saw:1-31]. It never samples, so every credit is
   root's own and every count is exact. A hand-written root:
   1. fills 32 bytes over a buffer of 0xA5 (`Unseeded`, the buffer
-     unchanged) and 0 bytes (`Unseeded`);
+     unchanged) and 0 bytes (`Unseeded`), then starts the children of rows
+     1 and 2 below while the generator is still unseeded;
   2. adds 32 bytes crediting 128 (`Ok`), fills (`Unseeded`), adds 32 more
      crediting 128 (`Ok`);
   3. fills 256 bytes over 0xA5 (`Ok`, changed) and again (`Ok`, the two
      differ), then 0 and 1 byte (`Ok`);
-  4. starts `tests/random-child` once per row below, with the row's number
-     in its boot set and a System sibling masked as the row says, and prints
-     each death's status.
+  4. starts the children of rows 3 to 19.
 
-  | row | System mask | the child | death |
-  |---|---|---|---|
-  | 1 | without `Random` | fills 32 | `AccessDenied` |
-  | 2 | with `Random` | fills `RANDOM_FILL_MAX + 1` | `BadArg` |
-  | 3 | with `Random` | fills 32 at an unaligned address | `BadAlign` |
-  | 4 | with `Random` | fills 32 into its read-only data | `BadBuffer` |
-  | 5 | without `Random` | fills `RANDOM_FILL_MAX + 1` at an unaligned address | `AccessDenied` (the right before the bound) |
-  | 6 | with `Random` | fills `RANDOM_FILL_MAX + 1` at an unaligned address | `BadArg` (the bound before the buffer) |
-  | 7 | without `EntropyAdd` | adds 32 crediting 8 | `AccessDenied` |
-  | 8 | with `EntropyAdd` | adds `ENTROPY_ADD_MAX + 1` | `BadArg` |
-  | 9 | with `EntropyAdd` | adds 4 bytes crediting 33 | `BadArg` |
-  | 10 | with `EntropyAdd` | adds 32 from an unaligned address | `BadAlign` |
-  | 11 | with `EntropyAdd` | adds 32 from an address outside its memory | `BadBuffer` |
-  | 12 | with `EntropyAdd` | adds 0 bytes crediting 0, prints, exits 0 | exit 0 |
+  Each child is `tests/random-child`, started with its row's number in its
+  boot set and a System sibling masked as the row says; root waits for its
+  death and prints the status before it starts the next. A child calls the
+  C surface (`sos_system_random_fill`, `sos_system_entropy_add`, §4.4), not
+  the wrappers, so it can pass an unaligned address and a word naming
+  nothing. A child that is answered rather than ended prints the status and
+  exits 3, which is a red row.
 
-  Expected: root's lines in order, with `changed=1` and `differs=1` in step
-  3, and the twelve deaths. On the flat profile every row runs: each is a
-  syscall-path check, which the tier keeps [read spec.md:4170-4173].
-  **Mutants:** the threshold at 128 (step 2's fill answers `Ok`); a refused
-  fill writing its bytes (step 1's buffer changes); the zero-length fill
-  answering `Ok` before the seeded check; each right check dropped (rows 1
-  and 7 live); each bound dropped (rows 2, 8, 9); the buffer check skipped
-  (rows 3, 4, 10, 11); the right and the bound swapped (row 5 dies of
-  `BadArg`); the copy-out skipped with `Ok` (`changed=0`); fast key erasure
-  dropped in `sosrt.drbg` (`differs=0`).
+  | row | when | System mask | the child | death |
+  |---|---|---|---|---|
+  | 1 | unseeded | with `Random` | fills 32 into its read-only data | `BadBuffer` (the buffer before the seed) |
+  | 2 | unseeded | with `Random` | fills `RANDOM_FILL_MAX + 1` | `BadArg` (the bound before the seed) |
+  | 3 | seeded | without `Random` | fills 32 | `AccessDenied` |
+  | 4 | seeded | with `Random` | fills `RANDOM_FILL_MAX + 1` | `BadArg` |
+  | 5 | seeded | with `Random` | fills 32 at an unaligned address | `BadAlign` |
+  | 6 | seeded | with `Random` | fills 32 into its read-only data | `BadBuffer` |
+  | 7 | seeded | without `Random` | fills `RANDOM_FILL_MAX + 1` at an unaligned address | `AccessDenied` (the right before the bound) |
+  | 8 | seeded | with `Random` | fills `RANDOM_FILL_MAX + 1` at an unaligned address | `BadArg` (the bound before the buffer) |
+  | 9 | seeded | with `Random` | fills 32 through a handle word naming nothing | `BadHandle` |
+  | 10 | seeded | without `EntropyAdd` | adds 32 crediting 8 | `AccessDenied` |
+  | 11 | seeded | with `EntropyAdd` | adds `ENTROPY_ADD_MAX + 1` | `BadArg` |
+  | 12 | seeded | with `EntropyAdd` | adds 4 bytes crediting 33 | `BadArg` |
+  | 13 | seeded | with `EntropyAdd` | adds 32 from an unaligned address | `BadAlign` |
+  | 14 | seeded | with `EntropyAdd` | adds 32 from an address outside its memory | `BadBuffer` |
+  | 15 | seeded | without `EntropyAdd` | adds `ENTROPY_ADD_MAX + 1` from an unaligned address | `AccessDenied` (the right before the bound) |
+  | 16 | seeded | with `EntropyAdd` | adds `ENTROPY_ADD_MAX + 1` from an unaligned address | `BadArg` (the length bound before the buffer) |
+  | 17 | seeded | with `EntropyAdd` | adds 4 bytes crediting 33 from an unaligned address | `BadArg` (the credit bound before the buffer) |
+  | 18 | seeded | with `EntropyAdd` | adds 32 through a handle word naming nothing | `BadHandle` |
+  | 19 | seeded | with `EntropyAdd` | adds 0 bytes crediting 0, prints, exits 0 | exit 0 |
+
+  No row hashes anything into the pool but row 19's, which adds nothing, so
+  root's counts stay exact. Expected: root's lines in order, with
+  `changed=1` and `differs=1` in step 3, and the nineteen deaths. On the
+  flat profile every row runs: each is a syscall-path check, which the tier
+  keeps [read spec.md:4170-4173]. **Mutants:** the threshold at 128 (step
+  2's fill answers `Ok`); a refused fill writing its bytes (step 1's buffer
+  changes); the zero-length fill answering `Ok` before the seeded check; the
+  seeded check moved before the buffer check (row 1 is answered
+  `Unseeded`, exit 3) and before the bound (row 2); each right check
+  dropped (rows 3 and 10 live); each bound dropped (rows 4, 11, 12); the
+  buffer check skipped (rows 5, 6, 13, 14); the right and the bound swapped
+  (rows 7 and 15 die of `BadArg`); the buffer checked before the bound in
+  the add (rows 16 and 17 die of `BadAlign`); the copy-out skipped with `Ok`
+  (`changed=0`); fast key erasure dropped in `sosrt.drbg` (`differs=0`).
+  `random_api` is not in the stack-peak list: its kernel is not the
+  shipping one, and `tests/stack_peak.saw` seeds (U4), so its `Unseeded`
+  steps would go red there. The fill's and the add's stacks are measured on
+  `random_boots_differ` (below).
 - **`random_boots_differ`**, on the shipping kernel. The runner boots the
   image twice, each a fresh emulator with no `-seed`; root prints `draw: `
   and 32 hex digits of one fill. Two new case keys, `boots = 2` and `differ
@@ -1048,23 +1227,35 @@ run; the cutoff fixed at 4; the cap removed. Each must turn a row red.
   of each boot's transcript before it holds the rest to `expect_out`, and
   fail the case unless each boot printed exactly one and the two differ. The
   draw comes from the boot's key alone: the fills' samples feed the pool,
-  which is not extracted again within a case. **Mutants:** the HAL's sample
-  a constant (the repetition test fails the source, the kernel prints its
-  unseeded line, the fill answers `Unseeded`, no `draw:` line); `Drbg.mix`
-  hashing zeros in place of the sample's word (both boots draw the same);
-  the runner's comparison inverted. Under `-seed` the draws match and the
-  case is red, which is its guard against a fixed seed.
-- **`random_no_source`**, riscv32 only: the shipping kernel on `-cpu rv32`,
-  whose root fills once. A new case key, `cpu`, replaces the value after the
-  profile's `-cpu` for that case alone. Expected: the kernel's `SOS: random
-  unseeded: no source` line and root's `Unseeded`. It is ruling 5 on the
-  board where the source is a trap. **Mutant:** the probe's own vector
-  removed (the boot stops in `kernel_fault` with mcause 2).
+  which is not extracted again within a case, and the clock is not hashed
+  (§3.4). After the draw root adds 256 bytes crediting 0, so the add's path
+  runs on the shipping kernel too; it changes no draw. **Mutants:** the
+  HAL's sample a constant (the repetition test fails the source, the kernel
+  prints its unseeded line, the fill answers `Unseeded`, no `draw:` line);
+  `Drbg.mix` hashing zeros in place of the sample's word (both boots draw
+  the same); the runner's comparison inverted. Under `-seed` the draws
+  would match on riscv32 and arm64 [probed, P15] and the case would be red;
+  the runner refuses `-seed` in any case (§1.5). The case is also in the
+  stack-peak lists, the gate's and the S3's, run there on
+  `tests/stack_peak.saw`, which calls `random_init` as `kernel/main.saw`
+  does (U4): that measures the boot's seed, a fill and an add.
+- **`random_no_source`**, on riscv32 and the flat profile on `-cpu rv32`,
+  and on arm64 on `-cpu cortex-a53`: the shipping kernel, whose root fills
+  once. A new case key, `cpu`, a value per profile, replaces the value
+  after the profile's `-cpu` for that case alone, or adds `-cpu` where the
+  profile names none. Expected: the kernel's `SOS: random unseeded: no
+  source` line and root's `Unseeded`. It is ruling 5 on the boards whose
+  source is an instruction. **Mutants:** riscv32's probe's own vector
+  removed (the boot stops in `kernel_fault` with mcause 2); arm64's ID check
+  removed, so `entropy_init` answers a source and the first sample reads
+  `RNDRRS` (undefined on `cortex-a53` [probed, P12], so the boot stops in
+  `kernel_fault_entry`, where every current-EL vector goes [read
+  hal/arm64/kernel/boot.S:250-257]).
 
 On the S3 smoke `random_api` and `random_boots_differ` run on the emulator's
 host-random register, so they show the ops, the seam and the S3 HAL's boot
-path not hanging (§1.1), and no more. `random_no_source` is riscv32's
-alone.
+path not hanging (§1.1), and no more. `random_no_source` is the gate's
+alone: the S3's register is always there.
 
 ### 6.3 The network
 
@@ -1075,34 +1266,45 @@ alone.
   to `expect_peer`, and fails the case unless each boot logged at least one
   and the two boots' sets differ. It is the review's probe [read
   .sawtracker/issues/SO-184.md:243-248] made a case, red on today's
-  behaviour. **Mutants:** `svc-net` filling its secret with a constant; the
-  draw key taken from the ISN half.
+  behaviour. **Mutant:** `svc-net` filling its secret with a constant.
 - **Hosted, in `netserve`:** a server made with a fixed secret keys the
-  stack's ISNs with bytes 0 to 15 and its draws with 16 to 31 (a test
-  changing only the second half moves the xid and not an ISN). It asserts
-  where a draw goes, never what it is.
+  stack's ISNs with bytes 0 to 15 and its draws with 16 to 31: a test
+  changing only the second half moves the xid and not an ISN, and one
+  changing only the first moves an ISN and not the xid. It asserts where a
+  draw goes, never what it is. **Mutant:** the draw key taken from the ISN
+  half (the second test's xid moves). `net_svc_ids_differ` cannot kill it,
+  since both halves are fresh each boot.
 - **Hosted, in `netstack`, with U8:** with fixed keys, UDP's `bind(0)`
-  starts its search at the drawn port; two TCP connections to different
-  remotes start from different offsets; two to the same remote take the
-  bucket's next port. **Mutants:** the draw dropped (sequential ports); G's
-  counter not advanced; F keyed with G's key.
+  starts its search where RFC 6056's Algorithm 1 puts it; two TCP
+  connections to different remotes start from different offsets; two to the
+  same remote take the bucket's next port; a stack with no port key refuses
+  `bind(0)` and `tcp_connect` with `NoSecret`. **Mutants:** the draw dropped
+  (sequential ports); G's counter not advanced; F keyed with G's key; the
+  `NoSecret` check dropped.
 
 ### 6.4 What the board stage checks
 
 Each stage is a board image written with `write-flash 0x0` under the
 standing grant, the console captured; nothing writes flash at run time.
 
-- **B1, the boot's seed on a part.** A stock root and a client that prints
-  its first draw (32 hex digits), the boot seed's time and repetition run,
-  and, reading the registers directly (the S3 is `Flat`),
+- **B1, the boot's seed on a part.** A stock root, so it needs U6's
+  `random` in a declaration as well as U5, and a client that prints its
+  first draw (32 hex digits), the boot seed's time and repetition run, and,
+  reading the registers directly (the S3 is `Flat`),
   `RTC_CNTL_DIG_CLK8M_EN`, `RTC_CNTL_ENB_CK8M`, `RTC_CNTL_CK8M_FORCE_PD`,
-  `ANA_CONFIG_REG`, and the SAR ADC's power and clock bits; the kernel also
-  prints the `CLK_CONF` word as it found it before its own write. Reset
-  twice from the bridge, and power-cycle once (the owner's hand, or the
-  reviewer's on the owner's word). Expected: three different draws;
-  `DIG_CLK8M_EN=1`; the SAR powered down, gated and in reset after boot; no
-  repeats. The before-write word answers whether the ROM's direct boot
-  leaves RC_FAST on (§1.1), and `ANA_CONFIG` the SAR block's read mask.
+  `RTC_CNTL_CK8M_WAIT`, `ANA_CONFIG_REG`, `SENS_FORCE_XPD_SAR`, and
+  `SYSTEM_APB_SARADC_CLK_EN` and `_RST`. The kernel is a board-only entry,
+  `kernel/main.saw` plus one print after `random_init` of the words the S3
+  HAL found before its own writes (`entropy_found()`: `CLK_CONF`,
+  `TIMER1` and `SYSTIMER_CONF`, kept in a static of the HAL's); the
+  shipping kernel prints none of it. Reset twice from the bridge, and
+  power-cycle once (the owner's hand, or the reviewer's on the owner's
+  word). Expected: three different draws; `DIG_CLK8M_EN=1`, `ENB_CK8M=0`,
+  `CK8M_FORCE_PD=0`, `CK8M_WAIT=5`; `SENS_FORCE_XPD_SAR=0` (FSM control),
+  the SARADC clock clear and its reset set after boot; no repeats. The
+  words found answer whether the ROM's direct boot leaves RC_FAST powered
+  and on for the digital core, and whether it leaves SYSTIMER's `CLK_EN`
+  clear (§1.1, step 0); `ANA_CONFIG` answers the SAR block's read mask.
 - **B2, the raw source.** A board-only kernel entry, since only the kernel
   can open the SAR window before the ROM's door closes (§1.1), that writes
   16 KiB of raw `RNG_DATA_REG` words, paced and unfolded, in each of four
@@ -1136,55 +1338,91 @@ before review; "must not change" lists what a reviewer refuses in the diff.
 | U5 | the S3's SAR window | M | U4 |
 | U6 | the builder and root: `random` by default, `entropy-add` refused | S | U3 |
 | U7 | the network server's secret; `netsecret` dropped | M | U4, U6 |
-| U8 | RFC 6056 ephemeral ports in `netstack` | S | U7; Q2 |
-| B | B1 to B3 on the part | | U5 |
+| U8 | RFC 6056 ephemeral ports in `netstack`, and the gate's port lines | M | U7; Q2 |
+| B | B1 to B3 on the part | | U5, U6 |
 
 U1 and U2 can run together; U5 and U6 can run together; at most two at
 once. The std seam (§4.5) is a request to the sawlang lead, not a unit
 here.
 
+**Beside SO-188.** SO-188, in flight on its own branch, appends a
+cycle-stamp seam (`PROF_STAMPS`, `cycle_count`) at the end of every HAL's
+`kernel/lib.saw`, adds an `s3prof` keyed module and `[keys.prof]` to the S3
+boards' `board.toml`, a §14 subsection to the S3's `ABI.md`, a
+`kernel/core/prof.saw`, stamps in `kernel/core/dispatch.saw` and
+`sched.saw`, and runner rows. The units here depend on none of it and stay
+clear of it: they add no build key and no keyed module; the `entropy_*`
+seam goes in a section of its own after each HAL's timer section, not at
+the end of the file; the S3's RNG facts are a new top-level `ABI.md`
+section, §20, after §19; and U3's two `case`s sit beside `ConsoleClaim`'s.
+Whichever lands second rebases onto the other, and neither changes the
+other's lines.
+
 ### U1: the gate's CPUs
 
 - **Files:** `tools/sos_runner.py` (`ARCHES`: riscv32's `qemu_args` at line
   1311 and riscv32-flat's at 1481 gain `"-cpu", "rv32,zkr=on"`; arm64's at
-  1382 changes `cortex-a53` to `neoverse-v1`, and its comment at 1377 says
-  why: `FEAT_RNG`); `spec.md` §5b (4032-4050: the two QEMU command lines);
-  `hal/riscv32/kernel/ABI.md` and `hal/arm64/kernel/ABI.md` (the CPU each
-  board runs on, and that the kernel needs Zkr or `FEAT_RNG` to seed).
+  1382 changes `cortex-a53` to `neoverse-v1`, and its comment at 1377-1381
+  says why: `FEAT_RNG`); each board's `[emulator]` arguments, which
+  `sosimage` reads but holds to no profile, so nothing else catches them
+  [read tools/sosimage/src/board.saw:443-453]: `hal/riscv32/board.toml:17`
+  and `hal/riscv32-flat/board.toml:18` gain `"-cpu", "rv32,zkr=on"`, and
+  `hal/arm64/board.toml:18` names `neoverse-v1`; the CPU named in prose at
+  `hal/arm64/kernel/boot.S:3` and `hal/arm64/kernel/ABI.md:6`; `spec.md`
+  §5b (4040-4049, the two QEMU command lines; and 4132-4133, whose "Cortex-A53
+  is ARMv8.0 and has no LSE atomics" becomes the fact that holds on the new
+  CPU too: the kernel is built for ARMv8.0, which has none); and
+  `hal/riscv32/kernel/ABI.md` (the CPU it runs on, and that the kernel
+  needs Zkr to seed; `hal/arm64/kernel/ABI.md` says the same of
+  `FEAT_RNG`). A search for `cortex-a53` and `"-bios", "none"` outside
+  `.sawtracker/` and `.leadwork/` finds nothing else today but the board
+  format's example at `tools/sosimage/src/board.saw:18`, which stays; the
+  unit runs the search again and lists what it found.
 - **Tests:** none new.
 - **Acceptance:** the whole `make sos-test` (three profiles and the product
   phase) passes. A case that fails only on the new CPU is a finding to
   report, not to fix in this unit.
-- **Must not change:** any case, kernel, HAL or runtime source.
+- **Must not change:** any case, any kernel or runtime source, and in the
+  HALs anything but the lines named above.
 
 ### U2: `sosrt`'s crypto and the generator
 
-- **Files:** new `rt/common/src/chacha.saw` (`sosrt.chacha`: the RFC 8439
-  block function and a keystream, 32-byte key, 12-byte nonce, 32-bit
-  counter); `rt/common/src/blake2s.saw` (`sosrt.blake2s`: RFC 7693 BLAKE2s,
-  digests of 1 to 32 bytes, keys of 0 to 32, incremental update and
-  finalize); `rt/common/src/drbg.saw` (`sosrt.drbg`: `Sample`,
-  `SampleState`, `Drbg` with `mix(&var self, sample: &Sample, now_ns:
-  UInt64)`, `add(&var self, bytes: &[UInt8], credit_bits: UInt, now_ns:
-  UInt64)`, `fill(&var self, into: &var [UInt8], now_ns: UInt64) ->
+- **Files:** new `rt/common/src/chacha.saw` (`sosrt.chacha`: the RFC 8439 block
+  function and a keystream, 32-byte key, 12-byte nonce, 32-bit counter);
+  `rt/common/src/blake2s.saw` (`sosrt.blake2s`: RFC 7693 BLAKE2s, digests of 1
+  to 32 bytes, keys of 0 to 32, incremental update and finalize);
+  `rt/common/src/drbg.saw` (`sosrt.drbg`: `Sample`, `SampleState`, `MixOutcome`
+  (`Mixed`, `Down(reason: DownReason)`, with `DownReason.Dead` and
+  `DownReason.Repetition`), `Drbg` with `mix(&var self, sample: &Sample, now_ns:
+  UInt64) -> MixOutcome`, `add(&var self, bytes: &[UInt8], credit_bits: UInt,
+  now_ns: UInt64)`, `fill(&var self, into: &var [UInt8], now_ns: UInt64) ->
   Result<Void, DrbgError>` with `DrbgError.Unseeded`, `seeded()`,
-  `source_failed()`, `source_dead()`; `SEED_BITS`, `RESEED_INTERVAL_NS`;
-  §3.2 to §3.4's behaviour exactly, with every temporary wiped); and
-  `rt/common/src/wipe.saw` (`sosrt.wipe(address: UInt, bytes: UInt)`:
-  zero words through `UnsafeMemory<UInt32, Device>`, then any tail bytes
-  through `UnsafeMemory<UInt8, Device>`). The all-zero `Drbg` must be the
-  fresh one (a zero static). New tests `rt/common/tests/chacha.saw`,
-  `blake2s.saw`, `drbg.saw`, `wipe.saw`, in `rt/common/tests/heap.saw`'s
-  style. CLAUDE.md's repo map line for `rt/common/` names the generator.
-- **Tests and mutants:** §6.1's rows and mutants, every one. The vectors are
-  copied from the RFCs' text, cited by section in a comment.
-- **Acceptance:** `blade test` in `rt/common`, and the mutants each red;
-  `make sos-test` is not needed (nothing builds against the new modules
-  yet), but the kernel must still compile on one profile (`--case
-  thread_basics --arch riscv32`).
-- **Must not change:** `rt/common/src/lib.saw` and `heap.saw`; any seam.
-  No module imports `std` beyond what `sosrt` already does; it compiles
-  freestanding.
+  `source_failed()`, `source_dead()`; `SEED_BITS`, `RESEED_INTERVAL_NS`; §3.2 to
+  §3.4's behaviour exactly, `now_ns` used only for the schedule and never
+  hashed, with every temporary wiped); and `rt/common/src/wipe.saw`
+  (`sosrt.wipe`, whose `wipe(address: UInt, bytes: UInt) unsafe` zeroes words
+  through `UnsafeMemory<UInt32, Device>`, then any tail bytes through
+  `UnsafeMemory<UInt8, Device>`, the shape P14 compiled). The all-zero `Drbg`
+  must be the fresh one (a zero static). New tests `rt/common/tests/chacha.saw`,
+  `blake2s.saw`, `drbg.saw`, `wipe.saw`, in `rt/common/tests/heap.saw`'s style.
+  New `tests/wipe_volatile.saw` (one exported function wiping a 32-byte stack
+  key through `sosrt.wipe`, P14's `probe.saw`) and, in `tools/sos_runner.py`,
+  `_check_wipe_volatile`, run in the full run beside `_test_sosimage` [read
+  tools/sos_runner.py:20800-20807], which compiles it as §6.1's volatility
+  check says and fails the run naming the function when no `store volatile` is
+  in it. CLAUDE.md's repo map line for `rt/common/` names the generator, and its
+  Testing section the volatility check.
+- **Tests and mutants:** §6.1's rows and mutants, every one, and the
+  volatility check's mutant. The vectors are copied from the RFCs' text,
+  cited by section in a comment.
+- **Acceptance:** `blade test` in `rt/common`, and the mutants each red; the
+  volatility check run alone and with `Normal` views (red), its command and
+  both results in the report; the kernel must still compile on one profile
+  (`--case thread_basics --arch riscv32`); then the whole `make sos-test`,
+  since the check is part of it.
+- **Must not change:** `rt/common/src/lib.saw` and `heap.saw`; any seam; the
+  runner beyond the one check and its call. No module imports `std` beyond
+  what `sosrt` already does; it compiles freestanding.
 
 ### U3: the kernel's generator and the two ops, with no source
 
@@ -1195,19 +1433,22 @@ here.
   `root_system_rights()`); `kernel/abi/src/status.saw` (`SosStatus.Unseeded
   = 15` and its `describe`); new `kernel/core/random.saw` (`kcore.random`:
   the `Drbg` static, the source-up flag, `random_init` per §3.3,
-  `random_fill` and `entropy_add` per §4.1 and §4.2, the boot line);
+  `random_fill` and `entropy_add` per §4.1 and §4.2, the boot line and the
+  run-time `source down` line on `MixOutcome.Down`);
   `kernel/core/lib.saw` (export `random_init`); `kernel/core/dispatch.saw`
   (two `case`s, shaped as `ClockGet`'s and `ConsoleClaim`'s at 490-497 and
   566-581); every HAL's `kernel/lib.saw` (`entropy_init` answering `false`,
-  and `entropy_sample` and `entropy_boot_done` that are never reached:
+  and `entropy_sample` and `entropy_boot_done` that are never reached, in a
+  section of their own after the timer's, not at the end of the file:
   `hal/riscv32`, `hal/riscv32-flat`, `hal/riscv32-esp32c3`, `hal/arm64`,
   `hal/xtensa-esp32s3`, `hal/xtensa-esp32s3-r8`); `kernel/sysapi/src/
   system.saw` and `floor.saw` (§4.4's wrappers and C exports, the wrapper
   buffers wiped with `sosrt.wipe`); new `tests/random_unseeded.saw`, new
   root and child packages `tests/random-api` and `tests/random-child` (with
   a `[sos.xtensa-esp-unknown-elf]` section each), and the case
-  `random_api` in `tools/sos_runner.py`, in the S3 smoke's list too; the
-  stack-peak list (`tools/sos_runner.py:19388`) gains `random_api`. Spec:
+  `random_api` in `tools/sos_runner.py`, in the S3 smoke's
+  `process_names` too [read tools/sos_runner.py:26972-27018]; it is not
+  added to the stack-peak lists (§6.2 says why). Spec:
   §2.8's table and a paragraph on the generator (§3.6's promises,
   `Unseeded`, the Flat disclaimer of §3.7, `EntropyAdd`'s trust of §4.2);
   §5.7's status list (`Unseeded` (15)).
@@ -1216,64 +1457,97 @@ here.
 - **Tests and mutants:** §6.2's `random_api`, its rows and mutants.
 - **Acceptance:** `--case random_api` on the three gate profiles and on the
   S3 smoke; then the whole `make sos-test` and `make sos-smoke-esp32s3`.
-- **Must not change:** `kernel/main.saw`; any existing op, right or status
-  number; the copy doors in `kernel/core/process.saw`.
+- **Must not change:** `kernel/main.saw` and `tests/stack_peak.saw`; any
+  existing op, right or status number; the copy doors in
+  `kernel/core/process.saw`.
 
 ### U4: the sources and the boot's seed
 
-- **Files:** `hal/riscv32-common/kernel/trap.S` (§1.2's `sos_seed_read`,
-  aligned as shown) and `kernel/lib.saw` (its `extern "C"` declaration and
-  a Saw reader returning the word and whether it trapped);
-  `hal/riscv32/kernel/lib.saw` (the virt board's `entropy_*` per §3.3);
-  `hal/riscv32-flat/kernel/lib.saw` (re-export); `hal/riscv32-esp32c3/
-  kernel/lib.saw` (no source; it must not call the probe);
-  `hal/arm64/kernel/sink.c` (two leaves, `ID_AA64ISAR0_EL1` and `RNDRRS`
-  answering the value and NZCV.Z, by encoding) and `lib.saw`;
-  `hal/xtensa-esp32s3/kernel/lib.saw` (steps 1 and 2 of §1.1, the paced,
-  folded read crediting 1, `wait` waiting out the gap on `timer_now_ns`)
-  and `hal/xtensa-esp32s3-r8/kernel/lib.saw` (re-export);
-  `kernel/main.saw` (`random_init()` after `memory_init`, with a comment
-  saying it precedes the loader); `tools/sos_runner.py` (the `boots` and
-  `differ` keys in `_check`'s caller [read tools/sos_runner.py:21632], and
-  the `cpu` key in `_run_qemu` [read tools/sos_runner.py:21218-21252], each
-  with a docstring; the cases
-  `random_boots_differ` on the gate and the S3 smoke and `random_no_source`
-  on riscv32); a root package `tests/random-draw`. Board facts:
+- **Files, the HALs:** `hal/riscv32-common/kernel/trap.S` (§1.2's
+  `sos_seed_read`, in its own `.text.seed` section, aligned as shown) and
+  `kernel/lib.saw` (its `extern "C"` declaration and a Saw reader returning
+  the word and whether it trapped); `hal/riscv32/kernel/lib.saw` (the virt
+  board's `entropy_*` per §3.3); `hal/riscv32-flat/kernel/lib.saw`
+  (re-export); `hal/riscv32-esp32c3/kernel/lib.saw` (no source; it must not
+  call the probe); `hal/arm64/kernel/sink.c` (two leaves, `ID_AA64ISAR0_EL1`
+  and `RNDRRS` answering the value and NZCV.Z, by encoding) and `lib.saw`;
+  `hal/xtensa-esp32s3/kernel/lib.saw` (§1.1's steps 0 to 3 in that order,
+  the words found before them kept in a static and answered by
+  `entropy_found()` for B1, the paced, folded read crediting 1, and `wait`
+  waiting out the gap on `timer_now_ns`; the 50 µs and 5 µs waits on
+  `timer_now_ns` too, after step 0) and `hal/xtensa-esp32s3-r8/kernel/
+  lib.saw` (re-export). The seam stays in the section U3 gave it.
+- **Files, the kernels:** `kernel/main.saw` (`random_init()` after
+  `memory_init`, with a comment saying it precedes the loader); and
+  `tests/stack_peak.saw` (the same call in the same place, so the file's
+  promise that it is `kernel/main.saw` with the report on stays true [read
+  tests/stack_peak.saw:5-8, 27-29]).
+- **Files, the runner** (`tools/sos_runner.py`, each key with a docstring):
+  - `boots` and `differ`, honoured at all three places a gate or smoke case
+    is judged by `_check`: the two in `_run_arch`'s `run_case` (the network
+    boot and the plain one) [read tools/sos_runner.py:21968, 22014, 22023]
+    and the S3 smoke's case loop in `_esp32s3_smoke` [read
+    tools/sos_runner.py:23270, 29002]. Each boots the image `boots` times,
+    holds each transcript (the `differ` line taken out) to `_check` and,
+    for a `stack_peak` case, to its report line, and compares the lines;
+  - `cpu`, a value per profile, and the refusal of `-seed`, both in one new
+    helper that builds a gate case's QEMU arguments from `arch["qemu_args"]` and
+    the case, used by `_run_qemu` and by `_net_command`, which builds
+    `_run_net_qemu`'s command [read tools/sos_runner.py:21252, 21392-21396];
+    `_boot_esp32s3` refuses `-seed` in its extra arguments [read
+    tools/sos_runner.py:23113];
+  - the cases `random_boots_differ` (the gate and the S3 smoke) and
+    `random_no_source` (riscv32 and riscv32-flat with `cpu = "rv32"`, arm64
+    with `cpu = "cortex-a53"`);
+  - `random_boots_differ` added to `STACK_PEAK_S3_BASES`, which
+    `STACK_PEAK_BASES` includes, so both runs measure it [read
+    tools/sos_runner.py:19386-19417, 27017].
+- **Files, the rest:** a root package `tests/random-draw` (its fill, the
+  `draw:` line, then an add of 256 bytes crediting 0, §6.2), with a
+  `[sos.xtensa-esp-unknown-elf]` section. Board facts:
   `hal/riscv32-common/README.md` (the probe, and why it is shared while the
   choice is the board's), `hal/riscv32/kernel/ABI.md`,
-  `hal/arm64/kernel/ABI.md`, and `hal/xtensa-esp32s3/ABI.md` (the RNG
-  section: the register, the gate bit, `DIG_CLK8M_EN` and that the kernel
-  owns it, the pacing and the credit). Spec: §6's sentence (§7, spec text);
+  `hal/arm64/kernel/ABI.md`, and `hal/xtensa-esp32s3/ABI.md`'s new §20, the
+  entropy source: the register, the gate bit, SYSTIMER's start and why,
+  the RC_FAST power-up and its waits, `DIG_CLK8M_EN` and that the kernel
+  owns it, the pacing and the credit. Spec: §6's sentence (§7, spec text);
   §5b.
 - **Tests and mutants:** §6.2's `random_boots_differ` and
-  `random_no_source`, with their mutants; the probe's mutant.
+  `random_no_source`, with their mutants; the runner's comparison inverted
+  and the `-seed` refusal dropped (a case given `-seed` through `cpu`'s
+  helper must be refused: the unit shows it once by hand and says so).
 - **Acceptance:** the new cases on every profile they name; then the whole
   `make sos-test` and `make sos-smoke-esp32s3`. A shipping boot prints
   nothing new on any gate profile or the S3 smoke: a case that now sees a
   `SOS: random` line is a red the unit fixes in the HAL, not in the case.
 - **Must not change:** `sosrt.drbg`'s behaviour (a bug found there is a
-  report, fixed in U2's files with U2's tests); `trap_entry` and
-  `kernel_fault`; any case's expectation.
+  report, fixed in U2's files with U2's tests); `kcore.random` beyond a
+  bug the same way; `trap_entry` and `kernel_fault`; any case's
+  expectation; the S3's clock keys and `Systimer`'s methods.
 
 ### U5: the S3's SAR window
 
-- **Files:** `hal/xtensa-esp32s3/kernel/lib.saw` (§1.1's step 3: the 26
-  writes and four analog-bus writes in, then the 5 writes and four out, in
-  IDF's order [read bootloader_random_esp32s3.c:25-96], the analog writes
-  through `analog_write_mask` [read keys/clock-common/lib.saw:326-333] or a
-  leaf of the same shape; crediting 4 while the window is open;
-  `entropy_boot_done` closing it); `hal/xtensa-esp32s3/ABI.md` (each word
-  with its IDF source, as §14's tables do; that the window ends with the SAR
-  ADC gated and in reset and what a later ADC driver must do; the
-  `ANA_CONFIG` word read on the emulator after the first masked write); a
-  board-only kernel entry for B2 and B1's image under
-  `.leadwork/rng/board/` (not in the gate).
-- **Tests:** the S3 smoke's three random cases still pass (the emulator
-  drops the SAR's writes); a smoke line, printed and not asserted, of the
-  `ANA_CONFIG` word.
+- **Files:** `hal/xtensa-esp32s3/kernel/lib.saw` (§1.1's step 4, after
+  steps 0 to 3: the 26 writes and four analog-bus writes in, then the 5
+  writes and four out, in IDF's order [read bootloader_random_esp32s3.c:
+  25-96], `SENS_FORCE_XPD_SAR` written 3 on the way in and 0, FSM control,
+  on the way out, as there; the analog writes through `analog_write_mask`
+  [read keys/clock-common/lib.saw:326-333] or a leaf of the same shape;
+  crediting 4 while the window is open; `entropy_boot_done` closing it);
+  `hal/xtensa-esp32s3/ABI.md`'s §20 (each word with its IDF source, as
+  §14's tables do; that the window ends with the SAR ADC's digital part
+  gated and in reset and its power under FSM control, and what a later ADC
+  driver must do; the `ANA_CONFIG` word read on the emulator after the
+  first masked write); a board-only kernel entry for B2, and B1's kernel
+  entry and image, under `.leadwork/rng/board/` (not in the gate).
+- **Tests:** the S3 smoke's random cases still pass (the emulator drops the
+  SAR's writes); a smoke line, printed and not asserted, of the `ANA_CONFIG`
+  word. **Mutants:** none the emulator can tell apart, since SENS and the
+  SAR's block are not its devices (§1.1); the window's writes are checked by
+  reading them against IDF's source in review and by B1 on the part.
 - **Acceptance:** `make sos-smoke-esp32s3`; the B1 image builds.
 - **Must not change:** the clock keys; `sos_windowed_call`; the ROM door's
-  close.
+  close; §1.1's steps 0 to 3 as U4 wrote them.
 
 ### U6: the builder and root
 
@@ -1294,33 +1568,108 @@ here.
 
 ### U7: the network server's secret
 
-- **Files:** `drivers/svc-net/src/main.saw` (draw 32 bytes in `start`
-  before the server, the retry of §5 with its line and a one-shot Timer;
-  the hazard section at 72-81 replaced); `drivers/svc-net/process.toml`
-  (`random` in the System record; `netsecret` out of `[build]` and its
-  comment); `drivers/netserve/src/server.saw` (`Server.init` takes
-  `&[UInt8; SECRET_BYTES]`, the halves of §5; the `draw` docs);
-  `drivers/netstack/src/lib.saw` (the hazard section at 23-31); every image
-  in `tests/images/` naming `netsecret`; `tests/images/svcnet/secret.saw`
-  deleted; `tools/netpeer/src/peer.saw` (the `ids: ` lines);
-  `tools/sos_runner.py` (`differ_peer`; the case `net_svc_ids_differ`; any
-  `inputs` naming `netsecret`); `templates/product` and `tests/product` if a
-  search finds the input there. `netserve`'s hosted tests for §6.3.
+- **Files:**
+  - `drivers/svc-net/src/main.saw`: `start` [read drivers/svc-net/src/
+    main.saw:772-810] reordered so the Waiter, the clock and the Timer come
+    first and the Timer is attached; then the draw of
+    `netserve.SECRET_BYTES` through `system.random_fill`, retried on
+    `Unseeded` as §5 says (the line once, the Timer armed one-shot,
+    `waiter.wait()` until its key); then the server, made with the secret;
+    then the Timer armed periodic, as now. The hazard section at 72-81
+    replaced by where the secret comes from; `import netsecret` and the
+    `key()` call removed.
+  - `drivers/svc-net/process.toml`: `random` in the System record and its
+    comment; `netsecret` out of `[build]` and its comment; the `[quota]`
+    comment saying the one Timer also times the seed's retry.
+  - `drivers/svc-net/Saw.toml:9-14`: the package comment's `netsecret`.
+  - `drivers/netserve/src/server.saw`: `SECRET_BYTES` (32), public;
+    `Server.init` takes `&[UInt8; SECRET_BYTES]`, the halves of §5; the
+    `draw` docs.
+  - `drivers/netstack/src/lib.saw`: the hazard section at 23-31, which
+    keeps its sentence on the ephemeral ports (U8's to change).
+  - The 18 images in `tests/images/` naming `netsecret` (a search lists
+    them: `net_svc_*.toml` for three profiles), their `inputs` line
+    removed; `tests/images/svcnet/secret.saw` deleted.
+  - `tools/netpeer/src/peer.saw`: the `ids: ` lines.
+  - `tools/sos_runner.py`: `differ_peer`, honoured where `_check_peer` is
+    called [read tools/sos_runner.py:21572, 22015-22016]; the case
+    `net_svc_ids_differ`; any `inputs` naming `netsecret`.
+  - `CLAUDE.md:80-85`: the repo map's "whose interface setup and key are
+    its build inputs `netconfig` and `netsecret`" becomes `netconfig`
+    alone, and that it draws its key.
+  - `templates/product` and `tests/product` if a search finds the input
+    there (none does today).
+  - `netserve`'s hosted tests for §6.3.
 - **Tests and mutants:** §6.3's first two items.
 - **Acceptance:** the `net_` cases on the three gate profiles, `blade test`
   in `drivers/netserve` and `tools/netpeer`, then the whole `make
-  sos-test`.
+  sos-test`. A search for `netsecret` outside `.sawtracker/` and `.leadwork/`
+  finds nothing.
 - **Must not change:** `netstack`'s ISN function; the peer's existing log
-  lines.
+  lines; `svc-net`'s `[quota]` numbers.
 
 ### U8: ephemeral ports
 
-- **Files:** `drivers/netstack/src/udp.saw`, `tcpconn.saw`, `lib.saw`
-  (`Stack.ports`), `drivers/netserve/src/server.saw` and `svc-net` (the
-  secret to 64 bytes), with §6.3's hosted rows.
-- **Acceptance:** `blade test` in `drivers/netstack` and `drivers/netserve`,
-  the `net_` cases on the gate.
-- **Must not change:** the DNS port draw in `netserve`.
+Written to move to networking whole (Q2): it needs U7 and nothing after it,
+and no other unit needs it.
+
+- **Files, the stack** (`drivers/netstack/src/`):
+  - `lib.saw`: `Stack.port_secret(key: &[UInt8; PORT_KEY_BYTES])` (32: F's
+    key, then G's), beside `tcp_secret` [read lib.saw:832-846], and until
+    it is given, `udp_open(0)` answers `BindError.NoSecret` and
+    `tcp_connect` `OpenError.NoSecret`, as an ISN key's absence does now
+    [read lib.saw:855-870]; the hazard section's ephemeral-port sentence
+    replaced.
+  - `udp.saw`: `BindError.NoSecret` and its `describe`; `ephemeral` [read
+    udp.saw:203-213] becomes RFC 6056's Algorithm 1: the search starts at
+    `EPHEMERAL_FIRST + SipHash(F's key, a count of binds) % span` and walks
+    up from there as now, the count kept in the table.
+  - `tcpconn.saw`: `ephemeral_port` [read tcpconn.saw:1906-1915] becomes
+    Algorithm 4 over (local address, remote address, remote port):
+    `offset = SipHash(F's key, the 10 bytes)`, `bucket = SipHash(G's key,
+    the 10 bytes) % PORT_BUCKETS` (16), and the port is `EPHEMERAL_FIRST +
+    (offset + table[bucket]) % span`, `table[bucket]` stepped once per
+    candidate tried; each bucket starts at `SipHash(G's key, its index)`.
+    The UDP count's input is 8 bytes and the tuple's 10, so the two uses of
+    F's key never hash the same message.
+- **Files, the users:**
+  - `drivers/netserve/src/server.saw`: `SECRET_BYTES` to 64, bytes 32 to 63
+    to `port_secret`; `BindError.NoSecret` mapped as `OpenError.NoSecret`
+    is, to `SockStatus.Down` [read server.saw:749]. `svc-net` draws
+    `SECRET_BYTES` and does not change.
+  - Every hosted test that binds port 0 or connects gives a fixed port key
+    as it gives `tcp_secret`, and every one that asserts an ephemeral port's
+    number asserts its property instead (in the range, not a bound port's,
+    the bucket's next): `drivers/netstack/tests/wire.saw:721-725`,
+    `tcpdata.saw:1033-1041`, `tcpstack.saw`, `pair.saw`, and
+    `drivers/netserve/tests/` (`driver.saw`, `limits.saw`, `input.saw`,
+    `requests.saw`, `tcp.saw`) and `src/bench.saw`, by a search for
+    `tcp_secret`, `udp_open(0` and `bind(0`.
+  - `tests/net-client/src/main.saw`: a fixed port key beside its fixed ISN
+    key [read main.saw:1290-1296, 1361].
+  - `tests/sock-client/src/main.saw`: `report_opened` [read
+    main.saw:394-396] prints `on an ephemeral port` for a port in
+    49152-65535 and the number otherwise; `accept_dropped`'s second open
+    [read main.saw:575-620] prints `udp socket 2 on an ephemeral port, not
+    socket 1's` after checking that the two ports differ, socket 1 being
+    still bound, and fails otherwise.
+  - `tools/netpeer/src/peer.saw`: a guest port in 49152-65535 is printed
+    `ephemeral` in place of its number in the lines at 704, 724, 1027 and
+    1049-1050 [read peer.saw]; any other port stays a number.
+  - `tools/sos_runner.py`: the twelve lines that name 49152 or 49153 [read
+    tools/sos_runner.py:18906, 18959, 18968, 18989, 18995, 19020, 19026,
+    19089, 19118, 19153, 19156, 19220], and those U7's
+    `net_svc_ids_differ` took from `net_svc_udp`, which become
+    `10.0.2.15:ephemeral` and `on an ephemeral port`; the accept case's
+    pair becomes the line above. Every other port in the expectations
+    (5000, 7, 8080, 9) is outside the range and stays.
+- **Tests and mutants:** §6.3's third item.
+- **Acceptance:** `blade test` in `drivers/netstack`, `drivers/netserve`
+  and `tools/netpeer`; the `net_` cases on the three gate profiles; then
+  the whole `make sos-test`. A search of the runner for `4915[0-9]` finds
+  nothing.
+- **Must not change:** the DNS port draw in `netserve`; the ISN function;
+  `EPHEMERAL_FIRST` and `EPHEMERAL_LAST`; the peer's `ids: ` lines.
 
 **Spec text**, by the unit that writes it:
 
@@ -1351,6 +1700,13 @@ here.
    margins?
 2. **Ephemeral ports (U8).** RFC 6056's port selection is the stack's
    matter more than the generator's. Is it in this epic, or networking's?
+   U8 is written to move whole. Moving it changes nothing in U1 to U7: U7
+   leaves `SECRET_BYTES` at 32 and `netstack`'s sentence that the ports are
+   searched in the same order each boot, and every gate line that names
+   49152 stays as it is. What moves is all of U8's text, its rows of §6.3,
+   its need of U7 (the secret it grows), and the gate's port lines, which
+   stay numbers until it lands; its acceptance is the same wherever it
+   runs. Kept here, it is the last unit of this epic.
 
 ## 9. The review threads
 
@@ -1371,3 +1727,27 @@ here.
 | t13 | The spec's §6 sentence is amended, naming the S3's boot window (§2.2, §7 spec text). |
 | t14 | Flat lets a process write the state too; on Flat the promises hold against remote parties only (§0.14, §3.7). |
 | t15 | B2 says only whether a state repeats after a reset, and runs as a kernel entry (§6.4); the credits are Q1. TCP takes RFC 6056's Algorithm 4, with its keys named (§5, U8). The schedule is presented as the design's own, first reseed no sooner than 60 s (§3.1). `EntropyAdd`'s bound, buffer faults and zero length, and the refusal order, are cases; a zero-length fill answers `Unseeded` when unseeded; the add wrapper copies aligned (§4.1, §4.2, §4.4, §6.2). RFC 8439 A.1 #1 and #2 are added; the keyed BLAKE2s vectors are RFC 7693 Appendix E's self-test (§6.1). SMP is §3.8. The 256-byte bound's reasons and B3's threshold are in §3.2. The radio's draw rate is R2b's to measure (§5). The C3 address is read, RC_FAST's frequency is IDF's, P12 probes `RNDRRS`, the SYSTIMER ordering reason is gone (§3.3), and FIPS's entropy-source requirement is noted (§3.1). |
+
+## 10. Revision 2's review
+
+| item | what changed, and where, or why nothing did |
+|---|---|
+| B1 | U8 names every file the drawn ports reach: the stack, `netserve`, the hosted tests by search, `net-client`'s fixed port key, `sock-client`, the peer and the runner's twelve lines, each listed. The application and the peer print `ephemeral` for a port in the dynamic range and the number otherwise, so no line asserts a drawn value; the `49152`/`49153` pair becomes a check that the two sockets' ports differ while the first is bound (§5, U8). A stack with no port key refuses `NoSecret`, as with the ISN key. U8 is written to move to networking whole, and Q2 says what moving it changes (§8). |
+| B2 | `random_api` is out of the stack-peak lists: its kernel seeds nothing, and `stack_peak.saw` will. U4 adds `random_init` to `tests/stack_peak.saw`, so its promise to be `kernel/main.saw` holds, and puts `random_boots_differ` in `STACK_PEAK_S3_BASES` (and so in the gate's list), whose root also adds 256 bytes, so the boot's seed, a fill and an add are measured (§6.2, U3, U4). |
+| B3 | The clock is never hashed into the pool; `now_ns` only times reseeds (§0.7, §3.4). The boot's key is a function of the samples alone, so the mutant "`mix` hashing zeros" makes two boots draw the same and stays killed, and a hosted row (identical samples at different times seed identically) kills "`now_ns` hashed" (§6.1). |
+| B4 | B needs U5 and U6 (§7's table; B1 in §6.4 says why). |
+| B5 | `random_no_source` runs on riscv32 and the flat profile at `-cpu rv32` and on arm64 at `-cpu cortex-a53`; the `cpu` key is a value per profile; the mutant "ID check removed" stops the boot in `kernel_fault_entry` (§0.5, §6.2, U4). |
+| B6 | The window leaves the SAR's power under FSM control, `SENS_FORCE_XPD_SAR = 0`, its reset value, as the bootloader writes it; IDF's `sar_ctrl_ll.h` is cited for the three encodings (§1.1). B1 expects `SENS_FORCE_XPD_SAR=0` (§6.4); U5 writes 3 in and 0 out. |
+| B7 | `entropy_init` powers RC_FAST as `rtc_clk_8m_enable` does: `ENB_CK8M` cleared, `CK8M_WAIT` set to 5, a 50 µs wait; it also clears `CK8M_FORCE_PD`, and waits 5 µs after `DIG_CLK8M_EN` as `rtc_dig_clk8m_enable` does (§1.1 steps 2 and 3, U4). B1 prints the words as the ROM left them, through a board-only kernel entry, and the bits after (§6.4). |
+| B8 | Settled from the code as far as it goes: on the plain S3 at `rom` nothing starts SYSTIMER before `random_init` (`clock_init` writes nothing, `memory_init` is empty, the kernel's `start` is on the deadline path and in two PSRAM helpers). IDF's reset values give `UNIT0_WORK_EN` 1 and `CLK_EN` 0, and whether the update handshake answers with `CLK_EN` clear is silicon's, so `entropy_init` starts SYSTIMER first, as an ordering requirement (§1.1 step 0). B1 prints `SYSTIMER_CONF` as found (§6.4). |
+| B9 | `random_api` gains rows for `EntropyAdd`'s combined refusals (right before bound, length and credit bound before buffer), `BadHandle` for each op, and two children run while root is unseeded: a bad buffer and an oversized fill fault before `Unseeded` (§6.2). The wipe's volatility is held by a runner check of the IR in the full run, which a `Normal`-view mutant fails [probed, P14] (§6.1, U2). |
+| B10 | "Up" is defined once: found at boot and not taken down by a `Dead` sample or the repetition test; only an up source is sampled, and `mix`'s `Down` outcome takes it down. A run-time failure prints `SOS: random source down: REASON` once, and the generator goes on from its key (§3.3). |
+| B11 | The mutant moved to the hosted `netserve` row, which now also changes the ISN half alone (§6.3). |
+| B12 | U1 lists the three `board.toml` `[emulator]` lines, `boot.S:3`, the arm64 `ABI.md:6` and spec §5b's 4132-4133, with a search for leftovers (U1). |
+| B13 | U7 lists `drivers/svc-net/Saw.toml:9-14` and `CLAUDE.md:80-85`, and its acceptance searches for `netsecret` (U7). |
+| B14 | U4 names the three places `_check` judges a case (`run_case`'s two and `_esp32s3_smoke`'s loop). The probe's listing has its own `.text.seed` section, `.balign 4` on both labels, and the assembler's acceptance of `seed` without `zkr` [probed, P16] (§1.2). |
+| t11 | The guard now holds where it was claimed and is backed where it could not be: with the clock unhashed and a fixed sample count, `-seed` makes riscv32's and arm64's boots draw the same [probed, P15], so `random_boots_differ` is red under it; the S3's fold follows the host, so the runner also refuses `-seed` in every QEMU command it builds (§1.5, U4). |
+| t15 | The two refusal orders left are pinned: `EntropyAdd`'s right and bounds before its buffer (rows 15 to 17), and a fill's bound and buffer before `Unseeded` (rows 1 and 2) (§6.2). |
+| Timer quota | A destroyed Timer returns its charge: `free_object` credits a live Timer's charge back to its creator when the last reference goes, the handle and any Waiter attachment (an invalidated one was credited at invalidation) [read kernel/core/refs.saw:735-743, 848-869]. `svc-net` needs no second Timer: the retry runs on its one Timer before the Timer is armed periodic, so `timers = 1` stands (§5, U7). |
+| marks | Code at GitHub's main (`f3b4d0c1`) is `2f5db7ea`'s; only `.sawtracker/` moved, so revision 2's marks stand. New marks were read at `2f5db7ea`. |
+| SO-188 | Its branch's files were read; the units add no build key or keyed module, place the HAL seam after the timer section rather than at the file's end, number the S3's new `ABI.md` section §20, and depend on nothing of SO-188's (§7). |
