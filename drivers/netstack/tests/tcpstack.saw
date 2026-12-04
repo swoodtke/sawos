@@ -11,10 +11,11 @@ import netstack.{CallError, Config, ConnId, Delivery, Drop, Ipv4Addr, MacAddr,
                  OpenError, Sink, SinkError, SocketAddr, Stack, TcpDrop}
 import netstack.bytes.{put_bytes}
 import netstack.ipv4
+import netstack.isn.{KeyedIsn}
 import netstack.tcp
 import netstack.tcp.{ACK, Header, SYN}
 import netstack.tcpconn.{
-    HANDSHAKE_RTO_MS, SEND_BUFFER, SegmentError, SegmentSink, State,
+    HANDSHAKE_RTO_MS, IsnSource, SEND_BUFFER, SegmentError, SegmentSink, State,
 }
 import netstack.tcpout.{OUTBOX_SEGMENTS, Outbox}
 
@@ -109,6 +110,17 @@ func pump(a: &var Stack, pa: &var Port, b: &var Stack, pb: &var Port,
 }
 
 /// The key both stacks draw their sequence numbers with.
+/// A port key: F's key, then G's.
+func port_key() -> [UInt8; 32] {
+    var k: [UInt8; 32] = [0; 32]
+    var i = 0
+    while i < 32 {
+        k[i] = (i * 7 + 5) as UInt8
+        i = i + 1
+    }
+    k
+}
+
 func key() -> [UInt8; 16] {
     var k: [UInt8; 16] = [0; 16]
     var i = 0
@@ -167,6 +179,9 @@ extension Pair {
         let k = key()
         a.tcp_secret(&k)
         b.tcp_secret(&k)
+        let pk = port_key()
+        a.port_secret(&pk)
+        b.port_secret(&pk)
         a.configure(config(ip_a()), &var pa)
         b.configure(config(ip_b()), &var pb)
         let listener = try! b.tcp_listen(7)
@@ -188,6 +203,10 @@ func edges() {
           "no secret, no TCP")
     let k = key()
     a.tcp_secret(&k)
+    check(refused_open(a.tcp_connect(b7, 0, &var pa), OpenError.NoSecret),
+          "no port key, no connection")
+    let pk = port_key()
+    a.port_secret(&pk)
     check(refused_open(a.tcp_connect(b7, 0, &var pa), OpenError.NotConfigured),
           "no address, no connection")
     a.configure(config(ip_a()), &var pa)
@@ -277,19 +296,32 @@ func echo() {
           "nothing was dropped on the way")
 }
 
+/// The initial sequence number the fixed key gives a connection between
+/// `local` and `remote` at `now`.
+func isn_at(local: SocketAddr, remote: SocketAddr, now: UInt64) -> UInt32 {
+    var source = KeyedIsn.unkeyed()
+    let k = key()
+    source.key(&k)
+    source.at(now)
+    source.isn(local, remote)
+}
+
 func lost() {
     // A's SYN is lost on the wire; the timer sends it again.
     var p = Pair.up()
     let b7 = SocketAddr(addr: ip_b(), port: 7)
     let a_id = try! p.a.tcp_connect(b7, 0, &var p.pa)
-    check((try! p.a.tcp_status(a_id)).snd_una == 0xC792_AB23,
+    let sa = try! p.a.tcp_status(a_id)
+    check(sa.local.port >= 49152 &&
+          sa.snd_una == isn_at(sa.local, sa.remote, 0),
           "the initial sequence number, of the four addresses at time 0")
     let _ = p.pump(0)
     let _ = try! p.b.tcp_accept(p.listener)
     // Three connections whose SYNs are all lost: one poll sends all three
     // again, more than the stack's outbox holds at once.
     let c1 = try! p.a.tcp_connect(b7, 10, &var p.pa)
-    check((try! p.a.tcp_status(c1)).snd_una == 0xC313_0D68,
+    let sc = try! p.a.tcp_status(c1)
+    check(sc.snd_una == isn_at(sc.local, sc.remote, 10),
           "the initial sequence number at time 10")
     let c2 = try! p.a.tcp_connect(b7, 10, &var p.pa)
     let c3 = try! p.a.tcp_connect(b7, 10, &var p.pa)
@@ -306,7 +338,8 @@ func lost() {
           p.a.tcp_state(a_id) == State.Established, "and they are answered")
     let b1 = try! p.b.tcp_accept(p.listener)
     let bs = try! p.b.tcp_status(b1)
-    check(bs.remote.port == 49153 && bs.snd_una == 0x8640_1935,
+    check(bs.remote == sc.local &&
+          bs.snd_una == isn_at(bs.local, bs.remote, 1010) + 1,
           "the passive side draws its number at the time the SYN arrives")
 
     check((try! p.a.tcp_status(c1)).rto_ms == HANDSHAKE_RTO_MS,

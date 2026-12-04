@@ -28,8 +28,10 @@
 //! be unpredictable to a host on the link, so the caller keys them from a
 //! source of randomness that is new each boot (`netserve` draws them under
 //! a secret the kernel's generator gives its process). The ports `bind(0)`
-//! and a connect take are not drawn: they are searched upward from the start
-//! of the dynamic range, in the same order each boot.
+//! and a connect take are drawn under the keys `port_secret` gives, as RFC
+//! 6056 asks (a start for UDP's search, an offset and a bucket's count for
+//! TCP's), so they differ from one boot to the next; until it is given
+//! neither takes one (`BindError.NoSecret`, `OpenError.NoSecret`).
 //!
 //! # Time
 //!
@@ -122,6 +124,7 @@ import netstack.icmp
 import netstack.ipv4
 import netstack.udp
 import netstack.isn
+import netstack.siphash
 import netstack.tcp
 import netstack.tcpconn
 import netstack.tcpout
@@ -246,6 +249,12 @@ extension Opened: Equatable {}
 // =============================================================================
 // The stack
 // =============================================================================
+
+/// The bytes of the key `port_secret` takes: two of `isn.KEY_BYTES`.
+public static PORT_KEY_BYTES: Int = 32
+
+static_assert(PORT_KEY_BYTES == 2 * isn.KEY_BYTES,
+              "the port key is F's key and G's")
 
 /// One interface's stack.
 public struct Stack {
@@ -837,6 +846,20 @@ extension Stack {
         self.tcp_isn.key(&key)
     }
 
+    /// Gives the stack the keys its ephemeral ports are drawn under (RFC
+    /// 6056): the first `isn.KEY_BYTES` are F's, which starts UDP's search
+    /// and offsets TCP's, and the next are G's, which picks TCP's bucket and
+    /// starts its count. They should be random and known to no other host.
+    /// Until it has them, `udp_open(0)` and `tcp_connect` answer `NoSecret`.
+    public func port_secret(&var self, key: &[UInt8; PORT_KEY_BYTES]) {
+        let f0 = siphash.le64(&key, 0)
+        let f1 = siphash.le64(&key, 8)
+        self.ports.key(f0, f1)
+        let g0 = siphash.le64(&key, 16)
+        let g1 = siphash.le64(&key, 24)
+        self.tcp.port_keys(f0, f1, g0, g1)
+    }
+
     /// A TCP listener on `port` of this interface's address
     /// (`tcpconn.Table.listen`).
     public func tcp_listen(&var self,
@@ -858,14 +881,14 @@ extension Stack {
     public func tcp_connect<S: Sink>(
             &var self, to: SocketAddr, now: UInt64,
             sink: &var S) -> Result<ConnId, OpenError> {
-        if not self.tcp_isn.is_keyed() {
+        if not self.tcp_isn.is_keyed() || not self.tcp.ports_are_keyed() {
             return OpenError.NoSecret
         }
         guard let cfg = self.settings else { return OpenError.NotConfigured }
         if not cfg.sends_to(to.addr) || cfg.is_broadcast(to.addr) {
             return OpenError.BadAddress
         }
-        let port = self.tcp.ephemeral_port()
+        let port = self.tcp.ephemeral_port(cfg.addr(), to)
         let local = SocketAddr(addr: cfg.addr(), port: port)
         self.tcp_isn.at(now)
         let id = try self.tcp.connect(local, to, now, &var self.tcp_isn,

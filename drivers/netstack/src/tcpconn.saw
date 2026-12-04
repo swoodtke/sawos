@@ -155,12 +155,20 @@ import netstack.addr.{Ipv4Addr, SocketAddr}
 import netstack.bytes.{count_up, elapsed}
 import netstack.ether
 import netstack.ipv4
+import netstack.siphash.{siphash}
 import netstack.tcp
 import netstack.tcp.{ACK, FIN, Header, PSH, RST, SYN, TcpDrop}
-import netstack.udp.{EPHEMERAL_FIRST, EPHEMERAL_LAST}
+import netstack.udp.{EPHEMERAL_FIRST, EPHEMERAL_SPAN}
 
 /// How many connections, listeners included, the table holds.
 public static CONNECTIONS: Int = 8
+
+/// How many counters the ephemeral ports' second hash picks among.
+public static PORT_BUCKETS: Int = 16
+
+/// The bytes the ephemeral ports' hashes are taken over: the local address,
+/// the remote address and the remote port.
+static PORT_TUPLE_BYTES: Int = 10
 
 /// The bytes a connection holds of what it was given to send: sent and
 /// unacknowledged, and not yet sent.
@@ -478,11 +486,6 @@ func send_mss(offered: UInt16?) -> UInt16 {
 func initial_window(smss: UInt16) -> UInt64 {
     let s = smss as UInt64
     if s > 1095 { 3 * s } else { 4 * s }
-}
-
-/// The ephemeral port after `port`, wrapping from the last to the first.
-func after(port: UInt16) -> UInt16 {
-    if port == EPHEMERAL_LAST { EPHEMERAL_FIRST } else { port + 1 }
 }
 
 /// Builds the segment `header` with no data from `src` to `dst` and sends it.
@@ -1690,8 +1693,15 @@ public struct Table {
     private generations: [UInt32; CONNECTIONS],
     /// The least retransmission timeout of every connection.
     private min_rto: UInt64,
-    /// Where the search for an ephemeral port starts.
-    private next_port: UInt16,
+    /// The ephemeral ports' two keys, once they are given: F's picks a
+    /// tuple's offset and G's its bucket.
+    private port_f0: UInt64,
+    private port_f1: UInt64,
+    private port_g0: UInt64,
+    private port_g1: UInt64,
+    private ports_keyed: Bool,
+    /// Each bucket's count of ports tried.
+    private buckets: [UInt64; PORT_BUCKETS],
 }
 
 extension Table {
@@ -1700,7 +1710,32 @@ extension Table {
     public init(min_rto_ms: UInt64) -> Table {
         Table(slots: [Connection.free(); CONNECTIONS],
               generations: [0; CONNECTIONS], min_rto: min_rto_ms,
-              next_port: EPHEMERAL_FIRST)
+              port_f0: 0, port_f1: 0, port_g0: 0, port_g1: 0,
+              ports_keyed: false, buckets: [0; PORT_BUCKETS])
+    }
+
+    /// Gives the table the keys its ephemeral ports are drawn under (RFC
+    /// 6056's algorithm 4): `f0` and `f1` are F's, `g0` and `g1` G's. Each
+    /// bucket's count starts at G's hash of the bucket's index.
+    public func port_keys(&var self, f0: UInt64, f1: UInt64, g0: UInt64,
+                          g1: UInt64) {
+        self.port_f0 = f0
+        self.port_f1 = f1
+        self.port_g0 = g0
+        self.port_g1 = g1
+        self.ports_keyed = true
+        var b = 0
+        while b < PORT_BUCKETS {
+            var message: [UInt8; 8] = [0; 8]
+            message[0] = b as UInt8
+            self.buckets[b] = siphash(g0, g1, &message)
+            b = b + 1
+        }
+    }
+
+    /// Whether the table has its ephemeral port keys.
+    public func ports_are_keyed(&self) -> Bool {
+        self.ports_keyed
     }
 
     /// No connections, with RFC 6298's least timeout, `MIN_RTO_MS`.
@@ -1903,16 +1938,34 @@ extension Table {
         None
     }
 
-    /// A port of the dynamic range no connection or listener uses, searched
-    /// from where the last search stopped. One is found within
+    /// A port of the dynamic range no connection or listener uses, for a
+    /// connection from `local` to `remote` (RFC 6056's algorithm 4). F's hash
+    /// of the three addresses and the remote port gives an offset into the
+    /// range; G's hash picks a bucket, whose count is added to the offset
+    /// and steps once for each port tried. One is found within
     /// `CONNECTIONS + 1` tries: at most `CONNECTIONS` are used.
-    public func ephemeral_port(&var self) -> UInt16 {
-        var candidate = self.next_port
+    public func ephemeral_port(&var self, local: Ipv4Addr,
+                               remote: SocketAddr) -> UInt16 {
+        var tuple: [UInt8; PORT_TUPLE_BYTES] = [0; PORT_TUPLE_BYTES]
+        local.write(&var tuple, 0)
+        remote.addr.write(&var tuple, 4)
+        tuple[8] = (remote.port >> 8) as UInt8
+        tuple[9] = (remote.port & 0xFF) as UInt8
+        let offset = siphash(self.port_f0, self.port_f1, &tuple)
+        let g = siphash(self.port_g0, self.port_g1, &tuple)
+        let bucket = (g % (PORT_BUCKETS as UInt64)) as Int
+        var candidate = self.step_port(offset, bucket)
         while self.uses_port(candidate) {
-            candidate = after(candidate)
+            candidate = self.step_port(offset, bucket)
         }
-        self.next_port = after(candidate)
         candidate
+    }
+
+    /// The port `offset` and `bucket`'s count give, the count stepping on.
+    func step_port(&var self, offset: UInt64, bucket: Int) -> UInt16 {
+        let index = (offset &+ self.buckets[bucket]) % EPHEMERAL_SPAN
+        self.buckets[bucket] = self.buckets[bucket] &+ 1
+        EPHEMERAL_FIRST + (index as UInt16)
     }
 
     /// Moves connection `id`'s send sequence on by `by`, as if that much had

@@ -15,6 +15,7 @@
 // is `pattern` of its offset in the stream, and B's is `b_pattern`.
 
 import netstack.addr.{Ipv4Addr, SocketAddr}
+import netstack.siphash.{siphash}
 import netstack.tcp
 import netstack.tcp.{ACK, FIN, Header, PSH, RST, SYN, TcpDrop}
 import netstack.tcpconn.{
@@ -22,6 +23,32 @@ import netstack.tcpconn.{
     MAX_RTO_MS, MIN_RTO_MS, MIN_SEND_MSS, RECEIVE_BUFFER, SEND_BUFFER,
     SWS_OVERRIDE_MS, SYN_ACK_RETRIES, SYN_RETRIES, SegmentError, SegmentSink,
     State, Status, Table,
+}
+
+/// A table with fixed ephemeral port keys.
+func keyed_ports() -> Table {
+    var t = Table.empty()
+    t.port_keys(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210,
+                0x0F1E_2D3C_4B5A_6978, 0x8796_A5B4_C3D2_E1F0)
+    t
+}
+
+/// The first port RFC 6056's algorithm 4 gives a connection from `local` to
+/// `remote` under `keyed_ports`' keys, worked out from the algorithm's text:
+/// F's hash of the addresses and the remote port is the offset, G's hash of
+/// them picks the bucket, and the bucket starts at G's hash of its index.
+func model_port(local: Ipv4Addr, remote: SocketAddr) -> UInt16 {
+    var tuple: [UInt8; 10] = [0; 10]
+    local.write(&var tuple, 0)
+    remote.addr.write(&var tuple, 4)
+    tuple[8] = (remote.port >> 8) as UInt8
+    tuple[9] = (remote.port & 0xFF) as UInt8
+    let offset = siphash(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210, &tuple)
+    let bucket = siphash(0x0F1E_2D3C_4B5A_6978, 0x8796_A5B4_C3D2_E1F0, &tuple) % 16
+    var index: [UInt8; 8] = [0; 8]
+    index[0] = bucket as UInt8
+    let count = siphash(0x0F1E_2D3C_4B5A_6978, 0x8796_A5B4_C3D2_E1F0, &index)
+    49152 + (((offset &+ count) % 16384) as UInt16)
 }
 
 /// Holds `ok`, naming what failed when it does not.
@@ -1031,14 +1058,30 @@ func calls() {
           taken_id(two.table.accept(eighty)), "each listener its own")
 
     // An ephemeral port is one nothing uses, a closed listener's again.
-    var ports = Table.empty()
     var po = Recorder.fresh()
-    let held = try! ports.listen(49152)
-    check(ports.ephemeral_port() == 49153, "a port in use is skipped")
-    var again = Table.empty()
-    let gone = try! again.listen(49152)
+    var probe = keyed_ports()
+    let first = probe.ephemeral_port(ip_a(), end_b())
+    let next = probe.ephemeral_port(ip_a(), end_b())
+    check(first == model_port(ip_a(), end_b()),
+          "the port is the algorithm's offset and the bucket's first count")
+    check(first >= 49152 && next == first + 1,
+          "one remote takes its bucket's ports in turn")
+    var ports = keyed_ports()
+    let held = try! ports.listen(first)
+    check(ports.ephemeral_port(ip_a(), end_b()) == next,
+          "a port in use is skipped")
+    var again = keyed_ports()
+    let gone = try! again.listen(first)
     let _ = again.close(gone, 0, &var po)
-    check(again.ephemeral_port() == 49152, "a closed one's port is free")
+    check(again.ephemeral_port(ip_a(), end_b()) == first,
+          "a closed one's port is free")
+    var apart = keyed_ports()
+    let elsewhere = SocketAddr(addr: ip_b(), port: 6000)
+    check(apart.ephemeral_port(ip_a(), elsewhere) != first,
+          "another remote starts from another offset")
+    var wide = keyed_ports()
+    let other_local = wide.ephemeral_port(ip_b(), end_b())
+    check(other_local != first, "another local address starts from another offset")
 
     var kept = listening()
     let _ = kept.feed(&from_b(9000, 0, SYN))

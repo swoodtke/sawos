@@ -15,6 +15,7 @@ import netstack.counters.{COUNT_KINDS, Count, Counters, DROP_KINDS, Drop}
 import netstack.ether
 import netstack.icmp
 import netstack.ipv4
+import netstack.siphash.{siphash}
 import netstack.udp
 
 /// Holds `ok`, naming what failed when it does not.
@@ -712,21 +713,45 @@ func udp_datagrams() {
           "and verifies")
 }
 
+/// Where RFC 6056's algorithm 1 starts the `n`th search under `k0`, `k1`: the
+/// range's first port plus the hash of `n`, eight bytes least significant
+/// first, modulo the range's size.
+func start_of(k0: UInt64, k1: UInt64, n: UInt64) -> UInt16 {
+    var m: [UInt8; 8] = [0; 8]
+    var i = 0
+    while i < 8 {
+        m[i] = ((n >> ((8 * i) as UInt64)) & 0xFF) as UInt8
+        i = i + 1
+    }
+    udp.EPHEMERAL_FIRST + ((siphash(k0, k1, &m) % udp.EPHEMERAL_SPAN) as UInt16)
+}
+
 func port_table() {
     var t = udp.PortTable.empty()
+    check(match t.bind(0) {
+              case Err(e) -> e == udp.BindError.NoSecret, case Ok(_) -> false },
+          "no key, no ephemeral port")
+    let k0: UInt64 = 0x0123_4567_89AB_CDEF
+    let k1: UInt64 = 0xFEDC_BA98_7654_3210
+    let first = start_of(k0, k1, 0)
+    let second = start_of(k0, k1, 1)
+    let third = start_of(k0, k1, 2)
+    check(first != second && third < udp.EPHEMERAL_LAST,
+          "the fixed key's first starts differ")
+    t.key(k0, k1)
     check(try! t.bind(7) == 0, "the first socket is id 0")
     check(match t.bind(7) {
               case Err(e) -> e == udp.BindError.InUse(7), case Ok(_) -> false },
           "a port in use")
-    check(try! t.bind(0) == 1 && t.port_of(1) == udp.EPHEMERAL_FIRST,
-          "port 0 takes the first ephemeral port")
-    check(try! t.bind(0) == 2 && t.port_of(2) == udp.EPHEMERAL_FIRST + 1,
-          "and the next takes the next")
-    try! t.bind(udp.EPHEMERAL_FIRST + 2)
-    check(try! t.bind(0) == 4 && t.port_of(4) == udp.EPHEMERAL_FIRST + 3,
-          "an ephemeral port in use is skipped")
+    check(try! t.bind(0) == 1 && t.port_of(1) == first,
+          "port 0 starts where algorithm 1 puts the first search")
+    check(try! t.bind(0) == 2 && t.port_of(2) == second,
+          "and the next search starts at the next draw")
+    try! t.bind(third)
+    check(try! t.bind(0) == 4 && t.port_of(4) == third + 1,
+          "an ephemeral port in use is skipped, upward")
     check(t.lookup(7) == 0 && t.lookup(8) == None, "lookup")
-    check(t.release(1) && t.port_of(1) == None && t.lookup(udp.EPHEMERAL_FIRST) == None,
+    check(t.release(1) && t.port_of(1) == None && t.lookup(first) == None,
           "a release frees the id and the port")
     check(not t.release(1), "a socket released twice")
     check(not t.release(udp.SOCKETS as UInt8), "an id past the table")
@@ -745,14 +770,15 @@ func port_table() {
               case Err(e) -> e == udp.BindError.InUse(7), case Ok(_) -> false },
           "a port in use, full or not")
 
-    // The ephemeral range wraps from its last port to its first.
-    var w = udp.PortTable.empty()
-    var port: UInt16 = 0
-    while port != udp.EPHEMERAL_LAST {
-        let id = try! w.bind(0)
-        port = w.port_of(id)!
-        let _ = w.release(id)
+    // A search that starts on the range's last port, which is bound, goes on
+    // from its first.
+    var key: UInt64 = 0
+    while start_of(key, 0, 0) != udp.EPHEMERAL_LAST {
+        key = key + 1
     }
+    var w = udp.PortTable.empty()
+    w.key(key, 0)
+    try! w.bind(udp.EPHEMERAL_LAST)
     let after = try! w.bind(0)
     check(w.port_of(after) == udp.EPHEMERAL_FIRST, "after the last, the first")
 }

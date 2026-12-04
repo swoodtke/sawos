@@ -17621,7 +17621,7 @@ TEST_CASES = [
                 ("netstack.counters.Counters", ["dropped", "counts"]),
                 ("netstack.icmp.RateLimit", ["last"]),
                 ("netstack.udp.PortTable",
-                 ["bound", "ports", "next_ephemeral"]),
+                 ["bound", "ports", "key0", "key1", "keyed", "searches"]),
                 ("netstack.ipv4.Header", ["ihl_bytes", "total_length"]),
                 ("netstack.udp.Header", ["datagram_length"]),
                 ("netstack.ipv4.Config", ["address", "mask", "router"]),
@@ -17630,7 +17630,8 @@ TEST_CASES = [
                   "unreachable", "ident", "tally", "tcp", "tcp_tally",
                   "tcp_out", "tcp_isn"]),
                 ("netstack.tcpconn.Table",
-                 ["slots", "generations", "min_rto", "next_port"]),
+                 ["slots", "generations", "min_rto", "port_f0", "port_f1",
+                  "port_g0", "port_g1", "ports_keyed", "buckets"]),
                 ("netstack.tcpconn.ConnId", ["slot", "generation"]),
                 ("netstack.tcp.Received", ["data_from", "data_to"]),
                 ("netstack.tcp.TcpCounts", ["dropped"]),
@@ -19268,7 +19269,7 @@ TEST_CASES = [
             "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
             "peer: arp request for 10.0.2.2 from 10.0.2.15 at "
             "52:54:00:12:34:56, answered",
-            "peer: tcp syn from 10.0.2.15:49152 to port 7, answered",
+            "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
             "peer: tcp established",
             "peer: tcp 14 bytes, echoed",
             "peer: tcp fin, answered with fin",
@@ -19321,7 +19322,7 @@ TEST_CASES = [
                        "SOS sockclient: attached, slots 4 and 4",
                        "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 "
                        "dns 10.0.2.3 mtu 1500",
-                       "SOS sockclient: udp socket 0 on port 49152",
+                       "SOS sockclient: udp socket 0 on an ephemeral port",
                        "SOS sockclient: udp echo from 10.0.2.2:7: hello over "
                        "udp",
                        "SOS sockclient: udp closed",
@@ -19330,7 +19331,7 @@ TEST_CASES = [
             "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
             "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
             *NET_SVC_PEER_UP,
-            "peer: udp 14 bytes from 10.0.2.15:49152 to port 7, echoed",
+            "peer: udp 14 bytes from 10.0.2.15:ephemeral to port 7, echoed",
             "peer: closed after 5 frames",
         ],
         "expect_clean_exit": True,
@@ -19357,7 +19358,7 @@ TEST_CASES = [
                        "SOS sockclient: attached, slots 4 and 4",
                        "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 "
                        "dns 10.0.2.3 mtu 1500",
-                       "SOS sockclient: udp socket 0 on port 49152",
+                       "SOS sockclient: udp socket 0 on an ephemeral port",
                        "SOS sockclient: udp echo from 10.0.2.2:7: hello over "
                        "udp",
                        "SOS sockclient: udp closed",
@@ -19366,7 +19367,7 @@ TEST_CASES = [
             "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
             "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
             *NET_SVC_PEER_UP,
-            "peer: udp 14 bytes from 10.0.2.15:49152 to port 7, echoed",
+            "peer: udp 14 bytes from 10.0.2.15:ephemeral to port 7, echoed",
             "peer: closed after 5 frames",
         ],
         "expect_clean_exit": True,
@@ -19387,13 +19388,13 @@ TEST_CASES = [
                        *NET_SVC_UP,
                        NET_SVC_STATIC,
                        "SOS sockclient: attached, slots 4 and 4",
-                       "SOS sockclient: tcp socket 0 on port 49152",
+                       "SOS sockclient: tcp socket 0 on an ephemeral port",
                        "SOS sockclient: tcp read back: hello over tcp",
                        "SOS sockclient: tcp closed",
                        *net_svc_end(0, 0)],
         "expect_peer": [
             *NET_SVC_PEER_UP,
-            "peer: tcp syn from 10.0.2.15:49152 to port 7, answered",
+            "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
             "peer: tcp established",
             "peer: tcp 14 bytes, echoed",
             "peer: tcp fin, answered with fin",
@@ -19418,13 +19419,13 @@ TEST_CASES = [
                        *NET_SVC_UP,
                        NET_SVC_STATIC,
                        "SOS sockclient: attached, slots 4 and 4",
-                       "SOS sockclient: tcp socket 0 on port 49152",
+                       "SOS sockclient: tcp socket 0 on an ephemeral port",
                        "SOS sockclient: tcp read back: hello over tcp",
                        "SOS sockclient: leaving with the connection open",
                        *net_svc_end(1, 0)],
         "expect_peer": [
             *NET_SVC_PEER_UP,
-            "peer: tcp syn from 10.0.2.15:49152 to port 7, answered",
+            "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
             "peer: tcp established",
             "peer: tcp 14 bytes, echoed",
             "peer: tcp reset",
@@ -19487,7 +19488,7 @@ TEST_CASES = [
                        *net_svc_end(1, 1)],
         "expect_peer": [
             *NET_SVC_PEER_UP,
-            "peer: tcp syn from 10.0.2.15:49152 to port 9, refused",
+            "peer: tcp syn from 10.0.2.15:ephemeral to port 9, refused",
             "peer: dns query sawos.test from 10.0.2.15, answered 10.0.2.7",
             "peer: dns query nope.test from 10.0.2.15, no such name",
             "peer: closed after 5 frames",
@@ -19516,7 +19517,7 @@ TEST_CASES = [
                        "SOS svcnet: the driver is gone: the interface is down",
                        "SOS sockclient: attached, slots 4 and 4",
                        "SOS sockclient: the interface is down",
-                       "SOS sockclient: udp socket 0 on port 49152",
+                       "SOS sockclient: udp socket 0 on an ephemeral port",
                        "SOS sockclient: recv with the driver gone: refused: "
                        "Down",
                        "SOS sockclient: tcp_connect with the driver gone: "
@@ -19551,10 +19552,10 @@ TEST_CASES = [
                        NET_SVC_STATIC,
                        "SOS sockclient: attached, slots 4 and 4",
                        "SOS sockclient: tcp listener 0 on port 8080",
-                       "SOS sockclient: udp socket 1 on port 49152",
+                       "SOS sockclient: udp socket 1 on an ephemeral port",
                        "SOS sockclient: the peer dialed 8080",
                        # The aborted connection's id, free again.
-                       "SOS sockclient: udp socket 2 on port 49153",
+                       "SOS sockclient: udp socket 2 on an ephemeral port, not socket 1's",
                        # It, and the listener when the client went.
                        *net_svc_end(2, 0)],
         "expect_peer": [
@@ -19618,7 +19619,7 @@ TEST_CASES = [
             "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
             "peer: arp request for 10.0.2.2 from 10.0.2.15 at "
             "52:54:00:12:34:56, answered",
-            "peer: tcp syn from 10.0.2.15:49152 to port 9, answered",
+            "peer: tcp syn from 10.0.2.15:ephemeral to port 9, answered",
             "peer: tcp established",
             "peer: tcp segment at byte 1024 dropped",
             "peer: tcp byte 1024 sent again after three duplicate "

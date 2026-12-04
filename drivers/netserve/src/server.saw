@@ -89,7 +89,7 @@ import sockproto
 import sockproto.{Accepted, Frame, InterfaceStatus, Opened, RingCounts, SockBody,
                   SockStatus, MAX_SOCKETS, SLOT_BYTES, datagram, put_datagram_header}
 import netstack.{CallError, Config, ConnId, Delivery, Ipv4Addr, MacAddr, OpenError, Sink,
-                 SinkError, SocketAddr, Stack, MAX_UDP_DATA}
+                 SinkError, SocketAddr, Stack, MAX_UDP_DATA, PORT_KEY_BYTES}
 import netstack.bytes.{count_up, put_bytes}
 import netstack.dhcp
 import netstack.dns
@@ -135,11 +135,15 @@ public static DNS_TRIES: UInt32 = 3
 
 /// The bytes of the secret a server is made with: the first `KEY_BYTES` key
 /// the stack's TCP sequence numbers, the next `KEY_BYTES` key the server's
-/// own draws. Two keys, because an ISN's hash and a draw are the same
-/// function on inputs of one length, and one key would tie them.
-public static SECRET_BYTES: Int = 32
+/// own draws, and the last `PORT_KEY_BYTES` key the stack's ephemeral ports.
+/// Separate keys, because an ISN's hash and a draw are the same function on
+/// inputs of one length, and one key would tie them.
+public static SECRET_BYTES: Int = 2 * KEY_BYTES + PORT_KEY_BYTES
 
-static_assert(SECRET_BYTES == 2 * KEY_BYTES, "the secret is the ISN key and the draw key")
+/// Where the port key begins in the secret.
+static PORT_KEY_AT: Int = 2 * KEY_BYTES
+
+static_assert(SECRET_BYTES == 64, "the secret is the ISN, draw and port keys")
 
 /// The ports a query draws before it takes the next free one.
 static PORT_DRAWS: Int = 8
@@ -772,8 +776,9 @@ extension Server<M: Shared, L: Link> {
     /// A server for the interface `mac` of `mtu`, on the driver's ring `dev`
     /// whose doorbells are `link`, for `clients` connections, its address to
     /// come by `setup`. `secret` is random bytes known to no other host: its
-    /// first half keys the stack's TCP sequence numbers and its second half
-    /// the server's draws (`SECRET_BYTES`). Nothing is sent before `start`.
+    /// first 16 bytes key the stack's TCP sequence numbers, the next 16 the
+    /// server's draws and the last 32 the stack's ephemeral ports
+    /// (`SECRET_BYTES`). Nothing is sent before `start`.
     ///
     /// `dev`'s slots are at most `SLOT` bytes; larger is a caller's bug, and
     /// panics.
@@ -790,6 +795,13 @@ extension Server<M: Shared, L: Link> {
             k = k + 1
         }
         stack.tcp_secret(&isn_key)
+        var port_key: [UInt8; PORT_KEY_BYTES] = [0; PORT_KEY_BYTES]
+        k = 0
+        while k < PORT_KEY_BYTES {
+            port_key[k] = secret[PORT_KEY_AT + k]
+            k = k + 1
+        }
+        stack.port_secret(&port_key)
         var list = Vector<Client<M>>()
         var incoming = Vector<Incoming>()
         var i = 0
@@ -1335,6 +1347,7 @@ extension Server<M: Shared, L: Link> {
             return match error {
                 case InUse(_) -> refuse(&var body, SockStatus.InUse),
                 case Full -> refuse(&var body, SockStatus.NoRoom),
+                case NoSecret -> refuse(&var body, SockStatus.Down),
             }
         }
         guard let id = self.clients[conn].free_id() else {

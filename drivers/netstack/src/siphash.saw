@@ -1,0 +1,80 @@
+//! SipHash-2-4, a keyed function meant for short inputs: the stack's one
+//! source of numbers that must not be guessed. The stack has no randomness
+//! of its own, so every such number is this function of a message under a
+//! key the caller gives (`isn` for sequence numbers, `udp` and `tcpconn` for
+//! ephemeral ports).
+
+/// `x` rotated left by `n` bits.
+func rotl(x: UInt64, n: UInt64) -> UInt64 {
+    (x << n) | (x >> (64 - n))
+}
+
+/// The eight bytes of `bytes` from `at`, least significant first.
+public func le64(bytes: &[UInt8], at: Int) -> UInt64 {
+    var v: UInt64 = 0
+    var i = 7
+    while i >= 0 {
+        v = (v << 8) | (bytes[at + i] as UInt64)
+        i = i - 1
+    }
+    v
+}
+
+/// SipHash's four words of state.
+struct Sip {
+    v0: UInt64,
+    v1: UInt64,
+    v2: UInt64,
+    v3: UInt64,
+}
+
+extension Sip {
+    func round(&var self) {
+        self.v0 = self.v0 &+ self.v1
+        self.v1 = rotl(self.v1, 13) ^ self.v0
+        self.v0 = rotl(self.v0, 32)
+        self.v2 = self.v2 &+ self.v3
+        self.v3 = rotl(self.v3, 16) ^ self.v2
+        self.v0 = self.v0 &+ self.v3
+        self.v3 = rotl(self.v3, 21) ^ self.v0
+        self.v2 = self.v2 &+ self.v1
+        self.v1 = rotl(self.v1, 17) ^ self.v2
+        self.v2 = rotl(self.v2, 32)
+    }
+
+    /// Takes in one word of the message: two rounds.
+    func absorb(&var self, m: UInt64) {
+        self.v3 = self.v3 ^ m
+        self.round()
+        self.round()
+        self.v0 = self.v0 ^ m
+    }
+}
+
+/// SipHash-2-4 of `message` under the key `k0`, `k1` (the key's first eight
+/// bytes and its last, each least significant first).
+public func siphash(k0: UInt64, k1: UInt64, message: &[UInt8]) -> UInt64 {
+    var s = Sip(v0: k0 ^ 0x736F_6D65_7073_6575, v1: k1 ^ 0x646F_7261_6E64_6F6D,
+                v2: k0 ^ 0x6C79_6765_6E65_7261, v3: k1 ^ 0x7465_6462_7974_6573)
+    let n = message.len()
+    var at = 0
+    while at + 8 <= n {
+        s.absorb(le64(&message, at))
+        at = at + 8
+    }
+    // The last word: the bytes left over, and the message's length in its
+    // top byte.
+    var last: UInt64 = ((n & 0xFF) as UInt64) << 56
+    var i = 0
+    while at + i < n {
+        last = last | ((message[at + i] as UInt64) << ((8 * i) as UInt64))
+        i = i + 1
+    }
+    s.absorb(last)
+    s.v2 = s.v2 ^ 0xFF
+    s.round()
+    s.round()
+    s.round()
+    s.round()
+    s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}

@@ -7,8 +7,8 @@
 // A is 02:00:00:00:00:0a at 10.0.0.1, B is 02:00:00:00:00:0b at 10.0.0.2, on
 // 10.0.0.0/24.
 
-import netstack.{Config, Count, DROP_KINDS, Delivery, Drop, Ipv4Addr, MacAddr, Sink,
-                 SinkError, SocketAddr, Stack}
+import netstack.{BindError, Config, Count, DROP_KINDS, Delivery, Drop, Ipv4Addr, MacAddr,
+                 Sink, SinkError, SocketAddr, Stack}
 import netstack.arp
 import netstack.bytes.{put_bytes}
 
@@ -153,11 +153,29 @@ func dropped(s: &Stack, reason: Drop, n: UInt32) -> Bool {
     false
 }
 
+/// A port key: F's key, then G's.
+func port_key() -> [UInt8; 32] {
+    var k: [UInt8; 32] = [0; 32]
+    var i = 0
+    while i < 32 {
+        k[i] = (i * 7 + 5) as UInt8
+        i = i + 1
+    }
+    k
+}
+
 func main() {
     var a = Stack(mac: mac_a())
     var b = Stack(mac: mac_b())
     var pa = Port.fresh()
     var pb = Port.fresh()
+    check(match a.udp_open(0) {
+              case Err(e) -> e == BindError.NoSecret, case Ok(_) -> false },
+          "no port key, no ephemeral socket")
+    check((try! a.udp_open(9)).port == 9, "a named port needs no key")
+    let pk = port_key()
+    a.port_secret(&pk)
+    b.port_secret(&pk)
 
     // Each announces itself; an announcement is a request for no one, so it
     // teaches the other nothing and is counted as unsolicited.
@@ -193,6 +211,7 @@ func main() {
     // back what it got to whoever sent it.
     let server = try! b.udp_open(7)
     let client = try! a.udp_open(0)
+    check(client.port >= 49152, "an ephemeral socket's port is in the dynamic range")
     let hello: [UInt8; 5] = [0x68, 0x65, 0x6C, 0x6C, 0x6F]
     try! a.udp_send(client.id, SocketAddr(addr: ip_b(), port: 7), &hello, 20, &var pa)
     check(pump(&var a, &var pa, &var b, &var pb, 20) == 1, "one datagram, no ARP")

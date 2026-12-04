@@ -19,6 +19,7 @@
 import netstack.addr.{Ipv4Addr}
 import netstack.bytes.{be16, checksum, put16, sum16, sum_word, verifies}
 import netstack.counters.{Drop}
+import netstack.siphash.{siphash}
 import netstack.ipv4.{Protocol}
 
 /// The header's bytes.
@@ -28,6 +29,12 @@ public static HEADER_BYTES: Int = 8
 /// dynamic range.
 public static EPHEMERAL_FIRST: UInt16 = 49152
 public static EPHEMERAL_LAST: UInt16 = 65535
+
+/// How many ports the dynamic range holds.
+public static EPHEMERAL_SPAN: UInt64 = 16384
+
+static_assert(EPHEMERAL_SPAN == (EPHEMERAL_LAST - EPHEMERAL_FIRST) as UInt64 + 1,
+              "the span is the dynamic range's size")
 
 /// How many sockets may be bound at once. A socket's id is below it.
 public static SOCKETS: Int = 16
@@ -112,6 +119,9 @@ public enum BindError {
     case InUse(port: UInt16),
     /// Every socket is in use.
     case Full,
+    /// No key was given for the ephemeral ports, so a bind to port 0 has
+    /// nothing to draw from. Only a stack answers this.
+    case NoSecret,
 }
 
 @synthesize
@@ -123,6 +133,7 @@ extension BindError {
         match self {
             case InUse(_) -> "the port is in use",
             case Full -> "every socket is in use",
+            case NoSecret -> "no secret for the ephemeral ports",
         }
     }
 }
@@ -139,15 +150,31 @@ extension BindError: Error {}
 public struct PortTable {
     private bound: [Bool; SOCKETS],
     private ports: [UInt16; SOCKETS],
-    /// Where the search for an ephemeral port starts.
-    private next_ephemeral: UInt16,
+    /// The key an ephemeral search's start is drawn under, once it has one.
+    private key0: UInt64,
+    private key1: UInt64,
+    private keyed: Bool,
+    /// How many searches have started: the message each start is drawn from.
+    private searches: UInt64,
 }
 
 extension PortTable {
     /// No sockets.
     public static func empty() -> PortTable {
         PortTable(bound: [false; SOCKETS], ports: [0; SOCKETS],
-                  next_ephemeral: EPHEMERAL_FIRST)
+                  key0: 0, key1: 0, keyed: false, searches: 0)
+    }
+
+    /// Gives the table the key its ephemeral searches start from.
+    public func key(&var self, k0: UInt64, k1: UInt64) {
+        self.key0 = k0
+        self.key1 = k1
+        self.keyed = true
+    }
+
+    /// Whether the table has its key.
+    public func is_keyed(&self) -> Bool {
+        self.keyed
     }
 
     /// Binds a socket to `port`, or to an ephemeral port for 0, and answers
@@ -155,6 +182,9 @@ extension PortTable {
     public func bind(&var self, port: UInt16) -> Result<UInt8, BindError> {
         if self.lookup(port) != None {
             return BindError.InUse(port)
+        }
+        if port == 0 && not self.keyed {
+            return BindError.NoSecret
         }
         var id = 0
         while id < SOCKETS && self.bound[id] {
@@ -200,15 +230,24 @@ extension PortTable {
         self.ports[i]
     }
 
-    /// The next free port of the dynamic range, from where the last search
-    /// stopped. A free one is found within `SOCKETS + 1` tries: at most
-    /// `SOCKETS` are bound.
+    /// A free port of the dynamic range (RFC 6056's algorithm 1): the search
+    /// starts at a port drawn under the key from the count of searches so
+    /// far, and walks up from there. A free one is found within `SOCKETS + 1`
+    /// tries: at most `SOCKETS` are bound.
     func ephemeral(&var self) -> UInt16 {
-        var candidate = self.next_ephemeral
+        var message: [UInt8; 8] = [0; 8]
+        var i = 0
+        while i < 8 {
+            let shift = (8 * i) as UInt64
+            message[i] = ((self.searches >> shift) & 0xFF) as UInt8
+            i = i + 1
+        }
+        self.searches = self.searches &+ 1
+        let drawn = siphash(self.key0, self.key1, &message) % EPHEMERAL_SPAN
+        var candidate = EPHEMERAL_FIRST + (drawn as UInt16)
         while self.lookup(candidate) != None {
             candidate = after(candidate)
         }
-        self.next_ephemeral = after(candidate)
         candidate
     }
 }
