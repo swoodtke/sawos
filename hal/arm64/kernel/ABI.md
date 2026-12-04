@@ -3,7 +3,8 @@
 What the SOS kernel needs from its architecture, and nothing more. This
 directory implements the same list `hal/riscv32/kernel/ABI.md` states, for
 Profile B (spec §5b): kernel at EL1, processes at EL0, QEMU `virt` with
-`-cpu cortex-a53`. The kernel above it does not change, and
+`-cpu neoverse-v1`, which has `FEAT_RNG`, the kernel's seed source. The
+kernel above it does not change, and
 `tools/sos_runner.py` checks that by scanning `kernel/core/` for architecture
 names and failing the run if it finds one.
 

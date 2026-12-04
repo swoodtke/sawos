@@ -1,6 +1,6 @@
 /* SOS boot shim and exception vectors: arm64, QEMU `virt`, EL1.
  *
- * QEMU (`-M virt -cpu cortex-a53 -kernel sos.elf`) loads the ELF at RAM base
+ * QEMU (`-M virt -cpu neoverse-v1 -kernel sos.elf`) loads the ELF at RAM base
  * 0x4000_0000 and starts the CPU at EL1: there is no EL3 firmware and no EL2
  * hypervisor, so there is nothing to drop down from. `.text.boot` (this file)
  * is placed first by virt.ld, so the ELF entry is the reset target.

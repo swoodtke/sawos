@@ -13,6 +13,10 @@ whose operand must be an assembly-time immediate, and a linker symbol.
 
 Each half is split again along the board line, and this document describes the
 seam rather than the files. The surface below is reached as `hal.<name>`.
+The machine is QEMU `virt` with `-cpu rv32,zkr=on`: the kernel seeds its
+generator from the Zkr `seed` CSR, which the default CPU does not have, and
+needs it. (`hal/arm64/kernel/ABI.md` says the same of `FEAT_RNG`.)
+
 Everything true of riscv32 rather than of QEMU `virt` — the trap frame, PMP, the
 cause decoding, the syscall accessors, the linker seams, the trap entry, the
 `ecall` stub — lives once in `hal/riscv32-common/` and is shared with

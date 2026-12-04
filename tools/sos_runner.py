@@ -1308,7 +1308,7 @@ ARCHES = [
         # from root by saying nothing about them.
         "tier": TIER_ISOLATED,
         # `-bios none`: no OpenSBI, the kernel IS the reset target.
-        "qemu_args": ["-M", "virt", "-bios", "none"],
+        "qemu_args": ["-M", "virt", "-bios", "none", "-cpu", "rv32,zkr=on"],
         # The virtio-mmio bus a network device is placed at (`-device ...,
         # bus=virtio-mmio-bus.N`): the last transport, which is the board's
         # `VIRTIO7` (`hal/riscv32/board.toml`).
@@ -1374,12 +1374,14 @@ ARCHES = [
         # Page tables: the kernel lives under TTBR1 and a process reaches
         # exactly what its own tables map (isolation by absence).
         "tier": TIER_ISOLATED,
-        # `-cpu cortex-a53`: ubiquitous, EL1 well-exercised. `-semihosting` is
+        # `-cpu neoverse-v1`: an ARMv8.4 core with `FEAT_RNG`, which the
+        # kernel's seed source reads, and EL1 as well exercised as any.
+        # `-semihosting` is
         # what makes SYS_EXIT carry a status code (see hal/arm64/kernel/sink.c
         # for why not PSCI). `gic-version=2` is pinned rather than defaulted:
         # the HAL programs a v2 controller, and a newer emulator changing its
         # default would swap the hardware under a kernel that cannot say so.
-        "qemu_args": ["-M", "virt,gic-version=2", "-cpu", "cortex-a53",
+        "qemu_args": ["-M", "virt,gic-version=2", "-cpu", "neoverse-v1",
                       "-semihosting"],
         # The virtio-mmio bus a network device is placed at: the first
         # transport of the page the board's `VIRTIO24` is
@@ -1478,7 +1480,7 @@ ARCHES = [
         # The same machine, so the same everything the machine decides.
         "triple": "riscv32-unknown-none-elf",
         "qemu": "qemu-system-riscv32",
-        "qemu_args": ["-M", "virt", "-bios", "none"],
+        "qemu_args": ["-M", "virt", "-bios", "none", "-cpu", "rv32,zkr=on"],
         "net_bus": 7,
         "cc_args": ["-march=rv32imac_zicsr", "-mabi=ilp32"],
         "features": "+m,+a,+c",

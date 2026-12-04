@@ -4040,9 +4040,9 @@ SOS targets two first-class profiles, both QEMU-runnable for a fast dev loop:
   the work, so the kernel and the finisher are protected by never being granted,
   and a device such as the UART is reachable only through an `IoMemory` window a
   process was given (§2.5). QEMU runs it as
-  `qemu-system-riscv32 -M virt -bios none` at RAM base 0x8000_0000, and the
-  machine stops through `sifive_test` (0x5555 = exit 0).
-- **Profile B — MMU**: arm64 (aarch64), QEMU `virt` (`-cpu cortex-a53`).
+  `qemu-system-riscv32 -M virt -bios none -cpu rv32,zkr=on` at RAM base
+  0x8000_0000, and the machine stops through `sifive_test` (0x5555 = exit 0).
+- **Profile B — MMU**: arm64 (aarch64), QEMU `virt` (`-cpu neoverse-v1`).
   Kernel at EL1, processes at EL0, real per-process page-table address
   spaces (§5.5). 64-bit. (arm64 moots the RISC-V S-mode/SBI question: QEMU
   enters EL1 directly; no firmware protocol is needed for M1-class work.)
@@ -4129,8 +4129,9 @@ profile of §5b.1 — three gate runs — and any run failing is red.
   thread's state and installs the incoming one's. §7 has the switch path.
   Semihosting (`SYS_EXIT`), not PSCI, stops the machine: PSCI
   `SYSTEM_OFF` always exits 0, and the harness asserts on exit status.
-  Cortex-A53 is ARMv8.0 and has no LSE atomics; `ldxr`/`stxr` exclusives cover
-  everything the kernel and `SpinLock` need.
+  The kernel is built for ARMv8.0, which has no LSE atomics, so the
+  `ldxr`/`stxr` exclusives cover everything the kernel and `SpinLock` need,
+  whatever the CPU offers.
 - The kernel's hex output follows the target's word width.
 
 ### 5b.1 The protection tier, and the word the platform advertises
