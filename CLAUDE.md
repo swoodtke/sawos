@@ -162,12 +162,34 @@ named.
 ## Testing
 ```bash
 make sos-test        # tools/sos_runner.py: builds the kernel and root,
-                     # stitches them, boots three profiles under QEMU —
-                     # riscv32, arm64 and riscv32-flat. The full suite.
+                     # stitches them, and runs three profiles under QEMU —
+                     # riscv32, arm64 and riscv32-flat. Every case boots on
+                     # riscv32 and arm64; riscv32-flat boots its smoke list.
+make sos-test-full   # the same with every case booted on riscv32-flat too
 ```
+
+**The suite's shape.** The full suite is riscv32 (the 32-bit target) and
+arm64 (the 64-bit one): every case boots on both. The other platforms run a
+smoke, a named list in `tools/sos_runner.py` (`FLAT_SMOKE`, `S3_SMOKE`,
+`R8_SMOKE`; each list's comment says what it holds): one case through each
+hardware-specific path (boot, trap entry, a syscall on each object kind, IPC,
+the timer and preemption, interrupts, each fault kind, process create and
+kill, the stack peak, the board's devices), the cases that exist for that
+platform alone, and a case for each failure only that platform's run has
+caught. Every other case is built and linked for the smoke platform (its
+packages, its kernel, its image and the checks on the linked image) and not
+booted, so a compile error, a code-generation failure or an image that does
+not fit still stops the run there; the report says how many were linked only.
+`--case NAME` boots the named cases on any platform, in or out of its list,
+and `--full` (`make sos-test-full`, `make sos-smoke-esp32s3-full`) boots every
+case everywhere. A case that exists for a smoke platform alone is on its list
+by being outside the gate's case names (`_s3_boots`); a new S3-only case boots
+without being listed, and a gate case belongs on a list only when it is the
+one that covers a hardware path there.
 The runner does not build images itself: `tools/sosimage/` does. The runner
 builds Blade, points `.sawlang` at the resolved checkout, builds the builder
-(`blade build --force` in `tools/sosimage/`), and in a full `make sos-test`
+(`blade build --force` in `tools/sosimage/`), and in an unnarrowed
+`make sos-test`
 runs its own tests (`blade test` there: the description readers' refusals, the
 region table's and slab block's bytes, an image's limits and each refusal of
 them, the in-place check, the slab-region check, and every board, process
@@ -304,9 +326,9 @@ SAWLANG_ROOT=/path/to/sawlang python3 tools/sos_runner.py \
 A `SAWLANG_ROOT` run skips the pin's version check, so it builds with whatever
 compiler that checkout holds, which may not be the one the server's `fetch` run
 uses.
-The sawtracker server runs the full suite. `.sawtracker/tests.json` runs
-`make sos-test sos-smoke-esp32s3` on every SO patch, and a
-merge needs a green run. The server rebases a patch onto current main before
+The sawtracker server runs the suite. `.sawtracker/tests.json` runs
+`make sos-test sos-smoke-esp32s3` on every SO patch, through
+`tools/suite_lock.sh`, and a merge needs a green run. The server rebases a patch onto current main before
 its run.
 `sawtracker patch log PATCH` prints the run's transcript; the header's
 `sawlang:` line names the resolution step that answered, and a run at the pin
@@ -336,6 +358,10 @@ on the gate's machine (QEMU with the esp32s3 machine, esp-clang and its
 `ld.lld`), and it is not part of `sos-test`. Its cases are the gate's harness
 kernels on hand-assembled payloads from `tests/xtensa/`, and gate cases with
 real processes, whose packages carry a `[sos.xtensa-esp-unknown-elf]` section.
+It boots every case that exists for the part alone (clock, PSRAM, flash and
+keys, the console UART, GPIO, PWM, windowed and floating-point state) and the
+gate's cases that `S3_SMOKE` names, and on the R8 board the PSRAM family and
+`R8_SMOKE`; the rest are built, linked and checked and not booted.
 `--case` narrows it as it does the gate. A case's `stdin` is typed at UART0 as
 the gate's typist types at its boards (`_boot_esp32s3`), and `stdin_after`
 holds the typing until the console has printed that text.
@@ -410,7 +436,12 @@ QEMU-suite invocations serialize through a mkdir lock at
 path from sawlang's `saw-suite-lock`, so the two repos' gates never queue
 on each other. Same protocol as sawlang's: acquire + gate + release in
 foreground steps, never background the wait or the gate, clear only
-verified-dead.
+verified-dead. `tools/suite_lock.sh COMMAND...` takes the lock, runs the
+command and releases it. It clears the lock only when its `owner` file names
+a pid that is dead; a lock with no `owner` is waited on, and a person clears it
+once it is verified dead. The server's run goes through it (`.sawtracker/tests.json`'s command is
+`tools/suite_lock.sh make sos-test sos-smoke-esp32s3`), so a local run and the
+server's queue on one lock.
 
 ## Workflow
 - The lead writes a brief for each unit as a sawtracker issue.

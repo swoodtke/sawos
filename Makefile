@@ -7,9 +7,16 @@
 # Building the kernel needs a sawlang checkout (SAWLANG_ROOT or the fetch): a
 # $PATH sawc alone cannot supply the `imgformat` package's sources.
 
+# Every case on riscv32 and arm64, and each smoke platform's list on
+# riscv32-flat; the rest of that profile's cases are built and linked only.
 .PHONY: sos-test
 sos-test:
 	@python3 tools/sos_runner.py
+
+# Every case booted on every profile, riscv32-flat included.
+.PHONY: sos-test-full
+sos-test-full:
+	@python3 tools/sos_runner.py --full
 
 # Not gating: the ESP32-C3 board smoke — bringup + memory config only. Its
 # cases are `c3_cases` in tools/sos_runner.py. The C3 has no atomic
@@ -36,3 +43,8 @@ sos-smoke-esp32c3:
 .PHONY: sos-smoke-esp32s3
 sos-smoke-esp32s3:
 	@python3 tools/sos_runner.py --board esp32s3
+
+# Every case booted on the ESP32-S3 and its R8 board, not the smoke's list.
+.PHONY: sos-smoke-esp32s3-full
+sos-smoke-esp32s3-full:
+	@python3 tools/sos_runner.py --board esp32s3 --full

@@ -52,6 +52,14 @@ artifact.
 
 `--arch <name>` runs one architecture, for development; the gate runs all.
 
+The full suite is riscv32 and arm64, the 32-bit and the 64-bit target, where
+every case boots. riscv32-flat, the ESP32-S3 and its R8 board run a smoke: the
+cases their lists name boot (`FLAT_SMOKE`, `S3_SMOKE`, `R8_SMOKE`, and on the
+S3 every case that exists for the part alone), and every other case is built
+and linked and not booted, so what a build can catch is caught on every
+platform. `--case` boots the cases it names anywhere and `--full` boots every
+case on every platform.
+
 `-j N` runs N package builds, and then N cases, at a time. It defaults to one
 job per performance core (`_default_jobs`): the parallelism tracks the P-cores
 rather than the core count, because a QEMU boot parked on an efficiency core is
@@ -1281,6 +1289,137 @@ QEMU_TIMEOUT_S = 10
 # flat tier disclaims protecting memory, the kernel's included, from a process.
 TIER_ISOLATED = "isolated"
 TIER_FLAT = "flat"
+
+# The full suite runs on riscv32 and arm64, the 32-bit and the 64-bit target.
+# The other platforms run a smoke: the cases named for them here (the flat
+# profile's below, the ESP32-S3's and the R8's in `_esp32s3_smoke`) boot, and
+# every other case is built and linked for the platform and not booted, so a
+# compile error, a code-generation failure or an image that does not fit is
+# caught there as it is on the full profiles. `--case` boots any case it
+# names on any platform, and `--full` boots every one.
+#
+# Each list holds, for the hardware the platform has of its own:
+#   * one case through each hardware-specific path (boot, trap entry, a
+#     syscall on each object kind, IPC, the timer and preemption, interrupts,
+#     each fault kind, process create and kill, the stack peak, the board's
+#     devices);
+#   * the cases that exist for that platform alone;
+#   * a case for each failure only that platform's run has caught.
+# A case that is not on its platform's list is on the full profiles, which
+# run it with the same kernel and the same package.
+#
+# The flat profile is the riscv32 board with its protection seam overridden:
+# a process reaches every address, so what a case asserts there is the
+# syscall path (handles, rights, quotas, lifetimes) and the seam's own
+# mapping, pool and donation arms, over the same hardware as riscv32's.
+FLAT_SMOKE = [
+    # boot
+    "no_root_image", "root_image_load", "root_server_boot",
+    # trap entry and the syscall gate
+    "trap_fault", "umode_syscall", "umode_bad_calls",
+    # a syscall on each object kind: Thread, Event, Pipe, Timer, Clock,
+    # Pool, Memory and Mapping, IoMemory, Interrupt (below), Process,
+    # Waiter, Lock
+    "thread_basics", "event_basics", "pipe_basics", "timer_oneshot",
+    "clock_basics", "pool_allocate", "pool_ops", "map_basics",
+    "map_into_child", "iomemory_carve", "process_lifecycle",
+    "deadline_waiter", "lock", "handle_remint", "quota_exceeded",
+    # IPC
+    "pipe_pingpong", "pipe_call_abandon",
+    # the timer and preemption; `timer_interval` is the one case that
+    # failed on this profile alone
+    "timer_tick", "timer_interval", "timer_masked_in_kernel",
+    "preempt_tick", "thread_preempt", "tick_spinner", "levels",
+    # interrupts
+    "external_irq", "interrupt_give", "irq_early_ack",
+    # each fault kind
+    "death_fault", "console_fault", "grow_faults", "thread_entry_not_exec",
+    "copy_from_code_refused",
+    # process create and kill
+    "death_notify", "process_kill", "kill_churn", "kill_runnable",
+    # the stack peak
+    "stack_peak_process_kill", "stack_peak_pipe_pingpong",
+    "stack_peak_kill_churn",
+    # the board's devices: the console UART, a driver over its window, the
+    # stock root, a network device
+    "uart_echo_ns16550", "child_echo_ns16550", "uart_service_ns16550",
+    "console_service", "console_print", "console_panic", "stock_root",
+    "launch_all", "virtio_probe", "net_ping",
+    # images placed in place, limits, and the descriptions the runner
+    # builds twice (`FROM_FILES`)
+    "root_image_in_place", "image_held", "image_limits", "board_limits",
+    "process_walk",
+    # the protection seam: sharing, the write-xor-execute refusal, donation
+    "share_double_map", "map_wx_refused", "slab_donate", "process_donate",
+    # the runtime's heap and entry, and the random source
+    "main_start", "heap_grow", "random_api",
+]
+
+# The smoke list of each profile that runs one, by profile name.
+SMOKE_LISTS = {"riscv32-flat": FLAT_SMOKE}
+
+# The ESP32-S3 smoke boots every case that exists for the part alone (the
+# harness kernels and the S3's own process cases: clock, PSRAM, flash, keys,
+# the console UART, GPIO, PWM, windowed and floating-point state), every case
+# of the `psram_*` family on the R8, and, of the gate's cases that run here
+# too, the ones listed. The gate's cases are the thinned ones: a case with the
+# name of one of the gate's, or of one of its `_r8` variants, boots only when
+# a list names it, and is otherwise built and linked.
+S3_SMOKE = [
+    # boot, trap entry and the syscall gate: the harness kernels
+    "root_server_boot", "trap_fault", "umode_syscall",
+    # the timer and preemption, interrupts, the console window
+    "timer_tick", "timer_masked_in_kernel", "preempt_tick", "external_irq",
+    "console_held", "console_fault", "timer_oneshot", "thread_preempt",
+    "tick_spinner", "interrupt_give", "levels",
+    # a syscall on each object kind: Thread, Pipe, Lock, Process, Pool,
+    # Memory, Mapping, IoMemory, Waiter
+    "thread_basics", "pipe_pingpong", "lock_word", "lock_owner",
+    "process_lifecycle", "pool_ops", "memory_extend", "map_into_child",
+    "iomemory_carve", "deadline_waiter",
+    # IPC through a hardware-specific path: a wait that parks
+    "pipe_taken",
+    # each fault kind
+    "death_fault", "grow_faults", "thread_entry_not_exec",
+    "copy_from_code_refused",
+    # process create and kill
+    "kill_churn", "kill_runnable", "death_record",
+    # the stack peak
+    "stack_peak_kill_churn", "stack_peak_pipe_pingpong",
+    "stack_peak_tick_spinner",
+    # the board's devices: the console UART and its panics, the stock root,
+    # the random source
+    "console_service", "console_print", "console_panic", "stock_root",
+    "launch_all", "random_api",
+    # images placed in the flash's windows, limits, the runtime's entry and
+    # heap
+    "image_held", "data_init", "image_limits", "board_limits", "main_start",
+    "start_print", "heap_grow", "section", "thread_run",
+]
+
+# The R8 board's own boots: the gate's cases that run again with the PSRAM up
+# (`_r8`), where its memory is the part under test. The PSRAM harnesses, the
+# stress (`psram_stress`, `psram_stress_no_tick`) and the stock heap in it
+# are not thinned and boot whatever this list says.
+R8_SMOKE = [
+    "thread_basics_r8", "thread_preempt_r8", "lock_word_r8", "lock_owner_r8",
+    "pipe_pingpong_r8", "process_lifecycle_r8", "death_fault_r8",
+    "kill_churn_r8", "tick_spinner_r8", "timer_oneshot_r8", "pool_ops_r8",
+    "memory_extend_r8", "map_into_child_r8", "image_held_r8", "heap_grow_r8",
+    "heap_share_r8", "stack_peak_kill_churn_r8",
+    # a fault taken on a windowed spill and fill, with code and stack in the
+    # PSRAM's reach
+    "windowed_spill_fault4_r8", "windowed_fill_fault4_r8",
+]
+
+
+def _s3_boots(name):
+    """Whether the ESP32-S3 smoke boots the case. The gate's cases and their
+    `_r8` variants are the thinned ones; every other case exists for the
+    board alone."""
+    gate = {c["name"] for c in TEST_CASES}
+    thinned = name in gate or name.endswith("_r8")
+    return not thinned or name in S3_SMOKE or name in R8_SMOKE
 
 # A case's `limits` when it asks for its board's defaults: the `[limits.default]`
 # of the profile's `hal/<name>/board.toml`, as an image that states no limits
@@ -22040,8 +22179,14 @@ def _stack_peak_lines(case, out):
 
 
 def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
-              selected_cases, jobs):
+              selected_cases, jobs, smoke=None):
     """Build and run every case for one architecture. Returns (passed, failed).
+
+    `smoke` is the set of case names this profile boots, or None to boot
+    every case. A case outside it is built and linked all the same (its
+    packages, its kernel, its image, the checks on the linked image) and is
+    not booted; a build failure is that case's failure. A case that asserts
+    the build's refusal ends at the build whatever `smoke` says, so it runs.
 
     `builder` is the image builder's binary, or None for the runner's own
     image build (`SOS_IMAGE_BUILDER=python`). `packager` is the image
@@ -22088,6 +22233,13 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         need = case.get("tier")
         (runnable if need is None or need == arch["tier"] else excluded).append(case)
     cases = runnable
+
+    def boots(case):
+        """Whether the case is booted here: every case on a full profile,
+        and on a smoke profile the ones its list names and the ones that end
+        at a refused build."""
+        return (smoke is None or case["name"] in smoke
+                or bool(case.get("expect_build_error")))
 
     try:
         if packager is not None:
@@ -22250,7 +22402,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
 
     # The network peer, built once for the cases that boot one.
     netpeer = None
-    if any(case.get("net") for case in cases):
+    if any(case.get("net") for case in cases if boots(case)):
         try:
             netpeer = _netpeer_binary(blade_bin)
         except ToolError as e:
@@ -22300,6 +22452,10 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         if refusal is not None:
             return (False, f"{CROSS} {name}  (the build succeeded; it must "
                            f"refuse: {refusal})", [])
+        if not boots(case):
+            # Linked and checked; the headline is None, which the report
+            # counts and does not print.
+            return True, None, []
         if case.get("net"):
             def boot():
                 return _run_net_qemu(qemu, arch, elf, case["net"], netpeer,
@@ -22340,9 +22496,24 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     passed = 0
     failed = 0
     green = set()
+    linked = 0
+    rows = sum(1 for case in cases if boots(case))
+    if rows < len(cases):
+        print(f"  smoke: {rows} of {len(cases)} cases boot; the other "
+              f"{len(cases) - rows} are built and linked only "
+              f"(`--case NAME` boots one, `--full` every case)")
+    row = 0
     for i, (ok, headline, detail) in enumerate(
             _map_ordered(jobs, cases, run_case), 1):
-        print(f"[{i}/{len(cases)}] {headline}")
+        if headline is None:
+            linked += 1
+            continue
+        if boots(cases[i - 1]):
+            row += 1
+            print(f"[{row}/{rows}] {headline}")
+        else:
+            # Only a failed build prints for a case that is not booted.
+            print(f"[built] {headline}")
         for line in detail:
             print(line)
         if ok:
@@ -22350,6 +22521,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             green.add(cases[i - 1]["name"])
         else:
             failed += 1
+    if linked:
+        print(f"  {linked} cases built and linked, not booted")
     if builder is not None:
         for (profile_name, name), image in FROM_FILES.items():
             if profile_name != arch["name"] or name not in green:
@@ -23690,10 +23863,13 @@ def _pwm_driver_plan(quota):
 
 def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                    emit_flash=None, emit_console=None, emit_prof=None,
-                   emit_hot=None):
+                   emit_hot=None, full=False):
     """The ESP32-S3 board smoke: Xtensa, call0, the `Flat` tier. Returns the
     process exit status. `wanted` is the `--case` names (underscored), or
-    empty for every case. `emit`, a case name, builds that case's board image
+    empty for the smoke's own list (`S3_SMOKE`, `R8_SMOKE`, and every case
+    that exists for the board alone); `full` boots every case. A case the
+    list leaves out is built and linked, and its image checked, but not
+    booted. `emit`, a case name, builds that case's board image
     into `emit_out` instead of running anything, at the clock key
     `emit_clock` when one is given (`--clock`) and at the case's own
     otherwise, and the same way at the flash key `emit_flash` (`--flash`)
@@ -28919,6 +29095,12 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             return 1
     cases = kernel_cases + process_cases
 
+    known = {c["name"] for c in cases}
+    unlisted = [n for n in (*S3_SMOKE, *R8_SMOKE) if n not in known]
+    if unlisted:
+        print(f"{RED}the smoke lists name no such case: "
+              f"{', '.join(unlisted)}{RESET}", file=sys.stderr)
+        return 2
     # `--case` narrows the run, as on the gate, and only the named cases'
     # packages are built. `--emit-flash` names exactly one.
     if emit is not None:
@@ -29454,19 +29636,35 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                        f"{case['expect_finding']!r}")
 
     failed = 0
-    for i, case in enumerate(cases, 1):
+    skips = {c["name"] for c in cases if not full and not wanted
+             and not c.get("board_only") and not c.get("iram_mutant")
+             and "clock_registers" not in c
+             and not c.get("expect_build_error") and not _s3_boots(c["name"])}
+    rows = len(cases) - len(skips)
+    if skips:
+        print(f"  smoke: {rows} of {len(cases)} cases boot; the other "
+              f"{len(skips)} are built and linked only "
+              f"(`--case NAME` boots one, `--full` every case)")
+    row = 0
+    linked = 0
+    for case in cases:
         name = case["name"]
+        if name in skips:
+            tag = "[built]"
+        else:
+            row += 1
+            tag = f"[{row}/{rows}]"
         if case.get("board_only"):
-            print(f"[{i}/{len(cases)}] - {name}  (board only, built by "
+            print(f"{tag} - {name}  (board only, built by "
                   f"--emit-flash: {case['board_only']})")
             continue
         if case.get("iram_mutant") or "clock_registers" in case:
             ok, reason = (iram_mutant(case) if case.get("iram_mutant")
                           else clock_registers(case))
             if ok:
-                print(f"[{i}/{len(cases)}] {CHECK} {name}")
+                print(f"{tag} {CHECK} {name}")
             else:
-                print(f"[{i}/{len(cases)}] {CROSS} {name}")
+                print(f"{tag} {CROSS} {name}")
                 print(f"    {reason}")
                 failed += 1
             continue
@@ -29480,10 +29678,13 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                     case, arch, arch_dirs(variant_arch(variant(case)))["build"],
                     clang)
             if case.get("expect_build_error"):
-                print(f"[{i}/{len(cases)}] {CROSS} {name}")
+                print(f"{tag} {CROSS} {name}")
                 print(f"    the build succeeded; it must refuse: "
                       f"{case['expect_build_error']}")
                 failed += 1
+                continue
+            if name in skips:
+                linked += 1
                 continue
             extra, trace = boot_args(case)
             if case.get("quiet_halt"):
@@ -29502,14 +29703,14 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                             os.path.join(s3_build, f"{name}.*.bin"))
                         if case.get("board_image")]
                 if left:
-                    print(f"[{i}/{len(cases)}] {CROSS} {name}")
+                    print(f"{tag} {CROSS} {name}")
                     print(f"    refused, and its image is still at {left}")
                     failed += 1
                     continue
-                print(f"[{i}/{len(cases)}] {CHECK} {name}  (the build "
+                print(f"{tag} {CHECK} {name}  (the build "
                       "refused it)")
                 continue
-            print(f"[{i}/{len(cases)}] {CROSS} {name}")
+            print(f"{tag} {CROSS} {name}")
             print(f"    {e}")
             failed += 1
             continue
@@ -29632,7 +29833,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             if not ok:
                 break
         if ok:
-            print(f"[{i}/{len(cases)}] {CHECK} {name}  "
+            print(f"{tag} {CHECK} {name}  "
                   f"({size} bytes of flash)")
             for line in frames:
                 print(f"    {line}")
@@ -29642,16 +29843,18 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         failed += 1
         # `_check`'s reason quotes the whole console; the console is printed
         # below line by line instead, so only its first line is kept.
-        print(f"[{i}/{len(cases)}] {CROSS} {name}")
+        print(f"{tag} {CROSS} {name}")
         print(f"    {reason.split(' (got ')[0]}")
         print("    --- console ---")
         for line in out.splitlines():
             print(f"    {line}")
         print("    --- end ---")
 
-    ran = len(built)
-    skipped = len(cases) - ran
+    ran = len(built) - linked
+    skipped = len(cases) - len(built)
     board_only = f", {skipped} board-only not run" if skipped else ""
+    if linked:
+        board_only += f", {linked} built and linked only"
     print()
     if run_product:
         passed, product_failed = _product_phase(_product_rows_esp32s3)
@@ -30487,11 +30690,41 @@ def own_table_problems(source, path):
     return problems
 
 
+def smoke_list_problems():
+    """Mistakes in the profiles' smoke lists: a name twice, a name that is no
+    case of the gate, or a case that does not run on the profile."""
+    by_name = {c["name"]: c for c in TEST_CASES}
+    problems = []
+    for profile, names in SMOKE_LISTS.items():
+        arch = next(a for a in ARCHES if a["name"] == profile)
+        seen = set()
+        for name in names:
+            case = by_name.get(name)
+            if name in seen:
+                problems.append(f"the {profile} smoke names {name} twice")
+            elif case is None:
+                problems.append(f"the {profile} smoke names {name}, which is "
+                                "no case")
+            elif profile not in case.get("arches", (profile,)):
+                problems.append(f"the {profile} smoke names {name}, which "
+                                "does not run on it")
+            elif case.get("tier", arch["tier"]) != arch["tier"]:
+                problems.append(f"the {profile} smoke names {name}, which "
+                                f"is {case['tier']}-only")
+            seen.add(name)
+    # `_esp32s3_smoke` holds each name to the cases it knows.
+    for lst, label in ((S3_SMOKE, "S3_SMOKE"), (R8_SMOKE, "R8_SMOKE")):
+        if len(set(lst)) != len(lst):
+            problems.append(f"{label} names a case twice")
+    return problems
+
+
 def check_own_tables():
     """Stop, before anything is built, if this file's tables are malformed."""
     path = os.path.abspath(__file__)
     with open(path, encoding="utf-8") as f:
         problems = own_table_problems(f.read(), path)
+    problems += smoke_list_problems()
     if problems:
         for line in problems:
             print(f"{RED}{line}{RESET}", file=sys.stderr)
@@ -30508,6 +30741,14 @@ def main():
                              "comma-separated list; hyphens and underscores are "
                              "interchangeable. A DEVELOPMENT convenience: the "
                              "GATE is every case on every architecture")
+    parser.add_argument("--full", action="store_true",
+                        help="boot every case on every platform. The "
+                             "default boots every case on riscv32 and arm64 "
+                             "and a smoke list on riscv32-flat, the "
+                             "ESP32-S3 and its R8 board; the rest of a "
+                             "smoke platform's cases are built and linked "
+                             "only. A `--case` names the cases it boots, "
+                             "on any platform")
     parser.add_argument("-j", "--jobs", metavar="N", type=int, default=None,
                         help="run N package builds, and then N cases, at a "
                              "time (default: this host's performance-core "
@@ -30559,6 +30800,10 @@ def main():
                              "by `-` (hal/xtensa-esp32s3/ABI.md §14j)")
     args = parser.parse_args()
 
+    if args.full and args.board == "esp32c3":
+        print(f"{RED}--full has no meaning for --board esp32c3{RESET}",
+              file=sys.stderr)
+        sys.exit(2)
     if args.emit_flash is not None and (args.board != "esp32s3"
                                         or args.out is None):
         print(f"{RED}--emit-flash needs --board esp32s3 and --out PATH"
@@ -30590,7 +30835,7 @@ def main():
                 if args.emit_flash is not None else None)
         sys.exit(_esp32s3_smoke(wanted, emit, args.out, args.clock,
                                 args.flash, args.console, args.prof,
-                                args.hot))
+                                args.hot, args.full))
 
     if args.board != "virt":
         # ------------------------------------------------------------------
@@ -31196,9 +31441,12 @@ def main():
     total_passed = 0
     total_failed = 0
     for arch in arches if selected_cases else ():
-        passed, failed = _run_arch(arch, qemus[arch["name"]], lld, clang,
-                                   blade_bin, builder, packager,
-                                   selected_cases, args.jobs)
+        smoke = SMOKE_LISTS.get(arch["name"])
+        passed, failed = _run_arch(
+            arch, qemus[arch["name"]], lld, clang, blade_bin, builder,
+            packager, selected_cases, args.jobs,
+            None if args.cases or args.full or smoke is None
+            else set(smoke))
         total_passed += passed
         total_failed += failed
     if run_product:
