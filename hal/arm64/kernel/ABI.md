@@ -339,3 +339,19 @@ entered once has no storage a second thread could have.
   controller has a register for exactly that. Profile A has none and has to
   make a real device interrupt instead — the same seam, answered by what each
   board can do.
+
+## The entropy source: `RNDRRS`
+
+`entropy_*` in `lib.saw` read `RNDRRS` (`S3_3_C2_C4_1`), which reseeds before it
+answers, through two leaves in `sink.c` spelled by encoding so the C needs no
+`+rng` feature. `entropy_init` reads `ID_AA64ISAR0_EL1.RNDR` (bits 63:60,
+`S3_0_C0_C6_0`) first and answers a source only when it is nonzero: on a CPU
+without `FEAT_RNG` the instruction is undefined, so it is never executed. A
+read with NZCV.Z set is a failure and a `Pending` sample; a success is `Fresh`
+and credits 32 of its 64 bits, a margin of the design since the Arm ARM leaves
+the rate to the implementation. The boot's seed is 8 successes. EL0 can read
+`RNDRRS` too; nothing here traps it.
+
+The QEMU machine runs `-cpu neoverse-v1`, which has `FEAT_RNG`; the case that
+boots without it (`random_no_source`) runs `-cpu cortex-a53`. QEMU's `-seed`
+makes the instruction repeat, which the runner refuses.

@@ -4121,7 +4121,10 @@ profile of §5b.1 — three gate runs — and any run failing is red.
   stops the machine with a line saying why. Any clock switch is
   `clock_init`'s and runs before `memory_init`, and nothing after
   `memory_init` changes the clock that RAM was brought up for; a board with
-  no such RAM answers `memory_init` with nothing. Everything else —
+  no such RAM answers `memory_init` with nothing. `kmain` then calls
+`random_init`, which seeds the generator from the board's source before the
+loader runs (a board whose source is missing or fails prints one line and goes
+on unseeded). Everything else —
   dispatch, rights, the loader's order of checks, the console's formatting — is
   shared, and `kernel/core/` is shared by every kernel image, which keeps them
   all on the same trap path.
@@ -4351,7 +4354,12 @@ Drivers (userspace via Interrupt + MMIO MemoryObjects), filesystems,
 network stacks, POSIX personality, dynamic linking/loading, package/
 process management policy, time-of-day (a userspace service over the
 Timer primitive). The kernel knows objects, handles, rights, threads,
-memory words, and nothing else.
+memory words, and nothing else, but for its random generator and the sources
+it reads itself: a source that is a register or an instruction (RISC-V's
+`seed` CSR, arm64's `RNDRRS`, the ESP32-S3's `RNG_DATA_REG`) is read by the
+board's HAL, which may bring it up at boot, as the clock is; the ESP32-S3's
+boot-time bring-up opens its SAR ADC for the boot's seed only. A source that
+needs a transport is a driver that feeds the pool through `EntropyAdd`.
 
 ## 7. Scheduling
 

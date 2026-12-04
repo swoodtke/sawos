@@ -947,6 +947,9 @@ PIPE_TAKEN_PKG = os.path.join(TESTS_DIR, "pipe-taken")
 # draws and feeds it, and launches `random-child` once per refusal row.
 RANDOM_API_PKG = os.path.join(TESTS_DIR, "random-api")
 RANDOM_CHILD_PKG = os.path.join(TESTS_DIR, "random-child")
+# One fill printed as a `draw:` line, for the cases that boot the shipping
+# kernel and judge its seed: `random-draw`.
+RANDOM_DRAW_PKG = os.path.join(TESTS_DIR, "random-draw")
 # `ProcessOp.Kill` on a child in a chosen state (spec §8). `child-kill-victim`
 # is a role-driven target; `kill-churn` kills one per round over many rounds
 # and `kill-runnable` kills one that is runnable and not running.
@@ -15956,6 +15959,43 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # The shipping kernel's boot seed, on the board's own source. The
+        # runner boots the image twice (`boots`), each a fresh emulator with
+        # no `-seed`; root prints `draw: ` and 32 hex digits of one fill, and
+        # the runner takes that line out of each transcript (`differ`) before
+        # holding the rest to `expect_out`, and fails the case unless each boot
+        # printed exactly one and the two differ. The draw comes from the
+        # boot's key alone: the clock is never hashed into the pool, so two
+        # boots differ only if the source's samples did. The case asserts no
+        # value. Root then adds 256 bytes crediting 0, so the add's path runs
+        # on the shipping kernel too.
+        "name": "random_boots_differ",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": RANDOM_DRAW_PKG,
+        "boots": 2,
+        "differ": "draw: ",
+        "expect_out": [
+            "{banner}",
+            "SOS randomdraw: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A CPU without the source (`cpu`, per profile: riscv32 without Zkr,
+        # arm64 without `FEAT_RNG`) boots with no trap reaching the kernel's
+        # fault path: the kernel prints that it is unseeded and goes on, and
+        # root's fill is answered `Unseeded` (15).
+        "name": "random_no_source",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": RANDOM_DRAW_PKG,
+        "cpu": {"riscv32": "rv32", "riscv32-flat": "rv32",
+                "arm64": "cortex-a53"},
+        "expect_out": [
+            "{banner}",
+            "SOS: random unseeded: no source\n",
+            "SOS randomdraw: the fill answered 15"],
+        "expect_clean_exit": True,
+    },
+    {
         # `PipeInletOp.Taken` (spec §2.1): the count of messages a
         # connection's server has taken, read through the client end. A post
         # takes nothing; a `take` adds one; a delivery under a consuming
@@ -19470,6 +19510,7 @@ TEST_CASES = [
 STACK_PEAK_PREFIX = "SOS: kernel stack peak="
 
 STACK_PEAK_S3_BASES = [
+    "random_boots_differ",  # the boot's seed, a fill and an add
     "kill_churn",           # kills and teardowns, repeated
     "kill_runnable",        # a runnable process killed
     "death_fault",          # a fault ends a process
@@ -21337,7 +21378,55 @@ def _slab_block_asm(case, arch, facts):
     return "\n".join(lines + [""] + storage + [""])
 
 
-def _run_qemu(qemu, arch, elf, feed=None, at_once=False):
+def _qemu_args(arch, case=None):
+    """The machine arguments of a gate case's QEMU: the profile's own, with
+    the case's `cpu` in place.
+
+    `cpu` is a value per profile name; it replaces the value after the
+    profile's `-cpu`, or adds `-cpu` where the profile names none, and a
+    profile it does not name keeps the profile's own.
+
+    QEMU's `-seed` is refused, here and so in every command a gate case builds
+    (`_run_qemu`, `_net_command`): it makes a boot's host-entropy sources
+    repeat, which would hide a kernel that draws the same on every boot from
+    `random_boots_differ`. A `-seed` in the profile's arguments or in the
+    case's is a `ToolError`, the case's build error.
+    """
+    args = list(arch["qemu_args"])
+    cpu = (case or {}).get("cpu", {}).get(arch["name"])
+    if cpu is not None:
+        if "-cpu" in args:
+            args[args.index("-cpu") + 1] = cpu
+        else:
+            args += ["-cpu", cpu]
+    args += list((case or {}).get("qemu_args", ()))
+    if any(_is_qemu_seed(a) for a in args):
+        raise ToolError("QEMU's -seed is refused: it makes a boot's "
+                        "entropy sources repeat")
+    return args
+
+
+def _is_qemu_seed(arg):
+    """Whether `arg` is QEMU's `-seed` option in any spelling QEMU takes or
+    might: one leading dash or two, alone or with `=VALUE`."""
+    if not arg.startswith("-"):
+        return False
+    name = arg.lstrip("-")
+    return name == "seed" or name.startswith("seed=")
+
+
+def _check_seed_refusal():
+    """Hold `_is_qemu_seed` to every spelling of `-seed`, and to the
+    neighbours it must let through."""
+    refused = ["-seed", "--seed", "-seed=1", "--seed=1"]
+    passed = ["seed", "-seedx", "--seeds", "-cpu", "rv32,zkr=on"]
+    wrong = ([a for a in refused if not _is_qemu_seed(a)]
+             + [a for a in passed if _is_qemu_seed(a)])
+    if wrong:
+        raise ToolError("the -seed refusal misjudges: " + ", ".join(wrong))
+
+
+def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
     """Run the ELF under QEMU with a hard timeout.
 
     Returns (exit_status, stdout, timed_out). A timeout is a hang: the
@@ -21371,7 +21460,7 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False):
     to exit happened to have seen. An unwritten pipe is what an idle console
     always was, without the shared device underneath it.
     """
-    cmd = [qemu, *arch["qemu_args"], "-nographic", "-kernel", elf]
+    cmd = [qemu, *_qemu_args(arch, case), "-nographic", "-kernel", elf]
     if feed is None:
         read_fd, write_fd = os.pipe()
         try:
@@ -21511,11 +21600,11 @@ class _Qmp:
                 raise ToolError(f"QMP {execute}: {msg['error']}")
 
 
-def _net_command(qemu, arch, elf, net, port, qmp_fd, bus):
+def _net_command(qemu, arch, elf, net, port, qmp_fd, bus, case=None):
     """QEMU's command line for a `net` case: the arch's own, paused, with QMP
     on the inherited descriptor `qmp_fd`, the stream to the peer's `port`, and
     the device on virtio-mmio bus `bus`."""
-    cmd = [qemu, *arch["qemu_args"], "-nographic", "-kernel", elf, "-S",
+    cmd = [qemu, *_qemu_args(arch, case), "-nographic", "-kernel", elf, "-S",
            "-chardev", f"socket,id=qmp0,fd={qmp_fd}",
            "-object", "monitor-qmp,id=qmp,chardev=qmp0"]
     if not net.get("legacy"):
@@ -21567,7 +21656,7 @@ def _start_peer(netpeer, script):
     return peer, int(words[1])
 
 
-def _run_net_qemu(qemu, arch, elf, net, netpeer, bus):
+def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None):
     """Run the ELF under QEMU with the peer of `net` wired to its network
     device, as the comment above says.
 
@@ -21582,7 +21671,8 @@ def _run_net_qemu(qemu, arch, elf, net, netpeer, bus):
     peer = None
     try:
         peer, port = _start_peer(netpeer, net.get("script", "ping"))
-        cmd = _net_command(qemu, arch, elf, net, port, child.fileno(), bus)
+        cmd = _net_command(qemu, arch, elf, net, port, child.fileno(), bus,
+                           case)
         proc = subprocess.Popen(cmd, stdin=read_fd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
                                 pass_fds=(child.fileno(),))
@@ -21844,6 +21934,62 @@ def _check(case, arch, status, out, timed_out):
     if want_status is not None and status != want_status:
         return False, f"expected exit status {want_status}, got {status}"
     return True, ""
+
+
+def _take_differ_line(out, prefix):
+    """Split a transcript at its `differ` line: returns (the transcript
+    without it, the line, None), or (out, None, why) when it does not hold
+    exactly one line starting with `prefix`."""
+    if isinstance(out, bytes):
+        out = out.decode(errors="replace")
+    kept, found = [], []
+    for line in out.splitlines(keepends=True):
+        (found if line.startswith(prefix) else kept).append(line)
+    if len(found) != 1:
+        return out, None, (f"the boot printed {len(found)} lines starting "
+                           f"{prefix!r}, not one (got {out!r})")
+    return "".join(kept), found[0].rstrip("\r\n"), None
+
+
+def _judge_boots(case, arch, boot):
+    """Boot a case `case.get("boots", 1)` times and judge each boot.
+
+    `boot()` runs one fresh boot and returns (status, out, timed_out, peer),
+    `peer` being None unless the case has a `net`. A case with `differ` names
+    the prefix of one console line per boot (a drawn value the case cannot
+    know): the line is taken out of the transcript before `_check` holds the
+    rest to the case's expectations, each boot must print exactly one, and no
+    two boots' lines may be equal. The case asserts that the boots differ,
+    never what they printed.
+
+    Returns (ok, reason, out), `out` the first boot's transcript, for the
+    stack report.
+    """
+    prefix = case.get("differ")
+    lines = []
+    first = None
+    for n in range(case.get("boots", 1)):
+        status, out, timed_out, peer = boot()
+        if first is None:
+            first = out
+        judged = out
+        if prefix is not None and not timed_out:
+            judged, line, why = _take_differ_line(out, prefix)
+            if why is not None:
+                return False, f"boot {n + 1}: {why}", first
+            lines.append(line)
+        ok, reason = _check(case, arch, status, judged, timed_out)
+        if ok and case.get("net"):
+            ok, reason = _check_peer(case, peer)
+        elif not ok and peer is not None:
+            reason += f"; the peer logged {peer[1]!r}"
+        if not ok:
+            return False, (f"boot {n + 1}: {reason}"
+                           if case.get("boots", 1) > 1 else reason), first
+    if len(set(lines)) != len(lines):
+        return False, (f"the boots printed the same {prefix!r} line "
+                       f"({lines[0]!r}): their sources did not differ"), first
+    return True, "", first
 
 
 _STACK_PEAK_LINE = re.compile(
@@ -22126,23 +22272,21 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             return (False, f"{CROSS} {name}  (the build succeeded; it must "
                            f"refuse: {refusal})", [])
         if case.get("net"):
-            try:
-                status, out, timed_out, peer = _run_net_qemu(
-                    qemu, arch, elf, case["net"], netpeer,
-                    _net_bus(case, arch))
-            except ToolError as e:
-                return (False, f"{CROSS} {name}  (network start-up)",
-                        [f"    {line}" for line in str(e).splitlines()])
-            ok, reason = _check(case, arch, status, out, timed_out)
-            if ok:
-                ok, reason = _check_peer(case, peer)
-            else:
-                reason += f"; the peer logged {peer[1]!r}"
+            def boot():
+                return _run_net_qemu(qemu, arch, elf, case["net"], netpeer,
+                                     _net_bus(case, arch), case)
         else:
-            status, out, timed_out = _run_qemu(qemu, arch, elf,
-                                               case.get("stdin"),
-                                               case.get("stdin_at_once", False))
-            ok, reason = _check(case, arch, status, out, timed_out)
+            def boot():
+                status, out, timed_out = _run_qemu(
+                    qemu, arch, elf, case.get("stdin"),
+                    case.get("stdin_at_once", False), case)
+                return status, out, timed_out, None
+        try:
+            ok, reason, out = _judge_boots(case, arch, boot)
+        except ToolError as e:
+            return (False, f"{CROSS} {name}  "
+                           f"({'network start-up' if case.get('net') else 'QEMU start'})",
+                    [f"    {line}" for line in str(e).splitlines()])
         if ok:
             return True, f"{CHECK} {name}", frames + _stack_peak_lines(case, out)
         return False, f"{CROSS} {name}  ({reason})", frames
@@ -23252,6 +23396,9 @@ def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
     """
     import select
 
+    if any(_is_qemu_seed(a) for a in extra):
+        raise ToolError("QEMU's -seed is refused: it makes a boot's "
+                        "entropy sources repeat")
     stdin = subprocess.DEVNULL
     write_fd = None
     if feed is not None:
@@ -27138,7 +27285,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                      "lockseam_revoked", "lockseam_try",
                      *[f"stack_peak_{b}" for b in STACK_PEAK_S3_BASES],
                      "death_record", "console_claim", "pipe_taken",
-                     "random_api"]
+                     "random_api", "random_boots_differ"]
     by_name = {c["name"]: c for c in TEST_CASES}
     process_cases = [by_name[n] for n in process_names]
 
@@ -29122,7 +29269,16 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             ok, reason = False, f"the emulator was still running after " \
                                 f"{timeout_s}s"
         else:
-            ok, reason = _check(case, case_arch(case), status, out, False)
+            # The first boot is already run; a case with `boots` boots again
+            # (`_judge_boots`), each a fresh emulator on the same image.
+            first_boot = [(out, status)]
+
+            def boot_again():
+                o, st = first_boot.pop() if first_boot else \
+                    boot(flash, extra, case)
+                return st, o, st is None, None
+            ok, reason, _first = _judge_boots(case, case_arch(case),
+                                              boot_again)
         # The flash's own view of the run: every command it decoded. In
         # every run each is the ROM's wake at boot or one of the reads
         # (`FLASH_COMMANDS_HEARD`), so no image of the smoke sends the flash
@@ -30760,6 +30916,7 @@ def main():
                 if not args.cases and not args.arch:
                     _test_sosimage(blade_bin)
                     _check_wipe_volatile()
+                    _check_seed_refusal()
         except ToolError as e:
             print(f"{CROSS} failed to build or test the image builder, or "
                   f"to test a hosted package\n{e}", file=sys.stderr)

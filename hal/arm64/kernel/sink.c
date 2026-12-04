@@ -287,3 +287,34 @@ u64 sos_thread_register_read(void) {
 void sos_thread_register_write(u64 v) {
     __asm__ volatile("msr tpidr_el0, %0" :: "r"(v));
 }
+
+// ---- the entropy source ---------------------------------------------------
+//
+// C because: `mrs` names a system register at assembly time (reason 1). Both
+// registers are spelled by encoding (`S3_op1_Cn_Cm_op2`), so this file needs no
+// `+rng` target feature, and a CPU without `FEAT_RNG` assembles the same code.
+//
+// `ID_AA64ISAR0_EL1`'s bits 63:60 say whether `RNDRRS` exists; reading it
+// is always defined, and reading `RNDRRS` on a CPU without the feature is not
+// (it is an undefined instruction), so lib.saw reads this first.
+
+u64 sos_id_aa64isar0(void) {
+    u64 v;
+    __asm__ volatile("mrs %0, S3_0_C0_C6_0" : "=r"(v));
+    return v;
+}
+
+// `RNDRRS` reseeds the generator before it answers. It reports failure through
+// NZCV.Z, with the value 0, and both come from the one asm statement so nothing
+// can move between the read and the flag. Answers 1 and stores the value at
+// `out` on success, 0 and stores nothing on failure.
+u64 sos_rndrrs(u64 *out) {
+    u64 v, flags;
+    __asm__ volatile("mrs %0, S3_3_C2_C4_1\n\tmrs %1, nzcv"
+                     : "=r"(v), "=r"(flags) :: "cc");
+    if (flags & (1ull << 30)) {
+        return 0;
+    }
+    *out = v;
+    return 1;
+}

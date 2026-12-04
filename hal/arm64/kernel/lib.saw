@@ -2341,20 +2341,45 @@ public func irq_raise_selftest_line() unsafe -> UInt {
 // The entropy seam
 // =============================================================================
 //
-// What the kernel's generator reads (`kcore.random`). This board has no source
-// yet: `entropy_init` answers `false`, so the kernel never takes a sample and
-// boots unseeded, and the other two functions are never reached.
+// What the kernel's generator reads (`kcore.random`). The source is the
+// CPU's `RNDRRS`, which exists only with `FEAT_RNG`: `entropy_init` reads
+// `ID_AA64ISAR0_EL1.RNDR` first, and a CPU without it answers no source, so
+// the instruction (undefined there) is never executed. EL0 can read it too;
+// nothing here traps it.
 
-/// Brings the board's entropy source up for the boot and answers whether
-/// there is one. This board has none.
-public func entropy_init() unsafe -> Bool {
-    false
+extern "C" {
+    func sos_id_aa64isar0() -> UInt64
+    func sos_rndrrs(out: UInt) -> UInt64
 }
 
-/// One sample of the source. Never reached while `entropy_init` answers
-/// `false`.
+/// `ID_AA64ISAR0_EL1.RNDR`, bits 63:60: nonzero when `RNDR` and `RNDRRS`
+/// exist.
+static ISAR0_RNDR_SHIFT: UInt64 = 60
+
+/// Bits of entropy credited for one 64-bit `RNDRRS` success. The Arm ARM
+/// leaves the source's rate to the implementation, so this is a margin.
+static RNDRRS_CREDIT_BITS: UInt8 = 32
+
+/// Whether `entropy_init` found `FEAT_RNG`.
+unsafe static var RNDRRS_PRESENT: Bool = false
+
+/// Brings the board's entropy source up for the boot and answers whether
+/// there is one: whether the CPU has `FEAT_RNG`.
+public func entropy_init() unsafe -> Bool {
+    RNDRRS_PRESENT = (sos_id_aa64isar0() >> ISAR0_RNDR_SHIFT) != 0
+    RNDRRS_PRESENT
+}
+
+/// One sample of the source: a successful `RNDRRS` is `Fresh`, crediting 32
+/// bits; a failed one is `Pending`. `wait` changes nothing, since a read never
+/// blocks. A CPU `entropy_init` found no source on is never read.
 public func entropy_sample(wait: Bool) unsafe -> Sample {
-    Sample(word: 0, test: 0, credit: 0, state: SampleState.Pending)
+    var word: UInt64 = 0
+    if sos_rndrrs(((&var word) as UnsafePointer<UInt64>) as UInt) == 0 {
+        return Sample(word: 0, test: 0, credit: 0, state: SampleState.Pending)
+    }
+    Sample(word: word, test: word, credit: RNDRRS_CREDIT_BITS,
+           state: SampleState.Fresh)
 }
 
 /// Ends the boot's use of the source. Nothing was brought up for it.

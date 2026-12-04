@@ -180,3 +180,39 @@ sos_resume_frame:
     li      t1, MSTATUS_MPIE
     csrc    mstatus, t1
     j       .Lresume_frame
+
+/* ---- the entropy CSR's probe ----------------------------------------------
+ *
+ * Zkr's `seed` CSR, read behind a trap vector of its own. A trap taken in
+ * M-mode goes to `kernel_fault` through `trap_entry`, which stops the machine,
+ * so a CPU without Zkr must not meet the instruction under that vector.
+ * `mtvec` is swapped for `seed_trap` around the one read, which, if the
+ * instruction traps, steps over it and answers 1 in a1.
+ *
+ * Answers a0 = the CSR's word (0 if it trapped), a1 = 1 if it trapped, so a
+ * caller declaring a 64-bit result gets the word in its low half and the flag
+ * in its high half. Interrupts are masked while the kernel boots, so the
+ * illegal-instruction exception is the only trap the instruction can raise.
+ *
+ * The section is its own so a board that never calls it loses it to
+ * `--gc-sections`, as the C3 does. `csrrw a0, seed, x0` is 4 bytes, never
+ * compressed, so `mepc + 4` is the next instruction. */
+    .section .text.seed, "ax", @progbits
+    .globl sos_seed_read
+    .balign 4
+sos_seed_read:
+    csrr    t0, mtvec
+    la      t1, .Lseed_trap
+    csrw    mtvec, t1
+    li      a1, 0
+    csrrw   a0, seed, x0
+    csrw    mtvec, t0
+    ret
+    .balign 4                   /* mtvec's low two bits are its mode, and the */
+.Lseed_trap:                    /* code before may end on 2 bytes (rv32imac) */
+    csrr    t2, mepc
+    addi    t2, t2, 4
+    csrw    mepc, t2
+    li      a0, 0
+    li      a1, 1
+    mret

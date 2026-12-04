@@ -50,7 +50,7 @@ public import rv32core.{
 // word's interrupt flag and its architectural codes, which this board's
 // `irq_claim` decodes against the PLIC, and the machine word width its split
 // 64-bit timer registers are halves of.
-import rv32core.{INTERRUPT_FLAG, InterruptCause, WORD_BITS}
+import rv32core.{INTERRUPT_FLAG, InterruptCause, WORD_BITS, seed_read}
 
 // The two C leaves this board calls. The rest of `sink.c`'s surface is
 // declared in `rv32core`, which calls it; an `extern` carries no visibility and
@@ -623,20 +623,49 @@ public func timer_pending() unsafe -> Bool {
 // The entropy seam
 // =============================================================================
 //
-// What the kernel's generator reads (`kcore.random`). This board has no source
-// yet: `entropy_init` answers `false`, so the kernel never takes a sample and
-// boots unseeded, and the other two functions are never reached.
+// What the kernel's generator reads (`kcore.random`). The source is Zkr's
+// `seed` CSR, read through the probe `rv32core` shares, so a CPU without it
+// answers no source and the kernel boots unseeded. The CSR is an M-mode read;
+// U-mode takes an illegal instruction from it, since nothing here grants
+// `mseccfg.useed`.
+
+// Bits 31:30 of the CSR's word are the source's status.
+static SEED_STATUS_SHIFT: UInt32 = 30
+static SEED_STATUS_BIST: UInt32 = 0
+static SEED_STATUS_WAIT: UInt32 = 1
+static SEED_STATUS_ES16: UInt32 = 2
+static SEED_ENTROPY_MASK: UInt32 = 0xFFFF
+
+/// Bits of entropy credited for one ES16 word. The ISA requires 128 bits of
+/// full entropy from every 16 ES16 words through a conditioner, which is 8 a
+/// word.
+static SEED_CREDIT_BITS: UInt8 = 8
 
 /// Brings the board's entropy source up for the boot and answers whether
-/// there is one. This board has none.
+/// there is one: whether the CPU has a `seed` CSR. The probe's read is
+/// discarded.
 public func entropy_init() unsafe -> Bool {
-    false
+    not seed_read().trapped
 }
 
-/// One sample of the source. Never reached while `entropy_init` answers
-/// `false`.
+/// One sample of the source: an ES16 word is `Fresh`, crediting 8 bits; BIST
+/// and WAIT carry no entropy and are `Pending`; DEAD is `Dead`. `wait` changes
+/// nothing, since a read never blocks.
 public func entropy_sample(wait: Bool) unsafe -> Sample {
-    Sample(word: 0, test: 0, credit: 0, state: SampleState.Pending)
+    let read = seed_read()
+    if read.trapped {
+        return Sample(word: 0, test: 0, credit: 0, state: SampleState.Dead)
+    }
+    let status = read.word >> SEED_STATUS_SHIFT
+    if status == SEED_STATUS_ES16 {
+        let bits = (read.word & SEED_ENTROPY_MASK) as UInt64
+        return Sample(word: bits, test: bits, credit: SEED_CREDIT_BITS,
+                      state: SampleState.Fresh)
+    }
+    if status == SEED_STATUS_BIST || status == SEED_STATUS_WAIT {
+        return Sample(word: 0, test: 0, credit: 0, state: SampleState.Pending)
+    }
+    Sample(word: 0, test: 0, credit: 0, state: SampleState.Dead)
 }
 
 /// Ends the boot's use of the source. Nothing was brought up for it.

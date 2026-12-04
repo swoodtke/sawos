@@ -67,6 +67,15 @@ are disjoint, so each declaration has exactly one owner. `trap.S` (the resume
 leaf) and `sink.c` (the CSR and linker-symbol leaves) define all of them; the
 linker's `--gc-sections` drops whichever a board does not reach.
 
+## The entropy CSR's probe
+
+`sos_seed_read` (`trap.S`, its own `.text.seed` section) reads Zkr's `seed`
+CSR behind a trap vector of its own, and `seed_read` answers the word and
+whether it trapped. The probe is shared because it is true of any RV32 M-mode
+part: the CSR answers or the instruction traps. Whether to use it is the
+board's choice: `virt` builds its `entropy_*` on it, and the C3 (no Zkr) answers
+no source and never calls it, so the link's `--gc-sections` drops it.
+
 ## No FPU
 
 Both riscv32 boards are FPU-less (`rv32imac` on `virt`, `rv32imc` on the C3), so

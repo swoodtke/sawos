@@ -1269,23 +1269,139 @@ public func timer_pending() unsafe -> Bool {
 // The entropy seam
 // =============================================================================
 //
-// What the kernel's generator reads (`kcore.random`). This board has no source
-// yet: `entropy_init` answers `false`, so the kernel never takes a sample and
-// boots unseeded, and the other two functions are never reached.
+// What the kernel's generator reads (`kcore.random`). The source is
+// `RNG_DATA_REG`, which is a true source only while one of its three feeds is
+// on; this HAL turns RC_FAST's on and keeps it on for the run (../ABI.md
+// §20). Samples are paced against SYSTIMER, which `entropy_init` starts first,
+// since nothing else has by then.
+
+static RNG_DATA_REG: UInt = 0x6003_507C
+/// `SYSCON_WIFI_CLK_EN_REG`, whose bit 15 gates the RNG's clock.
+static WIFI_CLK_EN_REG: UInt = 0x6002_6014
+static WIFI_CLK_RNG_EN: UInt32 = 1 << 15
+/// `RTC_CNTL_CLK_CONF_REG`: the RC_FAST oscillator's power and its digital
+/// core clock gate, beside fields this HAL leaves as it found them.
+static RTC_CLK_CONF_REG: UInt = 0x6000_8074
+static RTC_ENB_CK8M: UInt32 = 1 << 6
+static RTC_DIG_CLK8M_EN: UInt32 = 1 << 10
+static RTC_CK8M_FORCE_PD: UInt32 = 1 << 25
+/// `RTC_CNTL_TIMER1_REG`, whose bits 13:6 are `RTC_CNTL_CK8M_WAIT`.
+static RTC_TIMER1_REG: UInt = 0x6000_801C
+static RTC_CK8M_WAIT_SHIFT: UInt32 = 6
+static RTC_CK8M_WAIT_MASK: UInt32 = 0xFF << 6
+/// The oscillator's wait count, ESP-IDF's `CLK_LL_RC_FAST_ENABLE_WAIT_DEFAULT`.
+static RTC_CK8M_WAIT_DEFAULT: UInt32 = 5
+/// How long RC_FAST takes to come up, ESP-IDF's `SOC_DELAY_RC_FAST_ENABLE`,
+/// and to reach the digital core, `SOC_DELAY_RC_FAST_DIGI_SWITCH`.
+static RC_FAST_ENABLE_NS: UInt64 = 50_000
+static RC_FAST_DIGI_SWITCH_NS: UInt64 = 5_000
+
+/// The least time between two credited reads: ESP-IDF's tested pacing, 1,778
+/// APB cycles at 80 MHz, rounded up.
+static S3_SAMPLE_GAP_NS: UInt64 = 23_000
+/// Bits credited for a paced read with RC_FAST alone feeding the register. A
+/// margin, not a measurement.
+static S3_RC_FAST_CREDIT_BITS: UInt8 = 1
+
+/// When the last credited read was taken, and whether there was one.
+unsafe static var LAST_CREDITED_NS: UInt64 = 0
+unsafe static var HAVE_CREDITED: Bool = false
+
+/// What the boot found in three registers before `entropy_init` wrote any of
+/// them, kept for a board stage to print.
+public struct EntropyFound {
+    clk_conf: UInt32,
+    timer1: UInt32,
+    systimer_conf: UInt32,
+}
+
+unsafe static var FOUND_CLK_CONF: UInt32 = 0
+unsafe static var FOUND_TIMER1: UInt32 = 0
+unsafe static var FOUND_SYSTIMER_CONF: UInt32 = 0
+
+/// The words `entropy_init` found before its first write: `RTC_CNTL_CLK_CONF`,
+/// `RTC_CNTL_TIMER1` and `SYSTIMER_CONF`. They say what the ROM's direct boot
+/// left on; the kernel credits what it wrote, whatever they were.
+public func entropy_found() unsafe -> EntropyFound {
+    EntropyFound(clk_conf: FOUND_CLK_CONF, timer1: FOUND_TIMER1,
+                 systimer_conf: FOUND_SYSTIMER_CONF)
+}
+
+func entropy_reg(address: UInt) unsafe -> UnsafeMemory<UInt32, Device> {
+    UnsafeMemory<UInt32, Device>(address)
+}
+
+/// Waits `ns` of SYSTIMER time. SYSTIMER must be running.
+func entropy_wait_ns(ns: UInt64) unsafe {
+    let start = timer_now_ns()
+    while timer_now_ns() - start < ns { }
+}
 
 /// Brings the board's entropy source up for the boot and answers whether
-/// there is one. This board has none.
+/// there is one: always, since the register is always there.
+///
+/// In this order: SYSTIMER starts first, because the waits below and the
+/// samples' pacing read it and nothing else has started it. The RNG's clock
+/// gate is set. RC_FAST is powered, as ESP-IDF's `rtc_clk_8m_enable` does,
+/// with `CK8M_FORCE_PD` cleared too so a ROM that forced it down cannot leave
+/// it off, and given its time to come up. Then it is enabled for the digital
+/// core and left so: the kernel owns that bit for the whole run, and no driver
+/// may clear it (../ABI.md §20). Every write reads the word first, since
+/// `CLK_CONF` also holds the divider and tuning fields.
 public func entropy_init() unsafe -> Bool {
-    false
+    let clk_conf = entropy_reg(RTC_CLK_CONF_REG)
+    let timer1 = entropy_reg(RTC_TIMER1_REG)
+    FOUND_CLK_CONF = clk_conf.read()
+    FOUND_TIMER1 = timer1.read()
+    FOUND_SYSTIMER_CONF = Systimer().regs.conf.read()
+
+    Systimer().start()
+
+    let wifi = entropy_reg(WIFI_CLK_EN_REG)
+    wifi.write(wifi.read() | WIFI_CLK_RNG_EN)
+
+    clk_conf.write(clk_conf.read() & ~(RTC_ENB_CK8M | RTC_CK8M_FORCE_PD))
+    timer1.write((timer1.read() & ~RTC_CK8M_WAIT_MASK)
+                 | (RTC_CK8M_WAIT_DEFAULT << RTC_CK8M_WAIT_SHIFT))
+    entropy_wait_ns(RC_FAST_ENABLE_NS)
+
+    clk_conf.write(clk_conf.read() | RTC_DIG_CLK8M_EN)
+    entropy_wait_ns(RC_FAST_DIGI_SWITCH_NS)
+
+    HAVE_CREDITED = false
+    true
 }
 
-/// One sample of the source. Never reached while `entropy_init` answers
-/// `false`.
+/// One sample of the source: the register's words folded together, credited 1
+/// bit once per `S3_SAMPLE_GAP_NS`.
+///
+/// `word` is the fold of every read taken in the sample and `test` the last
+/// single read. A read sooner than the gap after the last credited one is
+/// `Pending`, its fold still mixed; with `wait` the sample reads on, folding,
+/// until the gap has passed, so a boot's every sample is credited.
 public func entropy_sample(wait: Bool) unsafe -> Sample {
-    Sample(word: 0, test: 0, credit: 0, state: SampleState.Pending)
+    let rng = entropy_reg(RNG_DATA_REG)
+    var fold: UInt32 = 0
+    var last: UInt32 = 0
+    var again = true
+    while again {
+        last = rng.read()
+        fold = fold ^ last
+        again = (wait && HAVE_CREDITED
+                 && timer_now_ns() - LAST_CREDITED_NS < S3_SAMPLE_GAP_NS)
+    }
+    let now = timer_now_ns()
+    if HAVE_CREDITED && now - LAST_CREDITED_NS < S3_SAMPLE_GAP_NS {
+        return Sample(word: fold as UInt64, test: last as UInt64, credit: 0,
+                      state: SampleState.Pending)
+    }
+    LAST_CREDITED_NS = now
+    HAVE_CREDITED = true
+    Sample(word: fold as UInt64, test: last as UInt64,
+           credit: S3_RC_FAST_CREDIT_BITS, state: SampleState.Fresh)
 }
 
-/// Ends the boot's use of the source. Nothing was brought up for it.
+/// Ends the boot's use of the source. RC_FAST stays on for the fills.
 public func entropy_boot_done() unsafe {
 }
 

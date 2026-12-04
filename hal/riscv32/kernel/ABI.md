@@ -286,3 +286,23 @@ and they are compiled from one definition so they cannot skew.
   kernel already owns: its transmit-empty interrupt asserts as soon as it is
   enabled and needs no input. The kernel masks the line while servicing it,
   which is what stops the still-asserting device re-firing.
+
+## The entropy source: Zkr's `seed` CSR
+
+`entropy_*` in `lib.saw` read the `seed` CSR (0x015) with `csrrw rd, seed, x0`
+in M-mode, where it needs no grant. The read goes through `sos_seed_read`
+(`hal/riscv32-common/kernel/trap.S`), which installs a trap vector of its own
+for the one instruction: a CPU without Zkr raises illegal-instruction, the
+vector steps over it and the probe answers "trapped", so the kernel boots
+unseeded rather than reaching `kernel_fault`. `entropy_init` makes that read
+once and discards the word.
+
+The word's bits 31:30 are the status: `ES16` (2) carries 16 bits in 15:0 and
+is a `Fresh` sample crediting 8 bits (the ISA's 128 bits of entropy per 16 ES16
+words); `BIST` (0) and `WAIT` (1) carry none and are `Pending`; `DEAD` (3) is
+`Dead`. The boot's seed is 32 ES16 words. U-mode cannot read it: nothing here
+sets `mseccfg.useed`, so a process takes an illegal instruction.
+
+The QEMU machines run `-cpu rv32,zkr=on`; the case that boots without the CPU
+feature (`random_no_source`) runs `-cpu rv32`. QEMU's `-seed` makes the CSR
+repeat, which the runner refuses.

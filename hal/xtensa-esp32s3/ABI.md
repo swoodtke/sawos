@@ -6141,3 +6141,64 @@ print `SOS: kernel stack peak=0x... size=0x...` and stop with a kernel-bug
 report if the peak reached the stack's size. The runner's `stack_peak_*` cases
 run gate cases on such a kernel (`tests/stack_peak.saw`) and print the peak
 under the case's row; the number is printed and never matched.
+
+## 20. The entropy source: `RNG_DATA_REG`
+
+The kernel's generator (`kcore.random`) reads one register, `RNG_DATA_REG` at
+0x6003_507C, through the seam `entropy_init`, `entropy_sample` and
+`entropy_boot_done` in `lib.saw`. The register is a true source only while one
+of its three feeds is on (the SAR ADC, the high-speed ADC, RC_FAST_CLK for the
+digital core); with none on it returns pseudo-random words. Nothing here runs
+the radio, so RC_FAST is the feed this HAL turns on.
+
+`entropy_init` runs from `random_init`, after `memory_init` and before the
+loader, with interrupts masked, in this order:
+
+0. **Start SYSTIMER** (`Systimer().start()`, idempotent). The waits below and
+   the samples' pacing read `timer_now_ns`, and at the `rom` clock key nothing
+   has started the counter by this point (`clock_init` writes nothing there and
+   `memory_init` is empty). Whether the counter answers with `CLK_EN` clear is
+   a silicon fact the code does not rely on. This is first, so nothing reads
+   the timer before it runs.
+1. Set `SYSTEM_WIFI_CLK_RNG_EN`, bit 15 of `SYSCON_WIFI_CLK_EN_REG`
+   (0x6002_6014), whatever its reset value.
+2. **Power RC_FAST**, as ESP-IDF's `rtc_clk_8m_enable` does: clear
+   `RTC_CNTL_ENB_CK8M` (bit 6) in `RTC_CNTL_CLK_CONF_REG` (0x6000_8074), set
+   `RTC_CNTL_CK8M_WAIT` (bits 13:6 of `RTC_CNTL_TIMER1_REG`, 0x6000_801C) to 5,
+   and wait 50 us on SYSTIMER. `RTC_CNTL_CK8M_FORCE_PD` (bit 25) is cleared as
+   well, which ESP-IDF leaves at its reset value: a ROM that left the
+   oscillator forced down would otherwise leave RC_FAST off while the kernel
+   credits it. Every write reads the word first, since `CLK_CONF` also holds
+   the divider and tuning fields.
+3. Set `RTC_CNTL_DIG_CLK8M_EN` (bit 10 of `RTC_CNTL_CLK_CONF_REG`), wait 5 us,
+   and leave it set for the run.
+
+**The kernel owns `DIG_CLK8M_EN`.** No driver may clear it. ESP-IDF shares the
+bit through a reference count whose last release clears it; a driver here that
+needs RC_FAST for the digital core sets the bit and never clears it. Clearing
+it turns the fills' source off, and the repetition test would not see it,
+since the register goes on answering pseudo-random words.
+
+**The words found before the first write** (`RTC_CNTL_CLK_CONF`,
+`RTC_CNTL_TIMER1` and `SYSTIMER_CONF`) are kept in statics and answered by
+`entropy_found()`, for a board stage to print; the shipping kernel prints
+none. They say whether the ROM's direct boot leaves RC_FAST on, and whether it
+leaves SYSTIMER's `CLK_EN` clear. The kernel credits what it wrote, whatever
+they were.
+
+**Pacing and credit.** A sample folds (XORs) every read taken, and is credited
+1 bit at most once per `S3_SAMPLE_GAP_NS` (23 us, ESP-IDF's tested pace of one
+word per 1,778 APB cycles at 80 MHz) on SYSTIMER. A read sooner than the gap is
+`Pending`, its fold still mixed. With `wait` the sample reads on, folding,
+until the gap has passed, so every sample of the boot's seed is credited; the
+seed takes 256 words, about 6 ms. The credit is a margin of this design, not a
+measurement: nothing can measure a rate from a conditioned register, and only a
+board shows whether the writes above enable anything.
+
+**What the emulator shows.** Espressif's QEMU answers every read of the
+register with host randomness whatever the clocks say, and its RTC_CNTL and
+SYSCON blocks may drop the writes above, so it shows the plumbing and not the
+entropy: the sequence does not hang, the seam seeds, two boots draw
+differently. It does not show whether the writes enable RC_FAST, whether the
+register is pseudo-random with them absent, or whether the pacing is enough.
+Those are checked on the part.
