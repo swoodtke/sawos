@@ -1,0 +1,140 @@
+// The root of the case that seeds the generator after a process has begun to
+// wait for it (`net_svc_seed_late`). The CPU has no entropy source, so the
+// kernel boots unseeded and the child's first draw answers `Unseeded`.
+//
+// Root's manifest puts `Low` at level 1 and `Normal` at level 2. A child no
+// launcher gave a band map runs its `Normal` at level 2 too, so the child's
+// main thread and root's own are at one level, and a thread at `Low` is below
+// both. Root gives the child a System that can draw and read the clock,
+// starts it, starts a thread of its own at `Low` and parks on the child's
+// death. The order holds by construction, with no clock in it:
+//
+//   - The child's thread is ready at level 2 and root's main thread parks, so
+//     the child runs. Nothing else of root's is ready at level 2 or above,
+//     and a thread below a ready one never runs, whatever the ticks.
+//   - The `Low` thread runs only when the child's thread has blocked. The
+//     child first blocks in `draw_seeded`'s wait, after its first
+//     `Unseeded` and after the waiting line.
+//
+// So the seed is added after the child's first draw. The `Low` thread then
+// waits `WAIT_MS` on a Timer of its own, armed once it runs, so the child's
+// own retry (a Timer armed earlier, for a shorter time) is due before the
+// seed is: the waiting line has had its chance to repeat, which is what the
+// case asserts it does not. That wait spaces retries only; a host that
+// stalls through it can lose the repeat, never reorder the seed ahead of the
+// first draw. The thread then adds `ADD_BYTES` bytes credited `SEED_BITS`,
+// which seeds the generator. Root holds the only entropy-add right in the
+// image, which an image description may not name.
+//
+//   SOS seedlatechild: waiting for the kernel's random seed
+//   SOS seedlate: seeding
+//   SOS seedlatechild: drew
+//   SOS seedlate: the child ended status=...
+
+import sos.{SosStatus, Memory, BootSet, SystemRight, Priority}
+import sosmain
+
+static TAG_IMAGE: UInt = 0
+static TAG_RAM: UInt = 1
+
+/// The tag the child's System travels under, and starts with.
+static TAG_BOOT: UInt = 31
+
+static KEY_DEATH: UInt = 2
+static KEY_TIMER: UInt = 3
+
+/// How long the `Low` thread waits before it adds the seed, in milliseconds
+/// of root's clock. It only has to outlast one retry of the child's.
+static WAIT_MS: UInt64 = 600
+
+/// The add: bytes, and the bits they are credited with (the generator's
+/// `SEED_BITS`).
+static ADD_BYTES: Int = 64
+static SEED_BITS: UInt = 256
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer | SystemRight.ClockGet
+                               | SystemRight.Random)
+
+/// The `Low` thread's stack. A thread that prints wants 4 KiB at least.
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func stack_top() unsafe -> UInt {
+    let bytes = (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+    ((&var STACK) as UnsafePointer<UInt>) as UInt + bytes
+}
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS seedlate: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS seedlate: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+/// The `Low` thread: waits `WAIT_MS` on a Timer of its own, then seeds.
+func seeder(arg: UInt) sync -> UInt {
+    let context = sosmain.context()
+    let clock = try context.system().clock_get() catch {
+        panic("SOS seedlate: no clock")
+    }
+    let timer = try clock.timer_create() catch {
+        panic("SOS seedlate: no Timer")
+    }
+    let waiter = try context.process().waiter_create() catch {
+        panic("SOS seedlate: no Waiter")
+    }
+    try waiter.add(timer: &timer, key: KEY_TIMER) catch {
+        panic("SOS seedlate: no attach")
+    }
+    try timer.arm(after_ns: WAIT_MS * 1_000_000) catch {
+        panic("SOS seedlate: no arm")
+    }
+    let _ = try waiter.wait() catch { panic("SOS seedlate: the wait failed") }
+    print("SOS seedlate: seeding")
+    let input: [UInt8; 64] = [0xA5; 64]
+    try context.system().entropy_add(&input[0..ADD_BYTES], SEED_BITS) catch {
+        panic("SOS seedlate: the add failed")
+    }
+    0
+}
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let context = sosmain.context()
+    let child = try context.system().process_create(image: &img, memory: &ram)
+    let boot = try context.system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let waiter = try context.process().waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    let low = try context.process().thread_create(run: seeder, arg: 0,
+                                                  stack_top: stack_top())
+
+    // The child first, so it is ready at level 2 before the `Low` thread
+    // exists; then the `Low` thread, which cannot run while the child can.
+    try child.start(boot_tag: TAG_BOOT)
+    try low.start(band: Priority.Low)
+
+    let wake = try waiter.wait()
+    let (key, what) = (move wake).open()
+    if key != KEY_DEATH {
+        panic("SOS seedlate: woken by key {}", key)
+    }
+    match what {
+        case Process(status) -> {
+            print("SOS seedlate: the child ended status={}", status)
+        },
+        case _ -> { panic("SOS seedlate: the death was no Process") },
+    }
+    let _ = context.system().shutdown(0)
+    return
+}

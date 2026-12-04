@@ -21,7 +21,7 @@ import netstack.bytes.{put_bytes}
 import netstack.tcpconn.{State}
 import netserve.fake.{FakeLink, FakeMemory, cut}
 import netserve.link.{Setup}
-import netserve.server.{Answer, Server, SLOT}
+import netserve.server.{Answer, Server, SECRET_BYTES, SLOT}
 
 /// The guest's and the peer's addresses, on 10.0.2.0/24.
 public func guest_mac() -> MacAddr { MacAddr(octets: [0x52, 0x54, 0, 0x12, 0x34, 0x56]) }
@@ -57,6 +57,12 @@ public func static_setup() -> Setup {
 struct WireFrame {
     len: Int,
     bytes: [UInt8; FRAME_BYTES],
+}
+
+/// The big-endian word of `bytes` at `at`.
+func be32_at(bytes: &[UInt8], at: Int) -> UInt32 {
+    ((bytes[at] as UInt32) << 24) | ((bytes[at + 1] as UInt32) << 16) |
+    ((bytes[at + 2] as UInt32) << 8) | (bytes[at + 3] as UInt32)
 }
 
 /// A datagram the peer's echo heard.
@@ -163,6 +169,10 @@ public struct Bench {
     public peer_bytes: Int,
     /// The source port of each query the peer's DNS server heard.
     public dns_ports: Vector<UInt16>,
+    /// The sequence number of each SYN the server sent the peer.
+    public syn_seqs: Vector<UInt32>,
+    /// The transaction id of each DHCP message the server sent.
+    public dhcp_xids: Vector<UInt32>,
     /// The process serves requests only once the server is ready, as
     /// `svc-net` gives the connections to its Waiter only then.
     serving: Bool,
@@ -193,15 +203,21 @@ extension Bench {
     /// A bench of `clients` connections whose server's interface comes by
     /// `setup`, the driver not yet having said the link is up.
     public init(clients: Int, setup: Setup, started: Bool) -> Bench {
+        let secret: [UInt8; SECRET_BYTES] = [0x5A; SECRET_BYTES]
+        Bench(clients: clients, setup: setup, started: started, secret: &secret)
+    }
+
+    /// A bench whose server is made with `secret`.
+    public init(clients: Int, setup: Setup, started: Bool,
+                secret: &[UInt8; SECRET_BYTES]) -> Bench {
         let dev_mem = FakeMemory.fresh()
         let dev_store = dev_mem.store()
         let shape = try! Layout(slot_bytes: 2048, to_server: DRIVER_SLOTS, to_client: DRIVER_SLOTS)
         let driver = Endpoint.server_laid_out(FakeMemory.at(dev_store), shape)
         let link = FakeLink.fresh()
         let link_at = link.index()
-        let key: [UInt8; 16] = [0x5A; 16]
         let server = boxed(Server(guest_mac(), 1500, Endpoint.client_given(dev_mem, shape),
-                                  move link, setup, &key, clients))
+                                  move link, setup, &secret, clients))
         var peer = Stack(mac: peer_mac())
         let peer_key: [UInt8; 16] = [0xA5; 16]
         peer.tcp_secret(&peer_key)
@@ -232,7 +248,8 @@ extension Bench {
                       peer_conns: Vector<ConnId>(), peer_done: Vector<Bool>(), ends: move ends,
                       stores: move stores, ended: move ended, reqs: Vector<Req>(), now: 0,
                       driver_stopped: false, peer_deaf: false, peer_reads: true,
-                      peer_bytes: 0, dns_ports: Vector<UInt16>(), serving: false)
+                      peer_bytes: 0, dns_ports: Vector<UInt16>(), syn_seqs: Vector<UInt32>(),
+                      dhcp_xids: Vector<UInt32>(), serving: false)
         if started { b.server.value().start(0) }
         b.pump()
         move b
@@ -617,6 +634,7 @@ extension Bench {
         var took = 0
         while not self.driver_stopped {
             let n = try self.driver.receive(&var slot) catch { break }
+            self.note_sent(&slot[..(n as Int)])
             if not self.peer_deaf {
                 self.peer.receive(&slot[..(n as Int)], self.now, &var self.wire)
             }
@@ -646,6 +664,21 @@ extension Bench {
         }
         self.take_ended()
         moved
+    }
+
+    /// Notes the numbers a frame the server sent carries: a TCP SYN's
+    /// sequence number and a DHCP message's transaction id. The frames are
+    /// IPv4 with no options.
+    func note_sent(&var self, frame: &[UInt8]) {
+        if frame.len() < 50 || frame[12] != 0x08 || frame[13] != 0 || frame[14] != 0x45 {
+            return
+        }
+        let proto = frame[23]
+        if proto == 6 && (frame[47] & 0x12) == 0x02 {
+            try! self.syn_seqs.push(be32_at(&frame, 38))
+        } else if proto == 17 && frame[36] == 0 && frame[37] == 67 {
+            try! self.dhcp_xids.push(be32_at(&frame, 46))
+        }
     }
 
     /// The peer's UDP echo sends back each datagram it heard; its TCP echo

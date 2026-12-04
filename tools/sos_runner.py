@@ -312,6 +312,8 @@ CHILD_LOCK_RECURSION_BARE_PKG = os.path.join(TESTS_DIR,
 CHILD_LOCK_REVOKED_PKG = os.path.join(TESTS_DIR, "child-lock-revoked")
 TASK_BOUNDED_WAITS_PKG = os.path.join(TESTS_DIR, "task-bounded-waits")
 BOUNDED_SEND_ROOT_PKG = os.path.join(TESTS_DIR, "bounded-send-root")
+SEED_LATE_ROOT_PKG = os.path.join(TESTS_DIR, "seed-late-root")
+SEED_LATE_CHILD_PKG = os.path.join(TESTS_DIR, "seed-late-child")
 BOUNDED_SEND_CHILD_PKG = os.path.join(TESTS_DIR, "bounded-send-child")
 BOUNDED_ROOM_ROOT_PKG = os.path.join(TESTS_DIR, "bounded-room-root")
 BOUNDED_ROOM_CHILD_PKG = os.path.join(TESTS_DIR, "bounded-room-child")
@@ -16157,6 +16159,35 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # The seed arrives after a process has begun to wait for it. The CPU
+        # has no source, so the kernel boots unseeded and the child's first
+        # draw answers `Unseeded`. The child draws as `svc-net` does, through
+        # `seeddraw`, which prints its waiting line once however many times
+        # it retries. Root, which holds `entropy-add` (an image description
+        # may not name it), waits several of the child's retries and then
+        # adds a seed, and the child's draw goes through. Root's wait is a
+        # lower bound only: the case reads no count of retries.
+        "name": "net_svc_seed_late",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": SEED_LATE_ROOT_PKG,
+        "children": [SEED_LATE_CHILD_PKG],
+        "cpu": {"riscv32": "rv32", "riscv32-flat": "rv32",
+                "arm64": "cortex-a53"},
+        "expect_out": [
+            "{banner}",
+            "SOS: random unseeded: no source\n",
+            "SOS seedlatechild: waiting for the kernel's random seed",
+            "SOS seedlate: seeding",
+            "SOS seedlatechild: drew",
+            "SOS seedlate: the child ended status="],
+        # The waiting line is printed once, not once a retry.
+        "expect_regex": [
+            r"(?s)\A(?:(?!waiting for the kernel's random seed).)*"
+            r"waiting for the kernel's random seed"
+            r"(?:(?!waiting for the kernel's random seed).)*\Z"],
+        "expect_clean_exit": True,
+    },
+    {
         # `PipeInletOp.Taken` (spec §2.1): the count of messages a
         # connection's server has taken, read through the client end. A post
         # takes nothing; a `take` adds one; a delivery under a consuming
@@ -19249,6 +19280,42 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # `net_svc_udp`'s image booted twice with the peer logging every DHCP
+        # transaction id and DNS (id, port) the guest drew (`svc_ids`): each
+        # boot logs some, and the two boots' sets differ, since `svc-net`'s
+        # secret comes from the kernel's generator. The case asserts that the
+        # numbers differ, never what they are.
+        "name": "net_svc_ids_differ",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_svc_ids_differ.toml",
+                       "riscv32-flat": "net_svc_ids_differ_flat.toml",
+                       "arm64": "net_svc_ids_differ_arm64.toml"},
+        "net": {"script": "svc_ids"},
+        "boots": 2,
+        "differ_peer": "ids: ",
+        "expect_out": ["{banner}",
+                       *NET_SVC_UP,
+                       "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 "
+                       "gateway 10.0.2.2 dns 10.0.2.3, by dhcp",
+                       "SOS sockclient: attached, slots 4 and 4",
+                       "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 "
+                       "dns 10.0.2.3 mtu 1500",
+                       "SOS sockclient: udp socket 0 on port 49152",
+                       "SOS sockclient: udp echo from 10.0.2.2:7: hello over "
+                       "udp",
+                       "SOS sockclient: udp closed",
+                       *net_svc_end(0, 0)],
+        "expect_peer": [
+            "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+            "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+            *NET_SVC_PEER_UP,
+            "peer: udp 14 bytes from 10.0.2.15:49152 to port 7, echoed",
+            "peer: closed after 5 frames",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
         # A TCP echo through `svc-net`: the connection held until the
         # handshake is done, a message written and read back, and the close.
         # The application ends at once; `svc-net` ends only when the close it
@@ -21967,6 +22034,21 @@ def _check_peer(case, peer):
     return True, ""
 
 
+def _take_differ_peer(peer, prefix):
+    """Split a `net` case's peer log at its `differ_peer` lines: returns
+    (the peer with those lines removed, the lines, None), or (peer, None, why)
+    when the peer logged none. A line is the peer's `peer: ` prefix and then
+    `prefix`."""
+    status, lines, err = peer
+    head = "peer: " + prefix
+    kept = [line for line in lines if not line.startswith(head)]
+    found = [line for line in lines if line.startswith(head)]
+    if not found:
+        return peer, None, (f"the peer logged no line starting {head!r} "
+                            f"(got {lines!r})")
+    return (status, kept, err), found, None
+
+
 def _netpeer_binary(blade_bin):
     """`blade build --force` the network peer; return its binary's path. The
     previous binary is deleted first, as `_build_sosimage` does."""
@@ -22123,7 +22205,10 @@ def _judge_boots(case, arch, boot):
     """Boot a case `case.get("boots", 1)` times and judge each boot.
 
     `boot()` runs one fresh boot and returns (status, out, timed_out, peer),
-    `peer` being None unless the case has a `net`. A case with `differ` names
+    `peer` being None unless the case has a `net`. A case with `differ_peer`
+    does the same with the lines of the peer's log that start `peer: ` and
+    the prefix: each boot must log at least one, and no two boots' sets of
+    them may be equal. A case with `differ` names
     the prefix of one console line per boot (a drawn value the case cannot
     know): the line is taken out of the transcript before `_check` holds the
     rest to the case's expectations, each boot must print exactly one, and no
@@ -22134,7 +22219,9 @@ def _judge_boots(case, arch, boot):
     stack report.
     """
     prefix = case.get("differ")
+    peer_prefix = case.get("differ_peer")
     lines = []
+    peer_sets = []
     first = None
     for n in range(case.get("boots", 1)):
         status, out, timed_out, peer = boot()
@@ -22148,6 +22235,11 @@ def _judge_boots(case, arch, boot):
             lines.append(line)
         ok, reason = _check(case, arch, status, judged, timed_out)
         if ok and case.get("net"):
+            if peer_prefix is not None:
+                peer, found, why = _take_differ_peer(peer, peer_prefix)
+                if why is not None:
+                    return False, f"boot {n + 1}: {why}", first
+                peer_sets.append(frozenset(found))
             ok, reason = _check_peer(case, peer)
         elif not ok and peer is not None:
             reason += f"; the peer logged {peer[1]!r}"
@@ -22157,6 +22249,10 @@ def _judge_boots(case, arch, boot):
     if len(set(lines)) != len(lines):
         return False, (f"the boots printed the same {prefix!r} line "
                        f"({lines[0]!r}): their sources did not differ"), first
+    if len(set(peer_sets)) != len(peer_sets):
+        return False, (f"the boots' peer logs held the same {peer_prefix!r} "
+                       f"lines ({sorted(peer_sets[0])!r}): their sources did "
+                       f"not differ"), first
     return True, "", first
 
 

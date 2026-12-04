@@ -133,6 +133,14 @@ public static BACKLOG: Int = 4
 public static DNS_RETRY_MS: UInt64 = 1000
 public static DNS_TRIES: UInt32 = 3
 
+/// The bytes of the secret a server is made with: the first `KEY_BYTES` key
+/// the stack's TCP sequence numbers, the next `KEY_BYTES` key the server's
+/// own draws. Two keys, because an ISN's hash and a draw are the same
+/// function on inputs of one length, and one key would tie them.
+public static SECRET_BYTES: Int = 32
+
+static_assert(SECRET_BYTES == 2 * KEY_BYTES, "the secret is the ISN key and the draw key")
+
 /// The ports a query draws before it takes the next free one.
 static PORT_DRAWS: Int = 8
 
@@ -708,8 +716,8 @@ public struct Server<M: Shared, L: Link> {
     private dhcp: dhcp.Client?,
     /// The DNS server `Resolve` asks: the static one, or the lease's.
     private dns_server: Ipv4Addr,
-    /// The key the TCP sequence numbers are drawn with, which also draws the
-    /// DHCP transaction id and each query's id, so neither is guessable.
+    /// The key the DHCP transaction id, each query's id and each query's
+    /// source port are drawn with: the secret's second half.
     private k0: UInt64,
     private k1: UInt64,
     private draws: UInt64,
@@ -721,7 +729,7 @@ public struct Server<M: Shared, L: Link> {
 extension Server<M: Shared, L: Link>: NoCopy {}
 
 /// The eight bytes of `key` from `at`, least significant first.
-func le64(key: &[UInt8; KEY_BYTES], at: Int) -> UInt64 {
+func le64(key: &[UInt8; SECRET_BYTES], at: Int) -> UInt64 {
     var v: UInt64 = 0
     var i = 7
     while i >= 0 {
@@ -763,18 +771,25 @@ func ended_status(error: CallError) -> SockStatus {
 extension Server<M: Shared, L: Link> {
     /// A server for the interface `mac` of `mtu`, on the driver's ring `dev`
     /// whose doorbells are `link`, for `clients` connections, its address to
-    /// come by `setup` and its TCP sequence numbers keyed by `key`. Nothing
-    /// is sent before `start`.
+    /// come by `setup`. `secret` is random bytes known to no other host: its
+    /// first half keys the stack's TCP sequence numbers and its second half
+    /// the server's draws (`SECRET_BYTES`). Nothing is sent before `start`.
     ///
     /// `dev`'s slots are at most `SLOT` bytes; larger is a caller's bug, and
     /// panics.
     public init(mac: MacAddr, mtu: UInt16, dev: Endpoint<M>, link: L, setup: Setup,
-                key: &[UInt8; KEY_BYTES], clients: Int) -> Server<M, L> {
+                secret: &[UInt8; SECRET_BYTES], clients: Int) -> Server<M, L> {
         if (dev.layout().slot_bytes() as Int) > SLOT {
             panic("Server: the driver's slots are larger than {}", SLOT)
         }
         var stack = Stack(mac: mac)
-        stack.tcp_secret(&key)
+        var isn_key: [UInt8; KEY_BYTES] = [0; KEY_BYTES]
+        var k = 0
+        while k < KEY_BYTES {
+            isn_key[k] = secret[k]
+            k = k + 1
+        }
+        stack.tcp_secret(&isn_key)
         var list = Vector<Client<M>>()
         var incoming = Vector<Incoming>()
         var i = 0
@@ -793,7 +808,7 @@ extension Server<M: Shared, L: Link> {
             case Dhcp(_) -> Ipv4Addr.unspecified(),
         }
         Server(stack: stack, io: move io, clients: move list, setup: setup, mtu: mtu, dhcp: None,
-               dns_server: dns_server, k0: le64(&key, 0), k1: le64(&key, 8), draws: 0,
+               dns_server: dns_server, k0: le64(&secret, KEY_BYTES), k1: le64(&secret, KEY_BYTES + 8), draws: 0,
                closing: [None; TCP_CONNECTIONS])
     }
 
@@ -1050,9 +1065,9 @@ extension Server<M: Shared, L: Link> {
         }
     }
 
-    /// A draw from the key: a number no host without the key can guess
-    /// within one boot. Each is the keyed hash of a count from zero, so one
-    /// boot of an image draws what the last drew (`svc-net`'s docs).
+    /// A draw from the draw key: a number no host without the key can guess.
+    /// Each is the keyed hash of a count from zero, so the numbers differ
+    /// between boots as the key does.
     func draw(&var self) -> UInt32 {
         self.draws = self.draws &+ 1
         var tag: [UInt8; 12] = [0; 12]

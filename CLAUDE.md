@@ -85,16 +85,17 @@ drivers/           # userspace device drivers and the protocol packages their
                    # sockproto, over a `Link` trait, with fake rings and a
                    # model of the process's loop (a second stack the peer)
                    # for its hosted tests, and svc-net/ the process around
-                   # it, whose interface setup and key are its build inputs
-                   # `netconfig` and `netsecret`. uartcore/ is the UART
-                   # drivers' hosted core: the receive and transmit rings,
-                   # gap marks, held reads and writes, sync marks and the
-                   # serve state machine, over a `UartDevice` trait, with a
-                   # fake UART and a model of a driver's loop for its hosted
-                   # tests; svc-uart-esp32s3/ is the ESP32-S3's UART0 driver
-                   # on it, interrupt-driven both ways, which holds the
-                   # console claim while it serves and whose rings and
-                   # thresholds are its build input `uartconfig`
+                   # it, whose interface setup is its build input
+                   # `netconfig` and which draws its key through seeddraw/,
+                   # the draw that waits for the kernel's seed. uartcore/ is
+                   # the UART drivers' hosted core: the receive and transmit
+                   # rings, gap marks, held reads and writes, sync marks and the
+                   # serve state machine, over a `UartDevice` trait, with a fake
+                   # UART and a model of a driver's loop for its hosted tests;
+                   # svc-uart-esp32s3/ is the ESP32-S3's UART0 driver on it,
+                   # interrupt-driven both ways, which holds the console claim
+                   # while it serves and whose rings and thresholds are its
+                   # build input `uartconfig`
 rt/common/         # `sosrt`: the SOS runtime, arch-free + role-free Saw, and
                    # the generator's crypto: `chacha`, `blake2s`, `drbg` (a
                    # ChaCha20 generator over a BLAKE2s pool) and `wipe`

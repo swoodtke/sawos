@@ -8,18 +8,18 @@
 //!
 //! # Start
 //!
-//! The driver is attached first (`Attach` of `DEV_SLOTS` each way): its reply
-//! carries the ring, which is checked as input (it carries `Map`, its mapping
-//! holds the layout) and mapped. The server is made on it with the
-//! interface's `netconfig` setup and the key `netsecret` gives, and the
-//! driver is asked for its first event. The first `LinkUp` starts the
-//! interface: a static configuration at once, or a DHCP client whose lease
-//! brings it up. Only then is each connection's server end given to the
-//! Waiter, so an application's requests wait in its pipe until the interface
-//! has an address, and a line says it is up. A driver gone before that
-//! readies the server too (`Server.ready`): the connections are served, an
-//! operation that needs the interface answers `Down`, and the applications'
-//! ends are seen, so the process can end.
+//! The secret is drawn first (below). The driver is then attached (`Attach` of
+//! `DEV_SLOTS` each way): its reply carries the ring, which is checked as
+//! input (it carries `Map`, its mapping holds the layout) and mapped. The
+//! server is made on the ring with the interface's `netconfig` setup and the
+//! secret, and the driver is asked for its first event. The first `LinkUp`
+//! starts the interface: a static configuration at once, or a DHCP client
+//! whose lease brings it up. Only then is each connection's server end given
+//! to the Waiter, so an application's requests wait in its pipe until the
+//! interface has an address, and a line says it is up. A driver gone before
+//! that readies the server too (`Server.ready`): the connections are served,
+//! an operation that needs the interface answers `Down`, and the
+//! applications' ends are seen, so the process can end.
 //!
 //! # The loop
 //!
@@ -68,16 +68,17 @@
 //! ended or reached TIME-WAIT, and every frame in the driver's ring has gone
 //! out. A kernel call that fails while serving is a line, and exit 1.
 //!
-//! # A hazard: the same numbers every boot
+//! # Where the numbers come from
 //!
-//! The kernel has no source of randomness, so every number the server draws
-//! is the keyed hash of a count from zero, under the image's `netsecret`:
-//! the DHCP transaction id, each DNS query's id and source port, and the TCP
-//! initial sequence numbers (`netstack.isn`, whose clock part also counts
-//! from boot). Within a boot a host without the key cannot guess them; from
-//! one boot of an image to the next they repeat, so a host that watched one
-//! boot can forge the next boot's DHCP and DNS answers, and guess its
-//! sequence numbers. It stands until the kernel gives a random source.
+//! The process draws `netserve.SECRET_BYTES` from the kernel's generator
+//! (`System.random_fill`) before it attaches to the driver, and the server keys
+//! every number it draws with them: the DHCP transaction id, each DNS query's
+//! id and source port, and the TCP initial sequence numbers
+//! (`netstack.isn`). The secret is new each boot, so a host that watched one
+//! boot cannot predict the next's. While the generator has no seed the draw
+//! answers `Unseeded`: the process prints one line, retries every
+//! `SEED_RETRY_MS` on the Timer it later runs the stack's clock on, and
+//! does nothing else until it has the secret.
 
 import sos.{AttachMode, Clock, MapAccess, Mapping, Memory, MemoryRight, PipeInlet,
             PipeMsg, PipeOutlet, PipeRequest, SosStatus, Timer, WaitResult, Waiter,
@@ -88,9 +89,9 @@ import netdevproto.{AttachInfo, NetdevBody, NetdevError, attach_reply, event_rep
 import sockproto
 import sockproto.{SockBody, SockStatus}
 import netstack.{Config, Ipv4Addr, MacAddr}
-import netserve.{Counts, Keys, Link, LinkError, Server, MAX_HELD}
+import netserve.{Counts, Keys, Link, LinkError, Server, MAX_HELD, SECRET_BYTES}
 import netconfig.{setup}
-import netsecret.{key}
+import seeddraw.{draw_seeded}
 import sosmain
 
 static_assert(netdevproto.BODY_BYTES == PIPE_BODY_BYTES, "the driver's wire's body is the kernel's")
@@ -132,6 +133,10 @@ static DEV_SLOTS: UInt16 = 8
 
 /// The Timer's period, which is the stack's clock's resolution.
 static POLL_MS: UInt64 = 100
+
+/// The wait between draws while the kernel's generator has no seed. Each
+/// draw mixes a sample in the kernel, so a slow source seeds meanwhile.
+static SEED_RETRY_MS: UInt64 = 100
 
 // =============================================================================
 // Words for the transcript
@@ -767,26 +772,39 @@ func boxed(server: Server<SharedWindow, PipeLink>) unsafe -> Result<Box<Server<S
     Box<Server<SharedWindow, PipeLink>>.make(move server)
 }
 
-/// Attaches to the driver, makes the server, the Waiter and the Timer, and
-/// asks the driver for its first event.
+/// The server's secret, drawn from the kernel's generator. While it has no
+/// seed the draw is retried (`seeddraw`), once each `SEED_RETRY_MS` on
+/// `timer`, which `waiter` holds alone, and the wait is without end.
+func draw_secret(waiter: &Waiter, timer: &Timer) -> Result<[UInt8; SECRET_BYTES], UInt> {
+    var secret: [UInt8; SECRET_BYTES] = [0; SECRET_BYTES]
+    try draw_seeded(&sosmain.context().system(), "svcnet",
+                    &var secret[0..SECRET_BYTES], &timer, &waiter,
+                    SEED_RETRY_MS) catch {
+        return failed("the random draw", &error)
+    }
+    secret
+}
+
+/// Makes the Waiter and the Timer, draws the secret, attaches to the driver,
+/// makes the server, and asks the driver for its first event.
 func start(inlet: PipeInlet, outlets: Vector<PipeOutlet?>) -> Result<Shell, UInt> {
-    let dev = try attach_driver(&inlet)
-    let (info, dev_view, end) = (move dev).open()
     let waiter = try sosmain.context().process().waiter_create() catch {
         return failed("the Waiter", &error)
-    }
-    let link_waiter = try waiter.mint() catch { return failed("the Waiter's sibling", &error) }
-    let secret = key()
-    let link = PipeLink(inlet: move inlet, waiter: move link_waiter)
-    let server = try boxed(Server(MacAddr(octets: info.mac), info.mtu, end,
-                                  move link, setup(), &secret, CLIENTS)) catch {
-        return failed_plainly("no room for the server")
     }
     let clock = try sosmain.context().system().clock_get() catch {
         return failed("the clock", &error)
     }
     let timer = try clock.timer_create() catch { return failed("the Timer", &error) }
     try waiter.add(timer: &timer, key: KEY_TIMER) catch { return failed("the Timer's attach", &error) }
+    let secret = try draw_secret(&waiter, &timer)
+    let dev = try attach_driver(&inlet)
+    let (info, dev_view, end) = (move dev).open()
+    let link_waiter = try waiter.mint() catch { return failed("the Waiter's sibling", &error) }
+    let link = PipeLink(inlet: move inlet, waiter: move link_waiter)
+    let server = try boxed(Server(MacAddr(octets: info.mac), info.mtu, end,
+                                  move link, setup(), &secret, CLIENTS)) catch {
+        return failed_plainly("no room for the server")
+    }
     try timer.arm(after_ns: POLL_MS * 1_000_000, interval_ns: POLL_MS * 1_000_000) catch {
         return failed("the Timer's arm", &error)
     }
