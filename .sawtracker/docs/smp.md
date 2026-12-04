@@ -1,9 +1,23 @@
 # Using the ESP32-S3's second core: a design
 
-Revision 3, Nov 26. A design only: nothing here is built until the owner and
-the reviewer have read it. Written against main at `76460836`, with SO-148's
-inheritance lock (`.p4` r6, approved, in the merge queue) taken as landed.
-Revisions 1 and 2 are kept in scratch.
+Revision 4, Dec 4. Written against main at `76460836`, with SO-148's
+inheritance lock taken as landed; revision 4's changes are against main at
+`5ef5ef71`. Revisions 1 and 2 are kept in scratch.
+
+**Changes in revision 4**, from the owner's ruling (Dec 4): **the thread is the
+unit of placement.**
+
+- **A launcher grants a process a set of cores** (`ProcessOp.Cores`, a mask
+  and the main thread's core), in place of revision 3's one core per process.
+  Unset, the set is the launcher's own core alone, which is today's machine.
+- **Each thread runs on one core of its process's set,** chosen at its start
+  (`ThreadOp.Start`'s core); unset, its starter's core. A thread's core is
+  fixed for its life in this stage; moving a started thread is on the later
+  list (§11).
+- **Two threads of one process can run at once from the first two-core
+  stage,** so §3's hardening (U4) is no longer beside U2: it lands before U2
+  (§10). The core set is the boundary a launcher controls; which core of the
+  set a thread runs on is the process's own choice, and not a protection.
 
 **Changes in revision 3**, from the owner's rulings (SO-170):
 
@@ -40,16 +54,19 @@ neither.
   idling and stopping (§2).
 - **Per core:** ready lists (the eight levels and the bitmap), the running
   thread, the tick, idle, and a reschedule IPI.
-- **Placement is a launcher's policy:** `ProcessOp.Core(core)` between the
-  create and the start; unset, a child runs on its launcher's core, so an
-  image that places nothing is today's machine with core 1 idle. In this
-  stage every thread of a process runs on the process's core, but nothing
-  relies on it (§3).
+- **Placement is per thread, within a set the launcher grants:**
+  `ProcessOp.Cores(mask, main)` between the create and the start gives the
+  process its cores and its main thread's core; each later thread is placed
+  on a core of the set at its start (§8). Unset, the set is the launcher's
+  core alone and every thread runs there, so an image that places nothing is
+  today's machine with core 1 idle. Two threads of one process may run at
+  once, and nothing relies on them not (§3).
 - **Core 0 serves every Timer and every device line;** a wake for a thread on
   core 1 is an IPI.
 - **The panic stops the other core first** (§6).
 
-What it gives the projects: separate programs on separate cores.
+What it gives the projects: separate programs on separate cores, and one
+program's threads spread over both.
 
 ---
 
@@ -244,9 +261,9 @@ frame, which the restart removes.
 
 ## 3. What holds on full SMP
 
-Placement on one core is the first stage's policy. The spec says so, and
-says that threads of one process may run at once (§9). Each mechanism, held to
-that:
+Threads of one process run on two cores at once whenever their process's
+set holds both and its threads are placed apart, from the first two-core
+stage. The spec says so (§9). Each mechanism, held to that:
 
 - **The section word is preemption deferral, never mutual exclusion.** Its
   rule, "while the depth is nonzero no thread of the process runs but the
@@ -297,14 +314,19 @@ that:
     21-28]; no two-core board uses them.
   - The audit is U4 (§10): every comment in `rt/`, `drivers/` and the kernel
     that argues from one core.
-- **The kernel** keeps a thread's core in its slot, set from its process at
-  its start, and the ready lists key on the thread's core, not the process's,
-  so thread placement later changes the setter and nothing else.
+- **The kernel** keeps a thread's core in its slot, set at its start from the
+  start's core argument or the starter's core, and held to its process's set;
+  the ready lists, the wake's preemption check and the IPI key on the
+  thread's core, never on a process's. A process's set is read only when one
+  of its threads is placed.
 
 ---
 
 ## 4. The scheduler
 
+- **A thread's core** is fixed from its start to its exit in this stage.
+  A process running on two cores is two threads on two lists; nothing in the
+  scheduler keys on a process's core.
 - **Per-core lists**: today's eight lists and bitmap, one set per core;
   `ready_push`, `ready_pop`, `ready_remove`, `ready_rotate` and
   `ready_remove_process` take the thread's core [read
@@ -444,19 +466,32 @@ release, then `secondary_main`.
 
 ## 8. The API and the image
 
-- **`ProcessOp.Core(core)`**, between the create and the start, on
-  `ProcessRight.BandMap`. Answers in order: no right is `AccessDenied`; a
-  child not `Created` is the `BadState` fault; a core the board does not have
-  is the `BadArg` fault. The last call wins; unset, the launcher's core. No
-  per-thread core in this stage.
+- **`ProcessOp.Cores(mask, main)`**, between the create and the start, on
+  `ProcessRight.BandMap`: the process's core set (bit n is core n) and its
+  main thread's core. Answers in order: no right is `AccessDenied`; a child
+  not `Created` is the `BadState` fault; an empty mask, a bit for a core the
+  board does not have, or a `main` outside the mask is the `BadArg` fault.
+  The last call wins. Unset, the set is the calling thread's core alone and
+  the main thread runs there.
+- **`ThreadOp.Start`'s core.** The start's second argument is the thread's
+  core plus one; zero is the starting thread's core. In `sos`,
+  `Thread.start(band:, core:)`, with `core` an optional core number. The
+  rights are the start's, `ThreadRight.Start`: placing a thread is part of
+  starting it. A core outside the thread's process's set is the `BadArg`
+  fault, and a starter whose own core is outside the target's set (a launcher
+  starting a thread in a child placed elsewhere) must name a core. Once
+  started, a thread's core does not change.
 - **`CORE_OP`**, a no-handle op as `THREAD_ID_OP` is [read PS:603-606],
   answers the core the caller is running on at that trap. It grants nothing;
-  under later thread placement it stays true for the moment it answers.
+  if a later stage moves started threads, it stays true for the moment it
+  answers.
 - **The builder**: `board.toml` `cores` (2 on both S3 boards and riscv32, 1
   on riscv32-flat, arm64 and the C3), held to the HAL's `CORES`;
-  `process.toml` `core = N`, refused past the board's `cores`;
-  `bootplan.Child.core`; the stock root's `child.core(...)` after
-  `band_map` [read PS:943-951].
+  `process.toml` `cores = [0, 1]` and `core = N` (the main thread's, which
+  must be in `cores`; with `cores` alone, its lowest), each refused past the
+  board's `cores`; `bootplan.Child.cores` and `.core`; the stock root's
+  `child.cores(...)` after `band_map` [read PS:943-951]. A process's own
+  threads choose their cores in its code.
 
 ---
 
@@ -464,15 +499,16 @@ release, then `secondary_main`.
 
 - §7: "Uniprocessor kernel in v1" [read spec.md:4206-4208] becomes the
   model: one kernel, a lock, per-core lists, tick and idle, the IPI, the
-  machine-wide deadlock; **placement is a launcher's policy, and threads of
-  one process may run at once**; nothing above relies on them not.
+  machine-wide deadlock; **a launcher grants a process its cores, each thread
+  runs on one of them, and threads of one process may run at once**; nothing
+  above relies on them not.
 - §7's section word: preemption deferral, not mutual exclusion; data it
   covers is under a real lock too (§3).
 - §7's inheritance lock: the wait's order and the give's ordering (§3).
 - §8: kill and doom across cores (§2.3). §9: the IPI and the stop. §9b: the
   lock. §2.6: core 0's comparator carries every Timer, each core its tick.
-  §2.7: `ProcessOp.Core`, `CORE_OP`. §11: the later list. §12: root's core
-  and the plan's step.
+  §2.7: `ProcessOp.Cores`, `ThreadOp.Start`'s core, `CORE_OP`. §11: the
+  later list. §12: root's core and the plan's step.
 - CLAUDE.md: riscv32's two harts, and the cross-core construction rule
   (§10.1).
 
@@ -495,8 +531,11 @@ both to progress times out.
 | case | shows |
 |---|---|
 | `smp_up` | `SOS: core 1 up`, before the handover |
-| `core_place` | children placed on 0 and 1 read their core with `CORE_OP`; an unplaced one reads its launcher's |
-| `core_refused` | `ProcessOp.Core`'s refusals in order |
+| `core_place` | children whose sets are {0} and {1} read their main thread's core with `CORE_OP`; an unplaced one reads its launcher's; a child with {0, 1} and `main` 1 reads 1 |
+| `core_refused` | `ProcessOp.Cores`' refusals in order, and `ThreadOp.Start`'s: a core outside the set, and a starter outside the set naming none |
+| `core_threads` | one process with {0, 1} starts a thread on each core, tick off; each reads its core and spins until the other's counter moves |
+| `core_thread_default` | a thread started with no core runs on its starter's core, in a process whose set holds both |
+| `core_heap` | two threads of one process on two cores allocate and free for a fixed count through the runtime's heap; every count exact and the heap's checks clean |
 | `core_parallel` | two children on two cores, tick off, each spins until the other's counter moves |
 | `core_wake` | a core-1 child's `High` thread, parked on an Event, preempts its own `Normal` spinner when root signals: the IPI; and the same with core 1 idle |
 | `core_timer` | a core-1 child's Timer fires through core 0's comparator and wakes it |
@@ -505,7 +544,7 @@ both to progress times out.
 | `core_deadlock`, `core_not_deadlock` | one deadlock line when both cores block; none while core 1 still runs |
 | `core_stop` | a harness kernel stops from core 0 with core 1 spinning masked, and from core 1 without the lock; the acknowledgement and the line |
 | `core_lock_churn` | both cores hammer shared objects for a fixed count; every count exact (a net for a missing lock, never a flaky pass) |
-| `core_section`, `core_lock`, `pktring` | SO-148's section and lock cases and a ring between processes on two cores |
+| `core_section`, `core_lock`, `pktring` | SO-148's section and lock cases with the two threads of one process on two cores, and a ring between processes on two cores |
 
 **Board stages** (U3): core 1 comes up (its handover state, its cache buses,
 a core-1 process in place from flash); the stop holds it (a word core 1
@@ -522,19 +561,22 @@ U1  L  Opus    The lock, the shared stack and entry stacks, per-core state
                of pick_next, RUNNING_PROCESS, the dead-current check, the
                retry, the stop word; spec §7, §9b. No transcript changes.
                After SO-148's lock and runtime-locks units.
+U4  M  Opus    Full-SMP soundness: the section's spec text, the inheritance
+               lock's wait order and give ordering, pktring's release and
+               acquire, the runtime heap's locks under real contention, and
+               the audit of one-core comments in rt/, drivers/ and the
+               kernel. After U1, before U2: from U2 on, two threads of one
+               process can run at once. Its two-core cases come with U2.
 U2  L  Opus    riscv32 on two harts: release, msip IPI, per-hart tick, the
                machine-wide deadlock, kill and doom across cores, the
-               riscv stop, ProcessOp.Core, CORE_OP, the builder's `core`
-               and the stock root's step; §10's cases; spec §2.6, §2.7, §8,
-               §9, §12. After U1.
+               riscv stop, ProcessOp.Cores, ThreadOp.Start's core, CORE_OP,
+               the builder's `cores` and `core` and the stock root's step;
+               §10's cases, U4's two-core cases among them; spec §2.6,
+               §2.7, §8, §9, §12. After U4.
 U3  L  Opus    The S3: core 1's start, entry and entry stack, the FROM_CPU
                IPIs, TARGET1, the NMI stop, stall and reset hold, the switch
                and PSRAM guards; the smoke's cases; ABI.md's second-core
                section; the two board stages. After U0 and U2.
-U4  M  Opus    Full-SMP soundness: the section's spec text, the inheritance
-               lock's wait order and give ordering, pktring's release and
-               acquire, and the audit of one-core comments in rt/, drivers/
-               and the kernel. Beside U2; before U3's cases.
 ```
 
 ---
@@ -550,7 +592,8 @@ Not designed now; each gets a design when it is next.
   result would justify splitting the lock.
 - Per-core stats rows.
 - arm64 on two cores.
-- Placing threads, not just processes, and other placement policies.
+- Moving a started thread to another core of its set, by itself or by a
+  holder of its handle, and placement the kernel chooses within the set.
 - A grant cap on which cores a launcher may place on.
 
 ---
