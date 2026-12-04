@@ -46,9 +46,13 @@ Every implementing agent follows these. A unit's issue carries its own
 
 ## Tests
 
-- Run targeted cases while you work, on every profile the change touches:
+- **Test only what your change touches** (owner ruling). Run the cases your
+  change affects, on every profile it touches:
   `SAWLANG_ROOT=<path given at dispatch> python3 tools/sos_runner.py --case a,b`
-  and `--arch NAME` for one profile. `--board esp32c3` is the C3 smoke.
+  and `--arch NAME` for one profile; `--board esp32s3` is the S3 smoke and
+  `--board esp32c3` the C3's. Run `blade test` in a hosted package you
+  changed. Never run the whole `make sos-test` or `make sos-smoke-esp32s3`:
+  the server runs the full suite on every patch, and it is the final test.
 - A new case asserts console lines, as its neighbours in `tools/sos_runner.py`
   do. Write its header comment to say what the case proves.
 - **Every new check needs a mutation check:** remove or invert the code under
