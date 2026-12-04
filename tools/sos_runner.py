@@ -13023,6 +13023,28 @@ TEST_CASES = [
         "expect_clean_exit": False,
     },
 
+    # The launch convention's `random` (`tests/images/stock_random*.toml`):
+    # the stock root gives a child that names no System rights the default,
+    # `random` among them, and that child's draw is answered (a value or
+    # `Unseeded`, never asserted); a child whose declaration names rights
+    # without `random` takes the `AccessDenied` fault (`Faulted` << 16 | 3).
+    {
+        "name": "stock_random",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "stock_random.toml",
+                       "riscv32-flat": "stock_random_flat.toml",
+                       "arm64": "stock_random_arm64.toml"},
+        "expect_out": ["{banner}",
+                       "SOS randdefault: drawing",
+                       "SOS randdefault: answered",
+                       "SOS randnarrow: drawing",
+                       "SOS: process fault: access denied process={two}",
+                       "root: randdefault ended status=65536",
+                       "root: randnarrow ended status=131075"],
+        "expect_tail": "root: randnarrow ended status=131075",
+        "expect_clean_exit": True,
+    },
+
     # The opt-in `physical` off by default
     # (`tests/images/stock_physical_default*`): a process with no
     # `[ceilings]` gets `Memory` and `Pool` ceilings of
@@ -27828,6 +27850,21 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                            "SOS stockheap: the share reads back its mark: yes",
                            "SOS: process exit: code={zero} process={one}",
                            "root: heap ended status=65536"],
+            "expect_clean_exit": True,
+        },
+        {
+            # The gate's `stock_random` on this board
+            # (`tests/images/stock_random_s3.toml`).
+            "name": "stock_random",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "stock_random_s3.toml"},
+            "expect_out": ["{banner}",
+                           "SOS randdefault: drawing",
+                           "SOS randdefault: answered",
+                           "SOS randnarrow: drawing",
+                           "SOS: process fault: access denied process={two}",
+                           "root: randdefault ended status=65536",
+                           "root: randnarrow ended status=131075"],
             "expect_clean_exit": True,
         },
         {

@@ -6479,15 +6479,16 @@ reserved.
   `Post | Transfer`, a server the outlet. It starts the child with its System
   record's tag, a sibling masked with the System rights the
   record names (`rights`, by `SystemRight`'s names: `debug`, `process-self`,
-  `clock-get`, `transfer`, and `console` for the image's console, below),
+  `clock-get`, `transfer`, `random`, and `console` for the image's console,
+  below),
   and keeps the child's Process handle. A record
   that names none keeps the image's default, the `rights` of its image
-  description's `[system]`. When the image states none, that is all four,
-  or in an image that names a console (below) `process-self`, `clock-get`
-  and `transfer`: there a program written with `main` prints through the
-  console, so `debug` is for a process that writes through the debug print,
+  description's `[system]`. When the image states none, that is all five,
+  or in an image that names a console (below) `process-self`, `clock-get`,
+  `transfer` and `random`: there a program written with `main` prints through
+  the console, so `debug` is for a process that writes through the debug print,
   the console's driver among them, and its record names it. An empty list,
-  in either place, keeps none. Those four are the ceiling: every right an
+  in either place, keeps none. Those five are the ceiling: every right an
   image may name, so an image narrows the default and never widens it, and
   with `console` every right a declaration may name; the image builder
   refuses any other right by name. `console` is `SystemRight.Console`, the
@@ -6495,9 +6496,10 @@ reserved.
   console, the process serving `[image] console`: the builder refuses it, by
   name, in any other process's declaration, in an image that names no
   console, in an image's `[system]`, and in any declaration of an image with
-  a hand-written root, which names no console. `Shutdown`, process creation
-  and the rest are the launcher's own to give, never a declaration's or an
-  image's. A child that knows its records
+  a hand-written root, which names no console. `Shutdown`, process creation,
+  `entropy-add` (§2.8) and the rest are the launcher's own to give, never a
+  declaration's or an image's, and the builder refuses `entropy-add` by name
+  in either. A child that knows its records
   by tag drains them all at once (`sos.BootSet`) and takes each by its tag.
   A set holds up to `BOOT_SET_CAPACITY` records (`sosabi`) inline, a few
   words each, so each copy of one is that much stack: a program written
