@@ -1,0 +1,181 @@
+//! The kernel's generator: one `sosrt.drbg.Drbg`, the board's source feeding
+//! it, and the two System ops that use it.
+//!
+//! The generator is `sosrt`'s (ChaCha20 with fast key erasure over a BLAKE2s
+//! pool); this module is what makes it the kernel's. It holds the one
+//! `Drbg` as a zero static, which is the fresh, unseeded generator, so it
+//! costs no image bytes. It asks the board for samples through the HAL's
+//! three-function seam (`entropy_init`, `entropy_sample`, `entropy_boot_done`)
+//! and decides nothing about a source but whether to go on reading it.
+//!
+//! The source is read only while it is up: after `entropy_init` found one and
+//! until a sample takes it down. A kernel that never runs `random_init`, as
+//! the harness entries under `tests/` do not, never reads a source, so its
+//! generator holds only what `EntropyAdd` gave it.
+//!
+//! Every fill takes one sample when the source is up, so a generator that has
+//! no seed yet makes progress with each retry. A fill never waits: it answers
+//! `SosStatus.Unseeded` and writes nothing.
+//!
+//! The kernel runs one op at a time with interrupts masked, so none of this
+//! state needs a lock. On the Flat tier any process can read and write it
+//! (spec §2.8).
+
+import hal
+import sosabi.{SosStatus, FaultReason, RANDOM_FILL_MAX, ENTROPY_ADD_MAX}
+import sosrt.drbg.{Drbg, MixOutcome}
+import sosrt.wipe.{wipe_bytes}
+import kcore.limits.{ProcessIndex}
+import kcore.diag.{console, console_line}
+import kcore.result.{SyscallResult, op_ok, op_status, op_value}
+import kcore.process.{copy_in, copy_in_check, copy_out, copy_out_check}
+import kcore.sched.{fault_process}
+
+/// The most samples the boot's seed may take. A source that has not seeded
+/// the generator in this many reads, whether it answered `Pending` or
+/// credited too little, leaves the boot unseeded.
+public static BOOT_SAMPLE_LIMIT: UInt = 4096
+
+/// The generator.
+unsafe static var RNG: Drbg
+
+/// Whether the board's source is up: found at boot and not yet taken down.
+unsafe static var SOURCE_UP: Bool
+
+/// The boot's seed, per the board's source, and one line when there is none.
+///
+/// It runs before the loader, because a board's source may need a door that
+/// the loader closes (the ESP32-S3's ROM routines), and with interrupts
+/// masked, as every step of boot is. A seeded boot prints nothing; one that
+/// is not seeded prints `SOS: random unseeded: REASON`, and goes on.
+public func random_init() unsafe {
+    SOURCE_UP = hal.entropy_init()
+    if not SOURCE_UP {
+        unseeded_line("no source")
+        return
+    }
+    var taken: UInt = 0
+    while not RNG.seeded() && SOURCE_UP && taken < BOOT_SAMPLE_LIMIT {
+        let _ = sample_and_mix(true)
+        taken = taken + 1
+    }
+    hal.entropy_boot_done()
+    if RNG.seeded() {
+        return
+    }
+    if RNG.source_dead() {
+        unseeded_line("the source is dead")
+    } else if RNG.source_failed() {
+        unseeded_line("the source failed its repetition test")
+    } else {
+        unseeded_line("too few samples")
+    }
+}
+
+func unseeded_line(reason: String) {
+    let uart = console()
+    uart.write_str("SOS: random unseeded: ")
+    uart.write_str(reason)
+    uart.write_str("\n")
+}
+
+/// One sample of the board's source, mixed in at the credit the board claims.
+/// A sample that takes the source down clears `SOURCE_UP`, so it is the last.
+func sample_and_mix(wait: Bool) unsafe -> MixOutcome {
+    let sample = hal.entropy_sample(wait)
+    let outcome = RNG.mix(&sample, hal.timer_now_ns())
+    match outcome {
+        case Mixed -> {},
+        case Down(_) -> { SOURCE_UP = false },
+    }
+    outcome
+}
+
+/// What a fill does with the source: one sample when it is up, and the line
+/// that says so, once, when that sample took it down.
+func mix_one_sample() unsafe {
+    if not SOURCE_UP {
+        return
+    }
+    match sample_and_mix(false) {
+        case Mixed -> {},
+        case Down(reason) -> {
+            if console_line() {
+                let uart = console()
+                uart.write_str("SOS: random source down: ")
+                match reason {
+                    case Dead -> uart.write_str("the source is dead"),
+                    case Repetition -> {
+                        uart.write_str("the source failed its repetition test")
+                    },
+                }
+                uart.write_str("\n")
+            }
+        },
+    }
+}
+
+/// `SystemOp.RandomFill` (spec §2.8), after the right check: write `len` bytes
+/// at `address` in process `p`, or answer `Unseeded` and write nothing.
+///
+/// What a caller could have checked faults, in this order: the bound, then the
+/// buffer (when there is one). A generator that has no seed is a status.
+///
+/// The bytes are made in a buffer on the kernel's stack, copied out, and the
+/// buffer wiped.
+public func random_fill(p: ProcessIndex, address: UInt, len: UInt) unsafe -> SyscallResult {
+    if len > (RANDOM_FILL_MAX as UInt) {
+        fault_process(p, FaultReason.BadArg)
+    }
+    if len > 0 {
+        if let why = copy_out_check(p, address, len) {
+            fault_process(p, why)
+        }
+    }
+    mix_one_sample()
+    var buf: [UInt8; RANDOM_FILL_MAX] = [0; RANDOM_FILL_MAX]
+    let n = len as Int
+    try RNG.fill(&var buf[0..n], hal.timer_now_ns()) catch {
+        wipe_bytes(&var buf)
+        return op_status(SosStatus.Unseeded)
+    }
+    if len > 0 {
+        if let why = copy_out(p, address,
+                              ((&var buf[0]) as UnsafePointer<UInt8>) as UInt,
+                              len) {
+            wipe_bytes(&var buf)
+            fault_process(p, why)
+        }
+    }
+    wipe_bytes(&var buf)
+    op_value(len)
+}
+
+/// `SystemOp.EntropyAdd` (spec §2.8), after the right check: hash `len` bytes
+/// from `address` in process `p` into the pool, credited `credit` bits.
+///
+/// A `len` past the bound or a credit past eight bits a byte, then a bad
+/// buffer, are faults. The bytes are copied to a buffer on the kernel's
+/// stack, hashed, and the buffer wiped. An add of nothing changes nothing.
+public func entropy_add(p: ProcessIndex, address: UInt, len: UInt,
+                        credit: UInt) unsafe -> SyscallResult {
+    if len > (ENTROPY_ADD_MAX as UInt) || credit > len * 8 {
+        fault_process(p, FaultReason.BadArg)
+    }
+    if len == 0 {
+        return op_ok()
+    }
+    if let why = copy_in_check(p, address, len) {
+        fault_process(p, why)
+    }
+    var buf: [UInt8; ENTROPY_ADD_MAX] = [0; ENTROPY_ADD_MAX]
+    if let why = copy_in(p, ((&var buf[0]) as UnsafePointer<UInt8>) as UInt,
+                         address, len) {
+        wipe_bytes(&var buf)
+        fault_process(p, why)
+    }
+    let n = len as Int
+    RNG.add(&buf[0..n], credit, hal.timer_now_ns())
+    wipe_bytes(&var buf)
+    op_ok()
+}

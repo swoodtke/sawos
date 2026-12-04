@@ -19,6 +19,7 @@
 //! raw seams, the regions, the pipe types, and the objects a Process mints.
 
 import sosabi.{SosStatus, SystemOp, ProcessOp, PipeRequestOp, MemoryOp,
+               RANDOM_FILL_MAX, ENTROPY_ADD_MAX,
                IoMemoryOp, MINT_OP, SlabKind, HandleKind,
                SystemHandle, ProcessHandle, ThreadHandle, EventHandle,
                WaiterHandle, InterruptHandle, ClockHandle, MemoryHandle,
@@ -52,6 +53,7 @@ import sosabi
 // The scalar-to-console-byte rule, shared with the kernel's own console so the
 // two cannot disagree about what a non-ASCII scalar becomes.
 import sosrt.{ascii_byte, section_claim}
+import sosrt.wipe.{wipe_words}
 
 import sos.floor.{ALL_RIGHTS, call_value, checked, park_system_handle,
                   sos_handle_release, sos_process_boot_handle_next,
@@ -64,6 +66,7 @@ import sos.floor.{ALL_RIGHTS, call_value, checked, park_system_handle,
                   sos_system_debug_print, sos_system_shutdown,
                   sos_system_slab_donate, sos_system_process_next,
                   sos_system_process_by_pid, sos_system_console_claim,
+                  sos_system_random_fill, sos_system_entropy_add,
                   sos_system_console_release, sos_waiter_add, handle_rights}
 import sos.memory.{Memory}
 import sos.pool.{Pool}
@@ -246,6 +249,84 @@ extension System {
     /// hold the claim terminates with a `BadState` fault.
     public func console_release(&self) -> Result<Void, SosStatus> {
         checked(sos_system_console_release(self.handle))
+    }
+
+    /// Fills `into` with random bytes from the kernel's generator, one call
+    /// per `RANDOM_FILL_MAX` bytes, through an aligned buffer on this call's
+    /// stack that is wiped before it returns, so `into` may be any slice.
+    /// Requires `SystemRight.Random`. `Unseeded` when the generator has no
+    /// seed yet; `into` is then unchanged from the chunk that was refused
+    /// on. An empty `into` makes one call of no bytes, which asks only
+    /// whether the generator has a seed.
+    public func random_fill(&self, into: &var [UInt8]) -> Result<Void, SosStatus> {
+        var words: [UInt32; FILL_WORDS] = [0; FILL_WORDS]
+        let total = into.len()
+        var done = 0
+        var asked = false
+        while done < total || not asked {
+            asked = true
+            var chunk = total - done
+            if chunk > RANDOM_FILL_MAX {
+                chunk = RANDOM_FILL_MAX
+            }
+            try draw_into(self.handle, &var words, chunk as UInt) catch {
+                wipe_words(&var words)
+                return error
+            }
+            var i = 0
+            while i < chunk {
+                into[done + i] = UInt8.from(
+                    truncating: words[i / 4] >> (((i % 4) * 8) as UInt32))
+                i += 1
+            }
+            done += chunk
+        }
+        wipe_words(&var words)
+        return
+    }
+
+    /// A random 32-bit word. `Unseeded` when the generator has no seed yet.
+    /// Requires `SystemRight.Random`.
+    public func random_u32(&self) -> Result<UInt32, SosStatus> {
+        var words: [UInt32; FILL_WORDS] = [0; FILL_WORDS]
+        try draw_into(self.handle, &var words, 4) catch {
+            wipe_words(&var words)
+            return error
+        }
+        let word = words[0]
+        wipe_words(&var words)
+        return word
+    }
+
+    /// A random 64-bit word. `Unseeded` when the generator has no seed yet.
+    /// Requires `SystemRight.Random`.
+    public func random_u64(&self) -> Result<UInt64, SosStatus> {
+        var words: [UInt32; FILL_WORDS] = [0; FILL_WORDS]
+        try draw_into(self.handle, &var words, 8) catch {
+            wipe_words(&var words)
+            return error
+        }
+        let word = (words[1] as UInt64) << 32 | (words[0] as UInt64)
+        wipe_words(&var words)
+        return word
+    }
+
+    /// Hashes `bytes` into the kernel's pool, credited `credit_bits`, through
+    /// an aligned copy on this call's stack, wiped before it returns.
+    /// Requires `SystemRight.EntropyAdd`. More than `ENTROPY_ADD_MAX` bytes,
+    /// or more than eight bits a byte, is a caller's bug and ends the process.
+    public func entropy_add(&self, bytes: &[UInt8],
+                            credit_bits: UInt) -> Result<Void, SosStatus> {
+        var words: [UInt32; FILL_WORDS] = [0; FILL_WORDS]
+        let staged = if bytes.len() > ENTROPY_ADD_MAX { ENTROPY_ADD_MAX } else { bytes.len() }
+        var i = 0
+        while i < staged {
+            words[i / 4] = words[i / 4] | ((bytes[i] as UInt32) << (((i % 4) * 8) as UInt32))
+            i += 1
+        }
+        let raw = add_from(self.handle, &words, bytes.len() as UInt, credit_bits)
+        wipe_words(&var words)
+        return checked(raw)
     }
 
     /// Stop the machine with `status`. Does not return when it succeeds; a
@@ -652,6 +733,31 @@ func process_next_into_frame(
                                         (&var out) as UnsafePointer<UInt>))
     let pair: (UInt, UInt64) = (out, cursor[0])
     return pair
+}
+
+/// The words `random_fill` and `entropy_add` stage a chunk in:
+/// `RANDOM_FILL_MAX` bytes, and so `ENTROPY_ADD_MAX` too.
+static FILL_WORDS: Int = RANDOM_FILL_MAX / 4
+
+static_assert(ENTROPY_ADD_MAX <= RANDOM_FILL_MAX,
+              "one staging buffer serves a fill and an add")
+
+/// The `unsafe` half of `System.random_fill`: one call's `bytes` into the
+/// aligned buffer `words`. The buffer's address never leaves it.
+func draw_into(handle: UInt, words: &var [UInt32; FILL_WORDS],
+               bytes: UInt) unsafe -> Result<Void, SosStatus> {
+    checked(sos_system_random_fill(
+        handle, ((&var words[0]) as UnsafePointer<UInt32>) as UnsafePointer<UInt8>,
+        bytes))
+}
+
+/// The `unsafe` half of `System.entropy_add`. The buffer's address never
+/// leaves it.
+func add_from(handle: UInt, words: &[UInt32; FILL_WORDS], len: UInt,
+              credit: UInt) unsafe -> UInt {
+    sos_system_entropy_add(
+        handle, ((&words[0]) as UnsafePointer<UInt32>) as UnsafePointer<UInt8>,
+        len, credit)
 }
 
 /// The `unsafe` half of `System.process_by_pid`, confined to one small named

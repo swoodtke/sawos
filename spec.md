@@ -2514,6 +2514,8 @@ a whole.
 | `ProcessByPid(address of pid)` | `SystemRight.ProcessObserve` | reads a pid from a doubleword in the caller's memory and answers the process it names, as a Process handle carrying the observe set; `Revoked` for a pid the record table does not hold (below) |
 | `ConsoleClaim` | `SystemRight.Console` | takes the console from the kernel for the calling process (below, §9a); `Claimed` while another process holds it |
 | `ConsoleRelease` | none | gives the console back (below) |
+| `RandomFill(address, len)` | `SystemRight.Random` | writes `len` random bytes, at most `RANDOM_FILL_MAX`, at `address`; `Unseeded` while the generator has no seed (below) |
+| `EntropyAdd(address, len, credit)` | `SystemRight.EntropyAdd` | hashes `len` bytes, at most `ENTROPY_ADD_MAX`, into the generator's pool, credited `credit` bits (below) |
 
 - **`exit` is not here**: process exit is `ProcessOp.Exit`, which ends the
   calling process, and faults a caller whose handle names another (§2.7).
@@ -2615,6 +2617,47 @@ decided as before, by who is given its window.
   the launcher that decides which process writes the console. §12's
   convention mask leaves it out; a launcher gives it to its console's driver
   alone.
+
+**The generator.** The kernel keeps one random generator, ChaCha20 with fast
+key erasure over a BLAKE2s entropy pool, and `RandomFill` draws from it.
+
+- **Their answers, in the order they are decided.** For `RandomFill`: a word
+  that names nothing is the `BadHandle` fault and a handle without
+  `SystemRight.Random` is `AccessDenied`; a `len` above `RANDOM_FILL_MAX` is
+  the `BadArg` fault; when `len` is above 0, an `address` that is not
+  word-aligned is the `BadAlign` fault and bytes outside the caller's writable
+  memory the `BadBuffer` one. Only then does the generator answer: with no
+  seed yet it answers `Unseeded`, a status because the caller could not have
+  known, and writes nothing, and a fill of 0 bytes is answered the same way,
+  so it asks whether a seed exists. Otherwise it answers `Ok` with `len` in
+  the value register. For `EntropyAdd`: `BadHandle`, then `AccessDenied` for
+  `SystemRight.EntropyAdd`; a `len` above `ENTROPY_ADD_MAX`, or a `credit`
+  above eight bits a byte, is the `BadArg` fault; when `len` is above 0 the
+  buffer is checked for reading (`BadAlign`, `BadBuffer`); then `Ok`. An add of
+  0 bytes changes nothing.
+- **The pool is seeded** once `SEED_BITS` (256) bits have been credited, by the
+  board's source where the kernel reads one or by `EntropyAdd`; a board whose
+  source is missing or fails runs unseeded and every fill answers `Unseeded`.
+  Every fill also takes one sample of the board's source when there is one, so
+  a retry brings the credit up on a live source.
+- **What a fill promises.** Its bytes come from a generator whose pool was
+  credited at least `SEED_BITS` bits, are not predictable by anyone who does
+  not hold the kernel's state, and do not repeat across boots given a source
+  that does not. They are backtracking-resistant on the isolated tiers: the
+  key that made them is overwritten before they are copied out and every
+  temporary that held key material is wiped. They are not promised
+  prediction-resistant between reseeds, which come no sooner than a fixed
+  interval apart.
+- **On the Flat tier** a process can read and write any address, the
+  generator's state included, so a fill's promises hold against remote
+  parties only; the tier disclaims exactly this.
+- **What `EntropyAdd` trusts.** The kernel takes the credit on the holder's
+  word. Hashing cannot remove entropy already in the pool, but a holder that
+  claims credit it does not have can seed an unseeded kernel on nothing, or let
+  a reseed through on little. So `root_system_rights()` carries the right, no
+  default gives it, and a launcher gives it only to a process it trusts as it
+  trusts the board's source. `SystemRight.Random` is in the root set too and
+  withholding it denies the kernel's generator.
 
 **The machine's limits.** Every limit the kernel keeps is set or derived, and
 raising a set number raises what is derived from it.
@@ -3775,7 +3818,8 @@ pid the record table does not hold or holds for a process not yet started,
 had passed at the op, §7), `Woken` (13: another thread of the process ended
 a wakeable park, or a wake was latched at the op, §7) and `Claimed` (14: the
 console held by a process, answering the debug print while a claim stands and
-a second claimant, §2.8, §9a) — with `Unknown` the userspace mapping artifact.
+a second claimant, §2.8, §9a) and `Unseeded` (15: the kernel's generator has no
+seed yet, answering a `RandomFill`, §2.8) — with `Unknown` the userspace mapping artifact.
 A dynamic resource condition answers with a status; broken code faults.
 `TimedOut` and `Woken` are statuses because the clock or another thread
 decided, and neither consumes what the op waited for. They are not

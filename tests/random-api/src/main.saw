@@ -1,0 +1,283 @@
+// The kernel's generator and its two System ops (spec §2.8), on a kernel that
+// never seeds from the board (`tests/random_unseeded.saw`), so every credit is
+// root's own and every count is exact. Root's own System handle carries
+// every right.
+//
+//   step 1  a fill of 32 bytes over a buffer of 0xA5, and a fill of none:
+//           `Unseeded`, the buffer unchanged
+//   rows 1, 2   two children, while the generator is still unseeded: a fill
+//           into read-only data is the `BadBuffer` fault and a fill past the
+//           bound the `BadArg` one, so neither is answered `Unseeded`
+//   step 2  an add of 32 bytes crediting 128 (`Ok`), a fill (`Unseeded`:
+//           half a seed), and an add of 32 more crediting 128 (`Ok`)
+//   step 3  a fill of `RANDOM_FILL_MAX` bytes over 0xA5 (`Ok`, changed) and
+//           another (`Ok`, the two differ), then fills of 0 and 1 byte
+//           (`Ok`), and the wrappers that sit above a fill: the 32 and 64-bit
+//           draws, and a fill of more than one call's bytes
+//   rows 3 to 19   seventeen children, each calling the C surface so it can
+//           pass an unaligned address and a word naming nothing, and each
+//           meeting the refusal its row names
+//
+// Each child is `random-child`, told its row's number and given a System
+// sibling masked as the row says. Root waits for its death and prints the
+// status word: `Faulted` (2) << 16 | the `FaultReason`, or `Exited` (1) << 16 |
+// the code. A child that was answered instead of ended exits 3, which is a
+// red row.
+//
+// No row hashes anything into the pool but row 19's, which adds nothing, and
+// the fills' samples are none (the kernel reads no source), so the credit
+// root counts is the credit the pool holds.
+
+import sos.{System, Process, Memory, SosStatus, SystemRight, RANDOM_FILL_MAX,
+            sos_system_random_fill}
+
+static EXIT_FAILED: UInt = 1
+
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 40
+
+static KEY_DEATH: UInt = 6
+
+/// What every child may ask its System object for.
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+static WITH_RANDOM: UInt32 = CHILD_SYSTEM | SystemRight.Random
+static WITH_ADD: UInt32 = CHILD_SYSTEM | SystemRight.EntropyAdd
+
+static PATTERN: UInt8 = 0xA5
+
+static FILL_BYTES: Int = 32
+/// Longer than one fill call's bytes.
+static LONG_BYTES: Int = 300
+/// Bytes of 0xA5 a fill is made over; the longest any step uses.
+static BUF_BYTES: Int = 300
+
+/// The words of an aligned buffer the C surface fills, one call's worth, and
+/// what each starts as.
+static RAW_WORDS: Int = 64
+static PATTERN_WORD: UInt32 = 0xA5A5_A5A5
+
+/// The status word `Unseeded` answers with.
+static UNSEEDED: UInt = 15
+
+/// A fill straight through the C surface, so what the kernel wrote is what
+/// `words` holds, with no staging between: the status word it answered.
+func raw_fill(handle: UInt, words: &var [UInt32; RAW_WORDS],
+              bytes: UInt) unsafe -> UInt {
+    sos_system_random_fill(
+        handle, ((&var words[0]) as UnsafePointer<UInt32>) as UnsafePointer<UInt8>,
+        bytes)
+}
+
+/// Whether the first `n` words of `words` are still the pattern.
+func words_untouched(words: &[UInt32; RAW_WORDS], n: Int) -> Bool {
+    var i = 0
+    while i < n {
+        if words[i] != PATTERN_WORD {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS randomapi: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    var img_rec = try proc.boot_handle_next() catch {
+        print("SOS randomapi: no image: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    var ram_rec = try proc.boot_handle_next() catch {
+        print("SOS randomapi: no region: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    guard let img = img_rec.take_memory() else {
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    guard let ram = ram_rec.take_memory() else {
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+
+    print("SOS randomapi: start")
+    try unseeded(&system, boot_handle) catch {
+        print("SOS randomapi: step 1 refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try row(&system, &proc, &img, &ram, 1, WITH_RANDOM) catch {
+        print("SOS randomapi: row 1 refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try row(&system, &proc, &img, &ram, 2, WITH_RANDOM) catch {
+        print("SOS randomapi: row 2 refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try half_seed(&system, boot_handle) catch {
+        print("SOS randomapi: step 2 refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try seeded(&system, boot_handle) catch {
+        print("SOS randomapi: step 3 refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    var n: UInt = 3
+    while n <= 19 {
+        try row(&system, &proc, &img, &ram, n, mask_of(n)) catch {
+            print("SOS randomapi: row {} refused: {}", n, error)
+            let _ = system.shutdown(EXIT_FAILED)
+            return
+        }
+        n = n + 1
+    }
+    print("SOS randomapi: done")
+    let _ = system.shutdown(0)
+}
+
+/// The System mask a row's child is given: the right the row withholds is the
+/// one it tests.
+func mask_of(row: UInt) -> UInt32 {
+    // Rows 3 and 7 lack `Random`; rows 10 and 15 lack `EntropyAdd`.
+    if row == 3 || row == 7 {
+        return WITH_ADD
+    }
+    if row == 10 || row == 15 {
+        return WITH_RANDOM
+    }
+    if row <= 9 {
+        return WITH_RANDOM
+    }
+    return WITH_ADD
+}
+
+/// Whether every byte of `buf`'s first `n` bytes is the pattern.
+func untouched(buf: &[UInt8; BUF_BYTES], n: Int) -> Bool {
+    var i = 0
+    while i < n {
+        if buf[i] != PATTERN {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+func flag(b: Bool) -> Int {
+    if b { 1 } else { 0 }
+}
+
+/// Whether `result` is `Unseeded`.
+func is_unseeded(result: Result<Void, SosStatus>) -> Bool {
+    match result {
+        case Err(Unseeded) -> true,
+        case _ -> false,
+    }
+}
+
+/// Step 1: no seed yet.
+func unseeded(system: &System, handle: UInt) -> Result<Void, SosStatus> {
+    var words: [UInt32; RAW_WORDS] = [PATTERN_WORD; RAW_WORDS]
+    let status = raw_fill(handle, &var words, FILL_BYTES as UInt)
+    print("SOS randomapi: step 1: a fill of {}: unseeded={} untouched={}",
+          FILL_BYTES, flag(status == UNSEEDED),
+          flag(words_untouched(&words, RAW_WORDS)))
+    var buf: [UInt8; BUF_BYTES] = [PATTERN; BUF_BYTES]
+    let none = is_unseeded(system.random_fill(&var buf[0..0]))
+    print("SOS randomapi: step 1: a fill of 0: unseeded={}", flag(none))
+    return
+}
+
+/// Step 2: half a seed, then a whole one.
+func half_seed(system: &System, handle: UInt) -> Result<Void, SosStatus> {
+    var input: [UInt8; 32] = [0x11; 32]
+    try system.entropy_add(&input, 128)
+    print("SOS randomapi: step 2: an add of 32 crediting 128: ok")
+    var words: [UInt32; RAW_WORDS] = [PATTERN_WORD; RAW_WORDS]
+    let status = raw_fill(handle, &var words, FILL_BYTES as UInt)
+    print("SOS randomapi: step 2: a fill after half a seed: unseeded={} untouched={}",
+          flag(status == UNSEEDED), flag(words_untouched(&words, RAW_WORDS)))
+    let nothing: [UInt8; 0] = []
+    try system.entropy_add(&nothing, 0)
+    var buf: [UInt8; BUF_BYTES] = [PATTERN; BUF_BYTES]
+    let still = is_unseeded(system.random_fill(&var buf[0..0]))
+    print("SOS randomapi: step 2: an add of 0: ok, still unseeded={}",
+          flag(still))
+    input = [0x22; 32]
+    try system.entropy_add(&input, 128)
+    print("SOS randomapi: step 2: a second add of 32 crediting 128: ok")
+    return
+}
+
+/// Step 3: seeded.
+func seeded(system: &System, handle: UInt) -> Result<Void, SosStatus> {
+    var first: [UInt32; RAW_WORDS] = [PATTERN_WORD; RAW_WORDS]
+    var second: [UInt32; RAW_WORDS] = [PATTERN_WORD; RAW_WORDS]
+    let a = raw_fill(handle, &var first, RANDOM_FILL_MAX as UInt)
+    let b = raw_fill(handle, &var second, RANDOM_FILL_MAX as UInt)
+    var differs = false
+    var i = 0
+    while i < RAW_WORDS {
+        if first[i] != second[i] {
+            differs = true
+        }
+        i += 1
+    }
+    print("SOS randomapi: step 3: a fill of {}: status={} changed={}",
+          RANDOM_FILL_MAX, a, flag(not words_untouched(&first, RAW_WORDS)))
+    print("SOS randomapi: step 3: a second fill: status={} differs={}", b,
+          flag(differs))
+    var buf: [UInt8; BUF_BYTES] = [PATTERN; BUF_BYTES]
+    try system.random_fill(&var buf[0..0])
+    try system.random_fill(&var buf[0..1])
+    print("SOS randomapi: step 3: fills of 0 and 1: ok")
+
+    let _ = try system.random_u32()
+    let _ = try system.random_u64()
+    var long: [UInt8; BUF_BYTES] = [PATTERN; BUF_BYTES]
+    try system.random_fill(&var long[0..LONG_BYTES])
+    print("SOS randomapi: step 3: the 32 and 64-bit draws and a fill of {}: ok changed={}",
+          LONG_BYTES, flag(not untouched(&long, LONG_BYTES)))
+    return
+}
+
+/// Launch a `random-child` in row `row` with a System sibling masked `mask`,
+/// wait for its end, and print its status word.
+func row(system: &System, proc: &Process, img: &Memory, ram: &Memory,
+         row: UInt, mask: UInt32) -> Result<Void, SosStatus> {
+    let child = try system.process_create(image: &img, memory: &ram)
+    let told = try proc.event_create()
+    try told.signal(bits: row)
+    try child.give(event: move told, tag: TAG_ROLE) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let boot = try system.mint(rights: mask)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    let wake = try waiter.wait()
+    let _ = move wake
+    let status = try child.get_status()
+    print("SOS randomapi: row {}: status={}", row, status)
+    return
+}

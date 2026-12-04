@@ -1,0 +1,151 @@
+// Test child for `random_api`: makes the one call its row names against the
+// kernel's generator, through the C surface so it can pass an unaligned
+// address and a word naming nothing, and ends on the refusal.
+//
+// The launcher gives it a System handle as its boot handle, masked as the row
+// says, and an Event whose word is the row under `TAG_ROLE`. A call that was
+// to end this process and came back prints its status and exits with
+// `EXIT_ANSWERED`, which is a red row. Row 19 is the one call that is
+// answered: an add of nothing, which prints and exits 0.
+//
+//   row  call                                         ends with
+//    1   fill 32 into read-only data                  BadBuffer
+//    2   fill RANDOM_FILL_MAX + 1                     BadArg
+//    3   fill 32, no Random                           AccessDenied
+//    4   fill RANDOM_FILL_MAX + 1                     BadArg
+//    5   fill 32 at an unaligned address              BadAlign
+//    6   fill 32 into read-only data                  BadBuffer
+//    7   fill RANDOM_FILL_MAX + 1 unaligned, no Random AccessDenied
+//    8   fill RANDOM_FILL_MAX + 1 unaligned           BadArg
+//    9   fill 32 through a word naming nothing        BadHandle
+//   10   add 32 crediting 8, no EntropyAdd            AccessDenied
+//   11   add ENTROPY_ADD_MAX + 1                      BadArg
+//   12   add 4 crediting 33                           BadArg
+//   13   add 32 from an unaligned address             BadAlign
+//   14   add 32 from outside its memory               BadBuffer
+//   15   add ENTROPY_ADD_MAX + 1 unaligned, no right  AccessDenied
+//   16   add ENTROPY_ADD_MAX + 1 unaligned            BadArg
+//   17   add 4 crediting 33 unaligned                 BadArg
+//   18   add 32 through a word naming nothing         BadHandle
+//   19   add 0 crediting 0                            exits 0
+
+import sos.{System, Event, RANDOM_FILL_MAX, ENTROPY_ADD_MAX,
+            sos_system_random_fill, sos_system_entropy_add}
+
+static TAG_ROLE: UInt = 40
+
+/// The boot set held no role.
+static EXIT_SETUP: UInt = 0x50
+/// A call that was to end this process came back.
+static EXIT_ANSWERED: UInt = 3
+
+/// A handle word that names nothing.
+static NO_SUCH_HANDLE: UInt = 0
+
+/// An address in no row of this process, word-aligned.
+static NOWHERE: UInt = 0x10
+
+static WORDS: Int = 80
+
+/// A buffer of this process's own writable data.
+unsafe static var BUF: [UInt32; WORDS] = [0; WORDS]
+
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        return
+    }
+    var role_ev: Event? = None
+    var going = true
+    while going {
+        match proc.boot_handle_next() {
+            case Ok(h) -> {
+                var rec = move h
+                if rec.tag == TAG_ROLE {
+                    role_ev = rec.take_event()
+                }
+            },
+            case Err(_) -> { going = false },
+        }
+    }
+    guard let told = role_ev.take() else {
+        let _ = proc.exit(EXIT_SETUP)
+        return
+    }
+    let row = try told.receive() catch {
+        let _ = proc.exit(EXIT_SETUP)
+        return
+    }
+    let status = call(row, boot_handle)
+    if row == 19 && status == 0 {
+        print("SOS randomchild: row 19: an add of nothing: ok")
+        let _ = proc.exit(0)
+        return
+    }
+    print("SOS randomchild: row {}: answered {}", row, status)
+    let _ = proc.exit(EXIT_ANSWERED)
+}
+
+/// The word-aligned address of `BUF`.
+func buf() unsafe -> UnsafePointer<UInt8> {
+    ((&var BUF[0]) as UnsafePointer<UInt32>) as UnsafePointer<UInt8>
+}
+
+/// A byte past `BUF`'s start, so not word-aligned.
+func unaligned() unsafe -> UnsafePointer<UInt8> {
+    (((((&var BUF[0]) as UnsafePointer<UInt32>) as UInt) + 1)
+     as UnsafePointer<UInt8>)
+}
+
+/// A word-aligned address in this process's read-only data: inside a string
+/// literal, rounded up to a word, with the literal long enough that 32 bytes
+/// from there stay inside it.
+func read_only() unsafe -> UnsafePointer<UInt8> {
+    let literal = "read-only data, long enough for a word-aligned 32 byte buffer"
+    let at = literal.c_string()! as UInt
+    ((at + 3) & ~3) as UnsafePointer<UInt8>
+}
+
+func nowhere() unsafe -> UnsafePointer<UInt8> {
+    NOWHERE as UnsafePointer<UInt8>
+}
+
+/// The call row `row` makes, and the status word it was answered.
+func call(row: UInt, handle: UInt) unsafe -> UInt {
+    let max_fill = (RANDOM_FILL_MAX + 1) as UInt
+    let max_add = (ENTROPY_ADD_MAX + 1) as UInt
+    if row == 1 || row == 6 {
+        return sos_system_random_fill(handle, read_only(), 32)
+    } else if row == 2 || row == 4 {
+        return sos_system_random_fill(handle, buf(), max_fill)
+    } else if row == 3 {
+        return sos_system_random_fill(handle, buf(), 32)
+    } else if row == 5 {
+        return sos_system_random_fill(handle, unaligned(), 32)
+    } else if row == 7 || row == 8 {
+        return sos_system_random_fill(handle, unaligned(), max_fill)
+    } else if row == 9 {
+        return sos_system_random_fill(NO_SUCH_HANDLE, buf(), 32)
+    } else if row == 10 {
+        return sos_system_entropy_add(handle, buf(), 32, 8)
+    } else if row == 11 {
+        return sos_system_entropy_add(handle, buf(), max_add, 0)
+    } else if row == 12 {
+        return sos_system_entropy_add(handle, buf(), 4, 33)
+    } else if row == 13 {
+        return sos_system_entropy_add(handle, unaligned(), 32, 8)
+    } else if row == 14 {
+        return sos_system_entropy_add(handle, nowhere(), 32, 8)
+    } else if row == 15 || row == 16 {
+        return sos_system_entropy_add(handle, unaligned(), max_add, 0)
+    } else if row == 17 {
+        return sos_system_entropy_add(handle, unaligned(), 4, 33)
+    } else if row == 18 {
+        return sos_system_entropy_add(NO_SUCH_HANDLE, buf(), 32, 8)
+    } else if row == 19 {
+        return sos_system_entropy_add(handle, buf(), 0, 0)
+    }
+    return 0xFF
+}

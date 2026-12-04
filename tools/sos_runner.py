@@ -943,6 +943,10 @@ CHILD_ENDS_PKG = os.path.join(TESTS_DIR, "child-ends")
 DEATH_RECORD_PKG = os.path.join(TESTS_DIR, "death-record")
 CONSOLE_CLAIM_PKG = os.path.join(TESTS_DIR, "console-claim")
 PIPE_TAKEN_PKG = os.path.join(TESTS_DIR, "pipe-taken")
+# The kernel's generator and its two System ops (spec §2.8): `random-api`
+# draws and feeds it, and launches `random-child` once per refusal row.
+RANDOM_API_PKG = os.path.join(TESTS_DIR, "random-api")
+RANDOM_CHILD_PKG = os.path.join(TESTS_DIR, "random-child")
 # `ProcessOp.Kill` on a child in a chosen state (spec §8). `child-kill-victim`
 # is a role-driven target; `kill-churn` kills one per round over many rounds
 # and `kill-runnable` kills one that is runnable and not running.
@@ -15881,6 +15885,77 @@ TEST_CASES = [
         "expect_status": EXIT_PANIC,
     },
     {
+        # The kernel's generator and its two System ops (spec §2.8), on the
+        # shipping kernel without the board's seed
+        # (`tests/random_unseeded.saw`), so every credit is root's own and
+        # every count is exact. Nothing here asserts a random value: root
+        # asserts that a refused fill leaves its buffer as it was, that a
+        # served one changes it, and that two differ.
+        #
+        # Step 1 fills before any credit: `Unseeded` for 32 bytes and for
+        # none, with the buffer untouched. Rows 1 and 2 are children launched
+        # while the generator is unseeded, and neither is answered
+        # `Unseeded`: a buffer in read-only data (`BadBuffer`) and a length
+        # past the bound (`BadArg`) are faults, decided before the seed.
+        # Step 2 adds 32 bytes crediting 128, finds a fill still `Unseeded`,
+        # and adds 128 more. Step 3 fills 256 bytes twice (changed, and the
+        # two differ), then 0 and 1 byte, and runs the wrappers above a
+        # fill: the 32 and 64-bit draws and a fill of 300 bytes, which is two
+        # calls.
+        #
+        # Rows 3 to 19 are `random-child` in a row each, root printing the
+        # status word each ends with: a fault is 131072 + its `FaultReason`
+        # (`BadHandle` 1, `AccessDenied` 3, `BadArg` 9, `BadAlign` 10,
+        # `BadBuffer` 11) and row 19, the one call that is answered, exits 0
+        # (65536). A status that is not the row's is red: a child that was
+        # answered exits 3 (65539) after a line of its own. Rows 3 and 10
+        # lack the right and are `AccessDenied`; rows 7 and 15 lack it and
+        # break the other checks too, so they are `AccessDenied` and not
+        # `BadArg`. Rows 8, 16 and 17 break two checks each and are
+        # `BadArg`, the bound before the buffer.
+        "name": "random_api",
+        "src": os.path.join(TESTS_DIR, "random_unseeded.saw"),
+        "root_pkg": RANDOM_API_PKG,
+        "children": [RANDOM_CHILD_PKG],
+        "expect_out": [
+            "{banner}",
+            "SOS randomapi: start",
+            "SOS randomapi: step 1: a fill of 32: unseeded=1 untouched=1",
+            "SOS randomapi: step 1: a fill of 0: unseeded=1",
+            "SOS randomapi: row 1: status=131083",
+            "SOS randomapi: row 2: status=131081",
+            "SOS randomapi: step 2: an add of 32 crediting 128: ok",
+            "SOS randomapi: step 2: a fill after half a seed: unseeded=1 "
+            "untouched=1",
+            "SOS randomapi: step 2: an add of 0: ok, still unseeded=1",
+            "SOS randomapi: step 2: a second add of 32 crediting 128: ok",
+            "SOS randomapi: step 3: a fill of 256: status=0 changed=1",
+            "SOS randomapi: step 3: a second fill: status=0 differs=1",
+            "SOS randomapi: step 3: fills of 0 and 1: ok",
+            "SOS randomapi: step 3: the 32 and 64-bit draws and a fill of "
+            "300: ok changed=1",
+            "SOS randomapi: row 3: status=131075",
+            "SOS randomapi: row 4: status=131081",
+            "SOS randomapi: row 5: status=131082",
+            "SOS randomapi: row 6: status=131083",
+            "SOS randomapi: row 7: status=131075",
+            "SOS randomapi: row 8: status=131081",
+            "SOS randomapi: row 9: status=131073",
+            "SOS randomapi: row 10: status=131075",
+            "SOS randomapi: row 11: status=131081",
+            "SOS randomapi: row 12: status=131081",
+            "SOS randomapi: row 13: status=131082",
+            "SOS randomapi: row 14: status=131083",
+            "SOS randomapi: row 15: status=131075",
+            "SOS randomapi: row 16: status=131081",
+            "SOS randomapi: row 17: status=131081",
+            "SOS randomapi: row 18: status=131073",
+            "SOS randomchild: row 19: an add of nothing: ok",
+            "SOS randomapi: row 19: status=65536",
+            "SOS randomapi: done"],
+        "expect_clean_exit": True,
+    },
+    {
         # `PipeInletOp.Taken` (spec §2.1): the count of messages a
         # connection's server has taken, read through the client end. A post
         # takes nothing; a `take` adds one; a delivery under a consuming
@@ -27062,7 +27137,8 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                      "lockseam_recursion", "lockseam_recursion_bare",
                      "lockseam_revoked", "lockseam_try",
                      *[f"stack_peak_{b}" for b in STACK_PEAK_S3_BASES],
-                     "death_record", "console_claim", "pipe_taken"]
+                     "death_record", "console_claim", "pipe_taken",
+                     "random_api"]
     by_name = {c["name"]: c for c in TEST_CASES}
     process_cases = [by_name[n] for n in process_names]
 
