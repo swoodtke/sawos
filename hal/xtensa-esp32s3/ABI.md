@@ -6172,6 +6172,8 @@ loader, with interrupts masked, in this order:
    the divider and tuning fields.
 3. Set `RTC_CNTL_DIG_CLK8M_EN` (bit 10 of `RTC_CNTL_CLK_CONF_REG`), wait 5 us,
    and leave it set for the run.
+4. **Open the SAR ADC window** (`entropy_sar_on`, below), which the boot's
+   seed reads through and `entropy_boot_done` closes.
 
 **The kernel owns `DIG_CLK8M_EN`.** No driver may clear it. ESP-IDF shares the
 bit through a reference count whose last release clears it; a driver here that
@@ -6202,3 +6204,97 @@ entropy: the sequence does not hang, the seam seeds, two boots draw
 differently. It does not show whether the writes enable RC_FAST, whether the
 register is pseudo-random with them absent, or whether the pacing is enough.
 Those are checked on the part.
+
+### 20a. The SAR ADC window
+
+While the boot's seed is taken, the SAR ADC's digital controller reads an
+internal reference, which feeds the register a second source. The sequence is
+ESP-IDF's `bootloader_random_enable` and `bootloader_random_disable`
+(`components/bootloader_support/src/bootloader_random_esp32s3.c`, v5.4.1),
+in its order: `entropy_sar_on` is 26 register writes and four analog-bus
+writes, `entropy_sar_off` four analog-bus writes and five register writes.
+The first two of the 26 repeat steps 1 and 3 above, as IDF's function begins
+with them, and change nothing. A paced word is credited 4 bits while the
+window is open and 1 after; both are margins, not measurements.
+
+The analog-bus writes go through the mask ROM's `rom_i2c_writeReg_Mask`
+(`sos_windowed_call`, as `s3clockkit`'s `analog_write_mask` does), which the
+kernel can call only until the loader's first read of the root image
+(`payload_start`, §7g). `random_init` runs before that, so the window is
+opened and closed before root exists. Nothing after boot touches the ADC.
+
+**Opening** (`APB_SARADC` at 0x6004_0000, `SENS` at 0x6000_8800, `SYSTEM` at
+0x600C_0000), IDF's line in the first column:
+
+| IDF line | write |
+|---|---|
+| 19 | `SYSTEM_WIFI_CLK_EN_REG` set `SYSTEM_WIFI_CLK_RNG_EN` (step 1) |
+| 23 | `RTC_CNTL_CLK_CONF_REG` set `DIG_CLK8M_EN` (step 3) |
+| 28 | `SYSTEM_PERIP_CLK_EN0_REG` (0x600C_0018) set bit 28, `SYSTEM_APB_SARADC_CLK_EN` |
+| 29 | the same bit cleared: the controller's clock is reset |
+| 32 | `APB_SARADC_APB_ADC_CLKM_CONF_REG` (+0x70) `CLK_SEL` [22:21] = 2, the APB clock |
+| 33 | `APB_SARADC_CTRL_REG` (+0x00) set `SAR_CLK_GATED`, bit 6 |
+| 34 | `CLKM_CONF` set `CLK_EN`, bit 20 |
+| 40 | `CLKM_CONF` `CLKM_DIV_NUM` [7:0] = 3 |
+| 41 | `CTRL` `SAR_CLK_DIV` [14:7] = 3 |
+| 42 | `APB_SARADC_CTRL2_REG` (+0x04) `TIMER_TARGET` [23:12] = 70 |
+| 44 | `CTRL` clear `START_FORCE`, bit 0 |
+| 45 | `SENS_SAR_POWER_XPD_SAR_REG` (+0x3C) `SENS_FORCE_XPD_SAR` [30:29] = 3 |
+| 46 | `CTRL2` clear `MEAS_NUM_LIMIT`, bit 0 |
+| 47 | `CTRL` `WORK_MODE` [4:3] = 1 |
+| 49 | `CTRL` `SAR2_PATT_LEN` [22:19] = 0 |
+| 50 | `APB_SARADC_SAR2_PATT_TAB1_REG` (+0x28) = 0x00AF_FFFF |
+| 51 | `CTRL` `SAR1_PATT_LEN` [18:15] = 0 |
+| 52 | `APB_SARADC_SAR1_PATT_TAB1_REG` (+0x18) = 0x00AF_FFFF |
+| 55 | `SENS_SAR_MEAS1_MUX_REG` (+0x10) set `SAR1_DIG_FORCE`, bit 31 |
+| 58 | `SENS_SAR_MEAS2_MUX_REG` (+0x34) clear `SAR2_RTC_FORCE`, bit 31 |
+| 59 | `APB_SARADC_APB_ADC_ARB_CTRL_REG` (+0x38) clear `ADC_ARB_GRANT_FORCE`, bit 5 |
+| 60 | `ARB_CTRL` clear `ADC_ARB_FIX_PRIORITY`, bit 12 |
+| 63 | `APB_SARADC_FILTER_CTRL0_REG` (+0x3C) `FILTER_CHANNEL0` [23:19] = 0xD |
+| 64 | `FILTER_CTRL0` `FILTER_CHANNEL1` [18:14] = 0xD |
+| 67 | `CTRL2` set `TIMER_SEL`, bit 11 |
+| 68 | `CTRL2` set `TIMER_EN`, bit 24 |
+| 71 | analog block 0x69, host 1, register 7 bit 4 (`ENCAL_REF`) = 1 |
+| 72 | register 7 bit 2 (`ENT_TSENS`) = 1 |
+| 73 | register 7 bit 3 (`ENT_RTC`) = 0 |
+| 74 | register 7 bits 1:0 (`DTEST_RTC`) = 0 |
+
+(Every field write reads the word first. Pattern entry 0xAF_FFFF selects
+channel 0xA, the internal voltage; the filter value 0xD turns the filter off.
+Field positions are from `soc/esp32s3/register/soc/apb_saradc_reg.h` and
+`sens_reg.h`; the block, host and register are `soc/regi2c_saradc.h`.)
+
+**Closing:** the same four analog-bus fields written 0 (IDF 81 to 84);
+`SENS_FORCE_XPD_SAR` = 0 (87); `SENS_SAR1_DIG_FORCE` cleared (89);
+`APB_SARADC_CTRL2` `TIMER_EN` cleared (91); `SYSTEM_APB_SARADC_CLK_EN`
+cleared in `SYSTEM_PERIP_CLK_EN0_REG` (94); `SYSTEM_APB_SARADC_RST`, bit 28 of
+`SYSTEM_PERIP_RST_EN0_REG` (0x600C_0020), set (96).
+
+**What the window leaves.** The SAR ADC's digital part is **gated and held in
+reset**, and its power is under FSM control: `SENS_FORCE_XPD_SAR` is 0, its
+reset value (3 is on and 2 off in `sar_ctrl_ll_set_power_mode`; this HAL
+writes 0 as the bootloader does). RC_FAST stays on (step 3). A later ADC or
+temperature-sensor driver must set `SYSTEM_APB_SARADC_CLK_EN` and clear
+`SYSTEM_APB_SARADC_RST` in those shared words before it uses the block, and
+must not rely on the analog block's register 7 holding anything this window
+set: it writes all four fields back to 0. ESP-IDF says the same of its own
+sequence: the disable must run before the ADC is used.
+
+**The analog bus's hold.** `rom_i2c_writeReg_Mask` reads the register first,
+and that read stores to `ANA_CONFIG_REG` (0x6000_E044) the complement of the
+block's read mask, so every analog block's bus is held off but the block's own
+(§14, the ROM's analog-bus reads); the HAL writes nothing of its own to
+`ANA_CONFIG`. The SAR block's mask, 0x69's read mask, is bit 18 by IDF's
+`I2C_SAR_M` and is not checked in the ROM's code: the board stage prints
+`ANA_CONFIG` after the window (`SOS B1: ANA_CONFIG=`). On the emulator,
+`ANA_CONFIG` reads 0x0000_0000 (and `ANA_CONFIG2` 0) after the whole boot's
+seed, the window's masked writes included: the analog master keeps neither word
+there, so the emulator says nothing of the ROM's read mask.
+
+**What the emulator shows.** SENS and the SAR block are not its devices, so
+the window's register writes read back 0 and are dropped, and `RNG_DATA_REG`
+answers host randomness whatever the window says. The sequence runs and
+returns, the boot's seed takes 64 samples (256 bits at 4 per word), and the
+S3 smoke's random cases pass. It shows nothing about the SAR ADC: whether the
+writes enable a source, and whether 4 bits a word is a fair credit, are
+checked on the part (B1 and B2).

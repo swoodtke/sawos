@@ -56,6 +56,8 @@ extern "C" {
     func sos_windowed_call_close()
     func sos_idle_wait()
     func sos_idle_wake_count() -> UInt
+    func sos_windowed_call(fn_addr: UInt, a: UInt, b: UInt, c: UInt, d: UInt,
+                           e: UInt, f: UInt) -> UInt
 }
 
 // =============================================================================
@@ -1273,7 +1275,10 @@ public func timer_pending() unsafe -> Bool {
 // `RNG_DATA_REG`, which is a true source only while one of its three feeds is
 // on; this HAL turns RC_FAST's on and keeps it on for the run (../ABI.md
 // §20). Samples are paced against SYSTIMER, which `entropy_init` starts first,
-// since nothing else has by then.
+// since nothing else has by then. Until `entropy_boot_done`, the SAR ADC's
+// digital controller also reads an internal reference into the register, a
+// window the kernel opens only before the loader, because its analog-bus
+// writes go through the mask ROM (../ABI.md §20).
 
 static RNG_DATA_REG: UInt = 0x6003_507C
 /// `SYSCON_WIFI_CLK_EN_REG`, whose bit 15 gates the RNG's clock.
@@ -1296,16 +1301,126 @@ static RTC_CK8M_WAIT_DEFAULT: UInt32 = 5
 static RC_FAST_ENABLE_NS: UInt64 = 50_000
 static RC_FAST_DIGI_SWITCH_NS: UInt64 = 5_000
 
+/// The SAR ADC's digital controller (`APB_SARADC`), and what its window
+/// touches elsewhere (ESP-IDF `bootloader_random_esp32s3.c`; ../ABI.md §20).
+static SYSTEM_PERIP_CLK_EN0_REG: UInt = 0x600C_0018
+static SYSTEM_PERIP_RST_EN0_REG: UInt = 0x600C_0020
+static SYSTEM_APB_SARADC_BIT: UInt32 = 1 << 28
+static APB_SARADC_CTRL_REG: UInt = 0x6004_0000
+static APB_SARADC_CTRL2_REG: UInt = 0x6004_0004
+static APB_SARADC_SAR1_PATT_TAB1_REG: UInt = 0x6004_0018
+static APB_SARADC_SAR2_PATT_TAB1_REG: UInt = 0x6004_0028
+static APB_SARADC_ARB_CTRL_REG: UInt = 0x6004_0038
+static APB_SARADC_FILTER_CTRL0_REG: UInt = 0x6004_003C
+static APB_SARADC_CLKM_CONF_REG: UInt = 0x6004_0070
+static SENS_SAR_MEAS1_MUX_REG: UInt = 0x6000_8810
+static SENS_SAR_MEAS2_MUX_REG: UInt = 0x6000_8834
+static SENS_SAR_POWER_XPD_SAR_REG: UInt = 0x6000_883C
+
+// `APB_SARADC_CTRL_REG`.
+static SARADC_START_FORCE: UInt32 = 1 << 0
+static SARADC_WORK_MODE_MASK: UInt32 = 0x3 << 3
+static SARADC_WORK_MODE_SHIFT: UInt32 = 3
+static SARADC_SAR_CLK_GATED: UInt32 = 1 << 6
+static SARADC_SAR_CLK_DIV_MASK: UInt32 = 0xFF << 7
+static SARADC_SAR_CLK_DIV_SHIFT: UInt32 = 7
+static SARADC_SAR1_PATT_LEN_MASK: UInt32 = 0xF << 15
+static SARADC_SAR1_PATT_LEN_SHIFT: UInt32 = 15
+static SARADC_SAR2_PATT_LEN_MASK: UInt32 = 0xF << 19
+static SARADC_SAR2_PATT_LEN_SHIFT: UInt32 = 19
+// `APB_SARADC_CTRL2_REG`.
+static SARADC_MEAS_NUM_LIMIT: UInt32 = 1 << 0
+static SARADC_TIMER_SEL: UInt32 = 1 << 11
+static SARADC_TIMER_TARGET_MASK: UInt32 = 0xFFF << 12
+static SARADC_TIMER_TARGET_SHIFT: UInt32 = 12
+static SARADC_TIMER_EN: UInt32 = 1 << 24
+// `APB_SARADC_APB_ADC_ARB_CTRL_REG`.
+static SARADC_ARB_GRANT_FORCE: UInt32 = 1 << 5
+static SARADC_ARB_FIX_PRIORITY: UInt32 = 1 << 12
+// `APB_SARADC_FILTER_CTRL0_REG`.
+static SARADC_FILTER_CHANNEL1_MASK: UInt32 = 0x1F << 14
+static SARADC_FILTER_CHANNEL1_SHIFT: UInt32 = 14
+static SARADC_FILTER_CHANNEL0_MASK: UInt32 = 0x1F << 19
+static SARADC_FILTER_CHANNEL0_SHIFT: UInt32 = 19
+// `APB_SARADC_APB_ADC_CLKM_CONF_REG`.
+static SARADC_CLKM_DIV_NUM_MASK: UInt32 = 0xFF
+static SARADC_CLKM_DIV_NUM_SHIFT: UInt32 = 0
+static SARADC_CLKM_CLK_EN: UInt32 = 1 << 20
+static SARADC_CLK_SEL_MASK: UInt32 = 0x3 << 21
+static SARADC_CLK_SEL_SHIFT: UInt32 = 21
+// `SENS_SAR_MEAS1_MUX_REG` and `SENS_SAR_MEAS2_MUX_REG`.
+static SENS_SAR1_DIG_FORCE: UInt32 = 1 << 31
+static SENS_SAR2_RTC_FORCE: UInt32 = 1 << 31
+// `SENS_SAR_POWER_XPD_SAR_REG`: `SENS_FORCE_XPD_SAR`, bits 30:29.
+static SENS_FORCE_XPD_SAR_MASK: UInt32 = 0x3 << 29
+static SENS_FORCE_XPD_SAR_SHIFT: UInt32 = 29
+
+/// The values the window writes, as ESP-IDF's does: the controller's clock
+/// source (the APB clock), dividers, trigger timer target, a one-entry
+/// pattern table for each SAR whose entry reads the internal voltage (channel
+/// 0xA), and the filter turned off.
+static SARADC_CLK_SEL_APB: UInt32 = 2
+static SARADC_CLKM_DIV: UInt32 = 3
+static SARADC_SAR_CLK_DIV: UInt32 = 3
+static SARADC_TIMER_TARGET: UInt32 = 70
+static SARADC_WORK_MODE: UInt32 = 1
+static SARADC_PATT_LEN: UInt32 = 0
+static SARADC_PATT_TAB: UInt32 = 0x00AF_FFFF
+static SARADC_FILTER_OFF: UInt32 = 0xD
+/// `SENS_FORCE_XPD_SAR` while the window is open (the SAR forced on), and
+/// after it (FSM control, the register's reset value).
+static SENS_FORCE_XPD_SAR_ON: UInt32 = 3
+static SENS_FORCE_XPD_SAR_FSM: UInt32 = 0
+
+/// The SAR's block on the analog bus, its host, and register 7 whose four
+/// fields the window sets and restores (`soc/regi2c_saradc.h`): DTEST_RTC
+/// [1:0], ENT_TSENS [2], ENT_RTC [3] and ENCAL_REF [4].
+static I2C_SAR_ADC: UInt = 0x69
+static I2C_SAR_ADC_HOSTID: UInt = 1
+static ADC_SARADC_REG7: UInt = 7
+static ADC_SARADC_DTEST_RTC_MSB: UInt = 1
+static ADC_SARADC_DTEST_RTC_LSB: UInt = 0
+static ADC_SARADC_ENT_TSENS_BIT: UInt = 2
+static ADC_SARADC_ENT_RTC_BIT: UInt = 3
+static ADC_SARADC_ENCAL_REF_BIT: UInt = 4
+
+/// The mask ROM's `rom_i2c_writeReg_Mask` (esp32s3.rom.ld): ESP-IDF's
+/// `REGI2C_WRITE_MASK` on this chip, the one `s3clockkit`'s
+/// `analog_write_mask` calls. Reachable only until the loader's first read of
+/// the root image (`sos_windowed_call`, `boot.S`).
+static ROM_I2C_WRITE_MASK: UInt = 0x4000_5D6C
+
 /// The least time between two credited reads: ESP-IDF's tested pacing, 1,778
 /// APB cycles at 80 MHz, rounded up.
 static S3_SAMPLE_GAP_NS: UInt64 = 23_000
 /// Bits credited for a paced read with RC_FAST alone feeding the register. A
 /// margin, not a measurement.
 static S3_RC_FAST_CREDIT_BITS: UInt8 = 1
+/// Bits credited for a paced read while the SAR ADC window is open. A margin,
+/// not a measurement.
+static S3_SAR_CREDIT_BITS: UInt8 = 4
 
 /// When the last credited read was taken, and whether there was one.
 unsafe static var LAST_CREDITED_NS: UInt64 = 0
 unsafe static var HAVE_CREDITED: Bool = false
+
+/// Whether the SAR ADC window is open, which `entropy_sample` credits at the
+/// SAR's rate.
+unsafe static var SAR_WINDOW_OPEN: Bool = false
+
+/// What the boot's seed cost, for a board stage to print.
+public struct EntropyBoot {
+    /// SYSTIMER time just after `entropy_init` started it, and at the end of
+    /// `entropy_boot_done`.
+    start_ns: UInt64,
+    end_ns: UInt64,
+    /// The samples `entropy_sample` answered since `entropy_init`.
+    samples: UInt,
+}
+
+unsafe static var BOOT_START_NS: UInt64 = 0
+unsafe static var BOOT_END_NS: UInt64 = 0
+unsafe static var SAMPLES_TAKEN: UInt = 0
 
 /// What the boot found in three registers before `entropy_init` wrote any of
 /// them, kept for a board stage to print.
@@ -1356,6 +1471,8 @@ public func entropy_init() unsafe -> Bool {
     FOUND_SYSTIMER_CONF = Systimer().regs.conf.read()
 
     Systimer().start()
+    BOOT_START_NS = timer_now_ns()
+    BOOT_END_NS = BOOT_START_NS
 
     let wifi = entropy_reg(WIFI_CLK_EN_REG)
     wifi.write(wifi.read() | WIFI_CLK_RNG_EN)
@@ -1369,11 +1486,137 @@ public func entropy_init() unsafe -> Bool {
     entropy_wait_ns(RC_FAST_DIGI_SWITCH_NS)
 
     HAVE_CREDITED = false
+    SAMPLES_TAKEN = 0
+    entropy_sar_on()
     true
 }
 
+/// What the boot's seed cost: SYSTIMER time from `entropy_init`'s start of it
+/// (the earliest it can be read) to the end of `entropy_boot_done`, and the
+/// samples taken between.
+public func entropy_boot() unsafe -> EntropyBoot {
+    EntropyBoot(start_ns: BOOT_START_NS, end_ns: BOOT_END_NS,
+                samples: SAMPLES_TAKEN)
+}
+
+func entropy_set_bits(address: UInt, mask: UInt32) unsafe {
+    let r = entropy_reg(address)
+    r.write(r.read() | mask)
+}
+
+func entropy_clear_bits(address: UInt, mask: UInt32) unsafe {
+    let r = entropy_reg(address)
+    r.write(r.read() & ~mask)
+}
+
+/// ESP-IDF's `REG_SET_FIELD`: `value` into the field `mask` at `shift`.
+func entropy_set_field(address: UInt, mask: UInt32, shift: UInt32,
+                       value: UInt32) unsafe {
+    let r = entropy_reg(address)
+    r.write((r.read() & ~mask) | ((value << shift) & mask))
+}
+
+/// One field of the SAR's analog-bus register 7, through the ROM.
+func entropy_sar_i2c(msb: UInt, lsb: UInt, data: UInt) unsafe {
+    let _ = sos_windowed_call(ROM_I2C_WRITE_MASK, I2C_SAR_ADC,
+                              I2C_SAR_ADC_HOSTID, ADC_SARADC_REG7, msb, lsb,
+                              data)
+}
+
+/// Opens the SAR ADC window: the digital controller reads an internal
+/// reference, which feeds the register. ESP-IDF's `bootloader_random_enable`,
+/// 26 register writes and four analog-bus writes in its order (../ABI.md
+/// §20), the first two of which repeat steps 1 and 3 of `entropy_init`.
+///
+/// The analog-bus writes call the mask ROM, so this runs only before the
+/// loader's first read of the root image. `entropy_init` calls it last;
+/// `entropy_boot_done` closes it.
+public func entropy_sar_on() unsafe {
+    entropy_set_bits(WIFI_CLK_EN_REG, WIFI_CLK_RNG_EN)
+    entropy_set_bits(RTC_CLK_CONF_REG, RTC_DIG_CLK8M_EN)
+
+    // Reset the controller's clock.
+    entropy_set_bits(SYSTEM_PERIP_CLK_EN0_REG, SYSTEM_APB_SARADC_BIT)
+    entropy_clear_bits(SYSTEM_PERIP_CLK_EN0_REG, SYSTEM_APB_SARADC_BIT)
+
+    // Its clock source, gate and enable.
+    entropy_set_field(APB_SARADC_CLKM_CONF_REG, SARADC_CLK_SEL_MASK,
+                      SARADC_CLK_SEL_SHIFT, SARADC_CLK_SEL_APB)
+    entropy_set_bits(APB_SARADC_CTRL_REG, SARADC_SAR_CLK_GATED)
+    entropy_set_bits(APB_SARADC_CLKM_CONF_REG, SARADC_CLKM_CLK_EN)
+
+    // The read rate must be at least 35 times below the sampling rate.
+    entropy_set_field(APB_SARADC_CLKM_CONF_REG, SARADC_CLKM_DIV_NUM_MASK,
+                      SARADC_CLKM_DIV_NUM_SHIFT, SARADC_CLKM_DIV)
+    entropy_set_field(APB_SARADC_CTRL_REG, SARADC_SAR_CLK_DIV_MASK,
+                      SARADC_SAR_CLK_DIV_SHIFT, SARADC_SAR_CLK_DIV)
+    entropy_set_field(APB_SARADC_CTRL2_REG, SARADC_TIMER_TARGET_MASK,
+                      SARADC_TIMER_TARGET_SHIFT, SARADC_TIMER_TARGET)
+
+    entropy_clear_bits(APB_SARADC_CTRL_REG, SARADC_START_FORCE)
+    entropy_set_field(SENS_SAR_POWER_XPD_SAR_REG, SENS_FORCE_XPD_SAR_MASK,
+                      SENS_FORCE_XPD_SAR_SHIFT, SENS_FORCE_XPD_SAR_ON)
+    entropy_clear_bits(APB_SARADC_CTRL2_REG, SARADC_MEAS_NUM_LIMIT)
+    entropy_set_field(APB_SARADC_CTRL_REG, SARADC_WORK_MODE_MASK,
+                      SARADC_WORK_MODE_SHIFT, SARADC_WORK_MODE)
+
+    // One pattern entry per SAR, reading channel 0xA, the internal voltage.
+    entropy_set_field(APB_SARADC_CTRL_REG, SARADC_SAR2_PATT_LEN_MASK,
+                      SARADC_SAR2_PATT_LEN_SHIFT, SARADC_PATT_LEN)
+    entropy_reg(APB_SARADC_SAR2_PATT_TAB1_REG).write(SARADC_PATT_TAB)
+    entropy_set_field(APB_SARADC_CTRL_REG, SARADC_SAR1_PATT_LEN_MASK,
+                      SARADC_SAR1_PATT_LEN_SHIFT, SARADC_PATT_LEN)
+    entropy_reg(APB_SARADC_SAR1_PATT_TAB1_REG).write(SARADC_PATT_TAB)
+
+    // The digital controller drives ADC1, and SAR ADC2's arbiter is set.
+    entropy_set_bits(SENS_SAR_MEAS1_MUX_REG, SENS_SAR1_DIG_FORCE)
+    entropy_clear_bits(SENS_SAR_MEAS2_MUX_REG, SENS_SAR2_RTC_FORCE)
+    entropy_clear_bits(APB_SARADC_ARB_CTRL_REG, SARADC_ARB_GRANT_FORCE)
+    entropy_clear_bits(APB_SARADC_ARB_CTRL_REG, SARADC_ARB_FIX_PRIORITY)
+
+    // The filter off.
+    entropy_set_field(APB_SARADC_FILTER_CTRL0_REG, SARADC_FILTER_CHANNEL0_MASK,
+                      SARADC_FILTER_CHANNEL0_SHIFT, SARADC_FILTER_OFF)
+    entropy_set_field(APB_SARADC_FILTER_CTRL0_REG, SARADC_FILTER_CHANNEL1_MASK,
+                      SARADC_FILTER_CHANNEL1_SHIFT, SARADC_FILTER_OFF)
+
+    // Start sampling.
+    entropy_set_bits(APB_SARADC_CTRL2_REG, SARADC_TIMER_SEL)
+    entropy_set_bits(APB_SARADC_CTRL2_REG, SARADC_TIMER_EN)
+
+    // The internal voltage to measure.
+    entropy_sar_i2c(ADC_SARADC_ENCAL_REF_BIT, ADC_SARADC_ENCAL_REF_BIT, 1)
+    entropy_sar_i2c(ADC_SARADC_ENT_TSENS_BIT, ADC_SARADC_ENT_TSENS_BIT, 1)
+    entropy_sar_i2c(ADC_SARADC_ENT_RTC_BIT, ADC_SARADC_ENT_RTC_BIT, 0)
+    entropy_sar_i2c(ADC_SARADC_DTEST_RTC_MSB, ADC_SARADC_DTEST_RTC_LSB, 0)
+    SAR_WINDOW_OPEN = true
+}
+
+/// Closes the SAR ADC window: ESP-IDF's `bootloader_random_disable`, four
+/// analog-bus writes and five register writes. It leaves the controller's
+/// clock gated and its reset held, and the SAR's power under FSM control (the
+/// register's reset value); a later ADC driver undoes the first two
+/// (../ABI.md §20). RC_FAST stays on.
+public func entropy_sar_off() unsafe {
+    SAR_WINDOW_OPEN = false
+    entropy_sar_i2c(ADC_SARADC_ENCAL_REF_BIT, ADC_SARADC_ENCAL_REF_BIT, 0)
+    entropy_sar_i2c(ADC_SARADC_ENT_TSENS_BIT, ADC_SARADC_ENT_TSENS_BIT, 0)
+    entropy_sar_i2c(ADC_SARADC_ENT_RTC_BIT, ADC_SARADC_ENT_RTC_BIT, 0)
+    entropy_sar_i2c(ADC_SARADC_DTEST_RTC_MSB, ADC_SARADC_DTEST_RTC_LSB, 0)
+
+    // Power the SAR off, to the ADC RTC controller, and stop the trigger.
+    entropy_set_field(SENS_SAR_POWER_XPD_SAR_REG, SENS_FORCE_XPD_SAR_MASK,
+                      SENS_FORCE_XPD_SAR_SHIFT, SENS_FORCE_XPD_SAR_FSM)
+    entropy_clear_bits(SENS_SAR_MEAS1_MUX_REG, SENS_SAR1_DIG_FORCE)
+    entropy_clear_bits(APB_SARADC_CTRL2_REG, SARADC_TIMER_EN)
+
+    // Gate the controller and hold it in reset.
+    entropy_clear_bits(SYSTEM_PERIP_CLK_EN0_REG, SYSTEM_APB_SARADC_BIT)
+    entropy_set_bits(SYSTEM_PERIP_RST_EN0_REG, SYSTEM_APB_SARADC_BIT)
+}
+
 /// One sample of the source: the register's words folded together, credited 1
-/// bit once per `S3_SAMPLE_GAP_NS`.
+/// bit once per `S3_SAMPLE_GAP_NS`, or 4 while the SAR window is open.
 ///
 /// `word` is the fold of every read taken in the sample and `test` the last
 /// single read. A read sooner than the gap after the last credited one is
@@ -1381,6 +1624,7 @@ public func entropy_init() unsafe -> Bool {
 /// until the gap has passed, so a boot's every sample is credited.
 public func entropy_sample(wait: Bool) unsafe -> Sample {
     let rng = entropy_reg(RNG_DATA_REG)
+    SAMPLES_TAKEN = SAMPLES_TAKEN + 1
     var fold: UInt32 = 0
     var last: UInt32 = 0
     var again = true
@@ -1398,11 +1642,16 @@ public func entropy_sample(wait: Bool) unsafe -> Sample {
     LAST_CREDITED_NS = now
     HAVE_CREDITED = true
     Sample(word: fold as UInt64, test: last as UInt64,
-           credit: S3_RC_FAST_CREDIT_BITS, state: SampleState.Fresh)
+           credit: if SAR_WINDOW_OPEN { S3_SAR_CREDIT_BITS }
+                   else { S3_RC_FAST_CREDIT_BITS },
+           state: SampleState.Fresh)
 }
 
-/// Ends the boot's use of the source. RC_FAST stays on for the fills.
+/// Ends the boot's use of the source: the SAR window closes, and RC_FAST stays
+/// on for the fills.
 public func entropy_boot_done() unsafe {
+    entropy_sar_off()
+    BOOT_END_NS = timer_now_ns()
 }
 
 // =============================================================================
