@@ -99,7 +99,9 @@ the register roles, the mode the frame resumes in — stays this file's.
 | `frame_init(frame, entry, stack_top, arg0)` | Build a fresh user context: the entry as the resume address, the stack pointer, `arg0` in the first argument register, and every other word zeroed — including the return-address register, so a thread entry that returns faults instead of running on. |
 | `fp_trap(frame, cause) -> Bool` | Claim a trap as a thread's first use of floating point or SIMD, giving the thread its own state and answering true so the kernel resumes the same frame; false for any other trap. Always false here: there is no FPU. |
 | `fp_switch_out(frame)` / `fp_switch_in(frame)` | Save the outgoing thread's FP/SIMD state, and install the incoming thread's, at a switch. Empty here. |
-| `resume_frame(frame) -> Never` | Enter user mode in a saved context. The first entry only; every one after it is `ktrap` returning a frame to the trap entry's restore path. |
+| `resume_frame(frame) -> Never` | Enter user mode in a saved context: the first entry, and a resume the kernel makes after a death with frames still on its stack. Every other one is `ktrap` answering the trap entry. It branches into the trap entry's handling of that answer, so `frame` may be 0, the idle sentinel. |
+| `CORES: Int` / `core_id() -> Int` / `stop_core(core)` | The cores the kernel runs on (1 here), this core's number (`mhartid`), and the signal a stop of the machine sends each other core (none: there is no other). `kcore` sizes its per-core state by `CORES`. |
+| `entry_stacks_bottom()` / `entry_stacks_top()` | The entry stacks' bounds, one `ENTRY_STACK_SIZE` stack per core from core 0's up, which `kcore.stackdepth` paints and measures. |
 
 There is no `enter_user`: a context built in assembly and entered once has no
 storage a second thread could have. The loader and the harness kernels go
@@ -158,9 +160,9 @@ The **Where** column names the file: `boot.S` is this board's, `trap.S` and
 | Symbol | Where | Contract | Why not Saw |
 |---|---|---|---|
 | `_start` | boot.S (this board) | Reset entry. Sets up the stack, clears the mode witness, installs the trap vector, zeroes `.bss`, calls `kmain`. Never returns. | `csrw`, and a stack pointer before any compiled code can run. |
-| `trap_entry` | trap.S (shared) | Machine trap vector. Saves the U-mode context into the running thread's 32-word frame, calls `ktrap(frame, cause, tval)` on the kernel stack, and resumes the frame `ktrap` returns — which need not be the one it was called with, and that is the context switch. A trap taken in kernel mode goes to `kernel_fault` instead. | `csrrw` on `mscratch` as the mode witness, register saves, `mret`. |
+| `trap_entry` | trap.S (shared) | Machine trap vector. Saves the U-mode context into the running thread's 32-word frame, takes the kernel lock on the hart's entry stack (`sos_kernel_enter`), calls `ktrap(frame, cause, tval)` on the kernel stack from its top, and on the entry stack again resumes the frame `ktrap` returns through `sos_kernel_leave`, which gives the lock back — the frame need not be the one it was called with, and that is the context switch. For the idle sentinel it sleeps in `sos_kernel_idle` and asks `kidle`; for the retry sentinel it waits in `sos_kernel_retry` and calls `ktrap_retry(frame)`; each answer is handled the same way. A trap taken in kernel mode goes to `kernel_fault` instead. | `csrrw` on `mscratch` as the mode witness, register saves, the stack switches, `mret`. |
 | `kernel_fault` | boot.S (this board) | A trap the kernel itself took. Writes the finisher with `mcause` in the code bits and stops the machine. Never returns, never hangs. | `csrr mcause` plus the finisher store, in the one path that must work with no assumptions about kernel state. |
-| `sos_resume_frame(frame)` | trap.S (shared) | Enter user mode in a saved context, behind `resume_frame`. Selects U-mode as the `mret` target with the global interrupt enable left clear, then branches into the restore path above rather than repeating it. | `csrc` on `mstatus`, and a `mret` the restore path owns. |
+| `sos_resume_frame(frame)` | trap.S (shared) | Enter user mode in a saved context, behind `resume_frame`. Selects U-mode as the `mret` target with the global interrupt enable left clear, then branches into the handling of `ktrap`'s answer above rather than repeating it. | `csrc` on `mstatus`, and a `mret` the restore path owns. |
 | `sos_pmpaddr_write(index, value)` | sink.c (shared) | Place a word in `pmpaddr<index>`, `index` 0..15. | The CSR number is an assembly-time immediate, so an indexed write is a switch. Sixteen arms is every entry the part implements, so the budget above it is `lib.saw`'s decision alone and there is no further widening available. What a region means is Saw. |
 | `sos_mie_write(mask)` | sink.c (shared) | Place a word in `mie` — which classes of interrupt may reach this hart. | `csrw` names its CSR. Which classes, and the shadow the mask is staged in, are Saw. Nothing here writes the global enable (see "Interrupts are masked in the kernel" below). |
 | `sos_pmpcfg_write(w0, w1, w2, w3)` | sink.c (shared) | Publish all four config registers together — entries 0-3, 4-7, 8-11, 12-15. | Same: `csrw pmpcfg0` names its register. The config words are staged in Saw, in four shadow variables rather than an array, because a `static` is not an array element. |
@@ -168,6 +170,7 @@ The **Where** column names the file: `boot.S` is this board's, `trap.S` and
 | `sos_region_table_start()` / `sos_region_table_end()` | sink.c (shared) | Bounds of the `.regions` section — the boot region table. The table's blob rows carry bases the linker resolved when it placed the generated stub, so no per-child symbol has to be nameable here. | Same reason. |
 | `sos_kernel_slabs_start()` / `sos_kernel_slabs_end()` | sink.c (shared) | `_sos_slabs_start` and `_sos_slabs_end`: the kernel's slab region, where an image's slab areas must lie. | Same reason. |
 | `sos_kernel_stack_bottom()` / `sos_kernel_stack_top()` / `sos_stack_pointer()` | sink.c (shared) | `_stack_bottom` and `_stack_top`, the kernel stack's bounds, and `sp` as it stands inside the call. `kcore.stackdepth` paints the stack below the caller's frame at boot and reads the deepest use back (`hal.kernel_stack_bottom`, `kernel_stack_top`, `stack_pointer`). | A linker symbol's address, and a register Saw cannot name. |
+| `sos_entry_stacks_bottom()` / `sos_entry_stacks_top()` / `sos_hart_id()` | sink.c (shared) | `_entry_stacks_bottom` and `_entry_stacks_top`, the entry stacks' bounds, and `mhartid`, by which `trap.S` finds a hart's own entry stack too (`hal.entry_stacks_bottom`, `entry_stacks_top`, `core_id`). | Linker symbols' addresses, and a CSR. |
 | `sos_wait_for_irq()` | sink.c (shared) | Park the core until an interrupt is pending, behind `wait_for_irq`. | `wfi` is an instruction. |
 | `virt.ld` | this board | Places the image at this board's RAM base, first section first, and bounds the appended payload on page boundaries at both ends. The rounding is a speed property under emulation rather than a protection one: a PMP region covering part of a page defeats the emulator's per-page translation cache, and the cost under emulation is large enough to matter. | Not a program. |
 
@@ -183,7 +186,18 @@ register writers above) are Saw in `lib.saw`.
   rewrite the frame; a returning syscall goes back through `syscall_return`,
   which is what knows whether the saved PC needs advancing. It returns the
   frame to resume: the same one for an ordinary return, another thread's for a
-  switch. The trap entry does not know which happened and must not care.
+  switch. The trap entry does not know which happened and must not care. It
+  may answer a sentinel instead: 0 when the hart has nothing to run, 1 when
+  the syscall waits for another core.
+- `kidle() -> UInt`, `ktrap_retry(frame) -> UInt` — the Saw handlers the
+  trap entry calls on the kernel stack, under the kernel lock, for `ktrap`'s
+  two sentinels: `kidle` after the idle sleep, `ktrap_retry` with the frame
+  whose syscall waited for another core. Each answers as `ktrap` does.
+- `sos_kernel_enter()`, `sos_kernel_leave(frame) -> frame`,
+  `sos_kernel_idle()`, `sos_kernel_retry()` — `kcore`'s halves of the trap
+  entry that run on the core's entry stack: the kernel lock's take after the
+  save, its give before the restore, and the two waits made without it (spec
+  §9b).
 - `sos_console_stop()` — `kcore`'s end of a console claim for a stop (spec
   §9a): with a claim standing it calls `console_reclaim` and writes what the
   kernel held back; with none it does nothing. `exit_pass`, `exit_fail`,

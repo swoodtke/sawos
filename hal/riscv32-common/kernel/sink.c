@@ -89,6 +89,28 @@ u32 sos_stack_pointer(void) {
     return sp;
 }
 
+// ---- the entry stacks and the hart ------------------------------------------
+//
+// C because: linker symbols' addresses, and a CSR. `[_entry_stacks_bottom,
+// _entry_stacks_top)` holds every core's entry stack, `ENTRY_STACK_SIZE` bytes
+// each from core 0's up, which `trap.S` finds by `mhartid`.
+
+extern unsigned char _entry_stacks_bottom[];
+extern unsigned char _entry_stacks_top[];
+
+u32 sos_entry_stacks_bottom(void) {
+    return (u32)(unsigned long)_entry_stacks_bottom;
+}
+u32 sos_entry_stacks_top(void) {
+    return (u32)(unsigned long)_entry_stacks_top;
+}
+
+u32 sos_hart_id(void) {
+    u32 id;
+    __asm__ volatile("csrr %0, mhartid" : "=r"(id));
+    return id;
+}
+
 // ---- PMP register access --------------------------------------------------
 //
 // C because: the CSR number is an assembly-time immediate (reason 1 above),

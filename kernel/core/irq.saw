@@ -12,6 +12,7 @@
 //! tick raises.
 
 import hal
+import kcore.cpu.{this_core}
 import sosabi.{SosStatus}
 import kcore.limits.{InterruptIndex, MAX_INTERRUPTS, MAX_TIMERS, NO_INTERRUPT,
                      ThreadIndex, TimerIndex}
@@ -98,8 +99,9 @@ func fire_timer(slot: TimerIndex, now: UInt64) {
 // `waiti`): it takes it at that one instruction inside `wait_for_irq` and
 // returns from it there, masked, without running any of this code, and the
 // line is left pending for the poll. So there are no critical sections
-// here, no interrupt masking vocabulary, and no `IntrSpinLock` (spec §9b) until
-// SMP needs one.
+// here and no interrupt masking vocabulary: everything here runs under the
+// kernel lock (`kcore.cpu`, spec §9b), which a core takes on its way in, with
+// interrupts already masked.
 //
 // Second, a long kernel operation polls. At a `preempt_point()` (below, beside
 // the idle poll it is modelled on) the kernel asks the controller what is
@@ -129,9 +131,9 @@ static TICK_REPORT_LIMIT: UInt = 4
 /// Ticks the periodic timer has delivered since boot.
 ///
 /// Compound global state resting on a serialization argument the compiler
-/// cannot see (`unsafe static var`): uniprocessor kernel, interrupts taken from
-/// user mode only, so the tick path is the only writer and nothing can
-/// interleave with it.
+/// cannot see (`unsafe static var`): it is written under the kernel lock, with
+/// interrupts taken from user mode only, so the tick path is the only writer
+/// and nothing can interleave with it.
 ///
 /// Both counters below wrap on purpose (`&+`, not `+`). Overflow checks are
 /// always on, so a plain `+` would panic on a full counter, and a kernel that
@@ -181,11 +183,11 @@ unsafe static var SPURIOUS_IRQS: UInt = 0
 /// backstop for them; it is what would make a longer mover safe.
 ///
 /// Compound global state resting on a serialization argument the compiler
-/// cannot see (`unsafe static var`): uniprocessor kernel, hardware delivery
-/// from user mode only, and the polled entries are this flag's own readers, so
-/// the single kernel context is the only writer and no interleaving between the
-/// set and the clear is expressible. Under SMP the flag becomes per-core state
-/// behind the IntrSpinLock spec §9b reserves.
+/// cannot see (`unsafe static var`): it is written under the kernel lock, with
+/// hardware delivery from user mode only, and the polled entries are this
+/// flag's own readers, so the lock's holder is the only writer and no
+/// interleaving between the set and the clear is expressible. It is one flag,
+/// not one per core, because only the lock's holder delivers.
 public(package) unsafe static var IN_DELIVERY: Bool = false
 
 /// Ticks the periodic timer has delivered since boot. The scheduler's clock
@@ -219,13 +221,13 @@ public(package) func on_timer_interrupt(pc: UInt) unsafe {
     timer_programming_spent()
     let now = hal.timer_now_ns()
 
-    if TICK_PERIOD_NS != 0 && now >= NEXT_TICK_NS {
+    if TICK_PERIOD_NS != 0 && now >= NEXT_TICK_NS[this_core()] {
         // Measured from now rather than from the deadline missed: a tick the
         // kernel was late for is one tick, never a burst of catch-up ticks
         // whose only effect would be to keep the machine in the trap handler. A
         // Timer's rule is the opposite (see `fire_timer`): a timeslice has no
         // history to be faithful to, and an interval does.
-        NEXT_TICK_NS = now + TICK_PERIOD_NS
+        NEXT_TICK_NS[this_core()] = now + TICK_PERIOD_NS
         on_timer_tick(pc)
     }
 
@@ -257,13 +259,14 @@ func on_timer_tick(pc: UInt) unsafe {
     TIMER_TICKS = TIMER_TICKS &+ 1
 
     if a_thread_is_running() {
-        if SLICE_LEFT > 0 {
-            SLICE_LEFT = SLICE_LEFT - 1
+        let me = this_core()
+        if SLICE_LEFT[me] > 0 {
+            SLICE_LEFT[me] = SLICE_LEFT[me] - 1
         }
-        if SLICE_LEFT == 0 {
-            NEED_RESCHED = true
-            SLICE_ENDED = true
-            SLICE_LEFT = SLICE_TICKS
+        if SLICE_LEFT[me] == 0 {
+            NEED_RESCHED[me] = true
+            SLICE_ENDED[me] = true
+            SLICE_LEFT[me] = SLICE_TICKS
         }
     }
 
@@ -328,7 +331,8 @@ func on_external_irq(line: UInt) {
 /// controller:
 ///
 ///   - `service_irq`, from the trap path, with the interrupted PC;
-///   - `idle_poll`, from `pick_next`'s idle loop, with `IDLE_PC`;
+///   - `idle_poll`, from the idle loop's turn (`kcore.sched.idle_turn`), with
+///     `IDLE_PC`;
 ///   - `preempt_point`, from inside a long operation, with `PREEMPT_PC`.
 ///
 /// The guard wraps the whole body because what it asserts, "a delivery is in
@@ -399,8 +403,23 @@ public(package) func service_irq(frame_addr: UInt, cause: UInt) unsafe {
 // only by taking it, and its HAL returns from that interrupt inside
 // `wait_for_irq`, masked, with the line still pending. Either way no trap in
 // kernel mode reaches `ktrap`, and the same `deliver_line` services the line.
-/// Ask the controller for a line, and service it if there is one.
-func idle_poll() unsafe {
+//
+// The park is made without the kernel lock, on the core's entry stack, by the
+// trap path (`kcore.dispatch`'s `kernel_idle`), so it touches only the core's
+// own registers; the poll after it is made under the lock, as one turn of the
+// idle loop (`kcore.sched.idle_turn`).
+//
+// A serviced line wakes a waiter through `deliver_line` -> `on_external_irq`
+// -> `notify_ready`, which pushes that thread onto a ready list. A line that
+// wakes nobody (one bound to an Interrupt no thread is waiting on) leaves the
+// queue empty, which is why the loop's exit test is on the queue and not on
+// "an interrupt happened". The test, and what a delivery may have left to do,
+// are the scheduler's: this module sits below the teardown.
+
+/// Ask the controller for a line, and service it if there is one: the
+/// delivery of one turn of the idle loop. No preemption point: this is
+/// delivery.
+public(package) func idle_poll() unsafe {
     let line = hal.irq_poll()
     if line == hal.IRQ_NONE {
         return
@@ -427,7 +446,7 @@ func idle_poll() unsafe {
 /// from inside the thread set (some syscall or fault of that process caused
 /// it, so one of its threads had to run), or from a delivery made while the
 /// kernel idles that finds a parked thread's buffer gone. The scheduler ends
-/// that process before it asks this predicate (`idle_until_runnable`), and the
+/// that process before it asks this predicate (`idle_turn`), and the
 /// end wakes the supervisor. Neither is what the predicate asks about. The ways
 /// the question can come up all resolve without one:
 ///
@@ -474,22 +493,6 @@ public(package) func has_external_wake_source() -> Bool {
         th = ThreadIndex(th + 1)
     }
     false
-}
-
-/// Park the core until something is pending, and service it: one turn of the
-/// idle loop, which the scheduler runs (`idle_until_runnable`).
-///
-/// A serviced line wakes a waiter through `deliver_line` -> `on_external_irq`
-/// -> `notify_ready`, which pushes that thread onto a ready list. A line
-/// that wakes nobody (one bound to an Interrupt no thread is waiting on) leaves
-/// the queue empty, which is why the loop's exit test is on the queue and not
-/// on "an interrupt happened". The test, and what a delivery may have left to
-/// do, are the scheduler's: this module sits below the teardown.
-///
-/// No preemption point: this is delivery.
-public(package) func idle_once() unsafe {
-    hal.wait_for_irq()
-    idle_poll()
 }
 
 // -----------------------------------------------------------------------------

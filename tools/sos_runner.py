@@ -22315,10 +22315,16 @@ def _judge_boots(case, arch, boot):
 _STACK_PEAK_LINE = re.compile(
     re.escape(STACK_PEAK_PREFIX) + r"0x([0-9a-f]+) size=0x([0-9a-f]+)")
 
+# Each core's entry stack's peak, printed after the kernel stack's, in core
+# order (`kcore.stackdepth.report_stack_peak`).
+_ENTRY_PEAK_LINE = re.compile(
+    r"SOS: entry stack peak=0x([0-9a-f]+) size=0x([0-9a-f]+)")
+
 
 def _stack_peak_lines(case, out):
-    """The kernel stack's peak a `stack_peak` case printed, as a row's detail
-    line. It is reported, never matched: the number moves with the kernel."""
+    """The kernel stack's peak a `stack_peak` case printed, and each core's
+    entry stack's, as a row's detail lines. They are reported, never matched:
+    the numbers move with the kernel."""
     if not case.get("stack_peak"):
         return []
     if isinstance(out, bytes):
@@ -22327,7 +22333,11 @@ def _stack_peak_lines(case, out):
     if found is None:
         return ["    kernel stack peak: not reported"]
     peak, size = int(found.group(1), 16), int(found.group(2), 16)
-    return [f"    kernel stack peak {peak} of {size} bytes"]
+    lines = [f"    kernel stack peak {peak} of {size} bytes"]
+    for core, entry in enumerate(_ENTRY_PEAK_LINE.finditer(out)):
+        peak, size = int(entry.group(1), 16), int(entry.group(2), 16)
+        lines.append(f"    core {core}'s entry stack peak {peak} of {size} bytes")
+    return lines
 
 
 def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,

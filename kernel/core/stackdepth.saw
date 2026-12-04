@@ -10,7 +10,8 @@
 //! `paint` and `used` take a stack's bounds, so any stack the kernel owns is
 //! measured by the same two functions. The running stack is painted by
 //! `paint_kernel_stack`, which stops short of its own frame; a stack that is
-//! not in use is painted whole by `paint`.
+//! not in use is painted whole by `paint`, as the entry stacks are, which no
+//! code runs on before the first trap.
 //!
 //! This module names the HAL and `kcore.diag` and nothing else, which is what
 //! lets the teardown and the shutdown path report from it.
@@ -18,10 +19,11 @@
 //! # Reading the peak
 //!
 //! `kernel_stack_peak` answers the kernel stack's deepest use so far, and
-//! `kernel_stack_size` its length. A harness kernel that calls
-//! `enable_stack_report` has the machine's last act print both, and stops with
-//! a kernel-bug report if the peak reached the stack's far end. The number is a
-//! measurement and moves with the code; only the bound is a claim.
+//! `kernel_stack_size` its length; `entry_stack_peak` and `entry_stack_size`
+//! answer the same of a core's entry stack (`kcore.cpu`). A harness kernel
+//! that calls `enable_stack_report` has the machine's last act print each, and
+//! stops with a kernel-bug report if a peak reached its stack's far end. The
+//! number is a measurement and moves with the code; only the bound is a claim.
 
 import hal
 import kcore.diag.{console, console_stop, fatal_kernel}
@@ -63,12 +65,14 @@ public func used(bottom: UInt, top: UInt) unsafe -> UInt {
 /// the compiler does with it.
 static PAINT_MARGIN: UInt = 64
 
-/// Paint the kernel stack, below the frame this runs in. Call it first in the
-/// kernel's entry: the stack above the entry's own frame is already in use and
-/// is left as it is, so its words read as written.
+/// Paint the kernel stack, below the frame this runs in, and every core's
+/// entry stack whole. Call it first in the kernel's entry: the stack above the
+/// entry's own frame is already in use and is left as it is, so its words read
+/// as written.
 public func paint_kernel_stack() unsafe {
     let limit = (hal.stack_pointer() - PAINT_MARGIN) & ~(PAINT_WORD_BYTES - 1)
     paint(hal.kernel_stack_bottom(), limit)
+    paint(hal.entry_stacks_bottom(), hal.entry_stacks_top())
 }
 
 /// Bytes of the kernel stack used so far.
@@ -79,6 +83,18 @@ public func kernel_stack_peak() unsafe -> UInt {
 /// The kernel stack's length in bytes.
 public func kernel_stack_size() -> UInt {
     hal.kernel_stack_top() - hal.kernel_stack_bottom()
+}
+
+/// One entry stack's length in bytes: the HAL reserves one per core, back to
+/// back from core 0's.
+public func entry_stack_size() -> UInt {
+    (hal.entry_stacks_top() - hal.entry_stacks_bottom()) / (hal.CORES as UInt)
+}
+
+/// Bytes of core `c`'s entry stack used so far.
+public func entry_stack_peak(c: Int) unsafe -> UInt {
+    let bottom = hal.entry_stacks_bottom() + (c as UInt) * entry_stack_size()
+    used(bottom, bottom + entry_stack_size())
 }
 
 /// Whether the machine's last act reports the peak. Off unless a harness
@@ -94,26 +110,39 @@ public func enable_stack_report() unsafe {
 /// end (a stack that overflowed has written past its bottom word, and the peak
 /// then equals its size).
 public func check_peak(peak: UInt, size: UInt) {
+    check_stack("kernel", "kernel stack overflow", peak, size)
+}
+
+/// `check_peak` for the stack `name` names, stopping with `overflow`.
+func check_stack(name: String, overflow: String, peak: UInt, size: UInt) {
     let uart = console()
-    uart.write_str("SOS: kernel stack peak=")
+    uart.write_str("SOS: ")
+    uart.write_str(name)
+    uart.write_str(" stack peak=")
     uart.write_hex(peak)
     uart.write_str(" size=")
     uart.write_hex(size)
     uart.write_str("\n")
     if peak >= size {
-        fatal_kernel("kernel stack overflow", peak)
+        fatal_kernel(overflow, peak)
     }
 }
 
-/// Report the kernel stack's peak and size through `check_peak`. Does nothing
-/// unless `enable_stack_report` ran. The machine's exits call it just before
-/// they stop, so the number covers everything the run did; a stop takes the
-/// console back from a claimant first (`console_stop`), so the line is never
-/// written under a claim.
+/// Report the kernel stack's peak and size through `check_peak`, then each
+/// core's entry stack's. Does nothing unless `enable_stack_report` ran. The
+/// machine's exits call it just before they stop, so the numbers cover
+/// everything the run did; a stop takes the console back from a claimant first
+/// (`console_stop`), so the lines are never written under a claim.
 public func report_stack_peak() unsafe {
     if not STACK_REPORT {
         return
     }
     console_stop()
     check_peak(kernel_stack_peak(), kernel_stack_size())
+    var c = 0
+    while c < hal.CORES {
+        check_stack("entry", "entry stack overflow", entry_stack_peak(c),
+                    entry_stack_size())
+        c = c + 1
+    }
 }

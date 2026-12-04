@@ -276,10 +276,48 @@ _vectors:
  *
  * The frame is a thread's context. `SP_EL1` between traps points at the top of
  * the running thread's frame, wherever the kernel put it, so the `sub` below
- * lands exactly on that frame. The kernel's own stack is a different
- * reservation; the macro switches to it once the frame is written, because
- * everything after that point is Saw and needs a stack the frame is not
- * sitting on. */
+ * lands exactly on that frame. The kernel's stacks are other reservations; the
+ * path switches to them once the frame is written, because everything after
+ * that point is Saw and needs a stack the frame is not sitting on.
+ *
+ * Two stacks (spec §9b). The kernel runs on the one full kernel stack, which
+ * only the kernel lock's holder uses; each core has a small entry stack of its
+ * own, found by its `MPIDR_EL1` number, on which it takes the lock, gives it
+ * back, sleeps while it is idle and waits out a retry. So the lock is given
+ * back with nothing on the full stack, and no core waits for another with
+ * frames on it. After the save:
+ *
+ *   1. on the entry stack, `sos_kernel_enter` takes the lock;
+ *   2. on the full stack from its top, `ktrap` runs and answers;
+ *   3. on the entry stack again, the answer decides: a frame is resumed
+ *      through `sos_kernel_leave`, which gives the lock back; `IDLE` (0)
+ *      sleeps in `sos_kernel_idle`, which gives the lock back for the sleep
+ *      and takes it again, and then asks `kidle` on the full stack; `RETRY` (1)
+ *      waits in `sos_kernel_retry` the same way and makes the trap's syscall
+ *      again through `ktrap_retry`. Either answer comes back to 3.
+ *
+ * The trap's frame stays in x19 across all of it, and its cause and address
+ * in x20 and x21 until `ktrap` is called: callee-saved registers, free because
+ * the user's values are already in the frame. */
+
+/* sp = the top of this core's entry stack: `_entry_stacks_bottom` plus
+ * (core number + 1) stacks. Clobbers x9 and x10. */
+    .macro entry_stack
+    mrs     x9, mpidr_el1
+    and     x9, x9, #0xff
+    add     x9, x9, #1
+    ldr     x10, =ENTRY_STACK_SIZE
+    mul     x9, x9, x10
+    ldr     x10, =_entry_stacks_bottom
+    add     x9, x10, x9
+    mov     sp, x9
+    .endm
+
+/* sp = the kernel stack, from its top. Clobbers x9. */
+    .macro kernel_stack
+    ldr     x9, =_stack_top
+    mov     sp, x9
+    .endm
     .macro save_user_frame
     sub     sp, sp, #FRAME_SIZE
     stp     x0,  x1,  [sp, #(3*8)]
@@ -305,11 +343,21 @@ _vectors:
     stp     x0, x1, [sp, #0]
     str     x2,     [sp, #16]
 
-    /* Park the frame address in x3 and move SP_EL1 to the kernel stack: the
-     * frame is a thread's storage, not a stack, and `ktrap` needs one. */
-    mov     x3, sp
-    ldr     x4, =_stack_top
-    mov     sp, x4
+    /* Park the frame address in x19: the frame is a thread's storage, not a
+     * stack. */
+    mov     x19, sp
+    .endm
+
+/* Take the kernel lock on the entry stack, then move to the kernel stack for
+ * `ktrap`, which takes the frame in x19 and the cause and address in x20 and
+ * x21. */
+    .macro enter_kernel
+    entry_stack
+    bl      sos_kernel_enter
+    kernel_stack
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x21
     .endm
 
     .section .text.trap, "ax", @progbits
@@ -318,12 +366,13 @@ user_trap_entry:
     save_user_frame
 
     /* ktrap(frame, cause, tval): the cause is ESR, the address is FAR. It
-     * returns the frame to resume in x0: this one, or another thread's. */
-    mov     x0, x3
-    mrs     x1, esr_el1
-    mrs     x2, far_el1
+     * answers in x0: the frame to resume, this one or another thread's, or a
+     * sentinel. */
+    mrs     x20, esr_el1
+    mrs     x21, far_el1
+    enter_kernel
     bl      ktrap
-    b       .Luser_return
+    b       .Lanswer
 
 /* An interrupt taken at EL0. It has a vector of its own, so there is no
  * syndrome to pass: `ktrap` is called with a cause value the syndrome register
@@ -336,10 +385,19 @@ user_trap_entry:
 user_irq_entry:
     save_user_frame
 
-    mov     x0, x3
-    movz    x1, #IRQ_CAUSE_HI, lsl #32
-    mov     x2, xzr
+    movz    x20, #IRQ_CAUSE_HI, lsl #32
+    mov     x21, xzr
+    enter_kernel
     bl      ktrap
+
+    /* The answer in x0, on the entry stack: a frame to resume, or the idle or
+     * retry sentinel. */
+.Lanswer:
+    entry_stack
+    cbz     x0, .Lidle
+    cmp     x0, #1
+    b.eq    .Lretry
+    bl      sos_kernel_leave
 
     /* Resume the context x0 names. A returning syscall has had its (status,
      * value) pair written into that frame's x0/x1 slots; ELR already points
@@ -376,6 +434,22 @@ user_irq_entry:
     ldr     x30,      [sp, #(33*8)]
     add     sp, sp, #FRAME_SIZE
     eret
+
+    /* Nothing to run: sleep without the lock, then ask again under it. */
+.Lidle:
+    bl      sos_kernel_idle
+    kernel_stack
+    bl      kidle
+    b       .Lanswer
+
+    /* The syscall waits for another core: wait without the lock, then make it
+     * again from the frame. */
+.Lretry:
+    bl      sos_kernel_retry
+    kernel_stack
+    mov     x0, x19
+    bl      ktrap_retry
+    b       .Lanswer
 
 /* ---- user FP/SIMD state --------------------------------------------------
  *
@@ -469,21 +543,24 @@ kernel_fault_entry:
 
 /* void sos_resume_frame(u64 frame_addr) — never returns.
  *
- * Enter user mode in the context `frame_addr` holds. This is the first entry
- * only; every later entry is `ktrap` returning a frame to the path above, so
- * this is one branch into that path rather than a second copy of it. The
- * context, SPSR included, is built by `frame_init` in Saw and the restore path
- * loads all of it. */
+ * Enter user mode in the context `frame_addr` holds: the first entry, and a
+ * resume made from inside the kernel with frames still on the full stack
+ * (after a death, the kernel resumes whoever runs next). Every other entry is
+ * `ktrap` answering the path above, so this is one branch into that path
+ * rather than a second copy of it, and the answer it is given may be the idle
+ * sentinel too. The context, SPSR included, is built by `frame_init` in Saw
+ * and the restore path loads all of it. */
     .section .text.enter, "ax", @progbits
     .globl sos_resume_frame
 sos_resume_frame:
-    b       .Luser_return
+    b       .Lanswer
 
 /* ---- reservations -------------------------------------------------------- */
 
-/* The kernel stack is reserved by `virt.ld` inside `.bss`, 16-byte aligned as
- * `sp` requires; `_stack_top` is a linker symbol. There is no separate
- * trap-frame reservation: the frame is a thread's own storage.
+/* The kernel stack and the entry stacks are reserved by `virt.ld` inside
+ * `.bss`, 16-byte aligned as `sp` requires; `_stack_top`,
+ * `_entry_stacks_bottom` and `ENTRY_STACK_SIZE` are linker symbols. There is
+ * no separate trap-frame reservation: the frame is a thread's own storage.
  */
 
 /* The boot table: one page, two live descriptors, used only for the window

@@ -82,9 +82,9 @@ ASSERT((LINMAP_OFFSET | LINMAP_PHYS_MASK) == 0xFFFFFFFFFFFFFFFF,
        "the linear-map offset and mask must partition the 64-bit address")
 
 /* ---------------------------------------------------------------------------
- * The two `.bss` knobs
+ * The `.bss` knobs
  * ---------------------------------------------------------------------------
- * Both regions are linker regions, so each is one number in the file that
+ * Each region is a linker region, so each is one number in the file that
  * fixes this side of the map.
  *
  * ARENA_SIZE: `sosrt`'s heap region, the storage behind
@@ -104,6 +104,15 @@ ASSERT((LINMAP_OFFSET | LINMAP_PHYS_MASK) == 0xFFFFFFFFFFFFFFFF,
  */
 PROVIDE(ARENA_SIZE = 64K);
 KERNEL_STACK_SIZE = 64K;
+
+/* ENTRY_STACK_SIZE: each core's entry stack. The trap path saves the user
+ * context, then waits for the kernel lock, sleeps while the core is idle and
+ * waits out a retry on it (`kcore.cpu`); the kernel itself runs on the boot
+ * stack above, which only the lock's holder uses. ENTRY_STACKS is how many
+ * there are, one per core: `CORES` in the board's `lib.saw`. The stack-depth
+ * report (`kcore.stackdepth`) holds the size to the deepest use. */
+ENTRY_STACK_SIZE = 1K;
+ENTRY_STACKS = 1;
 
 OUTPUT_ARCH(aarch64)
 ENTRY(_start_phys)
@@ -203,6 +212,11 @@ SECTIONS {
         _stack_bottom = .;
         . = . + KERNEL_STACK_SIZE;
         _stack_top = .;
+
+        . = ALIGN(16);
+        _entry_stacks_bottom = .;
+        . = . + ENTRY_STACK_SIZE * ENTRY_STACKS;
+        _entry_stacks_top = .;
 
         . = ALIGN(16);
         _bss_end = .;

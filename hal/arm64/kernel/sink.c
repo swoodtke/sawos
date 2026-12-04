@@ -173,6 +173,23 @@ u64 sos_stack_pointer(void) {
     return sp;
 }
 
+// The entry stacks, `[_entry_stacks_bottom, _entry_stacks_top)`, one per core
+// from core 0's up, as the high addresses the stack pointer holds, and this
+// core's number, which `boot.S` finds its entry stack by: `MPIDR_EL1`'s first
+// affinity field.
+
+extern unsigned char _entry_stacks_bottom[];
+extern unsigned char _entry_stacks_top[];
+
+u64 sos_entry_stacks_bottom(void) { return (u64)_entry_stacks_bottom; }
+u64 sos_entry_stacks_top(void)    { return (u64)_entry_stacks_top; }
+
+u64 sos_core_number(void) {
+    u64 mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    return mpidr & 0xFF;
+}
+
 // ---- the real translation tables -------------------------------------------
 //
 // `boot.S` brings the machine up on a two-descriptor boot table, jumps into the

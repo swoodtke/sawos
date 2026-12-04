@@ -1327,7 +1327,14 @@ trap entry:   save a2..a15, then excsave1 -> F_A1, epc1, ps, sar,
               wsr lcount <- 0          ; see below
               4 times: mov a13, a1 ; rotw 3 ; a4..a15 -> F_AR + 48 * i
               wsr ps <- 0x0F           ; the kernel, on window WINDOWBASE + 12
+              a12 = frame ; a1 = entry stack ; callx0 sos_kernel_enter
               a2 = frame, a3 = exccause, a1 = kernel stack ; callx0 ktrap
+answer:       a1 = entry stack (sos_resume_frame enters here)
+              a2 = 0: callx0 sos_kernel_idle ; a1 = kernel stack ;
+                callx0 kidle ; to answer
+              a2 = 1: callx0 sos_kernel_retry ; a1 = kernel stack ;
+                a2 = a12 ; callx0 ktrap_retry ; to answer
+              else callx0 sos_kernel_leave
 resume:       a1 = returned frame ; restore SRs but lcount ; wsr epc1
               wsr ps ; isync ; wsr lcount ; isync
               wsr windowstart ; wsr excsave1 <- frame
@@ -1339,7 +1346,15 @@ resume:       a1 = returned frame ; restore SRs but lcount ; wsr epc1
 
 `EXCSAVE1` holds the running thread's frame address, which makes the restore
 path the whole context switch and the first entry to user mode (a frame with
-`PS = UM|EXCM` and `rfe`). The kernel runs with PS.UM=0, so its own faults go
+`PS = UM|EXCM` and `rfe`). The kernel runs on the one kernel stack under the
+kernel lock (spec §9b), which `kcore` takes and gives back on the core's own
+entry stack (§19): `sos_kernel_enter` after the save, `sos_kernel_leave`
+before the restore, and the idle sleep and a retry's wait between, made
+without it. `ktrap`'s answer is a frame, or 0 when the core has nothing to
+run, or 1 when the syscall waits for another core. The entry stack is found
+from `PRID`, whose bit 13 is clear on the PRO CPU and set on the APP CPU: it
+is not kept in `MISC0`, which is the thread's, saved and restored with its
+frame. The kernel runs with PS.UM=0, so its own faults go
 to the kernel vector (and with EXCM=1, to the double vector) and are fatal
 without a mode witness. `LCOUNT` is zeroed on entry because the zero-overhead
 loop is address-triggered: with `LCOUNT` non-zero, kernel code reaching the
@@ -6339,7 +6354,7 @@ lines left the part on time and were held between the part and the
 capture's reads, in the serial bridge or the capture itself; the crumbs,
 each sent before the kernel went on, were stamped in step with SYSTIMER.
 
-## 19. The kernel stack's depth
+## 19. The kernel stack's depth, and the entry stacks
 
 `[_stack_bottom, _stack_top)` (`esp32s3.ld`, `KERNEL_STACK_SIZE`) is the one
 stack the boot shim loads and every trap reloads. `kmain` paints it before
@@ -6351,11 +6366,20 @@ first word that is no longer the paint and answers the bytes from there to
 which it can name; `sos_stack_pointer` is a leaf, so the address it reads lies
 below its caller's frame.
 
+`[_entry_stacks_bottom, _entry_stacks_top)` (`ENTRY_STACK_SIZE` per core,
+`ENTRY_STACKS` of them) are the cores' entry stacks, on which the trap path
+takes and gives back the kernel lock, sleeps while the core is idle, waits out
+a retry, and on which `vec_fatal` reports a kernel fault (§5a). `kmain` paints
+them whole, and `entry_stack_peak(core)` reads each back the same way;
+`sos_entry_stacks_bottom()`, `sos_entry_stacks_top()` and `sos_core_number()`
+in `sink.c` give Saw their bounds and the core's `PRID` number.
+
 A harness kernel that calls `enable_stack_report` has the machine's last act
-print `SOS: kernel stack peak=0x... size=0x...` and stop with a kernel-bug
-report if the peak reached the stack's size. The runner's `stack_peak_*` cases
-run gate cases on such a kernel (`tests/stack_peak.saw`) and print the peak
-under the case's row; the number is printed and never matched.
+print `SOS: kernel stack peak=0x... size=0x...`, then `SOS: entry stack
+peak=0x... size=0x...` for each core, and stop with a kernel-bug report if a
+peak reached its stack's size. The runner's `stack_peak_*` cases run gate
+cases on such a kernel (`tests/stack_peak.saw`) and print the peaks under the
+case's row; the numbers are printed and never matched.
 
 ## 20. The entropy source: `RNG_DATA_REG`
 

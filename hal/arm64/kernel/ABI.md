@@ -88,12 +88,12 @@ THR.
 |---|---|---|---|
 | `_start` (entered as `_start_phys`) | boot.S | Reset entry, and the whole relocation window. At its physical address, MMU off: a masked stack, `CPACR_EL1.FPEN` (0b01: EL1 only), `.bss` zerofill, and a two-descriptor boot table installed in TTBR0 and TTBR1 at once — one page serving as both the identity map and a coarse linear map, because a kernel address and its physical twin share a level-1 index. Then MMU on, branch high, set the real stack and `VBAR_EL1`, build the real tables (`sos_mmu_tables`, `sos_page_tables_build`), install TTBR1 from the identity map, install TTBR0 = set 0, `kmain`. Never returns. `ENTRY` names `_start_phys` (`_start - LINMAP_OFFSET`) because QEMU sets the reset PC from `e_entry` with the MMU off. | Instructions: `msr`, and — the reason the window exists at all — a high-linked kernel cannot call compiled code until the MMU is on and TTBR1 is walked. |
 | `_vectors` | boot.S | The 16-entry EL1 vector table. Two entries are a user trap: "lower EL, AArch64, synchronous" and "lower EL, AArch64, IRQ". Every other entry is a kernel bug (an interrupt among them, see "Interrupts are masked in the kernel" below) and lands on `kernel_fault_entry`. | A vector table is placement + branches at fixed 0x80 strides. |
-| `user_trap_entry` | boot.S | Saves the running thread's 34-doubleword frame, switches `SP_EL1` to the kernel stack, calls `ktrap(frame, ESR, FAR)`, and resumes the frame `ktrap` returns — which need not be the one it was called with, and that is the context switch. | Register saves and `eret`. |
-| `user_irq_entry` | boot.S | The same frame, then `ktrap(frame, IRQ_CAUSE, 0)`, then the same return path — the save is a macro and the restore is shared code, so the two entries cannot drift. | Register saves and `eret`. |
+| `user_trap_entry` | boot.S | Saves the running thread's 34-doubleword frame, takes the kernel lock on the core's entry stack (`sos_kernel_enter`), switches `SP_EL1` to the kernel stack from its top, calls `ktrap(frame, ESR, FAR)`, and on the entry stack again resumes the frame `ktrap` returns through `sos_kernel_leave`, which gives the lock back — the frame need not be the one it was called with, and that is the context switch. For the idle sentinel it sleeps in `sos_kernel_idle` and asks `kidle`; for the retry sentinel it waits in `sos_kernel_retry` and calls `ktrap_retry(frame)`; each answer is handled the same way. | Register saves, the stack switches and `eret`. |
+| `user_irq_entry` | boot.S | The same frame, then `ktrap(frame, IRQ_CAUSE, 0)`, then the same handling of the answer — the save is a macro and the rest is shared code, so the two entries cannot drift. | Register saves and `eret`. |
 | `kernel_fault_entry` | boot.S | Reads `ESR`/`ELR`/`FAR` and calls the Saw `sos_kernel_fault` with them. | `mrs` names a register at assembly time. The report is Saw. |
 | `sos_fp_save(area)` / `sos_fp_load(area)` | boot.S | Store V0-V31, `FPCR` and `FPSR` to a thread's FP area, and load them back (the area layout is in "Thread contexts"). The only kernel code that executes FP/SIMD instructions: the runner's disassembly check allows them in these two symbols and nowhere else. They clobber V0-V31 and x1/x2. | `stp q`, `mrs`/`msr fpcr`. |
 | `sos_fp_enable(on)` | boot.S | Set `CPACR_EL1.FPEN` to 0b11 (`on` nonzero: EL0 may use FP/SIMD) or 0b01 (EL0 traps), with an `isb`. | `msr` names a system register at assembly time. |
-| `sos_resume_frame(frame)` | boot.S | Enter EL0 in a saved context, behind `resume_frame`. One branch into the restore path above, because the frame already holds the `SPSR` that selects EL0t. | The `eret` the restore path owns. |
+| `sos_resume_frame(frame)` | boot.S | Enter EL0 in a saved context, behind `resume_frame`. One branch into the handling of `ktrap`'s answer above, because the frame already holds the `SPSR` that selects EL0t; `frame` may be 0, the idle sentinel. | The `eret` the restore path owns. |
 | `sos_platform_exit(code)` | sink.c | Stop the machine through semihosting `SYS_EXIT`. | `hlt #0xf000` with the call number and parameter block pinned in x0/x1. |
 | `sos_mmu_tables()` | sink.c | Build the kernel linear map and hand back its level-1 physical base, for `boot.S` to install in TTBR1. Checks `sos_boot_mair` against `lib.saw`s `sos_mair_value()` first and stops the machine (68) on drift. Called from the high half, so the tables below it are built with translation already on. `boot.S` enables the MMU, not this function. | A sequencing shim between two Saw builders and one assembly caller. |
 | `sos_prot_commit()` | sink.c | Publish the staged grant set. It serves only the legacy harness kernels in `tests/` that program the protection surface directly; the kernel's own switch is `sos_ttbr0_write`. | `dsb`/`isb` barriers and a `tlbi`. The descriptors are Saw. |
@@ -104,6 +104,7 @@ THR.
 | `sos_region_table_start()` / `sos_region_table_end()` | sink.c | Bounds of the `.regions` section — the boot region table. The table's blob rows carry bases the linker resolved when it placed the generated stub, so no per-child symbol has to be nameable here. | Same reason. |
 | `sos_kernel_slabs_start()` / `sos_kernel_slabs_end()` | sink.c | `_sos_slabs_start` and `_sos_slabs_end`, **masked to physical**: the kernel's slab region, where an image's slab areas must lie, compared with an area's base after `hal.virt_to_phys`. | Same reason. |
 | `sos_kernel_stack_bottom()` / `sos_kernel_stack_top()` / `sos_stack_pointer()` | sink.c | `_stack_bottom` and `_stack_top`, the kernel stack's bounds (high addresses, **not** masked: the kernel reads and writes the stack through them), and `sp` as it stands inside the call. `kcore.stackdepth` paints the stack below the caller's frame at boot and reads the deepest use back (`hal.kernel_stack_bottom`, `kernel_stack_top`, `stack_pointer`). | A linker symbol's address, and a register Saw cannot name. |
+| `sos_entry_stacks_bottom()` / `sos_entry_stacks_top()` / `sos_core_number()` | sink.c | `_entry_stacks_bottom` and `_entry_stacks_top`, the entry stacks' bounds (high addresses, one `ENTRY_STACK_SIZE` stack per core from core 0's up), and `MPIDR_EL1`'s first affinity field, by which `boot.S` finds a core's own entry stack too (`hal.entry_stacks_bottom`, `entry_stacks_top`, `core_id`). | Linker symbols' addresses, and a register Saw cannot name. |
 | `sos_wait_for_irq()` | sink.c | Park the core until an interrupt is pending, behind `wait_for_irq`. | `wfi` is an instruction. |
 | `sos_thread_register_read()` / `sos_thread_register_write(v)` | sink.c | The user thread register, `TPIDR_EL0`, which a switch saves into the outgoing thread's area and loads from the incoming thread's ("Thread contexts"). | `mrs`/`msr` name a system register at assembly time. |
 | `virt.ld` | — | Links the image at `0x4000_0000 + LINMAP_OFFSET` and loads it at 0x4000_0000 (one VMA cursor, a per-section `AT(ADDR(.x) - LINMAP_OFFSET)`), bounds the appended payload on page boundaries, and exports `LINMAP_PHYS_MASK` as an absolute symbol for `boot.S`. Asserts `_bss_end` below `ROOT_LOAD_BASE` — which is also the top of the one RAM block the linear map leaves executable. | Not a program. |
@@ -120,7 +121,18 @@ it), `sos_rt_abort`, `sos_kernel_fault` with its `report_str`/`report_hex`,
 - `ktrap(frame, cause, tval) -> UInt` — the Saw handler `user_trap_entry`
   calls. `cause` is `ESR_EL1`, `tval` is `FAR_EL1`. It returns the frame to
   resume: the same one for an ordinary return, another thread's for a switch.
-  The trap entry does not know which happened and must not care.
+  The trap entry does not know which happened and must not care. It may
+  answer a sentinel instead: 0 when the core has nothing to run, 1 when the
+  syscall waits for another core.
+- `kidle() -> UInt`, `ktrap_retry(frame) -> UInt` — the Saw handlers the
+  trap entry calls on the kernel stack, under the kernel lock, for `ktrap`'s
+  two sentinels: `kidle` after the idle sleep, `ktrap_retry` with the frame
+  whose syscall waited for another core. Each answers as `ktrap` does.
+- `sos_kernel_enter()`, `sos_kernel_leave(frame) -> frame`,
+  `sos_kernel_idle()`, `sos_kernel_retry()` — `kcore`'s halves of the trap
+  entry that run on the core's entry stack: the kernel lock's take after the
+  save, its give before the restore, and the two waits made without it (spec
+  §9b).
 - `sos_console_stop()` — `kcore`'s end of a console claim for a stop (spec
   §9a): with a claim standing it calls `console_reclaim`, which masks the
   PL011's line (SPI 1, INTID 33) and puts nothing else back, since the

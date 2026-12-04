@@ -12,9 +12,18 @@
  *
  *   IN:  `_stack_top`   the board's kernel stack, reserved inside `.bss` by
  *                       its linker script
+ *        `_entry_stacks_bottom`, `ENTRY_STACK_SIZE`
+ *                       the board's entry stacks, one per hart from hart 0's
+ *                       up, reserved by its linker script
  *        `kernel_fault` the board's kernel-mode-trap reporter, `.globl`
- *        `ktrap`        the Saw handler (kcore): takes a frame address and
- *                       returns the frame to resume
+ *        `ktrap`, `kidle`, `ktrap_retry`
+ *                       the Saw handlers (kcore): each returns the frame to
+ *                       resume, or a sentinel (below)
+ *        `sos_kernel_enter`, `sos_kernel_leave`, `sos_kernel_idle`,
+ *        `sos_kernel_retry`
+ *                       kcore's halves that run on the entry stack: the
+ *                       kernel lock's take and give, and the waits made
+ *                       without it
  *   OUT: `trap_entry`      installed in `mtvec` by the board's `_start`
  *        `sos_resume_frame` called from Saw (`rv32core.resume_frame`)
  *
@@ -38,12 +47,43 @@
  * from the resumed sp makes the next trap save into the thread that is
  * actually running.
  *
+ * Two stacks (spec §9b). The kernel runs on the one full kernel stack, which
+ * only the kernel lock's holder uses; each hart has a small entry stack of its
+ * own, found by `mhartid`, on which it takes the lock, gives it back, sleeps
+ * while it is idle and waits out a retry. So the lock is given back with
+ * nothing on the full stack, and no hart waits for another with frames on it.
+ * After the save:
+ *
+ *   1. on the entry stack, `sos_kernel_enter` takes the lock;
+ *   2. on the full stack from its top, `ktrap` runs and answers;
+ *   3. on the entry stack again, the answer decides: a frame is resumed
+ *      through `sos_kernel_leave`, which gives the lock back; `IDLE` (0)
+ *      sleeps in `sos_kernel_idle`, which gives the lock back for the sleep
+ *      and takes it again, and then asks `kidle` on the full stack; `RETRY` (1)
+ *      waits in `sos_kernel_retry` the same way and makes the trap's syscall
+ *      again through `ktrap_retry`. Either answer comes back to 3.
+ *
+ * The trap's frame stays in s0 across all of it: a callee-saved register,
+ * free because the user's s0 is already in the frame.
+ *
  * This file, each board's `boot.S`, and the CSR/PMP helpers in `sink.c` are
  * the riscv32 half of the HAL; `ktrap` and everything above it is
  * architecture-neutral.
  */
     .equ MSTATUS_MPP,   0x1800      /* bits 12:11 — previous privilege mode */
     .equ MSTATUS_MPIE,  0x80        /* bit 7 — previous interrupt enable */
+
+/* sp = the top of this hart's entry stack: `_entry_stacks_bottom` plus
+ * (`mhartid` + 1) stacks. Clobbers t0 and t1. */
+    .macro ENTRY_STACK
+    csrr    t0, mhartid
+    addi    t0, t0, 1
+    lui     t1, %hi(ENTRY_STACK_SIZE)
+    addi    t1, t1, %lo(ENTRY_STACK_SIZE)
+    mul     t0, t0, t1
+    la      sp, _entry_stacks_bottom
+    add     sp, sp, t0
+    .endm
 
 /* ---- trap entry ---------------------------------------------------------- */
 
@@ -102,21 +142,34 @@ trap_entry:
     csrr    t0, mepc
     sw      t0,   0*4(sp)
 
-    /* Run the handler on the kernel stack. The frame address goes in a0 and
-     * comes back in a0: `ktrap` returns the frame to resume, which is either
-     * this one or another thread's. Nothing has to be preserved across the
-     * call, so no callee-saved register is spent. */
-    mv      a0, sp
-    csrr    a1, mcause
-    csrr    a2, mtval
+    /* Take the kernel lock on this hart's entry stack, then run the handler on
+     * the kernel stack from its top. The frame address goes in a0 and the
+     * answer comes back in a0: the frame to resume, which is either this one
+     * or another thread's, or a sentinel. */
+    mv      s0, sp
+    csrr    s1, mcause
+    csrr    s2, mtval
+    ENTRY_STACK
+    call    sos_kernel_enter
     la      sp, _stack_top
+    mv      a0, s0
+    mv      a1, s1
+    mv      a2, s2
     call    ktrap
+
+    /* The answer in a0, on the entry stack: a frame to resume, or the idle
+     * or retry sentinel. */
+.Lanswer:
+    ENTRY_STACK
+    beqz    a0, .Lidle
+    li      t0, 1
+    beq     a0, t0, .Lretry
+    call    sos_kernel_leave
 
     /* Resume whatever context a0 names. `ktrap` may have advanced mepc past an
      * `ecall` and written syscall results into a0/a1 of that frame. The frame
      * need not be the one we came in on; mscratch below is re-armed with
      * whatever we resume. */
-.Lresume_frame:
     mv      sp, a0
     lw      t0,   0*4(sp)
     csrw    mepc, t0
@@ -156,14 +209,33 @@ trap_entry:
     lw      x2,   2*4(sp)           /* user sp last: it retires the frame ptr */
     mret
 
+    /* Nothing to run: sleep without the lock, then ask again under it. */
+.Lidle:
+    call    sos_kernel_idle
+    la      sp, _stack_top
+    call    kidle
+    j       .Lanswer
+
+    /* The syscall waits for another hart: wait without the lock, then make it
+     * again from the frame. */
+.Lretry:
+    call    sos_kernel_retry
+    la      sp, _stack_top
+    mv      a0, s0
+    call    ktrap_retry
+    j       .Lanswer
+
 /* ---- M -> U transition --------------------------------------------------- */
 
 /* void sos_resume_frame(u32 frame_addr) — never returns.
  *
- * Enter user mode in the context `frame_addr` holds. This is the first entry
- * only; every later entry is `ktrap` returning a frame to the path above, so
- * this branches into that path rather than copying it. The frame's contents
- * are built by `frame_init` in Saw; this only selects the mode.
+ * Enter user mode in the context `frame_addr` holds: the first entry, and a
+ * resume made from inside the kernel with frames still on the full stack
+ * (after a death, the kernel resumes whoever runs next). Every other entry is
+ * `ktrap` returning a frame to the path above, so this branches into that path
+ * rather than copying it, and the answer it is given may be the idle sentinel
+ * too. The frame's contents are built by `frame_init` in Saw; this only
+ * selects the mode.
  *
  * MPP = 0 selects U-mode as the `mret` target. MPIE = 0 leaves the global
  * interrupt enable clear: this hart delivers a machine interrupt to a lower
@@ -179,7 +251,7 @@ sos_resume_frame:
     csrc    mstatus, t1
     li      t1, MSTATUS_MPIE
     csrc    mstatus, t1
-    j       .Lresume_frame
+    j       .Lanswer
 
 /* ---- the entropy CSR's probe ----------------------------------------------
  *

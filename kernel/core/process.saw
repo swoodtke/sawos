@@ -20,6 +20,7 @@
 //! domain number is the body's index (`BodyIndex`).
 
 import hal
+import kcore.cpu.{this_core}
 import imgformat.{SegFlag}
 import sosabi.{
     ObjType,
@@ -187,8 +188,12 @@ func free_body() -> BodyIndex {
 /// `body_of(p)` answers `b`, until the teardown frees it. `unsafe` though it
 /// names nothing unsafe: a body two records shared would have its grant rows'
 /// counts dropped twice.
+///
+/// The process runs on the core that links it, its creator's: every thread it
+/// starts reads its core from here.
 public(package) func link_process(p: ProcessIndex, b: BodyIndex) unsafe {
     link_body(p, b)
+    process_records().at(p).core = this_core() as UInt8
     borrow var body = processes().at(b) {
         body.live = true
         // A body starts with no section word: the last occupant's pointed into
@@ -745,7 +750,7 @@ public(package) func load_domain(p: ProcessIndex) unsafe {
         hal.prot_commit()
     }
     hal.prot_switch(b as UInt)
-    LAST_PROT_PROCESS = p
+    LAST_PROT_PROCESS[this_core()] = p
 }
 
 /// Take row `row` out of process `p`'s grant record and compact what is left.
@@ -855,7 +860,7 @@ func row_pa_end(row: GrantRow) -> UInt {
 /// It is a no-op for the common shape, a launcher mapping into a child it has
 /// not started.
 public(package) func domain_changed(p: ProcessIndex) unsafe {
-    if LAST_PROT_PROCESS == p {
+    if LAST_PROT_PROCESS[this_core()] == p {
         load_domain(p)
     }
 }
@@ -863,7 +868,8 @@ public(package) func domain_changed(p: ProcessIndex) unsafe {
 /// Forget process `p`'s domain and its rows. Called by the teardown, just
 /// before it frees the body.
 ///
-/// Invalidating `LAST_PROT_PROCESS` is required: the body goes back at the end
+/// Invalidating `LAST_PROT_PROCESS`, on every core, is required: the body goes
+/// back at the end
 /// of the teardown and the record once nothing names it, so a new process can
 /// take either, compare equal to a domain that is no longer installed, and run
 /// under the dead one's map because the next switch skips the reload. This is
@@ -904,8 +910,12 @@ public(package) func clear_domain(p: ProcessIndex) unsafe {
         unref_region_row(MemoryIndex(processes().at(b).grants[i].region))
         i = i + 1
     }
-    if LAST_PROT_PROCESS == p {
-        LAST_PROT_PROCESS = NO_PROCESS
+    var c = 0
+    while c < hal.CORES {
+        if LAST_PROT_PROCESS[c] == p {
+            LAST_PROT_PROCESS[c] = NO_PROCESS
+        }
+        c = c + 1
     }
 }
 
@@ -1582,7 +1592,9 @@ public func start_process(entry: UInt, stack_top: UInt, region_top: UInt,
     // The boot Thread handle is the main thread's one reference.
     let level = band_level(bands, Priority.Normal as Int)
     threads().at(main) = ThreadSlot(state: ThreadState.Running, level: level,
-                               base_level: level, process: p, exit_code: 0,
+                               base_level: level,
+                               core: process_records().at(p).core,
+                               process: p, exit_code: 0,
                                joiners: 0, link: 0, wait_buf: 0,
                                call_pipe: 0, call_claim: 0, call_word: 0,
                                call_src: 0,
@@ -1594,8 +1606,9 @@ public func start_process(entry: UInt, stack_top: UInt, region_top: UInt,
                                refs: 1,
                                generation: slot_generation(main))
     quota_charge(p, QuotaKind.Thread)
-    CURRENT_THREAD = main
-    SLICE_LEFT = SLICE_TICKS
+    let me = this_core()
+    CURRENT_THREAD[me] = main
+    SLICE_LEFT[me] = SLICE_TICKS
 
     if system != ROOT_SYSTEM_HANDLE {
         fatal_image("the boot handle set did not start at the System handle",
@@ -1609,7 +1622,7 @@ public func start_process(entry: UInt, stack_top: UInt, region_top: UInt,
     // what is already live. A harness kernel that programmed `prot_*` itself
     // records no rows, and with one process the comparison never comes up
     // again.
-    LAST_PROT_PROCESS = p
+    LAST_PROT_PROCESS[me] = p
 
     // The handover marker: the last thing the kernel says on its own
     // initiative, after which a transcript reads everything as the process's.

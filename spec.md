@@ -4383,9 +4383,11 @@ arm their own.
   `hal.resume_frame`, called from `kcore.start_process`; after that a thread
   enters user mode when `ktrap` returns `pick_next`'s frame to the trap entry's
   restore path, and through `hal.resume_frame` again only from
-  `resume_after_death`, after a teardown. Every thread belongs to a Process: a
-  kernel that could enter user mode without a Process would have syscalls no
-  handle table answers.
+  `resume_after_death`, after a teardown. `ktrap` may answer, instead of a
+  frame, that the core has nothing to run, and the trap entry then idles the
+  core (below and §9b). Every thread belongs to a Process: a kernel that could
+  enter user mode without a Process would have syscalls no handle table
+  answers.
 - **User FP/SIMD state travels with the thread, on Profile B and the
   ESP32-S3.** Profile A has no FPU, so there is none to carry. On Profile B
   the trap frame holds general registers only, and the kernel executes no
@@ -4445,7 +4447,12 @@ arm their own.
   tick is running. The test is made again whenever the idle finds nothing
   runnable after a delivery, so the last source going without waking anybody
   (a one-shot Timer that fires with nothing attached to it) is a deadlock at
-  that moment, not a sleep for good.
+  that moment, not a sleep for good. A core idles outside the switch's call
+  chain: the switch answers that the core has nothing to run, and the trap
+  entry gives the kernel lock back and sleeps on the core's entry stack until
+  an interrupt is pending, then takes the lock and makes one turn of the idle
+  loop, the poll, the deaths a delivery owes and the test, on the kernel stack
+  from its top (§9b).
 - **A deadlock stops the machine.** The kernel writes one console line,
   `SOS: deadlock: every thread is blocked and nothing can wake one`, and stops
   with its own failing exit status, distinct from a process fault's. It ends no
@@ -4930,13 +4937,12 @@ arm their own.
 - **Nothing here assumes one core.** Today the kernel runs on one core
   (below), and a wake's "set the latch, or end the park" and a park's
   "check the latch, then park" are two kernel sections that cannot
-  interleave because the kernel runs with interrupts masked. The
-  second-core design keeps that true: every kernel entry there holds its
-  one big lock, so the two sections still cannot interleave, on one core or
-  two. The word is read only by its own thread's trap, on whichever core
-  that thread runs. A wake that readies a thread on the other core raises
-  that core's reschedule flag and sends its reschedule IPI, which that
-  design provides. There, expiry rides core 0's comparator with every
+  interleave because the kernel runs with interrupts masked, and because
+  every kernel entry holds the one kernel lock (§9b), on one core or two.
+  The word is read only by its own thread's trap, on whichever core that
+  thread runs. A wake that readies a thread on another core raises that
+  core's reschedule flag and is to send its reschedule interrupt, which the
+  second core brings (§11). There, expiry rides core 0's comparator with every
   Timer, so a core-1 thread's expiry is such a cross-core wake; when Timers
   become per core, thread deadlines move with them.
 - **The wait word's `sos` side.** The floor exports `sos_wait_word`,
@@ -4964,14 +4970,31 @@ arm their own.
   lock above inherits, because there the holder is named and the levels are
   the process's own. **Not built:** the direct switch at an equal level,
   which would run such a receiver ahead of its level's list.
-- **Uniprocessor kernel in v1**, both profiles (the P4 is dual-core and
-  QEMU can do SMP; SMP is its own future design — locking model,
-  per-core queues — and nothing above precludes it).
+- **One kernel on every core, under one lock.** The kernel is one image that
+  runs on each core the board gives it (`hal.CORES`). Every entry to it
+  takes the one kernel lock and every exit gives it back (§9b), so one core
+  at a time runs kernel code, and every kernel table is the lock holder's.
+  The scheduler's state is per core: each core has its running thread, its
+  slice and its reschedule flag, its own ready lists and bitmap, its tick's
+  next deadline, and its own idle. A thread's core is a field of its slot,
+  set at the thread's start from its process's, and the ready lists a thread
+  goes on, and a wake's preemption test, are its core's. A process's core is
+  its creator's. Threads of one process may run at once on different cores,
+  and nothing above relies on them not: placing a process's threads on one
+  core is policy, not a guarantee. A deadlock is machine-wide. **Built with
+  one core:** every board's kernel is built with `CORES` = 1, so the
+  per-core state has one entry and there is no other core to wake or stop;
+  a second core is not built (§11).
 - **A panic stops every other core before it prints or takes any device
-  back**, by a stop interrupt the other core cannot mask, a bounded wait for
-  each core's acknowledgement, and the core held in reset where the board can
-  do that. On one core there is nothing to stop, and the kernel's panic path
-  (§9a) relies on that today.
+  back.** Every stop of the machine takes the console back first (§9a), and
+  that first claims a stop word; a core that loses the claim, or finds it set
+  while it waits for the kernel lock, sleeps idle or waits out a retry,
+  acknowledges and parks for good. The winner signals each other core
+  (`hal.stop_core`) and waits for its acknowledgement for a bounded time.
+  The signal is to be a stop interrupt the other core cannot mask, and the
+  core is to be held in reset where the board can do that; with one core
+  there is no other core to signal, and the kernel's panic path (§9a) relies
+  on that today.
 
 ## 8. Thread & process lifecycle
 
@@ -5615,40 +5638,67 @@ nothing to the console but what a stop of the machine writes.
   code runs again. A HAL's own stop that reports with nothing compiled from
   Saw beneath it (the ESP32-S3's kernel-mode trap) writes its line first and
   then takes the console back.
-- **The takeover relies on one core.** Nothing else runs while the kernel
-  panics: the kernel is uniprocessor (§7), and on the ESP32-S3 the second
+- **The takeover relies on the other cores being stopped.** Nothing else
+  runs while the kernel panics: the stop stops every other core first (§7),
+  today every board's kernel runs on one core, and on the ESP32-S3 the second
   core is held in reset with its clock gated on the part and polls ROM code
-  on the emulator. A kernel on several cores stops every other core first
-  (§7).
+  on the emulator.
 
-## 9b. Kernel sync primitives: IntrSpinLock
+## 9b. Kernel sync primitives: the kernel lock
 
 - **std owns `SpinLock<T>`**: safe cross-context lock, any environment with
-  real atomics, userspace included. **The kernel owns `IntrSpinLock<T>`** —
-  SpinLock composed with interrupt masking, which is privileged (mstatus.MIE /
-  DAIF) and therefore cannot exist in userspace even in principle.
-- Semantics (the spin_lock_irqsave discipline): `lock` saves current
-  interrupt state and disables before spinning (an ISR must not arrive
-  mid-spin and deadlock on the same core); the epilogue restores, never
-  blindly re-enables — nesting works, irqs-off callers stay irqs-off.
-  Saved flags are per-acquisition, carried by the closure scope. The
-  body inherits `sync` and carries the latency contract: irqs-off time
-  is interrupt latency — short sections only.
-- Mechanism: two per-arch HAL one-liners, `hal_irq_save() -> Flags` /
-  `hal_irq_restore(Flags)`, under `hal/<arch>/kernel/`. The CAS
-  stays even on uniprocessor (SMP-future correctness; under `+a` it is
-  cheap; a failed acquire on uniprocessor signals reentrancy — panic,
-  never spin forever).
-- **Not built, and correctly so.** Interrupts are taken from user mode only,
-  enforced by both machines, and the idle path polls rather than delivering
-  from a trap (§9), so the kernel holds no state an ISR could interrupt. The
-  ESP32-S3's idle sleep takes an interrupt at its `waiti` and returns from it
-  without running any kernel code, so it changes nothing here. Kernel
-  interruptibility is explicit preemption points, and a point is the
-  assertion that state is consistent, so it needs no lock — what it needs is a
-  placement sentence per site plus one reentrancy guard for the code the two
-  contexts share. SMP is what will force the lock (§11), and the point
-  placements are a real map of where it must go.
+  real atomics, userspace included. **The kernel owns one lock of its own,
+  the kernel lock**, which every kernel entry takes and every exit gives
+  back. It is a ticket lock, two words served in the order the cores asked,
+  and a third word naming the holder's core, all in kernel memory and each
+  operated on with sequentially consistent atomics, so everything one holder
+  wrote is visible to the next after its take. A core that takes the lock it
+  holds has re-entered the kernel from inside it, and one that gives back a
+  lock it does not hold has lost track of it: both are kernel bugs, which
+  stop the machine, never a spin that does not end. It is taken with
+  interrupts already masked, which the trap masks in hardware and the kernel
+  never unmasks, so it needs no save-and-restore of the interrupt state.
+- **One full kernel stack, and an entry stack per core.** The trap entry
+  saves the user context into the thread's frame using no stack, then:
+  1. on the core's own small entry stack, publishes that the core runs no
+     process's user code, and takes the lock;
+  2. holding it, runs `ktrap` on the one full kernel stack from its top;
+  3. on the entry stack again, takes `ktrap`'s answer. A frame: the core
+     publishes the process it is about to run, gives the lock back, and
+     restores the frame into user mode; nothing but a thread's own core
+     writes a running thread's frame, so the restore after the give reads it
+     whole. Nothing to run: the core gives the lock back, sleeps until an
+     interrupt is pending, touching only its own registers, takes the lock,
+     and makes one turn of the idle loop on the full stack (§7), whose answer
+     comes back here. The syscall must wait for another core (a kill of a
+     process another core is running, which tears down nothing while that
+     core runs it): the core gives the lock back, waits until no other core
+     publishes that process, takes the lock, and makes the syscall again from
+     the frame, which counts no second trap and decides from scratch.
+  So the full stack is used only by the lock's holder and is empty at every
+  give, and no core waits for another with frames on it. A resume made from
+  deep in the kernel (after a death, `hal.resume_frame`) goes to step 3 and
+  abandons the frames under it, and the next holder starts the stack from its
+  top. Core 0 holds the lock from reset: `kmain` runs under it, on the full
+  stack, and the first entry to user mode gives it back. Every wait a core
+  makes without the lock polls the stop word (§7).
+- **A core's running thread can die while it waits for the lock**, ended by
+  another core's teardown after this core saved it. Every take, before a
+  trap, a retry or an idle turn, asks whether the core's running thread is
+  still alive, and if not runs what is next instead. A teardown never frees
+  a slot that is some core's running thread, nor a process's that another
+  core is running: a doomed one stays doomed until that core next enters.
+- **Under the lock, nothing else needs one.** Interrupts are taken from user
+  mode only, enforced by both machines, and the idle path polls rather than
+  delivering from a trap (§9), so the kernel holds no state an ISR could
+  interrupt. The ESP32-S3's idle sleep takes an interrupt at its `waiti` and
+  returns from it without running any kernel code, so it changes nothing
+  here. Every `unsafe static var` of the kernel is the lock holder's. Kernel
+  interruptibility is explicit preemption points, which keep the lock: a point
+  is the assertion that this core's state is consistent, so it needs no lock
+  of its own — what it needs is a placement sentence per site plus one
+  reentrancy guard for the code the two contexts share. Its cost is that a
+  core waits for the other core's longest section.
 
 ## 10. Userspace runtime: the task executor, and HandlerGroup
 
@@ -6004,9 +6054,10 @@ included, beside the build-emitted region table and its kind column (§5.6,
 - **Thread waitability** (§8). Attaching a thread is a `NotWaitable` fault. A
   supervisor learns a child died by reading `get_status` through the handle it
   holds, or by being woken through an attachment on the same handle.
-- **`IntrSpinLock` and SMP** (§9b, §7). A preemption point is the assertion
-  that state is consistent, so nothing yet has a critical section for the type
-  to protect.
+- **A second core** (§7). The kernel lock, the entry stacks, the per-core
+  state and the stop word are built, with one core on every board. Starting
+  another core, the reschedule interrupt between cores, a tick per core,
+  placing a process on a core, and the stop's signal are not.
 - **`HandlerGroup`** (§10.2): userspace runtime work; a process wires a Waiter
   by hand.
 - **The thread gate** (§10.1). A `Channel.receive` made in thread context,
@@ -6099,11 +6150,11 @@ included, beside the build-emitted region table and its kind column (§5.6,
 - An allocation is never cut (§2.5), so the parts of
   one buffer are released together, and an allocation minted at boot (a
   child's image or destination) returns its bytes to no pool when it frees.
-- The kernel is uniprocessor (§7).
+- The kernel runs on one core of every board (§7).
 
 **The plan.** The standing tail, each item specified in its own section: the
 namespace and its path-attached acceptor object (§2.1), thread waitability
-(§8), SMP with `IntrSpinLock` (§9b), the vDSO
+(§8), the second core (§7, §9b), the vDSO
 true-mapping (§5.7), and the IOMMU driver with critical processes (§2.5).
 Sub-pools and revoke extend the memory model, which is built; §2.5 gives their
 direction and they are specified when they are designed. Per-process limits

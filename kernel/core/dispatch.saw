@@ -8,6 +8,9 @@
 //! the frame it returns is the whole of the context switch.
 
 import hal
+import kcore.cpu.{IDLE_ANSWER, RETRY_ANSWER, kernel_lock_give, kernel_lock_held,
+                  kernel_lock_take, retry_wait, running_elsewhere,
+                  set_retry_process, set_running_process, this_core}
 import sosabi.{
     ObjType,
     QuotaKind,
@@ -192,6 +195,7 @@ import kcore.result.{
     SyscallResult,
     op_blocked,
     op_ok,
+    op_retry,
     op_status,
     op_status_value,
     op_value,
@@ -289,7 +293,7 @@ import kcore.refs.{PipeMsgPrefix, PipeTakePrefix, deliver_attachment, end_park,
                    signal_event,
                    unref_object, unref_waitable, wake_one_waiter}
 import kcore.threads.{
-    CURRENT_THREAD,
+    current_thread,
     LOCK_PARKS,
     NEED_RESCHED,
     SIMPLE_BAND_MAP,
@@ -382,6 +386,9 @@ import kcore.loader.{
 import kcore.irq.{service_irq}
 import kcore.random.{random_fill, entropy_add}
 import kcore.sched.{
+    after_current_died,
+    retire_current,
+    current_torn_down,
     death_line,
     end_process,
     end_with_fault,
@@ -390,6 +397,7 @@ import kcore.sched.{
     exit_thread,
     fault_process,
     fault_trap,
+    idle_turn,
     lock_hand_off,
     lock_next_holder,
     pick_next,
@@ -809,18 +817,18 @@ func process_op_decoded(op: ProcessOp, obj: &ProcessObject,
             if target != p {
                 fault_process(p, FaultReason.NotSelf)
             }
-            if CURRENT_THREAD == NO_THREAD {
+            if current_thread() == NO_THREAD {
                 fault_process(p, FaultReason.BadState)
             }
             let handle = mint_capped(p, ObjType.Thread, thread_rights(),
-                                     CURRENT_THREAD)
+                                     current_thread())
             if handle == NO_HANDLE {
                 return op_status(mint_refusal(p))
             }
             // The new handle is a reference to the running thread: another
             // one, or the first for a child's main thread, which no handle
             // named.
-            ref_object(ObjType.Thread, CURRENT_THREAD)
+            ref_object(ObjType.Thread, current_thread())
             op_value(handle)
         },
         // Process exit belongs here, not on the System object (spec §5.7).
@@ -846,7 +854,11 @@ func process_op_decoded(op: ProcessOp, obj: &ProcessObject,
         // `BadState` fault that touches nothing: it never ran, and a launcher
         // that wants it gone releases its handles. A running target is torn
         // down now, and the call answers `Ok`; the ends the teardown owes
-        // others are paid at the switch point this call returns through.
+        // others are paid at the switch point this call returns through. A
+        // target whose user code another core is running is not torn down
+        // under it: the call waits, without the kernel lock, until that core
+        // has left it, and is made again (`op_retry`), so it answers `Ok` once
+        // the teardown is done, or `Revoked` if another end came first.
         case Kill -> {
             if not obj.allows(ProcessRight.Kill) {
                 fault_process(p, FaultReason.AccessDenied)
@@ -862,6 +874,10 @@ func process_op_decoded(op: ProcessOp, obj: &ProcessObject,
                     fault_process(p, FaultReason.BadState)
                 },
                 case _ -> {
+                    if running_elsewhere(target) >= 0 {
+                        set_retry_process(target)
+                        return op_retry()
+                    }
                     kill_process(target, arg0)
                 },
             }
@@ -1799,7 +1815,9 @@ func process_start(caller: ProcessIndex, child: ProcessIndex,
     // runs at the child's `Normal` band, under the map its launcher left it.
     let level = band_level(processes().at(body).bands, Priority.Normal as Int)
     threads().at(slot) = ThreadSlot(state: ThreadState.Runnable, level: level,
-                               base_level: level, process: child,
+                               base_level: level,
+                               core: process_records().at(child).core,
+                               process: child,
                                exit_code: 0, joiners: 0, link: 0, wait_buf: 0,
                                call_pipe: 0, call_claim: 0, call_word: 0,
                                call_src: 0,
@@ -2252,7 +2270,8 @@ func thread_create(p: ProcessIndex, owner: ProcessIndex, entry: UInt, stack_top:
     // The handle just minted is the first reference. The level is the start's
     // to read.
     threads().at(slot) = ThreadSlot(state: ThreadState.Created, level: 0,
-                               base_level: 0, process: owner, exit_code: 0,
+                               base_level: 0, core: 0, process: owner,
+                               exit_code: 0,
                                joiners: 0, link: 0, wait_buf: 0,
                                call_pipe: 0, call_claim: 0, call_word: 0,
                                call_src: 0,
@@ -2325,9 +2344,11 @@ func thread_op_decoded(op: ThreadOp, obj: &ThreadObject, arg0: UInt,
             // runs in, which need not be the caller's (spec §7).
             let owner = body_of(home)
             let level = band_level(processes().at(owner).bands, arg0 as Int)
+            let core = process_records().at(home).core
             borrow var thread = threads().at(target) {
                 thread.level = level
                 thread.base_level = level
+                thread.core = core
                 thread.state = ThreadState.Runnable
             }
             ready_push(target)
@@ -2337,7 +2358,7 @@ func thread_op_decoded(op: ThreadOp, obj: &ThreadObject, arg0: UInt,
             if not obj.allows(ThreadRight.Join) {
                 fault_process(p, FaultReason.AccessDenied)
             }
-            if target == CURRENT_THREAD {
+            if target == current_thread() {
                 fault_process(p, FaultReason.BadState)
             }
             match threads().at(target).state {
@@ -2352,11 +2373,11 @@ func thread_op_decoded(op: ThreadOp, obj: &ThreadObject, arg0: UInt,
                 // wakeable join ends at its deadline or a wake, taken off
                 // the list with the target untouched.
                 case _ -> {
-                    let park = try park_plan(p, CURRENT_THREAD, false) catch {
+                    let park = try park_plan(p, current_thread(), false) catch {
                         return op_status(error)
                     }
-                    block_on_join(CURRENT_THREAD, target)
-                    record_park(CURRENT_THREAD, park)
+                    block_on_join(current_thread(), target)
+                    record_park(current_thread(), park)
                     op_blocked()
                 },
             }
@@ -2365,7 +2386,7 @@ func thread_op_decoded(op: ThreadOp, obj: &ThreadObject, arg0: UInt,
             if not obj.allows(ThreadRight.Control) {
                 fault_process(p, FaultReason.AccessDenied)
             }
-            if target != CURRENT_THREAD {
+            if target != current_thread() {
                 fault_process(p, FaultReason.NotSelf)
             }
             // A thread that ends itself inside its process's section leaves
@@ -2381,13 +2402,13 @@ func thread_op_decoded(op: ThreadOp, obj: &ThreadObject, arg0: UInt,
             if not obj.allows(ThreadRight.Control) {
                 fault_process(p, FaultReason.AccessDenied)
             }
-            if target != CURRENT_THREAD {
+            if target != current_thread() {
                 fault_process(p, FaultReason.NotSelf)
             }
             // The yielder does resume, right after the trapping instruction, so
             // its pair is written now; the requeue is `pick_next`'s, the one
             // place a thread is put back on a ready list.
-            NEED_RESCHED = true
+            NEED_RESCHED[this_core()] = true
             op_ok()
         },
     }
@@ -2396,10 +2417,10 @@ func thread_op_decoded(op: ThreadOp, obj: &ThreadObject, arg0: UInt,
 /// The answer the thread ID op gives: the calling thread's ID, or 0, no ID,
 /// for a harness kernel's caller, which runs with no thread.
 func caller_thread_id() unsafe -> UInt {
-    if CURRENT_THREAD == NO_THREAD {
+    if current_thread() == NO_THREAD {
         return 0
     }
-    thread_id(CURRENT_THREAD)
+    thread_id(current_thread())
 }
 
 /// The lock word's first check (spec §7), for both of its ops: a word the
@@ -2467,7 +2488,7 @@ func lock_word(p: ProcessIndex, addr: UInt) unsafe -> UInt {
 /// the lock off, which the kernel serves only once this trap has parked the
 /// caller.
 func lock_wait(p: ProcessIndex, addr: UInt) unsafe -> SyscallResult {
-    let me = CURRENT_THREAD
+    let me = current_thread()
     if me == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
@@ -2509,9 +2530,9 @@ func lock_wait(p: ProcessIndex, addr: UInt) unsafe -> SyscallResult {
         thread.lock_holder = holder + 1
         thread.lock_seq = seq
         thread.state = ThreadState.Blocked
-        NEED_RESCHED = true
         thread.level
     }
+    NEED_RESCHED[this_core()] = true
     lock_raise(holder, level)
     record_park(me, park)
     op_blocked()
@@ -2631,7 +2652,7 @@ func lock_chain_check(p: ProcessIndex, holder: ThreadIndex) unsafe {
     var h = holder
     var holders: Int = 1
     while {
-        if h == CURRENT_THREAD {
+        if h == current_thread() {
             fault_process(p, FaultReason.LockChain)
         }
         if threads().at(h).lock_holder == 0 {
@@ -2670,7 +2691,7 @@ func lock_chain_check(p: ProcessIndex, holder: ThreadIndex) unsafe {
 /// thread gives the processor up at this call's return. A caller with no
 /// thread, a harness kernel's, has nothing to give: the `BadState` fault.
 func lock_hand_off_op(p: ProcessIndex, addr: UInt) unsafe -> SyscallResult {
-    let me = CURRENT_THREAD
+    let me = current_thread()
     if me == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
@@ -2694,7 +2715,7 @@ func lock_hand_off_op(p: ProcessIndex, addr: UInt) unsafe -> SyscallResult {
         lock_hand_off(p, addr, me, next)
     }
     if ready_above(threads().at(me).level) {
-        NEED_RESCHED = true
+        NEED_RESCHED[this_core()] = true
     }
     op_ok()
 }
@@ -2818,7 +2839,7 @@ func record_park(t: ThreadIndex, park: Park) unsafe {
 /// thread, a harness kernel's, has no word to register: the `BadState`
 /// fault.
 func wait_word_op(p: ProcessIndex, addr: UInt, clock: UInt) unsafe -> SyscallResult {
-    let me = CURRENT_THREAD
+    let me = current_thread()
     if me == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
@@ -2874,7 +2895,7 @@ func wait_word_op(p: ProcessIndex, addr: UInt, clock: UInt) unsafe -> SyscallRes
 /// itself included, has its latch set. It answers `Ok`. A caller with no
 /// thread, a harness kernel's, is the `BadState` fault.
 func thread_wake_op(p: ProcessIndex, id: UInt) unsafe -> SyscallResult {
-    if CURRENT_THREAD == NO_THREAD {
+    if current_thread() == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
     let t = thread_named(p, id, false)
@@ -2904,13 +2925,13 @@ func thread_wake_op(p: ProcessIndex, id: UInt) unsafe -> SyscallResult {
 /// is `ktrap`'s `SectionHeld`, as every park is, and a caller with no thread,
 /// a harness kernel's, is the `BadState` fault.
 func park_op(p: ProcessIndex) unsafe -> SyscallResult {
-    let me = CURRENT_THREAD
+    let me = current_thread()
     if me == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
     let park = try park_plan(p, me, true) catch { return op_status(error) }
     threads().at(me).state = ThreadState.Blocked
-    NEED_RESCHED = true
+    NEED_RESCHED[this_core()] = true
     record_park(me, park)
     op_blocked()
 }
@@ -3664,16 +3685,16 @@ func waiter_wait(p: ProcessIndex, w: WaiterIndex, dst: UInt,
         // status and delivers nothing. The message stays staged and its level
         // stays raised, so a caller that frees a slot and waits again is handed
         // the same message.
-        return op_status(deliver_attachment(p, CURRENT_THREAD, dst, ready))
+        return op_status(deliver_attachment(p, current_thread(), dst, ready))
     }
-    if CURRENT_THREAD == NO_THREAD {
+    if current_thread() == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
-    let park = try park_plan(p, CURRENT_THREAD, false) catch {
+    let park = try park_plan(p, current_thread(), false) catch {
         return op_status(error)
     }
-    block_on_wait(CURRENT_THREAD, w, dst)
-    record_park(CURRENT_THREAD, park); if hal.PROF_STAMPS { stamp(Stamp.WaitParked) }
+    block_on_wait(current_thread(), w, dst)
+    record_park(current_thread(), park); if hal.PROF_STAMPS { stamp(Stamp.WaitParked) }
     op_blocked()
 }
 
@@ -5384,7 +5405,7 @@ func pipe_call(p: ProcessIndex, slot: PipeIndex, args_src: UInt,
     }
     // An op that parks needs a thread to park; harness kernels that enter user
     // mode with no object model have none (`waiter_wait`'s guard).
-    if CURRENT_THREAD == NO_THREAD {
+    if current_thread() == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
 
@@ -5393,7 +5414,7 @@ func pipe_call(p: ProcessIndex, slot: PipeIndex, args_src: UInt,
         release_carried(p, &args)
         return op_status(SosStatus.PeerClosed)
     }
-    let me = CURRENT_THREAD
+    let me = current_thread()
     let x = alloc_exchange(slot)
     if x == NO_EXCHANGE {
         // The room park is the op's first park, so the word is read here. Its
@@ -5839,7 +5860,7 @@ func pipe_resolve(p: ProcessIndex, word: UInt, x: ExchangeIndex, dst: UInt,
 /// carries the claim's word in the value register, as a `Call`'s does.
 func park_resolve(p: ProcessIndex, word: UInt, x: ExchangeIndex,
                   dst: UInt) unsafe -> SyscallResult {
-    let me = CURRENT_THREAD
+    let me = current_thread()
     if me == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
@@ -6191,21 +6212,21 @@ func pipe_reply_wait(p: ProcessIndex, word: UInt, x: ExchangeIndex,
         // delivered nothing. The value register stays zero, which is
         // `ReplyWaitLeg.Wait`: the reply was written, and it is the wait that
         // could not be served.
-        return op_status(deliver_attachment(p, CURRENT_THREAD, rec_dst,
+        return op_status(deliver_attachment(p, current_thread(), rec_dst,
                                             ready))
     }
-    if CURRENT_THREAD == NO_THREAD {
+    if current_thread() == NO_THREAD {
         fault_process(p, FaultReason.BadState)
     }
     // The wait leg is a `Wait` park, so it reads the caller's wait word as
     // one, and ends early as one (`end_park`). Either way the reply landed,
     // and the value register reads `ReplyWaitLeg.Wait`, which is zero.
-    let park = try park_plan(p, CURRENT_THREAD, false) catch {
+    let park = try park_plan(p, current_thread(), false) catch {
         return op_status(error)
     }
-    block_on_wait(CURRENT_THREAD, w, rec_dst)
+    block_on_wait(current_thread(), w, rec_dst)
     if park.wakeable {
-        record_park(CURRENT_THREAD, park)
+        record_park(current_thread(), park)
     }
     op_blocked()
 }
@@ -6473,7 +6494,7 @@ enum TrapKind {
 /// column that means "interrupts taken while this process was current", since
 /// at both of those sites no process was.
 func count_trap(kind: TrapKind) unsafe {
-    if CURRENT_THREAD == NO_THREAD {
+    if current_thread() == NO_THREAD {
         return
     }
     // The column is the body's row of the published region: `kcore.stats` owns
@@ -6481,7 +6502,7 @@ func count_trap(kind: TrapKind) unsafe {
     // and a supervisor holding a read-only mapping sees this store land with
     // no syscall of its own. A current thread's process is live, so it has a
     // body.
-    let row = body_of(ProcessIndex(threads().at(CURRENT_THREAD).process))
+    let row = body_of(ProcessIndex(threads().at(current_thread()).process))
     match kind {
         case Syscall -> { stats_bump(row, PROCESS_STATS_SYSCALLS_SLOT) },
         case Interrupt -> { stats_bump(row, PROCESS_STATS_INTERRUPTS_SLOT) },
@@ -6523,14 +6544,26 @@ func count_trap(kind: TrapKind) unsafe {
 /// making, with no second site to keep in step. One increment per trap, never
 /// two: the three branches below are mutually exclusive and each charges before
 /// it commits to its path.
+///
+/// It runs under the kernel lock, on the kernel stack from its top (spec §9b):
+/// the trap path took the lock on the core's entry stack. The core's running
+/// thread can have been torn down by another core while this core waited for
+/// the lock; then the trap is not made at all, not counted, and the core runs
+/// whatever is next (`after_current_died`). An interrupt it would have
+/// serviced stays pending at its controller.
+///
+/// It answers the frame to resume, or `IDLE_ANSWER` when the core has nothing
+/// to run, or `RETRY_ANSWER` when the syscall must wait for another core and
+/// be made again (`ktrap_retry`).
 @export("ktrap")
 public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if hal.PROF_STAMPS { stamp(Stamp.Trap) }
+    if current_torn_down() {
+        return after_current_died()
+    }
     if hal.is_interrupt(cause) {
         count_trap(TrapKind.Interrupt)
         service_irq(frame_addr, cause)
-        let frame = pick_next(frame_addr)
-        stamp_interrupt_latency(); if hal.PROF_STAMPS { stamp(Stamp.Exit) }
-        return frame
+        return leave(pick_next(frame_addr))
     }
 
     // A thread's first floating-point instruction traps, and the HAL gives it
@@ -6560,12 +6593,25 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if
     // terminates) is counted against the process that made it, and an op that
     // switches to a different process is charged to the one that asked.
     count_trap(TrapKind.Syscall)
+    syscall(frame_addr)
+}
 
+/// Make the syscall the frame at `frame_addr` holds, answer it, and choose
+/// what runs next: `ktrap`'s syscall half, and the whole of a retry
+/// (`ktrap_retry`), which makes the call again from the frame.
+func syscall(frame_addr: UInt) unsafe -> UInt {
     let result = dispatch(hal.syscall_handle(frame_addr),
                           hal.syscall_op(frame_addr),
                           hal.syscall_arg0(frame_addr),
                           hal.syscall_arg1(frame_addr),
                           hal.syscall_arg2(frame_addr))
+
+    // An op that must wait for another core wrote nothing, and the caller
+    // stays on the processor: the trap path waits without the lock and makes
+    // the call again.
+    if result.retry {
+        return RETRY_ANSWER
+    }
 
     // The syscall boundary: the one place the typed status becomes the number
     // the ABI specifies. `as` on a backed enum is total, so nothing here can
@@ -6580,9 +6626,125 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if
     } else if parked_in_section() {
         fault_process(calling_process(), FaultReason.SectionHeld)
     }
-    if hal.PROF_STAMPS { stamp(Stamp.Dispatched) }; let frame = pick_next(frame_addr)
+    if hal.PROF_STAMPS { stamp(Stamp.Dispatched) }
+    leave(pick_next(frame_addr))
+}
+
+/// The tail of every trap that chose a frame: take the running thread's owed
+/// latency reading as it goes back to user mode. `IDLE_ANSWER` takes none,
+/// since no thread goes back to user mode; the idle loop's turn takes it when
+/// it finds one (`idle_turn`).
+func leave(frame: UInt) unsafe -> UInt {
+    if frame == IDLE_ANSWER {
+        return frame
+    }
     stamp_interrupt_latency(); if hal.PROF_STAMPS { stamp(Stamp.Exit) }
     frame
+}
+
+/// Make the syscall at `frame_addr` again, after the trap path waited without
+/// the lock for the core its first try waited on (`RETRY_ANSWER`). The trap
+/// was counted at its first try and is not counted again. The op reads its
+/// arguments from the frame and decides from scratch, so a target another core
+/// ended meanwhile is found gone. The core's own running thread can have been
+/// torn down while it waited, as at `ktrap`.
+@export("ktrap_retry")
+public func ktrap_retry(frame_addr: UInt) unsafe -> UInt {
+    if current_torn_down() {
+        return after_current_died()
+    }
+    syscall(frame_addr)
+}
+
+/// One turn of the idle loop, after the core's sleep: under the lock, on the
+/// kernel stack from its top. The frame of a thread that is now ready, or
+/// `IDLE_ANSWER` to sleep again (`kcore.sched.idle_turn`). The thread the core
+/// last ran can have been torn down by another core while this one slept; it
+/// is retired first, so its slot goes at this core's next switch.
+@export("kidle")
+public func kidle() unsafe -> UInt {
+    if current_torn_down() {
+        retire_current()
+    }
+    idle_turn()
+}
+
+// =============================================================================
+// The trap path's steps on the entry stack (spec §9b)
+// =============================================================================
+//
+// Each HAL's trap path saves the user context into the thread's frame, then
+// calls these on the core's own entry stack, around the calls above, which it
+// makes on the kernel stack from its top: `kernel_enter` before `ktrap`,
+// `kernel_leave` with the frame it chose, and `kernel_idle` or
+// `kernel_retry` for the two sentinels, each followed by `kidle` or
+// `ktrap_retry`. They take and give the kernel lock and make the waits a core
+// makes without it, so no wait for another core happens with a frame on the
+// kernel stack. They run on a small stack and call only leaves.
+
+/// The trap path's first step after it has saved the user context: the core
+/// runs no process's user code any more, and takes the kernel lock.
+@export("sos_kernel_enter")
+public func kernel_enter() unsafe {
+    set_running_process(NO_PROCESS)
+    take_kernel_lock()
+}
+
+/// The trap path's last step before it resumes `frame`, the thread this core
+/// is about to run: publish its process, and give the lock back. Answers
+/// `frame`. Nothing but a thread's own core writes a running thread's frame,
+/// so the restore after the give reads it whole.
+@export("sos_kernel_leave")
+public func kernel_leave(frame: UInt) unsafe -> UInt {
+    let t = current_thread()
+    let p = if t == NO_THREAD {
+        NO_PROCESS
+    } else {
+        ProcessIndex(threads().at(t).process)
+    }
+    set_running_process(p)
+    give_kernel_lock()
+    frame
+}
+
+/// The core has nothing to run: give the lock back, sleep until an interrupt
+/// is pending (`hal.wait_for_irq`, which touches only this core's own
+/// registers), and take the lock again for the idle loop's turn (`kidle`).
+@export("sos_kernel_idle")
+public func kernel_idle() unsafe {
+    give_kernel_lock()
+    hal.wait_for_irq()
+    take_kernel_lock()
+}
+
+/// The syscall waits for another core (`RETRY_ANSWER`): give the lock back,
+/// wait until no other core runs the process it waits on, and take the lock
+/// again to make the call again (`ktrap_retry`).
+@export("sos_kernel_retry")
+public func kernel_retry() unsafe {
+    give_kernel_lock()
+    retry_wait()
+    take_kernel_lock()
+}
+
+/// Take the kernel lock. A core that holds it already re-entered the kernel
+/// from inside it, which no path can do: a kernel bug.
+func take_kernel_lock() unsafe {
+    if kernel_lock_held() {
+        fatal_kernel("a core took the kernel lock it holds",
+                     this_core() as UInt)
+    }
+    kernel_lock_take()
+}
+
+/// Give the kernel lock back. A core that does not hold it has lost track of
+/// it: a kernel bug.
+func give_kernel_lock() unsafe {
+    if not kernel_lock_held() {
+        fatal_kernel("a core gave back the kernel lock it does not hold",
+                     this_core() as UInt)
+    }
+    kernel_lock_give()
 }
 
 /// Whether the syscall just dispatched parked its caller while the caller's
@@ -6592,12 +6754,12 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if
 /// made it, so this one test covers them all; `Exit` answers `blocked` too,
 /// with the caller `Exited`, and is decided at its own arm.
 func parked_in_section() unsafe -> Bool {
-    if CURRENT_THREAD == NO_THREAD {
+    if current_thread() == NO_THREAD {
         return false
     }
-    match threads().at(CURRENT_THREAD).state {
+    match threads().at(current_thread()).state {
         case Blocked -> {
-            section_held(ProcessIndex(threads().at(CURRENT_THREAD).process))
+            section_held(ProcessIndex(threads().at(current_thread()).process))
         },
         case _ -> false,
     }

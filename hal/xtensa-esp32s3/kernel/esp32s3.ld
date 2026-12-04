@@ -113,6 +113,15 @@ ENTRY(_entry)
 PROVIDE(ARENA_SIZE = 16K);
 KERNEL_STACK_SIZE = 16K;
 
+/* ENTRY_STACK_SIZE: each core's entry stack. The trap path saves the user
+ * context, then waits for the kernel lock, sleeps while the core is idle and
+ * waits out a retry on it (`kcore.cpu`); the kernel itself runs on the boot
+ * stack above, which only the lock's holder uses. ENTRY_STACKS is how many
+ * there are, one per core: `CORES` in the board's `lib.saw`. The stack-depth
+ * report (`kcore.stackdepth`) holds the size to the deepest use. */
+ENTRY_STACK_SIZE = 1K;
+ENTRY_STACKS = 1;
+
 /* Whether `sos_sim_exit` executes `simcall`. The emulator answers it under
  * `-semihosting`; on a board no debugger does, so a board image is linked
  * with `--defsym=_sos_semihosting=0` and its stops end in a quiet loop
@@ -263,6 +272,11 @@ SECTIONS {
         _stack_bottom = .;
         . = . + KERNEL_STACK_SIZE;
         _stack_top = .;
+
+        . = ALIGN(16);
+        _entry_stacks_bottom = .;
+        . = . + ENTRY_STACK_SIZE * ENTRY_STACKS;
+        _entry_stacks_top = .;
 
         . = ALIGN(16);
         _bss_end = .;

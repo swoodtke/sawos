@@ -22,6 +22,7 @@ import kcore.limits.{
     THREAD_FRAME_STRIDE,
     ThreadIndex,
 }
+import kcore.cpu.{this_core}
 import kcore.diag.{fatal_kernel}
 import kcore.mem.{align_up}
 import kcore.slab.{Slab}
@@ -41,8 +42,14 @@ import kcore.pslot.{process_records, ProcessState}
 //
 // The only place a frame address is chosen is the user-return boundary, because
 // that is the only place `ktrap` returns. The kernel is never preempted and
-// holds no lock; the state a switch reads is a table, and the tick that
-// motivates a switch only sets a flag.
+// runs under its one lock (`kcore.cpu`); the state a switch reads is a table,
+// and the tick that motivates a switch only sets a flag.
+//
+// The scheduler's state is per core: each core's running thread, its slice and
+// its reschedule flag, and its ready lists, are arrays of `hal.CORES` entries
+// indexed by the core. A thread's core is a field of its slot
+// (`ThreadSlot.core`), and the ready lists a thread goes on are its core's, so
+// which core runs a thread is decided where its core is set and nowhere else.
 //
 // The protection-domain reload is not here. Threads of one process share one
 // domain, so a same-process switch reloads nothing; a switch that changes
@@ -179,6 +186,10 @@ public(package) struct ThreadSlot {
     /// once at its start: what `level` comes back to when no lock waiter
     /// raises it.
     public(package) base_level: UInt8,
+    /// The core the thread runs on, whose ready lists it is queued on: its
+    /// process's core, read once at its start. It means nothing before the
+    /// start.
+    public(package) core: UInt8,
     /// The process the thread runs in and is charged to, or `NO_PROCESS` once
     /// that process has died and disowned it (an `Exited` or `Invalid` slot
     /// still named elsewhere, spec §2.10). Test for that before using it as an
@@ -342,7 +353,7 @@ extension ThreadTable {
 /// it.
 unsafe static var THREADS: ThreadTable = ThreadTable(slab: Slab<ThreadSlot, MAX_THREADS>(
     inline: [ThreadSlot(state: ThreadState.Free, level: 0, base_level: 0,
-                        process: 0, exit_code: 0, joiners: 0, link: 0,
+                        core: 0, process: 0, exit_code: 0, joiners: 0, link: 0,
                         wait_buf: 0, call_pipe: 0, call_claim: 0,
                         call_word: 0, call_src: 0, call_len: 0, latency_irq: 0,
                         latency_from: 0,
@@ -363,32 +374,39 @@ unsafe static var THREADS: ThreadTable = ThreadTable(slab: Slab<ThreadSlot, MAX_
 /// anything the call reaches would open another window on the table. The
 /// window is exclusive, and `sync`, so nothing suspends inside it. No other
 /// window on the table can open beside it: one kernel path runs at a time,
-/// and interrupts are taken from user mode only, so nothing interleaves with a
-/// kernel path; the compiler refuses a second window on one path.
+/// under the kernel lock, and interrupts are taken from user mode only, so
+/// nothing interleaves with a kernel path; the compiler refuses a second
+/// window on one path.
 public(package) func threads() unsafe sync borrows(sync, THREADS) -> &var ThreadTable {
     lend THREADS
 }
 
-/// The running thread's slot, or `NO_THREAD`.
+/// Each core's running thread's slot, or `NO_THREAD`.
 ///
 /// It is none before the first process exists, and stays none for the harness
 /// kernels that enter user mode without one; every `NO_THREAD` guard below is
-/// for those. Uniprocessor kernel with interrupts taken from user mode only, so
-/// the only writer is the trap path and nothing can interleave with it.
-public(package) unsafe static var CURRENT_THREAD: ThreadIndex = NO_THREAD
+/// for those. Written by its own core only, under the kernel lock.
+public(package) unsafe static var CURRENT_THREAD: [ThreadIndex; hal.CORES] = [NO_THREAD; hal.CORES]
 
-/// The ready lists (spec §7): one FIFO of runnable threads per level, head
-/// and tail as slot + 1. The running thread is on none: round-robin puts the
-/// outgoing thread at the tail of its level, or at the head when a higher
-/// level took the processor from it, and takes the head of the highest level;
-/// both halves happen in `pick_next`.
-public(package) unsafe static var READY_HEAD: [Int; SYSTEM_LEVELS] = [0; SYSTEM_LEVELS]
+/// This core's running thread's slot, or `NO_THREAD`.
+public(package) func current_thread() unsafe -> ThreadIndex {
+    CURRENT_THREAD[this_core()]
+}
 
-public(package) unsafe static var READY_TAIL: [Int; SYSTEM_LEVELS] = [0; SYSTEM_LEVELS]
+/// The ready lists (spec §7): per core, one FIFO of runnable threads per
+/// level, head and tail as slot + 1. The running thread is on none:
+/// round-robin puts the outgoing thread at the tail of its level, or at the
+/// head when a higher level took the processor from it, and takes the head of
+/// the highest level; both halves happen in `pick_next`. A core's lists hold
+/// the threads whose `core` is that core, and any core writes them under the
+/// kernel lock.
+public(package) unsafe static var READY_HEAD: [[Int; SYSTEM_LEVELS]; hal.CORES] = [[0; SYSTEM_LEVELS]; hal.CORES]
 
-/// Bit `l` is set exactly when level `l`'s ready list is not empty, so nothing
-/// is runnable when this is zero.
-public(package) unsafe static var READY_BITS: UInt8 = 0
+public(package) unsafe static var READY_TAIL: [[Int; SYSTEM_LEVELS]; hal.CORES] = [[0; SYSTEM_LEVELS]; hal.CORES]
+
+/// Per core, bit `l` is set exactly when level `l`'s ready list is not empty,
+/// so nothing is runnable on the core when its entry is zero.
+public(package) unsafe static var READY_BITS: [UInt8; hal.CORES] = [0; hal.CORES]
 
 /// The highest set bit of each byte: the level a pick takes, out of
 /// `READY_BITS`, in one load. A table rather than a count-leading-zeros seam,
@@ -413,20 +431,20 @@ static HIGHEST_LEVEL: [UInt8; 256] = [
     7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
 ]
 
-/// Set by the tick when a thread's slice runs out, by `Yield`, and by a wake
-/// that readies a thread above the running one. Read at the user-return
-/// boundary, which is the only place it can act, and cleared as a thread is
-/// put on the processor.
-public(package) unsafe static var NEED_RESCHED: Bool = false
+/// Per core: set by the tick when a thread's slice runs out, by `Yield`, and
+/// by a wake that readies a thread above the running one. Read at the
+/// user-return boundary, which is the only place it can act, and cleared as a
+/// thread is put on the processor.
+public(package) unsafe static var NEED_RESCHED: [Bool; hal.CORES] = [false; hal.CORES]
 
-/// Set by the tick beside `NEED_RESCHED` when a thread's slice runs out, and
-/// cleared with it, so the switch can tell a slice's end from a yield or a
-/// wake: a section's holder that keeps the processor at a slice's end
+/// Per core: set by the tick beside `NEED_RESCHED` when a thread's slice runs
+/// out, and cleared with it, so the switch can tell a slice's end from a yield
+/// or a wake: a section's holder that keeps the processor at a slice's end
 /// charges that slice to the sibling it ran in place of (`kcore.sched`).
-public(package) unsafe static var SLICE_ENDED: Bool = false
+public(package) unsafe static var SLICE_ENDED: [Bool; hal.CORES] = [false; hal.CORES]
 
-/// The slot of an `Exited` thread nothing names, waiting for the switch away
-/// from it, or `NO_THREAD`.
+/// Per core: the slot of an `Exited` thread nothing names, waiting for the
+/// switch away from it, or `NO_THREAD`.
 ///
 /// `Exit` drops the reference of the handle it was invoked through, and that
 /// can be the last. The exiting thread is still the running one until
@@ -434,15 +452,15 @@ public(package) unsafe static var SLICE_ENDED: Bool = false
 /// `fp_switch_out` save the thread's floating-point state into its frame, which
 /// lives in the slot. So the slot is freed there, after that save and the
 /// choice of the next thread, and not by the op.
-public(package) unsafe static var PENDING_FREE: ThreadIndex = NO_THREAD
+public(package) unsafe static var PENDING_FREE: [ThreadIndex; hal.CORES] = [NO_THREAD; hal.CORES]
 
 /// How many lock parks there have been: each `LOCK_WAIT_OP` park stamps the
 /// count into the waiter's `lock_seq` and moves it on. 64 bits, so it never
 /// wraps and an older park's stamp is always the lower.
 public(package) unsafe static var LOCK_PARKS: UInt64 = 0
 
-/// Ticks left in the running thread's slice.
-public(package) unsafe static var SLICE_LEFT: UInt = 0
+/// Per core: ticks left in the running thread's slice.
+public(package) unsafe static var SLICE_LEFT: [UInt; hal.CORES] = [0; hal.CORES]
 
 /// Ticks a thread runs before the timer takes the processor away (spec §7's
 /// fixed timeslice). One tick, since the tick period is already the unit the
@@ -455,8 +473,8 @@ public(package) static SLICE_TICKS: UInt = 1
 /// no say in the policy.
 public static TICK_PERIOD_US: UInt = 10_000
 
-/// Whose protection domain is currently installed in the hardware, or
-/// `NO_PROCESS` when none is.
+/// Per core: whose protection domain is currently installed in the core's
+/// hardware, or `NO_PROCESS` when none is.
 ///
 /// This word makes the reload cheap. A switch between two threads of one
 /// process must reload nothing, so the scheduler compares the incoming thread's
@@ -470,22 +488,29 @@ public static TICK_PERIOD_US: UInt = 10_000
 /// It lives here rather than beside the reload because it is scheduler state in
 /// the sense `CURRENT_THREAD` is, and because `process`, which is below the
 /// scheduler, has to write it at boot.
-public(package) unsafe static var LAST_PROT_PROCESS: Int = NO_PROCESS
+public(package) unsafe static var LAST_PROT_PROCESS: [Int; hal.CORES] = [NO_PROCESS; hal.CORES]
 
 // -----------------------------------------------------------------------------
 // The ready lists
 // -----------------------------------------------------------------------------
 
-/// Is a thread on the processor? `CURRENT_THREAD` keeps naming the thread that
-/// last ran while the kernel idles, and that thread is blocked or gone, so
-/// neither a tick taken then nor a wake made then has a running thread to act
-/// against. A tick charged anyway would raise `NEED_RESCHED` with nothing left
-/// to take the processor from.
+/// Is a thread on this core's processor? `CURRENT_THREAD` keeps naming the
+/// thread that last ran while the core idles, and that thread is blocked or
+/// gone, so neither a tick taken then nor a wake made then has a running
+/// thread to act against. A tick charged anyway would raise `NEED_RESCHED`
+/// with nothing left to take the processor from.
 public(package) func a_thread_is_running() unsafe -> Bool {
-    if CURRENT_THREAD == NO_THREAD {
+    running_on(this_core())
+}
+
+/// Is a thread on core `c`'s processor (`a_thread_is_running`'s question,
+/// asked of any core)?
+func running_on(c: Int) unsafe -> Bool {
+    let t = CURRENT_THREAD[c]
+    if t == NO_THREAD {
         return false
     }
-    match threads().at(CURRENT_THREAD).state {
+    match threads().at(t).state {
         case Running -> true,
         case _ -> false,
     }
@@ -503,10 +528,11 @@ func level_bit(level: Int) -> UInt8 {
 /// that a delivery ended is never expired later.
 ///
 /// Every wake comes through here, so this is the one place the compare is
-/// made; the switch is `pick_next`'s, at the user-return boundary of the trap
-/// that made the wake. A wake at or below the running level asks for nothing,
-/// and so does `pick_next`'s requeue of the outgoing thread, which is no
-/// longer `Running` when it is pushed.
+/// made, against the running thread of the core the woken thread runs on; the
+/// switch is `pick_next`'s, at that core's next user-return boundary. A wake
+/// at or below the running level asks for nothing, and so does `pick_next`'s
+/// requeue of the outgoing thread, which is no longer `Running` when it is
+/// pushed.
 ///
 /// Nor does a wake of a thread whose process is being torn down. The
 /// teardown marks the record `Gone` before anything it does can wake a
@@ -516,24 +542,23 @@ func level_bit(level: Int) -> UInt8 {
 /// the processor from the thread that ended the process, in favour of one
 /// at that thread's own level.
 public(package) func ready_push(slot: ThreadIndex) unsafe {
-    let level = borrow var thread = threads().at(slot) {
-        let level = thread.level as Int
+    let (c, level) = borrow var thread = threads().at(slot) {
         thread.link = 0
         thread.park_wakeable = false
-        level
+        (thread.core as Int, thread.level as Int)
     }
-    if READY_TAIL[level] == 0 {
-        READY_HEAD[level] = slot + 1
+    if READY_TAIL[c][level] == 0 {
+        READY_HEAD[c][level] = slot + 1
     } else {
-        threads().at(ThreadIndex(READY_TAIL[level] - 1)).link = slot + 1
+        threads().at(ThreadIndex(READY_TAIL[c][level] - 1)).link = slot + 1
     }
-    READY_TAIL[level] = slot + 1
-    READY_BITS = READY_BITS | level_bit(level)
-    if (a_thread_is_running()
+    READY_TAIL[c][level] = slot + 1
+    READY_BITS[c] = READY_BITS[c] | level_bit(level)
+    if (running_on(c)
         && not process_ending(ProcessIndex(threads().at(slot).process))) {
-        let running = threads().at(CURRENT_THREAD).level
+        let running = threads().at(CURRENT_THREAD[c]).level
         if threads().at(slot).level > running {
-            NEED_RESCHED = true
+            NEED_RESCHED[c] = true
         }
     }
 }
@@ -549,34 +574,42 @@ func process_ending(p: ProcessIndex) -> Bool {
 /// Ready `slot` at the head of its level: where a thread that a higher level
 /// took the processor from resumes, ahead of the peers it was ahead of.
 public(package) func ready_push_head(slot: ThreadIndex) unsafe {
-    let level = borrow var thread = threads().at(slot) {
+    let (c, level) = borrow var thread = threads().at(slot) {
+        let c = thread.core as Int
         let level = thread.level as Int
-        thread.link = READY_HEAD[level]
-        level
+        thread.link = READY_HEAD[c][level]
+        (c, level)
     }
-    READY_HEAD[level] = slot + 1
-    if READY_TAIL[level] == 0 {
-        READY_TAIL[level] = slot + 1
+    READY_HEAD[c][level] = slot + 1
+    if READY_TAIL[c][level] == 0 {
+        READY_TAIL[c][level] = slot + 1
     }
-    READY_BITS = READY_BITS | level_bit(level)
+    READY_BITS[c] = READY_BITS[c] | level_bit(level)
 }
 
-/// Whether a ready thread waits at a level above `level`.
+/// Whether nothing is ready on this core.
+public(package) func ready_none() unsafe -> Bool {
+    READY_BITS[this_core()] == 0
+}
+
+/// Whether a ready thread waits on this core at a level above `level`.
 public(package) func ready_above(level: UInt8) unsafe -> Bool {
-    READY_BITS != 0 && HIGHEST_LEVEL[READY_BITS as Int] > level
+    let bits = READY_BITS[this_core()]
+    bits != 0 && HIGHEST_LEVEL[bits as Int] > level
 }
 
-/// Take the head of the highest nonempty level, or `NO_THREAD`.
+/// Take the head of this core's highest nonempty level, or `NO_THREAD`.
 public(package) func ready_pop() unsafe -> ThreadIndex {
-    if READY_BITS == 0 {
+    let c = this_core()
+    if READY_BITS[c] == 0 {
         return NO_THREAD
     }
-    let level = HIGHEST_LEVEL[READY_BITS as Int] as Int
-    let slot = ThreadIndex(READY_HEAD[level] - 1)
-    READY_HEAD[level] = threads().at(slot).link
-    if READY_HEAD[level] == 0 {
-        READY_TAIL[level] = 0
-        READY_BITS = READY_BITS & ~level_bit(level)
+    let level = HIGHEST_LEVEL[READY_BITS[c] as Int] as Int
+    let slot = ThreadIndex(READY_HEAD[c][level] - 1)
+    READY_HEAD[c][level] = threads().at(slot).link
+    if READY_HEAD[c][level] == 0 {
+        READY_TAIL[c][level] = 0
+        READY_BITS[c] = READY_BITS[c] & ~level_bit(level)
     }
     threads().at(slot).link = 0
     slot
@@ -584,10 +617,11 @@ public(package) func ready_pop() unsafe -> ThreadIndex {
 
 /// The thread `ready_pop` would take, left where it is, or `NO_THREAD`.
 public(package) func ready_peek() unsafe -> ThreadIndex {
-    if READY_BITS == 0 {
+    let c = this_core()
+    if READY_BITS[c] == 0 {
         return NO_THREAD
     }
-    ThreadIndex(READY_HEAD[HIGHEST_LEVEL[READY_BITS as Int] as Int] - 1)
+    ThreadIndex(READY_HEAD[c][HIGHEST_LEVEL[READY_BITS[c] as Int] as Int] - 1)
 }
 
 /// Take ready thread `slot` off its level's list, leaving the others where
@@ -597,22 +631,24 @@ public(package) func ready_peek() unsafe -> ThreadIndex {
 /// makes of each: at most as many nodes as the thread slab is long, each an
 /// O(1) body, and no preemption point, for that function's reason.
 public(package) func ready_remove(slot: ThreadIndex) unsafe -> Bool {
-    let level = threads().at(slot).level as Int
+    let (c, level) = borrow var thread = threads().at(slot) {
+        (thread.core as Int, thread.level as Int)
+    }
     var prev: Int = 0
-    var cur = READY_HEAD[level]
+    var cur = READY_HEAD[c][level]
     while cur != 0 {
         let next = threads().at(ThreadIndex(cur - 1)).link
         if cur == slot + 1 {
             if prev == 0 {
-                READY_HEAD[level] = next
+                READY_HEAD[c][level] = next
             } else {
                 threads().at(ThreadIndex(prev - 1)).link = next
             }
-            if READY_TAIL[level] == cur {
-                READY_TAIL[level] = prev
+            if READY_TAIL[c][level] == cur {
+                READY_TAIL[c][level] = prev
             }
-            if READY_HEAD[level] == 0 {
-                READY_BITS = READY_BITS & ~level_bit(level)
+            if READY_HEAD[c][level] == 0 {
+                READY_BITS[c] = READY_BITS[c] & ~level_bit(level)
             }
             threads().at(slot).link = 0
             return true
@@ -625,16 +661,17 @@ public(package) func ready_remove(slot: ThreadIndex) unsafe -> Bool {
 
 /// Move ready thread `slot`, the head of its level, to that level's tail.
 public(package) func ready_rotate(slot: ThreadIndex) unsafe {
-    let level = borrow var thread = threads().at(slot) {
+    let (c, level) = borrow var thread = threads().at(slot) {
+        let c = thread.core as Int
         let level = thread.level as Int
-        if READY_TAIL[level] == slot + 1 {
+        if READY_TAIL[c][level] == slot + 1 {
             return
         }
-        READY_HEAD[level] = thread.link
-        level
+        READY_HEAD[c][level] = thread.link
+        (c, level)
     }
-    threads().at(ThreadIndex(READY_TAIL[level] - 1)).link = slot + 1
-    READY_TAIL[level] = slot + 1
+    threads().at(ThreadIndex(READY_TAIL[c][level] - 1)).link = slot + 1
+    READY_TAIL[c][level] = slot + 1
     threads().at(slot).link = 0
 }
 
@@ -676,8 +713,8 @@ func ready_move(slot: ThreadIndex, level: UInt8) unsafe {
     ready_push(slot)
 }
 
-/// Take every thread of process `p` off the ready lists, leaving everybody
-/// else's where they were.
+/// Take every thread of process `p` off every core's ready lists, leaving
+/// everybody else's where they were.
 ///
 /// A singly-linked walk of each level with a trailing pointer, because `link`
 /// is the one list pointer a thread has (see `ThreadSlot`): there is no back
@@ -691,12 +728,21 @@ func ready_move(slot: ThreadIndex, level: UInt8) unsafe {
 /// the IRQ path writes (`ready_push` from a wake), so a delivery landing
 /// mid-walk would be an in-flight invariant.
 public(package) func ready_remove_process(p: ProcessIndex) unsafe {
+    var c: Int = 0
+    while c < hal.CORES {
+        ready_remove_process_on(p, c)
+        c = c + 1
+    }
+}
+
+/// `ready_remove_process` on core `c`'s lists.
+func ready_remove_process_on(p: ProcessIndex, c: Int) unsafe {
     var level: Int = 0
     while level < SYSTEM_LEVELS {
         // Slot + 1 throughout, matching the list's own encoding: 0 means "no
         // node".
         var prev: Int = 0
-        var cur = READY_HEAD[level]
+        var cur = READY_HEAD[c][level]
         while cur != 0 {
             let slot = ThreadIndex(cur - 1)
             let (next, theirs) = borrow var node = threads().at(slot) {
@@ -704,12 +750,12 @@ public(package) func ready_remove_process(p: ProcessIndex) unsafe {
             }
             if theirs {
                 if prev == 0 {
-                    READY_HEAD[level] = next
+                    READY_HEAD[c][level] = next
                 } else {
                     threads().at(ThreadIndex(prev - 1)).link = next
                 }
-                if READY_TAIL[level] == cur {
-                    READY_TAIL[level] = prev
+                if READY_TAIL[c][level] == cur {
+                    READY_TAIL[c][level] = prev
                 }
                 threads().at(slot).link = 0
             } else {
@@ -717,8 +763,8 @@ public(package) func ready_remove_process(p: ProcessIndex) unsafe {
             }
             cur = next
         }
-        if READY_HEAD[level] == 0 {
-            READY_BITS = READY_BITS & ~level_bit(level)
+        if READY_HEAD[c][level] == 0 {
+            READY_BITS[c] = READY_BITS[c] & ~level_bit(level)
         }
         level = level + 1
     }
@@ -809,7 +855,7 @@ public(package) func free_thread_slot(t: ThreadIndex) unsafe {
     borrow var thread = threads().at(t) {
         let next = ((thread.generation as UInt) + 1) % GENERATION_MODULUS
         thread = ThreadSlot(state: ThreadState.Free, level: 0, base_level: 0,
-                            process: 0, exit_code: 0, joiners: 0, link: 0,
+                            core: 0, process: 0, exit_code: 0, joiners: 0, link: 0,
                             wait_buf: 0, call_pipe: 0, call_claim: 0,
                             call_word: 0, call_src: 0, call_len: 0,
                             latency_irq: 0,
@@ -927,7 +973,7 @@ public(package) func block_on_join(slot: ThreadIndex, target: ThreadIndex) unsaf
     threads().at(slot).state = ThreadState.Blocked
     threads().at(slot).link = threads().at(target).joiners
     threads().at(target).joiners = slot + 1
-    NEED_RESCHED = true
+    NEED_RESCHED[this_core()] = true
 }
 
 // -----------------------------------------------------------------------------
@@ -1065,8 +1111,9 @@ public(package) func lock_recompute(t: ThreadIndex) {
 /// threads it is process 0, the only one there is (harness kernels that enter
 /// user mode with no object model still make syscalls).
 public(package) func calling_process() unsafe -> ProcessIndex {
-    if CURRENT_THREAD == NO_THREAD {
+    let t = current_thread()
+    if t == NO_THREAD {
         return ProcessIndex(0)
     }
-    ProcessIndex(threads().at(CURRENT_THREAD).process)
+    ProcessIndex(threads().at(t).process)
 }

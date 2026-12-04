@@ -1,0 +1,215 @@
+//! The cores: which one is asking, the kernel lock every entry takes, what
+//! each core publishes about the process it runs, and the stop word.
+//!
+//! The kernel runs one image on every core the board has (`hal.CORES`), under
+//! one lock. A core takes it on its entry stack after the trap has saved the
+//! user context, runs the kernel on the one full kernel stack while it holds
+//! it, and gives it back on its entry stack before it resumes user mode or
+//! sleeps (spec §9b). So the full stack is used only by the lock's holder, and
+//! it is empty at every release: nothing the kernel does waits for another
+//! core with frames on it.
+//!
+//! Per-core state is an array of `hal.CORES` entries indexed by `this_core()`.
+//! On a board of one core the index is the constant 0, so the arrays cost a
+//! load each and nothing asks the hardware which core it is.
+//!
+//! This module names the HAL and `limits` and nothing else, which puts it
+//! below `diag`: every stop of the machine stops the other cores first
+//! (`stop_other_cores`), and the stops are `diag`'s. It reports nothing
+//! itself; the kernel lock's misuse is reported by its callers.
+
+import hal
+import kcore.limits.{NO_PROCESS, ProcessIndex}
+
+/// The core this code runs on: `0` to `hal.CORES - 1`.
+public func this_core() -> Int {
+    if hal.CORES == 1 {
+        return 0
+    }
+    hal.core_id()
+}
+
+/// What `ktrap` and its siblings answer instead of a frame when the core has
+/// nothing to run: the trap path gives the lock back, sleeps on the entry
+/// stack, and asks again (`kidle`). No frame is at address 0.
+public static IDLE_ANSWER: UInt = 0
+
+/// What a syscall answers when it must wait for another core before it is
+/// made (a teardown of a process that core is running): the trap path gives
+/// the lock back, waits on the entry stack (`retry_wait`), and makes the
+/// syscall again from its frame (`ktrap_retry`). No frame is at an odd
+/// address.
+public static RETRY_ANSWER: UInt = 1
+
+// =============================================================================
+// The kernel lock (spec §9b)
+// =============================================================================
+//
+// A ticket lock: a core takes the next ticket and waits until the lock serves
+// it, so cores are served in the order they asked. The holder's word says
+// which core holds it, which turns a core taking the lock it holds (a kernel
+// path that re-entered itself) into a report rather than a spin that never
+// ends. Each word is an `Atomic`, whose operations are sequentially
+// consistent: everything the holder wrote before its give is visible to the
+// next holder after its take.
+//
+// Core 0 holds the lock from reset: it took ticket 0, and the lock serves it.
+// `kmain` runs under it, and the first return to user mode gives it back.
+
+/// The ticket the next core to ask takes.
+static LOCK_NEXT: Atomic<Int> = Atomic(1)
+
+/// The ticket the lock is serving: its holder's, while it is held.
+static LOCK_SERVING: Atomic<Int> = Atomic(0)
+
+/// The holding core plus one, or 0 while nobody holds the lock.
+static LOCK_HOLDER: Atomic<Int> = Atomic(1)
+
+/// Whether this core holds the kernel lock.
+public func kernel_lock_held() -> Bool {
+    LOCK_HOLDER.load() == this_core() + 1
+}
+
+/// Take the kernel lock, waiting for the cores ahead in the queue. The wait
+/// polls the stop word, so a core another core is stopping stops here
+/// (`stop_poll`). The caller has checked that this core does not hold it.
+public func kernel_lock_take() {
+    let ticket = LOCK_NEXT.fetch_add(1)
+    while LOCK_SERVING.load() != ticket {
+        stop_poll()
+    }
+    LOCK_HOLDER.store(this_core() + 1)
+}
+
+/// Give the kernel lock back to the next core in the queue. The caller holds
+/// it.
+public func kernel_lock_give() {
+    LOCK_HOLDER.store(0)
+    let _ = LOCK_SERVING.fetch_add(1)
+}
+
+// =============================================================================
+// The process each core runs
+// =============================================================================
+//
+// A core publishes the process whose user code it is executing: set under the
+// lock just before the release that returns to user mode, and cleared by the
+// entry after the trap has saved the user context, before the core waits for
+// the lock. A teardown of a process may proceed whenever no other core names
+// it, since then none of its threads is running and none can run until the
+// teardown's lock is given back. A core in the kernel names no process, so a
+// core that waits for the lock, idles or retries never holds up another
+// core's teardown.
+
+/// Each core's running process, `NO_PROCESS` while it runs none. Written by
+/// its own core only, and read by any through `running_elsewhere`.
+unsafe static var RUNNING_PROCESS: [ProcessIndex; hal.CORES] = [NO_PROCESS; hal.CORES]
+
+/// The cores' published words, read and written as atomics: they are the
+/// kernel's only words a core writes while another holds the lock.
+func running_words() unsafe -> UnsafePointer<Atomic<Int>> {
+    (&var RUNNING_PROCESS) as UnsafePointer<Atomic<Int>>
+}
+
+/// Publish `p` as the process this core runs, `NO_PROCESS` for none.
+public func set_running_process(p: ProcessIndex) unsafe {
+    running_words()[this_core()].store(p)
+}
+
+/// The core other than this one that is running process `p`'s user code, or
+/// -1 when none is.
+public func running_elsewhere(p: ProcessIndex) unsafe -> Int {
+    let me = this_core()
+    var c = 0
+    while c < hal.CORES {
+        if c != me && running_words()[c].load() == p {
+            return c
+        }
+        c = c + 1
+    }
+    -1
+}
+
+/// The process each core's retry waits on: the target of a teardown it could
+/// not make while another core was running it, or `NO_PROCESS`. Written and
+/// read by its own core only.
+unsafe static var RETRY_PROCESS: [ProcessIndex; hal.CORES] = [NO_PROCESS; hal.CORES]
+
+/// Record that this core's syscall waits for process `p` to leave the other
+/// cores before it is made again.
+public func set_retry_process(p: ProcessIndex) unsafe {
+    RETRY_PROCESS[this_core()] = p
+}
+
+/// Wait, without the lock, until no other core runs the process this core's
+/// retry waits on, and forget it. The wait polls the stop word.
+public func retry_wait() unsafe {
+    let me = this_core()
+    let p = RETRY_PROCESS[me]
+    RETRY_PROCESS[me] = NO_PROCESS
+    while p != NO_PROCESS && running_elsewhere(p) >= 0 {
+        stop_poll()
+    }
+}
+
+// =============================================================================
+// The stop word (spec §7, §9a)
+// =============================================================================
+//
+// A stop of the machine stops every other core before it prints or takes a
+// device back. The stopping core claims the stop word with a compare-and-swap,
+// signals each other core, and waits a bounded time for each one's
+// acknowledgement; a core that loses the claim, or finds the word set while it
+// waits for the lock, idles or retries, acknowledges and parks. Every wait a
+// core makes without the lock polls the word, so a stop reaches a core that
+// is not running user code at its next poll.
+
+/// The stopping core plus one, or 0 while the machine runs.
+static STOP: Atomic<Int> = Atomic(0)
+
+/// A bit per core that has acknowledged the stop and parked.
+static STOP_ACKS: Atomic<Int> = Atomic(0)
+
+/// How long a stop waits for a core's acknowledgement before it goes on
+/// without it.
+static STOP_WAIT_NS: UInt64 = 1_000_000
+
+/// Claim the stop for this core and stop every other core: signal each, and
+/// wait for its acknowledgement or the bound. A core that already holds the
+/// claim (a stop reached from inside a stop) returns at once, and one that
+/// loses it to another core acknowledges and parks.
+public func stop_other_cores() {
+    let me = this_core()
+    if not STOP.compare_exchange(0, me + 1) {
+        if STOP.load() == me + 1 {
+            return
+        }
+        stop_park()
+    }
+    var c = 0
+    while c < hal.CORES {
+        if c != me {
+            hal.stop_core(c)
+            let bit = 1 << c
+            let deadline = hal.timer_now_ns() + STOP_WAIT_NS
+            while (STOP_ACKS.load() & bit) == 0 && hal.timer_now_ns() < deadline {
+            }
+        }
+        c = c + 1
+    }
+}
+
+/// Park this core if another core is stopping the machine.
+public func stop_poll() {
+    let s = STOP.load()
+    if s != 0 && s != this_core() + 1 {
+        stop_park()
+    }
+}
+
+/// Acknowledge the stop and park this core for good.
+func stop_park() -> Never {
+    let _ = STOP_ACKS.fetch_add(1 << this_core())
+    while {
+    }
+}

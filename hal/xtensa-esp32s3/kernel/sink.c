@@ -90,6 +90,30 @@ u32 sos_stack_pointer(void) {
     return sp;
 }
 
+// ---- the entry stacks and the core's number --------------------------------
+//
+// C because: linker symbols' addresses (reason 2), and a special register
+// (reason 1). `[_entry_stacks_bottom, _entry_stacks_top)` holds every core's
+// entry stack, `ENTRY_STACK_SIZE` bytes each from core 0's up, which `boot.S`
+// finds by the core's number: `PRID` bit 13, clear on the PRO CPU (0xCDCD)
+// and set on the APP CPU (0xABAB).
+
+extern unsigned char _entry_stacks_bottom[];
+extern unsigned char _entry_stacks_top[];
+
+u32 sos_entry_stacks_bottom(void) {
+    return (u32)(unsigned long)_entry_stacks_bottom;
+}
+u32 sos_entry_stacks_top(void) {
+    return (u32)(unsigned long)_entry_stacks_top;
+}
+
+u32 sos_core_number(void) {
+    u32 prid;
+    __asm__ volatile("rsr %0, prid" : "=a"(prid));
+    return (prid >> 13) & 1;
+}
+
 // ---- the core's interrupt registers ---------------------------------------
 //
 // C because: special registers (reason 1). INTENABLE gates each CPU interrupt

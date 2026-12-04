@@ -1,10 +1,11 @@
 //! The switch point, and process teardown.
 //!
 //! This module sits above `threads`, `objects`, `time` and `waitables` and
-//! below `dispatch`. Choosing nothing to run parks the core in the idle poll
-//! (`irq`); retiring the last thread of a process ends the process. The seam
-//! that decides when to ask, `ktrap`'s user-return boundary, lives in
-//! `dispatch`.
+//! below `dispatch`. Choosing nothing to run idles the core: the switch
+//! answers `IDLE_ANSWER`, the trap path sleeps without the kernel lock, and
+//! each turn of the idle loop (`idle_turn`) polls through `irq`. Retiring the
+//! last thread of a process ends the process. The seam that decides when to
+//! ask, `ktrap`'s user-return boundary, lives in `dispatch`.
 //!
 //! `end_process` lives here rather than in `process` because ending a process
 //! can reschedule, rescheduling can idle, and idle delivery reaches back
@@ -16,6 +17,7 @@
 //! terminate on it.
 
 import hal
+import kcore.cpu.{IDLE_ANSWER, running_elsewhere, this_core}
 import sosabi.{
     DeathCause,
     ObjType,
@@ -73,10 +75,10 @@ import kcore.refs.{disown_shared, drop_reference, free_object, notify_ready,
                    unref_object, waitable_obj_type}
 import kcore.threads.{
     CURRENT_THREAD,
+    current_thread,
     LAST_PROT_PROCESS,
     NEED_RESCHED,
     PENDING_FREE,
-    READY_BITS,
     SLICE_ENDED,
     SLICE_LEFT,
     SLICE_TICKS,
@@ -88,6 +90,7 @@ import kcore.threads.{
     lock_raise,
     lock_recompute,
     ready_above,
+    ready_none,
     ready_peek,
     ready_pop,
     ready_push,
@@ -114,7 +117,7 @@ import kcore.waitables.{
 import kcore.process.{DOOM_PENDING, UNSTARTED_PENDING, clear_domain,
                       load_domain}
 
-import kcore.irq.{has_external_wake_source, idle_once}
+import kcore.irq.{has_external_wake_source, idle_poll}
 
 // =============================================================================
 // The scheduler
@@ -123,7 +126,7 @@ import kcore.irq.{has_external_wake_source, idle_once}
 /// Whether the currently running thread should be left running.
 func stays_running(slot: ThreadIndex) unsafe -> Bool {
     match threads().at(slot).state {
-        case Running -> not NEED_RESCHED,
+        case Running -> not NEED_RESCHED[this_core()],
         case _ -> false,
     }
 }
@@ -141,25 +144,27 @@ func stays_running(slot: ThreadIndex) unsafe -> Bool {
 /// `pick_next` has already had the outgoing thread's saved by
 /// `hal.fp_switch_out`.
 ///
-/// This is one helper rather than two copies because a thread starts running
-/// in two places, `pick_next` at the trap-return boundary and
-/// `resume_after_death` after the running thread has ceased to exist. A reload
-/// written in only one of them would be missing from the other.
+/// This is one helper rather than copies because a thread starts running in
+/// three places, all through `switch_to`: `pick_next` at the trap-return
+/// boundary, the idle loop's turn, and `after_death` after the running thread
+/// has ceased to exist. A reload written in only one of them would be missing
+/// from the others.
 ///
 /// The incoming thread starts with a fresh slice and no reschedule asked of
 /// it: a flag raised for the thread that left (its slice's end, a wake above
 /// it, a wake made while its process was torn down) is not the incoming
 /// thread's.
 func run_thread(next: ThreadIndex) unsafe -> UInt {
-    CURRENT_THREAD = next
+    let me = this_core()
+    CURRENT_THREAD[me] = next
     let np = borrow var thread = threads().at(next) {
         thread.state = ThreadState.Running
-        SLICE_LEFT = SLICE_TICKS
-        NEED_RESCHED = false
-        SLICE_ENDED = false
+        SLICE_LEFT[me] = SLICE_TICKS
+        NEED_RESCHED[me] = false
+        SLICE_ENDED[me] = false
         ProcessIndex(thread.process)
     }
-    if np != LAST_PROT_PROCESS {
+    if np != LAST_PROT_PROCESS[me] {
         load_domain(np)
     }
     let frame = frame_slot(next)
@@ -170,9 +175,10 @@ func run_thread(next: ThreadIndex) unsafe -> UInt {
 /// Take the running thread's owed latency reading, if it has one: the fire
 /// delivered to it (`ThreadSlot.latency_irq`) has now reached user mode.
 ///
-/// Called at the two places a thread goes back to user mode, `ktrap`'s tail
-/// (after `pick_next` has chosen who runs) and `resume_after_death`. For a
-/// thread that is owed nothing it is one compare.
+/// Called at the places a thread goes back to user mode: `ktrap`'s tail (after
+/// `pick_next` has chosen who runs), the idle loop's turn (`idle_turn`) and a
+/// resume after a death (`after_death`). For a thread that is owed nothing it
+/// is one compare.
 ///
 /// The interval runs from the claim the thread took at the mark
 /// (`ThreadSlot.latency_from`) to now and includes everything between: the
@@ -190,7 +196,7 @@ func run_thread(next: ThreadIndex) unsafe -> UInt {
 /// runs and cleared only as the machine stops. The guard keeps a missing one
 /// from indexing the slab; no case reaches it.
 public(package) func stamp_interrupt_latency() unsafe {
-    let t = CURRENT_THREAD
+    let t = current_thread()
     if t == NO_THREAD {
         return
     }
@@ -220,7 +226,8 @@ public(package) func stamp_interrupt_latency() unsafe {
     }
 }
 
-/// Choose the thread to run next and return the frame to resume in.
+/// Choose the thread to run next and return the frame to resume in, or
+/// `IDLE_ANSWER` when this core has nothing to run.
 ///
 /// This is the only switch point. `ktrap` returns whatever this returns, and
 /// the HAL's trap entry resumes that frame, so every context switch is this
@@ -237,7 +244,7 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
     // rewritten, are gone by the time the caller, or anyone, runs again
     // (`drain_deaths`).
     drain_deaths()
-    let cur = CURRENT_THREAD
+    let cur = current_thread()
     if cur == NO_THREAD {
         return current_frame
     }
@@ -267,8 +274,8 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
     match threads().at(cur).state {
         case Running -> {
             if section_keeps(cur) {
-                NEED_RESCHED = false
-                SLICE_ENDED = false
+                NEED_RESCHED[this_core()] = false
+                SLICE_ENDED[this_core()] = false
                 return current_frame
             }
             let level = borrow var thread = threads().at(cur) {
@@ -285,7 +292,7 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
     }
 
     // The outgoing thread's floating-point state is saved before anything can
-    // wait, while the thread is still its process's. The idle wait below runs
+    // wait, while the thread is still its process's. The idle path runs
     // deliveries and the deaths they owe, and a death of the outgoing
     // thread's own process releases its slot and leaves through
     // `resume_after_death`, not back here. The save therefore never depends on
@@ -293,49 +300,64 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
     hal.fp_switch_out(current_frame); if hal.PROF_STAMPS { stamp(Stamp.Switch) }
 
     let next = take_next()
+    if next == NO_THREAD {
+        return IDLE_ANSWER
+    }
+    switch_to(next)
+}
 
-    // The outgoing thread is not read past this point. An exited thread that
-    // nothing names goes now (`PENDING_FREE`).
-    if PENDING_FREE != NO_THREAD {
-        let gone = PENDING_FREE
-        PENDING_FREE = NO_THREAD
+/// Make `next`, a thread just taken off this core's ready lists, the running
+/// thread, and answer its frame: the tail of `pick_next`, of the idle loop's
+/// turn (`idle_turn`) and of a resume after a death (`after_death`).
+///
+/// The outgoing thread is not read past this point. An exited thread that
+/// nothing names goes now (`PENDING_FREE`).
+func switch_to(next: ThreadIndex) unsafe -> UInt {
+    let me = this_core()
+    if PENDING_FREE[me] != NO_THREAD {
+        let gone = PENDING_FREE[me]
+        PENDING_FREE[me] = NO_THREAD
         free_object(ObjType.Thread, gone)
     }
-
     let frame = run_thread(next); if hal.PROF_STAMPS { stamp(Stamp.Switched) }; frame
 }
 
-/// Take the thread to run next off the ready lists, waiting in the idle path
-/// for one when none is ready, and give way to its process's section
-/// (`section_displaces`).
+/// Take the thread to run next off this core's ready lists, giving way to its
+/// process's section (`section_displaces`), or `NO_THREAD` when none is ready
+/// and the core idles.
 ///
 /// Nothing runnable is one of two things. With a bound IRQ line, an armed
 /// Timer or a thread parked with a deadline (`has_external_wake_source`),
 /// readiness can still arrive from outside the set of runnable threads, so the
-/// kernel waits for it in the idle path.
-/// With neither, every thread is blocked on something no thread can now
-/// deliver: a deadlock, which stops the machine. No process is ended, since
-/// which thread blocked last is timing.
+/// core idles: its caller answers `IDLE_ANSWER`, and the trap path gives the
+/// kernel lock back and sleeps on the core's entry stack, with nothing on the
+/// kernel stack, before each turn of the idle loop (`idle_turn`). With
+/// neither, every thread is blocked on something no thread can now deliver: a
+/// deadlock, which stops the machine. No process is ended, since which thread
+/// blocked last is timing.
 func take_next() unsafe -> ThreadIndex {
-    var next = ready_pop()
+    let next = ready_pop()
     if next == NO_THREAD {
         if not has_external_wake_source() {
             fatal_deadlock()
         }
-        idle_until_runnable()
-        next = ready_pop()
+        return NO_THREAD
     }
     section_displaces(next)
 }
 
-/// Park the core until something is runnable again.
+/// One turn of the idle loop, made under the kernel lock after the core's
+/// sleep, which the trap path makes without it (`hal.wait_for_irq`): deliver
+/// what woke the core, and answer the frame of a thread that is now ready, or
+/// `IDLE_ANSWER` to sleep again.
 ///
-/// The exit condition is the ready lists, not the poll (`idle_once` says why).
-/// The callers ask `has_external_wake_source` before they start, but the answer
-/// can change while the kernel idles: a one-shot Timer that fires disarms
-/// itself, and if nobody was parked on it nothing becomes runnable. So each
-/// time a delivery returns with the queue still empty the question is asked
-/// again, and a "no" is a deadlock (the machine stops).
+/// The exit condition is the ready lists, not the poll (`kcore.irq`'s idle
+/// path says why). `take_next` asked `has_external_wake_source` before the
+/// core first slept, but the answer can change while it idles: a one-shot
+/// Timer that fires disarms itself, and if nobody was parked on it nothing
+/// becomes runnable. So each time a delivery returns with the queue still
+/// empty the question is asked again, and a "no" is a deadlock (the machine
+/// stops).
 ///
 /// The deaths a delivery owes come first (`drain_deaths`), and the question is
 /// asked only after them: a process ended here can make its supervisor
@@ -343,35 +365,91 @@ func take_next() unsafe -> ThreadIndex {
 /// check sits after the delivery has returned, so a wake it made is already on
 /// the queue and a wake in progress is never mistaken for none.
 ///
-/// No preemption point: this loop is delivery, and the bounded scans beside it
+/// The thread the core last ran is not read here: it is blocked, or exited
+/// and waiting in `PENDING_FREE` for the switch away from it, which is this
+/// turn's when it finds a thread to run.
+///
+/// No preemption point: this is delivery, and the bounded scans beside it
 /// (`has_external_wake_source`) are a walk of the Interrupt, Timer and thread
 /// slabs, of O(1) work per slot.
-func idle_until_runnable() unsafe {
-    while READY_BITS == 0 {
-        idle_once()
-        drain_deaths()
-        if READY_BITS == 0 && not has_external_wake_source() {
+public(package) func idle_turn() unsafe -> UInt {
+    idle_poll()
+    drain_deaths()
+    if ready_none() {
+        if not has_external_wake_source() {
             fatal_deadlock()
         }
+        return IDLE_ANSWER
     }
+    let frame = switch_to(take_next())
+    stamp_interrupt_latency()
+    frame
 }
 
 /// Resume whatever should run now, after the thread that was running has
-/// ceased to exist. Never returns.
+/// ceased to exist. Never returns: the frames under it on the kernel stack are
+/// abandoned, and the lock's next holder starts the stack from its top.
 ///
-/// This is `pick_next`'s tail without its head: there is no outgoing thread to
-/// requeue, because the outgoing thread's process has just been torn down and
-/// the thread with it: its slot is freed, or held, `Exited` or invalid, for the
-/// handles still naming it.
+/// It enters user mode through `hal.resume_frame`, which takes whatever the
+/// trap path takes from `ktrap`, the idle sentinel included.
+func resume_after_death() unsafe -> Never {
+    hal.resume_frame(after_death())
+}
+
+/// `pick_next`'s tail without its head, for a core whose running thread has
+/// ceased to exist: the frame of the thread to run, or `IDLE_ANSWER`. There is
+/// no outgoing thread to requeue, because its process has been torn down and
+/// the thread with it: its slot is freed, or held, `Exited` or invalid, for
+/// the handles still naming it.
 ///
 /// The no-wake-source arm is the same deadlock stop as `pick_next`'s. A root
 /// parked on its child's Process handle is woken by the death (`end_process`
 /// notifies before tearing down), so `ready_pop` finds root and this arm is not
 /// reached. What does reach it is a genuine deadlock.
-func resume_after_death() unsafe -> Never {
-    let frame = run_thread(take_next())
+public(package) func after_death() unsafe -> UInt {
+    let next = take_next()
+    if next == NO_THREAD {
+        return IDLE_ANSWER
+    }
+    let frame = switch_to(next)
     stamp_interrupt_latency()
-    hal.resume_frame(frame)
+    frame
+}
+
+/// Whether this core's thread was torn down while the core was without the
+/// kernel lock: another core ended its process after this core's trap had
+/// saved its context, or while the core slept idle with the thread blocked.
+/// The teardown leaves the slot `Invalid` and does not free it while it is any
+/// core's current thread (`spared`).
+public(package) func current_torn_down() unsafe -> Bool {
+    let t = current_thread()
+    if t == NO_THREAD {
+        return false
+    }
+    match threads().at(t).state {
+        case Invalid -> true,
+        case _ -> false,
+    }
+}
+
+/// Retire this core's torn-down thread (`current_torn_down`): the core has no
+/// current thread, and the slot goes at the next switch if nothing names it.
+/// A thread the teardown invalidated had not exited, so the core's
+/// `PENDING_FREE` is free for it.
+public(package) func retire_current() unsafe {
+    let me = this_core()
+    let t = CURRENT_THREAD[me]
+    CURRENT_THREAD[me] = NO_THREAD
+    if threads().at(t).refs == 0 {
+        PENDING_FREE[me] = t
+    }
+}
+
+/// Retire this core's torn-down running thread and answer what runs instead,
+/// as `after_death` does.
+public(package) func after_current_died() unsafe -> UInt {
+    retire_current()
+    after_death()
 }
 
 // =============================================================================
@@ -474,7 +552,7 @@ func section_keeps(cur: ThreadIndex) unsafe -> Bool {
     if not defers_to(cur, ready_peek()) {
         return false
     }
-    if SLICE_ENDED {
+    if SLICE_ENDED[this_core()] {
         ready_rotate(ready_peek())
         if not defers_to(cur, ready_peek()) {
             return false
@@ -763,9 +841,9 @@ public(package) func exit_thread(slot: ThreadIndex, code: UInt, handle: UInt) un
         end_process(p, ProcessStatusKind.Exited, code, code)
     }
     if threads().at(slot).refs == 0 {
-        PENDING_FREE = slot
+        PENDING_FREE[this_core()] = slot
     }
-    NEED_RESCHED = true
+    NEED_RESCHED[this_core()] = true
 }
 
 // =============================================================================
@@ -801,7 +879,7 @@ func invalidate_thread(t: ThreadIndex, p: ProcessIndex) unsafe {
     borrow var thread = threads().at(t) {
         let refs = thread.refs
         thread = ThreadSlot(state: ThreadState.Invalid, level: 0,
-                            base_level: 0, process: p, exit_code: 0,
+                            base_level: 0, core: 0, process: p, exit_code: 0,
                             joiners: 0, link: 0, wait_buf: 0, call_pipe: 0,
                             call_claim: 0, call_word: 0,
                             call_src: 0, call_len: 0,
@@ -1278,8 +1356,9 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     // thread is not one of them and stays current: clearing it here would
     // leave it `Running`, on no list, and never scheduled.
     if is_caller {
-        CURRENT_THREAD = NO_THREAD
-        PENDING_FREE = NO_THREAD
+        let me = this_core()
+        CURRENT_THREAD[me] = NO_THREAD
+        PENDING_FREE[me] = NO_THREAD
     }
 
     // The Waiters: each is invalidated, its charge refunded and its attachment
@@ -1504,10 +1583,23 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     counts
 }
 
-/// Whether thread slot `t` is the caller's, and so must not be freed by the
-/// teardown of some other process (`teardown_process`'s `is_caller`).
+/// Whether thread slot `t` is a core's running thread, or its exited one
+/// waiting for the switch, and so must not be freed by the teardown: the
+/// caller's own, in the teardown of some other process (`teardown_process`'s
+/// `is_caller`), and another core's, in any. A core whose running thread a
+/// teardown invalidated finds it so when it next holds the lock
+/// (`current_torn_down`), and frees it at its own switch.
 func spared(t: ThreadIndex, is_caller: Bool) unsafe -> Bool {
-    not is_caller && (t == CURRENT_THREAD || t == PENDING_FREE)
+    let me = this_core()
+    var c = 0
+    while c < hal.CORES {
+        let named = t == CURRENT_THREAD[c] || t == PENDING_FREE[c]
+        if named && (c != me || not is_caller) {
+            return true
+        }
+        c = c + 1
+    }
+    false
 }
 
 /// Print the teardown line for process `p`, unless a console claim holds it
@@ -1683,10 +1775,11 @@ func end_doomed(p: ProcessIndex, why: FaultReason) unsafe {
 
 /// Whether process `p` owns the thread the scheduler is running.
 func owns_current_thread(p: ProcessIndex) unsafe -> Bool {
-    if CURRENT_THREAD == NO_THREAD {
+    let t = current_thread()
+    if t == NO_THREAD {
         return false
     }
-    threads().at(CURRENT_THREAD).process == p
+    threads().at(t).process == p
 }
 
 /// Take the fault process `r` is owed and end it with it. A record that is not
@@ -1722,18 +1815,27 @@ func pay_doom(r: ProcessIndex) {
 /// another process its own) leaves the flag set. If the pass returns, the loop
 /// takes it. If it diverges, the fault's own end runs `drain_deaths` again with
 /// no running thread left, where every owed process is paid.
+///
+/// A doomed process whose user code another core is running is not torn down
+/// under it: it stays doomed (`DOOM_DEFERRED`), and the drain after that
+/// core's next entry ends it.
 func drain_doomed() unsafe {
     while DOOM_PENDING {
         DOOM_PENDING = false
         var r = ProcessIndex(0)
         while r < process_records().capacity() {
             if process_records().at(r).doom != 0 && not owns_current_thread(r) {
-                pay_doom(r)
+                if running_elsewhere(r) >= 0 {
+                    DOOM_DEFERRED = true
+                } else {
+                    pay_doom(r)
+                }
             }
             r = ProcessIndex(r + 1)
         }
-        if CURRENT_THREAD != NO_THREAD {
-            let running = ProcessIndex(threads().at(CURRENT_THREAD).process)
+        let t = current_thread()
+        if t != NO_THREAD {
+            let running = ProcessIndex(threads().at(t).process)
             if (running != NO_PROCESS
                 && process_records().at(running).doom != 0) {
                 pay_doom(running)
@@ -1742,15 +1844,24 @@ func drain_doomed() unsafe {
     }
 }
 
+/// Whether a drain left a doomed process for later because another core was
+/// running it (`drain_doomed`).
+unsafe static var DOOM_DEFERRED: Bool = false
+
 /// Carry out every end the last delivery or syscall owed: the `Created`
 /// processes nothing names any more (`drain_unstarted`) and the processes a
 /// delivery found owing a fault (`drain_doomed`): a parked call whose buffer
 /// was gone, or whose record was rewritten out of its domain. Each can owe the
-/// other another, so it runs until neither is pending.
+/// other another, so it runs until neither is pending. A doom deferred for
+/// another core is pending again when it returns, for the next drain.
 public(package) func drain_deaths() unsafe {
     while DOOM_PENDING || UNSTARTED_PENDING {
         drain_doomed()
         drain_unstarted()
+    }
+    if DOOM_DEFERRED {
+        DOOM_DEFERRED = false
+        DOOM_PENDING = true
     }
 }
 
@@ -1798,8 +1909,9 @@ func report_fault(p: ProcessIndex, reason: FaultReason) unsafe {
 public(package) func fault_trap(tag: String, cause: UInt, epc: UInt, tval: UInt) unsafe -> Never {
     // No process object: the harness kernels that enter user mode directly,
     // where the trap stops the machine.
-    let p = if CURRENT_THREAD != NO_THREAD {
-        ProcessIndex(threads().at(CURRENT_THREAD).process)
+    let t = current_thread()
+    let p = if t != NO_THREAD {
+        ProcessIndex(threads().at(t).process)
     } else {
         NO_PROCESS
     }
@@ -1875,7 +1987,7 @@ public(package) func record_cause(p: ProcessIndex, cause: DeathCause) unsafe {
 
 /// The kernel's answer to `sosrt`'s lock-owner hook, which std's `SpinLock`
 /// records as a lock's owner: one identity, because the kernel is one context.
-/// It runs on one processor with interrupts masked from trap entry to the
+/// It runs under the kernel lock with interrupts masked from trap entry to the
 /// return to user mode, so no two kernel contexts ever hold a lock at once.
 /// The constant is nonzero with its top bit clear, which the hook's contract
 /// asks of every answer.

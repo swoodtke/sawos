@@ -36,7 +36,8 @@
  *   4. The trap entry and the restore path. The restore path is the whole
  *      context switch and the first entry to user mode: `ktrap` returns the
  *      frame to resume and `sos_resume_frame` enters a frame `frame_init`
- *      built.
+ *      built. Between the two, the kernel lock is taken and given back on
+ *      the core's entry stack (below).
  *   5. `sos_clock_store`, the one store that moves the system clock, which
  *      runs from IRAM (`lib.saw`'s `clock_init`).
  *   6. `sos_windowed_call`, by which the kernel calls a windowed function
@@ -49,6 +50,25 @@
  *      between the FPU and its FP area at a switch, `sos_fp_enable` and
  *      `sos_fp_owner`. The save and the load are the only kernel code that
  *      executes an FP instruction.
+ *
+ * Two stacks (spec §9b). The kernel runs on the one full kernel stack, which
+ * only the kernel lock's holder uses; each core has a small entry stack of its
+ * own, found by its `PRID` number, on which it takes the lock, gives it back,
+ * sleeps while it is idle and waits out a retry, and on which a kernel fault
+ * is reported. So the lock is given back with nothing on the full stack, and
+ * no core waits for another with frames on it. After the save:
+ *
+ *   1. on the entry stack, `sos_kernel_enter` takes the lock;
+ *   2. on the full stack from its top, `ktrap` runs and answers;
+ *   3. on the entry stack again, the answer decides: a frame is resumed
+ *      through `sos_kernel_leave`, which gives the lock back; `IDLE` (0)
+ *      sleeps in `sos_kernel_idle`, which gives the lock back for the sleep
+ *      and takes it again, and then asks `kidle` on the full stack; `RETRY` (1)
+ *      waits in `sos_kernel_retry` the same way and makes the trap's syscall
+ *      again through `ktrap_retry`. Either answer comes back to 3.
+ *
+ * The trap's frame stays in a12 across all of it: callee-saved in call0, and
+ * free because the thread's a12 is already in the frame.
  *
  * `EXCSAVE1` holds the running thread's frame address while user mode runs.
  * The user vector swaps it with a1, so the frame is the save area at once and
@@ -124,6 +144,23 @@
 
     /* One past the last window handler's slot, from VECBASE. */
     .equ WINDOW_VECTORS_END, 0x180
+
+    /* `PRID`'s bit that tells the two cores apart: clear on the PRO CPU
+     * (0xCDCD), set on the APP CPU (0xABAB). */
+    .equ PRID_APP_BIT,  13
+
+    /* a1 = the top of this core's entry stack: `_entry_stacks_bottom` plus
+     * (core number + 1) stacks. Uses the scratch registers `t0` and `t1`, and
+     * the section's `.Lestacks` and `.Lestack_size` literals. */
+    .macro  ENTRY_STACK t0, t1
+    rsr     \t0, prid
+    extui   \t0, \t0, PRID_APP_BIT, 1
+    addi    \t0, \t0, 1
+    l32r    \t1, .Lestack_size
+    mull    \t0, \t0, \t1
+    l32r    a1, .Lestacks
+    add     a1, a1, \t0
+    .endm
 
     /* a4..a15 of the current window to or from 12 words of the frame's
      * register area, starting `off` bytes in. */
@@ -326,7 +363,15 @@ _start:
 
     .section .text.vectors, "ax"
     .literal .Lkstack, _stack_top
+    .literal .Lestacks, _entry_stacks_bottom
+    .literal .Lestack_size, ENTRY_STACK_SIZE
     .literal .Lktrap, ktrap
+    .literal .Lktrap_retry, ktrap_retry
+    .literal .Lkidle, kidle
+    .literal .Lkenter, sos_kernel_enter
+    .literal .Lkleave, sos_kernel_leave
+    .literal .Lkidle_wait, sos_kernel_idle
+    .literal .Lkretry, sos_kernel_retry
     .literal .Lfault, kernel_fault
     .literal .Lvecbase_lit, _vector_base
     .literal .Lidle_resume, sos_idle_resume
@@ -472,13 +517,14 @@ _DoubleExceptionVector:
 /* A trap the kernel took: report it and stop. There is no context worth
  * saving, and the registers that say what happened are read before anything
  * can disturb them. `kernel_fault(vector, exccause, epc1, excvaddr, depc)`
- * never returns. */
+ * never returns. It runs on this core's entry stack from its top, which no
+ * other core uses, whether or not the core held the kernel stack. */
 vec_fatal:
     rsr     a3, exccause
     rsr     a4, epc1
     rsr     a5, excvaddr
     rsr     a6, depc
-    l32r    a1, .Lkstack
+    ENTRY_STACK a7, a8
     l32r    a0, .Lfault
     callx0  a0
 1:  j       1b
@@ -703,19 +749,55 @@ trap_entry:
     wsr     a2, ps
     rsync
 
-    /* ktrap(frame, cause, faulting address) on the kernel stack. It returns
-     * the frame to resume, which is this one or another thread's. */
-    mov     a2, a1
-    l32i    a3, a1, F_EXCCAUSE
-    l32i    a4, a1, F_EXCVADDR
+    /* Take the kernel lock on the entry stack, then ktrap(frame, cause,
+     * faulting address) on the kernel stack from its top. It answers in a2:
+     * the frame to resume, this one or another thread's, or a sentinel. */
+    mov     a12, a1
+    ENTRY_STACK a2, a3
+    l32r    a0, .Lkenter
+    callx0  a0
     l32r    a1, .Lkstack
+    mov     a2, a12
+    l32i    a3, a12, F_EXCCAUSE
+    l32i    a4, a12, F_EXCVADDR
     l32r    a0, .Lktrap
     callx0  a0
-    /* Fall through: resume the frame in a2. */
+    /* Fall through: the answer in a2. */
 
 /* void sos_resume_frame(u32 frame) -- never returns.
  *
- * Restore the context in `frame` and `rfe` into it. The frame's PS carries
+ * The answer `ktrap` and its siblings give, in a2, on the entry stack: a
+ * frame to resume, or the idle or retry sentinel. Saw enters here for the
+ * first entry to user mode, and for a resume made from inside the kernel
+ * with frames still on the full stack (after a death, the kernel resumes
+ * whoever runs next), so the answer it is given may be the idle sentinel
+ * too. */
+    .global sos_resume_frame
+sos_resume_frame:
+    ENTRY_STACK a3, a4
+    bnez    a2, 1f
+    /* Nothing to run: sleep without the lock, then ask again under it. */
+    l32r    a0, .Lkidle_wait
+    callx0  a0
+    l32r    a1, .Lkstack
+    l32r    a0, .Lkidle
+    callx0  a0
+    j       sos_resume_frame
+1:  bnei    a2, 1, 2f
+    /* The syscall waits for another core: wait without the lock, then make
+     * it again from the frame. */
+    l32r    a0, .Lkretry
+    callx0  a0
+    l32r    a1, .Lkstack
+    mov     a2, a12
+    l32r    a0, .Lktrap_retry
+    callx0  a0
+    j       sos_resume_frame
+2:  l32r    a0, .Lkleave
+    callx0  a0
+
+/* Restore the context in the frame in a2 and `rfe` into it. The frame's PS
+ * carries
  * EXCM = 1 (a saved PS always does, and `frame_init` builds one that does),
  * so writing it keeps interrupts masked and window exceptions off until
  * `rfe`, which clears EXCM and resumes at the frame's PC with its UM,
@@ -723,8 +805,6 @@ trap_entry:
  * loaded from the frame, so nothing of the kernel's or another thread's
  * stays readable. Re-arming EXCSAVE1 with the frame makes the next trap save
  * into the thread that is actually running. */
-    .global sos_resume_frame
-sos_resume_frame:
     mov     a1, a2
     l32i    a2, a1, F_SAR
     wsr     a2, sar
