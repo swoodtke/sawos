@@ -42,7 +42,9 @@ hal/xtensa-esp32s3/  # Xtensa (call0) and the ESP32-S3 board in one
                    # flash slots) + user/ (the syscall stub, user.ld)
                    # + keys/ (an image's build keys, one module
                    # directory per value: the CPU clock, the console's stall
-                   # count) + dbias/ (`s3dbias`, the LDO settings from the
+                   # count, the profile's stamps and instruction-cache mode;
+                   # kernel/hot-iram.txt lists what `--hot-iram` links into
+                   # IRAM) + dbias/ (`s3dbias`, the LDO settings from the
                    # eFuse) + ABI.md, the board facts. Reached by
                    # `make sos-smoke-esp32s3`
 hal/xtensa-esp32s3-r8/ # the same part with its 8 MiB PSRAM: a facade over

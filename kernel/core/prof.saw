@@ -1,0 +1,382 @@
+//! Stage stamps along one IPC round trip: where the cycles go.
+//!
+//! A board profile builds the kernel with `hal.PROF_STAMPS` set. The trap
+//! path, the pipe ops and the switch then call `stamp` at fixed points, and
+//! the clean stop prints a table of the cycles between consecutive stamps. A
+//! kernel built without it contains none of this: every call site is
+//! `if hal.PROF_STAMPS { stamp(..) }` on a constant, so the branch and the
+//! call fold away, and with them the ring.
+//!
+//! # What is recorded
+//!
+//! `stamp` stores the HAL's cycle counter and the stamp's number in a ring and
+//! prints nothing, so a stamp costs a handful of instructions and no console
+//! time. The ring keeps the most recent entries; once `STOP_AT_CALL` calls
+//! have begun it stops taking them, so the prints a program makes after its
+//! loop cannot push the loop out.
+//!
+//! # What the report reads
+//!
+//! A trip is the run of stamps that begins at a call's `Trap`, `Dispatch`,
+//! `CallBegin` and ends where the next call's begins. The first `COLD_TRIPS`
+//! trips are printed one by one. The rest are the warm ones, and each stage
+//! shows their minimum, median and maximum. A stage is the cycles from the
+//! previous stamp to this one, so the first stage of a trip is whatever ran
+//! since the last trip's final stamp: the return to user mode, the program's
+//! own code, and the trap's register save. A trip whose stamps are not the
+//! reference trip's, which is the first warm one, is counted and left out of
+//! the warm figures.
+//!
+//! This module names the HAL and `kcore.diag`, as `stackdepth` does, so the
+//! stops can reach it.
+
+import hal
+import kcore.diag.{console, console_stop}
+
+/// The points a stamp can name, in the order a round trip meets them. Each
+/// comment says where the stamp sits in the code, not what the stage costs.
+public enum Stamp: UInt {
+    /// `ktrap`, first line: the HAL has saved the thread's registers.
+    case Trap = 1,
+    /// `dispatch`, first line.
+    case Dispatch = 2,
+    /// `pipe_call`, first line.
+    case CallBegin = 3,
+    /// `pipe_call`, before the message body is copied into the exchange.
+    case CallCopy = 4,
+    /// `pipe_call`, after that copy.
+    case CallCopied = 5,
+    /// `pipe_call`, after the message is staged on the pipe.
+    case CallStaged = 6,
+    /// `pipe_call`, after the caller is parked on the reply.
+    case CallParked = 7,
+    /// `pipe_call`, after the readiness the staging raised is delivered: the
+    /// waiting server is woken, and its Waiter record is copied out to it.
+    case CallNotified = 8,
+    /// `pipe_take`, first line.
+    case TakeBegin = 9,
+    /// `pipe_take`, before the message is copied out to the taker.
+    case TakeCopy = 10,
+    /// `pipe_take`, after that copy and the message is taken off the pipe's
+    /// staged list.
+    case TakeCopied = 11,
+    /// `pipe_reply_status`, first line.
+    case ReplyBegin = 12,
+    /// `pipe_reply_status`, before the reply body is copied into the exchange.
+    case ReplyCopy = 13,
+    /// `pipe_reply_status`, after that copy.
+    case ReplyCopied = 14,
+    /// `pipe_reply_status`, after the parked caller is woken and its reply
+    /// copied out to it.
+    case ReplyWoke = 15,
+    /// `waiter_wait`, first line.
+    case WaitBegin = 16,
+    /// `waiter_wait`, after the caller is parked.
+    case WaitParked = 17,
+    /// `ktrap`, after the op has run and its answer is written.
+    case Dispatched = 18,
+    /// `pick_next`, first line.
+    case PickBegin = 19,
+    /// `pick_next`, after the outgoing thread's state is saved.
+    case Switch = 20,
+    /// `pick_next`, after the incoming thread is installed.
+    case Switched = 21,
+    /// `ktrap`, the last line: the frame to resume is chosen.
+    case Exit = 22,
+}
+
+extension Stamp {
+    /// The stamp's name as the report prints it.
+    func name(&self) -> String {
+        match self {
+            case Trap -> "Trap",
+            case Dispatch -> "Dispatch",
+            case CallBegin -> "CallBegin",
+            case CallCopy -> "CallCopy",
+            case CallCopied -> "CallCopied",
+            case CallStaged -> "CallStaged",
+            case CallParked -> "CallParked",
+            case CallNotified -> "CallNotified",
+            case TakeBegin -> "TakeBegin",
+            case TakeCopy -> "TakeCopy",
+            case TakeCopied -> "TakeCopied",
+            case ReplyBegin -> "ReplyBegin",
+            case ReplyCopy -> "ReplyCopy",
+            case ReplyCopied -> "ReplyCopied",
+            case ReplyWoke -> "ReplyWoke",
+            case WaitBegin -> "WaitBegin",
+            case WaitParked -> "WaitParked",
+            case Dispatched -> "Dispatched",
+            case PickBegin -> "PickBegin",
+            case Switch -> "Switch",
+            case Switched -> "Switched",
+            case Exit -> "Exit",
+        }
+    }
+}
+
+/// Entries the ring holds. A trip takes a few dozen, and the ring must hold
+/// every trip the report reads. The length is not one the kernel's other
+/// arrays have: a bounds check names its array's length in a message, and the
+/// compiler lays the messages out in the order its code first names them.
+static RING_LEN: Int = 2560
+
+/// The call whose `CallBegin` is the last stamp taken: a program that makes
+/// this many calls gets `STOP_AT_CALL - 1` whole trips.
+static STOP_AT_CALL: UInt = 37
+
+/// Trips printed one by one, before the warm ones' summary.
+static COLD_TRIPS: Int = 4
+
+/// The most trips the report reads, and the most stamps in one.
+static MAX_TRIPS: Int = 40
+static MAX_STAMPS: Int = 64
+
+/// The cycle counter at each stamp, and which stamp it was.
+unsafe static var AT: [UInt32; RING_LEN] = [0; RING_LEN]
+unsafe static var WHICH: [UInt8; RING_LEN] = [0; RING_LEN]
+
+/// Stamps taken so far, calls begun, and whether the ring has stopped taking
+/// them. Global state on a serialization argument the compiler cannot see:
+/// one core, and every stamp is taken in the kernel with interrupts masked.
+unsafe static var TAKEN: UInt = 0
+unsafe static var CALLS: UInt = 0
+unsafe static var STOPPED: Bool = false
+
+/// Record that the kernel reached `point`.
+public func stamp(point: Stamp) unsafe {
+    if STOPPED {
+        return
+    }
+    let raw = point as UInt
+    let slot = Int.from(truncating: TAKEN % (RING_LEN as UInt))
+    AT[slot] = hal.cycle_count()
+    WHICH[slot] = UInt8.from(truncating: raw)
+    TAKEN = TAKEN + 1
+    if raw == (Stamp.CallBegin as UInt) {
+        CALLS = CALLS + 1
+        if CALLS >= STOP_AT_CALL {
+            STOPPED = true
+        }
+    }
+}
+
+// =============================================================================
+// The report
+// =============================================================================
+
+/// Write `v` in decimal, allocating nothing.
+func write_dec(v: UInt) {
+    var digits: [UInt8; 10] = [0; 10]
+    var count: Int = 0
+    var rest = v
+    while {
+        digits[count] = UInt8.from(truncating: rest % 10) + 48
+        count += 1
+        rest = rest / 10
+        if rest == 0 {
+            break
+        }
+    }
+    while count > 0 {
+        count -= 1
+        hal.console_byte(digits[count])
+    }
+}
+
+/// Write a space and then `v`.
+func write_field(v: UInt) {
+    hal.console_byte(32)
+    write_dec(v)
+}
+
+/// The ring's stamp number `i` counted from the first of the entries it still
+/// holds, `base`.
+func which_at(base: UInt, i: UInt) unsafe -> UInt {
+    let slot = Int.from(truncating: (base + i) % (RING_LEN as UInt))
+    WHICH[slot] as UInt
+}
+
+/// The cycle counter at that stamp.
+func cycles_at(base: UInt, i: UInt) unsafe -> UInt {
+    let slot = Int.from(truncating: (base + i) % (RING_LEN as UInt))
+    AT[slot] as UInt
+}
+
+/// The trips' first stamps, as offsets from `base`.
+unsafe static var STARTS: [UInt32; 42] = [0; 42]
+
+/// Whether a trip's stamps differ from the reference trip's.
+unsafe static var ODD: [UInt8; 42] = [0; 42]
+
+/// The warm trips' values for one stage, and the ones the report sorts.
+unsafe static var VALUES: [UInt32; 40] = [0; 40]
+
+/// Sort the first `n` of `VALUES`, smallest first.
+func sort_values(n: Int) unsafe {
+    var i = 1
+    while i < n {
+        let v = VALUES[i]
+        var j = i
+        while j > 0 && VALUES[j - 1] > v {
+            VALUES[j] = VALUES[j - 1]
+            j -= 1
+        }
+        VALUES[j] = v
+        i += 1
+    }
+}
+
+/// The minimum, median and maximum of the first `n` of `VALUES`, sorted here;
+/// a dash when there are none.
+func write_summary(n: Int) unsafe {
+    if n == 0 {
+        hal.console_byte(32)
+        hal.console_byte(45)
+        return
+    }
+    sort_values(n)
+    write_field(VALUES[0] as UInt)
+    write_field(VALUES[n / 2] as UInt)
+    write_field(VALUES[n - 1] as UInt)
+}
+
+/// Cycles between the stamp before trip stamp `k` and that stamp, in trip
+/// `t`; `t`'s stamps begin at `STARTS[t]`.
+func gap(base: UInt, t: Int, k: Int) unsafe -> UInt {
+    let at = (STARTS[t] as UInt) + (k as UInt)
+    let before = cycles_at(base, at - 1)
+    let after = cycles_at(base, at)
+    after &- before
+}
+
+/// The report: the table of stages, printed once the program has made its
+/// calls. Prints nothing when fewer calls than a cold trip and a warm one were
+/// stamped.
+public func report() unsafe {
+    console_stop()
+    let uart = console()
+    let held = if TAKEN > (RING_LEN as UInt) { RING_LEN as UInt } else { TAKEN }
+    let base = TAKEN - held
+
+    // Where each trip begins: a `Trap`, a `Dispatch` and a `CallBegin`.
+    var starts: Int = 0
+    var i: UInt = 1
+    while i + 2 < held && starts < MAX_TRIPS + 2 {
+        if which_at(base, i) == (Stamp.Trap as UInt) &&
+           which_at(base, i + 1) == (Stamp.Dispatch as UInt) &&
+           which_at(base, i + 2) == (Stamp.CallBegin as UInt) {
+            STARTS[starts] = UInt32.from(truncating: i)
+            starts += 1
+        }
+        i += 1
+    }
+    let trips = starts - 1
+    if trips <= COLD_TRIPS {
+        uart.write_str("SOS prof: too few trips\n")
+        return
+    }
+    let first = STARTS[COLD_TRIPS] as UInt
+    let len = Int.from(truncating: (STARTS[COLD_TRIPS + 1] as UInt) - first)
+    if len > MAX_STAMPS {
+        uart.write_str("SOS prof: a trip is too long\n")
+        return
+    }
+
+    // The trips with the reference's stamps, in order.
+    var odd: UInt = 0
+    var t = 0
+    while t < trips {
+        var same = Int.from(truncating: (STARTS[t + 1] as UInt) - (STARTS[t] as UInt)) == len
+        var k = 0
+        while same && k < len {
+            if which_at(base, (STARTS[t] as UInt) + (k as UInt)) != which_at(base, first + (k as UInt)) {
+                same = false
+            }
+            k += 1
+        }
+        if not same {
+            odd += 1
+            ODD[t] = 1
+        }
+        t += 1
+    }
+
+    uart.write_str("SOS prof: trips=")
+    write_dec(trips as UInt)
+    uart.write_str(" cold=")
+    write_dec(COLD_TRIPS as UInt)
+    uart.write_str(" stamps=")
+    write_dec(len as UInt)
+    uart.write_str(" odd=")
+    write_dec(odd)
+    uart.write_str("\nSOS prof: stage: cold0 cold1 cold2 cold3 warm-min warm-med warm-max (cycles since the previous stamp)\n")
+
+    var k = 0
+    while k < len {
+        uart.write_str("SOS prof: ")
+        write_dec(k as UInt)
+        hal.console_byte(32)
+        let id = which_at(base, first + (k as UInt))
+        if let s = Stamp.from(raw: id) {
+            uart.write_str(s.name())
+        } else {
+            uart.write_str("?")
+        }
+        uart.write_str(":")
+        var c = 0
+        while c < COLD_TRIPS {
+            write_field(gap(base, c, k))
+            c += 1
+        }
+        var n = 0
+        t = COLD_TRIPS
+        while t < trips {
+            if ODD[t] == 0 {
+                VALUES[n] = UInt32.from(truncating: gap(base, t, k))
+                n += 1
+            }
+            t += 1
+        }
+        write_summary(n)
+        uart.write_str("\n")
+        k += 1
+    }
+
+    // The whole trip, first stamp to last, and the period between trips.
+    uart.write_str("SOS prof: trap-to-exit:")
+    var c = 0
+    while c < COLD_TRIPS {
+        let s = STARTS[c] as UInt
+        write_field(cycles_at(base, s + (len as UInt) - 1) &- cycles_at(base, s))
+        c += 1
+    }
+    var n = 0
+    t = COLD_TRIPS
+    while t < trips {
+        if ODD[t] == 0 {
+            let s = STARTS[t] as UInt
+            VALUES[n] = UInt32.from(truncating: cycles_at(base, s + (len as UInt) - 1) &- cycles_at(base, s))
+            n += 1
+        }
+        t += 1
+    }
+    write_summary(n)
+    uart.write_str("\nSOS prof: trip-to-trip:")
+    c = 0
+    while c < COLD_TRIPS {
+        write_field(cycles_at(base, STARTS[c + 1] as UInt) &- cycles_at(base, STARTS[c] as UInt))
+        c += 1
+    }
+    n = 0
+    t = COLD_TRIPS
+    while t < trips {
+        if ODD[t] == 0 {
+            VALUES[n] = UInt32.from(truncating: cycles_at(base, STARTS[t + 1] as UInt) &- cycles_at(base, STARTS[t] as UInt))
+            n += 1
+        }
+        t += 1
+    }
+    write_summary(n)
+    uart.write_str("\n")
+}

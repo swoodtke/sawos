@@ -7,9 +7,11 @@
 //      (`rsr`/`wsr` name the register in the instruction) and `simcall`;
 //   2. a linker symbol's address, which Saw cannot name.
 //
-// The exception is `kernel_fault`, which is C for neither: it reports a trap
+// The exceptions are `kernel_fault`, which is C for neither: it reports a trap
 // the kernel took with nothing compiled from Saw beneath it, so the report
-// survives a broken Saw side. Spec §5c's list does not cover it.
+// survives a broken Saw side; and `sos_icache_config`, which must run from
+// IRAM, where Saw has no way to put a function. Spec §5c's list covers
+// neither.
 //
 // The interrupt matrix, SYSTIMER and the UART are memory-mapped and driven
 // from Saw in `lib.saw`; this file only places words in special registers and
@@ -256,4 +258,79 @@ void kernel_fault(u32 vector, u32 cause, u32 epc1, u32 vaddr, u32 depc) {
     sos_sim_exit(0x80 | (vector >> 6));
     for (;;) {
     }
+}
+
+// ---- the caches' mode -------------------------------------------------------
+//
+// C because: it must run from IRAM, outside the caches it reconfigures (the
+// exception named above). `clock_init` calls it first of all, in every image
+// (`lib.saw`: 32 KiB, 8 ways, 32-byte lines). It makes the sequence of
+// ESP-IDF v5.4.1's `call_start_cpu0` (`esp_system/port/cpu_start.c`) as one
+// routine that fetches nothing through either cache:
+//
+//   1. each cache suspended (`Cache_Suspend_ICache`, `Cache_Suspend_DCache`:
+//      the cache's enable bit cleared, its autoload suspended) and then read
+//      until the controller reports it idle (`EXTMEM_CACHE_STATE_REG`, as
+//      IDF's patch of the ROM's suspend does, `esp_rom/patches/
+//      esp_rom_cache_esp32s2_esp32s3.c`: the ROM routine does not wait for a
+//      fill still on SPI0, which a caller running from the flash may have
+//      begun; ../ABI.md §18e records a part that hung on a change made under
+//      one);
+//   2. `rom_config_instruction_cache_mode(size, ways, line)` (cpu_start.c
+//      line 516), which picks the cache's memory (`Cache_Occupy_ICache_
+//      MEMORY`), sets the mode (`Cache_Set_ICache_Mode`), invalidates every
+//      line (`Cache_Invalidate_ICache_All`) and enables it
+//      (`Cache_Enable_ICache(0)`);
+//   3. `rom_config_data_cache_mode(0x8000, 8, 32)` (line 522), the data
+//      cache's size, ways and line (`CONFIG_ESP32S3_DATA_CACHE_SIZE` and its
+//      kin), which sets the mode and invalidates the data cache;
+//   4. each cache resumed with the autoload word its suspend returned
+//      (`Cache_Resume_DCache`, `Cache_Resume_ICache`: the enable bit set, the
+//      autoload resumed).
+//
+// Everything between the first suspend and the last resume is this function,
+// `sos_windowed_call` (both IRAM) and the ROM, whose code is read from the
+// mask ROM and whose data is in RAM, so no instruction or literal is fetched
+// from the flash window and no data from the flash's data window. The caller
+// is in flash, and runs again only after the resume. The windowed routines
+// are reached through `sos_windowed_call` (`boot.S`; ../ABI.md §7g), which a
+// call0 caller may use only before the loader. IDF's later steps (the ROM's
+// MMU sizes, `Cache_Set_IDROM_MMU_Info`) tell the ROM's flash-mapping code
+// how the MMU is split and are not set: nothing here maps flash.
+//
+// The ROM's addresses are the mask ROM's of this part (`esp32s3-20210327`,
+// which ../ABI.md §15c names), read from its ELF symbol table.
+
+#define ROM_CONFIG_INSTRUCTION_CACHE_MODE 0x4004bae4u
+#define ROM_CONFIG_DATA_CACHE_MODE        0x4004bb34u
+#define ROM_CACHE_SUSPEND_ICACHE          0x4004f3a0u
+#define ROM_CACHE_RESUME_ICACHE           0x4004f3f4u
+#define ROM_CACHE_SUSPEND_DCACHE          0x4004f42cu
+#define ROM_CACHE_RESUME_DCACHE           0x4004f480u
+
+// EXTMEM_CACHE_STATE_REG (extmem_reg.h): ICACHE_STATE [11:0] and DCACHE_STATE
+// [23:12], each 1 when its cache is idle.
+#define EXTMEM_CACHE_STATE 0x600C4130u
+
+extern u32 sos_windowed_call(u32 fn, u32 a, u32 b, u32 c, u32 d, u32 e,
+                             u32 f);
+
+__attribute__((section(".text.iram")))
+static void cache_wait_idle(u32 shift) {
+    volatile u32 *state = (volatile u32 *)EXTMEM_CACHE_STATE;
+    while (((*state >> shift) & 0xFFFu) != 1u) {
+    }
+}
+
+__attribute__((section(".text.iram")))
+void sos_icache_config(u32 bytes, u32 ways, u32 line) {
+    u32 i_auto = sos_windowed_call(ROM_CACHE_SUSPEND_ICACHE, 0, 0, 0, 0, 0, 0);
+    cache_wait_idle(0);
+    u32 d_auto = sos_windowed_call(ROM_CACHE_SUSPEND_DCACHE, 0, 0, 0, 0, 0, 0);
+    cache_wait_idle(12);
+    sos_windowed_call(ROM_CONFIG_INSTRUCTION_CACHE_MODE, bytes, ways, line, 0,
+                      0, 0);
+    sos_windowed_call(ROM_CONFIG_DATA_CACHE_MODE, 0x8000u, 8, 32, 0, 0, 0);
+    sos_windowed_call(ROM_CACHE_RESUME_DCACHE, d_auto, 0, 0, 0, 0, 0);
+    sos_windowed_call(ROM_CACHE_RESUME_ICACHE, i_auto, 0, 0, 0, 0, 0);
 }

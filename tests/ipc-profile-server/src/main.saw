@@ -1,0 +1,75 @@
+//! The server of the IPC profile: it answers each request at once with the
+//! cycle counter read at three points of its own trip, and ends when its last
+//! client is gone.
+//!
+//! It is the shape a driver's loop has: a Waiter with the outlet attached, a
+//! wait, a take, a reply. So a round trip is four traps, the client's call and
+//! the server's take, reply and next wait, and the table the kernel prints
+//! holds all four.
+
+import sos.{System, BootSet, SosStatus, PIPE_BODY_BYTES}
+import ipcprofkit.{cycles, put_word, REPLY_LEN, KEY_OUTLET}
+
+/// The tag its declaration gives its connection (`process.toml`).
+static TAG_SERVE: UInt = 2
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    var set = try BootSet(process: &proc) catch {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    guard var record = set.take(TAG_SERVE) else {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    guard let outlet = record.take_outlet() else {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let waiter = try proc.waiter_create() catch {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    try waiter.add(outlet: &outlet, key: KEY_OUTLET) catch {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    while true {
+        let ready = try waiter.wait() catch {
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        let woke = cycles()
+        let _ = move ready
+        let (msg, request) = try outlet.take() catch {
+            if error == SosStatus.PeerClosed {
+                break
+            }
+            if error == SosStatus.WouldBlock {
+                continue
+            }
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        let took = cycles()
+        let _ = move msg
+        put_word(&var body, 0, woke)
+        put_word(&var body, 4, took)
+        put_word(&var body, 8, cycles())
+        try (move request).reply(body: &body, len: REPLY_LEN) catch {
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+    }
+    let _ = proc.exit(EXIT_OK)
+}

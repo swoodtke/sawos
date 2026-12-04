@@ -409,7 +409,13 @@ stored at DRAM 0x3FCE_FFFC and then `0xc3d2e1f0` stored at IRAM
 0x403D_FFFC reads back `0xc3d2e1f0` at DRAM 0x3FCE_FFFC. Each pair of
 addresses names one word. The same steps here read back the first word
 stored (`not shared`). Between those two words the alias is the manual's
-claim; 0x4037_0000-0x4037_7FFF stays unprobed.
+claim; 0x4037_0000-0x4037_7FFF stays unprobed as RAM.
+
+That range is the instruction cache's memory, in two 16 KiB banks: every image
+sets the cache to 32 KiB at boot (§14j), which takes both, 0x4037_0000-
+0x4037_3FFF and 0x4037_4000-0x4037_7FFF. Nothing is linked or placed there, so
+the second bank, which a 16 KiB cache would have left free, takes nothing from
+the kernel or any process.
 
 ### 3b. The ROM's RAM
 
@@ -2944,9 +2950,10 @@ stall = "on"
 ```
 
 The names and values are this board's: `board.toml`'s `[keys.clock]`,
-`[keys.flash]`, `[keys.stall]` and `[keys.console]` list each key's module
-(`s3clock`, `s3flash`, `s3stall`, `s3console`) and its values; the flash key
-is §18d's and the console key §14i's. A value
+`[keys.flash]`, `[keys.stall]`, `[keys.console]` and `[keys.prof]` list each
+key's module (`s3clock`, `s3flash`, `s3stall`, `s3console`, `s3prof`) and its
+values; the flash key is §18d's, the console key §14i's and the profile key
+§14j's. A value
 names a directory: the module's path in `modules` with the value in place
 of its `*`, so `xtal40` is `keys/clock-xtal40` and `on` is
 `keys/stall-on`. `sosimage build` and `sosimage flash` refuse a key or a
@@ -2954,12 +2961,12 @@ value the board does not list, by name, and compile the kernel with each
 stated key's module mapped to its value's directory (`keyed_profile` in
 tools/sosimage/src/product.saw); a key the image leaves out keeps the
 profile's directory, which in the profile `tools/product.py` writes is the
-default, `rom`, `rom`, `off` and `rom`. So `tools/sawos.py build`, `run`, `test` and
+default, `rom`, `rom`, `off`, `rom` and `off`. So `tools/sawos.py build`, `run`, `test` and
 `flash` all build a product's image at its keys, and the build prints them
 first (`keys clock=xtal40`).
 
 A key is stated in one place. The smoke's cases give theirs in the case
-(`"clock"`, `"flash_key"`, `"console"`, `"console_stall"`) or by
+(`"clock"`, `"flash_key"`, `"console"`, `"console_stall"`, `"prof"`) or by
 `--emit-flash CASE --clock KEY`, and the runner refuses a case whose
 hand-written description states `[keys]` while the case, or `--clock`, names
 a key as well, rather than pick one
@@ -3670,6 +3677,150 @@ C1  `console_line` at each key that writes (pll240, dio80), captured at its
 C2  `kill_churn_profile` at each of the four keys: the stall share of `all`
     against the key's rate
 ```
+
+### 14j. The profile key, and the hot link
+
+An IPC round trip costs far more cycles on the part than the instructions it
+runs would, and the kernel and every process execute in place from the flash
+through the instruction cache (`esp32s3.ld`'s header). The caches' mode, set
+at boot in every image, and the hot link are what keep that cost down; the
+`prof` key is what measures it.
+
+**The key** is `s3prof` (`keys/prof-*/`), chosen like the others (§14d; the
+case key `"prof"`, `--emit-flash CASE --prof KEY`, or an image's `[keys]`).
+`off` is the default and does nothing. `stamps` has the kernel stamp the
+stages of an IPC round trip and print their table. The key says nothing of
+the caches: every image sets them (below).
+
+**The stamps** are `kernel/core/prof.saw`. Each is a call to
+`kcore.prof.stamp` at a fixed point of the trap path, the pipe ops and the
+switch, behind `if hal.PROF_STAMPS`, a constant: with the key off the
+branch and everything it names fold away, and the object code, and the linked
+sections, are the shipping kernel's byte for byte. Two things keep it so. The
+call sites are appended to lines the file already had and the import takes a
+line `diag`'s import gave up, because the line of every overflow check in a
+file is compiled into the image; and `prof.saw` casts nothing a panic message
+names before the kernel's own code would, because the compiler lays out
+read-only data in the order its code first names it. Every HAL gives
+`PROF_STAMPS` (false but here) and `cycle_count` (CCOUNT here).
+
+A stamp stores `cycle_count` and its number in a ring and prints nothing. The
+ring stops taking stamps at the call `STOP_AT_CALL`, so what a program prints
+after its calls cannot push them out. At the clean stop, before the HAL's
+line, `report` prints the table: the stages as the cycles from the previous
+stamp, the first `COLD_TRIPS` trips one by one, and the minimum, median and
+maximum of the rest. `prof.saw`'s header says how a trip is found and what a
+stage is. The user side of the same trips is the client's
+(`tests/ipc-profile-client`): it reads CCOUNT around each call and carries the
+server's in the reply.
+
+**The caches' mode.** Every image sets it, first thing in `clock_init`
+(`ICACHE_BYTES`, `ICACHE_WAYS` and `ICACHE_LINE` in `lib.saw`: 32 KiB, 8 ways,
+32-byte lines, the larger of the two sizes ESP-IDF offers). ESP-IDF v5.4.1's
+`call_start_cpu0` (`components/esp_system/port/cpu_start.c`), itself in IRAM,
+calls
+`rom_config_instruction_cache_mode(CONFIG_ESP32S3_INSTRUCTION_CACHE_SIZE,
+CONFIG_ESP32S3_ICACHE_ASSOCIATED_WAYS, CONFIG_ESP32S3_INSTRUCTION_CACHE_LINE_SIZE)`.
+The Kconfig (`components/esp_system/port/soc/esp32s3/Kconfig.cache`) defaults
+are 16 KiB (`0x4000`), 8 ways and 32-byte lines, and 32 KiB (`0x8000`) is its
+other size; the mask ROM's direct boot leaves 16 KiB with 16-byte lines (§15c).
+The ROM routine (`0x4004bae4` in `esp32s3_rev0_rom.elf`, which names this
+part's ROM, §15c) picks the cache's memory (`Cache_Occupy_ICache_MEMORY`),
+sets size, ways and line (`Cache_Set_ICache_Mode`), invalidates every line
+(`Cache_Invalidate_ICache_All`) and turns the cache on (`Cache_Enable_ICache`).
+`sos_icache_config` in `sink.c` makes the sequence of `call_start_cpu0` as one
+routine, called from `clock_init` before anything else the HAL does. It runs
+from IRAM and calls the ROM through `sos_windowed_call` (§7g), which a call0
+caller may use only before the loader. In order:
+
+1. `Cache_Suspend_ICache` (ROM 0x4004_F3A0), then
+   `EXTMEM_CACHE_STATE_REG` (0x600C_4130) ICACHE_STATE [11:0] read until it
+   is 1. IDF suspends the data cache this way (cpu_start.c 520) and adds the
+   wait to the ROM's suspend (`esp_rom/patches/esp_rom_cache_esp32s2_
+   esp32s3.c`, `Cache_Wait_Idle`).
+2. `Cache_Suspend_DCache` (0x4004_F42C), then DCACHE_STATE [23:12] read until
+   it is 1.
+3. `rom_config_instruction_cache_mode(size, ways, line)` (0x4004_BAE4;
+   cpu_start.c 516): `Cache_Occupy_ICache_MEMORY`, `Cache_Set_ICache_Mode`,
+   `Cache_Invalidate_ICache_All`, `Cache_Enable_ICache(0)`.
+4. `rom_config_data_cache_mode(0x8000, 8, 32)` (0x4004_BB34; cpu_start.c
+   522): 32 KiB, 8 ways, 32-byte lines, as IDF's Kconfig defaults.
+5. `Cache_Resume_DCache` (0x4004_F480; cpu_start.c 523), with the autoload word
+   the suspend returned.
+6. `Cache_Resume_ICache` (0x4004_F3F4), likewise (`cache_hal_resume`,
+   hal/cache_hal.c).
+
+Differences from IDF's own run, each on purpose. IDF reaches the call from
+IRAM code, after a bootloader that made no flash fetch for some time; this
+kernel reaches it from `clock_init`, in flash, so a fill may be on SPI0 when
+the routine begins. The ROM's `rom_config_instruction_cache_mode` does not
+suspend or wait (disassembled from the ROM ELF: it is `Cache_Occupy_ICache_
+MEMORY`, `Cache_Set_ICache_Mode`, `Cache_Invalidate_ICache_All`,
+`Cache_Enable_ICache(0)` and nothing else), and a change of the cache's mode
+under a fill is the failure §14g records for the flash switch (the part hung
+with nothing printed). The suspends and the waits for idle drain every fill
+first, in both caches; the resumes are IDF's own for the data cache, taken for
+the instruction cache as well so that both are on only once both are in their
+new mode. IDF's `Cache_Set_IDROM_MMU_Size` and `Cache_Set_IDROM_MMU_Info`
+(cpu_start.c 548, 672) tell the ROM's flash-mapping code how the MMU is split
+between instructions and data; nothing here maps flash, and they are not set.
+The autoload is left as the ROM left it (off), as IDF's `cache_hal` saves and
+restores it.
+
+The emulator's suspends freeze each cache through its freeze word, six stores
+the runner expects ahead of the flash switch's own (`S3_CACHE_CONFIG_STORES`:
+ICACHE_FREEZE 0, 1, 4, then DCACHE_FREEZE 0, 1, 4), and the switch cases'
+`expect_switch_stores` follow them.
+
+Nothing between the first suspend and the last resume is fetched from the
+flash window or read through the data window: the routine, `sos_windowed_call`
+and its literals are in IRAM (a link check of the built kernel), the ROM's code
+is the mask ROM's, the ROM's data (`rom_cache_internal_table_ptr`, 0x3FCE_FFC4)
+and the stack are in RAM. The caller returns into flash only after the resume.
+
+**What 32 KiB takes.** The instruction cache's memory is SRAM0, 0x4037_0000
+to 0x4037_7FFF, in two 16 KiB banks: 16 KiB takes the first, 0x4037_0000 to
+0x4037_3FFF (`Cache_Occupy_ICache_MEMORY(IBANK0, INVALID)`), and 32 KiB takes
+the second as well, 0x4037_4000 to 0x4037_7FFF (`IBANK0, IBANK1`). ESP-IDF's
+linker script puts IRAM at 0x4037_0000 plus the cache size (`memory.ld.in`:
+`SRAM_IRAM_ORG`), and 0x4037_8000 is where SRAM1 begins, in the cache at
+neither size. This link's IRAM begins at 0x4037_8000 and nothing is placed at
+0x4037_0000 to 0x4037_7FFF (§3a), so the second bank takes nothing the kernel
+or the vectors use, and the layout is the one a 16 KiB cache had. The data
+cache, at 32 KiB, takes the top 32 KiB of the DRAM, 0x3FCF_8000 to
+0x3FD0_0000, above `RAM_TOP`.
+
+**The R8 board.** The PSRAM is reached through the data cache, so its bring-up
+runs behind the cache it will use: `clock_init` sets both caches, then
+`memory_init` brings the PSRAM up (`kmain`, `kernel/main.saw`), and nothing
+sets a cache after it. The bring-up names no line size: S12 writes the MMU
+entries, reads them back and checks the data bus open, with no cache operation
+(`map_psram`, `mspi.c`), and the PSRAM's bus divider is chosen so a fill is
+inside the chip's chip-select-low limit at every line size the data cache
+takes, 16, 32 and 64 bytes (§17b). The stress's walks stride 16 bytes, which
+touches every line at any of those sizes (§17g), and the flash switch's timed
+reads do the same (`TIMED_STRIDE`). The emulator has no cache model, so what
+a 32-byte line does to a fill is shown only by the part's `psram_stress` run
+(§17g).
+
+**The hot link** is `--emit-flash CASE --hot-iram`, the case key `"hot_iram"`,
+an image setting and not a module. The runner derives `esp32s3-hot.ld` from
+`esp32s3.ld` (`_hot_iram_script`): IRAM grows to the size
+`kernel/hot-iram.txt` says, the kernel's DRAM begins that much higher, so the
+process regions, which begin where the kernel's DRAM ended, do not move, and
+the code and literals of each function the list names are linked into IRAM
+behind the trap path. IRAM and DRAM are one SRAM seen through two buses (§3a),
+so the grown window takes the DRAM that was its twin, and what the kernel has
+left in DRAM bounds how far it can grow. An overflow of either is the linker's
+error, naming the region, and `_check_hot_iram` holds the linked kernel to its
+list. The list is the kernel functions a warm trip runs, from the emulator's
+translation-block trace of the case, but `dispatch`.
+
+**The case** is `ipc_profile` (`tests/images/ipc_profile_s3.toml`), board-only.
+Its tables are printed for a reader and nothing in them is asserted. Under the
+emulator at `-icount` they count instructions, not stalls, at 1.28 CCOUNT
+counts to an instruction (§6a: 2^5 ns an instruction, CCOUNT at 40 MHz), so
+they show the path's length and the cache's effect is for the part.
 
 ---
 
@@ -5008,10 +5159,9 @@ SOS-S3: halt pass
 ```
 
 (each wrapped line is one line; `pll80` and `pll240` print their clock lines
-before the first). The PSRAM misses are at least the cold walks' own lines,
-16 x 8192 = 131072, since each of those walks spans four times the cache;
-the four threads' walks add more. Any other ending is a fail, and the
-range states no atomics: a count other than 16384, a cold swap that missed
+before the first). The misses line is printed and never asserted; see below
+for what it measures. Any other ending is a fail, and the range states no
+atomics: a count other than 16384, a cold swap that missed
 or a `gave up an increment` line (an `s32c1i` that answered a word other
 than the one in memory), a kernel fault whose EPC1 is the `s32c1i` (one the
 part refuses), or a `fail` line for no loss (a run that raced nothing,
@@ -5027,6 +5177,28 @@ On the part (rev v0.2) both keys passed, in one capture session:
 | plain PSRAM control | 15088, 1296 lost | 14849, 1535 lost |
 | retries, PSRAM / SRAM | 148 / 14 | 32 / 1 |
 | data cache accesses / PSRAM misses | 823768 / 196774 | 823494 / 196799 |
+
+Those two rows are with the data cache as the mask ROM leaves it. The 128 KiB
+walk is made 48 times (16 cold, then 4 threads x 8 rounds), and 48 x 4096 =
+196608, one miss per 32 bytes of the walk, is what the part counted (plus a
+few). With the data cache set at boot (§14j) the part counted 106273 (`pll80`),
+129442 (`pll240`) and, with the hot path linked in IRAM, 128001 (`pll240`).
+For 32-byte lines the same arithmetic gives the same 196608, so what the
+counter counts is not simply one per line of 32 bytes. What is established
+from the code: the ROM routine is called with 32 KiB, 8 ways and 32-byte
+lines (disassembled from `esp32s3_rev0_rom.elf`: size `0x8000` selects both
+banks and mode size 0, ways 8 mode 1, line 32 mode 1, the `Cache_Set_DCache_
+Mode(0, 1, 1)` ESP-IDF's own default makes), and nothing later writes the data
+cache's mode: `map_psram` (S12) writes MMU entries and reads
+`EXTMEM_DCACHE_CTRL1`, the flash switch freezes and unfreezes, and neither
+sets size, ways or line. What the counts do not settle is whether the
+effective line is larger than the 32 bytes asked (64 bytes would give
+48 x 2048 = 98304 plus what the threads' preemptions re-fetch) or the counter
+counts differently at each mode. The part settles it with a board-only run of
+one cold read walk over 128 KiB at each stride of 16, 32, 64 and 128 bytes,
+the counter read after each: if the line is L bytes, the counts at strides
+16 and 32 are 131072 / L, at 64 they are 131072 / max(64, L), and at 128 they
+are 1024 whatever L is, which also shows what one count means.
 ---
 
 ## 18. The flash's reads

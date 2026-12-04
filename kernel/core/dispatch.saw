@@ -276,9 +276,9 @@ import kcore.objects.{
     quota_word,
     unbind_handle,
 }
-import kcore.diag.{ExitCode, console, console_claim, console_claimed,
-                   console_held_by, console_line, console_refuses_byte,
-                   console_return, fatal_kernel}
+import kcore.diag.{ExitCode, console, console_claim, console_claimed, console_held_by, console_line,
+                   console_refuses_byte, console_return, fatal_kernel}
+import kcore.prof.{Stamp, report as report_prof, stamp}
 import kcore.stackdepth.{report_stack_peak}
 import kcore.stats.{stats_bump, stats_clear, stats_name, stats_read,
                     stats_pin_raise, stats_pin_lower, stats_region_phys, stats_region_len}
@@ -445,7 +445,7 @@ func system_op_decoded(op: SystemOp, obj: &SystemObject, arg0: UInt, arg1: UInt,
             if not obj.allows(SystemRight.Shutdown) {
                 fault_process(p, FaultReason.AccessDenied)
             }
-            report_stack_peak()
+            report_stack_peak(); if hal.PROF_STAMPS { report_prof() }
             if arg0 == 0 {
                 hal.exit_pass()
             } else {
@@ -3642,7 +3642,7 @@ func waiter_remove(p: ProcessIndex, w: WaiterIndex, key: UInt) unsafe -> Syscall
 /// §7): it can answer `Woken` or `TimedOut` instead, at once or by ending
 /// early (`end_park`), with no record written.
 func waiter_wait(p: ProcessIndex, w: WaiterIndex, dst: UInt,
-                 cap: UInt) unsafe -> SyscallResult {
+                 cap: UInt) unsafe -> SyscallResult { if hal.PROF_STAMPS { stamp(Stamp.WaitBegin) }
     // A capacity below the record's size is outside the argument's domain; the
     // size is published, so the caller could have checked.
     if cap < (wait_record_bytes() as UInt) {
@@ -3673,7 +3673,7 @@ func waiter_wait(p: ProcessIndex, w: WaiterIndex, dst: UInt,
         return op_status(error)
     }
     block_on_wait(CURRENT_THREAD, w, dst)
-    record_park(CURRENT_THREAD, park)
+    record_park(CURRENT_THREAD, park); if hal.PROF_STAMPS { stamp(Stamp.WaitParked) }
     op_blocked()
 }
 
@@ -5362,7 +5362,7 @@ func pipe_post(p: ProcessIndex, slot: PipeIndex, args_src: UInt,
 /// caller's real memory, which is stricter than a number the caller types (as
 /// in `pipe_take`).
 func pipe_call(p: ProcessIndex, slot: PipeIndex, args_src: UInt,
-               args_bytes: UInt, reply_dst: UInt) unsafe -> SyscallResult {
+               args_bytes: UInt, reply_dst: UInt) unsafe -> SyscallResult { if hal.PROF_STAMPS { stamp(Stamp.CallBegin) }
     let args = send_args(p, args_src, args_bytes, NO_HANDLE, slot)
     let len = args.len
     if let why = copy_out_check(p, reply_dst, pipe_msg_record_bytes() as UInt) {
@@ -5427,14 +5427,14 @@ func pipe_call(p: ProcessIndex, slot: PipeIndex, args_src: UInt,
     if park.wakeable && not table_room(p, 1) {
         return op_status_value(mint_refusal(p), CALL_NOT_STAGED)
     }
-    if len != 0 {
+    if hal.PROF_STAMPS { stamp(Stamp.CallCopy) }; if len != 0 {
         if let why = copy_in(p, exchange_body_addr(x), args.body, len) {
             // Unreachable: the same source passed `copy_in_check` above and
             // no user code has run since. Written rather than assumed.
             fault_process(p, why)
         }
     }
-    var claim = NO_HANDLE
+    var claim = NO_HANDLE; if hal.PROF_STAMPS { stamp(Stamp.CallCopied) }
     if park.wakeable {
         claim = mint_capped(p, ObjType.PipeReply,
                             pipe_reply_rights(), x)
@@ -5456,7 +5456,7 @@ func pipe_call(p: ProcessIndex, slot: PipeIndex, args_src: UInt,
         e.request_refs = 0
         e.state = ExchangeState.Staged
     }
-    stage_push(slot, x)
+    stage_push(slot, x); if hal.PROF_STAMPS { stamp(Stamp.CallStaged) }
     if park.wakeable {
         // Readiness came first, so a ring with room staged the message, and
         // the at-once answers come where the reply park would begin. Neither
@@ -5475,7 +5475,7 @@ func pipe_call(p: ProcessIndex, slot: PipeIndex, args_src: UInt,
     if park.wakeable {
         record_park(me, park)
     }
-    notify_ready(WaitableKind.PipeOutlet, slot)
+    if hal.PROF_STAMPS { stamp(Stamp.CallParked) }; notify_ready(WaitableKind.PipeOutlet, slot); if hal.PROF_STAMPS { stamp(Stamp.CallNotified) }
     op_blocked()
 }
 
@@ -5528,7 +5528,7 @@ func pipe_outlet_op_decoded(op: PipeOutletOp, obj: &PipeOutletObject, arg0: UInt
 /// awaiting-reply exchanges, as `pipe_post`'s docstring says from the other
 /// side.
 func pipe_take(p: ProcessIndex, slot: PipeIndex, rec_dst: UInt,
-               rec_cap: UInt) unsafe -> SyscallResult {
+               rec_cap: UInt) unsafe -> SyscallResult { if hal.PROF_STAMPS { stamp(Stamp.TakeBegin) }
     // The published minimum is checked before the ring is consulted: the
     // capacity is a domain question about the call, right or wrong whether or
     // not there is anything to hand over (`boot_handle_next`'s ordering).
@@ -5583,7 +5583,7 @@ func pipe_take(p: ProcessIndex, slot: PipeIndex, rec_dst: UInt,
     }
     let len = msg_len as UInt
     var rec = PipeTakePrefix(request: request as UInt64,
-                             msg: msg_prefix(len, sender_pid, &moved))
+                             msg: msg_prefix(len, sender_pid, &moved)); if hal.PROF_STAMPS { stamp(Stamp.TakeCopy) }
     // The one door outward, twice, as one contiguous prefix ending at the
     // message's length: the fixed part, then the bytes straight out of the ring
     // slot. A short message pays for no part of the body region.
@@ -5605,7 +5605,7 @@ func pipe_take(p: ProcessIndex, slot: PipeIndex, rec_dst: UInt,
     // Consumed by delivery, and only after the copies succeeded, so "a staged
     // message is handed over exactly once" holds exactly. The exchange stays in
     // the ring; what it leaves is the staged list.
-    stage_pop(slot)
+    stage_pop(slot); if hal.PROF_STAMPS { stamp(Stamp.TakeCopied) }
     borrow var e = exchanges().at(x) {
         e.request_refs = 1
         e.state = ExchangeState.Taken
@@ -6002,7 +6002,7 @@ func pipe_request_sender(p: ProcessIndex, x: ExchangeIndex) unsafe -> SyscallRes
 /// failure there is reported with a leg tag in the value register and no park.
 /// `Reply` itself is `op_status` wrapped around it.
 func pipe_reply_status(p: ProcessIndex, word: UInt, x: ExchangeIndex,
-                       args: &PipeSendRecord) unsafe -> SosStatus {
+                       args: &PipeSendRecord) unsafe -> SosStatus { if hal.PROF_STAMPS { stamp(Stamp.ReplyBegin) }
     let len = args.len
 
     match exchanges().at(x).state {
@@ -6016,12 +6016,12 @@ func pipe_reply_status(p: ProcessIndex, word: UInt, x: ExchangeIndex,
                 release_carried(p, &args)
                 return SosStatus.PeerClosed
             }
-            if len != 0 {
+            if hal.PROF_STAMPS { stamp(Stamp.ReplyCopy) }; if len != 0 {
                 if let why = copy_in(p, exchange_body_addr(x), args.body, len) {
                     fault_process(p, why)
                 }
             }
-            exchanges().at(x).len = len as UInt16
+            if hal.PROF_STAMPS { stamp(Stamp.ReplyCopied) }; exchanges().at(x).len = len as UInt16
             // The replier is now the sender of what the slot holds. The
             // request's sender is read only through the obligation this reply
             // consumes.
@@ -6047,7 +6047,7 @@ func pipe_reply_status(p: ProcessIndex, word: UInt, x: ExchangeIndex,
             // only place in the kernel that tells the two apart. A fused caller
             // is woken from here with the bytes this line just wrote, inside
             // its own syscall.
-            notify_claim(x)
+            notify_claim(x); if hal.PROF_STAMPS { stamp(Stamp.ReplyWoke) }
             consume_entry(p, word, ObjType.PipeRequest, x)
             SosStatus.Ok
         },
@@ -6295,7 +6295,7 @@ func detach_watcher(watched: WaitableKind, target: Int) unsafe {
 /// no handle can still make them. With any other word they go the way of
 /// every op, and no kind's table reaches their numbers.
 func dispatch(handle: UInt, op: UInt,
-              arg0: UInt, arg1: UInt, arg2: UInt) unsafe -> SyscallResult {
+              arg0: UInt, arg1: UInt, arg2: UInt) unsafe -> SyscallResult { if hal.PROF_STAMPS { stamp(Stamp.Dispatch) }
     let p = calling_process()
     if handle == NO_HANDLE {
         if op == PANIC_OP {
@@ -6524,12 +6524,12 @@ func count_trap(kind: TrapKind) unsafe {
 /// two: the three branches below are mutually exclusive and each charges before
 /// it commits to its path.
 @export("ktrap")
-public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt {
+public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if hal.PROF_STAMPS { stamp(Stamp.Trap) }
     if hal.is_interrupt(cause) {
         count_trap(TrapKind.Interrupt)
         service_irq(frame_addr, cause)
         let frame = pick_next(frame_addr)
-        stamp_interrupt_latency()
+        stamp_interrupt_latency(); if hal.PROF_STAMPS { stamp(Stamp.Exit) }
         return frame
     }
 
@@ -6580,8 +6580,8 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt {
     } else if parked_in_section() {
         fault_process(calling_process(), FaultReason.SectionHeld)
     }
-    let frame = pick_next(frame_addr)
-    stamp_interrupt_latency()
+    if hal.PROF_STAMPS { stamp(Stamp.Dispatched) }; let frame = pick_next(frame_addr)
+    stamp_interrupt_latency(); if hal.PROF_STAMPS { stamp(Stamp.Exit) }
     frame
 }
 

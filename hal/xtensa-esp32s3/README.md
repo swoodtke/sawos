@@ -17,7 +17,9 @@ kernel/boot.S       the direct-boot entry, the reset path out of the ROM's
                     flash switch's canary and timed regions in flash
 kernel/sink.c       the special-register leaves (INTENABLE, INTERRUPT,
                     INTCLEAR, CCOUNT), `simcall` SYS_exit, the linker-symbol
-                    accessors, and `kernel_fault`
+                    accessors, `kernel_fault`, and `sos_icache_config`, which
+                    sets the instruction and data caches' mode at boot from
+                    IRAM (ABI.md §14j)
 kernel/mspi.c       the memory-SPI command layer: the octal PSRAM's
                     bring-up, its pads and mode-register commands on SPI1
                     with the flash's chip select held off, SPI0's PSRAM side
@@ -48,11 +50,13 @@ keys/               an image's build keys, each a module mapped to one of
                     and `clock-pll240`), `s3flash` (`flash-rom`, the
                     default, `flash-dio80`, `flash-qio80`, `flash-dio40`
                     and `flash-qio40`), `s3stall` (`stall-off`, the
-                    default, and `stall-on`) and `s3console` (`console-rom`,
+                    default, and `stall-on`), `s3console` (`console-rom`,
                     the default, `console-b921600`, `console-b2000000` and
-                    `console-b3000000`), which board.toml's `[keys]`
+                    `console-b3000000`) and `s3prof` (`prof-off`, the
+                    default, and `prof-stamps`),
+                    which board.toml's `[keys]`
                     lists and a product's image chooses from in its own
-                    `[keys]`; ABI.md §14d, §14i, §18d. `clock-common` is
+                    `[keys]`; ABI.md §14d, §14i, §14j, §18d. `clock-common` is
                     `s3clockkit`, what the clock keys that write share,
                     `flash-common` is `s3flashkit`, what the flash keys
                     that switch share, and `console-common` is
@@ -125,6 +129,11 @@ The things most likely to surprise someone arriving here:
   emulator; on silicon IRAM 0x4037_8000 + n is DRAM 0x3FC8_8000 + n. The
   vectors, the kernel's data and the process regions are laid out so that no
   two are twins (`esp32s3.ld` has the map).
+- **The caches are set at boot.** `clock_init` makes the instruction cache
+  32 KiB, 8-way, with 32-byte lines, and the data cache 32 KiB, 8-way, 32-byte
+  lines, as ESP-IDF's startup does, before anything else runs (ABI.md §14j).
+  The instruction cache's second 16 KiB bank is SRAM at 0x4037_4000, which
+  nothing is linked or placed in (ABI.md §3a).
 - **Interrupts are level-1 and level-triggered.** SYSTIMER TARGET0 (matrix
   source 57) is CPU interrupt 1. A device line is given one of nine CPU
   interrupts when it is unmasked and keeps it while masked; an unmask that

@@ -1,0 +1,147 @@
+//! The client of the IPC profile: it calls the server `CALLS` times, each call
+//! one round trip, reading the cycle counter just before and just after it, and
+//! prints where the time of the trips went as the two programs can see it.
+//!
+//! Nothing is printed while the calls are made. Each call's request carries the
+//! counter as read just before it, and its reply carries the server's counter
+//! at three points, so a trip splits into four stretches in one clock:
+//!
+//!   wake    the call, to the server's wait returning: the client's trap, the
+//!           pipe's staging, the server woken, the switch to it
+//!   take    the wait's return, to the take's return: the server's trap and
+//!           the message's copy
+//!   work    the take's return, to just before the reply: the server's own
+//!           code
+//!   back    just before the reply, to the call's return: the reply's trap and
+//!           copy, the server's next wait, the switch back
+//!
+//! plus `total`, the call to its return. The first `COLD` calls are printed one
+//! by one, in cycles, and the rest as their minimum, median and maximum. The
+//! kernel prints its own table, of the stretches inside the kernel, at the
+//! clean stop (`kcore.prof`). Nothing is asserted: the numbers are the part's.
+//!
+//!   SOS ipcprof: calls=N cold=C
+//!   SOS ipcprof: STAGE c0 c1 c2 c3 min med max
+
+import sos.{System, BootSet, SosStatus, PIPE_BODY_BYTES}
+import ipcprofkit.{cycles, put_word, get_word, CALLS, COLD, REQUEST_LEN}
+
+/// The tag its declaration gives its connection (`process.toml`).
+static TAG_PEER: UInt = 2
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// Yields before the first call, so the server has reached its wait and the
+/// first trip is the shape of every other.
+static SETTLE_YIELDS: Int = 3
+
+/// The counter at each call's start and end, and the server's three.
+unsafe static var BEFORE: [UInt32; CALLS] = [0; CALLS]
+unsafe static var AFTER: [UInt32; CALLS] = [0; CALLS]
+unsafe static var WOKE: [UInt32; CALLS] = [0; CALLS]
+unsafe static var TOOK: [UInt32; CALLS] = [0; CALLS]
+unsafe static var REPLIED: [UInt32; CALLS] = [0; CALLS]
+
+/// One stage's values over every call, for the report to sort.
+unsafe static var VALUES: [UInt32; CALLS] = [0; CALLS]
+
+/// The stage between two of the counters at call `i`, in cycles.
+func stretch(later: &[UInt32; CALLS], earlier: &[UInt32; CALLS], i: Int) -> UInt32 {
+    later[i] &- earlier[i]
+}
+
+/// Sort the first `n` of `VALUES`, smallest first.
+func sort_values(n: Int) unsafe {
+    var i = 1
+    while i < n {
+        let v = VALUES[i]
+        var j = i
+        while j > 0 && VALUES[j - 1] > v {
+            VALUES[j] = VALUES[j - 1]
+            j -= 1
+        }
+        VALUES[j] = v
+        i += 1
+    }
+}
+
+/// Print one stage: its first `COLD` calls and the minimum, median and
+/// maximum of the others. Call 0 is among the cold ones; the last is the
+/// kernel's cut-off and is counted.
+func show(name: String, later: &[UInt32; CALLS], earlier: &[UInt32; CALLS]) unsafe {
+    var n = 0
+    var i = COLD
+    while i < CALLS {
+        VALUES[n] = stretch(&later, &earlier, i)
+        n += 1
+        i += 1
+    }
+    sort_values(n)
+    print("SOS ipcprof: {} {} {} {} {} {} {} {}", name,
+          stretch(&later, &earlier, 0), stretch(&later, &earlier, 1),
+          stretch(&later, &earlier, 2), stretch(&later, &earlier, 3),
+          VALUES[0], VALUES[n / 2], VALUES[n - 1])
+}
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    var set = try BootSet(process: &proc) catch {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    guard var record = set.take(TAG_PEER) else {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    guard let inlet = record.take_inlet() else {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let me = try proc.thread_self() catch {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    var y = 0
+    while y < SETTLE_YIELDS {
+        try me.yield_now() catch {
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        y += 1
+    }
+
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    var i = 0
+    while i < CALLS {
+        put_word(&var body, 4, i as UInt32)
+        let before = cycles()
+        put_word(&var body, 0, before)
+        let reply = try inlet.send(body: &body, len: REQUEST_LEN) catch {
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        let after = cycles()
+        BEFORE[i] = before
+        AFTER[i] = after
+        WOKE[i] = get_word(&reply.bytes, 0)
+        TOOK[i] = get_word(&reply.bytes, 4)
+        REPLIED[i] = get_word(&reply.bytes, 8)
+        let _ = move reply
+        i += 1
+    }
+
+    print("SOS ipcprof: calls={} cold={}", CALLS, COLD)
+    print("SOS ipcprof: stage c0 c1 c2 c3 min med max (cycles)")
+    show("wake", &WOKE, &BEFORE)
+    show("take", &TOOK, &WOKE)
+    show("work", &REPLIED, &TOOK)
+    show("back", &AFTER, &REPLIED)
+    show("total", &AFTER, &BEFORE)
+    let _ = proc.exit(EXIT_OK)
+}
