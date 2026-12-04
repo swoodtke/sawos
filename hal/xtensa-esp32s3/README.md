@@ -37,8 +37,11 @@ kernel/lib.saw      the `hal` module: the trap frame and its accessors, the
                     the flash reads' stop lines
 kernel/esp32s3.ld   the flash layout across the two bus windows, with an image
                     slot for root and the image's slots for the other
-                    processes (generated per image), IRAM for the vectors,
-                    DRAM for the kernel's data
+                    processes (generated per image), IRAM for the vectors and,
+                    as the image's `hot` key says, the hot path's groups
+                    (generated per image), DRAM for the kernel's data
+kernel/hot-iram.txt the kernel functions an IPC round trip runs, in groups,
+                    which the `hot` key links into IRAM (ABI.md §14j)
 user/syscall.c      the `syscall` stub every root and child links
 user/user.ld        every process: code and read-only data in place in its
                     flash slot, writable data in its DRAM region, both
@@ -53,7 +56,10 @@ keys/               an image's build keys, each a module mapped to one of
                     default, and `stall-on`), `s3console` (`console-rom`,
                     the default, `console-b921600`, `console-b2000000` and
                     `console-b3000000`) and `s3prof` (`prof-off`, the
-                    default, and `prof-stamps`),
+                    default, and `prof-stamps`) and `s3hot` (`hot-core`, the
+                    default, `hot-none`, `hot-all` and `hot-` each other
+                    combination of the groups: which groups of
+                    `kernel/hot-iram.txt` the link places in IRAM),
                     which board.toml's `[keys]`
                     lists and a product's image chooses from in its own
                     `[keys]`; ABI.md §14d, §14i, §14j, §18d. `clock-common` is

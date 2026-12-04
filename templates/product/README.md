@@ -56,7 +56,9 @@ A board's keys and their values are listed in its `board.toml` in the sawos
 tree (`.sawos/hal/xtensa-esp32s3/board.toml`); a key an image leaves out
 keeps its default, on the ESP32-S3 the clock the ROM left (`rom`), the
 flash read as the ROM left it (`flash = "rom"`), the console uncounted
-(`stall = "off"`) and the console at the ROM's 115200 (`console = "rom"`).
+(`stall = "off"`), the console at the ROM's 115200 (`console = "rom"`) and
+the kernel's `core` functions of an IPC round trip linked into IRAM
+(`hot = "core"`; `"none"` leaves them in flash).
 `console = "b921600"`, `"b2000000"` or `"b3000000"` puts the console at that
 rate once the kernel is up; `flash` prints the rate a capture of the image
 opens, beside the SHA-256.

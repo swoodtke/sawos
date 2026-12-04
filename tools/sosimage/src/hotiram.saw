@@ -1,0 +1,238 @@
+//! The kernel's hot path in IRAM: `hal/xtensa-esp32s3/kernel/hot-iram.txt`,
+//! its groups, and the two pieces of the kernel's linker script an image's
+//! `hot` build key chooses.
+//!
+//! The list is groups of kernel functions. A line `# group: NAME KIB` starts
+//! a group and gives the KiB of IRAM it adds to the window; every other line
+//! that is not blank or a comment is a function's linker symbol, or `? ` and
+//! one: a function some kernels lack (the stamps' when the kernel is built
+//! without them, the HAL's under another module name), which is held to IRAM
+//! where the kernel has it and ignored where it does not. The key's value is
+//! `none`, `all`, or group names joined by `-`.
+//!
+//! The pieces are `hot_iram.ld`, which assigns `HOT_IRAM_BYTES` (the sum of
+//! the chosen groups' KiB), and `hot_iram_sections.ld`, which takes each
+//! function's `.text.` and `.literal.` input sections into the IRAM output
+//! section. The linker's own expressions see only a link's global symbols, and
+//! most of these functions are local, so the check is made on the linked
+//! ELF's symbol table instead (`check_hot`): each function of a chosen group
+//! is a symbol of the link and lies in `[_iram_start, _iram_end]`, or the
+//! link is refused, naming it and its group. A function the list lacks is not
+//! checked: it stays in flash.
+
+import sosimage.failure.{BuildError}
+import sosimage.hex.{hex}
+
+/// The list: its groups, in file order, each with the KiB of IRAM it adds,
+/// and every function, with the index of the group it is listed under.
+public struct HotList {
+    names: Vector<String>
+    kibs: Vector<Int>
+    symbols: Vector<String>
+    owners: Vector<Int>
+    /// For each function, whether the list lets a kernel lack it.
+    optional: Vector<Bool>
+}
+
+@synthesize
+extension HotList: ExplicitCopy {}
+
+/// The list in `text`; `origin` names it in messages. A symbol before any
+/// group, a group named twice, a group with no KiB or no symbol, and a name
+/// the key's value could not spell (one with a `-`, `none` or `all`) are
+/// refused.
+public func parse_hot_list(text: String, origin: String) -> Result<HotList, BuildError> {
+    var list = HotList(names: Vector<String>(), kibs: Vector<Int>(), symbols: Vector<String>(),
+                       owners: Vector<Int>(), optional: Vector<Bool>())
+    let lines = try! text.split("\n")
+    var i = 0
+    while i < lines.len() {
+        let line = (lines.get(i) ?? "").trim()
+        i = i + 1
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("# group:") {
+            let rest = line.substring(8, line.len()).trim()
+            let space = rest.index_of(32) ?? -1
+            if space < 0 {
+                return BuildError(message: "{origin}:{i}: a group line is `# group: NAME KIB`")
+            }
+            let name = rest.substring(0, space)
+            let kib = rest.substring(space + 1, rest.len()).trim().to_int() ?? 0
+            if kib < 1 {
+                return BuildError(message: "{origin}:{i}: the group {name} has no KiB of at least 1")
+            }
+            if name.equals("none") || name.equals("all") || name.index_of(45) != None {
+                return BuildError(message: "{origin}:{i}: `{name}` cannot be a group's name: a key's value spells a group by it, `-` joins them, and `none` and `all` are the key's own")
+            }
+            var g = 0
+            while g < list.names.len() {
+                if (list.names.get(g) ?? "").equals(name) {
+                    return BuildError(message: "{origin}:{i}: the group {name} is listed twice")
+                }
+                g = g + 1
+            }
+            if list.names.len() > 0 && not owns(&list, list.names.len() - 1) {
+                return BuildError(message: "{origin}:{i}: the group {list.names.get(list.names.len() - 1) ?? ""} lists no function")
+            }
+            try! list.names.push(name)
+            try! list.kibs.push(kib)
+            continue
+        }
+        if line.starts_with("#") {
+            continue
+        }
+        if list.names.len() == 0 {
+            return BuildError(message: "{origin}:{i}: `{line}` is listed before any `# group: NAME KIB` line")
+        }
+        let is_optional = line.starts_with("? ")
+        try! list.symbols.push(if is_optional { line.substring(2, line.len()).trim() } else { line })
+        try! list.owners.push(list.names.len() - 1)
+        try! list.optional.push(is_optional)
+    }
+    if list.names.len() == 0 {
+        return BuildError(message: "{origin} lists no group")
+    }
+    if not owns(&list, list.names.len() - 1) {
+        return BuildError(message: "{origin}: the group {list.names.get(list.names.len() - 1) ?? ""} lists no function")
+    }
+    return move list
+}
+
+/// Whether the group `group` has a function listed.
+func owns(list: &HotList, group: Int) -> Bool {
+    var i = 0
+    while i < list.owners.len() {
+        if (list.owners.get(i) ?? -1) == group {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Which of the list's groups the key value `value` names, one flag for each,
+/// in order: none for `none`, every one for `all`, else the groups `value`
+/// spells, joined by `-`; any other word is refused, naming the groups.
+public func hot_chosen(value: String, list: &HotList) -> Result<Vector<Bool>, BuildError> {
+    var chosen = Vector<Bool>()
+    var g = 0
+    while g < list.names.len() {
+        try! chosen.push(value.equals("all"))
+        g = g + 1
+    }
+    if value.equals("none") || value.equals("all") {
+        return move chosen
+    }
+    let words = try! value.split("-")
+    var w = 0
+    while w < words.len() {
+        let word = words.get(w) ?? ""
+        w = w + 1
+        var found = false
+        g = 0
+        while g < list.names.len() {
+            if (list.names.get(g) ?? "").equals(word) {
+                chosen[g] = true
+                found = true
+            }
+            g = g + 1
+        }
+        if not found {
+            return BuildError(message: "the build key `hot` is \"{value}\", and `{word}` is no group of the list (`none`, `all`, or {list.names.join(", ")} joined by `-`)")
+        }
+    }
+    return move chosen
+}
+
+/// `name` as a linker script pattern that matches only itself: each character
+/// a pattern would read as its own is escaped. The name goes inside double
+/// quotes, which take the rest as they stand, spaces included.
+func glob(name: String) -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < name.len() {
+        let c = name.substring(i, i + 1)
+        if c.equals("\\") || c.equals("[") || c.equals("]") || c.equals("*") || c.equals("?") {
+            try! out.append("\\")
+        }
+        try! out.append(c)
+        i = i + 1
+    }
+    return out.build()
+}
+
+/// The two script pieces for the chosen groups: `hot_iram.ld`'s lines, then
+/// `hot_iram_sections.ld`'s. With no group chosen the window does not grow
+/// and the second is only a comment.
+public func hot_scripts(list: &HotList, chosen: &Vector<Bool>) -> (Vector<String>, Vector<String>) {
+    var kib = 0
+    var g = 0
+    while g < list.names.len() {
+        if chosen.get(g) ?? false {
+            kib = kib + (list.kibs.get(g) ?? 0)
+        }
+        g = g + 1
+    }
+    var symbols = Vector<String>()
+    try! symbols.push("/* Generated by sosimage: the IRAM the hot path adds. */")
+    try! symbols.push("HOT_IRAM_BYTES = {hex((kib as UInt64) * 1024)};")
+    var sections = Vector<String>()
+    try! sections.push("/* Generated by sosimage: the hot path's input sections. */")
+    var s = 0
+    while s < list.symbols.len() {
+        let owner = list.owners.get(s) ?? 0
+        let name = list.symbols.get(s) ?? ""
+        s = s + 1
+        if not (chosen.get(owner) ?? false) {
+            continue
+        }
+        try! sections.push("        *(\".literal.{glob(name)}\" \".text.{glob(name)}\")")
+    }
+    (move symbols, move sections)
+}
+
+/// Holds a linked kernel to the chosen groups: every function of a chosen
+/// group is a symbol of `symbols` (the linked ELF's symbol table) between
+/// `_iram_start` and `_iram_end`. The refusal names the first few functions
+/// that are not, each with its group and why, and how many there are.
+public func check_hot(list: &HotList, chosen: &Vector<Bool>, symbols: &Map<String, UInt>,
+                      what: String) -> Result<Void, BuildError> {
+    guard let lo = symbols.get("_iram_start") else {
+        return BuildError(message: "{what} has no `_iram_start`: its linker script has no IRAM section for the hot path")
+    }
+    guard let hi = symbols.get("_iram_end") else {
+        return BuildError(message: "{what} has no `_iram_end`: its linker script has no IRAM section for the hot path")
+    }
+    var bad = 0
+    var shown = Vector<String>()
+    var s = 0
+    while s < list.symbols.len() {
+        let owner = list.owners.get(s) ?? 0
+        let name = list.symbols.get(s) ?? ""
+        s = s + 1
+        if not (chosen.get(owner) ?? false) {
+            continue
+        }
+        let group = list.names.get(owner) ?? ""
+        var why = ""
+        if let at = symbols.get(name) {
+            if at < lo || at > hi {
+                why = "is at {hex(at as UInt64)}, outside IRAM ({hex(lo as UInt64)} to {hex(hi as UInt64)})"
+            }
+        } else if not (list.optional.get(s - 1) ?? false) {
+            why = "is no symbol of the link"
+        }
+        if not why.is_empty() {
+            bad = bad + 1
+            if shown.len() < 5 {
+                try! shown.push("group {group}: {name} {why}")
+            }
+        }
+    }
+    if bad > 0 {
+        return BuildError(message: "{what} does not hold the hot path's list ({bad} functions): {shown.join("; ")}")
+    }
+    return
+}

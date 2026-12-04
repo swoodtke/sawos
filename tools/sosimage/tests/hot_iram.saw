@@ -1,0 +1,99 @@
+// The hot path's list of groups: its reading, each refusal, the groups a
+// key's value names, and the two script pieces written for them.
+
+import sosimage.failure.{BuildError}
+import sosimage.hotiram.{HotList, check_hot, hot_chosen, hot_scripts, parse_hot_list}
+
+func list_text() -> String {
+    "# comment\n\n# group: core 4\nktrap\nsaw a.b(x: [Int])\n# group: pipes 2\nmemcpy\n? maybe_absent\n"
+}
+
+func groups() -> HotList {
+    try! parse_hot_list(list_text(), "list")
+}
+
+func refused(text: String) -> String {
+    match parse_hot_list(text, "list") {
+        case Ok(_) -> "ok",
+        case Err(e) -> e.message
+    }
+}
+
+func chosen_text(value: String) -> String {
+    let g = groups()
+    match hot_chosen(value, &g) {
+        case Ok(c) -> {
+            var out = ""
+            var i = 0
+            while i < c.len() {
+                out = "{out}{if c.get(i)! { "1" } else { "0" }}"
+                i = i + 1
+            }
+            out
+        },
+        case Err(e) -> e.message
+    }
+}
+
+func main() {
+    let g = groups()
+    assert(g.names.len() == 2, "two groups")
+    assert(g.names.get(0)!.equals("core") && g.kibs.get(0)! == 4, "core and its KiB")
+    assert(g.symbols.len() == 4, "four symbols")
+    assert(g.symbols.get(3)!.equals("maybe_absent") && g.optional.get(3)! && not g.optional.get(2)!, "an optional symbol, without its mark")
+    assert(g.symbols.get(1)!.equals("saw a.b(x: [Int])"), "a symbol is the whole line")
+    assert(g.owners.get(2)! == 1 && g.names.get(1)!.equals("pipes"), "pipes")
+
+    assert(refused("ktrap\n").contains("before any"), "a symbol before any group")
+    assert(refused("# group: core\nktrap\n").contains("`# group: NAME KIB`"), "a group with no KiB")
+    assert(refused("# group: core 0\nktrap\n").contains("at least 1"), "a group of no KiB")
+    assert(refused("# group: a-b 1\nx\n").contains("cannot be a group's name"), "a dash in a name")
+    assert(refused("# group: all 1\nx\n").contains("cannot be a group's name"), "all as a name")
+    assert(refused("# group: core 1\nx\n# group: core 1\ny\n").contains("listed twice"), "a group twice")
+    assert(refused("# group: core 1\n# group: b 1\ny\n").contains("lists no function"), "an empty group")
+    assert(refused("# only a comment\n").contains("lists no group"), "no group")
+
+    assert(chosen_text("none").equals("00"), "none")
+    assert(chosen_text("all").equals("11"), "all")
+    assert(chosen_text("core").equals("10"), "one group")
+    assert(chosen_text("pipes-core").equals("11"), "groups in any order")
+    assert(chosen_text("core-nosuch").contains("`nosuch` is no group"), "an unknown group")
+
+    let c = try! hot_chosen("core", &g)
+    let (symbols, sections) = hot_scripts(&g, &c)
+    assert(symbols.get(1)!.equals("HOT_IRAM_BYTES = 0x1000;"), "core's 4 KiB")
+    assert(symbols.len() == 2, "no check in the script")
+    assert(sections.len() == 3, "a line for each symbol")
+    assert(sections.get(1)!.equals("        *(\".literal.ktrap\" \".text.ktrap\")"), "the sections")
+    assert(sections.get(2)!.equals("        *(\".literal.saw a.b(x: \\[Int\\])\" \".text.saw a.b(x: \\[Int\\])\")"), "a pattern's characters escaped")
+
+    let n = try! hot_chosen("none", &g)
+    let (nsymbols, nsections) = hot_scripts(&g, &n)
+    assert(nsymbols.get(1)!.equals("HOT_IRAM_BYTES = 0x0;"), "none adds nothing")
+    assert(nsections.len() == 1, "and takes no section")
+
+    // The linked kernel held to the chosen groups.
+    var table = Map<String, UInt>()
+    let _ = try! table.insert("_iram_start", 0x4037_8000)
+    let _ = try! table.insert("_iram_end", 0x4037_9000)
+    let _ = try! table.insert("ktrap", 0x4037_8100)
+    let _ = try! table.insert("saw a.b(x: [Int])", 0x4200_1000)
+    assert(check_message(&g, "core", &table).contains("1 functions"), "one function outside IRAM")
+    assert(check_message(&g, "core", &table).contains("group core: saw a.b(x: [Int]) is at 0x42001000, outside IRAM (0x40378000 to 0x40379000)"), "named, with its group and place")
+    assert(check_message(&g, "pipes", &table).contains("group pipes: memcpy is no symbol of the link"), "a function the link lacks")
+    assert(not check_message(&g, "pipes", &table).contains("maybe_absent"), "an optional function the link lacks is not named")
+    assert(check_message(&g, "none", &table).is_empty(), "nothing chosen, nothing checked")
+    let _ = try! table.insert("memcpy", 0x4037_8200)
+    let _ = try! table.insert("saw a.b(x: [Int])", 0x4037_8300)
+    assert(check_message(&g, "all", &table).is_empty(), "every function in IRAM")
+    let _ = try! table.insert("maybe_absent", 0x4200_2000)
+    assert(check_message(&g, "pipes", &table).contains("group pipes: maybe_absent is at 0x42002000"), "an optional function the link has is held to IRAM")
+}
+
+func check_message(g: &HotList, value: String, table: &Map<String, UInt>) -> String {
+    let c = try! hot_chosen(value, &g)
+    match check_hot(&g, &c, &table, "the image") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}

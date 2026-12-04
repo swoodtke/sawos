@@ -3803,18 +3803,61 @@ reads do the same (`TIMED_STRIDE`). The emulator has no cache model, so what
 a 32-byte line does to a fill is shown only by the part's `psram_stress` run
 (§17g).
 
-**The hot link** is `--emit-flash CASE --hot-iram`, the case key `"hot_iram"`,
-an image setting and not a module. The runner derives `esp32s3-hot.ld` from
-`esp32s3.ld` (`_hot_iram_script`): IRAM grows to the size
-`kernel/hot-iram.txt` says, the kernel's DRAM begins that much higher, so the
-process regions, which begin where the kernel's DRAM ended, do not move, and
-the code and literals of each function the list names are linked into IRAM
-behind the trap path. IRAM and DRAM are one SRAM seen through two buses (§3a),
-so the grown window takes the DRAM that was its twin, and what the kernel has
-left in DRAM bounds how far it can grow. An overflow of either is the linker's
-error, naming the region, and `_check_hot_iram` holds the linked kernel to its
-list. The list is the kernel functions a warm trip runs, from the emulator's
-translation-block trace of the case, but `dispatch`.
+**The hot key** is `s3hot` (`keys/hot-*/`; the case key `"hot"`, `--emit-flash
+CASE --hot VALUE`, or an image's `[keys]`). It places kernel functions in IRAM,
+where a fetch never goes through the instruction cache. Its value is `core`
+(the default), `none`, `all`, or the names of groups of `kernel/hot-iram.txt`
+joined by `-` in the list's order (`core-waiters`); the board lists the values
+an image may state, each a directory of `keys/` that holds an empty module, since no
+code of the kernel reads the key: every combination of the groups but the
+whole, which `all` spells. The file lists the kernel functions a warm
+`ipc_profile` trip runs, in four groups (`core`, `waiters`, `delivery`,
+`pipes`), each with the KiB of IRAM it adds to the window; its header says how
+to regenerate it.
+
+The key is the image builder's (`tools/sosimage/src/hotiram.saw`, which reads
+the list the profile names), so every image the builder links, the runner's
+cases, a hand-written image and a product's `sosimage flash` alike, takes the
+same list. At link time it writes, into the image's staging directory, the two
+pieces `esp32s3.ld` INCLUDEs: `hot_iram.ld` assigns `HOT_IRAM_BYTES`, the
+chosen groups' KiB, which grows IRAM past the 16 KiB the vectors and the trap
+path have and moves the kernel's DRAM that many bytes higher (IRAM and DRAM are
+one SRAM seen through two buses, §3a, so the grown window takes the DRAM that
+was its twin, and the process regions, which begin where the kernel's DRAM
+ended, do not move); `hot_iram_sections.ld` takes each function's `.text.` and
+`.literal.` input sections into the `.iram` output section, behind the trap
+path. An overflow of either memory is the linker's error, naming the region.
+At `none` the pieces add nothing and the link is the layout without the key.
+
+**The default** is `core`: every image the builder links and every case of the
+runner whose kernel is the shipping entry (`kernel/main.saw`) has the `core`
+group in IRAM unless it states another value, and so does the template
+product's board image. A harness kernel (`tests/xtensa/*.saw` and the like),
+which is not the shipping kernel and lacks functions the list names, is built
+at `none`. The warm instruction-cache fills of an IPC round trip are none with
+`core` in IRAM and the cache at 32 KiB (the model, `ipc_profile`), so the other
+groups add only to the first trips. To measure an image without it, build it
+at `none`: `--emit-flash CASE --hot none`, the case key `"hot": "none"`, or
+`[keys] hot = "none"` in an image's description.
+
+**The list stays honest.** After the link the builder reads the ELF's symbol
+table and holds each function of a chosen group to being a symbol inside
+`_iram_start` to `_iram_end` (`check_hot`; the linker's own expressions see
+only global symbols, and most of these functions are local). The build fails
+with `NAME's linked image does not hold the hot path's list (N functions):
+group G: FUNCTION is no symbol of the link` for a function the kernel no
+longer has, and `group G: FUNCTION is at 0x..., outside IRAM (0x... to
+0x...)` for one that did not land in IRAM, naming the first five. The check
+is in every image the builder links that names a group, a product's
+included. A function the list lacks is not an error: it stays in flash and
+costs speed.
+The smoke links the shipping kernel at `all` in the `_hot` cases, so a stale
+entry in any group fails there, not only in `core`.
+
+**What each group costs and buys** is measured with `ipc_profile` at the
+32 KiB cache: the model and the board's numbers are the reader's, from
+`--emit-flash ipc_profile --hot VALUE`, whose output prints the IRAM used, the
+window and the kernel's DRAM left.
 
 **The case** is `ipc_profile` (`tests/images/ipc_profile_s3.toml`), board-only.
 Its tables are printed for a reader and nothing in them is asserted. Under the

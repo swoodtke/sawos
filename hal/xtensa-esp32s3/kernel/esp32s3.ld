@@ -6,9 +6,19 @@
  * Code executes in place from the flash instruction window; read-only data is
  * read through the flash data window; only the vectors and the trap path
  * (with the clock store, the windowed-call stub, the PLL's bring-up and the
- * PSRAM's command layer, each when an image uses it), the kernel's `.data`
- * and its `.bss` live in SRAM. `boot.S` copies the first two out of flash
- * and zeroes the third.
+ * PSRAM's command layer, each when an image uses it, and the kernel functions
+ * of the groups the image's `hot` key names), the kernel's `.data` and its
+ * `.bss` live in SRAM. `boot.S` copies the first two out of flash and zeroes
+ * the third.
+ *
+ * The `hot` key chooses groups of `hot-iram.txt`, kernel functions an IPC
+ * round trip runs, to link into IRAM after the vectors and the trap path
+ * (`.iram` below). The image builder writes the script's two pieces for the
+ * key's value: `hot_iram.ld` (the window's growth, `HOT_IRAM_BYTES`) and
+ * `hot_iram_sections.ld` (the chosen functions' input sections), and holds
+ * the linked kernel to the list, so a function that is not in the kernel, or
+ * that did not land in IRAM, fails the build naming it. The default is
+ * `core`; at `none` nothing is added and the layout is the one below.
  *
  * The mask ROM maps flash offset 0 at 0x4200_0000 (IBUS, instructions) and at
  * 0x3C00_0000 (DBUS, data) before it jumps in (../ABI.md §2a). This script
@@ -68,10 +78,17 @@
  *   DRAM 0x3FCB_0000 - 0x3FCE_FFFF  the process regions   (IRAM twin
  *                                   0x403A_0000 - 0x403D_FFFF, unused)
  *
- * 0x4037_0000 - 0x4037_7FFF is left alone (../ABI.md §3a). The ROM's own
- * RAM, 0x3FCD_7E04 - 0x3FCE_FFFF, holds the stack the ROM enters on; it falls
- * in the process regions, which nothing touches until a process is loaded,
- * long after `_start` has left the ROM's stack. The process regions are not
+ * The `hot` key moves the line between the first two: its groups' functions
+ * take IRAM from 0x4037_C000 up, and the kernel's DRAM begins as many bytes
+ * higher (`HOT_IRAM_BYTES`), so the IRAM they take is the twin of the DRAM
+ * given up, the two stay disjoint, and the process regions do not move.
+ *
+ * 0x4037_0000 - 0x4037_7FFF is left alone: it is the instruction cache's
+ * memory, 16 KiB a bank, both banks at the 32 KiB size every image sets
+ * (../ABI.md §3a, §14j). The ROM's own RAM, 0x3FCD_7E04 - 0x3FCE_FFFF, holds
+ * the stack the ROM enters on; it falls in the process regions, which nothing
+ * touches until a process is loaded, long after `_start` has left the ROM's
+ * stack. The process regions are not
  * set here: the image builder places them in the range `lib.saw` bounds
  * (`ROOT_LOAD_BASE` to `RAM_TOP`) and links each process for its own
  * (`../user/user.ld`).
@@ -102,13 +119,17 @@ KERNEL_STACK_SIZE = 16K;
  * instead (../ABI.md §10). */
 PROVIDE(_sos_semihosting = 1);
 
+/* `HOT_IRAM_BYTES`, how much IRAM an image's `hot` key adds to the 16 KiB the
+ * vectors and the trap path have: the image builder writes it. */
+INCLUDE hot_iram.ld
+
 MEMORY {
     /* The instruction-bus window over the image's flash. The data-bus
      * sections are placed by address below, at the same offsets. */
     FLASH (rx)  : ORIGIN = 0x42000000, LENGTH = 4M
 
-    IRAM (rwx)  : ORIGIN = 0x40378000, LENGTH = 16K
-    DRAM (rw)   : ORIGIN = 0x3FC8C000, LENGTH = 144K
+    IRAM (rwx)  : ORIGIN = 0x40378000, LENGTH = 16K + HOT_IRAM_BYTES
+    DRAM (rw)   : ORIGIN = 0x3FC8C000 + HOT_IRAM_BYTES, LENGTH = 144K - HOT_IRAM_BYTES
 }
 
 /* Flash offset 0 in each window. */
@@ -143,6 +164,7 @@ SECTIONS {
         KEEP(*(.text.vectors))
         *(.iram.text.*)
         *(.literal.iram .text.iram)
+        INCLUDE hot_iram_sections.ld
         . = ALIGN(4);
         _iram_end = .;
     } > IRAM AT> FLASH
