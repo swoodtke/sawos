@@ -372,6 +372,12 @@ The runner is parallel by default: one job per performance core, detected.
 never printed. The report is printed in case order (definition order, or the
 order `--case` names them) whatever the completion order, so a parallel
 transcript reads the same as a serial one.
+The ESP32-S3 smoke runs the same way: its package builds, kernel compiles and
+cases (link, boot, judge) go `-j N` at a time, each case on files named by the
+case, and `-j 1` is its serial run. The cases built at the 160 and 240 MHz
+clock keys or at a console key other than `rom` (`_s3_runs_alone`) each run
+alone, with no other case linking or booting, since a boot that shares its
+cores misses the run's deadline.
 `-j 1` is the serial harness, kept reachable for exactly that comparison.
 
 **No case asserts a value that depends on host time (user ruling).** The

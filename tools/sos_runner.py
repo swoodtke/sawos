@@ -80,6 +80,7 @@ import argparse
 import ast
 import bisect
 import concurrent.futures
+import contextlib
 import glob
 import json
 import os
@@ -1413,6 +1414,61 @@ R8_SMOKE = [
     # PSRAM's reach
     "windowed_spill_fault4_r8", "windowed_fill_fault4_r8",
 ]
+
+
+# The ESP32-S3 smoke runs its cases `-j N` at a time, except the ones built at
+# these clock keys or at a console key other than `rom`, which each run alone:
+# no other case is linking or booting while one runs. The emulator executes a
+# case at 160 or 240 MHz, or a console at a raised baud rate, as fast as a
+# host core lets it, and one that shares its cores with other boots and links
+# misses the run's deadline (`ESP32S3_TIMEOUT_S`) with no console past the
+# ROM's banner. The deadline is the harness's, not an assertion, and stays.
+S3_ALONE_CLOCKS = ("pll160", "pll240")
+
+
+def _s3_runs_alone(clock, console):
+    """Whether a case built at these clock and console keys runs alone."""
+    return clock in S3_ALONE_CLOCKS or console != "rom"
+
+
+class _SharedOrAlone:
+    """A gate that lets any number of `shared()` holders in at once and
+    `alone()` a holder with nobody else in. A waiting `alone()` keeps new
+    `shared()` holders out, so it is not starved."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._shared = 0
+        self._alone = False
+        self._waiting = 0
+
+    @contextlib.contextmanager
+    def shared(self):
+        with self._cond:
+            while self._alone or self._waiting:
+                self._cond.wait()
+            self._shared += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._shared -= 1
+                self._cond.notify_all()
+
+    @contextlib.contextmanager
+    def alone(self):
+        with self._cond:
+            self._waiting += 1
+            while self._alone or self._shared:
+                self._cond.wait()
+            self._waiting -= 1
+            self._alone = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._alone = False
+                self._cond.notify_all()
 
 
 def _s3_boots(name):
@@ -23959,7 +24015,7 @@ def _pwm_driver_plan(quota):
 
 def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                    emit_flash=None, emit_console=None, emit_prof=None,
-                   emit_hot=None, full=False):
+                   emit_hot=None, full=False, jobs=1):
     """The ESP32-S3 board smoke: Xtensa, call0, the `Flat` tier. Returns the
     process exit status. `wanted` is the `--case` names (underscored), or
     empty for the smoke's own list (`S3_SMOKE`, `R8_SMOKE`, and every case
@@ -29353,18 +29409,38 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             if process not in processes:
                 processes.append(process)
     env = _blade_env(clang, lld)
-    for pkg, role in processes:
-        plan, inputs = builds.get(role, (None, None))
-        try:
-            image = _build_process(packager, profiles[keys_used[0]], arch,
-                                   pkg, role, env, plan, inputs)
-        except ToolError as e:
-            if _expected_build_failure(process_cases, pkg, role, e, refused):
+    # One package's roles are built in one job, in order, since Blade writes
+    # the package's lock beside its manifest; the report is in package order
+    # (`_map_ordered`), and the first failure in that order ends the run.
+    packages = []
+    for pkg, _role in processes:
+        if pkg not in packages:
+            packages.append(pkg)
+
+    def build_pkg(pkg):
+        built = []
+        for owner, role in processes:
+            if owner != pkg:
                 continue
-            print(f"{CROSS} failed to build an image\n{e}", file=sys.stderr)
+            plan, inputs = builds.get(role, (None, None))
+            try:
+                image = _build_process(packager, profiles[keys_used[0]],
+                                       arch, pkg, role, env, plan, inputs)
+            except ToolError as e:
+                if _expected_build_failure(process_cases, pkg, role, e,
+                                           refused):
+                    continue
+                return built, e
+            built.append((os.path.relpath(image, REPO_ROOT),
+                          os.path.getsize(image)))
+        return built, None
+
+    for built_images, err in _map_ordered(jobs, packages, build_pkg):
+        for rel, size in built_images:
+            print(f"  {rel}  ({size} bytes)")
+        if err is not None:
+            print(f"{CROSS} failed to build an image\n{err}", file=sys.stderr)
             return 1
-        print(f"  {os.path.relpath(image, REPO_ROOT)}  "
-              f"({os.path.getsize(image)} bytes)")
     # The image descriptions read a case's images by arch name, as on the
     # gate. Both boards' processes are placed alike and share their images.
     for case in process_cases:
@@ -29401,7 +29477,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         if key in firsts.values():
             entries.append({"src": main_src})
         failures = _build_kernels(builder, profiles[key], variant_arch(key),
-                                  entries, 1)
+                                  entries, jobs)
         for src, failure in failures.items():
             kernel_failures[(src, key)] = failure
 
@@ -29741,29 +29817,32 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         print(f"  smoke: {rows} of {len(cases)} cases boot; the other "
               f"{len(skips)} are built and linked only "
               f"(`--case NAME` boots one, `--full` every case)")
-    row = 0
-    linked = 0
-    for case in cases:
+    # One case's unit of work: link it, boot it, judge it. It returns whether
+    # it failed, whether it was only linked, and the lines it owns; the
+    # console is written by one thread walking the cases in order, so a
+    # parallel run's report is the serial run's. Each case's files are named
+    # by the case (its image, flash file, eFuse file and trace), and its boot
+    # is one emulator on a pipe of its own.
+    def run_case(case, tag):
         name = case["name"]
-        if name in skips:
-            tag = "[built]"
-        else:
-            row += 1
-            tag = f"[{row}/{rows}]"
+        lines = []
+        emit = lines.append
+        bad = 0
+        only = 0
         if case.get("board_only"):
-            print(f"{tag} - {name}  (board only, built by "
+            emit(f"{tag} - {name}  (board only, built by "
                   f"--emit-flash: {case['board_only']})")
-            continue
+            return bad, only, lines
         if case.get("iram_mutant") or "clock_registers" in case:
             ok, reason = (iram_mutant(case) if case.get("iram_mutant")
                           else clock_registers(case))
             if ok:
-                print(f"{tag} {CHECK} {name}")
+                emit(f"{tag} {CHECK} {name}")
             else:
-                print(f"{tag} {CROSS} {name}")
-                print(f"    {reason}")
-                failed += 1
-            continue
+                emit(f"{tag} {CROSS} {name}")
+                emit(f"    {reason}")
+                bad = 1
+            return bad, only, lines
         try:
             flash, size, _end = build_flash(
                 case, board=bool(case.get("board_image")),
@@ -29774,14 +29853,14 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                     case, arch, arch_dirs(variant_arch(variant(case)))["build"],
                     clang)
             if case.get("expect_build_error"):
-                print(f"{tag} {CROSS} {name}")
-                print(f"    the build succeeded; it must refuse: "
+                emit(f"{tag} {CROSS} {name}")
+                emit(f"    the build succeeded; it must refuse: "
                       f"{case['expect_build_error']}")
-                failed += 1
-                continue
+                bad = 1
+                return bad, only, lines
             if name in skips:
-                linked += 1
-                continue
+                only = 1
+                return bad, only, lines
             extra, trace = boot_args(case)
             if case.get("quiet_halt"):
                 # A board image halts in a quiet loop and never ends the
@@ -29799,17 +29878,17 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                             os.path.join(s3_build, f"{name}.*.bin"))
                         if case.get("board_image")]
                 if left:
-                    print(f"{tag} {CROSS} {name}")
-                    print(f"    refused, and its image is still at {left}")
-                    failed += 1
-                    continue
-                print(f"{tag} {CHECK} {name}  (the build "
+                    emit(f"{tag} {CROSS} {name}")
+                    emit(f"    refused, and its image is still at {left}")
+                    bad = 1
+                    return bad, only, lines
+                emit(f"{tag} {CHECK} {name}  (the build "
                       "refused it)")
-                continue
-            print(f"{tag} {CROSS} {name}")
-            print(f"    {e}")
-            failed += 1
-            continue
+                return bad, only, lines
+            emit(f"{tag} {CROSS} {name}")
+            emit(f"    {e}")
+            bad = 1
+            return bad, only, lines
 
         if status is None:
             ok, reason = False, f"the emulator was still running after " \
@@ -29929,22 +30008,46 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             if not ok:
                 break
         if ok:
-            print(f"{tag} {CHECK} {name}  "
+            emit(f"{tag} {CHECK} {name}  "
                   f"({size} bytes of flash)")
             for line in frames:
-                print(f"    {line}")
+                emit(f"    {line}")
             for line in _stack_peak_lines(case, out):
-                print(line)
-            continue
-        failed += 1
+                emit(line)
+            return bad, only, lines
+        bad = 1
         # `_check`'s reason quotes the whole console; the console is printed
         # below line by line instead, so only its first line is kept.
-        print(f"{tag} {CROSS} {name}")
-        print(f"    {reason.split(' (got ')[0]}")
-        print("    --- console ---")
+        emit(f"{tag} {CROSS} {name}")
+        emit(f"    {reason.split(' (got ')[0]}")
+        emit("    --- console ---")
         for line in out.splitlines():
-            print(f"    {line}")
-        print("    --- end ---")
+            emit(f"    {line}")
+        emit("    --- end ---")
+        return bad, only, lines
+
+    tags = {}
+    row = 0
+    for case in cases:
+        if case["name"] in skips:
+            tags[case["name"]] = "[built]"
+        else:
+            row += 1
+            tags[case["name"]] = f"[{row}/{rows}]"
+    linked = 0
+    gate = _SharedOrAlone()
+
+    def run_guarded(case):
+        alone = (_s3_runs_alone(variant(case)[0], variant(case)[5])
+                 and case["name"] not in skips)
+        with (gate.alone() if alone else gate.shared()):
+            return run_case(case, tags[case["name"]])
+
+    for bad, only, lines in _map_ordered(jobs, cases, run_guarded):
+        for line in lines:
+            print(line)
+        failed += bad
+        linked += only
 
     ran = len(built) - linked
     skipped = len(cases) - len(built)
@@ -30929,9 +31032,15 @@ def main():
                   if w.strip()]
         emit = (args.emit_flash.strip().replace("-", "_")
                 if args.emit_flash is not None else None)
+        jobs = args.jobs if args.jobs is not None else _default_jobs()
+        if jobs < 1:
+            print(f"{RED}-j must be at least 1 (got {jobs}){RESET}",
+                  file=sys.stderr)
+            sys.exit(2)
         sys.exit(_esp32s3_smoke(wanted, emit, args.out, args.clock,
                                 args.flash, args.console, args.prof,
-                                args.hot, args.full))
+                                args.hot, args.full,
+                                1 if _python_builder() else jobs))
 
     if args.board != "virt":
         # ------------------------------------------------------------------
