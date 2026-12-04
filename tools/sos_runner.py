@@ -20809,6 +20809,51 @@ def _test_sosimage(blade_bin):
         _run([blade_bin, "test"], cwd=package, env=env)
 
 
+def _check_wipe_volatile():
+    """Hold that `sosrt.wipe.wipe` keeps `store volatile` at -O2.
+
+    `tests/wipe_volatile.saw` wipes a stack key through it. A `Normal` view
+    also zeroes the buffer, so no value test sees the difference: the stores
+    through a `Device` view are volatile in the IR and the optimizer may not
+    drop them, while a plain store into a buffer that is never read again can
+    go. The object code is no check, since at -O2 both kept every store there;
+    the IR is. Every store in the function through a pointer that is not one
+    of its own locals (`%l`) must be volatile, and the word loop's, which
+    zeroes an aligned key, must be among them.
+    """
+    source = os.path.join(TESTS_DIR, "wipe_volatile.saw")
+    proc = _run(tc().sawc() + [source, "-O2", "--freestanding",
+                               "--target", "riscv32-unknown-none-elf",
+                               "--module-path", SOSRT_MODULE, "--emit-ll"])
+    found = False
+    inside = False
+    volatile = 0
+    volatile_words = 0
+    plain = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("define "):
+            inside = "sosrt.wipe.wipe(" in line
+            found = found or inside
+        elif line.startswith("}"):
+            inside = False
+        elif inside and "store volatile" in line:
+            volatile += 1
+            if "store volatile i32" in line:
+                volatile_words += 1
+        elif (inside and line.lstrip().startswith("store ")
+              and not re.search(r", ptr %l\d+,", line)):
+            plain.append(line.strip())
+    if not found:
+        raise ToolError("the volatility check found no definition of "
+                        "sosrt.wipe.wipe in the IR of tests/wipe_volatile.saw")
+    if plain or not volatile_words:
+        raise ToolError("sosrt.wipe.wipe holds a store that is not "
+                        "`store volatile`, or no `store volatile i32`, in the "
+                        "IR of tests/wipe_volatile.saw at -O2: that store may "
+                        "be dropped from a buffer that is never read again"
+                        + "".join(f"\n    {line}" for line in plain))
+
+
 def _run_sosimage(builder, args, env=None):
     """Run the image builder; return what it printed.
 
@@ -30638,6 +30683,7 @@ def main():
                 builder = packager
                 if not args.cases and not args.arch:
                     _test_sosimage(blade_bin)
+                    _check_wipe_volatile()
         except ToolError as e:
             print(f"{CROSS} failed to build or test the image builder, or "
                   f"to test a hosted package\n{e}", file=sys.stderr)

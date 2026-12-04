@@ -1,0 +1,108 @@
+//! ChaCha20 (RFC 8439 section 2.3 and 2.4): the block function and the
+//! keystream.
+//!
+//! Only additions, rotations and XORs on 32-bit words: no table and no
+//! branch or index that depends on the key. Every word of key material the
+//! functions hold is wiped before they return.
+
+import sosrt.wipe.{wipe_bytes, wipe_words}
+
+public static KEY_BYTES: Int = 32
+public static NONCE_BYTES: Int = 12
+public static BLOCK_BYTES: Int = 64
+
+/// "expand 32-byte k", the state's first four words.
+static CONST0: UInt32 = 0x6170_7865
+static CONST1: UInt32 = 0x3320_646E
+static CONST2: UInt32 = 0x7962_2D32
+static CONST3: UInt32 = 0x6B20_6574
+
+func rotl(x: UInt32, n: UInt32) -> UInt32 {
+    (x << n) | (x >> (32 - n))
+}
+
+func load32(bytes: &[UInt8], at: Int) -> UInt32 {
+    (bytes[at] as UInt32) | ((bytes[at + 1] as UInt32) << 8) |
+        ((bytes[at + 2] as UInt32) << 16) | ((bytes[at + 3] as UInt32) << 24)
+}
+
+func store32(out: &var [UInt8], at: Int, word: UInt32) {
+    out[at] = UInt8.from(truncating: word)
+    out[at + 1] = UInt8.from(truncating: word >> 8)
+    out[at + 2] = UInt8.from(truncating: word >> 16)
+    out[at + 3] = UInt8.from(truncating: word >> 24)
+}
+
+/// RFC 8439 section 2.1's quarter round on words `a`, `b`, `c` and `d`.
+func quarter(x: &var [UInt32; 16], a: Int, b: Int, c: Int, d: Int) {
+    x[a] = x[a] &+ x[b]
+    x[d] = rotl(x[d] ^ x[a], 16)
+    x[c] = x[c] &+ x[d]
+    x[b] = rotl(x[b] ^ x[c], 12)
+    x[a] = x[a] &+ x[b]
+    x[d] = rotl(x[d] ^ x[a], 8)
+    x[c] = x[c] &+ x[d]
+    x[b] = rotl(x[b] ^ x[c], 7)
+}
+
+/// The block for `counter`: `out` is the state after twenty rounds plus the
+/// state before them, serialized little-endian (section 2.3).
+public func block(key: &[UInt8; 32], nonce: &[UInt8; 12], counter: UInt32,
+                  out: &var [UInt8; 64]) {
+    var start: [UInt32; 16] = [0; 16]
+    start[0] = CONST0
+    start[1] = CONST1
+    start[2] = CONST2
+    start[3] = CONST3
+    var i = 0
+    while i < 8 {
+        start[4 + i] = load32(&key, i * 4)
+        i += 1
+    }
+    start[12] = counter
+    i = 0
+    while i < 3 {
+        start[13 + i] = load32(&nonce, i * 4)
+        i += 1
+    }
+    var x: [UInt32; 16] = start
+    var round = 0
+    while round < 10 {
+        quarter(&var x, 0, 4, 8, 12)
+        quarter(&var x, 1, 5, 9, 13)
+        quarter(&var x, 2, 6, 10, 14)
+        quarter(&var x, 3, 7, 11, 15)
+        quarter(&var x, 0, 5, 10, 15)
+        quarter(&var x, 1, 6, 11, 12)
+        quarter(&var x, 2, 7, 8, 13)
+        quarter(&var x, 3, 4, 9, 14)
+        round += 1
+    }
+    i = 0
+    while i < 16 {
+        store32(&var out, i * 4, x[i] &+ start[i])
+        i += 1
+    }
+    wipe_words(&var start)
+    wipe_words(&var x)
+}
+
+/// XORs the keystream that begins at block `counter` into `data`, whatever
+/// its length (section 2.4): encryption and decryption are this one call.
+public func xor_stream(key: &[UInt8; 32], nonce: &[UInt8; 12], counter: UInt32,
+                       data: &var [UInt8]) {
+    var ks: [UInt8; 64] = [0; 64]
+    var done = 0
+    var ctr = counter
+    while done < data.len() {
+        block(&key, &nonce, ctr, &var ks)
+        var j = 0
+        while j < 64 && done + j < data.len() {
+            data[done + j] = data[done + j] ^ ks[j]
+            j += 1
+        }
+        done += 64
+        ctr = ctr &+ 1
+    }
+    wipe_bytes(&var ks)
+}

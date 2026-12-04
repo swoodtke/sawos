@@ -1,0 +1,510 @@
+// The generator on the host: when it serves, what a fill does to the key, the
+// extraction schedule, the repetition test and the source's states. The
+// crypto under it is held by `chacha.saw` and `blake2s.saw`; this file holds
+// what the generator does with it. No row asserts a random value: a fill's
+// bytes are compared with another's, or with RFC 8439's published ones for the
+// all-zero key.
+
+import sosrt.chacha.{block}
+import sosrt.drbg.{Drbg, Sample, SampleState, MixOutcome, DownReason,
+                   SEED_BITS, RESEED_INTERVAL_NS}
+
+// RFC 8439 Appendix A.1, test vectors #1 and #2: the keystream of the
+// all-zero key and nonce at counters 0 and 1.
+static ZERO_BLOCK_0: [UInt8; 64] = [
+    0x76, 0xB8, 0xE0, 0xAD, 0xA0, 0xF1, 0x3D, 0x90,
+    0x40, 0x5D, 0x6A, 0xE5, 0x53, 0x86, 0xBD, 0x28,
+    0xBD, 0xD2, 0x19, 0xB8, 0xA0, 0x8D, 0xED, 0x1A,
+    0xA8, 0x36, 0xEF, 0xCC, 0x8B, 0x77, 0x0D, 0xC7,
+    0xDA, 0x41, 0x59, 0x7C, 0x51, 0x57, 0x48, 0x8D,
+    0x77, 0x24, 0xE0, 0x3F, 0xB8, 0xD8, 0x4A, 0x37,
+    0x6A, 0x43, 0xB8, 0xF4, 0x15, 0x18, 0xA1, 0x1C,
+    0xC3, 0x87, 0xB6, 0x69, 0xB2, 0xEE, 0x65, 0x86,
+]
+
+static ZERO_BLOCK_1: [UInt8; 64] = [
+    0x9F, 0x07, 0xE7, 0xBE, 0x55, 0x51, 0x38, 0x7A,
+    0x98, 0xBA, 0x97, 0x7C, 0x73, 0x2D, 0x08, 0x0D,
+    0xCB, 0x0F, 0x29, 0xA0, 0x48, 0xE3, 0x65, 0x69,
+    0x12, 0xC6, 0x53, 0x3E, 0x32, 0xEE, 0x7A, 0xED,
+    0x29, 0xB7, 0x21, 0x76, 0x9C, 0xE6, 0x4E, 0x43,
+    0xD5, 0x71, 0x33, 0xB0, 0x74, 0xD8, 0x39, 0xD5,
+    0x31, 0xED, 0x1F, 0x28, 0x51, 0x0A, 0xFB, 0x45,
+    0xAC, 0xE1, 0x0A, 0x1F, 0x4B, 0x79, 0x4D, 0x6F,
+]
+
+/// A generator no one has written to, as a static.
+unsafe static var ZERO: Drbg
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func same(a: &[UInt8], b: &[UInt8]) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+func sample(test: UInt64, credit: UInt8, state: SampleState) -> Sample {
+    Sample(word: test ^ 0x5A5A_0000, test: test, credit: credit, state: state)
+}
+
+func fresh_sample(test: UInt64, credit: UInt8) -> Sample {
+    sample(test, credit, SampleState.Fresh)
+}
+
+/// 0 for `Mixed`, 1 for `Down(Dead)`, 2 for `Down(Repetition)`.
+func kind(outcome: MixOutcome) -> Int {
+    match outcome {
+        case Mixed -> 0,
+        case Down(reason) -> {
+            match reason {
+                case Dead -> 1,
+                case Repetition -> 2,
+            }
+        },
+    }
+}
+
+func mixed(d: &var Drbg, s: Sample, now: UInt64) -> Int {
+    kind(d.mix(&s, now))
+}
+
+/// `bits` bits credited with a few bytes of input.
+func add_bits(d: &var Drbg, bits: UInt, now: UInt64) {
+    let bytes: [UInt8; 4] = [1, 2, 3, 4]
+    d.add(&bytes, bits, now)
+}
+
+/// Whether a fill into `buf` was served.
+func served(d: &var Drbg, buf: &var [UInt8], now: UInt64) -> Bool {
+    match d.fill(&var buf, now) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+/// 32 distinct `Fresh` samples crediting 8 bits each: `SEED_BITS` in all.
+func seed_by_samples(d: &var Drbg, base: UInt64, now: UInt64) {
+    var i: UInt64 = 0
+    while i < 32 {
+        let _ = mixed(&var d, fresh_sample(base + i, 8), now)
+        i += 1
+    }
+}
+
+/// Fills `n` bytes of `out` (at most 96) and holds that it was served.
+func fill_into(d: &var Drbg, out: &var [UInt8; 96], n: Int, now: UInt64) {
+    check(served(&var d, &var out[0..n], now), "a seeded generator serves")
+}
+
+/// A zero static is the fresh generator: it refuses, and writes nothing.
+func zero_static() unsafe {
+    var buf: [UInt8; 8] = [0xAA; 8]
+    let pattern: [UInt8; 8] = [0xAA; 8]
+    check(not ZERO.seeded(), "a zero static is unseeded")
+    check(not served(&var ZERO, &var buf, 0), "a zero static refuses a fill")
+    check(same(&buf, &pattern), "a refused fill writes nothing")
+}
+
+/// Refused at 255 credited bits and served at 256.
+func seed_threshold() {
+    var d = Drbg.fresh()
+    var buf: [UInt8; 16] = [0xAA; 16]
+    let pattern: [UInt8; 16] = [0xAA; 16]
+    add_bits(&var d, SEED_BITS - 1, 0)
+    check(not d.seeded(), "255 bits do not seed")
+    check(not served(&var d, &var buf, 0), "a fill at 255 bits is refused")
+    check(same(&buf, &pattern), "a refused fill writes nothing")
+    add_bits(&var d, 1, 0)
+    check(d.seeded(), "256 bits seed")
+    check(served(&var d, &var buf, 0), "a fill at 256 bits is served")
+    check(not same(&buf, &pattern), "a served fill writes")
+}
+
+/// The generator's use of the zero key is RFC 8439's blocks 0 and 1: the new
+/// key is block 0's first half, and the output is its second half and then
+/// block 1.
+func zero_key_fill() {
+    var d = Drbg.fresh()
+    d.is_seeded = true
+    var out: [UInt8; 96] = [0; 96]
+    fill_into(&var d, &var out, 96, 0)
+    check(same(&d.key, &ZERO_BLOCK_0[0..32]), "the key is block 0's first half")
+    check(same(&out[0..32], &ZERO_BLOCK_0[32..64]),
+          "the output starts at block 0's second half")
+    check(same(&out[32..96], &ZERO_BLOCK_1), "the output goes on with block 1")
+    // A short fill is the same stream's prefix, and replaces the key too.
+    var e = Drbg.fresh()
+    e.is_seeded = true
+    var short: [UInt8; 96] = [0; 96]
+    fill_into(&var e, &var short, 5, 0)
+    check(same(&short[0..5], &ZERO_BLOCK_0[32..37]), "a short fill is a prefix")
+    check(same(&e.key, &ZERO_BLOCK_0[0..32]), "a short fill replaces the key")
+    var none: [UInt8; 96] = [0; 96]
+    var f = Drbg.fresh()
+    f.is_seeded = true
+    fill_into(&var f, &var none, 0, 0)
+    check(same(&f.key, &ZERO_BLOCK_0[0..32]), "an empty fill replaces the key")
+}
+
+/// A fill replaces the key before it writes, two fills differ, and a fill is a
+/// function of the state: one state, copied, fills the same bytes twice.
+func fills() {
+    var d = Drbg.fresh()
+    seed_by_samples(&var d, 100, 0)
+    check(d.seeded(), "32 samples of 8 bits seed")
+    var twin = d
+    let key = d.key
+    var a: [UInt8; 96] = [0; 96]
+    var b: [UInt8; 96] = [0; 96]
+    var c: [UInt8; 96] = [0; 96]
+    fill_into(&var d, &var a, 96, 1)
+    check(not same(&d.key, &key), "a fill replaces the key")
+    fill_into(&var d, &var b, 96, 1)
+    check(not same(&a, &b), "two fills differ")
+    fill_into(&var twin, &var c, 96, 1)
+    check(same(&a, &c), "a fill is a function of the state")
+    check(same(&twin.key, &d.key) == false, "the twin is one fill behind")
+}
+
+/// No extraction before `RESEED_INTERVAL_NS` after the last; one at it with
+/// the credit; none after it without.
+func schedule() {
+    var d = Drbg.fresh()
+    seed_by_samples(&var d, 200, 1_000)
+    let key = d.key
+    check(d.credit == 0, "the extraction spent the credit")
+    add_bits(&var d, SEED_BITS, 1_000 + RESEED_INTERVAL_NS - 1)
+    check(same(&d.key, &key), "no extraction before the interval")
+    check(d.credit == SEED_BITS, "the credit waits")
+    add_bits(&var d, 0, 1_000 + RESEED_INTERVAL_NS)
+    check(not same(&d.key, &key), "an extraction at the interval")
+    check(d.credit == 0, "and it spends the credit")
+    let next = d.key
+    add_bits(&var d, 0, 1_000 + 3 * RESEED_INTERVAL_NS)
+    check(same(&d.key, &next), "no extraction without the credit")
+    add_bits(&var d, SEED_BITS - 1, 1_000 + 3 * RESEED_INTERVAL_NS)
+    check(same(&d.key, &next), "no extraction short of the credit")
+}
+
+/// An extraction keeps the old key in: two generators with one pool history and
+/// different keys stay different.
+func keeps_the_old_key() {
+    var a = Drbg.fresh()
+    var b = Drbg.fresh()
+    seed_by_samples(&var a, 300, 0)
+    seed_by_samples(&var b, 300, 0)
+    check(same(&a.key, &b.key), "one pool history gives one key")
+    b.key[0] = b.key[0] ^ 1
+    add_bits(&var a, SEED_BITS, RESEED_INTERVAL_NS)
+    add_bits(&var b, SEED_BITS, RESEED_INTERVAL_NS)
+    check(not same(&a.key, &b.key), "the old key is in the new one")
+}
+
+/// The cutoff of the repetition test for a source crediting `credit` bits is
+/// `1 + ceil(20 / credit)`: that many equal samples fail the source, one fewer
+/// do not.
+func cutoff(credit: UInt8, want: Int) {
+    var d = Drbg.fresh()
+    var i = 1
+    while i < want {
+        check(mixed(&var d, fresh_sample(7, credit), 0) == 0,
+              "a run short of the cutoff mixes")
+        check(not d.source_failed(), "a run short of the cutoff does not fail")
+        i += 1
+    }
+    check(mixed(&var d, fresh_sample(7, credit), 0) == 2,
+          "the cutoff fails the source")
+    check(d.source_failed(), "the source is failed")
+    check(mixed(&var d, fresh_sample(7, credit), 0) == 0,
+          "the failure is reported once")
+}
+
+func cutoffs() {
+    cutoff(8, 4)
+    cutoff(32, 2)
+    cutoff(4, 6)
+    cutoff(1, 21)
+}
+
+/// A repeat credits 0, a new value starts a run again, `Pending` samples
+/// neither break nor extend a run, and the first `Fresh` sample is never a
+/// repeat whatever its test word.
+func runs() {
+    var d = Drbg.fresh()
+    let _ = mixed(&var d, fresh_sample(0, 8), 0)
+    check(d.credit == 8, "the first sample is never a repeat")
+    let _ = mixed(&var d, fresh_sample(0, 8), 0)
+    check(d.credit == 8, "a repeat credits 0")
+    let _ = mixed(&var d, fresh_sample(1, 8), 0)
+    check(d.credit == 16, "a new value credits")
+    let _ = mixed(&var d, fresh_sample(1, 8), 0)
+    let _ = mixed(&var d, fresh_sample(1, 8), 0)
+    check(not d.source_failed(), "three equal samples do not fail at 8 bits")
+    let _ = mixed(&var d, fresh_sample(2, 8), 0)
+    let _ = mixed(&var d, fresh_sample(2, 8), 0)
+    let _ = mixed(&var d, fresh_sample(2, 8), 0)
+    check(not d.source_failed(), "a new value starts the count again")
+    check(d.credit == 24, "only the new values credited")
+
+    // Pending samples between equal Fresh ones change nothing.
+    var p = Drbg.fresh()
+    var i = 0
+    while i < 3 {
+        check(mixed(&var p, fresh_sample(9, 8), 0) == 0, "the run mixes")
+        check(mixed(&var p, sample(9, 0, SampleState.Pending), 0) == 0,
+              "a pending sample mixes")
+        i += 1
+    }
+    check(not p.source_failed(), "pending samples do not extend a run")
+    check(mixed(&var p, fresh_sample(9, 8), 0) == 2,
+          "the fourth equal fresh sample fails")
+
+    // And a pending sample with a different test word does not break the run.
+    var q = Drbg.fresh()
+    let _ = mixed(&var q, fresh_sample(5, 8), 0)
+    let _ = mixed(&var q, fresh_sample(5, 8), 0)
+    let _ = mixed(&var q, sample(6, 0, SampleState.Pending), 0)
+    let _ = mixed(&var q, fresh_sample(5, 8), 0)
+    check(mixed(&var q, fresh_sample(5, 8), 0) == 2,
+          "a pending sample does not break a run")
+}
+
+/// After a failure a `Fresh` sample credits 0, and an add's credit still
+/// counts.
+func after_failure() {
+    var d = Drbg.fresh()
+    var i = 0
+    while i < 4 {
+        let _ = mixed(&var d, fresh_sample(3, 8), 0)
+        i += 1
+    }
+    check(d.source_failed(), "four equal samples fail the source")
+    let held = d.credit
+    var j: UInt64 = 0
+    while j < 40 {
+        let _ = mixed(&var d, fresh_sample(100 + j, 8), 0)
+        j += 1
+    }
+    check(d.credit == held, "a failed source credits nothing")
+    check(not d.seeded(), "and seeds nothing")
+    add_bits(&var d, SEED_BITS, 0)
+    check(d.seeded(), "an add still seeds a generator whose source failed")
+}
+
+/// A `Dead` sample ends crediting and is reported once; the credit is held at
+/// twice the seed's.
+func dead_and_cap() {
+    var d = Drbg.fresh()
+    check(mixed(&var d, sample(1, 0, SampleState.Dead), 0) == 1,
+          "a dead sample takes the source down")
+    check(d.source_dead(), "the source is dead")
+    check(mixed(&var d, sample(1, 0, SampleState.Dead), 0) == 0,
+          "the death is reported once")
+    check(mixed(&var d, fresh_sample(5, 8), 0) == 0,
+          "a fresh sample after it mixes")
+    check(d.credit == 0, "a dead source credits nothing")
+
+    var c = Drbg.fresh()
+    seed_by_samples(&var c, 400, 0)
+    add_bits(&var c, 10_000, 1)
+    check(c.credit == 2 * SEED_BITS, "the credit is held at twice the seed's")
+    add_bits(&var c, UInt.max, 1)
+    check(c.credit == 2 * SEED_BITS, "a huge credit does not wrap")
+}
+
+/// The clock only times extractions: the same samples at other times seed the
+/// same generator.
+func clock_not_hashed() {
+    var a = Drbg.fresh()
+    var b = Drbg.fresh()
+    var i: UInt64 = 0
+    while i < 32 {
+        let _ = mixed(&var a, fresh_sample(500 + i, 8), i)
+        let later = i + 1_000_000_007 * (i + 1)
+        let _ = mixed(&var b, fresh_sample(500 + i, 8), later)
+        i += 1
+    }
+    check(a.seeded() && b.seeded(), "both seeded")
+    var x: [UInt8; 96] = [0; 96]
+    var y: [UInt8; 96] = [0; 96]
+    fill_into(&var a, &var x, 96, 5)
+    fill_into(&var b, &var y, 96, 5)
+    check(same(&x, &y), "the clock is not in the pool")
+}
+
+/// `seed_by_samples`, with the first sample's word differing by `tweak` and
+/// nothing else.
+func seed_tweaked(d: &var Drbg, base: UInt64, tweak: UInt64, now: UInt64) {
+    var i: UInt64 = 0
+    while i < 32 {
+        var s = fresh_sample(base + i, 8)
+        if i == 0 {
+            s.word = s.word ^ tweak
+        }
+        let _ = kind(d.mix(&s, now))
+        i += 1
+    }
+}
+
+/// What goes in reaches the key: one word of one sample, or one byte of an
+/// add, changes what is drawn, and changes the next reseed's key.
+func inputs_reach_the_key() {
+    var a = Drbg.fresh()
+    var b = Drbg.fresh()
+    seed_tweaked(&var a, 600, 0, 0)
+    seed_tweaked(&var b, 600, 1, 0)
+    check(not same(&a.key, &b.key), "a sample's word reaches the key")
+    var x: [UInt8; 96] = [0; 96]
+    var y: [UInt8; 96] = [0; 96]
+    fill_into(&var a, &var x, 32, 1)
+    fill_into(&var b, &var y, 32, 1)
+    check(not same(&x[0..32], &y[0..32]), "one word changes what is drawn")
+
+    var c = Drbg.fresh()
+    var d = Drbg.fresh()
+    let one: [UInt8; 4] = [1, 2, 3, 4]
+    let two: [UInt8; 4] = [1, 2, 3, 5]
+    c.add(&one, SEED_BITS, 0)
+    d.add(&two, SEED_BITS, 0)
+    fill_into(&var c, &var x, 32, 1)
+    fill_into(&var d, &var y, 32, 1)
+    check(not same(&x[0..32], &y[0..32]),
+          "one byte of an add changes what is drawn")
+
+    // The reseed: equal keys, different adds past the interval.
+    var e = Drbg.fresh()
+    var f = Drbg.fresh()
+    seed_by_samples(&var e, 700, 0)
+    seed_by_samples(&var f, 700, 0)
+    e.add(&one, SEED_BITS, RESEED_INTERVAL_NS)
+    f.add(&two, SEED_BITS, RESEED_INTERVAL_NS)
+    check(not same(&e.key, &f.key), "an add reaches the reseeded key")
+}
+
+/// The pool restarts keyed with a value derived from the seed: what the pool
+/// held carries into the next extraction. Two generators with equal keys and
+/// different pool histories diverge at the next reseed, and the pool's key
+/// block is not the generator's key.
+func keyed_restart() {
+    var a = Drbg.fresh()
+    var b = Drbg.fresh()
+    seed_tweaked(&var a, 800, 0, 0)
+    seed_tweaked(&var b, 800, 1, 0)
+    b.key = a.key
+    check(not same(&a.pool.buf[0..32], &a.key), "the pool's key is not the key")
+    let bytes: [UInt8; 4] = [9, 9, 9, 9]
+    a.add(&bytes, SEED_BITS, RESEED_INTERVAL_NS)
+    b.add(&bytes, SEED_BITS, RESEED_INTERVAL_NS)
+    check(not same(&a.key, &b.key),
+          "the pool's history carries into the next key")
+}
+
+/// A 256-byte fill of the zero key is block 0's second half and blocks 1 to 4,
+/// the last cut short; 255 bytes are its prefix.
+func long_fills() {
+    var d = Drbg.fresh()
+    d.is_seeded = true
+    var long: [UInt8; 256] = [0; 256]
+    check(served(&var d, &var long, 0), "a long fill is served")
+    var e = Drbg.fresh()
+    e.is_seeded = true
+    var short: [UInt8; 255] = [0; 255]
+    check(served(&var e, &var short, 0), "a 255-byte fill is served")
+    check(same(&short, &long[0..255]), "255 bytes are the prefix of 256")
+    check(same(&long[0..32], &ZERO_BLOCK_0[32..64]),
+          "the long fill starts at block 0")
+    let key: [UInt8; 32] = [0; 32]
+    let nonce: [UInt8; 12] = [0; 12]
+    var blk: [UInt8; 64] = [0; 64]
+    var counter: UInt32 = 1
+    while counter <= 4 {
+        block(&key, &nonce, counter, &var blk)
+        let at = 32 + ((counter - 1) as Int) * 64
+        var end = at + 64
+        if end > 256 {
+            end = 256
+        }
+        check(same(&long[at..end], &blk[0..(end - at)]),
+              "block {counter} of a long fill")
+        counter += 1
+    }
+}
+
+/// A `Fresh` sample crediting 0 bits is safe (the cutoff's division) and
+/// credits nothing.
+func zero_credit() {
+    var d = Drbg.fresh()
+    check(mixed(&var d, fresh_sample(1, 0), 0) == 0, "a zero-credit sample mixes")
+    check(d.credit == 0, "and credits nothing")
+}
+
+/// The clock times extractions and nothing else, through `add` and `fill`
+/// too.
+func clock_through_add_and_fill() {
+    var a = Drbg.fresh()
+    var b = Drbg.fresh()
+    seed_by_samples(&var a, 900, 0)
+    seed_by_samples(&var b, 900, 0)
+    let bytes: [UInt8; 4] = [4, 3, 2, 1]
+    a.add(&bytes, SEED_BITS, RESEED_INTERVAL_NS + 3)
+    b.add(&bytes, SEED_BITS, RESEED_INTERVAL_NS + 1_000_000_007)
+    check(same(&a.key, &b.key), "the clock is not in an add")
+    var x: [UInt8; 96] = [0; 96]
+    var y: [UInt8; 96] = [0; 96]
+    fill_into(&var a, &var x, 96, 1_000)
+    fill_into(&var b, &var y, 96, 2_000_000_011)
+    check(same(&x, &y), "the clock is not in a fill")
+}
+
+/// A fill runs an extraction that is due: credit that waited for the interval
+/// is folded in, so the same state draws differently an interval on.
+func fill_extracts() {
+    var a = Drbg.fresh()
+    seed_by_samples(&var a, 1000, 0)
+    let bytes: [UInt8; 4] = [7, 7, 7, 7]
+    a.add(&bytes, SEED_BITS, RESEED_INTERVAL_NS - 1)
+    check(a.credit == SEED_BITS, "the credit waits")
+    var b = a
+    var x: [UInt8; 96] = [0; 96]
+    var y: [UInt8; 96] = [0; 96]
+    fill_into(&var a, &var x, 32, RESEED_INTERVAL_NS - 1)
+    fill_into(&var b, &var y, 32, RESEED_INTERVAL_NS)
+    check(b.credit == 0, "a fill spends the credit that was due")
+    check(a.credit == SEED_BITS, "and not before it is due")
+    check(not same(&x[0..32], &y[0..32]), "a fill extracts when one is due")
+}
+
+func main() unsafe {
+    zero_static()
+    seed_threshold()
+    zero_key_fill()
+    fills()
+    schedule()
+    keeps_the_old_key()
+    cutoffs()
+    runs()
+    after_failure()
+    dead_and_cap()
+    clock_not_hashed()
+    inputs_reach_the_key()
+    keyed_restart()
+    long_fills()
+    zero_credit()
+    clock_through_add_and_fill()
+    fill_extracts()
+}

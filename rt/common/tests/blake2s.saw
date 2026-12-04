@@ -1,0 +1,132 @@
+// BLAKE2s against RFC 7693's vectors: the digest of "abc" (Appendix B) and
+// the self-test of Appendix E, which hashes keyed and unkeyed digests of 16,
+// 20, 28 and 32 bytes over messages of 0, 3, 64, 65, 255 and 1,024 bytes into
+// one result. The block boundaries are where a buffering bug shows.
+
+import sosrt.blake2s.{Blake2s, hash}
+
+/// Appendix B: BLAKE2s-256("abc").
+static ABC_DIGEST: [UInt8; 32] = [
+    0x50, 0x8C, 0x5E, 0x8C, 0x32, 0x7C, 0x14, 0xE2,
+    0xE1, 0xA7, 0x2B, 0xA3, 0x4E, 0xEB, 0x45, 0x2F,
+    0x37, 0x45, 0x8B, 0x20, 0x9E, 0xD6, 0x3A, 0x29,
+    0x4D, 0x99, 0x9B, 0x4C, 0x86, 0x67, 0x59, 0x82,
+]
+
+/// Appendix E's `blake2s_res`.
+static SELFTEST_RESULT: [UInt8; 32] = [
+    0x6A, 0x41, 0x1F, 0x08, 0xCE, 0x25, 0xAD, 0xCD,
+    0xFB, 0x02, 0xAB, 0xA6, 0x41, 0x45, 0x1C, 0xEC,
+    0x53, 0xC5, 0x98, 0xB2, 0x4F, 0x4F, 0xC7, 0x87,
+    0xFB, 0xDC, 0x88, 0x79, 0x7F, 0x4C, 0x1D, 0xFE,
+]
+
+static MD_LEN: [Int; 4] = [16, 20, 28, 32]
+static IN_LEN: [Int; 6] = [0, 3, 64, 65, 255, 1024]
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func same(a: &[UInt8], b: &[UInt8]) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Appendix E's `selftest_seq`: a Fibonacci generator's top bytes.
+func selftest_seq(out: &var [UInt8], seed: UInt32) {
+    var a: UInt32 = 0xDEAD_4BAD &* seed
+    var b: UInt32 = 1
+    var i = 0
+    while i < out.len() {
+        let t = a &+ b
+        a = b
+        b = t
+        out[i] = UInt8.from(truncating: t >> 24)
+        i += 1
+    }
+}
+
+func abc() {
+    let msg: [UInt8; 3] = [0x61, 0x62, 0x63]
+    let none: [UInt8; 0] = []
+    var out: [UInt8; 32] = [0; 32]
+    hash(&var out, &none, &msg, &none)
+    check(same(&out, &ABC_DIGEST), "BLAKE2s-256 of abc")
+}
+
+/// Appendix E's `blake2s_selftest`.
+func selftest() {
+    let none: [UInt8; 0] = []
+    var grand = Blake2s(outlen: 32, key: &none)
+    var input: [UInt8; 1024] = [0; 1024]
+    var key: [UInt8; 32] = [0; 32]
+    var md: [UInt8; 32] = [0; 32]
+    var i = 0
+    while i < 4 {
+        let outlen = MD_LEN[i]
+        var j = 0
+        while j < 6 {
+            let inlen = IN_LEN[j]
+            selftest_seq(&var input[0..inlen], inlen as UInt32)
+            hash(&var md[0..outlen], &none, &input[0..inlen], &none)
+            grand.update(&md[0..outlen])
+            selftest_seq(&var key[0..outlen], outlen as UInt32)
+            hash(&var md[0..outlen], &key[0..outlen], &input[0..inlen], &none)
+            grand.update(&md[0..outlen])
+            j += 1
+        }
+        i += 1
+    }
+    grand.finalize(&var md)
+    check(same(&md, &SELFTEST_RESULT), "Appendix E's self-test")
+}
+
+/// A message hashed in pieces of every size from 1 to 70 bytes digests as the
+/// whole does, and the two-part helper agrees with them.
+func pieces() {
+    let none: [UInt8; 0] = []
+    var msg: [UInt8; 200] = [0; 200]
+    selftest_seq(&var msg, 7)
+    var whole: [UInt8; 32] = [0; 32]
+    hash(&var whole, &none, &msg, &none)
+    var size = 1
+    while size <= 70 {
+        var h = Blake2s(outlen: 32, key: &none)
+        var at = 0
+        while at < 200 {
+            var end = at + size
+            if end > 200 {
+                end = 200
+            }
+            h.update(&msg[at..end])
+            at = end
+        }
+        var out: [UInt8; 32] = [0; 32]
+        h.finalize(&var out)
+        check(same(&out, &whole), "a message in pieces digests as the whole")
+        size += 1
+    }
+    var split: [UInt8; 32] = [0; 32]
+    hash(&var split, &none, &msg[0..64], &msg[64..200])
+    check(same(&split, &whole), "two parts digest as their concatenation")
+}
+
+func main() {
+    abc()
+    selftest()
+    pieces()
+}

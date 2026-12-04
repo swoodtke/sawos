@@ -1,0 +1,316 @@
+//! A ChaCha20 generator with fast key erasure over a BLAKE2s entropy pool.
+//!
+//! Inputs are hashed into the pool, and the pool counts the bits credited
+//! since its last extraction. An extraction needs `SEED_BITS` of credit, and
+//! it folds the pool's digest into the generator's key: the old key stays in
+//! the new one, so a reseed never weakens the key. Every fill makes ChaCha20
+//! blocks under the key with a zero nonce and counters 0, 1, ...; the first 32
+//! bytes of block 0 replace the key before anything is copied out, and the
+//! output is the rest of block 0 and the blocks after it. The key changes on
+//! every fill, so a counter that restarts at zero never repeats a keystream.
+//!
+//! The generator has no clock of its own and no source: its caller passes the
+//! time to each call, which only decides whether an extraction is due and is
+//! never hashed in, and hands it samples and bytes. The all-zero `Drbg` is the
+//! fresh, unseeded one, so a static of it costs no image bytes.
+//!
+//! Every temporary that held key material is wiped with volatile stores
+//! (`sosrt.wipe`) before a function returns.
+
+import sosrt.blake2s.{Blake2s, hash}
+import sosrt.chacha.{block}
+import sosrt.wipe.{wipe_bytes}
+
+/// The credit an extraction needs, the first and every later one, in bits.
+public static SEED_BITS: UInt = 256
+
+/// The least time between two extractions, after the first.
+public static RESEED_INTERVAL_NS: UInt64 = 60_000_000_000
+
+/// The most credit the pool holds.
+static CREDIT_CAP: UInt = 2 * SEED_BITS
+
+/// The repetition test's cutoff is `1 + ceil(REPETITION_BITS / H)` for a
+/// source crediting `H` bits a sample: a run of that many equal samples means
+/// the source is stuck, at a probability of 2^-REPETITION_BITS of a live
+/// source of entropy `H` a sample.
+static REPETITION_BITS: UInt = 20
+
+/// How a sample of the board's source stands.
+public enum SampleState: UInt8 {
+    case Fresh = 0,
+    case Pending = 1,
+    case Dead = 2,
+}
+
+/// One sample of the board's entropy source.
+///
+/// `word` is hashed into the pool; `test` is what the repetition test
+/// compares, the source's own output before any folding; `credit` is the
+/// bits of entropy the board claims for a `Fresh` sample and is 0 otherwise. A
+/// `Pending` sample carries no entropy now; a `Dead` one says the source has
+/// failed for good.
+public struct Sample {
+    word: UInt64,
+    test: UInt64,
+    credit: UInt8,
+    state: SampleState,
+}
+
+/// Why a source went down.
+public enum DownReason {
+    case Dead,
+    case Repetition,
+}
+
+/// What `mix` found: `Down` comes on the one call whose sample took the source
+/// down, which is hashed in at credit 0.
+public enum MixOutcome {
+    case Mixed,
+    case Down(reason: DownReason),
+}
+
+public enum DrbgError {
+    case Unseeded,
+}
+
+/// The generator. Its fields are public so the all-zero value can be a static
+/// and a test can read what a call changed; nothing else should write them.
+public struct Drbg {
+    /// The BLAKE2s state every input is hashed into; `pool_begun` says it
+    /// holds one.
+    pool: Blake2s,
+    pool_begun: Bool,
+    /// Bits credited since the last extraction, held at `2 * SEED_BITS`.
+    credit: UInt,
+    key: [UInt8; 32],
+    is_seeded: Bool,
+    /// The time of the last extraction, ns.
+    reseeded: UInt64,
+    /// The last `Fresh` sample's test word, and whether there is one.
+    last: UInt64,
+    have_last: Bool,
+    /// How many `Fresh` samples in a row had that test word.
+    run: UInt,
+    /// The source failed its repetition test this boot.
+    is_failed: Bool,
+    /// The source said it is dead.
+    is_dead: Bool,
+}
+
+extension Drbg: ZeroInit {}
+
+static TAG_CRNG: [UInt8; 4] = [0x63, 0x72, 0x6E, 0x67]
+static TAG_POOL: [UInt8; 4] = [0x70, 0x6F, 0x6F, 0x6C]
+
+extension Drbg {
+    /// The fresh generator: nothing credited, nothing keyed.
+    public static func fresh() -> Drbg {
+        Drbg(
+            pool: Blake2s(h: [0; 8], t: [0; 2], buf: [0; 64], buffered: 0,
+                          outlen: 0),
+            pool_begun: false,
+            credit: 0,
+            key: [0; 32],
+            is_seeded: false,
+            reseeded: 0,
+            last: 0,
+            have_last: false,
+            run: 0,
+            is_failed: false,
+            is_dead: false,
+        )
+    }
+
+    /// Whether a fill can be served: the pool was credited `SEED_BITS` once.
+    public func seeded(&self) -> Bool {
+        self.is_seeded
+    }
+
+    /// Whether a sample failed the repetition test.
+    public func source_failed(&self) -> Bool {
+        self.is_failed
+    }
+
+    /// Whether a sample said the source is dead.
+    public func source_dead(&self) -> Bool {
+        self.is_dead
+    }
+
+    /// Begins an unkeyed pool if there is none.
+    func begin(&var self) {
+        if not self.pool_begun {
+            let none: [UInt8; 0] = []
+            self.pool = Blake2s(outlen: 32, key: &none)
+            self.pool_begun = true
+        }
+    }
+
+    /// Hashes `bytes` into the pool.
+    func absorb(&var self, bytes: &[UInt8]) {
+        self.begin()
+        self.pool.update(&bytes)
+    }
+
+    func credit_add(&var self, bits: UInt) {
+        if bits >= CREDIT_CAP || self.credit + bits >= CREDIT_CAP {
+            self.credit = CREDIT_CAP
+        } else {
+            self.credit = self.credit + bits
+        }
+    }
+
+    /// Whether an extraction may run now: the credit is there, and it is the
+    /// first, or the interval has passed since the last.
+    func due(&self, now_ns: UInt64) -> Bool {
+        if self.credit < SEED_BITS {
+            return false
+        }
+        if not self.is_seeded {
+            return true
+        }
+        now_ns >= self.reseeded && now_ns - self.reseeded >= RESEED_INTERVAL_NS
+    }
+
+    /// Runs an extraction if one is due.
+    func settle(&var self, now_ns: UInt64) {
+        if self.due(now_ns) {
+            self.extract(now_ns)
+        }
+    }
+
+    /// Folds the pool into the key and restarts the pool from it:
+    ///
+    ///     seed = digest of the pool
+    ///     key  = BLAKE2s(key: seed, "crng" || key)
+    ///     pool = BLAKE2s keyed with BLAKE2s(key: seed, "pool")
+    func extract(&var self, now_ns: UInt64) {
+        self.begin()
+        var seed: [UInt8; 32] = [0; 32]
+        self.pool.finalize(&var seed)
+        var next: [UInt8; 32] = [0; 32]
+        var old_key: [UInt8; 32] = self.key
+        hash(&var next, &seed, &TAG_CRNG, &old_key)
+        var pool_key: [UInt8; 32] = [0; 32]
+        let none: [UInt8; 0] = []
+        hash(&var pool_key, &seed, &TAG_POOL, &none)
+        self.key = next
+        self.pool = Blake2s(outlen: 32, key: &pool_key)
+        self.pool_begun = true
+        self.credit = 0
+        self.reseeded = now_ns
+        self.is_seeded = true
+        wipe_bytes(&var seed)
+        wipe_bytes(&var old_key)
+        wipe_bytes(&var next)
+        wipe_bytes(&var pool_key)
+    }
+
+    /// Hashes `sample`'s word into the pool and credits it as the board
+    /// claims, subject to the repetition test; runs an extraction if one is
+    /// due.
+    ///
+    /// The repetition test is SP 800-90B's count, on `Fresh` samples only. A
+    /// sample whose `test` equals the last one's extends the run and credits
+    /// 0, and a run reaching the cutoff fails the source until the next boot.
+    /// `Pending` samples neither extend nor break a run. Once the source is
+    /// down every sample is hashed in at credit 0.
+    public func mix(&var self, sample: &Sample, now_ns: UInt64) -> MixOutcome {
+        var word: [UInt8; 8] = [0; 8]
+        var i = 0
+        while i < 8 {
+            word[i] = UInt8.from(truncating: sample.word >> ((i * 8) as UInt32))
+            i += 1
+        }
+        self.absorb(&word)
+        let up = not self.is_failed && not self.is_dead
+        var outcome = MixOutcome.Mixed
+        match sample.state {
+            case Fresh -> {
+                if up {
+                    outcome = self.count_fresh(&sample)
+                }
+            },
+            case Pending -> {},
+            case Dead -> {
+                self.is_dead = true
+                if up {
+                    outcome = MixOutcome.Down(reason: DownReason.Dead)
+                }
+            },
+        }
+        wipe_bytes(&var word)
+        self.settle(now_ns)
+        outcome
+    }
+
+    /// The repetition test and the credit of a `Fresh` sample from an up
+    /// source.
+    func count_fresh(&var self, sample: &Sample) -> MixOutcome {
+        var h = sample.credit as UInt
+        if h == 0 {
+            h = 1
+        }
+        let cutoff = 1 + (REPETITION_BITS + h - 1) / h
+        if self.have_last && self.last == sample.test {
+            self.run = self.run + 1
+        } else {
+            self.run = 1
+        }
+        self.last = sample.test
+        self.have_last = true
+        if self.run >= cutoff {
+            self.is_failed = true
+            return MixOutcome.Down(reason: DownReason.Repetition)
+        }
+        if self.run == 1 {
+            self.credit_add(sample.credit as UInt)
+        }
+        MixOutcome.Mixed
+    }
+
+    /// Hashes `bytes` into the pool and credits `credit_bits` for them,
+    /// whatever the state of the source; runs an extraction if one is due.
+    public func add(&var self, bytes: &[UInt8], credit_bits: UInt,
+                    now_ns: UInt64) {
+        self.absorb(&bytes)
+        self.credit_add(credit_bits)
+        self.settle(now_ns)
+    }
+
+    /// Writes `into.len()` bytes and replaces the key, or answers `Unseeded`
+    /// and writes nothing. A fill first runs an extraction that is due, so
+    /// credit that waited for the interval is folded in before the bytes are
+    /// made.
+    public func fill(&var self, into: &var [UInt8],
+                     now_ns: UInt64) -> Result<Void, DrbgError> {
+        self.settle(now_ns)
+        if not self.is_seeded {
+            return DrbgError.Unseeded
+        }
+        var old: [UInt8; 32] = self.key
+        let nonce: [UInt8; 12] = [0; 12]
+        var out: [UInt8; 64] = [0; 64]
+        block(&old, &nonce, 0, &var out)
+        var i = 0
+        while i < 32 {
+            self.key[i] = out[i]
+            i += 1
+        }
+        var done = 0
+        var from = 32
+        var counter: UInt32 = 0
+        while done < into.len() {
+            if from == 64 {
+                counter = counter + 1
+                block(&old, &nonce, counter, &var out)
+                from = 0
+            }
+            into[done] = out[from]
+            done += 1
+            from += 1
+        }
+        wipe_bytes(&var out)
+        wipe_bytes(&var old)
+    }
+}

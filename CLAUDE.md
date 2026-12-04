@@ -91,7 +91,9 @@ drivers/           # userspace device drivers and the protocol packages their
                    # on it, interrupt-driven both ways, which holds the
                    # console claim while it serves and whose rings and
                    # thresholds are its build input `uartconfig`
-rt/common/         # `sosrt`: the SOS runtime, arch-free + role-free Saw
+rt/common/         # `sosrt`: the SOS runtime, arch-free + role-free Saw, and
+                   # the generator's crypto: `chacha`, `blake2s`, `drbg` (a
+                   # ChaCha20 generator over a BLAKE2s pool) and `wipe`
 rt/common_c/       # support.c — the arena accessors + word atomics, one copy
 rt/main/           # `sosmain`: the `_start` of a program written with `main`
                    # and the boot context `main` reads; a package opts in by
@@ -172,8 +174,11 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/pktring/`, `drivers/netdevproto/`, `drivers/hciproto/`,
 `drivers/wlanproto/`, `drivers/sockproto/`, `drivers/netstack/`,
 `drivers/netserve/`, `drivers/virtio/`, `tools/netpeer/` and `rt/common/`,
-the runtime's heap),
-which need no emulator and print nothing when they pass. Per profile it writes
+the runtime's heap and generator),
+which need no emulator and print nothing when they pass. A full run also
+compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails
+unless `sosrt.wipe.wipe` holds `store volatile`, which no test of a buffer's
+value can tell from a plain store. Per profile it writes
 a profile description (JSON) and calls `sosimage native`, then `sosimage board`
 on the profile's `hal/<profile>/board.toml`,
 then `sosimage package` once for

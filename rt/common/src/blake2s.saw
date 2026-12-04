@@ -1,0 +1,194 @@
+//! BLAKE2s (RFC 7693): digests of 1 to 32 bytes, keys of 0 to 32 bytes, and
+//! incremental `update` and `finalize`.
+//!
+//! The state is plain words and bytes. Every temporary that held a key or a
+//! message block is wiped before a function returns.
+
+import sosrt.wipe.{wipe_bytes, wipe_words}
+
+public static MAX_DIGEST_BYTES: Int = 32
+public static MAX_KEY_BYTES: Int = 32
+static BLOCK_BYTES: Int = 64
+
+static IV: [UInt32; 8] = [
+    0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
+    0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+]
+
+/// The message word schedule of RFC 7693 section 2.7's ten rounds.
+static SIGMA: [UInt8; 160] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+    7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+    2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+    13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+    10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+]
+
+/// A hash in progress: the chain value `h`, the 64-bit count of bytes
+/// compressed so far (`t`, low word first), the unprocessed bytes, and the
+/// digest length. The last block is held back until `finalize`, so a message
+/// that fills a block exactly still ends on a flagged one. The all-zero value
+/// is a hash that has not begun: `init` makes one.
+public struct Blake2s {
+    h: [UInt32; 8],
+    t: [UInt32; 2],
+    buf: [UInt8; 64],
+    buffered: Int,
+    outlen: Int,
+}
+
+func rotr(x: UInt32, n: UInt32) -> UInt32 {
+    (x >> n) | (x << (32 - n))
+}
+
+func load32(bytes: &[UInt8], at: Int) -> UInt32 {
+    (bytes[at] as UInt32) | ((bytes[at + 1] as UInt32) << 8) |
+        ((bytes[at + 2] as UInt32) << 16) | ((bytes[at + 3] as UInt32) << 24)
+}
+
+/// RFC 7693 section 3.1's mixing function on `v[a]`, `v[b]`, `v[c]` and
+/// `v[d]`.
+func mix(v: &var [UInt32; 16], a: Int, b: Int, c: Int, d: Int, x: UInt32,
+         y: UInt32) {
+    v[a] = v[a] &+ v[b] &+ x
+    v[d] = rotr(v[d] ^ v[a], 16)
+    v[c] = v[c] &+ v[d]
+    v[b] = rotr(v[b] ^ v[c], 12)
+    v[a] = v[a] &+ v[b] &+ y
+    v[d] = rotr(v[d] ^ v[a], 8)
+    v[c] = v[c] &+ v[d]
+    v[b] = rotr(v[b] ^ v[c], 7)
+}
+
+/// One round of the compression: the schedule row `s` picks the message
+/// words.
+func round(v: &var [UInt32; 16], m: &[UInt32; 16], s: Int) {
+    mix(&var v, 0, 4, 8, 12, m[SIGMA[s] as Int], m[SIGMA[s + 1] as Int])
+    mix(&var v, 1, 5, 9, 13, m[SIGMA[s + 2] as Int], m[SIGMA[s + 3] as Int])
+    mix(&var v, 2, 6, 10, 14, m[SIGMA[s + 4] as Int], m[SIGMA[s + 5] as Int])
+    mix(&var v, 3, 7, 11, 15, m[SIGMA[s + 6] as Int], m[SIGMA[s + 7] as Int])
+    mix(&var v, 0, 5, 10, 15, m[SIGMA[s + 8] as Int], m[SIGMA[s + 9] as Int])
+    mix(&var v, 1, 6, 11, 12, m[SIGMA[s + 10] as Int], m[SIGMA[s + 11] as Int])
+    mix(&var v, 2, 7, 8, 13, m[SIGMA[s + 12] as Int], m[SIGMA[s + 13] as Int])
+    mix(&var v, 3, 4, 9, 14, m[SIGMA[s + 14] as Int], m[SIGMA[s + 15] as Int])
+}
+
+extension Blake2s {
+    /// Begins a hash of `outlen` bytes (1 to 32) keyed with `key` (0 to 32
+    /// bytes, none for an unkeyed hash). The key, when there is one, is the
+    /// first block, padded with zeros.
+    public init(outlen: Int, key: &[UInt8]) -> Blake2s {
+        assert(outlen >= 1 && outlen <= 32, "blake2s: digest length")
+        assert(key.len() <= 32, "blake2s: key length")
+        var h = IV
+        h[0] = h[0] ^ 0x0101_0000 ^ ((key.len() as UInt32) << 8) ^
+            (outlen as UInt32)
+        var s = Blake2s(h: h, t: [0; 2], buf: [0; 64], buffered: 0,
+                        outlen: outlen)
+        var i = 0
+        while i < key.len() {
+            s.buf[i] = key[i]
+            i += 1
+        }
+        if key.len() != 0 {
+            s.buffered = BLOCK_BYTES
+        }
+        s
+    }
+
+    /// Compresses the buffered block (RFC 7693 section 3.2); `last` flags the
+    /// final one. The count `t` already includes it.
+    func compress(&var self, last: Bool) {
+        var m: [UInt32; 16] = [0; 16]
+        var i = 0
+        while i < 16 {
+            m[i] = load32(&self.buf, i * 4)
+            i += 1
+        }
+        var v: [UInt32; 16] = [0; 16]
+        i = 0
+        while i < 8 {
+            v[i] = self.h[i]
+            v[8 + i] = IV[i]
+            i += 1
+        }
+        v[12] = v[12] ^ self.t[0]
+        v[13] = v[13] ^ self.t[1]
+        if last {
+            v[14] = ~v[14]
+        }
+        var r = 0
+        while r < 10 {
+            round(&var v, &m, r * 16)
+            r += 1
+        }
+        i = 0
+        while i < 8 {
+            self.h[i] = self.h[i] ^ v[i] ^ v[i + 8]
+            i += 1
+        }
+        wipe_words(&var m)
+        wipe_words(&var v)
+    }
+
+    /// Adds `n` to the byte count, carrying into the high word.
+    func count(&var self, n: Int) {
+        let lo = self.t[0] &+ (n as UInt32)
+        if lo < self.t[0] {
+            self.t[1] = self.t[1] &+ 1
+        }
+        self.t[0] = lo
+    }
+
+    /// Hashes `data` in.
+    public func update(&var self, data: &[UInt8]) {
+        var i = 0
+        while i < data.len() {
+            if self.buffered == BLOCK_BYTES {
+                self.count(BLOCK_BYTES)
+                self.compress(false)
+                self.buffered = 0
+            }
+            self.buf[self.buffered] = data[i]
+            self.buffered += 1
+            i += 1
+        }
+    }
+
+    /// Ends the hash: writes the digest to the front of `out` and wipes the
+    /// state, which `init` must begin again before it is used.
+    public func finalize(&var self, out: &var [UInt8]) {
+        assert(out.len() >= self.outlen, "blake2s: output too short")
+        self.count(self.buffered)
+        var i = self.buffered
+        while i < BLOCK_BYTES {
+            self.buf[i] = 0
+            i += 1
+        }
+        self.compress(true)
+        i = 0
+        while i < self.outlen {
+            let word = self.h[i / 4]
+            out[i] = UInt8.from(truncating: word >> (((i % 4) * 8) as UInt32))
+            i += 1
+        }
+        wipe_words(&var self.h)
+        wipe_bytes(&var self.buf)
+        self.buffered = 0
+    }
+}
+
+/// `out.len()` bytes (1 to 32) of the hash of `first` then `second`, keyed
+/// with `key`.
+public func hash(out: &var [UInt8], key: &[UInt8], first: &[UInt8],
+                 second: &[UInt8]) {
+    var s = Blake2s(outlen: out.len(), key: &key)
+    s.update(&first)
+    s.update(&second)
+    s.finalize(&var out)
+}
