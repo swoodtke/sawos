@@ -5,7 +5,8 @@ import std.directory.{Directory}
 import std.path.{Path}
 import sosimage.failure.{BuildError}
 import sosimage.flash.{check_in_place, elf_symbols, flash_image}
-import sosimage.hotiram.{HotList, check_hot, hot_chosen, hot_scripts, parse_hot_list}
+import sosimage.board.{Board}
+import sosimage.hotiram.{HotPlan, hot_report, plan_hot}
 import sosimage.image.{BLOB_ALIGN, ImageSpec}
 import sosimage.profile.{Profile}
 import sosimage.kernel.{KernelFacts}
@@ -87,7 +88,16 @@ public struct Linked {
     flash: String
     used: Int
     end: Int
+    /// A line for each hot path region the image has: `hot NAME used=U
+    /// window=W dram_left=L`, the bytes the region's output section takes, the
+    /// bytes the region has, and the bytes of the RAM range it grows out of
+    /// that remain after the kernel's `.bss` (the last when the region
+    /// gives one).
+    hot: Vector<String>
 }
+
+@synthesize
+extension Linked: ExplicitCopy {}
 
 /// Stitches and links the image `spec` describes.
 ///
@@ -110,17 +120,6 @@ public func link(profile: &Profile, spec: &ImageSpec) -> Result<Linked, BuildErr
         try write_lines("{spec.staging}/image_slots.ld", &symbols)
         try write_lines("{spec.staging}/image_slot_sections.ld", &sections)
     }
-    var hot = HotList(names: Vector<String>(), kibs: Vector<Int>(), symbols: Vector<String>(),
-                      owners: Vector<Int>(), optional: Vector<Bool>())
-    var hot_chosen_groups = Vector<Bool>()
-    if not profile.hot_iram_list.is_empty() {
-        let text = try read_text(profile.hot_iram_list)
-        hot = try parse_hot_list(text, profile.hot_iram_list)
-        hot_chosen_groups = try hot_chosen(try profile.hot_value(), &hot)
-        let (symbols, sections) = hot_scripts(&hot, &hot_chosen_groups)
-        try write_lines("{spec.staging}/hot_iram.ld", &symbols)
-        try write_lines("{spec.staging}/hot_iram_sections.ld", &sections)
-    }
     var objects = Vector<String>()
     var u = 0
     while u < profile.native.len() {
@@ -132,6 +131,7 @@ public func link(profile: &Profile, spec: &ImageSpec) -> Result<Linked, BuildErr
         u = u + 1
     }
     try! objects.push(spec.kernel)
+    var hot = try hot_plan(&profile, &objects, spec.staging, spec.name)
     if not spec.asm.is_empty() {
         try! objects.push(try assemble(&profile, spec.asm, "{spec.staging}/payload.o", "the payload"))
     }
@@ -182,14 +182,15 @@ public func link(profile: &Profile, spec: &ImageSpec) -> Result<Linked, BuildErr
         try check_slab_region(spec.name, &symbols, &plan)
     }
 
-    if hot.names.len() > 0 {
+    var hot_lines = Vector<String>()
+    if let placed = hot.take() {
         let linked = try read_file(spec.output)
         let symbols = try elf_symbols(&linked, "{spec.name}'s linked image")
-        try check_hot(&hot, &hot_chosen_groups, &symbols, "{spec.name}'s linked image")
+        hot_lines = try hot_report(&placed, &symbols, "{spec.name}'s linked image")
     }
 
     guard let wanted = spec.flash else {
-        return Linked(elf: spec.output, flash: "", used: 0, end: 0)
+        return Linked(elf: spec.output, flash: "", used: 0, end: 0, hot: move hot_lines)
     }
     guard let layout = profile.flash else {
         return BuildError(message: "{spec.name} asks for a flash image, and the profile has no flash layout")
@@ -201,8 +202,27 @@ public func link(profile: &Profile, spec: &ImageSpec) -> Result<Linked, BuildErr
         try check_in_place(spec.name, &symbols, &made.image, &layout)
     }
     try write_file(wanted.output, made.image)
-    return Linked(elf: spec.output, flash: wanted.output, used: made.used, end: made.end)
+    return Linked(elf: spec.output, flash: wanted.output, used: made.used, end: made.end,
+                  hot: move hot_lines)
 }
+
+/// The hot path of the kernel linked from `objects`, planned for the board the
+/// profile names and written into `staging` (`sosimage.hotiram.plan_hot`) at
+/// the profile's `hot` value, or the board's default. A profile with no `hot`
+/// places nothing, and neither does a board without `[hot]`: no plan, which is
+/// a board's own state and not a failure.
+func hot_plan(profile: &Profile, objects: &Vector<String>, staging: String,
+              name: String) -> Result<HotPlan?, BuildError> {
+    if profile.hot_board.is_empty() {
+        return None
+    }
+    let board = try Board.parse(try read_text(profile.hot_board), profile.hot_board)
+    if not board.has_hot {
+        return None
+    }
+    return try plan_hot(&board, profile.hot_value, &objects, staging, name)
+}
+
 
 /// Assembles `source` to `object` for the profile's target.
 func assemble(profile: &Profile, source: String, object: String,

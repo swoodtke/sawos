@@ -20484,12 +20484,12 @@ def _stitch_regions(case, arch, clang):
     return stub_o
 
 
-def _write_image_slots(arch, children, staging, hot="none"):
+def _write_image_slots(arch, children, staging):
     """Write the two files a slotted board's kernel script INCLUDEs for an
     image with `children` children into `staging`, as the image builder does
     (`tools/sosimage/src/layout.saw`'s `image_slots`): root's slot and
     `DROM_FLASH`, the end of the slot range, then a section per child at its
-    slot; and the hot path's two pieces at the key `hot`. Returns `staging`, the directory the linker is told to look in."""
+    slot. Returns `staging`, the directory the linker is told to look in."""
     first, total, count = arch["slots"]
     if children > count:
         raise ToolError(f"the image has {children} processes besides root, "
@@ -20513,14 +20513,37 @@ def _write_image_slots(arch, children, staging, hot="none"):
                     f"    ASSERT(SIZEOF(.childimg{i}) <= {slot_len:#x}, "
                     f"\"image_slot_sections.ld: child {i}'s image does not "
                     "fit its slot\")\n")
-    # The hot path's two pieces for the key `hot`, as the image builder
-    # writes them.
-    symbols, sections = _hot_iram_pieces(hot)
-    with open(os.path.join(staging, "hot_iram.ld"), "w") as f:
-        f.write(symbols)
-    with open(os.path.join(staging, "hot_iram_sections.ld"), "w") as f:
-        f.write(sections)
     return staging
+
+
+def _write_hot_pieces(builder, hal, value, staging, objects):
+    """Write the hot path's script pieces for the board in `hal/<hal>` at the
+    `hot` key `value` (None for the board's default) into `staging`, with the
+    image builder, sized from the `objects` the kernel is linked from."""
+    _run_sosimage(builder, ["hot", os.path.join(HAL_DIR, hal, "board.toml"),
+                            value or "", staging, *objects])
+
+
+def _hot_lines(printed):
+    """The hot path's regions in what the image builder printed, a
+    (name, bytes used, bytes the region has, DRAM left or None) for each."""
+    regions = []
+    for found in re.finditer(r"^hot (\w+) used=(\d+) window=(\d+)"
+                             r"(?: dram_left=(\d+))?$", printed, re.M):
+        left = found.group(4)
+        regions.append((found.group(1), int(found.group(2)),
+                        int(found.group(3)),
+                        None if left is None else int(left)))
+    return regions
+
+
+def _board_hot_default(hal):
+    """The `hot` key's value `hal/<hal>/board.toml` gives an image that
+    states none (`[hot] default`)."""
+    import tomllib
+
+    with open(os.path.join(HAL_DIR, hal, "board.toml"), "rb") as f:
+        return tomllib.load(f)["hot"]["default"]
 
 
 def _check_drom(elf, name, arch):
@@ -23597,10 +23620,16 @@ ESP32S3_MAGIC = 0xAEDB041D
 # The S3's default build keys: the ROM's clock, the console's stall count
 # off, the PSRAM command layer's own build, not its fault build, the
 # `esp32s3` board, not `esp32s3-r8`, the flash as the ROM reads it, the
-# console at the ROM's baud rate, the kernel stamping nothing, and the `core`
-# group of the kernel's hot path linked in IRAM (the `hot` key).
-ESP32S3_DEFAULT_KEYS = ("rom", False, False, False, "rom", "rom", "off",
-                        "core")
+# console at the ROM's baud rate, and the kernel stamping nothing. A key set
+# may add an eighth, the `hot` key's value; without one the board's default
+# stands (`[hot] default`).
+ESP32S3_DEFAULT_KEYS = ("rom", False, False, False, "rom", "rom", "off")
+
+
+def _key_hot(key):
+    """The `hot` key's value a set of build keys states, or None when it
+    states none and the board's default stands."""
+    return key[7] if len(key) > 7 else None
 
 # The `xtal40` clock line as the emulator prints it, in two parts around
 # its two measured speeds, which follow host time and are not asserted.
@@ -23682,8 +23711,8 @@ def _esp32s3_module_paths(key):
     """The S3 kernel's module paths at the build keys `key`, (clock, whether
     the console counts its stalls, whether the PSRAM's command layer is its
     fault build, whether the board is `esp32s3-r8`, the flash key, the
-    console key, the profile key and the hot key, the groups of the kernel's
-    hot path linked in IRAM): `_esp32s3_smoke` says what each is. The `esp32s3-r8` board's `hal` is its
+    console key and the profile key, and the hot key, which is no module's):
+    `_esp32s3_smoke` says what each is. The `esp32s3-r8` board's `hal` is its
     facade, which reaches the S3 HAL as `s3hal`."""
     clock, stall, r8, flash, console, prof = (key[0], key[1], key[3], key[4],
                                               key[5], key[6])
@@ -23706,118 +23735,7 @@ def _esp32s3_module_paths(key):
             f"s3dbias={os.path.join(s3_hal, 'dbias', 'src')}",
             "s3stall=" + os.path.join(
                 keys_dir, "stall-on" if stall else "stall-off"),
-            f"s3prof={os.path.join(keys_dir, 'prof-' + prof)}",
-            f"s3hot={os.path.join(keys_dir, 'hot-' + key[7])}"]
-
-
-# The kernel's functions a round trip runs, in groups, which an image links
-# into IRAM when its `hot` key names the group: `hot-iram.txt`, whose format
-# the header of that file gives. The image builder writes the pieces of the
-# kernel's script that grow IRAM and place them (`sosimage.hotiram`); this
-# file is the runner's reading of the same list, for the groups' sizes.
-S3_HOT_IRAM_LIST = os.path.join(HAL_DIR, "xtensa-esp32s3", "kernel",
-                                "hot-iram.txt")
-
-
-def _hot_iram_groups():
-    """`S3_HOT_IRAM_LIST`'s groups, in file order, as (name, KiB, symbols),
-    each symbol (name, whether the list lets a kernel lack it)."""
-    groups = []
-    with open(S3_HOT_IRAM_LIST) as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith("# group:"):
-                name, kib = line[len("# group:"):].split()
-                groups.append((name, int(kib), []))
-            elif line and not line.startswith("#"):
-                groups[-1][2].append((line[2:].strip(), True)
-                                     if line.startswith("? ")
-                                     else (line, False))
-    if not groups:
-        raise ToolError(f"{S3_HOT_IRAM_LIST} lists no group")
-    return groups
-
-
-def _hot_iram_chosen(value):
-    """The groups the `hot` key's `value` names, as the builder reads it:
-    none for `none`, every one for `all`, else group names joined by `-`."""
-    groups = _hot_iram_groups()
-    if value == "none":
-        return []
-    if value == "all":
-        return groups
-    names = value.split("-")
-    unknown = [n for n in names if n not in [g[0] for g in groups]]
-    if unknown:
-        raise ToolError(f"the hot key `{value}` names no group "
-                        f"{', '.join(unknown)}; the groups are "
-                        f"{', '.join(g[0] for g in groups)}")
-    return [g for g in groups if g[0] in names]
-
-
-def _ld_pattern(name):
-    """`name` as a linker script pattern that matches only itself: each
-    character a pattern would read as its own is escaped
-    (`sosimage.hotiram`'s `glob`)."""
-    return "".join("\\" + c if c in "\\[]*?" else c for c in name)
-
-
-def _hot_iram_pieces(value):
-    """The two pieces of `esp32s3.ld` the `hot` key's `value` chooses, as the
-    image builder writes them (`sosimage.hotiram`), for the runner's own
-    image path: (`hot_iram.ld`'s text, `hot_iram_sections.ld`'s)."""
-    chosen = _hot_iram_chosen(value)
-    kib = sum(g[1] for g in chosen)
-    sections = "".join(
-        f"        *(\".literal.{_ld_pattern(n)}\" "
-        f"\".text.{_ld_pattern(n)}\")\n"
-        for g in chosen for n, _optional in g[2])
-    return (f"/* GENERATED by tools/sos_runner.py */\n"
-            f"HOT_IRAM_BYTES = {kib * 1024:#x};\n",
-            "/* GENERATED by tools/sos_runner.py */\n" + sections)
-
-
-def _check_hot_iram(elf, value):
-    """Hold a kernel linked at the `hot` key `value` to the list, as the
-    image builder does (`sosimage.hotiram.check_hot`): every function of a
-    chosen group but the list's optional ones is a symbol of `elf`, and each
-    symbol there is inside `_iram_start` to `_iram_end`."""
-    with open(elf, "rb") as f:
-        data = f.read()
-    symbols = {}
-    for name, addr, _kind, _shndx in _elf32_symbols(data,
-                                                    _elf32_sections(data)):
-        symbols.setdefault(name, addr)
-    lo, hi = symbols["_iram_start"], symbols["_iram_end"]
-    bad = []
-    for group, _kib, names in _hot_iram_chosen(value):
-        for name, optional in names:
-            if name not in symbols:
-                if not optional:
-                    bad.append(f"group {group}: {name} is no symbol of the "
-                               "link")
-            elif not lo <= symbols[name] <= hi:
-                bad.append(f"group {group}: {name} is at "
-                           f"{symbols[name]:#x}, outside IRAM")
-    if bad:
-        raise ToolError(f"{elf} does not hold the hot path's list "
-                        f"({len(bad)} functions): {'; '.join(bad[:5])}")
-
-
-def _hot_iram_use(elf):
-    """How much of IRAM a linked kernel uses and has: (bytes used, bytes of
-    the window, bytes of DRAM left), from its linker symbols. The window is
-    `S3_IRAM`'s 16 KiB and what the `hot` key added (`HOT_IRAM_BYTES`)."""
-    with open(elf, "rb") as f:
-        data = f.read()
-    symbols = {}
-    for name, value, _kind, _shndx in _elf32_symbols(data,
-                                                     _elf32_sections(data)):
-        symbols.setdefault(name, value)
-    added = symbols.get("HOT_IRAM_BYTES", 0)
-    used = symbols["_iram_end"] - symbols["_iram_start"]
-    dram_end = 0x3FC8C000 + 144 * 1024
-    return used, 16 * 1024 + added, dram_end - symbols["_bss_end"]
+            f"s3prof={os.path.join(keys_dir, 'prof-' + prof)}"]
 
 
 def _esp32s3_profile(clang, lld, blade, key, build):
@@ -23851,7 +23769,10 @@ def _esp32s3_profile(clang, lld, blade, key, build):
                          "count": arch["slots"][2]}},
         blade=blade)
     profile["board_link_args"] = list(ESP32S3_BOARD_LINK_ARGS)
-    profile["hot_iram"] = {"list": S3_HOT_IRAM_LIST, "module": "s3hot"}
+    hal = ESP32S3_R8_ARCH["name"] if key[3] else "xtensa-esp32s3"
+    profile["hot"] = {"board": os.path.join(HAL_DIR, hal, "board.toml")}
+    if _key_hot(key) is not None:
+        profile["hot"]["value"] = _key_hot(key)
     _write_json(path, profile)
     return path
 
@@ -24145,15 +24066,13 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         its board is `esp32s3-r8` (`board`, `"r8"`), its flash key
         (`flash_key`, `rom` unless a case says otherwise) and its console
         key (`console`, `rom` unless a case says otherwise), its profile key
-        (`prof`, `off`) and its hot key (`hot`: the default's, `core`, for a
-        kernel that is the shipping one or boots like it, and `none` for a
-        harness kernel, which does not hold the functions the list names)."""
+        (`prof`, `off`) and its hot key (`hot`: None, the board's default,
+        for a kernel that is the shipping one or boots like it, and `none` for
+        a harness kernel, which does not hold the functions the lists name)."""
         hot = case.get("hot")
-        if hot is None:
-            hot = (ESP32S3_DEFAULT_KEYS[7]
-                   if os.path.basename(case.get("src", "")) in (
-                       "main.saw", "stack_peak.saw", "psram_stress.saw")
-                   else "none")
+        if hot is None and os.path.basename(case.get("src", "")) not in (
+                "main.saw", "stack_peak.saw", "psram_stress.saw"):
+            hot = "none"
         return (case.get("clock", "rom"), bool(case.get("console_stall")),
                 bool(case.get("psram_fault")), case.get("board") == "r8",
                 case.get("flash_key", "rom"), case.get("console", "rom"),
@@ -24166,15 +24085,14 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         clock, stall, fault, r8, flash, console, prof, hot = key
         board = ESP32S3_R8_ARCH if r8 else arch
         if (clock, stall, fault, flash, console, prof, hot) == (
-                "rom", False, False, "rom", "rom", "off",
-                ESP32S3_DEFAULT_KEYS[7]):
+                "rom", False, False, "rom", "rom", "off", None):
             return board
         tag = (f"{board['build_tag']}-{clock}" + ("-stall" if stall else "")
                + ("-fault" if fault else "")
                + (f"-flash-{flash}" if flash != "rom" else "")
                + (f"-console-{console}" if console != "rom" else "")
                + (f"-prof-{prof}" if prof != "off" else "")
-               + (f"-hot-{hot}" if hot != ESP32S3_DEFAULT_KEYS[7] else ""))
+               + (f"-hot-{hot}" if hot is not None else ""))
         return dict(board, build_tag=tag)
 
     def case_arch(case):
@@ -24297,7 +24215,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                                     f"{load:#x}")
 
     def flash_image(name, objs, children, board=False, check=True,
-                    hot="none"):
+                    hot=None, r8=False):
         """Link, then write each loadable segment into a 4 MiB flash image at
         its load address's flash offset (ABI.md §1e), and check the
         direct-boot magic is really there and byte 0 is not an esptool
@@ -24315,11 +24233,14 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         flash = os.path.join(s3_build, f"{name}.{tag}.bin")
         board_args = ["--defsym=_sos_semihosting=0"] if board else []
         slots = _write_image_slots(arch, children,
-                                   os.path.join(s3_build, f"{name}.slots"),
-                                   hot)
+                                   os.path.join(s3_build, f"{name}.slots"))
+        hal = ESP32S3_R8_ARCH["name"] if r8 else "xtensa-esp32s3"
+        _write_hot_pieces(packager, hal, hot, slots, objs)
         _run([lld, "-T", os.path.join(s3_hal, "kernel", "esp32s3.ld"),
               "--gc-sections", "-L", slots, *board_args, "-o", elf, *objs])
-        _check_hot_iram(elf, hot)
+        hot_printed[name] = _run_sosimage(
+            packager, ["hot-check", os.path.join(HAL_DIR, hal, "board.toml"),
+                       hot or "", elf])
         with open(elf, "rb") as f:
             data = f.read()
         phoff, = struct.unpack_from("<I", data, 28)
@@ -29128,9 +29049,10 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     process_cases += [on_r8(case) for case in process_cases
                       if case["name"] not in r8_left_out]
     # Cases at the hot key `all`: the shipping kernel with every group of
-    # `hot-iram.txt` linked into IRAM, so a stale entry in any group fails the
-    # link of these (the default key places none), and the paths they take
-    # run from IRAM. The gate's own cases, by name, on both boards.
+    # `kernel/hot.txt` and the HAL's list linked into IRAM, so a stale entry in
+    # any group fails the link of these (the board's default places `core`
+    # alone), and the paths they take run from IRAM. The gate's own cases, by
+    # name, on both boards.
     hot_cases = [dict(by_name[n], name=f"{n}_hot", hot="all")
                  for n in ("thread_basics", "pipe_pingpong",
                            "process_lifecycle", "death_record")]
@@ -29325,11 +29247,6 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                   f"{variant(case)[6]!r}; known: {', '.join(prof_keys)}"
                   f"{RESET}", file=sys.stderr)
             return 2
-        try:
-            _hot_iram_chosen(variant(case)[7])
-        except ToolError as e:
-            print(f"{RED}{case['name']}: {e}{RESET}", file=sys.stderr)
-            return 2
     # A smoke run builds nothing for a board-only case; its row says why.
     if emit is None:
         built = [c for c in cases if not c.get("board_only")]
@@ -29352,6 +29269,9 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     # process's package (`packager`) on the runner's own image path too.
     python_path = _python_builder()
     builder = None
+    # What the image builder printed for each case's image, which carries the
+    # hot path's regions (`_hot_lines`).
+    hot_printed = {}
     try:
         blade_bin = _build_blade(s3_build)
         _link_sawlang()
@@ -29559,13 +29479,14 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             if not found:
                 raise ToolError(f"{name}: the image builder did not say how "
                                 f"much of the flash image it placed:\n{printed}")
+            hot_printed[name] = printed
             return (elf[:-len(".elf")] + ".flash.bin", int(found.group(1)),
                     int(found.group(2))), elf
         elf = os.path.join(s3_build, f"{name}.{tag}.elf")
         if python_path:
             return flash_image(name, case_objs(case), _child_count(case),
                                board=board, check=check,
-                               hot=variant(case)[7]), elf
+                               hot=variant(case)[7], r8=variant(case)[3]), elf
         key = variant(case)
         failure = kernel_failures[(case["src"], key)]
         if failure is not None:
@@ -29587,6 +29508,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         if not found:
             raise ToolError(f"{name}: the image builder did not say how much "
                             f"of the flash image it placed:\n{printed}")
+        hot_printed[name] = printed
         return (flash, int(found.group(1)), int(found.group(2))), elf
 
     def case_objs(case):
@@ -29628,12 +29550,14 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         print(f"  flash key {variant(case)[4]}")
         print(f"  console key {variant(case)[5]}")
         print(f"  profile key {variant(case)[6]}")
-        elf = os.path.join(arch_dirs(variant_arch(variant(case)))["build"],
-                           "images", case["name"], f"{case['name']}.elf")
-        if os.path.exists(elf):
-            used, window, dram_left = _hot_iram_use(elf)
-            print(f"  hot key {variant(case)[7]}: IRAM {used} of {window} "
-                  f"bytes, kernel DRAM {dram_left} bytes left")
+        stated = variant(case)[7]
+        for region, used, window, dram_left in _hot_lines(
+                hot_printed.get(case["name"], "")):
+            hal = ESP32S3_R8_ARCH["name"] if variant(case)[3] else arch["name"]
+            print(f"  hot key {stated or _board_hot_default(hal)}: "
+                  f"{region.upper()} {used} of {window} bytes"
+                  + (f", kernel DRAM {dram_left} bytes left"
+                     if dram_left is not None else ""))
         print(f"  sha256 {hashlib.sha256(image).hexdigest()}")
         print(f"  console {console_baud(variant(case)[5])} baud 8N1: open "
               "the capture at this rate")
@@ -29780,6 +29704,8 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                 roots += ["-u", "sos_psram_mutant"]
             slots = _write_image_slots(
                 arch, 0, os.path.join(s3_build, f"{name}.slots"))
+            _write_hot_pieces(packager, "xtensa-esp32s3", "none", slots,
+                              [obj])
             _run([lld, "-T", script, "--gc-sections", "-L", slots, *roots,
                   "--entry=sos_psram_bringup", "-o", elf, obj])
             check_iram(obj, elf)
@@ -30664,13 +30590,16 @@ def _product_rows_esp32s3(scratch, builder_before):
                       for path in built["module_paths"]
                       if path.startswith(("s3clock=", "s3flash=",
                                           "s3stall=", "s3console=",
-                                          "s3prof=", "s3hot=")))
+                                          "s3prof=")))
         want = sorted(os.path.relpath(path.split("=", 1)[1], REPO_ROOT)
                       for path in _esp32s3_module_paths(
                           ESP32S3_DEFAULT_KEYS)
                       if path.startswith(("s3clock=", "s3flash=",
                                           "s3stall=", "s3console=",
-                                          "s3prof=", "s3hot=")))
+                                          "s3prof=")))
+        if "value" in built.get("hot", {}):
+            return (f"the product's S3 profile states the hot key "
+                    f"{built['hot']['value']!r}: the board's default stands")
         if keys != want or built.get("kernel_c_args"):
             return (f"the product's S3 profile is at the keys {keys} with "
                     f"{built.get('kernel_c_args')!r}, not the default's "
@@ -31005,9 +30934,9 @@ def main():
     parser.add_argument("--hot", metavar="VALUE",
                         help="with --emit-flash: the hot key the image is "
                              "built with, in place of the case's own: "
-                             "`core`, the default, `none`, `all`, or groups of "
-                             "hal/xtensa-esp32s3/kernel/hot-iram.txt joined "
-                             "by `-` (hal/xtensa-esp32s3/ABI.md §14j)")
+                             "the board's default (`core`), `none`, `all`, or "
+                             "groups of kernel/hot.txt joined by `-` "
+                             "(hal/xtensa-esp32s3/ABI.md §14j)")
     args = parser.parse_args()
 
     if args.full and args.board == "esp32c3":

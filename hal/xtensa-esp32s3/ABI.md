@@ -3818,37 +3818,57 @@ reads do the same (`TIMED_STRIDE`). The emulator has no cache model, so what
 a 32-byte line does to a fill is shown only by the part's `psram_stress` run
 (§17g).
 
-**The hot key** is `s3hot` (`keys/hot-*/`; the case key `"hot"`, `--emit-flash
-CASE --hot VALUE`, or an image's `[keys]`). It places kernel functions in IRAM,
-where a fetch never goes through the instruction cache. Its value is `core`
-(the default), `none`, `all`, or the names of groups of `kernel/hot-iram.txt`
-joined by `-` in the list's order (`core-waiters`); the board lists the values
-an image may state, each a directory of `keys/` that holds an empty module, since no
-code of the kernel reads the key: every combination of the groups but the
-whole, which `all` spells. The file lists the kernel functions a warm
-`ipc_profile` trip runs, in four groups (`core`, `waiters`, `delivery`,
-`pipes`), each with the KiB of IRAM it adds to the window; its header says how
-to regenerate it.
+**The hot key** is `hot` (the case key `"hot"`, `--emit-flash CASE --hot
+VALUE`, or an image's `[keys]`). It places kernel functions in IRAM, where a
+fetch never goes through the instruction cache. It is no module's key: the
+board's `[hot]` table (`board.toml`) describes the placement and the key's
+value picks the groups. Its value is `none`, `all`, or the names of groups
+joined by `-` in the order the region lists them (`core-waiters`); the values
+are derived from the region's groups, not listed: every combination of the
+groups but the whole, which `all` spells. An image that states none has the
+table's `default`, `core`.
+
+The functions are in two lists. `kernel/hot.txt` of the tree names the
+groups (`core`, `waiters`, `delivery`, `pipes`) and the kernel functions a
+warm `ipc_profile` trip runs that every board shares; this HAL's
+`kernel/hot.txt` (the table's `list`) adds the copies, the FP helpers and the
+C leaves, under the same group names, and the PSRAM board's
+(`../xtensa-esp32s3-r8/kernel/hot.txt`) names the FP helpers by the module its
+kernel reaches this HAL as, `s3hal`. The builder merges them group by group
+and sorts each group's symbols bytewise, so a function's place does not depend
+on the file that lists it. A symbol listed twice, or a HAL's group the shared
+list lacks, is refused naming the file and line. The shared list's header says
+how to regenerate it.
 
 The key is the image builder's (`tools/sosimage/src/hotiram.saw`, which reads
-the list the profile names), so every image the builder links, the runner's
-cases, a hand-written image and a product's `sosimage flash` alike, takes the
-same list. At link time it writes, into the image's staging directory, the two
-pieces `esp32s3.ld` INCLUDEs: `hot_iram.ld` assigns `HOT_IRAM_BYTES`, the
-chosen groups' KiB, which grows IRAM past the 16 KiB the vectors and the trap
-path have and moves the kernel's DRAM that many bytes higher (IRAM and DRAM are
-one SRAM seen through two buses, §3a, so the grown window takes the DRAM that
-was its twin, and the process regions, which begin where the kernel's DRAM
-ended, do not move); `hot_iram_sections.ld` takes each function's `.text.` and
-`.literal.` input sections into the `.iram` output section, behind the trap
-path. An overflow of either memory is the linker's error, naming the region.
-At `none` the pieces add nothing and the link is the layout without the key.
+the board file the profile names), so every image the builder links, the
+runner's cases, a hand-written image and a product's `sosimage flash` alike,
+takes the same lists. At link time it writes, into the image's staging
+directory, the two pieces `esp32s3.ld` INCLUDEs for the table's `iram` region:
+`hot_iram.ld` assigns `HOT_IRAM_BYTES`, the chosen groups' growth, which grows
+IRAM past the 16 KiB the vectors and the trap path have and moves the
+kernel's DRAM that many bytes higher (IRAM and DRAM are one SRAM seen through
+two buses, §3a, so the grown window takes the DRAM that was its twin, and the
+process regions, which begin where the kernel's DRAM ended, do not move);
+`hot_iram_sections.ld` takes each function's `.text.` and `.literal.` input
+sections into the `.iram` output section, behind the trap path. A group's
+growth is computed, not written: the sum of its functions' input sections in
+the objects the kernel links (the kernel object and the profile's native
+units), each rounded up to 4 bytes, rounded up to the region's `grain`; the
+region grows by the sum over its chosen groups. A kernel with more code in a
+group, the stamps' for one, therefore asks for the room it needs. The
+region's base and length are also in the script (`HOT_IRAM_BASE`,
+`HOT_IRAM_LEN`), and `sosimage board` holds the two to the table. An overflow
+of the region's `limit` or of the kernel's DRAM is the builder's error,
+naming the region; one of either memory the linker would reach is the
+linker's, naming its region. At `none` the pieces add nothing and the link is
+the layout without the key.
 
 **The default** is `core`: every image the builder links and every case of the
 runner whose kernel is the shipping entry (`kernel/main.saw`) has the `core`
 group in IRAM unless it states another value, and so does the template
 product's board image. A harness kernel (`tests/xtensa/*.saw` and the like),
-which is not the shipping kernel and lacks functions the list names, is built
+which is not the shipping kernel and lacks functions the lists name, is built
 at `none`. The warm instruction-cache fills of an IPC round trip are none with
 `core` in IRAM and the cache at 32 KiB (the model, `ipc_profile`), so the other
 groups add only to the first trips. To measure an image without it, build it
@@ -3856,16 +3876,17 @@ at `none`: `--emit-flash CASE --hot none`, the case key `"hot": "none"`, or
 `[keys] hot = "none"` in an image's description.
 
 **The list stays honest.** After the link the builder reads the ELF's symbol
-table and holds each function of a chosen group to being a symbol inside
-`_iram_start` to `_iram_end` (`check_hot`; the linker's own expressions see
-only global symbols, and most of these functions are local). The build fails
-with `NAME's linked image does not hold the hot path's list (N functions):
-group G: FUNCTION is no symbol of the link` for a function the kernel no
-longer has, and `group G: FUNCTION is at 0x..., outside IRAM (0x... to
-0x...)` for one that did not land in IRAM, naming the first five. The check
-is in every image the builder links that names a group, a product's
-included. A function the list lacks is not an error: it stays in flash and
-costs speed.
+table and holds each function of a chosen group to being a symbol inside its
+region's `_iram_start` to `_iram_end` (`check_hot`; the linker's own
+expressions see only global symbols, and most of these functions are local).
+The build fails with `NAME's linked image does not hold the hot path's list (N
+functions): group G: FUNCTION is no symbol of the link` for a function the
+kernel no longer has, and `group G: FUNCTION is at 0x..., outside the region
+iram (0x... to 0x...)` for one that did not land in IRAM, naming the first
+five. The check is in every image the builder links that names a group, a
+product's included. A function the lists lack is not an error: it stays in
+flash and costs speed. The `?` entries are the only ones a kernel may lack:
+the stamps' and the entries of the dispatch that an inlining can remove.
 The smoke links the shipping kernel at `all` in the `_hot` cases, so a stale
 entry in any group fails there, not only in `core`.
 

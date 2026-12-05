@@ -47,7 +47,9 @@ is one of the gate's profiles (`sos_runner.ARCHES`) or the ESP32-S3
 naming the board. The S3's profile is written at its default build keys
 (`sos_runner.ESP32S3_DEFAULT_KEYS`), and for every command `sosimage build`
 and `flash` compile an image's kernel at each key its `[keys]` states
-instead, refusing a key or a value the board's `board.toml` does not list.
+instead, refusing a key or a value the board's `board.toml` does not list;
+its `hot` key has no module, and the profile carries its value to the link,
+where the board's `[hot]` default stands for an image that states none.
 
 A refusal prints `error: ` and its reason on standard error and exits 1; a
 command line this file does not take exits 2.

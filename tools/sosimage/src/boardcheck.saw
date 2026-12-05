@@ -17,6 +17,11 @@
 //!   own, `KERNEL_MODULES`); a flash whose length, bus windows, window
 //!   length, root's slot or slot range differ from the profile's layout, or a
 //!   flash on one side only;
+//! - against the hot path's lists and the linker script, on a board with a
+//!   `[hot]`: a profile that does not name this description, a list that
+//!   cannot be read or merged (`sosimage.hotiram`), regions that do not hold
+//!   exactly the lists' groups, and a region whose base or length is not the
+//!   script's `HOT_NAME_BASE` or `HOT_NAME_LEN`;
 //! - against the linker script, on an in-place board: a `[flash]` whose base
 //!   is not 0, where the flash image starts; a length other than the
 //!   script's `FLASH_BYTES`, bus bases other than its `FLASH_IBUS` and
@@ -42,6 +47,7 @@ import sosimage.board.{Board, key_of_module}
 import sosimage.build.{build_kernel, ensure_directory}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
+import sosimage.hotiram.{capitals, read_hot_list}
 import sosimage.kernel.{exported_words}
 import sosimage.profile.{Profile}
 import sosimage.tool.{read_text, write_lines}
@@ -160,7 +166,45 @@ public func check_board(board: &Board, profile: &Profile, facts: &HalFacts,
     if board.flash != None {
         try check_script(&board, &profile)
     }
+    try check_hot_path(&board, &profile, sawos)
     try check_hal(&board, &facts)
+    return
+}
+
+/// The `[hot]` of a board, held to the profile and to the linker script: the
+/// profile names this board's description, the lists read and merge, the
+/// regions hold exactly the lists' groups, and each region's base and length
+/// are the script's `HOT_NAME_BASE` and `HOT_NAME_LEN`. A board with no `[hot]`
+/// has no profile `hot` either.
+func check_hot_path(board: &Board, profile: &Profile, sawos: String) -> Result<Void, BuildError> {
+    let file = board.file
+    if not board.has_hot {
+        if not profile.hot_board.is_empty() {
+            return BuildError(message: "{file}: the board has no [hot], and the profile places a hot path from {profile.hot_board}")
+        }
+        return
+    }
+    if profile.hot_board.is_empty() {
+        return BuildError(message: "{file}: the board has a [hot], and the profile has no `hot`")
+    }
+    let named = try canonical(profile.hot_board, "{file}: the profile's `hot` board")
+    let own = try canonical(file, "{file}")
+    if not named.equals(own) {
+        return BuildError(message: "{file}: the profile's `hot` names the board description {named}, not this one")
+    }
+    let root = try canonical(sawos, "{file}: the tree {sawos}")
+    let _ = try read_hot_list(&board, root)
+    let script = profile.linker_script
+    let text = try read_text(script)
+    var r = 0
+    while r < board.hot.regions.len() {
+        borrow let region = board.hot.regions[r] {
+            let name = capitals(region.name)
+            try script_agrees(file, script, &text, "HOT_{name}_BASE", "[hot.regions.{region.name}] base", region.base)
+            try script_agrees(file, script, &text, "HOT_{name}_LEN", "[hot.regions.{region.name}] len", region.len)
+        }
+        r = r + 1
+    }
     return
 }
 

@@ -59,6 +59,29 @@
 //!     [lines]
 //!     reserved = [57]                    lines no device may have
 //!
+//!     [hot]                              optional: the kernel's hot path
+//!     list = "kernel/hot.txt"            this HAL's list, from its directory
+//!     default = "core"                   the `hot` key's value when unstated
+//!
+//!     [hot.regions.iram]                 one table per region of fast memory
+//!     groups = ["core", "waiters"]       the groups the region holds
+//!     base = 0x4037_8000                 where the region begins
+//!     len = 0x4000                       its length with no group chosen
+//!     limit = 0x403A_0000                the address its growth may not pass
+//!     grain = 0x400                      each group's growth rounds up to this
+//!     gives = "kernel"                   optional: the [ram.*] range whose
+//!                                        start moves up as much as it grows
+//!
+//! `[hot]` describes where the kernel's hot path goes: `kernel/hot.txt`, the
+//! tree's list of groups of kernel functions, and the list of the HAL's own,
+//! which the kernel's script links into the regions named here
+//! (`sosimage.hotiram`). An image's `hot` build key chooses the groups:
+//! `none`, `all`, or group names joined by `-`, in the order the regions list
+//! them. A region's name is the name of its generated script pieces
+//! (`hot_NAME.ld`, `hot_NAME_sections.ld`) and of its symbols (`HOT_NAME_BASE`,
+//! `HOT_NAME_LEN` and `HOT_NAME_BYTES`, the name in capitals, and
+//! `_NAME_start` and `_NAME_end`). A board without `[hot]` places nothing.
+//!
 //! A RAM range's `atomics` states that the processor's word atomics work on
 //! its bytes. A process's region and a heap's pool take only such a range:
 //! the region holds the runtime's own atomic words, its locks and its heap
@@ -89,8 +112,12 @@
 //! and an array of one device under one name; a register or an element
 //! outside its device's window or off a 4-byte boundary; a device on a
 //! reserved line; a build key whose `module` is no keyed module of
-//! `modules`, or another key's; a build key with no values; and a keyed
-//! module no build key names.
+//! `modules`, or another key's; a build key with no values; a keyed
+//! module no build key names; and in `[hot]`: no region, a group in two
+//! regions or twice in one, a region named other than in lower case, digits
+//! and `_`, a region whose base and length pass its limit, a grain that is
+//! not a power of two, a `gives` that is no kernel range, a default that is
+//! not a value of the key, and a build key named `hot`.
 
 import std.path.{Path}
 import toml.{TomlKind, TomlPosition, TomlTable}
@@ -99,7 +126,7 @@ import sosimage.hex.{hex}
 import sosimage.rules.{
     DeviceRef, check_format, check_input_name, check_name, check_path,
     check_ram_name, count,
-    fits_space, fits_word, flag, name_list, only_keys, optional_size,
+    element_at, fits_space, fits_word, flag, holds, name_list, only_keys, optional_size, optional_text,
     parse_description, refused, size, strings, text, toml_refused, where_is,
     word_count,
 }
@@ -195,6 +222,36 @@ public struct BuildKey {
 
 @synthesize
 extension BuildKey: ExplicitCopy {}
+
+/// One region of fast memory the hot path's groups are linked into.
+public struct HotRegion {
+    name: String
+    groups: Vector<String>
+    base: UInt64
+    len: UInt64
+    limit: UInt64
+    grain: UInt64
+    /// The kernel `[ram]` range whose start moves up as the region grows, or
+    /// "" when growth costs no RAM.
+    gives: String
+    at: TomlPosition
+}
+
+@synthesize
+extension HotRegion: ExplicitCopy {}
+
+/// A board's `[hot]`.
+public struct HotSpec {
+    /// The HAL's list of functions, from the HAL directory.
+    list: String
+    /// The `hot` key's value when an image states none.
+    default: String
+    regions: Vector<HotRegion>
+    at: TomlPosition
+}
+
+@synthesize
+extension HotSpec: ExplicitCopy {}
 
 /// A named count, as a `[limits]` or a `[quota]` table states it.
 public struct NamedCount {
@@ -344,6 +401,9 @@ public struct Board {
     limits: LimitsSpec
     /// `[keys]`, in file order.
     keys: Vector<BuildKey>
+    /// `[hot]`, and whether the board states one.
+    has_hot: Bool
+    hot: HotSpec
     reserved_lines: Vector<Int>
 }
 
@@ -427,7 +487,7 @@ extension Board {
     /// Reads a board description's top-level table.
     public static func read(root: &TomlTable, file: String) -> Result<Board, BuildError> {
         let top_keys: Vector<String> = ["format", "board", "emulator", "ram", "flash",
-                                        "types", "devices", "limits", "keys", "lines"]
+                                        "types", "devices", "limits", "keys", "lines", "hot"]
         try only_keys(&root, &top_keys, file, "a board description")
         try check_format(&root, file)
 
@@ -529,6 +589,18 @@ extension Board {
         if let ks = root.table("keys") {
             keys = try read_keys(&ks, &head.modules, file)
         }
+        var hot = HotSpec(list: "", default: "", regions: Vector<HotRegion>(),
+                          at: root.defined_at())
+        var has_hot = false
+        try expect_table(&root, "hot", file)
+        if let h = root.table("hot") {
+            hot = try read_hot(&h, &ram, word, file)
+            has_hot = true
+            if key_of_name(&keys, "hot") != None {
+                return refused(file, hot.at,
+                               "`hot` is the hot path's build key when a board has [hot], and [keys.hot] states another")
+            }
+        }
         if let b = root.table("board") {
             var m = 0
             while m < head.modules.len() {
@@ -552,6 +624,7 @@ extension Board {
                      type_inputs: move type_inputs, devices: devices.devices.copy(),
                      members: devices.members.copy(), device_inputs: devices.inputs.copy(),
                      has_limits: has_limits, limits: move limits, keys: move keys,
+                     has_hot: has_hot, hot: move hot,
                      reserved_lines: move reserved_lines)
     }
 
@@ -579,7 +652,17 @@ extension Board {
             }
             i = i + 1
         }
+        if self.has_hot {
+            try! names.push("`hot`")
+        }
         names.join(", ")
+    }
+
+    /// The values of the `hot` key: `none`, `all`, and each nonempty choice
+    /// of the regions' groups joined by `-` in the order the regions list
+    /// them.
+    public func hot_values(&self) -> Vector<String> {
+        hot_values_of(&self.hot.regions)
     }
 
     /// The device named `name`.
@@ -811,6 +894,193 @@ func keyed_prefix(modules: &Vector<String>, name: String) -> String? {
         }
     }
     None
+}
+
+/// The build key in `keys` named `name`.
+func key_of_name(keys: &Vector<BuildKey>, name: String) -> BuildKey? {
+    var i = 0
+    while i < keys.len() {
+        borrow let k = keys[i] {
+            if k.name.equals(name) {
+                return k.copy()
+            }
+        }
+        i = i + 1
+    }
+    None
+}
+
+/// The groups of `regions`, in the order the regions list them.
+public func hot_groups_of(regions: &Vector<HotRegion>) -> Vector<String> {
+    var groups = Vector<String>()
+    var r = 0
+    while r < regions.len() {
+        borrow let region = regions[r] {
+            var g = 0
+            while g < region.groups.len() {
+                try! groups.push(region.groups.get(g) ?? "")
+                g = g + 1
+            }
+        }
+        r = r + 1
+    }
+    move groups
+}
+
+/// The values of the `hot` key over `regions`' groups.
+func hot_values_of(regions: &Vector<HotRegion>) -> Vector<String> {
+    let groups = hot_groups_of(&regions)
+    var out = Vector<String>()
+    try! out.push("none")
+    var mask = 1
+    while mask < (1 << groups.len()) - 1 {
+        var parts = Vector<String>()
+        var g = 0
+        while g < groups.len() {
+            if (mask & (1 << g)) != 0 {
+                try! parts.push(groups.get(g) ?? "")
+            }
+            g = g + 1
+        }
+        try! out.push(parts.join("-"))
+        mask = mask + 1
+    }
+    try! out.push("all")
+    move out
+}
+
+/// `[hot]`: the HAL's list, the key's default and the regions, each group in
+/// exactly one region.
+func read_hot(h: &TomlTable, ram: &RamSet, word: Int, file: String) -> Result<HotSpec, BuildError> {
+    let hot_keys: Vector<String> = ["list", "default", "regions"]
+    try only_keys(&h, &hot_keys, file, "[hot]")
+    let list = try text(&h, "list", file)
+    let default = try text(&h, "default", file)
+    try require_table(&h, "regions", file)
+    var regions = Vector<HotRegion>()
+    if let rs = h.table("regions") {
+        let names = try! rs.keys()
+        var n = 0
+        while n < names.len() {
+            let name = names.get(n) ?? ""
+            n = n + 1
+            try require_table(&rs, name, file)
+            if let t = rs.table(name) {
+                try! regions.push(try read_hot_region(&t, name, &ram, word, file, where_is(&rs, name)))
+            }
+        }
+        if regions.len() == 0 {
+            return refused(file, rs.defined_at(), "[hot.regions] has no region: a board with [hot] places the hot path somewhere")
+        }
+    }
+    try check_regions_apart(&regions, file)
+    let values = hot_values_of(&regions)
+    if not holds(&values, default) {
+        return refused(file, where_is(&h, "default"),
+                       "`default` in [hot] is \"{default}\", which is not a value of the `hot` key: `none`, `all`, or the groups {hot_groups_of(&regions).join(", ")} joined by `-` in that order")
+    }
+    return HotSpec(list: list, default: default, regions: move regions, at: h.defined_at())
+}
+
+/// Refuses regions that share addresses, or a group.
+func check_regions_apart(regions: &Vector<HotRegion>, file: String) -> Result<Void, BuildError> {
+    var r = 0
+    while r < regions.len() {
+        borrow let region = regions[r] {
+            var o = 0
+            while o < r {
+                borrow let other = regions[o] {
+                    if region.base < other.limit && other.base < region.limit {
+                        return refused(file, region.at, "[hot.regions.{region.name}] and [hot.regions.{other.name}] (at {other.at}) share addresses, {hex(region.base)} to {hex(region.limit)} and {hex(other.base)} to {hex(other.limit)}: regions are disjoint")
+                    }
+                    var g = 0
+                    while g < region.groups.len() {
+                        let group = region.groups.get(g) ?? ""
+                        if holds(&other.groups, group) {
+                            return refused(file, region.at, "the group {group} is in [hot.regions.{region.name}] and in [hot.regions.{other.name}] (at {other.at}): each group is in exactly one region")
+                        }
+                        g = g + 1
+                    }
+                }
+                o = o + 1
+            }
+        }
+        r = r + 1
+    }
+    return
+}
+
+/// One `[hot.regions.<name>]`.
+func read_hot_region(t: &TomlTable, name: String, ram: &RamSet, word: Int, file: String,
+                     at: TomlPosition) -> Result<HotRegion, BuildError> {
+    let what = "[hot.regions.{name}]"
+    if not is_region_name(name) {
+        return refused(file, at, "`{name}` is a region's name in [hot.regions]: a lower case letter, then lower case letters, digits and `_`, since the generated scripts and symbols are named by it")
+    }
+    let region_keys: Vector<String> = ["groups", "base", "len", "limit", "grain", "gives"]
+    try only_keys(&t, &region_keys, file, what)
+    let groups = try name_list(&t, "groups", file, "a group's name")
+    if groups.len() == 0 {
+        return refused(file, where_is(&t, "groups"), "{what} holds no group")
+    }
+    var g = 0
+    while g < groups.len() {
+        let group = groups.get(g) ?? ""
+        if group.contains("-") || group.equals("none") || group.equals("all") {
+            return refused(file, element_at(&t, "groups", g),
+                           "`{group}` cannot be a group's name: the `hot` key spells a group by it, `-` joins them, and `none` and `all` are the key's own")
+        }
+        g = g + 1
+    }
+    let base = try size(&t, "base", word, file, what)
+    let len = try size(&t, "len", word, file, what)
+    let limit = try size(&t, "limit", word, file, what)
+    let grain = try size(&t, "grain", word, file, what)
+    try fits_space(base, len, word, file, where_is(&t, "len"), what)
+    if grain == 0 || (grain & (grain - 1)) != 0 {
+        return refused(file, where_is(&t, "grain"), "`grain` in {what} is {hex(grain)}: a power of two")
+    }
+    if limit < base || len > limit - base {
+        return refused(file, where_is(&t, "limit"),
+                       "{what} is {hex(len)} bytes from {hex(base)}, past its `limit` {hex(limit)}")
+    }
+    var gives = ""
+    if let given = try optional_text(&t, "gives", file) {
+        gives = given
+        var found = false
+        var k = 0
+        while k < ram.ranges.len() {
+            let range = ram.ranges.get(k)!
+            if range.name.equals(gives) && range.kernel {
+                found = true
+            }
+            k = k + 1
+        }
+        if not found {
+            return refused(file, where_is(&t, "gives"),
+                           "`gives` in {what} is \"{gives}\", which is not the board's kernel RAM range")
+        }
+    }
+    return HotRegion(name: name, groups: move groups, base: base, len: len, limit: limit,
+                     grain: grain, gives: gives, at: at)
+}
+
+/// Whether `s` is a region's name: a lower case letter, then lower case
+/// letters, digits and `_`.
+func is_region_name(s: String) -> Bool {
+    if s.is_empty() {
+        return false
+    }
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        let lower = b >= 97 && b <= 122
+        if not (lower || (i > 0 && ((b >= 48 && b <= 57) || b == 95))) {
+            return false
+        }
+        i = i + 1
+    }
+    true
 }
 
 /// The build key in `keys` whose module is `module`.

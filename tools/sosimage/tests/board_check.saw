@@ -8,7 +8,9 @@
 // directory, two below the tree's top.
 
 import std.env.{Env}
+import std.path.{Path}
 import sosimage.board.{Board}
+import sosimage.hotiram.{read_hot_list, tree_root}
 import sosimage.boardcheck.{HalFacts, check_board, facts_symbol, hal_facts, read_hal_facts}
 import sosimage.build.{build_kernel, ensure_directory}
 import sosimage.limits.{ImageLimits}
@@ -114,14 +116,20 @@ func s3_args() -> String {
 }
 
 func s3_modules(clock: String) -> String {
-    "\"kcore=../../kernel/core\", \"hal=../../hal/xtensa-esp32s3/kernel\", \"s3clock=../../hal/xtensa-esp32s3/keys/{clock}\", \"s3flash=../../hal/xtensa-esp32s3/keys/flash-rom\", \"s3stall=../../hal/xtensa-esp32s3/keys/stall-off\", \"s3prof=../../hal/xtensa-esp32s3/keys/prof-off\", \"s3hot=../../hal/xtensa-esp32s3/keys/hot-core\", \"s3console=../../hal/xtensa-esp32s3/keys/console-rom\", \"s3clockkit=../../hal/xtensa-esp32s3/keys/clock-common\", \"s3flashkit=../../hal/xtensa-esp32s3/keys/flash-common\", \"s3consolekit=../../hal/xtensa-esp32s3/keys/console-common\", \"s3dbias=../../hal/xtensa-esp32s3/dbias/src\""
+    "\"kcore=../../kernel/core\", \"hal=../../hal/xtensa-esp32s3/kernel\", \"s3clock=../../hal/xtensa-esp32s3/keys/{clock}\", \"s3flash=../../hal/xtensa-esp32s3/keys/flash-rom\", \"s3stall=../../hal/xtensa-esp32s3/keys/stall-off\", \"s3prof=../../hal/xtensa-esp32s3/keys/prof-off\", \"s3console=../../hal/xtensa-esp32s3/keys/console-rom\", \"s3clockkit=../../hal/xtensa-esp32s3/keys/clock-common\", \"s3flashkit=../../hal/xtensa-esp32s3/keys/flash-common\", \"s3consolekit=../../hal/xtensa-esp32s3/keys/console-common\", \"s3dbias=../../hal/xtensa-esp32s3/dbias/src\""
 }
 
 func s3_flash(bytes: String, ibus: String, dbus: String, window: String) -> String {
     ", \"flash\": \{\"bytes\": {bytes}, \"instruction_window\": {ibus}, \"data_window\": {dbus}, \"window_bytes\": {window}, \"magic_offset\": 1024, \"magic\": 2933589021, \"root_slot\": \{\"base\": 1048576, \"len\": 524288\}, \"slots\": \{\"base\": 1572864, \"len\": 524288, \"count\": 4\}\}"
 }
 
+// The profile the runner writes for the ESP32-S3: with its `hot`, the board's
+// description.
 func s3_profile(modules: String, extra: String) -> Profile {
+    s3_profile_with(modules, "{extra}, \"hot\": \{\"board\": \"../../hal/xtensa-esp32s3/board.toml\"\}")
+}
+
+func s3_profile_with(modules: String, extra: String) -> Profile {
     try! Profile.parse(profile_text("xtensa-esp-unknown-elf", s3_args(), modules,
                                     "../../hal/xtensa-esp32s3/kernel/esp32s3.ld", extra), "p.json")
 }
@@ -138,6 +146,16 @@ func s3_with(old: String, new: String) -> Board {
 func s3_image(keys: String, board: &Board) -> ImageFile {
     let text = "format = 1\n[image]\nname = \"keyed\"\nboard = \"esp32s3\"\ntick = false\n{keys}[root]\npackage = \"root\"\n[[process]]\nname = \"child\"\npackage = \"child\"\n"
     try! ImageFile.parse(text, "i.toml", &board, 4)
+}
+
+// What reading an image of the ESP32-S3 with `keys` after `[image]` refuses
+// with, or "".
+func image_refusal(keys: String, board: &Board) -> String {
+    let text = "format = 1\n[image]\nname = \"keyed\"\nboard = \"esp32s3\"\ntick = false\n{keys}[root]\npackage = \"root\"\n[[process]]\nname = \"child\"\npackage = \"child\"\n"
+    match ImageFile.parse(text, "i.toml", &board, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
 }
 
 func keyed_refusal(profile: &Profile, board: &Board, image: &ImageFile) -> String {
@@ -335,6 +353,21 @@ func main() {
     let flashed_want = s3_profile(s3_modules("clock-pll80").replace("keys/flash-rom", "keys/flash-qio80"), layout)
     assert(flashed_keyed.module_paths.join(" ").equals(flashed_want.module_paths.join(" ")),
            "the clock and flash keys' modules mapped")
+    // The `hot` key is the board's `[hot]`, not a module: the profile carries
+    // its value.
+    assert(rom_profile.hot_value.is_empty(), "the profile states no hot value")
+    let hot_all = s3_image("[keys]\nhot = \"all\"\n", &s3)
+    let hot_keyed = try! keyed_profile(&rom_profile, &s3, &hot_all)
+    assert(hot_keyed.hot_value.equals("all"), "the hot key's value carried")
+    assert(hot_keyed.module_paths.join(" ").equals(rom_profile.module_paths.join(" ")), "no module mapped for it")
+    assert(key_line(&hot_all).equals("keys hot=all"), "the hot key's line")
+    let hot_two = s3_image("[keys]\nhot = \"core-pipes\"\n", &s3)
+    assert((try! keyed_profile(&rom_profile, &s3, &hot_two)).hot_value.equals("core-pipes"), "groups joined")
+    assert(image_refusal("[keys]\nhot = \"none\"\n", &s3).is_empty(), "none")
+    assert(image_refusal("[keys]\nhot = \"pipes-core\"\n", &s3).contains("`hot` in [keys] is \"pipes-core\", which is not one of the board esp32s3's values for it, \"none\", \"core\", \"waiters\", \"core-waiters\""),
+           "groups out of the board's order")
+    assert(image_refusal("[keys]\nhot = \"core-core\"\n", &s3).contains("`hot` in [keys] is \"core-core\""), "a group twice")
+    assert(image_refusal("[keys]\nhot = \"fast\"\n", &s3).contains("`hot` in [keys] is \"fast\""), "no such group")
     let none = s3_image("", &s3)
     let same = try! keyed_profile(&rom_profile, &s3, &none)
     assert(same.module_paths.join(" ").equals(rom_profile.module_paths.join(" ")), "no key stated, the profile's")
@@ -380,6 +413,34 @@ func main() {
     expect(&s3_with("len = 0x40_0000             # 4 MiB", "len = 0x80_0000"),
            &s3_profile(s3_modules("clock-rom"), layout.replace("4194304", "8388608")), &s3_facts,
            "{s3_file}: [flash] len is 0x800000, and {script} has FLASH_BYTES = 0x400000")
+
+    // The hot path: the profile names this board's description, the lists
+    // read and the regions hold their groups, and the script has the
+    // regions' base and length.
+    expect(&s3, &s3_profile_with(s3_modules("clock-rom"), layout), &s3_facts,
+           "{s3_file}: the board has a [hot], and the profile has no `hot`")
+    let r8_path = try! Path(s: "../../hal/xtensa-esp32s3-r8/board.toml").canonical()
+    expect(&s3, &s3_profile_with(s3_modules("clock-rom"), "{layout}, \"hot\": \{\"board\": \"../../hal/xtensa-esp32s3-r8/board.toml\"\}"), &s3_facts,
+           "{s3_file}: the profile's `hot` names the board description {r8_path.as_string()}, not this one")
+    expect(&virt, &virt_profile(virt_args(), virt_modules(), ", \"hot\": \{\"board\": \"x.toml\"\}"), &facts,
+           "{file}: the board has no [hot], and the profile places a hot path from x.toml")
+    expect(&s3_with("base = 0x4037_8000", "base = 0x4037_8004"), &s3_ok, &s3_facts,
+           "{s3_file}: [hot.regions.iram] base is 0x40378004, and {script} has HOT_IRAM_BASE = 0x40378000")
+    expect(&s3_with("len = 0x4000                # with no group chosen", "len = 0x6000"), &s3_ok, &s3_facts,
+           "{s3_file}: [hot.regions.iram] len is 0x6000, and {script} has HOT_IRAM_LEN = 0x4000")
+    expect(&s3_with("groups = [\"core\", \"waiters\", \"delivery\", \"pipes\"]", "groups = [\"core\", \"waiters\", \"delivery\"]"),
+           &s3_ok, &s3_facts,
+           "{s3_file}: the group pipes of the hot path's list is in no [hot.regions] table: each group is in exactly one region")
+    expect(&s3_with("groups = [\"core\", \"waiters\", \"delivery\", \"pipes\"]", "groups = [\"core\", \"waiters\", \"delivery\", \"pipes\", \"extra\"]"),
+           &s3_ok, &s3_facts,
+           "{s3_file}: [hot.regions] holds the group extra, which the hot path's list does not have (core, waiters, delivery, pipes)")
+    // The R8's description reads clean against its own profile shape, with
+    // its own list.
+    let r8_text = try! read_text("../../hal/xtensa-esp32s3-r8/board.toml")
+    let r8 = board_file("../../hal/xtensa-esp32s3-r8", "board.toml", r8_text)
+    assert(r8.has_hot && r8.hot.regions.len() == 1, "the R8's hot path")
+    let r8_list = try! read_hot_list(&r8, try! tree_root(&r8))
+    assert(r8_list.names.len() == 4, "the R8's groups")
 
     // The riscv32 HAL, compiled: its numbers as read, and a board that
     // disagrees with them refused.

@@ -1,32 +1,70 @@
-// The hot path's list of groups: its reading, each refusal, the groups a
-// key's value names, and the two script pieces written for them.
+// The hot path's lists: their reading, each refusal, the merge of the shared
+// list with a HAL's, the values of the `hot` key, the pieces written for the
+// groups a value chooses and what they grow a region by, and the linked kernel
+// held to the groups. The ESP32-S3 and ESP32-S3 with PSRAM descriptions' own
+// `[hot]` and lists are read here too, each refusal of a `[hot]` table named.
 
-import sosimage.failure.{BuildError}
-import sosimage.hotiram.{HotList, check_hot, hot_chosen, hot_scripts, parse_hot_list}
+import sosimage.board.{Board, HotRegion}
+import sosimage.hotiram.{HotFile, HotList, check_growth, check_hot, hot_chosen, hot_pieces,
+                         merge_hot, parse_hot_file, read_hot_list, tree_root}
+import sosimage.tool.{read_text}
 
-func list_text() -> String {
-    "# comment\n\n# group: core 4\nktrap\nsaw a.b(x: [Int])\n# group: pipes 2\nmemcpy\n? maybe_absent\n"
+func kernel_text() -> String {
+    "# comment\n\n# group: core\nktrap\nsaw a.b(x: [Int])\n? maybe_absent\n# group: pipes\nmemcpy_k\n"
 }
 
-func groups() -> HotList {
-    try! parse_hot_list(list_text(), "list")
+func hal_text() -> String {
+    "# group: pipes\nmemmove\n# group: core\nmemcpy\n"
 }
 
-func refused(text: String) -> String {
-    match parse_hot_list(text, "list") {
+func file_of(text: String, origin: String) -> HotFile {
+    try! parse_hot_file(text, origin)
+}
+
+func merged() -> HotList {
+    let kernel = file_of(kernel_text(), "kernel/hot.txt")
+    let hal = file_of(hal_text(), "hal/hot.txt")
+    try! merge_hot(&kernel, &hal)
+}
+
+func parse_refusal(text: String) -> String {
+    match parse_hot_file(text, "list") {
         case Ok(_) -> "ok",
         case Err(e) -> e.message
     }
 }
 
-func chosen_text(value: String) -> String {
-    let g = groups()
-    match hot_chosen(value, &g) {
+func merge_refusal(kernel_list: String, hal_list: String) -> String {
+    let kernel = file_of(kernel_list, "kernel/hot.txt")
+    let hal = file_of(hal_list, "hal/hot.txt")
+    match merge_hot(&kernel, &hal) {
+        case Ok(_) -> "ok",
+        case Err(e) -> e.message
+    }
+}
+
+func s3_text() -> String {
+    try! read_text("../../hal/xtensa-esp32s3/board.toml")
+}
+
+func board_of(text: String) -> Board {
+    try! Board.parse(text, "../../hal/xtensa-esp32s3/board.toml")
+}
+
+func board_refusal(text: String) -> String {
+    match Board.parse(text, "../../hal/xtensa-esp32s3/board.toml") {
+        case Ok(_) -> "ok",
+        case Err(e) -> e.message
+    }
+}
+
+func chosen_text(value: String, board: &Board) -> String {
+    match hot_chosen(value, &board) {
         case Ok(c) -> {
             var out = ""
             var i = 0
-            while i < c.len() {
-                out = "{out}{if c.get(i)! { "1" } else { "0" }}"
+            while i < c.on.len() {
+                out = "{out}{if c.on.get(i)! { "1" } else { "0" }}"
                 i = i + 1
             }
             out
@@ -36,41 +74,119 @@ func chosen_text(value: String) -> String {
 }
 
 func main() {
-    let g = groups()
-    assert(g.names.len() == 2, "two groups")
-    assert(g.names.get(0)!.equals("core") && g.kibs.get(0)! == 4, "core and its KiB")
-    assert(g.symbols.len() == 4, "four symbols")
-    assert(g.symbols.get(3)!.equals("maybe_absent") && g.optional.get(3)! && not g.optional.get(2)!, "an optional symbol, without its mark")
-    assert(g.symbols.get(1)!.equals("saw a.b(x: [Int])"), "a symbol is the whole line")
-    assert(g.owners.get(2)! == 1 && g.names.get(1)!.equals("pipes"), "pipes")
+    // The files.
+    let kernel = file_of(kernel_text(), "kernel/hot.txt")
+    assert(kernel.names.len() == 2 && kernel.names.get(0)!.equals("core"), "two groups")
+    assert(kernel.symbols.len() == 4, "four symbols")
+    assert(kernel.symbols.get(2)!.equals("maybe_absent") && kernel.optional.get(2)! && not kernel.optional.get(1)!,
+           "an optional symbol, without its mark")
+    assert(kernel.symbols.get(1)!.equals("saw a.b(x: [Int])"), "a symbol is the whole line")
+    assert(kernel.owners.get(3)! == 1 && kernel.names.get(1)!.equals("pipes"), "pipes")
 
-    assert(refused("ktrap\n").contains("before any"), "a symbol before any group")
-    assert(refused("# group: core\nktrap\n").contains("`# group: NAME KIB`"), "a group with no KiB")
-    assert(refused("# group: core 0\nktrap\n").contains("at least 1"), "a group of no KiB")
-    assert(refused("# group: a-b 1\nx\n").contains("cannot be a group's name"), "a dash in a name")
-    assert(refused("# group: all 1\nx\n").contains("cannot be a group's name"), "all as a name")
-    assert(refused("# group: core 1\nx\n# group: core 1\ny\n").contains("listed twice"), "a group twice")
-    assert(refused("# group: core 1\n# group: b 1\ny\n").contains("lists no function"), "an empty group")
-    assert(refused("# only a comment\n").contains("lists no group"), "no group")
+    assert(parse_refusal("ktrap\n").equals("list:1: `ktrap` is listed before any `# group: NAME` line"), "a symbol before any group")
+    assert(parse_refusal("# group: core 4\nktrap\n").equals("list:1: a group line is `# group: NAME`"), "a group line with a KiB")
+    assert(parse_refusal("# group:\nktrap\n").equals("list:1: a group line is `# group: NAME`"), "a group with no name")
+    assert(parse_refusal("# group: a-b\nx\n").contains("`a-b` cannot be a group's name"), "a dash in a name")
+    assert(parse_refusal("# group: all\nx\n").contains("`all` cannot be a group's name"), "all as a name")
+    assert(parse_refusal("# group: none\nx\n").contains("`none` cannot be a group's name"), "none as a name")
+    assert(parse_refusal("# group: core\nx\n# group: core\ny\n").equals("list:3: the group core is listed twice"), "a group twice")
+    assert(parse_refusal("# group: core\n# group: b\ny\n").equals("list:2: the group core lists no function"), "an empty group")
+    assert(parse_refusal("# group: core\nx\n# group: b\n").equals("list: the group b lists no function"), "an empty last group")
+    assert(parse_refusal("# only a comment\n").equals("list lists no group"), "no group")
 
-    assert(chosen_text("none").equals("00"), "none")
-    assert(chosen_text("all").equals("11"), "all")
-    assert(chosen_text("core").equals("10"), "one group")
-    assert(chosen_text("pipes-core").equals("11"), "groups in any order")
-    assert(chosen_text("core-nosuch").contains("`nosuch` is no group"), "an unknown group")
+    // The merge: the shared list's groups in its order, each group's symbols
+    // sorted bytewise whichever file lists them.
+    let list = merged()
+    assert(list.names.join(" ").equals("core pipes"), "the shared list's groups")
+    assert(list.symbols.join("|").equals("ktrap|maybe_absent|memcpy|saw a.b(x: [Int])|memcpy_k|memmove"),
+           "sorted within each group: {list.symbols.join("|")}")
+    assert(list.owners.get(0)! == 0 && list.owners.get(3)! == 0 && list.owners.get(4)! == 1, "owners")
+    assert(list.optional.get(1)! && not list.optional.get(0)! && not list.optional.get(2)!, "optional marks follow their symbols")
+    assert(merge_refusal(kernel_text(), "# group: other\nx\n").equals("hal/hot.txt:1: the group other is not one of kernel/hot.txt's groups (core, pipes)"),
+           "a group the shared list lacks")
+    assert(merge_refusal(kernel_text(), "# group: core\nktrap\n").equals("hal/hot.txt:2: `ktrap` is listed twice; it is first at kernel/hot.txt:4"),
+           "a symbol in both files")
+    assert(merge_refusal(kernel_text(), "# group: pipes\nktrap\n").equals("hal/hot.txt:2: `ktrap` is listed twice; it is first at kernel/hot.txt:4"),
+           "a symbol in two groups")
+    assert(merge_refusal("# group: core\nx\nx\n", "# group: core\ny\n").equals("kernel/hot.txt:3: `x` is listed twice; it is first at kernel/hot.txt:2"),
+           "a symbol twice in one file")
 
-    let c = try! hot_chosen("core", &g)
-    let (symbols, sections) = hot_scripts(&g, &c)
-    assert(symbols.get(1)!.equals("HOT_IRAM_BYTES = 0x1000;"), "core's 4 KiB")
-    assert(symbols.len() == 2, "no check in the script")
-    assert(sections.len() == 3, "a line for each symbol")
-    assert(sections.get(1)!.equals("        *(\".literal.ktrap\" \".text.ktrap\")"), "the sections")
-    assert(sections.get(2)!.equals("        *(\".literal.saw a.b(x: \\[Int\\])\" \".text.saw a.b(x: \\[Int\\])\")"), "a pattern's characters escaped")
+    // The board's regions and the key's values.
+    let s3 = board_of(s3_text())
+    assert(s3.has_hot && s3.hot.default.equals("core") && s3.hot.regions.len() == 1, "the S3's hot path")
+    let values = s3.hot_values()
+    assert(values.len() == 16 && values.get(0)!.equals("none") && values.get(15)!.equals("all"), "sixteen values")
+    assert(values.get(1)!.equals("core") && values.get(3)!.equals("core-waiters") && values.get(14)!.equals("waiters-delivery-pipes"),
+           "the groups in the region's order")
+    assert(chosen_text("none", &s3).equals("0000"), "none")
+    assert(chosen_text("all", &s3).equals("1111"), "all")
+    assert(chosen_text("core", &s3).equals("1000"), "one group")
+    assert(chosen_text("core-pipes", &s3).equals("1001"), "groups in the region's order")
+    assert(chosen_text("pipes-core", &s3).contains("its groups are written in the board's order, core, waiters, delivery, pipes, each at most once"),
+           "groups out of order")
+    assert(chosen_text("core-core", &s3).contains("each at most once"), "a group twice")
+    assert(chosen_text("core-nosuch", &s3).contains("`nosuch` is no group of the board's hot path"), "an unknown group")
 
-    let n = try! hot_chosen("none", &g)
-    let (nsymbols, nsections) = hot_scripts(&g, &n)
-    assert(nsymbols.get(1)!.equals("HOT_IRAM_BYTES = 0x0;"), "none adds nothing")
-    assert(nsections.len() == 1, "and takes no section")
+    // The S3's and the R8's own lists merge with the shared one, and the
+    // regions hold exactly the groups.
+    let s3_list = try! read_hot_list(&s3, try! tree_root(&s3))
+    assert(s3_list.names.join(" ").equals("core waiters delivery pipes"), "the shared groups")
+    var s3_core = Vector<String>()
+    var i = 0
+    while i < s3_list.symbols.len() {
+        if s3_list.owners.get(i)! == 0 {
+            try! s3_core.push(s3_list.symbols.get(i)!)
+        }
+        i = i + 1
+    }
+    var sorted = s3_core.copy()
+    sorted.sort()
+    assert(s3_core.join("|").equals(sorted.join("|")), "core is sorted")
+    assert(s3_core.join("|").contains("memset|saw hal.fp_active(area: UInt)|saw hal.fp_area(frame_addr: UInt)|saw kcore."),
+           "the HAL's entries sit among the shared ones")
+    let r8 = try! Board.parse(try! read_text("../../hal/xtensa-esp32s3-r8/board.toml"), "../../hal/xtensa-esp32s3-r8/board.toml")
+    let r8_list = try! read_hot_list(&r8, try! tree_root(&r8))
+    assert(r8_list.symbols.len() == s3_list.symbols.len(), "the R8 lists the same functions")
+    assert(r8_list.symbols.join("|").contains("saw s3hal.fp_active(area: UInt)") &&
+           not r8_list.symbols.join("|").contains("saw hal.fp_active"), "under the module name its kernel reaches the S3 HAL by")
+
+    // The pieces and what the groups grow a region by.
+    var sizes = Map<String, Int>()
+    let _ = try! sizes.insert(".text.ktrap", 1010)
+    let _ = try! sizes.insert(".literal.ktrap", 21)
+    let _ = try! sizes.insert(".text.memcpy_k", 1500)
+    let _ = try! sizes.insert(".text.memmove", 548)
+    let _ = try! sizes.insert(".text.unlisted", 90000)
+    let core_only = try! hot_chosen("core", &s3)
+    let region = s3.hot.regions[0].copy()
+    let pieces = hot_pieces(&list, &region, &core_only, &sizes)
+    // 1010 bytes of text fit one grain; its 21 bytes of literal take the
+    // group past it.
+    assert(pieces.growth == 0x800, "core's text and literal round up to two grains: {pieces.growth}")
+    assert(pieces.symbols.get(1)!.equals("HOT_IRAM_BYTES = 0x800;"), "the growth")
+    assert(pieces.symbols.len() == 2, "no check in the script")
+    assert(pieces.sections.len() == 5, "a line for each symbol of the group")
+    assert(pieces.sections.get(1)!.equals("        *(\".literal.ktrap\" \".text.ktrap\")"), "the sections")
+    assert(pieces.sections.get(4)!.equals("        *(\".literal.saw a.b(x: \\[Int\\])\" \".text.saw a.b(x: \\[Int\\])\")"),
+           "a pattern's characters escaped")
+    let both = try! hot_chosen("core-pipes", &s3)
+    let pipes_too = hot_pieces(&list, &region, &both, &sizes)
+    assert(pipes_too.growth == 0x800 + 0x800 && pipes_too.symbols.get(1)!.equals("HOT_IRAM_BYTES = 0x1000;"),
+           "each group rounds up on its own: {pipes_too.growth}")
+    let none = try! hot_chosen("none", &s3)
+    let nothing = hot_pieces(&list, &region, &none, &sizes)
+    assert(nothing.growth == 0 && nothing.symbols.get(1)!.equals("HOT_IRAM_BYTES = 0x0;"), "none adds nothing")
+    assert(nothing.sections.len() == 1, "and takes no section")
+
+    // A region's growth is held to its limit, and to the RAM it comes from.
+    assert(growth_message(&region, 0x24000, 0x24000).is_empty(), "growth that fits")
+    assert(growth_message(&region, 0x24400, 0x24000).equals("img: the hot path's groups grow the region iram by 148480 bytes to 0x28400, from 0x40378000, past its limit 0x403a0000"),
+           "growth past the limit")
+    assert(growth_message(&region, 0x25000, 0x30000).contains("past its limit"), "past the limit before the RAM")
+    var narrow = region.copy()
+    narrow.limit = 0x4040_0000
+    assert(growth_message(&narrow, 0x24400, 0x24000).equals("img: the hot path's groups grow the region iram by 148480 bytes, and the RAM range kernel it takes them from is 0x24000 long"),
+           "growth the RAM cannot spare")
 
     // The linked kernel held to the chosen groups.
     var table = Map<String, UInt>()
@@ -78,21 +194,57 @@ func main() {
     let _ = try! table.insert("_iram_end", 0x4037_9000)
     let _ = try! table.insert("ktrap", 0x4037_8100)
     let _ = try! table.insert("saw a.b(x: [Int])", 0x4200_1000)
-    assert(check_message(&g, "core", &table).contains("1 functions"), "one function outside IRAM")
-    assert(check_message(&g, "core", &table).contains("group core: saw a.b(x: [Int]) is at 0x42001000, outside IRAM (0x40378000 to 0x40379000)"), "named, with its group and place")
-    assert(check_message(&g, "pipes", &table).contains("group pipes: memcpy is no symbol of the link"), "a function the link lacks")
-    assert(not check_message(&g, "pipes", &table).contains("maybe_absent"), "an optional function the link lacks is not named")
-    assert(check_message(&g, "none", &table).is_empty(), "nothing chosen, nothing checked")
+    assert(check_message(&list, "core", &s3, &table).contains("(2 functions)"), "two functions the image does not hold")
+    assert(check_message(&list, "core", &s3, &table).contains("group core: memcpy is no symbol of the link"), "a function the link lacks")
+    assert(check_message(&list, "core", &s3, &table).contains("group core: saw a.b(x: [Int]) is at 0x42001000, outside the region iram (0x40378000 to 0x40379000)"),
+           "named, with its group and place")
+    assert(not check_message(&list, "core", &s3, &table).contains("maybe_absent"), "an optional function the link lacks is not named")
+    assert(check_message(&list, "none", &s3, &table).is_empty(), "nothing chosen, nothing checked")
     let _ = try! table.insert("memcpy", 0x4037_8200)
     let _ = try! table.insert("saw a.b(x: [Int])", 0x4037_8300)
-    assert(check_message(&g, "all", &table).is_empty(), "every function in IRAM")
+    assert(check_message(&list, "core", &s3, &table).is_empty(), "every function in IRAM")
     let _ = try! table.insert("maybe_absent", 0x4200_2000)
-    assert(check_message(&g, "pipes", &table).contains("group pipes: maybe_absent is at 0x42002000"), "an optional function the link has is held to IRAM")
+    assert(check_message(&list, "core", &s3, &table).contains("group core: maybe_absent is at 0x42002000"),
+           "an optional function the link has is held to IRAM")
+    var bare = Map<String, UInt>()
+    let _ = try! bare.insert("ktrap", 0x4037_8100)
+    assert(check_message(&list, "core", &s3, &bare).contains("has no `_iram_start`"), "a script with no region")
+
+    // A `[hot]` table's refusals.
+    assert(board_refusal(s3_text().replace("[hot.regions.iram]", "[hot.regions.Iram]")).contains("`Iram` is a region's name in [hot.regions]"),
+           "a region's name")
+    assert(board_refusal(s3_text().replace("limit = 0x403A_0000", "limit = 0x4037_9000")).contains("[hot.regions.iram] is 0x4000 bytes from 0x40378000, past its `limit` 0x40379000"),
+           "a region longer than its limit")
+    assert(board_refusal(s3_text().replace("grain = 0x400 ", "grain = 0x300 ")).contains("`grain` in [hot.regions.iram] is 0x300: a power of two"),
+           "a grain")
+    assert(board_refusal(s3_text().replace("gives = \"kernel\"", "gives = \"sram\"")).contains("`gives` in [hot.regions.iram] is \"sram\", which is not the board's kernel RAM range"),
+           "a gives that is no kernel range")
+    assert(board_refusal(s3_text().replace("default = \"core\"", "default = \"fast\"")).contains("`default` in [hot] is \"fast\", which is not a value of the `hot` key"),
+           "a default that is no value")
+    assert(board_refusal(s3_text().replace("groups = [\"core\", \"waiters\", \"delivery\", \"pipes\"]", "groups = [\"core\", \"all\"]")).contains("`all` cannot be a group's name"),
+           "a reserved group name")
+    assert(board_refusal(s3_text().replace("groups = [\"core\", \"waiters\", \"delivery\", \"pipes\"]", "groups = []")).contains("[hot.regions.iram] holds no group"),
+           "a region of no group")
+    assert(board_refusal(s3_text().replace("list = \"kernel/hot.txt\"\n", "")).contains("list"), "a [hot] with no list")
+    let other = "\n[hot.regions.other]\ngroups = [\"core\"]\nbase = 0x403B_0000\nlen = 0x1000\nlimit = 0x403C_0000\ngrain = 0x400\n"
+    assert(board_refusal("{s3_text()}{other}").contains("the group core is in [hot.regions.other] and in [hot.regions.iram]"),
+           "a group in two regions")
+    assert(board_refusal("{s3_text()}{other.replace("0x403B_0000", "0x4037_9000").replace("[\"core\"]", "[\"extra\"]")}").contains("share addresses"),
+           "regions that overlap")
+    let two = board_of("{s3_text()}{other.replace("[\"core\"]", "[\"extra\"]")}")
+    assert(two.hot_values().len() == 32, "a group more, a value for each choice of five but all of them, and none and all")
 }
 
-func check_message(g: &HotList, value: String, table: &Map<String, UInt>) -> String {
-    let c = try! hot_chosen(value, &g)
-    match check_hot(&g, &c, &table, "the image") {
+func growth_message(region: &HotRegion, growth: Int, gives_len: UInt64) -> String {
+    match check_growth(&region, growth, gives_len, "img") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func check_message(list: &HotList, value: String, board: &Board, table: &Map<String, UInt>) -> String {
+    let c = try! hot_chosen(value, &board)
+    match check_hot(&list, &c, &board.hot.regions, &table, "the image") {
         case Ok(_) -> "",
         case Err(e) -> e.message
     }

@@ -1,36 +1,66 @@
-//! The kernel's hot path in IRAM: `hal/xtensa-esp32s3/kernel/hot-iram.txt`,
-//! its groups, and the two pieces of the kernel's linker script an image's
-//! `hot` build key chooses.
+//! The kernel's hot path in fast memory: the lists of its functions, the
+//! groups they fall in, and the pieces of the kernel's linker script an
+//! image's `hot` build key chooses.
 //!
-//! The list is groups of kernel functions. A line `# group: NAME KIB` starts
-//! a group and gives the KiB of IRAM it adds to the window; every other line
-//! that is not blank or a comment is a function's linker symbol, or `? ` and
-//! one: a function some kernels lack (the stamps' when the kernel is built
-//! without them, the HAL's under another module name), which is held to IRAM
-//! where the kernel has it and ignored where it does not. The key's value is
-//! `none`, `all`, or group names joined by `-`.
+//! Two files state the functions. `kernel/hot.txt` of the tree is the shared
+//! list and names the groups; each HAL adds a file of its own (the board's
+//! `[hot] list`) with the HAL's functions and the C leaves it links, under
+//! group names the shared list has. A line `# group: NAME` starts a group;
+//! every other line that is not blank or a comment is a function's linker
+//! symbol, or `? ` and one: a function some kernels lack (the stamps' when
+//! the kernel is built without them), which is held to its region where the
+//! kernel has it and ignored where it does not. A group's name cannot be
+//! `none` or `all`, or have a `-`: the key's value is `none`, `all`, or group
+//! names joined by `-`.
 //!
-//! The pieces are `hot_iram.ld`, which assigns `HOT_IRAM_BYTES` (the sum of
-//! the chosen groups' KiB), and `hot_iram_sections.ld`, which takes each
-//! function's `.text.` and `.literal.` input sections into the IRAM output
-//! section. The linker's own expressions see only a link's global symbols, and
-//! most of these functions are local, so the check is made on the linked
-//! ELF's symbol table instead (`check_hot`): each function of a chosen group
-//! is a symbol of the link and lies in `[_iram_start, _iram_end]`, or the
-//! link is refused, naming it and its group. A function the list lacks is not
-//! checked: it stays in flash.
+//! The lists merge group by group, and within a group the functions are
+//! sorted bytewise by symbol, so the order is the same whichever file a
+//! function came from. A symbol listed twice, in one file or across both, is
+//! refused.
+//!
+//! For each region the board names (`sosimage.board.HotRegion`) the builder
+//! writes two pieces: `hot_NAME.ld`, which assigns `HOT_NAME_BYTES`, the
+//! growth of the chosen groups in the region, and `hot_NAME_sections.ld`,
+//! which takes each function's `.text.` and `.literal.` input sections into
+//! the region's output section. A group's growth is the sum of those input
+//! sections in the objects the kernel links, each rounded up to 4 bytes,
+//! rounded up to the region's grain; the region's growth is the sum over its
+//! chosen groups. The linker's own expressions see only a link's global
+//! symbols, and most of these functions are local, so the check is made on
+//! the linked ELF's symbol table instead (`check_hot`): each function of a
+//! chosen group is a symbol of the link and lies in `[_NAME_start,
+//! _NAME_end]`, or the link is refused, naming it and its group. A function
+//! no list has is not checked: it stays in flash.
 
+import std.path.{Path}
+import sosimage.board.{Board, HotRegion, hot_groups_of}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
+import sosimage.kernel.{add_code_section_sizes}
+import sosimage.tool.{read_text, write_lines}
 
-/// The list: its groups, in file order, each with the KiB of IRAM it adds,
-/// and every function, with the index of the group it is listed under.
-public struct HotList {
+/// One list file as written: its groups, and every function with the index
+/// of the group it is under and the line it is on.
+public struct HotFile {
+    origin: String
     names: Vector<String>
-    kibs: Vector<Int>
+    name_lines: Vector<Int>
     symbols: Vector<String>
     owners: Vector<Int>
     /// For each function, whether the list lets a kernel lack it.
+    optional: Vector<Bool>
+    lines: Vector<Int>
+}
+
+@synthesize
+extension HotFile: ExplicitCopy {}
+
+/// The two lists merged: the shared list's groups in its order, and each
+/// group's functions sorted.
+public struct HotList {
+    names: Vector<String>
+    symbols: Vector<String>
+    owners: Vector<Int>
     optional: Vector<Bool>
 }
 
@@ -38,12 +68,13 @@ public struct HotList {
 extension HotList: ExplicitCopy {}
 
 /// The list in `text`; `origin` names it in messages. A symbol before any
-/// group, a group named twice, a group with no KiB or no symbol, and a name
-/// the key's value could not spell (one with a `-`, `none` or `all`) are
-/// refused.
-public func parse_hot_list(text: String, origin: String) -> Result<HotList, BuildError> {
-    var list = HotList(names: Vector<String>(), kibs: Vector<Int>(), symbols: Vector<String>(),
-                       owners: Vector<Int>(), optional: Vector<Bool>())
+/// group, a group line with more than a name, a group named twice, a group
+/// with no symbol, a name the key's value could not spell, and a list with
+/// no group are refused.
+public func parse_hot_file(text: String, origin: String) -> Result<HotFile, BuildError> {
+    var file = HotFile(origin: origin, names: Vector<String>(), name_lines: Vector<Int>(),
+                       symbols: Vector<String>(), owners: Vector<Int>(),
+                       optional: Vector<Bool>(), lines: Vector<Int>())
     let lines = try! text.split("\n")
     var i = 0
     while i < lines.len() {
@@ -53,58 +84,53 @@ public func parse_hot_list(text: String, origin: String) -> Result<HotList, Buil
             continue
         }
         if line.starts_with("# group:") {
-            let rest = line.substring(8, line.len()).trim()
-            let space = rest.index_of(32) ?? -1
-            if space < 0 {
-                return BuildError(message: "{origin}:{i}: a group line is `# group: NAME KIB`")
+            let name = line.substring(8, line.len()).trim()
+            if name.is_empty() || name.contains(" ") {
+                return BuildError(message: "{origin}:{i}: a group line is `# group: NAME`")
             }
-            let name = rest.substring(0, space)
-            let kib = rest.substring(space + 1, rest.len()).trim().to_int() ?? 0
-            if kib < 1 {
-                return BuildError(message: "{origin}:{i}: the group {name} has no KiB of at least 1")
-            }
-            if name.equals("none") || name.equals("all") || name.index_of(45) != None {
-                return BuildError(message: "{origin}:{i}: `{name}` cannot be a group's name: a key's value spells a group by it, `-` joins them, and `none` and `all` are the key's own")
+            if name.equals("none") || name.equals("all") || name.contains("-") {
+                return BuildError(message: "{origin}:{i}: `{name}` cannot be a group's name: the `hot` key spells a group by it, `-` joins them, and `none` and `all` are the key's own")
             }
             var g = 0
-            while g < list.names.len() {
-                if (list.names.get(g) ?? "").equals(name) {
+            while g < file.names.len() {
+                if (file.names.get(g) ?? "").equals(name) {
                     return BuildError(message: "{origin}:{i}: the group {name} is listed twice")
                 }
                 g = g + 1
             }
-            if list.names.len() > 0 && not owns(&list, list.names.len() - 1) {
-                return BuildError(message: "{origin}:{i}: the group {list.names.get(list.names.len() - 1) ?? ""} lists no function")
+            if file.names.len() > 0 && not owns(&file, file.names.len() - 1) {
+                return BuildError(message: "{origin}:{i}: the group {file.names.get(file.names.len() - 1) ?? ""} lists no function")
             }
-            try! list.names.push(name)
-            try! list.kibs.push(kib)
+            try! file.names.push(name)
+            try! file.name_lines.push(i)
             continue
         }
         if line.starts_with("#") {
             continue
         }
-        if list.names.len() == 0 {
-            return BuildError(message: "{origin}:{i}: `{line}` is listed before any `# group: NAME KIB` line")
+        if file.names.len() == 0 {
+            return BuildError(message: "{origin}:{i}: `{line}` is listed before any `# group: NAME` line")
         }
         let is_optional = line.starts_with("? ")
-        try! list.symbols.push(if is_optional { line.substring(2, line.len()).trim() } else { line })
-        try! list.owners.push(list.names.len() - 1)
-        try! list.optional.push(is_optional)
+        try! file.symbols.push(if is_optional { line.substring(2, line.len()).trim() } else { line })
+        try! file.owners.push(file.names.len() - 1)
+        try! file.optional.push(is_optional)
+        try! file.lines.push(i)
     }
-    if list.names.len() == 0 {
+    if file.names.len() == 0 {
         return BuildError(message: "{origin} lists no group")
     }
-    if not owns(&list, list.names.len() - 1) {
-        return BuildError(message: "{origin}: the group {list.names.get(list.names.len() - 1) ?? ""} lists no function")
+    if not owns(&file, file.names.len() - 1) {
+        return BuildError(message: "{origin}: the group {file.names.get(file.names.len() - 1) ?? ""} lists no function")
     }
-    return move list
+    return move file
 }
 
-/// Whether the group `group` has a function listed.
-func owns(list: &HotList, group: Int) -> Bool {
+/// Whether the group `group` of `file` has a function listed.
+func owns(file: &HotFile, group: Int) -> Bool {
     var i = 0
-    while i < list.owners.len() {
-        if (list.owners.get(i) ?? -1) == group {
+    while i < file.owners.len() {
+        if (file.owners.get(i) ?? -1) == group {
             return true
         }
         i = i + 1
@@ -112,38 +138,198 @@ func owns(list: &HotList, group: Int) -> Bool {
     false
 }
 
-/// Which of the list's groups the key value `value` names, one flag for each,
-/// in order: none for `none`, every one for `all`, else the groups `value`
-/// spells, joined by `-`; any other word is refused, naming the groups.
-public func hot_chosen(value: String, list: &HotList) -> Result<Vector<Bool>, BuildError> {
-    var chosen = Vector<Bool>()
+/// The shared list `kernel` and the HAL's list `hal` merged. A group of the
+/// HAL's that the shared list does not have, and a symbol listed twice, are
+/// refused, naming the file and line.
+public func merge_hot(kernel: &HotFile, hal: &HotFile) -> Result<HotList, BuildError> {
+    var h = 0
+    while h < hal.names.len() {
+        let name = hal.names.get(h) ?? ""
+        if not has_name(&kernel.names, name) {
+            return BuildError(message: "{hal.origin}:{hal.name_lines.get(h) ?? 0}: the group {name} is not one of {kernel.origin}'s groups ({kernel.names.join(", ")})")
+        }
+        h = h + 1
+    }
+    var seen = Map<String, String>()
+    var list = HotList(names: kernel.names.copy(), symbols: Vector<String>(),
+                       owners: Vector<Int>(), optional: Vector<Bool>())
     var g = 0
-    while g < list.names.len() {
-        try! chosen.push(value.equals("all"))
+    while g < kernel.names.len() {
+        let group = kernel.names.get(g) ?? ""
+        var symbols = Vector<String>()
+        var optional = Vector<Bool>()
+        try collect(&kernel, g, &var seen, &var symbols, &var optional)
+        var hg = 0
+        while hg < hal.names.len() {
+            if (hal.names.get(hg) ?? "").equals(group) {
+                try collect(&hal, hg, &var seen, &var symbols, &var optional)
+            }
+            hg = hg + 1
+        }
+        var sorted = symbols.copy()
+        sorted.sort()
+        var s = 0
+        while s < sorted.len() {
+            let symbol = sorted.get(s) ?? ""
+            s = s + 1
+            var at = 0
+            while not (symbols.get(at) ?? "").equals(symbol) {
+                at = at + 1
+            }
+            try! list.symbols.push(symbol)
+            try! list.owners.push(g)
+            try! list.optional.push(optional.get(at) ?? false)
+        }
         g = g + 1
     }
-    if value.equals("none") || value.equals("all") {
-        return move chosen
+    return move list
+}
+
+/// Takes group `g` of `file`'s functions into `symbols` and `optional`,
+/// refusing one already in `seen`, which maps each symbol taken to where it
+/// was listed.
+func collect(file: &HotFile, g: Int, seen: &var Map<String, String>, symbols: &var Vector<String>,
+             optional: &var Vector<Bool>) -> Result<Void, BuildError> {
+    var s = 0
+    while s < file.symbols.len() {
+        if (file.owners.get(s) ?? -1) == g {
+            let symbol = file.symbols.get(s) ?? ""
+            let here = "{file.origin}:{file.lines.get(s) ?? 0}"
+            if let first = seen.get(symbol) {
+                return BuildError(message: "{here}: `{symbol}` is listed twice; it is first at {first}")
+            }
+            let _ = try! seen.insert(symbol, here)
+            try! symbols.push(symbol)
+            try! optional.push(file.optional.get(s) ?? false)
+        }
+        s = s + 1
     }
-    let words = try! value.split("-")
-    var w = 0
-    while w < words.len() {
-        let word = words.get(w) ?? ""
-        w = w + 1
-        var found = false
-        g = 0
-        while g < list.names.len() {
-            if (list.names.get(g) ?? "").equals(word) {
-                chosen[g] = true
-                found = true
+    return
+}
+
+func has_name(names: &Vector<String>, name: String) -> Bool {
+    var i = 0
+    while i < names.len() {
+        if (names.get(i) ?? "").equals(name) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// The top of the sawos tree `board` is in: its directory without the `hal`
+/// path the description states.
+public func tree_root(board: &Board) -> Result<String, BuildError> {
+    let dir = try Path(s: board.dir).canonical() catch {
+        return BuildError(message: "{board.file}: its directory {board.dir} cannot be resolved: {error}")
+    }
+    let text = dir.as_string()
+    let suffix = "/{board.hal}"
+    if not text.ends_with(suffix) {
+        return BuildError(message: "{board.file}: `hal` is \"{board.hal}\", and the description is in {text}: the tree's top is not found")
+    }
+    return text.substring(0, text.len() - suffix.len())
+}
+
+/// The merged list of `board`: the shared list in the tree `root`
+/// (`kernel/hot.txt`) and the board's own, each held to its rules, and the
+/// board's regions held to the list's groups: each group of the list is in a
+/// region, and each group of a region is in the list.
+public func read_hot_list(board: &Board, root: String) -> Result<HotList, BuildError> {
+    let kernel_path = "{root}/kernel/hot.txt"
+    let hal_path = "{board.dir}/{board.hot.list}"
+    let kernel = try parse_hot_file(try read_text(kernel_path), kernel_path)
+    let hal = try parse_hot_file(try read_text(hal_path), hal_path)
+    let list = try merge_hot(&kernel, &hal)
+    try check_regions(&list, &board)
+    return move list
+}
+
+/// Refuses a board whose regions do not hold exactly the groups of `list`.
+public func check_regions(list: &HotList, board: &Board) -> Result<Void, BuildError> {
+    let held = hot_groups_of(&board.hot.regions)
+    var g = 0
+    while g < list.names.len() {
+        let name = list.names.get(g) ?? ""
+        if not has_name(&held, name) {
+            return BuildError(message: "{board.file}: the group {name} of the hot path's list is in no [hot.regions] table: each group is in exactly one region")
+        }
+        g = g + 1
+    }
+    var h = 0
+    while h < held.len() {
+        let name = held.get(h) ?? ""
+        if not has_name(&list.names, name) {
+            return BuildError(message: "{board.file}: [hot.regions] holds the group {name}, which the hot path's list does not have ({list.names.join(", ")})")
+        }
+        h = h + 1
+    }
+    return
+}
+
+/// The groups of the board a `hot` key's value chooses, one flag for each, in
+/// the order the board's regions list them.
+public struct HotChoice {
+    groups: Vector<String>
+    on: Vector<Bool>
+}
+
+@synthesize
+extension HotChoice: ExplicitCopy {}
+
+extension HotChoice {
+    /// Whether the group `name` is chosen.
+    public func has(&self, name: String) -> Bool {
+        var g = 0
+        while g < self.groups.len() {
+            if (self.groups.get(g) ?? "").equals(name) {
+                return self.on.get(g) ?? false
             }
             g = g + 1
         }
-        if not found {
-            return BuildError(message: "the build key `hot` is \"{value}\", and `{word}` is no group of the list (`none`, `all`, or {list.names.join(", ")} joined by `-`)")
+        false
+    }
+}
+
+/// The groups the key value `value` names on `board`: none for `none`, every
+/// one for `all`, else the groups `value` spells, joined by `-` in the
+/// regions' order, each at most once; any other word is refused, naming the
+/// groups.
+public func hot_chosen(value: String, board: &Board) -> Result<HotChoice, BuildError> {
+    let groups = hot_groups_of(&board.hot.regions)
+    var on = Vector<Bool>()
+    var g = 0
+    while g < groups.len() {
+        try! on.push(value.equals("all"))
+        g = g + 1
+    }
+    if not value.equals("none") && not value.equals("all") {
+        let words = try! value.split("-")
+        var after = -1
+        var w = 0
+        while w < words.len() {
+            let word = words.get(w) ?? ""
+            w = w + 1
+            var found = -1
+            g = 0
+            while g < groups.len() {
+                if (groups.get(g) ?? "").equals(word) {
+                    found = g
+                }
+                g = g + 1
+            }
+            if found < 0 {
+                return BuildError(message: "the build key `hot` is \"{value}\", and `{word}` is no group of the board's hot path (`none`, `all`, or {groups.join(", ")} joined by `-`)")
+            }
+            if found <= after {
+                return BuildError(message: "the build key `hot` is \"{value}\": its groups are written in the board's order, {groups.join(", ")}, each at most once")
+            }
+            on[found] = true
+            after = found
         }
     }
-    return move chosen
+    return HotChoice(groups: move groups, on: move on)
 }
 
 /// `name` as a linker script pattern that matches only itself: each character
@@ -163,71 +349,130 @@ func glob(name: String) -> String {
     return out.build()
 }
 
-/// The two script pieces for the chosen groups: `hot_iram.ld`'s lines, then
-/// `hot_iram_sections.ld`'s. With no group chosen the window does not grow
-/// and the second is only a comment.
-public func hot_scripts(list: &HotList, chosen: &Vector<Bool>) -> (Vector<String>, Vector<String>) {
-    var kib = 0
-    var g = 0
-    while g < list.names.len() {
-        if chosen.get(g) ?? false {
-            kib = kib + (list.kibs.get(g) ?? 0)
-        }
-        g = g + 1
+/// `name`, a region's name, in capitals.
+public func capitals(name: String) -> String {
+    let lower = "abcdefghijklmnopqrstuvwxyz"
+    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    var out = StringBuilder()
+    var i = 0
+    while i < name.len() {
+        let c = name.substring(i, i + 1)
+        let at = lower.index_of(c.byte_at(0)) ?? -1
+        try! out.append(if at >= 0 { upper.substring(at, at + 1) } else { c })
+        i = i + 1
     }
-    var symbols = Vector<String>()
-    try! symbols.push("/* Generated by sosimage: the IRAM the hot path adds. */")
-    try! symbols.push("HOT_IRAM_BYTES = {hex((kib as UInt64) * 1024)};")
+    return out.build()
+}
+
+/// What a region's pieces come to for the chosen groups.
+public struct HotPieces {
+    /// How much the region grows: each chosen group's input sections, rounded
+    /// up to the region's grain, summed.
+    growth: Int
+    /// `hot_NAME.ld`'s lines, then `hot_NAME_sections.ld`'s.
+    symbols: Vector<String>
+    sections: Vector<String>
+}
+
+@synthesize
+extension HotPieces: ExplicitCopy {}
+
+/// The two script pieces for the groups of `choice` that `region` holds, and
+/// the region's growth, from `sizes`, the code sections of the objects the
+/// kernel links (`sosimage.kernel.code_section_sizes`). With no group chosen
+/// the region does not grow and the second piece is only a comment.
+public func hot_pieces(list: &HotList, region: &HotRegion, choice: &HotChoice,
+                       sizes: &Map<String, Int>) -> HotPieces {
+    var growth = 0
     var sections = Vector<String>()
     try! sections.push("/* Generated by sosimage: the hot path's input sections. */")
-    var s = 0
-    while s < list.symbols.len() {
-        let owner = list.owners.get(s) ?? 0
-        let name = list.symbols.get(s) ?? ""
-        s = s + 1
-        if not (chosen.get(owner) ?? false) {
+    var r = 0
+    while r < region.groups.len() {
+        let group = region.groups.get(r) ?? ""
+        r = r + 1
+        if not choice.has(group) {
             continue
         }
-        try! sections.push("        *(\".literal.{glob(name)}\" \".text.{glob(name)}\")")
+        var bytes = 0
+        var s = 0
+        while s < list.symbols.len() {
+            let owner = list.owners.get(s) ?? 0
+            let name = list.symbols.get(s) ?? ""
+            s = s + 1
+            if not (list.names.get(owner) ?? "").equals(group) {
+                continue
+            }
+            bytes = bytes + (sizes.get(".text.{name}") ?? 0) + (sizes.get(".literal.{name}") ?? 0)
+            try! sections.push("        *(\".literal.{glob(name)}\" \".text.{glob(name)}\")")
+        }
+        let grain = region.grain as Int
+        growth = growth + (bytes + grain - 1) / grain * grain
     }
-    (move symbols, move sections)
+    var symbols = Vector<String>()
+    try! symbols.push("/* Generated by sosimage: the {region.name} the hot path adds. */")
+    try! symbols.push("HOT_{capitals(region.name)}_BYTES = {hex(growth as UInt64)};")
+    HotPieces(growth: growth, symbols: move symbols, sections: move sections)
+}
+
+/// Holds the growth of region `region` to where it grows: its base, length
+/// and growth are within its limit, and growth the region takes from a RAM
+/// range fits the range, `gives_len` bytes long (0 for a region that gives
+/// none).
+public func check_growth(region: &HotRegion, growth: Int, gives_len: UInt64,
+                         what: String) -> Result<Void, BuildError> {
+    let grown = region.len + (growth as UInt64)
+    if region.base + grown > region.limit {
+        return BuildError(message: "{what}: the hot path's groups grow the region {region.name} by {growth} bytes to {hex(grown)}, from {hex(region.base)}, past its limit {hex(region.limit)}")
+    }
+    if not region.gives.is_empty() && (growth as UInt64) > gives_len {
+        return BuildError(message: "{what}: the hot path's groups grow the region {region.name} by {growth} bytes, and the RAM range {region.gives} it takes them from is {hex(gives_len)} long")
+    }
+    return
 }
 
 /// Holds a linked kernel to the chosen groups: every function of a chosen
-/// group is a symbol of `symbols` (the linked ELF's symbol table) between
-/// `_iram_start` and `_iram_end`. The refusal names the first few functions
-/// that are not, each with its group and why, and how many there are.
-public func check_hot(list: &HotList, chosen: &Vector<Bool>, symbols: &Map<String, UInt>,
-                      what: String) -> Result<Void, BuildError> {
-    guard let lo = symbols.get("_iram_start") else {
-        return BuildError(message: "{what} has no `_iram_start`: its linker script has no IRAM section for the hot path")
-    }
-    guard let hi = symbols.get("_iram_end") else {
-        return BuildError(message: "{what} has no `_iram_end`: its linker script has no IRAM section for the hot path")
-    }
+/// group is a symbol of `symbols` (the linked ELF's symbol table) between its
+/// region's `_NAME_start` and `_NAME_end`. The refusal names the first few
+/// functions that are not, each with its group and why, and how many there
+/// are.
+public func check_hot(list: &HotList, choice: &HotChoice, regions: &Vector<HotRegion>,
+                      symbols: &Map<String, UInt>, what: String) -> Result<Void, BuildError> {
     var bad = 0
     var shown = Vector<String>()
-    var s = 0
-    while s < list.symbols.len() {
-        let owner = list.owners.get(s) ?? 0
-        let name = list.symbols.get(s) ?? ""
-        s = s + 1
-        if not (chosen.get(owner) ?? false) {
-            continue
-        }
-        let group = list.names.get(owner) ?? ""
-        var why = ""
-        if let at = symbols.get(name) {
-            if at < lo || at > hi {
-                why = "is at {hex(at as UInt64)}, outside IRAM ({hex(lo as UInt64)} to {hex(hi as UInt64)})"
+    var r = 0
+    while r < regions.len() {
+        borrow let region = regions[r] {
+            r = r + 1
+            let start = "_{region.name}_start"
+            let end = "_{region.name}_end"
+            guard let lo = symbols.get(start) else {
+                return BuildError(message: "{what} has no `{start}`: its linker script has no output section for the region {region.name}")
             }
-        } else if not (list.optional.get(s - 1) ?? false) {
-            why = "is no symbol of the link"
-        }
-        if not why.is_empty() {
-            bad = bad + 1
-            if shown.len() < 5 {
-                try! shown.push("group {group}: {name} {why}")
+            guard let hi = symbols.get(end) else {
+                return BuildError(message: "{what} has no `{end}`: its linker script has no output section for the region {region.name}")
+            }
+            var s = 0
+            while s < list.symbols.len() {
+                let group = list.names.get(list.owners.get(s) ?? 0) ?? ""
+                let name = list.symbols.get(s) ?? ""
+                s = s + 1
+                if not choice.has(group) || not has_name(&region.groups, group) {
+                    continue
+                }
+                var why = ""
+                if let at = symbols.get(name) {
+                    if at < lo || at > hi {
+                        why = "is at {hex(at as UInt64)}, outside the region {region.name} ({hex(lo as UInt64)} to {hex(hi as UInt64)})"
+                    }
+                } else if not (list.optional.get(s - 1) ?? false) {
+                    why = "is no symbol of the link"
+                }
+                if not why.is_empty() {
+                    bad = bad + 1
+                    if shown.len() < 5 {
+                        try! shown.push("group {group}: {name} {why}")
+                    }
+                }
             }
         }
     }
@@ -235,4 +480,75 @@ public func check_hot(list: &HotList, chosen: &Vector<Bool>, symbols: &Map<Strin
         return BuildError(message: "{what} does not hold the hot path's list ({bad} functions): {shown.join("; ")}")
     }
     return
+}
+
+/// What the board's `[hot]` makes of an image: its lists, and the groups its
+/// `hot` key chose.
+public struct HotPlan {
+    board: Board
+    list: HotList
+    choice: HotChoice
+}
+
+@synthesize
+extension HotPlan: ExplicitCopy {}
+
+/// The hot path of `board` for the kernel linked from `objects`: the lists
+/// read and merged, the groups the key value `value` chooses (the board's
+/// default when it is empty), and for each region `hot_NAME.ld` and
+/// `hot_NAME_sections.ld` written into `staging`. Each region's growth is held
+/// to its limit and to the RAM range it grows out of; `what` names the image
+/// in a refusal.
+public func plan_hot(board: &Board, value: String, objects: &Vector<String>, staging: String,
+                     what: String) -> Result<HotPlan, BuildError> {
+    let list = try read_hot_list(&board, try tree_root(&board))
+    let choice = try hot_chosen(if value.is_empty() { board.hot.default } else { value }, &board)
+    var sizes = Map<String, Int>()
+    var o = 0
+    while o < objects.len() {
+        try add_code_section_sizes(objects.get(o) ?? "", &var sizes)
+        o = o + 1
+    }
+    var r = 0
+    while r < board.hot.regions.len() {
+        borrow let region = board.hot.regions[r] {
+            let pieces = hot_pieces(&list, &region, &choice, &sizes)
+            var gives_len: UInt64 = 0
+            if let range = board.range(region.gives) {
+                gives_len = range.len
+            }
+            try check_growth(&region, pieces.growth, gives_len, what)
+            try write_lines("{staging}/hot_{region.name}.ld", &pieces.symbols)
+            try write_lines("{staging}/hot_{region.name}_sections.ld", &pieces.sections)
+        }
+        r = r + 1
+    }
+    return HotPlan(board: board.copy(), list: move list, choice: move choice)
+}
+
+/// Holds the linked image whose symbols are `symbols` to the plan's groups
+/// (`check_hot`), and answers a line for each region: `hot NAME used=U
+/// window=W` and, for a region that gives RAM, `dram_left=L`: the bytes of the
+/// region's output section, the bytes the region has with the chosen groups,
+/// and the bytes of the RAM range after the kernel's `.bss`.
+public func hot_report(plan: &HotPlan, symbols: &Map<String, UInt>,
+                       what: String) -> Result<Vector<String>, BuildError> {
+    try check_hot(&plan.list, &plan.choice, &plan.board.hot.regions, &symbols, what)
+    var lines = Vector<String>()
+    var r = 0
+    while r < plan.board.hot.regions.len() {
+        borrow let region = plan.board.hot.regions[r] {
+            let lo = symbols.get("_{region.name}_start") ?? 0
+            let hi = symbols.get("_{region.name}_end") ?? 0
+            let growth = symbols.get("HOT_{capitals(region.name)}_BYTES") ?? 0
+            var line = "hot {region.name} used={hi - lo} window={(region.len as UInt) + growth}"
+            if let range = plan.board.range(region.gives) {
+                let end = (range.base + range.len) as UInt
+                line = "{line} dram_left={end - (symbols.get("_bss_end") ?? 0)}"
+            }
+            try! lines.push(line)
+        }
+        r = r + 1
+    }
+    return move lines
 }

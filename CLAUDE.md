@@ -11,7 +11,9 @@ kernel/            # main.saw (the kernel entry) + rootimg.S (the root-image
                    # `SOS_IMAGE_BUILDER=python`) + core/ (`kcore`, the
                    # arch-free kernel every image shares: console, ktrap,
                    # object-op dispatch, the sosimg loader; core/lib.saw is
-                   # its facade)
+                   # its facade) + hot.txt (the kernel functions of the hot
+                   # path in groups, which every board shares; each HAL
+                   # adds a list of its own)
 kernel/abi/        # kernel-internal: every op number/right/status, one place
 kernel/sysapi/     # the public `sos` module exported to userspace (vDSO
                    # discipline: numbers are not ABI)
@@ -37,15 +39,16 @@ hal/riscv32-esp32c3/ # the ESP32-C3 board, same shape — reached only by
 hal/xtensa-esp32s3/  # Xtensa (call0) and the ESP32-S3 board in one
                    # directory, as arm64's: kernel/ (boot.S with the vectors
                    # and trap entry, sink.c, mspi.c the PSRAM's command
-                   # layer in IRAM, lib.saw on the Flat tier,
+                   # layer in IRAM, lib.saw on the Flat tier, hot.txt this
+                   # HAL's part of the hot path's function list,
                    # esp32s3.ld, which INCLUDEs each image's generated
                    # flash slots and hot-path pieces, sosimage's) + user/
                    # (the syscall stub, user.ld)
                    # + keys/ (an image's build keys, one module
                    # directory per value: the CPU clock, the console's stall
-                   # count, the profile's stamps, and `hot`, which groups of
-                   # the kernel functions an IPC round trip runs the link
-                   # places in IRAM, as kernel/hot-iram.txt groups them) +
+                   # count and the profile's stamps; the `hot` key, which
+                   # groups of the kernel functions an IPC round trip runs
+                   # the link places in IRAM, is board.toml's `[hot]`) +
                    # dbias/ (`s3dbias`, the LDO settings from the
                    # eFuse) + ABI.md, the board facts. Reached by
                    # `make sos-smoke-esp32s3`

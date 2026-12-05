@@ -11,14 +11,17 @@
  * `.bss` live in SRAM. `boot.S` copies the first two out of flash and zeroes
  * the third.
  *
- * The `hot` key chooses groups of `hot-iram.txt`, kernel functions an IPC
- * round trip runs, to link into IRAM after the vectors and the trap path
- * (`.iram` below). The image builder writes the script's two pieces for the
- * key's value: `hot_iram.ld` (the window's growth, `HOT_IRAM_BYTES`) and
- * `hot_iram_sections.ld` (the chosen functions' input sections), and holds
- * the linked kernel to the list, so a function that is not in the kernel, or
- * that did not land in IRAM, fails the build naming it. The default is
- * `core`; at `none` nothing is added and the layout is the one below.
+ * The `hot` key chooses groups of kernel functions an IPC round trip runs
+ * (`kernel/hot.txt` of the tree and this HAL's `hot.txt`) to link into IRAM
+ * after the vectors and the trap path (`.iram` below). The board's `[hot]`
+ * describes the `iram` region; the image builder writes the script's two
+ * pieces for the key's value: `hot_iram.ld` (the window's growth,
+ * `HOT_IRAM_BYTES`) and `hot_iram_sections.ld` (the chosen functions' input
+ * sections), and holds the linked kernel to the lists, so a function that is
+ * not in the kernel, or that did not land in IRAM, fails the build naming it.
+ * `HOT_IRAM_BASE` and `HOT_IRAM_LEN` state the region as `[hot.regions.iram]`
+ * does, and `sosimage board` holds the two to each other. The board's default
+ * is `core`; at `none` nothing is added and the layout is the one below.
  *
  * The mask ROM maps flash offset 0 at 0x4200_0000 (IBUS, instructions) and at
  * 0x3C00_0000 (DBUS, data) before it jumps in (../ABI.md §2a). This script
@@ -128,8 +131,13 @@ ENTRY_STACKS = 1;
  * instead (../ABI.md §10). */
 PROVIDE(_sos_semihosting = 1);
 
-/* `HOT_IRAM_BYTES`, how much IRAM an image's `hot` key adds to the 16 KiB the
- * vectors and the trap path have: the image builder writes it. */
+/* The IRAM the vectors and the trap path have: where it begins and how long
+ * it is with no hot group chosen. */
+HOT_IRAM_BASE = 0x40378000;
+HOT_IRAM_LEN = 16K;
+
+/* `HOT_IRAM_BYTES`, how much IRAM an image's `hot` key adds to it: the image
+ * builder writes it. */
 INCLUDE hot_iram.ld
 
 MEMORY {
@@ -137,7 +145,7 @@ MEMORY {
      * sections are placed by address below, at the same offsets. */
     FLASH (rx)  : ORIGIN = 0x42000000, LENGTH = 4M
 
-    IRAM (rwx)  : ORIGIN = 0x40378000, LENGTH = 16K + HOT_IRAM_BYTES
+    IRAM (rwx)  : ORIGIN = HOT_IRAM_BASE, LENGTH = HOT_IRAM_LEN + HOT_IRAM_BYTES
     DRAM (rw)   : ORIGIN = 0x3FC8C000 + HOT_IRAM_BYTES, LENGTH = 144K - HOT_IRAM_BYTES
 }
 
