@@ -33,7 +33,7 @@ sos-smoke-esp32c3:
 	@python3 tools/sos_runner.py --board esp32c3
 
 # Gating: the ESP32-S3 board smoke — Xtensa, call0, the Flat tier. The server
-# runs it after sos-test. Its cases are `_esp32s3_smoke`'s in
+# runs it after sos-test. Its cases are `_xtensa_smoke`'s in
 # tools/sos_runner.py: harness kernels and gate cases with real processes.
 #
 # It needs the Espressif toolchain under ~/.espressif (QEMU with the esp32s3
@@ -48,3 +48,14 @@ sos-smoke-esp32s3:
 .PHONY: sos-smoke-esp32s3-full
 sos-smoke-esp32s3-full:
 	@python3 tools/sos_runner.py --board esp32s3 --full
+
+# The plain ESP32 board smoke, on the same machinery as the S3's
+# (`_xtensa_smoke`): Xtensa, call0, the Flat tier, booted from an esptool
+# image under the emulator's `esp32` machine. Its cases are `E32_SMOKE`.
+#
+# It needs the same Espressif toolchain as the S3's (QEMU with the esp32
+# machine, esp-clang and its ld.lld); the target says so and exits 2 if either
+# is missing.
+.PHONY: sos-smoke-esp32
+sos-smoke-esp32:
+	@python3 tools/sos_runner.py --board esp32

@@ -1,0 +1,44 @@
+// A deadline several comparator leads away takes early interrupts that
+// deliver nothing, and is delivered only once the clock has reached it.
+//
+// Built with the `test-far` clock key, whose farthest CCOMPARE0 lead is
+// 1,024 cycles, against a deadline of 200 microseconds: the comparator fires
+// early again and again, each time armed toward the same deadline. The kernel
+// waits for the timer the way its idle loop does, `wait_for_irq` then
+// `irq_poll`, so each early fire ends one wait and must deliver nothing.
+//
+// The case asserts what holds whatever the host's speed: the HAL took at least
+// one early interrupt (a count it keeps), and the timer was delivered with the
+// clock at or past the deadline. A `timer_due` that answered from the
+// interrupt and not the clock delivers at the first early one, with the clock
+// short of the deadline. It runs on the instruction-counted clock, where
+// nothing the host does moves either count.
+
+import kcore.{console}
+import hal
+
+/// 200 microseconds, a few hundred times the instructions between two takes
+/// and about eight of the key's leads.
+static DEADLINE_AHEAD_NS: UInt64 = 200_000
+
+@export("kmain")
+func kmain() unsafe {
+    let uart = console()
+    uart.write_str("SOS far: begin\n")
+    hal.intc_init()
+    let deadline = hal.timer_now_ns() + DEADLINE_AHEAD_NS
+    hal.timer_set_deadline_ns(deadline)
+    while hal.irq_poll() != hal.IRQ_TIMER {
+        hal.wait_for_irq()
+    }
+    if hal.timer_now_ns() < deadline {
+        uart.write_str("SOS far: FAIL delivered before the deadline\n")
+        hal.exit_fail(1)
+    }
+    if hal.timer_early_takes() == 0 {
+        uart.write_str("SOS far: FAIL no early interrupt was taken\n")
+        hal.exit_fail(2)
+    }
+    uart.write_str("SOS far: early interrupts delivered nothing\n")
+    hal.exit_pass()
+}

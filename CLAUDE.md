@@ -73,6 +73,12 @@ hal/xtensa-esp32s3-r8/ # the same part with its 8 MiB PSRAM: a facade over
                    # the S3 HAL whose `memory_init` brings the PSRAM up,
                    # tests it and publishes it, or stops the machine; its
                    # board.toml adds the PSRAM range. The S3 smoke runs both
+hal/xtensa-esp32/  # the plain ESP32 (two LX6 cores, no PSRAM), on the PRO CPU
+                   # alone, as a kernel/ (boot.S, which the ROM's loader enters
+                   # and which maps the flash for both CPUs, sink.c, lib.saw on
+                   # the Flat tier with its timer on TIMG0 and CCOMPARE0,
+                   # esp32.ld) + keys/ (the CPU clock and the console) + ABI.md,
+                   # the board facts. Reached by `make sos-smoke-esp32`
 hal/*/board.toml   # each board's description, one complete file per HAL
                    # directory (the flat profile's too): the TOML an image is
                    # built against; tools/sosimage/src/board.saw states it
@@ -403,6 +409,14 @@ gate's cases that `S3_SMOKE` names, and on the R8 board the PSRAM family and
 `--case` narrows it as it does the gate. A case's `stdin` is typed at UART0 as
 the gate's typist types at its boards (`_boot_esp32s3`), and `stdin_after`
 holds the typing until the console has printed that text.
+
+`make sos-smoke-esp32` is the plain ESP32's smoke, `_xtensa_smoke` with
+`--board esp32` (the S3's machinery with the ESP32's profile and its own list,
+`E32_SMOKE`), under the emulator's `esp32` machine and with the same toolchain.
+It is not part of `sos-test`. Its images are esptool images, which the image
+builder writes, and its kernel and every process image are held to the core's
+instruction set by disassembly (no `ee.*` or DFP-assist register), each check
+with a fixture that goes red (`isa_mutant_*`).
 
 The runner is parallel by default: one job per performance core, detected.
 `SOS_JOBS` overrides the detection and `-j N` overrides both; the count is

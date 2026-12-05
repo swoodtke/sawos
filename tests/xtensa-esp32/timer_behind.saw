@@ -1,0 +1,41 @@
+// A deadline already past still fires: the comparator's first write lands
+// behind CCOUNT, and only `arm`'s re-read and doubling puts it ahead.
+//
+// CCOMPARE0 matches on equality, so a write behind the counter would fire a
+// full wrap of CCOUNT later. Built with the `test-behind` clock key, whose
+// nearest lead is one cycle and which spins between `arm`'s read of CCOUNT and
+// its write: on the instruction-counted clock the spin outlasts the lead many
+// times over, so the first write is always behind. The deadline is the time
+// now, so the lead is the nearest. The kernel then waits for CPU interrupt 6
+// to be pending, as the core reports it, and fails if CCOUNT passes a quarter
+// of its wrap first. The bound is in cycles of the virtual clock, which the
+// instruction count sets, so it holds whatever the host's speed: an interrupt
+// armed behind the counter cannot arrive within it, and one armed ahead
+// arrives in a few thousand cycles.
+
+import kcore.{console}
+import hal
+import xtcore.{matrix_pending}
+
+/// CPU interrupt 6, CCOMPARE0's, in INTERRUPT's bits.
+static TIMER_BIT: UInt = 1 << 6
+
+/// A quarter of CCOUNT's wrap.
+static QUARTER_WRAP: UInt32 = 1 << 30
+
+@export("kmain")
+func kmain() unsafe {
+    let uart = console()
+    uart.write_str("SOS behind: begin\n")
+    hal.intc_init()
+    let start = hal.cycle_count()
+    hal.timer_set_deadline_ns(hal.timer_now_ns())
+    while (matrix_pending() & TIMER_BIT) == 0 {
+        if hal.cycle_count() &- start > QUARTER_WRAP {
+            uart.write_str("SOS behind: FAIL the comparator did not fire\n")
+            hal.exit_fail(1)
+        }
+    }
+    uart.write_str("SOS behind: the comparator fired\n")
+    hal.exit_pass()
+}

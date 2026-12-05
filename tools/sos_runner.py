@@ -53,9 +53,10 @@ artifact.
 `--arch <name>` runs one architecture, for development; the gate runs all.
 
 The full suite is riscv32 and arm64, the 32-bit and the 64-bit target, where
-every case boots. riscv32-flat, the ESP32-S3 and its R8 board run a smoke: the
-cases their lists name boot (`FLAT_SMOKE`, `S3_SMOKE`, `R8_SMOKE`, and on the
-S3 every case that exists for the part alone), and every other case is built
+every case boots. riscv32-flat, the ESP32-S3 and its R8 board and the ESP32
+run a smoke: the cases their lists name boot (`FLAT_SMOKE`, `S3_SMOKE`,
+`R8_SMOKE`, `E32_SMOKE`, and on the S3 every case that exists for the part
+alone), and every other case is built
 and linked and not booted, so what a build can catch is caught on every
 platform. `--case` boots the cases it names anywhere and `--full` boots every
 case on every platform.
@@ -1338,11 +1339,12 @@ TIER_FLAT = "flat"
 
 # The full suite runs on riscv32 and arm64, the 32-bit and the 64-bit target.
 # The other platforms run a smoke: the cases named for them here (the flat
-# profile's below, the ESP32-S3's and the R8's in `_esp32s3_smoke`) boot, and
-# every other case is built and linked for the platform and not booted, so a
-# compile error, a code-generation failure or an image that does not fit is
-# caught there as it is on the full profiles. `--case` boots any case it
-# names on any platform, and `--full` boots every one.
+# profile's below, and the ESP32-S3's, the R8's and the ESP32's in
+# `_xtensa_smoke`) boot, and every other case is built and linked for the
+# platform and not booted, so a compile error, a code-generation failure or
+# an image that does not fit is caught there as it is on the full profiles.
+# `--case` boots any case it names on any platform, and `--full` boots every
+# one.
 #
 # Each list holds, for the hardware the platform has of its own:
 #   * one case through each hardware-specific path (boot, trap entry, a
@@ -1463,6 +1465,21 @@ CORE_CASES_S3 = [
     "core_kill", "core_kill_trap", "core_kill_busy", "core_kill_exit",
     "core_exit_sibling", "core_fault_sibling", "core_two_ends",
     "core_lock_churn", "core_section", "core_lock", "pktring",
+]
+
+# The plain ESP32's smoke: the cases of the gate and of the harness that boot
+# on `--board esp32`, which are also every case the board has: one through each
+# hardware-specific path (boot, the user vector and the syscall gate, the tick
+# through CCOMPARE0, a device line through the matrix), then processes in place
+# from flash slots (the stock root's boot and a held image).
+E32_SMOKE = [
+    "boot", "trap_fault", "umode_syscall", "timer_tick", "external_irq",
+    "root_server_boot", "image_held",
+    # the comparator's two recoveries: a deadline far away, and one behind
+    "timer_far", "timer_behind",
+    # the ISA checks, each held to a fixture it must refuse
+    "isa_check_clean", "isa_mutant_dfp_read", "isa_mutant_dfp_write",
+    "isa_mutant_pie",
 ]
 
 # The R8 board's own boots: the gate's cases that run again with the PSRAM up
@@ -1803,7 +1820,7 @@ ARCHES = [
 ]
 
 # The ESP32-S3 board, Xtensa, as an arch entry. Not in `ARCHES`: the gate does
-# not run it, `--board esp32s3` does (`_esp32s3_smoke`). It has the shape of an
+# not run it, `--board esp32s3` does (`_xtensa_smoke`). It has the shape of an
 # `ARCHES` entry so that the gate's own helpers serve it unchanged: `arch_dirs`,
 # `expectations`, `_check`, Blade's image build, the profile and image
 # descriptions the image builder reads, and the runner's own root-image and
@@ -1848,8 +1865,10 @@ ESP32S3_ARCH = {
     # of `count` equal slots child i takes the i-th of.
     "root_slot": (0x100000, 0x80000),
     "slots": (0x180000, 0x80000, 4),
-    # Flash offset 0 in the data window, where the kernel reads its
-    # read-only data and every image (`FLASH_DBUS`).
+    # Flash offset 0 in each window: the data window, where the kernel reads
+    # its read-only data and every image (`FLASH_DBUS`), and the instruction
+    # window.
+    "flash_ibus": 0x42000000,
     "flash_dbus": 0x3C000000,
     # UART0's matrix source, which `hal.irq_raise_selftest_line()` raises.
     "selftest_line": 27,
@@ -1891,6 +1910,60 @@ ESP32S3_R8_ARCH = dict(
     asm_child_region_base=0x3D000000,
     pool_base=0x3D040000,
 )
+
+# The plain ESP32, Xtensa, as an arch entry in the shape of the S3's, run by
+# the same smoke (`_xtensa_smoke`, `--board esp32`). Every address mirrors
+# `hal/xtensa-esp32/kernel/lib.saw` and `board.toml`: the 216 KiB of DRAM
+# above the kernel's 104 KiB is root's 96 KiB, one child's 64 KiB and the
+# pool. The kernel and its C are built for the LX6 with `-dfpaccel`, which
+# turns off the DFP-assist state the trap frame does not hold, in the C flags
+# and in sawc's features, so nothing the tree compiles can reach it
+# (`_check_xtensa_kernel_isa` holds the linked kernel to it). A process
+# package is built for the triple's default CPU until Blade takes a CPU on its
+# command line, and the same check holds each image of one to the same ISA.
+ESP32_ARCH = {
+    "name": "xtensa-esp32",
+    "triple": "xtensa-esp-unknown-elf",
+    "tier": TIER_FLAT,
+    "cc_args": ["-mcpu=esp32",
+                "-Xclang", "-target-feature", "-Xclang", "-windowed",
+                "-Xclang", "-target-feature", "-Xclang", "-fp",
+                "-Xclang", "-target-feature", "-Xclang", "-dfpaccel",
+                "-fintegrated-as", "-ffreestanding", "-fno-builtin",
+                "-ffunction-sections", "-fdata-sections"],
+    "target_cpu": "esp32",
+    "features": "-dfpaccel",
+    "hal_native": os.path.join("xtensa-esp32", "kernel"),
+    "build_tag": "esp32",
+    "tests_arch": "xtensa",
+    "banner_arch": "xtensa",
+    "hex_width": 8,
+    # Where root's code starts: the instruction-window address of its flash
+    # slot plus the image's header and segment table. The entry is somewhere
+    # in that code and moves with it, so no case on this board asserts
+    # `{entry}`.
+    "root_entry": 0x401D0060,
+    "root_region": (0x3FFCA000, 0x18000),
+    # The child's writable segment and stack: one region above root's.
+    "child_region_base": 0x3FFE2000,
+    "child_region_len": 0x10000,
+    # The board's flash slots (`board.toml`'s `[flash]`): root's, and the range
+    # of `count` equal slots child i takes the i-th of.
+    "root_slot": (0x100000, 0x80000),
+    "slots": (0x180000, 0x80000, 4),
+    # Flash offset 0 in each window.
+    "flash_ibus": 0x400D0000,
+    "flash_dbus": 0x3F400000,
+    # UART0's matrix source, which `hal.irq_raise_selftest_line()` raises.
+    "selftest_line": 34,
+    # Above the one child region, to `hal.RAM_TOP`.
+    "pool_base": 0x3FFF2000,
+    "pool_len": 0xE000,
+    "prot_grain": 4,
+    # UART0's page, mirroring `hal.DEVICE_GRANT_BASE` / `DEVICE_GRANT_LEN`.
+    "device_base": 0x3FF40000,
+    "device_len": 0x1000,
+}
 
 # How big a child's destination region is.
 #
@@ -21225,7 +21298,13 @@ def _child_asm_obj(case, arch, clang):
     dirs = arch_dirs(arch)
     src = os.path.join(dirs["tests"], case["child_asm"])
     obj = os.path.join(dirs["build"], f"{case['name']}.child0.o")
-    _run([clang, f"--target={arch['triple']}", *arch["cc_args"],
+    # The two flash windows are given to the source as the image builder gives
+    # them to a payload it assembles.
+    windows = []
+    if "flash_ibus" in arch:
+        windows = [f"-DSOS_FLASH_IBUS={arch['flash_ibus']}",
+                   f"-DSOS_FLASH_DBUS={arch['flash_dbus']}"]
+    _run([clang, f"--target={arch['triple']}", *arch["cc_args"], *windows,
           "-nostdlib", "-c", src, "-o", obj])
     return obj
 
@@ -21380,9 +21459,75 @@ def _disassemble(elf, clang, what, raw=False, mcpu=None):
     cpu = [f"--mcpu={mcpu}"] if mcpu else []
     result = subprocess.run([objdump, "-d", *shown, *cpu, elf],
                             capture_output=True, text=True)
+    if result.returncode != 0 and raw:
+        # esp-clang's llvm-objdump crashes printing the raw bytes of a long
+        # run it cannot decode, as a literal pool that begins with an
+        # undecodable word is. The same disassembly without the bytes is
+        # read, and each line's bytes are taken from the image.
+        plain = subprocess.run([objdump, "-d", "--no-show-raw-insn", *cpu,
+                                elf], capture_output=True, text=True)
+        if plain.returncode == 0:
+            return _with_raw_bytes(plain.stdout, elf)
     if result.returncode != 0:
         raise ToolError(f"llvm-objdump failed on {elf}: {result.stderr}")
     return result.stdout
+
+
+_DISASM_ADDRESS = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
+
+
+def _with_raw_bytes(plain, elf):
+    """`plain`, an `llvm-objdump -d --no-show-raw-insn` listing of the ELF32
+    `elf`, in the form `-d` prints with each instruction's bytes: a line's
+    bytes run to the next line or symbol of its section, or the section's end,
+    for an instruction the disassembler could not decode, and are the
+    instruction's own two or three, by its first byte, otherwise."""
+    with open(elf, "rb") as f:
+        data = f.read()
+    shoff, = struct.unpack_from("<I", data, 32)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 46)
+    headers = [struct.unpack_from("<10I", data, shoff + shentsize * i)
+               for i in range(shnum)]
+    names = headers[shstrndx][4]
+    sections = {}
+    for h in headers:
+        name = data[names + h[0]:data.index(b"\0", names + h[0])].decode()
+        sections[name] = (h[3], h[4], h[5])          # address, offset, size
+    out, section = [], None
+    # Every address a line or a symbol of a section starts at.
+    starts, current = {}, None
+    plain_lines = plain.splitlines()
+    for text in plain_lines:
+        m = _DISASM_SECTION.match(text)
+        if m:
+            current = m.group(1)
+            starts[current] = []
+            continue
+        if current is not None and (_DISASM_SYMBOL.match(text)
+                                    or _DISASM_ADDRESS.match(text)):
+            starts[current].append(int(text.split()[0].rstrip(":"), 16))
+    for text in plain_lines:
+        m = _DISASM_SECTION.match(text)
+        if m:
+            section = m.group(1)
+            out.append(text)
+            continue
+        m = _DISASM_ADDRESS.match(text)
+        if not m or section is None:
+            out.append(text)
+            continue
+        at, mnemonic, ops = int(m.group(1), 16), m.group(2), m.group(3)
+        base, offset, size = sections[section]
+        first = data[offset + at - base]
+        if mnemonic == "<unknown>":
+            ends = [b for b in starts[section] if b > at] + [base + size]
+            length = min(ends) - at
+        else:
+            length = 2 if (first & 15) >= 8 else 3
+        raw = data[offset + at - base:offset + at - base + length]
+        out.append(f"{at:x}: {' '.join(f'{b:02x}' for b in raw)} "
+                   f"\t{mnemonic} {ops}".rstrip())
+    return "\n".join(out) + "\n"
 
 
 def _check_kernel_fp_free(elf, clang):
@@ -21459,12 +21604,17 @@ def _s3_disasm_lines(disassembly):
     return parse
 
 
-def _s3_kernel_fp_findings(disassembly, esp32s3, symbols):
+def _s3_kernel_fp_findings(disassembly, esp32s3, symbols, refusal=None,
+                           lenient=False):
     """Each line of an S3 kernel image's code that executes an FP or PIE
     instruction outside `S3_FP_ALLOWED_SYMBOLS`, that cannot be decoded, or
     that the check cannot place, as (symbol, finding, line). `disassembly` is
     the image's by the disassembler's generic Xtensa table and `esp32s3` by
     its table for this core; `symbols` is `_elf32_code_symbols`' answer.
+    `refusal(mnemonic, operands)` says what an instruction is refused for
+    (`_s3_kernel_refusal` unless it is given), and `lenient` leaves out the
+    findings about what the check cannot read or place, for an image that is
+    held only to what `refusal` names.
 
     The generic table is the one read, because the core's table lacks
     special registers the kernel uses (CCOUNT, MISC0..MISC3): it prints
@@ -21502,6 +21652,7 @@ def _s3_kernel_fp_findings(disassembly, esp32s3, symbols):
     or `nop.n` (the assembler's alignment fill), or when it runs past the
     next line; anything else is refused as bytes the check cannot place."""
     functions, allowed, objects, data = symbols
+    refusal = refusal or _s3_kernel_refusal
     lines = _s3_disasm_lines(disassembly)(data)
     core = {ln[0]: ln for ln in _s3_disasm_lines(esp32s3)(data)}
 
@@ -21555,18 +21706,49 @@ def _s3_kernel_fp_findings(disassembly, esp32s3, symbols):
             if mnemonic == "<unknown>":
                 again = core.get(at)
                 if again is None or again[2] == "<unknown>":
-                    yield sym, "an instruction that cannot be decoded", text
+                    if not lenient:
+                        yield sym, "an instruction that cannot be decoded", text
                     continue
                 mnemonic, ops, text = again[2], again[3], again[5]
             operands = re.sub(r"<[^>]*>|\.\s*[+-]\s*\d+", "", ops)
-            if (_S3_FP_MNEMONIC.search(mnemonic)
-                    or _S3_FP_OPERAND.search(operands)):
-                yield sym, "an FP or PIE instruction", text
+            what = refusal(mnemonic, operands)
+            if what:
+                yield sym, what, text
             continue
         if (overlaps(at, raw) or held[i] or straddles[i]
                 or mnemonic in ("nop", "nop.n")):
             continue
+        if lenient:
+            continue
         yield sym, "bytes that are neither code nor a literal", text
+
+
+def _s3_kernel_refusal(mnemonic, operands):
+    """What an S3 or ESP32 kernel's instruction is refused for, or None: an
+    FP or PIE instruction, or a register of the ESP32's DFP assist, which no
+    trap saves."""
+    if (_S3_FP_MNEMONIC.search(mnemonic) or _S3_FP_OPERAND.search(operands)
+            or _XT_DFP_OPERAND.search(operands)):
+        return "an FP, DFP or PIE instruction"
+    return None
+
+
+# A register of the ESP32's DFP assist, named as a user register.
+_XT_DFP_OPERAND = re.compile(r"(?<![\w.])f64(?:r_lo|r_hi|s)(?![\w])")
+
+
+def _xtensa_process_refusal(esp32):
+    """The refusal a process image's instruction is held to on a board, as
+    `_s3_kernel_fp_findings` takes it: the DFP assist's registers on either
+    board, which no switch saves, and on the ESP32 the S3's PIE instructions,
+    which its core lacks. A process may use the FPU."""
+    def refusal(mnemonic, operands):
+        if _XT_DFP_OPERAND.search(operands):
+            return "a DFP-assist register"
+        if esp32 and mnemonic.startswith("ee."):
+            return "a PIE instruction, which the ESP32's core lacks"
+        return None
+    return refusal
 
 
 def _elf32_code_symbols(path):
@@ -21599,8 +21781,9 @@ def _elf32_code_symbols(path):
 
 
 def _check_s3_kernel_fp_free(elf, clang, name):
-    """Fail the build if an S3 kernel image executes an FP or PIE
-    instruction outside the two user-state routines, or holds code the
+    """Fail the build if an Xtensa kernel image, the S3's or the ESP32's,
+    executes an FP or PIE instruction outside the two user-state routines, or
+    names a register of the ESP32's DFP assist anywhere, or holds code the
     check cannot read (`_s3_kernel_fp_findings`). The kernel is free of them
     so that a trap never disturbs a thread's FP state; see
     `hal/xtensa-esp32s3/ABI.md` §7c."""
@@ -21615,6 +21798,26 @@ def _check_s3_kernel_fp_free(elf, clang, name):
                           for sym, what, line in bad[:8])
         raise ToolError(f"{name}: the kernel executes FP instructions outside "
                         f"{allowed}, or code the check cannot read:\n{shown}")
+
+
+def _check_xtensa_process_isa(elf, clang, name, esp32):
+    """A process image's ELF, held to its board's ISA by the same disassembly
+    and the same reading of which bytes are code: no DFP-assist register on
+    either board, and on the ESP32 no PIE instruction. A process may use the
+    FPU, so the S3's FP rule is not the one it is held to."""
+    what = "the process ISA check"
+    functions, _allowed, held, objects = _elf32_code_symbols(elf)
+    bad = list(_s3_kernel_fp_findings(
+        _disassemble(elf, clang, what, raw=True),
+        _disassemble(elf, clang, what, raw=True, mcpu="esp32s3"),
+        (functions, [], held, objects),
+        refusal=_xtensa_process_refusal(esp32), lenient=True))
+    if bad:
+        shown = "\n".join(f"  in {sym}: {why}: {line}"
+                          for sym, why, line in bad[:8])
+        raise ToolError(f"{name}: {os.path.basename(elf)} holds an opcode its "
+                        f"board's core lacks or its switch does not "
+                        f"save:\n{shown}")
 
 
 # The start-up of a program written with `main` (`rt/main`), from its image:
@@ -24358,7 +24561,7 @@ def _esp32s3_module_paths(key):
     the console counts its stalls, whether the PSRAM's command layer is its
     fault build, whether the board is `esp32s3-r8`, the flash key, the
     console key and the profile key, and the hot key, which is no module's):
-    `_esp32s3_smoke` says what each is. The `esp32s3-r8` board's `hal` is its
+    `_xtensa_smoke` says what each is. The `esp32s3-r8` board's `hal` is its
     facade, which reaches the S3 HAL as `s3hal`."""
     clock, stall, r8, flash, console, prof = (key[0], key[1], key[3], key[4],
                                               key[5], key[6])
@@ -24441,19 +24644,105 @@ def _esp32s3_profile(clang, lld, blade, key, build):
     return path
 
 
-def _esp32s3_qemu_command(qemu, flash, extra=()):
+# The plain ESP32's flash, as its profile describes it: 4 MiB, the instruction
+# window's 51 pages of 64 KiB and the data window's 64, and the esptool image
+# the mask ROM loads, written at flash 0x1000 with the header's chip, flash
+# mode and speed (hal/xtensa-esp32/ABI.md §1, `board.toml`).
+ESP32_FLASH_BYTES = 4 * 1024 * 1024
+ESP32_FLASH_IBUS = 0x400D0000
+ESP32_FLASH_DBUS = 0x3F400000
+ESP32_FLASH_IBUS_BYTES = 0x330000
+ESP32_FLASH_DBUS_BYTES = 0x400000
+ESP32_BOOT_AT = 0x1000
+
+# The RAM ranges the ROM's loader may load an esptool image's segments into:
+# the kernel's DRAM range and the whole of IRAM `[hot]` may grow into.
+ESP32_BOOT_RAM = [{"base": 0x3FFB0000, "len": 0x1A000},
+                  {"base": 0x40080000, "len": 0x20000}]
+
+# What the emulator's ROM prints of the esptool boot, the first line the
+# smoke holds the console to.
+ESP32_ROM_LINE = "rst:0x1 (POWERON_RESET),boot:0x12 (SPI_FAST_FLASH_BOOT)"
+
+
+def _esp32_module_paths(key):
+    """The ESP32 kernel's module paths at the build keys `key`, the same
+    tuple the S3's are (`_esp32s3_module_paths`) with the keys the board has:
+    the clock key `key[0]`, the console key `key[5]` and the profile key
+    `key[6]`."""
+    hal_dir = os.path.join(HAL_DIR, "xtensa-esp32")
+    keys_dir = os.path.join(hal_dir, "keys")
+    return [CORE_MODULE, f"hal={os.path.join(hal_dir, 'kernel')}",
+            f"xtcore={os.path.join(XTENSA_COMMON_DIR, 'kernel')}",
+            tc().module_path_arg("imgformat"), SOSRT_MODULE, SOSABI_MODULE,
+            f"e32clock={os.path.join(keys_dir, 'clock-' + key[0])}",
+            f"e32console={os.path.join(keys_dir, 'console-' + key[5])}",
+            "xtprof=" + os.path.join(XTENSA_COMMON_DIR, "keys",
+                                     "prof-" + key[6])]
+
+
+def _esp32_native(build):
+    """The ESP32 kernel's native units, each with the object it compiles to,
+    in link order: the trap path before the reset path, since the script
+    lists the `.iram.text.*` sections in the order the objects are linked, and
+    the shared leaves ahead of the board's own."""
+    hal_dir = os.path.join(HAL_DIR, "xtensa-esp32")
+    return [(os.path.join(XTENSA_COMMON_DIR, "kernel", "trap.S"),
+             os.path.join(build, "trap.o")),
+            (os.path.join(hal_dir, "kernel", "boot.S"),
+             os.path.join(build, "boot.o")),
+            (os.path.join(XTENSA_COMMON_DIR, "kernel", "sink.c"),
+             os.path.join(build, "xtsink.o")),
+            (os.path.join(hal_dir, "kernel", "sink.c"),
+             os.path.join(build, "sink.o")),
+            (os.path.join(RT_COMMON_C_DIR, "support.c"),
+             os.path.join(build, "support.o"))]
+
+
+def _esp32_profile(clang, lld, blade, key, build):
+    """The ESP32's profile description at the build keys `key`, written into
+    `build` with its native units' objects beside it; returns its path."""
+    arch = ESP32_ARCH
+    hal_dir = os.path.join(HAL_DIR, "xtensa-esp32")
+    path = os.path.join(build, "sosimage.profile.json")
+    profile = _profile_description(
+        arch, clang, lld, _esp32_native(build),
+        os.path.join(hal_dir, "kernel", "esp32.ld"), _esp32_module_paths(key),
+        flash={"bytes": ESP32_FLASH_BYTES,
+               "instruction_window": ESP32_FLASH_IBUS,
+               "data_window": ESP32_FLASH_DBUS,
+               "instruction_bytes": ESP32_FLASH_IBUS_BYTES,
+               "data_bytes": ESP32_FLASH_DBUS_BYTES,
+               "boot": {"format": "esptool", "at": ESP32_BOOT_AT,
+                        "chip_id": 0, "mode": "dio", "speed": "40m",
+                        "ram": ESP32_BOOT_RAM},
+               "root_slot": {"base": arch["root_slot"][0],
+                             "len": arch["root_slot"][1]},
+               "slots": {"base": arch["slots"][0],
+                         "len": arch["slots"][1],
+                         "count": arch["slots"][2]}},
+        blade=blade)
+    profile["board_link_args"] = list(ESP32S3_BOARD_LINK_ARGS)
+    profile["hot"] = {"board": os.path.join(hal_dir, "board.toml")}
+    if _key_hot(key) is not None:
+        profile["hot"]["value"] = _key_hot(key)
+    _write_json(path, profile)
+    return path
+
+
+def _esp32s3_qemu_command(qemu, flash, extra=(), machine="esp32s3"):
     """The command line that boots the flash image `flash` under the
-    Espressif QEMU `qemu`, its kernel's stops ending it through
-    semihosting, with `extra` after the board's own arguments."""
-    return [qemu, "-machine", "esp32s3", "-nographic", "-semihosting",
+    Espressif QEMU `qemu` as its machine `machine`, its kernel's stops ending
+    it through semihosting, with `extra` after the board's own arguments."""
+    return [qemu, "-machine", machine, "-nographic", "-semihosting",
             "-drive", f"file={flash},if=mtd,format=raw", *extra]
 
 
 def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
-                  feed_after=None):
-    """Boot the flash image `flash` under the Espressif QEMU `qemu`, with
-    `extra` after the board's own arguments; collect the console until the
-    emulator exits, for at most `timeout_s` seconds.
+                  feed_after=None, machine="esp32s3"):
+    """Boot the flash image `flash` under the Espressif QEMU `qemu` as its
+    machine `machine`, with `extra` after the board's own arguments; collect
+    the console until the emulator exits, for at most `timeout_s` seconds.
 
     Returns the transcript and the exit status, or None for a run killed
     at the deadline. Stderr is discarded: QEMU writes `Adding SPI flash
@@ -24477,7 +24766,7 @@ def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
     if feed is not None:
         stdin, write_fd = os.pipe()
     proc = subprocess.Popen(
-        _esp32s3_qemu_command(qemu, flash, extra),
+        _esp32s3_qemu_command(qemu, flash, extra, machine),
         stdin=stdin, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL)
     seen = threading.Event()
@@ -24609,13 +24898,15 @@ def _pwm_driver_plan(quota):
                           {"tag": 5, "source": "outlet", "from": 0}]}]}
 
 
-def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
-                   emit_flash=None, emit_console=None, emit_prof=None,
-                   emit_hot=None, full=False, jobs=1):
-    """The ESP32-S3 board smoke: Xtensa, call0, the `Flat` tier. Returns the
+def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
+                  emit_flash=None, emit_console=None, emit_prof=None,
+                  emit_hot=None, full=False, jobs=1):
+    """The Xtensa board smoke: call0, the `Flat` tier, on the board `target`,
+    `esp32s3` (with its `esp32s3-r8` variant) or `esp32`. Returns the
     process exit status. `wanted` is the `--case` names (underscored), or
     empty for the smoke's own list (`S3_SMOKE`, `R8_SMOKE`, and every case
-    that exists for the board alone); `full` boots every case. A case the
+    that exists for the board alone; the ESP32's is `E32_SMOKE`); `full`
+    boots every case. A case the
     list leaves out is built and linked, and its image checked, but not
     booted. `emit`, a case name, builds that case's board image
     into `emit_out` instead of running anything, at the clock key
@@ -24687,26 +24978,37 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     import glob
     import hashlib
 
-    arch = ESP32S3_ARCH
+    esp32 = target == "esp32"
+    arch = ESP32_ARCH if esp32 else ESP32S3_ARCH
     dirs = arch_dirs(arch)
-    s3_hal = os.path.join(HAL_DIR, "xtensa-esp32s3")
-    s3_build = dirs["build"]
-    s3_tests = dirs["tests"]
-    s3_triple = arch["triple"]
-    flash_bytes = ESP32S3_FLASH_BYTES
-    flash_ibus = ESP32S3_FLASH_IBUS
-    flash_dbus = ESP32S3_FLASH_DBUS
+    hal_name = "xtensa-esp32" if esp32 else "xtensa-esp32s3"
+    board_hal = os.path.join(HAL_DIR, hal_name)
+    board_build = dirs["build"]
+    board_tests = dirs["tests"]
+    # The ESP32-S3's own cases name its payloads; on the ESP32 they are
+    # defined and then left out by `E32_SMOKE`.
+    s3_tests = arch_dirs(ESP32S3_ARCH)["tests"]
+    board_triple = arch["triple"]
+    flash_bytes = ESP32_FLASH_BYTES if esp32 else ESP32S3_FLASH_BYTES
+    flash_ibus = ESP32_FLASH_IBUS if esp32 else ESP32S3_FLASH_IBUS
+    flash_dbus = ESP32_FLASH_DBUS if esp32 else ESP32S3_FLASH_DBUS
     flash_window = ESP32S3_FLASH_WINDOW
     magic_offset = ESP32S3_MAGIC_OFFSET
     magic = ESP32S3_MAGIC
     timeout_s = ESP32S3_TIMEOUT_S
+    linker_script = "esp32.ld" if esp32 else "esp32s3.ld"
+    # The machine the emulator is asked for, and the board's own words in
+    # what it prints: the ROM's first line, the kernel's banner and the
+    # prefix of its stops and faults.
+    machine = target
+    stop_prefix = "SOS-E32:" if esp32 else "SOS-S3:"
 
     qemu, clang, lld = _esp32s3_tools()
 
-    os.makedirs(s3_build, exist_ok=True)
+    os.makedirs(board_build, exist_ok=True)
 
     def cc(src, obj, extra=()):
-        _run([clang, f"--target={s3_triple}", *arch["cc_args"], "-nostdlib",
+        _run([clang, f"--target={board_triple}", *arch["cc_args"], "-nostdlib",
               *extra, "-c", src, "-o", obj])
         return obj
 
@@ -24715,13 +25017,17 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     # `[keys]` lists them. The clock keys that write share `s3clockkit`
     # (`keys/clock-common`), mapped for every image and compiled only into
     # one whose key imports it (`_esp32s3_module_paths`).
-    clock_keys = _board_key_values("xtensa-esp32s3", "clock")
-    flash_keys = _board_key_values("xtensa-esp32s3", "flash")
-    console_keys = _board_key_values("xtensa-esp32s3", "console")
-    prof_keys = _board_key_values("xtensa-esp32s3", "prof")
+    clock_keys = _board_key_values(hal_name, "clock")
+    # The ESP32's harness kernels that move a timer limit map a clock key of
+    # their own (`hal/xtensa-esp32/keys/clock-test-*`), which no image chooses.
+    harness_clocks = ("test-far", "test-behind") if esp32 else ()
+    # The ESP32 has no flash key: the ROM's header sets how the flash is read.
+    flash_keys = ("rom",) if esp32 else _board_key_values(hal_name, "flash")
+    console_keys = _board_key_values(hal_name, "console")
+    prof_keys = _board_key_values(hal_name, "prof")
     # The LDO settings from the eFuse, for every image: plain Saw that only
     # an image whose source imports it compiles.
-    s3_dbias_dir = os.path.join(s3_hal, "dbias", "src")
+    s3_dbias_dir = os.path.join(board_hal, "dbias", "src")
 
     def variant(case):
         """A case's build keys: its clock, whether the console counts its
@@ -24766,20 +25072,20 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     def mspi_object(key):
         """The PSRAM command layer's object for an image at these keys."""
         if python_path:
-            return os.path.join(s3_build, "mspi.o")
+            return os.path.join(board_build, "mspi.o")
         return os.path.join(arch_dirs(variant_arch(key))["build"], "mspi.o")
 
-    module_paths = _esp32s3_module_paths
+    module_paths = _esp32_module_paths if esp32 else _esp32s3_module_paths
 
     def kernel_obj(name, src, key):
-        obj = os.path.join(s3_build, f"{name}.kernel.o")
+        obj = os.path.join(board_build, f"{name}.kernel.o")
         paths = []
         for path in module_paths(key):
             paths += ["--module-path", path]
         _run(tc().sawc() + [src, "-o", obj, "-Oz",
                             "--freestanding", "--no-hidden-alloc",
                             "--runtime-provider",
-                            "--target", s3_triple, *paths])
+                            "--target", board_triple, *paths])
         return obj
 
     def elf_symbols(data):
@@ -24893,14 +25199,14 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         A board image is linked with no `simcall` in its stops (`board`), and
         is never booted here: QEMU's runs are the emulator's image."""
         tag = "board" if board else "flash"
-        elf = os.path.join(s3_build, f"{name}.{tag}.elf")
-        flash = os.path.join(s3_build, f"{name}.{tag}.bin")
+        elf = os.path.join(board_build, f"{name}.{tag}.elf")
+        flash = os.path.join(board_build, f"{name}.{tag}.bin")
         board_args = ["--defsym=_sos_semihosting=0"] if board else []
         slots = _write_image_slots(arch, children,
-                                   os.path.join(s3_build, f"{name}.slots"))
+                                   os.path.join(board_build, f"{name}.slots"))
         hal = ESP32S3_R8_ARCH["name"] if r8 else "xtensa-esp32s3"
         _write_hot_pieces(packager, hal, hot, slots, objs)
-        _run([lld, "-T", os.path.join(s3_hal, "kernel", "esp32s3.ld"),
+        _run([lld, "-T", os.path.join(board_hal, "kernel", "esp32s3.ld"),
               "--gc-sections", "-L", slots, *board_args, "-o", elf, *objs])
         hot_printed[name] = _run_sosimage(
             packager, ["hot-check", os.path.join(HAL_DIR, hal, "board.toml"),
@@ -25157,11 +25463,16 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         return _boot_esp32s3(qemu, flash, timeout_s, extra,
                              feed=case.get("stdin"),
                              at_once=case.get("stdin_at_once", False),
-                             feed_after=case.get("stdin_after"))
+                             feed_after=case.get("stdin_after"),
+                             machine=machine)
 
-    rom = "ESP-ROM:esp32s3-20210327"
-    banner = "SOS M1: kernel up on xtensa (ESP32-S3)"
-    halt_pass = "SOS-S3: halt pass"
+    rom = ESP32_ROM_LINE if esp32 else "ESP-ROM:esp32s3-20210327"
+    banner = ("SOS M1: kernel up on xtensa (ESP32)" if esp32
+              else "SOS M1: kernel up on xtensa (ESP32-S3)")
+    halt_pass = f"{stop_prefix} halt pass"
+    irq_line = arch["selftest_line"]
+    # Whether the smoke boots the case: the ESP32's every case is its own.
+    boots = (lambda name: name in E32_SMOKE) if esp32 else _s3_boots
     clock_xtal40_lines = ESP32S3_CLOCK_XTAL40_LINES
     # The `pll80` clock line as the emulator prints it, the same way. The
     # emulator's word has the CPU on the PLL already, so the key keeps it and
@@ -25371,7 +25682,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # on. SYSTIMER's CONF still reads its reset value, which the
             # key's first step past the check would have changed.
             "name": "pll160_refused",
-            "src": os.path.join(s3_tests, "pll160_refused.saw"),
+            "src": os.path.join(board_tests, "pll160_refused.saw"),
             "clock": "pll160",
             # The analog master, ANA_CONFIG, ANA_CONFIG2, both clock words
             # and SYSTIMER's CONF: none is stored.
@@ -25432,7 +25743,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # The `pll240` key handed a digital setting for 240 MHz outside
             # the range ESP-IDF's arithmetic gives it, as `pll160_refused`.
             "name": "pll240_refused",
-            "src": os.path.join(s3_tests, "pll240_refused.saw"),
+            "src": os.path.join(board_tests, "pll240_refused.saw"),
             "clock": "pll240",
             "device_untouched": [0x6000E000, 0x6000E044, 0x6000E048,
                                  0x600C0010, 0x600C0060, 0x60023000],
@@ -25451,7 +25762,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # (not even SYSTIMER's CONF, which still reads its reset value;
             # nor RTC_CNTL_OPTIONS0), says so, and the boot goes on.
             "name": "xtal40_found_at_240",
-            "src": os.path.join(s3_tests, "clock_found_240.saw"),
+            "src": os.path.join(board_tests, "clock_found_240.saw"),
             "clock": "xtal40",
             "device_untouched": nothing_clocked,
             "expect_out": [rom, not_lowered("xtal40"),
@@ -25460,7 +25771,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         },
         {
             "name": "pll80_found_at_240",
-            "src": os.path.join(s3_tests, "clock_found_240.saw"),
+            "src": os.path.join(board_tests, "clock_found_240.saw"),
             "clock": "pll80",
             "device_untouched": nothing_clocked,
             "expect_out": [rom, not_lowered("pll80"),
@@ -25469,7 +25780,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         },
         {
             "name": "pll160_found_at_240",
-            "src": os.path.join(s3_tests, "clock_found_240.saw"),
+            "src": os.path.join(board_tests, "clock_found_240.saw"),
             "clock": "pll160",
             "device_untouched": nothing_clocked,
             "expect_out": [rom, not_lowered("pll160"),
@@ -25481,7 +25792,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # takes its switch, the two LDO writes and the wait first, as
             # `boot_pll240` does.
             "name": "pll240_found_at_240",
-            "src": os.path.join(s3_tests, "clock_found_240.saw"),
+            "src": os.path.join(board_tests, "clock_found_240.saw"),
             "clock": "pll240",
             "expect_stores": ldo_stores(28, 28, 2),
             "expect_counter_span": ldo_wait(28, 2),
@@ -25499,7 +25810,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # switch and prints its line, with the words handed in as the
             # ones found.
             "name": "xtal40_found_crystal",
-            "src": os.path.join(s3_tests, "clock_found_crystal.saw"),
+            "src": os.path.join(board_tests, "clock_found_crystal.saw"),
             "clock": "xtal40",
             "expect_out": [rom,
                            "SOS-S3: clock xtal40 sysclk=0x000a8001->0x000a8401 "
@@ -25599,9 +25910,10 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             "name": "external_irq",
             "src": os.path.join(TESTS_DIR, "extirq.saw"),
             "asm": "payload_spin.S",
-            "expect_out": [rom, "SOS M2: raised external irq 0x0000001b",
+            "expect_out": [rom,
+                           f"SOS M2: raised external irq 0x{irq_line:08x}",
                            "SOS M2: entering U-mode",
-                           "SOS: external irq 0x0000001b",
+                           f"SOS: external irq 0x{irq_line:08x}",
                            halt_pass],
             "expect_clean_exit": True,
         },
@@ -25614,7 +25926,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             "name": "console_held",
             "src": os.path.join(TESTS_DIR, "console_held.saw"),
             "asm": "payload_spin.S",
-            "expect_out": [rom, "SOS M2: raised external irq 0x0000001b",
+            "expect_out": [rom, f"SOS M2: raised external irq 0x{irq_line:08x}",
                            "SOS M2: claimed, entering U-mode\n"
                            "SOS: console handover\n"
                            "SOS: console returned, lines held=",
@@ -25645,7 +25957,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # off a CPU interrupt no longer reaches it. The file's header has
             # each step.
             "name": "irq_takeback",
-            "src": os.path.join(s3_tests, "irq_takeback.saw"),
+            "src": os.path.join(board_tests, "irq_takeback.saw"),
             "expect_out": [rom,
                            "SOS irqtb: 27 raised, poll=0x0000001b",
                            "SOS irqtb: 27 masked while asserting, "
@@ -25678,7 +25990,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # ROM's dummy bytes. Those lines are asserted as far as their
             # first word's name.
             "name": "s3_mem_probe",
-            "src": os.path.join(s3_tests, "s3_mem_probe.saw"),
+            "src": os.path.join(board_tests, "s3_mem_probe.saw"),
             "read_only_probe": True,
             "expect_out": [
                 rom,
@@ -25719,7 +26031,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # eFuse reads 0 (the smoke gives it no file), a block version
             # below the PVT scheme's, so the settings are ESP-IDF's defaults.
             "name": "s3_dbias_probe",
-            "src": os.path.join(s3_tests, "s3_dbias_probe.saw"),
+            "src": os.path.join(board_tests, "s3_dbias_probe.saw"),
             "read_only_probe": True,
             "pure_modules": {"s3dbias": s3_dbias_dir},
             "expect_out": [
@@ -25744,7 +26056,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # are the ones the image builder's tests hold to ESP-IDF's
             # arithmetic for these fields (`tests/s3_dbias.saw`).
             "name": "s3_dbias_probe_calibrated",
-            "src": os.path.join(s3_tests, "s3_dbias_probe.saw"),
+            "src": os.path.join(board_tests, "s3_dbias_probe.saw"),
             "read_only_probe": True,
             "pure_modules": {"s3dbias": s3_dbias_dir},
             "efuse": s3_calibrated_efuse,
@@ -25916,7 +26228,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # entered at WINDOWBASE 1; and the ROM again with every
             # WINDOWSTART bit set before the call and the same after it.
             "name": "rom_call",
-            "src": os.path.join(s3_tests, "rom_call.saw"),
+            "src": os.path.join(board_tests, "rom_call.saw"),
             "asm": "rom_call.S",
             "expect_out": [rom, "SOS rom: crc32_le=0xcbf43926",
                            # The ROM ELF's own initial table, as its RAM
@@ -25945,7 +26257,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # access is the overflow handler's first store, below `bad`,
             # and DEPC is that store: WindowOverflow8 is VECBASE + 0x80.
             "name": "rom_spill_fault",
-            "src": os.path.join(s3_tests, "rom_spill_fault.saw"),
+            "src": os.path.join(board_tests, "rom_spill_fault.saw"),
             "asm": "rom_call.S",
             "expect_out": [rom, "SOS rom: spilling below 0x10000010 from "
                            "the kernel",
@@ -25959,7 +26271,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # Once the loader has begun, a windowed call is refused before
             # the callee runs, and the machine stops.
             "name": "rom_call_refused",
-            "src": os.path.join(s3_tests, "rom_call_refused.saw"),
+            "src": os.path.join(board_tests, "rom_call_refused.saw"),
             "asm": "rom_call.S",
             "expect_out": [rom, "SOS rom: before the loader, "
                            "crc32_le=0xcbf43926",
@@ -25971,8 +26283,8 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_clean_exit": False,
             "expect_status": 6,
         },
-        # A kernel with an FP or PIE instruction outside the FP state's save
-        # and load, in `ktest_fp_planted`, which `kmain` calls: the
+        # A kernel with an FP, DFP or PIE instruction outside the FP state's
+        # save and load, in `ktest_fp_planted`, which `kmain` calls: the
         # disassembly of the linked image finds it
         # (`_check_s3_kernel_fp_free`), and the build is refused. One kernel
         # per kind: an FP move (`fp_planted.S`), an FP-option op (`add.s`),
@@ -25980,12 +26292,12 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         # in code with no symbol size.
         *[{
             "name": name,
-            "src": os.path.join(s3_tests, "fp_planted.saw"),
+            "src": os.path.join(board_tests, "fp_planted.saw"),
             "asm": f"{name}.S",
             "expect_build_error": "the kernel executes FP instructions "
                                   "outside sos_fp_save, sos_fp_load, or code "
                                   "the check cannot read:\n  in "
-                                  "ktest_fp_planted: an FP or PIE "
+                                  "ktest_fp_planted: an FP, DFP or PIE "
                                   "instruction:",
             "expect_out": [],
             "expect_clean_exit": False,
@@ -26001,7 +26313,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # the trap from an active thread whose area it does not hold,
             # which stops the machine as a kernel bug.
             "name": "fp_owner",
-            "src": os.path.join(s3_tests, "fp_owner.saw"),
+            "src": os.path.join(board_tests, "fp_owner.saw"),
             "expect_out": [rom,
                            "SOS fpowner: A's first use: claimed\n"
                            "SOS fpowner: B's first use: claimed\n"
@@ -26024,7 +26336,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # bits it clears in RTC_CNTL_OPTIONS0, which the emulator keeps,
             # come back clear with the bits beside them as they were.
             "name": "pll_bringup",
-            "src": os.path.join(s3_tests, "pll_bringup.saw"),
+            "src": os.path.join(board_tests, "pll_bringup.saw"),
             "expect_out": [rom, "SOS pll: bringup=0x00000001 "
                            "options0=0x1c000000",
                            halt_pass],
@@ -26042,7 +26354,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # counter is answered without a sleep. After each wait PS is the
             # kernel's own, 0x0F: the vector puts INTLEVEL 15 back.
             "name": "idle_wake",
-            "src": os.path.join(s3_tests, "idle_wake.saw"),
+            "src": os.path.join(board_tests, "idle_wake.saw"),
             "asm": "idle_ps.S",
             "expect_out": [rom,
                            "SOS idle: a deadline 1 ms ahead, poll=0x00000400, "
@@ -26059,7 +26371,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # INTLEVEL 0 in a kernel path, is a kernel fault: a level-1
             # interrupt (EXCCAUSE 4) at the kernel vector (0x300).
             "name": "kernel_irq_fault",
-            "src": os.path.join(s3_tests, "kernel_irq_fault.saw"),
+            "src": os.path.join(board_tests, "kernel_irq_fault.saw"),
             "asm": "kernel_irq.S",
             "expect_out": [rom, "SOS kirq: line 0x0000001b pending, "
                            "INTLEVEL 0 in a kernel path",
@@ -26072,7 +26384,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # The same for a `waiti` that is not the idle wait's: the kernel
             # vector holds the interrupt to the idle wait's own address.
             "name": "kernel_irq_stray_waiti",
-            "src": os.path.join(s3_tests, "kernel_irq_stray_waiti.saw"),
+            "src": os.path.join(board_tests, "kernel_irq_stray_waiti.saw"),
             "asm": "kernel_irq.S",
             "expect_out": [rom, "SOS kirq: line 0x0000001b pending, "
                            "a waiti that is not the idle wait's",
@@ -26174,7 +26486,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         them."""
         case = {
             "name": name,
-            "src": os.path.join(s3_tests, src),
+            "src": os.path.join(board_tests, src),
             "psram": keys.pop("psram", {}),
             "flash_commands": flash_once,
             "expect_out": [rom, *lines,
@@ -26198,7 +26510,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # and the mode registers are the emulator's AP chip at power-on.
             # SPI0 is not modelled and reads 0. The cycle count is host time.
             "name": "psram_identity",
-            "src": os.path.join(s3_tests, "psram_identity.saw"),
+            "src": os.path.join(board_tests, "psram_identity.saw"),
             "psram": {},
             "flash_commands": flash_once,
             "expect_out": [
@@ -26230,7 +26542,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # board image built at a key runs at it. The emulator's clock
             # words are the same under every key (`PSRAM_EMULATOR_CLOCK`).
             "name": "psram_identity_pll80",
-            "src": os.path.join(s3_tests, "psram_identity.saw"),
+            "src": os.path.join(board_tests, "psram_identity.saw"),
             "clock": "pll80",
             "psram": {},
             "flash_commands": flash_once,
@@ -26251,7 +26563,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         # and the input selects of signals 2 and 3 with bit 7 cleared.
         *[{
             "name": name,
-            "src": os.path.join(s3_tests, "psram_fault.saw"),
+            "src": os.path.join(board_tests, "psram_fault.saw"),
             "psram": {"fault": {"step": 0x10, "addr": addr, "value": found,
                                 "count": 1}},
             "psram_fault": True,
@@ -26279,7 +26591,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # wide; a unit, a window or an end out of place moves it by a
             # factor.
             "name": "psram_mode",
-            "src": os.path.join(s3_tests, "psram_mode.saw"),
+            "src": os.path.join(board_tests, "psram_mode.saw"),
             "psram": {},
             "icount": True,
             "expect_number": [{"after": "SOS psram: CPU ",
@@ -26299,7 +26611,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # The mode write at a clock key that writes, the key run first
             # as in `psram_identity_pll80`.
             "name": "psram_mode_pll80",
-            "src": os.path.join(s3_tests, "psram_mode.saw"),
+            "src": os.path.join(board_tests, "psram_mode.saw"),
             "clock": "pll80",
             "psram": {},
             "flash_commands": flash_once,
@@ -26318,7 +26630,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # mode-register reads, and none after them, so nothing is
             # written to the chip.
             "name": "psram_identity_commands",
-            "src": os.path.join(s3_tests, "psram_fault.saw"),
+            "src": os.path.join(board_tests, "psram_fault.saw"),
             "psram": {},
             "psram_fault": True,
             "flash_commands": flash_once,
@@ -26337,7 +26649,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         # busy, it answers 2049, after twelve probes of 2049 to 4096.
         *[{
             "name": name,
-            "src": os.path.join(s3_tests, "psram_fault.saw"),
+            "src": os.path.join(board_tests, "psram_fault.saw"),
             "psram": {"time_which": 3, **fault},
             "psram_fault": True,
             "flash_commands": flash_once,
@@ -26359,7 +26671,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # P1 at divide by 2: the commands run at a clock word other than
             # the one SPI1 holds, and S10 puts the ROM's back.
             "name": "psram_identity_divider_2",
-            "src": os.path.join(s3_tests, "psram_identity.saw"),
+            "src": os.path.join(board_tests, "psram_identity.saw"),
             "psram": {"expect": {"divider": 0x00010001}},
             "flash_commands": flash_once,
             "expect_out": [
@@ -26478,7 +26790,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         # above them set, the bring-up runs on through S8.
         {
             "name": "psram_core_clk_sel_masked",
-            "src": os.path.join(s3_tests, "psram_fault.saw"),
+            "src": os.path.join(board_tests, "psram_fault.saw"),
             "psram": {"fault": {"step": 0x03, "addr": 0x6000_30EC,
                                 "value": 0xFFFF_FFFC, "count": every_time}},
             "psram_fault": True,
@@ -26580,7 +26892,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # and last entries are held as stores; the entries on either
             # side of the map are not stored to.
             "name": "psram_map",
-            "src": os.path.join(s3_tests, "psram_fault.saw"),
+            "src": os.path.join(board_tests, "psram_fault.saw"),
             "psram": {"last_step": 0xC0},
             "psram_fault": True,
             "flash_commands": flash_once,
@@ -26597,7 +26909,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # The call through S11 alone: SPI0's PSRAM side, and no MMU
             # entry stored to.
             "name": "psram_spi0_only",
-            "src": os.path.join(s3_tests, "psram_fault.saw"),
+            "src": os.path.join(board_tests, "psram_fault.saw"),
             "psram": {"last_step": 0xB0},
             "psram_fault": True,
             "flash_commands": flash_once,
@@ -26644,7 +26956,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         {
             # The fault record in a kernel that is not the fault harness.
             "name": "psram_fault_outside_harness",
-            "src": os.path.join(s3_tests, "psram_identity.saw"),
+            "src": os.path.join(board_tests, "psram_identity.saw"),
             "psram": {},
             "psram_fault": True,
             "expect_build_error": "is not a fault harness of the command "
@@ -26655,7 +26967,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         {
             # And in the fault harness's board image.
             "name": "psram_fault_board_image",
-            "src": os.path.join(s3_tests, "psram_fault.saw"),
+            "src": os.path.join(board_tests, "psram_fault.saw"),
             "psram": {},
             "psram_fault": True,
             "board_image": True,
@@ -26760,7 +27072,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         """A read through the fault harness that stops at `stop`."""
         return {
             "name": name,
-            "src": os.path.join(s3_tests, "flash_fault.saw"),
+            "src": os.path.join(board_tests, "flash_fault.saw"),
             "flash": flash,
             "psram_fault": True,
             "flash_commands": list(heard),
@@ -26775,7 +27087,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         """A read through the fault harness that finishes, counted."""
         return {
             "name": name,
-            "src": os.path.join(s3_tests, "flash_fault.saw"),
+            "src": os.path.join(board_tests, "flash_fault.saw"),
             "flash": {"opcode": op, "address": addr},
             "psram_fault": True,
             "flash_commands": ["0xab", *heard],
@@ -26796,7 +27108,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         flash but the ROM's command."""
         return {
             "name": name,
-            "src": os.path.join(s3_tests, "s3_flash_probe.saw"),
+            "src": os.path.join(board_tests, "s3_flash_probe.saw"),
             "flash": {"misc": misc},
             "flash_commands": ["0xab"],
             "expect_spi1_stores": ([] if misc is None
@@ -26823,7 +27135,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # and the caches' autoload words read DONE. Board stage F0 at
             # `--emit-flash` (ABI.md §18c).
             "name": "s3_flash_probe",
-            "src": os.path.join(s3_tests, "s3_flash_probe.saw"),
+            "src": os.path.join(board_tests, "s3_flash_probe.saw"),
             "flash": {},
             "flash_commands": ["0xab", "0x9f", "0x5", "0x35", "0x0", "0x15",
                                "0x5a"],
@@ -26862,7 +27174,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         # 9Fh reaches the flash.
         *[{
             "name": name,
-            "src": os.path.join(s3_tests, "s3_flash_probe.saw"),
+            "src": os.path.join(board_tests, "s3_flash_probe.saw"),
             "flash": flash,
             "efuse": efuse,
             "expect_spi1_stores": (misc_setup
@@ -26918,7 +27230,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         # SPI1 but the setup's MISC word, and the flash hears only the ROM.
         {
             "name": "flash_read_sweep",
-            "src": os.path.join(s3_tests, "flash_fault.saw"),
+            "src": os.path.join(board_tests, "flash_fault.saw"),
             "flash": {"sweep": 1},
             "psram_fault": True,
             "flash_commands": ["0xab"],
@@ -27005,7 +27317,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         {
             # The fault record in the flash harness's board image.
             "name": "flash_fault_board_image",
-            "src": os.path.join(s3_tests, "flash_fault.saw"),
+            "src": os.path.join(board_tests, "flash_fault.saw"),
             "flash": {"opcode": 0x9F},
             "psram_fault": True,
             "board_image": True,
@@ -27021,7 +27333,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         # without changing the boot path every image shares.
         *[{
             "name": name,
-            "src": os.path.join(s3_tests, "rom_flash_reference.saw"),
+            "src": os.path.join(board_tests, "rom_flash_reference.saw"),
             "asm": "rom_flash_reference.S",
             "expect_build_error": finding,
             "expect_out": [],
@@ -27128,7 +27440,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                         "b3000000": 0x0050_000D}
     kernel_cases += [{
         "name": f"console_found_{key}",
-        "src": os.path.join(s3_tests, "console_found.saw"),
+        "src": os.path.join(board_tests, "console_found.saw"),
         "console": key,
         "expect_uart_stores": [(0x6000_0014, divisor)],
         "expect_uart_drain": True,
@@ -27157,13 +27469,13 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     console_long_line = "0123456789ABCDEF" * 16
     kernel_cases += [{
         "name": "console_line",
-        "src": os.path.join(s3_tests, "console_line.saw"),
+        "src": os.path.join(board_tests, "console_line.saw"),
         "expect_out": [rom, f"SOS consoleline: {console_long_line}",
                        halt_pass],
         "expect_clean_exit": True,
     }] + [{
         "name": f"console_line_{key}",
-        "src": os.path.join(s3_tests, "console_line.saw"),
+        "src": os.path.join(board_tests, "console_line.saw"),
         "console": key,
         "expect_out": [rom, console_refused(key),
                        f"SOS consoleline: {console_long_line}", halt_pass],
@@ -27311,7 +27623,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             clock[-1] += lines.pop(0)
         return {
             "name": name,
-            "src": os.path.join(s3_tests, "flash_switch.saw"),
+            "src": os.path.join(board_tests, "flash_switch.saw"),
             "clock": "pll80",
             "psram_fault": True,
             "flash_switch": dict(spec, mode=key),
@@ -27758,7 +28070,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                  heard=None):
         case = {
             "name": name,
-            "src": os.path.join(s3_tests, "flash_key_halt.saw"),
+            "src": os.path.join(board_tests, "flash_key_halt.saw"),
             "clock": "pll80",
             "flash_key": key,
             "psram_fault": True,
@@ -28044,7 +28356,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     # part's clock words at the image's key).
     def r8(name, src, lines, **keys):
         case = {"name": name, "board": "r8",
-                "src": os.path.join(s3_tests, src),
+                "src": os.path.join(board_tests, src),
                 "flash_commands": flash_once,
                 "expect_out": [rom, *lines, halt_pass],
                 "expect_clean_exit": True}
@@ -29860,7 +30172,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         return {
             "name": name,
             "board": "r8",
-            "src": os.path.join(s3_tests, "psram_stress.saw"),
+            "src": os.path.join(board_tests, "psram_stress.saw"),
             "root_pkg": os.path.join(TESTS_DIR, "psram-stress"),
             "tick": tick,
             "pool": True,
@@ -29952,10 +30264,74 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             print(f"{RED}{case['name']} is isolated-only: "
                   f"{case['tier_reason']}{RESET}", file=sys.stderr)
             return 1
+    if esp32:
+        # The ISA checks, each held to a fixture of one opcode it must refuse
+        # (`isa_mutant`), on the ESP32's kernel and on a process of each
+        # board: the DFP assist's registers go nowhere, and the S3's PIE only
+        # on the ESP32.
+        kernel_cases += [
+            {
+                # A deadline several leads away takes early interrupts that
+                # deliver nothing (the HAL counts them), and is delivered
+                # with the clock at or past it. On the instruction-counted
+                # clock, 20 boots.
+                "name": "timer_far",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "timer_far.saw"),
+                "clock": "test-far", "icount": True,
+                "expect_out": [rom, "SOS far: begin",
+                               "SOS far: early interrupts delivered nothing",
+                               halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # A deadline already past fires though the comparator's first
+                # write lands behind the counter. 20 boots.
+                "name": "timer_behind",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "timer_behind.saw"),
+                "clock": "test-behind", "icount": True,
+                "expect_out": [rom, "SOS behind: begin",
+                               "SOS behind: the comparator fired",
+                               halt_pass],
+                "expect_clean_exit": True,
+            },
+            {"name": "isa_check_clean", "isa_mutant": "NONE",
+             "isa_checks": [("kernel", None, None), ("process", True, None),
+                            ("process", False, None)],
+             "expect_out": [], "expect_clean_exit": True},
+            {"name": "isa_mutant_dfp_read", "isa_mutant": "DFP_READ",
+             "isa_checks": [("kernel", None, "f64r_lo"),
+                            ("process", True, "a DFP-assist register"),
+                            ("process", False, "a DFP-assist register")],
+             "expect_out": [], "expect_clean_exit": True},
+            {"name": "isa_mutant_dfp_write", "isa_mutant": "DFP_WRITE",
+             "isa_checks": [("kernel", None, "f64s"),
+                            ("process", True, "a DFP-assist register"),
+                            ("process", False, "a DFP-assist register")],
+             "expect_out": [], "expect_clean_exit": True},
+            {"name": "isa_mutant_pie", "isa_mutant": "PIE",
+             "isa_checks": [("kernel", None, "ee.zero.q"),
+                            ("process", True, "a PIE instruction"),
+                            ("process", False, None)],
+             "expect_out": [], "expect_clean_exit": True},
+        ]
     cases = kernel_cases + process_cases
+    if esp32:
+        # The ESP32's cases are the ones `E32_SMOKE` names, in the S3's own
+        # form with the board's words in what they expect: the stop and fault
+        # prefix.
+        cases = [c for c in cases if c["name"] in E32_SMOKE]
+        process_cases = [c for c in process_cases if c["name"] in E32_SMOKE]
+        for case in cases:
+            if "expect_out" in case:
+                case["expect_out"] = [
+                    text.replace("SOS-S3:", stop_prefix)
+                    for text in case["expect_out"]]
 
     known = {c["name"] for c in cases}
-    unlisted = [n for n in (*S3_SMOKE, *R8_SMOKE) if n not in known]
+    unlisted = [n for n in (E32_SMOKE if esp32 else (*S3_SMOKE, *R8_SMOKE))
+                if n not in known]
     if unlisted:
         print(f"{RED}the smoke lists name no such case: "
               f"{', '.join(unlisted)}{RESET}", file=sys.stderr)
@@ -29965,10 +30341,14 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     if emit is not None:
         wanted = [emit]
     # `--case product` names the product phase (`_product_rows_esp32s3`),
-    # which a run that builds a board image leaves out.
-    run_product = emit is None and (not wanted or PRODUCT_PHASE in wanted)
-    only_product = bool(wanted) and all(w == PRODUCT_PHASE for w in wanted)
-    wanted = [w for w in wanted if w != PRODUCT_PHASE]
+    # which a run that builds a board image leaves out. The phase builds the
+    # template's S3 image, so the ESP32's smoke has none.
+    run_product = (not esp32 and emit is None
+                   and (not wanted or PRODUCT_PHASE in wanted))
+    only_product = (not esp32 and bool(wanted)
+                    and all(w == PRODUCT_PHASE for w in wanted))
+    if not esp32:
+        wanted = [w for w in wanted if w != PRODUCT_PHASE]
     if only_product:
         cases = []
         process_cases = []
@@ -29976,7 +30356,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         names = [c["name"] for c in cases]
         unknown = [w for w in wanted if w not in names]
         if unknown:
-            print(f"{RED}unknown --case for --board esp32s3: "
+            print(f"{RED}unknown --case for --board {target}: "
                   f"{', '.join(unknown)}; known: {', '.join(names)}{RESET}",
                   file=sys.stderr)
             return 2
@@ -30001,7 +30381,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         cases = [keyed]
         process_cases = [keyed] if process_cases else []
     for case in cases:
-        if variant(case)[0] not in clock_keys:
+        if variant(case)[0] not in (*clock_keys, *harness_clocks):
             print(f"{RED}{case['name']}: unknown clock key "
                   f"{variant(case)[0]!r}; known: {', '.join(clock_keys)}"
                   f"{RESET}", file=sys.stderr)
@@ -30028,26 +30408,33 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     else:
         built = cases
 
-    print(f"{BOLD}SOS ESP32-S3 board smoke{RESET}")
+    chip = "ESP32" if esp32 else "ESP32-S3"
+    print(f"{BOLD}SOS {chip} board smoke{RESET}")
     print(f"  qemu   {qemu}")
     print(f"  clang  {clang}")
-    print(f"  target {s3_triple} (a call0 kernel; the Flat tier)")
-    print(f"  esp32s3-r8 runs every process case but {', '.join(s3_only)}, "
-          "which read the esp32s3 board's pool base, and those built from "
-          "a hand-written image, which names its board, or refused at "
-          "their build: " + ", ".join(n for n in r8_left_out
-                                      if n not in s3_only))
+    print(f"  target {board_triple} (a call0 kernel; the Flat tier)")
+    if not esp32:
+        print(f"  esp32s3-r8 runs every process case but "
+              f"{', '.join(s3_only)}, "
+              "which read the esp32s3 board's pool base, and those built from "
+              "a hand-written image, which names its board, or refused at "
+              "their build: " + ", ".join(n for n in r8_left_out
+                                          if n not in s3_only))
     print(f"  sawlang: {tc().source}  {tc().root or tc().sawc_env_value()}")
 
     # Blade builds the packages and the image builder, which builds every
     # process's package (`packager`) on the runner's own image path too.
     python_path = _python_builder()
+    if esp32 and python_path:
+        print(f"{RED}SOS_IMAGE_BUILDER=python builds no ESP32 image: the "
+              f"esptool image is the image builder's{RESET}", file=sys.stderr)
+        return 2
     builder = None
     # What the image builder printed for each case's image, which carries the
     # hot path's regions (`_hot_lines`).
     hot_printed = {}
     try:
-        blade_bin = _build_blade(s3_build)
+        blade_bin = _build_blade(board_build)
         _link_sawlang()
         packager = _build_sosimage(blade_bin)
         if not python_path:
@@ -30073,9 +30460,9 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         if python_path:
             shared = [cc(src, obj,
                          extra=("-O2",) if src.endswith(".c") else ())
-                      for src, obj in _esp32s3_native(s3_build)]
+                      for src, obj in _esp32s3_native(board_build)]
         for key in keys_used:
-            profiles[key] = _esp32s3_profile(
+            profiles[key] = (_esp32_profile if esp32 else _esp32s3_profile)(
                 clang, lld, blade_bin, key,
                 arch_dirs(variant_arch(key))["build"])
             if not python_path:
@@ -30122,6 +30509,16 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             try:
                 image = _build_process(packager, profiles[keys_used[0]],
                                        arch, pkg, role, env, plan, inputs)
+                # Every process is held to its board's ISA (a refused image
+                # is deleted, so nothing refused is stitched into an image).
+                try:
+                    for elf in glob.glob(os.path.join(
+                            os.path.splitext(image)[0], "*.elf")):
+                        _check_xtensa_process_isa(elf, clang, f"{pkg}:{role}",
+                                                  esp32)
+                except ToolError:
+                    os.remove(image)
+                    raise
             except ToolError as e:
                 if _expected_build_failure(process_cases, pkg, role, e,
                                            refused):
@@ -30164,8 +30561,11 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     main_src = os.path.join(KERNEL_DIR, "main.saw")
     firsts = {}
     for key in keys_used:
-        if all(c.get("expect_build_error") for c in built
-               if variant(c) == key):
+        # A harness clock key is no value of the board's clock key, so a
+        # board description is not held to a profile that maps one.
+        if key[0] in harness_clocks or all(
+                c.get("expect_build_error") for c in built
+                if variant(c) == key):
             continue
         firsts.setdefault(key[3], key)
     for key in ([] if python_path else keys_used):
@@ -30213,14 +30613,17 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         # kernel may refer to a ROM routine that can write the flash, and
         # none may execute an FP or boolean instruction outside the FP
         # state's save and load. A refused image is deleted, so nothing
-        # refused can be written to a board from the build directory.
+        # refused can be written to a board from the build directory. The
+        # ESP32 has no PSRAM command layer and no flash switch, so its image
+        # is held only to the ISA.
         try:
             _check_s3_kernel_fp_free(elf, clang, case["name"])
-            check_iram(mspi_object(variant(case)), elf)
-            with open(elf, "rb") as f:
-                check_psram_fault(case["name"], elf_symbols(f.read()),
-                                  case.get("src", ""), board)
-            check_rom_flash_references(case["name"], elf)
+            if not esp32:
+                check_iram(mspi_object(variant(case)), elf)
+                with open(elf, "rb") as f:
+                    check_psram_fault(case["name"], elf_symbols(f.read()),
+                                      case.get("src", ""), board)
+                check_rom_flash_references(case["name"], elf)
         except ToolError:
             for path in (made[0], elf):
                 if os.path.exists(path):
@@ -30247,7 +30650,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             hot_printed[name] = printed
             return (elf[:-len(".elf")] + ".flash.bin", int(found.group(1)),
                     int(found.group(2))), elf
-        elf = os.path.join(s3_build, f"{name}.{tag}.elf")
+        elf = os.path.join(board_build, f"{name}.{tag}.elf")
         if python_path:
             return flash_image(name, case_objs(case), _child_count(case),
                                board=board, check=check,
@@ -30256,7 +30659,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         failure = kernel_failures[(case["src"], key)]
         if failure is not None:
             raise failure
-        flash = os.path.join(s3_build, f"{name}.{tag}.bin")
+        flash = os.path.join(board_build, f"{name}.{tag}.bin")
         payload = None
         if "psram" in case:
             payload = _psram_case_asm(case, key[0], board)
@@ -30283,8 +30686,8 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         _builder_only(case)
         objs = list(shared) + [kernel_obj(name, case["src"], variant(case))]
         if case.get("asm"):
-            objs.append(cc(os.path.join(s3_tests, case["asm"]),
-                           os.path.join(s3_build, f"{name}.payload.o")))
+            objs.append(cc(os.path.join(board_tests, case["asm"]),
+                           os.path.join(board_build, f"{name}.payload.o")))
         if case.get("child_asm"):
             objs.append(_child_asm_obj(case, arch, clang))
         if case.get("root_pkg"):
@@ -30373,7 +30776,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             args += ["-icount", f"shift={ICOUNT_SHIFT},align=off,sleep=off"]
         which = case.get("efuse", "8M" if psram else None)
         if which is not None:
-            efuse = os.path.join(s3_build, f"{case['name']}.efuse.bin")
+            efuse = os.path.join(board_build, f"{case['name']}.efuse.bin")
             _efuse_file(efuse, which)
             args += ["-drive", f"file={efuse},if=none,format=raw,id=efuse",
                      "-global",
@@ -30382,7 +30785,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                   or case.get("expect_counter_span"))
         loads = (case.get("expect_counter_span")
                  or case.get("expect_uart_drain"))
-        trace = os.path.join(s3_build, f"{case['name']}.trace.txt")
+        trace = os.path.join(board_build, f"{case['name']}.trace.txt")
         if os.path.exists(trace):
             os.remove(trace)
         args += ["-trace", "m25p80_command_decoded"]
@@ -30445,9 +30848,9 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         mutant, with the board's script, as a kernel would link it."""
         which = case["iram_mutant"]
         name = case["name"]
-        obj = os.path.join(s3_build, f"{name}.o")
-        elf = os.path.join(s3_build, f"{name}.elf")
-        script = os.path.join(s3_hal, "kernel", "esp32s3.ld")
+        obj = os.path.join(board_build, f"{name}.o")
+        elf = os.path.join(board_build, f"{name}.elf")
+        script = os.path.join(board_hal, "kernel", "esp32s3.ld")
         define = "MUT_NONE" if which in ("NONE", "SCRIPT") else f"MUT_{which}"
         if which == "SCRIPT":
             line = "        *(.literal.iram .text.iram)\n"
@@ -30455,11 +30858,11 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                 text = f.read()
             if text.count(line) != 1:
                 return False, f"esp32s3.ld has no one line {line.strip()!r}"
-            script = os.path.join(s3_build, f"{name}.ld")
+            script = os.path.join(board_build, f"{name}.ld")
             with open(script, "w") as f:
                 f.write(text.replace(line, ""))
         try:
-            cc(os.path.join(s3_tests, "iram_mutants.c"), obj,
+            cc(os.path.join(board_tests, "iram_mutants.c"), obj,
                extra=("-O2", f"-D{define}"))
         except ToolError as e:
             return False, f"the mutant did not build: {e}"
@@ -30470,7 +30873,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             if define not in ("MUT_NONE",):
                 roots += ["-u", "sos_psram_mutant"]
             slots = _write_image_slots(
-                arch, 0, os.path.join(s3_build, f"{name}.slots"))
+                arch, 0, os.path.join(board_build, f"{name}.slots"))
             _write_hot_pieces(packager, "xtensa-esp32s3", "none", slots,
                               [obj])
             _run([lld, "-T", script, "--gc-sections", "-L", slots, *roots,
@@ -30511,11 +30914,50 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         return False, (f"check_clock_registers passed it; it must find "
                        f"{case['expect_finding']!r}")
 
+    def isa_mutant(case):
+        """Hold the ISA checks to a fixture of one opcode: assemble
+        `tests/xtensa-esp32/isa_mutants.S` with the mutant's name defined (for
+        the S3's core when it holds a PIE instruction, which the ESP32's
+        assembler refuses, and for the ESP32's otherwise), link it alone, and
+        run each check of the case's `isa_checks`, each (kind, board, finding):
+        the kernel's check or the process check of the ESP32 or the S3, which
+        must refuse the image with the finding, or, with none, pass it. Answers
+        (ok, reason)."""
+        which = case["isa_mutant"]
+        name = case["name"]
+        fixtures = os.path.join(TESTS_DIR, "xtensa-esp32")
+        obj = os.path.join(board_build, f"{name}.o")
+        elf = os.path.join(board_build, f"{name}.elf")
+        cpu = "esp32s3" if which == "PIE" else "esp32"
+        try:
+            cc(os.path.join(fixtures, "isa_mutants.S"), obj,
+               extra=(f"-mcpu={cpu}", f"-DMUT_{which}"))
+            _run([lld, "-T", os.path.join(fixtures, "isa_mutants.ld"),
+                  "-o", elf, obj])
+        except ToolError as e:
+            return False, f"the mutant did not build: {e}"
+        for kind, on_esp32, want in case["isa_checks"]:
+            who = ("the kernel check" if kind == "kernel" else
+                   f"the {'ESP32' if on_esp32 else 'S3'} process check")
+            try:
+                if kind == "kernel":
+                    _check_s3_kernel_fp_free(elf, clang, name)
+                else:
+                    _check_xtensa_process_isa(elf, clang, name, on_esp32)
+            except ToolError as e:
+                if want is not None and want in str(e):
+                    continue
+                return False, f"{who} refused, but not with {want!r}: {e}"
+            if want is not None:
+                return False, f"{who} passed it; it must find {want!r}"
+        return True, ""
+
     failed = 0
     skips = {c["name"] for c in cases if not full and not wanted
              and not c.get("board_only") and not c.get("iram_mutant")
+             and not c.get("isa_mutant")
              and "clock_registers" not in c
-             and not c.get("expect_build_error") and not _s3_boots(c["name"])}
+             and not c.get("expect_build_error") and not boots(c["name"])}
     rows = len(cases) - len(skips)
     if skips:
         print(f"  smoke: {rows} of {len(cases)} cases boot; the other "
@@ -30537,9 +30979,14 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             emit(f"{tag} - {name}  (board only, built by "
                   f"--emit-flash: {case['board_only']})")
             return bad, only, lines
-        if case.get("iram_mutant") or "clock_registers" in case:
-            ok, reason = (iram_mutant(case) if case.get("iram_mutant")
-                          else clock_registers(case))
+        if (case.get("iram_mutant") or case.get("isa_mutant")
+                or "clock_registers" in case):
+            if case.get("iram_mutant"):
+                ok, reason = iram_mutant(case)
+            elif case.get("isa_mutant"):
+                ok, reason = isa_mutant(case)
+            else:
+                ok, reason = clock_registers(case)
             if ok:
                 emit(f"{tag} {CHECK} {name}")
             else:
@@ -30570,7 +31017,8 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                 # A board image halts in a quiet loop and never ends the
                 # emulator: its run is its transcript up to the deadline,
                 # judged as a pass that ended there.
-                out, status = _boot_esp32s3(qemu, flash, QUIET_HALT_S, extra)
+                out, status = _boot_esp32s3(qemu, flash, QUIET_HALT_S, extra,
+                                            machine=machine)
                 if status is None:
                     status = 0
             else:
@@ -30579,7 +31027,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             if case.get("expect_build_error") and \
                     case["expect_build_error"] in str(e):
                 left = [p for p in glob.glob(
-                            os.path.join(s3_build, f"{name}.*.bin"))
+                            os.path.join(board_build, f"{name}.*.bin"))
                         if case.get("board_image")]
                 if left:
                     emit(f"{tag} {CROSS} {name}")
@@ -30765,10 +31213,10 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         failed += product_failed
     print("=" * 60)
     if failed:
-        print(f"{RED}SOS ESP32-S3 SMOKE FAILED{RESET} "
+        print(f"{RED}SOS {chip} SMOKE FAILED{RESET} "
               f"({failed} of {ran}{board_only})")
     else:
-        print(f"{GREEN}ESP32-S3 SMOKE PASSED{RESET} ({ran} cases"
+        print(f"{GREEN}{chip} SMOKE PASSED{RESET} ({ran} cases"
               f"{board_only})")
     print("=" * 60)
     return 1 if failed else 0
@@ -31618,8 +32066,9 @@ def smoke_list_problems():
                 problems.append(f"the {profile} smoke names {name}, which "
                                 f"is {case['tier']}-only")
             seen.add(name)
-    # `_esp32s3_smoke` holds each name to the cases it knows.
-    for lst, label in ((S3_SMOKE, "S3_SMOKE"), (R8_SMOKE, "R8_SMOKE")):
+    # `_xtensa_smoke` holds each name to the cases it knows.
+    for lst, label in ((S3_SMOKE, "S3_SMOKE"), (R8_SMOKE, "R8_SMOKE"),
+                       (E32_SMOKE, "E32_SMOKE")):
         if len(set(lst)) != len(lst):
             problems.append(f"{label} names a case twice")
     return problems
@@ -31731,9 +32180,9 @@ def main():
         print(f"{RED}--console needs --emit-flash{RESET}", file=sys.stderr)
         sys.exit(2)
 
-    if args.board == "esp32s3":
-        # Board section: esp32s3, all of it in `_esp32s3_smoke`. `--case`
-        # takes the same spellings as on the gate.
+    if args.board in ("esp32s3", "esp32"):
+        # Board section: esp32s3 and esp32, all of it in `_xtensa_smoke`.
+        # `--case` takes the same spellings as on the gate.
         wanted = [w.strip().replace("-", "_")
                   for value in (args.cases or ()) for w in value.split(",")
                   if w.strip()]
@@ -31744,10 +32193,10 @@ def main():
             print(f"{RED}-j must be at least 1 (got {jobs}){RESET}",
                   file=sys.stderr)
             sys.exit(2)
-        sys.exit(_esp32s3_smoke(wanted, emit, args.out, args.clock,
-                                args.flash, args.console, args.prof,
-                                args.hot, args.full,
-                                1 if _python_builder() else jobs))
+        sys.exit(_xtensa_smoke(args.board, wanted, emit, args.out,
+                               args.clock, args.flash, args.console,
+                               args.prof, args.hot, args.full,
+                               1 if _python_builder() else jobs))
 
     if args.board != "virt":
         # ------------------------------------------------------------------
@@ -31756,7 +32205,7 @@ def main():
         # ------------------------------------------------------------------
         if args.board != "esp32c3":
             print(f"{RED}unknown --board {args.board!r}; known: virt, "
-                  f"esp32c3, esp32s3{RESET}", file=sys.stderr)
+                  f"esp32c3, esp32, esp32s3{RESET}", file=sys.stderr)
             sys.exit(2)
 
         # ------------------------------------------------------------------

@@ -5,8 +5,8 @@ Xtensa kernel HAL that is true of the core: the vector table, the trap entry
 and the restore path, the window handlers, the trap frame, a thread's FP
 state, the cause and syscall decoding, the Flat protection seam and the
 routing of the interrupt matrix. It is compiled into each Xtensa board's
-kernel (`hal/xtensa-esp32s3`, and the `hal/xtensa-esp32s3-r8` facade over
-it).
+kernel (`hal/xtensa-esp32s3`, the `hal/xtensa-esp32s3-r8` facade over it, and
+`hal/xtensa-esp32`).
 
 ```
 kernel/lib.saw     the `xtcore` module: the trap frame and FRAME_BYTES,

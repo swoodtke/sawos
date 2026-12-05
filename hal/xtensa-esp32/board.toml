@@ -1,0 +1,122 @@
+# The ESP32, Xtensa (call0), flat tier, under Espressif's QEMU: what an image
+# is built against. tools/sosimage/src/board.saw states the format;
+# `sosimage board` holds this file to a profile and to this HAL's numbers.
+format = 1
+
+[board]
+name = "esp32"
+triple = "xtensa-esp-unknown-elf"
+cpu = "esp32"
+tier = "flat"
+hal = "hal/xtensa-esp32"
+placement = "in-place"
+modules = ["xtcore=../xtensa-common/kernel",
+           "e32clock=keys/clock-*",                           # keyed per image
+           "xtprof=../xtensa-common/keys/prof-*",             # keyed per image
+           "e32console=keys/console-*"]                       # keyed per image
+cflags = ["-mcpu=esp32",
+          "-Xclang", "-target-feature", "-Xclang", "-windowed",
+          "-Xclang", "-target-feature", "-Xclang", "-fp",
+          "-Xclang", "-target-feature", "-Xclang", "-dfpaccel",
+          "-fintegrated-as", "-ffreestanding", "-fno-builtin",
+          "-ffunction-sections", "-fdata-sections"]
+cores = 1
+
+[emulator]
+program = "qemu-system-xtensa"
+args = ["-machine", "esp32", "-nographic", "-semihosting"]
+
+# The kernel's .data and .bss in DRAM (kernel/esp32.ld), then the processes'
+# DRAM, `RAM_BASE` to `RAM_TOP`. The ROM's own data below the kernel range
+# (0x3FFA_E000 to 0x3FFA_FFFF) is left alone.
+[ram.kernel]
+use = "kernel"
+speed = "fast"
+base = 0x3FFB_0000
+len = 0x1_A000              # 104 KiB
+
+[ram.sram]
+use = "process"
+speed = "fast"
+base = 0x3FFC_A000
+len = 0x3_6000              # 216 KiB
+atomics = true              # word atomics: `s32c1i` on DRAM
+
+[ram.default]
+process = "sram"
+pool = "sram"
+
+# The image's flash, on the part `chip` names as esptool's `--chip` does:
+# 4 MiB, mapped for instructions over the 51 pages of 64 KiB the window has
+# above the ROM's and the SRAM's addresses and for data over 64, both from
+# flash offset 0 (kernel/boot.S makes the map). The ROM loads an esptool
+# image from `boot.at`: the header names the chip, the flash mode and the
+# flash's size and speed, and the image holds the RAM segments. Root's image
+# takes `root-slot`; the other processes' images take `slots`, a range of
+# `count` slots of equal length (here 128 KiB each), child i in slot i, so an
+# image has at most `count` processes besides root. The kernel's read-only
+# data begins where the slot range ends, behind every slot, at the same offset
+# whatever an image's process count (kernel/esp32.ld).
+[flash]
+chip = "esp32"
+base = 0x0
+len = 0x40_0000             # 4 MiB
+boot = { format = "esptool", at = 0x1000, chip-id = 0, mode = "dio", speed = "40m" }
+ibus = { base = 0x400D_0000, len = 0x33_0000 }
+dbus = { base = 0x3F40_0000, len = 0x40_0000 }
+root-slot = { base = 0x10_0000, len = 0x8_0000 }
+slots = { base = 0x18_0000, len = 0x8_0000, count = 4 }
+
+# The console: UART0, on interrupt-matrix source 34.
+[devices.UART0]
+type = "esp32-uart"
+base = 0x3FF4_0000
+len = 0x1000
+line = 34
+kernel = true
+
+# TIMG0's sources, whose counter is the kernel's clock.
+[lines]
+reserved = [14, 15, 16, 17]
+
+# What an image that states no limits of its own boots with, inside the
+# kernel range's DRAM: root and three processes, a Waiter each. The other
+# kinds stay at their floors, and the derived totals follow.
+[limits.default]
+processes = 4
+waiters = 4
+
+# The build keys an image's `[keys]` chooses: the CPU's clock, the console's
+# baud rate, and whether the kernel stamps an IPC round trip; `hot`, which
+# groups of kernel functions the link places in IRAM, is the `[hot]` table's
+# (below). A value names the directory of the module's path with the value in
+# place of its `*`: `rom` is `keys/clock-rom`. A key an image does not state is
+# the profile's: `rom`, `rom` and `off`, and the board's default `hot`.
+[keys.clock]
+module = "e32clock"
+values = ["rom"]
+
+[keys.console]
+module = "e32console"
+values = ["rom"]
+
+[keys.prof]
+module = "xtprof"
+values = ["off", "stamps"]
+
+# The kernel's hot path: kernel/hot.txt's groups of functions and this HAL's
+# additions (kernel/hot.txt here). An image's `hot` key chooses the groups
+# linked into the region below, the rest staying in the flash code: `none`,
+# `all`, or group names joined by `-` in the order the region lists them.
+[hot]
+list = "kernel/hot.txt"
+default = "all"
+
+# The vectors', stub's and trap path's IRAM, which the chosen groups grow.
+# IRAM has no DRAM twin, so the growth takes nothing from the kernel range.
+[hot.regions.iram]
+groups = ["core", "waiters", "delivery", "pipes"]
+base = 0x4008_0000
+len = 0x4000                # with no group chosen
+limit = 0x400A_0000         # the end of the part's instruction RAM
+grain = 0x400               # each group's growth rounds up to this

@@ -20,8 +20,9 @@
  * one zero.
  */
 
-    /* The instruction-window name of a data-window address. */
-    .equ IBUS_FROM_DBUS,  0x42000000 - 0x3C000000
+    /* The instruction-window name of a data-window address: the board's two
+     * windows, which the image builder gives every payload it assembles. */
+    .equ IBUS_FROM_DBUS,  SOS_FLASH_IBUS - SOS_FLASH_DBUS
     .equ IMAGE_PIECE,     0x100
     .equ BLOB_LEN,        0x8000
     .equ CHILD_MARK,      0x48

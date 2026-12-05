@@ -1,0 +1,947 @@
+//! The Xtensa kernel HAL, Saw half: the ESP32 board under Espressif QEMU, a
+//! call0 kernel running call0 and windowed processes, on the `Flat`
+//! protection tier.
+//!
+//! The half that is the core's, not the board's, is `hal/xtensa-common`'s
+//! module `xtcore`, which this file re-exports as `hal`: the trap frame, the
+//! FP state, the cause and syscall decoding, the Flat protection seam and the
+//! interrupt matrix's routing. The kernel core above this file
+//! (`kernel/core/`) names no architecture and reaches the machine only
+//! through the surface below. `../ABI.md` is the contract every board fact
+//! here comes from, with the probe that produced it; `boot.S` (reset and the
+//! flash map) and `sink.c` (the console's fault report, the tick
+//! comparator's register) are the parts of the board that cannot be Saw.
+//!
+//! What the core gives this HAL to work with, and what it lacks:
+//!   * no privilege: PS.UM selects a vector, not a permission, and user code
+//!     can rewrite every special register. The kernel's checks on the
+//!     syscall path are real; memory protection is not, and the tier word
+//!     says so;
+//!   * an FPU, coprocessor 0, that a thread gets on its first FP instruction:
+//!     CPENABLE is 0 until then, so that instruction traps, and its state is
+//!     saved and loaded at a switch from then on (`fp_trap`). The kernel
+//!     executes no FP instruction. BR, MAC16's registers and MISC0..3 are no
+//!     coprocessor's and travel in the trap frame;
+//!   * interrupts through the interrupt matrix onto level-1 CPU interrupts,
+//!     taken at the user vector with EXCCAUSE 4. The kernel runs at INTLEVEL
+//!     15 and takes one only to end its idle `waiti`, at the kernel vector,
+//!     which returns to the idle poll without delivering it (`wait_for_irq`).
+//!
+//! Addresses and machine words are `UInt` throughout, never `Int`, the
+//! discipline the riscv32 HALs keep. On this target `Int` is 32-bit signed,
+//! and a register word with bit 31 set (an INTERRUPT mask, a TIMG config)
+//! would land in its negative half.
+
+// The arch-free half of the console and the stop: the sink trait this file's
+// UART conforms to, the one write loop over it, and the exit-status
+// promotion.
+import sosrt.{ConsoleSink, console_write, abort_status}
+import sosrt.drbg.{Sample, SampleState}
+
+// The arch half: the trap frame, the FP state, the cause and syscall decoding,
+// the Flat protection seam, the placement seams, the interrupt matrix's
+// routing and the accessors for the linker symbols and special registers. The
+// `hal` seam, re-exported: `kernel/core` imports the module named `hal` and
+// reaches every one of these through it; they live in `xtcore` because they
+// are facts about the core rather than about this board, and this line keeps
+// that invisible from above.
+public import xtcore.{
+    arch_tag, cause_tag, core_id, cycle_count, device_window_ok,
+    entry_stacks_bottom, entry_stacks_top, fp_switch_in, fp_switch_out,
+    fp_trap, FRAME_BYTES, frame_init, GRANT_ROW_BUDGET, idle_wakes,
+    image_link_base, irq_complete, irq_mask, IRQ_NONE, IRQ_TIMER,
+    is_interrupt, is_syscall, kernel_slabs_end, kernel_slabs_start,
+    kernel_stack_bottom, kernel_stack_top, map_place, map_translates,
+    MAX_GRANT_ROWS, MAX_ROOT_SEGMENTS, payload_end, payload_start,
+    phys_to_virt, PROF_STAMPS, prot_clear, prot_commit, prot_device,
+    PROT_DOMAIN_SLOTS, PROT_GRAIN, prot_isolated, prot_region,
+    prot_replay_at_switch, prot_reset, prot_switch, region_table_end,
+    region_table_start, resume_frame, stack_pointer, syscall_arg0,
+    syscall_arg1, syscall_arg2, syscall_handle, syscall_op, syscall_return,
+    trap_pc, virt_to_phys,
+}
+
+// What this file needs from `xtcore` and `kcore` does not: the flash-window
+// rules it answers with its own windows, and the matrix it gives its own base
+// and its timer's CPU interrupt.
+import xtcore.{
+    cpu_int_clear, cpu_int_enable, matrix_pending, matrix_pending_line,
+    matrix_reset, matrix_unmask, same_bytes_in, segment_bus_ok_in,
+}
+
+// The build keys: the console's rate and the CPU's clock, which also state the
+// timer's rate. Each is one of the directories under `../keys/`.
+import e32console
+import e32clock
+
+// The native leaves this file calls: `sink.c`'s stop of the emulator, the
+// tick comparator's write and the cycle counter's read, and `trap.S`'s idle
+// wait.
+extern "C" {
+    func sos_sim_exit(status: UInt)
+    func sos_idle_wait()
+    func sos_ccompare0_write(value: UInt)
+    func sos_ccount_read() -> UInt
+}
+
+// =============================================================================
+// Identity
+// =============================================================================
+
+/// What this kernel says it is booting on, for the banner.
+public func arch_name() -> String {
+    "xtensa (ESP32)"
+}
+
+// =============================================================================
+// The protection tier: Flat
+// =============================================================================
+//
+// This core has no privilege to protect anything with, so the seam is
+// `xtcore`'s, and answers `Flat`: it records nothing in hardware, and the
+// kernel's grant record stays the one authority on what a process was given.
+// The one answer that is the board's is the flash windows' rule.
+
+/// A no-op apart from one assertion.
+///
+/// A row's `base` names the bytes at its `pa`: the same number, or, for code
+/// used in place, the instruction-window name of flash the kernel reads at its
+/// data-window name (`same_bytes`). A row that drifted from that would mean
+/// the placement seams disagree, and a profile programming no hardware could
+/// not otherwise notice.
+public func prot_update(p: UInt, base: UInt, top: UInt, pa: UInt, perms: UInt8,
+                        device: Bool) unsafe {
+    assert(same_bytes(base, pa, top - base),
+           "a user address on the flat tier names the bytes at its row's pa")
+}
+
+/// The handle entries every process body holds (`kcore.limits.MAX_HANDLES`);
+/// a process's table is longer by the handle blocks it holds. A policy
+/// number, the same on every board, that `kcore.limits` holds against the
+/// region table root's table must take beside its first handles.
+public static MAX_HANDLES: Int = 32
+
+/// A thread ID's split on this board (spec §7): the low
+/// `THREAD_ID_INDEX_BITS` bits are the thread's slot plus one, 0 being no
+/// thread, and the `THREAD_ID_GENERATION_BITS` above them the slot's
+/// generation. An ID is opaque outside the kernel and never leaves the
+/// machine, so the split is this board's to choose, within a lock word below
+/// its top bit, the lock's waiters bit: the index field bounds the thread slab
+/// (`kcore.limits`' `THREAD_SLAB_MAX`, which the image builder holds an image
+/// to), and the generation field is how many times one slot may be reused
+/// before an old ID names its new thread. The two fill the 31 bits below the
+/// waiters bit.
+public static THREAD_ID_INDEX_BITS: Int = 12
+public static THREAD_ID_GENERATION_BITS: Int = 19
+
+// =============================================================================
+// Placement: identity
+// =============================================================================
+//
+// Nothing translates on this machine, so an address is the same number in
+// every process and in the kernel. Each process links at its own base. Flash
+// has two names, one per bus window (../ABI.md §2), and a process's code and
+// read-only data are used in place there (spec §5.6): `same_bytes` and
+// `segment_bus_ok` below are this board's answers.
+
+/// Flash offset 0 in each bus window, and how much of each window the kernel
+/// takes for flash: the 51 pages of 64 KiB the instruction window has above
+/// the ROM's and the SRAM's addresses. Instructions are fetched through the
+/// first and data is read through the second; the two are one flash, mapped
+/// page for page by `boot.S`. The data window has 13 pages more, which no
+/// layout reaches.
+public static FLASH_IBUS: UInt = 0x400D_0000
+public static FLASH_DBUS: UInt = 0x3F40_0000
+public static FLASH_WINDOW_LEN: UInt = 0x33_0000
+
+/// Does the user address `link` name the `len` bytes the kernel holds at
+/// physical `at`? `xtcore`'s rule over this board's windows.
+public func same_bytes(link: UInt, at: UInt, len: UInt) -> Bool {
+    same_bytes_in(link, at, len, FLASH_IBUS, FLASH_DBUS, FLASH_WINDOW_LEN)
+}
+
+/// Can this board's buses serve a segment of `len` bytes linked at `addr` with
+/// the image permissions `flags`, used in place or copied (spec §5.6)? Process
+/// RAM is the SRAM range; the board has no PSRAM.
+public func segment_bus_ok(addr: UInt, len: UInt, flags: UInt8,
+                           in_place: Bool) -> Bool {
+    segment_bus_ok_in(addr, len, flags, in_place, FLASH_IBUS, FLASH_DBUS,
+                      FLASH_WINDOW_LEN, RAM_BASE, RAM_TOP, 0, 0)
+}
+
+// =============================================================================
+// The memory map
+// =============================================================================
+//
+// `esp32.ld` keeps the kernel's `.data` and `.bss` in the first DRAM range
+// below and its code in IRAM, which has no DRAM twin, and leaves the DRAM
+// range `RAM_BASE`..`RAM_TOP` to processes (../ABI.md §3).
+
+/// The RAM a process may be given, at DRAM addresses, which take every access
+/// width on the part. It holds only what a process writes: its writable
+/// segments, its arena and its stack. Its code and read-only data are used in
+/// place in flash (`same_bytes`). The image builder divides it, linking each
+/// process for its region through `../../xtensa-common/user/user.ld`, and the
+/// region table names each child's destination and the pool:
+///
+///   0x3FFC_A000  root's region      96 KiB, the top 16 KiB its stack
+///   0x3FFE_2000  child 0's          64 KiB, the top 16 KiB its stack
+///   0x3FFF_2000  the RAM pool       56 KiB
+///   0x4000_0000  the top
+public static RAM_BASE: UInt = 0x3FFC_A000
+public static RAM_TOP: UInt = 0x4000_0000
+
+/// Where the kernel's own RAM begins: its `.data` and `.bss` run from here to
+/// root's region (`esp32.ld`'s `DRAM`), below the processes' range. The image
+/// builder holds a board description's kernel range to it, and every process
+/// range to `RAM_TOP`.
+public static KERNEL_RAM_BASE: UInt = 0x3FFB_0000
+
+/// May `[base, top)` be installed as a RAM row in a user domain? On this tier
+/// nothing is installed, but the range is still checked: a map of a device
+/// window through the RAM door, or of the kernel's own memory, is refused.
+public func map_target_ok(base: UInt, top: UInt) -> Bool {
+    process_ram(base, top)
+}
+
+/// May `[base, top)` be handed to a user domain as physical backing? The same
+/// question as `map_target_ok` on a machine that does not translate, stated
+/// separately so each reads where it is asked. Flash is not such memory: a
+/// `Memory` over it is an image source and never a destination, a mapping or
+/// a slab donation (spec §5.6, §2.8).
+public func map_source_ok(base: UInt, top: UInt) -> Bool {
+    process_ram(base, top)
+}
+
+/// Is `[base, top)` process RAM: inside the SRAM range?
+func process_ram(base: UInt, top: UInt) -> Bool {
+    base < top && base >= RAM_BASE && top <= RAM_TOP
+}
+
+/// Root's region, which the image builder links root for: its writable
+/// segment loads from the base and the stack occupies the top
+/// `ROOT_STACK_LEN` bytes.
+public static ROOT_LOAD_BASE: UInt = RAM_BASE
+public static ROOT_REGION_TOP: UInt = 0x3FFE_2000
+public static ROOT_STACK_LEN: UInt = 0x4000
+
+/// One past the highest user address a RAM row may take. A row's address is
+/// its bytes' on this board, so it is RAM's end.
+public static USER_RAM_TOP: UInt = RAM_TOP
+
+/// An address the kernel cannot read: no device and no memory answers it, and
+/// a load faults with LoadProhibited (../ABI.md §3).
+public static UNMAPPED_PROBE: UInt = 0x1000_0000
+
+/// UART0, in the registers' page. The mask ROM leaves it at 115200
+/// (../ABI.md §4), so the console needs only the FIFO write.
+static UART_BASE: UInt = 0x3FF4_0000
+
+/// UART0's FIFO as the AHB bus sees it: the part takes a FIFO store without
+/// loss only through this alias of the page (../ABI.md §4).
+static UART_FIFO_ALIAS: UInt = 0x6000_0000
+
+/// The one device window this board offers a process: UART0's page.
+public static DEVICE_GRANT_BASE: UInt = UART_BASE
+public static DEVICE_GRANT_LEN: UInt = 0x1000
+
+static_assert(DEVICE_GRANT_LEN >= PROT_GRAIN,
+              "a device window cannot be finer than the protection grain")
+static_assert((DEVICE_GRANT_BASE % DEVICE_GRANT_LEN) == 0,
+              "the board's own device window must pass `device_window_ok`")
+
+// =============================================================================
+// Console: UART0
+// =============================================================================
+
+/// `UART_STATUS`'s transmit-FIFO occupancy field, and the depth it counts
+/// against: eight bits on this part, at bit 16.
+static UART_TXFIFO_CNT_SHIFT: UInt32 = 16
+static UART_TXFIFO_CNT_MASK: UInt32 = 0xFF
+static UART_TX_FIFO_DEPTH: UInt32 = 128
+/// `UART_INT_ENA` bit 1: interrupt while the transmit FIFO is empty. The one
+/// interrupt the kernel can make the console raise on demand.
+static UART_INT_TXFIFO_EMPTY: UInt32 = 1 << 1
+
+/// The UART register block, in the words this kernel reaches. The registers
+/// are word-spaced, so declaration order is the layout. A `ReadOnly<T>` field
+/// exposes only `.read()`. The transmit FIFO is not here: it is written
+/// through its alias.
+struct EspUartRegs {
+    fifo: UInt32,               // +0x00  not written through this view
+    int_raw: ReadOnly<UInt32>,  // +0x04
+    int_st: ReadOnly<UInt32>,   // +0x08
+    int_ena: UInt32,            // +0x0C
+    int_clr: UInt32,            // +0x10
+    clkdiv: UInt32,             // +0x14
+    rx_filt: UInt32,            // +0x18
+    status: ReadOnly<UInt32>,   // +0x1C  TXFIFO_CNT in bits 23:16
+}
+
+/// The console driver. A safe type: only the methods reaching through `regs`
+/// and `fifo` carry the `unsafe` effect.
+struct EspUart {
+    regs: UnsafeMemory<EspUartRegs, Device>,
+    fifo: UnsafeMemory<UInt32, Device>,
+}
+
+extension EspUart {
+    init() unsafe -> EspUart {
+        EspUart(regs: UnsafeMemory<EspUartRegs, Device>(UART_BASE),
+                fifo: UnsafeMemory<UInt32, Device>(UART_FIFO_ALIAS))
+    }
+}
+
+/// There is room while the transmit FIFO holds fewer than its depth, and the
+/// byte goes to the FIFO register. `write_byte` and the panic path's loop are
+/// `sosrt`'s, generic over this conformance.
+extension EspUart: ConsoleSink {
+    func can_write(&self) unsafe -> Bool {
+        let status = self.regs.status.read()
+        let cnt = (status >> UART_TXFIFO_CNT_SHIFT) & UART_TXFIFO_CNT_MASK
+        cnt < UART_TX_FIFO_DEPTH
+    }
+
+    func put(&self, b: UInt8) unsafe {
+        self.fifo.write(b as UInt32)
+    }
+}
+
+/// Write one byte to the kernel's console.
+///
+/// One UART, and a driver process may be granted its page, so after the
+/// handover marker there can be a second writer (the protocol is stated on
+/// `kcore`'s `Console`). Each write is one register store guarded by its own
+/// poll, so the two interleave and neither loses a byte. After a kernel fault
+/// the poll is bounded (`fault_console_stop`).
+public func console_byte(b: UInt8) unsafe {
+    if FAULT_WRITES {
+        bounded_byte(b)
+    } else {
+        EspUart().write_byte(b)
+    }
+}
+
+/// Whether the console writes with a bounded poll: set once a kernel fault has
+/// been reported, after which nothing but the stop's own lines is written.
+unsafe static var FAULT_WRITES: Bool = false
+
+/// Polls of the transmit FIFO's count a bounded write makes before it stores
+/// anyway: `sink.c`'s `FAULT_POLLS_PER_BYTE`, whose comment says why the bound
+/// always outlasts a draining UART.
+static FAULT_POLLS_PER_BYTE: UInt = 1 << 16
+
+/// Write `b` after at most `FAULT_POLLS_PER_BYTE` polls for room, as
+/// `sink.c`'s `fault_byte` does, so a UART that never drains cannot keep a
+/// stop from reaching its halt.
+func bounded_byte(b: UInt8) unsafe {
+    let uart = EspUart()
+    var polls: UInt = 0
+    while polls < FAULT_POLLS_PER_BYTE && not uart.can_write() {
+        polls = polls + 1
+    }
+    uart.put(b)
+}
+
+/// End a console claim for `sink.c`'s `kernel_fault`, after its line: the
+/// console's writes are bounded from here on, so the held-back line cannot
+/// keep the fault from reaching its halt either.
+@export("sos_fault_console_stop")
+public func fault_console_stop() unsafe {
+    FAULT_WRITES = true
+    sos_console_stop()
+}
+
+/// Take the console back from a process that claimed it, for a stop of the
+/// machine (`kcore`'s `console_stop`): mask the console's line as `irq_mask`
+/// does, disabling the CPU interrupt its source is routed to, so the
+/// claimant's interrupt stays quiet whatever the stop does next. The write
+/// path is a count read and a store, which need no enable bit, so the mask is
+/// all there is. No FIFO is reset: the bytes the claimant
+/// stored go out first, and the kernel's writes follow them.
+public func console_reclaim() unsafe {
+    irq_mask(CONSOLE_IRQ)
+}
+
+// `kcore` ends a console claim and writes what it held back before a stop's
+// lines (`console_stop`). The stops this file makes on its own reach it by
+// symbol, since the HAL sits below `kcore` in the module order.
+extern "C" {
+    func sos_console_stop()
+}
+
+/// Write a string to the console, byte at a time, allocating nothing: the stop
+/// paths below use it.
+func console_str(s: String) unsafe {
+    var i = 0
+    while i < s.len() {
+        console_byte(s.byte_at(i))
+        i += 1
+    }
+}
+
+/// Write a 32-bit word as eight hex digits, allocating nothing.
+func console_hex(v: UInt) unsafe {
+    var shift: Int = 28
+    while shift >= 0 {
+        let d = (v >> shift) & 0xF
+        let c = if d < 10 { d + 48 } else { d + 87 }
+        console_byte(c as UInt8)
+        shift -= 4
+    }
+}
+
+// =============================================================================
+// Stopping the machine
+// =============================================================================
+//
+// The part has no finisher. Under `-semihosting` the emulator gives the guest
+// one door, `simcall` SYS_exit, and the status reaches the host. Each stop
+// also prints a verdict line first, so a run without semihosting, or one
+// whose status nobody reads, still says how it ended, and halts afterwards in
+// case the door is shut.
+
+/// Report a clean stop and halt.
+public func exit_pass() unsafe {
+    sos_console_stop()
+    console_str("SOS-E32: halt pass\n")
+    sos_sim_exit(0)
+    while true { }
+}
+
+/// Report a failing stop, carrying its code, and halt.
+///
+/// What status to report is `sosrt.abort_status`'s call: a failing exit never
+/// reads as a passing one. The line and the exit status carry the same code.
+public func exit_fail(code: UInt) unsafe {
+    sos_console_stop()
+    let status = abort_status(code)
+    console_str("SOS-E32: halt fail code=0x")
+    console_hex(status)
+    console_byte(10)
+    sos_sim_exit(status)
+    while true { }
+}
+
+// =============================================================================
+// The runtime's hooks
+// =============================================================================
+//
+// `sosrt` implements the `__saw_rt_*` seams over three per-side hooks: where a
+// byte goes, how the machine stops, which thread asks. The first two name this
+// board's devices; `kcore.sched` answers the third.
+
+/// Write the runtime's text to the console, then stop the machine with a
+/// non-zero status, for the common runtime.
+///
+/// `-> Never` is what `sosrt` declares this hook to be; `exit_fail` diverges
+/// but is typed `Void`, so the trailing loop carries the promise.
+@export("sos_rt_abort")
+public func rt_abort(ptr: UnsafePointer<Int8>, len: UInt,
+                     code: UInt32) unsafe -> Never {
+    sos_console_stop()
+    rt_write(ptr, len)
+    exit_fail(code as UInt)
+    while { }
+}
+
+/// Write `len` bytes at `ptr` to the console: the panic path's writer, over
+/// `sosrt.console_write`'s check-free loop.
+@export("sos_rt_write")
+public func rt_write(ptr: UnsafePointer<Int8>, len: UInt) unsafe {
+    let sink = EspUart()
+    console_write(&sink, ptr, len)
+}
+
+// =============================================================================
+// The timer: TIMG0's counter for the clock, CCOMPARE0 for the deadlines
+// =============================================================================
+//
+// The clock is timer 0 of timer group 0, counting with no alarm at the rate
+// the clock key states: APB over TIMG0's prescaler (../ABI.md §6). Its
+// register is in another clock domain, so a read writes UPDATE, which latches
+// the count, and waits for the latch before reading the two words.
+//
+// The deadlines are CCOMPARE0, CPU interrupt 6, not a TIMG alarm: no alarm
+// raises its interrupt under the emulator (../ABI.md §6), and CCOMPARE0 is
+// ESP-IDF's own tick on this chip. The seam is absolute, so one comparator
+// serves the scheduler tick, the Timer objects and the deadlines of parked
+// threads, and the kernel programs the earliest of them. The deadline is kept
+// as a TIMG0 count (`DEADLINE`); CCOMPARE0 is set a number of CPU cycles ahead
+// of CCOUNT that stands for the counts left, and what counts as expiry is the
+// clock reaching `DEADLINE` (`timer_due`), never the interrupt, so an early
+// fire (the lead capped at `MAX_LEAD_CYCLES`, or the cycle ratio off by its
+// rounding) delivers nothing and the deadline is armed again.
+//
+// CCOMPARE0 matches on equality. A write that lands behind CCOUNT would come
+// a full wrap of the counter later, so `arm` reads CCOUNT after it writes and
+// doubles the lead until the comparator is ahead. A write to CCOMPARE0 is also
+// the one thing that drops CPU interrupt 6's pending bit, so every take of the
+// interrupt writes it again (`irq_claim`, `wait_for_irq`).
+
+static TIMG0_BASE: UInt = 0x3FF5_F000
+
+/// `T0CONFIG`'s bits and fields: EN and INCREASE start the counter counting
+/// up, the prescaler is [28:13], and AUTORELOAD, the two interrupt enables and
+/// ALARM_EN are written as 0 whole: the reset value has AUTORELOAD set, which
+/// would reload the counter if an alarm ever fired.
+static TIMG_EN: UInt32 = 1 << 31
+static TIMG_INCREASE: UInt32 = 1 << 30
+static TIMG_DIVIDER_SHIFT: UInt32 = 13
+/// `T0UPDATE` bit 31: write 1 to latch the count; it reads 1 until the latch
+/// is done.
+static TIMG_UPDATE: UInt32 = 1 << 31
+
+/// The TIMG0 register block, in the words this kernel reaches.
+struct TimgRegs {
+    t0config: UInt32,                   // +0x00
+    t0lo: ReadOnly<UInt32>,             // +0x04
+    t0hi: ReadOnly<UInt32>,             // +0x08
+    t0update: UInt32,                   // +0x0C
+}
+
+/// The driver: the clock's counter.
+struct Timg {
+    regs: UnsafeMemory<TimgRegs, Device>,
+}
+
+extension Timg {
+    init() unsafe -> Timg {
+        Timg(regs: UnsafeMemory<TimgRegs, Device>(TIMG0_BASE))
+    }
+
+    /// Start timer 0 counting with the clock key's prescaler. Idempotent: it
+    /// writes the whole config word.
+    func start(&self) unsafe {
+        self.regs.t0config.write(
+            TIMG_EN | TIMG_INCREASE
+            | (e32clock.TIMG_DIVIDER << TIMG_DIVIDER_SHIFT))
+        COUNTING = true
+    }
+
+    /// The counter, read by handshake: UPDATE latches the 64 bits at once and
+    /// its bit 31 falls when they are there, so the two halves are one
+    /// reading. The emulator reads UPDATE as 0 and the wait passes at once.
+    ///
+    /// No preemption point: the poll waits on a hardware latch. The two loads
+    /// are not one atomic read, so a second core reading at once could tear
+    /// them: the kernel lock serializes every read.
+    func now(&self) unsafe -> UInt64 {
+        if not COUNTING {
+            self.start()
+        }
+        self.regs.t0update.write(TIMG_UPDATE)
+        while (self.regs.t0update.read() & TIMG_UPDATE) != 0 { }
+        let lo = self.regs.t0lo.read()
+        let hi = self.regs.t0hi.read()
+        (((hi as UInt64) << WORD_BITS) | (lo as UInt64))
+    }
+}
+
+/// Bits in a machine word, for the split 64-bit counter.
+static WORD_BITS: Int = 32
+
+/// Whether the counter has been started. `clock_init` starts it first thing,
+/// and a kernel entry that does not call it (a harness's) starts it at its
+/// first read.
+unsafe static var COUNTING: Bool = false
+
+/// How many times CPU interrupt 6 was taken with the deadline not yet
+/// reached, which delivered nothing and armed it again. Nothing reads it but
+/// the board's harness kernels.
+unsafe static var EARLY_TAKES: UInt = 0
+
+/// The early takes so far (`EARLY_TAKES`).
+public func timer_early_takes() unsafe -> UInt {
+    EARLY_TAKES
+}
+
+/// An interrupt 6 that found the deadline ahead: counted, and the comparator
+/// armed toward it again, which also drops its pending bit.
+func early_take() unsafe {
+    EARLY_TAKES = EARLY_TAKES + 1
+    arm_deadline()
+}
+
+/// Round a nanosecond time up to a whole count: a deadline must never fire
+/// early. The saturating guard keeps the kernel's "never" deadline
+/// representable, since rounding `UInt64.max` up would overflow.
+func ns_to_counts(ns: UInt64) -> UInt64 {
+    if ns > UInt64.max - (e32clock.NS_PER_COUNT - 1) {
+        return UInt64.max / e32clock.NS_PER_COUNT
+    }
+    (ns + e32clock.NS_PER_COUNT - 1) / e32clock.NS_PER_COUNT
+}
+
+/// The deadline the kernel last programmed, as a TIMG0 count, and whether it
+/// programmed one: an untouched deadline reads as permanently expired, so the
+/// idle poll asks the clock only once this is set. The one writer,
+/// `timer_set_deadline_ns`, runs in the kernel under the kernel lock with
+/// interrupts masked.
+unsafe static var DEADLINE: UInt64 = 0
+unsafe static var TIMER_PROGRAMMED: Bool = false
+
+/// How far ahead of CCOUNT, in CPU cycles, CCOMPARE0 is set for the counts
+/// `left` before the deadline: the counts' cycles, no more than
+/// `MAX_LEAD_CYCLES` and no fewer than `MIN_LEAD_CYCLES`.
+func lead_cycles(left: UInt64) -> UInt {
+    let farthest = e32clock.MAX_LEAD_CYCLES / e32clock.CYCLES_PER_COUNT
+    let counts = if left > (farthest as UInt64) { farthest } else {
+        UInt.from(truncating: left)
+    }
+    let cycles = counts * e32clock.CYCLES_PER_COUNT
+    let nearest = e32clock.MIN_LEAD_CYCLES
+    if cycles < nearest { nearest } else { cycles }
+}
+
+/// Set CCOMPARE0 `lead` cycles ahead of CCOUNT. When the write lands behind
+/// the counter (a lead too short for the instructions between the read and
+/// the write) the lead doubles and the write repeats: the comparator matches
+/// on equality, so one behind the counter would fire a full wrap later.
+/// The write also drops CPU interrupt 6's pending bit. The clock key's
+/// `settle` runs between the read and the write, which is nothing in an
+/// image and a long spin in the harness that holds the loop to its recovery.
+func arm(lead: UInt) unsafe {
+    var ahead = lead
+    var armed = false
+    while not armed {
+        let at = sos_ccount_read() &+ ahead
+        e32clock.settle()
+        sos_ccompare0_write(at)
+        armed = Int.from(truncating: at &- sos_ccount_read()) > 0
+        if not armed {
+            ahead = ahead * 2
+        }
+    }
+}
+
+/// Arm CCOMPARE0 toward `DEADLINE`, or as far off as it goes while nothing
+/// has programmed one: CCOMPARE0 resets to 0, which CCOUNT reaches once a
+/// full wrap after power-on, and an interrupt then must not be armed to
+/// return at once.
+func arm_deadline() unsafe {
+    if not TIMER_PROGRAMMED {
+        arm(e32clock.MAX_LEAD_CYCLES)
+        return
+    }
+    let now = Timg().now()
+    let left = if DEADLINE > now { DEADLINE - now } else { 0 }
+    arm(lead_cycles(left))
+}
+
+/// This machine's monotonic time in nanoseconds since the counter started
+/// (spec §2's Clock row). The counter is the clock: `Clock.now()` and every
+/// Timer deadline are measured against it, and it never steps back.
+public func timer_now_ns() unsafe -> UInt64 {
+    Timg().now() * e32clock.NS_PER_COUNT
+}
+
+/// Program the comparator to interrupt at `at_ns`.
+///
+/// A deadline already past fires as soon as interrupts are deliverable. The
+/// kernel's "never", `UInt64.max`, becomes the farthest lead, and the
+/// interrupt it raises then is early: it delivers nothing and arms the
+/// deadline again.
+///
+/// The delivery path (CPU interrupt 6's enable) is `intc_init`'s, up before
+/// anything arms a deadline.
+public func timer_set_deadline_ns(at_ns: UInt64) unsafe {
+    DEADLINE = ns_to_counts(at_ns)
+    TIMER_PROGRAMMED = true
+    arm_deadline()
+}
+
+/// Has the timer expired without a tick having been taken for it?
+public func timer_pending() unsafe -> Bool {
+    timer_due()
+}
+
+/// Has a deadline been programmed and has the clock reached it? The idle
+/// poll's, the claim's and the guard's test.
+func timer_due() unsafe -> Bool {
+    TIMER_PROGRAMMED && Timg().now() >= DEADLINE
+}
+
+// =============================================================================
+// The entropy seam
+// =============================================================================
+//
+// What the kernel's generator reads (`kcore.random`). At the crystal clock the
+// part's random register has no feed: its sources need the PLL (../ABI.md
+// §1d). `entropy_init` answers `false`, so the kernel never takes a sample and
+// boots unseeded, and the other two functions are never reached.
+
+/// Brings the board's entropy source up for the boot and answers whether
+/// there is one. This board has none at this clock.
+public func entropy_init() unsafe -> Bool {
+    false
+}
+
+/// One sample of the source. Never reached while `entropy_init` answers
+/// `false`.
+public func entropy_sample(wait: Bool) unsafe -> Sample {
+    Sample(word: 0, test: 0, credit: 0, state: SampleState.Pending)
+}
+
+/// Ends the boot's use of the source. Nothing was brought up for it.
+public func entropy_boot_done() unsafe {
+}
+
+// =============================================================================
+// The interrupt matrix and the core's level-1 interrupts
+// =============================================================================
+//
+// The routing, the INTENABLE shadow and the CPU interrupts a device line may
+// be given are `xtcore`'s (its `matrix_*`). Every peripheral source has a map
+// register at `INTMATRIX_BASE + 4 * source` holding the CPU interrupt it is
+// routed to (../ABI.md §5). Unrouted sources go to CPU interrupt 6,
+// CCOMPARE0's internal line, which takes no matrix input, so a parked route
+// never reaches it, even while it is the tick. What is this board's is the
+// timer: CCOMPARE0 is CPU interrupt 6, a line of its own, and asked first.
+
+/// The PRO CPU's map registers begin here: source 0's.
+static INTMATRIX_BASE: UInt = 0x3FF0_0104
+
+/// The matrix's sources, 0..68. Source 0 is reserved here for "no source",
+/// which is `IRQ_NONE`.
+static INTMATRIX_MAX_SOURCE: UInt = 68
+
+/// CCOMPARE0's CPU interrupt: level 1, internal, never routed.
+static TIMER_CPU_INT: UInt = 6
+static TIMER_CPU_INT_BIT: UInt = 1 << TIMER_CPU_INT
+
+/// TIMG0's four level sources, the first and last of them: the kernel owns the
+/// group, whose counter is the clock.
+static TIMG0_FIRST_SOURCE: UInt = 14
+static TIMG0_LAST_SOURCE: UInt = 17
+
+/// UART0's source: the one device the kernel can make interrupt on demand,
+/// which is what `irq_raise_selftest_line` uses.
+static CONSOLE_IRQ: UInt = 34
+
+static_assert(IRQ_TIMER > INTMATRIX_MAX_SOURCE,
+              "the timer's line must not collide with a real interrupt source")
+
+/// Bring the controller up with every source routed nowhere and CPU
+/// interrupt 6, the tick's, enabled.
+///
+/// It also undoes the mask ROM's own routing, so the kernel starts from a
+/// matrix it wrote all of, and no line holds a CPU interrupt.
+///
+/// No preemption point: one store per source, once, at boot, before anything
+/// can be pending.
+public func intc_init() unsafe {
+    matrix_reset(INTMATRIX_BASE, INTMATRIX_MAX_SOURCE)
+    cpu_int_clear(TIMER_CPU_INT_BIT)
+    cpu_int_enable(TIMER_CPU_INT)
+}
+
+/// Let `line` interrupt the kernel: give it a CPU interrupt of its own and
+/// enable it (`xtcore`'s `matrix_unmask`). When none is free the stop is
+/// `sos_matrix_exhausted`'s, below.
+public func irq_unmask(line: UInt) unsafe {
+    matrix_unmask(INTMATRIX_BASE, line)
+}
+
+/// Which line is being serviced, or `IRQ_NONE`.
+///
+/// The cause word says only "a level-1 interrupt"; INTERRUPT says which. The
+/// timer is asked first, by its own CPU interrupt: due, it is the line; early,
+/// it is armed again, which also drops its pending bit, and the device lines
+/// are asked next.
+public func irq_claim(cause: UInt) unsafe -> UInt {
+    if (matrix_pending() & TIMER_CPU_INT_BIT) != 0 {
+        if timer_due() {
+            return IRQ_TIMER
+        }
+        early_take()
+    }
+    matrix_pending_line(INTMATRIX_BASE, INTMATRIX_MAX_SOURCE, TIMER_CPU_INT_BIT)
+}
+
+/// Is `line` a source this board wires?
+///
+/// Source 0 is "no source", and TIMG0's sources are the kernel's own: a bound
+/// Interrupt on one would route it to a device CPU interrupt for a timer group
+/// whose counter is the clock.
+public func irq_line_valid(line: UInt) -> Bool {
+    if line == IRQ_NONE || line > INTMATRIX_MAX_SOURCE {
+        return false
+    }
+    line < TIMG0_FIRST_SOURCE || line > TIMG0_LAST_SOURCE
+}
+
+/// Ask for a pending line without a trap having delivered one: the idle path
+/// and the preemption points.
+///
+/// The timer is asked of the clock rather than of INTERRUPT, so a deadline
+/// already behind the counter counts, and only once something has programmed
+/// it. Device lines come from INTERRUPT, which shows a pending bit with the
+/// kernel at INTLEVEL 15 as well as at 0.
+public func irq_poll() unsafe -> UInt {
+    if timer_due() {
+        return IRQ_TIMER
+    }
+    matrix_pending_line(INTMATRIX_BASE, INTMATRIX_MAX_SOURCE, TIMER_CPU_INT_BIT)
+}
+
+/// Park the core until an interrupt is pending.
+///
+/// `waiti` sleeps only until an interrupt it will then take, so the sleep is
+/// `trap.S`'s `sos_idle_wait`: `waiti 0`, which every line the kernel enables
+/// can end, since all are level 1. The interrupt is taken at the kernel
+/// vector, which counts it and returns here at INTLEVEL 15 without delivering
+/// it; the line stays pending, being level-triggered, and the idle loop's
+/// `irq_poll` finds it as it finds any other.
+///
+/// While the timer reads expired (`irq_poll`'s own test) the core does not
+/// sleep: the poll that follows delivers the timer at once. The guard is part
+/// of what keeps a past deadline from being slept on, with `arm`'s check that
+/// the comparator is ahead of the counter. An interrupt 6 that ended the sleep
+/// early leaves its pending bit up until CCOMPARE0 is written, so a wake that
+/// finds the deadline still ahead arms it again; one that finds it reached
+/// leaves the bit for the delivery's own write.
+public func wait_for_irq() unsafe {
+    if timer_due() {
+        return
+    }
+    sos_idle_wait()
+    if (matrix_pending() & TIMER_CPU_INT_BIT) != 0 && not timer_due() {
+        early_take()
+    }
+}
+
+/// Raise a line from software, for interrupt bring-up. Returns the line.
+///
+/// There is no software trigger at the matrix, so the source is a real device:
+/// the console's "transmit FIFO empty" interrupt, which asserts as soon as it
+/// is enabled. The kernel masks the line in its handler, so the still-asserting
+/// device does not re-fire. The board smoke's `external_irq` case takes it.
+public func irq_raise_selftest_line() unsafe -> UInt {
+    irq_unmask(CONSOLE_IRQ)
+    EspUart().regs.int_ena.write(UART_INT_TXFIFO_EMPTY)
+    CONSOLE_IRQ
+}
+
+// =============================================================================
+// The build keys
+// =============================================================================
+
+/// Set the console's rate this image is built for (the console key), then the
+/// CPU's clock (the clock key), then start the clock's counter at the rate
+/// that leaves. `kmain` calls it first, before anything prints or is timed;
+/// each `rom` key writes nothing.
+public func clock_init() unsafe {
+    e32console.console_init()
+    e32clock.clock_init()
+    Timg().start()
+}
+
+// =============================================================================
+// Cores
+// =============================================================================
+
+/// How many cores the kernel runs on: the PRO CPU alone, with the APP CPU
+/// held in reset as the ROM leaves it. `kcore` sizes its per-core state by it
+/// and reserves an entry stack for each (`ENTRY_STACKS` in `esp32.ld`, which
+/// must agree).
+public static CORES: Int = 1
+
+/// Signal core `c` that the machine is stopping (`kcore.cpu`'s stop). One
+/// core: there is never another to signal.
+public func stop_core(c: Int) {
+}
+
+/// Hold core `c` once the stop has waited for it. One core: there is never
+/// another to hold.
+public func hold_core(c: Int, acknowledged: Bool) {
+}
+
+/// How many entry stacks the board script reserves: one, `CORES`.
+public static ENTRY_STACKS: Int = 1
+
+/// The reschedule interrupt's line (`kcore.cpu`'s `send_reschedule`): a
+/// number no source of this board's has. With one core nothing raises it.
+public static IRQ_IPI: UInt = 1025
+
+/// Release core `c`. One core: there is never another to release.
+public func start_core(c: Int) unsafe {
+}
+
+/// Raise core `c`'s reschedule interrupt. One core: there is never another.
+public func ipi_send(c: Int) unsafe {
+}
+
+/// Set up a released core's own interrupt sources. One core: core 0's are
+/// `intc_init`'s, and there is no other.
+public func core_init() unsafe {
+}
+
+/// Program this core's own tick comparator, for a core other than 0. One
+/// core: core 0's tick rides the schedule's comparator, so this is that.
+public func tick_set_deadline_ns(at_ns: UInt64) unsafe {
+    timer_set_deadline_ns(at_ns)
+}
+
+// =============================================================================
+// The kernel's windowed calls, refused after the loader
+// =============================================================================
+
+/// The status a refused windowed call stops the machine with: the core's
+/// `ExitCode.KernelBug`, which this file cannot name, since the core imports
+/// it.
+static WINDOWED_CALL_REFUSED_STATUS: UInt = 6
+
+/// Stop the machine: the kernel called `sos_windowed_call` (`trap.S`) after
+/// the loader began, when the ROM function `fn_addr` may read RAM a process
+/// was given. The stub comes here instead of calling it.
+@export("sos_windowed_call_refused")
+public func windowed_call_refused(fn_addr: UInt) unsafe -> Never {
+    sos_console_stop()
+    console_str("SOS-E32: kernel bug: windowed call to 0x")
+    console_hex(fn_addr)
+    console_str(" after the loader\n")
+    exit_fail(WINDOWED_CALL_REFUSED_STATUS)
+    while { }
+}
+
+/// The status the machine stops with when an active thread whose state the
+/// FPU does not hold takes the coprocessor-disabled trap: the core's
+/// `ExitCode.KernelBug`, as `WINDOWED_CALL_REFUSED_STATUS` is.
+static FP_NOT_HELD_STATUS: UInt = 6
+
+/// Stop the machine for `xtcore`'s `fp_trap`: an active thread whose state the
+/// FPU does not hold took the coprocessor-disabled trap, which a correct
+/// kernel cannot reach. `pc` is the trapping instruction.
+@export("sos_fp_not_held")
+public func fp_not_held(pc: UInt) unsafe -> Never {
+    console_str("SOS-E32: kernel bug: coprocessor 0 disabled for an active")
+    console_str(" thread whose state the FPU does not hold, pc=0x")
+    console_hex(pc)
+    console_byte(10)
+    exit_fail(FP_NOT_HELD_STATUS)
+    while { }
+}
+
+/// Stop the machine for `xtcore`'s `matrix_unmask`: `line` needs a CPU
+/// interrupt and every one the device table holds is taken by an unmasked
+/// line.
+@export("sos_matrix_exhausted")
+public func matrix_exhausted(line: UInt) unsafe -> Never {
+    sos_console_stop()
+    console_str("SOS-E32: out of CPU interrupts for line 0x")
+    console_hex(line)
+    console_byte(10)
+    exit_fail(1)
+    while { }
+}
+
+// =============================================================================
+// The memory
+// =============================================================================
+
+/// Bring up the RAM this board describes beyond what the boot left usable:
+/// none. `kmain` calls it after `clock_init` and the banner, before anything
+/// is loaded.
+public func memory_init() unsafe {
+}
