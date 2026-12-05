@@ -420,19 +420,31 @@ stage. The spec says so (§9). Each mechanism, held to that:
     the faulting instruction without counting a fault; only a fault on a
     fresh domain is the process's. Nothing waits.
   - **A removal** (an unmap, a revocation, a give-back to a pool) narrows it,
-    and the row's memory may go to another process at once. The removal
-    edits the domain and marks it stale on every other core whose
-    `RUNNING_PROCESS` names the process, recording each such core's
-    `DOMAIN_REPLAYS` value. If there is none, it completes. Otherwise it
-    IPIs those cores, answers the retry sentinel, and spins on its entry
-    stack with no frames live (as `Kill`'s retry does) until each recorded
-    core's count has risen past the value it recorded or the core no longer
-    names the process. Then it runs again from the frame, finds the edit
-    made, and completes. The count rises at that core's next entry, which
-    the IPI forces, so the wait ends however often that core returns to the
-    same process; waiting on `RUNNING_PROCESS` alone could last for ever
-    (§2.3). The op's answer is unchanged; its latency is the other core's
-    next entry.
+    and the row's memory may go to another process at once, so it is made
+    in two passes, and the memory is released only by the second:
+    - **The first pass** decides the op as today and makes every edit of the
+      process's own state: the row leaves its grants and its domain, so no
+      replay on any core includes it. It marks the domain stale on every
+      other core whose `RUNNING_PROCESS` names the process and records each
+      such core's `DOMAIN_REPLAYS` value. If there is none, it releases the
+      memory and answers at once. Otherwise it holds the memory: the row's
+      range, what it goes back to, the op's answer and the recorded counts
+      go in the calling thread's **pending removal** (one per thread, in
+      its slot). It IPIs those cores, answers the retry sentinel, and spins
+      on its entry stack with no frames live (as `Kill`'s retry does) until
+      each recorded core's count has risen past the value recorded or the
+      core no longer names the process.
+    - **The second pass** runs from the frame, as every retry does, but
+      decides nothing: a thread with a pending removal completes it, which
+      releases the held memory and answers what the first pass decided,
+      then clears the record. Deciding the op again would find the row gone
+      (a refusal) or a new row mapped there since.
+    - **A thread torn down** with a pending removal has its memory released
+      by the teardown, which runs only once no core runs the process.
+    - The count rises at the other core's next entry, which the IPI forces,
+      so the wait ends however often that core returns to the same process;
+      waiting on `RUNNING_PROCESS` alone could last for ever (§2.3). The
+      op's answer is unchanged; its latency is the other core's next entry.
   - Cases: `core_map_grow` (a thread on core 1 touches the bytes of a heap
     growth that its sibling on core 0 made, in a loop for a fixed count,
     with no fault) and `core_unmap` (core 0 unmaps a row a core-1 sibling is
@@ -440,6 +452,9 @@ stage. The spec says so (§9). Each mechanism, held to that:
     faults; the freed range is reused by a second child whose pattern the
     first never sees). `core_unmap`'s spinner returns to user mode at once
     after every entry, so it is the starvation case the replay count ends.
+    `core_unmap_remap`: the unmapping thread's sibling on core 0 maps a new
+    row at the same address while the unmap waits; the unmap still answers
+    `Ok`, and the new row stays mapped.
 - **The latency record** carries across: the claim is stamped where the line
   is taken, the stamp at the woken thread's return to user mode on its own
   core [read kernel/core/irq.saw:273-284; kernel/core/sched.saw:173-199]; one
