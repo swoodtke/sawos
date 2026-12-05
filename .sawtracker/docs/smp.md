@@ -406,7 +406,28 @@ stage. The spec says so (§9). Each mechanism, held to that:
 - **Kill and doom across cores**: §2.3.
 - **Domain edits** on riscv's replay tier: an edit to a process installed on
   the other core marks that core's domain stale and IPIs it [read
-  kernel/core/process.saw:809].
+  kernel/core/process.saw:809]. The IPI is asynchronous, and no core waits
+  for another with frames live (§2.3), so each kind of edit is made safe on
+  its own terms:
+  - **A grant** (a map, a heap's growth) widens what the process may touch.
+    The other core may fault on the new row before its domain is replayed.
+    So a protection fault on a core whose domain is stale replays the domain
+    and returns to the faulting instruction, without counting a fault; only
+    a fault on a fresh domain is the process's. Nothing waits.
+  - **A removal** (an unmap, a revocation, a give-back to a pool) narrows it,
+    and the row's memory may go to another process at once. So the removal
+    is made only while no other core's `RUNNING_PROCESS` names the process.
+    Otherwise it takes `Kill`'s path: IPI that core, answer the retry
+    sentinel having written nothing, and run again from the frame once that
+    core no longer runs the process. Its entry replays its domain before it
+    returns to the process. The op's answer is unchanged; its latency is the
+    other core's next entry.
+  - Cases: `core_map_grow` (a thread on core 1 touches the bytes of a heap
+    growth that its sibling on core 0 made, in a loop for a fixed count,
+    with no fault) and `core_unmap` (core 0 unmaps a row a core-1 sibling is
+    spinning on reads of; the unmap answers, then the sibling's next read
+    faults; the freed range is reused by a second child whose pattern the
+    first never sees).
 - **The latency record** carries across: the claim is stamped where the line
   is taken, the stamp at the woken thread's return to user mode on its own
   core [read kernel/core/irq.saw:273-284; kernel/core/sched.saw:173-199]; one
@@ -659,8 +680,8 @@ U2  L  Opus    riscv32 on two harts: release, msip IPI, per-hart tick, the
                riscv stop, ProcessOp.Cores, ThreadOp.Start's core and the
                sweep of its callers, CORE_OP, the level-change check, the
                doomed kill, teardown's spared() and the stop poll on every
-               take, the builder's `cores` and `core` and the stock root's
-               step;
+               take, the domain edits' stale replay and retried removal, the
+               builder's `cores` and `core` and the stock root's step;
                §10's cases, U4's two-core cases among them; spec §2.6,
                §2.7, §8, §9, §12. After U5.
 U3  L  Opus    The S3: core 1's start, entry and entry stack, the FROM_CPU
