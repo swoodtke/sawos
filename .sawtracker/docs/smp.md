@@ -714,7 +714,12 @@ U2a L  Opus    riscv32 on two harts, placement and scheduling: release,
                core_deadlock, core_not_deadlock, core_heap; spec §2.6,
                §2.7, §8, §12. No case of it kills, stops or unmaps across
                cores, and every placed process ends by its own threads'
-               exits. After U5.
+               exits. After U5. U2a's kernel lets a launcher place a
+               process on core 1 before U2b makes a kill, a stop or a
+               removal across cores safe, so **U2a and U2b merge as a
+               pair**: U2a is reviewed and approved with its merge held,
+               U2b is built on U2a's commit, and the two are armed together
+               once U2b is approved. Main never holds U2a alone.
 U2b L  Opus    Across cores: the doomed kill and its retry, the riscv stop,
                the domain edits' stale replay and two-pass removal; cases
                core_kill, core_kill_trap, core_kill_busy, core_kill_exit,
