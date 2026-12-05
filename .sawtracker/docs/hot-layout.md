@@ -359,7 +359,7 @@ comment carries this proof:
     proof is that every flash and DRAM symbol keeps its address and size,
     IRAM holds the same symbol set in the same total, and `HOT_IRAM_BYTES`
     is equal.
-  - If the owner wants the R8 byte-identical too, see open question 1.
+  - The owner ruled this reorder acceptable (rulings, item 1).
 - **riscv32 and arm64:** one gate case's ELF each, unchanged. They have no
   `[hot]`.
 - **The suites.** The S3 smoke, run by the server, passes with no expected
