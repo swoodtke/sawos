@@ -298,8 +298,15 @@ stage. The spec says so (§9). Each mechanism, held to that:
   - **`SectionHeld` keeps its meaning:** a park or an exit is faulted when
     the parking or exiting thread's own depth is nonzero, never a
     sibling's.
-  - **A thread with no registered pair** runs its windows undeferred; the
-    `SpinLock` inside each window still excludes, so this costs only time.
+  - **Every thread the runtime starts registers its pair at its start,**
+    in the runtime's thread entry before any user code, as the main
+    thread's is registered today. Deferral is a correctness need, not a
+    speed-up: under strict priority a sibling above a preempted window
+    holder spins on its lock for good, because a yield never reaches a
+    lower level [read rt/common/src/lib.saw's ARENA comment]. A thread
+    started without the runtime (a hand-assembled payload) runs no runtime
+    window. A registration that fails stops the thread's start rather
+    than run it unregistered.
   - The spec says data a section covers is under a real lock as well. The
     runtime already does that: its heap windows are `SpinLock` windows
     inside the section [read rt/common/src/lib.saw:371-387; PS:844-847].
@@ -641,9 +648,12 @@ U4  M  Opus    Full-SMP soundness: the inheritance lock's spec text and
 U5  M  Opus    The section word per thread (§3): the thread's registration
                op in place of ProcessOp.SectionWord, sos and the runtime's
                window_open on the running thread's pair, per-thread
-               deferral and SectionHeld, the section's spec text and
+               deferral and SectionHeld, every runtime-started thread's
+               registration at its start, the section's spec text and
                comments; one-core cases for each (a park with a sibling's
-               depth raised is not faulted). After U4, before U2.
+               depth raised is not faulted; tick off, a High thread woken
+               while a Normal sibling is inside a heap window does not
+               displace it, and both finish). After U4, before U2.
 U2  L  Opus    riscv32 on two harts: release, msip IPI, per-hart tick, the
                machine-wide deadlock, kill and doom across cores, the
                riscv stop, ProcessOp.Cores, ThreadOp.Start's core and the
