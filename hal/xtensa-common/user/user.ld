@@ -1,11 +1,14 @@
-/* SOS process linker script: Xtensa, ESP32-S3 board.
+/* SOS process linker script: Xtensa, every board.
  *
- * One script for every process on this board, root included. It names no
- * address: the image builder links each process with a script of its own that
- * assigns five symbols and then INCLUDEs the script the package's manifest
- * names, this one or a package's own that INCLUDEs it (`sosimage package`,
- * `tools/sosimage/src/layout.saw`):
+ * One script for every process on an Xtensa board, root included. It names
+ * no address: the image builder links each process with a script of its own
+ * that assigns seven symbols and then INCLUDEs the script the package's
+ * manifest names, this one or a package's own that INCLUDEs it (`sosimage
+ * package`, `tools/sosimage/src/layout.saw`):
  *
+ *   SOS_FLASH_IBUS   where the board maps the flash for instructions: the
+ *                    board's `[flash] ibus` base
+ *   SOS_FLASH_DBUS   where it maps the flash for data: `[flash] dbus`
  *   SOS_SLOT_BASE    the flash offset of the process's slot, where the
  *                    kernel's script puts its image (`image_slots.ld`)
  *   SOS_SLOT_LEN     the slot's length
@@ -66,8 +69,8 @@ ASSERT(DEFINED(_start), "no _start: a main program imports sosmain")
 PROVIDE(ARENA_SIZE = 4K);
 
 /* Flash offset 0 in each bus window. */
-FLASH_IBUS = 0x42000000;
-FLASH_DBUS = 0x3C000000;
+FLASH_IBUS = SOS_FLASH_IBUS;
+FLASH_DBUS = SOS_FLASH_DBUS;
 
 /* The image's header and its segment table, ahead of the code's bytes. */
 SOSIMG_TABLE_LEN = 24 + 3 * 24;

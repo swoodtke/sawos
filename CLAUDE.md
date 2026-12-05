@@ -45,8 +45,10 @@ hal/xtensa-common/ # the arch half every Xtensa board imports as the `xtcore`
                    # lib.saw = trap frame, FP state, cause and syscall
                    # decoding, the Flat protection seam, the flash-window
                    # rules and the matrix's routing, each over a board's
-                   # constants) + keys/ (`xtprof`, the profile's stamps);
-                   # see its README.md
+                   # constants) + keys/ (`xtprof`, the profile's stamps) +
+                   # user/ (the syscall stub and user.ld, the one script every
+                   # Xtensa process is linked through, its flash windows
+                   # from the process script); see its README.md
 hal/xtensa-esp32s3/  # the ESP32-S3 board, Xtensa (call0): kernel/ (boot.S,
                    # the direct-boot entry and reset path, built round
                    # xtensa-common's start macros; sink.c, the fault report
@@ -56,8 +58,7 @@ hal/xtensa-esp32s3/  # the ESP32-S3 board, Xtensa (call0): kernel/ (boot.S,
                    # HAL's part of the hot path's function list,
                    # esp32s3.ld, which INCLUDEs each image's generated
                    # flash slots and hot-path pieces, sosimage's, among them
-                   # the gather of the flash-resident part) + user/
-                   # (the syscall stub, user.ld)
+                   # the gather of the flash-resident part)
                    # + keys/ (an image's build keys, one module
                    # directory per value: the CPU clock, the console's stall
                    # count; the `hot` key, which

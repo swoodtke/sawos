@@ -1512,19 +1512,19 @@ with PS.UM = 0, and a fault outside the window handlers with PS.UM = 1, which
 a process that points `EXCSAVE1` at nothing before a trap causes (§5e; the
 smoke's `excsave_fault`).
 
-**What a windowed process links.** `user/syscall.c` unchanged, compiled
-windowed: its register variables name the registers of the window that
-executes `syscall`, which are the frame's `a2..a8`, so the kernel side does
-not change. Blade passes the triple's `-windowed` and then the manifest's
-`+windowed` to each C unit, the last winning, and the integrated assembler
-then accepts `rsr windowbase` and the windowed instructions in the unit's
-inline assembly; a `.S` file takes them under either. A Saw process is
-built windowed the same way: Blade hands sawc the manifest's list as
-`--target-features +windowed`, and sawc compiles the package's whole module
-graph windowed (the program, `sos`, `sosrt` and its panic path) with no
-frame pointer, beside `rt/common_c/support.c` and the stub compiled
-windowed by the same list. Every compiled function opens with `entry`,
-`_start` included, so the call4 rule above never binds a Saw entry.
+**What a windowed process links.** `xtensa-common/user/syscall.c` unchanged,
+compiled windowed: its register variables name the registers of the window that
+executes `syscall`, which are the frame's `a2..a8`, so the kernel side does not
+change. Blade passes the triple's `-windowed` and then the manifest's
+`+windowed` to each C unit, the last winning, and the integrated assembler then
+accepts `rsr windowbase` and the windowed instructions in the unit's inline
+assembly; a `.S` file takes them under either. A Saw process is built windowed
+the same way: Blade hands sawc the manifest's list as `--target-features
++windowed`, and sawc compiles the package's whole module graph windowed (the
+program, `sos`, `sosrt` and its panic path) with no frame pointer, beside
+`rt/common_c/support.c` and the stub compiled windowed by the same list. Every
+compiled function opens with `entry`, `_start` included, so the call4 rule
+above never binds a Saw entry.
 
 **The cases** (`make sos-smoke-esp32s3`): `windowed_process` (overflow and
 underflow at each call size past the register file, a system call from 30
@@ -2402,8 +2402,8 @@ refuses (§3c).
 
 Each image is a Blade-built sosimg of three segments: a 24-byte header, three
 24-byte records, then the segments' bytes in order on 4-byte boundaries.
-`user/user.ld`, the one script every process is linked through, links to
-that packing:
+`xtensa-common/user/user.ld`, the one script every process is linked
+through, links to that packing:
 
 ```
 slot + 0x60          code and literal pools, R+X: linked at the slot's
@@ -3701,8 +3701,9 @@ through the instruction cache (`esp32s3.ld`'s header). The caches' mode, set
 at boot in every image, and the hot link are what keep that cost down; the
 `prof` key is what measures it.
 
-**The key** is `s3prof` (`keys/prof-*/`), chosen like the others (§14d; the
-case key `"prof"`, `--emit-flash CASE --prof KEY`, or an image's `[keys]`).
+**The key** is `xtprof` (`hal/xtensa-common/keys/prof-*/`), chosen like the
+others (§14d; the case key `"prof"`, `--emit-flash CASE --prof KEY`, or an
+image's `[keys]`).
 `off` is the default and does nothing. `stamps` has the kernel stamp the
 stages of an IPC round trip and print their table. The key says nothing of
 the caches: every image sets them (below).

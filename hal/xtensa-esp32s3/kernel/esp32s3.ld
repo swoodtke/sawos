@@ -72,7 +72,7 @@
  * instruction window (../ABI.md §1c, §3c). A hand-assembled payload stays in
  * IBUS because it executes in place, and so does a process's code: the image
  * links it at the instruction-window address of its own bytes in the slot
- * (`../user/user.ld`), and the loader uses it there.
+ * (`../../xtensa-common/user/user.ld`), and the loader uses it there.
  *
  * ---------------------------------------------------------------------------
  * SRAM
@@ -102,7 +102,7 @@
  * stack. The process regions are not
  * set here: the image builder places them in the range `lib.saw` bounds
  * (`ROOT_LOAD_BASE` to `RAM_TOP`) and links each process for its own
- * (`../user/user.ld`).
+ * (`../../xtensa-common/user/user.ld`).
  *
  * The kernel's .data + .bss must fit `DRAM`. An overshoot is a link error
  * ("will not fit in region"), never a silent overlap; `ARENA_SIZE` and
@@ -165,10 +165,10 @@ FLASH_BYTES = 4M;
 /* The flash layout. The kernel's code and the load images `boot.S` copies
  * take flash from 0 up to root's slot. Each resident image has a slot of its
  * own, and the builder links its code and read-only data for the slot's
- * address (`../user/user.ld`), so the loader uses them in place. The slots
- * and `DROM_FLASH`, where the kernel's read-only data follows them, are the
- * image's `image_slots.ld`: `ROOT_IMAGE_SLOT`, `ROOT_IMAGE_SLOT_LEN` and
- * `DROM_FLASH`. */
+ * address (`../../xtensa-common/user/user.ld`), so the loader uses them in
+ * place. The slots and `DROM_FLASH`, where the kernel's read-only data
+ * follows them, are the image's `image_slots.ld`: `ROOT_IMAGE_SLOT`,
+ * `ROOT_IMAGE_SLOT_LEN` and `DROM_FLASH`. */
 INCLUDE image_slots.ld
 
 SECTIONS {
@@ -237,8 +237,9 @@ SECTIONS {
     /* Root's image, at the start of its slot: the root sosimg is a data
      * `.payload`. Its code is linked at the slot's instruction-window address
      * plus the image's header and segment table and its read-only data right
-     * behind the code, so both are used in place (`../user/user.ld`). The end
-     * is the image's own, so the kernel bounds it exactly. */
+     * behind the code, so both are used in place
+     * (`../../xtensa-common/user/user.ld`). The end is the image's own, so
+     * the kernel bounds it exactly. */
     .rootimg (FLASH_DBUS + ROOT_IMAGE_SLOT)
         : AT(FLASH_IBUS + ROOT_IMAGE_SLOT) {
         _payload_data_start = .;

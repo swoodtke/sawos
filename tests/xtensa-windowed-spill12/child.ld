@@ -3,4 +3,4 @@
 ARENA_SIZE = 0;
 WINDOWED_CHILD_ACT = 5;
 
-INCLUDE ../../hal/xtensa-esp32s3/user/user.ld
+INCLUDE ../../hal/xtensa-common/user/user.ld

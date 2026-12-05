@@ -11,8 +11,9 @@ The part of the Xtensa HAL that is the core's, not the board's, is
 and the restore path (`trap.S`), the core's native leaves (`sink.c`), and the
 trap frame, FP state, cause decoding, Flat protection seam and interrupt
 matrix routing as the Saw module `xtcore`, which this directory's `lib.saw`
-re-exports as `hal`. This directory is the ESP32-S3 board and the `user/`
-side, which `../xtensa-common/` does not take.
+re-exports as `hal`, and the user side, the `syscall` stub and the process
+linker script (`../xtensa-common/user/`). This directory is the ESP32-S3
+board.
 
 ```
 kernel/boot.S       the direct-boot entry, the reset path out of the ROM's
@@ -52,11 +53,6 @@ kernel/hot.txt      this HAL's part of the kernel functions an IPC round trip
                     the ones no chosen group took are gathered at the head of
                     `.text`, held to the cache board.toml's `[cache.icache]`
                     states (ABI.md §14j)
-user/syscall.c      the `syscall` stub every root and child links
-user/user.ld        every process: code and read-only data in place in its
-                    flash slot, writable data in its DRAM region, both
-                    assigned by the image builder (root's slot at 0x10_0000,
-                    its region from DRAM 0x3FCB_0000)
 keys/               an image's build keys, each a module mapped to one of
                     these directories: `s3clock` (`clock-rom`, the
                     default, `clock-xtal40`, `clock-pll80`, `clock-pll160`
@@ -177,9 +173,9 @@ The things most likely to surprise someone arriving here:
   there (spec §5.6). Nothing translates, so root's writable data links at
   `ROOT_LOAD_BASE` and a resident child's at the destination the region
   table names, each process linked for its own slot and region by the image
-  builder through `user/user.ld`, as on riscv32; the region map is in
-  `kernel/lib.saw` above `RAM_BASE`, and the flash layout in ABI.md §13. The
-  build refuses an image not linked for its slot.
+  builder through `../xtensa-common/user/user.ld`, as on riscv32; the region
+  map is in `kernel/lib.saw` above `RAM_BASE`, and the flash layout in ABI.md
+  §13. The build refuses an image not linked for its slot.
 
 The smoke's cases are in `_esp32s3_smoke` in `tools/sos_runner.py`; `--case`
 narrows it. The kernel-only ones are the gate's harness kernels of the same
@@ -197,8 +193,8 @@ image linked for child 0's slot, which the build refuses), `launch_all` (root
 and three processes from a hand-written description, every address the
 image builder's) and `too_many_processes` (more processes than slots,
 refused). Their packages carry a `[sos.xtensa-esp-unknown-elf]` section
-naming `user/user.ld` (or a script of their own that INCLUDEs it) and, as
-native sources, `user/syscall.c` and
+naming `hal/xtensa-common/user/user.ld` (or a script of their own that
+INCLUDEs it) and, as native sources, `hal/xtensa-common/user/syscall.c` and
 `rt/common_c/support.c`, so the same programs run on this board. Blade builds
 them with Espressif's clang and `ld.lld` (`SOS_CLANG`, `SOS_LD`) and tags them
 with the image format's Xtensa tag, which `arch_tag()` answers.

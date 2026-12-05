@@ -1,5 +1,4 @@
-// SOS Xtensa user-side HAL: the syscall instruction and the thread register,
-// ESP32-S3 board.
+// SOS Xtensa user-side HAL: the syscall instruction and the thread register.
 //
 // This is the entire architecture-dependent surface of an SOS process. A
 // `syscall` is not expressible in Saw, and neither is naming the registers the
@@ -19,7 +18,7 @@
 // this that does not take a handle.
 //
 // Built with no FPU, call0 or windowed as the image that links it is (a
-// package's `target-features = "+windowed"`, ../ABI.md §7d). Either way the
+// package's `target-features = "+windowed"`, ../../xtensa-esp32s3/ABI.md §7d). Either way the
 // register variables name the registers of the window that executes
 // `syscall`, which are the ones the kernel reads. A call0 image must not reach
 // libgcc or the ROM's helpers, which are windowed; nothing here does.

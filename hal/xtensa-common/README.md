@@ -27,6 +27,9 @@ kernel/sink.c      the special-register and linker-symbol leaves
 kernel/sink.h      the word type, and the stop of the machine, which a
                    board's own C inlines
 keys/prof-*        `xtprof`, the profile key
+user/syscall.c     the `syscall` stub every root and child links
+user/user.ld       every process: code and read-only data in place in its
+                   flash slot, writable data in its DRAM region
 ```
 
 ## The seam
@@ -109,5 +112,9 @@ of them, and the link's `--gc-sections` drops the ones a board does not reach.
 
 ## The user side
 
-The `syscall` stub and the process linker script are the board's `user/`
-directory, one copy per board.
+The `syscall` stub and the process linker script are this directory's
+`user/`, one copy for every Xtensa board. The script names no address and no
+board: the builder's process script (`sosimage package`) assigns the
+process's slot and region and, from the board's `[flash]` windows,
+`SOS_FLASH_IBUS` and `SOS_FLASH_DBUS`, and then INCLUDEs it. A package's
+manifest names it as `../../hal/xtensa-common/user/user.ld`.
