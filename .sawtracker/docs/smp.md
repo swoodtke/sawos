@@ -57,9 +57,10 @@ neither.
 - **Placement is per thread, within a set the launcher grants:**
   `ProcessOp.Cores(mask, main)` between the create and the start gives the
   process its cores and its main thread's core; each later thread is placed
-  on a core of the set at its start (§8). Unset, the set is the launcher's
-  core alone and every thread runs there, so an image that places nothing is
-  today's machine with core 1 idle. Two threads of one process may run at
+  on a core of the set at its start (§8). Unset, the set is the core of the
+  thread that makes the child's `ProcessOp.Start`, alone, and every thread
+  runs there, so an image that places nothing is today's machine with core 1
+  idle. Two threads of one process may run at
   once, and nothing relies on them not (§3).
 - **Core 0 serves every Timer and every device line;** a wake for a thread on
   core 1 is an IPI.
@@ -192,10 +193,16 @@ The waits the design has, each settled:
   - `drain_deaths` leaves that process doomed and IPIs the core; it is ended
     at the next drain after that core's entry.
   - `Kill` must answer `Ok` "once the teardown is done" [read
-    spec.md:4437-4438]. It IPIs the core and answers the retry sentinel,
-    writing nothing. The stub gives the lock back, spins on the entry stack
-    until that core's `RUNNING_PROCESS` no longer names the process (or the
-    stop word is set), takes the lock, and calls `ktrap` again on the same
+    spec.md:4437-4438]. It dooms the process, IPIs the core and answers the
+    retry sentinel, writing nothing else. The doom is what makes the wait
+    end: the other core never returns to a doomed process's user code, so
+    at its next entry or user-return it ends the process itself (the drain
+    deferred dooms already take [read kernel/core/sched.saw `drain_doomed`])
+    and clears `RUNNING_PROCESS`. Without the doom, that core could be
+    served the lock first and republish the process before the killer's
+    retry runs, every time. The stub gives the lock back, spins on the entry
+    stack until that core's `RUNNING_PROCESS` no longer names the process (or
+    the stop word is set), takes the lock, and calls `ktrap` again on the same
     frame with the trap not counted a second time (the `syscalls` column stays
     exact [read spec.md:2203-2206]). `dispatch` reads its arguments from the
     frame [read kernel/core/dispatch.saw:5570-5574], so the op decides again
@@ -210,7 +217,13 @@ The waits the design has, each settled:
   `resume_after_death`'s choice instead of the trap. The dead thread's slot
   is not freed while it is any core's current thread: the teardown leaves it
   for that core's `PENDING_FREE`, as `exit_thread` already does for its own
-  core [read kernel/core/threads.saw `PENDING_FREE`].
+  core [read kernel/core/threads.saw `PENDING_FREE`]. Every branch of
+  `teardown_process` that frees a slot asks `spared()` first; today the
+  branch for a thread that has not exited does not [read
+  kernel/core/sched.saw:1342-1347, against the `Exited` branch at :1337].
+  Since a trapping core publishes no process before it waits for the lock,
+  a kill finds `running_elsewhere` clear for exactly the thread that is about
+  to become that core's current one.
 - **Bring-up:** core 0 waits for core 1's up word while holding the lock;
   core 1 writes the word before it spins, so nothing deadlocks and nothing is
   released with frames live.
@@ -294,7 +307,8 @@ stage. The spec says so (§9). Each mechanism, held to that:
     waiter's read finds `owner` changed.
   - **Step 4's `Running` holder** [read PS:630-634] is today always the
     caller; on two cores it can be a sibling running elsewhere, and it is
-    raised like a ready one.
+    raised like a ready one. A raise or a lowering of a thread on the other
+    core goes through §4's level-change check, so the raised holder runs.
   - `LOCK_WAKE_OP`'s write of `waiters` to zero stays under the big lock, as
     every kernel write of it is; only the user's load races.
 - **The runtime and drivers.** Code written for one core, found by reading
@@ -331,11 +345,24 @@ stage. The spec says so (§9). Each mechanism, held to that:
   `ready_push`, `ready_pop`, `ready_remove`, `ready_rotate` and
   `ready_remove_process` take the thread's core [read
   kernel/core/threads.saw:385-540]. Strict priority holds per core.
-- **Preemption on wake** compares against the target core's running thread
-  [read kernel/core/threads.saw:385-404]. For the other core, when the thread
-  is above that core's running level or the core is idle, the waker raises
-  that core's `NEED_RESCHED` and sends its IPI; the core switches at its own
-  user-return. The IPI's service only clears it.
+- **Preemption on a wake or a level change** compares against the target
+  core's running thread [read kernel/core/threads.saw:385-404]. For the other
+  core, when the thread is above that core's running level or the core is
+  idle, the kernel raises that core's `NEED_RESCHED` and sends its IPI; the
+  core switches at its own user-return. The IPI's service only clears it.
+  - **The funnel.** The check lives where every such change passes:
+    `ready_push` for a wake, and `set_level` for a level change [read
+    kernel/core/threads.saw:687-708, `set_level` and `ready_move`]. Today
+    `set_level` only moves a ready thread between lists, which is enough on
+    one core, where the waiter parks and the same core reschedules; on two,
+    the inheritance lock's raise of a holder ready on the other core
+    (`lock_raise`) would otherwise wait behind that core's running thread
+    until its tick, or forever with the tick off.
+  - **A lowered running thread** (`lock_recompute` when a waiter leaves, or
+    any `set_level` of a thread running on the other core) is checked
+    against the best ready level on its core, with the same signal.
+  - **An idle core** gets the IPI for any thread made ready on it:
+    `ready_push` today raises `NEED_RESCHED` only for a running core.
 - **The tick is per core**: one period [read kernel/core/threads.saw:327], each
   core's own `NEXT_TICK_NS`, charging only its own running thread [read
   kernel/core/irq.saw:224-245]. Core 0's is armed before root's first entry
@@ -410,6 +437,10 @@ reclaim comes after [read .leadwork/SO-165/design.md:446-450].
    ROM [read EQ/hw/misc/esp32s3_rtc_cntl.c:91-94].
 5. **Print**, on the full stack.
 
+**Every take of the lock polls the stop word once,** whether the lock was
+served at once or after a spin: a core woken from idle while the other stops
+without the lock would otherwise take the free lock and run on.
+
 **With the shared stack.** A core that stops while holding the lock is on the
 full stack already and keeps it. One that stops without it (a fault in its
 spin or idle, a stop raised there) runs steps 1 to 4 on its entry stack, then
@@ -471,8 +502,9 @@ release, then `secondary_main`.
   main thread's core. Answers in order: no right is `AccessDenied`; a child
   not `Created` is the `BadState` fault; an empty mask, a bit for a core the
   board does not have, or a `main` outside the mask is the `BadArg` fault.
-  The last call wins. Unset, the set is the calling thread's core alone and
-  the main thread runs there.
+  The last call wins. Unset, the set is the core of the thread that makes
+  the child's `ProcessOp.Start`, alone, and the main thread runs there: the
+  same rule as `ThreadOp.Start`'s, whose default is the starter's core.
 - **`ThreadOp.Start`'s core.** The start's second argument is the thread's
   core plus one; zero is the starting thread's core. In `sos`,
   `Thread.start(band:, core:)`, with `core` an optional core number. The
@@ -481,6 +513,14 @@ release, then `secondary_main`.
   fault, and a starter whose own core is outside the target's set (a launcher
   starting a thread in a child placed elsewhere) must name a core. Once
   started, a thread's core does not change.
+  **Every caller passes the second argument,** because the register is
+  read on every board from the stage that gives it meaning: `sos`'s two
+  starts move to a two-argument syscall [read
+  kernel/sysapi/src/floor.saw:413, :422; each arch's `sos_syscall1` loads
+  one argument], and every hand-assembled payload that starts a thread sets
+  it (`tests/xtensa-windowed-regs/regs.S` fills its registers with a
+  pattern, so it needs `movi a4, 0`). The sweep is every `ThreadOp.Start`,
+  payloads included.
 - **`CORE_OP`**, a no-handle op as `THREAD_ID_OP` is [read PS:603-606],
   answers the core the caller is running on at that trap. It grants nothing;
   if a later stage moves started threads, it stays true for the moment it
@@ -531,18 +571,21 @@ both to progress times out.
 | case | shows |
 |---|---|
 | `smp_up` | `SOS: core 1 up`, before the handover |
-| `core_place` | children whose sets are {0} and {1} read their main thread's core with `CORE_OP`; an unplaced one reads its launcher's; a child with {0, 1} and `main` 1 reads 1 |
+| `core_place` | children whose sets are {0} and {1} read their main thread's core with `CORE_OP`; an unplaced one, started from a launcher thread on core 1, reads 1; a child with {0, 1} and `main` 1 reads 1 |
 | `core_refused` | `ProcessOp.Cores`' refusals in order, and `ThreadOp.Start`'s: a core outside the set, and a starter outside the set naming none |
 | `core_threads` | one process with {0, 1} starts a thread on each core, tick off; each reads its core and spins until the other's counter moves |
 | `core_thread_default` | a thread started with no core runs on its starter's core, in a process whose set holds both |
 | `core_heap` | two threads of one process on two cores allocate and free for a fixed count through the runtime's heap; every count exact and the heap's checks clean |
 | `core_parallel` | two children on two cores, tick off, each spins until the other's counter moves |
 | `core_wake` | a core-1 child's `High` thread, parked on an Event, preempts its own `Normal` spinner when root signals: the IPI; and the same with core 1 idle |
+| `core_inherit` | tick off: a `High` thread on core 0 parks on an inheritance lock whose holder, a sibling, is ready on core 1 behind a `Normal` spinner; the raised holder runs and gives, and the waiter takes the lock |
 | `core_timer` | a core-1 child's Timer fires through core 0's comparator and wakes it |
 | `core_kill` | root kills a core-1 child spinning in user mode: `Ok`, `Killed` (the retry); and two children on two cores killing each other's siblings: both kills answer, nothing deadlocks |
+| `core_kill_trap` | root kills, for a fixed count, a core-1 child that loops on a syscall, so its thread is often between its entry and the lock: every kill answers `Ok`, and no core dispatches a freed slot (the dead-current check's stop line would end the case) |
+| `core_kill_busy` | root kills a core-1 child whose thread traps and returns in a tight loop: the kill answers `Ok` (the doom ends it, however often that core wins the lock) |
 | `core_kill_exit` | a kill racing the victim's own exit: a core-1 child's thread blocks on an Event, root signals it and kills at once; once signalled the thread exits. Whichever ends the process first, the other finds it gone: the teardown runs once (one teardown line) and nothing deadlocks. The kill's answer (`Ok` or already dead) depends on which core wins, so it is printed and left out of the expected text |
 | `core_deadlock`, `core_not_deadlock` | one deadlock line when both cores block; none while core 1 still runs |
-| `core_stop` | a harness kernel stops from core 0 with core 1 spinning masked, and from core 1 without the lock; the acknowledgement and the line |
+| `core_stop` | a harness kernel stops from core 0 with core 1 spinning masked, and from core 1 without the lock, and from core 1 without the lock while core 0 is idle (core 0 takes the free lock and stops rather than run on); the acknowledgement and the line; and each core's entry stack's paint is intact after the stop paths |
 | `core_lock_churn` | both cores hammer shared objects for a fixed count; every count exact (a net for a missing lock, never a flaky pass) |
 | `core_section`, `core_lock`, `pktring` | SO-148's section and lock cases with the two threads of one process on two cores, and a ring between processes on two cores |
 
@@ -562,15 +605,20 @@ U1  L  Opus    The lock, the shared stack and entry stacks, per-core state
                retry, the stop word; spec §7, §9b. No transcript changes.
                After SO-148's lock and runtime-locks units.
 U4  M  Opus    Full-SMP soundness: the section's spec text, the inheritance
-               lock's wait order and give ordering, pktring's release and
+               lock's wait order and give ordering (U1 found the code
+               already in the order §3 states; U4 holds the spec and
+               comments to it), pktring's release and
                acquire, the runtime heap's locks under real contention, and
                the audit of one-core comments in rt/, drivers/ and the
                kernel. After U1, before U2: from U2 on, two threads of one
                process can run at once. Its two-core cases come with U2.
 U2  L  Opus    riscv32 on two harts: release, msip IPI, per-hart tick, the
                machine-wide deadlock, kill and doom across cores, the
-               riscv stop, ProcessOp.Cores, ThreadOp.Start's core, CORE_OP,
-               the builder's `cores` and `core` and the stock root's step;
+               riscv stop, ProcessOp.Cores, ThreadOp.Start's core and the
+               sweep of its callers, CORE_OP, the level-change check, the
+               doomed kill, teardown's spared() and the stop poll on every
+               take, the builder's `cores` and `core` and the stock root's
+               step;
                §10's cases, U4's two-core cases among them; spec §2.6,
                §2.7, §8, §9, §12. After U4.
 U3  L  Opus    The S3: core 1's start, entry and entry stack, the FROM_CPU
@@ -616,6 +664,6 @@ Not designed now; each gets a design when it is next.
 
 ## 13. Questions for the owner
 
-None new from revision 3. The coordinator holds revision 2's three (the
+None new from revision 4. The coordinator holds revision 2's three (the
 budgets, when per-core Timers are built, the lock counters), which the trim
 moves to the later list.
