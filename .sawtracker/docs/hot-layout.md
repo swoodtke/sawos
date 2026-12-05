@@ -40,16 +40,13 @@ image's conflict misses anywhere between 0 and 82 per call.
   to `9433c7b9`). `git diff s3-ship-c2 3360940f` on `hot-iram.txt`,
   `esp32s3.ld` and `keys/hot-*` changes comments only; the list itself is
   identical.
-- **Caveat: which images the board ran.** `scratchpad/s3ship2/README.txt`
-  lists images built at 09:43 for the p2 board check: `a2b877eb…` (core) and
-  `ab91837f…` (none). They are a third link: their kernel bytes differ from
-  the merged ones, while the children are identical (`cmp -l`). Their tree is
-  p2 on `c20134a0`, without `9433c7b9`, and I could not reproduce it exactly.
-  The handoff says the reviewer's run was of "the merged default". If it was
-  the s3ship2 pair instead, the mechanism below still holds and the model
-  agrees in direction: with no kernel ELF, so no kernel literals, s3ship2
-  shows 31 warm misses at core against the merged image's 0 under the same
-  handicap, and 43 at none against 80.
+- **Which images the board ran.** The 113,139 and 144,558 cycles of the p2
+  board check were measured on the s3ship2 pair, `a2b877eb…` (core) and
+  `ab91837f…` (none), built for that check. They are a third link: their
+  kernel bytes differ from the merged ones, while the children are identical
+  (`cmp -l`). Their tree is p2 on `c20134a0`, without `9433c7b9`. The merged
+  pair itself (`1c372066…`, `96a80e59…`) was measured in the pad run below,
+  and the table carries those numbers.
 
 ### What is linked where (ran: `llvm-readelf`, `llvm-nm`)
 
@@ -97,9 +94,9 @@ Every warm call is identical, so the medians below are exact for the model.
 | image | instructions per call | flash lines per call | warm misses per call (LRU) | board warm median |
 |---|---|---|---|---|
 | morning `none` (`6b3e112c`) | 69,514 | 761 | **160** | 156,317 |
-| merged `none` (`96a80e59`) | 69,523 | 769 | **127** | 144,558 |
+| merged `none` (`96a80e59`) | 69,523 | 769 | **127** | 139,712 |
 | morning `core` (`8c5391b6`) | 69,514 | 521 | **5** | 99,406 |
-| merged `core` (`1c372066`) | 69,523 | 531 | **17** | 113,139 |
+| merged `core` (`1c372066`) | 69,523 | 531 | **17** | 99,806 |
 | morning `core-waiters` | | | 7 | 95,308 |
 | morning `all` | | | 0 | 94,849 |
 
@@ -114,19 +111,23 @@ Every warm call is identical, so the medians below are exact for the model.
     literals. The process lines are `memcpy`, `memset` and `own_block`.
   - At `none`: the morning image piles 9 to 14 lines into sets 86 to 114.
     The merged image spreads more evenly, with at most 11 lines in a set.
-- **The magnitude.** The two `none` images agree on a cost of about 385
-  cycles a miss (11,759 cycles for 33 misses, and 61k above `all` for 160).
-  That is a plausible qio80 line fill at 240 MHz. At `core` the model
-  explains the direction but only about a third of the 13.7k: 12 misses at
-  ~385 is 4.6k. The rest is not visible statically. The S3's real
+- **The magnitude** is clearest within one build, where only alignment
+  differs (the pad run below). At `core` the pads give one cost, about 270
+  cycles a miss: (99,806 − 95,165)/17 ≈ 273 and (116,896 − 95,165)/82 ≈ 265.
+  Pairs across trees are not a clean per-miss measure, because `dispatch`'s
+  nine extra instructions and other code differences sit beside the misses:
+  morning `core` (5 misses) against merged `core` (17) is only 400 cycles.
+  At `none` the ranking holds but the cost is uneven (about 26 cycles a miss
+  for the first step, 720 for the second), so the miss count is a weaker
+  predictor there. The data cache is not modelled at all, and the S3's real
   replacement policy may differ: FIFO, tree-PLRU and random give the same
-  ranking (`policies.py`). The data cache is not modelled at all.
+  ranking (`policies.py`).
 
 **Sensitivity (`shift.py`).** I shifted the merged kernel's flash code by k
 lines, for every k from 0 to 127. At `core` the warm misses range from 0 to
 82, median 25. At `none` they range from 62 to 154, median 115. Any kernel
 change ahead of or among the hot functions re-rolls these numbers, so neither
-the morning's 99k nor today's 113k is "the" value of `core`.
+the morning's 99,406 nor the merged 99,806 is "the" value of `core`.
 
 **Two side findings, outside SO-190.**
 - **Two processes' code collides.** Every process's code starts at its
@@ -150,12 +151,12 @@ statement of `.text` in `esp32s3.ld`, `padbuild.sh`). A pad moves every
 kernel flash function by the same amount and changes nothing else. I built
 and traced all four images; each reaches `halt pass` in the emulator.
 
-| image | hot | pad | model warm misses | sha256 |
-|---|---|---|---|---|
-| `pad128-core.bin` | core | 128 B | 0 | `454ee493ead7309e9878843698dd495cb9e3f2b14ebcdd51c03d5699e82035da` |
-| `pad3200-core.bin` | core | 3200 B | 82 | `3b095330b12784f0eff32a0a3178c7d8d5f187d59437a04ab4fc7026dd485af7` |
-| `pad2016-none.bin` | none | 2016 B | 88 | `02dc1bf4d8b99ca18a8d99d5982c56c22bf9af43a72ff409ff10713b6f48d9c5` |
-| `pad896-none.bin` | none | 896 B | 144 | `7b8b8d80480392f2bdcafbc67f9d358abbc57aa8d9d6a4d0611690dd73216d7b` |
+| image | hot | pad | model warm misses | board warm median | sha256 |
+|---|---|---|---|---|---|
+| `pad128-core.bin` | core | 128 B | 0 | 95,165 | `454ee493ead7309e9878843698dd495cb9e3f2b14ebcdd51c03d5699e82035da` |
+| `pad3200-core.bin` | core | 3200 B | 82 | 116,896 | `3b095330b12784f0eff32a0a3178c7d8d5f187d59437a04ab4fc7026dd485af7` |
+| `pad2016-none.bin` | none | 2016 B | 88 | 138,709 | `02dc1bf4d8b99ca18a8d99d5982c56c22bf9af43a72ff409ff10713b6f48d9c5` |
+| `pad896-none.bin` | none | 896 B | 144 | 151,967 | `7b8b8d80480392f2bdcafbc67f9d358abbc57aa8d9d6a4d0611690dd73216d7b` |
 
 The images are in `scratchpad/so190/`. The unpadded merged pair
 (`new-core.bin`, 17 misses; `new-none.bin`, 127) completes each set of
@@ -165,13 +166,18 @@ do: `pad128-core` < `core` < `pad3200-core`, and `pad2016-none` < `none` <
 image confirms aliasing. A flat result means the cause is elsewhere (the data
 cache, or the miss cost), and the gather below would not be worth its patch.
 
+**The board confirmed it** (the reviewer's run, the six captures on the
+issue). Within each value the medians rank as the misses: `core` 95,165 /
+99,806 / 116,896 for 0 / 17 / 82, and `none` 138,709 / 139,712 / 151,967 for
+88 / 127 / 144. A shift of a few hundred bytes moved `core` by 21.7k cycles.
+
 ### What is in SO-190's scope
 
 The fold-in is the **gather** (section 6): the list's functions that an image
 does not place in IRAM are linked contiguously at the head of `.text`, so the
 flash part of the path cannot scatter over the sets. It changes bytes, so it
-is the unit's second patch, after the byte-identical refactor, and only if the
-pad images confirm aliasing.
+is the unit's second patch, after the byte-identical refactor; the pad run
+confirmed the aliasing it answers.
 
 `gather.py` models it on the merged image. It keeps the other kernel code at
 each of 128 possible offsets, because the gather's own length moves it.
@@ -481,24 +487,17 @@ The second patch adds one optional region kind: `[hot.regions.text]` with
     - CLAUDE.md's repo-map lines for the S3 HAL and `kernel/`.
   - **Tests:** builder `blade test`, the S3 smoke's narrowed cases, and the
     identity table.
-- **p2, the gather** (section 6), if the pad images confirm aliasing. It is
+- **p2, the gather** (section 6), which the pad run confirmed. It is
   small: one region kind, one INCLUDE, its check and its tests. It needs a
   board run of its four images.
 
-## Open questions for the owner
+## The owner's rulings
 
-1. **The R8's core and all images.**
-   - **The trade-off.** The sorted merge keeps the plain S3 byte-identical
-     but reorders two R8 functions within IRAM: no flash or DRAM symbol
-     moves.
-   - **The alternative.** Keeping the R8 identical too needs an order rule
-     the HAL file controls (for example, HAL entries placed after a named
-     kernel entry). That syntax exists only for this proof.
-   - **My recommendation:** sorted.
-2. **The pad images:** run them, `pad128-core`, `pad3200-core`,
-   `pad2016-none` and `pad896-none`, before the gather is built.
-3. **Which images the board ran:** the merged pair (`1c372066`, `96a80e59`)
-   or the s3ship2 pair (`a2b877eb`, `ab91837f`). Part A's mechanism holds
-   for either, but its numbers are the merged pair's.
-4. **The process code collision** (both children's `memcpy` in one set):
-   whether to open an issue for staggering each slot's code start.
+1. **The R8's core and all images: sorted.** The sorted merge keeps the plain
+   S3 byte-identical and reorders two R8 functions within IRAM; no flash or
+   DRAM symbol moves. No HAL-controlled order rule is added.
+2. **The pad images** ran before the gather is built; they confirmed
+   aliasing (Part A).
+3. **Which images the board ran:** settled; see Part A's first section.
+4. **The process code collision** gets an issue of its own, for later: it is
+   outside SO-190.
