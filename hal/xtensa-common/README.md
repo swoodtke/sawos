@@ -72,7 +72,9 @@ both `-> Never`. `trap.S` calls `sos_windowed_call_refused` the same way.
 **As symbols and a linker script.** `trap.S` needs `kernel_fault` (the board's
 `sink.c`: it names the board's console), `kmain`, the kernel lock's entry
 points `sos_kernel_enter`, `sos_kernel_leave`, `sos_kernel_idle` and
-`sos_kernel_retry`, and `ktrap`, `ktrap_retry` and `kidle`; and from the
+`sos_kernel_retry`, `ktrap`, `ktrap_retry` and `kidle`, and the kernel's stop
+acknowledgement word `sos_stop_acks`, which the NMI vector sets a bit of; and
+from the
 script `_stack_top`, `_entry_stacks_bottom` and `ENTRY_STACK_SIZE`, which the
 script defines. `sink.c` needs the script's `_payload_start`/`_end`,
 `_region_table_start`/`_end`, `_sos_slabs_start`/`_end`, `_stack_bottom`,
@@ -82,7 +84,7 @@ What the script must do with `trap.o`'s sections: `.text.vectors` first in the
 memory the vectors run from (`KEEP`, with `.literal.vectors` ahead of it, the
 table aligned to 1 KiB inside it), then the `.iram.text.*` sections, which
 hold `sos_windowed_call`. Every other section (`.text.sos_fp_*`,
-`.text.sos_windowed_call_close`, the two `.bss.*` words) is placed by the
+`.text.sos_windowed_call_close`, the `.bss.*` words) is placed by the
 script's ordinary `.text` and `.bss` patterns. The board's native units are
 linked with `trap.o` before `boot.o`, so the `.iram.text.*` sections the
 board adds follow `sos_windowed_call`.
@@ -109,6 +111,18 @@ register of the SoC belongs to the board. Worked cases:
 An `extern "C"` declaration carries no visibility and cannot be re-exported,
 so each module declares the leaves it calls. `trap.S` and `sink.c` define all
 of them, and the link's `--gc-sections` drops the ones a board does not reach.
+
+## Two cores
+
+Every per-core thing here is indexed by `core_id`, `PRID` bit 13, for the
+two cores that bit tells apart: the entry stack (`trap.S`'s `ENTRY_STACK`),
+INTENABLE's copy, the FPU's owner record, the idle wake count and the stop's
+record of where a core was. A device line's enable is core 0's whichever
+core changes it: a board routes every device line to core 0, and a change
+made on another core is left for core 0 to write (`device_ints_stale`,
+`intenable_sync`), which the board tells it to do. The NMI vector is the stop
+interrupt (`stop_nmi`): a board routes its cores' stop sources to CPU
+interrupt 14. The S3's `ABI.md` §21 has the board's half.
 
 ## The user side
 

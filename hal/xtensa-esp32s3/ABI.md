@@ -246,7 +246,8 @@ qualify); writing `PS` first through `a2` relies on nothing the ROM leaves.
 - **The second core:** the monitor's `cpu 1` / `info registers` shows
   `PRID=0000abab` at `PC=40043a3e`, which is ROM `main`'s loop polling
   0x600C_0004 for a non-zero entry address to `callx8`. On the emulator the
-  APP CPU runs ROM code and waits there. Silicon differs (§11).
+  APP CPU runs ROM code and waits there. Silicon differs (§11). The kernel
+  starts it there (§21a).
 
 ### 2d. `-kernel` boots too, without the ROM
 
@@ -798,8 +799,9 @@ Alloca exception windowed code under `sos_windowed_call` raises (§7g) and the
 interrupt that ends the idle `waiti` (§6d), and stops the machine for
 anything else; the double vector sends a fault a
 window handler took for a user thread through the user vector as that
-thread's own, and stops the machine for any other (§7d); every other vector
-stops the machine through `kernel_fault`.
+thread's own, and stops the machine for any other (§7d); the NMI vector is
+the stop interrupt another core raises, which acknowledges the stop and
+spins (§21d); every other vector stops the machine through `kernel_fault`.
 
 ### 5b. `syscall`
 
@@ -1123,8 +1125,10 @@ they are enabled (§6b, §6c).
   level-triggered: the tick's (1) and the nine a device line may be given
   (`DEVICE_CPU_INTS`, §6c), so `waiti 0` is the one level that lets every
   line in. With PS.UM = 0 a level-1 interrupt arrives at the kernel vector
-  (+0x300) with `EXCCAUSE` 4. No CPU interrupt of level 2 to 5 is enabled,
-  nor the NMI (14), so their vectors stay fatal.
+  (+0x300) with `EXCCAUSE` 4. The reschedule interrupt from the other core
+  is one more such line (CPU interrupt 0, §21b). No CPU interrupt of level 2
+  to 5 is enabled, so their vectors stay fatal; the NMI (14) is the stop
+  interrupt, which no level masks (§21d).
 - **The sleep.** `wait_for_irq` (`lib.saw`) calls `trap.S`'s
   `sos_idle_wait`, a call0 leaf in IRAM: `waiti 0`, then `ret` at
   `sos_idle_resume`. The interrupt that ends the sleep has EPC1 =
@@ -1143,9 +1147,10 @@ they are enabled (§6b, §6c).
   needed: the instruction at `sos_idle_resume` is a `ret` in IRAM, which
   raises nothing, so EPC1 there is the wake.
 - **An expired deadline is not slept on.** `wait_for_irq` returns without
-  sleeping while the timer reads expired (`irq_poll`'s own test), so the
-  idle poll delivers the timer at once, without a round trip through the
-  kernel vector. It is not needed to wake at all: SYSTIMER's alarm fires for
+  sleeping while the core's comparator has fired (its raw status, which the
+  sleep reads without the kernel lock, §21c), so the idle poll delivers the
+  timer at once, without a round trip through the kernel vector. It is not
+  needed to wake at all: SYSTIMER's alarm fires for
   a target already behind the counter. On the emulator, probed: a scratch
   kernel set TARGET0 to 1 ns, and to 1 ms behind the counter, and read
   `INT_RAW = 1` and `INTERRUPT = 0x00000002` 20 ms later in both, as for a
@@ -2172,8 +2177,10 @@ a board" is the order to find out in.
   address (§2c). On silicon core 1 leaves reset held in reset with its clock
   gated (esp-idf's `soc/system_reg.h`: `SYSTEM_CONTROL_CORE_1_RESETING`
   defaults to 1 and `SYSTEM_CONTROL_CORE_1_CLKGATE_EN` to 0), so an entry
-  address alone does not start it. The kernel never starts it; a core held in
-  reset touches nothing.
+  address alone does not start it, and the kernel releases it before it
+  writes one (§21a). The release, core 1's buses to the caches, its NMI at
+  INTLEVEL 15, the RTC stall and the reset hold are the emulator's or the
+  sources' until board stages C1 to C3 run (§21g, §21h).
 - **`VECBASE`** read back `0xFFFFFFFF` unmasked here (§5a). The table is 1 KiB
   aligned, which is what the ISA asks, so a masked register reads the same.
   *On silicon (rev v0.2, ROM `esp32s3-20210327`):* the table at
@@ -2253,7 +2260,7 @@ a board" is the order to find out in.
   states word atomics on its result, so the image builder may place a
   process or a heap's pool there (§17e). *On silicon (rev v0.2, ROM
   `esp32s3-20210327`):* P4's `s32c1i` at 0x3d000010, under ATOMCTL 0x15,
-  answered the old word 5 and left 7, on the one core the kernel runs; P8
+  answered the old word 5 and left 7, with core 1 not started; P8
   at `pll80` and `pll240` kept every count exact while the plain control
   lost 1296 and 1535 of 16384, with about 196,800 PSRAM misses at each
   (§17g's table). *Unprobed on silicon:* any second core, and a bus master
@@ -2769,7 +2776,8 @@ ESP-IDF v5.4.1 has no replacement for these routines on this chip
 (`esp_rom/patches` has none for it), so its applications leave the same
 word. In a bootloader build ESP-IDF
 calls them bare; an application wraps them in a critical section, which the
-kernel, at INTLEVEL 15 with one core, has.
+kernel has: it runs at INTLEVEL 15, and `clock_init` runs before core 1 is
+started and refuses to run after (§21f).
 
 **The bring-up runs from IRAM** (`sos_pll_bringup`, `kernel/boot.S`): P1, R3
 and P2 to P7, in that order. ESP-IDF makes R3 before P1: `rtc_clk_init` calls
@@ -6067,7 +6075,8 @@ would wait until the unfreeze.
 the kernel's code is in flash (`esp32s3.ld`): so every instruction and
 literal of the call is in IRAM, and every datum it reads in DRAM or, for
 the canary and the timed regions, read only after W5.9. Interrupts are
-masked in the kernel (§7f), one core runs (§11), and W2 has found both
+masked in the kernel (§7f), core 1 is not yet started (§21f), and W2 has
+found both
 caches' autoload off, so nothing fetches from the flash between the
 stores. `check_iram` holds the call to §16d's rules, and its mutants' link
 is rooted at `sos_flash_switch` too.
@@ -6446,9 +6455,10 @@ none of which it can name; `sos_stack_pointer` is a leaf, so the address it
 reads lies below its caller's frame.
 
 `[_entry_stacks_bottom, _entry_stacks_top)` (`ENTRY_STACK_SIZE` per core,
-`ENTRY_STACKS` of them) are the cores' entry stacks, on which the trap path
-takes and gives back the kernel lock, sleeps while the core is idle, waits out
-a retry, and on which `vec_fatal` reports a kernel fault (§5a). `kmain` paints
+`ENTRY_STACKS` of them, one per core) are the cores' entry stacks, on which
+the trap path takes and gives back the kernel lock, sleeps while the core is
+idle, waits out a retry, and on which `vec_fatal` reports a kernel fault
+(§5a); core 1 enters the kernel on the second (§21a). `kmain` paints
 them whole, and `entry_stack_peak(core)` reads each back the same way;
 `sos_entry_stacks_bottom()`, `sos_entry_stacks_top()` and `sos_core_number()`
 in the shared `sink.c` give Saw their bounds and the core's `PRID` number.
@@ -6616,3 +6626,285 @@ returns, the boot's seed takes 64 samples (256 bits at 4 per word), and the
 S3 smoke's random cases pass. It shows nothing about the SAR ADC: whether the
 writes enable a source, and whether 4 bits a word is a fair credit, are
 checked on the part (B1 and B2).
+
+---
+
+## 21. The second core
+
+The kernel runs on both of the part's cores (`CORES` 2 in `kernel/lib.saw`,
+`cores = 2` in both boards' `board.toml`): the PRO CPU is core 0, which
+boots, and the APP CPU core 1, told apart by `PRID` bit 13 (0xCDCD and
+0xABAB, §2b, §7c). Each has its own entry stack (`ENTRY_STACKS` 2,
+`esp32s3.ld`), its own INTENABLE, FPU and comparator, and one kernel image
+and one kernel lock serve both (spec §7, §9b). The emulator runs both: its
+`esp32s3` machine has two CPUs by default and runs them on host threads of
+their own (multi-threaded TCG, which this build supports and turns off only
+for an `icount` run).
+
+### 21a. Starting core 1
+
+`kmain` starts core 1 after `clock_init` and `memory_init`, so after every
+change to the caches, the clocks, the flash's reads and the PSRAM
+(`start_cores`, `kcore`'s, calls `start_core(1)` under the kernel lock).
+What each step is, in ESP-IDF v5.4.1's order (`esp_system/port/cpu_start.c`,
+`do_multicore_settings` and `start_other_core`):
+
+1. **Core 1's buses to the caches**, opened to the buses core 0 has open, as
+   `do_multicore_settings` opens them while the caches are disabled. This is
+   made inside the caches' mode setting that `clock_init` makes first in every
+   image (`sink.c`'s `sos_icache_config`, from IRAM with both caches
+   suspended), so the opening adds no freeze of its own, and the store lists
+   the smoke holds a flash key's switch to are unchanged.
+   `EXTMEM_ICACHE_CTRL1` (0x600C_4064) shuts core 0's instruction bus at
+   bit 0 and core 1's at bit 1. `EXTMEM_DCACHE_CTRL1` (0x600C_4004) has the
+   two bits the other way round in `cache_ll.h`'s use of them (core 0's data
+   bus at bit 1, core 1's at bit 0) from the names `extmem_reg.h` gives them;
+   the code follows `cache_ll.h`, and the PSRAM's bring-up already requires
+   both bits clear (§16c, stop 0x5F). Each word is recorded before and after
+   (`hal.core1_bus_word`). On the emulator `ICACHE_CTRL1` reads 0x1 and
+   `DCACHE_CTRL1` 0x0, both kept unchanged (core 0's instruction bit reads
+   set there, so nothing is opened), and neither gates a fetch: the model
+   stores the words and acts on none. On the part (board stage C1) both
+   words read 0x3 before and after, every bit set, and core 1 fetches its
+   processes' code from flash all the same: with both caches enabled these
+   bits do not stop a core's fetches, and the kernel changes neither, since
+   core 0's bits read set too.
+2. **Release**, `release_core1`: core 1's RTC stall cleared (21e), then
+   `SYSTEM_CORE_1_CONTROL_0` (0x600C_0000): CLKGATE_EN [1] set, RUNSTALL [0]
+   cleared, RESETING [2] set then cleared, as `start_other_core` makes them;
+   on this part that is what releases the core
+   (`SOC_APPCPU_HAS_CLOCK_GATING_BUG`).
+3. **The entry**, `boot.S`'s `sos_core1_entry`, written to
+   `SYSTEM_CORE_1_CONTROL_1` (0x600C_0004), which the ROM's `main` on the
+   APP CPU polls (`PC=0x4004_3A3E`, §2c) and `callx8`s, as
+   `ets_set_appcpu_boot_addr` arranges.
+4. **The wait.** `kcore` waits, with no bound, for core 1 to say it is up,
+   and prints `SOS: core 1 up`. A board image first waits, for at most
+   `CORE_1_ENTRY_WAIT_NS` (100 ms), for core 1 to reach its entry, and stops
+   the boot with `SOS: core 1 did not start` and status 6 if it does not; an
+   image for the emulator does not, so its wait is the harness's timeout.
+
+The emulator models only step 3: its SYSTEM block keeps the entry word and
+nothing of CONTROL_0, and its APP CPU runs the ROM from power-on and waits in
+that loop, so the entry alone starts it. On silicon core 1 is held in reset
+with its clock gated until step 2 (§11).
+
+**The entry** records the state core 1 arrives in before it changes any of
+it (`sos_core1_handover_state`, read back by `hal.core1_handover_word`),
+through a2 and a3 alone, which no window check reads; PRID is the last word,
+which is what step 4's board wait reads. Then, as core 0's `_start` does
+(§2b): PS = 0x0F, WINDOWSTART = 1, WINDOWBASE = 0, CPENABLE = 0; then
+LCOUNT, INTENABLE and EXCSAVE1 0, VECBASE the kernel's table, and the entry
+word cleared, so a core 1 the ROM restarts (21e) waits in its loop. It calls
+`kcore`'s `sos_core_enter` on core 1's entry stack (the second, from
+`_entry_stacks_bottom`), which sets up its interrupts (`core_init`, 21b),
+says it is up and takes the kernel lock, then `kcore_secondary` on the
+kernel stack from its top, which idles until a thread is placed on core 1.
+The state the emulator's core 1 arrives in, read by `s3_core1_handover`:
+
+```
+ps=0x00060020 windowbase=0x00000001 windowstart=0x00000003
+vecbase=0x40000000 intenable=0x00000000 atomctl=0x00000015
+cpenable=0x00000000 memctl=0x00000001 a1=0x3fced6f0 a0=0x40034c48
+prid=0x0000abab
+```
+
+That is a `callx8` from the ROM (PS.WOE 1, CALLINC 2) at INTLEVEL 0 with
+the ROM's vectors and `ATOMCTL` 0x15, so `s32c1i` works on core 1 without a
+write of the kernel's (§8). The part's (board stage C1, 21h) are the same
+but one: `cpenable=0x000000ff`, every coprocessor enabled by the ROM. The
+entry's `xt_start_windows` writes `CPENABLE = 0` before any thread runs, so
+the FPU's first-use trap (§7c) holds on core 1 too.
+
+### 21b. Interrupts on two cores
+
+Each source has a map register per core: the PRO CPU's at 0x600C_2000 + 4n
+and the APP CPU's at 0x600C_2800 + 4n (§6c). **Every device line is core
+0's**: `intc_init` routes them in the PRO map alone, `core_init` routes every
+APP map register to 6, and only core 0's claim and poll ask the matrix for a
+device line. Each core's own sources:
+
+```
+source  what                          PRO CPU (core 0)   APP CPU (core 1)
+57      SYSTIMER TARGET0, core 0's    CPU int 1          -
+58      SYSTIMER TARGET1, core 1's    -                  CPU int 1
+79      FROM_CPU_INTR0, reschedule 0  CPU int 0          -
+80      FROM_CPU_INTR1, reschedule 1  -                  CPU int 0
+81      FROM_CPU_INTR2, stop 0        CPU int 14, NMI    -
+82      FROM_CPU_INTR3, stop 1        -                  CPU int 14, NMI
+```
+
+The FROM_CPU sources are SYSTEM's `SYSTEM_CPU_INTR_FROM_CPU_n` at
+0x600C_0030 + 4n: a store of 1 raises source 79 + n and a store of 0 lowers
+it, and the level holds in between (esp-idf v5.4.1's `soc/system_reg.h`, the
+emulator's `esp32s3_clk.c`). Source numbers are counted from IDF's
+`soc/interrupts.h`, which gives UART0 27 and SYSTIMER 57 as §6c probed them;
+the emulator wires the four the same way. The board reserves all six
+(`[lines] reserved`), and `irq_line_valid` refuses them.
+
+CPU interrupt 0 is level 1 and level-triggered (§5d, §6c) and is the one
+besides the timer's 1 that the device table leaves out (5 read as not driven
+in one probe run, §6c). Core 0's routes and its INTENABLE bit for 79 are set
+by `start_core`, so an image that never starts core 1 routes nothing of
+this; core 1's are `core_init`'s. The claim asks the core's timer first, then
+its reschedule interrupt, then, on core 0, a device line; the poll asks the
+timer of SYSTIMER and the reschedule interrupt of its SYSTEM word, so it
+finds either at INTLEVEL 15. The reschedule interrupt is lowered by
+`irq_complete`; it is raised and lowered only under the kernel lock, so a
+raise is never lost between a claim and its completion.
+
+**INTENABLE is each core's own** and only that core can write it, while a
+device line's enable may change on core 1, where a driver on core 1 acks or
+binds its Interrupt. So the device lines' bits are core 0's copy in
+`xtcore` (`INTENABLE_SHADOW[0]`): a change made on core 1 updates the copy,
+marks it stale and sends core 0 its reschedule interrupt (`tell_core0`), and
+core 0's next claim or poll writes INTENABLE from it (`intenable_sync`). A
+line masked on core 1 may still fire once on core 0 before the write; the
+claim writes first, so it finds the line masked and answers it as spurious.
+
+`s3_core_irq` holds it: a thread on core 1 binds UART0's line (27) and takes
+three of its transmit-empty fires in turn, raising each only after it acked
+the last from core 1, while core 0 sleeps idle with no tick, so each fire
+reaches core 0 only through the write core 0 makes when core 1 tells it. With
+the sync's write left out, or the reschedule interrupt not sent, the line
+never fires: the bind's unmask, made on core 1 too, is the first enable core
+0 never writes.
+
+### 21c. The ticks
+
+TARGET0 is core 0's comparator and carries its tick, every Timer and every
+parked deadline (`timer_set_deadline_ns`, from either core); TARGET1 is core
+1's and carries its tick alone (`tick_set_deadline_ns`), as ESP-IDF gives
+each core a tick alarm of its own. The emulator models three comparators on
+the one counter. CONF and INT_ENA hold every comparator's bit, so a
+comparator's programming changes its own bits alone (TARGETc_WORK_EN is bit
+24 - c, its interrupt bit c), under the kernel lock.
+
+`wait_for_irq` runs without the lock, so its guard against sleeping on a
+fired comparator reads that comparator's raw status alone (`fired`): a read
+of the counter is a snapshot the other core's own reading may latch anew
+between its two halves, and the target is a pair of words the other core may
+be rewriting. The emulator raises the raw status at the store that arms a
+target already behind the counter (§6d), and ESP-IDF's code says the part
+does too, so the guard reads the same as the counter's comparison did.
+
+The idle wake count is a word per core (`trap.S`'s `sos_idle_wakes`), and so
+is the record of whose FP state each core's FPU holds (`sos_fp_owner_area`,
+§7c): a thread is switched in and out on its own core only.
+
+### 21d. The stop interrupt
+
+A stop of the machine signals each other core that is up (spec §7):
+`stop_core(c)` raises core `c`'s stop source, FROM_CPU_INTR 2 + c, routed to
+that core's CPU interrupt 14, the NMI (level 7, §5d). No INTLEVEL masks it, so
+the core takes it wherever it is: in user mode, in the kernel at INTLEVEL 15,
+holding the kernel lock or spinning for it, or in the idle `waiti`. Its
+vector (`trap.S`'s `stop_nmi`) never returns, uses no stack and names a0 to
+a3 alone, which a windowed thread's PS.WOE cannot make raise a window
+exception: it stores EPC7 in its core's word of `sos_stop_pcs`
+(`hal.stopped_pc`), sets its core's bit in the kernel's acknowledgement word
+(`kcore.cpu`'s `sos_stop_acks`) with the compare-and-swap the kernel's own
+acknowledgement makes, and spins. A core that acknowledges both ways, by the
+interrupt and by a poll, sets the bit once.
+
+Probed on the emulator by `s3_core_nmi`: core 1 runs a thread that raises its
+own INTLEVEL to 15 with `rsil` and spins in user mode, and core 0 stops the
+machine as it goes idle, waiting with no bound for the acknowledgement, which
+only the NMI can give. The case passes; with the vector's compare-and-swap
+removed it times out.
+
+`kernel_fault` (`sink.c`) stops the other core before it prints its line
+(`kcore`'s `sos_stop_other_cores`), so the two cores' lines never
+interleave; a fault taken inside a stop finds it claimed and goes on.
+
+### 21e. The hold
+
+Once the stop has waited for a core's acknowledgement, one millisecond at
+most (spec §7), the board holds it (`hold_core`):
+
+- **The stall**, for every core it stopped, as ESP-IDF's panic stalls the
+  other core (`cpu_utility_ll_stall_cpu`): 0x86 split over two RTC_CNTL
+  fields, C0 (two bits) in `RTC_CNTL_OPTIONS0` (0x6000_8000) and C1 (six
+  bits) in `RTC_CNTL_SW_CPU_STALL` (0x6000_80BC), C0 at bit 0 and C1 at
+  bit 20 for the APP CPU, at 2 and 26 for the PRO CPU. A stalled core runs no
+  instruction. `start_core` clears core 1's fields before the release.
+- **The reset hold**, in a board image, for a core 1 that did not
+  acknowledge: the entry word cleared, so a restarted core 1 waits in the
+  ROM's loop; RESETING set in `SYSTEM_CORE_1_CONTROL_0`, which holds it; and
+  `RTC_CNTL_SW_APPCPU_RST` (OPTIONS0 bit 4) written, which resets it
+  (`cpu_utility_ll_reset_cpu`). Core 0 is never held in reset: core 1 that
+  stops the machine stalls it. An image for the emulator holds no core in
+  reset: its millisecond is host time, and a host that leaves core 1 that
+  long before it takes its NMI would have the reset take the
+  acknowledgement core 1 was about to make, which a harness kernel's stop
+  waits for with no bound (seen once in twenty runs of the two-core cases,
+  in `s3_core_nmi`). Its stall holds nothing either, so such a core
+  acknowledges late and spins, as a late riscv32 hart parks.
+
+The emulator does not model the stall (its stall handler is empty), and
+models `SW_APPCPU_RST` as a reset of core 1 into the ROM, with the
+peripherals and core 0 left running, and nothing of RESETING. Probed by
+`s3_core1_hold`, which releases core 1 into `sos_core1_count`, a loop in IRAM
+that counts in a word of its own and takes no interrupt, and makes the two
+steps itself (`stall_core`, `reset_core1`): the count moved by about
+0xE_0000 across a millisecond after the stall, and by 0 after the reset
+hold, with the console and the halt working after it.
+
+### 21f. The caches' and the PSRAM's command layer while core 1 runs
+
+The caches' mode setting suspends both caches, the clock keys move the clock
+the memory-SPI bus runs at, the flash's switch freezes the caches and
+changes how SPI0 reads, and the PSRAM's command layer takes the bus from the
+caches (§16, §18): each assumes nothing else fetches through the caches.
+`kmain` makes them all before it starts core 1. Each refuses to run once core
+1 may be running, and stops the machine with `SOS-S3: <what> refused: core 1
+is running` and status 6 (`refuse_while_core1_runs`): `clock_init` (the
+caches' and clocks' setting, the switch inside it), `psram_bringup`,
+`psram_time_reads` and `flash_read`. "May be running" is `start_core` having
+released it, or SYSTEM showing core 1 clocked and neither stalled nor held in
+reset, which a debugger can leave; the emulator keeps nothing of that word,
+so there the first alone counts. So no stop can meet the command layer
+mid-transfer: it never runs beside core 1. The smoke's
+`s3_core_guard_clock` and `s3_core_guard_psram` start core 1 and then call
+each, and see the stop.
+
+### 21g. What the emulator models and what only the part does
+
+```
+                                   emulator              part
+core 1 at power-on                 in the ROM's loop     held in reset, gated
+CONTROL_0 (stall, clock, reset)    not kept              releases and holds
+the entry word 0x600C_0004         kept, polled          polled by the ROM
+cache bus words (EXTMEM CTRL1)     kept, not enforced    read 0x3, fetches run
+FROM_CPU interrupts                modelled              (IDF's use)
+APP map at 0x600C_2800             modelled              (IDF's use)
+the APP CPU's NMI at INTLEVEL 15   taken                 board stage C3
+TARGET1                            modelled              (IDF's tick)
+the RTC stall                      a no-op               board stage C2
+SW_APPCPU_RST                      core 1 to the ROM     board stage C2
+```
+
+"IDF's use" is what ESP-IDF relies on the part for (its cross-core
+interrupts, its interrupt allocation on the APP CPU, its per-core tick),
+read from its sources and not probed here.
+
+### 21h. The board stages
+
+Each is built by `--emit-flash` for the part and is a smoke case too, whose
+printed words are not matched.
+
+- **C1, `s3_core1_handover`** (`tests/xtensa/core1_handover.saw`): core 1
+  comes up through the release and the ROM, then the kernel prints the state
+  core 1 arrived in and the bus words before and after their opening, and
+  `core_place`'s root runs a child on each core, its code in place from
+  flash, core 1's through its own instruction bus. It settles the part's
+  handover state (that it is the ROM's `callx8` at INTLEVEL 0 with
+  `ATOMCTL` 0x15, as on the emulator), what the ROM leaves in the bus
+  words and whether opening core 1's to core 0's is enough for core 1 to run
+  from flash (`SOS corechild: main on core 1`, and `SOS: core 1 up` at all).
+- **C2, `s3_core1_hold`** (`tests/xtensa/core1_hold.saw`): core 1 counts in
+  a loop of its own, then is stalled and then held in reset, the count read
+  across a millisecond after each. On the part both moves read 0: the stall
+  stops a running core, and the reset hold keeps it stopped.
+- **C3, `s3_core_nmi`** (`tests/xtensa/core_nmi.saw`): the stop reaching a
+  core 1 that masked every interrupt, by its NMI, on the part.

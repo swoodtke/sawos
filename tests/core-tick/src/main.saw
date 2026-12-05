@@ -1,0 +1,58 @@
+// Core 1's own tick (spec §7): two threads of root, A and B, both started on
+// core 1 at one level, each count until the other's count moves, with no
+// syscall in the loop. Only core 1's tick takes the processor from the first
+// to run, so the second runs at all only if that tick fires; the image arms
+// the tick, and core 0's root parks on the joins. Each answers the core it
+// ran on:
+//
+//   SOS coretick: A on core 1 and B on core 1 saw each other count
+//
+// With core 1's tick off the first counts for good and the case times out.
+
+import sos.{SosStatus, Thread, this_core}
+import sosmain
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK_A: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_B: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// Each thread's count: A's at 0, B's at 1.
+static COUNTS: [Atomic<Int>; 2]
+
+func top_of(base: UInt) -> UInt {
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Result<Void, SosStatus> {
+    let a = try sosmain.context().process().thread_create(
+        run: counts, arg: 0, stack_top: top_of(stack_a()))
+    let b = try sosmain.context().process().thread_create(
+        run: counts, arg: 1, stack_top: top_of(stack_b()))
+    try a.start(core: 1)
+    try b.start(core: 1)
+    let core_a = try a.join()
+    let core_b = try b.join()
+    print("SOS coretick: A on core {} and B on core {} saw each other count",
+          core_a, core_b)
+    return
+}
+
+func stack_a() unsafe -> UInt {
+    ((&var STACK_A) as UnsafePointer<UInt>) as UInt
+}
+
+func stack_b() unsafe -> UInt {
+    ((&var STACK_B) as UnsafePointer<UInt>) as UInt
+}
+
+/// Count at `COUNTS[me]` until the other's count moves, then answer the core
+/// this thread ran on.
+func counts(me: UInt) sync -> UInt {
+    let mine = me as Int
+    let other = 1 - mine
+    while COUNTS[other].load() == 0 {
+        let _ = COUNTS[mine].fetch_add(1)
+    }
+    let _ = COUNTS[mine].fetch_add(1)
+    this_core() as UInt
+}

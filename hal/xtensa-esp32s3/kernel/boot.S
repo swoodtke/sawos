@@ -17,6 +17,8 @@
  *   4. `sos_pll_bringup`, which powers the BBPLL and sets it to 480 MHz
  *      without a fetch through the flash cache (the `pll80` clock key).
  *   5. `sos_flash_regions`, the flash switch's canary.
+ *   6. `sos_core1_entry`, where core 1 enters the kernel from the ROM, and
+ *      `sos_core1_count`, a board stage's entry for it.
  *
  * Every `l32r` loads a literal from below it, so each section's literals are
  * declared at its head and `esp32s3.ld` lists `.literal*` and `.text*` in one
@@ -146,6 +148,121 @@ _start:
     j       3b
 
 4:  xt_start_enter
+
+/* ---- core 1's entry (IRAM) ----------------------------------------------- */
+
+/* sos_core1_entry: where the APP CPU, core 1, enters the kernel. The ROM's
+ * `main` on the APP CPU polls SYSTEM_CORE_1_CONTROL_1 (0x600C_0004) and
+ * `callx8`s the address `lib.saw`'s `start_core` writes there (../ABI.md
+ * §21), as the ROM `callx8`s core 0's flash entry, so the core arrives
+ * windowed, on the ROM's stack, with the ROM's vectors.
+ *
+ * It records the state it arrived in first (`sos_core1_handover_state`, the
+ * words `sink.c` reads back: PS, WINDOWBASE, WINDOWSTART, VECBASE,
+ * INTENABLE, ATOMCTL, CPENABLE, MEMCTL, a1 and a0, then PRID last, which
+ * says the core got here), through a2 and a3 alone, which no window check
+ * reads. Then it leaves the ROM's window and clears CPENABLE as core 0's
+ * `_start` does, turns the zero-overhead loop off, clears INTENABLE and
+ * EXCSAVE1, points VECBASE at the kernel's table and clears the entry
+ * word, so a core 1 the ROM restarts waits in the ROM's loop. It joins the
+ * kernel on its own entry stack, the second: `sos_core_enter` sets its
+ * interrupts, says it is up and takes the kernel lock; `kcore_secondary`
+ * then runs on the kernel stack from its top and goes idle through the trap
+ * path's answer handling, never returning. */
+    .section .iram.text.core1, "ax"
+    .literal .Lc1_handover, sos_core1_handover_state
+    .literal .Lc1_entry_word, 0x600C0004
+    .literal .Lc1_vecbase, _vector_base
+    .literal .Lc1_estacks, _entry_stacks_bottom
+    .literal .Lc1_estack_size, ENTRY_STACK_SIZE
+    .literal .Lc1_enter, sos_core_enter
+    .literal .Lc1_kstack, _stack_top
+    .literal .Lc1_secondary, kcore_secondary
+    .align  4
+    .global sos_core1_entry
+    .type   sos_core1_entry, @function
+sos_core1_entry:
+    l32r    a2, .Lc1_handover
+    rsr     a3, ps
+    s32i    a3, a2, 0
+    rsr     a3, windowbase
+    s32i    a3, a2, 4
+    rsr     a3, windowstart
+    s32i    a3, a2, 8
+    rsr     a3, vecbase
+    s32i    a3, a2, 12
+    rsr     a3, intenable
+    s32i    a3, a2, 16
+    rsr     a3, atomctl
+    s32i    a3, a2, 20
+    rsr     a3, cpenable
+    s32i    a3, a2, 24
+    rsr     a3, memctl
+    s32i    a3, a2, 28
+    s32i    a1, a2, 32
+    s32i    a0, a2, 36
+    rsr     a3, prid
+    memw
+    s32i    a3, a2, 40
+    memw
+
+    xt_start_windows
+    movi    a2, 0
+    wsr     a2, lcount
+    wsr     a2, intenable
+    wsr     a2, excsave1
+    l32r    a2, .Lc1_vecbase
+    wsr     a2, vecbase
+    rsync
+    l32r    a3, .Lc1_entry_word
+    movi    a2, 0
+    memw
+    s32i    a2, a3, 0
+    memw
+    isync
+
+    l32r    a1, .Lc1_estacks
+    l32r    a2, .Lc1_estack_size
+    add     a1, a1, a2
+    add     a1, a1, a2              /* core 1's entry stack's top */
+    l32r    a0, .Lc1_enter
+    callx0  a0
+    l32r    a1, .Lc1_kstack
+    l32r    a0, .Lc1_secondary
+    callx0  a0
+1:  j       1b
+    .size   sos_core1_entry, . - sos_core1_entry
+
+    .section .bss.sos_core1_handover_state, "aw", @nobits
+    .align  4
+    .global sos_core1_handover_state
+sos_core1_handover_state:
+    .space  44
+
+/* sos_core1_count: an entry for core 1 that a board stage gives it instead
+ * of `sos_core1_entry` (`lib.saw`'s `release_core1`): it adds one to
+ * `sos_core1_count_word` forever, from IRAM, through a2 and a3 alone, and
+ * so shows whether core 1 runs. Its section is not kept: only the stage's
+ * kernel references it. */
+    .section .iram.text.core1_count, "ax"
+    .literal .Lc1_count_word, sos_core1_count_word
+    .align  4
+    .global sos_core1_count
+    .type   sos_core1_count, @function
+sos_core1_count:
+    l32r    a2, .Lc1_count_word
+1:  l32i    a3, a2, 0
+    addi    a3, a3, 1
+    s32i    a3, a2, 0
+    memw
+    j       1b
+    .size   sos_core1_count, . - sos_core1_count
+
+    .section .bss.sos_core1_count_word, "aw", @nobits
+    .align  4
+    .global sos_core1_count_word
+sos_core1_count_word:
+    .space  4
 
 /* ---- the clock store (IRAM) ---------------------------------------------- */
 

@@ -292,6 +292,7 @@ CORE_PARALLEL_PKG = os.path.join(TESTS_DIR, "core-parallel")
 CORE_WAKE_PKG = os.path.join(TESTS_DIR, "core-wake")
 CORE_INHERIT_PKG = os.path.join(TESTS_DIR, "core-inherit")
 CORE_TIMER_PKG = os.path.join(TESTS_DIR, "core-timer")
+CORE_TICK_PKG = os.path.join(TESTS_DIR, "core-tick")
 CORE_DEADLOCK_PKG = os.path.join(TESTS_DIR, "core-deadlock")
 CORE_BUSY_PKG = os.path.join(TESTS_DIR, "core-busy")
 CORE_HEAP_PKG = os.path.join(TESTS_DIR, "core-heap")
@@ -1440,6 +1441,28 @@ S3_SMOKE = [
     # heap
     "image_held", "data_init", "image_limits", "board_limits", "main_start",
     "start_print", "heap_grow", "section", "thread_run",
+    # the second core: its start and a process on it in place from flash,
+    # the reschedule interrupt, its own tick, a Timer through core 0's
+    # comparator, a kill and a stop across the cores, and word atomics
+    # contended by both
+    "smp_up", "core_place", "core_wake", "core_tick", "core_timer",
+    "core_kill", "core_stop", "core_stop_idle", "core_lock", "pktring",
+]
+
+# The gate's two-core cases the ESP32-S3 smoke builds, on both of its boards:
+# every one but those of a domain's removal and replay (`core_map_grow`,
+# `core_unmap`, `core_unmap_remap`), which a Flat board has nothing of;
+# `core_parallel` and `core_refused`, whose two children the board's one
+# child region (`child_region_len`) does not hold; and `stock_cores`, an
+# image described for riscv32.
+CORE_CASES_S3 = [
+    "smp_up", "core_place", "core_threads",
+    "core_thread_default", "core_wake", "core_inherit",
+    "core_timer", "core_tick", "core_deadlock", "core_not_deadlock",
+    "core_heap", "core_stop", "core_stop_unlocked", "core_stop_idle",
+    "core_kill", "core_kill_trap", "core_kill_busy", "core_kill_exit",
+    "core_exit_sibling", "core_fault_sibling", "core_two_ends",
+    "core_lock_churn", "core_section", "core_lock", "pktring",
 ]
 
 # The R8 board's own boots: the gate's cases that run again with the PSRAM up
@@ -1455,6 +1478,9 @@ R8_SMOKE = [
     # a fault taken on a windowed spill and fill, with code and stack in the
     # PSRAM's reach
     "windowed_spill_fault4_r8", "windowed_fill_fault4_r8",
+    # the second core started after the PSRAM's bring-up, and a process on
+    # it in place from flash
+    "core_place_r8",
 ]
 
 
@@ -4946,10 +4972,12 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     # --- the second core (spec §7) ------------------------------------------
-    # riscv32 runs on two harts; every other platform has one core, so these
-    # cases boot there alone. Each ordering between the cores waits on what
-    # the other side does, never on the clock, and the kernels arm no tick,
-    # so a thread that spins keeps its core: on one core the case times out.
+    # riscv32 runs on two harts, and of the gate's other platforms each has
+    # one core, so these cases boot there alone; the ESP32-S3 smoke runs them
+    # too (`CORE_CASES_S3`). Each ordering between the cores waits on what the
+    # other side does, never on the clock, and the kernels arm no tick but
+    # `core_tick`'s, so a thread that spins keeps its core: on one core the
+    # case times out.
     {
         # Core 0 releases core 1 before root is loaded and waits for it to say
         # it is up; a core that never comes up hangs the boot.
@@ -5107,6 +5135,20 @@ TEST_CASES = [
         "expect_out": ["{banner}",
                        "SOS corechild: timer: woke on core 1\n",
                        "SOS coretimer: the child ended status=65536\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # Core 1's own tick: two threads of root on core 1 at one level, each
+        # spinning until the other's count moves, take turns by that tick
+        # alone (`tests/core-tick`). The one case of these that arms a tick.
+        "name": "core_tick",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_TICK_PKG,
+        "tick": True,
+        "expect_out": ["{banner}",
+                       "SOS coretick: A on core 1 and B on core 1 saw each "
+                       "other count\n"],
         "expect_clean_exit": True,
     },
     {
@@ -28329,9 +28371,26 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                      "lockseam_revoked", "lockseam_try",
                      *[f"stack_peak_{b}" for b in STACK_PEAK_S3_BASES],
                      "death_record", "console_claim", "pipe_taken",
-                     "random_api", "random_boots_differ"]
+                     "random_api", "random_boots_differ",
+                     # The second core (ABI.md §21): the gate's two-core
+                     # cases, but those of a domain's removal and replay,
+                     # which a Flat board has nothing of.
+                     *CORE_CASES_S3]
     by_name = {c["name"]: c for c in TEST_CASES}
     process_cases = [by_name[n] for n in process_names]
+    # What this board changes of the gate's two-core cases: every stop of the
+    # machine here ends with the HAL's halt line, after the deadlock's own,
+    # and its pool window (`pool_len`) is smaller than the pool `core_heap`
+    # gives the gate.
+    s3_core_changes = {
+        "core_deadlock": {
+            "expect_tail": "SOS: deadlock: every thread is blocked and "
+                           "nothing can wake one\n"
+                           "SOS-S3: halt fail code=0x00000007"},
+        "core_heap": {"heap_pools": [arch["pool_len"]]},
+    }
+    process_cases = [dict(c, **s3_core_changes.get(c["name"], {}))
+                     for c in process_cases]
 
     # The windowed children's cases: `death-notify`'s root, call0 Saw,
     # launches the one child and wakes on its end, and every case asserts the
@@ -28357,6 +28416,71 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     # interrupts that lines are given and give back, and the trap frame of
     # its own entry path.
     process_cases += [
+        {
+            # The stop of the machine reaching core 1 through its NMI
+            # (ABI.md §21): core 1 runs a thread that raised its own INTLEVEL
+            # to 15 and spins in user mode, and core 0 stops the machine as it
+            # goes idle, without the kernel lock (`core_nmi.saw`). Only the
+            # stop interrupt can acknowledge for core 1, and the stop waits
+            # for it with no bound. The stacks' peaks are printed and not
+            # matched.
+            "name": "s3_core_nmi",
+            "src": os.path.join(s3_tests, "core_nmi.saw"),
+            "root_pkg": os.path.join(TESTS_DIR, "xtensa-core-nmi"),
+            "stack_peak": True,
+            "expect_out": ["{banner}", "SOS: core 1 up\n",
+                           "SOS corenmi: core 1 spins with its interrupts "
+                           "masked\n",
+                           "SOS: core 0 stops the machine, not holding the "
+                           "kernel lock\n"
+                           "SOS: core 1 stopped, not holding the kernel "
+                           "lock\n",
+                           "SOS: kernel stack peak=",
+                           "SOS: entry stack peak=",
+                           "SOS: entry stack peak="],
+            "expect_clean_exit": True,
+        },
+        {
+            # An interrupt-driven driver on core 1 (ABI.md §21b): root's
+            # thread on core 1 binds UART0's line and takes three of its
+            # transmit-empty fires in turn, raising each only after acking the
+            # last from core 1 (`tests/xtensa-core-irq`). Every device line is
+            # core 0's, so each re-enable reaches core 0's INTENABLE only by
+            # core 0's own write, told by core 1's reschedule interrupt; a
+            # re-enable it never writes leaves the next wait parked.
+            "name": "s3_core_irq",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": os.path.join(TESTS_DIR, "xtensa-core-irq"),
+            "devices": ["UART0"],
+            "expect_out": ["{banner}",
+                           *[f"SOS coreirq: fire {n} on core 1, line 27\n"
+                             for n in (1, 2, 3)],
+                           "SOS coreirq: the line fired 3 times, each acked "
+                           "from core 1\n"],
+            "expect_clean_exit": True,
+        },
+        {
+            # Board stage C1 (ABI.md §21): core 1's handover state and what
+            # the caches' mode setting did to its buses, printed after it
+            # comes up (`core1_handover.saw`), then `core_place`'s children,
+            # each running in place from flash on the core it is placed on.
+            # The words are the machine's and are not matched.
+            "name": "s3_core1_handover",
+            "src": os.path.join(s3_tests, "core1_handover.saw"),
+            "root_pkg": CORE_PLACE_PKG,
+            "children": [CORE_CHILD_PKG],
+            "expect_out": [
+                "{banner}", "SOS: core 1 up\n",
+                "SOS core1: handover ps=0x", " windowbase=0x",
+                " windowstart=0x", "SOS core1: handover vecbase=0x",
+                " intenable=0x", " atomctl=0x",
+                "SOS core1: handover cpenable=0x", " memctl=0x", " a1=0x",
+                " a0=0x", "SOS core1: handover prid=0x0000abab\n",
+                "SOS core1: buses icache_ctrl1=0x", " dcache_ctrl1=0x",
+                "SOS coreplace: set {{1}}\nSOS corechild: main on core 1\n",
+                "SOS coreplace: done\n"],
+            "expect_clean_exit": True,
+        },
         {
             # More distinct lines bound and released over the process's life
             # than the board has CPU interrupts for, one held at a time; then
@@ -29616,6 +29740,34 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
         },
     ]
     kernel_cases += psram_board_cases
+    # The second core's own (ABI.md §21): the caches' and clocks' setting and
+    # the PSRAM's command layer refused once core 1 runs, each stopping the
+    # machine with the kernel-bug status; and board stage C2, the stop's hold
+    # of a core 1 that counts in a loop of its own, whose counts are printed
+    # and not matched (`core1_hold.saw` says what the part and the emulator
+    # each show).
+    kernel_cases += [
+        *[{
+            "name": f"s3_core_guard_{what}",
+            "src": os.path.join(s3_tests, f"core_guard_{what}.saw"),
+            "expect_out": [rom, banner, "SOS: core 1 up\n",
+                           f"SOS-S3: {line} refused: core 1 is running\n"
+                           "SOS-S3: halt fail code=0x00000006"],
+            "expect_clean_exit": False,
+            "expect_status": 6,
+        } for what, line in (("clock", "the caches' and the clocks' setting"),
+                             ("psram", "the PSRAM's bring-up"))],
+        {
+            "name": "s3_core1_hold",
+            "src": os.path.join(s3_tests, "core1_hold.saw"),
+            "expect_out": [rom, banner, "SOS corehold: core 1 counts\n",
+                           "SOS corehold: stalled, the count moved by 0x",
+                           "SOS corehold: held in reset, the count moved by "
+                           "0x",
+                           halt_pass],
+            "expect_clean_exit": True,
+        },
+    ]
     # The gate's process cases again on the `esp32s3-r8` board (`_r8`, and
     # `root_server_boot` as `psram_boot`): the same images, under a kernel
     # whose `memory_init` brings the PSRAM up before the banner's next line,

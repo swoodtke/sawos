@@ -143,12 +143,25 @@ void sos_intclear_write(u32 mask) {
 // ---- the idle wake count --------------------------------------------------
 //
 // C because: a linker symbol (reason 2). `trap.S`'s kernel vector adds one to
-// `sos_idle_wakes` for each interrupt the idle `waiti` takes.
+// this core's word of `sos_idle_wakes` for each interrupt the idle `waiti`
+// takes.
 
-extern u32 sos_idle_wakes;
+extern u32 sos_idle_wakes[2];
 
 u32 sos_idle_wake_count(void) {
-    return *(volatile u32 *)&sos_idle_wakes;
+    return ((volatile u32 *)sos_idle_wakes)[sos_core_number()];
+}
+
+// ---- where a stopped core was ---------------------------------------------
+//
+// C because: a linker symbol (reason 2). `trap.S`'s stop interrupt writes
+// the core's EPC7 into its word of `sos_stop_pcs` as it acknowledges a stop;
+// 0 until then.
+
+extern u32 sos_stop_pcs[2];
+
+u32 sos_stop_pc(u32 core) {
+    return ((volatile u32 *)sos_stop_pcs)[core & 1];
 }
 
 // ---- the cycle counter ----------------------------------------------------

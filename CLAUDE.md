@@ -199,7 +199,9 @@ arm64 (the 64-bit one): every case boots on both. riscv32 boots on two harts
 the target, so each hart is a host thread of its own) and arm64 on one. A case
 that places nothing runs every process on core 0, as on one core, and its
 transcript is the same; the `core_*` cases, which place processes and threads
-on both cores, boot on riscv32 alone. The other platforms run a
+on both cores, boot on riscv32 alone in the gate, and the ESP32-S3 smoke,
+whose two boards run two cores too, builds those that fit it
+(`CORE_CASES_S3`). The other platforms run a
 smoke, a named list in `tools/sos_runner.py` (`FLAT_SMOKE`, `S3_SMOKE`,
 `R8_SMOKE`; each list's comment says what it holds): one case through each
 hardware-specific path (boot, trap entry, a syscall on each object kind, IPC,
@@ -391,7 +393,8 @@ on the gate's machine (QEMU with the esp32s3 machine, esp-clang and its
 kernels on hand-assembled payloads from `tests/xtensa/`, and gate cases with
 real processes, whose packages carry a `[sos.xtensa-esp-unknown-elf]` section.
 It boots every case that exists for the part alone (clock, PSRAM, flash and
-keys, the console UART, GPIO, PWM, windowed and floating-point state) and the
+keys, the console UART, GPIO, PWM, windowed and floating-point state, the
+second core's stop and guards) and the
 gate's cases that `S3_SMOKE` names, and on the R8 board the PSRAM family and
 `R8_SMOKE`; the rest are built, linked and checked and not booted.
 `--case` narrows it as it does the gate. A case's `stdin` is typed at UART0 as

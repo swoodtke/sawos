@@ -25,7 +25,11 @@
 //!   * interrupts through the interrupt matrix onto level-1 CPU interrupts,
 //!     taken at the user vector with EXCCAUSE 4. The kernel runs at INTLEVEL
 //!     15 and takes one only to end its idle `waiti`, at the kernel vector,
-//!     which returns to the idle poll without delivering it (`wait_for_irq`).
+//!     which returns to the idle poll without delivering it (`wait_for_irq`);
+//!   * two cores, the PRO and APP CPUs: the kernel runs on both, and they
+//!     signal each other through SYSTEM's software interrupts, a reschedule
+//!     at a level-1 interrupt and a stop at the NMI, which no INTLEVEL masks
+//!     (../ABI.md §21).
 //!
 //! Addresses and machine words are `UInt` throughout, never `Int`, the
 //! discipline the riscv32 HALs keep. On this target `Int` is 32-bit signed,
@@ -49,23 +53,24 @@ public import xtcore.{
     arch_tag, cause_tag, core_id, cycle_count, device_window_ok,
     entry_stacks_bottom, entry_stacks_top, fp_switch_in, fp_switch_out,
     fp_trap, FRAME_BYTES, frame_init, GRANT_ROW_BUDGET, idle_wakes,
-    image_link_base, irq_complete, irq_mask, IRQ_NONE, IRQ_TIMER,
+    image_link_base, IRQ_NONE, IRQ_TIMER,
     is_interrupt, is_syscall, kernel_slabs_end, kernel_slabs_start,
     kernel_stack_bottom, kernel_stack_top, map_place, map_translates,
     MAX_GRANT_ROWS, MAX_ROOT_SEGMENTS, payload_end, payload_start,
     phys_to_virt, PROF_STAMPS, prot_clear, prot_commit, prot_device,
     PROT_DOMAIN_SLOTS, PROT_GRAIN, prot_isolated, prot_region,
     prot_replay_at_switch, prot_reset, prot_switch, region_table_end,
-    region_table_start, resume_frame, stack_pointer, syscall_arg0,
-    syscall_arg1, syscall_arg2, syscall_handle, syscall_op, syscall_return,
-    trap_pc, virt_to_phys,
+    region_table_start, resume_frame, stack_pointer, stopped_pc,
+    syscall_arg0, syscall_arg1, syscall_arg2, syscall_handle, syscall_op,
+    syscall_return, trap_pc, virt_to_phys,
 }
 
 // What this file needs from `xtcore` and `kcore` does not: the flash-window
 // rules it answers with its own windows, and the matrix it gives its own base
 // and its timer's CPU interrupt.
 import xtcore.{
-    cpu_int_clear, cpu_int_enable, matrix_pending, matrix_pending_line,
+    cpu_int_clear, cpu_int_enable, device_ints_stale, intenable_sync,
+    irq_mask as matrix_mask, matrix_pending, matrix_pending_line,
     matrix_reset, matrix_route, matrix_unmask, same_bytes_in,
     segment_bus_ok_in,
 }
@@ -500,29 +505,46 @@ public func rt_write(ptr: UnsafePointer<Int8>, len: UInt) unsafe {
 // The timer: SYSTIMER
 // =============================================================================
 //
-// UNIT0 is the counter and TARGET0 the comparator that supplies the tick, at
-// 16 MHz (../ABI.md §6a). The comparator runs one-shot and is re-armed for
+// UNIT0 is the counter, at 16 MHz (../ABI.md §6a), and each core has a
+// comparator of its own, the one whose number is the core's: TARGET0 is core
+// 0's and TARGET1 core 1's. A comparator runs one-shot and is re-armed for
 // every deadline: the periodic mode miscounts on the emulator (§6c). The seam
-// is absolute, so one comparator serves the scheduler tick, the Timer objects
-// and the deadlines of parked threads, and the kernel programs the earliest of
-// them.
+// is absolute, so core 0's serves its scheduler tick, the Timer objects and
+// the deadlines of parked threads, and the kernel programs the earliest of
+// them; core 1's carries its tick alone (§21).
 //
-// TARGET0's interrupt is a level: it holds the CPU interrupt pending until
-// SYSTIMER's own status is cleared, which `set_deadline` does before arming.
+// A comparator's interrupt is a level: it holds the CPU interrupt pending
+// until SYSTIMER's own status is cleared, which `set_deadline` does before
+// arming.
 
 static SYSTIMER_BASE: UInt = 0x6002_3000
 /// `SYSTIMER_CONF` bits: CLK_EN and UNIT0_WORK_EN start the counter;
-/// TARGET0_WORK_EN arms the comparator.
+/// TARGET0_WORK_EN arms comparator 0, and comparator `c`'s is `c` bits lower
+/// (TARGET1_WORK_EN is bit 23).
 static SYSTIMER_CLK_EN: UInt32 = 0x8000_0000
 static SYSTIMER_UNIT0_WORK_EN: UInt32 = 1 << 30
 static SYSTIMER_TARGET0_WORK_EN: UInt32 = 1 << 24
 /// `SYSTIMER_UNIT0_OP` bits: write UPDATE, then poll VALUE_VALID.
 static SYSTIMER_UNIT0_UPDATE: UInt32 = 1 << 30
 static SYSTIMER_UNIT0_VALUE_VALID: UInt32 = 1 << 29
-/// `SYSTIMER_COMP0_LOAD` bit 0: publish the staged TARGET0 value.
-static SYSTIMER_COMP0_LOAD: UInt32 = 1
-/// TARGET0's bit in the ENA / RAW / CLR / ST quartet.
+/// `SYSTIMER_COMPc_LOAD` bit 0: publish comparator `c`'s staged value.
+static SYSTIMER_COMP_LOAD: UInt32 = 1
+/// TARGET0's bit in the ENA / RAW / CLR / ST quartet; comparator `c`'s is
+/// bit `c`.
 static SYSTIMER_TARGET0_INT: UInt32 = 1
+
+/// Comparator `c`'s own registers: TARGETc_HI at +0x1C + 8c, TARGETc_LO four
+/// bytes after it, TARGETc_CONF at +0x34 + 4c and COMPc_LOAD at +0x50 + 4c
+/// (`SystimerRegs`' offsets).
+static SYSTIMER_TARGET_HI: UInt = 0x1C
+static SYSTIMER_TARGET_LO: UInt = 0x20
+static SYSTIMER_TARGET_STRIDE: UInt = 8
+static SYSTIMER_TARGET_CONF: UInt = 0x34
+static SYSTIMER_COMP_LOAD_REG: UInt = 0x50
+static SYSTIMER_WORD_STRIDE: UInt = 4
+
+/// How many comparators the kernel uses: one per core.
+static COMPARATORS: Int = 2
 
 /// Nanoseconds per counter unit at 16 MHz is 62.5, stated as a ratio so
 /// `timer_now_ns` multiplies before it divides.
@@ -596,37 +618,66 @@ extension Systimer {
         (((hi as UInt64) << WORD_BITS) | (lo as UInt64))
     }
 
-    func deadline(&self) unsafe -> UInt64 {
-        (((self.regs.target0_hi.read() as UInt64) << WORD_BITS)
-         | (self.regs.target0_lo.read() as UInt64))
+    /// Comparator `c`'s word at `offset` past comparator 0's, the next
+    /// comparator's being `stride` bytes on.
+    func comparator_word(&self, c: Int, offset: UInt,
+                         stride: UInt) unsafe -> UnsafeMemory<UInt32, Device> {
+        UnsafeMemory<UInt32, Device>(SYSTIMER_BASE + offset
+                                     + (c as UInt) * stride)
     }
 
-    /// Program the next deadline as a one-shot alarm.
+    func deadline(&self, c: Int) unsafe -> UInt64 {
+        let hi = self.comparator_word(c, SYSTIMER_TARGET_HI,
+                                      SYSTIMER_TARGET_STRIDE).read()
+        let lo = self.comparator_word(c, SYSTIMER_TARGET_LO,
+                                      SYSTIMER_TARGET_STRIDE).read()
+        (((hi as UInt64) << WORD_BITS) | (lo as UInt64))
+    }
+
+    /// Program comparator `c`'s next deadline as a one-shot alarm.
     ///
     /// The comparator is disarmed while its target changes and armed again
     /// last, after the stale alarm is cleared, which is the sequence
     /// ../ABI.md §6c took three ticks with. Clearing the alarm also lowers
     /// the level a fire raised. The halves are taken with `truncating:`,
-    /// which is what splitting a wide value into two registers means.
-    func set_deadline(&self, at: UInt64) unsafe {
-        self.regs.conf.write(self.regs.conf.read() & ~SYSTIMER_TARGET0_WORK_EN)
-        self.regs.target0_conf.write(0)
-        self.regs.target0_hi.write(UInt32.from(truncating: at >> WORD_BITS))
-        self.regs.target0_lo.write(UInt32.from(truncating: at))
-        self.regs.comp0_load.write(SYSTIMER_COMP0_LOAD)
-        self.regs.int_clr.write(SYSTIMER_TARGET0_INT)
-        self.regs.int_ena.write(SYSTIMER_TARGET0_INT)
-        self.regs.conf.write(self.regs.conf.read() | SYSTIMER_TARGET0_WORK_EN)
+    /// which is what splitting a wide value into two registers means. CONF
+    /// and INT_ENA hold every comparator's bit, so each changes in its own
+    /// bit alone; INT_CLR clears only the bits written.
+    func set_deadline(&self, c: Int, at: UInt64) unsafe {
+        let work = SYSTIMER_TARGET0_WORK_EN >> (c as UInt32)
+        let bit = SYSTIMER_TARGET0_INT << (c as UInt32)
+        self.regs.conf.write(self.regs.conf.read() & ~work)
+        self.comparator_word(c, SYSTIMER_TARGET_CONF,
+                             SYSTIMER_WORD_STRIDE).write(0)
+        let hi = self.comparator_word(c, SYSTIMER_TARGET_HI,
+                                      SYSTIMER_TARGET_STRIDE)
+        let lo = self.comparator_word(c, SYSTIMER_TARGET_LO,
+                                      SYSTIMER_TARGET_STRIDE)
+        let load = self.comparator_word(c, SYSTIMER_COMP_LOAD_REG,
+                                        SYSTIMER_WORD_STRIDE)
+        hi.write(UInt32.from(truncating: at >> WORD_BITS))
+        lo.write(UInt32.from(truncating: at))
+        load.write(SYSTIMER_COMP_LOAD)
+        self.regs.int_clr.write(bit)
+        self.regs.int_ena.write(self.regs.int_ena.read() | bit)
+        self.regs.conf.write(self.regs.conf.read() | work)
     }
 
-    /// Has the alarm fired, or is its deadline already behind the counter?
-    /// The comparison catches a deadline programmed in the past, which the
-    /// seam says must fire as soon as interrupts are deliverable.
-    func expired(&self) unsafe -> Bool {
-        if (self.regs.int_raw.read() & SYSTIMER_TARGET0_INT) != 0 {
+    /// Has comparator `c`'s alarm fired? Its raw status alone, which reads
+    /// no counter and no target.
+    func fired(&self, c: Int) unsafe -> Bool {
+        let bit = SYSTIMER_TARGET0_INT << (c as UInt32)
+        (self.regs.int_raw.read() & bit) != 0
+    }
+
+    /// Has comparator `c`'s alarm fired, or is its deadline already behind
+    /// the counter? The comparison catches a deadline programmed in the past,
+    /// which the seam says must fire as soon as interrupts are deliverable.
+    func expired(&self, c: Int) unsafe -> Bool {
+        if self.fired(c) {
             return true
         }
-        self.now() >= self.deadline()
+        self.now() >= self.deadline(c)
     }
 }
 
@@ -640,11 +691,11 @@ func ns_to_units(ns: UInt64) -> UInt64 {
     (ns * NS_PER_UNIT_DEN + NS_PER_UNIT_NUM - 1) / NS_PER_UNIT_NUM
 }
 
-/// Has anything programmed the comparator yet? An untouched comparator's
+/// Has anything programmed each comparator yet? An untouched comparator's
 /// deadline is zero and reads as permanently expired, so the idle poll asks
-/// SYSTIMER only once this is set. Its one writer, `timer_set_deadline_ns`,
+/// SYSTIMER only once its core's is set. Its one writer, `set_comparator`,
 /// runs in the kernel under the kernel lock with interrupts masked.
-unsafe static var TIMER_PROGRAMMED: Bool = false
+unsafe static var PROGRAMMED: [Bool; COMPARATORS] = [false; COMPARATORS]
 
 /// This machine's monotonic time in nanoseconds since the counter started
 /// (spec §2's Clock row). The counter is the clock: `Clock.now()` and every
@@ -653,7 +704,9 @@ public func timer_now_ns() unsafe -> UInt64 {
     Systimer().now() * NS_PER_UNIT_NUM / NS_PER_UNIT_DEN
 }
 
-/// Program TARGET0 to interrupt at `at_ns`.
+/// Program TARGET0, core 0's comparator, to interrupt at `at_ns`, from either
+/// core: it carries core 0's tick, every Timer and every parked deadline
+/// (spec §2.6).
 ///
 /// A deadline already past fires as soon as interrupts are deliverable. The
 /// kernel's "never", `UInt64.max`, becomes a counter value about 4.8 years
@@ -662,15 +715,28 @@ public func timer_now_ns() unsafe -> UInt64 {
 /// The delivery path (matrix route, INTENABLE) is `intc_init`'s, up before
 /// anything arms a deadline.
 public func timer_set_deadline_ns(at_ns: UInt64) unsafe {
-    let timer = Systimer()
-    timer.start()
-    timer.set_deadline(ns_to_units(at_ns))
-    TIMER_PROGRAMMED = true
+    set_comparator(0, at_ns)
 }
 
-/// Has the timer expired without a tick having been taken for it?
+/// Program this core's own comparator to interrupt at `at_ns`: TARGET1 on
+/// core 1, which carries its tick and nothing else. Its route and its
+/// INTENABLE bit are `core_init`'s.
+public func tick_set_deadline_ns(at_ns: UInt64) unsafe {
+    set_comparator(core_id(), at_ns)
+}
+
+/// Program comparator `c` to interrupt at `at_ns`.
+func set_comparator(c: Int, at_ns: UInt64) unsafe {
+    let timer = Systimer()
+    timer.start()
+    timer.set_deadline(c, ns_to_units(at_ns))
+    PROGRAMMED[c] = true
+}
+
+/// Has this core's comparator expired without a tick having been taken for
+/// it?
 public func timer_pending() unsafe -> Bool {
-    Systimer().expired()
+    Systimer().expired(core_id())
 }
 
 // =============================================================================
@@ -1066,25 +1132,62 @@ public func entropy_boot_done() unsafe {
 //
 // The routing, the INTENABLE shadow and the CPU interrupts a device line may
 // be given are `xtcore`'s (its `matrix_*`). Every peripheral source has a map
-// register at `INTMATRIX_BASE + 4 * source` holding the CPU interrupt it is
-// routed to (../ABI.md §6c). Unrouted sources go to CPU interrupt 6,
-// CCOMPARE0's internal line, which takes no matrix input and is never
-// enabled; the kernel runs at INTLEVEL 15, so an enabled interrupt reaches it
-// only at the idle `waiti` (`wait_for_irq`). What is this board's is the
-// timer: SYSTIMER's source is wired to CPU interrupt 1 and asked first.
+// register per core, the PRO CPU's at `INTMATRIX_BASE + 4 * source` and the
+// APP CPU's at `INTMATRIX_APP_BASE + 4 * source` (../ABI.md §6c), holding the
+// CPU interrupt of that core it is routed to. Unrouted sources go to CPU
+// interrupt 6, CCOMPARE0's internal line, which takes no matrix input and is
+// never enabled; the kernel runs at INTLEVEL 15, so an enabled interrupt
+// reaches it only at the idle `waiti` (`wait_for_irq`).
+//
+// Every device line is routed in core 0's map alone, so only core 0 asks the
+// matrix for one. What is this board's own, on each core: its comparator on
+// CPU interrupt 1, asked first, and, once the second core is started, the
+// other core's reschedule interrupt on CPU interrupt 0 and its stop
+// interrupt on 14, the NMI (../ABI.md §21).
 
 static INTMATRIX_BASE: UInt = 0x600C_2000
 
-/// The matrix's PRO-CPU sources, 0..98: the range the board probe swept.
-/// Source 0 is reserved here for "no source", which is `IRQ_NONE`.
+/// Core 1's map, the APP CPU's.
+static INTMATRIX_APP_BASE: UInt = 0x600C_2800
+
+/// The matrix's sources, 0..98: the range the board probe swept. Source 0 is
+/// reserved here for "no source", which is `IRQ_NONE`.
 static INTMATRIX_MAX_SOURCE: UInt = 98
 
-/// SYSTIMER TARGET0's source (../ABI.md §6c) and the CPU interrupt the kernel
-/// takes it on: level 1, level-triggered. It is the one level-1 interrupt
+/// The CPU interrupt an unrouted source is given: CCOMPARE0's internal line.
+static UNROUTED_CPU_INT: UInt = 6
+
+/// SYSTIMER TARGET0's source (../ABI.md §6c), core 0's comparator, and
+/// TARGET1's, core 1's, the next; and the CPU interrupt each core takes its
+/// own on: level 1, level-triggered. It is one of the two level-1 interrupts
 /// the device table (`xtcore`'s `DEVICE_CPU_INTS`) leaves out.
 static SYSTIMER_TARGET0_SOURCE: UInt = 57
+static SYSTIMER_TARGET1_SOURCE: UInt = 58
 static TIMER_CPU_INT: UInt = 1
 static TIMER_CPU_INT_BIT: UInt = 1 << TIMER_CPU_INT
+
+/// The CPU interrupt each core takes the other's reschedule interrupt on:
+/// level 1, level-triggered (../ABI.md §5d, §6c), the other interrupt the
+/// device table leaves out.
+static IPI_CPU_INT: UInt = 0
+static IPI_CPU_INT_BIT: UInt = 1 << IPI_CPU_INT
+
+/// The CPU interrupt each core takes the other's stop interrupt on: the NMI,
+/// which no INTLEVEL masks (../ABI.md §5d, §21).
+static NMI_CPU_INT: UInt = 14
+
+/// The CPU interrupts of this board's own sources, which no device line is
+/// given.
+static OWN_CPU_INT_BITS: UInt = TIMER_CPU_INT_BIT | IPI_CPU_INT_BIT
+
+/// SYSTEM's four software interrupts between the cores,
+/// `SYSTEM_CPU_INTR_FROM_CPU_n` at `FROM_CPU_BASE + 4n`, bit 0 the level, and
+/// source `FROM_CPU_SOURCE + n`. Core `c`'s reschedule interrupt is `n = c`
+/// and its stop interrupt `n = STOP_FROM_CPU + c` (../ABI.md §21).
+static FROM_CPU_BASE: UInt = 0x600C_0030
+static FROM_CPU_SOURCE: UInt = 79
+static FROM_CPU_COUNT: UInt = 4
+static STOP_FROM_CPU: Int = 2
 
 /// UART0's source: the one device the kernel can make interrupt on demand,
 /// which is what `irq_raise_selftest_line` uses.
@@ -1092,9 +1195,12 @@ static CONSOLE_IRQ: UInt = 27
 
 static_assert(IRQ_TIMER > INTMATRIX_MAX_SOURCE,
               "the timer's line must not collide with a real interrupt source")
+static_assert(IRQ_IPI > INTMATRIX_MAX_SOURCE && IRQ_IPI != IRQ_TIMER,
+              "the reschedule line must not collide with another line")
 
 /// Bring the controller up with every source routed nowhere, the timer's
-/// source wired to its CPU interrupt, and that interrupt enabled.
+/// source wired to its CPU interrupt, and that interrupt enabled: core 0's
+/// map and core 0's interrupts. Core 1's are `core_init`'s.
 ///
 /// It also undoes the mask ROM's own routing (UART0 to CPU interrupt 5,
 /// ../ABI.md §2c), so the kernel starts from a matrix it wrote all of, and no
@@ -1110,47 +1216,98 @@ public func intc_init() unsafe {
 }
 
 /// Let `line` interrupt the kernel: give it a CPU interrupt of its own and
-/// enable it (`xtcore`'s `matrix_unmask`). When none is free the stop is
-/// `sos_matrix_exhausted`'s, below.
+/// enable it on core 0 (`xtcore`'s `matrix_unmask`). When none is free the
+/// stop is `sos_matrix_exhausted`'s, below.
 public func irq_unmask(line: UInt) unsafe {
     matrix_unmask(INTMATRIX_BASE, line)
+    tell_core0()
+}
+
+/// Stop `line` interrupting the kernel (`xtcore`'s `irq_mask`), on core 0.
+public func irq_mask(line: UInt) unsafe {
+    matrix_mask(line)
+    tell_core0()
+}
+
+/// After a device line's enable changed on core 1: send core 0 its
+/// reschedule interrupt, whose claim writes the change into its INTENABLE
+/// (`xtcore`'s `intenable_sync`), the one register core 1 cannot write.
+func tell_core0() unsafe {
+    if core_id() != 0 && device_ints_stale() {
+        ipi_send(0)
+    }
 }
 
 /// Which line is being serviced, or `IRQ_NONE`.
 ///
 /// The cause word says only "a level-1 interrupt"; INTERRUPT says which. The
-/// timer is asked first, by its own CPU interrupt.
+/// core's timer is asked first, by its own CPU interrupt, then the other
+/// core's reschedule interrupt; only core 0 is routed a device line.
 public func irq_claim(cause: UInt) unsafe -> UInt {
-    if (matrix_pending() & TIMER_CPU_INT_BIT) != 0 {
+    let me = core_id()
+    if me == 0 {
+        intenable_sync()
+    }
+    let pending = matrix_pending()
+    if (pending & TIMER_CPU_INT_BIT) != 0 {
         return IRQ_TIMER
     }
-    matrix_pending_line(INTMATRIX_BASE, INTMATRIX_MAX_SOURCE, TIMER_CPU_INT_BIT)
+    if (pending & IPI_CPU_INT_BIT) != 0 {
+        return IRQ_IPI
+    }
+    if me != 0 {
+        return IRQ_NONE
+    }
+    matrix_pending_line(INTMATRIX_BASE, INTMATRIX_MAX_SOURCE, OWN_CPU_INT_BITS)
 }
 
 /// Is `line` a source this board wires?
 ///
-/// Source 0 is "no source", and the timer's source is the kernel's own. A
-/// bound Interrupt on it would take the tick from the kernel: its first unmask
+/// Source 0 is "no source", and the comparators' sources and the software
+/// interrupts between the cores are the kernel's own. A bound Interrupt on a
+/// comparator's source would take the tick from the kernel: its first unmask
 /// would route source 57 to a device CPU interrupt, off CPU interrupt 1 where
 /// the timer is claimed, so each tick would arrive as that line's fire, and
 /// the line's mask-on-fire would leave the tick disabled.
 public func irq_line_valid(line: UInt) -> Bool {
     line != IRQ_NONE && line <= INTMATRIX_MAX_SOURCE &&
-        line != SYSTIMER_TARGET0_SOURCE
+        line != SYSTIMER_TARGET0_SOURCE && line != SYSTIMER_TARGET1_SOURCE &&
+        (line < FROM_CPU_SOURCE || line >= FROM_CPU_SOURCE + FROM_CPU_COUNT)
 }
 
 /// Ask for a pending line without a trap having delivered one: the idle path
 /// and the preemption points.
 ///
-/// The timer is asked of SYSTIMER rather than of INTERRUPT, so a deadline
-/// already behind the counter counts, and only once something has programmed
-/// it. Device lines come from INTERRUPT, which shows a pending bit with the
-/// kernel at INTLEVEL 15 as well as at 0.
+/// The core's timer is asked of SYSTIMER rather than of INTERRUPT, so a
+/// deadline already behind the counter counts, and only once something has
+/// programmed it; the reschedule interrupt is asked of its SYSTEM word. Device
+/// lines come from INTERRUPT, which shows a pending bit with the kernel at
+/// INTLEVEL 15 as well as at 0, and only on core 0.
 public func irq_poll() unsafe -> UInt {
+    let me = core_id()
+    if me == 0 {
+        intenable_sync()
+    }
     if timer_due() {
         return IRQ_TIMER
     }
-    matrix_pending_line(INTMATRIX_BASE, INTMATRIX_MAX_SOURCE, TIMER_CPU_INT_BIT)
+    if (from_cpu(me).read() & 1) != 0 {
+        return IRQ_IPI
+    }
+    if me != 0 {
+        return IRQ_NONE
+    }
+    matrix_pending_line(INTMATRIX_BASE, INTMATRIX_MAX_SOURCE, OWN_CPU_INT_BITS)
+}
+
+/// End of service for `line`. The reschedule interrupt is lowered here, by
+/// this core's SYSTEM word; every other line this kernel uses is
+/// level-triggered and falls with its source (`xtcore`'s comment on its
+/// `irq_complete` says why the timer's is not cleared again here).
+public func irq_complete(line: UInt) unsafe {
+    if line == IRQ_IPI {
+        from_cpu(core_id()).write(0)
+    }
 }
 
 /// Park the core until an interrupt is pending.
@@ -1162,23 +1319,28 @@ public func irq_poll() unsafe -> UInt {
 /// without delivering it; the line stays pending, being level-triggered, and
 /// the idle loop's `irq_poll` finds it as it finds any other.
 ///
-/// While the timer reads expired (`irq_poll`'s own test) the core does not
-/// sleep: the poll that follows delivers the timer at once, without a round
-/// trip through the kernel vector. The alarm fires for a target already
-/// behind the counter on the emulator (../ABI.md §6d) and, by ESP-IDF's
-/// code, on the part, so the guard saves that round trip and is not what
-/// keeps such a deadline from being slept on for good.
+/// While the core's comparator has fired the core does not sleep: the poll
+/// that follows delivers the timer at once, without a round trip through the
+/// kernel vector. The alarm fires for a target already behind the counter on
+/// the emulator (../ABI.md §6d) and, by ESP-IDF's code, on the part, so the
+/// guard saves that round trip and is not what keeps such a deadline from
+/// being slept on for good. The sleep is made without the kernel lock, so
+/// the guard reads the comparator's raw status alone: no counter, which a
+/// reading on the other core latches anew, and no target, which the other
+/// core may be rewriting.
 public func wait_for_irq() unsafe {
-    if timer_due() {
+    let me = core_id()
+    if PROGRAMMED[me] && Systimer().fired(me) {
         return
     }
     sos_idle_wait()
 }
 
-/// Has a deadline been programmed and has it expired? `irq_poll`'s timer
-/// test.
+/// Has this core's comparator been programmed and has it expired?
+/// `irq_poll`'s timer test, under the kernel lock.
 func timer_due() unsafe -> Bool {
-    TIMER_PROGRAMMED && Systimer().expired()
+    let me = core_id()
+    PROGRAMMED[me] && Systimer().expired(me)
 }
 
 /// Raise a line from software, for interrupt bring-up. Returns the line.
@@ -1248,8 +1410,12 @@ public static ICACHE_LINE: UInt = 32
 /// Set the caches' mode, then the console's rate this image is built for (the
 /// console key), then the clocks: the CPU's (the clock key), then how the
 /// cache reads the flash at the memory-SPI core clock that leaves (the flash
-/// key).
+/// key). It stops the machine instead if core 1 may be running, since it
+/// suspends the caches core 1 fetches through and moves the clock their bus
+/// runs at (`refuse_while_core1_runs`). The caches' mode setting also opens
+/// core 1's buses to them (`sink.c`'s `sos_icache_config`).
 public func clock_init() unsafe {
+    refuse_while_core1_runs("the caches' and the clocks' setting")
     sos_icache_config(ICACHE_BYTES, ICACHE_WAYS, ICACHE_LINE)
     s3console.console_init()
     s3clock.clock_init()
@@ -1259,44 +1425,289 @@ public func clock_init() unsafe {
 // =============================================================================
 // Cores
 // =============================================================================
+//
+// The PRO CPU is core 0, which boots the kernel, and the APP CPU core 1
+// (`PRID`, `core_id`). Core 0 starts core 1 from `kmain` once the flash's
+// reads are switched and the PSRAM is up (`start_core`); core 1 enters at
+// `boot.S`'s `sos_core1_entry`, sets its own interrupts (`core_init`) and
+// joins the kernel. The cores signal each other through SYSTEM's software
+// interrupts: a reschedule interrupt at a level-1 CPU interrupt
+// (`ipi_send`), and a stop interrupt at the NMI (`stop_core`), which the
+// stopping core follows with a hold (`hold_core`). ../ABI.md §21 has the
+// facts and what only the part does.
 
-/// How many cores the kernel runs on: the PRO CPU alone, with the APP CPU
-/// held as the ROM leaves it. `kcore` sizes its per-core state by it and
-/// reserves an entry stack for each (`ENTRY_STACKS` in `esp32s3.ld`, which
-/// must agree).
-public static CORES: Int = 1
+/// How many cores the kernel runs on: the PRO CPU and the APP CPU. `kcore`
+/// sizes its per-core state by it.
+public static CORES: Int = 2
 
-/// Signal core `c` that the machine is stopping (`kcore.cpu`'s stop). One
-/// core: there is never another to signal.
-public func stop_core(c: Int) {
-}
+/// How many entry stacks the board script reserves (`ENTRY_STACKS` in
+/// `esp32s3.ld`, which must agree): one per core.
+public static ENTRY_STACKS: Int = 2
 
-/// How many entry stacks the board script reserves: one, `CORES`.
-public static ENTRY_STACKS: Int = 1
+static_assert(CORES <= COMPARATORS, "each core needs a comparator of its own")
 
 /// The reschedule interrupt's line (`kcore.cpu`'s `send_reschedule`): a
-/// number no source of this board's has. With one core nothing raises it.
+/// number past the matrix's sources, since it is claimed by its CPU
+/// interrupt.
 public static IRQ_IPI: UInt = 1025
 
-/// Release core `c`. One core: there is never another to release.
+/// `SYSTEM_CORE_1_CONTROL_0`: RUNSTALL [0], CLKGATE_EN [1] and RESETING [2],
+/// core 1's stall, clock and reset at SYSTEM; and `SYSTEM_CORE_1_CONTROL_1`,
+/// the entry address the ROM's `main` polls on the APP CPU and `callx8`s
+/// (esp-idf v5.4.1's `soc/system_reg.h`; ../ABI.md §21).
+static CORE_1_CONTROL_0: UInt = 0x600C_0000
+static CORE_1_RUNSTALL: UInt32 = 1 << 0
+static CORE_1_CLKGATE_EN: UInt32 = 1 << 1
+static CORE_1_RESETING: UInt32 = 1 << 2
+static CORE_1_ENTRY: UInt = 0x600C_0004
+
+/// RTC_CNTL's software stall of a core: the value 0x86 split over two
+/// fields, C0 (two bits) in `RTC_CNTL_OPTIONS0` and C1 (six bits) in
+/// `RTC_CNTL_SW_CPU_STALL`, at shifts that are each core's: the APP CPU's C0
+/// at 0 and C1 at 20, the PRO CPU's C0 at 2 and C1 at 26. And
+/// `RTC_CNTL_SW_APPCPU_RST`, which resets the APP CPU (esp-idf v5.4.1's
+/// `hal/esp32s3/include/hal/cpu_utility_ll.h` and `soc/rtc_cntl_reg.h`).
+static RTC_OPTIONS0: UInt = 0x6000_8000
+static RTC_SW_CPU_STALL: UInt = 0x6000_80BC
+static STALL_C0: UInt32 = 0x2
+static STALL_C0_MASK: UInt32 = 0x3
+static STALL_C1: UInt32 = 0x21
+static STALL_C1_MASK: UInt32 = 0x3F
+static APP_STALL_C0_SHIFT: UInt32 = 0
+static APP_STALL_C1_SHIFT: UInt32 = 20
+static PRO_STALL_C0_SHIFT: UInt32 = 2
+static PRO_STALL_C1_SHIFT: UInt32 = 26
+static SW_APPCPU_RST: UInt32 = 1 << 4
+
+/// How long a board image's core 0 waits for core 1 to reach its entry
+/// (`start_core`): ESP-IDF waits for its own up word in steps of 100 us and
+/// with no bound; a part's core 1 that has not entered in this long never
+/// will. An image for the emulator waits with no bound, as `kcore` does for
+/// its up word.
+static CORE_1_ENTRY_WAIT_NS: UInt64 = 100_000_000
+
+/// The status the boot stops with when core 1 never reached its entry, and
+/// when the flash's switch or the PSRAM's command layer is asked for while
+/// core 1 runs: the core's `ExitCode.KernelBug`, as
+/// `WINDOWED_CALL_REFUSED_STATUS` is.
+static CORE_1_STATUS: UInt = 6
+
+/// Whether `start_core` has released core 1. Its one writer runs at boot,
+/// in the kernel under the kernel lock, before core 1 runs.
+unsafe static var CORE_1_RELEASED: Bool = false
+
+extern "C" {
+    func sos_core1_entry_address() -> UInt
+    func sos_core1_handover() -> UInt
+    func sos_core1_handover_word(i: UInt) -> UInt
+    func sos_core1_bus_word(i: UInt) -> UInt
+    func sos_core1_count_address() -> UInt
+    func sos_core1_count_value() -> UInt
+}
+
+/// SYSTEM's software interrupt `n`, whose bit 0 is its level.
+func from_cpu(n: Int) unsafe -> UnsafeMemory<UInt32, Device> {
+    UnsafeMemory<UInt32, Device>(FROM_CPU_BASE + (n as UInt) * 4)
+}
+
+/// Start core `c`, the APP CPU, with core 0 made ready for it first: core
+/// 0's reschedule and stop interrupts, which core 1 raises, lowered and
+/// routed to CPU interrupt 0 and the NMI in core 0's map, and the first
+/// enabled. Then core 1 is released at the kernel's entry for it
+/// (`release_core1`; ../ABI.md §21). Its buses to the caches were opened to
+/// core 0's at `clock_init` (`sink.c`'s `sos_icache_config`). Core 0 calls
+/// it from `kmain` under the kernel lock, after the flash's switch and the
+/// PSRAM's bring-up.
+///
+/// A board image then waits, bounded by `CORE_1_ENTRY_WAIT_NS`, for core 1 to
+/// reach its entry, and stops the boot with `SOS: core 1 did not start` if
+/// it does not; `kcore` waits on for it to say it is up.
 public func start_core(c: Int) unsafe {
+    from_cpu(0).write(0)
+    from_cpu(STOP_FROM_CPU).write(0)
+    matrix_route(INTMATRIX_BASE, FROM_CPU_SOURCE, IPI_CPU_INT)
+    matrix_route(INTMATRIX_BASE, FROM_CPU_SOURCE + (STOP_FROM_CPU as UInt),
+                 NMI_CPU_INT)
+    cpu_int_clear(IPI_CPU_INT_BIT)
+    cpu_int_enable(IPI_CPU_INT)
+    release_core1(sos_core1_entry_address())
+    if not board_image() {
+        return
+    }
+    Systimer().start()
+    let deadline = timer_now_ns() + CORE_1_ENTRY_WAIT_NS
+    while sos_core1_handover() == 0 {
+        if timer_now_ns() >= deadline {
+            console_str("SOS: core 1 did not start\n")
+            exit_fail(CORE_1_STATUS)
+            while { }
+        }
+    }
 }
 
-/// Raise core `c`'s reschedule interrupt. One core: there is never another.
-public func ipi_send(c: Int) unsafe {
+/// Release core 1 to run from `entry`, an address in IRAM the ROM's loop on
+/// the APP CPU `callx8`s: its RTC stall cleared, its clock ungated, its stall
+/// at SYSTEM cleared and its reset pulsed, as ESP-IDF's `start_other_core`
+/// makes them, then `entry` written where the loop reads it. `start_core`
+/// gives it the kernel's entry; a board stage gives it `core1_count_entry`.
+public func release_core1(entry: UInt) unsafe {
+    CORE_1_RELEASED = true
+    unstall_core(1)
+    let control = UnsafeMemory<UInt32, Device>(CORE_1_CONTROL_0)
+    control.write(control.read() | CORE_1_CLKGATE_EN)
+    control.write(control.read() & ~CORE_1_RUNSTALL)
+    control.write(control.read() | CORE_1_RESETING)
+    control.write(control.read() & ~CORE_1_RESETING)
+    UnsafeMemory<UInt32, Device>(CORE_1_ENTRY).write(
+        UInt32.from(truncating: entry))
 }
 
-/// Set up a released core's own interrupt sources. One core: core 0's are
-/// `intc_init`'s, and there is no other.
+/// Word `i` of the state core 1 arrived at its entry in (`boot.S`'s
+/// `sos_core1_handover_state`): PS, WINDOWBASE, WINDOWSTART, VECBASE,
+/// INTENABLE, ATOMCTL, CPENABLE, MEMCTL, a1, a0 and PRID, each 0 until core 1
+/// has entered. For a board stage.
+public func core1_handover_word(i: Int) unsafe -> UInt {
+    sos_core1_handover_word(i as UInt)
+}
+
+/// Word `i` of what the caches' mode setting did to core 1's buses
+/// (`sink.c`'s `sos_icache_config`): EXTMEM_ICACHE_CTRL1 before and after,
+/// then EXTMEM_DCACHE_CTRL1 before and after. For a board stage.
+public func core1_bus_word(i: Int) unsafe -> UInt {
+    sos_core1_bus_word(i as UInt)
+}
+
+/// A board stage's entry for core 1 (`boot.S`'s `sos_core1_count`), which
+/// counts in a word of its own forever, and that word (`core1_count`).
+public func core1_count_entry() unsafe -> UInt {
+    sos_core1_count_address()
+}
+
+public func core1_count() unsafe -> UInt {
+    sos_core1_count_value()
+}
+
+/// Set up core 1's own interrupts as it comes up, on core 1, before it says
+/// it is up and while core 0 waits for that: every source routed nowhere in
+/// its map, then its comparator (TARGET1) to CPU interrupt 1, core 0's
+/// reschedule interrupt to CPU interrupt 0 and its stop interrupt to the
+/// NMI, both lowered, and the first two enabled. Device lines stay core 0's.
 public func core_init() unsafe {
+    let me = core_id()
+    var source: UInt = 0
+    while source <= INTMATRIX_MAX_SOURCE {
+        matrix_route(INTMATRIX_APP_BASE, source, UNROUTED_CPU_INT)
+        source = source + 1
+    }
+    from_cpu(me).write(0)
+    from_cpu(STOP_FROM_CPU + me).write(0)
+    matrix_route(INTMATRIX_APP_BASE, SYSTIMER_TARGET1_SOURCE, TIMER_CPU_INT)
+    matrix_route(INTMATRIX_APP_BASE, FROM_CPU_SOURCE + (me as UInt),
+                 IPI_CPU_INT)
+    matrix_route(INTMATRIX_APP_BASE,
+                 FROM_CPU_SOURCE + ((STOP_FROM_CPU + me) as UInt),
+                 NMI_CPU_INT)
+    cpu_int_clear(TIMER_CPU_INT_BIT | IPI_CPU_INT_BIT)
+    cpu_int_enable(TIMER_CPU_INT)
+    cpu_int_enable(IPI_CPU_INT)
 }
 
-/// Program this core's own tick comparator, for a core other than 0. One
-/// core: core 0's tick rides the schedule's comparator, so this is that.
-public func tick_set_deadline_ns(at_ns: UInt64) unsafe {
-    timer_set_deadline_ns(at_ns)
+/// Raise core `c`'s reschedule interrupt. It stays raised until that core's
+/// kernel completes it (`irq_complete`), so it is never lost to a core that
+/// is waiting for the lock or about to sleep.
+public func ipi_send(c: Int) unsafe {
+    from_cpu(c).write(1)
 }
 
+/// Signal core `c` that the machine is stopping (`kcore.cpu`'s stop): its
+/// stop interrupt, the NMI, which it takes wherever it is, at any INTLEVEL,
+/// with the kernel lock or without it. `trap.S`'s `stop_nmi` acknowledges
+/// and spins, using no stack.
+public func stop_core(c: Int) unsafe {
+    from_cpu(STOP_FROM_CPU + c).write(1)
+}
+
+/// Hold core `c` once the stop has waited for its acknowledgement: stalled
+/// by the RTC's software stall, as ESP-IDF's panic stalls the other core,
+/// and on the part core 1, if it did not acknowledge, held in reset too
+/// (`reset_core1`). A stalled core runs no instruction (../ABI.md §21e).
+///
+/// An image for the emulator holds no core in reset. There the stop's
+/// millisecond is the host's, and the host can leave core 1 that long before
+/// it takes its NMI; a reset would then take the acknowledgement it was
+/// about to make, which a harness kernel's stop waits for with no bound.
+/// The emulator's stall holds nothing either, so such a core acknowledges
+/// late and spins, as a late riscv32 hart parks.
+public func hold_core(c: Int, acknowledged: Bool) unsafe {
+    stall_core(c)
+    if c == 1 && not acknowledged && board_image() {
+        reset_core1()
+    }
+}
+
+/// Stall core `c` through RTC_CNTL: 0x86 written over its two fields. A
+/// board stage makes it itself, with no stop.
+public func stall_core(c: Int) unsafe {
+    let c0_shift = if c == 0 { PRO_STALL_C0_SHIFT } else { APP_STALL_C0_SHIFT }
+    let c1_shift = if c == 0 { PRO_STALL_C1_SHIFT } else { APP_STALL_C1_SHIFT }
+    let options = UnsafeMemory<UInt32, Device>(RTC_OPTIONS0)
+    let stall = UnsafeMemory<UInt32, Device>(RTC_SW_CPU_STALL)
+    options.write((options.read() & ~(STALL_C0_MASK << c0_shift))
+                  | (STALL_C0 << c0_shift))
+    stall.write((stall.read() & ~(STALL_C1_MASK << c1_shift))
+                | (STALL_C1 << c1_shift))
+}
+
+/// Clear core `c`'s RTC stall: both fields 0.
+func unstall_core(c: Int) unsafe {
+    let c0_shift = if c == 0 { PRO_STALL_C0_SHIFT } else { APP_STALL_C0_SHIFT }
+    let c1_shift = if c == 0 { PRO_STALL_C1_SHIFT } else { APP_STALL_C1_SHIFT }
+    let options = UnsafeMemory<UInt32, Device>(RTC_OPTIONS0)
+    let stall = UnsafeMemory<UInt32, Device>(RTC_SW_CPU_STALL)
+    options.write(options.read() & ~(STALL_C0_MASK << c0_shift))
+    stall.write(stall.read() & ~(STALL_C1_MASK << c1_shift))
+}
+
+/// Hold core 1 in reset: its entry address cleared first, so a core 1 the
+/// ROM restarts waits in the ROM's loop; then RESETING set at SYSTEM, which
+/// holds it, and `SW_APPCPU_RST` written at RTC_CNTL, which resets it. The
+/// emulator models the second alone: its core 1 restarts in the ROM
+/// (../ABI.md §21). A board stage makes it itself, with no stop.
+public func reset_core1() unsafe {
+    UnsafeMemory<UInt32, Device>(CORE_1_ENTRY).write(0)
+    let control = UnsafeMemory<UInt32, Device>(CORE_1_CONTROL_0)
+    control.write(control.read() | CORE_1_RESETING)
+    let options = UnsafeMemory<UInt32, Device>(RTC_OPTIONS0)
+    options.write(options.read() | SW_APPCPU_RST)
+}
+
+/// Whether core 1 may be running: released by `start_core`, or found at
+/// SYSTEM with its clock on and neither stalled nor held in reset, which a
+/// debugger can leave. On the emulator, which keeps nothing of that word,
+/// the first alone.
+func core1_running() unsafe -> Bool {
+    if CORE_1_RELEASED {
+        return true
+    }
+    let control = UnsafeMemory<UInt32, Device>(CORE_1_CONTROL_0).read()
+    (control & CORE_1_CLKGATE_EN) != 0 &&
+        (control & (CORE_1_RUNSTALL | CORE_1_RESETING)) == 0
+}
+
+/// Stop the machine before `what`, the flash's switch or a call into the
+/// PSRAM's command layer, if core 1 may be running: each freezes the caches
+/// or takes the memory-SPI bus from them, and core 1 fetches through them.
+/// The boot makes each before it starts core 1 (../ABI.md §21).
+func refuse_while_core1_runs(what: String) unsafe {
+    if not core1_running() {
+        return
+    }
+    console_str("SOS-S3: ")
+    console_str(what)
+    console_str(" refused: core 1 is running\n")
+    exit_fail(CORE_1_STATUS)
+    while { }
+}
 // =============================================================================
 // The kernel's windowed calls, refused after the loader
 // =============================================================================
@@ -1443,9 +1854,11 @@ static PSRAM_STOP_STILL_BUSY: UInt = 0x62
 
 /// Run the bring-up's steps S0 to `last_step`, then S10, on the description at
 /// `expect`, filling in the record at `record`; both must be DRAM. Answers 0,
-/// or the stop code, whose line `psram_stop_line` prints.
+/// or the stop code, whose line `psram_stop_line` prints. It stops the
+/// machine instead if core 1 may be running (`refuse_while_core1_runs`).
 public func psram_bringup(expect: UInt, record: UInt,
                           last_step: UInt) unsafe -> UInt {
+    refuse_while_core1_runs("the PSRAM's bring-up")
     sos_psram_bringup(expect, record, last_step)
 }
 
@@ -1459,9 +1872,12 @@ public static PSRAM_TIME_MR_SLOW: UInt = 4
 
 /// Bisect `searches` times how many CCOUNT cycles after its start the
 /// measurement `which`'s command ends, under the gate (../ABI.md §16b), and
-/// answer the stop code (0 when none); the record's `cycles` is the sum.
+/// answer the stop code (0 when none); the record's `cycles` is the sum. It
+/// stops the machine instead if core 1 may be running
+/// (`refuse_while_core1_runs`).
 public func psram_time_reads(expect: UInt, record: UInt, which: UInt,
                              searches: UInt) unsafe -> UInt {
+    refuse_while_core1_runs("the PSRAM's measurement")
     sos_psram_time_reads(expect, record, which, searches)
 }
 
@@ -1849,8 +2265,10 @@ static FLASH_STOP_DDR: UInt = 0x7B
 /// Send the flash the read `op` (one of FLASH_*), at `addr` for SFDP,
 /// filling in the record at `record`, which must be DRAM. Answers 0, or the
 /// stop code, whose line `flash_stop_line` prints; after 0x75 the caller
-/// halts.
+/// halts. It stops the machine instead if core 1 may be running
+/// (`refuse_while_core1_runs`).
 public func flash_read(record: UInt, op: UInt, addr: UInt) unsafe -> UInt {
+    refuse_while_core1_runs("the flash's read")
     sos_flash_read(record, op, addr)
 }
 

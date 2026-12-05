@@ -4215,7 +4215,7 @@ can ask about (`SystemOp.TierGet`, §2.8):
 | riscv32 `virt`, flat build profile | 3 | yes — a third run | a module swap over the same board: `prot_*` no-ops, PMP opened with one TOR entry, `prot_isolated()` false. No new toolchain, and the tier-3 story's test target |
 | ESP32-C3 | 2, at the floor | no — a board smoke (`make sos-smoke-esp32c3`), not gating | 16 PMP entries exactly, 400 KB SRAM; XIP is the entry price |
 | ESP32-P4 | 2 | no — no QEMU machine yet | 32 PMP + 16 PMA, 768 KB; the first real tier-2 part |
-| ESP32-S3 (Xtensa LX7, call0) | 3, `Flat` | no — a board smoke (`make sos-smoke-esp32s3`) | the core has no privilege (PS.UM picks a vector, not a permission), so the `prot_*` seam installs nothing and `prot_isolated()` is false; the off-core WORLD0/1 controller is unused. Processes are Blade-built images at fixed link addresses, one per resident image as on riscv32, and run the gate's own programs from flash: code in place in the flash instruction window, read-only data in place in the data window, and only writable memory copied, to DRAM, where the kernel also grants the stack (§5.6). A `map` with execute succeeds and its row is recorded, but a region is at DRAM addresses, where the part fetches no instruction (§11). An interrupt line holds one of the board's nine device CPU interrupts (`DEVICE_CPU_INT_COUNT`) while it is unmasked and may lose it to another line once masked, so the limit is at most nine lines unmasked at once, never a count of lines ever bound; the Interrupt slab (`MAX_INTERRUPTS`) stays below it, so a bind meets the slab's `NoResource` first. `hal/xtensa-esp32s3/`. The `esp32s3-r8` board is the same part with 8 MiB of octal PSRAM in its package, a facade over this HAL (`hal/xtensa-esp32s3-r8/`): its `memory_init` brings the PSRAM up at every boot, after the image's clock key's `clock_init`, at a bus divider chosen for that key's clock, maps it at 0x3D00_0000 and tests every byte before publishing it as process RAM beside the SRAM range, or stops the boot; nothing after it writes SYSTEM_SYSCLK_CONF, SYSTEM_CPU_PER_CONF or SPI_MEM_CORE_CLK_SEL. The flash windows the HAL takes are each bus's first 16 MiB, below the PSRAM's map |
+| ESP32-S3 (Xtensa LX7, call0) | 3, `Flat` | no — a board smoke (`make sos-smoke-esp32s3`) | the core has no privilege (PS.UM picks a vector, not a permission), so the `prot_*` seam installs nothing and `prot_isolated()` is false; the off-core WORLD0/1 controller is unused. Processes are Blade-built images at fixed link addresses, one per resident image as on riscv32, and run the gate's own programs from flash: code in place in the flash instruction window, read-only data in place in the data window, and only writable memory copied, to DRAM, where the kernel also grants the stack (§5.6). A `map` with execute succeeds and its row is recorded, but a region is at DRAM addresses, where the part fetches no instruction (§11). An interrupt line holds one of the board's nine device CPU interrupts (`DEVICE_CPU_INT_COUNT`) while it is unmasked and may lose it to another line once masked, so the limit is at most nine lines unmasked at once, never a count of lines ever bound; the Interrupt slab (`MAX_INTERRUPTS`) stays below it, so a bind meets the slab's `NoResource` first. The kernel runs on both cores, the PRO and APP CPUs (§7): every device line is routed to core 0, each core's tick is a SYSTIMER comparator of its own, and the cores signal each other through SYSTEM's software interrupts, a stop at the NMI. `hal/xtensa-esp32s3/`. The `esp32s3-r8` board is the same part with 8 MiB of octal PSRAM in its package, a facade over this HAL (`hal/xtensa-esp32s3-r8/`): its `memory_init` brings the PSRAM up at every boot, after the image's clock key's `clock_init`, at a bus divider chosen for that key's clock, maps it at 0x3D00_0000 and tests every byte before publishing it as process RAM beside the SRAM range, or stops the boot; nothing after it writes SYSTEM_SYSCLK_CONF, SYSTEM_CPU_PER_CONF or SPI_MEM_CORE_CLK_SEL. The flash windows the HAL takes are each bus's first 16 MiB, below the PSRAM's map |
 
 **Two words and not three.** `Isolated` and `Flat`; MMU-vs-MPU is not
 advertised, because slot pricing and the `map` answer are already the visible
@@ -5044,12 +5044,16 @@ arm their own.
   The scheduler's state is per core: each core has its running thread, its
   slice and its reschedule flag, its own ready lists and bitmap, its tick's
   next deadline, and its own idle. The riscv32 `virt` board runs the kernel
-  on two harts; every other board, and riscv32's flat profile, on one.
+  on two harts and the ESP32-S3 boards on their two cores; every other
+  board, and riscv32's flat profile, on one.
 - **Core 0 brings the other cores up.** It releases each before it loads root
   and waits for it to say it is up, holding the kernel lock, and prints
   `SOS: core N up` before the console's handover. The wait has no bound: a
   released core says it is up before it waits for the lock, so the wait ends,
-  and one that never starts hangs the boot. A released core sets up its own
+  and one that never starts hangs the boot. (An ESP32-S3 board image also
+  waits, bounded, for the released core to reach its entry, and stops the
+  boot with `SOS: core 1 did not start` if it does not.) A released core sets
+  up its own
   interrupt sources, says it is up, waits for the lock, which the first entry to
   user mode gives back, starts its tick and idles until a thread is placed on
   it. Core 0 takes every device line and serves every Timer (§2.6, §9).
@@ -5082,7 +5086,8 @@ arm their own.
   wake or a level change made on one core for a thread on another is
   compared against that core's running thread: a ready thread above it, or
   any thread made ready on an idle core, raises the core's reschedule flag
-  and sends its reschedule interrupt (riscv32's software interrupt), and the
+  and sends its reschedule interrupt (riscv32's software interrupt, one of
+  the ESP32-S3's software interrupts between its cores), and the
   core switches at its own user-return. A running thread on another core
   whose level is lowered below a ready one there is told the same way. The
   interrupt's service does nothing else; what it asks for is in the flag,
@@ -5099,10 +5104,14 @@ arm their own.
   running user code into the kernel, where its take of the lock finds the
   word set; a core in the kernel acknowledges at its next take of the lock,
   its idle loop's sleep, a preemption point (which parks it holding the
-  lock) or its wait for a retry. On a board of one core there is no other
-  core to signal. On a board that has one, the signal is to be a stop
-  interrupt the other core cannot mask, and the core is to be held in reset
-  where the board can do that.
+  lock) or its wait for a retry. On the ESP32-S3 the signal is a stop
+  interrupt at the core's NMI, which no INTLEVEL masks: the core takes it
+  wherever it is, in user mode or in the kernel, with the lock or without,
+  acknowledges from the interrupt and spins. A core that never came up is
+  sent nothing. Once the wait is over the board holds the core
+  (`hal.hold_core`): on the ESP32-S3 it is stalled, and on the part the APP
+  CPU, if it did not acknowledge, is held in reset as well; on riscv32
+  nothing more is done. On a board of one core there is no other core to signal.
 - **The stop's wait is the one bounded by the clock**, one millisecond per
   core. A host that stalls the other core for longer lets the stop go on
   without its acknowledgement, and the outcome is the same: the stop reads
@@ -6212,15 +6221,12 @@ included, beside the build-emitted region table and its kind column (§5.6,
 - **Thread waitability** (§8). Attaching a thread is a `NotWaitable` fault. A
   supervisor learns a child died by reading `get_status` through the handle it
   holds, or by being woken through an attachment on the same handle.
-- **The second core beyond riscv32** (§7). riscv32's `virt` board runs
-  two harts, with placement, the reschedule interrupt and a tick per core.
-  Not built: the ESP32-S3's and arm64's second core; a kill of a process
-  another core runs that waits for it, a stop that waits for the other
-  core's acknowledgement, and an unmap or revocation that waits for the
-  other core's replay before its memory is reused; Timers and device lines
-  on other cores than core 0; moving a started thread to another core of its
-  set, and placement the kernel chooses; and a cap on which cores a launcher
-  may grant.
+- **The second core beyond riscv32 and the ESP32-S3** (§7). riscv32's
+  `virt` board runs two harts and the ESP32-S3 boards two cores, with
+  placement, the reschedule interrupt and a tick per core. Not built:
+  arm64's second core; Timers and device lines on other cores than core 0;
+  moving a started thread to another core of its set, and placement the
+  kernel chooses; and a cap on which cores a launcher may grant.
 - **`HandlerGroup`** (§10.2): userspace runtime work; a process wires a Waiter
   by hand.
 - **The thread gate** (§10.1). A `Channel.receive` made in thread context,

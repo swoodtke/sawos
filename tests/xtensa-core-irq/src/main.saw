@@ -1,0 +1,106 @@
+// An interrupt-driven driver on core 1 (ABI.md §21b): every device line is
+// core 0's, so a line's enable changed on core 1, by its bind or by an ack,
+// is written into core 0's INTENABLE by core 0 alone, told by its reschedule
+// interrupt.
+//
+// Root maps UART0's window (its one boot record) and starts a thread on core
+// 1, then parks on its join, so core 0 sleeps idle. The thread binds UART0's
+// line, 27, attaches it, and takes `FIRES` fires in turn: each time it sets
+// the UART's transmit-empty enable, which raises the line at once (the FIFO
+// is empty), waits for the fire, clears the enable, so the line falls, and
+// acks from core 1. The next round raises the line only after that ack, so
+// its fire reaches core 0 only if core 0 wrote the ack's re-enable:
+//
+//   SOS coreirq: fire 1 on core 1, line 27
+//   SOS coreirq: fire 2 on core 1, line 27
+//   SOS coreirq: fire 3 on core 1, line 27
+//   SOS coreirq: the line fired 3 times, each acked from core 1
+//
+// The kernel arms no tick, so core 0 wakes only for an interrupt it has
+// enabled or for core 1's reschedule interrupt: a re-enable core 0 never
+// writes, or is never told of, leaves the next wait parked and the case
+// times out.
+
+import sos.{SosStatus, WaitPayload, this_core}
+import sosmain
+
+/// UART0's line, and its interrupt-enable word and transmit-empty bit
+/// (../../hal/xtensa-esp32s3/ABI.md §4b): the interrupt asserts whenever the
+/// enable is set and the transmit FIFO is below its threshold, as it is when
+/// empty.
+static UART0_LINE: UInt = 27
+static UART0_INT_ENA: UInt = 0x6000_000C
+static TXFIFO_EMPTY: UInt32 = 1 << 1
+
+/// The boot record the case's one device row makes: UART0's window.
+static TAG_UART: UInt = 0
+
+static FIRES: UInt = 3
+static IRQ_KEY: UInt = 0x4952
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_UART) else {
+        panic("SOS coreirq: no record under tag {}", TAG_UART)
+    }
+    guard let window = record.take_iomemory() else {
+        panic("SOS coreirq: the record under tag {} is no window", TAG_UART)
+    }
+    let _mapping = try sosmain.context().process().map(iomemory: &window)
+    let top = stack_base() + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+    let t = try sosmain.context().process().thread_create(
+        run: drive, arg: 0, stack_top: top)
+    try t.start(core: 1)
+    let fired = try t.join()
+    print("SOS coreirq: the line fired {} times, each acked from core 1",
+          fired)
+    return
+}
+
+func stack_base() unsafe -> UInt {
+    ((&var STACK) as UnsafePointer<UInt>) as UInt
+}
+
+/// Set or clear UART0's transmit-empty interrupt enable.
+func enable_tx_empty(on: Bool) unsafe {
+    let ena = UnsafeMemory<UInt32, Device>(UART0_INT_ENA)
+    if on {
+        ena.write(ena.read() | TXFIFO_EMPTY)
+    } else {
+        ena.write(ena.read() & ~TXFIFO_EMPTY)
+    }
+}
+
+/// The driver, on core 1: bind, attach, and take `FIRES` fires in turn,
+/// each raised only after the last one's ack. Answers how many it took.
+func drive(arg: UInt) sync -> UInt {
+    let taken = try rounds() catch {
+        print("SOS coreirq: the driver failed: {}", error)
+        return 0
+    }
+    taken
+}
+
+func rounds() sync -> Result<UInt, SosStatus> {
+    let irq = try sosmain.context().system().interrupt_bind(line: UART0_LINE)
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(&irq, IRQ_KEY)
+    var n: UInt = 0
+    while n < FIRES {
+        enable_tx_empty(true)
+        let r = try waiter.wait()
+        let line = match r.what {
+            case Interrupt(line) -> line,
+            case _ -> panic("SOS coreirq: the wait answered no fire"),
+        }
+        enable_tx_empty(false)
+        n = n + 1
+        print("SOS coreirq: fire {} on core {}, line {}", n, this_core(),
+              line)
+        try irq.ack()
+    }
+    return n
+}

@@ -128,10 +128,12 @@ KERNEL_STACK_SIZE = 16K;
  * context, then waits for the kernel lock, sleeps while the core is idle and
  * waits out a retry on it (`kcore.cpu`); the kernel itself runs on the boot
  * stack above, which only the lock's holder uses. ENTRY_STACKS is how many
- * there are, one per core: `CORES` in the board's `lib.saw`. The stack-depth
- * report (`kcore.stackdepth`) holds the size to the deepest use. */
+ * there are, one per core: `ENTRY_STACKS` in the board's `lib.saw`, which is
+ * its `CORES`. Core 1 enters on the second (`boot.S`'s `sos_core1_entry`).
+ * The stack-depth report (`kcore.stackdepth`) holds the size to the deepest
+ * use. */
 ENTRY_STACK_SIZE = 1K;
-ENTRY_STACKS = 1;
+ENTRY_STACKS = 2;
 
 /* Whether `sos_sim_exit` executes `simcall`. The emulator answers it under
  * `-semihosting`; on a board no debugger does, so a board image is linked
@@ -177,7 +179,8 @@ SECTIONS {
     .entry 0x42000408 : { KEEP(*(.entry)) } > FLASH
 
     /* The vectors and the trap path, then every `.iram.text.*` section: the
-     * clock store, the windowed-call stub and the PLL's bring-up; then the
+     * clock store, the windowed-call stub, the PLL's bring-up and core 1's
+     * entry; then the
      * PSRAM's command layer (`mspi.c`, its literal pool ahead of its code).
      * Listed ahead of `.text` so its literal and code wildcards cannot claim
      * them. `boot.S` aligns the table itself to 1 KiB, behind the literals

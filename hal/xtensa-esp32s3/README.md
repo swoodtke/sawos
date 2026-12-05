@@ -20,11 +20,13 @@ kernel/boot.S       the direct-boot entry, the reset path out of the ROM's
                     register window (the watchdogs, the copies, built round
                     `../xtensa-common/kernel/start.inc`'s two macros), the
                     clock store an image at a raised clock makes from IRAM,
-                    the BBPLL's bring-up, and the flash switch's canary and
-                    timed regions in flash
+                    the BBPLL's bring-up, the flash switch's canary and
+                    timed regions in flash, and core 1's entry from the ROM
+                    (ABI.md §21)
 kernel/sink.c       `kernel_fault`, the console's fault report, and
                     `sos_icache_config`, which sets the instruction and data
-                    caches' mode at boot from IRAM (ABI.md §14j)
+                    caches' mode at boot from IRAM (ABI.md §14j) and opens
+                    core 1's buses to them (§21a)
 kernel/mspi.c       the memory-SPI command layer: the octal PSRAM's
                     bring-up, its pads and mode-register commands on SPI1
                     with the flash's chip select held off, SPI0's PSRAM side
@@ -35,9 +37,10 @@ kernel/mspi.c       the memory-SPI command layer: the octal PSRAM's
 kernel/lib.saw      the `hal` module: `xtcore` re-exported, the flash
                     windows, UART0, SYSTIMER, the matrix's base and its
                     timer's route, the memory map, the entropy source, the
-                    clock, the stops `xtcore` reaches by hook, the PSRAM
-                    bring-up's Saw half: its description, the
-                    read-back test and its lines; a no-op `memory_init`,
+                    clock, the second core's start, interrupts, stop and
+                    hold (ABI.md §21), the stops `xtcore` reaches by
+                    hook, the PSRAM bring-up's Saw half: its description,
+                    the read-back test and its lines; a no-op `memory_init`,
                     which the `esp32s3-r8` board's facade
                     (`../xtensa-esp32s3-r8/`) answers with the bring-up; and
                     the flash reads' stop lines

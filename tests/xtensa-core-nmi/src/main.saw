@@ -1,0 +1,54 @@
+// The stop interrupt reaches a core that masks every other (ABI.md §21), for
+// the `s3_core_nmi` case on its harness kernel (`tests/xtensa/core_nmi.saw`).
+// Root starts a thread on core 1 that raises its INTLEVEL to 15 and spins in
+// user mode (`../masked.c`), waits until it has, and parks on its join, so
+// core 0 goes idle, which is where the kernel stops the machine:
+//
+//   SOS corenmi: core 1 spins with its interrupts masked
+//
+// The kernel's lines follow; the thread never ends.
+
+import sos.{SosStatus, Thread}
+import sosmain
+
+extern "C" {
+    func sos_spin_masked(flag: UInt)
+}
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// Set by the thread once its interrupts are masked.
+unsafe static var MASKED: Int = 0
+
+func main() -> Result<Void, SosStatus> {
+    let top = stack_base() + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+    let t = try sosmain.context().process().thread_create(
+        run: spin, arg: 0, stack_top: top)
+    try t.start(core: 1)
+    while not is_masked() {
+    }
+    print("SOS corenmi: core 1 spins with its interrupts masked")
+    let _ = try t.join()
+    return
+}
+
+func stack_base() unsafe -> UInt {
+    ((&var STACK) as UnsafePointer<UInt>) as UInt
+}
+
+/// Whether the thread has masked its interrupts.
+func is_masked() unsafe -> Bool {
+    ((&var MASKED) as UnsafePointer<Atomic<Int>>)[0].load() != 0
+}
+
+/// Where the thread says so.
+func masked_address() unsafe -> UInt {
+    ((&var MASKED) as UnsafePointer<Int>) as UInt
+}
+
+/// Mask this core's interrupts and spin for good.
+func spin(arg: UInt) sync -> UInt {
+    sos_spin_masked(masked_address())
+    0
+}

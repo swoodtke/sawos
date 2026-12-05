@@ -308,17 +308,29 @@ public func retry_wait() unsafe {
 //
 // A stop of the machine stops every other core before it prints or takes a
 // device back. The stopping core claims the stop word with a compare-and-swap,
-// signals each other core, and waits a bounded time for each one's
-// acknowledgement; a core that loses the claim, or finds the word set while it
-// waits for the lock, idles or retries, acknowledges and parks. Every wait a
-// core makes without the lock polls the word, so a stop reaches a core that
-// is not running user code at its next poll.
+// signals each other core, waits a bounded time for each one's
+// acknowledgement, and has the board hold it (`hal.hold_core`); a core that
+// loses the claim, or finds the word set while it waits for the lock, idles
+// or retries, acknowledges and parks. Every wait a core makes without the lock
+// polls the word, so a stop reaches a core that is not running user code at
+// its next poll. A board whose stop signal is an interrupt no core masks
+// acknowledges in its HAL instead, wherever the core is, through the
+// acknowledgement word's exported name.
 
 /// The stopping core plus one, or 0 while the machine runs.
 static STOP: Atomic<Int> = Atomic(0)
 
-/// A bit per core that has acknowledged the stop and parked.
-static STOP_ACKS: Atomic<Int> = Atomic(0)
+/// A bit per core that has acknowledged the stop and parked, read and
+/// written as an atomic (`stop_acks`). It is a plain word with an exported
+/// name, since a board's stop interrupt sets its core's bit from assembly,
+/// with the same compare-and-swap.
+@export("sos_stop_acks")
+unsafe static var STOP_ACKS_WORD: Int = 0
+
+/// The acknowledgement word.
+func stop_acks() unsafe -> UnsafePointer<Atomic<Int>> {
+    (&var STOP_ACKS_WORD) as UnsafePointer<Atomic<Int>>
+}
 
 /// How long a stop waits for a core's acknowledgement before it goes on
 /// without it: the one wait in the kernel bounded by the clock (spec §7).
@@ -332,11 +344,14 @@ static STOP_ACKS: Atomic<Int> = Atomic(0)
 /// section it was in.
 static STOP_WAIT_NS: UInt64 = 1_000_000
 
-/// Claim the stop for this core and stop every other core: signal each, and
-/// wait for its acknowledgement or the bound. A core that already holds the
-/// claim (a stop reached from inside a stop) returns at once, and one that
-/// loses it to another core acknowledges and parks.
-public func stop_other_cores() {
+/// Claim the stop for this core and stop every other core that has come up:
+/// signal each, wait for its acknowledgement or the bound, and have the board
+/// hold it, told whether it acknowledged. A core that already holds the claim
+/// (a stop reached from inside a stop) returns at once, and one that loses it
+/// to another core acknowledges and parks. A core that never came up is in
+/// its HAL's reset path, runs no kernel code, and is sent nothing.
+@export("sos_stop_other_cores")
+public func stop_other_cores() unsafe {
     let me = this_core()
     if not STOP.compare_exchange(0, me + 1) {
         if STOP.load() == me + 1 {
@@ -346,12 +361,12 @@ public func stop_other_cores() {
     }
     var c = 0
     while c < hal.CORES {
-        if c != me {
+        if c != me && core_is_up(c) {
             hal.stop_core(c)
-            let bit = 1 << c
             let deadline = hal.timer_now_ns() + STOP_WAIT_NS
-            while (STOP_ACKS.load() & bit) == 0 && hal.timer_now_ns() < deadline {
+            while not core_stopped(c) && hal.timer_now_ns() < deadline {
             }
+            hal.hold_core(c, core_stopped(c))
         }
         c = c + 1
     }
@@ -370,8 +385,8 @@ public func stop_poll() {
 }
 
 /// Whether core `c` has acknowledged the stop and parked.
-public func core_stopped(c: Int) -> Bool {
-    (STOP_ACKS.load() & (1 << c)) != 0
+public func core_stopped(c: Int) unsafe -> Bool {
+    (stop_acks()[0].load() & (1 << c)) != 0
 }
 
 /// The core holding the kernel lock, or -1 while nobody does.
@@ -410,9 +425,15 @@ extern "C" {
     func sos_stop_asked() -> Never
 }
 
-/// Acknowledge the stop and park this core for good.
-func stop_park() -> Never {
-    let _ = STOP_ACKS.fetch_add(1 << this_core())
+/// Acknowledge the stop and park this core for good. The bit is set by a
+/// compare-and-swap of the whole word, as a board's stop interrupt sets it,
+/// so a core that acknowledges both ways sets it once.
+func stop_park() unsafe -> Never {
+    let bit = 1 << this_core()
+    var seen = stop_acks()[0].load()
+    while not stop_acks()[0].compare_exchange(seen, seen | bit) {
+        seen = stop_acks()[0].load()
+    }
     while {
     }
 }

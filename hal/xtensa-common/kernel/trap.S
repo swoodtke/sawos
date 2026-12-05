@@ -19,7 +19,9 @@
  *      raised is that thread's fault and enters the kernel as one. The kernel
  *      vector takes two things and stops the machine for anything else: the
  *      Alloca exception under `sos_windowed_call`, and the interrupt that ends
- *      the idle `waiti` (4. below). Every other vector stops the machine
+ *      the idle `waiti` (4. below). The NMI vector is the stop interrupt
+ *      another core raises when it stops the machine (`stop_nmi`), which
+ *      acknowledges and spins. Every other vector stops the machine
  *      through `kernel_fault`, which the board's `sink.c` defines. Most of
  *      them mean a kernel bug, but not all: a `break` executed in user mode
  *      reaches the debug vector (0x280) and stops the machine too. Compiled
@@ -43,11 +45,12 @@
  *
  * What a board gives it: the symbols `kernel_fault` (`sink.c`), `kmain`,
  * `ktrap`, `ktrap_retry`, `kidle`, `sos_kernel_enter`, `sos_kernel_leave`,
- * `sos_kernel_idle`, `sos_kernel_retry` and `sos_windowed_call_refused`
- * (the kernel and `lib.saw`); and the linker script's `_stack_top`,
- * `_entry_stacks_bottom` and `ENTRY_STACK_SIZE`. The script places
- * `.text.vectors` first in the memory the vectors run from, then the
- * `.iram.text.*` sections (`../README.md` lists what it must do).
+ * `sos_kernel_idle`, `sos_kernel_retry`, `sos_stop_acks` and
+ * `sos_windowed_call_refused` (the kernel and `lib.saw`); and the linker
+ * script's `_stack_top`, `_entry_stacks_bottom` and `ENTRY_STACK_SIZE`.
+ * The script places `.text.vectors` first in the memory the vectors run
+ * from, then the `.iram.text.*` sections (`../README.md` lists what it
+ * must do).
  *
  * Two stacks (spec §9b). The kernel runs on the one full kernel stack, which
  * only the kernel lock's holder uses; each core has a small entry stack of its
@@ -209,6 +212,8 @@
     .literal .Lvecbase_lit, _vector_base
     .literal .Lidle_resume, sos_idle_resume
     .literal .Lidle_wakes, sos_idle_wakes
+    .literal .Lstop_pcs, sos_stop_pcs
+    .literal .Lstop_acks, sos_stop_acks
 
     /* VECBASE is the table's first byte. The ISA wants it 1 KiB aligned. */
     .align  1024
@@ -324,8 +329,7 @@ _DebugVector:
     j       vec_fatal
     .org    0x2C0
 _NMIVector:
-    movi    a2, 0x2C0               /* NMI */
-    j       vec_fatal
+    j       stop_nmi                /* NMI: another core stops this one */
     .org    0x300
 _KernelExceptionVector:
     wsr     a0, excsave1            /* Kernel: a trap taken with PS.UM = 0 */
@@ -361,6 +365,36 @@ vec_fatal:
     l32r    a0, .Lfault
     callx0  a0
 1:  j       1b
+
+/* The stop interrupt: the NMI, CPU interrupt 14, which another core raises
+ * when it stops the machine (the board's `stop_core`). It is taken wherever
+ * this core is, in user mode or in the kernel at INTLEVEL 15, with or without
+ * the kernel lock, and never returns, so every register is free and no stack
+ * is used: this core records where it was (EPC7, in its word of
+ * `sos_stop_pcs`), sets its bit in the kernel's acknowledgement word
+ * (`sos_stop_acks`, `kcore.cpu`'s) by compare-and-swap, as the kernel's own
+ * acknowledgement does, and spins. The stopping core holds it there.
+ *
+ * It names a0..a3 alone: a thread running windowed code arrives with PS.WOE
+ * set, and only those four raise no window exception. */
+stop_nmi:
+    rsr     a2, prid
+    extui   a2, a2, PRID_APP_BIT, 1
+    l32r    a0, .Lstop_pcs
+    addx4   a0, a2, a0
+    rsr     a3, epc7
+    s32i    a3, a0, 0
+    movi    a3, 1
+    ssl     a2
+    sll     a2, a3                  /* this core's bit */
+    l32r    a0, .Lstop_acks
+1:  l32i    a3, a0, 0
+    wsr     a3, scompare1
+    or      a1, a3, a2
+    s32c1i  a1, a0, 0
+    bne     a1, a3, 1b
+    memw
+2:  j       2b
 
 /* The double exception, DEPC in a0. Neither path resumes the context the
  * exception interrupted, so a0 and a2 are free, and none of its registers is
@@ -400,7 +434,10 @@ kernel_idle_wake:
     rsr     a0, epc1
     l32r    a8, .Lidle_resume
     bne     a0, a8, 1f
+    rsr     a0, prid
+    extui   a0, a0, PRID_APP_BIT, 1
     l32r    a8, .Lidle_wakes
+    addx4   a8, a0, a8
     l32i    a0, a8, 0
     addi    a0, a0, 1
     s32i    a0, a8, 0
@@ -420,7 +457,8 @@ kernel_idle_wake:
  * here, at `sos_idle_resume`, and `kernel_idle_wake` returns to it with
  * INTLEVEL 15 again. A call0 leaf that may lose a8.
  *
- * `sos_idle_wakes` counts the interrupts the wait has taken. */
+ * `sos_idle_wakes` counts the interrupts the wait has taken, a word per
+ * core. */
     .align  4
     .global sos_idle_wait
     .type   sos_idle_wait, @function
@@ -741,11 +779,13 @@ sos_resume_frame:
  * rather than trust what the register holds: a process can write CPENABLE
  * itself, and these run in the kernel, whose FP instructions trap under the
  * same bit. Both leave it set. The load records the area it loaded in
- * `sos_fp_owner_area`, which only it writes: what the FPU holds, whatever
- * CPENABLE says (`lib.saw`'s `fp_trap` reads it through `sos_fp_owner`).
- * All four are call0 leaves; the save, the load and `sos_fp_enable` clobber
- * a3, and the load and `sos_fp_enable` a4 too. f0..f15 hold a thread's
- * state, never the kernel's. */
+ * this core's word of `sos_fp_owner_area`, which only it writes: what this
+ * core's FPU holds, whatever CPENABLE says (`lib.saw`'s `fp_trap` reads it
+ * through `sos_fp_owner`). Each core has an FPU of its own, and a thread is
+ * switched in and out on its own core only.
+ * All four are call0 leaves; each clobbers a3, and the load and
+ * `sos_fp_enable` a4 too. f0..f15 hold a thread's state, never the
+ * kernel's. */
     .equ FP_FCR,        64          /* after f0..f15, at 4 * n */
     .equ FP_FSR,        68
 
@@ -793,6 +833,9 @@ sos_fp_load:
     l32i    a3, a2, FP_FSR
     wur     a3, fsr
     l32r    a4, .Lfp_owner_area
+    rsr     a3, prid
+    extui   a3, a3, PRID_APP_BIT, 1
+    addx4   a4, a3, a4
     s32i    a2, a4, 0
     ret
     .size   sos_fp_load, . - sos_fp_load
@@ -822,6 +865,9 @@ sos_fp_enable:
     .type   sos_fp_owner, @function
 sos_fp_owner:
     l32r    a2, .Lfp_owner_read
+    rsr     a3, prid
+    extui   a3, a3, PRID_APP_BIT, 1
+    addx4   a2, a3, a2
     l32i    a2, a2, 0
     ret
     .size   sos_fp_owner, . - sos_fp_owner
@@ -829,7 +875,7 @@ sos_fp_owner:
     .section .bss.sos_fp_owner_area, "aw", @nobits
     .align  4
 sos_fp_owner_area:
-    .space  4
+    .space  8
 
 /* ---- calling a windowed function from the kernel ------------------------- */
 
@@ -951,5 +997,13 @@ sos_windowed_call_closed:
     .align  4
     .global sos_idle_wakes
 sos_idle_wakes:
-    .space  4
+    .space  8
+
+/* Where each core was when the stop interrupt took it (`stop_nmi`): its EPC7,
+ * 0 until then. */
+    .section .bss.sos_stop_pcs, "aw", @nobits
+    .align  4
+    .global sos_stop_pcs
+sos_stop_pcs:
+    .space  8
 

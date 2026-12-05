@@ -45,6 +45,7 @@ extern "C" {
     func sos_intclear_write(mask: UInt)
     func sos_windowed_call_close()
     func sos_idle_wake_count() -> UInt
+    func sos_stop_pc(core: UInt) -> UInt
 }
 
 // What a stop prints is the board's. The kernel's stop paths end in the
@@ -708,6 +709,12 @@ public func syscall_return(frame_addr: UInt, status: UInt, value: UInt) unsafe {
 // What the board answers: the timer, which is not a matrix source on every
 // board (its CPU interrupt is `matrix_pending_line`'s `skip`), and the
 // seam's own `irq_claim`, `irq_poll` and `irq_line_valid`, which ask it.
+//
+// Each core has an INTENABLE of its own, which only that core can write. A
+// board with a second core routes every device line to core 0 alone, so a
+// device line's enable is core 0's whichever core changes it: one made on
+// another core changes core 0's copy and leaves it to core 0 to write
+// (`device_ints_stale`, `intenable_sync`), which the board tells it to do.
 
 static REGISTER_BYTES: UInt = 4
 static MATRIX_UNROUTED: UInt32 = 6
@@ -733,9 +740,19 @@ unsafe static var LINE_CPU_INT: [UInt8; MATRIX_SOURCES]
 /// none: the other direction of `LINE_CPU_INT`, which a take-back needs.
 unsafe static var ENTRY_LINE: [UInt8; 9]
 
-/// The INTENABLE bits the kernel has set, kept because the register is written
-/// through a C leaf and the claim masks pending bits with it.
-unsafe static var INTENABLE_SHADOW: UInt = 0
+/// How many cores `PRID` tells apart: its bit 13 is the core's number
+/// (`core_id`).
+static PRID_CORES: Int = 2
+
+/// The INTENABLE bits the kernel has set on each core, kept because the
+/// register is written through a C leaf and the claim masks pending bits with
+/// it. Every writer runs in the kernel under the kernel lock.
+unsafe static var INTENABLE_SHADOW: [UInt; PRID_CORES] = [0; PRID_CORES]
+
+/// Whether core 0's INTENABLE lags its copy above: another core changed a
+/// device line's enable, which only core 0 can write (`intenable_sync`).
+/// Written and read under the kernel lock.
+unsafe static var INTENABLE_STALE: Bool = false
 
 /// The controller had nothing to give. Never a real line.
 public static IRQ_NONE: UInt = 0
@@ -753,16 +770,49 @@ public func matrix_route(base: UInt, source: UInt, cpuint: UInt) unsafe {
     map_reg(base, source).write(cpuint as UInt32)
 }
 
-/// Let CPU interrupt `cpuint` reach the core.
+/// Let CPU interrupt `cpuint` reach this core.
 public func cpu_int_enable(cpuint: UInt) unsafe {
-    INTENABLE_SHADOW = INTENABLE_SHADOW | ((1 as UInt) << cpuint)
-    sos_intenable_write(INTENABLE_SHADOW)
+    let me = core_id()
+    INTENABLE_SHADOW[me] = INTENABLE_SHADOW[me] | ((1 as UInt) << cpuint)
+    sos_intenable_write(INTENABLE_SHADOW[me])
 }
 
-/// Stop CPU interrupt `cpuint` reaching the core. It may stay pending.
-func cpu_int_disable(cpuint: UInt) unsafe {
-    INTENABLE_SHADOW = INTENABLE_SHADOW & ~((1 as UInt) << cpuint)
-    sos_intenable_write(INTENABLE_SHADOW)
+/// Set core 0's INTENABLE bits to `bits`, a device line's enable changed:
+/// written at once on core 0, and on another core left for core 0 to write
+/// (`intenable_sync`).
+func device_ints_set(bits: UInt) unsafe {
+    INTENABLE_SHADOW[0] = bits
+    if core_id() == 0 {
+        INTENABLE_STALE = false
+        sos_intenable_write(bits)
+    } else {
+        INTENABLE_STALE = true
+    }
+}
+
+/// Let device CPU interrupt `cpuint` reach core 0.
+func device_int_enable(cpuint: UInt) unsafe {
+    device_ints_set(INTENABLE_SHADOW[0] | ((1 as UInt) << cpuint))
+}
+
+/// Stop device CPU interrupt `cpuint` reaching core 0. It may stay pending.
+func device_int_disable(cpuint: UInt) unsafe {
+    device_ints_set(INTENABLE_SHADOW[0] & ~((1 as UInt) << cpuint))
+}
+
+/// Whether core 0's INTENABLE lags a device line's enable another core
+/// changed. The board tells core 0, whose next claim or poll writes it.
+public func device_ints_stale() unsafe -> Bool {
+    INTENABLE_STALE
+}
+
+/// On core 0: write INTENABLE from its copy if another core changed a device
+/// line's enable since. Under the kernel lock, as every change is.
+public func intenable_sync() unsafe {
+    if INTENABLE_STALE {
+        INTENABLE_STALE = false
+        sos_intenable_write(INTENABLE_SHADOW[0])
+    }
 }
 
 /// Which source up to `max_source` is routed to `cpuint`, or `IRQ_NONE`. The
@@ -779,18 +829,21 @@ func source_of(base: UInt, max_source: UInt, cpuint: UInt) unsafe -> UInt {
     IRQ_NONE
 }
 
-/// The CPU interrupts the core reports pending that the kernel has enabled.
+/// The CPU interrupts this core reports pending that the kernel has enabled
+/// on it.
 public func matrix_pending() unsafe -> UInt {
-    sos_interrupt_read() & INTENABLE_SHADOW
+    sos_interrupt_read() & INTENABLE_SHADOW[core_id()]
 }
 
-/// The lowest pending, enabled device line, or `IRQ_NONE`. INTERRUPT shows a
-/// CPU interrupt pending whether or not it is enabled (ABI.md §6b), so it is
-/// masked with what the kernel enabled, and `skip`, the timer's bit, is left
-/// to the timer's own test.
+/// The lowest pending, enabled device line, or `IRQ_NONE`: core 0's question,
+/// since device lines are routed to core 0 alone. INTERRUPT shows a CPU
+/// interrupt pending whether or not it is enabled (ABI.md §6b), so it is
+/// masked with what the kernel enabled, and `skip`, the bits of the board's
+/// own interrupts (its timer's, and on a board of two cores the other core's
+/// reschedule interrupt's), is left to their own tests.
 public func matrix_pending_line(base: UInt, max_source: UInt,
                                 skip: UInt) unsafe -> UInt {
-    let pending = sos_interrupt_read() & INTENABLE_SHADOW & ~skip
+    let pending = sos_interrupt_read() & INTENABLE_SHADOW[0] & ~skip
     if pending == 0 {
         return IRQ_NONE
     }
@@ -811,7 +864,7 @@ public func matrix_pending_line(base: UInt, max_source: UInt,
 /// No preemption point: one store per source, once, at boot, before anything
 /// can be pending.
 public func matrix_reset(base: UInt, max_source: UInt) unsafe {
-    INTENABLE_SHADOW = 0
+    INTENABLE_SHADOW[core_id()] = 0
     sos_intenable_write(0)
     var source: UInt = 0
     while source <= max_source {
@@ -878,7 +931,7 @@ public func matrix_unmask(base: UInt, line: UInt) unsafe {
         LINE_CPU_INT[line as Int] = cpuint as UInt8
         map_reg(base, line).write(cpuint as UInt32)
     }
-    cpu_int_enable(cpuint)
+    device_int_enable(cpuint)
 }
 
 /// The lowest entry of `DEVICE_CPU_INTS` no line is assigned, or
@@ -904,6 +957,10 @@ func unassigned_entry() unsafe -> UInt {
 /// on the CPU interrupt for its next line to take as a fire. Only when every
 /// masked entry is pending is the lowest of them taken.
 ///
+/// The pending bits are this core's: made on another core than 0, which
+/// takes no device line, the take finds none pending and takes the lowest
+/// masked entry.
+///
 /// That fallback has a cost on the installed emulator (ABI.md §6c). The
 /// line that takes such an entry inherits a CPU interrupt that is still high:
 /// it gets a fire nobody raised, and again after each ack, because it keeps
@@ -920,7 +977,7 @@ func take_back_entry() unsafe -> UInt {
     var entry: UInt = 0
     while entry < DEVICE_CPU_INT_COUNT {
         let bit = (1 as UInt) << (DEVICE_CPU_INTS[entry as Int] as UInt)
-        if (INTENABLE_SHADOW & bit) == 0 {
+        if (INTENABLE_SHADOW[0] & bit) == 0 {
             if (pending & bit) == 0 {
                 return entry
             }
@@ -946,7 +1003,7 @@ func take_back_entry() unsafe -> UInt {
 public func irq_mask(line: UInt) unsafe {
     let cpuint = LINE_CPU_INT[line as Int] as UInt
     if cpuint != 0 {
-        cpu_int_disable(cpuint)
+        device_int_disable(cpuint)
     }
 }
 
@@ -962,10 +1019,16 @@ public func irq_complete(line: UInt) unsafe {
 }
 
 
-/// How many interrupts the idle `waiti` has taken since boot. Each ends one
-/// sleep of `wait_for_irq`; the count wraps.
+/// How many interrupts this core's idle `waiti` has taken since boot. Each
+/// ends one sleep of `wait_for_irq`; the count wraps.
 public func idle_wakes() unsafe -> UInt {
     sos_idle_wake_count()
+}
+
+/// Where core `c` was when the stop interrupt took it (`trap.S`'s
+/// `stop_nmi`, which records its EPC7), or 0 if it has not taken one.
+public func stopped_pc(c: Int) unsafe -> UInt {
+    sos_stop_pc(c as UInt)
 }
 
 
