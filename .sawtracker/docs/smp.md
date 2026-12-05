@@ -702,19 +702,29 @@ U5  M  Opus    The section word per thread (§3): the thread's registration
                depth raised is not faulted; tick off, a High thread woken
                while a Normal sibling is inside a heap window does not
                displace it, and both finish). After U4, before U2.
-U2  L  Opus    riscv32 on two harts: release, msip IPI, per-hart tick, the
-               machine-wide deadlock, kill and doom across cores, the
-               riscv stop, ProcessOp.Cores, ThreadOp.Start's core and the
-               sweep of its callers, CORE_OP, the level-change check, the
-               doomed kill, teardown's spared() and the stop poll on every
-               take, the domain edits' stale replay and retried removal, the
-               builder's `cores` and `core` and the stock root's step;
-               §10's cases, U4's two-core cases among them; spec §2.6,
-               §2.7, §8, §9, §12. After U5.
+U2a L  Opus    riscv32 on two harts, placement and scheduling: release,
+               msip IPI, per-hart tick, per-core lists live, the wake's and
+               the level change's other-core check, the machine-wide
+               deadlock, ProcessOp.Cores, ThreadOp.Start's core and the
+               sweep of its callers, CORE_OP, the builder's `cores` and
+               `core` and the stock root's step, teardown's spared() and
+               the stop poll on every take; cases smp_up, core_place,
+               core_refused, core_threads, core_thread_default,
+               core_parallel, core_wake, core_inherit, core_timer,
+               core_deadlock, core_not_deadlock, core_heap; spec §2.6,
+               §2.7, §8, §12. No case of it kills, stops or unmaps across
+               cores, and every placed process ends by its own threads'
+               exits. After U5.
+U2b L  Opus    Across cores: the doomed kill and its retry, the riscv stop,
+               the domain edits' stale replay and two-pass removal; cases
+               core_kill, core_kill_trap, core_kill_busy, core_kill_exit,
+               core_stop, core_map_grow, core_unmap, core_unmap_remap,
+               core_lock_churn, core_section, core_lock, pktring; spec §8,
+               §9. After U2a.
 U3  L  Opus    The S3: core 1's start, entry and entry stack, the FROM_CPU
                IPIs, TARGET1, the NMI stop, stall and reset hold, the switch
                and PSRAM guards; the smoke's cases; ABI.md's second-core
-               section; the two board stages. After U0 and U2.
+               section; the two board stages. After U0 and U2b.
 ```
 
 ---
