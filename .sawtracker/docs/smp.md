@@ -210,6 +210,31 @@ The waits the design has, each settled:
   - **Two cores killing each other's processes do not deadlock:** a core in
     the retry spin has cleared its `RUNNING_PROCESS`, so the other's kill
     proceeds; the first core then finds its own thread dead (below).
+- **Every end of a process waits the same way, not only `Kill`.** A process
+  also ends itself: `ProcessOp.Exit`, every fault the kernel raises against
+  it (`fault_process`, `end_with_fault`), and a hardware fault. Each reaches
+  `end_process`, and a teardown there while a sibling runs user code on the
+  other core would free memory that core can still reach. So one mechanism
+  serves every end:
+  - **The doom carries the whole end:** its kind (exited, faulted, killed),
+    the code, and the status root reads.
+  - **`end_process` that finds the process running elsewhere** dooms it with
+    that end, IPIs the other core, and leaves through the retry, as `Kill`
+    does.
+  - **Every entry under the lock** (`ktrap` and the retry, just after the
+    dead-current check) pays a pending doom first, so whichever core next
+    holds the lock with the process off every other core ends it; a thread
+    whose core loses that race finds itself torn down. On one core this is
+    a no-op. The same check keeps the other core out of a doomed process's
+    user code, including the returns that skip `pick_next` (an FP trap, a
+    stale-domain fault).
+  - **A killer's retry** answers `Ok` when its own doom ended the target, and
+    `Revoked` when another end came first (an earlier fault, a second
+    killer); the killing thread's slot records the doom it set.
+  - Cases: `core_exit_sibling` and `core_fault_sibling` (a process's thread
+    on core 0 exits it, or faults it, while its sibling spins on core 1; the
+    process ends once, with that end's status, and a second child given the
+    freed range never sees the first's pattern).
 - **A core's current thread can die while the core waits for the lock** (a
   teardown made by the other core after this core cleared `RUNNING_PROCESS`).
   So every lock acquisition, in `ktrap`, the retry and `kidle`, first asks
@@ -452,9 +477,14 @@ stage. The spec says so (§9). Each mechanism, held to that:
     faults; the freed range is reused by a second child whose pattern the
     first never sees). `core_unmap`'s spinner returns to user mode at once
     after every entry, so it is the starvation case the replay count ends.
-    `core_unmap_remap`: the unmapping thread's sibling on core 0 maps a new
-    row at the same address while the unmap waits; the unmap still answers
-    `Ok`, and the new row stays mapped.
+    `core_unmap_remap`: the unmapping thread's sibling on core 1 maps a new
+    row at the freed address. Whether its map lands between the unmap's two
+    passes or after them is a race nothing can order (§10.1), so the case
+    checks what holds either way, that the unmap answers `Ok` and the new
+    row stays mapped, and prints the order without asserting it. A retry
+    that decided the op again is caught by `core_unmap` deterministically
+    (the first pass leaves the Mapping without its row, so a second decision
+    is a fault).
 - **The latency record** carries across: the claim is stamped where the line
   is taken, the stamp at the woken thread's return to user mode on its own
   core [read kernel/core/irq.saw:273-284; kernel/core/sched.saw:173-199]; one
@@ -720,10 +750,11 @@ U2a L  Opus    riscv32 on two harts, placement and scheduling: release,
                pair**: U2a is reviewed and approved with its merge held,
                U2b is built on U2a's commit, and the two are armed together
                once U2b is approved. Main never holds U2a alone.
-U2b L  Opus    Across cores: the doomed kill and its retry, the riscv stop,
+U2b L  Opus    Across cores: every end's doom and its retry, the riscv stop,
                the domain edits' stale replay and two-pass removal; cases
                core_kill, core_kill_trap, core_kill_busy, core_kill_exit,
-               core_stop, core_map_grow, core_unmap, core_unmap_remap,
+               core_exit_sibling, core_fault_sibling, core_stop,
+               core_map_grow, core_unmap, core_unmap_remap,
                core_lock_churn, core_section, core_lock, pktring; spec §8,
                §9. After U2a.
 U3  L  Opus    The S3: core 1's start, entry and entry stack, the FROM_CPU
