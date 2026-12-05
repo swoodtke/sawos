@@ -148,7 +148,10 @@ tools/sosimage/    # the image builder, a hosted Saw package Blade builds: it
                    # builds each process's package through a script of the
                    # process's own (its region and flash slot, the runner's
                    # for a test image, its own for a described one, where it
-                   # measures and places them), compiles a kernel, stitches
+                   # measures and places them; on a board with
+                   # `[cache.icache]` an image begins a per-slot number of
+                   # cache lines into its slot, `stagger_offset`), compiles
+                   # a kernel, stitches
                    # root's image, the child images, the boot region table
                    # and the slab areas an image's limits raise into it and
                    # links it, and on a board with a flash writes the flash

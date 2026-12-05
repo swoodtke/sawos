@@ -2391,6 +2391,21 @@ The kernel's read-only data begins at the end of the slot range, behind every
 slot, so it lies at one offset whatever an image's process count, and a slot
 an image does not use is erased flash.
 
+An image does not begin at its slot's base. The slots are 128 KiB-aligned, so
+images at the slots' bases would put the same function of two processes (the
+`memcpy` both link) at one offset in a cache way, and so in one set of the
+instruction cache (§14j: 4 KiB a way, 128 sets). The image builder moves each
+image up in its slot by `stagger_offset` (`tools/sosimage/src/layout.saw`):
+process `p`, root being 0 and slot `i` being process `i + 1`, begins `p * k`
+cache lines in, where `k` is a way's lines over the board's slots plus one
+(25 lines, 800 bytes, on this board), read from `[cache.icache]`. The process
+is linked for the slot that remains, `SOS_SLOT_BASE` and `SOS_SLOT_LEN` of its
+script, and the kernel's section for the image begins there, so the loader
+finds the header at the moved address. The offset depends on the slot, not on
+how many processes the image has, so adding a process moves no other. An image
+that no longer fits what remains of its slot is refused, naming the process
+and its size. A board with no `[cache.icache]` moves nothing.
+
 A process's region is the RAM it takes: on this board, where code and
 read-only data stay in flash, its writable segment (`.data`, `.bss`, the
 arena) rounded up to 16 bytes, with the 16 KiB stack on top. That is the
@@ -2415,6 +2430,7 @@ through, links to that packing:
 ```
 slot + 0x60          code and literal pools, R+X: linked at the slot's
                      instruction-window address plus 0x60, used in place
+                     (the slot being what the stagger leaves of it)
 right behind it      read-only data, R: linked at the data-window address of
                      its own bytes, used in place
 the region's base    .data, .bss, the arena, R+W: DRAM, copied

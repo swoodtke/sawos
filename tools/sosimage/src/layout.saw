@@ -23,13 +23,20 @@
 //! - process `i`'s slot is the board's slot `i`: `count` slots of equal length
 //!   from the slot range's base (`child_slots`).
 //!
+//! On a board whose flash code runs through a cache (`[cache.icache]`), a
+//! process's image does not begin at its slot's base: `stagger_offset` moves
+//! it up by a multiple of the cache line that depends on which slot the
+//! process has, so the same function in two processes falls in different sets
+//! (`staggered`). The process is linked for the slot that remains, and the
+//! kernel's section for the image begins there too.
+//!
 //! On an in-place board the kernel's script INCLUDEs `image_slots.ld`, which
 //! the builder writes for each image (`image_slots`): root's slot, a section
 //! for each child's slot, and `DROM_FLASH`, where the kernel's read-only data
 //! goes, the end of the board's slot range, so it lies behind every slot
 //! whatever the image's process count.
 
-import sosimage.board.{Board, Span}
+import sosimage.board.{Board, CacheSpec, Span}
 import sosimage.failure.{BuildError}
 import sosimage.flash.{LoadSegment}
 import sosimage.hex.{hex}
@@ -240,6 +247,48 @@ public func child_slots(slots: Span, count: Int, children: Int,
         i = i + 1
     }
     move out
+}
+
+/// The bytes a process's image is moved up in its slot, so that the processes
+/// of a board with `processes` slots in all (root's and each child's) begin
+/// in different sets of `cache`. A cache way is `len / ways` bytes, and an
+/// address maps to the set its offset in a way names, so the offsets that
+/// matter are those modulo the way. Process `index` (root is 0, child `i` is
+/// `i + 1`) is moved up by `index * k` lines, `k` being the way's lines over
+/// `processes`: the starts are spread evenly across the way, and the largest
+/// offset is less than a way. Every offset is a whole number of lines, so an
+/// image keeps the alignment it has at a slot's base. More processes than
+/// lines in a way leave `k` at 0, and nothing is moved.
+public func stagger_offset(index: Int, processes: Int, cache: &CacheSpec) -> UInt64 {
+    let way_lines = cache.len / cache.ways / cache.line
+    let k = way_lines / (processes as UInt64)
+    return (index as UInt64) * k * cache.line
+}
+
+/// `slot` with its first `offset` bytes taken off: where the process
+/// `process`, which `stagger_offset` moves up by `offset`, is linked and its
+/// image is placed. A slot no longer than the offset is refused, naming both.
+public func staggered(slot: Span, offset: UInt64,
+                      process: String) -> Result<Span, BuildError> {
+    if offset >= slot.len {
+        return BuildError(message: "the process {process}'s slot is {hex(slot.len)} bytes, and staggering its code in the cache moves its image up {hex(offset)}: no room is left for it")
+    }
+    return Span(base: slot.base + offset, len: slot.len - offset)
+}
+
+/// Which process `slot` is of a board's flash: 0 for `root_slot`, and
+/// `i + 1` for slot `i` of the `count` equal slots in `slots`. A span that is
+/// none of them is no process's slot of the board, and has no index.
+public func slot_index(root_slot: Span, slots: Span, count: Int, slot: Span) -> Int? {
+    if slot.base == root_slot.base && slot.len == root_slot.len {
+        return 0
+    }
+    let len = slots.len / (count as UInt64)
+    if slot.len == len && slot.base >= slots.base && (slot.base - slots.base) % len == 0 &&
+       slot.base < slots.base + slots.len {
+        return ((slot.base - slots.base) / len) as Int + 1
+    }
+    return None
 }
 
 /// The board's flash windows, the two bus addresses its flash is mapped at:

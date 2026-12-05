@@ -9,9 +9,12 @@
  *   SOS_FLASH_IBUS   where the board maps the flash for instructions: the
  *                    board's `[flash] ibus` base
  *   SOS_FLASH_DBUS   where it maps the flash for data: `[flash] dbus`
- *   SOS_SLOT_BASE    the flash offset of the process's slot, where the
- *                    kernel's script puts its image (`image_slots.ld`)
- *   SOS_SLOT_LEN     the slot's length
+ *   SOS_SLOT_BASE    the flash offset where the process's image begins, where
+ *                    the kernel's script puts it (`image_slots.ld`): its
+ *                    slot's base, moved up on a board whose flash code runs
+ *                    through a cache, so that processes' code begins in
+ *                    different cache sets (`stagger_offset`)
+ *   SOS_SLOT_LEN     the length from there to the slot's end
  *   SOS_REGION_BASE  where its writable segment loads, in DRAM
  *   SOS_REGION_LEN   the region's length, its stack included
  *   SOS_STACK_LEN    the stack at the region's top, which the kernel grants

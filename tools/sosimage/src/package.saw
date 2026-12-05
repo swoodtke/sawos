@@ -47,7 +47,7 @@ import std.path.{Path}
 import std.json.{JsonValue}
 import toml.{TomlDoc, TomlPosition}
 import sosimage.board.{Span}
-import sosimage.build.{ensure_directory}
+import sosimage.build.{ensure_directory, stagger_slot}
 import sosimage.failure.{BuildError}
 import sosimage.fields.{Fields}
 import sosimage.hex.{hex}
@@ -244,7 +244,10 @@ public func write_input(out: String, name: String, input: String,
 }
 
 /// Builds the package in `package` as the process `name` placed at `p`, into
-/// `out` (the module's header lays the directory out), with `extras`. The
+/// `out` (the module's header lays the directory out), with `extras`. In a
+/// flash slot, the process is linked for the part of the slot that remains
+/// after the stagger (`sosimage.build.stagger_slot`), and a link that fails
+/// for want of that room is refused naming the image's bytes. The
 /// image a previous build left is removed first, so a build that fails
 /// leaves none to be taken for this one's.
 public func build_process(profile: &Profile, name: String, package: String, out: String,
@@ -264,7 +267,11 @@ public func build_process(profile: &Profile, name: String, package: String, out:
     if let layout = profile.flash {
         windows = FlashWindows(ibus: layout.instruction_window, dbus: layout.data_window)
     }
-    let lines = try process_script(name, &p, windows, extras.arena, script_named)
+    var placed = Placement(region: p.region, stack: p.stack, slot: None)
+    if let slot = p.slot {
+        placed.slot = try stagger_slot(&profile, slot, name)
+    }
+    let lines = try process_script(name, &placed, windows, extras.arena, script_named)
     try write_lines(script, &lines)
     let image = "{at}/{name}.sosimg"
     if File.exists(Path(s: image)) {
@@ -296,7 +303,33 @@ public func build_process(profile: &Profile, name: String, package: String, out:
         try! argv.push("{module.name}={module.dir}")
         m = m + 1
     }
-    try run_tool(&argv)
+    try run_tool(&argv) catch {
+        // Whether the stagger is what the link lacks room for: the same link
+        // in the whole slot, whose image is then measured.
+        let refused_link = error.message
+        guard let slot = p.slot else {
+            return BuildError(message: refused_link)
+        }
+        let kept = placed.slot!
+        if kept.base == slot.base {
+            return BuildError(message: refused_link)
+        }
+        var whole = Placement(region: p.region, stack: p.stack, slot: slot)
+        let whole_lines = try process_script(name, &whole, windows, extras.arena, script_named)
+        try write_lines(script, &whole_lines)
+        try run_tool(&argv) catch {
+            return BuildError(message: refused_link)
+        }
+        let tried = "{blade_out}/{pkg}.sosimg"
+        if not File.exists(Path(s: tried)) {
+            return BuildError(message: refused_link)
+        }
+        let bytes = (try read_file(tried)).len()
+        try File.remove(Path(s: tried)) catch {
+            return BuildError(message: "could not remove the measured image {tried}: {error}")
+        }
+        return BuildError(message: "the process {name}'s image is {bytes} bytes, and its slot, {hex(slot.len)} bytes at {hex(slot.base)}, has {hex(kept.len)} left after its code is staggered {hex(kept.base - slot.base)} bytes in the cache")
+    }
     let made = "{blade_out}/{pkg}.sosimg"
     if not File.exists(Path(s: made)) {
         return BuildError(message: "Blade built {dir} as the process {name} and left no {made}")

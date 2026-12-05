@@ -5,12 +5,12 @@ import std.directory.{Directory}
 import std.path.{Path}
 import sosimage.failure.{BuildError}
 import sosimage.flash.{check_in_place, elf_symbol_sizes, elf_symbols, flash_image}
-import sosimage.board.{Board}
+import sosimage.board.{Board, Span}
 import sosimage.hotiram.{HotPlan, hot_report, plan_hot}
 import sosimage.image.{BLOB_ALIGN, ImageSpec}
 import sosimage.profile.{Profile}
 import sosimage.kernel.{KernelFacts}
-import sosimage.layout.{child_slots, image_slots}
+import sosimage.layout.{child_slots, image_slots, slot_index, stagger_offset, staggered}
 import sosimage.limits.{SlabPlan, plan_limits}
 import sosimage.regions.{area_assembly, check_slab_region, encode_block,
                          encode_table, table_assembly}
@@ -118,7 +118,12 @@ public func link(profile: &Profile, spec: &ImageSpec) -> Result<Linked, BuildErr
     try ensure_directory(spec.staging)
     if let layout = profile.flash {
         let children = if spec.child_asm.is_empty() { spec.children.len() } else { 1 }
-        let slots = try child_slots(layout.slots, layout.slot_count, children, spec.name)
+        var slots = try child_slots(layout.slots, layout.slot_count, children, spec.name)
+        var s = 0
+        while s < slots.len() {
+            slots[s] = try stagger_slot(&profile, slots.get(s)!, "child {s}")
+            s = s + 1
+        }
         let (symbols, sections) = image_slots(layout.root_slot, &slots,
                                               layout.slots.base + layout.slots.len)
         try write_lines("{spec.staging}/image_slots.ld", &symbols)
@@ -209,6 +214,33 @@ public func link(profile: &Profile, spec: &ImageSpec) -> Result<Linked, BuildErr
     try write_file(wanted.output, made.image)
     return Linked(elf: spec.output, flash: wanted.output, used: made.used, end: made.end,
                   hot: move hot_lines)
+}
+
+/// The part of `slot`, a flash slot of the profile's board, a process's image
+/// takes: the whole slot on a board whose flash code has no cache, and the
+/// slot less `stagger_offset` bytes on one that has (the profile's `hot`
+/// board states it in `[cache.icache]`). `process` names the process in a
+/// refusal, and the process's slot decides its offset (`slot_index`), so a
+/// process's script and the kernel's section for its image agree. A span that
+/// is no slot of the board is returned as it is: the placement's own checks
+/// refuse it.
+public func stagger_slot(profile: &Profile, slot: Span,
+                         process: String) -> Result<Span, BuildError> {
+    guard let layout = profile.flash else {
+        return slot
+    }
+    if profile.hot_board.is_empty() {
+        return slot
+    }
+    let board = try Board.parse(try read_text(profile.hot_board), profile.hot_board)
+    if not board.has_cache {
+        return slot
+    }
+    guard let index = slot_index(layout.root_slot, layout.slots, layout.slot_count, slot) else {
+        return slot
+    }
+    let offset = stagger_offset(index, layout.slot_count + 1, &board.icache)
+    return try staggered(slot, offset, process)
 }
 
 /// The hot path of the kernel linked from `objects`, planned for the board the
