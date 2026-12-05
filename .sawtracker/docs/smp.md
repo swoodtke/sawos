@@ -228,13 +228,19 @@ The waits the design has, each settled:
     a no-op. The same check keeps the other core out of a doomed process's
     user code, including the returns that skip `pick_next` (an FP trap, a
     stale-domain fault).
+  - **The first doom wins.** A doom is set once, under the lock; a later end
+    of a process already doomed records nothing. So root's status and the
+    death line are the first end's.
   - **A killer's retry** answers `Ok` when its own doom ended the target, and
     `Revoked` when another end came first (an earlier fault, a second
     killer); the killing thread's slot records the doom it set.
   - Cases: `core_exit_sibling` and `core_fault_sibling` (a process's thread
     on core 0 exits it, or faults it, while its sibling spins on core 1; the
     process ends once, with that end's status, and a second child given the
-    freed range never sees the first's pattern).
+    freed range never sees the first's pattern), and `core_two_ends` (two
+    siblings, one on each core, end the process with different exit codes
+    at once: it ends once, and root's status and the death line name the
+    same end, whichever it was; which one is printed and not asserted).
 - **A core's current thread can die while the core waits for the lock** (a
   teardown made by the other core after this core cleared `RUNNING_PROCESS`).
   So every lock acquisition, in `ktrap`, the retry and `kidle`, first asks
@@ -753,7 +759,8 @@ U2a L  Opus    riscv32 on two harts, placement and scheduling: release,
 U2b L  Opus    Across cores: every end's doom and its retry, the riscv stop,
                the domain edits' stale replay and two-pass removal; cases
                core_kill, core_kill_trap, core_kill_busy, core_kill_exit,
-               core_exit_sibling, core_fault_sibling, core_stop,
+               core_exit_sibling, core_fault_sibling, core_two_ends,
+               core_stop,
                core_map_grow, core_unmap, core_unmap_remap,
                core_lock_churn, core_section, core_lock, pktring; spec §8,
                §9. After U2a.
