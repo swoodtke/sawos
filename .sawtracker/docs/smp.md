@@ -15,8 +15,8 @@ unit of placement.**
   fixed for its life in this stage; moving a started thread is on the later
   list (§11).
 - **Two threads of one process can run at once from the first two-core
-  stage,** so §3's hardening (U4) is no longer beside U2: it lands before U2
-  (§10). The core set is the boundary a launcher controls; which core of the
+  stage,** so §3's hardening (U4, U5) is no longer beside U2: it lands
+  before U2 (§10). The core set is the boundary a launcher controls; which core of the
   set a thread runs on is the process's own choice, and not a protection.
 
 **Changes in revision 3**, from the owner's rulings (SO-170):
@@ -278,46 +278,71 @@ Threads of one process run on two cores at once whenever their process's
 set holds both and its threads are placed apart, from the first two-core
 stage. The spec says so (§9). Each mechanism, held to that:
 
-- **The section word is preemption deferral, never mutual exclusion.** Its
-  rule, "while the depth is nonzero no thread of the process runs but the
-  holder" [read spec.md:4123-4136], becomes: while the depth is nonzero the
-  scheduler does not *start* a sibling in the holder's place; a sibling
-  already running on another core runs on. The spec says data a section
-  covers is protected by a real lock as well. The runtime already does that:
-  its heap windows are `SpinLock` windows inside the section [read
-  rt/common/src/lib.saw:371-387; PS:844-847]. What changes is the comment's
-  claim that no in-process contention is left to spin on, which is true only
-  on one core. `SectionHeld` keeps its meaning.
-- **The inheritance lock, two threads of one process on two cores.** Its
-  no-lost-wake argument today is "the kernel reads `owner` and parks in one
-  trap with interrupts masked" [read PS:673-678], which another core
-  executing the give does not respect: the waiter's core reads `owner` = H;
-  H's core swaps `owner` to 0 and loads `waiters`, still 0; the waiter writes
-  `waiters` and parks, and no one wakes it. It becomes futex-like:
-  - **`LOCK_WAIT_OP`** writes `waiters` nonzero first, fences, then reads
-    `owner`: zero answers `Ok` without parking (step 2's answer, decided
-    later); otherwise it parks naming the holder it read. All of it is under
-    the big lock.
-  - **The give** is a compare-and-swap of `owner` to 0 followed by a load of
-    `waiters`, sequentially consistent (a fence between them where the
-    target's compare-and-swap does not order a later load).
-  - Either the waiter's store comes before the giver's load, so the giver
-    traps to `LOCK_WAKE_OP`, which needs the big lock and so finds the waiter
-    parked; or the giver's load came first, so its swap did too, and the
-    waiter's read finds `owner` changed.
+- **The section word is per thread, and is preemption deferral, never
+  mutual exclusion.** Today it is one word per process [read
+  kernel/abi/src/ops.saw:534, `ProcessOp.SectionWord`], and the kernel
+  takes whichever thread is running as its holder [read
+  kernel/core/sched.saw:466-470, 545-621]. On two cores that is wrong: a
+  thread that parks while a sibling on the other core is inside a window
+  would be faulted `SectionHeld` [read kernel/core/dispatch.saw:6625-6627,
+  2394], and `section_displaces` could re-record a sibling as the holder or
+  move a ready holder to the other core. So:
+  - **Each thread registers its own section pair** (the depth and the
+    pending flag), as it registers its wait word [read
+    kernel/abi/src/ops.saw:209]: a no-handle op of the calling thread
+    replaces `ProcessOp.SectionWord`, and `sos`'s registration and the
+    runtime's `window_open` use the running thread's pair.
+  - **Deferral is per thread:** a preemption of a thread whose own depth is
+    nonzero is deferred to its leave, and the scheduler starts no sibling in
+    its place on its core; a sibling running on the other core runs on.
+  - **`SectionHeld` keeps its meaning:** a park or an exit is faulted when
+    the parking or exiting thread's own depth is nonzero, never a
+    sibling's.
+  - **A thread with no registered pair** runs its windows undeferred; the
+    `SpinLock` inside each window still excludes, so this costs only time.
+  - The spec says data a section covers is under a real lock as well. The
+    runtime already does that: its heap windows are `SpinLock` windows
+    inside the section [read rt/common/src/lib.saw:371-387; PS:844-847].
+    The comment's claim that no in-process contention is left to spin on,
+    true only on one core, goes.
+- **The inheritance lock, two threads of one process on two cores.** The
+  lock is one word, the holder's ID with `LOCK_WAITERS_BIT` [read spec.md
+  §7's lock text], and both sides change it only by a sequentially
+  consistent compare-and-swap:
+  - **The wait** sets the waiters bit by a compare-and-swap that expects the
+    holder it read [read kernel/core/dispatch.saw:2509-2525,
+    kernel/core/process.saw:1015-1024]; a failed swap re-reads the word.
+    It parks naming that holder, under the big lock.
+  - **The give** swaps the giver's own ID, without the bit, to 0 [read
+    kernel/sysapi/src/exec.saw:719-753; rt/common/src/lib.saw:621-626];
+    a failed swap means the bit is set, and the giver traps to
+    `LOCK_HAND_OFF_OP`, which needs the big lock and so finds the waiter
+    parked.
+  - **No wake is lost:** both are read-modify-writes of one location, so
+    the word's coherence orders them, and no fence is needed. Either the
+    bit was set first, and the give's swap fails, or the give came first,
+    and the wait's swap fails on the changed word. The code is already in
+    this form on every architecture; the spec's text and the comments say
+    so.
   - **Step 4's `Running` holder** [read PS:630-634] is today always the
     caller; on two cores it can be a sibling running elsewhere, and it is
     raised like a ready one. A raise or a lowering of a thread on the other
     core goes through §4's level-change check, so the raised holder runs.
-  - `LOCK_WAKE_OP`'s write of `waiters` to zero stays under the big lock, as
-    every kernel write of it is; only the user's load races.
+  - `LOCK_HAND_OFF_OP`'s writes of the word stay under the big lock, as
+    every kernel write of it is; only the user's swaps race, and they are
+    the swaps above.
 - **The runtime and drivers.** Code written for one core, found by reading
   for the assumption:
   - `drivers/pktring`: "the kernel is uniprocessor and every shared access is
     volatile, so the peer sees the stores in program order" [read
     drivers/pktring/src/lib.saw:42-45]. Two processes on two cores share a
     ring even in this stage, so the head and tail advances become release
-    stores and their reads acquire loads.
+    stores and their reads acquire loads. Saw's one atomic is
+    `Atomic<Int>`, the machine word, sequentially consistent, which is
+    both. So the four index words widen to the machine word, each an
+    `Atomic<Int>`: the layout's offsets follow the word size, which both
+    sides of a ring share (they run on one machine), and the `Shared` trait
+    gains an index load and store that the hosted fakes implement.
   - `kernel/sysapi/src/floor.saw`'s `SYSTEM_HANDLE` rests on "spec §7's
     uniprocessor argument" [read kernel/sysapi/src/floor.saw:1530-1533]; it
     is written before any second thread exists, and the kernel lock orders
@@ -542,9 +567,10 @@ release, then `secondary_main`.
   machine-wide deadlock; **a launcher grants a process its cores, each thread
   runs on one of them, and threads of one process may run at once**; nothing
   above relies on them not.
-- §7's section word: preemption deferral, not mutual exclusion; data it
-  covers is under a real lock too (§3).
-- §7's inheritance lock: the wait's order and the give's ordering (§3).
+- §7's section word: per thread; preemption deferral, not mutual exclusion;
+  data it covers is under a real lock too (§3).
+- §7's inheritance lock: one compare-and-swap on each side, so no fence
+  (§3).
 - §8: kill and doom across cores (§2.3). §9: the IPI and the stop. §9b: the
   lock. §2.6: core 0's comparator carries every Timer, each core its tick.
   §2.7: `ProcessOp.Cores`, `ThreadOp.Start`'s core, `CORE_OP`. §11: the
@@ -604,14 +630,20 @@ U1  L  Opus    The lock, the shared stack and entry stacks, per-core state
                of pick_next, RUNNING_PROCESS, the dead-current check, the
                retry, the stop word; spec §7, §9b. No transcript changes.
                After SO-148's lock and runtime-locks units.
-U4  M  Opus    Full-SMP soundness: the section's spec text, the inheritance
-               lock's wait order and give ordering (U1 found the code
-               already in the order §3 states; U4 holds the spec and
-               comments to it), pktring's release and
+U4  M  Opus    Full-SMP soundness: the inheritance lock's spec text and
+               comments (the code already holds, §3), pktring's machine-
+               word indices, and
                acquire, the runtime heap's locks under real contention, and
                the audit of one-core comments in rt/, drivers/ and the
-               kernel. After U1, before U2: from U2 on, two threads of one
-               process can run at once. Its two-core cases come with U2.
+               kernel, leaving the section's to U5. After U1, before U2:
+               from U2 on, two threads of one process can run at once. Its
+               two-core cases come with U2.
+U5  M  Opus    The section word per thread (§3): the thread's registration
+               op in place of ProcessOp.SectionWord, sos and the runtime's
+               window_open on the running thread's pair, per-thread
+               deferral and SectionHeld, the section's spec text and
+               comments; one-core cases for each (a park with a sibling's
+               depth raised is not faulted). After U4, before U2.
 U2  L  Opus    riscv32 on two harts: release, msip IPI, per-hart tick, the
                machine-wide deadlock, kill and doom across cores, the
                riscv stop, ProcessOp.Cores, ThreadOp.Start's core and the
@@ -620,7 +652,7 @@ U2  L  Opus    riscv32 on two harts: release, msip IPI, per-hart tick, the
                take, the builder's `cores` and `core` and the stock root's
                step;
                §10's cases, U4's two-core cases among them; spec §2.6,
-               §2.7, §8, §9, §12. After U4.
+               §2.7, §8, §9, §12. After U5.
 U3  L  Opus    The S3: core 1's start, entry and entry stack, the FROM_CPU
                IPIs, TARGET1, the NMI stop, stall and reset hold, the switch
                and PSRAM guards; the smoke's cases; ABI.md's second-core
