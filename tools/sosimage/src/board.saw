@@ -7,6 +7,7 @@
 //!     [board]
 //!     name = "riscv32-virt"              the name an image's `board` gives
 //!     triple = "riscv32-unknown-none-elf"
+//!     cpu = "esp32"                      optional: sawc's --target-cpu
 //!     tier = "isolated"                  or "flat"
 //!     hal = "hal/riscv32"                this file's directory, in the tree
 //!     placement = "copied"               or "in-place", "translated"
@@ -33,6 +34,7 @@
 //!     chip = "esp32s3"                   the part, as esptool names it
 //!     base = 0x0                         the part's flash
 //!     len = 0x40_0000
+//!     boot = { format = "direct", magic-at = 0x400 }
 //!     ibus = { base = 0x4200_0000, len = 0x200_0000 }
 //!     dbus = { base = 0x3C00_0000, len = 0x200_0000 }
 //!     root-slot = { base = 0x10_0000, len = 0x8_0000 }
@@ -107,6 +109,20 @@
 //! `ICACHE_BYTES`, `ICACHE_WAYS` and `ICACHE_LINE`, and the gather's block is
 //! held to `len` and counted by set (`sosimage.hotiram`).
 //!
+//! `[board] cpu` is the processor sawc compiles the kernel for, held to a
+//! `-mcpu=` of `cflags` and, against the profile, to its `target_cpu` and to
+//! the `cpu` line `sawc tools --target-cpu` prints; a board that states none
+//! is built for the triple's default.
+//!
+//! `[flash] boot` says how the part's ROM starts the image. `direct` has the
+//! ROM read a word at `magic-at`. `esptool` has it load an image of its own
+//! format from flash offset `at`, whose header names `chip-id`, the flash
+//! `mode` (`qio`, `qout`, `dio` or `dout`) and `speed` (`40m`, `26m`, `20m`
+//! or `80m`), the size being the flash's `len`; `at` lies below root's slot
+//! and the slot range. `ibus` and `dbus` each state their own `len`, which the
+//! profile's `instruction_bytes` and `data_bytes` must match
+//! (`sosimage.flash` says how the segments are written).
+//!
 //! A RAM range's `atomics` states that the processor's word atomics work on
 //! its bytes. A process's region and a heap's pool take only such a range:
 //! the region holds the runtime's own atomic words, its locks and its heap
@@ -135,6 +151,12 @@
 //! kernel range, or a kernel range that is slow; two RAM ranges sharing
 //! bytes; a `[ram.default]` naming a range that is not a process range;
 //! `[flash]` on a board that is not in-place, or its absence on one that is;
+//! a `cpu` that `cflags` has no `-mcpu=` for; a `boot` that is not a table, has
+//! a format other than `direct` or `esptool`, a key its format does not take,
+//! a `magic-at` whose word is not inside the flash, an `at` off a 4-byte
+//! boundary, without room for the header, or not below root's slot and the slot
+//! range, a `chip-id` over 16 bits, or a mode or speed (with the flash's
+//! length) a header has no byte for;
 //! a slot range its count does not divide, a slot range outside the flash, or
 //! root's slot and the slot range sharing flash;
 //! a type no device has; a board input named by two types; a device's input
@@ -154,6 +176,7 @@
 
 import std.path.{Path}
 import toml.{TomlKind, TomlPosition, TomlTable}
+import sosimage.esptool.{mode_byte, mode_words, size_speed_byte, speed_words}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
 import sosimage.rules.{
@@ -226,6 +249,22 @@ public struct Span {
     len: UInt64
 }
 
+/// How the part's ROM starts the flash image: by a word the ROM finds at an
+/// offset (`direct`), or by an image in the ROM loader's format written at an
+/// offset (`esptool`).
+public struct BootSpec {
+    /// `format = "esptool"`; `direct` otherwise.
+    esptool: Bool
+    /// `direct`: where the ROM reads its word.
+    magic_at: UInt64
+    /// `esptool`: where the image is written, the chip its header names, and
+    /// the flash mode and speed it states (`sosimage.esptool`).
+    at: UInt64
+    chip_id: UInt64
+    mode: String
+    speed: String
+}
+
 /// An in-place board's flash: the part's, the two bus windows over it,
 /// root's slot, and the slots the other processes' images take. `chip` is
 /// the part, as the flashing tool's `--chip` names it.
@@ -233,6 +272,7 @@ public struct FlashSpec {
     chip: String
     base: UInt64
     len: UInt64
+    boot: BootSpec
     ibus: Span
     dbus: Span
     root_slot: Span
@@ -442,6 +482,9 @@ public struct Board {
     cflags: Vector<String>
     /// `cores`: how many cores the kernel runs on.
     cores: Int
+    /// `[board] cpu`, the processor sawc's `--target-cpu` is given, or "" for
+    /// the triple's default.
+    cpu: String
     program: String
     args: Vector<String>
     /// The triple's machine word, in bytes.
@@ -510,6 +553,7 @@ struct Head {
     modules: Vector<String>
     cflags: Vector<String>
     cores: Int
+    cpu: String
     placement_at: TomlPosition
 }
 
@@ -556,7 +600,7 @@ extension Board {
         try require_table(&root, "board", file)
         var head = Head(name: "", triple: "", word: 0, tier: "", hal: "", placement: "",
                         modules: Vector<String>(), cflags: Vector<String>(),
-                        cores: 1, placement_at: root.defined_at())
+                        cores: 1, cpu: "", placement_at: root.defined_at())
         if let b = root.table("board") {
             head = try read_head(&b, file)
         }
@@ -696,7 +740,8 @@ extension Board {
         return Board(file: file, dir: dir, name: head.name, triple: head.triple,
                      tier: head.tier, hal: head.hal, placement: head.placement,
                      modules: head.modules.copy(), cflags: head.cflags.copy(),
-                     cores: head.cores, program: program, args: move args, word: word,
+                     cores: head.cores, cpu: head.cpu, program: program,
+                     args: move args, word: word,
                      ram: ram.ranges.copy(), default_process: ram.process,
                      default_pool: ram.pool, flash: flash,
                      type_inputs: move type_inputs, devices: devices.devices.copy(),
@@ -1359,7 +1404,7 @@ func read_member(m: &TomlTable, device: String, name: String, array: Bool, len: 
 
 /// An in-place board's `[flash]`.
 func read_flash(f: &TomlTable, word: Int, file: String) -> Result<FlashSpec, BuildError> {
-    let flash_keys: Vector<String> = ["chip", "base", "len", "ibus", "dbus", "root-slot", "slots"]
+    let flash_keys: Vector<String> = ["chip", "base", "len", "boot", "ibus", "dbus", "root-slot", "slots"]
     try only_keys(&f, &flash_keys, file, "[flash]")
     let chip = try text(&f, "chip", file)
     let base = try size(&f, "base", word, file, "[flash]")
@@ -1383,8 +1428,74 @@ func read_flash(f: &TomlTable, word: Int, file: String) -> Result<FlashSpec, Bui
         return refused(file, where_is(&f, "slots"),
                        "`slots` in [flash] ({hex(slots.base)} for {hex(slots.len)} bytes) and `root-slot` ({hex(root_slot.base)} for {hex(root_slot.len)} bytes) share flash: each image has a slot of its own")
     }
-    return FlashSpec(chip: chip, base: base, len: len, ibus: ibus, dbus: dbus, root_slot: root_slot,
-                     slots: slots, slot_count: slot_count)
+    let boot = try read_boot(&f, len, root_slot, slots, word, file)
+    return FlashSpec(chip: chip, base: base, len: len, boot: boot, ibus: ibus, dbus: dbus,
+                     root_slot: root_slot, slots: slots, slot_count: slot_count)
+}
+
+/// The bytes of an esptool image's header and of the direct-boot word, which
+/// the ROM must find inside the flash.
+static ESPTOOL_HEADER_BYTES: UInt64 = 24
+static MAGIC_BYTES: UInt64 = 8
+/// An esptool image's header names the chip in 16 bits.
+static CHIP_ID_MAX: UInt64 = 0xFFFF
+
+/// `boot` in `[flash]`: `{ format = "direct", magic-at = OFFSET }` or
+/// `{ format = "esptool", at = OFFSET, chip-id = N, mode = "dio", speed =
+/// "40m" }`.
+func read_boot(f: &TomlTable, flash_len: UInt64, root_slot: Span, slots: Span, word: Int,
+               file: String) -> Result<BootSpec, BuildError> {
+    try require_table(&f, "boot", file)
+    if let t = f.table("boot") {
+        return try read_boot_table(&t, flash_len, root_slot, slots, word, file)
+    }
+    return BuildError(message: "{file}: internal: `boot` in [flash] vanished")
+}
+
+/// The table of `boot` in `[flash]`.
+func read_boot_table(t: &TomlTable, flash_len: UInt64, root_slot: Span, slots: Span, word: Int,
+                     file: String) -> Result<BootSpec, BuildError> {
+    let what = "`boot` in [flash]"
+    let format = try text(&t, "format", file)
+    let formats: Vector<String> = ["direct", "esptool"]
+    try one_of(&t, "format", format, &formats, file, what)
+    if format.equals("direct") {
+        let direct_keys: Vector<String> = ["format", "magic-at"]
+        try only_keys(&t, &direct_keys, file, what)
+        let magic_at = try size(&t, "magic-at", word, file, what)
+        if magic_at > flash_len || flash_len - magic_at < MAGIC_BYTES {
+            return refused(file, where_is(&t, "magic-at"),
+                           "`magic-at` in {what} is {hex(magic_at)}, and the 8 bytes the ROM reads there do not lie in the {hex(flash_len)}-byte flash")
+        }
+        return BootSpec(esptool: false, magic_at: magic_at, at: 0, chip_id: 0, mode: "", speed: "")
+    }
+    let esptool_keys: Vector<String> = ["format", "at", "chip-id", "mode", "speed"]
+    try only_keys(&t, &esptool_keys, file, what)
+    let at = try size(&t, "at", word, file, what)
+    if at % 4 != 0 || at > flash_len || flash_len - at < ESPTOOL_HEADER_BYTES {
+        return refused(file, where_is(&t, "at"),
+                       "`at` in {what} is {hex(at)}: an esptool image is written on a 4-byte boundary, and its {ESPTOOL_HEADER_BYTES}-byte header lies in the {hex(flash_len)}-byte flash")
+    }
+    if at >= root_slot.base || at >= slots.base {
+        return refused(file, where_is(&t, "at"),
+                       "`at` in {what} is {hex(at)}, which is not below `root-slot` ({hex(root_slot.base)}) and `slots` ({hex(slots.base)}): the image is the first thing in the flash")
+    }
+    let chip_id = try size(&t, "chip-id", word, file, what)
+    if chip_id > CHIP_ID_MAX {
+        return refused(file, where_is(&t, "chip-id"),
+                       "`chip-id` in {what} is {hex(chip_id)}, which a header's 16 bits do not hold")
+    }
+    let mode = try text(&t, "mode", file)
+    if mode_byte(mode) == None {
+        return refused(file, where_is(&t, "mode"),
+                       "`mode` in {what} is \"{mode}\", not one of \"{mode_words().join("\", \"")}\"")
+    }
+    let speed = try text(&t, "speed", file)
+    if size_speed_byte(flash_len, speed) == None {
+        return refused(file, where_is(&t, "speed"),
+                       "`speed` in {what} is \"{speed}\" over a {hex(flash_len)}-byte flash: the speed is one of \"{speed_words().join("\", \"")}\", and the flash a power of two from 1 MiB to 16 MiB")
+    }
+    return BootSpec(esptool: true, magic_at: 0, at: at, chip_id: chip_id, mode: mode, speed: speed)
 }
 
 /// Refuses a slot range that does not lie in the flash.
@@ -1414,7 +1525,7 @@ func read_span(f: &TomlTable, key: String, counted: Bool, word: Int, file: Strin
 /// `[board]`.
 func read_head(b: &TomlTable, file: String) -> Result<Head, BuildError> {
     let board_keys: Vector<String> = ["name", "triple", "tier", "hal", "placement",
-                                      "modules", "cflags", "cores"]
+                                      "modules", "cflags", "cores", "cpu"]
     try only_keys(&b, &board_keys, file, "[board]")
     let name = try text(&b, "name", file)
     try check_name(name, file, where_is(&b, "name"), "a board's name")
@@ -1462,9 +1573,17 @@ func read_head(b: &TomlTable, file: String) -> Result<Head, BuildError> {
                            "`cores` is {cores}: a board has from 1 to {MAX_CORES} cores, one bit each of a core set's byte")
         }
     }
+    var cpu = ""
+    if let c = try optional_text(&b, "cpu", file) {
+        cpu = c
+        if cpu.is_empty() || not holds(&cflags, "-mcpu={cpu}") {
+            return refused(file, where_is(&b, "cpu"),
+                           "`cpu` in [board] is \"{cpu}\", and `cflags` has no `-mcpu={cpu}`: the board's C is built for the processor its Saw is")
+        }
+    }
     return Head(name: name, triple: triple, word: word, tier: tier, hal: hal,
                 placement: placement, modules: move modules, cflags: move cflags,
-                cores: cores, placement_at: where_is(&b, "placement"))
+                cores: cores, cpu: cpu, placement_at: where_is(&b, "placement"))
 }
 
 /// The most cores a board has: a core set is a byte, a bit per core.

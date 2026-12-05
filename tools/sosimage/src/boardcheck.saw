@@ -14,9 +14,13 @@
 //!   module of `modules` the profile maps elsewhere or not at all, a keyed
 //!   module to the directory of no value of its build key; a module
 //!   the profile maps that `modules` does not name (all but the kernel's
-//!   own, `KERNEL_MODULES`); a flash whose length, bus windows, window
-//!   length, root's slot or slot range differ from the profile's layout, or a
-//!   flash on one side only;
+//!   own, `KERNEL_MODULES`); a `cpu` other than the profile's `target_cpu`, or
+//!   that `sawc tools` does not report, or a profile target feature that the
+//!   C flags do not also state; a flash whose length, bus windows, each
+//!   window's length, `boot`, root's slot or slot range differ from the
+//!   profile's layout, or a flash on one side only; an esptool boot whose RAM
+//!   ranges are not the kernel's range and each `[hot]` region up to its
+//!   limit;
 //! - against the hot path's lists and the linker script, on a board with a
 //!   `[hot]`: a profile that does not name this description, a list that
 //!   cannot be read or merged (`sosimage.hotiram`), regions that do not hold
@@ -49,14 +53,15 @@
 
 import std.directory.{Directory}
 import std.path.{Path}
-import sosimage.board.{Board, key_of_module}
+import sosimage.board.{Board, FlashSpec, Span, key_of_module}
 import sosimage.build.{build_kernel, ensure_directory}
+import sosimage.esptool.{mode_byte, size_speed_byte}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
 import sosimage.hotiram.{capitals, read_hot_list}
 import sosimage.kernel.{exported_words}
-import sosimage.profile.{Profile}
-import sosimage.tool.{read_text, write_lines}
+import sosimage.profile.{FlashLayout, Profile}
+import sosimage.tool.{read_text, tool_stdout, write_lines}
 
 /// The layout version of the record `hal_facts` reads, its first word, and
 /// its length in words.
@@ -294,6 +299,7 @@ func check_profile(board: &Board, profile: &Profile) -> Result<Void, BuildError>
     if not flags.equals(args) {
         return BuildError(message: "{file}: the board's cflags are `{flags}`, and the profile's cc_args are `{args}`")
     }
+    try check_cpu(&board, &profile)
     try module_in_profile(&board, &profile, "hal", "{board.dir}/kernel")
     var m = 0
     while m < board.modules.len() {
@@ -319,10 +325,11 @@ func check_profile(board: &Board, profile: &Profile) -> Result<Void, BuildError>
             return BuildError(message: "{file}: the board is in-place and has a [flash], and the profile has no flash layout")
         }
         if flash.len != layout.bytes || flash.ibus.base != layout.instruction_window ||
-           flash.dbus.base != layout.data_window || flash.ibus.len != layout.window_bytes ||
-           flash.dbus.len != layout.window_bytes {
-            return BuildError(message: "{file}: [flash] is {hex(flash.len)} bytes, ibus {hex(flash.ibus.base)} and dbus {hex(flash.dbus.base)} for {hex(flash.ibus.len)} and {hex(flash.dbus.len)}; the profile's flash is {hex(layout.bytes)} bytes, windows {hex(layout.instruction_window)} and {hex(layout.data_window)} for {hex(layout.window_bytes)}")
+           flash.dbus.base != layout.data_window || flash.ibus.len != layout.instruction_bytes ||
+           flash.dbus.len != layout.data_bytes {
+            return BuildError(message: "{file}: [flash] is {hex(flash.len)} bytes, ibus {hex(flash.ibus.base)} and dbus {hex(flash.dbus.base)} for {hex(flash.ibus.len)} and {hex(flash.dbus.len)}; the profile's flash is {hex(layout.bytes)} bytes, windows {hex(layout.instruction_window)} and {hex(layout.data_window)} for {hex(layout.instruction_bytes)} and {hex(layout.data_bytes)}")
         }
+        try check_boot(&board, &flash, &layout, &profile.boot_ram)
         if flash.root_slot.base != layout.root_slot.base || flash.root_slot.len != layout.root_slot.len ||
            flash.slots.base != layout.slots.base || flash.slots.len != layout.slots.len ||
            flash.slot_count != layout.slot_count {
@@ -332,6 +339,145 @@ func check_profile(board: &Board, profile: &Profile) -> Result<Void, BuildError>
         return BuildError(message: "{file}: the profile has a flash layout, and the board describes no flash")
     }
     return
+}
+
+/// A board's `[board] cpu` against the profile's `target_cpu`, its C flags'
+/// `-mcpu=`, the processor `sawc tools` says it builds for, and the profile's
+/// target features, each of which the C flags state too. A board that states
+/// no cpu is built for the triple's default, and the profile states none.
+func check_cpu(board: &Board, profile: &Profile) -> Result<Void, BuildError> {
+    let file = board.file
+    if not board.cpu.equals(profile.target_cpu) {
+        let stated = if board.cpu.is_empty() { "no cpu" } else { "cpu `{board.cpu}`" }
+        let given = if profile.target_cpu.is_empty() { "none" } else { "`{profile.target_cpu}`" }
+        return BuildError(message: "{file}: the board states {stated}, and the profile's target_cpu is {given}")
+    }
+    if board.cpu.is_empty() {
+        return
+    }
+    var argv = profile.sawc.copy()
+    try! argv.push("tools")
+    try! argv.push("--target")
+    try! argv.push(profile.triple)
+    try! argv.push("--target-cpu")
+    try! argv.push(board.cpu)
+    let said = try tool_stdout(&argv)
+    var reported = ""
+    let lines = try! said.split("\n")
+    var l = 0
+    while l < lines.len() {
+        let line = lines.get(l) ?? ""
+        l = l + 1
+        if line.starts_with("cpu ") {
+            reported = line.substring(4, line.len())
+        }
+    }
+    if not reported.equals(board.cpu) {
+        return BuildError(message: "{file}: the board's cpu is `{board.cpu}`, and `sawc tools --target-cpu {board.cpu}` reports cpu `{reported}`")
+    }
+    let features = try! profile.features.split(",")
+    var f = 0
+    while f < features.len() {
+        let feature = features.get(f) ?? ""
+        f = f + 1
+        if feature.is_empty() {
+            continue
+        }
+        var stated = false
+        var c = 0
+        while c + 3 < board.cflags.len() {
+            if (board.cflags.get(c) ?? "").equals("-Xclang") &&
+               (board.cflags.get(c + 1) ?? "").equals("-target-feature") &&
+               (board.cflags.get(c + 2) ?? "").equals("-Xclang") &&
+               (board.cflags.get(c + 3) ?? "").equals(feature) {
+                stated = true
+            }
+            c = c + 1
+        }
+        if not stated {
+            return BuildError(message: "{file}: the profile's target features have `{feature}`, and the board's cflags have no `-Xclang -target-feature -Xclang {feature}`: the board's C and its Saw are built for the same processor")
+        }
+    }
+    return
+}
+
+/// A board's `[flash] boot` against the profile's: the format and its numbers,
+/// and for an esptool image the RAM ranges its segments may load into, which
+/// are the kernel's `[ram]` range and each region of `[hot]`, up to its
+/// limit.
+func check_boot(board: &Board, flash: &FlashSpec, layout: &FlashLayout,
+                ram: &Vector<Span>) -> Result<Void, BuildError> {
+    let file = board.file
+    let boot = flash.boot
+    let theirs = layout.boot
+    let ours = if boot.esptool { "esptool" } else { "direct" }
+    let profile_format = if theirs.esptool { "esptool" } else { "direct" }
+    if boot.esptool != theirs.esptool {
+        return BuildError(message: "{file}: [flash] boot is {ours}, and the profile's is {profile_format}")
+    }
+    if not boot.esptool {
+        if boot.magic_at != theirs.magic_offset {
+            return BuildError(message: "{file}: [flash] boot has the ROM read its word at {hex(boot.magic_at)}, and the profile's magic_offset is {hex(theirs.magic_offset)}")
+        }
+        return
+    }
+    if boot.at != theirs.at || boot.chip_id != theirs.chip_id {
+        return BuildError(message: "{file}: [flash] boot writes an esptool image at {hex(boot.at)} for chip {hex(boot.chip_id)}; the profile's is at {hex(theirs.at)} for chip {hex(theirs.chip_id)}")
+    }
+    let mode = (mode_byte(boot.mode) ?? 0) as UInt64
+    let size_speed = (size_speed_byte(flash.len, boot.speed) ?? 0) as UInt64
+    if mode != theirs.mode || size_speed != theirs.size_speed {
+        return BuildError(message: "{file}: [flash] boot is mode {boot.mode} at speed {boot.speed}, header bytes {hex(mode)} and {hex(size_speed)}; the profile's are {hex(theirs.mode)} and {hex(theirs.size_speed)}")
+    }
+    var want = Vector<Span>()
+    var r = 0
+    while r < board.ram.len() {
+        borrow let range = board.ram[r] {
+            if range.kernel {
+                try! want.push(Span(base: range.base, len: range.len))
+            }
+        }
+        r = r + 1
+    }
+    var h = 0
+    while h < board.hot.regions.len() {
+        borrow let region = board.hot.regions[h] {
+            try! want.push(Span(base: region.base, len: region.limit - region.base))
+        }
+        h = h + 1
+    }
+    var ok = want.len() == ram.len()
+    var w = 0
+    while ok && w < want.len() {
+        let wanted = want.get(w) ?? Span(base: 0, len: 0)
+        w = w + 1
+        var found = false
+        var t = 0
+        while t < ram.len() {
+            let given = ram.get(t) ?? Span(base: 0, len: 0)
+            t = t + 1
+            if given.base == wanted.base && given.len == wanted.len {
+                found = true
+            }
+        }
+        ok = found
+    }
+    if not ok {
+        return BuildError(message: "{file}: the esptool image loads into {spans(&want)} (the kernel's range and the hot regions up to their limits), and the profile's RAM ranges are {spans(&ram)}")
+    }
+    return
+}
+
+/// `ranges` as `BASE+LEN` words, for a message.
+func spans(ranges: &Vector<Span>) -> String {
+    var words = Vector<String>()
+    var i = 0
+    while i < ranges.len() {
+        let range = ranges.get(i) ?? Span(base: 0, len: 0)
+        try! words.push("{hex(range.base)}+{hex(range.len)}")
+        i = i + 1
+    }
+    return words.join(" ")
 }
 
 /// An in-place board's `[flash]` against the numbers its linker script

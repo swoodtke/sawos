@@ -1,0 +1,327 @@
+// The flash image of a board the ROM boots from an esptool image: a synthetic
+// ELF through the writer (the header's bytes, the segments in program-header
+// order, the padding and the checksum, and each flash segment at its window's
+// offset), each refusal by its message, and the image the probe P2's own
+// script writes from its ELF reproduced byte for byte.
+
+import std.data.{Data}
+import sosimage.board.{Span}
+import sosimage.build.{ensure_directory}
+import sosimage.esptool.{mode_byte, size_speed_byte}
+import sosimage.flash.{flash_image}
+import sosimage.profile.{BootLayout, FlashLayout}
+import sosimage.tool.{read_file, run_tool}
+
+static IBUS: UInt64 = 0x400D_0000
+static DBUS: UInt64 = 0x3F40_0000
+static IRAM: UInt64 = 0x4008_0400
+static DRAM: UInt64 = 0x3FFB_0000
+static FLASH: UInt64 = 0x20_0000
+static PF_X: UInt64 = 1
+static PF_RW: UInt64 = 6
+static PF_R: UInt64 = 4
+
+// A 2 MiB flash whose windows map more than it holds, booted from an esptool
+// image at 0x1000 for chip 0 in DIO mode at 80 MHz.
+func layout() -> FlashLayout {
+    FlashLayout(bytes: FLASH, instruction_window: IBUS, data_window: DBUS,
+                instruction_bytes: 0x40_0000, data_bytes: 0x40_0000,
+                boot: BootLayout(esptool: true, magic_offset: 0, magic: 0, at: 0x1000, chip_id: 0,
+                                 mode: 2, size_speed: 0x1F),
+                root_slot: Span(base: 0x10_0000, len: 0x8_0000),
+                slots: Span(base: 0x18_0000, len: 0x8_0000), slot_count: 1)
+}
+
+func ram() -> Vector<Span> {
+    [Span(base: 0x4008_0000, len: 0x2_0000), Span(base: 0x3FFB_0000, len: 0x1_0000)]
+}
+
+func put(elf: &var Data, at: Int, value: UInt64, bytes: Int) {
+    var rest = value
+    var i = 0
+    while i < bytes {
+        try! elf.set(at + i, (rest & 0xFF) as UInt8)
+        rest = rest >> 8
+        i = i + 1
+    }
+}
+
+// One loadable segment: where it loads, its flags, and its `len` bytes
+// `first`, `first + 1`, ...
+struct Seg {
+    paddr: UInt64
+    flags: UInt64
+    first: UInt8
+    len: Int
+}
+
+func seg(paddr: UInt64, flags: UInt64, first: UInt8, len: Int) -> Seg {
+    Seg(paddr: paddr, flags: flags, first: first, len: len)
+}
+
+// An ELF32 holding only the fields the writer reads: the entry, the program
+// header table at 52, each segment's bytes from 0x400 on, 0x40 apart.
+func elf_of(segs: &Vector<Seg>, entry: UInt64) -> Data {
+    var elf = Data()
+    var n = 0
+    while n < 0x400 + 0x40 * segs.len() {
+        try! elf.push(0)
+        n = n + 1
+    }
+    put(&var elf, 24, entry, 4)
+    put(&var elf, 28, 52, 4)
+    put(&var elf, 44, segs.len() as UInt64, 2)
+    var i = 0
+    while i < segs.len() {
+        let s = segs.get(i)!
+        let ph = 52 + 32 * i
+        let at = 0x400 + 0x40 * i
+        put(&var elf, ph, 1, 4)
+        put(&var elf, ph + 4, at as UInt64, 4)
+        put(&var elf, ph + 12, s.paddr, 4)
+        put(&var elf, ph + 16, s.len as UInt64, 4)
+        put(&var elf, ph + 24, s.flags, 4)
+        var b = 0
+        while b < s.len {
+            try! elf.set(at + b, s.first + (b as UInt8))
+            b = b + 1
+        }
+        i = i + 1
+    }
+    move elf
+}
+
+// The message the writer refuses `segs` with, entered at `entry`, in the
+// layout `l`, or "" when it writes them.
+func refusal_in(l: &FlashLayout, segs: &Vector<Seg>, entry: UInt64) -> String {
+    let elf = elf_of(&segs, entry)
+    let r = ram()
+    match flash_image(&elf, &l, &r, "case", "case.ld") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func refusal(segs: &Vector<Seg>, entry: UInt64) -> String {
+    let l = layout()
+    refusal_in(&l, &segs, entry)
+}
+
+func expect(got: String, want: String) {
+    assert(got.equals(want), "the refusal's message: expected [{want}], got [{got}]")
+}
+
+func at_is(image: &Data, at: Int, want: UInt8, what: String) {
+    let got = image.get(at)!
+    assert(got == want, "{what}: byte {at} is {got}, not {want}")
+}
+
+func main() {
+    // The header's words are the profile's: a mode and a speed are bytes the
+    // header carries for the ROM, from the words a board file uses.
+    assert(mode_byte("qio")! == 0 && mode_byte("qout")! == 1 && mode_byte("dio")! == 2 &&
+           mode_byte("dout")! == 3, "the header's mode bytes")
+    assert(mode_byte("fast") == None, "a mode the header has no byte for")
+    assert(size_speed_byte(0x10_0000, "40m")! == 0x00 && size_speed_byte(0x10_0000, "26m")! == 0x01 &&
+           size_speed_byte(0x10_0000, "20m")! == 0x02 && size_speed_byte(0x10_0000, "80m")! == 0x0F,
+           "the speed nibbles")
+    assert(size_speed_byte(0x20_0000, "40m")! == 0x10 && size_speed_byte(0x40_0000, "40m")! == 0x20 &&
+           size_speed_byte(0x80_0000, "40m")! == 0x30 && size_speed_byte(0x100_0000, "40m")! == 0x40,
+           "the size nibbles")
+    assert(size_speed_byte(0x30_0000, "40m") == None, "a flash that is not a power of two")
+    assert(size_speed_byte(0x200_0000, "40m") == None, "a flash past 16 MiB")
+    assert(size_speed_byte(0x40_0000, "100m") == None, "a speed the header has no nibble for")
+
+    // Code and data for the ROM to load, in the order the program headers
+    // give them, and one segment in each flash window.
+    var good = Vector<Seg>()
+    try! good.push(seg(DRAM, PF_RW, 0x40, 4))
+    try! good.push(seg(IRAM, PF_X, 0x10, 6))
+    try! good.push(seg(IBUS + 0x4_0000, PF_X, 0x70, 4))
+    try! good.push(seg(DBUS + 0x10_0000, PF_R, 0x90, 4))
+    let elf = elf_of(&good, IRAM)
+    let l = layout()
+    let r = ram()
+    let made = try! flash_image(&elf, &l, &r, "case", "case.ld")
+    let image = made.image
+    assert(image.len() == 0x20_0000, "the flash's size")
+    // The header: the magic, the segment count, the mode, the size and speed,
+    // the entry, the write-protect pin, three bytes of zeros, the chip, the
+    // revision range, four reserved bytes and no hash.
+    at_is(&image, 0x1000, 0xE9, "the magic")
+    at_is(&image, 0x1001, 2, "two RAM segments")
+    at_is(&image, 0x1002, 2, "the flash mode")
+    at_is(&image, 0x1003, 0x1F, "the size and speed")
+    at_is(&image, 0x1004, 0x00, "the entry's low byte")
+    at_is(&image, 0x1005, 0x04, "the entry's second byte")
+    at_is(&image, 0x1006, 0x08, "the entry's third byte")
+    at_is(&image, 0x1007, 0x40, "the entry's high byte")
+    at_is(&image, 0x1008, 0xEE, "the write-protect pin")
+    var z = 0x1009
+    while z < 0x1011 {
+        at_is(&image, z, 0, "zeros between the pin and the revisions")
+        z = z + 1
+    }
+    at_is(&image, 0x1011, 0xFF, "the maximum revision's low byte")
+    at_is(&image, 0x1012, 0xFF, "the maximum revision's high byte")
+    z = 0x1013
+    while z < 0x1018 {
+        at_is(&image, z, 0, "reserved bytes and no hash")
+        z = z + 1
+    }
+    // The segments, in the program headers' order, each with its address and
+    // its length padded to four, and the padding zero.
+    at_is(&image, 0x1018, 0x00, "the first segment's address")
+    at_is(&image, 0x1019, 0x00, "the first segment's address")
+    at_is(&image, 0x101A, 0xFB, "the first segment's address")
+    at_is(&image, 0x101B, 0x3F, "the first segment's address")
+    at_is(&image, 0x101C, 4, "the first segment's length")
+    at_is(&image, 0x101D, 0, "the first segment's length")
+    at_is(&image, 0x1020, 0x40, "the first segment's bytes")
+    at_is(&image, 0x1023, 0x43, "the first segment's bytes")
+    at_is(&image, 0x1024, 0x00, "the second segment's address")
+    at_is(&image, 0x1025, 0x04, "the second segment's address")
+    at_is(&image, 0x1026, 0x08, "the second segment's address")
+    at_is(&image, 0x1027, 0x40, "the second segment's address")
+    at_is(&image, 0x1028, 8, "the second segment's length, padded")
+    at_is(&image, 0x102C, 0x10, "the second segment's bytes")
+    at_is(&image, 0x1031, 0x15, "the second segment's bytes")
+    at_is(&image, 0x1032, 0, "the second segment's padding")
+    at_is(&image, 0x1033, 0, "the second segment's padding")
+    // 24 + 12 + 16 = 52 bytes, then zeros to the last byte of the row, which
+    // is the checksum: 0xEF xor every segment byte, padding included.
+    var sum: UInt8 = 0xEF
+    var b = 0
+    while b < 4 {
+        sum = sum ^ (0x40 + (b as UInt8))
+        b = b + 1
+    }
+    b = 0
+    while b < 6 {
+        sum = sum ^ (0x10 + (b as UInt8))
+        b = b + 1
+    }
+    at_is(&image, 0x1034, 0, "zeros up to the checksum")
+    at_is(&image, 0x103E, 0, "zeros up to the checksum")
+    at_is(&image, 0x103F, sum, "the checksum")
+    at_is(&image, 0x1040, 0xFF, "erased past the image's row")
+    // The flash segments are where each window puts flash.
+    at_is(&image, 0x4_0000, 0x70, "the instruction window's segment")
+    at_is(&image, 0x4_0003, 0x73, "the instruction window's segment")
+    at_is(&image, 0x10_0000, 0x90, "the data window's segment")
+    at_is(&image, 0x10_0003, 0x93, "the data window's segment")
+    at_is(&image, 0, 0xFF, "erased below the image")
+    assert(made.used == 4 + 6 + 4 + 4, "the bytes the ELF placed")
+    assert(made.end == 0x10_0004, "one past the last placed byte")
+
+    // The same ELF with its RAM segments last writes them in that order.
+    var swapped = Vector<Seg>()
+    try! swapped.push(seg(IRAM, PF_X, 0x10, 6))
+    try! swapped.push(seg(DRAM, PF_RW, 0x40, 4))
+    let swapped_elf = elf_of(&swapped, IRAM)
+    let swapped_made = try! flash_image(&swapped_elf, &l, &r, "case", "case.ld")
+    at_is(&swapped_made.image, 0x1018, 0x00, "code first: its address")
+    at_is(&swapped_made.image, 0x101B, 0x40, "code first: its address")
+    assert(swapped_made.end == 0x1040, "an image of the loader's rows alone ends at its checksum")
+
+    // More than 16 segments for the loader.
+    var many = Vector<Seg>()
+    var k = 0
+    while k < 16 {
+        try! many.push(seg(IRAM + ((k as UInt64) * 0x10), PF_X, 1, 4))
+        k = k + 1
+    }
+    assert(refusal(&many, IRAM).equals(""), "sixteen segments are written")
+    try! many.push(seg(DRAM, PF_RW, 1, 4))
+    expect(refusal(&many, IRAM), "case: the esptool image has 17 segments, and the ROM loads at most 16")
+
+    // An entry outside every executable segment: in data, in no segment, and
+    // one past the end of code.
+    var plain = Vector<Seg>()
+    try! plain.push(seg(IRAM, PF_X, 1, 8))
+    try! plain.push(seg(DRAM, PF_RW, 1, 4))
+    expect(refusal(&plain, DRAM), "case: the entry 0x3ffb0000 is outside every executable segment the ROM loads into RAM")
+    expect(refusal(&plain, IRAM - 4), "case: the entry 0x400803fc is outside every executable segment the ROM loads into RAM")
+    expect(refusal(&plain, IRAM + 8), "case: the entry 0x40080408 is outside every executable segment the ROM loads into RAM")
+    var data_only = Vector<Seg>()
+    try! data_only.push(seg(IRAM, PF_RW, 1, 8))
+    expect(refusal(&data_only, IRAM), "case: the entry 0x40080400 is outside every executable segment the ROM loads into RAM")
+
+    // A flash segment that reaches into the esptool image, which here runs
+    // from 0x1000 to 0x1030, and one below it.
+    var reach = Vector<Seg>()
+    try! reach.push(seg(IRAM, PF_X, 1, 4))
+    try! reach.push(seg(IBUS + 0x102F, PF_R, 1, 4))
+    expect(refusal(&reach, IRAM), "case: the esptool image runs from flash 0x1000 to 0x1030, and a segment loaded from a flash window begins at 0x102f")
+    var just_clear = Vector<Seg>()
+    try! just_clear.push(seg(IRAM, PF_X, 1, 4))
+    try! just_clear.push(seg(IBUS + 0x1030, PF_R, 1, 4))
+    assert(refusal(&just_clear, IRAM).equals(""), "a flash segment at the image's end is written")
+    var below = Vector<Seg>()
+    try! below.push(seg(IRAM, PF_X, 1, 4))
+    try! below.push(seg(DBUS + 0xFFC, PF_R, 1, 4))
+    expect(refusal(&below, IRAM), "case: a segment loading at 0x3f400ffc is placed at flash 0xffc, below the esptool image at 0x1000")
+
+    // A segment in neither window nor a RAM range, one that starts in RAM and
+    // runs past its range, and one that runs past the flash.
+    var nowhere = Vector<Seg>()
+    try! nowhere.push(seg(IRAM, PF_X, 1, 4))
+    try! nowhere.push(seg(0x5000_0000, PF_RW, 1, 4))
+    expect(refusal(&nowhere, IRAM), "case: a segment loads at 0x50000000, in neither flash window nor any RAM range the ROM loader may load into")
+    var over = Vector<Seg>()
+    try! over.push(seg(0x4009_FFFE, PF_X, 1, 4))
+    expect(refusal(&over, 0x4009_FFFE), "case: a segment loads at 0x4009fffe, in neither flash window nor any RAM range the ROM loader may load into")
+    var past = Vector<Seg>()
+    try! past.push(seg(IRAM, PF_X, 1, 4))
+    try! past.push(seg(IBUS + 0x1F_FFFE, PF_R, 1, 4))
+    expect(refusal(&past, IRAM), "case: a segment loading at 0x402cfffe is placed at flash 0x1ffffe and runs past the 0x200000-byte flash")
+
+    // An esptool image that does not fit where it is written.
+    var late = layout()
+    late.boot.at = 0x1F_FFF0
+    var small = Vector<Seg>()
+    try! small.push(seg(IRAM, PF_X, 1, 4))
+    expect(refusal_in(&late, &small, IRAM), "case: the esptool image is 48 bytes at flash 0x1ffff0 and runs past the 0x200000-byte flash")
+
+    reproduces_p2()
+}
+
+// P2's image, from its ELF: what `mkimg2.py` writes from the same ELF is what
+// the writer writes, byte for byte, with the layout that script assumes: a
+// 4 MiB flash, the instruction window from 0x400D_0000 and the data window from
+// 0x3F40_0000, the esptool image at 0x1000.
+func reproduces_p2() {
+    let probe = "../../tests/xtensa-esp32/probe"
+    let out = "../../.build/sosimage-tests"
+    try! ensure_directory(out)
+    let reference = "{out}/p2-reference.bin"
+    let argv: Vector<String> = ["python3", "-I", "{probe}/mkimg2.py", "{probe}/probe2.elf", reference]
+    try! run_tool(&argv)
+    let want = try! read_file(reference)
+    let elf = try! read_file("{probe}/probe2.elf")
+    let l = FlashLayout(bytes: 0x40_0000, instruction_window: IBUS, data_window: DBUS,
+                        instruction_bytes: 0x33_0000, data_bytes: 0x40_0000,
+                        boot: BootLayout(esptool: true, magic_offset: 0, magic: 0, at: 0x1000, chip_id: 0,
+                                         mode: 2, size_speed: 0x20),
+                        root_slot: Span(base: 0x10_0000, len: 0x8_0000),
+                        slots: Span(base: 0x18_0000, len: 0x8_0000), slot_count: 4)
+    let r: Vector<Span> = [Span(base: 0x4007_0000, len: 0x3_0000), Span(base: 0x3FFA_E000, len: 0x5_2000)]
+    let made = try! flash_image(&elf, &l, &r, "p2", "probe2.ld")
+    assert(made.image.len() == want.len(), "P2's flash image is the same size")
+    var differs = 0
+    var i = 0
+    while i < want.len() {
+        if made.image.get(i)! != want.get(i)! {
+            if differs < 4 {
+                print("byte {i}: the writer has {made.image.get(i)!}, mkimg2.py {want.get(i)!}")
+            }
+            differs = differs + 1
+        }
+        i = i + 1
+    }
+    assert(differs == 0, "P2's image, byte for byte")
+    // The ELF's own parts: the loader image's 2400 bytes, then 12 bytes of
+    // code at flash 0x40000 and a word of data at 0x200000.
+    assert(made.used == 1496 + 860 + 12 + 4, "the bytes P2's ELF places")
+    assert(made.end == 0x20_0004, "the end of P2's data word")
+}

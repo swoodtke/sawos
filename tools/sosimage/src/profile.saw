@@ -12,6 +12,7 @@
 //!       "lld": "/path/to/ld.lld",
 //!       "cc_args": ["-march=rv32imac_zicsr", "-mabi=ilp32"],
 //!       "kernel_c_args": [],
+//!       "target_cpu": "",
 //!       "features": "+m,+a,+c",
 //!       "module_paths": ["kcore=/path/to/kernel/core", "hal=/path/to/..."],
 //!       "native": [{"source": "/path/to/boot.S", "object": "/path/to/boot.o"}],
@@ -27,6 +28,7 @@
 //! - `sawc` is the argument vector that runs the compiler.
 //! - `cc_args` are given to every clang run after `--target=<triple>`;
 //!   `kernel_c_args` to the kernel's C units only.
+//! - `target_cpu` is sawc's `--target-cpu`, or "" for the triple's default.
 //! - `features` is sawc's `--target-features`, or "" for none.
 //! - `module_paths` are sawc's `--module-path` values for a kernel entry.
 //! - `native` lists the kernel's native units, each compiled to its object:
@@ -37,11 +39,20 @@
 //! - `flash` is present for a board that boots a flash image built from the
 //!   linked ELF (`sosimage.flash`); its keys are `bytes` (the flash's size),
 //!   `instruction_window` and `data_window` (where the flash is mapped for
-//!   fetches and for loads), `window_bytes` (how much each window maps),
-//!   `magic_offset` and `magic` (the direct-boot word, which the mask ROM
-//!   reads twice at that offset), `root_slot` (`base` and `len`: the flash
-//!   root's image takes) and `slots` (`base`, `len` and `count`: the range the
-//!   other processes' images take, `count` slots of equal length).
+//!   fetches and for loads), `instruction_bytes` and `data_bytes` (how much
+//!   each window maps), `boot` (how the part's ROM starts the image),
+//!   `root_slot` (`base` and `len`: the flash root's image takes) and `slots`
+//!   (`base`, `len` and `count`: the range the other processes' images take,
+//!   `count` slots of equal length). `boot` is one of
+//!
+//!       {"format": "direct", "magic_offset": 1024, "magic": 2933589021}
+//!       {"format": "esptool", "at": 4096, "chip_id": 0, "mode": "dio",
+//!        "speed": "40m", "ram": [{"base": 1073217536, "len": 131072}]}
+//!
+//!   the first the direct-boot word, which the mask ROM reads twice at
+//!   `magic_offset`; the second an image in the ROM loader's format, written
+//!   at flash offset `at` with the header's `chip_id`, flash `mode` and
+//!   `speed` (`sosimage.esptool`), whose segments load into the `ram` ranges.
 //! - `board_link_args` are given to the linker for a board image, the one
 //!   `sosimage flash` builds to be written to a part (`sosimage.board_image`),
 //!   after the image's own.
@@ -57,6 +68,7 @@
 
 import std.json.{JsonValue}
 import sosimage.board.{Span}
+import sosimage.esptool.{mode_byte, mode_words, size_speed_byte, speed_words}
 import sosimage.failure.{BuildError}
 import sosimage.fields.{Fields}
 
@@ -68,18 +80,34 @@ public struct NativeUnit {
     object: String
 }
 
+/// How a part's ROM starts the flash image.
+public struct BootLayout {
+    /// `format = "esptool"`; the direct-boot word otherwise.
+    esptool: Bool
+    /// The direct-boot word, and where the ROM reads it.
+    magic_offset: UInt64
+    magic: UInt64
+    /// Where an esptool image is written, and its header's chip, flash-mode
+    /// byte and size-and-speed byte (`sosimage.esptool`).
+    at: UInt64
+    chip_id: UInt64
+    mode: UInt64
+    size_speed: UInt64
+}
+
 /// A board's flash, for a profile whose image is booted from one.
 public struct FlashLayout {
     bytes: UInt64
     instruction_window: UInt64
     data_window: UInt64
-    window_bytes: UInt64
-    magic_offset: UInt64
-    magic: UInt64
+    instruction_bytes: UInt64
+    data_bytes: UInt64
+    boot: BootLayout
     root_slot: Span
     slots: Span
     slot_count: Int
 }
+
 
 public struct Profile {
     triple: String
@@ -89,6 +117,8 @@ public struct Profile {
     lld: String
     cc_args: Vector<String>
     kernel_c_args: Vector<String>
+    /// sawc's `--target-cpu`, or "" for the triple's default.
+    target_cpu: String
     features: String
     module_paths: Vector<String>
     native: Vector<NativeUnit>
@@ -96,6 +126,9 @@ public struct Profile {
     /// The Blade binary, or "" for a profile that builds no package.
     blade: String
     flash: FlashLayout?
+    /// The ranges an esptool image's segments load into, for a flash whose
+    /// `boot` is one.
+    boot_ram: Vector<Span>
     board_link_args: Vector<String>
     /// The board description whose `[hot]` places the hot path, or "" for a
     /// board with none.
@@ -106,6 +139,45 @@ public struct Profile {
 
 @synthesize
 extension Profile: ExplicitCopy {}
+
+/// The profile's `flash.boot`, read from `b`; `origin` names the profile.
+func read_boot(b: &var Fields, origin: String, flash_bytes: UInt64,
+               ram: &var Vector<Span>) -> Result<BootLayout, BuildError> {
+    let format = try b.text("format")
+    var boot = BootLayout(esptool: false, magic_offset: 0, magic: 0, at: 0, chip_id: 0,
+                          mode: 0, size_speed: 0)
+    if format.equals("direct") {
+        boot.magic_offset = try b.word("magic_offset")
+        boot.magic = try b.word("magic")
+    } else if format.equals("esptool") {
+        boot.esptool = true
+        boot.at = try b.word("at")
+        boot.chip_id = try b.word("chip_id")
+        let mode = try b.text("mode")
+        let speed = try b.text("speed")
+        guard let mode_value = mode_byte(mode) else {
+            return BuildError(message: "the profile {origin}: `flash.boot` has mode \"{mode}\", not one of \"{mode_words().join("\", \"")}\"")
+        }
+        guard let size_speed = size_speed_byte(flash_bytes, speed) else {
+            return BuildError(message: "the profile {origin}: `flash.boot` has speed \"{speed}\" over a flash of {flash_bytes} bytes, which a header does not name: the speeds are \"{speed_words().join("\", \"")}\" and the flash a power of two from 1 MiB to 16 MiB")
+        }
+        boot.mode = mode_value as UInt64
+        boot.size_speed = size_speed as UInt64
+        var ranges = try b.objects("ram", "RAM range")
+        var i = 0
+        while i < ranges.len() {
+            let base = try ranges[i].word("base")
+            let len = try ranges[i].word("len")
+            try ranges[i].finish()
+            try! ram.push(Span(base: base, len: len))
+            i = i + 1
+        }
+    } else {
+        return BuildError(message: "the profile {origin}: `flash.boot` has format \"{format}\", not \"direct\" or \"esptool\"")
+    }
+    try b.finish()
+    return boot
+}
 
 extension Profile {
     /// Reads a profile from its JSON text; `origin` names it in messages.
@@ -131,6 +203,7 @@ extension Profile {
         let lld = try top.text("lld")
         let cc_args = try top.texts("cc_args")
         let kernel_c_args = try top.texts_or_empty("kernel_c_args")
+        let target_cpu = try top.text_or("target_cpu", "")
         let features = try top.text_or("features", "")
         let module_paths = try top.texts("module_paths")
         var units = try top.objects_or_empty("native", "native unit")
@@ -146,13 +219,17 @@ extension Profile {
         let linker_script = try top.text("linker_script")
         let blade = try top.text_or("blade", "")
         var flash: FlashLayout? = None
+        var boot_ram = Vector<Span>()
         if var f = try top.object("flash", "the profile's `flash`") {
             let bytes = try f.word("bytes")
             let instruction_window = try f.word("instruction_window")
             let data_window = try f.word("data_window")
-            let window_bytes = try f.word("window_bytes")
-            let magic_offset = try f.word("magic_offset")
-            let magic = try f.word("magic")
+            let instruction_bytes = try f.word("instruction_bytes")
+            let data_bytes = try f.word("data_bytes")
+            guard var b = try f.object("boot", "the profile's `flash.boot`") else {
+                return BuildError(message: "the profile {origin}: `flash` has no `boot`")
+            }
+            let boot = try read_boot(&var b, origin, bytes, &var boot_ram)
             guard var r = try f.object("root_slot", "the profile's `flash.root_slot`") else {
                 return BuildError(message: "the profile {origin}: `flash` has no `root_slot`")
             }
@@ -168,8 +245,9 @@ extension Profile {
                 return BuildError(message: "the profile {origin}: `flash.slots` is {slots.len} bytes in {slot_count} slots: at least one slot, each the same length")
             }
             flash = FlashLayout(bytes: bytes, instruction_window: instruction_window,
-                                data_window: data_window, window_bytes: window_bytes,
-                                magic_offset: magic_offset, magic: magic,
+                                data_window: data_window,
+                                instruction_bytes: instruction_bytes,
+                                data_bytes: data_bytes, boot: boot,
                                 root_slot: root_slot, slots: slots, slot_count: slot_count)
             try f.finish()
         }
@@ -184,9 +262,11 @@ extension Profile {
         try top.finish()
         return Profile(triple: triple, word_bytes: word_bytes, sawc: move sawc,
                        clang: clang, lld: lld, cc_args: move cc_args,
-                       kernel_c_args: move kernel_c_args, features: features,
+                       kernel_c_args: move kernel_c_args, target_cpu: target_cpu,
+                       features: features,
                        module_paths: move module_paths, native: move native,
                        linker_script: linker_script, blade: blade, flash: flash,
+                       boot_ram: move boot_ram,
                        board_link_args: move board_link_args,
                        hot_board: hot_board, hot_value: hot_value)
     }

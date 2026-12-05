@@ -133,7 +133,9 @@ templates/product/ # the product template `tools/product.py new` copies: a
 tests/             # kernel entries, test packages, hand-assembled payloads;
                    # images/ holds hand-written image descriptions (TOML,
                    # tools/sosimage/src/imagefile.saw); product/ the gate's
-                   # product fixture
+                   # product fixture; xtensa-esp32/probe/ the plain ESP32's
+                   # boot probes, hand-written images run by their own
+                   # script, not cases of the suite (its README)
 tools/             # sos_runner.py (the harness: packages, cases, QEMU, every
                    # profile) + toolchain.py (the sawlang resolver) +
                    # product.py (a product's commands, run through its
@@ -149,7 +151,9 @@ tools/sosimage/    # the image builder, a hosted Saw package Blade builds: it
                    # measures and places them), compiles a kernel, stitches
                    # root's image, the child images, the boot region table
                    # and the slab areas an image's limits raise into it and
-                   # links it, and on the ESP32-S3 writes the flash image; it
+                   # links it, and on a board with a flash writes the flash
+                   # image, a board whose ROM boots an esptool image getting
+                   # the loader image too (src/flash.saw); it
                    # reads the board, process and image descriptions and
                    # builds an image from a hand-written one; src/main.saw
                    # lists its commands, tests/ its own tests
@@ -257,8 +261,10 @@ images and regions their description's build placed. `src/profile.saw`,
 failure is the case's build error, with the builder's message.
 
 `sosimage board` holds a board file to the tree (`hal` is the file's own
-directory), to the profile (triple, C flags, every module but the kernel's
-own both ways, the flash's length, windows, root's slot and the slot range),
+directory), to the profile (triple, C flags, the processor and the target
+features, every module but the kernel's own both ways, the flash's length,
+each window and its length, how the ROM boots the image, root's slot and the
+slot range),
 to the board's linker script on an in-place board (the flash's base, length
 and windows; the slots are each image's, which the builder writes),
 and to the HAL's numbers, read by compiling a module that exports them (the

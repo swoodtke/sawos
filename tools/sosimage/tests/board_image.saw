@@ -10,7 +10,7 @@ import std.data.{Data}
 import sosimage.board.{Board}
 import sosimage.failure.{BuildError}
 import sosimage.board_image.{board_lines, console_rate, digest_of, digest_with, flash_chip,
-                             flash_lines, image_console_rate, sha256_of, trimmed}
+                             flash_lines, image_console_rate, sha256_of, trimmed, trimmed_from, write_offset}
 import sosimage.tool.{read_text, write_file}
 
 // The SHA-256 of `abc`.
@@ -68,6 +68,30 @@ func main() {
     expect(refusal(trimmed(&image, -1, "f.bin")),
            "f.bin is 10 bytes, and its placed bytes are said to end at -1")
 
+    // An esptool board's image begins where its loader image is written.
+    let part = try! trimmed_from(&image, 3, 7, "f.bin")
+    assert(part.len() == 4 && part.get(0)! == 3 && part.get(3)! == 6, "trimmed from its start")
+    assert((try! trimmed_from(&image, 10, 10, "f.bin")).len() == 0, "nothing from its end")
+    expect(refusal(trimmed_from(&image, 8, 7, "f.bin")),
+           "f.bin's placed bytes are said to begin at 8 and end at 7")
+    expect(refusal(trimmed_from(&image, -1, 7, "f.bin")),
+           "f.bin's placed bytes are said to begin at -1 and end at 7")
+    expect(refusal(trimmed_from(&image, 3, 11, "f.bin")),
+           "f.bin is 10 bytes, and its placed bytes are said to end at 11")
+    assert(write_offset(&s3) == 0, "the S3's image is written at flash 0")
+    assert(write_offset(&virt) == 0, "a board with no flash writes at 0")
+    let s3_text_ = try! read_text("../../hal/xtensa-esp32s3/board.toml")
+    let tooled_text = s3_text_.replace("boot = \{ format = \"direct\", magic-at = 0x400 \}", "boot = \{ format = \"esptool\", at = 0x1000, chip-id = 0, mode = \"dio\", speed = \"40m\" \}")
+    let tooled = match Board.parse(tooled_text, "../../hal/xtensa-esp32s3/board.toml") {
+        case Ok(b) -> move b,
+        case Err(e) -> panic("{e.message}")
+    }
+    assert(write_offset(&tooled) == 0x1000, "an esptool image is written where its loader image begins")
+    let tooled_lines = try! board_lines(&tooled, abc_sha256(), "/p/t.board.bin", None)
+    expect(tooled_lines.get(2)!, "python3 -m esptool --chip esp32s3 --port PORT write-flash 0x1000 /p/t.board.bin")
+    let offset_lines = flash_lines(abc_sha256(), "/p/b.board.bin", "plank", "oak", 0x1000, None)
+    expect(offset_lines.get(2)!, "python3 -m esptool --chip oak --port PORT write-flash 0x1000 /p/b.board.bin")
+
     assert((try! digest_of("{abc_sha256()}  f.bin\n", "s")).equals(abc_sha256()), "a digest")
     expect(refusal(digest_of("ba7816bf  f.bin\n", "s")), "s printed `ba7816bf  f.bin\n`, not a SHA-256")
     let upper = abc_sha256().replace("ba78", "BA78")
@@ -102,14 +126,14 @@ func main() {
     assert(refusal(sha256_of(".build/no-such-file")).starts_with("command failed"),
            "a file shasum cannot read")
 
-    let lines = flash_lines(abc_sha256(), "/p/b.board.bin", "plank", "oak", None)
+    let lines = flash_lines(abc_sha256(), "/p/b.board.bin", "plank", "oak", 0, None)
     assert(lines.len() == 3, "three lines")
     expect(lines.get(0)!, "sha256 {abc_sha256()}  /p/b.board.bin")
     expect(lines.get(1)!, "board plank")
     expect(lines.get(2)!, "python3 -m esptool --chip oak --port PORT write-flash 0x0 /p/b.board.bin")
 
     // A board with a console key states the rate a capture opens.
-    let rated = flash_lines(abc_sha256(), "/p/b.board.bin", "plank", "oak", "921600")
+    let rated = flash_lines(abc_sha256(), "/p/b.board.bin", "plank", "oak", 0, "921600")
     assert(rated.len() == 4, "four lines")
     expect(rated.get(0)!, "sha256 {abc_sha256()}  /p/b.board.bin")
     expect(rated.get(1)!, "board plank")

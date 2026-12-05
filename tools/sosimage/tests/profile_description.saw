@@ -16,11 +16,7 @@ func refusal(text: String) -> String {
 
 func expect_refusal(text: String, message: String) {
     let got = refusal(text)
-    if not got.equals(message) {
-        print("expected: {message}")
-        print("got:      {got}")
-    }
-    assert(got.equals(message), "the refusal's message")
+    assert(got.equals(message), "the refusal's message: expected [{message}], got [{got}]")
 }
 
 func main() {
@@ -36,9 +32,9 @@ func main() {
     assert(clang.len() == 4, "clang, the target, and the two cc_args")
     assert(clang.get(1)!.equals("--target=riscv32-unknown-none-elf"), "the target first")
 
-    let flash = ", \"flash\": \{\"bytes\": 4194304, \"instruction_window\": 1107296256, \"data_window\": 1006632960, \"window_bytes\": 33554432, \"magic_offset\": 1024, \"magic\": 2933589021, \"root_slot\": \{\"base\": 1048576, \"len\": 524288\}, \"slots\": \{\"base\": 1572864, \"len\": 524288, \"count\": 4\}\}"
+    let flash = ", \"flash\": \{\"bytes\": 4194304, \"instruction_window\": 1107296256, \"data_window\": 1006632960, \"instruction_bytes\": 33554432, \"data_bytes\": 33554432, \"boot\": \{\"format\": \"direct\", \"magic_offset\": 1024, \"magic\": 2933589021\}, \"root_slot\": \{\"base\": 1048576, \"len\": 524288\}, \"slots\": \{\"base\": 1572864, \"len\": 524288, \"count\": 4\}\}"
     let flashed = try! Profile.parse(profile_text(flash), "p.json")
-    assert(flashed.flash!.magic == 0xAEDB_041D, "the flash layout's magic")
+    assert(flashed.flash!.boot.magic == 0xAEDB_041D, "the flash layout's magic")
     assert(flashed.flash!.root_slot.base == 0x10_0000 && flashed.flash!.slots.len == 0x8_0000 &&
            flashed.flash!.slot_count == 4, "the flash layout's slots")
     assert(p.blade.is_empty(), "no Blade unless stated")
@@ -78,4 +74,44 @@ func main() {
                    "native unit 0 has no `object`")
     expect_refusal(profile_text(", \"flash\": \{\"bytes\": -1\}"),
                    "the profile's `flash`: `bytes` is negative (-1)")
+
+    // How the ROM starts the image: the direct-boot word, or an esptool image
+    // whose header bytes come from words, and whose segments load into the
+    // ranges listed.
+    let direct = "\"boot\": \{\"format\": \"direct\", \"magic_offset\": 1024, \"magic\": 2933589021\}"
+    let esptool = "\"boot\": \{\"format\": \"esptool\", \"at\": 4096, \"chip_id\": 0, \"mode\": \"dio\", \"speed\": \"40m\", \"ram\": [\{\"base\": 1074266112, \"len\": 131072\}, \{\"base\": 1073414144, \"len\": 65536\}]\}"
+    assert(not flashed.flash!.boot.esptool && flashed.flash!.boot.magic_offset == 1024, "a direct boot")
+    assert(flashed.boot_ram.len() == 0, "a direct boot loads nothing")
+    let tooled = try! Profile.parse(profile_text(flash.replace(direct, esptool)), "p.json")
+    let boot = tooled.flash!.boot
+    assert(boot.esptool && boot.at == 0x1000 && boot.chip_id == 0 && boot.mode == 2 && boot.size_speed == 0x20,
+           "an esptool boot: its header's mode byte and its size and speed byte")
+    assert(tooled.boot_ram.len() == 2 && tooled.boot_ram.get(0)!.base == 0x4008_0000 &&
+           tooled.boot_ram.get(0)!.len == 0x2_0000 && tooled.boot_ram.get(1)!.base == 0x3FFB_0000 &&
+           tooled.boot_ram.get(1)!.len == 0x1_0000, "the RAM ranges an esptool image loads into")
+    let faster = try! Profile.parse(profile_text(flash.replace(direct, esptool.replace("\"40m\"", "\"80m\""))), "p.json")
+    assert(faster.flash!.boot.size_speed == 0x2F, "the speed's nibble")
+    expect_refusal(profile_text(flash.replace("{direct}, ", "")),
+                   "the profile p.json: `flash` has no `boot`")
+    expect_refusal(profile_text(flash.replace(direct, "\"boot\": \{\"format\": \"flat\"\}")),
+                   "the profile p.json: `flash.boot` has format \"flat\", not \"direct\" or \"esptool\"")
+    expect_refusal(profile_text(flash.replace(direct, esptool.replace("\"mode\": \"dio\"", "\"mode\": \"fast\""))),
+                   "the profile p.json: `flash.boot` has mode \"fast\", not one of \"qio\", \"qout\", \"dio\", \"dout\"")
+    expect_refusal(profile_text(flash.replace(direct, esptool.replace("\"40m\"", "\"100m\""))),
+                   "the profile p.json: `flash.boot` has speed \"100m\" over a flash of 4194304 bytes, which a header does not name: the speeds are \"40m\", \"26m\", \"20m\", \"80m\" and the flash a power of two from 1 MiB to 16 MiB")
+    expect_refusal(profile_text(flash.replace(direct, esptool).replace("\"bytes\": 4194304", "\"bytes\": 3145728")),
+                   "the profile p.json: `flash.boot` has speed \"40m\" over a flash of 3145728 bytes, which a header does not name: the speeds are \"40m\", \"26m\", \"20m\", \"80m\" and the flash a power of two from 1 MiB to 16 MiB")
+    expect_refusal(profile_text(flash.replace(direct, esptool.replace("\"at\": 4096, ", ""))),
+                   "the profile's `flash.boot` has no `at`")
+    expect_refusal(profile_text(flash.replace(direct, esptool.replace("\"len\": 131072", "\"size\": 131072"))),
+                   "RAM range 0 has no `len`")
+    expect_refusal(profile_text(flash.replace(direct, "\"boot\": \{\"format\": \"direct\", \"magic_offset\": 1024, \"magic\": 2933589021, \"at\": 4096\}")),
+                   "the profile's `flash.boot` has unknown keys: `at`")
+    expect_refusal(profile_text(flash.replace("\"instruction_bytes\": 33554432, ", "")),
+                   "the profile's `flash` has no `instruction_bytes`")
+    expect_refusal(profile_text(flash.replace("\"data_bytes\": 33554432, ", "")),
+                   "the profile's `flash` has no `data_bytes`")
+    let cpu = try! Profile.parse(profile_text(", \"target_cpu\": \"esp32\", \"features\": \"-dfpaccel\""), "p.json")
+    assert(cpu.target_cpu.equals("esp32") && cpu.features.equals("-dfpaccel"), "a stated target cpu")
+    assert(p.target_cpu.is_empty(), "no target cpu unless stated")
 }

@@ -4,7 +4,8 @@
 //! `sosimage flash` builds the image a hand-written description states as
 //! `sosimage build` does, linked as a board image (`sosimage.product`'s
 //! `for_board`: the profile's `board_link_args` after the image's own),
-//! trims its flash image to the offset one past its last placed byte into
+//! trims its flash image to the offset one past its last placed byte, and for
+//! an esptool boot from the offset the loader image is written at, into
 //! `OUT/NAME.board.bin`, and prints `flash used=USED end=END` as `link`
 //! does (END is the board image's length), then three lines, or four for a
 //! board with a `console` build key:
@@ -12,13 +13,15 @@
 //!     sha256 HEX  FILE
 //!     board NAME
 //!     console BAUD baud 8N1
-//!     python3 -m esptool --chip CHIP --port PORT write-flash 0x0 FILE
+//!     python3 -m esptool --chip CHIP --port PORT write-flash OFFSET FILE
 //!
 //! the file's SHA-256, as `shasum -a 256` prints it; the board the image is
 //! for; the rate the console is at once the image boots, which a capture of
 //! it opens (the image's `[keys] console`, `console_rate`); and the command
-//! that writes it at the part's flash offset 0, its `CHIP` the board's
-//! `[flash] chip` and `PORT` the reader's to fill in.
+//! that writes it at the part's flash offset, its `CHIP` the board's
+//! `[flash] chip`, its `OFFSET` the board's `[flash] boot` `at` for an esptool
+//! boot (the file begins there) and 0x0 otherwise, and `PORT` the reader's
+//! to fill in.
 //! Nothing is written to a part: the builder runs no tool but `shasum` beyond
 //! what a build runs. A board with no `[flash]` is refused by name before
 //! anything is built.
@@ -26,6 +29,7 @@
 import std.data.{Data}
 import sosimage.board.{Board}
 import sosimage.failure.{BuildError}
+import sosimage.hex.{hex}
 import sosimage.imagefile.{image_board, image_key}
 import sosimage.product.{build_image, find_board}
 import sosimage.profile.{Profile}
@@ -40,14 +44,35 @@ public func flash_chip(board: &Board) -> Result<String, BuildError> {
     return flash.chip
 }
 
+/// The flash offset a board's image is written at: where an esptool image
+/// begins, and 0 for a board that boots directly.
+public func write_offset(board: &Board) -> UInt64 {
+    if let flash = board.flash {
+        if flash.boot.esptool {
+            return flash.boot.at
+        }
+    }
+    return 0
+}
+
 /// The first `end` bytes of the flash image `image`, which `what` names; an
 /// `end` past the image is refused.
 public func trimmed(image: &Data, end: Int, what: String) -> Result<Data, BuildError> {
+    trimmed_from(&image, 0, end, what)
+}
+
+/// The bytes of the flash image `image`, which `what` names, from `start` to
+/// `end`; a range that is not inside the image is refused.
+public func trimmed_from(image: &Data, start: Int, end: Int,
+                         what: String) -> Result<Data, BuildError> {
     if end < 0 || end > image.len() {
         return BuildError(message: "{what} is {image.len()} bytes, and its placed bytes are said to end at {end}")
     }
-    var out = try! Data(capacity: end)
-    var i = 0
+    if start < 0 || start > end {
+        return BuildError(message: "{what}'s placed bytes are said to begin at {start} and end at {end}")
+    }
+    var out = try! Data(capacity: end - start)
+    var i = start
     while i < end {
         try! out.push(image.get(i) ?? Byte(0))
         i = i + 1
@@ -125,19 +150,19 @@ public func image_console_rate(board: &Board, text: String,
 /// SHA-256 is `sha` and whose console is at `baud` (`flash_lines`).
 public func board_lines(board: &Board, sha: String, file: String,
                         baud: String?) -> Result<Vector<String>, BuildError> {
-    return flash_lines(sha, file, board.name, try flash_chip(&board), baud)
+    return flash_lines(sha, file, board.name, try flash_chip(&board), write_offset(&board), baud)
 }
 
 /// The lines `sosimage flash` prints for the board image `file`: the SHA-256,
 /// the board, the console's rate if `baud` names one, and the command that
-/// writes the image.
-public func flash_lines(sha: String, file: String, board: String,
-                        chip: String, baud: String?) -> Vector<String> {
+/// writes the image at flash offset `offset`.
+public func flash_lines(sha: String, file: String, board: String, chip: String,
+                        offset: UInt64, baud: String?) -> Vector<String> {
     var lines: Vector<String> = ["sha256 {sha}  {file}", "board {board}"]
     if let rate = baud {
         try! lines.push("console {rate} baud 8N1")
     }
-    try! lines.push("python3 -m esptool --chip {chip} --port PORT write-flash 0x0 {file}")
+    try! lines.push("python3 -m esptool --chip {chip} --port PORT write-flash {hex(offset)} {file}")
     return move lines
 }
 
@@ -154,7 +179,7 @@ public func board_image(profile: &Profile, sawos: String, product: String, path:
     let suffix = ".flash.bin"
     let file = "{linked.flash.substring(0, linked.flash.len() - suffix.len())}.board.bin"
     let image = try read_file(linked.flash)
-    try write_file(file, try trimmed(&image, linked.end, linked.flash))
+    try write_file(file, try trimmed_from(&image, write_offset(&board) as Int, linked.end, linked.flash))
     let baud = try image_console_rate(&board, text, path)
     let how = try board_lines(&board, try sha256_of(file), file, baud)
     var lines: Vector<String> = ["flash used={linked.used} end={linked.end}"]

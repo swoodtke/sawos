@@ -2,13 +2,29 @@
 //! image in it is linked where its bytes sit.
 //!
 //! A board that boots from flash maps it twice: once for instruction fetches
-//! and once for loads. Each loadable segment's bytes are placed at the flash
-//! offset of its load address in the instruction window (spec §5b; the
-//! board's ABI.md says how its script makes that so), and the rest of the
-//! flash is erased bytes.
+//! and once for loads. The profile's `boot` says how the part's ROM starts the
+//! image, and the rest of the flash is erased bytes.
+//!
+//! `direct`: each loadable segment's bytes are placed at the flash offset of
+//! its load address in the instruction window (spec §5b; the board's ABI.md
+//! says how its script makes that so), and the ROM finds its word at a
+//! fixed offset.
+//!
+//! `esptool`: the ROM loads an image of its own format from flash offset `at`
+//! into RAM and enters it, so a segment is written one of two ways. One that
+//! loads in a flash window is placed at its address's offset in that window,
+//! whichever window, which is where the code that maps the flash makes the
+//! CPU fetch or read it. Any other segment must load in one of the profile's
+//! RAM ranges, and is written into the loader image at `at`: a 24-byte
+//! header (the magic 0xE9, the segment count, the flash mode and its size and
+//! speed, the entry, the write-protect pin, the chip, the revision range and
+//! no appended hash), each segment's address, length and bytes padded to
+//! four, and a last byte of a 16-byte row holding the XOR of every segment
+//! byte seeded with 0xEF.
 
 import std.data.{Data}
 import imgformat.{SOSIMG_MAGIC, SegFlag}
+import sosimage.board.{Span}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex, hex_padded}
 import sosimage.profile.{FlashLayout}
@@ -254,10 +270,15 @@ public struct FlashImage {
 extension FlashImage: NoCopy {}
 
 /// Places each loadable segment of `elf` at its flash offset, and checks that
-/// the direct-boot magic is there and that byte 0 is not an esptool header's.
-/// `name` and `script` name the image and its linker script in messages.
-public func flash_image(elf: &Data, layout: &FlashLayout, name: String,
+/// the direct-boot magic is there and that byte 0 is not an esptool header's;
+/// for an esptool boot, writes the loader image and places the segments of
+/// the flash windows (`esptool_image`). `name` and `script` name the image and
+/// its linker script in messages.
+public func flash_image(elf: &Data, layout: &FlashLayout, ram: &Vector<Span>, name: String,
                         script: String) -> Result<FlashImage, BuildError> {
+    if layout.boot.esptool {
+        return try esptool_image(&elf, &layout, &ram, name)
+    }
     let flash_bytes = layout.bytes as Int
     var image = try! Data(capacity: flash_bytes)
     var n = 0
@@ -299,15 +320,226 @@ public func flash_image(elf: &Data, layout: &FlashLayout, name: String,
             end = at + (filesz as Int)
         }
     }
-    let magic_at = layout.magic_offset as Int
+    let magic_at = layout.boot.magic_offset as Int
     let m0 = try image.field(magic_at, 4, "the flash image")
     let m1 = try image.field(magic_at + 4, 4, "the flash image")
-    let magic = layout.magic as UInt
+    let magic = layout.boot.magic as UInt
     if m0 != magic || m1 != magic {
         return BuildError(message: "{name}: flash image lacks the direct-boot magic (read {hex_padded(m0 as UInt64, 8)} {hex_padded(m1 as UInt64, 8)}, want {hex_padded(magic as UInt64, 8)} twice) — check .magic in {script}")
     }
     if (image.u8_at(0) ?? 0) == ESPTOOL_HEADER_BYTE {
         return BuildError(message: "{name}: flash byte 0 is 0xE9, an esptool image header; the ROM would not direct-boot it")
+    }
+    return FlashImage(image: image, used: used, end: end)
+}
+
+/// An esptool segment: where it loads, where its bytes are in the ELF and how
+/// many, and whether it is code.
+struct LoadedSegment {
+    addr: UInt
+    offset: Int
+    len: Int
+    executes: Bool
+}
+
+
+/// A program header's execute flag.
+static PF_X: UInt = 1
+static ELF32_ENTRY: Int = 24
+/// The ROM loader's limit on segments.
+static ESPTOOL_MAX_SEGMENTS: Int = 16
+static ESPTOOL_MAGIC: UInt = 0xE9
+static ESPTOOL_WRITE_PROTECT_PIN: UInt = 0xEE
+static ESPTOOL_MAX_REVISION: UInt = 0xFFFF
+static ESPTOOL_CHECKSUM_SEED: UInt = 0xEF
+static ESPTOOL_HEADER_BYTES: Int = 24
+static ESPTOOL_SEGMENT_HEADER_BYTES: Int = 8
+/// An esptool image ends on a 16-byte row, whose last byte is the checksum.
+static ESPTOOL_ROW: Int = 16
+static BYTE_MASK: UInt = 0xFF
+
+/// Whether `[addr, addr + len)` lies in `[base, base + bytes)`.
+func lies_in(addr: UInt, len: UInt, base: UInt, bytes: UInt) -> Bool {
+    base <= addr && addr - base <= bytes && len <= bytes - (addr - base)
+}
+
+/// `value`'s low `bytes` bytes at `at`, little-endian.
+func put_le(image: &var Data, at: Int, value: UInt, bytes: Int) {
+    var i = 0
+    while i < bytes {
+        try! image.set(at + i, Byte(((value >> ((i as UInt) * 8)) & BYTE_MASK) as UInt8))
+        i = i + 1
+    }
+}
+
+/// The segment `i` of `loaded`.
+func segment_at(loaded: &Vector<LoadedSegment>, i: Int) -> LoadedSegment {
+    loaded.get(i) ?? LoadedSegment(addr: 0, offset: 0, len: 0, executes: false)
+}
+
+/// A segment's length in the loader image: padded to four bytes.
+func padded_len(seg: &LoadedSegment) -> Int {
+    ((seg.len + 3) / 4) * 4
+}
+
+/// The flash image of a board that boots an esptool image from `layout.boot`.
+func esptool_image(elf: &Data, layout: &FlashLayout, ram: &Vector<Span>,
+                   name: String) -> Result<FlashImage, BuildError> {
+    let flash_bytes = layout.bytes as Int
+    var image = try! Data(capacity: flash_bytes)
+    var n = 0
+    while n < flash_bytes {
+        try! image.push(ERASED)
+        n = n + 1
+    }
+    let what = "{name}'s linked image"
+    let phoff = try elf.field(ELF32_PHOFF, 4, what) as Int
+    let phnum = try elf.field(ELF32_PHNUM, 2, what) as Int
+    let entry = try elf.field(ELF32_ENTRY, 4, what)
+    let ibus = layout.instruction_window as UInt
+    let ibus_bytes = layout.instruction_bytes as UInt
+    let dbus = layout.data_window as UInt
+    let dbus_bytes = layout.data_bytes as UInt
+    let at = layout.boot.at as Int
+    var loaded = Vector<LoadedSegment>()
+    // The flash segments are placed first, so the loader image's reach can be
+    // held against the lowest of them before it is written.
+    var used = 0
+    var end = 0
+    var lowest = flash_bytes
+    var i = 0
+    while i < phnum {
+        let ph = phoff + ELF32_PHDR_BYTES * i
+        let p_type = try elf.field(ph + PH_TYPE, 4, what)
+        let offset = try elf.field(ph + PH_OFFSET, 4, what) as Int
+        let paddr = try elf.field(ph + PH_PADDR, 4, what)
+        let filesz = try elf.field(ph + PH_FILESZ, 4, what)
+        let flags = try elf.field(ph + PH_FLAGS, 4, what)
+        i = i + 1
+        if p_type != PT_LOAD || filesz == 0 {
+            continue
+        }
+        var window_base = ibus
+        var in_window = lies_in(paddr, filesz, ibus, ibus_bytes)
+        if not in_window {
+            window_base = dbus
+            in_window = lies_in(paddr, filesz, dbus, dbus_bytes)
+        }
+        if in_window {
+            let place = (paddr - window_base) as Int
+            if place + (filesz as Int) > flash_bytes {
+                return BuildError(message: "{name}: a segment loading at {hex(paddr as UInt64)} is placed at flash {hex(place as UInt64)} and runs past the {hex(flash_bytes as UInt64)}-byte flash")
+            }
+            if place < at {
+                return BuildError(message: "{name}: a segment loading at {hex(paddr as UInt64)} is placed at flash {hex(place as UInt64)}, below the esptool image at {hex(at as UInt64)}")
+            }
+            var b = 0
+            while b < (filesz as Int) {
+                guard let byte = elf.get(offset + b) else {
+                    return BuildError(message: "{what}: a segment runs past the end of the file")
+                }
+                try! image.set(place + b, byte)
+                b = b + 1
+            }
+            used = used + (filesz as Int)
+            if place < lowest {
+                lowest = place
+            }
+            if place + (filesz as Int) > end {
+                end = place + (filesz as Int)
+            }
+            continue
+        }
+        var in_ram = false
+        var r = 0
+        while r < ram.len() {
+            guard let range = ram.get(r) else {
+                return BuildError(message: "internal: RAM range {r} vanished")
+            }
+            r = r + 1
+            if lies_in(paddr, filesz, range.base as UInt, range.len as UInt) {
+                in_ram = true
+            }
+        }
+        if not in_ram {
+            return BuildError(message: "{name}: a segment loads at {hex(paddr as UInt64)}, in neither flash window nor any RAM range the ROM loader may load into")
+        }
+        try! loaded.push(LoadedSegment(addr: paddr, offset: offset, len: filesz as Int,
+                                       executes: (flags & PF_X) != 0))
+    }
+    if loaded.len() > ESPTOOL_MAX_SEGMENTS {
+        return BuildError(message: "{name}: the esptool image has {loaded.len()} segments, and the ROM loads at most {ESPTOOL_MAX_SEGMENTS}")
+    }
+    var entry_in_code = false
+    var body = 0
+    var s = 0
+    while s < loaded.len() {
+        let seg = segment_at(&loaded, s)
+        s = s + 1
+        if seg.executes && lies_in(entry, 1, seg.addr, seg.len as UInt) {
+            entry_in_code = true
+        }
+        body = body + ESPTOOL_SEGMENT_HEADER_BYTES + padded_len(&seg)
+    }
+    if not entry_in_code {
+        return BuildError(message: "{name}: the entry {hex(entry as UInt64)} is outside every executable segment the ROM loads into RAM")
+    }
+    // The image: the header, then each segment padded to four bytes, then
+    // zeros up to the last byte of a 16-byte row, then the checksum.
+    let unpadded = ESPTOOL_HEADER_BYTES + body
+    let total = unpadded + (ESPTOOL_ROW - 1 - unpadded % ESPTOOL_ROW) + 1
+    if at + total > flash_bytes {
+        return BuildError(message: "{name}: the esptool image is {total} bytes at flash {hex(at as UInt64)} and runs past the {hex(flash_bytes as UInt64)}-byte flash")
+    }
+    if lowest < at + total {
+        return BuildError(message: "{name}: the esptool image runs from flash {hex(at as UInt64)} to {hex((at + total) as UInt64)}, and a segment loaded from a flash window begins at {hex(lowest as UInt64)}")
+    }
+    var z = at
+    while z < at + total {
+        try! image.set(z, Byte(0))
+        z = z + 1
+    }
+    put_le(&var image, at, ESPTOOL_MAGIC, 1)
+    put_le(&var image, at + 1, loaded.len() as UInt, 1)
+    put_le(&var image, at + 2, layout.boot.mode as UInt, 1)
+    put_le(&var image, at + 3, layout.boot.size_speed as UInt, 1)
+    put_le(&var image, at + 4, entry, 4)
+    put_le(&var image, at + 8, ESPTOOL_WRITE_PROTECT_PIN, 1)
+    put_le(&var image, at + 12, layout.boot.chip_id as UInt, 2)
+    put_le(&var image, at + 17, ESPTOOL_MAX_REVISION, 2)
+    var checksum = ESPTOOL_CHECKSUM_SEED
+    var cursor = at + ESPTOOL_HEADER_BYTES
+    s = 0
+    while s < loaded.len() {
+        let seg = segment_at(&loaded, s)
+        s = s + 1
+        let padded = padded_len(&seg)
+        put_le(&var image, cursor, seg.addr, 4)
+        put_le(&var image, cursor + 4, padded as UInt, 4)
+        cursor = cursor + ESPTOOL_SEGMENT_HEADER_BYTES
+        var b = 0
+        while b < seg.len {
+            guard let byte = elf.get(seg.offset + b) else {
+                return BuildError(message: "{what}: a segment runs past the end of the file")
+            }
+            try! image.set(cursor + b, byte)
+            checksum = checksum ^ (byte as UInt)
+            b = b + 1
+        }
+        while b < padded {
+            try! image.set(cursor + b, Byte(0))
+            b = b + 1
+        }
+        cursor = cursor + padded
+        used = used + seg.len
+    }
+    while cursor < at + total - 1 {
+        try! image.set(cursor, Byte(0))
+        cursor = cursor + 1
+    }
+    put_le(&var image, cursor, checksum, 1)
+    if at + total > end {
+        end = at + total
     }
     return FlashImage(image: image, used: used, end: end)
 }
@@ -347,7 +579,8 @@ public func check_in_place(name: String, symbols: &Map<String, UInt>,
     }
     let ibus = layout.instruction_window as UInt
     let dbus = layout.data_window as UInt
-    let window = layout.window_bytes as UInt
+    let ibus_bytes = layout.instruction_bytes as UInt
+    let dbus_bytes = layout.data_bytes as UInt
     let flash_bytes = layout.bytes as UInt
     var r = 0
     while r < residents.len() {
@@ -390,8 +623,8 @@ public func check_in_place(name: String, symbols: &Map<String, UInt>,
             let flen = try blob.field(seg + SEG_FILE_LEN, 4, what)
             let mlen = try blob.field(seg + SEG_MEM_LEN, 4, what)
             let flags = try blob.field(seg + SEG_FLAGS, 1, what)
-            let in_flash = (ibus <= load && load < ibus + window) ||
-                (dbus <= load && load < dbus + window)
+            let in_flash = (ibus <= load && load < ibus + ibus_bytes) ||
+                (dbus <= load && load < dbus + dbus_bytes)
             let segment = k
             k = k + 1
             if (flags & (SegFlag.Device as UInt)) != 0 {

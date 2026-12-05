@@ -88,11 +88,7 @@ func keyed(keys: String) -> String {
 
 func expect_refusal(text: String, message: String) {
     let got = refusal(text)
-    if not got.equals(message) {
-        print("expected: {message}")
-        print("got:      {got}")
-    }
-    assert(got.equals(message), "the refusal's message")
+    assert(got.equals(message), "the refusal's message: expected [{message}], got [{got}]")
 }
 
 func main() {
@@ -352,11 +348,65 @@ func main() {
     assert(flashed.flash!.chip.equals("esp32s3"), "the flash's chip")
     expect_refusal(flash_board(55, ""), "b.toml: line 48, column 2: `chip` is missing from [flash]")
     expect_refusal(flash_board(55, "chip = 3"), "b.toml: line 55, column 8: `chip` in [flash] is an integer, not a string")
-    expect_refusal(flash_board(55, "chip = \"esp32s3\"\nchips = \"esp32s3\""), "b.toml: line 56, column 1: `chips` is not a key of [flash], which takes `chip`, `base`, `len`, `ibus`, `dbus`, `root-slot`, `slots`")
+    expect_refusal(flash_board(55, "chip = \"esp32s3\"\nchips = \"esp32s3\""), "b.toml: line 56, column 1: `chips` is not a key of [flash], which takes `chip`, `base`, `len`, `boot`, `ibus`, `dbus`, `root-slot`, `slots`")
+
+    // How the ROM starts the image: a direct board states where the ROM reads
+    // its word, an esptool board where its loader image is written and what
+    // its header says.
+    let direct = try! Board.parse(flash_board(0, ""), "b.toml")
+    assert(not direct.flash!.boot.esptool && direct.flash!.boot.magic_at == 0x400, "a direct boot's word")
+    let esp = try! Board.parse(flash_board(56, esptool_boot("")), "b.toml")
+    assert(esp.flash!.boot.esptool && esp.flash!.boot.at == 0x1000 && esp.flash!.boot.chip_id == 0 &&
+           esp.flash!.boot.mode.equals("dio") && esp.flash!.boot.speed.equals("40m"), "an esptool boot")
+    expect_refusal(flash_board(56, ""), "b.toml: line 48, column 2: `boot` is missing from [flash]")
+    expect_refusal(flash_board(56, "boot = 4"), "b.toml: line 56, column 8: `boot` in [flash] is an integer, not a table")
+    expect_refusal(flash_board(56, "boot = \{ format = \"flat\" \}"),
+                   "b.toml: line 56, column 10: `format` in `boot` in [flash] is \"flat\", not one of \"direct\", \"esptool\"")
+    expect_refusal(flash_board(56, "boot = \{ format = \"direct\" \}"),
+                   "b.toml: line 56, column 1: `magic-at` is missing from the inline table `flash.boot`")
+    expect_refusal(flash_board(56, "boot = \{ format = \"direct\", magic-at = 0x400, at = 0x1000 \}"),
+                   "b.toml: line 56, column 47: `at` is not a key of `boot` in [flash], which takes `format`, `magic-at`")
+    expect_refusal(flash_board(56, "boot = \{ format = \"direct\", magic-at = 0x40_0000 \}"),
+                   "b.toml: line 56, column 29: `magic-at` in `boot` in [flash] is 0x400000, and the 8 bytes the ROM reads there do not lie in the 0x400000-byte flash")
+    expect_refusal(flash_board(56, "boot = \{ format = \"direct\", magic-at = 0x3F_FFFC \}"),
+                   "b.toml: line 56, column 29: `magic-at` in `boot` in [flash] is 0x3ffffc, and the 8 bytes the ROM reads there do not lie in the 0x400000-byte flash")
+    expect_refusal(flash_board(56, esptool_boot(", chip = 1")),
+                   "b.toml: line 56, column 85: `chip` is not a key of `boot` in [flash], which takes `format`, `at`, `chip-id`, `mode`, `speed`")
+    expect_refusal(flash_board(56, "boot = \{ format = \"esptool\", chip-id = 0, mode = \"dio\", speed = \"40m\" \}"),
+                   "b.toml: line 56, column 1: `at` is missing from the inline table `flash.boot`")
+    expect_refusal(flash_board(56, "boot = \{ format = \"esptool\", at = 0x1002, chip-id = 0, mode = \"dio\", speed = \"40m\" \}"),
+                   "b.toml: line 56, column 30: `at` in `boot` in [flash] is 0x1002: an esptool image is written on a 4-byte boundary, and its 24-byte header lies in the 0x400000-byte flash")
+    expect_refusal(flash_board(56, "boot = \{ format = \"esptool\", at = 0x3F_FFF8, chip-id = 0, mode = \"dio\", speed = \"40m\" \}"),
+                   "b.toml: line 56, column 30: `at` in `boot` in [flash] is 0x3ffff8: an esptool image is written on a 4-byte boundary, and its 24-byte header lies in the 0x400000-byte flash")
+    expect_refusal(flash_board(56, "boot = \{ format = \"esptool\", at = 0x10_0000, chip-id = 0, mode = \"dio\", speed = \"40m\" \}"),
+                   "b.toml: line 56, column 30: `at` in `boot` in [flash] is 0x100000, which is not below `root-slot` (0x100000) and `slots` (0x180000): the image is the first thing in the flash")
+    expect_refusal(flash_board(56, "boot = \{ format = \"esptool\", at = 0x1000, chip-id = 0x1_0000, mode = \"dio\", speed = \"40m\" \}"),
+                   "b.toml: line 56, column 43: `chip-id` in `boot` in [flash] is 0x10000, which a header's 16 bits do not hold")
+    expect_refusal(flash_board(56, "boot = \{ format = \"esptool\", at = 0x1000, chip-id = 0, mode = \"fast\", speed = \"40m\" \}"),
+                   "b.toml: line 56, column 56: `mode` in `boot` in [flash] is \"fast\", not one of \"qio\", \"qout\", \"dio\", \"dout\"")
+    expect_refusal(flash_board(56, "boot = \{ format = \"esptool\", at = 0x1000, chip-id = 0, mode = \"dio\", speed = \"100m\" \}"),
+                   "b.toml: line 56, column 70: `speed` in `boot` in [flash] is \"100m\" over a 0x400000-byte flash: the speed is one of \"40m\", \"26m\", \"20m\", \"80m\", and the flash a power of two from 1 MiB to 16 MiB")
+
+    // The processor sawc is told to build for: stated once, and the board's C
+    // flags are for the same one.
+    assert((try! Board.parse(text_of(&lines), "b.toml")).cpu.is_empty(), "no cpu unless stated")
+    let with_cpu = "cflags = [\"-mcpu=esp32\"]\ncpu = \"esp32\""
+    assert((try! Board.parse(with_line(9, with_cpu), "b.toml")).cpu.equals("esp32"), "a stated cpu")
+    expect_refusal(with_line(9, "cflags = [\"-march=rv32imac_zicsr\"]\ncpu = \"esp32\""),
+                   "b.toml: line 10, column 1: `cpu` in [board] is \"esp32\", and `cflags` has no `-mcpu=esp32`: the board's C is built for the processor its Saw is")
+    expect_refusal(with_line(9, "cflags = [\"-mcpu=esp32s3\"]\ncpu = \"esp32\""),
+                   "b.toml: line 10, column 1: `cpu` in [board] is \"esp32\", and `cflags` has no `-mcpu=esp32`: the board's C is built for the processor its Saw is")
+    expect_refusal(with_line(9, "cflags = [\"-mcpu=\"]\ncpu = \"\""),
+                   "b.toml: line 10, column 1: `cpu` in [board] is \"\", and `cflags` has no `-mcpu=`: the board's C is built for the processor its Saw is")
+}
+
+// The esptool `boot` of a flash board, with `extra` inside its table's end.
+func esptool_boot(extra: String) -> String {
+    "boot = \{ format = \"esptool\", at = 0x1000, chip-id = 0, mode = \"dio\", speed = \"40m\"{extra} \}"
 }
 
 // The board, made in-place, with a [flash] after the rest whose line `n`
-// (48 to 55) is replaced by `with`; 0 replaces none.
+// (48 to 56) is replaced by `with`; 0 replaces none.
 func flash_board(n: Int, with: String) -> String {
     var lines = board_lines()
     lines[6] = "placement = \"in-place\""
@@ -367,7 +417,8 @@ func flash_board(n: Int, with: String) -> String {
                                  "dbus = \{ base = 0x3C00_0000, len = 0x200_0000 \}",         // 52
                                  "root-slot = \{ base = 0x10_0000, len = 0x8_0000 \}",        // 53
                                  "slots = \{ base = 0x18_0000, len = 0x8_0000, count = 1 \}", // 54
-                                 "chip = \"esp32s3\""]                                       // 55
+                                 "chip = \"esp32s3\"",                                       // 55
+                                 "boot = \{ format = \"direct\", magic-at = 0x400 \}"]       // 56
     var i = 0
     while i < flash.len() {
         if i + 48 == n {
