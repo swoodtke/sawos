@@ -454,6 +454,49 @@ The second patch adds one optional region kind: `[hot.regions.text]` with
   `ipc_profile` at `none` and `core`, with and without the gather. Patch 1's
   identity proof does not apply to it.
 
+## 7. The board's cache, declared
+
+A board whose code runs from flash through a cache states the cache's shape,
+so the builder can check the gather and report the hot path's spread. This
+rides with the gather (patch 2): the same table, the same ELF check, the same
+board run.
+
+```toml
+# The instruction cache in front of the flash windows (ABI.md §14j).
+[cache.icache]
+len = 0x8000                       # bytes
+ways = 8
+line = 32                          # bytes
+```
+
+- **Optional.** A board without `[cache]` checks and reports nothing new:
+  riscv32, riscv32-flat, arm64 and the C3, whose code runs from RAM.
+- **What it covers.** The `[flash]` windows' code addresses: a function
+  there is cached, one in a fast region is not.
+- **Held to the HAL.** `sosimage board` compiles the HAL's numbers, as it
+  does the console window (`boardcheck.saw:303`), and refuses a table that
+  differs from them. On the S3 these are `ICACHE_BYTES`, `ICACHE_WAYS` and
+  `ICACHE_LINE` (`lib.saw:2072`), which the HAL already hands the cache at
+  boot, so the shape has one source. A HAL that states no such numbers
+  cannot state the table. `len` must be `ways × line × sets` with a whole
+  number of sets.
+- **The refusal.** With `[cache]` and a gather region, the linked
+  `_hot_text_end − _hot_text_start` must not exceed `len`: past that, the
+  block evicts its own lines and the gather no longer holds. The message
+  names both numbers and the groups that would move to a fast region.
+- **The report.** After a link, the usage report prints, for the hot path's
+  cached functions (whole extents, so an upper bound on what a call runs),
+  the most lines that fall in any one set against `ways`. It is printed and
+  never refused: whole extents overcount, and code outside the list (the
+  dispatcher, the processes') shares the sets. It is the number that moved
+  in Part A, now visible at build time.
+- **Its tests.** The builder's: the table read and its refusals (a
+  non-multiple `len`, a mismatch with the HAL's numbers, a table on a HAL
+  without them), the block over `len`, and the report's count on a
+  synthetic symbol table.
+- **Later users.** Staggering each process's code start (a separate issue)
+  reads `len / ways` from this table.
+
 ## The implementation unit
 
 **SO-190 U1: the generic hot layout.** Sonnet, two patches.
@@ -487,9 +530,11 @@ The second patch adds one optional region kind: `[hot.regions.text]` with
     - CLAUDE.md's repo-map lines for the S3 HAL and `kernel/`.
   - **Tests:** builder `blade test`, the S3 smoke's narrowed cases, and the
     identity table.
-- **p2, the gather** (section 6), which the pad run confirmed. It is
-  small: one region kind, one INCLUDE, its check and its tests. It needs a
-  board run of its four images.
+- **p2, the gather and the cache table** (sections 6 and 7); the pad run
+  confirmed the aliasing the gather answers. It is small: one region kind,
+  one INCLUDE, the `[cache]` table and its HAL check, the block's refusal,
+  the report line, and their tests. It needs a board run of its four
+  images.
 
 ## The owner's rulings
 
