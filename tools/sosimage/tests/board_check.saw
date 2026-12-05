@@ -12,7 +12,8 @@ import std.path.{Path}
 import std.systemerror.{SystemErrorKind}
 import sosimage.board.{Board}
 import sosimage.hotiram.{read_hot_list, tree_root}
-import sosimage.boardcheck.{HalFacts, check_board, facts_symbol, hal_facts, read_hal_facts}
+import sosimage.boardcheck.{CacheFacts, HalFacts, check_board, check_board_cache, check_cache, facts_symbol,
+                            hal_facts, read_hal_facts}
 import sosimage.build.{build_kernel, ensure_directory}
 import sosimage.limits.{ImageLimits}
 import sosimage.kernel.{KernelFacts}
@@ -447,6 +448,16 @@ func main() {
     let r8_list = try! read_hot_list(&r8, try! tree_root(&r8))
     assert(r8_list.names.len() == 4, "the R8's groups")
 
+    // The cache table against the HAL's numbers: each one held, naming both.
+    let cache_facts = CacheFacts(len: 0x8000, ways: 8, line: 32)
+    assert(cache_message(&s3, &cache_facts).is_empty(), "the S3's cache as the HAL states it")
+    assert(cache_message(&s3, &CacheFacts(len: 0x4000, ways: 8, line: 32)).equals("{s3_file}: [cache.icache] len is 0x8000, and the HAL's ICACHE_BYTES is 0x4000"),
+           "another length")
+    assert(cache_message(&s3, &CacheFacts(len: 0x8000, ways: 4, line: 32)).equals("{s3_file}: [cache.icache] ways is 8, and the HAL's ICACHE_WAYS is 4"),
+           "other ways")
+    assert(cache_message(&s3, &CacheFacts(len: 0x8000, ways: 8, line: 64)).equals("{s3_file}: [cache.icache] line is 32, and the HAL's ICACHE_LINE is 64"),
+           "another line")
+
     // The riscv32 HAL, compiled: its numbers as read, and a board that
     // disagrees with them refused.
     let staging = "../../.build/sosimage-tests/hal"
@@ -471,6 +482,16 @@ func main() {
            "{file}: root's region (ROOT_LOAD_BASE to ROOT_REGION_TOP, 0x80200000 to 0x80240000) is not inside the default process range ram, 0x80200000 to 0x80230000")
     expect(&virt_with("len = 0x20_0000", "len = 0x10_0000"), &profile, &compiled,
            "{file}: [ram.kernel], the kernel's, runs from 0x80000000 to 0x80100000, and root's region begins at 0x80200000 (ROOT_LOAD_BASE): the kernel range ends where root's region begins")
+
+    // A board with a cache, built against a HAL that states none, is refused,
+    // and one without a cache compiles nothing for it.
+    let no_cache = match check_board_cache(&s3, &profile, "{staging}/cache") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    assert(no_cache.starts_with("{s3_file}: [cache.icache] states a cache, and the HAL does not export ICACHE_BYTES, ICACHE_WAYS and ICACHE_LINE: "),
+           "a HAL with no cache: {no_cache}")
+    assert(no_cache_message(&virt, &profile, "{staging}/cache").is_empty(), "no cache table, nothing compiled")
 
     // A record of another version is refused.
     try! ensure_directory(staging)
@@ -539,4 +560,18 @@ func main() {
         case Err(e) -> e.message
     }
     assert(refused.equals("img: `waiters` is 2, below the kernel's floor of 4: an image raises a limit and never lowers one"), "a lowering: {refused}")
+}
+
+func cache_message(board: &Board, facts: &CacheFacts) -> String {
+    match check_cache(&board, &facts) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func no_cache_message(board: &Board, profile: &Profile, staging: String) -> String {
+    match check_board_cache(&board, &profile, staging) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
 }

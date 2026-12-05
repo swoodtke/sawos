@@ -48,8 +48,10 @@ kernel/esp32s3.ld   the flash layout across the two bus windows, with an image
 kernel/hot.txt      this HAL's part of the kernel functions an IPC round trip
                     runs (the copies, the FP helpers, the C leaves), under
                     the group names of the tree's kernel/hot.txt, which the
-                    `hot` key links into IRAM as board.toml's `[hot]` says
-                    (ABI.md §14j)
+                    `hot` key links into IRAM as board.toml's `[hot]` says;
+                    the ones no chosen group took are gathered at the head of
+                    `.text`, held to the cache board.toml's `[cache.icache]`
+                    states (ABI.md §14j)
 user/syscall.c      the `syscall` stub every root and child links
 user/user.ld        every process: code and read-only data in place in its
                     flash slot, writable data in its DRAM region, both

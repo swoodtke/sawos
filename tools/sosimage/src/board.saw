@@ -72,6 +72,15 @@
 //!     gives = "kernel"                   optional: the [ram.*] range whose
 //!                                        start moves up as much as it grows
 //!
+//!     [hot.regions.text]                 optional: gather the functions no
+//!     gather = true                      fast region took, ahead of `.text`
+//!
+//!     [cache.icache]                     optional: the instruction cache in
+//!     len = 0x8000                       front of the flash windows, bytes
+//!     ways = 8
+//!     line = 32                          bytes
+//!     shared = false                     true: it also serves the data window
+//!
 //! `[hot]` describes where the kernel's hot path goes: `kernel/hot.txt`, the
 //! tree's list of groups of kernel functions, and the list of the HAL's own,
 //! which the kernel's script links into the regions named here
@@ -81,6 +90,21 @@
 //! (`hot_NAME.ld`, `hot_NAME_sections.ld`) and of its symbols (`HOT_NAME_BASE`,
 //! `HOT_NAME_LEN` and `HOT_NAME_BYTES`, the name in capitals, and
 //! `_NAME_start` and `_NAME_end`). A board without `[hot]` places nothing.
+//!
+//! The one region named `text` is the gather's: `gather = true` and no other
+//! key. The functions of the lists that no chosen group took are linked
+//! contiguously at the head of the flash code, in list order, between
+//! `_hot_text_start` and `_hot_text_end` (`hot_text_sections.ld`), so the
+//! flash-resident part of the hot path keeps its shape whatever is linked
+//! around it.
+//!
+//! `[cache.icache]` states the cache a board's flash code runs through: its
+//! `len` in bytes, `ways`, `line` in bytes, and whether it is `shared`, also
+//! serving the flash data window. `len` is `ways` times `line` times a whole
+//! number of sets, and the board has a `[flash]`, whose code window the cache
+//! covers. `sosimage board` holds the three numbers to the HAL's
+//! `ICACHE_BYTES`, `ICACHE_WAYS` and `ICACHE_LINE`, and the gather's block is
+//! held to `len` and counted by set (`sosimage.hotiram`).
 //!
 //! A RAM range's `atomics` states that the processor's word atomics work on
 //! its bytes. A process's region and a heap's pool take only such a range:
@@ -117,7 +141,10 @@
 //! regions or twice in one, a region named other than in lower case, digits
 //! and `_`, a region whose base and length pass its limit, a grain that is
 //! not a power of two, a `gives` that is no kernel range, a default that is
-//! not a value of the key, and a build key named `hot`.
+//! not a value of the key, and a build key named `hot`; a gather region that
+//! is not named `text`, says `gather = false` or has another key; and in
+//! `[cache.icache]`: a missing key, a `len` that is not a whole number of
+//! sets, a cache on a board with no `[flash]`.
 
 import std.path.{Path}
 import toml.{TomlKind, TomlPosition, TomlTable}
@@ -247,11 +274,34 @@ public struct HotSpec {
     /// The `hot` key's value when an image states none.
     default: String
     regions: Vector<HotRegion>
+    /// Whether the board has the gather region, `[hot.regions.text]`.
+    gather: Bool
     at: TomlPosition
 }
 
 @synthesize
 extension HotSpec: ExplicitCopy {}
+
+/// A board's `[cache.icache]`: the instruction cache in front of its flash.
+public struct CacheSpec {
+    /// Its size in bytes, its ways and its line in bytes.
+    len: UInt64
+    ways: UInt64
+    line: UInt64
+    /// Whether it also serves the flash data window.
+    shared: Bool
+    at: TomlPosition
+}
+
+@synthesize
+extension CacheSpec: ExplicitCopy {}
+
+extension CacheSpec {
+    /// The sets: `len` over `ways` lines of `line` bytes.
+    public func sets(&self) -> UInt64 {
+        self.len / (self.ways * self.line)
+    }
+}
 
 /// A named count, as a `[limits]` or a `[quota]` table states it.
 public struct NamedCount {
@@ -404,6 +454,9 @@ public struct Board {
     /// `[hot]`, and whether the board states one.
     has_hot: Bool
     hot: HotSpec
+    /// `[cache.icache]`, and whether the board states one.
+    has_cache: Bool
+    icache: CacheSpec
     reserved_lines: Vector<Int>
 }
 
@@ -487,7 +540,7 @@ extension Board {
     /// Reads a board description's top-level table.
     public static func read(root: &TomlTable, file: String) -> Result<Board, BuildError> {
         let top_keys: Vector<String> = ["format", "board", "emulator", "ram", "flash",
-                                        "types", "devices", "limits", "keys", "lines", "hot"]
+                                        "types", "devices", "limits", "keys", "lines", "hot", "cache"]
         try only_keys(&root, &top_keys, file, "a board description")
         try check_format(&root, file)
 
@@ -589,7 +642,7 @@ extension Board {
         if let ks = root.table("keys") {
             keys = try read_keys(&ks, &head.modules, file)
         }
-        var hot = HotSpec(list: "", default: "", regions: Vector<HotRegion>(),
+        var hot = HotSpec(list: "", default: "", regions: Vector<HotRegion>(), gather: false,
                           at: root.defined_at())
         var has_hot = false
         try expect_table(&root, "hot", file)
@@ -599,6 +652,22 @@ extension Board {
             if key_of_name(&keys, "hot") != None {
                 return refused(file, hot.at,
                                "`hot` is the hot path's build key when a board has [hot], and [keys.hot] states another")
+            }
+        }
+        var icache = CacheSpec(len: 0, ways: 0, line: 0, shared: false, at: root.defined_at())
+        var has_cache = false
+        try expect_table(&root, "cache", file)
+        if let c = root.table("cache") {
+            let cache_tables: Vector<String> = ["icache"]
+            try only_keys(&c, &cache_tables, file, "[cache]")
+            try require_table(&c, "icache", file)
+            if let i = c.table("icache") {
+                icache = try read_icache(&i, word, file)
+                has_cache = true
+                if flash == None {
+                    return refused(file, icache.at,
+                                   "[cache.icache] is the cache in front of the flash windows, and this board has no [flash]")
+                }
             }
         }
         if let b = root.table("board") {
@@ -625,6 +694,7 @@ extension Board {
                      members: devices.members.copy(), device_inputs: devices.inputs.copy(),
                      has_limits: has_limits, limits: move limits, keys: move keys,
                      has_hot: has_hot, hot: move hot,
+                     has_cache: has_cache, icache: move icache,
                      reserved_lines: move reserved_lines)
     }
 
@@ -958,6 +1028,7 @@ func read_hot(h: &TomlTable, ram: &RamSet, word: Int, file: String) -> Result<Ho
     let default = try text(&h, "default", file)
     try require_table(&h, "regions", file)
     var regions = Vector<HotRegion>()
+    var gather = false
     if let rs = h.table("regions") {
         let names = try! rs.keys()
         var n = 0
@@ -966,6 +1037,11 @@ func read_hot(h: &TomlTable, ram: &RamSet, word: Int, file: String) -> Result<Ho
             n = n + 1
             try require_table(&rs, name, file)
             if let t = rs.table(name) {
+                if name.equals(gather_region()) || t.contains("gather") {
+                    try read_gather(&t, name, file)
+                    gather = true
+                    continue
+                }
                 try! regions.push(try read_hot_region(&t, name, &ram, word, file, where_is(&rs, name)))
             }
         }
@@ -979,7 +1055,57 @@ func read_hot(h: &TomlTable, ram: &RamSet, word: Int, file: String) -> Result<Ho
         return refused(file, where_is(&h, "default"),
                        "`default` in [hot] is \"{default}\", which is not a value of the `hot` key: `none`, `all`, or the groups {hot_groups_of(&regions).join(", ")} joined by `-` in that order")
     }
-    return HotSpec(list: list, default: default, regions: move regions, at: h.defined_at())
+    return HotSpec(list: list, default: default, regions: move regions, gather: gather,
+                   at: h.defined_at())
+}
+
+/// The name of the gather region's table.
+public func gather_region() -> String { "text" }
+
+/// `[hot.regions.text]`: `gather = true` and nothing else. `name` is the
+/// table's name; a table that says `gather` under another name, or the name
+/// without `gather = true`, is refused.
+func read_gather(t: &TomlTable, name: String, file: String) -> Result<Void, BuildError> {
+    let what = "[hot.regions.{name}]"
+    if not name.equals(gather_region()) {
+        return refused(file, where_is(&t, "gather"),
+                       "`gather` is the key of [hot.regions.{gather_region()}] alone, and {what} states it")
+    }
+    let gather_keys: Vector<String> = ["gather"]
+    try only_keys(&t, &gather_keys, file, what)
+    let on = try t.boolean("gather") catch {
+        return toml_refused(file, error)
+    }
+    if not on {
+        return refused(file, where_is(&t, "gather"),
+                       "{what} is the gather region, and says `gather = false`: leave the table out")
+    }
+    return
+}
+
+/// `[cache.icache]`: its length, ways and line, whole sets of them, and
+/// whether it is shared with the data window.
+func read_icache(t: &TomlTable, word: Int, file: String) -> Result<CacheSpec, BuildError> {
+    let what = "[cache.icache]"
+    let cache_keys: Vector<String> = ["len", "ways", "line", "shared"]
+    try only_keys(&t, &cache_keys, file, what)
+    let len = try size(&t, "len", word, file, what)
+    let ways = try size(&t, "ways", word, file, what)
+    let line = try size(&t, "line", word, file, what)
+    let shared = try t.boolean("shared") catch {
+        return toml_refused(file, error)
+    }
+    if ways == 0 {
+        return refused(file, where_is(&t, "ways"), "`ways` in {what} is 0: a cache has at least one way")
+    }
+    if line == 0 || (line & (line - 1)) != 0 {
+        return refused(file, where_is(&t, "line"), "`line` in {what} is {line}: a power of two bytes")
+    }
+    if len == 0 || len % (ways * line) != 0 {
+        return refused(file, where_is(&t, "len"),
+                       "`len` in {what} is {hex(len)}, and {ways} ways of {line}-byte lines hold whole sets of {ways * line} bytes")
+    }
+    return CacheSpec(len: len, ways: ways, line: line, shared: shared, at: t.defined_at())
 }
 
 /// Refuses regions that share addresses, or a group.

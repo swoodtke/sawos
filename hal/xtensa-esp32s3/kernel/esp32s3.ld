@@ -23,6 +23,14 @@
  * does, and `sosimage board` holds the two to each other. The board's default
  * is `core`; at `none` nothing is added and the layout is the one below.
  *
+ * The functions of the lists that no chosen group took are the flash-resident
+ * part of the hot path. `[hot.regions.text]` gathers them: the builder writes
+ * `hot_text_sections.ld`, their input sections in list order, and `.text`
+ * includes it right after the reset path, between `_hot_text_start` and
+ * `_hot_text_end`, so the part keeps its shape in the instruction cache
+ * whatever is linked around it. The builder holds each of them to the block,
+ * and the block to the cache's length (`[cache.icache]`).
+ *
  * The mask ROM maps flash offset 0 at 0x4200_0000 (IBUS, instructions) and at
  * 0x3C00_0000 (DBUS, data) before it jumps in (../ABI.md §2a). This script
  * lays the image out in fixed parts of flash: first everything fetched as
@@ -193,6 +201,9 @@ SECTIONS {
      * path's pool and code lead so they sit next to `.entry`. */
     .text : ALIGN(4) {
         *(.literal.start) *(.text.start)
+        _hot_text_start = .;
+        INCLUDE hot_text_sections.ld
+        _hot_text_end = .;
         *(.literal .literal.* .text .text.*)
     } > FLASH
 

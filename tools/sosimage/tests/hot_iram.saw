@@ -3,10 +3,15 @@
 // groups a value chooses and what they grow a region by, and the linked kernel
 // held to the groups. The ESP32-S3 and ESP32-S3 with PSRAM descriptions' own
 // `[hot]` and lists are read here too, each refusal of a `[hot]` table named.
+// The gather's pieces and its check, the block's refusal, the count of lines
+// in a cache set and the report's lines over synthetic symbol tables, and the
+// `[cache.icache]` table's refusals.
 
 import sosimage.board.{Board, HotRegion}
-import sosimage.hotiram.{HotFile, HotList, check_growth, check_hot, hot_chosen, hot_pieces,
-                         merge_hot, parse_hot_file, read_hot_list, tree_root}
+import sosimage.hotiram.{HotFile, HotList, HotPlan, check_block, check_gather, check_growth,
+                         check_hot, gather_pieces, hot_chosen, hot_pieces, hot_report,
+                         merge_hot, most_lines_in_a_set, parse_hot_file, read_hot_list,
+                         tree_root}
 import sosimage.tool.{read_text}
 
 func kernel_text() -> String {
@@ -233,6 +238,176 @@ func main() {
            "regions that overlap")
     let two = board_of("{s3_text()}{other.replace("[\"core\"]", "[\"extra\"]")}")
     assert(two.hot_values().len() == 32, "a group more, a value for each choice of five but all of them, and none and all")
+
+    // The gather region and the cache table, as the boards state them.
+    assert(s3.hot.gather && s3.has_cache && r8.hot.gather && r8.has_cache, "both S3 boards gather and state a cache")
+    assert(s3.icache.len == 0x8000 && s3.icache.ways == 8 && s3.icache.line == 32 && not s3.icache.shared &&
+           s3.icache.sets() == 128, "the S3's cache: 128 sets")
+    assert(not board_of(s3_text().replace("[hot.regions.text]\ngather = true\n", "")).hot.gather, "no gather without the table")
+    assert(board_refusal(s3_text().replace("[cache.icache]", "[cache.xcache]")).contains("`xcache` is not a key of [cache], which takes `icache`"),
+           "a cache table of another name")
+    assert(board_refusal(s3_text().replace("gather = true", "gather = false")).contains("is the gather region, and says `gather = false`"),
+           "gather = false")
+    assert(board_refusal(s3_text().replace("gather = true", "gather = true\ngroups = [\"core\"]")).contains("`groups` is not a key of [hot.regions.text], which takes `gather`"),
+           "a gather region with groups")
+    assert(board_refusal(s3_text().replace("[hot.regions.text]\ngather = true", "[hot.regions.text]")).contains("gather"),
+           "a gather region without gather")
+    assert(board_refusal("{s3_text()}\n[hot.regions.fast]\ngather = true\n").contains("`gather` is the key of [hot.regions.text] alone, and [hot.regions.fast] states it"),
+           "gather under another name")
+    assert(board_refusal(s3_text().replace("shared = false\n", "")).contains("shared"), "a cache with no `shared`")
+    assert(board_refusal(s3_text().replace("len = 0x8000\nways", "len = 0x8020\nways")).contains("`len` in [cache.icache] is 0x8020, and 8 ways of 32-byte lines hold whole sets of 256 bytes"),
+           "a length of a part of a set")
+    assert(board_refusal(s3_text().replace("ways = 8\nline", "ways = 0\nline")).contains("`ways` in [cache.icache] is 0"),
+           "no ways")
+    assert(board_refusal(s3_text().replace("line = 32\nshared", "line = 48\nshared")).contains("`line` in [cache.icache] is 48: a power of two bytes"),
+           "a line that is not a power of two")
+    assert(board_refusal(s3_text().replace("len = 0x8000\nways", "len = 0x8100\nways")).equals("ok"),
+           "a whole number of sets that is not a power of two is a cache")
+    assert(board_refusal(s3_text().replace("ways = 8\nline", "ways = 8\nsets = 128\nline")).contains("`sets` is not a key of [cache.icache], which takes `len`, `ways`, `line`, `shared`"),
+           "a key the table does not have")
+    let virt_text = try! read_text("../../hal/riscv32/board.toml")
+    assert(board_refusal_of("{virt_text}\n[cache.icache]\nlen = 0x8000\nways = 8\nline = 32\nshared = false\n").contains("[cache.icache] is the cache in front of the flash windows, and this board has no [flash]"),
+           "a cache on a board with no flash")
+
+    // The gather's pieces: the functions no chosen group took, in list order.
+    let core_gather = gather_pieces(&list, &core_only, true)
+    assert(core_gather.len() == 3 && core_gather.get(1)!.equals("        *(\".literal.memcpy_k\" \".text.memcpy_k\")") &&
+           core_gather.get(2)!.equals("        *(\".literal.memmove\" \".text.memmove\")"),
+           "the unchosen group's functions, in list order: {core_gather.join("|")}")
+    let none_gather = gather_pieces(&list, &none, true)
+    assert(none_gather.len() == 7 && none_gather.get(1)!.contains("ktrap") && none_gather.get(6)!.contains("memmove") &&
+           none_gather.get(3)!.contains("memcpy\"") && none_gather.get(5)!.contains("memcpy_k"),
+           "every function when none is chosen, the groups in order: {none_gather.join("|")}")
+    let every = try! hot_chosen("all", &s3)
+    assert(gather_pieces(&list, &every, true).len() == 1, "nothing to gather at all")
+    assert(gather_pieces(&list, &none, false).len() == 1, "no gather without the region")
+
+    // The gather's check: a listed function, linked, lies in
+    // [_hot_text_start, _hot_text_end). The ones of the chosen groups are not
+    // held to it, and one the link lacks is not named.
+    var block = Map<String, UInt>()
+    let _ = try! block.insert("_hot_text_start", 0x4200_0100)
+    let _ = try! block.insert("_hot_text_end", 0x4200_0200)
+    let _ = try! block.insert("memcpy_k", 0x4200_0100)
+    let _ = try! block.insert("memmove", 0x4200_01FC)
+    let _ = try! block.insert("ktrap", 0x4037_8100)
+    assert(gather_message(&list, "core", &block).is_empty(), "the block's first byte and last word are inside")
+    let _ = try! block.insert("memmove", 0x4200_0200)
+    assert(gather_message(&list, "core", &block).equals("the image does not gather the hot path's list (1 functions): group pipes: memmove is at 0x42000200, outside the gather (0x42000100 to 0x42000200)"),
+           "the block's end is outside: {gather_message(&list, "core", &block)}")
+    let _ = try! block.insert("memmove", 0x4200_01FC)
+    let _ = try! block.insert("memcpy_k", 0x4200_00FC)
+    assert(gather_message(&list, "core", &block).contains("group pipes: memcpy_k is at 0x420000fc, outside the gather"),
+           "a function below the block")
+    assert(gather_message(&list, "none", &block).contains("(2 functions)"), "none chosen: ktrap is outside the block too")
+    assert(gather_message(&list, "core-pipes", &block).is_empty(), "every group chosen: nothing is held to the block")
+    var unlinked = Map<String, UInt>()
+    let _ = try! unlinked.insert("_hot_text_start", 0x4200_0100)
+    let _ = try! unlinked.insert("_hot_text_end", 0x4200_0200)
+    assert(gather_message(&list, "none", &unlinked).is_empty(), "functions the link lacks are not named")
+    var headless = Map<String, UInt>()
+    let _ = try! headless.insert("_hot_text_end", 0x4200_0200)
+    assert(gather_message(&list, "none", &headless).contains("has no `_hot_text_start`"), "a script with no gather")
+    var endless = Map<String, UInt>()
+    let _ = try! endless.insert("_hot_text_start", 0x4200_0100)
+    assert(gather_message(&list, "none", &endless).contains("has no `_hot_text_end`"), "a script with no end")
+
+    // The block against the cache: its length is the most a block may be.
+    var span = Map<String, UInt>()
+    let _ = try! span.insert("_hot_text_start", 0x4200_0100)
+    let _ = try! span.insert("_hot_text_end", 0x4200_8100)
+    assert(block_message(&list, "core", &span, &s3).is_empty(), "a block of the cache's length")
+    let _ = try! span.insert("_hot_text_end", 0x4200_8101)
+    assert(block_message(&list, "core", &span, &s3).equals("the image: the gather's block, _hot_text_start to _hot_text_end, is 32769 bytes, longer than the instruction cache's 32768 ([cache.icache] len): it would evict its own lines. The groups pipes are in it; the `hot` key moves a group into a fast region"),
+           "a block of one byte more: {block_message(&list, "core", &span, &s3)}")
+    assert(block_message(&list, "none", &span, &s3).contains("The groups core, pipes are in it"), "the groups at none")
+
+    // The lines in a cache set, over whole extents: four sets of 32-byte
+    // lines, so a line's set is its number modulo 4.
+    var at = Map<String, UInt>()
+    var size = Map<String, UInt>()
+    put(&var at, &var size, "ktrap", 0x4200_02E0, 0x20)
+    put(&var at, &var size, "memcpy", 0x4200_0080, 0x21)
+    put(&var at, &var size, "memmove", 0x4200_0100, 0)
+    put(&var at, &var size, "memcpy_k", 0x4200_0200, 8)
+    put(&var at, &var size, "saw a.b(x: [Int])", 0x4200_0210, 4)
+    let lo: UInt = 0x4200_0000
+    let hi: UInt = 0x4200_1000
+    assert(most_lines_in_a_set(&list, &none, &at, &size, lo, hi, 32, 4) == 3,
+           "set 0 holds lines 4, 8 and 16, and an exact fit (line 23) does not spill into it: a byte over is two lines, no size is one byte, a line twice is one")
+    assert(most_lines_in_a_set(&list, &core_only, &at, &size, lo, hi, 32, 4) == 2,
+           "the chosen group's functions are not counted")
+    assert(most_lines_in_a_set(&list, &none, &at, &size, lo, 0x4200_0100, 32, 4) == 1,
+           "a function at the window's end is outside it")
+    assert(most_lines_in_a_set(&list, &none, &at, &size, 0x4200_0080, 0x4200_0210, 32, 4) == 3,
+           "a function at the window's start is inside it, and at its end outside")
+    assert(most_lines_in_a_set(&list, &none, &at, &size, lo, hi, 32, 8) == 2,
+           "eight sets: set 0 holds lines 8 and 16")
+
+    // The report: the regions' lines, then the cache's, over a table shaped
+    // as a linked kernel's. 128 sets: a line 4 KiB on is in the same set.
+    var linked = Map<String, UInt>()
+    var extents = Map<String, UInt>()
+    let _ = try! linked.insert("_iram_start", 0x4037_8000)
+    let _ = try! linked.insert("_iram_end", 0x4037_8400)
+    let _ = try! linked.insert("HOT_IRAM_BYTES", 0)
+    let _ = try! linked.insert("_bss_end", 0x3FCA_0000)
+    let _ = try! linked.insert("_hot_text_start", 0x4200_0000)
+    let _ = try! linked.insert("_hot_text_end", 0x4200_3010)
+    put(&var linked, &var extents, "ktrap", 0x4200_0000, 0x20)
+    put(&var linked, &var extents, "memcpy_k", 0x4200_1000, 0x40)
+    put(&var linked, &var extents, "memmove", 0x4200_2000, 4)
+    put(&var linked, &var extents, "memcpy", 0x4200_2020, 4)
+    let plan = HotPlan(board: s3.copy(), list: list.copy(), choice: try! hot_chosen("none", &s3))
+    let report = try! hot_report(&plan, &linked, &extents, "the image")
+    assert(report.len() == 2 && report.get(0)!.equals("hot iram used=1024 window=16384 dram_left=65536"), "the region's line: {report.join("|")}")
+    assert(report.get(1)!.equals("cache icache gather=12304 max_set_lines=3 ways=8"),
+           "the cache's line: lines 0, 128 and 256 share set 0: {report.join("|")}")
+    var shared = s3.copy()
+    shared.icache.shared = true
+    let code_only = try! hot_report(&HotPlan(board: move shared, list: list.copy(), choice: try! hot_chosen("none", &s3)),
+                                    &linked, &extents, "the image")
+    assert(code_only.get(1)!.equals("cache icache gather=12304 max_set_lines=3 ways=8 code-only"), "a shared cache: code only")
+    var ungathered = s3.copy()
+    ungathered.hot.gather = false
+    let plain = try! hot_report(&HotPlan(board: move ungathered, list: list.copy(), choice: try! hot_chosen("none", &s3)),
+                                &linked, &extents, "the image")
+    assert(plain.get(1)!.equals("cache icache gather=0 max_set_lines=3 ways=8"), "no gather, no block: {plain.join("|")}")
+    let _ = try! linked.insert("_hot_text_end", 0x4200_8001)
+    assert(match hot_report(&plan, &linked, &extents, "the image") {
+               case Ok(_) -> "",
+               case Err(e) -> e.message
+           }.contains("is 32769 bytes, longer than the instruction cache's 32768"),
+           "the report refuses a block longer than the cache")
+}
+
+func board_refusal_of(text: String) -> String {
+    match Board.parse(text, "b.toml") {
+        case Ok(_) -> "ok",
+        case Err(e) -> e.message
+    }
+}
+
+func put(at: &var Map<String, UInt>, size: &var Map<String, UInt>, name: String, start: UInt, bytes: UInt) {
+    let _ = try! at.insert(name, start)
+    let _ = try! size.insert(name, bytes)
+}
+
+func gather_message(list: &HotList, value: String, table: &Map<String, UInt>) -> String {
+    let board = board_of(s3_text())
+    let c = try! hot_chosen(value, &board)
+    match check_gather(&list, &c, &table, "the image") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func block_message(list: &HotList, value: String, table: &Map<String, UInt>, board: &Board) -> String {
+    let c = try! hot_chosen(value, &board)
+    match check_block(&list, &c, &table, &board.icache, "the image") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
 }
 
 func growth_message(region: &HotRegion, growth: Int, gives_len: UInt64) -> String {

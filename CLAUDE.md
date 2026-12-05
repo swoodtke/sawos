@@ -55,13 +55,16 @@ hal/xtensa-esp32s3/  # the ESP32-S3 board, Xtensa (call0): kernel/ (boot.S,
                    # xtcore plus the board, hot.txt this
                    # HAL's part of the hot path's function list,
                    # esp32s3.ld, which INCLUDEs each image's generated
-                   # flash slots and hot-path pieces, sosimage's) + user/
+                   # flash slots and hot-path pieces, sosimage's, among them
+                   # the gather of the flash-resident part) + user/
                    # (the syscall stub, user.ld)
                    # + keys/ (an image's build keys, one module
                    # directory per value: the CPU clock, the console's stall
                    # count; the `hot` key, which
                    # groups of the kernel functions an IPC round trip runs
-                   # the link places in IRAM, is board.toml's `[hot]`) +
+                   # the link places in IRAM and gathers the rest of at the
+                   # head of `.text`, is board.toml's `[hot]`, and its
+                   # `[cache.icache]` is the cache the gather is held to) +
                    # dbias/ (`s3dbias`, the LDO settings from the
                    # eFuse) + ABI.md, the board facts. Reached by
                    # `make sos-smoke-esp32s3`

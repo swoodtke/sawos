@@ -3890,10 +3890,67 @@ the stamps' and the entries of the dispatch that an inlining can remove.
 The smoke links the shipping kernel at `all` in the `_hot` cases, so a stale
 entry in any group fails there, not only in `core`.
 
+**The gather** is what the groups an image does not choose become. A function
+in IRAM never goes through the instruction cache; one left in flash does, and
+which of the cache's 128 sets (32 KiB over 8 ways of 32-byte lines: a set is a
+line's number modulo 128, so addresses 4 KiB apart share one) its lines fall
+in depends on where the linker put it. Without the gather, the flash-resident
+functions of the hot path lie wherever `.text` has them, among everything
+else the kernel links, so code added ahead of them moves them by an amount
+that is not a multiple of 4 KiB and a different set of sets is overfull: the
+same instructions cost tens of thousands of cycles more or fewer from one
+kernel to the next. `[hot.regions.text]` (`gather = true`, and no other key)
+links them together instead. The builder writes `hot_text_sections.ld`, the
+`.text.` and `.literal.` input sections of every function of the lists that no
+chosen group took, in list order (groups in the list's order, symbols sorted
+within each), and `esp32s3.ld` INCLUDEs it at the head of `.text`, after the
+reset path's `.literal.start` and `.text.start`, between `_hot_text_start` and
+`_hot_text_end`. The block keeps its shape whatever is linked around it, so
+code growth elsewhere moves it as a whole and keeps its lines one or two to a
+set. `dispatch`, the one function the path runs in flash that no list names,
+is 25 KB and stays in the rest of `.text`. The file is written for every image
+of a board with `[hot]` and holds no section where the board states no gather.
+After the link the builder holds each listed function outside the chosen
+groups that the kernel has to the block (`check_gather`): `NAME's linked image
+does not gather the hot path's list (N functions): group G: FUNCTION is at
+0x..., outside the gather (0x... to 0x...)`, naming the first five. A function
+the kernel lacks is not named: a kernel that never reaches a function does not
+link it, and the lists cover the shipping kernel's whole path, not each test
+kernel's.
+
+**The cache, declared.** `[cache.icache]` (`len`, `ways`, `line`, `shared`)
+states the cache in front of the flash windows: 32768 bytes, 8 ways, 32-byte
+lines, and `shared = false`, the data window having a cache of its own
+(`sos_icache_config` sets it separately, above). `sosimage board` compiles the
+HAL's `ICACHE_BYTES`, `ICACHE_WAYS` and `ICACHE_LINE` and refuses a table that
+differs, naming both, as it does the console window; a HAL that exports none
+of them cannot state the table. `len` is `ways` times `line` times a whole
+number of sets. The table is what the gather's checks and the usage report
+read:
+
+- **The refusal.** A gather whose block, `_hot_text_end - _hot_text_start`,
+  is longer than `len` evicts its own lines on any cache, and the build fails
+  with both numbers and the groups it holds, which the `hot` key moves into a
+  fast region.
+- **The report.** After a link the builder prints
+  `cache icache gather=G max_set_lines=M ways=W`: the gather's bytes (0 with no
+  gather) and the most lines that any one set holds of the listed functions
+  that no chosen group took, each over its whole extent (the symbol's size;
+  one byte for a symbol of none) and each line counted once, against the
+  cache's ways. A line's functions are counted from the flash instruction
+  window of `[flash]` alone, and a function's literals, which `l32r` reads
+  through the same window, are not. `M` above `W` says the set cannot hold the
+  path's lines at once. It is printed and never refused: whole extents count
+  lines a call does not run, and code outside the lists (the dispatcher, the
+  processes') shares the sets. A board whose cache is `shared = true` also
+  serves the data window from the same sets, so the count is a code-only
+  lower bound and the line ends `code-only`. `--emit-flash` prints the line
+  beside the hot key's.
+
 **What each group costs and buys** is measured with `ipc_profile` at the
 32 KiB cache: the model and the board's numbers are the reader's, from
 `--emit-flash ipc_profile --hot VALUE`, whose output prints the IRAM used, the
-window and the kernel's DRAM left.
+window, the kernel's DRAM left and the cache's line.
 
 **The case** is `ipc_profile` (`tests/images/ipc_profile_s3.toml`), board-only.
 Its tables are printed for a reader and nothing in them is asserted. Under the

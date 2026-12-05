@@ -20543,6 +20543,12 @@ def _hot_lines(printed):
     return regions
 
 
+def _cache_lines(printed):
+    """The instruction cache's lines in what the image builder printed, as it
+    printed them (`cache icache gather=G max_set_lines=M ways=W`)."""
+    return re.findall(r"^cache .*$", printed, re.M)
+
+
 def _board_hot_default(hal):
     """The `hot` key's value `hal/<hal>/board.toml` gives an image that
     states none (`[hot] default`)."""
@@ -29571,6 +29577,8 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
                   f"{region.upper()} {used} of {window} bytes"
                   + (f", kernel DRAM {dram_left} bytes left"
                      if dram_left is not None else ""))
+        for line in _cache_lines(hot_printed.get(case["name"], "")):
+            print(f"  {line}")
         print(f"  sha256 {hashlib.sha256(image).hexdigest()}")
         print(f"  console {console_baud(variant(case)[5])} baud 8N1: open "
               "the capture at this rate")
