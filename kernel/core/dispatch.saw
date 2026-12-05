@@ -149,6 +149,7 @@ import sosabi.{
     WAIT_WORD_OP,
     THREAD_WAKE_OP,
     PARK_OP,
+    SECTION_WORD_OP,
     PANIC_TEXT_BYTES,
     DeathCause,
     DeathRecord,
@@ -314,6 +315,7 @@ import kcore.threads.{
     ready_above,
     thread_id,
     ready_push,
+    section_held,
 }
 import kcore.time.{
     CLOCKS,
@@ -367,7 +369,6 @@ import kcore.process.{
     copy_out_swap,
     domain_changed,
     executable_at,
-    in_image_row,
     stack_top_ok,
     translate_user,
     free_user_va,
@@ -401,7 +402,6 @@ import kcore.sched.{
     lock_hand_off,
     lock_next_holder,
     pick_next,
-    section_held,
     stamp_interrupt_latency,
 }
 import kcore.mem.{word_bytes}
@@ -1027,19 +1027,6 @@ func process_op_decoded(op: ProcessOp, obj: &ProcessObject,
             }
             process_band_map(p, target, arg0)
         },
-        // Registers the caller's section word (§7). Self-only: the word
-        // orders the caller's own threads. Gated by `ThreadCreate`, because
-        // only a process that can make threads has several to order, and the
-        // word grants nothing its band map did not.
-        case SectionWord -> {
-            if not obj.allows(ProcessRight.ThreadCreate) {
-                fault_process(p, FaultReason.AccessDenied)
-            }
-            if target != p {
-                fault_process(p, FaultReason.NotSelf)
-            }
-            process_section_word(p, arg0)
-        },
         // The death record (§8), on a right of its own, which a launcher's
         // handle carries and the observe set does not. `arg0` is the answer
         // buffer and `arg1` its capacity, as for `Stats`.
@@ -1076,43 +1063,6 @@ func process_death(p: ProcessIndex, target: ProcessIndex, dst: UInt, cap: UInt) 
                           death_record_bytes() as UInt) {
         fault_process(p, why)
     }
-    op_ok()
-}
-
-/// `ProcessOp.SectionWord`: process `p`'s section word becomes the pair of
-/// machine words at user address `addr` (spec §7).
-///
-/// The answers are decided in the spec's order, each a fault because the
-/// process chose the address: one that is not word-aligned is `BadAlign`; a
-/// pair that is not in one row of `p`'s image permitting write is `BadArg`;
-/// and a second registration is `BadState`. The pair must lie in an image row
-/// because the kernel keeps the resolved address for the body's life
-/// (`ProcessBody.section_at`), and an image row lasts as long, where a row
-/// `map` installed can be unmapped. The row test is the destination test of
-/// the copy doors (`translate_user`): one row, no device, nothing the process
-/// may execute.
-///
-/// The pending flag is cleared as the pair is taken, so nothing the process
-/// wrote there before reads as a sibling held back.
-func process_section_word(p: ProcessIndex, addr: UInt) unsafe -> SyscallResult {
-    let word = word_bytes()
-    if (addr % word) != 0 {
-        fault_process(p, FaultReason.BadAlign)
-    }
-    let pa = try translate_user(p, addr, word * 2,
-                                SegFlag.Write as UInt8) catch {
-        fault_process(p, FaultReason.BadArg)
-    }
-    if not in_image_row(p, addr) {
-        fault_process(p, FaultReason.BadArg)
-    }
-    let b = body_of(p)
-    if processes().at(b).section_at != 0 {
-        fault_process(p, FaultReason.BadState)
-    }
-    let at = hal.phys_to_virt(pa)
-    UnsafeMemory<UInt, Normal>(at + word).write(0)
-    processes().at(b).section_at = at
     op_ok()
 }
 
@@ -1825,6 +1775,7 @@ func process_start(caller: ProcessIndex, child: ProcessIndex,
                                lock_at: 0, lock_holder: 0, lock_seq: 0,
                                wait_word: 0,
                                wait_clock: false, wake_latched: false,
+                               section_at: 0, section_va: 0,
                                park_wakeable: false, park_deadline: UInt64.max,
                                refs: 0,
                                generation: slot_generation(slot))
@@ -2279,6 +2230,7 @@ func thread_create(p: ProcessIndex, owner: ProcessIndex, entry: UInt, stack_top:
                                lock_at: 0, lock_holder: 0, lock_seq: 0,
                                wait_word: 0,
                                wait_clock: false, wake_latched: false,
+                               section_at: 0, section_va: 0,
                                park_wakeable: false, park_deadline: UInt64.max,
                                refs: 1,
                                generation: slot_generation(slot))
@@ -2389,9 +2341,9 @@ func thread_op_decoded(op: ThreadOp, obj: &ThreadObject, arg0: UInt,
             if target != current_thread() {
                 fault_process(p, FaultReason.NotSelf)
             }
-            // A thread that ends itself inside its process's section leaves
-            // it held for good (§7).
-            if section_held(p) {
+            // A thread that ends itself inside its own section never
+            // leaves it (§7). Only its own depth is read.
+            if section_held(target) {
                 fault_process(p, FaultReason.SectionHeld)
             }
             exit_thread(target, arg0, obj.handle)
@@ -2474,9 +2426,9 @@ func lock_word(p: ProcessIndex, addr: UInt) unsafe -> UInt {
 /// chooses it with `Ok`, the word then naming it as the holder, or by its
 /// holder's exit with `Revoked`, and a wakeable one by its deadline or
 /// another thread's wake (`end_park`), which lowers the holder again. A park
-/// while the caller's section is held is `ktrap`'s `SectionHeld`, as every
-/// park is. A caller with no thread, a harness kernel's, has nothing to wait
-/// with: the `BadState` fault.
+/// while the caller is inside its section is `ktrap`'s `SectionHeld`, as
+/// every park is. A caller with no thread, a harness kernel's, has nothing to
+/// wait with: the `BadState` fault.
 ///
 /// Every `Ok` leaves the word to tell the caller which it is: its own ID,
 /// the bit aside, after a hand-off, and anything else, to swap again, after
@@ -2886,6 +2838,47 @@ func wait_word_op(p: ProcessIndex, addr: UInt, clock: UInt) unsafe -> SyscallRes
     op_ok()
 }
 
+/// `SECTION_WORD_OP(addr)`: the calling thread's section pair becomes the
+/// two machine words at user address `addr` (spec §7). Made with no handle: it
+/// acts only on the calling thread.
+///
+/// The answers are decided in the spec's order, each a fault because the
+/// process chose the address: a caller with no thread, a harness kernel's, is
+/// `BadState`; an address that is not word-aligned is `BadAlign`; a pair that
+/// is not in one row of `p`'s permitting write is `BadArg`; and a second
+/// registration is `BadState`. The row test is the destination test of the
+/// copy doors (`translate_user`): one row, no device, nothing the process may
+/// execute, an image row or one `map` installed. The kernel keeps the
+/// resolved address (`ThreadSlot.section_at`) and reads it with no check, so
+/// a removal of the row unregisters the pair first (`remove_grant`).
+///
+/// The pending flag is cleared as the pair is taken, so nothing the process
+/// wrote there before reads as a sibling held back.
+func section_word_op(p: ProcessIndex, addr: UInt) unsafe -> SyscallResult {
+    let me = current_thread()
+    if me == NO_THREAD {
+        fault_process(p, FaultReason.BadState)
+    }
+    let word = word_bytes()
+    if (addr % word) != 0 {
+        fault_process(p, FaultReason.BadAlign)
+    }
+    let pa = try translate_user(p, addr, word * 2,
+                                SegFlag.Write as UInt8) catch {
+        fault_process(p, FaultReason.BadArg)
+    }
+    if threads().at(me).section_at != 0 {
+        fault_process(p, FaultReason.BadState)
+    }
+    let at = hal.phys_to_virt(pa)
+    UnsafeMemory<UInt, Normal>(at + word).write(0)
+    borrow var thread = threads().at(me) {
+        thread.section_at = at
+        thread.section_va = addr
+    }
+    op_ok()
+}
+
 /// `THREAD_WAKE_OP(id)`: wake thread `id` of the caller's process (spec §7).
 /// Made with no handle and needing no right, on `LOCK_HAND_OFF_OP`'s terms:
 /// it acts only inside the caller's process, whose threads already share
@@ -2924,9 +2917,9 @@ func thread_wake_op(p: ProcessIndex, id: UInt) unsafe -> SyscallResult {
 /// `PARK_OP`: park the calling thread on nothing (spec §7), until its word's
 /// deadline or a wake. It is always wakeable, whatever its word, so a latched
 /// wake answers `Woken` at once; no word, 0 and `NEVER_NS` all mean no
-/// deadline. It never answers `Ok`. A park while the caller's section is held
-/// is `ktrap`'s `SectionHeld`, as every park is, and a caller with no thread,
-/// a harness kernel's, is the `BadState` fault.
+/// deadline. It never answers `Ok`. A park while the caller is inside its
+/// section is `ktrap`'s `SectionHeld`, as every park is, and a caller with no
+/// thread, a harness kernel's, is the `BadState` fault.
 func park_op(p: ProcessIndex) unsafe -> SyscallResult {
     let me = current_thread()
     if me == NO_THREAD {
@@ -6313,11 +6306,11 @@ func detach_watcher(watched: WaitableKind, target: Int) unsafe {
 /// entry and not yet its kind, which is the altitude a kind-independent op
 /// belongs at.
 ///
-/// The panic op, the thread ID op, the lock's two ops and the wait word's
-/// three are intercepted before the lookup, and only with `NO_HANDLE` in the
-/// handle register: they name no object, so a process or a thread that holds
-/// no handle can still make them. With any other word they go the way of
-/// every op, and no kind's table reaches their numbers.
+/// The panic op, the thread ID op, the lock's two ops, the wait word's three
+/// and the section pair's are intercepted before the lookup, and only with
+/// `NO_HANDLE` in the handle register: they name no object, so a process or a
+/// thread that holds no handle can still make them. With any other word they
+/// go the way of every op, and no kind's table reaches their numbers.
 func dispatch(handle: UInt, op: UInt,
               arg0: UInt, arg1: UInt, arg2: UInt) unsafe -> SyscallResult { if hal.PROF_STAMPS { stamp(Stamp.Dispatch) }
     let p = calling_process()
@@ -6342,6 +6335,9 @@ func dispatch(handle: UInt, op: UInt,
         }
         if op == PARK_OP {
             return park_op(p)
+        }
+        if op == SECTION_WORD_OP {
+            return section_word_op(p, arg0)
         }
     }
     let entry = lookup_handle(p, handle)
@@ -6750,20 +6746,20 @@ func give_kernel_lock() unsafe {
     kernel_lock_give()
 }
 
-/// Whether the syscall just dispatched parked its caller while the caller's
-/// process holds its section (spec §7): no sibling could run until the
-/// caller's wake, and a wake that only a sibling could make would never
-/// come. Every park answers `blocked` with the caller `Blocked`, whichever op
-/// made it, so this one test covers them all; `Exit` answers `blocked` too,
-/// with the caller `Exited`, and is decided at its own arm.
+/// Whether the syscall just dispatched parked its caller while the caller is
+/// inside its own section (spec §7): a section keeps its thread on the
+/// processor until the leave, and a park gives the processor up inside it.
+/// Only the caller's own depth is read; a sibling inside its section is no
+/// reason to fault. Every park answers `blocked` with the caller `Blocked`,
+/// whichever op made it, so this one test covers them all; `Exit` answers
+/// `blocked` too, with the caller `Exited`, and is decided at its own arm.
 func parked_in_section() unsafe -> Bool {
-    if current_thread() == NO_THREAD {
+    let me = current_thread()
+    if me == NO_THREAD {
         return false
     }
-    match threads().at(current_thread()).state {
-        case Blocked -> {
-            section_held(ProcessIndex(threads().at(current_thread()).process))
-        },
+    match threads().at(me).state {
+        case Blocked -> section_held(me),
         case _ -> false,
     }
 }

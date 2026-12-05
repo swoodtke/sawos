@@ -1,42 +1,46 @@
-// Test child for `section_raw` and `section_other`, at the C altitude: the
-// address it registers as its section word, and the handle it registers
-// through, are its own to pick, which the typed tier never lets a caller
-// name. The role its launcher gives it, as the bits of an Event under
-// `TAG_ROLE`, says what it registers:
+// Test child for `section_raw`, at the C altitude: its thread is one the
+// runtime did not start, so it has no section pair until it registers one,
+// and the address it registers is its own to pick, which the typed tier never
+// lets a caller name. The role its launcher gives it, as the bits of an Event
+// under `TAG_ROLE`, says what it registers:
 //
 //   UNALIGNED  a pair one byte past a word boundary, in its own data: the
 //              `BadAlign` fault
-//   OUTSIDE    the pair at the address under `TAG_ADDR`, in a writable row
-//              its launcher mapped into it: the `BadArg` fault, because only
-//              a row its image was placed with lasts as long as the process
+//   MAPPED     the pair at the address under `TAG_ADDR`, in a writable row
+//              its launcher mapped into it: taken, and it exits with 0
 //   ODD MAPPED one byte past the address under `TAG_ADDR`: the `BadAlign`
 //              fault, which is decided before the row
-//   SECOND MAPPED  a pair in its own data, taken, and then the address under
-//              `TAG_ADDR`: the `BadArg` fault, which is decided before the
-//              second registration's `BadState`
+//   SECOND READONLY  a pair in its own data with its pending flag written,
+//              taken, which clears the flag, and then a pair in its read-only
+//              data: the `BadArg` fault, which is decided before the second
+//              registration's `BadState`
 //   READONLY   a pair inside a string literal, in its read-only data: the
 //              `BadArg` fault, since the kernel writes the pair
 //   STRADDLE   a pair whose first word is the last word of its writable
 //              segment's row, and whose second is past it: the `BadArg` fault
 //   WAKE TIMER the first two words of its wait buffer as its pair, and a wait
 //              on its own one-shot Timer, attached under the key 7. The fire's
-//              wait record writes the key into the depth while no thread of
-//              this process runs, so the section is held with no holder, and
-//              the scheduler runs this thread as its holder. It prints the
-//              depth it finds, lowers it and exits
-//   TARGET DENIED  through the handle under `TAG_TARGET`, which names its
-//              launcher and lacks `ThreadCreate`: the `AccessDenied` fault,
-//              which is decided before the handle's process
-//   TARGET ODD through the handle under `TAG_TARGET`, which names its launcher
-//              and holds `ThreadCreate`, one byte past a word: the `NotSelf`
-//              fault, which is decided before the address
+//              wait record writes the key into the depth while this thread is
+//              parked, so the thread is inside its section from its wake. It
+//              prints the depth it finds, lowers it and exits
+//   UNREGISTERED  enters its section with no pair registered: a panic, since
+//              the section would hold nothing back
+//   UNMAPPED   the pair at the address under `TAG_ADDR`, in a row its
+//              launcher mapped into it and zeroed, taken; then it parks on
+//              the Event under `TAG_GO`. Its launcher, below it, unmaps the
+//              row, which unregisters the pair, writes 1 into the depth
+//              through its own mapping of the same memory, and signals: this
+//              thread parks again, on the Event under `TAG_GO2`, and that park
+//              is no `SectionHeld` fault, since it is in no section. The
+//              second signal lets it print and exit with 0
 //
 // A registration that comes back where it was to end this process exits with
-// `EXIT_SURVIVED`.
+// `EXIT_SURVIVED`, and one whose pending flag the registration left set exits
+// with `EXIT_SETUP`.
 
 import sos.{System, ALL_RIGHTS, sos_system_process_self,
             sos_process_boot_handle_next, sos_process_exit,
-            sos_event_receive, sos_process_section_word,
+            sos_event_receive, sos_section_word, sos_section_enter,
             sos_system_clock_get, sos_clock_timer_create, sos_timer_arm,
             sos_process_waiter_create, sos_waiter_add, sos_waiter_wait}
 
@@ -46,18 +50,22 @@ extern "C" {
 }
 
 static TAG_ROLE: UInt = 40
+static TAG_GO: UInt = 41
 static TAG_ADDR: UInt = 44
-static TAG_TARGET: UInt = 46
+static TAG_GO2: UInt = 47
 
 static ROLE_UNALIGNED: UInt = 1
-static ROLE_OUTSIDE: UInt = 2
+static ROLE_MAPPED: UInt = 2
 static ROLE_ODD_MAPPED: UInt = 3
-static ROLE_SECOND_MAPPED: UInt = 4
+static ROLE_SECOND_READONLY: UInt = 4
 static ROLE_READONLY: UInt = 5
 static ROLE_STRADDLE: UInt = 6
 static ROLE_WAKE_TIMER: UInt = 7
-static ROLE_TARGET_DENIED: UInt = 8
-static ROLE_TARGET_ODD: UInt = 9
+static ROLE_UNREGISTERED: UInt = 10
+static ROLE_UNMAPPED: UInt = 11
+
+/// The key the Events of `UNMAPPED` are attached under.
+static KEY_EVENT: UInt = 8
 
 /// A registration came back where it was to end this process.
 static EXIT_SURVIVED: UInt = 99
@@ -85,7 +93,8 @@ static MONOTONIC: UInt = 0
 
 unsafe static var ROLE: UInt = 0
 unsafe static var ADDR: UInt = 0
-unsafe static var TARGET: UInt = 0
+unsafe static var GO: UInt = 0
+unsafe static var GO2: UInt = 0
 
 /// Room for a pair, at a word or one byte past it, in this process's data.
 unsafe static var PAIR: [UInt; 3] = [0; 3]
@@ -116,8 +125,10 @@ func drain(proc: UInt) unsafe {
             ROLE = event_word(word)
         } else if tag == TAG_ADDR {
             ADDR = event_word(word)
-        } else if tag == TAG_TARGET {
-            TARGET = word
+        } else if tag == TAG_GO {
+            GO = word
+        } else if tag == TAG_GO2 {
+            GO2 = word
         }
     }
 }
@@ -166,7 +177,7 @@ func wake_timer(boot: UInt, proc: UInt) unsafe -> UInt {
         return EXIT_SETUP
     }
     let buf = ((&var WAIT_BUF) as UnsafePointer<UInt>)
-    if sos_process_section_word(proc, buf as UInt) != STATUS_OK {
+    if sos_section_word(buf as UInt) != STATUS_OK {
         return EXIT_SETUP
     }
     var arm: [UInt64; 2] = [FIRE_NS, 0]
@@ -183,6 +194,33 @@ func wake_timer(boot: UInt, proc: UInt) unsafe -> UInt {
     0
 }
 
+/// `UNMAPPED`.
+func unmapped(proc: UInt) unsafe -> UInt {
+    if sos_section_word(ADDR) != STATUS_OK {
+        return EXIT_SETUP
+    }
+    if not wait_on(proc, GO) || not wait_on(proc, GO2) {
+        return EXIT_SETUP
+    }
+    print("SOS sectionraw: unmapped: parked again with the pair's row gone")
+    0
+}
+
+/// Park until the Event `event` is signalled; false when a step was refused.
+func wait_on(proc: UInt, event: UInt) unsafe -> Bool {
+    var waiter: UInt = NONE
+    if sos_process_waiter_create(proc,
+                                 (&var waiter) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if sos_waiter_add(waiter, event, KEY_EVENT, 0) != STATUS_OK {
+        return false
+    }
+    var buf: [UInt; RECORD_WORDS] = [0; RECORD_WORDS]
+    sos_waiter_wait(waiter, (&var buf) as UnsafePointer<UInt>,
+                    (RECORD_WORDS as UInt) * word_bytes()) == STATUS_OK
+}
+
 @export("_start")
 func _start(boot_handle: UInt) unsafe {
     let system = System(boot_handle: boot_handle)
@@ -196,34 +234,36 @@ func _start(boot_handle: UInt) unsafe {
     var code = EXIT_SURVIVED
     if ROLE == ROLE_UNALIGNED {
         print("SOS sectionraw: unaligned: registering a pair at an odd address")
-        let _ = sos_process_section_word(proc, pair() + 1)
-    } else if ROLE == ROLE_OUTSIDE {
-        print("SOS sectionraw: outside: registering a pair in a mapped row")
-        let _ = sos_process_section_word(proc, ADDR)
+        let _ = sos_section_word(pair() + 1)
+    } else if ROLE == ROLE_MAPPED {
+        print("SOS sectionraw: mapped: registering a pair in a mapped row")
+        if sos_section_word(ADDR) == STATUS_OK {
+            code = 0
+        }
     } else if ROLE == ROLE_ODD_MAPPED {
         print("SOS sectionraw: odd mapped: registering one byte into a mapped row")
-        let _ = sos_process_section_word(proc, ADDR + 1)
-    } else if ROLE == ROLE_SECOND_MAPPED {
-        if sos_process_section_word(proc, pair()) != STATUS_OK {
+        let _ = sos_section_word(ADDR + 1)
+    } else if ROLE == ROLE_SECOND_READONLY {
+        PAIR[1] = 1
+        if sos_section_word(pair()) != STATUS_OK || PAIR[1] != 0 {
             code = EXIT_SETUP
         } else {
-            print("SOS sectionraw: second mapped: registering a mapped row again")
-            let _ = sos_process_section_word(proc, ADDR)
+            print("SOS sectionraw: second readonly: registering a read-only pair again")
+            let _ = sos_section_word(readonly_pair())
         }
     } else if ROLE == ROLE_READONLY {
         print("SOS sectionraw: readonly: registering a pair in a string literal")
-        let _ = sos_process_section_word(proc, readonly_pair())
+        let _ = sos_section_word(readonly_pair())
     } else if ROLE == ROLE_STRADDLE {
         print("SOS sectionraw: straddle: registering a pair past its row's end")
-        let _ = sos_process_section_word(proc, last_writable_word())
+        let _ = sos_section_word(last_writable_word())
     } else if ROLE == ROLE_WAKE_TIMER {
         code = wake_timer(boot_handle, proc)
-    } else if ROLE == ROLE_TARGET_DENIED {
-        print("SOS sectionraw: target denied: registering through the launcher's handle without ThreadCreate")
-        let _ = sos_process_section_word(TARGET, pair())
-    } else if ROLE == ROLE_TARGET_ODD {
-        print("SOS sectionraw: target odd: registering one byte off through the launcher's handle")
-        let _ = sos_process_section_word(TARGET, pair() + 1)
+    } else if ROLE == ROLE_UNREGISTERED {
+        print("SOS sectionraw: unregistered: entering")
+        sos_section_enter()
+    } else if ROLE == ROLE_UNMAPPED {
+        code = unmapped(proc)
     } else {
         code = EXIT_SETUP
     }

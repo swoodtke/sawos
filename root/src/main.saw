@@ -79,6 +79,7 @@ import bootplan.{Plan, Child, Record, Source, Setup, SetupOp, QuotaName, RightNa
 import imageplan
 import sosmain
 import std.alloc.{GlobalAllocator}
+import std.spinlock.{SpinLock}
 
 /// The machine's status when every child has ended.
 static EXIT_OK: UInt = 0
@@ -940,6 +941,13 @@ extension Line {
     }
 }
 
+/// The lock over `Watch.claims`, which root's main thread writes and its
+/// watchdog reads: its own word counts the writes. Each window runs inside
+/// the calling thread's section (`sos.Section`), so the main thread is not
+/// preempted for the watchdog while it holds the lock and the watchdog would
+/// spin on it; the lock is what keeps the two apart wherever they run.
+static CLAIMS: SpinLock<UInt>
+
 static ASCII_ZERO: UInt8 = 0x30
 static ASCII_A: UInt8 = 0x61
 static NEWLINE: UInt8 = 0x0A
@@ -951,8 +959,8 @@ static NEWLINE: UInt8 = 0x0A
 /// an image that names no console, and the inlet is none once root drops it.
 /// It lives in `supervise`'s frame, and the watchdog reaches it by its
 /// address, which outlives the thread: `supervise` joins it before it returns
-/// or drops the inlet. The claims change inside the process's section
-/// (`sos.Section`), and the watchdog reads them inside it.
+/// or drops the inlet. The claims change under `CLAIMS`, and the watchdog
+/// reads them under it.
 struct Watch {
     inlet: PipeInlet?
     console: Process?
@@ -1207,7 +1215,10 @@ extension Out {
                 self.sync_wanted = false
             }
             Section.enter()
-            watch.claims[slot] = move claim
+            borrow var writes = CLAIMS.lock() {
+                watch.claims[slot] = move claim
+                writes = writes &+ 1
+            }
             Section.leave()
             try waiter.add(reply: &watch.claim(slot), key: KEY_LINE + (slot as UInt))
         }
@@ -1222,7 +1233,10 @@ extension Out {
         let s = slot as Int
         self.posted[s].answered = true
         Section.enter()
-        watch.claims[s] = None
+        borrow var writes = CLAIMS.lock() {
+            watch.claims[s] = None
+            writes = writes &+ 1
+        }
         Section.leave()
         if not arrived && not self.posted[s].sync {
             self.dropped = self.dropped + 1
@@ -1275,10 +1289,13 @@ extension Out {
             self.count = self.count - 1
         }
         Section.enter()
-        var s = 0
-        while s < ROOT_CONSOLE_OUTSTANDING {
-            watch.claims[s] = None
-            s = s + 1
+        borrow var writes = CLAIMS.lock() {
+            var s = 0
+            while s < ROOT_CONSOLE_OUTSTANDING {
+                watch.claims[s] = None
+                s = s + 1
+            }
+            writes = writes &+ 1
         }
         Section.leave()
         if self.room_armed {
@@ -1478,16 +1495,18 @@ func waits_on_driver(w: UnsafePointer<Watch>, taken: UInt) unsafe -> Bool {
     var posted = false
     var unsettled = false
     Section.enter()
-    var s = 0
-    while s < ROOT_CONSOLE_OUTSTANDING {
-        if w[0].claims[s] != None {
-            posted = true
-            let ready = try w[0].claim(s).ready() catch { true }
-            if not ready {
-                unsettled = true
+    borrow var writes = CLAIMS.lock() {
+        var s = 0
+        while s < ROOT_CONSOLE_OUTSTANDING {
+            if w[0].claims[s] != None {
+                posted = true
+                let ready = try w[0].claim(s).ready() catch { true }
+                if not ready {
+                    unsettled = true
+                }
             }
+            s = s + 1
         }
-        s = s + 1
     }
     Section.leave()
     if posted {

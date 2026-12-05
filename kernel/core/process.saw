@@ -96,6 +96,7 @@ import kcore.threads.{
     alloc_thread,
     band_level,
     frame_slot,
+    section_unregister_in,
     slot_generation,
 }
 
@@ -194,13 +195,7 @@ func free_body() -> BodyIndex {
 public(package) func link_process(p: ProcessIndex, b: BodyIndex) unsafe {
     link_body(p, b)
     process_records().at(p).core = this_core() as UInt8
-    borrow var body = processes().at(b) {
-        body.live = true
-        // A body starts with no section word: the last occupant's pointed into
-        // memory that is no longer its process's.
-        body.section_at = 0
-        body.section_holder = 0
-    }
+    processes().at(b).live = true
 }
 
 /// Give root its record and its body, the first of each table.
@@ -667,26 +662,6 @@ public(package) func translate_user(
     return FaultReason.BadBuffer
 }
 
-/// Whether user address `va` lies in one of the rows process `p`'s image was
-/// placed with (`ProcessBody.image_rows`): a row that lasts as long as the
-/// body, where a row `map` installed can be unmapped. No two rows of a process
-/// meet, so a range `translate_user` resolved at `va` lies in the row this
-/// finds.
-public(package) func in_image_row(p: ProcessIndex, va: UInt) -> Bool {
-    let b = body_of(p)
-    var i: Int = 0
-    borrow var body = processes().at(b) {
-        while i < body.image_rows {
-            let row = body.grants[i]
-            if va >= row.base && va < row.top {
-                return true
-            }
-            i = i + 1
-        }
-    }
-    false
-}
-
 /// May a thread of process `p` start with its stack pointer at `stack_top`?
 ///
 /// A stack grows down from its top, so the word below the top is the first
@@ -782,6 +757,10 @@ public(package) func remove_grant(p: ProcessIndex, row: Int) unsafe {
     // to move this storage.
     let b = body_of(p)
     let gone = processes().at(b).grants[row]
+    // A thread's section pair the row holds is read by the scheduler through
+    // the address the kernel kept, so it is unregistered before the row's
+    // memory can go back to its pool (spec §7).
+    section_unregister_in(p, gone.base, gone.top)
     // Revoked from the hardware before the range can move. Removing the row
     // from the record suffices where the hardware image is rebuilt from the
     // record at the next switch; where the tables persist, the record no longer
@@ -1602,6 +1581,7 @@ public func start_process(entry: UInt, stack_top: UInt, region_top: UInt,
                                lock_at: 0, lock_holder: 0, lock_seq: 0,
                                wait_word: 0,
                                wait_clock: false, wake_latched: false,
+                               section_at: 0, section_va: 0,
                                park_wakeable: false, park_deadline: UInt64.max,
                                refs: 1,
                                generation: slot_generation(main))

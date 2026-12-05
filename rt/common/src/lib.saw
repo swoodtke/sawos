@@ -378,17 +378,16 @@ extern "C" {
 /// to the region the descriptor names: the control block and every block in
 /// it. The lock is what excludes: a thread that finds it held spins, on
 /// whatever processor it runs, and nothing relies on a process's threads
-/// never running at once. Every window also runs inside the process's section
-/// (`window_open`) once the section word is registered, which only defers
-/// preemption: the holder is not switched away for a sibling while siblings
-/// would spin on the lock. A holder running on another core gives the lock
-/// back while the spinner spins. One preempted on the spinner's own core
-/// runs again when the spinner yields, which std's spin does after a run of
-/// failed attempts (`__saw_rt_thread_yield`), if it is at the spinner's
-/// level, or when the spinner's slice ends. A thread with no Thread handle
-/// of its own gives nothing up at the yield, and a yield never reaches a
-/// lower level, so a spinner above a holder preempted on its own core spins
-/// for good.
+/// never running at once. Every window also runs inside the calling thread's
+/// section (`window_open`), which only defers preemption: no sibling is
+/// started in the holder's place on its core while it is inside, so a spinner
+/// never meets a holder preempted on its own core, and a holder running on
+/// another core gives the lock back while the spinner spins. A thread with no
+/// section pair runs its windows unguarded: a holder preempted on the
+/// spinner's own core runs again when the spinner yields, which std's spin
+/// does after a run of failed attempts (`__saw_rt_thread_yield`), if it is at
+/// the spinner's level, or when the spinner's slice ends, and a spinner above
+/// it spins for good, since a yield never reaches a lower level.
 ///
 /// Nothing in the window can panic or allocate: the heap is check-free and the
 /// window calls nothing else, so the panic path never meets the lock held by
@@ -431,7 +430,8 @@ func rt_lock_owner() -> Int {
 /// Hand out `size` bytes aligned to `align`: from the default heap, growing
 /// it as it needs, and then from the arena; or a null pointer when neither
 /// holds such a block. Each heap's lock is given back before the next is
-/// taken. The arena's window is inside the process's section (`window_open`).
+/// taken. The arena's window is inside the calling thread's section
+/// (`window_open`).
 ///
 /// A refusal is the caller's to handle, as sawlang's allocator ABI has it: the
 /// seam never panics or aborts on one, and std turns the null pointer into
@@ -440,7 +440,7 @@ func rt_lock_owner() -> Int {
 func rt_alloc(size: UInt, align: UInt) unsafe -> UnsafePointer<Int8> {
     var block = heap_alloc(DEFAULT_HEAP, size, align)
     if block == 0 {
-        let entered = window_open()
+        let section = window_open()
         arena_arrive()
         block = borrow var heap = ARENA.lock() {
             if heap.size == 0 {
@@ -448,7 +448,7 @@ func rt_alloc(size: UInt, align: UInt) unsafe -> UnsafePointer<Int8> {
             }
             heap.alloc(size, align)
         }
-        window_close(entered)
+        window_close(section)
     }
     block as UnsafePointer<Int8>
 }
@@ -473,7 +473,7 @@ func rt_dealloc(ptr: UnsafePointer<Int8>, size: UInt, align: UInt) unsafe {
         return
     }
     let held = if in_arena(block) {
-        let entered = window_open()
+        let section = window_open()
         arena_arrive()
         let live = borrow var heap = ARENA.lock() {
             let live = heap.holds(block)
@@ -482,7 +482,7 @@ func rt_dealloc(ptr: UnsafePointer<Int8>, size: UInt, align: UInt) unsafe {
             }
             live
         }
-        window_close(entered)
+        window_close(section)
         live
     } else {
         heap_free(DEFAULT_HEAP, block)
@@ -644,119 +644,122 @@ public func rt_output_unlock() unsafe {
 // The section word
 // -----------------------------------------------------------------------------
 //
-// A process's critical section against its own threads (spec §7): two machine
-// words the kernel reads, a depth this side writes and a pending flag the
-// kernel writes. Once the kernel has the pair's address
-// (`ProcessOp.SectionWord`, which `sos`'s `Process.section_register()` makes),
-// no other thread of the process runs while the depth is nonzero, and the
-// kernel sets the flag when that held a thread back. Entering and leaving are
-// an add each, with no trap; leaving yields through the `sos_rt_yield` hook
-// when the depth reaches zero with the flag set, so the thread held back runs
-// at once.
+// A thread's section (spec §7): two machine words of the thread's own the
+// kernel reads, a depth this side writes and a pending flag the kernel writes.
+// While the depth is nonzero, a preemption of the thread is deferred to its
+// leave, and no sibling is started in its place on its core; the kernel sets
+// the flag when that held a sibling back. Entering and leaving are an add
+// each, with no trap; leaving yields through the `sos_rt_yield` hook when the
+// depth reaches zero with the flag set, so the sibling held back runs at once.
 //
-// The pair is the runtime's, one per process, so a program and the runtime
-// under it share one section, and entering nests as a depth.
+// A section defers preemption and excludes nothing: a sibling on another core
+// runs on, and two threads may be inside their sections at once. What a
+// section covers is under a real lock as well.
+//
+// Which pair is the calling thread's is a per-side hook:
+//
+//     sos_rt_section()    // supplied per side
+//
+// It answers the address of the pair the kernel has for the calling thread,
+// or 0 for a thread with none. A process answers from the thread's block,
+// which holds the pair, and registers the pair as the runtime starts the
+// thread, before any of the thread's own code runs, so every thread with a
+// block has one (`kernel/sysapi/src/rt.saw`); the kernel, which registers
+// none, answers 0. A program and the runtime under it share each thread's
+// pair, so entering nests as a depth.
 //
 // The runtime's own locks take it: each window of the arena and of the pool
-// heaps keeps its `SpinLock` and runs inside the section (`window_open`): the
-// lock excludes, and the section defers preemption of the holder. The runtime
-// registers the word itself the first time the program makes a thread through
-// `thread_create(run:)` (`section_claim`): a process with one thread meets no
-// sibling, so it makes no extra trap, and its windows run unguarded. A program
-// that makes threads another way calls `Process.section_register()` itself,
-// before it makes them; without it the windows run unguarded, as in a process
-// with one thread.
+// heaps keeps its `SpinLock` and runs inside the calling thread's section
+// (`window_open`): the lock excludes, and the section keeps the holder from
+// being preempted for a sibling that would spin on it. A thread with no pair
+// runs its windows unguarded.
 //
-// Each add is an atomic read-modify-write, for its ordering and not for
-// another processor: no access the section guards moves before the enter or
-// after the leave. The kernel reads the depth only inside a trap, so the
-// plain word it reads is the one these adds wrote.
+// Each add is an atomic read-modify-write, for its ordering: no access the
+// section guards moves before the enter or after the leave. The kernel reads
+// the depth only inside a trap of the thread's own core, so the plain word
+// it reads is the one these adds wrote.
 //
-// A thread with no block cannot yield (`kernel/sysapi/src/rt.saw`), so its
-// leave does not: the thread it held back runs at the next switch, a tick or
-// the leaver's next park.
+// A thread with no Thread handle in its block cannot yield
+// (`kernel/sysapi/src/rt.saw`), so its leave does not: the sibling it held
+// back runs at the next switch, a tick or the leaver's next park.
 
 extern "C" {
     func sos_rt_yield()
+    func sos_rt_section() -> UInt
 }
-
-/// The depth, then the pending flag.
-static SECTION: [Atomic<Int>; 2]
-
-/// Nonzero once the kernel has taken the pair's address.
-static SECTION_REGISTERED: Atomic<Int>
 
 static SECTION_DEPTH: Int = 0
 static SECTION_PENDING: Int = 1
 
-/// The pair's address, which `ProcessOp.SectionWord` takes.
-public func section_word() unsafe -> UInt {
-    ((&SECTION) as UnsafePointer<Atomic<Int>>) as UInt
+/// The pair at `at`, each word an `Atomic<Int>`.
+func section_words(at: UInt) unsafe -> UnsafePointer<Atomic<Int>> {
+    at as UnsafePointer<Atomic<Int>>
 }
 
-/// Record that the kernel took the pair: the registration's last step.
-public func section_registered() {
-    SECTION_REGISTERED.store(1)
+/// The address of the calling thread's pair, or 0 for a thread with none.
+public func section_pair() -> UInt {
+    sos_rt_section()
 }
 
-/// Nonzero once a thread has taken the right to register the word.
-static SECTION_CLAIMED: Atomic<Int>
-
-/// Whether the caller is to register the section word now: true for the one
-/// thread that finds it unregistered and unclaimed, false for every other
-/// call, and for every call once the word is registered. The thread that
-/// gets true makes the registration (`sos_process_section_register`).
-public func section_claim() -> Bool {
-    SECTION_REGISTERED.load() == 0 && SECTION_CLAIMED.compare_exchange(0, 1)
-}
-
-/// Open a window of one of this module's locks: enter the section when the word
-/// is registered, and answer whether it did, for `window_close`. The section
-/// defers the holder's preemption; the window's own lock is what excludes other
-/// threads, and is taken inside it. A window opened unregistered stays
-/// unguarded to its close, even if the word is registered meanwhile.
-func window_open() -> Bool {
-    if SECTION_REGISTERED.load() == 0 {
-        return false
+/// Open a window of one of this module's locks: enter the calling thread's
+/// section when it has a pair, and answer the pair's address, or 0, for
+/// `window_close`. The section defers the holder's preemption; the window's
+/// own lock is what excludes other threads, and is taken inside it.
+func window_open() unsafe -> UInt {
+    let at = sos_rt_section()
+    if at != 0 {
+        let _ = section_words(at)[SECTION_DEPTH].fetch_add(1)
     }
-    let _ = SECTION[SECTION_DEPTH].fetch_add(1)
-    true
+    at
 }
 
-/// Close a window `window_open` opened: leave the section if it entered one.
-/// The leave yields when the kernel held a sibling back meanwhile.
-func window_close(entered: Bool) {
-    if entered {
-        section_leave()
+/// Close a window `window_open` opened on the pair at `at`: leave the section
+/// if it entered one. The leave yields when the kernel held a sibling back
+/// meanwhile.
+func window_close(at: UInt) unsafe {
+    if at != 0 {
+        leave_pair(at)
     }
 }
 
-/// Enter the section, or enter it once more. A section the kernel was never
-/// given would hold nothing back, so entering one panics.
-public func section_enter() {
-    if SECTION_REGISTERED.load() == 0 {
-        panic("sos: Section.enter: the section word is not registered; Process.section_register() registers it")
+/// Enter the calling thread's section, or enter it once more. A thread with
+/// no pair has no section the kernel would read, so entering one panics.
+public func section_enter() unsafe {
+    let at = sos_rt_section()
+    if at == 0 {
+        panic("sos: Section.enter: this thread has no section pair; a thread the runtime starts registers one")
     }
-    let _ = SECTION[SECTION_DEPTH].fetch_add(1)
+    let _ = section_words(at)[SECTION_DEPTH].fetch_add(1)
 }
 
-/// Leave the section once. The last leave yields when the kernel held a
-/// thread back while the section was held. A leave with the section not held
-/// panics: the depth would go below zero, which reads as held for good.
-public func section_leave() {
-    if SECTION[SECTION_DEPTH].load() <= 0 {
+/// Leave the calling thread's section once. The last leave yields when the
+/// kernel held a sibling back while the section was held. A leave with the
+/// section not held panics: the depth would go below zero, which reads as
+/// held for good.
+public func section_leave() unsafe {
+    let at = sos_rt_section()
+    if at == 0 || section_words(at)[SECTION_DEPTH].load() <= 0 {
         panic("sos: Section.leave: the section is not held")
     }
-    let before = SECTION[SECTION_DEPTH].fetch_add(-1)
-    if before == 1 && SECTION[SECTION_PENDING].load() != 0 {
+    leave_pair(at)
+}
+
+/// Lower the depth of the pair at `at`, which is held, and yield when that
+/// left the section with a sibling held back.
+func leave_pair(at: UInt) unsafe {
+    let pair = section_words(at)
+    let before = pair[SECTION_DEPTH].fetch_add(-1)
+    if before == 1 && pair[SECTION_PENDING].load() != 0 {
         sos_rt_yield()
     }
 }
 
-/// Whether the kernel held a thread back since it last found the section
-/// left: the flag the last leave reads.
-public func section_pending() -> Bool {
-    SECTION[SECTION_PENDING].load() != 0
+/// Whether the kernel held a sibling back since it last found the calling
+/// thread's section left: the flag the last leave reads. A thread with no
+/// pair has held nothing back.
+public func section_pending() unsafe -> Bool {
+    let at = sos_rt_section()
+    at != 0 && section_words(at)[SECTION_PENDING].load() != 0
 }
 
 // -----------------------------------------------------------------------------
@@ -809,7 +812,7 @@ func line_put(buf: UInt, fill: UInt, byte: UInt8) unsafe -> UInt {
 // (`kernel/sysapi/src/rt.saw`); the kernel, which adopts no heap, answers no.
 //
 // Each slot has a lock of its own, so two heaps never contend, and no path
-// holds two locks. Every window runs inside the process's section
+// holds two locks. Every window runs inside the calling thread's section
 // (`window_open`), which defers preemption of the holder; the slot's lock is
 // what excludes. A growth runs inside its heap's lock: every op it makes
 // answers at once or ends the process inside the kernel, none suspends, and
@@ -924,7 +927,7 @@ func in_arena(block: UInt) unsafe -> Bool {
 /// nothing: the first allocation the heap cannot serve grows it.
 public func adopt_heap(slot: Int, pool: UInt, process: UInt, total: UInt,
                        grain: UInt) {
-    let entered = window_open()
+    let section = window_open()
     heap_arrive(slot)
     borrow var h = HEAPS[slot].lock() {
         h.pool = pool
@@ -933,7 +936,7 @@ public func adopt_heap(slot: Int, pool: UInt, process: UInt, total: UInt,
         h.grain = grain
         h.adopted = true
     }
-    window_close(entered)
+    window_close(section)
     ADOPTED[slot].store(1)
 }
 
@@ -944,19 +947,19 @@ public func heap_alloc(slot: Int, size: UInt, align: UInt) unsafe -> UInt {
     if ADOPTED[slot].load() == 0 {
         return 0
     }
-    let entered = window_open()
+    let section = window_open()
     heap_arrive(slot)
     let block = borrow var h = HEAPS[slot].lock() {
         if h.adopted { serve(&var h, size, align) } else { 0 }
     }
-    window_close(entered)
+    window_close(section)
     block
 }
 
 /// Free `block` to `slot`'s heap when the heap holds it as a live block, and
 /// answer whether it did.
 public func heap_free(slot: Int, block: UInt) unsafe -> Bool {
-    let entered = window_open()
+    let section = window_open()
     heap_arrive(slot)
     let live = borrow var h = HEAPS[slot].lock() {
         let live = h.heap.size != 0 && h.heap.holds(block)
@@ -965,19 +968,19 @@ public func heap_free(slot: Int, block: UInt) unsafe -> Bool {
         }
         live
     }
-    window_close(entered)
+    window_close(section)
     live
 }
 
 /// `slot`'s size, adoption total and last refusal.
 public func heap_state(slot: Int) unsafe -> HeapState {
-    let entered = window_open()
+    let section = window_open()
     heap_arrive(slot)
     let state = borrow var h = HEAPS[slot].lock() {
         HeapState(size: h.heap.size, total: h.total, adopted: h.adopted,
                   refusal: h.refusal, quota: h.quota)
     }
-    window_close(entered)
+    window_close(section)
     state
 }
 
@@ -985,12 +988,12 @@ public func heap_state(slot: Int) unsafe -> HeapState {
 /// once, at adoption, and the share's allocation is made with the lock given
 /// back. A slot with no pool answers `NO_HANDLE`, zero.
 public func heap_pool(slot: Int) unsafe -> (UInt, UInt) {
-    let entered = window_open()
+    let section = window_open()
     heap_arrive(slot)
     let pair = borrow var h = HEAPS[slot].lock() {
         (h.pool, h.grain)
     }
-    window_close(entered)
+    window_close(section)
     pair
 }
 

@@ -11,9 +11,10 @@
 //! drives or closes the thread's tasks.
 //!
 //! It also keeps a thread's block, which the thread register names: the
-//! thread's own Thread handle, its ID, the executor word, its runtime record
-//! and its wait word. `sos.rt` makes the blocks, and re-exports
-//! `ThreadBlock` and `enter_thread_block` for a start-up to make its own.
+//! thread's own Thread handle, its ID, the executor word, its runtime record,
+//! its wait word and its section pair. `sos.rt` makes the blocks, and
+//! re-exports `ThreadBlock` and `enter_thread_block` for a start-up to make
+//! its own.
 //!
 //! It sits directly above the floor, because the wrappers that park drive the
 //! thread's tasks around their wait, and each of them writes the wait word
@@ -26,7 +27,7 @@ import sos.floor.{SYSTEM_HANDLE, checked, background_close, background_drive,
                   sos_handle_info,
                   sos_handle_release, sos_system_clock_get, sos_clock_now,
                   sos_wait_word, sos_thread_wake, sos_park, sos_thread_id,
-                  sos_lock_wait, sos_lock_hand_off}
+                  sos_lock_wait, sos_lock_hand_off, sos_section_word}
 
 // The calling thread's own word: the thread register, read and written by the
 // user HAL (`hal/<arch>/user/syscall.c`). The kernel keeps it per thread and
@@ -72,31 +73,39 @@ public(package) func set_thread_word(word: UInt) unsafe {
 ///   - `record`: the address of its runtime record, once it has one, with
 ///     `CLOCKED` set once its wait word is registered with the process's
 ///     Clock;
-///   - `wait`: its wait word, which the kernel reads at each park.
+///   - `wait`: its wait word, which the kernel reads at each park;
+///   - `section`: its section pair, the depth and the pending flag, which
+///     the kernel reads as it decides who runs (spec §7).
 ///
 /// The block lives for its thread's life wherever the thread put it: the main
 /// thread's in `sosmain`'s start-up frame, and a `thread_create(run:)`
 /// thread's at the head of its start record, at the top of its stack. Its
 /// address is word-aligned and nonzero, so it serves as the thread's
-/// lock-owner identity as it is, and its wait word is eight-aligned because
-/// the block is.
+/// lock-owner identity as it is, its wait word is eight-aligned because the
+/// block is, and its section pair is word-aligned. The block may be in any
+/// writable memory of the process's, an image row or one `map` installed: an
+/// unmap of the row unregisters the pair, and takes the thread's stack with
+/// it.
 public struct ThreadBlock {
     public(package) thread: UInt,
     public(package) id: UInt,
     public(package) executor: UInt,
     public(package) record: UInt,
     public(package) wait: UInt64,
+    public(package) section: [UInt; 2],
 }
 
 extension ThreadBlock {
     /// A block holding no handle yet. `enter_thread_block` writes the rest.
     public init() -> ThreadBlock {
-        ThreadBlock(thread: NO_HANDLE, id: 0, executor: 0, record: 0, wait: 0)
+        ThreadBlock(thread: NO_HANDLE, id: 0, executor: 0, record: 0, wait: 0,
+                    section: [0, 0])
     }
 
     /// A block holding `thread`, for a start record.
     public(package) init(thread: UInt) -> ThreadBlock {
-        ThreadBlock(thread: thread, id: 0, executor: 0, record: 0, wait: 0)
+        ThreadBlock(thread: thread, id: 0, executor: 0, record: 0, wait: 0,
+                    section: [0, 0])
     }
 }
 
@@ -108,7 +117,8 @@ static CLOCKED: UInt = 1
 static NEVER_NS: UInt64 = 0xFFFF_FFFF_FFFF_FFFF
 
 /// Make `block` the calling thread's block: write the thread's ID into it,
-/// register its wait word, and write its address into the thread register.
+/// register its wait word and its section pair, and write its address into
+/// the thread register.
 ///
 /// It is made once per thread, before the thread takes its first lock, so the
 /// thread's lock-owner identity is the block's address from the start, and
@@ -118,16 +128,23 @@ static NEVER_NS: UInt64 = 0xFFFF_FFFF_FFFF_FFFF
 /// never runs a task needs no `ClockGet`: a word registered with none still
 /// serves the unbounded and the wakeable-forever parks, and the thread
 /// registers again, with the Clock, before it writes a finite deadline.
+///
+/// The section pair is registered before the thread register names the
+/// block, so a thread whose block the runtime reads has its pair; a
+/// registration the kernel refuses ends the process, so the thread never
+/// runs unregistered.
 public func enter_thread_block(block: UnsafePointer<ThreadBlock>) unsafe {
     block[0].id = sos_thread_id()
     block[0].executor = 0
     block[0].record = 0
     block[0].wait = 0
+    block[0].section = [0, 0]
     let clock = UInt.from(truncating: CLOCK.load())
     register_word(block, clock)
     if clock != NO_HANDLE {
         block[0].record = CLOCKED
     }
+    register_section(block)
     sos_set_thread_word(block as UInt)
 }
 
@@ -146,6 +163,25 @@ func register_word(block: UnsafePointer<ThreadBlock>, clock: UInt) unsafe {
     try checked(sos_wait_word(word, clock)) catch {
         panic("sos: the wait word's registration was refused: {}", error)
     }
+}
+
+/// Register the section pair of `block`. A refusal ends the process inside
+/// the kernel, so the kernel answers `Ok` or the thread does not go on.
+func register_section(block: UnsafePointer<ThreadBlock>) unsafe {
+    let pair = ((&block[0].section) as UnsafePointer<UInt>) as UInt
+    try checked(sos_section_word(pair)) catch {
+        panic("sos: the section pair's registration was refused: {}", error)
+    }
+}
+
+/// The address of the calling thread's section pair, or 0 for a thread with
+/// no block.
+public(package) func own_section() unsafe -> UInt {
+    let block = own_block()
+    if (block as UInt) == 0 {
+        return 0
+    }
+    ((&block[0].section) as UnsafePointer<UInt>) as UInt
 }
 
 /// Register the wait word of `block` with the process's Clock, getting the

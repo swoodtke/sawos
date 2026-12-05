@@ -288,6 +288,16 @@ public(package) struct ThreadSlot {
     /// its next wakeable park answers `Woken` at once and clears it. A plain
     /// park neither reads nor clears it.
     public(package) wake_latched: Bool,
+    /// Where this thread's section pair is (spec §7), as the kernel addresses
+    /// it, or 0 when it has none (`SECTION_WORD_OP`): its depth, and the
+    /// pending flag one word above it. The pair lies in one writable row of
+    /// the process's, and a removal of that row unregisters it first
+    /// (`section_unregister_in`), so while it is set the scheduler reads it
+    /// with no check.
+    public(package) section_at: UInt,
+    /// The pair's user address, which a row's removal is matched against;
+    /// it means nothing unless `section_at` is set.
+    public(package) section_va: UInt,
     /// Whether the thread's current park can end early, at its deadline or at
     /// a wake. It means something only while the thread is `Blocked`:
     /// `ready_push`, which every wake goes through, clears it, so a park that
@@ -359,6 +369,7 @@ unsafe static var THREADS: ThreadTable = ThreadTable(slab: Slab<ThreadSlot, MAX_
                         latency_from: 0,
                         lock_at: 0, lock_holder: 0, lock_seq: 0, wait_word: 0,
                         wait_clock: false, wake_latched: false,
+                        section_at: 0, section_va: 0,
                         park_wakeable: false, park_deadline: UInt64.max,
                         refs: 0, generation: 0); MAX_THREADS],
     ext_base: [0; MAX_SLAB_EXTENTS],
@@ -439,8 +450,9 @@ public(package) unsafe static var NEED_RESCHED: [Bool; hal.CORES] = [false; hal.
 
 /// Per core: set by the tick beside `NEED_RESCHED` when a thread's slice runs
 /// out, and cleared with it, so the switch can tell a slice's end from a yield
-/// or a wake: a section's holder that keeps the processor at a slice's end
-/// charges that slice to the sibling it ran in place of (`kcore.sched`).
+/// or a wake: a thread inside its section that keeps the processor at a
+/// slice's end charges that slice to the sibling it ran in place of
+/// (`kcore.sched`).
 public(package) unsafe static var SLICE_ENDED: [Bool; hal.CORES] = [false; hal.CORES]
 
 /// Per core: the slot of an `Exited` thread nothing names, waiting for the
@@ -675,6 +687,63 @@ public(package) func ready_rotate(slot: ThreadIndex) unsafe {
     threads().at(slot).link = 0
 }
 
+/// Whether thread `t` is inside its section (spec §7): it registered a pair
+/// (`ThreadSlot.section_at`), and the pair's depth reads nonzero.
+public(package) func section_held(t: ThreadIndex) unsafe -> Bool {
+    let at = threads().at(t).section_at
+    at != 0 && UnsafeMemory<UInt, Normal>(at).read() != 0
+}
+
+/// Unregister the section pair of every thread of process `p` whose pair lies
+/// in the user range `[base, top)` (spec §7): the row holding it is about to
+/// go, and the kernel keeps no address into memory the process no longer
+/// holds. The thread is then in no section, as one that never registered.
+///
+/// A walk of the thread slab, as `live_threads` makes: at most as many slots
+/// as the slab holds, each an O(1) body, and no preemption point, since it
+/// runs inside the row's removal.
+public(package) func section_unregister_in(p: ProcessIndex, base: UInt,
+                                           top: UInt) {
+    var i = ThreadIndex(0)
+    while i < threads().capacity() {
+        borrow var thread = threads().at(i) {
+            if (thread.section_at != 0 && thread.process == p
+                && thread.section_va >= base && thread.section_va < top) {
+                thread.section_at = 0
+                thread.section_va = 0
+            }
+        }
+        i = ThreadIndex(i + 1)
+    }
+}
+
+/// A thread of process `p` ready on this core and inside its section
+/// (`section_held`), the first from the highest level down and from each
+/// level's head, or `NO_THREAD`.
+///
+/// A walk of this core's lists, as `ready_remove_process` makes of each: at
+/// most as many nodes as the thread slab is long, each an O(1) body, and no
+/// preemption point, for that function's reason.
+public(package) func ready_in_section(p: ProcessIndex) unsafe -> ThreadIndex {
+    let c = this_core()
+    if READY_BITS[c] == 0 {
+        return NO_THREAD
+    }
+    var level = SYSTEM_LEVELS
+    while level > 0 {
+        level = level - 1
+        var at = READY_HEAD[c][level]
+        while at != 0 {
+            let t = ThreadIndex(at - 1)
+            if threads().at(t).process == p && section_held(t) {
+                return t
+            }
+            at = threads().at(t).link
+        }
+    }
+    NO_THREAD
+}
+
 /// Give started thread `slot` the level `level`, moving it to the tail of that
 /// level's list when it is ready (spec §7's inheritance lock raising or
 /// lowering it).
@@ -862,7 +931,8 @@ public(package) func free_thread_slot(t: ThreadIndex) unsafe {
                             latency_from: 0, lock_at: 0, lock_holder: 0,
                             lock_seq: 0,
                             wait_word: 0, wait_clock: false,
-                            wake_latched: false, park_wakeable: false,
+                            wake_latched: false, section_at: 0, section_va: 0,
+                            park_wakeable: false,
                             park_deadline: UInt64.max, refs: 0,
                             generation: next as UInt32)
     }

@@ -2033,7 +2033,6 @@ of the process or its record.
 `BootHandles`), `Give`, `Kill` (§8), `Stats`, `RestrictRights` and `Ceiling`
 (on `Stats`; both below). `QuotaSet` sets and `QuotaGet` (on `Stats`) reads the
 named process's quota rows (below). `BandMap` sets its band map (§7).
-`SectionWord` (on `ThreadCreate`) registers the caller's section word (§7).
 `ProcessRight.Map` is the target-side right `MemoryOp.Map` and `IoMemoryOp.Map`
 spend (§2.5). Creating a process is not an op on this object:
 `ProcessCreate` is on System, because a process is a machine-wide resource
@@ -2066,14 +2065,13 @@ three groups:
   thread created in a `Created` child is inert: `ThreadOp.Start` on it is a
   `BadState` fault until the child has been started, and the launcher starts it
   after `ProcessOp.Start`.
-- **`Exit`, `ThreadSelf`, `BootHandleNext` and `SectionWord` are
-  self-only**: through a handle naming another process the kernel faults the
-  caller (`NotSelf`). `Exit` ends the calling process, `ThreadSelf` names the
-  caller's running thread, `BootHandleNext` drains the caller's own boot set,
-  and `SectionWord` registers the caller's own section word. A `Gone`
+- **`Exit`, `ThreadSelf` and `BootHandleNext` are self-only**: through a
+  handle naming another process the kernel faults the caller (`NotSelf`).
+  `Exit` ends the calling process, `ThreadSelf` names the caller's running
+  thread, and `BootHandleNext` drains the caller's own boot set. A `Gone`
   process's handle never names the live caller, so through one these are the
-  same `NotSelf` fault. The right on the handle used is checked first, so a handle without it
-  is `AccessDenied`.
+  same `NotSelf` fault. The right on the handle used is checked first, so a
+  handle without it is `AccessDenied`.
 - **`Start`, `Give`, `GetStatus`, `Death`, `Stats` and `Kill` act on the
   named process**, which is what supervision is; `Kill` naming the caller's own
   process or a `Created` one faults the caller (§8). `Start`
@@ -2254,10 +2252,6 @@ sets its own, and nobody sets a row once its process has started.
 
 **`BandMap`.** `BandMap(map)` sets the band map of a `Created` process (§7),
 on `ProcessRight.BandMap`, which the default set carries.
-
-**`SectionWord`.** `SectionWord(addr)` registers the caller's section word
-(§7), on `ProcessRight.ThreadCreate` and only through the caller's own
-handle.
 
 **`Give` — the courier op.** `give(handle, tag:)` on the child's handle, gated
 by `ProcessRight.Give` there plus the universal `Transfer` right on the handle
@@ -3332,9 +3326,9 @@ have no field.
   in the handle register (§8). It takes its number from the band so that no
   per-kind table can grow into it, and every table stays below it.
   `THREAD_ID_OP` (`0xFFFB`), `LOCK_WAIT_OP` (`0xFFFA`), `LOCK_HAND_OFF_OP`
-  (`0xFFF9`), `WAIT_WORD_OP` (`0xFFF8`), `THREAD_WAKE_OP` (`0xFFF7`) and
-  `PARK_OP` (`0xFFF6`) continue the band on the same terms (§7), and every
-  table stays below the lowest of them.
+  (`0xFFF9`), `WAIT_WORD_OP` (`0xFFF8`), `THREAD_WAKE_OP` (`0xFFF7`),
+  `PARK_OP` (`0xFFF6`) and `SECTION_WORD_OP` (`0xFFF5`) continue the band on
+  the same terms (§7), and every table stays below the lowest of them.
 
   **The typed tier spells every mask.** Every kind's rights enum is public in
   the `sos` module, because a keep mask is assembled from its bits at a mint, a
@@ -3855,7 +3849,9 @@ the wait word's: `WAIT_WORD_OP` and `PARK_OP` act only on the calling thread,
 and `THREAD_WAKE_OP` only on a thread of the caller's own process, whose
 threads already share every byte. The one authority they touch is the
 clock's: a finite deadline is a reading of time, so `WAIT_WORD_OP` takes a
-Clock handle as an argument and spends its `ClockRight.Read` (§2.6, §7).
+Clock handle as an argument and spends its `ClockRight.Read` (§2.6, §7). Nor
+is the section pair's: `SECTION_WORD_OP` acts only on the calling thread, and
+orders nothing but that thread's own preemption against its siblings (§7).
 
 **The no-handle band, in full.** Each of these ops is made with `NO_HANDLE` in
 the handle register and intercepted before the lookup; made with any other
@@ -3870,9 +3866,10 @@ word it is looked up as every op is, and no kind's table reaches it.
 | `WAIT_WORD_OP` | `0xFFF8` | registers, or with 0 unregisters, the calling thread's wait word, with a Monotonic Clock handle carrying `ClockRight.Read` or with none (§7) |
 | `THREAD_WAKE_OP` | `0xFFF7` | wakes a thread of the caller's process by its ID (§7) |
 | `PARK_OP` | `0xFFF6` | parks the caller on nothing, until its deadline or a wake (§7) |
+| `SECTION_WORD_OP` | `0xFFF5` | registers the calling thread's section pair (§7) |
 
 `OP_BAND_FLOOR`, the number every per-object table stays below, is
-`PARK_OP`'s. The numbers are not ABI (below).
+`SECTION_WORD_OP`'s. The numbers are not ABI (below).
 
 **A park's bound is a word in memory, not an argument.** A deadline and a
 wake apply to every park the kernel offers, and none of those ops takes a
@@ -4316,12 +4313,13 @@ The output lock's hooks answer the caller's thread ID (a process's block keeps
 it, and a thread with none asks the kernel), a wait on the lock's words and a
 wake of their waiters: a process makes the two kernel ops, and the kernel
 refuses the wait and does nothing for the wake, never finding the lock held by
-another. A section's last leave yields through the calling thread's own Thread
-handle, which its block holds. `print`'s lines and a task dump are written whole
-under the output lock, which is recursive and which a panic takes and keeps
-(§7). A thread context is built in Saw (`frame_init`, and a `resume_frame` that
-branches into the trap entry's own restore path), so no register-clearing
-prologue is needed in assembly.
+another. A section is the calling thread's pair, which its block holds, and the
+kernel answers it none; its last leave yields through the thread's own Thread
+handle, which the block holds too. `print`'s lines and a task dump are written
+whole under the output lock, which is recursive and which a panic takes and
+keeps (§7). A thread context is built in Saw (`frame_init`, and a
+`resume_frame` that branches into the trap entry's own restore path), so no
+register-clearing prologue is needed in assembly.
 
 **The panic path is check-free by construction.** The console writer the runtime
 seams call is Saw, and it is check-free by construction rather than by
@@ -4522,68 +4520,94 @@ arm their own.
   its own map says, so a nibble past 7 is above every caller's. The kernel
   reads no child's header field: a launcher never reads an image (§12), so a
   child's request has no run-time reader.
-- **The section word.** A process may register one pair of machine words
-  in its own memory with `ProcessOp.SectionWord(addr)`, on
-  `ProcessRight.ThreadCreate`, through its own handle: a depth it writes
-  and a pending flag the kernel writes. While the depth is nonzero no
-  thread of the process runs but the holder, the one that was running when
-  the kernel last found it nonzero. Where the scheduler would run another
-  thread of the process, as the holder leaves the processor or as a
-  sibling is taken off its list, it runs the holder instead, at that
-  thread's level, and sets the pending flag; the other thread keeps its
-  place at the head of its level. A sibling below the holder's level is
-  no deferral: the holder runs ahead of it anyway, and the flag is not
-  set for it. A process leaves by clearing the depth and, if the flag is
-  set, yielding; the kernel clears the flag, and forgets the holder, when
-  it finds the depth zero.
+- **The section word.** Each thread may register one pair of machine
+  words in its process's memory with `SECTION_WORD_OP(addr)`, made with
+  `NO_HANDLE`: a depth the thread writes and a pending flag the kernel
+  writes. While the depth is nonzero the thread is inside its section, and
+  a preemption of it is deferred to its leave. Where the scheduler would
+  start a sibling, another thread of its process, in its place on its core,
+  as the thread leaves the processor or as the sibling is taken off the
+  core's list, it runs the thread instead, at the thread's level, and sets
+  the thread's pending flag; the sibling keeps its place at the head of its
+  level. A sibling below the thread's level is no deferral: the thread runs
+  ahead of it anyway, and the flag is not set for it. A thread leaves by
+  clearing its depth and, if its flag is set, yielding; the kernel clears
+  the flag when it finds the depth zero.
+- **Preemption deferral, never mutual exclusion.** Each check reads the
+  depth of the thread it is about, never a sibling's, and acts on that
+  thread's core alone: a sibling running on another core runs on, and any
+  number of a process's threads may be inside their sections at once. So
+  data a section covers is under a real lock too. What the section adds is
+  that the lock's holder is not preempted for a sibling on its core that
+  would spin on the lock, which a sibling above the holder would do for
+  good, since a yield never reaches a lower level. A thread that registered
+  no pair is in no section, and nothing is deferred for it.
 - **The section holds back no other process.** A thread of another
-  process above the holder takes the processor from it, and the holder,
-  back at the head of its level with the section held, runs in place of
-  whichever of its siblings is picked next. At a slice's end the sibling
-  the holder kept the processor in place of is charged that slice: it
-  goes to the tail of its level, as it would have after a slice of its
-  own, so a thread of another process at that level gets its turn, and
-  takes the processor from the holder as it would from any other
-  process's thread. A section held for good starves only its own
-  process, and a supervisor at a level the section's siblings share runs
-  to kill it.
+  process above a thread inside its section takes the processor from it,
+  and that thread, back at the head of its level and still inside, runs in
+  place of whichever of its siblings is picked next on its core. At a
+  slice's end the sibling it kept the processor in place of is charged
+  that slice: it goes to the tail of its level, as it would have after a
+  slice of its own, so a thread of another process at that level gets its
+  turn, and takes the processor from the thread inside as it would from any
+  other process's thread. A section held for good starves only its own
+  process's threads on that core, and a supervisor at a level they share
+  runs to kill it.
 - **What a section forbids.** A thread that parks, or ends itself with
-  `ThreadOp.Exit`, while its process's depth is nonzero faults the
-  process (`FaultReason.SectionHeld`, 15, the line `SOS: process fault:
-  parked inside its critical section`): no sibling could run again. A
-  print inside a section parks through a console driver whose ring is
-  full, and when a sibling holds the runtime's output lock, which it waits
-  for by parking: both fault the process. A print inside a section is safe
-  only while no sibling holds the lock and the console does not park.
-- **Its registration.** The answers to `SectionWord`, in the order they
-  are decided: a handle without the right is `AccessDenied`; a handle
-  naming another process is the `NotSelf` fault; an address that is not
-  word-aligned is the `BadAlign` fault; a pair that does not lie in one
-  writable row placed with the image (non-device, nothing the process may
-  execute) is the `BadArg` fault, because the kernel keeps the address
-  for the process's life and a row `map` installed can be unmapped; a
-  second registration is the `BadState` fault. The registration clears
-  the pending flag.
-- **A depth raised from outside.** Only a running thread of the process
-  raises the depth itself, but the pair is memory the kernel's own
-  deliveries and a launcher's mappings can write: a wait record delivered
-  into a buffer placed on the pair, or a launcher writing through the
-  memory it keeps. A depth raised while no thread of the process runs has
-  no holder, and the first thread of the process the scheduler picks
-  runs as the holder.
+  `ThreadOp.Exit`, while its own depth is nonzero faults the process
+  (`FaultReason.SectionHeld`, 15, the line `SOS: process fault: parked
+  inside its critical section`): a section keeps its thread on the
+  processor until its leave, a park gives the processor up inside it, and
+  an exit never leaves it. A sibling's depth is no part of it: a thread
+  parks and exits as it would whatever its siblings' sections. A print
+  inside a section parks through a console driver whose ring is full, and
+  when a sibling holds the runtime's output lock, which it waits for by
+  parking: both fault the process. A print inside a section is safe only
+  while no sibling holds the lock and the console does not park.
+- **Its registration.** The answers to `SECTION_WORD_OP`, in the order
+  they are decided: a caller with no thread, a harness kernel's, is the
+  `BadState` fault; an address that is not word-aligned is the `BadAlign`
+  fault; a pair that does not lie in one writable row of the process's (an
+  image row or one `map` installed: the copy doors' destination test, no
+  device and nothing the process may execute) is the `BadArg` fault; a
+  second registration by the same thread is the `BadState` fault. The
+  registration clears the pending flag.
+- **A row's removal unregisters.** The kernel keeps the pair's address and
+  reads it as it decides who runs, so an unmap of the row that holds a
+  thread's pair unregisters the pair first, before the row's memory can go
+  back to its pool. The thread is then in no section: nothing is deferred
+  for it, and its park or exit is no `SectionHeld` fault. A thread whose
+  pair goes this way has lost its stack too when the pair is in its block,
+  and faults at its next use of it. The process's teardown takes every
+  row and every thread at once.
+- **A depth raised from outside.** A thread raises its own depth as it
+  runs, but the pair is memory others can write: a wait record delivered
+  into a buffer placed on the pair, a sibling's store, or a launcher
+  writing through the memory it keeps. A thread whose depth is raised while
+  it is not running is inside its section from the first check that reads
+  it: a ready one runs in place of a sibling picked on its core, and a
+  parked one wakes inside it.
 - **Its cost, and what it grants.** Entering and leaving cost no trap, and
   leaving one trap when a sibling was held back, for a thread that holds
   its own Thread handle where the runtime keeps it (every thread a `main`
   program or `thread_create(run:)` makes). A thread with no such handle
   cannot yield, so its leave does not, and the sibling it held back runs
-  at the next switch. It grants nothing: the holder runs at most at a
-  level the launcher gave the process, so a process that never clears it
-  starves only itself. The runtime owns the pair a program shares with
-  it; `sos.Section` enters and leaves it, and a leave with the section
-  not held panics, since the depth would go below zero, which reads as
-  held; `Process.section_register()` registers it; and the floor exports
-  `sos_section_enter`, `sos_section_leave`, `sos_process_section_register`
-  and `sos_process_section_word`.
+  at the next switch. It grants nothing: the thread runs at most at a
+  level the launcher gave the process, so a thread that never leaves
+  starves only its own process. The runtime keeps each thread's pair in the
+  thread's block, which a program shares with it, and registers it as it
+  starts the thread, before any of the thread's own code runs: a `main`
+  program's main thread at its start-up, and a thread `thread_create(run:)`
+  makes at its entry. A registration the kernel refuses ends the process,
+  so no thread the runtime starts runs without its pair. The block is at
+  the top of the thread's stack, which may be in memory `map` installed. A
+  thread the runtime did not start (a hand-assembled payload, or a program's own
+  entry) has no pair until it registers one, and runs the runtime's windows
+  in no section. `sos.Section` enters and leaves the calling thread's
+  section: a leave with the section not held panics, since the depth would
+  go below zero, which reads as inside for good, and an enter on a thread
+  with no pair panics, since it would hold nothing back. The floor exports
+  `sos_section_enter`, `sos_section_leave` and `sos_section_word`.
 - **Every thread has an ID.** A thread ID names a thread and grants
   nothing: its slot's index plus one in the low `THREAD_ID_INDEX_BITS` bits
   and the slot's generation in the `THREAD_ID_GENERATION_BITS` above them,
@@ -4738,9 +4762,9 @@ arm their own.
   sets the bit and parks. A holder that exits with `ThreadOp.Exit` answers
   every thread parked naming it with `Revoked`, and every later wait for a
   lock it still holds answers `Revoked` too; the kernel cannot see a lock
-  nobody waits on, so the exit itself is no fault. While the caller's
-  section is held, a wait that would park is the `SectionHeld` fault: no
-  sibling, the holder included, could run to give the lock back.
+  nobody waits on, so the exit itself is no fault. While the caller is
+  inside its own section, a wait that would park is the `SectionHeld`
+  fault, as every park there is.
 
   **A stale holder.** A word left holding the ID of a holder whose slot has
   been freed since answers by how far the slot's generation has moved on,
@@ -4816,14 +4840,11 @@ arm their own.
   not hold panics.
 - **The runtime's locks.** Each window of the runtime's arena and of its
   pool heaps keeps its spin lock, which excludes, and runs inside the
-  process's section once the word is registered, which defers the holder's
-  preemption: a thread above a preempted allocator is not left spinning on
-  it. Nothing relies on a process's threads never running at once. The runtime
-  registers the word itself, the first time the program makes a thread
-  through `thread_create(run:)`, so a program with one thread makes no extra
-  call; a program that makes threads another way calls
-  `Process.section_register()` itself before it makes them, and until it
-  does its windows run unguarded. The output lock is this section's lock:
+  calling thread's section, which defers the holder's preemption: a thread
+  above a preempted allocator is not left spinning on it. Nothing relies on
+  a process's threads never running at once. A thread with no section pair,
+  one the runtime did not start, runs its windows unguarded. The output
+  lock is this section's lock:
   one word holding the holder's thread ID, for every thread, a thread with
   no block included; the recursion depth is the runtime's and only the
   holder touches it, a thread finding its own ID in the word, the bit aside,
@@ -4870,8 +4891,8 @@ arm their own.
      `PARK_OP` is wakeable whatever its word, 0 and no word included, so it
      always reads the latch. Failing that, a deadline at or before the clock's
      reading answers `TimedOut` without parking. Neither is a park, so neither
-     meets the section rule (above); a park inside a held section is still the
-     `SectionHeld` fault.
+     meets the section rule (above); a park inside the caller's own section is
+     still the `SectionHeld` fault.
   3. Otherwise the thread parks. The kernel records the park's deadline and
      whether it is wakeable in the thread's slot, beside its latch: the word
      is read once per op, at its first park, and a write to it while the

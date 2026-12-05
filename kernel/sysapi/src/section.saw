@@ -1,27 +1,31 @@
-//! `Section`: a process's critical section against its own threads (spec §7).
+//! `Section`: the calling thread's preemption deferral against its siblings
+//! (spec §7).
 //!
-//! The section word is the runtime's (`sosrt`), one per process, and the
-//! kernel learns where it is from `Process.section_register()`. Entering and
-//! leaving are the runtime's adds on it, so this file holds no state and makes
-//! no trap of its own.
+//! Each thread's section pair is in its block, and the runtime registers it as
+//! it starts the thread. Entering and leaving are the runtime's adds on the
+//! calling thread's pair, so this file holds no state and makes no trap of its
+//! own.
 
 import sosrt.{section_enter, section_leave, section_pending}
 
-/// The calling process's critical section: while a thread of the process is
-/// inside it, no other thread of the process runs, and threads of other
+/// The calling thread's section: while the thread is inside it, a preemption
+/// of the thread is deferred to its leave, and no sibling (another thread of
+/// its process) is started in its place on its core. Threads of other
 /// processes run as they would.
 ///
-/// It is the ceiling a process takes against its own threads, for state they
-/// share that is short to touch and is touched by threads at several levels:
-/// a sibling that would have run is held back without being run, and the
-/// thread inside runs in its place until it leaves, so a higher sibling never
-/// waits behind a lower thread that a third thread took the processor from.
-/// Nothing traps to enter or leave, but the leave that lets a held-back sibling
-/// run.
+/// It is no lock. A sibling on another core runs on, and any number of a
+/// process's threads may be inside their sections at once, so what a section
+/// covers is under a real lock as well. What the section adds is that the
+/// lock's holder is not preempted for a sibling that would spin on it: a
+/// sibling that would have been started is held back, and the thread inside
+/// runs in its place until it leaves, so a higher sibling never spins behind a
+/// lower thread that a third thread took the processor from. Nothing traps to
+/// enter or leave, but the leave that lets a held-back sibling run.
 ///
-/// Nothing inside may wait. A thread that parks inside the section (a `wait`,
+/// Nothing inside may wait. A thread that parks inside its section (a `wait`,
 /// a `join`, a call, a print through a console driver whose ring is full), or
-/// exits inside it, ends its process, because no sibling could run again.
+/// exits inside it, ends its process: a section keeps its thread on the
+/// processor until the leave.
 ///
 /// A print inside the section is safe only while no sibling holds the
 /// runtime's output lock. A print behind a holder parks on the lock, and a
@@ -33,13 +37,9 @@ import sosrt.{section_enter, section_leave, section_pending}
 /// the holder's preemption: an allocation is legal inside one, and a thread
 /// above a preempted allocator is not left spinning on the heap.
 ///
-/// The section word must be registered first (`Process.section_register()`):
-/// entering one the kernel was never given panics, since it would hold
-/// nothing back. The runtime registers it the first time the program makes a
-/// thread through `thread_create(run:)`, and a program that makes threads
-/// another way registers it itself, before it makes them. A program that
-/// registers after `thread_create(run:)` has registered it twice, which ends
-/// the process.
+/// Every thread a `main` program or `thread_create(run:)` makes has its pair
+/// from its start. A thread the runtime did not start has none, and entering
+/// a section on one panics, since it would hold nothing back.
 public struct Section {}
 
 extension Section {
@@ -50,16 +50,16 @@ extension Section {
     }
 
     /// Leave the section once. The last leave gives the processor up when
-    /// the section held a thread back, so that thread runs now. A thread
-    /// with no Thread handle of its own where the runtime keeps one (one a
-    /// `main` program or `thread_create(run:)` did not make) cannot give the
-    /// processor up, so its leave does not, and the thread it held back runs
-    /// at the next switch. Leaving a section that is not held panics.
+    /// the section held a sibling back, so that sibling runs now. A thread
+    /// with no Thread handle of its own where the runtime keeps one cannot
+    /// give the processor up, so its leave does not, and the sibling it held
+    /// back runs at the next switch. Leaving a section that is not held
+    /// panics.
     public static func leave() {
         section_leave()
     }
 
-    /// Whether the section held a thread back since the kernel last found it
+    /// Whether the section held a sibling back since the kernel last found it
     /// left: what the last `leave` reads to decide whether to give the
     /// processor up.
     public static func pending() -> Bool {

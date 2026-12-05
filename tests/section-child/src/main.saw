@@ -5,9 +5,9 @@
 //   OTHER     under `Normal` at 3, parks on the Event under `TAG_GO` at its
 //             start; the launcher signals it from inside its own section, and
 //             this prints at once
-//   AWAY      under `Normal` at 1 and `High` at 3: registers and starts two
-//             threads at `High`, which park on the Events under `TAG_TO_HIGH`
-//             and `TAG_TO_HIGH2`. Then this main thread enters, prints and
+//   AWAY      under `Normal` at 1 and `High` at 3: starts two threads at
+//             `High`, which park on the Events under `TAG_TO_HIGH` and
+//             `TAG_TO_HIGH2`. Then this main thread enters, prints and
 //             signals the Event under `TAG_TO_ROOT`, which readies the
 //             launcher's Q above it. Q signals the two Events in order and
 //             exits, and the pick takes the first `High` thread: this main
@@ -15,35 +15,33 @@
 //             it leaves. The first `High` thread kept its place ahead of the
 //             second, so the two print in their order after it, and the
 //             holder's last line after both, its leave having yielded to them
-//   YIELD     under `Normal` at its launcher's level: registers, parks Y at
-//             `Normal` on the Event under `TAG_TO_HIGH`, makes S and X at
-//             `Normal`, enters, signals the Event under `TAG_TO_ROOT`, which
+//   YIELD     under `Normal` at its launcher's level: parks Y at `Normal`
+//             on the Event under `TAG_TO_HIGH`, makes S and X at `Normal`,
+//             enters, signals the Event under `TAG_TO_ROOT`, which
 //             readies the launcher's Q, starts S and X behind Q, and yields.
 //             Q readies Y and exits; then this thread runs in S's place, and
 //             its leave yields to S, X and Y
 //   YIELD TAIL    as `YIELD`, with no Y
-//   PARK      registers, enters and parks on an Event nobody signals: the
+//   PARK      enters and parks on an Event nobody signals: the
 //             `SectionHeld` fault
-//   EXIT      registers and joins a second thread, which enters and exits:
-//             the `SectionHeld` fault
-//   TWICE     writes its pending flag, registers, prints the flag (the
-//             registration clears it), and registers again: the `BadState`
-//             fault
-//   DENIED    registers through a sibling of its own handle without
-//             `ThreadCreate`: the `AccessDenied` fault
-//   UNREGISTERED  enters a section it never registered: a panic
-//   UNBALANCED    registers and leaves a section it never entered: a panic
+//   EXIT      joins a second thread, which enters and exits: the
+//             `SectionHeld` fault
+//   TWICE     prints its pending flag, which the runtime's registration at
+//             the start cleared, and registers its pair again: the
+//             `BadState` fault
+//   UNBALANCED    leaves a section it never entered: a panic
 //   CONFINED  under the simple map, beside a launcher at its own level, with
-//             the tick on: registers, enters, signals the Event under
-//             `TAG_GO` and spins inside its section until it is killed
+//             the tick on: enters, signals the Event under `TAG_GO` and spins
+//             inside its section until it is killed
 //   CONFINED PEER  as `CONFINED`, with a sibling started at its own level
 //             inside the section, ahead of the launcher it then readies
 //   CONFINED LOW   as `CONFINED`, under `Normal` at 0 and `High` at 1, with a
 //             sibling started at `High`, its launcher's level, inside the
 //             section, ahead of the launcher it then readies
 //
-// A sibling of a `CONFINED` role panics if it ever runs: its process is
-// killed with the section held, so it never should.
+// Every thread here has its section pair from its start, which the runtime
+// registers. A sibling of a `CONFINED` role panics if it ever runs: its
+// process is killed with the holder inside its section, so it never should.
 //
 // A role that comes back from what should have ended it panics naming it,
 // which the case reads as the wrong line. Every print inside a section goes
@@ -54,9 +52,9 @@
 // holds it.
 
 import sos.{BootSet, Event, Thread, Waiter, Priority, Section, SosStatus,
-            ProcessRight, ALL_RIGHTS}
+            sos_section_word}
 import sosmain
-import sosrt.{section_word}
+import sosrt.{section_pair}
 
 static TAG_ROLE: UInt = 40
 static TAG_GO: UInt = 41
@@ -71,8 +69,6 @@ static ROLE_AWAY: UInt = 2
 static ROLE_PARK: UInt = 3
 static ROLE_EXIT: UInt = 4
 static ROLE_TWICE: UInt = 5
-static ROLE_DENIED: UInt = 6
-static ROLE_UNREGISTERED: UInt = 7
 static ROLE_CONFINED: UInt = 8
 static ROLE_UNBALANCED: UInt = 9
 static ROLE_CONFINED_PEER: UInt = 10
@@ -106,38 +102,23 @@ func main() -> Result<Int, SosStatus> {
     }
     if role == ROLE_PARK {
         let never = try sosmain.context().process().event_create()
-        try sosmain.context().process().section_register()
         Section.enter()
         print("SOS sectionchild: park: waiting inside the section")
         try wait_on(&never)
     }
     if role == ROLE_EXIT {
-        try sosmain.context().process().section_register()
         let t = try thread(run: exits_inside, arg: 0, i: 0)
         try t.start()
         let _ = try t.join()
         print("SOS sectionchild: exit: joined")
     }
     if role == ROLE_TWICE {
-        twice()
-        try sosmain.context().process().section_register()
         print("SOS sectionchild: twice: pending after the registration={}",
               if Section.pending() { 1 } else { 0 })
         print("SOS sectionchild: twice: registering again")
-        let _ = sosmain.context().process().section_register()
-    }
-    if role == ROLE_DENIED {
-        let narrow = try sosmain.context().process().mint(
-            rights: ALL_RIGHTS & ~(ProcessRight.ThreadCreate as UInt32))
-        print("SOS sectionchild: denied: registering without ThreadCreate")
-        let _ = narrow.section_register()
-    }
-    if role == ROLE_UNREGISTERED {
-        print("SOS sectionchild: unregistered: entering")
-        Section.enter()
+        let _ = sos_section_word(section_pair())
     }
     if role == ROLE_UNBALANCED {
-        try sosmain.context().process().section_register()
         print("SOS sectionchild: unbalanced: leaving")
         Section.leave()
     }
@@ -147,14 +128,12 @@ func main() -> Result<Int, SosStatus> {
     }
     if role == ROLE_CONFINED {
         let go = take_event(&var set, TAG_GO)
-        try sosmain.context().process().section_register()
         Section.enter()
         try go.signal(bits: 1)
         while { }
     }
     if role == ROLE_CONFINED_PEER || role == ROLE_CONFINED_LOW {
         let go = take_event(&var set, TAG_GO)
-        try sosmain.context().process().section_register()
         let s = try thread(run: never_runs, arg: 0, i: 0)
         Section.enter()
         let band = if role == ROLE_CONFINED_PEER {
@@ -212,7 +191,6 @@ func away(set: &var BootSet) unsafe -> Result<Void, SosStatus> {
     let to_root = take_event(&var set, TAG_TO_ROOT)
     let to_high = take_event(&var set, TAG_TO_HIGH)
     let to_high2 = take_event(&var set, TAG_TO_HIGH2)
-    try sosmain.context().process().section_register()
     var waiter = try sosmain.context().process().waiter_create()
     try waiter.add(event: &to_high, key: KEY_EVENT)
     var waiter2 = try sosmain.context().process().waiter_create()
@@ -245,7 +223,6 @@ func yielding(set: &var BootSet,
               with_y: Bool) unsafe -> Result<Void, SosStatus> {
     let to_root = take_event(&var set, TAG_TO_ROOT)
     let to_y = take_event(&var set, TAG_TO_HIGH)
-    try sosmain.context().process().section_register()
     let me = try sosmain.context().process().thread_self()
     var waiter = try sosmain.context().process().waiter_create()
     try waiter.add(event: &to_y, key: KEY_EVENT)
@@ -322,8 +299,3 @@ func exits_inside(arg: UInt) sync -> UInt {
     0
 }
 
-/// `TWICE`: the pending flag, written before the registration.
-func twice() unsafe {
-    let pair = section_word() as UnsafePointer<UInt>
-    pair[1] = 1
-}

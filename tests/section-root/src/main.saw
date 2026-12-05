@@ -1,4 +1,4 @@
-// The section word (spec §7), from root's side. Root's manifest puts `Low` at
+// The section pair (spec §7), from root's side. Root's manifest puts `Low` at
 // level 1, `Normal` at 2 and `High` at 3, so root's main thread runs at 2 with
 // a level below it and one above. This image's kernel arms no tick, so every
 // switch is one a round makes: a start, a signal, a yield, a park, an exit, or
@@ -6,9 +6,10 @@
 // none can be reordered by a stalled host: each line comes after what it waits
 // for has happened.
 //
-//   defer     root registers its section word, enters and starts H at `High`:
-//             no switch, and the section reads pending. The leave yields, and
-//             H runs; afterwards nothing is pending: held, H, after
+//   defer     root, its pair registered at its start, enters and starts H at
+//             `High`: no switch, and the section reads pending. The leave
+//             yields, and H runs; afterwards nothing is pending: held, H,
+//             after
 //   nested    two enters, a start at `High` and one leave: the section is
 //             still held, so the start and the leave switch to nothing. The
 //             second leave runs H: N, then H
@@ -48,17 +49,19 @@
 //             list from its tail: Q, A, S, X, then A again
 //   park      the child parks inside its section: the `SectionHeld` fault
 //   exit      the child's second thread exits inside its section: the same
-//   twice     the child registers twice: the `BadState` fault
-//   denied    the child registers through a handle without `ThreadCreate`:
-//             the `AccessDenied` fault
-//   unregistered  the child enters a section it never registered: a panic
+//   twice     the child registers its pair a second time: the `BadState`
+//             fault
 //   unbalanced    the child leaves a section it never entered: a panic
 //
 // Given the pool as a third region, root runs the raw rounds instead, each a
 // `section-raw` launch (its own comment says what each registers):
-// `unaligned`, `outside`, `odd mapped` and `second mapped`, the last three
-// each with a piece of the pool mapped into the child; `readonly`, `straddle`
-// and `wake timer`.
+// `unaligned`; `mapped` and `odd mapped`, each with a piece of the pool
+// mapped into the child; `second readonly`, `readonly`, `straddle`, `wake
+// timer` and `unregistered`; and `unmapped`, the child at `Normal` (3) above
+// root, given a piece of the pool root maps into itself too, and two Events.
+// The child registers its pair in the piece and parks; root unmaps the piece
+// from the child, writes 1 into the depth through its own mapping and
+// signals, so the child parks again, which is no fault, and signals again.
 
 import sos.{Process, Memory, Pool, Thread, Waiter, Event, BootSet, Priority,
             Section, SosStatus, SystemRight, MapAccess, QuotaKind}
@@ -82,6 +85,7 @@ static TAG_TO_ROOT: UInt = 42
 static TAG_TO_HIGH: UInt = 43
 static TAG_ADDR: UInt = 44
 static TAG_TO_HIGH2: UInt = 45
+static TAG_GO2: UInt = 47
 
 static KEY_DEATH: UInt = 6
 static KEY_EVENT: UInt = 7
@@ -92,8 +96,6 @@ static ROLE_AWAY: UInt = 2
 static ROLE_PARK: UInt = 3
 static ROLE_EXIT: UInt = 4
 static ROLE_TWICE: UInt = 5
-static ROLE_DENIED: UInt = 6
-static ROLE_UNREGISTERED: UInt = 7
 static ROLE_UNBALANCED: UInt = 9
 static ROLE_YIELD: UInt = 12
 static ROLE_YIELD_TAIL: UInt = 13
@@ -109,12 +111,14 @@ static YIELD_HANDLES: UInt16 = 24
 
 /// The roles `section-raw` knows.
 static ROLE_UNALIGNED: UInt = 1
-static ROLE_OUTSIDE: UInt = 2
+static ROLE_MAPPED: UInt = 2
 static ROLE_ODD_MAPPED: UInt = 3
-static ROLE_SECOND_MAPPED: UInt = 4
+static ROLE_SECOND_READONLY: UInt = 4
 static ROLE_READONLY: UInt = 5
 static ROLE_STRADDLE: UInt = 6
 static ROLE_WAKE_TIMER: UInt = 7
+static ROLE_UNREGISTERED_RAW: UInt = 10
+static ROLE_UNMAPPED: UInt = 11
 
 /// Every band but `Background` at 3, above root's main thread.
 static NORMAL_AT_3: UInt32 = 0x3333_3330
@@ -163,7 +167,6 @@ func main() -> Result<Void, SosStatus> {
 
 /// Every round but the raw ones.
 func rounds(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
-    try sosmain.context().process().section_register()
     try deferred()
     try nested()
     try lower()
@@ -175,8 +178,6 @@ func rounds(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
     try with_role(&img, &ram, "park", ROLE_PARK)
     try with_role(&img, &ram, "exit", ROLE_EXIT)
     try with_role(&img, &ram, "twice", ROLE_TWICE)
-    try with_role(&img, &ram, "denied", ROLE_DENIED)
-    try with_role(&img, &ram, "unregistered", ROLE_UNREGISTERED)
     try with_role(&img, &ram, "unbalanced", ROLE_UNBALANCED)
     return
 }
@@ -185,13 +186,41 @@ func rounds(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
 func raw_rounds(img: &Memory, ram: &Memory,
                 pool: &Pool) -> Result<Void, SosStatus> {
     try with_role(&img, &ram, "unaligned", ROLE_UNALIGNED)
-    try mapped(&img, &ram, &pool, "outside", ROLE_OUTSIDE)
+    try mapped(&img, &ram, &pool, "mapped", ROLE_MAPPED)
     try mapped(&img, &ram, &pool, "odd mapped", ROLE_ODD_MAPPED)
-    try mapped(&img, &ram, &pool, "second mapped", ROLE_SECOND_MAPPED)
+    try with_role(&img, &ram, "second readonly", ROLE_SECOND_READONLY)
     try with_role(&img, &ram, "readonly", ROLE_READONLY)
     try with_role(&img, &ram, "straddle", ROLE_STRADDLE)
     try with_role(&img, &ram, "wake timer", ROLE_WAKE_TIMER)
+    try with_role(&img, &ram, "unregistered", ROLE_UNREGISTERED_RAW)
+    try unmapped(&img, &ram, &pool)
     return
+}
+
+/// `unmapped`: the piece is zeroed through root's own mapping before the
+/// child registers its pair in it, so the child's first park is outside any
+/// section. The child is above root, so each signal runs it to its next park
+/// or its end before root goes on.
+func unmapped(img: &Memory, ram: &Memory,
+              pool: &Pool) unsafe -> Result<Void, SosStatus> {
+    let child = try launch(&img, &ram, ROLE_UNMAPPED, NORMAL_AT_3)
+    let piece = try pool.allocate(len: PIECE_LEN)
+    let mine = try sosmain.context().process().map(memory: &piece, access: RW)
+    let depth = (try mine.base()) as UnsafePointer<UInt>
+    depth[0] = 0
+    depth[1] = 0
+    let theirs = try child.map(memory: &piece, access: RW)
+    try tell(&child, TAG_ADDR, try theirs.base())
+    let go = try sosmain.context().process().event_create()
+    try give_event(&child, try go.mint(), TAG_GO)
+    let go2 = try sosmain.context().process().event_create()
+    try give_event(&child, try go2.mint(), TAG_GO2)
+    try start(&child)
+    try theirs.unmap()
+    depth[0] = 1
+    try go.signal(bits: 1)
+    try go2.signal(bits: 1)
+    try ended(move child, "unmapped")
 }
 
 func take_memory(set: &var BootSet, tag: UInt) -> Memory {

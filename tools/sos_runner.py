@@ -266,13 +266,14 @@ LEVEL_RAW_PKG = os.path.join(TESTS_DIR, "level-raw")
 START_BAND_PAST_PKG = os.path.join(TESTS_DIR, "start-band-past")
 BAND_MAP_WIDE_PKG = os.path.join(TESTS_DIR, "band-map-wide")
 # The section word (spec §7): a root with threads of its own and children it
-# launches into each rule, the same against the tick, and a child at the C
-# altitude for the addresses the typed tier cannot name.
+# launches into each rule, the same against the tick, a child at the C
+# altitude for the addresses the typed tier cannot name, and a root whose
+# threads' sections are each their own.
 SECTION_ROOT_PKG = os.path.join(TESTS_DIR, "section-root")
 SECTION_CHILD_PKG = os.path.join(TESTS_DIR, "section-child")
 SECTION_RAW_PKG = os.path.join(TESTS_DIR, "section-raw")
 SECTION_TICK_PKG = os.path.join(TESTS_DIR, "section-tick")
-SECTION_OTHER_PKG = os.path.join(TESTS_DIR, "section-other")
+SECTION_THREAD_PKG = os.path.join(TESTS_DIR, "section-thread")
 # The inheritance lock (spec §7): a root that launches a child into each rule,
 # and a child at the C altitude for the words the typed tier cannot name.
 LOCK_ROOT_PKG = os.path.join(TESTS_DIR, "lock-root")
@@ -1127,7 +1128,6 @@ MAIN_UNIMPORTED_PKG = os.path.join(TESTS_DIR, "main-unimported")
 LOCK_WAIT_PKG = os.path.join(TESTS_DIR, "lock-wait")
 LOCK_TRY_PKG = os.path.join(TESTS_DIR, "lock-try")
 RT_ARENA_PKG = os.path.join(TESTS_DIR, "rt-arena")
-RT_LAZY_PKG = os.path.join(TESTS_DIR, "rt-lazy")
 RT_OUTPUT_PKG = os.path.join(TESTS_DIR, "rt-output")
 # A `main` program reading fields `sos` keeps to itself (handle words, a boot
 # set's records, a boot record's slots), which the compile refuses.
@@ -4726,7 +4726,7 @@ TEST_CASES = [
         #
         # A status word is the child's §8 status: `Exited` (1) << 16 for 0,
         # and `Faulted` (2) << 16 with the reason: `SectionHeld` 15,
-        # `BadState` 5, `AccessDenied` 3, `Panic` 14.
+        # `BadState` 5, `Panic` 14.
         "name": "section",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": SECTION_ROOT_PKG,
@@ -4777,15 +4777,6 @@ TEST_CASES = [
             "SOS sectionchild: twice: registering again\n",
             "SOS: process fault: object in the wrong state process={one}",
             "SOS section: twice ended status=131077\n",
-            "SOS sectionchild: denied: registering without ThreadCreate\n",
-            "SOS: process fault: access denied process={one}",
-            "SOS section: denied ended status=131075\n",
-            "SOS sectionchild: unregistered: entering\n",
-            *_panic_fault("{one}", "panic at lib.saw:",
-                          ": sos: Section.enter: the section word is not "
-                          "registered; Process.section_register() registers "
-                          "it"),
-            f"SOS section: unregistered ended status={STATUS_PANICKED}\n",
             "SOS sectionchild: unbalanced: leaving\n",
             *_panic_fault("{one}", "panic at lib.saw:",
                           ": sos: Section.leave: the section is not held"),
@@ -4799,9 +4790,11 @@ TEST_CASES = [
         # child's own choosing, from the root of `section` given the pool too,
         # each a launch of `section-raw`, whose comment says what each
         # registers. A status word is the child's §8 status: `Faulted` (2) <<
-        # 16 with `BadAlign` 10 or `BadArg` 9, and for `wake timer`, whose
-        # fire raised the depth with no thread of the child running, `Exited`
-        # (1) << 16 for 0.
+        # 16 with `BadAlign` 10 or `BadArg` 9; `Exited` (1) << 16 for 0 for
+        # `mapped`, whose pair is in a row `map` installed, for `wake timer`,
+        # whose fire raised the depth while the child's thread was parked, and
+        # for `unmapped`, whose park after the unmap of its pair's row is no
+        # `SectionHeld` fault; and for `unregistered` the panic's.
         "name": "section_raw",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": SECTION_ROOT_PKG,
@@ -4813,16 +4806,16 @@ TEST_CASES = [
             "address\n",
             "SOS: process fault: buffer is not word-aligned process={one}",
             "SOS section: unaligned ended status=131082\n",
-            "SOS sectionraw: outside: registering a pair in a mapped row\n",
-            "SOS: process fault: argument outside its domain process={one}",
-            "SOS section: outside ended status=131081\n",
+            "SOS sectionraw: mapped: registering a pair in a mapped row\n",
+            "SOS section: mapped ended status=65536\n",
             "SOS sectionraw: odd mapped: registering one byte into a mapped "
             "row\n",
             "SOS: process fault: buffer is not word-aligned process={one}",
             "SOS section: odd mapped ended status=131082\n",
-            "SOS sectionraw: second mapped: registering a mapped row again\n",
+            "SOS sectionraw: second readonly: registering a read-only pair "
+            "again\n",
             "SOS: process fault: argument outside its domain process={one}",
-            "SOS section: second mapped ended status=131081\n",
+            "SOS section: second readonly ended status=131081\n",
             "SOS sectionraw: readonly: registering a pair in a string "
             "literal\n",
             "SOS: process fault: argument outside its domain process={one}",
@@ -4833,32 +4826,15 @@ TEST_CASES = [
             "SOS section: straddle ended status=131081\n",
             "SOS sectionraw: wake timer: woken depth=7\n",
             "SOS section: wake timer ended status=65536\n",
+            "SOS sectionraw: unregistered: entering\n",
+            *_panic_fault("{one}", "panic at lib.saw:",
+                          ": sos: Section.enter: this thread has no section "
+                          "pair; a thread the runtime starts registers one"),
+            f"SOS section: unregistered ended status={STATUS_PANICKED}\n",
+            "SOS sectionraw: unmapped: parked again with the pair's row "
+            "gone\n",
+            "SOS section: unmapped ended status=65536\n",
             "SOS section: done\n",
-        ],
-        "expect_clean_exit": True,
-    },
-    {
-        # The section word's registration through a handle naming another
-        # process: `section-raw` is given a sibling of its launcher's own
-        # Process handle. Without `ThreadCreate` it is `AccessDenied` (3),
-        # decided before the handle's process; with it, at an odd address, it
-        # is `NotSelf` (4), decided before the address. Each faults the child,
-        # whose status word is `Faulted` (2) << 16 with the reason.
-        "name": "section_other",
-        "src": os.path.join(KERNEL_DIR, "main.saw"),
-        "root_pkg": SECTION_OTHER_PKG,
-        "children": [SECTION_RAW_PKG],
-        "expect_out": [
-            "{banner}",
-            "SOS sectionraw: target denied: registering through the "
-            "launcher's handle without ThreadCreate\n",
-            "SOS: process fault: access denied process={one}",
-            "SOS sectionother: target denied ended status=131075\n",
-            "SOS sectionraw: target odd: registering one byte off through the "
-            "launcher's handle\n",
-            "SOS: process fault: not the caller process={one}",
-            "SOS sectionother: target odd ended status=131076\n",
-            "SOS sectionother: done\n",
         ],
         "expect_clean_exit": True,
     },
@@ -4884,6 +4860,44 @@ TEST_CASES = [
                        "SOS sectiontick: confined low: K\n",
                        "SOS sectiontick: confined low ended status=196617\n",
                        "SOS sectiontick: done\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A thread's section is its own (spec §7), with no tick:
+        # `tests/section-thread` says how each round is made. A park and an
+        # exit, each made while a sibling is inside its section, are no
+        # fault, and the sibling's section is left afterwards; a `High`
+        # thread woken by a `Normal` sibling inside a spin lock's window in
+        # its section is held back until the leave, and both take the lock;
+        # and the same with the Normal thread's stack in a row root mapped,
+        # unmapped after both have exited. A park or exit check that read
+        # another thread's depth faults root, a deferral that let the woken
+        # thread in leaves it spinning on the lock, and the case times out,
+        # and a registration held to image rows faults root at the mapped
+        # thread's start.
+        "name": "section_thread",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": SECTION_THREAD_PKG,
+        "pool": True,
+        "expect_out": ["{banner}",
+                       "SOS sectionthread: park: A woke inside its section "
+                       "depth=1\n",
+                       "SOS sectionthread: park: root parked, unfaulted\n",
+                       "SOS sectionthread: exit: B exiting\n",
+                       "SOS sectionthread: exit: B exited, unfaulted\n",
+                       "SOS sectionthread: exit: A woke inside its section "
+                       "depth=1\n",
+                       "SOS sectionthread: window: H took the lock second, "
+                       "count=2\n",
+                       "SOS sectionthread: window: N took the lock first, "
+                       "count=1\n",
+                       "SOS sectionthread: mapped: H took the lock second, "
+                       "count=2\n",
+                       "SOS sectionthread: mapped: N took the lock first, "
+                       "count=1\n",
+                       "SOS sectionthread: mapped: the stack's row "
+                       "unmapped\n",
+                       "SOS sectionthread: done\n"],
         "expect_clean_exit": True,
     },
     {
@@ -17710,21 +17724,6 @@ TEST_CASES = [
                        "blocks\n",
                        "SOS rtarena: the Low thread ended\n",
                        "SOS rtarena: done"],
-        "expect_clean_exit": True,
-    },
-    {
-        # The runtime registers the section word at the first
-        # `thread_create(run:)` (`rt-lazy`): that create costs one call more
-        # than the second, whose count is the same without it. Registration
-        # at start-up reads 0, and one at every create ends the process at
-        # the second with the kernel's refusal of a second registration.
-        "name": "rt_register_lazy",
-        "src": os.path.join(KERNEL_DIR, "main.saw"),
-        "root_pkg": RT_LAZY_PKG,
-        "expect_out": ["SOS rtlazy: the first create cost 1 more call than "
-                       "the second\n",
-                       "SOS rtlazy: both threads ran\n",
-                       "SOS rtlazy: done"],
         "expect_clean_exit": True,
     },
     {

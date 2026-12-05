@@ -98,6 +98,7 @@ import kcore.threads.{
     ready_remove,
     ready_remove_process,
     ready_rotate,
+    ready_in_section,
     set_level,
     unjoin_process,
 }
@@ -269,8 +270,8 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
     // trap read as the preemption. One that blocked or exited is already on
     // the list it belongs to, or on none.
     //
-    // A thread whose process's section is held stays on the processor instead
-    // when the thread the pick would take is a sibling (`section_keeps`).
+    // A thread inside its section stays on the processor instead when the
+    // thread the pick would take is a sibling (`section_keeps`).
     match threads().at(cur).state {
         case Running -> {
             if section_keeps(cur) {
@@ -322,9 +323,9 @@ func switch_to(next: ThreadIndex) unsafe -> UInt {
     let frame = run_thread(next); if hal.PROF_STAMPS { stamp(Stamp.Switched) }; frame
 }
 
-/// Take the thread to run next off this core's ready lists, giving way to its
-/// process's section (`section_displaces`), or `NO_THREAD` when none is ready
-/// and the core idles.
+/// Take the thread to run next off this core's ready lists, giving way to a
+/// sibling inside its section (`section_displaces`), or `NO_THREAD` when none
+/// is ready and the core idles.
 ///
 /// Nothing runnable is one of two things. With a bound IRQ line, an armed
 /// Timer or a thread parked with a deadline (`has_external_wake_source`),
@@ -456,99 +457,85 @@ public(package) func after_current_died() unsafe -> UInt {
 // The section word (spec §7)
 // =============================================================================
 //
-// A process that registered a section word (`ProcessOp.SectionWord`) holds its
-// section while the word's depth is nonzero, and then no thread of it runs but
-// its holder. The process writes the depth with plain stores and no trap, so
-// the kernel reads it where it decides who runs: in `pick_next` as a thread
-// leaves the processor, and in `take_next` as one is taken off the ready
-// lists. Those are the two places the scheduler could run a thread of the
-// process other than the one that entered.
+// A thread that registered a section pair (`SECTION_WORD_OP`) is inside its
+// section while the pair's depth is nonzero. The thread writes the depth with
+// plain stores and no trap, so the kernel reads it where it decides who runs:
+// in `pick_next` as a thread leaves the processor, and in `take_next` as one
+// is taken off this core's ready lists. Those are the two places the
+// scheduler could start a sibling, a thread of the same process, on a core in
+// place of a thread inside its section.
 //
-// The holder is the thread that was running when the scheduler last found the
-// section held as that thread left the processor, or the running thread while
-// it runs. Its own threads raise the depth only while running, and while it
-// is raised no sibling runs, so the holder is never in doubt for them. It is
-// recorded (`ProcessBody.section_holder`) only for the case where it leaves
-// the processor holding the section: a thread of another process took it, at
-// a higher level or at a slice's end. The depth can also be raised while no
-// thread of the process runs, by a write into the pair the process did not
-// make itself (a wake's record delivered into a buffer the process placed on
-// the pair, or a launcher writing through the memory it keeps); then there is
-// no holder, and the first thread of the process to run becomes it.
+// A section defers its thread's preemption, and is never mutual exclusion.
+// Where the scheduler would start a sibling in place of a thread inside its
+// section, it runs that thread instead and writes its pending flag, the word
+// above the depth. The thread thereby runs in the sibling's place, against
+// every other process, so it reaches its leave ahead of whatever the sibling
+// would have been ahead of: the immediate ceiling, applied only when a
+// sibling is waiting. The sibling keeps its place at the head of its level,
+// but for the slice the thread runs in its place, which it is charged at the
+// slice's end, so that another process's threads at its level keep their
+// turns. The thread leaves by lowering its depth to zero and, if the flag is
+// set, yielding, and the scheduler clears the flag when it finds the depth
+// zero.
 //
-// Where the scheduler would run a sibling, it runs the holder instead and
-// writes the pending flag, the word above the depth. The holder thereby runs
-// in the sibling's place, against every other process, so it finishes the
-// section ahead of whatever the sibling would have been ahead of: the
-// immediate ceiling, applied only when a sibling is waiting. The sibling keeps
-// its place at the head of its level, but for the slice the holder runs in its
-// place, which it is charged at the slice's end, so that another process's
-// threads at its level keep their turns. The process leaves by lowering the
-// depth to zero and, if the flag is set, yielding, and the scheduler clears
-// the flag when it finds the depth zero.
+// Each check reads the depth of the thread it is about and acts on this
+// core's lists alone, so a sibling running on another core runs on, and any
+// number of a process's threads may be inside their sections at once. What a
+// section covers is under a real lock as well: the section keeps that lock's
+// holder from being preempted for a sibling that would spin on it.
 //
 // A section never decides between two other processes' threads, and never
-// keeps one off the processor: the checks below act only when the thread in
-// question is the section's own process's.
+// keeps one off the processor: the checks act only when the thread to be
+// started is a sibling of a thread inside its section.
 //
-// A thread that parks or exits holding the section faults its process
-// (`FaultReason.SectionHeld`, decided in `kcore.dispatch`): no sibling could
-// ever run again, and the section could never be left.
+// The depth can be raised while its thread is not running, by a write the
+// thread did not make (a wake's record delivered into a buffer placed on the
+// pair, a sibling's store, a launcher writing through the memory it keeps).
+// The thread is inside its section from the first check that reads it so.
+//
+// A thread that parks or exits inside its section faults its process
+// (`FaultReason.SectionHeld`, decided in `kcore.dispatch`).
 
-/// Whether process `p` holds its section: it registered a word, and the
-/// depth reads nonzero. `p` is live.
-public(package) func section_held(p: ProcessIndex) unsafe -> Bool {
-    let at = processes().at(body_of(p)).section_at
-    at != 0 && UnsafeMemory<UInt, Normal>(at).read() != 0
-}
-
-/// Whether live process `p` holds its section, and when it does not, clear
-/// its pending flag and forget its holder: the scheduler found the section
-/// left, so nothing is held back by it any more.
-func section_check(p: ProcessIndex) unsafe -> Bool {
-    let b = body_of(p)
-    borrow var body = processes().at(b) {
-        let at = body.section_at
-        if at == 0 {
-            return false
-        }
-        if UnsafeMemory<UInt, Normal>(at).read() != 0 {
-            return true
-        }
-        UnsafeMemory<UInt, Normal>(at + word_bytes()).write(0)
-        body.section_holder = 0
+/// Whether thread `t` is inside its section, and when it is not, clear its
+/// pending flag: the scheduler found the section left, so nothing is held
+/// back by it any more.
+func section_check(t: ThreadIndex) unsafe -> Bool {
+    let at = threads().at(t).section_at
+    if at == 0 {
+        return false
     }
+    if UnsafeMemory<UInt, Normal>(at).read() != 0 {
+        return true
+    }
+    UnsafeMemory<UInt, Normal>(at + word_bytes()).write(0)
     false
 }
 
-/// Tell body `b`'s process that its section held a sibling back.
-func section_defer(b: BodyIndex) unsafe {
-    UnsafeMemory<UInt, Normal>(processes().at(b).section_at + word_bytes()).write(1)
+/// Tell thread `t` that its section held a sibling back.
+func section_defer(t: ThreadIndex) unsafe {
+    let at = threads().at(t).section_at
+    UnsafeMemory<UInt, Normal>(at + word_bytes()).write(1)
 }
 
 /// The first place: running thread `cur` is leaving the processor. Whether it
-/// stays on it instead, because its process's section is held and the thread
-/// the pick would take is a sibling at or above its level.
+/// stays on it instead, because it is inside its section and the thread the
+/// pick would take is a sibling at or above its level.
 ///
-/// A held section records `cur` as its holder either way. A sibling below
-/// `cur`'s level is no deferral: the pick takes `cur` again, ahead of it, so
-/// the flag is not written for it.
+/// A sibling below `cur`'s level is no deferral: the pick takes `cur` again,
+/// ahead of it, so the flag is not written for it.
 ///
-/// At a slice's end the sibling at the head is charged for the slice the
-/// holder ran in its place: it goes to the tail of its level, as it would
-/// have after a slice of its own, and the pick is asked again. A thread of
-/// another process queued behind it at that level is then the one the pick
-/// takes, and the holder leaves the processor for it as for any other
-/// process's thread. Without the charge the same sibling would head its level
-/// at every slice's end for as long as the section is held, and that thread
-/// would never get its turn.
+/// At a slice's end the sibling at the head is charged for the slice `cur`
+/// ran in its place: it goes to the tail of its level, as it would have after
+/// a slice of its own, and the pick is asked again. A thread of another
+/// process queued behind it at that level is then the one the pick takes, and
+/// `cur` leaves the processor for it as for any other process's thread.
+/// Without the charge the same sibling would head its level at every slice's
+/// end for as long as `cur` is inside, and that thread would never get its
+/// turn.
 func section_keeps(cur: ThreadIndex) unsafe -> Bool {
-    let p = ProcessIndex(threads().at(cur).process)
-    if not section_check(p) {
+    if not section_check(cur) {
         return false
     }
-    let b = body_of(p)
-    processes().at(b).section_holder = cur + 1
     if not defers_to(cur, ready_peek()) {
         return false
     }
@@ -558,12 +545,12 @@ func section_keeps(cur: ThreadIndex) unsafe -> Bool {
             return false
         }
     }
-    section_defer(b)
+    section_defer(cur)
     true
 }
 
 /// Whether `next`, the thread the pick would take, is a sibling of running
-/// thread `cur` at or above its level: one a held section keeps `cur` on the
+/// thread `cur` at or above its level: one `cur`'s section keeps it on the
 /// processor in place of.
 func defers_to(cur: ThreadIndex, next: ThreadIndex) -> Bool {
     if next == NO_THREAD {
@@ -577,60 +564,33 @@ func defers_to(cur: ThreadIndex, next: ThreadIndex) -> Bool {
     threads().at(next).level >= own
 }
 
-/// The second place: `next` was taken off the ready lists. The thread to run
-/// in its place: `next` itself, or, when its process's section is held by
-/// another thread, that holder, taken off its own level's list, while `next`
-/// goes back to the head of its level.
+/// The second place: `next` was taken off this core's ready lists. The thread
+/// to run in its place: `next` itself, when it is inside its section or no
+/// sibling ready on this core is (`ready_in_section`); otherwise that sibling,
+/// taken off its own level's list, while `next` goes back to the head of its
+/// level.
 ///
-/// A holder that is not a ready thread of the process names nothing the
-/// scheduler can run: the depth was raised while no thread of the process
-/// ran, by a write the process did not make itself (a wake's record
-/// delivered into a buffer it placed on the pair, or a launcher writing
-/// through the memory it keeps). `next` runs, and is the holder from here.
-///
-/// A ready holder is always on its level's list: every write of `Runnable` is
-/// followed by a push, so `ready_remove` finds it, and its `fatal_kernel` is a
-/// kernel bug's stop, which no process can reach.
+/// `ready_remove` finds the sibling, which was just found on its list, so its
+/// `fatal_kernel` is a kernel bug's stop, which no process can reach.
 ///
 /// `unsafe` though it names nothing unsafe: `next` must be the thread just
-/// taken off the ready lists, since it is queued again whatever its state.
+/// taken off this core's ready lists, since it is queued again whatever its
+/// state.
 func section_displaces(next: ThreadIndex) unsafe -> ThreadIndex {
-    let p = ProcessIndex(threads().at(next).process)
-    if not section_check(p) {
+    if section_check(next) {
         return next
     }
-    let b = body_of(p)
-    let h = borrow var body = processes().at(b) {
-        let h = ThreadIndex(body.section_holder - 1)
-        if h == next {
-            return next
-        }
-        if h < 0 || not ready_sibling(h, p) {
-            body.section_holder = next + 1
-            return next
-        }
-        h
+    let h = ready_in_section(ProcessIndex(threads().at(next).process))
+    if h == NO_THREAD {
+        return next
     }
     if not ready_remove(h) {
-        fatal_kernel("a runnable section holder was on no ready list",
+        fatal_kernel("a ready thread inside its section was on no ready list",
                      h as UInt)
     }
     ready_push_head(next)
-    section_defer(b)
+    section_defer(h)
     h
-}
-
-/// Whether slot `t` is a ready thread of process `p`.
-func ready_sibling(t: ThreadIndex, p: ProcessIndex) -> Bool {
-    borrow var thread = threads().at(t) {
-        if thread.process != p {
-            return false
-        }
-        match thread.state {
-            case Runnable -> true,
-            case _ -> false,
-        }
-    }
 }
 
 // =============================================================================
@@ -886,6 +846,7 @@ func invalidate_thread(t: ThreadIndex, p: ProcessIndex) unsafe {
                             latency_irq: 0, latency_from: 0, lock_at: 0,
                             lock_holder: 0, lock_seq: 0, wait_word: 0,
                             wait_clock: false, wake_latched: false,
+                            section_at: 0, section_va: 0,
                             park_wakeable: false, park_deadline: UInt64.max,
                             refs: refs,
                             generation: thread.generation)
@@ -2000,6 +1961,13 @@ public func kernel_lock_owner() -> Int {
 /// calls: nothing, because the kernel registers no section.
 @export("sos_rt_yield")
 public func kernel_yield() {
+}
+
+/// The kernel's answer to `sosrt`'s section hook: no pair, because the kernel
+/// registers no section, so its windows of the runtime's locks enter none.
+@export("sos_rt_section")
+public func kernel_section() -> UInt {
+    0
 }
 
 /// The kernel's answer to `sosrt`'s thread ID hook, which the output lock's
