@@ -467,12 +467,19 @@ board run.
 len = 0x8000                       # bytes
 ways = 8
 line = 32                          # bytes
+shared = false                     # true: it also serves the data window
 ```
 
 - **Optional.** A board without `[cache]` checks and reports nothing new:
   riscv32, riscv32-flat, arm64 and the C3, whose code runs from RAM.
 - **What it covers.** The `[flash]` windows' code addresses: a function
   there is cached, one in a fast region is not.
+- **A shared cache.** `shared = true` says the cache also serves the flash
+  data window, as the plain ESP32's likely does (section 5). The builder
+  cannot tell statically which data lines a call reads, so on such a board
+  the report is labelled a code-only count: the data the path reads shares
+  the same sets, and the real conflict is higher. The refusal still holds,
+  since a block longer than `len` evicts its own lines on any cache.
 - **Held to the HAL.** `sosimage board` compiles the HAL's numbers, as it
   does the console window (`boardcheck.saw:303`), and refuses a table that
   differs from them. On the S3 these are `ICACHE_BYTES`, `ICACHE_WAYS` and
@@ -491,7 +498,7 @@ line = 32                          # bytes
   dispatcher, the processes') shares the sets. It is the number that moved
   in Part A, now visible at build time.
 - **Its tests.** The builder's: the table read and its refusals (a
-  non-multiple `len`, a mismatch with the HAL's numbers, a table on a HAL
+  missing `shared`, a non-multiple `len`, a mismatch with the HAL's numbers, a table on a HAL
   without them), the block over `len`, and the report's count on a
   synthetic symbol table.
 - **Later users.** Staggering each process's code start (a separate issue)
