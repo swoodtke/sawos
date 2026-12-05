@@ -498,9 +498,9 @@ shared = false                     # true: it also serves the data window
   dispatcher, the processes') shares the sets. It is the number that moved
   in Part A, now visible at build time.
 - **Its tests.** The builder's: the table read and its refusals (a
-  missing `shared`, a non-multiple `len`, a mismatch with the HAL's numbers, a table on a HAL
-  without them), the block over `len`, and the report's count on a
-  synthetic symbol table.
+  missing `shared`, a non-multiple `len`, a mismatch with the HAL's numbers,
+  a table on a HAL without them), the block over `len`, and the report's
+  count on a synthetic symbol table.
 - **Later users.** Staggering each process's code start (a separate issue)
   reads `len / ways` from this table.
 
