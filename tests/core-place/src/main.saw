@@ -1,0 +1,159 @@
+// A launcher places a process on its cores (spec §7), and the process's main
+// thread runs on the one it names. Root launches `core-child` once per round,
+// whose main thread prints the core it runs on, and waits for its death:
+//
+//   SOS coreplace: set {0}
+//   SOS corechild: main on core 0
+//   SOS coreplace: set {0} ended status=65536
+//   SOS coreplace: set {1}
+//   SOS corechild: main on core 1
+//   SOS coreplace: set {1} ended status=65536
+//   SOS coreplace: unplaced, launched from core 1
+//   SOS corechild: main on core 1
+//   SOS coreplace: unplaced, launched from core 1 ended status=65536
+//   SOS coreplace: set {0, 1}, main 1
+//   SOS corechild: main on core 1
+//   SOS coreplace: set {0, 1}, main 1 ended status=65536
+//   SOS coreplace: done
+//
+// The third child is placed nowhere, and a thread of root's on core 1 starts
+// it: a child with no set runs on the core of the thread that starts it. A
+// kernel that placed it on its creator's core, or on core 0, prints 0 there;
+// one that ignored the set or the main core prints 0 in the second or the
+// fourth. The kernel arms no tick, and each line comes after what it waits
+// for has happened.
+
+import sos.{Process, Memory, Event, BootSet, SosStatus, SystemRight}
+import sosmain
+
+static TAG_IMAGE: UInt = 0
+static TAG_RAM: UInt = 1
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 40
+
+static KEY_DEATH: UInt = 6
+
+static ROLE_PLACE: UInt = 1
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+/// The launcher thread's stack. A thread that prints wants 4 KiB at least.
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// The child's image and memory, by address, for the launcher thread.
+unsafe static var IMAGE: UInt = 0
+unsafe static var RAM: UInt = 0
+
+func top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    var img = take_memory(&var set, TAG_IMAGE)
+    var ram = take_memory(&var set, TAG_RAM)
+    try round(&img, &ram, "set \{0\}", 1, 0)
+    try round(&img, &ram, "set \{1\}", 2, 1)
+    try from_core_one(&var img, &var ram)
+    try round(&img, &ram, "set \{0, 1\}, main 1", 3, 1)
+    print("SOS coreplace: done")
+    return
+}
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS coreplace: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS coreplace: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+/// A child placed on `cores` with its main thread on `main`, or nowhere for
+/// a set of 0, started and waited out.
+func round(img: &Memory, ram: &Memory, name: String, cores: UInt8,
+           main: Int) -> Result<Void, SosStatus> {
+    print("SOS coreplace: {}", name)
+    let child = try sosmain.context().system().process_create(image: &img,
+                                                             memory: &ram)
+    if cores != 0 {
+        try child.cores(mask: cores, main: main)
+    }
+    try tell(&child, TAG_ROLE, ROLE_PLACE)
+    try start(&child)
+    try ended(move child, name)
+}
+
+/// The third round, made by a thread of root's started on core 1.
+func from_core_one(img: &var Memory,
+                   ram: &var Memory) unsafe -> Result<Void, SosStatus> {
+    IMAGE = ((&var img) as UnsafePointer<Memory>) as UInt
+    RAM = ((&var ram) as UnsafePointer<Memory>) as UInt
+    let t = try sosmain.context().process().thread_create(
+        run: launcher, arg: 0, stack_top: top())
+    try t.start(core: 1)
+    let code = try t.join()
+    if code != 0 {
+        panic("SOS coreplace: the launcher thread failed")
+    }
+    return
+}
+
+func launcher(arg: UInt) sync -> UInt {
+    launch_from_here()
+}
+
+func launch_from_here() unsafe sync -> UInt {
+    let img = IMAGE as UnsafePointer<Memory>
+    let ram = RAM as UnsafePointer<Memory>
+    try round(&img[0], &ram[0], "unplaced, launched from core 1", 0, 0) catch {
+        panic("SOS coreplace: the launcher thread's round failed: {}", error)
+    }
+    0
+}
+
+/// Give `child` an Event that carries `value`, under `tag`.
+func tell(child: &Process, tag: UInt, value: UInt) -> Result<Void, SosStatus> {
+    let ev = try sosmain.context().process().event_create()
+    try ev.signal(bits: value)
+    try child.give(event: move ev, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// Give `child` a System under `TAG_BOOT` and start it on it.
+func start(child: &Process) -> Result<Void, SosStatus> {
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    return
+}
+
+/// Wait for `child`'s death and print its status word.
+func ended(child: Process, name: String) -> Result<Void, SosStatus> {
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    let wake = try waiter.wait()
+    let (key, what) = (move wake).open()
+    match what {
+        case Process(status) -> {
+            if key != KEY_DEATH {
+                panic("SOS coreplace: a wake under key {}", key)
+            }
+            print("SOS coreplace: {} ended status={}", name, status)
+        },
+        case _ -> { panic("SOS coreplace: a wake that is no death") },
+    }
+    return
+}

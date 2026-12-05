@@ -20,7 +20,7 @@
 //! domain number is the body's index (`BodyIndex`).
 
 import hal
-import kcore.cpu.{this_core}
+import kcore.cpu.{domain_installed, this_core}
 import imgformat.{SegFlag}
 import sosabi.{
     ObjType,
@@ -55,10 +55,11 @@ import kcore.limits.{
     SYSTEM_LEVELS,
 }
 import kcore.mem.{align_up, copy_bytes, word_bytes}
-import kcore.diag.{console, fatal_image, fatal_kernel}
+import kcore.diag.{ExitCode, console, fatal_image, fatal_kernel}
 import kcore.stats.{stats_clear, stats_name}
 import kcore.time.{start_tick}
 import kcore.pslot.{
+    Doom,
     GrantRow,
     processes,
     process_records,
@@ -86,6 +87,7 @@ import kcore.objects.{
 }
 import kcore.threads.{
     CURRENT_THREAD,
+    DOMAIN_STALE,
     LAST_PROT_PROCESS,
     SLICE_LEFT,
     SIMPLE_BAND_MAP,
@@ -190,11 +192,14 @@ func free_body() -> BodyIndex {
 /// names nothing unsafe: a body two records shared would have its grant rows'
 /// counts dropped twice.
 ///
-/// The process runs on the core that links it, its creator's: every thread it
-/// starts reads its core from here.
+/// The process has no cores yet: its launcher grants them before the start,
+/// or the start gives it the starting thread's (`ProcessRecord.cores`).
 public(package) func link_process(p: ProcessIndex, b: BodyIndex) unsafe {
     link_body(p, b)
-    process_records().at(p).core = this_core() as UInt8
+    borrow var record = process_records().at(p) {
+        record.cores = 0
+        record.core = 0
+    }
     processes().at(b).live = true
 }
 
@@ -204,10 +209,22 @@ public(package) func link_process(p: ProcessIndex, b: BodyIndex) unsafe {
 /// image (spec §12), and the boot door places it before anything else runs, so
 /// the two are known. The loader calls this before it records root's grant
 /// rows and `start_process` calls it again for the harness kernels that enter
-/// user mode without the loader; linking twice writes the same two fields.
+/// user mode without the loader; linking twice writes the same fields.
+///
+/// Root may run on every core the board has, and its main thread runs on
+/// core 0, where the kernel boots (spec §12).
 public(package) func claim_root() {
     link_process(ROOT_PROCESS, ROOT_BODY)
-    process_records().at(ROOT_PROCESS).pid = ROOT_PID
+    borrow var record = process_records().at(ROOT_PROCESS) {
+        record.pid = ROOT_PID
+        record.cores = all_cores()
+        record.core = 0
+    }
+}
+
+/// Every core the board has, as a core set: bit `n` for core `n`.
+public(package) func all_cores() -> UInt8 {
+    ((1 << hal.CORES) - 1) as UInt8
 }
 
 /// Root's pid (spec §2.7). Zero is never a pid, so the counter's first value
@@ -311,10 +328,31 @@ public(package) func record_of_pid(pid: UInt64) -> ProcessIndex {
 /// the flag; this module and `kcore.refs` sit below the teardown and cannot.
 public(package) unsafe static var UNSTARTED_PENDING: Bool = false
 
-/// Raised when a process is owed an end for a fault a delivery found
-/// (`doom_process`). `drain_doomed` (`kcore.sched`) ends each such process and
-/// clears the flag, for the reason `UNSTARTED_PENDING` gives.
+/// Raised when a process is owed an end it could not have where it was
+/// decided (`set_doom`). `drain_doomed` (`kcore.sched`) ends each such process
+/// and clears the flag, for the reason `UNSTARTED_PENDING` gives.
 public(package) unsafe static var DOOM_PENDING: Bool = false
+
+/// Whether process `p` is owed an end (`Doom`).
+public(package) func doomed(p: ProcessIndex) unsafe -> Bool {
+    process_records().at(p).doom.kind != 0
+}
+
+/// Owe process `p` the end `kind` with `code`, root's `status`, and, when
+/// `line` is set, its fault line still to write; answer whether this end is
+/// the one owed. The first doom stands: a process already owed an end keeps
+/// that one, and this end records nothing (spec §8).
+public(package) func set_doom(p: ProcessIndex, kind: ProcessStatusKind,
+                              code: UInt, status: UInt,
+                              line: Bool) unsafe -> Bool {
+    if doomed(p) {
+        return false
+    }
+    process_records().at(p).doom = Doom(kind: kind as UInt8, line: line,
+                                         code: code, status: status)
+    DOOM_PENDING = true
+    true
+}
 
 /// Record that process `p` is owed the fault `why`, found by a delivery on its
 /// behalf: a buffer it parked with was gone when the answer arrived, or the
@@ -325,17 +363,13 @@ public(package) unsafe static var DOOM_PENDING: Bool = false
 /// end a process, because ending one is a scheduling event and a teardown
 /// inside a walk of the tables corrupts that walk. So the delivery only says
 /// so, disposes of what it was handing over as a receiver's death would, and
-/// leaves the end to the next switch point.
+/// leaves the end, and its fault line, to the next switch point.
 ///
-/// The first fault stands. A second delivery to the same process, before its
-/// end, finds the same record and changes nothing.
+/// The first doom stands. A second delivery to the same process, before its
+/// end, finds the record owed and changes nothing.
 public(package) func doom_process(p: ProcessIndex, why: FaultReason) unsafe {
-    borrow var record = process_records().at(p) {
-        if record.doom == 0 {
-            record.doom = (why as UInt8) + 1
-        }
-    }
-    DOOM_PENDING = true
+    let _ = set_doom(p, ProcessStatusKind.Faulted, (why as UInt8) as UInt,
+                     ExitCode.ProcessFault as UInt, true)
 }
 
 /// Settle a process record whose count may have reached zero: free a `Gone`
@@ -725,7 +759,30 @@ public(package) func load_domain(p: ProcessIndex) unsafe {
         hal.prot_commit()
     }
     hal.prot_switch(b as UInt)
-    LAST_PROT_PROCESS[this_core()] = p
+    let me = this_core()
+    LAST_PROT_PROCESS[me] = p
+    DOMAIN_STALE[me] = false
+    domain_installed()
+}
+
+/// Replay this core's installed domain if another core edited its record
+/// since it was installed (`DOMAIN_STALE`), and answer whether it did. The
+/// trap path calls it before every return to user mode, and before it
+/// charges a fault: a grant another core made (a map, a heap's growth) is
+/// reached on this core only once its hardware holds the row, so a fault on
+/// the row before the replay is the kernel's lag, not the process's error,
+/// and the faulting instruction runs again.
+public(package) func refresh_domain() unsafe -> Bool {
+    let me = this_core()
+    if not DOMAIN_STALE[me] {
+        return false
+    }
+    DOMAIN_STALE[me] = false
+    let p = LAST_PROT_PROCESS[me]
+    if p != NO_PROCESS {
+        load_domain(ProcessIndex(p))
+    }
+    true
 }
 
 /// Take row `row` out of process `p`'s grant record and compact what is left.
@@ -741,20 +798,24 @@ public(package) func load_domain(p: ProcessIndex) unsafe {
 /// row, and only a compaction has moved it since, which `compact_mapping_rows`
 /// keeps in step.
 ///
-/// The region is read first and dropped last, and the order is the contract:
-/// the row leaves the record, and the grant is revoked in hardware, before the
-/// region's count drops, so the domain has stopped granting these bytes by the
-/// time they may go back on the pool's free list. The reverse order would let
-/// an `Allocate` hand a range to a new owner while the old protection row still
-/// reached it.
+/// It answers the row's region, whose count the row held, for the caller to
+/// drop (`unref_region_row`) once no core's hardware can still grant the row,
+/// and the order is the contract: the row leaves the record, and the grant is
+/// revoked in this core's hardware, before the region's count drops, so the
+/// domain has stopped granting these bytes by the time they may go back on the
+/// pool's free list. The reverse order would let an `Allocate` hand a range to
+/// a new owner while the old protection row still reached it. Another core
+/// running `p` holds the row until it replays the domain, which is the
+/// caller's to wait for (spec §7).
 ///
 /// `unsafe` though it names nothing unsafe: a row out of range would drop a
 /// count on a region nobody holds, and the region could go back to its pool
 /// while another row still grants it.
-public(package) func remove_grant(p: ProcessIndex, row: Int) unsafe {
+public(package) func remove_grant(p: ProcessIndex,
+                                  row: Int) unsafe -> MemoryIndex {
     // Read once, and both consumers see that read: the hardware revoke (issued
-    // first, here) and `region` (dropped last, below). The compaction is about
-    // to move this storage.
+    // first, here) and `region` (answered, for the caller to drop). The
+    // compaction is about to move this storage.
     let b = body_of(p)
     let gone = processes().at(b).grants[row]
     // A thread's section pair the row holds is read by the scheduler through
@@ -783,7 +844,7 @@ public(package) func remove_grant(p: ProcessIndex, row: Int) unsafe {
         }
         body.grant_count = body.grant_count - 1
     }
-    unref_region_row(MemoryIndex(gone.region))
+    MemoryIndex(gone.region)
 }
 
 /// Raise row `row` of process `p`'s grant record by `len` bytes, over the
@@ -838,9 +899,22 @@ func row_pa_end(row: GrantRow) -> UInt {
 ///
 /// It is a no-op for the common shape, a launcher mapping into a child it has
 /// not started.
+///
+/// Another core whose hardware holds `p`'s domain is marked stale instead
+/// (`DOMAIN_STALE`), and replays it before it next returns to user mode or
+/// charges a fault (`refresh_domain`): a grant reaches it no later than the
+/// first touch of the new bytes. Nothing waits for it.
 public(package) func domain_changed(p: ProcessIndex) unsafe {
-    if LAST_PROT_PROCESS[this_core()] == p {
+    let me = this_core()
+    if LAST_PROT_PROCESS[me] == p {
         load_domain(p)
+    }
+    var c = 0
+    while c < hal.CORES {
+        if c != me && LAST_PROT_PROCESS[c] == p {
+            DOMAIN_STALE[c] = true
+        }
+        c = c + 1
     }
 }
 
@@ -1584,7 +1658,8 @@ public func start_process(entry: UInt, stack_top: UInt, region_top: UInt,
                                section_at: 0, section_va: 0,
                                park_wakeable: false, park_deadline: UInt64.max,
                                refs: 1,
-                               generation: slot_generation(main))
+                               generation: slot_generation(main),
+                               kill_doom: 0, removal: 0)
     quota_charge(p, QuotaKind.Thread)
     let me = this_core()
     CURRENT_THREAD[me] = main

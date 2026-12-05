@@ -18,6 +18,7 @@
 typedef unsigned int u32;
 
 u32 sos_syscall1(u32 handle, u32 op, u32 arg0);
+u32 sos_syscall2(u32 handle, u32 op, u32 arg0, u32 arg1);
 u32 sos_syscall3(u32 handle, u32 op, u32 arg0, u32 arg1, u32 arg2,
                  u32 *value_out);
 u32 chain4(u32 depth, u32 seed);
@@ -246,8 +247,8 @@ static u32 threads(void) {
             return 1;
         }
     }
-    (void)sos_syscall1(th[0], THREAD_START, 0);
-    (void)sos_syscall1(th[1], THREAD_START, 0);
+    (void)sos_syscall2(th[0], THREAD_START, 0, 0);
+    (void)sos_syscall2(th[1], THREAD_START, 0, 0);
     u32 a = 0xFFFFFFFFu, b = 0xFFFFFFFFu;
     (void)sos_syscall3(th[0], THREAD_JOIN, 0, 0, 0, &a);
     (void)sos_syscall3(th[1], THREAD_JOIN, 0, 0, 0, &b);

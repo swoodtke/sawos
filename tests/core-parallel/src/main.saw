@@ -1,0 +1,97 @@
+// Two processes run at once on two cores (spec §7). Root places one
+// `core-child` on {0} and one on {1}, each in its `spin` role: it signals the
+// other's Event and spins on its own, with no tick, until the other's signal
+// lands, and then exits. Root starts both and waits for both deaths:
+//
+//   SOS coreparallel: both children ended
+//
+// On one core the first child to run spins for good and the case times out.
+
+import sos.{Process, Memory, Event, BootSet, SosStatus, SystemRight}
+import sosmain
+
+static TAG_FIRST_IMAGE: UInt = 0
+static TAG_SECOND_IMAGE: UInt = 1
+static TAG_FIRST_RAM: UInt = 2
+static TAG_SECOND_RAM: UInt = 3
+
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 40
+static TAG_MINE: UInt = 41
+static TAG_THEIRS: UInt = 42
+
+static KEY_FIRST: UInt = 6
+static KEY_SECOND: UInt = 7
+
+static ROLE_SPIN: UInt = 2
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let first_img = take_memory(&var set, TAG_FIRST_IMAGE)
+    let second_img = take_memory(&var set, TAG_SECOND_IMAGE)
+    let first_ram = take_memory(&var set, TAG_FIRST_RAM)
+    let second_ram = take_memory(&var set, TAG_SECOND_RAM)
+    let to_first = try sosmain.context().process().event_create()
+    let to_second = try sosmain.context().process().event_create()
+    let first = try child(&first_img, &first_ram, 0, &to_first, &to_second)
+    let second = try child(&second_img, &second_ram, 1, &to_second, &to_first)
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(process: &first, key: KEY_FIRST)
+    try waiter.add(process: &second, key: KEY_SECOND)
+    try start(&first)
+    try start(&second)
+    let _ = try waiter.wait()
+    let _ = try waiter.wait()
+    print("SOS coreparallel: both children ended")
+    return
+}
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS coreparallel: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS coreparallel: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+/// A child placed on `core` alone, spinning on `mine` once it signals
+/// `theirs`.
+func child(img: &Memory, ram: &Memory, core: Int, mine: &Event,
+           theirs: &Event) -> Result<Process, SosStatus> {
+    let c = try sosmain.context().system().process_create(image: &img,
+                                                         memory: &ram)
+    try c.cores(mask: (1 << core) as UInt8, main: core)
+    let role = try sosmain.context().process().event_create()
+    try role.signal(bits: ROLE_SPIN)
+    try give_event(&c, move role, TAG_ROLE)
+    try give_event(&c, try mine.mint(), TAG_MINE)
+    try give_event(&c, try theirs.mint(), TAG_THEIRS)
+    return move c
+}
+
+func give_event(child: &Process, event: Event,
+                tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(event: move event, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// Give `child` a System under `TAG_BOOT` and start it on it.
+func start(child: &Process) -> Result<Void, SosStatus> {
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    return
+}

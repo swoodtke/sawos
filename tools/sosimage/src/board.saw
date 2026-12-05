@@ -12,6 +12,7 @@
 //!     placement = "copied"               or "in-place", "translated"
 //!     modules = ["rv32core=../riscv32-common/kernel"]
 //!     cflags = ["-march=rv32imac_zicsr", "-mabi=ilp32"]
+//!     cores = 2                          optional: 1 when left out
 //!
 //!     [emulator]
 //!     program = "qemu-system-riscv32"
@@ -112,6 +113,11 @@
 //! table, and what a program allocates may hold more, a lock's or a shared
 //! count's (`sosimage.imagefile.bind`). A range that states nothing is taken
 //! to have none.
+//!
+//! `cores` is how many cores the kernel runs on, its HAL's `CORES`
+//! (`sosimage.boardcheck`): a process's declaration and an image's plan may
+//! place a process on core 0 up to one below it. A core set is a byte, so a
+//! board has from 1 to 8.
 //!
 //! `modules` are the kernel's extra module paths, `NAME=PATH`. A keyed
 //! module, whose directory each image chooses from several, ends its path in
@@ -434,6 +440,8 @@ public struct Board {
     placement: String
     modules: Vector<String>
     cflags: Vector<String>
+    /// `cores`: how many cores the kernel runs on.
+    cores: Int
     program: String
     args: Vector<String>
     /// The triple's machine word, in bytes.
@@ -501,6 +509,7 @@ struct Head {
     placement: String
     modules: Vector<String>
     cflags: Vector<String>
+    cores: Int
     placement_at: TomlPosition
 }
 
@@ -547,7 +556,7 @@ extension Board {
         try require_table(&root, "board", file)
         var head = Head(name: "", triple: "", word: 0, tier: "", hal: "", placement: "",
                         modules: Vector<String>(), cflags: Vector<String>(),
-                        placement_at: root.defined_at())
+                        cores: 1, placement_at: root.defined_at())
         if let b = root.table("board") {
             head = try read_head(&b, file)
         }
@@ -687,7 +696,7 @@ extension Board {
         return Board(file: file, dir: dir, name: head.name, triple: head.triple,
                      tier: head.tier, hal: head.hal, placement: head.placement,
                      modules: head.modules.copy(), cflags: head.cflags.copy(),
-                     program: program, args: move args, word: word,
+                     cores: head.cores, program: program, args: move args, word: word,
                      ram: ram.ranges.copy(), default_process: ram.process,
                      default_pool: ram.pool, flash: flash,
                      type_inputs: move type_inputs, devices: devices.devices.copy(),
@@ -1405,7 +1414,7 @@ func read_span(f: &TomlTable, key: String, counted: Bool, word: Int, file: Strin
 /// `[board]`.
 func read_head(b: &TomlTable, file: String) -> Result<Head, BuildError> {
     let board_keys: Vector<String> = ["name", "triple", "tier", "hal", "placement",
-                                      "modules", "cflags"]
+                                      "modules", "cflags", "cores"]
     try only_keys(&b, &board_keys, file, "[board]")
     let name = try text(&b, "name", file)
     try check_name(name, file, where_is(&b, "name"), "a board's name")
@@ -1445,9 +1454,27 @@ func read_head(b: &TomlTable, file: String) -> Result<Head, BuildError> {
         return toml_refused(file, error)
     }
     let cflags = try strings(&b, "cflags", file)
+    var cores = 1
+    if b.contains("cores") {
+        cores = try count(&b, "cores", file, "[board]")
+        if cores < 1 || cores > MAX_CORES {
+            return refused(file, where_is(&b, "cores"),
+                           "`cores` is {cores}: a board has from 1 to {MAX_CORES} cores, one bit each of a core set's byte")
+        }
+    }
     return Head(name: name, triple: triple, word: word, tier: tier, hal: hal,
                 placement: placement, modules: move modules, cflags: move cflags,
-                placement_at: where_is(&b, "placement"))
+                cores: cores, placement_at: where_is(&b, "placement"))
+}
+
+/// The most cores a board has: a core set is a byte, a bit per core.
+public static MAX_CORES: Int = 8
+
+extension Board {
+    /// Whether `core` is one of this board's cores.
+    public func has_core(&self, core: Int) -> Bool {
+        core >= 0 && core < self.cores
+    }
 }
 
 /// `[lines]`.

@@ -184,8 +184,14 @@ public(package) struct ProcessRecord {
     public(package) state: ProcessState,
     /// The spec §8 status word's two halves, written at the death.
     public(package) exit_kind: ProcessStatusKind,
-    /// The core the process's threads run on, which each reads at its start
-    /// (`ThreadSlot.core`): the core that created it (`link_process`).
+    /// The cores the process's threads may run on, bit `n` for core `n`
+    /// (spec §7): set by its launcher's `ProcessOp.Cores` before the start,
+    /// and at the start to the starting thread's core alone when no launcher
+    /// set it. Zero until then. Each thread's core (`ThreadSlot.core`) is
+    /// held to it at the thread's start.
+    public(package) cores: UInt8,
+    /// The core the process's main thread runs on, one of `cores`: written
+    /// beside it.
     public(package) core: UInt8,
     public(package) exit_code: UInt,
     /// This process's pid (spec §2.7): assigned from the kernel's counter when
@@ -243,15 +249,8 @@ public(package) struct ProcessRecord {
     /// so a `Gone` record names none. Read and written only through `body_of`,
     /// `has_body`, `link_body` and `unlink_body`, which own the encoding.
     public(package) body_link: Int,
-    /// The fault this process is owed, as the `FaultReason`'s number plus one;
-    /// 0 = none.
-    ///
-    /// Set where a delivery finds that a buffer the process parked with is
-    /// gone (`doom_process`), which may be inside another process's syscall or
-    /// an interrupt, where a teardown must not run. The scheduler ends the
-    /// process at its next switch point (`drain_doomed`), and a teardown clears
-    /// the field.
-    public(package) doom: UInt8,
+    /// The end this process is owed and has not had yet (`Doom`).
+    public(package) doom: Doom,
     /// How the process ended, beyond the status word (spec §8): what
     /// `ProcessOp.Death` answers, its status and pid filled in from the
     /// fields above. Written where each line about the death is decided, at
@@ -260,6 +259,35 @@ public(package) struct ProcessRecord {
     /// none.
     public(package) death: DeathRecord,
 }
+
+/// An end a process is owed but cannot have where it was decided (spec §8).
+/// A delivery found a buffer the process parked with gone, inside another
+/// process's syscall or an interrupt, where a teardown must not run. Or the
+/// process was ended (its own exit or fault, or a kill) while another core was
+/// running its user code, whose memory a teardown must not take from under
+/// it. The scheduler ends the process at the first point it can
+/// (`kcore.sched`'s `drain_doomed`), and the teardown clears the doom.
+///
+/// The first doom stands: one is set only on a record that has none, so the
+/// status word and every line about the death are the first end's.
+public(package) struct Doom {
+    /// The end's `ProcessStatusKind`, as its number; `Running`'s, 0, is no
+    /// doom.
+    public(package) kind: UInt8,
+    /// Whether the end's fault line is still owed: a delivery's doom writes
+    /// nothing where it is set, and every other end writes its own lines as it
+    /// sets its doom.
+    public(package) line: Bool,
+    /// The status word's code half: the exit code, the `FaultReason`'s number
+    /// or the killer's code.
+    public(package) code: UInt,
+    /// What the machine stops with when the doomed process is root.
+    public(package) status: UInt,
+}
+
+/// No doom.
+public(package) static NO_DOOM: Doom = Doom(kind: 0, line: false, code: 0,
+                                            status: 0)
 
 /// What a live process runs in (spec §2.7): its protection domain, its handle
 /// table, its boot set and its entry. The teardown frees it.
@@ -500,7 +528,8 @@ extension ProcessBodyTable {
 /// whole bound. Only `process_records()` names it.
 unsafe static var PROCESS_RECORDS: ProcessRecordTable = ProcessRecordTable(slab: Slab<ProcessRecord, MAX_PROCESS_RECORDS>(
     inline: [ProcessRecord(state: ProcessState.Free,
-                           exit_kind: ProcessStatusKind.Running, core: 0,
+                           exit_kind: ProcessStatusKind.Running, cores: 0,
+                           core: 0,
                            exit_code: 0,
                            pid: 0,
                            quota_used: [0; QUOTA_KINDS],
@@ -508,7 +537,7 @@ unsafe static var PROCESS_RECORDS: ProcessRecordTable = ProcessRecordTable(slab:
                            refs: 0, attachment: 0,
                            final_stats: StatsRow(syscalls: 0, interrupts: 0,
                                                  faults: 0, pid: 0, pinned: 0),
-                           body_link: 0, doom: 0,
+                           body_link: 0, doom: NO_DOOM,
                            death: DeathRecord(status: 0, pid: 0, cause: 0,
                                               printed: 0, trap_cause: 0,
                                               trap_pc: 0, trap_addr: 0,

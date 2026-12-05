@@ -17,7 +17,8 @@
 //! terminate on it.
 
 import hal
-import kcore.cpu.{IDLE_ANSWER, running_elsewhere, this_core}
+import kcore.cpu.{IDLE_ANSWER, RETRY_ANSWER, running_elsewhere, send_reschedule,
+                  set_retry_process, this_core}
 import sosabi.{
     DeathCause,
     ObjType,
@@ -42,6 +43,7 @@ import kcore.limits.{
     HandleIndex,
     InterruptIndex,
     MappingIndex,
+    MemoryIndex,
     ProcessIndex,
     ThreadIndex,
     TimerIndex,
@@ -54,7 +56,7 @@ import kcore.diag.{ExitCode, console, console_claimed, console_held_by, console_
 import kcore.prof.{Stamp, report as report_prof, stamp}
 import kcore.stackdepth.{report_stack_peak}
 import kcore.stats.{stats_read}
-import kcore.pslot.{processes, process_records, ProcessState, body_of,
+import kcore.pslot.{NO_DOOM, processes, process_records, ProcessState, body_of,
                     has_body, unlink_body}
 import kcore.objects.{
     mappings,
@@ -69,6 +71,7 @@ import kcore.objects.{
     quota_credit,
     handle_word_index,
     unbind_handle,
+    unref_region_row,
 }
 import kcore.refs.{disown_shared, drop_reference, free_object, notify_ready,
                    ref_object, release_pending_calls, revoke_blocked,
@@ -89,6 +92,7 @@ import kcore.threads.{
     live_threads,
     lock_raise,
     lock_recompute,
+    other_core_busy,
     ready_above,
     ready_none,
     ready_peek,
@@ -115,8 +119,8 @@ import kcore.waitables.{
     unblock_process,
     waiters,
 }
-import kcore.process.{DOOM_PENDING, UNSTARTED_PENDING, clear_domain,
-                      load_domain}
+import kcore.process.{DOOM_PENDING, UNSTARTED_PENDING, clear_domain, doomed,
+                      load_domain, refresh_domain, set_doom}
 
 import kcore.irq.{has_external_wake_source, idle_poll}
 
@@ -167,6 +171,8 @@ func run_thread(next: ThreadIndex) unsafe -> UInt {
     }
     if np != LAST_PROT_PROCESS[me] {
         load_domain(np)
+    } else {
+        let _ = refresh_domain()
     }
     let frame = frame_slot(next)
     hal.fp_switch_in(frame)
@@ -327,24 +333,32 @@ func switch_to(next: ThreadIndex) unsafe -> UInt {
 /// sibling inside its section (`section_displaces`), or `NO_THREAD` when none
 /// is ready and the core idles.
 ///
-/// Nothing runnable is one of two things. With a bound IRQ line, an armed
-/// Timer or a thread parked with a deadline (`has_external_wake_source`),
-/// readiness can still arrive from outside the set of runnable threads, so the
-/// core idles: its caller answers `IDLE_ANSWER`, and the trap path gives the
-/// kernel lock back and sleeps on the core's entry stack, with nothing on the
-/// kernel stack, before each turn of the idle loop (`idle_turn`). With
-/// neither, every thread is blocked on something no thread can now deliver: a
-/// deadlock, which stops the machine. No process is ended, since which thread
-/// blocked last is timing.
+/// Nothing runnable is one of two things. With a thread running or ready on
+/// another core, a bound IRQ line, an armed Timer or a thread parked with a
+/// deadline (`deadlocked`), readiness can still arrive from outside the set of
+/// this core's runnable threads, so the core idles: its caller answers
+/// `IDLE_ANSWER`, and the trap path gives the kernel lock back and sleeps on
+/// the core's entry stack, with nothing on the kernel stack, before each turn
+/// of the idle loop (`idle_turn`). With neither, every thread is blocked on
+/// something no thread can now deliver: a deadlock, which stops the machine. No
+/// process is ended, since which thread blocked last is timing.
 func take_next() unsafe -> ThreadIndex {
     let next = ready_pop()
     if next == NO_THREAD {
-        if not has_external_wake_source() {
+        if deadlocked() {
             fatal_deadlock()
         }
         return NO_THREAD
     }
     section_displaces(next)
+}
+
+/// Whether the machine is deadlocked, asked by a core with nothing ready
+/// (spec §7): no other core runs a thread or has one ready, and nothing
+/// outside the threads can ready one (`has_external_wake_source`). A thread
+/// running on another core can still wake one here, so this core idles.
+func deadlocked() unsafe -> Bool {
+    not other_core_busy() && not has_external_wake_source()
 }
 
 /// One turn of the idle loop, made under the kernel lock after the core's
@@ -377,7 +391,7 @@ public(package) func idle_turn() unsafe -> UInt {
     idle_poll()
     drain_deaths()
     if ready_none() {
-        if not has_external_wake_source() {
+        if deadlocked() {
             fatal_deadlock()
         }
         return IDLE_ANSWER
@@ -414,7 +428,7 @@ public(package) func after_death() unsafe -> UInt {
     }
     let frame = switch_to(next)
     stamp_interrupt_latency()
-    frame
+    user_return(frame)
 }
 
 /// Whether this core's thread was torn down while the core was without the
@@ -849,7 +863,8 @@ func invalidate_thread(t: ThreadIndex, p: ProcessIndex) unsafe {
                             section_at: 0, section_va: 0,
                             park_wakeable: false, park_deadline: UInt64.max,
                             refs: refs,
-                            generation: thread.generation)
+                            generation: thread.generation,
+                            kill_doom: 0, removal: 0)
     }
 }
 
@@ -1167,7 +1182,7 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     // Whatever end this process was owed, it is having one: a fault left
     // pending must not outlive the record it was written on.
     borrow var record = process_records().at(p) {
-        record.doom = 0
+        record.doom = NO_DOOM
         record.state = ProcessState.Gone
         record.exit_kind = kind
         record.exit_code = code
@@ -1190,29 +1205,6 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     // root's record can only be attached by root, and root's death stops the
     // machine.
     notify_ready(WaitableKind.Process, p)
-
-    // A child's clean exit is reported on its own line. A child that was
-    // donated its own Process handle exits with a code, and that code is the
-    // only thing it can say: nobody holds a status word to read and it has no
-    // console handle. This stays a separate line, not a field on the teardown
-    // line below, so the teardown line is identical for every process. The
-    // fault half is reported by `fault_process`. A process that never ran did
-    // not exit, so it reports no code.
-    if is_caller && p != ROOT_PROCESS {
-        match kind {
-            case Exited -> {
-                if death_line(p) {
-                    let out = console()
-                    out.write_str("SOS: process exit: code=")
-                    out.write_hex(code)
-                    out.write_str(" process=")
-                    out.write_hex(p as UInt)
-                    out.write_str("\n")
-                }
-            },
-            case _ -> {},
-        }
-    }
 
     // ---- Step 1: invalidate every bound object `p` owns. ----
     //
@@ -1284,13 +1276,17 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     //     the process, since `exit_thread` released its handle before ending
     //     it. One still named waits for the close-all, or survives it.
     //   - The frees go through `free_object`, which gives an `Exited` thread's
-    //     charge back. When `p` is not the caller, the running thread's slot
-    //     and the one waiting in `PENDING_FREE` are left to `pick_next`
-    //     (`spared`): the caller is still using the first and has promised the
-    //     second to the switch.
+    //     charge back. Every free asks `spared` first: when `p` is not the
+    //     caller, the running thread's slot and the one waiting in
+    //     `PENDING_FREE` are left to `pick_next`, since the caller is still
+    //     using the first and has promised the second to the switch; and
+    //     another core's are left to that core, whichever process ends.
+    //   - A thread waiting out a removal's second pass releases the memory
+    //     it held back (`release_removal`).
     var t = ThreadIndex(0)
     while t < threads().capacity() {
         if threads().at(t).process == p {
+            release_removal(t)
             match threads().at(t).state {
                 case Free -> {},
                 case Invalid -> {},
@@ -1302,7 +1298,7 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
                 },
                 case _ -> {
                     invalidate_thread(t, p)
-                    if threads().at(t).refs == 0 {
+                    if threads().at(t).refs == 0 && not spared(t, is_caller) {
                         free_object(ObjType.Thread, t)
                         counts.count_freed(ObjType.Thread)
                     }
@@ -1544,6 +1540,39 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     counts
 }
 
+/// Release the memory thread `t` holds back for a removal's second pass
+/// (`ThreadSlot.removal`), if it holds any: its process's teardown, which the
+/// thread's own retry will not outlive, completes the removal.
+///
+/// The cores the removal waited on have all left the edited process by now on
+/// a board of two cores: the thread waits on its own core, so the teardown is
+/// made on the other one, which has entered the kernel. A board of more cores
+/// would have to hold the memory until each core it waited on had replayed.
+func release_removal(t: ThreadIndex) unsafe {
+    let held = threads().at(t).removal
+    if held == 0 {
+        return
+    }
+    threads().at(t).removal = 0
+    unref_region_row(MemoryIndex(held - 1))
+}
+
+/// Complete the removal this core's running thread holds back, if it holds
+/// one, and answer whether it did: the retry of a removal whose first pass
+/// waited for the other cores to replay the domain it narrowed (spec §7). The
+/// op was decided by the first pass, which answers `Ok` for every removal it
+/// holds back, so the second decides nothing: it releases the memory and
+/// writes the answer into the frame.
+public(package) func complete_removal(frame: UInt) unsafe -> Bool {
+    let t = current_thread()
+    if t == NO_THREAD || threads().at(t).removal == 0 {
+        return false
+    }
+    release_removal(t)
+    write_result(frame, op_ok())
+    true
+}
+
 /// Whether thread slot `t` is a core's running thread, or its exited one
 /// waiting for the switch, and so must not be freed by the teardown: the
 /// caller's own, in the teardown of some other process (`teardown_process`'s
@@ -1612,8 +1641,96 @@ func report_teardown(counts: TeardownCounts, p: ProcessIndex) unsafe {
 /// `machine_status` is what the emulator exits with, which for a fault is the
 /// kernel's own vocabulary rather than anything the process chose. It is read
 /// only on the process-0 arm.
+///
+/// A child whose user code another core is running is not torn down under
+/// that core: `end_begins` owes it this end, and the calling thread waits
+/// without the lock for the core that ends it (`wait_for_end`). An end that
+/// finds one already owed is not this one, and the owed end is made instead.
 public(package) func end_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
                  machine_status: UInt) unsafe -> Never {
+    end_begins(p, kind, code, machine_status)
+    // A child's clean exit is reported on its own line. A child that was
+    // donated its own Process handle exits with a code, and that code is the
+    // only thing it can say: nobody holds a status word to read and it has no
+    // console handle. This stays a separate line, not a field on the teardown
+    // line, so the teardown line is identical for every process. The fault
+    // half is reported by `fault_process`. A process that never ran did not
+    // exit, so it reports no code.
+    if p != ROOT_PROCESS {
+        match kind {
+            case Exited -> {
+                if death_line(p) {
+                    let out = console()
+                    out.write_str("SOS: process exit: code=")
+                    out.write_hex(code)
+                    out.write_str(" process=")
+                    out.write_hex(p as UInt)
+                    out.write_str("\n")
+                }
+            },
+            case _ -> {},
+        }
+    }
+    if doomed(p) {
+        wait_for_end(p)
+    }
+    finish_end(p, kind, code, machine_status)
+}
+
+/// The first step of every end a process makes of itself (`end_process`,
+/// `fault_process`, a hardware fault's `fault_trap`), before any line about it
+/// is written or its death record is touched (spec §8).
+///
+/// A process already owed an end has that one: this end records nothing, and
+/// the owed end is made now, or, while another core still runs the process,
+/// once that core has left it (`settle_doom`). A child whose user code another
+/// core is running is owed this end (`set_doom`), and that core is sent the
+/// reschedule interrupt; the caller writes its lines, which are the death's,
+/// and waits (`end_process`). Root is never doomed: its end stops the machine,
+/// and the stop stops every other core first.
+public(package) func end_begins(p: ProcessIndex, kind: ProcessStatusKind,
+                                code: UInt, machine_status: UInt) unsafe {
+    if doomed(p) {
+        settle_doom(p)
+    }
+    if p == ROOT_PROCESS {
+        return
+    }
+    let c = running_elsewhere(p)
+    if c >= 0 {
+        let _ = set_doom(p, kind, code, machine_status, false)
+        send_reschedule(c)
+    }
+}
+
+/// Make the end process `p` is owed, `p` owning the running thread: now when
+/// no other core runs it, and otherwise once none does, the calling thread
+/// waiting without the lock (`wait_for_end`).
+func settle_doom(p: ProcessIndex) unsafe -> Never {
+    if running_elsewhere(p) >= 0 {
+        wait_for_end(p)
+    }
+    drain_deaths()
+    pay_doom(p)
+    fatal_kernel("a doomed process outlived its end", p as UInt)
+    while { }
+}
+
+/// Leave the kernel without returning to the running thread, whose process
+/// `p` is owed an end another core's user code holds up: the trap path gives
+/// the lock back and waits until no other core runs `p`, then takes the lock
+/// again (`ktrap_retry`), where the end is made (`current_doomed`) or found
+/// made (`current_torn_down`). The frames under this call on the kernel stack
+/// are abandoned, as `resume_after_death`'s are.
+func wait_for_end(p: ProcessIndex) unsafe -> Never {
+    set_retry_process(p)
+    hal.resume_frame(RETRY_ANSWER)
+}
+
+/// The end itself, decided and no longer held up: tear process `p` down,
+/// report it, and reschedule, or stop the machine for root.
+func finish_end(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
+                machine_status: UInt) unsafe -> Never {
     let counts = teardown_process(p, kind, code, true)
     report_teardown(counts, p)
 
@@ -1709,29 +1826,47 @@ public(package) func drain_unstarted() unsafe {
     }
 }
 
-/// End process `p`, which a delivery found without a buffer it parked with
-/// (`doom_process`), with the fault the call would have raised had the buffer
-/// been bad when it was made.
+/// Make the end process `r` is owed (`Doom`), if it is owed one and has not
+/// ended. A delivery's doom writes its fault line now, the line its end owes;
+/// every other doom's lines were written by the end that set it.
 ///
-/// If `p` owns the thread the scheduler is running, or is root, this is a fault
-/// like any other and never returns. Otherwise `p` is not the caller and has
-/// threads that are parked or runnable, none of them current: the teardown is
-/// the one `end_unstarted` runs, with `is_caller` false, so the running thread
-/// and the slot waiting to be freed are left to the switch in progress. It
-/// returns, and the scheduler goes on to choose from what is left.
+/// If `r` owns the thread the scheduler is running, or is root, this is the
+/// caller's end and never returns (`finish_end`). Otherwise `r` is not the
+/// caller, and each of its threads is parked, runnable, or another core's
+/// current one, which that core finds torn down (`current_torn_down`): the
+/// teardown is the one `end_unstarted` runs, with `is_caller` false, so the
+/// running thread and the slot waiting to be freed are left to the switch in
+/// progress. It returns, and the scheduler goes on to choose from what is
+/// left.
 ///
-/// Where this runs matters: it is called only from `drain_doomed`, at a point
-/// no delivery or teardown is in the middle of, since a teardown inside a walk
-/// of the tables would corrupt the walk.
-func end_doomed(p: ProcessIndex, why: FaultReason) unsafe {
-    if owns_current_thread(p) || p == ROOT_PROCESS {
-        fault_process(p, why)
+/// Where this runs matters: at a point no delivery or teardown is in the
+/// middle of (`drain_doomed`, a kill), since a teardown inside a walk of the
+/// tables would corrupt the walk. No other core runs `r`'s user code.
+public(package) func pay_doom(r: ProcessIndex) unsafe {
+    let (owed, state) = borrow var record = process_records().at(r) {
+        let owed = record.doom
+        record.doom = NO_DOOM
+        (owed, record.state)
     }
-    record_cause(p, DeathCause.Fault)
-    report_fault(p, why)
-    let counts = teardown_process(p, ProcessStatusKind.Faulted,
-                                  (why as UInt8) as UInt, false)
-    report_teardown(counts, p)
+    if owed.kind == 0 {
+        return
+    }
+    match state {
+        case Running -> {},
+        case _ -> { return },
+    }
+    let kind = (ProcessStatusKind.from(raw: owed.kind)
+                ?? ProcessStatusKind.Faulted)
+    if owed.line {
+        let known = FaultReason.from(raw: owed.code as UInt8)
+        record_cause(r, DeathCause.Fault)
+        report_fault(r, known ?? FaultReason.BadBuffer)
+    }
+    if owns_current_thread(r) || r == ROOT_PROCESS {
+        finish_end(r, kind, owed.code, owed.status)
+    }
+    let counts = teardown_process(r, kind, owed.code, false)
+    report_teardown(counts, r)
 }
 
 /// Whether process `p` owns the thread the scheduler is running.
@@ -1743,30 +1878,12 @@ func owns_current_thread(p: ProcessIndex) unsafe -> Bool {
     threads().at(t).process == p
 }
 
-/// Take the fault process `r` is owed and end it with it. A record that is not
-/// `Running` owes nothing: its own end already cleared the debt.
-func pay_doom(r: ProcessIndex) {
-    let (owed, state) = borrow var record = process_records().at(r) {
-        let owed = record.doom
-        record.doom = 0
-        (owed, record.state)
-    }
-    match state {
-        case Running -> {
-            let known = FaultReason.from(raw: owed - 1)
-            end_doomed(r, known ?? FaultReason.BadBuffer)
-        },
-        case _ -> {},
-    }
-}
-
-/// End every process a delivery owes a fault (`doom_process` raises
-/// `DOOM_PENDING`), so that when this returns, or diverges, no record holds
-/// one.
+/// End every process owed an end (`set_doom` raises `DOOM_PENDING`), so that
+/// when this returns, or diverges, no record holds one that can be made now.
 ///
 /// A pass pays every doomed process that does not own the running thread
-/// first, and the one that does last. The last call does not return (a fault
-/// on the running process ends in the reschedule), so everything else is paid
+/// first, and the one that does last. The last call does not return (an end
+/// of the running process ends in the reschedule), so everything else is paid
 /// before it is made: a walk in record order that met the running process
 /// first would leave every record above it unpaid, and those processes would
 /// run on.
@@ -1774,35 +1891,79 @@ func pay_doom(r: ProcessIndex) {
 /// The flag is cleared before the pass, as `drain_unstarted`'s is, so a doom
 /// raised while the pass runs (an end here can deliver, and a delivery can owe
 /// another process its own) leaves the flag set. If the pass returns, the loop
-/// takes it. If it diverges, the fault's own end runs `drain_deaths` again with
-/// no running thread left, where every owed process is paid.
+/// takes it. If it diverges, the end runs `drain_deaths` again with no running
+/// thread left, where every owed process is paid.
 ///
 /// A doomed process whose user code another core is running is not torn down
-/// under it: it stays doomed (`DOOM_DEFERRED`), and the drain after that
-/// core's next entry ends it.
+/// under it (`pay_or_defer`). That holds for the running thread's own process
+/// too, whose thread does not go back to its user code meanwhile
+/// (`current_doomed`).
 func drain_doomed() unsafe {
     while DOOM_PENDING {
         DOOM_PENDING = false
         var r = ProcessIndex(0)
         while r < process_records().capacity() {
-            if process_records().at(r).doom != 0 && not owns_current_thread(r) {
-                if running_elsewhere(r) >= 0 {
-                    DOOM_DEFERRED = true
-                } else {
-                    pay_doom(r)
-                }
+            if doomed(r) && not owns_current_thread(r) {
+                pay_or_defer(r)
             }
             r = ProcessIndex(r + 1)
         }
         let t = current_thread()
         if t != NO_THREAD {
             let running = ProcessIndex(threads().at(t).process)
-            if (running != NO_PROCESS
-                && process_records().at(running).doom != 0) {
-                pay_doom(running)
+            if running != NO_PROCESS && doomed(running) {
+                pay_or_defer(running)
             }
         }
     }
+}
+
+/// Make doomed process `r`'s end now, or, while another core runs its user
+/// code, leave it doomed (`DOOM_DEFERRED`) and send that core the reschedule
+/// interrupt: the core does not return to `r`'s user code, and the drain after
+/// its entry ends it.
+func pay_or_defer(r: ProcessIndex) unsafe {
+    let c = running_elsewhere(r)
+    if c >= 0 {
+        DOOM_DEFERRED = true
+        send_reschedule(c)
+    } else {
+        pay_doom(r)
+    }
+}
+
+/// Whether this core's running thread belongs to a process owed an end, asked
+/// by every entry under the lock (`ktrap`, `ktrap_retry`) and at every return
+/// to user mode (spec §8): the core never runs a doomed process's user code
+/// and makes none of its syscalls. While another core still runs the process,
+/// the answer is yes and the core waits without the lock (`RETRY_ANSWER`, the
+/// retry set on the process); otherwise the end is made here, and this never
+/// returns. On one core no process is doomed at either point: every doom is
+/// paid at the switch it is raised before.
+public(package) func current_doomed() unsafe -> Bool {
+    let t = current_thread()
+    if t == NO_THREAD {
+        return false
+    }
+    let p = ProcessIndex(threads().at(t).process)
+    if not doomed(p) {
+        return false
+    }
+    if running_elsewhere(p) >= 0 {
+        set_retry_process(p)
+        return true
+    }
+    settle_doom(p)
+}
+
+/// `frame`, the thread this core is about to return to, unless its process is
+/// owed an end another core holds up: then `RETRY_ANSWER`, and the core waits
+/// for that core (`current_doomed`).
+public(package) func user_return(frame: UInt) unsafe -> UInt {
+    if frame != IDLE_ANSWER && current_doomed() {
+        return RETRY_ANSWER
+    }
+    frame
 }
 
 /// Whether a drain left a doomed process for later because another core was
@@ -1834,13 +1995,15 @@ public(package) func drain_deaths() unsafe {
 /// stopped machine when root is the one that was wrong, and into whatever runs
 /// next when it was a child.
 public(package) func fault_process(p: ProcessIndex, reason: FaultReason) unsafe -> Never {
+    end_begins(p, ProcessStatusKind.Faulted, (reason as UInt8) as UInt,
+               ExitCode.ProcessFault as UInt)
     record_cause(p, DeathCause.Fault)
     end_with_fault(p, reason)
 }
 
-/// `fault_process` for a death whose record the caller has already written:
-/// the fault's line, then the end. A lock wait that names another process's
-/// thread is one (`DeathCause.LockOwner`).
+/// `fault_process` for a death whose record the caller has already written,
+/// after its `end_begins`: the fault's line, then the end. A lock wait that
+/// names another process's thread is one (`DeathCause.LockOwner`).
 public(package) func end_with_fault(p: ProcessIndex, reason: FaultReason) unsafe -> Never {
     report_fault(p, reason)
     end_process(p, ProcessStatusKind.Faulted, (reason as UInt8) as UInt,
@@ -1879,6 +2042,7 @@ public(package) func fault_trap(tag: String, cause: UInt, epc: UInt, tval: UInt)
     if p == NO_PROCESS {
         console_stop()
     } else {
+        end_begins(p, ProcessStatusKind.Faulted, 0, ExitCode.UmodeFault as UInt)
         borrow var record = process_records().at(p) {
             record.death.cause = (DeathCause.Trap as UInt8) as UInt64
             record.death.trap_cause = cause as UInt64

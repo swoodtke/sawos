@@ -70,15 +70,20 @@ public func kernel_lock_held() -> Bool {
     LOCK_HOLDER.load() == this_core() + 1
 }
 
-/// Take the kernel lock, waiting for the cores ahead in the queue. The wait
-/// polls the stop word, so a core another core is stopping stops here
-/// (`stop_poll`). The caller has checked that this core does not hold it.
+/// Take the kernel lock, waiting for the cores ahead in the queue. Every take
+/// polls the stop word at least once, whether the lock was served at once or
+/// after a wait, so a core another core is stopping stops here (`stop_poll`):
+/// a core that wakes from idle while another stops without the lock would
+/// otherwise take the free lock and run on. The caller has checked that this
+/// core does not hold it.
 public func kernel_lock_take() {
     let ticket = LOCK_NEXT.fetch_add(1)
+    stop_poll()
     while LOCK_SERVING.load() != ticket {
         stop_poll()
     }
     LOCK_HOLDER.store(this_core() + 1)
+    stop_poll()
 }
 
 /// Give the kernel lock back to the next core in the queue. The caller holds
@@ -86,6 +91,59 @@ public func kernel_lock_take() {
 public func kernel_lock_give() {
     LOCK_HOLDER.store(0)
     let _ = LOCK_SERVING.fetch_add(1)
+}
+
+// =============================================================================
+// Bringing the other cores up
+// =============================================================================
+//
+// Core 0 boots the kernel. Every other core waits in its HAL's reset path
+// until core 0 releases it (`hal.start_core`), sets up its own interrupt
+// sources, says it is up and waits for the kernel lock, which core 0 holds
+// until the first entry to user mode. So core 0's wait for the word below
+// holds the lock, and the waited-for core writes the word before it waits
+// for the lock: nothing deadlocks.
+
+static_assert(hal.CORES >= 1 && hal.CORES <= 8,
+              "a core set is one byte: bit n for core n")
+
+/// A bit per core that has come up: core 0 from reset, each other once it
+/// says so (`core_up`).
+static CORES_UP: Atomic<Int> = Atomic(1)
+
+/// Release core `c` and wait until it says it is up. Core 0 calls it, holding
+/// the kernel lock; the released core says so before it waits for the lock,
+/// so the wait ends. It has no bound of its own: how long a core takes to
+/// start is the host's to stretch under an emulator, and a core that never
+/// starts hangs the boot, which the harness's timeout reports.
+public func start_core(c: Int) unsafe {
+    hal.start_core(c)
+    let bit = 1 << c
+    while (CORES_UP.load() & bit) == 0 {
+    }
+}
+
+/// Say that this core is up: the first thing a released core does after its
+/// own interrupt sources are set, before it waits for the kernel lock. Each
+/// core says it once, so adding its bit sets it.
+public func core_up() {
+    let _ = CORES_UP.fetch_add(1 << this_core())
+}
+
+/// Whether core `c` has come up.
+public func core_is_up(c: Int) -> Bool {
+    (CORES_UP.load() & (1 << c)) != 0
+}
+
+/// Ask core `c`, another core that is up, to reschedule: its reschedule
+/// interrupt ends its sleep, or brings it into the kernel from user mode,
+/// where it switches at its user-return (spec §7). A core that never came up
+/// is sent nothing, since its HAL's reset path would take the signal for its
+/// release.
+public func send_reschedule(c: Int) {
+    if core_is_up(c) {
+        hal.ipi_send(c)
+    }
 }
 
 // =============================================================================
@@ -130,25 +188,117 @@ public func running_elsewhere(p: ProcessIndex) unsafe -> Int {
     -1
 }
 
-/// The process each core's retry waits on: the target of a teardown it could
-/// not make while another core was running it, or `NO_PROCESS`. Written and
+/// Each core's count of the domains it has installed (`domain_installed`):
+/// written by its own core only, under the kernel lock, and read by any
+/// through `replays_words`.
+unsafe static var DOMAIN_REPLAYS: [Int; hal.CORES] = [0; hal.CORES]
+
+/// The cores' replay counts, read and written as atomics.
+func replays_words() unsafe -> UnsafePointer<Atomic<Int>> {
+    (&var DOMAIN_REPLAYS) as UnsafePointer<Atomic<Int>>
+}
+
+/// Count a domain this core has installed in its hardware: a switch's, or the
+/// replay of one another core edited. A removal waits for this to rise on each
+/// core that was running the edited process (spec §7).
+public func domain_installed() unsafe {
+    let _ = replays_words()[this_core()].fetch_add(1)
+}
+
+/// The process each core's retry waits on, or `NO_PROCESS`: one whose end, or
+/// a removal from whose domain, another core running it holds up. Written and
 /// read by its own core only.
 unsafe static var RETRY_PROCESS: [ProcessIndex; hal.CORES] = [NO_PROCESS; hal.CORES]
 
-/// Record that this core's syscall waits for process `p` to leave the other
-/// cores before it is made again.
+/// A core's retry waits on another core while that core runs the process it
+/// waits on.
+static WAIT_RUNNING: Int = -1
+
+/// A core's retry does not wait on another core at all.
+static WAIT_NONE: Int = -2
+
+/// Per waiting core, one entry per other core: what the retry waits for of it
+/// (`WAIT_RUNNING`, `WAIT_NONE`, or a replay count it waits to see pass).
+/// Written and read by the waiting core only.
+unsafe static var RETRY_WAITS: [Int; hal.CORES * hal.CORES] = (
+    [WAIT_NONE; hal.CORES * hal.CORES])
+
+/// Record that this core's running thread waits for process `p` to leave the
+/// other cores before it goes on: its syscall is made again, or the end `p`
+/// is owed is made.
 public func set_retry_process(p: ProcessIndex) unsafe {
-    RETRY_PROCESS[this_core()] = p
+    let me = this_core()
+    RETRY_PROCESS[me] = p
+    var c = 0
+    while c < hal.CORES {
+        RETRY_WAITS[me * hal.CORES + c] = WAIT_RUNNING
+        c = c + 1
+    }
 }
 
-/// Wait, without the lock, until no other core runs the process this core's
-/// retry waits on, and forget it. The wait polls the stop word.
+/// Record that this core's running thread waits for every other core running
+/// process `p` now to install a domain, or to leave `p`, before its syscall is
+/// completed: the second pass of a removal from `p`'s domain (spec §7).
+/// Answers whether any core is waited on; each is sent the reschedule
+/// interrupt, which brings it into the kernel, where it replays the stale
+/// domain before it returns to user mode.
+public func set_retry_removal(p: ProcessIndex) unsafe -> Bool {
+    let me = this_core()
+    RETRY_PROCESS[me] = p
+    var any = false
+    var c = 0
+    while c < hal.CORES {
+        var wait = WAIT_NONE
+        if c != me && running_words()[c].load() == p {
+            wait = replays_words()[c].load()
+            any = true
+        }
+        RETRY_WAITS[me * hal.CORES + c] = wait
+        c = c + 1
+    }
+    if not any {
+        RETRY_PROCESS[me] = NO_PROCESS
+        return false
+    }
+    c = 0
+    while c < hal.CORES {
+        if RETRY_WAITS[me * hal.CORES + c] != WAIT_NONE {
+            send_reschedule(c)
+        }
+        c = c + 1
+    }
+    true
+}
+
+/// Whether this core's retry still waits on core `c` for process `p`.
+func waits_on(me: Int, c: Int, p: ProcessIndex) unsafe -> Bool {
+    let wait = RETRY_WAITS[me * hal.CORES + c]
+    if c == me || wait == WAIT_NONE {
+        return false
+    }
+    if running_words()[c].load() != p {
+        return false
+    }
+    wait == WAIT_RUNNING || replays_words()[c].load() == wait
+}
+
+/// Wait, without the lock, until no other core holds up the process this
+/// core's retry waits on, and forget it: until none runs it, or, for a
+/// removal, until each that ran it has installed a domain since or left it.
+/// The wait polls the stop word.
 public func retry_wait() unsafe {
     let me = this_core()
     let p = RETRY_PROCESS[me]
     RETRY_PROCESS[me] = NO_PROCESS
-    while p != NO_PROCESS && running_elsewhere(p) >= 0 {
-        stop_poll()
+    if p == NO_PROCESS {
+        return
+    }
+    var c = 0
+    while c < hal.CORES {
+        while waits_on(me, c, p) {
+            stop_poll()
+        }
+        c = c + 1
     }
 }
 
@@ -171,7 +321,15 @@ static STOP: Atomic<Int> = Atomic(0)
 static STOP_ACKS: Atomic<Int> = Atomic(0)
 
 /// How long a stop waits for a core's acknowledgement before it goes on
-/// without it.
+/// without it: the one wait in the kernel bounded by the clock (spec §7).
+///
+/// An emulator's clock follows the host's, so a stalled host can let the
+/// bound pass before the other core has run at all. The stop goes on, and its
+/// outcome is the same: it reads nothing the late core may be changing, the
+/// late core can take the kernel lock no more, since every take polls the
+/// word, and it parks at its next entry, sleep, preemption point or wait.
+/// What it may still do first is run the user code or finish the kernel
+/// section it was in.
 static STOP_WAIT_NS: UInt64 = 1_000_000
 
 /// Claim the stop for this core and stop every other core: signal each, and
@@ -199,12 +357,57 @@ public func stop_other_cores() {
     }
 }
 
-/// Park this core if another core is stopping the machine.
+/// Park this core if another core is stopping the machine, and raise the stop
+/// a harness kernel asked of it (`ask_stop`).
 public func stop_poll() {
     let s = STOP.load()
     if s != 0 && s != this_core() + 1 {
         stop_park()
     }
+    if STOP_ASKED.load() == this_core() + 1 {
+        sos_stop_asked()
+    }
+}
+
+/// Whether core `c` has acknowledged the stop and parked.
+public func core_stopped(c: Int) -> Bool {
+    (STOP_ACKS.load() & (1 << c)) != 0
+}
+
+/// The core holding the kernel lock, or -1 while nobody does.
+public func lock_holder() -> Int {
+    LOCK_HOLDER.load() - 1
+}
+
+/// The core a harness kernel asked to stop the machine at its next stop poll,
+/// plus one, or 0, and the one it asked to stop it as it next goes idle: a
+/// stop raised where the core waits without the kernel lock (its lock spin,
+/// its idle loop), on its entry stack. The shipping kernel never asks.
+static STOP_ASKED: Atomic<Int> = Atomic(0)
+static IDLE_STOP_ASKED: Atomic<Int> = Atomic(0)
+
+/// Ask core `c` to stop the machine at its next stop poll
+/// (`kcore.dispatch.harness_stop`): a harness kernel's way to raise a stop on
+/// another core without the lock.
+public func ask_stop(c: Int) {
+    STOP_ASKED.store(c + 1)
+}
+
+/// Ask core `c` to stop the machine as it next goes idle, once it has given
+/// the kernel lock back (`kcore.dispatch.kernel_idle`).
+public func ask_idle_stop(c: Int) {
+    IDLE_STOP_ASKED.store(c + 1)
+}
+
+/// Whether a harness kernel asked this core to stop the machine as it goes
+/// idle (`ask_idle_stop`).
+public func idle_stop_asked() -> Bool {
+    IDLE_STOP_ASKED.load() == this_core() + 1
+}
+
+extern "C" {
+    // The asked stop: `kcore.dispatch.harness_stop`, above this module.
+    func sos_stop_asked() -> Never
 }
 
 /// Acknowledge the stop and park this core for good.

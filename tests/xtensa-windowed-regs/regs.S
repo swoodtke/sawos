@@ -61,8 +61,8 @@ fill_exit_entry:
 /* void fill_entry(u32 unused): fills every register with 0xf1f10000 + 4 * k
  * + r, then starts the probe and joins it, which hands the probe the
  * processor straight from this file, and shuts the machine down with the
- * probe's exit code. Before the probe runs, the syscalls overwrite a2 and a3
- * of pane 0 and a0 of pane 2, and the kernel runs on panes 12 to 15. */
+ * probe's exit code. Before the probe runs, the syscalls overwrite a2, a3
+ * and a4 of pane 0 and a0 of pane 2, and the kernel runs on panes 12 to 15. */
     .section .text.fill_entry, "ax"
     .literal .Lpattern, 0xF1F10004
     .literal .Lprobe_handle, g_probe_handle
@@ -74,7 +74,8 @@ fill_entry:
     FILL    .Lpattern
     l32r    a3, .Lprobe_handle
     l32i    a2, a3, 0
-    movi    a3, 0
+    movi    a3, 0                   /* the band */
+    movi    a4, 0                   /* the core: the starter's */
     movi    a8, THREAD_START
     syscall
     l32r    a3, .Lprobe_handle

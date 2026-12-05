@@ -21,7 +21,7 @@ import sosabi.{SosStatus, SystemOp, ProcessOp, ThreadOp, Priority, EventOp,
                PipeInletOp, PipeOutletOp, PipeReplyOp, PipeRequestOp,
                RELEASE_OP, MINT_OP, INFO_OP, PANIC_OP, THREAD_ID_OP,
                LOCK_WAIT_OP, LOCK_HAND_OFF_OP, WAIT_WORD_OP, THREAD_WAKE_OP,
-               PARK_OP, SECTION_WORD_OP, NO_HANDLE, HandleInfo,
+               PARK_OP, SECTION_WORD_OP, CORE_OP, NO_HANDLE, HandleInfo,
                HandleKind}
 import sosrt.{section_enter, section_leave}
 
@@ -31,6 +31,7 @@ import sosrt.{section_enter, section_leave}
 // fixed form beside these (`sos_syscall3` is that form), not an ellipsis.
 extern "C" {
     func sos_syscall1(handle: UInt, op: UInt, arg0: UInt) -> UInt
+    func sos_syscall2(handle: UInt, op: UInt, arg0: UInt, arg1: UInt) -> UInt
     func sos_syscall3(handle: UInt, op: UInt, arg0: UInt, arg1: UInt, arg2: UInt,
                       value_out: UnsafePointer<UInt>) -> UInt
 }
@@ -409,7 +410,7 @@ public func sos_process_get_status(handle: UInt,
 /// started terminates the caller.
 @export("sos_thread_start")
 public func sos_thread_start(handle: UInt) -> UInt {
-    sos_syscall1(handle, ThreadOp.Start as UInt, Priority.Normal as UInt)
+    sos_syscall2(handle, ThreadOp.Start as UInt, Priority.Normal as UInt, 0)
 }
 
 /// Make a created thread runnable at `band`, a `Priority` tag (spec §7): the
@@ -418,7 +419,29 @@ public func sos_thread_start(handle: UInt) -> UInt {
 /// caller, and so does a thread of a process that has not been started.
 @export("sos_thread_start_band")
 public func sos_thread_start_band(handle: UInt, band: UInt) -> UInt {
-    sos_syscall1(handle, ThreadOp.Start as UInt, band)
+    sos_syscall2(handle, ThreadOp.Start as UInt, band, 0)
+}
+
+/// Make a created thread runnable at `band` on a core (spec §7): `core` is the
+/// core plus one, or 0 for the calling thread's core. The core must be one of
+/// the thread's process's (`sos_process_cores`): one outside them, or a 0
+/// from a caller whose own core is outside them, terminates the caller, as a
+/// band past `Priority.Rt3` does. A started thread's core does not change.
+@export("sos_thread_start_core")
+public func sos_thread_start_core(handle: UInt, band: UInt,
+                                  core: UInt) -> UInt {
+    sos_syscall2(handle, ThreadOp.Start as UInt, band, core)
+}
+
+/// The core the calling thread is running on at this call (spec §7), from 0.
+/// It is made with no handle, needs no right and cannot fail, and it holds for
+/// the moment it answers.
+@export("sos_core")
+public func sos_core() unsafe -> UInt {
+    var core: UInt = 0
+    let _ = sos_syscall3(NO_HANDLE, CORE_OP, 0, 0, 0,
+                         (&var core) as UnsafePointer<UInt>)
+    core
 }
 
 /// Wait for a thread and take its exit value. Requires `ThreadRight.Join`.
@@ -805,6 +828,21 @@ public func sos_process_quota_set(handle: UInt, kind: UInt,
 @export("sos_process_band_map")
 public func sos_process_band_map(handle: UInt, map: UInt) -> UInt {
     sos_syscall1(handle, ProcessOp.BandMap as UInt, map)
+}
+
+/// Grant a process the cores its threads may run on (spec §7): bit `n` of
+/// `mask` is core `n`, and `main` is the core its main thread runs on.
+/// Requires `ProcessRight.BandMap`, and the process must be `Created`: a
+/// launcher places its child between the create and the start, and the last
+/// call wins. A child started with none runs on the core of the thread that
+/// starts it, alone.
+///
+/// A process that is not `Created`, decided first, an empty mask, a bit for a
+/// core the board does not have, and a `main` outside the mask each terminate
+/// the caller.
+@export("sos_process_cores")
+public func sos_process_cores(handle: UInt, mask: UInt, main: UInt) -> UInt {
+    sos_syscall2(handle, ProcessOp.Cores as UInt, mask, main)
 }
 
 /// Register the two machine words at `addr` as the calling thread's section

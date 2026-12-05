@@ -22,6 +22,7 @@
 typedef unsigned int u32;
 
 u32 sos_syscall1(u32 handle, u32 op, u32 arg0);
+u32 sos_syscall2(u32 handle, u32 op, u32 arg0, u32 arg1);
 u32 sos_syscall3(u32 handle, u32 op, u32 arg0, u32 arg1, u32 arg2,
                  u32 *value_out);
 void probe_entry(u32 arg);
@@ -141,7 +142,7 @@ void _start(u32 boot) {
         say("SOS regs: thread create FAILED\n");
         shutdown(1);
     }
-    (void)sos_syscall1(exiter, THREAD_START, 0);
+    (void)sos_syscall2(exiter, THREAD_START, 0, 0);
     (void)sos_syscall3(exiter, THREAD_JOIN, 0, 0, 0, &code);
     // The last reference to the exited thread goes, and its slot, frame
     // included, is free for the probe.
@@ -156,7 +157,7 @@ void _start(u32 boot) {
         shutdown(1);
     }
     say("SOS regs: a thread fills all 64 registers, then starts the probe\n");
-    (void)sos_syscall1(filler, THREAD_START, 0);
+    (void)sos_syscall2(filler, THREAD_START, 0, 0);
     (void)sos_syscall3(filler, THREAD_JOIN, 0, 0, 0, &code);
     say("SOS regs: the root woke, which nothing should make it do\n");
     shutdown(1);

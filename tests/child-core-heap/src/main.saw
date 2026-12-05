@@ -1,0 +1,177 @@
+// The runtime's heaps under two cores at once (spec §7): two threads of one
+// process, A on core 0 and B on core 1, allocate and free through the global
+// allocator together. The launcher (`heapkit`, `Case.Cores`) places the child
+// on both cores twice: first with its arena alone (`ARENA_SIZE` in its linker
+// scripts), then with a default heap over a pool, which the global allocator
+// asks first and which grows, one core's growth landing while the other core
+// allocates. The kernel arms no tick, and the threads wait for each other by
+// spinning on words they write:
+//
+//   1. each takes `BLOCKS` blocks of `ASK` bytes and fills each with its own
+//      marker;
+//   2. once both have filled theirs, each checks its own: a block the
+//      allocator handed to both lost one marker to the other's;
+//   3. once both have checked, each frees the other's blocks.
+//
+// Each thread answers how many blocks it was refused and how many bytes had
+// lost their marker, and the initial thread prints the counts, which are
+// exact. Then it takes one block of half of what the heap holds (the arena's
+// size, or the pool heap's grown size): served without growing, it can only
+// come from the blocks both threads gave back.
+//
+//   SOS coreheap: cores 0 and 1, 300 blocks each, 0 refused, 0 lost
+//   SOS coreheap: half the heap came back, its size unchanged
+//
+// The allocators' contended acquisitions are printed and left out of the
+// expected text: how often the two cores met at a lock is the host's timing.
+
+import sos.{Heap, SosStatus, Thread, this_core}
+import sosmain
+
+extern "C" {
+    func __saw_rt_alloc(size: Int, align: Int) -> UnsafePointer<Int8>?
+    func __saw_rt_dealloc(ptr: UnsafePointer<Int8>, size: Int, align: Int)
+    func sos_arena_size() -> UInt
+    func sos_arena_contended() -> Int
+    func sos_heap_contended() -> Int
+}
+
+static BLOCKS: Int = 300
+static ASK: Int = 48
+static ALIGN: Int = 8
+
+static MARKERS: [UInt8; 2] = [0xA1, 0xB2]
+
+/// Every block's address, A's then B's. Each thread writes only its own half.
+unsafe static var BLOCK_AT: [UInt; 600] = [0; 600]
+
+/// Each thread's step, A's at 0 and B's at 1: 1 once it has filled its
+/// blocks, 2 once it has checked them.
+static STEP: [Atomic<Int>; 2]
+
+/// The core each thread ran on.
+static CORE: [Atomic<Int>; 2]
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK_A: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_B: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top_of(base: UInt) -> UInt {
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Result<Void, SosStatus> {
+    let a = try sosmain.context().process().thread_create(
+        run: works, arg: 0, stack_top: top_of(stack(0)))
+    let b = try sosmain.context().process().thread_create(
+        run: works, arg: 1, stack_top: top_of(stack(1)))
+    try a.start(core: 0)
+    try b.start(core: 1)
+    let answer_a = try a.join()
+    let answer_b = try b.join()
+    let refused = answer_a / 0x1_0000 + answer_b / 0x1_0000
+    let lost = answer_a % 0x1_0000 + answer_b % 0x1_0000
+    print("SOS coreheap: cores {} and {}, {} blocks each, {} refused, {} lost",
+          CORE[0].load(), CORE[1].load(), BLOCKS, refused, lost)
+    half_back()
+    print("SOS coreheap: contended arena={} heap={}", sos_arena_contended(),
+          sos_heap_contended())
+    return
+}
+
+func stack(i: Int) unsafe -> UInt {
+    if i == 0 {
+        return ((&var STACK_A) as UnsafePointer<UInt>) as UInt
+    }
+    ((&var STACK_B) as UnsafePointer<UInt>) as UInt
+}
+
+/// One thread's three steps. Answers its refused blocks times 0x1_0000 plus
+/// its bytes that lost their marker.
+func works(me: UInt) sync -> UInt {
+    steps(me as Int)
+}
+
+func steps(me: Int) unsafe sync -> UInt {
+    let other = 1 - me
+    CORE[me].store(this_core())
+    let first = me * BLOCKS
+    var refused: UInt = 0
+    var i = 0
+    while i < BLOCKS {
+        if let block = __saw_rt_alloc(ASK, ALIGN) {
+            BLOCK_AT[first + i] = block as UInt
+            fill(block as UInt, MARKERS[me])
+        } else {
+            refused = refused + 1
+        }
+        i = i + 1
+    }
+    STEP[me].store(1)
+    while STEP[other].load() < 1 {
+    }
+    var lost: UInt = 0
+    i = 0
+    while i < BLOCKS {
+        let at = BLOCK_AT[first + i]
+        if at != 0 {
+            lost = lost + unmarked(at, MARKERS[me])
+        }
+        i = i + 1
+    }
+    STEP[me].store(2)
+    while STEP[other].load() < 2 {
+    }
+    let theirs = other * BLOCKS
+    i = 0
+    while i < BLOCKS {
+        let at = BLOCK_AT[theirs + i]
+        if at != 0 {
+            __saw_rt_dealloc(at as UnsafePointer<Int8>, ASK, ALIGN)
+        }
+        i = i + 1
+    }
+    refused * 0x1_0000 + lost
+}
+
+func fill(at: UInt, marker: UInt8) unsafe sync {
+    var byte: UInt = 0
+    while byte < (ASK as UInt) {
+        UnsafeMemory<UInt8, Normal>(at + byte).write(marker)
+        byte = byte + 1
+    }
+}
+
+/// How many of the block's bytes no longer hold `marker`.
+func unmarked(at: UInt, marker: UInt8) unsafe sync -> UInt {
+    var lost: UInt = 0
+    var byte: UInt = 0
+    while byte < (ASK as UInt) {
+        if UnsafeMemory<UInt8, Normal>(at + byte).read() != marker {
+            lost = lost + 1
+        }
+        byte = byte + 1
+    }
+    lost
+}
+
+/// Take half of what the heap holds in one block: the default heap's grown
+/// size when it has a pool, else the arena's size. Served without the heap
+/// growing, it is made of what the threads gave back.
+func half_back() unsafe {
+    let heap = Heap<0>()
+    let before = heap.info().size
+    let half = if before != 0 { before / 2 } else { sos_arena_size() / 2 }
+    guard let block = __saw_rt_alloc(half as Int, ALIGN) else {
+        print("SOS coreheap: half the heap, {} bytes, was refused", half)
+        return
+    }
+    let after = heap.info().size
+    if after != before {
+        print("SOS coreheap: half the heap grew it from {} to {} bytes", before,
+              after)
+    } else {
+        print("SOS coreheap: half the heap came back, its size unchanged")
+    }
+    __saw_rt_dealloc(block, half as Int, ALIGN)
+}

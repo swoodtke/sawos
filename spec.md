@@ -1922,8 +1922,13 @@ its wait word instead (below, §7). Ops `Arm`/`Disarm`; rights `TimerRight.Arm`
   timeout that just expired is an ordinary race rather than a caller error.
 
 **One hardware timer, three customers.** Both machines have a single
-comparator, and the scheduler tick (§7), every armed Timer and every parked
-thread's deadline (below) want it. The
+comparator per core, and core 0's carries all three customers: core 0's
+scheduler tick (§7), every armed Timer and every parked thread's deadline
+(below), whichever core armed or parked them. Any core programs it, under the
+kernel lock, and its fire is core 0's; a wake it makes for a thread on
+another core reaches that core as any cross-core wake does (§7). Every other
+core's comparator carries that core's tick and nothing else
+(`hal.tick_set_deadline_ns`). The
 per-arch seam is absolute (`timer_now_ns()` + `timer_set_deadline_ns(at)`) — a
 periodic seam can express exactly one customer — and the tick's period lives
 in the arch-free kernel, where scheduler policy belongs. The kernel keeps every
@@ -2032,7 +2037,8 @@ of the process or its record.
 `GetStatus` (on `Wait`), `Death` (§8), `Start`, `BootHandleNext` (on
 `BootHandles`), `Give`, `Kill` (§8), `Stats`, `RestrictRights` and `Ceiling`
 (on `Stats`; both below). `QuotaSet` sets and `QuotaGet` (on `Stats`) reads the
-named process's quota rows (below). `BandMap` sets its band map (§7).
+named process's quota rows (below). `BandMap` sets its band map and `Cores`
+its cores (§7).
 `ProcessRight.Map` is the target-side right `MemoryOp.Map` and `IoMemoryOp.Map`
 spend (§2.5). Creating a process is not an op on this object:
 `ProcessCreate` is on System, because a process is a machine-wide resource
@@ -2252,6 +2258,16 @@ sets its own, and nobody sets a row once its process has started.
 
 **`BandMap`.** `BandMap(map)` sets the band map of a `Created` process (§7),
 on `ProcessRight.BandMap`, which the default set carries.
+
+**`Cores`.** `Cores(mask, main)` sets the cores a `Created` process's threads
+may run on, bit `n` of `mask` for core `n`, and the core its main thread runs
+on (§7), on `ProcessRight.BandMap`: both ops place the process. Its answers,
+in the order they are decided: a handle without the right is `AccessDenied`;
+a process that is not `Created` is the `BadState` fault; an empty mask, a bit
+for a core the board does not have, or a `main` outside the mask is the
+`BadArg` fault, and sets nothing. The last call before the start wins. A
+process started with no call runs on the core of the thread that makes its
+`Start`, alone, and its main thread runs there.
 
 **`Give` — the courier op.** `give(handle, tag:)` on the child's handle, gated
 by `ProcessRight.Give` there plus the universal `Transfer` right on the handle
@@ -3327,8 +3343,9 @@ have no field.
   per-kind table can grow into it, and every table stays below it.
   `THREAD_ID_OP` (`0xFFFB`), `LOCK_WAIT_OP` (`0xFFFA`), `LOCK_HAND_OFF_OP`
   (`0xFFF9`), `WAIT_WORD_OP` (`0xFFF8`), `THREAD_WAKE_OP` (`0xFFF7`),
-  `PARK_OP` (`0xFFF6`) and `SECTION_WORD_OP` (`0xFFF5`) continue the band on
-  the same terms (§7), and every table stays below the lowest of them.
+  `PARK_OP` (`0xFFF6`), `SECTION_WORD_OP` (`0xFFF5`) and `CORE_OP`
+  (`0xFFF4`) continue the band on the same terms (§7), and every table stays
+  below the lowest of them.
 
   **The typed tier spells every mask.** Every kind's rights enum is public in
   the `sos` module, because a keep mask is assembled from its bits at a mint, a
@@ -3867,6 +3884,7 @@ word it is looked up as every op is, and no kind's table reaches it.
 | `THREAD_WAKE_OP` | `0xFFF7` | wakes a thread of the caller's process by its ID (§7) |
 | `PARK_OP` | `0xFFF6` | parks the caller on nothing, until its deadline or a wake (§7) |
 | `SECTION_WORD_OP` | `0xFFF5` | registers the calling thread's section pair (§7) |
+| `CORE_OP` | `0xFFF4` | answers the core the caller is running on (§7) |
 
 `OP_BAND_FLOOR`, the number every per-object table stays below, is
 `SECTION_WORD_OP`'s. The numbers are not ABI (below).
@@ -4433,9 +4451,26 @@ arm their own.
   the incoming thread's process differs from the installed domain. On Profile B
   each process holds a persistent translation-table set, brought up to date when
   its grant record is edited, and the switch is one table-base write. A
-  same-process switch reloads nothing.
-- **Nothing runnable is idle or deadlock.** The kernel idles iff something
-  outside the thread set can still wake somebody — a bound interrupt line, an
+  same-process switch reloads nothing. An edit to the record of a process
+  whose domain another core holds marks that core's domain stale; the core
+  replays it before it next returns to user mode, and a fault it takes while
+  its domain is stale is retried after the replay and charged to nobody, so a
+  grant another core made (a map, a heap's growth) is reached on this core no
+  later than the first touch of its bytes. Nothing waits for the replay of a
+  grant. A removal (an unmap) narrows the domain, and the row's memory may go
+  to another process at once, so it is made in two passes. The first decides
+  the op and takes the row out of the record; when another core is running
+  the process's user code, the memory is held back in the calling thread's
+  slot, that core is sent its reschedule interrupt, and the thread waits
+  without the kernel lock (§9b) until each such core has installed a domain
+  since, which each core counts, or has left the process. The second pass
+  decides nothing: it gives the memory back and answers what the first
+  decided, so a row mapped at the same address meanwhile stays mapped. A
+  thread torn down while it waits gives the memory back in its teardown.
+- **Nothing runnable is idle or deadlock.** A core with nothing ready idles
+  while another core runs a thread or has one ready, since that thread can
+  wake one of its; otherwise the machine is idle iff something outside the
+  thread set can still wake somebody — a bound interrupt line, an
   armed Timer (an unarmed Timer is not one: it will never fire), or a thread
   parked with a deadline (below), which the clock will ready as it readies an
   armed Timer's waiter — and reports deadlock otherwise (§9). A thread parked
@@ -4445,7 +4480,9 @@ arm their own.
   tick is running. The test is made again whenever the idle finds nothing
   runnable after a delivery, so the last source going without waking anybody
   (a one-shot Timer that fires with nothing attached to it) is a deadlock at
-  that moment, not a sleep for good. A core idles outside the switch's call
+  that moment, not a sleep for good. A deadlock is the machine's, so the core
+  that finds it is the last one to have nothing to run. A core idles outside
+  the switch's call
   chain: the switch answers that the core has nothing to run, and the trap
   entry gives the kernel lock back and sleeps on the core's entry stack until
   an interrupt is pending, then takes the lock and makes one turn of the idle
@@ -4464,9 +4501,12 @@ arm their own.
   being a deadlock, and, when the Timer fires first, ends the child with
   `kill` (§8).
 - **The tick does not stop when the machine idles.** While nothing is runnable
-  the kernel keeps taking the tick, at the same period. A tick taken then has
-  no running thread to charge, so it raises no reschedule. Stopping the tick
-  while idle is not built (§11).
+  the kernel keeps taking the tick, at the same period. A tick taken then has no
+  running thread to charge, so it raises no reschedule. **The tick is per
+  core**, at one period: each core charges its own running thread from its own
+  comparator, core 0's armed before root's first entry and another core's when
+  it comes up, both only when the image asks for a tick (§2.6). Stopping the
+  tick while idle is not built (§11).
 
 - **A ready list per level and a one-byte ready bitmap.** Pick-next takes
   the head of the highest nonempty level: a table load and a pop, the
@@ -4485,9 +4525,10 @@ arm their own.
   below the running level never preempts.
 - **Bands, not levels.** A process names its threads' priorities by band,
   `enum Priority { Background, Low, Normal, High, Rt0, Rt1, Rt2, Rt3 }` in
-  the `sos` module, wire tags 0 to 7. `ThreadOp.Start` carries the band; a
-  tag past 7 is the `BadArg` fault, decided after the right and before the
-  thread's state. A process's first thread runs at `Normal`. No syscall
+  the `sos` module, wire tags 0 to 7. `ThreadOp.Start` carries the band, and
+  the thread's core as its second argument (below); a tag past 7 is the
+  `BadArg` fault, decided after the right and before the thread's state. A
+  process's first thread runs at `Normal`. No syscall
   accepts a system level from the process that will run at it, and no op
   tells a process its map.
 - **A band map per process, in the kernel.** Each process holds a map from
@@ -4962,17 +5003,15 @@ arm their own.
   lock waits and the output lock's among them (§10.1), and a wake made
   meanwhile is kept for the thread's next wakeable park. A thread starts with
   no word registered and its latch clear (§8).
-- **Nothing here assumes one core.** Today the kernel runs on one core
-  (below), and a wake's "set the latch, or end the park" and a park's
-  "check the latch, then park" are two kernel sections that cannot
-  interleave because the kernel runs with interrupts masked, and because
-  every kernel entry holds the one kernel lock (§9b), on one core or two.
-  The word is read only by its own thread's trap, on whichever core that
-  thread runs. A wake that readies a thread on another core raises that
-  core's reschedule flag and is to send its reschedule interrupt, which the
-  second core brings (§11). There, expiry rides core 0's comparator with every
-  Timer, so a core-1 thread's expiry is such a cross-core wake; when Timers
-  become per core, thread deadlines move with them.
+- **Nothing here assumes one core.** A wake's "set the latch, or end the
+  park" and a park's "check the latch, then park" are two kernel sections
+  that cannot interleave because the kernel runs with interrupts masked, and
+  because every kernel entry holds the one kernel lock (§9b), on one core or
+  two. The word is read only by its own thread's trap, on whichever core
+  that thread runs. A wake that readies a thread on another core tells that
+  core (below). Expiry rides core 0's comparator with every Timer (§2.6), so
+  a core-1 thread's expiry is such a cross-core wake; when Timers become per
+  core, thread deadlines move with them.
 - **The wait word's `sos` side.** The floor exports `sos_wait_word`,
   `sos_thread_wake` and `sos_park`. The runtime registers each thread's word
   as the thread enters its block, with the process's Clock once it holds one,
@@ -5004,25 +5043,77 @@ arm their own.
   at a time runs kernel code, and every kernel table is the lock holder's.
   The scheduler's state is per core: each core has its running thread, its
   slice and its reschedule flag, its own ready lists and bitmap, its tick's
-  next deadline, and its own idle. A thread's core is a field of its slot,
-  set at the thread's start from its process's, and the ready lists a thread
-  goes on, and a wake's preemption test, are its core's. A process's core is
-  its creator's. Threads of one process may run at once on different cores,
-  and nothing above relies on them not: placing a process's threads on one
-  core is policy, not a guarantee. A deadlock is machine-wide. **Built with
-  one core:** every board's kernel is built with `CORES` = 1, so the
-  per-core state has one entry and there is no other core to wake or stop;
-  a second core is not built (§11).
+  next deadline, and its own idle. The riscv32 `virt` board runs the kernel
+  on two harts; every other board, and riscv32's flat profile, on one.
+- **Core 0 brings the other cores up.** It releases each before it loads root
+  and waits for it to say it is up, holding the kernel lock, and prints
+  `SOS: core N up` before the console's handover. The wait has no bound: a
+  released core says it is up before it waits for the lock, so the wait ends,
+  and one that never starts hangs the boot. A released core sets up its own
+  interrupt sources, says it is up, waits for the lock, which the first entry to
+  user mode gives back, starts its tick and idles until a thread is placed on
+  it. Core 0 takes every device line and serves every Timer (§2.6, §9).
+- **A launcher grants a process its cores; each thread runs on one of
+  them.** `ProcessOp.Cores(mask, main)` between the create and the start
+  sets the process's set and its main thread's core (§2.7); unset, the set
+  is the core of the thread that makes the child's `Start`, alone, so an
+  image that places nothing runs every process where root runs, on core 0.
+  Root may run on every core, its main thread on core 0 (§12).
+  `ThreadOp.Start`'s second argument is the thread's core plus one, or 0 for
+  the starting thread's core, decided after the thread's and its process's
+  states: a core outside the process's set is the `BadArg` fault, and so is
+  a 0 from a starter whose own core is outside it, which a launcher starting
+  a thread in a child placed elsewhere must name. Every start passes the
+  argument: `sos`'s are two-argument calls, and `Thread.start(band:, core:)`
+  takes the core as an optional number. A started thread's core does not
+  change; moving one is not built (§11). Which core of its set a thread
+  runs on is the process's choice, and no protection. `CORE_OP`, made with
+  `NO_HANDLE`, answers the core the caller is running on at that trap
+  (`sos.this_core()`); it grants nothing and cannot fail.
+- **Threads of one process run at once.** A process whose set holds two
+  cores and whose threads are placed apart runs them at once, and nothing
+  above relies on them not: the section is preemption deferral, never
+  mutual exclusion, the inheritance lock's word changes only by
+  compare-and-swap on each side, and the runtime's heaps are under real
+  locks. A thread's core is a field of its slot, and the ready lists a
+  thread goes on, and a wake's preemption test, are its core's; nothing in
+  the scheduler keys on a process's core.
+- **A change on another core reaches it by its reschedule interrupt.** A
+  wake or a level change made on one core for a thread on another is
+  compared against that core's running thread: a ready thread above it, or
+  any thread made ready on an idle core, raises the core's reschedule flag
+  and sends its reschedule interrupt (riscv32's software interrupt), and the
+  core switches at its own user-return. A running thread on another core
+  whose level is lowered below a ready one there is told the same way. The
+  interrupt's service does nothing else; what it asks for is in the flag,
+  which the core reads under the lock, so a signal sent while it waits for
+  the lock or is about to sleep is never lost. A deadlock is machine-wide
+  (above).
 - **A panic stops every other core before it prints or takes any device
   back.** Every stop of the machine takes the console back first (§9a), and
   that first claims a stop word; a core that loses the claim, or finds it set
   while it waits for the kernel lock, sleeps idle or waits out a retry,
   acknowledges and parks for good. The winner signals each other core
   (`hal.stop_core`) and waits for its acknowledgement for a bounded time.
-  The signal is to be a stop interrupt the other core cannot mask, and the
-  core is to be held in reset where the board can do that; with one core
-  there is no other core to signal, and the kernel's panic path (§9a) relies
-  on that today.
+  On riscv32 the signal is the reschedule interrupt, which brings a core
+  running user code into the kernel, where its take of the lock finds the
+  word set; a core in the kernel acknowledges at its next take of the lock,
+  its idle loop's sleep, a preemption point (which parks it holding the
+  lock) or its wait for a retry. On a board of one core there is no other
+  core to signal. On a board that has one, the signal is to be a stop
+  interrupt the other core cannot mask, and the core is to be held in reset
+  where the board can do that.
+- **The stop's wait is the one bounded by the clock**, one millisecond per
+  core. A host that stalls the other core for longer lets the stop go on
+  without its acknowledgement, and the outcome is the same: the stop reads
+  nothing that core may be changing (its own registers, its own thread's
+  frame, the stop and acknowledgement words), the core can take the kernel
+  lock no more (every take polls the word), and it parks at its next entry,
+  sleep, preemption point or wait. What it can still do meanwhile is run the
+  user code it was running, or finish the kernel section it was in, so the
+  stop's own lines and status stand, and the late core's last writes are its
+  own. A core that stops the machine without the lock (a fault taken in its
+  lock spin, its sleep or its retry wait) runs the stop on its entry stack.
 
 ## 8. Thread & process lifecycle
 
@@ -5033,8 +5124,11 @@ image blob and the child's destination RAM — and returns a process with an
 address space, a recorded entry and stack, a pid (§2.7), and no thread.
 `ProcessOp.Start` (on the child's handle, gated by `ProcessRight.Start`) mints
 the first thread at that recorded entry and makes it runnable at the child's
-`Normal` band (§7); the caller keeps running unless that band's level is above
-its own. The ordering is the soundness argument for the launch flow: whatever a
+`Normal` band (§7), on the main core its launcher's `ProcessOp.Cores` named, or,
+with none, on the core of the thread making the start, which then becomes the
+child's one core (§7); the caller keeps running unless that band's level is
+above its own on the caller's core. The ordering is the soundness argument for
+the launch flow: whatever a
 launcher gives a child must be complete at its first instruction, and the start
 call is the barrier that makes a half-populated table unrepresentable — with no
 synchronization invented. The barrier covers threads too: a thread made through
@@ -5083,6 +5177,27 @@ handle carrying `ProcessRight.Kill` ("Kill", below), as well as by its own
 exit or fault or, never started, by the loss of its last name. `Exit` through
 another process's handle stays the `NotSelf` fault (§2.7): ending another
 process is the kill's, on a right of its own.
+
+**An end across cores.** No process is torn down while another core runs its
+user code, whatever ends it: its own exit, a fault the kernel raises against
+it or a trap of one of its threads, a kill, or a delivery's fault. Such an end
+is owed instead: the process is *doomed* with it (its kind, its code and, for
+root, the machine's status), the core running it is sent its reschedule
+interrupt, and the thread whose call or trap decided the end waits, without
+the kernel lock, until no other core runs the process (§9b). The first doom
+stands: a process already owed an end keeps that one and a later end of it
+records nothing, so its status word and every line about its death are the
+first end's. The lines an end writes as it is decided (an exit's code, a
+fault's reason, a panic's text, a trap's registers) are written by the end
+that is owed, and a delivery's fault line, which has no caller, as the end is
+made. A core never returns to a doomed process's user code and makes none of
+its calls: every take of the lock before a trap or a retry, and every return
+to user mode, asks whether the running thread's process is owed an end, and
+makes it there once no other core runs the process, or waits again. So the end
+is made by whichever core first holds the lock with the process off every
+other core, and a thread of it on the core that loses finds itself torn down.
+Two ends of one process made at once on two cores end it once. Root is never
+doomed: its end stops the machine, every other core with it.
 
 **A process can end itself as a panic.** `PANIC_OP`, made with `NO_HANDLE`
 in the handle register, ends the calling process as `Faulted` with the
@@ -5338,12 +5453,17 @@ death, its notification and its teardown holds for it.
   with that number reads as a killed one, as a root exiting with a fault's or a
   deadlock's number already reads as a fault or a deadlock.
 - **When it is done.** A kill of any process but root, whose kill stops the
-  machine (above), is complete when its call returns. The kernel runs on one
-  processor and takes no interrupt in kernel mode (§9), and the teardown has no
-  preemption point, so from the moment the status word is written until the call
-  returns no other thread runs and no interrupt is delivered. Nobody, the caller
-  included, can observe the target between alive and `Gone`, and a `GetStatus`
-  the caller makes next reads `Killed`. The ends the kill owes others are paid
+  machine (above), is complete when its call returns. The teardown runs under
+  the kernel lock (§9b), takes no interrupt in kernel mode (§9) and has no
+  preemption point, and no thread of the target runs user code while it runs
+  (below), so from the moment the status word is written until the call
+  returns no thread of the target runs and no other core enters the kernel.
+  Nobody, the caller included, can observe the target between alive and
+  `Gone`, and a `GetStatus` the caller makes next reads `Killed`. A target
+  another core is running is doomed with the kill (*An end across cores*,
+  above), and the call waits for that core and is made again: it answers `Ok`
+  once the end it owed is made, by either core, and `Revoked` when the target
+  was already owed another end, once that end is made. The ends the kill owes others are paid
   at the switch point its return passes, before any thread runs (above): the
   teardowns of the `Created` processes whose last name the target held (§2.7),
   and the end of any process one of whose parked threads the teardown answered
@@ -5360,13 +5480,20 @@ death, its notification and its teardown holds for it.
   or fault, a kill, the trap that drops a `Created` process's last name, or the
   trap or idle turn whose delivery found a parked thread's buffer gone, whose
   switch point pays that end (above). Every return to user mode passes a switch
-  point, so no end is pending when a kill is made, and on one processor the
-  caller's syscall is the only thing running. So there is no target exiting or
-  faulting "at the same instant": a kill finds its target `Created`, running or
-  `Gone`, and one that exited first is a `Gone` target.
+  point, so no end is pending when a kill is made but one another core holds
+  up, and the caller's syscall holds the kernel lock. So there is no target
+  exiting or faulting "at the same instant": a kill finds its target
+  `Created`, running, owed an end, or `Gone`, and one that exited first is a
+  `Gone` target. An end another core holds up is the only one pending: no
+  thread of that process runs meanwhile, and the kill finds the end it owes
+  already decided.
 - **No thread of the target is running.** The running thread is the caller's,
-  and a thread of the target runs only while the target is the caller, which is
-  the `NotSelf` fault above. Each of its other threads is inert (made and not
+  and a thread of the target runs on this core only while the target is the
+  caller, which is the `NotSelf` fault above; one another core runs holds the
+  teardown up until that core has entered the kernel (above). One another core
+  saved at its trap and has not yet run in the kernel is torn down as it
+  waits for the lock, and that core finds it gone when it takes the lock and
+  runs what is next (§9b). Each of its other threads is inert (made and not
   started), ready, blocked or parked, or has exited, and the teardown treats
   each as it does at an exit or a fault (§2.10's order). A ready thread comes
   off the ready lists, and every other process's ready threads stay. A thread
@@ -5668,9 +5795,9 @@ nothing to the console but what a stop of the machine writes.
   then takes the console back.
 - **The takeover relies on the other cores being stopped.** Nothing else
   runs while the kernel panics: the stop stops every other core first (§7),
-  today every board's kernel runs on one core, and on the ESP32-S3 the second
-  core is held in reset with its clock gated on the part and polls ROM code
-  on the emulator.
+  and on the ESP32-S3, whose kernel runs on one core, the second core is held
+  in reset with its clock gated on the part and polls ROM code on the
+  emulator.
 
 ## 9b. Kernel sync primitives: the kernel lock
 
@@ -5698,11 +5825,14 @@ nothing to the console but what a stop of the machine writes.
      whole. Nothing to run: the core gives the lock back, sleeps until an
      interrupt is pending, touching only its own registers, takes the lock,
      and makes one turn of the idle loop on the full stack (§7), whose answer
-     comes back here. The syscall must wait for another core (a kill of a
-     process another core is running, which tears down nothing while that
-     core runs it): the core gives the lock back, waits until no other core
-     publishes that process, takes the lock, and makes the syscall again from
-     the frame, which counts no second trap and decides from scratch.
+     comes back here. The running thread must wait for another core: an end
+     of a process another core is running, which tears down nothing while
+     that core runs it (§8), or a removal from a domain another core runs
+     (§7). The core gives the lock back, waits until no other core publishes
+     that process (for a removal, until each that did has installed a domain
+     since), takes the lock, and goes on with the running thread, counting no
+     second trap: it makes the end now owed, or completes the removal, or
+     makes the syscall again from the frame, which decides from scratch.
   So the full stack is used only by the lock's holder and is empty at every
   give, and no core waits for another with frames on it. A resume made from
   deep in the kernel (after a death, `hal.resume_frame`) goes to step 3 and
@@ -6082,10 +6212,15 @@ included, beside the build-emitted region table and its kind column (§5.6,
 - **Thread waitability** (§8). Attaching a thread is a `NotWaitable` fault. A
   supervisor learns a child died by reading `get_status` through the handle it
   holds, or by being woken through an attachment on the same handle.
-- **A second core** (§7). The kernel lock, the entry stacks, the per-core
-  state and the stop word are built, with one core on every board. Starting
-  another core, the reschedule interrupt between cores, a tick per core,
-  placing a process on a core, and the stop's signal are not.
+- **The second core beyond riscv32** (§7). riscv32's `virt` board runs
+  two harts, with placement, the reschedule interrupt and a tick per core.
+  Not built: the ESP32-S3's and arm64's second core; a kill of a process
+  another core runs that waits for it, a stop that waits for the other
+  core's acknowledgement, and an unmap or revocation that waits for the
+  other core's replay before its memory is reused; Timers and device lines
+  on other cores than core 0; moving a started thread to another core of its
+  set, and placement the kernel chooses; and a cap on which cores a launcher
+  may grant.
 - **`HandlerGroup`** (§10.2): userspace runtime work; a process wires a Waiter
   by hand.
 - **The thread gate** (§10.1). A `Channel.receive` made in thread context,
@@ -6178,7 +6313,8 @@ included, beside the build-emitted region table and its kind column (§5.6,
 - An allocation is never cut (§2.5), so the parts of
   one buffer are released together, and an allocation minted at boot (a
   child's image or destination) returns its bytes to no pool when it frees.
-- The kernel runs on one core of every board (§7).
+- The kernel runs on one core of every board but riscv32's `virt`, on two
+  (§7).
 
 **The plan.** The standing tail, each item specified in its own section: the
 namespace and its path-attached acceptor object (§2.1), thread waitability
@@ -6206,7 +6342,9 @@ reserved.
   `SystemRight.ProcessCreate` (§7); root's memory — the RAM pools and
   allocations and the device windows the region table names (§2.5); and the
   authority to bind interrupt lines. Root's band map applies verbatim from its
-  image, and root may grant any level up to 7 (§7). Two of these are rights
+  image, and root may grant any level up to 7 (§7). Root may run on every
+  core the board has, its main thread on core 0, where the kernel boots, and
+  may grant a child any of them (§7). Two of these are rights
   rather than objects, both bits on the System handle: binding a line is
   `SystemRight.InterruptBind` rather than a root IRQ table root is given, and
   the launch capability is `SystemRight.ProcessCreate`. **The set is one
@@ -6334,7 +6472,9 @@ reserved.
   (`root/`), the builder also writes the module `imageplan`, in the types of
   `bootplan`: for each child, the tags of its image and destination rows, its
   quota rows, its band map (the packed word `BandMap` takes: the simple map,
-  or the full map its declaration's `bands = "full"` asks for), the rights word
+  or the full map its declaration's `bands = "full"` asks for), its cores (the
+  core set and the main thread's core its declaration's `cores` and `core`
+  ask for, or none), the rights word
   each of its ceilings is narrowed to (the declaration's `[ceilings]` word, or
   every right but the opt-in `Physical` without one, intersected with its
   image's `ceilings` for the kind; a word for every kind whose result is not
@@ -6546,9 +6686,13 @@ reserved.
   created process has: `bands = "full"` asks for the identity map, and the
   builder refuses a process with the full map that is a declared client of one
   with the simple map, since a client's `Normal` level may not be above its
-  server's (the two stock maps both put `Normal` at 2, so the rule guards a
-  map a launcher writes itself), and a child whose image header states a band map, which only
-  root's is read from. It narrows each of the child's rights ceilings (§2.7,
+  server's (the two stock maps both put `Normal` at 2, so the rule guards a map
+  a launcher writes itself), and a child whose image header states a band map,
+  which only root's is read from. It grants the cores its declaration's `cores`
+  and `core` give (§7, `Cores`) after the band map; a process that states none
+  is granted none and runs on the launcher's core, and the builder refuses a
+  declaration naming a core its board does not have. It narrows each of the
+  child's rights ceilings (§2.7,
   `RestrictRights`) to its declaration's `[ceilings]`, when it has one, and
   otherwise to every right but the opt-in `Physical`, each intersected with the
   image's `ceilings` for the kind (below), after the quota rows and the band

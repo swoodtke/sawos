@@ -86,10 +86,11 @@ KERNEL_STACK_SIZE = 64K;
  * context, then waits for the kernel lock, sleeps while the core is idle and
  * waits out a retry on it (`kcore.cpu`); the kernel itself runs on the boot
  * stack above, which only the lock's holder uses. ENTRY_STACKS is how many
- * there are, one per core: `CORES` in the board's `lib.saw`. The stack-depth
+ * there are, one per core: `ENTRY_STACKS` in the board's `lib.saw`, which is
+ * its `CORES`. `boot.S` parks a hart past them for good. The stack-depth
  * report (`kcore.stackdepth`) holds the size to the deepest use. */
 ENTRY_STACK_SIZE = 1K;
-ENTRY_STACKS = 1;
+ENTRY_STACKS = 2;
 
 MEMORY {
     RAM (rwxa) : ORIGIN = 0x80000000, LENGTH = 128M

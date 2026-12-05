@@ -1,0 +1,1114 @@
+//! The cross-core cases (spec §7, §8): kills, ends and removals made on one
+//! core while the process they end or narrow runs on the other, and the
+//! shared objects two cores use at once.
+//!
+//! Each root is a `main` that calls one round here; `core-across` is the
+//! child they launch, whose role (the bits of an Event under `TAG_ROLE`) says
+//! what `child` does. The kernels these cases boot arm no tick, so a thread
+//! that spins keeps its core, every switch is one a thread makes, and every
+//! ordering across the cores waits on what the other side does, never on the
+//! clock: on one core each case times out.
+//!
+//! Root's main thread runs on core 0. A child placed on {1} runs there alone,
+//! and one placed on {0, 1} runs its main thread on core 0 and starts a
+//! sibling on core 1.
+
+import sos.{AllocateFrom, BootSet, Event, EventMode, Lock, MapAccess,
+            Memory, PipeInlet, PipeInletRight, Pool, Process, QuotaKind,
+            Section, SosStatus, SystemRight, Waiter, this_core,
+            PIPE_BODY_BYTES}
+import pktring.{Endpoint, Layout, RingError, SharedWindow}
+import sosmain
+
+// =============================================================================
+// The boot set and the child's records
+// =============================================================================
+
+static TAG_IMAGE: UInt = 0
+static TAG_RAM: UInt = 1
+/// The first pool row after one child's two rows.
+static TAG_POOL_ONE: UInt = 2
+
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 40
+static TAG_READY: UInt = 41
+static TAG_GO: UInt = 42
+static TAG_ROW: UInt = 43
+static TAG_POOL: UInt = 44
+static TAG_RING: UInt = 45
+/// `child-two-deliveries`' records: its calls' ring, and the Event it
+/// signals once both calls' records are rewritten.
+static TAG_CALL_INLET: UInt = 46
+static TAG_CALL_EVENT: UInt = 47
+
+static KEY_DEATH: UInt = 6
+static KEY_READY: UInt = 7
+static KEY_GO: UInt = 8
+
+static ROLE_SPIN: UInt = 1
+static ROLE_TRAP: UInt = 2
+static ROLE_EXIT_ON_GO: UInt = 3
+static ROLE_EXIT_SIBLING: UInt = 4
+static ROLE_FAULT_SIBLING: UInt = 5
+static ROLE_CLEAN: UInt = 6
+static ROLE_TWO_ENDS: UInt = 7
+static ROLE_GROW: UInt = 8
+static ROLE_READER: UInt = 9
+static ROLE_REMAP: UInt = 10
+static ROLE_RING_SERVER: UInt = 11
+static ROLE_TRAP_BARE: UInt = 12
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// The code a kill passes: the status word's low half reads it.
+static KILL_CODE: UInt = 0x2A
+
+/// `Killed` (3) in a status word's high half.
+static KILLED: UInt = 3 << 16
+
+/// `Exited` (1) in a status word's high half.
+static EXITED: UInt = 1 << 16
+
+/// What `exit_sibling` exits with.
+static SIBLING_EXIT: UInt = 5
+
+/// What `exit_on_go` exits with.
+static GO_EXIT: UInt = 7
+
+/// The word a first child's spinner keeps storing, which a second child in
+/// the same memory must never read.
+static PATTERN: Int = 0x5A5A_1234
+
+/// What the reader exits with if it reads root's pattern through a row that
+/// was unmapped.
+static SAW_PATTERN: UInt = 9
+
+/// The bytes each growth, and the first allocation, add.
+static STEP: UInt = 0x40
+
+/// How many growths `grow` makes.
+static GROWTHS: Int = 32
+
+/// How many kills `kill_trap` makes.
+static KILL_ROUNDS: Int = 64
+
+/// How many times `clean` reads the word a dead sibling stored.
+static CLEAN_READS: Int = 200_000
+
+/// How many rounds each thread of `lock_churn`, `section` and `lock` makes.
+static CHURN_ROUNDS: Int = 1000
+static SECTION_ROUNDS: Int = 32
+static LOCK_ROUNDS: Int = 2000
+
+/// How many packets cross the ring each way.
+static PACKETS: UInt32 = 2000
+
+// =============================================================================
+// Stacks and shared words
+// =============================================================================
+
+static STACK_WORDS: Int = 1024
+static STACKS: Int = 2
+unsafe static var STACK: [UInt; STACK_WORDS * STACKS] = (
+    [0; STACK_WORDS * STACKS])
+
+/// The top of stack `i`.
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+/// Words one thread stores and the other reads: a first child's pattern,
+/// a count of arrivals, a growth's round and its acknowledgement, and a
+/// remap round's two marks.
+static SCRATCH: Atomic<Int>
+static ARRIVED: Atomic<Int>
+static PUBLISHED: Atomic<Int>
+static ACKED: Atomic<Int>
+static FLAG: Atomic<Int>
+static DONE: Atomic<Int>
+
+/// The section round's and the lock round's counts.
+static B_ROUNDS: Atomic<Int>
+static A_INSIDE: Atomic<Int>
+unsafe static var COUNTER: Int = 0
+static LOCK: Lock
+
+/// The Waiter a section round's B parks on, by address.
+unsafe static var B_WAITER: UInt = 0
+
+/// The Event a section round's A signals, by address.
+unsafe static var GO_B: UInt = 0
+
+/// The Event each churn thread signals once a round, by address.
+unsafe static var CHURN_EVENT: UInt = 0
+
+/// The allocation a remap round maps twice, by address.
+unsafe static var REMAP_MEMORY: UInt = 0
+
+// =============================================================================
+// The launcher's steps
+// =============================================================================
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS corekit: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS corekit: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+func take_pool(set: &var BootSet, tag: UInt) -> Pool {
+    guard var record = set.take(tag) else {
+        panic("SOS corekit: no record under tag {}", tag)
+    }
+    guard let pool = record.take_pool() else {
+        panic("SOS corekit: the record under tag {} is no Pool", tag)
+    }
+    move pool
+}
+
+func take_event(set: &var BootSet, tag: UInt) -> Event {
+    guard var record = set.take(tag) else {
+        panic("SOS corekit: no record under tag {}", tag)
+    }
+    guard let event = record.take_event() else {
+        panic("SOS corekit: the record under tag {} is no Event", tag)
+    }
+    move event
+}
+
+/// A child on the cores `mask`, its main thread on `main`, in `role`.
+func child(img: &Memory, ram: &Memory, mask: UInt8, main: Int,
+           role: UInt) -> Result<Process, SosStatus> {
+    let c = try sosmain.context().system().process_create(image: &img,
+                                                         memory: &ram)
+    try c.cores(mask: mask, main: main)
+    let ev = try sosmain.context().process().event_create()
+    try ev.signal(bits: role)
+    try give_event(&c, move ev, TAG_ROLE)
+    return move c
+}
+
+func give_event(child: &Process, event: Event,
+                tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(event: move event, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_memory(child: &Process, memory: Memory,
+                 tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(memory: move memory, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_pool(child: &Process, pool: Pool,
+               tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(pool: move pool, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// Give `child` a System under `TAG_BOOT` and start it on it.
+func start(child: &Process) -> Result<Void, SosStatus> {
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    return
+}
+
+/// Give `child` an Event under `TAG_READY`, start it, and wait for its signal
+/// on that Event.
+func start_and_wait_ready(child: &Process) -> Result<Void, SosStatus> {
+    let ready = try sosmain.context().process().event_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &ready, key: KEY_READY)
+    try give_event(&child, try ready.mint(), TAG_READY)
+    try start(&child)
+    let _ = try waiter.wait()
+    return
+}
+
+/// Wait for `child`'s death and answer its status word.
+func ended(child: Process) -> Result<UInt, SosStatus> {
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    let _ = try waiter.wait()
+    child.get_status()
+}
+
+/// How a call came back, for a line.
+func answer(r: Result<Void, SosStatus>) -> String {
+    match r {
+        case Ok(_) -> "Ok",
+        case Err(e) -> {
+            if e == SosStatus.Revoked { "Revoked" } else { e.describe() }
+        },
+    }
+}
+
+// =============================================================================
+// The rounds
+// =============================================================================
+
+/// `core_kill`: a child on {1} spinning in user mode is killed from core 0.
+/// The kill dooms it and waits for core 1 to leave it; core 1 never returns
+/// to its user code, so the kill answers `Ok`, and the status reads `Killed`.
+/// A second kill finds it gone.
+public func kill() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let c = try child(&img, &ram, 2, 1, ROLE_SPIN)
+    try start_and_wait_ready(&c)
+    print("SOS corekill: the kill answered {}", answer(c.kill(code: KILL_CODE)))
+    print("SOS corekill: a second kill answered {}",
+          answer(c.kill(code: KILL_CODE)))
+    print("SOS corekill: the child ended status={}", try ended(move c))
+    return
+}
+
+/// `core_kill_trap`: `KILL_ROUNDS` children whose thread on core 1 loops on a
+/// syscall, each killed from core 0, so a kill often lands while that thread
+/// is between its entry and the kernel lock: core 1's running thread, which
+/// the teardown must leave to core 1. In every other round the thread is a
+/// bare one no handle names, which the teardown would otherwise free at once,
+/// beside a main thread parked on core 0.
+public func kill_trap() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    var round = 0
+    while round < KILL_ROUNDS {
+        let c = if round % 2 == 0 {
+            try child(&img, &ram, 2, 1, ROLE_TRAP)
+        } else {
+            try child(&img, &ram, 3, 0, ROLE_TRAP_BARE)
+        }
+        try start_and_wait_ready(&c)
+        let r = c.kill(code: KILL_CODE)
+        let status = try ended(move c)
+        if answer(r) != "Ok" || status != (KILLED | KILL_CODE) {
+            print("SOS corekilltrap: round {}: the kill answered {}, status={}",
+                  round, answer(r), status)
+            return
+        }
+        round = round + 1
+    }
+    print("SOS corekilltrap: {} kills answered Ok, and each child ended Killed",
+          KILL_ROUNDS)
+    return
+}
+
+/// `core_kill_busy`: a child on {1} whose thread traps and returns in a tight
+/// loop, so core 1 is in and out of the kernel lock for the whole kill.
+public func kill_busy() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let c = try child(&img, &ram, 2, 1, ROLE_TRAP)
+    try start_and_wait_ready(&c)
+    print("SOS corekillbusy: the kill answered {}",
+          answer(c.kill(code: KILL_CODE)))
+    print("SOS corekillbusy: the child ended status={}", try ended(move c))
+    return
+}
+
+/// `core_kill_exit`: a kill racing the victim's own exit. The child on {1}
+/// parks on `TAG_GO` and exits once woken; root signals it and kills at
+/// once. Whichever end comes first, the other finds the process ended, so
+/// the kill's answer and the status agree: `Ok` with `Killed`, or `Revoked`
+/// with the exit's code.
+public func kill_exit() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let c = try child(&img, &ram, 2, 1, ROLE_EXIT_ON_GO)
+    let go = try sosmain.context().process().event_create()
+    try give_event(&c, try go.mint(), TAG_GO)
+    try start_and_wait_ready(&c)
+    try go.signal(bits: 1)
+    let r = answer(c.kill(code: KILL_CODE))
+    let status = try ended(move c)
+    print("SOS corekillexit: the kill answered {}, the child ended status={}",
+          r, status)
+    let agree = ((r == "Ok" && status == (KILLED | KILL_CODE))
+                 || (r == "Revoked" && status == (EXITED | GO_EXIT)))
+    if agree {
+        print("SOS corekillexit: the answer and the status name one end")
+    }
+    return
+}
+
+/// `core_exit_sibling` and `core_fault_sibling`: a child on {0, 1} whose
+/// thread on core 0 ends the process, by its exit or by a fault, while its
+/// sibling stores `PATTERN` in a loop on core 1. Then a second child in the
+/// same memory, on core 0, clears the word and reads it: a sibling left
+/// running on core 1 would store it again.
+public func end_sibling(fault: Bool) -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let role = if fault { ROLE_FAULT_SIBLING } else { ROLE_EXIT_SIBLING }
+    let name = if fault { "corefaultsibling" } else { "coreexitsibling" }
+    let first = try child(&img, &ram, 3, 0, role)
+    try start(&first)
+    print("SOS {}: the first child ended status={}", name,
+          try ended(move first))
+    let second = try child(&img, &ram, 1, 0, ROLE_CLEAN)
+    try start(&second)
+    print("SOS {}: the second child ended status={}", name,
+          try ended(move second))
+    return
+}
+
+/// `core_two_ends`: a child's two threads, one on each core, end it with
+/// different codes at once. It ends once; which end won is printed.
+public func two_ends() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let c = try child(&img, &ram, 3, 0, ROLE_TWO_ENDS)
+    try start(&c)
+    print("SOS coretwoends: the child ended status={}", try ended(move c))
+    return
+}
+
+/// `doom_first_stands`: two of a child's calls are parked for room on a ring
+/// root filled, and the child has rewritten both records so that each resume
+/// owes it a different fault (`child-two-deliveries`). Root drops the ring's
+/// server end, which resumes both in that one trap: the process is owed
+/// `BadArg` by the first and `BadBuffer` by the second, and it ends with the
+/// first, which its status word and its fault line both name.
+public func two_deliveries() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let c = try sosmain.context().system().process_create(image: &img,
+                                                         memory: &ram)
+    let (inlet, outlet) = try sosmain.context().process().pipe_create()
+    let spare = try inlet.mint(rights: PipeInletRight.Post)
+    if try fill(&spare) == 0 {
+        print("SOS doomfirst: the ring took no message")
+        return
+    }
+    try c.give(inlet: move inlet, tag: TAG_CALL_INLET) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let rewritten = try sosmain.context().process().event_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &rewritten, key: KEY_READY)
+    try give_event(&c, try rewritten.mint(), TAG_CALL_EVENT)
+    try start(&c)
+    let _ = try waiter.wait()
+    let _ = move outlet
+    print("SOS doomfirst: the child ended status={}", try ended(move c))
+    return
+}
+
+/// Post empty messages through `inlet` until the ring is full, dropping each
+/// claim, and answer how many it took.
+func fill(inlet: &PipeInlet) -> Result<Int, SosStatus> {
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    var staged: Int = 0
+    while true {
+        match inlet.post(body: &body, len: 0) {
+            case Ok(claim) -> {
+                let _ = move claim
+                staged = staged + 1
+            },
+            case Err(why) -> {
+                if why == SosStatus.WouldBlock {
+                    return staged
+                }
+                return why
+            },
+        }
+    }
+    return staged
+}
+
+/// `core_map_grow`: a child on {0, 1} grows its own row on core 0 while its
+/// sibling on core 1 touches each growth's bytes.
+public func map_grow() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let c = try child(&img, &ram, 3, 0, ROLE_GROW)
+    try give_pool(&c, move pool, TAG_POOL)
+    try start(&c)
+    print("SOS coremapgrow: the child ended status={}", try ended(move c))
+    return
+}
+
+/// `core_unmap`: root, on core 0, unmaps a row of a child on {1} whose thread
+/// spins reading it. Root holds no other name on the row's memory, so the
+/// unmap is what frees it; the range comes back to root, which stores
+/// `PATTERN` there. The reader faults on its next read once the unmap has
+/// answered, and never reads root's pattern.
+public func unmap() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let c = try child(&img, &ram, 2, 1, ROLE_READER)
+    let mem = try pool.allocate(len: STEP)
+    let row = try c.map(memory: &mem, access: RW)
+    let row_base = try row.base()
+    let _ = move mem
+    let at = try sosmain.context().process().event_create()
+    try at.signal(bits: row_base)
+    try give_event(&c, move at, TAG_ROW)
+    try start_and_wait_ready(&c)
+    let r = answer(row.unmap())
+    print("SOS coreunmap: the unmap answered {}", r)
+    let again = try pool.allocate(len: STEP)
+    let mine = try sosmain.context().process().map(memory: &again, access: RW)
+    let base = try mine.base()
+    if base == row_base {
+        print("SOS coreunmap: the range came back, and root stores its pattern")
+    }
+    store_pattern(base)
+    print("SOS coreunmap: the reader ended status={}", try ended(move c))
+    return
+}
+
+func store_pattern(base: UInt) unsafe {
+    var at = base
+    while at < base + STEP {
+        UnsafeMemory<UInt32, Normal>(at).write(PATTERN as UInt32)
+        at = at + 4
+    }
+}
+
+/// `core_unmap_remap`: a child on {0, 1} unmaps its own row on core 0 while
+/// its sibling on core 1 maps the same memory again, at the same address.
+public func unmap_remap() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let c = try child(&img, &ram, 3, 0, ROLE_REMAP)
+    try give_pool(&c, move pool, TAG_POOL)
+    try start(&c)
+    print("SOS coreunmapremap: the child ended status={}", try ended(move c))
+    return
+}
+
+/// `core_lock_churn`: root's two threads, one on each core, make, signal,
+/// drain and release Events in a loop, and each signals one shared counting
+/// Event once a round. Every count is exact: the shared Event's sum, and the
+/// Event and handle quota back where they started.
+public func lock_churn() unsafe -> Result<Void, SosStatus> {
+    let shared = try sosmain.context().process().event_create(
+        mode: EventMode.SaturatingSum)
+    CHURN_EVENT = ((&shared) as UnsafePointer<Event>) as UInt
+    let events_before = try quota_used(QuotaKind.Event)
+    let handles_before = try quota_used(QuotaKind.Handle)
+    let a = try sosmain.context().process().thread_create(
+        run: churn, arg: 0, stack_top: top(0))
+    let b = try sosmain.context().process().thread_create(
+        run: churn, arg: 1, stack_top: top(1))
+    try a.start(core: 0)
+    try b.start(core: 1)
+    let ra = try a.join()
+    let rb = try b.join()
+    let _ = move a
+    let _ = move b
+    let sum = try shared.receive()
+    let events_after = try quota_used(QuotaKind.Event)
+    let handles_after = try quota_used(QuotaKind.Handle)
+    print("SOS corelockchurn: A on core {}, B on core {}, the shared sum={}",
+          ra, rb, sum)
+    if events_after == events_before && handles_after == handles_before {
+        print("SOS corelockchurn: the Event and handle quota came back")
+    }
+    return
+}
+
+/// How much of quota row `kind` root uses.
+func quota_used(kind: QuotaKind) -> Result<UInt, SosStatus> {
+    let row = try sosmain.context().process().quota_get(kind: kind)
+    return row.used as UInt
+}
+
+/// One churn thread: `CHURN_ROUNDS` Events made, signalled, drained and
+/// released, and one signal of the shared Event a round. Answers its core.
+func churn(arg: UInt) sync -> UInt {
+    churn_rounds()
+    this_core() as UInt
+}
+
+func churn_rounds() unsafe sync {
+    let shared = CHURN_EVENT as UnsafePointer<Event>
+    var i = 0
+    while i < CHURN_ROUNDS {
+        let e = try sosmain.context().process().event_create() catch {
+            panic("SOS corelockchurn: a create was refused: {}", error)
+        }
+        try e.signal(bits: 3) catch {
+            panic("SOS corelockchurn: a signal was refused: {}", error)
+        }
+        let got = try e.receive() catch {
+            panic("SOS corelockchurn: a receive was refused: {}", error)
+        }
+        if got != 3 {
+            panic("SOS corelockchurn: an Event drained {}", got)
+        }
+        try shared[0].signal(bits: 1) catch {
+            panic("SOS corelockchurn: the shared signal was refused: {}", error)
+        }
+        i = i + 1
+    }
+}
+
+/// `core_section`: root's thread A, on core 0, holds its section while its
+/// sibling B, on core 1, parks and is woken `SECTION_ROUNDS` times. A
+/// section is its own thread's: B's parks are no fault, and B runs on while
+/// A is inside.
+public func section() unsafe -> Result<Void, SosStatus> {
+
+    let go = try sosmain.context().process().event_create()
+    var waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &go, key: KEY_GO)
+    GO_B = ((&go) as UnsafePointer<Event>) as UInt
+    B_WAITER = ((&var waiter) as UnsafePointer<Waiter>) as UInt
+    let a = try sosmain.context().process().thread_create(
+        run: section_a, arg: 0, stack_top: top(0))
+    let b = try sosmain.context().process().thread_create(
+        run: section_b, arg: 0, stack_top: top(1))
+    try b.start(core: 1)
+    try a.start(core: 0)
+    let inside = try a.join()
+    let rounds = try b.join()
+    print("SOS coresection: B parked and ran {} times on core 1", rounds)
+    print("SOS coresection: A held its section on core 0, depth={}", inside)
+    return
+}
+
+/// A: enter the section, wake B a round at a time and wait for it to run,
+/// then leave. Answers the depth it held throughout.
+func section_a(arg: UInt) sync -> UInt {
+    section_a_rounds()
+}
+
+func section_a_rounds() unsafe sync -> UInt {
+    let go = GO_B as UnsafePointer<Event>
+    Section.enter()
+    A_INSIDE.store(1)
+    var round = 1
+    while round <= SECTION_ROUNDS {
+        try go[0].signal(bits: 1) catch {
+            panic("SOS coresection: A's signal was refused: {}", error)
+        }
+        while B_ROUNDS.load() < round {
+        }
+        round = round + 1
+    }
+    let inside = A_INSIDE.load() as UInt
+    Section.leave()
+    inside
+}
+
+/// B: park on A's signal `SECTION_ROUNDS` times, counting each wake. Answers
+/// the rounds.
+func section_b(arg: UInt) sync -> UInt {
+    section_b_rounds()
+}
+
+func section_b_rounds() unsafe sync -> UInt {
+    let waiter = B_WAITER as UnsafePointer<Waiter>
+    var round = 1
+    while round <= SECTION_ROUNDS {
+        let _ = try waiter[0].wait() catch {
+            panic("SOS coresection: B's wait was refused: {}", error)
+        }
+        if A_INSIDE.load() != 1 {
+            panic("SOS coresection: B ran with A outside its section")
+        }
+        B_ROUNDS.store(round)
+        round = round + 1
+    }
+    SECTION_ROUNDS as UInt
+}
+
+/// `core_lock`: root's two threads, one on each core, take one inheritance
+/// lock `LOCK_ROUNDS` times each and add to a plain count inside it.
+public func lock() unsafe -> Result<Void, SosStatus> {
+
+    let a = try sosmain.context().process().thread_create(
+        run: locker, arg: 0, stack_top: top(0))
+    let b = try sosmain.context().process().thread_create(
+        run: locker, arg: 1, stack_top: top(1))
+    try a.start(core: 0)
+    try b.start(core: 1)
+    let ra = try a.join()
+    let rb = try b.join()
+    print("SOS corelock: A on core {}, B on core {}, count={}", ra, rb, COUNTER)
+    return
+}
+
+func locker(arg: UInt) sync -> UInt {
+    lock_rounds()
+    this_core() as UInt
+}
+
+func lock_rounds() unsafe sync {
+    var i = 0
+    while i < LOCK_ROUNDS {
+        try LOCK.take() catch {
+            panic("SOS corelock: a take was refused: {}", error)
+        }
+        let was = COUNTER
+        var spin = 0
+        while spin < 16 {
+            spin = spin + 1
+        }
+        COUNTER = was + 1
+        LOCK.give()
+        i = i + 1
+    }
+}
+
+/// `pktring`: root, the ring's client, on core 0, and a child, its server,
+/// on {1}, share one Memory. The client sends `PACKETS` numbered packets and
+/// the server echoes each, both spinning on the ring with no doorbell.
+public func ring() unsafe -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let l = layout()
+    let mem = try pool.allocate(len: l.bytes())
+    let server = try child(&img, &ram, 2, 1, ROLE_RING_SERVER)
+    try give_memory(&server, try mem.mint(), TAG_RING)
+    // The client lays the ring out; the server attaches once it has.
+    let laid = try sosmain.context().process().event_create()
+    try give_event(&server, try laid.mint(), TAG_GO)
+    try start(&server)
+    let code = try ring_client(move mem, &laid)
+    let core = this_core()
+    let status = try ended(move server)
+    print("SOS pktring: the server ended status={}", status)
+    if code == 0 {
+        print("SOS pktring: root, on core {}, took {} echoes in order", core,
+              PACKETS)
+    }
+    return
+}
+
+/// Eight 64-byte slots each way.
+func layout() -> Layout {
+    try! Layout(slot_bytes: 64, to_server: 8, to_client: 8)
+}
+
+// =============================================================================
+// The child
+// =============================================================================
+
+/// The child's `main`: read the role and do it. Answers the exit code.
+public func child_main() unsafe -> Result<Int, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let role = try take_event(&var set, TAG_ROLE).receive()
+    if role == ROLE_SPIN {
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        spin_forever()
+    }
+    if role == ROLE_TRAP {
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        while true {
+            let _ = this_core()
+        }
+    }
+    if role == ROLE_TRAP_BARE {
+        let entry: FuncPointer<(UInt) sync -> Never> = trap_bare
+        let t = try sosmain.context().process().thread_create(
+            entry: entry.address(), stack_top: top(0), arg: 0)
+        try t.start(core: 1)
+        let _ = move t
+        let parked = try sosmain.context().process().event_create()
+        let waiter = try sosmain.context().process().waiter_create()
+        try waiter.add(event: &parked, key: KEY_GO)
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        let _ = try waiter.wait()
+        return 1
+    }
+    if role == ROLE_EXIT_ON_GO {
+        let go = take_event(&var set, TAG_GO)
+        let ready = take_event(&var set, TAG_READY)
+        let waiter = try sosmain.context().process().waiter_create()
+        try waiter.add(event: &go, key: KEY_GO)
+        try ready.signal(bits: 1)
+        let _ = try waiter.wait()
+        return GO_EXIT as Int
+    }
+    if role == ROLE_EXIT_SIBLING || role == ROLE_FAULT_SIBLING {
+        let t = try sosmain.context().process().thread_create(
+            run: store_pattern_forever, arg: 0, stack_top: top(0))
+        try t.start(core: 1)
+        while ARRIVED.load() == 0 {
+        }
+        if role == ROLE_FAULT_SIBLING {
+            UnsafeMemory<UInt32, Device>(0x10).write(1)
+        }
+        try sosmain.context().process().exit(status: SIBLING_EXIT)
+        return 1
+    }
+    if role == ROLE_CLEAN {
+        return clean()
+    }
+    if role == ROLE_TWO_ENDS {
+        let t = try sosmain.context().process().thread_create(
+            run: end_with, arg: 2, stack_top: top(0))
+        try t.start(core: 1)
+        let _ = end_with(1)
+        return 3
+    }
+    if role == ROLE_GROW {
+        return try grow(&var set)
+    }
+    if role == ROLE_READER {
+        let at = try take_event(&var set, TAG_ROW).receive()
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        while true {
+            if UnsafeMemory<UInt32, Device>(at).read() == PATTERN as UInt32 {
+                return SAW_PATTERN as Int
+            }
+        }
+    }
+    if role == ROLE_REMAP {
+        return try remap(&var set)
+    }
+    if role == ROLE_RING_SERVER {
+        return try ring_server(&var set)
+    }
+    print("SOS coreacross: no role {}", role)
+    return 1
+}
+
+/// A bare thread, which no handle names once its starter drops its own:
+/// loop on a syscall for good.
+func trap_bare(arg: UInt) sync -> Never {
+    while {
+        let _ = this_core()
+    }
+}
+
+/// Spin in user mode for good, with no syscall.
+func spin_forever() -> Never {
+    while {
+        let _ = SCRATCH.fetch_add(1)
+    }
+}
+
+/// A sibling: store `PATTERN` for good, saying first that it runs.
+func store_pattern_forever(arg: UInt) sync -> UInt {
+    let _ = ARRIVED.fetch_add(1)
+    while true {
+        SCRATCH.store(PATTERN)
+    }
+    0
+}
+
+/// The second child of an end round: clear the word the first child's
+/// sibling stored, then read it `CLEAN_READS` times.
+func clean() -> Int {
+    SCRATCH.store(0)
+    var i = 0
+    while i < CLEAN_READS {
+        if SCRATCH.load() == PATTERN {
+            print("SOS coreacross: the second child read the first's pattern")
+            return 9
+        }
+        i = i + 1
+    }
+    print("SOS coreacross: the second child never read the first's pattern")
+    0
+}
+
+/// One of two threads that end their process at once with `code`: each says
+/// it has arrived and waits for the other.
+func end_with(code: UInt) sync -> UInt {
+    let _ = ARRIVED.fetch_add(1)
+    while ARRIVED.load() < 2 {
+    }
+    let _ = sosmain.context().process().exit(status: code)
+    0
+}
+
+/// `grow`: allocate a step from the pool and map it, start the toucher on
+/// core 1, then grow the allocation and the row a step at a time, each time
+/// waiting for the toucher to have touched the new bytes.
+func grow(set: &var BootSet) unsafe -> Result<Int, SosStatus> {
+    let pool = take_pool(&var set, TAG_POOL)
+    let mem = try pool.allocate(len: STEP, from: AllocateFrom.Front)
+    let row = try sosmain.context().process().map(memory: &mem, access: RW)
+    let base = try row.base()
+    PUBLISHED.store(0)
+    let t = try sosmain.context().process().thread_create(
+        run: touch_growths, arg: base, stack_top: top(0))
+    try t.start(core: 1)
+    var round = 1
+    while round <= GROWTHS {
+        try mem.extend(len: STEP)
+        try row.grow(len: STEP)
+        PUBLISHED.store(round)
+        while ACKED.load() < round {
+        }
+        round = round + 1
+    }
+    let touched = try t.join()
+    print("SOS coreacross: core 1 touched {} growths with no fault", touched)
+    return 0
+}
+
+/// The toucher: for each growth, wait for its top and write and read back
+/// every word of the new bytes, with no syscall between. Answers the count.
+func touch_growths(base: UInt) sync -> UInt {
+    touch_rounds(base)
+}
+
+func touch_rounds(base: UInt) unsafe sync -> UInt {
+    var round = 1
+    var from = base + STEP
+    while round <= GROWTHS {
+        let to = base + STEP * ((round + 1) as UInt)
+        while PUBLISHED.load() < round {
+        }
+        var at = from
+        while at < to {
+            UnsafeMemory<UInt32, Normal>(at).write(at as UInt32)
+            if UnsafeMemory<UInt32, Normal>(at).read() != at as UInt32 {
+                panic("SOS coreacross: a growth's word did not hold")
+            }
+            at = at + 4
+        }
+        ACKED.store(round)
+        from = to
+        round = round + 1
+    }
+    GROWTHS as UInt
+}
+
+/// `remap`: map an allocation, then unmap the row on core 0 while the
+/// sibling on core 1 maps the same allocation again, which lands at the same
+/// address once the first row has left the record. The unmap answers `Ok`,
+/// and the new row stays mapped: both threads write and read it after.
+func remap(set: &var BootSet) unsafe -> Result<Int, SosStatus> {
+    let pool = take_pool(&var set, TAG_POOL)
+    let mem = try pool.allocate(len: STEP)
+    let row = try sosmain.context().process().map(memory: &mem, access: RW)
+    let base = try row.base()
+    REMAP_MEMORY = ((&mem) as UnsafePointer<Memory>) as UInt
+    let t = try sosmain.context().process().thread_create(
+        run: map_again, arg: base, stack_top: top(0))
+    try t.start(core: 1)
+    while ARRIVED.load() == 0 {
+    }
+    FLAG.store(1)
+    let r = answer(row.unmap())
+    DONE.store(1)
+    let order = try t.join()
+    UnsafeMemory<UInt32, Normal>(base).write(0x0C0C)
+    let held = UnsafeMemory<UInt32, Normal>(base + 4).read()
+    print("SOS coreacross: the unmap answered {}", r)
+    print("SOS coreacross: the new row stayed mapped: {}", held == 0x1C1C)
+    if order == 0 {
+        print("SOS coreacross: the map landed before the unmap answered")
+    } else {
+        print("SOS coreacross: the map landed after the unmap answered")
+    }
+    return 0
+}
+
+/// The sibling: say it runs, wait for the unmap to begin, and map the
+/// allocation until the map lands. Answers whether the unmap had answered
+/// when it did.
+func map_again(base: UInt) sync -> UInt {
+    map_rounds(base)
+}
+
+func map_rounds(base: UInt) unsafe sync -> UInt {
+    let mem = REMAP_MEMORY as UnsafePointer<Memory>
+    let _ = ARRIVED.fetch_add(1)
+    while FLAG.load() == 0 {
+    }
+    while true {
+        let again = try sosmain.context().process().map(memory: &mem[0],
+                                                        access: RW) catch {
+            if error == SosStatus.NoResource {
+                continue
+            }
+            panic("SOS coreacross: the second map was refused: {}", error)
+        }
+        let order = DONE.load() as UInt
+        let at = try again.base() catch {
+            panic("SOS coreacross: the second row's base: {}", error)
+        }
+        if at != base {
+            panic("SOS coreacross: the second row is at another address")
+        }
+        UnsafeMemory<UInt32, Normal>(base + 4).write(0x1C1C)
+        let _ = move again
+        return order
+    }
+    0
+}
+
+/// The ring's client: lay the ring out, say so, then send `PACKETS`
+/// numbered packets and check each echo.
+func ring_client(mem: Memory, laid: &Event) unsafe -> Result<Int, SosStatus> {
+    let row = try sosmain.context().process().map(memory: &mem, access: RW)
+    let base = try row.base()
+    var l = layout()
+    let window = try! SharedWindow(at: base as UnsafePointer<UInt32>,
+                                   len: try row.len(), layout: &l)
+    var end = Endpoint.client(move window, l)
+    try laid.signal(bits: 1)
+    var sent: UInt32 = 0
+    var echoed: UInt32 = 0
+    var out: [UInt8; 64] = [0; 64]
+    var back: [UInt8; 64] = [0; 64]
+    while echoed < PACKETS {
+        if sent < PACKETS {
+            put_number(&var out, sent)
+            match end.send(&out, 8) {
+                case Ok(_) -> {
+                    let _ = end.publish()
+                    sent = sent + 1
+                },
+                case Err(e) -> {
+                    if e != RingError.Full {
+                        print("SOS coreacross: the client's send: {}", e)
+                        return 2
+                    }
+                },
+            }
+        }
+        match end.poll() {
+            case Ok(_) -> {
+                while true {
+                    let len = try end.receive(&var back) catch {
+                        break
+                    }
+                    if len != 8 || get_number(&back) != echoed {
+                        print("SOS coreacross: echo {} came back as {}", echoed,
+                              get_number(&back))
+                        return 3
+                    }
+                    echoed = echoed + 1
+                }
+                let _ = end.release()
+            },
+            case Err(e) -> {
+                if e != RingError.Empty {
+                    print("SOS coreacross: the client's poll: {}", e)
+                    return 4
+                }
+            },
+        }
+    }
+    return 0
+}
+
+/// The ring's server: wait for the ring, then echo `PACKETS` packets,
+/// checking each is the next.
+func ring_server(set: &var BootSet) unsafe -> Result<Int, SosStatus> {
+    let mem = take_memory(&var set, TAG_RING)
+    let laid = take_event(&var set, TAG_GO)
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &laid, key: KEY_GO)
+    let _ = try waiter.wait()
+    let row = try sosmain.context().process().map(memory: &mem, access: RW)
+    let base = try row.base()
+    var l = layout()
+    let window = try! SharedWindow(at: base as UnsafePointer<UInt32>,
+                                   len: try row.len(), layout: &l)
+    var end = Endpoint.server(move window, l)
+    var taken: UInt32 = 0
+    var buf: [UInt8; 64] = [0; 64]
+    while taken < PACKETS {
+        match end.poll() {
+            case Ok(_) -> {
+                while true {
+                    let len = try end.receive(&var buf) catch {
+                        break
+                    }
+                    if len != 8 || get_number(&buf) != taken {
+                        print("SOS coreacross: packet {} came as {}", taken,
+                              get_number(&buf))
+                        return 3
+                    }
+                    let _ = end.release()
+                    while true {
+                        let _ = try end.send(&buf, 8) catch {
+                            if error == RingError.Full {
+                                continue
+                            }
+                            print("SOS coreacross: the server's send: {}",
+                                  error)
+                            return 2
+                        }
+                        break
+                    }
+                    let _ = end.publish()
+                    taken = taken + 1
+                }
+            },
+            case Err(e) -> {
+                if e != RingError.Empty {
+                    print("SOS coreacross: the server's poll: {}", e)
+                    return 4
+                }
+            },
+        }
+    }
+    return 0
+}
+
+func put_number(into: &var [UInt8; 64], n: UInt32) {
+    var i = 0
+    while i < 4 {
+        into[i] = ((n >> (8 * i)) & 0xFF) as UInt8
+        into[i + 4] = (((~n) >> (8 * i)) & 0xFF) as UInt8
+        i = i + 1
+    }
+}
+
+func get_number(from: &[UInt8; 64]) -> UInt32 {
+    var n: UInt32 = 0
+    var m: UInt32 = 0
+    var i = 0
+    while i < 4 {
+        n = n | ((from[i] as UInt32) << (8 * i))
+        m = m | ((from[i + 4] as UInt32) << (8 * i))
+        i = i + 1
+    }
+    if m != ~n {
+        return 0xFFFF_FFFF
+    }
+    n
+}

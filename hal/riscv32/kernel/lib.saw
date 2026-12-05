@@ -142,10 +142,15 @@ static FINISHER_PASS: UInt32 = 0x5555
 static FINISHER_FAIL: UInt = 0x3333
 static FAIL_CODE_SHIFT: Int = 16
 
-/// The core-local timer, whose comparator this hart's periodic tick comes from.
-/// The counter is at its own address rather than at an offset from the
-/// comparator: they are far apart in this block, so they are two views.
+/// The core-local interruptor: a software-interrupt word per hart, a
+/// comparator per hart, and the one counter they share. The counter is at its
+/// own address rather than at an offset from a comparator: they are far apart
+/// in this block, so they are separate views. Hart `h`'s word is at
+/// `MSIP_BASE + 4h` and its comparator at `TIMER_CMP_BASE + 8h`.
+static MSIP_BASE: UInt = 0x0200_0000
+static MSIP_STRIDE: UInt = 4
 static TIMER_CMP_BASE: UInt = 0x0200_4000
+static TIMER_CMP_STRIDE: UInt = 8
 static TIMER_COUNT_BASE: UInt = 0x0200_BFF8
 /// The board's timebase, as counter units per microsecond: 10 MHz on this
 /// machine (`timebase-frequency` in its device tree). No register holds it; it
@@ -158,8 +163,9 @@ static TIMER_UNITS_PER_US: UInt = 10
 static NS_PER_UNIT: UInt64 = 100
 
 /// The platform interrupt controller, in the four windows this kernel uses.
-/// The context is the one this hart takes interrupts in; the second context
-/// this board wires is for a privilege mode SOS does not run in.
+/// The context is hart 0's in machine mode, which takes every device line
+/// (spec §9): the other harts' contexts, and each hart's context for a
+/// privilege mode SOS does not run in, are left with every source disabled.
 static PLIC_PRIORITY_BASE: UInt = 0x0C00_0000
 static PLIC_ENABLE_BASE: UInt = 0x0C00_2000
 static PLIC_CONTEXT_BASE: UInt = 0x0C20_0000
@@ -273,14 +279,64 @@ extern "C" {
 // Cores
 // =============================================================================
 
-/// How many cores the kernel runs on: this board's harts it starts. `kcore`
-/// sizes its per-core state by it and reserves an entry stack for each
-/// (`ENTRY_STACKS` in the board script, which must agree).
-public static CORES: Int = 1
+/// How many cores the kernel runs on: this board's harts it starts, the
+/// emulator's `-smp 2`. `kcore` sizes its per-core state by it. A hart past
+/// them parks for good in `boot.S`.
+public static CORES: Int = 2
 
-/// Signal core `c` that the machine is stopping (`kcore.cpu`'s stop). One
-/// core: there is never another to signal.
-public func stop_core(c: Int) {
+/// How many entry stacks the board script reserves (`ENTRY_STACKS` in
+/// `virt.ld`, which must agree): one per core. The flat profile links the same
+/// script with one core, and leaves the second unused.
+public static ENTRY_STACKS: Int = 2
+
+/// Release hart `c`, which parks in `boot.S` until its software interrupt is
+/// raised, and make hart 0 ready for the other harts: its software interrupt,
+/// which they raise to reschedule it, and its timer, which carries every
+/// Timer they arm (spec §2.6), are enabled. A comparator nothing has
+/// programmed is set to never first, since it reads as already expired.
+/// Core 0 calls it under the kernel lock.
+public func start_core(c: Int) unsafe {
+    if (IRQ_CLASSES[0] & IRQ_CLASS_TIMER) == 0 {
+        MachineTimer(hart: 0).set_deadline(ns_to_units(UInt64.max))
+    }
+    irq_class_enable(IRQ_CLASS_TIMER | IRQ_CLASS_SOFTWARE)
+    ipi_send(c)
+}
+
+/// Set up this hart's own interrupt sources as it comes up, a hart other than
+/// 0: its comparator to never and its software interrupt lowered, then both
+/// classes enabled. Device lines stay hart 0's.
+public func core_init() unsafe {
+    let me = core_id()
+    MachineTimer(hart: me).set_deadline(ns_to_units(UInt64.max))
+    msip_at(me).write(0)
+    irq_class_enable(IRQ_CLASS_TIMER | IRQ_CLASS_SOFTWARE)
+}
+
+/// The reschedule interrupt's line: the software interrupt, a class of its
+/// own at the hart, so a number past the controller's sources.
+public static IRQ_IPI: UInt = 1025
+
+static_assert(IRQ_IPI > PLIC_MAX_SOURCE && IRQ_IPI != IRQ_TIMER,
+              "the reschedule line must not collide with another line")
+
+/// Raise hart `c`'s software interrupt. It stays raised until that hart's
+/// kernel completes it (`irq_complete`), so it is never lost to a hart that is
+/// waiting for the lock or about to sleep.
+public func ipi_send(c: Int) unsafe {
+    msip_at(c).write(1)
+}
+
+/// Hart `h`'s software-interrupt word.
+func msip_at(h: Int) unsafe -> UnsafeMemory<UInt32, Device> {
+    UnsafeMemory<UInt32, Device>(MSIP_BASE + (h as UInt) * MSIP_STRIDE)
+}
+
+/// Signal core `c` that the machine is stopping (`kcore.cpu`'s stop): its
+/// reschedule interrupt, which brings it into the kernel, where its take of
+/// the kernel lock finds the stop word set and parks it.
+public func stop_core(c: Int) unsafe {
+    ipi_send(c)
 }
 
 // =============================================================================
@@ -471,23 +527,24 @@ public static UNMAPPED_PROBE: UInt = 0x0000_0000
 // positions and the shadow is literally what gets written, while the C3's
 // matrix gates everything through one bit and makes them software tags.
 
-/// The class mask, staged here because the register it mirrors is written
-/// through a C leaf and reading it back would cost a second one. Compound
-/// global state on a serialization argument the compiler cannot see: its one
-/// writer, `irq_class_enable`, runs in the kernel under the kernel lock with
-/// interrupts masked (at bring-up and from `timer_set_deadline_ns`). It
-/// mirrors `mie`, a register each hart has of its own, so it is one word
-/// because the kernel runs on one hart (`CORES`).
-unsafe static var IRQ_CLASSES: UInt = 0
+/// The class mask of each hart, staged here because the register it mirrors
+/// is written through a C leaf and reading it back would cost a second one.
+/// Compound global state on a serialization argument the compiler cannot
+/// see: its one writer, `irq_class_enable`, runs in the kernel under the
+/// kernel lock with interrupts masked, and writes its own hart's word, since
+/// `mie` is a register each hart has of its own.
+unsafe static var IRQ_CLASSES: [UInt; CORES] = [0; CORES]
 
 /// Class bits, by their architectural positions.
+static IRQ_CLASS_SOFTWARE: UInt = 0x8       // bit 3
 static IRQ_CLASS_TIMER: UInt = 0x80         // bit 7
 static IRQ_CLASS_EXTERNAL: UInt = 0x800     // bit 11
 
 /// Let a class of interrupt reach this hart.
 func irq_class_enable(bit: UInt) unsafe {
-    IRQ_CLASSES = IRQ_CLASSES | bit
-    sos_mie_write(IRQ_CLASSES)
+    let me = core_id()
+    IRQ_CLASSES[me] = IRQ_CLASSES[me] | bit
+    sos_mie_write(IRQ_CLASSES[me])
 }
 
 // =============================================================================
@@ -526,15 +583,18 @@ struct TimerCountRegs {
     hi: ReadOnly<UInt32>,
 }
 
-/// The driver: this hart's comparator, and the counter it is compared against.
+/// The driver: one hart's comparator, and the counter it is compared against.
 struct MachineTimer {
     cmp: UnsafeMemory<TimerCmpRegs, Device>,
     count: UnsafeMemory<TimerCountRegs, Device>,
 }
 
 extension MachineTimer {
-    init() unsafe -> MachineTimer {
-        MachineTimer(cmp: UnsafeMemory<TimerCmpRegs, Device>(TIMER_CMP_BASE),
+    /// Hart `hart`'s comparator. Any hart may program any comparator: they are
+    /// ordinary memory-mapped registers.
+    init(hart: Int) unsafe -> MachineTimer {
+        MachineTimer(cmp: UnsafeMemory<TimerCmpRegs, Device>(
+                         TIMER_CMP_BASE + (hart as UInt) * TIMER_CMP_STRIDE),
                      count: UnsafeMemory<TimerCountRegs, Device>(TIMER_COUNT_BASE))
     }
 
@@ -608,16 +668,17 @@ func ns_to_units(ns: UInt64) -> UInt64 {
 /// what "now" is. Its epoch is the machine's power-on, which matches the
 /// Monotonic domain's contract: it never steps and never goes backwards.
 public func timer_now_ns() unsafe -> UInt64 {
-    MachineTimer().now() * NS_PER_UNIT
+    MachineTimer(hart: 0).now() * NS_PER_UNIT
 }
 
-/// Program the one hardware comparator to interrupt at `at_ns`.
+/// Program hart 0's comparator to interrupt at `at_ns`, from any hart.
 ///
-/// The machine has one comparator and three customers, the scheduler tick
-/// (spec §7), the Timer objects (§2) and the deadlines of parked threads (§7),
-/// so this seam takes an absolute deadline and nothing else. The kernel
-/// composes them arch-free by programming the earliest, and the HAL never
-/// needs to know which customer a deadline came from.
+/// That comparator has three customers, hart 0's scheduler tick (spec §7),
+/// the Timer objects (§2) and the deadlines of parked threads (§7), so this
+/// seam takes an absolute deadline and nothing else. The kernel composes them
+/// arch-free by programming the earliest, and the HAL never needs to know
+/// which customer a deadline came from. Every other hart's comparator carries
+/// its tick alone (`tick_set_deadline_ns`).
 ///
 /// A deadline already past fires as soon as interrupts are deliverable. A
 /// deadline of `UInt64.max` is the kernel's "never", and lands far enough out
@@ -627,13 +688,19 @@ public func timer_now_ns() unsafe -> UInt64 {
 /// what lets a kernel that armed no tick at boot still serve a Timer a process
 /// armed later.
 public func timer_set_deadline_ns(at_ns: UInt64) unsafe {
-    MachineTimer().set_deadline(ns_to_units(at_ns))
+    MachineTimer(hart: 0).set_deadline(ns_to_units(at_ns))
     irq_class_enable(IRQ_CLASS_TIMER)
 }
 
-/// Has the timer expired without a tick having been taken for it?
+/// Program this hart's own comparator, a hart other than 0, to interrupt at
+/// `at_ns`: its scheduler tick, which is all it carries.
+public func tick_set_deadline_ns(at_ns: UInt64) unsafe {
+    MachineTimer(hart: core_id()).set_deadline(ns_to_units(at_ns))
+}
+
+/// Has this hart's timer expired without a tick having been taken for it?
 public func timer_pending() unsafe -> Bool {
-    MachineTimer().expired()
+    MachineTimer(hart: core_id()).expired()
 }
 
 // =============================================================================
@@ -823,6 +890,9 @@ public func irq_claim(cause: UInt) unsafe -> UInt {
     if code == (InterruptCause.MachineTimer as UInt) {
         return IRQ_TIMER
     }
+    if code == (InterruptCause.MachineSoftware as UInt) {
+        return IRQ_IPI
+    }
     if code == (InterruptCause.MachineExternal as UInt) {
         return Plic().claim()
     }
@@ -832,9 +902,14 @@ public func irq_claim(cause: UInt) unsafe -> UInt {
 /// End of service for `line`.
 ///
 /// The timer has none: its line is lowered by programming the next deadline
-/// into the comparator, and this controller never saw it.
+/// into the comparator, and this controller never saw it. The reschedule
+/// interrupt is lowered here, by this hart's software-interrupt word.
 public func irq_complete(line: UInt) unsafe {
     if line == IRQ_TIMER {
+        return
+    }
+    if line == IRQ_IPI {
+        msip_at(core_id()).write(0)
         return
     }
     Plic().complete(line)
@@ -869,11 +944,22 @@ public func irq_line_valid(line: UInt) -> Bool {
 /// would make an idle kernel spin on a timer nobody started. Once something has
 /// programmed it, the kernel's "never" deadline keeps the same loop quiet
 /// without the gate's help.
+///
+/// The hart's timer and its software interrupt are its own, and are asked of
+/// every hart; the controller's context is hart 0's, which takes every device
+/// line, so only hart 0 asks it.
 public func irq_poll() unsafe -> UInt {
-    if (IRQ_CLASSES & IRQ_CLASS_TIMER) != 0 {
-        if MachineTimer().expired() {
+    let me = core_id()
+    if (IRQ_CLASSES[me] & IRQ_CLASS_TIMER) != 0 {
+        if MachineTimer(hart: me).expired() {
             return IRQ_TIMER
         }
+    }
+    if msip_at(me).read() != 0 {
+        return IRQ_IPI
+    }
+    if me != 0 {
+        return IRQ_NONE
     }
     Plic().claim()
 }

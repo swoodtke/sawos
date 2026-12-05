@@ -100,8 +100,10 @@ the register roles, the mode the frame resumes in — stays this file's.
 | `fp_trap(frame, cause) -> Bool` | Claim a trap as a thread's first use of floating point or SIMD, giving the thread its own state and answering true so the kernel resumes the same frame; false for any other trap. Always false here: there is no FPU. |
 | `fp_switch_out(frame)` / `fp_switch_in(frame)` | Save the outgoing thread's FP/SIMD state, and install the incoming thread's, at a switch. Empty here. |
 | `resume_frame(frame) -> Never` | Enter user mode in a saved context: the first entry, and a resume the kernel makes after a death with frames still on its stack. Every other one is `ktrap` answering the trap entry. It branches into the trap entry's handling of that answer, so `frame` may be 0, the idle sentinel. |
-| `CORES: Int` / `core_id() -> Int` / `stop_core(core)` | The cores the kernel runs on (1 here), this core's number (`mhartid`), and the signal a stop of the machine sends each other core (none: there is no other). `kcore` sizes its per-core state by `CORES`. |
-| `entry_stacks_bottom()` / `entry_stacks_top()` | The entry stacks' bounds, one `ENTRY_STACK_SIZE` stack per core from core 0's up, which `kcore.stackdepth` paints and measures. |
+| `CORES: Int` / `core_id() -> Int` / `stop_core(core)` | The cores the kernel runs on (2 here, the emulator's `-smp 2`; 1 on the flat profile), this core's number (`mhartid`), and the signal a stop of the machine sends each other core (its software interrupt, which brings it into the kernel, where its take of the lock finds the stop). `kcore` sizes its per-core state by `CORES`. |
+| `start_core(core)` / `core_init()` | Release a hart, which `boot.S` parks until its software interrupt is raised, and, on that hart as it comes up, set its own interrupt sources: its comparator to never, its software interrupt lowered, and both classes enabled. Releasing a hart enables hart 0's software interrupt and timer too. |
+| `ipi_send(core)` / `IRQ_IPI: UInt` | Raise a hart's software interrupt, the reschedule interrupt between cores, and the line its claim answers. It stays raised until the hart's own kernel completes it, so it is never lost to a hart waiting for the lock or about to sleep. |
+| `entry_stacks_bottom()` / `entry_stacks_top()` / `ENTRY_STACKS: Int` | The entry stacks' bounds, and how many the board script reserves: one `ENTRY_STACK_SIZE` stack per core from core 0's up, which `kcore.stackdepth` paints and measures. The flat profile links the same script with one core. |
 
 There is no `enter_user`: a context built in assembly and entered once has no
 storage a second thread could have. The loader and the harness kernels go
@@ -120,12 +122,13 @@ implements every row.
 | `intc_init()` | Bring the interrupt controller up with every line masked. |
 | `irq_unmask(line)` / `irq_mask(line)` | Let a line interrupt the kernel, or stop it. Masking is spec §9's mask-on-fire; the Interrupt object's ack is what unmasks. |
 | `irq_claim(cause) -> UInt` | Which line is being serviced, `IRQ_NONE` if none. Takes the cause because one profile answers the timer half out of it. |
-| `irq_poll() -> UInt` | The same question with no trap behind it — the idle path's half of the seam. Here it also has to check the timer by hand, because on this profile the timer is not one of the controller's sources; there it is `irq_claim` under a second name. |
+| `irq_poll() -> UInt` | The same question with no trap behind it — the idle path's half of the seam. Here it also has to check the hart's timer and software interrupt by hand, because on this profile neither is one of the controller's sources, and only hart 0 asks the controller, whose context is hart 0's; there it is `irq_claim` under a second name. |
 | `wait_for_irq()` | Park the core until an interrupt is pending. Both machines wake from this whether or not the current privilege level would take one, which is what the idle path needs — interrupts stay masked in kernel mode (see "Interrupts are masked in the kernel" below), so the kernel notices by polling rather than by trapping. |
 | `irq_line_valid(line) -> Bool` | Is this a line the board wires? What `System.InterruptBind` checks a caller's number against. The timer's line is excluded arch-free by the kernel instead, because "the tick is not for rent" is a policy rather than a fact about the board. |
 | `irq_complete(line)` | End of service for a line. |
 | `timer_now_ns() -> UInt64` | This machine's monotonic time in nanoseconds since the counter started. What a `Clock.now()` reads and what every deadline is measured against — one time source, so the two cannot disagree. |
-| `timer_set_deadline_ns(at_ns)` | Program the one comparator to interrupt at an absolute deadline. On both profiles this is also what lowers the timer's line, which is why the fire path calls it rather than acknowledging something. `UInt64.max` is the kernel's "never". Enables the timer interrupt every time — idempotent, and what lets a kernel that armed no tick still serve a Timer armed later. |
+| `timer_set_deadline_ns(at_ns)` | Program hart 0's comparator, from any hart, to interrupt at an absolute deadline: it carries hart 0's tick, every Timer and every parked deadline. On both profiles this is also what lowers the timer's line, which is why the fire path calls it rather than acknowledging something. `UInt64.max` is the kernel's "never". Enables the timer interrupt every time — idempotent, and what lets a kernel that armed no tick still serve a Timer armed later. |
+| `tick_set_deadline_ns(at_ns)` | Program this hart's own comparator, a hart other than 0, which carries its tick and nothing else. |
 | `timer_pending() -> Bool` | Has the timer come due without a fire having been taken for it? The masking case's evidence. |
 | `irq_raise_selftest_line() -> UInt` | Raise a line from software, for bring-up, and say which. Per-board because what a board can interrupt itself with is: here a real device, on Profile B a software-generated line. |
 
@@ -278,8 +281,10 @@ and they are compiled from one definition so they cannot skew.
   a split 64-bit counter needs on a 32-bit machine: a carry-safe read (the high
   half either side of the low one) and a write order that never leaves the
   comparator naming a deadline in the past (low half to all-ones first).
-- **One comparator, three customers.** The scheduler tick, the Timer objects
-  and the deadlines of parked threads share `mtimecmp`, and the sharing is the
+- **One comparator, three customers.** Hart 0's scheduler tick, the Timer
+  objects and the deadlines of parked threads share hart 0's `mtimecmp`
+  (`0x0200_4000`; hart `h`'s is 8 bytes further each, and its software
+  interrupt word at `0x0200_0000 + 4h`), and the sharing is the
   kernel's arithmetic, not this HAL's: the seam is `timer_now_ns()` +
   `timer_set_deadline_ns(at)` — a counter read and an absolute deadline — and
   `kernel/core/` programs the earliest deadline it owes anybody. What this

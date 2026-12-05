@@ -189,7 +189,12 @@ make sos-test-full   # the same with every case booted on riscv32-flat too
 ```
 
 **The suite's shape.** The full suite is riscv32 (the 32-bit target) and
-arm64 (the 64-bit one): every case boots on both. The other platforms run a
+arm64 (the 64-bit one): every case boots on both. riscv32 boots on two harts
+(`-smp 2`, the board's `cores`; multi-threaded TCG is this QEMU's default for
+the target, so each hart is a host thread of its own) and arm64 on one. A case
+that places nothing runs every process on core 0, as on one core, and its
+transcript is the same; the `core_*` cases, which place processes and threads
+on both cores, boot on riscv32 alone. The other platforms run a
 smoke, a named list in `tools/sos_runner.py` (`FLAT_SMOKE`, `S3_SMOKE`,
 `R8_SMOKE`; each list's comment says what it holds): one case through each
 hardware-specific path (boot, trap entry, a syscall on each object kind, IPC,
@@ -435,7 +440,15 @@ whose expiry has passed, so parking a launcher on a Timer orders nothing under
 a stalled host: the Timer can be expired at the wait, and the launcher never
 parks. An ordering a case needs is made true by waiting on what the other side
 does: attach the child's `Process` to the Waiter and wait for its death, wait
-on an Event or a message it sends, or yield on an image with no tick. There is
+on an Event or a message it sends, or yield on an image with no tick.
+**Across cores the rule is the same, and the clock orders nothing at all:** an
+ordering between two cores waits on what the other core's side does (a word in
+memory both share, an Event, a message, a death, a count the kernel keeps),
+never on time, and a thread that spins does so with the tick off, so on one
+core a case that needs both cores to progress times out rather than passes. A
+property only a stall could hide (that one core parked while the other still
+ran) may rest on a spin long enough to make it likely, so long as a stalled
+host can only make the case pass without testing it, never fail. There is
 one ready list per level, and every process is at one level unless its map
 says otherwise (every case's is, but the priority cases'). At one level a
 yield returns once every thread that was runnable at the yield has run until

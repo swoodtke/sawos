@@ -1,0 +1,189 @@
+// A placement the kernel refuses (spec §7). `ProcessOp.Cores`' answers are
+// decided in order, the right, the state, then the set, and each is a fault
+// of the process asking; so is `ThreadOp.Start` naming a core outside the
+// thread's process's set, and naming none from a thread outside it. Root
+// launches `core-child` once per refusal, on core 0, and waits for its death;
+// the kernel's line names the fault:
+//
+//   denied    through a handle without `BandMap`: `AccessDenied`, before the
+//             state, which would refuse it too
+//   state     through its own handle with the right: it has started, so
+//             `BadState`, before the set, which is good
+//   empty     an empty set for a grandchild it created: `BadArg`
+//   past      a core the board does not have: `BadArg`
+//   outside   a main core outside the set: `BadArg`
+//   astray    a thread of the child, whose set is {0}, started on core 1:
+//             `BadArg`
+//
+// and last, root itself: it places a child on {1} alone, which sends root the
+// top of a stack of its own and parks, makes a thread in the child there and
+// starts it naming no core. Root's thread runs on core 0, outside the
+// child's set, so the start is root's `BadArg` fault, which stops the machine.
+// A kernel that took the thread onto core 0 would print the line after it.
+//
+// The grandchildren are never started, and go with the child that made them.
+// The kernel arms no tick, and each line comes after what it waits for has
+// happened.
+
+import sos.{Process, Memory, Event, Waiter, BootSet, SosStatus, SystemRight}
+import sosmain
+
+static TAG_CHILD_IMAGE: UInt = 0
+static TAG_GRAND_IMAGE: UInt = 1
+static TAG_CHILD_RAM: UInt = 2
+static TAG_GRAND_RAM: UInt = 3
+
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 40
+static TAG_GO: UInt = 43
+static TAG_READY: UInt = 44
+static TAG_IMAGE: UInt = 45
+static TAG_RAM: UInt = 46
+
+static KEY_DEATH: UInt = 6
+static KEY_READY: UInt = 7
+
+static ROLE_DENIED: UInt = 6
+static ROLE_STATE: UInt = 7
+static ROLE_EMPTY: UInt = 8
+static ROLE_PAST: UInt = 9
+static ROLE_OUTSIDE: UInt = 10
+static ROLE_ASTRAY: UInt = 11
+static ROLE_STACK: UInt = 12
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.ProcessCreate
+                               | SystemRight.Transfer)
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_CHILD_IMAGE)
+    let grand_img = take_memory(&var set, TAG_GRAND_IMAGE)
+    let ram = take_memory(&var set, TAG_CHILD_RAM)
+    let grand_ram = take_memory(&var set, TAG_GRAND_RAM)
+    try refusal(&img, &ram, &grand_img, &grand_ram, "denied", ROLE_DENIED,
+                false)
+    try refusal(&img, &ram, &grand_img, &grand_ram, "state", ROLE_STATE, false)
+    try refusal(&img, &ram, &grand_img, &grand_ram, "empty", ROLE_EMPTY, true)
+    try refusal(&img, &ram, &grand_img, &grand_ram, "past", ROLE_PAST, true)
+    try refusal(&img, &ram, &grand_img, &grand_ram, "outside", ROLE_OUTSIDE,
+                true)
+    try refusal(&img, &ram, &grand_img, &grand_ram, "astray", ROLE_ASTRAY,
+                false)
+    try unplaced_start(&img, &ram)
+    print("SOS corerefused: root's start came back")
+    return
+}
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS corerefused: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS corerefused: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+/// A child on {0} that makes the refusal `role` names, given a grandchild's
+/// image and memory when it needs them, started and waited out.
+func refusal(img: &Memory, ram: &Memory, grand_img: &Memory,
+             grand_ram: &Memory, name: String, role: UInt,
+             grand: Bool) -> Result<Void, SosStatus> {
+    print("SOS corerefused: {}", name)
+    let child = try sosmain.context().system().process_create(image: &img,
+                                                             memory: &ram)
+    try child.cores(mask: 1, main: 0)
+    try tell(&child, TAG_ROLE, role)
+    if grand {
+        try give_memory(&child, &grand_img, TAG_IMAGE)
+        try give_memory(&child, &grand_ram, TAG_RAM)
+    }
+    try start(&child)
+    try ended(move child, name)
+}
+
+/// The last refusal, root's own: a thread of a child placed on {1}, started
+/// from core 0 naming no core.
+func unplaced_start(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
+    print("SOS corerefused: unplaced start")
+    let child = try sosmain.context().system().process_create(image: &img,
+                                                             memory: &ram)
+    try child.cores(mask: 2, main: 1)
+    try tell(&child, TAG_ROLE, ROLE_STACK)
+    let go = try sosmain.context().process().event_create()
+    try give_event(&child, try go.mint(), TAG_GO)
+    let ready = try sosmain.context().process().event_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &ready, key: KEY_READY)
+    try give_event(&child, try ready.mint(), TAG_READY)
+    try start(&child)
+    let wake = try waiter.wait()
+    let (_, what) = (move wake).open()
+    let stack_top = match what {
+        case Event(word) -> word,
+        case _ -> { panic("SOS corerefused: a wake that is no Event") },
+    }
+    let t = try child.thread_create(stack_top: stack_top, arg: 0)
+    print("SOS corerefused: from core 0, a thread of a child on \{1\}")
+    try t.start()
+    return
+}
+
+func give_memory(child: &Process, memory: &Memory,
+                 tag: UInt) -> Result<Void, SosStatus> {
+    let sibling = try memory.mint()
+    try child.give(memory: move sibling, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_event(child: &Process, event: Event,
+                tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(event: move event, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// Give `child` an Event that carries `value`, under `tag`.
+func tell(child: &Process, tag: UInt, value: UInt) -> Result<Void, SosStatus> {
+    let ev = try sosmain.context().process().event_create()
+    try ev.signal(bits: value)
+    try give_event(&child, move ev, tag)
+}
+
+/// Give `child` a System under `TAG_BOOT` and start it on it.
+func start(child: &Process) -> Result<Void, SosStatus> {
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    return
+}
+
+/// Wait for `child`'s death and print its status word.
+func ended(child: Process, name: String) -> Result<Void, SosStatus> {
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    let wake = try waiter.wait()
+    let (key, what) = (move wake).open()
+    match what {
+        case Process(status) -> {
+            if key != KEY_DEATH {
+                panic("SOS corerefused: a wake under key {}", key)
+            }
+            print("SOS corerefused: {} ended status={}", name, status)
+        },
+        case _ -> { panic("SOS corerefused: a wake that is no death") },
+    }
+    return
+}

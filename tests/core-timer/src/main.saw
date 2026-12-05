@@ -1,0 +1,75 @@
+// A Timer armed on core 1 (spec §2.6): core 0's comparator carries every
+// Timer, so its fire is core 0's, and the wake it makes for a thread on core 1
+// reaches that core by its reschedule interrupt. Root places `core-child` on
+// {1} alone in its `timer` role, which arms a one-shot Timer and waits on it
+// with nothing else to run: core 1 sleeps, and so does core 0, with root
+// parked on the child's death. The kernel arms no tick.
+//
+//   SOS corechild: timer: woke on core 1
+//   SOS coretimer: the child ended status=65536
+//
+// A kernel that programmed the arming core's comparator, or did not tell core
+// 1 of the wake, leaves the child asleep and the case times out.
+
+import sos.{Process, Memory, Event, BootSet, SosStatus, SystemRight}
+import sosmain
+
+static TAG_IMAGE: UInt = 0
+static TAG_RAM: UInt = 1
+
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 40
+
+static KEY_DEATH: UInt = 6
+
+static ROLE_TIMER: UInt = 5
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.ClockGet | SystemRight.Transfer)
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let c = try sosmain.context().system().process_create(image: &img,
+                                                         memory: &ram)
+    try c.cores(mask: 2, main: 1)
+    let role = try sosmain.context().process().event_create()
+    try role.signal(bits: ROLE_TIMER)
+    try c.give(event: move role, tag: TAG_ROLE) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try c.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(process: &c, key: KEY_DEATH)
+    try c.start(boot_tag: TAG_BOOT)
+    let wake = try waiter.wait()
+    let (key, what) = (move wake).open()
+    match what {
+        case Process(status) -> {
+            if key != KEY_DEATH {
+                panic("SOS coretimer: a wake under key {}", key)
+            }
+            print("SOS coretimer: the child ended status={}", status)
+        },
+        case _ -> { panic("SOS coretimer: a wake that is no death") },
+    }
+    return
+}
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS coretimer: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS coretimer: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}

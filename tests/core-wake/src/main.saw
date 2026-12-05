@@ -1,0 +1,156 @@
+// A wake on core 0 for a thread on core 1 (spec §7): the woken thread's core
+// is told by its reschedule interrupt. Root launches `core-child` twice,
+// placed on {1} alone with its bands at their own ranks, so `High` is above
+// `Normal`. The kernel arms no tick.
+//
+//   busy   the child's H, at `High`, parks on an Event and the child's main
+//          thread, at `Normal`, tells root so and spins until H has run.
+//          Root signals the Event from core 0: H is above the spinner on its
+//          core, and only the interrupt takes the processor from the spinner
+//   idle   the child's only thread calls root and parks for the answer in
+//          the same trap, so once root has the call core 1 is idle. Root
+//          answers from core 0, and only the interrupt wakes core 1
+//
+//   SOS corewake: busy: root signals from core 0
+//   SOS corechild: H woke on core 1
+//   SOS corechild: busy: the spinner saw H run on core 1
+//   SOS corewake: busy ended status=65536
+//   SOS corewake: idle: root answers from core 0
+//   SOS corechild: idle: the answer woke core 1
+//   SOS corewake: idle ended status=65536
+//
+// Without the interrupt the spinner keeps core 1 and core 1 sleeps on, and
+// the case times out.
+
+import sos.{Process, Memory, Event, BootSet, PipeInlet, PipeOutlet, SosStatus,
+            SystemRight, this_core, PIPE_BODY_BYTES}
+import sosmain
+
+static TAG_IMAGE: UInt = 0
+static TAG_RAM: UInt = 1
+
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 40
+static TAG_GO: UInt = 43
+static TAG_READY: UInt = 44
+static TAG_INLET: UInt = 47
+
+static KEY_DEATH: UInt = 6
+static KEY_READY: UInt = 7
+static KEY_CALL: UInt = 8
+
+static ROLE_BUSY: UInt = 3
+static ROLE_IDLE: UInt = 4
+
+/// Every band at the level of its own rank.
+static FULL_MAP: UInt32 = 0x7654_3210
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    try busy(&img, &ram)
+    try idle(&img, &ram)
+    return
+}
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS corewake: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS corewake: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+/// A child on {1} alone with the full map, in `role`.
+func child(img: &Memory, ram: &Memory,
+           role: UInt) -> Result<Process, SosStatus> {
+    let c = try sosmain.context().system().process_create(image: &img,
+                                                         memory: &ram)
+    try c.cores(mask: 2, main: 1)
+    try c.band_map(map: FULL_MAP)
+    let ev = try sosmain.context().process().event_create()
+    try ev.signal(bits: role)
+    try give_event(&c, move ev, TAG_ROLE)
+    return move c
+}
+
+func busy(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
+    let c = try child(&img, &ram, ROLE_BUSY)
+    let go = try sosmain.context().process().event_create()
+    try give_event(&c, try go.mint(), TAG_GO)
+    let ready = try sosmain.context().process().event_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &ready, key: KEY_READY)
+    try give_event(&c, try ready.mint(), TAG_READY)
+    try start(&c)
+    let _ = try waiter.wait()
+    print("SOS corewake: busy: root signals from core {}", this_core())
+    try go.signal(bits: 1)
+    try ended(move c, "busy")
+}
+
+func idle(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
+    let c = try child(&img, &ram, ROLE_IDLE)
+    let (inlet, outlet) = try sosmain.context().process().pipe_create()
+    try c.give(inlet: move inlet, tag: TAG_INLET) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(outlet: &outlet, key: KEY_CALL)
+    try start(&c)
+    let _ = try waiter.wait()
+    let (msg, request) = try outlet.take()
+    let _ = move msg
+    print("SOS corewake: idle: root answers from core {}", this_core())
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    try (move request).reply(&body, 0)
+    try ended(move c, "idle")
+}
+
+func give_event(child: &Process, event: Event,
+                tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(event: move event, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// Give `child` a System under `TAG_BOOT` and start it on it.
+func start(child: &Process) -> Result<Void, SosStatus> {
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    return
+}
+
+/// Wait for `child`'s death and print its status word.
+func ended(child: Process, name: String) -> Result<Void, SosStatus> {
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    let wake = try waiter.wait()
+    let (key, what) = (move wake).open()
+    match what {
+        case Process(status) -> {
+            if key != KEY_DEATH {
+                panic("SOS corewake: a wake under key {}", key)
+            }
+            print("SOS corewake: {} ended status={}", name, status)
+        },
+        case _ -> { panic("SOS corewake: a wake that is no death") },
+    }
+    return
+}

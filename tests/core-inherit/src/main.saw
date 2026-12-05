@@ -1,0 +1,99 @@
+// The inheritance lock across cores (spec §7): a raise of a holder that is
+// ready on the other core reaches that core. Root may run on every core; its
+// manifest puts `Low` at level 1, `Normal` at 2 and `High` at 3, and the
+// kernel arms no tick.
+//
+//   1. H, at `Low` on core 1, takes `LOCK` and spins until S has started.
+//   2. Once H holds it, root starts S at `Normal` on core 1, which takes core
+//      1 from H: H is ready there, holding the lock. S spins until W has the
+//      lock.
+//   3. Once S runs, root starts W at `High` on core 0. W waits for the lock,
+//      which raises H to `High`, above S on core 1: only core 1's reschedule
+//      interrupt takes the processor from S. H runs, gives the lock to W, and
+//      W takes it.
+//
+//   SOS coreinherit: W took the lock from H, raised on core 1
+//
+// Without the interrupt S spins on core 1 for good, H never gives, and the
+// case times out.
+
+import sos.{Lock, Priority, SosStatus, Thread, this_core}
+import sosmain
+
+static LOCK: Lock
+
+static STACK_WORDS: Int = 1024
+static STACKS: Int = 3
+unsafe static var STACK: [UInt; STACK_WORDS * STACKS] = (
+    [0; STACK_WORDS * STACKS])
+
+/// Set by H once it holds the lock, by S once it runs, and by W once it has
+/// the lock.
+static H_HOLDS: Atomic<Int> = Atomic(0)
+static S_RUNS: Atomic<Int> = Atomic(0)
+static W_TOOK: Atomic<Int> = Atomic(0)
+
+/// The core H gave the lock back on.
+static H_CORE: Atomic<Int> = Atomic(0)
+
+/// The top of stack `i`.
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Result<Void, SosStatus> {
+    let h = try spawn(h_runs, 0)
+    let s = try spawn(s_runs, 1)
+    let w = try spawn(w_runs, 2)
+    try h.start(band: Priority.Low, core: 1)
+    while H_HOLDS.load() == 0 {
+    }
+    try s.start(band: Priority.Normal, core: 1)
+    while S_RUNS.load() == 0 {
+    }
+    try w.start(band: Priority.High, core: 0)
+    let _ = try w.join()
+    let _ = try s.join()
+    let _ = try h.join()
+    print("SOS coreinherit: W took the lock from H, raised on core {}",
+          H_CORE.load())
+    return
+}
+
+func spawn(run: FuncPointer<(UInt) sync -> UInt>,
+           i: Int) -> Result<Thread, SosStatus> {
+    sosmain.context().process().thread_create(run: run, arg: 0,
+                                              stack_top: top(i))
+}
+
+/// H: take the lock, and give it back once S has started and H runs again.
+func h_runs(arg: UInt) sync -> UInt {
+    try LOCK.take() catch {
+        panic("SOS coreinherit: H's take was refused: {}", error)
+    }
+    H_HOLDS.store(1)
+    while S_RUNS.load() == 0 {
+    }
+    H_CORE.store(this_core())
+    LOCK.give()
+    0
+}
+
+/// S: run on core 1 above H until W has the lock.
+func s_runs(arg: UInt) sync -> UInt {
+    S_RUNS.store(1)
+    while W_TOOK.load() == 0 {
+    }
+    0
+}
+
+/// W: wait for the lock H holds.
+func w_runs(arg: UInt) sync -> UInt {
+    try LOCK.take() catch {
+        panic("SOS coreinherit: W's take was refused: {}", error)
+    }
+    W_TOOK.store(1)
+    LOCK.give()
+    0
+}

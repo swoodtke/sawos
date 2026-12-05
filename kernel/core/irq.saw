@@ -12,7 +12,7 @@
 //! tick raises.
 
 import hal
-import kcore.cpu.{this_core}
+import kcore.cpu.{stop_poll, this_core}
 import sosabi.{SosStatus}
 import kcore.limits.{InterruptIndex, MAX_INTERRUPTS, MAX_TIMERS, NO_INTERRUPT,
                      ThreadIndex, TimerIndex}
@@ -26,7 +26,7 @@ import kcore.threads.{
     threads,
 }
 import kcore.time.{NEVER_NS, NEXT_TICK_NS, TICK_PERIOD_NS,
-    reprogram_timer, timer_programming_spent, timers}
+    reprogram_tick, reprogram_timer, timer_programming_spent, timers}
 import kcore.waitables.{WaitableKind, interrupt_by_line, interrupts}
 import kcore.refs.{end_park, notify_ready}
 
@@ -218,16 +218,29 @@ public func timer_ticks() unsafe -> UInt {
 /// sentinels when nothing trapped: `IDLE_PC` when the idle path found the fire,
 /// `PREEMPT_PC` when a preemption point did.
 public(package) func on_timer_interrupt(pc: UInt) unsafe {
+    // A core other than 0 has a comparator of its own that carries its tick
+    // and nothing else (spec §2.6): every Timer and park deadline is core 0's.
+    let me = this_core()
+    if me != 0 {
+        let now = hal.timer_now_ns()
+        if TICK_PERIOD_NS != 0 && now >= NEXT_TICK_NS[me] {
+            NEXT_TICK_NS[me] = now + TICK_PERIOD_NS
+            on_timer_tick(pc)
+        }
+        reprogram_tick()
+        return
+    }
+
     timer_programming_spent()
     let now = hal.timer_now_ns()
 
-    if TICK_PERIOD_NS != 0 && now >= NEXT_TICK_NS[this_core()] {
+    if TICK_PERIOD_NS != 0 && now >= NEXT_TICK_NS[0] {
         // Measured from now rather than from the deadline missed: a tick the
         // kernel was late for is one tick, never a burst of catch-up ticks
         // whose only effect would be to keep the machine in the trap handler. A
         // Timer's rule is the opposite (see `fire_timer`): a timeslice has no
         // history to be faithful to, and an interval does.
-        NEXT_TICK_NS[this_core()] = now + TICK_PERIOD_NS
+        NEXT_TICK_NS[0] = now + TICK_PERIOD_NS
         on_timer_tick(pc)
     }
 
@@ -361,6 +374,10 @@ func service_claimed_line(line: UInt, pc: UInt) unsafe {
 
     if line == hal.IRQ_TIMER {
         on_timer_interrupt(pc)
+    } else if line == hal.IRQ_IPI {
+        // Another core asked this one to reschedule: what it asks for is in
+        // this core's flags, read at the user-return, so the service is the
+        // completion alone, which lowers the signal (spec §7).
     } else {
         hal.irq_mask(line)
         on_external_irq(line)
@@ -535,7 +552,12 @@ static PREEMPT_PC: UInt = 1
 /// The caller owes the placement sentence. This function cannot check that no
 /// in-flight invariant spans state the IRQ path touches; that is a property of
 /// where the call is written, so every call site carries a one-line verdict.
+///
+/// A point polls the stop word first, so a core another core is stopping
+/// parks here, holding the kernel lock, rather than finish a long operation
+/// (spec §9).
 public(package) func preempt_point() unsafe {
+    stop_poll()
     if IN_DELIVERY {
         return
     }

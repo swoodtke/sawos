@@ -1,0 +1,263 @@
+// The child of the two-core cases (spec §7). Its launcher gives it its role in
+// an Event under `TAG_ROLE`, and whatever else the role needs, and places it
+// on its cores before the start. The kernels these cases boot arm no tick, so
+// every switch is one a thread makes, a start, a signal, a park or an exit,
+// and every ordering across cores waits on what the other side does.
+//
+//   place     print the core its main thread runs on
+//   spin      signal the Event under `TAG_THEIRS` and spin on the one under
+//             `TAG_MINE` until the sibling child's signal arrives, and exit.
+//             With the two children on two cores both spin at once and both
+//             exit; on one core the first spins for good, nothing takes the
+//             processor from it, and the case times out
+//   busy      H, a `High` thread on the main thread's core, parks on the Event
+//             under `TAG_GO`; the main thread signals the one under
+//             `TAG_READY` and spins until H has run. The launcher's signal,
+//             made on another core, readies H above the spinner, which only
+//             that core's reschedule interrupt takes the processor from
+//   idle      the main thread calls the launcher through the inlet under
+//             `TAG_INLET` and parks for the answer in the same trap, so the
+//             core is idle when the launcher's answer readies it, and only
+//             the interrupt wakes it
+//   timer     arm a one-shot Timer and wait on it: the core sleeps, the fire
+//             comes through core 0's comparator, and the wake is core 0's
+//   denied    `ProcessOp.Cores` through its own handle without the right:
+//             `AccessDenied`
+//   state     the same with the right: it has started, so `BadState`
+//   empty     on a grandchild it created from the image and memory under
+//             `TAG_IMAGE` and `TAG_RAM`: an empty set, `BadArg`
+//   past      the same with a core the board does not have: `BadArg`
+//   outside   the same with the main thread's core outside the set: `BadArg`
+//   astray    start a thread of its own on a core outside its set: `BadArg`
+//   stack     signal its launcher the top of a stack of its own under
+//             `TAG_READY`, and park on `TAG_GO`, which nobody signals: the
+//             launcher makes a thread in it there and starts it
+//
+// A refusal ends the child through the kernel's fault, so a line after it
+// says the call came back.
+
+import sos.{BootSet, Event, Memory, PipeInlet, Process, ProcessRight, Thread,
+            Waiter, Priority, SosStatus, this_core, ALL_RIGHTS, PIPE_BODY_BYTES}
+import sosmain
+
+static TAG_ROLE: UInt = 40
+static TAG_MINE: UInt = 41
+static TAG_THEIRS: UInt = 42
+static TAG_GO: UInt = 43
+static TAG_READY: UInt = 44
+static TAG_IMAGE: UInt = 45
+static TAG_RAM: UInt = 46
+static TAG_INLET: UInt = 47
+
+static KEY_GO: UInt = 7
+static KEY_TIMER: UInt = 8
+
+static ROLE_PLACE: UInt = 1
+static ROLE_SPIN: UInt = 2
+static ROLE_BUSY: UInt = 3
+static ROLE_IDLE: UInt = 4
+static ROLE_TIMER: UInt = 5
+static ROLE_DENIED: UInt = 6
+static ROLE_STATE: UInt = 7
+static ROLE_EMPTY: UInt = 8
+static ROLE_PAST: UInt = 9
+static ROLE_OUTSIDE: UInt = 10
+static ROLE_ASTRAY: UInt = 11
+static ROLE_STACK: UInt = 12
+
+/// How long `timer` sleeps: long enough that the core is asleep when it
+/// fires, which nothing asserts.
+static TIMER_NS: UInt64 = 2_000_000
+
+/// A core no board of the gate has.
+static PAST_CORE: Int = 7
+
+/// Two stacks: H's, and `stack`'s. A thread that prints wants 4 KiB at least.
+static STACK_WORDS: Int = 1024
+static STACKS: Int = 2
+unsafe static var STACK: [UInt; STACK_WORDS * STACKS] = (
+    [0; STACK_WORDS * STACKS])
+
+/// Set by H once it runs; the spinner reads it.
+static H_RAN: Atomic<Int> = Atomic(0)
+
+/// The Waiter H parks on, by address.
+unsafe static var GO_WAITER: UInt = 0
+
+/// The top of stack `i`.
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Result<Int, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let role = try take_event(&var set, TAG_ROLE).receive()
+    if role == ROLE_PLACE {
+        print("SOS corechild: main on core {}", this_core())
+        return 0
+    }
+    if role == ROLE_SPIN {
+        try spin(&var set)
+        return 0
+    }
+    if role == ROLE_BUSY {
+        try busy(&var set)
+        return 0
+    }
+    if role == ROLE_IDLE {
+        try idle(&var set)
+        return 0
+    }
+    if role == ROLE_TIMER {
+        try timer()
+        return 0
+    }
+    if role == ROLE_DENIED {
+        let narrowed = try sosmain.context().process().mint(
+            rights: ALL_RIGHTS & ~(ProcessRight.BandMap as UInt32))
+        print("SOS corechild: denied: asking without the right")
+        try narrowed.cores(mask: 1, main: 0)
+    }
+    if role == ROLE_STATE {
+        print("SOS corechild: state: asking of a started process")
+        try sosmain.context().process().cores(mask: 1, main: 0)
+    }
+    if role == ROLE_EMPTY || role == ROLE_PAST || role == ROLE_OUTSIDE {
+        let image = take_memory(&var set, TAG_IMAGE)
+        let ram = take_memory(&var set, TAG_RAM)
+        let grandchild = try sosmain.context().system().process_create(
+            image: &image, memory: &ram)
+        if role == ROLE_EMPTY {
+            print("SOS corechild: empty: asking for no core")
+            try grandchild.cores(mask: 0, main: 0)
+        }
+        if role == ROLE_PAST {
+            // The main is in the set and on the board, so only the set's
+            // core past the board can refuse it.
+            print("SOS corechild: past: asking for core {}", PAST_CORE)
+            try grandchild.cores(mask: (1 | (1 << PAST_CORE)) as UInt8,
+                                 main: 0)
+        }
+        if role == ROLE_OUTSIDE {
+            print("SOS corechild: outside: main on core 1, the set \{0\}")
+            try grandchild.cores(mask: 1, main: 1)
+        }
+    }
+    if role == ROLE_ASTRAY {
+        let t = try sosmain.context().process().thread_create(
+            run: h_runs, arg: 0, stack_top: top(0))
+        print("SOS corechild: astray: a thread on core 1, the set \{0\}")
+        try t.start(core: 1)
+    }
+    if role == ROLE_STACK {
+        try stack(&var set)
+    }
+    print("SOS corechild: role {} came back", role)
+    return 1
+}
+
+func take_event(set: &var BootSet, tag: UInt) -> Event {
+    guard var record = set.take(tag) else {
+        panic("SOS corechild: no record under tag {}", tag)
+    }
+    guard let event = record.take_event() else {
+        panic("SOS corechild: the record under tag {} is no Event", tag)
+    }
+    move event
+}
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS corechild: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS corechild: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+/// `spin`: signal the sibling's Event, then spin on this one's until the
+/// sibling's signal lands.
+func spin(set: &var BootSet) -> Result<Void, SosStatus> {
+    let mine = take_event(&var set, TAG_MINE)
+    let theirs = take_event(&var set, TAG_THEIRS)
+    try theirs.signal(bits: 1)
+    while try mine.receive() == 0 {
+    }
+    return
+}
+
+/// `busy`: H parks on `TAG_GO` above the main thread, which tells the
+/// launcher so, and then spins until H has run.
+func busy(set: &var BootSet) unsafe -> Result<Void, SosStatus> {
+    let go = take_event(&var set, TAG_GO)
+    let ready = take_event(&var set, TAG_READY)
+    var waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &go, key: KEY_GO)
+    GO_WAITER = ((&var waiter) as UnsafePointer<Waiter>) as UInt
+    let h = try sosmain.context().process().thread_create(
+        run: h_runs, arg: 0, stack_top: top(0))
+    try h.start(band: Priority.High)
+    try ready.signal(bits: 1)
+    while H_RAN.load() == 0 {
+    }
+    print("SOS corechild: busy: the spinner saw H run on core {}", this_core())
+    let _ = try h.join()
+    return
+}
+
+/// `idle`: call the launcher and park for its answer.
+func idle(set: &var BootSet) -> Result<Void, SosStatus> {
+    guard var record = set.take(TAG_INLET) else {
+        panic("SOS corechild: no record under tag {}", TAG_INLET)
+    }
+    guard let inlet = record.take_inlet() else {
+        panic("SOS corechild: the record under tag {} is no inlet", TAG_INLET)
+    }
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let _ = try inlet.send(&body, 0)
+    print("SOS corechild: idle: the answer woke core {}", this_core())
+    return
+}
+
+/// H: park on the launcher's signal, then say where it ran.
+func h_runs(arg: UInt) sync -> UInt {
+    h_parks()
+    0
+}
+
+func h_parks() unsafe sync {
+    if GO_WAITER == 0 {
+        return
+    }
+    let waiter = GO_WAITER as UnsafePointer<Waiter>
+    let _ = try waiter[0].wait() catch {
+        panic("SOS corechild: H's wait was refused: {}", error)
+    }
+    print("SOS corechild: H woke on core {}", this_core())
+    H_RAN.store(1)
+}
+
+/// `timer`: sleep on a one-shot Timer.
+func timer() -> Result<Void, SosStatus> {
+    let clock = try sosmain.context().system().clock_get()
+    let t = try clock.timer_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(timer: &t, key: KEY_TIMER)
+    try t.arm(after_ns: TIMER_NS)
+    let _ = try waiter.wait()
+    print("SOS corechild: timer: woke on core {}", this_core())
+    return
+}
+
+/// `stack`: tell the launcher where stack 1's top is, and park.
+func stack(set: &var BootSet) unsafe -> Result<Void, SosStatus> {
+    let go = take_event(&var set, TAG_GO)
+    let ready = take_event(&var set, TAG_READY)
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &go, key: KEY_GO)
+    try ready.signal(bits: top(1))
+    let _ = try waiter.wait()
+    return
+}

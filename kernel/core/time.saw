@@ -456,7 +456,9 @@ static TIMER_MIN_LEAD_NS: UInt64 = 50_000
 public(package) unsafe static var TICK_PERIOD_NS: UInt64 = 0
 
 /// Per core: when the core's next scheduler tick is due, on the same clock
-/// every deadline uses.
+/// every deadline uses. Core 0's rides the comparator that carries every
+/// Timer and park deadline (`reprogram_timer`); each other core's has its own
+/// comparator to itself (`reprogram_tick`).
 public(package) unsafe static var NEXT_TICK_NS: [UInt64; hal.CORES] = [0; hal.CORES]
 
 /// The instant the hardware was last programmed for, or `NEVER_NS` when it is
@@ -474,11 +476,39 @@ public(package) unsafe static var PROGRAMMED_NS: UInt64 = NEVER_NS
 /// its own tick calls it directly.
 public func start_tick(period_us: UInt) unsafe {
     TICK_PERIOD_NS = (period_us as UInt64) * NS_PER_US
-    NEXT_TICK_NS[this_core()] = hal.timer_now_ns() + TICK_PERIOD_NS
+    NEXT_TICK_NS[0] = hal.timer_now_ns() + TICK_PERIOD_NS
     reprogram_timer()
 }
 
-/// The one place the hardware comparator is programmed.
+/// Start this core's tick, a core other than 0, when the kernel has one: the
+/// core's first act in its scheduler (spec §7). Core 0's is `start_tick`'s.
+public(package) func start_core_tick() unsafe {
+    if TICK_PERIOD_NS == 0 {
+        return
+    }
+    NEXT_TICK_NS[this_core()] = hal.timer_now_ns() + TICK_PERIOD_NS
+    reprogram_tick()
+}
+
+/// Program this core's own comparator, a core other than 0, for its next
+/// tick: no sooner than `TIMER_MIN_LEAD_NS` past now, for that number's
+/// reason. It carries nothing else, so it is programmed afresh at every
+/// service of its interrupt. With no tick it is programmed for never, which
+/// lowers a comparator whose instant has passed.
+public(package) func reprogram_tick() unsafe {
+    if TICK_PERIOD_NS == 0 {
+        hal.tick_set_deadline_ns(NEVER_NS)
+        return
+    }
+    let floor = hal.timer_now_ns() + TIMER_MIN_LEAD_NS
+    let next = NEXT_TICK_NS[this_core()]
+    hal.tick_set_deadline_ns(if next < floor { floor } else { next })
+}
+
+/// The one place the hardware comparator that carries the schedule is
+/// programmed: core 0's, which serves core 0's tick, every Timer and every
+/// parked deadline whichever core armed them (spec §2.6). Any core may call
+/// it, under the kernel lock.
 ///
 /// Its callers include:
 ///
@@ -505,8 +535,8 @@ public func start_tick(period_us: UInt) unsafe {
 /// that changes nothing it waits on.
 public(package) func reprogram_timer() unsafe {
     var next = NEVER_NS
-    if TICK_PERIOD_NS != 0 && NEXT_TICK_NS[this_core()] < next {
-        next = NEXT_TICK_NS[this_core()]
+    if TICK_PERIOD_NS != 0 && NEXT_TICK_NS[0] < next {
+        next = NEXT_TICK_NS[0]
     }
     next = earliest_timer_deadline(next)
     next = earliest_park_deadline(next)

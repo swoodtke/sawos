@@ -6,6 +6,9 @@
 //!     ram = "fast"                       optional: it needs fast memory
 //!     bands = "full"                     optional: "simple" (the default)
 //!                                        or "full"
+//!     cores = [0, 1]                     optional: the cores it may run on
+//!     core = 1                           optional: its main thread's, one of
+//!                                        `cores`; their lowest by default
 //!
 //!     [[boot]]                           in the order the launcher gives them
 //!     name = "system"
@@ -51,6 +54,14 @@
 //! the default, is the map every created process has, and `full` is the
 //! identity map, each band at the level of its own rank. The value is a mode,
 //! and the stock root grants it (`Declaration.full_bands`, `sosimage.plan`).
+//!
+//! `cores` asks the launcher for the cores the process's threads may run on
+//! (spec §7), each a core number from 0, and `core` for the one its main
+//! thread runs on, which `cores` must hold; with `cores` alone it is their
+//! lowest. A process that states neither runs where its launcher's thread
+//! that starts it runs, alone. Its other threads choose their cores among
+//! `cores` in its own code (`Thread.start(core:)`). The stock root grants
+//! them (`Declaration.cores`, `sosimage.plan`).
 //!
 //! `[ceilings]` narrows, per kind of handle, the rights of the handles the
 //! kernel mints into the process's table below the launcher's (spec §2.7: a
@@ -98,6 +109,8 @@
 //! Beyond the rules of `sosimage.rules`, a declaration is refused by name
 //! for: a `[ceilings]` key that is no kind, is `system`, or lists a right the
 //! kind does not have or one twice; a `bands` that is not `simple` or `full`;
+//! an empty `cores`, a core in it twice or at or past `sosimage.board`'s
+//! `MAX_CORES`, and a `core` with no `cores` or not in them;
 //! a record's `rights` that names a right its kind does not have, or one
 //! outside the kind's ceiling, an opt-in right included when `[ceilings]` does
 //! not ask for it; a `count` on a record (the list form,
@@ -144,14 +157,14 @@
 //! Against a board (`check_against`), a process is also refused for an
 //! `arena`, a heap's `len` or a tag the board's word cannot hold, a type the
 //! board has no device of, a board input of a type it needs (other than
-//! through a `part` window alone) that its `inputs` does not list, and a
-//! default for any board input of a type it needs: the board input's value
-//! follows the device.
+//! through a `part` window alone) that its `inputs` does not list, a
+//! default for any board input of a type it needs (the board input's value
+//! follows the device), and a core in `cores` the board does not have.
 
 import std.path.{Path}
 import toml.{TomlDoc, TomlKind, TomlPosition, TomlTable}
-import sosimage.board.{Board, NamedCount, expect_table, quota_keys, read_counts,
-                       require_table}
+import sosimage.board.{Board, MAX_CORES, NamedCount, expect_table, quota_keys,
+                       read_counts, require_table}
 import bootplan.{KEEP_ALL, MAX_HEAPS, RESERVED_TAG_FIRST, RESERVED_TAG_LAST, is_reserved_tag}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
@@ -307,6 +320,12 @@ public struct Declaration {
     /// `bands = "full"`: the process asks for the full band map; otherwise it
     /// has the simple one.
     full_bands: Bool
+    /// `cores`, as a core set (bit `n` for core `n`); 0 when it states none,
+    /// and the launcher sets nothing.
+    cores: Int
+    cores_at: TomlPosition
+    /// The core its main thread runs on, one of `cores`; 0 with none.
+    core: Int
     /// A program written with `main`, whose start-up holds one handle more.
     main: Bool
     records: Vector<BootRecord>
@@ -444,7 +463,7 @@ extension Declaration {
     public static func read(root: &TomlTable, file: String,
                             main: Bool) -> Result<Declaration, BuildError> {
         let top_keys: Vector<String> = ["format", "arena", "ram", "boot", "ceilings", "quota",
-                                        "build", "heap", "bands"]
+                                        "build", "heap", "bands", "cores", "core"]
         try only_keys(&root, &top_keys, file, "a process declaration")
         try check_format(&root, file)
         let arena = try optional_size(&root, "arena", 8, file, "the declaration")
@@ -468,6 +487,8 @@ extension Declaration {
                                "`bands` is \"{mode}\": a declaration's `bands` is \"simple\", the default, or \"full\"")
             }
         }
+
+        let (cores, core) = try read_cores(&root, file)
 
         var heaps = Vector<HeapDecl>()
         try expect_table(&root, "heap", file)
@@ -567,7 +588,8 @@ extension Declaration {
 
         let dir = Path(s: file).parent()?.as_string() ?? "."
         return Declaration(file: file, dir: dir, arena: arena, arena_at: where_is(&root, "arena"), fast: fast,
-                           full_bands: full_bands,
+                           full_bands: full_bands, cores: cores,
+                           cores_at: where_is(&root, "cores"), core: core,
                            main: main, records: move records, system_rights: move system_rights,
                            ceilings: move ceilings, has_ceilings: has_ceilings,
                            quota: move quota,
@@ -819,11 +841,32 @@ extension Declaration {
         None
     }
 
+    /// Whether `board` has every core `cores` names.
+    public func fits_cores(&self, board: &Board) -> Bool {
+        var c = 0
+        while c < MAX_CORES {
+            if (self.cores & (1 << c)) != 0 && not board.has_core(c) {
+                return false
+            }
+            c = c + 1
+        }
+        true
+    }
+
     /// Refuses the declaration on `board` for an `arena` or a tag its word
     /// cannot hold, a type the board has no device of, a board input of a
     /// needed type that `inputs` does not list (a need met by a part window
-    /// alone owes none), and a default for any board input of a needed type.
+    /// alone owes none), a default for any board input of a needed type, and
+    /// a core in `cores` the board does not have.
     public func check_against(&self, board: &Board) -> Result<Void, BuildError> {
+        var c = 0
+        while c < MAX_CORES {
+            if (self.cores & (1 << c)) != 0 && not board.has_core(c) {
+                return refused(self.file, self.cores_at,
+                               "`cores` names core {c}, and the board {board.name} has {board.cores}")
+            }
+            c = c + 1
+        }
         if let arena = self.arena {
             try fits_board_word(arena, board.name, board.word, self.file, self.arena_at,
                                 "`arena`")
@@ -868,6 +911,59 @@ extension Declaration {
         }
         return
     }
+}
+
+/// A declaration's `cores` and `core`: the core set (0 when it states none)
+/// and the main thread's core, refused for an empty `cores`, a core in it
+/// twice or not below `MAX_CORES`, and a `core` with no `cores` or outside
+/// them. With `cores` alone the main thread's is their lowest.
+func read_cores(root: &TomlTable, file: String) -> Result<(Int, Int), BuildError> {
+    var cores = 0
+    let present = try root.expect("cores", TomlKind.Array) catch {
+        return toml_refused(file, error)
+    }
+    if present {
+        if let a = root.array("cores") {
+            if a.len() == 0 {
+                return refused(file, where_is(&root, "cores"),
+                               "`cores` is empty: a process runs on one core at least, and one that states none runs where its launcher starts it")
+            }
+            var i = 0
+            while i < a.len() {
+                let n = try a.integer(i) catch {
+                    return toml_refused(file, error)
+                }
+                let at = a.position(i) ?? a.defined_at()
+                if n < 0 || n >= (MAX_CORES as Int64) {
+                    return refused(file, at,
+                                   "`cores` names core {n}: a core is a number from 0 to {MAX_CORES - 1}")
+                }
+                let bit = 1 << (n as Int)
+                if (cores & bit) != 0 {
+                    return refused(file, at, "`cores` names core {n} twice")
+                }
+                cores = cores | bit
+                i = i + 1
+            }
+        }
+    }
+    var core = 0
+    if root.contains("core") {
+        core = try count(&root, "core", file, "the declaration")
+        if cores == 0 {
+            return refused(file, where_is(&root, "core"),
+                           "`core` is the main thread's core, one of `cores`, and the declaration states no `cores`")
+        }
+        if core >= MAX_CORES || (cores & (1 << core)) == 0 {
+            return refused(file, where_is(&root, "core"),
+                           "`core` is {core}, which is not one of `cores`")
+        }
+    } else if cores != 0 {
+        while (cores & (1 << core)) == 0 {
+            core = core + 1
+        }
+    }
+    return (cores, core)
 }
 
 /// Whether the package in `dir` is a program written with `main`: its

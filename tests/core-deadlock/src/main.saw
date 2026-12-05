@@ -1,0 +1,58 @@
+// A deadlock is the machine's (spec §7): every core's lists empty, no core
+// running a thread, and nothing outside the threads that could ready one.
+// Root may run on every core. Its main thread starts T on core 1, which
+// parks on an Event nobody signals, and then parks on another itself. The
+// kernel arms no tick and nothing is bound or armed, so whichever core's
+// thread parks last finds the other core idle and stops the machine with one
+// deadlock line:
+//
+//   SOS coredeadlock: both cores' threads park
+//   SOS: deadlock: every thread is blocked and nothing can wake one
+//
+// A kernel that never called the machine deadlocked while another core was
+// up idles both cores for good, and the case times out.
+
+import sos.{Event, SosStatus, Thread}
+import sosmain
+
+static KEY: UInt = 7
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Result<Void, SosStatus> {
+    let t = try sosmain.context().process().thread_create(
+        run: parks, arg: 0, stack_top: top())
+    print("SOS coredeadlock: both cores' threads park")
+    try t.start(core: 1)
+    park()
+    print("SOS coredeadlock: root's wait came back")
+    return
+}
+
+func parks(arg: UInt) sync -> UInt {
+    park()
+    print("SOS coredeadlock: T's wait came back")
+    0
+}
+
+/// Park on an Event nobody signals.
+func park() sync {
+    let event = try sosmain.context().process().event_create() catch {
+        panic("SOS coredeadlock: no Event: {}", error)
+    }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        panic("SOS coredeadlock: no Waiter: {}", error)
+    }
+    try waiter.add(event: &event, key: KEY) catch {
+        panic("SOS coredeadlock: the attach was refused: {}", error)
+    }
+    let _ = try waiter.wait() catch {
+        panic("SOS coredeadlock: the wait was refused: {}", error)
+    }
+}

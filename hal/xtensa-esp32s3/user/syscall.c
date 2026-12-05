@@ -39,6 +39,20 @@ u32 sos_syscall1(u32 handle, u32 op, u32 arg0) {
     return a2;
 }
 
+// Two arguments, for the ops that answer with a status alone and read a second
+// argument: a thread's start, its band and its core.
+u32 sos_syscall2(u32 handle, u32 op, u32 arg0, u32 arg1) {
+    register u32 a2 __asm__("a2") = handle;
+    register u32 a3 __asm__("a3") = arg0;
+    register u32 a4 __asm__("a4") = arg1;
+    register u32 a8 __asm__("a8") = op;
+    __asm__ volatile("syscall"
+                     : "+a"(a2), "+a"(a3)
+                     : "a"(a4), "a"(a8)
+                     : "memory");
+    return a2;
+}
+
 // Three arguments and the value register, for the ops that answer with one: a
 // created thread's handle, a joined thread's exit code, a process's status
 // word. The value comes back through a pointer rather than in the return,

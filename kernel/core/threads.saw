@@ -22,7 +22,7 @@ import kcore.limits.{
     THREAD_FRAME_STRIDE,
     ThreadIndex,
 }
-import kcore.cpu.{this_core}
+import kcore.cpu.{send_reschedule, this_core}
 import kcore.diag.{fatal_kernel}
 import kcore.mem.{align_up}
 import kcore.slab.{Slab}
@@ -186,9 +186,10 @@ public(package) struct ThreadSlot {
     /// once at its start: what `level` comes back to when no lock waiter
     /// raises it.
     public(package) base_level: UInt8,
-    /// The core the thread runs on, whose ready lists it is queued on: its
-    /// process's core, read once at its start. It means nothing before the
-    /// start.
+    /// The core the thread runs on, whose ready lists it is queued on: the
+    /// one its start named, one of its process's cores, or its process's
+    /// main core for the main thread. It is fixed from the start to the
+    /// exit, and means nothing before the start.
     public(package) core: UInt8,
     /// The process the thread runs in and is charged to, or `NO_PROCESS` once
     /// that process has died and disowned it (an `Exited` or `Invalid` slot
@@ -316,6 +317,16 @@ public(package) struct ThreadSlot {
     /// every other write of the slot, so an ID names one occupant of the slot
     /// until the generation wraps (`GENERATION_MODULUS`).
     public(package) generation: UInt32,
+    /// The process this thread's `Kill` doomed (process + 1; 0 = none): its
+    /// kill found the target running on another core and owed it its end
+    /// there (spec §8). The kill's retry reads it once, and answers `Ok` when
+    /// the end it waited for was its own.
+    public(package) kill_doom: Int,
+    /// A removal from a domain whose memory this thread holds back until
+    /// every other core running that domain's process has replayed it (spec
+    /// §7): the row's region, plus one; 0 = none. The thread's retry
+    /// releases it and answers, and a teardown of the thread releases it.
+    public(package) removal: Int,
 }
 
 /// The thread table: an extent chain, reached only by a `ThreadIndex`, with
@@ -371,7 +382,8 @@ unsafe static var THREADS: ThreadTable = ThreadTable(slab: Slab<ThreadSlot, MAX_
                         wait_clock: false, wake_latched: false,
                         section_at: 0, section_va: 0,
                         park_wakeable: false, park_deadline: UInt64.max,
-                        refs: 0, generation: 0); MAX_THREADS],
+                        refs: 0, generation: 0,
+                        kill_doom: 0, removal: 0); MAX_THREADS],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
@@ -502,6 +514,16 @@ public static TICK_PERIOD_US: UInt = 10_000
 /// scheduler, has to write it at boot.
 public(package) unsafe static var LAST_PROT_PROCESS: [Int; hal.CORES] = [NO_PROCESS; hal.CORES]
 
+/// Per core: whether the domain installed in the core's hardware
+/// (`LAST_PROT_PROCESS`) is older than its process's grant record, because
+/// another core edited the record (`kcore.process.domain_changed`). The core
+/// replays it before it next returns to user mode, and a fault it takes
+/// while the flag is set is retried after the replay rather than charged to
+/// the process (`kcore.process.refresh_domain`). Set by any core under the
+/// kernel lock, and cleared by its own as it installs a domain.
+public(package) unsafe static var DOMAIN_STALE: [Bool; hal.CORES] = (
+    [false; hal.CORES])
+
 // -----------------------------------------------------------------------------
 // The ready lists
 // -----------------------------------------------------------------------------
@@ -546,6 +568,11 @@ func level_bit(level: Int) -> UInt8 {
 /// requeue of the outgoing thread, which is no longer `Running` when it is
 /// pushed.
 ///
+/// A thread readied on another core is that core's to switch to, so the core
+/// is told (`wake_core`): when the thread is above the core's running one,
+/// and whenever the core is idle, since an idle core sleeps until an
+/// interrupt and would not look at its lists before one.
+///
 /// Nor does a wake of a thread whose process is being torn down. The
 /// teardown marks the record `Gone` before anything it does can wake a
 /// thread (its notify of the record's watchers, the claims it drops), and
@@ -566,13 +593,46 @@ public(package) func ready_push(slot: ThreadIndex) unsafe {
     }
     READY_TAIL[c][level] = slot + 1
     READY_BITS[c] = READY_BITS[c] | level_bit(level)
-    if (running_on(c)
-        && not process_ending(ProcessIndex(threads().at(slot).process))) {
-        let running = threads().at(CURRENT_THREAD[c]).level
-        if threads().at(slot).level > running {
-            NEED_RESCHED[c] = true
-        }
+    if process_ending(ProcessIndex(threads().at(slot).process)) {
+        return
     }
+    if not running_on(c) {
+        if c != this_core() {
+            send_reschedule(c)
+        }
+        return
+    }
+    let woken = threads().at(slot).level
+    if woken > threads().at(CURRENT_THREAD[c]).level {
+        wake_core(c)
+    }
+}
+
+/// Ask core `c` to switch at its next user-return: its reschedule flag, and,
+/// for another core, its reschedule interrupt, which brings it into the
+/// kernel if it is running user code (spec §7). The interrupt's service does
+/// nothing else; the flag is read under the kernel lock.
+func wake_core(c: Int) unsafe {
+    NEED_RESCHED[c] = true
+    if c != this_core() {
+        send_reschedule(c)
+    }
+}
+
+/// Whether another core than this one has work: a thread on its processor,
+/// or one ready on its lists. A core with nothing ready is deadlocked only
+/// when no other core has either (spec §7's machine-wide deadlock): a thread
+/// running elsewhere may yet wake one here.
+public(package) func other_core_busy() unsafe -> Bool {
+    let me = this_core()
+    var c = 0
+    while c < hal.CORES {
+        if c != me && (READY_BITS[c] != 0 || running_on(c)) {
+            return true
+        }
+        c = c + 1
+    }
+    false
 }
 
 /// Whether process `p`'s teardown has begun: its record is `Gone`.
@@ -606,7 +666,12 @@ public(package) func ready_none() unsafe -> Bool {
 
 /// Whether a ready thread waits on this core at a level above `level`.
 public(package) func ready_above(level: UInt8) unsafe -> Bool {
-    let bits = READY_BITS[this_core()]
+    ready_above_on(this_core(), level)
+}
+
+/// Whether a ready thread waits on core `c` at a level above `level`.
+func ready_above_on(c: Int, level: UInt8) unsafe -> Bool {
+    let bits = READY_BITS[c]
     bits != 0 && HIGHEST_LEVEL[bits as Int] > level
 }
 
@@ -749,19 +814,28 @@ public(package) func ready_in_section(p: ProcessIndex) unsafe -> ThreadIndex {
 /// lowering it).
 ///
 /// A ready thread's push asks for a switch when the new level is above the
-/// running thread's, as any wake does. A running thread is on no list, so its
-/// level is only written; the caller that lowered it asks for the switch
-/// itself, since a lowered running thread can be below a ready one. A parked
-/// thread is written too, and its wake pushes it at the level it has then.
+/// running thread's of its core, as any wake does, which tells another core.
+/// A running thread is on no list, so its level is written; one running on
+/// this core is the caller's to switch away from, since the caller that
+/// lowered it asks for the switch itself. One running on another core is
+/// checked here against the best ready level of that core, and the core is
+/// told when a ready thread is now above it. A parked thread is written too,
+/// and its wake pushes it at the level it has then.
 public(package) func set_level(slot: ThreadIndex, level: UInt8) {
-    let state = borrow var thread = threads().at(slot) {
+    let (state, c) = borrow var thread = threads().at(slot) {
         if thread.level == level {
             return
         }
-        thread.state
+        (thread.state, thread.core as Int)
     }
     match state {
         case Runnable -> ready_move(slot, level),
+        case Running -> {
+            threads().at(slot).level = level
+            if c != this_core() && ready_above_on(c, level) {
+                wake_core(c)
+            }
+        },
         case _ -> { threads().at(slot).level = level },
     }
 }
@@ -934,7 +1008,8 @@ public(package) func free_thread_slot(t: ThreadIndex) unsafe {
                             wake_latched: false, section_at: 0, section_va: 0,
                             park_wakeable: false,
                             park_deadline: UInt64.max, refs: 0,
-                            generation: next as UInt32)
+                            generation: next as UInt32,
+                            kill_doom: 0, removal: 0)
     }
 }
 

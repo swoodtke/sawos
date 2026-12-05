@@ -281,6 +281,41 @@ SECTION_CHILD_PKG = os.path.join(TESTS_DIR, "section-child")
 SECTION_RAW_PKG = os.path.join(TESTS_DIR, "section-raw")
 SECTION_TICK_PKG = os.path.join(TESTS_DIR, "section-tick")
 SECTION_THREAD_PKG = os.path.join(TESTS_DIR, "section-thread")
+# The second core (spec §7): roots that place processes and threads on the
+# cores, and the child they launch, whose role says what it does.
+CORE_CHILD_PKG = os.path.join(TESTS_DIR, "core-child")
+CORE_PLACE_PKG = os.path.join(TESTS_DIR, "core-place")
+CORE_REFUSED_PKG = os.path.join(TESTS_DIR, "core-refused")
+CORE_THREADS_PKG = os.path.join(TESTS_DIR, "core-threads")
+CORE_DEFAULT_PKG = os.path.join(TESTS_DIR, "core-default")
+CORE_PARALLEL_PKG = os.path.join(TESTS_DIR, "core-parallel")
+CORE_WAKE_PKG = os.path.join(TESTS_DIR, "core-wake")
+CORE_INHERIT_PKG = os.path.join(TESTS_DIR, "core-inherit")
+CORE_TIMER_PKG = os.path.join(TESTS_DIR, "core-timer")
+CORE_DEADLOCK_PKG = os.path.join(TESTS_DIR, "core-deadlock")
+CORE_BUSY_PKG = os.path.join(TESTS_DIR, "core-busy")
+CORE_HEAP_PKG = os.path.join(TESTS_DIR, "core-heap")
+CHILD_CORE_HEAP_PKG = os.path.join(TESTS_DIR, "child-core-heap")
+# Across the cores (spec §7, §8): ends, kills and removals made on one core
+# while the process they end or narrow runs on the other. `tests/corekit`
+# holds every round; each root calls one, and `core-across` is their child.
+CORE_ACROSS_PKG = os.path.join(TESTS_DIR, "core-across")
+CORE_KILL_PKG = os.path.join(TESTS_DIR, "core-kill")
+CORE_KILL_TRAP_PKG = os.path.join(TESTS_DIR, "core-kill-trap")
+CORE_KILL_BUSY_PKG = os.path.join(TESTS_DIR, "core-kill-busy")
+CORE_KILL_EXIT_PKG = os.path.join(TESTS_DIR, "core-kill-exit")
+CORE_EXIT_SIBLING_PKG = os.path.join(TESTS_DIR, "core-exit-sibling")
+CORE_FAULT_SIBLING_PKG = os.path.join(TESTS_DIR, "core-fault-sibling")
+CORE_TWO_ENDS_PKG = os.path.join(TESTS_DIR, "core-two-ends")
+CORE_MAP_GROW_PKG = os.path.join(TESTS_DIR, "core-map-grow")
+CORE_UNMAP_PKG = os.path.join(TESTS_DIR, "core-unmap")
+CORE_UNMAP_REMAP_PKG = os.path.join(TESTS_DIR, "core-unmap-remap")
+CORE_LOCK_CHURN_PKG = os.path.join(TESTS_DIR, "core-lock-churn")
+CORE_SECTION_PKG = os.path.join(TESTS_DIR, "core-section")
+CORE_LOCK_PKG = os.path.join(TESTS_DIR, "core-lock")
+CORE_PKTRING_PKG = os.path.join(TESTS_DIR, "core-pktring")
+CORE_DOOM_FIRST_PKG = os.path.join(TESTS_DIR, "core-doom-first")
+CHILD_TWO_DELIVERIES_PKG = os.path.join(TESTS_DIR, "child-two-deliveries")
 # The inheritance lock (spec §7): a root that launches a child into each rule,
 # and a child at the C altitude for the words the typed tier cannot name.
 LOCK_ROOT_PKG = os.path.join(TESTS_DIR, "lock-root")
@@ -1518,8 +1553,11 @@ ARCHES = [
         # implemented, which locks the kernel, the UART and the finisher away
         # from root by saying nothing about them.
         "tier": TIER_ISOLATED,
-        # `-bios none`: no OpenSBI, the kernel IS the reset target.
-        "qemu_args": ["-M", "virt", "-bios", "none", "-cpu", "rv32,zkr=on"],
+        # `-bios none`: no OpenSBI, the kernel IS the reset target. Two harts,
+        # the board's `cores`: the emulator runs each on a host thread of its
+        # own (multi-threaded TCG is its default for this target).
+        "qemu_args": ["-M", "virt", "-bios", "none", "-cpu", "rv32,zkr=on",
+                      "-smp", "2"],
         # The virtio-mmio bus a network device is placed at (`-device ...,
         # bus=virtio-mmio-bus.N`): the last transport, which is the board's
         # `VIRTIO7` (`hal/riscv32/board.toml`).
@@ -4905,6 +4943,524 @@ TEST_CASES = [
                        "SOS sectionthread: mapped: the stack's row "
                        "unmapped\n",
                        "SOS sectionthread: done\n"],
+        "expect_clean_exit": True,
+    },
+    # --- the second core (spec §7) ------------------------------------------
+    # riscv32 runs on two harts; every other platform has one core, so these
+    # cases boot there alone. Each ordering between the cores waits on what
+    # the other side does, never on the clock, and the kernels arm no tick,
+    # so a thread that spins keeps its core: on one core the case times out.
+    {
+        # Core 0 releases core 1 before root is loaded and waits for it to say
+        # it is up; a core that never comes up hangs the boot.
+        "name": "smp_up",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": THREAD_BASICS_PKG,
+        "expect_out": ["{banner}", "\nSOS: core 1 up\nSOS: root image ok",
+                       "SOS: console handover"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A launcher's set and main core place a child's main thread, and a
+        # child placed nowhere runs on the core of the thread that starts it:
+        # `tests/core-place` says what each line rules out.
+        "name": "core_place",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_PLACE_PKG,
+        "children": [CORE_CHILD_PKG],
+        "expect_out": [
+            "{banner}",
+            "SOS coreplace: set {{0}}\nSOS corechild: main on core 0\n",
+            "SOS coreplace: set {{0}} ended status=65536\n",
+            "SOS coreplace: set {{1}}\nSOS corechild: main on core 1\n",
+            "SOS coreplace: set {{1}} ended status=65536\n",
+            "SOS coreplace: unplaced, launched from core 1\n"
+            "SOS corechild: main on core 1\n",
+            "SOS coreplace: unplaced, launched from core 1 ended "
+            "status=65536\n",
+            "SOS coreplace: set {{0, 1}}, main 1\n"
+            "SOS corechild: main on core 1\n",
+            "SOS coreplace: set {{0, 1}}, main 1 ended status=65536\n",
+            "SOS coreplace: done\n",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
+        # `ProcessOp.Cores`' refusals in their order, and `ThreadOp.Start`'s
+        # two: a core outside the set, and none named by a starter outside it,
+        # which is root's own and stops the machine. `tests/core-refused` says
+        # how each is made.
+        "name": "core_refused",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_REFUSED_PKG,
+        "children": [CORE_CHILD_PKG, CORE_CHILD_PKG],
+        "expect_out": [
+            "{banner}",
+            "SOS corerefused: denied\n"
+            "SOS corechild: denied: asking without the right\n"
+            "SOS: process fault: access denied process={one}\n",
+            "SOS corerefused: denied ended status=131075\n",
+            "SOS corerefused: state\n"
+            "SOS corechild: state: asking of a started process\n"
+            "SOS: process fault: object in the wrong state process={one}\n",
+            "SOS corerefused: state ended status=131077\n",
+            "SOS corerefused: empty\nSOS corechild: empty: asking for no core\n"
+            "SOS: process fault: argument outside its domain process={one}\n",
+            "SOS corerefused: empty ended status=131081\n",
+            "SOS corerefused: past\nSOS corechild: past: asking for core 7\n"
+            "SOS: process fault: argument outside its domain process={one}\n",
+            "SOS corerefused: past ended status=131081\n",
+            "SOS corerefused: outside\n"
+            "SOS corechild: outside: main on core 1, the set {{0}}\n"
+            "SOS: process fault: argument outside its domain process={one}\n",
+            "SOS corerefused: outside ended status=131081\n",
+            "SOS corerefused: astray\n"
+            "SOS corechild: astray: a thread on core 1, the set {{0}}\n"
+            "SOS: process fault: argument outside its domain process={one}\n",
+            "SOS corerefused: astray ended status=131081\n",
+            "SOS corerefused: unplaced start\n"
+            "SOS corerefused: from core 0, a thread of a child on {{1}}\n"
+            "SOS: process fault: argument outside its domain "
+            "process={zero}\n",
+        ],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_PROCESS_FAULT,
+    },
+    {
+        # Two threads of one process run at once on two cores: each counts
+        # until the other's count moves, with no tick (`tests/core-threads`).
+        "name": "core_threads",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_THREADS_PKG,
+        "expect_out": ["{banner}",
+                       "SOS corethreads: A on core 0 and B on core 1 saw each "
+                       "other count\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A thread started with no core runs on its starter's core, in a
+        # process whose set holds both (`tests/core-default`).
+        "name": "core_thread_default",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_DEFAULT_PKG,
+        "expect_out": ["{banner}",
+                       "SOS coredefault: started from core 0, ran on core 0\n",
+                       "SOS coredefault: started from core 1, ran on core 1\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # Two children on two cores, each spinning until the other's signal
+        # lands, with no tick (`tests/core-parallel`).
+        "name": "core_parallel",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_PARALLEL_PKG,
+        "children": [CORE_CHILD_PKG, CORE_CHILD_PKG],
+        "expect_out": ["{banner}",
+                       "SOS coreparallel: both children ended\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A wake made on core 0 for a thread on core 1, whose core is running
+        # a lower thread and then idle: the reschedule interrupt
+        # (`tests/core-wake`).
+        "name": "core_wake",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_WAKE_PKG,
+        "children": [CORE_CHILD_PKG],
+        "expect_out": ["{banner}",
+                       "SOS corewake: busy: root signals from core 0\n"
+                       "SOS corechild: H woke on core 1\n"
+                       "SOS corechild: busy: the spinner saw H run on core 1\n",
+                       "SOS corewake: busy ended status=65536\n",
+                       "SOS corewake: idle: root answers from core 0\n"
+                       "SOS corechild: idle: the answer woke core 1\n",
+                       "SOS corewake: idle ended status=65536\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The inheritance lock's raise of a holder ready on the other core
+        # reaches that core, with no tick (`tests/core-inherit`).
+        "name": "core_inherit",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_INHERIT_PKG,
+        "expect_out": ["{banner}",
+                       "SOS coreinherit: W took the lock from H, raised on "
+                       "core 1\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A Timer armed on core 1 fires through core 0's comparator and wakes
+        # its thread across the cores (`tests/core-timer`).
+        "name": "core_timer",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_TIMER_PKG,
+        "children": [CORE_CHILD_PKG],
+        "expect_out": ["{banner}",
+                       "SOS corechild: timer: woke on core 1\n",
+                       "SOS coretimer: the child ended status=65536\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A deadlock is the machine's: one line once both cores' threads have
+        # parked (`tests/core-deadlock`).
+        "name": "core_deadlock",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_DEADLOCK_PKG,
+        "expect_out": ["{banner}",
+                       "SOS coredeadlock: both cores' threads park\n",
+                       "SOS: deadlock: every thread is blocked and nothing "
+                       "can wake one\n"],
+        "expect_tail": "SOS: deadlock: every thread is blocked and nothing "
+                       "can wake one",
+        "expect_clean_exit": False,
+        "expect_status": EXIT_DEADLOCK,
+    },
+    {
+        # No deadlock while core 1 still runs a thread: core 0 idles with its
+        # only thread parked, and the thread's exit wakes it
+        # (`tests/core-busy`).
+        "name": "core_not_deadlock",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_BUSY_PKG,
+        "expect_out": ["{banner}",
+                       "SOS corebusy: root joins T on core 1\n"
+                       "SOS corebusy: T ended with code 7, and no deadlock "
+                       "was called\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The runtime's arena and its pool heap with two threads of one
+        # process allocating, filling, checking and freeing each other's
+        # blocks on two cores at once, the pool heap growing on one core while
+        # the other allocates (`tests/child-core-heap`). The contention counts
+        # are printed and not asserted.
+        "name": "core_heap",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_HEAP_PKG,
+        "children": [CHILD_CORE_HEAP_PKG],
+        "heap_pools": [0x20000],
+        "expect_out": ["{banner}",
+                       "SOS coreheap: cores 0 and 1, 300 blocks each, 0 "
+                       "refused, 0 lost\n"
+                       "SOS coreheap: half the heap came back, its size "
+                       "unchanged\n",
+                       "SOS heaplaunch: arena ended status=65536\n",
+                       "SOS coreheap: cores 0 and 1, 300 blocks each, 0 "
+                       "refused, 0 lost\n"
+                       "SOS coreheap: half the heap came back, its size "
+                       "unchanged\n",
+                       "SOS heaplaunch: pool heap ended status=65536\n",
+                       "SOS heaplaunch: done"],
+        "expect_clean_exit": True,
+    },
+    # --- across the cores (spec §7, §8) -------------------------------------
+    # An end, a kill or a removal made on one core while the process it ends
+    # or narrows runs user code on the other. `tests/corekit` says how each
+    # round is made and what turns it red. A status word is `Exited` (1),
+    # `Faulted` (2) or `Killed` (3) << 16, with the code in the low half; a
+    # kill passes 42.
+    {
+        # The stop of the machine across the cores (spec §9), from harness
+        # kernels: core 0 stops it holding the lock while core 1 spins for
+        # the lock, masked (`tests/core_stop.saw`); core 1 stops it from its
+        # lock spin while core 0 holds the lock (`core_stop_unlocked.saw`);
+        # and core 1 stops it as it goes idle while core 0 sleeps idle, which
+        # finds the lock free and parks at its take rather than run on
+        # (`core_stop_idle.saw`). Each says where every core stopped, then
+        # reports the stacks' peaks, which fails the run if a stop path
+        # reached a stack's far end; the peaks are printed and not matched.
+        "name": "core_stop",
+        "arches": ["riscv32"],
+        "src": os.path.join(TESTS_DIR, "core_stop.saw"),
+        "stack_peak": True,
+        "expect_out": ["{banner}",
+                       "SOS: core 1 up\n",
+                       "SOS: core 0 stops the machine, holding the kernel "
+                       "lock\n"
+                       "SOS: core 1 stopped, not holding the kernel lock\n",
+                       "SOS: kernel stack peak=",
+                       "SOS: entry stack peak=",
+                       "SOS: entry stack peak="],
+        "expect_clean_exit": True,
+    },
+    {
+        "name": "core_stop_unlocked",
+        "arches": ["riscv32"],
+        "src": os.path.join(TESTS_DIR, "core_stop_unlocked.saw"),
+        "stack_peak": True,
+        "expect_out": ["{banner}",
+                       "SOS: core 1 up\n",
+                       "SOS: core 1 stops the machine, not holding the kernel "
+                       "lock\n"
+                       "SOS: core 0 stopped, holding the kernel lock\n",
+                       "SOS: kernel stack peak=",
+                       "SOS: entry stack peak=",
+                       "SOS: entry stack peak="],
+        "expect_clean_exit": True,
+    },
+    {
+        "name": "core_stop_idle",
+        "arches": ["riscv32"],
+        "src": os.path.join(TESTS_DIR, "core_stop_idle.saw"),
+        "stack_peak": True,
+        "expect_out": ["{banner}",
+                       "SOS: core 1 up\n",
+                       "SOS: core 1 stops the machine, not holding the kernel "
+                       "lock\n"
+                       "SOS: core 0 stopped, not holding the kernel lock\n",
+                       "SOS: kernel stack peak=",
+                       "SOS: entry stack peak=",
+                       "SOS: entry stack peak="],
+        "expect_clean_exit": True,
+    },
+    {
+        # Two faults owed to one process in one trap (spec §8): two of its
+        # calls parked for room have had their records rewritten, one to a
+        # length past a message (`BadArg`, 9) and one to a body in no row
+        # (`BadBuffer`, 11), and root drops the ring's server end, which
+        # resumes both. The first owed stands: the fault line and the status
+        # word both name `BadArg`. A later doom that replaced the first would
+        # end the process with `BadBuffer`.
+        "name": "doom_first_stands",
+        "arches": ["riscv32", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_DOOM_FIRST_PKG,
+        "children": [CHILD_TWO_DELIVERIES_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: process fault: argument outside its domain "
+                       "process={one}\n",
+                       "SOS doomfirst: the child ended status=131081\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A child on {1} spinning in user mode, killed from core 0: the kill
+        # dooms it and answers once core 1 has ended it.
+        "name": "core_kill",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_KILL_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "expect_out": ["{banner}",
+                       "SOS corekill: the kill answered Ok\n",
+                       "SOS corekill: a second kill answered Revoked\n",
+                       "SOS corekill: the child ended status=196650\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # Kills landing while the victim's thread is between its trap and the
+        # kernel lock: each answers `Ok`, and no core runs a freed slot.
+        "name": "core_kill_trap",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_KILL_TRAP_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "expect_out": ["{banner}",
+                       "SOS corekilltrap: 64 kills answered Ok, and each "
+                       "child ended Killed\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A kill of a child whose thread traps and returns in a tight loop.
+        "name": "core_kill_busy",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_KILL_BUSY_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "expect_out": ["{banner}",
+                       "SOS corekillbusy: the kill answered Ok\n",
+                       "SOS corekillbusy: the child ended status=196650\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A kill racing its victim's own exit: whichever comes first, the
+        # process ends once, and the kill's answer and the status name the
+        # same end. Which end won is printed and not asserted.
+        "name": "core_kill_exit",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_KILL_EXIT_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "expect_out": ["{banner}",
+                       "SOS corekillexit: the answer and the status name one "
+                       "end\n"],
+        "expect_regex": [r"\A(?![\s\S]*SOS: process teardown[^\n]*"
+                         r"process=0x00000001\n[\s\S]*"
+                         r"SOS: process teardown[^\n]*"
+                         r"process=0x00000001\n)"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A child's thread on core 0 exits it while its sibling stores a
+        # pattern on core 1: the process ends once, with the exit's code, and
+        # a second child in the same memory never reads the pattern.
+        "name": "core_exit_sibling",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_EXIT_SIBLING_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: process exit: code=0x00000005 "
+                       "process=0x00000001\n",
+                       "SOS coreexitsibling: the first child ended "
+                       "status=65541\n",
+                       "SOS coreacross: the second child never read the "
+                       "first's pattern\n",
+                       "SOS coreexitsibling: the second child ended "
+                       "status=65536\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The same with a fault on core 0 for the exit.
+        "name": "core_fault_sibling",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_FAULT_SIBLING_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: fault ",
+                       "SOS corefaultsibling: the first child ended "
+                       "status=131072\n",
+                       "SOS coreacross: the second child never read the "
+                       "first's pattern\n",
+                       "SOS corefaultsibling: the second child ended "
+                       "status=65536\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A child's two threads, one on each core, end it with codes 1 and 2
+        # at once: one exit line, and the status names the same code. Which
+        # code won is printed and not asserted.
+        "name": "core_two_ends",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_TWO_ENDS_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: process exit: code=0x",
+                       "SOS coretwoends: the child ended status=6553"],
+        "expect_regex": [r"\A(?![\s\S]*SOS: process exit[\s\S]*"
+                         r"SOS: process exit)",
+                         r"SOS: process exit: code=0x00000001 [\s\S]*"
+                         r"SOS coretwoends: the child ended status=65537\n"
+                         r"|SOS: process exit: code=0x00000002 [\s\S]*"
+                         r"SOS coretwoends: the child ended status=65538\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # Growths of a row made on core 0, each touched on core 1 before
+        # core 1 has entered the kernel: the stale domain's fault is retried
+        # after the replay and charged to nobody.
+        "name": "core_map_grow",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_MAP_GROW_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "heap_pools": [0x2000],
+        "expect_out": ["{banner}",
+                       "SOS coreacross: core 1 touched 32 growths with no "
+                       "fault\n",
+                       "SOS coremapgrow: the child ended status=65536\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # Root unmaps a row a child on {1} spins reading: the unmap answers
+        # once core 1 has replayed, the range comes back, and the reader
+        # faults rather than read root's pattern.
+        "name": "core_unmap",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_UNMAP_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "heap_pools": [0x2000],
+        "expect_out": ["{banner}",
+                       "SOS coreunmap: the unmap answered Ok\n",
+                       "SOS coreunmap: the range came back, and root stores "
+                       "its pattern\n",
+                       "SOS coreunmap: the reader ended status=131072\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A row unmapped on core 0 while the sibling on core 1 maps its
+        # memory again at the same address: the unmap answers `Ok`, and the
+        # new row stays mapped. Whether the map landed between the unmap's
+        # two passes is printed and not asserted.
+        "name": "core_unmap_remap",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_UNMAP_REMAP_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "heap_pools": [0x2000],
+        "expect_out": ["{banner}",
+                       "SOS coreacross: the unmap answered Ok\n"
+                       "SOS coreacross: the new row stayed mapped: true\n",
+                       "SOS coreunmapremap: the child ended status=65536\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # Both cores make, signal, drain and drop Events at once, for a fixed
+        # count: every count exact.
+        "name": "core_lock_churn",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_LOCK_CHURN_PKG,
+        "expect_out": ["{banner}",
+                       "SOS corelockchurn: A on core 0, B on core 1, the "
+                       "shared sum=2000\n",
+                       "SOS corelockchurn: the Event and handle quota came "
+                       "back\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A thread's section is its own across the cores: a sibling on the
+        # other core parks and runs while it is held.
+        "name": "core_section",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_SECTION_PKG,
+        "expect_out": ["{banner}",
+                       "SOS coresection: B parked and ran 32 times on core "
+                       "1\n"
+                       "SOS coresection: A held its section on core 0, "
+                       "depth=1\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # One inheritance lock taken from both cores: every count exact.
+        "name": "core_lock",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_LOCK_PKG,
+        "expect_out": ["{banner}",
+                       "SOS corelock: A on core 0, B on core 1, "
+                       "count=4000\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A packet ring between two processes on two cores, root on core 0
+        # and a child on {1}, each spinning on it with no doorbell: every
+        # packet and every echo in order.
+        "name": "pktring",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_PKTRING_PKG,
+        "children": [CORE_ACROSS_PKG],
+        "heap_pools": [0x2000],
+        "expect_out": ["{banner}",
+                       "SOS pktring: the server ended status=65536\n"
+                       "SOS pktring: root, on core 0, took 2000 echoes in "
+                       "order\n"],
         "expect_clean_exit": True,
     },
     {
@@ -13222,6 +13778,23 @@ TEST_CASES = [
                        "SOS fullbands: the start returned",
                        "root: bands ended status=65536"],
         "expect_tail": "root: bands ended status=65536",
+        "expect_clean_exit": True,
+    },
+
+    # A process whose declaration asks for both cores and its main thread on
+    # core 1 (`tests/images/stock_cores.toml`), which root grants between the
+    # child's creation and its start: its main thread runs on core 1, and a
+    # thread it starts on core 0 runs there (`tests/stock-cores`).
+    {
+        "name": "stock_cores",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "stock_cores.toml"},
+        "expect_out": ["{banner}",
+                       "SOS stockcores: main on core 1\n"
+                       "SOS stockcores: a thread on core 0\n",
+                       "root: cores ended status=65536"],
+        "expect_tail": "root: cores ended status=65536",
         "expect_clean_exit": True,
     },
 

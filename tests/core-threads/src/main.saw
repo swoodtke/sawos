@@ -1,0 +1,58 @@
+// Two threads of one process run at once on two cores (spec §7). Root may run
+// on every core; its main thread starts A on core 0 and B on core 1 and joins
+// both. Each reads the core it runs on and counts until the other's count
+// moves, with no syscall in the loop. The kernel arms no tick, so on one core
+// the first to run counts for good and the case times out:
+//
+//   SOS corethreads: A on core 0 and B on core 1 saw each other count
+//
+// A kernel that ran both on one core prints the same core twice, or never
+// prints.
+
+import sos.{SosStatus, Thread, this_core}
+import sosmain
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK_A: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_B: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// Each thread's count: A's at 0, B's at 1.
+static COUNTS: [Atomic<Int>; 2]
+
+func top_of(base: UInt) -> UInt {
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Result<Void, SosStatus> {
+    let a = try sosmain.context().process().thread_create(
+        run: counts, arg: 0, stack_top: top_of(stack_a()))
+    let b = try sosmain.context().process().thread_create(
+        run: counts, arg: 1, stack_top: top_of(stack_b()))
+    try a.start(core: 0)
+    try b.start(core: 1)
+    let core_a = try a.join()
+    let core_b = try b.join()
+    print("SOS corethreads: A on core {} and B on core {} saw each other count",
+          core_a, core_b)
+    return
+}
+
+func stack_a() unsafe -> UInt {
+    ((&var STACK_A) as UnsafePointer<UInt>) as UInt
+}
+
+func stack_b() unsafe -> UInt {
+    ((&var STACK_B) as UnsafePointer<UInt>) as UInt
+}
+
+/// Count at `COUNTS[me]` until the other's count moves, then answer the core
+/// this thread ran on.
+func counts(me: UInt) sync -> UInt {
+    let mine = me as Int
+    let other = 1 - mine
+    while COUNTS[other].load() == 0 {
+        let _ = COUNTS[mine].fetch_add(1)
+    }
+    let _ = COUNTS[mine].fetch_add(1)
+    this_core() as UInt
+}

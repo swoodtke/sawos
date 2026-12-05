@@ -1,0 +1,78 @@
+// No deadlock while another core still runs a thread (spec §7). Root may run
+// on every core. Its main thread starts T on core 1 and parks on T's join, and
+// T exits only once root's park has happened, so core 0, with its one thread
+// parked, finds nothing ready and nothing outside the threads to wait for
+// while T still runs on core 1. It idles, and T's exit wakes root across the
+// cores. The kernel arms no tick and nothing is bound or armed.
+//
+// The order is made by the process's `syscalls` count (`Process.stats()`),
+// which the kernel bumps at a trap's entry, before the op, under the kernel
+// lock:
+//
+//   1. T, once its start-up is done, says it is running (`RUNNING`) and makes
+//      no syscall until root's next word.
+//   2. Root, once T runs, reads its count (its last syscall before the
+//      join), publishes it (`BASE`) and joins T, which parks.
+//   3. T reads the count until it holds root's join besides T's own reads:
+//      the join's trap, and so its park, which the same entry makes, is
+//      behind it. Then T exits.
+//
+//   SOS corebusy: root joins T on core 1
+//   SOS corebusy: T ended with code 7, and no deadlock was called
+//
+// A kernel that judged deadlock from its own core's lists stops the machine
+// at root's park, with its deadlock line between the two.
+
+import sos.{SosStatus, Thread}
+import sosmain
+
+static CODE: UInt = 7
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// Set by T once its start-up's syscalls are behind it.
+static RUNNING: Atomic<Int> = Atomic(0)
+
+/// Root's `syscalls` count just before its join, or 0 before root reads it
+/// (a read counts itself, so a count is never 0).
+static BASE: Atomic<Int> = Atomic(0)
+
+func top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Result<Void, SosStatus> {
+    let t = try sosmain.context().process().thread_create(
+        run: waits, arg: 0, stack_top: top())
+    try t.start(core: 1)
+    print("SOS corebusy: root joins T on core 1")
+    while RUNNING.load() == 0 {
+    }
+    let base = try sosmain.context().process().stats()
+    BASE.store(base.syscalls as Int)
+    let code = try t.join()
+    print("SOS corebusy: T ended with code {}, and no deadlock was called",
+          code)
+    return
+}
+
+/// T: wait for root's count, then for root's join to be in it.
+func waits(arg: UInt) sync -> UInt {
+    RUNNING.store(1)
+    while BASE.load() == 0 {
+    }
+    let base = BASE.load()
+    var reads = 0
+    while {
+        reads = reads + 1
+        let now = try sosmain.context().process().stats() catch {
+            panic("SOS corebusy: T's read was refused: {}", error)
+        }
+        if (now.syscalls as Int) >= base + reads + 1 {
+            break
+        }
+    }
+    CODE
+}
