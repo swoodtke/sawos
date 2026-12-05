@@ -1,11 +1,12 @@
 // The layout as numbers: each offset of a frame ring and an HCI ring written
 // out, the refusals of a shape the ring cannot have, and the index arithmetic
 // at its ends. Both sides compute these, so they are written here rather than
-// derived.
+// derived, but for the index words' size `W`, the machine word's, which moves
+// every offset before the slots.
 
-import pktring.{HEADER_BYTES, Layout, LayoutError, MAX_SLOT_BYTES, MAX_SLOTS,
-                Ring, SLOT_ALIGN, SlotRange, WORD_BYTES, advance_index, filled,
-                index_modulus, next_index, slot_of}
+import pktring.{Layout, LayoutError, MAX_SLOT_BYTES, MAX_SLOTS, Ring,
+                SLOT_ALIGN, SlotRange, WORD_BYTES, advance_index, filled,
+                header_bytes, index_bytes, index_modulus, next_index, slot_of}
 
 /// Holds `ok`, naming what failed when it does not.
 func check(ok: Bool, what: String) {
@@ -25,20 +26,23 @@ func refused(r: Result<Layout, LayoutError>, want: LayoutError) -> Bool {
 func main() {
     check(MAX_SLOTS == 256, "a ring holds at most 256 slots")
     check(MAX_SLOT_BYTES == 65536, "a slot is at most 64 KiB")
-    check(WORD_BYTES == 4 && HEADER_BYTES == 16 && SLOT_ALIGN == 64,
+    let w = index_bytes()
+    check(w == sizeof<UInt>() as UInt && (w == 4 || w == 8),
+          "an index word is the machine word")
+    check(WORD_BYTES == 4 && header_bytes() == 4 * w && SLOT_ALIGN == 64,
           "words, the header and the slot alignment")
 
     // A frame ring: 2048-byte slots, 8 to the server and 16 to the client.
     let f = try! Layout(slot_bytes: 2048, to_server: 8, to_client: 16)
-    check(f.head_offset(Ring.ToServer) == 0 && f.tail_offset(Ring.ToServer) == 4,
+    check(f.head_offset(Ring.ToServer) == 0 && f.tail_offset(Ring.ToServer) == w,
           "the ToServer index words")
-    check(f.head_offset(Ring.ToClient) == 8 && f.tail_offset(Ring.ToClient) == 12,
+    check(f.head_offset(Ring.ToClient) == 2 * w && f.tail_offset(Ring.ToClient) == 3 * w,
           "the ToClient index words")
-    check(f.length_offset(Ring.ToServer, 0) == 16, "the first ToServer length")
-    check(f.length_offset(Ring.ToServer, 7) == 44, "the last ToServer length")
-    check(f.length_offset(Ring.ToClient, 0) == 48, "the first ToClient length")
-    check(f.length_offset(Ring.ToClient, 15) == 108, "the last ToClient length")
-    // The lengths end at 112, so the slots start at 128.
+    check(f.length_offset(Ring.ToServer, 0) == 4 * w, "the first ToServer length")
+    check(f.length_offset(Ring.ToServer, 7) == 4 * w + 28, "the last ToServer length")
+    check(f.length_offset(Ring.ToClient, 0) == 4 * w + 32, "the first ToClient length")
+    check(f.length_offset(Ring.ToClient, 15) == 4 * w + 92, "the last ToClient length")
+    // The lengths end at 112 or 128, so the slots start at 128.
     check(f.slots_offset() == 128, "the slots start at the next 64")
     check(f.slot_offset(Ring.ToServer, 0) == 128, "the first ToServer slot")
     check(f.slot_offset(Ring.ToServer, 7) == 128 + 7 * 2048, "the last ToServer slot")
@@ -48,12 +52,14 @@ func main() {
     check(f.slots(Ring.ToServer) == 8 && f.slots(Ring.ToClient) == 16, "each ring's slots")
     check(f.slot_bytes() == 2048, "the slot size")
 
-    // An HCI ring whose lengths end on the alignment: 512-byte slots, 4 and 8.
-    // The lengths end at 16 + 48 = 64.
-    let h = try! Layout(slot_bytes: 512, to_server: 4, to_client: 8)
+    // An HCI ring whose lengths end on the alignment: 512-byte slots, 4 to the
+    // server and the rest of 64 bytes' length words to the client, 8 when the
+    // header is 16 bytes and 4 when it is 32.
+    let lengths = ((64 - header_bytes()) / 4) as UInt32
+    let h = try! Layout(slot_bytes: 512, to_server: 4, to_client: lengths - 4)
     check(h.slots_offset() == 64, "lengths ending on 64 start the slots there")
     check(h.slot_offset(Ring.ToClient, 0) == 64 + 4 * 512, "the first HCI ToClient slot")
-    check(h.bytes() == 64 + 12 * 512, "the whole HCI ring")
+    check(h.bytes() == 64 + (lengths as UInt) * 512, "the whole HCI ring")
 
     // One slot each, and the largest of everything.
     let one = try! Layout(slot_bytes: 4, to_server: 1, to_client: 1)

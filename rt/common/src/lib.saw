@@ -381,9 +381,14 @@ extern "C" {
 /// never running at once. Every window also runs inside the process's section
 /// (`window_open`) once the section word is registered, which only defers
 /// preemption: the holder is not switched away for a sibling while siblings
-/// would spin on the lock. In a process that has not registered, std's spin
-/// does not yield: under one level the holder runs once the spinner's slice
-/// ends, and a spinner above a preempted holder spins for good.
+/// would spin on the lock. A holder running on another core gives the lock
+/// back while the spinner spins. One preempted on the spinner's own core
+/// runs again when the spinner yields, which std's spin does after a run of
+/// failed attempts (`__saw_rt_thread_yield`), if it is at the spinner's
+/// level, or when the spinner's slice ends. A thread with no Thread handle
+/// of its own gives nothing up at the yield, and a yield never reaches a
+/// lower level, so a spinner above a holder preempted on its own core spins
+/// for good.
 ///
 /// Nothing in the window can panic or allocate: the heap is check-free and the
 /// window calls nothing else, so the panic path never meets the lock held by
@@ -511,6 +516,12 @@ func rt_dealloc(ptr: UnsafePointer<Int8>, size: UInt, align: UInt) unsafe {
 // lock, and swaps again otherwise. Every waiter parks, a thread with no
 // block included. This is `sos.Lock`'s protocol, written here because `sos`
 // sits above this module.
+//
+// Each side changes the word only by one sequentially consistent
+// compare-and-swap of the word itself: the give's clears the holder and
+// reads the bit in one step, and the kernel's wait sets the bit and reads
+// the holder in one step. The word's coherence orders the two, on one core
+// or two, so no fence is needed and no give is lost.
 //
 // The recursion depth is this module's, and only the holder touches it: a
 // thread that finds its own ID in the word, the bit aside, counts a take,

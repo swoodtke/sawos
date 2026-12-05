@@ -18,14 +18,16 @@ typedef unsigned long  usize;   // matches platform `Int` (ilp32 and LP64)
 
 // ---- word atomics ---------------------------------------------------------
 //
-// Plain read-modify-write. It is correct only while no involuntary switch or
-// interrupt handler can touch the same word between the read and the write,
-// and nothing here enforces that. In the kernel it holds because SOS is a
-// uniprocessor kernel (spec §7) running with interrupts masked. In a user
-// process whose threads share a refcount it holds only while nothing preempts
-// them. An armed scheduler tick, an interrupt handler touching a refcount, or
-// SMP each invalidates every function below, and they must be replaced
-// together.
+// Plain read-modify-write, for a target whose word compare-and-swap is no
+// instruction. It is correct only while nothing else can touch the same word
+// between the read and the write: no involuntary switch, no interrupt
+// handler and no other core. Nothing here enforces that. In the kernel the
+// kernel lock and interrupts masked in it hold it, on a board of one core;
+// in a user process whose threads share a refcount it holds only while
+// nothing preempts them. An armed scheduler tick, an interrupt handler
+// touching a refcount, or a second core each invalidates every function
+// below, and they must be replaced together. No board with a second core
+// uses them: every target that has one inlines its atomic instructions.
 //
 // The _4 family is what a 32-bit target needs; a 64-bit target that lowered
 // atomics to libcalls would add _8 beside it.

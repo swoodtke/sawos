@@ -7,7 +7,7 @@
 // real window, a field changed between the accessor's read and the use.
 
 import pktring.{Endpoint, FaultCounts, Layout, Ring, RingError, Shared,
-                SharedWindow, SlotRange}
+                SharedWindow, SlotRange, index_bytes}
 
 /// Holds `ok`, naming what failed when it does not.
 func check(ok: Bool, what: String) {
@@ -58,6 +58,15 @@ extension Fake: Shared {
 
     func store(&var self, offset: UInt, word: UInt32) unsafe {
         POOL[self.at].words[(offset / 4) as Int] = word
+    }
+
+    // An index word is kept in the word at its offset: every index fits one.
+    func load_index(&var self, offset: UInt) unsafe -> UInt {
+        self.load(offset) as UInt
+    }
+
+    func store_index(&var self, offset: UInt, index: UInt) unsafe {
+        self.store(offset, UInt32.from(truncating: index))
     }
 }
 
@@ -395,7 +404,10 @@ func window(mem: &var [UInt32; FAKE_WORDS], l: &Layout) unsafe -> SharedWindow {
 
 func between_read_and_use() unsafe {
     // Through a real window: the peer's head and a slot change after the
-    // accessor read them, and the use sees the first values.
+    // accessor read them, and the use sees the first values. An index word is
+    // a machine word and the memory little-endian, so the low word of one
+    // holds its value.
+    @align(sizeof<UInt>())
     var mem: [UInt32; FAKE_WORDS] = [0; FAKE_WORDS]
     let l = layout()
     var s = Endpoint.server(window(&var mem, &l), l)
@@ -540,6 +552,24 @@ func window_bounds() unsafe {
     check(odd.holds(8) && not odd.holds(12), "a word cut by the end")
 }
 
+func index_bounds() unsafe {
+    // A window holds an index word, a machine word, wholly inside it at a
+    // multiple of the word's size.
+    let w = index_bytes()
+    var mem: [UInt32; FAKE_WORDS] = [0; FAKE_WORDS]
+    let at = (&var mem) as UnsafePointer<UInt32>
+    let win = SharedWindow(at: at, bytes: 4 * w)
+    check(win.holds_index(0) && win.holds_index(3 * w),
+          "the first and last index words")
+    check(not win.holds_index(4 * w), "the index word at the end")
+    check(not win.holds_index(4 * w - 2), "an index word past the end, misaligned")
+    check(not win.holds_index(2), "a misaligned index word inside")
+    check(not win.holds_index(0 &- w), "an index offset that would wrap")
+    let cut = SharedWindow(at: at, bytes: 4 * w - 2)
+    check(cut.holds_index(2 * w) && not cut.holds_index(3 * w),
+          "an index word cut by the end")
+}
+
 /// Two 2048-byte slots each way: 8256 bytes.
 func big_layout() -> Layout {
     try! Layout(slot_bytes: 2048, to_server: 2, to_client: 2)
@@ -580,13 +610,20 @@ func short_memory() unsafe {
 func fresh_ends() unsafe {
     // Memory a client allocates holds whatever it held: the client stores
     // every index word, the server only its own two.
+    let l = layout()
+    let to_server_head = l.head_offset(Ring.ToServer)
+    let to_server_tail = l.tail_offset(Ring.ToServer)
+    let to_client_head = l.head_offset(Ring.ToClient)
+    let to_client_tail = l.tail_offset(Ring.ToClient)
     let c = client_over(0xA5A5_A5A5)
-    check(peek(&c, 0) == 0 && peek(&c, 4) == 0 && peek(&c, 8) == 0 && peek(&c, 12) == 0,
+    check(peek(&c, to_server_head) == 0 && peek(&c, to_server_tail) == 0 &&
+          peek(&c, to_client_head) == 0 && peek(&c, to_client_tail) == 0,
           "the client stores every index word")
     let s = server_over(0xA5A5_A5A5)
-    check(peek(&s, 4) == 0 && peek(&s, 8) == 0, "the server stores its own index words")
-    check(peek(&s, 0) == 0xA5A5_A5A5 && peek(&s, 12) == 0xA5A5_A5A5,
-          "and leaves the client's")
+    check(peek(&s, to_server_tail) == 0 && peek(&s, to_client_head) == 0,
+          "the server stores its own index words")
+    check(peek(&s, to_server_head) == 0xA5A5_A5A5 &&
+          peek(&s, to_client_tail) == 0xA5A5_A5A5, "and leaves the client's")
     check(all_reads(&s) == 0, "and reads nothing")
 }
 
@@ -595,6 +632,7 @@ func main() {
     published_and_released()
     errors_read_once()
     window_bounds()
+    index_bounds()
     short_memory()
     index_past_count()
     index_out_of_order()

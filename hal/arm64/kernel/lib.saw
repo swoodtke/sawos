@@ -789,8 +789,9 @@ extern "C" {
 }
 
 /// Whether `CPACR_EL1` currently lets EL0 execute floating point and SIMD.
-/// Boot leaves it off. Uniprocessor kernel state, read and written only with
-/// interrupts masked.
+/// Boot leaves it off. Kernel state read and written only under the kernel
+/// lock with interrupts masked; it mirrors a register of each core, so it is
+/// one word because the kernel runs on one core (`CORES`).
 unsafe static var EL0_FP_ON: UInt = 0
 
 /// A fault from a floating-point or SIMD instruction at EL0, as `ESR_EL1`'s
@@ -1170,9 +1171,9 @@ func report_hex(v: UInt) {
 /// Set once a kernel fault is being reported, so a second fault taken while
 /// reporting exits immediately instead of looping on the console.
 ///
-/// An `unsafe static var` rather than an `Atomic`: SOS is a uniprocessor kernel
-/// that enables no interrupt sources in kernel mode (spec §7), and this flag is
-/// only touched with the machine already failing.
+/// An `unsafe static var` rather than an `Atomic`: the kernel runs on one core
+/// here (`CORES`) and enables no interrupt sources in kernel mode (spec §7),
+/// and this flag is only touched with the machine already failing.
 unsafe static var IN_KERNEL_FAULT: UInt8 = 0
 
 /// A trap the kernel itself took, i.e. a kernel bug. Reports the exception
@@ -1356,9 +1357,10 @@ unsafe static var PAGE_TABLES: [UInt64; PT_DESCRIPTORS] = [0; PT_DESCRIPTORS]
 /// switch a domain, so they must keep reaching the set the machine is running
 /// on.
 ///
-/// `unsafe static var`: one word of compound global state resting on spec §7's
-/// serialization argument (uniprocessor, and every writer runs with no
-/// preemption point in it).
+/// `unsafe static var`: one word of compound global state resting on the
+/// kernel lock (spec §9b), and every writer runs with no preemption point in
+/// it. It names the set one core is running on, so it is one word because the
+/// kernel runs on one core (`CORES`).
 unsafe static var CURRENT_SET: UInt = 0
 
 /// Descriptors per table at the 4 KiB granule: a table is one page of 8-byte
@@ -2246,7 +2248,7 @@ extension Gic {
         self.byte_at(GICD_IPRIORITYR, line).write(GIC_PRIORITY_ACTIVE)
         // A per-core line is delivered to the core it belongs to and its target
         // register is read-only; a shared one has to be pointed at a core, and
-        // this kernel is uniprocessor.
+        // core 0 serves every device line.
         if line >= GIC_PERCORE_LINES {
             self.byte_at(GICD_ITARGETSR, line).write(GIC_CPU0)
         }
@@ -2314,9 +2316,10 @@ public func irq_mask(line: UInt) unsafe {
 ///
 /// The acknowledge value is returned whole rather than masked to its line
 /// number, because on a multi-core machine it also carries which core sent a
-/// software-generated line and the completion has to give that back. This
-/// kernel is uniprocessor, so the field is always zero and the value is the
-/// line; an SMP port is where that stops being true.
+/// software-generated line and the completion has to give that back. The
+/// kernel runs on one core here (`CORES`) and sends no software-generated
+/// line, so the field is always zero and the value is the line; a second
+/// core on this board is where that stops being true.
 public func irq_claim(cause: UInt) unsafe -> UInt {
     let acknowledged = Gic().claim()
     if acknowledged == GIC_SPURIOUS {

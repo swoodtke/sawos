@@ -14,14 +14,19 @@
 //! so both sides compute the same layout and nothing in the memory describes
 //! itself.
 //!
+//! The four index words are machine words, `W` bytes each (`index_bytes()`:
+//! 4 on a 32-bit target, 8 on a 64-bit one), so each is one `Atomic<Int>`.
+//! Both sides of a ring run on one machine, so both compute the same `W`. The
+//! length words and the slots' words are 4 bytes on every target.
+//!
 //! ```text
 //! offset                          what
 //! 0                               ToServer head (the client writes it)
-//! 4                               ToServer tail (the server writes it)
-//! 8                               ToClient head (the server writes it)
-//! 12                              ToClient tail (the client writes it)
-//! 16                              ToServer length words, one per slot
-//! 16 + 4 * to_server              ToClient length words, one per slot
+//! W                               ToServer tail (the server writes it)
+//! 2W                              ToClient head (the server writes it)
+//! 3W                              ToClient tail (the client writes it)
+//! 4W                              ToServer length words, one per slot
+//! 4W + 4 * to_server              ToClient length words, one per slot
 //! base: the end of those, rounded up to SLOT_ALIGN
 //! base                            ToServer slots, slot_bytes each
 //! base + to_server * slot_bytes   ToClient slots, slot_bytes each
@@ -40,9 +45,17 @@
 //! The producer writes a slot's bytes and its length word, then advances the
 //! head; the consumer reads the head, then each slot's length word and bytes,
 //! then advances the tail. Each side keeps its own index in private memory
-//! and only ever stores it: the shared copy is for the peer. The kernel is
-//! uniprocessor and every shared access is volatile, so the peer sees the
-//! stores in program order.
+//! and only ever stores it: the shared copy is for the peer.
+//!
+//! The two sides may run at once on two cores, so the index words carry the
+//! ordering. An index is stored and loaded as an `Atomic<Int>`, whose
+//! operations are sequentially consistent: a store is a release, which no
+//! earlier access to the ring moves past, and a load an acquire, which no
+//! later access moves before. So a consumer that loads a head sees every slot
+//! and length word the producer wrote before it stored that head, and a
+//! producer that loads a tail writes no slot the consumer is still reading.
+//! The other words are single volatile accesses, ordered by the index words
+//! around them.
 //!
 //! # A shared ring is input
 //!
@@ -136,11 +149,19 @@ public static MAX_SLOTS: UInt32 = 256
 /// The largest slot. Slots are whole words.
 public static MAX_SLOT_BYTES: UInt32 = 65536
 
-/// The bytes of a word, an index or a length.
+/// The bytes of a length word, and of each word of a slot.
 public static WORD_BYTES: UInt32 = 4
 
-/// The four index words, before the length words.
-public static HEADER_BYTES: UInt32 = 16
+/// The bytes of an index word: the machine word's, so an index is one
+/// `Atomic<Int>`.
+public func index_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+/// The bytes of the four index words, before the length words.
+public func header_bytes() -> UInt {
+    4 * index_bytes()
+}
 
 /// Where the slot array starts: the first multiple of this past the length
 /// words. A slot size that is a multiple of it keeps every slot aligned to it.
@@ -251,13 +272,13 @@ extension Layout {
     public func head_offset(&self, ring: Ring) -> UInt {
         match ring {
             case ToServer -> 0,
-            case ToClient -> 8,
+            case ToClient -> 2 * index_bytes(),
         }
     }
 
     /// The offset of `ring`'s tail word.
     public func tail_offset(&self, ring: Ring) -> UInt {
-        self.head_offset(ring) + WORD_BYTES as UInt
+        self.head_offset(ring) + index_bytes()
     }
 
     /// The offset of the length word of `ring`'s slot `slot`. A slot past the
@@ -268,14 +289,16 @@ extension Layout {
             case ToServer -> 0,
             case ToClient -> self.to_server,
         }
-        (HEADER_BYTES + (first + slot) * WORD_BYTES) as UInt
+        header_bytes() + ((first + slot) * WORD_BYTES) as UInt
     }
 
     /// Where the slot array starts.
     public func slots_offset(&self) -> UInt {
-        let lengths = HEADER_BYTES + (self.to_server + self.to_client) * WORD_BYTES
-        let rem = lengths % SLOT_ALIGN
-        if rem == 0 { lengths as UInt } else { (lengths + SLOT_ALIGN - rem) as UInt }
+        let lengths = header_bytes() +
+            ((self.to_server + self.to_client) * WORD_BYTES) as UInt
+        let align = SLOT_ALIGN as UInt
+        let rem = lengths % align
+        if rem == 0 { lengths } else { lengths + align - rem }
     }
 
     /// The offset of `ring`'s slot `slot`. A slot past the ring's count is a
@@ -379,21 +402,33 @@ public struct SlotRef {
 extension SlotRef: Equatable {}
 
 /// The ring's memory, word by word: what an `Endpoint` reads and writes
-/// through. An offset is a byte offset, a multiple of `WORD_BYTES`, and the
-/// word is inside the ring's `Layout.bytes()`; the `Endpoint` computes every
-/// offset it passes from its layout.
+/// through. An offset is a byte offset inside the ring's `Layout.bytes()`;
+/// the `Endpoint` computes every offset it passes from its layout. A length
+/// or slot word is 4 bytes at a multiple of `WORD_BYTES`, and an index word
+/// a machine word at a multiple of `index_bytes()`.
 public trait Shared {
-    /// The word at `offset`.
+    /// The length or slot word at `offset`.
     func load(&var self, offset: UInt) -> UInt32
 
-    /// Writes `word` at `offset`.
+    /// Writes `word` at `offset`, a length or slot word.
     func store(&var self, offset: UInt, word: UInt32)
+
+    /// The index word at `offset`, loaded with acquire ordering: no later
+    /// access to the ring moves before it.
+    func load_index(&var self, offset: UInt) -> UInt
+
+    /// Writes `index` at `offset`, an index word, with release ordering: no
+    /// earlier access to the ring moves past it.
+    func store_index(&var self, offset: UInt, index: UInt)
 }
 
 /// A ring mapped into this process: `bytes` bytes from an address.
 ///
-/// Every access is one volatile load or store, so the compiler neither drops
-/// nor repeats one: a field read once in the source is read once.
+/// Every access is one load or store, so the compiler neither drops nor
+/// repeats one: a field read once in the source is read once. A length or
+/// slot word is a volatile access, and an index word an `Atomic<Int>`'s,
+/// which is sequentially consistent and so both the release and the acquire
+/// the ring's order rests on (the module's header).
 ///
 /// Only the `unsafe` init makes one, so every window is one its maker vouched
 /// for, and an access outside it panics rather than reaching past it.
@@ -405,8 +440,9 @@ public struct SharedWindow {
 }
 
 extension SharedWindow {
-    /// The window of `bytes` bytes at `at`: a mapping's base, word-aligned,
-    /// with at least `bytes` bytes mapped readable and writable.
+    /// The window of `bytes` bytes at `at`: a mapping's base, aligned to a
+    /// machine word, with at least `bytes` bytes mapped readable and
+    /// writable.
     public init(at: UnsafePointer<UInt32>, bytes: UInt) unsafe -> SharedWindow {
         SharedWindow(base: at as UInt, bytes: bytes)
     }
@@ -418,7 +454,7 @@ extension SharedWindow {
     /// so nothing past the ring is reachable through it.
     ///
     /// Still `unsafe`: the caller vouches that `at` and `len` are those of a
-    /// word-aligned, readable and writable row.
+    /// readable and writable row aligned to a machine word.
     public init(at: UnsafePointer<UInt32>, len: UInt,
                 layout: &Layout) unsafe -> Result<SharedWindow, RingError> {
         if len < layout.bytes() {
@@ -434,11 +470,26 @@ extension SharedWindow {
             self.bytes - offset >= WORD_BYTES as UInt
     }
 
+    /// Whether the index word at `offset` is in the window: the offset is a
+    /// multiple of `index_bytes()` and the whole word lies inside.
+    public func holds_index(&self, offset: UInt) -> Bool {
+        offset % index_bytes() == 0 && offset <= self.bytes &&
+            self.bytes - offset >= index_bytes()
+    }
+
     func word(&self, offset: UInt) unsafe -> UnsafeMemory<UInt32, Device> {
         if not self.holds(offset) {
             panic("SharedWindow: offset out of range: {} (len {})", offset, self.bytes)
         }
         UnsafeMemory<UInt32, Device>(self.base + offset)
+    }
+
+    func index(&self, offset: UInt) unsafe -> UnsafePointer<Atomic<Int>> {
+        if not self.holds_index(offset) {
+            panic("SharedWindow: index offset out of range: {} (len {})",
+                  offset, self.bytes)
+        }
+        (self.base + offset) as UnsafePointer<Atomic<Int>>
     }
 }
 
@@ -449,6 +500,14 @@ extension SharedWindow: Shared {
 
     func store(&var self, offset: UInt, word: UInt32) unsafe {
         self.word(offset).write(word)
+    }
+
+    func load_index(&var self, offset: UInt) unsafe -> UInt {
+        UInt.from(truncating: self.index(offset)[0].load())
+    }
+
+    func store_index(&var self, offset: UInt, index: UInt) unsafe {
+        self.index(offset)[0].store(Int.from(truncating: index))
     }
 }
 
@@ -469,7 +528,7 @@ public enum RingError {
     /// A packet longer than a slot.
     case TooLong(len: UInt),
     /// The peer's index word is past the ring's index range.
-    case IndexPastCount(index: UInt32),
+    case IndexPastCount(index: UInt),
     /// The peer's index word is in range but where its index cannot be. A
     /// tail lies from the tail last read up to the head this end published:
     /// the peer frees only published slots, and never takes one back. A head
@@ -523,7 +582,7 @@ extension RingError: Printable {
             },
             case IndexPastCount(index) -> {
                 try! into.append(": ")
-                try! into.append(value: index as UInt)
+                try! into.append(value: index)
             },
             case IndexOutOfOrder(index) -> {
                 try! into.append(": ")
@@ -625,10 +684,10 @@ extension Endpoint<M: Shared> {
     /// this before it gives the memory to the server.
     public static func client(memory: M, layout: Layout) -> Endpoint<M> {
         var e = Endpoint.fresh(move memory, layout, Side.Client)
-        e.memory.store(layout.head_offset(Ring.ToServer), 0)
-        e.memory.store(layout.tail_offset(Ring.ToServer), 0)
-        e.memory.store(layout.head_offset(Ring.ToClient), 0)
-        e.memory.store(layout.tail_offset(Ring.ToClient), 0)
+        e.memory.store_index(layout.head_offset(Ring.ToServer), 0)
+        e.memory.store_index(layout.tail_offset(Ring.ToServer), 0)
+        e.memory.store_index(layout.head_offset(Ring.ToClient), 0)
+        e.memory.store_index(layout.tail_offset(Ring.ToClient), 0)
         e
     }
 
@@ -636,8 +695,8 @@ extension Endpoint<M: Shared> {
     /// index words zero and trusts nothing the memory holds.
     public static func server(memory: M, layout: Layout) -> Endpoint<M> {
         var e = Endpoint.fresh(move memory, layout, Side.Server)
-        e.memory.store(layout.head_offset(Ring.ToClient), 0)
-        e.memory.store(layout.tail_offset(Ring.ToServer), 0)
+        e.memory.store_index(layout.head_offset(Ring.ToClient), 0)
+        e.memory.store_index(layout.tail_offset(Ring.ToServer), 0)
         e
     }
 
@@ -646,10 +705,10 @@ extension Endpoint<M: Shared> {
     /// this before it gives the memory to the client.
     public static func server_laid_out(memory: M, layout: Layout) -> Endpoint<M> {
         var e = Endpoint.fresh(move memory, layout, Side.Server)
-        e.memory.store(layout.head_offset(Ring.ToServer), 0)
-        e.memory.store(layout.tail_offset(Ring.ToServer), 0)
-        e.memory.store(layout.head_offset(Ring.ToClient), 0)
-        e.memory.store(layout.tail_offset(Ring.ToClient), 0)
+        e.memory.store_index(layout.head_offset(Ring.ToServer), 0)
+        e.memory.store_index(layout.tail_offset(Ring.ToServer), 0)
+        e.memory.store_index(layout.head_offset(Ring.ToClient), 0)
+        e.memory.store_index(layout.tail_offset(Ring.ToClient), 0)
         e
     }
 
@@ -712,10 +771,11 @@ extension Endpoint<M: Shared> {
     /// this end published (`RingError.IndexOutOfOrder`).
     func read_out_tail(&var self) -> Result<Void, RingError> {
         let n = self.shape.slots(self.fills)
-        let tail = self.memory.load(self.shape.tail_offset(self.fills))
-        if tail >= index_modulus(n) {
-            return self.fail(RingError.IndexPastCount(tail))
+        let word = self.memory.load_index(self.shape.tail_offset(self.fills))
+        if word >= index_modulus(n) as UInt {
+            return self.fail(RingError.IndexPastCount(word))
         }
+        let tail = UInt32.from(truncating: word)
         let was = filled(n, self.out_published, self.out_tail)
         let now = filled(n, self.out_published, tail)
         if now > was {
@@ -823,7 +883,8 @@ extension Endpoint<M: Shared> {
         let count = filled(n, self.out_head, self.out_published)
         if count == 0 { return RingError.Empty }
         let first = slot_of(n, self.out_published)
-        self.memory.store(self.shape.head_offset(self.fills), self.out_head)
+        self.memory.store_index(self.shape.head_offset(self.fills),
+                                self.out_head as UInt)
         self.out_published = self.out_head
         return SlotRange(first: first as UInt16, count: count as UInt16)
     }
@@ -841,10 +902,11 @@ extension Endpoint<M: Shared> {
     public func poll(&var self) -> Result<SlotRange, RingError> {
         if let f = self.failed { return f }
         let n = self.shape.slots(self.drains)
-        let head = self.memory.load(self.shape.head_offset(self.drains))
-        if head >= index_modulus(n) {
-            return self.fail(RingError.IndexPastCount(head))
+        let word = self.memory.load_index(self.shape.head_offset(self.drains))
+        if word >= index_modulus(n) as UInt {
+            return self.fail(RingError.IndexPastCount(word))
         }
+        let head = UInt32.from(truncating: word)
         let was = filled(n, self.in_head, self.in_released)
         let now = filled(n, head, self.in_released)
         if now < was || now > n {
@@ -928,7 +990,8 @@ extension Endpoint<M: Shared> {
         if count == 0 { return RingError.Empty }
         let first = slot_of(n, self.in_released)
         let released = advance_index(n, self.in_released, count)
-        self.memory.store(self.shape.tail_offset(self.drains), released)
+        self.memory.store_index(self.shape.tail_offset(self.drains),
+                                released as UInt)
         self.in_released = released
         return SlotRange(first: first as UInt16, count: count as UInt16)
     }

@@ -4675,18 +4675,25 @@ arm their own.
   - **Every holder can be raised.** Every thread has an ID, a thread with no
     block too (it asks the kernel with `THREAD_ID_OP`), so the holder of any
     lock is named in its word, and a waiter above it raises it.
-  - **No give is lost.** The bit is set before the park and in the word the
-    give swaps, so a give before the wait's swap makes that swap fail and is
-    answered `Ok`, and one after it finds the bit set and traps to hand the
-    lock off. On one core the wait's read, its swap and its park are one
-    trap with interrupts masked. On two cores the hand-off's trap is served
-    under the kernel's one lock, so it comes either before the wait's trap
-    or after the park. Before it, the wait reads the word the hand-off left:
-    usually the new holder's ID, and the waiter parks behind that holder,
-    or 0 when no other thread waited, and the waiter swaps again; a
-    hand-off between the wait's read and its swap makes the swap fail.
-    After the park, the hand-off can choose the waiter: unlike a lock whose
-    waiters flag sits in a second word, no give can fall between the
+  - **No give is lost, on one core or two.** The protocol changes the word only
+    by sequentially consistent compare-and-swaps of the word itself: a take's of
+    0 to the taker's ID, a give's of the giver's ID to 0, the wait's setting of
+    the waiters bit, and the hand-off's. So the wait's two steps, making itself
+    a waiter and reading the holder, are one atomic step, a swap that sets the
+    bit and expects the holder it read; and so are the give's, clearing the
+    holder and reading the bit, a swap that expects the giver's ID without the
+    bit. Two read-modify-writes of one word are ordered by that word's
+    coherence, on every architecture, so no fence is needed between them. Either
+    the wait's swap comes first, and the give's swap fails on the bit and the
+    giver traps to hand the lock off; or the give's comes first, and the wait's
+    swap fails on the changed word, which the wait reads again and, finding the
+    holder gone, answers `Ok` without parking, and the caller swaps again. The
+    wait's read, its swap and its park are one trap, which holds the kernel's
+    one lock (§9b) throughout, and the hand-off's trap needs that lock too: a
+    hand-off comes before the wait's trap, which then reads the word it left
+    (the new holder's ID, behind whom the waiter parks, or 0, and the caller
+    swaps again), or after the park, and can choose the waiter. Unlike a lock
+    whose waiters flag sits in a second word, no give can fall between the
     waiter's read of the holder and its park.
 
   Both ops are made with `NO_HANDLE` and need no right: they act only on the
