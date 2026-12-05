@@ -16,7 +16,8 @@ Everything else is the S3 HAL's, `hal/xtensa-esp32s3/`: `boot.S`, `sink.c`,
 the PSRAM's command layer `mspi.c`, the linker scripts, the clock and stall
 keys, and `ABI.md`, whose §16 and §17 are the PSRAM's. The runner's
 `ESP32S3_R8_ARCH` and the board's `modules` map `hal` here and `s3hal` to the
-S3's `kernel/`.
+S3's `kernel/`. The core's half, the vectors and `xtcore`, is
+`hal/xtensa-common/`'s, the same on both boards.
 
 ## What changes
 

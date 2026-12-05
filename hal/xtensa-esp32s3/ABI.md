@@ -790,7 +790,7 @@ level-3, -4 and -5 interrupts at +0x1C0, +0x200 and +0x240, and a CPU
 interrupt routed to 14 at +0x2C0 (§6c). `VECBASE` accepted `0xFFFFFFFF` and
 read it back unmasked; the stub aligns the table to 1 KiB anyway.
 
-What the kernel's table (`kernel/boot.S`) does at each: the six window
+What the kernel's table (`hal/xtensa-common/kernel/trap.S`) does at each: the six window
 vectors spill and fill a windowed thread's frames in its own context (§7d);
 the user vector takes the Alloca exception (`EXCCAUSE` 5) in place and
 everything else into the trap entry (§7c); the kernel vector takes the
@@ -1125,7 +1125,7 @@ they are enabled (§6b, §6c).
   line in. With PS.UM = 0 a level-1 interrupt arrives at the kernel vector
   (+0x300) with `EXCCAUSE` 4. No CPU interrupt of level 2 to 5 is enabled,
   nor the NMI (14), so their vectors stay fatal.
-- **The sleep.** `wait_for_irq` (`lib.saw`) calls `boot.S`'s
+- **The sleep.** `wait_for_irq` (`lib.saw`) calls `trap.S`'s
   `sos_idle_wait`, a call0 leaf in IRAM: `waiti 0`, then `ret` at
   `sos_idle_resume`. The interrupt that ends the sleep has EPC1 =
   `sos_idle_resume`, the instruction after the `waiti`; one pending already
@@ -1253,12 +1253,12 @@ FP_AREA_BYTES 76
 FRAME_BYTES 424        frame and area: within the kernel's 512-byte stride
 ```
 
-`lib.saw` states the offsets once and `boot.S`'s `sos_fp_save` and
+`xtcore`'s `lib.saw` states the offsets once and `trap.S`'s `sos_fp_save` and
 `sos_fp_load` use them; a `static_assert` there holds `FRAME_BYTES` within
 512, the kernel's stride unit (`kcore.limits`' `THREAD_FRAME_STRIDE` is
 `FRAME_BYTES` rounded up to it). Whose area the FPU holds is one word for the
 machine, not one per area: `sos_fp_load` writes the area's address into
-`boot.S`'s `sos_fp_owner_area`, and nothing else writes it or the FP
+`trap.S`'s `sos_fp_owner_area`, and nothing else writes it or the FP
 registers.
 
 **The first-use rule.** The FPU is coprocessor 0, and `CPENABLE` bit 0 gates
@@ -1584,7 +1584,7 @@ with level 1 masked:
 - **The whole kernel.** Nothing in the kernel writes PS apart from the trap
   entry, the restore path, the Alloca path, `sos_windowed_call`, and the
   idle sleep's `waiti 0` and the kernel vector's return from it (§6d), all
-  in `boot.S`; no C leaf in `sink.c` touches it. So PS stays `0x0F` through
+  in `trap.S`; no C leaf in `sink.c` touches it. So PS stays `0x0F` through
   `kmain`, the loader, `start_tick` and every `ktrap`, but for a windowed
   call (§7g), which sets WOE and keeps INTLEVEL 15, and puts PS back, and
   for the idle `waiti` itself, after which the kernel vector writes INTLEVEL
@@ -1630,7 +1630,7 @@ harness deadline with the image's "no tick" flag set.
 
 ### 7g. The kernel calling a windowed function
 
-`sos_windowed_call(fn, a, b, c, d, e, f)` (`kernel/boot.S`) is how the
+`sos_windowed_call(fn, a, b, c, d, e, f)` (`trap.S`) is how the
 call0 kernel calls a windowed function, which every mask-ROM function is
 (§1d): a call0 function that `callx8`s `fn` with six arguments, every
 argument register a `callx8` passes, and returns its `a2`. The sixth is the
@@ -2966,7 +2966,7 @@ stall = "on"
 
 The names and values are this board's: `board.toml`'s `[keys.clock]`,
 `[keys.flash]`, `[keys.stall]`, `[keys.console]` and `[keys.prof]` list each
-key's module (`s3clock`, `s3flash`, `s3stall`, `s3console`, `s3prof`) and its
+key's module (`s3clock`, `s3flash`, `s3stall`, `s3console`, `xtprof`) and its
 values; the flash key is §18d's, the console key §14i's and the profile key
 §14j's. A value
 names a directory: the module's path in `modules` with the value in place
@@ -6383,9 +6383,9 @@ anything else uses it (`kcore.stackdepth.paint_kernel_stack`), below the
 frame it runs in, and `kernel_stack_peak()` scans from `_stack_bottom` for the
 first word that is no longer the paint and answers the bytes from there to
 `_stack_top`. `sos_kernel_stack_bottom()`, `sos_kernel_stack_top()` and
-`sos_stack_pointer()` in `sink.c` give Saw the two bounds and `a1`, none of
-which it can name; `sos_stack_pointer` is a leaf, so the address it reads lies
-below its caller's frame.
+`sos_stack_pointer()` in the shared `sink.c` give Saw the two bounds and `a1`,
+none of which it can name; `sos_stack_pointer` is a leaf, so the address it
+reads lies below its caller's frame.
 
 `[_entry_stacks_bottom, _entry_stacks_top)` (`ENTRY_STACK_SIZE` per core,
 `ENTRY_STACKS` of them) are the cores' entry stacks, on which the trap path
@@ -6393,7 +6393,7 @@ takes and gives back the kernel lock, sleeps while the core is idle, waits out
 a retry, and on which `vec_fatal` reports a kernel fault (§5a). `kmain` paints
 them whole, and `entry_stack_peak(core)` reads each back the same way;
 `sos_entry_stacks_bottom()`, `sos_entry_stacks_top()` and `sos_core_number()`
-in `sink.c` give Saw their bounds and the core's `PRID` number.
+in the shared `sink.c` give Saw their bounds and the core's `PRID` number.
 
 A harness kernel that calls `enable_stack_report` has the machine's last act
 print `SOS: kernel stack peak=0x... size=0x...`, then `SOS: entry stack

@@ -6,20 +6,24 @@ sawlang whose `sawc` targets `xtensa-esp-unknown-elf`, and the Espressif
 toolchain under `~/.espressif` (that QEMU, and esp-clang with the `ld.lld`
 beside it, which can link Xtensa). It is not part of `make sos-test`.
 
-There is one Xtensa board, so the architecture and the board share one
-directory, as `hal/arm64/` does.
+The part of the Xtensa HAL that is the core's, not the board's, is
+`../xtensa-common/` (its README says what): the vector table, the trap entry
+and the restore path (`trap.S`), the core's native leaves (`sink.c`), and the
+trap frame, FP state, cause decoding, Flat protection seam and interrupt
+matrix routing as the Saw module `xtcore`, which this directory's `lib.saw`
+re-exports as `hal`. This directory is the ESP32-S3 board and the `user/`
+side, which `../xtensa-common/` does not take.
 
 ```
 kernel/boot.S       the direct-boot entry, the reset path out of the ROM's
-                    register window, the vector table, the trap entry, the
-                    restore path (`sos_resume_frame`), the clock store
-                    an image at a raised clock makes from IRAM, and the
-                    flash switch's canary and timed regions in flash
-kernel/sink.c       the special-register leaves (INTENABLE, INTERRUPT,
-                    INTCLEAR, CCOUNT), `simcall` SYS_exit, the linker-symbol
-                    accessors, `kernel_fault`, and `sos_icache_config`, which
-                    sets the instruction and data caches' mode at boot from
-                    IRAM (ABI.md §14j)
+                    register window (the watchdogs, the copies, built round
+                    `../xtensa-common/kernel/start.inc`'s two macros), the
+                    clock store an image at a raised clock makes from IRAM,
+                    the BBPLL's bring-up, and the flash switch's canary and
+                    timed regions in flash
+kernel/sink.c       `kernel_fault`, the console's fault report, and
+                    `sos_icache_config`, which sets the instruction and data
+                    caches' mode at boot from IRAM (ABI.md §14j)
 kernel/mspi.c       the memory-SPI command layer: the octal PSRAM's
                     bring-up, its pads and mode-register commands on SPI1
                     with the flash's chip select held off, SPI0's PSRAM side
@@ -27,10 +31,11 @@ kernel/mspi.c       the memory-SPI command layer: the octal PSRAM's
                     five reads, which require its chip select and never
                     write it (§18), and the switch of the cache's flash
                     reads to DIO or QIO (§18e), all in IRAM
-kernel/lib.saw      the `hal` module: the trap frame and its accessors, the
-                    cause decoding, the Flat protection seam, UART0,
-                    SYSTIMER, the interrupt matrix, the memory map, the
-                    PSRAM bring-up's Saw half: its description, the
+kernel/lib.saw      the `hal` module: `xtcore` re-exported, the flash
+                    windows, UART0, SYSTIMER, the matrix's base and its
+                    timer's route, the memory map, the entropy source, the
+                    clock, the stops `xtcore` reaches by hook, the PSRAM
+                    bring-up's Saw half: its description, the
                     read-back test and its lines; a no-op `memory_init`,
                     which the `esp32s3-r8` board's facade
                     (`../xtensa-esp32s3-r8/`) answers with the bring-up; and
@@ -58,10 +63,11 @@ keys/               an image's build keys, each a module mapped to one of
                     and `flash-qio40`), `s3stall` (`stall-off`, the
                     default, and `stall-on`), `s3console` (`console-rom`,
                     the default, `console-b921600`, `console-b2000000` and
-                    `console-b3000000`) and `s3prof` (`prof-off`, the
-                    default, and `prof-stamps`), which board.toml's `[keys]`
-                    lists and a product's image chooses from in its own
-                    `[keys]`; ABI.md §14d, §14i, §14j, §18d. `clock-common` is
+                    `console-b3000000`), which board.toml's `[keys]`
+                    lists with `xtprof` (`prof-off`, the default, and
+                    `prof-stamps`, in `../xtensa-common/keys/`), and a
+                    product's image chooses from in its own `[keys]`;
+                    ABI.md §14d, §14i, §14j, §18d. `clock-common` is
                     `s3clockkit`, what the clock keys that write share,
                     `flash-common` is `s3flashkit`, what the flash keys
                     that switch share, and `console-common` is
@@ -90,7 +96,7 @@ The things most likely to surprise someone arriving here:
   through a stub, ABI.md §7g). The compiler's objects are call0 with no FPU
   (the triple's default features), and so is every C file here
   (`-Xclang -target-feature -Xclang -windowed`, the same for `-fp`); the only
-  FP instructions in the kernel are `boot.S`'s save and load of a thread's FP
+  FP instructions in the kernel are `trap.S`'s save and load of a thread's FP
   state, which the runner's disassembly of each image holds it to.
   No call0 libgcc, compiler-rt or ROM helper exists, so no call0 image may
   link one. A process, Saw or C, may be built windowed (ABI.md §7d).

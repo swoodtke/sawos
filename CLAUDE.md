@@ -36,17 +36,30 @@ hal/riscv32-flat/  # the flat build profile of that board: a facade, not a
                    # seam. The gate runs this profile
 hal/riscv32-esp32c3/ # the ESP32-C3 board, same shape — reached only by
                    # `make sos-smoke-esp32c3`, which is not gating
-hal/xtensa-esp32s3/  # Xtensa (call0) and the ESP32-S3 board in one
-                   # directory, as arm64's: kernel/ (boot.S with the vectors
-                   # and trap entry, sink.c, mspi.c the PSRAM's command
-                   # layer in IRAM, lib.saw on the Flat tier, hot.txt this
+hal/xtensa-common/ # the arch half every Xtensa board imports as the `xtcore`
+                   # module, as riscv32-common is rv32core's: kernel/ (trap.S,
+                   # the vectors, trap entry, restore path, window handlers
+                   # and FP save and load; start.inc, the two macros of a
+                   # board's `_start` that are the core's; sink.c and sink.h,
+                   # the special-register and linker-symbol leaves;
+                   # lib.saw = trap frame, FP state, cause and syscall
+                   # decoding, the Flat protection seam, the flash-window
+                   # rules and the matrix's routing, each over a board's
+                   # constants) + keys/ (`xtprof`, the profile's stamps);
+                   # see its README.md
+hal/xtensa-esp32s3/  # the ESP32-S3 board, Xtensa (call0): kernel/ (boot.S,
+                   # the direct-boot entry and reset path, built round
+                   # xtensa-common's start macros; sink.c, the fault report
+                   # and the caches' mode; mspi.c the PSRAM's command
+                   # layer in IRAM, lib.saw = the `hal` facade re-exporting
+                   # xtcore plus the board, hot.txt this
                    # HAL's part of the hot path's function list,
                    # esp32s3.ld, which INCLUDEs each image's generated
                    # flash slots and hot-path pieces, sosimage's) + user/
                    # (the syscall stub, user.ld)
                    # + keys/ (an image's build keys, one module
                    # directory per value: the CPU clock, the console's stall
-                   # count and the profile's stamps; the `hot` key, which
+                   # count; the `hot` key, which
                    # groups of the kernel functions an IPC round trip runs
                    # the link places in IRAM, is board.toml's `[hot]`) +
                    # dbias/ (`s3dbias`, the LDO settings from the

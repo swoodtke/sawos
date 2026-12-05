@@ -1,208 +1,28 @@
 // SOS Xtensa kernel HAL, native half: ESP32-S3 board, call0.
 //
-// Each function states why it is C. All but one are C for one of the two
-// reasons spec §5c allows:
+// The special-register and linker-symbol leaves every Xtensa board shares are
+// `hal/xtensa-common/kernel/sink.c`. This file is what is the S3's, and each
+// function states why it is C:
 //
-//   1. an instruction with no Saw spelling: every special-register access
-//      (`rsr`/`wsr` name the register in the instruction) and `simcall`;
-//   2. a linker symbol's address, which Saw cannot name.
-//
-// The exceptions are `kernel_fault`, which is C for neither: it reports a trap
-// the kernel took with nothing compiled from Saw beneath it, so the report
-// survives a broken Saw side; and `sos_icache_config`, which must run from
-// IRAM, where Saw has no way to put a function. Spec §5c's list covers
-// neither.
+//   * `kernel_fault` is C because it reports a trap the kernel took with
+//     nothing compiled from Saw beneath it, so the report survives a broken
+//     Saw side;
+//   * `sos_icache_config` is C because it must run from IRAM, where Saw has
+//     no way to put a function. Spec §5c's list covers neither.
 //
 // The interrupt matrix, SYSTIMER and the UART are memory-mapped and driven
-// from Saw in `lib.saw`; this file only places words in special registers and
-// decides nothing. `boot.S` is the reset path, the vectors and the trap entry.
+// from Saw in `lib.saw`. `boot.S` is the reset path.
 //
 // Built call0 with no FPU (`-windowed`, `-fp`), as the whole kernel is, so
 // nothing here may reach a libgcc or ROM helper: those are windowed.
 
-typedef unsigned int u32;
-
-// ---- the appended payload -------------------------------------------------
-//
-// C because: a linker symbol's address (reason 2). The root image or a
-// hand-assembled user payload rides in the `.payload` section `esp32s3.ld`
-// bounds with `_payload_start` / `_payload_end`; an image with no payload
-// gets an empty section and start == end.
-
-extern unsigned char _payload_start[];
-extern unsigned char _payload_end[];
-
-u32 sos_payload_start(void) { return (u32)(unsigned long)_payload_start; }
-u32 sos_payload_end(void)   { return (u32)(unsigned long)_payload_end; }
-
-// ---- the boot region table ------------------------------------------------
-//
-// C because: a linker symbol's address (reason 2), the payload's shape. An
-// image built with no children gets an empty `.regions` section, which the
-// kernel reads as zero regions.
-
-extern unsigned char _region_table_start[];
-extern unsigned char _region_table_end[];
-
-u32 sos_region_table_start(void) {
-    return (u32)(unsigned long)_region_table_start;
-}
-u32 sos_region_table_end(void) {
-    return (u32)(unsigned long)_region_table_end;
-}
-
-// ---- the kernel's own zeroed memory ---------------------------------------
-//
-// C because: a linker symbol's address (reason 2). `[_sos_slabs_start,
-// _sos_slabs_end)` is the `.bss.sos_slab*` input sections, where the build
-// links an image's slab areas; no other static of the kernel lies in it.
-
-extern unsigned char _sos_slabs_start[];
-extern unsigned char _sos_slabs_end[];
-
-u32 sos_kernel_slabs_start(void) {
-    return (u32)(unsigned long)_sos_slabs_start;
-}
-u32 sos_kernel_slabs_end(void) {
-    return (u32)(unsigned long)_sos_slabs_end;
-}
-
-// ---- the kernel stack -----------------------------------------------------
-//
-// C because: a linker symbol's address (reason 2), and the stack pointer
-// (reason 1). `[_stack_bottom, _stack_top)` is the stack the boot shim loads
-// and every trap reloads. `sos_stack_pointer` is a leaf that reads `a1` as it
-// stands inside it, so a caller learns an address below its own frame.
-
-extern unsigned char _stack_bottom[];
-extern unsigned char _stack_top[];
-
-u32 sos_kernel_stack_bottom(void) {
-    return (u32)(unsigned long)_stack_bottom;
-}
-u32 sos_kernel_stack_top(void) {
-    return (u32)(unsigned long)_stack_top;
-}
-
-u32 sos_stack_pointer(void) {
-    u32 sp;
-    __asm__ volatile("mov %0, a1" : "=a"(sp));
-    return sp;
-}
-
-// ---- the entry stacks and the core's number --------------------------------
-//
-// C because: linker symbols' addresses (reason 2), and a special register
-// (reason 1). `[_entry_stacks_bottom, _entry_stacks_top)` holds every core's
-// entry stack, `ENTRY_STACK_SIZE` bytes each from core 0's up, which `boot.S`
-// finds by the core's number: `PRID` bit 13, clear on the PRO CPU (0xCDCD)
-// and set on the APP CPU (0xABAB).
-
-extern unsigned char _entry_stacks_bottom[];
-extern unsigned char _entry_stacks_top[];
-
-u32 sos_entry_stacks_bottom(void) {
-    return (u32)(unsigned long)_entry_stacks_bottom;
-}
-u32 sos_entry_stacks_top(void) {
-    return (u32)(unsigned long)_entry_stacks_top;
-}
-
-u32 sos_core_number(void) {
-    u32 prid;
-    __asm__ volatile("rsr %0, prid" : "=a"(prid));
-    return (prid >> 13) & 1;
-}
-
-// ---- the core's interrupt registers ---------------------------------------
-//
-// C because: special registers (reason 1). INTENABLE gates each CPU interrupt
-// at the core; INTERRUPT shows each one pending whether or not it is enabled
-// (../ABI.md §6b), which is what the idle poll and the trap-time claim read;
-// INTCLEAR drops an edge-triggered or software interrupt's latch.
-//
-// None of these touches PS. The kernel runs at INTLEVEL 15 and user mode at
-// 0, so an enabled interrupt is taken from user mode, or at the idle `waiti`
-// (`boot.S`'s `sos_idle_wait`).
-
-void sos_intenable_write(u32 mask) {
-    __asm__ volatile("wsr %0, intenable\n rsync" :: "a"(mask) : "memory");
-}
-
-u32 sos_interrupt_read(void) {
-    u32 v;
-    __asm__ volatile("rsr %0, interrupt" : "=a"(v));
-    return v;
-}
-
-void sos_intclear_write(u32 mask) {
-    __asm__ volatile("wsr %0, intclear\n rsync" :: "a"(mask) : "memory");
-}
-
-// ---- the idle wake count --------------------------------------------------
-//
-// C because: a linker symbol (reason 2). `boot.S`'s kernel vector adds one to
-// `sos_idle_wakes` for each interrupt the idle `waiti` takes.
-
-extern u32 sos_idle_wakes;
-
-u32 sos_idle_wake_count(void) {
-    return *(volatile u32 *)&sos_idle_wakes;
-}
-
-// ---- the cycle counter ----------------------------------------------------
-//
-// C because: a special register (reason 1). CCOUNT advances once per CPU
-// cycle on a part; the emulator runs it at 40 MHz of host time whatever the
-// clock registers say (../ABI.md §6a). `clock_init` measures the CPU's speed
-// with it against SYSTIMER.
-
-u32 sos_ccount_read(void) {
-    u32 v;
-    __asm__ volatile("rsr %0, ccount" : "=a"(v));
-    return v;
-}
-
-// ---- stopping the emulator ------------------------------------------------
-//
-// C because: `simcall` is an instruction, and semihosting reads its call
-// number and argument from fixed registers (reason 1). Under QEMU's
-// `-semihosting`, SYS_exit (a2 = 1) ends the emulator with the status in a3;
-// without it QEMU logs the call and returns, so every caller follows this with
-// a halt of its own (../ABI.md §10).
-//
-// A board has no debugger to answer `simcall`, and what the instruction does
-// there is not established, so a board image never executes it: the image is
-// linked with `_sos_semihosting` at 0 (`esp32s3.ld` provides 1, the
-// emulator's value) and this returns at once, leaving the caller's halt. The
-// symbol is a linker constant read as an address, reason 2 above. It is weak
-// so the compiler cannot assume its address is non-zero.
-
-extern unsigned char _sos_semihosting[] __attribute__((weak));
-
-void sos_sim_exit(u32 status) {
-    if ((u32)(unsigned long)_sos_semihosting == 0) {
-        return;
-    }
-    register u32 a2 __asm__("a2") = 1;
-    register u32 a3 __asm__("a3") = status;
-    __asm__ volatile("simcall" : "+a"(a2) : "a"(a3) : "memory");
-}
-
-// Whether this image is a board image, linked for the part: 1 when
-// `_sos_semihosting` is 0, as a board image is linked, and 0 for an image
-// linked for the emulator. The same linker constant read the same way, for
-// what differs between the two machines beyond the stop (`lib.saw`'s
-// `board_image`).
-u32 sos_board_image(void) {
-    return (u32)(unsigned long)_sos_semihosting == 0;
-}
+#include "../../xtensa-common/kernel/sink.h"
 
 // ---- a trap the kernel took -----------------------------------------------
 //
-// C because: it reads the cause registers' values as `boot.S` captured them
+// C because: it reads the cause registers' values as `trap.S` captured them
 // and writes the console with no Saw underneath it, so a kernel fault is
-// reported even when the Saw side is what broke. `boot.S`'s `vec_fatal` calls
+// reported even when the Saw side is what broke. `trap.S`'s `vec_fatal` calls
 // it on a fresh kernel stack with the vector offset, EXCCAUSE, EPC1, EXCVADDR
 // and DEPC. It prints one line and stops the machine with a failing status:
 // 0x80 plus the vector's slot number, which is non-zero for every vector and
@@ -279,7 +99,7 @@ void kernel_fault(u32 vector, u32 cause, u32 epc1, u32 vaddr, u32 depc) {
     fault_hex(depc);
     fault_str("\n");
     sos_fault_console_stop();
-    sos_sim_exit(0x80 | (vector >> 6));
+    sos_sim_exit_inline(0x80 | (vector >> 6));
     for (;;) {
     }
 }
@@ -317,7 +137,7 @@ void kernel_fault(u32 vector, u32 cause, u32 epc1, u32 vaddr, u32 depc) {
 // mask ROM and whose data is in RAM, so no instruction or literal is fetched
 // from the flash window and no data from the flash's data window. The caller
 // is in flash, and runs again only after the resume. The windowed routines
-// are reached through `sos_windowed_call` (`boot.S`; ../ABI.md §7g), which a
+// are reached through `sos_windowed_call` (`trap.S`; ../ABI.md §7g), which a
 // call0 caller may use only before the loader. IDF's later steps (the ROM's
 // MMU sizes, `Cache_Set_IDROM_MMU_Info`) tell the ROM's flash-mapping code
 // how the MMU is split and are not set: nothing here maps flash.

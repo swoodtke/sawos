@@ -159,6 +159,13 @@ RT_COMMON_C_DIR = os.path.join(REPO_ROOT, "rt", "common_c")
 RV32_COMMON_DIR = os.path.join(HAL_DIR, "riscv32-common")
 RV32_CORE_MODULE = f"rv32core={os.path.join(RV32_COMMON_DIR, 'kernel')}"
 
+# The shared Xtensa HAL (`hal/xtensa-common`): the vectors and trap entry
+# (`kernel/trap.S`), the core's leaves (`kernel/sink.c`), the Saw half of the
+# HAL as the module `xtcore`, and the profile key `xtprof`. A board's `hal`
+# module `public import`s from `xtcore`, as the riscv32 boards' do from
+# `rv32core`.
+XTENSA_COMMON_DIR = os.path.join(HAL_DIR, "xtensa-common")
+
 # The virt board under a second module name.
 #
 # The directory the isolated profile maps as `hal=` is mapped as `rv32virt=` for
@@ -20757,7 +20764,7 @@ def _check_kernel_fp_free(elf, clang):
 
 # The ESP32-S3 kernel's own FP instructions are exactly these two routines: the
 # user-state save and load that run at a thread switch and at a thread's first
-# FP use (`hal/xtensa-esp32s3/kernel/boot.S`). Anything else that touched
+# FP use (`hal/xtensa-common/kernel/trap.S`). Anything else that touched
 # f0..f15, FCR or FSR would clobber a thread's FP state at a trap, where
 # nothing saves it. The check allows them by their sized ranges.
 S3_FP_ALLOWED_SYMBOLS = ("sos_fp_save", "sos_fp_load")
@@ -23028,7 +23035,8 @@ CLOCK_REGISTER_NAME = re.compile(
 # The HAL directories whose sources are held to them, and the files of
 # `clock_init`, which may name them freely: each clock key's module, and
 # `boot.S`, whose BBPLL bring-up the PLL keys call.
-CLOCK_REGISTER_DIRS = ("hal/xtensa-esp32s3", "hal/xtensa-esp32s3-r8")
+CLOCK_REGISTER_DIRS = ("hal/xtensa-esp32s3", "hal/xtensa-esp32s3-r8",
+                       "hal/xtensa-common")
 CLOCK_INIT_FILES = re.compile(r"^hal/xtensa-esp32s3/(?:keys/clock-[^/]+/"
                               r"lib\.saw|kernel/boot\.S)$")
 # The PSRAM's command layer, which reads them (S0.3) and writes none.
@@ -23723,6 +23731,7 @@ def _esp32s3_module_paths(key):
         hal = [f"hal={facade}",
                f"s3hal={os.path.join(s3_hal, 'kernel')}"]
     return [CORE_MODULE, *hal,
+            f"xtcore={os.path.join(XTENSA_COMMON_DIR, 'kernel')}",
             tc().module_path_arg("imgformat"), SOSRT_MODULE,
             SOSABI_MODULE,
             f"s3clock={os.path.join(keys_dir, 'clock-' + clock)}",
@@ -23734,7 +23743,28 @@ def _esp32s3_module_paths(key):
             f"s3dbias={os.path.join(s3_hal, 'dbias', 'src')}",
             "s3stall=" + os.path.join(
                 keys_dir, "stall-on" if stall else "stall-off"),
-            f"s3prof={os.path.join(keys_dir, 'prof-' + prof)}"]
+            "xtprof=" + os.path.join(XTENSA_COMMON_DIR, "keys",
+                                     "prof-" + prof)]
+
+
+def _esp32s3_native(build):
+    """The S3 kernel's native units, each with the object it compiles to, in
+    link order: the trap path before the reset path, since the script lists
+    the `.iram.text.*` sections in the order the objects are linked, and the
+    shared leaves ahead of the board's own."""
+    s3_hal = os.path.join(HAL_DIR, "xtensa-esp32s3")
+    return [(os.path.join(XTENSA_COMMON_DIR, "kernel", "trap.S"),
+             os.path.join(build, "trap.o")),
+            (os.path.join(s3_hal, "kernel", "boot.S"),
+             os.path.join(build, "boot.o")),
+            (os.path.join(XTENSA_COMMON_DIR, "kernel", "sink.c"),
+             os.path.join(build, "xtsink.o")),
+            (os.path.join(s3_hal, "kernel", "sink.c"),
+             os.path.join(build, "sink.o")),
+            (os.path.join(s3_hal, "kernel", "mspi.c"),
+             os.path.join(build, "mspi.o")),
+            (os.path.join(RT_COMMON_C_DIR, "support.c"),
+             os.path.join(build, "support.o"))]
 
 
 def _esp32s3_profile(clang, lld, blade, key, build):
@@ -23742,14 +23772,7 @@ def _esp32s3_profile(clang, lld, blade, key, build):
     `build` with its native units' objects beside it; returns its path."""
     arch = ESP32S3_ARCH
     s3_hal = os.path.join(HAL_DIR, "xtensa-esp32s3")
-    native = [(os.path.join(s3_hal, "kernel", "boot.S"),
-               os.path.join(build, "boot.o")),
-              (os.path.join(s3_hal, "kernel", "sink.c"),
-               os.path.join(build, "sink.o")),
-              (os.path.join(s3_hal, "kernel", "mspi.c"),
-               os.path.join(build, "mspi.o")),
-              (os.path.join(RT_COMMON_C_DIR, "support.c"),
-               os.path.join(build, "support.o"))]
+    native = _esp32s3_native(build)
     path = os.path.join(build, "sosimage.profile.json")
     profile = _profile_description(
         arch, clang, lld, native,
@@ -27347,7 +27370,7 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
             # Each address with C's suffix, and each name alone, in a file
             # that is not clock_init's; and a register's own `#define`
             # there, which only the command layer may hold.
-            *[(f"sink_{name}", ("hal/xtensa-esp32s3/kernel/sink.c",
+            *[(f"sink_{name}", ("hal/xtensa-common/kernel/sink.c",
                                 "u32 sos_board_image(void) {\n",
                                 f"{slip}\nu32 sos_board_image(void) {{\n"),
                f"sink.c: {finding} named at line")
@@ -29296,18 +29319,9 @@ def _esp32s3_smoke(wanted, emit=None, emit_out=None, emit_clock=None,
     profiles = {}
     try:
         if python_path:
-            native = [(os.path.join(s3_hal, "kernel", "boot.S"),
-                       os.path.join(s3_build, "boot.o")),
-                      (os.path.join(s3_hal, "kernel", "sink.c"),
-                       os.path.join(s3_build, "sink.o")),
-                      (os.path.join(s3_hal, "kernel", "mspi.c"),
-                       os.path.join(s3_build, "mspi.o")),
-                      (os.path.join(RT_COMMON_C_DIR, "support.c"),
-                       os.path.join(s3_build, "support.o"))]
-            shared = [cc(native[0][0], native[0][1]),
-                      cc(native[1][0], native[1][1], extra=("-O2",)),
-                      cc(native[2][0], native[2][1], extra=("-O2",)),
-                      cc(native[3][0], native[3][1], extra=("-O2",))]
+            shared = [cc(src, obj,
+                         extra=("-O2",) if src.endswith(".c") else ())
+                      for src, obj in _esp32s3_native(s3_build)]
         for key in keys_used:
             profiles[key] = _esp32s3_profile(
                 clang, lld, blade_bin, key,
@@ -30589,13 +30603,13 @@ def _product_rows_esp32s3(scratch, builder_before):
                       for path in built["module_paths"]
                       if path.startswith(("s3clock=", "s3flash=",
                                           "s3stall=", "s3console=",
-                                          "s3prof=")))
+                                          "xtprof=")))
         want = sorted(os.path.relpath(path.split("=", 1)[1], REPO_ROOT)
                       for path in _esp32s3_module_paths(
                           ESP32S3_DEFAULT_KEYS)
                       if path.startswith(("s3clock=", "s3flash=",
                                           "s3stall=", "s3console=",
-                                          "s3prof=")))
+                                          "xtprof=")))
         if "value" in built.get("hot", {}):
             return (f"the product's S3 profile states the hot key "
                     f"{built['hot']['value']!r}: the board's default stands")
