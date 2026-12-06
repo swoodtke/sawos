@@ -370,9 +370,9 @@ A `SAWLANG_ROOT` run skips the pin's version check, so it builds with whatever
 compiler that checkout holds, which may not be the one the server's `fetch` run
 uses.
 The sawtracker server runs the suite. `.sawtracker/tests.json` runs
-`make sos-test sos-smoke-esp32s3` on every SO patch, through
-`tools/suite_lock.sh`, and a merge needs a green run. The server rebases a patch onto current main before
-its run.
+`make sos-test sos-smoke-esp32s3 sos-smoke-esp32` on every SO patch, through
+`tools/suite_lock.sh`, and a merge needs a green run. The server rebases a
+patch onto current main before its run.
 `sawtracker patch log PATCH` prints the run's transcript; the header's
 `sawlang:` line names the resolution step that answered, and a run at the pin
 reads `fetch`.
@@ -413,7 +413,8 @@ holds the typing until the console has printed that text.
 `make sos-smoke-esp32` is the plain ESP32's smoke, `_xtensa_smoke` with
 `--board esp32` (the S3's machinery with the ESP32's profile and its own list,
 `E32_SMOKE`), under the emulator's `esp32` machine and with the same toolchain.
-It is not part of `sos-test`. Its images are esptool images, which the image
+It is gating: the server runs it after the S3's smoke. It is not part of
+`sos-test`. Its images are esptool images, which the image
 builder writes, and its kernel and every process image are held to the core's
 instruction set by disassembly (no `ee.*` or DFP-assist register), each check
 with a fixture that goes red (`isa_mutant_*`). `E32_SMOKE` holds a case
@@ -511,9 +512,10 @@ foreground steps, never background the wait or the gate, clear only
 verified-dead. `tools/suite_lock.sh COMMAND...` takes the lock, runs the
 command and releases it. It clears the lock only when its `owner` file names
 a pid that is dead; a lock with no `owner` is waited on, and a person clears it
-once it is verified dead. The server's run goes through it (`.sawtracker/tests.json`'s command is
-`tools/suite_lock.sh make sos-test sos-smoke-esp32s3`), so a local run and the
-server's queue on one lock.
+once it is verified dead. The server's run goes through it
+(`.sawtracker/tests.json`'s command is `tools/suite_lock.sh make sos-test
+sos-smoke-esp32s3 sos-smoke-esp32`), so a local run and the server's queue on
+one lock.
 
 ## Workflow
 - The lead writes a brief for each unit as a sawtracker issue.
