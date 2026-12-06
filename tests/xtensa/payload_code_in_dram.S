@@ -15,7 +15,13 @@
  * a3-a5.
  */
 
-    .equ CODE_AT,         0x3FCB0000        /* hal.ROOT_LOAD_BASE (DRAM)   */
+    /* The base of root's region in DRAM, `hal.ROOT_LOAD_BASE`: the flash
+     * windows say which board. */
+#if SOS_FLASH_DBUS == 0x3F400000
+    .equ CODE_AT,         0x3FFCA000
+#else
+    .equ CODE_AT,         0x3FCB0000
+#endif
     .equ PRIO_MAP,        0x01010100
     .equ SOSIMG_VERSION,  3
     .equ SOSIMG_ARCH,     3                 /* SosimgArch.Xtensa           */

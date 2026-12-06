@@ -51,7 +51,12 @@ file=IMAGE,if=mtd`; the image starts at flash 0 with erased flash up to
   user registers, which nothing saves, so the build turns the feature off and
   the runner holds every kernel and process image to it (`ABI.md` §3e).
 - **Entropy.** None at the crystal clock: the kernel boots unseeded.
-- **Memory.** 104 KiB for the kernel and 216 KiB for processes.
+- **Memory.** 104 KiB for the kernel and 216 KiB for processes: root's 96,
+  one child's 64 and the pool's 56 (`ABI.md` §3). The board's
+  `[limits.default]` is four processes and four Waiters, the one value to
+  raise for an image that needs more, within what the kernel range holds.
+- **Devices.** UART0, the console, and timer group 1, which the kernel does
+  not use and the stock root's probe takes whole.
 
 ## What is not here
 

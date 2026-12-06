@@ -138,9 +138,10 @@ IROM is an illegal-instruction exception: each core has a map and a cache of
 its own. This kernel does not start core 1, but it maps both so that doing so
 needs no ROM call.
 
-The `mmu_map` case reads the tables back in the smoke's later cases; here, the
-boot reaching `kmain` and running from the instruction window (`boot` and
-every case) is the evidence.
+The `mmu_map` case reads entries 0 to 127 of both tables back, the ones the two
+windows span: entry e holds page e below 64, entry 77 + k holds page k for the
+instruction window's 51, and every other entry holds 0x100. The boot reaching
+`kmain` and running from the instruction window is the evidence for the rest.
 
 ### 2c. The image
 
@@ -190,9 +191,16 @@ DRAM is 0x3FFA_E000 to 0x3FFF_FFFF.
 | 0x3FFB_0000 - 0x3FFC_9FFF | the kernel's range, 104 KiB: `.data` (ROM-loaded), `.bss` (the slab areas first), the arena, the kernel stack (8 KiB) and the entry stack |
 | 0x3FFC_A000 - 0x3FFF_FFFF | the processes' range, 216 KiB |
 
-The kernel stack is 8 KiB, the S3's deepest peak (the `pipe_pingpong` path)
-being a fraction of it; the smoke's `stack_peak_*` cases paint it and hold
-the size.
+The kernel stack is 8 KiB. The smoke's `stack_peak_*` cases paint it, print the
+peak they reach and stop with a kernel-bug report if a path reaches its far
+end; the deepest path is `pipe_pingpong`'s, and the peak is a fraction of the
+stack.
+
+The `[limits.default]` in `board.toml` is the one value to change to give an
+image more processes and Waiters than the board's default: each process above
+the floor costs a body, four process records and four Mappings of the kernel's
+`.bss`, taken from this range, and the builder's slab-region check refuses an
+image whose areas do not fit.
 
 ### 3c. The processes' range
 

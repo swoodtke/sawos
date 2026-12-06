@@ -1,0 +1,88 @@
+// The flash map the boot stub leaves, read back from both CPUs' MMU tables.
+//
+// The stub (`hal/xtensa-esp32/kernel/boot.S`) writes every entry of the PRO
+// table and of the APP table invalid, then maps flash offset 0 at the data
+// window's base for 64 pages and at the instruction window's base for 51, in
+// each table. An entry holds the flash page its 64 KiB of the window reads,
+// and 0x100 when it reads none:
+//
+//   entries   0 to  63   the data window: entry e holds page e
+//   entries  64 to  76   below the instruction window's first page: invalid
+//   entries  77 to 127   the instruction window: entry 77 + k holds page k
+//
+// The case reads entries 0 to 127 of both tables, the ones the two windows
+// span, and stops on the first one that differs, naming its table, its index
+// and both words. Only loads reach the tables, through a read-only view.
+
+import kcore.{console}
+import hal
+
+/// One MMU entry as a read-only word.
+struct Entry {
+    v: ReadOnly<UInt32>,
+}
+
+/// The only access this file makes to a peripheral address.
+func load(addr: UInt) unsafe -> UInt32 {
+    UnsafeMemory<Entry, Device>(addr).v.read()
+}
+
+/// The PRO CPU's table and the APP CPU's, in DPORT, one word an entry.
+static PRO_TABLE: UInt = 0x3FF1_0000
+static APP_TABLE: UInt = 0x3FF1_2000
+static ENTRIES: UInt = 128
+
+/// An entry that maps no page.
+static INVALID: UInt32 = 0x100
+
+/// The first entry of the instruction window, and how many pages the data
+/// window and the instruction window hold.
+static IBUS_FIRST: UInt = 77
+static IBUS_PAGES: UInt = 51
+static DBUS_PAGES: UInt = 64
+
+/// What entry `e` holds.
+func expected(e: UInt) -> UInt32 {
+    if e < DBUS_PAGES {
+        return e as UInt32
+    }
+    if e >= IBUS_FIRST && e < IBUS_FIRST + IBUS_PAGES {
+        return (e - IBUS_FIRST) as UInt32
+    }
+    return INVALID
+}
+
+/// Reads one table against `expected`; stops the case at the first entry
+/// that differs.
+func check(name: String, base: UInt, code: UInt) unsafe {
+    let uart = console()
+    var e: UInt = 0
+    while e < ENTRIES {
+        let got = load(base + e * 4)
+        let want = expected(e)
+        if got != want {
+            uart.write_str("SOS mmu: FAIL ")
+            uart.write_str(name)
+            uart.write_str(" entry ")
+            uart.write_dec(e)
+            uart.write_str(" holds ")
+            uart.write_hex(got as UInt)
+            uart.write_str(", expected ")
+            uart.write_hex(want as UInt)
+            uart.write_str("\n")
+            hal.exit_fail(code)
+        }
+        e += 1
+    }
+}
+
+@export("kmain")
+func kmain() unsafe {
+    let uart = console()
+    uart.write_str("SOS mmu: begin\n")
+    check("PRO", PRO_TABLE, 1)
+    uart.write_str("SOS mmu: PRO table holds both windows\n")
+    check("APP", APP_TABLE, 2)
+    uart.write_str("SOS mmu: APP table holds both windows\n")
+    hal.exit_pass()
+}

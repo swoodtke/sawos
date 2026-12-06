@@ -5,7 +5,7 @@
  * a word, and so does the image. A grant covers whole units of the grain, so
  * the row would reach two bytes the image does not hold (spec §5.6), and the
  * loader refuses the image before anything runs. The kernel bounds root's
- * image by its own end (`esp32s3.ld`'s `.rootimg`), which is what lets an
+ * image by its own end (the board's script, at `.rootimg`), which is what lets an
  * image end off the grain. Were it accepted, the program would print "SOS-X"
  * and shut down clean.
  *
@@ -15,7 +15,7 @@
  */
 
     /* The instruction-window name of a data-window address. */
-    .equ IBUS_FROM_DBUS,  0x42000000 - 0x3C000000
+    .equ IBUS_FROM_DBUS,  SOS_FLASH_IBUS - SOS_FLASH_DBUS
     .equ PRIO_MAP,        0x01010100
     .equ SOSIMG_VERSION,  3
     .equ SOSIMG_ARCH,     3                 /* SosimgArch.Xtensa           */

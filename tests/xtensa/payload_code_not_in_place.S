@@ -15,7 +15,7 @@
  */
 
     /* The instruction-window name of a data-window address. */
-    .equ IBUS_FROM_DBUS,  0x42000000 - 0x3C000000
+    .equ IBUS_FROM_DBUS,  SOS_FLASH_IBUS - SOS_FLASH_DBUS
     .equ WRONG_BY,        0x1000
     .equ PRIO_MAP,        0x01010100
     .equ SOSIMG_VERSION,  3

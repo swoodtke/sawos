@@ -416,7 +416,13 @@ holds the typing until the console has printed that text.
 It is not part of `sos-test`. Its images are esptool images, which the image
 builder writes, and its kernel and every process image are held to the core's
 instruction set by disassembly (no `ee.*` or DFP-assist register), each check
-with a fixture that goes red (`isa_mutant_*`).
+with a fixture that goes red (`isa_mutant_*`). `E32_SMOKE` holds a case
+through each hardware path the board has (the gate's, as `S3_SMOKE`'s are),
+every harness kernel and loader refusal of the S3's that is not about its
+clock, PSRAM or flash switch, and the board's own: `mmu_map` (both MMU tables,
+read back), `esptool_refused` (the builder's refusals of an esptool image, on
+the shipping kernel), `iram_full` (`hot = all` held to IRAM), `timer_far` and
+`timer_behind` (the comparator's two recoveries).
 
 The runner is parallel by default: one job per performance core, detected.
 `SOS_JOBS` overrides the detection and `-j N` overrides both; the count is

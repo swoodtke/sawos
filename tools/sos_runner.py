@@ -1468,15 +1468,49 @@ CORE_CASES_S3 = [
 ]
 
 # The plain ESP32's smoke: the cases of the gate and of the harness that boot
-# on `--board esp32`, which are also every case the board has: one through each
-# hardware-specific path (boot, the user vector and the syscall gate, the tick
-# through CCOMPARE0, a device line through the matrix), then processes in place
-# from flash slots (the stock root's boot and a held image).
+# on `--board esp32`, which are also every case the board has. One gate case
+# through each hardware-specific path (boot, trap entry, the timer through
+# CCOMPARE0, interrupts and the console, a syscall on each object kind, IPC,
+# each fault kind, process create and kill, the stack peak, images in the flash
+# windows and the stock root), the harness kernels that are about the core and
+# the loader and not the S3's clock, PSRAM or flash switch, and the cases that
+# exist for this board alone: the MMU tables, the builder's esptool refusals,
+# `hot = all` in IRAM, the comparator's recoveries and the ISA checks.
 E32_SMOKE = [
-    "boot", "trap_fault", "umode_syscall", "timer_tick", "external_irq",
-    "root_server_boot", "image_held",
-    # the comparator's two recoveries: a deadline far away, and one behind
-    "timer_far", "timer_behind",
+    # boot, trap entry and the syscall gate: the harness kernels
+    "boot", "trap_fault", "umode_syscall", "root_server_boot",
+    # the timer, whose tick and every deadline are CCOMPARE0, and its two
+    # recoveries: a deadline far away, and one behind
+    "timer_tick", "timer_masked_in_kernel", "preempt_tick", "thread_preempt",
+    "timer_oneshot", "timer_far", "timer_behind",
+    # interrupts and the console window
+    "external_irq", "interrupt_give", "console_held",
+    # a syscall on each object kind: Thread, Pipe, Process, Memory, Mapping,
+    # IoMemory
+    "thread_basics", "pipe_pingpong", "process_lifecycle", "map_into_child",
+    "iomemory_carve",
+    # IPC through a wait that parks
+    "pipe_taken",
+    # each fault kind
+    "death_fault", "grow_faults", "thread_entry_not_exec",
+    # process create and kill
+    "kill_churn",
+    # the stack peak, against the board's 8 KiB
+    "stack_peak_pipe_pingpong", "stack_peak_kill_churn",
+    # images in the flash's windows, limits, the stock root, the random source
+    "image_held", "board_limits", "stock_root", "random_api",
+    # the harness kernels that are about the core and the kernel's entry
+    "excsave_fault", "kernel_irq_fault", "kernel_irq_stray_waiti",
+    "idle_wake", "irq_takeback", "rom_call", "rom_call_refused",
+    "rom_spill_fault", "stack_scan", "fp_owner", "frame_hold",
+    "windowed_spill_fault4", "windowed_fill_fault4",
+    # the loader's in-place refusals and the image rows' limits
+    "code_in_dram", "code_not_in_place", "writable_in_flash",
+    "grant_past_image", "rodata_in_ibus", "code_in_dbus", "slot_mismatch",
+    "too_many_processes", "flash_region", "image_rows_held_flash",
+    # this board's own: the boot's flash map read back from both tables, the
+    # builder's refusals of an esptool image, and the hot path filling IRAM
+    "mmu_map", "esptool_refused", "iram_full",
     # the ISA checks, each held to a fixture it must refuse
     "isa_check_clean", "isa_mutant_dfp_read", "isa_mutant_dfp_write",
     "isa_mutant_pie",
@@ -1963,6 +1997,13 @@ ESP32_ARCH = {
     # UART0's page, mirroring `hal.DEVICE_GRANT_BASE` / `DEVICE_GRANT_LEN`.
     "device_base": 0x3FF40000,
     "device_len": 0x1000,
+    # What the board's `[limits.default]` comes to (`board_limits`): four
+    # bodies and a Waiter each, the derived totals following, every other kind
+    # at its floor, the Mappings the child's grant budget leaves it and the
+    # handle quota it is born with.
+    "board_areas": [(3, 4), (7, 8), (11, 1), (12, 4)],
+    "board_mappings": 2,
+    "board_child_handles": 16,
 }
 
 # How big a child's destination region is.
@@ -2423,6 +2464,8 @@ def expectations(arch):
         # in decimal as the child prints it, as the kernel's exit line prints
         # it, and in the §8 status word of a child that exited with it.
         "board_mappings": str(arch.get("board_mappings")),
+        # The handle quota a child is born with under the same defaults.
+        "board_child_handles": str(arch.get("board_child_handles", 28)),
         "board_mappings_word": f"0x{arch.get('board_mappings', 0):0{width}x}",
         "board_exit_status": str(0x10000 | arch.get("board_mappings", 0)),
         "zero": f"0x{0:0{width}x}",
@@ -13712,7 +13755,7 @@ TEST_CASES = [
                        "SOS server: a second waiter: this process is at its "
                        "quota",
                        # More than the default arena: its declared one.
-                       "SOS server: its arena gave 69632 bytes",
+                       "SOS server: its arena gave 28672 bytes",
                        "SOS server: the pool gave 4096 bytes",
                        "SOS client: record 2 PipeInlet",
                        _stock_system("client"),
@@ -15372,7 +15415,8 @@ TEST_CASES = [
         "expect_out": ["{banner}",
                        _board_area_lines,
                        "SOS: boot regions={three}",
-                       "SOS boardlimits: the child's quotas handle=28 "
+                       "SOS boardlimits: the child's quotas "
+                       "handle={board_child_handles} "
                        "mapping={board_mappings}",
                        "SOS boardlimits: gave a page for each mapping and one "
                        "more",
@@ -24662,6 +24706,9 @@ ESP32_BOOT_RAM = [{"base": 0x3FFB0000, "len": 0x1A000},
 
 # What the emulator's ROM prints of the esptool boot, the first line the
 # smoke holds the console to.
+ESP32_IRAM_BASE = 0x40080000
+ESP32_IRAM_LIMIT = 0x400A0000
+
 ESP32_ROM_LINE = "rst:0x1 (POWERON_RESET),boot:0x12 (SPI_FAST_FLASH_BOOT)"
 
 
@@ -25471,6 +25518,15 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
               else "SOS M1: kernel up on xtensa (ESP32-S3)")
     halt_pass = f"{stop_prefix} halt pass"
     irq_line = arch["selftest_line"]
+    irq_poll = f"0x{irq_line:08x}"
+    # What differs between the boards in the harness kernels that call the
+    # mask ROM: where it keeps `crc32_le`, which sources hold the calls (the
+    # ESP32's skip the S3's phy table), and the address of the window
+    # overflow handler (VECBASE + 0x80), which the IRAM holds.
+    rom_tests = os.path.join(TESTS_DIR, "xtensa-esp32") if esp32 \
+        else board_tests
+    rom_crc32_le = 0x4005CFEC if esp32 else 0x40045C0C
+    overflow_handler = 0x40080480 if esp32 else 0x40378480
     # Whether the smoke boots the case: the ESP32's every case is its own.
     boots = (lambda name: name in E32_SMOKE) if esp32 else _s3_boots
     clock_xtal40_lines = ESP32S3_CLOCK_XTAL40_LINES
@@ -25959,17 +26015,17 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "name": "irq_takeback",
             "src": os.path.join(board_tests, "irq_takeback.saw"),
             "expect_out": [rom,
-                           "SOS irqtb: 27 raised, poll=0x0000001b",
+                           f"SOS irqtb: 27 raised, poll={irq_poll}",
                            "SOS irqtb: 27 masked while asserting, "
                            "poll=0x00000000",
                            "SOS irqtb: lines 1-8 unmasked and masked, "
                            "poll=0x00000000",
                            "SOS irqtb: line 9 unmasked, poll=0x00000000",
-                           "SOS irqtb: 27 unmasked, poll=0x0000001b",
+                           f"SOS irqtb: 27 unmasked, poll={irq_poll}",
                            "SOS irqtb: line 10 unmasked, poll=0x00000000",
                            "SOS irqtb: 27 raised, line 10 unmasked again, "
                            "poll=0x00000000",
-                           "SOS irqtb: 27 unmasked, poll=0x0000001b",
+                           f"SOS irqtb: 27 unmasked, poll={irq_poll}",
                            halt_pass],
             "expect_clean_exit": True,
         },
@@ -26228,15 +26284,16 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             # entered at WINDOWBASE 1; and the ROM again with every
             # WINDOWSTART bit set before the call and the same after it.
             "name": "rom_call",
-            "src": os.path.join(board_tests, "rom_call.saw"),
+            "src": os.path.join(rom_tests, "rom_call.saw"),
             "asm": "rom_call.S",
             "expect_out": [rom, "SOS rom: crc32_le=0xcbf43926",
                            # The ROM ELF's own initial table, as its RAM
                            # holds it at boot: the pointer, and the six
                            # functions the PLL's ROM calls reach.
-                           "SOS rom: phy table at 0x3fcef3d8 0x400354bc "
-                           "0x40055bb8 0x40055bc0 0x400357f8 0x40035818 "
-                           "0x40035880",
+                           *([] if esp32 else [
+                               "SOS rom: phy table at 0x3fcef3d8 0x400354bc "
+                               "0x40055bb8 0x40055bc0 0x400357f8 0x40035818 "
+                               "0x40035880"]),
                            "SOS rom: deep=0x00181000",
                            "SOS rom: a12-a15 lost=0x00000000",
                            "SOS rom: six arguments=0x00654321",
@@ -26263,7 +26320,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                            "the kernel",
                            "SOS-S3: kernel fault vector=0x000003c0 "
                            "exccause=0x0000001d",
-                           "excvaddr=0x10000000 depc=0x40378480"],
+                           f"excvaddr=0x10000000 depc={overflow_handler:#x}"],
             "expect_clean_exit": False,
             "expect_status": 0x80 | (0x3C0 >> 6),
         },
@@ -26271,13 +26328,13 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             # Once the loader has begun, a windowed call is refused before
             # the callee runs, and the machine stops.
             "name": "rom_call_refused",
-            "src": os.path.join(board_tests, "rom_call_refused.saw"),
+            "src": os.path.join(rom_tests, "rom_call_refused.saw"),
             "asm": "rom_call.S",
             "expect_out": [rom, "SOS rom: before the loader, "
                            "crc32_le=0xcbf43926",
                            "SOS rom: the loader has run",
-                           "SOS-S3: kernel bug: windowed call to 0x40045c0c "
-                           "after the loader",
+                           "SOS-S3: kernel bug: windowed call to "
+                           f"{rom_crc32_le:#x} after the loader",
                            "SOS-S3: halt fail code=0x00000006"],
             "expect_tail": "SOS-S3: halt fail code=0x00000006",
             "expect_clean_exit": False,
@@ -26359,7 +26416,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_out": [rom,
                            "SOS idle: a deadline 1 ms ahead, poll=0x00000400, "
                            "ps=0x0000000f, woke the idle waiti, wakes=",
-                           "SOS idle: UART0's line raised, poll=0x0000001b, "
+                           f"SOS idle: UART0's line raised, poll={irq_poll}, "
                            "ps=0x0000000f, woke the idle waiti, wakes=",
                            "SOS idle: a deadline behind the counter, "
                            "poll=0x00000400, ps=0x0000000f, did not sleep\n",
@@ -26373,7 +26430,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "name": "kernel_irq_fault",
             "src": os.path.join(board_tests, "kernel_irq_fault.saw"),
             "asm": "kernel_irq.S",
-            "expect_out": [rom, "SOS kirq: line 0x0000001b pending, "
+            "expect_out": [rom, f"SOS kirq: line {irq_poll} pending, "
                            "INTLEVEL 0 in a kernel path",
                            "SOS-S3: kernel fault vector=0x00000300 "
                            "exccause=0x00000004"],
@@ -26386,7 +26443,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "name": "kernel_irq_stray_waiti",
             "src": os.path.join(board_tests, "kernel_irq_stray_waiti.saw"),
             "asm": "kernel_irq.S",
-            "expect_out": [rom, "SOS kirq: line 0x0000001b pending, "
+            "expect_out": [rom, f"SOS kirq: line {irq_poll} pending, "
                            "a waiti that is not the idle wait's",
                            "SOS-S3: kernel fault vector=0x00000300 "
                            "exccause=0x00000004"],
@@ -29277,7 +29334,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             # (`startup_frame`).
             "name": "stock_root",
             "src": os.path.join(KERNEL_DIR, "main.saw"),
-            "image_file": {arch["name"]: "stock_root_s3.toml"},
+            "image_file": {arch["name"]: "stock_root_esp32.toml" if esp32
+                           else "stock_root_s3.toml"},
             "startup_frame": True,
             "expect_out": ["{banner}",
                            # Eight rows: three image blobs, three
@@ -29289,7 +29347,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                            "SOS server: waiters limit=1",
                            "SOS server: a second waiter: this process is at "
                            "its quota",
-                           "SOS server: its arena gave 69632 bytes",
+                           "SOS server: its arena gave 28672 bytes",
                            "SOS server: the pool gave 4096 bytes",
                            "SOS client: record 2 PipeInlet",
                            _stock_system("client"),
@@ -29540,10 +29598,12 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             # the builder refuses the description before it builds anything.
             "name": "too_many_processes",
             "src": os.path.join(KERNEL_DIR, "main.saw"),
-            "image_file": {arch["name"]: "too_many_s3.toml"},
-            "expect_build_error": "too_many_s3.toml has 5 processes besides "
-                                  "root, and the board's flash has 4 slots "
-                                  "for them",
+            "image_file": {arch["name"]: "too_many_esp32.toml" if esp32
+                           else "too_many_s3.toml"},
+            "expect_build_error": ("too_many_esp32.toml" if esp32
+                                   else "too_many_s3.toml")
+                                  + " has 5 processes besides root, and the "
+                                  "board's flash has 4 slots for them",
             "expect_out": [],
             "expect_clean_exit": False,
         },
@@ -29644,15 +29704,19 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             # into root's: the build reads it back and refuses it, naming
             # where the code is linked and where its bytes sit. Every number
             # in the line is fixed by the two slots, the stagger of child
-            # 0's (0x320) and the image's header length.
+            # 0's (0x320 on the S3, none on the ESP32) and the image's header
+            # length.
             "name": "slot_mismatch",
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "root_pkg": CHILD_FAULT_PKG,
             "root_link": "child0",
-            "expect_build_error": "root's image's segment 0 is linked at "
-                                  "0x42180380, but its bytes sit at flash "
-                                  "0x100060, whose instruction-window "
-                                  "address is 0x42100060",
+            "expect_build_error": (
+                "root's image's segment 0 is linked at 0x40250060, but its "
+                "bytes sit at flash 0x100060, whose instruction-window "
+                "address is 0x401d0060" if esp32 else
+                "root's image's segment 0 is linked at 0x42180380, but its "
+                "bytes sit at flash 0x100060, whose instruction-window "
+                "address is 0x42100060"),
             "expect_out": [],
             "expect_clean_exit": False,
         },
@@ -30143,6 +30207,12 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                  for n in ("thread_basics", "pipe_pingpong",
                            "process_lifecycle", "death_record")]
     process_cases += hot_cases + [on_r8(case) for case in hot_cases[-2:]]
+    # The shipping kernel with every group in IRAM, held to its link: the
+    # hot path's code lies inside IRAM and below the part's instruction RAM
+    # (`check_iram_hot`), and a pipe's round trip runs from there.
+    if esp32:
+        process_cases.append(dict(by_name["pipe_pingpong"], name="iram_full",
+                                  hot="all", iram_hot=True))
     # Board stage P8, the PSRAM's word atomics under stress (ABI.md §17g):
     # four threads of root race `s32c1i` increments on PSRAM words, on lines
     # of their own and on one shared line, under a 1 ms tick
@@ -30296,6 +30366,44 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                                halt_pass],
                 "expect_clean_exit": True,
             },
+            {
+                # The board's flash map, read back from both CPUs' tables:
+                # entry e holds page e for the data window's 64, entry 77 + k
+                # page k for the instruction window's 51, every other entry
+                # below 128 an invalid 0x100.
+                "name": "mmu_map",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32", "mmu_map.saw"),
+                "expect_out": [rom, "SOS mmu: begin",
+                               "SOS mmu: PRO table holds both windows",
+                               "SOS mmu: APP table holds both windows",
+                               halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # The image builder's refusals of an esptool image, on the
+                # shipping kernel: one link that passes, then each wrong
+                # profile of `esptool_refusals` (a label, an edit of the
+                # profile's `flash` table, the words the refusal must carry),
+                # which must be refused and leave no flash image.
+                "name": "esptool_refused",
+                "src": os.path.join(KERNEL_DIR, "main.saw"),
+                "esptool_refusals": [
+                    ("a segment outside every RAM range the loader may load",
+                     lambda flash: flash["boot"].update(
+                         ram=flash["boot"]["ram"][:1]),
+                     "in neither flash window nor any RAM range"),
+                    ("a loader image that reaches the kernel's flash code",
+                     lambda flash: flash["boot"].update(at=0x3F000),
+                     "the esptool image runs from flash 0x3f000"),
+                    ("flash code placed below the loader image",
+                     lambda flash: flash["boot"].update(at=0x200000),
+                     "below the esptool image at 0x200000"),
+                    ("a segment placed past the end of the flash",
+                     lambda flash: flash.update(bytes=0x100000),
+                     "runs past the 0x100000-byte flash"),
+                ],
+                "expect_out": [], "expect_clean_exit": True,
+            },
             {"name": "isa_check_clean", "isa_mutant": "NONE",
              "isa_checks": [("kernel", None, None), ("process", True, None),
                             ("process", False, None)],
@@ -30323,11 +30431,17 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # prefix.
         cases = [c for c in cases if c["name"] in E32_SMOKE]
         process_cases = [c for c in process_cases if c["name"] in E32_SMOKE]
+        def in_board_words(text):
+            return (text.replace("SOS-S3:", stop_prefix)
+                    if isinstance(text, str) else text)
         for case in cases:
-            if "expect_out" in case:
-                case["expect_out"] = [
-                    text.replace("SOS-S3:", stop_prefix)
-                    for text in case["expect_out"]]
+            if isinstance(case.get("expect_out"), str):
+                case["expect_out"] = in_board_words(case["expect_out"])
+            elif "expect_out" in case:
+                case["expect_out"] = [in_board_words(text)
+                                      for text in case["expect_out"]]
+            if "expect_tail" in case:
+                case["expect_tail"] = in_board_words(case["expect_tail"])
 
     known = {c["name"] for c in cases}
     unlisted = [n for n in (E32_SMOKE if esp32 else (*S3_SMOKE, *R8_SMOKE))
@@ -30600,6 +30714,22 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   f"{board_dir} board\n{e}", file=sys.stderr)
             return 1
 
+    def check_iram_hot(elf, name):
+        """Hold a linked ESP32 kernel's `hot = all` to its place: the IRAM
+        segment ends inside the part's instruction RAM, and the core group's
+        copies, which the link gathers first, lie inside it."""
+        with open(elf, "rb") as f:
+            symbols = elf_symbols(f.read())
+        start, end = symbols["_iram_start"], symbols["_iram_end"]
+        if not ESP32_IRAM_BASE <= start < end <= ESP32_IRAM_LIMIT:
+            raise ToolError(f"{name}: IRAM runs {start:#x} to {end:#x}, not "
+                            f"inside {ESP32_IRAM_BASE:#x} to "
+                            f"{ESP32_IRAM_LIMIT:#x}")
+        for func in ("memcpy", "memmove", "memset"):
+            if not start <= symbols[func] < end:
+                raise ToolError(f"{name}: {func} is at {symbols[func]:#x}, "
+                                f"outside IRAM ({start:#x} to {end:#x})")
+
     def build_flash(case, board=False, check=True):
         """`flash_image` over one case's image, through the builder or the
         runner's own path, with the kernel's read-only data held to the end
@@ -30618,6 +30748,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # is held only to the ISA.
         try:
             _check_s3_kernel_fp_free(elf, clang, case["name"])
+            if case.get("iram_hot"):
+                check_iram_hot(elf, case["name"])
             if not esp32:
                 check_iram(mspi_object(variant(case)), elf)
                 with open(elf, "rb") as f:
@@ -30687,7 +30819,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         objs = list(shared) + [kernel_obj(name, case["src"], variant(case))]
         if case.get("asm"):
             objs.append(cc(os.path.join(board_tests, case["asm"]),
-                           os.path.join(board_build, f"{name}.payload.o")))
+                           os.path.join(board_build, f"{name}.payload.o"),
+                           extra=(f"-DSOS_FLASH_IBUS={flash_ibus}",
+                                  f"-DSOS_FLASH_DBUS={flash_dbus}")))
         if case.get("child_asm"):
             objs.append(_child_asm_obj(case, arch, clang))
         if case.get("root_pkg"):
@@ -30952,10 +31086,58 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 return False, f"{who} passed it; it must find {want!r}"
         return True, ""
 
+    def esptool_refusals(case):
+        """Link the shipping kernel's image for the ESP32 once as the board
+        describes it, which must pass, then through a copy of the profile for
+        each of the case's `esptool_refusals`, an edit of its `flash` table,
+        which the builder must refuse with the words the case names and leave
+        no flash image. Answers (ok, reason)."""
+        name = case["name"]
+        key = variant(case)
+        kernel_failure = kernel_failures[(case["src"], key)]
+        if kernel_failure is not None:
+            return False, str(kernel_failure)
+        staging = os.path.join(board_build, f"{name}.refusals")
+        os.makedirs(staging, exist_ok=True)
+
+        def link(profile, label):
+            elf = os.path.join(staging, f"{label}.elf")
+            flash = os.path.join(staging, f"{label}.bin")
+            # The directory outlives the run, so a file an earlier run left
+            # would read as this link's image.
+            for old in (elf, flash):
+                if os.path.exists(old):
+                    os.remove(old)
+            _link_image(builder, profile, case, variant_arch(key), elf,
+                        flash={"output": flash, "check": True})
+            return flash
+
+        try:
+            link(profiles[key], "control")
+        except ToolError as e:
+            return False, f"the unedited profile was refused: {e}"
+        for at, (what, edit, want) in enumerate(case["esptool_refusals"]):
+            with open(profiles[key]) as f:
+                description = json.load(f)
+            edit(description["flash"])
+            path = os.path.join(staging, f"profile{at}.json")
+            _write_json(path, description)
+            try:
+                made = link(path, f"refused{at}")
+            except ToolError as e:
+                if want not in str(e):
+                    return False, (f"{what}: refused, but not with "
+                                   f"{want!r}: {e}")
+                if os.path.exists(os.path.join(staging, f"refused{at}.bin")):
+                    return False, f"{what}: refused, and left its image"
+                continue
+            return False, f"{what}: the link passed it; it must refuse {want!r}"
+        return True, ""
+
     failed = 0
     skips = {c["name"] for c in cases if not full and not wanted
              and not c.get("board_only") and not c.get("iram_mutant")
-             and not c.get("isa_mutant")
+             and not c.get("isa_mutant") and not c.get("esptool_refusals")
              and "clock_registers" not in c
              and not c.get("expect_build_error") and not boots(c["name"])}
     rows = len(cases) - len(skips)
@@ -30980,9 +31162,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   f"--emit-flash: {case['board_only']})")
             return bad, only, lines
         if (case.get("iram_mutant") or case.get("isa_mutant")
-                or "clock_registers" in case):
+                or case.get("esptool_refusals") or "clock_registers" in case):
             if case.get("iram_mutant"):
                 ok, reason = iram_mutant(case)
+            elif case.get("esptool_refusals"):
+                ok, reason = esptool_refusals(case)
             elif case.get("isa_mutant"):
                 ok, reason = isa_mutant(case)
             else:
