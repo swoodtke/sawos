@@ -79,6 +79,7 @@ import kcore.refs.{disown_shared, drop_reference, free_object, notify_ready,
 import kcore.threads.{
     CURRENT_THREAD,
     current_thread,
+    thread_on,
     LAST_PROT_PROCESS,
     NEED_RESCHED,
     PENDING_FREE,
@@ -129,9 +130,9 @@ import kcore.irq.{has_external_wake_source, idle_poll}
 // =============================================================================
 
 /// Whether the currently running thread should be left running.
-func stays_running(slot: ThreadIndex) unsafe -> Bool {
+func stays_running(me: Int, slot: ThreadIndex) unsafe -> Bool {
     match threads().at(slot).state {
-        case Running -> not NEED_RESCHED[this_core()],
+        case Running -> not NEED_RESCHED[me],
         case _ -> false,
     }
 }
@@ -159,8 +160,7 @@ func stays_running(slot: ThreadIndex) unsafe -> Bool {
 /// it: a flag raised for the thread that left (its slice's end, a wake above
 /// it, a wake made while its process was torn down) is not the incoming
 /// thread's.
-func run_thread(next: ThreadIndex) unsafe -> UInt {
-    let me = this_core()
+func run_thread(me: Int, next: ThreadIndex) unsafe -> UInt {
     CURRENT_THREAD[me] = next
     let np = borrow var thread = threads().at(next) {
         thread.state = ThreadState.Running
@@ -172,15 +172,16 @@ func run_thread(next: ThreadIndex) unsafe -> UInt {
     if np != LAST_PROT_PROCESS[me] {
         load_domain(np)
     } else {
-        let _ = refresh_domain()
+        let _ = refresh_domain(me)
     }
     let frame = frame_slot(next)
     hal.fp_switch_in(frame)
     frame
 }
 
-/// Take the running thread's owed latency reading, if it has one: the fire
-/// delivered to it (`ThreadSlot.latency_irq`) has now reached user mode.
+/// Take the owed latency reading of thread `t`, the running thread, if it has
+/// one: the fire delivered to it (`ThreadSlot.latency_irq`) has now reached
+/// user mode.
 ///
 /// Called at the places a thread goes back to user mode: `ktrap`'s tail (after
 /// `pick_next` has chosen who runs), the idle loop's turn (`idle_turn`) and a
@@ -202,8 +203,7 @@ func run_thread(next: ThreadIndex) unsafe -> UInt {
 /// A thread always exists here: `CURRENT_THREAD` is set before any process
 /// runs and cleared only as the machine stops. The guard keeps a missing one
 /// from indexing the slab; no case reaches it.
-public(package) func stamp_interrupt_latency() unsafe {
-    let t = current_thread()
+public(package) func stamp_interrupt_latency(t: ThreadIndex) unsafe {
     if t == NO_THREAD {
         return
     }
@@ -251,7 +251,8 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
     // rewritten, are gone by the time the caller, or anyone, runs again
     // (`drain_deaths`).
     drain_deaths()
-    let cur = current_thread()
+    let me = this_core()
+    let cur = thread_on(me)
     if cur == NO_THREAD {
         return current_frame
     }
@@ -265,7 +266,7 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
         },
         case _ -> {},
     }
-    if stays_running(cur) {
+    if stays_running(me, cur) {
         return current_frame
     }
 
@@ -281,8 +282,8 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
     match threads().at(cur).state {
         case Running -> {
             if section_keeps(cur) {
-                NEED_RESCHED[this_core()] = false
-                SLICE_ENDED[this_core()] = false
+                NEED_RESCHED[me] = false
+                SLICE_ENDED[me] = false
                 return current_frame
             }
             let level = borrow var thread = threads().at(cur) {
@@ -310,7 +311,7 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
     if next == NO_THREAD {
         return IDLE_ANSWER
     }
-    switch_to(next)
+    switch_to(me, next)
 }
 
 /// Make `next`, a thread just taken off this core's ready lists, the running
@@ -319,14 +320,13 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
 ///
 /// The outgoing thread is not read past this point. An exited thread that
 /// nothing names goes now (`PENDING_FREE`).
-func switch_to(next: ThreadIndex) unsafe -> UInt {
-    let me = this_core()
+func switch_to(me: Int, next: ThreadIndex) unsafe -> UInt {
     if PENDING_FREE[me] != NO_THREAD {
         let gone = PENDING_FREE[me]
         PENDING_FREE[me] = NO_THREAD
         free_object(ObjType.Thread, gone)
     }
-    let frame = run_thread(next); if hal.PROF_STAMPS { stamp(Stamp.Switched) }; frame
+    let frame = run_thread(me, next); if hal.PROF_STAMPS { stamp(Stamp.Switched) }; frame
 }
 
 /// Take the thread to run next off this core's ready lists, giving way to a
@@ -396,8 +396,9 @@ public(package) func idle_turn() unsafe -> UInt {
         }
         return IDLE_ANSWER
     }
-    let frame = switch_to(take_next())
-    stamp_interrupt_latency()
+    let next = take_next()
+    let frame = switch_to(this_core(), next)
+    stamp_interrupt_latency(next)
     frame
 }
 
@@ -426,9 +427,9 @@ public(package) func after_death() unsafe -> UInt {
     if next == NO_THREAD {
         return IDLE_ANSWER
     }
-    let frame = switch_to(next)
-    stamp_interrupt_latency()
-    user_return(frame)
+    let frame = switch_to(this_core(), next)
+    stamp_interrupt_latency(next)
+    user_return(frame, next)
 }
 
 /// Whether this core's thread was torn down while the core was without the
@@ -436,8 +437,7 @@ public(package) func after_death() unsafe -> UInt {
 /// saved its context, or while the core slept idle with the thread blocked.
 /// The teardown leaves the slot `Invalid` and does not free it while it is any
 /// core's current thread (`spared`).
-public(package) func current_torn_down() unsafe -> Bool {
-    let t = current_thread()
+public(package) func current_torn_down(t: ThreadIndex) unsafe -> Bool {
     if t == NO_THREAD {
         return false
     }
@@ -447,13 +447,11 @@ public(package) func current_torn_down() unsafe -> Bool {
     }
 }
 
-/// Retire this core's torn-down thread (`current_torn_down`): the core has no
-/// current thread, and the slot goes at the next switch if nothing names it.
-/// A thread the teardown invalidated had not exited, so the core's
+/// Retire core `me`'s torn-down thread `t` (`current_torn_down`): the core
+/// has no current thread, and the slot goes at the next switch if nothing
+/// names it. A thread the teardown invalidated had not exited, so the core's
 /// `PENDING_FREE` is free for it.
-public(package) func retire_current() unsafe {
-    let me = this_core()
-    let t = CURRENT_THREAD[me]
+public(package) func retire_current(me: Int, t: ThreadIndex) unsafe {
     CURRENT_THREAD[me] = NO_THREAD
     if threads().at(t).refs == 0 {
         PENDING_FREE[me] = t
@@ -462,8 +460,8 @@ public(package) func retire_current() unsafe {
 
 /// Retire this core's torn-down running thread and answer what runs instead,
 /// as `after_death` does.
-public(package) func after_current_died() unsafe -> UInt {
-    retire_current()
+public(package) func after_current_died(me: Int, t: ThreadIndex) unsafe -> UInt {
+    retire_current(me, t)
     after_death()
 }
 
@@ -1940,8 +1938,7 @@ func pay_or_defer(r: ProcessIndex) unsafe {
 /// retry set on the process); otherwise the end is made here, and this never
 /// returns. On one core no process is doomed at either point: every doom is
 /// paid at the switch it is raised before.
-public(package) func current_doomed() unsafe -> Bool {
-    let t = current_thread()
+public(package) func current_doomed(t: ThreadIndex) unsafe -> Bool {
     if t == NO_THREAD {
         return false
     }
@@ -1956,11 +1953,11 @@ public(package) func current_doomed() unsafe -> Bool {
     settle_doom(p)
 }
 
-/// `frame`, the thread this core is about to return to, unless its process is
-/// owed an end another core holds up: then `RETRY_ANSWER`, and the core waits
-/// for that core (`current_doomed`).
-public(package) func user_return(frame: UInt) unsafe -> UInt {
-    if frame != IDLE_ANSWER && current_doomed() {
+/// `frame`, the frame of thread `t`, the one this core is about to return to,
+/// unless its process is owed an end another core holds up: then
+/// `RETRY_ANSWER`, and the core waits for that core (`current_doomed`).
+public(package) func user_return(frame: UInt, t: ThreadIndex) unsafe -> UInt {
+    if frame != IDLE_ANSWER && current_doomed(t) {
         return RETRY_ANSWER
     }
     frame

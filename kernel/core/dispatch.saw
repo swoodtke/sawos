@@ -302,6 +302,7 @@ import kcore.refs.{PipeMsgPrefix, PipeTakePrefix, deliver_attachment, end_park,
                    unref_object, unref_waitable, wake_one_waiter}
 import kcore.threads.{
     current_thread,
+    thread_on,
     LOCK_PARKS,
     NEED_RESCHED,
     SIMPLE_BAND_MAP,
@@ -6647,8 +6648,8 @@ enum TrapKind {
 /// through a vector, so they never reach this function; that is right for a
 /// column that means "interrupts taken while this process was current", since
 /// at both of those sites no process was.
-func count_trap(kind: TrapKind) unsafe {
-    if current_thread() == NO_THREAD {
+func count_trap(t: ThreadIndex, kind: TrapKind) unsafe {
+    if t == NO_THREAD {
         return
     }
     // The column is the body's row of the published region: `kcore.stats` owns
@@ -6656,7 +6657,7 @@ func count_trap(kind: TrapKind) unsafe {
     // and a supervisor holding a read-only mapping sees this store land with
     // no syscall of its own. A current thread's process is live, so it has a
     // body.
-    let row = body_of(ProcessIndex(threads().at(current_thread()).process))
+    let row = body_of(ProcessIndex(threads().at(t).process))
     match kind {
         case Syscall -> { stats_bump(row, PROCESS_STATS_SYSCALLS_SLOT) },
         case Interrupt -> { stats_bump(row, PROCESS_STATS_INTERRUPTS_SLOT) },
@@ -6708,19 +6709,26 @@ func count_trap(kind: TrapKind) unsafe {
 /// waited for without the lock while another core still runs the process. An
 /// interrupt either would have serviced stays pending at its controller.
 ///
+/// The core and its running thread are resolved once, here, and every check
+/// and `count_trap` below is handed them: nothing before `pick_next` installs
+/// another thread can change either. `leave` resolves them again for the
+/// thread `pick_next` chose.
+///
 /// It answers the frame to resume, or `IDLE_ANSWER` when the core has nothing
 /// to run, or `RETRY_ANSWER` when the syscall must wait for another core and
 /// be made again (`ktrap_retry`).
 @export("ktrap")
 public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if hal.PROF_STAMPS { stamp(Stamp.Trap) }
-    if current_torn_down() {
-        return after_current_died()
+    let me = this_core()
+    let t = thread_on(me)
+    if current_torn_down(t) {
+        return after_current_died(me, t)
     }
-    if current_doomed() {
+    if current_doomed(t) {
         return RETRY_ANSWER
     }
     if hal.is_interrupt(cause) {
-        count_trap(TrapKind.Interrupt)
+        count_trap(t, TrapKind.Interrupt)
         service_irq(frame_addr, cause)
         return leave(pick_next(frame_addr))
     }
@@ -6741,14 +6749,14 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if
         // the domain is replayed: the row may be one that core granted.
         // Nothing is charged; a fault the fresh domain still takes is the
         // process's.
-        if refresh_domain() {
+        if refresh_domain(me) {
             return frame_addr
         }
         // Charged before the report, because the report does not return: the
         // process is ended by `fault_trap` and its slot lives on as `Gone` for
         // whoever holds a handle onto it, so this increment is what lets a
         // supervisor read how its child died and that it faulted once.
-        count_trap(TrapKind.Fault)
+        count_trap(t, TrapKind.Fault)
         fault_trap(hal.cause_tag(cause), cause, hal.trap_pc(frame_addr), tval)
     }
 
@@ -6758,7 +6766,7 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if
     // that ends the process (`Exit`, and every caller-checkable refusal that
     // terminates) is counted against the process that made it, and an op that
     // switches to a different process is charged to the one that asked.
-    count_trap(TrapKind.Syscall)
+    count_trap(t, TrapKind.Syscall)
     syscall(frame_addr)
 }
 
@@ -6801,16 +6809,20 @@ func syscall(frame_addr: UInt) unsafe -> UInt {
 /// owed latency reading as it goes back to user mode. `IDLE_ANSWER` takes none,
 /// since no thread goes back to user mode; the idle loop's turn takes it when
 /// it finds one (`idle_turn`). A thread whose process is owed an end another
-/// core holds up does not go back at all (`current_doomed`).
+/// core holds up does not go back at all (`current_doomed`). The thread is
+/// the one now running, which `pick_next` may have changed, so the core and
+/// the thread are resolved here and not taken from the trap's head.
 func leave(frame: UInt) unsafe -> UInt {
     if frame == IDLE_ANSWER {
         return frame
     }
-    if current_doomed() {
+    let me = this_core()
+    let t = thread_on(me)
+    if current_doomed(t) {
         return RETRY_ANSWER
     }
-    let _ = refresh_domain()
-    stamp_interrupt_latency(); if hal.PROF_STAMPS { stamp(Stamp.Exit) }
+    let _ = refresh_domain(me)
+    stamp_interrupt_latency(t); if hal.PROF_STAMPS { stamp(Stamp.Exit) }
     frame
 }
 
@@ -6833,13 +6845,15 @@ func leave(frame: UInt) unsafe -> UInt {
 /// (`resume_frame`).
 @export("ktrap_retry")
 public func ktrap_retry(frame_addr: UInt) unsafe -> UInt {
-    if current_torn_down() {
-        return after_current_died()
+    let me = this_core()
+    let t = thread_on(me)
+    if current_torn_down(t) {
+        return after_current_died(me, t)
     }
-    if current_doomed() {
+    if current_doomed(t) {
         return RETRY_ANSWER
     }
-    let frame = frame_slot(current_thread())
+    let frame = frame_slot(t)
     if complete_removal(frame) {
         return leave(pick_next(frame))
     }
@@ -6855,10 +6869,13 @@ public func ktrap_retry(frame_addr: UInt) unsafe -> UInt {
 /// (`user_return`).
 @export("kidle")
 public func kidle() unsafe -> UInt {
-    if current_torn_down() {
-        retire_current()
+    let me = this_core()
+    let t = thread_on(me)
+    if current_torn_down(t) {
+        retire_current(me, t)
     }
-    user_return(idle_turn())
+    let frame = idle_turn()
+    user_return(frame, thread_on(me))
 }
 
 // =============================================================================
