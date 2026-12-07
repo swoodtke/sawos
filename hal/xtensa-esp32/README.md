@@ -16,8 +16,12 @@ kernel/esp32.ld    the link script: IRAM, DRAM, flash windows
 kernel/lib.saw     the `hal` module: memory map, UART0, the interrupt matrix's
                    base and sources, the TIMG0 clock and CCOMPARE0 deadlines
 kernel/sink.c      the fault report on UART0, CCOMPARE0's register
+kernel/clock.c     the PLL keys' switch, from IRAM
 kernel/hot.txt     this HAL's part of the kernel's hot path
-keys/clock-*       `e32clock`, the CPU clock key, and the timer's rates
+keys/clock-*       `e32clock`, the CPU clock key, and the timer's rates:
+                   `rom`, `pll80`, `pll160`, `pll240`, and the harness keys
+                   that cut the comparator's lead (`test-*`)
+keys/clock-common  `e32clockkit`, what the keys that write share
 keys/console-*     `e32console`, the console key
 ABI.md             boot, flash, memory, console, interrupts, timer
 ```
@@ -50,6 +54,9 @@ file=IMAGE,if=mtd`; the image starts at flash 0 with erased flash up to
 - **The instruction set.** The core has the double-precision assist's three
   user registers, which nothing saves, so the build turns the feature off and
   the runner holds every kernel and process image to it (`ABI.md` §3e).
+- **The clock.** The crystal by default; a PLL key switches the CPU in
+  `clock_init` through the BBPLL as ESP-IDF does, and prints a line before the
+  banner (`ABI.md` §1c).
 - **Entropy.** None at the crystal clock: the kernel boots unseeded.
 - **Memory.** 104 KiB for the kernel and 216 KiB for processes: root's 96,
   one child's 64 and the pool's 56 (`ABI.md` §3). The board's
@@ -60,9 +67,11 @@ file=IMAGE,if=mtd`; the image starts at flash 0 with erased flash up to
 
 ## What is not here
 
-The APP CPU (it is held in reset), the PLL clock keys, a PSRAM, and a flash
-key: the header's mode and speed set how the ROM reads the flash, and no kernel
-code switches it.
+The APP CPU (it is held in reset), a PSRAM, and a flash key: the header's mode
+and speed set how the ROM reads the flash, and no kernel code switches it. The
+default clock key is `rom`, the crystal; `pll80`, `pll160` and `pll240` are
+chosen by an image's `[keys]` or by `--clock`; board stage E10 ran them on the
+part.
 
 ## First run on a board
 
@@ -165,9 +174,12 @@ SAWLANG_ROOT=/path/to/sawlang python3 tools/sos_runner.py --board esp32 \
 and the same with each stage's case name. Each image is the smoke case's,
 linked without the emulator's exit (its stops end in a quiet loop instead).
 `--emit-flash` takes `--clock`, `--console`, `--prof` and `--hot` as the
-S3's does, with the values this board has: `rom` for `--clock` and
-`--console`, `off` or `stamps` for `--prof`, and for `--hot` the default
-(`all`), `none`, `core` or groups joined by `-`. It has no `--flash`: the
+S3's does, with the values this board has: `rom`, `pll80`, `pll160` or
+`pll240` for `--clock` and `rom` for `--console`, `off` or `stamps` for
+`--prof`, and for `--hot` the default (`all`), `none`, `core` or groups joined
+by `-`. A clock key only moves the CPU in an image whose kernel calls
+`clock_init`, as the shipping kernel (`boot`) and `console_burst` do. It has
+no `--flash`: the
 header sets how the ROM reads the flash and no kernel code changes it, so the
 runner refuses the option by name.
 
@@ -198,9 +210,11 @@ reset) is a finding, and the full text is what to send.
 Each image is built at its case's own build keys: pass no `--clock`,
 `--console`, `--prof` or `--hot` unless a stage says so (`timer_far` and
 `timer_rates` are at the harness clock key `test-far`, which `--clock` would
-replace). Each stage needs the one before it to have worked. Each writes with
-`write-flash 0x1000 FILE` and the transcripts below are what the emulator
-prints, which the part's must match unless a stage says what it settles.
+replace; their PLL forms are cases of their own, `timer_far_pll80` and so on,
+which E10 builds). Each stage needs the one before it to have worked. Each
+writes with `write-flash 0x1000 FILE` and the transcripts below are what the
+emulator prints, which the part's must match unless a stage says what it
+settles.
 
 **E1. `boot` and `mmu_map`:** the ROM loads the segment at 0x4008_0000, the
 stub maps the flash for both CPUs, both watchdogs stay quiet, and the banner
@@ -388,6 +402,66 @@ PY
 
 Both lines must read as wanted. A short count or a skipped number is a byte
 the alias lost.
+
+**E10. The PLL clock keys:** that the
+BBPLL comes up, the CPU runs at the key's speed with the console still at
+115200, TIMG0 counts 20 MHz at its prescaler of 4, and the timer's cases hold
+at the key's ratio of CCOUNT to TIMG0's counter (`ABI.md` §1c has the sequence
+each key makes, the registers and where each is read). A key's image prints
+the key's line before the banner and then runs as its case does at `rom`. Run
+`pll80` first, and each key only once the one before it has worked: the first
+line after the ROM's shows whether the switch and the console's divisor are
+right at all. A capture that stops after the ROM's lines (a hang in the
+switch), or whose console is garbled from the line on (the divisor is wrong for
+the APB the part has), is the finding: send it as it is, and write the `boot`
+image of E1 to go back to the crystal.
+
+```
+for k in pll80 pll160 pll240; do
+    python3 tools/sos_runner.py --board esp32 --emit-flash boot --clock $k \
+        --out .build/e10-boot-$k.bin
+    python3 tools/sos_runner.py --board esp32 --emit-flash timer_tick_$k \
+        --out .build/e10-tick-$k.bin
+    python3 tools/sos_runner.py --board esp32 --emit-flash timer_rates_$k \
+        --out .build/e10-rates-$k.bin
+    python3 tools/sos_runner.py --board esp32 --emit-flash timer_far_$k \
+        --out .build/e10-far-$k.bin
+    python3 tools/sos_runner.py --board esp32 --emit-flash console_burst \
+        --clock $k --out .build/e10-burst-$k.bin
+done
+```
+
+For each key, write each image in turn and read its capture:
+
+- `boot`: after the ROM's lines, the key's line, then the E1 banner and stop.
+  The line is `SOS-E32: clock pll80 clk_conf=A->B cpu_per=C->D options0=E->F
+  dig_dbias=G->H clkdiv=I->J bbpll lref=0x00 div=0x20 dcur=0xc6 lock=0x..
+  cal=0x.. cycles_per_1000_counts=4000` on one line. On the part, at every
+  key, `A` is 0x00003210 and `B` 0x08003210 (`SOC_CLK_SEL` 1); `D` is 0, 1 or 2;
+  `options0` reads 0x1c492000 before and after; `dig_dbias` is 4 to 4 at `pll80`
+  and `pll160` and 4 to 7 at `pll240` (this part's `VOL_LEVEL_HP_INV` is 0);
+  `clkdiv` is 0x0030015b to 0x007002b6; `bbpll` reads `div=0x20` at `pll80` and
+  `pll160` and `div=0x1c` at `pll240`, `dcur=0xc6`, `lock=0x01` and `cal=0x00`;
+  `cycles_per_1000_counts` is 3999, 8000 and 12000 (the emulator prints zeros
+  for the registers it does not model and 4000, 8000 and 12000). A line `not
+  taken` instead says why the boot stopped.
+- `timer_tick_pllN`: the key's line, then E2's `timer_tick` lines: `SOS M2:
+  timer bring-up on xtensa (ESP32)`, `timer armed`, `entering U-mode`, the
+  handover, four ticks, `SOS-E32: halt pass`.
+- `timer_rates_pllN`: the key's line, then E2's `timer_rates` lines at the
+  key. `cycles per 1000 counts` is the key's 4000, 8000 or 12000, and `key
+  divider=4 ns per count=50 cycles per count=` 4, 8 or 12, `max lead=` 2048,
+  4096 or 6144. The arming call's cycles (E2: about 8,100 warm at 40 MHz) and
+  the cycles from the write to the pending bit are the part's, to be read
+  against the key's rate.
+- `timer_far_pllN`: the key's line, then `SOS far: begin`, the lines of
+  numbers (the deadline is 80,000 counts, 4 ms, whatever the key; `first
+  lead cycles` is 2048, 4096 or 6144) and `SOS far: early interrupts delivered
+  nothing`, `halt pass`. The arming call must stay far inside the 4 ms: it is
+  `arming took cycles=` against 320,000, 640,000 or 960,000.
+- `console_burst`: as E9 at the key's console, with the capture script of E9
+  at 115200. Both lines must read as wanted: the divisor of the 80 MHz APB
+  carries the burst without loss.
 
 ### Restoring the flash
 

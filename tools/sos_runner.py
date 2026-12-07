@@ -1511,6 +1511,20 @@ E32_SMOKE = [
     # this board's own: the boot's flash map read back from both tables, the
     # builder's refusals of an esptool image, and the hot path filling IRAM
     "mmu_map", "esptool_refused", "iram_full",
+    # the PLL switch's rules (kernel/clock.c), each slip refused
+    "clock_iram_clean", "clock_iram_mutant_table", "clock_iram_mutant_helper",
+    "clock_iram_mutant_noiram", "clock_iram_linked_clean",
+    "clock_iram_mutant_linked_switch", "clock_iram_mutant_linked_stub",
+    # each stop of the PLL switch, made by a harness key
+    "clock_stop_ratio", "clock_stop_speed", "clock_stop_wait_found",
+    "clock_stop_wait_bbpll", "clock_stop_wait_final",
+    # the PLL clock keys: the switch at each speed, the tick and a far
+    # deadline at the key's ratio of CCOUNT to TIMG0's counter, and the
+    # board stage's diagnostic of that ratio
+    "boot_pll80", "boot_pll160", "boot_pll240",
+    "timer_tick_pll80", "timer_tick_pll160", "timer_tick_pll240",
+    "timer_far_pll80", "timer_far_pll160", "timer_far_pll240",
+    "timer_rates_pll80", "timer_rates_pll160", "timer_rates_pll240",
     # the board stages' probes (README "First run on a board"): the buses'
     # refusals, the flash cache's geometry, the flash's clock and a counted
     # console burst; the emulator runs each to its halt line
@@ -23917,6 +23931,56 @@ def check_iram(obj, elf=None):
                         "flash:\n" + "\n".join(findings))
 
 
+# What `clock.c`'s object may refer to without being fetched through the
+# flash cache: the windowed-call stub, which is IRAM.
+E32_CLOCK_EXTERNAL = ("sos_windowed_call",)
+
+
+def check_esp32_clock_iram(obj, elf=None):
+    """Refuse the ESP32's PLL switch, `obj` (`hal/xtensa-esp32/kernel/clock.c`'s
+    object), if any of it can be fetched through the flash cache while APB
+    changes under the flash (ABI.md section 1c). Every finding is named, one
+    per line, when the object
+      * has an allocated section of non-zero size outside
+        `IRAM_CHECK_SECTIONS` (a `.rodata` table, a switch's jump table, a
+        string, a function that lost its section);
+      * references a symbol outside `E32_CLOCK_EXTERNAL` that it does not
+        define (a compiler helper, `memset`, any kernel function);
+      * or, in the linked image `elf`, a symbol the object defines, or one of
+        `E32_CLOCK_EXTERNAL` that the image defines, lies outside the IRAM
+        the stub copies from the esptool image.
+    An image that does not link the switch has none of its symbols, and so no
+    third kind of finding."""
+    with open(obj, "rb") as f:
+        data = f.read()
+    sections = _elf32_sections(data)
+    symbols = _elf32_symbols(data, sections)
+    findings = []
+    for name, _kind, flags, _offset, size, _link, _entsize in sections:
+        if flags & 2 and size and not name.startswith(IRAM_CHECK_SECTIONS):
+            findings.append(f"{os.path.basename(obj)}: section {name} "
+                            f"({size} bytes) is not IRAM code")
+    for name, _value, _kind, shndx in symbols:
+        if name and shndx == 0 and name not in E32_CLOCK_EXTERNAL:
+            findings.append(f"{os.path.basename(obj)}: references {name}, "
+                            "which it does not define")
+    if elf is not None:
+        defined = {name for name, _value, kind, shndx in symbols
+                   if name and shndx != 0 and kind in (1, 2)}
+        defined.update(E32_CLOCK_EXTERNAL)
+        with open(elf, "rb") as f:
+            linked = f.read()
+        for name, value, kind, _shndx in _elf32_symbols(
+                linked, _elf32_sections(linked)):
+            if name in defined and kind in (1, 2) and not (
+                    ESP32_IRAM_BASE <= value < ESP32_IRAM_LIMIT):
+                findings.append(f"{os.path.basename(elf)}: {name} is at "
+                                f"{value:#010x}, outside IRAM")
+    if findings:
+        raise ToolError("the PLL switch can be fetched from flash:\n"
+                        + "\n".join(findings))
+
+
 # The registers that set the S3's system clock and its memory-SPI core clock,
 # and so the PSRAM's bus (ABI.md §16b, §17): SYSTEM_SYSCLK_CONF,
 # SYSTEM_CPU_PER_CONF and SPI_MEM_CORE_CLK_SEL, by address and by every name
@@ -24730,6 +24794,7 @@ def _esp32_module_paths(key):
             f"xtcore={os.path.join(XTENSA_COMMON_DIR, 'kernel')}",
             tc().module_path_arg("imgformat"), SOSRT_MODULE, SOSABI_MODULE,
             f"e32clock={os.path.join(keys_dir, 'clock-' + key[0])}",
+            f"e32clockkit={os.path.join(keys_dir, 'clock-common')}",
             f"e32console={os.path.join(keys_dir, 'console-' + key[5])}",
             "xtprof=" + os.path.join(XTENSA_COMMON_DIR, "keys",
                                      "prof-" + key[6])]
@@ -24749,6 +24814,8 @@ def _esp32_native(build):
              os.path.join(build, "xtsink.o")),
             (os.path.join(hal_dir, "kernel", "sink.c"),
              os.path.join(build, "sink.o")),
+            (os.path.join(hal_dir, "kernel", "clock.c"),
+             os.path.join(build, "clock.o")),
             (os.path.join(RT_COMMON_C_DIR, "support.c"),
              os.path.join(build, "support.o"))]
 
@@ -25074,7 +25141,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     clock_keys = _board_key_values(hal_name, "clock")
     # The ESP32's harness kernels that move a timer limit map a clock key of
     # their own (`hal/xtensa-esp32/keys/clock-test-*`), which no image chooses.
-    harness_clocks = ("test-far", "test-behind") if esp32 else ()
+    harness_clocks = (("test-far", "test-behind", "test-far-pll80",
+                       "test-far-pll160", "test-far-pll240", "test-bad-ratio",
+                       "test-bad-speed", "test-slow-found", "test-slow-bbpll",
+                       "test-slow-final")
+                      if esp32 else ())
     # The ESP32 has no flash key: the ROM's header sets how the flash is read.
     flash_keys = ("rom",) if esp32 else _board_key_values(hal_name, "flash")
     console_keys = _board_key_values(hal_name, "console")
@@ -30575,6 +30646,109 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                             ("process", False, None)],
              "expect_out": [], "expect_clean_exit": True},
         ]
+        # The PLL switch is held to the rules of `clock.c`'s header, each
+        # slip of the fixture (`clock_mutants.c`) refused by the finding it
+        # must name.
+        kernel_cases += [
+            {"name": "clock_iram_clean", "clock_mutant": "NONE",
+             "expect_out": [], "expect_clean_exit": True},
+            {"name": "clock_iram_mutant_table", "clock_mutant": "TABLE",
+             "expect_finding": "section .rodata",
+             "expect_out": [], "expect_clean_exit": True},
+            {"name": "clock_iram_mutant_helper", "clock_mutant": "HELPER",
+             "expect_finding": "references sos_clock_outside",
+             "expect_out": [], "expect_clean_exit": True},
+            {"name": "clock_iram_mutant_noiram", "clock_mutant": "NOIRAM",
+             "expect_finding": "section .text.sos_clock_mutant",
+             "expect_out": [], "expect_clean_exit": True},
+            # The linked image is held too: the switch and the stub in IRAM
+            # pass, and each moved into the flash window is refused.
+            {"name": "clock_iram_linked_clean", "clock_mutant": "NONE",
+             "link": (ESP32_IRAM_BASE, ESP32_IRAM_BASE + 0x1000),
+             "expect_out": [], "expect_clean_exit": True},
+            {"name": "clock_iram_mutant_linked_switch",
+             "clock_mutant": "NONE",
+             "link": (ESP32_FLASH_IBUS, ESP32_IRAM_BASE + 0x1000),
+             "expect_finding": "sos_clock_pll is at 0x400d0",
+             "expect_out": [], "expect_clean_exit": True},
+            {"name": "clock_iram_mutant_linked_stub", "clock_mutant": "NONE",
+             "link": (ESP32_IRAM_BASE, ESP32_FLASH_IBUS + 0x1000),
+             "expect_finding": "sos_windowed_call is at 0x400d1000, outside "
+                               "IRAM",
+             "expect_out": [], "expect_clean_exit": True},
+        ]
+        # Each stop of the PLL switch, made by a harness key that asks for
+        # it. The emulator models each key's ratio of CCOUNT to TIMG0's
+        # counter, so a count stated wrong is measured wrong. The stops end the
+        # emulator with their own status, and the banner never prints.
+        def e32_stop(name, clock, why, status):
+            return {"name": name, "src": os.path.join(KERNEL_DIR, "main.saw"),
+                    "clock": clock,
+                    "expect_out": [rom, "SOS-E32: clock " + why],
+                    "expect_clean_exit": False, "expect_status": status}
+        slow = "pll80 not taken: the RTC slow clock gave no cycle"
+        kernel_cases += [
+            e32_stop("clock_stop_ratio", "test-bad-ratio",
+                     "pll80 not taken: the CPU does not run at the key's "
+                     "speed", 0x73),
+            e32_stop("clock_stop_speed", "test-bad-speed",
+                     "pll120 not taken: no such speed", 0x72),
+            e32_stop("clock_stop_wait_found", "test-slow-found", slow, 0x71),
+            e32_stop("clock_stop_wait_bbpll", "test-slow-bbpll", slow, 0x71),
+            e32_stop("clock_stop_wait_final", "test-slow-final", slow, 0x71),
+        ]
+        # The PLL clock keys (`hal/xtensa-esp32/keys/clock-pll*`), each at
+        # its three speeds: the boot, which prints the switch's line before the
+        # banner, and the timer cases at the key. The line's registers are
+        # the emulator's own, whose RTC_CNTL_REG and analog bus read zero and
+        # whose RTC OPTIONS0 and console divisor are the ROM's; what is
+        # asserted is what the emulator models and the key writes: the clock
+        # source, CPUPERIOD_SEL and the console's divisor for the 80 MHz APB.
+        # The measured speed and the BBPLL's registers are printed for a
+        # reader. The S3's cases of the same names are not this board's.
+        pll_names = ("boot_pll80", "boot_pll160", "boot_pll240")
+        kernel_cases = [c for c in kernel_cases if c["name"] not in pll_names]
+        e32_by_name = {c["name"]: c for c in kernel_cases}
+
+        def e32_clock_lines(pll, cpu_per):
+            return [f"SOS-E32: clock {pll} clk_conf=0x20000000->0x28000000 "
+                    f"cpu_per=0x00000000->0x{cpu_per:08x} options0=0x",
+                    " clkdiv=0x", "->0x007002b6 bbpll lref=0x",
+                    " cycles_per_1000_counts="]
+
+        def e32_after_rom(case, lines):
+            """`case`'s expected output with `lines` after the ROM's."""
+            want = list(case["expect_out"])
+            return [want[0], *lines, *want[1:]]
+
+        for pll, cpu_per in (("pll80", 0), ("pll160", 1), ("pll240", 2)):
+            clock_lines = e32_clock_lines(pll, cpu_per)
+            far_pll = f"test-far-{pll}"
+            kernel_cases += [
+                dict(e32_by_name["boot"], name=f"boot_{pll}", clock=pll,
+                     expect_out=e32_after_rom(e32_by_name["boot"],
+                                              clock_lines)),
+                # `timer_tick` and `timer_far` through the PLL's rates: the
+                # tick, and a deadline several comparator leads away at a
+                # lead of 512 counts of TIMG0's counter, at the key's
+                # CCOUNT-to-count ratio (4, 8 and 12).
+                dict(e32_by_name["timer_tick"], name=f"timer_tick_{pll}",
+                     src=os.path.join(TESTS_DIR, "xtensa-esp32",
+                                      "timer_tick.saw"),
+                     clock=pll,
+                     expect_out=e32_after_rom(e32_by_name["timer_tick"],
+                                              clock_lines)),
+                dict(e32_by_name["timer_far"], name=f"timer_far_{pll}",
+                     clock=far_pll,
+                     expect_out=e32_after_rom(e32_by_name["timer_far"],
+                                              clock_lines)),
+                # Board stage E2's diagnostic at the key: the ratio it prints
+                # is the key's `CYCLES_PER_COUNT` times 1000.
+                dict(e32_by_name["timer_rates"], name=f"timer_rates_{pll}",
+                     clock=far_pll,
+                     expect_out=e32_after_rom(e32_by_name["timer_rates"],
+                                              clock_lines)),
+            ]
     cases = kernel_cases + process_cases
     if esp32:
         # The ESP32's cases are the ones `E32_SMOKE` names, in the S3's own
@@ -30902,11 +31076,15 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # state's save and load. A refused image is deleted, so nothing
         # refused can be written to a board from the build directory. The
         # ESP32 has no PSRAM command layer and no flash switch, so its image
-        # is held only to the ISA.
+        # is held to the ISA and to the PLL switch's rules.
         try:
             _check_s3_kernel_fp_free(elf, clang, case["name"])
             if case.get("iram_hot"):
                 check_iram_hot(elf, case["name"])
+            if esp32:
+                clock_obj = os.path.join(
+                    arch_dirs(variant_arch(variant(case)))["build"], "clock.o")
+                check_esp32_clock_iram(clock_obj, elf)
             if not esp32:
                 check_iram(mspi_object(variant(case)), elf)
                 with open(elf, "rb") as f:
@@ -31256,6 +31434,45 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 return False, f"{who} passed it; it must find {want!r}"
         return True, ""
 
+    def clock_mutant(case):
+        """Hold `check_esp32_clock_iram` to a fixture: compile
+        `tests/xtensa-esp32/clock_mutants.c`, which is `clock.c` with the
+        mutant's one slip added, and check its object, which must be refused
+        with the case's `expect_finding` or, with none, pass. Answers
+        (ok, reason)."""
+        fixtures = os.path.join(TESTS_DIR, "xtensa-esp32")
+        name = case["name"]
+        obj = os.path.join(board_build, f"{name}.o")
+        elf = None
+        try:
+            cc(os.path.join(fixtures, "clock_mutants.c"), obj,
+               extra=("-O2", f"-DMUT_{case['clock_mutant']}"))
+            if case.get("link"):
+                # An image of the object and a stub for the windowed-call
+                # stub, each section where the case puts it.
+                clock_at, stub_at = case["link"]
+                stub = os.path.join(board_build, f"{name}.stub.o")
+                elf = os.path.join(board_build, f"{name}.elf")
+                cc(os.path.join(fixtures, "clock_mutants.c"), stub,
+                   extra=("-O2", "-DSTUB_ONLY"))
+                _run([lld, "-T", os.path.join(fixtures, "clock_mutants.ld"),
+                      f"--defsym=CLOCK_AT={clock_at:#x}",
+                      f"--defsym=STUB_AT={stub_at:#x}",
+                      "--entry=sos_clock_pll", "-o", elf, obj, stub])
+        except ToolError as e:
+            return False, f"the mutant did not build: {e}"
+        try:
+            check_esp32_clock_iram(obj, elf)
+        except ToolError as e:
+            want = case.get("expect_finding")
+            if want is not None and want in str(e):
+                return True, ""
+            return False, f"refused, but not with {want!r}: {e}"
+        if case.get("expect_finding") is None:
+            return True, ""
+        return False, ("check_esp32_clock_iram passed it; it must find "
+                       f"{case['expect_finding']!r}")
+
     def esptool_refusals(case):
         """Link the shipping kernel's image for the ESP32 once as the board
         describes it, which must pass, then through a copy of the profile for
@@ -31307,7 +31524,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     failed = 0
     skips = {c["name"] for c in cases if not full and not wanted
              and not c.get("board_only") and not c.get("iram_mutant")
-             and not c.get("isa_mutant") and not c.get("esptool_refusals")
+             and not c.get("isa_mutant") and not c.get("clock_mutant")
+             and not c.get("esptool_refusals")
              and "clock_registers" not in c
              and not c.get("expect_build_error") and not boots(c["name"])}
     rows = len(cases) - len(skips)
@@ -31332,9 +31550,12 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   f"--emit-flash: {case['board_only']})")
             return bad, only, lines
         if (case.get("iram_mutant") or case.get("isa_mutant")
+                or case.get("clock_mutant")
                 or case.get("esptool_refusals") or "clock_registers" in case):
             if case.get("iram_mutant"):
                 ok, reason = iram_mutant(case)
+            elif case.get("clock_mutant"):
+                ok, reason = clock_mutant(case)
             elif case.get("esptool_refusals"):
                 ok, reason = esptool_refusals(case)
             elif case.get("isa_mutant"):

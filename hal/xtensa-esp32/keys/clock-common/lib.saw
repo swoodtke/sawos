@@ -1,0 +1,362 @@
+//! What the clock keys that write share: the PLL switch's call, the CPU's
+//! speed measured against TIMG0, a console writer of their own, and the line a
+//! board run needs.
+//!
+//! The `e32clockkit` module. The profile maps it for every image, but only a
+//! clock key that writes imports it (`../clock-pll80/`, `../clock-pll160/`,
+//! `../clock-pll240/` and the harness keys of the same speeds), so an image at
+//! the `rom` key compiles nothing from it. Like the keys, it reaches every
+//! register through views of its own and names nothing in
+//! `../../kernel/lib.saw`. `../../ABI.md` §1c is the source of every number.
+//!
+//! The switch itself is `sos_clock_pll` (`../../kernel/clock.c`), which runs
+//! from IRAM: this file prints what it left, measures the CPU's speed and
+//! stops on a switch that did not take.
+
+extern "C" {
+    func sos_clock_pll(mhz: UInt, clkdiv_xtal: UInt, clkdiv_pll: UInt,
+                       bad_wait: UInt) -> UInt
+    func sos_ccount_read() -> UInt
+    func sos_sim_exit(status: UInt)
+    func sos_windowed_call(fn_addr: UInt, a: UInt, b: UInt, c: UInt, d: UInt,
+                           e: UInt, f: UInt) -> UInt
+}
+
+/// What `sos_clock_pll` answers: 0 for the switch made, 1 when the RTC's slow
+/// clock gave no cycle within its bound, 2 for a speed it does not have.
+static CLOCK_OK: UInt = 0
+static CLOCK_SLOW_CYCLE_TIMEOUT: UInt = 1
+
+/// The statuses a stop ends the emulator with (`sos_sim_exit`; a board image
+/// has no door and ends in the quiet loop after): the RTC slow clock gave no
+/// cycle, the switch has no such speed, and the measured speed is not the
+/// key's.
+static STOP_SLOW_CYCLE: UInt = 0x71
+static STOP_NO_SUCH_SPEED: UInt = 0x72
+static STOP_WRONG_SPEED: UInt = 0x73
+
+/// The registers a line reads: RTC_CNTL's OPTIONS0, CLK_CONF and RTC_CNTL_REG
+/// (whose DIG_DBIAS_WAK is [13:11]), and DPORT's CPU_PER_CONF.
+static RTC_OPTIONS0: UInt = 0x3FF4_8000
+static RTC_CLK_CONF: UInt = 0x3FF4_8070
+static RTC_CNTL_REG: UInt = 0x3FF4_807C
+static DPORT_CPU_PER_CONF: UInt = 0x3FF0_003C
+static DIG_DBIAS_SHIFT: UInt32 = 11
+static DIG_DBIAS_MASK: UInt32 = 0x7
+
+/// UART0: the transmit FIFO through the AHB alias the part takes a store
+/// through without loss, its status word with the FIFO's occupancy in [23:16]
+/// and its divisor, an integer in [19:0] and sixteenths in [23:20].
+static UART0_FIFO: UInt = 0x6000_0000
+static UART0_STATUS: UInt = 0x3FF4_001C
+static UART0_CLKDIV: UInt = 0x3FF4_0014
+static TXFIFO_CNT_SHIFT: UInt32 = 16
+static TXFIFO_CNT_MASK: UInt32 = 0xFF
+static TX_FIFO_DEPTH: UInt32 = 128
+
+/// UART0's divisor at 115200 on the 40 MHz APB the ROM leaves: 40 MHz times 16
+/// over 115200 = 5555, the integer part 347 and the sixteenths 3. On the 80 MHz
+/// APB a PLL key leaves it is 11111, the integer part 694 and the sixteenths
+/// 7. Both are what ESP-IDF's `uart_ll_set_baudrate` computes
+/// (IDF/hal/esp32/include/hal/uart_ll.h:208-217).
+static UART_CLKDIV_XTAL: UInt = (3 << 20) | 347
+static UART_CLKDIV_PLL: UInt = (7 << 20) | 694
+static_assert((40_000_000 * 16) / 115_200 == (347 * 16) + 3,
+              "the divisor on the crystal is 40 MHz over 115200, in 16ths")
+static_assert((80_000_000 * 16) / 115_200 == (694 * 16) + 7,
+              "the divisor on the PLL is 80 MHz over 115200, in 16ths")
+
+/// TIMG0's timer 0: its config word at +0x00 (EN [31], INCREASE [30], the
+/// prescaler [28:13]), the low word of the count at +0x04 and the latch at
+/// +0x0C, whose bit 31 stays high until the count is latched.
+static TIMG0_T0CONFIG: UInt = 0x3FF5_F000
+static TIMG0_T0LO: UInt = 0x3FF5_F004
+static TIMG0_T0UPDATE: UInt = 0x3FF5_F00C
+static TIMG_EN: UInt32 = 1 << 31
+static TIMG_INCREASE: UInt32 = 1 << 30
+static TIMG_DIVIDER_SHIFT: UInt32 = 13
+static TIMG_UPDATE: UInt32 = 1 << 31
+
+/// How long one measurement of the CPU's speed lasts, in TIMG0 counts: 1 ms at
+/// the 20 MHz the keys' counter runs at. It is cut short after `MEASURE_US`
+/// microseconds of CCOUNT at the key's speed, which a counter that does not
+/// advance would otherwise never end.
+static MEASURE_COUNTS: UInt = 20_000
+static MEASURE_US: UInt = 100_000
+
+/// How many readings a sample takes the best of.
+static SAMPLES: Int = 16
+
+/// The measured ratio is held to the key's own within a quarter: a clock that
+/// was not set as asked is off by a factor, and the part's two oscillators
+/// agree to a few parts in a thousand.
+static TOLERANCE_DIVISOR: UInt = 4
+
+/// The mask ROM's analog-bus reader, `rom_i2c_readReg(block, host, reg)`
+/// (IDF/esp_rom/esp32/ld/esp32.rom.ld:1170), and the BBPLL's block, host and
+/// the registers the line reads back: the reference word, the divider's low
+/// byte, the current word, the lock bits and the calibration
+/// (IDF/soc/esp32/include/soc/regi2c_bbpll.h:18-19, 57, 61, 81, 101-123).
+static ROM_I2C_READ: UInt = 0x4000_4148
+static I2C_BBPLL: UInt = 0x66
+static I2C_BBPLL_HOSTID: UInt = 4
+static BBPLL_OC_LREF: UInt = 2
+static BBPLL_OC_DIV_7_0: UInt = 3
+static BBPLL_OC_DCUR: UInt = 5
+static BBPLL_OR_LOCK: UInt = 6
+static BBPLL_OR_CAL: UInt = 7
+
+/// One 32-bit device register.
+func device_word(addr: UInt) unsafe -> UnsafeMemory<UInt32, Device> {
+    UnsafeMemory<UInt32, Device>(addr)
+}
+
+/// Write one console byte: wait for room, then store it, as the HAL's console
+/// does.
+func write_byte(b: UInt8) unsafe {
+    let status = device_word(UART0_STATUS)
+    while {
+        let count = (status.read() >> TXFIFO_CNT_SHIFT) & TXFIFO_CNT_MASK
+        if count < TX_FIFO_DEPTH {
+            break
+        }
+    }
+    device_word(UART0_FIFO).write(b as UInt32)
+}
+
+func write_str(s: String) unsafe {
+    var i = 0
+    while i < s.len() {
+        write_byte(s.byte_at(i))
+        i += 1
+    }
+}
+
+/// Write a word as eight hex digits.
+func write_hex(v: UInt32) unsafe {
+    var shift: Int = 28
+    while shift >= 0 {
+        let d = UInt8.from(truncating: (v >> shift) & 0xF)
+        write_byte(if d < 10 { d + 48 } else { d + 87 })
+        shift -= 4
+    }
+}
+
+/// Write a byte as two hex digits.
+func write_hex_byte(v: UInt) unsafe {
+    var shift: Int = 4
+    while shift >= 0 {
+        let d = UInt8.from(truncating: (v >> shift) & 0xF)
+        write_byte(if d < 10 { d + 48 } else { d + 87 })
+        shift -= 4
+    }
+}
+
+/// Write `v` in decimal, allocating nothing.
+func write_decimal(v: UInt) unsafe {
+    var digits: [UInt8; 10] = [0; 10]
+    var count: Int = 0
+    var rest = v
+    while {
+        digits[count] = UInt8.from(truncating: rest % 10) + 48
+        count += 1
+        rest = rest / 10
+        if rest == 0 {
+            break
+        }
+    }
+    while count > 0 {
+        count -= 1
+        write_byte(digits[count])
+    }
+}
+
+/// The words a line reports, as they read at one moment.
+struct Words {
+    clk_conf: UInt32,
+    cpu_per: UInt32,
+    options0: UInt32,
+    dig_dbias: UInt32,
+    clkdiv: UInt32,
+}
+
+/// The words as they read now.
+func read_words() unsafe -> Words {
+    Words(clk_conf: device_word(RTC_CLK_CONF).read(),
+          cpu_per: device_word(DPORT_CPU_PER_CONF).read(),
+          options0: device_word(RTC_OPTIONS0).read(),
+          dig_dbias: (device_word(RTC_CNTL_REG).read() >> DIG_DBIAS_SHIFT)
+                     & DIG_DBIAS_MASK,
+          clkdiv: device_word(UART0_CLKDIV).read())
+}
+
+/// One word of a line: a space, `name`, `=0x`, the word before, `->0x` and
+/// the word after.
+func write_change(name: String, before: UInt32, after: UInt32) unsafe {
+    write_str(" ")
+    write_str(name)
+    write_str("=0x")
+    write_hex(before)
+    write_str("->0x")
+    write_hex(after)
+}
+
+/// The line's start for the key `name`.
+func write_start(name: String) unsafe {
+    write_str("SOS-E32: clock ")
+    write_str(name)
+}
+
+/// Stop the boot on a switch that did not take: the line, with the clock words
+/// as they read now, the emulator's exit with `status`, and a quiet loop. The
+/// console is on the divisor the switch last wrote, the PLL's once the source
+/// has moved.
+func stop(name: String, why: String, status: UInt, before: Words) unsafe {
+    let now = read_words()
+    write_start(name)
+    write_str(" not taken: ")
+    write_str(why)
+    write_change("clk_conf", before.clk_conf, now.clk_conf)
+    write_change("cpu_per", before.cpu_per, now.cpu_per)
+    write_change("options0", before.options0, now.options0)
+    write_change("clkdiv", before.clkdiv, now.clkdiv)
+    write_byte(10)
+    sos_sim_exit(status)
+    while { }
+}
+
+/// Start TIMG0's timer 0 counting at the prescaler `divider`, as the HAL's
+/// clock does (`../../kernel/lib.saw`). The HAL writes the same word when the
+/// key returns, which leaves the running counter as it is.
+func timg_start(divider: UInt32) unsafe {
+    device_word(TIMG0_T0CONFIG).write(
+        TIMG_EN | TIMG_INCREASE | (divider << TIMG_DIVIDER_SHIFT))
+}
+
+/// The low word of TIMG0's counter, read by handshake: UPDATE latches the
+/// count and its bit 31 falls when it is there. The emulator reads UPDATE as 0
+/// and the wait passes at once.
+func timg_low() unsafe -> UInt32 {
+    let update = device_word(TIMG0_T0UPDATE)
+    update.write(TIMG_UPDATE)
+    while (update.read() & TIMG_UPDATE) != 0 { }
+    device_word(TIMG0_T0LO).read()
+}
+
+/// How many CCOUNT cycles pass in 1000 counts of TIMG0, over `MEASURE_COUNTS`
+/// of it, or over what `MEASURE_US` of CCOUNT at `mhz` shows when the counter
+/// is slower than that; 0 when it did not advance at all.
+func cycles_per_1000_counts(mhz: UInt) unsafe -> UInt {
+    let limit = mhz * MEASURE_US
+    let first = sample()
+    var counts: UInt = 0
+    var cycles: UInt = 0
+    while {
+        let now = sample()
+        counts = (now.0 &- first.0) as UInt
+        cycles = now.1 &- first.1
+        if counts >= MEASURE_COUNTS || cycles >= limit {
+            break
+        }
+    }
+    if counts == 0 {
+        return 0
+    }
+    UInt.from(truncating: ((cycles as UInt64) * 1000) / (counts as UInt64))
+}
+
+/// One reading of TIMG0's counter, and the CCOUNT it was read at: the read of
+/// the counter is bracketed by two reads of CCOUNT, and the CCOUNT is their
+/// midpoint. Of `SAMPLES` readings the one whose brackets were fewest cycles
+/// apart is kept, so a pause between the reads, which a host's scheduler can
+/// make, is left out of the measurement.
+func sample() unsafe -> (UInt32, UInt) {
+    var counts: UInt32 = 0
+    var cycles: UInt = 0
+    var apart: UInt = UInt.max
+    var i = 0
+    while i < SAMPLES {
+        let before = sos_ccount_read()
+        let latched = timg_low()
+        let gap = sos_ccount_read() &- before
+        if gap < apart {
+            apart = gap
+            counts = latched
+            cycles = before &+ gap / 2
+        }
+        i += 1
+    }
+    (counts, cycles)
+}
+
+/// One register of the BBPLL on the analog bus, through the ROM.
+func bbpll_read(reg: UInt) unsafe -> UInt {
+    let word = sos_windowed_call(ROM_I2C_READ, I2C_BBPLL, I2C_BBPLL_HOSTID,
+                                 reg, 0, 0, 0)
+    word & 0xFF
+}
+
+/// One BBPLL register of the line: a space, `name`, `=0x` and the byte.
+func write_bbpll(name: String, reg: UInt) unsafe {
+    write_str(" ")
+    write_str(name)
+    write_str("=0x")
+    write_hex_byte(bbpll_read(reg))
+}
+
+/// The PLL clock key `name`: the CPU at `mhz` on the BBPLL, TIMG0's prescaler
+/// `timg_divider`, and `cycles_per_count` CPU cycles to a count of it, which
+/// the key states for the HAL's timer. The switch is `sos_clock_pll`'s, which
+/// also puts UART0's divisor right for the 80 MHz APB; the counter is started
+/// and the CPU's speed measured against it, and the line says what changed.
+///
+/// A switch that did not take stops the boot with a line saying so, the CPU
+/// where it is: the RTC's slow clock gave no cycle, or the measured speed is
+/// not the key's within a quarter. The emulator's two counters follow one
+/// clock, so its ratio is the key's; the part's is what its oscillators make
+/// it. The BBPLL registers the line reads back are what the part answers on
+/// the analog bus: the emulator models none of it and reads zeros.
+public func pll_init(name: String, mhz: UInt, timg_divider: UInt32,
+                     cycles_per_count: UInt) unsafe {
+    pll_init_waits(name, mhz, timg_divider, cycles_per_count, 0)
+}
+
+/// `pll_init` with the harness's `bad_wait`: 1, 2 or 3 gives that one wait for
+/// a slow-clock cycle in `sos_clock_pll` no polls, so that the stop on it is
+/// made (the keys of the harness only).
+public func pll_init_waits(name: String, mhz: UInt, timg_divider: UInt32,
+                           cycles_per_count: UInt, bad_wait: UInt) unsafe {
+    let before = read_words()
+    let status = sos_clock_pll(mhz, UART_CLKDIV_XTAL, UART_CLKDIV_PLL,
+                               bad_wait)
+    if status == CLOCK_SLOW_CYCLE_TIMEOUT {
+        stop(name, "the RTC slow clock gave no cycle", STOP_SLOW_CYCLE, before)
+    }
+    if status != CLOCK_OK {
+        stop(name, "no such speed", STOP_NO_SUCH_SPEED, before)
+    }
+    timg_start(timg_divider)
+    let measured = cycles_per_1000_counts(mhz)
+    let want = cycles_per_count * 1000
+    let slack = want / TOLERANCE_DIVISOR
+    if measured + slack < want || measured > want + slack {
+        stop(name, "the CPU does not run at the key's speed", STOP_WRONG_SPEED,
+             before)
+    }
+    let after = read_words()
+    write_start(name)
+    write_change("clk_conf", before.clk_conf, after.clk_conf)
+    write_change("cpu_per", before.cpu_per, after.cpu_per)
+    write_change("options0", before.options0, after.options0)
+    write_change("dig_dbias", before.dig_dbias, after.dig_dbias)
+    write_change("clkdiv", before.clkdiv, after.clkdiv)
+    write_str(" bbpll")
+    write_bbpll("lref", BBPLL_OC_LREF)
+    write_bbpll("div", BBPLL_OC_DIV_7_0)
+    write_bbpll("dcur", BBPLL_OC_DCUR)
+    write_bbpll("lock", BBPLL_OR_LOCK)
+    write_bbpll("cal", BBPLL_OR_CAL)
+    write_str(" cycles_per_1000_counts=")
+    write_decimal(measured)
+    write_byte(10)
+}

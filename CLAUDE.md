@@ -75,10 +75,12 @@ hal/xtensa-esp32s3-r8/ # the same part with its 8 MiB PSRAM: a facade over
                    # board.toml adds the PSRAM range. The S3 smoke runs both
 hal/xtensa-esp32/  # the plain ESP32 (two LX6 cores, no PSRAM), on the PRO CPU
                    # alone, as a kernel/ (boot.S, which the ROM's loader enters
-                   # and which maps the flash for both CPUs, sink.c, lib.saw on
-                   # the Flat tier with its timer on TIMG0 and CCOMPARE0,
-                   # esp32.ld) + keys/ (the CPU clock and the console) + ABI.md,
-                   # the board facts. Reached by `make sos-smoke-esp32`
+                   # and which maps the flash for both CPUs, sink.c, clock.c
+                   # (the PLL keys' switch, in IRAM), lib.saw on the Flat tier
+                   # with its timer on TIMG0 and CCOMPARE0, esp32.ld) + keys/
+                   # (the CPU clock, the crystal or the BBPLL at 80, 160 or
+                   # 240 MHz, and the console) + ABI.md, the board facts.
+                   # Reached by `make sos-smoke-esp32`
 hal/*/board.toml   # each board's description, one complete file per HAL
                    # directory (the flat profile's too): the TOML an image is
                    # built against; tools/sosimage/src/board.saw states it
@@ -417,15 +419,23 @@ It is gating: the server runs it after the S3's smoke. It is not part of
 `sos-test`. Its images are esptool images, which the image
 builder writes, and its kernel and every process image are held to the core's
 instruction set by disassembly (no `ee.*` or DFP-assist register), each check
-with a fixture that goes red (`isa_mutant_*`). `E32_SMOKE` holds a case
-through each hardware path the board has (the gate's, as `S3_SMOKE`'s are),
+with a fixture that goes red (`isa_mutant_*`); the PLL switch's object is held
+to IRAM code likewise, the linked image included (`clock_iram_*`), and each
+stop of the switch is made by a harness key (`clock_stop_*`). `E32_SMOKE` holds
+a case through each hardware path the board has (the gate's, as `S3_SMOKE`'s
+are),
 every harness kernel and loader refusal of the S3's that is not about its
 clock, PSRAM or flash switch, and the board's own: `mmu_map` (both MMU tables,
 read back), `esptool_refused` (the builder's refusals of an esptool image, on
 the shipping kernel), `iram_full` (`hot = all` held to IRAM), `timer_far` and
-`timer_behind` (the comparator's two recoveries), and the board stages'
-probes, `bus_probe`, `cache_probe`, `flash_clock` and `console_burst`, which
-run to their halt line here with their numbers printed and not asserted.
+`timer_behind` (the comparator's two recoveries), the PLL clock keys
+(`boot_pll80`, `boot_pll160` and `boot_pll240`, whose line before the banner
+shows each switch, and `timer_tick_pll*` and `timer_far_pll*`, the timer at each
+key's ratio of CCOUNT to TIMG0's counter, 4, 8 and 12, which no other case
+exercises), and the board stages' probes, `bus_probe`, `cache_probe`,
+`flash_clock` and `console_burst`, which run to their halt line here with their
+numbers printed and not asserted. `timer_rates` and `timer_rates_pll*`, the
+stage that prints the ratio itself, are built for a board only.
 `--board esp32 --emit-flash CASE --out PATH` builds a case's board image, the
 file the ROM reads from flash 0x1000 (its first byte is the esptool header's
 0xE9), and prints the `esptool` line that writes it there; the README's

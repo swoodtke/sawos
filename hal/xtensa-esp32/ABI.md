@@ -86,6 +86,153 @@ TIMG0 counts at half CCOUNT's rate after the ROM's divider of 2 (P1: 2,620
 counts against 5,200 cycles). A key that moves the clock states its own
 numbers and the timer's code does not change.
 
+**The PLL keys.** `pll80`, `pll160` and `pll240` (`keys/clock-pll*`) put the
+CPU on the BBPLL at 80, 160 and 240 MHz. APB is 80 MHz under all three, so
+each states the same prescaler (4) and count length (50 ns), which keeps
+TIMG0 at 20 MHz, and the CPU cycles a count takes at its own speed: 4, 8 and
+12 (`CYCLES_PER_COUNT`, held to the other two numbers by a `static_assert`).
+Each key's `clock_init` calls `pll_init` (`keys/clock-common`, the
+`e32clockkit` module), which calls `sos_clock_pll` (`kernel/clock.c`),
+measures the CPU against TIMG0 and prints the line below. The switch is C in
+IRAM because the flash's clock is APB's, which changes under it: ESP-IDF runs
+its own from IRAM for the same reason, and the runner holds `clock.c`'s object
+to it (`check_esp32_clock_iram`). `rom` is the default.
+
+Paths are ESP-IDF v5.4.1's, under `components/` (**IDF**): `rtc_clk.c` is
+`esp_hw_support/port/esp32/rtc_clk.c`, `rtc_clk_init.c` and `rtc_time.c` are
+beside it, `clk_tree_ll.h` is `hal/esp32/include/hal/clk_tree_ll.h`, and the
+register headers are in `soc/esp32/register/soc/`. The order is
+`rtc_clk_init`'s and `rtc_clk_cpu_freq_set_config`'s, from the crystal; each
+step's registers and values, and where each is read:
+
+1. UART0 drained: `STATUS` (0x3FF4_001C) `TXFIFO_CNT` [23:16] and
+   `ST_UTX_OUT` [27:24] both 0 (`esp_rom_output_tx_wait_idle(0)`,
+   `rtc_clk_init.c:100`; `uart_reg.h:546-579`). Bounded here.
+2. The analog bus: `ANA_CONFIG` (0x6000_E044) bits [17:8] set, then bit 17,
+   the BBPLL's, and bit 14, the APLL's, cleared (`rtc_clk_init.c:66-70`;
+   `hal/esp32/include/hal/regi2c_ctrl_ll.h:18-30`; `soc/esp32/include/soc/
+   regi2c_defs.h:12-18`). The APLL's bus is let on as IDF does; nothing here
+   uses the APLL.
+3. A CPU found on another source is put on the crystal first
+   (`rtc_clk.c:472-479`, `363-376`): `SYSCON_SYSCLK_CONF` (0x3FF6_6000)
+   `PRE_DIV_CNT` [9:0] 0, `SYSCON_XTAL_TICK_CONF` (+0x4) 39, `RTC_CNTL`
+   `CLK_CONF` (0x3FF4_8070) `SOC_CLK_SEL` [28:27] 0, UART0 `CLKDIV`
+   (0x3FF4_0014) for 40 MHz, `RTC_CNTL_REG` (0x3FF4_807C) `DIG_DBIAS_WAK`
+   [13:11] 4 (1.10 V), the wait of step 5, and, if it was on the PLL,
+   `OPTIONS0` (0x3FF4_8000) bits 6, 8 and 10 set (the BBPLL's power-down).
+   This runs when a reset left the RTC block as it was, so that the CPU is on
+   the PLL: a TG watchdog system reset leaves `SOC_CLK_SEL` at the PLL and
+   resets DPORT's `CPUPERIOD_SEL` to 0 (`rtc_clk_init.c:35-50`). A power-on
+   or EN reset resets the RTC block, `SOC_CLK_SEL` and `DIG_DBIAS_WAK` with
+   it, and the CPU is on the crystal, as it is on the emulator, and this is
+   skipped. No case or board stage found a CPU on the PLL.
+4. The BBPLL powered (`rtc_clk_bbpll_enable`, `rtc_clk.c:335-339`;
+   `clk_tree_ll.h:100-127`): `OPTIONS0` bit 18 (`BIAS_I2C_FORCE_PD`) cleared,
+   then bits 6, 8 and 10; then its registers back at their reset values, each
+   written whole through the ROM's `rom_i2c_writeReg(block, host, reg, data)`
+   (0x4000_41A4, `esp_rom/esp32/ld/esp32.rom.ld:1172`) on block 0x66, host 4
+   (`soc/esp32/include/soc/regi2c_bbpll.h:18-19`): reg 0 0x18, reg 1 0x20,
+   reg 4 0x9A, reg 10 0x00, reg 12 0x00 (`clk_tree_ll.h:37-42`).
+5. The wait for a slow-clock cycle (`rtc_clk_wait_for_slow_cycle`,
+   `rtc_time.c:164-184`): TIMG0 `RTCCALICFG` (0x3FF5_F068) with `START` and
+   `START_CYCLING` cleared, `RDY` cleared, `CLK_SEL` 0, `MAX` 0, `START` set,
+   1 us, then polled for `RDY` with a 1 us delay (`timer_group_reg.h:356-383`).
+   IDF polls without a bound; this polls 100,000 times and stops the boot with
+   a line if no cycle comes.
+6. The BBPLL configured (`rtc_clk_bbpll_configure`, `rtc_clk.c:341-356`;
+   `clk_tree_ll.h:44-48, 443-536`), the CPU still on the crystal:
+   `DIG_DBIAS_WAK` first, 4 for 320 MHz, and for 480 MHz 7 less
+   `EFUSE_BLK0_RDATA5` (0x3FF5_A014) `RD_VOL_LEVEL_HP_INV` [23:22], with a
+   3 us wait (`soc/rtc.h:72-79`, `efuse_reg.h:221, 262-269`; the build has no
+   80 MHz flash, which would raise the 320 MHz value); then reg 11 and reg 9,
+   0x43 and 0x84 for 320 MHz and 0xC3 and 0x74 for 480 MHz; reg 2 0x00; reg 3
+   32 for 320 MHz and 28 for 480 MHz; reg 5 0xC6 (`bw` 3 << 6 | `dcur` 6); then
+   80 us, or 160 us when the RTC slow clock is not the 150 kHz oscillator
+   (`CLK_CONF` `ANA_CLK_RTC_SEL` [31:30] not 0; `rtc.h:59-60`).
+7. The source moved (`rtc_clk_cpu_freq_to_pll_mhz`, `rtc_clk.c:395-407`;
+   `clk_tree_ll.h:543-562, 591-607, 679-703`): DPORT `CPU_PER_CONF`
+   (0x3FF0_003C) written whole, 0, 1 or 2 (`CPUPERIOD_SEL`, the CPU's 80, 160
+   or 240 MHz from the BBPLL at 320, 320 or 480); `DIG_DBIAS_WAK` again;
+   `SYSCON_PLL_TICK_CONF` (0x3FF6_6008) 79; `CLK_CONF` `SOC_CLK_SEL` 1.
+8. UART0 `CLKDIV` for the 80 MHz APB, written at once after the source: the
+   integer part 694 and the sixteenths 7 (`uart_ll.h:208-217`; 80 MHz times
+   16 over 115200), so the console stays at 115200. The ROM's 40 MHz divisor is
+   347 and 3. The console's source is APB at reset (`UART_TICK_REF_ALWAYS_ON`,
+   `uart_reg.h:613-618`), which is what the ROM leaves. The console holds at
+   115200 after each switch (section 7, E10).
+9. The ROM's `g_ticks_per_us_pro` (0x3FFE_01E0, `esp32.rom.ld:1362`) set to
+   the CPU's MHz, as `esp_rom_set_cpu_ticks_per_us` does for the PRO CPU
+   (`esp_rom/patches/esp_rom_sys.c:95-107`; the APP CPU is held in reset), so
+   the ROM's delays, which the line's BBPLL reads make, are right; a CPU put
+   back on the crystal in step 3 sets 40. Then the wait of step 5 again, at the
+   new speed.
+
+Made by ESP-IDF and not here: the RTC word holding the APB frequency
+(`rtc_clk_apb_freq_update`), which nothing here reads; CCOUNT's
+rescale (`rtc_clk_init.c:123`), since the kernel's deadlines are CCOUNT
+differences within one speed; the crystal's estimate, the slow and fast clock
+sources and the 8 MHz oscillator (`rtc_clk_init.c:72-137`); and the APLL.
+
+**The timer under a PLL key.** TIMG0's prescaler is 4, so its count is 20 MHz
+and `NS_PER_COUNT` is 50 at every key; CCOUNT runs 4, 8 or 12 cycles to a
+count. `MAX_LEAD_CYCLES` is 2^30 at every key, which is 13.4, 6.7 and 4.5 s,
+inside CCOUNT's wrap (53.7, 26.8 and 17.9 s); `MIN_LEAD_CYCLES` is 256, and
+`arm`'s loop doubles a lead that landed behind the counter, so a cache fill
+between its two reads (a fill takes the flash's time, which is more CPU
+cycles the faster the CPU) costs a second write and no more. The arming call
+(`timer_set_deadline_ns`) took about 8,100 CCOUNT cycles at 40 MHz (section
+7, E2); `timer_far`'s 4 ms deadline is 320,000, 640,000 and 960,000 cycles
+at the three speeds, so it stays far past the arming whether the arming
+costs cycles or time (0.2 ms, or 0.38 ms cold, is at most 91,200 cycles at 240
+MHz). The harness keys `test-far-pll80`, `-pll160` and `-pll240` are the
+three keys with `MAX_LEAD_CYCLES` cut to 512 counts, 25.6 us, as `test-far`
+does at the crystal.
+
+**What else moves.** The flash's clock is APB's: SPI0's `CLOCK` divides it by
+2 (E6, 0x0000_1001), so under a PLL key the flash runs at 40 MHz, the rate the
+image's header names (`board.toml`'s `boot.speed`), where at the crystal it ran
+at 20. Every image of E10 runs its code from the flash at each key. E6's fill
+numbers are the crystal's; the cold arming gap of E10 is the fill cost under a
+key. The watchdogs that count APB are off (section 1b).
+
+**The line.** The key prints one line before the banner, on the emulator
+`SOS-E32: clock pll80 clk_conf=0x20000000->0x28000000 cpu_per=0x00000000->
+0x00000000 options0=0x00000000->0x00000000 dig_dbias=0x00000000->0x00000000
+clkdiv=0x00b000e1->0x007002b6 bbpll lref=0x00 div=0x00 dcur=0x00 lock=0x00
+cal=0x00 cycles_per_1000_counts=4000` (with its lines joined). The words are
+`RTC_CNTL`'s `CLK_CONF`, DPORT's `CPU_PER_CONF`, `OPTIONS0`, `DIG_DBIAS_WAK`
+and UART0's `CLKDIV`, each before and after. `bbpll` reads back regs 2, 3, 5,
+6 and 7 through the ROM's `rom_i2c_readReg` (0x4000_4148,
+`esp32.rom.ld:1170`): the reference and divider words, the current word, the
+lock bits (`OR_LOCK1` bit 0 and `OR_LOCK2` bit 1 of reg 6) and the calibration
+(`OR_CAL_CAP` [3:0], `OR_CAL_UDF` [4], `OR_CAL_OVF` [5] and `OR_CAL_END` [6]
+of reg 7; `regi2c_bbpll.h:101-123`). `cycles_per_1000_counts` is CCOUNT's
+advance over 1,000 counts of TIMG0 after the switch, measured over 20,000
+counts with each end the best of 16 readings of the counter bracketed by
+CCOUNT (so a pause between the reads is left out), and is the key's
+`CYCLES_PER_COUNT` times 1000: 4000, 8000 and 12000.
+
+The boot stops, with a line `SOS-E32: clock KEY not taken: WHY ...` and the
+clock words, in two cases: the RTC slow clock gave no cycle (step 5), or the
+measured ratio is outside a quarter of the key's. The ESP32 has no PLL-lock
+check in IDF (`rtc_clk_bbpll_configure` waits a fixed time), so none is made
+here; the lock and calibration bits are printed. The part reads `lock=0x01`
+and `cal=0x00` at every key with the PLL running (E10): `OR_CAL_END` is not a
+done flag a key could wait on, and `OR_LOCK1` is set. The emulator models no
+analog bus and reads zeros.
+
+What the emulator models of it (read `hw/xtensa/esp32.c:224-246`, `hw/misc/
+esp32_rtc_cntl.c:59, 127`, `hw/misc/esp32_dport.c:77, 155`,
+`hw/timer/esp32_timg.c:328-341` of its tag `esp-develop-9.2.2-20250817`):
+`SOC_CLK_SEL` and `CPUPERIOD_SEL` set APB to 80 MHz and the CPU to 1, 2 or 3
+times it, and TIMG0 counts at APB over its prescaler; the wait's `RDY` is
+set at the write. It does not model `RTC_CNTL_REG` (it reads 0), `OPTIONS0`'s
+power-down bits, or the analog bus (`esp32.analog` is an unimplemented
+device), so the line's `dig_dbias`, `options0` and `bbpll` words are zeros
+there, and its UART gives the console no speed (the baud it computes
+assumes a 40 MHz APB, `esp32_uart.c:161`). The emulator's own ROM leaves
+UART0's divisor at 0x00B0_00E1, so `clkdiv` before is the emulator's.
+
 ### 1d. Entropy
 
 The part's random register is 0x3FF7_5144 (0x6003_5144 through the AHB
@@ -171,7 +318,8 @@ is read in place at the data-window one.
 
 One cache serves instructions and data on each core (read `soc_caps.h`), so a
 process's rodata reads and the kernel's reads of images evict code lines; its
-geometry and line fill are unverified (nothing in the emulator models them).
+geometry and line fill are the part's (section 7, E5, E6); nothing in the
+emulator models them.
 A data load timed by `timed_loads.S` reads the same CCOUNT cycles whether it
 hits or fills a line on the part, so the probes time with TIMG0 beside it
 (section 7, E5).
@@ -317,13 +465,14 @@ The clock is TIMG0 timer 0 (base 0x3FF5_F000), counting with no alarm. The
 config word is written whole, `EN | INCREASE | prescaler << 13`, with
 AUTORELOAD, both interrupt enables and ALARM_EN 0: the reset value has
 AUTORELOAD set, which would reload the counter if an alarm ever fired. A read
-writes `T0UPDATE` (+0x0C, bit 31), waits for bit 31 to read 0 and reads
-`T0LO` (+0x04) and `T0HI` (+0x08), the register being in another clock
-domain. The emulator reads `T0UPDATE` as 0, so the wait passes at once there;
-that the bit clears on the part is unverified (ESP-IDF's own wait is the
-evidence). The count is 64 bits at the key's rate, 20 MHz at `rom`, which does
-not wrap. The counter starts in `clock_init`, or at the first read of a kernel
-entry that does not call it.
+writes `T0UPDATE` (+0x0C, bit 31), waits for bit 31 to read 0 and reads `T0LO`
+(+0x04) and `T0HI` (+0x08), the register being in another clock domain. The
+emulator reads `T0UPDATE` as 0, so the wait passes at once there; the bit clears
+on the part: the handshake takes one poll (section 7, E2). The count is 64 bits
+at the key's rate, 20 MHz at every key (a prescaler of 2 at `rom`'s 40 MHz APB,
+4 at a PLL key's 80 MHz), which does not wrap. The counter starts in
+`clock_init` (a PLL key starts it itself, to measure the CPU against it, with
+the same word), or at the first read of a kernel entry that does not call it.
 
 ### 6b. No TIMG alarm (T3)
 
@@ -363,9 +512,8 @@ after an idle wake. A delivered tick is followed by the kernel's next
 `wait_for_irq` does not sleep while the deadline has passed, so a past
 deadline is not slept on, with the arm loop above.
 
-That CCOUNT runs during `waiti` on the part is unverified; ESP-IDF's tick on
-CCOMPARE0 waking its idle `waiti` is the evidence. `timer_tick` took its four
-ticks on the part (section 7, E2).
+CCOUNT runs during `waiti` on the part: `timer_tick` took its four ticks
+there (section 7, E2).
 
 TIMG1 stays free for drivers.
 
@@ -381,21 +529,22 @@ banner prints at 115200. `mmu_map` reads both CPUs' tables back as the stub
 wrote them. The part stayed up 120 seconds with no reset, so neither
 watchdog reset it.
 
-**E2, `timer_tick`, `umode_syscall`, `external_irq`, `timer_rates`.** Each
-ends `halt pass`: CCOMPARE0's four ticks, the user vector's syscall, UART0's
-line (source 34) through the matrix, and the rates. Over a spin of 20 million
-CCOUNT cycles TIMG0 counted 9,999,853: 2000 cycles per 1000 counts, the key's
+**E2, `timer_tick`, `umode_syscall`, `external_irq`, `timer_rates`.** Each ends
+`halt pass`: CCOMPARE0's four ticks, the user vector's syscall, UART0's line
+(source 34) through the matrix, and the rates. Over a spin of 20 million CCOUNT
+cycles TIMG0 counted 9,999,853: 2000 cycles per 1000 counts, the key's
 `CYCLES_PER_COUNT` of 2, and CCOUNT runs at 40 MHz at `rom`. Armed far ahead,
-CCOMPARE0 raised bit 6 about 9,260 cycles (4,640 counts) after the arming
-call began, none timing out. The arming call itself, `timer_set_deadline_ns`,
-took 15,058 CCOUNT cycles the first time and 8,100 to 8,160 each time after:
-about 0.2 ms warm and 0.38 ms cold at 40 MHz. Timed alone and warm, the
-call's parts are small: one `timer_now_ns` 135 cycles (its T0UPDATE handshake
-57, one poll), `ns_to_counts` 33, `lead_cycles` 38 and `arm` 71; where the rest
-of the call's cycles go is not settled. A deadline nearer than the arming
-takes is due before the first wait, so `timer_far` sets its deadline 4
-milliseconds ahead. On the part it passes: 94 early interrupts, each
-delivering nothing, before the clock reached the deadline.
+CCOMPARE0 raised bit 6 about 9,260 cycles (4,640 counts) after the arming call
+began, none timing out. The arming call itself, `timer_set_deadline_ns`, took
+15,058 CCOUNT cycles the first time and 8,100 to 8,160 each time after: about
+0.2 ms warm and 0.38 ms cold at 40 MHz. Timed alone and warm, the call's parts
+are small: one `timer_now_ns` 135 cycles (its T0UPDATE handshake 57, one poll),
+`ns_to_counts` 33, `lead_cycles` 38 and `arm` 71, a few hundred cycles together;
+the rest of the warm call's cycles are not attributed to a piece, and they are
+the same at every clock key (E10). A deadline nearer than the arming takes is
+due before the first wait, so `timer_far` sets its deadline 4 milliseconds
+ahead. On the part it passes: 94 early interrupts, each delivering nothing,
+before the clock reached the deadline.
 
 **E3, `root_server_boot`, `image_held`.** Processes run in place from their
 slots, with their read-only data read through the data window.
@@ -416,11 +565,12 @@ data window with cause 0xF.
 after the stub opens IRAM0 and DROM0. A cold load took 5 CCOUNT cycles and 19
 TIMG0 counts as a hit and 5 cycles and 176 counts as a fill: **a data load timed
 this way reads no more CCOUNT cycles for a fill than for a hit**, and TIMG0
-shows the fill. Whether CCOUNT counts the stall of an instruction fetch is not
-settled: arming a deadline (E2) takes about 7,000 cycles more cold than warm,
-which fetch fills would explain. The slow loads of a cold sweep fell at byte
-offsets 0, 32, ... 224: the cache's lines are 32 bytes. The ways rows give 2
-ways of 16 KiB, a way size of 16384 bytes.
+shows the fill. **CCOUNT does count the stall of an instruction fetch's fill:**
+the arming call (E2) takes about 7,000 cycles more cold than warm at the
+crystal, and at the PLL keys 6.3k, 13.2k and 19.8k more, a gap that grows with
+the clock and is the same 80 us at each (E10). The slow loads of a cold sweep
+fell at byte offsets 0, 32, ... 224: the cache's lines are 32 bytes. The ways
+rows give 2 ways of 16 KiB, a way size of 16384 bytes.
 
 **E6, `flash_clock`.** SPI0's and SPI1's `CLOCK` read 0x0000_1001: no divider
 before the count, `CLKCNT_N` 1, so APB over 2, 20 MHz at the 40 MHz APB the
@@ -433,3 +583,43 @@ order.
 
 **E9, `console_burst`.** 128 numbered lines of 32 bytes, 4096 bytes between
 `begin` and `done`, none lost.
+
+**E10, the PLL keys** (`boot`, `timer_tick_pllN`, `timer_rates_pllN`,
+`timer_far_pllN` and `console_burst` at `pll80`, `pll160` and `pll240`). Every
+image runs to its halt line at every key. The key's line, from `boot`:
+
+    clk_conf=0x00003210->0x08003210 options0=0x1c492000->0x1c492000
+    clkdiv=0x0030015b->0x007002b6 bbpll lref=0x00 dcur=0xc6 lock=0x01 cal=0x00
+
+at all three, with `cpu_per` 0 to 0, 1 and 2, `dig_dbias` 4 to 4, 4 and 7 (this
+part's `VOL_LEVEL_HP_INV` is 0, so level 7), `div` 0x20, 0x20 and 0x1c, and
+`cycles_per_1000_counts` 3999, 8000 and 12000 at `pll80`, `pll160` and
+`pll240`. The sequence of section 1c runs as
+written, and the console is at 115200 after each switch: `console_burst` prints
+128 of 128 lines and `done bytes=4096` at every key.
+
+`timer_rates`: over a spin of 20 million CCOUNT cycles, 3999, 8000 and 12000
+cycles per 1000 counts, the keys' 4, 8 and 12. The arming call, attempt 0
+(cold) and attempt 1 (warm): 14,455 and 8,163 cycles at `pll80`, 21,332 and
+8,145 at `pll160`, 27,935 and 8,180 at `pll240`. Warm, one `timer_now_ns` takes
+135, 147 and 156 cycles and `arm` 71, 71 and 69. The warm arming cost is the
+same at every clock, so it is CPU work and not a wait; the cold-minus-warm gap
+is 6,292, 13,187 and 19,755 cycles, 79, 82 and 82 microseconds, so it is the
+flash's time to fill the lines the call fetches, and CCOUNT counts it (E5). At
+the crystal the gap was about 6,900 cycles, 170 microseconds, with the flash at
+20 MHz (E2).
+
+`timer_far`: the arming took 10,391, 16,620 and 23,898 cycles, with 121, 133
+and 138 early takes, the deadline never due before the first wait, and the
+clock at or past it at delivery. `timer_tick` took its four ticks at every key.
+
+What holds each part of the switch. The `clock_stop_*` cases make each stop
+under the emulator, each by a harness key (`keys/clock-test-bad-ratio`,
+`-bad-speed`, `-slow-found`, `-slow-bbpll`, `-slow-final`): a count stated as 8
+cycles at 80 MHz, a speed of 120 MHz, and no polls of the first, second or
+third wait for a slow-clock cycle. The `clock_iram_*` cases hold
+`check_esp32_clock_iram` to a fixture of each slip, the linked image's
+symbols, the switch's and the windowed-call stub's, included. **The 240 MHz
+voltage is held by the board run alone:** `dig_dbias` reads 4 to 7 on the
+DevKit (this part's `VOL_LEVEL_HP_INV` is 0), and the emulator's `RTC_CNTL_REG`
+reads zero, so no case holds the value `sos_clock_pll` writes there.
