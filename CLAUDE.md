@@ -423,7 +423,13 @@ every harness kernel and loader refusal of the S3's that is not about its
 clock, PSRAM or flash switch, and the board's own: `mmu_map` (both MMU tables,
 read back), `esptool_refused` (the builder's refusals of an esptool image, on
 the shipping kernel), `iram_full` (`hot = all` held to IRAM), `timer_far` and
-`timer_behind` (the comparator's two recoveries).
+`timer_behind` (the comparator's two recoveries), and the board stages'
+probes, `bus_probe`, `cache_probe`, `flash_clock` and `console_burst`, which
+run to their halt line here with their numbers printed and not asserted.
+`--board esp32 --emit-flash CASE --out PATH` builds a case's board image, the
+file the ROM reads from flash 0x1000 (its first byte is the esptool header's
+0xE9), and prints the `esptool` line that writes it there; the README's
+"First run on a board" is the stages.
 
 The runner is parallel by default: one job per performance core, detected.
 `SOS_JOBS` overrides the detection and `-j N` overrides both; the count is

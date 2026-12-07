@@ -1511,6 +1511,13 @@ E32_SMOKE = [
     # this board's own: the boot's flash map read back from both tables, the
     # builder's refusals of an esptool image, and the hot path filling IRAM
     "mmu_map", "esptool_refused", "iram_full",
+    # the board stages' probes (README "First run on a board"): the buses'
+    # refusals, the flash cache's geometry, the flash's clock and a counted
+    # console burst; the emulator runs each to its halt line
+    "bus_probe", "cache_probe", "flash_clock", "console_burst",
+    "timer_rates",
+    # and the cycle profile of an IPC round trip, built for the board alone
+    "ipc_profile",
     # the ISA checks, each held to a fixture it must refuse
     "isa_check_clean", "isa_mutant_dfp_read", "isa_mutant_dfp_write",
     "isa_mutant_pie",
@@ -29865,10 +29872,15 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             # and the kernel, built with the `prof` key on, stamps the stages
             # of each trip and prints its table at the clean stop
             # (`kcore.prof`; hal/xtensa-esp32s3/ABI.md §14j). Both tables are
-            # printed for a reader and nothing in them is asserted.
+            # printed for a reader and nothing in them is asserted. On the
+            # ESP32 the stamps are CCOUNT cycles, to which a data load's
+            # cache fill adds none (hal/xtensa-esp32/ABI.md section 7), so
+            # they leave out the stalls of data read through the cache;
+            # TIMG0's counts include them.
             "name": "ipc_profile",
             "src": os.path.join(KERNEL_DIR, "main.saw"),
-            "image_file": {arch["name"]: "ipc_profile_s3.toml"},
+            "image_file": {arch["name"]: "ipc_profile_esp32.toml" if esp32
+                           else "ipc_profile_s3.toml"},
             "prof": "stamps",
             "board_only": "its numbers are the part's: the emulator counts "
                           "instructions, not the cache's stalls",
@@ -30338,7 +30350,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # The ISA checks, each held to a fixture of one opcode it must refuse
         # (`isa_mutant`), on the ESP32's kernel and on a process of each
         # board: the DFP assist's registers go nowhere, and the S3's PIE only
-        # on the ESP32.
+        # on the ESP32. The ESP32's own `bus_probe` stands in the place of
+        # the S3's, which probes that part's memory map.
+        kernel_cases = [c for c in kernel_cases if c["name"] != "bus_probe"]
         kernel_cases += [
             {
                 # A deadline several leads away takes early interrupts that
@@ -30352,6 +30366,28 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 "expect_out": [rom, "SOS far: begin",
                                "SOS far: early interrupts delivered nothing",
                                halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # Board stage E2's diagnostic: CCOUNT against TIMG0's counter
+                # over a fixed spin, and the cycles and counts CCOMPARE0
+                # takes to raise CPU interrupt 6, read raw
+                # (`tests/xtensa-esp32/timer_rates.saw`). Built at
+                # `timer_far`'s clock key, so the comparator's lead is the
+                # short one. The numbers are the part's; built for a board
+                # with `--emit-flash`.
+                "name": "timer_rates",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "timer_rates.saw"),
+                "clock": "test-far",
+                "board_only": "its numbers are the part's: the emulator's "
+                              "clocks follow host time",
+                "expect_out": [rom, "SOS rates: begin",
+                               "SOS rates: key divider=",
+                               "SOS rates: ccount delta=",
+                               "SOS rates: attempt 0:",
+                               "SOS rates: attempt 5:",
+                               "SOS rates: done", halt_pass],
                 "expect_clean_exit": True,
             },
             {
@@ -30377,6 +30413,121 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                                "SOS mmu: PRO table holds both windows",
                                "SOS mmu: APP table holds both windows",
                                halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # Board stage E4: which accesses the part's buses accept,
+                # each step named before it is made, the probe carrying on
+                # past a refusal (`tests/xtensa-esp32/bus_probe.saw`). The
+                # part refuses, with cause 3, byte and halfword loads and
+                # stores to IRAM, halfword and byte loads of the instruction
+                # window, and word and byte stores to the data window; it
+                # allows word loads of both windows, byte and halfword loads
+                # of the data window, and every width and an unaligned word
+                # load in DRAM (hal/xtensa-esp32/ABI.md section 7). The
+                # emulator allows every access but a store to the data
+                # window, which it refuses with cause 0xf. The case asserts
+                # the steps in order and not what each gave, so it holds on
+                # both.
+                "name": "bus_probe",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "bus_probe.saw"),
+                "asm": "../xtensa-esp32/bus_probe.S",
+                "expect_out": [
+                    rom, "SOS probe: bus probe on xtensa (ESP32)",
+                    "SOS probe: word store and load, IRAM at 0x4009f000",
+                    "SOS probe: byte load, IRAM at 0x4009f001",
+                    "SOS probe: halfword load, IRAM at 0x4009f002",
+                    "SOS probe: byte store, word loaded back, IRAM at "
+                    "0x4009f001",
+                    "SOS probe: halfword store, word loaded back, IRAM at "
+                    "0x4009f002",
+                    "SOS probe: word load, IROM at 0x4011",
+                    "SOS probe: halfword load, IROM at 0x4011",
+                    "SOS probe: byte load, IROM at 0x4011",
+                    "SOS probe: word load, DROM at 0x3f60",
+                    "SOS probe: halfword load, DROM at 0x3f60",
+                    "SOS probe: byte load, DROM at 0x3f60",
+                    "SOS probe: word store and load, DROM at 0x3f70",
+                    "SOS probe: byte store, word loaded back, DROM at "
+                    "0x3f70",
+                    "SOS probe: word store and load, DRAM at 0x3ffca000",
+                    "SOS probe: halfword store and load, DRAM at "
+                    "0x3ffca002",
+                    "SOS probe: byte store and load, DRAM at 0x3ffca001",
+                    "SOS probe: unaligned word load, DRAM at 0x3ffca001",
+                    "SOS probe: done", halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # Board stage E5: the flash cache's line length and ways, by
+                # strided loads of the data window timed with CCOUNT
+                # (`tests/xtensa-esp32/cache_probe.saw`). The numbers are the
+                # part's: the emulator has no cache and every time it reads
+                # is a hit, so the case asserts the lines up to their
+                # numbers.
+                "name": "cache_probe",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "cache_probe.saw"),
+                "asm": "../xtensa-esp32/timed_loads.S",
+                "expect_out": [
+                    rom, "SOS cache: begin",
+                    "SOS cache: PRO_CACHE_CTRL=0x",
+                    "SOS cache: hit cycles=",
+                    "SOS cache: first loads, cycles/counts:",
+                    "SOS cache: slow loads at byte offsets:",
+                    "SOS cache: line bytes=",
+                    "SOS cache: stride 1024 second-pass misses for counts "
+                    "1 to 9:",
+                    "SOS cache: stride 2048 second-pass misses for counts "
+                    "1 to 9:",
+                    "SOS cache: stride 4096 second-pass misses for counts "
+                    "1 to 9:",
+                    "SOS cache: stride 8192 second-pass misses for counts "
+                    "1 to 9:",
+                    "SOS cache: stride 16384 second-pass misses for counts "
+                    "1 to 9:",
+                    "SOS cache: stride 32768 second-pass misses for counts "
+                    "1 to 9:",
+                    "SOS cache: ways=", "SOS cache: done", halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # Board stage E6: SPI0's and SPI1's clock and control words
+                # as the ROM left them, and one line fill and a cold stretch
+                # timed (`tests/xtensa-esp32/flash_clock.saw`). The numbers
+                # are the part's: the emulator models neither controller nor
+                # the cache, so the case asserts the lines up to their
+                # numbers.
+                "name": "flash_clock",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "flash_clock.saw"),
+                "asm": "../xtensa-esp32/timed_loads.S",
+                "expect_out": [
+                    rom, "SOS flashclk: begin",
+                    "SOS flashclk: apb hz=40000000 cycle ns=25",
+                    "SOS flashclk: spi0 ctrl=0x",
+                    "SOS flashclk: spi0 equ_sysclk=",
+                    "SOS flashclk: spi1 ctrl=0x",
+                    "SOS flashclk: spi1 equ_sysclk=",
+                    "SOS flashclk: one line miss cycles=",
+                    "SOS flashclk: cold stretch bytes=4096 cycles=",
+                    "SOS flashclk: done", halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # Board stage E9: 4 KiB through the console's AHB alias in
+                # 128 numbered lines of 32 bytes, which a host counts
+                # (`tests/xtensa-esp32/console_burst.saw`). The emulator
+                # loses nothing, so the case asserts every line.
+                "name": "console_burst",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "console_burst.saw"),
+                "expect_out": [
+                    rom, "SOS burst: begin\n",
+                    *[f"SOS burst: {i:03d} 0123456789abcdef\n"
+                      for i in range(128)],
+                    "SOS burst: done bytes=4096\n", halt_pass],
                 "expect_clean_exit": True,
             },
             {
@@ -30477,7 +30628,12 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         cases = [c for c in cases if c["name"] in wanted]
         process_cases = [c for c in process_cases if c["name"] in wanted]
     # `--clock`, `--flash`, `--console`, `--prof` and `--hot` give the one
-    # emitted image its clock, flash, console, profile and hot keys.
+    # emitted image its clock, flash, console, profile and hot keys. The
+    # ESP32's header sets how its flash is read, so it has no flash key.
+    if esp32 and emit_flash is not None:
+        print(f"{RED}--flash: the ESP32 has no flash key; the ROM reads its "
+              f"flash as the image's header says{RESET}", file=sys.stderr)
+        return 2
     if (emit_clock is not None or emit_flash is not None
             or emit_console is not None or emit_prof is not None
             or emit_hot is not None):
@@ -30523,6 +30679,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         built = cases
 
     chip = "ESP32" if esp32 else "ESP32-S3"
+    chip_name = target                  # esptool's `--chip`
     print(f"{BOLD}SOS {chip} board smoke{RESET}")
     print(f"  qemu   {qemu}")
     print(f"  clang  {clang}")
@@ -30842,14 +30999,27 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         except ToolError as e:
             print(f"{CROSS} {case['name']}: {e}", file=sys.stderr)
             return 1
+        # The board image begins where the ROM reads it: flash 0 on the
+        # S3, whose bytes below the loader's are the direct-boot image's own,
+        # and the esptool image's header, flash 0x1000, on the ESP32.
+        start = ESP32_BOOT_AT if esp32 else 0
         with open(_flash, "rb") as f:
-            image = f.read(end)
+            image = f.read(end)[start:]
         with open(emit_out, "wb") as f:
             f.write(image)
-        print(f"{CHECK} {case['name']}: {emit_out}  ({end} bytes, written "
-              f"at flash offset 0x0; magic checked at 0x400)")
+        if esp32 and image[:1] != b"\xe9":
+            print(f"{CROSS} {case['name']}: the board image's first byte is "
+                  f"{image[:1].hex()}, not the esptool header's 0xe9",
+                  file=sys.stderr)
+            return 1
+        written = (f"written at flash offset {start:#x}; byte 0 is the "
+                   f"esptool header's 0xe9" if esp32 else
+                   "written at flash offset 0x0; magic checked at 0x400")
+        print(f"{CHECK} {case['name']}: {emit_out}  ({len(image)} bytes, "
+              f"{written})")
         print(f"  clock key {variant(case)[0]}")
-        print(f"  flash key {variant(case)[4]}")
+        if not esp32:
+            print(f"  flash key {variant(case)[4]}")
         print(f"  console key {variant(case)[5]}")
         print(f"  profile key {variant(case)[6]}")
         stated = variant(case)[7]
@@ -30866,8 +31036,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         print(f"  console {console_baud(variant(case)[5])} baud 8N1: open "
               "the capture at this rate")
         print("  write it with:")
-        print(f"    python3 -m esptool --chip esp32s3 --port PORT "
-              f"write-flash 0x0 {emit_out}")
+        print(f"    python3 -m esptool --chip {chip_name} --port PORT "
+              f"write-flash {start:#x} {emit_out}")
         return 0
 
     def watches_devices(case):
@@ -32301,7 +32471,7 @@ def main():
                              "is the C3 board's smoke, which does not "
                              "gate")
     parser.add_argument("--emit-flash", metavar="CASE",
-                        help="with --board esp32s3: build CASE's image for a "
+                        help="with --board esp32s3 or esp32: build CASE's image for a "
                              "real board (no semihosting exit), write it to "
                              "--out trimmed to its length, and run nothing")
     parser.add_argument("--out", metavar="PATH",
@@ -32343,10 +32513,10 @@ def main():
         print(f"{RED}--full has no meaning for --board esp32c3{RESET}",
               file=sys.stderr)
         sys.exit(2)
-    if args.emit_flash is not None and (args.board != "esp32s3"
-                                        or args.out is None):
-        print(f"{RED}--emit-flash needs --board esp32s3 and --out PATH"
-              f"{RESET}", file=sys.stderr)
+    if args.emit_flash is not None and (
+            args.board not in ("esp32s3", "esp32") or args.out is None):
+        print(f"{RED}--emit-flash needs --board esp32s3 or esp32 and --out "
+              f"PATH{RESET}", file=sys.stderr)
         sys.exit(2)
     if args.clock is not None and args.emit_flash is None:
         print(f"{RED}--clock needs --emit-flash{RESET}", file=sys.stderr)

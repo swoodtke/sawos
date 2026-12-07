@@ -1,0 +1,235 @@
+// Bus probe, ESP32: which accesses the part's buses accept, for a first run
+// on silicon (hal/xtensa-esp32/README.md, stage E4).
+//
+// Each step prints its name and address, then makes its access through a leaf
+// in `bus_probe.S` and prints `ok <value>` or `refused cause=<EXCCAUSE>
+// vaddr=<EXCVADDR>`, and the probe goes on to the next step. A refused access
+// is resumed through a vector table that only this image links (that file's
+// header has the mechanism); after each refusal the probe checks that the
+// kernel's PS came back, and stops if it did not. Every other image stops at
+// a kernel fault.
+//
+// The steps, each on memory of a kind the part treats differently, and what
+// the part did (hal/xtensa-esp32/ABI.md section 7):
+//   1. IRAM, the instruction RAM above the kernel's own: word accesses are
+//      allowed; byte and halfword loads and stores are refused with cause 3
+//      (LoadStoreError);
+//   2. the instruction window over the flash (IROM): a word load of the
+//      kernel's code is allowed; halfword and byte loads are refused with
+//      cause 3;
+//   3. the data window over the flash (DROM): loads of every width are
+//      allowed; word and byte stores are refused with cause 3;
+//   4. DRAM, as the control: every width of store and load is allowed, and so
+//      is a word load across a word boundary.
+//
+// The emulator allows every access to IRAM and IROM and refuses a store to the
+// data window with cause 0xF, so the case asserts the steps and their order
+// and not what each gave.
+
+import kcore.{console}
+import hal
+
+// The leaves, all in `bus_probe.S`. Each access returns `ACCESS_OK` or a
+// refusal; `probe_value` is what the last allowed access read (or stored),
+// `probe_cause` and `probe_vaddr` what the last refusal was.
+extern "C" {
+    func probe_install()
+    func probe_load8(addr: UInt) -> UInt
+    func probe_load16(addr: UInt) -> UInt
+    func probe_load32(addr: UInt) -> UInt
+    func probe_store8(addr: UInt, v: UInt) -> UInt
+    func probe_store16(addr: UInt, v: UInt) -> UInt
+    func probe_store32(addr: UInt, v: UInt) -> UInt
+    func probe_value() -> UInt
+    func probe_cause() -> UInt
+    func probe_vaddr() -> UInt
+    func probe_ps() -> UInt
+}
+
+static ACCESS_OK: UInt = 0
+static WORD_BYTES: UInt = 4
+
+/// What the stores write, each chosen to read back as itself and nothing
+/// else.
+static WORD_MARK: UInt = 0x5A5A_A5A5
+static HALF_MARK: UInt = 0xC33C
+static BYTE_MARK: UInt = 0x96
+
+/// The probe's stop when a resume leaves the processor at another PS.
+static RESUME_FAILED: UInt = 2
+
+/// Where each step works. IRAM's scratch word is the last page below the
+/// kernel's IRAM limit, 0x400A_0000, which a harness kernel's vectors and stub,
+/// the only IRAM it links, never reach. The instruction window's word is the
+/// first of the kernel's code, and the data window's the first of its read-only
+/// data (`esp32.ld`'s `KTEXT_FLASH` and `DROM_FLASH`); the store goes to flash
+/// the image does not use.
+static IRAM_SCRATCH: UInt = 0x4009_F000
+static KTEXT_OFFSET: UInt = 0x4_0000
+static DROM_OFFSET: UInt = 0x20_0000
+static DROM_STORE_OFFSET: UInt = 0x30_0000
+
+/// The offsets within a word the narrow accesses use.
+static HALF_OFFSET: UInt = 2
+static BYTE_OFFSET: UInt = 1
+
+/// The width of one access.
+enum Width {
+    case Byte,
+    case Half,
+    case Word,
+}
+
+extension Width {
+    func store(&self, addr: UInt, v: UInt) -> UInt {
+        match self {
+            case Byte -> probe_store8(addr, v),
+            case Half -> probe_store16(addr, v),
+            case Word -> probe_store32(addr, v),
+        }
+    }
+
+    func load(&self, addr: UInt) -> UInt {
+        match self {
+            case Byte -> probe_load8(addr),
+            case Half -> probe_load16(addr),
+            case Word -> probe_load32(addr),
+        }
+    }
+}
+
+/// The PS the kernel runs at, read before the first access: every resume
+/// after a refusal must give it back.
+struct Probe {
+    kernel_ps: UInt,
+}
+
+extension Probe {
+    /// Name a step and its address, before its access.
+    func step(&self, name: String, addr: UInt) {
+        let uart = console()
+        uart.write_str("SOS probe: ")
+        uart.write_str(name)
+        uart.write_str(" at ")
+        uart.write_hex(addr)
+        uart.write_str("\n")
+    }
+
+    /// Report a refusal, if `status` is one, and say whether it was. A
+    /// resume that left the processor at another PS stops the probe: nothing
+    /// after it could be trusted.
+    func refused(&self, status: UInt) -> Bool {
+        if status == ACCESS_OK {
+            return false
+        }
+        let uart = console()
+        uart.write_str("SOS probe: refused cause=")
+        uart.write_hex(probe_cause())
+        uart.write_str(" vaddr=")
+        uart.write_hex(probe_vaddr())
+        uart.write_str("\n")
+        let ps = probe_ps()
+        if ps != self.kernel_ps {
+            uart.write_str("SOS probe: resumed at PS ")
+            uart.write_hex(ps)
+            uart.write_str(", not the kernel's ")
+            uart.write_hex(self.kernel_ps)
+            uart.write_str("\n")
+            hal.exit_fail(RESUME_FAILED)
+        }
+        true
+    }
+
+    /// Report what an access gave, and say whether it was allowed.
+    func report(&self, status: UInt) -> Bool {
+        if self.refused(status) {
+            return false
+        }
+        let uart = console()
+        uart.write_str("SOS probe: ok ")
+        uart.write_hex(probe_value())
+        uart.write_str("\n")
+        true
+    }
+
+    /// One load.
+    func load(&self, name: String, width: Width, addr: UInt) -> Bool {
+        self.step(name, addr)
+        self.report(width.load(addr))
+    }
+
+    /// A store, then a load of the same width at the same address.
+    func store_load(&self, name: String, width: Width, addr: UInt,
+                    v: UInt) -> Bool {
+        self.step(name, addr)
+        if self.refused(width.store(addr, v)) {
+            return false
+        }
+        self.report(width.load(addr))
+    }
+
+    /// A store, then a word load of the word holding it: a word load is what
+    /// shows whether a narrow store landed where narrow loads are refused.
+    func store_word_back(&self, name: String, width: Width, addr: UInt,
+                         v: UInt) -> Bool {
+        self.step(name, addr)
+        if self.refused(width.store(addr, v)) {
+            return false
+        }
+        self.report(probe_load32(addr & ~(WORD_BYTES - 1)))
+    }
+}
+
+@export("kmain")
+func kmain() unsafe {
+    let uart = console()
+    uart.write_str("SOS probe: bus probe on ")
+    uart.write_str(hal.arch_name())
+    uart.write_str("\n")
+
+    probe_install()
+    let probe = Probe(kernel_ps: probe_ps())
+
+    // 1. IRAM: a word, then narrow loads, then narrow stores read back as a
+    // word.
+    probe.store_load("word store and load, IRAM", Width.Word, IRAM_SCRATCH,
+                     WORD_MARK)
+    probe.load("byte load, IRAM", Width.Byte, IRAM_SCRATCH + BYTE_OFFSET)
+    probe.load("halfword load, IRAM", Width.Half,
+               IRAM_SCRATCH + HALF_OFFSET)
+    probe.store_word_back("byte store, word loaded back, IRAM", Width.Byte,
+                          IRAM_SCRATCH + BYTE_OFFSET, BYTE_MARK)
+    probe.store_word_back("halfword store, word loaded back, IRAM",
+                          Width.Half, IRAM_SCRATCH + HALF_OFFSET, HALF_MARK)
+
+    // 2. The instruction window.
+    let irom = hal.FLASH_IBUS + KTEXT_OFFSET
+    probe.load("word load, IROM", Width.Word, irom)
+    probe.load("halfword load, IROM", Width.Half, irom + HALF_OFFSET)
+    probe.load("byte load, IROM", Width.Byte, irom + BYTE_OFFSET)
+
+    // 3. The data window: loads of every width, then stores, each loaded
+    // back.
+    let drom = hal.FLASH_DBUS + DROM_OFFSET
+    probe.load("word load, DROM", Width.Word, drom)
+    probe.load("halfword load, DROM", Width.Half, drom + HALF_OFFSET)
+    probe.load("byte load, DROM", Width.Byte, drom + BYTE_OFFSET)
+    let drom_store = hal.FLASH_DBUS + DROM_STORE_OFFSET
+    probe.store_load("word store and load, DROM", Width.Word, drom_store,
+                     WORD_MARK)
+    probe.store_word_back("byte store, word loaded back, DROM", Width.Byte,
+                          drom_store + BYTE_OFFSET, BYTE_MARK)
+
+    // 4. DRAM, the control, and a load across a word boundary.
+    let dram = hal.RAM_BASE
+    probe.store_load("word store and load, DRAM", Width.Word, dram,
+                     WORD_MARK)
+    probe.store_load("halfword store and load, DRAM", Width.Half,
+                     dram + HALF_OFFSET, HALF_MARK)
+    probe.store_load("byte store and load, DRAM", Width.Byte,
+                     dram + BYTE_OFFSET, BYTE_MARK)
+    probe.load("unaligned word load, DRAM", Width.Word, dram + BYTE_OFFSET)
+
+    uart.write_str("SOS probe: done\n")
+    hal.exit_pass()
+}

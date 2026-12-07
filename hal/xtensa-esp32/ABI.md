@@ -53,9 +53,12 @@ string is in `.data`). In order:
 1. **The watchdogs off,** each unlocked with `0x50D83AA1` for the one write:
    TIMG0's (`WDTWPROTECT` +0x64, `WDTCONFIG0` +0x48, base 0x3FF5_F000) and
    the RTC's (+0xA4, +0x8C, base 0x3FF4_8000). The ESP32 has no super
-   watchdog. That the RTC watchdog runs on the part is unverified; the
-   emulator enables TIMG0's at reset and not the RTC's (read
-   `esp32.c`, `esp32_rtc_cntl.c`).
+   watchdog. The board ran 120 seconds after the stub with no watchdog
+   reset (section 7, E1). Both are live when the stub runs: the ROM's flash
+   boot enables them (ESP-IDF's `bootloader_config_wdt`, and
+   `RTC_CNTL_WDT_FLASHBOOT_MOD_EN` in `rtc_cntl_reg.h`, reset value 1). The
+   emulator enables TIMG0's at reset and not the RTC's (read `esp32.c`,
+   `esp32_rtc_cntl.c`).
 2. **The map** (section 2), then `_start`.
 3. **`_start`** is the core's: PS = 0x0F, one window, CPENABLE 0
    (`xt_start_windows`); `.bss`, the arena and the stacks zeroed, VECBASE set
@@ -148,7 +151,8 @@ instruction window's 51, and every other entry holds 0x100. The boot reaching
 The esptool image is written at flash 0x1000 by the image builder
 (`tools/sosimage`), the header's chip 0, flash mode DIO and 4 MiB at 40 MHz
 (`board.toml`'s `boot`); `clock div:2` printed by the ROM at the crystal's
-40 MHz APB is probably 20 MHz on the SPI, not 40: unverified. Its segments
+40 MHz APB is 20 MHz on the SPI: SPI0's `CLOCK` reads 0x0000_1001 on the
+part (section 7, E6). Its segments
 are `.iram` at 0x4008_0000 and `.data` at 0x3FFB_0000. Every other part of
 the link is flash, at the window address of its own bytes:
 
@@ -168,6 +172,9 @@ is read in place at the data-window one.
 One cache serves instructions and data on each core (read `soc_caps.h`), so a
 process's rodata reads and the kernel's reads of images evict code lines; its
 geometry and line fill are unverified (nothing in the emulator models them).
+A data load timed by `timed_loads.S` reads the same CCOUNT cycles whether it
+hits or fills a line on the part, so the probes time with TIMG0 beside it
+(section 7, E5).
 
 ## 3. Memory
 
@@ -252,8 +259,8 @@ is below 128, and the fault report bounds its poll (`sink.c`). The ROM leaves
 115200 on the 40 MHz APB, which the `rom` console key keeps.
 
 The emulator maps every peripheral at both addresses, so it cannot show the
-FIFO quirk: that the alias loses no byte under a burst is unverified (the
-board's console-burst stage).
+FIFO quirk: the part lost no byte of a 4 KiB burst through the alias
+(section 7, E9).
 
 ## 5. Interrupts
 
@@ -357,6 +364,72 @@ after an idle wake. A delivered tick is followed by the kernel's next
 deadline is not slept on, with the arm loop above.
 
 That CCOUNT runs during `waiti` on the part is unverified; ESP-IDF's tick on
-CCOMPARE0 waking its idle `waiti` is the evidence.
+CCOMPARE0 waking its idle `waiti` is the evidence. `timer_tick` took its four
+ticks on the part (section 7, E2).
 
 TIMG1 stays free for drivers.
+
+## 7. What the part showed
+
+The board stages of `README.md` ("First run on a board"), each run on an
+ESP32-D0WD-V3 DevKit with 4 MiB of flash from the image `--emit-flash` built;
+the text of a stage is what the emulator prints unless a line says otherwise.
+
+**E1, `boot` and `mmu_map`.** The ROM loads the image's segment at 0x4008_0000
+and the kernel's data at 0x3FFB_0000 and enters at the header's entry; the
+banner prints at 115200. `mmu_map` reads both CPUs' tables back as the stub
+wrote them. The part stayed up 120 seconds with no reset, so neither
+watchdog reset it.
+
+**E2, `timer_tick`, `umode_syscall`, `external_irq`, `timer_rates`.** Each
+ends `halt pass`: CCOMPARE0's four ticks, the user vector's syscall, UART0's
+line (source 34) through the matrix, and the rates. Over a spin of 20 million
+CCOUNT cycles TIMG0 counted 9,999,853: 2000 cycles per 1000 counts, the key's
+`CYCLES_PER_COUNT` of 2, and CCOUNT runs at 40 MHz at `rom`. Armed far ahead,
+CCOMPARE0 raised bit 6 about 9,260 cycles (4,640 counts) after the arming
+call began, none timing out. The arming call itself, `timer_set_deadline_ns`,
+took 15,058 CCOUNT cycles the first time and 8,100 to 8,160 each time after:
+about 0.2 ms warm and 0.38 ms cold at 40 MHz. Timed alone and warm, the
+call's parts are small: one `timer_now_ns` 135 cycles (its T0UPDATE handshake
+57, one poll), `ns_to_counts` 33, `lead_cycles` 38 and `arm` 71; where the rest
+of the call's cycles go is not settled. A deadline nearer than the arming
+takes is due before the first wait, so `timer_far` sets its deadline 4
+milliseconds ahead. On the part it passes: 94 early interrupts, each
+delivering nothing, before the clock reached the deadline.
+
+**E3, `root_server_boot`, `image_held`.** Processes run in place from their
+slots, with their read-only data read through the data window.
+
+**E4, `bus_probe`.** What each bus accepts, from the part:
+
+| memory | allowed | refused, `EXCCAUSE` 3 |
+|---|---|---|
+| IRAM | word load and store | byte and halfword loads and stores |
+| IROM (instruction window) | word load | halfword and byte loads |
+| DROM (data window) | word, halfword and byte loads | word and byte stores |
+| DRAM | every width, and an unaligned word load | |
+
+The emulator allows every access to IRAM and IROM and refuses a store to the
+data window with cause 0xF.
+
+**E5, `cache_probe`.** `PRO_CACHE_CTRL` reads 0x28 and `PRO_CACHE_CTRL1` 0x8EE
+after the stub opens IRAM0 and DROM0. A cold load took 5 CCOUNT cycles and 19
+TIMG0 counts as a hit and 5 cycles and 176 counts as a fill: **a data load timed
+this way reads no more CCOUNT cycles for a fill than for a hit**, and TIMG0
+shows the fill. Whether CCOUNT counts the stall of an instruction fetch is not
+settled: arming a deadline (E2) takes about 7,000 cycles more cold than warm,
+which fetch fills would explain. The slow loads of a cold sweep fell at byte
+offsets 0, 32, ... 224: the cache's lines are 32 bytes. The ways rows give 2
+ways of 16 KiB, a way size of 16384 bytes.
+
+**E6, `flash_clock`.** SPI0's and SPI1's `CLOCK` read 0x0000_1001: no divider
+before the count, `CLKCNT_N` 1, so APB over 2, 20 MHz at the 40 MHz APB the
+`rom` key has. `CTRL` reads 0x00A0_2000 and 0x00A0_A000, `CTRL2` 0x11. One
+line fill took 176 TIMG0 counts and a cold stretch of 4096 bytes, read a word
+at a time, 39,104. Each delta carries the latches' own cost, a hit's 19
+counts: less that, a line fill is about 157 counts (7.9 microseconds) and the
+stretch about 19,650 (0.98 ms), about 0.24 microseconds a byte read in
+order.
+
+**E9, `console_burst`.** 128 numbered lines of 32 bytes, 4096 bytes between
+`begin` and `done`, none lost.

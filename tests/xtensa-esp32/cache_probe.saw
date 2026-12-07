@@ -1,0 +1,260 @@
+// The flash cache's geometry, from timed loads of the data window (stage E5,
+// hal/xtensa-esp32/README.md): its line length and its ways.
+//
+// Every load goes through `probe_timed_loads` (`timed_loads.S`), which runs
+// from IRAM and times each load twice, with CCOUNT and with TIMG0's counter, so
+// nothing but the loads touches the cache; on the part a load timed so reads
+// the same CCOUNT cycles for a fill as for a hit, and TIMG0's counter shows the
+// fill. A load that fills a line takes many times what a hit takes in TIMG0's
+// counts; the probe calibrates the two on one address, takes the midpoint as
+// its threshold in each clock, and reads the geometry off which loads fall
+// above either. The first sixteen loads of the sweep are printed raw as well.
+//
+//   line: a cold sweep of words, four bytes apart, over a stretch of flash
+//   no earlier step touched. Only the first word of each line misses, so the
+//   offsets of the slow loads are a line apart.
+//
+//   ways: `count` addresses `stride` bytes apart are loaded, then loaded
+//   again; the second pass is all hits while they fit one set's ways. At a
+//   stride that is a multiple of the cache's way size every address falls in
+//   the same set, so the first count whose second pass misses is the ways
+//   plus one; at a smaller stride the addresses spread over sets. The probe
+//   prints each stride's row of second-pass misses for counts 1 to
+//   `MAX_COUNT`, then the ways at the widest stride, 32 KiB, which is the
+//   cache's whole size and so one set whatever the geometry, and the
+//   smallest stride whose row first misses at that count, the way size.
+//
+// The flash it reads is the stretch above the image, erased; only its
+// timing matters. The numbers are the part's, and the emulator, which has no
+// cache, runs to the halt line with times that mean nothing, so the case
+// asserts the lines and not their numbers.
+
+import kcore.{console}
+import hal
+
+extern "C" {
+    func probe_timed_loads(base: UInt, stride: UInt, count: UInt,
+                           rounds: UInt) -> UInt
+    func probe_time(index: UInt) -> UInt
+    func probe_timg(index: UInt) -> UInt
+}
+
+/// One register as a read-only word.
+struct Reg {
+    v: ReadOnly<UInt32>,
+}
+
+/// The only access this file makes to a peripheral address.
+func load(addr: UInt) unsafe -> UInt32 {
+    UnsafeMemory<Reg, Device>(addr).v.read()
+}
+
+// dport_reg.h: DPORT_PRO_CACHE_CTRL_REG and DPORT_PRO_CACHE_CTRL1_REG.
+static PRO_CACHE_CTRL: UInt = 0x3FF0_0040
+static PRO_CACHE_CTRL1: UInt = 0x3FF0_0044
+
+/// The unused stretch of flash the probe reads, as offsets in the data
+/// window: the calibration word, the line sweep, and then the ways rows'
+/// blocks one after another. The image ends below the first.
+static CAL_OFFSET: UInt = 0x30_0000
+static LINE_OFFSET: UInt = 0x30_1000
+static WAYS_OFFSET: UInt = 0x31_0000
+
+/// The line sweep: this many words, four bytes apart, and how many of its
+/// slow loads are printed.
+static WORD_BYTES: UInt = 4
+static SWEEP_WORDS: UInt = 128
+static SLOW_SHOWN: UInt = 8
+/// The loads of the sweep printed raw, whatever the threshold says.
+static RAW_SHOWN: UInt = 16
+
+/// The ways rows: `STRIDES` strides, the first `FIRST_STRIDE` bytes and each
+/// the double of the one before, and the counts 1 to `MAX_COUNT` of each.
+static STRIDES: UInt = 6
+static FIRST_STRIDE: UInt = 0x400
+static MAX_COUNT: UInt = 9
+
+/// What a hit and a line fill took on the calibration word, in CCOUNT cycles
+/// and in TIMG0 counts, and the thresholds a load must exceed in either to
+/// count as a fill: the midpoint, no closer than `MARGIN` to the hit.
+struct Cost {
+    hit: UInt,
+    fill: UInt,
+    hit_counts: UInt,
+    fill_counts: UInt,
+    threshold: UInt,
+    threshold_counts: UInt,
+}
+
+/// The least a fill must exceed a hit by, in either clock, for a load to count
+/// as one: the latches around a TIMG0 reading jitter by a count or two.
+static MARGIN: UInt = 4
+
+func threshold(hit: UInt, fill: UInt) -> UInt {
+    hit + if fill > hit + 2 * MARGIN { (fill - hit) / 2 } else { MARGIN }
+}
+
+func say(text: String) {
+    console().write_str(text)
+}
+
+func number(n: UInt) {
+    console().write_dec(n)
+}
+
+/// The cost of a hit and of a fill: one word, loaded twice.
+func calibrate() -> Cost {
+    let at = hal.FLASH_DBUS + CAL_OFFSET
+    probe_timed_loads(at, 0, 1, 2)
+    let fill = probe_time(0)
+    let hit = probe_time(1)
+    let fill_counts = probe_timg(0)
+    let hit_counts = probe_timg(1)
+    Cost(hit: hit, fill: fill, hit_counts: hit_counts,
+         fill_counts: fill_counts, threshold: threshold(hit, fill),
+         threshold_counts: threshold(hit_counts, fill_counts))
+}
+
+/// Whether load `i` of the last sweep took more than a hit, by either clock.
+func slow(cost: &Cost, i: UInt) -> Bool {
+    probe_time(i) > cost.threshold || probe_timg(i) > cost.threshold_counts
+}
+
+/// The line sweep: print the byte offsets of its first slow loads and the
+/// distance between the first two.
+func line(cost: &Cost) {
+    probe_timed_loads(hal.FLASH_DBUS + LINE_OFFSET, WORD_BYTES, SWEEP_WORDS,
+                      1)
+    say("SOS cache: first loads, cycles/counts:")
+    var j: UInt = 0
+    while j < RAW_SHOWN {
+        say(" ")
+        number(probe_time(j))
+        say("/")
+        number(probe_timg(j))
+        j += 1
+    }
+    say("\n")
+    say("SOS cache: slow loads at byte offsets:")
+    var found: UInt = 0
+    var first: UInt = 0
+    var second: UInt = 0
+    var i: UInt = 0
+    while i < SWEEP_WORDS {
+        if slow(&cost, i) {
+            if found == 0 {
+                first = i * WORD_BYTES
+            } else if found == 1 {
+                second = i * WORD_BYTES
+            }
+            if found < SLOW_SHOWN {
+                say(" ")
+                number(i * WORD_BYTES)
+            }
+            found += 1
+        }
+        i += 1
+    }
+    say("\n")
+    say("SOS cache: line bytes=")
+    number(if found >= 2 { second - first } else { 0 })
+    say("\n")
+}
+
+/// How many of a second pass over `count` addresses missed.
+func second_pass_misses(cost: &Cost, count: UInt) -> UInt {
+    var misses: UInt = 0
+    var i: UInt = 0
+    while i < count {
+        if slow(&cost, count + i) {
+            misses += 1
+        }
+        i += 1
+    }
+    misses
+}
+
+/// Where stride `s`'s block of addresses begins: each takes `MAX_COUNT`
+/// strides of the flash, behind the one before.
+func block_base(s: UInt) -> UInt {
+    var base = hal.FLASH_DBUS + WAYS_OFFSET
+    var k: UInt = 0
+    while k < s {
+        base += (FIRST_STRIDE << k) * MAX_COUNT
+        k += 1
+    }
+    base
+}
+
+/// One row per stride, then the ways and the way size they say.
+func ways(cost: &Cost) {
+    var ways_found: UInt = 0
+    var way_size: UInt = 0
+    var s: UInt = 0
+    while s < STRIDES {
+        let stride = FIRST_STRIDE << s
+        say("SOS cache: stride ")
+        number(stride)
+        say(" second-pass misses for counts 1 to ")
+        number(MAX_COUNT)
+        say(":")
+        var first_miss: UInt = 0
+        var count: UInt = 1
+        while count <= MAX_COUNT {
+            probe_timed_loads(block_base(s), stride, count, 2)
+            let misses = second_pass_misses(&cost, count)
+            if misses > 0 && first_miss == 0 {
+                first_miss = count
+            }
+            say(" ")
+            number(misses)
+            count += 1
+        }
+        say("\n")
+        if s == STRIDES - 1 && first_miss > 0 {
+            ways_found = first_miss - 1
+        }
+        s += 1
+    }
+    // The smallest stride whose row misses at ways + 1 is the cache's way
+    // size, the span of addresses that share a set.
+    s = 0
+    while s < STRIDES && ways_found > 0 && way_size == 0 {
+        probe_timed_loads(block_base(s), FIRST_STRIDE << s, ways_found + 1, 2)
+        if second_pass_misses(&cost, ways_found + 1) > 0 {
+            way_size = FIRST_STRIDE << s
+        }
+        s += 1
+    }
+    say("SOS cache: ways=")
+    number(ways_found)
+    say(" way size bytes=")
+    number(way_size)
+    say("\n")
+}
+
+@export("kmain")
+func kmain() unsafe {
+    say("SOS cache: begin\n")
+    say("SOS cache: PRO_CACHE_CTRL=")
+    console().write_hex(load(PRO_CACHE_CTRL) as UInt)
+    say(" PRO_CACHE_CTRL1=")
+    console().write_hex(load(PRO_CACHE_CTRL1) as UInt)
+    say("\n")
+    // Starts TIMG0's counter, which the leaf reads.
+    hal.timer_now_ns()
+    let cost = calibrate()
+    say("SOS cache: hit cycles=")
+    number(cost.hit)
+    say(" fill cycles=")
+    number(cost.fill)
+    say(" hit counts=")
+    number(cost.hit_counts)
+    say(" fill counts=")
+    number(cost.fill_counts)
+    say("\n")
+    line(&cost)
+    ways(&cost)
+    say("SOS cache: done\n")
+    hal.exit_pass()
+}

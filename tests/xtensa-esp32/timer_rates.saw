@@ -1,0 +1,261 @@
+// The two clocks and the comparator, read raw (stage E2, hal/xtensa-esp32/
+// README.md): the rate of CCOUNT against TIMG0's counter, and how long
+// CCOMPARE0 takes to raise CPU interrupt 6 after it is written.
+//
+// The HAL derives every deadline from three numbers the clock key states:
+// `CYCLES_PER_COUNT`, the CPU cycles one TIMG0 count takes, `NS_PER_COUNT`
+// and `TIMG_DIVIDER`. This image tests them without relying on them:
+//
+//   rates: CCOUNT is spun for `SPIN_CYCLES` and both counters are read before
+//   and after. The cycles per 1000 counts it prints is the ratio the HAL
+//   calls `CYCLES_PER_COUNT`, times 1000.
+//
+//   comparator: for `ATTEMPTS` attempts, `hal.timer_set_deadline_ns` arms a
+//   deadline far past any lead, which writes CCOMPARE0 the key's farthest lead
+//   ahead of CCOUNT, and INTERRUPT's bit 6 is polled, never slept on, for at
+//   most `POLL_CYCLES`. Each attempt prints the cycles and the TIMG0 counts
+//   from the write to the bit, or `timeout`, and the cycles the arming call
+//   itself took: the first runs flash code that has never run, every line a
+//   fill, and the rest run it from the cache.
+//
+//   pieces: what `timer_set_deadline_ns` is made of, each run `PIECE_RUNS`
+//   times so that the first, with its flash code cold, and the rest, warm,
+//   are told apart: one read of the clock (`hal.timer_now_ns`), the T0UPDATE
+//   handshake alone with the polls it took, `ns_to_counts`'s division,
+//   `lead_cycles`'s arithmetic and one `arm` (the CCOUNT read, the CCOMPARE0
+//   write and the read after it). The HAL's own functions are private, so
+//   each is repeated here from its text; their code is this image's, not the
+//   HAL's. Each prints its CCOUNT cycles and TIMG0 counts; whether CCOUNT
+//   counts a cold fetch's fill is open (`hal/xtensa-esp32/ABI.md` section 7,
+//   E5).
+//
+// The numbers are the part's. The emulator runs the image to its halt line
+// with whatever its clocks give; the case is built for the board with
+// `--emit-flash` and asserts nothing.
+
+import kcore.{console}
+import hal
+import e32clock
+import xtcore.{matrix_pending}
+
+/// How long CCOUNT is spun for the rates, in its cycles.
+static SPIN_CYCLES: UInt32 = 20_000_000
+
+/// The comparator attempts, how long each polls, and how far ahead the
+/// deadline they arm is: ten milliseconds, past any lead.
+static ATTEMPTS: UInt = 6
+static POLL_CYCLES: UInt32 = 4_000_000
+static FAR_NS: UInt64 = 10_000_000
+
+/// How many times each piece runs, and the deadline `ns_to_counts` and
+/// `lead_cycles` are given.
+static PIECE_RUNS: UInt = 4
+static PIECE_NS: UInt64 = 10_000_000
+
+/// TIMG0's registers the handshake touches.
+static TIMG0_BASE: UInt = 0x3FF5_F000
+static TIMG_UPDATE: UInt32 = 1 << 31
+
+struct TimgRegs {
+    t0config: UInt32,                   // +0x00
+    t0lo: ReadOnly<UInt32>,             // +0x04
+    t0hi: ReadOnly<UInt32>,             // +0x08
+    t0update: UInt32,                   // +0x0C
+}
+
+// The CPU's counter and comparator, sink.c's and trap.S's leaves.
+extern "C" {
+    func sos_ccount_read() -> UInt
+    func sos_ccompare0_write(value: UInt)
+}
+
+/// CPU interrupt 6, CCOMPARE0's, in INTERRUPT's bits.
+static TIMER_BIT: UInt = 1 << 6
+
+func say(text: String) {
+    console().write_str(text)
+}
+
+func number(n: UInt) {
+    console().write_dec(n)
+}
+
+/// TIMG0's counter, in counts.
+func counts() unsafe -> UInt64 {
+    hal.timer_now_ns() / e32clock.NS_PER_COUNT
+}
+
+func low(n: UInt64) -> UInt {
+    UInt.from(truncating: n)
+}
+
+/// The HAL's `ns_to_counts`, whole nanoseconds rounded up to a count.
+func ns_to_counts(ns: UInt64) -> UInt64 {
+    (ns + e32clock.NS_PER_COUNT - 1) / e32clock.NS_PER_COUNT
+}
+
+/// The HAL's `lead_cycles`.
+func lead_cycles(left: UInt64) -> UInt {
+    let farthest = e32clock.MAX_LEAD_CYCLES / e32clock.CYCLES_PER_COUNT
+    let counts = if left > (farthest as UInt64) { farthest } else {
+        UInt.from(truncating: left)
+    }
+    let cycles = counts * e32clock.CYCLES_PER_COUNT
+    let nearest = e32clock.MIN_LEAD_CYCLES
+    if cycles < nearest { nearest } else { cycles }
+}
+
+/// The HAL's `arm`: CCOMPARE0 `lead` cycles ahead of CCOUNT, the lead doubled
+/// while the write lands behind it.
+func arm(lead: UInt) unsafe {
+    var ahead = lead
+    var armed = false
+    while not armed {
+        let at = sos_ccount_read() &+ ahead
+        sos_ccompare0_write(at)
+        armed = Int.from(truncating: at &- sos_ccount_read()) > 0
+        if not armed {
+            ahead = ahead * 2
+        }
+    }
+}
+
+/// The handshake alone: latch the count and wait for the latch, answering
+/// how many times the status was read.
+func handshake() unsafe -> UInt {
+    let regs = UnsafeMemory<TimgRegs, Device>(TIMG0_BASE)
+    regs.t0update.write(TIMG_UPDATE)
+    var polls: UInt = 1
+    while (regs.t0update.read() & TIMG_UPDATE) != 0 {
+        polls += 1
+    }
+    polls
+}
+
+/// One run of piece `kind`; the answer is a piece's own number (the polls of
+/// the handshake, the lead of `lead_cycles`) or 0.
+func piece(kind: UInt) unsafe -> UInt {
+    if kind == 0 {
+        return low(hal.timer_now_ns())
+    }
+    if kind == 1 {
+        return handshake()
+    }
+    if kind == 2 {
+        return low(ns_to_counts(PIECE_NS))
+    }
+    if kind == 3 {
+        return lead_cycles(PIECE_NS / e32clock.NS_PER_COUNT)
+    }
+    arm(e32clock.MAX_LEAD_CYCLES)
+    0
+}
+
+/// Every piece, `PIECE_RUNS` times: the cycles and counts of each run.
+func pieces() unsafe {
+    var kind: UInt = 0
+    while kind < 5 {
+        var run: UInt = 0
+        while run < PIECE_RUNS {
+            let t0 = counts()
+            let c0 = hal.cycle_count()
+            let answer = piece(kind)
+            let c1 = hal.cycle_count()
+            let t1 = counts()
+            say("SOS rates: piece ")
+            say(if kind == 0 { "now" } else if kind == 1 { "handshake" }
+                else if kind == 2 { "ns_to_counts" }
+                else if kind == 3 { "lead_cycles" } else { "arm" })
+            say(" run ")
+            number(run)
+            say(": cycles=")
+            number(UInt.from(truncating: c1 &- c0))
+            say(" counts=")
+            number(low(t1 - t0))
+            say(" answer=")
+            number(answer)
+            say("\n")
+            run += 1
+        }
+        kind += 1
+    }
+}
+
+/// One attempt: the cycles and counts from arming to the pending bit.
+func attempt(i: UInt) unsafe {
+    let c0 = hal.cycle_count()
+    let t0 = counts()
+    hal.timer_set_deadline_ns(hal.timer_now_ns() + FAR_NS)
+    let set_cycles = UInt.from(truncating: hal.cycle_count() &- c0)
+    var seen = false
+    var c1 = c0
+    while not seen && (c1 &- c0) < POLL_CYCLES {
+        seen = (matrix_pending() & TIMER_BIT) != 0
+        c1 = hal.cycle_count()
+    }
+    let t1 = counts()
+    say("SOS rates: attempt ")
+    number(i)
+    say(" arming cycles=")
+    number(set_cycles)
+    if seen {
+        say(": cycles=")
+        number(UInt.from(truncating: c1 &- c0))
+        say(" counts=")
+        number(low(t1 - t0))
+    } else {
+        say(": timeout cycles=")
+        number(UInt.from(truncating: c1 &- c0))
+        say(" counts=")
+        number(low(t1 - t0))
+    }
+    say("\n")
+}
+
+@export("kmain")
+func kmain() unsafe {
+    say("SOS rates: begin\n")
+    say("SOS rates: key divider=")
+    number(e32clock.TIMG_DIVIDER as UInt)
+    say(" ns per count=")
+    number(e32clock.NS_PER_COUNT as UInt)
+    say(" cycles per count=")
+    number(e32clock.CYCLES_PER_COUNT)
+    say(" max lead=")
+    number(e32clock.MAX_LEAD_CYCLES)
+    say(" min lead=")
+    number(e32clock.MIN_LEAD_CYCLES)
+    say("\n")
+
+    // The counter starts at its first read.
+    let first = counts()
+    let c0 = hal.cycle_count()
+    let t0 = counts()
+    while (hal.cycle_count() &- c0) < SPIN_CYCLES { }
+    let c1 = hal.cycle_count()
+    let t1 = counts()
+    let cycles = UInt.from(truncating: c1 &- c0)
+    let elapsed = low(t1 - t0)
+    say("SOS rates: ccount delta=")
+    number(cycles)
+    say(" timg0 counts delta=")
+    number(elapsed)
+    say(" cycles per 1000 counts=")
+    number(if elapsed > 0 {
+        low((cycles as UInt64) * 1000 / (elapsed as UInt64))
+    } else { 0 })
+    say(" first count=")
+    number(low(first))
+    say("\n")
+
+    pieces()
+
+    hal.intc_init()
+    var i: UInt = 0
+    while i < ATTEMPTS {
+        attempt(i)
+        i += 1
+    }
+    say("SOS rates: done\n")
+    hal.exit_pass()
+}

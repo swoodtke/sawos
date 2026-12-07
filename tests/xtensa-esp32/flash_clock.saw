@@ -1,0 +1,200 @@
+// What the ROM left the flash's clock at, and what a line fill costs (stage
+// E6, hal/xtensa-esp32/README.md): SPI0's clock and control registers read
+// and decoded, and flash lines timed with CCOUNT.
+//
+// SPI0 is the cache's controller and SPI1 the one the flash's commands go
+// through; the probe reads each one's CTRL, CTRL2, CLOCK, USER, USER1 and
+// USER2 words and decodes CLOCK as spi_reg.h lays it out: bit 31
+// `CLK_EQU_SYSCLK` (the flash runs at APB's rate), bits 30:18 `CLKDIV_PRE`,
+// and bits 17:12 `CLKCNT_N`, the counts of the cycle. Without the equal bit
+// the flash's clock is APB over (`CLKDIV_PRE` + 1) times (`CLKCNT_N` + 1).
+// APB's rate is the clock key's: the key states TIMG0's divider and the
+// length of one of its counts, which give it.
+//
+// Then, through `probe_timed_loads` (`timed_loads.S`, which runs from IRAM
+// so the flash cache holds only what the loads put there, and times each load
+// with CCOUNT and with TIMG0's counter), it times one word
+// of a cold line against the same word again, and a cold stretch of words
+// load by load: the stretch's total over its bytes is what the flash
+// delivers sequentially, line fills included. The probe prints the cycles,
+// and the nanoseconds they are under this clock key.
+//
+// The numbers are the part's. The emulator models neither SPI controller nor
+// a cache, and runs to the halt line with zeros and times that mean nothing,
+// so the case asserts the lines and not their numbers. Every access the
+// probe makes to a peripheral is a load.
+
+import kcore.{console}
+import hal
+import e32clock
+
+extern "C" {
+    func probe_timed_loads(base: UInt, stride: UInt, count: UInt,
+                           rounds: UInt) -> UInt
+    func probe_time(index: UInt) -> UInt
+    func probe_timg(index: UInt) -> UInt
+}
+
+/// One register as a read-only word.
+struct Reg {
+    v: ReadOnly<UInt32>,
+}
+
+/// The only access this file makes to a peripheral address.
+func load(addr: UInt) unsafe -> UInt32 {
+    UnsafeMemory<Reg, Device>(addr).v.read()
+}
+
+// reg_base.h: DR_REG_SPI0_BASE and DR_REG_SPI1_BASE; spi_reg.h: the offsets
+// of the registers the probe reads.
+static SPI0_BASE: UInt = 0x3FF4_3000
+static SPI1_BASE: UInt = 0x3FF4_2000
+static SPI_CTRL: UInt = 0x08
+static SPI_CTRL2: UInt = 0x14
+static SPI_CLOCK: UInt = 0x18
+static SPI_USER: UInt = 0x1C
+static SPI_USER1: UInt = 0x20
+static SPI_USER2: UInt = 0x24
+
+/// `SPI_CLOCK`'s fields.
+static CLK_EQU_SYSCLK: UInt = 1 << 31
+static CLKDIV_PRE_SHIFT: UInt = 18
+static CLKDIV_PRE_MASK: UInt = 0x1FFF
+static CLKCNT_N_SHIFT: UInt = 12
+static CLKCNT_N_MASK: UInt = 0x3F
+
+/// The unused stretch of flash the probe reads, as offsets in the data
+/// window: one line for the single fill, then a stretch of words.
+static LINE_OFFSET: UInt = 0x30_0000
+static STRETCH_OFFSET: UInt = 0x30_1000
+static STRETCH_WORDS: UInt = 1024
+static WORD_BYTES: UInt = 4
+
+static NS_PER_SECOND: UInt = 1_000_000_000
+
+func say(text: String) {
+    console().write_str(text)
+}
+
+func number(n: UInt) {
+    console().write_dec(n)
+}
+
+func hex(n: UInt) {
+    console().write_hex(n)
+}
+
+/// APB's rate under this image's clock key: TIMG0 counts at APB over its
+/// divider, and one count is `NS_PER_COUNT` long.
+func apb_hz() -> UInt {
+    NS_PER_SECOND / (e32clock.NS_PER_COUNT as UInt) *
+        (e32clock.TIMG_DIVIDER as UInt)
+}
+
+/// The nanoseconds `cycles` CPU cycles take: a count's nanoseconds over the
+/// cycles in it, per cycle.
+func cycles_ns(cycles: UInt) -> UInt {
+    cycles * (e32clock.NS_PER_COUNT as UInt) / e32clock.CYCLES_PER_COUNT
+}
+
+/// The nanoseconds `counts` TIMG0 counts take.
+func counts_ns(counts: UInt) -> UInt {
+    counts * (e32clock.NS_PER_COUNT as UInt)
+}
+
+/// One controller's words, and the flash clock its CLOCK word states.
+func controller(name: String, base: UInt) unsafe {
+    say("SOS flashclk: ")
+    say(name)
+    say(" ctrl=")
+    hex(load(base + SPI_CTRL) as UInt)
+    say(" ctrl2=")
+    hex(load(base + SPI_CTRL2) as UInt)
+    say(" clock=")
+    let clock = load(base + SPI_CLOCK) as UInt
+    hex(clock)
+    say(" user=")
+    hex(load(base + SPI_USER) as UInt)
+    say(" user1=")
+    hex(load(base + SPI_USER1) as UInt)
+    say(" user2=")
+    hex(load(base + SPI_USER2) as UInt)
+    say("\n")
+    say("SOS flashclk: ")
+    say(name)
+    say(" equ_sysclk=")
+    number(if (clock & CLK_EQU_SYSCLK) != 0 { 1 } else { 0 })
+    say(" clkdiv_pre=")
+    let pre = (clock >> CLKDIV_PRE_SHIFT) & CLKDIV_PRE_MASK
+    number(pre)
+    say(" clkcnt_n=")
+    let n = (clock >> CLKCNT_N_SHIFT) & CLKCNT_N_MASK
+    number(n)
+    say(" flash hz=")
+    number(if (clock & CLK_EQU_SYSCLK) != 0 { apb_hz() }
+           else { apb_hz() / ((pre + 1) * (n + 1)) })
+    say("\n")
+}
+
+@export("kmain")
+func kmain() unsafe {
+    say("SOS flashclk: begin\n")
+    say("SOS flashclk: apb hz=")
+    number(apb_hz())
+    say(" cycle ns=")
+    number(cycles_ns(1))
+    say("\n")
+    controller("spi0", SPI0_BASE)
+    controller("spi1", SPI1_BASE)
+
+    // The counter the leaf reads starts at the HAL's first read of it.
+    hal.timer_now_ns()
+
+    // One cold line against the same word again, in CCOUNT cycles and in
+    // TIMG0 counts: on the part a fill adds no CCOUNT cycles to a load timed
+    // so, and TIMG0 counts whatever the core does.
+    probe_timed_loads(hal.FLASH_DBUS + LINE_OFFSET, 0, 1, 2)
+    let fill = probe_time(0)
+    let hit = probe_time(1)
+    let fill_counts = probe_timg(0)
+    let hit_counts = probe_timg(1)
+    say("SOS flashclk: one line miss cycles=")
+    number(fill)
+    say(" ns=")
+    number(cycles_ns(fill))
+    say(" counts=")
+    number(fill_counts)
+    say(" ns=")
+    number(counts_ns(fill_counts))
+    say(" hit cycles=")
+    number(hit)
+    say(" counts=")
+    number(hit_counts)
+    say("\n")
+
+    // A cold stretch, load by load, and its totals in both clocks. Each
+    // TIMG0 delta carries the latches' own cost, the hit's counts.
+    probe_timed_loads(hal.FLASH_DBUS + STRETCH_OFFSET, WORD_BYTES,
+                      STRETCH_WORDS, 1)
+    var total: UInt = 0
+    var total_counts: UInt = 0
+    var i: UInt = 0
+    while i < STRETCH_WORDS {
+        total += probe_time(i)
+        total_counts += probe_timg(i)
+        i += 1
+    }
+    say("SOS flashclk: cold stretch bytes=")
+    number(STRETCH_WORDS * WORD_BYTES)
+    say(" cycles=")
+    number(total)
+    say(" ns=")
+    number(cycles_ns(total))
+    say(" counts=")
+    number(total_counts)
+    say(" ns=")
+    number(counts_ns(total_counts))
+    say("\n")
+    say("SOS flashclk: done\n")
+    hal.exit_pass()
+}

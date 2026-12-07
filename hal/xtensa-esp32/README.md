@@ -63,3 +63,338 @@ file=IMAGE,if=mtd`; the image starts at flash 0 with erased flash up to
 The APP CPU (it is held in reset), the PLL clock keys, a PSRAM, and a flash
 key: the header's mode and speed set how the ROM reads the flash, and no kernel
 code switches it.
+
+## First run on a board
+
+The board stages below put this tree's images on an ESP32 DevKit with a
+4 MiB flash, one stage at a time, and read what the part does where the
+emulator cannot say: that the ROM loads the image, that the stub's flash map
+holds, what each bus refuses, how the flash cache and the flash's clock
+behave, and that the console loses no byte. `ABI.md` marks each claim a stage
+settles as unverified until it has run. Each step reads the board or writes
+one of our images to its flash and nothing else: **no command here writes an
+eFuse, erases the chip or writes a flash status register**, and the only
+write is `write-flash` of one of our images, which a later write of any other
+firmware, or of the backup, replaces.
+
+### Where the image goes
+
+The ROM reads an esptool image from flash 0x1000. A board image is that image
+and everything the windows read, as one file that begins at flash 0x1000:
+
+- its first byte is 0xE9, the esptool header's magic, and its header names
+  the chip (0), the flash mode (DIO), the flash's size and speed (4 MiB,
+  40 MHz) and the entry address;
+- the kernel's code, root's and each child's image and the read-only data
+  follow at their flash offsets, which the link script fixes (`ABI.md` §2c):
+  0x4_0000, 0x10_0000, 0x18_0000 and 0x20_0000. The stub maps flash 0 at the
+  base of both windows, so the file's byte at offset `o - 0x1000` is flash
+  offset `o`, at 0x400D_0000 + `o` and at 0x3F40_0000 + `o`;
+- the gaps between them are 0xFF, as erased flash reads, and the file ends at
+  the last byte placed, a little over 2 MiB.
+
+So the file is written at **0x1000**, never at 0x0: an image that began at
+flash 0 and was written at 0x1000 would put every window offset 0x1000 too
+high. `--emit-flash` prints the file's size, its SHA-256 and the `write-flash`
+line with the offset; check the first byte with `xxd -l 16 FILE`, which must
+show `e9` first. Nothing below 0x1000 is written, so the flash's first 4 KiB
+stays as it was.
+
+### What you need
+
+- An ESP32 DevKit with a USB-to-UART bridge, and its port: the kernel prints
+  on UART0, which the bridge carries, at 115200 8N1. On macOS the port is
+  `/dev/cu.*` or `/dev/tty.*`; list them before and after plugging the board
+  in. `PORT` below stands for it.
+- Python 3 with esptool, which brings pyserial along:
+
+  ```
+  python3 -m venv ~/sos-esptool
+  ~/sos-esptool/bin/python -m pip install esptool
+  source ~/sos-esptool/bin/activate
+  ```
+
+  The commands below are esptool 5's spelling (`write-flash`, `read-mem`,
+  `read-flash`); esptool 4 spells them with underscores.
+- Most boards enter the ROM's download mode by themselves when esptool
+  connects. If esptool cannot connect, hold BOOT, press and release EN, then
+  release BOOT, and run the command again.
+
+### E0. Read-only: can the ROM boot a plain image?
+
+Back up the whole flash first, and keep the file: it is the way back.
+
+```
+python3 -m esptool --chip esp32 --port PORT flash-id
+python3 -m esptool --chip esp32 --port PORT read-flash 0x0 0x400000 \
+    esp32-backup.bin
+python3 -m esptool --chip esp32 --port PORT read-flash 0x1000 0x20 \
+    esp32-header.bin
+xxd esp32-header.bin
+for a in 0x3ff5a000 0x3ff5a004 0x3ff5a008 0x3ff5a00c 0x3ff5a010 \
+         0x3ff5a014 0x3ff5a018; do
+    python3 -m esptool --chip esp32 --port PORT read-mem $a
+done
+```
+
+`flash-id` names the chip revision, the flash's manufacturer and its size.
+`read-flash 0x1000 0x20` shows the header of what is there now: byte 0, the
+magic 0xE9; byte 2, the flash mode; byte 3, size and speed (0x20 is 4 MiB at
+40 MHz). The words are eFuse block 0's seven read registers
+(`EFUSE_BLK0_RDATA0` to `RDATA6`), read as memory: espefuse may not run on
+every setup, and `read-mem` needs nothing else. By ESP-IDF's
+`soc/esp32/register/soc/efuse_reg.h`, a plain image boots only if:
+
+| word | bits | field | must read |
+|---|---|---|---|
+| RDATA0 | 26:20 | `FLASH_CRYPT_CNT` | 0 (an odd number of 1 bits is flash encryption on, and the ROM would read our image as ciphertext: stop here) |
+| RDATA0 | 27 | `UART_DOWNLOAD_DIS` | 0 (esptool is connected, so it is) |
+| RDATA6 | 4 | `ABS_DONE_0`, secure boot v1 | 0 (set, and the ROM accepts only signed images: stop here) |
+| RDATA6 | 5 | `ABS_DONE_1`, secure boot v2 | 0 (the same) |
+| RDATA6 | 6 | `JTAG_DISABLE` | for the record |
+
+Send the output of every command above.
+
+### Build the images (the machine with this tree)
+
+```
+SAWLANG_ROOT=/path/to/sawlang python3 tools/sos_runner.py --board esp32 \
+    --emit-flash boot --out .build/e1-boot.bin
+```
+
+and the same with each stage's case name. Each image is the smoke case's,
+linked without the emulator's exit (its stops end in a quiet loop instead).
+`--emit-flash` takes `--clock`, `--console`, `--prof` and `--hot` as the
+S3's does, with the values this board has: `rom` for `--clock` and
+`--console`, `off` or `stamps` for `--prof`, and for `--hot` the default
+(`all`), `none`, `core` or groups joined by `-`. It has no `--flash`: the
+header sets how the ROM reads the flash and no kernel code changes it, so the
+runner refuses the option by name.
+
+### Write and watch
+
+```
+python3 -m esptool --chip esp32 --port PORT write-flash 0x1000 FILE
+python3 -m serial.tools.miniterm --raw --dtr 0 --rts 0 PORT 115200
+```
+
+esptool resets the board into the new image when it finishes; press EN to see
+the boot from the start. `--dtr 0 --rts 0` keeps the auto-reset lines
+released, which would otherwise hold the chip in reset. Ctrl-] quits. Copy
+everything from the first `ets` line on.
+
+The ROM's lines come first: `rst:0x1 (POWERON_RESET),boot:0x13
+(SPI_FAST_FLASH_BOOT)` (the boot value follows the strapping pins), `mode:DIO,
+clock div:2`, a `load:` line for each RAM segment (`load:0x40080000` the vectors
+and the stub, `load:0x3ffb0000` the kernel's data) and `entry 0x4008...`; the
+lengths and the entry address differ from image to image. An image that halts
+leaves its last line the last line: the board does not reset until EN is
+pressed, which repeats the same text. A `SOS-E32: kernel fault` line, `SOS-E32:
+flash map failed`, or the ROM's first line again a few seconds in (a watchdog
+reset) is a finding, and the full text is what to send.
+
+### The stages
+
+Each image is built at its case's own build keys: pass no `--clock`,
+`--console`, `--prof` or `--hot` unless a stage says so (`timer_far` and
+`timer_rates` are at the harness clock key `test-far`, which `--clock` would
+replace). Each stage needs the one before it to have worked. Each writes with
+`write-flash 0x1000 FILE` and the transcripts below are what the emulator
+prints, which the part's must match unless a stage says what it settles.
+
+**E1. `boot` and `mmu_map`:** the ROM loads the segment at 0x4008_0000, the
+stub maps the flash for both CPUs, both watchdogs stay quiet, and the banner
+prints at 115200.
+
+```
+python3 tools/sos_runner.py --board esp32 --emit-flash boot \
+    --out .build/e1-boot.bin
+```
+
+Expected after the ROM's lines:
+
+```
+SOS M1: kernel up on xtensa (ESP32)
+SOS: random unseeded: no source
+SOS: bad root image: no root image appended (0x00000000)
+SOS-E32: halt fail code=0x00000004
+```
+
+The kernel running at all shows the instruction window: its code executes in
+place from it, and its strings are read through the data window. Leave the board
+120 seconds with no reset: the ROM's flash boot enables both the TIMG0 and the
+RTC watchdog (ESP-IDF's `bootloader_config_wdt`), and the stub turns both off,
+so neither may reset it. Then `--emit-flash mmu_map --out .build/e1-mmu.bin`:
+
+```
+SOS mmu: begin
+SOS mmu: PRO table holds both windows
+SOS mmu: APP table holds both windows
+SOS-E32: halt pass
+```
+
+**E2. `timer_tick`, `timer_far`, `umode_syscall`, `external_irq`:** CCOMPARE0's
+tick through `waiti`, a deadline farther than the comparator's lead, the user
+vector, and UART0's line through the interrupt matrix. Each ends `SOS-E32:
+halt pass`:
+
+- `timer_tick`: `SOS M2: timer bring-up on xtensa (ESP32)`, `SOS M2: timer
+  armed`, `SOS M2: entering U-mode`, `SOS: console handover`, then four `SOS:
+  timer tick 0x0000000N at 0x...` lines, N from 1 to 4.
+- `timer_far`: `SOS far: begin`, then lines of numbers for a reader (the
+  deadline in counts, the cycles the arming took, whether the deadline was due
+  before the first wait, the early takes, the idle wakes, and the cycles and
+  counts the wait took), and at the end `SOS far: early interrupts delivered
+  nothing`. It is built at its own clock key, `test-far`, which caps the
+  comparator's lead at 1,024 cycles and writes no register: never pass
+  `--clock` to it. On the emulator it needs the instruction-counted clock the
+  smoke gives it; on the part it runs on real time and passes (`ABI.md`
+  section 7).
+- `timer_rates`, the diagnostic for it, built at `test-far` too: the key's
+  numbers, CCOUNT's and TIMG0's counts over a fixed spin of 20 million
+  cycles and their ratio (`cycles per 1000 counts=2000` if the key's 2:1
+  holds), then six attempts that arm a far deadline and poll INTERRUPT's bit 6,
+  each printing the cycles the arming took and the cycles and counts to the
+  bit. Before the attempts it times the pieces of the arming, each four times
+  (the first with its flash code cold): a read of the clock, the T0UPDATE
+  handshake with its polls, `ns_to_counts`' division, `lead_cycles` and one
+  `arm`, each printed as CCOUNT cycles and TIMG0 counts. It ends `SOS-E32:
+  halt pass`.
+- `umode_syscall`: `SOS M1: entering U-mode`, `SOS: console handover`,
+  `SOS-U`.
+- `external_irq`: `SOS M2: interrupt controller bring-up on xtensa (ESP32)`,
+  `SOS M2: raised external irq 0x00000022`, `SOS M2: entering U-mode`,
+  `SOS: console handover`, `SOS: external irq 0x00000022`.
+
+**E3. `root_server_boot`, `image_held`:** processes in place from their flash
+slots, with their read-only data through the data window.
+
+- `root_server_boot`: the banner, `SOS: root image ok`, `SOS: console
+  handover`, `SOS root: hello from U-mode via a System op`, `SOS root: boot
+  handle 1`, `SOS-E32: halt pass`.
+- `image_held`: root launches a child twice from its slot: `SOS imageheld:
+  launched from the image, its handle released`, `SOS-H`, `SOS: process
+  exit: code=0x00000048`, `SOS imageheld: the child exited from its image`,
+  the same again, `SOS imageheld: done`, `SOS-E32: halt pass`.
+
+**E4. `bus_probe`:** which accesses each bus refuses, each step named before
+it is made and the probe carrying on past a refusal.
+
+```
+python3 tools/sos_runner.py --board esp32 --emit-flash bus_probe \
+    --out .build/e4-bus.bin
+```
+
+The steps print `SOS probe: NAME at ADDR` and then `SOS probe: ok VALUE` or
+`SOS probe: refused cause=0x... vaddr=0x...`. The part (`ABI.md` section 7)
+refuses, with cause 3, byte and halfword loads and stores to IRAM (0x4009_F000
++ 1 or 2), halfword and byte loads of the instruction window (0x4011_0000),
+and word and byte stores to the data window (0x3F70_0000); it allows word
+accesses to IRAM, a word load of the instruction window, loads of every width
+from the data window (0x3F60_0000), and every width and an unaligned word
+load in DRAM. The emulator allows every access to IRAM and the instruction
+window and refuses a store to the data window with cause 0xf. The transcript
+ends `SOS probe: done`, `SOS-E32: halt pass`; a `SOS-E32: kernel fault` line
+in the middle is a trap outside an armed access.
+
+**E5. `cache_probe`:** the flash cache's line length and ways, by loads of
+the data window, each timed with CCOUNT and with TIMG0's counter (a data
+load timed this way reads the same CCOUNT cycles for a fill as for a hit on
+this part).
+
+```
+python3 tools/sos_runner.py --board esp32 --emit-flash cache_probe \
+    --out .build/e5-cache.bin
+```
+
+It prints `PRO_CACHE_CTRL` and `PRO_CACHE_CTRL1` as the stub leaves them,
+the cycles and TIMG0 counts a hit and a line fill cost, the first sixteen
+loads of a cold sweep raw (`cycles/counts`), the byte offsets of the slow loads,
+`line bytes=`, one row of second-pass misses for each stride from 1 KiB to 32
+KiB over counts 1 to 9, and `ways=` and `way size bytes=`. The part read 5
+cycles for a hit and for a fill alike, and 19 counts against 176; 32-byte lines,
+2 ways of 16 KiB. A replacement policy that is not least-recently-used shows as
+partial rows. The emulator has no cache: every load reads as a hit and the rows
+are zeros.
+
+**E6. `flash_clock`:** what the ROM left SPI0 at, and a line fill timed.
+
+```
+python3 tools/sos_runner.py --board esp32 --emit-flash flash_clock \
+    --out .build/e6-fclock.bin
+```
+
+It prints APB's rate and a CPU cycle's length under the `rom` clock key, each
+of SPI0's and SPI1's `CTRL`, `CTRL2`, `CLOCK`, `USER`, `USER1` and `USER2`
+words with `CLOCK` decoded into the flash's clock, the cycles and
+nanoseconds of one cold line against a hit, and of a cold stretch of 4096
+bytes read word by word, each in CCOUNT cycles and in TIMG0 counts. The
+part's SPI0 `CLOCK` reads 0x0000_1001: the ROM's `clock div:2` at a 40 MHz APB,
+20 MHz. The emulator models neither the cache nor SPI0's clock register.
+
+**E7. `ipc_profile`** at `--hot none`, `core` and `all`: what IRAM buys an IPC
+round trip, as the cycle counts of each stage of 37 calls. A data load's
+fill adds no CCOUNT cycles on this part (E5), so these cycle counts leave out
+the stalls of data read through the cache; TIMG0 counts include them.
+
+```
+for h in none core all; do
+    python3 tools/sos_runner.py --board esp32 --emit-flash ipc_profile \
+        --hot $h --out .build/e7-ipc-$h.bin
+done
+```
+
+Each prints `SOS ipcprof: calls=37`, the table of stages, `SOS prof:
+trips=36` and the stamp table, and ends `SOS-E32: halt pass`. The numbers are
+the part's and nothing asserts them.
+
+**E8. `random_api`:** the plumbing of the random source. This board has no
+hardware source at the `rom` clock (its feed needs the PLL), so the image
+prints `SOS: random unseeded: no source` and the case adds its own entropy;
+the stage becomes the feed's once the PLL keys land. It prints `SOS
+randomapi:` lines and ends `SOS-E32: halt pass`.
+
+**E9. `console_burst`:** that the AHB FIFO alias loses no byte.
+
+```
+python3 tools/sos_runner.py --board esp32 --emit-flash console_burst \
+    --out .build/e9-burst.bin
+```
+
+The image prints `SOS burst: begin`, 128 lines `SOS burst: NNN
+0123456789abcdef` of 32 bytes each, and `SOS burst: done bytes=4096`. Write it,
+start this capture, then press EN:
+
+```
+python3 - PORT <<'PY'
+import sys, serial
+s = serial.Serial()
+s.port, s.baudrate, s.timeout = sys.argv[1], 115200, 30
+s.dtr = s.rts = False
+s.open()
+buf = b""
+while b"SOS burst: done" not in buf:
+    chunk = s.read(s.in_waiting or 1)
+    if not chunk:
+        break
+    buf += chunk
+head = b"SOS burst: begin\n"
+body = buf[buf.index(head) + len(head):buf.index(b"SOS burst: done")]
+want = b"".join(b"SOS burst: %03d 0123456789abcdef\n" % i for i in range(128))
+print(len(body), "bytes between begin and done; want 4096")
+print("every line intact:", body == want)
+PY
+```
+
+Both lines must read as wanted. A short count or a skipped number is a byte
+the alias lost.
+
+### Restoring the flash
+
+```
+python3 -m esptool --chip esp32 --port PORT write-flash 0x0 esp32-backup.bin
+```
+
+writes the 4 MiB that E0 read back whole, from flash 0. It replaces whatever
+any stage wrote, our images' gaps included, and returns the board to what it
+shipped with.
