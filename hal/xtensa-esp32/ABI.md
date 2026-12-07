@@ -457,6 +457,49 @@ and its interrupts are not exercised: one core runs, and the kernel lock
 serializes every kernel read of DPORT. A kernel that runs the second core
 must read DPORT as ESP-IDF does or prove no unlocked path reads it.
 
+### 5d. The report of a claim that finds no line
+
+An interrupt taken that `irq_claim` cannot name as the timer or a routed
+device line is the kernel's "SOS: spurious interrupt" (the first only). The
+`spurious` profile key (`--prof spurious`, `xtprof`'s third value) builds the
+image against the facade `hal/xtensa-esp32-spurious/`, which is this HAL under
+the name `e32hal` with one claim of its own: the board's, and the first time
+it answers `IRQ_NONE`, one line written straight to the console's FIFO:
+
+```
+SOS-E32: spurious claim: INTERRUPT=0x.. INTENABLE=0x.. PS.INTLEVEL=0x..
+  CCOMPARE0=0x.. CCOUNT=0x.. early=N early_takes=N
+  int N level=L type=T srcs S[ raw=0x.. st=0x.. ena=0x..] ...
+  uart0[ raw=0x.. st=0x.. ena=0x..]
+```
+
+(one line; wrapped here). INTERRUPT is read before the claim, so it shows the
+bits as the vector found them; every interrupt the kernel enables enters at
+the one level-1 vector, so it is INTERRUPT that says which was taken. For
+each set bit, `int` gives its number, level and type from the core's
+configuration (`L` level-triggered, `E` edge, `T` timer, `S` software, `P`
+profiling, `N` non-maskable), and `srcs` each matrix source whose map register
+holds that number, with UART0's or TIMG0's raw, status and enable words after
+its number. CPU interrupt 6, which unrouted sources park on, lists none. A
+`uart0[...]` follows whatever is routed. `early=1` says this very claim took
+an early timer interrupt (`early_take`); the claim answers `IRQ_TIMER` for it
+(section 6d), so a report that says it is a bug of this HAL's. `early_takes`
+counts them since boot.
+
+What each reading says: a bit in INTERRUPT with INTENABLE clear, or with no
+source after `srcs`, is a CPU interrupt left raised that the kernel does not
+own (the ROM's, or an edge latch); a bit 6 with `early=0` is a comparator
+match nothing programmed; UART0's `raw` with
+the TX-done or TX-FIFO-empty bit up (bits 14 and 1) and a `st` of 0 is the
+console raising an interrupt nothing enabled; a source with its `st` set and
+`ena` clear is a level the kernel masked and that was not cleared at the
+device.
+
+The facade is mapped for that key alone: every other image's `hal` is the
+board's, byte for byte. `spurious_claim` raises a software interrupt nothing
+is routed to and claims twice; `spurious_quiet` is the same kernel at the
+default key.
+
 ## 6. The timer
 
 ### 6a. The clock: TIMG0 timer 0
@@ -508,6 +551,18 @@ bit. So every take of the interrupt that does not deliver writes it again
 toward the same deadline: `irq_claim` at the user vector, and `wait_for_irq`
 after an idle wake. A delivered tick is followed by the kernel's next
 `timer_set_deadline_ns`, which writes it.
+
+`irq_claim` answers `IRQ_TIMER` for an early take as it does for a due one.
+The comparator's interrupt is the timer's, and the kernel's timer service
+asks the clock for what is due (nothing, for an early one) and programs the
+next deadline, as the S3's does for any take of its comparator. Answering
+`IRQ_NONE` for it was counted and reported by the kernel as a spurious
+interrupt.
+
+CCOMPARE0 is written before CPU interrupt 6 is enabled (`intc_init`). CCOMPARE0
+and CCOUNT both start at 0, so the part latches a match at reset, and its
+pending bit stays until CCOMPARE0 is written. CCOMPARE1 and 2 (CPU interrupts
+15 and 16) latch the same match and are never enabled, so they are left.
 
 `wait_for_irq` does not sleep while the deadline has passed, so a past
 deadline is not slept on, with the arm loop above.
@@ -573,6 +628,28 @@ delivering nothing, before the clock reached the deadline.
 
 **E3, `root_server_boot`, `image_held`.** Processes run in place from their
 slots, with their read-only data read through the data window.
+
+**E11, `root_server_boot` and `random_api` at `--prof spurious`.** Each
+image handed the console to a process and printed `SOS: spurious interrupt`
+once, right after `SOS: console handover`; the emulator never did. Two boots of
+each printed the report (section 5d), `root_server_boot`'s being:
+
+```
+SOS-E32: spurious claim: INTERRUPT=0x00018040 INTENABLE=0x00000040
+PS.INTLEVEL=0x0000000f CCOMPARE0=0x401bc4bf CCOUNT=0x0020315b early=1
+early_takes=1 int 6 level=1 type=T int 15 level=3 type=T srcs int 16 level=5
+type=T srcs uart0[ raw=0x00007002 st=0x00000000 ena=0x00000001]
+```
+
+(one line). Bit 6 only is enabled and was taken early, so it is the reset-time
+match: CCOMPARE0 and CCOUNT both start at 0, and the pending bit survived
+until the first unmask. CCOMPARE1 and 2 (bits 15 and 16) show the same latch,
+never enabled. UART0's `raw` has bits 1, 12, 13 and 14 up with `st` 0, nothing
+the kernel enabled, so the console was not the source. The claim answered
+`IRQ_NONE` for the early take (CCOMPARE0 is CCOUNT + 2^30 less the arming's
+cycles, the as-far-off arming), which the kernel reports once. Both causes are
+fixed (section 6d); the emulator latches no match at reset, so
+`timer_init_armed` holds the write and the board run holds the bit.
 
 **E4, `bus_probe`.** What each bus accepts, from the part:
 

@@ -81,6 +81,10 @@ hal/xtensa-esp32/  # the plain ESP32 (two LX6 cores, no PSRAM), on the PRO CPU
                    # (the CPU clock, the crystal or the BBPLL at 80, 160 or
                    # 240 MHz, and the console) + ABI.md, the board facts.
                    # Reached by `make sos-smoke-esp32`
+hal/xtensa-esp32-spurious/ # the ESP32's HAL as a facade over itself (`e32hal`)
+                   # with a claim that reports the first interrupt it cannot
+                   # name; mapped as `hal` only for the `spurious` profile
+                   # key (`--prof spurious`), so no other image changes
 hal/*/board.toml   # each board's description, one complete file per HAL
                    # directory (the flat profile's too): the TOML an image is
                    # built against; tools/sosimage/src/board.saw states it

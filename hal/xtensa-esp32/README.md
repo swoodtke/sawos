@@ -171,17 +171,16 @@ SAWLANG_ROOT=/path/to/sawlang python3 tools/sos_runner.py --board esp32 \
     --emit-flash boot --out .build/e1-boot.bin
 ```
 
-and the same with each stage's case name. Each image is the smoke case's,
-linked without the emulator's exit (its stops end in a quiet loop instead).
-`--emit-flash` takes `--clock`, `--console`, `--prof` and `--hot` as the
-S3's does, with the values this board has: `rom`, `pll80`, `pll160` or
-`pll240` for `--clock` and `rom` for `--console`, `off` or `stamps` for
-`--prof`, and for `--hot` the default (`all`), `none`, `core` or groups joined
-by `-`. A clock key only moves the CPU in an image whose kernel calls
-`clock_init`, as the shipping kernel (`boot`) and `console_burst` do. It has
-no `--flash`: the
-header sets how the ROM reads the flash and no kernel code changes it, so the
-runner refuses the option by name.
+and the same with each stage's case name. Each image is the smoke case's, linked
+without the emulator's exit (its stops end in a quiet loop instead).
+`--emit-flash` takes `--clock`, `--console`, `--prof` and `--hot` as the S3's
+does, with the values this board has: `rom`, `pll80`, `pll160` or `pll240` for
+`--clock` and `rom` for `--console`, `off`, `stamps` or `spurious` (the claim's
+report, ABI.md §5d) for `--prof`, and for `--hot` the default (`all`), `none`,
+`core` or groups joined by `-`. A clock key only moves the CPU in an image whose
+kernel calls `clock_init`, as the shipping kernel (`boot`) and `console_burst`
+do. It has no `--flash`: the header sets how the ROM reads the flash and no
+kernel code changes it, so the runner refuses the option by name.
 
 ### Write and watch
 

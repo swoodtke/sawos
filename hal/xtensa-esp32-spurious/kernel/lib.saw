@@ -1,0 +1,275 @@
+//! The ESP32's HAL with a report of the first interrupt its claim could not
+//! name.
+//!
+//! A facade, not a fork: everything is the board's own HAL's
+//! (`../../xtensa-esp32/kernel/lib.saw`), re-exported from it as the module
+//! `e32hal`, except `irq_claim`, which asks `e32hal`'s and writes one line
+//! the first time it answers `IRQ_NONE`. The runner maps this directory as
+//! `hal` for the image built at the `spurious` profile key and no other, so
+//! every other image is the board's HAL as it stands
+//! (../../xtensa-esp32/ABI.md §5d).
+//!
+//! The line goes straight to the console's FIFO as the stops do, so it is
+//! written whoever holds the console claim.
+
+import e32hal
+
+public import e32hal.{
+    arch_name, arch_tag, cause_tag, clock_init, console_byte, console_reclaim,
+    core_id, core_init, CORES, cycle_count, DEVICE_GRANT_BASE,
+    DEVICE_GRANT_LEN, device_window_ok, entropy_boot_done, entropy_init,
+    entropy_sample, ENTRY_STACKS, entry_stacks_bottom, entry_stacks_top,
+    exit_fail, exit_pass, fault_console_stop, FLASH_DBUS, FLASH_IBUS,
+    FLASH_WINDOW_LEN, fp_not_held, fp_switch_in, fp_switch_out, fp_trap,
+    FRAME_BYTES, frame_init, GRANT_ROW_BUDGET, hold_core, idle_wakes,
+    image_link_base, intc_init, ipi_send, irq_complete, IRQ_IPI,
+    irq_line_valid, irq_mask, IRQ_NONE, irq_poll, irq_raise_selftest_line,
+    IRQ_TIMER, irq_unmask, is_interrupt, is_syscall, KERNEL_RAM_BASE,
+    kernel_slabs_end, kernel_slabs_start, kernel_stack_bottom,
+    kernel_stack_top, map_place, map_source_ok, map_target_ok, map_translates,
+    matrix_exhausted, MAX_GRANT_ROWS, MAX_HANDLES, MAX_ROOT_SEGMENTS,
+    memory_init, payload_end, payload_start, phys_to_virt, PROF_STAMPS,
+    prot_clear, prot_commit, prot_device, PROT_DOMAIN_SLOTS, PROT_GRAIN,
+    prot_isolated, prot_region, prot_replay_at_switch, prot_reset,
+    prot_switch, prot_update, RAM_BASE, RAM_TOP, region_table_end,
+    region_table_start, resume_frame, ROOT_LOAD_BASE, ROOT_REGION_TOP,
+    ROOT_STACK_LEN, rt_abort, rt_write, same_bytes, segment_bus_ok,
+    stack_pointer, start_core, stop_core, syscall_arg0, syscall_arg1,
+    syscall_arg2, syscall_handle, syscall_op, syscall_return,
+    THREAD_ID_GENERATION_BITS, THREAD_ID_INDEX_BITS, tick_set_deadline_ns,
+    timer_early_takes, timer_now_ns, timer_pending, timer_set_deadline_ns,
+    trap_pc, UNMAPPED_PROBE, USER_RAM_TOP, virt_to_phys, wait_for_irq,
+    windowed_call_refused,
+}
+
+// The native leaves the report reads the core with: the board's
+// (`../../xtensa-esp32/kernel/sink.c`) and the shared sink's.
+extern "C" {
+    func sos_ccount_read() -> UInt
+    func sos_ccompare0_read() -> UInt
+    func sos_interrupt_read() -> UInt
+    func sos_intenable_read() -> UInt
+    func sos_ps_read() -> UInt
+}
+
+/// The PRO CPU's matrix map registers begin here, source 0's, and the last
+/// source (`e32hal`'s numbers).
+static INTMATRIX_BASE: UInt = 0x3FF0_0104
+static INTMATRIX_MAX_SOURCE: UInt = 68
+
+/// CCOMPARE0's CPU interrupt, which the claim answers as the timer.
+static TIMER_CPU_INT: UInt = 6
+
+/// UART0's source and its registers' base, and TIMG0's four level sources and
+/// the registers they share.
+static UART0_SOURCE: UInt = 34
+static UART0_BASE: UInt = 0x3FF4_0000
+static TIMG0_FIRST_SOURCE: UInt = 14
+static TIMG0_LAST_SOURCE: UInt = 17
+static TIMG0_BASE: UInt = 0x3FF5_F000
+
+/// Whether the report has been made: it is made once. Written and read in the
+/// kernel under the kernel lock with interrupts masked.
+unsafe static var REPORTED: Bool = false
+
+// What each of the core's 32 interrupts is in this part's configuration, as
+// the sets of CPU interrupts of each level and type: any not in a level set
+// is level 1, and any not in a type set is level-triggered.
+static LEVEL2_SET: UInt32 = (1 << 19) | (1 << 20) | (1 << 21)
+static LEVEL3_SET: UInt32 = (1 << 11) | (1 << 15) | (1 << 22) | (1 << 23) |
+                            (1 << 27) | (1 << 29)
+static LEVEL4_SET: UInt32 = (1 << 24) | (1 << 25) | (1 << 28) | (1 << 30)
+static LEVEL5_SET: UInt32 = (1 << 16) | (1 << 26) | (1 << 31)
+static LEVEL7_SET: UInt32 = 1 << 14
+static EDGE_SET: UInt32 = (1 << 10) | (1 << 22) | (1 << 28) | (1 << 30)
+static TIMER_SET: UInt32 = (1 << 6) | (1 << 15) | (1 << 16)
+static SOFTWARE_SET: UInt32 = (1 << 7) | (1 << 29)
+
+/// Is CPU interrupt `n` in `set`?
+func in_set(set: UInt32, n: UInt) -> Bool {
+    ((set >> (n as UInt32)) & 1) != 0
+}
+
+/// CPU interrupt `n`'s level.
+func cpu_int_level(n: UInt) -> UInt {
+    if in_set(LEVEL2_SET, n) {
+        return 2
+    }
+    if in_set(LEVEL3_SET, n) {
+        return 3
+    }
+    if in_set(LEVEL4_SET, n) {
+        return 4
+    }
+    if in_set(LEVEL5_SET, n) {
+        return 5
+    }
+    if in_set(LEVEL7_SET, n) {
+        return 7
+    }
+    1
+}
+
+/// CPU interrupt `n`'s type as a letter: `E` edge-triggered, `T` a timer's,
+/// `S` software, `P` profiling (11), `N` the non-maskable interrupt (14) and
+/// otherwise `L`, level-triggered.
+func cpu_int_type(n: UInt) -> UInt8 {
+    if in_set(EDGE_SET, n) {
+        return 69
+    }
+    if in_set(TIMER_SET, n) {
+        return 84
+    }
+    if in_set(SOFTWARE_SET, n) {
+        return 83
+    }
+    if n == 11 {
+        return 80
+    }
+    if n == 14 {
+        return 78
+    }
+    76
+}
+
+/// Write a string to the console, byte at a time, allocating nothing.
+func put_str(s: String) unsafe {
+    var i = 0
+    while i < s.len() {
+        e32hal.console_byte(s.byte_at(i))
+        i += 1
+    }
+}
+
+/// A word as eight hex digits.
+func put_hex(v: UInt) unsafe {
+    var shift: Int = 28
+    while shift >= 0 {
+        let d = (v >> shift) & 0xF
+        let c = if d < 10 { d + 48 } else { d + 87 }
+        e32hal.console_byte(c as UInt8)
+        shift -= 4
+    }
+}
+
+/// An unsigned number in decimal.
+func put_dec(v: UInt) unsafe {
+    var scale: UInt = 1
+    while v / scale >= 10 {
+        scale = scale * 10
+    }
+    while scale != 0 {
+        e32hal.console_byte((48 + (v / scale) % 10) as UInt8)
+        scale = scale / 10
+    }
+}
+
+/// ` name=0xVALUE`.
+func put_word(name: String, v: UInt) unsafe {
+    put_str(" ")
+    put_str(name)
+    put_str("=0x")
+    put_hex(v)
+}
+
+/// ` name=0xVALUE` of the device register at `addr`.
+func put_reg(name: String, addr: UInt) unsafe {
+    put_word(name, UnsafeMemory<UInt32, Device>(addr).read() as UInt)
+}
+
+/// `[ raw=0x.. st=0x.. ena=0x..]`: UART0's interrupt registers.
+func put_uart0() unsafe {
+    put_str("[")
+    put_reg("raw", UART0_BASE + 0x04)
+    put_reg("st", UART0_BASE + 0x08)
+    put_reg("ena", UART0_BASE + 0x0C)
+    put_str("]")
+}
+
+/// A matrix source routed to a pending CPU interrupt: its number and, where
+/// the part exposes one, its raw status. UART0's and TIMG0's four level
+/// sources' (INT_ENA, INT_RAW and INT_ST at +0x98, +0x9C and +0xA0) are read;
+/// any other source is its number alone.
+func put_source(source: UInt) unsafe {
+    put_str(" ")
+    put_dec(source)
+    if source == UART0_SOURCE {
+        put_uart0()
+    } else if source >= TIMG0_FIRST_SOURCE && source <= TIMG0_LAST_SOURCE {
+        put_str("[")
+        put_reg("raw", TIMG0_BASE + 0x9C)
+        put_reg("st", TIMG0_BASE + 0xA0)
+        put_reg("ena", TIMG0_BASE + 0x98)
+        put_str("]")
+    }
+}
+
+/// One CPU interrupt pending at the claim: its number, level and type, and
+/// every matrix source routed to it. The tick's own, which unrouted sources
+/// park on, lists none.
+func put_cpu_int(cpuint: UInt) unsafe {
+    put_str(" int ")
+    put_dec(cpuint)
+    put_str(" level=")
+    put_dec(cpu_int_level(cpuint))
+    put_str(" type=")
+    e32hal.console_byte(cpu_int_type(cpuint))
+    if cpuint == TIMER_CPU_INT {
+        return
+    }
+    put_str(" srcs")
+    var source: UInt = 1
+    while source <= INTMATRIX_MAX_SOURCE {
+        let routed = UnsafeMemory<UInt32, Device>(
+            INTMATRIX_BASE + source * 4).read() as UInt
+        if routed == cpuint {
+            put_source(source)
+        }
+        source = source + 1
+    }
+}
+
+/// Write the line: INTERRUPT as the claim found it (`entered`), INTENABLE,
+/// PS.INTLEVEL, the comparator and the counter, whether this claim took an
+/// early timer interrupt and how many have been taken, each CPU interrupt
+/// pending at the claim (`put_cpu_int`), and UART0's interrupt registers
+/// whether or not anything is routed to it. Every interrupt the kernel
+/// enables enters at the one level-1 vector, so INTERRUPT is what says which
+/// was taken.
+func report_spurious(entered: UInt, early: Bool) unsafe {
+    put_str("SOS-E32: spurious claim:")
+    put_word("INTERRUPT", entered)
+    put_word("INTENABLE", sos_intenable_read())
+    put_word("PS.INTLEVEL", sos_ps_read() & 0xF)
+    put_word("CCOMPARE0", sos_ccompare0_read())
+    put_word("CCOUNT", sos_ccount_read())
+    put_str(" early=")
+    put_dec(if early { 1 } else { 0 })
+    put_str(" early_takes=")
+    put_dec(e32hal.timer_early_takes())
+    var cpuint: UInt = 0
+    while cpuint < 32 {
+        if ((entered >> cpuint) & 1) != 0 {
+            put_cpu_int(cpuint)
+        }
+        cpuint = cpuint + 1
+    }
+    put_str(" uart0")
+    put_uart0()
+    put_str("\n")
+}
+
+/// Which line is being serviced, or `IRQ_NONE`: the board's claim, and the
+/// first time it finds no line, the report. INTERRUPT is read before the
+/// claim, which drops the timer's pending bit when it takes an early timer
+/// interrupt.
+public func irq_claim(cause: UInt) unsafe -> UInt {
+    let entered = sos_interrupt_read()
+    let early_before = e32hal.timer_early_takes()
+    let line = e32hal.irq_claim(cause)
+    if line == e32hal.IRQ_NONE && not REPORTED {
+        REPORTED = true
+        report_spurious(entered, e32hal.timer_early_takes() != early_before)
+    }
+    line
+}

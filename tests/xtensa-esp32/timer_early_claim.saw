@@ -1,0 +1,47 @@
+// An early comparator interrupt, claimed, is the timer's.
+//
+// Built with the `test-far` clock key, whose farthest CCOMPARE0 lead is 1,024
+// cycles, against a deadline of 4 milliseconds, as `timer_far` is: the
+// comparator fires long before the deadline is reached. This one takes that
+// interrupt the way the trap path does, through `irq_claim`, and asserts the
+// claim answers `IRQ_TIMER` for it with the deadline still ahead. The kernel
+// services that as a timer fire with nothing due and programs the next
+// deadline; an answer of `IRQ_NONE` would be counted and reported as a
+// spurious interrupt (`kcore`'s `service_claimed_line`).
+//
+// The claim is asked in a loop, as the idle path asks, until the comparator's
+// interrupt is pending: it answers `IRQ_NONE` while nothing is. It runs on the
+// instruction-counted clock, where the 4 milliseconds are far longer than the
+// lead and no host speed moves either.
+
+import kcore.{console}
+import hal
+
+/// 4 milliseconds, about 150 of the key's leads.
+static DEADLINE_AHEAD_NS: UInt64 = 4_000_000
+
+/// The cause word of a level-1 interrupt (EXCCAUSE 4).
+static CAUSE_LEVEL1: UInt = 4
+
+@export("kmain")
+func kmain() unsafe {
+    hal.clock_init()
+    let uart = console()
+    uart.write_str("SOS early: begin\n")
+    hal.intc_init()
+    hal.timer_set_deadline_ns(hal.timer_now_ns() + DEADLINE_AHEAD_NS)
+    var line = hal.IRQ_NONE
+    while line == hal.IRQ_NONE {
+        line = hal.irq_claim(CAUSE_LEVEL1)
+    }
+    if line != hal.IRQ_TIMER {
+        uart.write_str("SOS early: FAIL the claim named another line\n")
+        hal.exit_fail(1)
+    }
+    if hal.timer_early_takes() == 0 || hal.timer_pending() {
+        uart.write_str("SOS early: FAIL the claim found no early interrupt\n")
+        hal.exit_fail(2)
+    }
+    uart.write_str("SOS early: an early comparator interrupt is the timer's\n")
+    hal.exit_pass()
+}

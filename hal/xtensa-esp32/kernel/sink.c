@@ -116,3 +116,31 @@ void kernel_fault(u32 vector, u32 cause, u32 epc1, u32 vaddr, u32 depc) {
 void sos_ccompare0_write(u32 value) {
     __asm__ volatile("wsr %0, ccompare0\n rsync" :: "a"(value) : "memory");
 }
+
+// ---- the spurious claim's report --------------------------------------------
+//
+// C because: special registers (reason 1). The `spurious` profile key's report
+// reads the comparator, INTENABLE and PS, and the harness that exercises the
+// report raises a software interrupt through INTSET.
+
+u32 sos_ccompare0_read(void) {
+    u32 v;
+    __asm__ volatile("rsr %0, ccompare0" : "=a"(v));
+    return v;
+}
+
+u32 sos_intenable_read(void) {
+    u32 v;
+    __asm__ volatile("rsr %0, intenable" : "=a"(v));
+    return v;
+}
+
+u32 sos_ps_read(void) {
+    u32 v;
+    __asm__ volatile("rsr %0, ps" : "=a"(v));
+    return v;
+}
+
+void sos_intset_write(u32 mask) {
+    __asm__ volatile("wsr %0, intset\n rsync" :: "a"(mask) : "memory");
+}

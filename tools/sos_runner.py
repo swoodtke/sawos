@@ -1479,6 +1479,10 @@ CORE_CASES_S3 = [
 E32_SMOKE = [
     # boot, trap entry and the syscall gate: the harness kernels
     "boot", "trap_fault", "umode_syscall", "root_server_boot",
+    # the report of a claim that finds no line, on and off, and the boot with
+    # it on
+    "spurious_claim", "spurious_quiet", "root_server_boot_spurious",
+    "timer_early_claim", "timer_init_armed",
     # the timer, whose tick and every deadline are CCOMPARE0, and its two
     # recoveries: a deadline far away, and one behind
     "timer_tick", "timer_masked_in_kernel", "preempt_tick", "thread_preempt",
@@ -24792,7 +24796,15 @@ def _esp32_module_paths(key):
     `key[6]`."""
     hal_dir = os.path.join(HAL_DIR, "xtensa-esp32")
     keys_dir = os.path.join(hal_dir, "keys")
-    return [CORE_MODULE, f"hal={os.path.join(hal_dir, 'kernel')}",
+    # The `spurious` profile key's `hal` is the facade over the board's, which
+    # is then the module `e32hal`; every other key maps the board's as `hal`
+    # and nothing else.
+    spurious = key[6] == "spurious"
+    hal = (os.path.join(HAL_DIR, "xtensa-esp32-spurious", "kernel")
+           if spurious else os.path.join(hal_dir, "kernel"))
+    return [CORE_MODULE, f"hal={hal}",
+            *([f"e32hal={os.path.join(hal_dir, 'kernel')}"] if spurious
+              else []),
             f"xtcore={os.path.join(XTENSA_COMMON_DIR, 'kernel')}",
             tc().module_path_arg("imgformat"), SOSRT_MODULE, SOSABI_MODULE,
             f"e32clock={os.path.join(keys_dir, 'clock-' + key[0])}",
@@ -30298,6 +30310,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     if esp32:
         process_cases.append(dict(by_name["pipe_pingpong"], name="iram_full",
                                   hot="all", iram_hot=True))
+        # The same boot with the claim's report on: the emulator takes no
+        # interrupt the claim cannot name, so it prints what it does without.
+        process_cases.append(dict(by_name["root_server_boot"],
+                                  name="root_server_boot_spurious",
+                                  prof="spurious"))
     # Board stage P8, the PSRAM's word atomics under stress (ABI.md §17g):
     # four threads of root race `s32c1i` increments on PSRAM words, on lines
     # of their own and on one shared line, under a 1 ms tick
@@ -30504,6 +30521,68 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 "clock": "test-behind", "icount": True,
                 "expect_out": [rom, "SOS behind: begin",
                                "SOS behind: the comparator fired",
+                               halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # An early comparator interrupt, claimed as the trap path
+                # claims it, is the timer's with the deadline still ahead:
+                # answered `IRQ_NONE` it would be the kernel's "spurious
+                # interrupt". On the instruction-counted clock.
+                "name": "timer_early_claim",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "timer_early_claim.saw"),
+                "clock": "test-far", "icount": True,
+                "expect_out": [rom, "SOS early: begin",
+                               "SOS early: an early comparator interrupt is "
+                               "the timer's", halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # `intc_init` writes CCOMPARE0 before it enables CPU
+                # interrupt 6: the part latches a match at reset (both
+                # registers start at 0) that stays pending until CCOMPARE0 is
+                # written. The emulator latches none, so this holds the write.
+                "name": "timer_init_armed",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "timer_init_armed.saw"),
+                "expect_out": [rom, "SOS armed: begin",
+                               "SOS armed: CCOMPARE0 is ahead of CCOUNT",
+                               halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # The claim's report of an interrupt it cannot name, under
+                # the `spurious` profile key: a software interrupt nothing is
+                # routed to, claimed twice, written once. INTERRUPT and
+                # INTENABLE are the core's own and the claim runs at INTLEVEL
+                # 15; the counters and the UART's registers are not asserted.
+                # The line ends at its closing bracket, and the second
+                # claim's silence is the marker after the first's following
+                # it at once.
+                "name": "spurious_claim",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "spurious_claim.saw"),
+                "prof": "spurious",
+                "expect_out": [rom, "SOS spurious: begin",
+                               "SOS-E32: spurious claim: INTERRUPT=0x00000080 "
+                               "INTENABLE=0x000000c0 PS.INTLEVEL=0x0000000f ",
+                               " early=0 early_takes=0 int 7 level=1 "
+                               "type=S srcs uart0[ raw=0x",
+                               "]\nSOS spurious: first claim done\n"
+                               "SOS spurious: second claim done\n",
+                               halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # The same kernel at the default key writes nothing: its
+                # first line follows the begin line.
+                "name": "spurious_quiet",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "spurious_claim.saw"),
+                "expect_out": [rom, "SOS spurious: begin\n"
+                               "SOS spurious: first claim done\n"
+                               "SOS spurious: second claim done\n",
                                halt_pass],
                 "expect_clean_exit": True,
             },
@@ -31038,8 +31117,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     firsts = {}
     for key in keys_used:
         # A harness clock key is no value of the board's clock key, so a
-        # board description is not held to a profile that maps one.
-        if key[0] in harness_clocks or all(
+        # board description is not held to a profile that maps one, nor to
+        # the ESP32's `spurious` key's, whose `hal` is a facade over the
+        # board's.
+        if key[0] in harness_clocks or (esp32 and key[6] == "spurious") or all(
                 c.get("expect_build_error") for c in built
                 if variant(c) == key):
             continue
@@ -32814,7 +32895,8 @@ def main():
     parser.add_argument("--prof", metavar="KEY",
                         help="with --emit-flash: the profile key the image "
                              "is built with, in place of the case's own "
-                             "(`off`, the default, or `stamps`; "
+                             "(`off`, the default, `stamps`, or on the ESP32 "
+                             "`spurious`; "
                              "hal/xtensa-esp32s3/ABI.md §14j)")
     parser.add_argument("--hot", metavar="VALUE",
                         help="with --emit-flash: the hot key the image is "

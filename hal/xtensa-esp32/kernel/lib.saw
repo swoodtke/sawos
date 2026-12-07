@@ -65,7 +65,7 @@ public import xtcore.{
 // rules it answers with its own windows, and the matrix it gives its own base
 // and its timer's CPU interrupt.
 import xtcore.{
-    cpu_int_clear, cpu_int_enable, matrix_pending, matrix_pending_line,
+    cpu_int_enable, matrix_pending, matrix_pending_line,
     matrix_reset, matrix_unmask, same_bytes_in, segment_bus_ok_in,
 }
 
@@ -808,11 +808,20 @@ static_assert(IRQ_TIMER > INTMATRIX_MAX_SOURCE,
 /// It also undoes the mask ROM's own routing, so the kernel starts from a
 /// matrix it wrote all of, and no line holds a CPU interrupt.
 ///
+/// CCOMPARE0 is written before CPU interrupt 6 is enabled. It and CCOUNT both
+/// start at 0, so the part latches a match at reset, and the pending bit stays
+/// up until CCOMPARE0 is written (INTCLEAR does not reach it): enabled first,
+/// that stale bit is taken at the first unmask as an interrupt nothing asked
+/// for. The write arms the comparator as far off as it goes, as every
+/// deadline's arming does before a deadline is programmed. CPU interrupts 15
+/// and 16 (CCOMPARE1 and 2) hold the same stale bit and are never enabled, so
+/// they are left alone.
+///
 /// No preemption point: one store per source, once, at boot, before anything
 /// can be pending.
 public func intc_init() unsafe {
     matrix_reset(INTMATRIX_BASE, INTMATRIX_MAX_SOURCE)
-    cpu_int_clear(TIMER_CPU_INT_BIT)
+    arm_deadline()
     cpu_int_enable(TIMER_CPU_INT)
 }
 
@@ -826,15 +835,19 @@ public func irq_unmask(line: UInt) unsafe {
 /// Which line is being serviced, or `IRQ_NONE`.
 ///
 /// The cause word says only "a level-1 interrupt"; INTERRUPT says which. The
-/// timer is asked first, by its own CPU interrupt: due, it is the line; early,
-/// it is armed again, which also drops its pending bit, and the device lines
-/// are asked next.
+/// timer is asked first, by its own CPU interrupt, and is the line whether or
+/// not its deadline is reached: the comparator's own interrupt is the timer's,
+/// and an early one is armed again, which also drops its pending bit, and
+/// serviced as a fire with nothing due (`on_timer_interrupt` asks the clock
+/// for what is, and programs the next deadline). Answering `IRQ_NONE` for it
+/// would be counted and reported as a spurious interrupt. The device lines are
+/// asked next.
 public func irq_claim(cause: UInt) unsafe -> UInt {
     if (matrix_pending() & TIMER_CPU_INT_BIT) != 0 {
-        if timer_due() {
-            return IRQ_TIMER
+        if not timer_due() {
+            early_take()
         }
-        early_take()
+        return IRQ_TIMER
     }
     matrix_pending_line(INTMATRIX_BASE, INTMATRIX_MAX_SOURCE, TIMER_CPU_INT_BIT)
 }
