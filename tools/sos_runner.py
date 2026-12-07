@@ -1525,11 +1525,13 @@ E32_SMOKE = [
     "timer_tick_pll80", "timer_tick_pll160", "timer_tick_pll240",
     "timer_far_pll80", "timer_far_pll160", "timer_far_pll240",
     "timer_rates_pll80", "timer_rates_pll160", "timer_rates_pll240",
+    "timer_arm_stamps_pll80", "timer_arm_stamps_pll160",
+    "timer_arm_stamps_pll240",
     # the board stages' probes (README "First run on a board"): the buses'
     # refusals, the flash cache's geometry, the flash's clock and a counted
     # console burst; the emulator runs each to its halt line
     "bus_probe", "cache_probe", "flash_clock", "console_burst",
-    "timer_rates",
+    "timer_rates", "timer_arm_stamps", "timer_counts",
     # and the cycle profile of an IPC round trip, built for the board alone
     "ipc_profile",
     # the ISA checks, each held to a fixture it must refuse
@@ -30462,6 +30464,38 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 "expect_clean_exit": True,
             },
             {
+                # Where one arming call's cycles go: the HAL's own
+                # `timer_set_deadline_ns`, stamped at each stage by the
+                # `stamps` profile key, and the stages' cycles printed per
+                # call (`tests/xtensa-esp32/timer_arm_stamps.saw`). Built at
+                # `timer_far`'s clock key. The numbers are the part's: the
+                # case asserts the lines' shape and not their values.
+                "name": "timer_arm_stamps",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "timer_arm_stamps.saw"),
+                "clock": "test-far", "prof": "stamps", "icount": True,
+                "expect_out": [rom, "SOS armstamps: begin",
+                               "SOS armstamps: cycles per count=",
+                               "SOS armstamps: call 0 counts=",
+                               "SOS armstamps: call 5 counts=",
+                               "SOS armstamps: rounding the deadline stayed "
+                               "within",
+                               "SOS armstamps: done", halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
+                # The HAL's rounding of a deadline to TIMG0's counts against
+                # the runtime's 64-bit division, over the rule's edges and
+                # pseudo-random times (`tests/xtensa-esp32/timer_counts.saw`).
+                "name": "timer_counts",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "timer_counts.saw"),
+                "expect_out": [rom, "SOS counts: begin",
+                               "SOS counts: every time rounded as the "
+                               "reference does", halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
                 # A deadline already past fires though the comparator's first
                 # write lands behind the counter. 20 boots.
                 "name": "timer_behind",
@@ -30747,6 +30781,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 dict(e32_by_name["timer_rates"], name=f"timer_rates_{pll}",
                      clock=far_pll,
                      expect_out=e32_after_rom(e32_by_name["timer_rates"],
+                                              clock_lines)),
+                dict(e32_by_name["timer_arm_stamps"],
+                     name=f"timer_arm_stamps_{pll}", clock=far_pll,
+                     expect_out=e32_after_rom(e32_by_name["timer_arm_stamps"],
                                               clock_lines)),
             ]
     cases = kernel_cases + process_cases

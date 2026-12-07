@@ -1,0 +1,108 @@
+// Where the cycles of one arming call go (hal/xtensa-esp32/ABI.md section 7,
+// E2): the HAL's own `timer_set_deadline_ns`, built with the `prof` key's
+// `stamps` value, which has it keep CCOUNT at each stage of its latest call
+// and TIMG0's count just outside the first and last stage.
+//
+// The call is made `CALLS` times with a deadline far past any lead, as
+// `timer_rates` does, and each call prints the cycles between consecutive
+// stages, the whole call's, and the TIMG0 counts across it. The first call
+// runs flash code that has never run, every line a fill, and the rest run it
+// from the cache. The calls are made with interrupts off, so the stamps are
+// the call's own.
+//
+// The numbers are the part's. The emulator runs the image to its halt line
+// with whatever its clocks give; the case is built for the board with
+// `--emit-flash` and asserts nothing about them.
+
+import kcore.{console}
+import hal
+import e32clock
+
+/// How many calls are made, and how far ahead the deadline each arms is: ten
+/// milliseconds, past any lead.
+static CALLS: UInt = 6
+static FAR_NS: UInt64 = 10_000_000
+
+/// The most cycles a warm call may spend turning the deadline into counts,
+/// and the most any stage of any call may take: a stamp the call did not take
+/// leaves its stage reading the wrap of a subtraction, billions of cycles.
+static COUNTS_MAX: UInt = 2000
+static STAGE_MAX: UInt = 1_000_000
+
+func say(text: String) {
+    console().write_str(text)
+}
+
+func number(n: UInt) {
+    console().write_dec(n)
+}
+
+/// The cycles from stage `from` to stage `to` of the latest call.
+func between(from: Int, to: Int) unsafe -> UInt {
+    UInt.from(truncating: hal.timer_stamp_cycles(to)
+                          &- hal.timer_stamp_cycles(from))
+}
+
+/// One stage's field: its name and the cycles since the stage before. The
+/// answer is whether the stage is a plausible length.
+func stage(name: String, from: Int, to: Int) unsafe -> Bool {
+    say(" ")
+    say(name)
+    say("=")
+    let cycles = between(from, to)
+    number(cycles)
+    cycles <= STAGE_MAX
+}
+
+/// The latest call's line, and whether every stage of it is a plausible
+/// length.
+func report(i: UInt) unsafe -> Bool {
+    say("SOS armstamps: call ")
+    number(i)
+    let a = stage("counts", hal.TIMER_STAMP_ENTRY, hal.TIMER_STAMP_COUNTS)
+    let b = stage("now", hal.TIMER_STAMP_COUNTS, hal.TIMER_STAMP_NOW)
+    let c = stage("lead", hal.TIMER_STAMP_NOW, hal.TIMER_STAMP_LEAD)
+    let d = stage("arm", hal.TIMER_STAMP_LEAD, hal.TIMER_STAMP_ARM)
+    let e = stage("exit", hal.TIMER_STAMP_ARM, hal.TIMER_STAMP_EXIT)
+    let f = stage("total", hal.TIMER_STAMP_ENTRY, hal.TIMER_STAMP_EXIT)
+    say(" timg0=")
+    number(UInt.from(truncating: hal.timer_stamp_counts(1)
+                                 - hal.timer_stamp_counts(0)))
+    say("\n")
+    a && b && c && d && e && f
+}
+
+@export("kmain")
+func kmain() unsafe {
+    hal.clock_init()
+    say("SOS armstamps: begin\n")
+    say("SOS armstamps: cycles per count=")
+    number(e32clock.CYCLES_PER_COUNT)
+    say("\n")
+    var i: UInt = 0
+    var ordered = true
+    while i < CALLS {
+        hal.timer_set_deadline_ns(hal.timer_now_ns() + FAR_NS)
+        if not report(i) {
+            ordered = false
+        }
+        i += 1
+    }
+    if not ordered {
+        say("SOS armstamps: a stage of the call was not stamped in order\n")
+        hal.exit_fail(2)
+    }
+    // The last call is warm. A deadline rounded with the runtime's 64-bit
+    // division is thousands of cycles in this one stage.
+    if between(hal.TIMER_STAMP_ENTRY, hal.TIMER_STAMP_COUNTS) > COUNTS_MAX {
+        say("SOS armstamps: rounding the deadline took more than ")
+        number(COUNTS_MAX)
+        say(" cycles\n")
+        hal.exit_fail(1)
+    }
+    say("SOS armstamps: rounding the deadline stayed within ")
+    number(COUNTS_MAX)
+    say(" cycles\n")
+    say("SOS armstamps: done\n")
+    hal.exit_pass()
+}

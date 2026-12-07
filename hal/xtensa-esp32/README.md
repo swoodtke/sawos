@@ -274,6 +274,14 @@ halt pass`:
   handshake with its polls, `ns_to_counts`' division, `lead_cycles` and one
   `arm`, each printed as CCOUNT cycles and TIMG0 counts. It ends `SOS-E32:
   halt pass`.
+- `timer_arm_stamps`, built at `test-far` with `--prof stamps` (its own case
+  key): the HAL's own `timer_set_deadline_ns`, six calls, each printing the
+  CCOUNT cycles between the stages of the call (`counts`, `now`, `lead`,
+  `arm`, `exit`, `total`) and the TIMG0 counts across it. It then checks that
+  the warm call's `counts` stage is under 2,000 cycles and ends `SOS-E32:
+  halt pass`. The first call's flash code is cold. `timer_counts` is its
+  neighbour that needs no board: the HAL's rounding of a deadline to counts
+  against the 64-bit division.
 - `umode_syscall`: `SOS M1: entering U-mode`, `SOS: console handover`,
   `SOS-U`.
 - `external_irq`: `SOS M2: interrupt controller bring-up on xtensa (ESP32)`,
@@ -451,7 +459,8 @@ For each key, write each image in turn and read its capture:
 - `timer_rates_pllN`: the key's line, then E2's `timer_rates` lines at the
   key. `cycles per 1000 counts` is the key's 4000, 8000 or 12000, and `key
   divider=4 ns per count=50 cycles per count=` 4, 8 or 12, `max lead=` 2048,
-  4096 or 6144. The arming call's cycles (E2: about 8,100 warm at 40 MHz) and
+  4096 or 6144. The arming span's cycles (E2: about 4,500 warm at 40 MHz, about
+  500 of them the kernel's call) and
   the cycles from the write to the pending bit are the part's, to be read
   against the key's rate.
 - `timer_far_pllN`: the key's line, then `SOS far: begin`, the lines of

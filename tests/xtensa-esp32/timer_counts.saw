@@ -1,0 +1,98 @@
+// The HAL's rounding of a deadline to TIMG0's counts (`hal.ns_to_counts`)
+// against the same sum done with the runtime's 64-bit division, over the
+// edges of the rule and a few hundred pseudo-random times of every width.
+//
+// A deadline rounds up, so it never fires early; the kernel's "never"
+// deadline, `UInt64.max`, saturates at the farthest count instead of
+// overflowing the rounding. The HAL divides in 16-bit digits; this image's
+// reference is the plain 64-bit division, which the HAL's arming path leaves
+// alone for its cycles.
+
+import kcore.{console}
+import hal
+import e32clock
+
+/// How many pseudo-random times are tried, and the generator's seed.
+static RANDOM_TIMES: UInt = 400
+static SEED: UInt64 = 0x9E37_79B9_7F4A_7C15
+
+func say(text: String) {
+    console().write_str(text)
+}
+
+func number(n: UInt) {
+    console().write_dec(n)
+}
+
+/// The rule, stated with the 64-bit division.
+func reference(ns: UInt64) -> UInt64 {
+    if ns > UInt64.max - (e32clock.NS_PER_COUNT - 1) {
+        return UInt64.max / e32clock.NS_PER_COUNT
+    }
+    (ns + (e32clock.NS_PER_COUNT - 1)) / e32clock.NS_PER_COUNT
+}
+
+/// The times that count the rule's own edges: around each multiple of a count
+/// at the word boundaries, and next to the saturating guard.
+func edges(i: UInt) -> UInt64 {
+    let n = e32clock.NS_PER_COUNT
+    let anchors: [UInt64; 8] = [
+        0, n, 1 << 16, 1 << 32, (1 << 32) * n, 1 << 48, 1 << 63,
+        UInt64.max - n,
+    ]
+    let base = anchors[Int.from(truncating: i / 5)]
+    let offset = i % 5
+    if offset == 0 { base } else if offset == 1 { base &+ 1 }
+    else if offset == 2 { base &+ (n - 1) } else if offset == 3 { base &+ n }
+    else { base &+ (n + 1) }
+}
+
+/// One step of xorshift, the generator of the random times.
+func next(x: UInt64) -> UInt64 {
+    var v = x
+    v = v ^ (v << 13)
+    v = v ^ (v >> 7)
+    v ^ (v << 17)
+}
+
+/// Tries `ns`, counting a disagreement and saying which.
+func check(ns: UInt64, wrong: UInt) -> UInt {
+    if hal.ns_to_counts(ns) == reference(ns) {
+        return wrong
+    }
+    say("SOS counts: mismatch at ")
+    console().write_hex(UInt.from(truncating: ns >> 32))
+    say(" ")
+    console().write_hex(UInt.from(truncating: ns))
+    say("\n")
+    wrong + 1
+}
+
+@export("kmain")
+func kmain() unsafe {
+    hal.clock_init()
+    say("SOS counts: begin\n")
+    var wrong: UInt = 0
+    var i: UInt = 0
+    while i < 40 {
+        wrong = check(edges(i), wrong)
+        i += 1
+    }
+    var x = SEED
+    i = 0
+    while i < RANDOM_TIMES {
+        x = next(x)
+        // Every width: the top bits are shifted away by a count that cycles
+        // through the 64.
+        wrong = check(x >> (i % 64), wrong)
+        i += 1
+    }
+    if wrong == 0 {
+        say("SOS counts: every time rounded as the reference does\n")
+        hal.exit_pass()
+    }
+    say("SOS counts: times that rounded otherwise: ")
+    number(wrong)
+    say("\n")
+    hal.exit_fail(1)
+}

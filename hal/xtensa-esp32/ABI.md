@@ -174,19 +174,19 @@ differences within one speed; the crystal's estimate, the slow and fast clock
 sources and the 8 MHz oscillator (`rtc_clk_init.c:72-137`); and the APLL.
 
 **The timer under a PLL key.** TIMG0's prescaler is 4, so its count is 20 MHz
-and `NS_PER_COUNT` is 50 at every key; CCOUNT runs 4, 8 or 12 cycles to a
-count. `MAX_LEAD_CYCLES` is 2^30 at every key, which is 13.4, 6.7 and 4.5 s,
-inside CCOUNT's wrap (53.7, 26.8 and 17.9 s); `MIN_LEAD_CYCLES` is 256, and
-`arm`'s loop doubles a lead that landed behind the counter, so a cache fill
-between its two reads (a fill takes the flash's time, which is more CPU
-cycles the faster the CPU) costs a second write and no more. The arming call
-(`timer_set_deadline_ns`) took about 8,100 CCOUNT cycles at 40 MHz (section
-7, E2); `timer_far`'s 4 ms deadline is 320,000, 640,000 and 960,000 cycles
-at the three speeds, so it stays far past the arming whether the arming
-costs cycles or time (0.2 ms, or 0.38 ms cold, is at most 91,200 cycles at 240
-MHz). The harness keys `test-far-pll80`, `-pll160` and `-pll240` are the
-three keys with `MAX_LEAD_CYCLES` cut to 512 counts, 25.6 us, as `test-far`
-does at the crystal.
+and `NS_PER_COUNT` is 50 at every key; CCOUNT runs 4, 8 or 12 cycles to a count.
+`MAX_LEAD_CYCLES` is 2^30 at every key, which is 13.4, 6.7 and 4.5 s, inside
+CCOUNT's wrap (53.7, 26.8 and 17.9 s); `MIN_LEAD_CYCLES` is 256, and `arm`'s
+loop doubles a lead that landed behind the counter, so a cache fill between its
+two reads (a fill takes the flash's time, which is more CPU cycles the faster
+the CPU) costs a second write and no more. The arming call
+(`timer_set_deadline_ns`) takes about 500 CCOUNT cycles warm on the part
+(section 7, E2); `timer_far`'s 4 ms deadline is 320,000, 640,000 and 960,000
+cycles at the three speeds, so it stays far past the arming whether the arming
+costs cycles or time (even `timer_rates`' whole arming span, 0.2 ms warm and
+0.38 ms cold at 40 MHz, is at most 91,200 cycles at 240 MHz). The harness keys
+`test-far-pll80`, `-pll160` and `-pll240` are the three keys with
+`MAX_LEAD_CYCLES` cut to 512 counts, 25.6 us, as `test-far` does at the crystal.
 
 **What else moves.** The flash's clock is APB's: SPI0's `CLOCK` divides it by
 2 (E6, 0x0000_1001), so under a PLL key the flash runs at 40 MHz, the rate the
@@ -535,16 +535,41 @@ watchdog reset it.
 cycles TIMG0 counted 9,999,853: 2000 cycles per 1000 counts, the key's
 `CYCLES_PER_COUNT` of 2, and CCOUNT runs at 40 MHz at `rom`. Armed far ahead,
 CCOMPARE0 raised bit 6 about 9,260 cycles (4,640 counts) after the arming call
-began, none timing out. The arming call itself, `timer_set_deadline_ns`, took
-15,058 CCOUNT cycles the first time and 8,100 to 8,160 each time after: about
-0.2 ms warm and 0.38 ms cold at 40 MHz. Timed alone and warm, the call's parts
+began, none timing out. `timer_rates`' arming span, the call with the test's own
+arithmetic around it, took 15,058 CCOUNT cycles the first time and 8,100 to
+8,160 each time after: about 0.2 ms warm and 0.38 ms cold at 40 MHz. Of the
+warm span, about 4,100 cycles were `timer_set_deadline_ns` itself
+(`timer_arm_stamps` on the part, below) and about 4,000 the test's arithmetic,
+which stays. Timed alone and warm, the call's parts
 are small: one `timer_now_ns` 135 cycles (its T0UPDATE handshake 57, one poll),
-`ns_to_counts` 33, `lead_cycles` 38 and `arm` 71, a few hundred cycles together;
-the rest of the warm call's cycles are not attributed to a piece, and they are
-the same at every clock key (E10). A deadline nearer than the arming takes is
-due before the first wait, so `timer_far` sets its deadline 4 milliseconds
-ahead. On the part it passes: 94 early interrupts, each delivering nothing,
-before the clock reached the deadline.
+`lead_cycles` 38 and `arm` 71, a few hundred cycles together. `ns_to_counts`
+timed 33 there, but that copy's input was a constant the compiler folded.
+
+The rest of the warm call was the 64-bit division in `ns_to_counts`: the
+deadline in nanoseconds over `NS_PER_COUNT`. The compiler cannot fold it for a
+variable deadline, and it becomes `__udivdi3`, which the runtime does as
+`std.builtins.integer.divided`, a loop of 64 shift-and-subtract steps of about
+forty instructions each (the disassembly of `timer_set_deadline_ns` shows
+`callx0` to `__udivdi3` with `movi.n a4, 50`, and `divided` begins its loop at
+`movi.n a10, 64`). That is some 2,700 instructions; on the part the call's
+`counts` stage, the division, took about 3,830 of the call's 4,115 warm cycles,
+at `rom` and at `pll80` alike, and being instructions it costs the same at every
+clock key (E10). No wait on the bus or the latch is in it. The HAL's own
+functions stamped behind the `stamps` profile key (`timer_arm_stamps`, which
+reads CCOUNT at each stage of `timer_set_deadline_ns` and TIMG0's count outside
+them) show it on the emulator's instruction-counted clock: the call's `counts`
+stage was 3,500 cycles of a 3,690 total, `now` 55, `lead` 13, `arm` 100. The
+division is now `divide_by_digit`, a long division in 16-bit digits that uses
+the core's 32-bit divide (`NS_PER_COUNT` is held under 65,536 by a
+`static_assert`), and the stage is 164 cycles under the same clock. On the part
+the stage is about 210 cycles and the whole call about 498, warm, at `rom` and
+at `pll80` (`timer_arm_stamps`); `timer_counts` holds its rounding to the 64-bit
+division's over the rule's edges and pseudo-random times. The rounding's sum
+adds the count's length less one, so a deadline of exactly `UInt64.max - 49` ns,
+which the saturating guard passes, no longer overflows it. A deadline nearer
+than the arming takes is due before the first wait, so `timer_far` sets its
+deadline 4 milliseconds ahead. On the part it passes: 94 early interrupts, each
+delivering nothing, before the clock reached the deadline.
 
 **E3, `root_server_boot`, `image_held`.** Processes run in place from their
 slots, with their read-only data read through the data window.

@@ -563,14 +563,41 @@ func early_take() unsafe {
     arm_deadline()
 }
 
+/// Bits in one digit of `divide_by_digit`'s long division.
+static DIGIT_BITS: Int = 16
+
+/// `n` over `d`, rounded down, as a long division in 16-bit digits: each step
+/// divides the remainder below `d` followed by the next digit of `n`, which
+/// fits a word, so the divide is the core's own 32-bit instruction. A 64-bit
+/// `/` is the runtime's bit-at-a-time loop, thousands of cycles for the
+/// 64 steps, which an arming call would pay on every tick.
+func divide_by_digit(n: UInt64, d: UInt32) -> UInt64 {
+    var rest: UInt32 = 0
+    var quotient: UInt64 = 0
+    var shift = 64 - DIGIT_BITS
+    while shift >= 0 {
+        let digit = UInt32.from(truncating: (n >> shift) & 0xFFFF)
+        let step = (rest << DIGIT_BITS) | digit
+        let part = step / d
+        rest = step - part * d
+        quotient = (quotient << DIGIT_BITS) | (part as UInt64)
+        shift -= DIGIT_BITS
+    }
+    quotient
+}
+
+static_assert(e32clock.NS_PER_COUNT > 0 && e32clock.NS_PER_COUNT <= 0xFFFF,
+              "a count's length in nanoseconds is one digit of the division")
+
 /// Round a nanosecond time up to a whole count: a deadline must never fire
 /// early. The saturating guard keeps the kernel's "never" deadline
 /// representable, since rounding `UInt64.max` up would overflow.
-func ns_to_counts(ns: UInt64) -> UInt64 {
+public func ns_to_counts(ns: UInt64) -> UInt64 {
+    let per_count = UInt32.from(truncating: e32clock.NS_PER_COUNT)
     if ns > UInt64.max - (e32clock.NS_PER_COUNT - 1) {
         return UInt64.max / e32clock.NS_PER_COUNT
     }
-    (ns + e32clock.NS_PER_COUNT - 1) / e32clock.NS_PER_COUNT
+    divide_by_digit(ns + (e32clock.NS_PER_COUNT - 1), per_count)
 }
 
 /// The deadline the kernel last programmed, as a TIMG0 count, and whether it
@@ -625,8 +652,12 @@ func arm_deadline() unsafe {
         return
     }
     let now = Timg().now()
+    timer_stamp(TIMER_STAMP_NOW)
     let left = if DEADLINE > now { DEADLINE - now } else { 0 }
-    arm(lead_cycles(left))
+    let lead = lead_cycles(left)
+    timer_stamp(TIMER_STAMP_LEAD)
+    arm(lead)
+    timer_stamp(TIMER_STAMP_ARM)
 }
 
 /// This machine's monotonic time in nanoseconds since the counter started
@@ -646,9 +677,58 @@ public func timer_now_ns() unsafe -> UInt64 {
 /// The delivery path (CPU interrupt 6's enable) is `intc_init`'s, up before
 /// anything arms a deadline.
 public func timer_set_deadline_ns(at_ns: UInt64) unsafe {
+    if PROF_STAMPS {
+        TIMER_COUNTS[0] = Timg().now()
+    }
+    timer_stamp(TIMER_STAMP_ENTRY)
     DEADLINE = ns_to_counts(at_ns)
+    timer_stamp(TIMER_STAMP_COUNTS)
     TIMER_PROGRAMMED = true
     arm_deadline()
+    timer_stamp(TIMER_STAMP_EXIT)
+    if PROF_STAMPS {
+        TIMER_COUNTS[1] = Timg().now()
+    }
+}
+
+// The stamps of the arming path, taken with the `prof` key's `stamps` value
+// and folded away without it. `timer_set_deadline_ns` keeps the CCOUNT at
+// each stage of its latest call, and the TIMG0 count just before the first
+// stamp and just after the last, outside the stamped span, so the handshake's
+// own cycles are in neither. The harness that reads them
+// (`tests/xtensa-esp32/timer_arm_stamps.saw`) calls with interrupts off, so
+// an early take's `arm_deadline` does not overwrite them.
+
+/// The stages, in the order a call meets them: the call's first line, the
+/// deadline in counts, the clock read, the lead worked out, the comparator
+/// written, and the call's last line.
+public static TIMER_STAMP_ENTRY: Int = 0
+public static TIMER_STAMP_COUNTS: Int = 1
+public static TIMER_STAMP_NOW: Int = 2
+public static TIMER_STAMP_LEAD: Int = 3
+public static TIMER_STAMP_ARM: Int = 4
+public static TIMER_STAMP_EXIT: Int = 5
+public static TIMER_STAMPS: Int = 6
+
+unsafe static var TIMER_AT: [UInt32; TIMER_STAMPS] = [0; TIMER_STAMPS]
+unsafe static var TIMER_COUNTS: [UInt64; 2] = [0; 2]
+
+func timer_stamp(stage: Int) unsafe {
+    if PROF_STAMPS {
+        TIMER_AT[stage] = cycle_count()
+    }
+}
+
+/// CCOUNT at `stage` of the latest `timer_set_deadline_ns`; 0 without the
+/// key's stamps.
+public func timer_stamp_cycles(stage: Int) unsafe -> UInt32 {
+    TIMER_AT[stage]
+}
+
+/// TIMG0's count before the latest call (`0`) and after it (`1`); 0 without
+/// the key's stamps.
+public func timer_stamp_counts(which: Int) unsafe -> UInt64 {
+    TIMER_COUNTS[which]
 }
 
 /// Has the timer expired without a tick having been taken for it?
