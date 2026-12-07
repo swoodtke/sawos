@@ -355,9 +355,11 @@ scratch product outside the tree, `tests/product/` is copied in, and its
 `tools/sawos.py` builds, tests and runs its images on riscv32 with
 `SAWOS_ROOT` naming the tree, beside a row for each refusal of the two
 tools. Nothing reaches the network: every run has a sawos cache of its own
-and a git limited to local transports (`_product_run`). The S3 smoke ends
-with the same phase for the template's ESP32-S3 image: `test`, and
-`flash`'s three lines held to the board image it wrote. Each phase rebuilds
+and a git limited to local transports (`_product_run`). The S3 and ESP32
+smokes each end with the same phase for the template's image of their board
+(`hello-esp32s3`, `hello-esp32`): `test`, `flash`'s lines held to the board
+image it wrote, a keyed build of the board's clock and the refusals of a key
+and a value it does not list. Each phase rebuilds
 the builder in place, as a product does, and fails unless it is the same
 binary. `--case product` runs a phase alone.
 

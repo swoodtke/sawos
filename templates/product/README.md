@@ -32,8 +32,10 @@ so connecting and writing the part is yours.
 `images/hello-riscv32.toml` launches sawos's UART driver and `hello`, its
 client; `images/hello-esp32s3.toml` launches sawos's ESP32-S3 UART driver,
 which serves UART0 on its interrupt, and `greeter`, which only prints. Each
-image names its driver's serve as its console, so both processes `print`
-through it.
+of those names its driver's serve as its console, so both processes `print`
+through it. `images/hello-esp32.toml` launches `greeter` alone on the ESP32,
+which has no UART driver of its own: the image names no console, so
+`greeter` prints through the kernel's, on UART0.
 
 An image chooses its board's build keys in `[keys]`: on the ESP32-S3,
 
@@ -52,8 +54,11 @@ flash = "dio80"
 
 at 240 MHz with the cache reading the flash on two lines at 80 MHz; a
 flash key needs a clock key on the PLL, and the build refuses one without.
-A board's keys and their values are listed in its `board.toml` in the sawos
-tree (`.sawos/hal/xtensa-esp32s3/board.toml`); a key an image leaves out
+The ESP32's clock key takes `rom` (the default), `pll80`, `pll160` and
+`pll240`, and its `flash` writes the board image at 0x1000, where its ROM
+loads it from. A board's keys and their values are listed in its `board.toml`
+in the sawos tree (`.sawos/hal/xtensa-esp32s3/board.toml`); a key an image
+leaves out
 keeps its default, on the ESP32-S3 the clock the ROM left (`rom`), the
 flash read as the ROM left it (`flash = "rom"`), the console uncounted
 (`stall = "off"`), the console at the ROM's 115200 (`console = "rom"`) and

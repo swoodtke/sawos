@@ -42,10 +42,12 @@ board's profile and its native objects are written into
 PRODUCT/build/<profile>/.
 
 An image's board is read from its `[image] board`, and is built for when it
-is one of the gate's profiles (`sos_runner.ARCHES`) or the ESP32-S3
-(`sos_runner.ESP32S3_ARCH`, with Espressif's tools); any other is refused,
-naming the board. The S3's profile is written at its default build keys
-(`sos_runner.ESP32S3_DEFAULT_KEYS`), and for every command `sosimage build`
+is one of the gate's profiles (`sos_runner.ARCHES`), the ESP32-S3
+(`sos_runner.ESP32S3_ARCH`) or the ESP32 (`sos_runner.ESP32_ARCH`), each of
+the last two with Espressif's tools; any other is refused, naming the board.
+An Xtensa board's profile is written at its default build keys
+(`sos_runner.ESP32S3_DEFAULT_KEYS`, the ESP32's too), and for every
+command `sosimage build`
 and `flash` compile an image's kernel at each key its `[keys]` states
 instead, refusing a key or a value the board's `board.toml` does not list;
 its `hot` key has no module, and the profile carries its value to the link,
@@ -153,6 +155,12 @@ def image_files(product, names):
     return [(name, os.path.join(folder, f"{name}.toml")) for name in names]
 
 
+def xtensa_arches(runner):
+    """The boards Espressif's tools build for, whose images boot as flash
+    images."""
+    return [runner.ESP32S3_ARCH, runner.ESP32_ARCH]
+
+
 def board_profiles(runner):
     """Each board this tree describes, by name: the profile it is built
     with, an `ARCHES` entry, or None for a board no product builds for."""
@@ -163,7 +171,8 @@ def board_profiles(runner):
         if not os.path.isfile(path):
             continue
         name = read_toml(path).get("board", {}).get("name")
-        profiles[name] = next((a for a in [*runner.ARCHES, runner.ESP32S3_ARCH]
+        profiles[name] = next((a for a in [*runner.ARCHES,
+                                           *xtensa_arches(runner)]
                                if a["name"] == entry), None)
     return profiles
 
@@ -207,13 +216,14 @@ class Session:
         os.makedirs(self.build, exist_ok=True)
         # Each profile's (qemu, clang, lld).
         self.tools = {}
-        virt = [a for a in arches if a is not runner.ESP32S3_ARCH]
+        virt = [a for a in arches if a not in xtensa_arches(runner)]
         if virt:
             qemus, lld, clang = runner._probe_tools(virt, scratch=self.build)
             for arch in virt:
                 self.tools[arch["name"]] = (qemus[arch["name"]], clang, lld)
-        if len(virt) < len(arches):
-            self.tools[runner.ESP32S3_ARCH["name"]] = runner._esp32s3_tools()
+        for arch in arches:
+            if arch in xtensa_arches(runner):
+                self.tools[arch["name"]] = runner._esp32s3_tools()
         tc = runner.tc()
         print(f"sawlang: {tc.source}  {tc.root or tc.sawc_env_value()}")
         print("building blade and the image builder")
@@ -225,18 +235,24 @@ class Session:
         self.builder = runner._build_sosimage(self.blade)
         self.profiles = {}
 
-    def s3(self, arch):
-        return arch is self.runner.ESP32S3_ARCH
+    def xtensa(self, arch):
+        return arch in xtensa_arches(self.runner)
+
+    def machine(self, arch):
+        """The Espressif emulator's machine for an Xtensa board."""
+        return "esp32" if arch is self.runner.ESP32_ARCH else "esp32s3"
 
     def profile(self, arch):
         if arch["name"] not in self.profiles:
             _qemu, clang, lld = self.tools[arch["name"]]
             build = os.path.join(self.build, arch["name"])
-            if self.s3(arch):
+            if self.xtensa(arch):
                 os.makedirs(build, exist_ok=True)
-                path = self.runner._esp32s3_profile(
-                    clang, lld, self.blade, self.runner.ESP32S3_DEFAULT_KEYS,
-                    build)
+                make = (self.runner._esp32_profile
+                        if arch is self.runner.ESP32_ARCH
+                        else self.runner._esp32s3_profile)
+                path = make(clang, lld, self.blade,
+                            self.runner.ESP32S3_DEFAULT_KEYS, build)
             else:
                 path = self.runner._gate_profile(arch, clang, lld, self.blade,
                                                  build=build)
@@ -256,25 +272,27 @@ class Session:
         printed = self.runner._run_sosimage(
             self.builder, [verb, self.profile(arch), REPO_ROOT, self.product,
                            path, out],
-            env=self.runner._blade_env(clang, lld if self.s3(arch) else None))
+            env=self.runner._blade_env(clang, lld if self.xtensa(arch) else None))
         sys.stdout.write(printed)
-        if self.s3(arch):
+        if self.xtensa(arch):
             return os.path.join(out, f"{name}.flash.bin")
         return os.path.join(out, f"{name}.elf")
 
     def boot_command(self, arch, image):
         qemu = self.tools[arch["name"]][0]
-        if self.s3(arch):
-            return self.runner._esp32s3_qemu_command(qemu, image)
+        if self.xtensa(arch):
+            return self.runner._esp32s3_qemu_command(
+                qemu, image, machine=self.machine(arch))
         return [qemu, *arch["qemu_args"], "-nographic", "-kernel", image]
 
     def boot(self, arch, image):
         """Boot `image` with the harness's deadline; answer (status, console,
         whether it was killed at the deadline, the deadline)."""
         qemu = self.tools[arch["name"]][0]
-        if self.s3(arch):
+        if self.xtensa(arch):
             deadline = self.runner.ESP32S3_TIMEOUT_S
-            out, status = self.runner._boot_esp32s3(qemu, image, deadline)
+            out, status = self.runner._boot_esp32s3(
+                qemu, image, deadline, machine=self.machine(arch))
             return status, out, status is None, deadline
         status, out, timed_out = self.runner._run_qemu(qemu, arch, image)
         return status, out, timed_out, self.runner.QEMU_TIMEOUT_S

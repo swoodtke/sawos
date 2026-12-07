@@ -30744,19 +30744,13 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         kernel_cases = [c for c in kernel_cases if c["name"] not in pll_names]
         e32_by_name = {c["name"]: c for c in kernel_cases}
 
-        def e32_clock_lines(pll, cpu_per):
-            return [f"SOS-E32: clock {pll} clk_conf=0x20000000->0x28000000 "
-                    f"cpu_per=0x00000000->0x{cpu_per:08x} options0=0x",
-                    " clkdiv=0x", "->0x007002b6 bbpll lref=0x",
-                    " cycles_per_1000_counts="]
-
         def e32_after_rom(case, lines):
             """`case`'s expected output with `lines` after the ROM's."""
             want = list(case["expect_out"])
             return [want[0], *lines, *want[1:]]
 
         for pll, cpu_per in (("pll80", 0), ("pll160", 1), ("pll240", 2)):
-            clock_lines = e32_clock_lines(pll, cpu_per)
+            clock_lines = _esp32_clock_lines(pll, cpu_per)
             far_pll = f"test-far-{pll}"
             kernel_cases += [
                 dict(e32_by_name["boot"], name=f"boot_{pll}", clock=pll,
@@ -30817,15 +30811,14 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # packages are built. `--emit-flash` names exactly one.
     if emit is not None:
         wanted = [emit]
-    # `--case product` names the product phase (`_product_rows_esp32s3`),
+    # `--case product` names the product phase (`_product_rows_xtensa`),
     # which a run that builds a board image leaves out. The phase builds the
-    # template's S3 image, so the ESP32's smoke has none.
-    run_product = (not esp32 and emit is None
+    # template's image for the board.
+    run_product = (emit is None
                    and (not wanted or PRODUCT_PHASE in wanted))
-    only_product = (not esp32 and bool(wanted)
+    only_product = (bool(wanted)
                     and all(w == PRODUCT_PHASE for w in wanted))
-    if not esp32:
-        wanted = [w for w in wanted if w != PRODUCT_PHASE]
+    wanted = [w for w in wanted if w != PRODUCT_PHASE]
     if only_product:
         cases = []
         process_cases = []
@@ -31821,7 +31814,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         board_only += f", {linked} built and linked only"
     print()
     if run_product:
-        passed, product_failed = _product_phase(_product_rows_esp32s3)
+        passed, product_failed = _product_phase(
+            _product_rows_esp32 if esp32 else _product_rows_esp32s3)
         ran += passed + product_failed
         failed += product_failed
     print("=" * 60)
@@ -32342,22 +32336,83 @@ PRODUCT_GREETER = ["{banner}",
                    "root: greeter ended status=65536"]
 
 
+def _esp32_clock_lines(pll, cpu_per):
+    """The ESP32's `pll` clock key's line as the emulator prints it, in the
+    parts around its measured values, which follow host time and are not
+    asserted: the registers are the emulator's own, whose RTC_CNTL_REG and
+    analog bus read zero, and what is asserted is the clock source,
+    CPUPERIOD_SEL (`cpu_per`) and the console's divisor for the 80 MHz APB."""
+    return [f"SOS-E32: clock {pll} clk_conf=0x20000000->0x28000000 "
+            f"cpu_per=0x00000000->0x{cpu_per:08x} options0=0x",
+            " clkdiv=0x", "->0x007002b6 bbpll lref=0x",
+            " cycles_per_1000_counts="]
+
+
+# What differs between the Xtensa boards' product phases: the template's
+# image, the board's profile and kernel modules, esptool's `--chip` and the
+# flash offset its command writes at (where the board image begins in the
+# flash image), the clock key the keyed rows build at with the line the
+# emulator prints for it and the code only that key's kernel holds, the
+# build keys the board lists in its own words, and whether the board has the
+# S3's console and flash keys.
+_PRODUCT_XTENSA = {
+    "esp32s3": {
+        "image": "hello-esp32s3", "arch": ESP32S3_ARCH,
+        "chip": "esp32s3", "at": 0x0,
+        "module_paths": _esp32s3_module_paths,
+        "modules": ("s3clock=", "s3flash=", "s3stall=", "s3console=",
+                    "xtprof="),
+        "clock": "xtal40", "keyed": "hello-xtal40",
+        "clock_lines": ESP32S3_CLOCK_XTAL40_LINES,
+        "code": b"SOS-S3: clock xtal40 sysclk=0x",
+        "keys": "`clock`, `flash`, `stall`, `console`, `prof`",
+        "clocks": '"rom", "xtal40", "pll80", "pll160", "pll240"',
+        "console_keys": True},
+    "esp32": {
+        "image": "hello-esp32", "arch": ESP32_ARCH,
+        "chip": "esp32", "at": ESP32_BOOT_AT,
+        "module_paths": _esp32_module_paths,
+        "modules": ("e32clock=", "e32console=", "xtprof="),
+        "clock": "pll80", "keyed": "hello-pll80",
+        "clock_lines": _esp32_clock_lines("pll80", 0),
+        "code": b"pll80",
+        "keys": "`clock`, `console`, `prof`",
+        "clocks": '"rom", "pll80", "pll160", "pll240"',
+        "console_keys": False},
+}
+
+
 def _product_rows_esp32s3(scratch, builder_before):
-    """The S3 smoke's product phase's rows, as `_product_rows`' are: the
-    template's ESP32-S3 image tested, and written as a board image by
-    `flash`, whose four lines are held to the file, the SHA-256 recomputed
-    here, and the image to one linked for a part rather than the emulator;
-    and its build, which states no keys, printing no `keys` line.
+    return _product_rows_xtensa("esp32s3", scratch, builder_before)
+
+
+def _product_rows_esp32(scratch, builder_before):
+    return _product_rows_xtensa("esp32", scratch, builder_before)
+
+
+def _product_rows_xtensa(board, scratch, builder_before):
+    """A smoke's product phase's rows, as `_product_rows`' are: the
+    template's image for `board` (`_PRODUCT_XTENSA`) tested, and written as a
+    board image by `flash`, whose four lines are held to the file, the
+    SHA-256 recomputed here, and the image to one linked for a part rather
+    than the emulator; and its build, which states no keys, printing no
+    `keys` line.
     Then the same image with a `[keys]` of its own (`keyed_image`): tested at
-    the `xtal40` clock key, whose line it boots with, and written as a board
+    the board's keyed clock, whose line it boots with, and written as a board
     image holding that key's code; and a key and a value the board does not
-    list, each refused by the builder."""
+    list, each refused by the builder. The S3's rows go on with its console
+    and flash keys, which the ESP32 has none of beyond `rom`."""
+    spec = _PRODUCT_XTENSA[board]
+    arch = spec["arch"]
+    chip = spec["chip"]
+    at = spec["at"]
+    clock = spec["clock"]
     product = os.path.join(scratch, "product")
     tree = {"SAWOS_ROOT": REPO_ROOT}
-    image = "hello-esp32s3"
-    keyed = "hello-xtal40"
-    # What only an image at the `xtal40` key carries: its clock line's text.
-    xtal40_code = b"SOS-S3: clock xtal40 sysclk=0x"
+    image = spec["image"]
+    keyed = spec["keyed"]
+    # What only an image at the keyed clock carries: its clock line's text.
+    clock_code = spec["code"]
 
     def made():
         r = _product_run([sys.executable, PRODUCT_TOOL, "new", product])
@@ -32370,7 +32425,7 @@ def _product_rows_esp32s3(scratch, builder_before):
         ok, reason = _check({"expect_out": [*PRODUCT_GREETER,
                                             f"test {image}: passed"],
                              "expect_clean_exit": True},
-                            ESP32S3_ARCH, r.returncode, r.stdout, False)
+                            arch, r.returncode, r.stdout, False)
         return None if ok else f"{reason}; stderr {r.stderr!r}"
 
     def flashes():
@@ -32378,61 +32433,65 @@ def _product_rows_esp32s3(scratch, builder_before):
         if r.returncode != 0:
             return f"flash failed ({r.returncode}): {r.stdout}{r.stderr}"
         lines = r.stdout.splitlines()[-4:]
-        placed = re.search(r"^flash used=\d+ end=(\d+)$", r.stdout, re.M)
+        placed = re.search(r"^flash used=(\d+) end=(\d+)$", r.stdout, re.M)
         if not placed:
             return f"it did not say where its placed bytes end: {r.stdout}"
         out = os.path.join(product, "build", f"{image}.board")
         board_bin = os.path.join(out, f"{image}.board.bin")
         if not os.path.isfile(board_bin):
             return f"flash wrote no board image at {board_bin}: {r.stdout}"
-        want = [f"sha256 {_file_sha256(board_bin)}  {board_bin}",
-                "board esp32s3", "console 115200 baud 8N1",
-                "python3 -m esptool --chip esp32s3 --port PORT write-flash "
-                f"0x0 {board_bin}"]
+        want = flash_lines(board_bin, "115200")
         if lines != want:
             return f"its last four lines are {lines!r}, not {want!r}"
         with open(board_bin, "rb") as f:
             board = f.read()
         with open(os.path.join(out, f"{image}.flash.bin"), "rb") as f:
             whole = f.read()
-        if len(board) != int(placed.group(1)) or \
-                whole[:len(board)] != board or \
-                whole[len(board):] != b"\xff" * (len(whole) - len(board)):
+        end = int(placed.group(2))
+        # The board image is the flash image from where esptool writes it to
+        # the last byte placed; every other byte of the flash image is erased.
+        if len(board) != end - at or whole[at:end] != board or \
+                whole[:at] != b"\xff" * at or \
+                whole[end:] != b"\xff" * (len(whole) - end):
             return (f"{board_bin} ({len(board)} bytes) is not its flash "
-                    "image up to the last byte placed in it")
+                    f"image from {at:#x} to the last byte placed in it "
+                    f"({end:#x})")
         with open(os.path.join(product, "build", image,
                                f"{image}.flash.bin"), "rb") as f:
             emulated = f.read()
-        if emulated[:len(board)] == board:
+        if emulated[at:at + len(board)] == board:
             return (f"{board_bin} is the emulator's image: it was not linked "
                     "for a part")
-        # Built at the S3's default build keys, the ROM's clock and flash with
-        # the console uncounted, held to a literal so that
+        # Built at the default build keys, the ROM's clock (and on the S3
+        # its flash) with the console uncounted, held to a literal so that
         # `ESP32S3_DEFAULT_KEYS`, which product.py writes the profile at,
         # cannot drift unseen.
-        with open(os.path.join(product, "build", ESP32S3_ARCH["name"],
+        with open(os.path.join(product, "build", arch["name"],
                                "sosimage.profile.json")) as f:
             built = json.load(f)
         keys = sorted(os.path.relpath(path.split("=", 1)[1],
                                       os.path.join(product, ".sawos"))
                       for path in built["module_paths"]
-                      if path.startswith(("s3clock=", "s3flash=",
-                                          "s3stall=", "s3console=",
-                                          "xtprof=")))
+                      if path.startswith(spec["modules"]))
         want = sorted(os.path.relpath(path.split("=", 1)[1], REPO_ROOT)
-                      for path in _esp32s3_module_paths(
-                          ESP32S3_DEFAULT_KEYS)
-                      if path.startswith(("s3clock=", "s3flash=",
-                                          "s3stall=", "s3console=",
-                                          "xtprof=")))
+                      for path in spec["module_paths"](ESP32S3_DEFAULT_KEYS)
+                      if path.startswith(spec["modules"]))
         if "value" in built.get("hot", {}):
-            return (f"the product's S3 profile states the hot key "
+            return (f"the product's {chip} profile states the hot key "
                     f"{built['hot']['value']!r}: the board's default stands")
         if keys != want or built.get("kernel_c_args"):
-            return (f"the product's S3 profile is at the keys {keys} with "
+            return (f"the product's {chip} profile is at the keys {keys} with "
                     f"{built.get('kernel_c_args')!r}, not the default's "
                     f"{want} with none")
         return None
+
+    def flash_lines(board_bin, baud):
+        """The four lines `flash` ends with for the board image
+        `board_bin`, its console at `baud`."""
+        return [f"sha256 {_file_sha256(board_bin)}  {board_bin}",
+                f"board {chip}", f"console {baud} baud 8N1",
+                f"python3 -m esptool --chip {chip} --port PORT write-flash "
+                f"{at:#x} {board_bin}"]
 
     def keys_line(printed):
         """The `keys ...` line in what a build printed, or None."""
@@ -32463,44 +32522,41 @@ def _product_rows_esp32s3(scratch, builder_before):
         return path
 
     def keyed_tests_pass():
-        keyed_image(keyed, 'clock = "xtal40"')
+        keyed_image(keyed, f'clock = "{clock}"')
         r = _sawos_py(product, ["test", keyed], tree)
-        ok, reason = _check({"expect_out": ["keys clock=xtal40",
-                                            *ESP32S3_CLOCK_XTAL40_LINES,
+        ok, reason = _check({"expect_out": [f"keys clock={clock}",
+                                            *spec["clock_lines"],
                                             *PRODUCT_GREETER,
                                             f"test {keyed}: passed"],
                              "expect_clean_exit": True},
-                            ESP32S3_ARCH, r.returncode, r.stdout, False)
+                            arch, r.returncode, r.stdout, False)
         return None if ok else f"{reason}; stderr {r.stderr!r}"
 
     def keyed_flashes():
-        keyed_image(keyed, 'clock = "xtal40"')
+        keyed_image(keyed, f'clock = "{clock}"')
         r = _sawos_py(product, ["flash", keyed], tree)
         if r.returncode != 0:
             return f"flash failed ({r.returncode}): {r.stdout}{r.stderr}"
-        if "keys clock=xtal40" not in r.stdout.splitlines():
+        if f"keys clock={clock}" not in r.stdout.splitlines():
             return f"it did not print the keys it built at: {r.stdout}"
         board_bin = os.path.join(product, "build", f"{keyed}.board",
                                  f"{keyed}.board.bin")
         if not os.path.isfile(board_bin):
             return f"flash wrote no board image at {board_bin}: {r.stdout}"
-        want = [f"sha256 {_file_sha256(board_bin)}  {board_bin}",
-                "board esp32s3", "console 115200 baud 8N1",
-                "python3 -m esptool --chip esp32s3 --port PORT write-flash "
-                f"0x0 {board_bin}"]
+        want = flash_lines(board_bin, "115200")
         lines = r.stdout.splitlines()[-4:]
         if lines != want:
             return f"its last four lines are {lines!r}, not {want!r}"
         with open(board_bin, "rb") as f:
-            if xtal40_code not in f.read():
-                return (f"{board_bin} has no {xtal40_code!r}: it was not "
-                        "built at the `xtal40` key")
+            if clock_code not in f.read():
+                return (f"{board_bin} has no {clock_code!r}: it was not "
+                        f"built at the `{clock}` key")
         unkeyed = os.path.join(product, "build", f"{image}.board",
                                f"{image}.board.bin")
         with open(unkeyed, "rb") as f:
-            if xtal40_code in f.read():
+            if clock_code in f.read():
                 return (f"{unkeyed}, built at the default keys, has "
-                        f"{xtal40_code!r} too")
+                        f"{clock_code!r} too")
         return None
 
     def console_flashes():
@@ -32518,10 +32574,7 @@ def _product_rows_esp32s3(scratch, builder_before):
                                  f"{name}.board.bin")
         if not os.path.isfile(board_bin):
             return f"flash wrote no board image at {board_bin}: {r.stdout}"
-        want = [f"sha256 {_file_sha256(board_bin)}  {board_bin}",
-                "board esp32s3", "console 921600 baud 8N1",
-                "python3 -m esptool --chip esp32s3 --port PORT write-flash "
-                f"0x0 {board_bin}"]
+        want = flash_lines(board_bin, "921600")
         lines = r.stdout.splitlines()[-4:]
         if lines != want:
             return f"its last four lines are {lines!r}, not {want!r}"
@@ -32544,7 +32597,7 @@ def _product_rows_esp32s3(scratch, builder_before):
                     f"(sha256 {after}, was {builder_before})")
         return None
 
-    return [
+    rows = [
         ("product_new", made),
         ("product_test_passes", tests_pass),
         ("product_flash", flashes),
@@ -32553,27 +32606,30 @@ def _product_rows_esp32s3(scratch, builder_before):
         ("product_keyed_flash", keyed_flashes),
         ("product_key_unknown", key_refused(
             "x-speed", 'speed = "fast"',
-            "`speed` in [keys] is no build key of the board esp32s3; its "
-            "keys are `clock`, `flash`, `stall`, `console`, `prof`")),
-        ("product_console_flash", console_flashes),
-        ("product_console_value_unknown", key_refused(
-            "x-b115200", 'console = "b115200"',
-            '`console` in [keys] is "b115200", which is not one of the board '
-            'esp32s3\'s values for it, "rom", "b921600", "b2000000", '
-            '"b3000000"')),
-        ("product_key_value_unknown", key_refused(
-            "x-pll320", 'clock = "pll320"',
-            '`clock` in [keys] is "pll320", which is not one of the board '
-            'esp32s3\'s values for it, "rom", "xtal40", "pll80", "pll160", '
-            '"pll240"')),
+            f"`speed` in [keys] is no build key of the board {chip}; its "
+            f"keys are {spec['keys']}")),
+    ]
+    if spec["console_keys"]:
+        rows += [
+            ("product_console_flash", console_flashes),
+            ("product_console_value_unknown", key_refused(
+                "x-b115200", 'console = "b115200"',
+                '`console` in [keys] is "b115200", which is not one of the '
+                f'board {chip}\'s values for it, "rom", "b921600", '
+                '"b2000000", "b3000000"'))]
+    rows.append(("product_key_value_unknown", key_refused(
+        "x-pll320", 'clock = "pll320"',
+        '`clock` in [keys] is "pll320", which is not one of the board '
+        f'{chip}\'s values for it, {spec["clocks"]}')))
+    if spec["console_keys"]:
         # A flash key but `rom` needs a clock key on the PLL: at the
         # profile's `rom` clock the kernel's compile refuses it, by the
         # key's assertion (hal/xtensa-esp32s3/ABI.md §18d).
-        ("product_flash_key_needs_pll", key_refused(
+        rows.append(("product_flash_key_needs_pll", key_refused(
             "x-dio80", 'flash = "dio80"',
-            "dio80 needs a clock key on the PLL: pll80, pll160 or pll240")),
-        ("product_builder_unchanged", builder_unchanged),
-    ]
+            "dio80 needs a clock key on the PLL: pll80, pll160 or pll240")))
+    rows.append(("product_builder_unchanged", builder_unchanged))
+    return rows
 
 
 def _product_phase(rows_of):
