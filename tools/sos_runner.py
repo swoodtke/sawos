@@ -1467,6 +1467,68 @@ CORE_CASES_S3 = [
     "core_lock_churn", "core_section", "core_lock", "pktring",
 ]
 
+# The stores of the ESP32's entropy window, as (address, value) in ESP-IDF
+# v5.4.1's order (components/bootloader_support/src/bootloader_random_esp32.c,
+# the bootloader build's branches), the source line of each beside it. The
+# emulator reads every one of these registers as 0 and keeps none of what is
+# written, so each read-modify-write stores its change to 0. The window's
+# opening, and its closing, which `entropy_probe_pll80` holds the run's device
+# stores to in this order.
+E32_WINDOW_OPEN_STORES = [
+    (0x3FF000CC, 0x0000_8000),     # 26: DPORT_WIFI_CLK_EN RNG_EN
+    (0x3FF480A8, 0x8000_0000),     # 37: RTC_CNTL_TEST_MUX DTEST_RTC = 2
+    (0x3FF480A8, 0x2000_0000),     # 38: ENT_RTC
+    (0x3FF4882C, 0x0000_0010),     # 39: SENS_SAR_START_FORCE SAR2_EN_TEST
+    (0x3FF000C0, 0x0000_0010),     # 42: DPORT_PERIP_CLK_EN I2S0_CLK_EN
+    (0x3FF4882C, 0x0000_0000),     # 46: ULP_CP_FORCE_START_TOP cleared
+    (0x3FF4882C, 0x0000_0000),     # 47: ULP_CP_START_TOP cleared
+    (0x3FF6602C, 0xADAD_ADAD),     # 53: SYSCON_SARADC_SAR2_PATT_TAB1
+    (0x3FF66030, 0xADAD_ADAD),     # 54: TAB2
+    (0x3FF66034, 0xADAD_ADAD),     # 55: TAB3
+    (0x3FF66038, 0xADAD_ADAD),     # 56: TAB4
+    (0x3FF4880C, 0x000C_0000),     # 57: SENS_SAR_MEAS_WAIT2 FORCE_XPD_SAR = 3
+    (0x3FF48800, 0x0800_0000),     # 58: SENS_SAR_READ_CTRL SAR1_DIG_FORCE
+    (0x3FF48890, 0x1000_0000),     # 59: SENS_SAR_READ_CTRL2 SAR2_DIG_FORCE
+    (0x3FF66010, 0x0000_0004),     # 61: SYSCON_SARADC_CTRL SAR2_MUX
+    (0x3FF66010, 0x0000_0200),     # 62: SAR_CLK_DIV = 4
+    (0x3FF66018, 0x0000_0008),     # 63: SYSCON_SARADC_FSM RSTB_WAIT = 8
+    (0x3FF66018, 0x000A_0000),     # 64: START_WAIT = 10
+    (0x3FF66010, 0x0000_0000),     # 65: WORK_MODE = 0
+    (0x3FF66010, 0x0000_0020),     # 66: SAR_SEL
+    (0x3FF66010, 0x0000_0000),     # 67: DATA_SAR_SEL cleared
+    (0x3FF4F0B0, 0x0000_0500),     # 68: I2S0 SAMPLE_RATE_CONF RX_BCK_DIV_NUM
+    (0x3FF66010, 0x0400_0000),     # 69: SYSCON_SARADC_CTRL DATA_TO_I2S
+    (0x3FF4F0A8, 0x0000_0000),     # 71: I2S0 CONF2 CAMERA_EN cleared
+    (0x3FF4F0A8, 0x0000_0020),     # 72: LCD_EN
+    (0x3FF4F0A8, 0x0000_0010),     # 73: DATA_ENABLE
+    (0x3FF4F0A8, 0x0000_0008),     # 74: DATA_ENABLE_TEST_EN
+    (0x3FF4F008, 0x0000_0020),     # 75: I2S0 CONF RX_START
+]
+# `bootloader_random_disable`'s stores, in its order, the same way.
+E32_WINDOW_CLOSE_STORES = [
+    (0x3FF4F008, 0x0000_0000),     # 82: I2S0 CONF RX_START cleared
+    (0x3FF4F008, 0x0000_0002),     # 83: RX_RESET set
+    (0x3FF4F008, 0x0000_0000),     # 84: RX_RESET cleared
+    (0x3FF4F0A8, 0x0000_0000),     # 85: CONF2 CAMERA_EN cleared
+    (0x3FF4F0A8, 0x0000_0000),     # 86: LCD_EN cleared
+    (0x3FF4F0A8, 0x0000_0000),     # 87: DATA_ENABLE_TEST_EN cleared
+    (0x3FF4F0A8, 0x0000_0000),     # 88: DATA_ENABLE cleared
+    (0x3FF000C0, 0x0000_0000),     # 92: DPORT_PERIP_CLK_EN I2S0_CLK_EN
+    (0x3FF48800, 0x0000_0000),     # 98: SENS_SAR_READ_CTRL SAR1_DIG_FORCE
+    (0x3FF48890, 0x0000_0000),     # 99: SENS_SAR_READ_CTRL2 SAR2_DIG_FORCE
+    (0x3FF4882C, 0x0000_0000),     # 102: SENS_SAR_START_FORCE SAR2_EN_TEST
+    (0x3FF66010, 0x0000_0000),     # 103: SYSCON_SARADC_CTRL three bits
+    (0x3FF4880C, 0x0000_0000),     # 105: SENS_SAR_MEAS_WAIT2 FORCE_XPD_SAR = 0
+    (0x3FF66018, 0x0008_0000),     # 107: SYSCON_SARADC_FSM START_WAIT = 8
+    (0x3FF000C4, 0x0000_0010),     # 111: DPORT_PERIP_RST_EN I2S0_RST set
+    (0x3FF000C4, 0x0000_0000),     # 112: cleared
+    (0x3FF480A8, 0x0000_0000),     # 118: RTC_CNTL_TEST_MUX ENT_RTC cleared
+    (0x3FF480A8, 0x0000_0000),     # 119: DTEST_RTC = 0
+]
+# Every register the window writes, which the `rom` key must not touch.
+E32_WINDOW_ADDRESSES = sorted({a for a, _ in (E32_WINDOW_OPEN_STORES
+                                              + E32_WINDOW_CLOSE_STORES)})
+
 # The plain ESP32's smoke: the cases of the gate and of the harness that boot
 # on `--board esp32`, which are also every case the board has. One gate case
 # through each hardware-specific path (boot, trap entry, the timer through
@@ -1538,6 +1600,12 @@ E32_SMOKE = [
     "timer_rates", "timer_arm_stamps", "timer_counts",
     # and the cycle profile of an IPC round trip, built for the board alone
     "ipc_profile",
+    # the entropy source: the window raw at `rom` (no feed, nothing written)
+    # and at `pll80` (opened, paced, closed, the clocks unmoved), `random_api`
+    # at `pll80` (`random_api` above is at `rom`), the shipping kernel's seed
+    # at `pll80` read twice, and its refusal to seed at `rom`
+    "entropy_probe", "entropy_probe_pll80", "random_api_pll80",
+    "random_boots_differ_pll80", "random_unseeded_rom",
     # the ISA checks, each held to a fixture it must refuse
     "isa_check_clean", "isa_mutant_dfp_read", "isa_mutant_dfp_write",
     "isa_mutant_pie",
@@ -30715,6 +30783,24 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 "expect_clean_exit": True,
             },
             {
+                # Board stage E8 at the `rom` clock key: the entropy source
+                # has no feed there, so `entropy_init` answers 0, no sample is
+                # taken, and none of the window's registers is written
+                # (`tests/xtensa-esp32/entropy_probe.saw`). The words found
+                # first are the part's and are not matched.
+                "name": "entropy_probe",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "entropy_probe.saw"),
+                "device_untouched": E32_WINDOW_ADDRESSES,
+                "expect_out": [
+                    rom, "SOS entropy: begin\n", "SOS entropy: init=0\n",
+                    "SOS entropy: found wifi_clk_en=0x",
+                    "SOS entropy: no window: words unchanged=1\n",
+                    "SOS entropy: clock words unchanged=1\n",
+                    "SOS entropy: done\n", halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
                 # The image builder's refusals of an esptool image, on the
                 # shipping kernel: one link that passes, then each wrong
                 # profile of `esptool_refusals` (a label, an edit of the
@@ -30860,6 +30946,51 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                      expect_out=e32_after_rom(e32_by_name["timer_arm_stamps"],
                                               clock_lines)),
             ]
+        # The entropy source's window at the `pll80` key (board stage E8):
+        # `entropy_init` answers 1, each of the sixteen samples that wait for
+        # the pace is credited 4 bits and fresh, they took at least fifteen
+        # gaps, a sample after the window closes is pending at no credit, and
+        # none of the words that set APB's, TIMG0's or the console's rate
+        # moved. The emulator keeps none of the window's registers, so the
+        # run's device stores are held in ESP-IDF's order, the opening's and
+        # the closing's (`E32_WINDOW_OPEN_STORES`), and I2S0's clock gate,
+        # which the part reads back 1 and then 0, is printed and not matched.
+        # The words and the samples are the part's and are not matched.
+        kernel_cases.append(dict(
+            e32_by_name["entropy_probe"], name="entropy_probe_pll80",
+            clock="pll80", device_untouched=(),
+            expect_stores=E32_WINDOW_OPEN_STORES + E32_WINDOW_CLOSE_STORES,
+            expect_out=[
+                rom, *_esp32_clock_lines("pll80", 0), "SOS entropy: begin\n",
+                "SOS entropy: init=1\n",
+                "SOS entropy: found wifi_clk_en=0x",
+                *[f"SOS entropy: sample {i}: credit=4 fresh=1 word=0x"
+                  for i in range(16)],
+                "SOS entropy: paced=1\n",
+                "SOS entropy: window open i2s0_clk=",
+                "SOS entropy: window closed i2s0_clk=",
+                "SOS entropy: closed: credit=0 fresh=0\n",
+                "SOS entropy: clock words unchanged=1\n",
+                "SOS entropy: done\n", halt_pass]))
+        # The gate's `random_api` at the `pll80` key, and the shipping
+        # kernel's seed there and at `rom`. At `pll80` the seed is read
+        # through the window, so two boots draw different bytes
+        # (`random_boots_differ`; the emulator answers host randomness, so
+        # this shows the seed's plumbing and nothing of the source). At
+        # `rom` there is no source: the kernel prints that it is unseeded and
+        # root's fill is answered `Unseeded` (15).
+        process_cases += [
+            dict(by_name["random_api"], name="random_api_pll80",
+                 clock="pll80",
+                 expect_out=[*_esp32_clock_lines("pll80", 0),
+                             *by_name["random_api"]["expect_out"]]),
+            dict(by_name["random_boots_differ"],
+                 name="random_boots_differ_pll80", clock="pll80",
+                 expect_out=[*_esp32_clock_lines("pll80", 0),
+                             *by_name["random_boots_differ"]["expect_out"]]),
+            dict({k: v for k, v in by_name["random_no_source"].items()
+                  if k != "cpu"}, name="random_unseeded_rom"),
+        ]
     cases = kernel_cases + process_cases
     if esp32:
         # The ESP32's cases are the ones `E32_SMOKE` names, in the S3's own
@@ -31408,8 +31539,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
 
     # The kernel's first store, `_start`'s RTC watchdog key to
     # RTC_CNTL_WDTWPROTECT (ABI.md §2e): every store the trace shows before
-    # it is the ROM's.
-    kernel_first_store = (0x6000_80B0, 0x50D8_3AA1)
+    # it is the ROM's. The ESP32's RTC_CNTL is at 0x3FF4_8000.
+    kernel_first_store = ((0x3FF4_80A4, 0x50D8_3AA1) if esp32
+                          else (0x6000_80B0, 0x50D8_3AA1))
 
     def device_writes(trace):
         """Every value the run stored to each device address, in order, from

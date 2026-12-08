@@ -1,0 +1,222 @@
+// The entropy source's window, run raw (stage E8, hal/xtensa-esp32/README.md):
+// what `entropy_init` finds, answers and leaves, and the paced samples read
+// through the window.
+//
+// `kmain` calls `hal.clock_init()` first, as the shipping kernel does, so the
+// image runs at the clock key it is built for, and then the seed's three
+// steps by hand: `entropy_init`, `SAMPLES` samples that wait for the pace
+// (`entropy_sample(true)`, as the boot's seed reads them) and
+// `entropy_boot_done`. It prints:
+//
+//   init:    what `entropy_init` answered, and the five words it found before
+//            its first write. At the `rom` key the answer is 0, no sample is
+//            taken, and the words of the window's registers are read before
+//            and after to show nothing was written.
+//   samples: each sample's credit and state, then its word. The credit is 4
+//            and the state fresh on every one, since a sample that waits is
+//            credited. The words are the register's.
+//   paced:   1 when the samples took at least `SAMPLES - 1` gaps of the
+//            pace, from before the first to after the last. Only a clock
+//            that was late can add to that time, so the bound holds on any
+//            host.
+//   window:  I2S0's clock gate in DPORT's `PERIP_CLK_EN`, read with the
+//            window open and again once `entropy_boot_done` has run: 1 and 0.
+//   closed:  a sample after the window closed carries no credit and is
+//            pending.
+//   clock:   the words that set APB's rate, TIMG0's and the console's
+//            (SYSCON's clock configuration and tick dividers, RTC_CNTL's
+//            CLK_CONF, DPORT's CPU_PER_CONF, TIMG0's T0CONFIG and UART0's
+//            divisor), read before `entropy_init` and after
+//            `entropy_boot_done`: 1 when none moved.
+//
+// The words and the samples are the part's. The emulator answers host
+// randomness and models none of the feed, so it shows the plumbing; the case
+// is also built for the board with `--emit-flash`.
+
+import kcore.{console}
+import hal
+import sosrt.drbg.{SampleState}
+
+/// How many samples the window is read through.
+static SAMPLES: UInt = 16
+
+/// The pace's gap, ESP-IDF's, and the least time `SAMPLES` samples that wait
+/// for it take.
+static GAP_NS: UInt64 = 64_000
+
+/// The registers the window leaves alone and the registers it writes.
+static SYSCON_SYSCLK_CONF: UInt = 0x3FF6_6000
+static SYSCON_XTAL_TICK_CONF: UInt = 0x3FF6_6004
+static SYSCON_PLL_TICK_CONF: UInt = 0x3FF6_6008
+static RTC_CLK_CONF: UInt = 0x3FF4_8070
+static DPORT_CPU_PER_CONF: UInt = 0x3FF0_003C
+static TIMG0_T0CONFIG: UInt = 0x3FF5_F000
+static UART0_CLKDIV: UInt = 0x3FF4_0014
+static DPORT_PERIP_CLK_EN_REG: UInt = 0x3FF0_00C0
+static DPORT_PERIP_RST_EN_REG: UInt = 0x3FF0_00C4
+static DPORT_WIFI_CLK_EN_REG: UInt = 0x3FF0_00CC
+static RTC_CNTL_TEST_MUX_REG: UInt = 0x3FF4_80A8
+static SYSCON_SARADC_CTRL_REG: UInt = 0x3FF6_6010
+static DPORT_I2S0_BIT: UInt32 = 1 << 4
+
+/// The words that set the clocks, as they read.
+struct ClockWords {
+    sysclk: UInt32,
+    xtal_tick: UInt32,
+    pll_tick: UInt32,
+    clk_conf: UInt32,
+    cpu_per: UInt32,
+    timg0: UInt32,
+    clkdiv: UInt32,
+}
+
+/// The window's own registers, as they read.
+struct WindowWords {
+    wifi_clk_en: UInt32,
+    perip_clk_en: UInt32,
+    perip_rst_en: UInt32,
+    test_mux: UInt32,
+    saradc_ctrl: UInt32,
+}
+
+func say(text: String) {
+    console().write_str(text)
+}
+
+func number(n: UInt) {
+    console().write_dec(n)
+}
+
+func hex(n: UInt32) {
+    console().write_hex(n as UInt)
+}
+
+func word(address: UInt) unsafe -> UInt32 {
+    UnsafeMemory<UInt32, Device>(address).read()
+}
+
+func clock_words() unsafe -> ClockWords {
+    ClockWords(sysclk: word(SYSCON_SYSCLK_CONF),
+               xtal_tick: word(SYSCON_XTAL_TICK_CONF),
+               pll_tick: word(SYSCON_PLL_TICK_CONF),
+               clk_conf: word(RTC_CLK_CONF),
+               cpu_per: word(DPORT_CPU_PER_CONF),
+               timg0: word(TIMG0_T0CONFIG), clkdiv: word(UART0_CLKDIV))
+}
+
+func window_words() unsafe -> WindowWords {
+    WindowWords(wifi_clk_en: word(DPORT_WIFI_CLK_EN_REG),
+                perip_clk_en: word(DPORT_PERIP_CLK_EN_REG),
+                perip_rst_en: word(DPORT_PERIP_RST_EN_REG),
+                test_mux: word(RTC_CNTL_TEST_MUX_REG),
+                saradc_ctrl: word(SYSCON_SARADC_CTRL_REG))
+}
+
+func same_clocks(a: &ClockWords, b: &ClockWords) -> Bool {
+    a.sysclk == b.sysclk && a.xtal_tick == b.xtal_tick &&
+    a.pll_tick == b.pll_tick && a.clk_conf == b.clk_conf &&
+    a.cpu_per == b.cpu_per && a.timg0 == b.timg0 && a.clkdiv == b.clkdiv
+}
+
+func same_window(a: &WindowWords, b: &WindowWords) -> Bool {
+    a.wifi_clk_en == b.wifi_clk_en && a.perip_clk_en == b.perip_clk_en &&
+    a.perip_rst_en == b.perip_rst_en && a.test_mux == b.test_mux &&
+    a.saradc_ctrl == b.saradc_ctrl
+}
+
+/// 1 for a sample the generator would take as fresh, 0 for one pending.
+func fresh(state: SampleState) -> UInt {
+    match state {
+        case Fresh -> 1,
+        case Pending -> 0,
+        case Dead -> 2,
+    }
+}
+
+@export("kmain")
+func kmain() unsafe {
+    hal.clock_init()
+    say("SOS entropy: begin\n")
+    let clocks_before = clock_words()
+    let window_before = window_words()
+
+    let started = hal.entropy_init()
+    say("SOS entropy: init=")
+    number(if started { 1 } else { 0 })
+    say("\n")
+    let found = hal.entropy_found()
+    say("SOS entropy: found wifi_clk_en=")
+    hex(found.wifi_clk_en)
+    say(" perip_clk_en=")
+    hex(found.perip_clk_en)
+    say(" perip_rst_en=")
+    hex(found.perip_rst_en)
+    say(" test_mux=")
+    hex(found.test_mux)
+    say(" saradc_ctrl=")
+    hex(found.saradc_ctrl)
+    say("\n")
+
+    if started {
+        let t0 = hal.timer_now_ns()
+        var credits: [UInt; 16] = [0; 16]
+        var states: [UInt; 16] = [0; 16]
+        var words: [UInt32; 16] = [0; 16]
+        var i: UInt = 0
+        while i < SAMPLES {
+            let s = hal.entropy_sample(true)
+            credits[i as Int] = s.credit as UInt
+            states[i as Int] = fresh(s.state)
+            words[i as Int] = UInt32.from(truncating: s.word)
+            i += 1
+        }
+        let t1 = hal.timer_now_ns()
+        let open_gate = (word(DPORT_PERIP_CLK_EN_REG) & DPORT_I2S0_BIT) != 0
+        i = 0
+        while i < SAMPLES {
+            say("SOS entropy: sample ")
+            number(i)
+            say(": credit=")
+            number(credits[i as Int])
+            say(" fresh=")
+            number(states[i as Int])
+            say(" word=")
+            hex(words[i as Int])
+            say("\n")
+            i += 1
+        }
+        say("SOS entropy: paced=")
+        let least = ((SAMPLES - 1) as UInt64) * GAP_NS
+        number(if t1 - t0 >= least { 1 } else { 0 })
+        say("\n")
+        say("SOS entropy: window open i2s0_clk=")
+        number(if open_gate { 1 } else { 0 })
+        say("\n")
+    }
+
+    hal.entropy_boot_done()
+    let window_after = window_words()
+    if started {
+        say("SOS entropy: window closed i2s0_clk=")
+        let still = (window_after.perip_clk_en & DPORT_I2S0_BIT) != 0
+        number(if still { 1 } else { 0 })
+        say("\n")
+        let s = hal.entropy_sample(false)
+        say("SOS entropy: closed: credit=")
+        number(s.credit as UInt)
+        say(" fresh=")
+        number(fresh(s.state))
+        say("\n")
+    } else {
+        say("SOS entropy: no window: words unchanged=")
+        number(if same_window(&window_before, &window_after) { 1 } else { 0 })
+        say("\n")
+    }
+
+    let clocks_after = clock_words()
+    say("SOS entropy: clock words unchanged=")
+    number(if same_clocks(&clocks_before, &clocks_after) { 1 } else { 0 })
+    say("\n")
+    say("SOS entropy: done\n")
+    hal.exit_pass()
+}

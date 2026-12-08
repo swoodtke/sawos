@@ -57,7 +57,9 @@ file=IMAGE,if=mtd`; the image starts at flash 0 with erased flash up to
 - **The clock.** The crystal by default; a PLL key switches the CPU in
   `clock_init` through the BBPLL as ESP-IDF does, and prints a line before the
   banner (`ABI.md` §1c).
-- **Entropy.** None at the crystal clock: the kernel boots unseeded.
+- **Entropy.** None at the crystal clock: the kernel boots unseeded. At a
+  PLL key it seeds through the SAR ADC and I2S0 window ESP-IDF's bootloader
+  opens (`ABI.md` §1d and §1e).
 - **Memory.** 104 KiB for the kernel and 216 KiB for processes: root's 96,
   one child's 64 and the pool's 56 (`ABI.md` §3). The board's
   `[limits.default]` is four processes and four Waiters, the one value to
@@ -369,11 +371,55 @@ Each prints `SOS ipcprof: calls=37`, the table of stages, `SOS prof:
 trips=36` and the stamp table, and ends `SOS-E32: halt pass`. The numbers are
 the part's and nothing asserts them.
 
-**E8. `random_api`:** the plumbing of the random source. This board has no
-hardware source at the `rom` clock (its feed needs the PLL), so the image
-prints `SOS: random unseeded: no source` and the case adds its own entropy;
-the stage becomes the feed's once the PLL keys land. It prints `SOS
-randomapi:` lines and ends `SOS-E32: halt pass`.
+**E8. The entropy source** (unverified until run on the part). At the `rom`
+clock key this board has no hardware source (its feed needs the PLL), and at
+a PLL key the kernel opens ESP-IDF's SAR ADC and I2S0 window for the boot's
+seed (`ABI.md` §1d and §1e). Six images, each written and captured as E1's:
+
+```
+for spec in "random_api pll80" "random_api rom" "entropy_probe pll80" \
+            "entropy_probe rom" "random_boots_differ_pll80 pll80" \
+            "random_unseeded_rom rom"; do
+    set -- $spec
+    python3 tools/sos_runner.py --board esp32 --emit-flash $1 --clock $2 \
+        --out .build/e8-$1-$2.bin
+done
+```
+
+- `random_api` at `pll80` and at `rom`: the clock line of E10 first at
+  `pll80`, then `SOS randomapi:` lines and `SOS-E32: halt pass`, the same at
+  both. The kernel is a harness that never reads the source, so the stage shows
+  that the API behaves on the part at each key, as it does on the emulator.
+- `entropy_probe` at `pll80` is the window raw: `SOS entropy: init=1`, the
+  five words found before the first write (`wifi_clk_en`, `perip_clk_en`,
+  `perip_rst_en`, `test_mux`, `saradc_ctrl`), sixteen `sample N: credit=4
+  fresh=1 word=0x...` lines, `paced=1`, `window open i2s0_clk=1`, `window
+  closed i2s0_clk=0`, `closed: credit=0 fresh=0`, `clock words unchanged=1` and
+  `halt pass`. What the part must show:
+  - `paced=1`, `i2s0_clk=1` then `0` and `clock words unchanged=1`: a `0`
+    where a `1` is wanted, or the reverse, is a finding (the emulator keeps
+    none of the window's registers and prints `0` for both clock gates);
+  - the sixteen words are the register's, and are different from one another
+    and from the emulator's. The ESP32's register reads the pseudo-random
+    generator whether or not the window is open, so the words alone do not
+    show that the window feeds it; they must at least not repeat or stick, a
+    run of equal words is a finding. The words found first say what the ROM
+    left: `perip_clk_en` with bit 4 clear and `perip_rst_en` with bit 4 clear
+    mean I2S0 was neither clocked nor in reset.
+- `entropy_probe` at `rom`: `init=0`, the same five words, `no window: words
+  unchanged=1`, `clock words unchanged=1` and `halt pass`; no sample.
+- `random_boots_differ_pll80`: the shipping kernel's boot, seeded through the
+  window: the clock line, the banner, no `SOS: random unseeded` line, a
+  `draw:` line of 32 hex digits, `SOS randomdraw: done`. Press EN and capture
+  again: the `draw:` line must differ from the first boot's. A line `SOS:
+  random unseeded: ...` would say the seed failed.
+- `random_unseeded_rom`: the banner, `SOS: random unseeded: no source` and
+  `SOS randomdraw: the fill answered 15`.
+
+The seed takes about 4 ms (64 words at the 64 us pace), which no line shows.
+Whether 4 bits a word is a fair credit cannot be settled on a conditioned
+register; a run of `entropy_probe` that prints the same word twice in a row
+would say the window is not feeding the register.
 
 **E9. `console_burst`:** that the AHB FIFO alias loses no byte.
 

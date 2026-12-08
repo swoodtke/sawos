@@ -235,12 +235,169 @@ UART0's divisor at 0x00B0_00E1, so `clkdiv` before is the emulator's.
 
 ### 1d. Entropy
 
-The part's random register is 0x3FF7_5144 (0x6003_5144 through the AHB
-alias). Its non-radio feed is the SAR ADC through I2S0, which needs the PLL;
-at the `rom` clock there is none. `entropy_init` answers `false`, so the
-kernel boots unseeded and `random_api` waits for added entropy. The
-emulator answers host randomness and models none of the feed, so it shows
-the plumbing only.
+The part's random register is `WDEV_RND_REG`, 0x3FF7_5144, read through its AHB
+alias 0x6003_5144, the address ESP-IDF reads it by (read IDF/components/soc/
+esp32/include/soc/wdev_reg.h:20). Its non-radio feed is the SAR ADC through
+I2S0, which needs the BBPLL running (read IDF/components/bootloader_support/
+src/bootloader_random_esp32.c:31-35: "I2S requires the PLL to be running").
+The kernel's `entropy_init` follows the clock key:
+
+- at the `rom` clock key there is no feed. It answers `false` and writes
+  nothing, so the kernel boots unseeded (`SOS: random unseeded: no source`)
+  and `random_api` waits for added entropy. The key says which case it is
+  with `PLL_RUNNING`, which every clock key states and `entropy_init`
+  reads.
+- at `pll80`, `pll160` and `pll240` it opens the window of §1e, answers
+  `true`, and the boot's seed is read through it. `entropy_boot_done` closes
+  the window.
+
+The emulator answers host randomness at the register whatever is written and
+models none of the feed, so it shows the plumbing and nothing more: the
+sequence's stores, the seed's path and two boots drawing differently.
+
+### 1e. The window
+
+ESP-IDF's `bootloader_random_enable` and `bootloader_random_disable`
+(IDF/components/bootloader_support/src/bootloader_random_esp32.c, v5.4.1, the
+`BOOTLOADER_BUILD` branches: plain DPORT stores, as this kernel has no driver
+layer to count users) are `entropy_window_open` and `entropy_window_close` in
+`kernel/lib.saw`. Every write reads the word first (`SET_PERI_REG_BITS` and
+`SET_PERI_REG_MASK` do), so each leaves its register's other bits as the ROM
+left them. They are plain stores: there is no analog-bus write on this part,
+so no call into the mask ROM, no `sos_windowed_call` and no IRAM code. The
+whole window runs from the kernel's flash code, which APB's constant 80 MHz
+keeps valid under every PLL key; `check_esp32_clock_iram` has nothing of it to
+hold, and the clock switch it does hold finishes before `entropy_init` runs.
+
+ESP-IDF's bootloader opens the window after `bootloader_clock_configure` has
+put the CPU on the PLL at 80 MHz (read IDF/components/bootloader_support/src/
+esp32/bootloader_esp32.c:205 and 240; `CPU_CLK_FREQ_MHZ_BTLD`, IDF/components/
+soc/esp32/include/soc/soc.h:160). `clock_init` has done the same by the time
+`random_init` runs.
+
+**Opening**, `entropy_window_open`. The first column is the line of
+`bootloader_random_esp32.c`. Register addresses are the base plus the offset
+of the header named (IDF/components/soc/esp32/register/soc/: `reg_base.h`
+gives DPORT 0x3FF0_0000, RTC_CNTL 0x3FF4_8000, SENS 0x3FF4_8800, I2S0
+0x3FF4_F000, SYSCON 0x3FF6_6000):
+
+| IDF line | write | register (header line) |
+|---|---|---|
+| 26 | `DPORT_WIFI_CLK_EN_REG` set `DPORT_WIFI_CLK_RNG_EN`, bit 15 | 0x3FF0_00CC (dport_reg.h:1031, 1062) |
+| 37 | `RTC_CNTL_TEST_MUX_REG` `DTEST_RTC` [31:30] = 2 | 0x3FF4_80A8 (rtc_cntl_reg.h:1754-1760) |
+| 38 | `RTC_CNTL_TEST_MUX_REG` set `ENT_RTC`, bit 29 | rtc_cntl_reg.h:1763 |
+| 39 | `SENS_SAR_START_FORCE_REG` set `SENS_SAR2_EN_TEST`, bit 4 | 0x3FF4_882C (sens_reg.h:203, 255) |
+| 42 | `DPORT_PERIP_CLK_EN_REG` set `DPORT_I2S0_CLK_EN`, bit 4 | 0x3FF0_00C0 (dport_reg.h:934, 965) |
+| 46 | `SENS_SAR_START_FORCE_REG` clear `SENS_ULP_CP_FORCE_START_TOP`, bit 8 | sens_reg.h:243 |
+| 47 | `SENS_SAR_START_FORCE_REG` clear `SENS_ULP_CP_START_TOP`, bit 9 | sens_reg.h:237 |
+| 53-56 | `SYSCON_SARADC_SAR2_PATT_TAB1..4_REG` = 0xADAD_ADAD | 0x3FF6_602C, 30, 34, 38 (syscon_reg.h:233, 241, 249, 257) |
+| 57 | `SENS_SAR_MEAS_WAIT2_REG` `SENS_FORCE_XPD_SAR` [19:18] = 3 | 0x3FF4_880C (sens_reg.h:78, 87-90) |
+| 58 | `SENS_SAR_READ_CTRL_REG` set `SENS_SAR1_DIG_FORCE`, bit 27 | 0x3FF4_8800 (sens_reg.h:11, 20) |
+| 59 | `SENS_SAR_READ_CTRL2_REG` set `SENS_SAR2_DIG_FORCE`, bit 28 | 0x3FF4_8890 (sens_reg.h:762, 772) |
+| 61 | `SYSCON_SARADC_CTRL_REG` set `SYSCON_SARADC_SAR2_MUX`, bit 2 | 0x3FF6_6010 (syscon_reg.h:66, 132) |
+| 62 | `SYSCON_SARADC_CTRL_REG` `SAR_CLK_DIV` [14:7] = 4 | syscon_reg.h:107-110 |
+| 63 | `SYSCON_SARADC_FSM_REG` `RSTB_WAIT` [7:0] = 8 | 0x3FF6_6018 (syscon_reg.h:175, 196-199) |
+| 64 | `SYSCON_SARADC_FSM_REG` `START_WAIT` [23:16] = 10 | syscon_reg.h:184-187 |
+| 65 | `SYSCON_SARADC_CTRL_REG` `WORK_MODE` [4:3] = 0 | syscon_reg.h:125-128 |
+| 66 | `SYSCON_SARADC_CTRL_REG` set `SAR_SEL`, bit 5 | syscon_reg.h:119 |
+| 67 | `SYSCON_SARADC_CTRL_REG` clear `DATA_SAR_SEL`, bit 25 | syscon_reg.h:77 |
+| 68 | `I2S_SAMPLE_RATE_CONF_REG(0)` `RX_BCK_DIV_NUM` [11:6] = 20 | 0x3FF4_F0B0 (i2s_reg.h:1372, 1387-1390) |
+| 69 | `SYSCON_SARADC_CTRL_REG` set `DATA_TO_I2S`, bit 26 | syscon_reg.h:70 |
+| 71 | `I2S_CONF2_REG(0)` clear `I2S_CAMERA_EN`, bit 0 | 0x3FF4_F0A8 (i2s_reg.h:1290, 1335) |
+| 72 | `I2S_CONF2_REG(0)` set `I2S_LCD_EN`, bit 5 | i2s_reg.h:1305 |
+| 73 | `I2S_CONF2_REG(0)` set `I2S_DATA_ENABLE`, bit 4 | i2s_reg.h:1311 |
+| 74 | `I2S_CONF2_REG(0)` set `I2S_DATA_ENABLE_TEST_EN`, bit 3 | i2s_reg.h:1317 |
+| 75 | `I2S_CONF_REG(0)` set `I2S_RX_START`, bit 5 | 0x3FF4_F008 (i2s_reg.h:14, 95) |
+
+The test pattern 0xAD per byte is channel 10 (`en_test`), 12 bits, 3 dB
+(lines 49-52). Line 26 is the RNG's clock gate, which ESP-IDF's non-bootloader
+build writes through `periph_module_enable`; the bootloader build used here
+writes it directly.
+
+**Closing**, `entropy_window_close`, `bootloader_random_disable`:
+
+| IDF line | write |
+|---|---|
+| 82 | `I2S_CONF_REG(0)` clear `I2S_RX_START` |
+| 83 | set `I2S_RX_RESET`, bit 1 (i2s_reg.h:119) |
+| 84 | clear `I2S_RX_RESET` |
+| 85-88 | `I2S_CONF2_REG(0)` clear `I2S_CAMERA_EN`, `I2S_LCD_EN`, `I2S_DATA_ENABLE_TEST_EN`, `I2S_DATA_ENABLE`, in that order |
+| 92 | `DPORT_PERIP_CLK_EN_REG` clear `DPORT_I2S0_CLK_EN` |
+| 98 | `SENS_SAR_READ_CTRL_REG` clear `SENS_SAR1_DIG_FORCE` |
+| 99 | `SENS_SAR_READ_CTRL2_REG` clear `SENS_SAR2_DIG_FORCE` |
+| 102 | `SENS_SAR_START_FORCE_REG` clear `SENS_SAR2_EN_TEST` |
+| 103-104 | `SYSCON_SARADC_CTRL_REG` clear `SAR2_MUX`, `SAR_SEL` and `DATA_TO_I2S` in one store |
+| 105 | `SENS_SAR_MEAS_WAIT2_REG` `SENS_FORCE_XPD_SAR` = 0 |
+| 107 | `SYSCON_SARADC_FSM_REG` `START_WAIT` = 8 |
+| 111 | `DPORT_PERIP_RST_EN_REG` (0x3FF0_00C4, dport_reg.h:970) set `DPORT_I2S0_RST`, bit 4 (dport_reg.h:1000) |
+| 112 | the same bit cleared |
+| 118 | `RTC_CNTL_TEST_MUX_REG` clear `ENT_RTC` |
+| 119 | `RTC_CNTL_TEST_MUX_REG` `DTEST_RTC` = 0 |
+
+**What the window leaves.** I2S0 stopped, reset and its clock gated; the SAR
+ADC out of test mode and its power under FSM control (`FORCE_XPD_SAR` 0, as
+ESP-IDF restores it); the RNG's clock gate set. A later I2S or ADC driver must
+set `DPORT_I2S0_CLK_EN` itself and must not rely on any word the window set;
+ESP-IDF says the same (IDF/components/bootloader_support/include/
+bootloader_random.h:38-39: the disable must run before the RF subsystem, the
+ADC or I2S is initialised). After the window
+closes the register is the part's pseudo-random generator alone, so
+`entropy_sample` answers `Pending` at no credit: the words are hashed into the
+pool and credit nothing, and the generator is not reseeded until a caller adds
+entropy.
+
+**The window leaves the clocks alone.** APB's rate is `SYSCON_SYSCLK_CONF`
+(+0x00) and the two tick dividers (+0x04, +0x08), the CPU's is `DPORT`'s
+`CPU_PER_CONF` and `RTC_CNTL_CLK_CONF`, TIMG0's rate is its own `T0CONFIG`
+prescaler and the console's is UART0's `CLKDIV`. No line above writes any
+of them: the SYSCON words it writes begin at +0x10, the DPORT words are the
+three gates and reset named, and the read-modify-write on each leaves every
+other bit of its word as found, so UART0's and TIMG0's gates (bits 2 and 13 of
+`PERIP_CLK_EN`) are not touched. The `entropy_probe_pll80` case reads the
+seven words of those registers before `entropy_init` and after
+`entropy_boot_done` and prints `clock words unchanged=1` only if none moved;
+its mutant, a window that stores to UART0's divisor, is red.
+
+**Pacing and credit.** A sample folds (XORs) every read taken, and is
+credited 4 bits at most once per `E32_SAMPLE_GAP_NS`, 64,000 ns, on TIMG0
+(`timer_now_ns`), while the window is open. The pace is ESP-IDF's tested rate
+for this part's bootloader fill: one word each `RNG_CPU_WAIT_CYCLE_NUM` = 80
+* 32 * 2 CPU cycles (read IDF/components/bootloader_support/src/
+bootloader_random.c:35, "extra factor of 2 is precautionary"). The bootloader
+runs the CPU at 80 MHz (`CPU_CLK_FREQ_MHZ_BTLD`), so the count is 64 us. The
+comment at the read (bootloader_random.c:66-67) puts the source at one bit of
+entropy per 40 APB cycles, which it equates to 80 CPU cycles, a 160 MHz CPU;
+read at 80 MHz the same count is twice as long, and this kernel takes that
+slower reading, 64 us. The pace is a time and not a cycle count, since the
+source accrues per APB cycle and APB is 80 MHz under every PLL key. The
+credit, 4 bits a paced word, is a margin of this design, the S3's
+(`hal/xtensa-esp32s3/ABI.md` §20), and not a measurement: nothing can measure
+a rate from a conditioned register, and only the part shows whether the writes
+enable a source. A read sooner than the gap after the last credited one is
+`Pending`, its fold still mixed; with `wait` the sample reads on, folding,
+until the gap has passed, so every sample of the boot's seed is credited. The
+seed takes 64 words at 4 bits (256 bits), about 4 ms. `esp_random`'s 16 APB
+cycles (hw_random.c:43) is the radio's rate, with WiFi or Bluetooth running,
+and is not this source's.
+
+**`entropy_found()`** answers the five words `entropy_init` found before its
+first write: `DPORT_WIFI_CLK_EN`, `DPORT_PERIP_CLK_EN`, `DPORT_PERIP_RST_EN`,
+`RTC_CNTL_TEST_MUX` and `SYSCON_SARADC_CTRL`, read at every clock key
+including `rom`. The shipping kernel prints none; board stage E8 prints them.
+They say what the ROM's direct boot leaves: whether I2S0 is clocked or held in
+reset and whether the SAR's test mux is off. The kernel credits what it
+writes, whatever they were.
+
+**What the emulator shows.** The emulator reads each of the window's registers
+as 0 and keeps nothing written, so a store is `value` over a 0 read. The
+runner holds the run's device stores to the two sequences above, in order, with
+the source line of each beside it in the runner (`E32_WINDOW_OPEN_STORES`,
+`E32_WINDOW_CLOSE_STORES`), and at `rom` holds the kernel to no store to any
+of those addresses. `RNG_DATA_REG` answers host randomness, so two boots draw
+differently (`random_boots_differ_pll80`) whatever the window did. It shows
+nothing of whether the writes enable a source, whether 4 bits a word is a fair
+credit, or whether the part's register is pseudo-random with the window
+absent. Board stage E8 asks the part.
 
 ## 2. Flash
 
