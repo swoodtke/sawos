@@ -46,8 +46,8 @@ is one of the gate's profiles (`sos_runner.ARCHES`), the ESP32-S3
 (`sos_runner.ESP32S3_ARCH`) or the ESP32 (`sos_runner.ESP32_ARCH`), each of
 the last two with Espressif's tools; any other is refused, naming the board.
 An Xtensa board's profile is written at its default build keys
-(`sos_runner.ESP32S3_DEFAULT_KEYS`, `sos_runner.ESP32_DEFAULT_KEYS` for the
-ESP32, whose clock is the 80 MHz PLL), and for every
+(`sos_runner.ESP32S3_PRODUCT_KEYS`, `sos_runner.ESP32_DEFAULT_KEYS` for the
+ESP32; the clock of each is the 80 MHz PLL), and for every
 command `sosimage build`
 and `flash` compile an image's kernel at each key its `[keys]` states
 instead, refusing a key or a value the board's `board.toml` does not list;
@@ -254,7 +254,7 @@ class Session:
                         else self.runner._esp32s3_profile)
                 keys = (self.runner.ESP32_DEFAULT_KEYS
                         if arch is self.runner.ESP32_ARCH
-                        else self.runner.ESP32S3_DEFAULT_KEYS)
+                        else self.runner.ESP32S3_PRODUCT_KEYS)
                 path = make(clang, lld, self.blade, keys, build)
             else:
                 path = self.runner._gate_profile(arch, clang, lld, self.blade,

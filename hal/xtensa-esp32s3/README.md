@@ -58,8 +58,9 @@ kernel/hot.txt      this HAL's part of the kernel functions an IPC round trip
                     states (ABI.md §14j)
 keys/               an image's build keys, each a module mapped to one of
                     these directories: `s3clock` (`clock-rom`, the
-                    default, `clock-xtal40`, `clock-pll80`, `clock-pll160`
-                    and `clock-pll240`), `s3flash` (`flash-rom`, the
+                    runner's default, `clock-xtal40`, `clock-pll80`, a
+                    product's default, `clock-pll160` and `clock-pll240`),
+                    `s3flash` (`flash-rom`, the
                     default, `flash-dio80`, `flash-qio80`, `flash-dio40`
                     and `flash-qio40`), `s3stall` (`stall-off`, the
                     default, and `stall-on`), `s3console` (`console-rom`,

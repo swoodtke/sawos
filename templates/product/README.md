@@ -59,8 +59,8 @@ The ESP32's clock key takes `pll80` (the default), `rom`, `pll160` and
 loads it from. A board's keys and their values are listed in its `board.toml`
 in the sawos tree (`.sawos/hal/xtensa-esp32s3/board.toml`); a key an image
 leaves out
-keeps its default, on the ESP32-S3 the clock the ROM left (`rom`; the ESP32's
-is `pll80`), the
+keeps its default, on both boards the 80 MHz PLL (`clock = "pll80"`; `"rom"`
+keeps the clock the ROM left), the
 flash read as the ROM left it (`flash = "rom"`), the console uncounted
 (`stall = "off"`), the console at the ROM's 115200 (`console = "rom"`) and
 the kernel's `core` functions of an IPC round trip linked into IRAM

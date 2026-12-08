@@ -2093,10 +2093,10 @@ a board" is the order to find out in.
   (§14a); the `mhz=` of a clock key's line (`keys/clock-common`) is the
   measurement. SYSTIMER's 16 MHz is
   the clock to time with. *Prepared for:* the kernel times only with
-  SYSTIMER and the UART divisor is the ROM's. An image at the default clock
-  key, `rom`, changes no clock; one at `xtal40` sets the crystal's
-  pre-divider to 1 and prints the CPU's speed measured before and after
-  (§14). *On silicon (rev v0.2, ROM `esp32s3-20210327`):* code runs far
+  SYSTIMER and the UART divisor is the ROM's. An image at `rom`, the
+  runner's default clock key, changes no clock; one at `xtal40` sets the
+  crystal's pre-divider to 1 and prints the CPU's speed measured before and
+  after (§14). *On silicon (rev v0.2, ROM `esp32s3-20210327`):* code runs far
   slower than here: `timer_tick`'s payload spins a fixed count of
   instructions, which takes some forty seconds on the part (the spin at the
   ROM's 20 MHz, and the share the tick takes of it, `tick_cost`'s
@@ -3065,8 +3065,9 @@ stays 80 MHz and the flash 20 MHz.
 ### 14d. What each key sets
 
 The key is chosen per image at build time (`s3clock`, `keys/clock-*/`); `rom`
-is the default everywhere. The case key `"clock"` sets it, and `--emit-flash
-CASE --clock KEY` overrides it for a board image.
+is the default of the runner's smoke profile, `pll80` the default of a
+product's image. The case key `"clock"` sets it, and `--emit-flash CASE
+--clock KEY` overrides it for a board image.
 
 A product's image chooses its keys in its description's `[keys]`, each value
 one of the key's in this board's `board.toml`:
@@ -3089,7 +3090,10 @@ value the board does not list, by name, and compile the kernel with each
 stated key's module mapped to its value's directory (`keyed_profile` in
 tools/sosimage/src/product.saw); a key the image leaves out keeps the
 profile's directory, which in the profile `tools/product.py` writes is the
-default, `rom`, `rom`, `off`, `rom` and `off`. So `tools/sawos.py build`, `run`, `test` and
+default, `pll80`, `rom`, `off`, `rom` and `off` (`ESP32S3_PRODUCT_KEYS`; at
+the ROM's 20 MHz the 1 ms tick takes about a third of the CPU, at `pll80` a
+tenth, and an image may still state `clock = "rom"`). So `tools/sawos.py
+build`, `run`, `test` and
 `flash` all build a product's image at its keys, and the build prints them
 first (`keys clock=xtal40`).
 

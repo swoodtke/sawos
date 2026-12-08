@@ -412,8 +412,9 @@ tools. Nothing reaches the network: every run has a sawos cache of its own
 and a git limited to local transports (`_product_run`). The S3 and ESP32
 smokes each end with the same phase for the template's image of their board
 (`hello-esp32s3`, `hello-esp32`): `test`, `flash`'s lines held to the board
-image it wrote, a keyed build of the board's clock and the refusals of a key
-and a value it does not list. Each phase rebuilds
+image it wrote, a build at `rom` and one at another clock key (a product
+image that states no clock key builds at `pll80` on both boards), and the
+refusals of a key and a value it does not list. Each phase rebuilds
 the builder in place, as a product does, and fails unless it is the same
 binary. `--case product` runs a phase alone.
 

@@ -25282,6 +25282,12 @@ ESP32S3_MAGIC = 0xAEDB041D
 # stands (`[hot] default`).
 ESP32S3_DEFAULT_KEYS = ("rom", False, False, False, "rom", "rom", "off")
 
+# The keys a product image on the S3 boards builds at when it states none:
+# the runner's own, but the 80 MHz PLL clock, at which the 1 ms tick takes a
+# fraction of the CPU it takes at the ROM's 20 MHz. `rom` stays a value an
+# image may choose, and the runner's smoke profiles keep `rom`.
+ESP32S3_PRODUCT_KEYS = ("pll80",) + ESP32S3_DEFAULT_KEYS[1:]
+
 # The ESP32's default build keys: the 80 MHz PLL clock, with the S3's other
 # slots unused and the console at the ROM's baud rate and the kernel stamping
 # nothing. `rom` stays a value an image may choose.
@@ -25302,6 +25308,18 @@ def _key_hot(key):
 ESP32S3_CLOCK_XTAL40_LINES = [
     "SOS-S3: clock xtal40 sysclk=0x000a8401->0x000a8401 "
     "cpu_per=0x00000000->0x00000000 mhz=",
+    " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 "
+    "rtc_date=0x00000000\n"]
+
+# The `pll80` clock line as the emulator prints it, in two parts around the
+# measured speed, which follows host time and is not asserted. The emulator's
+# word has the CPU on the PLL already, so the key keeps it and brings nothing
+# up (`bbpll=kept`); its three clock stores are dropped, and RTC_CNTL_OPTIONS0
+# and the analog master read 0 (ABI.md §14e).
+ESP32S3_CLOCK_PLL80_LINES = [
+    "SOS-S3: clock pll80 sysclk=0x000a8401->0x000a8401 "
+    "cpu_per=0x00000000->0x00000000 options0=0x00000000->0x00000000 "
+    "bbpll=kept ana_conf0=0x00000000 mhz=",
     " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 "
     "rtc_date=0x00000000\n"]
 
@@ -26851,12 +26869,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # emulator's word has the CPU on the PLL already, so the key keeps it and
     # brings nothing up (`bbpll=kept`); its three clock stores are dropped,
     # and RTC_CNTL_OPTIONS0 and the analog master read 0 (ABI.md §14e).
-    clock_pll80_lines = [
-        "SOS-S3: clock pll80 sysclk=0x000a8401->0x000a8401 "
-        "cpu_per=0x00000000->0x00000000 options0=0x00000000->0x00000000 "
-        "bbpll=kept ana_conf0=0x00000000 mhz=",
-        " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 "
-        "rtc_date=0x00000000\n"]
+    clock_pll80_lines = ESP32S3_CLOCK_PLL80_LINES
     # The clock line of a key that sets the LDOs (`pll160`, `pll240`) as the
     # emulator prints it, `sysclk` and `cpu_per` the clock words it found
     # (the emulator's own, unless a case hands others in): `pll80`'s, then
@@ -34253,12 +34266,12 @@ _PRODUCT_XTENSA = {
         "image": "hello-esp32s3", "arch": ESP32S3_ARCH,
         "chip": "esp32s3", "at": 0x0,
         "module_paths": _esp32s3_module_paths,
-        "default_keys": ESP32S3_DEFAULT_KEYS,
+        "default_keys": ESP32S3_PRODUCT_KEYS,
         "modules": ("s3clock=", "s3flash=", "s3stall=", "s3console=",
                     "xtprof="),
         "clock": "xtal40", "keyed": "hello-xtal40",
         "clock_lines": ESP32S3_CLOCK_XTAL40_LINES,
-        "default_lines": [],
+        "default_lines": ESP32S3_CLOCK_PLL80_LINES,
         "code": b"SOS-S3: clock xtal40 sysclk=0x",
         "keys": "`clock`, `flash`, `stall`, `console`, `prof`",
         "clocks": '"rom", "xtal40", "pll80", "pll160", "pll240"',
@@ -34360,9 +34373,9 @@ def _product_rows_xtensa(board, scratch, builder_before):
         if emulated[at:at + len(board)] == board:
             return (f"{board_bin} is the emulator's image: it was not linked "
                     "for a part")
-        # Built at the board's default build keys (the S3's ROM clock and
-        # flash with the console uncounted, the ESP32's 80 MHz PLL), held to
-        # a literal so that `ESP32S3_DEFAULT_KEYS` and `ESP32_DEFAULT_KEYS`,
+        # Built at the board's product keys (the 80 MHz PLL clock on both, the
+        # flash as the ROM reads it, the console uncounted), held to
+        # a literal so that `ESP32S3_PRODUCT_KEYS` and `ESP32_DEFAULT_KEYS`,
         # which product.py writes the profile at, cannot drift unseen.
         with open(os.path.join(product, "build", arch["name"],
                                "sosimage.profile.json")) as f:
@@ -34429,6 +34442,22 @@ def _product_rows_xtensa(board, scratch, builder_before):
                              "expect_clean_exit": True},
                             arch, r.returncode, r.stdout, False)
         return None if ok else f"{reason}; stderr {r.stderr!r}"
+
+    def rom_tests_pass():
+        # The ROM's clock stays a value an image may choose: it boots with
+        # no clock line, as the S3's kernel prints one for a PLL key alone.
+        name = "hello-rom"
+        keyed_image(name, 'clock = "rom"')
+        r = _sawos_py(product, ["test", name], tree)
+        ok, reason = _check({"expect_out": ["keys clock=rom", *PRODUCT_GREETER,
+                                            f"test {name}: passed"],
+                             "expect_clean_exit": True},
+                            arch, r.returncode, r.stdout, False)
+        if not ok:
+            return f"{reason}; stderr {r.stderr!r}"
+        if "SOS-S3: clock" in r.stdout:
+            return f"a `rom` clock printed a clock line: {r.stdout}"
+        return None
 
     def keyed_flashes():
         keyed_image(keyed, f'clock = "{clock}"')
@@ -34500,6 +34529,8 @@ def _product_rows_xtensa(board, scratch, builder_before):
         ("product_test_passes", tests_pass),
         ("product_flash", flashes),
         ("product_unkeyed_prints_no_keys", unkeyed_prints_no_keys),
+        *([("product_rom_test_passes", rom_tests_pass)]
+          if spec["console_keys"] else []),
         ("product_keyed_test_passes", keyed_tests_pass),
         ("product_keyed_flash", keyed_flashes),
         ("product_key_unknown", key_refused(
@@ -34520,11 +34551,12 @@ def _product_rows_xtensa(board, scratch, builder_before):
         '`clock` in [keys] is "pll320", which is not one of the board '
         f'{chip}\'s values for it, {spec["clocks"]}')))
     if spec["console_keys"]:
-        # A flash key but `rom` needs a clock key on the PLL: at the
-        # profile's `rom` clock the kernel's compile refuses it, by the
-        # key's assertion (hal/xtensa-esp32s3/ABI.md §18d).
+        # A flash key but `rom` needs a clock key on the PLL: at a `rom`
+        # clock, stated here since the product's default is on the PLL, the
+        # kernel's compile refuses it, by the key's assertion
+        # (hal/xtensa-esp32s3/ABI.md §18d).
         rows.append(("product_flash_key_needs_pll", key_refused(
-            "x-dio80", 'flash = "dio80"',
+            "x-dio80", 'clock = "rom"\nflash = "dio80"',
             "dio80 needs a clock key on the PLL: pll80, pll160 or pll240")))
     rows.append(("product_builder_unchanged", builder_unchanged))
     return rows
