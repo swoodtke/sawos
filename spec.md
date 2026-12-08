@@ -5016,7 +5016,15 @@ arm their own.
 - **The wait word's `sos` side.** The floor exports `sos_wait_word`,
   `sos_thread_wake` and `sos_park`. The runtime registers each thread's word
   as the thread enters its block, with the process's Clock once it holds one,
-  and its task executor writes it around the waits it bounds (§10.1).
+  and its task executor writes it around the waits it bounds (§10.1). The
+  runtime exports the same two writes to a C caller, which has neither the
+  Clock's handle nor the thread's block: `sos_rt_wait_until` writes the
+  calling thread's word (a deadline, none, or 0 for a plain wait), registering
+  it with the Clock first for a deadline, and `sos_rt_wait_clear` gives it back
+  to 0. The word stays as written until cleared, and the runtime's own waits on
+  the thread read it too, so a caller clears it as its wait ends. A thread ends
+  itself from anywhere in its stack with `sos_rt_thread_exit`, through the
+  handle its block holds, as it ends when its `run` returns.
 - **Launching is a capability.** `process_create` requires the launch
   capability, `SystemRight.ProcessCreate`, minted at boot to the root
   server. Ordinary processes cannot create processes in v1 — they ask the

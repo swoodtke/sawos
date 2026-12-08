@@ -1,0 +1,211 @@
+// The adapter's RTOS objects over sawos primitives: tasks, semaphores, mutexes,
+// queues, event groups, software timers, the critical section and the log
+// ring. `adapter.c` wraps them as the three tables' entries; the tests drive
+// both.
+//
+// Every wait takes a timeout in nanoseconds: 0 polls, `RADIO_FOREVER` waits
+// without end, any other value is a duration. A blocking call makes its
+// deadline once, from the Monotonic clock, and parks on the thread's wait word
+// (`sos_rt_wait_until`), so a wake that is not its own (a latch left by an
+// earlier give) re-checks and parks again until the same instant.
+//
+// All of the objects' state is guarded by the one critical section
+// (`radio_cs_enter`), which excludes only threads on one core: the radio is
+// granted core 0 alone, and every thread of it checks that at its start.
+// Nothing here parks or exits inside the section.
+
+#ifndef RADIO_RTOS_H
+#define RADIO_RTOS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define RADIO_FOREVER UINT64_MAX
+
+// The FreeRTOS tick the libraries' tick-counted timeouts are in: IDF's
+// default `CONFIG_FREERTOS_HZ`. `OSI_FUNCS_TIME_BLOCKING` is the tick count
+// (and the millisecond count of the BLE table) that means no timeout.
+#define RADIO_TICK_HZ 100u
+#define RADIO_TICK_MS (1000u / RADIO_TICK_HZ)
+#define RADIO_BLOCKING 0xffffffffu
+
+// `Priority` tags: the bands a task or the timer thread starts at.
+#define RADIO_BAND_NORMAL 2u
+#define RADIO_BAND_HIGH 3u
+#define RADIO_BAND_RT0 4u
+#define RADIO_BAND_RT1 5u
+
+// FreeRTOS priority that `configMAX_PRIORITIES` is one past.
+#define RADIO_MAX_PRIORITIES 25u
+
+// A Wi-Fi task at or above this FreeRTOS priority runs at `High`, any other at
+// `Normal`. IDF's own tasks of the radio sit at the top of its range (23 of
+// 25); the true asks are in the log ring at each creation.
+#define RADIO_WIFI_HIGH_PRIO 19u
+
+// What a task is created for, which picks its band with its priority.
+typedef enum {
+    RADIO_OWNER_WIFI,
+    RADIO_OWNER_BT,
+    RADIO_OWNER_TIMER,
+} radio_owner;
+
+// ---- The critical section (section.c) -------------------------------------
+
+// Enter and leave the section the adapter's state and the libraries' critical
+// sections share. Nothing in the adapter takes the section by any other name,
+// so how the radio's threads exclude one another is these two functions and
+// `radio_core_check`.
+void radio_cs_enter(void);
+void radio_cs_leave(void);
+
+// Stop the radio if the calling thread is not on core 0.
+void radio_core_check(void);
+
+// ---- Time and memory (rtos.c) ---------------------------------------------
+
+uint64_t radio_now_ns(void);
+uint64_t radio_now_us(void);
+
+// A tick count or a millisecond count as a timeout in nanoseconds;
+// `RADIO_BLOCKING` is `RADIO_FOREVER`.
+uint64_t radio_ticks_ns(uint32_t ticks);
+uint64_t radio_ms_ns(uint32_t ms);
+
+// Zeroed memory, aligned to 16, and its release; NULL when none is left.
+void *radio_alloc(uintptr_t size);
+void radio_free(void *block);
+
+// ---- The log ring (ring.c) ------------------------------------------------
+
+// Append one line, whole or not at all, a newline added when `text` lacks
+// one. Nothing here traps or parks, so it is legal inside a section. A line
+// that does not fit is dropped and counted; the count is written, as a line
+// of its own, ahead of the next line that fits. Returns 1 when `text` was
+// appended.
+uint32_t radio_log_write(const char *text, uint32_t len);
+
+// Format a line (`%s`, `%u`, `%d`, `%x`, `%%`) and append it.
+void radio_logf(const char *format, ...);
+
+// Move up to `cap` bytes out of the ring, oldest first; the number moved.
+uint32_t radio_log_read(char *out, uint32_t cap);
+
+// The bytes waiting, and the lines dropped since the ring last took one.
+uint32_t radio_log_pending(void);
+uint32_t radio_log_dropped(void);
+
+// Write everything waiting to the runtime's console. A thread that may park
+// calls this outside a section: the console's writer takes a lock.
+void radio_log_drain(void);
+
+// ---- Tasks ----------------------------------------------------------------
+
+struct radio_thread;
+
+// The calling thread's record, made on its first call. A thread the adapter
+// did not start is registered by it, and stops the radio off core 0.
+struct radio_thread *radio_self(void);
+
+// Make a task: a thread of the process, its stack from the process's arena,
+// started at the band `owner` and `priority` choose. `*handle` (when not NULL)
+// is written before the thread can run. Returns 1, or 0 when the process has
+// no thread, stack or record left. `core` is logged and otherwise ignored: the
+// task starts on the creator's core, which the radio holds to core 0.
+int radio_task_create(radio_owner owner, void (*entry)(void *),
+                      const char *name, uint32_t stack_bytes, void *param,
+                      uint32_t priority, void **handle, uint32_t core);
+
+// End `task`: the caller itself when it is NULL or the caller's own record,
+// which does not return. Another task leaves the list it waits on inside this
+// call, so what it waited on may be deleted at once, and exits at its next
+// wait of the adapter's, giving back the mutexes it holds. A task parked on a
+// mutex exits once it has the mutex.
+void radio_task_delete(struct radio_thread *task);
+
+// Wake `task` from whatever park it is in: a task that is not parked has the
+// wake latched, and its next wait looks again.
+void radio_task_wake(struct radio_thread *task);
+
+// Park for a number of ticks (0 yields), and give the processor up.
+void radio_task_delay(uint32_t ticks);
+void radio_task_yield(void);
+
+uint32_t radio_thread_priority(const struct radio_thread *task);
+uint32_t radio_thread_id(const struct radio_thread *task);
+
+// The stack `task` runs on.
+const uint8_t *radio_thread_stack(const struct radio_thread *task);
+
+// Hand back the stack of a thread that has ended or is ending, `id` being the
+// thread's: a task made later takes it once the kernel says no thread has
+// `id`, and not before. A stack that finds the list full of live threads is
+// leaked, and the ring says so.
+void radio_stack_retire(uint8_t *stack, uint32_t bytes, uint32_t id);
+
+// The calling thread's own binary semaphore, made on first use.
+struct radio_sem *radio_thread_sem(void);
+
+// The band `owner` and `priority` start a task at.
+uint32_t radio_band(radio_owner owner, uint32_t priority);
+
+// ---- Semaphores, mutexes, queues, event groups ----------------------------
+
+struct radio_sem;
+struct radio_mutex;
+struct radio_queue;
+struct radio_evgroup;
+
+struct radio_sem *radio_sem_create(uint32_t max, uint32_t initial);
+void radio_sem_delete(struct radio_sem *sem);
+int radio_sem_take(struct radio_sem *sem, uint64_t timeout_ns);
+int radio_sem_give(struct radio_sem *sem);
+uint32_t radio_sem_count(struct radio_sem *sem);
+
+// A recursive mutex over `sos.Lock`: the holder is raised to the level of the
+// threads waiting for it. Unlocking a mutex the caller does not hold fails.
+struct radio_mutex *radio_mutex_create(void);
+void radio_mutex_delete(struct radio_mutex *mutex);
+int radio_mutex_lock(struct radio_mutex *mutex, uint64_t timeout_ns);
+int radio_mutex_unlock(struct radio_mutex *mutex);
+
+struct radio_queue *radio_queue_create(uint32_t length, uint32_t item_size);
+// A NULL queue is no queue, and deleting it does nothing.
+void radio_queue_delete(struct radio_queue *queue);
+int radio_queue_send(struct radio_queue *queue, const void *item,
+                     int front, uint64_t timeout_ns);
+int radio_queue_recv(struct radio_queue *queue, void *item,
+                     uint64_t timeout_ns);
+uint32_t radio_queue_waiting(struct radio_queue *queue);
+
+// The threads waiting on `queue` to send or receive.
+uint32_t radio_queue_blocked(struct radio_queue *queue);
+
+// FreeRTOS's event group: 24 usable bits.
+#define RADIO_EVENT_BITS 0x00ffffffu
+
+struct radio_evgroup *radio_evgroup_create(void);
+void radio_evgroup_delete(struct radio_evgroup *group);
+uint32_t radio_evgroup_set(struct radio_evgroup *group, uint32_t bits);
+uint32_t radio_evgroup_clear(struct radio_evgroup *group, uint32_t bits);
+uint32_t radio_evgroup_wait(struct radio_evgroup *group, uint32_t bits,
+                            int clear_on_exit, int wait_for_all,
+                            uint64_t timeout_ns);
+
+// ---- Software timers (timers.c) -------------------------------------------
+
+// The libraries' `ETSTimer`, by the address they hold it at: `setfn` makes the
+// timer's record, `arm` and `arm_us` set it running (`repeat` rearms it at its
+// own period), `disarm` stops it and `done` drops the record. A callback runs
+// on the timer thread, which `setfn` starts, outside the section.
+// A timer keeps the function of its first `setfn` until `done`; a NULL function
+// is refused.
+void radio_timer_setfn(void *timer, void (*callback)(void *), void *arg);
+void radio_timer_arm_ns(void *timer, uint64_t delay_ns, int repeat);
+void radio_timer_disarm(void *timer);
+void radio_timer_done(void *timer);
+
+// Timers that are armed now.
+uint32_t radio_timer_armed(void);
+
+#endif

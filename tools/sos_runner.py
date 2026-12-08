@@ -185,6 +185,11 @@ RV32_VIRT_MODULE = f"rv32virt={os.path.join(HAL_DIR, 'riscv32', 'kernel')}"
 # checked. Kept in step with that enum.
 EXIT_PROCESS_FAULT = 5
 
+# `ExitCode.UmodeFault` in kernel/core/diag.saw: what the machine exits with
+# when root itself takes a hardware fault, an illegal instruction among them.
+# Kept in step with that enum.
+EXIT_UMODE_FAULT = 2
+
 # `ExitCode.BadImage` in kernel/core/diag.saw: what the machine exits with when
 # its boot image is refused (`fatal_image`). Kept in step with that enum.
 EXIT_BAD_IMAGE = 4
@@ -318,6 +323,24 @@ CORE_UNMAP_REMAP_PKG = os.path.join(TESTS_DIR, "core-unmap-remap")
 CORE_LOCK_CHURN_PKG = os.path.join(TESTS_DIR, "core-lock-churn")
 CORE_SECTION_PKG = os.path.join(TESTS_DIR, "core-section")
 CORE_LOCK_PKG = os.path.join(TESTS_DIR, "core-lock")
+RADIO_RTOS_PKG = os.path.join(TESTS_DIR, "radio-rtos")
+# What `tests/radio-rtos` prints, in order: a group's line is `ok`, or says
+# how many of its checks failed, and the lines of the ring's drain are the
+# ones the program wrote to it.
+RADIO_RTOS_LINES = [
+    "SOS radiortos: semaphores: ok\n",
+    "SOS radiortos: mutexes: ok\n",
+    "SOS radiortos: queues: ok\n",
+    "SOS radiortos: event groups: ok\n",
+    "SOS radiortos: tasks: ok\n",
+    "SOS radiortos: timers: ok\n",
+    "SOS radiortos: critical sections: ok\n",
+    "SOS radiortos: ring: line one, drained to the console\n"
+    "SOS radiortos: ring: line two\n",
+    "SOS radiortos: log ring: ok\n",
+    "SOS radiortos: done\n",
+]
+RADIO_RTOS_CORE_PKG = os.path.join(TESTS_DIR, "radio-rtos-core")
 CORE_PKTRING_PKG = os.path.join(TESTS_DIR, "core-pktring")
 CORE_DOOM_FIRST_PKG = os.path.join(TESTS_DIR, "core-doom-first")
 CHILD_TWO_DELIVERIES_PKG = os.path.join(TESTS_DIR, "child-two-deliveries")
@@ -5739,6 +5762,40 @@ TEST_CASES = [
                        "SOS pktring: root, on core 0, took 2000 echoes in "
                        "order\n"],
         "expect_clean_exit": True,
+    },
+    {
+        # The radio adapter's RTOS objects, timers, critical sections and log
+        # ring, driven through its three tables (`tests/radio-rtos`): the
+        # same program the ESP32-S3 smoke runs windowed
+        # (`radio_rtos_windowed`). A group's line is `ok` or the number of its
+        # checks that failed, after a line for each; a check on time asserts
+        # at least the time its wait was for, never how long it took.
+        "name": "radio_rtos",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": RADIO_RTOS_PKG,
+        # The adapter's records are 24; the kernel's floor is 8 threads.
+        "limits": {"slabs": {"threads": 32}},
+        "expect_out": ["{banner}"] + RADIO_RTOS_LINES,
+        "expect_regex": [r"\A(?![\s\S]*SOS radiortos: FAIL)"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A thread of the radio adapter on core 1: the adapter's critical
+        # section keeps its threads apart only on one core, so its first call
+        # from another stops the process, which is root's, and with it the
+        # machine (`tests/radio-rtos-core`).
+        "name": "radio_rtos_core",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": RADIO_RTOS_CORE_PKG,
+        "expect_out": ["{banner}",
+                       "SOS radiocore: a thread on core 1 calls the adapter\n",
+                       "SOS: fault illegal-instruction cause=0x00000002 "],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiocore: the adapter let it "
+                         r"through)"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_UMODE_FAULT,
     },
     {
         # The inheritance lock's raise and its lowering at the give (spec §7),
@@ -25627,6 +25684,10 @@ def _radio_mutant(which, base, clang, scratch):
     elif which == "table_member":
         mutant.table_patch = ("g_coex_adapter_funcs", "_env_is_chip",
                               0x4200_0000)
+    elif which == "table_entry":
+        mutant.table_patch = ("g_wifi_osi_funcs", "_semphr_take", 0x4200_0000)
+    elif which == "table_stub":
+        mutant.table_patch = ("g_wifi_osi_funcs", "_env_is_chip", 0x4200_0000)
     elif which == "pin_byte":
         copy = os.path.join(scratch, "espressif")
         if os.path.exists(copy):
@@ -29893,6 +29954,20 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                            "b=1275536650\n"],
             "expect_clean_exit": True,
         },
+        {
+            # The radio adapter's RTOS objects, timers, critical sections and
+            # log ring, windowed as the radio is, and driven through its three
+            # tables as the gate's `radio_rtos` drives them
+            # (`tests/radio-rtos`): the same program, built for this board,
+            # whose arena the image's linker script sizes.
+            "name": "radio_rtos_windowed",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": RADIO_RTOS_PKG,
+            "limits": {"slabs": {"threads": 32}},
+            "expect_out": ["{banner}"] + RADIO_RTOS_LINES,
+            "expect_regex": [r"\A(?![\s\S]*SOS radiortos: FAIL)"],
+            "expect_clean_exit": True,
+        },
         # A windowed C child beside a call0 Saw root, which wakes on the
         # child's end and runs to its own.
         windowed_child(
@@ -31650,6 +31725,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             ("archive_outside", "check 6", "is linked from outside"),
             ("table_member", "check 7", "not NULL"),
             ("table_missing", "check 7", "is not in the link"),
+            ("table_entry", "check 7",
+             "not the entry radio_wifi_semphr_take"),
+            ("table_stub", "check 7",
+             "not the entry radio_wifi_env_is_chip"),
         ]
         radio_cases = [
             {"name": "radio_link", "radio_link": "s3"},

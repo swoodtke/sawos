@@ -3,7 +3,7 @@
 #ifndef RADIO_H
 #define RADIO_H
 
-// Writes `name` and a newline to the log ring, `radio_log`, and then stops the
+// Writes `name` as a line to the log ring (`rtos.h`) and then stops the
 // process with an illegal instruction, which the kernel ends it for.
 void radio_stop(const char *name) __attribute__((noreturn));
 

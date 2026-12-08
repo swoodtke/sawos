@@ -1,0 +1,114 @@
+// The table entries `adapter.c` implements, each by the name `tables.c` gives
+// its member (`radio_wifi_*`, `radio_coex_*`, `radio_bt_*`), with the
+// signature the libraries call it by. `tables.c` stores them as `radio_fn`,
+// the one pointer type its members share; the tests call them back through
+// their own types.
+
+#ifndef RADIO_ADAPTER_H
+#define RADIO_ADAPTER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// ---- Wi-Fi: wifi_osi_funcs_t ----------------------------------------------
+
+void *radio_wifi_spin_lock_create(void);
+void radio_wifi_spin_lock_delete(void *lock);
+uint32_t radio_wifi_wifi_int_disable(void *mux);
+void radio_wifi_wifi_int_restore(void *mux, uint32_t level);
+void radio_wifi_task_yield_from_isr(void);
+void *radio_wifi_semphr_create(uint32_t max, uint32_t initial);
+void radio_wifi_semphr_delete(void *sem);
+int32_t radio_wifi_semphr_take(void *sem, uint32_t ticks);
+int32_t radio_wifi_semphr_give(void *sem);
+void *radio_wifi_wifi_thread_semphr_get(void);
+void *radio_wifi_mutex_create(void);
+void *radio_wifi_recursive_mutex_create(void);
+void radio_wifi_mutex_delete(void *mutex);
+int32_t radio_wifi_mutex_lock(void *mutex);
+int32_t radio_wifi_mutex_unlock(void *mutex);
+void *radio_wifi_queue_create(uint32_t length, uint32_t item_size);
+void radio_wifi_queue_delete(void *queue);
+int32_t radio_wifi_queue_send(void *queue, void *item, uint32_t ticks);
+int32_t radio_wifi_queue_send_from_isr(void *queue, void *item, void *woken);
+int32_t radio_wifi_queue_send_to_back(void *queue, void *item, uint32_t ticks);
+int32_t radio_wifi_queue_send_to_front(void *queue, void *item,
+                                       uint32_t ticks);
+int32_t radio_wifi_queue_recv(void *queue, void *item, uint32_t ticks);
+uint32_t radio_wifi_queue_msg_waiting(void *queue);
+void *radio_wifi_event_group_create(void);
+void radio_wifi_event_group_delete(void *group);
+uint32_t radio_wifi_event_group_set_bits(void *group, uint32_t bits);
+uint32_t radio_wifi_event_group_clear_bits(void *group, uint32_t bits);
+uint32_t radio_wifi_event_group_wait_bits(void *group, uint32_t bits,
+                                          int clear_on_exit, int wait_for_all,
+                                          uint32_t ticks);
+int32_t radio_wifi_task_create_pinned_to_core(void *entry, const char *name,
+                                              uint32_t stack_bytes,
+                                              void *param, uint32_t priority,
+                                              void *handle, uint32_t core);
+int32_t radio_wifi_task_create(void *entry, const char *name,
+                               uint32_t stack_bytes, void *param,
+                               uint32_t priority, void *handle);
+void radio_wifi_task_delete(void *task);
+void radio_wifi_task_delay(uint32_t ticks);
+int32_t radio_wifi_task_ms_to_tick(uint32_t ms);
+void *radio_wifi_task_get_current_task(void);
+int32_t radio_wifi_task_get_max_priority(void);
+void radio_wifi_timer_arm(void *timer, uint32_t ms, uint32_t repeat);
+void radio_wifi_timer_disarm(void *timer);
+void radio_wifi_timer_done(void *timer);
+void radio_wifi_timer_setfn(void *timer, void *callback, void *arg);
+void radio_wifi_timer_arm_us(void *timer, uint32_t us, uint32_t repeat);
+int64_t radio_wifi_esp_timer_get_time(void);
+void *radio_wifi_wifi_create_queue(int32_t length, int32_t item_size);
+void radio_wifi_wifi_delete_queue(void *queue);
+
+// ---- Coexistence: coex_adapter_funcs_t ------------------------------------
+
+void radio_coex_task_yield_from_isr(void);
+void *radio_coex_semphr_create(uint32_t max, uint32_t initial);
+void radio_coex_semphr_delete(void *sem);
+int32_t radio_coex_semphr_take_from_isr(void *sem, void *woken);
+int32_t radio_coex_semphr_give_from_isr(void *sem, void *woken);
+int32_t radio_coex_semphr_take(void *sem, uint32_t ticks);
+int32_t radio_coex_semphr_give(void *sem);
+int64_t radio_coex_esp_timer_get_time(void);
+void radio_coex_timer_disarm(void *timer);
+void radio_coex_timer_done(void *timer);
+void radio_coex_timer_setfn(void *timer, void *callback, void *arg);
+void radio_coex_timer_arm_us(void *timer, uint32_t us, uint32_t repeat);
+
+// ---- BLE: osi_funcs_t (its timeouts are milliseconds) ---------------------
+
+void radio_bt_global_intr_disable(void);
+void radio_bt_global_intr_restore(void);
+void radio_bt_task_yield(void);
+void radio_bt_task_yield_from_isr(void);
+void *radio_bt_semphr_create(uint32_t max, uint32_t initial);
+void radio_bt_semphr_delete(void *sem);
+int32_t radio_bt_semphr_take_from_isr(void *sem, void *woken);
+int32_t radio_bt_semphr_give_from_isr(void *sem, void *woken);
+int32_t radio_bt_semphr_take(void *sem, uint32_t ms);
+int32_t radio_bt_semphr_give(void *sem);
+void *radio_bt_mutex_create(void);
+void radio_bt_mutex_delete(void *mutex);
+int32_t radio_bt_mutex_lock(void *mutex);
+int32_t radio_bt_mutex_unlock(void *mutex);
+void *radio_bt_queue_create(uint32_t length, uint32_t item_size);
+void radio_bt_queue_delete(void *queue);
+int32_t radio_bt_queue_send(void *queue, void *item, uint32_t ms);
+int32_t radio_bt_queue_send_from_isr(void *queue, void *item, void *woken);
+int32_t radio_bt_queue_recv(void *queue, void *item, uint32_t ms);
+int32_t radio_bt_queue_recv_from_isr(void *queue, void *item, void *woken);
+int32_t radio_bt_task_create(void *entry, const char *name,
+                             uint32_t stack_bytes, void *param,
+                             uint32_t priority, void *handle, uint32_t core);
+void radio_bt_task_delete(void *task);
+
+// ---- The PHY's critical section (library names) ---------------------------
+
+uint32_t phy_enter_critical(void);
+void phy_exit_critical(uint32_t level);
+
+#endif

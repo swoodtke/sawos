@@ -25,7 +25,10 @@ findings that failed:
   6. the pin: every file `espressif.pin` names matches its SHA-256, and every
      linked archive and script is one of them;
   7. the tables: each member ESP-IDF leaves NULL is NULL in the linked table,
-     since a library may test it and a stub would make it present.
+     since a library may test it and a stub would make it present; every
+     other function member holds the address of the entry its name gives
+     (`radio_wifi_semphr_take` for the Wi-Fi table's `_semphr_take`), and the
+     report counts the entries that are the adapter's own against the stubs.
 
 ENTRY POINTS: `check` runs the checks; `link` is the linker call they share,
 which the mutants of the runner's cases use to link a modified input set;
@@ -59,6 +62,12 @@ NULL_MEMBERS = {"g_wifi_osi_funcs": ("_coex_condition_set",),
                                    "_btdm_sleep_exit_phase1",
                                    "_btdm_sleep_exit_phase2",
                                    "_coex_core_ble_conn_dyn_prio_get")}
+
+# The adapter tables' variables, with the infix of the names of their entries
+# and the members that hold a number, not an entry.
+TABLES = {"g_wifi_osi_funcs": ("wifi", ("_version", "_magic")),
+          "g_coex_adapter_funcs": ("coex", ("_version", "_magic")),
+          "g_bt_osi_funcs": ("bt", ("_version", "_magic"))}
 
 # What the RAM-code, wlog and `.dram1` input sections must land in (the
 # fragments of the radio's `process.toml`).
@@ -595,9 +604,18 @@ def check(inputs):
                     fail(6, f"{path} is linked from outside "
                             f"{inputs.espressif}")
 
-    # 7. The tables: the members IDF leaves NULL are NULL.
+    # 7. The tables: the members IDF leaves NULL are NULL, and every other
+    # entry is the one its name gives.
     if inputs.tables_c:
         data = open(elf, "rb").read()
+
+        def read_word(address):
+            return next((struct.unpack_from("<I", data,
+                                            s[4] + address - s[3])[0]
+                         for s in sections
+                         if s[1] == 1 and s[2] & 2
+                         and s[3] <= address < s[3] + s[5]), None)
+
         held = 0
         for table, members in NULL_MEMBERS.items():
             order = table_members(inputs.tables_c, table[2:])
@@ -606,17 +624,44 @@ def check(inputs):
                 if at is None or member not in order:
                     fail(7, f"{table}.{member} is not in the link")
                     continue
-                address = at + 4 * order.index(member)
-                word = next((struct.unpack_from("<I", data,
-                                                s[4] + address - s[3])[0]
-                             for s in sections
-                             if s[1] == 1 and s[2] & 2
-                             and s[3] <= address < s[3] + s[5]), None)
+                word = read_word(at + 4 * order.index(member))
                 held += 1
                 if word != 0:
                     fail(7, f"{table}.{member} is {word:#x}, not NULL as "
                             "ESP-IDF leaves it")
         lines.append(f"tables: {held} members IDF leaves NULL are NULL")
+        with open(inputs.tables_c, encoding="utf-8") as f:
+            stubs = set(re.findall(r"(?m)^RADIO_STUB\((\w+)\)", f.read()))
+        counts = []
+        wired = 0
+        for table, (infix, numbers) in TABLES.items():
+            at = symbols.get(table)
+            order = table_members(inputs.tables_c, table[2:])
+            real, stopped = [], []
+            for index, member in enumerate(order):
+                if member in numbers or (
+                        member in NULL_MEMBERS.get(table, ())):
+                    continue
+                name = f"radio_{infix}{member}"
+                address = symbols.get(name)
+                word = None if at is None else read_word(at + 4 * index)
+                if address is None or word != address:
+                    fail(7, f"{table}.{member} is "
+                            f"{'unreadable' if word is None else hex(word)}"
+                            f", not the entry {name} "
+                            f"({'not in the link' if address is None else hex(address)})")
+                    continue
+                wired += 1
+                (stopped if name in stubs else real).append(name)
+            counts.append((infix, real, stopped))
+        lines.append(f"tables: {wired} entries are the ones their names "
+                     "give")
+        for infix, real, stopped in counts:
+            prefix = f"radio_{infix}_"
+            lines.append(
+                f"tables: {infix}: {len(real)} adapter entries, "
+                f"{len(stopped)} stubs; real: "
+                + ", ".join(n[len(prefix):] for n in real))
     return lines, findings
 
 
