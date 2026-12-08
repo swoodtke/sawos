@@ -319,6 +319,22 @@ static I2C_BBPLL: UInt = 0x66
 static I2C_BBPLL_HOSTID: UInt = 1
 static I2C_BBPLL_OR_CAL: UInt = 8
 
+/// The mask ROM's `ets_update_cpu_frequency(mhz)` (esp32s3.rom.ld), windowed:
+/// it stores the CPU's ticks per microsecond, the word the ROM's own delays,
+/// `ets_delay_us` among them, spin on. ESP-IDF's
+/// `esp_rom_set_cpu_ticks_per_us` is this function (esp_rom/esp32s3/ld/
+/// esp32s3.rom.api.ld).
+static ROM_UPDATE_CPU_FREQUENCY: UInt = 0x4000_1A4C
+
+/// Tell the ROM the CPU runs at `mhz`, as `rtc_clk_cpu_freq_to_xtal`
+/// (before it moves the divider) and `rtc_clk_cpu_freq_to_pll_mhz` (after it
+/// moves the source) do, both in ESP-IDF v5.4.1's esp_hw_support/port/
+/// esp32s3/rtc_clk.c. Without it the ROM's delays, which its PHY and MAC
+/// routines make, run short by the ratio of the new clock to the old.
+public func rom_ticks_per_us(mhz: UInt) unsafe {
+    let _ = sos_windowed_call(ROM_UPDATE_CPU_FREQUENCY, mhz, 0, 0, 0, 0, 0)
+}
+
 /// One register of an analog-bus block, through the ROM.
 public func analog_read(block: UInt, host: UInt, reg: UInt) unsafe -> UInt {
     sos_windowed_call(ROM_I2C_READ, block, host, reg, 0, 0, 0)
@@ -429,7 +445,9 @@ public func pll_bring_up(name: String, period: UInt32,
 /// speed measured and the key's line printed up to its end, which the caller
 /// writes. The three stores are `rtc_clk_cpu_freq_to_pll_mhz`'s
 /// (esp_hw_support/port/esp32s3/rtc_clk.c): CPUPERIOD_SEL, PRE_DIV_CNT 0,
-/// SOC_CLK_SEL 1, in that order, each a store of its own from IRAM.
+/// SOC_CLK_SEL 1, in that order, each a store of its own from IRAM; then
+/// the ROM's ticks per microsecond (`rom_ticks_per_us`), the speed `period`
+/// names.
 /// CPU_PER_CONF is read again because the bring-up set its PLL_FREQ_SEL.
 public func pll_switch(name: String, start: PllStart, period: UInt32) unsafe {
     let sysclk = device_word(SYSCLK_CONF)
@@ -441,6 +459,7 @@ public func pll_switch(name: String, start: PllStart, period: UInt32) unsafe {
     let on_pll = ((divided & ~(SOC_CLK_SEL_MASK << SOC_CLK_SEL_SHIFT))
                   | (SOC_CLK_SEL_PLL << SOC_CLK_SEL_SHIFT))
     sos_clock_store(SYSCLK_CONF, on_pll as UInt)
+    rom_ticks_per_us(80 * (period as UInt + 1))
     let sysclk_after = sysclk.read()
     let cpu_per_after = cpu_per.read()
     let centi_after = cpu_centi_mhz()

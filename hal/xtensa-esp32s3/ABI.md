@@ -2666,10 +2666,21 @@ R7 CCOUNT rescaled to the new speed (esp_cpu_set_cycle_count) no: nothing reads
 R8 rtc_clk_8m_enable, rtc_clk_fast_src_set,                   no: the RTC fast
    rtc_clk_slow_src_set (RTC_CNTL registers)                  and slow clocks
 -- rtc_clk_cpu_freq_to_xtal(40, 1), the crystal path (rtc_clk.c) --------------
-X1 esp_rom_set_cpu_ticks_per_us(40)                           no: the ROM delay
-                                                              loop's variable;
-                                                              the kernel times
-                                                              with SYSTIMER
+X1 esp_rom_set_cpu_ticks_per_us(40)                           yes: first, as
+                                                              IDF has it,
+                                                              before the
+                                                              divider moves:
+                                                              the ROM's
+                                                              ets_update_cpu_
+                                                              frequency(40),
+                                                              through the
+                                                              windowed-call
+                                                              stub. The ROM's
+                                                              own delays spin
+                                                              on this word
+                                                              (the kernel
+                                                              times with
+                                                              SYSTIMER)
 X2 SYSCLK_CONF.PRE_DIV_CNT = 0 (clk_ll_cpu_set_divider(1))    yes: one store
                                                               from IRAM
 X3 SYSCLK_CONF.PRE_DIV_CNT = div - 1 = 0                      the same value:
@@ -2763,7 +2774,15 @@ Q4 SYSCLK_CONF.PRE_DIV_CNT = 0 (clk_ll_cpu_set_divider(1))    yes, a store
                                                               from IRAM
 Q5 SYSCLK_CONF.SOC_CLK_SEL = 1 (clk_ll_cpu_set_src)           yes, a store
                                                               from IRAM
-Q6 the APB variable (80 MHz), esp_rom_set_cpu_ticks_per_us    no: software
+Q6a the APB variable (80 MHz)                                 no: software
+Q6b esp_rom_set_cpu_ticks_per_us(80, 160, 240)                yes: after Q5,
+                                                              as IDF has it:
+                                                              the ROM's
+                                                              ets_update_cpu_
+                                                              frequency(MHz),
+                                                              through the
+                                                              windowed-call
+                                                              stub
 Q7 going down: the reverse of Q1 and Q2                       no: see below
 ```
 
@@ -2901,7 +2920,13 @@ own stores to ANA_CONFIG, ANA_CONFIG2 and the analog master.
   block as the key finds it.
 - R5's RTC_XTAL_FREQ_REG is a store word that survives every reset but a
   power cycle, read back by ESP-IDF and ROM functions this kernel never
-  calls; and X1, X5, Q6, R7 keep software values in step.
+  calls; and X5, Q6a, R7 keep software values in step. X1 and Q6b write
+  the ROM's ticks per microsecond, the word its delays spin on.
+- X1 and Q6b are read back by the `clock_ticks_*` cases
+  (`tests/xtensa/clock_ticks.saw`): the word is set to 7, the key runs, and
+  the ROM's `ets_get_cpu_frequency` reads the key's MHz, which the emulator's
+  ROM keeps. The `rom` key writes no clock word and leaves the 7, as a key
+  with its write removed does; an image at `rom` is the bytes it was.
 - R1, R2, R8 configure the RTC's own oscillators and its fast and slow
   clocks, which neither the CPU, APB, SYSTIMER nor UART0 reads.
 - X6 and Q7 apply only coming down from 240 MHz, which no key does (below);

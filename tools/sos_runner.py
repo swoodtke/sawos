@@ -26552,6 +26552,20 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                            "SOS clockfound: the boot goes on", halt_pass],
             "expect_clean_exit": True,
         },
+        # The ROM's ticks per microsecond after each clock key
+        # (`clock_ticks.saw`): the word is set to 7 first, read back with
+        # `ets_get_cpu_frequency` once the key has run, and is the key's MHz
+        # (ESP-IDF's `esp_rom_set_cpu_ticks_per_us`). The `rom` key writes no
+        # clock word, so it leaves the 7: the line a key with its write
+        # removed prints, which is what the other four are held apart from.
+        *[{
+            "name": f"clock_ticks_{key}",
+            "src": os.path.join(board_tests, "clock_ticks.saw"),
+            "clock": key,
+            "expect_out": [rom, f"SOS ticks: 0x{ticks:08x}", halt_pass],
+            "expect_clean_exit": True,
+        } for key, ticks in (("xtal40", 40), ("pll80", 80), ("pll160", 160),
+                             ("pll240", 240), ("rom", 7))],
         {
             # A load the kernel cannot make arrives at the kernel vector
             # (0x300) as LoadProhibited (0x1C) on the probe address, and stops
