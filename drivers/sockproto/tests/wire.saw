@@ -84,7 +84,8 @@ func numbers() {
           SockOp.TcpConnect as UInt8 == 3 && SockOp.TcpListen as UInt8 == 4 &&
           SockOp.Accept as UInt8 == 5 && SockOp.Send as UInt8 == 6 &&
           SockOp.Recv as UInt8 == 7 && SockOp.Close as UInt8 == 8 &&
-          SockOp.Resolve as UInt8 == 9 && SockOp.IfStatus as UInt8 == 10, "the op numbers")
+          SockOp.Resolve as UInt8 == 9 && SockOp.IfStatus as UInt8 == 10 &&
+          SockOp.KeepAlive as UInt8 == 11, "the op numbers")
     check(SockStatus.Ok as UInt8 == 0 && SockStatus.BadOp as UInt8 == 1 &&
           SockStatus.BadArg as UInt8 == 2 && SockStatus.NotAttached as UInt8 == 3 &&
           SockStatus.Attached as UInt8 == 4 && SockStatus.NoSocket as UInt8 == 5 &&
@@ -94,12 +95,13 @@ func numbers() {
           SockStatus.Ended as UInt8 == 12 && SockStatus.NotFound as UInt8 == 13 &&
           SockStatus.Busy as UInt8 == 14 && SockStatus.Down as UInt8 == 15,
           "the status numbers")
-    check(SockStatus.from(raw: 16).is_none() && SockOp.from(raw: 11).is_none() &&
-          SockOp.from(raw: 0).is_none(), "no status 16, no op 0 or 11")
+    check(SockStatus.from(raw: 16).is_none() && SockOp.from(raw: 12).is_none() &&
+          SockOp.from(raw: 0).is_none(), "no status 16, no op 0 or 12")
     check(BODY_BYTES == 128 && SLOT_BYTES == 2048 && MAX_SOCKETS == 16 && ADDR_BYTES == 4 &&
           MAC_BYTES == 6 && MAX_NAME_BYTES == 126 && DATAGRAM_HEADER_BYTES == 6, "the sizes")
     check(SockOp.TcpConnect.describe().equals("tcp_connect") &&
           SockOp.IfStatus.describe().equals("if_status") &&
+          SockOp.KeepAlive.describe().equals("keep_alive") &&
           SockStatus.Ended.describe().equals("Ended") &&
           SockStatus.WrongKind.describe().equals("WrongKind"), "names")
     let l = try! layout(4, 8)
@@ -123,6 +125,10 @@ func numbers() {
     check(b.resolve(&name("a.b")) == 5 && b.bytes[0] == 9 && b.bytes[1] == 3 &&
           b.bytes[2] == 0x61 && b.bytes[4] == 0x62, "Resolve")
     check(b.if_status() == 1 && b.bytes[0] == 10, "IfStatus")
+    check(b.keep_alive(7, true) == 3 && b.bytes[0] == 11 && b.bytes[1] == 7 && b.bytes[2] == 1,
+          "KeepAlive on")
+    check(b.keep_alive(8, false) == 3 && b.bytes[0] == 11 && b.bytes[1] == 8 && b.bytes[2] == 0,
+          "KeepAlive off")
     check(b.raw(0x77, 0) == 1 && b.bytes[0] == 0x77, "a raw request")
 }
 
@@ -162,7 +168,7 @@ func requests() {
     // Each malformed request, by name.
     check(refused(&message(0, 1, 0), WireError.NoBytes), "no bytes")
     check(refused(&message(1, 0, 0), WireError.UnknownOp(0)), "op 0")
-    check(refused(&message(1, 11, 0), WireError.UnknownOp(11)), "op 11")
+    check(refused(&message(1, 12, 0), WireError.UnknownOp(12)), "op 12")
     check(refused(&message(4, 1, 1), WireError.Length(4)), "Attach short")
     check(refused(&message(4, 2, 1), WireError.Length(4)), "UdpOpen long")
     check(refused(&message(6, 3, 1), WireError.Length(6)), "TcpConnect short")
@@ -172,6 +178,8 @@ func requests() {
     check(refused(&message(3, 7, 1), WireError.Length(3)), "Recv long")
     check(refused(&message(3, 8, 1), WireError.Length(3)), "Close long")
     check(refused(&message(2, 10, 1), WireError.Length(2)), "IfStatus with a byte")
+    check(refused(&message(2, 11, 1), WireError.Length(2)), "KeepAlive short")
+    check(refused(&message(4, 11, 1), WireError.Length(4)), "KeepAlive long")
     check(refused(&message(1, 9, 0), WireError.Length(1)), "Resolve with no length")
     n = b.resolve(&host)
     check(refused(&frame(&b, n - 1), WireError.Length(n - 1)), "Resolve cut inside its name")
@@ -211,6 +219,15 @@ func requests() {
     check(refused(&frame(&b, n), WireError.SocketId(255)), "a Recv id past the most")
     n = b.close(16)
     check(refused(&frame(&b, n), WireError.SocketId(16)), "a Close id past the most")
+    n = b.keep_alive(15, true)
+    check(request_is(&frame(&b, n), SockRequest.KeepAlive(15, true)), "KeepAlive on round trip")
+    n = b.keep_alive(0, false)
+    check(request_is(&frame(&b, n), SockRequest.KeepAlive(0, false)), "KeepAlive off round trip")
+    n = b.keep_alive(16, true)
+    check(refused(&frame(&b, n), WireError.SocketId(16)), "a KeepAlive id past the most")
+    n = b.keep_alive(1, true)
+    check(refused(&with(&frame(&b, n), 2, 2), WireError.Flag(2)), "a KeepAlive flag of 2")
+    check(refused(&with(&frame(&b, n), 2, 255), WireError.Flag(255)), "a KeepAlive flag of 255")
 
     check(WireError.NoBytes.status() == SockStatus.BadOp &&
           WireError.UnknownOp(0).status() == SockStatus.BadOp &&
@@ -220,6 +237,7 @@ func requests() {
           WireError.Addr.status() == SockStatus.BadArg &&
           WireError.NameLength(0).status() == SockStatus.BadArg &&
           WireError.Range(0, 0).status() == SockStatus.BadArg &&
+          WireError.Flag(2).status() == SockStatus.BadArg &&
           WireError.SlotCount(0).status() == SockStatus.BadArg, "a value is BadArg")
 }
 

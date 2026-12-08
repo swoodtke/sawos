@@ -20702,6 +20702,7 @@ TEST_CASES = [
                        NET_SVC_STATIC,
                        "SOS sockclient: attached, slots 4 and 4",
                        "SOS sockclient: tcp socket 0 on an ephemeral port",
+                       "SOS sockclient: tcp keepalive on",
                        "SOS sockclient: tcp read back: hello over tcp",
                        "SOS sockclient: tcp closed",
                        *net_svc_end(0, 0)],
@@ -20733,6 +20734,7 @@ TEST_CASES = [
                        NET_SVC_STATIC,
                        "SOS sockclient: attached, slots 4 and 4",
                        "SOS sockclient: tcp socket 0 on an ephemeral port",
+                       "SOS sockclient: tcp keepalive on",
                        "SOS sockclient: tcp read back: hello over tcp",
                        "SOS sockclient: leaving with the connection open",
                        *net_svc_end(1, 0)],
@@ -20779,6 +20781,10 @@ TEST_CASES = [
                        "WrongKind",
                        "SOS sockclient: tcp listener 1 on port 8080",
                        "SOS sockclient: recv on a listener: refused: "
+                       "WrongKind",
+                       "SOS sockclient: keep_alive on a udp socket: refused: "
+                       "WrongKind",
+                       "SOS sockclient: keep_alive on a listener: refused: "
                        "WrongKind",
                        "SOS sockclient: a second recv: refused: Busy",
                        "SOS sockclient: close: accepted",

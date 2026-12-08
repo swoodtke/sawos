@@ -1,0 +1,338 @@
+// KeepAlive over the wire: each refusal in the protocol's order (the wire's
+// BadOp and BadArg, NotAttached, NoSocket, WrongKind), Ok whatever call the
+// socket holds, and the effect on a connection: with keepalives on, one whose
+// peer has gone silent ends TimedOut and one whose peer answers stays up; off,
+// it stays up either way. The clock is the bench's, moved by `tick`.
+
+import netserve.bench.{Bench, ECHO_PORT, peer_ip}
+import sockproto.{SockBody, SockOp, SockStatus, accepted_reply, listening_reply, opened_reply}
+import netstack.tcpconn.{KEEPALIVE_IDLE_MS, KEEPALIVE_INTERVAL_MS, KEEPALIVE_PROBES, State}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func refused(b: &Bench, k: Int, status: SockStatus) -> Bool {
+    b.answered(k) && b.reply_len(k) == 1 && b.status(k) == status as UInt8
+}
+
+func opened_id(b: &Bench, k: Int) -> UInt8 {
+    let f = b.reply(k)
+    let o = try! opened_reply(&f)
+    o.id
+}
+
+/// Connection `conn` connected to the peer's echo: its socket id.
+func connected(b: &var Bench, conn: Int) -> UInt8 {
+    var body = SockBody.empty()
+    var addr: [UInt8; 4] = [0; 4]
+    peer_ip().write(&var addr, 0)
+    let n = body.tcp_connect(&addr, ECHO_PORT)
+    let c = b.post(conn, body, n)
+    b.pump()
+    opened_id(&b, c)
+}
+
+/// The clock on by at least `ms`, in steps of half the keepalive interval.
+func idle(b: &var Bench, ms: UInt64) {
+    let step = KEEPALIVE_INTERVAL_MS / 2
+    var spent: UInt64 = 0
+    while spent < ms {
+        b.tick(step)
+        spent = spent + step
+    }
+}
+
+/// More time than a connection that hears nothing takes to give up: the idle
+/// time, every probe, and the interval after the last, with a margin.
+func giving_up() -> UInt64 {
+    KEEPALIVE_IDLE_MS + (KEEPALIVE_PROBES as UInt64 + 2) * KEEPALIVE_INTERVAL_MS
+}
+
+func raw_flag(b: &var Bench, conn: Int, id: UInt8, flag: UInt8) -> Int {
+    var body = SockBody.empty()
+    let n = body.keep_alive(id, true)
+    body.bytes[2] = flag
+    b.post(conn, body, n)
+}
+
+func refusals() {
+    var b = Bench.standard()
+    // Before Attach the wire's refusals come first, then NotAttached.
+    let early = b.keep_alive(0, 0, true)
+    let past = b.keep_alive(0, 16, true)
+    let bad_flag = raw_flag(&var b, 0, 0, 2)
+    var short = SockBody.empty()
+    let sn = short.raw(SockOp.KeepAlive as UInt8, 1)
+    let too_short = b.post(0, short, sn)
+    b.pump()
+    check(refused(&b, early, SockStatus.NotAttached), "KeepAlive before Attach")
+    check(refused(&b, past, SockStatus.BadArg), "an id past the most is BadArg")
+    check(refused(&b, bad_flag, SockStatus.BadArg), "a flag of 2 is BadArg, before NotAttached")
+    check(refused(&b, too_short, SockStatus.BadOp), "a KeepAlive of one byte is BadOp")
+
+    let _ = b.attach(0)
+    let _ = b.attach(1)
+    let attached_flag = raw_flag(&var b, 0, 0, 2)
+    let unopened = b.keep_alive(0, 3, true)
+    let u = b.udp_open(0, 5000)
+    b.pump()
+    let uid = opened_id(&b, u)
+    let udp = b.keep_alive(0, uid, true)
+    var l = SockBody.empty()
+    let ln = l.tcp_listen(80)
+    let lk = b.post(0, l, ln)
+    b.pump()
+    let lf = b.reply(lk)
+    let lid = try! listening_reply(&lf)
+    let listener = b.keep_alive(0, lid, true)
+    let listener_off = b.keep_alive(0, lid, false)
+    b.pump()
+    check(refused(&b, attached_flag, SockStatus.BadArg), "a flag of 2 after Attach is BadArg")
+    check(refused(&b, unopened, SockStatus.NoSocket), "an id that names no socket is NoSocket")
+    check(refused(&b, udp, SockStatus.WrongKind), "a UDP socket is WrongKind")
+    check(refused(&b, listener, SockStatus.WrongKind), "a listener is WrongKind")
+    check(refused(&b, listener_off, SockStatus.WrongKind), "a listener is WrongKind, off too")
+
+    // Another client's socket: an id names the caller's own, so connection 1
+    // reaches nothing of connection 0's.
+    let other = b.keep_alive(1, uid, true)
+    b.pump()
+    check(refused(&b, other, SockStatus.NoSocket), "another client's socket id is NoSocket")
+
+    // A socket the client closed.
+    let closing = b.socket_op(0, SockOp.Close, uid)
+    let after = b.keep_alive(0, uid, true)
+    b.pump()
+    check(refused(&b, closing, SockStatus.Ok), "Close")
+    check(refused(&b, after, SockStatus.NoSocket), "a closed socket is NoSocket")
+}
+
+/// Connection 1's id 0 is its own socket, not connection 0's: a UDP one here
+/// where connection 0's is a TCP connection that would take the option, and
+/// connection 0's connection is left without keepalives.
+func other_clients_socket() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let _ = b.attach(1)
+    let id = connected(&var b, 0)
+    let own = b.udp_open(1, 5001)
+    b.pump()
+    check(id == 0 && opened_id(&b, own) == 0, "each connection's first socket is id 0")
+    let k = b.keep_alive(1, 0, true)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(refused(&b, k, SockStatus.WrongKind), "id 0 is connection 1's UDP socket")
+    b.peer_deaf = true
+    idle(&var b, giving_up())
+    check(b.pending(r), "connection 0's connection was given no keepalives")
+}
+
+/// A TCP socket the client closed: with data still to go, the id stays taken,
+/// but the socket is no open one.
+func closed_tcp() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let id = connected(&var b, 0)
+    b.peer_reads = false
+    var k = 0
+    while k < 4 {
+        let _ = b.send_fill(0, id, 2048)
+        b.pump()
+        k = k + 1
+    }
+    let _ = b.send_fill(0, id, 2048)
+    let _ = b.send_fill(0, id, 2048)
+    b.pump()
+    b.tick(300)
+    let close = b.socket_op(0, SockOp.Close, id)
+    let after = b.keep_alive(0, id, true)
+    let taken = b.udp_open(0, 5000)
+    b.pump()
+    check(refused(&b, close, SockStatus.Ok), "Close")
+    check(opened_id(&b, taken) != id, "the closing socket's id is still taken")
+    check(refused(&b, after, SockStatus.NoSocket), "a closing TCP socket is NoSocket")
+}
+
+/// Ok whatever call the socket holds: a `Recv` held stays held.
+func with_held_recv() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let id = connected(&var b, 0)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(b.pending(r), "a Recv with nothing received is held")
+    let k = b.keep_alive(0, id, true)
+    b.pump()
+    check(refused(&b, k, SockStatus.Ok), "KeepAlive is Ok beside a held Recv")
+    check(b.pending(r), "and the Recv is still held")
+}
+
+/// Keepalives on, the peer gone silent: the held `Recv` is answered `TimedOut`
+/// once the probes go unanswered, and not before the idle time is out.
+func silent_peer_times_out() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let id = connected(&var b, 0)
+    let k = b.keep_alive(0, id, true)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(refused(&b, k, SockStatus.Ok), "KeepAlive on")
+    check(b.pending(r), "a Recv is held")
+    b.peer_deaf = true
+    idle(&var b, KEEPALIVE_IDLE_MS / 2)
+    check(b.pending(r), "half the idle time on, the Recv is still held")
+    idle(&var b, giving_up())
+    check(refused(&b, r, SockStatus.TimedOut), "unanswered probes end the connection TimedOut")
+    let again = b.socket_op(0, SockOp.Recv, id)
+    let late = b.keep_alive(0, id, true)
+    b.pump()
+    check(refused(&b, again, SockStatus.TimedOut), "and every later Recv")
+    check(refused(&b, late, SockStatus.TimedOut), "a KeepAlive on the ended connection too")
+}
+
+/// Keepalives on, the peer answering: the connection stays up long past the
+/// time that ends a silent one.
+func answering_peer_stays() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let id = connected(&var b, 0)
+    let k = b.keep_alive(0, id, true)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(refused(&b, k, SockStatus.Ok), "KeepAlive on")
+    idle(&var b, 2 * giving_up())
+    check(b.pending(r), "an answering peer keeps the connection up")
+    check(b.peer_state(0) == State.Established, "and the peer's end open")
+}
+
+/// Never turned on, or turned off again: a silent peer ends nothing.
+func off_stays() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let never = connected(&var b, 0)
+    let toggled = connected(&var b, 0)
+    let on = b.keep_alive(0, toggled, true)
+    let off = b.keep_alive(0, toggled, false)
+    let r1 = b.socket_op(0, SockOp.Recv, never)
+    let r2 = b.socket_op(0, SockOp.Recv, toggled)
+    b.pump()
+    check(refused(&b, on, SockStatus.Ok) && refused(&b, off, SockStatus.Ok), "on, then off")
+    b.peer_deaf = true
+    idle(&var b, 2 * giving_up())
+    check(b.pending(r1), "keepalives are off by default: the Recv is held")
+    check(b.pending(r2), "keepalives turned off: the Recv is held")
+}
+
+/// Turning keepalives on again does not restart the idle time: asked again
+/// halfway through it, the connection still gives up on its first deadline.
+func on_again_keeps_time() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let id = connected(&var b, 0)
+    let k = b.keep_alive(0, id, true)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(refused(&b, k, SockStatus.Ok), "KeepAlive on")
+    b.peer_deaf = true
+    idle(&var b, KEEPALIVE_IDLE_MS / 2)
+    let again = b.keep_alive(0, id, true)
+    b.pump()
+    check(refused(&b, again, SockStatus.Ok), "KeepAlive on again")
+    // The rest of the first deadline and an interval's margin, which a
+    // restarted idle time would not have reached.
+    idle(&var b, KEEPALIVE_IDLE_MS / 2 + (KEEPALIVE_PROBES as UInt64 + 2) * KEEPALIVE_INTERVAL_MS)
+    check(refused(&b, r, SockStatus.TimedOut), "asking again does not delay the end")
+}
+
+/// The tick, in steps of `KEEPALIVE_INTERVAL_MS / 5`, at which a silent
+/// peer's connection ends `TimedOut` with keepalives on, the client asking
+/// for them again at each step when `reassert`; zero if it never does.
+func ends_at(reassert: Bool) -> Int {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let id = connected(&var b, 0)
+    let _ = b.keep_alive(0, id, true)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    b.peer_deaf = true
+    let step = KEEPALIVE_INTERVAL_MS / 5
+    var t = 0
+    while (t as UInt64) * step < 2 * giving_up() {
+        if reassert {
+            let _ = b.keep_alive(0, id, true)
+        }
+        b.tick(step)
+        t = t + 1
+        if b.answered(r) {
+            check(refused(&b, r, SockStatus.TimedOut), "the end is TimedOut")
+            return t
+        }
+    }
+    0
+}
+
+/// A client that asks for keepalives again more often than the probes are
+/// spaced does not keep a dead connection up: it ends when it would have
+/// without.
+func reasserting_does_not_save() {
+    let plain = ends_at(false)
+    check(plain > 0, "a silent peer's connection ends")
+    check(ends_at(true) == plain, "re-asserting KeepAlive every step ends it at the same time")
+}
+
+/// A flag byte of 2 changes nothing: the socket is as it was.
+func bad_flag_changes_nothing() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    let id = connected(&var b, 0)
+    let bad = raw_flag(&var b, 0, id, 2)
+    let r = b.socket_op(0, SockOp.Recv, id)
+    b.pump()
+    check(refused(&b, bad, SockStatus.BadArg), "a flag of 2 is BadArg")
+    b.peer_deaf = true
+    idle(&var b, 2 * giving_up())
+    check(b.pending(r), "and leaves keepalives off")
+}
+
+/// An accepted connection is a socket of its own, which takes the option.
+func accepted_socket() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    var l = SockBody.empty()
+    let ln = l.tcp_listen(80)
+    let lk = b.post(0, l, ln)
+    b.pump()
+    let lf = b.reply(lk)
+    let lid = try! listening_reply(&lf)
+    let a = b.socket_op(0, SockOp.Accept, lid)
+    b.pump()
+    b.peer_connect(80)
+    let af = b.reply(a)
+    let acc = try! accepted_reply(&af)
+    let k = b.keep_alive(0, acc.id, true)
+    let r = b.socket_op(0, SockOp.Recv, acc.id)
+    b.pump()
+    check(refused(&b, k, SockStatus.Ok), "an accepted socket takes KeepAlive")
+    b.peer_deaf = true
+    idle(&var b, giving_up())
+    check(refused(&b, r, SockStatus.TimedOut), "and times out as a connected one does")
+}
+
+func main() {
+    refusals()
+    other_clients_socket()
+    closed_tcp()
+    with_held_recv()
+    silent_peer_times_out()
+    answering_peer_stays()
+    off_stays()
+    on_again_keeps_time()
+    reasserting_does_not_save()
+    bad_flag_changes_nothing()
+    accepted_socket()
+}
