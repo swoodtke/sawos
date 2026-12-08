@@ -1547,7 +1547,7 @@ E32_SMOKE = [
     # the report of a claim that finds no line, on and off, and the boot with
     # it on
     "spurious_claim", "spurious_quiet", "root_server_boot_spurious",
-    "timer_early_claim", "timer_init_armed",
+    "timer_early_claim", "timer_init_armed", "irq_line_zero",
     # the timer, whose tick and every deadline are CCOMPARE0, and its two
     # recoveries: a deadline far away, and one behind
     "timer_tick", "timer_masked_in_kernel", "preempt_tick", "thread_preempt",
@@ -1632,6 +1632,10 @@ R8_SMOKE = [
     "core_place_r8",
 ]
 
+
+# `xtcore`'s `IRQ_NONE`, what a poll or claim answers when no line is pending:
+# above every matrix source, since source 0 is one.
+XT_IRQ_NONE = 0xFF
 
 # The ESP32-S3 smoke runs its cases `-j N` at a time, except the ones built at
 # these clock keys or at a console key other than `rom`, which each run alone:
@@ -26224,6 +26228,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     halt_pass = f"{stop_prefix} halt pass"
     irq_line = arch["selftest_line"]
     irq_poll = f"0x{irq_line:08x}"
+    # What `irq_poll` answers when no line is pending: `xtcore`'s `IRQ_NONE`.
+    irq_none = f"0x{XT_IRQ_NONE:08x}"
     # What differs between the boards in the harness kernels that call the
     # mask ROM: where it keeps `crc32_le`, which sources hold the calls (the
     # ESP32's skip the S3's phy table), and the address of the window
@@ -26736,15 +26742,34 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_out": [rom,
                            f"SOS irqtb: 27 raised, poll={irq_poll}",
                            "SOS irqtb: 27 masked while asserting, "
-                           "poll=0x00000000",
+                           f"poll={irq_none}",
                            "SOS irqtb: lines 1-8 unmasked and masked, "
-                           "poll=0x00000000",
-                           "SOS irqtb: line 9 unmasked, poll=0x00000000",
+                           f"poll={irq_none}",
+                           f"SOS irqtb: line 9 unmasked, poll={irq_none}",
                            f"SOS irqtb: 27 unmasked, poll={irq_poll}",
-                           "SOS irqtb: line 10 unmasked, poll=0x00000000",
+                           f"SOS irqtb: line 10 unmasked, poll={irq_none}",
                            "SOS irqtb: 27 raised, line 10 unmasked again, "
-                           "poll=0x00000000",
+                           f"poll={irq_none}",
                            f"SOS irqtb: 27 unmasked, poll={irq_poll}",
+                           halt_pass],
+            "expect_clean_exit": True,
+        },
+        {
+            # Source 0, the emulator's Ethernet MAC's line, is taken, routed
+            # and answered as a line, and `IRQ_NONE` is not it
+            # (`tests/xtensa/irq_source_zero.saw`). The device is in the
+            # machine only when a NIC of its model is, so the run has one.
+            "name": "irq_source_zero",
+            "src": os.path.join(board_tests, "irq_source_zero.saw"),
+            "nic": "user",
+            "expect_out": [rom,
+                           f"SOS irqzero: none is, {irq_none}\n"
+                           "SOS irqzero: source 0 valid, 0x00000001\n"
+                           "SOS irqzero: source 0 unmasked, device quiet, "
+                           f"poll, {irq_none}\n"
+                           "SOS irqzero: device raised, poll, 0x00000000\n"
+                           "SOS irqzero: source 0 masked, poll, "
+                           f"{irq_none}\n",
                            halt_pass],
             "expect_clean_exit": True,
         },
@@ -31106,6 +31131,21 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         kernel_cases = [c for c in kernel_cases if c["name"] != "bus_probe"]
         kernel_cases += [
             {
+                # Source 0 is a line, and `IRQ_NONE` is not one
+                # (`tests/xtensa-esp32/irq_line_zero.saw`).
+                "name": "irq_line_zero",
+                "src": os.path.join(TESTS_DIR, "xtensa-esp32",
+                                    "irq_line_zero.saw"),
+                "expect_out": [rom,
+                               "SOS e32line: source 0 valid\n"
+                               "SOS e32line: source 68 valid\n"
+                               "SOS e32line: source 14 refused\n"
+                               "SOS e32line: source 69 refused\n"
+                               "SOS e32line: IRQ_NONE refused\n",
+                               halt_pass],
+                "expect_clean_exit": True,
+            },
+            {
                 # A deadline several leads away takes early interrupts that
                 # deliver nothing (the HAL counts them), and is delivered
                 # with the clock at or past it. On the instruction-counted
@@ -32175,6 +32215,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         trace = os.path.join(board_build, f"{case['name']}.trace.txt")
         if os.path.exists(trace):
             os.remove(trace)
+        if case.get("nic"):
+            args += ["-nic", f"{case['nic']},model=open_eth"]
         args += ["-trace", "m25p80_command_decoded"]
         if stores:
             args += ["-trace", "memory_region_ops_write"]

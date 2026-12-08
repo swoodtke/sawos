@@ -1,0 +1,76 @@
+// Matrix source 0 is a line like any other: the HAL accepts it, routes it,
+// and answers it when it fires, and `IRQ_NONE` is a number that is no source.
+//
+// The emulator's OpenCores Ethernet MAC is wired to source 0
+// (hal/xtensa-esp32s3/ABI.md §6c, §22), so the run has one (`-nic`), and the
+// device raises its level on demand: one frame queued in transmit descriptor
+// 0 with its interrupt bit set leaves `INT_SOURCE.TXB` set, and the level
+// reaches the matrix when `INT_MASK` is written to `TXB`. Writing it after the
+// route is made is what makes the emulator's matrix move the CPU interrupt
+// (ABI.md §6c). Each step prints what `irq_poll` answers:
+//
+//   source 0 unmasked, device quiet      IRQ_NONE
+//   device raised                        0, the line itself
+//   source 0 masked, device still high   IRQ_NONE
+//
+// and first, whether `irq_line_valid` takes source 0.
+
+import kcore.{console}
+import hal
+
+struct Word { v: UInt32 }
+
+static MAC: UInt = 0x600C_D000
+static MAC_DESC: UInt = 0x600C_D400
+static MODER: UInt = 0x00
+static INT_MASK: UInt = 0x08
+
+static MODER_DEFAULT: UInt32 = 0xA000
+static MODER_RST: UInt32 = 0x800
+static MODER_TXEN: UInt32 = 0x2
+static INT_TXB: UInt32 = 0x1
+static TXD_RD: UInt32 = 0x8000
+static TXD_IRQ: UInt32 = 0x4000
+static TXD_WR: UInt32 = 0x2000
+static TXD_PAD: UInt32 = 0x1000
+
+/// The frame's bytes: the start of the process range, which this kernel never
+/// hands to a process.
+static FRAME: UInt32 = 0x3FCB_0000
+static FRAME_LEN: UInt32 = 64
+
+func reg(offset: UInt) unsafe -> UnsafeMemory<Word, Device> {
+    UnsafeMemory<Word, Device>(MAC + offset)
+}
+
+func show(label: String, value: UInt) unsafe {
+    let uart = console()
+    uart.write_str("SOS irqzero: ")
+    uart.write_str(label)
+    uart.write_str(", ")
+    uart.write_hex(value)
+    uart.write_str("\n")
+}
+
+@export("kmain")
+func kmain() unsafe {
+    hal.intc_init()
+    show("none is", hal.IRQ_NONE)
+    show("source 0 valid", if hal.irq_line_valid(0) { 1 } else { 0 })
+
+    reg(MODER).v.write(MODER_DEFAULT | MODER_RST)
+    reg(MODER).v.write(MODER_DEFAULT)
+    UnsafeMemory<Word, Device>(MAC_DESC + 4).v.write(FRAME)
+    UnsafeMemory<Word, Device>(MAC_DESC).v.write(
+        (FRAME_LEN << 16) | TXD_RD | TXD_IRQ | TXD_WR | TXD_PAD)
+    reg(MODER).v.write(MODER_DEFAULT | MODER_TXEN)
+
+    hal.irq_unmask(0)
+    show("source 0 unmasked, device quiet, poll", hal.irq_poll())
+    reg(INT_MASK).v.write(INT_TXB)
+    show("device raised, poll", hal.irq_poll())
+    hal.irq_mask(0)
+    show("source 0 masked, poll", hal.irq_poll())
+    reg(INT_MASK).v.write(0)
+    hal.exit_pass()
+}

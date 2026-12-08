@@ -598,6 +598,12 @@ interrupt; 6 is not one.
 `[lines] reserved` is TIMG0's four level sources: the kernel owns the group,
 whose counter is the clock, and `irq_line_valid` refuses them.
 
+Source 0 (`ETS_WIFI_MAC_INTR_SOURCE`) is a line like any other: `irq_line_valid`
+takes it, and the claim and the poll answer it when it fires. "No line" is
+`IRQ_NONE`, `xtcore`'s 0xFF, above every source (this matrix has 69), which
+the harness kernels print as `0x000000ff`; `irq_line_zero` holds the
+validity.
+
 ### 5b. The CPU interrupts
 
 The device table is `xtcore`'s, `[2, 3, 4, 8, 9, 12, 13, 17, 18]`, all level-1

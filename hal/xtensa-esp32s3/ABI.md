@@ -984,6 +984,17 @@ argument is non-zero). At handover every PRO-CPU map register reads 6 except
 source 27 (UART0), which reads 5. 6 is CCOMPARE0's internal interrupt, so a
 source left at 6 reaches nothing.
 
+**Source 0 is a line.** It is `ETS_WIFI_MAC_INTR_SOURCE` on silicon and, on
+the emulator, the source its OpenCores Ethernet MAC is wired to
+(`ETS_ETH_MAC_INTR_SOURCE` is defined as it; probed by `irq_source_zero`:
+the MAC's level routed to a CPU interrupt, and the claim answers 0). "No
+line" is `IRQ_NONE`, `xtcore`'s 0xFF: above every source (the matrix has 99),
+and a byte, which `ENTRY_LINE` keeps a line in. `irq_line_valid` takes source
+0, `irq_claim` and `irq_poll` answer it when it fires, and the matrix's scan
+for the source routed to a CPU interrupt starts at it. A poll or claim that
+finds nothing pending answers `IRQ_NONE`, which transcripts print as
+`0x000000ff`.
+
 **SYSTIMER TARGET0 is source 57.** Probed by bisection: route a half of the
 source range to CPU 23, arm a one-shot alarm, wait 400,000 cycles, read
 `INTERRUPT`; then source 57 alone gave `INTERRUPT = 0x00800000`.
