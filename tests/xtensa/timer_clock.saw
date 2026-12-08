@@ -1,0 +1,56 @@
+// The periodic timer tick, taken from user mode.
+//
+// Arms a periodic tick, grants the appended payload its own bytes and nothing
+// else, and enters user mode at its first instruction. The payload spins in a
+// register loop (it touches no memory, so one grant is the whole address space
+// it can see) long enough for several ticks, then shuts the machine down.
+//
+// What the transcript proves. Every tick line is written by the arch-free hook
+// in `kernel/core/`, from inside the trap handler, after the kernel has stopped
+// running: the last thing this file does is enter user mode and never return,
+// so a tick that lands at all was taken from there. The address on each line is
+// where user mode was interrupted, and the count comes from the kernel's own
+// tick counter rather than from the log.
+//
+// This copy is the S3's: it calls `hal.clock_init()` first, as `kmain` does,
+// so an image's clock and flash keys take effect (the gate's `timer.saw`
+// never calls it, and an image of that kernel is the same bytes at every key).
+
+import kcore.{console, align_up, start_process, start_tick,
+    enable_tick_report}
+import hal
+import imgformat.{SegFlag}
+import sosabi.{NO_USER_STACK}
+
+/// The payload never touches memory, so it needs no stack region — one grant is
+/// the whole address space it is allowed to see.
+static PAYLOAD_REGION: UInt = 0
+
+/// A millisecond. Short enough that the payload's spin covers several ticks on
+/// any machine this runs on, long enough that the ticks are not the workload.
+static TICK_PERIOD_US: UInt = 1000
+
+@export("kmain")
+func kmain() {
+    hal.clock_init()
+    let uart = console()
+    uart.write_str("SOS M2: timer bring-up on ")
+    uart.write_str(hal.arch_name())
+    uart.write_str("\n")
+
+    hal.intc_init()
+    enable_tick_report()
+    start_tick(TICK_PERIOD_US)
+    uart.write_str("SOS M2: timer armed\n")
+
+    let base = hal.payload_start()
+    let top = align_up(hal.payload_end(), hal.PROT_GRAIN)
+
+    hal.prot_reset()
+    hal.prot_region(PAYLOAD_REGION, base, top,
+                    (SegFlag.Read as UInt8) | (SegFlag.Execute as UInt8))
+    hal.prot_commit()
+
+    uart.write_str("SOS M2: entering U-mode\n")
+    start_process(base, NO_USER_STACK, top)
+}

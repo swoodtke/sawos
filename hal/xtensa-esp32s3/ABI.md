@@ -2080,17 +2080,20 @@ a board" is the order to find out in.
   `False` and `Disable`, and the ROM direct-boots the image (the magic at
   0x400, the entry at 0x408) and prints no loader lines of its own.
 - **Clock.** CCOUNT runs at 40 MHz here whatever the clock registers say,
-  and SYSCLK_CONF reads one fixed word that names the PLL (§14e); what the
-  ROM leaves the CPU clock at on silicon is unprobed. SYSTIMER's 16 MHz is
+  and SYSCLK_CONF reads one fixed word that names the PLL (§14e). On
+  silicon the ROM leaves the CPU at 20 MHz, the crystal divided by two
+  (§14a); the `mhz=` of a clock key's line (`keys/clock-common`) is the
+  measurement. SYSTIMER's 16 MHz is
   the clock to time with. *Prepared for:* the kernel times only with
   SYSTIMER and the UART divisor is the ROM's. An image at the default clock
   key, `rom`, changes no clock; one at `xtal40` sets the crystal's
   pre-divider to 1 and prints the CPU's speed measured before and after
   (§14). *On silicon (rev v0.2, ROM `esp32s3-20210327`):* code runs far
   slower than here: `timer_tick`'s payload spins a fixed count of
-  instructions, which takes on the order of half a minute on the part and
-  well under a second here. Ticks and the UART are unaffected. The CPU clock
-  itself was not read; §14h is where the board run records it.
+  instructions, which takes some forty seconds on the part (the spin at the
+  ROM's 20 MHz, and the share the tick takes of it, `tick_cost`'s
+  `sum/span`) and well under a second here. Ticks and the UART are
+  unaffected.
 - **SRAM.** IRAM/DRAM are separate arrays here and one SRAM through two buses
   on silicon; both arrays here are also larger than silicon's (§3a).
   *Prepared for:* no range the image uses is the twin of another (§13);
@@ -3081,6 +3084,14 @@ profile's directory, which in the profile `tools/product.py` writes is the
 default, `rom`, `rom`, `off`, `rom` and `off`. So `tools/sawos.py build`, `run`, `test` and
 `flash` all build a product's image at its keys, and the build prints them
 first (`keys clock=xtal40`).
+
+The stall key's third value, `diag`, is `on` with a narration of the stop and
+of the tick that needs no console (`keys/stall-diag`): each step of
+`exit_pass` writes `D<step> f=<FIFO count> t=<ms> b=<ticks>` straight to
+UART0's FIFO and pulses GPIO 47 that many times, and every 500th comparator
+programming toggles GPIO 14. It is for finding where a board's stop goes
+quiet; the runner's `timer_tick_diag`, `timer_tick_clock_diag` and
+`tick_cost` cases build it (`tick_cost` is README.md's board stage 7).
 
 A key is stated in one place. The smoke's cases give theirs in the case
 (`"clock"`, `"flash_key"`, `"console"`, `"console_stall"`, `"prof"`) or by

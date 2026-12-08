@@ -368,10 +368,14 @@ each.
    SOS-S3: halt pass
    ```
 
-   On a part the last line comes on the order of half a minute after the
-   ticks: the payload spins a fixed count of instructions, and the kernel
-   leaves the CPU clock as the ROM sets it. Wait for it before calling the
-   stage stuck.
+   On a part the last line comes some forty seconds after the ticks: the
+   payload spins a fixed count of instructions, the kernel leaves the CPU at
+   the ROM's 20 MHz (ABI.md §14a), and the tick takes a third of it. Capture
+   for 90 seconds before calling the stage stuck. The stage is the gate's
+   `timer_tick` kernel, which never calls `clock_init`, so an image of it is
+   the same bytes at every clock key and the keys cannot shorten it; that is
+   what keeps it the plain ROM-clock stage. `tick_cost` below, which does
+   call `clock_init`, is the one to run at a PLL key.
 4. **`bus_probe`**: the memory accesses the emulator forgives and a part may
    refuse, one at a time. Each step prints its name and address before the
    access, then `ok` and what it read, or a refusal, and the probe carries on
@@ -535,6 +539,38 @@ each.
    mode. It makes no byte load and loads no literal, so what this stage adds
    to `root_server_boot` is the second slot's flash page and a second
    process's code in place.
+
+7. **`tick_cost`**: what one tick costs the code it interrupts, at the keys
+   the image is built with (`--emit-flash tick_cost --clock KEY --flash KEY`,
+   and `--hot VALUE`). The case's kernel calls `clock_init`, and runs with
+   the `diag` stall key (`keys/stall-diag`, ABI.md §14), so the stop's lines
+   follow. A user loop reads CCOUNT back to back and keeps each gap one trap
+   makes; after 200 warm-up gaps it keeps 2000, sorts them and prints:
+
+   ```
+   SOS tickcost: n=000007d0 min=<h> med=<h> p99=<h> max=<h> sum=<h> span=<h> wall=<h>
+   D1 f=<n> t=<ms> b=<ticks>
+   ...
+   SOS-S3: halt pass
+   ```
+
+   Every number is hex and printed, none asserted; the sort and the
+   printing run under the tick too, so the stage ends some seconds after the
+   ticks at the ROM's clock. Read it as:
+   - `min`, `med`, `p99`, `max`: CPU cycles one tick takes from the loop's
+     side, the trap's whole path and its cache fills. A `med` far above
+     `min` is the tick path's code and data refilled on every tick.
+   - `sum / span`: the share of the CPU the ticks take (`sum` the kept gaps,
+     `span` the CPU cycles they cover). A fixed-count spin such as
+     `timer_tick`'s takes its CPU time divided by one minus this.
+   - `span / wall * 16`: the CPU's clock in MHz (`wall` is SYSTIMER's 16 MHz
+     ticks over the same stretch), 20 at the ROM's clock and the key's at a
+     PLL key.
+   - `n * 16000 / wall`: near 1 for one tick a millisecond; below 1 means
+     late ticks, above 1 gaps that were not ticks.
+   - `D1`'s `b=` is the kernel's tick count, which also counts the ticks
+     taken while the payload sorted and printed, so it is at least n plus
+     the warm-up.
 
 ### Interrupt latency, the inversion shape, and the windowed and FP cases
 

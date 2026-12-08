@@ -24968,7 +24968,8 @@ def _esp32s3_module_paths(key):
             f"s3consolekit={os.path.join(keys_dir, 'console-common')}",
             f"s3dbias={os.path.join(s3_hal, 'dbias', 'src')}",
             "s3stall=" + os.path.join(
-                keys_dir, "stall-on" if stall else "stall-off"),
+                keys_dir, "stall-diag" if stall == "diag" else
+                "stall-on" if stall else "stall-off"),
             "xtprof=" + os.path.join(XTENSA_COMMON_DIR, "keys",
                                      "prof-" + prof)]
 
@@ -25960,9 +25961,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         a harness kernel, which does not hold the functions the lists name)."""
         hot = case.get("hot")
         if hot is None and os.path.basename(case.get("src", "")) not in (
-                "main.saw", "stack_peak.saw", "psram_stress.saw"):
+                "main.saw", "stack_peak.saw", "psram_stress.saw",
+                "tick_cost.saw"):
             hot = "none"
-        return (case.get("clock", default_clock), bool(case.get("console_stall")),
+        return (case.get("clock", default_clock), case.get("console_stall") or False,
                 bool(case.get("psram_fault")), case.get("board") == "r8",
                 case.get("flash_key", "rom"), case.get("console", "rom"),
                 case.get("prof", "off"), hot)
@@ -25976,7 +25978,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         if (clock, stall, fault, flash, console, prof, hot) == (
                 default_clock, False, False, "rom", "rom", "off", None):
             return board
-        tag = (f"{board['build_tag']}-{clock}" + ("-stall" if stall else "")
+        tag = (f"{board['build_tag']}-{clock}" + ("-stalldiag" if stall == "diag" else "-stall" if stall else "")
                + ("-fault" if fault else "")
                + (f"-flash-{flash}" if flash != "rom" else "")
                + (f"-console-{console}" if console != "rom" else "")
@@ -26814,6 +26816,60 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                            "SOS: timer tick 0x00000001 at ",
                            "SOS: timer tick 0x00000002 at ",
                            halt_pass],
+            "expect_clean_exit": True,
+        },
+        {
+            # `timer_tick` at the `diag` stall key, for a board
+            # (`--emit-flash timer_tick_diag`): each step of the stop is
+            # written straight to UART0's FIFO and pulsed on a pad, and the
+            # tick beats another, so a stop that never prints `halt pass` on
+            # a part is told hung from silent (`keys/stall-diag`). The
+            # emulator's door shuts the machine after step 4, so step 5's
+            # line is a board's alone; each line's FIFO count is the
+            # emulator's and not asserted.
+            "name": "timer_tick_diag",
+            "src": os.path.join(TESTS_DIR, "timer.saw"),
+            "asm": "payload_spin.S",
+            "console_stall": "diag",
+            "expect_out": [rom, "SOS M2: timer armed",
+                           "SOS M2: entering U-mode",
+                           "SOS: timer tick 0x00000001 at ",
+                           "SOS: timer tick 0x00000002 at ",
+                           "D1 f=", "D2 f=", "D3 f=", halt_pass, "D4 f="],
+            "expect_clean_exit": True,
+        },
+        {
+            # `timer_tick_diag` with `hal.clock_init()` first, so an image's
+            # clock and flash keys take effect, which they do not in
+            # `timer.saw`'s kernel.
+            "name": "timer_tick_clock_diag",
+            "src": os.path.join(board_tests, "timer_clock.saw"),
+            "asm": "payload_spin.S",
+            "console_stall": "diag",
+            "expect_out": [rom, "SOS M2: timer armed",
+                           "SOS M2: entering U-mode",
+                           "SOS: timer tick 0x00000001 at ",
+                           "SOS: timer tick 0x00000002 at ",
+                           "D1 f=", "D2 f=", "D3 f=", halt_pass, "D4 f="],
+            "expect_clean_exit": True,
+        },
+        {
+            # What one tick costs the code it interrupts, for a board
+            # (`--emit-flash tick_cost`, at each clock, flash and hot key):
+            # a user loop reads CCOUNT and keeps each gap a trap made, and
+            # prints the sorted gaps' extremes, median and 99th percentile,
+            # their sum and the CPU and SYSTIMER spans they cover
+            # (`payload_tickcost.S`). The numbers are the part's and the
+            # emulator's own, printed and not asserted; the gap count is
+            # fixed, and the stop's `D` lines carry the kernel's tick count.
+            "name": "tick_cost",
+            "src": os.path.join(board_tests, "tick_cost.saw"),
+            "asm": "payload_tickcost.S",
+            "console_stall": "diag",
+            "expect_out": [rom, "SOS M2: timer armed",
+                           "SOS M2: entering U-mode",
+                           "SOS tickcost: n=000007d0 min=",
+                           "D1 f=", "D2 f=", "D3 f=", halt_pass, "D4 f="],
             "expect_clean_exit": True,
         },
         {
