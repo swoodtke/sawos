@@ -107,9 +107,19 @@
 //! only a segment at RCV.NXT is taken, for its acknowledgment and its
 //! controls.
 //!
-//! In-window data or a FIN past the next sequence number expected is not
-//! kept for later: it is acknowledged with what is expected, and the peer
-//! sends it again.
+//! In-window data or a FIN past the next sequence number expected is kept for
+//! when the bytes before it arrive: its bytes go to the receive ring where
+//! they will be, and the runs they make, at most `OOO_RANGES` of them, are
+//! kept apart from `recv_len`, so `read` sees nothing of them. Runs that
+//! touch or overlap are one run, and bytes already held are not counted
+//! again. The segment is acknowledged at once with what is expected, which is
+//! the duplicate acknowledgment that tells the peer's fast retransmit where
+//! the hole is; the window's right edge does not move for it. When
+//! RCV.NXT reaches a run the whole run is taken in, and a FIN kept after it
+//! with it. A segment that would make more runs than the table holds is not
+//! kept (`TcpDrop.OutOfOrder`), and the peer sends it again; so is anything
+//! past the window (`TcpDrop.OutOfWindow`). There is no selective
+//! acknowledgment (RFC 2018).
 //!
 //! # Retransmission
 //!
@@ -137,8 +147,36 @@
 //! A retransmission that fast recovery calls for goes inside the peer's
 //! window, leaves SND.NXT where it is, and is not measured either (Karn).
 //!
-//! Not here: keeping out-of-order data, probing a window that stays closed,
-//! keepalives, and FIN-WAIT-2's and TIME-WAIT's fuller handling.
+//! # A window that stays closed
+//!
+//! When the peer's window is zero and data bytes are owed, sent or not, the
+//! persist timer runs in place of the retransmission timer (RFC 9293
+//! §3.8.6.1). After the retransmission timeout it sends a probe of one byte,
+//! the first the peer has not acknowledged, and then another at twice the
+//! interval, up to `MAX_RTO_MS`. The peer takes the byte if its window has
+//! opened and answers with its window if not; the answer is no duplicate
+//! acknowledgment. Probes count towards nothing: a window that stays closed
+//! never gives the connection up. The probe leaves SND.NXT at SND.UNA, so
+//! the byte goes again with what follows it once the window opens.
+//!
+//! # Keepalives
+//!
+//! Off for every connection until `Table.set_keepalive` turns them on (RFC
+//! 9293 §3.8.4). A connection that is established, or waiting in CLOSE-WAIT,
+//! with nothing in flight, sends an acknowledgment with no data one sequence
+//! number before SND.UNA after `KEEPALIVE_IDLE_MS` of hearing nothing, so a
+//! live peer answers it, and another each `KEEPALIVE_INTERVAL_MS`. A segment
+//! from the peer ends the run. After
+//! `KEEPALIVE_PROBES` keepalives and one more interval with no answer the
+//! connection is CLOSED, and calls on its id answer `CallError.TimedOut`,
+//! as after retransmissions; no reset is sent.
+//!
+//! # FIN-WAIT-2 and TIME-WAIT
+//!
+//! A connection that closed and whose FIN is acknowledged waits in FIN-WAIT-2
+//! for the peer's. Its application is gone, so it waits `FIN_WAIT_2_MS` and is
+//! freed, its id answering `CallError.NoConnection`. TIME-WAIT lasts
+//! `TIME_WAIT_MS`, or until a new connection needs the slot.
 //!
 //! # Output
 //!
@@ -231,6 +269,25 @@ public static DATA_RETRIES: UInt32 = 8
 /// flight, before what fits in the window goes anyway (RFC 9293 §3.8.6.2.1's
 /// override timeout).
 public static SWS_OVERRIDE_MS: UInt64 = 200
+
+/// How many separate runs of out-of-order bytes a connection keeps. A segment
+/// that would make one more is not kept, and the peer sends it again.
+public static OOO_RANGES: Int = 4
+
+/// How long a connection in FIN-WAIT-2, whose application has closed it,
+/// waits for the peer's FIN before it is freed: Linux's `tcp_fin_timeout`.
+public static FIN_WAIT_2_MS: UInt64 = 60_000
+
+/// How long a connection with keepalives on hears nothing before the first
+/// keepalive goes (RFC 9293 §3.8.4 asks for no less than two hours).
+public static KEEPALIVE_IDLE_MS: UInt64 = 7_200_000
+
+/// The time between a keepalive and the next one, while none is answered.
+public static KEEPALIVE_INTERVAL_MS: UInt64 = 75_000
+
+/// The keepalives sent, unanswered, before the connection is given up: it is
+/// given up an interval after the last.
+public static KEEPALIVE_PROBES: UInt32 = 9
 
 /// The largest congestion window, and the slow start threshold's start (RFC
 /// 5681 §3.1's "arbitrarily high"): the largest window a peer can offer, so
@@ -442,6 +499,16 @@ public struct Status {
     public dupacks: UInt32,
     /// In fast recovery.
     public recovering: Bool,
+    /// The zero-window probes sent since the peer's window last closed.
+    public probes: UInt32,
+    /// Whether keepalives are on, and the ones sent since anything was last
+    /// heard from the peer.
+    public keepalive: Bool,
+    public keepalives: UInt32,
+    /// The bytes held that lie past the next sequence number expected, and
+    /// the runs they make.
+    public ahead: Int,
+    public ahead_runs: Int,
 }
 
 /// Whether `a` comes before `b` in sequence space, which wraps: within half
@@ -647,6 +714,36 @@ struct Connection {
     /// duplicate or partial acknowledgment calls for.
     resend_owed: Bool,
 
+    /// The persist timer, running while the peer's window is closed and data
+    /// is owed: since when, the interval, and the probes sent.
+    persist_on: Bool,
+    persist_from: UInt64,
+    persist_rto: UInt64,
+    probes: UInt32,
+
+    /// The receive buffer's bytes past RCV.NXT: the runs the segments that
+    /// arrived out of order made. A run's bytes lie in the ring where they
+    /// will be once the bytes before them are in. Run `i` begins at sequence
+    /// number `ahead_seq[i]` and is `ahead_len[i]` long; the first
+    /// `ahead_runs` are in use, no two touch, and none begins at or before
+    /// RCV.NXT.
+    ahead_seq: [UInt32; OOO_RANGES],
+    ahead_len: [UInt32; OOO_RANGES],
+    ahead_runs: Int,
+    /// A FIN arrived out of order, and where its sequence number is.
+    ahead_fin: Bool,
+    ahead_fin_seq: UInt32,
+
+    /// Keepalives are on; when a segment of the peer's last came in; the
+    /// keepalives sent since, and when the last went.
+    keepalive: Bool,
+    heard_at: UInt64,
+    keepalives: UInt32,
+    keepalive_at: UInt64,
+
+    /// When FIN-WAIT-2 began.
+    fin_wait_2_at: UInt64,
+
     /// For a connection a listener spawned, the listener's slot, and whether
     /// `accept` has handed it out. A listener that ends aborts what it
     /// spawned and did not hand out, so no slot names a listener that is
@@ -678,8 +775,12 @@ extension Connection {
                    recovering: false, recover: 0, recover_held: false,
                    after_timeout: false,
                    inflation_left: 0, partial_taken: false,
-                   resend_owed: false, listener: -1,
-                   accepted: false)
+                   resend_owed: false, persist_on: false, persist_from: 0,
+                   persist_rto: 0, probes: 0, ahead_seq: [0; OOO_RANGES],
+                   ahead_len: [0; OOO_RANGES], ahead_runs: 0,
+                   ahead_fin: false, ahead_fin_seq: 0, keepalive: false,
+                   heard_at: 0, keepalives: 0, keepalive_at: 0,
+                   fin_wait_2_at: 0, listener: -1, accepted: false)
     }
 
     /// A connection in `state` from `local` to `remote` whose SYN is at
@@ -821,13 +922,15 @@ extension Connection {
 
     /// RFC 5681 §2's duplicate acknowledgment: a segment with no data,
     /// neither SYN nor FIN, acknowledging SND.UNA with the window last
-    /// offered, while data is in flight. A SYN is not looked for: none
-    /// reaches here without data, since `arrive` ends the connection on one
-    /// in the window, keeps one before it only for the data it carries into
-    /// the window, and takes a simultaneous open's SYN,ACK only when it
-    /// acknowledges the SYN.
+    /// offered, while data is in flight. The answer to a zero-window probe
+    /// is not one: it offers the window that is closed, and no segment was
+    /// lost. A SYN is not looked for: none reaches here without data, since
+    /// `arrive` ends the connection on one in the window, keeps one before
+    /// it only for the data it carries into the window, and takes a
+    /// simultaneous open's SYN,ACK only when it acknowledges the SYN.
     func is_duplicate(&self, header: &Header, data: Int) -> Bool {
-        self.syn_acked && self.snd_una != self.snd_max && data == 0 &&
+        self.syn_acked && not (self.persist_on && self.probes != 0) &&
+            self.snd_una != self.snd_max && data == 0 &&
             not header.has(FIN) && header.ack == self.snd_una &&
             header.window == self.snd_wnd
     }
@@ -1010,6 +1113,9 @@ extension Connection {
             self.send_ack(&var sink)
             return TcpDrop.OutOfWindow
         }
+        // The peer is there: an idle keepalive run starts over.
+        self.heard_at = now
+        self.keepalives = 0
         // A SYN before the window, its data reaching into it, is old.
         if syn && not self.in_window(seq) {
             seq = seq &+ 1
@@ -1073,6 +1179,7 @@ extension Connection {
             case FinWait1 -> {
                 if self.fin_acked() {
                     self.state = State.FinWait2
+                    self.fin_wait_2_at = now
                 }
             },
             case Closing -> {
@@ -1095,14 +1202,21 @@ extension Connection {
             case _ -> {},
         }
 
-        // Seventh and eighth, the text and the FIN, kept only in order.
+        // Seventh and eighth, the text and the FIN. What lies past the next
+        // sequence number expected is kept for when the bytes before it
+        // arrive, if the queue has room for it.
         if (bytes != 0 || fin) && self.takes_text() &&
            seq_lt(self.rcv_nxt, seq) {
+            let kept = self.keep_ahead(seq, fin, &data)
             // Answered with what is expected, on whatever data its
-            // acknowledgment let go.
+            // acknowledgment let go: the duplicate acknowledgment that tells
+            // the peer where the hole is.
             self.ack_due = true
             let _ = self.output(now, &var sink, Push.Normal)
-            return TcpDrop.OutOfOrder
+            if not kept {
+                return TcpDrop.OutOfOrder
+            }
+            return
         }
         if self.take_text(seq, fin, &data, now) {
             self.ack_due = true
@@ -1116,6 +1230,7 @@ extension Connection {
         self.state = State.Closed
         self.ended = why
         self.timer_on = false
+        self.persist_on = false
     }
 
     /// Takes in an acknowledgment of `ack`, past SND.UNA and at most
@@ -1236,19 +1351,157 @@ extension Connection {
         self.received = self.received + (take as UInt64)
         self.rcv_nxt = self.rcv_nxt &+ (take as UInt32)
         if fin && take == fresh {
-            self.rcv_nxt = self.rcv_nxt &+ 1
-            self.rcv_adv = self.rcv_adv &+ 1
-            match self.state {
-                case Established -> self.state = State.CloseWait,
-                case FinWait1 -> self.state = State.Closing,
-                case _ -> {
-                    self.state = State.TimeWait
-                    self.time_wait_at = now
-                    self.timer_on = false
-                },
-            }
+            self.take_fin(now)
+        } else {
+            self.join_ahead(now)
         }
         true
+    }
+
+    /// Takes in the peer's FIN, at RCV.NXT: it takes a sequence number, and
+    /// the state follows. What was kept past it is not the peer's.
+    func take_fin(&var self, now: UInt64) {
+        self.rcv_nxt = self.rcv_nxt &+ 1
+        self.rcv_adv = self.rcv_adv &+ 1
+        self.ahead_runs = 0
+        self.ahead_fin = false
+        match self.state {
+            case Established -> self.state = State.CloseWait,
+            case FinWait1 -> self.state = State.Closing,
+            case _ -> {
+                self.state = State.TimeWait
+                self.time_wait_at = now
+                self.timer_on = false
+            },
+        }
+    }
+
+    /// The bytes the receive buffer holds past RCV.NXT, in all its runs.
+    func ahead_bytes(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.ahead_runs {
+            n = n + (self.ahead_len[i] as Int)
+            i = i + 1
+        }
+        n
+    }
+
+    /// Keeps the part of a segment at `seq`, which is past RCV.NXT and, the
+    /// segment being acceptable, inside the window, as far as the window
+    /// goes: its bytes go to the receive ring where they will be once the
+    /// bytes before them are in, and the run they make takes in the runs it
+    /// touches. The FIN is kept only when all the data before it is. When
+    /// the runs would pass `OOO_RANGES` nothing is kept, and the peer sends
+    /// the segment again: the answer is whether anything was kept. The
+    /// window's right edge, which bounds the bytes, does not move.
+    func keep_ahead(&var self, seq: UInt32, fin: Bool,
+                    data: &[UInt8]) -> Bool {
+        let window = (self.rcv_adv &- self.rcv_nxt) as Int
+        let ahead = (seq &- self.rcv_nxt) as Int
+        let fit = (window - ahead).min(data.len())
+        if fit > 0 {
+            // The runs, with this one among them, worked out on a copy: they
+            // stand only if there are no more than the table holds.
+            var starts: [UInt32; OOO_RANGES + 1] = [0; OOO_RANGES + 1]
+            var lens: [UInt32; OOO_RANGES + 1] = [0; OOO_RANGES + 1]
+            var n = 0
+            while n < self.ahead_runs {
+                starts[n] = self.ahead_seq[n]
+                lens[n] = self.ahead_len[n]
+                n = n + 1
+            }
+            starts[n] = seq
+            lens[n] = fit as UInt32
+            n = n + 1
+            var merged = true
+            while merged {
+                merged = false
+                var a = 0
+                while a < n && not merged {
+                    var b = a + 1
+                    while b < n && not merged {
+                        let a_end = starts[a] &+ lens[a]
+                        let b_end = starts[b] &+ lens[b]
+                        let touch = seq_le(starts[a], b_end) &&
+                            seq_le(starts[b], a_end)
+                        if touch {
+                            let first = if seq_lt(starts[b], starts[a]) {
+                                starts[b]
+                            } else {
+                                starts[a]
+                            }
+                            let last = if seq_lt(a_end, b_end) {
+                                b_end
+                            } else {
+                                a_end
+                            }
+                            starts[a] = first
+                            lens[a] = last &- first
+                            n = n - 1
+                            starts[b] = starts[n]
+                            lens[b] = lens[n]
+                            merged = true
+                        }
+                        b = b + 1
+                    }
+                    a = a + 1
+                }
+            }
+            if n > OOO_RANGES {
+                return false
+            }
+            var i = 0
+            while i < fit {
+                let at = (self.recv_head + self.recv_len + ahead + i) %
+                    RECEIVE_BUFFER
+                self.recv_buf[at] = data[i]
+                i = i + 1
+            }
+            i = 0
+            while i < n {
+                self.ahead_seq[i] = starts[i]
+                self.ahead_len[i] = lens[i]
+                i = i + 1
+            }
+            self.ahead_runs = n
+        }
+        if fin && fit == data.len() {
+            self.ahead_fin = true
+            self.ahead_fin_seq = seq &+ (data.len() as UInt32)
+        }
+        true
+    }
+
+    /// Takes in the runs kept past RCV.NXT that RCV.NXT has reached, each
+    /// whole or what is left of it, and then a FIN kept that is next.
+    func join_ahead(&var self, now: UInt64) {
+        var joined = true
+        while joined {
+            joined = false
+            var i = 0
+            while i < self.ahead_runs {
+                let start = self.ahead_seq[i]
+                if seq_le(start, self.rcv_nxt) {
+                    let end = start &+ self.ahead_len[i]
+                    if seq_lt(self.rcv_nxt, end) {
+                        let n = end &- self.rcv_nxt
+                        self.recv_len = self.recv_len + (n as Int)
+                        self.received = self.received + (n as UInt64)
+                        self.rcv_nxt = end
+                    }
+                    self.ahead_runs = self.ahead_runs - 1
+                    self.ahead_seq[i] = self.ahead_seq[self.ahead_runs]
+                    self.ahead_len[i] = self.ahead_len[self.ahead_runs]
+                    joined = true
+                    break
+                }
+                i = i + 1
+            }
+        }
+        if self.ahead_fin && self.ahead_fin_seq == self.rcv_nxt {
+            self.take_fin(now)
+        }
     }
 
     /// How much of the peer's window is not in flight.
@@ -1456,6 +1709,7 @@ extension Connection {
             }
             break
         }
+        self.check_persist(now)
         if self.ack_due {
             try self.send(self.snd_max, self.rcv_nxt, ACK, &var sink)
             self.ack_due = false
@@ -1463,8 +1717,95 @@ extension Connection {
         return
     }
 
-    /// Ages the connection at `now`: TIME-WAIT's end, the retransmission
-    /// timer, and data the silly window rule has held back too long.
+    /// Whether data bytes are owed that the peer has not acknowledged:
+    /// sent, or not yet.
+    func data_owed(&self) -> Bool {
+        seq_lt(self.snd_una, self.data_seq &+ (self.send_len as UInt32))
+    }
+
+    /// Starts the persist timer when the peer's window is closed with data
+    /// owed, and stops it when either has changed (RFC 9293 §3.8.6.1). Its
+    /// first interval is the retransmission timeout. While it runs the
+    /// retransmission timer does not, and it starts afresh when the persist
+    /// timer stops.
+    func check_persist(&var self, now: UInt64) {
+        if self.syn_acked && self.snd_wnd == 0 && self.data_owed() {
+            if not self.persist_on {
+                self.persist_on = true
+                self.persist_from = now
+                self.persist_rto = self.rto
+                self.probes = 0
+            }
+        } else if self.persist_on {
+            self.persist_on = false
+            if self.timer_on {
+                self.timer_from = now
+            }
+        }
+    }
+
+    /// Sends a zero-window probe at `now`, while the persist timer runs and
+    /// so data is owed: one byte, the first the peer has not acknowledged,
+    /// which it takes if its window has opened and answers with its window
+    /// if not. The next probe is twice as far off,
+    /// up to `MAX_RTO_MS`. Nothing here counts towards giving the connection
+    /// up. SND.NXT stays at SND.UNA, so the byte goes again with what
+    /// follows it once the window opens; it is not measured, and a segment
+    /// refused by the sink is lost as the network may lose it.
+    func probe<S: SegmentSink>(&var self, now: UInt64, sink: &var S) {
+        let off = (self.snd_una &- self.data_seq) as Int
+        self.persist_from = now
+        self.persist_rto = if self.persist_rto >= MAX_RTO_MS / 2 {
+            MAX_RTO_MS
+        } else {
+            2 * self.persist_rto
+        }
+        self.probes = count_up(self.probes)
+        self.snd_nxt = self.snd_una
+        let _ = self.send_data(off, 1, ACK, now, &var sink)
+        self.snd_nxt = self.snd_una
+        self.timing = false
+    }
+
+    /// Sends a keepalive when the connection has heard nothing for
+    /// `KEEPALIVE_IDLE_MS`, and again each `KEEPALIVE_INTERVAL_MS` that the
+    /// peer does not answer; the `KEEPALIVE_PROBES`th unanswered one, and
+    /// the interval after it, gives the connection up. A keepalive is an
+    /// acknowledgment with no data, one sequence number before SND.UNA, so
+    /// a live peer answers it with an acknowledgment (RFC 9293 §3.8.4). Only
+    /// a connection with nothing in flight, or with data held back by a
+    /// closed window, is idle: otherwise the timers already ask the peer.
+    func keepalive_tick<S: SegmentSink>(&var self, now: UInt64,
+                                        sink: &var S) {
+        if not self.keepalive {
+            return
+        }
+        match self.state {
+            case Established -> {},
+            case CloseWait -> {},
+            case _ -> return,
+        }
+        if self.snd_una != self.snd_max && not self.persist_on {
+            return
+        }
+        if self.keepalives == 0 {
+            if elapsed(now, self.heard_at) < KEEPALIVE_IDLE_MS {
+                return
+            }
+        } else if elapsed(now, self.keepalive_at) < KEEPALIVE_INTERVAL_MS {
+            return
+        } else if self.keepalives >= KEEPALIVE_PROBES {
+            self.end(CallError.TimedOut)
+            return
+        }
+        self.keepalives = self.keepalives + 1
+        self.keepalive_at = now
+        let _ = self.send(self.snd_una &- 1, self.rcv_nxt, ACK, &var sink)
+    }
+
+    /// Ages the connection at `now`: TIME-WAIT's end, FIN-WAIT-2's, the
+    /// persist timer's probes or else the retransmission timer, data the
+    /// silly window rule has held back too long, and the keepalives.
     func tick<S: SegmentSink>(&var self, now: UInt64, sink: &var S) {
         if self.state == State.TimeWait {
             if elapsed(now, self.time_wait_at) >= TIME_WAIT_MS {
@@ -1472,13 +1813,37 @@ extension Connection {
             }
             return
         }
-        if self.timer_on && elapsed(now, self.timer_from) >= self.rto {
-            self.expire(now, &var sink)
+        if self.state == State.FinWait2 &&
+           elapsed(now, self.fin_wait_2_at) >= FIN_WAIT_2_MS {
+            self.end(CallError.NoConnection)
             return
         }
-        if self.held && elapsed(now, self.held_at) >= SWS_OVERRIDE_MS {
+        if self.persist_on {
+            if elapsed(now, self.persist_from) >= self.persist_rto {
+                self.probe(now, &var sink)
+            }
+        } else if self.timer_on && elapsed(now, self.timer_from) >= self.rto {
+            self.expire(now, &var sink)
+            return
+        } else if self.held && elapsed(now, self.held_at) >= SWS_OVERRIDE_MS {
             let _ = self.output(now, &var sink, Push.Override)
         }
+        self.keepalive_tick(now, &var sink)
+    }
+
+    /// Turns keepalives on or off. Turning them on starts the idle time at
+    /// `now`; one already on is left as it is.
+    func set_keepalive(&var self, on: Bool,
+                       now: UInt64) -> Result<Void, CallError> {
+        if self.state == State.Listen {
+            return CallError.Listening
+        }
+        if on && not self.keepalive {
+            self.heard_at = now
+        }
+        self.keepalive = on
+        self.keepalives = 0
+        return
     }
 
     /// The retransmission timer expired at `now` (RFC 6298 §5.4–5.6): the
@@ -1667,7 +2032,9 @@ extension Connection {
                queued: self.send_len, rto_ms: self.rto, srtt_ms: self.srtt,
                rttvar_ms: self.rttvar, retries: self.retries, cwnd: self.cwnd,
                ssthresh: self.ssthresh, dupacks: self.dupacks,
-               recovering: self.recovering)
+               recovering: self.recovering, probes: self.probes,
+               keepalive: self.keepalive, keepalives: self.keepalives,
+               ahead: self.ahead_bytes(), ahead_runs: self.ahead_runs)
     }
 }
 
@@ -1845,6 +2212,18 @@ extension Table {
             self.abort_spawned(i, &var sink)
         }
         self.slots[i].close(now, &var sink)
+    }
+
+    /// Turns keepalives on or off for connection `id` at `now` (RFC 9293
+    /// §3.8.4); they are off when a connection begins. With them on, a
+    /// connection that hears nothing for `KEEPALIVE_IDLE_MS` sends one each
+    /// `KEEPALIVE_INTERVAL_MS`, and one that goes `KEEPALIVE_PROBES` of them
+    /// unanswered is CLOSED, its id answering `CallError.TimedOut`. A
+    /// listener has none: `Listening`.
+    public func set_keepalive(&var self, id: ConnId, on: Bool,
+                              now: UInt64) -> Result<Void, CallError> {
+        let i = try self.used(id)
+        self.slots[i].set_keepalive(on, now)
     }
 
     /// RFC 9293 §3.10.5's ABORT of connection or listener `id`: it is

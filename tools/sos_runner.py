@@ -20193,6 +20193,56 @@ TEST_CASES = [
         ],
         "expect_clean_exit": True,
     },
+    {
+        # `net_tcp_echo` against the peer's `tcp_reorder` script: the same
+        # client, but the peer sends the echo as two segments, the second
+        # half first, and never sends either again. The stack must keep the
+        # half that arrives ahead of its place, answer it with the
+        # acknowledgment of what it has, and deliver both halves in order
+        # when the first arrives, or the client reads back less than it
+        # wrote. The client sends one more frame than in `net_tcp_echo`, the
+        # acknowledgment of the first half arrived, and takes one more, the
+        # second segment of the echo. The kept segment is not a drop.
+        "name": "net_tcp_reorder",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_tcp_reorder.toml",
+                       "riscv32-flat": "net_tcp_reorder_flat.toml",
+                       "arm64": "net_tcp_reorder_arm64.toml"},
+        "net": {"script": "tcp_reorder"},
+        "expect_out": ["{banner}",
+                       *NET_DRIVER_UP,
+                       NET_CLIENT_ATTACHED,
+                       "SOS netclient: link up",
+                       "SOS netclient: tcp connected to 10.0.2.2:7",
+                       "SOS netclient: tcp wrote 14 bytes",
+                       "SOS netclient: tcp read back: hello over tcp",
+                       "SOS netclient: tcp TIME-WAIT",
+                       "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+                       "SOS netclient: driver rx=6 rx_dropped=0 tx=10 "
+                       "tx_errors=0 ring_faults=0",
+                       "SOS netclient: stack drops=0",
+                       "SOS netclient: tcp drops=0",
+                       "SOS: process exit: code={zero} process={two}",
+                       NET_DRIVER_GONE,
+                       "SOS netdrv: rx=6 tx=10 tx_errors=0 ring_faults=0 "
+                       "abandoned=0",
+                       "SOS: process exit: code={zero} process={one}",
+                       "root: net ended status=65536"],
+        "expect_peer": [
+            "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+            "peer: arp request for 10.0.2.2 from 10.0.2.15 at "
+            "52:54:00:12:34:56, answered",
+            "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
+            "peer: tcp established",
+            "peer: tcp 14 bytes, echoed in two segments, the second first",
+            "peer: tcp fin, answered with fin",
+            "peer: tcp closed",
+            "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+            "peer: closed after 10 frames",
+        ],
+        "expect_clean_exit": True,
+    },
     # `svc-net`, the stack as a server of `sockproto`, between the virtio
     # network driver and one application of `tests/sock-client`, against the
     # peer's `svc` script. `svc-net` runs the stack's clock on a Timer, so a

@@ -15,7 +15,8 @@ import netstack.isn.{KeyedIsn}
 import netstack.tcp
 import netstack.tcp.{ACK, Header, SYN}
 import netstack.tcpconn.{
-    HANDSHAKE_RTO_MS, IsnSource, SEND_BUFFER, SegmentError, SegmentSink, State,
+    HANDSHAKE_RTO_MS, IsnSource, KEEPALIVE_IDLE_MS, KEEPALIVE_INTERVAL_MS,
+    SEND_BUFFER, SegmentError, SegmentSink, State,
 }
 import netstack.tcpout.{OUTBOX_SEGMENTS, Outbox}
 
@@ -496,11 +497,38 @@ func outbox() {
           o.len() == 0, "emptied, it tells the refusal once")
 }
 
+/// A keepalive between two stacks: the peer answers it, and the connection
+/// that heard from it waits out the idle time again.
+func keepalive() {
+    var p = Pair.up()
+    let b7 = SocketAddr(addr: ip_b(), port: 7)
+    let a_id = try! p.a.tcp_connect(b7, 0, &var p.pa)
+    let _ = p.pump(0)
+    let b_id = try! p.b.tcp_accept(p.listener)
+    check(refused_call(p.b.tcp_keepalive(p.listener, true, 0), CallError.Listening),
+          "a listener has none")
+    try! p.a.tcp_keepalive(a_id, true, 0)
+    p.a.poll(KEEPALIVE_IDLE_MS - 1, &var p.pa)
+    check(p.pa.frames.len() == 0, "none before the idle time is up")
+    p.a.poll(KEEPALIVE_IDLE_MS, &var p.pa)
+    check(p.pa.frames.len() == 1, "a keepalive")
+    let _ = p.pump(KEEPALIVE_IDLE_MS)
+    check((try! p.a.tcp_status(a_id)).keepalives == 0 &&
+          p.a.tcp_state(a_id) == State.Established &&
+          p.b.tcp_state(b_id) == State.Established,
+          "the peer answered it")
+    check(p.b.tcp_drops(TcpDrop.OutOfWindow) == 1,
+          "as a segment outside its window, with an acknowledgment")
+    p.a.poll(KEEPALIVE_IDLE_MS + KEEPALIVE_INTERVAL_MS, &var p.pa)
+    check(p.pa.frames.len() == 0, "the idle time began again when it did")
+}
+
 func main() {
     listener_children()
     outbox()
     edges()
     echo()
     lost()
+    keepalive()
     refused_segments()
 }

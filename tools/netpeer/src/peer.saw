@@ -40,6 +40,13 @@
 //!     svc_ids  `svc`, and a line `peer: ids: ...` for each DHCP transaction
 //!              id and each DNS query's id and source port the guest drew,
 //!              the first time it is seen
+//!     tcp_reorder
+//!              `tcp_echo`, but the echo of each segment of data of two bytes
+//!              or more goes as two segments, the second half first: what
+//!              the guest receives out of order it must hold and deliver in
+//!              order, since the peer never sends a segment again. The
+//!              guest's acknowledgment of the first segment alone, which
+//!              repeats what it acknowledged before, is taken as it is
 //!     tcp_drop `ping`, and a TCP sink on port 9 for one connection, offering
 //!              segments of `DROP_MSS`: it drops the `DROPPED_SEGMENT`th data
 //!              segment the first time it comes, keeps what arrives past a
@@ -143,6 +150,7 @@ public enum Script {
     case DhcpRetry,
     case Dns,
     case TcpEcho,
+    case TcpReorder,
     case Svc,
     case SvcIds,
     case TcpDrop
@@ -160,6 +168,7 @@ extension Script {
         if name.equals("dhcp_retry") { return Script.DhcpRetry }
         if name.equals("dns") { return Script.Dns }
         if name.equals("tcp_echo") { return Script.TcpEcho }
+        if name.equals("tcp_reorder") { return Script.TcpReorder }
         if name.equals("svc") { return Script.Svc }
         if name.equals("svc_ids") { return Script.SvcIds }
         if name.equals("tcp_drop") { return Script.TcpDrop }
@@ -238,9 +247,18 @@ extension Script {
     func serves_tcp(&self) -> Bool {
         match self {
             case TcpEcho -> true,
+            case TcpReorder -> true,
             case Svc -> true,
             case SvcIds -> true,
             case TcpDrop -> true,
+            case _ -> false,
+        }
+    }
+
+    /// Whether the script echoes data in two segments, the second first.
+    func reorders(&self) -> Bool {
+        match self {
+            case TcpReorder -> true,
             case _ -> false,
         }
     }
@@ -317,6 +335,10 @@ struct Echo {
     port: UInt,
     rcv_nxt: UInt,
     snd_nxt: UInt,
+    /// Where the sequence number was before the last data sent: a guest that
+    /// has taken the second of two segments and not the first acknowledges
+    /// only up to here.
+    behind: UInt,
 }
 
 /// What the dropping sink keeps beside `Echo`: where the guest's data
@@ -475,7 +497,8 @@ func seen_before(seen: &var Seen, x: UInt) -> Bool {
 extension Peer {
     public init(script: Script) -> Peer {
         Peer(script: script, frames: 0, repeats: 0, discovers: 0,
-             echo: Echo(state: EchoState.Listen, port: 0, rcv_nxt: 0, snd_nxt: 0),
+             echo: Echo(state: EchoState.Listen, port: 0, rcv_nxt: 0, snd_nxt: 0,
+                        behind: 0),
              dial: Dial(state: DialState.Idle, port: 0, rcv_nxt: 0, notify_port: 0),
              arp_seen: Seen.none(), dhcp_seen: Seen.none(), dns_seen: Seen.none(),
              syn_seen: Seen.none(), sink: Sink.fresh(0))
@@ -1065,7 +1088,7 @@ extension Peer {
                 }
                 self.echo = Echo(state: EchoState.SynReceived, port: sport,
                                  rcv_nxt: (seq + 1) & 0xFFFF_FFFF,
-                                 snd_nxt: ECHO_ISS + 1)
+                                 snd_nxt: ECHO_ISS + 1, behind: ECHO_ISS + 1)
                 self.sink = Sink.fresh(self.echo.rcv_nxt)
                 let segment = tcp_segment_mss(port, src, sport, ECHO_ISS,
                                               self.echo.rcv_nxt, TCP_SYN | TCP_ACK,
@@ -1098,7 +1121,9 @@ extension Peer {
             out.unexpected("TCP flags {flags} on the connection")
             return
         }
-        if ack != self.echo.snd_nxt {
+        let repeated_ack = self.script.reorders() && data == 0 &&
+                           (flags & TCP_FIN) == 0 && ack == self.echo.behind
+        if ack != self.echo.snd_nxt && not repeated_ack {
             out.unexpected("a TCP acknowledgment of {ack}, not {self.echo.snd_nxt}")
             return
         }
@@ -1125,12 +1150,31 @@ extension Peer {
                 if data != 0 {
                     let next = self.echo.rcv_nxt + (data as UInt)
                     self.echo.rcv_nxt = next & 0xFFFF_FFFF
-                    let segment = tcp_segment(src, sport, self.echo.snd_nxt,
-                                              self.echo.rcv_nxt, TCP_ACK | TCP_PSH,
-                                              false, &frame, at + offset, data)
-                    self.echo.snd_nxt = self.echo.snd_nxt + (data as UInt)
-                    out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
-                    out.line("tcp {data} bytes, echoed")
+                    self.echo.behind = self.echo.snd_nxt
+                    if self.script.reorders() && data >= 2 {
+                        // The second half goes first and the first half after
+                        // it, so the guest takes them out of order.
+                        let half = data / 2
+                        let later = tcp_segment(src, sport,
+                                                self.echo.snd_nxt + (half as UInt),
+                                                self.echo.rcv_nxt, TCP_ACK | TCP_PSH,
+                                                false, &frame, at + offset + half,
+                                                data - half)
+                        out.reply(ipv4_frame(smac, PROTO_TCP, src, &later))
+                        let earlier = tcp_segment(src, sport, self.echo.snd_nxt,
+                                                  self.echo.rcv_nxt, TCP_ACK | TCP_PSH,
+                                                  false, &frame, at + offset, half)
+                        out.reply(ipv4_frame(smac, PROTO_TCP, src, &earlier))
+                        self.echo.snd_nxt = self.echo.snd_nxt + (data as UInt)
+                        out.line("tcp {data} bytes, echoed in two segments, the second first")
+                    } else {
+                        let segment = tcp_segment(src, sport, self.echo.snd_nxt,
+                                                  self.echo.rcv_nxt, TCP_ACK | TCP_PSH,
+                                                  false, &frame, at + offset, data)
+                        self.echo.snd_nxt = self.echo.snd_nxt + (data as UInt)
+                        out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
+                        out.line("tcp {data} bytes, echoed")
+                    }
                 }
                 if fin {
                     self.echo.rcv_nxt = (self.echo.rcv_nxt + 1) & 0xFFFF_FFFF

@@ -19,10 +19,11 @@ import netstack.siphash.{siphash}
 import netstack.tcp
 import netstack.tcp.{ACK, FIN, Header, PSH, RST, SYN, TcpDrop}
 import netstack.tcpconn.{
-    CallError, ConnId, DATA_RETRIES, HANDSHAKE_RTO_MS, IsnSource, MAX_CWND,
-    MAX_RTO_MS, MIN_RTO_MS, MIN_SEND_MSS, RECEIVE_BUFFER, SEND_BUFFER,
-    SWS_OVERRIDE_MS, SYN_ACK_RETRIES, SYN_RETRIES, SegmentError, SegmentSink,
-    State, Status, Table,
+    CallError, ConnId, DATA_RETRIES, FIN_WAIT_2_MS, HANDSHAKE_RTO_MS,
+    IsnSource, KEEPALIVE_IDLE_MS, KEEPALIVE_INTERVAL_MS, KEEPALIVE_PROBES,
+    MAX_CWND, MAX_RTO_MS, MIN_RTO_MS, MIN_SEND_MSS, OOO_RANGES, RECEIVE_BUFFER,
+    SEND_BUFFER, SWS_OVERRIDE_MS, SYN_ACK_RETRIES, SYN_RETRIES, SegmentError,
+    SegmentSink, State, Status, TIME_WAIT_MS, Table,
 }
 
 /// A table with fixed ephemeral port keys.
@@ -1198,7 +1199,7 @@ func out_of_order_acks() {
     let _ = r.write(250)
     r.out.forget()
     let tail: [Want; 1] = [w(1201, 9001, ACK | PSH, 4096, 200, 50, 0x08F1)]
-    check(failed_with(r.feed(&from_b(9100, 1201, ACK, 10)), TcpDrop.OutOfOrder) &&
+    check(taken(r.feed(&from_b(9100, 1201, ACK, 10))) &&
           r.out.got(&tail), "the tail goes with the duplicate acknowledgment")
 }
 
@@ -1878,6 +1879,620 @@ func window_cap() {
     check(r.status().cwnd == MAX_CWND, "the window at its top")
 }
 
+// -----------------------------------------------------------------------------
+// Data past a hole
+// -----------------------------------------------------------------------------
+
+/// B's segment of `n` bytes of its stream from offset `off`, that is, from
+/// sequence number 9001 + `off`.
+func b_at(off: Int, n: Int, flags: UInt8 = ACK) -> Seg {
+    from_b(9001 + (off as UInt32), 1001, flags, n, 8192, off)
+}
+
+/// A's acknowledgment of everything before 9001: what a segment past a hole
+/// is answered with.
+func hole_ack() -> Want { w(1001, 9001, ACK, 4096, 0, 0, 0x50E8) }
+
+/// Has the first `n` bytes of B's stream arrive in order, in segments of at
+/// most 1460 bytes, and forgets what A sent.
+func received_in_order(r: &var Rig, n: Int) {
+    var off = 0
+    while off < n {
+        let len = (n - off).min(1460)
+        let _ = r.feed(&b_at(off, len))
+        off = off + len
+    }
+    r.out.forget()
+}
+
+func ahead_fills() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let dup: [Want; 1] = [hole_ack()]
+    check(taken(r.feed(&b_at(100, 100))) && r.out.got(&dup),
+          "a segment past a hole is acknowledged with what is expected")
+    let kept = r.status()
+    check(kept.ahead == 100 && kept.ahead_runs == 1 && kept.readable == 0 &&
+          kept.received == 0 && kept.rcv_nxt == 9001 && kept.rcv_wnd == 4096,
+          "and kept: not counted, not readable, the window where it was")
+    check(refused(r.read_at(100, 0), CallError.WouldBlock),
+          "nothing can be read before the hole fills")
+    let filled: [Want; 1] = [w(1001, 9201, ACK, 3896, 0, 0, 0x50E8)]
+    check(taken(r.feed(&b_at(0, 100))) && r.out.got(&filled),
+          "the hole fills, and both segments are acknowledged at once")
+    let done = r.status()
+    check(done.rcv_nxt == 9201 && done.received == 200 && done.readable == 200 &&
+          done.ahead == 0 && done.ahead_runs == 0,
+          "both segments are in, nothing is left past")
+    check(is_ok(r.read_at(200, 0), 200), "and read in order")
+}
+
+func ahead_dup_acks() {
+    // Every segment past the hole is answered with the same acknowledgment,
+    // which is what the peer's fast retransmit counts.
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let dup: [Want; 1] = [hole_ack()]
+    var k = 0
+    while k < 3 {
+        check(taken(r.feed(&b_at(200 + 200 * k, 100))) && r.out.got(&dup),
+              "each segment past the hole is answered with the same ACK")
+        k = k + 1
+    }
+    check(r.status().ahead_runs == 3 && r.status().ahead == 300,
+          "three runs kept")
+    check(taken(r.feed(&b_at(200, 100))) && r.out.got(&dup) &&
+          r.status().ahead_runs == 3 && r.status().ahead == 300,
+          "a segment seen again is answered again and kept once")
+}
+
+func ahead_merges() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = r.feed(&b_at(100, 100))
+    let _ = r.feed(&b_at(300, 100))
+    check(r.status().ahead_runs == 2 && r.status().ahead == 200,
+          "two runs with a gap between")
+    let _ = r.feed(&b_at(200, 100))
+    check(r.status().ahead_runs == 1 && r.status().ahead == 300,
+          "a segment that touches both makes them one")
+    r.out.forget()
+    check(taken(r.feed(&b_at(0, 100))) && r.status().rcv_nxt == 9401 &&
+          r.status().readable == 400 && r.status().received == 400 &&
+          r.status().rcv_wnd == 3696, "the hole fills and takes the run in")
+    check(is_ok(r.read_at(400, 0), 400), "in order")
+
+    var touching = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = touching.feed(&b_at(100, 100))
+    let _ = touching.feed(&b_at(200, 100))
+    check(touching.status().ahead_runs == 1 && touching.status().ahead == 200,
+          "runs that touch are one")
+    let _ = touching.feed(&b_at(0, 100))
+    check(touching.status().rcv_nxt == 9301 && touching.status().readable == 300,
+          "and taken in whole")
+}
+
+func ahead_overlaps() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = r.feed(&b_at(100, 100))
+    let _ = r.feed(&b_at(150, 100))
+    check(r.status().ahead_runs == 1 && r.status().ahead == 150,
+          "an overlap beyond the end is counted once")
+    let _ = r.feed(&b_at(50, 100))
+    check(r.status().ahead_runs == 1 && r.status().ahead == 200,
+          "an overlap before the start too")
+    let _ = r.feed(&b_at(120, 10))
+    check(r.status().ahead_runs == 1 && r.status().ahead == 200,
+          "and a segment inside the run adds nothing")
+    r.out.forget()
+    check(taken(r.feed(&b_at(0, 100))) && r.status().rcv_nxt == 9251 &&
+          r.status().received == 250 && r.status().readable == 250 &&
+          r.status().ahead == 0, "the run joins at its middle")
+    check(is_ok(r.read_at(250, 0), 250), "its bytes are B's, in order")
+
+    // In-order data that reaches into a run takes the rest of the run in,
+    // counting each byte once.
+    var inside = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = inside.feed(&b_at(100, 150))
+    check(taken(inside.feed(&b_at(0, 150))) && inside.status().rcv_nxt == 9251 &&
+          inside.status().received == 250 && inside.status().ahead_runs == 0,
+          "an in-order segment overlapping a run")
+    check(is_ok(inside.read_at(250, 0), 250), "read in order")
+}
+
+func ahead_bound() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let dup: [Want; 1] = [hole_ack()]
+    var k = 0
+    while k < OOO_RANGES {
+        let _ = r.feed(&b_at(100 + 200 * k, 100))
+        k = k + 1
+    }
+    r.out.forget()
+    check(r.status().ahead_runs == OOO_RANGES && r.status().ahead == 400,
+          "the table's runs are used")
+    check(failed_with(r.feed(&b_at(100 + 200 * OOO_RANGES, 100)),
+                      TcpDrop.OutOfOrder) && r.out.got(&dup) &&
+          r.status().ahead_runs == OOO_RANGES && r.status().ahead == 400,
+          "one more run is not kept, and is answered all the same")
+    check(taken(r.feed(&b_at(200, 100))) && r.status().ahead_runs == 3 &&
+          r.status().ahead == 500,
+          "a segment that joins runs is kept when the table is full")
+    check(taken(r.feed(&b_at(100 + 200 * OOO_RANGES, 100))) &&
+          r.status().ahead_runs == OOO_RANGES && r.status().ahead == 600,
+          "and then there is room")
+}
+
+func ahead_window() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let dup: [Want; 1] = [hole_ack()]
+    check(failed_with(r.feed(&b_at(4106, 100)), TcpDrop.OutOfWindow) &&
+          r.out.got(&dup) && r.status().ahead == 0,
+          "a segment past the window is dropped")
+    check(taken(r.feed(&b_at(4000, 200))) && r.out.got(&dup) &&
+          r.status().ahead == 96 && r.status().ahead_runs == 1,
+          "one that crosses the window's edge is kept as far as the window")
+    received_in_order(&var r, 4000)
+    let s = r.status()
+    check(s.rcv_nxt == 13097 && s.received == 4096 && s.readable == 4096 &&
+          s.rcv_wnd == 0 && s.ahead == 0,
+          "the buffer is full to the window's edge, and no further")
+    check(is_ok(r.read_at(3000, 0), 3000) && is_ok(r.read_at(3000, 0), 1096),
+          "all of it, in order")
+
+    // A FIN behind data the window cannot hold is not kept.
+    var cut = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = cut.feed(&b_at(4000, 97, FIN | ACK))
+    check(cut.status().ahead == 96, "the data that fits is kept")
+    received_in_order(&var cut, 4000)
+    check(cut.state() == State.Established && cut.status().rcv_nxt == 13097,
+          "the FIN is not")
+    check(is_ok(cut.read_at(3000, 0), 3000) && is_ok(cut.read_at(3000, 0), 1096),
+          "everything is read")
+    let _ = cut.feed(&b_at(4096, 1))
+    check(cut.state() == State.Established && cut.status().rcv_nxt == 13098,
+          "and the next byte is not taken for the FIN's place")
+}
+
+func ahead_fin() {
+    // A FIN with its data behind a hole.
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    check(taken(r.feed(&b_at(100, 100, FIN | ACK))) &&
+          r.state() == State.Established, "a FIN behind a hole waits")
+    r.out.forget()
+    let fin: [Want; 1] = [w(1001, 9202, ACK, 3896, 0, 0, 0x50E7)]
+    check(taken(r.feed(&b_at(0, 100))) && r.out.got(&fin) &&
+          r.state() == State.CloseWait && r.status().readable == 200 &&
+          r.status().ahead == 0, "the hole fills and the FIN is taken after it")
+    check(is_ok(r.read_at(200, 0), 200) && is_ok(r.read_at(10, 0), 0),
+          "the data, then the end of the stream")
+
+    // The FIN waits for its place: bytes that reach short of it do not take it.
+    var short = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = short.feed(&b_at(100, 100, FIN | ACK))
+    let _ = short.feed(&b_at(0, 50))
+    check(short.state() == State.Established && short.status().rcv_nxt == 9051,
+          "bytes that stop short of the FIN do not take it")
+    let _ = short.feed(&b_at(50, 50))
+    check(short.state() == State.CloseWait && short.status().rcv_nxt == 9202,
+          "the rest does")
+
+    // A FIN alone.
+    var alone = connected(1460, 8192, MIN_RTO_MS, 0)
+    check(taken(alone.feed(&from_b(9101, 1001, FIN | ACK))) &&
+          alone.state() == State.Established && alone.status().ahead == 0,
+          "a FIN alone behind a hole")
+    alone.out.forget()
+    let fin_alone: [Want; 1] = [w(1001, 9102, ACK, 3996, 0, 0, 0x50E7)]
+    check(taken(alone.feed(&b_at(0, 100))) && alone.out.got(&fin_alone) &&
+          alone.state() == State.CloseWait, "taken once the hole fills")
+
+    // The FIN taken in order ends what was kept past it.
+    var stale = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = stale.feed(&b_at(200, 100))
+    check(stale.status().ahead_runs == 1, "a run kept")
+    let _ = stale.feed(&b_at(0, 100, FIN | ACK))
+    check(stale.state() == State.CloseWait && stale.status().ahead_runs == 0 &&
+          stale.status().ahead == 0, "the FIN comes first, and the run goes")
+}
+
+func ahead_wraps() {
+    // The receive ring's head is far in: kept bytes and the bytes that join
+    // them cross its end.
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    received_in_order(&var r, 3000)
+    check(is_ok(r.read_at(3000, 0), 3000), "3000 bytes read")
+    r.out.forget()
+    check(taken(r.feed(&b_at(3500, 1000))) && r.status().ahead == 1000,
+          "bytes kept across the ring's end")
+    check(taken(r.feed(&b_at(3000, 500))) && r.status().readable == 1500 &&
+          r.status().ahead == 0, "joined")
+    check(is_ok(r.read_at(3000, 0), 1500), "and read in order")
+}
+
+func ahead_wraps_sequence() {
+    // B's initial number is 0xFFFFFFF0: its stream's offset k is at sequence
+    // number 0xFFFFFFF1 + k, which passes zero at offset 15.
+    var r = Rig.fresh(MIN_RTO_MS)
+    r.id = try! r.table.connect(end_a(), end_b(), 0, &var r.isn, &var r.out)
+    let _ = r.feed(&from_b(0xFFFF_FFF0, 1001, SYN | ACK))
+    check(r.state() == State.Established, "the handshake")
+    r.out.forget()
+    check(taken(r.feed(&from_b(0xFFFF_FFF1 &+ 40, 1001, ACK, 20, 8192, 40))) &&
+          r.status().ahead == 20, "a run past zero is kept")
+    check(taken(r.feed(&from_b(0xFFFF_FFF1 &+ 5, 1001, ACK, 9, 8192, 5))) &&
+          r.status().ahead_runs == 2 && r.status().ahead == 29,
+          "and one that ends just short of zero")
+    check(taken(r.feed(&from_b(0xFFFF_FFF1 &+ 14, 1001, ACK, 26, 8192, 14))) &&
+          r.status().ahead_runs == 1 && r.status().ahead == 55,
+          "a segment across zero joins them, one each side, into one run")
+    check(taken(r.feed(&from_b(0xFFFF_FFF1, 1001, ACK, 25, 8192, 0))) &&
+          r.status().rcv_nxt == 0x2D && r.status().readable == 60 &&
+          r.status().ahead == 0,
+          "bytes that pass the run's start across zero take the run in")
+    check(is_ok(r.read_at(60, 0), 60), "read in order")
+
+    // A run that begins before zero and ends past it, reached from before it.
+    var q = Rig.fresh(MIN_RTO_MS)
+    q.id = try! q.table.connect(end_a(), end_b(), 0, &var q.isn, &var q.out)
+    let _ = q.feed(&from_b(0xFFFF_FFF0, 1001, SYN | ACK))
+    let _ = q.feed(&from_b(0xFFFF_FFF1 &+ 10, 1001, ACK, 20, 8192, 10))
+    check(taken(q.feed(&from_b(0xFFFF_FFF1, 1001, ACK, 12, 8192, 0))) &&
+          q.status().rcv_nxt == 0xFFFF_FFF1 &+ 30 && q.status().readable == 30 &&
+          q.status().ahead == 0, "a run that ends past zero is taken in whole")
+    check(is_ok(q.read_at(30, 0), 30), "and read")
+}
+
+// -----------------------------------------------------------------------------
+// A window that stays closed
+// -----------------------------------------------------------------------------
+
+/// A's probe of one byte at 1251: the 251st byte it wrote.
+func probe_1251() -> Want { w(1251, 9001, ACK, 4096, 250, 1, 0x78EC) }
+
+/// A connection that wrote 250 bytes, which were acknowledged with a window
+/// of 0 at 20, and wrote 10 more at 100, which wait.
+func shut_window() -> Rig {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = r.write(250)
+    check(taken(r.feed_at(&from_b(9001, 1251, ACK, 0, 0), 20)) &&
+          r.status().snd_wnd == 0 && r.status().queued == 0,
+          "everything acknowledged, the window shut")
+    r.out.forget()
+    check(is_ok(r.write_at(10, 100), 10) && r.out.silent(),
+          "the write waits for the window")
+    r
+}
+
+func persist_backoff() {
+    var r = shut_window()
+    let probe: [Want; 1] = [probe_1251()]
+    let times: [UInt64; 10] = [1100, 3100, 7100, 15100, 31100, 63100, 123100,
+                               183100, 243100, 303100]
+    var k = 0
+    while k < 10 {
+        r.poll(times[k] - 1)
+        check(r.out.silent(), "no probe before the interval is up")
+        r.poll(times[k])
+        check(r.out.got(&probe), "a probe of one byte at SND.UNA")
+        check(r.status().probes == ((k + 1) as UInt32),
+              "the probes are counted")
+        k = k + 1
+    }
+    let s = r.status()
+    check(r.state() == State.Established && s.retries == 0 &&
+          s.snd_nxt == 1251 && s.snd_wnd == 0 && s.queued == 10 &&
+          s.rto_ms == MIN_RTO_MS,
+          "a shut window is probed, never given up, and the RTO stays")
+}
+
+func persist_replies() {
+    var r = shut_window()
+    r.poll(1100)
+    r.out.forget()
+    let cwnd = r.status().cwnd
+    var k = 0
+    while k < 5 {
+        check(taken(r.feed_at(&from_b(9001, 1251, ACK, 0, 0), 1150 + (k as UInt64))) &&
+              r.out.silent(), "the peer's answer to a probe")
+        k = k + 1
+    }
+    let s = r.status()
+    check(s.dupacks == 0 && not s.recovering && s.cwnd == cwnd,
+          "answers to probes are not duplicate acknowledgments")
+    r.poll(3099)
+    check(r.out.silent(), "an answer does not start the interval over")
+    r.poll(3100)
+    let next: [Want; 1] = [probe_1251()]
+    check(r.out.got(&next), "the next probe is where it was")
+}
+
+func persist_opens() {
+    // The probe was not taken: the data goes from SND.UNA, the probe byte
+    // with it.
+    var r = shut_window()
+    r.poll(1100)
+    r.out.forget()
+    let data: [Want; 1] = [w(1251, 9001, ACK | PSH, 4096, 250, 10, 0x8DF7)]
+    check(taken(r.feed_at(&from_b(9001, 1251, ACK, 0, 8192), 1200)) &&
+          r.out.got(&data), "the window opens and the data goes")
+    check(r.status().probes == 1 && r.status().snd_nxt == 1261,
+          "from the byte the probe carried")
+    check(taken(r.feed_at(&from_b(9001, 1261, ACK, 0, 8192), 1300)) &&
+          r.status().queued == 0, "acknowledged")
+    r.poll(10_000_000)
+    check(r.out.silent() && r.state() == State.Established &&
+          r.status().probes == 1, "and no more probes")
+
+    // The probe was taken: the rest of the data follows it.
+    var took = shut_window()
+    took.poll(1100)
+    took.out.forget()
+    let rest: [Want; 1] = [w(1252, 9001, ACK | PSH, 4096, 251, 9, 0x6BF1)]
+    let before = took.status().srtt_ms
+    check(taken(took.feed_at(&from_b(9001, 1252, ACK, 0, 8192), 1200)) &&
+          took.out.got(&rest) && took.status().snd_una == 1252,
+          "a window opened by taking the probe's byte")
+    check(took.status().srtt_ms == before,
+          "a probe's round trip is not measured")
+}
+
+func persist_in_flight() {
+    // The window shuts behind an acknowledgment of the first of two segments
+    // in flight: the probe takes the retransmission's place.
+    var r = connected(100, 8192, MIN_RTO_MS, 0)
+    let _ = r.write(250)
+    r.out.forget()
+    check(taken(r.feed_at(&from_b(9001, 1101, ACK, 0, 0), 20)) &&
+          r.out.silent() && r.status().snd_wnd == 0,
+          "the first segment is acknowledged, the window shut")
+    r.poll(1019)
+    check(r.out.silent(), "nothing before the timeout")
+    let probe: [Want; 1] = [w(1101, 9001, ACK, 4096, 100, 1, 0x9382)]
+    r.poll(1020)
+    check(r.out.got(&probe), "a probe, not the second segment again")
+    var k: UInt64 = 1
+    while k <= 12 {
+        r.poll(1020 + 61_000 * k)
+        k = k + 1
+    }
+    check(r.state() == State.Established && r.status().retries == 0 &&
+          r.status().probes == 13, "the connection is not given up")
+    let reopen: UInt64 = 1020 + 61_000 * 13
+    r.out.forget()
+    let more: [Want; 1] = [w(1101, 9001, ACK, 4096, 100, 100, 0x4FC1)]
+    check(taken(r.feed_at(&from_b(9001, 1101, ACK, 0, 8192), reopen)) &&
+          r.out.got(&more), "the window opens, and the data goes")
+    r.poll(reopen + 1)
+    check(r.out.silent(), "the retransmission timer starts afresh")
+}
+
+func persist_after_handshake() {
+    // A peer whose SYN offers no window, and data and a close queued before
+    // its acknowledgment of the SYN,ACK: what is owed is the SYN,ACK again,
+    // not a probe of a byte before the data.
+    var r = listening()
+    let _ = r.feed(&from_b(9000, 0, SYN, 0, 0))
+    r.id = r.table.find(end_a(), end_b())!
+    r.out.forget()
+    check(is_ok(r.write_at(10, 0), 10) &&
+          taken(r.table.close(r.id, 0, &var r.out)) &&
+          r.state() == State.FinWait1, "data and a close in SYN-RECEIVED")
+    r.out.forget()
+    r.poll(999)
+    check(r.out.silent(), "nothing before the timeout")
+    r.poll(1000)
+    check(r.out.got_bytes(&A_SYN_ACK) && r.status().probes == 0,
+          "the SYN,ACK again")
+}
+
+func persist_owed() {
+    // Nothing is owed: nothing is probed.
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = r.write(250)
+    let _ = r.feed_at(&from_b(9001, 1251, ACK, 0, 0), 20)
+    r.out.forget()
+    r.poll(1_000_000)
+    check(r.out.silent() && r.status().probes == 0 &&
+          r.state() == State.Established, "a shut window with nothing to send")
+
+    // A FIN is not held by the window.
+    var f = connected(1460, 0, MIN_RTO_MS, 0)
+    let fin: [Want; 1] = [w(1001, 9001, FIN | ACK, 4096, 0, 0, 0x50E7)]
+    check(taken(f.table.close(f.id, 0, &var f.out)) && f.out.got(&fin),
+          "the FIN goes into a shut window")
+    f.poll(999)
+    check(f.out.silent() && f.status().probes == 0, "and is not probed")
+}
+
+// -----------------------------------------------------------------------------
+// Keepalives
+// -----------------------------------------------------------------------------
+
+/// A's keepalive: one before SND.UNA, no data.
+func keepalive_seg() -> Want { w(1000, 9001, ACK, 4096, 0, 0, 0x50E9) }
+
+func keepalive_run() {
+    var off = connected(1460, 8192, MIN_RTO_MS, 0)
+    off.poll(10 * KEEPALIVE_IDLE_MS)
+    check(off.out.silent() && off.state() == State.Established &&
+          not off.status().keepalive, "keepalives are off to begin with")
+
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    check(taken(r.table.set_keepalive(r.id, true, 0)) && r.status().keepalive,
+          "turned on")
+    let ka: [Want; 1] = [keepalive_seg()]
+    r.poll(KEEPALIVE_IDLE_MS - 1)
+    check(r.out.silent(), "nothing before the idle time is up")
+    var k: UInt64 = 0
+    while k < (KEEPALIVE_PROBES as UInt64) {
+        let at = KEEPALIVE_IDLE_MS + k * KEEPALIVE_INTERVAL_MS
+        r.poll(at - 1)
+        check(r.out.silent(), "nothing before the interval is up")
+        r.poll(at)
+        check(r.out.got(&ka), "a keepalive, one before SND.UNA, no data")
+        check(r.status().keepalives == ((k + 1) as UInt32), "counted")
+        k = k + 1
+    }
+    let last = KEEPALIVE_IDLE_MS +
+        (KEEPALIVE_PROBES as UInt64) * KEEPALIVE_INTERVAL_MS
+    r.poll(last - 1)
+    check(r.out.silent() && r.state() == State.Established,
+          "the last keepalive has its interval")
+    r.poll(last)
+    check(r.out.silent() && r.state() == State.Closed,
+          "unanswered, the connection ends, and sends nothing")
+    check(refused(r.write_at(1, last), CallError.TimedOut) &&
+          refused(r.read_at(1, last), CallError.TimedOut),
+          "its id answers that it timed out")
+}
+
+func keepalive_answered() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = r.table.set_keepalive(r.id, true, 0)
+    r.poll(KEEPALIVE_IDLE_MS)
+    r.poll(KEEPALIVE_IDLE_MS + KEEPALIVE_INTERVAL_MS)
+    r.out.forget()
+    check(r.status().keepalives == 2, "two sent")
+    let heard = KEEPALIVE_IDLE_MS + KEEPALIVE_INTERVAL_MS + 1000
+    check(taken(r.feed_at(&from_b(9001, 1001, ACK), heard)) &&
+          r.status().keepalives == 0, "the peer answers")
+    r.poll(heard + KEEPALIVE_IDLE_MS - 1)
+    check(r.out.silent(), "the idle time starts over")
+    r.poll(heard + KEEPALIVE_IDLE_MS)
+    let ka: [Want; 1] = [keepalive_seg()]
+    check(r.out.got(&ka) && r.status().keepalives == 1,
+          "and the keepalives with it")
+}
+
+func keepalive_switch() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = r.table.set_keepalive(r.id, true, 0)
+    let _ = r.table.set_keepalive(r.id, true, KEEPALIVE_IDLE_MS - 1)
+    r.poll(KEEPALIVE_IDLE_MS)
+    let ka: [Want; 1] = [keepalive_seg()]
+    check(r.out.got(&ka),
+          "turning them on again does not start the idle time over")
+    let _ = r.table.set_keepalive(r.id, false, KEEPALIVE_IDLE_MS)
+    check(not r.status().keepalive && r.status().keepalives == 0,
+          "turned off")
+    r.poll(100 * KEEPALIVE_IDLE_MS)
+    check(r.out.silent() && r.state() == State.Established, "and none go")
+
+    var l = listening()
+    check(refused(l.table.set_keepalive(l.id, true, 0), CallError.Listening),
+          "a listener has none")
+    var gone = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = gone.table.abort(gone.id, &var gone.out)
+    check(refused(gone.table.set_keepalive(gone.id, true, 0),
+                  CallError.NoConnection), "nor does a connection that ended")
+}
+
+func keepalive_busy() {
+    // Data sent just before the idle time is up has its own timer.
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = r.table.set_keepalive(r.id, true, 0)
+    let at = KEEPALIVE_IDLE_MS - 1
+    let data: [Want; 1] = [w(1001, 9001, ACK | PSH, 4096, 0, 10, 0xBF21)]
+    check(is_ok(r.write_at(10, at), 10) && r.out.got(&data), "ten bytes sent")
+    r.poll(KEEPALIVE_IDLE_MS)
+    check(r.out.silent() && r.status().keepalives == 0,
+          "data in flight is asked after by the retransmission timer")
+}
+
+func keepalive_ended() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = r.table.set_keepalive(r.id, true, 0)
+    check(failed_with(r.feed(&from_b(9001, 0, RST)), TcpDrop.Reset) &&
+          r.state() == State.Closed,
+          "the peer resets")
+    r.out.forget()
+    r.poll(2 * KEEPALIVE_IDLE_MS)
+    check(r.out.silent(), "a connection that ended sends no keepalive")
+}
+
+func keepalive_close_wait() {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = r.table.set_keepalive(r.id, true, 0)
+    check(taken(r.feed(&from_b(9001, 1001, FIN | ACK))) &&
+          r.state() == State.CloseWait, "the peer closes")
+    r.out.forget()
+    let ka: [Want; 1] = [w(1000, 9002, ACK, 4096, 0, 0, 0x50E8)]
+    r.poll(KEEPALIVE_IDLE_MS)
+    check(r.out.got(&ka), "a keepalive from CLOSE-WAIT")
+}
+
+func keepalive_persist() {
+    // The window is shut, data is waiting and the peer is gone: the probes
+    // are unanswered and so are the keepalives, which end the connection.
+    var r = shut_window()
+    let _ = r.table.set_keepalive(r.id, true, 100)
+    var t: UInt64 = 100
+    let end = KEEPALIVE_IDLE_MS +
+        (KEEPALIVE_PROBES as UInt64) * KEEPALIVE_INTERVAL_MS
+    while t < end + 200_000 && r.state() != State.Closed {
+        t = t + 30_000
+        r.poll(t)
+        r.out.forget()
+    }
+    check(r.state() == State.Closed &&
+          refused(r.write_at(1, t), CallError.TimedOut),
+          "keepalives end a connection whose window stays closed")
+}
+
+// -----------------------------------------------------------------------------
+// FIN-WAIT-2
+// -----------------------------------------------------------------------------
+
+/// A connection that closed at 50 and whose FIN was acknowledged at 500.
+func fin_wait_2() -> Rig {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    check(taken(r.table.close(r.id, 50, &var r.out)), "closed")
+    check(taken(r.feed_at(&from_b(9001, 1002, ACK), 500)) &&
+          r.state() == State.FinWait2, "the FIN acknowledged")
+    r.out.forget()
+    r
+}
+
+func fin_wait_2_timeout() {
+    var r = fin_wait_2()
+    r.poll(500 + FIN_WAIT_2_MS - 1)
+    check(r.out.silent() && r.state() == State.FinWait2,
+          "FIN-WAIT-2 waits for the peer's FIN")
+    r.poll(500 + FIN_WAIT_2_MS)
+    check(r.out.silent() && r.state() == State.Closed &&
+          refused(r.table.status(r.id), CallError.NoConnection),
+          "and gives up, freeing the connection")
+    let rst: [Want; 1] = [w(1002, 0, RST, 0, 0, 0, 0x841C)]
+    let late = r.feed_at(&from_b(9001, 1002, FIN | ACK), 501 + FIN_WAIT_2_MS)
+    check(failed_with(late, TcpDrop.NoConnection) && r.out.got(&rst),
+          "a FIN after that is answered with a reset")
+
+    // The peer's FIN in time goes on to TIME-WAIT, which lasts as long as
+    // it ever did.
+    var t = fin_wait_2()
+    let fin_at = 500 + FIN_WAIT_2_MS - 1
+    check(taken(t.feed_at(&from_b(9001, 1002, FIN | ACK), fin_at)) &&
+          t.state() == State.TimeWait, "the peer's FIN in time")
+    t.poll(500 + FIN_WAIT_2_MS + 5)
+    check(t.state() == State.TimeWait, "TIME-WAIT is not cut short")
+    t.poll(fin_at + TIME_WAIT_MS - 1)
+    check(t.state() == State.TimeWait, "it lasts its time")
+    t.poll(fin_at + TIME_WAIT_MS)
+    check(t.state() == State.Closed, "and ends")
+
+    // Only FIN-WAIT-2 has the timeout.
+    var open = connected(1460, 8192, MIN_RTO_MS, 0)
+    open.poll(10 * FIN_WAIT_2_MS)
+    check(open.state() == State.Established, "an open connection stays")
+    var waiting = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = waiting.feed(&from_b(9001, 1001, FIN | ACK))
+    waiting.poll(10 * FIN_WAIT_2_MS)
+    check(waiting.state() == State.CloseWait, "so does one whose peer closed")
+    var closing = connected(1460, 8192, MIN_RTO_MS, 0)
+    let _ = closing.table.close(closing.id, 50, &var closing.out)
+    closing.poll(FIN_WAIT_2_MS)
+    check(closing.state() == State.FinWait1,
+          "and one whose FIN is not acknowledged")
+}
+
 func main() {
     slow_start()
     both_windows()
@@ -1913,4 +2528,27 @@ func main() {
     syn_received_reclaimed()
     owed()
     calls()
+    ahead_fills()
+    ahead_dup_acks()
+    ahead_merges()
+    ahead_overlaps()
+    ahead_bound()
+    ahead_window()
+    ahead_fin()
+    ahead_wraps()
+    ahead_wraps_sequence()
+    persist_backoff()
+    persist_replies()
+    persist_opens()
+    persist_in_flight()
+    persist_after_handshake()
+    persist_owed()
+    keepalive_run()
+    keepalive_answered()
+    keepalive_switch()
+    keepalive_busy()
+    keepalive_ended()
+    keepalive_close_wait()
+    keepalive_persist()
+    fin_wait_2_timeout()
 }

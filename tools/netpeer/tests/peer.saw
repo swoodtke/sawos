@@ -611,6 +611,7 @@ func script_tests() {
     check(known("dhcp_retry"), "dhcp_retry")
     check(known("dns"), "dns")
     check(known("tcp_echo"), "tcp_echo")
+    check(known("tcp_reorder"), "tcp_reorder")
     check(not known("loud"), "no other")
 }
 
@@ -1415,6 +1416,61 @@ func established() -> Peer {
     p
 }
 
+/// The reordering echo: the same handshake, and each echo in two segments,
+/// the second half first.
+func reorder_tests() {
+    var p = Peer(script: Script.TcpReorder)
+    let _ = say(&var p, TcpSpec.of(1000, 0, SYN, ""))
+    let _ = say(&var p, TcpSpec.of(1001, ECHO_ISS + 1, ACK, ""))
+    let hello = say(&var p, TcpSpec.of(1001, ECHO_ISS + 1, ACK | PSH, "hello!"))
+    lines_are(&hello,
+              &one("peer: tcp 6 bytes, echoed in two segments, the second first"),
+              "data")
+    check(hello.replies.len() == 2 &&
+          tcp_reply_is(&(hello.replies.get(0) ?? Data()), ECHO_ISS + 4, 1007,
+                       ACK | PSH, false, "lo!") &&
+          tcp_reply_is(&(hello.replies.get(1) ?? Data()), ECHO_ISS + 1, 1007,
+                       ACK | PSH, false, "hel"),
+          "the second half goes first, then the first")
+    let again = say(&var p, TcpSpec.of(1007, ECHO_ISS + 1, ACK, ""))
+    check(again.lines.len() == 0 && again.replies.len() == 0,
+          "the guest's acknowledgment of what it had before is taken quietly")
+    let whole = say(&var p, TcpSpec.of(1007, ECHO_ISS + 7, ACK, ""))
+    check(whole.lines.len() == 0 && whole.replies.len() == 0,
+          "and so is the one that covers both")
+    let fin = say(&var p, TcpSpec.of(1007, ECHO_ISS + 7, FIN | ACK, ""))
+    lines_are(&fin, &one("peer: tcp fin, answered with fin"), "the close")
+
+    // A byte alone is not split, and an odd length splits unevenly.
+    var one_byte = Peer(script: Script.TcpReorder)
+    let _ = say(&var one_byte, TcpSpec.of(1000, 0, SYN, ""))
+    let _ = say(&var one_byte, TcpSpec.of(1001, ECHO_ISS + 1, ACK, ""))
+    let x = say(&var one_byte, TcpSpec.of(1001, ECHO_ISS + 1, ACK | PSH, "x"))
+    lines_are(&x, &one("peer: tcp 1 bytes, echoed"), "one byte")
+    check(x.replies.len() == 1 &&
+          tcp_reply_is(&(x.replies.get(0) ?? Data()), ECHO_ISS + 1, 1002,
+                       ACK | PSH, false, "x"), "goes whole")
+    var odd = Peer(script: Script.TcpReorder)
+    let _ = say(&var odd, TcpSpec.of(1000, 0, SYN, ""))
+    let _ = say(&var odd, TcpSpec.of(1001, ECHO_ISS + 1, ACK, ""))
+    let five = say(&var odd, TcpSpec.of(1001, ECHO_ISS + 1, ACK | PSH, "abcde"))
+    check(five.replies.len() == 2 &&
+          tcp_reply_is(&(five.replies.get(0) ?? Data()), ECHO_ISS + 3, 1006,
+                       ACK | PSH, false, "cde") &&
+          tcp_reply_is(&(five.replies.get(1) ?? Data()), ECHO_ISS + 1, 1006,
+                       ACK | PSH, false, "ab"), "five bytes are two and three")
+
+    // The plain echo takes no acknowledgment that repeats an old one.
+    var plain = established()
+    let _ = say(&var plain, TcpSpec.of(1001, ECHO_ISS + 1, ACK | PSH, "hi"))
+    refuses(&var plain, TcpSpec.of(1003, ECHO_ISS + 1, ACK, ""),
+            "a TCP acknowledgment of 16777217, not 16777219", "plain echo")
+    // The reordering one takes it only with no data and no FIN, and only the
+    // one acknowledgment.
+    refuses(&var p, TcpSpec.of(1007, ECHO_ISS + 3, ACK, ""),
+            "a TCP acknowledgment of 16777219, not 16777224", "another number")
+}
+
 func tcp_tests() {
     // A whole connection: the handshake, an echo, the close.
     var p = Peer(script: Script.TcpEcho)
@@ -1830,6 +1886,7 @@ func main() {
     dns_tests()
     dns_refusals()
     tcp_tests()
+    reorder_tests()
     svc_tests()
     sink_tests()
 }
