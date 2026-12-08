@@ -12,8 +12,10 @@
 # lives until the command ends. A lock is cleared only when its `owner` pid is
 # dead (kill -0 fails). A lock with no `owner` file is waited on, never
 # cleared: a person clears it once it is verified dead. Every pass round the
-# wait loop sleeps.
+# wait loop sleeps. The time the caller waited is printed when the lock is
+# taken, and given to the command as SOS_LOCK_WAITED_S.
 set -u
+SECONDS=0
 LOCK=/private/tmp/claude-$(id -u)/sawos-suite-lock
 mkdir -p "$(dirname "$LOCK")"
 waited=0
@@ -28,6 +30,10 @@ while ! mkdir "$LOCK" 2>/dev/null; do
     sleep 5; waited=$((waited + 5))
 done
 echo $$ > "$LOCK/owner"
+# What the wait cost, on the lock's own line and in the command's
+# environment, where the runner's timing summary and file carry it.
+echo "suite_lock.sh: took the suite lock after waiting ${SECONDS}s" >&2
+export SOS_LOCK_WAITED_S=$SECONDS
 release() { rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null || true; }
 trap release EXIT INT TERM HUP
 "$@"

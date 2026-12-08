@@ -82,6 +82,7 @@ import ast
 import bisect
 import concurrent.futures
 import contextlib
+import functools
 import glob
 import json
 import os
@@ -21310,6 +21311,278 @@ def _run(cmd, **kw):
     return proc
 
 
+# ---------------------------------------------------------------------------
+# Timing. A run measures where its wall-clock goes and prints it for a
+# reader; nothing here decides a case's outcome. Every reading is
+# `time.monotonic()`.
+#
+# Phases are laps on the main thread: `_lap(name)` ends the phase that began
+# at the previous lap, prints one line and records it under the group the run
+# is in (a profile's name, or none). A case is timed by the worker that runs
+# it (`_CaseTimer`), so a parallel run's times are per case and not wall: the
+# case's total is its whole time in the worker, `boot` is the part spent in
+# the emulator (the `_boot_timed` functions), and its build is the rest, the
+# link and the checks on the linked image.
+# ---------------------------------------------------------------------------
+_T0 = time.monotonic()
+_TIMING_LOCK = threading.Lock()
+_PHASES = []        # {"group", "name", "seconds", "work_seconds", "detail"}
+_CASE_TIMES = []    # one record per case a worker ran
+_WORK = {}          # (group, phase name) -> summed seconds of the units in it
+_LAP_AT = [_T0]
+_TIMING_DIR = os.path.join(REPO_ROOT, ".build", "timing")
+_GROUP = [""]
+_TIMING_LOCAL = threading.local()
+
+
+def _fmt_secs(secs):
+    """`3m12s`, `45s`, `1.2s` or `1h02m`: for a reader, never parsed."""
+    if secs < 10:
+        return f"{secs:.1f}s"
+    secs = int(round(secs))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m{secs % 60:02d}s"
+    return f"{secs // 3600}h{secs % 3600 // 60:02d}m"
+
+
+def _timing_reset():
+    """Begin a suite's measurements at this moment."""
+    global _T0
+    with _TIMING_LOCK:
+        _T0 = time.monotonic()
+        _LAP_AT[0] = _T0
+        _GROUP[0] = ""
+        _PHASES.clear()
+        _CASE_TIMES.clear()
+        _WORK.clear()
+
+
+def _lap_restart():
+    """Begin the next phase now, without recording the time since the last
+    lap."""
+    _LAP_AT[0] = time.monotonic()
+
+
+def _set_group(group):
+    """Name the group (a profile) the next laps and units belong to."""
+    _GROUP[0] = group
+
+
+def _lap(name, detail=None):
+    """End the phase that began at the previous lap: print its line and
+    record it."""
+    now = time.monotonic()
+    seconds = now - _LAP_AT[0]
+    _LAP_AT[0] = now
+    group = _GROUP[0]
+    with _TIMING_LOCK:
+        work = _WORK.pop((group, name), None)
+        _PHASES.append({"group": group, "name": name, "seconds": seconds,
+                        "work_seconds": work, "detail": detail})
+    label = f"{group} {name}" if group else name
+    print(f"time: {label} {_fmt_secs(seconds)}", flush=True)
+
+
+@contextlib.contextmanager
+def _unit(name):
+    """One unit of a parallel phase (a package's build, a kernel compile):
+    its time is added to the sum the phase's lap records beside its wall."""
+    group = _GROUP[0]
+    began = time.monotonic()
+    try:
+        yield
+    finally:
+        spent = time.monotonic() - began
+        with _TIMING_LOCK:
+            _WORK[(group, name)] = _WORK.get((group, name), 0.0) + spent
+
+
+class _CaseTimer:
+    """Times one case in the worker that runs it. `kind` is set by the
+    caller before the block ends."""
+
+    def __init__(self, group, name):
+        self.rec = {"profile": group, "name": name, "kind": "link-only",
+                    "boot_s": 0.0, "booted": False, "_depth": 0}
+
+    def __enter__(self):
+        self.began = time.monotonic()
+        _TIMING_LOCAL.rec = self.rec
+        return self.rec
+
+    def __exit__(self, *exc):
+        ended = time.monotonic()
+        _TIMING_LOCAL.rec = None
+        rec = self.rec
+        total = ended - self.began
+        rec["total_s"] = total
+        rec["build_s"] = max(0.0, total - rec["boot_s"])
+        rec["start_s"] = self.began - _T0
+        rec["end_s"] = ended - _T0
+        del rec["_depth"]
+        with _TIMING_LOCK:
+            _CASE_TIMES.append(rec)
+        return False
+
+
+def _boot_timed(fn):
+    """Add the time `fn` takes to the running case's boot time. A nested
+    call (the net run's own boot) counts once; a call outside a case, the
+    product phase's, is not timed."""
+    @functools.wraps(fn)
+    def timed(*args, **kw):
+        rec = getattr(_TIMING_LOCAL, "rec", None)
+        if rec is None or rec["_depth"]:
+            return fn(*args, **kw)
+        rec["_depth"] = 1
+        rec["booted"] = True
+        began = time.monotonic()
+        try:
+            return fn(*args, **kw)
+        finally:
+            rec["boot_s"] += time.monotonic() - began
+            rec["_depth"] = 0
+    return timed
+
+
+def _busy_wall(recs):
+    """The seconds at least one of `recs` was running: the union of their
+    intervals."""
+    busy = 0.0
+    end = None
+    for rec in sorted(recs, key=lambda r: r["start_s"]):
+        if end is None or rec["start_s"] > end:
+            busy += rec["end_s"] - rec["start_s"]
+            end = rec["end_s"]
+        elif rec["end_s"] > end:
+            busy += rec["end_s"] - end
+            end = rec["end_s"]
+    return busy
+
+
+def _write_timing(suite, jobs, narrowed):
+    """Write the suite's phases and cases to `.build/timing/SUITE.json`;
+    return the path."""
+    wall = time.monotonic() - _T0
+    waited = os.environ.get("SOS_LOCK_WAITED_S")
+    try:
+        commit = _head_commit()
+    except (OSError, subprocess.SubprocessError):
+        commit = None
+    doc = {"suite": suite, "commit": commit, "jobs": jobs,
+           "narrowed": narrowed, "argv": sys.argv[1:],
+           "lock_waited_s": (float(waited) if waited and
+                             waited.replace(".", "", 1).isdigit() else None),
+           "wall_s": wall,
+           "phases": [{"group": p["group"], "name": p["name"],
+                       "seconds": p["seconds"],
+                       "work_seconds": p["work_seconds"],
+                       "detail": p["detail"]} for p in _PHASES],
+           "cases": [{k: r[k] for k in ("profile", "name", "kind", "build_s",
+                                        "boot_s", "total_s", "start_s",
+                                        "end_s")} for r in _CASE_TIMES]}
+    path = os.path.join(_TIMING_DIR, f"{suite}.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+    return path
+
+
+def _print_timing_summary(suite, jobs, narrowed):
+    """`_print_timing_summary_raw`, which can never change a run's verdict:
+    the summary prints after the totals, so a failure to write or format it
+    (an unwritable `.build/timing/`) is one line and the run's own status
+    stands."""
+    try:
+        _print_timing_summary_raw(suite, jobs, narrowed)
+    except Exception as e:
+        print(f"time summary: not written: {type(e).__name__}: {e}")
+
+
+def _print_timing_summary_raw(suite, jobs, narrowed):
+    """The suite's time summary, printed after its totals for a reader."""
+    path = _write_timing(suite, jobs, narrowed)
+    wall = time.monotonic() - _T0
+    print(f"time summary: {suite}, jobs {jobs}, wall {_fmt_secs(wall)}"
+          f"{' (narrowed run)' if narrowed else ''}")
+    waited = os.environ.get("SOS_LOCK_WAITED_S")
+    if waited:
+        print(f"  waited {waited}s for the suite lock before the run")
+    # Phases, one line a group.
+    groups = []
+    for p in _PHASES:
+        if p["group"] not in groups:
+            groups.append(p["group"])
+    for group in groups:
+        parts = []
+        for p in _PHASES:
+            if p["group"] != group:
+                continue
+            text = f"{p['name']} {_fmt_secs(p['seconds'])}"
+            if p["work_seconds"] is not None and p["seconds"] > 0:
+                text += (f" (units sum {_fmt_secs(p['work_seconds'])}, "
+                         f"{p['work_seconds'] / p['seconds']:.1f}x)")
+            parts.append(text)
+        line = f"  {group or 'shared'}:"
+        for part in parts:
+            if len(line) + len(part) + 2 > 96 and line.endswith(";"):
+                print(line)
+                line = "   "
+            line += f" {part};"
+        print(line.rstrip(";"))
+    # Cases by kind.
+    if _CASE_TIMES:
+        print(f"  {'kind':<11}{'n':>4}  {'build sum':>9}  {'boot sum':>9}  "
+              f"{'busy wall':>9}")
+        for kind in ("booted", "net", "alone", "link-only", "refusal",
+                     "check", "board-only"):
+            recs = [r for r in _CASE_TIMES if r["kind"] == kind]
+            if not recs:
+                continue
+            print(f"  {kind:<11}{len(recs):>4}  "
+                  f"{_fmt_secs(sum(r['build_s'] for r in recs)):>9}  "
+                  f"{_fmt_secs(sum(r['boot_s'] for r in recs)):>9}  "
+                  f"{_fmt_secs(_busy_wall(recs)):>9}")
+        # Parallel efficiency of the case phases.
+        for p in _PHASES:
+            if p["name"] != "cases":
+                continue
+            recs = [r for r in _CASE_TIMES if r["profile"] == p["group"]]
+            total = sum(r["total_s"] for r in recs)
+            alone = sum(r["total_s"] for r in recs if r["kind"] == "alone")
+            if p["seconds"] <= 0 or not recs:
+                continue
+            eff = total / (p["seconds"] * max(jobs, 1))
+            more = (f"; alone {_fmt_secs(alone)} of the wall"
+                    if alone else "")
+            print(f"  {p['group'] or 'cases'} cases: wall "
+                  f"{_fmt_secs(p['seconds'])}, sum of case times "
+                  f"{_fmt_secs(total)}, {total / p['seconds']:.1f} busy of "
+                  f"{jobs} jobs ({eff:.0%}){more}")
+        top = 15
+        by_build = sorted(_CASE_TIMES, key=lambda r: -r["build_s"])[:top]
+        by_boot = sorted(_CASE_TIMES, key=lambda r: -r["boot_s"])[:top]
+        print(f"  {'slowest build':<40}{'slowest boot'}")
+
+        def cell(rec, field):
+            if rec is None or rec[field] <= 0:
+                return ""
+            name = rec["name"] + (f"@{rec['profile']}" if rec["profile"]
+                                  else "")
+            return f"{name[:30]:<30} {_fmt_secs(rec[field]):>6}"
+
+        for i in range(top):
+            build = by_build[i] if i < len(by_build) else None
+            boot = by_boot[i] if i < len(by_boot) else None
+            left, right = cell(build, "build_s"), cell(boot, "boot_s")
+            if left or right:
+                print(f"  {left:<40}{right}".rstrip())
+    print(f"  timing written to {os.path.relpath(path, REPO_ROOT)}")
+
+
 def _map_ordered(jobs, items, work):
     """`work(item)` over `items`, `jobs` at a time, yielding in item order.
 
@@ -22883,8 +23156,15 @@ def _test_sosimage(blade_bin):
     package of `HOSTED_TESTS`, none of which needs an emulator."""
     env = _environ()
     env["SAWC"] = tc().sawc_env_value()
+    detail = {}
     for package in [SOSIMAGE_DIR, *HOSTED_TESTS]:
+        began = time.monotonic()
         _run([blade_bin, "test"], cwd=package, env=env)
+        detail[os.path.relpath(package, REPO_ROOT)] = time.monotonic() - began
+        if package == SOSIMAGE_DIR:
+            _lap("image builder tests", detail)
+            detail = {}
+    _lap("hosted package tests", detail)
 
 
 def _check_wipe_volatile():
@@ -23045,7 +23325,8 @@ def _build_kernels(builder, profile, arch, cases, jobs):
         out = _kernel_object(arch, src)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         try:
-            _run_sosimage(builder, ["kernel", profile, src, out])
+            with _unit("kernel compiles"):
+                _run_sosimage(builder, ["kernel", profile, src, out])
             return None
         except ToolError as e:
             return e
@@ -23390,6 +23671,30 @@ def _is_qemu_seed(arg):
     return name == "seed" or name.startswith("seed=")
 
 
+def _check_timing_unwritable():
+    """Hold that the time summary survives a timing directory it cannot
+    make: with the path under a regular file the summary prints its `not
+    written` line and returns, as it must after a passing verdict."""
+    global _TIMING_DIR
+    import io
+    import tempfile
+    saved = _TIMING_DIR
+    out = io.StringIO()
+    with tempfile.NamedTemporaryFile() as blocker:
+        _TIMING_DIR = os.path.join(blocker.name, "timing")
+        try:
+            with contextlib.redirect_stdout(out):
+                _print_timing_summary("timing-check", 1, True)
+        except Exception as e:
+            raise ToolError("the time summary raised on an unwritable "
+                            f"timing directory: {type(e).__name__}: {e}")
+        finally:
+            _TIMING_DIR = saved
+    if "time summary: not written:" not in out.getvalue():
+        raise ToolError("the time summary did not report an unwritable "
+                        f"timing directory: {out.getvalue()!r}")
+
+
 def _check_seed_refusal():
     """Hold `_is_qemu_seed` to every spelling of `-seed`, and to the
     neighbours it must let through."""
@@ -23401,6 +23706,7 @@ def _check_seed_refusal():
         raise ToolError("the -seed refusal misjudges: " + ", ".join(wrong))
 
 
+@_boot_timed
 def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
     """Run the ELF under QEMU with a hard timeout.
 
@@ -23648,6 +23954,7 @@ def _start_peer(netpeer, script):
     return peer, int(words[1])
 
 
+@_boot_timed
 def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None,
                   command=None):
     """Run the ELF under QEMU with the peer of `net` wired to its network
@@ -24071,6 +24378,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     """
     dirs = arch_dirs(arch)
     print(f"{BOLD}{arch['name']}{RESET}  ({arch['triple']}, {os.path.basename(qemu)} `virt`)")
+    _set_group(arch["name"])
+    _lap_restart()
 
     # A case may name the architectures it applies to. The default is every
     # architecture; an arch list is a claim that the case is about something
@@ -24138,6 +24447,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             print(f"{CROSS} the {arch['name']} board description disagrees "
                   f"with its profile or its HAL\n{e}", file=sys.stderr)
             return 0, len(cases)
+    _lap("profile and board")
 
     # Every process's package is built by Blade, per architecture, through a
     # script the image builder writes from where the process is linked
@@ -24166,9 +24476,12 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                                                      _blade_env(clang))
     # What each case's `devices` and `inputs` name, read before anything is
     # built; a refused case builds nothing and reports the refusal.
+    if from_files:
+        _lap("from-files placement")
     refused = {}
     if packager is not None:
         refused = _resolve_cases(cases, arch, packager)
+    _lap("case resolution")
     processes = []
     for case in cases:
         if case["name"] in from_files or case["name"] in refused:
@@ -24200,8 +24513,10 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                     continue
                 plan, inputs, input_env = builds.get(role, (None, None, None))
                 try:
-                    image = _build_process(packager, profile, arch, pkg, role,
-                                           env, plan, inputs, input_env)
+                    with _unit("package builds"):
+                        image = _build_process(packager, profile, arch, pkg,
+                                               role, env, plan, inputs,
+                                               input_env)
                 except ToolError as e:
                     # A build every case that owns it expects to be refused
                     # is recorded, and the package's other roles are still
@@ -24241,6 +24556,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             if case.get("children"):
                 holder = case.setdefault("_child_images", {})
                 holder[arch["name"]] = images
+        _lap("package builds")
 
     # Each kernel entry the cases boot is compiled once, here, before any case
     # links one.
@@ -24251,6 +24567,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     if builder is not None:
         kernel_failures = _build_kernels(builder, profile, arch,
                                          [*cases, {"src": main_src}], jobs)
+        _lap("kernel compiles")
 
     # The board's `[limits.default]`, planned against the shipping kernel as
     # an image that states no limits is: a default below its floor, past a
@@ -24273,6 +24590,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             print(f"{CROSS} the tree's descriptions are refused on the "
                   f"{arch['name']} board\n{e}", file=sys.stderr)
             return 0, len(cases)
+        _lap("board defaults and check-tree")
 
     # The network peer, built once for the cases that boot one.
     netpeer = None
@@ -24283,12 +24601,24 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             print(f"{CROSS} failed to build the network peer\n{e}",
                   file=sys.stderr)
             return 0, len(cases)
+        _lap("network peer build")
 
     # One case = one unit of work: link it, boot it, judge it. A worker
     # returns its verdict and the lines it owns and prints nothing, so the
     # console is written by one thread walking `cases` in order and a parallel
     # run's report is the serial run's report.
     def run_case(case):
+        with _CaseTimer(arch["name"], case["name"]) as rec:
+            result = run_case_untimed(case)
+            if case.get("expect_build_error"):
+                rec["kind"] = "refusal"
+            elif rec["booted"]:
+                rec["kind"] = "net" if case.get("net") else "booted"
+            else:
+                rec["kind"] = "link-only"
+            return result
+
+    def run_case_untimed(case):
         name = case["name"]
         refusal = case.get("expect_build_error")
         try:
@@ -24415,6 +24745,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             if problem is not None:
                 print(f"{CROSS} {name} from tests/images/{image}  ({problem})")
                 failed += 1
+    _lap("cases")
     print()
     return passed, failed
 
@@ -25706,6 +26037,7 @@ def _esp32s3_qemu_command(qemu, flash, extra=(), machine="esp32s3"):
             "-drive", f"file={flash},if=mtd,format=raw", *extra]
 
 
+@_boot_timed
 def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
                   feed_after=None, machine="esp32s3"):
     """Boot the flash image `flash` under the Espressif QEMU `qemu` as its
@@ -32819,6 +33151,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
 
     chip = "ESP32" if esp32 else "ESP32-S3"
     chip_name = target                  # esptool's `--chip`
+    _timing_reset()
+    _set_group(target)
     print(f"{BOLD}SOS {chip} board smoke{RESET}")
     print(f"  qemu   {qemu}")
     print(f"  clang  {clang}")
@@ -32831,6 +33165,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
               "their build: " + ", ".join(n for n in r8_left_out
                                           if n not in s3_only))
     print(f"  sawlang: {tc().source}  {tc().root or tc().sawc_env_value()}")
+    _lap("startup")
 
     # Blade builds the packages and the image builder, which builds every
     # process's package (`packager`) on the runner's own image path too.
@@ -32853,6 +33188,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         print(f"{CROSS} failed to build blade or the image builder\n{e}",
               file=sys.stderr)
         return 1
+    _lap("blade and image builder")
 
     # The native half is one compile for every case at one set of keys.
     # `boot.S` holds the vectors and the trap entry; `mspi.c` is the PSRAM's
@@ -32880,6 +33216,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     except ToolError as e:
         print(f"{CROSS} failed to build the native half\n{e}", file=sys.stderr)
         return 1
+    _lap("profiles and native half")
 
     # Every root and child package, once for each role a case gives it,
     # through Blade, with this board's compiler and linker and a script the
@@ -32894,6 +33231,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     for case in process_cases:
         refused.update(_resolve_cases([case], case_arch(case), packager))
     builds = _case_builds(process_cases)
+    _lap("case resolution")
     processes = []
     for case in process_cases:
         if case["name"] in refused:
@@ -32917,9 +33255,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 continue
             plan, inputs, input_env = builds.get(role, (None, None, None))
             try:
-                image = _build_process(packager, profiles[keys_used[0]],
-                                       arch, pkg, role, env, plan, inputs,
-                                       input_env)
+                with _unit("package builds"):
+                    image = _build_process(packager, profiles[keys_used[0]],
+                                           arch, pkg, role, env, plan,
+                                           inputs, input_env)
                 # Every process is held to its board's ISA (a refused image
                 # is deleted, so nothing refused is stitched into an image).
                 try:
@@ -32945,6 +33284,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         if err is not None:
             print(f"{CROSS} failed to build an image\n{err}", file=sys.stderr)
             return 1
+    _lap("package builds")
     # The image descriptions read a case's images by arch name, as on the
     # gate. Both boards' processes are placed alike and share their images.
     for case in process_cases:
@@ -32989,6 +33329,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                                   entries, jobs)
         for src, failure in failures.items():
             kernel_failures[(src, key)] = failure
+    _lap("kernel compiles")
 
     # Each board's description, held to its profile and to its HAL's
     # numbers, compiled (`sosimage board`); and the tree's descriptions, held
@@ -33012,6 +33353,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             print(f"{CROSS} the descriptions are refused on the "
                   f"{board_dir} board\n{e}", file=sys.stderr)
             return 1
+    _lap("board descriptions and check-tree")
 
     def check_iram_hot(elf, name):
         """Hold a linked ESP32 kernel's `hot = all` to its place: the IRAM
@@ -33796,6 +34138,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     netpeer = None
     if any(c.get("net") for c in cases if c["name"] not in skips):
         netpeer = _netpeer_binary(blade_bin)
+        _lap("network peer build")
 
     tags = {}
     row = 0
@@ -33812,13 +34155,31 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         alone = (_s3_runs_alone(variant(case)[0], variant(case)[5])
                  and case["name"] not in skips)
         with (gate.alone() if alone else gate.shared()):
-            return run_case(case, tags[case["name"]])
+            with _CaseTimer(target, case["name"]) as rec:
+                result = run_case(case, tags[case["name"]])
+                if case.get("board_only"):
+                    rec["kind"] = "board-only"
+                elif (case.get("espressif") or case.get("radio_link")
+                      or case.get("iram_mutant") or case.get("isa_mutant")
+                      or case.get("clock_mutant")
+                      or case.get("esptool_refusals")
+                      or "clock_registers" in case):
+                    rec["kind"] = "check"
+                elif case.get("expect_build_error"):
+                    rec["kind"] = "refusal"
+                elif rec["booted"]:
+                    rec["kind"] = ("alone" if alone else
+                                   "net" if case.get("net") else "booted")
+                else:
+                    rec["kind"] = "link-only"
+                return result
 
     for bad, only, lines in _map_ordered(jobs, cases, run_guarded):
         for line in lines:
             print(line)
         failed += bad
         linked += only
+    _lap("cases")
 
     ran = len(built) - linked
     skipped = len(cases) - len(built)
@@ -33827,8 +34188,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         board_only += f", {linked} built and linked only"
     print()
     if run_product:
+        _lap_restart()
         passed, product_failed = _product_phase(
             _product_rows_esp32 if esp32 else _product_rows_esp32s3)
+        _lap("product", list(_PRODUCT_ROWS))
         ran += passed + product_failed
         failed += product_failed
     print("=" * 60)
@@ -33839,6 +34202,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         print(f"{GREEN}{chip} SMOKE PASSED{RESET} ({ran} cases"
               f"{board_only})")
     print("=" * 60)
+    _print_timing_summary(f"smoke-{target}", jobs,
+                          bool(wanted) or only_product)
     return 1 if failed else 0
 
 
@@ -33885,6 +34250,9 @@ PRODUCT_HELLO = ["{banner}",
 # The scratch directory of the product phase that is running, which every
 # run it makes keeps its sawos cache in (`_product_run`).
 _PRODUCT_SCRATCH = None
+
+# How long each row of the last product phase took, for the timing file.
+_PRODUCT_ROWS = []
 
 
 def _product_run(argv, env=None):
@@ -34709,11 +35077,15 @@ def _product_phase(rows_of):
     passed = failed = 0
     try:
         rows = rows_of(scratch, builder_before)
+        _PRODUCT_ROWS.clear()
         for i, (name, check) in enumerate(rows, 1):
+            began = time.monotonic()
             try:
                 why = check()
             except (OSError, subprocess.SubprocessError) as e:
                 why = f"{type(e).__name__}: {e}"
+            _PRODUCT_ROWS.append({"name": name,
+                                  "seconds": time.monotonic() - began})
             if why is None:
                 passed += 1
                 print(f"[{i}/{len(rows)}] {CHECK} {name}")
@@ -35490,6 +35862,8 @@ def main():
         names = [w for w in wanted if not (w in seen or seen.add(w))]
         selected_cases = [by_name[w] for w in names]
 
+    # The gate's timing begins here, with the run's selection made.
+    _timing_reset()
     qemus, lld, clang = _probe_tools(arches)
     if not _check_arch_free():
         sys.exit(1)
@@ -35521,6 +35895,7 @@ def main():
     print(f"  sawlang: {sawlang.source}  "
           f"{sawlang.root or sawlang.sawc_env_value()}")
     print()
+    _lap("tools and toolchain")
 
     # Blade is architecture-neutral (a host binary), so it is built once and
     # driven per target. It builds the image builder too, which is why it is
@@ -35539,6 +35914,7 @@ def main():
             if packages:
                 print(f"{BOLD}building blade{RESET}")
             blade_bin = _build_blade(shared_build)
+            _lap("blade build")
         except ToolError as e:
             print(f"{CROSS} failed to build blade\n{e}", file=sys.stderr)
             sys.exit(1)
@@ -35547,12 +35923,15 @@ def main():
         try:
             _link_sawlang()
             packager = _build_sosimage(blade_bin)
+            _lap("image builder build")
             if not python_path:
                 builder = packager
                 if not args.cases and not args.arch:
                     _test_sosimage(blade_bin)
                     _check_wipe_volatile()
                     _check_seed_refusal()
+                    _check_timing_unwritable()
+                    _lap("wipe and seed checks")
         except ToolError as e:
             print(f"{CROSS} failed to build or test the image builder, or "
                   f"to test a hosted package\n{e}", file=sys.stderr)
@@ -35572,7 +35951,10 @@ def main():
         total_passed += passed
         total_failed += failed
     if run_product:
+        _set_group("")
+        _lap_restart()
         passed, failed = _product_phase(_product_rows)
+        _lap("product", list(_PRODUCT_ROWS))
         total_passed += passed
         total_failed += failed
 
@@ -35583,12 +35965,12 @@ def main():
         print(f"{GREEN}{BOLD}ALL SOS TESTS PASSED{RESET} "
               f"({total_passed} passed across {names})")
         print("=" * 60)
-        sys.exit(0)
     else:
         print(f"{RED}{BOLD}SOS TESTS FAILED{RESET} "
               f"({total_passed} passed, {total_failed} failed)")
         print("=" * 60)
-        sys.exit(1)
+    _print_timing_summary("sos-test", args.jobs, bool(args.cases or args.arch))
+    sys.exit(0 if total_failed == 0 else 1)
 
 
 if __name__ == "__main__":

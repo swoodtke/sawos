@@ -531,11 +531,22 @@ file the ROM reads from flash 0x1000 (its first byte is the esptool header's
 0xE9), and prints the `esptool` line that writes it there; the README's
 "First run on a board" is the stages.
 
+Each suite times itself with `time.monotonic()` and asserts nothing from it.
+A `time: ...` line prints as each phase ends; a case is timed in the worker
+that runs it, its boot (the emulator) apart from its build (the link and the
+checks), and tagged with its kind (booted, net, alone, link-only, refusal,
+check, board-only). After the totals the runner prints a short summary (phase
+walls, per-kind sums, the slowest cases, the case phase's parallel
+efficiency) and writes every phase and case to `.build/timing/SUITE.json`
+(`sos-test`, `smoke-esp32s3`, `smoke-esp32`). `tools/suite_lock.sh` prints
+how long it waited for the lock and gives it to the run as
+`SOS_LOCK_WAITED_S`, which the summary and the file carry.
+
 The runner is parallel by default: one job per performance core, detected.
 `SOS_JOBS` overrides the detection and `-j N` overrides both; the count is
-never printed. The report is printed in case order (definition order, or the
-order `--case` names them) whatever the completion order, so a parallel
-transcript reads the same as a serial one.
+printed only in the time summary. The report is printed in case order
+(definition order, or the order `--case` names them) whatever the completion
+order, so a parallel transcript reads the same as a serial one.
 The ESP32-S3 smoke runs the same way: its package builds, kernel compiles and
 cases (link, boot, judge) go `-j N` at a time, each case on files named by the
 case, and `-j 1` is its serial run. The cases built at the 160 and 240 MHz
