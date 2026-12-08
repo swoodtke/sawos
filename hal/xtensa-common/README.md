@@ -132,3 +132,10 @@ board: the builder's process script (`sosimage package`) assigns the
 process's slot and region and, from the board's `[flash]` windows,
 `SOS_FLASH_IBUS` and `SOS_FLASH_DBUS`, and then INCLUDEs it. A package's
 manifest names it as `../../hal/xtensa-common/user/user.ld`.
+
+Its three output sections each INCLUDE a fragment file, `text.ld`, `rodata.ld`
+and `data.ld` in `.build/sos-fragments/` of the package's directory (the linker
+runs there), which the builder writes for every process: the lines of the
+declaration's `[fragments]`, or nothing. A package that links a prebuilt
+library whose sections the three rules do not name puts their patterns there
+rather than leave the linker to make orphan sections.

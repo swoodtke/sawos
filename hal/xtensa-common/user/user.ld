@@ -45,6 +45,16 @@
  * not in place unless it is linked in DRAM, and refuses an executable one
  * there too.
  *
+ * A package whose objects name sections these three rules do not (a prebuilt
+ * library's) lists input-section patterns in its declaration's `[fragments]`,
+ * and the builder writes them where each rule INCLUDEs its own: a script
+ * names a file by a path from the directory the linker runs in, which is the
+ * package's, so the three files are `text.ld`, `rodata.ld` and `data.ld` in
+ * `.build/sos-fragments/` there, written for every process and empty unless
+ * its declaration names one.
+ * A rule's fragment is inside its braces, so the sections it adds are in the
+ * output section and no orphan or second section of the name is made.
+ *
  * `PHDRS` is declared so the linker loads no ELF header page below the code,
  * which would be a fourth segment and land outside the slot.
  *
@@ -99,6 +109,7 @@ SECTIONS {
      * which the read-only data behind it needs. */
     .text (FLASH_IBUS + SOS_SLOT_BASE + SOSIMG_TABLE_LEN) : {
         *(.literal .literal.* .text .text.*)
+        INCLUDE ".build/sos-fragments/text.ld"
         . = ALIGN(16);
         _text_end = .;
     } > SLOT_IBUS :code
@@ -109,11 +120,13 @@ SECTIONS {
      * packs it. */
     .rodata (ADDR(.text) + SIZEOF(.text) - FLASH_IBUS + FLASH_DBUS) : {
         *(.rodata .rodata.*)
+        INCLUDE ".build/sos-fragments/rodata.ld"
         . = ALIGN(4);
     } > SLOT_DBUS :rodata
 
     .data : ALIGN(16) {
         *(.data .data.*)
+        INCLUDE ".build/sos-fragments/data.ld"
         . = ALIGN(4);
     } > DATA :data
 

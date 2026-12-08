@@ -127,7 +127,11 @@ drivers/           # userspace device drivers and the protocol packages their
                    # svc-uart-esp32s3/ is the ESP32-S3's UART0 driver on it,
                    # interrupt-driven both ways, which holds the console claim
                    # while it serves and whose rings and thresholds are its
-                   # build input `uartconfig`
+                   # build input `uartconfig`; svc-radio-esp32s3/ is the
+                   # ESP32-S3's radio as far as its link: Espressif's Wi-Fi,
+                   # PHY, coexistence and BLE archives linked windowed behind
+                   # stub adapter tables, against the mask ROM's scripts (its
+                   # README says how it is built and held)
 rt/common/         # `sosrt`: the SOS runtime, arch-free + role-free Saw, and
                    # the generator's crypto: `chacha`, `blake2s`, `drbg` (a
                    # ChaCha20 generator over a BLAKE2s pool) and `wipe`
@@ -147,11 +151,15 @@ tests/             # kernel entries, test packages, hand-assembled payloads;
                    # tools/sosimage/src/imagefile.saw); product/ the gate's
                    # product fixture; xtensa-esp32/probe/ the plain ESP32's
                    # boot probes, hand-written images run by their own
-                   # script, not cases of the suite (its README)
+                   # script, not cases of the suite (its README);
+                   # radio-link/ the radio link's fixtures, one slip each
 tools/             # sos_runner.py (the harness: packages, cases, QEMU, every
                    # profile) + toolchain.py (the sawlang resolver) +
                    # product.py (a product's commands, run through its
-                   # `.sawos` link, and `new`) + sosimg_dump.py
+                   # `.sawos` link, and `new`) + sosimg_dump.py +
+                   # espressif.py (the fetch of Espressif's files by
+                   # `espressif.pin`, as toolchain.py is of sawlang's) +
+                   # radiolink.py (the radio link's checks)
 tools/netpeer/     # the network peer a `net` case boots beside QEMU: a hosted
                    # Saw package that answers the guest's frames over a
                    # loopback stream (ARP, ICMP echo, the scripts of
@@ -172,9 +180,14 @@ tools/sosimage/    # the image builder, a hosted Saw package Blade builds: it
                    # reads the board, process and image descriptions and
                    # builds an image from a hand-written one; src/main.saw
                    # lists its commands, tests/ its own tests
+espressif.pin      # the Espressif files the radio package links, each by
+                   # repository, commit, path and SHA-256 (tools/espressif.py)
 .sawlang           # (git-ignored) the runner's link to the sawlang checkout
                    # the toolchain resolved; the builder's manifest reaches
                    # `imgformat` and `toml` through it
+.espressif         # (git-ignored) the runner's link to the directory that
+                   # holds the pin's files; the radio package's manifest and
+                   # script reach the archives and ROM scripts through it
 ```
 
 ## The toolchain
@@ -402,6 +415,35 @@ processes would get atomics then is not chosen. Nothing builds for it now:
 the runtime takes std's `SpinLock`, which sawlang refuses on a target without
 atomics, so the smoke stops at its first kernel compile. It needs the
 Espressif toolchain (QEMU with the esp32c3 machine, esp-clang).
+
+**Espressif's files.** The radio's archives, the mask ROM's linker scripts and
+three headers are Espressif's and are not in the tree; `espressif.pin` names
+each (repository, commit, path, SHA-256) and `tools/espressif.py` puts them in
+a directory, as `toolchain.py` does the toolchain. `SAWOS_ESPRESSIF_ROOT=/dir`
+names a directory that holds each file at `NAME/PATH`; otherwise each file the
+cache (`SAWOS_ESPRESSIF_CACHE`, by default `~/.cache/sawos-espressif/<idf
+commit>/`) lacks is fetched by its commit over HTTPS. Every file is held to
+its digest, and a mismatch is refused by file and both digests; a file that
+cannot be fetched (no network, an empty cache) is refused by name and address,
+never skipped. Each of those refusals has a runner case (`espressif_*`) that
+builds its directories under its own scratch directory and serves or withholds
+the files from a local port, so none reaches the network. The runner links
+`.espressif` at the tree's root to the directory when a radio case runs, and
+only then.
+
+**The radio link.** `radio_link` and `radio_link_r8` build
+`drivers/svc-radio-esp32s3` through the image builder at scratch addresses (a
+2 MiB slot, a 256 KiB region in SRAM or in the R8's PSRAM) and run
+`tools/radiolink.py`'s checks, which print their report when they pass: no name
+undefined (the link made again, and once without `--gc-sections`, with a floor
+of names the libraries must supply), the ROM scripts by kind (exactly the
+default six; plain assignments hold in the ELF; `PROVIDE`d names hold unless
+the package lists them), every object windowed, the ELF's four sections with
+the libraries' RAM-code, wlog strings and `.dram1` data inside them, the sizes,
+the pin, and the table members ESP-IDF leaves NULL staying NULL. Each check
+has a case that must refuse one slip (`radio_link_mutant_*`, over
+`tests/radio-link/`). The cases boot nothing and need the pin's files, so a
+run without them fails by name.
 
 `make sos-smoke-esp32s3` is the ESP32-S3 board smoke. It is gating: the server
 runs it after `sos-test`, it needs the Espressif toolchain

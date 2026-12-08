@@ -48,6 +48,7 @@ import std.json.{JsonValue}
 import toml.{TomlDoc, TomlPosition}
 import sosimage.board.{Span}
 import sosimage.build.{ensure_directory, stagger_slot}
+import sosimage.declaration.{Fragments, load_fragments}
 import sosimage.failure.{BuildError}
 import sosimage.fields.{Fields}
 import sosimage.hex.{hex}
@@ -243,6 +244,52 @@ public func write_input(out: String, name: String, input: String,
     return ModulePath(name: input, dir: try absolute(dir, "the input's directory"))
 }
 
+/// The directory, under a package's own, where its linker-script fragments are
+/// written: `hal/xtensa-common/user/user.ld` INCLUDEs `text.ld`, `rodata.ld`
+/// and `data.ld` from here by a path from the package's directory, which is
+/// where Blade runs the linker.
+func fragments_dir() -> String {
+    ".build/sos-fragments"
+}
+
+/// Writes the three fragment files of the package in `dir` for the linker:
+/// the lines its `process.toml` states in `[fragments]`, and empty files for a
+/// package with none, so every script that INCLUDEs them finds them. A file
+/// that already holds the lines is left alone: two builds of one package may
+/// run at once, and a rewrite would show one of them a file being truncated.
+public func write_fragments(dir: String) -> Result<Void, BuildError> {
+    var fragments = Fragments.none()
+    let declaration = "{dir}/process.toml"
+    if File.exists(Path(s: declaration)) {
+        fragments = try load_fragments(declaration)
+    }
+    let at = "{dir}/{fragments_dir()}"
+    try ensure_directory(at)
+    try write_fragment("{at}/text.ld", &fragments.text)
+    try write_fragment("{at}/rodata.ld", &fragments.rodata)
+    try write_fragment("{at}/data.ld", &fragments.data)
+    return
+}
+
+func write_fragment(path: String, lines: &Vector<String>) -> Result<Void, BuildError> {
+    var text = StringBuilder()
+    var i = 0
+    while i < lines.len() {
+        try! text.append(lines.get(i) ?? "")
+        try! text.append("\n")
+        i = i + 1
+    }
+    let wanted = text.build()
+    if File.exists(Path(s: path)) {
+        let have = try read_text(path)
+        if have.equals(wanted) {
+            return
+        }
+    }
+    try write_lines(path, &lines)
+    return
+}
+
 /// Builds the package in `package` as the process `name` placed at `p`, into
 /// `out` (the module's header lays the directory out), with `extras`. In a
 /// flash slot, the process is linked for the part of the slot that remains
@@ -261,6 +308,7 @@ public func build_process(profile: &Profile, name: String, package: String, out:
     let included = if manifest_named.starts_with("/") { manifest_named } else { "{dir}/{manifest_named}" }
     let script_named = try absolute(included, "the script {dir}/Saw.toml names,")
     try ensure_directory(out)
+    try write_fragments(dir)
     let at = try absolute(out, "the output directory")
     let script = "{at}/{name}.ld"
     var windows: FlashWindows? = None

@@ -94,7 +94,10 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 
+import espressif
+import radiolink
 import toolchain
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25101,6 +25104,515 @@ def _pwm_driver_plan(quota):
                           {"tag": 5, "source": "outlet", "from": 0}]}]}
 
 
+# The radio package's link (`drivers/svc-radio-esp32s3`, `tools/radiolink.py`),
+# built and checked by cases that boot nothing: `radio_link` on the S3,
+# `radio_link_r8` on the R8, and a fixture case for each check, which links a
+# modified input set and must be refused with the check's finding.
+RADIO_PKG = os.path.join(DRIVERS_DIR, "svc-radio-esp32s3")
+RADIO_FIXTURES = os.path.join(TESTS_DIR, "radio-link")
+# The radio is linked at scratch addresses, since nothing places it yet: a
+# 2 MiB flash slot, and a 256 KiB region in internal SRAM or, on the R8, in
+# its PSRAM.
+RADIO_SLOT = {"base": 0x20_0000, "len": 0x20_0000}
+RADIO_REGIONS = {"s3": 0x3FC8_0000, "r8": 0x3D00_0000}
+RADIO_REGION_LEN = 0x4_0000
+
+_RADIO_LOCK = threading.Lock()
+_RADIO_BUILD_LOCK = threading.Lock()
+_RADIO_BUILT = {}
+_RADIO_LINKED = []
+
+
+def _radio_espressif():
+    """Point `.espressif` at the pinned files, fetching what the cache lacks
+    (`tools/espressif.py`); the directory it names."""
+    with _RADIO_LOCK:
+        if not _RADIO_LINKED:
+            try:
+                _RADIO_LINKED.append(espressif.link(REPO_ROOT))
+            except espressif.EspressifError as e:
+                raise ToolError(f"espressif.pin: {e}")
+        return _RADIO_LINKED[0]
+
+
+# The fetch of Espressif's files (`tools/espressif.py`), one case for each
+# refusal it makes. Each case builds its directories under its own scratch
+# directory and hands `espressif` an environment of its own; a fetch goes to a
+# local port (`SAWOS_ESPRESSIF_URL`), which ignores the proxy variables, so
+# nothing of theirs reaches the network. What a case is refused with is the
+# text it must hold.
+ESPRESSIF_CASES = [
+    # (case, text of the refusal)
+    ("espressif_mismatch", "has SHA-256"),
+    ("espressif_missing", "is missing from"),
+    ("espressif_size", "bytes, and espressif.pin says"),
+    ("espressif_root_missing", "which is not a directory"),
+    ("espressif_root_not_dir", "which is not a directory"),
+    ("espressif_cache_corrupt", "has SHA-256"),
+    ("espressif_offline", "Connection refused"),
+    ("espressif_fetch_mismatch", "fetched from"),
+    ("espressif_fetch_missing", "HTTP Error 404"),
+    ("espressif_pin_refused", ""),
+    ("espressif_link_file", "exists and is not a link"),
+    ("espressif_fetch_ok", ""),
+]
+
+# A pin each case of `espressif_pin_refused` reads, and its refusal.
+_PIN_REFUSALS = [
+    (None, "no espressif.pin at"),
+    ('idf_tag v5.4.1\n', 'not `key = "value"`'),
+    ('colour = "x"\n', "unknown key"),
+    ('idf_tag = "t"\nidf_commit = "c"\nrepo = "a b"\n', "a repo is"),
+    ('idf_tag = "t"\nidf_commit = "c"\nfile = "a b c"\n', "a file is"),
+    ('repo = "a b c"\n', "names no idf_tag"),
+    ('idf_tag = "t"\nidf_commit = "c"\n'
+     'file = "zz p ' + "0" * 64 + ' 1"\n', "which no repo line names"),
+]
+
+
+def _espressif_server(good, tamper=None, hide=None):
+    """Serve the pinned files from `good` on a local port, by the path
+    `/<owner>/<repository>/<commit>/<path>`; `tamper` names a path served with
+    a byte changed and `hide` one served as missing. Answers (server, URL
+    template)."""
+    import http.server
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            parts = self.path.lstrip("/").split("/", 3)
+            path = parts[3] if len(parts) == 4 else ""
+            full = os.path.join(good, parts[1] if len(parts) > 1 else "", path)
+            if hide and path == hide or not os.path.isfile(full):
+                self.send_error(404)
+                return
+            with open(full, "rb") as f:
+                data = bytearray(f.read())
+            if tamper and path == tamper:
+                data[30] ^= 1
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(bytes(data))
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    return server, f"http://127.0.0.1:{port}/{{slug}}/{{commit}}/{{path}}"
+
+
+def _flip(path, at=30):
+    with open(path, "r+b") as f:
+        f.seek(at)
+        byte = f.read(1)
+        f.seek(at)
+        f.write(bytes([byte[0] ^ 1]))
+
+
+def _espressif_case(case, scratch):
+    """Run the refusal `case["espressif"]` makes. Answers (ok, reason,
+    report)."""
+    which = case["espressif"]
+    want = case["expect_text"]
+    good = _radio_espressif()
+    pin = espressif.read_pin(REPO_ROOT)
+    if os.path.exists(scratch):
+        shutil.rmtree(scratch)
+    os.makedirs(scratch)
+    nowhere = "http://127.0.0.1:9/{slug}/{commit}/{path}"
+    phy = os.path.join("esp-phy-lib", "esp32s3", "libphy.a")
+    server = None
+
+    def copy_of(name):
+        where = os.path.join(scratch, name)
+        shutil.copytree(good, where)
+        return where
+
+    def refused(call):
+        """The refusal `call` makes, or None when it makes none."""
+        try:
+            call()
+        except espressif.EspressifError as e:
+            return str(e)
+        return None
+
+    try:
+        if which == "espressif_pin_refused":
+            for number, (text, expect) in enumerate(_PIN_REFUSALS):
+                root = os.path.join(scratch, f"pin{number}")
+                os.makedirs(root)
+                if text is not None:
+                    with open(os.path.join(root, "espressif.pin"), "w") as f:
+                        f.write(text)
+                got = refused(lambda: espressif.read_pin(root))
+                if got is None or expect not in got:
+                    return False, (f"pin {number}: refused with {got!r}, not "
+                                   f"{expect!r}"), []
+            return True, "", [f"{len(_PIN_REFUSALS)} unreadable pins refused"]
+        if which == "espressif_link_file":
+            root = os.path.join(scratch, "tree")
+            os.makedirs(root)
+            shutil.copy(os.path.join(REPO_ROOT, "espressif.pin"), root)
+            open(os.path.join(root, ".espressif"), "w").close()
+            env = {espressif.ROOT_ENV: good}
+            got = refused(lambda: espressif.link(root, env))
+            if got is None or want not in got:
+                return False, f"refused with {got!r}, not {want!r}", []
+            os.remove(os.path.join(root, ".espressif"))
+            espressif.link(root, env)
+            other = copy_of("other")
+            espressif.link(root, {espressif.ROOT_ENV: other})
+            if os.readlink(os.path.join(root, ".espressif")) != other:
+                return False, "the link was not moved to the new directory", []
+            return True, "", [f"refused: {got.splitlines()[0][:100]}"]
+        if which == "espressif_fetch_ok":
+            server, template = _espressif_server(good)
+            cache = os.path.join(scratch, "cache")
+            env = {espressif.CACHE_ENV: cache, espressif.URL_ENV: template}
+            directory = espressif.resolve(REPO_ROOT, env)
+            espressif.verify(directory, pin)
+            return True, "", [f"{len(pin.files)} files fetched and held"]
+
+        env = {}
+        if which == "espressif_mismatch":
+            env[espressif.ROOT_ENV] = copy_of("root")
+            _flip(os.path.join(env[espressif.ROOT_ENV], phy))
+        elif which == "espressif_missing":
+            env[espressif.ROOT_ENV] = copy_of("root")
+            os.remove(os.path.join(env[espressif.ROOT_ENV], "esp-idf",
+                                   "components", "bt", "controller",
+                                   "esp32c3", "bt.c"))
+        elif which == "espressif_size":
+            env[espressif.ROOT_ENV] = good
+            root = os.path.join(scratch, "pin")
+            os.makedirs(root)
+            with open(os.path.join(REPO_ROOT, "espressif.pin")) as f:
+                text = f.read()
+            first = pin.files[0]
+            with open(os.path.join(root, "espressif.pin"), "w") as f:
+                f.write(text.replace(f"{first[2]} {first[3]}\"",
+                                     f"{first[2]} {first[3] + 1}\""))
+            return _espressif_expect(root, env, want)
+        elif which == "espressif_root_missing":
+            env[espressif.ROOT_ENV] = os.path.join(scratch, "nowhere")
+        elif which == "espressif_root_not_dir":
+            env[espressif.ROOT_ENV] = os.path.join(scratch, "file")
+            open(env[espressif.ROOT_ENV], "w").close()
+        elif which == "espressif_cache_corrupt":
+            cache = os.path.join(scratch, "cache")
+            os.makedirs(cache)
+            shutil.copytree(good, os.path.join(cache, pin.commit))
+            victim = os.path.join(cache, pin.commit, phy)
+            _flip(victim)
+            with open(victim, "rb") as f:
+                before = f.read()
+            env = {espressif.CACHE_ENV: cache, espressif.URL_ENV: nowhere}
+            result = _espressif_expect(REPO_ROOT, env, want)
+            with open(victim, "rb") as f:
+                if f.read() != before:
+                    return False, "the corrupt cached file was replaced", []
+            return result
+        elif which == "espressif_offline":
+            env = {espressif.CACHE_ENV: os.path.join(scratch, "cache"),
+                   espressif.URL_ENV: nowhere}
+        elif which in ("espressif_fetch_mismatch", "espressif_fetch_missing"):
+            lib = "esp32s3/libcore.a"
+            server, template = _espressif_server(
+                good, tamper=lib if which.endswith("mismatch") else None,
+                hide=lib if which.endswith("missing") else None)
+            env = {espressif.CACHE_ENV: os.path.join(scratch, "cache"),
+                   espressif.URL_ENV: template}
+        else:
+            raise ToolError(f"no espressif fixture {which!r}")
+        return _espressif_expect(REPO_ROOT, env, want)
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+
+def _espressif_expect(root, env, want):
+    """Resolve at `root` in `env`; it must be refused with `want`."""
+    try:
+        espressif.resolve(root, env)
+    except espressif.EspressifError as e:
+        if want not in str(e):
+            return False, f"refused with {str(e)[:300]!r}, not {want!r}", []
+        return True, "", [f"refused: {str(e).splitlines()[0][:110]}"]
+    return False, f"it was not refused; it must be, with {want!r}", []
+
+
+def _radio_inputs(packager, profile, clang, lld, board_build, board):
+    """Build the radio package as the process `radio` (`radio-r8` on the R8)
+    through the image builder and answer the link's inputs for the checks.
+    One build per board in a run, whichever cases ask: the builds are one at
+    a time, since both boards build the one package, and Blade writes its
+    lock beside the manifest."""
+    with _RADIO_BUILD_LOCK:
+        return _radio_built(packager, profile, clang, lld, board_build, board)
+
+
+def _radio_built(packager, profile, clang, lld, board_build, board):
+    built = _RADIO_BUILT.get(board)
+    if built is not None:
+        if isinstance(built, Exception):
+            raise built
+        return built
+    espressif_dir = _radio_espressif()
+    role = "radio" if board == "s3" else "radio-r8"
+    out = os.path.join(RADIO_PKG, ".build", "xtensa-esp-unknown-elf")
+    description = dict(
+        version=SOSIMAGE_SCHEMA_VERSION, name=role, package=RADIO_PKG,
+        out=out, region={"base": RADIO_REGIONS[board],
+                         "len": RADIO_REGION_LEN},
+        stack=STACK_LEN, slot=RADIO_SLOT)
+    path = os.path.join(out, f"{role}.process.json")
+    _write_json(path, description)
+    # The radio's Saw is built without `-Oz`: Blade puts each
+    # `[native.<triple>]` table to the compiler as `sawc tools --target`, which
+    # `SAWC`'s trailing `-Oz` (the runner's value for every other package)
+    # makes fail, so this build takes the compiler alone.
+    env = _blade_env(clang, lld)
+    env["SAWC"] = tc().sawc_env_value()
+    try:
+        _run_sosimage(packager, ["package", profile, path], env=env)
+        with open(os.path.join(RADIO_PKG, "Saw.toml"), "rb") as f:
+            manifest = tomllib.load(f)
+        native = manifest["native"]["xtensa-esp-unknown-elf"]
+        built_dir = os.path.join(out, role)
+        objects = [os.path.join(built_dir, "svc-radio-esp32s3.o")]
+        objects += sorted(glob.glob(os.path.join(
+            built_dir, "svc-radio-esp32s3.native*.o")))
+        for source in native["c-sources"]:
+            stem = os.path.splitext(os.path.basename(source))[0]
+            objects += glob.glob(os.path.join(
+                built_dir, "native", "svc-radio-esp32s3", f"*-{stem}.o"))
+        archives = [os.path.normpath(os.path.join(RADIO_PKG, a))
+                    for a in native["archives"]]
+        bindir = os.path.dirname(clang)
+        inputs = radiolink.Inputs(
+            RADIO_PKG, os.path.join(out, f"{role}.ld"), objects, archives,
+            espressif_dir, os.path.join(board_build, "radio", role), bindir,
+            radiolink.read_list(os.path.join(RADIO_PKG,
+                                             "provide_overrides.txt")),
+            radiolink.entry_names(os.path.join(RADIO_PKG, "src", "entries.c")),
+            list(radiolink.FLOOR),
+            elf=os.path.join(built_dir, "svc-radio-esp32s3.elf"),
+            limits=(RADIO_SLOT["len"], RADIO_REGION_LEN),
+            tables_c=os.path.join(RADIO_PKG, "src", "tables.c"))
+        built = inputs
+    except Exception as e:
+        built = e
+    _RADIO_BUILT[board] = built
+    if isinstance(built, Exception):
+        raise built
+    return built
+
+
+def _radio_compile(clang, src, obj, windowed):
+    """Compile a fixture as the image builder compiles a package's C: the
+    board's chip and features, windowed or not."""
+    features = ["-windowed" if not windowed else "+windowed", "-fp", "-loop",
+                "-mac16", "-bool"]
+    cmd = [clang, "--target=xtensa-esp-unknown-elf", "-mcpu=esp32s3"]
+    for feature in features:
+        cmd += ["-Xclang", "-target-feature", "-Xclang", feature]
+    cmd += ["-ffreestanding", "-fno-builtin", "-ffunction-sections",
+            "-fdata-sections", "-nostdlib", "-O2", "-c", src, "-o", obj]
+    _run(cmd)
+    return obj
+
+
+def _radio_replace(objects, stem, new):
+    """`objects` with the one whose name ends `-STEM.o` replaced by `new`."""
+    out = [new if o.endswith(f"-{stem}.o") else o for o in objects]
+    if out == objects:
+        raise ToolError(f"the radio link has no object -{stem}.o")
+    return out
+
+
+def _radio_script(mutant, base, scratch, edit_radio, script=None,
+                  edit_script=None):
+    """Give `mutant` a script chain of its own: the radio's `radio.ld` as
+    `edit_radio` changes its text, and, when `script` is a ROM script's name,
+    that script as `edit_script` changes the pinned text, INCLUDEd from its
+    copy by an absolute path."""
+    with open(os.path.join(RADIO_PKG, "radio.ld")) as f:
+        text = f.read()
+    if script is not None:
+        pinned = os.path.join(base.espressif, "esp-idf", "components",
+                              "esp_rom", "esp32s3", "ld", script)
+        with open(pinned) as f:
+            changed = edit_script(f.read())
+        copy = os.path.join(scratch, script)
+        with open(copy, "w") as f:
+            f.write(changed)
+        text = re.sub(r'(?m)^INCLUDE "[^"]*/' + re.escape(script) + '"$',
+                      lambda m: f'INCLUDE "{copy}"', text)
+    if edit_radio is not None:
+        text = edit_radio(text)
+    radio_ld = os.path.join(scratch, "radio.ld")
+    with open(radio_ld, "w") as f:
+        f.write(text)
+    with open(base.script) as f:
+        process = f.read()
+    mutant.script = os.path.join(scratch, "radio-process.ld")
+    with open(mutant.script, "w") as f:
+        f.write(process.replace(os.path.join(RADIO_PKG, "radio.ld"),
+                                radio_ld))
+
+
+def _radio_mutant(which, base, clang, scratch):
+    """The inputs of the fixture `which`: the radio's own with one slip, so
+    that one check of `radiolink.check` must refuse them."""
+    os.makedirs(scratch, exist_ok=True)
+    bindir = base.bindir
+    mutant = base.copy(elf=None, scratch=os.path.join(scratch, "check"))
+    if which in ("undefined_live", "undefined_dead"):
+        # A stub the link needs left out: its symbol made local to the unit.
+        # `free` is called by live code; the other is named by a function
+        # nothing reaches, which only the link without --gc-sections reports.
+        name = ("free" if which == "undefined_live"
+                else "ieee80211_vnd_mesh_quick_get")
+        obj = os.path.join(scratch, "stubs.o")
+        stubs = [o for o in base.objects if o.endswith("-stubs.o")][0]
+        _run([os.path.join(bindir, "llvm-objcopy"),
+              f"--localize-symbol={name}", stubs, obj])
+        mutant.objects = _radio_replace(base.objects, "stubs", obj)
+    elif which == "floor":
+        obj = _radio_compile(clang, os.path.join(RADIO_FIXTURES,
+                                                 "no_entries.c"),
+                             os.path.join(scratch, "no_entries.o"), True)
+        mutant.objects = _radio_replace(base.objects, "entries", obj)
+    elif which == "ble_script":
+        ble = os.path.join(RADIO_FIXTURES, "esp32s3.rom.ble_50.ld")
+        _radio_script(mutant, base, scratch,
+                      lambda text: text + f'INCLUDE "{ble}"\n')
+    elif which == "script_missing":
+        _radio_script(mutant, base, scratch, lambda text: "".join(
+            line for line in text.splitlines(True)
+            if "esp32s3.rom.version.ld" not in line))
+    elif which in ("script_edited", "script_unread", "table_word"):
+        # A pinned script copied and changed: by a blank line (still the same
+        # statements), by a line no pattern reads, and by a table word at
+        # another address than the ROM's, which the script and the ELF agree
+        # on.
+        name, edit = {
+            "script_edited": ("esp32s3.rom.api.ld", lambda t: t + "\n"),
+            "script_unread": ("esp32s3.rom.bt_funcs.ld",
+                              lambda t: t + 'ASSERT(1, "unread");\n'),
+            "table_word": ("esp32s3.rom.ld", lambda t: t.replace(
+                "g_osi_funcs_p = 0x3fcef940;",
+                "g_osi_funcs_p = 0x3fcef944;")),
+        }[which]
+        _radio_script(mutant, base, scratch, None, name, edit)
+    elif which == "floor_outside":
+        mutant.elf_patch = ("ppTask", 0x3FC8_0000)
+    elif which == "knocked":
+        mutant.elf_patch = ("ieee80211_add_rates", 0x4000_0000)
+    elif which == "elf_differs":
+        other = os.path.join(scratch, "other.elf")
+        with open(base.elf, "rb") as f:
+            data = bytearray(f.read())
+        data[-1] ^= 1
+        with open(other, "wb") as f:
+            f.write(data)
+        mutant.elf = other
+    elif which == "member_abi":
+        # An archive member LLVM built call0: no `.xtensa.info` at all.
+        obj = _radio_compile(clang, os.path.join(RADIO_FIXTURES, "call0.c"),
+                             os.path.join(scratch, "call0.o"), False)
+        archive = os.path.join(scratch, "call0.a")
+        if os.path.exists(archive):
+            os.remove(archive)
+        _run([os.path.join(bindir, "llvm-ar"), "rcs", archive, obj])
+        mutant.archives = base.archives + [archive]
+    elif which == "not_entry":
+        obj = _radio_compile(clang, os.path.join(RADIO_FIXTURES, "naked.c"),
+                             os.path.join(scratch, "naked.o"), True)
+        mutant.objects = base.objects + [obj]
+    elif which == "archive_outside":
+        copy = os.path.join(scratch, "libcoexist.a")
+        shutil.copyfile([a for a in base.archives
+                         if a.endswith("libcoexist.a")][0], copy)
+        mutant.archives = [copy if a.endswith("libcoexist.a") else a
+                           for a in base.archives]
+    elif which == "pin_unreadable":
+        pin_root = os.path.join(scratch, "pin")
+        os.makedirs(pin_root, exist_ok=True)
+        with open(os.path.join(pin_root, "espressif.pin"), "w") as f:
+            f.write("idf_tag v5.4.1\n")
+        mutant.pin_root = pin_root
+    elif which == "table_missing":
+        with open(base.tables_c) as f:
+            text = f.read()
+        mutant.tables_c = os.path.join(scratch, "tables.c")
+        with open(mutant.tables_c, "w") as f:
+            f.write(text.replace("_env_is_chip;", "_env_is_not;"))
+    elif which == "provide":
+        obj = _radio_compile(clang, os.path.join(RADIO_FIXTURES, "provide.c"),
+                             os.path.join(scratch, "provide.o"), True)
+        mutant.objects = base.objects + [obj]
+    elif which == "rom_value":
+        mutant.elf_patch = ("ppEnqueueRxq", 0x4000_5599)
+    elif which == "call0":
+        obj = _radio_compile(clang, os.path.join(RADIO_FIXTURES, "call0.c"),
+                             os.path.join(scratch, "call0.o"), False)
+        mutant.objects = base.objects + [obj]
+    elif which == "orphan":
+        obj = _radio_compile(clang, os.path.join(RADIO_FIXTURES, "orphan.c"),
+                             os.path.join(scratch, "orphan.o"), True)
+        mutant.objects = base.objects + [obj]
+    elif which in ("no_fragments", "misplaced"):
+        # The link run where the fragments the builder writes are empty, or
+        # send the `.iram1` inputs to `.rodata`: a directory with the
+        # package's relative neighbours, so the scripts' paths still resolve.
+        iram = ".wifi0iram .wifi0iram.* .wifirxiram.* .wifislprxiram.* " \
+               ".wifislpiram.* .wifiorslpiram.* .wifiextrairam.* .coexiram.*"
+        fragments_for = {
+            "no_fragments": ("", "", ""),
+            "misplaced": (f"*({iram})", "*(.rodata_wlog_* .iram1 .iram1.*)",
+                          "*(.dram1 .dram1.*)"),
+        }[which]
+        top = os.path.join(scratch, "tree")
+        package = os.path.join(top, "a", "b")
+        fragments = os.path.join(package, ".build", "sos-fragments")
+        os.makedirs(fragments, exist_ok=True)
+        for part, lines in zip(("text", "rodata", "data"), fragments_for):
+            with open(os.path.join(fragments, f"{part}.ld"), "w") as f:
+                f.write(lines + "\n" if lines else "")
+        for link, target in ((".espressif", base.espressif),
+                             ("hal", os.path.join(REPO_ROOT, "hal"))):
+            at = os.path.join(top, link)
+            if not os.path.islink(at):
+                os.symlink(target, at)
+        mutant.package = package
+    elif which == "table_member":
+        mutant.table_patch = ("g_coex_adapter_funcs", "_env_is_chip",
+                              0x4200_0000)
+    elif which == "pin_byte":
+        copy = os.path.join(scratch, "espressif")
+        if os.path.exists(copy):
+            shutil.rmtree(copy)
+        shutil.copytree(base.espressif, copy)
+        victim = os.path.join(copy, "esp32-wifi-lib", "esp32s3", "libpp.a")
+        # One bit of the first member header's date field: the archive reads
+        # the same, and its digest does not.
+        with open(victim, "r+b") as f:
+            f.seek(8 + 16)
+            byte = f.read(1)
+            f.seek(8 + 16)
+            f.write(bytes([byte[0] ^ 0x01]))
+        mutant.espressif = copy
+        mutant.archives = [victim if a.endswith("libpp.a") else a
+                           for a in base.archives]
+    else:
+        raise ToolError(f"no radio fixture {which!r}")
+    return mutant
+
+
 def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   emit_flash=None, emit_console=None, emit_prof=None,
                   emit_hot=None, full=False, jobs=1):
@@ -30991,6 +31503,61 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             dict({k: v for k, v in by_name["random_no_source"].items()
                   if k != "cpu"}, name="random_unseeded_rom"),
         ]
+    if not esp32:
+        # The radio's link: build-only, so nothing here is in a smoke list
+        # (`_s3_boots`); each case links `drivers/svc-radio-esp32s3` or a
+        # modified copy of its inputs and runs `radiolink.check`. A fixture
+        # case passes when the check refuses it with its finding.
+        radio_fixtures = [
+            ("undefined_live", "check 1", "the link leaves names undefined"),
+            ("undefined_dead", "check 1", "the link without --gc-sections"),
+            ("floor", "check 1", "the libraries are not linked"),
+            ("ble_script", "check 2", "a knock-out script is linked"),
+            ("provide", "check 2", "PROVIDEd names are overridden"),
+            ("rom_value", "check 2", "plain assignments differ"),
+            ("call0", "check 3", "holds ret.n"),
+            ("orphan", "check 4", "the allocated sections are not exactly"),
+            ("no_fragments", "check 4",
+             "the allocated sections are not exactly"),
+            ("floor_outside", "check 1", "outside the image's code"),
+            ("elf_differs", "check 1", "differs from"),
+            ("script_missing", "check 2", "the linked ROM scripts are"),
+            ("script_edited", "check 2", "is not the pinned script"),
+            ("knocked", "check 2", "symbols at 0x40000000"),
+            ("script_unread", "check 2",
+             "script lines the check cannot read"),
+            ("table_word", "check 2", "not 0x3fcef940"),
+            ("member_abi", "check 3", "does not read ABI=0"),
+            ("not_entry", "check 3", "radio_naked begins with"),
+            ("misplaced", "check 4", "inputs outside their sections"),
+            ("pin_byte", "check 6", "libpp.a"),
+            ("pin_unreadable", "check 6", "not `key"),
+            ("archive_outside", "check 6", "is linked from outside"),
+            ("table_member", "check 7", "not NULL"),
+            ("table_missing", "check 7", "is not in the link"),
+        ]
+        radio_cases = [
+            {"name": "radio_link", "radio_link": "s3"},
+            {"name": "radio_link_r8", "radio_link": "r8", "board": "r8"},
+        ] + [
+            {"name": f"radio_link_mutant_{which}", "radio_link": "s3",
+             "radio_mutant": which, "expect_check": check,
+             "expect_text": text,
+             # The dead-code name is reported by the link without
+             # --gc-sections alone: the link with it must pass.
+             "expect_absent": ("the link leaves names undefined"
+                               if which == "undefined_dead" else None)}
+            for which, check, text in radio_fixtures
+        ]
+        radio_cases += [
+            {"name": name, "radio_link": "s3", "espressif": name,
+             "expect_text": text}
+            for name, text in ESPRESSIF_CASES]
+        for case in radio_cases:
+            case["src"] = os.path.join(KERNEL_DIR, "main.saw")
+            case["expect_out"] = []
+            case["expect_clean_exit"] = True
+        kernel_cases += radio_cases
     cases = kernel_cases + process_cases
     if esp32:
         # The ESP32's cases are the ones `E32_SMOKE` names, in the S3's own
@@ -31765,11 +32332,47 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             return False, f"{what}: the link passed it; it must refuse {want!r}"
         return True, ""
 
+    def radio_link(case):
+        """Link the radio and run its checks (`radiolink.check`), or for a
+        fixture case link one modified input set and require the check named
+        to refuse it with its finding. Answers (ok, reason, report)."""
+        try:
+            base = _radio_inputs(
+                packager, profiles[variant(case)], clang, lld, board_build,
+                case["radio_link"])
+        except (ToolError, OSError) as e:
+            return False, f"the radio did not build: {e}", []
+        which = case.get("radio_mutant")
+        if which is None:
+            lines, findings = radiolink.check(base)
+            if findings:
+                return False, "\n    ".join(findings), lines
+            return True, "", lines
+        try:
+            mutant = _radio_mutant(
+                which, base, clang,
+                os.path.join(board_build, "radio", case["name"]))
+            lines, findings = radiolink.check(mutant)
+        except (ToolError, OSError, radiolink.RadioLinkError) as e:
+            return False, f"the fixture did not run: {e}", []
+        absent = case.get("expect_absent")
+        if absent and any(absent in f for f in findings):
+            return False, (f"the check found {absent!r}, which this fixture "
+                           f"must not trigger: {findings}"), []
+        want = f"{case['expect_check']}: "
+        hit = [f for f in findings
+               if f.startswith(want) and case["expect_text"] in f]
+        if not hit:
+            return False, (f"the check did not refuse it with "
+                           f"{case['expect_check']} ({case['expect_text']!r}); "
+                           f"it found {findings or 'nothing'}"), []
+        return True, "", [f"refused: {hit[0].splitlines()[0]}"]
+
     failed = 0
     skips = {c["name"] for c in cases if not full and not wanted
              and not c.get("board_only") and not c.get("iram_mutant")
              and not c.get("isa_mutant") and not c.get("clock_mutant")
-             and not c.get("esptool_refusals")
+             and not c.get("esptool_refusals") and not c.get("radio_link")
              and "clock_registers" not in c
              and not c.get("expect_build_error") and not boots(c["name"])}
     rows = len(cases) - len(skips)
@@ -31792,6 +32395,32 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         if case.get("board_only"):
             emit(f"{tag} - {name}  (board only, built by "
                   f"--emit-flash: {case['board_only']})")
+            return bad, only, lines
+        if case.get("espressif"):
+            try:
+                ok, reason, report = _espressif_case(
+                    case, os.path.join(board_build, "espressif", name))
+            except Exception as e:
+                ok, reason, report = False, f"{type(e).__name__}: {e}", []
+            if ok:
+                emit(f"{tag} {CHECK} {name}")
+                for line in report:
+                    emit(f"    {line}")
+            else:
+                emit(f"{tag} {CROSS} {name}")
+                emit(f"    {reason}")
+                bad = 1
+            return bad, only, lines
+        if case.get("radio_link"):
+            ok, reason, report = radio_link(case)
+            if ok:
+                emit(f"{tag} {CHECK} {name}")
+                for line in report:
+                    emit(f"    {line}")
+            else:
+                emit(f"{tag} {CROSS} {name}")
+                emit(f"    {reason}")
+                bad = 1
             return bad, only, lines
         if (case.get("iram_mutant") or case.get("isa_mutant")
                 or case.get("clock_mutant")
