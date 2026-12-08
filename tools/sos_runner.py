@@ -1672,6 +1672,19 @@ E32_SMOKE = [
     "isa_mutant_pie",
 ]
 
+# The gate's network cases the R8 boots again over the OpenCores driver
+# (`over_openeth`): `svc-net` serving an application, the DHCP client, and the
+# driver's wire refusals.
+OPENETH_GATE_CASES = [
+    "net_svc_udp", "net_svc_ids_differ", "net_svc_tcp", "net_svc_client_dies",
+    "net_svc_refusals", "net_svc_accept_dropped", "net_dhcp", "net_dhcp_retry",
+    "net_attach_too_large", "net_attach_handle", "net_ring_no_pin",
+    "net_ring_no_unpin", "net_protocol_states", "net_ring_index_past",
+    "net_ring_index_order", "net_ring_length_past", "net_ring_tail_past",
+    "net_tx_length", "net_client_dies",
+]
+
+
 # The R8 board's own boots: the gate's cases that run again with the PSRAM up
 # (`_r8`), where its memory is the part under test. The PSRAM harnesses, the
 # stress (`psram_stress`, `psram_stress_no_tick`) and the stock heap in it
@@ -1689,6 +1702,9 @@ R8_SMOKE = [
     # `net_ping` with the peer's log: the device's descriptors, its interrupt
     # and the pinned ring through the PSRAM board's kernel
     "net_ping_r8",
+    # `svc-net` with its arena in the PSRAM over that driver, the DHCP client,
+    # and the driver's wire refusals (`OPENETH_GATE_CASES`)
+    *[f"{name}_r8" for name in OPENETH_GATE_CASES],
     # the second core started after the PSRAM's bring-up, and a process on
     # it in place from flash
     "core_place_r8",
@@ -31843,6 +31859,45 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                        "root: net ended status=65540"],
         "expect_clean_exit": True,
     })
+    # The gate's network cases through the OpenCores driver on this board:
+    # `svc-net` (`drivers/svc-net`, its arena in the PSRAM) with an
+    # application of `tests/sock-client`, the DHCP client of
+    # `tests/net-client`, and the driver's wire refusals, which
+    # `drivers/svc-openeth` has copied from the virtio driver's code. Each is
+    # the gate's case with its image (`tests/images/<case>_s3.toml`) and the
+    # transcript the driver says differently: its own lines for the virtio
+    # driver's, and `rx_dropped` in its closing counts. The peer's log is the
+    # gate's, but for the length of a short frame, which the device pads to
+    # its 64-byte minimum. Not here: `net_svc_driver_gone` stops the driver by
+    # a build input only the virtio driver has; `net_svc_seed_late` boots no
+    # network; and `net_slow_client` relies on the device holding its frames
+    # while the client has no slot free, where this device drops them for want
+    # of a receive descriptor (`rx_dropped`).
+    def over_openeth(name):
+        case = by_name[name]
+        up = ("SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, "
+              "descriptors 64 and 64")
+        out = []
+        for line in case["expect_out"]:
+            if line == NET_DRIVER_UP[0]:
+                continue
+            if line == NET_DRIVER_UP[1]:
+                line = up
+            line = re.sub(r"^SOS netdrv: ", "SOS openeth: ", line)
+            if line.startswith(("SOS openeth: rx=", " tx=")):
+                line = re.sub(r"(tx_errors=\d+) ring_faults=",
+                              r"\1 rx_dropped=0 ring_faults=", line)
+            out.append(line)
+            if line == "{banner}":
+                out.append(psram_up_line)
+        # The device pads a frame to its 64-byte minimum, which the gate's
+        # device (60) does not.
+        peer = [line.replace("peer: frame 60 bytes", "peer: frame 64 bytes")
+                for line in case["expect_peer"]]
+        return dict(case, name=f"{name}_r8", board="r8", expect_out=out,
+                    expect_peer=peer, flash_commands=flash_once,
+                    image_file={ESP32S3_R8_ARCH["name"]: f"{name}_s3.toml"})
+    process_cases += [over_openeth(n) for n in OPENETH_GATE_CASES]
     # The shipping kernel on this board stopped at `memory_init` by a part
     # whose eFuse names no PSRAM, before root is loaded: the transcript ends
     # at the stop's halt. Its boot with the PSRAM up is `psram_boot`, the

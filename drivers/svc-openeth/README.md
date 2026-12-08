@@ -65,4 +65,11 @@ complete, which leaves the ring pinned, since the device may still write it.
 models what the emulator does and misbehaves one way at a time. The S3 smoke's
 `net_ping_r8` runs the gate's `net_ping` over this driver on the `esp32s3-r8`
 board, with the runner's peer on the NIC's netdev and its log held line for
-line; `openeth_no_device` runs it in a machine with no MAC.
+line; `openeth_no_device` runs it in a machine with no MAC. The gate's `svc-net`
+cases (UDP, TCP, DHCP, the socket refusals), its DHCP client and the wire
+refusals of its `netdevproto` (`net_attach_*`, `net_ring_*`,
+`net_protocol_states`, `net_tx_length`, `net_client_dies`) run again over it as
+`<case>_r8`, from `tests/images/<case>_s3.toml`. Two differences are the
+device's: it pads a frame to 64 bytes, and it drops a frame for want of a
+receive descriptor where the virtio device holds it, so `net_slow_client` is
+not run here.

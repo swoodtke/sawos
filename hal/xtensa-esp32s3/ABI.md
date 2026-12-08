@@ -7142,3 +7142,7 @@ driver reads it on every interrupt it takes.
 over it, on the `esp32s3-r8` board: the pinger's data (the stack's tables and
 buffers) does not link into the SRAM's process range, so its arena is the
 PSRAM's; `openeth_no_device` is the driver's refusal of a window with no MAC.
+`svc-net` runs on this driver in the same place: its arena (144 KiB) and its
+data do not link into the SRAM's range beside the driver's, so its process
+states `ram = "psram"` in the image (`tests/images/net_svc_udp_s3.toml`), and
+the gate's `net_svc_*` and DHCP cases run again as `<case>_r8` through it.
