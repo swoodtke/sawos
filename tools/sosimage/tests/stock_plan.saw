@@ -168,7 +168,68 @@ func box_decls() -> Vector<Declaration> {
 
 // The plan of an image's text with these declarations, at `grain`.
 func planned(text: String, decls: &Vector<Declaration>, grain: UInt64) -> Result<ImagePlan, String> {
-    let b = board()
+    planned_on(board(), text, &decls, grain)
+}
+
+// The board with a device of two lines, the radio's WIFI_MAC, after its others.
+func radio_board() -> Board {
+    let extra: Vector<String> = [
+        "[devices.WIFI_MAC]", "type = \"esp32s3-wifi-mac\"", "base = 0x6003_3000", "len = 0x3000",
+        "lines = \{ mac = 0, pwr = 2 \}"]
+    try! Board.parse("{board_text()}{join(&extra)}", "hal/xtensa-esp32s3/board.toml")
+}
+
+// A declaration with the radio's window and its lines named by `lines`, each a
+// `line` record under the need's name (an empty name states no `line`).
+func radio_lines(lines: Vector<String>) -> Vector<String> {
+    var out: Vector<String> = ["format = 1", "arena = 0x1000",
+     "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+     "[[boot]]", "name = \"mac\"", "kind = \"window\"", "type = \"esp32s3-wifi-mac\"", "tag = 2"]
+    var tag = 3
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        try! out.push("[[boot]]")
+        try! out.push("name = \"mac\"")
+        try! out.push("kind = \"line\"")
+        try! out.push("type = \"esp32s3-wifi-mac\"")
+        if not line.is_empty() {
+            try! out.push("line = \"{line}\"")
+        }
+        try! out.push("tag = {tag}")
+        tag = tag + 1
+    }
+    try! out.push("[quota]")
+    try! out.push("mappings = 2")
+    try! out.push("handles = 12")
+    return move out
+}
+
+func radio_image() -> Vector<String> {
+    ["format = 1",
+     "[image]", "name = \"radio\"", "board = \"esp32s3\"", "tick = true",
+     "[root]", "package = \"stock\"",
+     "[[process]]", "name = \"radio\"", "package = \"radio\""]
+}
+
+func radio_refusal(lines: Vector<String>, message: String) {
+    var decls = Vector<Declaration>()
+    try! decls.push(decl(radio_lines(lines.copy()), "radio/process.toml"))
+    let image = radio_image()
+    let got = match planned_on(radio_board(), join(&image), &decls, 4) {
+        case Ok(_) -> "",
+        case Err(m) -> m
+    }
+    if not got.equals(message) {
+        print("expected: {message}")
+        print("got:      {got}")
+    }
+    assert(got.equals(message), "the radio plan's refusal: expected [{message}], got [{got}]")
+}
+
+func planned_on(b: Board, text: String, decls: &Vector<Declaration>,
+                grain: UInt64) -> Result<ImagePlan, String> {
     let image = try! ImageFile.parse(text, "box.toml", &b, grain)
     let bound = try! bind(&image, &b, &decls, grain)
     match plan_image(&image, &b, &decls, &bound, grain) {
@@ -714,6 +775,56 @@ func main() {
         "[[process]]", "name = \"mux\"", "package = \"mux\""]
     plan_refusal(join(&mux_image), &lineless,
                  "box.toml: line 9, column 1: the line `mux` of the process mux is bound to IO_MUX, which has no interrupt line")
+    // A device with several lines: a `line` record for each the process takes,
+    // under the need's name and its own `line`, each bound to its number.
+    var radio = Vector<Declaration>()
+    try! radio.push(decl(radio_lines(["mac", "pwr"]), "radio/process.toml"))
+    let radio_text = radio_image()
+    let radio_plan = match planned_on(radio_board(), join(&radio_text), &radio, 4) {
+        case Ok(p) -> move p,
+        case Err(m) -> panic("the radio did not plan: {m}")
+    }
+    record_is(&radio_plan, 0, 2, 3, Source.Line, 0, 0, 0)
+    record_is(&radio_plan, 0, 3, 4, Source.Line, 2, 0, 0)
+    // One line of the two, and the other.
+    var pwr_only = Vector<Declaration>()
+    try! pwr_only.push(decl(radio_lines(["pwr"]), "radio/process.toml"))
+    let pwr_plan = match planned_on(radio_board(), join(&radio_text), &pwr_only, 4) {
+        case Ok(p) -> move p,
+        case Err(m) -> panic("the radio's one line did not plan: {m}")
+    }
+    record_is(&pwr_plan, 0, 2, 3, Source.Line, 2, 0, 0)
+    // Refused: a line the device lacks, and none named of a device with two.
+    radio_refusal(["rx"],
+                  "box.toml: line 9, column 1: the line `mac` of the process radio names the line `rx`, and WIFI_MAC has `mac`, `pwr`")
+    radio_refusal([""],
+                  "box.toml: line 9, column 1: the line `mac` of the process radio is bound to WIFI_MAC, which has 2 lines, `mac`, `pwr`: name one in the record's `line`")
+    // Refused: a line a one-line device does not have.
+    let uart_named: Vector<String> = [
+        "format = 1", "arena = 0x1000",
+        "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+        "[[boot]]", "name = \"gpio\"", "kind = \"line\"", "type = \"esp32s3-gpio\"", "line = \"pwr\"", "tag = 2"]
+    var gpio_named = Vector<Declaration>()
+    try! gpio_named.push(decl(move uart_named, "gpio/process.toml"))
+    let gpio_image: Vector<String> = [
+        "format = 1",
+        "[image]", "name = \"gpio\"", "board = \"esp32s3\"", "tick = true",
+        "[root]", "package = \"stock\"",
+        "[[process]]", "name = \"gpio\"", "package = \"gpio\""]
+    plan_refusal(join(&gpio_image), &gpio_named,
+                 "box.toml: line 9, column 1: the line `gpio` of the process gpio names the line `pwr`, and GPIO has `line`")
+    // `line = N` names its one line `line`, which a record may state or leave
+    // out.
+    var gpio_line = Vector<Declaration>()
+    try! gpio_line.push(decl(["format = 1", "arena = 0x1000",
+        "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+        "[[boot]]", "name = \"gpio\"", "kind = \"line\"", "type = \"esp32s3-gpio\"", "line = \"line\"", "tag = 2"],
+        "gpio/process.toml"))
+    let named_plan = match planned(join(&gpio_image), &gpio_line, 4) {
+        case Ok(p) -> move p,
+        case Err(m) -> panic("a named lone line did not plan: {m}")
+    }
+    record_is(&named_plan, 0, 1, 2, Source.Line, 16, 0, 0)
     // Refused: an image `quota` below the declaration's; one above replaces
     // it.
     var below = box_lines()

@@ -17,7 +17,7 @@ static int on_esp32(void) {
 }
 
 unsigned long sos_test_pool_base(void) {
-    return on_esp32() ? 0x3FFF2000UL : 0x3FCE0000UL;
+    return on_esp32() ? 0x3FFF2000UL : 0x3FCDEE30UL;
 }
 
 unsigned long sos_test_pool_len(void) {

@@ -1845,6 +1845,7 @@ ARCHES = [
         # areas, and the PMP budget's eight rows less an image's four.
         "board_areas": VIRT_BOARD_AREAS,
         "board_mappings": 4,
+        "grant_budget": 8,
     },
     {
         "name": "arm64",
@@ -1927,6 +1928,7 @@ ARCHES = [
         # image's four.
         "board_areas": VIRT_BOARD_AREAS,
         "board_mappings": 12,
+        "grant_budget": 16,
     },
     # =========================================================================
     # The flat build profile
@@ -2003,6 +2005,7 @@ ARCHES = [
         # riscv32 board's.
         "board_areas": VIRT_BOARD_AREAS,
         "board_mappings": 4,
+        "grant_budget": 8,
     },
 ]
 
@@ -2044,10 +2047,10 @@ ESP32S3_ARCH = {
     "root_region": (0x3FCB0000, 0x18000),
     # The child's writable segment and stack: one region above root's, in
     # DRAM, where child 0's package is linked. The region is the size of
-    # root's, smaller than `CHILD_REGION_LEN` because this part has 400 KiB of
-    # SRAM in all.
+    # root's less 0x11D0 bytes, and smaller than `CHILD_REGION_LEN`: this part
+    # has 400 KiB of SRAM in all, and the pool above must end below `RAM_TOP`.
     "child_region_base": 0x3FCC8000,
-    "child_region_len": 0x18000,
+    "child_region_len": 0x16E30,
     # The board's flash slots (`board.toml`'s `[flash]`): root's, the range
     # the other processes' slots lie in, and the flash MMU's page.
     "root_slot": (0x100000, 0x80000),
@@ -2060,9 +2063,11 @@ ESP32S3_ARCH = {
     "flash_dbus": 0x3C000000,
     # UART0's matrix source, which `hal.irq_raise_selftest_line()` raises.
     "selftest_line": 27,
-    # Above the one child region, to `hal.RAM_TOP`; `tests/poolbase_xtensa.c`
-    # says the same.
-    "pool_base": 0x3FCE0000,
+    # Above the one child region, 64 KiB, ending at 0x3FCE_EE30, below
+    # `hal.RAM_TOP` (the ROM's radio RAM begins there); the child region is
+    # shortened to make room so the pool keeps its length.
+    # `tests/poolbase_xtensa.c` says the same.
+    "pool_base": 0x3FCDEE30,
     "pool_len": 0x10000,
     # The protection grain, mirroring `hal.PROT_GRAIN`: the one granularity
     # a pool accepts, which `available` answers as its set.
@@ -2076,6 +2081,8 @@ ESP32S3_ARCH = {
     # grant budget's sixteen rows less an image's four.
     "board_areas": [(1, 4), (3, 20), (7, 24), (11, 5), (12, 20)],
     "board_mappings": 12,
+    # The grant-row budget (`hal.GRANT_ROW_BUDGET`) the board's kernel states.
+    "grant_budget": 16,
     # The emulator's arguments for the part's in-package PSRAM, the N8R8's
     # 8 MiB octal AP chip: `-m` sizes it, and without the property the
     # machine's model is a quad chip (ABI.md §16e). A case that boots the
@@ -2097,6 +2104,8 @@ ESP32S3_R8_ARCH = dict(
     build_tag="esp32s3-r8",
     asm_child_region_base=0x3D000000,
     pool_base=0x3D040000,
+    # The R8 HAL's grant-row budget (`hal/xtensa-esp32s3-r8/kernel/lib.saw`).
+    grant_budget=20,
 )
 
 # The plain ESP32, Xtensa, as an arch entry in the shape of the S3's, run by
@@ -2147,7 +2156,7 @@ ESP32_ARCH = {
     "selftest_line": 34,
     # Above the one child region, to `hal.RAM_TOP`.
     "pool_base": 0x3FFF2000,
-    "pool_len": 0xE000,
+    "pool_len": 0x10000,
     "prot_grain": 4,
     # UART0's page, mirroring `hal.DEVICE_GRANT_BASE` / `DEVICE_GRANT_LEN`.
     "device_base": 0x3FF40000,
@@ -2158,6 +2167,8 @@ ESP32_ARCH = {
     # handle quota it is born with.
     "board_areas": [(3, 4), (7, 8), (11, 1), (12, 4)],
     "board_mappings": 2,
+    # The grant-row budget (`hal.GRANT_ROW_BUDGET`) the board's kernel states.
+    "grant_budget": 16,
     "board_child_handles": 16,
 }
 
@@ -2634,6 +2645,9 @@ def expectations(arch):
         # in decimal as the child prints it, as the kernel's exit line prints
         # it, and in the §8 status word of a child that exited with it.
         "board_mappings": str(arch.get("board_mappings")),
+        # The grant-row budget the board's kernel states, as a slab area's
+        # slot count prints.
+        "grant_budget": f"0x{arch.get('grant_budget', 0):0{width}x}",
         # The handle quota a child is born with under the same defaults.
         "board_child_handles": str(arch.get("board_child_handles", 28)),
         "board_mappings_word": f"0x{arch.get('board_mappings', 0):0{width}x}",
@@ -16101,6 +16115,16 @@ TEST_CASES = [
                                                  - f["limits"]["image_rows"]
                                                  + 1)}},
                "the Mapping quota default passes the rows an image leaves"),
+    # The default one row less, every row an image leaves, is taken: the
+    # board's budget less the image's rows (`grant_budget`: 16 on the S3, 20
+    # on the R8), so the S3 takes 12 and refuses 13 where the R8 takes 16 and
+    # refuses 17.
+    _slab_taken("quota_default_at_rows",
+                {"areas": [{"kind": "mappings",
+                            "slots": lambda f: f["limits"]["budget"]}],
+                 "quotas": {"mapping": lambda f: (f["limits"]["budget"]
+                                                  - f["limits"]["image_rows"])}},
+                [("{seven}", "{grant_budget}")]),
 
     {
         # =====================================================================
@@ -27035,14 +27059,14 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 "SOS probe: bus probe on xtensa (ESP32-S3)",
                 "SOS probe: word store and load, process IRAM at 0x403a0000",
                 "SOS probe: ok 0x5a5aa5a5",
-                "SOS probe: word store and load, process IRAM at 0x403dfffc",
+                "SOS probe: word store and load, process IRAM at 0x403dee30",
                 "SOS probe: ok 0x5a5aa5a5",
                 "SOS probe: alias, stored at 0x403a0000 then 0x3fcb0000, "
                 "read at 0x403a0000",
                 "SOS probe: ok 0x0f1e2d3c",
                 "SOS probe: not shared",
-                "SOS probe: alias, stored at 0x3fcefffc then 0x403dfffc, "
-                "read at 0x3fcefffc",
+                "SOS probe: alias, stored at 0x3fceee30 then 0x403dee30, "
+                "read at 0x3fceee30",
                 "SOS probe: ok 0x0f1e2d3c",
                 "SOS probe: not shared",
                 "SOS probe: word store and load, DRAM at 0x3fcb0000",
@@ -27051,11 +27075,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 "SOS probe: ok 0x0000c33c",
                 "SOS probe: byte store and load, DRAM at 0x3fcb0003",
                 "SOS probe: ok 0x00000096",
-                "SOS probe: word store and load, DRAM at 0x3fcefffc",
+                "SOS probe: word store and load, DRAM at 0x3fceee30",
                 "SOS probe: ok 0x5a5aa5a5",
-                "SOS probe: halfword store and load, DRAM at 0x3fcefffe",
+                "SOS probe: halfword store and load, DRAM at 0x3fceee32",
                 "SOS probe: ok 0x0000c33c",
-                "SOS probe: byte store and load, DRAM at 0x3fceffff",
+                "SOS probe: byte store and load, DRAM at 0x3fceee33",
                 "SOS probe: ok 0x00000096",
                 "SOS probe: word store and load, DRAM at 0x3fcb0004",
                 "SOS probe: ok 0x5a5aa5a5",
@@ -29623,6 +29647,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                      "heap_wrong_free", "heap_zero_spent", "heap_main_err",
                      "heap_sizing", "handle_blocks_quota",
                      "root_blocks_rows", "latency_counts",
+                     # The grant-row budget (`hal.GRANT_ROW_BUDGET`): 16 on
+                     # the S3, so a Mapping default of 13 is refused, and 20
+                     # on the R8, whose 16 is taken and 17 refused.
+                     "quota_default_at_rows", "quota_default_past_rows",
                      "wait_word_refusals", "deadline_waiter", "deadline_join",
                      "deadline_lock", "deadline_park", "thread_wake",
                      "park_record_cleared", "deadline_timer_first",

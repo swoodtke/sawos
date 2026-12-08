@@ -50,7 +50,12 @@
 //! By kind, a record also has: `system`, an optional `rights` (exactly one
 //! record, whose tag is the start tag); `window`, `type` and an optional
 //! `part = true` (a register range of the device will do, and the image names
-//! it); `line`, `type`; `serve` and `client`, `protocol`, the protocol
+//! it); `line`, `type` and an optional `line`, the name of the interrupt line
+//! it takes of a device that has several (a key of the `lines` table of the
+//! board's `[devices.NAME]`; a device's `line = N` is its one line named
+//! `line`, which a record may leave unnamed). A need that wants several of a
+//! device's lines has a `line` record for each, under the need's name and its
+//! own `line`; `serve` and `client`, `protocol`, the protocol
 //! package's name; `memory`, nothing (the image binds it to a pool). Each of
 //! them but `system` may also have `rights`, which is the rights it is given
 //! with (below). A path is relative to the package's directory.
@@ -295,6 +300,10 @@ public struct BootRecord {
     tag_at: TomlPosition
     /// A window's or a line's device type; empty for the other kinds.
     type_name: String
+    /// A line's name for the device's interrupt line it takes (`lines` of the
+    /// board's device); empty for the device's only line, and for the other
+    /// kinds.
+    line: String
     /// A window that a register range of its device will do for.
     part: Bool
     /// A serve's or a client's protocol package; empty for the other kinds.
@@ -1175,7 +1184,7 @@ func read_record(r: &TomlTable, file: String) -> Result<BootRecord, BuildError> 
     let what = "a [[boot]] record of kind {kind_text}"
     let known: Vector<String> = match kind {
         case Window -> ["name", "kind", "tag", "type", "part", "rights"],
-        case Line -> ["name", "kind", "tag", "type", "rights"],
+        case Line -> ["name", "kind", "tag", "type", "line", "rights"],
         case Serve -> ["name", "kind", "tag", "protocol", "rights"],
         case Client -> ["name", "kind", "tag", "protocol", "rights"],
         case System -> ["name", "kind", "tag", "rights"],
@@ -1194,6 +1203,11 @@ func read_record(r: &TomlTable, file: String) -> Result<BootRecord, BuildError> 
         type_name = try text(&r, "type", file)
         try check_name(type_name, file, where_is(&r, "type"), "a device type")
     }
+    var line = ""
+    if kind == RecordKind.Line && r.contains("line") {
+        line = try text(&r, "line", file)
+        try check_name(line, file, where_is(&r, "line"), "a line's name")
+    }
     var protocol = ""
     if kind == RecordKind.Serve || kind == RecordKind.Client {
         protocol = try text(&r, "protocol", file)
@@ -1205,7 +1219,7 @@ func read_record(r: &TomlTable, file: String) -> Result<BootRecord, BuildError> 
         rights = try read_record_rights(&r, kind, name, file)
     }
     return BootRecord(name: name, kind: kind, tag: tag, tag_at: where_is(&r, "tag"),
-                      type_name: type_name, part: part,
+                      type_name: type_name, line: line, part: part,
                       protocol: protocol, rights: rights, at: r.defined_at())
 }
 
@@ -1235,6 +1249,14 @@ func check_records(records: &Vector<BootRecord>, file: String, at: TomlPosition)
                 }
                 if o.kind != r.kind {
                     return refused(file, r.at, "`{r.name}` names a {kind_word(o.kind)} record at {o.at} and a {kind_word(r.kind)} record here: a serve and a client share one set of names")
+                }
+                if r.kind == RecordKind.Line && o.type_name.equals(r.type_name) &&
+                   not r.line.is_empty() && not o.line.is_empty() && not r.line.equals(o.line) {
+                    // One need, a device with several lines: a record for each.
+                    continue
+                }
+                if r.kind == RecordKind.Line && r.line.equals(o.line) && not r.line.is_empty() {
+                    return refused(file, r.at, "`{r.name}` names the line `{r.line}` twice, here and at {o.at}")
                 }
                 return refused(file, r.at, "`{r.name}` names two {kind_word(r.kind)} records, here and at {o.at}")
             }

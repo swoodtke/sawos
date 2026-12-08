@@ -423,8 +423,18 @@ the kernel or any process.
 From the ROM ELF's section headers, the ROM's `.bss`/`.data`/stacks occupy
 0x3FCD_7E04-0x3FCE_FFFF: `.bss_shared_bufs` starts at 0x3FCD_7E04 and the
 last section, `.data.interface.common`, is 4 bytes at 0x3FCE_FFFC. The
-handover stack is inside it. 0x3FCF_0000 and above is not the ROM's. An image
-that never calls the ROM may reuse the range once off the ROM's stack.
+handover stack is inside it. 0x3FCF_0000 and above is not the ROM's.
+
+The ROM's Wi-Fi, PHY, coexistence and Bluetooth code keeps its state in the
+top of that range, 0x3FCE_EE34 to 0x3FCF_0000 (4,556 bytes; ESP-IDF's ROM
+layout calls the start `dram0_rtos_reserved_start`), for as long as it runs.
+The board describes it as a RAM range with `use = "rom"` (`board.toml`'s
+`[ram.rom_radio]`), and `RAM_TOP` is its start: on every S3 board and in every
+image, no process range, region or pool lies in it, whether or not the image
+runs the radio. The image builder refuses a board whose ROM range overlaps a
+process or kernel range, and an image that names it for a process, a pool or a
+heap. Below it, an image that never calls the ROM may reuse the range once off
+the ROM's stack.
 
 ### 3c. What the bus allows
 
@@ -1658,8 +1668,9 @@ the flash cache (§14d).
 
 - **Only before the loader.** The ROM's functions read tables in the ROM's
   RAM (0x3FCD_7E04 up, §3b): the phy table `rom_i2c_writeReg` calls through,
-  `rom_phyFuns` at 0x3FCE_F3D4, is inside the RAM pool a case may give to
-  processes (§13a). Called after a process could have written there, a ROM
+  `rom_phyFuns` at 0x3FCE_F3D4, is in the ROM's radio RAM (§3b), which no
+  process range or pool reaches; the rest of the ROM's RAM below it is in the
+  processes' range. Called after a process could have written there, a ROM
   function would jump through a word a process chose. So the loader's first
   read of the root image (`lib.saw`'s `payload_start`) closes the stub, and a
   call after that stops the machine before `fn` runs:
@@ -1975,6 +1986,28 @@ the console and the tick off.
   `OEN_SEL` 0 selects; what a pad in function 0 drives on 41 and 42; which
   clock `FILTER_EN` counts; whether RTC pad 21's `RDE` loads the pad while
   the digital IO MUX has it.
+
+### 9g. The radio's blocks
+
+Both S3 boards list the devices the radio library reaches, as `board.toml`
+states them (each row's comment names the ESP-IDF v5.4.1 header and line it is
+read from): `WIFI_MAC`, `RF_FE`, `WIFI_BB`, `ANA_I2C`, `BT_BB`, `BLE_CORE`,
+`EFUSE`, `RTC_CNTL` and `APB_CTRL`, each a window of whole 4 KiB pages. Their
+interrupt sources are counted from `ETS_WIFI_MAC_INTR_SOURCE` = 0 in
+`soc/interrupts.h`'s enum: `WIFI_MAC` has two lines, `mac` (0) and `pwr` (2),
+a `lines` table; `BT_BB` is on 5 and `BLE_CORE` on `ETS_RWBLE_INTR_SOURCE`, 8.
+Source 0 is a real source on the part, and `[lines] count` bounds every line
+to the matrix's 0 to 98 (`INTMATRIX_MAX_SOURCE`).
+
+Two extents are not in any header of that IDF: the `WIFI_MAC` range's base,
+whose last page is the one that holds `WDEV_RND_REG`, and `BLE_CORE`, whose
+base and one page are the pages the libraries are observed to reach. A device
+named by several processes (`EFUSE`, `RTC_CNTL`, `APB_CTRL`, `SYSTEM`) needs
+no key of its own.
+
+The board's grant-row budget (`hal.GRANT_ROW_BUDGET`, with `MAX_GRANT_ROWS`,
+the grant record's length) is each board HAL's own: 16 here, and 20 on the R8
+(§17), whose processes may hold four rows more.
 
 ---
 

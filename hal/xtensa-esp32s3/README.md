@@ -404,12 +404,12 @@ each.
    SOS probe: bus probe on xtensa (ESP32-S3)
    SOS probe: word store and load, process IRAM at 0x403a0000
    SOS probe: ok 0x5a5aa5a5
-   SOS probe: word store and load, process IRAM at 0x403dfffc
+   SOS probe: word store and load, process IRAM at 0x403dee30
    SOS probe: ok 0x5a5aa5a5
    SOS probe: alias, stored at 0x403a0000 then 0x3fcb0000, read at 0x403a0000
    SOS probe: ok 0xc3d2e1f0
    SOS probe: shared
-   SOS probe: alias, stored at 0x3fcefffc then 0x403dfffc, read at 0x3fcefffc
+   SOS probe: alias, stored at 0x3fceee30 then 0x403dee30, read at 0x3fceee30
    SOS probe: ok 0xc3d2e1f0
    SOS probe: shared
    SOS probe: word store and load, DRAM at 0x3fcb0000
@@ -418,11 +418,11 @@ each.
    SOS probe: ok 0x0000c33c
    SOS probe: byte store and load, DRAM at 0x3fcb0003
    SOS probe: ok 0x00000096
-   SOS probe: word store and load, DRAM at 0x3fcefffc
+   SOS probe: word store and load, DRAM at 0x3fceee30
    SOS probe: ok 0x5a5aa5a5
-   SOS probe: halfword store and load, DRAM at 0x3fcefffe
+   SOS probe: halfword store and load, DRAM at 0x3fceee32
    SOS probe: ok 0x0000c33c
-   SOS probe: byte store and load, DRAM at 0x3fceffff
+   SOS probe: byte store and load, DRAM at 0x3fceee33
    SOS probe: ok 0x00000096
    SOS probe: word store and load, DRAM at 0x3fcb0004
    SOS probe: ok 0x5a5aa5a5

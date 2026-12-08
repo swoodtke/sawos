@@ -20,11 +20,17 @@
 //!     args = ["-M", "virt", "-bios", "none"]
 //!
 //!     [ram.kernel]                       one range with use = "kernel"
-//!     use = "kernel"                     or "process"
+//!     use = "kernel"                     or "process", or "rom"
 //!     speed = "fast"                     or "slow"
 //!     base = 0x8000_0000
 //!     len = 0x20_0000
 //!     atomics = true                     optional: word atomics work here
+//!
+//!     [ram.rom_radio]                    optional, any number: memory the
+//!     use = "rom"                        mask ROM keeps for itself, which
+//!     speed = "fast"                     nothing of an image is placed in
+//!     base = 0x3FCE_EE34
+//!     len = 0x11CC
 //!
 //!     [ram.default]                      the ranges a process and a pool
 //!     process = "ram"                    take when an image names none
@@ -48,11 +54,17 @@
 //!     type = "ns16550"
 //!     base = 0x1000_0000
 //!     len = 0x1000
-//!     line = 10                          optional
+//!     line = 10                          optional: its one interrupt line
 //!     kernel = true                      optional: the console
 //!     registers.LSR = { offset = 0x14 }  optional, 4 bytes each
 //!     arrays.pad = { offset = 0x4, stride = 4, count = 49 }
 //!     inputs = { uartpins = "config/uart0-pins.saw" }
+//!
+//!     [devices.WIFI_MAC]                 a device with several lines: each
+//!     type = "esp32s3-wifi-mac"          is named, and a process names the
+//!     base = 0x6003_3000                 one its `line` record takes
+//!     len = 0x3000
+//!     lines = { mac = 0, pwr = 2 }       instead of `line`
 //!
 //!     [limits.default]                   optional: an image's `[limits]`
 //!
@@ -62,6 +74,8 @@
 //!
 //!     [lines]
 //!     reserved = [57]                    lines no device may have
+//!     count = 99                         optional: the controller's sources,
+//!                                        a line being 0 to count - 1
 //!
 //!     [hot]                              optional: the kernel's hot path
 //!     list = "kernel/hot.txt"            this HAL's list, from its directory
@@ -84,6 +98,27 @@
 //!     ways = 8
 //!     line = 32                          bytes
 //!     shared = false                     true: it also serves the data window
+//!
+//! A RAM range with `use = "rom"` is the part's own: the mask ROM keeps state
+//! there, so no kernel or process range overlaps it and no process region,
+//! pool or heap is placed in it; `[ram.default]` takes none, and an image's
+//! `ram`, `heap-ram` or pool `ram` naming one is refused. A rom range lies
+//! outside the HAL's `KERNEL_RAM_BASE` to `RAM_TOP` (`sosimage.boardcheck`).
+//!
+//! A device has no interrupt line, one, or several. `line = N` is the
+//! one-entry table `lines = { line = N }`; a device states one key or the
+//! other, and `lines` names at least one line, each a name (a letter, then
+//! letters, digits, `_` and `-`) and its number. A line's number is not
+//! reserved, is below `[lines] count` when the board states one, and belongs
+//! to one device and one name: no two lines of a board are the same number. A
+//! process names a line of a device by the `line` of a `line` record of its
+//! declaration (`sosimage.declaration`), which may be left out only for a
+//! device with one line; the plan refuses a record that names a line its
+//! device lacks, or none for a device with several (`sosimage.plan`).
+//! `sosimage devices` prints a device with one line as `line=N` and one with
+//! several as `lines=NAME:N,NAME:N`, in file order. Lines are a table of names
+//! to numbers whatever their count, so a design that gives a device several
+//! kinds of object adds to the table's entries and leaves the form alone.
 //!
 //! `[hot]` describes where the kernel's hot path goes: `kernel/hot.txt`, the
 //! tree's list of groups of kernel functions, and the list of the HAL's own,
@@ -150,7 +185,8 @@
 //! Beyond the rules of `sosimage.rules`, a board is refused by name for: a
 //! `tier`, `placement`, `use` or `speed` outside its words; not exactly one
 //! kernel range, or a kernel range that is slow; two RAM ranges sharing
-//! bytes; a `[ram.default]` naming a range that is not a process range;
+//! bytes, a rom range among them; a `[ram.default]` naming a range that is not
+//! a process range;
 //! `[flash]` on a board that is not in-place, or its absence on one that is;
 //! a `cpu` that `cflags` has no `-mcpu=` for; a `boot` that is not a table, has
 //! a format other than `direct` or `esptool`, a key its format does not take,
@@ -165,7 +201,9 @@
 //! that is not one of its type's, or whose value is not a path; a register
 //! and an array of one device under one name; a register or an element
 //! outside its device's window or off a 4-byte boundary; a device on a
-//! reserved line; a build key whose `module` is no keyed module of
+//! reserved line, on one at or past `[lines] count`, or on a number another
+//! line of the board has; a device with both `line` and `lines`, or an empty
+//! `lines`; a build key whose `module` is no keyed module of
 //! `modules`, or another key's; a build key with no values; a keyed
 //! module no build key names; and in `[hot]`: no region, a group in two
 //! regions or twice in one, a region named other than in lower case, digits
@@ -192,8 +230,12 @@ import sosimage.rules.{
 /// A named RAM range.
 public struct RamRange {
     name: String
-    /// `use = "kernel"`; a process range otherwise.
+    /// `use = "kernel"`.
     kernel: Bool
+    /// `use = "rom"`: memory the part's mask ROM keeps for itself. No range,
+    /// region or pool is placed in it, and no other range overlaps it. A
+    /// range that is neither this nor `kernel` is a process range.
+    rom: Bool
     /// `speed = "fast"`; slow otherwise.
     fast: Bool
     /// `atomics = true`: the processor's word atomics work on its bytes, so a
@@ -210,12 +252,30 @@ public struct BoardDevice {
     type_name: String
     base: UInt64
     len: UInt64
-    /// Its interrupt line; a device need not have one.
+    /// Its interrupt line when it has exactly one, in whichever form the file
+    /// gives it; a device need not have one.
     line: Int?
+    /// How many interrupt lines it has: none, one or several, the entries of
+    /// `Board.lines` under its name.
+    line_total: Int
     /// The kernel's own device: the console, bound only when an image names
     /// it.
     kernel: Bool
     at: TomlPosition
+}
+
+/// One interrupt line of a device, by the name a process's `line` record
+/// gives it. A device's lines are its entries in file order.
+public struct DeviceLine {
+    device: String
+    name: String
+    number: Int
+    at: TomlPosition
+}
+
+/// The name `line = N` gives the one line of a device that states it so.
+public func lone_line() -> String {
+    "line"
 }
 
 /// A register (4 bytes at `offset` into its device) or an array (`count`
@@ -499,6 +559,8 @@ public struct Board {
     type_inputs: Vector<TypeInput>
     devices: Vector<BoardDevice>
     members: Vector<Member>
+    /// Every device's interrupt lines, in file order.
+    lines: Vector<DeviceLine>
     device_inputs: Vector<DeviceInput>
     /// `[limits.default]`, and whether the board states one.
     has_limits: Bool
@@ -512,6 +574,9 @@ public struct Board {
     has_cache: Bool
     icache: CacheSpec
     reserved_lines: Vector<Int>
+    /// `[lines] count`: how many interrupt sources the board's controller
+    /// has, a line being 0 up to one below it; 0 when the board states none.
+    line_sources: Int
 }
 
 @synthesize
@@ -577,6 +642,7 @@ extension RamSet: ExplicitCopy {}
 struct DeviceSet {
     devices: Vector<BoardDevice>
     members: Vector<Member>
+    lines: Vector<DeviceLine>
     inputs: Vector<DeviceInput>
 }
 
@@ -623,9 +689,11 @@ extension Board {
         }
 
         var reserved_lines = Vector<Int>()
+        var line_sources = 0
         try expect_table(&root, "lines", file)
         if let l = root.table("lines") {
             reserved_lines = try read_lines(&l, word, file)
+            line_sources = try read_line_sources(&l, word, file)
         }
 
         try require_table(&root, "ram", file)
@@ -654,10 +722,10 @@ extension Board {
         }
 
         var devices = DeviceSet(devices: Vector<BoardDevice>(), members: Vector<Member>(),
-                                inputs: Vector<DeviceInput>())
+                                lines: Vector<DeviceLine>(), inputs: Vector<DeviceInput>())
         try expect_table(&root, "devices", file)
         if let ds = root.table("devices") {
-            devices = try read_devices(&ds, word, &type_inputs, &reserved_lines, file)
+            devices = try read_devices(&ds, word, &type_inputs, &reserved_lines, line_sources, file)
         }
         if let ts = root.table("types") {
             let names = try! ts.keys()
@@ -748,11 +816,12 @@ extension Board {
                      ram: ram.ranges.copy(), default_process: ram.process,
                      default_pool: ram.pool, flash: flash,
                      type_inputs: move type_inputs, devices: devices.devices.copy(),
-                     members: devices.members.copy(), device_inputs: devices.inputs.copy(),
+                     members: devices.members.copy(), lines: devices.lines.copy(),
+                     device_inputs: devices.inputs.copy(),
                      has_limits: has_limits, limits: move limits, keys: move keys,
                      has_hot: has_hot, hot: move hot,
                      has_cache: has_cache, icache: move icache,
-                     reserved_lines: move reserved_lines)
+                     reserved_lines: move reserved_lines, line_sources: line_sources)
     }
 
     /// The build key named `name`.
@@ -851,6 +920,46 @@ extension Board {
         move out
     }
 
+    /// The number of the interrupt line of `device` named `name`; its one line
+    /// when `name` is empty and it has exactly one.
+    public func line_named(&self, device: String, name: String) -> Int? {
+        var i = 0
+        while i < self.lines.len() {
+            let l = self.lines.get(i)!
+            i = i + 1
+            if not l.device.equals(device) {
+                continue
+            }
+            if name.is_empty() {
+                if let d = self.device(device) {
+                    return d.line
+                }
+                return None
+            }
+            if l.name.equals(name) {
+                return l.number
+            }
+        }
+        None
+    }
+
+    /// The names of `device`'s interrupt lines, for a refusal.
+    public func line_names(&self, device: String) -> String {
+        var out = Vector<String>()
+        var i = 0
+        while i < self.lines.len() {
+            let l = self.lines.get(i)!
+            i = i + 1
+            if l.device.equals(device) {
+                try! out.push(l.name)
+            }
+        }
+        if out.len() == 0 {
+            return "none"
+        }
+        return "`{out.join("`, `")}`"
+    }
+
     /// The value the device `device` fixes for the board input `input`.
     public func device_input(&self, device: String, input: String) -> DeviceInput? {
         var i = 0
@@ -944,18 +1053,30 @@ extension Board {
 
 /// Each device of `board`, in the file's order, as `sosimage devices` prints
 /// it: `NAME type=TYPE base=BASE len=LEN line=LINE`, the line `none` for a
-/// device with none.
+/// device with none. A device with several lines has `lines=NAME:N,NAME:N`
+/// in place of `line=`, in file order.
 public func device_lines(board: &Board) -> Vector<String> {
     var out = Vector<String>()
     var i = 0
     while i < board.devices.len() {
         let d = board.devices.get(i)!
         i = i + 1
-        var line = "none"
+        var line = "line=none"
         if let l = d.line {
-            line = "{l}"
+            line = "line={l}"
+        } else if d.line_total > 1 {
+            var named = Vector<String>()
+            var k = 0
+            while k < board.lines.len() {
+                let l = board.lines.get(k)!
+                k = k + 1
+                if l.device.equals(d.name) {
+                    try! named.push("{l.name}:{l.number}")
+                }
+            }
+            line = "lines={named.join(",")}"
         }
-        try! out.push("{d.name} type={d.type_name} base={hex(d.base)} len={hex(d.len)} line={line}")
+        try! out.push("{d.name} type={d.type_name} base={hex(d.base)} len={hex(d.len)} {line}")
     }
     move out
 }
@@ -1330,6 +1451,9 @@ func default_range(ram: &Vector<RamRange>, name: String, file: String, at: TomlP
                 if r.kernel {
                     return refused(file, at, "[ram.default]'s `{key}` is \"{name}\", the kernel's range: a {key} takes a range with use = \"process\"")
                 }
+                if r.rom {
+                    return refused(file, at, "[ram.default]'s `{key}` is \"{name}\", the ROM's range: a {key} takes a range with use = \"process\"")
+                }
                 return
             }
         }
@@ -1602,7 +1726,7 @@ extension Board {
 
 /// `[lines]`.
 func read_lines(l: &TomlTable, word: Int, file: String) -> Result<Vector<Int>, BuildError> {
-    let line_keys: Vector<String> = ["reserved"]
+    let line_keys: Vector<String> = ["reserved", "count"]
     try only_keys(&l, &line_keys, file, "[lines]")
     let _ = try l.expect("reserved", TomlKind.Array) catch {
         return toml_refused(file, error)
@@ -1625,6 +1749,19 @@ func read_lines(l: &TomlTable, word: Int, file: String) -> Result<Vector<Int>, B
         }
     }
     return move out
+}
+
+/// `count` in `[lines]`: the controller's sources, or 0 for none stated.
+func read_line_sources(l: &TomlTable, word: Int, file: String) -> Result<Int, BuildError> {
+    if not l.contains("count") {
+        return 0
+    }
+    let n = try word_count(&l, "count", word, file, "[lines]")
+    if n == 0 {
+        return refused(file, where_is(&l, "count"),
+                       "`count` in [lines] is 0: a controller has at least one source")
+    }
+    return n
 }
 
 /// `[ram]`: its ranges, exactly one the kernel's and fast, and its defaults,
@@ -1656,6 +1793,9 @@ func read_ram(r: &TomlTable, word: Int, file: String) -> Result<RamSet, BuildErr
         while o < k {
             let other = ranges.get(o)!
             if one.base < other.base + other.len && other.base < one.base + one.len {
+                if one.rom || other.rom {
+                    return refused(file, one.at, "[ram.{one.name}] and [ram.{other.name}] (at {other.at}) share bytes, and one is the ROM's (use = \"rom\"): no kernel or process range overlaps it")
+                }
                 return refused(file, one.at, "[ram.{one.name}] and [ram.{other.name}] (at {other.at}) share bytes: RAM ranges are disjoint")
             }
             o = o + 1
@@ -1689,7 +1829,7 @@ func read_range(t: &TomlTable, range: String, word: Int, file: String,
     let range_keys: Vector<String> = ["use", "speed", "base", "len", "atomics"]
     try only_keys(&t, &range_keys, file, what)
     let use_word = try text(&t, "use", file)
-    let uses: Vector<String> = ["kernel", "process"]
+    let uses: Vector<String> = ["kernel", "process", "rom"]
     try one_of(&t, "use", use_word, &uses, file, what)
     let speed = try text(&t, "speed", file)
     let speeds: Vector<String> = ["fast", "slow"]
@@ -1702,7 +1842,8 @@ func read_range(t: &TomlTable, range: String, word: Int, file: String,
         return refused(file, where_is(&t, "speed"),
                        "{what} is the kernel's and slow: kernel memory is internal SRAM, never behind a cache")
     }
-    return RamRange(name: range, kernel: use_word.equals("kernel"), fast: speed.equals("fast"),
+    return RamRange(name: range, kernel: use_word.equals("kernel"), rom: use_word.equals("rom"),
+                    fast: speed.equals("fast"),
                     atomics: atomics, base: base, len: len, at: at)
 }
 
@@ -1743,9 +1884,11 @@ func read_types(ts: &TomlTable, file: String) -> Result<Vector<TypeInput>, Build
 
 /// `[devices]`.
 func read_devices(ds: &TomlTable, word: Int, type_inputs: &Vector<TypeInput>,
-                  reserved_lines: &Vector<Int>, file: String) -> Result<DeviceSet, BuildError> {
+                  reserved_lines: &Vector<Int>, sources: Int,
+                  file: String) -> Result<DeviceSet, BuildError> {
     var devices = Vector<BoardDevice>()
     var members = Vector<Member>()
+    var lines = Vector<DeviceLine>()
     var inputs = Vector<DeviceInput>()
     let names = try! ds.keys()
     var n = 0
@@ -1756,21 +1899,26 @@ func read_devices(ds: &TomlTable, word: Int, type_inputs: &Vector<TypeInput>,
         try check_name(device, file, device_at, "a device's name")
         try require_table(&ds, device, file)
         if let t = ds.table(device) {
-            try! devices.push(try read_device(&t, device, device_at, word, &type_inputs,
-                                              &reserved_lines, &var members, &var inputs, file))
+            let one = try read_device(&t, device, device_at, word, &type_inputs,
+                                      &reserved_lines, sources, &var members, &var lines,
+                                      &var inputs, file)
+            try! devices.push(move one)
         }
     }
-    return DeviceSet(devices: move devices, members: move members, inputs: move inputs)
+    return DeviceSet(devices: move devices, members: move members, lines: move lines,
+                     inputs: move inputs)
 }
 
 /// One `[devices.<name>]`; its registers, arrays and inputs are appended to
 /// `members` and `inputs`.
 func read_device(t: &TomlTable, device: String, device_at: TomlPosition, word: Int,
                  type_inputs: &Vector<TypeInput>, reserved_lines: &Vector<Int>,
-                 members: &var Vector<Member>, inputs: &var Vector<DeviceInput>,
+                 sources: Int,
+                 members: &var Vector<Member>, lines: &var Vector<DeviceLine>,
+                 inputs: &var Vector<DeviceInput>,
                  file: String) -> Result<BoardDevice, BuildError> {
     let what = "[devices.{device}]"
-    let device_keys: Vector<String> = ["type", "base", "len", "line", "kernel",
+    let device_keys: Vector<String> = ["type", "base", "len", "line", "lines", "kernel",
                                        "registers", "arrays", "inputs"]
     try only_keys(&t, &device_keys, file, what)
     let type_name = try text(&t, "type", file)
@@ -1778,19 +1926,14 @@ func read_device(t: &TomlTable, device: String, device_at: TomlPosition, word: I
     let base = try size(&t, "base", word, file, what)
     let len = try size(&t, "len", word, file, what)
     try fits_space(base, len, word, file, where_is(&t, "len"), what)
+    let own = try read_device_lines(&t, device, what, word, &reserved_lines, sources, file)
+    try check_lines_apart(&own, &lines, file)
     var line: Int? = None
-    if t.contains("line") {
-        let l = try word_count(&t, "line", word, file, what)
-        var q = 0
-        while q < reserved_lines.len() {
-            if (reserved_lines.get(q) ?? -1) == l {
-                return refused(file, where_is(&t, "line"),
-                               "{what} is on line {l}, which [lines] reserves")
-            }
-            q = q + 1
-        }
-        line = l
+    if own.len() == 1 {
+        line = (own.get(0)!).number
     }
+    let total = own.len()
+    try! lines.append(&own)
     let kernel = try flag(&t, "kernel", false, file)
     try read_members(&t, device, len, word, &var members, file, what)
     try expect_table(&t, "inputs", file)
@@ -1813,5 +1956,86 @@ func read_device(t: &TomlTable, device: String, device_at: TomlPosition, word: I
         }
     }
     return BoardDevice(name: device, type_name: type_name, base: base, len: len, line: line,
-                  kernel: kernel, at: device_at)
+                       line_total: total, kernel: kernel, at: device_at)
+}
+
+/// A device's interrupt lines: `line = N`, the one-entry table `lines = {
+/// line = N }`, or `lines = { NAME = N, ... }` with at least one entry; not
+/// both keys. A line is not one `[lines]` reserves and is below its `count`
+/// when it states one. TOML refuses a name given twice in the table.
+func read_device_lines(t: &TomlTable, device: String, what: String, word: Int,
+                       reserved_lines: &Vector<Int>, sources: Int,
+                       file: String) -> Result<Vector<DeviceLine>, BuildError> {
+    var out = Vector<DeviceLine>()
+    if t.contains("line") && t.contains("lines") {
+        return refused(file, where_is(&t, "lines"),
+                       "{what} has both `line` and `lines`: a device's lines are one key or the other")
+    }
+    if t.contains("line") {
+        let n = try word_count(&t, "line", word, file, what)
+        try! out.push(DeviceLine(device: device, name: lone_line(), number: n,
+                                 at: where_is(&t, "line")))
+    }
+    try expect_table(&t, "lines", file)
+    if let named = t.table("lines") {
+        let names = try! named.keys()
+        if names.len() == 0 {
+            return refused(file, where_is(&t, "lines"),
+                           "`lines` in {what} names no line: a device with none states neither key")
+        }
+        var i = 0
+        while i < names.len() {
+            let name = names.get(i) ?? ""
+            i = i + 1
+            let at = where_is(&named, name)
+            try check_name(name, file, at, "a line's name")
+            let n = try word_count(&named, name, word, file, "`lines` in {what}")
+            try! out.push(DeviceLine(device: device, name: name, number: n, at: at))
+        }
+    }
+    var k = 0
+    while k < out.len() {
+        let l = out.get(k)!
+        k = k + 1
+        var q = 0
+        while q < reserved_lines.len() {
+            if (reserved_lines.get(q) ?? -1) == l.number {
+                return refused(file, l.at, "{what} is on line {l.number}, which [lines] reserves")
+            }
+            q = q + 1
+        }
+        if sources != 0 && l.number >= sources {
+            return refused(file, l.at, "{what} is on line {l.number}, and the board's controller has {sources} sources (`count` in [lines]): a line is 0 to {sources - 1}")
+        }
+    }
+    return move out
+}
+
+/// Refuses a line of the device being read, `own`, that another of its lines
+/// or a line of an earlier device in `earlier` has too: the kernel binds a line
+/// once, and a number names one source.
+func check_lines_apart(own: &Vector<DeviceLine>, earlier: &Vector<DeviceLine>,
+                       file: String) -> Result<Void, BuildError> {
+    var a = 0
+    while a < own.len() {
+        let l = own.get(a)!
+        var b = 0
+        while b < a {
+            let other = own.get(b)!
+            if other.number == l.number {
+                return refused(file, l.at, "[devices.{l.device}]'s lines `{other.name}` (at {other.at}) and `{l.name}` are both line {l.number}: a line number names one source")
+            }
+            b = b + 1
+        }
+        var e = 0
+        while e < earlier.len() {
+            let theirs = earlier.get(e)!
+            if theirs.number == l.number {
+                return refused(file, l.at, "[devices.{l.device}] is on line {l.number}, which [devices.{theirs.device}] (at {theirs.at}) is on: a line number names one source, so one device owns it")
+            }
+            e = e + 1
+        }
+        a = a + 1
+    }
+    return
 }

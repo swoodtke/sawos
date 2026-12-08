@@ -87,8 +87,8 @@
  *                                   0x3FC8_8000 - 0x3FC8_BFFF, unused)
  *   DRAM 0x3FC8_C000 - 0x3FCA_FFFF  kernel .data + .bss   (IRAM twin
  *                                   0x4037_C000 - 0x4039_FFFF, unused)
- *   DRAM 0x3FCB_0000 - 0x3FCE_FFFF  the process regions   (IRAM twin
- *                                   0x403A_0000 - 0x403D_FFFF, unused)
+ *   DRAM 0x3FCB_0000 - 0x3FCE_EE33  the process regions   (IRAM twin
+ *                                   0x403A_0000 - 0x403D_EE33, unused)
  *
  * The `hot` key moves the line between the first two: its groups' functions
  * take IRAM from 0x4037_C000 up, and the kernel's DRAM begins as many bytes
@@ -98,7 +98,8 @@
  * 0x4037_0000 - 0x4037_7FFF is left alone: it is the instruction cache's
  * memory, 16 KiB a bank, both banks at the 32 KiB size every image sets
  * (../ABI.md §3a, §14j). The ROM's own RAM, 0x3FCD_7E04 - 0x3FCE_FFFF, holds
- * the stack the ROM enters on; it falls in the process regions, which nothing
+ * the stack the ROM enters on; all of it but 0x3FCE_EE34 - 0x3FCE_FFFF, which
+ * no process region lies in, falls in the process regions, which nothing
  * touches until a process is loaded, long after `_start` has left the ROM's
  * stack. The process regions are not
  * set here: the image builder places them in the range `lib.saw` bounds

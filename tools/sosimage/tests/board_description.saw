@@ -142,7 +142,7 @@ func main() {
     expect_refusal(with_extra("[board2]"),
                    "b.toml: line 48, column 2: `board2` is not a key of a board description, which takes `format`, `board`, `emulator`, `ram`, `flash`, `types`, `devices`, `limits`, `keys`, `lines`, `hot`, `cache`")
     expect_refusal(with_line(31, "size = 0x1000"),
-                   "b.toml: line 31, column 1: `size` is not a key of [devices.UART0], which takes `type`, `base`, `len`, `line`, `kernel`, `registers`, `arrays`, `inputs`")
+                   "b.toml: line 31, column 1: `size` is not a key of [devices.UART0], which takes `type`, `base`, `len`, `line`, `lines`, `kernel`, `registers`, `arrays`, `inputs`")
     expect_refusal(with_line(17, "top = 0x8020_0000"),
                    "b.toml: line 17, column 1: `top` is not a key of [ram.kernel], which takes `use`, `speed`, `base`, `len`, `atomics`")
 
@@ -234,6 +234,78 @@ func main() {
     // A device on a reserved line.
     expect_refusal(with_line(39, "line = 57"),
                    "b.toml: line 39, column 1: [devices.UART1] is on line 57, which [lines] reserves")
+
+    // A device with several lines: a table of names to numbers. `line = N` is
+    // the one-entry table named `line`, a one-entry table prints as one line,
+    // and a record names one line or, for a device with one, none.
+    let several = try! Board.parse(with_line(39, "lines = \{ rx = 11, tx = 12 \}"),
+                                   "hal/test/board.toml")
+    let rx = several.device("UART1")!
+    assert(rx.line == None && rx.line_total == 2, "two lines, so no one line")
+    assert(several.line_named("UART1", "rx")! == 11 && several.line_named("UART1", "tx")! == 12,
+           "each line by its name")
+    assert(several.line_named("UART1", "") == None, "no unnamed line of a device with two")
+    assert(several.line_named("UART1", "line") == None, "no line the table does not name")
+    assert(several.line_named("UART0", "line")! == 10 && several.line_named("UART0", "")! == 10,
+           "`line = N` is the line named `line`, and the device's one")
+    assert(several.line_names("UART1").equals("`rx`, `tx`") && several.line_names("GPIO").equals("none"),
+           "the names of a device's lines")
+    assert(several.lines.len() == 3, "a line each for UART0, and two of UART1")
+    let several_printed = device_lines(&several)
+    assert((several_printed.get(1) ?? "").equals("UART1 type=uart base=0x10001000 len=0x1000 lines=rx:11,tx:12"),
+           "several lines are printed in file order")
+    let table_one = try! Board.parse(with_line(39, "lines = \{ rx = 11 \}"), "hal/test/board.toml")
+    assert(table_one.device("UART1")!.line! == 11 && table_one.line_named("UART1", "rx")! == 11 &&
+           table_one.line_named("UART1", "")! == 11, "a one-entry table is the device's one line")
+    assert((device_lines(&table_one).get(1) ?? "").equals("UART1 type=uart base=0x10001000 len=0x1000 line=11"),
+           "a one-entry table prints as line=N")
+    expect_refusal(with_line(39, "line = 11\nlines = \{ rx = 12 \}"),
+                   "b.toml: line 40, column 1: [devices.UART1] has both `line` and `lines`: a device's lines are one key or the other")
+    expect_refusal(with_line(39, "lines = \{\}"),
+                   "b.toml: line 39, column 1: `lines` in [devices.UART1] names no line: a device with none states neither key")
+    expect_refusal(with_line(39, "lines = \{ \"rx line\" = 11 \}"),
+                   "b.toml: line 39, column 11: `rx line` is not a name: a line's name is a letter, then letters, digits, `_` and `-`")
+    // A name given twice in the table is `toml`'s refusal, naming both places.
+    expect_refusal(with_line(39, "lines = \{ rx = 11, rx = 12 \}"),
+                   "b.toml: line 39, column 20: duplicate key `rx` in the inline table `devices.UART1.lines`; first defined at line 39, column 11")
+    // A line number is one source: not the same for two lines of a device, not
+    // another device's, not reserved, not past the controller's sources.
+    expect_refusal(with_line(39, "lines = \{ rx = 11, tx = 11 \}"),
+                   "b.toml: line 39, column 20: [devices.UART1]'s lines `rx` (at line 39, column 11) and `tx` are both line 11: a line number names one source")
+    expect_refusal(with_line(39, "line = 10"),
+                   "b.toml: line 39, column 1: [devices.UART1] is on line 10, which [devices.UART0] (at line 32, column 1) is on: a line number names one source, so one device owns it")
+    expect_refusal(with_line(39, "lines = \{ rx = 11, tx = 10 \}"),
+                   "b.toml: line 39, column 20: [devices.UART1] is on line 10, which [devices.UART0] (at line 32, column 1) is on: a line number names one source, so one device owns it")
+    expect_refusal(with_line(39, "lines = \{ rx = 11, tx = 57 \}"),
+                   "b.toml: line 39, column 20: [devices.UART1] is on line 57, which [lines] reserves")
+    let counted = with_line(47, "reserved = [57]\ncount = 20")
+    assert((try! Board.parse(counted, "hal/test/board.toml")).line_sources == 20, "the controller's sources")
+    expect_refusal(counted.replace("line = 11", "line = 19"), "")
+    expect_refusal(counted.replace("line = 11", "line = 20"),
+                   "b.toml: line 39, column 1: [devices.UART1] is on line 20, and the board's controller has 20 sources (`count` in [lines]): a line is 0 to 19")
+    expect_refusal(counted.replace("line = 11", "lines = \{ rx = 3, tx = 20 \}"),
+                   "b.toml: line 39, column 19: [devices.UART1] is on line 20, and the board's controller has 20 sources (`count` in [lines]): a line is 0 to 19")
+    expect_refusal(with_line(47, "reserved = [57]\ncount = 0"),
+                   "b.toml: line 48, column 1: `count` in [lines] is 0: a controller has at least one source")
+    // Line 0 is a source like any other.
+    expect_refusal(with_line(39, "lines = \{ mac = 0, pwr = 2 \}"), "")
+
+    // A ROM range (`use = "rom"`) is a RAM range no process range, region or
+    // pool takes, and no other range overlaps.
+    let rom = "[ram.rom_radio]\nuse = \"rom\"\nspeed = \"fast\"\nbase = 0x8800_0000\nlen = 0x1000"
+    let with_rom = try! Board.parse(with_extra(rom), "hal/test/board.toml")
+    assert(with_rom.range("rom_radio")!.rom && not with_rom.range("rom_radio")!.kernel &&
+           not with_rom.range("main")!.rom, "a ROM range is neither a kernel's nor a process's")
+    expect_refusal(with_extra(rom.replace("0x8800_0000", "0x87FF_F000")),
+                   "b.toml: line 48, column 6: [ram.rom_radio] and [ram.main] (at line 18, column 6) share bytes, and one is the ROM's (use = \"rom\"): no kernel or process range overlaps it")
+    expect_refusal(with_extra(rom.replace("0x8800_0000", "0x801F_F000")),
+                   "b.toml: line 48, column 6: [ram.rom_radio] and [ram.kernel] (at line 13, column 6) share bytes, and one is the ROM's (use = \"rom\"): no kernel or process range overlaps it")
+    expect_refusal(with_extra(rom).replace("pool = \"main\"", "pool = \"rom_radio\""),
+                   "b.toml: line 25, column 1: [ram.default]'s `pool` is \"rom_radio\", the ROM's range: a pool takes a range with use = \"process\"")
+    expect_refusal(with_extra(rom).replace("process = \"main\"", "process = \"rom_radio\""),
+                   "b.toml: line 24, column 1: [ram.default]'s `process` is \"rom_radio\", the ROM's range: a process takes a range with use = \"process\"")
+    expect_refusal(with_extra(rom.replace("\"rom\"", "\"radio\"")),
+                   "b.toml: line 49, column 1: `use` in [ram.rom_radio] is \"radio\", not one of \"kernel\", \"process\", \"rom\"")
 
     // A repeated key and a table given twice name both places (`toml`'s).
     expect_refusal(with_line(31, "base = 0x1000_0000"),

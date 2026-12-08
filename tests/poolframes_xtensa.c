@@ -8,5 +8,5 @@ extern char SOS_FLASH_DBUS[];
 
 unsigned long sos_test_pool_frames(void) {
     return (unsigned long)SOS_FLASH_DBUS == 0x3F400000UL ? 0x3FFF2000UL
-                                                         : 0x3FCE0000UL;
+                                                         : 0x3FCDEE30UL;
 }
