@@ -168,8 +168,11 @@ tools/sosimage/    # the image builder, a hosted Saw package Blade builds: it
                    # builds each process's package through a script of the
                    # process's own (its region and flash slot, the runner's
                    # for a test image, its own for a described one, where it
-                   # measures and places them; on a board with
-                   # `[cache.icache]` an image begins a per-slot number of
+                   # measures and places them: a board's `[flash] slots` is a
+                   # range the builder divides among the image's children, a
+                   # slot as long as the child's linked image rounded up to
+                   # the flash MMU's `page`; on a board with
+                   # `[cache.icache]` a process begins a per-process number of
                    # cache lines into its slot, `stagger_offset`), compiles
                    # a kernel, stitches
                    # root's image, the child images, the boot region table
@@ -269,9 +272,10 @@ a profile description (JSON) and calls `sosimage native`, then `sosimage board`
 on the profile's `hal/<profile>/board.toml`,
 then `sosimage package` once for
 each package and role (root, or child i) the cases give it, which writes the
-process's script (its region, and on the S3 its flash slot, from
-`_process_placement`) and has Blade link the package through it into
-`<package>/.build/<triple>/<role>.sosimg`, then `sosimage kernel` once for
+process's script (its region, and on the S3 its flash slot and which process
+of how many it is, from `_process_placement`) and has Blade link the package
+through it into `<package>/.build/<triple>/<role>.sosimg`, then `sosimage
+kernel` once for
 each kernel entry the cases use and for the shipping kernel, then
 `sosimage defaults`, then `sosimage check-tree`, which reads every
 description in the tree, the products `templates/product/` and
@@ -293,8 +297,8 @@ failure is the case's build error, with the builder's message.
 `sosimage board` holds a board file to the tree (`hal` is the file's own
 directory), to the profile (triple, C flags, the processor and the target
 features, every module but the kernel's own both ways, the flash's length,
-each window and its length, how the ROM boots the image, root's slot and the
-slot range),
+each window and its length, how the ROM boots the image, root's slot, the
+slot range and the page),
 to the board's linker script on an in-place board (the flash's base, length
 and windows; the slots are each image's, which the builder writes),
 and to the HAL's numbers, read by compiling a module that exports them (the

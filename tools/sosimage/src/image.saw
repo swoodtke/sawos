@@ -12,6 +12,8 @@
 //!       "asm": "/path/to/tests/riscv32/payload_ok.S",
 //!       "root_image": "/path/to/root/.build/riscv32-unknown-none-elf/sos-root.sosimg",
 //!       "children": ["/path/to/tests/child-bye/.build/.../child-bye.sosimg"],
+//!       "slots": [{"base": 1572864, "len": 131072}],
+//!       "processes": 5,
 //!       "regions": {
 //!         "flags": 1,
 //!         "rows": [
@@ -29,6 +31,11 @@
 //!     }
 //!
 //! - `version` is this schema's, and the builder reads only 1.
+//! - `slots` are, on an in-place board, each child's flash slot in `children`'s
+//!   order (one for a `child_asm`), and `processes` how many processes the
+//!   image has, root's among them, for the cache stagger; the builder holds
+//!   the slots to the board's slot range (`sosimage.layout.check_slots`).
+//!   Both are the runner's, as a test image's placements are.
 //! - `name` names the image in messages.
 //! - `kernel` is the compiled kernel entry (`sosimage kernel`'s object).
 //! - `staging` is a directory of the case's own, where the builder writes the
@@ -70,6 +77,7 @@
 //! has `children` or a `child_asm`, never both. An unknown key is refused.
 
 import std.json.{JsonValue}
+import sosimage.board.{Span}
 import sosimage.failure.{BuildError}
 import sosimage.fields.{Fields}
 import sosimage.regions.{RegionKind, RegionRow, RowWord}
@@ -101,6 +109,13 @@ public struct ImageSpec {
     child_asm: String
     root_image: String
     children: Vector<String>
+    /// On an in-place board, the flash slot of each child, in `children`'s
+    /// order (the hand-written child's the one): the whole slot, from which
+    /// the child's cache stagger is taken. Empty on any other.
+    slots: Vector<Span>
+    /// How many processes the image has, root's among them, which divide a
+    /// way of the instruction cache for the children's stagger.
+    processes: Int
     has_regions: Bool
     flags: UInt64
     rows: Vector<RowSpec>
@@ -147,6 +162,17 @@ extension ImageSpec {
         let child_asm = try top.text_or("child_asm", "")
         let root_image = try top.text_or("root_image", "")
         let children = try top.texts_or_empty("children")
+        var slots = Vector<Span>()
+        var given = try top.objects_or_empty("slots", "slot")
+        var k = 0
+        while k < given.len() {
+            borrow var s = given[k] {
+                try! slots.push(Span(base: try s.word("base"), len: try s.word("len")))
+                try s.finish()
+            }
+            k = k + 1
+        }
+        let processes = if top.has("processes") { try top.integer("processes") } else { 0 }
         if not child_asm.is_empty() && children.len() > 0 {
             return BuildError(message: "the image {origin}: `child_asm` is the image's one child; it cannot have `children` too")
         }
@@ -184,6 +210,7 @@ extension ImageSpec {
         return ImageSpec(name: name, kernel: kernel, staging: staging,
                          output: output, asm: asm, child_asm: child_asm,
                          root_image: root_image, children: move children,
+                         slots: move slots, processes: processes,
                          has_regions: has_regions, flags: flags,
                          rows: move rows, has_limits: has_limits,
                          limits: move limits, needs: PlanNeeds.none(),

@@ -20,15 +20,23 @@
 //!   process's range, after root's region in the range that holds it and from
 //!   the range's base in any other, each range budgeted on its own, and the
 //!   pools follow the processes;
-//! - process `i`'s slot is the board's slot `i`: `count` slots of equal length
-//!   from the slot range's base (`child_slots`).
+//! - the other processes' slots divide the board's slot range, in image order
+//!   from its base: process `i`'s slot is as long as its linked image and its
+//!   stagger, rounded up to the flash MMU's page (`child_slots`). Each image
+//!   is first linked in the whole of the flash from the range's base, to
+//!   measure it, and linked again where its slot is.
 //!
 //! On a board whose flash code runs through a cache (`[cache.icache]`), a
 //! process's image does not begin at its slot's base: `stagger_offset` moves
-//! it up by a multiple of the cache line that depends on which slot the
-//! process has, so the same function in two processes falls in different sets
-//! (`staggered`). The process is linked for the slot that remains, and the
-//! kernel's section for the image begins there too.
+//! it up by a multiple of the cache line that depends on which process it is
+//! of how many the image has (`Stagger`), so the same function in two
+//! processes falls in different sets (`staggered`). The process is linked for
+//! the slot that remains, and the kernel's section for the image begins there
+//! too.
+//!
+//! A test image's slots are the runner's, as its regions are: they are held
+//! to the board's slot range and the flash's page (`check_slots`), and not
+//! sized from the images.
 //!
 //! On an in-place board the kernel's script INCLUDEs `image_slots.ld`, which
 //! the builder writes for each image (`image_slots`): root's slot, a section
@@ -48,6 +56,22 @@ static STACK_ALIGN: UInt64 = 16
 /// The page the linker lays an image's segments out by.
 static PAGE: UInt64 = 0x1000
 
+/// Which process of an image a process is, and of how many: root is 0 and
+/// the other processes follow in image order from 1. The cache stagger of its
+/// flash slot is a function of the two (`stagger_offset`).
+public struct Stagger {
+    index: Int
+    processes: Int
+}
+
+extension Stagger {
+    /// Root of an image with no children: the stagger of a process that is
+    /// not moved.
+    public static func none() -> Stagger {
+        Stagger(index: 0, processes: 1)
+    }
+}
+
 /// Where one process is linked.
 public struct Placement {
     /// Its region, its stack included.
@@ -56,6 +80,8 @@ public struct Placement {
     stack: UInt64
     /// Its flash slot, on an in-place board; `None` on any other.
     slot: Span?
+    /// Which process it is, for the cache stagger of `slot`.
+    stagger: Stagger
 }
 
 /// What one process or pool asks of a RAM range.
@@ -190,11 +216,12 @@ public func place(board: &Board, root: Span, align: UInt64, stack: UInt64,
 
 /// Where a process is linked first, to be measured: at the start of its
 /// range `range` (after `root` in the range that holds it, from its base in
-/// any other), the rest of the range its region, with `slot`. A range with no
-/// room left at that start is refused, naming the process and the range.
+/// any other), the rest of the range its region, with `slot` and `stagger`. A
+/// range with no room left at that start is refused, naming the process and
+/// the range.
 public func first_placement(board: &Board, root: Span, align: UInt64, stack: UInt64,
-                            range: String, slot: Span?, process: String, file: String,
-                            at: TomlPosition) -> Result<Placement, BuildError> {
+                            range: String, slot: Span?, stagger: Stagger, process: String,
+                            file: String, at: TomlPosition) -> Result<Placement, BuildError> {
     guard let r = board.range(range) else {
         return refused(file, at, "`{range}` names no RAM range of the board {board.name}")
     }
@@ -203,7 +230,8 @@ public func first_placement(board: &Board, root: Span, align: UInt64, stack: UIn
     if start >= end || end - start <= stack {
         return refused(file, at, "the process {process}'s region would start at {hex(start)}, and the board's {r.name} range ends at {hex(end)}: no room is left for it")
     }
-    return Placement(region: Span(base: start, len: end - start), stack: stack, slot: slot)
+    return Placement(region: Span(base: start, len: end - start), stack: stack, slot: slot,
+                     stagger: stagger)
 }
 
 /// Refuses, on a board that translates, a process whose region of `region`
@@ -231,27 +259,110 @@ func range_start(root: Span, base: UInt64, len: UInt64) -> UInt64 {
     base
 }
 
-/// The slots of an image's `children` other processes, in a slot range
-/// `slots` of `count` equal slots: child `i` takes slot `i`. More children
-/// than slots is refused, `what` naming the image.
-public func child_slots(slots: Span, count: Int, children: Int,
-                        what: String) -> Result<Vector<Span>, BuildError> {
-    if children > count {
-        return BuildError(message: "{what} has {children} processes besides root, and the board's flash has {count} slots for them")
+/// Refuses an image of `children` processes besides root, each of which takes
+/// at least one `page` of the slot range `range`, when the range holds fewer
+/// pages: the refusal that needs no image built. `what` names the image.
+public func check_slot_pages(range: Span, page: UInt64, children: Int,
+                             what: String) -> Result<Void, BuildError> {
+    let pages = range.len / page
+    if (children as UInt64) > pages {
+        return BuildError(message: "{what} has {children} processes besides root, and the board's slot range, {hex(range.len)} bytes at {hex(range.base)}, holds {pages} {hex(page)}-byte pages, one at least for each")
     }
-    let len = slots.len / (count as UInt64)
+    return
+}
+
+/// What a child asks of the slot range: its linked image's `bytes`, and the
+/// `offset` its code is staggered up in the slot.
+public struct SlotAsk {
+    name: String
+    bytes: UInt64
+    offset: UInt64
+}
+
+/// `n` rounded up to a multiple of `page`.
+func round_to_page(n: UInt64, page: UInt64) -> UInt64 {
+    (n + page - 1) / page * page
+}
+
+/// The slots of an image's children, in image order from the base of the
+/// board's slot range `range`: each is the child's stagger and image, rounded
+/// up to whole `page`s of the flash MMU. A child that is more than the range
+/// alone, or children that together are more than it, are refused, naming
+/// each child with its image's bytes and slot, and the range; `what` names
+/// the image.
+public func child_slots(range: Span, page: UInt64, asks: &Vector<SlotAsk>,
+                        what: String) -> Result<Vector<Span>, BuildError> {
     var out = Vector<Span>()
+    var named = ""
+    var cursor = range.base
+    var total: UInt64 = 0
     var i = 0
-    while i < children {
-        try! out.push(Span(base: slots.base + (i as UInt64) * len, len: len))
+    while i < asks.len() {
+        let ask = asks.get(i)!
+        let len = round_to_page(ask.offset + ask.bytes, page)
+        let line = "{ask.name} {ask.bytes} bytes in a slot of {hex(len)}"
+        if len > range.len {
+            return BuildError(message: "{what}: the process {line}, which the board's slot range, {hex(range.len)} bytes at {hex(range.base)}, cannot hold even alone")
+        }
+        named = if named.is_empty() { line } else { "{named}, {line}" }
+        try! out.push(Span(base: cursor, len: len))
+        cursor = cursor + len
+        total = total + len
         i = i + 1
+    }
+    if total > range.len {
+        return BuildError(message: "{what}: its {asks.len()} processes besides root take {hex(total)} bytes of flash ({named}), and the board's slot range is {hex(range.len)} bytes at {hex(range.base)}")
     }
     move out
 }
 
-/// The bytes a process's image is moved up in its slot, so that the processes
-/// of a board with `processes` slots in all (root's and each child's) begin
-/// in different sets of `cache`. A cache way is `len / ways` bytes, and an
+/// Holds the `slots` an image description gives its `children` other
+/// processes, in the order of the children, to the board: one for each, each a
+/// whole number of `page`s from a page, lying inside the slot range `range`,
+/// and after the one before it; and `processes`, which the stagger divides a
+/// cache way among, counts root and every child. `what` names the image.
+public func check_child_slots(range: Span, page: UInt64, slots: &Vector<Span>,
+                              children: Int, processes: Int,
+                              what: String) -> Result<Void, BuildError> {
+    if slots.len() != children {
+        return BuildError(message: "{what} has {children} processes besides root, and its description gives {slots.len()} flash slots")
+    }
+    try check_slots(range, page, &slots, what)
+    if children > 0 && processes < children + 1 {
+        return BuildError(message: "{what} has {children} processes besides root, and its description counts {processes} processes in all")
+    }
+    return
+}
+
+/// Holds `slots`, child `i` in `slots[i]`, to the slot range `range` of
+/// `page`-byte pages: each a whole number of pages from a page, inside the
+/// range, and after the one before it. `what` names the image.
+public func check_slots(range: Span, page: UInt64, slots: &Vector<Span>,
+                        what: String) -> Result<Void, BuildError> {
+    let end = range.base + range.len
+    var after = range.base
+    var i = 0
+    while i < slots.len() {
+        let slot = slots.get(i)!
+        let at = "child {i}'s slot, {hex(slot.len)} bytes at {hex(slot.base)}"
+        if slot.base % page != 0 || slot.len % page != 0 || slot.len == 0 {
+            return BuildError(message: "{what}: {at}, is not whole {hex(page)}-byte pages of the flash MMU")
+        }
+        if slot.base < range.base || slot.base > end || slot.len > end - slot.base {
+            return BuildError(message: "{what} has {slots.len()} processes besides root, and {at}, is not inside the board's slot range, {hex(range.len)} bytes at {hex(range.base)}")
+        }
+        if slot.base < after {
+            return BuildError(message: "{what}: {at}, is not after child {i - 1}'s")
+        }
+        after = slot.base + slot.len
+        i = i + 1
+    }
+    return
+}
+
+/// The bytes a process's image is moved up in its slot, so that the
+/// `processes` of an image (root and each child) begin in different sets of
+/// `cache`. A cache way is `len / ways` bytes, and an
 /// address maps to the set its offset in a way names, so the offsets that
 /// matter are those modulo the way. Process `index` (root is 0, child `i` is
 /// `i + 1`) is moved up by `index * k` lines, `k` being the way's lines over
@@ -274,21 +385,6 @@ public func staggered(slot: Span, offset: UInt64,
         return BuildError(message: "the process {process}'s slot is {hex(slot.len)} bytes, and staggering its code in the cache moves its image up {hex(offset)}: no room is left for it")
     }
     return Span(base: slot.base + offset, len: slot.len - offset)
-}
-
-/// Which process `slot` is of a board's flash: 0 for `root_slot`, and
-/// `i + 1` for slot `i` of the `count` equal slots in `slots`. A span that is
-/// none of them is no process's slot of the board, and has no index.
-public func slot_index(root_slot: Span, slots: Span, count: Int, slot: Span) -> Int? {
-    if slot.base == root_slot.base && slot.len == root_slot.len {
-        return 0
-    }
-    let len = slots.len / (count as UInt64)
-    if slot.len == len && slot.base >= slots.base && (slot.base - slots.base) % len == 0 &&
-       slot.base < slots.base + slots.len {
-        return ((slot.base - slots.base) / len) as Int + 1
-    }
-    return None
 }
 
 /// The board's flash windows, the two bus addresses its flash is mapped at:

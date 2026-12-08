@@ -49,8 +49,8 @@
  *         ...                     .iram, .data load images; .text; a
  *                                 hand-assembled user payload
  *   flash 0x10_0000  0x3C10_0000  .rootimg    root's image (512 KiB slot)
- *   flash 0x18_0000  0x3C18_0000  .childimg0  child 0's image (128 KiB slot)
- *         ...                     .childimg<i> child i's, slot i
+ *   flash 0x18_0000  0x3C18_0000  .childimg0  child 0's image (its slot)
+ *         ...                     .childimg<i> child i's, in its slot
  *   flash 0x20_0000  0x3C20_0000  .drom       .rodata, .regions
  *
  * The slots are the board's (`../board.toml`'s `[flash]`), and this script
@@ -58,11 +58,12 @@
  * `image_slots.ld`, which this script INCLUDEs twice, the symbols at the top
  * and a section per child's slot in `SECTIONS` (`image_slot_sections.ld`),
  * from the image's staging directory, where the linker is told to look
- * (`tools/sosimage/src/layout.saw`). A slot is one of the board's `count`
- * equal parts of its slot range, and child i takes slot i. `.drom` begins at
- * the end of the board's slot range (`DROM_FLASH`), behind every slot, so it
- * lies at one flash offset whatever the image's process count, and an image
- * with fewer children than slots leaves the slots it does not use erased.
+ * (`tools/sosimage/src/layout.saw`). A slot is a part of the board's slot
+ * range as long as its child's image, in whole pages of the flash MMU, and
+ * child i's follows child i - 1's. `.drom` begins at the end of the board's
+ * slot range (`DROM_FLASH`), behind every slot, so it lies at one flash offset
+ * whatever the image's processes, and the range an image does not use is left
+ * erased.
  *
  * The two load images that `boot.S` copies are read through their DBUS
  * aliases (`_iram_load`, `_data_load`), so the copy is a data load on the
@@ -251,8 +252,8 @@ SECTIONS {
     }
 
     /* Each child's image, at the start of its slot, the same way: a section
-     * `.childimg<i>` at slot i, holding the child's `.childimg.<i>`, with an
-     * ASSERT that it fits. The region table's blob rows name them. */
+     * `.childimg<i>` in child i's slot, holding the child's `.childimg.<i>`,
+     * with an ASSERT that it fits. The region table's blob rows name them. */
     INCLUDE image_slot_sections.ld
 
     /* The kernel's read-only data and the boot region table. */

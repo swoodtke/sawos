@@ -23,11 +23,14 @@
 //!       "region": {"base": 2149842944, "len": 262144},
 //!       "stack": 16384,
 //!       "slot": {"base": 1572864, "len": 131072},
+//!       "stagger": {"index": 1, "processes": 5},
 //!       "plan": {"children": [], "connections": 0},
 //!       "inputs": [{"name": "stockconfig", "path": "/path/to/config.saw"}]
 //!     }
 //!
-//! `slot` is an in-place board's, and absent on any other. `plan` is a stock
+//! `slot` is an in-place board's, and absent on any other; `stagger` says which
+//! process of how many it is, for the cache stagger of its slot, and goes with
+//! `slot`. `plan` is a stock
 //! root's: the builder writes it as the module `imageplan`
 //! (`sosimage.plan.plan_module`) into `OUT/NAME.imageplan/` and builds the
 //! package with it and the arena the plan needs (`sosimage.plan.root_arena`),
@@ -52,7 +55,7 @@ import sosimage.declaration.{Fragments, load_fragments}
 import sosimage.failure.{BuildError}
 import sosimage.fields.{Fields}
 import sosimage.hex.{hex}
-import sosimage.layout.{FlashWindows, Placement, process_script}
+import sosimage.layout.{FlashWindows, Placement, Stagger, process_script}
 import sosimage.plan.{ImagePlan, plan_module, root_arena}
 import sosimage.profile.{Profile}
 import sosimage.rules.{refused}
@@ -137,6 +140,19 @@ extension ProcessSpec {
             slot = Span(base: try s.word("base"), len: try s.word("len"))
             try s.finish()
         }
+        var stagger = Stagger.none()
+        if var g = try top.object("stagger", "the process's `stagger`") {
+            if slot == None {
+                return BuildError(message: "the process {origin} has a `stagger` and no `slot`")
+            }
+            stagger = Stagger(index: try g.integer("index"), processes: try g.integer("processes"))
+            try g.finish()
+            if stagger.processes < 1 || stagger.index < 0 {
+                return BuildError(message: "the process {origin}: `stagger` is process {stagger.index} of {stagger.processes}: processes are counted from 0, and an image has at least one")
+            }
+        } else if slot != None {
+            return BuildError(message: "the process {origin} has a `slot` and no `stagger`")
+        }
         var plan: ImagePlan? = None
         if var given = try top.object("plan", "the process's `plan`") {
             plan = try ImagePlan.read(&var given)
@@ -156,7 +172,8 @@ extension ProcessSpec {
             return BuildError(message: "the process {origin}: its {stack}-byte stack is longer than its {region.len}-byte region")
         }
         return ProcessSpec(name: name, package: package, out: out,
-                           placement: Placement(region: region, stack: stack, slot: slot),
+                           placement: Placement(region: region, stack: stack, slot: slot,
+                                               stagger: stagger),
                            plan: move plan, inputs: move inputs)
     }
 }
@@ -293,9 +310,9 @@ func write_fragment(path: String, lines: &Vector<String>) -> Result<Void, BuildE
 /// Builds the package in `package` as the process `name` placed at `p`, into
 /// `out` (the module's header lays the directory out), with `extras`. In a
 /// flash slot, the process is linked for the part of the slot that remains
-/// after the stagger (`sosimage.build.stagger_slot`), and a link that fails
-/// for want of that room is refused naming the image's bytes. The
-/// image a previous build left is removed first, so a build that fails
+/// after the stagger (`sosimage.build.stagger_slot`, by `p.stagger`), and a
+/// link that fails for want of that room is refused naming the image's bytes.
+/// The image a previous build left is removed first, so a build that fails
 /// leaves none to be taken for this one's.
 public func build_process(profile: &Profile, name: String, package: String, out: String,
                           p: &Placement, extras: &Extras) -> Result<Built, BuildError> {
@@ -315,9 +332,9 @@ public func build_process(profile: &Profile, name: String, package: String, out:
     if let layout = profile.flash {
         windows = FlashWindows(ibus: layout.instruction_window, dbus: layout.data_window)
     }
-    var placed = Placement(region: p.region, stack: p.stack, slot: None)
+    var placed = Placement(region: p.region, stack: p.stack, slot: None, stagger: p.stagger)
     if let slot = p.slot {
-        placed.slot = try stagger_slot(&profile, slot, name)
+        placed.slot = try stagger_slot(&profile, slot, &p.stagger, name)
     }
     let lines = try process_script(name, &placed, windows, extras.arena, script_named)
     try write_lines(script, &lines)
@@ -362,7 +379,7 @@ public func build_process(profile: &Profile, name: String, package: String, out:
         if kept.base == slot.base {
             return BuildError(message: refused_link)
         }
-        var whole = Placement(region: p.region, stack: p.stack, slot: slot)
+        var whole = Placement(region: p.region, stack: p.stack, slot: slot, stagger: p.stagger)
         let whole_lines = try process_script(name, &whole, windows, extras.arena, script_named)
         try write_lines(script, &whole_lines)
         try run_tool(&argv) catch {

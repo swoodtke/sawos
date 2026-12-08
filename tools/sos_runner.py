@@ -1576,7 +1576,8 @@ E32_SMOKE = [
     # the loader's in-place refusals and the image rows' limits
     "code_in_dram", "code_not_in_place", "writable_in_flash",
     "grant_past_image", "rodata_in_ibus", "code_in_dbus", "slot_mismatch",
-    "too_many_processes", "flash_region", "image_rows_held_flash",
+    "too_many_processes", "slots_exceed_range", "child_beyond_range",
+    "flash_region", "image_rows_held_flash",
     # this board's own: the boot's flash map read back from both tables, the
     # builder's refusals of an esptool image, and the hot path filling IRAM
     "mmu_map", "esptool_refused", "iram_full",
@@ -1992,10 +1993,11 @@ ESP32S3_ARCH = {
     # SRAM in all.
     "child_region_base": 0x3FCC8000,
     "child_region_len": 0x18000,
-    # The board's flash slots (`board.toml`'s `[flash]`): root's, and the range
-    # of `count` equal slots child i takes the i-th of.
+    # The board's flash slots (`board.toml`'s `[flash]`): root's, the range
+    # the other processes' slots lie in, and the flash MMU's page.
     "root_slot": (0x100000, 0x80000),
-    "slots": (0x180000, 0x80000, 4),
+    "slots": (0x180000, 0x80000),
+    "flash_page": 0x10000,
     # Flash offset 0 in each window: the data window, where the kernel reads
     # its read-only data and every image (`FLASH_DBUS`), and the instruction
     # window.
@@ -2078,10 +2080,11 @@ ESP32_ARCH = {
     # The child's writable segment and stack: one region above root's.
     "child_region_base": 0x3FFE2000,
     "child_region_len": 0x10000,
-    # The board's flash slots (`board.toml`'s `[flash]`): root's, and the range
-    # of `count` equal slots child i takes the i-th of.
+    # The board's flash slots (`board.toml`'s `[flash]`): root's, the range
+    # the other processes' slots lie in, and the flash MMU's page.
     "root_slot": (0x100000, 0x80000),
-    "slots": (0x180000, 0x80000, 4),
+    "slots": (0x180000, 0x80000),
+    "flash_page": 0x10000,
     # Flash offset 0 in each window.
     "flash_ibus": 0x400D0000,
     "flash_dbus": 0x3F400000,
@@ -2122,6 +2125,17 @@ def _child_region_len(arch):
 # `ROOT_STACK_LEN`.
 STACK_LEN = 0x4000
 
+# A test image's flash slots are the runner's, as its regions are: child i's is
+# the i-th slot of `TEST_SLOT_LEN` bytes from the base of the board's slot
+# range, whatever its image's length, so a package is linked once for a role
+# and every case that names the role shares the build. The builder holds them
+# to the board's range and page (`sosimage.layout.check_slots`), so an image
+# of more children than the range holds such slots is refused. The cache
+# stagger divides a way among `TEST_PROCESSES` processes (root and four
+# children) whatever the image's count.
+TEST_SLOT_LEN = 0x20000
+TEST_PROCESSES = 5
+
 
 def _process_placement(arch, role):
     """Where a test image's process is linked: `role` is `root` (or
@@ -2131,7 +2145,8 @@ def _process_placement(arch, role):
     Root's region is the HAL's; child i's is the i-th region from
     `child_region_base`, which the case's region table publishes as its
     destination (`_region_row_specs`). On a board with flash slots root's
-    image is in root's slot and child i's in slot i. The builder writes the
+    image is in root's slot and child i's in the i-th test slot
+    (`TEST_SLOT_LEN`). The builder writes the
     process's script from these numbers (`sosimage package`).
     """
     if role == "root" or role.startswith("root-"):
@@ -2145,11 +2160,14 @@ def _process_placement(arch, role):
     if "slots" in arch:
         if index is None:
             slot_base, slot_len = arch["root_slot"]
+            process = 0
         else:
-            first, total, count = arch["slots"]
-            slot_len = total // count
-            slot_base = first + index * slot_len
+            slot_base = arch["slots"][0] + index * TEST_SLOT_LEN
+            slot_len = TEST_SLOT_LEN
+            process = index + 1
         placement["slot"] = {"base": slot_base, "len": slot_len}
+        placement["stagger"] = {"index": process,
+                                "processes": TEST_PROCESSES}
     return placement
 
 
@@ -21322,7 +21340,7 @@ def _stitch_regions(case, arch, clang):
 def _stagger_offset(arch, index):
     """The bytes process `index` (root 0, child i `i + 1`) is moved up in its
     flash slot on a board that states `[cache.icache]`, 0 on any other: `index`
-    times a way's lines over the board's slots plus one, in lines
+    times a way's lines over `TEST_PROCESSES`, in lines
     (`tools/sosimage/src/layout.saw`'s `stagger_offset`)."""
     import tomllib
 
@@ -21331,7 +21349,7 @@ def _stagger_offset(arch, index):
     if cache is None:
         return 0
     way_lines = cache["len"] // cache["ways"] // cache["line"]
-    k = way_lines // (arch["slots"][2] + 1)
+    k = way_lines // TEST_PROCESSES
     return index * k * cache["line"]
 
 
@@ -21341,11 +21359,12 @@ def _write_image_slots(arch, children, staging):
     (`tools/sosimage/src/layout.saw`'s `image_slots`): root's slot and
     `DROM_FLASH`, the end of the slot range, then a section per child at its
     slot. Returns `staging`, the directory the linker is told to look in."""
-    first, total, count = arch["slots"]
-    if children > count:
+    first, total = arch["slots"]
+    if children * TEST_SLOT_LEN > total:
         raise ToolError(f"the image has {children} processes besides root, "
-                        f"and the board's flash has {count} slots for them")
-    slot_len = total // count
+                        f"and the board's slot range is {total:#x} bytes of "
+                        f"{TEST_SLOT_LEN:#x}-byte test slots")
+    slot_len = TEST_SLOT_LEN
     root_base, root_len = arch["root_slot"]
     os.makedirs(staging, exist_ok=True)
     with open(os.path.join(staging, "image_slots.ld"), "w") as f:
@@ -21415,7 +21434,7 @@ def _check_drom(elf, name, arch):
     shoff, = struct.unpack_from("<I", data, 32)
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 46)
     names_at, = struct.unpack_from("<I", data, shoff + shentsize * shstrndx + 16)
-    first, total, _count = arch["slots"]
+    first, total = arch["slots"]
     want = arch["flash_dbus"] + first + total
     for i in range(shnum):
         sh = shoff + shentsize * i
@@ -22406,6 +22425,12 @@ def _image_description(case, arch, kernel_obj, output, flash=None,
         image["root_image"] = case["_root_image"][arch["name"]]
     if case.get("children"):
         image["children"] = list(case["_child_images"][arch["name"]])
+    if "slots" in arch:
+        kids = (len(case["children"]) if case.get("children")
+                else 1 if case.get("child_asm") else 0)
+        image["slots"] = [{"base": arch["slots"][0] + i * TEST_SLOT_LEN,
+                           "len": TEST_SLOT_LEN} for i in range(kids)]
+        image["processes"] = TEST_PROCESSES
     if needs_region_table(case):
         image["regions"] = {"flags": boot_flags(case),
                             "rows": _region_row_specs(case, arch)}
@@ -24828,8 +24853,8 @@ def _esp32s3_profile(clang, lld, blade, key, build):
                "root_slot": {"base": arch["root_slot"][0],
                              "len": arch["root_slot"][1]},
                "slots": {"base": arch["slots"][0],
-                         "len": arch["slots"][1],
-                         "count": arch["slots"][2]}},
+                         "len": arch["slots"][1]},
+               "page": arch["flash_page"]},
         blade=blade)
     profile["board_link_args"] = list(ESP32S3_BOARD_LINK_ARGS)
     hal = ESP32S3_R8_ARCH["name"] if key[3] else "xtensa-esp32s3"
@@ -24929,8 +24954,8 @@ def _esp32_profile(clang, lld, blade, key, build):
                "root_slot": {"base": arch["root_slot"][0],
                              "len": arch["root_slot"][1]},
                "slots": {"base": arch["slots"][0],
-                         "len": arch["slots"][1],
-                         "count": arch["slots"][2]}},
+                         "len": arch["slots"][1]},
+               "page": arch["flash_page"]},
         blade=blade)
     profile["board_link_args"] = list(ESP32S3_BOARD_LINK_ARGS)
     profile["hot"] = {"board": os.path.join(hal_dir, "board.toml")}
@@ -25115,7 +25140,8 @@ def _pwm_driver_plan(quota):
 RADIO_PKG = os.path.join(DRIVERS_DIR, "svc-radio-esp32s3")
 RADIO_FIXTURES = os.path.join(TESTS_DIR, "radio-link")
 # The radio is linked at scratch addresses, since nothing places it yet: a
-# 2 MiB flash slot, and a 256 KiB region in internal SRAM or, on the R8, in
+# 2 MiB flash slot (its code not moved up in it: process 0 of 1), and a
+# 256 KiB region in internal SRAM or, on the R8, in
 # its PSRAM.
 RADIO_SLOT = {"base": 0x20_0000, "len": 0x20_0000}
 RADIO_REGIONS = {"s3": 0x3FC8_0000, "r8": 0x3D00_0000}
@@ -25371,7 +25397,8 @@ def _radio_built(packager, profile, clang, lld, board_build, board):
         version=SOSIMAGE_SCHEMA_VERSION, name=role, package=RADIO_PKG,
         out=out, region={"base": RADIO_REGIONS[board],
                          "len": RADIO_REGION_LEN},
-        stack=STACK_LEN, slot=RADIO_SLOT)
+        stack=STACK_LEN, slot=RADIO_SLOT,
+        stagger={"index": 0, "processes": 1})
     path = os.path.join(out, f"{role}.process.json")
     _write_json(path, description)
     # The radio's Saw is built without `-Oz`: Blade puts each
@@ -30273,29 +30300,63 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_clean_exit": True,
         },
         {
-            # A test image with more children than the board has flash slots:
-            # the link refuses it, naming the counts.
+            # A test image whose children's slots (the runner's, one
+            # `TEST_SLOT_LEN` apiece) pass the end of the board's slot range:
+            # the link refuses it, naming the child and the range.
             "name": "too_many_children",
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "root_pkg": LAUNCH_ALL_PKG,
             "children": [CHILD_INSTANCE_PKG] * 5,
             "expect_build_error": "too_many_children has 5 processes besides "
-                                  "root, and the board's flash has 4 slots "
-                                  "for them",
+                                  "root, and child 4's slot, 0x20000 bytes "
+                                  "at 0x200000, is not inside the board's "
+                                  "slot range, 0x80000 bytes at 0x180000",
             "expect_out": [],
             "expect_clean_exit": False,
         },
         {
-            # More processes besides root than the board has flash slots:
-            # the builder refuses the description before it builds anything.
+            # More processes besides root than the board's slot range has
+            # pages, one at least to each: the builder refuses the description
+            # before it builds anything.
             "name": "too_many_processes",
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "image_file": {arch["name"]: "too_many_esp32.toml" if esp32
                            else "too_many_s3.toml"},
             "expect_build_error": ("too_many_esp32.toml" if esp32
                                    else "too_many_s3.toml")
-                                  + " has 5 processes besides root, and the "
-                                  "board's flash has 4 slots for them",
+                                  + " has 9 processes besides root, and the "
+                                  "board's slot range, 0x80000 bytes at "
+                                  "0x180000, holds 8 0x10000-byte pages, one "
+                                  "at least for each",
+            "expect_out": [],
+            "expect_clean_exit": False,
+        },
+        {
+            # Processes whose images are each within the slot range and
+            # together are not: the builder measures each, lays the slots out
+            # in order and refuses the image, naming each process with its
+            # image's bytes and slot, and the range. The images' bytes are the
+            # linker's, so the text asserted stops at the first of them.
+            "name": "slots_exceed_range",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "slots_exceed_esp32.toml" if esp32
+                           else "slots_exceed_s3.toml"},
+            "expect_build_error": " its 2 processes besides root take "
+                                  "0xa0000 bytes of flash (a ",
+            "expect_out": [],
+            "expect_clean_exit": False,
+        },
+        {
+            # A process whose image alone is more than the slot range: the
+            # builder refuses the image once it is measured, naming the
+            # process, its image's slot and the range.
+            "name": "child_beyond_range",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "child_beyond_esp32.toml" if esp32
+                           else "child_beyond_s3.toml"},
+            "expect_build_error": " bytes in a slot of 0xa0000, which the "
+                                  "board's slot range, 0x80000 bytes at "
+                                  "0x180000, cannot hold even alone",
             "expect_out": [],
             "expect_clean_exit": False,
         },

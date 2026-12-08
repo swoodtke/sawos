@@ -28,11 +28,14 @@
 //!     pool NAME region=BASE+LEN
 //!     heap PROCESS.HEAP region=BASE+LEN
 //!
-//! `slot` only on an in-place board. An image with more processes besides
-//! root than the board has slots is refused before anything is built, and a
-//! region or a pool that runs past its range once the processes are measured,
-//! naming it and the range, before the kernel is compiled. A heap's pool is
-//! placed after the image's pools, in its range (`sosimage.imagefile.bind`).
+//! `slot` only on an in-place board, where each process is linked in the flash
+//! to be measured and its slot follows from its image (`child_slots` of
+//! `sosimage.layout`). An image with more processes besides root than the
+//! board's slot range has pages is refused before anything is built, and a
+//! region or a pool that runs past its range, or slots that do, once the
+//! processes are measured, naming it and the range, before the kernel is
+//! compiled. A heap's pool is placed after the image's pools, in its range
+//! (`sosimage.imagefile.bind`).
 //! On a board that translates, a process's region and its heaps' pools are
 //! held to the space its rows have above its link address
 //! (`sosimage.layout.check_window`).
@@ -68,8 +71,9 @@ import sosimage.board.{Board, LimitsSpec, NamedCount, Span}
 import sosimage.boardcheck.{HalFacts, check_board, check_board_cache, hal_facts}
 import sosimage.build.{Linked, build_kernel, ensure_directory, link}
 import sosimage.flash.{load_segments}
-import sosimage.layout.{Ask, Placement, check_window, child_slots, choose_range,
-                        first_placement, place, ram_span, region_align}
+import sosimage.layout.{Ask, Placement, SlotAsk, Stagger, check_slot_pages, check_window,
+                        child_slots, choose_range, first_placement, place, ram_span,
+                        region_align, stagger_offset}
 import sosimage.package.{Extras, ModulePath, build_process, check_header_bands, stock_root_extras, write_input}
 import sosimage.plan.{ImagePlan, PlanSlabs, check_plan, plan_image, quota_of}
 import sosimage.declaration.{Declaration}
@@ -270,11 +274,15 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
     // Every refusal that needs no build, before anything is built.
     try refuse_console_right(&image, sawos, product)
     let count = image.processes.len()
-    var slots = Vector<Span>()
+    // On an in-place board each child is first linked in the flash from the
+    // start of the slot range, to measure it; its slot follows from the
+    // images (`child_slots`).
     var root_slot: Span? = None
+    var trial_slot: Span? = None
     if let flash = board.flash {
-        slots = try child_slots(flash.slots, flash.slot_count, count, path)
+        try check_slot_pages(flash.slots, flash.page, count, path)
         root_slot = flash.root_slot
+        trial_slot = Span(base: flash.slots.base, len: flash.base + flash.len - flash.slots.base)
     }
     let align = region_align(facts.grain, board.placement)
     let root_region = Span(base: facts.root_base, len: facts.root_top - facts.root_base)
@@ -353,19 +361,22 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
     }
 
     let root = try build_process(&profile, "root", root_dir, out,
-                                 &Placement(region: root_region, stack: stack, slot: root_slot),
+                                 &Placement(region: root_region, stack: stack, slot: root_slot,
+                                            stagger: Stagger(index: 0, processes: count + 1)),
                                  &root_extras)
 
     // Each process linked where it would go first, and measured.
     var asks = Vector<Ask>()
     var firsts = Vector<Placement>()
+    var slot_asks = Vector<SlotAsk>()
     var i = 0
     while i < count {
         let process = image.processes.get(i)!
         let range_name = try process_range(&board, &process, package_dir(process.package, sawos, product),
                                            path)
+        let stagger = Stagger(index: i + 1, processes: count + 1)
         let first = try first_placement(&board, root_region, align, stack, range_name,
-                                        slots.get(i), process.name, path, process.at)
+                                        trial_slot, stagger, process.name, path, process.at)
         borrow let x = extras[i] {
             let built = try build_process(&profile, process.name, package_dir(process.package, sawos, product),
                                           out, &first, &x)
@@ -374,6 +385,19 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
             let bytes = try ram_span(&segments, board.placement, "the process {process.name}'s image {built.elf}")
             try! asks.push(Ask(name: process.name, range: range_name, bytes: bytes, pool: false,
                                at: process.at))
+            if let flash = board.flash {
+                let offset = if board.has_cache {
+                    stagger_offset(stagger.index, stagger.processes, &board.icache)
+                } else {
+                    0
+                }
+                // The image is placed on the blob's alignment and padded to it.
+                let blob_to = blob_align(facts.grain, board.placement) as UInt64
+                let image_bytes = (try read_file(built.image)).len() as UInt64
+                try! slot_asks.push(SlotAsk(name: process.name,
+                                            bytes: (image_bytes + blob_to - 1) / blob_to * blob_to,
+                                            offset: offset))
+            }
         }
         try! firsts.push(first)
         i = i + 1
@@ -389,22 +413,33 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
     try! asks.append(&heap_asks)
     let regions = try place(&board, root_region, align, stack, &asks, path)
     try check_windows(&board, &facts, &image, &regions, &heap_bytes, path)
+    var slots = Vector<Span>()
+    if let flash = board.flash {
+        slots = try child_slots(flash.slots, flash.page, &slot_asks, path)
+    }
 
-    // Each process linked again where its region is, unless that is where it
-    // was first linked; a translated board links every image at one base.
+    // Each process linked again where its region and slot are, unless that is
+    // where it was first linked; a translated board links every image at one
+    // base.
     var children = Vector<String>()
     i = 0
     while i < count {
         let process = image.processes.get(i)!
         let region = regions.get(i)!
-        let final_ = Placement(region: region, stack: stack, slot: slots.get(i))
+        let final_ = Placement(region: region, stack: stack, slot: slots.get(i),
+                               stagger: Stagger(index: i + 1, processes: count + 1))
         let first = firsts.get(i)!
         var line = "process {process.name} region={hex(region.base)}+{hex(region.len)}"
         if let slot = final_.slot {
             line = "{line} slot={hex(slot.base)}+{hex(slot.len)}"
         }
         print(line)
-        if not board.placement.equals("translated") && region.base != first.region.base {
+        let moved = if let slot = final_.slot {
+            slot.base != first.slot!.base || slot.len != first.slot!.len
+        } else {
+            false
+        }
+        if moved || (not board.placement.equals("translated") && region.base != first.region.base) {
             borrow let x = extras[i] {
                 let _ = try build_process(&profile, process.name, package_dir(process.package, sawos, product),
                                           out, &final_, &x)
@@ -440,9 +475,10 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
         }
     }
 
-    var spec = described_spec(&image, kernel, out, root.image, move children, move rows,
-                              stated.len() > 0 || wants_blocks, move limits, move needs,
-                              profile.flash != None, facts.grain, board.placement)
+    var spec = described_spec(&image, kernel, out, root.image, move children, move slots,
+                              count + 1, move rows, stated.len() > 0 || wants_blocks,
+                              move limits, move needs, profile.flash != None, facts.grain,
+                              board.placement)
     if for_board {
         var a = 0
         while a < profile.board_link_args.len() {
@@ -524,12 +560,14 @@ public func key_line(image: &ImageFile) -> String {
 
 /// The image description `link` reads for the image `image` describes, built
 /// into `out` from the kernel object `kernel`, root's image, the children's
-/// and the region table's `rows`, with its limits when `has_limits`, which
+/// and their flash `slots`, the image's `processes` in all and the region
+/// table's `rows`, with its limits when `has_limits`, which
 /// derive from what its stock root's plan asks (`needs`), a flash image when
 /// `flash`, and each child's blob placed as a board whose grain is `grain`
 /// and whose placement is `placement` needs (`blob_align`).
 public func described_spec(image: &ImageFile, kernel: String, out: String, root_image: String,
-                           children: Vector<String>, rows: Vector<RowSpec>, has_limits: Bool,
+                           children: Vector<String>, slots: Vector<Span>, processes: Int,
+                           rows: Vector<RowSpec>, has_limits: Bool,
                            limits: ImageLimits, needs: PlanNeeds, flash: Bool, grain: UInt64,
                            placement: String) -> ImageSpec {
     var written: FlashOutput? = None
@@ -538,7 +576,8 @@ public func described_spec(image: &ImageFile, kernel: String, out: String, root_
     }
     ImageSpec(name: image.name, kernel: kernel, staging: "{out}/{image.name}.image",
               output: "{out}/{image.name}.elf", asm: "", child_asm: "",
-              root_image: root_image, children: move children, has_regions: true,
+              root_image: root_image, children: move children, slots: move slots,
+              processes: processes, has_regions: true,
               flags: if image.tick { 0 } else { BOOT_FLAG_NO_TICK }, rows: move rows,
               has_limits: has_limits, limits: move limits, needs: move needs,
               link_args: Vector<String>(),

@@ -38,7 +38,8 @@
 //!     ibus = { base = 0x4200_0000, len = 0x200_0000 }
 //!     dbus = { base = 0x3C00_0000, len = 0x200_0000 }
 //!     root-slot = { base = 0x10_0000, len = 0x8_0000 }
-//!     slots = { base = 0x18_0000, len = 0x8_0000, count = 4 }
+//!     slots = { base = 0x18_0000, len = 0x8_0000 }
+//!     page = 0x1_0000                    the flash MMU's page
 //!
 //!     [types.ns16550]                    the board inputs each instance of
 //!     inputs = ["uartpins"]              the type may fix
@@ -157,8 +158,9 @@
 //! boundary, without room for the header, or not below root's slot and the slot
 //! range, a `chip-id` over 16 bits, or a mode or speed (with the flash's
 //! length) a header has no byte for;
-//! a slot range its count does not divide, a slot range outside the flash, or
-//! root's slot and the slot range sharing flash;
+//! a `page` that is not a power of two, a slot range that is not a whole number
+//! of pages from a page, a slot range outside the flash, or root's slot and
+//! the slot range sharing flash;
 //! a type no device has; a board input named by two types; a device's input
 //! that is not one of its type's, or whose value is not a path; a register
 //! and an array of one device under one name; a register or an element
@@ -266,8 +268,9 @@ public struct BootSpec {
 }
 
 /// An in-place board's flash: the part's, the two bus windows over it,
-/// root's slot, and the slots the other processes' images take. `chip` is
-/// the part, as the flashing tool's `--chip` names it.
+/// root's slot, the range the other processes' slots divide, and the page of
+/// the flash MMU a slot is a whole number of. `chip` is the part, as the
+/// flashing tool's `--chip` names it.
 public struct FlashSpec {
     chip: String
     base: UInt64
@@ -277,7 +280,7 @@ public struct FlashSpec {
     dbus: Span
     root_slot: Span
     slots: Span
-    slot_count: Int
+    page: UInt64
 }
 
 /// A build key: a keyed module of `modules`, and the values an image may
@@ -1404,23 +1407,24 @@ func read_member(m: &TomlTable, device: String, name: String, array: Bool, len: 
 
 /// An in-place board's `[flash]`.
 func read_flash(f: &TomlTable, word: Int, file: String) -> Result<FlashSpec, BuildError> {
-    let flash_keys: Vector<String> = ["chip", "base", "len", "boot", "ibus", "dbus", "root-slot", "slots"]
+    let flash_keys: Vector<String> = ["chip", "base", "len", "boot", "ibus", "dbus", "root-slot", "slots", "page"]
     try only_keys(&f, &flash_keys, file, "[flash]")
     let chip = try text(&f, "chip", file)
     let base = try size(&f, "base", word, file, "[flash]")
     let len = try size(&f, "len", word, file, "[flash]")
     try fits_space(base, len, word, file, where_is(&f, "len"), "[flash]")
-    let ibus = try read_span(&f, "ibus", false, word, file)
-    let dbus = try read_span(&f, "dbus", false, word, file)
-    let root_slot = try read_span(&f, "root-slot", false, word, file)
-    let slots = try read_span(&f, "slots", true, word, file)
-    var slot_count = 0
-    if let s = f.table("slots") {
-        slot_count = try count(&s, "count", file, "`slots` in [flash]")
+    let ibus = try read_span(&f, "ibus", word, file)
+    let dbus = try read_span(&f, "dbus", word, file)
+    let root_slot = try read_span(&f, "root-slot", word, file)
+    let slots = try read_span(&f, "slots", word, file)
+    let page = try size(&f, "page", word, file, "[flash]")
+    if page == 0 || (page & (page - 1)) != 0 {
+        return refused(file, where_is(&f, "page"),
+                       "`page` in [flash] is {hex(page)}: the flash MMU's page is a power of two bytes")
     }
-    if slot_count == 0 || slots.len % (slot_count as UInt64) != 0 {
+    if slots.base % page != 0 || slots.len % page != 0 || slots.len == 0 {
         return refused(file, where_is(&f, "slots"),
-                       "`slots` in [flash] is {hex(slots.len)} bytes in {slot_count} slots: a slot range holds at least one slot, each the same length")
+                       "`slots` in [flash] is {hex(slots.len)} bytes at {hex(slots.base)}: a slot range is a whole number of the flash MMU's {hex(page)}-byte pages, from a page, and holds at least one")
     }
     try within_flash(root_slot, base, len, file, where_is(&f, "root-slot"), "root-slot")
     try within_flash(slots, base, len, file, where_is(&f, "slots"), "slots")
@@ -1430,7 +1434,7 @@ func read_flash(f: &TomlTable, word: Int, file: String) -> Result<FlashSpec, Bui
     }
     let boot = try read_boot(&f, len, root_slot, slots, word, file)
     return FlashSpec(chip: chip, base: base, len: len, boot: boot, ibus: ibus, dbus: dbus,
-                     root_slot: root_slot, slots: slots, slot_count: slot_count)
+                     root_slot: root_slot, slots: slots, page: page)
 }
 
 /// The bytes of an esptool image's header and of the direct-boot word, which
@@ -1507,12 +1511,12 @@ func within_flash(span: Span, base: UInt64, len: UInt64, file: String, at: TomlP
     return
 }
 
-/// The `{ base, len }` table at `key` in `[flash]`; `slots` also has `count`.
-func read_span(f: &TomlTable, key: String, counted: Bool, word: Int, file: String) -> Result<Span, BuildError> {
+/// The `{ base, len }` table at `key` in `[flash]`.
+func read_span(f: &TomlTable, key: String, word: Int, file: String) -> Result<Span, BuildError> {
     try require_table(&f, key, file)
     if let t = f.table(key) {
         let what = "`{key}` in [flash]"
-        let span_keys: Vector<String> = if counted { ["base", "len", "count"] } else { ["base", "len"] }
+        let span_keys: Vector<String> = ["base", "len"]
         try only_keys(&t, &span_keys, file, what)
         let base = try size(&t, "base", word, file, what)
         let len = try size(&t, "len", word, file, what)

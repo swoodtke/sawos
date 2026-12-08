@@ -466,13 +466,18 @@ the link is flash, at the window address of its own bytes:
 | 0x01000 | | the esptool image |
 | 0x40000 | IBUS 0x4011_0000 | `.text`, the kernel's code (`KTEXT_FLASH`) |
 | 0x100000 | DBUS 0x3F50_0000 | root's image slot |
-| 0x180000 | DBUS 0x3F58_0000 | the child slots, 128 KiB each |
+| 0x180000 | DBUS 0x3F58_0000 | the child slots, each its image's length in 64 KiB pages |
 | 0x200000 | DBUS 0x3F60_0000 | `.drom`, read-only data and the region table |
 
 `KTEXT_FLASH` is 64 KiB-aligned and leaves room for the esptool image; the
 builder refuses an image whose esptool image reaches it. A process's code
 runs in place at its slot's instruction-window address and its read-only data
-is read in place at the data-window one.
+is read in place at the data-window one. The slots divide `board.toml`'s
+`[flash] slots` range (0x18_0000 for 512 KiB) in the image's child order, each
+as long as its image rounded up to `page`, the flash MMU's 64 KiB; the board
+has no instruction cache the builder staggers for. An image whose slots do not
+fit the range is refused, naming the children, their sizes and the range
+(`tools/sosimage/src/layout.saw`).
 
 One cache serves instructions and data on each core (read `soc_caps.h`), so a
 process's rodata reads and the kernel's reads of images evict code lines; its

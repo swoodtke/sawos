@@ -3745,12 +3745,13 @@ Everything else derives from those handles.
   begins on the grain and no copied segment's row, rounded up, reaches into
   it; one that is not is `BadImage` as well, and no process is made.
 - **The build puts each resident image where it is linked.** On the
-  ESP32-S3 the board describes root's slot in flash and a range of equal
-  slots for the other processes, child i in slot i, and the build writes them
-  into the kernel's link script for each image, with the kernel's read-only
-  data behind the last of the range. A user linker script links the code at
-  its slot's
-  instruction-window address plus the length of the image's header and
+  ESP32-S3 the board describes root's slot in flash and a range for the
+  other processes' slots, and the build divides the range among an image's
+  children in order, each slot as long as its child's linked image rounded up
+  to the flash's page, and writes them into the kernel's link script for each
+  image, with the kernel's read-only data behind the end of the range. A user
+  linker script links the code at its slot's instruction-window address plus the
+  length of the image's header and
   segment table, and the read-only data directly behind the code, at the
   data-window address of the same flash bytes. The build reads each image
   back and fails when a segment's link address is not where its bytes sit in

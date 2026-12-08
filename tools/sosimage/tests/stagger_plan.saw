@@ -1,12 +1,12 @@
 // Where an image begins in its flash slot on a board whose flash code runs
-// through a cache: the offset each process's slot has, the slot that remains,
-// the slot's process, and the boards and profiles that get no offset.
+// through a cache: the offset each process has, the slot that remains, and the
+// boards and profiles that get no offset.
 
 import toml.{TomlPosition}
 import sosimage.board.{CacheSpec, Span}
 import sosimage.build.{stagger_slot}
 import sosimage.failure.{BuildError}
-import sosimage.layout.{slot_index, stagger_offset, staggered}
+import sosimage.layout.{Stagger, stagger_offset, staggered}
 import sosimage.profile.{Profile}
 
 func cache(len: UInt64, ways: UInt64, line: UInt64) -> CacheSpec {
@@ -26,22 +26,18 @@ func refusal(r: Result<Span, BuildError>) -> String {
 }
 
 
-// Root's slot and the four child slots of the S3's layout.
+// Root's slot of the S3's layout.
 func root_slot() -> Span {
     Span(base: 0x10_0000, len: 0x8_0000)
 }
 
-func child_slots_range() -> Span {
-    Span(base: 0x18_0000, len: 0x8_0000)
-}
-
-func index_of(base: UInt64, len: UInt64) -> Int? {
-    slot_index(root_slot(), child_slots_range(), 4, Span(base: base, len: len))
+func process(index: Int, of: Int) -> Stagger {
+    Stagger(index: index, processes: of)
 }
 
 func profile(hot_board: String) -> Profile {
     let hot = if hot_board.is_empty() { "" } else { ", \"hot\": \{\"board\": \"{hot_board}\"\}" }
-    let flash = "\"flash\": \{\"bytes\": 4194304, \"instruction_window\": 1107296256, \"data_window\": 1006632960, \"instruction_bytes\": 33554432, \"data_bytes\": 33554432, \"boot\": \{\"format\": \"direct\", \"magic_offset\": 1024, \"magic\": 2933589021\}, \"root_slot\": \{\"base\": 1048576, \"len\": 524288\}, \"slots\": \{\"base\": 1572864, \"len\": 524288, \"count\": 4\}\}"
+    let flash = "\"flash\": \{\"bytes\": 4194304, \"instruction_window\": 1107296256, \"data_window\": 1006632960, \"instruction_bytes\": 33554432, \"data_bytes\": 33554432, \"boot\": \{\"format\": \"direct\", \"magic_offset\": 1024, \"magic\": 2933589021\}, \"root_slot\": \{\"base\": 1048576, \"len\": 524288\}, \"slots\": \{\"base\": 1572864, \"len\": 524288\}, \"page\": 65536\}"
     try! Profile.parse("\{\"version\": 1, \"triple\": \"xtensa-esp-unknown-elf\", \"word_bytes\": 4, \"sawc\": [\"/bin/sawc\"], \"clang\": \"/bin/clang\", \"lld\": \"/bin/ld.lld\", \"cc_args\": [], \"module_paths\": [], \"native\": [], \"linker_script\": \"/s.ld\", {flash}{hot}\}", "p.json")
 }
 
@@ -81,31 +77,30 @@ func main() {
     expect(refusal(staggered(Span(base: 0x1A_0000, len: 0x640), 0x640, "client")),
            "the process client's slot is 0x640 bytes, and staggering its code in the cache moves its image up 0x640: no room is left for it")
 
-    // A slot's process: root's, and slot i's for i + 1.
-    assert(index_of(0x10_0000, 0x8_0000) == 0, "root's slot")
-    assert(index_of(0x18_0000, 0x2_0000) == 1, "slot 0 is process 1")
-    assert(index_of(0x1E_0000, 0x2_0000) == 4, "slot 3 is process 4")
-    assert(index_of(0x19_0000, 0x2_0000) == None, "between slots is no slot")
-    assert(index_of(0x20_0000, 0x2_0000) == None, "a fifth child's slot is no slot")
-
     // The profile's board decides: the S3's states a cache, so the slot
     // moves; the virt board has none, a profile with no hot board has none to
     // read.
     let on_s3 = profile("../../hal/xtensa-esp32s3/board.toml")
-    let second = try! stagger_slot(&on_s3, Span(base: 0x1A_0000, len: 0x2_0000), "client")
+    let second = try! stagger_slot(&on_s3, Span(base: 0x1A_0000, len: 0x2_0000), &process(2, 5), "client")
     assert(second.base == 0x1A_0000 + 0x640 && second.len == 0x2_0000 - 0x640,
-           "slot 1 is process 2: 50 lines up, of 25 lines a process on five")
-    let first = try! stagger_slot(&on_s3, Span(base: 0x18_0000, len: 0x2_0000), "server")
-    assert(first.base == 0x18_0000 + 0x320, "slot 0 is process 1: 25 lines up")
-    let roots = try! stagger_slot(&on_s3, root_slot(), "root")
+           "process 2 of five: 50 lines up, of 25 lines a process")
+    let first = try! stagger_slot(&on_s3, Span(base: 0x18_0000, len: 0x2_0000), &process(1, 5), "server")
+    assert(first.base == 0x18_0000 + 0x320, "process 1 of five: 25 lines up")
+    // The offset follows the image's process count, and not the slot's place.
+    let of_three = try! stagger_slot(&on_s3, Span(base: 0x18_0000, len: 0x1_0000), &process(1, 3), "server")
+    assert(of_three.base == 0x18_0000 + 42 * 32 && of_three.len == 0x1_0000 - 42 * 32,
+           "process 1 of three: 42 lines up")
+    let last = try! stagger_slot(&on_s3, Span(base: 0x27_0000, len: 0x2_0000), &process(6, 7), "child5")
+    assert(last.base == 0x27_0000 + 6 * 18 * 32, "process 6 of seven: 18 lines apiece")
+    let roots = try! stagger_slot(&on_s3, root_slot(), &process(0, 5), "root")
     assert(roots.base == 0x10_0000 && roots.len == 0x8_0000, "root is not moved")
     let flat = profile("../../hal/riscv32/board.toml")
-    let same = try! stagger_slot(&flat, Span(base: 0x1A_0000, len: 0x2_0000), "client")
+    let same = try! stagger_slot(&flat, Span(base: 0x1A_0000, len: 0x2_0000), &process(2, 5), "client")
     assert(same.base == 0x1A_0000 && same.len == 0x2_0000, "a board with no cache moves nothing")
     let unhot = profile("")
-    let kept = try! stagger_slot(&unhot, Span(base: 0x1A_0000, len: 0x2_0000), "client")
+    let kept = try! stagger_slot(&unhot, Span(base: 0x1A_0000, len: 0x2_0000), &process(2, 5), "client")
     assert(kept.base == 0x1A_0000 && kept.len == 0x2_0000, "a profile with no hot board moves nothing")
-    // A span that is no slot is left for the placement's own checks.
-    let fifth = try! stagger_slot(&on_s3, Span(base: 0x20_0000, len: 0x2_0000), "child4")
-    assert(fifth.base == 0x20_0000 && fifth.len == 0x2_0000, "a fifth child's slot is returned as it is")
+    // A slot the offset leaves nothing of is refused.
+    expect(refusal(stagger_slot(&on_s3, Span(base: 0x18_0000, len: 0x320), &process(1, 5), "tiny")),
+           "the process tiny's slot is 0x320 bytes, and staggering its code in the cache moves its image up 0x320: no room is left for it")
 }

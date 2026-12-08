@@ -2370,8 +2370,8 @@ flash (offset, instruction window, data window)
 0x00_0000  0x4200_0000  0x3C00_0000  the kernel: magic, entry, code, the
                                      load images of the vectors and .data
 0x10_0000  0x4210_0000  0x3C10_0000  root's image slot (512 KiB)
-0x18_0000  0x4218_0000  0x3C18_0000  child 0's image slot (128 KiB)
-0x1A_0000  0x421A_0000  0x3C1A_0000  child 1's, then 2's and 3's
+0x18_0000  0x4218_0000  0x3C18_0000  child 0's image slot, then each
+                                     child's after it, to the range's end
 0x20_0000  0x4220_0000  0x3C20_0000  the kernel's .rodata, the region table
 
 RAM
@@ -2382,29 +2382,38 @@ DRAM 0x3FCB_0000 - 0x3FCC_7FFF  root's region: writable data + arena, the
 DRAM 0x3FCC_8000 - ...          the other processes' regions, the same shape
 ```
 
-A slot is one of the `count` equal parts of the board's slot range
-(`board.toml`'s `[flash] slots`), and child i of an image takes slot i, so an
-image has at most `count` processes besides root; the builder refuses one with
-more. The image builder writes the slots for each image into the
-`image_slots.ld` the kernel's script INCLUDEs (`tools/sosimage/src/layout.saw`).
-The kernel's read-only data begins at the end of the slot range, behind every
-slot, so it lies at one offset whatever an image's process count, and a slot
-an image does not use is erased flash.
+The board states a range of slots (`board.toml`'s `[flash] slots`, from
+0x18_0000 for 512 KiB) and the flash MMU's page (`page`, 64 KiB), and the
+builder divides the range among an image's children, child i's slot following
+child i - 1's. A slot is as long as the child's linked image and its stagger
+(below), rounded up to the page, so it is a whole number of pages from a page,
+and an image has as many processes besides root as their images allow. The
+builder refuses an image whose slots do not fit the range, naming each child
+with its image's bytes and its slot, and the range, and a child whose slot is
+more than the range alone. For a described image it links each child once in
+the flash from the range's base to measure it, then again where its slot is;
+a test image's slots are the runner's (`TEST_SLOT_LEN`, 128 KiB apiece) and
+are held to the range and the page. The image builder writes the slots for
+each image into the `image_slots.ld` the kernel's script INCLUDEs
+(`tools/sosimage/src/layout.saw`). The kernel's read-only data begins at the
+end of the slot range, behind every slot, so it lies at one offset whatever an
+image's processes, and flash an image does not use is erased flash.
 
-An image does not begin at its slot's base. The slots are 128 KiB-aligned, so
-images at the slots' bases would put the same function of two processes (the
+An image does not begin at its slot's base. Slots are page-aligned, so images
+at the slots' bases would put the same function of two processes (the
 `memcpy` both link) at one offset in a cache way, and so in one set of the
 instruction cache (§14j: 4 KiB a way, 128 sets). The image builder moves each
 image up in its slot by `stagger_offset` (`tools/sosimage/src/layout.saw`):
-process `p`, root being 0 and slot `i` being process `i + 1`, begins `p * k`
-cache lines in, where `k` is a way's lines over the board's slots plus one
-(25 lines, 800 bytes, on this board), read from `[cache.icache]`. The process
-is linked for the slot that remains, `SOS_SLOT_BASE` and `SOS_SLOT_LEN` of its
-script, and the kernel's section for the image begins there, so the loader
-finds the header at the moved address. The offset depends on the slot, not on
-how many processes the image has, so adding a process moves no other. An image
-that no longer fits what remains of its slot is refused, naming the process
-and its size. A board with no `[cache.icache]` moves nothing.
+process `p`, root being 0 and child `i` being process `i + 1`, begins `p * k`
+cache lines in, where `k` is a way's lines over the image's processes, root
+and its children (25 lines, 800 bytes, for an image of four children), read
+from `[cache.icache]`. The process is linked for the slot that remains,
+`SOS_SLOT_BASE` and `SOS_SLOT_LEN` of its script, and the kernel's section for
+the image begins there, so the loader finds the header at the moved address.
+The offsets follow the image's process count, so adding a process moves the
+others' images in their slots. An image that no longer fits what remains of
+its slot is refused, naming the process and its size. A board with no
+`[cache.icache]` moves nothing.
 
 A process's region is the RAM it takes: on this board, where code and
 read-only data stay in flash, its writable segment (`.data`, `.bss`, the
