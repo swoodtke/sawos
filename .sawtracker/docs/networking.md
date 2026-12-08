@@ -1,4 +1,4 @@
-# SO-103: networking on the ESP32-S3 (design, revision 4)
+# SO-103: networking on the ESP32-S3 (design, revision 5)
 
 Scope: an architecture for networking in sawos (processes, what each holds,
 the protocols between them), and what it takes to wrap Espressif's closed
@@ -111,9 +111,11 @@ condition                       state             what the radio gets
    and on its own core: with every radio thread on core 0 (rule 4.5) no
    radio thread runs while another holds a section, and a radio thread woken
    above another process's running thread pulls the holder ahead of that
-   thread (probed, §4.3.2). What it does not bound is the section's own
-   length while no radio thread waits on it; §4.3.2 prices the fixes and
-   question 1 asks the owner to choose.
+   thread (probed, §4.3.2). The section's own length while no radio thread
+   waits on it is bounded by the radio's band map, which the owner ruled
+   (§4.3.2, fix 4): every band a radio thread holds a section in sits above
+   every other process's levels, so no other process's thread preempts a
+   holder.
 3. **The clock: done, with one item open.** Requirement 4.3's items are met
    by the `pll160` and `pll240` keys and the flash keys (§4.5), measured on
    the part (ABI.md §14h), but the switch leaves the ROM's delay rate at the
@@ -143,7 +145,8 @@ condition                       state             what the radio gets
 - **The ROM's delay rate and its prints:** the ROM's radio code times its
   waits by a variable the clock switch leaves at the boot rate, and prints
   straight to UART0 (K9, §4.7).
-- **A section stretched by other processes** (§4.3.2): question 1.
+- **A section stretched by other processes** (§4.3.2): ruled, fix 4, the
+  radio's band map above every other process (K10).
 - **Interrupt delivery on the part is unmeasured.** The latency record
   exists; nothing has read it on silicon. An IPC round trip, four traps, cost
   about 100,000 cycles warm at 240 MHz before SO-199 (SO-197's board table),
@@ -712,14 +715,41 @@ root's main thread share the serve thread's level (2).
    The bound the design would accept: a handler's delivery is the kernel's
    delivery plus the holder's remaining section (shown above); a section's
    own length is what B4 prints, with no other process's work in it only
-   under fix 1 or 2.
+   under fix 1, 2 or 4.
+4. **Rank the radio above every other process with its band map** (no
+   kernel change; the owner's proposal). A section is stretched only by a
+   thread of another process above or beside the holder's level, so a band
+   map (spec §7) that puts every band a radio thread holds a section in
+   above every other process's levels leaves none. The radio keeps its
+   eight bands and R2a's assignment of them (a Wi-Fi task at `Normal` or
+   `High`, the timer thread at `Rt0`, a BLE task at `Rt1`, the interrupt
+   threads at `Rt2` and `Rt3`); its map is
 
-**Recommendation: 1 and 3,** with 2 as the named fallback for an image that
-cannot give the radio a core. Fix 1 needs no kernel change, gives requirement
-4.1 item 3 in full on the radio's core, and removes the other processes'
-load from the radio's core too; its cost is a cross-core wake on each other
-device's interrupt. Question 1 asks the owner. The `between` round joins the
-gate either way (K10).
+   ```
+   band     Background  Low  Normal  High  Rt0  Rt1  Rt2  Rt3
+   level         0       1     5      6     6    6    7    7
+   ```
+
+   Every other process stays at level 4 or below but root's watchdog
+   (`Rt1`, 5), which ties with the radio's `Normal` tasks: a wake at the
+   running level never preempts, so the watchdog runs only at a slice's
+   end, for its check. Costs: the radio's `High` tasks, its timer thread and
+   its BLE tasks share level 6 and take turns rather than order strictly
+   (IDF puts them at 22 to 23 of 25, close already, and B4 shows it if it
+   matters); the radio's long work (WPA2 key derivation, PHY calibration)
+   holds core 0 for its length, while the other processes run on core 1.
+   Device lines are taken on core 0 alone, and a thread woken there that may
+   run on core 1 is rescheduled to it [read
+   hal/xtensa-esp32s3/kernel/lib.saw:1238-1261; `s3_core_irq` holds a thread
+   on core 1 taking UART0's fires], so the box image grants the other
+   processes core 1 as well (K10). Needs, all in the builder: a declaration
+   that states an explicit band map (today `bands` is `"simple"` or
+   `"full"`), carried into the plan for root's existing `BandMap`; and a
+   refusal of an image in which another process reaches the radio's lowest
+   section-holding level, with a case that goes red without it.
+
+**Ruled (revision 5): fix 4 with fix 3.** Fixes 1 and 2 are not taken. The
+`between` round joins the gate (K10).
 
 ### 4.4 The radio process's own numbers
 
@@ -1161,8 +1191,9 @@ and SYSTEM need no `shared` key. The two-line device should take the shape
 SO-171's device objects settle on, if that design lands first.
 
 **The radio's declaration** names each window type, the four lines, its
-pool's memory record, three `serve` records, `ram = "fast"`, `bands =
-"full"`, `cores = [0]`, the quotas and `[ceilings]` of §4.4, and its build
+pool's memory record, three `serve` records, `ram = "fast"`, the band map
+of §4.3.2's fix 4, `cores = [0]`, the quotas and `[ceilings]` of §4.4, and its
+build
 inputs, `radioconfig` and `wificred` (§5.8). **The image**, sketched:
 
 ```toml
@@ -1194,8 +1225,8 @@ name = "net"
 package = "sawos:drivers/svc-net"
 ram = "psram"
 clients = { netdev = "radio.netdev" }
-cores = [1]                 # K10, if question 1 takes fix 1: every process
-                            # but the radio and root names core 1
+cores = [0, 1]              # K10: the image grants every process but the
+                            # radio both cores (§4.3.2, fix 4)
 ```
 
 ### 5.6 What this asks of other work
@@ -1220,9 +1251,11 @@ cores = [1]                 # K10, if question 1 takes fix 1: every process
    (an N8R8 module is 8 MiB by its name, UNVERIFIED on the owner's part).
 3. **K8** (HAL and builder): root's region from root's need (§4.6.2).
 4. **K9** (HAL): the S3's clock keys write the ROM's delay rate (§4.5).
-5. **K10** (builder, root, a case), if question 1 takes fix 1: an image
-   places a process on cores; root starts its watchdog on its last core;
-   the `between` round joins the `section` case.
+5. **K10** (builder, cases): a declaration states an explicit band map,
+   carried into the plan; the builder refuses an image in which another
+   process reaches the radio's lowest section-holding level; an image grants
+   a process cores; the `between` round joins the `section` case
+   (§4.3.2, fix 4).
 6. **SO-155** (open): a stack length per process.
 7. **The archives and ROM scripts** reach the build through a pin and a
    cache (§10.4). Blade links a package's prebuilt archives into an image
@@ -1425,7 +1458,7 @@ and the SIG's listing rules for a host of our own.
    comes first (the owner's ruling), then an upcall path.
 2. **The libraries tolerate the section in place of masking**, on one core
    (rule 4.5), with the section's length either free of other processes'
-   work (fix 1 or 2 of §4.3.2) or measured and accepted (fix 3).
+   work (fix 4 of §4.3.2) and measured (fix 3).
 3. **The task order the bands give suits the libraries.** R2 logs the
    requested priorities; B4 runs under them.
 4. **`ld.lld` resolves the ROM scripts as GNU ld does.** R1 compares once.
@@ -1471,10 +1504,11 @@ K8  S  root's region from root's need on the S3 boards (HAL and builder);
        needed for both radios beside the box, not for the radio's stages.
 K9  S  the S3's clock keys write the ROM's ticks per microsecond at the
        switch (§4.5 item 7); ABI.md §14b's X1 and Q6 rows follow.
-K10 S  if question 1 takes fix 1: an image places a process on cores (the
-       builder, into the plan), root's watchdog on its last core, and the
-       `between` round in the `section` case on every profile. The round
-       joins the gate whichever fix is taken.
+K10 S  the radio's band map (§4.3.2, fix 4): an explicit band map in a
+       declaration, carried into the plan; the builder's refusal of an image
+       in which another process reaches the radio's lowest section-holding
+       level; an image's cores for a process; and the `between` round in
+       the `section` case on every profile.
 L0  S  interrupt latency and the inversion shape on the part (§7.3), with
        the windowed and FP cases.
 ```
@@ -1680,7 +1714,7 @@ glue calls the library's digest checks (R2), the slot (K7).
 
 ### 10.5 Dependencies, in order
 
-Now, two at a time: A5d, A7a, K5, K7, K8, K9, K10 (after question 1), L0, R1
+Now, two at a time: A5d, A7a, K5, K7, K8, K9, K10, L0, R1
 and R5k. Then: A7b after A7a; R2a and R2b after R1; R2c after R2a and K5;
 R5a after R2a and R2b, R5b after R5a; R3 after R2a, R2b, K5, K7 and K9; R4
 after R2c, R3 and L0, and after the trap path if L0's worst delivery is over
@@ -1733,7 +1767,7 @@ measured size first).
     one (§10.4).
 13. lwIP or NimBLE as the plan (kept as fallbacks); the C6 first.
 
-### 11.2 The owner's rulings, and the question open
+### 11.2 The owner's rulings
 
 **Ruled on revision 3:**
 
@@ -1744,35 +1778,12 @@ measured size first).
 - **The trap path:** worked on before R4 if L0's worst delivery at 240 MHz
   is over about 200 µs.
 
-**Open:**
+**Ruled on revision 5:**
 
-1. **A held section and other processes (§4.3.2).** A radio thread inside a
-   section can be preempted by another process's thread above its level on
-   core 0, so the section can last longer than the libraries' own code; a
-   radio thread woken above that thread still pulls the holder ahead of it
-   (probed), so a handler does not wait for another process's work below its
-   own level. Which fix?
-   - **(1) Give the radio core 0:** every other process's threads on core 1,
-     placed by the image, root's watchdog on core 1 (K10, small, no kernel
-     change). The UART driver's and the GPIO driver's interrupts then wake
-     their threads across cores, one more cross-core signal and trap each,
-     believed near 100 µs at 240 MHz; nothing is lost at the console's
-     rates. The watchdog is unchanged in effect. BLE and Wi-Fi share core 0
-     with nothing but root's parked main thread and the kernel.
-   - **(2) A real ceiling in the kernel:** a section registered as a ceiling
-     ranks its holder at its process's cap. A medium kernel unit with a
-     design note, changing SO-148's ruled section; on the radio's core the
-     UART driver and the watchdog wait for each radio section; a process
-     wedged in such a section starves every lower process on its core.
-   - **(3) Measure only:** L0 and B4 print the section lengths and the
-     latencies, and the design accepts the measured numbers.
-   Recommended: **(1) with (3)**, keeping (2) as the fallback for an image
-   that cannot give the radio a core. It gives requirement 4.1 item 3 on the
-   radio's core with no kernel change, takes the other processes' load off
-   the radio's core as well, and costs a cross-core wake per other device's
-   interrupt. R2c and R4 then depend on K10; under (2) they would depend on a
-   kernel unit and its design; under (3) alone, B4's numbers decide whether
-   BLE (Track B) may start.
+- **A held section and other processes (§4.3.2):** fix 4, the radio's band
+  map above every other process's levels, with fix 3's measurements; root's
+  watchdog ties with the radio's `Normal` tasks. Fixes 1 (the radio alone on
+  core 0) and 2 (a kernel ceiling) are not taken. R2c and R4 depend on K10.
 
 ### 11.3 What was checked, how
 
