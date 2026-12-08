@@ -757,25 +757,24 @@ are small: one `timer_now_ns` 135 cycles (its T0UPDATE handshake 57, one poll),
 `lead_cycles` 38 and `arm` 71, a few hundred cycles together. `ns_to_counts`
 timed 33 there, but that copy's input was a constant the compiler folded.
 
-The rest of the warm call was the 64-bit division in `ns_to_counts`: the
+The rest of the warm call is the 64-bit division in `ns_to_counts`: the
 deadline in nanoseconds over `NS_PER_COUNT`. The compiler cannot fold it for a
-variable deadline, and it becomes `__udivdi3`, which the runtime does as
-`std.builtins.integer.divided`, a loop of 64 shift-and-subtract steps of about
-forty instructions each (the disassembly of `timer_set_deadline_ns` shows
-`callx0` to `__udivdi3` with `movi.n a4, 50`, and `divided` begins its loop at
-`movi.n a10, 64`). That is some 2,700 instructions; on the part the call's
-`counts` stage, the division, took about 3,830 of the call's 4,115 warm cycles,
-at `rom` and at `pll80` alike, and being instructions it costs the same at every
-clock key (E10). No wait on the bus or the latch is in it. The HAL's own
-functions stamped behind the `stamps` profile key (`timer_arm_stamps`, which
-reads CCOUNT at each stage of `timer_set_deadline_ns` and TIMG0's count outside
-them) show it on the emulator's instruction-counted clock: the call's `counts`
-stage was 3,500 cycles of a 3,690 total, `now` 55, `lead` 13, `arm` 100. The
-division is now `divide_by_digit`, a long division in 16-bit digits that uses
-the core's 32-bit divide (`NS_PER_COUNT` is held under 65,536 by a
-`static_assert`), and the stage is 164 cycles under the same clock. On the part
-the stage is about 210 cycles and the whole call about 498, warm, at `rom` and
-at `pll80` (`timer_arm_stamps`); `timer_counts` holds its rounding to the 64-bit
+variable deadline, and it becomes `__udivdi3`, which the runtime does a word at
+a time over the core's 32-bit divide (a divisor under 65,536 in 16-bit digits).
+A helper that divides one bit at a time, 64 shift-and-subtract steps of about
+forty instructions, costs the `counts` stage about 3,830 of the call's 4,115
+warm cycles on the part, at `rom` and at `pll80` alike (instructions cost the
+same at every clock key, E10). No wait on the bus or the latch is in the
+stage. The HAL's own functions stamped behind the `stamps` profile key
+(`timer_arm_stamps`, which reads CCOUNT at each stage of
+`timer_set_deadline_ns` and TIMG0's count outside them) show the stages: on
+the emulator's instruction-counted clock `counts` 93 of a 277 total, `now` 55,
+`lead` 13, `arm` 100. On the part, warm calls (1 to 5) measure `counts` 139 and
+a total of 426; a long division written out in 16-bit digits over the same
+divide measured 207 to 212 and 496 to 501, so the helper is used. The first
+call, cold, fetches the helper's code from flash: `counts` 4,866 with the
+helper, 2,100 with the written-out division; that is paid once, and the warm
+figure is what each tick pays. `timer_counts` holds its rounding to the 64-bit
 division's over the rule's edges and pseudo-random times. The rounding's sum
 adds the count's length less one, so a deadline of exactly `UInt64.max - 49` ns,
 which the saturating guard passes, no longer overflows it. A deadline nearer
