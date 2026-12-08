@@ -161,6 +161,8 @@ unsafe static var ATTEMPTS: [UInt; 2] = [0; 2]
 unsafe static var SECTION_TOTAL: [UInt; 64] = [0; 64]
 unsafe static var SECTION_REST: [UInt; 64] = [0; 64]
 unsafe static var SECTIONS: UInt = 0
+/// How many times a counter read came back below an earlier one.
+unsafe static var BACKWARDS: UInt = 0
 
 unsafe static var SORT: [UInt; 64] = [0; 64]
 
@@ -380,7 +382,7 @@ func run(img: &Memory, ram: &Memory, pool: &Pool) unsafe -> Result<Void, SosStat
     let per_ms = if c1 > c0 { (c1 - c0) as UInt64 * 1_000_000 / (t1 - t0) } else { 0 }
     let rate = if per_ms >= RATE_LOW && per_ms <= RATE_HIGH { "counter ok" } else { "counter WRONG rate" }
     print("SOS irqlat: line {} bound; the counter reads {} then {}: {} ticks in {} ns, {} per ms against 20000 expected: {}",
-          TIMG1_LINE, c0, c1, c1 - c0, t1 - t0, per_ms, rate)
+          TIMG1_LINE, c0, c1, since(c1, c0), t1 - t0, per_ms, rate)
     for round in 0..2 {
         DONE = 0
         let l = try sosmain.context().process().thread_create(
@@ -402,6 +404,7 @@ func run(img: &Memory, ram: &Memory, pool: &Pool) unsafe -> Result<Void, SosStat
     let status = try child.get_status()
     print("SOS irqlat: spinner ended status={}", status)
     print("SOS irqlat: stale latches={}", STALE_LATCHES)
+    print("SOS irqlat: reads out of order={}", BACKWARDS)
     return
 }
 
@@ -537,11 +540,22 @@ func holder_body() unsafe sync {
         WORKED += 1
         Section.leave()
         if SECTIONS < 64 {
-            SECTION_TOTAL[SECTIONS as Int] = t2 - t0
-            SECTION_REST[SECTIONS as Int] = t2 - t1
+            SECTION_TOTAL[SECTIONS as Int] = since(t2, t0)
+            SECTION_REST[SECTIONS as Int] = since(t2, t1)
             SECTIONS += 1
         }
     }
+}
+
+/// The ticks from `earlier` to `later`, two counter reads. Under the
+/// emulator a loaded host can hand back reads out of order; such a pair is
+/// counted in `BACKWARDS` and gives 0 rather than an underflow.
+func since(later: UInt, earlier: UInt) unsafe -> UInt {
+    if later < earlier {
+        BACKWARDS += 1
+        return 0
+    }
+    later - earlier
 }
 
 func ns(t: UInt) -> UInt {

@@ -731,6 +731,7 @@ SOS irqlat: held section 0 total_ticks=... total_ns=... after_ticks=... after_ns
 ...
 SOS irqlat: spinner ended status=196617
 SOS irqlat: stale latches=...
+SOS irqlat: reads out of order=...
 SOS irqlat: done
 SOS-S3: halt pass
 ```
@@ -740,7 +741,10 @@ as armed, the group's raw and masked interrupt once the counter is 100 us
 past it, and the status as L wakes and after its clear. `stale latches` counts
 the counter reads that came back equal to the one before and were latched
 again (`ticks_now`); a count near the number of reads means the latch is not
-taking at all.
+taking at all. `reads out of order` counts the pairs of counter reads that
+came back with the later below the earlier, which a loaded host can cause
+under the emulator; such a pair is recorded as 0 rather than stopping the
+program.
 
 Send the whole capture. Read it as the figures the radio's decision rests on:
 the `free` worst `ns` is the delivery of a line to a thread above a spinning
