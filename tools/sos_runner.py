@@ -1493,6 +1493,34 @@ CORE_CASES_S3 = [
     "core_lock_churn", "core_section", "core_lock", "pktring",
 ]
 
+# The images `--emit-set l0` writes for the part, as (case, clock key, flash
+# key): the interrupt latency and inversion measurement at the fast keys, and
+# the windowed and floating-point cases at the ROM's keys, which a first run
+# of them on the part should not mix with a clock switch. The windowed ones
+# cover each hardware path once: overflow and underflow at every call size, a
+# system call deep in a chain, `movsp`, the Alloca exception, threads crossing
+# by tick mid-chain (`windowed_process`, `windowed_alloca`), windowed Saw
+# (`windowed_saw_threads`), a fault taken deep in windowed code
+# (`windowed_saw_fault`), and a spill and a fill that fault through the
+# call12 handlers, which move the window furthest (`windowed_spill_fault12`,
+# `windowed_fill_fault12`; the call4 and call8 handlers are the emulator's).
+# The floating-point ones cover the first-use trap and a thread's own state
+# across tick switches (`s3_fp_threads`), another process never seeing it
+# (`s3_fp_leak`) and a thread that clears CPENABLE (`s3_fp_cpenable_cleared`).
+L0_IMAGES = [
+    ("irq_latency", "pll240", "qio80"),
+    ("windowed_process", None, None),
+    ("windowed_alloca", None, None),
+    ("windowed_saw_threads", None, None),
+    ("windowed_saw_fault", None, None),
+    ("windowed_spill_fault12", None, None),
+    ("windowed_fill_fault12", None, None),
+    ("s3_fp_threads", None, None),
+    ("s3_fp_leak", None, None),
+    ("s3_fp_cpenable_cleared", None, None),
+]
+EMIT_SETS = {"l0": L0_IMAGES}
+
 # The stores of the ESP32's entropy window, as (address, value) in ESP-IDF
 # v5.4.1's order (components/bootloader_support/src/bootloader_random_esp32.c,
 # the bootloader build's branches), the source line of each beside it. The
@@ -29701,6 +29729,34 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_clean_exit": True,
         },
         {
+            # Interrupt latency and the inversion shape: timer group 1's
+            # timer 0 alarm, a level line, bound to a thread at `Rt2` while a
+            # thread of a child spins at `Rt0`; then the same with a holder
+            # of root's own at `High` inside its section, which the scheduler
+            # runs in the line thread's place until it leaves
+            # (`tests/irq-latency` says what each fire measures). Every
+            # number is printed for a reader and none is matched, the
+            # counter's rate against the kernel's clock included (two host
+            # clocks, which a loaded host skews); the lines below are the
+            # order a capture shows.
+            "name": "irq_latency",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": os.path.join(TESTS_DIR, "irq-latency"),
+            "children": [os.path.join(TESTS_DIR, "irq-latency-spin")],
+            "pool": True,
+            "devices": ["TIMG1", "SYSTEM"],
+            "expect_out": ["{banner}",
+                           "SOS irqlat: line 53 bound;",
+                           "SOS irqlat: free fire 0 ticks=",
+                           "SOS irqlat: free attempts=",
+                           "SOS irqlat: held fire 0 ticks=",
+                           "SOS irqlat: held attempts=",
+                           "SOS irqlat: held section 0 total_ticks=",
+                           "SOS irqlat: spinner ended status=196617\n",
+                           "SOS irqlat: done\n"],
+            "expect_clean_exit": True,
+        },
+        {
             # Board stage C1 (ABI.md §21): core 1's handover state and what
             # the caches' mode setting did to its buses, printed after it
             # comes up (`core1_handover.saw`), then `core_place`'s children,
@@ -33938,7 +33994,34 @@ def main():
                              "the board's default (`core`), `none`, `all`, or "
                              "groups of kernel/hot.txt joined by `-` "
                              "(hal/xtensa-esp32s3/ABI.md §14j)")
+    parser.add_argument("--emit-set", metavar="NAME", choices=sorted(EMIT_SETS),
+                        help="with --board esp32s3: build every image of the "
+                             "named set (`EMIT_SETS`) into --out-dir, each at "
+                             "its own keys, with a SHA256SUMS file beside "
+                             "them, and run nothing")
+    parser.add_argument("--out-dir", metavar="DIR",
+                        help="where --emit-set writes its images")
     args = parser.parse_args()
+
+    if args.emit_set is not None:
+        if args.board != "esp32s3" or args.out_dir is None:
+            print(f"{RED}--emit-set needs --board esp32s3 and --out-dir "
+                  f"DIR{RESET}", file=sys.stderr)
+            sys.exit(2)
+        os.makedirs(args.out_dir, exist_ok=True)
+        jobs = args.jobs if args.jobs is not None else _default_jobs()
+        sums = []
+        for name, clock, flash in EMIT_SETS[args.emit_set]:
+            path = os.path.join(args.out_dir, f"{name}.bin")
+            status = _xtensa_smoke(args.board, [name], name, path, clock,
+                                   flash, None, None, None, False,
+                                   1 if _python_builder() else jobs)
+            if status != 0:
+                sys.exit(status)
+            sums.append(f"{_file_sha256(path)}  {name}.bin\n")
+        with open(os.path.join(args.out_dir, "SHA256SUMS"), "w") as f:
+            f.writelines(sums)
+        sys.exit(0)
 
     if args.full and args.board == "esp32c3":
         print(f"{RED}--full has no meaning for --board esp32c3{RESET}",

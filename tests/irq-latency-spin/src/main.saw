@@ -1,0 +1,84 @@
+// The other process's thread of `irq-latency`: parks on an Event, and each
+// time it is signalled spins at `Rt0` until its launcher releases it.
+//
+// The launcher and this process share one page of a pool. Word 0 is `spun`,
+// which the spinner sets to the release count plus one when it begins to spin
+// against that count, so it is current only while the launcher's count has not
+// moved; word 1 is `release`, a count the launcher raises to end a spin. The
+// spinner never stores to a device and makes no call while it spins.
+
+import sos.{BootSet, Event, Priority, SosStatus, Waiter}
+import sosmain
+
+static TAG_GO: UInt = 41
+static TAG_ADDR: UInt = 44
+static KEY_EVENT: UInt = 7
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// What the spinning thread is handed: the Waiter it parks on and the Event
+/// the Waiter is attached to, by address, and the shared page.
+struct SpinArgs {
+    waiter: UInt,
+    go: UInt,
+    page: UInt,
+}
+
+func main() unsafe -> Result<Int, SosStatus> {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_GO) else {
+        panic("SOS irqspin: no record under tag {}", TAG_GO)
+    }
+    guard var go = record.take_event() else {
+        panic("SOS irqspin: the record under tag {} is no Event", TAG_GO)
+    }
+    guard var arec = set.take(TAG_ADDR) else {
+        panic("SOS irqspin: no record under tag {}", TAG_ADDR)
+    }
+    guard let addr = arec.take_event() else {
+        panic("SOS irqspin: the record under tag {} is no Event", TAG_ADDR)
+    }
+    let page = try addr.receive()
+    var waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &go, key: KEY_EVENT)
+    var args = SpinArgs(
+        waiter: ((&var waiter) as UnsafePointer<Waiter>) as UInt,
+        go: ((&var go) as UnsafePointer<Event>) as UInt,
+        page: page)
+    let t = try sosmain.context().process().thread_create(
+        run: spin, arg: ((&var args) as UnsafePointer<SpinArgs>) as UInt,
+        stack_top: top())
+    try t.start(band: Priority.Rt0)
+    let _ = try t.join()
+    return 0
+}
+
+func spin(at: UInt) sync -> UInt {
+    spin_body(at)
+    0
+}
+
+func spin_body(at: UInt) unsafe sync {
+    let args = (at as UnsafePointer<SpinArgs>)[0]
+    let waiter = args.waiter as UnsafePointer<Waiter>
+    let go = args.go as UnsafePointer<Event>
+    let spun = UnsafeMemory<UInt32, Device>(args.page)
+    let release = UnsafeMemory<UInt32, Device>(args.page + 4)
+    while {
+        let _ = try waiter[0].wait() catch {
+            panic("SOS irqspin: the wait was refused: {}", error)
+        }
+        let _ = try go[0].receive() catch {
+            panic("SOS irqspin: the receive was refused: {}", error)
+        }
+        let seen = release.read()
+        spun.write(seen + 1)
+        while release.read() == seen { }
+    }
+}

@@ -1,0 +1,626 @@
+// Interrupt latency and the inversion shape, on the ESP32-S3's timer group 1.
+//
+// The line is timer group 1's timer 0, a level interrupt on matrix source
+// `TIMG1_LINE`. Root arms its alarm a fixed count of timer ticks ahead and
+// binds the line to a thread at `Rt2`, L. The timer runs from the crystal
+// (40 MHz) through a divider of two, so a tick is 50 ns whatever the CPU's
+// clock is, and the alarm is a point on a clock the CPU's does not drive.
+//
+// One fire is measured twice:
+//   ticks   from the counter reaching the alarm to the counter L reads when
+//           its wait has returned and it has run in user mode: the line's
+//           assertion, the trap, the kernel's delivery, the wake, the switch
+//           to L and the return from the wait. Printed as `ticks` and `ns`.
+//   kernel  `Interrupt.latency`'s record for the fire: the kernel's claim to
+//           the first return to user mode of the thread it was delivered to.
+//           Printed as `kernel_ns`. It leaves out the hardware's part, and
+//           `ticks` includes it.
+//
+// Two rounds, each of `SAMPLES` fires that found the shape they are for:
+//
+//   free      another process's thread S spins at `Rt0` (level 4); L is above
+//             it at level 6. L signals S awake, arms the alarm and parks.
+//   held      as `free`, with H, a thread of root's own at `High` (level 3),
+//             inside its section: H enters, signals S awake, which preempts it
+//             (another process is never held back), and S spins. The fire
+//             wakes L, a sibling of H, and the scheduler runs H in L's place
+//             until H leaves; H spends `WORK` loop turns before it leaves.
+//             The latency is the free round's plus H's remainder. H counts
+//             its loops' work, and a fire whose L found the loop's work done
+//             was held back by the section (`displaced=1`). H's `held
+//             section` lines give each loop's length from enter to leave
+//             (`total`, which holds the wait for the fire) and from the
+//             return of its signal to the leave (`after`).
+//
+// A fire counts only when S was spinning when it came (`spun`, a word S sets
+// in a page both processes map): one that came before S had started is
+// printed as `invalid` and left out of the figures. A round makes up to
+// `TRIES` attempts. Nothing is asserted about any number.
+//
+// The counter is held to the kernel's clock first: its ticks over a
+// millisecond of that clock must be within 10% of 20000, printed as `counter
+// ok`, else `counter WRONG rate` and no `ns` below it means anything. A fire
+// that finds the counter short of its alarm is not that alarm's: it is counted
+// in `behind`, waited past, and left out, never folded into a zero.
+//
+// Every print is made by root's first thread after the other threads have
+// ended, never inside a section.
+
+import sos.{Process, Memory, Pool, Thread, Waiter, Event, Interrupt, BootSet,
+            Priority, Section, SosStatus, SystemRight, MapAccess, QuotaKind}
+import sosmain
+
+static TAG_IMAGE: UInt = 0
+static TAG_RAM: UInt = 1
+static TAG_POOL: UInt = 2
+static TAG_TIMG: UInt = 3
+static TAG_SYSTEM: UInt = 4
+
+static TAG_BOOT: UInt = 31
+static TAG_GO: UInt = 41
+static TAG_ADDR: UInt = 44
+
+static KEY_IRQ: UInt = 9
+static KEY_DEATH: UInt = 6
+
+/// Timer group 1's timer 0 as a level interrupt (ETS_TG1_T0_LEVEL_INTR_SOURCE).
+static TIMG1_LINE: UInt = 53
+
+/// Timer group 1's registers, from its base, and the bits used.
+static TIMG1_BASE: UInt = 0x6002_0000
+static T0CONFIG: UInt = 0x00
+static T0LO: UInt = 0x04
+static T0UPDATE: UInt = 0x0C
+static T0ALARMLO: UInt = 0x10
+static T0ALARMHI: UInt = 0x14
+static T0LOADLO: UInt = 0x18
+static T0LOADHI: UInt = 0x1C
+static T0LOAD: UInt = 0x20
+static WDTCONFIG0: UInt = 0x48
+static INT_ENA_TIMERS: UInt = 0x70
+static INT_RAW_TIMERS: UInt = 0x74
+static INT_ST_TIMERS: UInt = 0x78
+static REGCLK: UInt = 0xFC
+/// REGCLK's bit 31 lets software read and write the group's registers.
+static REGCLK_EN: UInt32 = 0x8000_0000
+static INT_CLR_TIMERS: UInt = 0x7C
+/// T0CONFIG's fields (soc/esp32s3/register/soc/timer_group_struct.h,
+/// `timg_tnconfig_reg_t`): USE_XTAL 9, ALARM_EN 10, DIVCNT_RST 12, DIVIDER
+/// 28:13, AUTORELOAD 29, INCREASE 30, EN 31. WDTCONFIG0's bit 14 is the
+/// flash boot protection.
+static CFG_USE_XTAL: UInt32 = 0x0000_0200
+static CFG_ALARM_EN: UInt32 = 0x0000_0400
+static CFG_DIVCNT_RST: UInt32 = 0x0000_1000
+static CFG_DIVIDER_MASK: UInt32 = 0x1FFF_E000
+static CFG_DIVIDER_2: UInt32 = 0x0000_4000
+static CFG_AUTORELOAD: UInt32 = 0x2000_0000
+static CFG_INCREASE: UInt32 = 0x4000_0000
+static CFG_EN: UInt32 = 0x8000_0000
+static WDT_FLASHBOOT: UInt32 = 0x0000_4000
+
+/// SYSTEM's clock enable and reset words, and timer group 1's bit in each
+/// (`SYSTEM_TIMERGROUP1_CLK_EN`, `SYSTEM_TIMERGROUP1_RST`: bit 15).
+static SYSTEM_BASE: UInt = 0x600C_0000
+static PERIP_CLK_EN0: UInt = 0x018
+static PERIP_RST_EN0: UInt = 0x020
+static TIMERGROUP1_BIT: UInt32 = 0x0000_8000
+/// A tick is the crystal's 40 MHz over the divider.
+static TICK_NS: UInt = 50
+/// How far ahead of now each alarm is set.
+static ALARM_AHEAD: UInt = 6000
+/// How far past the alarm a traced attempt watches the counter
+/// before it waits, so its trace says whether the alarm raised its interrupt.
+static TRACE_PAST: UInt = 2000
+/// How many of the `free` round's attempts are traced.
+static TRACED: Int = 3
+/// How many reads of the group's status a clear takes before it is reported.
+static CLEAR_POLLS: UInt = 1_000_000
+/// How many early fires one attempt waits past.
+static GIVE_UP: UInt = 8
+
+/// The window the counter's rate is measured over, and the rate's bounds in
+/// ticks per millisecond (20000 at 20 MHz, 10% either way).
+static RATE_WINDOW_NS: UInt64 = 1_000_000
+static RATE_LOW: UInt64 = 18000
+static RATE_HIGH: UInt64 = 22000
+
+static SAMPLES: Int = 16
+static TRIES: Int = 64
+/// H's work inside its section after S has been preempted by the fire.
+static WORK: UInt = 2000
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK_L: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_H: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// What L and H share with root: the Waiter and Interrupt, the Event that
+/// wakes S, and the page, by address.
+unsafe static var WAITER_AT: UInt = 0
+unsafe static var IRQ_AT: UInt = 0
+unsafe static var GO_AT: UInt = 0
+unsafe static var PAGE_AT: UInt = 0
+unsafe static var ALARM_AT: UInt = 0
+/// Set by L when its round is over.
+unsafe static var DONE: UInt = 0
+/// How many of H's loops have finished their work, which L reads at a fire.
+unsafe static var WORKED: UInt = 0
+
+/// A round's fires, by attempt: the counter's ticks past the alarm, the
+/// kernel's worst nanoseconds, whether S was spinning, and the fires the
+/// kernel's record counted. `*_N` is how many attempts the round made.
+unsafe static var TICKS: [UInt; 128] = [0; 128]
+unsafe static var KERNEL: [UInt; 128] = [0; 128]
+unsafe static var VALID: [UInt; 128] = [0; 128]
+unsafe static var FIRES: [UInt; 128] = [0; 128]
+unsafe static var DISPLACED: [UInt; 128] = [0; 128]
+unsafe static var BEHIND: [UInt; 128] = [0; 128]
+unsafe static var ATTEMPTS: [UInt; 2] = [0; 2]
+
+/// H's sections, by repetition: enter to leave, and the remainder after S
+/// had run.
+unsafe static var SECTION_TOTAL: [UInt; 64] = [0; 64]
+unsafe static var SECTION_REST: [UInt; 64] = [0; 64]
+unsafe static var SECTIONS: UInt = 0
+
+unsafe static var SORT: [UInt; 64] = [0; 64]
+
+/// The last value `ticks_now` read, and how many of its latches came back
+/// equal to it and were taken again.
+unsafe static var LAST_TICKS: UInt = 0
+unsafe static var STALE_LATCHES: UInt = 0
+/// How many latches `ticks_now` takes before it returns an unchanged value.
+static LATCH_TRIES: UInt = 8
+
+func reg(offset: UInt) unsafe -> UnsafeMemory<UInt32, Device> {
+    UnsafeMemory<UInt32, Device>(TIMG1_BASE + offset)
+}
+
+/// Latch the counter and read it. The registers sit in a different clock
+/// domain from the counter, so the latch takes effect only once `T0UPDATE`
+/// reads 0 again; a read before that returns the previous latch. On the part
+/// a read after that wait still sometimes returns the previous latch exactly,
+/// so a value equal to the last one read is latched again, up to
+/// `LATCH_TRIES` times, and each retry is counted in `STALE_LATCHES`.
+func ticks_now() unsafe -> UInt {
+    var tries: UInt = 0
+    while {
+        reg(T0UPDATE).write(1)
+        while reg(T0UPDATE).read() != 0 {}
+        let v = reg(T0LO).read() as UInt
+        tries += 1
+        if v != LAST_TICKS || tries == LATCH_TRIES {
+            LAST_TICKS = v
+            return v
+        }
+        STALE_LATCHES += 1
+    }
+}
+
+/// Read-modify-write of T0CONFIG, as each `timer_ll` setter is a bit-field
+/// store: clear the bits of `clear`, then set those of `set`.
+func config(clear: UInt32, set: UInt32) unsafe {
+    reg(T0CONFIG).write((reg(T0CONFIG).read() & ~clear) | set)
+}
+
+/// Set the alarm `ALARM_AHEAD` ticks from now. The alarm is disabled while its
+/// value is written, and a latch (whose wait is a round trip to the counter's
+/// clock domain) comes between the write and the enable, so the comparison
+/// never runs against the previous alarm's value.
+func arm() unsafe {
+    config(CFG_ALARM_EN, 0)
+    let at = ticks_now() + ALARM_AHEAD
+    ALARM_AT = at
+    reg(T0ALARMHI).write(0)
+    reg(T0ALARMLO).write(at as UInt32)
+    let _ = ticks_now()
+    config(0, CFG_ALARM_EN)
+}
+
+/// The `free` round's first attempts' trace (the `held` round's scheduling
+/// would not survive L spinning here): the alarm as armed, then the group's
+/// raw and masked interrupt once the counter is `TRACE_PAST` ticks past the
+/// alarm. On the part, `raw=1` with no fire after it is the kernel's side and
+/// `raw=0` the timer's; the emulator's alarm follows host time and can be
+/// raised after the trace, so its line is printed and not asserted.
+func trace_first(attempt: Int) unsafe {
+    print("SOS irqlat: attempt {} armed alarm={} now={} config={} ena={}",
+        attempt, ALARM_AT, ticks_now(), reg(T0CONFIG).read(),
+        reg(INT_ENA_TIMERS).read())
+    while ticks_now() < ALARM_AT + TRACE_PAST { }
+    print("SOS irqlat: attempt {} past now={} raw={} st={} config={}",
+        attempt, ticks_now(), reg(INT_RAW_TIMERS).read(),
+        reg(INT_ST_TIMERS).read(), reg(T0CONFIG).read())
+}
+
+/// Clear the alarm's interrupt and wait until the group says it is clear:
+/// the write crosses into the counter's clock domain, and the line stays
+/// asserted until it has, so an ack made at once would be a fire at once.
+func clear_interrupt() unsafe {
+    reg(INT_CLR_TIMERS).write(1)
+    var polls: UInt = 0
+    while (reg(INT_ST_TIMERS).read() & 1) != 0 {
+        polls += 1
+        if polls == CLEAR_POLLS {
+            print("SOS irqlat: the clear did not take: raw={} st={} config={}",
+                reg(INT_RAW_TIMERS).read(), reg(INT_ST_TIMERS).read(),
+                reg(T0CONFIG).read())
+        }
+    }
+}
+
+func page_word(i: UInt) unsafe -> UnsafeMemory<UInt32, Device> {
+    UnsafeMemory<UInt32, Device>(PAGE_AT + i * 4)
+}
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    guard var pool_rec = set.take(TAG_POOL) else {
+        panic("SOS irqlat: no record under tag {}", TAG_POOL)
+    }
+    guard let pool = pool_rec.take_pool() else {
+        panic("SOS irqlat: the record under tag {} is no Pool", TAG_POOL)
+    }
+    guard var timg_rec = set.take(TAG_TIMG) else {
+        panic("SOS irqlat: no record under tag {}", TAG_TIMG)
+    }
+    guard let timg = timg_rec.take_iomemory() else {
+        panic("SOS irqlat: the record under tag {} is no window", TAG_TIMG)
+    }
+    let _mapping = try sosmain.context().process().map(iomemory: &timg)
+    guard var sys_rec = set.take(TAG_SYSTEM) else {
+        panic("SOS irqlat: no record under tag {}", TAG_SYSTEM)
+    }
+    guard let sysw = sys_rec.take_iomemory() else {
+        panic("SOS irqlat: the record under tag {} is no window", TAG_SYSTEM)
+    }
+    let _sys_mapping = try sosmain.context().process().map(iomemory: &sysw)
+    try run(&img, &ram, &pool)
+    print("SOS irqlat: done")
+    return
+}
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS irqlat: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS irqlat: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+func run(img: &Memory, ram: &Memory, pool: &Pool) unsafe -> Result<Void, SosStatus> {
+    // The page S and root share, both words zero.
+    let piece = try pool.allocate(len: 0x2000)
+    let mine = try sosmain.context().process().map(memory: &piece,
+                                                   access: MapAccess.Read | MapAccess.Write)
+    PAGE_AT = try mine.base()
+    page_word(0).write(0)
+    page_word(1).write(0)
+
+    // The child S: at level 4 for every realtime band, below root's `Rt2`.
+    let child = try sosmain.context().system().process_create(image: &img,
+                                                             memory: &ram)
+    try child.band_map(map: 0x4444_3110)
+    try child.quota_set(QuotaKind.Thread, limit: 3)
+    try child.quota_set(QuotaKind.Handle, limit: 20)
+    let theirs = try child.map(memory: &piece,
+                               access: MapAccess.Read | MapAccess.Write)
+    let addr = try sosmain.context().process().event_create()
+    try addr.signal(bits: try theirs.base())
+    try give_event(&child, move addr, TAG_ADDR)
+    let go = try sosmain.context().process().event_create()
+    var go_kept = try go.mint()
+    try give_event(&child, move go, TAG_GO)
+    GO_AT = ((&var go_kept) as UnsafePointer<Event>) as UInt
+    let boot = try sosmain.context().system().mint(rights: SystemRight.Debug
+        | SystemRight.ProcessSelf | SystemRight.Transfer)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+
+    // The timer, in the order ESP-IDF v5.4.1's GPTimer takes for the S3.
+    // gptimer_common.c:56-57 (`timer_ll_enable_bus_clock`,
+    // `timer_ll_reset_register`; hal/esp32s3/include/hal/timer_ll.h:33-40,
+    // 55-66): the group's bus clock on, the group reset, and the flash boot
+    // protection of its watchdog off.
+    let sys_clk = UnsafeMemory<UInt32, Device>(SYSTEM_BASE + PERIP_CLK_EN0)
+    let sys_rst = UnsafeMemory<UInt32, Device>(SYSTEM_BASE + PERIP_RST_EN0)
+    sys_clk.write(sys_clk.read() | TIMERGROUP1_BIT)
+    sys_rst.write(sys_rst.read() | TIMERGROUP1_BIT)
+    sys_rst.write(sys_rst.read() & ~TIMERGROUP1_BIT)
+    reg(WDTCONFIG0).write(reg(WDTCONFIG0).read() & ~WDT_FLASHBOOT)
+    reg(REGCLK).write(reg(REGCLK).read() | REGCLK_EN)
+    // hal/timer_hal.c:12-24 (`timer_hal_init`): counter, auto-reload and alarm
+    // off first.
+    config(CFG_EN | CFG_AUTORELOAD | CFG_ALARM_EN, 0)
+    // gptimer_common.c:151 and timer_ll.h:79-92 (`timer_ll_set_clock_source`):
+    // the crystal.
+    config(0, CFG_USE_XTAL)
+    // gptimer_common.c:156 and timer_ll.h:131-139
+    // (`timer_ll_set_clock_prescale`): the divider, then the divider counter's
+    // reset.
+    config(CFG_DIVIDER_MASK, CFG_DIVIDER_2)
+    config(0, CFG_DIVCNT_RST)
+    // gptimer.c:175 and hal/timer_hal.c:38-52 (`timer_hal_set_counter_value`):
+    // reload value zero, soft reload.
+    reg(T0LOADLO).write(0)
+    reg(T0LOADHI).write(0)
+    reg(T0LOAD).write(1)
+    // gptimer.c:177 and timer_ll.h:162-165: counting up.
+    config(0, CFG_INCREASE)
+    // gptimer.c:181-182, 301 and timer_ll.h:273-280, 302-305: the interrupt
+    // cleared and enabled.
+    reg(INT_CLR_TIMERS).write(1)
+    reg(INT_ENA_TIMERS).write(reg(INT_ENA_TIMERS).read() | 1)
+    // gptimer.c:395 and timer_ll.h:175-179: start counting.
+    config(0, CFG_EN)
+
+    var irq = try sosmain.context().system().interrupt_bind(line: TIMG1_LINE)
+    var waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(&irq, KEY_IRQ)
+    WAITER_AT = ((&var waiter) as UnsafePointer<Waiter>) as UInt
+    IRQ_AT = ((&var irq) as UnsafePointer<Interrupt>) as UInt
+
+    // The counter against the kernel's clock (SYSTIMER, which the tick runs
+    // on): the ticks it counts over a millisecond of that clock.
+    let clock = try sosmain.context().system().clock_get()
+    let c0 = ticks_now()
+    let t0 = try clock.now()
+    var t1 = t0
+    while t1 - t0 < RATE_WINDOW_NS {
+        t1 = try clock.now()
+    }
+    let c1 = ticks_now()
+    let per_ms = if c1 > c0 { (c1 - c0) as UInt64 * 1_000_000 / (t1 - t0) } else { 0 }
+    let rate = if per_ms >= RATE_LOW && per_ms <= RATE_HIGH { "counter ok" } else { "counter WRONG rate" }
+    print("SOS irqlat: line {} bound; the counter reads {} then {}: {} ticks in {} ns, {} per ms against 20000 expected: {}",
+          TIMG1_LINE, c0, c1, c1 - c0, t1 - t0, per_ms, rate)
+    for round in 0..2 {
+        DONE = 0
+        let l = try sosmain.context().process().thread_create(
+            run: line_runs, arg: round as UInt, stack_top: top_of(((&var STACK_L) as UnsafePointer<UInt>)))
+        try l.start(band: Priority.Rt2)
+        if round == 1 {
+            let h = try sosmain.context().process().thread_create(
+                run: holder_runs, arg: 0, stack_top: top_of(((&var STACK_H) as UnsafePointer<UInt>)))
+            try h.start(band: Priority.High)
+            let _ = try l.join()
+            let _ = try h.join()
+        } else {
+            let _ = try l.join()
+        }
+        report(round)
+    }
+
+    try child.kill(code: 9)
+    let status = try child.get_status()
+    print("SOS irqlat: spinner ended status={}", status)
+    print("SOS irqlat: stale latches={}", STALE_LATCHES)
+    return
+}
+
+func top_of(stack: UnsafePointer<UInt>) unsafe -> UInt {
+    (stack as UInt) + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func give_event(child: &Process, event: Event,
+                tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(event: move event, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// L, at `Rt2`: for each attempt, arm the alarm (in the `free` round also
+/// waking S), park on the line, and on its fire read the counter, the kernel's
+/// record and S's flag, clear the timer's interrupt, release S and ack.
+func line_runs(round: UInt) sync -> UInt {
+    line_body(round)
+    0
+}
+
+func line_body(round: UInt) unsafe sync {
+    let waiter = WAITER_AT as UnsafePointer<Waiter>
+    let irq = IRQ_AT as UnsafePointer<Interrupt>
+    let go = GO_AT as UnsafePointer<Event>
+    var tries = 0
+    var good = 0
+    while tries < TRIES && good < SAMPLES {
+        arm()
+        if round == 0 {
+            try go[0].signal(bits: 1) catch {
+                panic("SOS irqlat: the signal was refused: {}", error)
+            }
+        }
+        if round == 0 && tries < TRACED {
+            trace_first(tries)
+        }
+        // A fire that finds the counter short of the alarm is no fire of the
+        // alarm (the line was still asserted, or the group raised it early):
+        // it is counted in `behind` and waited past, the alarm being armed
+        // still. After `GIVE_UP` of them the attempt is left unmeasured.
+        var behind: UInt = 0
+        var stamp: UInt = 0
+        var worked: UInt = 0
+        var spinning = false
+        var fires: UInt = 0
+        var kernel: UInt = 0
+        while {
+            let _ = try waiter[0].wait() catch {
+                panic("SOS irqlat: the wait was refused: {}", error)
+            }
+            stamp = ticks_now()
+            if round == 0 && tries < TRACED {
+                print("SOS irqlat: attempt {} woke now={} raw={} st={}", tries, stamp,
+                    reg(INT_RAW_TIMERS).read(), reg(INT_ST_TIMERS).read())
+            }
+            let record = try irq[0].latency() catch {
+                panic("SOS irqlat: the latency read was refused: {}", error)
+            }
+            fires = record.fires as UInt
+            kernel = record.worst_ns as UInt
+            // S sets `spun` to the release count it spins against plus one,
+            // so a flag left by an earlier spin never matches.
+            spinning = page_word(0).read() == page_word(1).read() + 1
+            worked = WORKED
+            clear_interrupt()
+            if round == 0 && tries < TRACED {
+                print("SOS irqlat: attempt {} cleared raw={} st={}", tries,
+                    reg(INT_RAW_TIMERS).read(), reg(INT_ST_TIMERS).read())
+            }
+            try irq[0].ack() catch {
+                panic("SOS irqlat: the ack was refused: {}", error)
+            }
+            if stamp >= ALARM_AT {
+                break
+            }
+            behind += 1
+            // The alarm's enable clears itself when it fires, so a read
+            // behind the alarm after that waits for a fire that never comes:
+            // the attempt is left unmeasured.
+            if behind >= GIVE_UP || (reg(T0CONFIG).read() & CFG_ALARM_EN) == 0 {
+                break
+            }
+        }
+        let release = page_word(1)
+        release.write(release.read() + 1)
+        let reached = stamp >= ALARM_AT
+        let at = (round as Int) * 64 + tries
+        TICKS[at] = if reached { stamp - ALARM_AT } else { 0 }
+        BEHIND[at] = behind
+        KERNEL[at] = kernel
+        FIRES[at] = fires
+        let good_fire = reached && spinning
+        VALID[at] = if good_fire { 1 } else { 0 }
+        // H's section holds L back until H has worked and left, so the
+        // loop that was running has counted its work by the time L runs.
+        DISPLACED[at] = if round == 1 && worked == (tries as UInt) + 1 { 1 } else { 0 }
+        if good_fire {
+            good += 1
+        }
+        tries += 1
+    }
+    ATTEMPTS[round as Int] = tries as UInt
+    DONE = 1
+}
+
+/// H, at `High`, in the `held` round: enter the section, wake S, which runs
+/// at once, and, when the scheduler hands the processor back, work and leave.
+func holder_runs(arg: UInt) sync -> UInt {
+    holder_body()
+    0
+}
+
+func holder_body() unsafe sync {
+    let go = GO_AT as UnsafePointer<Event>
+    while DONE == 0 {
+        Section.enter()
+        let t0 = ticks_now()
+        try go[0].signal(bits: 1) catch {
+            panic("SOS irqlat: the holder's signal was refused: {}", error)
+        }
+        let t1 = ticks_now()
+        var n: UInt = 0
+        while n < WORK {
+            let _ = page_word(3).read()
+            n += 1
+        }
+        let t2 = ticks_now()
+        WORKED += 1
+        Section.leave()
+        if SECTIONS < 64 {
+            SECTION_TOTAL[SECTIONS as Int] = t2 - t0
+            SECTION_REST[SECTIONS as Int] = t2 - t1
+            SECTIONS += 1
+        }
+    }
+}
+
+func ns(t: UInt) -> UInt {
+    t * TICK_NS
+}
+
+/// Print a round: each attempt, then the figures over the ones that were
+/// valid.
+func report(round: Int) unsafe {
+    let name = if round == 0 { "free" } else { "held" }
+    let tries = ATTEMPTS[round] as Int
+    var count = 0
+    var kcount = 0
+    var i = 0
+    while i < tries {
+        let at = round * 64 + i
+        print("SOS irqlat: {} fire {} ticks={} ns={} kernel_ns={} record_fires={} measured={} behind={} displaced={}",
+              name, i, TICKS[at], ns(TICKS[at]), KERNEL[at], FIRES[at],
+              VALID[at], BEHIND[at], DISPLACED[at])
+        if VALID[at] == 1 && count < 64 {
+            SORT[count] = TICKS[at]
+            count += 1
+        }
+        i += 1
+    }
+    let invalid = tries - count
+    var displaced: UInt = 0
+    var behind: UInt = 0
+    i = 0
+    while i < tries {
+        displaced += DISPLACED[round * 64 + i]
+        behind += BEHIND[round * 64 + i]
+        i += 1
+    }
+    print("SOS irqlat: {} attempts={} valid={} invalid={} behind={} displaced={}",
+          name, tries, count, invalid, behind, displaced)
+    if count > 0 {
+        sort(count)
+        print("SOS irqlat: {} ticks min={} median={} worst={}", name, SORT[0],
+              SORT[count / 2], SORT[count - 1])
+        print("SOS irqlat: {} ns min={} median={} worst={}", name, ns(SORT[0]),
+              ns(SORT[count / 2]), ns(SORT[count - 1]))
+        var k = 0
+        i = 0
+        while i < tries {
+            let at = round * 64 + i
+            if VALID[at] == 1 {
+                SORT[k] = KERNEL[at]
+                k += 1
+            }
+            i += 1
+        }
+        kcount = k
+        sort(kcount)
+        print("SOS irqlat: {} kernel_ns min={} median={} worst={}", name,
+              SORT[0], SORT[kcount / 2], SORT[kcount - 1])
+    }
+    if round == 1 {
+        var j: UInt = 0
+        while j < SECTIONS {
+            print("SOS irqlat: held section {} total_ticks={} total_ns={} after_ticks={} after_ns={}",
+                  j, SECTION_TOTAL[j as Int], ns(SECTION_TOTAL[j as Int]),
+                  SECTION_REST[j as Int], ns(SECTION_REST[j as Int]))
+            j += 1
+        }
+    }
+}
+
+/// Insertion sort of the first `n` of `SORT`.
+func sort(n: Int) unsafe {
+    var i = 1
+    while i < n {
+        let v = SORT[i]
+        var j = i
+        while j > 0 && SORT[j - 1] > v {
+            SORT[j] = SORT[j - 1]
+            j -= 1
+        }
+        SORT[j] = v
+        i += 1
+    }
+}

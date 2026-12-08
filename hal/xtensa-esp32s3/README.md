@@ -536,6 +536,158 @@ each.
    to `root_server_boot` is the second slot's flash page and a second
    process's code in place.
 
+### Interrupt latency, the inversion shape, and the windowed and FP cases
+
+One command builds every image of this stage, each at its own keys, with a
+`SHA256SUMS` file beside them:
+
+```
+SAWLANG_ROOT=/path/to/sawlang python3 tools/sos_runner.py --board esp32s3 \
+    --emit-set l0 --out-dir DIR
+```
+
+`L0_IMAGES` in `tools/sos_runner.py` is the list. Write each image as
+step 3 does (`write-flash 0x0 DIR/NAME.bin`) and capture it as step 4 does.
+Every image halts in place after its last line, `SOS-S3: halt pass`. Nothing
+in any of them asserts a time: the emulator runs the same programs to the same
+lines with its own numbers.
+
+**`irq_latency`**, built at `pll240` and `qio80` (`tests/irq-latency`,
+`tests/irq-latency-spin`). The line is timer group 1's timer 0, a level
+interrupt on matrix source 53, ESP-IDF v5.4.1's `ETS_TG1_T0_LEVEL_INTR_SOURCE`
+(arming the alarm with sources 49 to 55 bound on the emulator fires 53 alone).
+The program sets `TIMG_REGCLK_REG` (+0xFC) bit 31, `TIMG_CLK_EN`, so the
+group's registers answer. Its counter runs from the crystal (40 MHz) through a
+divider of two, so a tick is 50 ns at any CPU clock, and the alarm is a point
+on a clock the CPU does not drive. A thread L of root's at `Rt2` is bound to the
+line. A thread S of a child process spins at `Rt0` on a word it shares with
+root and makes no call while it spins. The group is brought up in the order
+ESP-IDF's GPTimer takes (each step cites its file and line in
+`tests/irq-latency/src/main.saw`). The first line holds the counter to the
+kernel's clock, which is SYSTIMER's and is proven on the part:
+
+```
+SOS irqlat: line 53 bound; the counter reads A then B: N ticks in T ns, R per ms against 20000 expected: counter ok
+```
+
+`R` must be within 10% of 20000, and then the line ends `counter ok`; any
+other rate ends `counter WRONG rate`, and no `ns` below it means anything.
+(The emulator prints a rate near 20000 when its host is idle; it is not
+asserted, since both clocks follow host time.)
+
+*What one fire measures.* `ticks` runs from the counter reaching the alarm to
+the counter L reads once it has run in user mode after its wait returned: the
+line's assertion, the trap, the kernel's claim and delivery, the wake, the
+switch from S to L and the return from the wait. `ns` is `ticks` times 50, and
+is as coarse as one tick. `kernel_ns` is `Interrupt.latency`'s record for that
+fire, read after each one so that it is that fire's alone: the kernel's claim
+to the first return to user mode of the thread the fire was delivered to. It
+leaves out the hardware's part and L's own reads, so it is the smaller of the
+two. `record_fires` is the record's count and is 1 on every line.
+
+*The two rounds.* Each makes up to 64 attempts and stops at 16 fires that
+found S spinning and the counter at or past the alarm (`measured=1`). A fire
+that came before S had begun to spin (the first of a round, usually) prints
+`measured=0` and is left out of the figures. A fire that finds the counter
+short of the alarm is not that alarm's (the line still asserted after the
+ack, or raised early): it is counted in `behind`, waited past with the alarm
+still armed, and never folded into a zero; a nonzero `behind` on the part says
+the group raises the line when it should not.
+
+- `free`: L wakes S, arms the alarm 300 us ahead and parks, so the fire
+  arrives at L with S the running thread and nothing of root's ready.
+- `held`: H, a thread of root's at `High`, enters its section and wakes S,
+  which preempts it (the section holds back no other process), and S spins.
+  The fire readies L, a sibling of H, and the scheduler runs H in L's place
+  until H leaves (`section_displaces`, spec section 7). H does 2000 turns of a
+  loop, then leaves, and L runs. `displaced=1` on a fire says H had finished
+  its loop's work when L ran, which is the section holding L back; the round's
+  `displaced=` count is 16 of 16 on the emulator, and a lower count on the
+  part would mean the section did not hold. The `held section` lines give
+  each of H's loops: `total` from its enter to its leave, which includes the
+  wait for the fire and S's spin, and `after` from the return of its signal
+  (that is, from when H got the processor back after S and L's wake) to its
+  leave: H's own remainder.
+
+Expected, after the ROM's lines, with the numbers the machine's (16 `fire`
+lines of each round, one more for each fire left out):
+
+```
+SOS M1: kernel up on xtensa (ESP32-S3)
+SOS: root image ok segments=0x... entry=<code address> prio=0x...
+SOS: boot regions=0x00000004
+SOS: console handover
+SOS irqlat: line 53 bound; the counter reads A then B: ... counter ok
+SOS irqlat: attempt 0 armed alarm=... now=... config=... ena=1
+SOS irqlat: attempt 0 past now=... raw=1 st=1 config=...
+SOS irqlat: attempt 0 woke now=... raw=1 st=1
+SOS irqlat: attempt 0 cleared raw=0 st=0
+... (the same for attempts 1 and 2)
+SOS irqlat: free fire 0 ticks=... ns=... kernel_ns=... record_fires=1 measured=0 behind=0 displaced=0
+...
+SOS irqlat: free attempts=17 valid=16 invalid=1 behind=0 displaced=0
+SOS irqlat: free ticks min=... median=... worst=...
+SOS irqlat: free ns min=... median=... worst=...
+SOS irqlat: free kernel_ns min=... median=... worst=...
+SOS irqlat: held fire 0 ticks=... measured=1 behind=0 displaced=1
+...
+SOS irqlat: held attempts=16 valid=16 invalid=0 behind=0 displaced=16
+SOS irqlat: held ticks min=... median=... worst=...
+SOS irqlat: held ns min=... median=... worst=...
+SOS irqlat: held kernel_ns min=... median=... worst=...
+SOS irqlat: held section 0 total_ticks=... total_ns=... after_ticks=... after_ns=...
+...
+SOS irqlat: spinner ended status=196617
+SOS irqlat: stale latches=...
+SOS irqlat: done
+SOS-S3: halt pass
+```
+
+The `attempt` lines trace the `free` round's first three attempts: the alarm
+as armed, the group's raw and masked interrupt once the counter is 100 us
+past it, and the status as L wakes and after its clear. `stale latches` counts
+the counter reads that came back equal to the one before and were latched
+again (`ticks_now`); a count near the number of reads means the latch is not
+taking at all.
+
+Send the whole capture. Read it as the figures the radio's decision rests on:
+the `free` worst `ns` is the delivery of a line to a thread above a spinning
+process, the `held` worst adds H's remainder, and a worst over about 200 us at
+240 MHz puts the trap path's work before the Wi-Fi scan. The first fire of a
+round may stand far above the rest; the median and the worst of the rest are
+the figures. Run it at least twice.
+
+**The windowed and floating-point cases** (`windowed_process`,
+`windowed_alloca`, `windowed_saw_threads`, `windowed_saw_fault`,
+`windowed_spill_fault12`, `windowed_fill_fault12`, `s3_fp_threads`,
+`s3_fp_leak`, `s3_fp_cpenable_cleared`) are built at the ROM's keys, so a
+first run of them on the part is not mixed with a clock switch. No windowed or
+floating-point case has run on the part before. Each is the emulator's case
+for the hardware path named, and its expected text is the case's `expect_out`
+in `tools/sos_runner.py`, ending in `SOS-S3: halt pass`; a kernel fault line
+where the case expects none names what the part did differently.
+
+- `windowed_process`: a windowed C root (`ABI.md` section 7d): window overflow
+  and underflow at each call size 40 frames deep, a system call from 30 frames
+  deep, `movsp` under a call8 caller, and two threads preempted by the tick
+  mid-chain and between a call and its callee's `entry`.
+- `windowed_alloca`: the Alloca exception in a first frame and under call4,
+  call8 and call12 callers.
+- `windowed_saw_threads`: windowed Saw, a chain of 100 frames with a system
+  call from its bottom and two threads 64 frames down crossing by tick.
+- `windowed_saw_fault`: a load fault taken 64 frames down in a windowed child,
+  ended as that process's own while its call0 root goes on.
+- `windowed_spill_fault12`, `windowed_fill_fault12`: a window spill and a fill
+  to an address that takes no store or load, through the call12 handlers,
+  which move the window furthest. The call4 and call8 handlers have the same
+  shape and are left to the emulator.
+- `s3_fp_threads`: the first-use trap and each thread's own FP state across
+  tick switches.
+- `s3_fp_leak`: a second process's first FP use sees zeros, not the first's
+  registers.
+- `s3_fp_cpenable_cleared`: a thread that clears CPENABLE itself runs on with
+  its own values.
+
 ### If you see X, it means Y
 
 | you see | it means |
