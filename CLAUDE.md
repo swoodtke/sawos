@@ -469,7 +469,11 @@ builder writes, and its kernel and every process image are held to the core's
 instruction set by disassembly (no `ee.*` or DFP-assist register), each check
 with a fixture that goes red (`isa_mutant_*`); the PLL switch's object is held
 to IRAM code likewise, the linked image included (`clock_iram_*`), and each
-stop of the switch is made by a harness key (`clock_stop_*`). `E32_SMOKE` holds
+stop of the switch is made by a harness key (`clock_stop_*`). An image that
+states no `clock` key builds at `pll80`, so a kernel that calls `clock_init`
+(the shipping kernel among them) prints the switch's line before the banner and
+seeds through the entropy window; the cases about the crystal state `clock =
+"rom"` (`flash_clock`, `entropy_probe`, `random_unseeded_rom`). `E32_SMOKE` holds
 a case through each hardware path the board has (the gate's, as `S3_SMOKE`'s
 are),
 every harness kernel and loader refusal of the S3's that is not about its
@@ -477,12 +481,12 @@ clock, PSRAM or flash switch, and the board's own: `mmu_map` (both MMU tables,
 read back), `esptool_refused` (the builder's refusals of an esptool image, on
 the shipping kernel), `iram_full` (`hot = all` held to IRAM), `timer_far` and
 `timer_behind` (the comparator's two recoveries), the PLL clock keys
-(`boot_pll80`, `boot_pll160` and `boot_pll240`, whose line before the banner
-shows each switch, and `timer_tick_pll*` and `timer_far_pll*`, the timer at each
-key's ratio of CCOUNT to TIMG0's counter, 4, 8 and 12, which no other case
-exercises), and the board stages' probes, `bus_probe`, `cache_probe`,
-`flash_clock` and `console_burst`, which run to their halt line here with their
-numbers printed and not asserted. `timer_rates` and `timer_rates_pll*`, the
+(`boot_pll160` and `boot_pll240`, whose line before the banner shows each
+switch, `boot` being the default key `pll80`'s, and `timer_tick_pll*` and
+`timer_far_pll*`, the timer at each key's ratio of CCOUNT to TIMG0's counter,
+4, 8 and 12, which no other case exercises), and the board stages' probes,
+`bus_probe`, `cache_probe`, `flash_clock` and `console_burst`, which run to
+their halt line here with their numbers printed and not asserted. `timer_rates` and `timer_rates_pll*`, the
 stage that prints the ratio itself, are built for a board only.
 `--board esp32 --emit-flash CASE --out PATH` builds a case's board image, the
 file the ROM reads from flash 0x1000 (its first byte is the esptool header's

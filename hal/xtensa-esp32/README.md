@@ -54,12 +54,13 @@ file=IMAGE,if=mtd`; the image starts at flash 0 with erased flash up to
 - **The instruction set.** The core has the double-precision assist's three
   user registers, which nothing saves, so the build turns the feature off and
   the runner holds every kernel and process image to it (`ABI.md` §3e).
-- **The clock.** The crystal by default; a PLL key switches the CPU in
+- **The clock.** 80 MHz on the BBPLL by default; a PLL key switches the CPU in
   `clock_init` through the BBPLL as ESP-IDF does, and prints a line before the
-  banner (`ABI.md` §1c).
-- **Entropy.** None at the crystal clock: the kernel boots unseeded. At a
-  PLL key it seeds through the SAR ADC and I2S0 window ESP-IDF's bootloader
-  opens (`ABI.md` §1d and §1e).
+  banner. The `rom` key keeps the crystal (`ABI.md` §1c).
+- **Entropy.** At a PLL key, the default among them, the kernel seeds through
+  the SAR ADC and I2S0 window ESP-IDF's bootloader opens; at the crystal
+  clock there is no source and the kernel boots unseeded (`ABI.md` §1d and
+  §1e).
 - **Memory.** 104 KiB for the kernel and 216 KiB for processes: root's 96,
   one child's 64 and the pool's 56 (`ABI.md` §3). The board's
   `[limits.default]` is four processes and four Waiters, the one value to
@@ -71,9 +72,9 @@ file=IMAGE,if=mtd`; the image starts at flash 0 with erased flash up to
 
 The APP CPU (it is held in reset), a PSRAM, and a flash key: the header's mode
 and speed set how the ROM reads the flash, and no kernel code switches it. The
-default clock key is `rom`, the crystal; `pll80`, `pll160` and `pll240` are
-chosen by an image's `[keys]` or by `--clock`; board stage E10 ran them on the
-part.
+default clock key is `pll80`; `rom` (the crystal), `pll160` and `pll240` are
+chosen by an image's `[keys]` or by `--clock`; board stage E10 ran the PLL keys
+on the part.
 
 ## First run on a board
 
@@ -170,7 +171,7 @@ Send the output of every command above.
 
 ```
 SAWLANG_ROOT=/path/to/sawlang python3 tools/sos_runner.py --board esp32 \
-    --emit-flash boot --out .build/e1-boot.bin
+    --emit-flash boot --clock rom --out .build/e1-boot.bin
 ```
 
 and the same with each stage's case name. Each image is the smoke case's, linked
@@ -212,21 +213,24 @@ Each image is built at its case's own build keys: pass no `--clock`,
 `--console`, `--prof` or `--hot` unless a stage says so (`timer_far` and
 `timer_rates` are at the harness clock key `test-far`, which `--clock` would
 replace; their PLL forms are cases of their own, `timer_far_pll80` and so on,
-which E10 builds). Each stage needs the one before it to have worked. Each
-writes with `write-flash 0x1000 FILE` and the transcripts below are what the
-emulator prints, which the part's must match unless a stage says what it
-settles.
+which E10 builds). A case that states no clock key is at `pll80`. Each stage
+needs the one before it to have worked. Each writes with `write-flash 0x1000
+FILE` and the transcripts below are what the emulator prints, which the part's
+must match unless a stage says what it settles.
 
 **E1. `boot` and `mmu_map`:** the ROM loads the segment at 0x4008_0000, the
 stub maps the flash for both CPUs, both watchdogs stay quiet, and the banner
-prints at 115200.
+prints at 115200. E1 is built at the crystal, `--clock rom`, so a first run
+on a part reads the loader and the map before anything switches the PLL (E10
+switches it):
 
 ```
-python3 tools/sos_runner.py --board esp32 --emit-flash boot \
+python3 tools/sos_runner.py --board esp32 --emit-flash boot --clock rom \
     --out .build/e1-boot.bin
 ```
 
-Expected after the ROM's lines:
+Expected after the ROM's lines (at the crystal there is no entropy source, so
+the kernel boots unseeded):
 
 ```
 SOS M1: kernel up on xtensa (ESP32)
@@ -371,14 +375,15 @@ Each prints `SOS ipcprof: calls=37`, the table of stages, `SOS prof:
 trips=36` and the stamp table, and ends `SOS-E32: halt pass`. The numbers are
 the part's and nothing asserts them.
 
-**E8. The entropy source** (unverified until run on the part). At the `rom`
-clock key this board has no hardware source (its feed needs the PLL), and at
-a PLL key the kernel opens ESP-IDF's SAR ADC and I2S0 window for the boot's
-seed (`ABI.md` §1d and §1e). Six images, each written and captured as E1's:
+**E8. The entropy source** (verified on the part with the default clock key).
+At the `rom` clock key this board has no hardware source (its feed needs the
+PLL), and at a PLL key the kernel opens ESP-IDF's SAR ADC and I2S0 window for
+the boot's seed (`ABI.md` §1d and §1e). Six images, each written and captured
+as E1's:
 
 ```
 for spec in "random_api pll80" "random_api rom" "entropy_probe pll80" \
-            "entropy_probe rom" "random_boots_differ_pll80 pll80" \
+            "entropy_probe rom" "random_boots_differ pll80" \
             "random_unseeded_rom rom"; do
     set -- $spec
     python3 tools/sos_runner.py --board esp32 --emit-flash $1 --clock $2 \
@@ -408,11 +413,11 @@ done
     mean I2S0 was neither clocked nor in reset.
 - `entropy_probe` at `rom`: `init=0`, the same five words, `no window: words
   unchanged=1`, `clock words unchanged=1` and `halt pass`; no sample.
-- `random_boots_differ_pll80`: the shipping kernel's boot, seeded through the
-  window: the clock line, the banner, no `SOS: random unseeded` line, a
-  `draw:` line of 32 hex digits, `SOS randomdraw: done`. Press EN and capture
-  again: the `draw:` line must differ from the first boot's. A line `SOS:
-  random unseeded: ...` would say the seed failed.
+- `random_boots_differ` at `pll80`, the default key: the shipping kernel's boot,
+  seeded through the window: the clock line, the banner, no `SOS: random
+  unseeded` line, a `draw:` line of 32 hex digits, `SOS randomdraw: done`. Press
+  EN and capture again: the `draw:` line must differ from the first boot's. A
+  line `SOS: random unseeded: ...` would say the seed failed.
 - `random_unseeded_rom`: the banner, `SOS: random unseeded: no source` and
   `SOS randomdraw: the fill answered 15`.
 
@@ -461,13 +466,13 @@ BBPLL comes up, the CPU runs at the key's speed with the console still at
 115200, TIMG0 counts 20 MHz at its prescaler of 4, and the timer's cases hold
 at the key's ratio of CCOUNT to TIMG0's counter (`ABI.md` §1c has the sequence
 each key makes, the registers and where each is read). A key's image prints
-the key's line before the banner and then runs as its case does at `rom`. Run
+the key's line before the banner and then runs as its case does. Run
 `pll80` first, and each key only once the one before it has worked: the first
 line after the ROM's shows whether the switch and the console's divisor are
 right at all. A capture that stops after the ROM's lines (a hang in the
 switch), or whose console is garbled from the line on (the divisor is wrong for
-the APB the part has), is the finding: send it as it is, and write the `boot`
-image of E1 to go back to the crystal.
+the APB the part has), is the finding: send it as it is, and write
+`--emit-flash boot --clock rom` to go back to the crystal.
 
 ```
 for k in pll80 pll160 pll240; do

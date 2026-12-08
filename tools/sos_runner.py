@@ -1590,7 +1590,7 @@ E32_SMOKE = [
     # the PLL clock keys: the switch at each speed, the tick and a far
     # deadline at the key's ratio of CCOUNT to TIMG0's counter, and the
     # board stage's diagnostic of that ratio
-    "boot_pll80", "boot_pll160", "boot_pll240",
+    "boot_pll160", "boot_pll240",
     "timer_tick_pll80", "timer_tick_pll160", "timer_tick_pll240",
     "timer_far_pll80", "timer_far_pll160", "timer_far_pll240",
     "timer_rates_pll80", "timer_rates_pll160", "timer_rates_pll240",
@@ -1607,8 +1607,7 @@ E32_SMOKE = [
     # and at `pll80` (opened, paced, closed, the clocks unmoved), `random_api`
     # at `pll80` (`random_api` above is at `rom`), the shipping kernel's seed
     # at `pll80` read twice, and its refusal to seed at `rom`
-    "entropy_probe", "entropy_probe_pll80", "random_api_pll80",
-    "random_boots_differ_pll80", "random_unseeded_rom",
+    "entropy_probe", "entropy_probe_pll80", "random_unseeded_rom",
     # the ISA checks, each held to a fixture it must refuse
     "isa_check_clean", "isa_mutant_dfp_read", "isa_mutant_dfp_write",
     "isa_mutant_pie",
@@ -24666,6 +24665,11 @@ ESP32S3_MAGIC = 0xAEDB041D
 # stands (`[hot] default`).
 ESP32S3_DEFAULT_KEYS = ("rom", False, False, False, "rom", "rom", "off")
 
+# The ESP32's default build keys: the 80 MHz PLL clock, with the S3's other
+# slots unused and the console at the ROM's baud rate and the kernel stamping
+# nothing. `rom` stays a value an image may choose.
+ESP32_DEFAULT_KEYS = ("pll80", False, False, False, "rom", "rom", "off")
+
 
 def _key_hot(key):
     """The `hot` key's value a set of build keys states, or None when it
@@ -25742,6 +25746,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                       if esp32 else ())
     # The ESP32 has no flash key: the ROM's header sets how the flash is read.
     flash_keys = ("rom",) if esp32 else _board_key_values(hal_name, "flash")
+    # The clock key an image that states none is built at.
+    default_clock = ESP32_DEFAULT_KEYS[0] if esp32 else ESP32S3_DEFAULT_KEYS[0]
     console_keys = _board_key_values(hal_name, "console")
     prof_keys = _board_key_values(hal_name, "prof")
     # The LDO settings from the eFuse, for every image: plain Saw that only
@@ -25762,7 +25768,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         if hot is None and os.path.basename(case.get("src", "")) not in (
                 "main.saw", "stack_peak.saw", "psram_stress.saw"):
             hot = "none"
-        return (case.get("clock", "rom"), bool(case.get("console_stall")),
+        return (case.get("clock", default_clock), bool(case.get("console_stall")),
                 bool(case.get("psram_fault")), case.get("board") == "r8",
                 case.get("flash_key", "rom"), case.get("console", "rom"),
                 case.get("prof", "off"), hot)
@@ -25774,7 +25780,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         clock, stall, fault, r8, flash, console, prof, hot = key
         board = ESP32S3_R8_ARCH if r8 else arch
         if (clock, stall, fault, flash, console, prof, hot) == (
-                "rom", False, False, "rom", "rom", "off", None):
+                default_clock, False, False, "rom", "rom", "off", None):
             return board
         tag = (f"{board['build_tag']}-{clock}" + ("-stall" if stall else "")
                + ("-fault" if fault else "")
@@ -31263,7 +31269,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 # are the part's: the emulator models neither controller nor
                 # the cache, so the case asserts the lines up to their
                 # numbers.
-                "name": "flash_clock",
+                "name": "flash_clock", "clock": "rom",
                 "src": os.path.join(TESTS_DIR, "xtensa-esp32",
                                     "flash_clock.saw"),
                 "asm": "../xtensa-esp32/timed_loads.S",
@@ -31300,7 +31306,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 # taken, and none of the window's registers is written
                 # (`tests/xtensa-esp32/entropy_probe.saw`). The words found
                 # first are the part's and are not matched.
-                "name": "entropy_probe",
+                "name": "entropy_probe", "clock": "rom",
                 "src": os.path.join(TESTS_DIR, "xtensa-esp32",
                                     "entropy_probe.saw"),
                 "device_untouched": E32_WINDOW_ADDRESSES,
@@ -31429,10 +31435,13 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         for pll, cpu_per in (("pll80", 0), ("pll160", 1), ("pll240", 2)):
             clock_lines = _esp32_clock_lines(pll, cpu_per)
             far_pll = f"test-far-{pll}"
+            # `boot` itself is the `pll80` boot, the default key's.
+            if pll != "pll80":
+                kernel_cases.append(
+                    dict(e32_by_name["boot"], name=f"boot_{pll}", clock=pll,
+                         expect_out=e32_after_rom(e32_by_name["boot"],
+                                                  clock_lines)))
             kernel_cases += [
-                dict(e32_by_name["boot"], name=f"boot_{pll}", clock=pll,
-                     expect_out=e32_after_rom(e32_by_name["boot"],
-                                              clock_lines)),
                 # `timer_tick` and `timer_far` through the PLL's rates: the
                 # tick, and a deadline several comparator leads away at a
                 # lead of 512 counts of TIMG0's counter, at the key's
@@ -31484,24 +31493,15 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 "SOS entropy: closed: credit=0 fresh=0\n",
                 "SOS entropy: clock words unchanged=1\n",
                 "SOS entropy: done\n", halt_pass]))
-        # The gate's `random_api` at the `pll80` key, and the shipping
-        # kernel's seed there and at `rom`. At `pll80` the seed is read
-        # through the window, so two boots draw different bytes
-        # (`random_boots_differ`; the emulator answers host randomness, so
-        # this shows the seed's plumbing and nothing of the source). At
-        # `rom` there is no source: the kernel prints that it is unseeded and
-        # root's fill is answered `Unseeded` (15).
+        # The shipping kernel's boot at `rom`, where there is no source: the
+        # kernel prints that it is unseeded and root's fill is answered
+        # `Unseeded` (15). At the default key `random_boots_differ` is the
+        # seed read through the window, so two boots draw different bytes
+        # (the emulator answers host randomness, so this shows the seed's
+        # plumbing and nothing of the source).
         process_cases += [
-            dict(by_name["random_api"], name="random_api_pll80",
-                 clock="pll80",
-                 expect_out=[*_esp32_clock_lines("pll80", 0),
-                             *by_name["random_api"]["expect_out"]]),
-            dict(by_name["random_boots_differ"],
-                 name="random_boots_differ_pll80", clock="pll80",
-                 expect_out=[*_esp32_clock_lines("pll80", 0),
-                             *by_name["random_boots_differ"]["expect_out"]]),
             dict({k: v for k, v in by_name["random_no_source"].items()
-                  if k != "cpu"}, name="random_unseeded_rom"),
+                  if k != "cpu"}, name="random_unseeded_rom", clock="rom"),
         ]
     if not esp32:
         # The radio's link: build-only, so nothing here is in a smoke list
@@ -31576,8 +31576,28 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                                       for text in case["expect_out"]]
             if "expect_tail" in case:
                 case["expect_tail"] = in_board_words(case["expect_tail"])
+        # A case that states no clock key boots at the default one, and a
+        # kernel that calls `clock_init` prints the switch's line first, after
+        # the ROM's. The shipping kernel (`main.saw`) then also seeds, so its
+        # unseeded line is held absent.
+        default_lines = _esp32_clock_lines(default_clock, 0)
+        for case in cases:
+            src = case.get("src")
+            if ("clock" in case or not isinstance(case.get("expect_out"), list)
+                    or not src or not os.path.isfile(src)):
+                continue
+            with open(src) as f:
+                if "clock_init" not in f.read():
+                    continue
+            want = case["expect_out"]
+            at = 1 if want and want[0] == rom else 0
+            case["expect_out"] = want[:at] + default_lines + want[at:]
+            if os.path.basename(src) == "main.saw":
+                case["expect_regex"] = [
+                    *case.get("expect_regex", ()),
+                    r"(?s)\A(?:(?!SOS: random unseeded).)*\Z"]
 
-    known = {c["name"] for c in cases}
+    known ={c["name"] for c in cases}
     unlisted = [n for n in (E32_SMOKE if esp32 else (*S3_SMOKE, *R8_SMOKE))
                 if n not in known]
     if unlisted:
@@ -33196,16 +33216,20 @@ def _esp32_clock_lines(pll, cpu_per):
 # flash image), the clock key the keyed rows build at with the line the
 # emulator prints for it and the code only that key's kernel holds, the
 # build keys the board lists in its own words, and whether the board has the
-# S3's console and flash keys.
+# S3's console and flash keys. The keyed clock is one that is not the board's
+# default, and `default_lines` the lines the default's clock prints before the
+# banner.
 _PRODUCT_XTENSA = {
     "esp32s3": {
         "image": "hello-esp32s3", "arch": ESP32S3_ARCH,
         "chip": "esp32s3", "at": 0x0,
         "module_paths": _esp32s3_module_paths,
+        "default_keys": ESP32S3_DEFAULT_KEYS,
         "modules": ("s3clock=", "s3flash=", "s3stall=", "s3console=",
                     "xtprof="),
         "clock": "xtal40", "keyed": "hello-xtal40",
         "clock_lines": ESP32S3_CLOCK_XTAL40_LINES,
+        "default_lines": [],
         "code": b"SOS-S3: clock xtal40 sysclk=0x",
         "keys": "`clock`, `flash`, `stall`, `console`, `prof`",
         "clocks": '"rom", "xtal40", "pll80", "pll160", "pll240"',
@@ -33214,10 +33238,12 @@ _PRODUCT_XTENSA = {
         "image": "hello-esp32", "arch": ESP32_ARCH,
         "chip": "esp32", "at": ESP32_BOOT_AT,
         "module_paths": _esp32_module_paths,
+        "default_keys": ESP32_DEFAULT_KEYS,
         "modules": ("e32clock=", "e32console=", "xtprof="),
-        "clock": "pll80", "keyed": "hello-pll80",
-        "clock_lines": _esp32_clock_lines("pll80", 0),
-        "code": b"pll80",
+        "clock": "pll160", "keyed": "hello-pll160",
+        "clock_lines": _esp32_clock_lines("pll160", 1),
+        "default_lines": _esp32_clock_lines("pll80", 0),
+        "code": b"pll160",
         "keys": "`clock`, `console`, `prof`",
         "clocks": '"rom", "pll80", "pll160", "pll240"',
         "console_keys": False},
@@ -33264,7 +33290,8 @@ def _product_rows_xtensa(board, scratch, builder_before):
 
     def tests_pass():
         r = _sawos_py(product, ["test", image], tree)
-        ok, reason = _check({"expect_out": [*PRODUCT_GREETER,
+        ok, reason = _check({"expect_out": [*spec["default_lines"],
+                                            *PRODUCT_GREETER,
                                             f"test {image}: passed"],
                              "expect_clean_exit": True},
                             arch, r.returncode, r.stdout, False)
@@ -33304,10 +33331,10 @@ def _product_rows_xtensa(board, scratch, builder_before):
         if emulated[at:at + len(board)] == board:
             return (f"{board_bin} is the emulator's image: it was not linked "
                     "for a part")
-        # Built at the default build keys, the ROM's clock (and on the S3
-        # its flash) with the console uncounted, held to a literal so that
-        # `ESP32S3_DEFAULT_KEYS`, which product.py writes the profile at,
-        # cannot drift unseen.
+        # Built at the board's default build keys (the S3's ROM clock and
+        # flash with the console uncounted, the ESP32's 80 MHz PLL), held to
+        # a literal so that `ESP32S3_DEFAULT_KEYS` and `ESP32_DEFAULT_KEYS`,
+        # which product.py writes the profile at, cannot drift unseen.
         with open(os.path.join(product, "build", arch["name"],
                                "sosimage.profile.json")) as f:
             built = json.load(f)
@@ -33316,7 +33343,7 @@ def _product_rows_xtensa(board, scratch, builder_before):
                       for path in built["module_paths"]
                       if path.startswith(spec["modules"]))
         want = sorted(os.path.relpath(path.split("=", 1)[1], REPO_ROOT)
-                      for path in spec["module_paths"](ESP32S3_DEFAULT_KEYS)
+                      for path in spec["module_paths"](spec["default_keys"])
                       if path.startswith(spec["modules"]))
         if "value" in built.get("hot", {}):
             return (f"the product's {chip} profile states the hot key "

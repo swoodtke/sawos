@@ -79,7 +79,7 @@ of a named section to the section's start, with no error.
 ### 1c. The clock
 
 The ROM leaves the CPU and APB on the 40 MHz crystal. The clock key `rom`
-keeps it and writes nothing; it states the three numbers the timer is
+keeps it and writes nothing (an image chooses it with `clock = "rom"`); it states the three numbers the timer is
 derived from (`keys/clock-rom`): TIMG0's prescaler (2), the nanoseconds a
 TIMG0 count is (50) and the CPU cycles a count is (2). On the emulator,
 TIMG0 counts at half CCOUNT's rate after the ROM's divider of 2 (P1: 2,620
@@ -96,7 +96,8 @@ Each key's `clock_init` calls `pll_init` (`keys/clock-common`, the
 measures the CPU against TIMG0 and prints the line below. The switch is C in
 IRAM because the flash's clock is APB's, which changes under it: ESP-IDF runs
 its own from IRAM for the same reason, and the runner holds `clock.c`'s object
-to it (`check_esp32_clock_iram`). `rom` is the default.
+to it (`check_esp32_clock_iram`). `pll80` is the default: an image that
+states no `clock` key boots through the switch and prints its line.
 
 Paths are ESP-IDF v5.4.1's, under `components/` (**IDF**): `rtc_clk.c` is
 `esp_hw_support/port/esp32/rtc_clk.c`, `rtc_clk_init.c` and `rtc_time.c` are

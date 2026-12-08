@@ -54,12 +54,13 @@ flash = "dio80"
 
 at 240 MHz with the cache reading the flash on two lines at 80 MHz; a
 flash key needs a clock key on the PLL, and the build refuses one without.
-The ESP32's clock key takes `rom` (the default), `pll80`, `pll160` and
+The ESP32's clock key takes `pll80` (the default), `rom`, `pll160` and
 `pll240`, and its `flash` writes the board image at 0x1000, where its ROM
 loads it from. A board's keys and their values are listed in its `board.toml`
 in the sawos tree (`.sawos/hal/xtensa-esp32s3/board.toml`); a key an image
 leaves out
-keeps its default, on the ESP32-S3 the clock the ROM left (`rom`), the
+keeps its default, on the ESP32-S3 the clock the ROM left (`rom`; the ESP32's
+is `pll80`), the
 flash read as the ROM left it (`flash = "rom"`), the console uncounted
 (`stall = "off"`), the console at the ROM's 115200 (`console = "rom"`) and
 the kernel's `core` functions of an IPC round trip linked into IRAM
