@@ -1,0 +1,384 @@
+// The receive and transmit descriptor rings: the order a descriptor is given
+// to the device in, the ring's wrap against the device's, completion in
+// posting order, each check of what the device wrote, and the interrupt bits.
+
+import openeth.{DeviceFault, Lifecycle, Mac, Poll, RxDone, bring_up, enable, take_interrupt}
+import openeth.fake.{EVENT_BARRIER, EVENT_RECEIVED, EVENT_SENT, EVENT_WRITE32, Fake}
+import openeth.regs.{INT_BUSY, INT_RXB, INT_TXB, REG_INT_SOURCE, REG_MODER, RX_DESCS, RXD_E,
+                     RXD_IRQ, RXD_WRAP, TX_DESCS, TXD_CRC, TXD_IRQ, TXD_PAD, TXD_RD, TXD_WR,
+                     desc_buffer, desc_flags}
+
+/// The address the n-th 2 KiB slot of the ring has.
+func slot_address(lc: &Lifecycle, n: UInt32) -> UInt32 {
+    lc.ring_address((n % 64) * 2048, 2048)
+}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// A device brought up with its ring pinned and both directions enabled.
+func running(f: &var Fake, lc: &var Lifecycle) {
+    let _ = try! bring_up(&var f)
+    try! lc.pin_ring(&var f)
+    enable(&var f)
+}
+
+func is_pending<T>(r: Result<T, Poll>) -> Bool {
+    match r {
+        case Ok(_) -> false,
+        case Err(p) -> match p {
+            case Pending -> true,
+            case Fault(_) -> false,
+        },
+    }
+}
+
+func is_fault<T>(r: Result<T, Poll>, want: DeviceFault) -> Bool {
+    match r {
+        case Ok(_) -> false,
+        case Err(p) -> match p {
+            case Pending -> false,
+            case Fault(fault) -> fault == want,
+        },
+    }
+}
+
+func a_receive_descriptor_is_given_buffer_first() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    f.clear_log()
+    mac.post_rx(&var f, slot_address(&lc, 0))
+    // RX descriptor 0 is descriptor TX_DESCS.
+    let buffer = f.find(EVENT_WRITE32, desc_buffer(TX_DESCS) as UInt64)!
+    let fence = f.find_after(buffer, EVENT_BARRIER, 0)!
+    let flags = f.find(EVENT_WRITE32, desc_flags(TX_DESCS) as UInt64)!
+    check(buffer < fence && fence < flags, "the buffer's address, a barrier, then the flags")
+    check(f.value_at(buffer) == (slot_address(&lc, 0) as UInt64), "the address is the slot's")
+    check(f.value_at(flags) == ((RXD_E | RXD_IRQ) as UInt64), "the descriptor is empty and interrupts")
+    check(mac.rx_posted() == 1, "one descriptor is posted")
+}
+
+func frames_complete_in_posting_order() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    var n: UInt32 = 0
+    while n < 3 {
+        mac.post_rx(&var f, slot_address(&lc, n))
+        n = n + 1
+    }
+    check(is_pending(mac.take_rx(&var f)), "nothing is taken before the device has written")
+    f.receive(100)
+    f.receive(60)
+    check(f.irq_high(), "a receive raises the line")
+    let first = try! mac.take_rx(&var f)
+    check(first.len == 100, "the first frame is 100 bytes without the check sequence")
+    let second = try! mac.take_rx(&var f)
+    check(second.len == 60, "a 60 byte frame is padded to 64 and read back as 60")
+    check(is_pending(mac.take_rx(&var f)), "the third descriptor is still the device's")
+    check(mac.rx_posted() == 1, "two completed, one posted")
+    check(f.find(EVENT_RECEIVED, slot_address(&lc, 0) as UInt64) != None &&
+          f.find(EVENT_RECEIVED, slot_address(&lc, 1) as UInt64) != None,
+          "the device wrote the buffers in the order they were posted")
+    check(f.stray_addresses == 0, "every buffer written is in the ring")
+}
+
+func the_rings_wrap_with_the_device() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    var sent: UInt32 = 0
+    var total: UInt32 = 0
+    // Three laps of the receive ring, filled and emptied half a ring at a time.
+    while total < 3 * RX_DESCS {
+        var k: UInt32 = 0
+        while k < 32 {
+            mac.post_rx(&var f, slot_address(&lc, total + k))
+            k = k + 1
+        }
+        k = 0
+        while k < 32 {
+            f.receive(80 + k)
+            let done = try! mac.take_rx(&var f)
+            check(done.len == 80 + k, "the frame comes back in the descriptor it was posted in")
+            k = k + 1
+        }
+        total = total + 32
+    }
+    check(f.frames_received == 3 * RX_DESCS, "every frame was written")
+    check(f.stray_addresses == 0, "every buffer written is in the ring")
+    check((f.peek_flags(TX_DESCS + RX_DESCS - 1) & RXD_WRAP) == RXD_WRAP,
+          "the last receive descriptor wraps")
+    check((f.peek_flags(TX_DESCS) & RXD_WRAP) == 0, "the first does not")
+    // The last descriptor of the ring is reused: the frame after it lands in
+    // the first again, which is what the device does and the driver expects.
+    mac.post_rx(&var f, slot_address(&lc, 1))
+    f.receive(70)
+    check((try! mac.take_rx(&var f)).len == 70, "and the ring goes round again")
+}
+
+func a_full_ring_has_no_room() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    var n: UInt32 = 0
+    while n < RX_DESCS {
+        check(mac.rx_has_room(), "room until every descriptor is posted")
+        mac.post_rx(&var f, slot_address(&lc, n))
+        n = n + 1
+    }
+    check(not mac.rx_has_room(), "no room in a full ring")
+}
+
+func no_free_descriptor_is_a_busy_interrupt() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    f.receive(100)
+    check(f.irq_high(), "a frame with no descriptor raises the line")
+    let events = take_interrupt(&var f)
+    check(events.dropped && not events.rx_done && not events.tx_done, "as BUSY, a drop")
+    check(f.frames_received == 0, "and nothing was written")
+}
+
+func a_failed_receive_is_a_fault() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    mac.post_rx(&var f, slot_address(&lc, 0))
+    f.rx_extra_flags = 0x20
+    f.receive(100)
+    check(is_fault(mac.take_rx(&var f), DeviceFault.ReceiveFailed((104 << 16) | RXD_IRQ | 0x20)),
+          "an invalid symbol is a fault, and the error names the word")
+}
+
+func receive_lengths_are_checked() {
+    var short = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var short, &var lc)
+    var mac = Mac()
+    mac.post_rx(&var short, slot_address(&lc, 0))
+    short.rx_length_word = 17
+    short.receive(100)
+    check(is_fault(mac.take_rx(&var short), DeviceFault.ReceiveLength(17)),
+          "17 bytes hold no header and a check sequence: 14 + 4 = 18 is the least")
+
+    var exact = Fake.qemu()
+    var lc2 = Lifecycle()
+    running(&var exact, &var lc2)
+    var mac2 = Mac()
+    mac2.post_rx(&var exact, slot_address(&lc2, 0))
+    exact.rx_length_word = 18
+    exact.receive(100)
+    check((try! mac2.take_rx(&var exact)).len == 14, "18 is a bare header")
+
+    // What the device writes for a frame is a total of the frame and four
+    // bytes; one above what it can write is a fault, one above the MTU's frame
+    // is oversize.
+    var past = Fake.qemu()
+    var lc3 = Lifecycle()
+    running(&var past, &var lc3)
+    var mac3 = Mac()
+    mac3.post_rx(&var past, slot_address(&lc3, 0))
+    past.rx_length_word = 1526
+    past.receive(100)
+    check(is_fault(mac3.take_rx(&var past), DeviceFault.ReceiveLength(1526)),
+          "a length past what the device writes for any frame is refused")
+
+    var most = Fake.qemu()
+    var lc4 = Lifecycle()
+    running(&var most, &var lc4)
+    var mac4 = Mac()
+    mac4.post_rx(&var most, slot_address(&lc4, 0))
+    most.rx_length_word = 1518
+    most.receive(100)
+    let done = try! mac4.take_rx(&var most)
+    check(done.len == 1514 && not done.oversize, "1518 is the longest frame and its sequence")
+
+    var over = Fake.qemu()
+    var lc5 = Lifecycle()
+    running(&var over, &var lc5)
+    var mac5 = Mac()
+    mac5.post_rx(&var over, slot_address(&lc5, 0))
+    over.rx_length_word = 1525
+    over.receive(100)
+    check((try! mac5.take_rx(&var over)).oversize, "1525 is the most the device writes, and oversize")
+}
+
+/// A frame of `len` bytes through the model: what the driver makes of it.
+func received(len: UInt32) -> RxDone {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    mac.post_rx(&var f, slot_address(&lc, 0))
+    f.receive(len)
+    check(f.stray_addresses == 0, "the device wrote inside the slot")
+    try! mac.take_rx(&var f)
+}
+
+func frames_at_the_mtu() {
+    // The model keeps four bytes of check sequence after a frame shorter than
+    // `MAXFL` and cuts one that reaches it, writing nothing to say so.
+    // `MAXFL` is set so that no legal frame (1514 bytes) reaches it, and
+    // everything longer is oversize.
+    let legal = received(1514)
+    check(legal.len == 1514 && not legal.oversize, "a 1514 byte frame is the longest legal one")
+    let one_over = received(1515)
+    check(one_over.oversize, "1515 bytes is oversize: it keeps four bytes after it, 1519 in all")
+    check(received(1518).oversize, "1518 bytes is oversize")
+    check(received(1521).oversize, "1521 bytes, the last that keeps its four, is oversize")
+    check(received(1522).oversize, "1522 bytes is cut at MAXFL and is oversize")
+    check(received(1600).oversize, "1600 bytes is cut and is oversize")
+    check(received(9000).oversize, "9000 bytes is cut and is oversize")
+    check(received(60).len == 60 && received(1000).len == 1000, "shorter frames come back as they were")
+}
+
+func an_oversize_frame_takes_its_descriptor_and_the_ring_goes_on() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    mac.post_rx(&var f, slot_address(&lc, 0))
+    mac.post_rx(&var f, slot_address(&lc, 1))
+    f.receive(1600)
+    f.receive(120)
+    check((try! mac.take_rx(&var f)).oversize, "the oversize frame is taken, and is no fault")
+    check(mac.rx_posted() == 1, "its descriptor is spent")
+    let next = try! mac.take_rx(&var f)
+    check(next.len == 120 && not next.oversize, "the next frame is in the next descriptor")
+}
+
+func a_send_is_buffer_first_and_wraps() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    f.clear_log()
+    try! mac.send(&var f, slot_address(&lc, 0), 98)
+    let buffer = f.find(EVENT_WRITE32, desc_buffer(0) as UInt64)!
+    let fence = f.find_after(buffer, EVENT_BARRIER, 0)!
+    let flags = f.find(EVENT_WRITE32, desc_flags(0) as UInt64)!
+    let sent = f.find(EVENT_SENT, slot_address(&lc, 0) as UInt64)!
+    check(buffer < fence && fence < flags && flags < sent,
+          "the buffer's address, a barrier, the flags, and only then the device sends")
+    check(f.value_at(flags) == (((98 << 16) | TXD_RD | TXD_IRQ | TXD_PAD | TXD_CRC) as UInt64),
+          "the length, read, interrupt, pad and CRC")
+    check(f.value_at(sent) == 98, "the device sent 98 bytes")
+    check(not (try! mac.take_tx(&var f)).failed, "the descriptor is finished at once")
+
+    var n: UInt32 = 1
+    while n < 3 * TX_DESCS {
+        try! mac.send(&var f, slot_address(&lc, n), 60)
+        check(not (try! mac.take_tx(&var f)).failed, "each send completes in turn")
+        n = n + 1
+    }
+    check(f.frames_sent == 3 * TX_DESCS, "three laps of the transmit ring went out")
+    check(f.stray_addresses == 0, "every buffer read is in the ring")
+    check((f.peek_flags(TX_DESCS - 1) & TXD_WR) == TXD_WR, "the last descriptor wraps")
+    check((f.peek_flags(0) & TXD_WR) == 0, "the first does not")
+}
+
+func a_full_transmit_ring_refuses() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    var n: UInt32 = 0
+    while n < TX_DESCS {
+        try! mac.send(&var f, slot_address(&lc, n), 60)
+        n = n + 1
+    }
+    check(mac.tx_inflight() == TX_DESCS, "every descriptor is in flight")
+    var refused = false
+    try mac.send(&var f, slot_address(&lc, 0), 60) catch { refused = true }
+    check(refused, "a send with no free descriptor is refused")
+    check(f.frames_sent == TX_DESCS, "and nothing more was sent")
+    let _ = try! mac.take_tx(&var f)
+    try! mac.send(&var f, slot_address(&lc, 0), 60)
+}
+
+func nothing_to_take_is_pending() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    check(is_pending(mac.take_tx(&var f)), "no frame in flight, none taken")
+    check(is_pending(mac.take_rx(&var f)), "no descriptor posted, none taken")
+}
+
+func a_send_is_taken_only_once_the_device_finished_it() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    f.tx_stalled = true
+    try! mac.send(&var f, slot_address(&lc, 0), 60)
+    try! mac.send(&var f, slot_address(&lc, 1), 60)
+    check(f.frames_sent == 0, "the stalled device has sent nothing")
+    check(is_pending(mac.take_tx(&var f)), "a descriptor with RD still set is not taken")
+    check(mac.tx_inflight() == 2, "both are still in flight")
+    f.release_transmitter()
+    check(f.frames_sent == 1, "the transmitter sends the descriptor at its position")
+    let _ = try! mac.take_tx(&var f)
+    check(is_pending(mac.take_tx(&var f)), "and the second, which it has not reached, is not taken")
+}
+
+func a_failed_send_is_counted_not_fatal() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    f.tx_extra_flags = 0x100
+    try! mac.send(&var f, slot_address(&lc, 0), 60)
+    check((try! mac.take_tx(&var f)).failed, "an underrun is reported as failed")
+    f.tx_extra_flags = 0
+    try! mac.send(&var f, slot_address(&lc, 1), 60)
+    check(not (try! mac.take_tx(&var f)).failed, "and the next send is not")
+}
+
+func interrupt_bits() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    running(&var f, &var lc)
+    var mac = Mac()
+    try! mac.send(&var f, slot_address(&lc, 0), 60)
+    check(f.irq_high(), "a send raises the line")
+    f.clear_log()
+    let events = take_interrupt(&var f)
+    check(events.tx_done && not events.rx_done && not events.dropped, "as a send")
+    check(not f.irq_high(), "and reading it with the write-back lowers the line")
+    check(f.find_write(REG_INT_SOURCE, INT_TXB) != None, "only the bits read are written back")
+    f.clear_log()
+    let none = take_interrupt(&var f)
+    check(not none.tx_done && not none.rx_done && not none.dropped, "nothing pending")
+    check(f.writes_to(REG_INT_SOURCE) == 0, "no write when no defined bit is set")
+}
+
+func main() {
+    a_receive_descriptor_is_given_buffer_first()
+    frames_complete_in_posting_order()
+    the_rings_wrap_with_the_device()
+    a_full_ring_has_no_room()
+    no_free_descriptor_is_a_busy_interrupt()
+    a_failed_receive_is_a_fault()
+    receive_lengths_are_checked()
+    frames_at_the_mtu()
+    an_oversize_frame_takes_its_descriptor_and_the_ring_goes_on()
+    a_send_is_buffer_first_and_wraps()
+    a_full_transmit_ring_refuses()
+    nothing_to_take_is_pending()
+    a_send_is_taken_only_once_the_device_finished_it()
+    a_failed_send_is_counted_not_fatal()
+    interrupt_bits()
+}

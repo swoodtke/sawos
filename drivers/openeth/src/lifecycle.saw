@@ -1,0 +1,106 @@
+//! The order the memory the device addresses is pinned, unpinned and unmapped
+//! in, and how the driver gives the device up.
+//!
+//! The rule, which every method here keeps:
+//!
+//!   1. the ring is pinned before any address in it is stored to a
+//!      descriptor;
+//!   2. the ring is unpinned only after a reset the driver has seen complete
+//!      (`MODER` written with `RST` and read back as the default), so the
+//!      device is no longer receiving into it, and after every descriptor was
+//!      cleared;
+//!   3. a reset that is not confirmed unpins nothing: the ring stays pinned and
+//!      the process exits 4, since the device may still write it.
+//!
+//! The failure classes and what each does are `Lifecycle.give_up`.
+
+import openeth.mac.{Dma, EXIT_CLEAN, EXIT_DEVICE_FAULT, EXIT_REFUSED, EXIT_RESET_UNCONFIRMED,
+                    EXIT_RING_FAULT, Pinned, Registers, SetupError, clear_descriptors,
+                    reset_device}
+import openeth.regs.{ADDRESS_LIMIT}
+
+/// Why the driver is giving the device up.
+public enum Shutdown {
+    /// A refusal while setting up: the device, the PHY, the pin. Exit 1.
+    case Refused,
+    /// A value the device wrote failed a check. Exit 3.
+    case DeviceFault,
+    /// A client's ring failed a check. Exit 2.
+    case RingFault,
+    /// The last client is gone. Exit 0.
+    case ClientGone,
+}
+
+/// Whether the ring is pinned, and where. It is the only holder of a pin, so
+/// it is not copied: a copy taken before `give_up` would go on answering
+/// addresses of memory that was unpinned.
+public struct Lifecycle {
+    private ring_pinned: Bool,
+    private ring: Pinned,
+}
+
+extension Lifecycle: NoCopy {}
+
+extension Lifecycle {
+    /// A driver that has pinned nothing.
+    public init() -> Lifecycle {
+        Lifecycle(ring_pinned: false, ring: Pinned(base: 0, len: 0))
+    }
+
+    /// Whether the ring is pinned: a driver that leaves a reset unconfirmed
+    /// names what it leaves.
+    public func ring_pinned(&self) -> Bool {
+        self.ring_pinned
+    }
+
+    /// Pins a client's ring, before any slot's address is stored to a
+    /// descriptor. A ring that is not word aligned, or that ends past what a
+    /// descriptor addresses, is refused, and stays pinned for `give_up`.
+    public func pin_ring<D: Dma>(&var self, dma: &var D) -> Result<Void, SetupError> {
+        let pinned = try dma.pin() catch { return SetupError.PinRefused }
+        self.ring_pinned = true
+        self.ring = pinned
+        if pinned.base % 4 != 0 { return SetupError.RingMisaligned(pinned.base) }
+        if pinned.base + pinned.len > ADDRESS_LIMIT { return SetupError.RingAbove4G(pinned.base + pinned.len) }
+        return
+    }
+
+    /// The address of the `len` bytes at `offset` in the pinned ring, as a
+    /// descriptor holds it. An unpinned ring, an empty range or a range that
+    /// does not lie wholly in the ring is a caller's bug.
+    public func ring_address(&self, offset: UInt32, len: UInt32) -> UInt32 {
+        if not self.ring_pinned { panic("ring_address: the ring is not pinned") }
+        if len == 0 { panic("ring_address: an empty range at {}", offset) }
+        if (offset as UInt64) + (len as UInt64) > self.ring.len {
+            panic("ring_address: {} bytes at {} are past the ring", len, offset)
+        }
+        (self.ring.base + (offset as UInt64)) as UInt32
+    }
+
+    /// Gives the device up and answers the process's exit code.
+    ///
+    /// The device is reset first, and every class does the same after it: the
+    /// descriptors cleared, then the ring unpinned and, but for `Refused`,
+    /// unmapped. A reset that is not confirmed unpins nothing and the answer
+    /// is 4. The exit code is the class's: `Refused` 1, `DeviceFault` 3,
+    /// `RingFault` 2, `ClientGone` 0.
+    public func give_up<H: Registers + Dma>(&var self, hardware: &var H, why: Shutdown) -> UInt32 {
+        try reset_device(&var hardware) catch { return EXIT_RESET_UNCONFIRMED }
+        clear_descriptors(&var hardware)
+        let unmap = match why {
+            case Refused -> false,
+            case _ -> true,
+        }
+        if self.ring_pinned {
+            hardware.unpin()
+            self.ring_pinned = false
+            if unmap { hardware.unmap() }
+        }
+        return match why {
+            case Refused -> EXIT_REFUSED,
+            case DeviceFault -> EXIT_DEVICE_FAULT,
+            case RingFault -> EXIT_RING_FAULT,
+            case ClientGone -> EXIT_CLEAN,
+        }
+    }
+}

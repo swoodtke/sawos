@@ -1,0 +1,519 @@
+//! A fake OpenCores Ethernet MAC and the ring memory it addresses, for hosted
+//! tests: it behaves as Espressif's emulator does (`Fake.qemu`), and a test
+//! then breaks one thing about it.
+//!
+//! It models what the emulator's `opencores_eth.c` does and the driver
+//! depends on: a reset that leaves the descriptors as they were; `INT_SOURCE`
+//! cleared by writing ones; the receive ring starting at descriptor
+//! `TX_BD_NUM` when `RXEN` is set and the transmit ring at 0 when `TXEN` is,
+//! each wrapping at the descriptor flagged `WRAP` or `WR` (the receive ring
+//! also at the last of all 128); a send made the moment a descriptor with `RD`
+//! set is written at the transmitter's position; a receive that sets `BUSY`
+//! when no descriptor is free, pads to the minimum frame, appends four bytes of
+//! check sequence and writes at most the maximum frame; and the PHY's status
+//! read through the management interface.
+//!
+//! It implements `Registers` and `Dma` over one state, so its log orders every
+//! register access, barrier and memory operation the library makes. The log is
+//! what ordering tests read: `find` and `find_after` answer where an event
+//! first happened.
+//!
+//! The fake refuses what a driver must never do, by panicking: an access that
+//! is not word aligned, a register the window does not have. It counts what a
+//! test asserts is zero: a buffer the device sends from or receives into that
+//! is not wholly in the pinned ring (`stray_addresses`), a pin dropped while
+//! the device may still use the ring (`early_unpins`), an unmap before the
+//! unpin (`early_unmaps`), and a descriptor left holding an address when the
+//! ring is unpinned (`dirty_at_unpin`).
+
+import openeth.mac.{Dma, PinError, Pinned, Registers}
+import openeth.regs.{BMSR_LINK, DESC_BASE, DESC_COUNT, INT_BUSY, INT_RXB, INT_TXB,
+                     MIICOMMAND_RSTAT, MIISTATUS_BUSY, MODER_DEFAULT, MODER_RST, MODER_RXEN,
+                     MODER_TXEN, PACKETLEN_DEFAULT, REG_INT_MASK, REG_INT_SOURCE,
+                     REG_MAC_ADDR0, REG_MAC_ADDR1, REG_MIIADDRESS, REG_MIICOMMAND,
+                     REG_MIIRX_DATA, REG_MIISTATUS, REG_MODER, REG_PACKETLEN, REG_TX_BD_NUM,
+                     REGISTER_BYTES, RXD_E, RXD_IRQ, RXD_WRAP, TX_BD_NUM_DEFAULT, TXD_IRQ,
+                     TXD_PAD, TXD_RD, TXD_WR}
+
+/// Events of the log.
+public static EVENT_READ32: UInt32 = 1
+public static EVENT_WRITE32: UInt32 = 2
+public static EVENT_BARRIER: UInt32 = 3
+public static EVENT_PIN: UInt32 = 4
+public static EVENT_UNPIN: UInt32 = 5
+public static EVENT_UNMAP: UInt32 = 6
+/// A frame the device sent: the argument is the buffer's address, the value
+/// its length.
+public static EVENT_SENT: UInt32 = 7
+/// A frame the device received: the argument is the buffer's address, the
+/// value the length it wrote, check sequence included.
+public static EVENT_RECEIVED: UInt32 = 8
+
+/// The log's capacity: a test that overflows it fails loudly.
+static LOG_MAX: Int = 16384
+
+/// The registers the window has, as words.
+static REGS: Int = 21
+
+public static MII_BUSY_FOREVER: UInt32 = 0xFFFF_FFFF
+
+public struct Fake {
+    // The registers.
+    regs: [UInt32; 21],
+    // The descriptors, the device's own storage.
+    desc_flags: [UInt32; 128],
+    desc_buffer: [UInt32; 128],
+    rx_desc: UInt32,
+    tx_desc: UInt32,
+    // The interrupt line as the model drives it: set and cleared only by a
+    // write that changes whether a source is pending and unmasked, never by a
+    // reset.
+    line: Bool,
+    // The station address the reset restores into its registers.
+    public mac: [UInt8; 6],
+    // The PHY: the status word it answers, and the reads of `MIISTATUS` that
+    // still say busy.
+    public phy_status: UInt32,
+    public mii_busy_reads: UInt32,
+    mii_busy_left: UInt32,
+    // A window that is not the device: every register reads 0 and drops writes.
+    public absent: Bool,
+    // A register the reset does not set as the model does.
+    public wrong_tx_bd_num: Bool,
+    public wrong_packetlen: Bool,
+    // A reset that never reads as complete, and one that takes this many reads.
+    public reset_never: Bool,
+    public reset_reads: UInt32,
+    reset_left: UInt32,
+    // Faults of the device's, applied to the next descriptors it completes.
+    public rx_extra_flags: UInt32,
+    public rx_length_word: UInt32,
+    public tx_extra_flags: UInt32,
+    // A transmitter that does not send until `release_transmitter`: the
+    // descriptor keeps `RD` set meanwhile.
+    public tx_stalled: Bool,
+    // The ring, as the kernel pins it.
+    public ring_base: UInt64,
+    public ring_len: UInt64,
+    public pin_refused: Bool,
+    ring_pinned: Bool,
+    // What the device has done.
+    public frames_sent: UInt32,
+    public frames_received: UInt32,
+    // What a test asserts is zero.
+    public stray_addresses: UInt32,
+    public early_unpins: UInt32,
+    public early_unmaps: UInt32,
+    public dirty_at_unpin: UInt32,
+    // The log.
+    public log_len: Int,
+    kinds: [UInt32; 16384],
+    args: [UInt64; 16384],
+    vals: [UInt64; 16384],
+}
+
+extension Fake {
+    /// A device that behaves as the emulator's does: the registers its reset
+    /// sets, station address `52:54:00:12:34:56`, a PHY with its link up, and
+    /// a 128 KiB ring at a word-aligned address below 4 GiB.
+    public static func qemu() -> Fake {
+        var f = Fake(regs: [0; 21], desc_flags: [0; 128], desc_buffer: [0; 128],
+                     rx_desc: 0, tx_desc: 0, line: false, mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+                     phy_status: 0x786C, mii_busy_reads: 0, mii_busy_left: 0, absent: false,
+                     wrong_tx_bd_num: false, wrong_packetlen: false, reset_never: false,
+                     reset_reads: 0, reset_left: 0, rx_extra_flags: 0, rx_length_word: 0,
+                     tx_extra_flags: 0, tx_stalled: false, ring_base: 0x4001_0000, ring_len: 0x2_0000,
+                     pin_refused: false, ring_pinned: false, frames_sent: 0,
+                     frames_received: 0, stray_addresses: 0, early_unpins: 0,
+                     early_unmaps: 0, dirty_at_unpin: 0, log_len: 0, kinds: [0; 16384],
+                     args: [0; 16384], vals: [0; 16384])
+        f.reset()
+        f
+    }
+
+    func log(&var self, kind: UInt32, arg: UInt64, val: UInt64) {
+        if self.log_len >= LOG_MAX { panic("the fake's log is full") }
+        self.kinds[self.log_len] = kind
+        self.args[self.log_len] = arg
+        self.vals[self.log_len] = val
+        self.log_len = self.log_len + 1
+    }
+
+    /// The reset: every register its default, the station address from
+    /// `mac`, both rings at their start, and the descriptors as they were.
+    func reset(&var self) {
+        var i = 0
+        while i < REGS {
+            self.regs[i] = 0
+            i = i + 1
+        }
+        self.regs[0] = MODER_DEFAULT
+        self.regs[3] = 0x12
+        self.regs[4] = 0xC
+        self.regs[5] = 0x12
+        self.regs[6] = if self.wrong_packetlen { 0x1234 } else { PACKETLEN_DEFAULT }
+        self.regs[7] = 0xF003F
+        self.regs[8] = if self.wrong_tx_bd_num { 0x20 } else { TX_BD_NUM_DEFAULT }
+        self.regs[10] = 0x64
+        self.regs[16] = ((self.mac[2] as UInt32) << 24) | ((self.mac[3] as UInt32) << 16) |
+                        ((self.mac[4] as UInt32) << 8) | (self.mac[5] as UInt32)
+        self.regs[17] = ((self.mac[0] as UInt32) << 8) | (self.mac[1] as UInt32)
+        self.tx_desc = 0
+        self.rx_desc = 0x40
+        self.reset_left = self.reset_reads
+    }
+
+    // =========================================================================
+    // Reading the log
+    // =========================================================================
+
+    /// The first event at or after `from` of `kind` with argument `arg`.
+    public func find_after(&self, from: Int, kind: UInt32, arg: UInt64) -> Int? {
+        var i = from
+        while i < self.log_len {
+            if self.kinds[i] == kind && self.args[i] == arg { return i }
+            i = i + 1
+        }
+        return None
+    }
+
+    /// The first event of `kind` with argument `arg`.
+    public func find(&self, kind: UInt32, arg: UInt64) -> Int? {
+        self.find_after(0, kind, arg)
+    }
+
+    /// The first event at or after `from` of `kind`, whatever its argument.
+    public func find_kind_after(&self, from: Int, kind: UInt32) -> Int? {
+        var i = from
+        while i < self.log_len {
+            if self.kinds[i] == kind { return i }
+            i = i + 1
+        }
+        return None
+    }
+
+    /// The first write of `value` to the word at `offset` at or after `from`.
+    public func find_write_after(&self, from: Int, offset: UInt32, value: UInt32) -> Int? {
+        var i = from
+        while i < self.log_len {
+            if self.kinds[i] == EVENT_WRITE32 && self.args[i] == (offset as UInt64) &&
+               self.vals[i] == (value as UInt64) {
+                return i
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    /// The first write of `value` to the word at `offset`.
+    public func find_write(&self, offset: UInt32, value: UInt32) -> Int? {
+        self.find_write_after(0, offset, value)
+    }
+
+    /// How many events at or after `from` are of `kind` with argument `arg`.
+    public func count_after(&self, from: Int, kind: UInt32, arg: UInt64) -> UInt32 {
+        var n: UInt32 = 0
+        var i = from
+        while i < self.log_len {
+            if self.kinds[i] == kind && self.args[i] == arg { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// How many events there are of `kind`.
+    public func count(&self, kind: UInt32) -> UInt32 {
+        var n: UInt32 = 0
+        var i = 0
+        while i < self.log_len {
+            if self.kinds[i] == kind { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// How many writes there are to the word at `offset`.
+    public func writes_to(&self, offset: UInt32) -> UInt32 {
+        self.count_after(0, EVENT_WRITE32, offset as UInt64)
+    }
+
+    /// The last event of `kind` with argument `arg`.
+    public func find_last(&self, kind: UInt32, arg: UInt64) -> Int? {
+        var i = self.log_len
+        while i > 0 {
+            i = i - 1
+            if self.kinds[i] == kind && self.args[i] == arg { return i }
+        }
+        return None
+    }
+
+    /// The value of the event `index`.
+    public func value_at(&self, index: Int) -> UInt64 {
+        self.vals[index]
+    }
+
+    /// The argument of the event `index`.
+    public func argument_at(&self, index: Int) -> UInt64 {
+        self.args[index]
+    }
+
+    /// Forgets the log, so a test reads only what follows.
+    public func clear_log(&var self) {
+        self.log_len = 0
+    }
+
+    // =========================================================================
+    // The device's state, as a test sees it
+    // =========================================================================
+
+    /// Whether the interrupt line is high: a source set and unmasked.
+    public func irq_high(&self) -> Bool {
+        self.line
+    }
+
+    /// The register at `offset`, with no log.
+    public func peek_register(&self, offset: UInt32) -> UInt32 {
+        self.regs[(offset / 4) as Int]
+    }
+
+    /// The flags word of descriptor `index`, with no log.
+    public func peek_flags(&self, index: UInt32) -> UInt32 {
+        self.desc_flags[index as Int]
+    }
+
+    /// The buffer address of descriptor `index`, with no log.
+    public func peek_buffer(&self, index: UInt32) -> UInt32 {
+        self.desc_buffer[index as Int]
+    }
+
+    /// Writes descriptor `index` as stale left behind by an earlier driver.
+    public func plant_descriptor(&var self, index: UInt32, flags: UInt32, buffer: UInt32) {
+        self.desc_flags[index as Int] = flags
+        self.desc_buffer[index as Int] = buffer
+    }
+
+    /// Whether the ring holds the `len` bytes at `address`.
+    func in_ring(&self, address: UInt32, len: UInt32) -> Bool {
+        let start = address as UInt64
+        self.ring_pinned && start >= self.ring_base &&
+            start + (len as UInt64) <= self.ring_base + self.ring_len
+    }
+
+    /// Whether the device may be using the ring: either direction is enabled.
+    func touching(&self) -> Bool {
+        (self.regs[0] & (MODER_RXEN | MODER_TXEN)) != 0
+    }
+
+    // =========================================================================
+    // The device's own work
+    // =========================================================================
+
+    /// The model's `open_eth_update_irq`: the line follows the masked value
+    /// only when whether it is nonzero changed.
+    func update_line(&var self, old: UInt32, new: UInt32) {
+        if (old != 0) != (new != 0) { self.line = new != 0 }
+    }
+
+    func set_int(&var self, bits: UInt32) {
+        let old = self.regs[1] & self.regs[2]
+        self.regs[1] = self.regs[1] | bits
+        self.update_line(old, self.regs[1] & self.regs[2])
+    }
+
+    /// The model's `open_eth_check_start_xmit` and `open_eth_start_xmit`.
+    func check_xmit(&var self) {
+        if (self.regs[0] & MODER_TXEN) == 0 || self.regs[8] == 0 || self.tx_stalled { return }
+        let at = self.tx_desc as Int
+        let word = self.desc_flags[at]
+        if (word & TXD_RD) == 0 || (word >> 16) <= 4 { return }
+        let len = word >> 16
+        let address = self.desc_buffer[at]
+        if not self.in_ring(address, len) { self.stray_addresses = self.stray_addresses + 1 }
+        self.log(EVENT_SENT, address as UInt64, len as UInt64)
+        self.frames_sent = self.frames_sent + 1
+        if (word & TXD_WR) != 0 {
+            self.tx_desc = 0
+        } else {
+            self.tx_desc = self.tx_desc + 1
+            if self.tx_desc >= self.regs[8] { self.tx_desc = 0 }
+        }
+        // The send clears `RD` and the failure bits; a test's fault is
+        // reported in the same word.
+        self.desc_flags[at] = (word & ~0x81FF) | self.tx_extra_flags
+        if (word & TXD_IRQ) != 0 { self.set_int(INT_TXB) }
+    }
+
+    /// A frame of `len` bytes arrives from the wire (the model's
+    /// `open_eth_receive`, with the minimum frame 64 and the maximum from
+    /// `PACKETLEN`, no hash filter and a frame that always matches).
+    public func receive(&var self, len: UInt32) {
+        if (self.regs[0] & MODER_RXEN) == 0 || self.regs[8] >= 0x80 { return }
+        let at = self.rx_desc as Int
+        let word = self.desc_flags[at]
+        if (word & RXD_E) == 0 {
+            self.set_int(INT_BUSY)
+            return
+        }
+        let maxfl = self.regs[6] & 0xFFFF
+        let minfl = self.regs[6] >> 16
+        var copy = maxfl
+        var fcsl: UInt32 = 4
+        if copy > len { copy = len } else { fcsl = 0 }
+        if copy < minfl {
+            fcsl = if minfl - copy > fcsl { 0 } else { fcsl - (minfl - copy) }
+            copy = minfl
+        }
+        var total = copy + fcsl
+        if self.rx_length_word != 0 { total = self.rx_length_word }
+        let address = self.desc_buffer[at]
+        if not self.in_ring(address, total) { self.stray_addresses = self.stray_addresses + 1 }
+        self.log(EVENT_RECEIVED, address as UInt64, total as UInt64)
+        self.frames_received = self.frames_received + 1
+        var flags = (word & 0x0000_FFFF & ~0x1FF) | self.rx_extra_flags
+        flags = (flags & ~RXD_E) | (total << 16)
+        self.desc_flags[at] = flags
+        if (word & RXD_WRAP) != 0 || self.rx_desc == 0x7F {
+            self.rx_desc = self.regs[8]
+        } else {
+            self.rx_desc = self.rx_desc + 1
+        }
+        if (word & RXD_IRQ) != 0 { self.set_int(INT_RXB) }
+    }
+
+    /// Lets a stalled transmitter send what is waiting.
+    public func release_transmitter(&var self) {
+        self.tx_stalled = false
+        self.check_xmit()
+    }
+
+    /// Sets the link as the PHY's status reports it.
+    public func set_link(&var self, up: Bool) {
+        self.phy_status = if up { self.phy_status | BMSR_LINK } else { self.phy_status & ~BMSR_LINK }
+    }
+
+    // =========================================================================
+    // The window
+    // =========================================================================
+
+    func register_write(&var self, index: Int, value: UInt32) {
+        if index == 0 {
+            let old = self.regs[0]
+            let set = value & ~old
+            if (set & MODER_RST) != 0 { self.reset() }
+            self.regs[0] = value
+            if (set & MODER_RXEN) != 0 { self.rx_desc = self.regs[8] }
+            if (set & MODER_TXEN) != 0 {
+                self.tx_desc = 0
+                self.check_xmit()
+            }
+        } else if index == 1 {
+            let old = self.regs[1] & self.regs[2]
+            self.regs[1] = self.regs[1] & ~value
+            self.update_line(old, self.regs[1] & self.regs[2])
+        } else if index == 2 {
+            let old = self.regs[1] & self.regs[2]
+            self.regs[2] = value
+            self.update_line(old, self.regs[1] & self.regs[2])
+        } else if index == 8 {
+            if value < 0x80 { self.regs[8] = value }
+        } else if index == 11 {
+            let fiad = self.regs[12] & 0x1F
+            let rgad = (self.regs[12] >> 8) & 0x1F
+            if (value & MIICOMMAND_RSTAT) != 0 {
+                self.regs[14] = if fiad == 1 && rgad == 1 { self.phy_status } else { 0xFFFF }
+                self.mii_busy_left = self.mii_busy_reads
+            }
+            self.regs[11] = value
+        } else if index == 15 {
+            // `MIISTATUS` is read only.
+        } else {
+            self.regs[index] = value
+        }
+    }
+
+    func register_read(&var self, index: Int) -> UInt32 {
+        if index == 0 && self.reset_left > 0 {
+            self.reset_left = self.reset_left - 1
+            return MODER_DEFAULT | MODER_RST
+        }
+        if index == 0 && self.reset_never { return self.regs[0] | MODER_RXEN }
+        if index == 15 {
+            if self.mii_busy_left == MII_BUSY_FOREVER { return MIISTATUS_BUSY }
+            if self.mii_busy_left > 0 {
+                self.mii_busy_left = self.mii_busy_left - 1
+                return MIISTATUS_BUSY
+            }
+        }
+        self.regs[index]
+    }
+}
+
+extension Fake: Registers {
+    func read32(&var self, offset: UInt32) -> UInt32 {
+        if offset % 4 != 0 { panic("the fake: a read at {} is not word aligned", offset) }
+        var value: UInt32 = 0
+        if offset >= DESC_BASE {
+            let slot = (offset - DESC_BASE) / 8
+            if slot >= DESC_COUNT { panic("the fake: no descriptor at {}", offset) }
+            if not self.absent {
+                value = if (offset - DESC_BASE) % 8 == 0 { self.desc_flags[slot as Int] }
+                        else { self.desc_buffer[slot as Int] }
+            }
+        } else {
+            if offset >= REGISTER_BYTES { panic("the fake: no register at {}", offset) }
+            if not self.absent { value = self.register_read((offset / 4) as Int) }
+        }
+        self.log(EVENT_READ32, offset as UInt64, value as UInt64)
+        value
+    }
+
+    func write32(&var self, offset: UInt32, value: UInt32) {
+        if offset % 4 != 0 { panic("the fake: a write at {} is not word aligned", offset) }
+        self.log(EVENT_WRITE32, offset as UInt64, value as UInt64)
+        if self.absent { return }
+        if offset >= DESC_BASE {
+            let slot = (offset - DESC_BASE) / 8
+            if slot >= DESC_COUNT { panic("the fake: no descriptor at {}", offset) }
+            if (offset - DESC_BASE) % 8 == 0 {
+                self.desc_flags[slot as Int] = value
+            } else {
+                self.desc_buffer[slot as Int] = value
+            }
+            self.check_xmit()
+        } else {
+            if offset >= REGISTER_BYTES { panic("the fake: no register at {}", offset) }
+            self.register_write((offset / 4) as Int, value)
+        }
+    }
+}
+
+extension Fake: Dma {
+    func pin(&var self) -> Result<Pinned, PinError> {
+        self.log(EVENT_PIN, 0, 0)
+        if self.pin_refused { return PinError.NoResource }
+        self.ring_pinned = true
+        return Pinned(base: self.ring_base, len: self.ring_len)
+    }
+
+    func unpin(&var self) {
+        self.log(EVENT_UNPIN, 0, 0)
+        if self.touching() { self.early_unpins = self.early_unpins + 1 }
+        var i = 0
+        while i < 128 {
+            if self.desc_flags[i] != 0 || self.desc_buffer[i] != 0 {
+                self.dirty_at_unpin = self.dirty_at_unpin + 1
+            }
+            i = i + 1
+        }
+        self.ring_pinned = false
+    }
+
+    func unmap(&var self) {
+        self.log(EVENT_UNMAP, 0, 0)
+        if self.ring_pinned { self.early_unmaps = self.early_unmaps + 1 }
+    }
+
+    func barrier(&var self) {
+        self.log(EVENT_BARRIER, 0, 0)
+    }
+}

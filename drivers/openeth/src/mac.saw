@@ -1,0 +1,445 @@
+//! The MAC as a network driver uses it: bring-up, the receive and transmit
+//! descriptor rings, the interrupt bits, the PHY's link and the reset.
+//!
+//! Every register is reached through `Registers`, a 32-bit access at an
+//! offset from the window's base; the descriptors are the window's second
+//! block (`regs.DESC_BASE`), so a descriptor is written as two registers. A
+//! frame's buffer is the only memory the device addresses, and `Dma` is what
+//! orders it.
+//!
+//! A value the device writes is input: a receive descriptor's flags and
+//! length are read once, checked, and refused with an error that names them.
+//! A receive descriptor is posted with its buffer address stored first and
+//! its flags, which give the device the descriptor, stored after a barrier;
+//! a transmit descriptor's flags start the send the same way.
+
+import openeth.regs.{BMSR_LINK, DESC_COUNT, ETHERNET_HEADER_BYTES, FCS_BYTES, INT_BUSY,
+                     INT_DEFINED, INT_RXB, INT_TXB, MIICOMMAND_RSTAT, MIISTATUS_BUSY,
+                     MODER_DEFAULT, MODER_RST, MODER_RXEN, MODER_TXEN, PACKETLEN_DEFAULT,
+                     PHY_ADDRESS, PHY_BMSR, REG_INT_MASK, REG_INT_SOURCE, REG_MAC_ADDR0,
+                     REG_MAC_ADDR1, REG_MIIADDRESS, REG_MIICOMMAND, REG_MIIRX_DATA,
+                     REG_MIISTATUS, REG_MODER, REG_PACKETLEN, REG_TX_BD_NUM, RX_DESCS,
+                     RXD_E, RXD_ERRORS, RXD_IRQ, RXD_WRAP, TX_BD_NUM_DEFAULT, TX_DESCS,
+                     TXD_CRC, TXD_ERRORS, TXD_IRQ, TXD_PAD, TXD_RD, TXD_WR, desc_buffer,
+                     desc_flags}
+
+// =============================================================================
+// What the driver reaches the device through
+// =============================================================================
+
+/// The MAC's window: what the process maps and the tests fake.
+public trait Registers {
+    /// The register or descriptor word at `offset` from the window's base.
+    func read32(&var self, offset: UInt32) -> UInt32
+
+    /// Writes the register or descriptor word at `offset`.
+    func write32(&var self, offset: UInt32, value: UInt32)
+}
+
+/// A pinned object's range, as the device may address it.
+public struct Pinned {
+    public base: UInt64,
+    public len: UInt64,
+}
+
+/// A Pin the kernel refused.
+public enum PinError {
+    case NoResource,
+}
+
+/// The client's ring, the one memory the device addresses, and the operations
+/// that pin, unpin and unmap it. The process implements it over the kernel's
+/// memory calls and the tests over a fake device.
+public trait Dma {
+    /// Pins the ring, which adds the hardware reference its address may be
+    /// given to the device under, and answers its base and length.
+    func pin(&var self) -> Result<Pinned, PinError>
+
+    /// Drops the hardware reference. The library calls it only after a reset
+    /// the driver has seen complete.
+    func unpin(&var self)
+
+    /// Unmaps the ring, after its `unpin`.
+    func unmap(&var self)
+
+    /// A full barrier: every store before it is ordered before every one
+    /// after it, for the device as well as for the processor. The library
+    /// places one between a descriptor's buffer address and its flags.
+    func barrier(&var self)
+}
+
+// =============================================================================
+// Errors
+// =============================================================================
+
+/// Why the MAC cannot be brought up, or its ring pinned. The driver resets,
+/// unpins what is pinned, and exits 1.
+public enum SetupError {
+    /// A register the reset sets that the window does not read as: not this
+    /// device.
+    case NotOpenEth(register: UInt32, found: UInt32),
+    /// The reset's `MODER` never read as the default.
+    case ResetUnconfirmed,
+    /// The station address is zero or a group address.
+    case BadMac,
+    /// The PHY's status register read as no PHY answers.
+    case NoPhy(found: UInt32),
+    /// The management interface stayed busy.
+    case PhyBusy,
+    /// The kernel refused the ring's pin.
+    case PinRefused,
+    /// The ring is not word aligned.
+    case RingMisaligned(base: UInt64),
+    /// The ring's end lies past what a descriptor addresses.
+    case RingAbove4G(end: UInt64),
+}
+
+@synthesize
+extension SetupError: Equatable {}
+
+/// Why the device cannot be served any longer. The driver resets, unpins and
+/// exits 3.
+public enum DeviceFault {
+    /// A receive descriptor completed with a failure bit.
+    case ReceiveFailed(flags: UInt32),
+    /// A receive length that holds no Ethernet header, or more than a frame
+    /// of the MTU.
+    case ReceiveLength(len: UInt32),
+    /// The PHY's status register read as no PHY answers.
+    case NoPhy(found: UInt32),
+    /// The management interface stayed busy.
+    case PhyBusy,
+}
+
+@synthesize
+extension DeviceFault: Equatable {}
+
+/// The process's exit codes, by the class of failure.
+public static EXIT_CLEAN: UInt32 = 0
+public static EXIT_REFUSED: UInt32 = 1
+public static EXIT_RING_FAULT: UInt32 = 2
+public static EXIT_DEVICE_FAULT: UInt32 = 3
+public static EXIT_RESET_UNCONFIRMED: UInt32 = 4
+
+extension SetupError {
+    /// The process's exit code: 1.
+    public func exit_code(&self) -> UInt32 {
+        EXIT_REFUSED
+    }
+}
+
+// =============================================================================
+// The device's shape as the driver sets it
+// =============================================================================
+
+/// The MTU the driver reports and holds frames to.
+public static MTU_BYTES: UInt32 = 1500
+
+/// The longest frame, header included, the driver sends or accepts.
+public static MAX_FRAME_BYTES: UInt32 = ETHERNET_HEADER_BYTES + MTU_BYTES
+
+/// How often a register that settles is read before it is called stuck.
+public static RESET_READS: UInt32 = 8
+public static PHY_READS: UInt32 = 16
+
+/// The longest frame the device is set to receive, `MAXFL` of `PACKETLEN`.
+/// The device cuts a frame at it and writes nothing to say so, and gives a
+/// frame shorter than it four bytes of check sequence after it, so a legal
+/// frame and its four (`MAX_FRAME_BYTES + FCS_BYTES`) must stay short of it:
+/// anything that reaches it is oversize. What the device writes at a buffer is
+/// at most `RX_LIMIT_BYTES + FCS_BYTES - 1`, which a slot holds.
+public static RX_LIMIT_BYTES: UInt32 = MAX_FRAME_BYTES + 8
+
+/// `PACKETLEN`: the shortest frame in the high half and `RX_LIMIT_BYTES` in
+/// the low.
+static PACKETLEN_VALUE: UInt32 = (64 << 16) | RX_LIMIT_BYTES
+
+/// `MODER` with both directions enabled.
+static MODER_RUNNING: UInt32 = MODER_DEFAULT | MODER_RXEN | MODER_TXEN
+
+/// The interrupts the driver takes: a frame sent, a frame received, and a
+/// frame dropped for want of a receive descriptor.
+static INT_ENABLED: UInt32 = INT_TXB | INT_RXB | INT_BUSY
+
+// =============================================================================
+// Reset
+// =============================================================================
+
+/// Resets the MAC: `MODER` written with `RST` set and then with the default,
+/// and read until it holds the default, at most `RESET_READS` times, after the
+/// interrupt is masked and cleared. The reset does not clear the descriptors,
+/// which `clear_descriptors` does.
+public func reset_device<R: Registers>(registers: &var R) -> Result<Void, SetupError> {
+    // The model's reset clears `INT_SOURCE` and `INT_MASK` and does not move
+    // the interrupt line, which only a write of one of them does: a source
+    // pending and unmasked at the reset would leave the line high for good. So
+    // the mask is cleared first, which lowers it, and then the sources.
+    registers.write32(REG_INT_MASK, 0)
+    registers.write32(REG_INT_SOURCE, INT_DEFINED)
+    registers.write32(REG_MODER, MODER_DEFAULT | MODER_RST)
+    registers.write32(REG_MODER, MODER_DEFAULT)
+    var attempt: UInt32 = 0
+    while attempt < RESET_READS {
+        attempt = attempt + 1
+        if registers.read32(REG_MODER) == MODER_DEFAULT { return }
+    }
+    return SetupError.ResetUnconfirmed
+}
+
+/// Stores zero to every descriptor's two words. Run after a reset and before
+/// the first one is given to the device, since the model keeps them across a
+/// reset and a stale receive descriptor would be filled at an address that is
+/// no longer the driver's.
+public func clear_descriptors<R: Registers>(registers: &var R) {
+    var i: UInt32 = 0
+    while i < DESC_COUNT {
+        registers.write32(desc_buffer(i), 0)
+        registers.write32(desc_flags(i), 0)
+        i = i + 1
+    }
+}
+
+// =============================================================================
+// The PHY's link
+// =============================================================================
+
+/// Why the link could not be read.
+public enum LinkError {
+    case Busy,
+    case NoPhy(found: UInt32),
+}
+
+@synthesize
+extension LinkError: Equatable {}
+
+/// Whether the PHY reports the link up: its basic mode status register read
+/// through the management interface, `MIISTATUS` read until it is not busy.
+/// A status of all zeros or all ones is a PHY that does not answer.
+public func read_link<R: Registers>(registers: &var R) -> Result<Bool, LinkError> {
+    registers.write32(REG_MIIADDRESS, (PHY_BMSR << 8) | PHY_ADDRESS)
+    registers.write32(REG_MIICOMMAND, MIICOMMAND_RSTAT)
+    registers.write32(REG_MIICOMMAND, 0)
+    var attempt: UInt32 = 0
+    var settled = false
+    while attempt < PHY_READS && not settled {
+        attempt = attempt + 1
+        if (registers.read32(REG_MIISTATUS) & MIISTATUS_BUSY) == 0 { settled = true }
+    }
+    if not settled { return LinkError.Busy }
+    let status = registers.read32(REG_MIIRX_DATA) & 0xFFFF
+    if status == 0 || status == 0xFFFF { return LinkError.NoPhy(status) }
+    return (status & BMSR_LINK) != 0
+}
+
+// =============================================================================
+// Bring-up
+// =============================================================================
+
+/// What bring-up read: the station address and the link.
+public struct Bringup {
+    public mac: [UInt8; 6],
+    public link_up: Bool,
+}
+
+/// One byte of a MAC address word.
+func byte_of(word: UInt32, shift: UInt32) -> UInt8 {
+    ((word >> shift) & 0xFF) as UInt8
+}
+
+/// Brings the MAC up as far as it can be before a client is attached: reset,
+/// the registers a reset sets read back against the device's (a window that is
+/// not the device reads otherwise), the descriptors cleared, the rings split
+/// at `TX_DESCS`, the frame limits and the interrupt mask written, the
+/// station address read and checked, and the link read. Neither direction is
+/// enabled: `enable` does that once a receive buffer is posted.
+public func bring_up<R: Registers>(registers: &var R) -> Result<Bringup, SetupError> {
+    try reset_device(&var registers)
+    let tx_bds = registers.read32(REG_TX_BD_NUM)
+    if tx_bds != TX_BD_NUM_DEFAULT { return SetupError.NotOpenEth(REG_TX_BD_NUM, tx_bds) }
+    let packetlen = registers.read32(REG_PACKETLEN)
+    if packetlen != PACKETLEN_DEFAULT { return SetupError.NotOpenEth(REG_PACKETLEN, packetlen) }
+    clear_descriptors(&var registers)
+    registers.write32(REG_TX_BD_NUM, TX_DESCS)
+    registers.write32(REG_PACKETLEN, PACKETLEN_VALUE)
+    registers.write32(REG_INT_SOURCE, INT_DEFINED)
+    registers.write32(REG_INT_MASK, INT_ENABLED)
+    let high = registers.read32(REG_MAC_ADDR1)
+    let low = registers.read32(REG_MAC_ADDR0)
+    let mac: [UInt8; 6] = [byte_of(high, 8), byte_of(high, 0), byte_of(low, 24),
+                           byte_of(low, 16), byte_of(low, 8), byte_of(low, 0)]
+    var any = false
+    var i = 0
+    while i < 6 {
+        if mac[i] != 0 { any = true }
+        i = i + 1
+    }
+    if not any || (mac[0] & 1) != 0 { return SetupError.BadMac }
+    let up = try read_link(&var registers) catch {
+        match error {
+            case Busy -> { return SetupError.PhyBusy },
+            case NoPhy(found) -> { return SetupError.NoPhy(found) },
+        }
+    }
+    return Bringup(mac: mac, link_up: up)
+}
+
+/// Enables the receiver and the transmitter. The device then starts both
+/// rings at their first descriptor, which is where `Mac` starts.
+public func enable<R: Registers>(registers: &var R) {
+    registers.write32(REG_MODER, MODER_RUNNING)
+}
+
+// =============================================================================
+// Interrupts
+// =============================================================================
+
+/// The events one interrupt delivered.
+public struct InterruptEvents {
+    /// A frame was sent.
+    public tx_done: Bool,
+    /// A frame was received.
+    public rx_done: Bool,
+    /// A frame was dropped: no receive descriptor was free.
+    public dropped: Bool,
+}
+
+/// Reads `INT_SOURCE`, keeps the three defined bits, and writes them back to
+/// clear them: an undefined bit is neither cleared nor acted on, and no write
+/// is made when no defined bit is set.
+public func take_interrupt<R: Registers>(registers: &var R) -> InterruptEvents {
+    let bits = registers.read32(REG_INT_SOURCE) & INT_DEFINED
+    if bits != 0 { registers.write32(REG_INT_SOURCE, bits) }
+    InterruptEvents(tx_done: (bits & INT_TXB) != 0, rx_done: (bits & INT_RXB) != 0,
+                    dropped: (bits & INT_BUSY) != 0)
+}
+
+// =============================================================================
+// The rings
+// =============================================================================
+
+/// A completed receive: the frame's length, without the check sequence, or
+/// `oversize`, a frame longer than the MTU's (the device cut or padded it, and
+/// its length is not the wire's), whose descriptor is complete all the same.
+public struct RxDone {
+    public len: UInt32,
+    public oversize: Bool,
+}
+
+/// A completed transmit: whether the device reported it failed.
+public struct TxDone {
+    public failed: Bool,
+}
+
+/// Why a ring has nothing to give.
+public enum Poll {
+    /// No descriptor has completed.
+    case Pending,
+    /// A descriptor completed with a value that fails its check.
+    case Fault(fault: DeviceFault),
+}
+
+/// A transmit ring with no free descriptor.
+public struct TxFull {}
+
+/// The two rings' positions: each is a circle of its descriptors, filled and
+/// completed in order, and the device keeps the same order (it starts both at
+/// their first descriptor when enabled, and the last one wraps).
+public struct Mac {
+    rx_post: UInt32,
+    rx_take: UInt32,
+    rx_posted: UInt32,
+    tx_head: UInt32,
+    tx_tail: UInt32,
+    tx_inflight: UInt32,
+}
+
+extension Mac {
+    /// Both rings empty.
+    public init() -> Mac {
+        Mac(rx_post: 0, rx_take: 0, rx_posted: 0, tx_head: 0, tx_tail: 0, tx_inflight: 0)
+    }
+
+    /// Whether a receive descriptor is free to post.
+    public func rx_has_room(&self) -> Bool {
+        self.rx_posted < RX_DESCS
+    }
+
+    /// How many receive descriptors the device holds.
+    public func rx_posted(&self) -> UInt32 {
+        self.rx_posted
+    }
+
+    /// How many transmit descriptors are sent and not yet taken.
+    public func tx_inflight(&self) -> UInt32 {
+        self.tx_inflight
+    }
+
+    /// Gives the device a receive buffer at `address`: the buffer's address
+    /// stored, a barrier, then the flags that hand over the descriptor, the
+    /// last one wrapping to the first. A caller checks `rx_has_room`.
+    public func post_rx<H: Registers + Dma>(&var self, hardware: &var H, address: UInt32) {
+        if self.rx_posted >= RX_DESCS { panic("post_rx: every receive descriptor is posted") }
+        let index = TX_DESCS + self.rx_post
+        hardware.write32(desc_buffer(index), address)
+        hardware.barrier()
+        let wrap = if self.rx_post == RX_DESCS - 1 { RXD_WRAP } else { 0 }
+        hardware.write32(desc_flags(index), RXD_E | RXD_IRQ | wrap)
+        self.rx_post = (self.rx_post + 1) % RX_DESCS
+        self.rx_posted = self.rx_posted + 1
+    }
+
+    /// The next receive descriptor in order, when the device has completed it:
+    /// its flags and length read once and checked. The length the device
+    /// writes includes the frame check sequence; the answer's does not. A frame
+    /// longer than `MAX_FRAME_BYTES` is `oversize`, and has no length: the
+    /// caller drops it and the ring goes on. A length the device cannot have
+    /// written (below a header and the sequence, or past `RX_LIMIT_BYTES` and
+    /// the sequence it adds to a shorter frame) is a fault.
+    public func take_rx<H: Registers + Dma>(&var self, hardware: &var H) -> Result<RxDone, Poll> {
+        if self.rx_posted == 0 { return Poll.Pending }
+        let index = TX_DESCS + self.rx_take
+        let word = hardware.read32(desc_flags(index))
+        if (word & RXD_E) != 0 { return Poll.Pending }
+        // The device wrote the buffer before it cleared `E`.
+        hardware.barrier()
+        if (word & RXD_ERRORS) != 0 { return Poll.Fault(DeviceFault.ReceiveFailed(word)) }
+        let total = word >> 16
+        if total < FCS_BYTES + ETHERNET_HEADER_BYTES ||
+           total > RX_LIMIT_BYTES + FCS_BYTES - 1 {
+            return Poll.Fault(DeviceFault.ReceiveLength(total))
+        }
+        self.rx_take = (self.rx_take + 1) % RX_DESCS
+        self.rx_posted = self.rx_posted - 1
+        if total - FCS_BYTES > MAX_FRAME_BYTES { return RxDone(len: 0, oversize: true) }
+        return RxDone(len: total - FCS_BYTES, oversize: false)
+    }
+
+    /// Sends the `len` bytes at `address`: the buffer's address stored, a
+    /// barrier, then the flags that start the send, the last descriptor
+    /// wrapping to the first. The device pads a short frame to the minimum and
+    /// adds nothing else.
+    public func send<H: Registers + Dma>(&var self, hardware: &var H, address: UInt32,
+                                         len: UInt32) -> Result<Void, TxFull> {
+        if self.tx_inflight >= TX_DESCS { return TxFull() }
+        let index = self.tx_head
+        hardware.write32(desc_buffer(index), address)
+        hardware.barrier()
+        let wrap = if index == TX_DESCS - 1 { TXD_WR } else { 0 }
+        hardware.write32(desc_flags(index), (len << 16) | TXD_RD | TXD_IRQ | TXD_PAD | TXD_CRC | wrap)
+        self.tx_head = (index + 1) % TX_DESCS
+        self.tx_inflight = self.tx_inflight + 1
+        return
+    }
+
+    /// The oldest sent descriptor, when the device has finished it (`RD`
+    /// clear): whether it reported a failure. A failed send is the frame
+    /// lost, which the caller counts, and is not the device's fault.
+    public func take_tx<H: Registers>(&var self, hardware: &var H) -> Result<TxDone, Poll> {
+        if self.tx_inflight == 0 { return Poll.Pending }
+        let word = hardware.read32(desc_flags(self.tx_tail))
+        if (word & TXD_RD) != 0 { return Poll.Pending }
+        self.tx_tail = (self.tx_tail + 1) % TX_DESCS
+        self.tx_inflight = self.tx_inflight - 1
+        return TxDone(failed: (word & TXD_ERRORS) != 0)
+    }
+}

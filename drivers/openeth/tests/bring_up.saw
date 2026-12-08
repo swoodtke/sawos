@@ -1,0 +1,169 @@
+// Bring-up: the reset and the registers it sets read back, the descriptors
+// cleared, the rings split, the limits and the interrupt mask written, the
+// station address and the link read, and each refusal of a window or a device
+// that is not the emulator's MAC.
+
+import openeth.{DeviceFault, SetupError, bring_up, enable, read_link, LinkError}
+import openeth.fake.{EVENT_READ32, EVENT_WRITE32, Fake}
+import openeth.regs.{DESC_COUNT, INT_BUSY, INT_RXB, INT_TXB, MODER_DEFAULT, MODER_RST,
+                     MODER_RXEN, MODER_TXEN, REG_INT_MASK, REG_INT_SOURCE, REG_MIICOMMAND,
+                     REG_MODER, REG_PACKETLEN, REG_TX_BD_NUM, TX_DESCS, desc_buffer,
+                     desc_flags}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func refused(f: &var Fake, want: SetupError) -> Bool {
+    match bring_up(&var f) {
+        case Ok(_) -> false,
+        case Err(e) -> e == want,
+    }
+}
+
+func brings_up_the_emulators_mac() {
+    var f = Fake.qemu()
+    let up = try! bring_up(&var f)
+    check(up.link_up, "the link reads up")
+    check(up.mac[0] == 0x52 && up.mac[1] == 0x54 && up.mac[2] == 0x00 && up.mac[3] == 0x12 &&
+          up.mac[4] == 0x34 && up.mac[5] == 0x56, "the station address is read in order")
+    check(f.peek_register(REG_TX_BD_NUM) == TX_DESCS, "the rings are split at TX_DESCS")
+    check(f.peek_register(REG_PACKETLEN) == ((64 << 16) | 1522),
+          "the frame limits: 64, and a limit no legal frame and its sequence reaches")
+    check(f.peek_register(REG_INT_MASK) == (INT_TXB | INT_RXB | INT_BUSY),
+          "the three interrupts are unmasked")
+    check(f.peek_register(REG_MODER) == MODER_DEFAULT, "neither direction is enabled yet")
+    check(not f.irq_high(), "the line is low")
+}
+
+func reset_comes_first() {
+    var f = Fake.qemu()
+    let _ = try! bring_up(&var f)
+    check(f.find(EVENT_WRITE32, REG_INT_MASK as UInt64)! == 0, "the first access masks the interrupt")
+    check(f.find_write(REG_INT_SOURCE, INT_TXB | INT_RXB | INT_BUSY)! == 1, "then the sources are cleared")
+    check(f.find_write(REG_MODER, MODER_DEFAULT | MODER_RST)! == 2,
+          "MODER is written with RST set only after, so a source pending at the reset cannot hold the line")
+    let clear = f.find_write_after(0, REG_MODER, MODER_DEFAULT)!
+    let limits = f.find(EVENT_WRITE32, REG_PACKETLEN as UInt64)!
+    check(clear < limits, "RST is written clear before the limits")
+}
+
+func descriptors_are_cleared_before_anything_is_given() {
+    var f = Fake.qemu()
+    var i: UInt32 = 0
+    while i < DESC_COUNT {
+        f.plant_descriptor(i, 0x8000 | 0x4000, 0x4001_0000 + i * 2048)
+        i = i + 1
+    }
+    let _ = try! bring_up(&var f)
+    i = 0
+    var clean = true
+    while i < DESC_COUNT {
+        if f.peek_flags(i) != 0 || f.peek_buffer(i) != 0 { clean = false }
+        i = i + 1
+    }
+    check(clean, "every stale descriptor is cleared, as the reset leaves them")
+    let split = f.find(EVENT_WRITE32, REG_TX_BD_NUM as UInt64)!
+    let last_clear = f.find(EVENT_WRITE32, desc_flags(DESC_COUNT - 1) as UInt64)!
+    check(last_clear < split, "the descriptors are cleared before the rings are split")
+    let unmask = f.find_last(EVENT_WRITE32, REG_INT_MASK as UInt64)!
+    check(last_clear < unmask, "and before the interrupt is unmasked")
+    check(f.writes_to(desc_buffer(0)) == 1 && f.writes_to(desc_flags(0)) == 1,
+          "each descriptor word is stored once")
+}
+
+func clears_stale_interrupts() {
+    var f = Fake.qemu()
+    let _ = try! bring_up(&var f)
+    check(f.find_write(REG_INT_SOURCE, INT_TXB | INT_RXB | INT_BUSY) != None,
+          "the defined sources are cleared before the mask is written")
+}
+
+func a_window_that_is_not_the_device() {
+    var absent = Fake.qemu()
+    absent.absent = true
+    check(refused(&var absent, SetupError.ResetUnconfirmed), "an absent window never resets")
+    var tx = Fake.qemu()
+    tx.wrong_tx_bd_num = true
+    check(refused(&var tx, SetupError.NotOpenEth(REG_TX_BD_NUM, 0x20)),
+          "a TX_BD_NUM the reset does not set is refused")
+    var len = Fake.qemu()
+    len.wrong_packetlen = true
+    check(refused(&var len, SetupError.NotOpenEth(REG_PACKETLEN, 0x1234)),
+          "a PACKETLEN the reset does not set is refused")
+    check(len.writes_to(desc_flags(0)) == 0, "nothing is given to a window that is not the device")
+}
+
+func reset_never_completes() {
+    var f = Fake.qemu()
+    f.reset_never = true
+    check(refused(&var f, SetupError.ResetUnconfirmed), "a reset that never reads default is refused")
+    var late = Fake.qemu()
+    late.reset_reads = 5
+    let _ = try! bring_up(&var late)
+    var too_late = Fake.qemu()
+    too_late.reset_reads = 8
+    check(refused(&var too_late, SetupError.ResetUnconfirmed),
+          "a reset that takes all RESET_READS reads is not seen")
+}
+
+func bad_station_addresses() {
+    var zero = Fake.qemu()
+    zero.mac = [0, 0, 0, 0, 0, 0]
+    check(refused(&var zero, SetupError.BadMac), "an all-zero address is refused")
+    var group = Fake.qemu()
+    group.mac = [0x53, 0x54, 0, 0x12, 0x34, 0x56]
+    check(refused(&var group, SetupError.BadMac), "a group address is refused")
+}
+
+func the_link() {
+    var down = Fake.qemu()
+    down.set_link(false)
+    let up = try! bring_up(&var down)
+    check(not up.link_up, "a PHY that reports the link down is read as down")
+    var none = Fake.qemu()
+    none.phy_status = 0xFFFF
+    check(refused(&var none, SetupError.NoPhy(0xFFFF)), "a PHY that answers all ones is refused")
+    var zero = Fake.qemu()
+    zero.phy_status = 0
+    check(refused(&var zero, SetupError.NoPhy(0)), "a PHY that answers zero is refused")
+    var slow = Fake.qemu()
+    slow.mii_busy_reads = 15
+    let _ = try! bring_up(&var slow)
+    var stuck = Fake.qemu()
+    stuck.mii_busy_reads = 16
+    check(refused(&var stuck, SetupError.PhyBusy), "a management interface busy for every read is refused")
+    var again = Fake.qemu()
+    let _ = try! bring_up(&var again)
+    again.set_link(false)
+    let was = try! read_link(&var again)
+    check(not was, "read_link follows the PHY after bring-up")
+    again.phy_status = 0
+    match read_link(&var again) {
+        case Ok(_) -> { check(false, "a PHY that stops answering is an error") },
+        case Err(e) -> { check(e == LinkError.NoPhy(0), "the error names what it read") },
+    }
+}
+
+func enabling() {
+    var f = Fake.qemu()
+    let _ = try! bring_up(&var f)
+    enable(&var f)
+    check(f.peek_register(REG_MODER) == (MODER_DEFAULT | MODER_RXEN | MODER_TXEN),
+          "both directions are enabled, and the default's bits kept")
+}
+
+func main() {
+    brings_up_the_emulators_mac()
+    reset_comes_first()
+    descriptors_are_cleared_before_anything_is_given()
+    clears_stale_interrupts()
+    a_window_that_is_not_the_device()
+    reset_never_completes()
+    bad_station_addresses()
+    the_link()
+    enabling()
+}

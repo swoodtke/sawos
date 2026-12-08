@@ -1,0 +1,212 @@
+// The memory lifecycle's order and the failure classes: the ring is pinned
+// before any address in it is stored to a descriptor, unpinned only after a
+// reset read back as complete and every descriptor cleared, and left pinned
+// when the reset is not confirmed. Each class of failure answers its exit
+// code.
+
+import openeth.{Lifecycle, Mac, SetupError, Shutdown, bring_up, enable}
+import openeth.fake.{EVENT_PIN, EVENT_READ32, EVENT_UNMAP, EVENT_UNPIN, EVENT_WRITE32, Fake}
+import openeth.regs.{DESC_COUNT, MODER_DEFAULT, MODER_RST, REG_MODER, TX_DESCS, desc_buffer,
+                     desc_flags}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// A device with its ring pinned, receive buffers posted and a frame
+/// received.
+func running(f: &var Fake, lc: &var Lifecycle) -> Mac {
+    let _ = try! bring_up(&var f)
+    try! lc.pin_ring(&var f)
+    enable(&var f)
+    var mac = Mac()
+    var n: UInt32 = 0
+    while n < 8 {
+        mac.post_rx(&var f, lc.ring_address(n * 2048, 2048))
+        n = n + 1
+    }
+    f.receive(100)
+    mac
+}
+
+func pin_comes_before_any_address() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    let _ = try! bring_up(&var f)
+    try! lc.pin_ring(&var f)
+    enable(&var f)
+    var mac = Mac()
+    mac.post_rx(&var f, lc.ring_address(0, 2048))
+    let pin = f.find(EVENT_PIN, 0)!
+    let cleared = f.find(EVENT_WRITE32, desc_buffer(TX_DESCS) as UInt64)!
+    check(cleared < pin && f.value_at(cleared) == 0, "before the Pin the descriptor holds only zero")
+    let address = f.find_after(pin, EVENT_WRITE32, desc_buffer(TX_DESCS) as UInt64)!
+    check(f.value_at(address) == (lc.ring_address(0, 2048) as UInt64),
+          "the ring's address is stored only after the Pin")
+    check(lc.ring_pinned(), "the ring is held pinned")
+    check(lc.ring_address(2048, 100) == f.ring_base as UInt32 + 2048, "an address is the pin's base and the offset")
+}
+
+func client_gone_order() {
+    // The reset completes late: five reads answer the old value first.
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    let _ = running(&var f, &var lc)
+    f.reset_reads = 5
+    f.clear_log()
+    let code = lc.give_up(&var f, Shutdown.ClientGone)
+    check(code == 0, "the client gone is exit 0")
+    let reset = f.find_write(REG_MODER, MODER_DEFAULT | MODER_RST)!
+    let clear = f.find_write(REG_MODER, MODER_DEFAULT)!
+    check(f.count_after(reset, EVENT_READ32, REG_MODER as UInt64) == 6,
+          "MODER is read until it reads the default: five old, then the default")
+    let last_read = f.find_last(EVENT_READ32, REG_MODER as UInt64)!
+    let unpin = f.find(EVENT_UNPIN, 0)!
+    let unmap = f.find(EVENT_UNMAP, 0)!
+    let cleared = f.find(EVENT_WRITE32, desc_flags(DESC_COUNT - 1) as UInt64)!
+    check(reset < clear && clear < last_read, "RST is set, written clear, and then MODER is read")
+    check(last_read < cleared, "no descriptor is cleared before the reset is seen complete")
+    check(cleared < unpin, "every descriptor is cleared before the Unpin")
+    check(unpin < unmap, "unpinned, then unmapped")
+    check(f.early_unpins == 0 && f.early_unmaps == 0, "the device had stopped when the pin dropped")
+    check(f.dirty_at_unpin == 0, "no descriptor held an address at the Unpin")
+    check(not lc.ring_pinned(), "nothing is left pinned")
+}
+
+func a_give_up_with_an_interrupt_pending_leaves_the_line_low() {
+    // The model's reset clears the registers and does not move the line: with
+    // `TXB` set and unmasked, a reset alone would hold it high for good.
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    var mac = running(&var f, &var lc)
+    try! mac.send(&var f, lc.ring_address(0, 100), 100)
+    check(f.irq_high(), "a send leaves the line high until its interrupt is taken")
+    let code = lc.give_up(&var f, Shutdown.ClientGone)
+    check(code == 0, "the give-up is clean")
+    check(not f.irq_high(), "and the line is low after it")
+
+    // A reset with nothing masked first, as the model sees one, keeps it high.
+    var raw = Fake.qemu()
+    let _ = try! bring_up(&var raw)
+    enable(&var raw)
+    var lc2 = Lifecycle()
+    try! lc2.pin_ring(&var raw)
+    var mac2 = Mac()
+    try! mac2.send(&var raw, lc2.ring_address(0, 100), 100)
+    raw.write32(REG_MODER, MODER_DEFAULT | MODER_RST)
+    check(raw.irq_high(), "the fake holds the line through a bare reset, as the model does")
+}
+
+func early_unpin_is_seen() {
+    // The fake's own check: an Unpin while a direction is enabled is counted.
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    let _ = running(&var f, &var lc)
+    f.unpin()
+    check(f.early_unpins == 1, "an Unpin with the device enabled is counted")
+    check(f.dirty_at_unpin == 8, "and the eight descriptors posted are counted")
+}
+
+func unconfirmed_reset() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    let _ = running(&var f, &var lc)
+    f.reset_never = true
+    f.clear_log()
+    let code = lc.give_up(&var f, Shutdown.ClientGone)
+    check(code == 4, "a reset that is not confirmed is exit 4")
+    check(f.find(EVENT_UNPIN, 0) == None && f.find(EVENT_UNMAP, 0) == None,
+          "nothing is unpinned or unmapped")
+    check(lc.ring_pinned(), "the ring is left pinned")
+    check(f.writes_to(desc_flags(TX_DESCS)) == 0, "and no descriptor is touched, for the device may still use it")
+}
+
+func exit_codes_and_unmaps() {
+    var gone = Fake.qemu()
+    var lc1 = Lifecycle()
+    let _ = running(&var gone, &var lc1)
+    check(lc1.give_up(&var gone, Shutdown.RingFault) == 2, "a ring fault is exit 2")
+    check(gone.find(EVENT_UNMAP, 0) != None, "and the ring is unmapped")
+
+    var fault = Fake.qemu()
+    var lc2 = Lifecycle()
+    let _ = running(&var fault, &var lc2)
+    check(lc2.give_up(&var fault, Shutdown.DeviceFault) == 3, "a device fault is exit 3")
+    check(fault.find(EVENT_UNPIN, 0) != None && fault.find(EVENT_UNMAP, 0) != None,
+          "the ring is unpinned and unmapped")
+
+    var refused = Fake.qemu()
+    var lc3 = Lifecycle()
+    let _ = try! bring_up(&var refused)
+    try! lc3.pin_ring(&var refused)
+    check(lc3.give_up(&var refused, Shutdown.Refused) == 1, "a refusal is exit 1")
+    check(refused.find(EVENT_UNPIN, 0) != None, "what is pinned is unpinned")
+    check(refused.find(EVENT_UNMAP, 0) == None, "and a refusal unmaps nothing")
+}
+
+func nothing_pinned_unpins_nothing() {
+    var f = Fake.qemu()
+    var lc = Lifecycle()
+    let _ = try! bring_up(&var f)
+    check(lc.give_up(&var f, Shutdown.Refused) == 1, "a refusal before the pin is exit 1")
+    check(f.find(EVENT_UNPIN, 0) == None && f.find(EVENT_UNMAP, 0) == None,
+          "and unpins and unmaps nothing")
+}
+
+func is_setup_error(r: Result<Void, SetupError>, want: SetupError) -> Bool {
+    match r {
+        case Ok(_) -> false,
+        case Err(e) -> e == want,
+    }
+}
+
+func is_ok(r: Result<Void, SetupError>) -> Bool {
+    match r {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+func the_pin_is_checked() {
+    var refused = Fake.qemu()
+    var lc = Lifecycle()
+    refused.pin_refused = true
+    check(is_setup_error(lc.pin_ring(&var refused), SetupError.PinRefused), "a refused Pin is refused")
+    check(not lc.ring_pinned(), "and nothing is held")
+
+    var odd = Fake.qemu()
+    var lc2 = Lifecycle()
+    odd.ring_base = 0x4001_0002
+    check(is_setup_error(lc2.pin_ring(&var odd), SetupError.RingMisaligned(0x4001_0002)),
+          "a ring that is not word aligned is refused")
+    check(lc2.ring_pinned(), "and stays pinned for the give-up")
+    let _ = lc2.give_up(&var odd, Shutdown.Refused)
+    check(odd.find(EVENT_UNPIN, 0) != None, "which unpins it")
+
+    var high = Fake.qemu()
+    var lc3 = Lifecycle()
+    high.ring_base = 0xFFFF_F000
+    high.ring_len = 0x2000
+    check(is_setup_error(lc3.pin_ring(&var high), SetupError.RingAbove4G(0x1_0000_1000)),
+          "a ring that ends past 4 GiB is refused")
+
+    var edge = Fake.qemu()
+    var lc4 = Lifecycle()
+    edge.ring_base = 0xFFFF_E000
+    edge.ring_len = 0x2000
+    check(is_ok(lc4.pin_ring(&var edge)), "a ring that ends at 4 GiB is taken")
+}
+
+func main() {
+    pin_comes_before_any_address()
+    client_gone_order()
+    a_give_up_with_an_interrupt_pending_leaves_the_line_low()
+    early_unpin_is_seen()
+    unconfirmed_reset()
+    exit_codes_and_unmaps()
+    nothing_pinned_unpins_nothing()
+    the_pin_is_checked()
+}

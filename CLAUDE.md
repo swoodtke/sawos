@@ -112,6 +112,12 @@ drivers/           # userspace device drivers and the protocol packages their
                    # behind `Registers` and `Dma` traits, with a fake device
                    # for its hosted tests, and svc-virtio-net/ the network
                    # driver over it, serving netdevproto from memory it pins;
+                   # openeth/ is the ESP32-S3 emulator's OpenCores Ethernet MAC
+                   # (a device no part has) behind `Registers` and `Dma`
+                   # traits, its descriptors the device's own and only the
+                   # frames' buffers pinned, with a fake device for its
+                   # hosted tests, and svc-openeth/ the network driver over
+                   # it, on the interrupt matrix's source 0;
                    # netserve/ is the network server's hosted core: one
                    # netstack on a driver's ring, served to applications as
                    # sockproto, over a `Link` trait, with fake rings and a
@@ -262,7 +268,8 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/uartcore/`,
 `drivers/pktring/`, `drivers/netdevproto/`, `drivers/hciproto/`,
 `drivers/wlanproto/`, `drivers/sockproto/`, `drivers/netstack/`,
-`drivers/netserve/`, `drivers/virtio/`, `tools/netpeer/` and `rt/common/`,
+`drivers/netserve/`, `drivers/virtio/`, `drivers/openeth/`, `tools/netpeer/`
+and `rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A full run also
 compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails
@@ -336,6 +343,13 @@ speed. `net` names the peer's script, and `device` (`none` leaves the
 transport empty), `props` and `legacy` for QEMU's `-device`; the case's
 `expect_peer` is the peer's log, line for line. The case table's `net_bus` is
 the virtio-mmio bus QEMU places the device at.
+The ESP32-S3 smoke boots a `net` case the same way (`_net_command_esp32s3`):
+its device is the machine's own OpenCores Ethernet MAC, which takes the NIC
+`-net nic,model=open_eth,netdev=net0` of the stream netdev (this QEMU has no
+`monitor-qmp` object, so QMP is `-mon`), and the peer's log is held as on the
+gate. A case's `nic` key gives the NIC of one that has no peer: `none` makes a
+machine with no MAC at all (`-nic none`; any other run has one, for QEMU makes
+a default NIC), and a model's backend, `user`, one on QEMU's user network.
 
 A case may name devices of its board (`devices`), each a device row of its
 table in the case's order, read with `sosimage devices`, and give the build

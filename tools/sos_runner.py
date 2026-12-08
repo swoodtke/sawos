@@ -1678,6 +1678,10 @@ R8_SMOKE = [
     # a fault taken on a windowed spill and fill, with code and stack in the
     # PSRAM's reach
     "windowed_spill_fault4_r8", "windowed_fill_fault4_r8",
+    # the network driver over the emulator's Ethernet MAC, the gate's
+    # `net_ping` with the peer's log: the device's descriptors, its interrupt
+    # and the pinned ring through the PSRAM board's kernel
+    "net_ping_r8",
     # the second core started after the PSRAM's bring-up, and a process on
     # it in place from flash
     "core_place_r8",
@@ -22336,6 +22340,7 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "netstack"),
                 os.path.join(DRIVERS_DIR, "netserve"),
                 os.path.join(DRIVERS_DIR, "virtio"),
+                os.path.join(DRIVERS_DIR, "openeth"),
                 NETPEER_DIR,
                 os.path.dirname(SOSRT_DIR)]
 
@@ -23116,6 +23121,23 @@ def _net_command(qemu, arch, elf, net, port, qmp_fd, bus, case=None):
     return cmd
 
 
+def _net_command_esp32s3(qemu, flash, extra, machine, port, qmp_fd):
+    """QEMU's command line for an ESP32-S3 `net` case: the flash image booted
+    as the machine `machine`, paused, with QMP on the inherited descriptor
+    `qmp_fd` and the stream to the peer's `port`, as `_net_command` has it.
+    The network device is the machine's own OpenCores Ethernet MAC at its
+    address, which the machine creates only when a NIC of its model is given:
+    `-nic` has no spelling for a stream backend with its address, so the NIC
+    is the `-net nic` of the netdev. This QEMU has no `monitor-qmp` object, so
+    QMP is `-mon`."""
+    return [*_esp32s3_qemu_command(qemu, flash, extra, machine), "-S",
+            "-chardev", f"socket,id=qmp0,fd={qmp_fd}",
+            "-mon", "chardev=qmp0,mode=control",
+            "-netdev", "stream,id=net0,server=off,addr.type=inet,"
+                       f"addr.host=127.0.0.1,addr.port={port}",
+            "-net", f"nic,model=open_eth,netdev=net0,macaddr={NET_MAC}"]
+
+
 def _net_bus(case, arch):
     """The virtio-mmio bus a `net` case's device sits on: the case's
     `net_bus` for this profile, else the profile's own."""
@@ -23148,9 +23170,12 @@ def _start_peer(netpeer, script):
     return peer, int(words[1])
 
 
-def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None):
+def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None,
+                  command=None):
     """Run the ELF under QEMU with the peer of `net` wired to its network
-    device, as the comment above says.
+    device, as the comment above says. A machine that is not the `virt`
+    boards' gives `command`, `(port, qmp_fd) -> argument list`, in place of
+    `_net_command` (`_net_command_esp32s3`).
 
     Returns (exit_status, stdout, timed_out, peer) where `peer` is
     (exit_status, log_lines, stderr): the lines the peer printed after its
@@ -23163,8 +23188,11 @@ def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None):
     peer = None
     try:
         peer, port = _start_peer(netpeer, net.get("script", "ping"))
-        cmd = _net_command(qemu, arch, elf, net, port, child.fileno(), bus,
-                           case)
+        if command is not None:
+            cmd = command(port, child.fileno())
+        else:
+            cmd = _net_command(qemu, arch, elf, net, port, child.fileno(), bus,
+                               case)
         proc = subprocess.Popen(cmd, stdin=read_fd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
                                 pass_fds=(child.fileno(),))
@@ -26381,11 +26409,22 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # gate's boards are typed at; `stdin_after` holds the typing back
         # until the console has printed that text.
         case = case or {}
-        return _boot_esp32s3(qemu, flash, timeout_s, extra,
-                             feed=case.get("stdin"),
-                             at_once=case.get("stdin_at_once", False),
-                             feed_after=case.get("stdin_after"),
-                             machine=machine)
+        if case.get("net"):
+            # The peer, and the machine paused until its netdev connects: the
+            # gate's `_run_net_qemu`, over this machine's command line. It
+            # answers the peer's log too, which `_judge_boots` holds to
+            # `expect_peer`.
+            status, out, timed_out, peer = _run_net_qemu(
+                qemu, None, None, case["net"], netpeer, None, case,
+                command=lambda port, fd: _net_command_esp32s3(
+                    qemu, flash, extra, machine, port, fd))
+            return out, (None if timed_out else status), peer
+        out, status = _boot_esp32s3(qemu, flash, timeout_s, extra,
+                                    feed=case.get("stdin"),
+                                    at_once=case.get("stdin_at_once", False),
+                                    feed_after=case.get("stdin_after"),
+                                    machine=machine)
+        return out, status, None
 
     rom = ESP32_ROM_LINE if esp32 else "ESP-ROM:esp32s3-20210327"
     banner = ("SOS M1: kernel up on xtensa (ESP32)" if esp32
@@ -26970,6 +27009,38 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                            "SOS irqtb: 27 raised, line 10 unmasked again, "
                            f"poll={irq_none}",
                            f"SOS irqtb: 27 unmasked, poll={irq_poll}",
+                           halt_pass],
+            "expect_clean_exit": True,
+        },
+        {
+            # Which matrix source the emulator's OpenCores Ethernet MAC raises
+            # (`tests/xtensa/openeth_irq.saw`): one frame sent leaves its
+            # transmit interrupt set, and each source in turn is routed to a
+            # CPU interrupt while the device sends its level again. Exactly
+            # one source makes it pending: 0 (ABI.md §22b).
+            "name": "openeth_irq",
+            "src": os.path.join(board_tests, "openeth_irq.saw"),
+            "nic": "user",
+            "expect_out": [rom,
+                           "SOS openeth: INT_SOURCE after one frame: "
+                           "0x00000001",
+                           "SOS openeth: source 0x00000000\n"
+                           "SOS openeth: sources that raised it: "
+                           "0x00000001",
+                           halt_pass],
+            "expect_clean_exit": True,
+        },
+        {
+            # The same probe in a machine with no MAC at the window: nothing
+            # is sent, no interrupt is set, and no source raises one.
+            "name": "openeth_irq_no_device",
+            "src": os.path.join(board_tests, "openeth_irq.saw"),
+            "nic": "none",
+            "expect_out": [rom,
+                           "SOS openeth: INT_SOURCE after one frame: "
+                           "0x00000000",
+                           "SOS openeth: sources that raised it: "
+                           "0x00000000",
                            halt_pass],
             "expect_clean_exit": True,
         },
@@ -31370,6 +31441,63 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                        "root: heap ended status=65536"],
         "expect_clean_exit": True,
     })
+    # The gate's `net_ping` on this board, over the emulator's OpenCores
+    # Ethernet MAC (`tests/images/net_ping_s3.toml`): the driver
+    # (`drivers/svc-openeth`) serves the pinger, whose arena is in the PSRAM,
+    # and the runner's peer answers on the other end of the NIC's netdev
+    # (`_net_command_esp32s3`), the machine paused until it connects. The
+    # peer's log is the gate's, frame for frame.
+    process_cases.append({
+        "name": "net_ping_r8",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "image_file": {ESP32S3_R8_ARCH["name"]: "net_ping_s3.toml"},
+        "net": {"script": "ping"},
+        "expect_out": ["{banner}",
+                       psram_up_line,
+                       "SOS openeth: mac 52:54:00:12:34:56, link up, "
+                       "mtu 1500, descriptors 64 and 64",
+                       "SOS netping: attached, mac 52:54:00:12:34:56, "
+                       "mtu 1500, slots 8 and 8",
+                       "SOS netping: link up",
+                       "SOS netping: 10.0.2.15 pinging 10.0.2.2",
+                       "SOS netping: reply 1 from 10.0.2.2, 56 bytes",
+                       "SOS netping: reply 2 from 10.0.2.2, 56 bytes",
+                       "SOS netping: reply 3 from 10.0.2.2, 56 bytes",
+                       "SOS netping: driver rx=4 rx_dropped=0 tx=5 "
+                       "tx_errors=0 ring_faults=0",
+                       "SOS netping: stack drops=0",
+                       "SOS: process exit: code={zero} process={two}",
+                       "SOS openeth: client gone: device reset, ring "
+                       "unmapped",
+                       "SOS openeth: rx=4 tx=5 tx_errors=0 rx_dropped=0 "
+                       "ring_faults=0 abandoned=0",
+                       "SOS: process exit: code={zero} process={one}",
+                       "root: net ended status=65536"],
+        "expect_peer": NET_PING_PEER,
+        "expect_clean_exit": True,
+    })
+    # The same image in a machine started with `-nic none`, so there is no MAC
+    # at the window: it reads 0 and drops writes, and the driver, which holds
+    # the window to what a reset leaves, refuses it and ends with its reset
+    # unconfirmed, with nothing pinned to leave, so the pinger's `Attach`
+    # meets the end of the connection.
+    process_cases.append({
+        "name": "openeth_no_device",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "board": "r8",
+        "nic": "none",
+        "flash_commands": flash_once,
+        "image_file": {ESP32S3_R8_ARCH["name"]: "openeth_no_device.toml"},
+        "expect_out": ["{banner}",
+                       psram_up_line,
+                       "SOS openeth: refused: the reset never completed",
+                       "SOS openeth: the reset did not complete: left pinned: "
+                       "ring no",
+                       "root: net ended status=65540"],
+        "expect_clean_exit": True,
+    })
     # The shipping kernel on this board stopped at `memory_init` by a part
     # whose eFuse names no PSRAM, before root is loaded: the transcript ends
     # at the stop's halt. Its boot with the PSRAM up is `psram_boot`, the
@@ -32484,7 +32612,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         trace = os.path.join(board_build, f"{case['name']}.trace.txt")
         if os.path.exists(trace):
             os.remove(trace)
-        if case.get("nic"):
+        if case.get("nic") == "none":
+            # The machine makes its Ethernet MAC for the default NIC too, so
+            # a run with no MAC at its window says so.
+            args += ["-nic", "none"]
+        elif case.get("nic"):
             args += ["-nic", f"{case['nic']},model=open_eth"]
         args += ["-trace", "m25p80_command_decoded"]
         if stores:
@@ -32873,10 +33005,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 # judged as a pass that ended there.
                 out, status = _boot_esp32s3(qemu, flash, QUIET_HALT_S, extra,
                                             machine=machine)
+                peer = None
                 if status is None:
                     status = 0
             else:
-                out, status = boot(flash, extra, case)
+                out, status, peer = boot(flash, extra, case)
         except ToolError as e:
             if case.get("expect_build_error") and \
                     case["expect_build_error"] in str(e):
@@ -32902,12 +33035,12 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         else:
             # The first boot is already run; a case with `boots` boots again
             # (`_judge_boots`), each a fresh emulator on the same image.
-            first_boot = [(out, status)]
+            first_boot = [(out, status, peer)]
 
             def boot_again():
-                o, st = first_boot.pop() if first_boot else \
+                o, st, pr = first_boot.pop() if first_boot else \
                     boot(flash, extra, case)
-                return st, o, st is None, None
+                return st, o, st is None, pr
             ok, reason, _first = _judge_boots(case, case_arch(case),
                                               boot_again)
         # The flash's own view of the run: every command it decoded. In
@@ -33031,6 +33164,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             emit(f"    {line}")
         emit("    --- end ---")
         return bad, only, lines
+
+    # The network peer, built once for the cases that boot one.
+    netpeer = None
+    if any(c.get("net") for c in cases if c["name"] not in skips):
+        netpeer = _netpeer_binary(blade_bin)
 
     tags = {}
     row = 0

@@ -369,7 +369,7 @@ reads 0 and drops writes, §9):
 0x600C_2000-0x600C_2FFF  misc.esp32s3.intmatrix
 0x600C_4000-0x600C_57FF  esp32s3.icache        cache control
 0x600C_C000-0x600C_C05F  misc.esp32s3.xts_aes
-0x600C_D000-0x600C_D7FF  open_eth              NOT SILICON
+0x600C_D000-0x600C_D7FF  open_eth              NOT SILICON (§22)
 ```
 
 `esp32s3.iomux` (0x6000_9000) and `esp32s3.rmt` (0x6001_6000) appear at
@@ -1998,6 +1998,14 @@ interrupt sources are counted from `ETS_WIFI_MAC_INTR_SOURCE` = 0 in
 a `lines` table; `BT_BB` is on 5 and `BLE_CORE` on `ETS_RWBLE_INTR_SOURCE`, 8.
 Source 0 is a real source on the part, and `[lines] count` bounds every line
 to the matrix's 0 to 98 (`INTMATRIX_MAX_SOURCE`).
+
+A line number may be shared by rows of different machines: source 0 is
+`WIFI_MAC`'s on the part and `OPENETH`'s on the emulator (§22), and both are
+rows of the board. The board reader refuses a number reused within one row, a
+reserved one, one past the count, and the two keys together, and lets two rows
+name the same number; an image may bind it once, and the plan refuses one
+whose processes bind two rows on one number, naming both rows. No image runs
+on both machines.
 
 Two extents are not in any header of that IDF: the `WIFI_MAC` range's base,
 whose last page is the one that holds `WDEV_RND_REG`, and `BLE_CORE`, whose
@@ -7013,3 +7021,124 @@ printed words are not matched.
   stops a running core, and the reset hold keeps it stopped.
 - **C3, `s3_core_nmi`** (`tests/xtensa/core_nmi.saw`): the stop reaching a
   core 1 that masked every interrupt, by its NMI, on the part.
+
+
+## 22. The emulator's Ethernet MAC
+
+**Not silicon.** Espressif's QEMU gives the S3 machine an OpenCores Ethernet
+MAC (`hw/net/opencores_eth.c`, instantiated by `esp32s3_init_openeth`) with a
+subset of a DP83848C PHY. No ESP32-S3 has it, and a program that uses it runs
+on the emulator alone. It is on both boards' device tables as `OPENETH`,
+`type = "opencores-eth"`, the window `0x600C_D000`, 0x1000 long, and the
+line 0.
+
+### 22a. When the machine has it
+
+`qemu_create_nic_device("open_eth", true, NULL)` makes the device for a NIC
+given with `model=open_eth`, and for the NIC QEMU makes by default when none
+is given, so a machine has it in every run but one started with `-nic none`,
+which has none: its window reads 0 and drops writes (§9). The model has a NIC
+backend or none: with the default NIC it is a user-mode network that answers
+nothing the guest cares about, and with a stream netdev it is the runner's
+peer:
+
+```
+-netdev stream,id=net0,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=P
+-net nic,model=open_eth,netdev=net0,macaddr=52:54:00:12:34:56
+```
+
+(`-nic stream,...` is refused by this QEMU: "Parameter 'type' is missing".)
+The MAC address is the NIC's. The machine's QMP is `-mon chardev=...,
+mode=control`: this build has no `monitor-qmp` object. `_net_command_esp32s3`
+is the command line, and `net` cases are paused (`-S`) until the netdev reads
+connected, as the gate's are.
+
+### 22b. The interrupt
+
+The device's interrupt is **matrix source 0**: `ETS_ETH_MAC_INTR_SOURCE` is
+defined as `ETS_WIFI_MAC_INTR_SOURCE` (`esp32s3_intc.h`), and a probe on the
+emulator found it so: each source in 0..98 but the kernel's own was routed to
+a CPU interrupt, the device's `INT_MASK` written 0 and then `TXB` (which sends
+its level again whatever route it found, §6c), and INTERRUPT read, and source 0
+alone made it pending. The line is level: it follows
+whether `INT_SOURCE & INT_MASK` is nonzero, at each write that sets a source or
+changes either register. Source 0 is a line like any other
+(`IRQ_NONE` is 0xFF, §6c); `irq_source_zero` holds the HAL taking and
+answering it. A reset does not move the line: the model clears
+`INT_SOURCE` and `INT_MASK` without calling `qemu_set_irq`, so only a write
+of one of them lowers it, and a source pending and unmasked at a reset leaves
+the line high for good. The driver writes `INT_MASK` 0, then clears
+`INT_SOURCE`, before every `RST`.
+
+### 22c. The window
+
+Registers, 32 bits wide at the window's base:
+
+```
+0x00 MODER       0xA000 after a reset: PAD 0x8000, CRCEN 0x2000; RST 0x800,
+                 TXEN 0x2, RXEN 0x1, BRO 0x8 (set: reject broadcast)
+0x04 INT_SOURCE  write 1 to clear. TXB 0x1, RXB 0x4, BUSY 0x10
+0x08 INT_MASK
+0x18 PACKETLEN   0x0040_0600 after a reset: MINFL in 31:16, MAXFL in 15:0
+0x20 TX_BD_NUM   0x40 after a reset; a write of 0x80 or more is ignored
+0x2C MIICOMMAND  RSTAT 0x2 reads the PHY register MIIADDRESS names
+0x30 MIIADDRESS  register in 12:8, PHY in 4:0 (the PHY is 1)
+0x34 MIITX_DATA
+0x38 MIIRX_DATA
+0x3C MIISTATUS   read only: LINKFAIL 0x1 (BUSY 0x2 is silicon's; never set)
+0x40 MAC_ADDR0   bytes 2..5, byte 2 in 31:24
+0x44 MAC_ADDR1   bytes 0 and 1, byte 0 in 15:8
+```
+
+and the 128 buffer descriptors, which are **the device's own storage**, not
+memory the driver lays out: eight bytes each from `+0x400`, the flags and
+length word, then the buffer's address. Only the frames' buffers are in
+memory, so only they are pinned. `TX_BD_NUM` splits them: `0..TX_BD_NUM` is the
+transmit ring and the rest the receive ring. A reset does not clear the
+descriptors.
+
+What the model does that the driver depends on:
+
+- a write of `MODER` with `RST` newly set resets the registers and leaves the
+  written value in `MODER`, `RST` included, so the driver writes it back clear;
+- `RXEN` newly set starts the receive ring at descriptor `TX_BD_NUM`, `TXEN`
+  newly set starts the transmit ring at 0 and sends at once any descriptor
+  with `RD` set there;
+- a transmit descriptor is sent the moment a write makes the descriptor at the
+  transmitter's position have `RD` set and a length over 4: the buffer's
+  address is read then, so it is stored first. The send is synchronous: `RD`
+  and the failure bits are clear when the write returns, and `TXB` is set when
+  the descriptor has `IRQ`. Only the descriptor at the transmitter's position
+  is sent, and it moves on by one, to 0 at `TX_BD_NUM` or after a descriptor
+  with `WR`;
+- a received frame goes in the descriptor at the receiver's position if it has
+  `E`; with none the device sets `BUSY` and drops the frame. The device
+  writes `min(frame, MAXFL)` bytes, pads to `MINFL` with `PAD`, and appends four
+  zero bytes of check sequence unless the frame was cut at `MAXFL` or padded
+  over them, so the length in the descriptor is the frame's and the four, and
+  what the device writes at a buffer is at most `MAXFL` + 3. A frame that
+  reaches `MAXFL` is cut with no flag (`TL` is `HUGEN`'s), so the driver sets
+  `MAXFL` to 1522, which no legal frame (1514 bytes, 1518 with its four)
+  reaches, and takes everything longer as oversize; `E` is cleared
+  last; the receiver moves on by one, to `TX_BD_NUM` after a descriptor with
+  `WRAP` or the last of all 128;
+- a multicast address that is not broadcast is dropped (the hash registers are
+  zero), and `BRO` clear accepts broadcast.
+
+The driver sets `PACKETLEN` to 64 and 1522, so the device writes at most 1525
+bytes at a buffer, which a 2048 byte slot holds.
+
+### 22d. The link
+
+The PHY answers at address 1: BMSR (register 1) bit 2 is the link, read by
+`MIICOMMAND` after `MIIADDRESS`; an address that is not 1 reads `0xFFFF`. The
+link follows the netdev's. The device raises no interrupt for a change, so the
+driver reads it on every interrupt it takes.
+
+### 22e. What is held, and where
+
+`drivers/openeth` is the hosted library, its fake device this section's model;
+`drivers/svc-openeth` is the driver; `net_ping_r8` is the gate's `net_ping`
+over it, on the `esp32s3-r8` board: the pinger's data (the stack's tables and
+buffers) does not link into the SRAM's process range, so its arena is the
+PSRAM's; `openeth_no_device` is the driver's refusal of a window with no MAC.

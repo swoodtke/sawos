@@ -1,0 +1,107 @@
+// Which interrupt-matrix source the emulator's OpenCores Ethernet MAC raises.
+//
+// The device is the emulator's alone (hal/xtensa-esp32s3/ABI.md §3, §22): the
+// machine connects its one interrupt to a matrix source of its own choosing,
+// which no document of the part states, so the kernel finds it. This drives
+// the device and the matrix directly, with no process and none of the HAL's
+// line bookkeeping, since that treats source 0 as "no source":
+//
+//   the MAC is reset, one 64-byte frame is queued in transmit descriptor 0
+//   with its interrupt bit set, and the transmitter is enabled, which sends
+//   it at once and leaves `INT_SOURCE.TXB` set;
+//   for each source, the source is routed to CPU interrupt 3 (level), the
+//   device's `INT_MASK` is written 0 and then `TXB`, which makes it send its
+//   level again whatever route it found, and INTERRUPT is read;
+//   a source whose route made CPU interrupt 3 pending is printed, and the
+//   device's level is lowered with the source still routed, so the emulator's
+//   matrix (ABI.md §6c) leaves nothing high for the next one.
+//
+// The sources the kernel itself uses (the comparators' and the software
+// interrupts between the cores) are skipped. A run with no `open_eth` device
+// in the machine (`-nic none`) prints no source, and `INT_SOURCE` reads 0
+// (the case `openeth_irq_no_device`).
+
+import kcore.{console}
+import hal
+import xtcore.{cpu_int_clear, cpu_int_enable, matrix_pending, matrix_reset, matrix_route}
+
+struct Word { v: UInt32 }
+
+static MAC: UInt = 0x600C_D000
+static MAC_DESC: UInt = 0x600C_D400
+static MATRIX: UInt = 0x600C_2000
+static LAST_SOURCE: UInt = 98
+
+static MODER: UInt = 0x00
+static INT_SOURCE: UInt = 0x04
+static INT_MASK: UInt = 0x08
+
+static MODER_DEFAULT: UInt32 = 0xA000
+static MODER_RST: UInt32 = 0x800
+static MODER_TXEN: UInt32 = 0x2
+static INT_TXB: UInt32 = 0x1
+
+static TXD_RD: UInt32 = 0x8000
+static TXD_IRQ: UInt32 = 0x4000
+static TXD_WR: UInt32 = 0x2000
+static TXD_PAD: UInt32 = 0x1000
+
+/// Where the frame's bytes are: the start of the process range, which this
+/// kernel never hands to a process.
+static FRAME: UInt32 = 0x3FCB_0000
+static FRAME_LEN: UInt32 = 64
+
+/// The CPU interrupt each source is tried on.
+static PROBE_CPU_INT: UInt = 3
+
+func reg(offset: UInt) unsafe -> UnsafeMemory<Word, Device> {
+    UnsafeMemory<Word, Device>(MAC + offset)
+}
+
+func put(label: String, value: UInt) unsafe {
+    let uart = console()
+    uart.write_str("SOS openeth: ")
+    uart.write_str(label)
+    uart.write_hex(value)
+    uart.write_str("\n")
+}
+
+/// The kernel's own sources, which are not tried.
+func is_kernel_source(source: UInt) -> Bool {
+    source == 57 || source == 58 || (source >= 79 && source <= 82)
+}
+
+@export("kmain")
+func kmain() unsafe {
+    hal.intc_init()
+    matrix_reset(MATRIX, LAST_SOURCE)
+    cpu_int_enable(PROBE_CPU_INT)
+    cpu_int_clear(1 << PROBE_CPU_INT)
+
+    reg(MODER).v.write(MODER_DEFAULT | MODER_RST)
+    reg(MODER).v.write(MODER_DEFAULT)
+    UnsafeMemory<Word, Device>(MAC_DESC + 4).v.write(FRAME)
+    UnsafeMemory<Word, Device>(MAC_DESC).v.write(
+        (FRAME_LEN << 16) | TXD_RD | TXD_IRQ | TXD_WR | TXD_PAD)
+    reg(MODER).v.write(MODER_DEFAULT | MODER_TXEN)
+    put("INT_SOURCE after one frame: ", reg(INT_SOURCE).v.read() as UInt)
+
+    var fired: UInt = 0
+    var source: UInt = 0
+    while source <= LAST_SOURCE {
+        if not is_kernel_source(source) {
+            reg(INT_MASK).v.write(0)
+            matrix_route(MATRIX, source, PROBE_CPU_INT)
+            reg(INT_MASK).v.write(INT_TXB)
+            if (matrix_pending() & (1 << PROBE_CPU_INT)) != 0 {
+                put("source ", source)
+                fired = fired + 1
+            }
+            reg(INT_MASK).v.write(0)
+            matrix_route(MATRIX, source, 6)
+        }
+        source = source + 1
+    }
+    put("sources that raised it: ", fired)
+    hal.exit_pass()
+}
