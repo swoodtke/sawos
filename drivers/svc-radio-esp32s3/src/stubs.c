@@ -6,7 +6,7 @@
 // script.
 //
 // By group: the C library names the libraries call and the ROM's `newlib`
-// script lacks (`free`, `puts`, `sprintf`), the libraries' print hooks,
+// script lacks (`puts`, `sprintf`), the libraries' print hooks,
 // `hexstr2bin`, and the Wi-Fi mesh and power-save hooks a station never
 // reaches. The PHY's critical-section hooks are `adapter.c`'s.
 
@@ -20,7 +20,6 @@
 const char *WIFI_EVENT = "WIFI_EVENT";
 
 // The C library.
-RADIO_STUB(free)
 RADIO_STUB(puts)
 RADIO_STUB(sprintf)
 RADIO_STUB(hexstr2bin)

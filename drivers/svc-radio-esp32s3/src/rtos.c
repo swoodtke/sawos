@@ -67,22 +67,6 @@ static uint64_t deadline_after(uint64_t now, uint64_t timeout_ns) {
     return now + timeout_ns;
 }
 
-// ---- Memory ---------------------------------------------------------------
-
-void *radio_alloc(uintptr_t size) {
-    uint8_t *block = __saw_rt_alloc(size, 16);
-    if (block != NULL) {
-        for (uintptr_t i = 0; i < size; i = i + 1) {
-            block[i] = 0;
-        }
-    }
-    return block;
-}
-
-void radio_free(void *block) {
-    __saw_rt_dealloc(block, 0, 0);
-}
-
 static void copy(void *to, const void *from, uint32_t n) {
     uint8_t *d = to;
     const uint8_t *s = from;
@@ -402,9 +386,23 @@ static uintptr_t task_main(uintptr_t argument) {
 // The room the thread's start record takes at the top of its stack.
 #define STACK_SLACK 128u
 
+// What a task's stack must hold before its own code is what runs: the
+// runtime's thread start (the start record, `enter_thread_block`'s
+// registrations and the frames above them) and the first calls of an entry.
+// A thread given less runs off the bottom of its stack into whatever the heap
+// put below it, which is another task's. The start alone reached 1900 bytes
+// on riscv32 and 2000 on the windowed target, measured by filling a stack and
+// reading how far it was written; this is that, and room for the entry's
+// first calls. It is a stack's size as the libraries ask it, the slack added.
+#define RADIO_STACK_MIN 2304u
+
 int radio_task_create(radio_owner owner, void (*entry)(void *),
                       const char *name, uint32_t stack_bytes, void *param,
                       uint32_t priority, void **handle, uint32_t core) {
+    uint32_t asked = stack_bytes;
+    if (stack_bytes < RADIO_STACK_MIN) {
+        stack_bytes = RADIO_STACK_MIN;
+    }
     uint32_t have = stack_bytes + STACK_SLACK;
     uint8_t *stack = take_dead_stack(have, &have);
     if (stack == NULL) {
@@ -435,8 +433,14 @@ int radio_task_create(radio_owner owner, void (*entry)(void *),
     }
     task->name[i] = '\0';
     uint32_t band = radio_band(owner, priority);
-    radio_logf("radio: task %s priority %u stack %u core %u band %u",
-               task->name, priority, stack_bytes, core, band);
+    if (asked < stack_bytes) {
+        radio_logf("radio: task %s priority %u stack %u core %u band %u, "
+                   "stack raised to %u",
+                   task->name, priority, asked, core, band, stack_bytes);
+    } else {
+        radio_logf("radio: task %s priority %u stack %u core %u band %u",
+                   task->name, priority, asked, core, band);
+    }
     void *before = handle != NULL ? *handle : NULL;
     if (handle != NULL) {
         *handle = task;
@@ -663,16 +667,23 @@ struct queue_request {
     int front;
 };
 
-struct radio_queue *radio_queue_create(uint32_t length, uint32_t item_size) {
+// A queue's record and its storage, both from `alloc` (zeroed memory): a
+// record and a storage that are in different arenas still free alike.
+static struct radio_queue *queue_make(uint32_t length, uint32_t item_size,
+                                      void *(*alloc)(uintptr_t)) {
     if (length == 0) {
         return NULL;
     }
-    struct radio_queue *queue = radio_alloc(sizeof *queue);
+    uintptr_t bytes = 0;
+    if (!radio_product_fits(length, item_size, &bytes)) {
+        return NULL;
+    }
+    struct radio_queue *queue = alloc(sizeof *queue);
     if (queue == NULL) {
         return NULL;
     }
     if (item_size != 0) {
-        queue->storage = radio_alloc((uintptr_t)length * item_size);
+        queue->storage = alloc(bytes);
         if (queue->storage == NULL) {
             radio_free(queue);
             return NULL;
@@ -681,6 +692,19 @@ struct radio_queue *radio_queue_create(uint32_t length, uint32_t item_size) {
     queue->length = length;
     queue->item_size = item_size;
     return queue;
+}
+
+struct radio_queue *radio_queue_create(uint32_t length, uint32_t item_size) {
+    return queue_make(length, item_size, radio_alloc);
+}
+
+static void *alloc_frames_first(uintptr_t size) {
+    return radio_calloc_frames(1, size);
+}
+
+struct radio_queue *radio_queue_create_frames(uint32_t length,
+                                              uint32_t item_size) {
+    return queue_make(length, item_size, alloc_frames_first);
 }
 
 void radio_queue_delete(struct radio_queue *queue) {

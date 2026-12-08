@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "adapter.h"
+#include "memory.h"
 #include "radio.h"
 #include "rtos.h"
 
@@ -198,8 +199,12 @@ int32_t radio_bt_mutex_unlock(void *mutex) {
 
 // ---- Queues ---------------------------------------------------------------
 
+// IDF's `_queue_create` makes the queue's whole buffer in PSRAM when it can
+// (esp_adapter.c:258-274); the queue `_wifi_create_queue` makes, and the BLE
+// controller's, are internal (components/esp_wifi/esp32s3/esp_adapter.c:
+// 112-151, components/bt/controller/esp32c3/bt.c:637-649).
 void *radio_wifi_queue_create(uint32_t length, uint32_t item_size) {
-    return radio_queue_create(length, item_size);
+    return radio_queue_create_frames(length, item_size);
 }
 
 void radio_wifi_queue_delete(void *queue) {
@@ -414,6 +419,80 @@ void radio_coex_timer_setfn(void *timer, void *callback, void *arg) {
 
 void radio_coex_timer_arm_us(void *timer, uint32_t us, uint32_t repeat) {
     radio_timer_arm_ns(timer, (uint64_t)us * 1000u, is_set(repeat));
+}
+
+// ---- Memory ---------------------------------------------------------------
+
+// Which arena each entry takes, and why, is `memory.h`'s.
+
+void *radio_wifi_malloc(size_t size) {
+    return radio_malloc_internal(size);
+}
+
+void radio_wifi_free(void *block) {
+    radio_free(block);
+}
+
+// `esp_get_free_internal_heap_size`.
+uint32_t radio_wifi_get_free_heap_size(void) {
+    return radio_mem_free_internal();
+}
+
+void *radio_wifi_malloc_internal(size_t size) {
+    return radio_malloc_internal(size);
+}
+
+void *radio_wifi_realloc_internal(void *block, size_t size) {
+    return radio_realloc_internal(block, size);
+}
+
+void *radio_wifi_calloc_internal(size_t count, size_t size) {
+    return radio_calloc_internal(count, size);
+}
+
+void *radio_wifi_zalloc_internal(size_t size) {
+    return radio_calloc_internal(1, size);
+}
+
+void *radio_wifi_wifi_malloc(size_t size) {
+    return radio_malloc_frames(size);
+}
+
+void *radio_wifi_wifi_realloc(void *block, size_t size) {
+    return radio_realloc_frames(block, size);
+}
+
+void *radio_wifi_wifi_calloc(size_t count, size_t size) {
+    return radio_calloc_frames(count, size);
+}
+
+void *radio_wifi_wifi_zalloc(size_t size) {
+    return radio_calloc_frames(1, size);
+}
+
+void *radio_coex_malloc_internal(size_t size) {
+    return radio_malloc_internal(size);
+}
+
+void radio_coex_free(void *block) {
+    radio_free(block);
+}
+
+void *radio_bt_malloc(size_t size) {
+    return radio_malloc_internal(size);
+}
+
+void *radio_bt_malloc_internal(size_t size) {
+    return radio_malloc_internal(size);
+}
+
+void radio_bt_free(void *block) {
+    radio_free(block);
+}
+
+// The libraries reference `free` by its C library name.
+void free(void *block) {
+    radio_free(block);
 }
 
 // ---- Time -----------------------------------------------------------------

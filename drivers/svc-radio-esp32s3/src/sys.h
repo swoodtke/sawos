@@ -61,13 +61,31 @@ int64_t __saw_rt_clock_monotonic_nanos(void);
 // has one, the kernel's debug print when it holds `Debug`.
 void sos_rt_write(const char *bytes, uintptr_t len);
 
-// The runtime's allocator.
+// The runtime's allocator, which serves the process's built-in heap (the
+// arena) when the declaration gives no default heap, and the arena's bounds.
 void *__saw_rt_alloc(uintptr_t size, uintptr_t align);
 void __saw_rt_dealloc(void *block, uintptr_t size, uintptr_t align);
+uintptr_t sos_arena_size(void);
 
 // `drivers/radiothread`: make and start a thread at `band` that runs
 // `entry(arg)` below `stack_top`, answering 0 or the `SosStatus` that refused.
 uintptr_t radio_thread_spawn(uintptr_t entry, uintptr_t arg,
                              uintptr_t stack_top, uintptr_t band);
+
+// `drivers/radiothread`: the frames heap, the heap over the pool the process's
+// declaration gives as `[heap.frames]`. An allocation answers 0 when the heap
+// refuses or the process has none. `radio_pool_state` writes four words: the
+// bytes the heap's region holds, the bytes its pool held at adoption, why it
+// last refused to grow (0 never, 1 spent, 2 a quota row, 3 no kernel room,
+// 4 a right the ceilings took) and the `QuotaKind` a quota refusal names. A
+// free of a block the heap does not hold ends the process.
+uintptr_t radio_pool_alloc(uintptr_t size, uintptr_t align);
+void radio_pool_free(uintptr_t block);
+void radio_pool_state(uintptr_t *out);
+
+// `drivers/radiothread`: one word from the kernel's generator: 0, else the
+// `SosStatus` tag the draw was refused with.
+#define SOS_STATUS_UNSEEDED 15u
+uintptr_t radio_system_random_u32(uint32_t *out);
 
 #endif

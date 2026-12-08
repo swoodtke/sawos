@@ -1,4 +1,4 @@
-//! `radiothread`: the radio adapter's threads, made and ended for C.
+//! `radiothread`: what the radio adapter's C needs of Saw's typed layer.
 //!
 //! The adapter keeps its tasks and its timer thread as ordinary threads of the
 //! radio's process. A thread needs the runtime's block (its section pair, its
@@ -6,9 +6,18 @@
 //! typed layer is Saw's, so the call the adapter's C makes is exported here:
 //! `radio_thread_spawn`. The thread ends through the runtime's
 //! `sos_rt_thread_exit`.
+//!
+//! The same holds for the other two things the adapter takes from the typed
+//! layer: the frames heap, the pool the process's declaration gives under
+//! slot `FRAMES` (`radio_pool_alloc`, `radio_pool_free`, `radio_pool_state`),
+//! and the kernel's generator (`radio_system_random_u32`).
 
-import sos.{Priority}
+import sos.{Heap, Priority}
 import sosmain
+
+/// The frames heap's slot: the radio's declaration says `[heap.frames]` with
+/// this `slot`, and a test image that links the adapter says the same.
+static FRAMES: Int = 1
 
 /// Make a thread that runs `entry(arg)` on the stack below `stack_top`, at
 /// `band` (a `Priority` tag), on the calling thread's core, and start it.
@@ -33,5 +42,69 @@ public func radio_thread_spawn(entry: UInt, arg: UInt, stack_top: UInt,
     try thread.start(band: priority) catch {
         return (error as UInt8) as UInt
     }
+    0
+}
+
+/// The radio's first console line: whether its build had credentials
+/// (`wificred.CONFIGURED`). It says which and never what: the SSID and the
+/// passphrase are in no line.
+public func say_credentials(configured: Bool) {
+    if configured {
+        print("radio: credentials configured")
+    } else {
+        print("radio: credentials stub")
+    }
+}
+
+/// `size` bytes aligned to `align` from the frames heap, which grows over its
+/// pool as it needs, or 0 when the heap refuses (its pool is spent, a quota
+/// row says no) or the process was given none: `radio_pool_state` says why.
+@export("radio_pool_alloc")
+public func radio_pool_alloc(size: UInt, align: UInt) unsafe -> UInt {
+    guard let block = Heap<FRAMES>().alloc(size as Int, align as Int) else {
+        return 0
+    }
+    block as UInt
+}
+
+/// Give back a block `radio_pool_alloc` answered. A block the heap does not
+/// hold as a live block ends the process, naming its address.
+@export("radio_pool_free")
+public func radio_pool_free(block: UInt) unsafe {
+    Heap<FRAMES>().dealloc(block as UnsafePointer<Int8>, 0, 0)
+}
+
+/// The frames heap's state, written as four words at `out`: the bytes its
+/// region holds, the bytes its pool held when it was adopted (0 for a process
+/// with no pool), and why it last refused to grow (0 never, 1 spent, 2 a
+/// quota row, 3 no kernel room, 4 a right the ceilings took) and, for a quota
+/// row, the number of the `QuotaKind` it names.
+@export("radio_pool_state")
+public func radio_pool_state(out: UnsafePointer<UInt>) unsafe {
+    let info = Heap<FRAMES>().info()
+    out[0] = info.size
+    out[1] = info.pool
+    out[3] = 0
+    out[2] = match info.refusal {
+        case Never -> 0,
+        case Spent -> 1,
+        case Quota(kind) -> {
+            out[3] = kind as UInt
+            2
+        },
+        case NoResource -> 3,
+        case Rights -> 4,
+    }
+}
+
+/// One random 32-bit word from the kernel's generator, written at `out`:
+/// 0 for a word, else the `SosStatus` tag the draw was refused with (15 is
+/// `Unseeded`, the generator having no seed yet).
+@export("radio_system_random_u32")
+public func radio_system_random_u32(out: UnsafePointer<UInt32>) unsafe -> UInt {
+    let word = try sosmain.context().system().random_u32() catch {
+        return (error as UInt8) as UInt
+    }
+    out[0] = word
     0
 }

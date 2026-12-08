@@ -980,7 +980,10 @@ static void tasks(void) {
     YIELD_UNTIL(cancel_took);
     w_sem_delete(cancel_gate);
 
-    // The records are 24, and a task past them is refused.
+    // The records are 24, and a task past them is refused. Each asks for
+    // 1024 bytes of stack, which the runtime's own thread start does not fit
+    // in: the adapter gives it the least it needs, and says so.
+    take_ring();
     released = 0;
     idle_started = 0;
     idle_ended = 0;
@@ -1006,6 +1009,10 @@ static void tasks(void) {
     take_ring();
     check("task: the refusal says what ran out",
           contains(ring_text, "task idle refused: no record left"));
+    check("task: a stack below the least a thread starts on is raised, and "
+          "the log says so",
+          contains(ring_text, "task idle priority 5 stack 1024 core 0 band 2, "
+                              "stack raised to 2304"));
     YIELD_UNTIL(idle_started == created);
     released = 1;
     YIELD_UNTIL(idle_ended == created);
@@ -1013,6 +1020,17 @@ static void tasks(void) {
           make_task(identity_task, "identity3", 5, (void *)8) != NULL);
     YIELD_UNTIL(task_ran == 8);
     take_ring();
+
+    // A stack at or past the least is made as asked, and not said to be raised.
+    void *wide = NULL;
+    check("task: a stack past the least is made",
+          radio_task_create(RADIO_OWNER_WIFI, identity_task, "wide", 4096,
+                            (void *)7, 5, &wide, 0) == 1);
+    YIELD_UNTIL(task_ran == 7);
+    take_ring();
+    check("task: and is not said to be raised",
+          contains(ring_text, "task wide priority 5 stack 4096 core 0 band 2") &&
+              !contains(ring_text, "stack raised"));
 
     // A delay waits at least its ticks, and none yields.
     delayed_ticks = 3;

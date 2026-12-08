@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "adapter.h"
+#include "platform.h"
 #include "radio.h"
 
 typedef void (*radio_fn)(void);
@@ -256,11 +257,7 @@ RADIO_STUB(radio_wifi_set_isr)
 RADIO_STUB(radio_wifi_ints_on)
 RADIO_STUB(radio_wifi_ints_off)
 RADIO_STUB(radio_wifi_is_from_isr)
-RADIO_STUB(radio_wifi_malloc)
-RADIO_STUB(radio_wifi_free)
 RADIO_STUB(radio_wifi_event_post)
-RADIO_STUB(radio_wifi_get_free_heap_size)
-RADIO_STUB(radio_wifi_rand)
 RADIO_STUB(radio_wifi_dport_access_stall_other_cpu_start_wrap)
 RADIO_STUB(radio_wifi_dport_access_stall_other_cpu_end_wrap)
 RADIO_STUB(radio_wifi_wifi_apb80m_request)
@@ -268,39 +265,16 @@ RADIO_STUB(radio_wifi_wifi_apb80m_release)
 RADIO_STUB(radio_wifi_phy_disable)
 RADIO_STUB(radio_wifi_phy_enable)
 RADIO_STUB(radio_wifi_phy_update_country_info)
-RADIO_STUB(radio_wifi_read_mac)
 RADIO_STUB(radio_wifi_wifi_reset_mac)
 RADIO_STUB(radio_wifi_wifi_clock_enable)
 RADIO_STUB(radio_wifi_wifi_clock_disable)
 RADIO_STUB(radio_wifi_wifi_rtc_enable_iso)
 RADIO_STUB(radio_wifi_wifi_rtc_disable_iso)
-RADIO_STUB(radio_wifi_nvs_set_i8)
-RADIO_STUB(radio_wifi_nvs_get_i8)
-RADIO_STUB(radio_wifi_nvs_set_u8)
-RADIO_STUB(radio_wifi_nvs_get_u8)
-RADIO_STUB(radio_wifi_nvs_set_u16)
-RADIO_STUB(radio_wifi_nvs_get_u16)
-RADIO_STUB(radio_wifi_nvs_open)
-RADIO_STUB(radio_wifi_nvs_close)
-RADIO_STUB(radio_wifi_nvs_commit)
-RADIO_STUB(radio_wifi_nvs_set_blob)
-RADIO_STUB(radio_wifi_nvs_get_blob)
-RADIO_STUB(radio_wifi_nvs_erase_key)
-RADIO_STUB(radio_wifi_get_random)
 RADIO_STUB(radio_wifi_get_time)
-RADIO_STUB(radio_wifi_random)
 RADIO_STUB(radio_wifi_slowclk_cal_get)
 RADIO_STUB(radio_wifi_log_write)
 RADIO_STUB(radio_wifi_log_writev)
 RADIO_STUB(radio_wifi_log_timestamp)
-RADIO_STUB(radio_wifi_malloc_internal)
-RADIO_STUB(radio_wifi_realloc_internal)
-RADIO_STUB(radio_wifi_calloc_internal)
-RADIO_STUB(radio_wifi_zalloc_internal)
-RADIO_STUB(radio_wifi_wifi_malloc)
-RADIO_STUB(radio_wifi_wifi_realloc)
-RADIO_STUB(radio_wifi_wifi_calloc)
-RADIO_STUB(radio_wifi_wifi_zalloc)
 RADIO_STUB(radio_wifi_coex_init)
 RADIO_STUB(radio_wifi_coex_deinit)
 RADIO_STUB(radio_wifi_coex_enable)
@@ -367,11 +341,11 @@ struct wifi_osi_funcs g_wifi_osi_funcs = {
     ._task_ms_to_tick = RF(radio_wifi_task_ms_to_tick),
     ._task_get_current_task = RF(radio_wifi_task_get_current_task),
     ._task_get_max_priority = RF(radio_wifi_task_get_max_priority),
-    ._malloc = radio_wifi_malloc,
-    ._free = radio_wifi_free,
+    ._malloc = RF(radio_wifi_malloc),
+    ._free = RF(radio_wifi_free),
     ._event_post = radio_wifi_event_post,
-    ._get_free_heap_size = radio_wifi_get_free_heap_size,
-    ._rand = radio_wifi_rand,
+    ._get_free_heap_size = RF(radio_wifi_get_free_heap_size),
+    ._rand = RF(radio_wifi_rand),
     ._dport_access_stall_other_cpu_start_wrap =
         radio_wifi_dport_access_stall_other_cpu_start_wrap,
     ._dport_access_stall_other_cpu_end_wrap =
@@ -381,7 +355,7 @@ struct wifi_osi_funcs g_wifi_osi_funcs = {
     ._phy_disable = radio_wifi_phy_disable,
     ._phy_enable = radio_wifi_phy_enable,
     ._phy_update_country_info = radio_wifi_phy_update_country_info,
-    ._read_mac = radio_wifi_read_mac,
+    ._read_mac = RF(radio_wifi_read_mac),
     ._timer_arm = RF(radio_wifi_timer_arm),
     ._timer_disarm = RF(radio_wifi_timer_disarm),
     ._timer_done = RF(radio_wifi_timer_done),
@@ -393,33 +367,33 @@ struct wifi_osi_funcs g_wifi_osi_funcs = {
     ._wifi_rtc_enable_iso = radio_wifi_wifi_rtc_enable_iso,
     ._wifi_rtc_disable_iso = radio_wifi_wifi_rtc_disable_iso,
     ._esp_timer_get_time = RF(radio_wifi_esp_timer_get_time),
-    ._nvs_set_i8 = radio_wifi_nvs_set_i8,
-    ._nvs_get_i8 = radio_wifi_nvs_get_i8,
-    ._nvs_set_u8 = radio_wifi_nvs_set_u8,
-    ._nvs_get_u8 = radio_wifi_nvs_get_u8,
-    ._nvs_set_u16 = radio_wifi_nvs_set_u16,
-    ._nvs_get_u16 = radio_wifi_nvs_get_u16,
-    ._nvs_open = radio_wifi_nvs_open,
-    ._nvs_close = radio_wifi_nvs_close,
-    ._nvs_commit = radio_wifi_nvs_commit,
-    ._nvs_set_blob = radio_wifi_nvs_set_blob,
-    ._nvs_get_blob = radio_wifi_nvs_get_blob,
-    ._nvs_erase_key = radio_wifi_nvs_erase_key,
-    ._get_random = radio_wifi_get_random,
+    ._nvs_set_i8 = RF(radio_wifi_nvs_set_i8),
+    ._nvs_get_i8 = RF(radio_wifi_nvs_get_i8),
+    ._nvs_set_u8 = RF(radio_wifi_nvs_set_u8),
+    ._nvs_get_u8 = RF(radio_wifi_nvs_get_u8),
+    ._nvs_set_u16 = RF(radio_wifi_nvs_set_u16),
+    ._nvs_get_u16 = RF(radio_wifi_nvs_get_u16),
+    ._nvs_open = RF(radio_wifi_nvs_open),
+    ._nvs_close = RF(radio_wifi_nvs_close),
+    ._nvs_commit = RF(radio_wifi_nvs_commit),
+    ._nvs_set_blob = RF(radio_wifi_nvs_set_blob),
+    ._nvs_get_blob = RF(radio_wifi_nvs_get_blob),
+    ._nvs_erase_key = RF(radio_wifi_nvs_erase_key),
+    ._get_random = RF(radio_wifi_get_random),
     ._get_time = radio_wifi_get_time,
-    ._random = radio_wifi_random,
+    ._random = RF(radio_wifi_random),
     ._slowclk_cal_get = radio_wifi_slowclk_cal_get,
     ._log_write = radio_wifi_log_write,
     ._log_writev = radio_wifi_log_writev,
     ._log_timestamp = radio_wifi_log_timestamp,
-    ._malloc_internal = radio_wifi_malloc_internal,
-    ._realloc_internal = radio_wifi_realloc_internal,
-    ._calloc_internal = radio_wifi_calloc_internal,
-    ._zalloc_internal = radio_wifi_zalloc_internal,
-    ._wifi_malloc = radio_wifi_wifi_malloc,
-    ._wifi_realloc = radio_wifi_wifi_realloc,
-    ._wifi_calloc = radio_wifi_wifi_calloc,
-    ._wifi_zalloc = radio_wifi_wifi_zalloc,
+    ._malloc_internal = RF(radio_wifi_malloc_internal),
+    ._realloc_internal = RF(radio_wifi_realloc_internal),
+    ._calloc_internal = RF(radio_wifi_calloc_internal),
+    ._zalloc_internal = RF(radio_wifi_zalloc_internal),
+    ._wifi_malloc = RF(radio_wifi_wifi_malloc),
+    ._wifi_realloc = RF(radio_wifi_wifi_realloc),
+    ._wifi_calloc = RF(radio_wifi_wifi_calloc),
+    ._wifi_zalloc = RF(radio_wifi_wifi_zalloc),
     ._wifi_create_queue = RF(radio_wifi_wifi_create_queue),
     ._wifi_delete_queue = RF(radio_wifi_wifi_delete_queue),
     ._coex_init = radio_wifi_coex_init,
@@ -450,8 +424,6 @@ struct wifi_osi_funcs g_wifi_osi_funcs = {
 // The coexistence table. IDF's S3 initializer leaves `_env_is_chip` and
 // `_xtal_freq_get` unset, so they stay NULL here.
 RADIO_STUB(radio_coex_is_in_isr)
-RADIO_STUB(radio_coex_malloc_internal)
-RADIO_STUB(radio_coex_free)
 RADIO_STUB(radio_coex_debug_matrix_init)
 
 struct coex_adapter_funcs g_coex_adapter_funcs = {
@@ -464,8 +436,8 @@ struct coex_adapter_funcs g_coex_adapter_funcs = {
     ._semphr_take = RF(radio_coex_semphr_take),
     ._semphr_give = RF(radio_coex_semphr_give),
     ._is_in_isr = radio_coex_is_in_isr,
-    ._malloc_internal = radio_coex_malloc_internal,
-    ._free = radio_coex_free,
+    ._malloc_internal = RF(radio_coex_malloc_internal),
+    ._free = RF(radio_coex_free),
     ._esp_timer_get_time = RF(radio_coex_esp_timer_get_time),
     ._env_is_chip = NULL,
     ._timer_disarm = RF(radio_coex_timer_disarm),
@@ -484,12 +456,6 @@ struct coex_adapter_funcs g_coex_adapter_funcs = {
 RADIO_STUB(radio_bt_interrupt_alloc)
 RADIO_STUB(radio_bt_interrupt_free)
 RADIO_STUB(radio_bt_is_in_isr)
-RADIO_STUB(radio_bt_malloc)
-RADIO_STUB(radio_bt_malloc_internal)
-RADIO_STUB(radio_bt_free)
-RADIO_STUB(radio_bt_read_efuse_mac)
-RADIO_STUB(radio_bt_srand)
-RADIO_STUB(radio_bt_rand)
 RADIO_STUB(radio_bt_btdm_lpcycles_2_hus)
 RADIO_STUB(radio_bt_btdm_hus_2_lpcycles)
 RADIO_STUB(radio_bt_btdm_sleep_check_duration)
@@ -543,12 +509,12 @@ struct bt_osi_funcs g_bt_osi_funcs = {
     ._task_delete = RF(radio_bt_task_delete),
     ._is_in_isr = radio_bt_is_in_isr,
     ._cause_sw_intr_to_core = NULL,
-    ._malloc = radio_bt_malloc,
-    ._malloc_internal = radio_bt_malloc_internal,
-    ._free = radio_bt_free,
-    ._read_efuse_mac = radio_bt_read_efuse_mac,
-    ._srand = radio_bt_srand,
-    ._rand = radio_bt_rand,
+    ._malloc = RF(radio_bt_malloc),
+    ._malloc_internal = RF(radio_bt_malloc_internal),
+    ._free = RF(radio_bt_free),
+    ._read_efuse_mac = RF(radio_bt_read_efuse_mac),
+    ._srand = RF(radio_bt_srand),
+    ._rand = RF(radio_bt_rand),
     ._btdm_lpcycles_2_hus = radio_bt_btdm_lpcycles_2_hus,
     ._btdm_hus_2_lpcycles = radio_bt_btdm_hus_2_lpcycles,
     ._btdm_sleep_check_duration = radio_bt_btdm_sleep_check_duration,

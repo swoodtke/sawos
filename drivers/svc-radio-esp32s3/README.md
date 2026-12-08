@@ -1,12 +1,13 @@
 # svc-radio-esp32s3
 
-The ESP32-S3's radio as far as its link and its RTOS. Espressif's Wi-Fi, PHY,
-coexistence and BLE archives are linked, windowed, into one process behind
-adapter tables, against the mask ROM's linker scripts. The tables' RTOS
-objects, software timers and critical sections are the adapter's own; every
-other member is a stub. Nothing runs the libraries; what the package settles
-is that the link holds, and what the checks in `tools/radiolink.py` hold it
-to, and the adapter's part is run by programs of its own (below).
+The ESP32-S3's radio as far as its link, its RTOS and its memory. Espressif's
+Wi-Fi, PHY, coexistence and BLE archives are linked, windowed, into one process
+behind adapter tables, against the mask ROM's linker scripts. The tables'
+RTOS objects, software timers, critical sections, memory, RAM store, random
+numbers, MAC addresses and the ROM's character output are the adapter's own;
+every other member is a stub. Nothing runs the libraries; what the package
+settles is that the link holds, and what the checks in `tools/radiolink.py`
+hold it to, and the adapter's part is run by programs of its own (below).
 
 ## Where the libraries come from
 
@@ -33,7 +34,9 @@ The pin holds the seven archives a station and the BLE controller link
   (`hal/xtensa-common/user/user.ld`). No `esp32s3.rom.ble_*.ld` is linked:
   those scripts are knock-outs, pointing a disabled feature's handlers at
   address 0x4000_0000.
-- `process.toml`: the declaration, and its `[fragments]`: the input-section
+- `process.toml`: the declaration: its internal arena (`arena`), its frames
+  heap (`[heap.frames]`), the build input `radioconfig`, and its
+  `[fragments]`: the input-section
   patterns for what the process script's three rules do not name. The
   libraries put code in `.iram1` and the `.wifi*iram` families, strings in
   `.rodata_wlog_*` and data in `.dram1`; the radio runs all of it in place
@@ -44,13 +47,19 @@ The pin holds the seven archives a station and the BLE controller link
 - `provide_overrides.txt`: the names a ROM script `PROVIDE`s that this process
   may define anyway. Empty: a `PROVIDE` gives way to any object's definition,
   so a definition of one would silently replace the ROM's function.
-- `src/main.saw`: calls `radio_link_entries` once, and imports `radiothread`
-  (`drivers/radiothread/`), which exports the one call the adapter's C makes
-  of Saw: starting a thread with the runtime's thread block.
-- `src/entries.c`: `radio_link_entries` calls each entry point a station and
-  the controller reach, with arguments nothing reads, and passes the adapter
-  tables where ESP-IDF passes them. The link keeps the libraries by what this
-  calls, and `tools/radiolink.py` reads the names from it.
+- `src/main.saw`: holds the build's `radioconfig` to what the libraries can be
+  given (a `static_assert` for each key), records it with the adapter, and
+  calls `radio_link_entries` once. It imports `radiothread`
+  (`drivers/radiothread/`), which exports what the adapter's C takes from
+  Saw's typed layer: starting a thread with the runtime's thread block, the
+  frames heap, and a word from the kernel's generator.
+- `config/canada.saw`: the Canadian `radioconfig`, and every key it has.
+- `src/entries.c`: `radio_link_entries` installs the ROM's character output,
+  then calls each entry point a station and the controller reach, with
+  arguments nothing reads, and passes the adapter tables where ESP-IDF passes
+  them (and the country `radioconfig` gave, to `esp_wifi_set_country`). The
+  link keeps the libraries by what this calls, and `tools/radiolink.py` reads
+  the names from it.
 - `src/tables.c`: the Wi-Fi, coexistence and BLE adapter tables, each laid out
   by its ESP-IDF struct for the S3 with its size asserted. A member is an
   entry of `adapter.c` or a stub (`RADIO_STUB`) that writes its name to the
@@ -67,7 +76,8 @@ The pin holds the seven archives a station and the BLE controller link
 - `src/stop.c`: `radio_stop`, which every stub ends in: a line in the log
   ring, then an illegal instruction.
 - The adapter, below: `adapter.c` and `adapter.h`, `rtos.c`, `timers.c`,
-  `section.c`, `ring.c`, with `rtos.h` and `sys.h`.
+  `section.c`, `ring.c`, `memory.c`, `nvs.c`, `random.c`, `mac.c`, `rom.c` and
+  `country.c`, with `rtos.h`, `memory.h`, `platform.h` and `sys.h`.
 
 ## The adapter
 
@@ -93,7 +103,11 @@ the tables' entries and the tests call directly.
   waiting for it, made recursive by an owner and a depth. An unlock by a thread
   that does not hold it fails.
 - **Tasks** are threads of the process (`radiothread`): the stack comes from
-  the runtime's arena, and the band from the owner and the FreeRTOS priority
+  the internal arena, at least `RADIO_STACK_MIN` bytes whatever the library
+  asks (the runtime's own thread start, measured, uses about 1900 bytes on
+  riscv32 and 2000 on the windowed target, and a thread given less runs off its
+  stack into another task's; the log says when a stack was raised), and the
+  band from the owner and the FreeRTOS priority
   (`radio_band`): a Wi-Fi task at priority 19 or more runs at `High` and any
   other at `Normal`, the timer thread at `Rt0` and a BLE task at `Rt1`. Each
   creation logs the task's name, priority, stack, core and band, which is where
@@ -139,16 +153,140 @@ the tables' entries and the tests call directly.
   next line that fits. `radio_log_drain` writes what is waiting to the
   runtime's console (the console driver's, when the image has one) and is for
   a thread that may park.
-- **What is not here.** Memory, NVS, random, the MAC and the ROM's putc are
-  stubs, and so are the interrupt entries and the PHY, clock and coexistence
-  entries. Allocation goes through the runtime's arena (`radio_alloc`).
+- **Memory** (`memory.c`, `memory.h`) is two arenas. The *internal* arena is
+  the process's own heap, the runtime's arena in its region, which is
+  DMA-capable; the declaration sizes it (`arena`, 80 KiB). The *frames* arena
+  is the heap over the pool the declaration gives as `[heap.frames]` (slot 1,
+  40 KiB, the design's IDF-minimum rank of frame buffers), which the image
+  places in PSRAM with `heap-ram = { frames = "psram" }`. A heap over a pool
+  grows in place, one `Memory` extended and one `Mapping` row grown whatever
+  its size, so the frames heap costs the process one grant row, one `Memory`
+  and four handles (the pool, the `Memory`, the `Mapping` and the `Process`
+  sibling the runtime maps through) for its whole life: the declaration's
+  `[quota]` holds `memories = 1` and `mappings = 1`, and a heap that wanted a
+  second row would end `Spent` against them, which the memory test reads. The
+  runtime's default heap is not declared, so the global allocator is the
+  arena; the frames heap is a named one.
+  Which entry takes which arena follows ESP-IDF v5.4.1: `malloc`, the
+  `*_internal` family, the coexistence and BLE tables' allocations and the
+  adapter's own objects are internal only (`esp_wifi/esp32s3/esp_adapter.c:
+  412-426`, `esp_coex/esp32s3/esp_coex_adapter.c:46-56, :127-130`,
+  `bt/controller/esp32c3/bt.c:705-712`); `_wifi_malloc`, `_wifi_realloc`,
+  `_wifi_calloc`, `_wifi_zalloc` and the Wi-Fi table's `_queue_create` take
+  the frames heap first and the arena when it refuses
+  (`esp_adapter.c:71-110, :258-274`, where PSRAM is preferred under
+  `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`); the queue `_wifi_create_queue`
+  makes, and the BLE controller's, are internal (`esp_adapter.c:112-151`,
+  `bt.c:637-649`). Every block has a 16-byte header below its payload that
+  names its arena and its size, so `free` (the libraries' own, by C name too)
+  needs no hint, a `realloc` knows what to copy and one arena's block never
+  reaches the other: a block that is not the adapter's, or one freed twice,
+  stops the radio with the cause in the ring. Payloads are 8-aligned, the
+  heap's own granule (IDF's heaps promise 4); a 16 would make the heap split a
+  gap off the front of about half the blocks. Each arena counts the bytes its
+  heap spent on live blocks, read from the heap's own block header (so the
+  radio's header, the heap's word and its rounding are in it, and the peak is
+  what the arena really held), the most that has been, its live blocks, the
+  allocations it refused (the frames heap's, when the arena then served) and the
+  calls that answered NULL, and `radio_mem_report` prints them, with the frames
+  heap's size and why it last refused to grow: the high-water marks that
+  replace the design's believed figures, for the board stages to read. A
+  failed allocation answers NULL as IDF's does, is counted, and is told to the
+  ring the first time each arena fails. `_get_free_heap_size` answers the
+  internal arena's size less its live bytes, an upper bound only by the heap's
+  own front tables, which are not counted.
+- **NVS** (`nvs.c`) is RAM: a store of 4 namespaces, 32 keys and blobs up to
+  2 KiB, never flash, answering the codes ESP-IDF's NVS gives
+  (`nvs_flash/src/nvs_api.cpp`, `nvs_handle_simple.cpp`, `nvs_page.cpp`;
+  `nvs.h:29-56`; a read finds an item by key and type, so a key too long, an
+  unstored empty key or a key stored as another type is `NOT_FOUND`), and the
+  full store's for a limit of its own. The radio's initialization is to carry
+  `nvs_enable = 0` (`RADIO_NVS_ENABLE`), which keeps the Wi-Fi configuration
+  out of it; its configuration struct is not laid out yet (it holds the
+  supplicant's function table, R5a's), so today `entries.c`'s `wifi_config`
+  holds a zero by zero-fill and the macro reaches only a log line. A library
+  that opens a namespace is served and told, the first open and the first write
+  each printing a line.
+- **Random** (`random.c`) is the kernel's generator, one word at a time
+  (`SystemOp.RandomFill`, the `random` right, through
+  `radio_system_random_u32`). ESP-IDF's `esp_random` cannot fail, the
+  generator can. Every entry waits out an `Unseeded` generator a tick at a
+  time (told once), so a number that was not random is never answered; a wait
+  parks, so inside a critical section (the libraries may draw after
+  `_wifi_int_disable`, `_global_intr_disable` or `phy_enter_critical`) the radio
+  stops instead, with a line that names the unseeded draw. Any other refusal is
+  `_get_random`'s -1, with what it had drawn cleared and the first told to the
+  ring, and stops the radio for `_random`, `_rand` and the BLE controller's
+  `_rand`, which cannot say so.
+- **The MAC** (`mac.c`) is the eFuse block's `RD_MAC_SPI_SYS_0` and `_1`
+  (`soc/esp32s3/register/soc/efuse_reg.h:675-691`, at 0x6000_7044 and
+  0x6000_7048): octets 0 and 1 are bits 15:8 and 7:0 of the second word and
+  octets 2 to 5 the first word's bytes from the top, the order IDF's
+  `MAC_FACTORY` field reads them in (`efuse/esp32s3/esp_efuse_table.c:695-700`,
+  `efuse/src/esp_efuse_utility.c:38-110`). The soft AP's address is the base
+  plus 1 in the last octet, Bluetooth's plus 2 and Ethernet's plus 3, with no
+  carry (`esp_hw_support/mac_addr.c:14-19, :363-407`, the S3's default of four
+  universal addresses), and the base address and the base and factory types
+  (5 and 6) answer the base itself; the other types are not supported. The
+  declaration names the eFuse block as a window record (`esp32s3-efuse`, tag
+  2) that the stock-root plan grants; `main` maps it and hands the mapping's
+  base to the adapter (`radio_efuse_set_base`), which reads the six octets once
+  while the mapping is held and keeps them: a later `_read_mac`, on any
+  thread, answers from the copy, so the mapping is dropped when `run` ends and
+  nothing points into it. The address is the
+  same physical one on the Flat tier, which would allow a direct read, so the
+  record is what the plan, the quota (`mappings`) and the board's row hold the
+  radio to; `radio_efuse_window` holds the record, both boards' `EFUSE` rows,
+  the address the adapter reads and the tag `main` takes to agree.
+- **The ROM's prints** (`rom.c`). `ets_printf` writes through the ROM's
+  `_putc1` word, whose default is UART0's FIFO, the console driver's device.
+  Before its first library call (`radio_link_entries`' first act) the radio
+  installs `radio_rom_putc` through `ets_install_putc1` and none through
+  `ets_install_putc2`, so a ROM print lands in the log ring, a line at a time
+  behind `rom: `, and never on UART0.
+- **The country** (`country.c`, `config/canada.saw`): `radioconfig` holds the
+  country code (`CA`), the first channel and channel count (1 and 11) and the
+  policy (manual), which `main` records and `esp_wifi_set_country` is given as
+  the `wifi_country_t` it expects, so nothing of the country is left at a
+  library default. The declaration gives the input no default: an image that
+  states none is refused by the builder, and a file that breaks one of
+  `main.saw`'s checks, or lacks a key, fails the build naming it.
+- **Credentials** (`config/stub.saw`): the build input `wificred` has the stub
+  for its default (`CONFIGURED = false`, `ssid()` and `passphrase()` empty,
+  the names `sosimage.envinput` writes), and
+  `[build] env = { wificred = "wifi" }` lets an image say `env` to have the
+  builder write it from `SAWOS_WIFI_SSID`
+  and `SAWOS_WIFI_PASSPHRASE`. The radio's `main` says `radio: credentials
+  configured` or `radio: credentials stub` first, never a value
+  (`radiothread.say_credentials`), and reads the values nowhere else yet.
+  `radio_cred_*` boot `tests/radio-cred`, which makes the same call, from a
+  file and from the environment with made-up values; `radio_cred_env_build`
+  and `radio_cred_stub_build` build the radio itself both ways and read what
+  the build wrote for the values: only the input's own module (0600) may hold
+  them, not the builder's lines, the compiler's cache, any other file or the
+  linked ELF.
+- **Stopping.** `radio_stop` writes its line to the ring and then ends the
+  process; the serve path installs a hook (`radio_set_stop_hook`) that writes
+  the ring to the console first, since the ring dies with the process.
+- **What is not here.** The interrupt entries, the PHY, clock and coexistence
+  entries, the log entries (`_log_write` and the libraries' `*_printf`
+  hooks, which still stop the process), `_get_time` and `_slowclk_cal_get` are
+  stubs.
 
 The adapter is run by `tests/radio-rtos`, which includes `tables.c`, calls each
-implemented entry through its table by the signature the libraries use, and
+implemented RTOS entry through its table by the signature the libraries use, and
 runs on riscv32 in the gate (`radio_rtos`) and windowed in the ESP32-S3 smoke
-(`radio_rtos_windowed`); and by `tests/radio-rtos-core`, a thread of the
-adapter on core 1 (`radio_rtos_core`), which stops the radio. Neither reads the
-clock for more than "at least this long".
+(`radio_rtos_windowed`); by `tests/radio-rtos-core`, a thread of the adapter on
+core 1 (`radio_rtos_core`), which stops the radio; and by `tests/radio-memory`,
+a child of the stock root with the radio's two arenas that drives the memory,
+NVS, random, MAC, ROM putc and country entries the same way (`radio_memory` on
+riscv32, `radio_memory_windowed` on the R8 with the pool in PSRAM) and, in the
+`radio_memory_*` cases a scenario each, ends the radio on purpose: a free of a
+pointer that is no block, a block freed twice, a reallocation of a pointer that
+is no block, the country asked before it was set, a random number from a
+generator that refuses. The ROM's character output is driven by a stand-in for
+`ets_printf` that calls the installed `_putc1`. None reads the clock for more
+than "at least this long".
 
 ## Built without `-Oz`
 
@@ -156,6 +294,14 @@ The runner builds every other package with `-Oz` on the end of `SAWC`. This
 package's Saw is built without it: Blade checks each `[native.<triple>]`
 table by running `sawc tools --target`, which that `-Oz` makes fail. Its C
 units are compiled by Blade at `-O2` either way.
+
+## The configuration
+
+`radioconfig` is a build input that the declaration names and gives no default.
+`radio_config_*` (S3 smoke) build the package with a file that breaks each check
+in `src/main.saw`, one at a time, and require the build's refusal to say which
+(`tests/radio-config/`); `radio_config_missing` builds an image that gives none
+and requires the builder's refusal.
 
 ## The checks
 

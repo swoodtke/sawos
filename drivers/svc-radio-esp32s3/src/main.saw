@@ -1,16 +1,79 @@
-// The radio process, as far as its link: `main` calls the C entry points
-// once, and the libraries are linked behind them. Nothing runs it; the
-// tables' members the adapter does not implement and every name no ROM script
-// resolves are stubs that stop the process (`src/stubs.c`).
+// The radio process, as far as its link: `main` says whether its build has
+// credentials, maps the eFuse window, records the build's regulatory
+// configuration (`radioconfig`) and calls the C entry points once, and the
+// libraries are linked behind them. Nothing runs it; the tables' members the
+// adapter does not implement and every name no ROM script resolves are stubs
+// that stop the process (`src/stubs.c`).
+//
+// `radioconfig` is a build input the declaration names and gives no default:
+// the country is the image's to state (`config/canada.saw` says every key). It
+// is checked here, at build time, so a configuration the libraries could not
+// be given is the build's refusal, naming the key. `wificred` is the network's
+// credentials, the stub unless the image says `env`; nothing reads their
+// values yet.
 
 import radiothread
+import radioconfig
+import sos.{BootSet, IoMemory, SosStatus}
 import sosmain
+import wificred
 
 extern "C" {
     func radio_link_entries()
+    func radio_country_set(first: UInt, second: UInt, schan: UInt,
+                           nchan: UInt, policy: UInt)
+    func radio_efuse_set_base(base: UInt)
+}
+
+static_assert(radioconfig.COUNTRY_FIRST >= 65 && radioconfig.COUNTRY_FIRST <= 90,
+              "radioconfig.COUNTRY_FIRST is not an upper-case ASCII letter")
+static_assert(radioconfig.COUNTRY_SECOND >= 65 && radioconfig.COUNTRY_SECOND <= 90,
+              "radioconfig.COUNTRY_SECOND is not an upper-case ASCII letter")
+static_assert(radioconfig.FIRST_CHANNEL >= 1,
+              "radioconfig.FIRST_CHANNEL is below channel 1")
+static_assert(radioconfig.CHANNEL_COUNT >= 1,
+              "radioconfig.CHANNEL_COUNT is below 1")
+static_assert(radioconfig.FIRST_CHANNEL + radioconfig.CHANNEL_COUNT - 1 <= 14,
+              "radioconfig's channels pass channel 14, the last of the 2.4 GHz band")
+static_assert(radioconfig.POLICY == 0 || radioconfig.POLICY == 1,
+              "radioconfig.POLICY is neither 0 (auto) nor 1 (manual)")
+
+/// The eFuse window's tag, as `process.toml` declares it.
+static TAG_EFUSE: UInt = 2
+
+/// The device window record `tag`, or `None` when the set has no such record.
+func take_window(set: &var BootSet, tag: UInt) -> IoMemory? {
+    guard var record = set.take(tag) else { return None }
+    record.take_iomemory()
+}
+
+/// Maps the eFuse window and has the adapter read the base MAC through the
+/// mapping the stock root's plan granted, which it copies while the mapping is
+/// held: a later `_read_mac`, on any thread, answers from the copy. The
+/// mapping is dropped at the end of this function and nothing keeps a pointer
+/// into it.
+func run() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    guard var window = take_window(&var set, TAG_EFUSE) else {
+        return SosStatus.NoResource
+    }
+    let mapping = try sosmain.context().process().map(iomemory: &window)
+    radio_efuse_set_base(try mapping.base())
+    radio_country_set(radioconfig.COUNTRY_FIRST as UInt,
+                      radioconfig.COUNTRY_SECOND as UInt,
+                      radioconfig.FIRST_CHANNEL as UInt,
+                      radioconfig.CHANNEL_COUNT as UInt,
+                      radioconfig.POLICY as UInt)
+    radio_link_entries()
+    let _ = move mapping
+    return
 }
 
 func main() -> Int {
-    radio_link_entries()
+    radiothread.say_credentials(wificred.CONFIGURED)
+    try run() catch {
+        print("radio: failed: {}", error)
+        return 1
+    }
     0
 }

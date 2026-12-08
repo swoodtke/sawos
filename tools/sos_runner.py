@@ -237,6 +237,7 @@ STOCK_TIMG_PKG = os.path.join(TESTS_DIR, "stock-timg")
 # from the build environment, and prints whether it holds credentials and the
 # bytes of its SSID.
 STOCK_WIFI_PKG = os.path.join(TESTS_DIR, "stock-wifi")
+RADIO_CRED_PKG = os.path.join(TESTS_DIR, "radio-cred")
 # What a case's input is given as to have the builder write it from the
 # environment (`sosimage.envinput`).
 ENV_INPUT = "env"
@@ -349,6 +350,89 @@ RADIO_RTOS_LINES = [
     "SOS radiortos: done\n",
 ]
 RADIO_RTOS_CORE_PKG = os.path.join(TESTS_DIR, "radio-rtos-core")
+# The radio adapter's memory, NVS, random, MAC, ROM putc and country entries
+# (`tests/radio-memory`), a child of the stock root: the same program on the
+# gate (`radio_memory`) and, windowed, in the ESP32-S3 smoke.
+RADIO_MEMORY_LINES = [
+    "SOS radiomem: memory routing: ok\n",
+    "SOS radiomem: realloc: ok\n",
+    "SOS radiomem: high-water marks: ok\n",
+    "SOS radiomem: exhaustion: ok\n",
+    "SOS radiomem: nvs: ok\n",
+    "SOS radiomem: random: ok\n",
+    "SOS radiomem: mac: ok\n",
+    "SOS radiomem: rom putc: ok\n",
+    "SOS radiomem: country: ok\n",
+    "SOS radiomem: done\n",
+]
+# No check failed, and a ROM print that went to the ring did not also go to the
+# console.
+def _radio_memory_stops():
+    """The cases that end the radio on purpose (`radio_memory_*`): each names
+    what the program does, the lines the stop hook then writes (a block's
+    address is a regular expression) and the fault that ends the process."""
+    stops = [
+        ("free_nothing", "freeing a pointer that is no block",
+         r"radio: block [0-9a-f]+ is not one the adapter allocated\n"
+         r"radio: a free or realloc of a block the adapter did not "
+         r"allocate\n"),
+        ("double_free", "freeing a block twice",
+         r"radio: block [0-9a-f]+ was freed already\n"
+         r"radio: a free or realloc of a block already freed\n"),
+        ("no_country", "asking for a country that was never set",
+         r"radio: the country was never set: nothing is left at a library "
+         r"default\n"),
+        ("random_refused", "a number from a generator that refuses",
+         r"radio: the kernel's generator refused a draw: see SosStatus "
+         r"\(status 3\)\n"
+         r"radio: a random number was refused, and the library cannot be "
+         r"told\n"),
+        ("realloc_nothing", "reallocating a pointer that is no block",
+         r"radio: block [0-9a-f]+ is not one the adapter allocated\n"
+         r"radio: a free or realloc of a block the adapter did not "
+         r"allocate\n"),
+        ("rand_in_section",
+         "a random number, inside a section, with no seed",
+         r"radio: the kernel's generator refused a draw: it has no seed yet "
+         r"\(status 15\)\n"
+         r"radio: the kernel's generator has no seed yet, and a random "
+         r"number was asked for inside a critical section, where the radio "
+         r"cannot wait for it\n"),
+        ("get_random_in_section",
+         "key material, inside a section, with no seed",
+         r"radio: the kernel's generator refused a draw: it has no seed yet "
+         r"\(status 15\)\n"
+         r"radio: the kernel's generator has no seed yet, and a random "
+         r"number was asked for inside a critical section, where the radio "
+         r"cannot wait for it\n"),
+        ("mac_unread", "a MAC address before the eFuse window was read",
+         r"radio: the base MAC was asked for before the eFuse window was "
+         r"read\n"),
+    ]
+    cases = []
+    for name, what, lines in stops:
+        cases.append({
+            "name": f"radio_memory_{name}",
+            "arches": ["riscv32"],
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {"riscv32": f"radio_memory_{name}.toml"},
+            "expect_out": ["{banner}", "SOS: boot regions={three}",
+                           f"SOS radiomem: {what}\n",
+                           "SOS: fault illegal-instruction cause=0x00000002 ",
+                           "root: radio ended status=131072"],
+            # The stop's own lines come between the program's line and the
+            # fault; the line after the stop never prints.
+            "expect_regex": [
+                r"SOS radiomem: " + re.escape(what) + r"\n" + lines
+                + r"SOS: fault illegal-instruction",
+                r"\A(?![\s\S]*SOS radiomem: the adapter let it through)"],
+            "expect_clean_exit": False,
+        })
+    return cases
+
+
+RADIO_MEMORY_CLEAN = [r"\A(?![\s\S]*SOS radiomem: FAIL)"
+                      r"(?![\s\S]*hello from the ROM)"]
 CORE_PKTRING_PKG = os.path.join(TESTS_DIR, "core-pktring")
 CORE_DOOM_FIRST_PKG = os.path.join(TESTS_DIR, "core-doom-first")
 CHILD_TWO_DELIVERIES_PKG = os.path.join(TESTS_DIR, "child-two-deliveries")
@@ -3268,6 +3352,39 @@ def _stock_wifi_cases():
     ]
 
 
+def _radio_cred_cases():
+    """The radio's first console line (`radiothread.say_credentials`, which
+    its `main` calls first), driven by `tests/radio-cred`, a child that holds
+    `wificred` as the radio's declaration states it: `credentials stub` for
+    the stub, `credentials configured` for a build from the environment, and
+    never a value, which `_wifi_leaks` reads for in what the builder wrote."""
+    def boots(name, line, **kw):
+        return dict(_STOCK_WIFI, name=name, children=[RADIO_CRED_PKG],
+                    root_plan={"children": [
+                        {"name": "radiocred", "image": 0, "destination": 1,
+                         "start": 1,
+                         "records": [{"tag": 1, "source": "system"}]}]},
+                    **kw,
+                    expect_out=["{banner}", line,
+                                "root: radiocred ended status=65536"],
+                    expect_regex=[r"\A(?![\s\S]*(?:sawos-test-ssid|"
+                                  r"sawos-test-passphrase))"])
+    return [
+        boots("radio_cred_stub", "radio: credentials stub",
+              inputs={"wificred": "drivers/svc-radio-esp32s3/config/stub.saw"}),
+        boots("radio_cred_env", "radio: credentials configured",
+              input_env=_WIFI_ENV, wifi_module="wificred", sawc_cache=True,
+              secrets=[_WIFI_SSID, _WIFI_PASSPHRASE],
+              expect_builder_says=["child0-radio_cred_env: input wificred "
+                                   "from the environment"]),
+        boots("radio_cred_stripped", "radio: credentials stub",
+              ambient_env=_WIFI_ENV, secrets=[_WIFI_SSID, _WIFI_PASSPHRASE],
+              expect_builder_says=["child0-radio_cred_stripped: input "
+                                   "wificred is the stub (SAWOS_WIFI_SSID not "
+                                   "set)"]),
+    ]
+
+
 # What `tests/uart-text-client` writes through its driver, in order, before
 # its read, and after it: the same text whichever driver serves it.
 _UART_CLIENT_LINES = [
@@ -6158,6 +6275,32 @@ TEST_CASES = [
         "expect_clean_exit": False,
         "expect_status": EXIT_UMODE_FAULT,
     },
+    {
+        # The radio adapter's memory, NVS, random, MAC, ROM putc and country
+        # entries, driven through the three adapter tables
+        # (`tests/radio-memory`): a child of the stock root with a built-in
+        # heap and a frames heap over a pool (`tests/images/radio_memory.toml`),
+        # the radio's two arenas. The ESP32-S3 smoke runs the same program
+        # windowed (`radio_memory_windowed`).
+        "name": "radio_memory",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_memory.toml"},
+        "expect_out": ["{banner}",
+                       # The image blob, the destination and the frames
+                       # heap's pool.
+                       "SOS: boot regions={three}"]
+                      + RADIO_MEMORY_LINES
+                      + ["SOS: process exit: code={zero} process={one}",
+                         "root: radio ended status=65536"],
+        "expect_regex": RADIO_MEMORY_CLEAN,
+        "expect_clean_exit": True,
+    },
+    # The radio adapter stopping its process on purpose, one scenario each
+    # (`tests/radio-memory/test.c`): the stop hook writes the ring to the
+    # console first, so the transcript names the cause, and the process then
+    # ends on an illegal instruction. The line after the stop must not appear.
+    *_radio_memory_stops(),
     {
         # The inheritance lock's raise and its lowering at the give (spec §7),
         # with no tick: `tests/lock-child`'s `INHERIT` says how the order is
@@ -15143,6 +15286,7 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     *_stock_wifi_cases(),
+    *_radio_cred_cases(),
     {
         # The money shot on riscv32. Read the transcript as an order:
         #
@@ -26204,6 +26348,26 @@ def _pwm_driver_plan(quota):
 # modified input set and must be refused with the check's finding.
 RADIO_PKG = os.path.join(DRIVERS_DIR, "svc-radio-esp32s3")
 RADIO_FIXTURES = os.path.join(TESTS_DIR, "radio-link")
+# The radio's `radioconfig` build input, the package's own Canadian one.
+RADIO_CONFIG = os.path.join(RADIO_PKG, "config", "canada.saw")
+# Its `wificred` when the build has no credentials: the stub.
+RADIO_STUB = os.path.join(RADIO_PKG, "config", "stub.saw")
+# `radioconfig` files that the radio's build must refuse, each with the text
+# of its refusal: the key's own check in `src/main.saw`, or the missing name.
+RADIO_CONFIG_FIXTURES = os.path.join(TESTS_DIR, "radio-config")
+RADIO_CONFIG_REFUSALS = [
+    ("country_first_not_upper",
+     "radioconfig.COUNTRY_FIRST is not an upper-case ASCII letter"),
+    ("country_second_not_upper",
+     "radioconfig.COUNTRY_SECOND is not an upper-case ASCII letter"),
+    ("first_channel_zero", "radioconfig.FIRST_CHANNEL is below channel 1"),
+    ("channel_count_zero", "radioconfig.CHANNEL_COUNT is below 1"),
+    ("channels_past_14",
+     "radioconfig's channels pass channel 14, the last of the 2.4 GHz band"),
+    ("policy_unknown",
+     "radioconfig.POLICY is neither 0 (auto) nor 1 (manual)"),
+    ("policy_missing", "`POLICY` is not defined in `radioconfig`"),
+]
 # The radio is linked at scratch addresses, since nothing places it yet: a
 # 2 MiB flash slot (its code not moved up in it: process 0 of 1), and a
 # 256 KiB region in internal SRAM or, on the R8, in
@@ -26463,7 +26627,9 @@ def _radio_built(packager, profile, clang, lld, board_build, board):
         out=out, region={"base": RADIO_REGIONS[board],
                          "len": RADIO_REGION_LEN},
         stack=STACK_LEN, slot=RADIO_SLOT,
-        stagger={"index": 0, "processes": 1})
+        stagger={"index": 0, "processes": 1},
+        inputs=[{"name": "radioconfig", "path": RADIO_CONFIG},
+                {"name": "wificred", "path": RADIO_STUB}])
     path = os.path.join(out, f"{role}.process.json")
     _write_json(path, description)
     # The radio's Saw is built without `-Oz`: Blade puts each
@@ -26505,6 +26671,122 @@ def _radio_built(packager, profile, clang, lld, board_build, board):
     if isinstance(built, Exception):
         raise built
     return built
+
+
+def _radio_config_refused(packager, profile, clang, lld, name, path):
+    """Build the radio package as the process `radio-config-NAME` with
+    `radioconfig` the file at `path`, which must be refused: answers the
+    builder's message, or None when the package built. The build goes where
+    the radio's own does, one at a time (Blade writes its lock beside the
+    manifest), under a role of its own, so it leaves the radio's image alone."""
+    with _RADIO_BUILD_LOCK:
+        _radio_espressif()
+        role = f"radio-config-{name}"
+        out = os.path.join(RADIO_PKG, ".build", "xtensa-esp-unknown-elf")
+        description = dict(
+            version=SOSIMAGE_SCHEMA_VERSION, name=role, package=RADIO_PKG,
+            out=out, region={"base": RADIO_REGIONS["s3"],
+                             "len": RADIO_REGION_LEN},
+            stack=STACK_LEN, slot=RADIO_SLOT,
+            stagger={"index": 0, "processes": 1},
+            inputs=[{"name": "radioconfig", "path": path},
+                    {"name": "wificred", "path": RADIO_STUB}])
+        _write_json(os.path.join(out, f"{role}.process.json"), description)
+        env = _blade_env(clang, lld)
+        env["SAWC"] = tc().sawc_env_value()
+        try:
+            _run_sosimage(packager, ["package", profile,
+                                     os.path.join(out, f"{role}.process.json")],
+                          env=env)
+        except ToolError as e:
+            return str(e)
+        return None
+
+
+def _radio_env_build(packager, profile, clang, lld, name, variables):
+    """Build the radio package as the process `radio-env-NAME` with its
+    `wificred` taken from the environment `variables` give (a build of the
+    radio's own, with the credentials of those variables when it holds them),
+    and answer what is wrong with it as a sentence, or None: the builder must
+    say where the input came from and print no value, no file it wrote may hold
+    a value but the input's own module (0600), the compiler's cache, which the
+    build gets a directory of its own for, may hold none, and the linked ELF
+    holds none, since nothing reads them yet."""
+    secrets = [v for k, v in variables.items()
+               if k in ("SAWOS_WIFI_SSID", "SAWOS_WIFI_PASSPHRASE")]
+    with _RADIO_BUILD_LOCK:
+        _radio_espressif()
+        role = f"radio-env-{name}"
+        out = os.path.join(RADIO_PKG, ".build", "xtensa-esp-unknown-elf")
+        cache = os.path.join(REPO_ROOT, ".build", "wifi-sawc-cache", role)
+        shutil.rmtree(cache, ignore_errors=True)
+        os.makedirs(cache, exist_ok=True)
+        description = dict(
+            version=SOSIMAGE_SCHEMA_VERSION, name=role, package=RADIO_PKG,
+            out=out, region={"base": RADIO_REGIONS["s3"],
+                             "len": RADIO_REGION_LEN},
+            stack=STACK_LEN, slot=RADIO_SLOT,
+            stagger={"index": 0, "processes": 1},
+            inputs=[{"name": "radioconfig", "path": RADIO_CONFIG},
+                    {"name": "wificred", "path": RADIO_STUB, "env": "wifi"}])
+        path = os.path.join(out, f"{role}.process.json")
+        _write_json(path, description)
+        env = _blade_env(clang, lld)
+        env["SAWC"] = tc().sawc_env_value()
+        env["SAWC_CACHE_DIR"] = cache
+        env.update(variables)
+        shutil.rmtree(os.path.join(out, f"{role}.inputs"), ignore_errors=True)
+        stdout, stderr = _run_sosimage_said(packager, ["package", profile, path],
+                                            env=env)
+        want = (f"{role}: input wificred from the environment" if secrets
+                else f"{role}: input wificred is the stub "
+                     "(SAWOS_WIFI_SSID not set)")
+        if want not in stdout.splitlines():
+            return f"the builder did not print {want!r}; it printed {stdout!r}"
+        kept = os.path.join(out, f"{role}.inputs", "wificred", "lib.saw")
+        for text, stream in ((stdout, "standard output"),
+                             (stderr, "standard error")):
+            if any(x in text for x in secrets):
+                return f"the builder printed a secret on its {stream}"
+        for d, _s, fs in os.walk(cache):
+            for f in fs:
+                with open(os.path.join(d, f), "rb") as fh:
+                    data = fh.read()
+                if any(x.encode() in data for x in secrets):
+                    return "the compiler's cache holds a secret"
+        for entry in sorted(os.listdir(out)):
+            if not entry.startswith(f"{role}."):
+                continue
+            where = os.path.join(out, entry)
+            files = [where] if os.path.isfile(where) else [
+                os.path.join(d, f) for d, _s, fs in os.walk(where)
+                for f in fs]
+            for file in files:
+                if file == kept:
+                    continue
+                with open(file, "rb") as fh:
+                    data = fh.read()
+                if any(x.encode() in data for x in secrets):
+                    return (f"the build wrote a secret to "
+                            f"{os.path.relpath(file, REPO_ROOT)}")
+        if secrets:
+            if not os.path.isfile(kept):
+                return "the builder wrote no module wificred"
+            if os.stat(kept).st_mode & 0o777 != 0o600:
+                return f"the module wificred is not 0600"
+            with open(kept, "rb") as fh:
+                if secrets[0].encode() not in fh.read():
+                    return "the module wificred does not hold the SSID"
+        elf = os.path.join(out, role, "svc-radio-esp32s3.elf")
+        with open(elf, "rb") as fh:
+            data = fh.read()
+        if any(x.encode() in data for x in secrets):
+            return "the radio's ELF holds a secret, which nothing reads yet"
+        for line in (b"radio: credentials configured",
+                     b"radio: credentials stub"):
+            if line not in data:
+                return f"the radio's ELF lacks {line.decode()!r}"
+        return None
 
 
 def _radio_compile(clang, src, obj, windowed):
@@ -26568,9 +26850,9 @@ def _radio_mutant(which, base, clang, scratch):
     mutant = base.copy(elf=None, scratch=os.path.join(scratch, "check"))
     if which in ("undefined_live", "undefined_dead"):
         # A stub the link needs left out: its symbol made local to the unit.
-        # `free` is called by live code; the other is named by a function
+        # `puts` is called by live code; the other is named by a function
         # nothing reaches, which only the link without --gc-sections reports.
-        name = ("free" if which == "undefined_live"
+        name = ("puts" if which == "undefined_live"
                 else "ieee80211_vnd_mesh_quick_get")
         obj = os.path.join(scratch, "stubs.o")
         stubs = [o for o in base.objects if o.endswith("-stubs.o")][0]
@@ -26582,6 +26864,11 @@ def _radio_mutant(which, base, clang, scratch):
                                                  "no_entries.c"),
                              os.path.join(scratch, "no_entries.o"), True)
         mutant.objects = _radio_replace(base.objects, "entries", obj)
+    elif which == "putc_late":
+        # An entries unit that makes a library call before it installs the
+        # ROM's character output: only the order of its calls is read.
+        mutant.entries = radiolink.entry_names(
+            os.path.join(RADIO_FIXTURES, "putc_late.c"))
     elif which == "ble_script":
         ble = os.path.join(RADIO_FIXTURES, "esp32s3.rom.ble_50.ld")
         _radio_script(mutant, base, scratch,
@@ -32455,6 +32742,38 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                     expect_peer=peer, flash_commands=flash_once,
                     image_file={ESP32S3_R8_ARCH["name"]: f"{name}_s3.toml"})
     process_cases += [over_openeth(n) for n in OPENETH_GATE_CASES]
+    # The radio adapter's memory, NVS, random, MAC, ROM putc and country
+    # entries, windowed as the radio is (`tests/radio-memory`, the gate's
+    # `radio_memory`): its frames heap is the PSRAM, and the test holds every
+    # block of it to the PSRAM's range and every internal block out of it.
+    process_cases.append({
+        "name": "radio_memory_windowed",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "image_file": {ESP32S3_R8_ARCH["name"]: "radio_memory_s3.toml"},
+        "expect_out": ["{banner}",
+                       psram_up_line,
+                       # The image blob, the destination and the frames
+                       # heap's pool.
+                       "SOS: boot regions={three}"]
+                      + RADIO_MEMORY_LINES
+                      + ["SOS: process exit: code={zero} process={one}",
+                         "root: radio ended status=65536"],
+        "expect_regex": RADIO_MEMORY_CLEAN,
+        "expect_clean_exit": True,
+    })
+    # The radio's declaration gives `radioconfig` no default, so an image that
+    # states none is refused by the builder, naming the process and the input.
+    process_cases.append({
+        "name": "radio_config_missing",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {arch["name"]: "refused/radio_config_missing_s3.toml"},
+        "expect_build_error": "the input `radioconfig` of the process radio "
+                              "has no value",
+        "expect_out": [],
+        "expect_clean_exit": False,
+    })
     # The shipping kernel on this board stopped at `memory_init` by a part
     # whose eFuse names no PSRAM, before root is loaded: the transcript ends
     # at the stop's halt. Its boot with the PSRAM up is `psram_boot`, the
@@ -32984,6 +33303,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             ("orphan", "check 4", "the allocated sections are not exactly"),
             ("no_fragments", "check 4",
              "the allocated sections are not exactly"),
+            ("putc_late", "check 1", "before radio_rom_putc_install"),
             ("floor_outside", "check 1", "outside the image's code"),
             ("elf_differs", "check 1", "differs from"),
             ("script_missing", "check 2", "the linked ROM scripts are"),
@@ -33022,6 +33342,30 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             {"name": name, "radio_link": "s3", "espressif": name,
              "expect_text": text}
             for name, text in ESPRESSIF_CASES]
+        # The radio built with `wificred` from the environment, with made-up
+        # credentials, and with none: the leak scan of the gate's `wifi_env`,
+        # over the radio's own build.
+        radio_cases += [
+            {"name": "radio_cred_env_build", "radio_link": "s3",
+             "radio_env": _WIFI_ENV},
+            {"name": "radio_cred_stub_build", "radio_link": "s3",
+             "radio_env": {}},
+        ]
+        # Each refusal of `radioconfig`, the build input the radio's
+        # declaration names and gives no default: a file that breaks one of
+        # `src/main.saw`'s checks, or lacks a key it reads, fails the radio's
+        # build with the check's own words. The package built with the
+        # Canadian file is `radio_link` itself.
+        radio_cases += [
+            {"name": f"radio_config_{which}", "radio_link": "s3",
+             "radio_config": os.path.join(RADIO_CONFIG_FIXTURES,
+                                          f"{which}.saw"),
+             "expect_text": text}
+            for which, text in RADIO_CONFIG_REFUSALS]
+        # The radio's eFuse window: the declaration's record, the boards'
+        # rows, the address the adapter reads and the tag `main` takes agree.
+        radio_cases.append({"name": "radio_efuse_window", "radio_link": "s3",
+                            "radio_efuse": True})
         for case in radio_cases:
             case["src"] = os.path.join(KERNEL_DIR, "main.saw")
             case["expect_out"] = []
@@ -33839,10 +34183,92 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             return False, f"{what}: the link passed it; it must refuse {want!r}"
         return True, ""
 
+    def radio_efuse_window():
+        """The radio's eFuse window record, held to what it is for: the
+        declaration's window record names a device type that both S3 boards
+        have a row of, at the address `mac.c` reads the MAC through (the
+        base `RADIO_EFUSE_BASE`), and the tag is the one `main.saw` takes
+        from the boot set. Answers (ok, reason, report)."""
+        with open(os.path.join(RADIO_PKG, "process.toml"), "rb") as f:
+            records = tomllib.load(f)["boot"]
+        windows = [r for r in records if r["kind"] == "window"]
+        if len(windows) != 1:
+            return False, (f"the radio declares {len(windows)} window "
+                           "records; it reads the eFuse block through one"), []
+        window = windows[0]
+        with open(os.path.join(RADIO_PKG, "src", "platform.h")) as f:
+            header = f.read()
+        m = re.search(r"#define RADIO_EFUSE_BASE (0x[0-9A-Fa-f_]+)u", header)
+        with open(os.path.join(RADIO_PKG, "src", "main.saw")) as f:
+            main_saw = f.read()
+        t = re.search(r"static TAG_EFUSE: UInt = (\d+)", main_saw)
+        if m is None or t is None:
+            return False, "the base or the tag is not where the case reads it", []
+        base = int(m.group(1), 16)
+        if int(t.group(1)) != window["tag"]:
+            return False, (f"main.saw takes tag {t.group(1)}, the declaration "
+                           f"gives the window tag {window['tag']}"), []
+        lines = []
+        for board in ("xtensa-esp32s3", "xtensa-esp32s3-r8"):
+            out = _run_sosimage(packager, [
+                "devices", os.path.join(HAL_DIR, board, "board.toml")])
+            row = [l for l in out.splitlines()
+                   if l.startswith("EFUSE ")]
+            if not row:
+                return False, f"{board} has no EFUSE row", []
+            fields = dict(f.split("=", 1) for f in row[0].split()[1:])
+            if fields["type"] != window["type"]:
+                return False, (f"{board}'s EFUSE is {fields['type']}, the "
+                               f"radio's window is {window['type']}"), []
+            lo = int(fields["base"], 16)
+            hi = lo + int(fields["len"], 16)
+            if not lo <= base + 0x48 < hi:
+                return False, (f"{board}'s EFUSE spans {lo:#x} to {hi:#x}, "
+                               f"which does not hold {base + 0x48:#x}, the "
+                               "last register the adapter reads"), []
+            lines.append(f"{board}: EFUSE {fields['type']} at "
+                         f"{fields['base']}")
+        return True, "", lines + [
+            f"the radio's window record: tag {window['tag']}, "
+            f"{window['type']}; the adapter reads from {base:#x}"]
+
     def radio_link(case):
         """Link the radio and run its checks (`radiolink.check`), or for a
         fixture case link one modified input set and require the check named
         to refuse it with its finding. Answers (ok, reason, report)."""
+        if case.get("radio_efuse"):
+            return radio_efuse_window()
+        if "radio_env" in case:
+            try:
+                wrong = _radio_env_build(
+                    packager, profiles[variant(case)], clang, lld,
+                    case["name"], case["radio_env"])
+            except (ToolError, OSError) as e:
+                return False, f"the radio did not build: {e}", []
+            if wrong:
+                return False, wrong, []
+            return True, "", ["wificred "
+                              + ("from the environment" if case["radio_env"]
+                                 else "the stub")
+                              + ", no value in any file but its module"]
+        if case.get("radio_config"):
+            # A `radioconfig` the build must refuse, with the text it says.
+            try:
+                refusal = _radio_config_refused(
+                    packager, profiles[variant(case)], clang, lld,
+                    case["name"], case["radio_config"])
+            except (ToolError, OSError) as e:
+                return False, f"the radio's build did not run: {e}", []
+            if refusal is None:
+                return False, ("the radio built with "
+                               f"{os.path.relpath(case['radio_config'], REPO_ROOT)}"
+                               f"; it must be refused with "
+                               f"{case['expect_text']!r}"), []
+            if case["expect_text"] not in refusal:
+                return False, (f"the build was refused, but not with "
+                               f"{case['expect_text']!r}: "
+                               f"{refusal[-600:]}"), []
+            return True, "", [f"refused: {case['expect_text']}"]
         try:
             base = _radio_inputs(
                 packager, profiles[variant(case)], clang, lld, board_build,

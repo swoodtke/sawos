@@ -7,7 +7,9 @@ that link has to hold is stated here as six checks over the link's inputs and
 its ELF, and `check` runs them all and answers the report it prints and the
 findings that failed:
 
-  1. nothing undefined, with a floor: the link, made again here, leaves no name
+  1. nothing undefined, with a floor (and the install of the ROM's character
+     output the first call of the entry unit): the link, made again here,
+     leaves no name
      undefined; the ELF holds every entry point the package calls and a set of
      library-internal functions, so the check cannot pass with the libraries
      cut away; and a link without `--gc-sections`, which sees names only dead
@@ -49,6 +51,10 @@ ROM_SCRIPTS = ("esp32s3.rom.ld", "esp32s3.rom.api.ld",
 
 # The address a knock-out script points a disabled feature's handler at.
 KNOCKED_OUT = 0x4000_0000
+
+# The first call `radio_link_entries` makes: the ROM's character output is the
+# adapter's before any library runs (`src/rom.c`).
+INSTALL_FIRST = "radio_rom_putc_install"
 
 # The words the libraries reach the adapter tables through.
 TABLE_WORDS = {"g_osi_funcs_p": 0x3FCE_F940, "g_coa_funcs_p": 0x3FCE_F824}
@@ -435,7 +441,12 @@ def check(inputs):
     text = next((s for s in sections if s[0] == ".text"), None)
     scripts = included_scripts(inputs)
 
-    # 1, the floor.
+    # 1, the floor. The first call is the install of the ROM's character
+    # output, so no ROM print reaches UART0 once a library runs.
+    if inputs.entries and inputs.entries[0] != INSTALL_FIRST:
+        fail(1, f"radio_link_entries calls {inputs.entries[0]} before "
+                f"{INSTALL_FIRST}: until the ROM's character output is the "
+                "adapter's, a ROM print reaches UART0")
     rom_names = _rom_plain(scripts)
     found_lib, found_rom = 0, 0
     missing = []

@@ -64,6 +64,20 @@ int64_t radio_wifi_esp_timer_get_time(void);
 void *radio_wifi_wifi_create_queue(int32_t length, int32_t item_size);
 void radio_wifi_wifi_delete_queue(void *queue);
 
+// Memory (`memory.h` says which arena each takes). The NVS, random and MAC
+// entries are `platform.h`'s.
+void *radio_wifi_malloc(size_t size);
+void radio_wifi_free(void *block);
+uint32_t radio_wifi_get_free_heap_size(void);
+void *radio_wifi_malloc_internal(size_t size);
+void *radio_wifi_realloc_internal(void *block, size_t size);
+void *radio_wifi_calloc_internal(size_t count, size_t size);
+void *radio_wifi_zalloc_internal(size_t size);
+void *radio_wifi_wifi_malloc(size_t size);
+void *radio_wifi_wifi_realloc(void *block, size_t size);
+void *radio_wifi_wifi_calloc(size_t count, size_t size);
+void *radio_wifi_wifi_zalloc(size_t size);
+
 // ---- Coexistence: coex_adapter_funcs_t ------------------------------------
 
 void radio_coex_task_yield_from_isr(void);
@@ -74,6 +88,8 @@ int32_t radio_coex_semphr_give_from_isr(void *sem, void *woken);
 int32_t radio_coex_semphr_take(void *sem, uint32_t ticks);
 int32_t radio_coex_semphr_give(void *sem);
 int64_t radio_coex_esp_timer_get_time(void);
+void *radio_coex_malloc_internal(size_t size);
+void radio_coex_free(void *block);
 void radio_coex_timer_disarm(void *timer);
 void radio_coex_timer_done(void *timer);
 void radio_coex_timer_setfn(void *timer, void *callback, void *arg);
@@ -105,6 +121,9 @@ int32_t radio_bt_task_create(void *entry, const char *name,
                              uint32_t stack_bytes, void *param,
                              uint32_t priority, void *handle, uint32_t core);
 void radio_bt_task_delete(void *task);
+void *radio_bt_malloc(size_t size);
+void *radio_bt_malloc_internal(size_t size);
+void radio_bt_free(void *block);
 
 // ---- The PHY's critical section (library names) ---------------------------
 

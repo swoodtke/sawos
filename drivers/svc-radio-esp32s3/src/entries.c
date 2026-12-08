@@ -12,7 +12,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "platform.h"
 #include "radio.h"
+
+// The mask ROM's, by the names its scripts give them (`radio.ld`).
+extern void ets_install_putc1(radio_rom_putc_fn function);
+extern void ets_install_putc2(radio_rom_putc_fn function);
 
 // The tables, in tables.c.
 extern struct wifi_osi_funcs g_wifi_osi_funcs;
@@ -58,6 +63,8 @@ static const struct init_config wifi_config = {&g_wifi_osi_funcs, {0}};
 static uint8_t scratch[64];
 
 void radio_link_entries(void) {
+    // The first act: the ROM's own prints go to the log ring, not to UART0.
+    radio_rom_putc_install(ets_install_putc1, ets_install_putc2);
     esp_wifi_init_internal(&wifi_config);
     esp_wifi_set_mode(1);
     esp_wifi_start();
@@ -65,7 +72,7 @@ void radio_link_entries(void) {
     esp_wifi_connect_internal();
     esp_wifi_internal_reg_rxcb(0, scratch);
     esp_wifi_internal_tx(0, scratch, sizeof scratch);
-    esp_wifi_set_country(scratch);
+    esp_wifi_set_country(radio_country_get());
     register_chipv7_phy(scratch, scratch, 0);
     phy_wakeup_init();
     esp_coex_adapter_register(&g_coex_adapter_funcs);

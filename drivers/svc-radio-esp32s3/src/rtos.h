@@ -20,6 +20,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "memory.h"
+
 #define RADIO_FOREVER UINT64_MAX
 
 // The FreeRTOS tick the libraries' tick-counted timeouts are in: IDF's
@@ -59,10 +61,14 @@ typedef enum {
 void radio_cs_enter(void);
 void radio_cs_leave(void);
 
+// Whether the calling thread is inside a section: a call that would park must
+// not be made there.
+int radio_in_section(void);
+
 // Stop the radio if the calling thread is not on core 0.
 void radio_core_check(void);
 
-// ---- Time and memory (rtos.c) ---------------------------------------------
+// ---- Time (rtos.c) --------------------------------------------------------
 
 uint64_t radio_now_ns(void);
 uint64_t radio_now_us(void);
@@ -72,9 +78,6 @@ uint64_t radio_now_us(void);
 uint64_t radio_ticks_ns(uint32_t ticks);
 uint64_t radio_ms_ns(uint32_t ms);
 
-// Zeroed memory, aligned to 16, and its release; NULL when none is left.
-void *radio_alloc(uintptr_t size);
-void radio_free(void *block);
 
 // ---- The log ring (ring.c) ------------------------------------------------
 
@@ -170,6 +173,10 @@ int radio_mutex_lock(struct radio_mutex *mutex, uint64_t timeout_ns);
 int radio_mutex_unlock(struct radio_mutex *mutex);
 
 struct radio_queue *radio_queue_create(uint32_t length, uint32_t item_size);
+// The same, its record and storage in the frames heap when it has room (IDF's
+// Wi-Fi `_queue_create`, `memory.h`).
+struct radio_queue *radio_queue_create_frames(uint32_t length,
+                                              uint32_t item_size);
 // A NULL queue is no queue, and deleting it does nothing.
 void radio_queue_delete(struct radio_queue *queue);
 int radio_queue_send(struct radio_queue *queue, const void *item,
