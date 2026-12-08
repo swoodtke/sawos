@@ -52,6 +52,8 @@ import toml.{TomlDoc, TomlPosition}
 import sosimage.board.{Span}
 import sosimage.build.{ensure_directory, stagger_slot}
 import sosimage.declaration.{Fragments, load_fragments}
+import sosimage.envinput.{ssid_variable, WifiCredentials, env_kinds_listed, is_env_kind,
+                          wifi_from_environment, wifi_module}
 import sosimage.failure.{BuildError}
 import sosimage.fields.{Fields}
 import sosimage.hex.{hex}
@@ -59,7 +61,7 @@ import sosimage.layout.{FlashWindows, Placement, Stagger, process_script}
 import sosimage.plan.{ImagePlan, plan_module, root_arena}
 import sosimage.profile.{Profile}
 import sosimage.rules.{refused}
-import sosimage.tool.{read_file, read_text, run_tool, write_file, write_lines}
+import sosimage.tool.{read_file, read_text, run_tool, write_file, write_lines, write_private_file}
 
 public static PROCESS_VERSION: Int = 1
 
@@ -74,10 +76,13 @@ public struct ProcessSpec {
 }
 
 /// A build input a process description gives: the file that is the module
-/// `name`.
+/// `name`. With an `env`, the source the declaration says the input may take
+/// from the environment (`sosimage.envinput`), the file is the input's
+/// default, which stands when the environment gives nothing.
 public struct InputFile {
     name: String
     path: String
+    env: String
 }
 
 @synthesize
@@ -96,6 +101,10 @@ public struct ModulePath {
 public struct Extras {
     arena: UInt64?
     modules: Vector<ModulePath>
+    /// Whether a module holds a secret (credentials from the environment), so
+    /// the compiler is run with its front and object caches off: they sit
+    /// outside the build directory and would keep it.
+    uncached: Bool
 }
 
 @synthesize
@@ -104,7 +113,7 @@ extension Extras: ExplicitCopy {}
 extension Extras {
     /// Nothing beyond the placement.
     public static func none() -> Extras {
-        Extras(arena: None, modules: Vector<ModulePath>())
+        Extras(arena: None, modules: Vector<ModulePath>(), uncached: false)
     }
 }
 
@@ -162,7 +171,8 @@ extension ProcessSpec {
         var i = 0
         while i < given.len() {
             borrow var f = given[i] {
-                try! inputs.push(InputFile(name: try f.text("name"), path: try f.text("path")))
+                try! inputs.push(InputFile(name: try f.text("name"), path: try f.text("path"),
+                                           env: try f.text_or("env", "")))
                 try f.finish()
             }
             i = i + 1
@@ -261,6 +271,38 @@ public func write_input(out: String, name: String, input: String,
     return ModulePath(name: input, dir: try absolute(dir, "the input's directory"))
 }
 
+/// Writes the module `input` of the process `name`, whose source is `kind`
+/// (`sosimage.envinput`), into `OUT/NAME.inputs/INPUT/lib.saw`: from the
+/// environment when it holds credentials, with a line in `notes` that says so,
+/// and otherwise the file `fallback`, the input's default, with a line that
+/// says it is the stub. Neither line has a value in it. The module made from
+/// the environment is readable by its owner alone.
+public func write_env_input(out: String, name: String, input: String, kind: String,
+                            fallback: String, extras: &var Extras,
+                            notes: &var Vector<String>) -> Result<ModulePath, BuildError> {
+    if not is_env_kind(kind) {
+        return BuildError(message: "the input {input} of the process {name} names the source \"{kind}\", not one of {env_kinds_listed()}")
+    }
+    guard let credentials = try wifi_from_environment() else {
+        try! notes.push("{name}: input {input} is the stub ({ssid_variable()} not set)")
+        return try write_input(out, name, input, fallback)
+    }
+    try! notes.push("{name}: input {input} from the environment")
+    extras.uncached = true
+    return try write_wifi_input(out, name, input, &credentials)
+}
+
+/// Writes `credentials` as the module `input` of the process `name`, into
+/// `OUT/NAME.inputs/INPUT/lib.saw`, 0600; answers the module's path.
+public func write_wifi_input(out: String, name: String, input: String,
+                             credentials: &WifiCredentials) -> Result<ModulePath, BuildError> {
+    let dir = "{out}/{name}.inputs/{input}"
+    try ensure_directory(dir)
+    let text = wifi_module(&credentials)
+    try write_private_file("{dir}/lib.saw", try! text.to_data())
+    return ModulePath(name: input, dir: try absolute(dir, "the input's directory"))
+}
+
 /// The directory, under a package's own, where its linker-script fragments are
 /// written: `hal/xtensa-common/user/user.ld` INCLUDEs `text.ld`, `rodata.ld`
 /// and `data.ld` from here by a path from the package's directory, which is
@@ -352,6 +394,11 @@ public func build_process(profile: &Profile, name: String, package: String, out:
     try! argv.push("-c")
     try! argv.push("cd \"$0\" && exec \"$@\"")
     try! argv.push(dir)
+    if extras.uncached {
+        try! argv.push("env")
+        try! argv.push("SAWC_FRONT_CACHE=off")
+        try! argv.push("SAWC_OBJECT_CACHE=off")
+    }
     try! argv.push(profile.blade)
     try! argv.push("build")
     try! argv.push("--force")

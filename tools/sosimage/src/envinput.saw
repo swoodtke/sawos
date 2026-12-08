@@ -1,0 +1,179 @@
+//! Build inputs the environment gives: Wi-Fi credentials.
+//!
+//! A process whose declaration says an input may come from the environment
+//! (`[build] env = { wificred = "wifi" }`, `sosimage.declaration`) gets the
+//! module of that input written from `SAWOS_WIFI_SSID` and
+//! `SAWOS_WIFI_PASSPHRASE` when an image gives the input the value `env`
+//! (`sosimage.imagefile`), instead of copied from a file. With neither
+//! variable set the image takes the input's default, the stub.
+//!
+//! The values go into one file, the module in the process's build directory
+//! (`sosimage.package.write_env_input`), which every build writes again and
+//! nothing removes, and into the build's products; the compiler's caches,
+//! which sit outside the build directory, are switched off for the build of a
+//! process that holds them (`Extras.uncached`). Nowhere else: every message
+//! here names a variable and the rule it breaks, never what it holds, and no
+//! type here can be printed.
+//!
+//! The module exports `ssid()` and `passphrase()`, each a `String` (a
+//! `String` is not a constant, so a function holds it), and `CONFIGURED`,
+//! true.
+
+import std.env.{Env}
+import sosimage.failure.{BuildError}
+
+/// The variable that names the network.
+public func ssid_variable() -> String {
+    "SAWOS_WIFI_SSID"
+}
+
+/// The variable that holds the network's passphrase.
+public func passphrase_variable() -> String {
+    "SAWOS_WIFI_PASSPHRASE"
+}
+
+/// The source `[build] env` names for Wi-Fi credentials.
+public func wifi_kind() -> String {
+    "wifi"
+}
+
+/// An SSID is 1 to 32 bytes.
+static SSID_MAX: Int = 32
+
+/// A WPA2-PSK passphrase is 8 to 63 printable ASCII characters.
+static PASSPHRASE_MIN: Int = 8
+static PASSPHRASE_MAX: Int = 63
+
+/// What the environment gave: the network and its passphrase, checked.
+public struct WifiCredentials {
+    ssid: String
+    passphrase: String
+}
+
+/// Whether `kind` is a source an input may take from the environment.
+public func is_env_kind(kind: String) -> Bool {
+    kind.equals(wifi_kind())
+}
+
+/// The sources, as a refusal lists them.
+public func env_kinds_listed() -> String {
+    "\"{wifi_kind()}\""
+}
+
+/// The credentials the environment holds, checked (`check_wifi`); none when
+/// neither variable is set.
+public func wifi_from_environment() -> Result<WifiCredentials?, BuildError> {
+    let ssid = try variable(ssid_variable())
+    let passphrase = try variable(passphrase_variable())
+    return try check_wifi(ssid, passphrase)
+}
+
+/// The value of the variable `name`, none when it is not set.
+func variable(name: String) -> Result<String?, BuildError> {
+    if not Env.contains(name) {
+        return None
+    }
+    let value = try Env.get(name) catch {
+        return BuildError(message: "{name} is set to text that is not valid UTF-8")
+    }
+    return value
+}
+
+/// The credentials `ssid` and `passphrase` make, as the two variables gave
+/// them: none when neither is set. Refused, naming the variable and the rule
+/// and never the value: a passphrase with no SSID, an SSID with no
+/// passphrase (the credentials are for a WPA2-PSK network), an SSID of no
+/// bytes or more than 32, and a passphrase that is not 8 to 63 printable
+/// ASCII characters.
+public func check_wifi(ssid: String?, passphrase: String?) -> Result<WifiCredentials?, BuildError> {
+    guard let name = ssid else {
+        if passphrase != None {
+            return BuildError(message: "{passphrase_variable()} is set and {ssid_variable()} is not: a passphrase belongs to a network, which the SSID names")
+        }
+        return None
+    }
+    guard let secret = passphrase else {
+        return BuildError(message: "{ssid_variable()} is set and {passphrase_variable()} is not: the credentials are for a WPA2-PSK network, which has a passphrase")
+    }
+    if name.len() < 1 || name.len() > SSID_MAX {
+        return BuildError(message: "{ssid_variable()} is not 1 to {SSID_MAX} bytes: an SSID names a network in at most {SSID_MAX} bytes of UTF-8")
+    }
+    if secret.len() < PASSPHRASE_MIN || secret.len() > PASSPHRASE_MAX {
+        return BuildError(message: "{passphrase_variable()} is not {PASSPHRASE_MIN} to {PASSPHRASE_MAX} characters: a WPA2-PSK passphrase is {PASSPHRASE_MIN} to {PASSPHRASE_MAX} printable ASCII characters")
+    }
+    var i = 0
+    while i < secret.len() {
+        let b = secret.byte_at(i) as Int
+        if b < 0x20 || b > 0x7e {
+            return BuildError(message: "{passphrase_variable()} has a character that is not printable ASCII (0x20 to 0x7e): a WPA2-PSK passphrase is printable ASCII")
+        }
+        i = i + 1
+    }
+    return WifiCredentials(ssid: name, passphrase: secret)
+}
+
+/// `text` as the inside of a Saw string literal: a quote, a backslash and a
+/// brace are escaped (a brace opens an interpolation), a printable ASCII
+/// character stands for itself, and every other scalar is a `\u{...}`
+/// escape, so the literal is ASCII whatever the text holds.
+public func literal_text(text: String) -> String {
+    var out = StringBuilder()
+    for scalar in text.scalars() {
+        let v = scalar.value()
+        if v == 0x22 {
+            try! out.append("\\\"")
+        } else if v == 0x5c {
+            try! out.append("\\\\")
+        } else if v == 0x7b {
+            try! out.append("\\\{")
+        } else if v == 0x7d {
+            try! out.append("\\\}")
+        } else if v >= 0x20 && v <= 0x7e {
+            let b = Byte(UInt8.from(truncating: v))
+            try! out.append(b)
+        } else {
+            try! out.append("\\u\{")
+            try! out.append(hex_digits(v))
+            try! out.append("\}")
+        }
+    }
+    out.build()
+}
+
+/// `value` in lowercase hexadecimal, without a prefix.
+func hex_digits(value: Int) -> String {
+    let digits = "0123456789abcdef"
+    var reversed = Vector<Byte>()
+    var rest = value
+    while true {
+        try! reversed.push(digits.byte_at(rest & 15))
+        rest = rest >> 4
+        if rest == 0 {
+            break
+        }
+    }
+    var out = StringBuilder()
+    var i = reversed.len()
+    while i > 0 {
+        i = i - 1
+        try! out.append(reversed.get(i) ?? Byte(0))
+    }
+    out.build()
+}
+
+/// The text of the module `credentials` make.
+public func wifi_module(credentials: &WifiCredentials) -> String {
+    var out = StringBuilder()
+    try! out.append("//! Wi-Fi credentials from the build environment, written by sosimage.\n")
+    try! out.append("//! This file holds a secret: it stays, readable by its owner alone, in the process's build directory.\n\n")
+    try! out.append("public static CONFIGURED: Bool = true\n\n")
+    try! out.append("/// The network's name.\n")
+    try! out.append("public func ssid() -> String \{\n    \"")
+    try! out.append(literal_text(credentials.ssid))
+    try! out.append("\"\n\}\n\n")
+    try! out.append("/// The network's passphrase.\n")
+    try! out.append("public func passphrase() -> String \{\n    \"")
+    try! out.append(literal_text(credentials.passphrase))
+    try! out.append("\"\n\}\n")
+    out.build()
+}

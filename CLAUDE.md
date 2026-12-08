@@ -360,6 +360,25 @@ declares and a file that is not there are the case's build errors
 (`_resolve_case`). With `root_plan` they make a stock-root case whose plan
 the builder would refuse, on the gate and on the ESP32-S3.
 
+**Wi-Fi credentials come from the environment, never from the tree.** A
+process declaration lists the inputs an image may take from the build
+environment (`[build] env = { wificred = "wifi" }`, each with a default, the
+stub), and an image gives such an input the value `env` in place of a path.
+The builder then writes the input's module from `SAWOS_WIFI_SSID` and
+`SAWOS_WIFI_PASSPHRASE` (`tools/sosimage/src/envinput.saw`) into the
+process's build directory, 0600, and prints `PROCESS: input NAME from the
+environment` or `PROCESS: input NAME is the stub (SAWOS_WIFI_SSID not set)`:
+never a value, and the values go nowhere else. The gate always builds stubs:
+`_environ` leaves both variables out of every builder, Blade and product-phase
+environment once `main` has made the run the gate (a product's own
+`tools/product.py` run keeps them). A case gives `env` as an input's value and
+sets the variables for its own build alone with `input_env`; `secrets` and
+`wifi_module` hold that build's outputs to the leak rules (`_wifi_leaks`),
+`expect_builder_says` holds the lines the builder printed, and
+`ambient_env` makes the runner's own environment hold them while the gate's
+environment is made, to hold the strip. Use only made-up values
+(`sawos-test-ssid`) in a case.
+
 A case may state `limits`, which the image description carries and the
 builder turns into linked slab areas and the block after the table's rows, or
 carry a hand-made `slab_block` the runner writes from the slab sizes

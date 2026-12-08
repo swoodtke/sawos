@@ -53,6 +53,15 @@
 //! package is `sawos:` and a path in the sawos tree, or a path from the
 //! product's root.
 //!
+//! An input's value is a path, or the word `env` (`env_value`), which has the
+//! builder write the input's module from the environment's `SAWOS_WIFI_SSID`
+//! and `SAWOS_WIFI_PASSPHRASE` (`sosimage.envinput`) in place of copying a
+//! file. Only an input whose declaration lists it in `[build] env` takes it,
+//! and the input's default, the stub, stands when the variables are not set.
+//! The builder prints `PROCESS: input NAME from the environment` or
+//! `PROCESS: input NAME is the stub (SAWOS_WIFI_SSID not set)`, and never a
+//! value; a file that is itself called `env` is written `./env`.
+//!
 //! `[system]` states the System rights a stock root's process keeps when its
 //! declaration's `system` record names no `rights` (`sosimage.declaration`),
 //! by the same names and held to the same ceiling, `child_rights()`: an image
@@ -117,6 +126,7 @@ import sosimage.board.{Board, LimitsSpec, NamedCount, RefUse, Window, expect_tab
 import sosimage.declaration.{BootRecord, Declaration, HeapDecl, ImageCeiling, RecordKind,
                              child_rights, console_rights, kind_word, read_ceilings,
                              read_rights}
+import sosimage.envinput.{ssid_variable, wifi_from_environment}
 import sosimage.failure.{BuildError}
 import sosimage.heapsize.{first_growth}
 import sosimage.hex.{hex}
@@ -855,7 +865,11 @@ public enum InputSource {
     /// directory.
     case Board,
     /// The driver's `[build] defaults`: a path from its package's directory.
-    case Driver
+    case Driver,
+    /// The environment (`sosimage.envinput`): the image gave `env`, and the
+    /// environment holds the value. The input's path is its default, which
+    /// would stand were the environment empty.
+    case Environment
 }
 
 @synthesize
@@ -1134,6 +1148,11 @@ func bind_process(image: &ImageFile, board: &Board, d: &Declaration,
         n = n + 1
         let board_value = board_value_of(&board, &windows, process.name, input)
         if let given = image.entry(&image.inputs, process.name, input) {
+            if given.value.equals(env_value()) {
+                try bind_env_input(&image, &d, &process, input, given.at, &var values,
+                                   &var notes)
+                continue
+            }
             try! values.push(InputValue(process: process.name, input: input,
                                         path: given.value, source: InputSource.Image))
             if let fixed = board_value {
@@ -1158,6 +1177,41 @@ func bind_process(image: &ImageFile, board: &Board, d: &Declaration,
         return refused(file, process.at, "the input `{input}` of the process {process.name} has no value: the image gives none, no device it is bound to fixes it, and {process.package} has no default for it")
     }
     return ram
+}
+
+/// The value of an image's input that asks for the environment, in place of
+/// a path (`sosimage.envinput`); a file of that name is written `./env`.
+public func env_value() -> String {
+    "env"
+}
+
+/// `bind` for the input `input` of `process`, whose image entry is `env`: the
+/// environment's credentials when it holds them, else the input's default,
+/// the stub. Refused when the declaration `d` does not say the input may
+/// come from the environment (`[build] env`, which `Declaration.parse` holds
+/// to a default), and for credentials the environment holds wrongly
+/// (`sosimage.envinput.check_wifi`). A line goes to `notes` for either value,
+/// and neither names one.
+func bind_env_input(image: &ImageFile, d: &Declaration, process: &ProcessEntry, input: String,
+                    at: TomlPosition, values: &var Vector<InputValue>,
+                    notes: &var Vector<String>) -> Result<Void, BuildError> {
+    guard let _ = d.env_for(input) else {
+        return refused(image.file, at, "`{input}` of the process {process.name} is \"{env_value()}\", and {process.package} does not say the input may come from the environment: its declaration has no [build] env for it")
+    }
+    let fallback = d.default_for(input)!
+    let found = try wifi_from_environment() catch {
+        return refused(image.file, at, "`{input}` of the process {process.name} is \"{env_value()}\": {error.message}")
+    }
+    guard let _ = found else {
+        try! values.push(InputValue(process: process.name, input: input, path: fallback.path,
+                                    source: InputSource.Driver))
+        try! notes.push("{process.name}: input {input} is the stub ({ssid_variable()} not set)")
+        return
+    }
+    try! values.push(InputValue(process: process.name, input: input, path: fallback.path,
+                                source: InputSource.Environment))
+    try! notes.push("{process.name}: input {input} from the environment")
+    return
 }
 
 /// A device input a bound device fixes.

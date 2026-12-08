@@ -232,6 +232,13 @@ STOCK_CARVER_PKG = os.path.join(TESTS_DIR, "stock-carver")
 # RTC, and the ESP32-S3's timer group 1.
 STOCK_GOLDFISH_PKG = os.path.join(TESTS_DIR, "stock-goldfish")
 STOCK_TIMG_PKG = os.path.join(TESTS_DIR, "stock-timg")
+# A stock-root child with a build input `wificred` that an image may take
+# from the build environment, and prints whether it holds credentials and the
+# bytes of its SSID.
+STOCK_WIFI_PKG = os.path.join(TESTS_DIR, "stock-wifi")
+# What a case's input is given as to have the builder write it from the
+# environment (`sosimage.envinput`).
+ENV_INPUT = "env"
 # The ESP32-S3's GPIO driver, a child of a stock root (`drivers/`).
 GPIO_DRIVER_PKG = os.path.join(REPO_ROOT, "drivers", "svc-gpio-esp32s3")
 # The ESP32-S3's UART driver (`drivers/`), and a root that launches it and
@@ -2278,15 +2285,24 @@ def _expected_build_failure(cases, pkg, role, error, refused):
 
 def _case_builds(cases):
     """What each role of the cases' processes is built with beyond its
-    placement: a stock root's plan (`root_plan`) and a child's build inputs
-    (`_resolve_case`), as `{role: (plan, inputs)}`."""
+    placement: a stock root's plan (`root_plan`), a child's build inputs
+    (`_resolve_case`) and the environment variables the case sets for that
+    build alone (`input_env`), as `{role: (plan, inputs, env)}`."""
     builds = {}
     for case in cases:
         if case.get("root_plan") is not None:
-            builds[f"root-{case['name']}"] = (case["root_plan"], None)
+            builds[f"root-{case['name']}"] = (case["root_plan"], None, None)
         for i, inputs in case.get("_inputs", {}).items():
             if inputs:
-                builds[f"child{i}-{case['name']}"] = (None, inputs)
+                input_env = case.get("input_env")
+                if case.get("sawc_cache"):
+                    # The compiler's cache of this build is the case's own,
+                    # emptied first, for `_wifi_leaks` to read.
+                    cache = _wifi_cache_dir(case)
+                    shutil.rmtree(cache, ignore_errors=True)
+                    os.makedirs(cache)
+                    input_env = {**(input_env or {}), "SAWC_CACHE_DIR": cache}
+                builds[f"child{i}-{case['name']}"] = (None, inputs, input_env)
     return builds
 
 
@@ -2315,22 +2331,34 @@ def _board_devices(packager, arch):
     return devices
 
 
-def _declared_inputs(packager, pkg):
-    """The build inputs the package `pkg`'s `process.toml` declares, as
-    `sosimage declared` prints them, in order; none for a package with no
-    declaration."""
+def _declared(packager, pkg):
+    """What the package `pkg`'s `process.toml` declares of its build inputs,
+    as `sosimage declared` prints it: `(inputs, defaults, env)`, the names in
+    order, each default's path (from the package's directory) and each
+    environment input's source. None for a package with no declaration."""
     declaration = os.path.join(pkg, "process.toml")
     with _DESCRIBED_LOCK:
         if declaration in _DECLARED:
             return _DECLARED[declaration]
-    inputs = []
+    inputs, defaults, env = [], {}, {}
     if os.path.exists(declaration):
         for line in _run_sosimage(packager,
                                   ["declared", declaration]).splitlines():
-            inputs.append(line.split()[1])
+            word, name, *rest = line.split()
+            if word == "input":
+                inputs.append(name)
+            elif word == "default":
+                defaults[name] = rest[0]
+            elif word == "env":
+                env[name] = rest[0]
     with _DESCRIBED_LOCK:
-        _DECLARED[declaration] = inputs
-    return inputs
+        _DECLARED[declaration] = (inputs, defaults, env)
+    return _DECLARED[declaration]
+
+
+def _declared_inputs(packager, pkg):
+    """The build inputs the package `pkg` declares, in order."""
+    return _declared(packager, pkg)[0]
 
 
 def _resolve_case(case, arch, packager):
@@ -2344,7 +2372,10 @@ def _resolve_case(case, arch, packager):
     as the module of its name (`sosimage package`). A case states every input
     its children declare, a default included, so a child's input the case
     does not give is refused; so is a file that does not exist, and an input
-    no child declares, which no build would read. Root takes none.
+    no child declares, which no build would read. Root takes none. An input
+    given as `ENV_INPUT` is built from the environment when its child's
+    declaration says it may (`[build] env`), with its default the stub; the
+    case's `input_env` is the environment of that build alone.
     """
     name = case["name"]
     wanted = case.get("devices", ())
@@ -2362,6 +2393,8 @@ def _resolve_case(case, arch, packager):
         case.setdefault("_device_rows", {})[arch["name"]] = rows
     given = case.get("inputs", {})
     for input_name, path in given.items():
+        if path == ENV_INPUT:
+            continue
         if not os.path.isfile(os.path.join(REPO_ROOT, path)):
             raise ToolError(f"case {name!r}: the input {input_name} is "
                             f"{path}, which is not a file in the tree")
@@ -2376,6 +2409,19 @@ def _resolve_case(case, arch, packager):
                     f"({os.path.relpath(pkg, REPO_ROOT)}) declares the input "
                     f"{input_name}, which the case does not give")
             used.add(input_name)
+            if given[input_name] == ENV_INPUT:
+                _inputs, defaults, env = _declared(packager, pkg)
+                if input_name not in env:
+                    raise ToolError(
+                        f"case {name!r}: the input {input_name} is "
+                        f"{ENV_INPUT!r}, and child {i} "
+                        f"({os.path.relpath(pkg, REPO_ROOT)}) does not say "
+                        "it may come from the environment: its declaration "
+                        "has no [build] env for it")
+                inputs.append({"name": input_name,
+                               "path": os.path.join(pkg, defaults[input_name]),
+                               "env": env[input_name]})
+                continue
             inputs.append({"name": input_name,
                            "path": os.path.join(REPO_ROOT, given[input_name])})
         resolved[i] = inputs
@@ -2398,13 +2444,111 @@ def _resolve_cases(cases, arch, packager):
     return errors
 
 
+# What the builder printed for each (package, role) it built, on its standard
+# output and its standard error, and the directory it built into, which
+# `_wifi_leaks` reads.
+_BUILDER_SAID = {}
+
+
+def _wifi_cache_dir(case):
+    """The compiler cache a case that states `sawc_cache` builds with."""
+    return os.path.join(REPO_ROOT, ".build", "wifi-sawc-cache", case["name"])
+
+
+def _wifi_leaks(case):
+    """What is wrong with how the builds of `case`'s processes kept the
+    secrets the case names (`secrets`), as a sentence; None when nothing is.
+
+    The builder may write a secret to one file, the module of the input
+    `wifi_module` names, in the process's build directory (`write_wifi_input`),
+    readable by its owner alone; the build's products (Blade's own directory
+    and the image) hold it of necessity. The compiler's caches, which are
+    outside the build directory, may not: a case that states `sawc_cache`
+    builds with a cache of its own, which must hold no secret. Nothing else it printed or wrote
+    may: its standard output, its standard error, and every other file it
+    wrote for the process (`ROLE.process.json`, the script `ROLE.ld`, the
+    module directories' other files). With `wifi_module` the module must be
+    there, hold the first secret and be 0600.
+    """
+    secrets = case.get("secrets", ())
+    module = case.get("wifi_module")
+    if case.get("sawc_cache"):
+        # sawc caches what it compiles outside the build directory, where the
+        # secret would stay for every later build of the machine.
+        for d, _s, fs in os.walk(_wifi_cache_dir(case)):
+            for f in fs:
+                path = os.path.join(d, f)
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                if any(secret.encode() in data for secret in secrets):
+                    return (f"the compiler's cache holds a secret, in "
+                            f"{os.path.relpath(path, REPO_ROOT)}")
+    for pkg, role in _case_processes(case):
+        said = _BUILDER_SAID.get((pkg, role))
+        if said is None:
+            continue
+        stdout, stderr, out = said
+        for text, stream in ((stdout, "standard output"),
+                             (stderr, "standard error")):
+            if any(secret in text for secret in secrets):
+                return f"the builder printed a secret on its {stream}"
+        kept = None
+        if module and role.startswith("child"):
+            kept = os.path.join(out, f"{role}.inputs", module, "lib.saw")
+        for entry in sorted(os.listdir(out)):
+            if not entry.startswith(f"{role}.") or entry.endswith(".sosimg"):
+                continue
+            where = os.path.join(out, entry)
+            files = [where]
+            if os.path.isdir(where):
+                files = [os.path.join(d, f) for d, _s, fs in os.walk(where)
+                         for f in fs]
+            for path in files:
+                if path == kept:
+                    continue
+                with open(path, "rb") as f:
+                    data = f.read()
+                if any(secret.encode() in data for secret in secrets):
+                    return (f"the builder wrote a secret to "
+                            f"{os.path.relpath(path, REPO_ROOT)}, which is "
+                            "not the input's module")
+        if kept is not None:
+            if not os.path.isfile(kept):
+                return f"the builder wrote no module {module} for {role}"
+            if os.stat(kept).st_mode & 0o777 != 0o600:
+                return (f"the module {os.path.relpath(kept, REPO_ROOT)} is "
+                        f"{os.stat(kept).st_mode & 0o777:o}, not 600")
+            with open(kept, "rb") as f:
+                if secrets and secrets[0].encode() not in f.read():
+                    return f"the module of {role} does not hold the secret"
+    return None
+
+
+def _builder_said_wrong(case):
+    """Why what the builder printed for `case`'s processes is not what the
+    case expects (`expect_builder_says`, lines that must be among them), or
+    what it may not hold (`secrets`, `wifi_module`; `_wifi_leaks`); None when
+    it is."""
+    said = [_BUILDER_SAID.get(process) for process in _case_processes(case)]
+    printed = "".join(s[0] for s in said if s)
+    for line in case.get("expect_builder_says", ()):
+        if line not in printed.splitlines():
+            return f"the builder did not print {line!r}; it printed {printed!r}"
+    if case.get("secrets") or case.get("wifi_module"):
+        return _wifi_leaks(case)
+    return None
+
+
 def _build_process(packager, profile, arch, pkg, role, env, plan=None,
-                   inputs=None):
+                   inputs=None, input_env=None):
     """Have the builder build the package `pkg` as the process `role` of a
     test image (`sosimage package`); return its image's path. `plan` is a
     stock root's plan, which the builder writes as its `imageplan`; `inputs`
     are its build inputs, `[{"name": ..., "path": ...}]`, each file the
-    module of its name.
+    module of its name; an input with an `"env"` takes the credentials of the
+    build's environment when it holds them, and its file is the stub that
+    stands when it does not. `input_env` is variables set for this build
+    alone, over `env`.
 
     Its outputs land under the package's `.build/<triple>/`: the process
     description `<role>.process.json`, the script `<role>.ld`, Blade's own
@@ -2420,7 +2564,12 @@ def _build_process(packager, profile, arch, pkg, role, env, plan=None,
         description["inputs"] = inputs
     path = os.path.join(out, f"{role}.process.json")
     _write_json(path, description)
-    _run_sosimage(packager, ["package", profile, path], env=env)
+    if input_env:
+        env = {**env, **input_env}
+    # Modules an earlier build wrote for this role are not this build's.
+    shutil.rmtree(os.path.join(out, f"{role}.inputs"), ignore_errors=True)
+    said = _run_sosimage_said(packager, ["package", profile, path], env=env)
+    _BUILDER_SAID[(pkg, role)] = (*said, out)
     return os.path.join(out, f"{role}.sosimg")
 
 # The boot region table's wire format (version 6), frozen: an 8-byte header
@@ -2958,6 +3107,133 @@ _STOCK_TIMG_REFUSED = {
     "inputs": {"stockconfig": "tests/stock-timg/config/timer.saw"},
     "expect_out": [],
     "expect_clean_exit": False}
+
+
+# Wi-Fi credentials from the environment (`sosimage.envinput`), on riscv32.
+# These values are made up, and no case may hold a real one. A case gives them
+# to its own build alone (`input_env`); the gate's builds never see the
+# runner's own (`_scrub`).
+_WIFI_SSID = "sawos-test-ssid"
+_WIFI_PASSPHRASE = "sawos-test-passphrase"
+_WIFI_ENV = {"SAWOS_WIFI_SSID": _WIFI_SSID,
+             "SAWOS_WIFI_PASSPHRASE": _WIFI_PASSPHRASE}
+
+# `tests/stock-wifi` under the stock root: root starts it with its System
+# handle and nothing else.
+_STOCK_WIFI = {
+    "arches": ["riscv32"],
+    "src": os.path.join(KERNEL_DIR, "main.saw"),
+    "root_pkg": STOCK_ROOT_PKG,
+    "root_plan": {"children": [{"name": "wifi", "image": 0, "destination": 1,
+                                "start": 1,
+                                "records": [{"tag": 1, "source": "system"}]}]},
+    "children": [STOCK_WIFI_PKG],
+    "inputs": {"wificred": ENV_INPUT},
+    "expect_clean_exit": True}
+
+# `stock_plan_rows` with the input a declaration does not let the environment
+# give.
+_STOCK_GOLDFISH_ENV = {
+    "arches": ["riscv32"],
+    "src": os.path.join(KERNEL_DIR, "main.saw"),
+    "root_pkg": STOCK_ROOT_PKG,
+    "root_plan": {"children": [{"name": "probe", "image": 0, "destination": 1,
+                                "start": 1,
+                                "records": [{"tag": 1, "source": "system"}]}]},
+    "children": [STOCK_GOLDFISH_PKG],
+    "inputs": {"stockconfig": ENV_INPUT},
+    "expect_out": [],
+    "expect_clean_exit": False}
+
+_WIFI_STUB_NOTE = ("child0-wifi_stripped: input wificred is the stub "
+                   "(SAWOS_WIFI_SSID not set)")
+
+
+def _stock_wifi_cases():
+    """The cases of the build input that comes from the environment: what a
+    build with and without credentials boots with and prints, that the gate's
+    own build never reads them, and each refusal of the credentials and of
+    the input."""
+    def boots(name, lines, **kw):
+        return dict(_STOCK_WIFI, name=name, **kw,
+                    expect_out=["{banner}", *lines,
+                                "root: wifi ended status=65536"])
+
+    def refuses(name, env, text, secrets):
+        # A refusal is the builder's, before Blade: it names the variable and
+        # the rule, and holds none of the values.
+        return dict(_STOCK_WIFI, name=name, input_env=env, expect_out=[],
+                    expect_clean_exit=False, expect_build_error=text,
+                    expect_error_absent=secrets)
+
+    long_ssid = "x" * 33
+    return [
+        # The input given a file, as before: the stub.
+        boots("wifi_stub", ["SOS wifi: credentials stub"],
+              inputs={"wificred": "tests/stock-wifi/config/stub.saw"}),
+        # The input given `env`, with credentials in the build's environment
+        # alone: configured, with the SSID's bytes and no value, in the
+        # module and nowhere else.
+        boots("wifi_env",
+              ["SOS wifi: credentials configured",
+               f"SOS wifi: ssid bytes={len(_WIFI_SSID)}",
+               "SOS wifi: passphrase in range=true"],
+              input_env=_WIFI_ENV, wifi_module="wificred", sawc_cache=True,
+              secrets=[_WIFI_SSID, _WIFI_PASSPHRASE],
+              expect_builder_says=["child0-wifi_env: input wificred from the "
+                                   "environment"]),
+        # A quote, a backslash, braces and non-ASCII in both values: the
+        # module compiles and the SSID is 13 bytes (the last two characters
+        # are 2 and 3).
+        boots("wifi_env_escapes",
+              ["SOS wifi: credentials configured",
+               "SOS wifi: ssid bytes=13",
+               "SOS wifi: passphrase in range=true"],
+              input_env={"SAWOS_WIFI_SSID": 'q"b\\c{d}\u00e9\u20ac',
+                         "SAWOS_WIFI_PASSPHRASE": 'p"a\\s{s}w}o{rd'}),
+        # The runner's own environment holds the variables; the gate's
+        # builds do not see them.
+        boots("wifi_stripped", ["SOS wifi: credentials stub"],
+              ambient_env=_WIFI_ENV, secrets=[_WIFI_SSID, _WIFI_PASSPHRASE],
+              expect_builder_says=[_WIFI_STUB_NOTE]),
+        refuses("wifi_ssid_long", {"SAWOS_WIFI_SSID": long_ssid,
+                                   "SAWOS_WIFI_PASSPHRASE": _WIFI_PASSPHRASE},
+                "SAWOS_WIFI_SSID is not 1 to 32 bytes",
+                [long_ssid, _WIFI_PASSPHRASE]),
+        refuses("wifi_ssid_empty", {"SAWOS_WIFI_SSID": "",
+                                    "SAWOS_WIFI_PASSPHRASE": _WIFI_PASSPHRASE},
+                "SAWOS_WIFI_SSID is not 1 to 32 bytes", [_WIFI_PASSPHRASE]),
+        refuses("wifi_passphrase_short",
+                {"SAWOS_WIFI_SSID": _WIFI_SSID,
+                 "SAWOS_WIFI_PASSPHRASE": "short77"},
+                "SAWOS_WIFI_PASSPHRASE is not 8 to 63 characters",
+                [_WIFI_SSID, "short77"]),
+        refuses("wifi_passphrase_long",
+                {"SAWOS_WIFI_SSID": _WIFI_SSID,
+                 "SAWOS_WIFI_PASSPHRASE": "p" * 64},
+                "SAWOS_WIFI_PASSPHRASE is not 8 to 63 characters",
+                [_WIFI_SSID, "p" * 64]),
+        refuses("wifi_passphrase_charset",
+                {"SAWOS_WIFI_SSID": _WIFI_SSID,
+                 "SAWOS_WIFI_PASSPHRASE": "sawos\ttest-pass"},
+                "SAWOS_WIFI_PASSPHRASE has a character that is not printable "
+                "ASCII", [_WIFI_SSID, "test-pass"]),
+        refuses("wifi_passphrase_no_ssid",
+                {"SAWOS_WIFI_PASSPHRASE": _WIFI_PASSPHRASE},
+                "SAWOS_WIFI_PASSPHRASE is set and SAWOS_WIFI_SSID is not",
+                [_WIFI_PASSPHRASE]),
+        refuses("wifi_ssid_no_passphrase", {"SAWOS_WIFI_SSID": _WIFI_SSID},
+                "SAWOS_WIFI_SSID is set and SAWOS_WIFI_PASSPHRASE is not",
+                [_WIFI_SSID]),
+        # An input that does not say it may come from the environment, given
+        # `env`.
+        dict(_STOCK_GOLDFISH_ENV, name="wifi_input_not_env",
+             expect_build_error="case 'wifi_input_not_env': the input "
+                                "stockconfig is 'env', and child 0 "
+                                "(tests/stock-goldfish) does not say it may "
+                                "come from the environment: its declaration "
+                                "has no [build] env for it"),
+    ]
 
 
 # What `tests/uart-text-client` writes through its driver, in order, before
@@ -14723,6 +14999,7 @@ TEST_CASES = [
                        "root: probe ended status=65536"],
         "expect_clean_exit": True,
     },
+    *_stock_wifi_cases(),
     {
         # The money shot on riscv32. Read the transcript as an order:
         #
@@ -20876,6 +21153,8 @@ class ToolError(Exception):
 
 def _run(cmd, **kw):
     """Run a build command, raising ToolError with captured output on failure."""
+    if kw.get("env") is None:
+        kw["env"] = _environ()
     proc = subprocess.run(cmd, capture_output=True, text=True, **kw)
     if proc.returncode != 0:
         out = (proc.stdout or "") + (proc.stderr or "")
@@ -21129,8 +21408,32 @@ def _build_blade(build_dir):
     return blade_bin
 
 
+# The variables a build input may take Wi-Fi credentials from
+# (`sosimage.envinput`). The gate builds stubs and never reads them: once
+# `main` has made this run the gate (`_GATE`), `_environ` leaves them out of
+# every environment a builder or Blade is started with, the product phase's
+# included. A product's own `tools/product.py` run, which uses this file as a
+# library and never calls `main`, keeps them, since its images are the ones
+# that are meant to carry credentials.
+WIFI_VARIABLES = ("SAWOS_WIFI_SSID", "SAWOS_WIFI_PASSPHRASE")
+_GATE = False
+
+
+def _scrub(env):
+    """`env` less the Wi-Fi variables, when this run is the gate."""
+    if _GATE:
+        return {k: v for k, v in env.items() if k not in WIFI_VARIABLES}
+    return env
+
+
+def _environ():
+    """The environment a build tool of this run is started with: this
+    process's, less the Wi-Fi variables when this run is the gate."""
+    return _scrub(dict(os.environ))
+
+
 def _blade_env(clang, lld=None):
-    env = dict(os.environ)
+    env = _environ()
     # The trailing -Oz rides into every blade-driven sawc invocation: the SAWC
     # value is a full command line split on spaces (blade's documented
     # `CC="ccache gcc"` convention), which carries -Oz on all freestanding
@@ -21144,6 +21447,27 @@ def _blade_env(clang, lld=None):
     if lld is not None:
         env["SOS_LD"] = lld
     return env
+
+
+def _blade_env_under(clang, cases):
+    """`_blade_env`, made while this process's own environment holds the
+    variables the cases' `ambient_env` name: a case that states it checks
+    that the gate leaves them out of every build (`_scrub`), as it would were
+    the runner started with them set. They are put back as they were once the
+    environment is made."""
+    ambient = {}
+    for case in cases:
+        ambient.update(case.get("ambient_env", {}))
+    saved = {k: os.environ.get(k) for k in ambient}
+    os.environ.update(ambient)
+    try:
+        return _blade_env(clang)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _stitch_root_image(image, arch, clang, name):
@@ -22397,7 +22721,7 @@ def _build_sosimage(blade_bin):
     binary = os.path.join(SOSIMAGE_DIR, ".build", "host", "sosimage")
     if os.path.exists(binary):
         os.remove(binary)
-    env = dict(os.environ)
+    env = _environ()
     env["SAWC"] = tc().sawc_env_value()
     _run([blade_bin, "build", "--force"], cwd=SOSIMAGE_DIR, env=env)
     if not os.path.exists(binary):
@@ -22409,7 +22733,7 @@ def _test_sosimage(blade_bin):
     """`blade test` the image builder's own tests (its description readers'
     refusals, the region table's bytes and the in-place check) and each
     package of `HOSTED_TESTS`, none of which needs an emulator."""
-    env = dict(os.environ)
+    env = _environ()
     env["SAWC"] = tc().sawc_env_value()
     for package in [SOSIMAGE_DIR, *HOSTED_TESTS]:
         _run([blade_bin, "test"], cwd=package, env=env)
@@ -22468,13 +22792,19 @@ def _run_sosimage(builder, args, env=None):
     nothing to it. `env` is the environment of a command that runs Blade
     (`_blade_env`), which Blade inherits through the builder.
     """
+    return _run_sosimage_said(builder, args, env)[0]
+
+
+def _run_sosimage_said(builder, args, env=None):
+    """`_run_sosimage`, answering what the builder printed on its standard
+    output and on its standard error."""
     proc = subprocess.run([builder, *args], capture_output=True, text=True,
-                          env=env)
+                          env=_environ() if env is None else env)
     if proc.returncode != 0:
         out = ((proc.stdout or "") + (proc.stderr or "")).strip()
         raise ToolError(out or f"sosimage {args[0]} exited {proc.returncode} "
                                "and said nothing")
-    return proc.stdout
+    return proc.stdout, proc.stderr
 
 
 def _write_json(path, value):
@@ -23340,7 +23670,7 @@ def _netpeer_binary(blade_bin):
     binary = os.path.join(NETPEER_DIR, ".build", "host", "netpeer")
     if os.path.exists(binary):
         os.remove(binary)
-    env = dict(os.environ)
+    env = _environ()
     env["SAWC"] = tc().sawc_env_value()
     _run([blade_bin, "build", "--force"], cwd=NETPEER_DIR, env=env)
     if not os.path.exists(binary):
@@ -23710,7 +24040,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         for pkg, _role in processes:
             if pkg not in packages:
                 packages.append(pkg)
-        env = _blade_env(clang)
+        env = _blade_env_under(clang, cases)
         # A stock root's plan and a child's inputs, by the role it is built
         # as.
         builds = _case_builds(cases)
@@ -23720,11 +24050,16 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             for owner, role in processes:
                 if owner != pkg:
                     continue
-                plan, inputs = builds.get(role, (None, None))
+                plan, inputs, input_env = builds.get(role, (None, None, None))
                 try:
                     image = _build_process(packager, profile, arch, pkg, role,
-                                           env, plan, inputs)
+                                           env, plan, inputs, input_env)
                 except ToolError as e:
+                    # A build every case that owns it expects to be refused
+                    # is recorded, and the package's other roles are still
+                    # built.
+                    if _expected_build_failure(cases, pkg, role, e, refused):
+                        continue
                     return built, (pkg, role, e)
                 built.append((os.path.relpath(image, REPO_ROOT),
                               os.path.getsize(image)))
@@ -23834,15 +24169,25 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         except ToolError as e:
             # A case that asserts the build's refusal passes on it, and only
             # on it: its text must be in what the build said.
+            # `expect_error_absent` lists text the refusal must not hold: a
+            # refusal about a secret names the rule and never the value.
             if refusal is not None and all(
                     part in str(e) for part in
                     ([refusal] if isinstance(refusal, str) else refusal)):
+                leaked = [part for part in case.get("expect_error_absent", ())
+                          if part in str(e)]
+                if leaked:
+                    return (False, f"{CROSS} {name}  (the refusal holds "
+                                   f"{leaked[0]!r}, which it must not)", [])
                 return True, f"{CHECK} {name}  (the build refused it)", []
             return (False, f"{CROSS} {name}  (build error)",
                     [f"    {line}" for line in str(e).splitlines()])
         if refusal is not None:
             return (False, f"{CROSS} {name}  (the build succeeded; it must "
                            f"refuse: {refusal})", [])
+        wrong = _builder_said_wrong(case)
+        if wrong:
+            return (False, f"{CROSS} {name}  ({wrong})", [])
         if not boots(case):
             # Linked and checked; the headline is None, which the report
             # counts and does not print.
@@ -32290,10 +32635,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         for owner, role in processes:
             if owner != pkg:
                 continue
-            plan, inputs = builds.get(role, (None, None))
+            plan, inputs, input_env = builds.get(role, (None, None, None))
             try:
                 image = _build_process(packager, profiles[keys_used[0]],
-                                       arch, pkg, role, env, plan, inputs)
+                                       arch, pkg, role, env, plan, inputs,
+                                       input_env)
                 # Every process is held to its board's ISA (a refused image
                 # is deleted, so nothing refused is stitched into an image).
                 try:
@@ -33272,7 +33618,7 @@ def _product_run(argv, env=None):
     (`_run_qemu`)."""
     import tempfile
 
-    full = {k: v for k, v in os.environ.items() if k != "SAWOS_ROOT"}
+    full = {k: v for k, v in _environ().items() if k != "SAWOS_ROOT"}
     full["SAWOS_CACHE"] = tempfile.mkdtemp(prefix="cache-",
                                            dir=_PRODUCT_SCRATCH)
     full["GIT_ALLOW_PROTOCOL"] = "file"
@@ -33461,6 +33807,28 @@ def _product_rows(scratch, builder_before):
                     f"directory of its own in {scratch}")
         if second[0] == cache:
             return f"two runs share the SAWOS_CACHE {cache}"
+        return None
+
+    def wifi_stripped():
+        # The phase's runs, `tools/product.py` among them, are started
+        # without the Wi-Fi variables even when this run holds them: the gate
+        # builds stubs.
+        probe = ("import os\nfor k in %r:\n"
+                 "    print(k, os.environ.get(k, ''))\n" % (WIFI_VARIABLES,))
+        saved = {k: os.environ.get(k) for k in WIFI_VARIABLES}
+        os.environ.update({k: "sawos-test-" + k.lower() for k in saved})
+        try:
+            said = _product_run([sys.executable, "-c", probe]).stdout
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        if "sawos-test" in said:
+            return f"a run of the phase holds the Wi-Fi variables: {said!r}"
+        if len(said.splitlines()) != len(WIFI_VARIABLES):
+            return f"the probe printed {said!r}"
         return None
 
     def root_wins_over_pin():
@@ -33676,6 +34044,7 @@ def _product_rows(scratch, builder_before):
         ("sawos_relinks", relinks),
         ("sawos_root_wins_over_pin", root_wins_over_pin),
         ("product_runs_fenced", fenced),
+        ("product_wifi_stripped", wifi_stripped),
         ("sawos_pinned_from_cache", pinned_from_cache),
         ("sawos_cache_not_sawos", cache_not_sawos),
         ("sawos_fetch_needs_git", fetch_needs_git),
@@ -34149,6 +34518,8 @@ def check_own_tables():
 
 
 def main():
+    global _GATE
+    _GATE = True
     check_own_tables()
     parser = argparse.ArgumentParser(description="SOS QEMU test harness")
     parser.add_argument("--arch", metavar="NAME",

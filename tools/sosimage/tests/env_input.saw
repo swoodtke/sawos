@@ -1,0 +1,516 @@
+// Build inputs the environment gives (`sosimage.envinput`): the credentials'
+// rules and each refusal by its message, which names a variable and never a
+// value; the string literal the module is written in; a declaration's
+// `[build] env`; an image's `env` value, bound and written; and that the
+// values reach one file, readable by its owner alone, and no line the builder
+// prints.
+//
+// The values here are made up, and each carries a mark (`ZQ`) no message of
+// the builder has, so a value in a line is found by looking for the mark.
+
+import std.directory.{Directory}
+import std.env.{Env}
+import std.path.{Path}
+import sosimage.board.{Board}
+import sosimage.build.{ensure_directory}
+import sosimage.declaration.{Declaration, InputEnv, input_lines}
+import sosimage.envinput.{WifiCredentials, check_wifi, literal_text, wifi_from_environment, wifi_module}
+import sosimage.imagefile.{ImageFile, InputSource, bind}
+import sosimage.package.{Extras, write_env_input}
+import sosimage.product.{process_extras}
+import sosimage.tool.{read_text, run_tool, tool_stdout, write_lines}
+
+func mark() -> String {
+    "ZQ"
+}
+
+func present(found: WifiCredentials?) -> Bool {
+    if let _ = found {
+        return true
+    }
+    false
+}
+
+func has_source(found: InputEnv?) -> Bool {
+    if let _ = found {
+        return true
+    }
+    false
+}
+
+func ssid_name() -> String {
+    "ZQ-test-ssid"
+}
+
+func pass_phrase() -> String {
+    "ZQ-test-passphrase"
+}
+
+func join(lines: &Vector<String>) -> String {
+    "{lines.join("\n")}\n"
+}
+
+func repeat(c: String, n: Int) -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < n {
+        try! out.append(c)
+        i = i + 1
+    }
+    out.build()
+}
+
+func clear_environment() {
+    try! Env.unset("SAWOS_WIFI_SSID")
+    try! Env.unset("SAWOS_WIFI_PASSPHRASE")
+}
+
+func set_environment(ssid: String, passphrase: String) {
+    clear_environment()
+    try! Env.set("SAWOS_WIFI_SSID", ssid)
+    try! Env.set("SAWOS_WIFI_PASSPHRASE", passphrase)
+}
+
+// `check_wifi`'s verdict: "" for credentials, "none" for neither variable,
+// and the refusal's message otherwise.
+func verdict(ssid: String?, passphrase: String?) -> String {
+    match check_wifi(ssid, passphrase) {
+        case Ok(found) -> if present(found) { "" } else { "none" },
+        case Err(e) -> e.message
+    }
+}
+
+func expect_refused(got: String, variable: String, rule: String, secrets: Vector<String>) {
+    if not got.contains(variable) || not got.contains(rule) {
+        print("expected a refusal naming {variable} and saying {rule}")
+        print("got: {got}")
+    }
+    assert(got.contains(variable) && got.contains(rule), "the refusal names the variable and the rule")
+    var i = 0
+    while i < secrets.len() {
+        let secret = secrets.get(i) ?? ""
+        assert(not got.contains(secret), "the refusal holds a value")
+        i = i + 1
+    }
+    assert(not got.contains(mark()), "the refusal holds a marked value")
+}
+
+func credentials_rules() {
+    let secret_pass = "ZQ-passphrase"
+    let secret_ssid = "ZQ-ssid"
+    // Neither variable: nothing to build from.
+    assert(verdict(None, None).equals("none"), "neither is none")
+    // The ends of both ranges.
+    assert(verdict(repeat("s", 32), secret_pass).equals(""), "32 bytes of SSID")
+    assert(verdict("s", secret_pass).equals(""), "1 byte of SSID")
+    assert(verdict(secret_ssid, repeat("p", 8)).equals(""), "8 characters")
+    assert(verdict(secret_ssid, repeat("p", 63)).equals(""), "63 characters")
+    assert(verdict(secret_ssid, " ~ZQ ~ZQ ~ ").equals(""), "space and tilde are printable")
+    // An SSID is counted in bytes: 16 two-byte characters fit, 17 do not.
+    assert(verdict(repeat("\u{e9}", 16), secret_pass).equals(""), "32 bytes in 16 characters")
+    let wide = repeat("\u{e9}", 17)
+    expect_refused(verdict(wide, secret_pass), "SAWOS_WIFI_SSID", "not 1 to 32 bytes", [wide, secret_pass])
+    // Each refusal names the variable and the rule, and holds no value.
+    let long_ssid = "ZQ{repeat("s", 31)}"
+    expect_refused(verdict(long_ssid, secret_pass), "SAWOS_WIFI_SSID", "not 1 to 32 bytes", [long_ssid, secret_pass])
+    expect_refused(verdict("", secret_pass), "SAWOS_WIFI_SSID", "not 1 to 32 bytes", [secret_pass])
+    let short = "ZQ-7ch"
+    expect_refused(verdict(secret_ssid, short), "SAWOS_WIFI_PASSPHRASE", "not 8 to 63 characters", [secret_ssid, short])
+    let long_pass = "ZQ{repeat("p", 62)}"
+    expect_refused(verdict(secret_ssid, long_pass), "SAWOS_WIFI_PASSPHRASE", "not 8 to 63 characters", [secret_ssid, long_pass])
+    expect_refused(verdict(secret_ssid, ""), "SAWOS_WIFI_PASSPHRASE", "not 8 to 63 characters", [secret_ssid])
+    let tabbed = "ZQ-tab\tpass"
+    expect_refused(verdict(secret_ssid, tabbed), "SAWOS_WIFI_PASSPHRASE", "not printable ASCII", [secret_ssid, tabbed])
+    let deleted = "ZQ-del\u{7f}pass"
+    expect_refused(verdict(secret_ssid, deleted), "SAWOS_WIFI_PASSPHRASE", "not printable ASCII", [secret_ssid, deleted])
+    let accented = "ZQ-caf\u{e9}-pass"
+    expect_refused(verdict(secret_ssid, accented), "SAWOS_WIFI_PASSPHRASE", "not printable ASCII", [secret_ssid, accented])
+    // One variable without the other.
+    expect_refused(verdict(None, secret_pass), "SAWOS_WIFI_PASSPHRASE", "set and SAWOS_WIFI_SSID is not", [secret_pass])
+    expect_refused(verdict(secret_ssid, None), "SAWOS_WIFI_SSID", "set and SAWOS_WIFI_PASSPHRASE is not", [secret_ssid])
+}
+
+// What `wifi_from_environment` reads: each variable as it is set, and none
+// when neither is.
+func environment_read() {
+    clear_environment()
+    let none = try! wifi_from_environment()
+    assert(not present(none), "no variable, no credentials")
+    set_environment(ssid_name(), pass_phrase())
+    let found = try! wifi_from_environment()
+    assert(present(found), "both variables, credentials")
+    clear_environment()
+    try! Env.set("SAWOS_WIFI_SSID", ssid_name())
+    match wifi_from_environment() {
+        case Ok(_) -> assert(false, "an SSID alone is refused"),
+        case Err(e) -> assert(e.message.contains("SAWOS_WIFI_PASSPHRASE") && not e.message.contains(mark()), "refused, named")
+    }
+    clear_environment()
+}
+
+// The string literal a value is written in.
+func literals() {
+    assert(literal_text("plain-ssid 1").equals("plain-ssid 1"), "printable ASCII stands for itself")
+    assert(literal_text("a\"b").equals("a\\\"b"), "a quote is escaped")
+    assert(literal_text("a\\b").equals("a\\\\b"), "a backslash is escaped")
+    assert(literal_text("a\{b\}").equals("a\\\{b\\\}"), "braces are escaped, not interpolated")
+    assert(literal_text("caf\u{e9}").equals("caf\\u\{e9\}"), "a two-byte scalar is a \\u escape")
+    assert(literal_text("\u{20ac}").equals("\\u\{20ac\}"), "a three-byte scalar")
+    assert(literal_text("\u{1f600}").equals("\\u\{1f600\}"), "a four-byte scalar")
+    assert(literal_text("a\nb").equals("a\\u\{a\}b"), "a control character is a \\u escape")
+    assert(literal_text("").equals(""), "nothing")
+}
+
+// The module's text, whole.
+func module_text() {
+    let c = try! check_wifi("n\"1", "p\\2 8chars")
+    guard let credentials = c else {
+        assert(false, "credentials")
+        return
+    }
+    let text = wifi_module(&credentials)
+    let want: Vector<String> = [
+        "//! Wi-Fi credentials from the build environment, written by sosimage.",
+        "//! This file holds a secret: it stays, readable by its owner alone, in the process's build directory.",
+        "",
+        "public static CONFIGURED: Bool = true",
+        "",
+        "/// The network's name.",
+        "public func ssid() -> String \{",
+        "    \"n\\\"1\"",
+        "\}",
+        "",
+        "/// The network's passphrase.",
+        "public func passphrase() -> String \{",
+        "    \"p\\\\2 8chars\"",
+        "\}"]
+    let got = try! text.split("\n")
+    assert(got.len() == want.len() + 1, "the module has {want.len()} lines and a last newline: {got.len()}")
+    var i = 0
+    while i < want.len() {
+        let line = want.get(i) ?? ""
+        let said = got.get(i) ?? ""
+        assert(said.equals(line), "line {i + 1} wanted [{line}] got [{said}]")
+        i = i + 1
+    }
+}
+
+// A process declaration for the useless radio: one input `wificred`, a
+// default, and, when `env` is not empty, `env` for it.
+func declaration_lines(build: Vector<String>) -> Vector<String> {
+    var lines: Vector<String> = ["format = 1", "arena = 0x1000",
+                                 "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+                                 "[build]"]
+    var i = 0
+    while i < build.len() {
+        try! lines.push(build.get(i) ?? "")
+        i = i + 1
+    }
+    move lines
+}
+
+func declaration_with_env() -> Vector<String> {
+    declaration_lines(["inputs = [\"wificred\"]",
+                       "defaults = \{ wificred = \"config/stub.saw\" \}",
+                       "env = \{ wificred = \"wifi\" \}"])
+}
+
+func declaration_refusal(build: Vector<String>) -> String {
+    let lines = declaration_lines(move build)
+    match Declaration.parse(join(&lines), "radio/process.toml") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func declarations() {
+    let lines = declaration_with_env()
+    let d = try! Declaration.parse(join(&lines), "radio/process.toml")
+    let shown = input_lines(&d)
+    assert(shown.join("|").equals("input wificred|default wificred config/stub.saw|env wificred wifi"),
+           "declared prints the input, its default and its source: {shown.join("|")}")
+    assert(has_source(d.env_for("wificred")), "the input has a source")
+    assert(not has_source(d.env_for("other")), "another input has none")
+    // Without `env`, nothing is printed for it and nothing may be given `env`.
+    let plain = declaration_lines(["inputs = [\"wificred\"]",
+                                   "defaults = \{ wificred = \"config/stub.saw\" \}"])
+    let p = try! Declaration.parse(join(&plain), "radio/process.toml")
+    assert(not has_source(p.env_for("wificred")), "no `env`, no source")
+
+    let not_input = declaration_refusal(["inputs = [\"wificred\"]",
+                                         "defaults = \{ wificred = \"config/stub.saw\" \}",
+                                         "env = \{ other = \"wifi\" \}"])
+    assert(not_input.contains("`other` in [build] env is not one of [build] inputs"), "env of no input: {not_input}")
+    let no_default = declaration_refusal(["inputs = [\"wificred\"]",
+                                          "env = \{ wificred = \"wifi\" \}"])
+    assert(no_default.contains("`wificred` in [build] env has no default"), "env without a default: {no_default}")
+    let unknown = declaration_refusal(["inputs = [\"wificred\"]",
+                                       "defaults = \{ wificred = \"config/stub.saw\" \}",
+                                       "env = \{ wificred = \"serial\" \}"])
+    assert(unknown.contains("the source of `wificred` in [build] env is \"serial\", not one of \"wifi\""),
+           "an unknown source: {unknown}")
+    let listed = declaration_refusal(["inputs = [\"wificred\"]",
+                                      "defaults = \{ wificred = \"config/stub.saw\" \}",
+                                      "env = \{ wificred = [\"wifi\"] \}"])
+    assert(listed.contains("is a list"), "a list of sources: {listed}")
+}
+
+// A board with no devices, a stock root, and one process whose declaration is
+// `lines`, given the input `value`.
+func board() -> Board {
+    let lines: Vector<String> = [
+        "format = 1",
+        "[board]",
+        "name = \"esp32s3\"",
+        "triple = \"xtensa-esp-unknown-elf\"",
+        "tier = \"flat\"",
+        "hal = \"hal/xtensa-esp32s3\"",
+        "placement = \"copied\"",
+        "modules = []",
+        "cflags = []",
+        "[emulator]",
+        "program = \"qemu-system-xtensa\"",
+        "args = []",
+        "[ram.kernel]",
+        "use = \"kernel\"",
+        "speed = \"fast\"",
+        "base = 0x3FC8_C000",
+        "len = 0x2_4000",
+        "[ram.sram]",
+        "use = \"process\"",
+        "speed = \"fast\"",
+        "base = 0x3FCB_0000",
+        "len = 0x4_0000",
+        "atomics = true",
+        "[ram.default]",
+        "process = \"sram\"",
+        "pool = \"sram\""]
+    try! Board.parse(join(&lines), "hal/xtensa-esp32s3/board.toml")
+}
+
+func image_text(value: String) -> String {
+    "format = 1\n[image]\nname = \"w\"\nboard = \"esp32s3\"\ntick = true\n[root]\npackage = \"stock\"\n[[process]]\nname = \"radio\"\npackage = \"radio\"\ninputs = \{ wificred = \"{value}\" \}\n"
+}
+
+// What binding the image gives the process `radio`: its input's note, its
+// source, or the refusal.
+struct Bound {
+    note: String
+    source: String
+    refusal: String
+}
+
+func bound_with(value: String, declaration: &Vector<String>, dir: String) -> Bound {
+    let b = board()
+    let image = try! ImageFile.parse(image_text(value), "w.toml", &b, 4)
+    var decls = Vector<Declaration>()
+    let file = "{dir}/process.toml"
+    try! decls.push(try! Declaration.parse(join(&declaration), file))
+    match bind(&image, &b, &decls, 4) {
+        case Err(e) -> return Bound(note: "", source: "", refusal: e.message),
+        case Ok(bound) -> {
+            var source = "?"
+            let v = bound.inputs.get(0)!
+            if v.source == InputSource.Environment {
+                source = "environment"
+            } else if v.source == InputSource.Driver {
+                source = "driver"
+            } else if v.source == InputSource.Image {
+                source = "image"
+            }
+            return Bound(note: bound.notes.join("\n"), source: source, refusal: "")
+        }
+    }
+}
+
+func no_secret(text: String) {
+    assert(not text.contains(mark()), "a value is in: {text}")
+}
+
+func binding() {
+    let dir = "../../.build/sosimage-tests/env-input/bind"
+    let with_env = declaration_with_env()
+    // Unset: the default, the stub, and the note says so.
+    clear_environment()
+    let stub = bound_with("env", &with_env, dir)
+    assert(stub.refusal.is_empty(), "bound: {stub.refusal}")
+    assert(stub.source.equals("driver"), "the stub is the driver's default: {stub.source}")
+    assert(stub.note.equals("radio: input wificred is the stub (SAWOS_WIFI_SSID not set)"), "the stub's note: {stub.note}")
+    // Set: from the environment, and the note names no value.
+    set_environment(ssid_name(), pass_phrase())
+    let made = bound_with("env", &with_env, dir)
+    assert(made.refusal.is_empty(), "bound: {made.refusal}")
+    assert(made.source.equals("environment"), "from the environment: {made.source}")
+    assert(made.note.equals("radio: input wificred from the environment"), "the note: {made.note}")
+    no_secret(made.note)
+    // A file named by the image is the image's, `env` or not in the
+    // environment.
+    let file = bound_with("config/mine.saw", &with_env, dir)
+    assert(file.source.equals("image"), "a path is the image's: {file.source}")
+    // An input whose declaration does not say it may come from the environment
+    // is refused for `env`, with the environment set or not.
+    let plain = declaration_lines(["inputs = [\"wificred\"]",
+                                   "defaults = \{ wificred = \"config/stub.saw\" \}"])
+    let refused = bound_with("env", &plain, dir)
+    assert(refused.refusal.contains("`wificred` of the process radio is \"env\""), "refused: {refused.refusal}")
+    assert(refused.refusal.contains("does not say the input may come from the environment"), "the reason: {refused.refusal}")
+    no_secret(refused.refusal)
+    clear_environment()
+    let refused_unset = bound_with("env", &plain, dir)
+    assert(refused_unset.refusal.contains("does not say the input may come from the environment"), "refused unset: {refused_unset.refusal}")
+    // Credentials the environment holds wrongly are the binding's refusal,
+    // naming the variable and holding no value.
+    set_environment("ZQ-ok-ssid", "ZQ-7")
+    let bad = bound_with("env", &with_env, dir)
+    assert(bad.refusal.contains("`wificred` of the process radio is \"env\": SAWOS_WIFI_PASSPHRASE is not 8 to 63 characters"),
+           "the refusal: {bad.refusal}")
+    no_secret(bad.refusal)
+    clear_environment()
+    try! Env.set("SAWOS_WIFI_PASSPHRASE", "ZQ-orphan-passphrase")
+    let orphan = bound_with("env", &with_env, dir)
+    assert(orphan.refusal.contains("SAWOS_WIFI_PASSPHRASE is set and SAWOS_WIFI_SSID is not"), "a passphrase alone: {orphan.refusal}")
+    no_secret(orphan.refusal)
+    clear_environment()
+}
+
+// The file mode of `path`, in octal digits.
+func mode_of(path: String) -> String {
+    var bsd: Vector<String> = ["stat", "-f", "%Lp", path]
+    let first = try tool_stdout(&bsd) catch {
+        var gnu: Vector<String> = ["stat", "-c", "%a", path]
+        return (try! tool_stdout(&gnu)).trim()
+    }
+    first.trim()
+}
+
+// Every file under `path`, as paths.
+func files_under(path: String, out: &var Vector<String>) {
+    let entries = try! Directory.list(Path(s: path))
+    var i = 0
+    while i < entries.len() {
+        let one = (entries.get(i)!).as_string()
+        i = i + 1
+        match Directory.list(Path(s: one)) {
+            case Ok(_) -> files_under(one, &var out),
+            case Err(_) -> try! out.push(one)
+        }
+    }
+}
+
+// Writing the module: where it goes, who may read it, what the lines say, and
+// that nothing but the module holds a value.
+func writing() {
+    let root = "../../.build/sosimage-tests/env-input/write"
+    var clean: Vector<String> = ["rm", "-rf", root]
+    try! run_tool(&clean)
+    try! ensure_directory(root)
+    let stub: Vector<String> = ["public static CONFIGURED: Bool = false"]
+    try! write_lines("{root}/stub.saw", &stub)
+
+    // Set: the module is written from the environment.
+    set_environment(ssid_name(), pass_phrase())
+    var notes = Vector<String>()
+    var extras = Extras.none()
+    let module = try! write_env_input("{root}/out", "radio", "wificred", "wifi", "{root}/stub.saw", &var extras, &var notes)
+    assert(extras.uncached, "a build that holds credentials runs the compiler uncached")
+    assert(module.name.equals("wificred"), "the module's name")
+    assert(module.dir.starts_with("/") && module.dir.ends_with("out/radio.inputs/wificred"), "its directory: {module.dir}")
+    let path = "{root}/out/radio.inputs/wificred/lib.saw"
+    let text = try! read_text(path)
+    assert(text.contains("\"{ssid_name()}\"") && text.contains("\"{pass_phrase()}\""), "the module holds both values")
+    assert(text.contains("CONFIGURED: Bool = true"), "configured")
+    assert(mode_of(path).equals("600"), "the module is 0600: {mode_of(path)}")
+    assert(notes.join("|").equals("radio: input wificred from the environment"), "the line: {notes.join("|")}")
+    no_secret(notes.join("|"))
+    // Everything under the output directory but the module holds no value.
+    var files = Vector<String>()
+    files_under("{root}/out", &var files)
+    assert(files.len() == 1, "the module is the one file written: {files.join(", ")}")
+    var i = 0
+    while i < files.len() {
+        let name = files.get(i) ?? ""
+        i = i + 1
+        if name.equals(path) {
+            continue
+        }
+        no_secret(try! read_text(name))
+    }
+
+    // Unset: the default is copied, the line says so, and the module made
+    // before is replaced: no value is left in it.
+    clear_environment()
+    var stub_notes = Vector<String>()
+    var stub_extras = Extras.none()
+    let _ = try! write_env_input("{root}/out", "radio", "wificred", "wifi", "{root}/stub.saw", &var stub_extras, &var stub_notes)
+    assert(not stub_extras.uncached, "the stub keeps the caches")
+    assert(stub_notes.join("|").equals("radio: input wificred is the stub (SAWOS_WIFI_SSID not set)"), "the stub's line: {stub_notes.join("|")}")
+    let again = try! read_text(path)
+    assert(again.contains("CONFIGURED: Bool = false"), "the stub is copied: {again}")
+    no_secret(again)
+
+    // A source that is not one, and credentials held wrongly, write nothing.
+    var other = Vector<String>()
+    var other_extras = Extras.none()
+    match write_env_input("{root}/out", "radio", "wificred", "serial", "{root}/stub.saw", &var other_extras, &var other) {
+        case Ok(_) -> assert(false, "an unknown source"),
+        case Err(e) -> assert(e.message.contains("\"serial\""), "an unknown source is refused: {e.message}")
+    }
+    set_environment("ZQ-ssid-only", "ZQ-7ch")
+    match write_env_input("{root}/out", "radio", "wificred", "wifi", "{root}/stub.saw", &var other_extras, &var other) {
+        case Ok(_) -> assert(false, "short passphrase"),
+        case Err(e) -> assert(e.message.contains("SAWOS_WIFI_PASSPHRASE") && not e.message.contains(mark()), "refused without the value: {e.message}")
+    }
+    assert(other.is_empty(), "a refused input prints no line")
+    no_secret(try! read_text(path))
+    clear_environment()
+}
+
+// An image's `env` value through `process_extras`, as `sosimage build` runs
+// it: with credentials the module is written from them, 0600; without, the
+// driver's default is copied.
+func extras() {
+    let root = "../../.build/sosimage-tests/env-input/extras"
+    var clean: Vector<String> = ["rm", "-rf", root]
+    try! run_tool(&clean)
+    try! ensure_directory("{root}/pkg/config")
+    let stub: Vector<String> = ["public static CONFIGURED: Bool = false"]
+    try! write_lines("{root}/pkg/config/stub.saw", &stub)
+    let lines = declaration_with_env()
+    let d = try! Declaration.parse(join(&lines), "{root}/pkg/process.toml")
+    let b = board()
+    let image = try! ImageFile.parse(image_text("env"), "w.toml", &b, 4)
+    var decls = Vector<Declaration>()
+    try! decls.push(d.copy())
+
+    set_environment(ssid_name(), pass_phrase())
+    let bound = try! bind(&image, &b, &decls, 4)
+    let made = try! process_extras(&d, &bound, &b, "radio", 0x1000, "/sawos", "/product", "{root}/out")
+    assert(made.uncached, "bound to the environment: the compiler runs uncached")
+    assert(made.modules.len() == 1, "one input module")
+    let path = "{root}/out/radio.inputs/wificred/lib.saw"
+    assert((try! read_text(path)).contains("\"{ssid_name()}\""), "written from the environment")
+    assert(mode_of(path).equals("600"), "0600: {mode_of(path)}")
+    var files = Vector<String>()
+    files_under("{root}/out", &var files)
+    assert(files.len() == 1, "the module is the one file: {files.join(", ")}")
+
+    clear_environment()
+    let unset = try! bind(&image, &b, &decls, 4)
+    let stubbed = try! process_extras(&d, &unset, &b, "radio", 0x1000, "/sawos", "/product", "{root}/out")
+    assert(not stubbed.uncached, "the stub keeps the caches")
+    let copied = try! read_text(path)
+    assert(copied.contains("CONFIGURED: Bool = false"), "the default is copied: {copied}")
+    no_secret(copied)
+}
+
+func main() {
+    credentials_rules()
+    environment_read()
+    literals()
+    module_text()
+    declarations()
+    binding()
+    writing()
+    extras()
+    clear_environment()
+}

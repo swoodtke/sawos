@@ -54,7 +54,9 @@
 //! built. Each process is linked with its built-in heap (`process_arena`) and
 //! its inputs: each input's file, from the image's root, the board's HAL
 //! directory or the package's directory by where its value came from, is
-//! the module of its name (`OUT/NAME.inputs/INPUT/lib.saw`). The stock root
+//! the module of its name (`OUT/NAME.inputs/INPUT/lib.saw`), or, for an
+//! input whose value is `env`, the module the environment makes
+//! (`sosimage.envinput`). The stock root
 //! (`root/`) is linked with the plan written as its module `imageplan`
 //! (`OUT/root.imageplan/`). The region table's rows are the plan's: an image
 //! blob and a destination per process, then its device rows, then its pools',
@@ -74,9 +76,11 @@ import sosimage.flash.{load_segments}
 import sosimage.layout.{Ask, Placement, SlotAsk, Stagger, check_slot_pages, check_window,
                         child_slots, choose_range, first_placement, place, ram_span,
                         region_align, stagger_offset}
-import sosimage.package.{Extras, ModulePath, build_process, check_header_bands, stock_root_extras, write_input}
+import sosimage.package.{Extras, ModulePath, build_process, check_header_bands, stock_root_extras, write_input,
+                         write_wifi_input}
 import sosimage.plan.{ImagePlan, PlanSlabs, check_plan, plan_image, quota_of}
 import sosimage.declaration.{Declaration}
+import sosimage.envinput.{ssid_variable, wifi_from_environment}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
 import sosimage.image.{BLOB_ALIGN, FlashOutput, ImageSpec, RowSpec}
@@ -646,6 +650,7 @@ public func process_extras(d: &Declaration, bound: &Bindings, board: &Board, pro
                            arena: UInt64, sawos: String, product: String,
                            out: String) -> Result<Extras, BuildError> {
     var modules = Vector<ModulePath>()
+    var uncached = false
     var i = 0
     while i < bound.inputs.len() {
         let value = bound.inputs.get(i)!
@@ -653,10 +658,18 @@ public func process_extras(d: &Declaration, bound: &Bindings, board: &Board, pro
         if not value.process.equals(process) {
             continue
         }
+        if value.source == InputSource.Environment {
+            guard let credentials = try wifi_from_environment() else {
+                return BuildError(message: "the input {value.input} of the process {process} was bound to the environment, which no longer holds credentials ({ssid_variable()} is not set)")
+            }
+            try! modules.push(try write_wifi_input(out, process, value.input, &credentials))
+            uncached = true
+            continue
+        }
         let from = input_path(value.source, value.path, d.dir, board.hal, sawos, product)
         try! modules.push(try write_input(out, process, value.input, from))
     }
-    return Extras(arena: arena, modules: move modules)
+    return Extras(arena: arena, modules: move modules, uncached: uncached)
 }
 
 /// Where an input's value `path` is, by where it came from: an image's from
@@ -667,7 +680,8 @@ public func input_path(source: InputSource, path: String, dir: String, hal: Stri
     match source {
         case Image -> "{product}/{path}",
         case Board -> "{sawos}/{hal}/{path}",
-        case Driver -> "{dir}/{path}"
+        case Driver -> "{dir}/{path}",
+        case Environment -> "{dir}/{path}"
     }
 }
 

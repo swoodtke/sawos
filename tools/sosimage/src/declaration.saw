@@ -33,6 +33,8 @@
 //!     [build]                            optional
 //!     inputs = ["uartpins", "uartconfig"]
 //!     defaults = { uartconfig = "config/default.saw" }
+//!     env = { wificred = "wifi" }        optional: inputs an image may take
+//!                                        from the build environment
 //!
 //!     [heap.default]                     optional: the global allocator's
 //!     len = 0x2_0000                     the pool: the heap and its shares
@@ -134,10 +136,11 @@
 //! need; two names for one type, which would be two devices of one type
 //! (reserved); an input whose name is no Saw identifier (it has a `-`),
 //! since the program imports the input by it; a `defaults` key that is not
-//! an input, or whose value is not a path; a `ram` other than `fast`; a
-//! `threads` of 0, since a process's first thread is charged to it; and a
-//! declared `handles` below what the process holds when it starts (one per
-//! record, its Process handle, one Mapping per window, and for a program
+//! an input, or whose value is not a path; an `env` key that is not an input,
+//! has no default, or names a source that is not `wifi`; a `ram` other than
+//! `fast`; a `threads` of 0, since a process's first thread is charged to it;
+//! and a declared `handles` below what the process holds when it starts (one
+//! per record, its Process handle, one Mapping per window, and for a program
 //! written with `main` its main thread's own Thread handle) and once its heaps
 //! have grown (`heap_handles`).
 //!
@@ -184,6 +187,7 @@ import toml.{TomlDoc, TomlKind, TomlPosition, TomlTable}
 import sosimage.board.{Board, MAX_CORES, NamedCount, expect_table, quota_keys,
                        read_counts, require_table}
 import bootplan.{KEEP_ALL, MAX_HEAPS, RESERVED_TAG_FIRST, RESERVED_TAG_LAST, is_reserved_tag}
+import sosimage.envinput.{env_kinds_listed, is_env_kind}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
 import sosimage.rights.{CEILING_KINDS, CeilingKindInfo, ceiling_keys, ceiling_kind,
@@ -367,6 +371,16 @@ public struct InputDefault {
     at: TomlPosition
 }
 
+/// An input an image may give the value `env`, which has the builder write
+/// its module from the environment (`sosimage.envinput`); `kind` is the
+/// source's name, and the input's default is what stands when the
+/// environment gives nothing.
+public struct InputEnv {
+    input: String
+    kind: String
+    at: TomlPosition
+}
+
 /// The linker-script lines a declaration adds inside each of the three output
 /// sections of the Xtensa process script (`hal/xtensa-common/user/user.ld`):
 /// input-section patterns for the sections of a prebuilt library that the
@@ -423,6 +437,8 @@ public struct Declaration {
     inputs: Vector<String>
     inputs_at: TomlPosition
     defaults: Vector<InputDefault>
+    /// `[build] env`, in the file's order.
+    env: Vector<InputEnv>
     /// `[heap]`, in slot order.
     heaps: Vector<HeapDecl>
     /// `[fragments]`.
@@ -433,12 +449,26 @@ public struct Declaration {
 extension Declaration: ExplicitCopy {}
 
 /// The build inputs of `d`, as `sosimage declared` prints them: `input NAME`
-/// each, in the declaration's order.
+/// each, in the declaration's order, then `default NAME PATH` for each
+/// default and `env NAME KIND` for each input that may come from the
+/// environment, in the file's order.
 public func input_lines(d: &Declaration) -> Vector<String> {
     var out = Vector<String>()
     var i = 0
     while i < d.inputs.len() {
         try! out.push("input {d.inputs.get(i)!}")
+        i = i + 1
+    }
+    i = 0
+    while i < d.defaults.len() {
+        let one = d.defaults.get(i)!
+        try! out.push("default {one.input} {one.path}")
+        i = i + 1
+    }
+    i = 0
+    while i < d.env.len() {
+        let one = d.env.get(i)!
+        try! out.push("env {one.input} {one.kind}")
         i = i + 1
     }
     move out
@@ -639,9 +669,10 @@ extension Declaration {
         var inputs = Vector<String>()
         var inputs_at = root.defined_at()
         var defaults = Vector<InputDefault>()
+        var env = Vector<InputEnv>()
         try expect_table(&root, "build", file)
         if let b = root.table("build") {
-            let build_keys: Vector<String> = ["inputs", "defaults"]
+            let build_keys: Vector<String> = ["inputs", "defaults", "env"]
             try only_keys(&b, &build_keys, file, "[build]")
             inputs = try name_list(&b, "inputs", file, "an input's name")
             inputs_at = where_is(&b, "inputs")
@@ -669,6 +700,38 @@ extension Declaration {
                     try! defaults.push(InputDefault(input: input, path: path, at: at))
                 }
             }
+            try expect_table(&b, "env", file)
+            if let e = b.table("env") {
+                let names = try! e.keys()
+                var i = 0
+                while i < names.len() {
+                    let input = names.get(i) ?? ""
+                    i = i + 1
+                    let at = where_is(&e, input)
+                    if not holds(&inputs, input) {
+                        return refused(file, at, "`{input}` in [build] env is not one of [build] inputs")
+                    }
+                    if e.kind(input) == TomlKind.Array {
+                        return refused(file, at, "the source of `{input}` in [build] env is a list: an input takes one value, and the list form is reserved")
+                    }
+                    let kind = try text(&e, input, file)
+                    if not is_env_kind(kind) {
+                        return refused(file, at, "the source of `{input}` in [build] env is \"{kind}\", not one of {env_kinds_listed()}")
+                    }
+                    var has_default = false
+                    var k = 0
+                    while k < defaults.len() {
+                        if (defaults.get(k)!).input.equals(input) {
+                            has_default = true
+                        }
+                        k = k + 1
+                    }
+                    if not has_default {
+                        return refused(file, at, "`{input}` in [build] env has no default: the value an image gets when the environment gives none is the input's default")
+                    }
+                    try! env.push(InputEnv(input: input, kind: kind, at: at))
+                }
+            }
         }
 
         let fragments = try read_fragments(&root, file)
@@ -681,7 +744,7 @@ extension Declaration {
                            ceilings: move ceilings, has_ceilings: has_ceilings,
                            quota: move quota,
                            inputs: move inputs, inputs_at: inputs_at,
-                           defaults: move defaults, heaps: move heaps,
+                           defaults: move defaults, env: move env, heaps: move heaps,
                            fragments: move fragments)
     }
 
@@ -922,6 +985,21 @@ extension Declaration {
             if let d = self.defaults.get(i) {
                 if d.input.equals(input) {
                     return d
+                }
+            }
+            i = i + 1
+        }
+        None
+    }
+
+    /// The source `[build] env` names for this input, when an image may give
+    /// it the value `env`.
+    public func env_for(&self, input: String) -> InputEnv? {
+        var i = 0
+        while i < self.env.len() {
+            if let e = self.env.get(i) {
+                if e.input.equals(input) {
+                    return e
                 }
             }
             i = i + 1
