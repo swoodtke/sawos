@@ -4,8 +4,11 @@
 //!     format = 1
 //!     arena = 0x1000                     optional: the built-in heap's size
 //!     ram = "fast"                       optional: it needs fast memory
-//!     bands = "full"                     optional: "simple" (the default)
-//!                                        or "full"
+//!     bands = "full"                     optional: "simple" (the default),
+//!                                        "full", or a table of the eight
+//!                                        bands' levels (below)
+//!     bands-alone-above = 4              optional: no other child's map
+//!                                        reaches a level above this
 //!     cores = [0, 1]                     optional: the cores it may run on
 //!     core = 1                           optional: its main thread's, one of
 //!                                        `cores`; their lowest by default
@@ -64,8 +67,29 @@
 //!
 //! `bands` asks the launcher for the process's band map (spec §7): `simple`,
 //! the default, is the map every created process has, and `full` is the
-//! identity map, each band at the level of its own rank. The value is a mode,
-//! and the stock root grants it (`Declaration.full_bands`, `sosimage.plan`).
+//! identity map, each band at the level of its own rank. A table names all
+//! eight bands, by the names root's `[sos.priorities]` uses (`background`,
+//! `low`, `normal`, `high`, `rt0` to `rt3`), each at a level from 0 to 7:
+//!
+//!     bands = { background = 0, low = 1, normal = 5, high = 6,
+//!               rt0 = 6, rt1 = 6, rt2 = 7, rt3 = 7 }
+//!
+//! A map whose levels fall as the bands rise (a band below another mapped
+//! above it) is refused, as is a band left out, a name that is no band and a
+//! level past 7. An image may state its own `bands` for a process, with the
+//! same forms, which replaces the declaration's (`sosimage.imagefile`). The
+//! stock root applies the packed word (`Declaration.bands`, `sosimage.plan`).
+//!
+//! `bands-alone-above = N`, a level from 0 to 6, says that the process's
+//! bands stand alone above level N: in an image that runs it, the map of
+//! every other child tops out at N or below, and every band of its own from
+//! `normal` up (`normal`, `high`, `rt0` to `rt3`) maps above N, in its
+//! effective map, its image's `bands` or else its declaration's. `background`
+//! and `low` may be at or below N: the process's idle and housekeeping threads
+//! live there. The name says what the check protects, the levels only this
+//! process's threads can hold. Root is not a child and is exempt, so its own
+//! map is its image header's whatever N is. The builder refuses an image that
+//! breaks it, naming both processes (`sosimage.plan.check_alone_above`).
 //!
 //! `cores` asks the launcher for the cores the process's threads may run on
 //! (spec §7), each a core number from 0, and `core` for the one its main
@@ -120,7 +144,9 @@
 //!
 //! Beyond the rules of `sosimage.rules`, a declaration is refused by name
 //! for: a `[ceilings]` key that is no kind, is `system`, or lists a right the
-//! kind does not have or one twice; a `bands` that is not `simple` or `full`;
+//! kind does not have or one twice; a `bands` that is not `simple`, `full` or
+//! a table of all eight bands each at a level from 0 to 7 that never falls as
+//! the band rises; a `bands-alone-above` past 6;
 //! an empty `cores`, a core in it twice or at or past `sosimage.board`'s
 //! `MAX_CORES`, and a `core` with no `cores` or not in them;
 //! a record's `rights` that names a right its kind does not have, or one
@@ -186,7 +212,7 @@ import std.path.{Path}
 import toml.{TomlDoc, TomlKind, TomlPosition, TomlTable}
 import sosimage.board.{Board, MAX_CORES, NamedCount, expect_table, quota_keys,
                        read_counts, require_table}
-import bootplan.{KEEP_ALL, MAX_HEAPS, RESERVED_TAG_FIRST, RESERVED_TAG_LAST, is_reserved_tag}
+import bootplan.{KEEP_ALL, SIMPLE_BANDS, FULL_BANDS, MAX_HEAPS, RESERVED_TAG_FIRST, RESERVED_TAG_LAST, is_reserved_tag}
 import sosimage.envinput.{env_kinds_listed, is_env_kind}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
@@ -414,9 +440,13 @@ public struct Declaration {
     arena_at: TomlPosition
     /// `ram = "fast"`.
     fast: Bool
-    /// `bands = "full"`: the process asks for the full band map; otherwise it
-    /// has the simple one.
-    full_bands: Bool
+    /// The band map the process asks for, packed as the kernel's `BandMap`
+    /// takes it: `SIMPLE_BANDS` when `bands` is absent or `simple`.
+    bands: UInt32
+    /// `bands-alone-above`: the level above which no other child's map
+    /// reaches; none when the declaration states none.
+    alone_above: Int?
+    alone_above_at: TomlPosition
     /// `cores`, as a core set (bit `n` for core `n`); 0 when it states none,
     /// and the launcher sets nothing.
     cores: Int
@@ -578,7 +608,8 @@ extension Declaration {
     public static func read(root: &TomlTable, file: String,
                             main: Bool) -> Result<Declaration, BuildError> {
         let top_keys: Vector<String> = ["format", "arena", "ram", "boot", "ceilings", "quota",
-                                        "build", "heap", "bands", "cores", "core", "fragments"]
+                                        "build", "heap", "bands", "bands-alone-above", "cores", "core",
+                                        "fragments"]
         try only_keys(&root, &top_keys, file, "a process declaration")
         try check_format(&root, file)
         let arena = try optional_size(&root, "arena", 8, file, "the declaration")
@@ -592,15 +623,15 @@ extension Declaration {
             fast = true
         }
 
-        var full_bands = false
-        if root.contains("bands") {
-            let mode = try text(&root, "bands", file)
-            if mode.equals("full") {
-                full_bands = true
-            } else if not mode.equals("simple") {
-                return refused(file, where_is(&root, "bands"),
-                               "`bands` is \"{mode}\": a declaration's `bands` is \"simple\", the default, or \"full\"")
+        let bands = try read_bands(&root, file) ?? SIMPLE_BANDS
+        var alone_above: Int? = None
+        if root.contains("bands-alone-above") {
+            let n = try count(&root, "bands-alone-above", file, "the declaration")
+            if n > 6 {
+                return refused(file, where_is(&root, "bands-alone-above"),
+                               "`bands-alone-above` is {n}: a level from 0 to 6, since the process's own map must reach above it and no band is above level 7")
             }
+            alone_above = n
         }
 
         let (cores, core) = try read_cores(&root, file)
@@ -738,7 +769,8 @@ extension Declaration {
 
         let dir = Path(s: file).parent()?.as_string() ?? "."
         return Declaration(file: file, dir: dir, arena: arena, arena_at: where_is(&root, "arena"), fast: fast,
-                           full_bands: full_bands, cores: cores,
+                           bands: bands, alone_above: alone_above,
+                           alone_above_at: where_is(&root, "bands-alone-above"), cores: cores,
                            cores_at: where_is(&root, "cores"), core: core,
                            main: main, records: move records, system_rights: move system_rights,
                            ceilings: move ceilings, has_ceilings: has_ceilings,
@@ -1079,11 +1111,74 @@ extension Declaration {
     }
 }
 
+/// The bands' names, in rank order: the names a `bands` table uses.
+public func band_names() -> Vector<String> {
+    var names: Vector<String> = ["background", "low", "normal", "high", "rt0", "rt1", "rt2", "rt3"]
+    move names
+}
+
+/// The `bands` of the table `t` (a declaration's or an image's process), as the
+/// packed word the kernel's `BandMap` takes, or `None` when `t` has none. The
+/// value is `"simple"`, `"full"` or a table of all eight bands each at a level
+/// from 0 to 7, which never falls as the band rises.
+public func read_bands(t: &TomlTable, file: String) -> Result<UInt32?, BuildError> {
+    if not t.contains("bands") {
+        return None
+    }
+    let at = where_is(&t, "bands")
+    if t.kind("bands") != TomlKind.Table {
+        let mode = try text(&t, "bands", file)
+        if mode.equals("full") {
+            return FULL_BANDS
+        }
+        if mode.equals("simple") {
+            return SIMPLE_BANDS
+        }
+        return refused(file, at,
+                       "`bands` is \"{mode}\": `bands` is \"simple\", the default, \"full\", or a table of the eight bands' levels")
+    }
+    if let table = t.table("bands") {
+        return try band_levels(&table, at, file)
+    }
+    return None
+}
+
+/// The packed word of the band table `table`, written at `at`.
+func band_levels(table: &TomlTable, at: TomlPosition, file: String) -> Result<UInt32?, BuildError> {
+    let names = band_names()
+    try only_keys(&table, &names, file, "a band map")
+    var word: UInt32 = 0
+    var previous = -1
+    var i = 0
+    while i < names.len() {
+        let name = names.get(i) ?? ""
+        if not table.contains(name) {
+            return refused(file, at,
+                           "the band map names no level for `{name}`: a band map names all eight bands, `{names.join("`, `")}`")
+        }
+        let level = try table.integer(name) catch {
+            return toml_refused(file, error)
+        }
+        if level < 0 || level > 7 {
+            return refused(file, where_is(&table, name),
+                           "`{name}` in a band map is at level {level}: a level is from 0 to 7")
+        }
+        if (level as Int) < previous {
+            return refused(file, where_is(&table, name),
+                           "`{name}` in a band map is at level {level}, below level {previous}, a lower band's: a band below another may not map above it")
+        }
+        previous = level as Int
+        word = word | ((level as UInt32) << ((4 * i) as UInt32))
+        i = i + 1
+    }
+    return word
+}
+
 /// A declaration's `cores` and `core`: the core set (0 when it states none)
 /// and the main thread's core, refused for an empty `cores`, a core in it
 /// twice or not below `MAX_CORES`, and a `core` with no `cores` or outside
 /// them. With `cores` alone the main thread's is their lowest.
-func read_cores(root: &TomlTable, file: String) -> Result<(Int, Int), BuildError> {
+public func read_cores(root: &TomlTable, file: String) -> Result<(Int, Int), BuildError> {
     var cores = 0
     let present = try root.expect("cores", TomlKind.Array) catch {
         return toml_refused(file, error)

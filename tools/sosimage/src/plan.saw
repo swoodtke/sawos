@@ -45,18 +45,24 @@
 //! kind's effective ceiling. The console's inlet is the `pipe-inlet` ceiling's,
 //! which is refused when it lacks `post` (`check_console_inlet`).
 //!
-//! A declaration's `bands` gives its process's band map, carried as the
-//! packed word the kernel's `BandMap` op takes: `bootplan.FULL_BANDS` for
-//! `full`, `bootplan.SIMPLE_BANDS` otherwise, for which root sets nothing.
-//! A client whose `Normal` level is above its server's, a declared client or
-//! the console's inlet's holder, is refused (`check_bands`): the convention
-//! that stands in for a server inheriting its client's level across a pipe is
-//! that no client outranks its server. The two stock maps put `Normal` at 2,
-//! so the check holds a map the plan carries from elsewhere.
+//! A process's band map, its image's `bands` when the image states one and
+//! its declaration's otherwise, is carried as the packed word the kernel's
+//! `BandMap` op takes: `bootplan.FULL_BANDS` for `full`, a table's eight
+//! levels as it names them, `bootplan.SIMPLE_BANDS` otherwise, for which root
+//! sets nothing. A client whose `Normal` level is above its server's, a
+//! declared client or the console's inlet's holder, is refused
+//! (`check_bands`): the convention that stands in for a server inheriting its
+//! client's level across a pipe is that no client outranks its server. It
+//! reads the effective maps, whatever form each was stated in.
 //!
-//! A declaration's `cores` and `core` are carried as they are
-//! (`Child.cores`, a core set, and `Child.core`), and root grants them before
-//! it gives the child anything; a child with none runs on root's core.
+//! A declaration that states `bands-alone-above = N` has its process's levels
+//! to itself above N: no other child's effective map reaches past N, and its
+//! own does (`check_alone_above`). Root is not a child and is exempt.
+//!
+//! A process's `cores` and `core`, its image's when the image states `cores`
+//! and its declaration's otherwise, are carried as they are (`Child.cores`,
+//! a core set, and `Child.core`), and root grants them before it gives the
+//! child anything; a child with none runs on root's core.
 //!
 //! A `[[setup]]` write carves from its device's row the window of the board's
 //! grain (four bytes at least) that holds its register, and writes the
@@ -119,17 +125,17 @@
 //! the launch convention's System rights (`child_rights`).
 
 import toml.{TomlPosition}
-import bootplan.{FULL_BANDS, SIMPLE_BANDS, CHILD_WORDS, QUOTA_WORDS, CEILING_WORDS, RECORD_WORDS, RIGHT_WORDS, SETUP_WORDS,
+import bootplan.{SIMPLE_BANDS, CHILD_WORDS, QUOTA_WORDS, CEILING_WORDS, RECORD_WORDS, RIGHT_WORDS, SETUP_WORDS,
                  PROCESS_WORDS, ENDS_WORDS, ROW_TAG_WORDS, ROW_WINDOW_WORDS, CONSOLE_TAG,
                  CONSOLE_WRITER_HANDLES,
                  HEAP_TAG, KEEP_ALL}
 import sosimage.board.{Board, Window, quota_keys}
-import sosimage.declaration.{Declaration, RecordKind, child_rights}
+import sosimage.declaration.{Declaration, RecordKind, band_names, child_rights}
 import sosimage.failure.{BuildError}
 import sosimage.fields.{Fields}
 import sosimage.heapsize.{HEAP_CLASS_WORDS, HEAP_CONTROL_FIXED, heap_classes}
 import sosimage.hex.{hex}
-import sosimage.imagefile.{Bindings, ImageFile, SetupOp}
+import sosimage.imagefile.{Bindings, ImageFile, ProcessEntry, SetupOp}
 import sosimage.kernel.{KernelFacts, MEMORIES, QUOTA_HANDLE, QUOTA_KINDS,
                         QUOTA_MAPPING, QUOTA_MEMORY, SLAB_KINDS, THREADS}
 import sosimage.limits.{PlanNeeds, QUOTA_UNLIMITED, quota_slab}
@@ -491,11 +497,13 @@ public func plan_image(image: &ImageFile, board: &Board, declared: &Vector<Decla
     p = 0
     while p < count {
         borrow let d = decls[p] {
-            try! maps.push(bands_word(&d))
+            let process = image.processes.get(p)!
+            try! maps.push(bands_word(&d, &process))
         }
         p = p + 1
     }
     try check_bands(&image, &decls, &maps, console_server, file)
+    try check_alone_above(&image, &decls, &maps, file)
 
     var children = Vector<PlanChild>()
     var lines = Vector<String>()
@@ -598,8 +606,9 @@ public func plan_image(image: &ImageFile, board: &Board, declared: &Vector<Decla
             let quota = try quota_rows(&image, &d, process.name, process.at)
             try! children.push(PlanChild(name: process.name, image: p, destination: count + p,
                                          quota: move quota, ceilings: ceiling_rows(&d),
-                                         bands: bands_word(&d),
-                                         cores: d.cores, core: d.core,
+                                         bands: bands_word(&d, &process),
+                                         cores: cores_of(&d, &process),
+                                         core: core_of(&d, &process),
                                          records: move records,
                                          rights: granted_rights(&d, &image,
                                                                 process.name.equals(console_server)),
@@ -656,12 +665,81 @@ func granted_rights(d: &Declaration, image: &ImageFile, is_console: Bool) -> Vec
     move out
 }
 
-/// The packed band map `d`'s mode gives.
-func bands_word(d: &Declaration) -> UInt32 {
-    if d.full_bands {
-        return FULL_BANDS
+/// The packed band map of `process`, whose declaration is `d`: the image's
+/// when it states one, the declaration's otherwise.
+func bands_word(d: &Declaration, process: &ProcessEntry) -> UInt32 {
+    process.bands ?? d.bands
+}
+
+/// The core set of `process`, whose declaration is `d`: the image's when it
+/// states `cores`, the declaration's otherwise.
+func cores_of(d: &Declaration, process: &ProcessEntry) -> Int {
+    if process.cores != 0 {
+        return process.cores
     }
-    SIMPLE_BANDS
+    d.cores
+}
+
+/// The main thread's core of `process`: the image's when it states `cores`.
+func core_of(d: &Declaration, process: &ProcessEntry) -> Int {
+    if process.cores != 0 {
+        return process.core
+    }
+    d.core
+}
+
+/// The highest level the band map `map` reaches.
+func top_level(map: UInt32) -> Int {
+    var top = 0
+    var b = 0
+    while b < 8 {
+        let level = ((map >> ((4 * b) as UInt32)) & 0xF) as Int
+        if level > top {
+            top = level
+        }
+        b = b + 1
+    }
+    top
+}
+
+/// Refuses an image in which a process that states `bands-alone-above = N`
+/// does not have its levels to itself: another child whose map (`maps`, each
+/// process's, in image order) reaches a level above N, or one of its own bands
+/// from `normal` up at N or below. Root is not among the image's processes and
+/// is exempt, as its watchdog's tie with the radio's `normal` is accepted.
+public func check_alone_above(image: &ImageFile, decls: &Vector<Declaration>,
+                              maps: &Vector<UInt32>, file: String) -> Result<Void, BuildError> {
+    var p = 0
+    while p < image.processes.len() {
+        let process = image.processes.get(p)!
+        p = p + 1
+        borrow let d = decls[p - 1] {
+            guard let n = d.alone_above else {
+                continue
+            }
+            let own = maps.get(p - 1)!
+            let names = band_names()
+            var b = 2
+            while b < 8 {
+                let level = ((own >> ((4 * b) as UInt32)) & 0xF) as Int
+                if level <= n {
+                    let from = if process.bands != None { "its image's" } else { "its declaration's" }
+                    return refused(file, process.at, "the process {process.name} states `bands-alone-above = {n}`, and `{names.get(b) ?? ""}` in {from} band map is at level {level}: every band from `normal` up must be above level {n}")
+                }
+                b = b + 1
+            }
+            var q = 0
+            while q < image.processes.len() {
+                let other = image.processes.get(q)!
+                let top = top_level(maps.get(q)!)
+                q = q + 1
+                if q - 1 != p - 1 && top > n {
+                    return refused(file, other.at, "the process {other.name}'s band map reaches level {top}, above level {n}, which the process {process.name} holds alone (`bands-alone-above` in its declaration): give {other.name} a `bands` in the image that stops at level {n}")
+                }
+            }
+        }
+    }
+    return
 }
 
 /// `Normal`'s level in the band map `map`.

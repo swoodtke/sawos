@@ -1,0 +1,82 @@
+// A child of the gate's stock-root images `tests/images/stock_band_map*.toml`,
+// written with `main`. Its declaration asks for the full band map, and its
+// image states this one instead, which root sets between the child's creation
+// and its start:
+//
+//   band     Background  Low  Normal  High  Rt0  Rt1  Rt2  Rt3
+//   level         0       1     3       4    4    5    5    5
+//
+// The main thread starts a thread H at `High`, which preempts it, and H
+// starts R0 at `Rt0` and then R1 at `Rt1`. A wake preempts a lower level at
+// once, and a thread started at the starter's own level waits for the starter
+// to yield, block or end (spec §7). Under this map R0 is at H's level and R1
+// above it, so R1's line comes first and R0's last; under the simple map every
+// band is at 3 and R1 comes after R0, and under the full map R0 is above H as
+// well, so R0's line comes before H's second. The three orders differ, and
+// each is the kernel's: no clock is read, and the image runs with no tick.
+
+import sos.{Priority, SosStatus, Thread}
+import sosmain
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK_0: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_1: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_2: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top_0() unsafe -> UInt {
+    ((&var STACK_0) as UnsafePointer<UInt>) as UInt +
+        (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func top_1() unsafe -> UInt {
+    ((&var STACK_1) as UnsafePointer<UInt>) as UInt +
+        (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func top_2() unsafe -> UInt {
+    ((&var STACK_2) as UnsafePointer<UInt>) as UInt +
+        (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func thread(run: FuncPointer<(UInt) sync -> UInt>,
+            top: UInt) -> Result<Thread, SosStatus> {
+    sosmain.context().process().thread_create(run: run, arg: 0, stack_top: top)
+}
+
+func starts_both(arg: UInt) sync -> UInt {
+    print("SOS bandmap: the High thread starts an Rt0 thread and an Rt1 thread")
+    let r0 = try thread(run: says_rt0, top: top_1()) catch {
+        panic("SOS bandmap: no Rt0 thread: {}", error)
+    }
+    let r1 = try thread(run: says_rt1, top: top_2()) catch {
+        panic("SOS bandmap: no Rt1 thread: {}", error)
+    }
+    try r0.start(band: Priority.Rt0) catch {
+        panic("SOS bandmap: the Rt0 start was refused: {}", error)
+    }
+    try r1.start(band: Priority.Rt1) catch {
+        panic("SOS bandmap: the Rt1 start was refused: {}", error)
+    }
+    print("SOS bandmap: both starts returned")
+    // The handles go with this thread; each thread runs whether or not anyone
+    // joins.
+    0
+}
+
+func says_rt0(arg: UInt) sync -> UInt {
+    print("SOS bandmap: the Rt0 thread ran")
+    0
+}
+
+func says_rt1(arg: UInt) sync -> UInt {
+    print("SOS bandmap: the Rt1 thread ran")
+    0
+}
+
+func main() -> Result<Void, SosStatus> {
+    let h = try thread(run: starts_both, top: top_0())
+    print("SOS bandmap: starting the High thread")
+    try h.start(band: Priority.High)
+    let _ = try h.join()
+    return
+}

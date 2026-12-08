@@ -3095,6 +3095,16 @@ def _stock_system(name, held=_CHILD_SYSTEM):
 # `PipeInletRight`, held by the launch convention's mask or withheld.
 _STOCK_INLET = "SOS client: its inlet: Transfer yes, Mint no, Post yes, Wait no"
 
+# What `tests/stock-band-map` prints under its image's band map: the `Rt1`
+# thread runs before the starts return, the `Rt0` thread, at the starter's
+# level, after.
+_STOCK_BAND_MAP_LINES = (
+    "SOS bandmap: starting the High thread\n"
+    "SOS bandmap: the High thread starts an Rt0 thread and an Rt1 thread\n"
+    "SOS bandmap: the Rt1 thread ran\n"
+    "SOS bandmap: both starts returned\n"
+    "SOS bandmap: the Rt0 thread ran")
+
 
 def _stock_timg_plan(row, first=()):
     """A stock root's plan on the ESP32-S3 whose timer group 1 is row `row`:
@@ -5437,6 +5447,13 @@ TEST_CASES = [
             "SOS sectionchild: yield: X ran\n",
             "SOS sectionchild: yield: A left\n",
             "SOS section: yield tail ended status=65536\n",
+            "SOS sectionchild: between: A entered\n",
+            "SOS section: between: M ran\n",
+            "SOS sectionchild: between: A resumed held\n",
+            "SOS sectionchild: between: H ran\n",
+            "SOS section: between: M done\n",
+            "SOS sectionchild: between: A left\n",
+            "SOS section: between ended status=65536\n",
             "SOS sectionchild: park: waiting inside the section\n",
             "SOS: process fault: parked inside its critical section "
             "process={one}",
@@ -14455,6 +14472,110 @@ TEST_CASES = [
                        "SOS fullbands: the start returned",
                        "root: bands ended status=65536"],
         "expect_tail": "root: bands ended status=65536",
+        "expect_clean_exit": True,
+    },
+
+    # A process whose declaration says `bands = "full"` and whose image states
+    # a band map of its own (`tests/images/stock_band_map*.toml`: `Rt0` at
+    # `High`'s level, `Rt1` above it), which root sets between the child's
+    # creation and its start. Its main thread starts a thread H at `High`,
+    # which starts a thread at `Rt0` and then one at `Rt1`. The image's map
+    # puts the `Rt0` thread at H's level, where it waits, and the `Rt1` thread
+    # above, which runs at once, so the `Rt1` line comes first and the `Rt0`
+    # line last. The simple map would run them in the other order after H's
+    # line and the full one would run `Rt0` first, so the order shows the map
+    # root set and not the declaration's. The image has no tick, so the order
+    # is the kernel's preemption on a wake and no clock.
+    {
+        "name": "stock_band_map",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "stock_band_map.toml",
+                       "riscv32-flat": "stock_band_map_flat.toml",
+                       "arm64": "stock_band_map_arm64.toml"},
+        "expect_out": ["{banner}",
+                       _STOCK_BAND_MAP_LINES,
+                       "root: bandmap ended status=65536"],
+        "expect_tail": "root: bandmap ended status=65536",
+        "expect_clean_exit": True,
+    },
+
+    # A process whose declaration states `bands-alone-above = 3` beside one
+    # whose declaration asks for the full band map
+    # (`tests/images/refused/stock_band_alone.toml`): the builder refuses the
+    # image, naming both processes, the other's top level and the level.
+    {
+        "name": "stock_band_alone",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "refused/stock_band_alone.toml"},
+        "expect_build_error": "the process bystander's band map reaches "
+                              "level 7, above level 2, which the process "
+                              "bandmap holds alone (`bands-alone-above` in "
+                              "its declaration): give bystander a `bands` in "
+                              "the image that stops at level 2",
+        "expect_out": [],
+        "expect_clean_exit": False,
+    },
+
+    # The process that states `bands-alone-above = 3` is given a map that
+    # does not reach above it
+    # (`tests/images/refused/stock_band_alone_own.toml`).
+    {
+        "name": "stock_band_alone_own",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "refused/stock_band_alone_own.toml"},
+        "expect_build_error": "the process bandmap states `bands-alone-above "
+                              "= 2`, and `normal` in its image's band map is "
+                              "at level 2: every band from `normal` up must "
+                              "be above level 2",
+        "expect_out": [],
+        "expect_clean_exit": False,
+    },
+
+    # The same with a map whose top is above N but whose `normal` is at N
+    # (`tests/images/refused/stock_band_alone_lowered.toml`).
+    {
+        "name": "stock_band_alone_lowered",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "refused/stock_band_alone_lowered.toml"},
+        "expect_build_error": "the process bandmap states `bands-alone-above "
+                              "= 2`, and `normal` in its image's band map is "
+                              "at level 2: every band from `normal` up must "
+                              "be above level 2",
+        "expect_out": [],
+        "expect_clean_exit": False,
+    },
+
+    # An image that places a process on a core its board lacks
+    # (`tests/images/refused/stock_cores_past_board.toml`, on the one-core
+    # arm64 board).
+    {
+        "name": "stock_cores_past_board",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "refused/stock_cores_past_board.toml"},
+        "expect_build_error": "`cores` of the process bandmap names core 1, "
+                              "and the board arm64-virt has 1",
+        "expect_out": [],
+        "expect_clean_exit": False,
+    },
+
+    # A process whose declaration asks for both cores and its main thread on
+    # core 1, and whose image places its main thread on core 0
+    # (`tests/images/stock_cores_image.toml`): the image's placement is the
+    # one root grants.
+    {
+        "name": "stock_cores_image",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "stock_cores_image.toml"},
+        "expect_out": ["{banner}",
+                       "SOS stockcores: main on core 0\n"
+                       "SOS stockcores: a thread on core 0\n",
+                       "root: cores ended status=65536"],
+        "expect_tail": "root: cores ended status=65536",
         "expect_clean_exit": True,
     },
 
@@ -30917,6 +31038,17 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                            "SOS stockheap: the share reads back its mark: yes",
                            "SOS: process exit: code={zero} process={one}",
                            "root: heap ended status=65536"],
+            "expect_clean_exit": True,
+        },
+        {
+            # The gate's `stock_band_map` on this board
+            # (`tests/images/stock_band_map_s3.toml`).
+            "name": "stock_band_map",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "stock_band_map_s3.toml"},
+            "expect_out": ["{banner}",
+                           _STOCK_BAND_MAP_LINES,
+                           "root: bandmap ended status=65536"],
             "expect_clean_exit": True,
         },
         {

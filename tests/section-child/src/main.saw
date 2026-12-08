@@ -22,6 +22,14 @@
 //             Q readies Y and exits; then this thread runs in S's place, and
 //             its leave yields to S, X and Y
 //   YIELD TAIL    as `YIELD`, with no Y
+//   BETWEEN   under `Normal` at 1 and `High` at 3: starts H at `High`, which
+//             parks on the Event under `TAG_TO_HIGH`. Then this main thread
+//             enters, prints and signals the Event under `TAG_TO_ROOT`, which
+//             readies the launcher's M above it. M signals H's Event and spins
+//             until H signals the Event under `TAG_TO_HIGH2`. The pick that
+//             takes H runs this holder in its place, and it prints again
+//             before it leaves; its leave yields to H, and M ends before this
+//             thread's last line
 //   PARK      enters and parks on an Event nobody signals: the
 //             `SectionHeld` fault
 //   EXIT      joins a second thread, which enters and exits: the
@@ -75,6 +83,7 @@ static ROLE_CONFINED_PEER: UInt = 10
 static ROLE_CONFINED_LOW: UInt = 11
 static ROLE_YIELD: UInt = 12
 static ROLE_YIELD_TAIL: UInt = 13
+static ROLE_BETWEEN: UInt = 14
 
 /// Three threads' stacks. A thread that prints wants 4 KiB at least.
 static STACK_WORDS: Int = 1024
@@ -98,6 +107,10 @@ func main() -> Result<Int, SosStatus> {
     }
     if role == ROLE_AWAY {
         try away(&var set)
+        return 0
+    }
+    if role == ROLE_BETWEEN {
+        try between(&var set)
         return 0
     }
     if role == ROLE_PARK {
@@ -216,6 +229,55 @@ func away(set: &var BootSet) unsafe -> Result<Void, SosStatus> {
     let _ = try h.join()
     let _ = try h2.join()
     return
+}
+
+/// What `BETWEEN`'s H is handed: the Waiter it parks on and the Event it
+/// signals once it has run, each by address.
+struct BetweenArgs {
+    waiter: UInt,
+    done: UInt,
+}
+
+/// `BETWEEN`.
+func between(set: &var BootSet) unsafe -> Result<Void, SosStatus> {
+    let to_root = take_event(&var set, TAG_TO_ROOT)
+    let to_high = take_event(&var set, TAG_TO_HIGH)
+    var to_m = take_event(&var set, TAG_TO_HIGH2)
+    var waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &to_high, key: KEY_EVENT)
+    var args = BetweenArgs(
+        waiter: ((&var waiter) as UnsafePointer<Waiter>) as UInt,
+        done: ((&var to_m) as UnsafePointer<Event>) as UInt)
+    let h = try thread(run: h_between,
+                       arg: ((&var args) as UnsafePointer<BetweenArgs>) as UInt,
+                       i: 0)
+    try h.start(band: Priority.High)
+    Section.enter()
+    print("SOS sectionchild: between: A entered")
+    try to_root.signal(bits: 1)
+    print("SOS sectionchild: between: A resumed held")
+    Section.leave()
+    print("SOS sectionchild: between: A left")
+    let _ = try h.join()
+    return
+}
+
+func h_between(at: UInt) sync -> UInt {
+    h_between_body(at)
+    0
+}
+
+func h_between_body(at: UInt) unsafe sync {
+    let args = (at as UnsafePointer<BetweenArgs>)[0]
+    let waiter = args.waiter as UnsafePointer<Waiter>
+    let _ = try waiter[0].wait() catch {
+        panic("SOS sectionchild: between: the wait was refused: {}", error)
+    }
+    print("SOS sectionchild: between: H ran")
+    let done = args.done as UnsafePointer<Event>
+    try done[0].signal(bits: 1) catch {
+        panic("SOS sectionchild: between: H's signal was refused: {}", error)
+    }
 }
 
 /// `YIELD`.

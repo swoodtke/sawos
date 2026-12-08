@@ -6487,8 +6487,9 @@ reserved.
   (`root/`), the builder also writes the module `imageplan`, in the types of
   `bootplan`: for each child, the tags of its image and destination rows, its
   quota rows, its band map (the packed word `BandMap` takes: the simple map,
-  or the full map its declaration's `bands = "full"` asks for), its cores (the
-  core set and the main thread's core its declaration's `cores` and `core`
+  the full map, or a table of the eight bands' levels, as its image's `bands`
+  or else its declaration's `bands` gives it), its cores (the core set and the
+  main thread's core its image's `cores` and `core` or else its declaration's
   ask for, or none), the rights word
   each of its ceilings is narrowed to (the declaration's `[ceilings]` word, or
   every right but the opt-in `Physical` without one, intersected with its
@@ -6698,20 +6699,27 @@ reserved.
   (below). It sets the declared quota rows before any give (§2.7,
   `QuotaSet`). It sets the band map its declaration's `bands` gives (§7,
   `BandMap`) after the quota rows, when that is not the simple map every
-  created process has: `bands = "full"` asks for the identity map, and the
-  builder refuses a process with the full map that is a declared client of one
-  with the simple map, since a client's `Normal` level may not be above its
-  server's (the two stock maps both put `Normal` at 2, so the rule guards a map
-  a launcher writes itself), and a child whose image header states a band map,
-  which only root's is read from. It grants the cores its declaration's `cores`
-  and `core` give (§7, `Cores`) after the band map; a process that states none
-  is granted none and runs on the launcher's core, and the builder refuses a
-  declaration naming a core its board does not have. It narrows each of the
-  child's rights ceilings (§2.7,
-  `RestrictRights`) to its declaration's `[ceilings]`, when it has one, and
-  otherwise to every right but the opt-in `Physical`, each intersected with the
-  image's `ceilings` for the kind (below), after the quota rows and the band
-  map and before any give, and gives each record with the record's rights, or
+  created process has: `bands = "full"` asks for the identity map, and a
+  table of all eight bands (`background`, `low`, `normal`, `high`, `rt0` to
+  `rt3`, each a level from 0 to 7 that does not fall as the band rises) for
+  its own. An image may state a process's `bands`, with the same forms, in
+  place of its declaration's. The builder refuses a client, declared or
+  holding the console's inlet, whose `Normal` level is above its server's,
+  whatever form each map was written in, since a client's `Normal` level may
+  not be above its server's; a child whose image header states a band map,
+  which only root's is read from; and an image in which a process whose
+  declaration states `bands-alone-above = N` has a band from `normal` up at
+  level N or below in its effective map (its image's `bands`, else its
+  declaration's), or runs beside another child whose map reaches above N
+  (root is not a child and is exempt). It grants the cores its image's `cores`
+  and `core`, or else its declaration's, give (§7, `Cores`) after the band map;
+  a process that states none is granted none and runs on the launcher's core,
+  and the builder refuses a description naming a core its board does not have.
+  It narrows each of the child's rights ceilings (§2.7, `RestrictRights`) to its
+  declaration's `[ceilings]`, when it has one, and otherwise to every right
+  but the opt-in `Physical`, each intersected with the image's `ceilings` for
+  the kind (below), after the quota rows and the band map and before any
+  give, and gives each record with the record's rights, or
   its kind's effective ceiling (below). It gives windows,
   lines and endpoints as capabilities: a client gets an inlet minted with
   `Post | Transfer`, a server the outlet. It starts the child with its System

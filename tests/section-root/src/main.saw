@@ -47,6 +47,14 @@
 //             and Y: Q, A, S, X, Y, then A again
 //   yield tail  the same with no Y, so the holder is taken off its level's
 //             list from its tail: Q, A, S, X, then A again
+//   between   the child's holder at `Normal` (1) enters, and its signal readies
+//             root's M (2) above it; M readies the child's H at `High` (3) and
+//             spins until H has signalled back. The pick that takes H runs the
+//             holder in its place, though M, which is above the holder, was
+//             requeued for it; the holder's leave yields to H, then M ends:
+//             M's first line, the holder's, H's, then M's last. Had the holder
+//             stayed behind M, M would spin for good: a section is not
+//             stretched by a thread that waits on its holder
 //   park      the child parks inside its section: the `SectionHeld` fault
 //   exit      the child's second thread exits inside its section: the same
 //   twice     the child registers its pair a second time: the `BadState`
@@ -99,6 +107,7 @@ static ROLE_TWICE: UInt = 5
 static ROLE_UNBALANCED: UInt = 9
 static ROLE_YIELD: UInt = 12
 static ROLE_YIELD_TAIL: UInt = 13
+static ROLE_BETWEEN: UInt = 14
 
 /// What `away`'s child holds at once: its main thread and two more, each
 /// made with two handles, and the Events and Waiters it is given and makes.
@@ -175,6 +184,7 @@ func rounds(img: &Memory, ram: &Memory) -> Result<Void, SosStatus> {
     try away(&img, &ram)
     try yielding(&img, &ram, "yield", ROLE_YIELD)
     try yielding(&img, &ram, "yield tail", ROLE_YIELD_TAIL)
+    try between(&img, &ram)
     try with_role(&img, &ram, "park", ROLE_PARK)
     try with_role(&img, &ram, "exit", ROLE_EXIT)
     try with_role(&img, &ram, "twice", ROLE_TWICE)
@@ -414,6 +424,61 @@ func q_body(at: UInt) unsafe sync {
     try to_high2[0].signal(bits: 1) catch {
         panic("SOS section: away: Q's second signal was refused: {}", error)
     }
+}
+
+/// `between`: M, at root's level, parks on `to_root` before the child is made,
+/// which runs once root parks in `ended`; the child's holder signals it, M
+/// signals `to_high`, which the child's H waits on, and spins until the Event
+/// the child gives back, `done`, is signalled.
+func between(img: &Memory, ram: &Memory) unsafe -> Result<Void, SosStatus> {
+    let to_root = try sosmain.context().process().event_create()
+    let to_root_given = try to_root.mint()
+    var waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &to_root, key: KEY_EVENT)
+    let to_high = try sosmain.context().process().event_create()
+    var to_high_kept = try to_high.mint()
+    var done = try sosmain.context().process().event_create()
+    let done_given = try done.mint()
+    var m_args = QArgs(
+        waiter: ((&var waiter) as UnsafePointer<Waiter>) as UInt,
+        to_high: ((&var to_high_kept) as UnsafePointer<Event>) as UInt,
+        to_high2: ((&var done) as UnsafePointer<Event>) as UInt)
+    let m = try thread(run: m_between,
+                       arg: ((&var m_args) as UnsafePointer<QArgs>) as UInt)
+    try m.start(band: Priority.Normal)
+    let child = try launch(&img, &ram, ROLE_BETWEEN, HIGH_AT_3)
+    try child.quota_set(QuotaKind.Thread, limit: AWAY_THREADS)
+    try child.quota_set(QuotaKind.Handle, limit: AWAY_HANDLES)
+    try give_event(&child, move to_root_given, TAG_TO_ROOT)
+    try give_event(&child, move to_high, TAG_TO_HIGH)
+    try give_event(&child, move done_given, TAG_TO_HIGH2)
+    try start(&child)
+    try ended(move child, "between")
+    let _ = try m.join()
+    return
+}
+
+func m_between(at: UInt) sync -> UInt {
+    m_between_body(at)
+    0
+}
+
+func m_between_body(at: UInt) unsafe sync {
+    let args = (at as UnsafePointer<QArgs>)[0]
+    wait_at(args.waiter, "between")
+    print("SOS section: between: M ran")
+    let to_high = args.to_high as UnsafePointer<Event>
+    try to_high[0].signal(bits: 1) catch {
+        panic("SOS section: between: M's signal was refused: {}", error)
+    }
+    let done = args.to_high2 as UnsafePointer<Event>
+    var got: UInt = 0
+    while got == 0 {
+        got = try done[0].receive() catch {
+            panic("SOS section: between: M's receive was refused: {}", error)
+        }
+    }
+    print("SOS section: between: M done")
 }
 
 /// A raw round with a piece of the pool mapped into the child, its address

@@ -18,8 +18,13 @@ func join(lines: &Vector<String>) -> String {
     "{lines.join("\n")}\n"
 }
 
-// An ESP32-S3 board with two UARTs.
+// An ESP32-S3 board with two UARTs and one core.
 func board() -> Board {
+    board_cores("")
+}
+
+// The same board with `cores` as a line of its [board] table, or "".
+func board_cores(cores: String) -> Board {
     let lines: Vector<String> = [
         "format = 1",
         "[board]",
@@ -30,6 +35,7 @@ func board() -> Board {
         "placement = \"copied\"",
         "modules = []",
         "cflags = []",
+        cores,
         "[emulator]",
         "program = \"qemu-system-xtensa\"",
         "args = []",
@@ -104,7 +110,12 @@ func image_text(console: Bool) -> String {
 
 func plan_of(console: Bool, d: &Vector<Declaration>) -> Result<ImagePlan, String> {
     let b = board()
-    let image = try! ImageFile.parse(image_text(console), "i.toml", &b, 4)
+    plan_text(image_text(console), &b, &d)
+}
+
+// The plan of the image `text` on `b`, or its refusal.
+func plan_text(text: String, b: &Board, d: &Vector<Declaration>) -> Result<ImagePlan, String> {
+    let image = try! ImageFile.parse(text, "i.toml", &b, 4)
     let bound = try! bind(&image, &b, &d, 4)
     match plan_image(&image, &b, &d, &bound, 4) {
         case Ok(plan) -> Result<ImagePlan, String>.Ok(value: move plan),
@@ -193,7 +204,7 @@ func none() -> Vector<String> {
 }
 
 func full_of(text: String) -> Bool {
-    (try! Declaration.parse(text, "p.toml")).full_bands
+    (try! Declaration.parse(text, "p.toml")).bands == FULL_BANDS
 }
 
 func main() {
@@ -202,7 +213,7 @@ func main() {
     assert(full_of(minimal(["bands = \"full\""], none())), "bands = \"full\"")
     assert(not full_of(minimal(["bands = \"simple\""], none())), "bands = \"simple\"")
     assert(not full_of(minimal(none(), none())), "no bands")
-    assert(refusal(minimal(["bands = \"rt\""], none())).equals("p.toml: line 2, column 1: `bands` is \"rt\": a declaration's `bands` is \"simple\", the default, or \"full\""),
+    assert(refusal(minimal(["bands = \"rt\""], none())).equals("p.toml: line 2, column 1: `bands` is \"rt\": `bands` is \"simple\", the default, \"full\", or a table of the eight bands' levels"),
            "a bands value that is neither")
     assert(not refusal(minimal(["bands = 2"], none())).is_empty(), "a bands value that is no string")
 
@@ -285,4 +296,207 @@ func main() {
     var short = Data()
     try! short.push(0)
     assert(header_refusal(&short).contains("truncated"), "a header too short")
+
+    explicit_maps()
+    alone_above()
+    image_overrides()
+}
+
+// A band table of all eight levels, as a `bands` line.
+func table(levels: Vector<Int>) -> String {
+    let names: Vector<String> = ["background", "low", "normal", "high", "rt0", "rt1", "rt2", "rt3"]
+    var parts = Vector<String>()
+    var i = 0
+    while i < names.len() {
+        try! parts.push("{names.get(i)!} = {levels.get(i)!}")
+        i = i + 1
+    }
+    "bands = \{ {parts.join(", ")} \}"
+}
+
+// The radio's map: the levels of the design's band table.
+func radio() -> String {
+    table([0, 1, 5, 6, 6, 6, 7, 7])
+}
+
+// The refusal of a declaration that states the `bands` line `line`.
+func bands_refusal_of(line: String) -> String {
+    refusal(minimal([line], none()))
+}
+
+func word_of(text: String) -> UInt32 {
+    (try! Declaration.parse(text, "p.toml")).bands
+}
+
+// A declaration's explicit band map: the packed word, and each refusal.
+func explicit_maps() {
+    assert(word_of(minimal([radio()], none())) == 0x7766_6510, "the radio's map")
+    assert(word_of(minimal([table([0, 1, 2, 3, 4, 5, 6, 7])], none())) == FULL_BANDS,
+           "a table of the identity is the full map")
+    assert(word_of(minimal([table([0, 1, 2, 3, 3, 3, 3, 3])], none())) == SIMPLE_BANDS,
+           "a table of the simple levels is the simple map")
+    // The table written as a section.
+    let section = minimal(none(), ["[bands]", "background = 0", "low = 1", "normal = 5", "high = 6",
+                                   "rt0 = 6", "rt1 = 6", "rt2 = 7", "rt3 = 7"])
+    assert(word_of(section) == 0x7766_6510, "the table written as a [bands] section")
+    assert(bands_refusal_of("bands = \{ background = 0, low = 1, normal = 5, high = 6, rt0 = 6, rt1 = 6, rt2 = 7 \}")
+               .equals("p.toml: line 2, column 1: the band map names no level for `rt3`: a band map names all eight bands, `background`, `low`, `normal`, `high`, `rt0`, `rt1`, `rt2`, `rt3`"),
+           "a missing band")
+    assert(bands_refusal_of("bands = \{ background = 0, low = 1, normal = 5, high = 6, rt0 = 6, rt1 = 6, rt2 = 7, rt3 = 7, rt4 = 7 \}")
+               .contains("`rt4` is not a key of a band map"), "an unknown band")
+    assert(bands_refusal_of(table([0, 1, 2, 3, 4, 5, 6, 8]))
+               .contains("`rt3` in a band map is at level 8: a level is from 0 to 7"),
+           "a level past 7")
+    assert(bands_refusal_of(table([0, 1, 2, 3, 4, 5, 6, -1])).contains("`rt3` in a band map is at level -1"),
+           "a negative level")
+    assert(bands_refusal_of(table([0, 1, 5, 3, 4, 5, 6, 7]))
+               .contains("`high` in a band map is at level 3, below level 5, a lower band's: a band below another may not map above it"),
+           "levels that fall as the bands rise")
+    assert(not bands_refusal_of("bands = \{ background = \"0\", low = 1, normal = 5, high = 6, rt0 = 6, rt1 = 6, rt2 = 7, rt3 = 7 \}").is_empty(),
+           "a level that is no integer")
+    assert(not bands_refusal_of("bands = 3").is_empty(), "a bands that is no string or table")
+    // A table carries into the plan and its module as its word.
+    var pair_of = pair(driver(radio()), hello(""))
+    let plan = planned(&pair_of)
+    assert(bands_of(&plan, 0) == 0x7766_6510, "the plan carries the table's word")
+    assert(plan_module(&plan, "c").join("\n").contains("bands: 0x77666510,"), "the module carries it")
+
+    // The client rule holds explicit maps: a client at `Normal` 5 of a server
+    // at 2 is refused, declared or through the console's inlet; the radio as
+    // the server is no problem for a client below it.
+    var high_client = pair(driver(""), hello(table([0, 1, 5, 6, 6, 6, 7, 7])))
+    assert(plan_refusal(false, &high_client).contains("a client's `Normal` level may not be above its server's"),
+           "a client's explicit map above its server's")
+    assert(plan_refusal(true, &high_client).contains("a client's `Normal` level may not be above its server's"),
+           "a console client's explicit map above its server's")
+    var radio_server = pair(driver(radio()), hello(""))
+    assert(plan_refusal(false, &radio_server).is_empty(), "a client below an explicit-map server")
+}
+
+// An image of the driver `console` and its client `hello`, each process with
+// the extra lines `driver_lines` and `hello_lines` after its package.
+func image_with(driver_lines: String, hello_lines: String) -> String {
+    "format = 1\n[image]\nname = \"c\"\nboard = \"esp32s3\"\ntick = true\n[root]\npackage = \"stock\"\n[[process]]\nname = \"console\"\npackage = \"driver\"\ndevice = \{ port = \"UART1\" \}\n{driver_lines}\n[[process]]\nname = \"hello\"\npackage = \"hello\"\nclients = \{ uart = \"console.uart\" \}\n{hello_lines}\n"
+}
+
+func alone() -> String {
+    "{radio()}\nbands-alone-above = 4"
+}
+
+// The radio's `bands-alone-above`: the others' maps, the radio's own, the
+// declaration's range, and an image's clamp.
+func alone_above() {
+    let b = board()
+    var ok = pair(driver(alone()), hello(""))
+    assert(plan_refusal(false, &ok).is_empty(), "others under N")
+    var ok_full = pair(driver(alone()), hello("bands = \"full\""))
+    assert(plan_refusal(false, &ok_full).contains("the process hello's band map reaches level 7, above level 4, which the process console holds alone (`bands-alone-above` in its declaration): give hello a `bands` in the image that stops at level 4"),
+           "another child's full map above N")
+    var edge = pair(driver(alone()), hello(table([0, 1, 2, 3, 4, 4, 4, 4])))
+    assert(plan_refusal(false, &edge).is_empty(), "another child's map at N")
+    var past = pair(driver(alone()), hello(table([0, 1, 2, 3, 4, 4, 4, 5])))
+    assert(plan_refusal(false, &past).contains("reaches level 5, above level 4"), "one band a level past N")
+    var weak = pair(driver("bands-alone-above = 4"), hello(""))
+    assert(plan_refusal(false, &weak).contains("the process console states `bands-alone-above = 4`, and `normal` in its declaration's band map is at level 2: every band from `normal` up must be above level 4"),
+           "its own map not above N")
+    var low = pair(driver("{table([0, 1, 2, 3, 4, 4, 4, 4])}\nbands-alone-above = 4"), hello(""))
+    assert(plan_refusal(false, &low).contains("`normal` in its declaration's band map is at level 2"), "its own map at N")
+    assert(refusal(minimal(["bands-alone-above = 7"], none())).contains("`bands-alone-above` is 7: a level from 0 to 6"),
+           "N past 6")
+    assert(not refusal(minimal(["bands-alone-above = -1"], none())).is_empty(), "N negative")
+    assert(refusal(minimal(["bands-alone-above = 0"], none())).is_empty(), "N of 0")
+
+    // The image's own map for hello replaces its declaration's, which clamps
+    // a full-map process.
+    var clamp = pair(driver(alone()), hello("bands = \"full\""))
+    let clamped = plan_text(image_with("", "bands = \{ background = 0, low = 1, normal = 2, high = 3, rt0 = 4, rt1 = 4, rt2 = 4, rt3 = 4 \}"),
+                            &b, &clamp)
+    match clamped {
+        case Ok(plan) -> assert(bands_of(&plan, 1) == 0x4444_3210, "the image's map is the plan's"),
+        case Err(m) -> panic("the clamp was refused: {m}")
+    }
+    let kept = plan_text(image_with("", ""), &b, &clamp)
+    match kept {
+        case Ok(_) -> panic("a full process beside the radio passed"),
+        case Err(m) -> assert(m.contains("holds alone"), "without the clamp the full map is refused")
+    }
+    // An image can also break the rule by raising a process.
+    var plain = pair(driver(alone()), hello(""))
+    let raised = plan_text(image_with("", "bands = \"full\""), &b, &plain)
+    match raised {
+        case Ok(_) -> panic("an image's full map beside the radio passed"),
+        case Err(m) -> assert(m.contains("holds alone"), "an image's raise is held to the rule")
+    }
+    // Every band from `normal` up is held above N, in the effective map: an
+    // image that lowers the radio's `normal` to `rt1` beneath a neighbour is
+    // refused though its `rt2` and `rt3` stay above, and so is a declaration
+    // that states such a map. `background` and `low` at or below N pass.
+    var probe = pair(driver(alone()), hello(""))
+    let lowered = plan_text(image_with(table([0, 1, 3, 3, 3, 3, 7, 7]),
+                                       table([0, 1, 2, 3, 4, 4, 4, 4])), &b, &probe)
+    match lowered {
+        case Ok(_) -> panic("an image's lowered radio map was accepted"),
+        case Err(m) -> assert(m.contains("the process console states `bands-alone-above = 4`, and `normal` in its image's band map is at level 3: every band from `normal` up must be above level 4"),
+                              "an image lowers the radio's bands")
+    }
+    var late = pair(driver("{table([0, 1, 4, 6, 6, 6, 7, 7])}\nbands-alone-above = 4"), hello(""))
+    assert(plan_refusal(false, &late).contains("`normal` in its declaration's band map is at level 4"),
+           "a declaration's own map with one band at N")
+    var floor_only = pair(driver("{table([0, 1, 5, 6, 6, 6, 7, 7])}\nbands-alone-above = 4"), hello(""))
+    assert(plan_refusal(false, &floor_only).is_empty(), "background and low at or below N")
+    // The radio's own map can be the image's.
+    var weak_decl = pair(driver("bands-alone-above = 4"), hello(""))
+    let imaged = plan_text(image_with(radio(), ""), &b, &weak_decl)
+    match imaged {
+        case Ok(plan) -> assert(bands_of(&plan, 0) == 0x7766_6510, "an image gives the radio its map"),
+        case Err(m) -> panic("the image's radio map was refused: {m}")
+    }
+}
+
+func core_refusal(b: &Board, driver_lines: String) -> String {
+    let image = ImageFile.parse(image_with(driver_lines, ""), "i.toml", &b, 4)
+    match image {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+// An image's `bands`, `cores` and `core` for a process.
+func image_overrides() {
+    let two = board_cores("cores = 2")
+    var plain = pair(driver(""), hello("cores = [0]"))
+    let placed = plan_text(image_with("", "cores = [0, 1]\ncore = 1"), &two, &plain)
+    match placed {
+        case Ok(plan) -> {
+            borrow let c = plan.children[1] {
+                assert(c.cores == 3 && c.core == 1, "an image's cores replace the declaration's")
+            }
+            borrow let c = plan.children[0] {
+                assert(c.cores == 0 && c.core == 0, "a process the image places nothing for")
+            }
+        },
+        case Err(m) -> panic("the placement was refused: {m}")
+    }
+    let kept = plan_text(image_with("", ""), &two, &plain)
+    match kept {
+        case Ok(plan) -> {
+            borrow let c = plan.children[1] {
+                assert(c.cores == 1 && c.core == 0, "the declaration's cores stand without the image's")
+            }
+        },
+        case Err(m) -> panic("the declaration's cores were refused: {m}")
+    }
+    let one = board()
+    assert(core_refusal(&one, "cores = [0, 1]").equals("i.toml: line 12, column 1: `cores` of the process console names core 1, and the board esp32s3 has 1"),
+           "a core the board lacks")
+    assert(core_refusal(&two, "cores = [2]").contains("names core 2"), "a core past the board's")
+    assert(core_refusal(&two, "cores = []").contains("`cores` is empty"), "no cores")
+    assert(core_refusal(&two, "cores = [0, 0]").contains("names core 0 twice"), "a core twice")
+    assert(core_refusal(&two, "cores = [0]\ncore = 1").contains("`core` is 1, which is not one of `cores`"),
+           "a core outside cores")
+    assert(core_refusal(&two, "core = 1").contains("states no `cores`"), "core alone")
+    assert(core_refusal(&two, "bands = \{ low = 1 \}").contains("names no level for"), "the image's incomplete map")
+    assert(core_refusal(&two, "bands = \"rt\"").contains("`bands` is \"rt\""), "the image's bad mode")
+    assert(core_refusal(&two, table([0, 1, 5, 3, 4, 5, 6, 7])).contains("a band below another may not map above it"),
+           "the image's falling map")
 }

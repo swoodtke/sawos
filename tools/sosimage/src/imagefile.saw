@@ -38,6 +38,10 @@
 //!     heap-ram = { data = "psram" }      heap to its pool's range
 //!     ceilings = { memory = ["map"] }    kind to the rights it keeps
 //!     on-exit = "report"                 or "shutdown"
+//!     bands = { background = 0, ... }    "simple", "full" or a table of the
+//!                                        eight bands' levels
+//!     cores = [0, 1]                     the cores it may run on
+//!     core = 1                           its main thread's, one of `cores`
 //!
 //!     [[pool]]
 //!     name = "frames"
@@ -80,6 +84,13 @@
 //! declaration asks for it and the image grants it, on each kind that has
 //! one (`Declaration.within_image`).
 //!
+//! `bands`, `cores` and `core` replace the process's declaration's, with the
+//! forms a declaration's take (`sosimage.declaration`): an image clamps a
+//! driver whose declaration asks for a wider band map than the image's
+//! processes may hold, or places a process on the cores the image grants it,
+//! which the board must have. They are carried into the plan
+//! (`sosimage.plan`).
+//!
 //! `console` names the image's console, a stock root's: a serve record of
 //! `uartproto` (`console_protocol()`), in the grammar `clients` uses. Every
 //! process but the one serving it is given an inlet of that connection under
@@ -121,9 +132,9 @@
 //! `uartproto`.
 
 import toml.{TomlKind, TomlPosition, TomlTable}
-import sosimage.board.{Board, LimitsSpec, NamedCount, RefUse, Window, expect_table,
+import sosimage.board.{Board, MAX_CORES, LimitsSpec, NamedCount, RefUse, Window, expect_table,
                        quota_keys, read_counts, require_table}
-import sosimage.declaration.{BootRecord, Declaration, HeapDecl, ImageCeiling, RecordKind,
+import sosimage.declaration.{read_bands, read_cores, BootRecord, Declaration, HeapDecl, ImageCeiling, RecordKind,
                              child_rights, console_rights, kind_word, read_ceilings,
                              read_rights}
 import sosimage.envinput.{ssid_variable, wifi_from_environment}
@@ -160,6 +171,14 @@ public struct ProcessEntry {
     /// The RAM range it is placed in; the board's default when empty.
     ram: String
     on_exit: String
+    /// `bands`: the band map it replaces its declaration's with, packed as
+    /// the kernel's `BandMap` takes it; none when the image states none.
+    bands: UInt32?
+    /// `cores` and `core`: the core set (bit `n` for core `n`) and the main
+    /// thread's core it replaces its declaration's with; `cores` is 0 when
+    /// the image states none.
+    cores: Int
+    core: Int
     at: TomlPosition
 }
 
@@ -658,7 +677,7 @@ func check_ram(board: &Board, what: String, ram: String, file: String,
 func read_process(p: &TomlTable, stock: Bool, board: &Board, parts: &var Parts,
                   file: String) -> Result<Void, BuildError> {
     let known: Vector<String> = ["name", "package", "device", "inputs", "ram", "quota", "clients",
-                                 "pools", "heap-ram", "on-exit", "ceilings"]
+                                 "pools", "heap-ram", "on-exit", "ceilings", "bands", "cores", "core"]
     try only_keys(&p, &known, file, "[[process]]")
     let keys = try! p.keys()
     var k = 0
@@ -700,6 +719,16 @@ func read_process(p: &TomlTable, stock: Bool, board: &Board, parts: &var Parts,
             return refused(file, where_is(&p, "on-exit"),
                            "`on-exit` is \"{on_exit}\", not one of \"report\", \"shutdown\"")
         }
+    }
+    let bands = try read_bands(&p, file)
+    let (cores, core) = try read_cores(&p, file)
+    var core_bit = 0
+    while core_bit < MAX_CORES {
+        if (cores & (1 << core_bit)) != 0 && not board.has_core(core_bit) {
+            return refused(file, where_is(&p, "cores"),
+                           "`cores` of the process {name} names core {core_bit}, and the board {board.name} has {board.cores}")
+        }
+        core_bit = core_bit + 1
     }
     var devices = Vector<Entry>()
     try read_entries(&p, "device", name, &var devices, file)
@@ -762,7 +791,8 @@ func read_process(p: &TomlTable, stock: Bool, board: &Board, parts: &var Parts,
         }
     }
     try! parts.processes.push(ProcessEntry(name: name, package: package, ram: ram,
-                                           on_exit: on_exit, at: at))
+                                           on_exit: on_exit, bands: bands, cores: cores,
+                                           core: core, at: at))
     return
 }
 
