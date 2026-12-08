@@ -2071,6 +2071,11 @@ ESP32S3_ARCH = {
     # entry is somewhere in that code and moves with it, so no case on this
     # board asserts `{entry}`.
     "root_entry": 0x42100060,
+    # Root's region in the runner's own images: the `s3root` module's default
+    # (`hal/xtensa-esp32s3/rootregion`), which the kernel is compiled with.
+    # It stays fixed here, so the layout below holds for every case that
+    # places its own processes; an image `sosimage build` places has the
+    # region root's need makes.
     "root_region": (0x3FCB0000, 0x18000),
     # The child's writable segment and stack: one region above root's, in
     # DRAM, where child 0's package is linked. The region is the size of
@@ -24352,6 +24357,35 @@ def _built_from_files(arch, name):
     return None
 
 
+# The line `sosimage build` prints for a root whose region follows its need.
+PLACED_ROOT = re.compile(r"^root region=(0x[0-9a-f]+)\+(0x[0-9a-f]+)$", re.M)
+
+
+def _check_root_region(case, arch, printed):
+    """Hold a case with `expect_root_region` to the builder's line: root's
+    region begins at the board's root base, is shorter than the HAL's fixed
+    one (`arch["root_region"]`), and the first process after it begins where
+    it ends. A builder that keeps the HAL's region says no line at all."""
+    if not case.get("expect_root_region"):
+        return
+    name = case["name"]
+    found = PLACED_ROOT.search(printed)
+    if not found:
+        raise ToolError(f"{name}: the image builder printed no `root region=` "
+                        f"line: root's region does not follow its need:\n"
+                        f"{printed}")
+    base, length = int(found.group(1), 16), int(found.group(2), 16)
+    fixed_base, fixed_len = arch["root_region"]
+    if base != fixed_base or not 0 < length < fixed_len:
+        raise ToolError(f"{name}: root's region is {hex(base)}+{hex(length)}, "
+                        f"not shorter than the HAL's {hex(fixed_base)}+"
+                        f"{hex(fixed_len)}")
+    first = PLACED_PROCESS.search(printed)
+    if not first or int(first.group(2), 16) != base + length:
+        raise ToolError(f"{name}: the first process does not begin where "
+                        f"root's region ends, {hex(base + length)}:\n{printed}")
+
+
 def _build_image_file(packager, profile, arch, case, env, board=False):
     """Build the case's hand-written description, `tests/images/<file>`, its
     `image_file` for this profile, with `sosimage build`, which places every
@@ -25362,6 +25396,7 @@ def _esp32s3_module_paths(key):
             f"s3console={os.path.join(keys_dir, 'console-' + console)}",
             f"s3consolekit={os.path.join(keys_dir, 'console-common')}",
             f"s3dbias={os.path.join(s3_hal, 'dbias', 'src')}",
+            f"s3root={os.path.join(s3_hal, 'rootregion')}",
             "s3stall=" + os.path.join(
                 keys_dir, "stall-diag" if stall == "diag" else
                 "stall-on" if stall else "stall-off"),
@@ -30784,6 +30819,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "image_file": {arch["name"]: "stock_root_esp32.toml" if esp32
                            else "stock_root_s3.toml"},
             "startup_frame": True,
+            # The builder places root by its need (`root region=` line).
+            "expect_root_region": not esp32,
             "expect_out": ["{banner}",
                            # Eight rows: three image blobs, three
                            # destinations, the timer group, the pool.
@@ -32859,6 +32896,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             elf, printed = _build_image_file(
                 packager, profiles[variant(case)], variant_arch(variant(case)),
                 case, _blade_env(clang, lld), board)
+            _check_root_region(case, variant_arch(variant(case)), printed)
             found = re.search(r"^flash used=(\d+) end=(\d+)$", printed, re.M)
             if not found:
                 raise ToolError(f"{name}: the image builder did not say how "

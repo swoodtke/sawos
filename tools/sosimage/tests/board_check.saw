@@ -18,7 +18,7 @@ import sosimage.build.{build_kernel, ensure_directory}
 import sosimage.limits.{ImageLimits}
 import sosimage.kernel.{KernelFacts}
 import sosimage.imagefile.{ImageFile}
-import sosimage.product.{image_limits, key_line, keyed_profile}
+import sosimage.product.{image_limits, key_line, keyed_profile, rooted_profile}
 import sosimage.board.{LimitsSpec, NamedCount}
 import sosimage.profile.{Profile}
 import sosimage.tool.{read_text, write_lines}
@@ -114,7 +114,7 @@ func s3_args() -> String {
 }
 
 func s3_modules(clock: String) -> String {
-    "\"kcore=../../kernel/core\", \"hal=../../hal/xtensa-esp32s3/kernel\", \"xtcore=../../hal/xtensa-common/kernel\", \"s3clock=../../hal/xtensa-esp32s3/keys/{clock}\", \"s3flash=../../hal/xtensa-esp32s3/keys/flash-rom\", \"s3stall=../../hal/xtensa-esp32s3/keys/stall-off\", \"xtprof=../../hal/xtensa-common/keys/prof-off\", \"s3console=../../hal/xtensa-esp32s3/keys/console-rom\", \"s3clockkit=../../hal/xtensa-esp32s3/keys/clock-common\", \"s3flashkit=../../hal/xtensa-esp32s3/keys/flash-common\", \"s3consolekit=../../hal/xtensa-esp32s3/keys/console-common\", \"s3dbias=../../hal/xtensa-esp32s3/dbias/src\""
+    "\"kcore=../../kernel/core\", \"hal=../../hal/xtensa-esp32s3/kernel\", \"xtcore=../../hal/xtensa-common/kernel\", \"s3clock=../../hal/xtensa-esp32s3/keys/{clock}\", \"s3flash=../../hal/xtensa-esp32s3/keys/flash-rom\", \"s3stall=../../hal/xtensa-esp32s3/keys/stall-off\", \"xtprof=../../hal/xtensa-common/keys/prof-off\", \"s3console=../../hal/xtensa-esp32s3/keys/console-rom\", \"s3clockkit=../../hal/xtensa-esp32s3/keys/clock-common\", \"s3flashkit=../../hal/xtensa-esp32s3/keys/flash-common\", \"s3consolekit=../../hal/xtensa-esp32s3/keys/console-common\", \"s3dbias=../../hal/xtensa-esp32s3/dbias/src\", \"s3root=../../hal/xtensa-esp32s3/rootregion\""
 }
 
 func s3_flash(bytes: String, ibus: String, dbus: String, window: String) -> String {
@@ -350,6 +350,27 @@ func main() {
     expect_part(&s3, &s3_profile(s3_modules("clock-rom").replace("keys/flash-rom", "keys/flash-common"), layout),
                 &s3_facts, "{s3_file}: the board's keyed module s3flash is ",
                 "keys/flash-common, the directory of none of its build key's values, \"rom\", \"dio80\", \"qio80\", \"dio40\", \"qio40\"")
+
+    // Root's region module: the board names it, so a profile without it is
+    // refused; a build maps it to a directory the builder writes, whose
+    // module says where root's region ends, and the rest stay the profile's.
+    assert(s3.root_region.equals("s3root"), "the S3 board's root-region module")
+    expect(&s3, &s3_profile(s3_modules("clock-rom").replace(", \"s3root=../../hal/xtensa-esp32s3/rootregion\"", ""), layout),
+           &s3_facts, "{s3_file}: the board names the module s3root, and the profile maps no module of that name")
+    let rooted_dir = ".build/rooted-test"
+    let rooted = try! rooted_profile(&s3_profile(s3_modules("clock-rom"), layout), &s3, 0x3FCB_6C70, rooted_dir)
+    assert(rooted.module_paths.join(" ").equals(
+               s3_profile(s3_modules("clock-rom"), layout).module_paths.join(" ").replace(
+                   "s3root=../../hal/xtensa-esp32s3/rootregion", "s3root={rooted_dir}")),
+           "root-region's module mapped to the written directory")
+    assert((try! read_text("{rooted_dir}/lib.saw")).contains("public static ROOT_REGION_TOP: UInt = 0x3fcb6c70"),
+           "the module says where root's region ends")
+    match rooted_profile(&s3_profile(s3_modules("clock-rom").replace(", \"s3root=../../hal/xtensa-esp32s3/rootregion\"", ""), layout),
+                         &s3, 0x3FCB_6C70, rooted_dir) {
+        case Ok(_) -> panic("a profile with no root-region module was rooted"),
+        case Err(e) -> assert(e.message.equals("{s3_file}: internal: the profile maps no module s3root"),
+                              "the unmapped module's message: {e.message}")
+    }
 
     // An image's build keys: each it states maps its module to the value's
     // directory, and the rest stay the profile's.

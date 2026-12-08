@@ -174,11 +174,13 @@ The things most likely to surprise someone arriving here:
   and its read-only data in place at its data-window address; only its
   writable data, arena and stack are at DRAM addresses, copied or granted
   there (spec §5.6). Nothing translates, so root's writable data links at
-  `ROOT_LOAD_BASE` and a resident child's at the destination the region
-  table names, each process linked for its own slot and region by the image
-  builder through `../xtensa-common/user/user.ld`, as on riscv32; the region
-  map is in `kernel/lib.saw` above `RAM_BASE`, and the flash layout in ABI.md
-  §13. The build refuses an image not linked for its slot.
+  `ROOT_LOAD_BASE` (its region ends at the `s3root` module's
+  `ROOT_REGION_TOP`: 96 KiB in the runner's images, root's measured need in
+  an image the builder places) and a resident child's at the destination the
+  region table names, each process linked for its own slot and region by the
+  image builder through `../xtensa-common/user/user.ld`, as on riscv32; the
+  region map is in `kernel/lib.saw` above `RAM_BASE`, and the flash layout in
+  ABI.md §13. The build refuses an image not linked for its slot.
 
 The smoke's cases are in `_esp32s3_smoke` in `tools/sos_runner.py`; `--case`
 narrows it. The kernel-only ones are the gate's harness kernels of the same

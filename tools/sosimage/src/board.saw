@@ -14,6 +14,7 @@
 //!     modules = ["rv32core=../riscv32-common/kernel"]
 //!     cflags = ["-march=rv32imac_zicsr", "-mabi=ilp32"]
 //!     cores = 2                          optional: 1 when left out
+//!     root-region = "s3root"             optional: a plain module of `modules`
 //!
 //!     [emulator]
 //!     program = "qemu-system-riscv32"
@@ -149,6 +150,12 @@
 //! covers. `sosimage board` holds the three numbers to the HAL's
 //! `ICACHE_BYTES`, `ICACHE_WAYS` and `ICACHE_LINE`, and the gather's block is
 //! held to `len` and counted by set (`sosimage.hotiram`).
+//!
+//! `[board] root-region` names a module of `modules` (not a keyed one) whose
+//! `ROOT_REGION_TOP` the builder writes for each image it places: root's
+//! region then follows root's measured need, and the HAL's own number, in the
+//! module's directory, is the default the runner's images are built with. A
+//! board that states none has root's region the HAL's.
 //!
 //! `[board] cpu` is the processor sawc compiles the kernel for, held to a
 //! `-mcpu=` of `cflags` and, against the profile, to its `target_cpu` and to
@@ -553,6 +560,9 @@ public struct Board {
     /// `[board] cpu`, the processor sawc's `--target-cpu` is given, or "" for
     /// the triple's default.
     cpu: String
+    /// `[board] root-region`: the module whose `ROOT_REGION_TOP` the builder
+    /// writes for each image, or "" when root's region is the HAL's.
+    root_region: String
     program: String
     args: Vector<String>
     /// The triple's machine word, in bytes.
@@ -627,6 +637,7 @@ struct Head {
     cflags: Vector<String>
     cores: Int
     cpu: String
+    root_region: String
     placement_at: TomlPosition
 }
 
@@ -674,7 +685,8 @@ extension Board {
         try require_table(&root, "board", file)
         var head = Head(name: "", triple: "", word: 0, tier: "", hal: "", placement: "",
                         modules: Vector<String>(), cflags: Vector<String>(),
-                        cores: 1, cpu: "", placement_at: root.defined_at())
+                        cores: 1, cpu: "", root_region: "",
+                        placement_at: root.defined_at())
         if let b = root.table("board") {
             head = try read_head(&b, file)
         }
@@ -816,7 +828,8 @@ extension Board {
         return Board(file: file, dir: dir, name: head.name, triple: head.triple,
                      tier: head.tier, hal: head.hal, placement: head.placement,
                      modules: head.modules.copy(), cflags: head.cflags.copy(),
-                     cores: head.cores, cpu: head.cpu, program: program,
+                     cores: head.cores, cpu: head.cpu,
+                     root_region: head.root_region, program: program,
                      args: move args, word: word,
                      ram: ram.ranges.copy(), default_process: ram.process,
                      default_pool: ram.pool, flash: flash,
@@ -1658,7 +1671,7 @@ func read_span(f: &TomlTable, key: String, word: Int, file: String) -> Result<Sp
 /// `[board]`.
 func read_head(b: &TomlTable, file: String) -> Result<Head, BuildError> {
     let board_keys: Vector<String> = ["name", "triple", "tier", "hal", "placement",
-                                      "modules", "cflags", "cores", "cpu"]
+                                      "modules", "cflags", "cores", "cpu", "root-region"]
     try only_keys(&b, &board_keys, file, "[board]")
     let name = try text(&b, "name", file)
     try check_name(name, file, where_is(&b, "name"), "a board's name")
@@ -1714,9 +1727,32 @@ func read_head(b: &TomlTable, file: String) -> Result<Head, BuildError> {
                            "`cpu` in [board] is \"{cpu}\", and `cflags` has no `-mcpu={cpu}`: the board's C is built for the processor its Saw is")
         }
     }
+    var root_region = ""
+    if let r = try optional_text(&b, "root-region", file) {
+        root_region = r
+        var named = false
+        var k = 0
+        while k < modules.len() {
+            let module = modules.get(k) ?? ""
+            k = k + 1
+            let eq = module.index_of(61) ?? 0
+            if module.substring(0, eq).equals(r) {
+                if module.ends_with("*") {
+                    return refused(file, where_is(&b, "root-region"),
+                                   "`root-region` in [board] is \"{r}\", a keyed module: the builder writes the one module's directory, which no build key chooses")
+                }
+                named = true
+            }
+        }
+        if not named {
+            return refused(file, where_is(&b, "root-region"),
+                           "`root-region` in [board] is \"{r}\", which is no module of `modules`")
+        }
+    }
     return Head(name: name, triple: triple, word: word, tier: tier, hal: hal,
                 placement: placement, modules: move modules, cflags: move cflags,
-                cores: cores, cpu: cpu, placement_at: where_is(&b, "placement"))
+                cores: cores, cpu: cpu, root_region: root_region,
+                placement_at: where_is(&b, "placement"))
 }
 
 /// The most cores a board has: a core set is a byte, a bit per core.

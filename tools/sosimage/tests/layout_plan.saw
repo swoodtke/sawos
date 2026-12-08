@@ -8,8 +8,8 @@ import sosimage.board.{Board, Span}
 import sosimage.failure.{BuildError}
 import sosimage.flash.{LoadSegment}
 import sosimage.layout.{Ask, FlashWindows, Placement, SlotAsk, Stagger, check_child_slots, check_slot_pages,
-                        check_slots, child_slots, choose_range, first_placement, image_slots, place,
-                        process_script, ram_span, region_align, round_up}
+                        check_slots, child_slots, choose_range, first_placement, image_slots, measured_root, place,
+                        process_script, ram_span, region_align, root_trial, round_up}
 
 func at() -> TomlPosition {
     TomlPosition(line: 3, column: 1)
@@ -39,6 +39,13 @@ func refusal(r: Result<Vector<Span>, BuildError>) -> String {
 }
 
 func refusal(r: Result<Void, BuildError>) -> String {
+    match r {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func root_refusal(r: Result<Span, BuildError>) -> String {
     match r {
         case Ok(_) -> "",
         case Err(e) -> e.message
@@ -125,6 +132,20 @@ func main() {
     try! text_only.push(LoadSegment(vaddr: 0x4200_0060, memsz: 0x100, writable: false))
     expect(span_message(ram_span(&text_only, "in-place", "img")),
            "img has no segment the loader places in RAM")
+
+    // Root's region from its need: rounded and with the stack, from the HAL's
+    // base; refused past its range, and where it reaches the ROM's range.
+    let main_range = fast_default.range("main")!
+    let trial = root_trial(&main_range, 0x1000)
+    assert(trial.base == 0x1000 && trial.len == 0x10000, "root is first linked over twice the range")
+    let measured = try! measured_root(&fast_default, &main_range, 0x1000, 0x101, 16, 0x400, "i.toml", at())
+    assert(measured.base == 0x1000 && measured.len == 0x110 + 0x400, "root's region is its need and a stack")
+    let whole = try! measured_root(&fast_default, &main_range, 0x1000, 0x7C00, 16, 0x400, "i.toml", at())
+    assert(whole.base == 0x1000 && whole.len == 0x8000, "root's region may be the whole range")
+    expect(root_refusal(measured_root(&fast_default, &main_range, 0x1000, 0x7C01, 16, 0x400, "i.toml", at())),
+           "i.toml: line 3, column 1: root's region, 0x8010 bytes at 0x1000 (root's image 0x7c01 bytes, rounded up to 0x10, and a 0x400-byte stack), runs past the board's main range, which ends at 0x9000")
+    expect(root_refusal(measured_root(&fast_default, &main_range, 0x1000, 0x1_F000, 16, 0x400, "i.toml", at())),
+           "i.toml: line 3, column 1: root's region, 0x1f400 bytes at 0x1000, overlaps rom, the ROM's range, 0x20000 to 0x21000: nothing is placed there")
 
     // Regions after root's in its range, in order, each rounded and with its
     // stack; another range's from its base; a pool exactly its length.

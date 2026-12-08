@@ -13,7 +13,11 @@
 //! builder's (`place`, used by `sosimage.product`):
 //!
 //! - root's region is the HAL's (`ROOT_LOAD_BASE` to `ROOT_REGION_TOP`) and
-//!   root's slot the board's `root-slot`;
+//!   root's slot the board's `root-slot`; on a board with a `root-region`
+//!   module it is root's need instead, from `ROOT_LOAD_BASE`: measured by a
+//!   first link as a child's is, rounded up to `region_align` with the stack
+//!   added (`measured_root`), and the kernel is compiled with the module
+//!   saying where it ends;
 //! - each other process's region is the RAM its image takes, measured by a
 //!   first link (`ram_span`), rounded up to `region_align` with the stack
 //!   added; the regions follow one another in image order inside each
@@ -44,7 +48,7 @@
 //! goes, the end of the board's slot range, so it lies behind every slot
 //! whatever the image's process count.
 
-import sosimage.board.{Board, CacheSpec, Span}
+import sosimage.board.{Board, CacheSpec, RamRange, Span}
 import sosimage.failure.{BuildError}
 import sosimage.flash.{LoadSegment}
 import sosimage.hex.{hex}
@@ -173,6 +177,38 @@ public func ram_span(segments: &Vector<LoadSegment>, placement: String,
         return BuildError(message: "{what} has no segment the loader places in RAM")
     }
     return last - first
+}
+
+/// Root's region on a board whose `root-region` follows root's need: from
+/// `base`, the HAL's `ROOT_LOAD_BASE`, the `bytes` root's image measured,
+/// rounded up to `align`, with `stack` added. Refused, naming the range, when
+/// it overlaps one of the board's ROM ranges or runs past `range`, the process
+/// range root is in (the one `base` is in). `file` and `at` name the image.
+public func measured_root(board: &Board, range: &RamRange, base: UInt64, bytes: UInt64,
+                          align: UInt64, stack: UInt64, file: String,
+                          at: TomlPosition) -> Result<Span, BuildError> {
+    let len = round_up(bytes, align) + stack
+    let end = range.base + range.len
+    var i = 0
+    while i < board.ram.len() {
+        let r = board.ram.get(i)!
+        i = i + 1
+        if r.rom && base < r.base + r.len && r.base < base + len {
+            return refused(file, at, "root's region, {hex(len)} bytes at {hex(base)}, overlaps {r.name}, the ROM's range, {hex(r.base)} to {hex(r.base + r.len)}: nothing is placed there")
+        }
+    }
+    if base < range.base || base > end || len > end - base {
+        return refused(file, at, "root's region, {hex(len)} bytes at {hex(base)} (root's image {hex(bytes)} bytes, rounded up to {hex(align)}, and a {hex(stack)}-byte stack), runs past the board's {range.name} range, which ends at {hex(end)}")
+    }
+    return Span(base: base, len: len)
+}
+
+/// Where root is linked first, to be measured, on a board whose `root-region`
+/// follows root's need: from `base` for twice the length of `range`, so that
+/// a root too big for the range is measured and refused (`measured_root`)
+/// rather than failing the link. The link is discarded.
+public func root_trial(range: &RamRange, base: UInt64) -> Span {
+    Span(base: base, len: 2 * range.len)
 }
 
 /// Places each of `asks`, in order, in its range of `board`: a process's
