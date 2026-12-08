@@ -3099,7 +3099,8 @@ of the tick that needs no console (`keys/stall-diag`): each step of
 UART0's FIFO and pulses GPIO 47 that many times, and every 500th comparator
 programming toggles GPIO 14. It is for finding where a board's stop goes
 quiet; the runner's `timer_tick_diag`, `timer_tick_clock_diag` and
-`tick_cost` cases build it (`tick_cost` is README.md's board stage 7).
+`tick_cost` and `tick_stages` cases build it (README.md's board
+stages 7 and 8).
 
 A key is stated in one place. The smoke's cases give theirs in the case
 (`"clock"`, `"flash_key"`, `"console"`, `"console_stall"`, `"prof"`) or by
@@ -3833,12 +3834,10 @@ the caches: every image sets them (below).
 `kcore.prof.stamp` at a fixed point of the trap path, the pipe ops and the
 switch, behind `if hal.PROF_STAMPS`, a constant: with the key off the
 branch and everything it names fold away, and the object code, and the linked
-sections, are the shipping kernel's byte for byte. Two things keep it so. The
-call sites are appended to lines the file already had and the import takes a
-line `diag`'s import gave up, because the line of every overflow check in a
-file is compiled into the image; and `prof.saw` casts nothing a panic message
-names before the kernel's own code would, because the compiler lays out
-read-only data in the order its code first names it. Every HAL gives
+sections, are the shipping kernel's byte for byte. Two things keep it so. No
+symbol of `prof.saw` is left in such a kernel's image (`llvm-nm` shows
+none); what the stamps move in the source are the line numbers a panic or
+overflow site carries. Every HAL gives
 `PROF_STAMPS` (false but here) and `cycle_count` (CCOUNT here).
 
 A stamp stores `cycle_count` and its number in a ring and prints nothing. The
@@ -3850,6 +3849,20 @@ maximum of the rest. `prof.saw`'s header says how a trip is found and what a
 stage is. The user side of the same trips is the client's
 (`tests/ipc-profile-client`): it reads CCOUNT around each call and carries the
 server's in the reply.
+
+**The tick's stamps** are a second set in `prof.saw`, `tick_stamp` with the
+`TickStamp` points, each on a line of its own behind the same
+`if hal.PROF_STAMPS`, which folds them away with the key off. They record
+nothing until a harness kernel calls `enable_tick_stages`
+(`tests/xtensa/tick_stages.saw`), so an image profiled for
+IPC takes the flag's test at each site and its table is its own. A record
+begins at `kernel_enter`, the first Saw the trap path runs after it has saved
+the thread, and the stamps follow one tick through the lock, `ktrap`,
+`deliver_line`, `on_timer_interrupt`, `reprogram_timer`, `pick_next`, `leave`
+and `kernel_leave`. The first `TICK_SKIP` records are dropped and the next
+`TICK_KEEP` kept; the stop prints each stage's minimum, median and maximum
+over the kept records that have the first one's stamps. The runner's
+`tick_stages` case builds it (README.md's board stage 8).
 
 **The caches' mode.** Every image sets it, first thing in `clock_init`
 (`ICACHE_BYTES`, `ICACHE_WAYS` and `ICACHE_LINE` in `lib.saw`: 32 KiB, 8 ways,

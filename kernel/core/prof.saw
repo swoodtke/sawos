@@ -256,6 +256,9 @@ func gap(base: UInt, t: Int, k: Int) unsafe -> UInt {
 /// stamped.
 public func report() unsafe {
     console_stop()
+    if tick_report() {
+        return
+    }
     let uart = console()
     let held = if TAKEN > (RING_LEN as UInt) { RING_LEN as UInt } else { TAKEN }
     let base = TAKEN - held
@@ -380,4 +383,330 @@ public func report() unsafe {
     }
     write_summary(n)
     uart.write_str("\n")
+}
+
+// =============================================================================
+// Stage stamps along one timer tick
+// =============================================================================
+//
+// `tick_stamp` is `stamp`'s twin for the tick: the same `hal.PROF_STAMPS`
+// gate on every call site, and a ring of its own, so an IPC round trip's
+// table is the one it was. It records nothing until a harness kernel calls
+// `enable_tick_stages`, so a profiled image that is not measuring ticks takes
+// a flag's test at each site and nothing more.
+//
+// A record is the run of stamps that begins at a trap's `Enter`, the first
+// line of the Saw code the HAL's trap path runs after it has saved the
+// thread. The first `TICK_SKIP` records are dropped, so the caches hold the
+// path, and the next `TICK_KEEP` are kept. A record that is not the first
+// kept one's stamps is counted and left out of the figures, as a trip is in
+// `report`. Each stage is the cycles from the previous stamp, the stamp's own
+// cost included; the second stamp of the record, `Cal`, follows the first
+// with nothing between, and `Cal2` after it, so the stage of `Cal2` is the
+// cost of one stamp.
+
+/// The points a tick's stamps can name, in the order a tick meets them. Each
+/// comment says where the stamp sits in the code, not what the stage costs.
+public enum TickStamp: UInt {
+    /// `kernel_enter`, first line: the trap path has saved the thread.
+    case Enter = 1,
+    /// `kernel_enter`, right after `Enter`, with no code between.
+    case Cal = 2,
+    /// `kernel_enter`, right after `Cal`, with no code between: the stage
+    /// between the two is one stamp's cost, which `Enter`'s own bookkeeping
+    /// makes the first stage's more than.
+    case Cal2 = 3,
+    /// `kernel_enter`, after the core publishes that it runs no process.
+    case Published = 4,
+    /// `kernel_enter`, after the kernel lock is taken.
+    case Locked = 5,
+    /// `ktrap`, first line.
+    case Trap = 6,
+    /// `ktrap`, after the interrupt is counted against the thread.
+    case Counted = 7,
+    /// `deliver_line`, first line: the line is claimed.
+    case Delivery = 8,
+    /// `on_timer_interrupt`, first line.
+    case Interrupt = 9,
+    /// `on_timer_interrupt`, after the programming that was just serviced is
+    /// forgotten.
+    case Spent = 10,
+    /// `on_timer_interrupt`, after the first reading of the clock.
+    case Now = 11,
+    /// `on_timer_tick`, first line.
+    case TickIn = 12,
+    /// `on_timer_interrupt`, after `on_timer_tick`.
+    case Ticked = 13,
+    /// `on_timer_interrupt`, after the Timers are expired.
+    case ExpT = 14,
+    /// `on_timer_interrupt`, after the parked deadlines are expired.
+    case ExpP = 15,
+    /// `reprogram_timer`, after the Timer slab's scan for the earliest
+    /// deadline.
+    case ScanT = 16,
+    /// `reprogram_timer`, after the thread slab's scan.
+    case ScanP = 17,
+    /// `reprogram_timer`, after its reading of the clock.
+    case Now2 = 18,
+    /// `reprogram_timer`, after the comparator is programmed.
+    case Armed = 19,
+    /// `on_timer_interrupt`, after `reprogram_timer` returned.
+    case Reprogrammed = 20,
+    /// `deliver_line`, after the delivery and the line's completion.
+    case Delivered = 21,
+    /// `pick_next`, first line.
+    case PickBegin = 22,
+    /// `pick_next`, after the deaths the trap owed are drained.
+    case Drained = 23,
+    /// `pick_next`, after the outgoing thread is back on its ready list and
+    /// its floating-point state is saved.
+    case Saved = 24,
+    /// `pick_next`, after the next thread is taken off the ready lists.
+    case Taken = 25,
+    /// `switch_to`, after the thread is installed.
+    case Switched = 26,
+    /// `leave`, first line: `pick_next` has chosen.
+    case Picked = 27,
+    /// `leave`, the last line: the frame to resume is chosen.
+    case Left = 28,
+    /// `kernel_leave`, after the core publishes the process it runs.
+    case Unpublished = 29,
+    /// `kernel_leave`, after the kernel lock is given back: the last Saw line
+    /// before the trap path restores the thread.
+    case Released = 30,
+}
+
+extension TickStamp {
+    /// The stamp's name as the report prints it.
+    func name(&self) -> String {
+        match self {
+            case Enter -> "Enter",
+            case Cal -> "Cal",
+            case Cal2 -> "Cal2",
+            case Published -> "Published",
+            case Locked -> "Locked",
+            case Trap -> "Trap",
+            case Counted -> "Counted",
+            case Delivery -> "Delivery",
+            case Interrupt -> "Interrupt",
+            case Spent -> "Spent",
+            case Now -> "Now",
+            case TickIn -> "TickIn",
+            case Ticked -> "Ticked",
+            case ExpT -> "ExpT",
+            case ExpP -> "ExpP",
+            case ScanT -> "ScanT",
+            case ScanP -> "ScanP",
+            case Now2 -> "Now2",
+            case Armed -> "Armed",
+            case Reprogrammed -> "Reprogrammed",
+            case Delivered -> "Delivered",
+            case PickBegin -> "PickBegin",
+            case Drained -> "Drained",
+            case Saved -> "Saved",
+            case Taken -> "Taken",
+            case Switched -> "Switched",
+            case Picked -> "Picked",
+            case Left -> "Left",
+            case Unpublished -> "Unpublished",
+            case Released -> "Released",
+        }
+    }
+}
+
+/// Records dropped before the first one kept, and the most kept. The ring
+/// holds them with room to spare for the stamps in a record; its length and
+/// the start table's are not ones the kernel's other arrays have, for
+/// `RING_LEN`'s reason.
+static TICK_SKIP: UInt = 64
+static TICK_KEEP: Int = 100
+static TICK_RING: Int = 3011
+
+/// The cycle counter at each stamp, which stamp it was, and where each record
+/// begins (one more than are kept, the last being where the final one ends).
+unsafe static var TICK_AT: [UInt32; TICK_RING] = [0; TICK_RING]
+unsafe static var TICK_WHICH: [UInt8; TICK_RING] = [0; TICK_RING]
+unsafe static var TICK_START: [UInt32; 101] = [0; 101]
+
+/// Whether a harness kernel asked for the stamps, the traps seen, the records
+/// begun, the stamps taken, whether the open record takes stamps, whether the
+/// ring is closed, and whether it closed for lack of room. Global state on
+/// `stamp`'s serialization argument.
+unsafe static var TICK_ENABLED: Bool = false
+unsafe static var TICK_SEEN: UInt = 0
+unsafe static var TICK_RECORDS: Int = 0
+unsafe static var TICK_TAKEN: Int = 0
+unsafe static var TICK_OPEN: Bool = false
+unsafe static var TICK_DONE: Bool = false
+unsafe static var TICK_FULL: Bool = false
+
+/// Turn the tick stamps on. A harness kernel that measures the tick calls it
+/// before it arms the tick.
+public func enable_tick_stages() unsafe {
+    TICK_ENABLED = true
+}
+
+/// Record that a tick reached `point`.
+public func tick_stamp(point: TickStamp) unsafe {
+    if not TICK_ENABLED || TICK_DONE {
+        return
+    }
+    let at = hal.cycle_count()
+    let raw = point as UInt
+    if raw == (TickStamp.Enter as UInt) {
+        TICK_SEEN = TICK_SEEN + 1
+        if TICK_SEEN <= TICK_SKIP {
+            return
+        }
+        TICK_START[TICK_RECORDS] = UInt32.from(truncating: TICK_TAKEN)
+        TICK_RECORDS += 1
+        TICK_OPEN = true
+        if TICK_RECORDS > TICK_KEEP {
+            TICK_OPEN = false
+            TICK_DONE = true
+            return
+        }
+    }
+    if not TICK_OPEN {
+        return
+    }
+    if TICK_TAKEN >= TICK_RING {
+        TICK_OPEN = false
+        TICK_DONE = true
+        TICK_FULL = true
+        return
+    }
+    TICK_AT[TICK_TAKEN] = at
+    TICK_WHICH[TICK_TAKEN] = UInt8.from(truncating: raw)
+    TICK_TAKEN += 1
+}
+
+/// The warm records' values for one stage, and the ones the report sorts.
+unsafe static var TICK_VALUES: [UInt32; 100] = [0; 100]
+
+/// Sort the first `n` of `TICK_VALUES`, smallest first.
+func sort_tick_values(n: Int) unsafe {
+    var i = 1
+    while i < n {
+        let v = TICK_VALUES[i]
+        var j = i
+        while j > 0 && TICK_VALUES[j - 1] > v {
+            TICK_VALUES[j] = TICK_VALUES[j - 1]
+            j -= 1
+        }
+        TICK_VALUES[j] = v
+        i += 1
+    }
+}
+
+/// Write the minimum, median and maximum of the first `n` of `TICK_VALUES`.
+func write_tick_summary(n: Int) unsafe {
+    if n == 0 {
+        hal.console_byte(32)
+        hal.console_byte(45)
+        return
+    }
+    sort_tick_values(n)
+    write_field(TICK_VALUES[0] as UInt)
+    write_field(TICK_VALUES[n / 2] as UInt)
+    write_field(TICK_VALUES[n - 1] as UInt)
+}
+
+/// The tick report: each stage's cycles over the kept records that have the
+/// reference's stamps, printed once at the clean stop. Answers whether the
+/// stamps were asked for, so the stop prints no round trip's table in its
+/// place.
+func tick_report() unsafe -> Bool {
+    if not TICK_ENABLED {
+        return false
+    }
+    let uart = console()
+    var recs = TICK_KEEP
+    if not TICK_DONE {
+        recs = TICK_RECORDS
+        TICK_START[recs] = UInt32.from(truncating: TICK_TAKEN)
+        recs -= 1
+    }
+    if recs <= 0 {
+        uart.write_str("SOS tickstages: too few ticks\n")
+        return true
+    }
+    let first = TICK_START[0] as UInt
+    let len = Int.from(truncating: (TICK_START[1] as UInt) - first)
+
+    // The records with the reference's stamps, in order.
+    var odd: UInt = 0
+    var same: [UInt8; 100] = [1; 100]
+    var r = 0
+    while r < recs {
+        let at = Int.from(truncating: TICK_START[r] as UInt)
+        var ok = Int.from(truncating: (TICK_START[r + 1] as UInt)) - at == len
+        var k = 0
+        while ok && k < len {
+            if TICK_WHICH[at + k] != TICK_WHICH[Int.from(truncating: first) + k] {
+                ok = false
+            }
+            k += 1
+        }
+        if not ok {
+            odd += 1
+            same[r] = 0
+        }
+        r += 1
+    }
+
+    uart.write_str("SOS tickstages: ticks=")
+    write_dec(recs as UInt)
+    uart.write_str(" skipped=")
+    write_dec(TICK_SKIP)
+    uart.write_str(" stamps=")
+    write_dec(len as UInt)
+    uart.write_str(" odd=")
+    write_dec(odd)
+    if TICK_FULL {
+        uart.write_str(" ring=full")
+    }
+    uart.write_str("\nSOS tickstages: stage: min med max (cycles since the previous stamp)\n")
+
+    var k = 1
+    while k < len {
+        uart.write_str("SOS tickstages: ")
+        write_dec(k as UInt)
+        hal.console_byte(32)
+        let id = TICK_WHICH[Int.from(truncating: first) + k] as UInt
+        if let s = TickStamp.from(raw: id) {
+            uart.write_str(s.name())
+        } else {
+            uart.write_str("?")
+        }
+        uart.write_str(":")
+        var n = 0
+        r = 0
+        while r < recs {
+            if same[r] != 0 {
+                let at = Int.from(truncating: TICK_START[r] as UInt) + k
+                TICK_VALUES[n] = TICK_AT[at] &- TICK_AT[at - 1]
+                n += 1
+            }
+            r += 1
+        }
+        write_tick_summary(n)
+        uart.write_str("\n")
+        k += 1
+    }
+
+    uart.write_str("SOS tickstages: total:")
+    var n = 0
+    r = 0
+    while r < recs {
+        if same[r] != 0 {
+            let at = Int.from(truncating: TICK_START[r] as UInt)
+            TICK_VALUES[n] = TICK_AT[at + len - 1] &- TICK_AT[at]
+            n += 1
+        }
+        r += 1
+    }
+    write_tick_summary(n)
+    uart.write_str("\n")
+    true
 }

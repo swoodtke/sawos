@@ -1,0 +1,345 @@
+// Where one timer tick's cycles go, under the kernel a board image is:
+// `tick_cost.saw`'s kernel with the kernel's tick stamps turned on
+// (`kcore.prof`), so the clean stop prints each stage of a tick, from the
+// trap's first Saw line to the last, as the minimum, median and maximum of
+// the cycles CCOUNT counted over the ticks after a warm-up. The payload is
+// `payload_tickcost.S`, which prints the whole gap a tick makes in the loop it
+// interrupts. That line's ticks come after the recorded ones and carry no
+// stamps, so the asm of the trap path costs its `med` less the table's
+// `total` with the stamps taken out, `total - (stamps - 1) * Cal2`.
+//
+// Before the tick is armed the kernel times the HAL's clock and comparator
+// calls, the 64-bit division by 125 that the nanosecond to counter-unit
+// conversion makes (`hal`'s `ns_to_units`) and two conversions without it,
+// each the minimum and median of BENCH_N calls after a warm-up, with the cost
+// of reading CCOUNT around a call (`empty`) to take off. Each replacement is
+// checked against the division it replaces over CHECK_N values and the edges
+// of the range, and the line says how many answers differed.
+//
+// The hot key is the image's own, as `tick_cost`'s is.
+
+import kcore.{console, align_up, start_process, start_tick,
+    enable_tick_stages}
+import hal
+import imgformat.{SegFlag}
+import sosabi.{NO_USER_STACK}
+
+/// The payload never touches memory, so it needs no stack region — one grant is
+/// the whole address space it is allowed to see.
+static PAYLOAD_REGION: UInt = 0
+
+/// A millisecond. Short enough that the payload's spin covers several ticks on
+/// any machine this runs on, long enough that the ticks are not the workload.
+static TICK_PERIOD_US: UInt = 1000
+
+/// Calls timed per item, the calls before them that are not, and the values
+/// the replacement conversions are checked on.
+static BENCH_N: Int = 64
+static BENCH_WARM: Int = 8
+static CHECK_N: Int = 20000
+
+/// The conversion the HAL makes from nanoseconds to counter units at 16 MHz
+/// (62.5 ns a unit): a deadline rounds up, as `hal`'s `ns_to_units` does, and
+/// "never" saturates.
+static NS_PER_UNIT_NUM: UInt64 = 125
+static NS_PER_UNIT_DEN: UInt64 = 2
+
+/// floor(2^64 / 125): the reciprocal the multiplying conversion uses.
+static RECIP_125: UInt64 = 147573952589676412
+
+/// The generator's state, what the timed calls leave so none is dropped as
+/// dead, and the samples of one item.
+unsafe static var STATE: UInt64 = 0x9E37_79B9_7F4A_7C15
+unsafe static var SINK: UInt64 = 0
+unsafe static var SAMPLES: [UInt32; 64] = [0; 64]
+
+/// Where a timed value is stored and read back around the call that reads
+/// CCOUNT, which the compiler cannot see through: it knows nothing of the
+/// value's range, so a division of it is the division the HAL's is.
+unsafe static var OPAQUE: UInt64 = 0
+
+/// The next value of a 64-bit linear congruential generator.
+func next_state() unsafe -> UInt64 {
+    STATE = STATE &* 6364136223846793005 &+ 1442695040888963407
+    STATE
+}
+
+/// A time in nanoseconds a counter reads in its first hours: under 2^43.
+func next_ns() unsafe -> UInt64 {
+    next_state() >> 21
+}
+
+/// A time in nanoseconds of any of 63 bits.
+func next_ns_wide() unsafe -> UInt64 {
+    next_state() >> 1
+}
+
+/// `hal`'s conversion, copied: a deadline rounded up to a whole unit.
+func ns_to_units_div(ns: UInt64) -> UInt64 {
+    if ns > (UInt64.max - (NS_PER_UNIT_NUM - 1)) / NS_PER_UNIT_DEN {
+        return UInt64.max / NS_PER_UNIT_NUM * NS_PER_UNIT_DEN
+    }
+    (ns * NS_PER_UNIT_DEN + NS_PER_UNIT_NUM - 1) / NS_PER_UNIT_NUM
+}
+
+/// The high 64 bits of the 128-bit product of `a` and `b`, from four 32-bit
+/// partial products.
+func mulhi(a: UInt64, b: UInt64) -> UInt64 {
+    let mask: UInt64 = 0xFFFF_FFFF
+    let a0 = a & mask
+    let a1 = a >> 32
+    let b0 = b & mask
+    let b1 = b >> 32
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let mid = ((a0 * b0) >> 32) + (p01 & mask) + (p10 & mask)
+    (a1 * b1) + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+}
+
+/// x / 125 with the reciprocal: its high product is at most two under, and
+/// the remainder says how many to add back.
+func div125_recip(x: UInt64) -> UInt64 {
+    var q = mulhi(x, RECIP_125)
+    var r = x - q * NS_PER_UNIT_NUM
+    while r >= NS_PER_UNIT_NUM {
+        q += 1
+        r -= NS_PER_UNIT_NUM
+    }
+    q
+}
+
+/// x / 125 by schoolbook division in base 2^16: each step divides a number
+/// under 125 * 2^16 by 125, which the core's 32-bit divide does, so no 64-bit
+/// division is made.
+func div125_limbs(x: UInt64) -> UInt64 {
+    let d: UInt32 = 125
+    var rem: UInt32 = 0
+    var q: UInt64 = 0
+    var shift = 48
+    while shift >= 0 {
+        let digit = UInt32.from(truncating: (x >> shift) & 0xFFFF)
+        let cur = (rem << 16) | digit
+        q = (q << 16) | ((cur / d) as UInt64)
+        rem = cur % d
+        shift -= 16
+    }
+    q
+}
+
+/// `ns_to_units_div` with the reciprocal for the division.
+func ns_to_units_recip(ns: UInt64) -> UInt64 {
+    if ns > (UInt64.max - (NS_PER_UNIT_NUM - 1)) / NS_PER_UNIT_DEN {
+        return UInt64.max / NS_PER_UNIT_NUM * NS_PER_UNIT_DEN
+    }
+    div125_recip(ns * NS_PER_UNIT_DEN + NS_PER_UNIT_NUM - 1)
+}
+
+/// `ns_to_units_div` with the base-2^16 division.
+func ns_to_units_limbs(ns: UInt64) -> UInt64 {
+    if ns > (UInt64.max - (NS_PER_UNIT_NUM - 1)) / NS_PER_UNIT_DEN {
+        return UInt64.max / NS_PER_UNIT_NUM * NS_PER_UNIT_DEN
+    }
+    div125_limbs(ns * NS_PER_UNIT_DEN + NS_PER_UNIT_NUM - 1)
+}
+
+/// Sort the first BENCH_N of `SAMPLES`, smallest first, and print the item's
+/// name, minimum and median.
+func report_item(name: String) unsafe {
+    var i = 1
+    while i < BENCH_N {
+        let v = SAMPLES[i]
+        var j = i
+        while j > 0 && SAMPLES[j - 1] > v {
+            SAMPLES[j] = SAMPLES[j - 1]
+            j -= 1
+        }
+        SAMPLES[j] = v
+        i += 1
+    }
+    let uart = console()
+    uart.write_str("SOS tickbench: ")
+    uart.write_str(name)
+    uart.write_str(" min=")
+    uart.write_dec(SAMPLES[0] as UInt)
+    uart.write_str(" med=")
+    uart.write_dec(SAMPLES[BENCH_N / 2] as UInt)
+    uart.write_str("\n")
+}
+
+/// Time each of the items BENCH_N times and print them.
+func bench() unsafe {
+    var i = 0
+    while i < BENCH_N + BENCH_WARM {
+        let a = hal.cycle_count()
+        let b = hal.cycle_count()
+        if i >= BENCH_WARM {
+            SAMPLES[i - BENCH_WARM] = b &- a
+        }
+        i += 1
+    }
+    report_item("empty")
+
+    i = 0
+    while i < BENCH_N + BENCH_WARM {
+        let a = hal.cycle_count()
+        let t = hal.timer_now_ns()
+        SINK = SINK &+ t
+        let b = hal.cycle_count()
+        if i >= BENCH_WARM {
+            SAMPLES[i - BENCH_WARM] = b &- a
+        }
+        i += 1
+    }
+    report_item("timer_now_ns")
+
+    i = 0
+    while i < BENCH_N + BENCH_WARM {
+        let at = hal.timer_now_ns() + 1_000_000_000
+        let a = hal.cycle_count()
+        hal.timer_set_deadline_ns(at)
+        let b = hal.cycle_count()
+        if i >= BENCH_WARM {
+            SAMPLES[i - BENCH_WARM] = b &- a
+        }
+        i += 1
+    }
+    report_item("timer_set_deadline_ns")
+
+    i = 0
+    while i < BENCH_N + BENCH_WARM {
+        OPAQUE = next_ns()
+        let a = hal.cycle_count()
+        let x = OPAQUE
+        let q = x / 125
+        SINK = SINK &+ q
+        let b = hal.cycle_count()
+        if i >= BENCH_WARM {
+            SAMPLES[i - BENCH_WARM] = b &- a
+        }
+        i += 1
+    }
+    report_item("div_by_125")
+
+    i = 0
+    while i < BENCH_N + BENCH_WARM {
+        OPAQUE = next_ns_wide()
+        let a = hal.cycle_count()
+        let x = OPAQUE
+        let q = x / 125
+        SINK = SINK &+ q
+        let b = hal.cycle_count()
+        if i >= BENCH_WARM {
+            SAMPLES[i - BENCH_WARM] = b &- a
+        }
+        i += 1
+    }
+    report_item("div_by_125_wide")
+
+    i = 0
+    while i < BENCH_N + BENCH_WARM {
+        OPAQUE = next_ns()
+        let a = hal.cycle_count()
+        let x = OPAQUE
+        let q = ns_to_units_div(x)
+        SINK = SINK &+ q
+        let b = hal.cycle_count()
+        if i >= BENCH_WARM {
+            SAMPLES[i - BENCH_WARM] = b &- a
+        }
+        i += 1
+    }
+    report_item("ns_to_units")
+
+    i = 0
+    while i < BENCH_N + BENCH_WARM {
+        OPAQUE = next_ns()
+        let a = hal.cycle_count()
+        let x = OPAQUE
+        let q = ns_to_units_recip(x)
+        SINK = SINK &+ q
+        let b = hal.cycle_count()
+        if i >= BENCH_WARM {
+            SAMPLES[i - BENCH_WARM] = b &- a
+        }
+        i += 1
+    }
+    report_item("ns_to_units_recip")
+
+    i = 0
+    while i < BENCH_N + BENCH_WARM {
+        OPAQUE = next_ns()
+        let a = hal.cycle_count()
+        let x = OPAQUE
+        let q = ns_to_units_limbs(x)
+        SINK = SINK &+ q
+        let b = hal.cycle_count()
+        if i >= BENCH_WARM {
+            SAMPLES[i - BENCH_WARM] = b &- a
+        }
+        i += 1
+    }
+    report_item("ns_to_units_limbs")
+
+    // Each replacement against the division, over the generator's values and
+    // the edges of the range.
+    var differ: UInt = 0
+    i = 0
+    while i < CHECK_N {
+        let x = next_state() >> ((i % 4) * 16)
+        let want = ns_to_units_div(x)
+        if ns_to_units_recip(x) != want {
+            differ += 1
+        }
+        if ns_to_units_limbs(x) != want {
+            differ += 1
+        }
+        i += 1
+    }
+    let edges: [UInt64; 12] = [0, 1, 62, 63, 124, 125, 0xFFFF_FFFF,
+                               0x1_0000_0000, 0x7FFF_FFFF_FFFF_FFFF,
+                               (UInt64.max - 124) / 2,
+                               (UInt64.max - 124) / 2 + 1, UInt64.max]
+    i = 0
+    while i < 12 {
+        let want = ns_to_units_div(edges[i])
+        if ns_to_units_recip(edges[i]) != want {
+            differ += 1
+        }
+        if ns_to_units_limbs(edges[i]) != want {
+            differ += 1
+        }
+        i += 1
+    }
+    let uart = console()
+    uart.write_str("SOS tickbench: check n=")
+    uart.write_dec((CHECK_N + 12) as UInt)
+    uart.write_str(" differ=")
+    uart.write_dec(differ)
+    uart.write_str("\n")
+}
+
+@export("kmain")
+func kmain() {
+    hal.clock_init()
+    let uart = console()
+    uart.write_str("SOS M2: timer bring-up on ")
+    uart.write_str(hal.arch_name())
+    uart.write_str("\n")
+
+    hal.intc_init()
+    bench()
+    enable_tick_stages()
+    start_tick(TICK_PERIOD_US)
+    uart.write_str("SOS M2: timer armed\n")
+
+    let base = hal.payload_start()
+    let top = align_up(hal.payload_end(), hal.PROT_GRAIN)
+
+    hal.prot_reset()
+    hal.prot_region(PAYLOAD_REGION, base, top,
+                    (SegFlag.Read as UInt8) | (SegFlag.Execute as UInt8))
+    hal.prot_commit()
+
+    uart.write_str("SOS M2: entering U-mode\n")
+    start_process(base, NO_USER_STACK, top)
+}

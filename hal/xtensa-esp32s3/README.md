@@ -574,6 +574,59 @@ each.
      taken while the payload sorted and printed, so it is at least n plus
      the warm-up.
 
+8. **`tick_stages`**: where one tick's cycles go
+   (`--emit-flash tick_stages --clock KEY --flash KEY`, and `--hot VALUE`). It
+   is stage 7's kernel and payload built with the `stamps` profile key and the
+   kernel's tick stamps turned on (`kcore.prof`, ABI.md §14j), so the clean
+   stop prints a table of the stages of a tick, and `tick_cost`'s line stays
+   the whole gap one tick makes in the loop. Before the tick is armed the
+   kernel times a few calls (`SOS tickbench:`), CCOUNT cycles with the cost of
+   reading CCOUNT (`empty`) to take off:
+
+   ```
+   SOS tickbench: <item> min=<n> med=<n>
+   SOS tickbench: check n=<n> differ=<n>
+   SOS tickcost: n=000007d0 min=<h> med=<h> ...
+   SOS tickstages: ticks=<n> skipped=<n> stamps=<n> odd=<n>
+   SOS tickstages: stage: min med max (cycles since the previous stamp)
+   SOS tickstages: <k> <stamp>: <min> <med> <max>
+   SOS tickstages: total: <min> <med> <max>
+   D1 f=<n> t=<ms> b=<ticks>
+   ...
+   SOS-S3: halt pass
+   ```
+
+   Every number but `tickcost`'s is decimal. Read it as:
+   - each `tickstages` row is the cycles from the previous stamp to the one
+     it names (`TickStamp`'s comments in `kernel/core/prof.saw` say where each
+     stamp sits). A row holds one stamp's own cost, which `Cal2`'s row is, so
+     the work between two stamps is the row less `Cal2`. `total` runs from
+     the first stamp to the last, the trap path's asm outside it. The two
+     lines measure different ticks: `total` the recorded ones, each carrying
+     its stamps, and `tickcost` the later ones, whose sites only test the
+     flag. So the asm's cost is `tickcost`'s `med` less `total`'s with the
+     stamps taken out, `total - (stamps - 1) * Cal2`, and it still holds the
+     sites' flag tests. An image built with stamps costs more per tick even
+     with recording off, so the stages' shares carry over to a default
+     kernel and their absolute figures don't.
+   - the ticks are the kernel's, one thread and the slabs at their floors:
+     the four scans over the Timer and thread slabs (`ExpT`, `ExpP`,
+     `ScanT`, `ScanP`) grow with the slabs' capacities.
+   - `tickbench` items are minimums and medians of 64 calls after a warm-up:
+     `timer_now_ns` and `timer_set_deadline_ns` are the HAL's own;
+     `div_by_125` (and `_wide`, on values of 63 bits) and `ns_to_units` are
+     the 64-bit division the comparator's conversion makes and the conversion
+     as the HAL writes it; `ns_to_units_recip` and `ns_to_units_limbs` are
+     conversions without the 64-bit division (a reciprocal's high product,
+     and base-2^16 division by the core's 32-bit divide), and `check` says
+     how many of their answers differed from the division's.
+   - under the emulator the case runs on the instruction-counted clock, where
+     CCOUNT counts 1.28 to an instruction (§14j), so a row is instructions
+     and the cache's stalls are not in it. The row `Armed` is the exception:
+     the emulator's model of SYSTIMER advances the virtual clock when a
+     comparator is programmed a short way ahead, so its median is the
+     emulator's and its minimum is the instructions.
+
 ### Interrupt latency, the inversion shape, and the windowed and FP cases
 
 One command builds every image of this stage, each at its own keys, with a

@@ -26392,7 +26392,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         hot = case.get("hot")
         if hot is None and os.path.basename(case.get("src", "")) not in (
                 "main.saw", "stack_peak.saw", "psram_stress.saw",
-                "tick_cost.saw"):
+                "tick_cost.saw", "tick_stages.saw"):
             hot = "none"
         return (case.get("clock", default_clock), case.get("console_stall") or False,
                 bool(case.get("psram_fault")), case.get("board") == "r8",
@@ -27310,6 +27310,43 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_out": [rom, "SOS M2: timer armed",
                            "SOS M2: entering U-mode",
                            "SOS tickcost: n=000007d0 min=",
+                           "D1 f=", "D2 f=", "D3 f=", halt_pass, "D4 f="],
+            "expect_clean_exit": True,
+        },
+        {
+            # Where one tick's cycles go, for a board
+            # (`--emit-flash tick_stages`, at each clock, flash and hot key):
+            # `tick_cost`'s kernel and payload, built with the `stamps`
+            # profile key and `kcore.prof`'s tick stamps turned on, so each
+            # of the 30 stamps along a tick (`TickStamp`) is a CCOUNT reading
+            # and the stop prints each stage's minimum, median and maximum
+            # over the ticks after a warm-up. On the emulator the case runs
+            # on the instruction-counted clock, where the figures are
+            # instructions at 1.28 CCOUNT counts each (hal/xtensa-esp32s3/
+            # ABI.md §14j). The numbers are printed and not asserted.
+            "name": "tick_stages",
+            "src": os.path.join(board_tests, "tick_stages.saw"),
+            "asm": "payload_tickcost.S",
+            "console_stall": "diag",
+            "prof": "stamps",
+            "icount": True,
+            "expect_out": [rom, "SOS tickbench: empty min=",
+                           "SOS tickbench: timer_now_ns min=",
+                           "SOS tickbench: timer_set_deadline_ns min=",
+                           "SOS tickbench: div_by_125 min=",
+                           "SOS tickbench: div_by_125_wide min=",
+                           "SOS tickbench: ns_to_units min=",
+                           "SOS tickbench: ns_to_units_recip min=",
+                           "SOS tickbench: ns_to_units_limbs min=",
+                           "SOS tickbench: check n=20012 differ=0",
+                           "SOS M2: timer armed",
+                           "SOS M2: entering U-mode",
+                           "SOS tickcost: n=000007d0 min=",
+                           "SOS tickstages: ticks=",
+                           "SOS tickstages: stage: min med max",
+                           "SOS tickstages: 2 Cal2:",
+                           "SOS tickstages: 29 Released:",
+                           "SOS tickstages: total:",
                            "D1 f=", "D2 f=", "D3 f=", halt_pass, "D4 f="],
             "expect_clean_exit": True,
         },
