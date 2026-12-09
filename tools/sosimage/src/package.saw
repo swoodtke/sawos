@@ -271,6 +271,74 @@ public func manifest_script(dir: String, triple: String) -> Result<String, Build
     }
 }
 
+/// The `target-cpu` the `Saw.toml` in `dir` states for `triple`, from
+/// `[sos.TRIPLE]` or else `[sos]`, or "" when it states none.
+public func manifest_cpu(dir: String, triple: String) -> Result<String, BuildError> {
+    return try manifest_key(dir, triple, "target-cpu")
+}
+
+/// The `target-features` the `Saw.toml` in `dir` states for `triple`, found
+/// as `manifest_cpu` finds the CPU, or "" when it states none.
+public func manifest_features(dir: String, triple: String) -> Result<String, BuildError> {
+    return try manifest_key(dir, triple, "target-features")
+}
+
+func manifest_key(dir: String, triple: String, key: String) -> Result<String, BuildError> {
+    let manifest = "{dir}/Saw.toml"
+    let doc = try TomlDoc.parse(try read_text(manifest)) catch {
+        return BuildError(message: "{manifest}: {error}")
+    }
+    borrow let root = doc.root() {
+        if let sos = root.table("sos") {
+            if let target = sos.table(triple) {
+                if let cpu = try target.optional_string(key) catch {
+                    return BuildError(message: "{manifest}: {error}")
+                } {
+                    return cpu
+                }
+            }
+            if let cpu = try sos.optional_string(key) catch {
+                return BuildError(message: "{manifest}: {error}")
+            } {
+                return cpu
+            }
+        }
+        return ""
+    }
+}
+
+/// The words Blade's `build` is given to build a process for the profile's
+/// processor: `--target-cpu` and `--target-features` when the profile states a
+/// `target_cpu` (Blade's flags replace the manifest's keys, so the board's CPU
+/// is what the process is built for), and none for a profile with no
+/// processor. `stated` is the CPU the process's manifest states ("" for none);
+/// one that is not the profile's is refused, naming both, since a process
+/// built for another board's core is what the flag exists to prevent.
+/// `own_features` is the manifest's `target-features`: the flag replaces them,
+/// so they go first in the list and the profile's last, which wins where the
+/// two name one feature (a windowed process keeps `+windowed`).
+public func process_cpu_args(profile: &Profile, name: String, stated: String,
+                             own_features: String) -> Result<Vector<String>, BuildError> {
+    var argv = Vector<String>()
+    if profile.target_cpu.is_empty() {
+        return move argv
+    }
+    if not stated.is_empty() && not stated.equals(profile.target_cpu) {
+        return BuildError(message: "the process {name}'s Saw.toml states target-cpu `{stated}`, and the board it is built for is the profile's `{profile.target_cpu}`")
+    }
+    try! argv.push("--target-cpu")
+    try! argv.push(profile.target_cpu)
+    if not profile.features.is_empty() {
+        try! argv.push("--target-features")
+        if own_features.is_empty() {
+            try! argv.push(profile.features)
+        } else {
+            try! argv.push("{own_features},{profile.features}")
+        }
+    }
+    return move argv
+}
+
 /// `path`, which exists, as an absolute path with no `.` or `..` in it.
 public func absolute(path: String, what: String) -> Result<String, BuildError> {
     let p = try Path(s: path).canonical() catch {
@@ -465,6 +533,13 @@ public func build_process(profile: &Profile, name: String, package: String, out:
     try! argv.push(script)
     try! argv.push("--out-dir")
     try! argv.push(blade_out)
+    let cpu_args = try process_cpu_args(&profile, name, try manifest_cpu(dir, profile.triple),
+                                      try manifest_features(dir, profile.triple))
+    var c = 0
+    while c < cpu_args.len() {
+        try! argv.push(cpu_args.get(c) ?? "")
+        c = c + 1
+    }
     var m = 0
     while m < extras.modules.len() {
         let module = extras.modules.get(m)!

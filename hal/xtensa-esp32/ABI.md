@@ -556,9 +556,13 @@ feature off (`-dfpaccel` in `board.toml`'s `cflags` and in the profile's
 by disassembly: no `rur` or `wur` of the three registers on either board, and
 on the ESP32 no PIE (`ee.*`) instruction, which its core lacks. A
 hand-encoded DFP-assist opcode is outside what the check holds, as any other
-hand-made instruction is on the Flat tier. Processes are built for the
-triple's default CPU, the S3's, until Blade takes a CPU on its command line;
-the check is what holds their code to this core.
+hand-made instruction is on the Flat tier. Processes are built for this
+core too: the image builder gives Blade the profile's `--target-cpu esp32` and
+`--target-features -dfpaccel`, which replace the manifest's CPU and follow the
+manifest's own features (a windowed package keeps `+windowed`), and refuses a
+manifest whose own `target-cpu` is another; the runner shows the CPU reached
+the compiler from the IR Blade leaves beside each process image. The
+disassembly check stays as the guard on the code.
 
 ## 4. The console: UART0
 

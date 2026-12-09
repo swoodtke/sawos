@@ -1880,6 +1880,8 @@ E32_SMOKE = [
     "grant_past_image", "rodata_in_ibus", "code_in_dbus", "slot_mismatch",
     "too_many_processes", "slots_exceed_range", "child_beyond_range",
     "flash_region", "image_rows_held_flash",
+    # a process whose manifest names another CPU than the board's
+    "process_cpu_contradiction",
     # this board's own: the boot's flash map read back from both tables, the
     # builder's refusals of an esptool image, and the hot path filling IRAM
     "mmu_map", "esptool_refused", "iram_full",
@@ -2399,8 +2401,9 @@ ESP32S3_R8_ARCH = dict(
 # turns off the DFP-assist state the trap frame does not hold, in the C flags
 # and in sawc's features, so nothing the tree compiles can reach it
 # (`_check_xtensa_kernel_isa` holds the linked kernel to it). A process
-# package is built for the triple's default CPU until Blade takes a CPU on its
-# command line, and the same check holds each image of one to the same ISA.
+# package is built with the same CPU and features (`sosimage` passes them to
+# Blade; `_check_xtensa_process_cpu` shows they arrived), and the disassembly
+# check holds each image of one to the same ISA.
 ESP32_ARCH = {
     "name": "xtensa-esp32",
     "triple": "xtensa-esp-unknown-elf",
@@ -23623,6 +23626,31 @@ def _check_xtensa_process_isa(elf, clang, name, esp32):
                         f"save:\n{shown}")
 
 
+def _check_xtensa_process_cpu(elf, name):
+    """A process image built for the ESP32 carries the ESP32's CPU: the LLVM
+    IR Blade leaves beside the ELF (`PKG.o.ll`) gives every function of the
+    Saw half `"target-cpu"="esp32"` and the profile's features (`-dfpaccel`),
+    and nothing else. The disassembly check above is the guard that holds the
+    code to the core; this one shows the CPU reached the compiler, which a
+    program that happens to use no instruction the two CPUs differ in cannot."""
+    ll = os.path.splitext(elf)[0] + ".o.ll"
+    if not os.path.exists(ll):
+        raise ToolError(f"{name}: {os.path.basename(elf)} has no {ll} to show "
+                        "which CPU its Saw half was built for")
+    with open(ll, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    cpus = set(re.findall(r'"target-cpu"="([^"]*)"', text))
+    if cpus != {ESP32_ARCH["target_cpu"]}:
+        raise ToolError(f"{name}: {os.path.basename(elf)}'s Saw half was built "
+                        f"for CPU {sorted(cpus) or 'none stated'}, and the "
+                        f"board's is {ESP32_ARCH['target_cpu']}")
+    for feature in re.findall(r'"target-features"="([^"]*)"', text):
+        if "-dfpaccel" not in feature.split(","):
+            raise ToolError(f"{name}: {os.path.basename(elf)}'s Saw half was "
+                            f"built with features {feature!r}, without "
+                            f"{ESP32_ARCH['features']}")
+
+
 # The start-up of a program written with `main` (`rt/main`), from its image:
 # `_start`'s frame stays on the main thread's stack for the process's whole
 # life, under everything `main` does, so it must hold no copy of the boot
@@ -25701,6 +25729,10 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
     printed = _run_sosimage(packager, [
         "flash" if board else "build", profile, REPO_ROOT, REPO_ROOT,
         description, out], env=env)
+    if arch["name"] == ESP32_ARCH["name"]:
+        for elf in sorted(glob.glob(os.path.join(out, "*", "*.elf"))):
+            _check_xtensa_process_cpu(elf, f"{case['name']}:"
+                                           f"{os.path.basename(elf)}")
     return os.path.join(out, f"{case['name']}.elf"), printed
 
 
@@ -33020,6 +33052,20 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_out": [],
             "expect_clean_exit": False,
         },
+        *([{
+            # A process whose manifest states another board's CPU for the
+            # triple: the profile's `target_cpu` is the board's, and the
+            # builder refuses the contradiction, naming both.
+            "name": "process_cpu_contradiction",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": LAUNCH_ALL_PKG,
+            "children": [os.path.join(TESTS_DIR, "child-cpu-s3")],
+            "expect_build_error": "the process child0's Saw.toml "
+                                  "states target-cpu `esp32s3`, and the board "
+                                  "it is built for is the profile's `esp32`",
+            "expect_out": [],
+            "expect_clean_exit": False,
+        }] if esp32 else []),
         {
             # More processes besides root than the board's slot range has
             # pages, one at least to each: the builder refuses the description
@@ -35002,6 +35048,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                             os.path.splitext(image)[0], "*.elf")):
                         _check_xtensa_process_isa(elf, clang, f"{pkg}:{role}",
                                                   esp32)
+                        if esp32:
+                            _check_xtensa_process_cpu(elf, f"{pkg}:{role}")
                 except ToolError:
                     os.remove(image)
                     raise
