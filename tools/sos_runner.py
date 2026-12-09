@@ -33277,6 +33277,21 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_clean_exit": True,
         },
         {
+            # The gate's `stock_full_bands` on this board
+            # (`tests/images/stock_full_bands_s3.toml`).
+            "name": "stock_full_bands",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "stock_full_bands_s3.toml"},
+            "expect_out": ["{banner}",
+                           "SOS fullbands: starting the High thread\n"
+                           "SOS fullbands: the High thread starts an Rt0 "
+                           "thread\n"
+                           "SOS fullbands: the Rt0 thread ran\n"
+                           "SOS fullbands: the start returned",
+                           "root: bands ended status=65536"],
+            "expect_clean_exit": True,
+        },
+        {
             # The gate's `stock_band_map` on this board
             # (`tests/images/stock_band_map_s3.toml`).
             "name": "stock_band_map",
