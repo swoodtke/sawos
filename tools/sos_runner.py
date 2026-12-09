@@ -988,6 +988,14 @@ CHILD_BOARD_LIMITS_PKG = os.path.join(TESTS_DIR, "child-board-limits")
 # `child-bye` is the smallest program that can die observably: derive a Process
 # object, say one line, `exit(5)`. `child-fault` is reused for the fault arm.
 DEATH_NOTIFY_PKG = os.path.join(TESTS_DIR, "death-notify")
+CHILD_NULLCALL_PKG = os.path.join(TESTS_DIR, "child-nullcall")
+
+# What a process's fault line adds after `tval=`: the return-address register
+# and the stack pointer, and for a windowed Xtensa process the decoded caller.
+# The values are the machine's, so a case matches their shape only.
+FAULT_SP_FRAME = 512
+FAULT_REGS = (r" ra=0x[0-9a-f]+ sp=0x[0-9a-f]+"
+              r"(?: caller=0x[0-9a-f]+)?")
 DEATH_FAULT_PKG = os.path.join(TESTS_DIR, "death-fault")
 DEATH_LATE_ATTACH_PKG = os.path.join(TESTS_DIR, "death-late-attach")
 CHILD_BYE_PKG = os.path.join(TESTS_DIR, "child-bye")
@@ -1634,6 +1642,7 @@ FLAT_SMOKE = [
     "thread_basics", "event_basics", "pipe_basics", "timer_oneshot",
     "clock_basics", "pool_allocate", "pool_ops", "map_basics",
     "map_into_child", "iomemory_carve", "process_lifecycle",
+    "child_nullcall", "child_nullcall_mutant_no_ra",
     "stack_overflow", "stack_overflow_exit",
     "stack_overflow_panic", "deadline_waiter", "lock", "handle_remint", "quota_exceeded",
     # IPC
@@ -8689,6 +8698,43 @@ TEST_CASES = [
                        "timers={zero} process={one}",
                        "SOS lifecycle: root survived child status=131073",
                        "SOS lifecycle: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A child calls through a null function pointer from
+        # `nullcall_here`, and the fault line (spec §9a) names where the call
+        # came from: epc is zero and `ra` is inside that function, whose range
+        # the child's ELF gives. The registers are the machine's, so the case
+        # matches the line's shape and holds `ra` to the range. The death
+        # record keeps cause, pc and address only.
+        "name": "child_nullcall",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DEATH_NOTIFY_PKG,
+        "children": [CHILD_NULLCALL_PKG],
+        "fault_pc_in": ("child-nullcall", "nullcall_here", "ra"),
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       "SOS deathnotify: started",
+                       "SOS: fault ",
+                       "SOS: process teardown ",
+                       "SOS deathnotify: woke key=44 status=131072\n",
+                       "SOS deathnotify: done"],
+        "expect_regex": [r"SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ "
+                         r"tval=0x[0-9a-f]+" + FAULT_REGS + r"\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The same case, its fault line without `ra` and `sp`: the checks
+        # refuse it, so the case passes only if they do.
+        "name": "child_nullcall_mutant_no_ra",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DEATH_NOTIFY_PKG,
+        "children": [CHILD_NULLCALL_PKG],
+        "fault_pc_in": ("child-nullcall", "nullcall_here", "ra"),
+        "transcript_mutant": "no_ra",
+        "expect_out": ["{banner}", "SOS: fault "],
+        "expect_regex": [r"SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ "
+                         r"tval=0x[0-9a-f]+" + FAULT_REGS + r"\n"],
         "expect_clean_exit": True,
     },
     {
@@ -18081,7 +18127,8 @@ TEST_CASES = [
         # prints them, whatever they are on the profile.
         "expect_regex": [
             r"SOS: fault \S+ cause=(0x[0-9a-f]+) epc=(0x[0-9a-f]+) "
-            r"tval=(0x[0-9a-f]+)\n(?:.*\n)*?SOS deathrec: trap: cause=\1 "
+            r"tval=(0x[0-9a-f]+)" + FAULT_REGS +
+            r"\n(?:.*\n)*?SOS deathrec: trap: cause=\1 "
             r"pc=\2 addr=\3\n"],
         "expect_clean_exit": True,
     },
@@ -24846,9 +24893,22 @@ def _strip_kernel_diagnostics(out):
 
 
 def _check(case, arch, status, out, timed_out):
-    """Return (ok, reason). Validates console output and exit expectations."""
+    """Return (ok, reason). Validates console output and exit expectations.
+
+    A case with a `transcript_mutant` is the same case with its fault line
+    damaged that way, and passes only when the checks refuse it."""
     if isinstance(out, bytes):
         out = out.decode(errors="replace")
+    if case.get("transcript_mutant"):
+        plain = dict(case)
+        plain.pop("transcript_mutant")
+        ok, reason = _check(plain, arch, status,
+                            _mutate_fault_line(out, case["transcript_mutant"]),
+                            timed_out)
+        if ok:
+            return False, (f"the checks passed a transcript mutated "
+                           f"{case['transcript_mutant']!r} (got {out!r})")
+        return True, ""
     # A case that `hangs` ends in the emulator's timeout by its nature: it
     # runs a program the emulator cannot finish (a radio's calibration, which
     # polls a register the emulator has no model for), and the transcript up to
@@ -24942,6 +25002,38 @@ def _check(case, arch, status, out, timed_out):
     for pattern in case.get("expect_regex", ()):
         if re.search(pattern, hay) is None:
             return False, (f"no match for {pattern!r} (got {out!r})")
+    # A `fault_pc_in` case holds its process's fault line to a call through
+    # null: epc zero, and the line's `ra` (or `caller`, on a windowed
+    # process) inside the calling function, whose range the process's ELF
+    # gives.
+    if case.get("fault_pc_in"):
+        field = case["fault_pc_in"][2]
+        low, high = _fault_pc_range(case, arch)
+        found = _FAULT_LINE.search(hay)
+        if found is None:
+            return False, (f"no fault line with its registers to hold to "
+                           f"the call (got {out!r})")
+        epc, ra, sp, caller = found.groups()
+        if int(epc, 16) != 0:
+            return False, f"the fault's epc is {epc}, not zero (got {out!r})"
+        # `sp` is the calling function's own: the child printed the address
+        # of one of its locals, and the stack pointer is at or below it, a
+        # frame's distance (`FAULT_SP_FRAME`) away.
+        local = re.search(r"SOS nullcall: local=(\d+)", hay)
+        if local is None:
+            return False, f"the child printed no local's address (got {out!r})"
+        local = int(local.group(1))
+        if not local - FAULT_SP_FRAME < int(sp, 16) <= local:
+            return False, (f"the fault line's sp {sp} is not within "
+                           f"{FAULT_SP_FRAME} bytes below the local at "
+                           f"{local:#x} (got {out!r})")
+        value = {"ra": ra, "caller": caller}[field]
+        if value is None:
+            return False, f"the fault line has no {field} (got {out!r})"
+        if not low <= int(value, 16) < high:
+            return False, (f"the fault line's {field} {value} lies outside "
+                           f"the calling function, {low:#x}..{high:#x} "
+                           f"(got {out!r})")
     # A `sampler_pc_in` case holds every stall sampler line's `pc` to the
     # address range of the function the process spins in, which the build
     # read out of the process's ELF (`_sampler_pc_range`).
@@ -25823,6 +25915,67 @@ def _sampler_pc_range(case, elf):
         raise ToolError(f"{case['name']}: expected one {package}.elf beside "
                         f"{elf}, found {found}")
     return _elf32_function_range(found[0], function)
+
+
+def _elf_function_range(path, name):
+    """The (start, end) of the sized function symbol `name` in the ELF at
+    `path`, of either width."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[4] == 1:
+        return _elf32_function_range(path, name)
+    shoff, = struct.unpack_from("<Q", data, 40)
+    shentsize, shnum = struct.unpack_from("<HH", data, 58)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + shentsize * i)
+                for i in range(shnum)]
+    for _n, kind, _flags, _addr, offset, size, link, _info, _al, entsize \
+            in sections:
+        if kind != 2:                           # SHT_SYMTAB
+            continue
+        strtab = sections[link][4]
+        for at in range(offset, offset + size, entsize):
+            st_name, info, _other, _shndx, value, length = \
+                struct.unpack_from("<IBBHQQ", data, at)
+            found = data[strtab + st_name:data.index(b"\0", strtab + st_name)]
+            if found.decode() == name and info & 15 == 2 and length:
+                return value, value + length
+    raise ToolError(f"{path} has no sized function symbol {name}")
+
+
+def _fault_pc_range(case, arch):
+    """The address range of the function a `fault_pc_in` case calls through
+    null from, read from the ELF of the package it names (`(package,
+    function, field)`), which the process build left under the package."""
+    package, function, _field = case["fault_pc_in"]
+    found = []
+    for pkg, role in _case_processes(case):
+        if os.path.basename(pkg) == package:
+            found += glob.glob(os.path.join(pkg, ".build", arch["triple"],
+                                            role, "*.elf"))
+    if len(found) != 1:
+        raise ToolError(f"{case['name']}: expected one ELF of {package}, "
+                        f"found {found}")
+    return _elf_function_range(found[0], function)
+
+
+_FAULT_LINE = re.compile(
+    r"SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x([0-9a-f]+) tval=0x[0-9a-f]+"
+    r" ra=0x([0-9a-f]+) sp=0x([0-9a-f]+)(?: caller=0x([0-9a-f]+))?\n")
+
+
+def _mutate_fault_line(out, how):
+    """A transcript with its fault line damaged the way `how` says, for the
+    cases that hold the checks above to a fault line that is wrong."""
+    if how == "no_ra":
+        return re.sub(r" ra=0x[0-9a-f]+ sp=0x[0-9a-f]+", "", out)
+    if how == "no_caller":
+        return re.sub(r" caller=0x[0-9a-f]+", "", out)
+    if how == "caller_top":
+        # The call-increment bits of the PC's region, flipped.
+        return re.sub(r" caller=0x([0-9a-f]+)",
+                      lambda m: f" caller={int(m.group(1), 16) ^ 0x80000000:#010x}",
+                      out)
+    raise ToolError(f"unknown transcript mutant {how!r}")
 
 
 _SAMPLER_LINE = re.compile(r"SOS: sampler thread=\d+ process=\d+ level=\d+ "
@@ -32455,6 +32608,31 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                                   ": SOS threadrun: the main thread panicked "
                                   "while a thread held the output lock"))],
             STATUS_PANICKED),
+        # A call through a null function pointer from `nullcall_here`, in a
+        # call0 child and in a windowed one (spec §9a; ABI.md §7d). The call0
+        # child's fault line holds the return address in `ra` (a0); the
+        # windowed child's `callx8` faults on the fetch before the callee's
+        # `entry`, so the return address is still in a8, and the line's
+        # `caller` is that register decoded under the region of the child's
+        # text. Each is held to the calling function's range in the child's
+        # ELF, and a transcript with the line's registers, the caller, or the
+        # caller's top bits damaged is refused.
+        *[{**windowed_child(name, child_dir, lines, windowed_fault_status),
+           "fault_pc_in": (child_dir, "nullcall_here", field),
+           **({"transcript_mutant": mutant} if mutant else {}),
+           "expect_regex": [r"SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ "
+                            r"tval=0x[0-9a-f]+" + FAULT_REGS + r"\n"]}
+          for name, child_dir, field, mutant, lines in [
+              ("s3_nullcall_call0", "child-nullcall", "ra", None,
+               ["SOS: fault "]),
+              ("s3_nullcall_windowed", "xtensa-windowed-nullcall", "caller",
+               None, ["SOS: fault "]),
+              ("s3_nullcall_mutant_no_ra", "xtensa-windowed-nullcall",
+               "caller", "no_ra", ["SOS: fault "]),
+              ("s3_nullcall_mutant_no_caller", "xtensa-windowed-nullcall",
+               "caller", "no_caller", ["SOS: fault "]),
+              ("s3_nullcall_mutant_caller_top", "xtensa-windowed-nullcall",
+               "caller", "caller_top", ["SOS: fault "])]],
         # A windowed Saw child's fault, 64 frames down: the kernel ends that
         # process, the teardown names it, and the call0 root wakes and goes
         # on.
@@ -32465,7 +32643,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
              # The faulting load is the child's: its code runs in place in
              # the child slot's instruction window, 0x4218_0000 up.
              "SOS: fault load-access-fault cause=0x0000001c epc=0x4218",
-             " tval=0x10000000\n",
+             " tval=0x10000000 ra=0x",
              "SOS: process teardown ",
              " process={one}\n"],
             windowed_fault_status),
@@ -32476,7 +32654,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             f"windowed_spill_fault{n}", f"xtensa-windowed-spill{n}",
             [f"SOS winchild: spilling below 0x10000010 through call{n}",
              "SOS: fault store-access-fault cause=0x0000001d epc=",
-             " tval=0x10000000\n"],
+             " tval=0x10000000 ra=0x"],
             windowed_fault_status) for n in (4, 8, 12)],
         # The same for a fill, through each underflow handler, with the
         # load's reason; the first word a handler loads is a0's for call4
@@ -32485,7 +32663,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             f"windowed_fill_fault{n}", f"xtensa-windowed-fill{n}",
             [f"SOS winchild: filling from below 0x10000010 through call{n}",
              "SOS: fault load-access-fault cause=0x0000001c epc=",
-             f" tval={0x10000000 if n == 4 else 0x10000004:#010x}\n"],
+             f" tval={0x10000000 if n == 4 else 0x10000004:#010x} ra=0x"],
             windowed_fault_status) for n in (4, 8, 12)],
         {
             # A region over flash is neither a destination nor a donation

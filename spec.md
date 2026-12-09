@@ -5833,6 +5833,21 @@ device interleave mid-word and neither is wrong.
   panic, or an interrupt on a line nothing is bound to. Interleaving
   there is acceptable because there is no longer a transcript to protect.
 
+**The fault line.** A hardware fault in a process writes `SOS: fault TAG
+cause=C epc=E tval=T ra=R sp=S`, and ` caller=P` after it when the HAL can
+decode one. `C`, `E` and `T` are the trap's cause, PC and address, the three
+words the death record keeps (§8); `R` and `S` are the faulting thread's
+return-address register and stack pointer, which name where a call through a
+bad pointer came from (`epc` is the bad target and says nothing of it). They
+are the console's alone: the death record does not hold them. The register is
+`ra` on riscv32, the link register on arm64 and `a0` on Xtensa. On Xtensa a
+windowed thread's return address carries the call's size in its top two bits,
+so `P` is the decoded call PC: the low 30 bits of the return address, under the
+top two bits of `epc` (of the process's entry, when `epc` has none). A fetch
+fault at a call's target is taken before the callee's `entry`, so `P` is then
+read from the caller's `a4`, `a8` or `a12` that `PS.CALLINC` names. A call0
+thread, and a HAL whose return addresses are plain, print no `caller`.
+
 A `SystemOp.DebugPrint` is not a violation: that is the process asking
 the kernel to place a byte, and the process is the one sequencing it.
 What the protocol forbids is the kernel narrating over a process that is

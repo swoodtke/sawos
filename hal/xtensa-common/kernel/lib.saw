@@ -642,6 +642,91 @@ public func trap_pc(frame_addr: UInt) unsafe -> UInt {
     frame_at(frame_addr).pc.read()
 }
 
+/// The trapped context's return-address register (a0), for the fault line.
+/// A windowed thread's a0 carries the call's size in its top two bits;
+/// `trap_caller` decodes it.
+public func trap_ra(frame_addr: UInt) unsafe -> UInt {
+    frame_at(frame_addr).a0.read()
+}
+
+/// The trapped context's stack pointer (a1), for the fault line.
+public func trap_sp(frame_addr: UInt) unsafe -> UInt {
+    frame_at(frame_addr).a1.read()
+}
+
+/// The bit a windowed return address's call size begins at: `callN` leaves N/4
+/// in bits 31:30 and `retw` replaces them with the PC's own.
+static CALL_SIZE_SHIFT: UInt = 30
+static CALL_SIZE_MASK: UInt = 3
+static RETURN_PC_MASK: UInt = 0x3FFF_FFFF
+
+/// PS.CALLINC, the size the last `callN` set, in bits 17:16.
+static PS_CALLINC_SHIFT: UInt = 16
+
+/// Does this cause mean the fetch of the faulting PC failed?
+func is_fetch_fault(cause: UInt) -> Bool {
+    cause == (TrapCause.InstructionFetchError as UInt) ||
+        cause == (TrapCause.InstrPifDataError as UInt) ||
+        cause == (TrapCause.InstrPifAddrError as UInt) ||
+        cause == (TrapCause.InstFetchProhibited as UInt)
+}
+
+/// The trapped window's register `a4 * n`: a4, a8 or a12, where a `callN`
+/// leaves its return address.
+func call_register(frame_addr: UInt, n: UInt) unsafe -> UInt {
+    let frame = frame_at(frame_addr)
+    if n == 1 {
+        return frame.a4.read()
+    }
+    if n == 2 {
+        return frame.a8.read()
+    }
+    frame.a12.read()
+}
+
+/// The PC a windowed thread's fault came from, decoded, or 0 when the thread
+/// is not windowed or holds no return address.
+///
+/// A call0 thread never rotates its window, so WINDOWBASE stays 0 and
+/// WINDOWSTART stays 1 (`frame_init`); any other pair is a windowed thread's,
+/// and a call0 `a0` is a plain return address the fault line prints as `ra`.
+/// A windowed return address has the call's size in bits 31:30 and the rest
+/// in the low 30 bits; the top bits of the PC come from the PC the `retw`
+/// would run at. A fetch fault at a call's target is taken before the
+/// callee's `entry`, so the return address is still in the caller's `aN`
+/// (`N = 4 * PS.CALLINC`), found by its top bits agreeing with CALLINC;
+/// every other fault is in a callee that has run its `entry`, and its `a0`
+/// is the return address. The target's top bits are `epc`'s, or the first
+/// instruction's of the process (`text_hint`) when `epc` has none, as a call
+/// through NULL does.
+///
+/// For a fetch fault that is not a call (a jump to a bad address) the decode is
+/// a best guess: PS.CALLINC may be stale from an earlier call, and the `aN` it
+/// names may happen to carry matching top bits.
+public func trap_caller(frame_addr: UInt, cause: UInt,
+                        text_hint: UInt) unsafe -> UInt {
+    let frame = frame_at(frame_addr)
+    if frame.windowbase.read() == 0 && frame.windowstart.read() == 1 {
+        return 0
+    }
+    var ret = frame.a0.read()
+    if is_fetch_fault(cause) {
+        let n = (frame.ps.read() >> PS_CALLINC_SHIFT) & CALL_SIZE_MASK
+        if n != 0 {
+            let pending = call_register(frame_addr, n)
+            if (pending >> CALL_SIZE_SHIFT) == n {
+                ret = pending
+            }
+        }
+    }
+    if (ret >> CALL_SIZE_SHIFT) == 0 {
+        return 0
+    }
+    let epc = frame.pc.read()
+    let region = if (epc >> CALL_SIZE_SHIFT) != 0 { epc } else { text_hint }
+    ((region >> CALL_SIZE_SHIFT) << CALL_SIZE_SHIFT) | (ret & RETURN_PC_MASK)
+}
+
 // The register convention (spec §5.7): the handle and the arguments in the
 // first argument registers of the call0 ABI, a2 then a3..a5, and the op in
 // a8, the first register outside the argument run, which is the shape the
