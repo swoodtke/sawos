@@ -1925,6 +1925,10 @@ R8_SMOKE = [
     # the second core started after the PSRAM's bring-up, and a process on
     # it in place from flash
     "core_place_r8",
+    # the console servers on this board, each built under a `SAWC` with no
+    # `-Oz` as a radio image is: the UART driver's claim and its lines, and
+    # the console service
+    "uart_s3_lines_r8", "console_service_r8",
 ]
 
 
@@ -25299,11 +25303,11 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
             os.path.join(KERNEL_DIR, "main.saw")):
         env = dict(env, SOSIMAGE_KERNEL=os.path.relpath(src, REPO_ROOT))
     if case.get("no_oz"):
-        # An image with the radio in it: Blade puts each `[native.<triple>]`
-        # table of the radio package to the compiler as `sawc tools --target`,
-        # which the trailing `-Oz` of the runner's `SAWC` makes fail
-        # (drivers/svc-radio-esp32s3/README.md, "Built without `-Oz`"), so
-        # every package of the image takes the compiler alone.
+        # The builder holds `SAWC` to each process's own optimization, `-Oz`
+        # unless its declaration says `oz = false`, whatever `-Oz` the
+        # environment carries, so a case whose `SAWC` has none shows that: a
+        # process built at the compiler's default level overruns the stack
+        # the board gives it.
         env = dict(env, SAWC=tc().sawc_env_value())
     printed = _run_sosimage(packager, [
         "flash" if board else "build", profile, REPO_ROOT, REPO_ROOT,
@@ -33117,6 +33121,24 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                    or case["name"] in s3_only]
     process_cases += [on_r8(case) for case in process_cases
                       if case["name"] not in r8_left_out]
+    # The console cases that run a console server of the board's own, again on
+    # the `esp32s3-r8` board from a description of their own
+    # (`<image>_r8.toml`, the S3's with its board changed): the UART driver
+    # claims the console and serves a client's lines, and the console service
+    # prints through the kernel's. The kernel is the shipping one, so each
+    # asserts the PSRAM's line after the banner. Each is built under a `SAWC`
+    # with no `-Oz` (`no_oz`), as an image with the radio in it is: the
+    # servers are still built for size, or their stack overruns.
+    for twin_of, twin_image in (("uart_s3_lines", "uart_s3_lines_r8.toml"),
+                                ("console_service",
+                                 "console_service_r8.toml")):
+        case = next(c for c in process_cases if c["name"] == twin_of)
+        out = list(case["expect_out"])
+        out.insert(out.index("{banner}") + 1, psram_up_line)
+        process_cases.append(dict(
+            case, name=f"{twin_of}_r8", board="r8", expect_out=out,
+            image_file={ESP32S3_R8_ARCH["name"]: twin_image},
+            flash_commands=flash_once, no_oz=True))
     # Cases at the hot key `all`: the shipping kernel with every group of
     # `kernel/hot.txt` and the HAL's list linked into IRAM, so a stale entry in
     # any group fails the link of these (the board's default places `core`
@@ -33363,7 +33385,6 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # stack's peak at the machine's stop.
     process_cases.append({
         "name": "radio_bringup",
-        "no_oz": True,
         "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
         "board": "r8",
         "flash_commands": flash_once,

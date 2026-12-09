@@ -45,6 +45,7 @@
 //! bands in its declaration.
 
 import std.data.{Data}
+import std.env.{Env}
 import std.file.{File}
 import std.path.{Path}
 import std.json.{JsonValue}
@@ -95,6 +96,47 @@ public struct ModulePath {
     dir: String
 }
 
+/// What a process's build does with the optimization the compiler command
+/// (`SAWC`) carries.
+public enum Optimize {
+    /// Nothing: the build runs under `SAWC` as the environment holds it.
+    case AsGiven,
+    /// For size: the build runs under `SAWC` with exactly one `-Oz`, whatever
+    /// the environment's holds.
+    case Size,
+    /// Without `-Oz`, the declaration's `[build] oz = false`: a package whose
+    /// build cannot take the flag (the radio's native tables, which Blade
+    /// checks by running `sawc tools`).
+    case Plain,
+}
+
+@synthesize
+extension Optimize: Equatable {}
+
+@synthesize
+extension Optimize: Copy {}
+
+/// `sawc`, a compiler command line, with its `-Oz` words made as `how` says.
+public func sawc_optimized(sawc: String, how: Optimize) -> String {
+    if how == Optimize.AsGiven {
+        return sawc.copy()
+    }
+    let words = try! sawc.split(" ")
+    var kept = Vector<String>()
+    var i = 0
+    while i < words.len() {
+        let w = words.get(i)!
+        if not w.equals("-Oz") && not w.is_empty() {
+            try! kept.push(w.copy())
+        }
+        i = i + 1
+    }
+    if how == Optimize.Size {
+        try! kept.push("-Oz")
+    }
+    return kept.join(" ")
+}
+
 /// What a process's build takes beyond its placement: the arena its
 /// declaration states, or a stock root's plan needs, and the modules the
 /// image gives it (its inputs, or a stock root's plan).
@@ -105,6 +147,8 @@ public struct Extras {
     /// the compiler is run with its front and object caches off: they sit
     /// outside the build directory and would keep it.
     uncached: Bool
+    /// The optimization its build runs the compiler with.
+    optimize: Optimize
 }
 
 @synthesize
@@ -113,7 +157,8 @@ extension Extras: ExplicitCopy {}
 extension Extras {
     /// Nothing beyond the placement.
     public static func none() -> Extras {
-        Extras(arena: None, modules: Vector<ModulePath>(), uncached: false)
+        Extras(arena: None, modules: Vector<ModulePath>(), uncached: false,
+               optimize: Optimize.AsGiven)
     }
 }
 
@@ -394,10 +439,22 @@ public func build_process(profile: &Profile, name: String, package: String, out:
     try! argv.push("-c")
     try! argv.push("cd \"$0\" && exec \"$@\"")
     try! argv.push(dir)
-    if extras.uncached {
+    var sawc: String? = None
+    if extras.optimize != Optimize.AsGiven && Env.contains("SAWC") {
+        let given = try Env.get("SAWC") catch {
+            return BuildError(message: "could not read SAWC: {error}")
+        }
+        sawc = sawc_optimized(given, extras.optimize)
+    }
+    if extras.uncached || sawc != None {
         try! argv.push("env")
+    }
+    if extras.uncached {
         try! argv.push("SAWC_FRONT_CACHE=off")
         try! argv.push("SAWC_OBJECT_CACHE=off")
+    }
+    if let value = sawc {
+        try! argv.push("SAWC={value}")
     }
     try! argv.push(profile.blade)
     try! argv.push("build")

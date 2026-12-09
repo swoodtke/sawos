@@ -430,10 +430,12 @@ The eFuse words the case gives the emulator make the MAC `52:54:00:12:34:56`.
 
 ## Built without `-Oz`
 
-The runner builds every other package with `-Oz` on the end of `SAWC`. This
-package's Saw is built without it: Blade checks each `[native.<triple>]`
-table by running `sawc tools --target`, which that `-Oz` makes fail. Its C
-units are compiled by Blade at `-O2` either way.
+The image builder builds each process with `-Oz` on the end of `SAWC`, unless
+its `process.toml` says `oz = false` under `[build]`, as this package's does:
+Blade checks each `[native.<triple>]` table by running `sawc tools --target`,
+which that `-Oz` makes fail. Its C units are compiled by Blade at `-O2` either
+way. The other processes of an image with the radio in it are built for size
+as in any image; at the compiler's default level their stacks overrun.
 
 ## What the link does to the libraries' addends
 
