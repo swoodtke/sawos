@@ -19516,16 +19516,18 @@ TEST_CASES = [
                 ("netstack.isn.KeyedIsn", ["k0", "k1", "keyed", "now"])]
             for field in fields] + [
             "no parameter is labeled `slot_size` in Layout.init",
-            "no candidate takes these arguments; the candidates are "
-            "SharedWindow.init(at: UnsafePointer<UInt32>, bytes: UInt) "
-            "[pktring]; SharedWindow.init(at: UnsafePointer<UInt32>, "
-            "len: UInt, layout: &pktring.Layout) [pktring]",
+            "no candidate takes these arguments: "
+            "`pktring.SharedWindow.init(at: UnsafePointer<UInt32>, "
+            "bytes: UInt)` has no parameter labeled `base`; "
+            "`pktring.SharedWindow.init(at: UnsafePointer<UInt32>, len: UInt, "
+            "layout: &pktring.Layout)` has no parameter labeled `base`",
             "`Endpoint` has no `init` this module can call, and its fields "
             "are not all visible here",
-            "no candidate takes these arguments; the candidates are "
-            "Frame.init(len: UInt, body: [UInt8; 128]) [netdevproto]; "
-            "Frame.init(len: UInt, body: [UInt8; 128], handles: UInt) "
-            "[netdevproto]",
+            "no candidate takes these arguments: "
+            "`netdevproto.Frame.init(len: UInt, body: [UInt8; 128])` has no "
+            "parameter labeled `count`; `netdevproto.Frame.init(len: UInt, "
+            "body: [UInt8; 128], handles: UInt)` has no parameter labeled "
+            "`count`",
             "no parameter is labeled `src_port` in Header.init(datagram:",
             "no parameter is labeled `ihl_bytes` in Header.init(packet:",
             "`RateLimit` has no `init` this module can call, and its fields "
