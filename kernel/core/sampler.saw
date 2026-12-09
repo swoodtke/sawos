@@ -1,0 +1,176 @@
+//! The stall sampler: who holds the core, and where.
+//!
+//! A board profile builds the kernel with `hal.PROF_SAMPLER` set (the `prof`
+//! key's `sampler` value). The tick path then calls `sampler_tick` with the
+//! interrupted PC, and the interrupt path calls `sampler_claim`. A kernel
+//! built without it contains none of this: every call site is
+//! `if hal.PROF_SAMPLER { .. }` on a constant, so the calls fold away, and
+//! with them the counters.
+//!
+//! # What is counted
+//!
+//! Each core counts its ticks in windows of one second of ticks. A window
+//! finds, by Boyer-Moore's vote, the thread that is the only one that can
+//! have been found at more than half its ticks, and counts how many ticks
+//! found that thread (`HITS`, from the tick it became the candidate), with the
+//! PC and section state of the last one. A tick that finds no thread running
+//! votes for `NO_THREAD`. A thread that is woken often for a moment and
+//! parks again does not break a window the way a switch would: a spinner on
+//! a core shared with a periodic waker still holds nearly every tick.
+//! A tick costs a compare, a few stores and, when it finds the candidate,
+//! a read of its section word.
+//!
+//! # What is printed
+//!
+//! At the end of a window, when the candidate was found at `DOMINANT_PERCENT`
+//! of the window's ticks or more, one line:
+//!
+//!   `SOS: sampler thread=N process=N level=N pc=0x.. section=held|none ticks=N
+//! of M`
+//!
+//! `pc` is the last interrupted user PC found in that thread, `section`
+//! whether its section word said it was inside its section then, `N` the
+//! ticks that found it and `M` the window's. A thread that dominates window
+//! after window prints once a window. A line `SOS: sampler line=N claims=N`
+//! follows for each bound device line: the claims the kernel took on it
+//! since the last line, which an interrupt storm shows. Only the first
+//! `LINE_SLOTS` Interrupt slots are counted. Threads that share a core
+//! at about half each print nothing.
+//!
+//! The first ticks of a window can be found before the candidate became one,
+//! so a thread just under the percentage by that margin is not reported.
+//!
+//! The lines are written straight to the console, past a UART driver's claim
+//! (`console_line`), because a stalled system is the case they are for.
+
+import hal
+import kcore.cpu.{this_core}
+import kcore.diag.{console}
+import kcore.limits.{InterruptIndex, NO_THREAD, ThreadIndex}
+import kcore.threads.{section_held, thread_on, threads}
+import kcore.time.{TICK_PERIOD_NS}
+import kcore.waitables.{interrupts}
+
+/// The Interrupt slots whose claims are counted.
+static LINE_SLOTS: Int = 16
+
+/// The least share of a window's ticks, in percent, a thread is found at for
+/// the window to report it.
+static DOMINANT_PERCENT: UInt = 90
+
+/// Ticks of the core's window so far, and the window's length.
+unsafe static var WINDOW_TICKS: [UInt; hal.CORES] = [0; hal.CORES]
+unsafe static var WINDOW_LEN: [UInt; hal.CORES] = [0; hal.CORES]
+
+/// The vote: the candidate and its count.
+unsafe static var CANDIDATE: [ThreadIndex; hal.CORES] = [NO_THREAD; hal.CORES]
+unsafe static var VOTES: [UInt; hal.CORES] = [0; hal.CORES]
+
+/// Ticks that found the candidate since it became one, and the PC and section
+/// state of the last.
+unsafe static var HITS: [UInt; hal.CORES] = [0; hal.CORES]
+unsafe static var LAST_PC: [UInt; hal.CORES] = [0; hal.CORES]
+unsafe static var LAST_HELD: [Bool; hal.CORES] = [false; hal.CORES]
+
+/// Claims taken on each Interrupt slot's line, and the count at the last
+/// sample.
+unsafe static var CLAIMS: [UInt; LINE_SLOTS] = [0; LINE_SLOTS]
+unsafe static var SAMPLED: [UInt; LINE_SLOTS] = [0; LINE_SLOTS]
+
+/// The kernel claimed the line bound to Interrupt slot `i`.
+public(package) func sampler_claim(i: InterruptIndex) unsafe {
+    if i < LINE_SLOTS {
+        CLAIMS[i] = CLAIMS[i] &+ 1
+    }
+}
+
+/// One timer tick, taken with the interrupted PC `pc`.
+public(package) func sampler_tick(pc: UInt) unsafe {
+    let me = this_core()
+    if WINDOW_TICKS[me] == 0 {
+        var second: UInt = 1
+        if TICK_PERIOD_NS != 0 && TICK_PERIOD_NS < 1_000_000_000 {
+            second = (1_000_000_000 / TICK_PERIOD_NS) as UInt
+        }
+        WINDOW_LEN[me] = second
+        CANDIDATE[me] = NO_THREAD
+        VOTES[me] = 0
+        HITS[me] = 0
+    }
+    WINDOW_TICKS[me] = WINDOW_TICKS[me] + 1
+
+    // `thread_on` is `NO_THREAD` while the core idles.
+    let t = thread_on(me)
+    if VOTES[me] == 0 {
+        CANDIDATE[me] = t
+        HITS[me] = 0
+    }
+    if t == CANDIDATE[me] {
+        VOTES[me] = VOTES[me] + 1
+        HITS[me] = HITS[me] + 1
+        LAST_PC[me] = pc
+        if t != NO_THREAD {
+            LAST_HELD[me] = section_held(t)
+        }
+    } else {
+        VOTES[me] = VOTES[me] - 1
+    }
+
+    if WINDOW_TICKS[me] >= WINDOW_LEN[me] {
+        let cand = CANDIDATE[me]
+        let dominant = HITS[me] * 100 >= WINDOW_LEN[me] * DOMINANT_PERCENT
+        if dominant && cand != NO_THREAD && thread_live(cand) {
+            sampler_report(me, cand)
+        }
+        WINDOW_TICKS[me] = 0
+    }
+}
+
+/// Whether thread `t`'s slot still holds a thread: it can have ended since
+/// the tick that found it.
+func thread_live(t: ThreadIndex) unsafe -> Bool {
+    match threads().at(t).state {
+        case Free -> false,
+        case _ -> true,
+    }
+}
+
+func sampler_report(me: Int, t: ThreadIndex) unsafe {
+    let uart = console()
+    uart.write_str("SOS: sampler thread=")
+    uart.write_dec(t as UInt)
+    uart.write_str(" process=")
+    uart.write_dec(threads().at(t).process as UInt)
+    uart.write_str(" level=")
+    uart.write_dec(threads().at(t).level as UInt)
+    uart.write_str(" pc=")
+    uart.write_hex(LAST_PC[me])
+    if LAST_HELD[me] {
+        uart.write_str(" section=held")
+    } else {
+        uart.write_str(" section=none")
+    }
+    uart.write_str(" ticks=")
+    uart.write_dec(HITS[me])
+    uart.write_str(" of ")
+    uart.write_dec(WINDOW_LEN[me])
+    uart.write_str("\n")
+    var i = InterruptIndex(0)
+    while i < interrupts().capacity() && i < LINE_SLOTS {
+        let bound = borrow var slot = interrupts().at(i) {
+            match slot.state {
+                case Live -> slot.line + 1,
+                case _ -> 0,
+            }
+        }
+        if bound != 0 {
+            uart.write_str("SOS: sampler line=")
+            uart.write_dec(bound - 1)
+            uart.write_str(" claims=")
+            uart.write_dec(CLAIMS[i] &- SAMPLED[i])
+            uart.write_str("\n")
+        }
+        SAMPLED[i] = CLAIMS[i]
+        i = InterruptIndex(i + 1)
+    }
+}

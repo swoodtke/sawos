@@ -1,0 +1,59 @@
+// Two threads that hand the core to each other, for the stall sampler
+// (`prof = "sampler"`): each is found at about half the ticks of a window, so
+// no thread dominates one and the sampler prints nothing.
+//
+// The loop ends on a count the kernel keeps, as `sampler-spin`'s does: two
+// windows' ticks and more have been taken, so a sampler that reported the
+// thread most often found would have printed.
+
+import sos.{Priority, SosStatus}
+import sosmain
+
+/// Ticks to wait for: past two of the sampler's one-second windows
+/// (`TICK_PERIOD_US` is 10 ms).
+static TICKS: UInt64 = 250
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var DONE: UInt = 0
+
+func top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func done() unsafe -> Bool {
+    DONE != 0
+}
+
+func finish() unsafe {
+    DONE = 1
+}
+
+func other(arg: UInt) sync -> UInt {
+    let me = try sosmain.context().process().thread_self() catch {
+        return 1
+    }
+    while not done() {
+        let _ = me.yield_now()
+    }
+    0
+}
+
+func main() -> Result<Void, SosStatus> {
+    print("SOS sampler: yielding begins")
+    let s = try sosmain.context().process().thread_create(run: other, arg: 0,
+                                                          stack_top: top())
+    try s.start(band: Priority.Normal)
+    let me = try sosmain.context().process().thread_self()
+    var ticks: UInt64 = 0
+    while ticks < TICKS {
+        let _ = me.yield_now()
+        let seen = try sosmain.context().process().stats()
+        ticks = seen.interrupts
+    }
+    finish()
+    let _ = try s.join()
+    print("SOS sampler: yielding ends")
+    return
+}

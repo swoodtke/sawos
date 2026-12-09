@@ -1,0 +1,95 @@
+// The spin of `sampler-spin` on a core it shares with a thread of a higher
+// level, for the stall sampler (`prof = "sampler"`). The waker's Timer fires
+// every tick's length; each fire wakes it above the spinner, it does a
+// trivial thing and waits again. The spinner is switched away from at every
+// wake, so it holds no unbroken run, yet it is found at nearly every tick of a
+// window, and the sampler reports it with its PC.
+//
+// Neither side's end is the clock's: the spinner ends on its process's
+// `interrupts` column, as `sampler-spin`'s does, and the waker on a word the
+// spinner sets, seen at the Timer's next fire.
+
+import sos.{Priority, SosStatus}
+import sosmain
+
+/// Ticks the spin waits for: past two of the sampler's one-second windows
+/// (`TICK_PERIOD_US` is 10 ms), and then some.
+static TICKS: UInt64 = 250
+
+/// The waker's period, one tick's length.
+static PERIOD_NS: UInt64 = 10_000_000
+
+/// Work between two looks at the count, long against the look.
+static BURN: UInt = 2_000_000
+
+unsafe static var SINK: UInt = 0
+unsafe static var DONE: UInt = 0
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func done() unsafe -> Bool {
+    DONE != 0
+}
+
+func finish() unsafe {
+    DONE = 1
+}
+
+@export("sampler_shared_here")
+func spin_here() unsafe {
+    while true {
+        var n: UInt = 0
+        var x = SINK
+        while n < BURN {
+            x = (x ^ n) &* 31
+            n = n + 1
+        }
+        SINK = x
+        let seen = try sosmain.context().process().stats() catch {
+            return
+        }
+        if seen.interrupts >= TICKS {
+            return
+        }
+    }
+}
+
+/// Wake on each fire of the Timer until the spinner is done.
+func waker(arg: UInt) sync -> UInt {
+    let clock = try sosmain.context().system().clock_get() catch { return 1 }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return 2
+    }
+    let timer = try clock.timer_create() catch { return 3 }
+    try waiter.add(&timer, 1) catch { return 4 }
+    try timer.arm(after_ns: PERIOD_NS, interval_ns: PERIOD_NS) catch {
+        return 5
+    }
+    var wakes: UInt = 0
+    while not done() {
+        let _ = try waiter.wait() catch { return 6 }
+        wakes = wakes + 1
+    }
+    if wakes == 0 {
+        return 7
+    }
+    0
+}
+
+func main() -> Result<Void, SosStatus> {
+    print("SOS sampler: spin begins")
+    let w = try sosmain.context().process().thread_create(run: waker, arg: 0,
+                                                          stack_top: top())
+    try w.start(band: Priority.High)
+    spin_here()
+    finish()
+    let code = try w.join()
+    print("SOS sampler: spin ends, waker={}", code)
+    return
+}

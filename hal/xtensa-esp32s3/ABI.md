@@ -3831,8 +3831,32 @@ at boot in every image, and the hot link are what keep that cost down; the
 others (§14d; the case key `"prof"`, `--emit-flash CASE --prof KEY`, or an
 image's `[keys]`).
 `off` is the default and does nothing. `stamps` has the kernel stamp the
-stages of an IPC round trip and print their table. The key says nothing of
-the caches: every image sets them (below).
+stages of an IPC round trip and print their table. `sampler` has the kernel
+report a thread that holds a core for a second of ticks (below). The key says
+nothing of the caches: every image sets them (below).
+
+**The stall sampler** is `kernel/core/sampler.saw`, behind
+`if hal.PROF_SAMPLER`, a constant: with the key off the calls and the module's
+statics fold away, and no symbol of `kcore.sampler` is linked (the
+`sampler_off_absent` case holds it). Each core counts its ticks in windows of
+a second of ticks and votes (Boyer-Moore) for the thread each found running,
+counting the ticks that found the winner. At a window's end, if the winner
+was found at 90% of the ticks or more, the kernel writes, past a UART driver's
+console claim,
+
+```
+SOS: sampler thread=N process=N level=N pc=0x... section=held|none ticks=N of M
+SOS: sampler line=N claims=N
+```
+
+the second for each bound device line, with the claims taken on it since the
+last sample. `pc` and `section` are those of the last tick that found the
+thread, `section` read from its registered section word. A thread that
+dominates window after window prints once a window, whatever wakes beside it
+for a moment (`sampler_spin_shared`); threads that share a core at about half
+each print nothing (`sampler_quiet`). A core held by an interrupt storm shows
+in the claim counts, one held by a thread inside its section by
+`section=held` (`sampler_spin_section`).
 
 **The stamps** are `kernel/core/prof.saw`. Each is a call to
 `kcore.prof.stamp` at a fixed point of the trap path, the pipe ops and the

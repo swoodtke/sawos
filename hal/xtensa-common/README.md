@@ -17,7 +17,7 @@ kernel/lib.saw     the `xtcore` module: the trap frame and FRAME_BYTES,
                    flash-window rules over a board's windows, the matrix's
                    routing over a board's base and last source, the accessors
                    for the linker symbols and special registers, and the
-                   profile key's PROF_STAMPS
+                   profile key's PROF_STAMPS and PROF_SAMPLER
 kernel/trap.S      the vector table, trap_entry, sos_resume_frame, the
                    Alloca paths, the idle wait, sos_windowed_call, and the FP
                    save, load, enable and owner

@@ -24830,6 +24830,20 @@ def _check(case, arch, status, out, timed_out):
     for pattern in case.get("expect_regex", ()):
         if re.search(pattern, hay) is None:
             return False, (f"no match for {pattern!r} (got {out!r})")
+    # A `sampler_pc_in` case holds every stall sampler line's `pc` to the
+    # address range of the function the process spins in, which the build
+    # read out of the process's ELF (`_sampler_pc_range`).
+    if case.get("sampler_range"):
+        low, high = case["sampler_range"]
+        pcs = [int(m.group(1), 16) for m in _SAMPLER_LINE.finditer(hay)]
+        if not pcs:
+            return False, (f"no sampler line to hold to the spin "
+                           f"(got {out!r})")
+        for pc in pcs:
+            if not low <= pc < high:
+                return False, (f"a sampler line's pc {pc:#x} lies outside "
+                               f"the spin, {low:#x}..{high:#x} "
+                               f"(got {out!r})")
     # A case may say how the console ends: the transcript, trailing whitespace
     # aside, must end with this text. It asserts that nothing was written after
     # the last line a case expects, which matching in order cannot.
@@ -25641,6 +25655,66 @@ def _elf32_symbols(data, sections):
             name = data[strtab + st_name:data.index(b"\0", strtab + st_name)]
             out.append((name.decode(), value, info & 15, shndx))
     return out
+
+
+def _elf32_function_range(path, name):
+    """The (start, end) of the sized function symbol `name` in the ELF32 at
+    `path`."""
+    with open(path, "rb") as f:
+        data = f.read()
+    sections = _elf32_sections(data)
+    for _name, kind, _flags, offset, size, link, entsize in sections:
+        if kind != 2:                           # SHT_SYMTAB
+            continue
+        strtab = sections[link][3]
+        for at in range(offset, offset + size, entsize):
+            st_name, value, length, info, _other, _shndx = \
+                struct.unpack_from("<IIIBBH", data, at)
+            found = data[strtab + st_name:data.index(b"\0", strtab + st_name)]
+            if found.decode() == name and info & 15 == 2 and length:
+                return value, value + length
+    raise ToolError(f"{path} has no sized function symbol {name}")
+
+
+def _elf32_symbol_names(path):
+    """Every symbol name in the ELF32 at `path`."""
+    with open(path, "rb") as f:
+        data = f.read()
+    sections = _elf32_sections(data)
+    return {name for name, *_rest in _elf32_symbols(data, sections)}
+
+
+def _check_case_symbols(case, elf):
+    """Hold a case's linked kernel `elf` to its symbol claims: a name that
+    contains each `symbols_present` text, and none that contains a
+    `symbols_absent` text. A build the claim fails is the case's build
+    error."""
+    names = _elf32_symbol_names(elf)
+    for text in case.get("symbols_present", ()):
+        if not any(text in name for name in names):
+            raise ToolError(f"{case['name']}: the kernel has no symbol "
+                            f"containing {text!r}")
+    for text in case.get("symbols_absent", ()):
+        found = sorted(name for name in names if text in name)
+        if found:
+            raise ToolError(f"{case['name']}: the kernel has symbols "
+                            f"containing {text!r}: {', '.join(found)}")
+
+
+def _sampler_pc_range(case, elf):
+    """The address range of the function a `sampler_pc_in` case spins in,
+    read from the ELF of the package it names, which the image builder wrote
+    beside the image's own."""
+    package, function = case["sampler_pc_in"]
+    found = glob.glob(os.path.join(os.path.dirname(elf), "*", f"{package}.elf"))
+    if len(found) != 1:
+        raise ToolError(f"{case['name']}: expected one {package}.elf beside "
+                        f"{elf}, found {found}")
+    return _elf32_function_range(found[0], function)
+
+
+_SAMPLER_LINE = re.compile(r"SOS: sampler thread=\d+ process=\d+ level=\d+ "
+                           r"pc=0x([0-9a-f]+) ")
 
 
 def check_iram(obj, elf=None):
@@ -32950,6 +33024,82 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_clean_exit": True,
         },
         {
+            # The stall sampler (`prof = "sampler"`, `kcore.sampler`): a
+            # process that holds its core outside its section prints one
+            # line a second of ticks, naming the thread and where it is.
+            # The spin ends on the process's interrupt count, which the
+            # sampler's second has passed, so no host time is asserted.
+            "name": "sampler_spin",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "sampler_spin_s3.toml"},
+            "prof": "sampler",
+            "sampler_pc_in": ("sampler-spin", "sampler_spin_here"),
+            "symbols_present": ["kcore.sampler.WINDOW_TICKS"],
+            "expect_out": ["{banner}", "SOS sampler: spin begins",
+                           "SOS: sampler thread=",
+                           " section=none ticks=",
+                           "SOS sampler: spin ends"],
+            "expect_clean_exit": True,
+        },
+        {
+            # The same spin beside a thread of a higher level that a Timer
+            # wakes at every tick's length (`tests/sampler-shared`): each wake
+            # switches away from the spinner, which an unbroken run could not
+            # survive, yet it is found at nearly every tick of a window and
+            # is reported with its `pc`. The waker's own end code is 0 once
+            # it woke at least once.
+            "name": "sampler_spin_shared",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "sampler_spin_shared_s3.toml"},
+            "prof": "sampler",
+            "sampler_pc_in": ("sampler-shared", "sampler_shared_here"),
+            "expect_out": ["{banner}", "SOS sampler: spin begins",
+                           "SOS: sampler thread=",
+                           " section=none ticks=",
+                           "SOS sampler: spin ends, waker=0"],
+            "expect_clean_exit": True,
+        },
+        {
+            # The same spin inside the thread's section: `section=held`.
+            "name": "sampler_spin_section",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "sampler_spin_section_s3.toml"},
+            "prof": "sampler",
+            "sampler_pc_in": ("sampler-section", "sampler_section_here"),
+            "expect_out": ["{banner}", "SOS sampler: spin begins",
+                           "SOS: sampler thread=",
+                           " section=held ticks=",
+                           "SOS sampler: spin ends"],
+            "expect_clean_exit": True,
+        },
+        {
+            # The shipping kernel at the default `prof` key holds no part of
+            # the sampler, whatever the process does: the spin that fills
+            # `sampler_spin` with lines prints none, and no symbol of
+            # `kcore.sampler` is linked.
+            "name": "sampler_off_absent",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "sampler_off_absent_s3.toml"},
+            "symbols_absent": ["kcore.sampler"],
+            "expect_out": ["{banner}", "SOS sampler: spin begins",
+                           "SOS sampler: spin ends"],
+            "expect_absent": ["SOS: sampler"],
+            "expect_clean_exit": True,
+        },
+        {
+            # Two threads that keep yielding for more than two windows of
+            # ticks, each found at about half of them: the sampler prints no
+            # line.
+            "name": "sampler_quiet",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "sampler_quiet_s3.toml"},
+            "prof": "sampler",
+            "expect_out": ["{banner}", "SOS sampler: yielding begins",
+                           "SOS sampler: yielding ends"],
+            "expect_absent": ["SOS: sampler"],
+            "expect_clean_exit": True,
+        },
+        {
             # Where the cycles of one IPC round trip go, for a board
             # (`--emit-flash`, at `--clock pll240 --flash qio80`; `--prof`
             # and `--hot` choose the variant, `stamps` and the default hot
@@ -34717,6 +34867,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 packager, profiles[variant(case)], variant_arch(variant(case)),
                 case, _blade_env(clang, lld), board)
             _check_root_region(case, variant_arch(variant(case)), printed)
+            _check_case_symbols(case, elf)
+            if case.get("sampler_pc_in"):
+                case["sampler_range"] = _sampler_pc_range(case, elf)
             found = re.search(r"^flash used=(\d+) end=(\d+)$", printed, re.M)
             if not found:
                 raise ToolError(f"{name}: the image builder did not say how "
@@ -36628,7 +36781,7 @@ def main():
     parser.add_argument("--prof", metavar="KEY",
                         help="with --emit-flash: the profile key the image "
                              "is built with, in place of the case's own "
-                             "(`off`, the default, `stamps`, or on the ESP32 "
+                             "(`off`, the default, `stamps`, `sampler`, or on the ESP32 "
                              "`spurious`; "
                              "hal/xtensa-esp32s3/ABI.md §14j)")
     parser.add_argument("--hot", metavar="VALUE",
