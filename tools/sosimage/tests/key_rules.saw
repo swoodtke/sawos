@@ -1,0 +1,167 @@
+// A declaration's `[build] keys` and the image it holds: the reader's rows and
+// refusals, then the binding of an image against them. An image that runs the
+// process at a value the declaration lists is accepted, one at another value
+// is refused naming the process, the key and the value, and one that states
+// none is refused by name: no default is inferred, since what an unstated key
+// builds at is the profile's (a board's first listed value is not it, on the
+// ESP32's `clock`). A board without the key refuses the image, and a process
+// without the table is held to nothing.
+
+import sosimage.board.{Board}
+import sosimage.declaration.{Declaration}
+import sosimage.imagefile.{ImageFile, bind}
+
+func join(lines: &Vector<String>) -> String {
+    "{lines.join("\n")}\n"
+}
+
+// An ESP32-S3 board with the flash key and the clock key.
+func board(with_keys: Bool) -> Board {
+    let modules = if with_keys {
+        "modules = [\"s3flash=keys/flash-*\", \"s3clock=keys/clock-*\"]"
+    } else {
+        "modules = []"
+    }
+    var lines: Vector<String> = [
+        "format = 1",
+        "[board]",
+        "name = \"esp32s3\"",
+        "triple = \"xtensa-esp-unknown-elf\"",
+        "tier = \"flat\"",
+        "hal = \"hal/xtensa-esp32s3\"",
+        "placement = \"copied\"",
+        modules,
+        "cflags = []",
+        "[emulator]",
+        "program = \"qemu-system-xtensa\"",
+        "args = []",
+        "[ram.kernel]",
+        "use = \"kernel\"",
+        "speed = \"fast\"",
+        "base = 0x3FC8_C000",
+        "len = 0x2_4000",
+        "[ram.sram]",
+        "use = \"process\"",
+        "speed = \"fast\"",
+        "base = 0x3FCB_0000",
+        "len = 0x4_0000",
+        "atomics = true",
+        "[ram.default]",
+        "process = \"sram\"",
+        "pool = \"sram\""]
+    if with_keys {
+        try! lines.push("[keys.flash]")
+        try! lines.push("module = \"s3flash\"")
+        try! lines.push("values = [\"rom\", \"dio80\", \"qio80\", \"dio40\", \"qio40\"]")
+        // A key whose first listed value is not what an unstated build uses.
+        try! lines.push("[keys.clock]")
+        try! lines.push("module = \"s3clock\"")
+        try! lines.push("values = [\"rom\", \"pll80\", \"pll160\", \"pll240\"]")
+    }
+    try! Board.parse(join(&lines), "hal/xtensa-esp32s3/board.toml")
+}
+
+func declaration(build: String) -> Declaration {
+    let lines: Vector<String> = ["format = 1", "arena = 0x1000",
+        "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+        build]
+    try! Declaration.parse(join(&lines), "radio/process.toml", main: true)
+}
+
+func declaration_refusal(build: String) -> String {
+    let lines: Vector<String> = ["format = 1", "arena = 0x1000",
+        "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+        build]
+    match Declaration.parse(join(&lines), "radio/process.toml", main: true) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func rule_text() -> String {
+    "[build]\nkeys = \{ flash = [\"qio80\", \"qio40\"] \}"
+}
+
+func image_text(keys: String) -> String {
+    "format = 1\n[image]\nname = \"c\"\nboard = \"esp32s3\"\ntick = true\n{keys}[root]\npackage = \"stock\"\n[[process]]\nname = \"radio\"\npackage = \"radio\"\n"
+}
+
+// What binding `text` against the declaration `build` on `b` refuses, or "".
+func bind_refusal(b: &Board, build: String, text: String) -> String {
+    var decls = Vector<Declaration>()
+    try! decls.push(declaration(build))
+    let image = try! ImageFile.parse(text, "i.toml", &b, 4)
+    match bind(&image, &b, &decls, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func expect(got: String, want: String) {
+    if not got.equals(want) {
+        print("expected: {want}")
+        print("got:      {got}")
+    }
+    assert(got.equals(want), "the refusal: expected [{want}], got [{got}]")
+}
+
+func main() {
+    // The reader: each row in the file's order, and its refusals.
+    let d = declaration("[build]\nkeys = \{ flash = [\"qio80\", \"qio40\"], stall = [\"off\"] \}")
+    assert(d.key_rules.len() == 2, "two rows")
+    borrow let first = d.key_rules[0] {
+        assert(first.key.equals("flash") && first.values.len() == 2, "the flash row")
+        assert((first.values.get(1) ?? "").equals("qio40"), "its values in order")
+    }
+    assert(declaration("").key_rules.len() == 0, "no table, no rows")
+    expect(declaration_refusal("[build]\nkeys = \{ flash = [] \}"),
+           "radio/process.toml: line 8, column 10: `flash` in [build] keys lists no value: an image that runs the process could choose none")
+    expect(declaration_refusal("[build]\nkeys = \{ flash = \"qio80\" \}"),
+           "radio/process.toml: line 8, column 18: `flash` in the inline table `build.keys` is a string, not an array")
+    expect(declaration_refusal("[build]\nkeys = \{ flash = [\"qio80\", \"qio80\"] \}"),
+           "radio/process.toml: line 8, column 28: `qio80` is in `flash` twice")
+
+    // An image that states a listed value is accepted.
+    let b = board(true)
+    expect(bind_refusal(&b, rule_text(), image_text("[keys]\nflash = \"qio80\"\n")), "")
+    expect(bind_refusal(&b, rule_text(), image_text("[keys]\nflash = \"qio40\"\n")), "")
+
+    // One that states another value is refused, naming the process, the key
+    // and the value, at the key's own line.
+    expect(bind_refusal(&b, rule_text(), image_text("[keys]\nflash = \"dio80\"\n")),
+           "i.toml: line 7, column 1: the image runs the process radio with the build key `flash` at \"dio80\": its declaration allows \"qio80\", \"qio40\"")
+    expect(bind_refusal(&b, rule_text(), image_text("[keys]\nflash = \"rom\"\n")),
+           "i.toml: line 7, column 1: the image runs the process radio with the build key `flash` at \"rom\": its declaration allows \"qio80\", \"qio40\"")
+
+    // One that states none is refused by name, whatever the declaration lists:
+    // a declaration listing the board's first value does not take it for the
+    // default either.
+    expect(bind_refusal(&b, rule_text(), image_text("")),
+           "i.toml: line 9, column 1: the image runs the process radio, whose declaration restricts the build key `flash`, and states no `flash` key: its declaration allows \"qio80\", \"qio40\"")
+    expect(bind_refusal(&b, "[build]\nkeys = \{ flash = [\"rom\"] \}", image_text("")),
+           "i.toml: line 9, column 1: the image runs the process radio, whose declaration restricts the build key `flash`, and states no `flash` key: its declaration allows \"rom\"")
+    // A key that states another key is no statement of this one.
+    expect(bind_refusal(&b, rule_text(), image_text("[keys]\nclock = \"pll80\"\n")),
+           "i.toml: line 11, column 1: the image runs the process radio, whose declaration restricts the build key `flash`, and states no `flash` key: its declaration allows \"qio80\", \"qio40\"")
+
+    // A key whose first listed value (`rom`) is not what a build uses (the
+    // ESP32's `clock`, `pll80`): a stated listed value is accepted, a stated
+    // `rom` the declaration leaves out is refused, and an unstated key is
+    // refused, not taken for `rom`.
+    let clock_rule = "[build]\nkeys = \{ clock = [\"pll80\", \"pll160\"] \}"
+    expect(bind_refusal(&b, clock_rule, image_text("[keys]\nclock = \"pll80\"\n")), "")
+    expect(bind_refusal(&b, clock_rule, image_text("[keys]\nclock = \"rom\"\n")),
+           "i.toml: line 7, column 1: the image runs the process radio with the build key `clock` at \"rom\": its declaration allows \"pll80\", \"pll160\"")
+    expect(bind_refusal(&b, clock_rule, image_text("")),
+           "i.toml: line 9, column 1: the image runs the process radio, whose declaration restricts the build key `clock`, and states no `clock` key: its declaration allows \"pll80\", \"pll160\"")
+    expect(bind_refusal(&b, "[build]\nkeys = \{ clock = [\"rom\"] \}", image_text("")),
+           "i.toml: line 9, column 1: the image runs the process radio, whose declaration restricts the build key `clock`, and states no `clock` key: its declaration allows \"rom\"")
+
+    // A process with no table is held to nothing.
+    expect(bind_refusal(&b, "", image_text("")), "")
+
+    // A board without the key refuses the image.
+    let bare = board(false)
+    expect(bind_refusal(&bare, rule_text(), image_text("")),
+           "i.toml: line 9, column 1: the process radio's declaration restricts the build key `flash`, which the board esp32s3 does not have")
+}

@@ -34274,9 +34274,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         "expect_regex": [r"\A(?![\s\S]*radio: GUARD)"],
         "expect_clean_exit": False,
     })
-    # The same image at the ROM's clock, which the radio's first stage refuses:
-    # it ends before it calibrates, so root's end path runs, which the
-    # emulator never reaches in `radio_bringup`.
+    # The same image at the `pll80` clock, whose delay rate the radio's first
+    # stage refuses: it ends before it calibrates, so root's end path runs,
+    # which the emulator never reaches in `radio_bringup`. (The ROM's own
+    # clock cannot be the one: the radio's declaration allows only the
+    # flash keys at 80 MHz, and those need a clock on the PLL.)
     process_cases.append({
         "name": "radio_bringup_rom",
         "expect_gap": True,
@@ -34430,6 +34432,24 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         "image_file": {arch["name"]: "refused/radio_config_missing_s3.toml"},
         "expect_build_error": "the input `radioconfig` of the process radio "
                               "has no value",
+        "expect_out": [],
+        "expect_clean_exit": False,
+    })
+    # An image that runs the radio at a flash key its declaration does not
+    # list (here `rom`, whose cache refills make the
+    # radio's critical sections and interrupt latency milliseconds long) is
+    # refused, naming the process, the key and the value
+    # (`tests/images/refused/radio_flash_rom_s3.toml`).
+    process_cases.append({
+        "name": "radio_flash_rom",
+        "board": "r8",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {ESP32S3_R8_ARCH["name"]:
+                       "refused/radio_flash_rom_s3.toml"},
+        "expect_build_error": "the image runs the process radio with the "
+                              "build key `flash` at \"rom\": its "
+                              "declaration allows "
+                              "\"qio80\", \"qio40\", \"dio80\", \"dio40\"",
         "expect_out": [],
         "expect_clean_exit": False,
     })

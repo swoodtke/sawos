@@ -455,6 +455,29 @@ fire with no handler registered; `radio_intr_thread_fails`
 by `tools/sosimage/tests/radio_band_map.saw`, which reads this directory's
 `process.toml`.
 
+**Latency and the flash key.** An interrupt waits for the adapter's critical
+section (`section.c`) when a thread holds it, and for the kernel's own path to
+the interrupt thread. The radio runs in place from flash and its working set is
+far larger than the instruction cache, so how the cache refills decides both.
+At the flash key `rom` (hal/xtensa-esp32s3/ABI.md §18d) a 32-byte line is read
+with `03h` on one line at 20 MHz: thousands of cycles for each miss. B4's
+scan at that key had adapter sections of 190k to 530k cycles (0.8 to 2.2 ms at
+240 MHz) with no kernel call and no radio interrupt fire inside them, code of a
+few dozen instructions each, and the MAC line's worst delivery was 1.35 to 2.4
+ms. At `qio80` (`EBh`, four lines, 80 MHz) the same image's longest sections
+are about 27k cycles, none is over 60000, and the MAC line's worst delivery is
+about 172 us, under the 200 us bar; the PHY's first enable also takes 46 ms
+instead of 73 to 79. The tick and the sampler made no difference to the long
+sections, and the long ones are not code of the adapter's own: a section that
+holds only a kernel interrupt is still the longest at `qio80`, because the
+kernel's interrupt path (`service_irq`, `deliver_line`, `on_external_irq`) is
+not in a hot group and runs from flash, cold.
+
+So the declaration allows only the 80 MHz flash keys and the 40 MHz ones
+(`[build] keys`, which the builder holds an image to), and every radio test
+image states `flash = "qio80"`. A flash key but `rom` needs a clock key on the
+PLL, so the radio cannot run at the ROM's clock.
+
 ## The PHY's bring-up
 
 `radio_bringup` (`bringup.c`) is what `main` runs: the radio test image of board

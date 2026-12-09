@@ -251,6 +251,15 @@ with `main`, and each grown heap's handles).
   take from the build environment. The only source is `"wifi"`. Each key must
   be an input with a default, since the default, a stub, is what stands when
   the environment gives nothing. See [Environment inputs](#environment-inputs).
+- `keys` -- table of build key name to list of values, optional. The build
+  keys an image must choose from when it runs this process, such as the flash
+  read the process's speed depends on. Each name is a build key of the image's
+  board. An image that runs the process must state each of these keys in its
+  own `[keys]`, at one of the listed values: an image that states none is
+  refused, naming the process and the key, and one that states another value,
+  naming the process, the key and the value. No default is inferred, since
+  what an unstated key builds at is the profile's. A board without the key
+  refuses the image.
 - `oz` -- boolean, optional, default `true`. Build the process with `-Oz`.
   Set it `false` for a program that wants speed over size.
 
