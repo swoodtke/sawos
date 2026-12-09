@@ -26,7 +26,8 @@
 //   5  the PHY's version
 //   6  the same words after
 //   7  the arenas' high-water marks and the longest critical sections
-//   8  the interrupt lines' latency records
+//   8  the interrupt lines' latency records: how many lines the interrupt
+//      threads hold, and for each its fires and its worst delivery
 //   9  the PHY disabled
 //
 // Answers 0 when every step ran, and 1 when a ROM word was not as the ROM's

@@ -1,0 +1,48 @@
+// A thread that fails (`stop_test.c`). Root starts the two interrupt threads
+// and replaces the Waiter of Wi-Fi's, which frees the old one: the thread
+// parked on it wakes `Revoked` and ends with that error, and the adapter stops
+// the radio at once, naming the Wi-Fi thread. A radio that waited for `finish`
+// prints the line after.
+
+import radiothread.{IntrGroup, intr_group, GROUP_WIFI, GROUP_BT}
+import sos.{SosStatus}
+import sosmain
+
+extern "C" {
+    func radio_stop_test_window(window: UInt)
+    func radio_stop_test_wait()
+}
+
+/// The boot record the case's one device row makes: UART0's window.
+static TAG_UART: UInt = 0
+
+/// UART0's line on the riscv32 `virt` board, and three the board's virtio
+/// transports hold, which nothing raises.
+static LINE_UART: UInt = 10
+
+func run() unsafe -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_UART) else { return SosStatus.NoResource }
+    guard var window = record.take_iomemory() else { return SosStatus.NoResource }
+    let mapping = try sosmain.context().process().map(iomemory: &window)
+    radio_stop_test_window(try mapping.base())
+    let mac = try sosmain.context().system().interrupt_bind(line: LINE_UART)
+    let pwr = try sosmain.context().system().interrupt_bind(line: 1)
+    let bb = try sosmain.context().system().interrupt_bind(line: 2)
+    let ble = try sosmain.context().system().interrupt_bind(line: 3)
+    var wifi = try intr_group(GROUP_WIFI, 0, move mac, 1, move pwr)
+    var bt = try intr_group(GROUP_BT, 2, move bb, 3, move ble)
+    try wifi.start()
+    try bt.start()
+    print("SOS radiointr: the Wi-Fi thread loses its Waiter")
+    try wifi.lose_waiter()
+    radio_stop_test_wait()
+    print("SOS radiointr: the radio went on")
+    let _ = move mapping
+    return
+}
+
+func main() -> Result<Void, SosStatus> {
+    try run()
+    return
+}

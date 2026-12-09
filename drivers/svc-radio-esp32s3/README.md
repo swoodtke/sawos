@@ -4,8 +4,9 @@ The ESP32-S3's radio as far as the PHY's calibration. Espressif's Wi-Fi, PHY,
 coexistence and BLE archives are linked, windowed, into one process behind
 adapter tables, against the mask ROM's linker scripts. The tables' RTOS
 objects, software timers, critical sections, memory, RAM store, random numbers,
-MAC addresses, the ROM's character output, and the PHY's enable, clock and
-reset are the adapter's own; every other member is a stub. The process runs the
+MAC addresses, the ROM's character output, the PHY's enable, clock and
+reset, and the interrupt entries are the adapter's own; every other member is
+a stub. The process runs the
 PHY's bring-up (`src/bringup.c`, below) and nothing else of the libraries; the
 rest of them is held by the link and by the checks in `tools/radiolink.py`, and
 the adapter's part is run by programs of its own (below).
@@ -53,8 +54,10 @@ The pin holds the seven archives a station and the BLE controller link
   (`hal/xtensa-common/user/user.ld`). No `esp32s3.rom.ble_*.ld` is linked:
   those scripts are knock-outs, pointing a disabled feature's handlers at
   address 0x4000_0000.
-- `process.toml`: the declaration: its internal arena (`arena`), its frames
-  heap (`[heap.frames]`), the build input `radioconfig`, and its
+- `process.toml`: the declaration: its band map and `bands-alone-above` (below,
+  "The interrupt lines"), its four interrupt lines, its internal arena
+  (`arena`), its frames heap (`[heap.frames]`), the build input `radioconfig`,
+  and its
   `[fragments]`: the input-section
   patterns for what the process script's three rules do not name. The
   libraries put code in `.iram1` and the `.wifi*iram` families, strings in
@@ -99,6 +102,8 @@ The pin holds the seven archives a station and the BLE controller link
 - The adapter, below: `adapter.c` and `adapter.h`, `rtos.c`, `timers.c`,
   `section.c`, `ring.c`, `memory.c`, `nvs.c`, `random.c`, `mac.c`, `rom.c` and
   `country.c`, with `rtos.h`, `memory.h`, `platform.h` and `sys.h`.
+- The interrupt lines, below: `intr.c` and `intr.h`, with the interrupt
+  threads in `drivers/radiothread`.
 - The PHY's bring-up, below: `phy.c`, `clock.c`, `phy_init_data.c`,
   `phy_entries.c`, `format.c`, `bringup.c`, with `phy.h`, `format.h` and
   `bringup.h`. `phy_none.c` is the same entries as stubs, for the test programs
@@ -309,7 +314,7 @@ the tables' entries and the tests call directly.
 - **Stopping.** `radio_stop` writes its line to the ring and then ends the
   process; the serve path installs a hook (`radio_set_stop_hook`) that writes
   the ring to the console first, since the ring dies with the process.
-- **What is not here.** The interrupt entries, the coexistence entries, the log
+- **What is not here.** The coexistence entries, the log
   entries (`_log_write` and the libraries' `coexist_printf`, `net80211_printf`
   and `pp_printf` hooks, which still stop the process), `_get_time` and
   `_slowclk_cal_get` are stubs.
@@ -328,6 +333,114 @@ is no block, the country asked before it was set, a random number from a
 generator that refuses. The ROM's character output is driven by a stand-in for
 `ets_printf` that calls the installed `_putc1`. None reads the clock for more
 than "at least this long".
+
+## The interrupt lines
+
+Four lines, of two devices, are the radio's: the Wi-Fi MAC's `mac` and `pwr`
+(matrix sources 0 and 2) and the BT baseband's and the BLE controller's
+(sources 5 and 8). The declaration names each as a `line` record by the board's
+row and line name (`WIFI_MAC`'s `mac` and `pwr`, `BT_BB`, `BLE_CORE`), so the
+stock root binds them and gives the radio the four Interrupts as boot records.
+
+Two threads hold them (`IntrGroup` in `drivers/radiothread`): Wi-Fi's, at
+`Rt2`, holds `mac` and `pwr` on a Waiter of its own, and BT's, at `Rt3`, the
+other two on theirs. Each Waiter also holds an Event, which ends the thread and
+tells it a held line has come on (a poke that cannot be made stops the radio);
+the declaration's quota gives the radio the two Waiters and two Events. A
+thread's stack is 4 KiB from the arena. A thread that ends with an error stops
+the radio at once, naming its group. For each fire a thread reads the line's
+`InterruptOp.Latency` record, claims the fire (`radio_intr_claim`), runs the
+handler the libraries registered (`radio_intr_run`) and acks. The records
+accumulate in the adapter, and board stage B3's eighth stage prints `radio:
+interrupt lines bound: N` and a line for each, `radio: interrupt line NAME: N
+fires, worst N ns`.
+
+**What the libraries register** (ESP-IDF v5.4.1):
+
+- Wi-Fi (`components/esp_wifi/esp32s3/esp_adapter.c`): `_set_intr(cpu, source,
+  number, priority)` routes a source to a CPU interrupt number,
+  `_set_isr(number, handler, arg)` is `xt_set_interrupt_handler`,
+  `_ints_on(mask)` and `_ints_off(mask)` are `esp_cpu_intr_enable` and
+  `_disable` on a mask of numbers, and `_is_from_isr` is `!xPortCanYield()`. A
+  line's handler is the one registered under the number its source was routed
+  to. A source with no line and a number past 31 are refused (a log line and
+  `radio_intr_refused`).
+- BLE (`components/bt/controller/esp32c3/bt.c`, whose table the S3 controller
+  shares): `_interrupt_alloc(cpu, source, handler, arg, &handle)` is
+  `esp_intr_alloc` with the flags the wrapper fixes (`LEVEL3`, `IRAM`, never
+  `ESP_INTR_FLAG_INTRDISABLED`), so the interrupt is on once allocated, and the
+  allocation tells the thread, which runs a fire it held. `_interrupt_free`
+  disables the line before it forgets the handler (as `esp_intr_free` does), so
+  a fire after a free is held, not a stop. An allocation with no handler or for
+  a source that is not BLE's is refused.
+- `_is_from_isr` (`esp_adapter.c:193-195`) and coexistence's `_is_in_isr`
+  (`esp32s3/esp_coex_adapter.c:147-150`) are `!xPortCanYield()`: false in a
+  handler and also inside a critical section of a task, which raises the
+  interrupt level. Here both answer true on an interrupt thread and inside the
+  radio's section (`radio_in_section`). BLE's `_is_in_isr` (`bt.c:700-702`) is
+  `xPortInIsrContext()` and answers true on an interrupt thread alone.
+- A handler and its argument are written, and read by the thread before it
+  calls the handler, inside the radio's section, so a fire cannot run the new
+  handler with the old argument.
+
+**`_ints_off`.** A flag per line. A fire of a line that is off is claimed and
+held: the thread detaches the Interrupt from its Waiter (a fired line is ready
+until it is acked) and does not ack it, so the kernel keeps it masked, and goes
+on serving its group's other line. `_ints_on` (and BLE's enable) clears the flag
+and tells the thread, which runs the handler, acks and attaches the line again.
+A line starts off: a Wi-Fi line is on once `_ints_on` names its number, a BLE
+line once it is allocated, and a fire before is held, not a stop.
+
+**What the libraries assume, and how each holds** (design §4.3):
+
+- *A handler runs to completion before any task* (2). The interrupt threads
+  are at levels 6 and 7, above every task (at most 5), and a thread is
+  preempted only by a higher level, so no task runs in a handler, not even where
+  the handler yields (a yield reaches no lower level).
+- *BT's handlers preempt Wi-Fi's* (3). BT's thread is at level 7 and Wi-Fi's at
+  6, so a BT fire that arrives in a Wi-Fi handler preempts it on the wake and
+  returns first.
+- *A task a handler wakes runs when the handler returns* (4). The woken task is
+  below the handler's thread, so it runs once the thread has acked and parked.
+
+**The bands.** The declaration's map and `bands-alone-above = 3` put the radio's
+bands from `Normal` up above every other child of an image that runs it:
+
+```
+band     Background  Low  Normal  High  Rt0  Rt1  Rt2  Rt3
+level         0       1     4       5    5    5    6    7
+```
+
+`Normal` carries the Wi-Fi tasks of FreeRTOS priority below 19 and `High` the
+rest, `Rt0` the timer thread, `Rt1` the BLE tasks, `Rt2` and `Rt3` the interrupt
+threads. `High`, `Rt0` and `Rt1` share level 5, so those three take turns and
+are not ordered by FreeRTOS priority. Root is not a child and is exempt: its
+watchdog runs at `Rt1`, level 5, and ties with them, which is accepted. The
+builder refuses an image in which another process's map reaches above level 3
+(`sosimage.plan.check_alone_above`), so a full-map neighbour is given a `bands`
+in the image that stops there, as `tests/images/radio_band_clamped_s3.toml`
+does; the refused image is `tests/images/refused/radio_band_alone_s3.toml`. A
+client's `Normal` may not be above its server's, so the radio cannot be a client
+of a console server at a lower level: the radio test image has no console
+driver.
+
+**Tests.** `tests/radio-rtos`'s `radio_rtos` case (and `radio_rtos_windowed` on
+the S3) raises real lines from software and runs three rounds through the
+adapter's tables: Wi-Fi's two lines, with `_ints_off` and `_ints_on`,
+`_is_from_isr` in and out of a handler, a spinning BLE task that must not run
+in a handler, and a BLE task a handler wakes; BT's handler inside Wi-Fi's; and
+BLE's allocate, disable, enable and free, a fire after a free, and a fire held
+across a free and a new allocation. The lines are UART0's transmit-empty
+interrupt and the goldfish RTC's alarm on riscv32, and UART0's and timer group
+1's on the S3. A level line still asserted when the interrupt controller's claim
+is completed is pending again, so a handler can run a second time once its
+device is quiet; the tests' handlers answer only a fire they were armed for.
+The stops each have a case: `radio_intr_nohandler` (`tests/radio-intr-stop`), a
+fire with no handler registered; `radio_intr_thread_fails`
+(`tests/radio-intr-fail`), a thread whose Waiter is freed; and `radio_intr_core`
+(`tests/radio-intr-core`), a thread on core 1. The radio's own band map is held
+by `tools/sosimage/tests/radio_band_map.saw`, which reads this directory's
+`process.toml`.
 
 ## The PHY's bring-up
 
@@ -352,8 +465,9 @@ stop or a hang leaves the line of the step it was in:
 5. the PHY's version;
 6. the same four words, after the PHY ran;
 7. the arenas' high-water marks (`radio_mem_report`) and the longest sections;
-8. the interrupt lines' latency records: none, since the radio binds no line
-   until the interrupt threads exist;
+8. the interrupt lines' latency records: how many lines the interrupt threads
+   hold and, for each, its fires and worst delivery (the program that runs the
+   bring-up without threads, `tests/radio-phy`, binds none);
 9. the PHY disabled.
 
 It answers 1 and `main` exits 1 when a ROM word differs. The kernel's own

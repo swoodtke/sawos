@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "adapter.h"
+#include "intr.h"
 #include "platform.h"
 #include "radio.h"
 
@@ -251,12 +252,6 @@ _Static_assert(sizeof(struct bt_osi_funcs) == 60 * 4,
 // The Wi-Fi table. IDF's initializer never sets `_coex_condition_set`, so it
 // stays NULL here as it does there.
 RADIO_STUB(radio_wifi_env_is_chip)
-RADIO_STUB(radio_wifi_set_intr)
-RADIO_STUB(radio_wifi_clear_intr)
-RADIO_STUB(radio_wifi_set_isr)
-RADIO_STUB(radio_wifi_ints_on)
-RADIO_STUB(radio_wifi_ints_off)
-RADIO_STUB(radio_wifi_is_from_isr)
 RADIO_STUB(radio_wifi_event_post)
 RADIO_STUB(radio_wifi_dport_access_stall_other_cpu_start_wrap)
 RADIO_STUB(radio_wifi_dport_access_stall_other_cpu_end_wrap)
@@ -292,12 +287,12 @@ RADIO_STUB(radio_wifi_coex_schm_flexible_period_get)
 struct wifi_osi_funcs g_wifi_osi_funcs = {
     ._version = 8,
     ._env_is_chip = radio_wifi_env_is_chip,
-    ._set_intr = radio_wifi_set_intr,
-    ._clear_intr = radio_wifi_clear_intr,
-    ._set_isr = radio_wifi_set_isr,
-    ._ints_on = radio_wifi_ints_on,
-    ._ints_off = radio_wifi_ints_off,
-    ._is_from_isr = radio_wifi_is_from_isr,
+    ._set_intr = RF(radio_wifi_set_intr),
+    ._clear_intr = RF(radio_wifi_clear_intr),
+    ._set_isr = RF(radio_wifi_set_isr),
+    ._ints_on = RF(radio_wifi_ints_on),
+    ._ints_off = RF(radio_wifi_ints_off),
+    ._is_from_isr = RF(radio_wifi_is_from_isr),
     ._spin_lock_create = RF(radio_wifi_spin_lock_create),
     ._spin_lock_delete = RF(radio_wifi_spin_lock_delete),
     ._wifi_int_disable = RF(radio_wifi_wifi_int_disable),
@@ -415,7 +410,6 @@ struct wifi_osi_funcs g_wifi_osi_funcs = {
 
 // The coexistence table. IDF's S3 initializer leaves `_env_is_chip` and
 // `_xtal_freq_get` unset, so they stay NULL here.
-RADIO_STUB(radio_coex_is_in_isr)
 RADIO_STUB(radio_coex_debug_matrix_init)
 
 struct coex_adapter_funcs g_coex_adapter_funcs = {
@@ -427,7 +421,7 @@ struct coex_adapter_funcs g_coex_adapter_funcs = {
     ._semphr_give_from_isr = RF(radio_coex_semphr_give_from_isr),
     ._semphr_take = RF(radio_coex_semphr_take),
     ._semphr_give = RF(radio_coex_semphr_give),
-    ._is_in_isr = radio_coex_is_in_isr,
+    ._is_in_isr = RF(radio_coex_is_in_isr),
     ._malloc_internal = RF(radio_coex_malloc_internal),
     ._free = RF(radio_coex_free),
     ._esp_timer_get_time = RF(radio_coex_esp_timer_get_time),
@@ -445,9 +439,6 @@ struct coex_adapter_funcs g_coex_adapter_funcs = {
 // NULL: `_interrupt_handler_set_rsv`, `_cause_sw_intr_to_core`,
 // `_btdm_sleep_exit_phase1`, `_btdm_sleep_exit_phase2` and
 // `_coex_core_ble_conn_dyn_prio_get`.
-RADIO_STUB(radio_bt_interrupt_alloc)
-RADIO_STUB(radio_bt_interrupt_free)
-RADIO_STUB(radio_bt_is_in_isr)
 RADIO_STUB(radio_bt_btdm_lpcycles_2_hus)
 RADIO_STUB(radio_bt_btdm_hus_2_lpcycles)
 RADIO_STUB(radio_bt_btdm_sleep_check_duration)
@@ -461,8 +452,6 @@ RADIO_STUB(radio_bt_coex_schm_status_bit_clear)
 RADIO_STUB(radio_bt_coex_schm_interval_get)
 RADIO_STUB(radio_bt_coex_schm_curr_period_get)
 RADIO_STUB(radio_bt_coex_schm_curr_phase_get)
-RADIO_STUB(radio_bt_interrupt_enable)
-RADIO_STUB(radio_bt_interrupt_disable)
 RADIO_STUB(radio_bt_esp_hw_power_down)
 RADIO_STUB(radio_bt_esp_hw_power_up)
 RADIO_STUB(radio_bt_ets_backup_dma_copy)
@@ -474,8 +463,8 @@ RADIO_STUB(radio_bt_coex_bt_wakeup_request_end)
 struct bt_osi_funcs g_bt_osi_funcs = {
     ._magic = 0xFADEBEAD,
     ._version = 0x00010009,
-    ._interrupt_alloc = radio_bt_interrupt_alloc,
-    ._interrupt_free = radio_bt_interrupt_free,
+    ._interrupt_alloc = RF(radio_bt_interrupt_alloc),
+    ._interrupt_free = RF(radio_bt_interrupt_free),
     ._interrupt_handler_set_rsv = NULL,
     ._global_intr_disable = RF(radio_bt_global_intr_disable),
     ._global_intr_restore = RF(radio_bt_global_intr_restore),
@@ -499,7 +488,7 @@ struct bt_osi_funcs g_bt_osi_funcs = {
     ._queue_recv_from_isr = RF(radio_bt_queue_recv_from_isr),
     ._task_create = RF(radio_bt_task_create),
     ._task_delete = RF(radio_bt_task_delete),
-    ._is_in_isr = radio_bt_is_in_isr,
+    ._is_in_isr = RF(radio_bt_is_in_isr),
     ._cause_sw_intr_to_core = NULL,
     ._malloc = RF(radio_bt_malloc),
     ._malloc_internal = RF(radio_bt_malloc_internal),
@@ -524,8 +513,8 @@ struct bt_osi_funcs g_bt_osi_funcs = {
     ._coex_schm_interval_get = radio_bt_coex_schm_interval_get,
     ._coex_schm_curr_period_get = radio_bt_coex_schm_curr_period_get,
     ._coex_schm_curr_phase_get = radio_bt_coex_schm_curr_phase_get,
-    ._interrupt_enable = radio_bt_interrupt_enable,
-    ._interrupt_disable = radio_bt_interrupt_disable,
+    ._interrupt_enable = RF(radio_bt_interrupt_enable),
+    ._interrupt_disable = RF(radio_bt_interrupt_disable),
     ._esp_hw_power_down = radio_bt_esp_hw_power_down,
     ._esp_hw_power_up = radio_bt_esp_hw_power_up,
     ._ets_backup_dma_copy = radio_bt_ets_backup_dma_copy,

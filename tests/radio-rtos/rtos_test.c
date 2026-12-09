@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "../../drivers/svc-radio-esp32s3/src/tables.c"
+#include "../../drivers/svc-radio-esp32s3/src/intr.h"
 #include "../../drivers/svc-radio-esp32s3/src/rtos.h"
 #include "../../drivers/svc-radio-esp32s3/src/sys.h"
 
@@ -224,6 +225,21 @@ BT_FN(int32_t, b_task_create, _task_create,
        uint32_t c),
       (f, n, s, p, pr, h, c))
 BT_VOID(b_task_delete, _task_delete, (void *t), (t))
+
+WIFI_VOID(w_set_intr, _set_intr,
+          (int32_t c, uint32_t s, uint32_t n, int32_t p), (c, s, n, p))
+WIFI_VOID(w_clear_intr, _clear_intr, (uint32_t s, uint32_t n), (s, n))
+WIFI_VOID(w_set_isr, _set_isr, (int32_t n, void *f, void *a), (n, f, a))
+WIFI_VOID(w_ints_on, _ints_on, (uint32_t m), (m))
+WIFI_VOID(w_ints_off, _ints_off, (uint32_t m), (m))
+WIFI_FN(int32_t, w_is_from_isr, _is_from_isr, (void), ())
+COEX_FN(int32_t, c_is_in_isr, _is_in_isr, (void), ())
+BT_FN(int32_t, b_is_in_isr, _is_in_isr, (void), ())
+BT_FN(int32_t, b_int_alloc, _interrupt_alloc,
+      (int32_t c, int32_t s, void *h, void *a, void **r), (c, s, h, a, r))
+BT_FN(int32_t, b_int_free, _interrupt_free, (void *h), (h))
+BT_FN(int32_t, b_int_enable, _interrupt_enable, (void *h), (h))
+BT_FN(int32_t, b_int_disable, _interrupt_disable, (void *h), (h))
 
 // ---- Helpers --------------------------------------------------------------
 
@@ -1713,7 +1729,600 @@ static void ring(void) {
     end_group("log ring");
 }
 
+
+// ---- The interrupt lines ----------------------------------------------------
+//
+// The image binds four lines and starts the two interrupt threads over them
+// (`main.saw`), and `radio_intr_test_round` runs one round's checks. The lines
+// fire from software: UART0's transmit-empty interrupt, which asserts as soon
+// as it is enabled, and the goldfish RTC's alarm, set a moment ahead. A
+// handler quiets its device, so the line falls before it is acked. The other
+// lines of a round are bound to devices that never raise one.
+//
+// A level line that is still asserted when the interrupt controller's claim is
+// completed is pending again, and is delivered once the line is unmasked, so a
+// handler can run once after the device has been quieted. A device here is
+// armed by the software that raises it, and a handler that finds it not armed
+// has been a spurious one: it quiets the device and returns, and is counted
+// apart. Every wait is on a count a handler keeps or the adapter does, never
+// on how long a fire takes.
+
+static volatile uintptr_t uart_base;
+static volatile uintptr_t second_base;
+static volatile uintptr_t system_base;
+
+static volatile uint32_t uart_armed, rtc_armed, spurious;
+
+#if defined(__XTENSA__)
+
+// The ESP32-S3: UART0's transmit-empty interrupt (its enable word, bit 1,
+// asserts the line while the FIFO is below its threshold, as it is when empty)
+// and timer group 1's timer 0, a level interrupt, armed a few ticks ahead.
+// The timer is set up as ESP-IDF's GPTimer does (`tests/irq-latency` says each
+// step): it counts the crystal's 40 MHz over a divider of two, so a tick is
+// 50 ns.
+#define LINE_UART 27u
+#define LINE_SECOND 53u
+#define TG_CONFIG 0x00u
+#define TG_LO 0x04u
+#define TG_UPDATE 0x0cu
+#define TG_ALARM_LO 0x10u
+#define TG_ALARM_HI 0x14u
+#define TG_LOAD_LO 0x18u
+#define TG_LOAD_HI 0x1cu
+#define TG_LOAD 0x20u
+#define TG_WDT_CONFIG0 0x48u
+#define TG_INT_ENA 0x70u
+#define TG_INT_ST 0x78u
+#define TG_INT_CLR 0x7cu
+#define TG_REGCLK 0xfcu
+#define CFG_USE_XTAL 0x00000200u
+#define CFG_ALARM_EN 0x00000400u
+#define CFG_DIVCNT_RST 0x00001000u
+#define CFG_DIVIDER_MASK 0x1fffe000u
+#define CFG_DIVIDER_2 0x00004000u
+#define CFG_AUTORELOAD 0x20000000u
+#define CFG_INCREASE 0x40000000u
+#define CFG_EN 0x80000000u
+#define ALARM_AHEAD 6000u
+
+static volatile uint32_t *timer_reg(uint32_t offset) {
+    return (volatile uint32_t *)(second_base + offset);
+}
+
+static void timer_config(uint32_t clear, uint32_t set) {
+    *timer_reg(TG_CONFIG) = (*timer_reg(TG_CONFIG) & ~clear) | set;
+}
+
+static uint32_t timer_ticks(void) {
+    *timer_reg(TG_UPDATE) = 1;
+    while (*timer_reg(TG_UPDATE) != 0) {
+    }
+    return *timer_reg(TG_LO);
+}
+
+static void timer_init(void) {
+    volatile uint32_t *clock = (volatile uint32_t *)(system_base + 0x018u);
+    volatile uint32_t *reset = (volatile uint32_t *)(system_base + 0x020u);
+    *clock = *clock | 0x8000u;
+    *reset = *reset | 0x8000u;
+    *reset = *reset & ~0x8000u;
+    *timer_reg(TG_WDT_CONFIG0) = *timer_reg(TG_WDT_CONFIG0) & ~0x4000u;
+    *timer_reg(TG_REGCLK) = *timer_reg(TG_REGCLK) | 0x80000000u;
+    timer_config(CFG_EN | CFG_AUTORELOAD | CFG_ALARM_EN, 0);
+    timer_config(0, CFG_USE_XTAL);
+    timer_config(CFG_DIVIDER_MASK, CFG_DIVIDER_2);
+    timer_config(0, CFG_DIVCNT_RST);
+    *timer_reg(TG_LOAD_LO) = 0;
+    *timer_reg(TG_LOAD_HI) = 0;
+    *timer_reg(TG_LOAD) = 1;
+    timer_config(0, CFG_INCREASE);
+    *timer_reg(TG_INT_CLR) = 1;
+    *timer_reg(TG_INT_ENA) = *timer_reg(TG_INT_ENA) | 1u;
+    timer_config(0, CFG_EN);
+}
+
+static void fire_uart(void) {
+    uart_armed = 1;
+    *(volatile uint32_t *)(uart_base + 0x0cu) = 2;
+}
+
+static void quiet_uart(void) {
+    *(volatile uint32_t *)(uart_base + 0x0cu) = 0;
+}
+
+static void fire_rtc(void) {
+    rtc_armed = 1;
+    timer_config(CFG_ALARM_EN, 0);
+    uint32_t at = timer_ticks() + ALARM_AHEAD;
+    *timer_reg(TG_ALARM_HI) = 0;
+    *timer_reg(TG_ALARM_LO) = at;
+    (void)timer_ticks();
+    timer_config(0, CFG_ALARM_EN);
+}
+
+static void quiet_rtc(void) {
+    timer_config(CFG_ALARM_EN, 0);
+    *timer_reg(TG_INT_CLR) = 1;
+    while ((*timer_reg(TG_INT_ST) & 1u) != 0) {
+    }
+}
+
+#else
+
+// The riscv32 `virt` board: UART0's transmit-empty interrupt, the second
+// register of the NS16550, and the goldfish RTC's alarm (`TIME_LOW`,
+// `TIME_HIGH`, `ALARM_LOW`, `ALARM_HIGH`, `IRQ_ENABLED`, `CLEAR_ALARM`,
+// `ALARM_STATUS`, `CLEAR_INTERRUPT`), set 50 microseconds past the clock, in
+// nanoseconds.
+#define LINE_UART 10u
+#define LINE_SECOND 11u
+
+static void timer_init(void) {
+}
+
+static void fire_uart(void) {
+    uart_armed = 1;
+    ((volatile uint8_t *)uart_base)[1] = 2;
+}
+
+static void quiet_uart(void) {
+    ((volatile uint8_t *)uart_base)[1] = 0;
+}
+
+static void fire_rtc(void) {
+    volatile uint32_t *rtc = (volatile uint32_t *)second_base;
+    rtc_armed = 1;
+    uint32_t low = rtc[0];
+    uint32_t high = rtc[1];
+    uint64_t alarm = (((uint64_t)high << 32) | low) + 50000u;
+    rtc[4] = 1;
+    rtc[3] = (uint32_t)(alarm >> 32);
+    rtc[2] = (uint32_t)alarm;
+}
+
+static void quiet_rtc(void) {
+    volatile uint32_t *rtc = (volatile uint32_t *)second_base;
+    rtc[5] = 1;
+    rtc[7] = 1;
+    rtc[4] = 0;
+}
+
+#endif
+
+// The lines of the two devices, for `main.saw` to bind.
+uint32_t radio_intr_test_line(uint32_t which) {
+    return which == 0 ? LINE_UART : LINE_SECOND;
+}
+
+// The windows `main.saw` mapped: UART0's, the second device's, and on the S3
+// SYSTEM's (0 on the riscv32 board).
+void radio_intr_test_windows(uintptr_t uart, uintptr_t second,
+                             uintptr_t system) {
+    uart_base = uart;
+    second_base = second;
+    system_base = system;
+    timer_init();
+}
+
+// Quiet the device and say whether this run answers a fire that was raised.
+static int uart_answers(void) {
+    quiet_uart();
+    if (!uart_armed) {
+        spurious = spurious + 1;
+        return 0;
+    }
+    uart_armed = 0;
+    return 1;
+}
+
+static int rtc_answers(void) {
+    quiet_rtc();
+    if (!rtc_armed) {
+        spurious = spurious + 1;
+        return 0;
+    }
+    rtc_armed = 0;
+    return 1;
+}
+
+// What the handlers saw and did, in order, one letter each.
+static char trace[16];
+static volatile uint32_t trace_length;
+
+static void note(char letter) {
+    if (trace_length < sizeof trace - 1) {
+        trace[trace_length] = letter;
+        trace_length = trace_length + 1;
+        trace[trace_length] = '\0';
+    }
+}
+
+static int trace_is(const char *expected) {
+    uint32_t i = 0;
+    for (; expected[i] != '\0'; i = i + 1) {
+        if (i >= trace_length || trace[i] != expected[i]) {
+            return 0;
+        }
+    }
+    return i == trace_length;
+}
+
+#define WAIT_FOR(condition) YIELD_UNTIL(condition)
+
+// Whether each `_is_in_isr` answered true inside a handler.
+static volatile int seen_wifi, seen_coex, seen_bt;
+static volatile uint32_t uart_hits, rtc_hits;
+
+static void uart_handler(void *argument) {
+    if (!uart_answers()) {
+        return;
+    }
+    seen_wifi = w_is_from_isr();
+    seen_coex = c_is_in_isr();
+    seen_bt = b_is_in_isr();
+    uart_hits = uart_hits + 1;
+    note((char)(uintptr_t)argument);
+}
+
+static void rtc_handler(void *argument) {
+    if (!rtc_answers()) {
+        return;
+    }
+    rtc_hits = rtc_hits + 1;
+    note((char)(uintptr_t)argument);
+}
+
+// Assumption 2: a handler runs to completion before any task. A BLE task, the
+// highest a task is (`Rt1`), spins, yielding at its own level, with the UART's
+// interrupt raised; the handler yields in the middle of itself, and the task
+// must not have run between its two reads.
+static volatile uint32_t spin_count, spin_begin, spin_end, spin_target;
+
+static void spinning_task(void *argument) {
+    (void)argument;
+    fire_uart();
+    while (uart_hits < spin_target) {
+        spin_count = spin_count + 1;
+        radio_task_yield();
+    }
+    w_task_delete(NULL);
+}
+
+static void completing_handler(void *argument) {
+    (void)argument;
+    if (!uart_answers()) {
+        return;
+    }
+    spin_begin = spin_count;
+    radio_task_yield();
+    spin_end = spin_count;
+    uart_hits = uart_hits + 1;
+}
+
+// Assumption 4: a task a handler wakes runs after the handler returns. The
+// task is a BLE task, above main and every other task, and waits on a
+// semaphore the handler gives.
+static void *wake_sem;
+
+static void waiting_task(void *argument) {
+    (void)argument;
+    w_sem_take(wake_sem, FOREVER);
+    note('T');
+}
+
+static void waking_handler(void *argument) {
+    (void)argument;
+    if (!uart_answers()) {
+        return;
+    }
+    note('H');
+    w_sem_give(wake_sem);
+    note('h');
+}
+
+// Assumption 3: a BT handler preempts a Wi-Fi handler. The Wi-Fi handler
+// raises the BT line and waits, spinning, for the BT handler to have run; a
+// BT thread that does not outrank it never gets to.
+static volatile int bt_done;
+static int unrelated;
+
+static void wifi_order_handler(void *argument) {
+    (void)argument;
+    if (!uart_answers()) {
+        return;
+    }
+    note('W');
+    fire_rtc();
+    while (!bt_done) {
+    }
+    note('w');
+    uart_hits = uart_hits + 1;
+}
+
+static void bt_order_handler(void *argument) {
+    (void)argument;
+    if (!rtc_answers()) {
+        return;
+    }
+    note('B');
+    bt_done = 1;
+    note('b');
+}
+
+static void begin_round(void) {
+    radio_intr_reset();
+    trace_length = 0;
+    trace[0] = '\0';
+    uart_hits = rtc_hits = 0;
+    uart_armed = rtc_armed = 0;
+    seen_wifi = seen_coex = seen_bt = 0;
+}
+
+static void lines_bound(void) {
+    check("lines: the four lines are bound", radio_intr_bound() == 4);
+    check("lines: they are named", radio_intr_name(RADIO_LINE_MAC)[0] == 'm' &&
+                                       radio_intr_name(RADIO_LINE_PWR)[0] == 'p' &&
+                                       radio_intr_name(RADIO_LINE_BB)[0] == 'b' &&
+                                       radio_intr_name(RADIO_LINE_BLE)[1] == 'l');
+}
+
+// The fires the kernel measured are the fires the threads claimed, line by
+// line: a thread reads each line's record as it takes the fire.
+static void measured(void) {
+    for (uint32_t slot = 0; slot < RADIO_LINES; slot = slot + 1) {
+        check("lines: every fire taken was measured",
+              radio_intr_fires(slot) == radio_intr_claimed(slot));
+        check("lines: and the worst of them is kept",
+              radio_intr_claimed(slot) == 0 || radio_intr_worst_ns(slot) > 0);
+    }
+}
+
+// Give the threads a few turns, so a handler that would run anyway has.
+static void settle(void) {
+    for (int i = 0; i < 4; i = i + 1) {
+        radio_task_yield();
+    }
+}
+
+// Wi-Fi's lines: `mac` on UART0 and `pwr` on the RTC.
+static void round_wifi(void) {
+    begin_round();
+    lines_bound();
+    // A line starts off, and a fire before its number is on, or before any
+    // handler is registered, is held and not a stop.
+    w_set_intr(0, RADIO_SOURCE_WIFI_MAC, 5, 1);
+    fire_uart();
+    WAIT_FOR(radio_intr_claimed(RADIO_LINE_MAC) == 1);
+    settle();
+    check("start: a fire with no handler and no `_ints_on` is held",
+          radio_intr_ran(RADIO_LINE_MAC) == 0 && uart_hits == 0);
+    w_set_isr(5, (void *)uart_handler, (void *)(uintptr_t)'M');
+    w_set_intr(0, RADIO_SOURCE_WIFI_PWR, 6, 1);
+    w_set_isr(6, (void *)rtc_handler, (void *)(uintptr_t)'P');
+    settle();
+    check("start: a handler set does not turn the line on", uart_hits == 0);
+    w_ints_on((1u << 5) | (1u << 6));
+    w_clear_intr(RADIO_SOURCE_WIFI_MAC, 5);
+    check("isr: a source of no line and a number past 31 are refused, and "
+          "counted",
+          radio_intr_refused() == 0 &&
+              (w_set_intr(0, 7, 5, 1), radio_intr_refused() == 1) &&
+              (w_set_intr(0, RADIO_SOURCE_WIFI_MAC, 32, 1),
+               radio_intr_refused() == 2) &&
+              (w_set_isr(32, (void *)uart_handler, NULL),
+               radio_intr_refused() == 3));
+
+    check("isr: main is not in a handler",
+          !w_is_from_isr() && !c_is_in_isr() && !b_is_in_isr());
+    WAIT_FOR(uart_hits == 1);
+    check("isr: the held fire runs once its number is on, with the handler's "
+          "argument",
+          trace_is("M"));
+    check("isr: it is in a handler for all three tables",
+          seen_wifi && seen_coex && seen_bt);
+    check("isr: and main is not, after it", !w_is_from_isr());
+    // Inside the radio's critical section a task is where `!xPortCanYield()`
+    // is true: Wi-Fi's and coexistence's entries say so, BLE's does not.
+    uint32_t level = w_int_disable(NULL);
+    check("isr: in a critical section Wi-Fi's and coexistence's answer true",
+          w_is_from_isr() && c_is_in_isr());
+    check("isr: and BLE's, `xPortInIsrContext`, answers false", !b_is_in_isr());
+    w_int_restore(NULL, level);
+    check("isr: after the section all three answer false",
+          !w_is_from_isr() && !c_is_in_isr() && !b_is_in_isr());
+    fire_rtc();
+    WAIT_FOR(rtc_hits == 1);
+    check("isr: `pwr` runs its own handler", trace_is("MP"));
+    settle();
+
+    // `_ints_off` holds a handler: the thread has the fire and does not run
+    // it, and the other line of its group is served meanwhile.
+    w_ints_off(1u << 5);
+    w_ints_off(1u << 20);
+    uint32_t claimed = radio_intr_claimed(RADIO_LINE_MAC);
+    fire_uart();
+    WAIT_FOR(radio_intr_claimed(RADIO_LINE_MAC) > claimed);
+    settle();
+    check("ints_off: a fire of a line that is off is claimed and not run",
+          uart_hits == 1 && trace_is("MP"));
+    fire_rtc();
+    WAIT_FOR(rtc_hits == 2);
+    check("ints_off: the group's other line is served while it is held",
+          uart_hits == 1 && trace_is("MPP"));
+    w_ints_on(1u << 5);
+    WAIT_FOR(uart_hits == 2);
+    check("ints_on: the held handler runs once its line is on",
+          trace_is("MPPM"));
+    settle();
+
+    // Assumption 2.
+    w_set_isr(5, (void *)completing_handler, NULL);
+    uart_hits = 0;
+    spin_target = 1;
+    void *task = NULL;
+    check("handler: the spinning BLE task is created",
+          b_task_create((void *)spinning_task, "spinner", 2048, NULL, 23, &task,
+                        0) == 1);
+    WAIT_FOR(uart_hits == 1);
+    check("handler: a task did not run between a handler's start and end",
+          spin_end == spin_begin);
+    settle();
+
+    // Assumption 4.
+    w_set_isr(5, (void *)waking_handler, NULL);
+    trace_length = 0;
+    wake_sem = w_sem_create(1, 0);
+    check("handler: the waiting BLE task is created",
+          b_task_create((void *)waiting_task, "waiter", 2048, NULL, 23, &task,
+                        0) == 1);
+    fire_uart();
+    WAIT_FOR(trace_length == 3);
+    check("handler: a task it wakes runs after it returns", trace_is("HhT"));
+    settle();
+    w_sem_delete(wake_sem);
+    measured();
+}
+
+// Assumption 3: `mac` on UART0 and BT's `bb` on the RTC.
+static void round_order(void) {
+    begin_round();
+    bt_done = 0;
+    lines_bound();
+    w_set_intr(0, RADIO_SOURCE_WIFI_MAC, 5, 1);
+    w_set_isr(5, (void *)wifi_order_handler, NULL);
+    w_ints_on(1u << 5);
+    void *handle = NULL;
+    check("bt: the baseband's interrupt is allocated",
+          b_int_alloc(0, RADIO_SOURCE_BT_BB, (void *)bt_order_handler, NULL,
+                      &handle) == 0 && handle != NULL);
+    fire_uart();
+    WAIT_FOR(uart_hits == 1);
+    check("order: BT's handler ran inside Wi-Fi's, and ended first",
+          trace_is("WBbw"));
+    settle();
+    measured();
+}
+
+// BT's lines: `bb` on UART0 and `ble` on the RTC, through the BLE table.
+static void round_bt(void) {
+    begin_round();
+    lines_bound();
+    void *bb = NULL;
+    void *ble = NULL;
+    check("bt: an allocation names a source of the radio",
+          b_int_alloc(0, 3, (void *)uart_handler, NULL, &bb) != 0);
+    check("bt: Wi-Fi's source is not BLE's",
+          b_int_alloc(0, RADIO_SOURCE_WIFI_MAC, (void *)uart_handler, NULL,
+                      &bb) != 0);
+    check("bt: `bb` is allocated",
+          b_int_alloc(0, RADIO_SOURCE_BT_BB, (void *)uart_handler,
+                      (void *)(uintptr_t)'b', &bb) == 0 && bb != NULL);
+    check("bt: `ble` is allocated",
+          b_int_alloc(0, RADIO_SOURCE_RWBLE, (void *)rtc_handler,
+                      (void *)(uintptr_t)'l', &ble) == 0 && ble != NULL);
+    fire_uart();
+    WAIT_FOR(uart_hits == 1);
+    check("bt: an allocated interrupt is on, and runs its handler",
+          trace_is("b") && seen_bt);
+    settle();
+    check("bt: disable is answered", b_int_disable(bb) == 0);
+    uint32_t claimed = radio_intr_claimed(RADIO_LINE_BB);
+    fire_uart();
+    WAIT_FOR(radio_intr_claimed(RADIO_LINE_BB) > claimed);
+    settle();
+    check("bt: a disabled interrupt's fire is held", uart_hits == 1);
+    fire_rtc();
+    WAIT_FOR(rtc_hits == 1);
+    check("bt: the other line is served meanwhile", uart_hits == 1);
+    check("bt: enable is answered", b_int_enable(bb) == 0);
+    WAIT_FOR(uart_hits == 2);
+    check("bt: the held handler runs once enabled", trace_is("blb"));
+    settle();
+    // Free disables first: a fire after a free is held and not a stop, and a
+    // new allocation, which leaves the interrupt on, runs it.
+    check("bt: free is answered", b_int_free(bb) == 0);
+    check("bt: free forgets the handler", !radio_intr_handler_set(RADIO_LINE_BB));
+    uint32_t hits = uart_hits;
+    claimed = radio_intr_claimed(RADIO_LINE_BB);
+    fire_uart();
+    WAIT_FOR(radio_intr_claimed(RADIO_LINE_BB) > claimed);
+    settle();
+    check("bt: a fire after a free is held", uart_hits == hits);
+    check("bt: alloc with no handler is refused",
+          b_int_alloc(0, RADIO_SOURCE_BT_BB, NULL, NULL, &bb) != 0);
+    settle();
+    check("bt: and leaves the line as it was", uart_hits == hits);
+    check("bt: alloc again",
+          b_int_alloc(0, RADIO_SOURCE_BT_BB, (void *)uart_handler,
+                      (void *)(uintptr_t)'c', &bb) == 0);
+    WAIT_FOR(uart_hits == hits + 1);
+    check("bt: alloc leaves the interrupt on and runs the held fire",
+          trace_is("blbc"));
+    settle();
+    // Disable, fire, free, alloc, enable: the fire held across the free runs
+    // at the allocation, and the enable that follows is harmless.
+    check("bt: disable again", b_int_disable(bb) == 0);
+    claimed = radio_intr_claimed(RADIO_LINE_BB);
+    hits = uart_hits;
+    fire_uart();
+    WAIT_FOR(radio_intr_claimed(RADIO_LINE_BB) > claimed);
+    settle();
+    check("bt: the fire is held", uart_hits == hits);
+    check("bt: free the disabled line", b_int_free(bb) == 0);
+    settle();
+    check("bt: it is still held", uart_hits == hits);
+    check("bt: alloc once more",
+          b_int_alloc(0, RADIO_SOURCE_BT_BB, (void *)uart_handler,
+                      (void *)(uintptr_t)'d', &bb) == 0);
+    WAIT_FOR(uart_hits == hits + 1);
+    check("bt: the held fire runs at the allocation", trace_is("blbcd"));
+    check("bt: an enable after it is answered", b_int_enable(bb) == 0);
+    settle();
+    check("bt: a handle that is no line's is refused",
+          b_int_enable(&unrelated) != 0 && b_int_disable(NULL) != 0 &&
+              b_int_free(&unrelated) != 0);
+    check("bt: free is answered", b_int_free(bb) == 0 &&
+                                      b_int_free(ble) == 0);
+    measured();
+}
+
+// A check of `main.saw`'s that failed, by number.
+void radio_intr_test_fail(uintptr_t what) {
+    static const char *const names[] = {
+        "lines: an interrupt thread that serves has an ID",
+        "lines: a thread that is finished is no interrupt thread",
+    };
+    check(names[what], 0);
+    total_failed = total_failed + failed;
+    failed = 0;
+}
+
+int32_t radio_intr_test_round(uint32_t round) {
+    failed = 0;
+    switch (round) {
+    case 0:
+        round_wifi();
+        end_group("interrupt lines: Wi-Fi");
+        break;
+    case 1:
+        round_order();
+        end_group("interrupt lines: BT over Wi-Fi");
+        break;
+    default:
+        round_bt();
+        end_group("interrupt lines: BLE");
+        break;
+    }
+    return total_failed == 0 ? 0 : 1;
+}
+
 int32_t radio_rtos_test(void) {
+    // Before any round has reset them, the lines are as the process starts.
+    for (uint32_t slot = 0; slot < RADIO_LINES; slot = slot + 1) {
+        check("lines: a line starts off", radio_intr_off(slot) != 0);
+    }
+    end_group("interrupt lines: start");
     semaphores();
     mutexes();
     queues();
@@ -1723,6 +2332,11 @@ int32_t radio_rtos_test(void) {
     sections();
     section_lengths();
     ring();
+    return total_failed == 0 ? 0 : 1;
+}
+
+// The last line of the run, after the interrupt rounds.
+int32_t radio_rtos_finish(void) {
     out("SOS radiortos: done\n");
     return total_failed == 0 ? 0 : 1;
 }

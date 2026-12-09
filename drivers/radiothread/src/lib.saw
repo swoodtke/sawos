@@ -11,9 +11,28 @@
 //! layer: the frames heap, the pool the process's declaration gives under
 //! slot `FRAMES` (`radio_pool_alloc`, `radio_pool_free`, `radio_pool_state`),
 //! and the kernel's generator (`radio_system_random_u32`).
+//!
+//! The radio's interrupt threads are Saw's too (`IntrGroup`): a thread holds
+//! the Interrupts of its lines on a Waiter, and for each fire reads the line's
+//! latency record, has the adapter's C run the handler the libraries
+//! registered (`drivers/svc-radio-esp32s3/src/intr.c`) and acks.
 
-import sos.{Heap, Priority}
+import sos.{Event, Heap, Interrupt, Priority, SosStatus, Thread, WaitResult,
+            Waiter}
 import sosmain
+
+extern "C" {
+    func radio_intr_stack_top(group: UInt) -> UInt
+    func radio_intr_bind(slot: UInt)
+    func radio_intr_unbind(group: UInt)
+    func radio_intr_begin(group: UInt)
+    func radio_intr_note(slot: UInt, fires: UInt, worst_ns: UInt)
+    func radio_intr_claim(slot: UInt) -> UInt
+    func radio_intr_off(slot: UInt) -> UInt
+    func radio_intr_run(slot: UInt)
+    func radio_intr_thread_failed(group: UInt)
+    func radio_intr_poke_failed()
+}
 
 /// The frames heap's slot: the radio's declaration says `[heap.frames]` with
 /// this `slot`, and a test image that links the adapter says the same.
@@ -107,4 +126,209 @@ public func radio_system_random_u32(out: UnsafePointer<UInt32>) unsafe -> UInt {
     }
     out[0] = word
     0
+}
+
+/// The Waiter's keys: the two lines of a group, and the event that ends the
+/// thread or tells it a held line has come on.
+static KEY_FIRST: UInt = 1
+static KEY_SECOND: UInt = 2
+static KEY_EVENT: UInt = 3
+
+/// The event's bits.
+static BIT_STOP: UInt = 1
+static BIT_ON: UInt = 2
+
+/// The groups' addresses, which `radio_intr_poke` reads; 0 for a group with
+/// no thread.
+unsafe static var GROUPS: [UInt; 2] = [0, 0]
+
+/// The groups: Wi-Fi's thread runs at `Rt2`, BT's above it at `Rt3`
+/// (`RADIO_GROUP_WIFI` and `RADIO_GROUP_BT` in `intr.h`).
+public static GROUP_WIFI: UInt = 0
+public static GROUP_BT: UInt = 1
+
+/// One interrupt thread and what it holds: a Waiter with its two lines and an
+/// event attached, and the adapter's slot for each line.
+///
+/// It lives where its owner put it and must not move once `start` has run,
+/// since the thread reads it by address. `finish` ends the thread and joins
+/// it, after which the group may be dropped, which releases the Interrupts.
+public struct IntrGroup {
+    waiter: Waiter,
+    event: Event,
+    first: Interrupt,
+    second: Interrupt,
+    group: UInt,
+    first_slot: UInt,
+    second_slot: UInt,
+    /// A line that fired while its handler's CPU interrupt was off: the thread
+    /// has not acked it, and runs it once the line is on.
+    held_first: Bool,
+    held_second: Bool,
+    thread: Thread?,
+    /// Why the thread ended, when it failed.
+    failed: SosStatus?,
+}
+
+extension IntrGroup: NoCopy {}
+
+/// Make the group `group` (`GROUP_WIFI` or `GROUP_BT`) over two lines, each
+/// attached to its Waiter, and tell the adapter they are bound.
+public func intr_group(group: UInt, first_slot: UInt, first: Interrupt,
+                       second_slot: UInt,
+                       second: Interrupt) -> Result<IntrGroup, SosStatus> {
+    let waiter = try sosmain.context().process().waiter_create()
+    let event = try sosmain.context().process().event_create()
+    try waiter.add(event: &event, key: KEY_EVENT)
+    try waiter.add(interrupt: &first, key: KEY_FIRST)
+    try waiter.add(interrupt: &second, key: KEY_SECOND)
+    radio_intr_bind(first_slot)
+    radio_intr_bind(second_slot)
+
+    return IntrGroup(waiter: move waiter, event: move event, first: move first,
+                     second: move second, group: group,
+                     first_slot: first_slot, second_slot: second_slot,
+                     held_first: false, held_second: false,
+                     thread: None, failed: None)
+}
+
+/// The handler of `slot`'s line runs and the line is acked once it has ended.
+func run_and_ack(irq: &Interrupt, slot: UInt) -> Result<Void, SosStatus> {
+    radio_intr_run(slot)
+    try irq.ack()
+}
+
+/// A fire of `irq`: its latency record is read, and the handler is run if the
+/// line's CPU interrupt is on. A line that is off is held: detached from the
+/// Waiter (a fired line is ready until it is acked, and the thread would wake
+/// for it again and again), not acked, and attached again once it has run, so
+/// the thread goes on serving its group's other line.
+/// Answers whether the fire is held.
+func fire(waiter: &Waiter, irq: &Interrupt, slot: UInt,
+          key: UInt) -> Result<Bool, SosStatus> {
+    let record = try irq.latency()
+    radio_intr_note(slot, record.fires as UInt, record.worst_ns as UInt)
+    let on = radio_intr_claim(slot) != 0
+    if not on {
+        try waiter.remove(key)
+        return true
+    }
+    try run_and_ack(&irq, slot)
+    return false
+}
+
+/// Runs the lines held that are on now.
+func release_held(g: &var IntrGroup) -> Result<Void, SosStatus> {
+    if g.held_first && radio_intr_off(g.first_slot) == 0 {
+        g.held_first = false
+        try run_and_ack(&g.first, g.first_slot)
+        try g.waiter.add(interrupt: &g.first, key: KEY_FIRST)
+    }
+    if g.held_second && radio_intr_off(g.second_slot) == 0 {
+        g.held_second = false
+        try run_and_ack(&g.second, g.second_slot)
+        try g.waiter.add(interrupt: &g.second, key: KEY_SECOND)
+    }
+}
+
+/// The bits an event's delivery carries: the wait takes the event's word, so
+/// the record is where they are, and a delivery of another kind has none.
+func event_bits(r: &WaitResult) -> UInt {
+    match r.what {
+        case Event(word) -> word,
+        case _ -> 0,
+    }
+}
+
+/// The thread's loop, until the stop bit.
+func serve_group(g: &var IntrGroup) -> Result<Void, SosStatus> {
+    radio_intr_begin(g.group)
+    while true {
+        let wake = try g.waiter.wait()
+        let key = wake.key
+        let bits = event_bits(&wake)
+        let _ = move wake
+        if key == KEY_EVENT {
+            if (bits & BIT_STOP) != 0 {
+                return
+            }
+        } else if key == KEY_FIRST {
+            g.held_first = try fire(&g.waiter, &g.first, g.first_slot, KEY_FIRST)
+        } else if key == KEY_SECOND {
+            g.held_second = try fire(&g.waiter, &g.second, g.second_slot, KEY_SECOND)
+        }
+        try release_held(&var g)
+    }
+}
+
+/// The thread: `at` is its `IntrGroup`.
+func intr_serving(at: UInt) unsafe sync -> UInt {
+    let g = at as UnsafePointer<IntrGroup>
+    try serve_group(&var g[0]) catch {
+        g[0].failed = error
+        // The group's lines go unserved, so the radio stops at once.
+        radio_intr_thread_failed(g[0].group)
+        return 1
+    }
+    0
+}
+
+/// Tell `group`'s thread that a line it held may have come on. The adapter
+/// calls it from `_ints_on` and BLE's `_interrupt_enable`. A signal that fails
+/// would leave a held line unrun, so it stops the radio.
+@export("radio_intr_poke")
+public func radio_intr_poke(group: UInt) unsafe {
+    let at = GROUPS[group as Int]
+    if at == 0 {
+        return
+    }
+    let g = at as UnsafePointer<IntrGroup>
+    try g[0].event.signal(BIT_ON) catch { radio_intr_poke_failed() }
+}
+
+extension IntrGroup {
+    /// Start the group's thread: `Rt2` for Wi-Fi's, `Rt3` for BT's.
+    public func start(&var self) unsafe -> Result<Void, SosStatus> {
+        self.start_on(None)
+    }
+
+    /// The same on core `core` (the thread's own check, which the radio holds
+    /// to core 0, stops the radio on any other).
+    public func start_on(&var self, core: Int?) unsafe -> Result<Void, SosStatus> {
+        let wifi = self.group == GROUP_WIFI
+        let slot = self.group as Int
+        let top = radio_intr_stack_top(self.group)
+        if top == 0 {
+            return SosStatus.NoResource
+        }
+        let entry: FuncPointer<(UInt) sync -> UInt> = intr_serving
+        let at = ((&var self) as UnsafePointer<IntrGroup>) as UInt
+        GROUPS[slot] = at
+        let thread = try sosmain.context().process().thread_create(
+            run: entry, arg: at, stack_top: top)
+        let band = if wifi { Priority.Rt2 } else { Priority.Rt3 }
+        try thread.start(band: band, core: core)
+        self.thread = move thread
+    }
+
+    /// Replace the Waiter with a new one, which frees the old: the thread
+    /// parked on it wakes `Revoked` and ends with that error. For the test of
+    /// a thread that fails.
+    public func lose_waiter(&var self) -> Result<Void, SosStatus> {
+        let fresh = try sosmain.context().process().waiter_create()
+        self.waiter = move fresh
+    }
+
+    /// End the thread and wait for it, then say the lines are no longer
+    /// served. Answers why the thread failed, when it did.
+    public func finish(&var self) unsafe -> Result<Void, SosStatus> {
+        guard let thread = self.thread.take() else { return }
+        try self.event.signal(BIT_STOP)
+        let _ = try thread.join()
+        GROUPS[self.group as Int] = 0
+        radio_intr_unbind(self.group)
+        if let why = self.failed {
+            return why
+        }
+    }
 }

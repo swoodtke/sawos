@@ -1,17 +1,111 @@
-// The radio adapter's RTOS objects, timers, critical sections and log ring,
-// driven through the adapter tables as the libraries drive them
-// (`rtos_test.c` says what each group checks and what makes it red). `main`
-// runs the groups in the C and fails when any check did.
+// The radio adapter's RTOS objects, timers, critical sections, log ring and
+// interrupt lines, driven through the adapter tables as the libraries drive
+// them (`rtos_test.c` says what each group checks and what makes it red).
+// `main` runs the groups in the C and fails when any check did.
+//
+// The interrupt lines are real ones that software can raise: UART0's
+// transmit-empty line and the RTC's alarm line. Each round binds four lines,
+// two to a thread as the radio's two interrupt threads hold them, and the
+// others to devices that never raise one.
 
-import radiothread
+import radiothread.{IntrGroup, intr_group, radio_intr_poke, GROUP_WIFI, GROUP_BT}
+import sos.{IoMemory, Mapping, SosStatus}
 import sosmain
 
 extern "C" {
     func radio_rtos_test() -> Int32
+    func radio_rtos_finish() -> Int32
+    func radio_intr_thread_id(group: UInt) -> UInt
+    func radio_intr_test_fail(what: UInt)
+    func radio_intr_reset()
+    func radio_intr_test_line(which: UInt) -> UInt
+    func radio_intr_test_windows(uart: UInt, second: UInt, system: UInt)
+    func radio_intr_test_round(round: UInt) -> Int32
+}
+
+/// The boot records the case's device rows make: UART0's window, the second
+/// device's (the RTC on the riscv32 board, timer group 1 on the S3) and, on the
+/// S3, SYSTEM's. The lines of the two devices are the test's
+/// (`radio_intr_test_line`); the rounds bind four others, which no device
+/// raises, beside them.
+static TAG_UART: UInt = 0
+static TAG_SECOND: UInt = 1
+static TAG_SYSTEM: UInt = 2
+
+/// One round: the lines for Wi-Fi's `mac` and `pwr` and for BT's `bb` and
+/// `ble`.
+func run_round(round: UInt, mac: UInt, pwr: UInt, bb: UInt,
+               ble: UInt) unsafe -> Result<Int32, SosStatus> {
+    radio_intr_reset()
+    let l_mac = try sosmain.context().system().interrupt_bind(line: mac)
+    let l_pwr = try sosmain.context().system().interrupt_bind(line: pwr)
+    let l_bb = try sosmain.context().system().interrupt_bind(line: bb)
+    let l_ble = try sosmain.context().system().interrupt_bind(line: ble)
+    var wifi = try intr_group(GROUP_WIFI, 0, move l_mac, 1, move l_pwr)
+    var bt = try intr_group(GROUP_BT, 2, move l_bb, 3, move l_ble)
+    try wifi.start()
+    try bt.start()
+    var bad = radio_intr_test_round(round)
+    // A thread has an ID while it serves; once it is finished none answers as
+    // an interrupt thread.
+    if radio_intr_thread_id(GROUP_WIFI) == 0 || radio_intr_thread_id(GROUP_BT) == 0 {
+        radio_intr_test_fail(0)
+        bad = bad + 1
+    }
+    try bt.finish()
+    try wifi.finish()
+    if radio_intr_thread_id(GROUP_WIFI) != 0 || radio_intr_thread_id(GROUP_BT) != 0 {
+        radio_intr_test_fail(1)
+        bad = bad + 1
+    }
+    // The groups are dropped, their Events released: a poke that still
+    // reached them would fail and stop the radio.
+    let _ = move bt
+    let _ = move wifi
+    radio_intr_poke(GROUP_WIFI)
+    radio_intr_poke(GROUP_BT)
+    return bad
+}
+
+func run() unsafe -> Result<Int32, SosStatus> {
+    var set = sosmain.take_boot_set()
+    guard var uart_record = set.take(TAG_UART) else { return SosStatus.NoResource }
+    guard var second_record = set.take(TAG_SECOND) else { return SosStatus.NoResource }
+    guard var uart_window = uart_record.take_iomemory() else { return SosStatus.NoResource }
+    guard var second_window = second_record.take_iomemory() else { return SosStatus.NoResource }
+    let uart = try sosmain.context().process().map(iomemory: &uart_window)
+    let second = try sosmain.context().process().map(iomemory: &second_window)
+    var system_base: UInt = 0
+    var system_window: IoMemory? = None
+    if var system_record = set.take(TAG_SYSTEM) {
+        system_window = system_record.take_iomemory()
+    }
+    var system_mapping: Mapping? = None
+    if var window = system_window.take() {
+        let mapping = try sosmain.context().process().map(iomemory: &window)
+        system_base = try mapping.base()
+        system_mapping = move mapping
+    }
+    radio_intr_test_windows(try uart.base(), try second.base(), system_base)
+    let l_uart = radio_intr_test_line(0)
+    let l_second = radio_intr_test_line(1)
+    var bad = radio_rtos_test()
+    bad = bad + (try run_round(0, l_uart, l_second, 1, 2))
+    bad = bad + (try run_round(1, l_uart, 3, l_second, 4))
+    bad = bad + (try run_round(2, 1, 2, l_uart, l_second))
+    let _ = move uart
+    let _ = move second
+    let _ = move system_mapping
+    bad = bad + radio_rtos_finish()
+    return bad
 }
 
 func main() -> Int {
-    if radio_rtos_test() != 0 {
+    let bad = try run() catch {
+        print("SOS radiortos: FAIL the interrupt rounds could not run: {}", error)
+        return 1
+    }
+    if bad != 0 {
         return 1
     }
     0

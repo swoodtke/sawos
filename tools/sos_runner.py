@@ -337,6 +337,7 @@ RADIO_RTOS_PKG = os.path.join(TESTS_DIR, "radio-rtos")
 # how many of its checks failed, and the lines of the ring's drain are the
 # ones the program wrote to it.
 RADIO_RTOS_LINES = [
+    "SOS radiortos: interrupt lines: start: ok\n",
     "SOS radiortos: semaphores: ok\n",
     "SOS radiortos: mutexes: ok\n",
     "SOS radiortos: queues: ok\n",
@@ -348,6 +349,9 @@ RADIO_RTOS_LINES = [
     "SOS radiortos: ring: line one, drained to the console\n"
     "SOS radiortos: ring: line two\n",
     "SOS radiortos: log ring: ok\n",
+    "SOS radiortos: interrupt lines: Wi-Fi: ok\n",
+    "SOS radiortos: interrupt lines: BT over Wi-Fi: ok\n",
+    "SOS radiortos: interrupt lines: BLE: ok\n",
     "SOS radiortos: done\n",
 ]
 # The radio's bring-up (`drivers/svc-radio-esp32s3/src/bringup.c`, board stage
@@ -482,6 +486,9 @@ RADIO_PHY_CLEAN = [r"\A(?![\s\S]*SOS radiophy: FAIL)",
 RADIO_PHY_PKG = os.path.join(TESTS_DIR, "radio-phy")
 
 RADIO_RTOS_CORE_PKG = os.path.join(TESTS_DIR, "radio-rtos-core")
+RADIO_INTR_STOP_PKG = os.path.join(TESTS_DIR, "radio-intr-stop")
+RADIO_INTR_FAIL_PKG = os.path.join(TESTS_DIR, "radio-intr-fail")
+RADIO_INTR_CORE_PKG = os.path.join(TESTS_DIR, "radio-intr-core")
 # The radio adapter's memory, NVS, random, MAC, ROM putc and country entries
 # (`tests/radio-memory`), a child of the stock root: the same program on the
 # gate (`radio_memory`) and, windowed, in the ESP32-S3 smoke.
@@ -6391,8 +6398,13 @@ TEST_CASES = [
         "arches": ["riscv32"],
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": RADIO_RTOS_PKG,
-        # The adapter's records are 24; the kernel's floor is 8 threads.
-        "limits": {"slabs": {"threads": 32}},
+        # The two device windows the interrupt rounds raise their lines from.
+        "devices": ["UART0", "RTC"],
+        # The adapter's records are 24 and the interrupt threads are two; the
+        # kernel's floor is 8 threads. The two windows and their mappings are
+        # four handles more than root's table has.
+        "limits": {"slabs": {"threads": 32, "handle-blocks": 2},
+                   "root-handles": 64},
         "expect_out": ["{banner}"] + RADIO_RTOS_LINES,
         "expect_regex": [r"\A(?![\s\S]*SOS radiortos: FAIL)"],
         "expect_clean_exit": True,
@@ -6411,6 +6423,64 @@ TEST_CASES = [
                        "SOS: fault illegal-instruction cause=0x00000002 "],
         "expect_regex": [r"\A(?![\s\S]*SOS radiocore: the adapter let it "
                          r"through)"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_UMODE_FAULT,
+    },
+    {
+        # An interrupt thread that takes a fire of a line the libraries
+        # registered no handler for stops the radio: the stop hook writes the
+        # log ring to the console, so the transcript names the cause, and the
+        # process ends on an illegal instruction (`tests/radio-intr-stop`).
+        "name": "radio_intr_nohandler",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": RADIO_INTR_STOP_PKG,
+        "devices": ["UART0"],
+        "limits": {"slabs": {"threads": 32, "handle-blocks": 2},
+                   "root-handles": 64},
+        "expect_out": ["{banner}",
+                       "SOS radiointr: a line fires with no handler\n",
+                       "radio: an interrupt fired with no handler registered",
+                       "SOS: fault illegal-instruction cause=0x00000002 "],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiointr: the adapter ran "
+                         r"something)"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_UMODE_FAULT,
+    },
+    {
+        # An interrupt thread that ends with an error stops the radio at once,
+        # naming its group, and not when the radio next looks
+        # (`tests/radio-intr-fail`).
+        "name": "radio_intr_thread_fails",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": RADIO_INTR_FAIL_PKG,
+        "devices": ["UART0"],
+        "limits": {"slabs": {"threads": 32, "handle-blocks": 2},
+                   "root-handles": 64},
+        "expect_out": ["{banner}",
+                       "SOS radiointr: the Wi-Fi thread loses its Waiter\n",
+                       "radio: the Wi-Fi interrupt thread failed",
+                       "SOS: fault illegal-instruction cause=0x00000002 "],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiointr: the radio went on)"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_UMODE_FAULT,
+    },
+    {
+        # An interrupt thread on core 1 stops the radio at its start: its own core
+        # check (`tests/radio-intr-core`).
+        "name": "radio_intr_core",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": RADIO_INTR_CORE_PKG,
+        "devices": ["UART0"],
+        "limits": {"slabs": {"threads": 32, "handle-blocks": 2},
+                   "root-handles": 64},
+        "expect_out": ["{banner}",
+                       "SOS radiointr: the Wi-Fi thread starts on core 1\n",
+                       "radio thread off core 0",
+                       "SOS: fault illegal-instruction cause=0x00000002 "],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiointr: the radio went on)"],
         "expect_clean_exit": False,
         "expect_status": EXIT_UMODE_FAULT,
     },
@@ -32015,7 +32085,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "name": "radio_rtos_windowed",
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "root_pkg": RADIO_RTOS_PKG,
-            "limits": {"slabs": {"threads": 32}},
+            # UART0, timer group 1 and SYSTEM (the timer's clock), the two
+            # devices the interrupt rounds raise their lines from.
+            "devices": ["UART0", "TIMG1", "SYSTEM"],
+            "limits": {"slabs": {"threads": 32, "handle-blocks": 2},
+                       "root-handles": 64},
             "expect_out": ["{banner}"] + RADIO_RTOS_LINES,
             "expect_regex": [r"\A(?![\s\S]*SOS radiortos: FAIL)"],
             "expect_clean_exit": True,
@@ -33407,6 +33481,33 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         "expect_absent": RADIO_BRINGUP_ABSENT,
         "expect_clean_exit": False,
     })
+    # The radio's image with a neighbour whose declaration asks for the full
+    # band map, clamped by the image to level 3
+    # (`tests/images/radio_band_clamped_s3.toml`): the builder accepts it, the
+    # neighbour runs to its end as root starts it, and the radio runs as far as
+    # `radio_bringup` does. The unclamped image is `radio_band_alone`.
+    process_cases.append({
+        "name": "radio_band_clamped",
+        "no_oz": True,
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "stack_peak": True,
+        # The emulator has no radio: as `radio_bringup`, the calibration never
+        # returns, and the case ends at the emulator's timeout.
+        "hangs": True,
+        "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
+                  RADIO_EFUSE_MAC_0: 0x00123456,
+                  RADIO_EFUSE_MAC_1: 0x00005254},
+        "image_file": {ESP32S3_R8_ARCH["name"]: "radio_band_clamped_s3.toml"},
+        # The neighbour's lines come first, then the radio's to the calibration.
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={six}",
+                       *RADIO_BRINGUP_LINES],
+        "expect_regex": [r"SOS neighbour: the Rt3 thread ran\n"
+                         r"[\s\S]*SOS neighbour: done\n"],
+        "expect_absent": RADIO_BRINGUP_ABSENT,
+        "expect_clean_exit": False,
+    })
     # The radio's PHY bring-up with the PHY library and the ROM stood in for,
     # windowed as the radio is (`tests/radio-phy`, the gate's `radio_phy`).
     process_cases.append({
@@ -33432,6 +33533,25 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         "image_file": {arch["name"]: "refused/radio_config_missing_s3.toml"},
         "expect_build_error": "the input `radioconfig` of the process radio "
                               "has no value",
+        "expect_out": [],
+        "expect_clean_exit": False,
+    })
+    # An image that runs the radio beside a driver whose band map reaches the
+    # levels the radio holds alone is refused, naming both processes
+    # (`tests/images/refused/radio_band_alone_s3.toml`); the same image
+    # with the driver's bands clamped is `radio_band_clamped_s3.toml`, which
+    # the tree check reads.
+    process_cases.append({
+        "name": "radio_band_alone",
+        "board": "r8",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {ESP32S3_R8_ARCH["name"]:
+                       "refused/radio_band_alone_s3.toml"},
+        "expect_build_error": "the process bystander's band map reaches level "
+                              "7, above level 3, which the process radio "
+                              "holds alone (`bands-alone-above` in its "
+                              "declaration): give bystander a `bands` in the "
+                              "image that stops at level 3",
         "expect_out": [],
         "expect_clean_exit": False,
     })

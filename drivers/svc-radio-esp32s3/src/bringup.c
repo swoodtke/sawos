@@ -12,6 +12,7 @@
 
 #include "bringup.h"
 #include "format.h"
+#include "intr.h"
 #include "memory.h"
 #include "phy.h"
 #include "platform.h"
@@ -146,10 +147,18 @@ int radio_bringup(void) {
     radio_log_drain();
 
     stage(8, "the interrupt lines' latency records");
-    // The radio binds no interrupt line in this image: the lines are the
-    // interrupt threads' (the unit after this one), and an interrupt's latency
-    // record is read from a bound line.
-    say("radio: interrupt lines bound: 0");
+    // Each interrupt thread reads a line's record as it takes a fire
+    // (`radio_intr_note`), so a line's count and worst are the fires the
+    // kernel measured since the thread began. A line that fired no time reads
+    // zero for both.
+    say("radio: interrupt lines bound: %u", radio_intr_bound());
+    for (uint32_t slot = 0; slot < RADIO_LINES; slot = slot + 1) {
+        if (radio_intr_is_bound(slot)) {
+            say("radio: interrupt line %s: %u fires, worst %u ns",
+                radio_intr_name(slot), radio_intr_fires(slot),
+                radio_intr_worst_ns(slot));
+        }
+    }
 
     stage(9, "the PHY disabled");
     radio_wifi_phy_disable();
