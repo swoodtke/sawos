@@ -6725,7 +6725,9 @@ reserved.
   place of its declaration's. The builder refuses a client, declared or
   holding the console's inlet, whose `Normal` level is above its server's,
   whatever form each map was written in, since a client's `Normal` level may
-  not be above its server's; a child whose image header states a band map,
+  not be above its server's, unless the server's `serve` record states
+  `clients-above = true` (a server whose clients post and wait on it only
+  when its rings are full); a child whose image header states a band map,
   which only root's is read from; and an image in which a process whose
   declaration states `bands-alone-above = N` has a band from `normal` up at
   level N or below in its effective map (its image's `bands`, else its

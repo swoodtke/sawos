@@ -33640,6 +33640,37 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         "expect_absent": RADIO_BRINGUP_ABSENT,
         "expect_clean_exit": False,
     })
+    # The radio with the UART driver as the image's console
+    # (`tests/images/radio_console_r8.toml`): the driver's serve record states
+    # `clients-above`, so the radio at `Normal` 4 may be its client though the
+    # image clamps the driver to level 3. The radio's lines reach the console
+    # through the driver, and the run goes as far as `radio_bringup` does.
+    process_cases.append({
+        "name": "radio_console_r8",
+        "no_oz": True,
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "stack_peak": True,
+        # The emulator has no radio: as `radio_bringup`, the calibration never
+        # returns, and the case ends at the emulator's timeout.
+        "hangs": True,
+        "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
+                  RADIO_EFUSE_MAC_0: 0x00123456,
+                  RADIO_EFUSE_MAC_1: 0x00005254},
+        "image_file": {ESP32S3_R8_ARCH["name"]: "radio_console_r8.toml"},
+        # The radio runs above the driver (level 4 over 3) and holds the core
+        # in the calibration, so the driver drains its ring only as far as the
+        # stage that begins it; the lines the radio posts after it wait.
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={seven}",
+                       "SOS: console handover\n",
+                       *RADIO_BRINGUP_LINES[
+                           :RADIO_BRINGUP_LINES.index(
+                               "radio: B3 stage 4: the PHY enabled, with a "
+                               "full calibration\n") + 1]],
+        "expect_absent": RADIO_BRINGUP_ABSENT,
+        "expect_clean_exit": False,
+    })
     # The radio's PHY bring-up with the PHY library and the ROM stood in for,
     # windowed as the radio is (`tests/radio-phy`, the gate's `radio_phy`).
     process_cases.append({
