@@ -1,0 +1,166 @@
+// A process's quota peaks (spec §2.9) are read through any Process handle
+// carrying `Stats`, live or `Gone`: the most it held of each kind at once, with
+// its use and its limit.
+//
+// Root launches `child-quota-peak`, which makes and frees known numbers of
+// threads, Events, Waiters and Timers and reads its own peaks. Root reads the
+// child's peaks again after its death, where `quota_get` is `Revoked`: the
+// teardown spends every use and leaves the peaks and the limits.
+//
+//   SOS quotapeak: own threads peak=4 used=1 limit=4    <- the child's lines
+//   SOS: process teardown ...
+//   SOS: process peak threads=4/4 events=3/4 ...         <- the kernel's line
+//   SOS quotapeak: dead child threads peak=4 used=0 limit=4
+//   SOS quotapeak: dead child events peak=3 used=0 limit=4
+//   SOS quotapeak: dead child waiters peak=2 used=0 limit=2
+//   SOS quotapeak: dead child timers peak=3 used=0 limit=4
+//   SOS quotapeak: a dead child's row: <Revoked>
+//   SOS: process peak threads=1/4 events=0/4 ...         <- its record's next
+//   SOS quotapeak: light child threads peak=1 used=0 limit=4  occupant, which
+//   ...                                                  starts at its own use
+//   SOS quotapeak: root's peaks never fall below its uses
+//   SOS quotapeak: done
+
+import sos.{System, Process, Memory, Pool, IoMemory, QuotaKind, QuotaPeakRow, QUOTA_KINDS,
+            SosStatus, SystemRight}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// The tag the child's System handle travels under, and the key its death is
+/// watched under.
+static TAG_BOOT: UInt = 31
+
+/// The tag of the Event that makes the second child end at once.
+static TAG_LIGHT: UInt = 32
+
+/// The tags of the Pool and the device window the heavy child is given.
+static TAG_POOL: UInt = 33
+static TAG_WINDOW: UInt = 34
+
+/// What the heavy child is allowed: three connections, one more than the
+/// default two, so no two of its kinds peak alike.
+static PIPE_LIMIT: UInt16 = 3
+static KEY: UInt = 75
+
+/// What the child may ask its System object for: print, its own Process, and
+/// a Clock for its Timers.
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.ClockGet | SystemRight.Transfer)
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.BadImage
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    try run(&system) catch {
+        print("SOS quotapeak: refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    print("SOS quotapeak: done")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func show(what: String, row: QuotaPeakRow) {
+    print("SOS quotapeak: {} peak={} used={} limit={}", what,
+          row.peak, row.used, row.limit)
+}
+
+/// Make a child of `image` and `ram`, give it a System handle and, for the
+/// light child, an Event under `TAG_LIGHT`, run it to its end and answer the
+/// handle onto its dead process.
+func launch(system: &System, proc: &Process, image: &Memory, ram: &Memory,
+            pool: &Pool, window: &IoMemory, light: Bool) -> Result<Process, SosStatus> {
+    let child = try system.process_create(image: &image, memory: &ram)
+    let for_child = try system.mint(rights: CHILD_SYSTEM)
+    try child.give(system: move for_child, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    if not light {
+        let sibling = try pool.mint()
+        try child.give(pool: move sibling, tag: TAG_POOL) catch {
+            let (why, back) = move error
+            let _ = move back
+            return why
+        }
+        let view = try window.mint()
+        try child.give(iomemory: move view, tag: TAG_WINDOW) catch {
+            let (why, back) = move error
+            let _ = move back
+            return why
+        }
+        try child.quota_set(kind: QuotaKind.Pipe, limit: PIPE_LIMIT)
+    }
+    if light {
+        let mark = try proc.event_create()
+        try child.give(event: move mark, tag: TAG_LIGHT) catch {
+            let (why, back) = move error
+            let _ = move back
+            return why
+        }
+    }
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &child, key: KEY)
+    try child.start(boot_tag: TAG_BOOT)
+    let _ = try waiter.wait()
+    return move child
+}
+
+func run(system: &System) -> Result<Void, SosStatus> {
+    let proc = try system.process_self()
+    var image_rec = try proc.boot_handle_next()
+    var ram_rec = try proc.boot_handle_next()
+    guard let image = image_rec.take_memory() else { return BUG }
+    guard let ram = ram_rec.take_memory() else { return BUG }
+    var pool_rec = try proc.boot_handle_next()
+    var window_rec = try proc.boot_handle_next()
+    guard let pool = pool_rec.take_pool() else { return BUG }
+    guard let window = window_rec.take_iomemory() else { return BUG }
+
+    let child = try launch(&system, &proc, &image, &ram, &pool, &window, false)
+    let peaks = try child.quota_peaks()
+    show("dead child threads", peaks.rows[QuotaKind.Thread as Int])
+    show("dead child events", peaks.rows[QuotaKind.Event as Int])
+    show("dead child waiters", peaks.rows[QuotaKind.Waiter as Int])
+    show("dead child timers", peaks.rows[QuotaKind.Timer as Int])
+    show("dead child memories", peaks.rows[QuotaKind.Memory as Int])
+    show("dead child iomemories", peaks.rows[QuotaKind.IoMemory as Int])
+    show("dead child mappings", peaks.rows[QuotaKind.Mapping as Int])
+    show("dead child pipes", peaks.rows[QuotaKind.Pipe as Int])
+    match child.quota_get(kind: QuotaKind.Event) {
+        case Ok(_) -> {
+            print("SOS quotapeak: UNEXPECTED a dead child's row read")
+            return BUG
+        },
+        case Err(why) -> {
+            print("SOS quotapeak: a dead child's row: {}", why)
+        },
+    }
+
+    // Its record goes back once nothing names it, and the next child lands in
+    // it: its peaks are its own, not the last occupant's.
+    let _ = move child
+    let next = try launch(&system, &proc, &image, &ram, &pool, &window, true)
+    let again = try next.quota_peaks()
+    show("light child threads", again.rows[QuotaKind.Thread as Int])
+    show("light child events", again.rows[QuotaKind.Event as Int])
+    show("light child waiters", again.rows[QuotaKind.Waiter as Int])
+    show("light child timers", again.rows[QuotaKind.Timer as Int])
+
+    // Root's own: whatever it has made, no peak is below its use.
+    let own = try proc.quota_peaks()
+    var kind: Int = 0
+    while kind < QUOTA_KINDS {
+        if own.rows[kind].peak < own.rows[kind].used {
+            print("SOS quotapeak: UNEXPECTED peak below use, kind {}", kind)
+            return BUG
+        }
+        kind = kind + 1
+    }
+    print("SOS quotapeak: root's peaks never fall below its uses")
+    return
+}

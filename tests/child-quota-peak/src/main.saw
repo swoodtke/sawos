@@ -1,0 +1,209 @@
+// Test child written with `main`, for `quota_peak`: it makes and frees known
+// numbers of threads, Events, Waiters and Timers, then reads its own quota
+// peaks (spec §2.9) and ends.
+//
+// Threads come in three rounds of three, one and two, each round's threads
+// started, joined and released before the next round, so the Thread row
+// peaks at the main thread and the biggest round together and goes back to
+// the main thread alone. Events, Waiters and Timers are made together and
+// released together, once, so each row peaks at the number made.
+//
+//   SOS quotapeak: own threads peak=4 used=1 limit=4
+//   SOS quotapeak: own events peak=3 used=0 limit=4
+//   SOS quotapeak: own waiters peak=2 used=0 limit=2
+//   SOS quotapeak: own timers peak=3 used=0 limit=4
+//   SOS quotapeak: own memories peak=4 used=0 limit=4
+//   SOS quotapeak: own iomemories peak=2 used=0 limit=2
+//   SOS quotapeak: own mappings peak=1 used=0 limit=2
+//   SOS quotapeak: own pipes peak=3 used=0 limit=3
+//
+// Each kind has a peak of its own, no two the same, so a row read for another
+// shows. The Handle row's peak is the kernel's line to assert. Memories (four,
+// from a Pool its launcher gives), IoMemories (two carves of a device window it
+// gives), Mappings (one of the Memories, mapped and unmapped) and Pipes (three,
+// a limit its launcher raised from the default two).
+
+import sos.{SosStatus, QuotaKind, QuotaPeakRow, ClockType, Pool, IoMemory,
+            MapAccess}
+import sosmain
+
+/// The tag of the Event that makes this the light child.
+static TAG_LIGHT: UInt = 32
+
+/// The tags of the Pool and the device window the heavy child is given.
+static TAG_POOL: UInt = 33
+static TAG_WINDOW: UInt = 34
+
+/// One page, the grain every profile maps and grants.
+static CHUNK: UInt = 0x1000
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// Three threads' stacks, in this process's own zero-init data. A thread that
+/// prints wants 4 KiB at least, and a word is 4 or 8 bytes.
+static STACK_WORDS: Int = 1024
+unsafe static var STACK_A: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_B: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_C: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top_a() unsafe -> UInt {
+    let base = ((&var STACK_A) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func top_b() unsafe -> UInt {
+    let base = ((&var STACK_B) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func top_c() unsafe -> UInt {
+    let base = ((&var STACK_C) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// A thread that returns its argument.
+func echo(n: UInt) sync -> UInt {
+    n
+}
+
+/// Three threads held at once: made, started and joined, then released as the
+/// function returns.
+func three_threads() -> Result<Void, SosStatus> {
+    let a = try sosmain.context().process().thread_create(
+        run: echo, arg: 1, stack_top: top_a())
+    let b = try sosmain.context().process().thread_create(
+        run: echo, arg: 2, stack_top: top_b())
+    let c = try sosmain.context().process().thread_create(
+        run: echo, arg: 3, stack_top: top_c())
+    try a.start()
+    try b.start()
+    try c.start()
+    let _ = try a.join()
+    let _ = try b.join()
+    let _ = try c.join()
+    return
+}
+
+/// One thread held at once.
+func one_thread() -> Result<Void, SosStatus> {
+    let a = try sosmain.context().process().thread_create(
+        run: echo, arg: 1, stack_top: top_a())
+    try a.start()
+    let _ = try a.join()
+    return
+}
+
+/// Two threads held at once.
+func two_threads() -> Result<Void, SosStatus> {
+    let a = try sosmain.context().process().thread_create(
+        run: echo, arg: 1, stack_top: top_a())
+    let b = try sosmain.context().process().thread_create(
+        run: echo, arg: 2, stack_top: top_b())
+    try a.start()
+    try b.start()
+    let _ = try a.join()
+    let _ = try b.join()
+    return
+}
+
+/// Three Events held at once, then none.
+func three_events() -> Result<Void, SosStatus> {
+    let a = try sosmain.context().process().event_create()
+    let b = try sosmain.context().process().event_create()
+    let c = try sosmain.context().process().event_create()
+    return
+}
+
+/// Two Waiters held at once, then none.
+func two_waiters() -> Result<Void, SosStatus> {
+    let a = try sosmain.context().process().waiter_create()
+    let b = try sosmain.context().process().waiter_create()
+    return
+}
+
+/// Three Timers held at once, then none.
+func three_timers() -> Result<Void, SosStatus> {
+    let clock = try sosmain.context().system().clock_get(
+        type: ClockType.Monotonic)
+    let a = try clock.timer_create()
+    let b = try clock.timer_create()
+    let c = try clock.timer_create()
+    return
+}
+
+/// Four Memories held at once, one of them mapped and unmapped: the Memory row
+/// peaks at four and the Mapping row at one.
+func four_memories(pool: &Pool) -> Result<Void, SosStatus> {
+    let a = try pool.allocate(len: CHUNK)
+    let b = try pool.allocate(len: CHUNK)
+    let c = try pool.allocate(len: CHUNK)
+    let d = try pool.allocate(len: CHUNK)
+    let view = try sosmain.context().process().map(memory: &a, access: RW)
+    try view.unmap()
+    return
+}
+
+/// Two carves of the device window held at once.
+func two_carves(window: &IoMemory) -> Result<Void, SosStatus> {
+    let a = try window.carve(offset: 0, len: CHUNK)
+    let b = try window.carve(offset: 0, len: CHUNK)
+    return
+}
+
+/// Three connections held at once.
+func three_pipes() -> Result<Void, SosStatus> {
+    let a = try sosmain.context().process().pipe_create()
+    let b = try sosmain.context().process().pipe_create()
+    let c = try sosmain.context().process().pipe_create()
+    return
+}
+
+func main() -> Result<Int, SosStatus> {
+    // The light role: given an Event under `TAG_LIGHT`, the child makes
+    // nothing and ends, so the record it runs in shows its own peaks and not
+    // those of the heavy child that died in it.
+    var set = sosmain.take_boot_set()
+    match set.take(TAG_LIGHT) {
+        case Some(_) -> { return 0 },
+        case None -> {},
+    }
+    try three_threads()
+    try one_thread()
+    try two_threads()
+    try three_events()
+    try two_waiters()
+    try three_timers()
+
+    guard var pool_record = set.take(TAG_POOL) else {
+        panic("SOS quotapeak: no record under tag {}", TAG_POOL)
+    }
+    guard let pool = pool_record.take_pool() else {
+        panic("SOS quotapeak: the record under tag {} is no Pool", TAG_POOL)
+    }
+    guard var window_record = set.take(TAG_WINDOW) else {
+        panic("SOS quotapeak: no record under tag {}", TAG_WINDOW)
+    }
+    guard let window = window_record.take_iomemory() else {
+        panic("SOS quotapeak: the record under tag {} is no window",
+              TAG_WINDOW)
+    }
+    try four_memories(&pool)
+    try two_carves(&window)
+    try three_pipes()
+
+    let peaks = try sosmain.context().process().quota_peaks()
+    show("threads", peaks.rows[QuotaKind.Thread as Int])
+    show("events", peaks.rows[QuotaKind.Event as Int])
+    show("waiters", peaks.rows[QuotaKind.Waiter as Int])
+    show("timers", peaks.rows[QuotaKind.Timer as Int])
+    show("memories", peaks.rows[QuotaKind.Memory as Int])
+    show("iomemories", peaks.rows[QuotaKind.IoMemory as Int])
+    show("mappings", peaks.rows[QuotaKind.Mapping as Int])
+    show("pipes", peaks.rows[QuotaKind.Pipe as Int])
+    return 0
+}
+
+func show(what: String, row: QuotaPeakRow) {
+    print("SOS quotapeak: own {} peak={} used={} limit={}", what, row.peak,
+          row.used, row.limit)
+}

@@ -28,7 +28,7 @@ import sosabi.{SosStatus, SystemOp, ProcessOp, PipeRequestOp, MemoryOp,
                PipeInletHandle, PipeOutletHandle, PipeReplyHandle,
                PipeRequestHandle,
                NO_HANDLE, BootTagForm, EventMode, ClockType, ProtectionTier,
-               BootHandleKind, QuotaKind, QUOTA_WORD_USE_SHIFT,
+               BootHandleKind, QuotaKind, QUOTA_KINDS, QUOTA_WORD_USE_SHIFT,
                BOOT_HANDLE_RECORD_WORDS, BOOT_HANDLE_TAG_WORD,
                BOOT_HANDLE_KIND_WORD, BOOT_HANDLE_HANDLE_WORD,
                boot_handle_record_bytes,
@@ -61,7 +61,8 @@ import sos.floor.{ALL_RIGHTS, call_value, checked, park_system_handle,
                   sos_process_pipe_create,
                   sos_process_start, sos_process_stats, sos_process_death,
                   sos_process_restrict_rights, ceiling_word,
-                  sos_process_quota_set, sos_process_band_map,
+                  sos_process_quota_set, sos_process_quota_peak,
+                  sos_process_band_map,
                   sos_process_cores,
                   sos_system_debug_print, sos_system_shutdown,
                   sos_system_slab_donate, sos_system_process_next,
@@ -911,6 +912,23 @@ public struct ProcessDeath {
 public struct QuotaRow {
     public limit: UInt16,
     public used: UInt16,
+}
+
+/// One of a process's quota rows with its high water mark: `peak` is the most
+/// the process held of the kind at once, which a credit never lowers.
+///
+/// Read from a process that has ended, `used` is zero (its teardown spent
+/// everything) and `limit` and `peak` are what it had.
+public struct QuotaPeakRow {
+    public limit: UInt16,
+    public used: UInt16,
+    public peak: UInt16,
+}
+
+/// Every quota row of a process with its peak, as `Process.quota_peaks` reads
+/// them: `rows[kind as Int]` is the row of `kind`.
+public struct QuotaPeaks {
+    public rows: [QuotaPeakRow; QUOTA_KINDS],
 }
 
 extension PipeRequest {
@@ -2243,6 +2261,16 @@ extension Process {
         quota_row(self.handle, kind)
     }
 
+    /// Every quota row of this process with its high water mark: the most it
+    /// has held of each kind at once, which no credit lowers (spec §2.9).
+    /// Requires `ProcessRight.Stats`, as `quota_get` does. Through the handle
+    /// of a process that has ended it answers, where `quota_get` is `Revoked`:
+    /// `used` reads zero, its teardown having spent everything, and `limit`
+    /// and `peak` are what it had.
+    public func quota_peaks(&self) -> Result<QuotaPeaks, SosStatus> {
+        quota_peak_rows(self.handle)
+    }
+
     // -------------------------------------------------------------------------
     // The band map (spec §7)
     // -------------------------------------------------------------------------
@@ -2299,6 +2327,36 @@ func quota_row(handle: UInt, kind: QuotaKind) unsafe -> Result<QuotaRow, SosStat
     let limit = UInt16.from(truncating: raw)
     let used = UInt16.from(truncating: raw >> QUOTA_WORD_USE_SHIFT)
     return QuotaRow(limit: limit, used: used)
+}
+
+/// `ProcessOp.QuotaPeak`'s word for every kind, with the use `QuotaGet` reads.
+/// A kind whose use read is `Revoked` belongs to a process that has ended, and
+/// its use is zero. A word wider than the two halves is a kernel skew,
+/// `SosStatus.Unknown`.
+func quota_peak_rows(handle: UInt) unsafe -> Result<QuotaPeaks, SosStatus> {
+    var rows = [QuotaPeakRow(limit: 0, used: 0, peak: 0); QUOTA_KINDS]
+    var at: Int = 0
+    while at < QUOTA_KINDS {
+        let kind = at as UInt
+        let raw = try call_value(handle, ProcessOp.QuotaPeak as UInt, kind,
+                                 0, 0)
+        if raw > (UInt32.max as UInt) {
+            return SosStatus.Unknown
+        }
+        var used: UInt16 = 0
+        match call_value(handle, ProcessOp.QuotaGet as UInt, kind, 0, 0) {
+            case Ok(word) -> {
+                used = UInt16.from(truncating: word >> QUOTA_WORD_USE_SHIFT)
+            },
+            case Err(Revoked) -> {},
+            case Err(status) -> { return status },
+        }
+        rows[at] = QuotaPeakRow(limit: UInt16.from(truncating: raw),
+                                used: used,
+                                peak: UInt16.from(truncating: raw >> QUOTA_WORD_USE_SHIFT))
+        at = at + 1
+    }
+    return QuotaPeaks(rows: rows)
 }
 
 // The `Waiter.add(process:, key:)` overload lives here because it reads

@@ -1971,7 +1971,8 @@ dead process has to keep is small and what a live one needs is not.
 
 - **The record** holds what must outlive the process: its state and §8 status
   word (`exit_kind`, `exit_code`), its pid (below), the
-  quota ledger (§2.9), `refs` and the attachment (§2's counted-kinds table),
+  quota ledger (§2.9: its used counts are cleared at the teardown, its limits
+  and peaks survive it), `refs` and the attachment (§2's counted-kinds table),
   and the final trap counters (`Stats`, below). It is where per-process
   identity lives. A Process handle names the record, an attachment on one
   names it, and so does every object charged to the process (its `process`
@@ -2253,8 +2254,23 @@ sets its own, and nobody sets a row once its process has started.
   own handle and a launcher reads its child's, before the start and after.
   A row with no policy cap reads the sentinel as its limit. A kind that is
   not a `QuotaKind` is the `BadArg` fault, and through a `Gone` process's
-  handle it answers `Revoked`, because the teardown clears the ledger
+  handle it answers `Revoked`, because the teardown clears the used counts
   (§2.9).
+- **Peaks.** `ProcessOp.QuotaPeak(kind)` answers the named process's high
+  water mark for one `QuotaKind` (§2.9) in `QuotaGet`'s word, with the peak
+  in the use's place: the limit in bits 0 to 15 and the peak in bits 16 to 31.
+  It is gated by `ProcessRight.Stats` on the handle used, so it is on the
+  observe set with the other reads. A kind that is not a `QuotaKind` is the
+  `BadArg` fault. Unlike `QuotaGet` it answers through a `Gone` process's
+  handle, with the peaks and the limits the process had: the teardown keeps
+  both, and the supervisor that set a child's rows reads what the child used
+  after it ended. Its use is not there to read (the teardown spent it), so a
+  reader of a `Gone` process takes it as zero. The typed call
+  `Process.quota_peaks()` reads every kind and answers each row's limit, use
+  and peak, the use as zero where `QuotaGet` answers `Revoked`. It is a
+  separate op and not a column of `Stats`, whose record is five doublewords of
+  trap counters and the pid; a quota row is read by kind, as `QuotaGet` and
+  `Ceiling` are.
 
 **`BandMap`.** `BandMap(map)` sets the band map of a `Created` process (§7),
 on `ProcessRight.BandMap`, which the default set carries.
@@ -2383,6 +2399,13 @@ decides on, then `pid`, the named process's pid (below), then `pinned`.
   record with the others, so a supervisor reading a dead driver's `Stats` sees
   what it left pinned; an `Unpin` after the death lowers the pool's words (§2.5)
   and no column. Unlike the counts it is exact, and a test may assert it.
+
+- **The quota peaks are not a column of this record.** `Stats` is the trap
+  counters, the pid and `pinned`, five doublewords; the most a process held of
+  each quota kind is read by kind through `ProcessOp.QuotaPeak`, on the same
+  `ProcessRight.Stats` and through a `Gone` handle as `Stats` is (§2.7's quota
+  rows, §2.9). The kernel also prints them on the console when a process ends
+  (§2.10).
 
 - **The pid rides the stats record** because reading it needs a doubleword
   copy-out on a 32-bit profile anyway, which this record already is, and
@@ -2851,16 +2874,16 @@ names its clients through the sender handle (§2.1), which asks no System right.
 ### 2.9 Quotas
 
 The factory capabilities (§12) decide whether a process may create an object;
-the quota decides how many. The table is two per-process rows, used and limit,
-with one column per `QuotaKind` — `Thread`, `Event`, `Waiter`, `Timer`,
-`Memory`, `IoMemory`, `Mapping`, `Handle` and `Pipe` — stored in the process
-record (`quota_used` / `quota_limit`, §2.7), the entry a charged object's
-`process` field (a Mapping's `target`) names, not in the body. The `Handle` row
-is charged inside `mint_handle` and credited inside `unbind_handle`. An
-Interrupt has no column: there is at most one live Interrupt per line, and the
-Interrupt slab bounds the objects (§2.8). Pools and allocations share the
-`Memory` column, as they share the Memory slab: an `allocate` charges its
-caller one, and the boot charges root one for each
+the quota decides how many. The table is three per-process rows, used, limit
+and peak, with one column per `QuotaKind` — `Thread`, `Event`, `Waiter`,
+`Timer`, `Memory`, `IoMemory`, `Mapping`, `Handle` and `Pipe` — stored in the
+process record (`quota_used` / `quota_limit` / `quota_peak`, §2.7), the entry a
+charged object's `process` field (a Mapping's `target`) names, not in the body.
+The `Handle` row is charged inside `mint_handle` and credited inside
+`unbind_handle`. An Interrupt has no column: there is at most one live Interrupt
+per line, and the Interrupt slab bounds the objects (§2.8). Pools and
+allocations share the `Memory` column, as they share the Memory slab: an
+`allocate` charges its caller one, and the boot charges root one for each
 `Ram` and `Pool` row it mints.
 
 - **Policy first.** A quota is checked at every allocation site that answers
@@ -2939,10 +2962,24 @@ caller one, and the boot charges root one for each
   who pays for an object; a message only ever moves who pays for a name.
 - **Refunds follow the lifecycle (§2.10).** A bound kind's charge comes back
   when the object is invalidated (an exited Thread's when its slot is freed),
-  and a shared kind's when it is freed. A dying process's ledger is cleared at
-  the end of its teardown, and a shared object that outlives the process it is
-  charged to is disowned there: it is charged to nobody from then on, and its
-  free credits nobody, so a refund never reaches the record's next occupant.
+  and a shared kind's when it is freed. A dying process's used counts are
+  cleared at the end of its teardown, and a shared object that outlives the
+  process it is charged to is disowned there: it is charged to nobody from
+  then on, and its free credits nobody, so a refund never reaches the record's
+  next occupant.
+- **The peak row is the high water mark of the used row.** Each charge raises
+  a kind's peak to the new use if it is above it, and nothing lowers it: not a
+  refund, not the teardown's clear. It is the most the process has held of the
+  kind at once, which is what a launcher trims a generous grant to: run the
+  process, read its peaks, and set each limit to the peak (§2.7's `QuotaSet`).
+  A creator-pays charge counts in the peak of the process charged, and a
+  Mapping's in the target's. The create that makes a record installs the
+  ledger and sets every peak to zero with the used counts, so a reused record
+  starts at the new process's own use and not the last occupant's. The limits
+  and the peaks survive the teardown with the record, until the record is
+  reused, which is how a `Gone` process's handle still answers them
+  (`ProcessOp.QuotaPeak`, §2.7), and the kernel prints them when the process
+  ends (§2.10).
   The books balance and the machine stays bounded because quota <= wall: an
   object that outlives its charge still occupies the slab slot it was charged
   for.
@@ -3036,7 +3073,8 @@ not freed by losing its last handle (§2's table).
 3. Disown every object that survives the death and still names its record
    (below).
 4. Copy the trap counters into the record, clear the domain, drop the boot set
-   and clear the ledger, then free the body for the next create.
+   and clear the ledger's used counts (its limits and peaks stay, §2.9), then
+   free the body for the next create.
 
 Owned objects are found by sweeping the slabs by owner. The releases are
 ordinary ones, so an Interrupt the process held is destroyed by its own handle's
@@ -3045,9 +3083,9 @@ process was the last to name, by a handle or an attachment, is freed by it. The
 disown comes before the domain clear, which drops the grant rows' references
 and can free an allocation (and then its pool), so that free finds both already
 disowned. The
-ledger is cleared after every step that can credit it. The dying process's own
-record outlives the body, `Gone`, for as long as a handle or an attachment
-names it, and the teardown reclaims it if nothing does (§2.7).
+ledger's used counts are cleared after every step that can credit it. The dying
+process's own record outlives the body, `Gone`, for as long as a handle or an
+attachment names it, and the teardown reclaims it if nothing does (§2.7).
 
 **No object outlives its owner's teardown still naming its record.** A record is
 reused once nothing references it, but some fields name a record without
@@ -3109,6 +3147,16 @@ so each such handle in the dying table is a destruction. It counts destructions
 and not frees, because an Interrupt that an attachment on another process's
 Waiter still holds stays, invalid. The Mappings that are invalidated or freed
 have no field.
+
+One line follows the teardown line on the console, whenever it is printed,
+with the process's peaks against its limits (§2.9):
+`SOS: process peak threads=N/L events=N/L waiters=N/L timers=N/L memories=N/L
+iomemories=N/L mappings=N/L handles=N/L pipes=N/L process=N`, written on one
+line, in `QuotaKind`'s order, each `N` the peak and each `L` the limit, both in
+decimal (a row with no cap reads `QUOTA_UNLIMITED`), and `process=` the
+record's number as the teardown line's is. It is read from the record, whose
+peaks and limits the teardown keeps, so a record the teardown reclaims prints
+what it had.
 
 **The refund rule.**
 

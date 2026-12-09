@@ -893,7 +893,10 @@ CHILD_BLOCKS_DRAIN_PKG = os.path.join(TESTS_DIR, "child-blocks-drain")
 QUOTA_SET_ORDER_PKG = os.path.join(TESTS_DIR, "quota-set-order")
 QUOTA_SET_HELD_PKG = os.path.join(TESTS_DIR, "quota-set-held")
 QUOTA_GET_PKG = os.path.join(TESTS_DIR, "quota-get")
+QUOTA_PEAK_PKG = os.path.join(TESTS_DIR, "quota-peak")
+CHILD_QUOTA_PEAK_PKG = os.path.join(TESTS_DIR, "child-quota-peak")
 QUOTA_GET_GATE_PKG = os.path.join(TESTS_DIR, "quota-get-gate")
+QUOTA_PEAK_DENIED_PKG = os.path.join(TESTS_DIR, "quota-peak-denied")
 QUOTA_GET_BADKIND_PKG = os.path.join(TESTS_DIR, "quota-get-badkind")
 QUOTA_SET_WIDE_PKG = os.path.join(TESTS_DIR, "quota-set-wide")
 QUOTA_SET_ZERO_PKG = os.path.join(TESTS_DIR, "quota-set-zero")
@@ -3244,13 +3247,41 @@ def _panic_fault(process, *pieces, open_end=False):
     return lines + [f" process={process}\n"]
 
 
-def _death_teardown(handles, events, waiters, process):
+_WORD_NUMBERS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+                 "five": 5, "six": 6, "seven": 7, "eight": 8}
+
+# What a child is born with when its image states no limits: the kernel's
+# compiled defaults (`kcore.limits`), the limit column of the peak line, in
+# `QuotaKind`'s order.
+_CHILD_LIMITS = {"threads": 4, "events": 4, "waiters": 2, "timers": 4,
+                 "memories": 4, "iomemories": 2, "mappings": 2, "handles": 16,
+                 "pipes": 2}
+
+
+def _peak_line(process, limits=None, **peaks):
+    """The line the kernel prints after a teardown line (`report_teardown`):
+    each kind's peak over its limit, in `QuotaKind`'s order, then the process
+    as `expectations` spells a word. A kind not in `peaks` peaked at zero, and
+    `limits` overrides the compiled child defaults."""
+    limits = dict(_CHILD_LIMITS, **(limits or {}))
+    fields = " ".join(f"{kind}={peaks.get(kind, 0)}/{limit}"
+                      for kind, limit in limits.items())
+    return f"SOS: process peak {fields} process={{{process}}}\n"
+
+
+def _death_teardown(closed, events, waiters, process, **peaks):
     """A teardown line, as `expectations` spells its words, for a process with
     one thread and none of the other counted kinds but `events` and
-    `waiters`."""
-    return (f"SOS: process teardown handles={{{handles}}} threads={{one}} "
+    `waiters`, then its peak line: the one thread, the events and waiters,
+    the `closed` handles unless `peaks` says another number, and `peaks` for
+    any other kind."""
+    held = dict(threads=1, handles=_WORD_NUMBERS[closed],
+                events=_WORD_NUMBERS[events], waiters=_WORD_NUMBERS[waiters])
+    held.update(peaks)
+    return (f"SOS: process teardown handles={{{closed}}} threads={{one}} "
             f"events={{{events}}} waiters={{{waiters}}} interrupts={{zero}} "
-            f"timers={{zero}} process={{{process}}}\n")
+            f"timers={{zero}} process={{{process}}}\n"
+            + _peak_line(process, **held))
 
 
 # `child-ends`' panic text as the kernel keeps and prints it: the byte at `i`
@@ -12086,6 +12117,70 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # `QuotaPeak` (spec §2.9): a child makes and frees three threads, then
+        # one, then two, three Events, two Waiters and three Timers, and reads
+        # its own peaks, which are the most it held at once (the main thread
+        # counts) with its uses back at the floor. The kernel's end-of-process
+        # line prints them against the limits, and root reads them again
+        # through the dead child's handle, where `QuotaGet` is `Revoked`.
+        "name": "quota_peak",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": QUOTA_PEAK_PKG,
+        "children": [CHILD_QUOTA_PEAK_PKG],
+        "pool": True,
+        "device": True,
+        "expect_out": ["{banner}",
+                       "SOS quotapeak: own threads peak=4 used=1 limit=4\n"
+                       "SOS quotapeak: own events peak=3 used=0 limit=4\n"
+                       "SOS quotapeak: own waiters peak=2 used=0 limit=2\n"
+                       "SOS quotapeak: own timers peak=3 used=0 limit=4\n"
+                       "SOS quotapeak: own memories peak=4 used=0 limit=4\n"
+                       "SOS quotapeak: own iomemories peak=2 used=0 limit=2\n"
+                       "SOS quotapeak: own mappings peak=1 used=0 limit=2\n"
+                       "SOS quotapeak: own pipes peak=3 used=0 limit=3\n",
+                       "SOS: process teardown handles=",
+                       " timers={zero} process={one}\n"
+                       + _peak_line("one", limits={"pipes": 3},
+                                    threads=4, events=3, waiters=2, timers=3,
+                                    memories=4, iomemories=2, mappings=1,
+                                    pipes=3, handles=11)
+                       + "SOS quotapeak: dead child threads peak=4 used=0 "
+                       "limit=4\n"
+                       "SOS quotapeak: dead child events peak=3 used=0 "
+                       "limit=4\n"
+                       "SOS quotapeak: dead child waiters peak=2 used=0 "
+                       "limit=2\n"
+                       "SOS quotapeak: dead child timers peak=3 used=0 "
+                       "limit=4\n"
+                       "SOS quotapeak: dead child memories peak=4 used=0 "
+                       "limit=4\n"
+                       "SOS quotapeak: dead child iomemories peak=2 used=0 "
+                       "limit=2\n"
+                       "SOS quotapeak: dead child mappings peak=1 used=0 "
+                       "limit=2\n"
+                       "SOS quotapeak: dead child pipes peak=3 used=0 "
+                       "limit=3\n"
+                       "SOS quotapeak: a dead child's row: what this call "
+                       "was waiting for is gone\n",
+                       # The light child runs in the record the heavy one
+                       # died in, and its line starts from its own use.
+                       "SOS: process teardown handles=",
+                       " timers={zero} process={one}\n"
+                       + _peak_line("one", threads=1, handles=4)
+                       + "SOS quotapeak: light child threads peak=1 used=0 "
+                       "limit=4\n"
+                       "SOS quotapeak: light child events peak=0 used=0 "
+                       "limit=4\n"
+                       "SOS quotapeak: light child waiters peak=0 used=0 "
+                       "limit=2\n"
+                       "SOS quotapeak: light child timers peak=0 used=0 "
+                       "limit=4\n"
+                       "SOS quotapeak: root's peaks never fall below its "
+                       "uses\n"
+                       "SOS quotapeak: done"],
+        "expect_clean_exit": True,
+    },
+    {
         # `QuotaGet` needs `Stats` on the handle used; `QuotaSet` on it is no
         # authority to read.
         "name": "quota_get_gate",
@@ -12096,6 +12191,21 @@ TEST_CASES = [
                        "limit=65535",
                        "SOS quotaread: reading through a sibling without "
                        "Stats",
+                       "SOS: process fault: access denied process={zero}"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_PROCESS_FAULT,
+    },
+    {
+        # `QuotaPeak` needs `Stats` on the handle used; `QuotaSet` on it is no
+        # authority to read.
+        "name": "quota_peak_denied",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": QUOTA_PEAK_DENIED_PKG,
+        "expect_out": ["{banner}",
+                       "SOS quotapeakdenied: the full handle reads "
+                       "threads peak=1",
+                       "SOS quotapeakdenied: reading through a sibling "
+                       "without Stats",
                        "SOS: process fault: access denied process={zero}"],
         "expect_clean_exit": False,
         "expect_status": EXIT_PROCESS_FAULT,
@@ -18047,7 +18157,7 @@ TEST_CASES = [
             "status=196651 cause=Killed printed=1\n"
             "SOS consoleclaim: a claim after the kill: Ok\n"
             "SOS: process exit: code={forty_five} process={one}\n"
-            + _death_teardown("three", "zero", "zero", "one")
+            + _death_teardown("three", "zero", "zero", "one", handles=4)
             + "SOS consoleclaim: a release through a handle without Console: "
             "status=65581\n"
             "SOS: console returned, lines held={zero}, debug bytes "
@@ -18255,8 +18365,10 @@ TEST_CASES = [
         "expect_out": ["{banner}",
                        "SOS: boot regions={four}",
                        "SOS killer: killing",
-                       "SOS: process teardown handles="],
-        "expect_tail": " timers={zero} process={zero}",
+                       "SOS: process teardown handles=",
+                       " timers={zero} process={zero}\n"
+                       "SOS: process peak "],
+        "expect_tail": " process={zero}",
         "expect_clean_exit": False,
         "expect_status": EXIT_KILLED_ROOT,
     },

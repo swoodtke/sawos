@@ -1,0 +1,66 @@
+// Reading a quota peak is gated by `ProcessRight.Stats` on the handle used
+// (spec §2.7), as reading a quota row is.
+//
+// Root reads a peak through its own handle first, as the control. Then it
+// mints a sibling without `Stats`, but with `QuotaSet`, and reads through that
+// with the raw op, `sos_process_quota_peak`, which is a missing right and so a
+// fault: setting a row is no authority to read one. The raw op is used
+// because `Process.quota_peaks` also reads each row's use through `QuotaGet`,
+// whose own check would fault the call whatever `QuotaPeak` did.
+//
+//   SOS quotapeakdenied: the full handle reads threads peak=1
+//   SOS quotapeakdenied: reading through a sibling without Stats
+//   SOS: process fault: access denied
+
+import sos.{System, ProcessRight, QuotaKind, ALL_RIGHTS,
+            sos_system_process_self, sos_handle_mint, sos_process_quota_peak}
+
+static EXIT_FAILED: UInt = 1
+
+static STATUS_OK: UInt = 0
+
+/// The bits of the read that are the limit; the peak is above them.
+static LIMIT_BITS: UInt = 16
+
+/// The sibling's rights: everything it needs to be a handle worth holding,
+/// and `QuotaSet`, but not `Stats`.
+static SIBLING: UInt32 = (ProcessRight.Transfer | ProcessRight.Mint
+                          | ProcessRight.Wait | ProcessRight.QuotaSet)
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    probe(&system, boot_handle)
+    let _ = system.shutdown(EXIT_FAILED)
+}
+
+func probe(system: &System, boot_handle: UInt) unsafe {
+    var full: UInt = 0
+    let made = sos_system_process_self(boot_handle, ALL_RIGHTS as UInt,
+                                       (&var full) as UnsafePointer<UInt>)
+    if made != STATUS_OK {
+        let _ = system.debug_print("SOS quotapeakdenied: no process handle\n")
+        return
+    }
+    var row: UInt = 0
+    let read = sos_process_quota_peak(full, QuotaKind.Thread as UInt,
+                                      (&var row) as UnsafePointer<UInt>)
+    if read != STATUS_OK {
+        let _ = system.debug_print("SOS quotapeakdenied: the full handle refused\n")
+        return
+    }
+    print("SOS quotapeakdenied: the full handle reads threads peak={}\n",
+          row >> LIMIT_BITS)
+    var sibling: UInt = 0
+    let minted = sos_handle_mint(full, SIBLING as UInt,
+                                 (&var sibling) as UnsafePointer<UInt>)
+    if minted != STATUS_OK {
+        let _ = system.debug_print("SOS quotapeakdenied: mint failed\n")
+        return
+    }
+    let _ = system.debug_print("SOS quotapeakdenied: reading through a sibling without Stats\n")
+    var denied: UInt = 0
+    let _ = sos_process_quota_peak(sibling, QuotaKind.Thread as UInt,
+                                   (&var denied) as UnsafePointer<UInt>)
+    let _ = system.debug_print("SOS quotapeakdenied: UNREACHABLE the sibling read\n")
+}

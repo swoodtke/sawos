@@ -858,12 +858,14 @@ public(package) func free_handle_blocks(p: ProcessIndex) unsafe {
 // The quota ledger (spec §2.9)
 // =============================================================================
 //
-// The ledger is a pair of rows on the process record
-// (`process_records().at(p).quota_used` / `.quota_limit`), indexed by
-// `QuotaKind`. The handle row is charged inside `mint_handle` and credited
-// inside `unbind_handle`, which is why the record lives below this file.
+// The ledger is three rows on the process record
+// (`process_records().at(p).quota_used` / `.quota_limit` / `.quota_peak`),
+// indexed by `QuotaKind`. The handle row is charged inside `mint_handle` and
+// credited inside `unbind_handle`, which is why the record lives below this
+// file.
 //
-// Two rows per kind: what is spent, and what may be. A charge happens at the
+// Three rows per kind: what is spent, what may be, and the most that has been
+// spent at once, which only a charge raises. A charge happens at the
 // allocation sites that answer `NoResource`, policy first: the quota is asked
 // before the machine is, so a process at its budget is told whose limit it met.
 // A credit happens where the thing is actually returned: `free_object` for the
@@ -946,8 +948,11 @@ public(package) func quota_room_for(p: ProcessIndex, kind: QuotaKind, n: Int) ->
 public(package) func quota_charge(p: ProcessIndex, kind: QuotaKind) {
     let at = quota_column(kind)
     borrow var record = process_records().at(p) {
-        let spent = record.quota_used[at]
-        record.quota_used[at] = spent + 1
+        let spent = record.quota_used[at] + 1
+        record.quota_used[at] = spent
+        if spent > record.quota_peak[at] {
+            record.quota_peak[at] = spent
+        }
     }
 }
 
@@ -985,18 +990,33 @@ public(package) func credit_shared(owner: ProcessIndex, kind: QuotaKind) unsafe 
     quota_credit(owner, kind)
 }
 
-/// Forget process `p`'s ledger. Called by the teardown.
+/// What `p` has held at most of `kind`.
+public(package) func quota_peak_of(p: ProcessIndex, kind: QuotaKind) -> UInt16 {
+    process_records().at(p).quota_peak[quota_column(kind)]
+}
+
+/// `p`'s row for `kind` as `ProcessOp.QuotaPeak` answers it: the limit in the
+/// low 16 bits and the peak above it, at `QUOTA_WORD_USE_SHIFT`.
+public(package) func quota_peak_word(p: ProcessIndex, kind: QuotaKind) unsafe -> UInt {
+    (((quota_peak_of(p, kind) as UInt) << QUOTA_WORD_USE_SHIFT)
+     | (quota_limit_of(p, kind) as UInt))
+}
+
+/// Forget what process `p` has spent. Called by the teardown.
 ///
-/// A Gone process's rows zero at its teardown, so everything it was ever
-/// charged for is written off and the books balance by construction. Both rows
-/// go, not only the used ones: a record is reclaimable and the next occupant
-/// must not inherit a stranger's allowance.
+/// A Gone process's used counts zero at its teardown, so everything it was ever
+/// charged for is written off and the books balance by construction. The
+/// limits and the peaks stay: they are what the process's end line prints and
+/// what `ProcessOp.QuotaPeak` reads through its `Gone` handle. Nothing can
+/// spend against them, since only a live process is charged, and the next
+/// occupant of the record has `install_quota_limits` write every limit and
+/// reset every peak before its first charge, so it inherits no stranger's
+/// allowance.
 public(package) func quota_clear(p: ProcessIndex) {
     var i: Int = 0
     borrow var record = process_records().at(p) {
         while i < QUOTA_KINDS {
             record.quota_used[i] = 0
-            record.quota_limit[i] = 0
             i = i + 1
         }
     }
@@ -1071,7 +1091,7 @@ func child_quota_default(kind: QuotaKind) unsafe -> UInt16 {
     compiled_quota_default(kind) as UInt16
 }
 
-/// Give process `p` its allowance, and zero what it has spent.
+/// Give process `p` its allowance, and zero what it has spent and its peaks.
 ///
 /// Root's cap is the machine, so every row but the mapping row is
 /// `QUOTA_UNLIMITED` and the slab is what refuses it. A child gets the image's
@@ -1098,6 +1118,7 @@ public(package) func install_quota_limits(p: ProcessIndex, root: Bool, free_rows
     borrow var record = process_records().at(p) {
         while i < QUOTA_KINDS {
             record.quota_used[i] = 0
+            record.quota_peak[i] = 0
             i = i + 1
         }
     }
