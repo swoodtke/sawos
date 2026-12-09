@@ -278,6 +278,8 @@ class Session:
             env=self.runner._blade_env(clang, lld if self.xtensa(arch) else None))
         sys.stdout.write(printed)
         if self.xtensa(arch):
+            self.runner._check_image_isa(
+                out, name, clang, arch is self.runner.ESP32_ARCH)
             return os.path.join(out, f"{name}.flash.bin")
         return os.path.join(out, f"{name}.elf")
 

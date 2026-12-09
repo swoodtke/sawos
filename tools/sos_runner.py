@@ -1957,7 +1957,7 @@ E32_SMOKE = [
     "entropy_probe", "entropy_probe_pll80", "random_unseeded_rom",
     # the ISA checks, each held to a fixture it must refuse
     "isa_check_clean", "isa_mutant_dfp_read", "isa_mutant_dfp_write",
-    "isa_mutant_pie",
+    "isa_mutant_pie", "image_isa_mutant",
 ]
 
 # The gate's network cases the R8 boots again over the OpenCores driver
@@ -23739,6 +23739,31 @@ def _check_xtensa_process_cpu(elf, name):
                             f"{ESP32_ARCH['features']}")
 
 
+def _check_image_isa(out, name, clang, esp32, kernel=True):
+    """The ISA checks over an image `sosimage build` or `flash` wrote into
+    `out`, which holds the kernel's `NAME.elf` and each process's ELF in a
+    directory of its own: the kernel's rule on the kernel (unless `kernel` is
+    false, its check made already), the process rule on every process, root's
+    included. A refused image's ELF and flash images are deleted, so nothing
+    refused is left to boot or to write to a board."""
+    kernel_elf = os.path.join(out, f"{name}.elf")
+    try:
+        if kernel:
+            _check_s3_kernel_fp_free(kernel_elf, clang, name)
+        elfs = sorted(glob.glob(os.path.join(out, "*", "*.elf")))
+        if not elfs:
+            raise ToolError(f"{name}: {out} holds no process ELF to check "
+                            "(root's is always there)")
+        for elf in elfs:
+            _check_xtensa_process_isa(elf, clang, name, esp32)
+    except ToolError:
+        for path in (kernel_elf, os.path.join(out, f"{name}.flash.bin"),
+                     os.path.join(out, f"{name}.board.bin")):
+            if os.path.exists(path):
+                os.remove(path)
+        raise
+
+
 # The start-up of a program written with `main` (`rt/main`), from its image:
 # `_start`'s frame stays on the main thread's stack for the process's whole
 # life, under everything `main` does, so it must hold no copy of the boot
@@ -34780,6 +34805,18 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 ],
                 "expect_out": [], "expect_clean_exit": True,
             },
+            {
+                # An image built from a description is held to the same
+                # check: its process holds `rur` of a DFP-assist register
+                # (`tests/child-isa-mutant`), and the build is refused.
+                "name": "image_isa_mutant",
+                "src": os.path.join(KERNEL_DIR, "main.saw"),
+                "image_file": {arch["name"]: "image_isa_mutant_esp32.toml"},
+                "expect_build_error": "image_isa_mutant: child-isa-mutant."
+                                      "elf holds an opcode its board's core "
+                                      "lacks or its switch does not save",
+                "expect_out": [], "expect_clean_exit": False,
+            },
             {"name": "isa_check_clean", "isa_mutant": "NONE",
              "isa_checks": [("kernel", None, None), ("process", True, None),
                             ("process", False, None)],
@@ -35405,6 +35442,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             _check_s3_kernel_fp_free(elf, clang, case["name"])
             if case.get("iram_hot"):
                 check_iram_hot(elf, case["name"])
+            if case.get("image_file"):
+                _check_image_isa(os.path.dirname(elf), case["name"], clang,
+                                 esp32, kernel=False)
             if esp32:
                 clock_obj = os.path.join(
                     arch_dirs(variant_arch(variant(case)))["build"], "clock.o")
@@ -37117,6 +37157,52 @@ def _product_rows_xtensa(board, scratch, builder_before):
                 os.remove(path)
         return check
 
+    def isa_refused():
+        """A product image whose process holds an opcode the board's core
+        does not save (a copy of `tests/child-isa-mutant`, whose paths reach
+        the sawos tree through `.sawos`) is refused by `flash`, with the
+        ISA check's finding and no flash image left."""
+        name = "x-isa"
+        pkg = os.path.join(product, "mutant")
+        source = os.path.join(TESTS_DIR, "child-isa-mutant")
+        shutil.copytree(source, pkg)
+        os.remove(os.path.join(pkg, "Saw.lock"))
+        for rel in ("Saw.toml", "mutant.xtensa.ld"):
+            path = os.path.join(pkg, rel)
+            with open(path) as f:
+                text = f.read()
+            with open(path, "w") as f:
+                f.write(text.replace("../../", "../.sawos/"))
+        shutil.copy(os.path.join(product, "greeter", "process.toml"),
+                    os.path.join(pkg, "process.toml"))
+        with open(os.path.join(pkg, "process.toml")) as f:
+            text = f.read()
+        with open(os.path.join(pkg, "process.toml"), "w") as f:
+            f.write(text.split("[build]")[0])
+        with open(os.path.join(product, "images", f"{image}.toml")) as f:
+            text = f.read()
+        text = text.replace(f'name = "{image}"', f'name = "{name}"')
+        text = text.replace('package = "greeter"', 'package = "mutant"')
+        text = re.sub(r"^inputs = .*\n", "", text, flags=re.M)
+        path = os.path.join(product, "images", f"{name}.toml")
+        with open(path, "w") as f:
+            f.write(text)
+        try:
+            r = _sawos_py(product, ["flash", name], tree)
+        finally:
+            os.remove(path)
+            shutil.rmtree(pkg)
+        wrong = _refused(r, 1, f"{name}: child-isa-mutant.elf holds an "
+                               "opcode its board's core lacks or its "
+                               "switch does not save")
+        if wrong:
+            return wrong
+        left = glob.glob(os.path.join(product, "build", "*", f"{name}*"))
+        left = [f for f in left if f.endswith(".bin")]
+        if left:
+            return f"the refused image left {left}"
+        return None
+
     def builder_unchanged():
         after = _file_sha256(SOSIMAGE_BINARY)
         if after != builder_before:
@@ -37128,6 +37214,7 @@ def _product_rows_xtensa(board, scratch, builder_before):
         ("product_new", made),
         ("product_test_passes", tests_pass),
         ("product_flash", flashes),
+        ("product_isa_refused", isa_refused),
         ("product_unkeyed_prints_no_keys", unkeyed_prints_no_keys),
         *([("product_rom_test_passes", rom_tests_pass)]
           if spec["console_keys"] else []),
