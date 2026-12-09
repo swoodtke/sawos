@@ -1347,6 +1347,289 @@ static void sections(void) {
     end_group("critical sections");
 }
 
+// ---- The length of each critical section -----------------------------------
+
+// The count the recorder reads, in the test's hands.
+static uint32_t fake_count;
+
+static uint32_t fake_clock(void) {
+    return fake_count;
+}
+
+// A section of `length` counts entered as the call site `site`.
+static void section_at(uintptr_t site, uint32_t length) {
+    radio_cs_enter_at((void *)site);
+    fake_count = fake_count + length;
+    radio_cs_leave();
+}
+
+// A library's critical section, entered through the Wi-Fi table's
+// `_wifi_int_disable` from this function and left after `length` counts:
+// the section is recorded under the address of the call here.
+static __attribute__((noinline)) void library_section(void *mux,
+                                                      uint32_t length) {
+    uint32_t level = w_int_disable(mux);
+    fake_count = fake_count + length;
+    w_int_restore(mux, level);
+}
+
+// A section the recorder is asked about by the address of a function in the
+// test, the way `library_section` is: the site lies a call's length into it.
+static int site_in(uintptr_t site, void (*function)(void *, uint32_t)) {
+    uintptr_t at = (uintptr_t)function;
+    return site >= at && site < at + 256;
+}
+
+static __attribute__((noinline)) void library_probe(void *mux) {
+    library_section(mux, 77);
+}
+
+// The same for the BLE controller's global disable and the PHY's critical
+// section, which the libraries call directly: each is recorded under the call
+// in the function that made it.
+static __attribute__((noinline)) void bt_library_section(uint32_t length) {
+    radio_bt_global_intr_disable();
+    fake_count = fake_count + length;
+    radio_bt_global_intr_restore();
+}
+
+static __attribute__((noinline)) void phy_library_section(uint32_t length) {
+    uint32_t level = phy_enter_critical();
+    fake_count = fake_count + length;
+    phy_exit_critical(level);
+}
+
+static int site_within(uintptr_t site, void (*function)(uint32_t)) {
+    uintptr_t at = (uintptr_t)function;
+    return site >= at && site < at + 256;
+}
+
+// The number after "longest " on the report's line that begins `line`, or
+// 0xffffffff when there is none.
+static uint32_t longest_in(const char *text, const char *line) {
+    for (uint32_t i = 0; text[i] != '\0'; i = i + 1) {
+        uint32_t j = 0;
+        while (line[j] != '\0' && text[i + j] == line[j]) {
+            j = j + 1;
+        }
+        if (line[j] != '\0') {
+            continue;
+        }
+        const char *at = text + i + j;
+        const char *word = " longest ";
+        while (*at != '\0' && *at != '\n') {
+            uint32_t k = 0;
+            while (word[k] != '\0' && at[k] == word[k]) {
+                k = k + 1;
+            }
+            if (word[k] == '\0') {
+                uint32_t value = 0;
+                for (const char *d = at + k; *d >= '0' && *d <= '9';
+                     d = d + 1) {
+                    value = value * 10 + (uint32_t)(*d - '0');
+                }
+                return value;
+            }
+            at = at + 1;
+        }
+    }
+    return 0xffffffffu;
+}
+
+static void section_lengths(void) {
+    radio_section_set_clock(fake_clock);
+    radio_section_reset();
+    check("section lengths: nothing recorded", radio_section_sites() == 0 &&
+          radio_section_longest(radio_section_key(0x1000)) == 0);
+
+    // The longest of each call site is kept, whatever the order.
+    fake_count = 100;
+    section_at(0x1000, 5);
+    section_at(0x1000, 9);
+    section_at(0x1000, 3);
+    section_at(0x2000, 4);
+    check("section lengths: the longest of a site is kept",
+          radio_section_longest(radio_section_key(0x1000)) == 9);
+    check("section lengths: a site's length is its own",
+          radio_section_longest(radio_section_key(0x2000)) == 4);
+    check("section lengths: each section of a site is counted",
+          radio_section_count(radio_section_key(0x1000)) == 3 &&
+          radio_section_count(radio_section_key(0x2000)) == 1);
+    check("section lengths: two sites", radio_section_sites() == 2);
+    check("section lengths: a site never entered has none",
+          radio_section_longest(radio_section_key(0x3000)) == 0);
+
+    // A section inside another is part of it: one length, the outer's, under
+    // the outer's site.
+    radio_cs_enter_at((void *)0x4000);
+    fake_count = fake_count + 10;
+    radio_cs_enter_at((void *)0x5000);
+    fake_count = fake_count + 20;
+    radio_cs_leave();
+    fake_count = fake_count + 30;
+    radio_cs_leave();
+    check("section lengths: a nested section is the outer's length",
+          radio_section_longest(radio_section_key(0x4000)) == 60);
+    check("section lengths: and has none of its own",
+          radio_section_longest(radio_section_key(0x5000)) == 0 && radio_section_sites() == 3);
+
+    // The count wraps, as the core's cycle count does, and a length is still
+    // the difference.
+    fake_count = 0xfffffff0u;
+    section_at(0x6000, 0x20);
+    check("section lengths: a wrapped count gives the difference",
+          radio_section_longest(radio_section_key(0x6000)) == 0x20);
+
+    // The report lists the longest first, a line each, and the ring takes
+    // them whole.
+    take_ring();
+    uint32_t known = radio_section_sites();
+    radio_section_report(2);
+    take_ring();
+    char counted[48] = "radio: sections: ";
+    uint32_t used = length(counted);
+    uint32_t digits = 1;
+    for (uint32_t v = known; v >= 10; v = v / 10) {
+        digits = digits + 1;
+    }
+    for (uint32_t i = digits, v = known; i > 0; i = i - 1, v = v / 10) {
+        counted[used + i - 1] = (char)('0' + v % 10);
+    }
+    counted[used + digits] = '\0';
+    check("section lengths: the report counts the sites",
+          known >= 4 && contains(ring_text, counted) &&
+          contains(ring_text, " call sites"));
+    check("section lengths: the longest is first",
+          longest_in(ring_text, "radio: section 1: ") == 60 &&
+          contains(ring_text, "in 1 sections\n"));
+    check("section lengths: the next is second",
+          longest_in(ring_text, "radio: section 2: ") == 32);
+    check("section lengths: only the top two", !contains(ring_text,
+          "radio: section 3:"));
+    check("section lengths: nothing was lost, and the report does not say so",
+          radio_section_lost() == 0 &&
+          !contains(ring_text, " past the table"));
+
+    // A site a library's call makes is the library's call, not the entry's:
+    // the address in the function that called the table's entry.
+    radio_section_reset();
+    fake_count = 0;
+    void *mux = w_spin_create();
+    library_probe(mux);
+    w_spin_delete(mux);
+    uintptr_t site = radio_section_site(0);
+    check("section lengths: the library's call is in the function that called "
+          "the table's entry",
+          site_in(site, (void (*)(void *, uint32_t))w_int_disable) ||
+          site_in(site, library_section));
+    check("section lengths: and not in the entry's own code",
+          !(site >= (uintptr_t)radio_wifi_wifi_int_disable &&
+            site < (uintptr_t)radio_wifi_wifi_int_disable + 64));
+    check("section lengths: with the length the library held it",
+          radio_section_longest(site) == 77);
+
+    // The BLE controller's global disable and the PHY's critical section are
+    // the library's call too, each in the function that called it.
+    radio_section_reset();
+    fake_count = 0;
+    bt_library_section(31);
+    phy_library_section(41);
+    check("section lengths: the BLE's call and the PHY's are two sites",
+          radio_section_sites() == 2);
+    check("section lengths: the PHY's section is in the function that "
+          "entered it, with the length it was held",
+          site_within(radio_section_site(0), phy_library_section) &&
+          radio_section_longest(radio_section_site(0)) == 41);
+    check("section lengths: and the BLE's likewise",
+          site_within(radio_section_site(1), bt_library_section) &&
+          radio_section_longest(radio_section_site(1)) == 31);
+
+    // Sites of equal length rank in table order, whatever the order they were
+    // recorded in, and a rank beyond the sites there are has none and ends
+    // the report: the ring's own sections are sites too, each of length 0,
+    // so there are a few more sites than the two, and far fewer than the
+    // report is asked for. The two addresses are in adjacent slots.
+    radio_section_reset();
+    fake_count = 0;
+    section_at(0x2002, 7);
+    section_at(0x2000, 7);
+    check("section lengths: equal lengths rank in table order",
+          radio_section_site(0) == radio_section_key(0x2000) &&
+          radio_section_site(1) == radio_section_key(0x2002));
+    check("section lengths: a rank past the sites has none",
+          radio_section_site(2) == 0 && radio_section_site(31) == 0);
+    take_ring();
+    radio_section_report(12);
+    take_ring();
+    check("section lengths: the report ends at the last site",
+          contains(ring_text, "radio: section 2: ") &&
+          !contains(ring_text, "site 0x0 "));
+
+    // A reset forgets every site, the lengths the sites had, and what was
+    // lost.
+    radio_section_reset();
+    section_at(0x3000, 50);
+    radio_section_reset();
+    check("section lengths: a reset forgets the sites",
+          radio_section_sites() == 0 &&
+          radio_section_longest(radio_section_key(0x3000)) == 0 &&
+          radio_section_count(radio_section_key(0x3000)) == 0);
+    section_at(0x3000, 5);
+    check("section lengths: a site recorded after one starts over",
+          radio_section_longest(radio_section_key(0x3000)) == 5 &&
+          radio_section_count(radio_section_key(0x3000)) == 1 &&
+          radio_section_sites() == 1);
+
+    // The table is bounded: a site that finds it full is counted and its
+    // length kept apart.
+    radio_section_reset();
+    for (uintptr_t s = 0; s < 40; s = s + 1) {
+        section_at(0x10000 + 2 * s, (uint32_t)(s + 1));
+    }
+    check("section lengths: the table holds 32 sites",
+          radio_section_sites() == 32);
+    check("section lengths: the rest are counted",
+          radio_section_lost() == 8);
+    take_ring();
+    radio_section_report(3);
+    take_ring();
+    check("section lengths: the report says what was lost, and the longest",
+          contains(ring_text, " past the table, the longest 40 "));
+
+    // A reset forgets what was lost, the longest of it included.
+    radio_section_reset();
+    for (uintptr_t s = 0; s < 40; s = s + 1) {
+        section_at(0x10000 + 2 * s, 1);
+    }
+    take_ring();
+    radio_section_report(1);
+    take_ring();
+    check("section lengths: a reset forgets the longest lost",
+          radio_section_lost() >= 8 &&
+          contains(ring_text, " past the table, the longest 1 "));
+    radio_section_reset();
+    check("section lengths: and the count of them", radio_section_lost() == 0);
+    take_ring();
+    radio_section_report(1);
+    take_ring();
+    check("section lengths: and the report does not say it",
+          !contains(ring_text, " past the table"));
+
+    // On the real clock a section held for a time is at least that long: a
+    // stalled host can only raise it.
+    radio_section_set_clock(NULL);
+    radio_section_reset();
+    uint64_t begin = radio_now_ns();
+    radio_cs_enter_at((void *)0x7000);
+    while (radio_now_ns() - begin < 2 * MS) {
+    }
+    radio_cs_leave();
+    check("section lengths: the default clock counts the time held",
+          radio_section_longest(radio_section_key(0x7000)) != 0);
+    radio_section_reset();
+    end_group("section lengths");
+}
+
 // ---- The log ring ---------------------------------------------------------
 
 static void ring(void) {
@@ -1438,6 +1721,7 @@ int32_t radio_rtos_test(void) {
     tasks();
     timers();
     sections();
+    section_lengths();
     ring();
     out("SOS radiortos: done\n");
     return total_failed == 0 ? 0 : 1;

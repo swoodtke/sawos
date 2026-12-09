@@ -262,14 +262,6 @@ RADIO_STUB(radio_wifi_dport_access_stall_other_cpu_start_wrap)
 RADIO_STUB(radio_wifi_dport_access_stall_other_cpu_end_wrap)
 RADIO_STUB(radio_wifi_wifi_apb80m_request)
 RADIO_STUB(radio_wifi_wifi_apb80m_release)
-RADIO_STUB(radio_wifi_phy_disable)
-RADIO_STUB(radio_wifi_phy_enable)
-RADIO_STUB(radio_wifi_phy_update_country_info)
-RADIO_STUB(radio_wifi_wifi_reset_mac)
-RADIO_STUB(radio_wifi_wifi_clock_enable)
-RADIO_STUB(radio_wifi_wifi_clock_disable)
-RADIO_STUB(radio_wifi_wifi_rtc_enable_iso)
-RADIO_STUB(radio_wifi_wifi_rtc_disable_iso)
 RADIO_STUB(radio_wifi_get_time)
 RADIO_STUB(radio_wifi_slowclk_cal_get)
 RADIO_STUB(radio_wifi_log_write)
@@ -354,7 +346,7 @@ struct wifi_osi_funcs g_wifi_osi_funcs = {
     ._wifi_apb80m_release = radio_wifi_wifi_apb80m_release,
     ._phy_disable = radio_wifi_phy_disable,
     ._phy_enable = radio_wifi_phy_enable,
-    ._phy_update_country_info = radio_wifi_phy_update_country_info,
+    ._phy_update_country_info = RF(radio_wifi_phy_update_country_info),
     ._read_mac = RF(radio_wifi_read_mac),
     ._timer_arm = RF(radio_wifi_timer_arm),
     ._timer_disarm = RF(radio_wifi_timer_disarm),

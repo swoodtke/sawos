@@ -1,0 +1,57 @@
+// The radio's bring-up: what the radio test image runs (board stage B3).
+
+#ifndef RADIO_BRINGUP_H
+#define RADIO_BRINGUP_H
+
+#include <stdint.h>
+
+// The ROM's delay rate the radio runs at: the CPU's clock in MHz, which the
+// S3's clock keys write into the ROM's `s_ticks_per_us`
+// (`hal/xtensa-esp32s3/keys`). The radio's images state `pll240`, and the radio
+// checks the word against this and stops on a difference.
+#define RADIO_ROM_TICKS_PER_US 240u
+
+// The ROM's word that `ets_delay_us` reads (`ets_update_cpu_frequency` writes
+// it), inside the ROM's reserved RAM.
+#define RADIO_ROM_TICKS_WORD 0x3fcef758u
+
+// Bring the radio up as far as the PHY, a stage line before each step, each
+// line written to the console as it is made (so a stop or a hang leaves the
+// line of the step it was in):
+//
+//   1  the ROM's delay rate, and a stop when it is not `RADIO_ROM_TICKS_PER_US`
+//   2  the base MAC
+//   3  the ROM's data words against the ROM's own initial values, before
+//   4  the PHY enabled with a full calibration
+//   5  the PHY's version
+//   6  the same words after
+//   7  the arenas' high-water marks and the longest critical sections
+//   8  the interrupt lines' latency records
+//   9  the PHY disabled
+//
+// Answers 0 when every step ran, and 1 when a ROM word was not as the ROM's
+// image has it. A step that cannot go on stops the radio (`radio_stop`).
+int radio_bringup(void);
+
+// The ROM's words: how many, and one's name, address and initial value.
+#define RADIO_ROM_WORDS 4u
+struct radio_rom_word {
+    const char *name;
+    uintptr_t address;
+    uint32_t initial;
+};
+const struct radio_rom_word *radio_rom_word(uint32_t index);
+
+// Read a word of the ROM's RAM through `read` instead of from memory, for a
+// test whose memory is not the part's (NULL restores the default).
+typedef uint32_t (*radio_rom_reader)(uintptr_t address);
+void radio_bringup_set_reader(radio_rom_reader read);
+
+// Check one ROM word, logging its line: 1 when it holds `initial`.
+int radio_rom_word_check(const char *when, const struct radio_rom_word *word);
+
+// Check the delay rate the ROM reads back against `RADIO_ROM_TICKS_PER_US`,
+// logging its line; a difference stops the radio.
+void radio_rom_rate_check(uint32_t word, uint32_t frequency);
+
+#endif

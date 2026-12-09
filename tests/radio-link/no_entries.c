@@ -3,3 +3,5 @@
 // place of `entries.c`; the floor must refuse the ELF.
 
 void radio_link_entries(void) {}
+
+void radio_link_keep(void) {}

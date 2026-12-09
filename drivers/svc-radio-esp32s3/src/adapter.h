@@ -78,6 +78,17 @@ void *radio_wifi_wifi_realloc(void *block, size_t size);
 void *radio_wifi_wifi_calloc(size_t count, size_t size);
 void *radio_wifi_wifi_zalloc(size_t size);
 
+// ---- The PHY, the modem's clock and reset (phy_entries.c) -----------------
+
+void radio_wifi_phy_enable(void);
+void radio_wifi_phy_disable(void);
+int32_t radio_wifi_phy_update_country_info(const char *country);
+void radio_wifi_wifi_reset_mac(void);
+void radio_wifi_wifi_clock_enable(void);
+void radio_wifi_wifi_clock_disable(void);
+void radio_wifi_wifi_rtc_enable_iso(void);
+void radio_wifi_wifi_rtc_disable_iso(void);
+
 // ---- Coexistence: coex_adapter_funcs_t ------------------------------------
 
 void radio_coex_task_yield_from_isr(void);

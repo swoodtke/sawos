@@ -1,13 +1,14 @@
 # svc-radio-esp32s3
 
-The ESP32-S3's radio as far as its link, its RTOS and its memory. Espressif's
-Wi-Fi, PHY, coexistence and BLE archives are linked, windowed, into one process
-behind adapter tables, against the mask ROM's linker scripts. The tables'
-RTOS objects, software timers, critical sections, memory, RAM store, random
-numbers, MAC addresses and the ROM's character output are the adapter's own;
-every other member is a stub. Nothing runs the libraries; what the package
-settles is that the link holds, and what the checks in `tools/radiolink.py`
-hold it to, and the adapter's part is run by programs of its own (below).
+The ESP32-S3's radio as far as the PHY's calibration. Espressif's Wi-Fi, PHY,
+coexistence and BLE archives are linked, windowed, into one process behind
+adapter tables, against the mask ROM's linker scripts. The tables' RTOS
+objects, software timers, critical sections, memory, RAM store, random numbers,
+MAC addresses, the ROM's character output, and the PHY's enable, clock and
+reset are the adapter's own; every other member is a stub. The process runs the
+PHY's bring-up (`src/bringup.c`, below) and nothing else of the libraries; the
+rest of them is held by the link and by the checks in `tools/radiolink.py`, and
+the adapter's part is run by programs of its own (below).
 
 ## Where the libraries come from
 
@@ -49,7 +50,7 @@ The pin holds the seven archives a station and the BLE controller link
   so a definition of one would silently replace the ROM's function.
 - `src/main.saw`: holds the build's `radioconfig` to what the libraries can be
   given (a `static_assert` for each key), records it with the adapter, and
-  calls `radio_link_entries` once. It imports `radiothread`
+  runs the bring-up (`radio_bringup`). It imports `radiothread`
   (`drivers/radiothread/`), which exports what the adapter's C takes from
   Saw's typed layer: starting a thread with the runtime's thread block, the
   frames heap, and a word from the kernel's generator.
@@ -59,7 +60,9 @@ The pin holds the seven archives a station and the BLE controller link
   arguments nothing reads, and passes the adapter tables where ESP-IDF passes
   them (and the country `radioconfig` gave, to `esp_wifi_set_country`). The
   link keeps the libraries by what this calls, and `tools/radiolink.py` reads
-  the names from it.
+  the names from it. Nothing calls it: `radio_link_keep`, which `main` calls,
+  makes the call behind a word nothing sets, so the linker keeps the unit and
+  the libraries it names.
 - `src/tables.c`: the Wi-Fi, coexistence and BLE adapter tables, each laid out
   by its ESP-IDF struct for the S3 with its size asserted. A member is an
   entry of `adapter.c` or a stub (`RADIO_STUB`) that writes its name to the
@@ -78,6 +81,10 @@ The pin holds the seven archives a station and the BLE controller link
 - The adapter, below: `adapter.c` and `adapter.h`, `rtos.c`, `timers.c`,
   `section.c`, `ring.c`, `memory.c`, `nvs.c`, `random.c`, `mac.c`, `rom.c` and
   `country.c`, with `rtos.h`, `memory.h`, `platform.h` and `sys.h`.
+- The PHY's bring-up, below: `phy.c`, `clock.c`, `phy_init_data.c`,
+  `phy_entries.c`, `format.c`, `bringup.c`, with `phy.h`, `format.h` and
+  `bringup.h`. `phy_none.c` is the same entries as stubs, for the test programs
+  that link the adapter without the PHY.
 
 ## The adapter
 
@@ -145,6 +152,22 @@ the tables' entries and the tests call directly.
   check are the one place the radio's exclusion is decided. A thread that
   parks or exits inside a section ends the process, so nothing the adapter
   runs inside one waits.
+  **Each outermost section's length is recorded**: the core's cycle count at
+  the enter and at the leave (the Monotonic clock's nanoseconds on a target
+  with no cycle count), and the longest kept per call site, in a table of 32.
+  A call site is the address a section was entered from: the table entries that
+  enter it for a library (`_wifi_int_disable`, BLE's `_global_intr_disable`,
+  `phy_enter_critical`) pass their own return address, which is the library's
+  call, with the window the Xtensa windowed ABI carries in its top two bits
+  put back (`radio_section_key`); any other enter is recorded under its
+  caller. A section inside another is part of it. The recorder is always on:
+  an outermost enter reads the count once and its leave reads it again and
+  updates one slot, a few instructions beside the two calls into the
+  kernel's section, so no build input or key turns it off; a section that finds
+  the table full is counted, and its length kept apart.
+  `radio_section_report` logs the longest few, which the bring-up prints at its
+  stage 7 with the arenas' marks; the address names a function in the radio's
+  ELF (`llvm-addr2line -f -e svc-radio-esp32s3.elf ADDRESS`).
 - **The log ring** (`ring.c`) holds the lines the radio prints: with a console
   driver in the image the kernel's debug print answers `Claimed`, so a line
   would reach nothing. An append is a whole line or nothing, makes no trap and
@@ -268,10 +291,10 @@ the tables' entries and the tests call directly.
 - **Stopping.** `radio_stop` writes its line to the ring and then ends the
   process; the serve path installs a hook (`radio_set_stop_hook`) that writes
   the ring to the console first, since the ring dies with the process.
-- **What is not here.** The interrupt entries, the PHY, clock and coexistence
-  entries, the log entries (`_log_write` and the libraries' `*_printf`
-  hooks, which still stop the process), `_get_time` and `_slowclk_cal_get` are
-  stubs.
+- **What is not here.** The interrupt entries, the coexistence entries, the log
+  entries (`_log_write` and the libraries' `coexist_printf`, `net80211_printf`
+  and `pp_printf` hooks, which still stop the process), `_get_time` and
+  `_slowclk_cal_get` are stubs.
 
 The adapter is run by `tests/radio-rtos`, which includes `tables.c`, calls each
 implemented RTOS entry through its table by the signature the libraries use, and
@@ -288,12 +311,123 @@ generator that refuses. The ROM's character output is driven by a stand-in for
 `ets_printf` that calls the installed `_putc1`. None reads the clock for more
 than "at least this long".
 
+## The PHY's bring-up
+
+`radio_bringup` (`bringup.c`) is what `main` runs: the radio test image of board
+stage B3. Each step is a line before it, written to the console at once, so a
+stop or a hang leaves the line of the step it was in:
+
+1. the ROM's delay rate: the word the ROM's `ets_delay_us` reads
+   (`s_ticks_per_us`, 0x3FCE_F758, which the S3's clock keys write) and
+   `ets_get_cpu_frequency()`; either not `RADIO_ROM_TICKS_PER_US` (240, the
+   image's `pll240`) stops the radio, since the ROM's delays time the PHY's
+   calibration;
+2. the base MAC, from the eFuse words (`mac.c`);
+3. four words of the ROM's reserved RAM against the values the ROM's own image
+   has (`bringup.c` says where each comes from: `esp32s3_rev0_rom.elf`, the
+   symbols `coexist_rom_version`, `net80211_rom_version`, `pp_rom_version`
+   and `rom_phyFuns`), each line saying `same` or `DIFFERS`;
+4. the PHY enabled with a full calibration (`radio_wifi_phy_enable`, the Wi-Fi
+   table's `_phy_enable`: `esp_phy_enable` and the receive on), with the
+   ported code's own lines before the clock, before the calibration, before
+   the call into the library's calibration and after it;
+5. the PHY's version;
+6. the same four words, after the PHY ran;
+7. the arenas' high-water marks (`radio_mem_report`) and the longest sections;
+8. the interrupt lines' latency records: none, since the radio binds no line
+   until the interrupt threads exist;
+9. the PHY disabled.
+
+It answers 1 and `main` exits 1 when a ROM word differs. The kernel's own
+report of the stack's peak, which the shipping kernel does not print, comes
+from the harness kernel `tests/stack_peak.saw`, which the image's case and
+`--emit-flash` build it with (`SOSIMAGE_KERNEL`, `sosimage.product`).
+
+The ported code is ESP-IDF v5.4.1's, each file naming its source and each
+piece its line, with the options an ESP32-S3 application has by default but
+for the calibration's storage (`phy.c`'s header lists every one and what is not
+ported):
+
+- `phy.c`: `esp_phy_enable` and `esp_phy_disable` (components/esp_phy/src/
+  phy_init.c:288-392), `esp_phy_load_cal_and_init` (:823-923: the version, the
+  combo module, the compiled-in init data, USB's PLL workaround, one full
+  `register_chipv7_phy`, the calibration data freed), and the modem flag and PLL
+  tracking of phy_common.c (:50-137), the tracking's timer being the adapter's
+  software timer.
+- `phy_init_data.c`: the init data table (components/esp_phy/esp32s3/
+  phy_init_data.c) at the default transmit power of 20 dBm.
+- `clock.c`: the Wi-Fi and Bluetooth modem's clock bits, counted, and the Wi-Fi
+  MAC's reset (components/esp_hw_support/periph_ctrl.c:84-145 over
+  components/hal/esp32s3/include/hal/clk_gate_ll.h:267-299), against the
+  SYSCON block's Wi-Fi clock and reset registers (0x6002_6014 and 0x6002_6018).
+  The S3 has no independent modem clock, so `modem_clock.c` is not part of it.
+- `phy_entries.c`: the Wi-Fi table's `_phy_enable`, `_phy_disable`,
+  `_phy_update_country_info`, `_wifi_reset_mac`, `_wifi_clock_enable`,
+  `_wifi_clock_disable` and the two isolation entries
+  (components/esp_wifi/esp32s3/esp_adapter.c:378-405, :614-624), and the
+  library's print hooks `phy_printf` and `rtc_printf` (components/esp_phy/src/
+  lib_printf.c:23-62), which write behind `phy: ` and `rtc: ` to the ring.
+- `format.c`: the `snprintf` the print hooks and the library's own `sprintf`
+  (its version string, and the Wi-Fi library's NVS key names) need, since the
+  ROM's C library has none. It has the conversions the libraries' formats and
+  the bring-up's own use (`%d` `%u` `%x` `%X` `%s`, a width, the `0` flag and
+  the `l` modifier) and no others: a format with another ends the output at
+  that conversion, since the arguments after it can no longer be told apart.
+
+Calibration data is not stored (rule 2.3): the data lives for the one
+calibration and is freed, and nothing opens the RAM store for it. The ported
+files keep ESP-IDF's Apache-2.0 header. They are source in the tree and not
+pinned: `espressif.pin` pins what is Espressif's binary or a script.
+
+`tests/radio-phy` runs the formatted output, the clock, the print hooks, the
+bring-up and the ported enable and disable on the gate (`radio_phy`) and
+windowed (`radio_phy_windowed`), with the PHY library and the ROM stood in for
+by functions of the test that write down what they were asked; its scenarios
+end the radio on a ROM delay rate that is not 240, in the ROM's word and
+`ets_get_cpu_frequency` (`radio_phy_rate`), in the word alone
+(`radio_phy_rate_word`) and in the frequency alone (`radio_phy_rate_freq`),
+report a ROM word that is not the ROM's (`radio_phy_word`), and enable the PHY
+with no memory for its lock or its calibration data (`radio_phy_nolock`,
+`radio_phy_nocal`). The PLL tracking is held on a clock the test sets, the
+critical sections' lengths by `tests/radio-rtos`'s section group.
+
+## The radio test image
+
+`tests/images/radio_bringup_s3.toml` is root and the radio on the R8 at
+`pll240`, with the frames heap in the PSRAM. The console is the kernel's debug
+print: the UART driver, built into the same image, ends with a fault on the R8
+at its console claim, which no case of this tree runs. `radio_bringup` builds
+it (`"no_oz"`: the radio's Saw does not build with the runner's `-Oz`, so the
+image's packages take the compiler alone), boots it, and holds the console to
+the bring-up's lines up to the calibration. The emulator has no radio: the
+calibration reaches the ROM's `rom_pkdet_vol_start`, which polls the analog
+I2C master's status (0x6000_E050, bits 26:24 to read 7), a register the
+emulator does not model, and never returns, so the case `hangs`: it must end
+at the emulator's timeout, with the transcript ending on the line the radio
+prints just before it calls the library's calibration, and none of the lines of
+a run that stopped or faulted (`expect_absent`). `--emit-flash radio_bringup
+--out FILE` writes the board image.
+
+The eFuse words the case gives the emulator make the MAC `52:54:00:12:34:56`.
+
 ## Built without `-Oz`
 
 The runner builds every other package with `-Oz` on the end of `SAWC`. This
 package's Saw is built without it: Blade checks each `[native.<triple>]`
 table by running `sawc tools --target`, which that `-Oz` makes fail. Its C
 units are compiled by Blade at `-O2` either way.
+
+## What the link does to the libraries' addends
+
+The archives are built by GCC, whose Xtensa objects keep the offset of a
+reference to a section symbol in the relocated word and zero in the
+relocation's addend. `ld.lld` ignores the word, so every such reference is to
+the start of its section: each string of an object's `.rodata.str1.1`, each
+local label of a function section (a switch's jump table), each constant of a
+`.rodata`. The bring-up shows it: the PHY's version is a `sprintf` of four
+strings, and the line it prints is the last of them alone, because all four
+pointers, the format among them, are the first string of its section.
+`tools/radiolink.py` does not check for it.
 
 ## The configuration
 

@@ -85,3 +85,17 @@ void radio_link_entries(void) {
     API_vhci_host_register_callback(scratch);
     API_vhci_host_send_packet(scratch, sizeof scratch);
 }
+
+// What keeps the link's entry unit alive. The radio's `main` runs the
+// bring-up (`radio_bringup`), which reaches only part of what the libraries
+// are linked for; `radio_link_entries` reaches the rest, and the link checks
+// (`tools/radiolink.py`) hold the libraries to that. Nothing sets the word, so
+// the call is never made, and the linker, which cannot know that, keeps the
+// unit and everything it calls.
+volatile uint32_t radio_link_probe;
+
+void radio_link_keep(void) {
+    if (radio_link_probe != 0) {
+        radio_link_entries();
+    }
+}

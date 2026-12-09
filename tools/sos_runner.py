@@ -344,11 +344,138 @@ RADIO_RTOS_LINES = [
     "SOS radiortos: tasks: ok\n",
     "SOS radiortos: timers: ok\n",
     "SOS radiortos: critical sections: ok\n",
+    "SOS radiortos: section lengths: ok\n",
     "SOS radiortos: ring: line one, drained to the console\n"
     "SOS radiortos: ring: line two\n",
     "SOS radiortos: log ring: ok\n",
     "SOS radiortos: done\n",
 ]
+# The radio's bring-up (`drivers/svc-radio-esp32s3/src/bringup.c`, board stage
+# B3): the lines it prints, as the console holds them. A line that carries a
+# number the run decides is matched to its words.
+RADIO_ROM_WORDS = [
+    ("coexist_rom_version", 0x3fcef1a4, 0x3ff1a5f4),
+    ("net80211_rom_version", 0x3fcef1a8, 0x3ff1a5f4),
+    ("pp_rom_version", 0x3fcef304, 0x3ff1a5f4),
+    ("rom_phyFuns", 0x3fcef3d4, 0x3fcef3d8),
+]
+
+
+def _radio_rom_word_lines(when, differ=None):
+    """The lines for the ROM's words, `when` being `before` or `after` the
+    PHY; the word `differ` names (by index) reads 4 more than the ROM's
+    image."""
+    lines = []
+    for i, (name, address, initial) in enumerate(RADIO_ROM_WORDS):
+        actual = initial + 4 if i == differ else initial
+        lines.append(
+            f"radio: rom word {when} {name} at {address:#x} = {actual:#x}, "
+            f"the ROM's image has {initial:#x}: "
+            f"{'same' if actual == initial else 'DIFFERS'}\n")
+    return lines
+
+
+# The last line the ported enable prints before it calls the PHY library's
+# calibration (`register_chipv7_phy`), which is where the emulator's run stops.
+RADIO_PHY_REGISTER_LINE = "radio: phy: the library's calibration begins\n"
+
+
+def _radio_bringup_lines(version_line, phy_log, differ=None):
+    """What `radio_bringup` prints, in order, to the point a calibration of
+    the PHY library begins: `version_line` is the text the library's version
+    makes in the line the ported enable prints, and `phy_log` the library's
+    own lines between the start and the end. `differ` is a ROM word that reads
+    wrong. The numbers a run decides (the first enable's time, the arenas'
+    marks, the sections' lengths) are matched by their words."""
+    return [
+        "radio: B3: bring-up begins\n",
+        "radio: B3 stage 1: the ROM's delay rate\n",
+        "radio: rom delay rate: s_ticks_per_us=240, ets_get_cpu_frequency=240 "
+        "(the image's clock is 240 MHz)\n",
+        "radio: B3 stage 2: the base MAC\n",
+        "radio: mac 52:54:00:12:34:56\n",
+        "radio: B3 stage 3: the ROM's data words, before the PHY\n",
+        *_radio_rom_word_lines("before", differ),
+        "radio: B3 stage 4: the PHY enabled, with a full calibration\n",
+        "radio: phy: modem clock on\n",
+        version_line,
+        "radio: phy: full calibration begins\n",
+        RADIO_PHY_REGISTER_LINE,
+        *phy_log,
+    ]
+
+
+# What follows the calibration, when it returns.
+def _radio_bringup_after(version, differ=None):
+    return [
+        "radio: phy: full calibration done\n",
+        "radio: phy: pll tracking starts\n",
+        "radio: phy enabled; the first enable took ",
+        "radio: B3 stage 5: the PHY's version\n",
+        f"radio: phy version {version}\n",
+        "radio: B3 stage 6: the ROM's data words, after the PHY\n",
+        *_radio_rom_word_lines("after", differ),
+        "radio: B3 stage 7: the arenas' high-water marks and the longest "
+        "sections\n",
+        "radio: memory internal: used ",
+        "radio: memory frames: used ",
+        "radio: sections: ",
+        "radio: section 1: site 0x",
+        "radio: section 4: site 0x",
+        "radio: B3 stage 8: the interrupt lines' latency records\n",
+        "radio: interrupt lines bound: 0\n",
+        "radio: B3 stage 9: the PHY disabled\n",
+        "radio: B3: bring-up done, "
+        f"{0 if differ is None else 2} rom words differ\n",
+    ]
+
+
+# The radio test image (`tests/images/radio_bringup_s3.toml`) on the emulator,
+# which has no radio: the calibration polls the analog I2C master's status
+# register (0x6000_E050, bits 26:24 to read 7), which the emulator does not
+# model, from the ROM's `rom_pkdet_vol_start`, and never returns. The eFuse the
+# case gives the emulator holds the MAC words (`RD_MAC_SPI_SYS_0` and `_1`,
+# `src/mac.c`) of 52:54:00:12:34:56. The ROM's words are the ROM image's
+# initial contents, which the emulator's ROM leaves as the part's does.
+RADIO_EFUSE_MAC_0 = 0x60007044
+RADIO_EFUSE_MAC_1 = 0x60007048
+# What a run that went wrong prints on its way to the hang: the kernel's fault
+# line, root's report of the radio's end, the halt of a machine that ended, and
+# the radio's own stops before the calibration (`bringup.c`, `phy.c`, the
+# ROM's delay rate, the core check, the arena's refusal).
+RADIO_BRINGUP_ABSENT = [
+    "SOS: fault", "root: radio ended", "SOS-S3: halt",
+    "radio: the ROM's delay rate is", "radio: no memory for the PHY's",
+    "radio thread off core 0", "radio: allocation of",
+]
+RADIO_BRINGUP_LINES = [
+    "radio: credentials stub\n",
+    *_radio_bringup_lines("phy_init: phy_version ", []),
+]
+
+# The radio's PHY bring-up on the gate and windowed (`tests/radio-phy`), with
+# the PHY library stood in for by a program that names itself in its version
+# and logs one line of its own.
+RADIO_PHY_VERSION = "fake,0123abcd,Jan  1 2000,00:00:00"
+RADIO_PHY_LINES = [
+    "SOS radiophy: format: ok\n",
+    "SOS radiophy: print: ok\n",
+    "SOS radiophy: clock: ok\n",
+    "SOS radiophy: say: ok\n",
+    *_radio_bringup_lines(f"phy_init: phy_version {RADIO_PHY_VERSION}\n",
+                          ["phy: cal: mode 2, init data 5050\n"]),
+    *_radio_bringup_after(RADIO_PHY_VERSION),
+    "SOS radiophy: bring-up: ok\n",
+    "SOS radiophy: phy: ok\n",
+    "SOS radiophy: done\n",
+]
+# Nothing failed, and the bring-up's line that was made longer than its
+# buffer (`say_group`) is the buffer's 159 characters: the 143 of the name that
+# fit after the line's own 16.
+RADIO_PHY_CLEAN = [r"\A(?![\s\S]*SOS radiophy: FAIL)",
+                   r"\nradio: rom word w{143}\r?\n"]
+RADIO_PHY_PKG = os.path.join(TESTS_DIR, "radio-phy")
+
 RADIO_RTOS_CORE_PKG = os.path.join(TESTS_DIR, "radio-rtos-core")
 # The radio adapter's memory, NVS, random, MAC, ROM putc and country entries
 # (`tests/radio-memory`), a child of the stock root: the same program on the
@@ -2223,6 +2350,9 @@ ESP32S3_R8_ARCH = dict(
     pool_base=0x3D040000,
     # The R8 HAL's grant-row budget (`hal/xtensa-esp32s3-r8/kernel/lib.saw`).
     grant_budget=20,
+    # The R8's flash slots (`hal/xtensa-esp32s3-r8/board.toml`'s `[flash]`): a
+    # range wide enough for the radio's image beside the console driver's.
+    slots=(0x180000, 0x200000),
 )
 
 # The plain ESP32, Xtensa, as an arch entry in the shape of the S3's, run by
@@ -6301,6 +6431,124 @@ TEST_CASES = [
     # console first, so the transcript names the cause, and the process then
     # ends on an illegal instruction. The line after the stop must not appear.
     *_radio_memory_stops(),
+    # The radio's PHY bring-up, with the PHY library and the ROM stood in for
+    # (`tests/radio-phy`): every group and the bring-up's transcript, and the
+    # two scenarios that end the radio or its bring-up on purpose.
+    {
+        "name": "radio_phy",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_phy.toml"},
+        "expect_out": ["{banner}", "SOS: boot regions={two}"]
+                      + RADIO_PHY_LINES
+                      + ["SOS: process exit: code={zero} process={one}",
+                         "root: radio ended status=65536"],
+        "expect_regex": RADIO_PHY_CLEAN,
+        "expect_clean_exit": True,
+    },
+    {
+        # A ROM delay rate that is not the image's 240 stops the radio, with
+        # the rate in the line before the stop.
+        "name": "radio_phy_rate",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_phy_rate.toml"},
+        "expect_out": ["{banner}",
+                       "radio: rom delay rate: s_ticks_per_us=80, "
+                       "ets_get_cpu_frequency=80 (the image's clock is 240 "
+                       "MHz)\n"
+                       "radio: the ROM's delay rate is 80 and "
+                       "ets_get_cpu_frequency 80, not 240: the clock key is "
+                       "not pll240\n",
+                       "SOS: fault illegal-instruction cause=0x00000002 ",
+                       "root: radio ended status=131072"],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiophy: the bring-up went on)",
+                         r"\A(?![\s\S]*radio: B3 stage 2)"],
+        "expect_clean_exit": False,
+    },
+    {
+        # Either source of the rate alone reading wrong stops the radio: the
+        # ROM's word, which the ROM's delays read, and `ets_get_cpu_frequency`,
+        # which the check holds to the same value.
+        "name": "radio_phy_rate_word",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_phy_rate_word.toml"},
+        "expect_out": ["{banner}",
+                       "radio: rom delay rate: s_ticks_per_us=80, "
+                       "ets_get_cpu_frequency=240 (the image's clock is 240 "
+                       "MHz)\n"
+                       "radio: the ROM's delay rate is 80 and "
+                       "ets_get_cpu_frequency 240, not 240: the clock key is "
+                       "not pll240\n",
+                       "SOS: fault illegal-instruction cause=0x00000002 ",
+                       "root: radio ended status=131072"],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiophy: the bring-up went on)",
+                         r"\A(?![\s\S]*radio: B3 stage 2)"],
+        "expect_clean_exit": False,
+    },
+    {
+        "name": "radio_phy_rate_freq",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_phy_rate_freq.toml"},
+        "expect_out": ["{banner}",
+                       "radio: rom delay rate: s_ticks_per_us=240, "
+                       "ets_get_cpu_frequency=80 (the image's clock is 240 "
+                       "MHz)\n"
+                       "radio: the ROM's delay rate is 240 and "
+                       "ets_get_cpu_frequency 80, not 240: the clock key is "
+                       "not pll240\n",
+                       "SOS: fault illegal-instruction cause=0x00000002 ",
+                       "root: radio ended status=131072"],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiophy: the bring-up went on)",
+                         r"\A(?![\s\S]*radio: B3 stage 2)"],
+        "expect_clean_exit": False,
+    },
+    {
+        # An enable with no memory for its lock stops the radio.
+        "name": "radio_phy_nolock",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_phy_nolock.toml"},
+        "expect_out": ["{banner}",
+                       "radio: no memory for the PHY's lock\n",
+                       "SOS: fault illegal-instruction cause=0x00000002 ",
+                       "root: radio ended status=131072"],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiophy: the enable went on)"],
+        "expect_clean_exit": False,
+    },
+    {
+        # An enable with no memory for the calibration data stops the radio.
+        "name": "radio_phy_nocal",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_phy_nocal.toml"},
+        "expect_out": ["{banner}",
+                       "radio: no memory for the PHY's calibration data\n",
+                       "SOS: fault illegal-instruction cause=0x00000002 ",
+                       "root: radio ended status=131072"],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiophy: the enable went on)"],
+        "expect_clean_exit": False,
+    },
+    {
+        # A ROM word that is not the ROM image's is reported, before and
+        # after the PHY, and the bring-up answers it.
+        "name": "radio_phy_word",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_phy_word.toml"},
+        "expect_out": ["{banner}",
+                       *_radio_rom_word_lines("before", differ=3),
+                       *_radio_rom_word_lines("after", differ=3),
+                       "radio: B3: bring-up done, 2 rom words differ\n",
+                       "SOS radiophy: the bring-up answered the difference\n",
+                       "SOS: process exit: code={zero} process={one}",
+                       "root: radio ended status=65536"],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiophy: a ROM word that "
+                         r"differs was not reported)"],
+        "expect_clean_exit": True,
+    },
     {
         # The inheritance lock's raise and its lowering at the give (spec §7),
         # with no tick: `tests/lock-child`'s `INHERIT` says how the order is
@@ -24309,9 +24557,23 @@ def _check(case, arch, status, out, timed_out):
     """Return (ok, reason). Validates console output and exit expectations."""
     if isinstance(out, bytes):
         out = out.decode(errors="replace")
-    if timed_out:
+    # A case that `hangs` ends in the emulator's timeout by its nature: it
+    # runs a program the emulator cannot finish (a radio's calibration, which
+    # polls a register the emulator has no model for), and the transcript up to
+    # the hang is what it asserts. Every other check of the transcript holds;
+    # the exit's do not, since there is none.
+    hung = timed_out and case.get("hangs")
+    if timed_out and not hung:
         return False, (f"QEMU hung (> {QEMU_TIMEOUT_S}s) — no clean exit "
                        f"(got {out!r})")
+    # A `hangs` case must hang: a run that ends instead (a stop, a fault, a
+    # machine that halts) is not the run the case holds the transcript of, and
+    # the lines it asserts would be matched on a run that went wrong after
+    # them.
+    if case.get("hangs") and not timed_out:
+        return False, (f"the case hangs by its nature, and the run ended "
+                       f"with status {status} instead of the emulator's "
+                       f"timeout (got {out!r})")
     # The raw output is what a failure reports, always: a reader diagnosing a
     # red row needs the console as the machine wrote it, ticks included.
     hay = out
@@ -24369,8 +24631,18 @@ def _check(case, arch, status, out, timed_out):
     # A `stack_peak` case must have printed its report line: a kernel that
     # never reports would otherwise pass for one that measured. The prefix is
     # matched and the number never is.
-    if case.get("stack_peak") and STACK_PEAK_PREFIX not in hay:
+    if case.get("stack_peak") and not hung and STACK_PEAK_PREFIX not in hay:
         return False, f"the report line {STACK_PEAK_PREFIX!r} is missing (got {out!r})"
+    # Lines the transcript must not hold (`expect_absent`: one text or a
+    # list), the ones that say the run went wrong where a case would otherwise
+    # let it pass: a hang or a stop after the last line it expects.
+    absent = case.get("expect_absent", ())
+    if isinstance(absent, str):
+        absent = [absent]
+    for text in absent:
+        if text in hay:
+            return False, (f"the transcript holds {text!r}, which this case "
+                           f"must not print (got {out!r})")
     # A case may hold one part of the transcript to another (`expect_regex`):
     # each pattern must match somewhere, so a backreference states that a
     # value the case cannot know in advance (a trap's registers) reads the
@@ -24387,6 +24659,8 @@ def _check(case, arch, status, out, timed_out):
         if not hay.rstrip().endswith(want):
             return False, (f"the console does not end with {want!r} "
                            f"(got {out!r})")
+    if hung:
+        return True, ""
     if case["expect_clean_exit"]:
         if status != 0:
             return False, f"expected clean exit (0), got status {status}"
@@ -25013,6 +25287,19 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
                 f"{case['name']} names {', '.join(named)} too: a key is "
                 "stated in the description or by the case, not both")
     out = os.path.join(arch_dirs(arch)["build"], "images", case["name"])
+    # A case that names a harness kernel of its own builds its image with
+    # that kernel (`SOSIMAGE_KERNEL`, `kernel_entry` of `sosimage.product`).
+    src = case.get("src")
+    if src and os.path.realpath(src) != os.path.realpath(
+            os.path.join(KERNEL_DIR, "main.saw")):
+        env = dict(env, SOSIMAGE_KERNEL=os.path.relpath(src, REPO_ROOT))
+    if case.get("no_oz"):
+        # An image with the radio in it: Blade puts each `[native.<triple>]`
+        # table of the radio package to the compiler as `sawc tools --target`,
+        # which the trailing `-Oz` of the runner's `SAWC` makes fail
+        # (drivers/svc-radio-esp32s3/README.md, "Built without `-Oz`"), so
+        # every package of the image takes the compiler alone.
+        env = dict(env, SAWC=tc().sawc_env_value())
     printed = _run_sosimage(packager, [
         "flash" if board else "build", profile, REPO_ROOT, REPO_ROOT,
         description, out], env=env)
@@ -26041,7 +26328,8 @@ def _esp32s3_native(build):
 def _esp32s3_profile(clang, lld, blade, key, build):
     """The S3's profile description at the build keys `key`, written into
     `build` with its native units' objects beside it; returns its path."""
-    arch = ESP32S3_ARCH
+    # The R8's profile differs from the S3's in its flash slots alone.
+    arch = ESP32S3_R8_ARCH if key[3] else ESP32S3_ARCH
     s3_hal = os.path.join(HAL_DIR, "xtensa-esp32s3")
     native = _esp32s3_native(build)
     path = os.path.join(build, "sosimage.profile.json")
@@ -32763,6 +33051,51 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         "expect_regex": RADIO_MEMORY_CLEAN,
         "expect_clean_exit": True,
     })
+    # The radio test image of board stage B3
+    # (`tests/images/radio_bringup_s3.toml`), on the kernel that reports the
+    # stack's peak at the machine's stop.
+    process_cases.append({
+        "name": "radio_bringup",
+        "no_oz": True,
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "stack_peak": True,
+        # The emulator has no radio: the calibration polls the analog I2C
+        # master's status register, which it does not model, and never
+        # returns. The transcript to that point is the case's.
+        "hangs": True,
+        "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
+                  RADIO_EFUSE_MAC_0: 0x00123456,
+                  RADIO_EFUSE_MAC_1: 0x00005254},
+        "image_file": {ESP32S3_R8_ARCH["name"]: "radio_bringup_s3.toml"},
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={four}",
+                       *RADIO_BRINGUP_LINES],
+        # It hangs (the case's timeout is the end it holds), on the last line
+        # the radio prints before it calls the library's calibration; a stop
+        # or a fault anywhere before it, or a hang before that line, is not
+        # this run.
+        "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
+        "expect_absent": RADIO_BRINGUP_ABSENT,
+        "expect_clean_exit": False,
+    })
+    # The radio's PHY bring-up with the PHY library and the ROM stood in for,
+    # windowed as the radio is (`tests/radio-phy`, the gate's `radio_phy`).
+    process_cases.append({
+        "name": "radio_phy_windowed",
+        # On the kernel that reports the stack's peak, as the radio test image
+        # is: the report line is held to be printed, which only a kernel the
+        # image was built with (`SOSIMAGE_KERNEL`) can do.
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "stack_peak": True,
+        "image_file": {arch["name"]: "radio_phy_s3.toml"},
+        "expect_out": ["{banner}", "SOS: boot regions={two}"]
+                      + RADIO_PHY_LINES
+                      + ["SOS: process exit: code={zero} process={one}",
+                         "root: radio ended status=65536"],
+        "expect_regex": RADIO_PHY_CLEAN,
+        "expect_clean_exit": True,
+    })
     # The radio's declaration gives `radioconfig` no default, so an image that
     # states none is refused by the builder, naming the process and the input.
     process_cases.append({
@@ -34424,7 +34757,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             bad = 1
             return bad, only, lines
 
-        if status is None:
+        if status is None and not case.get("hangs"):
             ok, reason = False, f"the emulator was still running after " \
                                 f"{timeout_s}s"
         else:

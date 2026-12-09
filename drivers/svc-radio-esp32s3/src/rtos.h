@@ -61,6 +61,41 @@ typedef enum {
 void radio_cs_enter(void);
 void radio_cs_leave(void);
 
+// The same enter, for a caller that stands in for another: `call_site` is the
+// address the section's length is recorded under. The table entries that
+// enter the section for a library (`_wifi_int_disable`, BLE's
+// `_global_intr_disable`, the PHY's `phy_enter_critical`) pass their own
+// return address, which is the library's call; `radio_cs_enter` passes its
+// caller's.
+void radio_cs_enter_at(void *call_site);
+
+// The length of each outermost section, in the unit of the clock it is counted
+// on (the core's cycles on the part, nanoseconds elsewhere): the longest kept
+// per call site, in a table of 32.
+//   `radio_section_key`      the call site a return address stands for (the
+//                            Xtensa windowed ABI carries the window in its top
+//                            bits), which is the key every query takes
+//   `radio_section_longest`  the longest section entered at `call_site`
+//                            (0 when none was)
+//   `radio_section_count`    how many sections were entered at `call_site`
+//   `radio_section_site`     the call site that held the `rank`th longest
+//                            (0 the longest), 0 when fewer have a record
+//   `radio_section_sites`    how many call sites hold a record
+//   `radio_section_lost`     how many sections found the table full
+//   `radio_section_reset`    forget every record
+//   `radio_section_report`   log the `top` longest, longest first
+//   `radio_section_set_clock` count on `source` instead (NULL restores the
+//                            default): a test makes the lengths its own
+uintptr_t radio_section_key(uintptr_t return_address);
+uint32_t radio_section_longest(uintptr_t call_site);
+uint32_t radio_section_count(uintptr_t call_site);
+uintptr_t radio_section_site(uint32_t rank);
+uint32_t radio_section_sites(void);
+uint32_t radio_section_lost(void);
+void radio_section_reset(void);
+void radio_section_report(uint32_t top);
+void radio_section_set_clock(uint32_t (*source)(void));
+
 // Whether the calling thread is inside a section: a call that would park must
 // not be made there.
 int radio_in_section(void);

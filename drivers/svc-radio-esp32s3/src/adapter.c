@@ -29,6 +29,9 @@ static void no_yield_needed(void *woken) {
 
 // ---- Critical sections ----------------------------------------------------
 
+// An entry that enters the section for a library records the section's length
+// under the library's call (`radio_cs_enter_at`, section.c).
+
 // The spin lock the libraries pass to their critical sections is only a name
 // for the section: the section is the exclusion, so the lock holds no state.
 void *radio_wifi_spin_lock_create(void) {
@@ -41,7 +44,7 @@ void radio_wifi_spin_lock_delete(void *lock) {
 
 uint32_t radio_wifi_wifi_int_disable(void *mux) {
     (void)mux;
-    radio_cs_enter();
+    radio_cs_enter_at(__builtin_return_address(0));
     return 0;
 }
 
@@ -52,7 +55,7 @@ void radio_wifi_wifi_int_restore(void *mux, uint32_t level) {
 }
 
 void radio_bt_global_intr_disable(void) {
-    radio_cs_enter();
+    radio_cs_enter_at(__builtin_return_address(0));
 }
 
 void radio_bt_global_intr_restore(void) {
@@ -60,7 +63,7 @@ void radio_bt_global_intr_restore(void) {
 }
 
 uint32_t phy_enter_critical(void) {
-    radio_cs_enter();
+    radio_cs_enter_at(__builtin_return_address(0));
     return 0;
 }
 
