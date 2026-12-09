@@ -3151,10 +3151,12 @@ have no field.
 One line follows the teardown line on the console, whenever it is printed,
 with the process's peaks against its limits (§2.9):
 `SOS: process peak threads=N/L events=N/L waiters=N/L timers=N/L memories=N/L
-iomemories=N/L mappings=N/L handles=N/L pipes=N/L process=N`, written on one
-line, in `QuotaKind`'s order, each `N` the peak and each `L` the limit, both in
-decimal (a row with no cap reads `QUOTA_UNLIMITED`), and `process=` the
-record's number as the teardown line's is. It is read from the record, whose
+iomemories=N/L mappings=N/L handles=N/L pipes=N/L stack=N/L process=N`,
+written on one line, in `QuotaKind`'s order, each `N` the peak and each `L` the
+limit, both in decimal (a row with no cap reads `QUOTA_UNLIMITED`), and
+`process=` the record's number as the teardown line's is. The `stack=` field is
+the bytes of the first thread's stack written over its length (§8), and is left
+out for a process no loader placed. The rest is read from the record, whose
 peaks and limits the teardown keeps, so a record the teardown reclaims prints
 what it had.
 
@@ -5362,6 +5364,18 @@ counters in its body's row until a create reuses the body.
   use only at the cost of the fault. Another thread's stack, which the
   process's runtime takes from its arena, is not covered: the kernel does
   not know its bottom.
+- **The first thread's stack is measured.** As the loader places an image it
+  also fills the stack grant above the guard with a paint word
+  (`kcore.stackdepth.STACK_PAINT`), one pass over the stack at load. As a
+  process ends, whatever the end (exit, fault, kill), the teardown scans up
+  from the top of the guard for the first word that is not the paint, and the
+  peak is the bytes from there to the stack's top. The teardown line is
+  reported as the `stack=N/L` field of the peak line (§2.9), `L` being
+  `ROOT_STACK_LEN`, the stack of every process on every board. A stack that
+  ran into the guard reads as nearly all of `L`. Only the first thread's
+  stack is measured: the stacks a process's own threads take from its arena
+  are not painted. A word the program wrote with the paint's own value reads
+  as untouched, which can only under-report by that word.
 - **A thread's tasks end with it.** The runtime closes a thread's background
   tasks (§10.1) as the thread ends, through `sos.exec.end_thread_tasks()`,
   which cancels and joins every task the thread still holds (Saw's

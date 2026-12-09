@@ -667,6 +667,8 @@ PROCESS_BOOTDRAIN_PKG = os.path.join(TESTS_DIR, "process-bootdrain")
 CHILD_FAULT_PKG = os.path.join(TESTS_DIR, "child-fault")
 CHILD_STACK_OVERFLOW_PKG = os.path.join(TESTS_DIR, "child-stack-overflow")
 CHILD_STACK_EXIT_PKG = os.path.join(TESTS_DIR, "child-stack-exit")
+CHILD_STACK_DEPTH_PKG = os.path.join(TESTS_DIR, "child-stack-depth")
+CHILD_STACK_HEAVY_PKG = os.path.join(TESTS_DIR, "child-stack-heavy")
 CHILD_STACK_PANIC_PKG = os.path.join(TESTS_DIR, "child-stack-panic")
 CHILD_POKE_PKG = os.path.join(TESTS_DIR, "child-poke")
 
@@ -1697,7 +1699,7 @@ S3_SMOKE = [
     # Memory, Mapping, IoMemory, Waiter
     "thread_basics", "pipe_pingpong", "lock_word", "lock_owner",
     "process_lifecycle", "stack_overflow", "stack_overflow_exit",
-    "stack_overflow_panic",
+    "stack_overflow_panic", "stack_peak_depth", "stack_peak_margin",
     "pool_ops", "memory_extend",
     "map_into_child", "iomemory_carve", "deadline_waiter",
     # IPC through a hardware-specific path: a wait that parks
@@ -1862,7 +1864,7 @@ E32_SMOKE = [
     "pipe_taken",
     # each fault kind
     "death_fault", "stack_overflow", "stack_overflow_exit",
-    "stack_overflow_panic", "grow_faults",
+    "stack_overflow_panic", "stack_peak_depth", "stack_peak_margin", "grow_faults",
     "thread_entry_not_exec",
     # process create and kill
     "kill_churn",
@@ -12309,6 +12311,52 @@ TEST_CASES = [
                        "timers={zero} process={one}",
                        "SOS deathnotify: woke key=44 status=65541",
                        "SOS deathnotify: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A child recurses four frames of a kilobyte each and exits. The
+        # kernel's `stack=` figure on the peak line (taken out of the
+        # transcript by `_check`, which holds it to `expect_stack_peak`) is
+        # the bytes the first thread's stack reached: the four buffers and the
+        # frames' own overhead, which differs by architecture, and under the
+        # runner's margin.
+        "name": "stack_peak_depth",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DEATH_NOTIFY_PKG,
+        "children": [CHILD_STACK_DEPTH_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       "SOS deathnotify: started",
+                       "SOS: process exit: code={five} process={one}",
+                       "SOS: process teardown handles={two} threads={one} "
+                       "events={zero} waiters={zero} interrupts={zero} "
+                       "timers={zero} process={one}",
+                       "SOS deathnotify: woke key=44 status=65541",
+                       "SOS deathnotify: done"],
+        "expect_stack_peak": {1: (4 * 1024, 5 * 1024 + 512)},
+        "expect_clean_exit": True,
+    },
+    {
+        # A child uses thirteen of its sixteen kilobytes of stack and leaves
+        # its guard whole. It exits cleanly and the kernel prints no fault; the
+        # runner's margin (`STACK_MARGIN_PERCENT`) is what fails it, and this
+        # case asserts that it does (`expect_over_margin`): a runner whose
+        # margin check were off would leave it red.
+        "name": "stack_peak_margin",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DEATH_NOTIFY_PKG,
+        "children": [CHILD_STACK_HEAVY_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       "SOS deathnotify: started",
+                       "SOS: process exit: code={five} process={one}",
+                       "SOS: process teardown handles={two} threads={one} "
+                       "events={zero} waiters={zero} interrupts={zero} "
+                       "timers={zero} process={one}",
+                       "SOS deathnotify: woke key=44 status=65541",
+                       "SOS deathnotify: done"],
+        "expect_stack_peak": {1: (13 * 1024, 15 * 1024)},
+        "expect_over_margin": True,
         "expect_clean_exit": True,
     },
     {
@@ -24920,6 +24968,64 @@ def _strip_kernel_diagnostics(out):
     return _KERNEL_DIAGNOSTIC_LINE.sub("", out)
 
 
+# The `stack=N/L` field of each process's peak line
+# (`kcore.sched.report_teardown`): the bytes its first thread's stack reached
+# over the stack's length, in decimal, before the line's `process=`. And the
+# fault line of a process whose stack ran past its bottom.
+_PROCESS_STACK_FIELD = re.compile(
+    r"(SOS: process peak [^\r\n]*?) stack=([0-9]+)/([0-9]+)"
+    r" process=(0x[0-9a-f]+)")
+_STACK_OVERFLOW_LINE = re.compile(
+    r"SOS: process fault: stack overflow process=0x([0-9a-f]+)")
+
+# The share of its stack a process may use before the run is red: the figure
+# is exact for the path a program takes, so the margin is a property of the
+# program and not of the host.
+STACK_MARGIN_PERCENT = 75
+
+
+def _take_stack_peaks(out):
+    """Split a transcript into itself without the peak lines' `stack=` field
+    and a list of (process, peak, length) for each one. The field is the
+    runner's data, not a case's expectation: every peak line carries it, so
+    the peak line's helpers (`_peak_line`) and the cases that spell the line
+    leave it out."""
+    figures = [(int(m.group(4), 16), int(m.group(2)), int(m.group(3)))
+               for m in _PROCESS_STACK_FIELD.finditer(out)]
+    return _PROCESS_STACK_FIELD.sub(r"\1 process=\4", out), figures
+
+
+def _stack_margin_reason(case, out, figures):
+    """Why `figures` break the case's stack expectations, or None: a process
+    that used more than `STACK_MARGIN_PERCENT` of its stack, unless the
+    process ended in the stack overflow fault, which is that case's point; or,
+    for a case with `expect_stack_peak` ({process: (low, high)} in bytes), a
+    process whose peak lies outside its range or is not reported. A case with
+    `expect_over_margin` must have a process over the margin and no other
+    failure; the margin is then the property it asserts."""
+    overflowed = {int(m.group(1), 16) for m in _STACK_OVERFLOW_LINE.finditer(out)}
+    over = [(process, peak, length) for process, peak, length in figures
+            if peak * 100 > length * STACK_MARGIN_PERCENT
+            and process not in overflowed]
+    for process, (low, high) in case.get("expect_stack_peak", {}).items():
+        found = [peak for p, peak, _ in figures if p == process]
+        if not found:
+            return f"no stack peak line for process {process} (got {out!r})"
+        if not low <= found[0] <= high:
+            return (f"process {process} stack peak {found[0]} is outside "
+                    f"{low}..{high}")
+    if case.get("expect_over_margin"):
+        if not over:
+            return (f"the case asserts a process over {STACK_MARGIN_PERCENT}% "
+                    f"of its stack and none was (figures {figures!r})")
+        return None
+    if over:
+        process, peak, length = over[0]
+        return (f"process {process} used {peak} of {length} bytes of its "
+                f"stack, over {STACK_MARGIN_PERCENT}%")
+    return None
+
+
 def _check(case, arch, status, out, timed_out):
     """Return (ok, reason). Validates console output and exit expectations.
 
@@ -24937,6 +25043,9 @@ def _check(case, arch, status, out, timed_out):
             return False, (f"the checks passed a transcript mutated "
                            f"{case['transcript_mutant']!r} (got {out!r})")
         return True, ""
+    # The stack lines are the runner's, taken out before the case's text is
+    # matched; a failure still reports the console as the machine wrote it.
+    judged_out, stack_figures = _take_stack_peaks(out)
     # A case that `hangs` ends in the emulator's timeout by its nature: it
     # runs a program the emulator cannot finish (a radio's calibration, which
     # polls a register the emulator has no model for), and the transcript up to
@@ -24956,9 +25065,9 @@ def _check(case, arch, status, out, timed_out):
                        f"timeout (got {out!r})")
     # The raw output is what a failure reports, always: a reader diagnosing a
     # red row needs the console as the machine wrote it, ticks included.
-    hay = out
+    hay = judged_out
     if case.get("strip_kernel_lines"):
-        hay = _strip_kernel_diagnostics(out)
+        hay = _strip_kernel_diagnostics(judged_out)
     expected = case["expect_out"]
     if expected is not None:
         # A single substring or a list of them — one boot can assert several
@@ -25085,6 +25194,9 @@ def _check(case, arch, status, out, timed_out):
         if not hay.rstrip().endswith(want):
             return False, (f"the console does not end with {want!r} "
                            f"(got {out!r})")
+    why = _stack_margin_reason(case, judged_out, stack_figures)
+    if why is not None:
+        return False, why
     if hung:
         return True, ""
     if case["expect_clean_exit"]:
@@ -32082,7 +32194,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                      "lock_word",
                      "timer_oneshot", "tier_word", "process_lifecycle",
                      "stack_overflow", "stack_overflow_exit",
-                     "stack_overflow_panic", "death_fault", "pipe_pingpong",
+                     "stack_overflow_panic", "stack_peak_depth", "stack_peak_margin", "death_fault", "pipe_pingpong",
                      "map_into_child",
                      "iomemory_carve", "interrupt_give", "tick_spinner",
                      "copy_from_code_refused", "thread_entry_not_exec",

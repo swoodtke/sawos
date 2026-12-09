@@ -123,7 +123,8 @@ import kcore.waitables.{
     waiters,
 }
 import kcore.process.{DOOM_PENDING, UNSTARTED_PENDING, clear_domain, doomed,
-                      load_domain, refresh_domain, set_doom, stack_canary_broken}
+                      load_domain, refresh_domain, set_doom, stack_canary_broken,
+                      stack_measured, stack_peak_of}
 
 import kcore.irq.{has_external_wake_source, idle_poll}
 
@@ -955,6 +956,10 @@ struct TeardownCounts {
     waiters: UInt,
     interrupts: UInt,
     timers: UInt,
+    /// The first thread's stack, measured as the teardown began: its length,
+    /// zero for a process no loader placed, and the bytes written.
+    stack_len: UInt,
+    stack_peak: UInt,
 }
 
 extension TeardownCounts {
@@ -1199,7 +1204,14 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     ref_object(ObjType.Process, p)
     let body = if has_body(p) { body_of(p) } else { NO_BODY }
     var counts = TeardownCounts(closed: 0, threads: 0, events: 0, waiters: 0,
-                                interrupts: 0, timers: 0)
+                                interrupts: 0, timers: 0, stack_len: 0,
+                                stack_peak: 0)
+    // The stack is read before anything of the process is taken apart, and
+    // before its body goes back.
+    if body != NO_BODY && stack_measured(p) {
+        counts.stack_len = hal.ROOT_STACK_LEN
+        counts.stack_peak = stack_peak_of(p)
+    }
 
     // A parked supervisor is told here, the earliest point at which the wait
     // record (the three fields above) is honest. The wake only queues:
@@ -1636,6 +1648,14 @@ func report_teardown(counts: TeardownCounts, p: ProcessIndex) unsafe {
     report_peak(" mappings=", p, QuotaKind.Mapping)
     report_peak(" handles=", p, QuotaKind.Handle)
     report_peak(" pipes=", p, QuotaKind.Pipe)
+    // The first thread's stack, which the teardown measured before taking
+    // anything apart; a process no loader placed has none.
+    if counts.stack_len != 0 {
+        uart.write_str(" stack=")
+        uart.write_dec(counts.stack_peak)
+        uart.write_str("/")
+        uart.write_dec(counts.stack_len)
+    }
     uart.write_str(" process=")
     uart.write_hex(p as UInt)
     uart.write_str("\n")
