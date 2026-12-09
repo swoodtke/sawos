@@ -5295,6 +5295,25 @@ counters in its body's row until a create reuses the body.
   thread shares mutable state with its process — "keep running minus
   one thread" is silent corruption). Kernel teardown-on-exit/fault
   runs unconditionally (§2.10).
+- **A stack that ran past its bottom faults the process.** The loader plants
+  a guard, 256 words of `0xCA9A21E5` (1 KiB), in the lowest words of the
+  stack grant (the first thread's stack, which is the destination's top
+  `ROOT_STACK_LEN` bytes) when it places an image, root's or a child's. At
+  the head of every trap, interrupts included, the kernel reads sixteen of
+  its words, spread over it, from the running thread's process, and the
+  panic op, and a process's exit (`ProcessOp.Exit` or its last thread's
+  return), read all of them first; a word that is not the guard's ends the
+  process with `FaultReason.StackOverflow` (17, the line `SOS: process fault:
+  stack overflow process=N`). Beneath the stack lies the process's own
+  arena, so without the check a stack that ran too deep corrupted the arena
+  and the process went on with it. The guard is wide because the frames of
+  an overflow write few of the words they cover. The check finds an overflow
+  at the first trap after the frames wrote a word it reads: it is a
+  backstop on every tier and the only overflow detection on the Flat tier,
+  not a bound. The part of the stack the guard holds is the process's to
+  use only at the cost of the fault. Another thread's stack, which the
+  process's runtime takes from its arena, is not covered: the kernel does
+  not know its bottom.
 - **A thread's tasks end with it.** The runtime closes a thread's background
   tasks (§10.1) as the thread ends, through `sos.exec.end_thread_tasks()`,
   which cancels and joins every task the thread still holds (Saw's

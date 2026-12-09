@@ -34,6 +34,13 @@
 // image has it. A step that cannot go on stops the radio (`radio_stop`).
 int radio_bringup(void);
 
+// Sum the memory just below this process's region, which the stages then
+// check (`radio: GUARD:` lines name a block that changed and when), or any
+// range of `blocks` blocks of 512 bytes, 4-byte aligned. Only the radio's own
+// `main` calls the first; a program that arms none guards nothing.
+void radio_guard_arm(void);
+void radio_guard_arm_range(const void *base, uint32_t blocks);
+
 // The ROM's words: how many, and one's name, address and initial value.
 #define RADIO_ROM_WORDS 4u
 struct radio_rom_word {

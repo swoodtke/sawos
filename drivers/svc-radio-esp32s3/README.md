@@ -520,8 +520,15 @@ end the radio on a ROM delay rate that is not 240, in the ROM's word and
 (`radio_phy_rate_word`) and in the frequency alone (`radio_phy_rate_freq`),
 report a ROM word that is not the ROM's (`radio_phy_word`), and enable the PHY
 with no memory for its lock or its calibration data (`radio_phy_nolock`,
-`radio_phy_nocal`). The PLL tracking is held on a clock the test sets, the
+`radio_phy_nocal`), and write into the memory the bring-up guards
+(`radio_phy_guard`). The PLL tracking is held on a clock the test sets, the
 critical sections' lengths by `tests/radio-rtos`'s section group.
+
+The radio test image arms a guard over the 28 KiB below the radio's region,
+which is root's in that image: root is blocked while the radio runs, so a block
+that changed (a `radio: GUARD:` line, with the stage it was seen before and the
+block's first words) is the radio's own write outside its region, and the
+last guard line counts them.
 
 ## The radio test image
 
@@ -529,9 +536,8 @@ critical sections' lengths by `tests/radio-rtos`'s section group.
 `pll240`, with the frames heap in the PSRAM. The console is the kernel's debug
 print: the UART driver, built into the same image, ends with a fault on the R8
 at its console claim, which no case of this tree runs. `radio_bringup` builds
-it (`"no_oz"`: the radio's Saw does not build with the runner's `-Oz`, so the
-image's packages take the compiler alone), boots it, and holds the console to
-the bring-up's lines up to the calibration. The emulator has no radio: the
+it, boots it, and holds the console to the bring-up's lines up to the
+calibration. The emulator has no radio: the
 calibration reaches the ROM's `rom_pkdet_vol_start`, which polls the analog
 I2C master's status (0x6000_E050, bits 26:24 to read 7), a register the
 emulator does not model, and never returns, so the case `hangs`: it must end
@@ -539,6 +545,11 @@ at the emulator's timeout, with the transcript ending on the line the radio
 prints just before it calls the library's calibration, and none of the lines of
 a run that stopped or faulted (`expect_absent`). `--emit-flash radio_bringup
 --out FILE` writes the board image.
+
+`radio_bringup_rom` runs the same image at the ROM's clock, which the radio's
+first stage refuses: the radio ends before it calibrates, so root's end path
+runs, which the emulator never reaches in `radio_bringup`. Both cases hold
+that no `radio: GUARD:` line is printed.
 
 The eFuse words the case gives the emulator make the MAC `52:54:00:12:34:56`.
 

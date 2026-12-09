@@ -1,0 +1,55 @@
+// Test child: overwrites the lowest words of its stack's guard that the
+// kernel's per-trap samples do not read, and panics, for
+// `stack_overflow_panic`.
+//
+// The guard is `GUARD_WORDS` words of `GUARD_WORD` at the stack's bottom (spec
+// §8), and a trap's check reads one word of each `SAMPLE_STRIDE`, the last.
+// This child finds the guard by reading down its own stack for the highest
+// word that is one, then writes the words below the first sampled one, which
+// no trap reads. Its panic is then a trap that passes, and only the read of the
+// whole guard at the panic op names the overflow, in place of the panic.
+
+import sos.{System}
+
+/// The kernel's guard word, its length in words and the stride of the words a
+/// trap reads (`kcore.process`).
+static GUARD_WORD: UInt32 = 0xCA9A21E5
+static GUARD_WORDS: UInt = 256
+static SAMPLE_STRIDE: UInt = 16
+
+/// The most words to read down the stack before giving up on a guard.
+static SCAN_WORDS: UInt = 0x4000
+
+/// What the child writes over the guard.
+static SCRIBBLE: UInt32 = 0x0BAD0BAD
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    scribble()
+    let _ = system.debug_print("SOS stackpanic: panicking\n")
+    panic("SOS stackpanic: the child gives up")
+}
+
+/// Write over the guard's words the samples skip: those below the lowest
+/// sampled one.
+func scribble() unsafe {
+    var probe: UInt32 = 0
+    let here = ((&var probe) as UnsafePointer<UInt32>) as UInt
+    var at = here - (here % 4)
+    var n: UInt = 0
+    while n < SCAN_WORDS && UnsafeMemory<UInt32, Normal>(at).read() != GUARD_WORD {
+        at = at - 4
+        n = n + 1
+    }
+    if n == SCAN_WORDS {
+        panic("SOS stackpanic: no guard under the stack")
+    }
+    let bottom = at - (GUARD_WORDS - 1) * 4
+    var j: UInt = 0
+    while j < SAMPLE_STRIDE - 1 {
+        UnsafeMemory<UInt32, Normal>(bottom + j * 4).write(SCRIBBLE)
+        j = j + 1
+    }
+}

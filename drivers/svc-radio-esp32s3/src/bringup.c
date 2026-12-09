@@ -70,7 +70,81 @@ static void say(const char *format, ...) {
     radio_log_drain();
 }
 
+// The guard: a range of memory, summed in blocks when it is armed and again
+// before every stage. In the radio test image the range is the memory just
+// below this process's region, which is root's (root's region ends where the
+// radio's begins): root is blocked while the radio runs and writes nothing
+// there, so a block that changed names the stage after which something of the
+// radio's wrote outside its region, and the words it holds now say what. The
+// radio's `main` arms that range (`radio_guard_arm`, the part's only); a test
+// arms one of its own, and a program that arms none is not guarded.
+#define GUARD_BLOCK 0x200u
+#define GUARD_MAX_BLOCKS 0x38u
+
+static uintptr_t guard_base;
+static uint32_t guard_blocks;
+static uint32_t guard_sums[GUARD_MAX_BLOCKS];
+static uint32_t guard_changes;
+
+static uint32_t guard_sum(uint32_t block) {
+    const volatile uint32_t *p =
+        (const volatile uint32_t *)(guard_base + block * GUARD_BLOCK);
+    uint32_t sum = 2166136261u;
+    for (uint32_t i = 0; i < GUARD_BLOCK / 4u; i = i + 1) {
+        sum = (sum ^ p[i]) * 16777619u;
+    }
+    return sum;
+}
+
+void radio_guard_arm_range(const void *base, uint32_t blocks) {
+    guard_base = (uintptr_t)base;
+    guard_blocks = blocks < GUARD_MAX_BLOCKS ? blocks : GUARD_MAX_BLOCKS;
+    guard_changes = 0;
+    for (uint32_t b = 0; b < guard_blocks; b = b + 1) {
+        guard_sums[b] = guard_sum(b);
+    }
+}
+
+#if defined(__XTENSA__)
+extern char SOS_REGION_BASE[];
+
+void radio_guard_arm(void) {
+    radio_guard_arm_range(
+        SOS_REGION_BASE - GUARD_MAX_BLOCKS * GUARD_BLOCK, GUARD_MAX_BLOCKS);
+}
+#else
+void radio_guard_arm(void) {}
+#endif
+
+// Report each block that changed since the last look, once, with its first
+// words, and take its sum again.
+static void guard_check(const char *when) {
+    for (uint32_t b = 0; b < guard_blocks; b = b + 1) {
+        uint32_t now = guard_sum(b);
+        if (now == guard_sums[b]) {
+            continue;
+        }
+        const volatile uint32_t *p =
+            (const volatile uint32_t *)(guard_base + b * GUARD_BLOCK);
+        guard_sums[b] = now;
+        guard_changes = guard_changes + 1;
+        say("radio: GUARD: %u bytes at 0x%x changed %s; now %x %x %x %x %x %x "
+            "%x %x",
+            GUARD_BLOCK, (uint32_t)(uintptr_t)p, when, p[0], p[1], p[2], p[3],
+            p[4], p[5], p[6], p[7]);
+    }
+}
+
+static void guard_report(void) {
+    if (guard_blocks != 0) {
+        guard_check("by the end");
+        say("radio: guard: %u bytes, %u blocks changed",
+            guard_blocks * GUARD_BLOCK, guard_changes);
+    }
+}
+
 static void stage(uint32_t number, const char *what) {
+    guard_check("before the stage");
     say("radio: B3 stage %u: %s", number, what);
 }
 
@@ -163,6 +237,7 @@ int radio_bringup(void) {
     stage(9, "the PHY disabled");
     radio_wifi_phy_disable();
 
+    guard_report();
     say("radio: B3: bring-up done, %u rom words differ", differ);
     return differ == 0 ? 0 : 1;
 }

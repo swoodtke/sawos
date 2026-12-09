@@ -367,6 +367,8 @@ import kcore.waitables.{
 }
 import kcore.process.{
     all_cores,
+    stack_canary_broken,
+    STACK_CANARY_TRAP_STRIDE,
     alloc_process,
     assign_pid,
     link_process,
@@ -6469,6 +6471,12 @@ func dispatch(handle: UInt, op: UInt,
     let p = calling_process()
     if handle == NO_HANDLE {
         if op == PANIC_OP {
+            // A panic is where a stack's overflow most often surfaces, as the
+            // runtime's end for the arena it corrupted, so the whole guard is
+            // read before the panic is taken for the process's own.
+            if stack_canary_broken(p, 1) {
+                fault_process(p, FaultReason.StackOverflow)
+            }
             panic_process(p, arg0, arg1)
         }
         if op == THREAD_ID_OP {
@@ -6727,6 +6735,15 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if
     }
     if current_doomed(t) {
         return RETRY_ANSWER
+    }
+    // The stack's guard (spec §8), sampled at every trap of a thread: a stack
+    // that ran past its bottom ends its process here, at the first trap
+    // after it wrote a word the sample reads.
+    if t != NO_THREAD {
+        let p = ProcessIndex(threads().at(t).process)
+        if stack_canary_broken(p, STACK_CANARY_TRAP_STRIDE) {
+            fault_process(p, FaultReason.StackOverflow)
+        }
     }
     if hal.is_interrupt(cause) {
         count_trap(t, TrapKind.Interrupt)

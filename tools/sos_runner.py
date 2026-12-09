@@ -665,6 +665,9 @@ PROCESS_BADIMAGE_PKG = os.path.join(TESTS_DIR, "process-badimage")
 PROCESS_DOUBLESTART_PKG = os.path.join(TESTS_DIR, "process-doublestart")
 PROCESS_BOOTDRAIN_PKG = os.path.join(TESTS_DIR, "process-bootdrain")
 CHILD_FAULT_PKG = os.path.join(TESTS_DIR, "child-fault")
+CHILD_STACK_OVERFLOW_PKG = os.path.join(TESTS_DIR, "child-stack-overflow")
+CHILD_STACK_EXIT_PKG = os.path.join(TESTS_DIR, "child-stack-exit")
+CHILD_STACK_PANIC_PKG = os.path.join(TESTS_DIR, "child-stack-panic")
 CHILD_POKE_PKG = os.path.join(TESTS_DIR, "child-poke")
 
 # Handle lifecycle, one claim per image. Four of the seven end in a fault, and a
@@ -1628,7 +1631,8 @@ FLAT_SMOKE = [
     "thread_basics", "event_basics", "pipe_basics", "timer_oneshot",
     "clock_basics", "pool_allocate", "pool_ops", "map_basics",
     "map_into_child", "iomemory_carve", "process_lifecycle",
-    "deadline_waiter", "lock", "handle_remint", "quota_exceeded",
+    "stack_overflow", "stack_overflow_exit",
+    "stack_overflow_panic", "deadline_waiter", "lock", "handle_remint", "quota_exceeded",
     # IPC
     "pipe_pingpong", "pipe_call_abandon",
     # the timer and preemption; `timer_interval` is the one case that
@@ -1680,8 +1684,10 @@ S3_SMOKE = [
     # a syscall on each object kind: Thread, Pipe, Lock, Process, Pool,
     # Memory, Mapping, IoMemory, Waiter
     "thread_basics", "pipe_pingpong", "lock_word", "lock_owner",
-    "process_lifecycle", "pool_ops", "memory_extend", "map_into_child",
-    "iomemory_carve", "deadline_waiter",
+    "process_lifecycle", "stack_overflow", "stack_overflow_exit",
+    "stack_overflow_panic",
+    "pool_ops", "memory_extend",
+    "map_into_child", "iomemory_carve", "deadline_waiter",
     # IPC through a hardware-specific path: a wait that parks
     "pipe_taken",
     # each fault kind
@@ -1843,7 +1849,9 @@ E32_SMOKE = [
     # IPC through a wait that parks
     "pipe_taken",
     # each fault kind
-    "death_fault", "grow_faults", "thread_entry_not_exec",
+    "death_fault", "stack_overflow", "stack_overflow_exit",
+    "stack_overflow_panic", "grow_faults",
+    "thread_entry_not_exec",
     # process create and kill
     "kill_churn",
     # the stack peak, against the board's 8 KiB
@@ -6629,6 +6637,26 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # A write into the memory the bring-up guards is reported before the
+        # next stage, and the last guard line counts it.
+        "name": "radio_phy_guard",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_phy_guard.toml"},
+        "expect_out": ["{banner}",
+                       "radio: B3 stage 1: the ROM's delay rate\n",
+                       "radio: GUARD: 512 bytes at 0x",
+                       " changed before the stage; now 0 0 0 0 0 deadbeef 0 "
+                       "0\n",
+                       "radio: B3 stage 2: the base MAC\n",
+                       "radio: guard: 512 bytes, 1 blocks changed\n",
+                       "radio: B3: bring-up done, 0 rom words differ\n",
+                       "SOS radiophy: the guard run ended\n",
+                       "SOS: process exit: code={zero} process={one}",
+                       "root: radio ended status=65536"],
+        "expect_clean_exit": True,
+    },
+    {
         # The inheritance lock's raise and its lowering at the give (spec §7),
         # with no tick: `tests/lock-child`'s `INHERIT` says how the order is
         # made. L's lines come before M's only because H's wait raised L
@@ -8629,6 +8657,31 @@ TEST_CASES = [
                        "events={zero} waiters={zero} interrupts={zero} "
                        "timers={zero} process={one}",
                        "SOS lifecycle: root survived child status=131073",
+                       "SOS lifecycle: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A child's stack runs past its bottom and the process ends with the
+        # named fault instead of going on over its arena (spec §8). The
+        # child makes a call that would be a bad-handle fault; the kernel
+        # reads the stack's canary first, so the line says `stack overflow`
+        # and the status word is `Faulted` (2) with `StackOverflow` (17):
+        # 2 * 65536 + 17. Without the check the child ends as
+        # `process_lifecycle`'s does, with `bad handle` and 131073.
+        "name": "stack_overflow",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": PROCESS_LIFECYCLE_PKG,
+        "children": [CHILD_STACK_OVERFLOW_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       "SOS lifecycle: boot regions tag0=0 tag1=1",
+                       "SOS lifecycle: created",
+                       "SOS lifecycle: started",
+                       "SOS: process fault: stack overflow process={one}",
+                       "SOS: process teardown handles={zero} threads={one} "
+                       "events={zero} waiters={zero} interrupts={zero} "
+                       "timers={zero} process={one}",
+                       "SOS lifecycle: root survived child status=131089",
                        "SOS lifecycle: done"],
         "expect_clean_exit": True,
     },
@@ -12097,6 +12150,52 @@ TEST_CASES = [
                        "timers={zero} process={one}",
                        "SOS deathnotify: woke key=44 status=65541",
                        "SOS deathnotify: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A child overwrites guard words the traps' samples do not read and
+        # exits normally with code 5. Its exit trap passes the samples; the
+        # read of the whole guard when a process ends names the overflow, so
+        # the child dies `stack overflow` (status `Faulted` << 16 | 17 =
+        # 131089, not `Exited` 65541) and prints no exit line.
+        "name": "stack_overflow_exit",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DEATH_NOTIFY_PKG,
+        "children": [CHILD_STACK_EXIT_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       "SOS deathnotify: started",
+                       "SOS stackexit: exiting",
+                       "SOS: process fault: stack overflow process={one}",
+                       "SOS: process teardown handles={two} threads={one} "
+                       "events={zero} waiters={zero} interrupts={zero} "
+                       "timers={zero} process={one}",
+                       "SOS deathnotify: woke key=44 status=131089",
+                       "SOS deathnotify: done"],
+        "expect_regex": [r"\A(?![\s\S]*SOS: process exit: code)"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A child overwrites guard words the traps' samples do not read and
+        # panics. The panic op's trap passes the samples; the op reads the
+        # whole guard before it takes the panic as the process's own, so the
+        # child dies `stack overflow` (131089, not the panic's word) and no
+        # panic line is printed.
+        "name": "stack_overflow_panic",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DEATH_NOTIFY_PKG,
+        "children": [CHILD_STACK_PANIC_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       "SOS deathnotify: started",
+                       "SOS stackpanic: panicking",
+                       "SOS: process fault: stack overflow process={one}",
+                       "SOS: process teardown handles={one} threads={one} "
+                       "events={zero} waiters={zero} interrupts={zero} "
+                       "timers={zero} process={one}",
+                       "SOS deathnotify: woke key=44 status=131089",
+                       "SOS deathnotify: done"],
+        "expect_regex": [r"\A(?![\s\S]*the program panicked)"],
         "expect_clean_exit": True,
     },
     {
@@ -31611,7 +31710,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                      "lock_owner", "levels", "section", "lock_inherit",
                      "lock_word",
                      "timer_oneshot", "tier_word", "process_lifecycle",
-                     "death_fault", "pipe_pingpong", "map_into_child",
+                     "stack_overflow", "stack_overflow_exit",
+                     "stack_overflow_panic", "death_fault", "pipe_pingpong",
+                     "map_into_child",
                      "iomemory_carve", "interrupt_give", "tick_spinner",
                      "copy_from_code_refused", "thread_entry_not_exec",
                      "image_held", "data_init", "pool_ops",
@@ -33461,6 +33562,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # stack's peak at the machine's stop.
     process_cases.append({
         "name": "radio_bringup",
+        "expect_root_region": True,
         "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
         "board": "r8",
         "flash_commands": flash_once,
@@ -33481,6 +33583,34 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # this run.
         "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
         "expect_absent": RADIO_BRINGUP_ABSENT,
+        # Nothing of the radio wrote into the memory below its region.
+        "expect_regex": [r"\A(?![\s\S]*radio: GUARD)"],
+        "expect_clean_exit": False,
+    })
+    # The same image at the ROM's clock, which the radio's first stage refuses:
+    # it ends before it calibrates, so root's end path runs, which the
+    # emulator never reaches in `radio_bringup`.
+    process_cases.append({
+        "name": "radio_bringup_rom",
+        "expect_root_region": True,
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "stack_peak": True,
+        "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
+                  RADIO_EFUSE_MAC_0: 0x00123456,
+                  RADIO_EFUSE_MAC_1: 0x00005254},
+        "image_file": {ESP32S3_R8_ARCH["name"]: "radio_bringup_rom_s3.toml"},
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={four}",
+                       "radio: credentials stub\n",
+                       "radio: B3 stage 1: the ROM's delay rate\n",
+                       "root: radio ended"],
+        # Nothing of the radio wrote into the memory below its region.
+        "expect_regex": [r"\A(?![\s\S]*radio: GUARD)",
+                         # Root ends its end path without a panic and
+                         # without its stack running past its bottom.
+                         r"\A(?![\s\S]*SOS: process fault: "
+                         r"(?:the program panicked|stack overflow))"],
         "expect_clean_exit": False,
     })
     # The radio's image with a neighbour whose declaration asks for the full

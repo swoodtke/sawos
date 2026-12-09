@@ -18,7 +18,8 @@
 // delay rate as 80 in the ROM's word and in `ets_get_cpu_frequency`, 2 has a
 // ROM word differ from the ROM's image, 3 and 4 enable the PHY with no memory
 // left for its lock and for its calibration data, 5 and 6 read the rate as 80
-// in the ROM's word alone and in `ets_get_cpu_frequency` alone.
+// in the ROM's word alone and in `ets_get_cpu_frequency` alone, and 7 writes
+// into memory the bring-up guards, which it reports.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -306,8 +307,17 @@ uint32_t ets_get_cpu_frequency(void) {
 // changes.
 static int word_differs;
 
+// Scenario 7's guarded block, and the switch that has the reader write in it
+// once, as the radio's first stage reads the delay rate.
+static uint32_t guarded[128] __attribute__((aligned(4)));
+static int guard_write_at_read;
+
 static uint32_t rom_reader(uintptr_t address) {
     if (address == RADIO_ROM_TICKS_WORD) {
+        if (guard_write_at_read) {
+            guard_write_at_read = 0;
+            guarded[5] = 0xdeadbeef;
+        }
         return fake_word_rate;
     }
     for (uint32_t i = 0; i < RADIO_ROM_WORDS; i = i + 1) {
@@ -817,6 +827,18 @@ int32_t radio_phy_test(int32_t scenario) {
         radio_bringup();
         out("SOS radiophy: the bring-up went on at the wrong frequency\n");
         return 1;
+    case 7:
+        // A write into the guarded range during stage 1, reported before the
+        // next stage and counted in the guard's last line.
+        guard_write_at_read = 1;
+        radio_guard_arm_range(guarded, 1);
+        efuse_block[0x44 / 4] = 0x00123456;
+        efuse_block[0x48 / 4] = 0x00005254;
+        radio_efuse_set_base(efuse_block);
+        radio_bringup_set_reader(rom_reader);
+        radio_bringup();
+        out("SOS radiophy: the guard run ended\n");
+        return 0;
     default:
         break;
     }

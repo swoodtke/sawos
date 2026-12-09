@@ -696,6 +696,57 @@ public(package) func translate_user(
     return FaultReason.BadBuffer
 }
 
+/// What each word of a process's stack guard holds from its placement on. Not
+/// zero and not `kcore.stackdepth.STACK_PAINT`, so neither a cleared stack nor
+/// a painted one reads as intact.
+public static STACK_CANARY: UInt32 = 0xCA9A21E5
+
+/// How many words the guard is: the lowest words of the stack grant, 1 KiB. A
+/// frame that reaches past the stack's bottom writes few of the words it
+/// covers (a frame of a kilobyte or two holds locals no path writes, and the
+/// words it does write lie in runs), so an overflow of kilobytes can step over
+/// one word, or sixteen together; the guard is wide for a check that reads a
+/// spread of it to find a word the overflow wrote.
+public static STACK_CANARY_WORDS: UInt = 256
+
+/// The words a trap's check reads: one in `STACK_CANARY_TRAP_STRIDE`, the last
+/// of each run of that many, so the highest, the first word an overflow
+/// reaches, is one. The panic op's check reads them all (`stride` 1).
+public static STACK_CANARY_TRAP_STRIDE: UInt = 16
+
+/// Bytes in a guard word.
+static CANARY_WORD_BYTES: UInt = 4
+
+/// Plant the guard at `at`, the address the kernel reads the bottom of `p`'s
+/// stack grant at, and record it on `p`'s body.
+public(package) func plant_stack_canary(p: ProcessIndex, at: UInt) unsafe {
+    var i: UInt = 0
+    while i < STACK_CANARY_WORDS {
+        UnsafeMemory<UInt32, Normal>(at + i * CANARY_WORD_BYTES).write(STACK_CANARY)
+        i = i + 1
+    }
+    processes().at(body_of(p)).canary_at = at
+}
+
+/// Whether the guard `plant_stack_canary` wrote for `p` has changed in one of
+/// the words read, every `stride`th: its stack ran down into it. A process
+/// nothing placed has none and answers false. Reads from the highest word and
+/// stops at the first that differs.
+public(package) func stack_canary_broken(p: ProcessIndex, stride: UInt) unsafe -> Bool {
+    let at = processes().at(body_of(p)).canary_at
+    if at == 0 {
+        return false
+    }
+    var i = STACK_CANARY_WORDS
+    while i > 0 {
+        i = i - stride
+        if UnsafeMemory<UInt32, Normal>(at + (i + stride - 1) * CANARY_WORD_BYTES).read() != STACK_CANARY {
+            return true
+        }
+    }
+    false
+}
+
 /// May a thread of process `p` start with its stack pointer at `stack_top`?
 ///
 /// A stack grows down from its top, so the word below the top is the first
