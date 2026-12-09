@@ -1,4 +1,4 @@
-# SO-103: networking on the ESP32-S3 (design, revision 5)
+# SO-103: networking on the ESP32-S3 (design, revision 6)
 
 Scope: an architecture for networking in sawos (processes, what each holds,
 the protocols between them), and what it takes to wrap Espressif's closed
@@ -727,14 +727,19 @@ root's main thread share the serve thread's level (2).
 
    ```
    band     Background  Low  Normal  High  Rt0  Rt1  Rt2  Rt3
-   level         0       1     5      6     6    6    7    7
+   level         0       1     4      5     5    5    6    7
    ```
 
-   Every other process stays at level 4 or below but root's watchdog
-   (`Rt1`, 5), which ties with the radio's `Normal` tasks: a wake at the
-   running level never preempts, so the watchdog runs only at a slice's
-   end, for its check. Costs: the radio's `High` tasks, its timer thread and
-   its BLE tasks share level 6 and take turns rather than order strictly
+   with `bands-alone-above = 3`. The two interrupt threads keep separate
+   levels, so a BT fire preempts a running Wi-Fi handler (assumption 3), and
+   both are above every task (assumptions 2 and 4). Every other process
+   stays at level 3 or below, so an image clamps a full-map child (the
+   console UART driver's serving thread, `Rt0`) to 3; root's watchdog
+   (`Rt1`, 5) is the exception and ties with the radio's `High`, `Rt0` and
+   `Rt1` threads: a wake at the running level never preempts, so the
+   watchdog runs only at a slice's end, for its check. Costs: the radio's
+   `High` tasks, its timer thread and its BLE tasks share level 5 and take
+   turns rather than order strictly
    (IDF puts them at 22 to 23 of 25, close already, and B4 shows it if it
    matters); the radio's long work (WPA2 key derivation, PHY calibration)
    holds core 0 for its length, while the other processes run on core 1.
