@@ -15,10 +15,28 @@ the adapter's part is run by programs of its own (below).
 Not from the tree. `espressif.pin`, at the tree's root, names each file by
 repository, commit, path and SHA-256, and `tools/espressif.py` fetches it into
 a cache (or reads a directory `SAWOS_ESPRESSIF_ROOT` names) and refuses a file
-whose digest differs. The runner links `.espressif` at the tree's root to that
-directory when a radio case runs, and this package reaches the archives and
-the ROM scripts through it: `Saw.toml` names the archives, `radio.ld` the
-scripts.
+whose digest differs. The runner links `.espressif` at the tree's root when a
+radio case runs, and this package reaches the archives and the ROM scripts
+through it: `Saw.toml` names the archives, `radio.ld` the scripts. The link
+names a second directory, made from the pinned one, that holds every pinned
+file with the archives folded.
+
+The archives are GCC-built, and the linker is `ld.lld`. A GCC-built
+`R_XTENSA_32` relocation keeps its offset in the word it relocates and leaves
+the RELA addend short of it. GNU ld's Xtensa backend adds the word
+(`bfd/elf32-xtensa.c`: the howto is `partial_inplace` with a source mask of
+0xffffffff, and `elf_xtensa_relocate_section` moves the word into the addend
+and zeroes it before it relocates), and Espressif's `ld.lld` does not
+(`lld/ELF/Arch/Xtensa.cpp` writes the symbol's address plus the addend and
+reads nothing from the word). Linked as they are, each such word lands at
+its section symbol's start: every pointer into a merged string section
+named that section's first string, and a literal into code or data was short
+by its offset. `espressif.fold_archive` makes GNU ld's first step once, ahead
+of the link: it adds each `R_XTENSA_32` word to its addend and zeroes the
+word, in place, so an archive keeps its length, its members' offsets and its
+symbol table. `R_XTENSA_32` is the one relocation type of these archives whose
+in-place word is data (the others are the instruction's own bytes, or an
+alignment hint).
 
 The pin holds the seven archives a station and the BLE controller link
 (`libcore`, `libnet80211`, `libpp`, `libphy`, `libcoexist`, `libbtbb`,
@@ -463,12 +481,22 @@ build the package through the image builder at scratch addresses and run
    `.data` and `.bss`; from the link's map, every RAM-code input is in
    `.text`, every wlog string in `.rodata` and every `.dram1` in `.data`.
 5. Sizes, printed.
-6. The pin: every file matches `espressif.pin`, and every archive and ROM
-   script linked is one of them.
+6. The pin: every file matches `espressif.pin`; the directory the link reads
+   holds each as `espressif.derive` makes it (the archives folded, every
+   other file as it is); every archive and ROM script linked is a file of it.
 7. The tables: the eight NULL members are NULL in the linked tables, every
    other function member holds the address of the entry its name gives
    (`radio_wifi_semphr_take`, say), and the report lists, per table, which
    entries are the adapter's and how many are stubs.
+8. The in-place words. From the pinned archives, not the folded ones, and
+   the link's map: for each member the link kept, each `R_XTENSA_32`
+   relocation in an allocated section is held to the word GNU ld would put
+   there (the symbol, plus the addend, plus the word the object kept in
+   place), whatever the link was given. A symbol is its address in the ELF, a
+   local one or a section's its section's address from the map, and a
+   merged string or constant, which the linker places by content, is held by
+   the bytes the word points at. The report counts the words held and the
+   relocations in sections the link dropped.
 
 Each refusal of the checks has a case that must be refused with that
 refusal's own text (`radio_link_mutant_*` in the runner, over the fixtures in
@@ -477,6 +505,8 @@ name live code calls, or one only dead code names; entries that call nothing;
 a floor name outside the code; a script dropped, edited or unreadable; a
 symbol at 0x4000_0000; a table word moved; a call0 object, an archive member
 without `ABI=0`, a function with no `entry`; an orphan section, fragments empty
-or misplaced; an archive changed, copied from outside the pinned directory, or
-a pin unreadable; a NULL table member that is not, or missing; a table member,
-an entry's or a stub's, that holds another address.
+or misplaced; an archive changed, copied from outside the directory the link
+reads, or a pin unreadable; the archives not folded (check 6), and folded by a
+fold that skips one archive, which check 6 holds the files to and check 8
+refuses; a NULL table member that is not, or missing; a table member, an
+entry's or a stub's, that holds another address.

@@ -25,16 +25,33 @@ or no cache, is a refusal naming the file and the address.
 `{path}`) and the proxy variables: the runner's fixtures serve the files from a
 local port with it, so none of their fetches reaches the network.
 
-The tree reaches the directory through `.espressif`, a link at its root that
-the runner points at the resolved directory (`link`), as it points `.sawlang`
-at the toolchain.
+The tree reaches the files through `.espressif`, a link at its root that the
+runner points at a second directory made from the resolved one (`link`), as it
+points `.sawlang` at the toolchain. That directory holds every pinned file, the
+archives folded (`fold_archive`).
+
+THE FOLD. The archives are GCC-built. Their `R_XTENSA_32` relocations keep the
+offset in the relocated word and leave the RELA addend 0 or short of it. GNU
+ld's Xtensa backend adds the word (`elf32-xtensa.c`: the howto is
+`partial_inplace` with a source mask of 0xffffffff, and
+`elf_xtensa_relocate_section` first moves the word into the addend and zeroes
+it, `elf_xtensa_do_reloc` adds the word again for a relocation it handles
+in place), and Espressif's `ld.lld` does not (`lld/ELF/Arch/Xtensa.cpp`
+writes the symbol's address plus the RELA addend and reads nothing from the
+word), so a link by lld puts every such word at the symbol alone. The fold is
+GNU ld's own first step made once, ahead of the link: each `R_XTENSA_32`
+entry's addend becomes the addend plus the word, and the word becomes 0. Every
+other byte of the archive stays, and no member changes size, so the archive's
+symbol table and offsets still hold. The result is a pure function of the
+pinned bytes, so the directory is keyed by the pin alone.
 
 Usage: `python3 tools/espressif.py` resolves, links `.espressif` and prints the
-directory.
+resolved (pinned) directory.
 """
 
 import hashlib
 import os
+import struct
 import sys
 import urllib.error
 import urllib.request
@@ -161,6 +178,156 @@ def verify(directory, pin):
                 f"{os.path.getsize(full)} bytes, and {PIN_FILE} says {size}")
 
 
+# ---- the fold of the archives' in-place addends ----------------------------
+
+EM_XTENSA = 94
+SHT_RELA = 4
+SHT_NOBITS = 8
+SHT_REL = 9
+SHF_COMPRESSED = 0x800
+R_XTENSA_32 = 1
+LINKED_SUFFIX = ".linked"
+
+
+def _elf_sections(data, what):
+    """The section headers of a 32-bit little-endian Xtensa object as
+    dicts."""
+    if len(data) < 0x34 or data[:4] != b"\x7fELF" or data[4] != 1 \
+            or data[5] != 1 or struct.unpack_from("<H", data, 0x12)[0] \
+            != EM_XTENSA:
+        raise EspressifError(f"{what} is not a 32-bit little-endian Xtensa "
+                             "object")
+    shoff, = struct.unpack_from("<I", data, 0x20)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x2e)
+    sections = []
+    for index in range(shnum):
+        _name, kind, flags, _addr, off, size, link, info, _align, _entsize = \
+            struct.unpack_from("<IIIIIIIIII", data, shoff + index * shentsize)
+        sections.append(dict(type=kind, flags=flags, off=off, size=size,
+                             link=link, info=info))
+    return sections
+
+
+def _fold_object(data, what):
+    """Fold the object `data` in place (a bytearray); answers the number of
+    words moved."""
+    moved = 0
+    sections = _elf_sections(data, what)
+    for section in sections:
+        if section["type"] == SHT_REL:
+            raise EspressifError(f"{what} has a REL section, whose addends "
+                                 "are all in place")
+        if section["type"] != SHT_RELA:
+            continue
+        target = sections[section["info"]]
+        if target["type"] == SHT_NOBITS:
+            continue
+        if target["flags"] & SHF_COMPRESSED:
+            raise EspressifError(f"{what} has a compressed section the fold "
+                                 "cannot read")
+        for at in range(section["off"], section["off"] + section["size"] - 11,
+                        12):
+            offset, info, addend = struct.unpack_from("<IIi", data, at)
+            if info & 0xFF != R_XTENSA_32:
+                continue
+            if offset + 4 > target["size"]:
+                raise EspressifError(f"{what} has a relocation at {offset:#x}"
+                                     ", past its section")
+            where = target["off"] + offset
+            word, = struct.unpack_from("<I", data, where)
+            if word == 0:
+                continue
+            struct.pack_into("<I", data, at + 8, (addend + word) & 0xFFFFFFFF)
+            struct.pack_into("<I", data, where, 0)
+            moved += 1
+    return moved
+
+
+def folded(data, what="archive"):
+    """`fold_archive`'s bytes alone."""
+    return fold_archive(data, what)[0]
+
+
+def fold_archive(data, what="archive"):
+    """The archive `data` with every `R_XTENSA_32` word moved into its addend;
+    answers (bytes, words moved). An `ar` archive's members are laid out as
+    they were: the fold changes bytes inside members and nothing else."""
+    if data[:8] != b"!<arch>\n":
+        raise EspressifError(f"{what} is not an ar archive")
+    out = bytearray(data)
+    moved = 0
+    at = 8
+    while at < len(out):
+        if at + 60 > len(out) or out[at + 58:at + 60] != b"`\n":
+            raise EspressifError(f"{what} has a damaged member header at "
+                                 f"{at}")
+        name = bytes(out[at:at + 16]).decode("ascii", "replace").strip()
+        size = int(bytes(out[at + 48:at + 58]).decode("ascii").strip())
+        body = at + 60
+        if body + size > len(out):
+            raise EspressifError(f"{what} has a member past its end")
+        if bytes(out[body:body + 4]) == b"\x7fELF":
+            member = bytearray(out[body:body + size])
+            moved += _fold_object(member, f"{what}({name})")
+            out[body:body + size] = member
+        at = body + size + (size & 1)
+    return bytes(out), moved
+
+
+def linked_dir(pin, env=None):
+    """Where the files the tree links are, for `pin`: beside the cache, named
+    by the pin's commit, whichever directory the pinned files were had from."""
+    env = os.environ if env is None else env
+    return cache_dir(pin, env) + LINKED_SUFFIX
+
+
+def _linked_files(pinned, pin, fold):
+    """(name, path, bytes) of each pinned file as the tree links it: an
+    archive through `fold`, any other file as it is."""
+    for name, path, _want, _size in pin.files:
+        with open(os.path.join(pinned, name, path), "rb") as f:
+            data = f.read()
+        if path.endswith(".a"):
+            data = fold(data, pin.rel(name, path))
+        yield name, path, data
+
+
+def derive(pinned, pin, directory, fold=folded):
+    """Make `directory` hold the pin's files as the tree links them, from the
+    verified files in `pinned`, each archive through `fold` (the runner's
+    fixtures give a wrong one). A file already there with the right bytes is
+    left; any other is replaced."""
+    for name, path, data in _linked_files(pinned, pin, fold):
+        full = os.path.join(directory, name, path)
+        try:
+            with open(full, "rb") as f:
+                if f.read() == data:
+                    continue
+        except OSError:
+            pass
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        part = full + ".part"
+        with open(part, "wb") as f:
+            f.write(data)
+        os.replace(part, full)
+
+
+def verify_linked(directory, pinned, pin, fold=folded):
+    """Hold every file of `directory` to what `derive` makes of `pinned`: a
+    missing or differing file is a refusal naming it."""
+    for name, path, data in _linked_files(pinned, pin, fold):
+        full = os.path.join(directory, name, path)
+        if not os.path.isfile(full):
+            raise EspressifError(
+                f"{pin.rel(name, path)} is missing from {directory}")
+        with open(full, "rb") as f:
+            if f.read() != data:
+                raise EspressifError(
+                    f"{pin.rel(name, path)} in {directory} is not the pinned "
+                    "file" + (", folded" if path.endswith(".a") else "")
+                    + " (`espressif.fold_archive`)")
+
+
 def _fetch(url, direct):
     last = None
     for _attempt in range(FETCH_ATTEMPTS):
@@ -232,17 +399,21 @@ def resolve(root=None, env=None):
 
 
 def link(root=None, env=None):
-    """Resolve, then point `<root>/.espressif` at the directory; answers it."""
+    """Resolve, make the directory of the files the tree links (`derive`),
+    then point `<root>/.espressif` at that; answers the resolved directory,
+    the pinned files."""
     root = root or _repo_root()
     directory = resolve(root, env)
+    linked = linked_dir(read_pin(root), env)
+    derive(directory, read_pin(root), linked)
     at = os.path.join(root, LINK_NAME)
     if os.path.islink(at) or os.path.exists(at):
-        if os.path.islink(at) and os.readlink(at) == directory:
+        if os.path.islink(at) and os.readlink(at) == linked:
             return directory
         if not os.path.islink(at):
             raise EspressifError(f"{at} exists and is not a link; remove it")
         os.unlink(at)
-    os.symlink(directory, at)
+    os.symlink(linked, at)
     return directory
 
 

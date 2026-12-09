@@ -438,6 +438,10 @@ def _radio_bringup_after(version, differ=None):
 # `src/mac.c`) of 52:54:00:12:34:56. The ROM's words are the ROM image's
 # initial contents, which the emulator's ROM leaves as the part's does.
 RADIO_EFUSE_MAC_0 = 0x60007044
+# The PHY library's own version text (`get_phy_version_str` of `libphy.a`,
+# whose format and three strings are four literals the link must resolve each
+# to its own string).
+RADIO_PHY_LIB_VERSION = "700,8582a7fd,Feb 10 2025,20:13:11"
 RADIO_EFUSE_MAC_1 = 0x60007048
 # What a run that went wrong prints on its way to the hang: the kernel's fault
 # line, root's report of the radio's end, the halt of a machine that ended, and
@@ -450,7 +454,8 @@ RADIO_BRINGUP_ABSENT = [
 ]
 RADIO_BRINGUP_LINES = [
     "radio: credentials stub\n",
-    *_radio_bringup_lines("phy_init: phy_version ", []),
+    *_radio_bringup_lines(
+        f"phy_init: phy_version {RADIO_PHY_LIB_VERSION}\n", []),
 ]
 
 # The radio's PHY bring-up on the gate and windowed (`tests/radio-phy`), with
@@ -26702,6 +26707,10 @@ ESPRESSIF_CASES = [
     ("espressif_pin_refused", ""),
     ("espressif_link_file", "exists and is not a link"),
     ("espressif_fetch_ok", ""),
+    ("espressif_fold", ""),
+    ("espressif_fold_refused", ""),
+    ("espressif_fold_mutant_noop", "not as written"),
+    ("espressif_fold_mutant_skips", "is not the sum"),
 ]
 
 # A pin each case of `espressif_pin_refused` reads, and its refusal.
@@ -26758,6 +26767,235 @@ def _flip(path, at=30):
         f.write(bytes([byte[0] ^ 1]))
 
 
+def _xtensa_object(sections, machine=94, little=True):
+    """A 32-bit ELF relocatable of `sections`, a list of (name, type, flags,
+    data, link, info, entsize) after the null section, which the fold's
+    fixtures read. Enough ELF to hold sections and relocations."""
+    order = "<" if little else ">"
+    names = b"\0"
+    offsets = []
+    for section in sections:
+        offsets.append(len(names))
+        names += section[0].encode() + b"\0"
+    shstr = len(names)
+    names += b".shstrtab\0"
+    body = b""
+    placed = []
+    for section in sections:
+        placed.append(52 + len(body))
+        body += section[3] + b"\0" * (-len(section[3]) % 4)
+    names_at = 52 + len(body)
+    body += names + b"\0" * (-len(names) % 4)
+    shoff = 52 + len(body)
+    headers = struct.pack(order + "10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    for number, (name, kind, flags, data, link, info, entsize) in \
+            enumerate(sections):
+        headers += struct.pack(order + "10I", offsets[number], kind, flags, 0,
+                               placed[number], len(data), link, info, 4,
+                               entsize)
+    headers += struct.pack(order + "10I", shstr, 3, 0, 0, names_at,
+                           len(names), 0, 0, 1, 0)
+    ident = b"\x7fELF" + bytes([1, 1 if little else 2, 1, 0]) + b"\0" * 8
+    header = ident + struct.pack(order + "HHIIIIIHHHHHH", 1, machine, 1, 0, 0,
+                                 shoff, 0, 52, 0, 0, 40,
+                                 len(sections) + 2, len(sections) + 1)
+    return header + body + headers
+
+
+def _ar(members):
+    """An `ar` archive of (name, bytes) members."""
+    out = b"!<arch>\n"
+    for name, data in members:
+        out += (f"{name + '/':<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}"
+                "`\n").encode() + data + (b"\n" if len(data) & 1 else b"")
+    return out
+
+
+def _espressif_fold_case(good, pin, fold=None):
+    """What `espressif.fold_archive` does, held three ways: a made object
+    with each case of a relocation (a word and an addend that add, one that
+    wraps, a word of zero, a type the fold leaves, a section of no bytes) is
+    folded as written; every pinned archive, folded, keeps its length and
+    member layout and, in each of its relocations, the sum of the addend and
+    the word (`radiolink`'s own reader, apart from the fold's); and the
+    archives' own `get_phy_version_str`, which prints the PHY's version, has
+    four relocations to four different strings, most with their offsets in
+    place, which are the addends after. Answers (ok, reason,
+    report)."""
+    rela = lambda *entries: b"".join(  # noqa: E731
+        struct.pack("<IIi", offset, (symbol << 8) | kind, addend)
+        for offset, kind, symbol, addend in entries)
+    data = struct.pack("<5I", 0x10, 0, 0xFFFFFFFC, 0x7FFFFFFF, 0x55)
+    entries = [(0, 1, 1, 0x20), (4, 1, 1, 0x44), (8, 1, 1, 8),
+               (12, 1, 1, 1), (16, 11, 1, 7)]
+    made = _xtensa_object([
+        (".data", 1, 3, data, 0, 0, 0),
+        (".rela.data", 4, 0x40, rela(*entries), 0, 1, 12),
+        (".bss", 8, 3, b"", 0, 0, 0)])
+    fold = fold or espressif.fold_archive
+    folded, moved = fold(_ar([("o.o", made)]))
+    want = [(0, 1, 1, 0x30), (4, 1, 1, 0x44), (8, 1, 1, 4),
+            (12, 1, 1, -(1 << 31)), (16, 11, 1, 7)]
+    sections, _syms = radiolink._object(folded[8 + 60:])
+    got_rela = folded[8 + 60 + sections[2]["off"]:][:sections[2]["size"]]
+    got_data = folded[8 + 60 + sections[1]["off"]:][:20]
+    if got_rela != rela(*want) or moved != 3 \
+            or got_data != struct.pack("<5I", 0, 0, 0, 0, 0x55):
+        return False, (f"a made object was folded to {got_rela.hex()} and "
+                       f"{got_data.hex()} ({moved} moved), not as written"), []
+    lines = ["a made object: three words moved, the zero word, the other "
+             "type and the wrap as written"]
+    total = 0
+    for name, path, _sha, _size in pin.files:
+        if not path.endswith(".a"):
+            continue
+        with open(os.path.join(good, name, path), "rb") as f:
+            before = f.read()
+        after, moved = fold(before, path)
+        again, more = fold(after, path)
+        if len(after) != len(before) or more or again != after:
+            return False, (f"{path}: the fold changed the archive's length "
+                           "or is not a fixed point"), []
+        old = radiolink.archive_members(os.path.join(good, name, path))
+        new = [m for m in _ar_members(after)]
+        if [n for n, _b in old] != [n for n, _b in new]:
+            return False, f"{path}: the fold changed the member names", []
+        count = 0
+        for (member, a), (_n, b) in zip(old, new):
+            if a[:4] != b"\x7fELF":
+                if a != b:
+                    return False, (f"{path}({member}) is not an object and "
+                                   "changed"), []
+                continue
+            secs_a, _ = radiolink._object(a)
+            secs_b, _ = radiolink._object(b)
+            for k, section in enumerate(secs_a):
+                if section["type"] != 4 or secs_a[section["info"]]["type"] == 8:
+                    continue
+                for at in range(0, section["size"], 12):
+                    offset, info, addend = struct.unpack_from(
+                        "<IIi", a, section["off"] + at)
+                    _o, info_b, add_b = struct.unpack_from(
+                        "<IIi", b, secs_b[k]["off"] + at)
+                    target = secs_a[section["info"]]
+                    word_a, = struct.unpack_from("<I", a,
+                                                 target["off"] + offset) \
+                        if info & 0xFF == 1 else (0,)
+                    word_b, = struct.unpack_from("<I", b,
+                                                 target["off"] + offset) \
+                        if info & 0xFF == 1 else (0,)
+                    if info != info_b or word_b != 0 \
+                            or (addend + word_a - add_b) & 0xFFFFFFFF:
+                        return False, (f"{path}({member}) relocation {at // 12}"
+                                       f" of {section['name']} is not the sum "
+                                       "of the addend and the word"), []
+                    count += word_a != 0
+        if count != moved:
+            return False, f"{path}: {moved} words moved, {count} counted", []
+        total += moved
+        lines.append(f"{path}: {moved} words moved, the length and members "
+                     "as they were, a fixed point")
+    # The string the PHY prints its version from.
+    members = dict(radiolink.archive_members(
+        os.path.join(good, "esp-phy-lib", "esp32s3", "libphy.a")))
+    after = dict(_ar_members(fold(
+        open(os.path.join(good, "esp-phy-lib", "esp32s3", "libphy.a"),
+             "rb").read(), "libphy.a")[0]))
+    obj, now = members["phy_debug.o"], after["phy_debug.o"]
+    secs, syms = radiolink._object(obj)
+    now_secs, _ = radiolink._object(now)
+    pieces = []
+    for k, section in enumerate(secs):
+        if section["type"] != 4:
+            continue
+        target = secs[section["info"]]
+        if not target["name"].endswith("get_phy_version_str"):
+            continue
+        for at in range(0, section["size"], 12):
+            offset, info, addend = struct.unpack_from(
+                "<IIi", obj, section["off"] + at)
+            word, = struct.unpack_from("<I", obj, target["off"] + offset)
+            _o, _i, add_after = struct.unpack_from(
+                "<IIi", now, now_secs[k]["off"] + at)
+            symbol = syms[info >> 8]
+            if info & 0xFF != 1 or symbol[2] & 0xF != 3:
+                continue
+            home = secs[symbol[3]]
+            if home["flags"] & radiolink.SHF_STRINGS:
+                text = obj[home["off"] + add_after:].split(b"\0", 1)[0]
+                pieces.append((word, text.decode()))
+    texts = [t for _w, t in pieces]
+    if len(texts) < 4 or len(set(texts)) != len(texts) \
+            or sum(w != 0 for w, _t in pieces) < 3:
+        return False, ("get_phy_version_str's string relocations are not "
+                       "four distinct strings, most with an offset in place "
+                       f"before: {pieces}"), []
+    lines.append("get_phy_version_str: four string relocations, most with "
+                 f"their offsets in place, naming {', '.join(map(repr, texts))}"
+                 " once folded")
+    return True, "", lines
+
+
+def _ar_members(data):
+    """(name, bytes) of an archive held in memory, as
+    `radiolink.archive_members` reads a file."""
+    import tempfile
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(data)
+        f.flush()
+        return radiolink.archive_members(f.name)
+
+
+def _espressif_fold_refused():
+    """Each input the fold refuses, with the text of its refusal. Answers
+    (ok, reason, report)."""
+    ok_object = _xtensa_object([
+        (".data", 1, 3, b"\0" * 8, 0, 0, 0),
+        (".rela.data", 4, 0x40, struct.pack("<IIi", 0, 0x101, 0), 0, 1, 12)])
+    past = _xtensa_object([
+        (".data", 1, 3, b"\0" * 8, 0, 0, 0),
+        (".rela.data", 4, 0x40, struct.pack("<IIi", 8, 0x101, 0), 0, 1, 12)])
+    rel = _xtensa_object([
+        (".data", 1, 3, b"\0" * 8, 0, 0, 0),
+        (".rel.data", 9, 0x40, struct.pack("<II", 0, 0x101), 0, 1, 8)])
+    packed = _xtensa_object([
+        (".data", 1, 0x803, b"\0" * 8, 0, 0, 0),
+        (".rela.data", 4, 0x40, struct.pack("<IIi", 0, 0x101, 0), 0, 1, 12)])
+    damaged = bytearray(_ar([("o.o", ok_object)]))
+    damaged[8 + 58] = ord("x")
+    cut = _ar([("o.o", ok_object)])[:-9]
+    rows = [
+        ("not an archive", b"not an archive at all", "is not an ar archive"),
+        ("a member header damaged", bytes(damaged), "a damaged member header"),
+        ("a member past the end", cut, "a member past its end"),
+        ("a big-endian object", _ar([("o.o", _xtensa_object(
+            [(".data", 1, 3, b"\0" * 8, 0, 0, 0)], 94, False))]),
+         "is not a 32-bit little-endian Xtensa object"),
+        ("another machine", _ar([("o.o", _xtensa_object(
+            [(".data", 1, 3, b"\0" * 8, 0, 0, 0)], 243))]),
+         "is not a 32-bit little-endian Xtensa object"),
+        ("a REL section", _ar([("o.o", rel)]), "has a REL section"),
+        ("a relocation past its section", _ar([("o.o", past)]),
+         "past its section"),
+        ("a compressed section", _ar([("o.o", packed)]),
+         "compressed section"),
+    ]
+    for what, data, text in rows:
+        try:
+            espressif.fold_archive(data, "x.a")
+        except espressif.EspressifError as e:
+            if text not in str(e):
+                return False, (f"{what}: refused with {str(e)!r}, not "
+                               f"{text!r}"), []
+            continue
+        return False, f"{what}: the fold made something of it", []
+    # An archive of an unrelated kind of member passes through.
+    kept, moved = espressif.fold_archive(_ar([("a.txt", b"hello")]), "x.a")
+    if moved or kept != _ar([("a.txt", b"hello")]):
+        return False, "a member that is no object was changed", []
+    return True, "", [f"{len(rows)} inputs refused, each with its reason"]
+
+
 def _espressif_case(case, scratch):
     """Run the refusal `case["espressif"]` makes. Answers (ok, reason,
     report)."""
@@ -26798,21 +27036,52 @@ def _espressif_case(case, scratch):
                     return False, (f"pin {number}: refused with {got!r}, not "
                                    f"{expect!r}"), []
             return True, "", [f"{len(_PIN_REFUSALS)} unreadable pins refused"]
+        if which == "espressif_fold":
+            return _espressif_fold_case(good, pin)
+        if which == "espressif_fold_refused":
+            return _espressif_fold_refused()
+        if which.startswith("espressif_fold_mutant"):
+            # The same checks over a fold that does nothing, and over one that
+            # skips libpp: each must be refused.
+            if which.endswith("noop"):
+                def wrong(data, what="archive"):
+                    return data, 0
+            else:
+                def wrong(data, what="archive"):
+                    return ((data, 0) if "libpp" in what
+                            else espressif.fold_archive(data, what))
+            ok, reason, _lines = _espressif_fold_case(good, pin, wrong)
+            if ok:
+                return False, "the fold's checks passed a wrong fold", []
+            if want not in reason:
+                return False, f"refused with {reason!r}, not {want!r}", []
+            return True, "", [f"refused: {reason[:100]}"]
         if which == "espressif_link_file":
             root = os.path.join(scratch, "tree")
             os.makedirs(root)
             shutil.copy(os.path.join(REPO_ROOT, "espressif.pin"), root)
             open(os.path.join(root, ".espressif"), "w").close()
-            env = {espressif.ROOT_ENV: good}
+            env = {espressif.ROOT_ENV: good,
+                   espressif.CACHE_ENV: os.path.join(scratch, "cache")}
             got = refused(lambda: espressif.link(root, env))
             if got is None or want not in got:
                 return False, f"refused with {got!r}, not {want!r}", []
             os.remove(os.path.join(root, ".espressif"))
             espressif.link(root, env)
+            linked = espressif.linked_dir(pin, env)
+            if os.readlink(os.path.join(root, ".espressif")) != linked:
+                return False, ("the link is not at the directory of the "
+                               "files the tree links"), []
             other = copy_of("other")
-            espressif.link(root, {espressif.ROOT_ENV: other})
-            if os.readlink(os.path.join(root, ".espressif")) != other:
-                return False, "the link was not moved to the new directory", []
+            other_env = dict(env, **{espressif.ROOT_ENV: other})
+            if espressif.link(root, other_env) != other:
+                return False, "the pinned directory is not the one named", []
+            espressif.verify_linked(linked, other, pin)
+            # A file of the linked directory made wrong is made again.
+            victim = os.path.join(linked, "esp-phy-lib", "esp32s3", "libphy.a")
+            _flip(victim, 100)
+            espressif.link(root, env)
+            espressif.verify_linked(linked, good, pin)
             return True, "", [f"refused: {got.splitlines()[0][:100]}"]
         if which == "espressif_fetch_ok":
             server, template = _espressif_server(good)
@@ -26951,7 +27220,8 @@ def _radio_built(packager, profile, clang, lld, board_build, board):
             list(radiolink.FLOOR),
             elf=os.path.join(built_dir, "svc-radio-esp32s3.elf"),
             limits=(RADIO_SLOT["len"], RADIO_REGION_LEN),
-            tables_c=os.path.join(RADIO_PKG, "src", "tables.c"))
+            tables_c=os.path.join(RADIO_PKG, "src", "tables.c"),
+            linked=os.path.realpath(os.path.join(REPO_ROOT, ".espressif")))
         built = inputs
     except Exception as e:
         built = e
@@ -27254,12 +27524,49 @@ def _radio_mutant(which, base, clang, scratch):
         for part, lines in zip(("text", "rodata", "data"), fragments_for):
             with open(os.path.join(fragments, f"{part}.ld"), "w") as f:
                 f.write(lines + "\n" if lines else "")
-        for link, target in ((".espressif", base.espressif),
+        for link, target in ((".espressif", base.linked or base.espressif),
                              ("hal", os.path.join(REPO_ROOT, "hal"))):
             at = os.path.join(top, link)
             if not os.path.islink(at):
                 os.symlink(target, at)
         mutant.package = package
+    elif which in ("fold_missing", "fold_missing_link", "fold_missed"):
+        # The files the link reads, made by a fold that does nothing (the
+        # archives as Espressif ships them) or by one that skips libphy: a
+        # tree the way `misplaced` makes one, whose `.espressif` is that
+        # directory, and the archives of it. The skipping fold is the
+        # check's own too, so check 6 holds the files to it and check 8, which
+        # reads GNU ld's meaning off the pinned archives, is what finds the
+        # words left in place.
+        pin = espressif.read_pin(REPO_ROOT)
+        if which == "fold_missed":
+            def fold(data, what):
+                return data if "libphy" in what \
+                    else espressif.folded(data, what)
+            mutant.fold = fold
+        else:
+            def fold(data, what):
+                return data
+        linked = os.path.join(scratch, "linked")
+        espressif.derive(base.espressif, pin, linked, fold)
+        top = os.path.join(scratch, "tree")
+        package = os.path.join(top, "a", "b")
+        os.makedirs(os.path.join(package, ".build"), exist_ok=True)
+        fragments = os.path.join(package, ".build", "sos-fragments")
+        if not os.path.isdir(fragments):
+            shutil.copytree(os.path.join(base.package, ".build",
+                                         "sos-fragments"), fragments)
+        for link, target in ((".espressif", linked),
+                             ("hal", os.path.join(REPO_ROOT, "hal"))):
+            at = os.path.join(top, link)
+            if not os.path.islink(at):
+                os.symlink(target, at)
+        home = os.path.realpath(base.linked)
+        mutant.package = package
+        mutant.linked = linked
+        mutant.archives = [
+            os.path.join(linked, os.path.relpath(os.path.realpath(a), home))
+            for a in base.archives]
     elif which == "table_member":
         mutant.table_patch = ("g_coex_adapter_funcs", "_env_is_chip",
                               0x4200_0000)
@@ -33657,6 +33964,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
              "not the entry radio_wifi_semphr_take"),
             ("table_stub", "check 7",
              "not the entry radio_wifi_env_is_chip"),
+            ("fold_missing", "check 6", "not the pinned file, folded"),
+            ("fold_missing_link", "check 8",
+             "lack the in-place word the object kept"),
+            ("fold_missed", "check 8",
+             "lack the in-place word the object kept"),
         ]
         radio_cases = [
             {"name": "radio_link", "radio_link": "s3"},
@@ -33667,8 +33979,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
              "expect_text": text,
              # The dead-code name is reported by the link without
              # --gc-sections alone: the link with it must pass.
-             "expect_absent": ("the link leaves names undefined"
-                               if which == "undefined_dead" else None)}
+             "expect_absent": {
+                 "undefined_dead": "the link leaves names undefined",
+                 # The fold that skips libphy is the check's own, so the
+                 # files are the ones it holds them to.
+                 "fold_missed": "check 6: "}.get(which)}
             for which, check, text in radio_fixtures
         ]
         radio_cases += [

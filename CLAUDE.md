@@ -466,8 +466,16 @@ cannot be fetched (no network, an empty cache) is refused by name and address,
 never skipped. Each of those refusals has a runner case (`espressif_*`) that
 builds its directories under its own scratch directory and serves or withholds
 the files from a local port, so none reaches the network. The runner links
-`.espressif` at the tree's root to the directory when a radio case runs, and
-only then.
+`.espressif` at the tree's root when a radio case runs, and only then, to a
+second directory made from the pinned one that holds every pinned file with
+the archives folded (`espressif.fold_archive`). The archives are GCC-built:
+their `R_XTENSA_32` relocations keep the offset in the relocated word, GNU ld
+adds it (`bfd/elf32-xtensa.c`, `elf_xtensa_relocate_section` moves it into the
+addend first) and Espressif's `ld.lld` does not read it, so the fold moves each
+word into its addend ahead of the link and nothing else changes: an archive
+keeps its length, member offsets and symbol table. `espressif_fold` holds the
+fold three ways, `espressif_fold_refused` each input it refuses and
+`espressif_fold_mutant_*` a wrong fold the first must refuse.
 
 **The radio link.** `radio_link` and `radio_link_r8` build
 `drivers/svc-radio-esp32s3` through the image builder at scratch addresses (a
@@ -478,10 +486,13 @@ of names the libraries must supply), the ROM scripts by kind (exactly the
 default six; plain assignments hold in the ELF; `PROVIDE`d names hold unless
 the package lists them), every object windowed, the ELF's four sections with
 the libraries' RAM-code, wlog strings and `.dram1` data inside them, the sizes,
-the pin, and the table members ESP-IDF leaves NULL staying NULL. Each check
-has a case that must refuse one slip (`radio_link_mutant_*`, over
-`tests/radio-link/`). The cases boot nothing and need the pin's files, so a
-run without them fails by name.
+the pin and the folded files the link reads, the table members ESP-IDF leaves
+NULL staying NULL, and the in-place words: each `R_XTENSA_32` word of a kept
+member, read off the pinned archives, holds the address GNU ld would put there
+(the symbol, plus the addend, plus the word the object kept in place; a merged
+string by the bytes it points at). Each check has a case that must refuse one
+slip (`radio_link_mutant_*`, over `tests/radio-link/`). The cases boot nothing
+and need the pin's files, so a run without them fails by name.
 
 `make sos-smoke-esp32s3` is the ESP32-S3 board smoke. It is gating: the server
 runs it after `sos-test`, it needs the Espressif toolchain

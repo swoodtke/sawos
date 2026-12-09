@@ -3,9 +3,9 @@
 
 `drivers/svc-radio-esp32s3` links Espressif's Wi-Fi, PHY, coexistence and BLE
 archives windowed, behind stubs, against the mask ROM's linker scripts. What
-that link has to hold is stated here as six checks over the link's inputs and
-its ELF, and `check` runs them all and answers the report it prints and the
-findings that failed:
+that link has to hold is stated here as eight checks over the link's inputs
+and its ELF, and `check` runs them all and answers the report it prints and
+the findings that failed:
 
   1. nothing undefined, with a floor (and the install of the ROM's character
      output the first call of the entry unit): the link, made again here,
@@ -24,13 +24,20 @@ findings that failed:
      `.data` and `.bss`, and the libraries' RAM-code, wlog strings and
      `.dram1` data are inside the first three;
   5. sizes, printed;
-  6. the pin: every file `espressif.pin` names matches its SHA-256, and every
-     linked archive and script is one of them;
+  6. the pin: every file `espressif.pin` names matches its SHA-256; the
+     directory the link reads (`.espressif`) holds each of them as
+     `espressif.derive` makes it, the archives folded, and every linked
+     archive and script is a file of it;
   7. the tables: each member ESP-IDF leaves NULL is NULL in the linked table,
      since a library may test it and a stub would make it present; every
      other function member holds the address of the entry its name gives
      (`radio_wifi_semphr_take` for the Wi-Fi table's `_semphr_take`), and the
-     report counts the entries that are the adapter's own against the stubs.
+     report counts the entries that are the adapter's own against the stubs;
+  8. the in-place words: the archives are GCC-built, and their
+     `R_XTENSA_32` relocations keep an offset in the relocated word, which GNU
+     ld adds and `ld.lld` does not read. Read off the pinned archives, each
+     such word the link kept holds the address GNU ld would put there: the
+     symbol's, plus the addend, plus the word in place (`inplace_words`).
 
 ENTRY POINTS: `check` runs the checks; `link` is the linker call they share,
 which the mutants of the runner's cases use to link a modified input set;
@@ -115,7 +122,11 @@ class Inputs:
     fixtures use; `tables_c` the source of the adapter tables, whose struct
     layouts say where each member is, and `table_patch` a (table, member,
     value) triple that sets a member of the linked table, for the fixtures;
-    `pin_root` the directory the pin is read from, the tree's by default.
+    `pin_root` the directory the pin is read from, the tree's by default;
+    `linked` the directory the link reads the pinned files from, each as
+    `espressif.derive` makes it (`espressif` itself when None); `fold` the
+    function that made them (`espressif.folded` when None), which only the
+    runner's fixtures change.
     Every object of `objects` was built by LLVM: the archives
     are the GCC-built inputs.
     """
@@ -123,7 +134,7 @@ class Inputs:
     def __init__(self, package, script, objects, archives, espressif_dir,
                  scratch, bindir, provide_overrides, entries, floor,
                  elf=None, limits=(0, 0), elf_patch=None, tables_c=None,
-                 table_patch=None, pin_root=None):
+                 table_patch=None, pin_root=None, linked=None, fold=None):
         self.package = package
         self.script = script
         self.objects = list(objects)
@@ -140,13 +151,16 @@ class Inputs:
         self.tables_c = tables_c
         self.table_patch = table_patch
         self.pin_root = pin_root
+        self.linked = linked
+        self.fold = fold
 
     def copy(self, **changes):
         new = Inputs(self.package, self.script, self.objects, self.archives,
                      self.espressif, self.scratch, self.bindir,
                      self.provide_overrides, self.entries, self.floor,
                      self.elf, self.limits, self.elf_patch,
-                     self.tables_c, self.table_patch, self.pin_root)
+                     self.tables_c, self.table_patch, self.pin_root,
+                     self.linked, self.fold)
         for key, value in changes.items():
             setattr(new, key, value)
         return new
@@ -379,6 +393,226 @@ def archive_defined(inputs, archive):
     return names
 
 
+# ---- the in-place words ------------------------------------------------------
+
+SHF_ALLOC = 2
+SHF_MERGE = 0x10
+SHF_STRINGS = 0x20
+SHT_SYMTAB = 2
+SHT_RELA = 4
+SHT_NOBITS = 8
+STT_SECTION = 3
+STB_LOCAL = 0
+STB_WEAK = 2
+SHN_UNDEF = 0
+SHN_ABS = 0xFFF1
+R_XTENSA_32 = 1
+WORD = 0xFFFF_FFFF
+
+
+def _object(data):
+    """(sections, symbols) of the 32-bit little-endian object `data`:
+    sections as dicts (name, type, flags, off, size, link, info, entsize),
+    symbols as (name, value, info, shndx)."""
+    shoff, = struct.unpack_from("<I", data, 0x20)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x2e)
+    raw = [struct.unpack_from("<10I", data, shoff + shentsize * i)
+           for i in range(shnum)]
+    names = raw[shstrndx][4]
+    sections = []
+    for name, kind, flags, _addr, off, size, link, info, _align, entsize in raw:
+        end = data.index(b"\0", names + name)
+        sections.append(dict(name=data[names + name:end].decode(), type=kind,
+                             flags=flags, off=off, size=size, link=link,
+                             info=info, entsize=entsize))
+    symbols = []
+    for section in sections:
+        if section["type"] != SHT_SYMTAB:
+            continue
+        strings = sections[section["link"]]["off"]
+        for at in range(section["off"], section["off"] + section["size"], 16):
+            name, value, _size, info, _other, shndx = struct.unpack_from(
+                "<IIIBBH", data, at)
+            end = data.index(b"\0", strings + name)
+            symbols.append((data[strings + name:end].decode(), value, info,
+                            shndx))
+    return sections, symbols
+
+
+def _elf_globals(data):
+    """The defined global and weak symbols of the linked ELF, name to value
+    (absolute ones included)."""
+    _sections, symbols = _object(data)
+    return {name: value for name, value, info, shndx in symbols
+            if name and shndx != SHN_UNDEF and info >> 4 != STB_LOCAL
+            and info & 0xF != STT_SECTION}
+
+
+def _input_placement(map_path, package):
+    """The address of every input section the link's map lists, as
+    {(archive path, member, section name): [addresses in the map's order]}."""
+    placed = {}
+    pattern = re.compile(r"^\s*([0-9a-f]+)\s+[0-9a-f]+\s+[0-9a-f]+\s+\d+\s+"
+                         r"(\S+?)\(([^()\s]+)\):\((\S+)\)\s*$")
+    for line in open(map_path, encoding="utf-8", errors="replace"):
+        m = pattern.match(line)
+        if m:
+            archive = os.path.realpath(os.path.join(package, m.group(2)))
+            placed.setdefault((archive, m.group(3), m.group(4)), []).append(
+                int(m.group(1), 16))
+    return placed
+
+
+def inplace_words(inputs, elf, map_path, pin):
+    """Check 8: every `R_XTENSA_32` word the linked archives' relocations
+    put in the ELF is what GNU ld would put there: the symbol's address plus
+    the relocation's addend plus the word the object kept in place, which
+    `ld.lld` does not read. Answers (a report line, findings).
+
+    The expectation is made from the pinned archives, whatever the link was
+    given: for each member the link kept, each relocation of an allocated
+    section the map places is looked up in the ELF. A symbol is its address
+    in the ELF, a section symbol the section's placed address, and a section
+    of merged strings or constants (which the linker places by content) is
+    compared by the bytes the word points at."""
+    with open(elf, "rb") as f:
+        data = f.read()
+    out_sections = elf_sections(data)
+    globals_ = _elf_globals(data)
+    placed = _input_placement(map_path, inputs.package)
+
+    def locate(address):
+        for _n, kind, flags, addr, off, size in out_sections:
+            if kind == 1 and flags & SHF_ALLOC \
+                    and addr <= address < addr + size:
+                return off + address - addr
+        return None
+
+    def read_word(address):
+        start = locate(address)
+        return None if start is None else struct.unpack_from("<I", data,
+                                                             start)[0]
+
+    def read_bytes(address, count=None):
+        """`count` bytes at `address`, or up to and with the NUL."""
+        start = locate(address)
+        if start is None:
+            return None
+        if count is not None:
+            return data[start:start + count]
+        return data[start:data.index(b"\0", start) + 1]
+
+    pinned = {os.path.basename(path): os.path.join(inputs.espressif, name,
+                                                   path)
+              for name, path, _sha, _size in pin.files if path.endswith(".a")}
+    held = dropped = other = unplaced = 0
+    examples = []
+    for archive in inputs.archives:
+        source = pinned.get(os.path.basename(archive))
+        if source is None:
+            continue
+        key = os.path.realpath(archive)
+        for member, body in archive_members(source):
+            if body[:4] != b"\x7fELF":
+                continue
+            sections, symbols = _object(body)
+            seen = {}
+            address_of = {}
+            for index, section in enumerate(sections):
+                count = seen.get(section["name"], 0)
+                seen[section["name"]] = count + 1
+                where = placed.get((key, member, section["name"]), [])
+                if count < len(where):
+                    address_of[index] = where[count]
+            for section in sections:
+                if section["type"] != SHT_RELA:
+                    continue
+                target = sections[section["info"]]
+                base = address_of.get(section["info"])
+                if not target["flags"] & SHF_ALLOC \
+                        or target["type"] == SHT_NOBITS:
+                    continue
+                for at in range(section["off"],
+                                section["off"] + section["size"] - 11, 12):
+                    offset, info, addend = struct.unpack_from("<IIi", body, at)
+                    if info & 0xFF != R_XTENSA_32:
+                        continue
+                    if base is None:
+                        unplaced += 1
+                        continue
+                    kept, = struct.unpack_from("<I", body,
+                                               target["off"] + offset)
+                    total = (addend + kept) & WORD
+                    name, value, sinfo, shndx = symbols[info >> 8]
+                    got = read_word(base + offset)
+                    expected = None
+                    lacks = False
+                    if sinfo & 0xF == STT_SECTION \
+                            and sections[shndx]["flags"] & SHF_MERGE:
+                        home = sections[shndx]
+
+                        def piece(at):
+                            start = home["off"] + at
+                            if home["flags"] & SHF_STRINGS:
+                                return body[start:body.index(b"\0", start) + 1]
+                            return body[start:start + home["entsize"]]
+
+                        if home["flags"] & SHF_STRINGS:
+                            have = None if got is None else read_bytes(got)
+                        else:
+                            have = (None if got is None
+                                    else read_bytes(got, home["entsize"]))
+                        ok = have == piece(total)
+                        lacks = kept != 0 and have == piece(addend & WORD)
+                    else:
+                        if sinfo & 0xF == STT_SECTION:
+                            at_base = address_of.get(shndx)
+                            expected = (None if at_base is None
+                                        else at_base + total)
+                        elif shndx == SHN_ABS:
+                            expected = value + total
+                        elif shndx == SHN_UNDEF or sinfo >> 4 != STB_LOCAL:
+                            if name in globals_:
+                                expected = globals_[name] + total
+                            elif sinfo >> 4 == STB_WEAK:
+                                expected = total
+                        else:
+                            at_base = address_of.get(shndx)
+                            expected = (None if at_base is None
+                                        else at_base + value + total)
+                        if expected is None:
+                            unplaced += 1
+                            continue
+                        expected &= WORD
+                        ok = got == expected
+                    if ok:
+                        held += 1
+                        continue
+                    if lacks or (expected is not None
+                                 and got == (expected - kept) & WORD):
+                        dropped += 1
+                    else:
+                        other += 1
+                    if len(examples) < 4:
+                        examples.append(
+                            f"{os.path.basename(archive)}({member}) "
+                            f"{target['name']}+{offset:#x}: the word is "
+                            + ("unreadable" if got is None else f"{got:#x}")
+                            + (f", not {expected:#x}" if expected is not None
+                               else ", not the string it names")
+                            + (f" (the in-place {kept:#x} was not added)"
+                               if kept else ""))
+    findings = []
+    if dropped or other:
+        findings.append(
+            f"{dropped} relocated words lack the in-place word the object "
+            f"kept (which `ld.lld` does not read), and {other} others differ "
+            "from GNU ld's: " + "; ".join(examples))
+    return (f"in-place words: {held} relocated words equal GNU ld's, "
+            f"{unplaced} in sections or against symbols the link did not "
+            "keep"), findings
+
+
 # ---- the checks -------------------------------------------------------------
 
 def check(inputs):
@@ -598,7 +832,9 @@ def check(inputs):
                  f"{size.get('.data', 0)}, .bss {size.get('.bss', 0)})"
                  + (f"; slot {slot}, region {region}" if slot else ""))
 
-    # 6. The pin.
+    # 6. The pin, and the files the link reads: the pinned ones, and the
+    # directory the link reads them from, which holds each as `espressif.derive`
+    # makes it.
     if pin is not None:
         try:
             espressif.verify(inputs.espressif, pin)
@@ -606,14 +842,35 @@ def check(inputs):
                          f"{espressif.PIN_FILE}")
         except espressif.EspressifError as e:
             fail(6, str(e))
+        else:
+            linked = inputs.linked or inputs.espressif
+            try:
+                espressif.verify_linked(linked, inputs.espressif, pin,
+                                        inputs.fold or espressif.folded)
+                lines.append(f"linked files: {len(pin.files)} are the pinned "
+                             "ones, the archives folded")
+            except espressif.EspressifError as e:
+                fail(6, str(e))
         for path in inputs.archives + scripts:
             real = os.path.realpath(path)
             if os.path.basename(path) in ROM_SCRIPTS \
                     or path.endswith(".a"):
-                if not real.startswith(os.path.realpath(inputs.espressif)
-                                       + os.sep):
-                    fail(6, f"{path} is linked from outside "
-                            f"{inputs.espressif}")
+                home = os.path.realpath(inputs.linked or inputs.espressif)
+                if not real.startswith(home + os.sep):
+                    fail(6, f"{path} is linked from outside {home}")
+
+    # 8. The in-place words.
+    if pin is not None:
+        try:
+            line, wrong = inplace_words(
+                inputs, elf, os.path.join(inputs.scratch, "radio.map"), pin)
+        except (OSError, ValueError, struct.error, espressif.EspressifError) \
+                as e:
+            fail(8, f"the check could not read the link: {e}")
+        else:
+            lines.append(line)
+            for text in wrong:
+                fail(8, text)
 
     # 7. The tables: the members IDF leaves NULL are NULL, and every other
     # entry is the one its name gives.
