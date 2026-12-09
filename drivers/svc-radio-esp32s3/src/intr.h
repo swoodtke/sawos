@@ -93,11 +93,37 @@ uint32_t radio_intr_bound(void);
 const char *radio_intr_name(uint32_t slot);
 int radio_intr_is_bound(uint32_t slot);
 uint32_t radio_intr_fires(uint32_t slot);
+uint32_t radio_intr_fires_total(void);
 uint32_t radio_intr_worst_ns(uint32_t slot);
 int radio_intr_handler_set(uint32_t slot);
 uint32_t radio_intr_refused(void);
 uint32_t radio_intr_claimed(uint32_t slot);
 uint32_t radio_intr_ran(uint32_t slot);
+
+// The storm guard: a line that fires more than `RADIO_STORM_FIRES` times in
+// `RADIO_STORM_WINDOW_NS` is held and told (`radio: storm on LINE: N fires in U
+// us, handler H`). A test sets other numbers (0 restores the defaults). The
+// fires of an interrupt thread's claim are also checked against the section's
+// length (`RADIO_SECTION_LIMIT_MS`) and the line's first fire is written out.
+#define RADIO_STORM_FIRES 40u
+#define RADIO_STORM_WINDOW_NS 10000000ull
+#define RADIO_SECTION_LIMIT_MS 50u
+void radio_intr_set_storm(uint32_t fires, uint64_t window_ns);
+// How many times a slot has been held for a storm, the fires in the window
+// that last did it, and the handler it was running.
+uint32_t radio_intr_storms(uint32_t slot);
+uint32_t radio_intr_storm_fires(uint32_t slot);
+uintptr_t radio_intr_storm_handler(uint32_t slot);
+
+// The history of what the libraries did to the lines, for the dump: every
+// route (`_set_intr`), handler (`_set_isr`), mask (`_ints_on`, `_ints_off`) and
+// BLE allocation, enable and disable, with when, the last `RADIO_INTR_HISTORY`
+// of them, and for each line the adapter's state of it: its source and number,
+// whether it is on, whether a handler is registered for it, and its counts.
+// One line each, written as lines of the ring.
+#define RADIO_INTR_HISTORY 32u
+void radio_intr_dump(void);
+uint32_t radio_intr_history_count(void);
 
 // Forget every registration and count, and switch every line off: a test begins
 // a round clean.

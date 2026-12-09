@@ -160,6 +160,7 @@ static int check(uint32_t id, const char *key, int mode, struct handle **out) {
 
 int radio_wifi_nvs_open(const char *name, unsigned int mode,
                         uint32_t *out_handle) {
+    RADIO_ENTRY();
     if (name == NULL || out_handle == NULL) {
         return ERR_INVALID_ARG;
     }
@@ -217,6 +218,7 @@ int radio_wifi_nvs_open(const char *name, unsigned int mode,
 }
 
 void radio_wifi_nvs_close(uint32_t id) {
+    RADIO_ENTRY();
     radio_cs_enter();
     struct handle *h = find_handle(id);
     if (h != NULL) {
@@ -226,6 +228,7 @@ void radio_wifi_nvs_close(uint32_t id) {
 }
 
 int radio_wifi_nvs_commit(uint32_t id) {
+    RADIO_ENTRY();
     radio_cs_enter();
     struct handle *h = find_handle(id);
     radio_cs_leave();
@@ -296,10 +299,12 @@ static int get_scalar(uint32_t id, const char *key, uint8_t type,
 }
 
 int radio_wifi_nvs_set_i8(uint32_t id, const char *key, int8_t value) {
+    RADIO_ENTRY();
     return set_scalar(id, key, TYPE_I8, (uint32_t)(uint8_t)value);
 }
 
 int radio_wifi_nvs_get_i8(uint32_t id, const char *key, int8_t *out) {
+    RADIO_ENTRY();
     uint32_t value = 0;
     int code = out == NULL ? ERR_INVALID_ARG
                            : get_scalar(id, key, TYPE_I8, &value);
@@ -310,10 +315,12 @@ int radio_wifi_nvs_get_i8(uint32_t id, const char *key, int8_t *out) {
 }
 
 int radio_wifi_nvs_set_u8(uint32_t id, const char *key, uint8_t value) {
+    RADIO_ENTRY();
     return set_scalar(id, key, TYPE_U8, value);
 }
 
 int radio_wifi_nvs_get_u8(uint32_t id, const char *key, uint8_t *out) {
+    RADIO_ENTRY();
     uint32_t value = 0;
     int code = out == NULL ? ERR_INVALID_ARG
                            : get_scalar(id, key, TYPE_U8, &value);
@@ -324,10 +331,12 @@ int radio_wifi_nvs_get_u8(uint32_t id, const char *key, uint8_t *out) {
 }
 
 int radio_wifi_nvs_set_u16(uint32_t id, const char *key, uint16_t value) {
+    RADIO_ENTRY();
     return set_scalar(id, key, TYPE_U16, value);
 }
 
 int radio_wifi_nvs_get_u16(uint32_t id, const char *key, uint16_t *out) {
+    RADIO_ENTRY();
     uint32_t value = 0;
     int code = out == NULL ? ERR_INVALID_ARG
                            : get_scalar(id, key, TYPE_U16, &value);
@@ -339,6 +348,7 @@ int radio_wifi_nvs_get_u16(uint32_t id, const char *key, uint16_t *out) {
 
 int radio_wifi_nvs_set_blob(uint32_t id, const char *key, const void *value,
                             size_t length) {
+    RADIO_ENTRY();
     if (value == NULL) {
         return ERR_INVALID_ARG;
     }
@@ -400,6 +410,7 @@ int radio_wifi_nvs_set_blob(uint32_t id, const char *key, const void *value,
 
 int radio_wifi_nvs_get_blob(uint32_t id, const char *key, void *out,
                             size_t *length) {
+    RADIO_ENTRY();
     radio_cs_enter();
     struct handle *h;
     int code = check(id, key, READING, &h);
@@ -427,6 +438,7 @@ int radio_wifi_nvs_get_blob(uint32_t id, const char *key, void *out,
 }
 
 int radio_wifi_nvs_erase_key(uint32_t id, const char *key) {
+    RADIO_ENTRY();
     radio_cs_enter();
     struct handle *h;
     int code = check(id, key, ERASING, &h);

@@ -349,9 +349,19 @@ RADIO_RTOS_LINES = [
     "SOS radiortos: ring: line one, drained to the console\n"
     "SOS radiortos: ring: line two\n",
     "SOS radiortos: log ring: ok\n",
+    "SOS radiortos: wifi events: ok\n",
+    "SOS radiortos: scan lines: ok\n",
+    "SOS radiortos: wifi entries: ok\n",
+    "SOS radiortos: coexistence: ok\n",
+    "SOS radiortos: kernel objects: ok\n",
+    "SOS radiortos: where: ok\n",
+    "SOS radiortos: guards: ok\n",
+    "SOS radiortos: dead stacks: ok\n",
+    "SOS radiortos: section traps: ok\n",
     "SOS radiortos: interrupt lines: Wi-Fi: ok\n",
     "SOS radiortos: interrupt lines: BT over Wi-Fi: ok\n",
     "SOS radiortos: interrupt lines: BLE: ok\n",
+    "SOS radiortos: sections held no kernel call: ok\n",
     "SOS radiortos: done\n",
 ]
 # The radio's bring-up (`drivers/svc-radio-esp32s3/src/bringup.c`, board stage
@@ -384,23 +394,25 @@ def _radio_rom_word_lines(when, differ=None):
 RADIO_PHY_REGISTER_LINE = "radio: phy: the library's calibration begins\n"
 
 
-def _radio_bringup_lines(version_line, phy_log, differ=None):
+def _radio_bringup_lines(version_line, phy_log, differ=None, board="B3",
+                         what="bring-up"):
     """What `radio_bringup` prints, in order, to the point a calibration of
     the PHY library begins: `version_line` is the text the library's version
     makes in the line the ported enable prints, and `phy_log` the library's
     own lines between the start and the end. `differ` is a ROM word that reads
     wrong. The numbers a run decides (the first enable's time, the arenas'
-    marks, the sections' lengths) are matched by their words."""
+    marks, the sections' lengths) are matched by their words. `board` is the
+    board stage's name and `what` the noun of its first line."""
     return [
-        "radio: B3: bring-up begins\n",
-        "radio: B3 stage 1: the ROM's delay rate\n",
+        f"radio: {board}: {what} begins\n",
+        f"radio: {board} stage 1: the ROM's delay rate\n",
         "radio: rom delay rate: s_ticks_per_us=240, ets_get_cpu_frequency=240 "
         "(the image's clock is 240 MHz)\n",
-        "radio: B3 stage 2: the base MAC\n",
+        f"radio: {board} stage 2: the base MAC\n",
         "radio: mac 52:54:00:12:34:56\n",
-        "radio: B3 stage 3: the ROM's data words, before the PHY\n",
+        f"radio: {board} stage 3: the ROM's data words, before the PHY\n",
         *_radio_rom_word_lines("before", differ),
-        "radio: B3 stage 4: the PHY enabled, with a full calibration\n",
+        f"radio: {board} stage 4: the PHY enabled, with a full calibration\n",
         "radio: phy: modem clock on\n",
         version_line,
         "radio: phy: full calibration begins\n",
@@ -461,6 +473,19 @@ RADIO_BRINGUP_LINES = [
     *_radio_bringup_lines(
         f"phy_init: phy_version {RADIO_PHY_LIB_VERSION}\n", []),
 ]
+# The scan's image (`radio_scan`) runs the same stages to the same point under
+# the name of board stage B4, and on the part goes on to start Wi-Fi.
+RADIO_SCAN_LINES = [
+    "radio: credentials stub\n",
+    *_radio_bringup_lines(
+        f"phy_init: phy_version {RADIO_PHY_LIB_VERSION}\n", [],
+        board="B4", what="scan"),
+]
+# What the scan's run does only after the PHY's calibration returns: no line of
+# it may be on the emulator's console.
+RADIO_SCAN_ABSENT = [*RADIO_BRINGUP_ABSENT, "radio: wifi:",
+                     "radio: B4 stage 7", "radio: B4 network:",
+                     "radio: B4 scan done"]
 
 # The radio's PHY bring-up on the gate and windowed (`tests/radio-phy`), with
 # the PHY library stood in for by a program that names itself in its version
@@ -470,12 +495,23 @@ RADIO_PHY_LINES = [
     "SOS radiophy: format: ok\n",
     "SOS radiophy: print: ok\n",
     "SOS radiophy: clock: ok\n",
+    "SOS radiophy: domain: ok\n",
+    "SOS radiophy: sysclk: ok\n",
     "SOS radiophy: say: ok\n",
     *_radio_bringup_lines(f"phy_init: phy_version {RADIO_PHY_VERSION}\n",
                           ["phy: cal: mode 2, init data 5050\n"]),
     *_radio_bringup_after(RADIO_PHY_VERSION),
     "SOS radiophy: bring-up: ok\n",
     "SOS radiophy: phy: ok\n",
+    "SOS radiophy: wifi up: ok\n",
+    "SOS radiophy: wifi scan: ok\n",
+    "SOS radiophy: wifi down: ok\n",
+    "SOS radiophy: wifi guard: ok\n",
+    "SOS radiophy: wifi ie: ok\n",
+    "SOS radiophy: wifi run: ok\n",
+    "SOS radiophy: wifi watchdog: ok\n",
+    "SOS radiophy: wifi stall: ok\n",
+    "SOS radiophy: wifi sections: ok\n",
     "SOS radiophy: done\n",
 ]
 # Nothing failed, and the bring-up's line that was made longer than its
@@ -512,11 +548,11 @@ def _radio_memory_stops():
     address is a regular expression) and the fault that ends the process."""
     stops = [
         ("free_nothing", "freeing a pointer that is no block",
-         r"radio: block [0-9a-f]+ is not one the adapter allocated\n"
+         r"radio: block [0-9a-f]+ is not one the adapter allocated \(in [^)\n]*\)\n"
          r"radio: a free or realloc of a block the adapter did not "
          r"allocate\n"),
         ("double_free", "freeing a block twice",
-         r"radio: block [0-9a-f]+ was freed already\n"
+         r"radio: block [0-9a-f]+ was freed already \(in [^)\n]*\)\n"
          r"radio: a free or realloc of a block already freed\n"),
         ("no_country", "asking for a country that was never set",
          r"radio: the country was never set: nothing is left at a library "
@@ -527,7 +563,7 @@ def _radio_memory_stops():
          r"radio: a random number was refused, and the library cannot be "
          r"told\n"),
         ("realloc_nothing", "reallocating a pointer that is no block",
-         r"radio: block [0-9a-f]+ is not one the adapter allocated\n"
+         r"radio: block [0-9a-f]+ is not one the adapter allocated \(in [^)\n]*\)\n"
          r"radio: a free or realloc of a block the adapter did not "
          r"allocate\n"),
         ("rand_in_section",
@@ -544,6 +580,10 @@ def _radio_memory_stops():
          r"radio: the kernel's generator has no seed yet, and a random "
          r"number was asked for inside a critical section, where the radio "
          r"cannot wait for it\n"),
+        ("outside_block", "a block outside the arena",
+         r"radio: a block of [0-9]+ bytes at 0x[0-9a-f]+, returned to "
+         r"radio_wifi_malloc_internal, is outside the internal arena "
+         r"\(0x[0-9a-f]+ to 0x[0-9a-f]+\)\n"),
         ("mac_unread", "a MAC address before the eFuse window was read",
          r"radio: the base MAC was asked for before the eFuse window was "
          r"read\n"),
@@ -25765,6 +25805,10 @@ def _built_from_files(arch, name):
     return None
 
 
+# A line `sosimage build` prints for each pool it placed.
+PLACED_POOL = re.compile(r"^pool (\S+) region=(0x[0-9a-f]+)\+(0x[0-9a-f]+)",
+                         re.M)
+
 # The line `sosimage build` prints for a root whose region follows its need.
 PLACED_ROOT = re.compile(r"^root region=(0x[0-9a-f]+)\+(0x[0-9a-f]+)$", re.M)
 
@@ -25788,10 +25832,25 @@ def _check_root_region(case, arch, printed):
         raise ToolError(f"{name}: root's region is {hex(base)}+{hex(length)}, "
                         f"not shorter than the HAL's {hex(fixed_base)}+"
                         f"{hex(fixed_len)}")
+    # The first process begins where root's region ends, or, in a case with
+    # `expect_gap` (the radio's guard's gap, `unused = true`), the gap does
+    # and the process begins where the gap ends: the gap is no part of root's
+    # region, so the radio's guard watches memory nobody writes.
+    first_at = base + length
+    if case.get("expect_gap"):
+        gap = PLACED_POOL.search(printed)
+        if not gap or gap.group(1) != "gap" or \
+                int(gap.group(2), 16) != first_at or \
+                int(gap.group(3), 16) != 0x1000:
+            raise ToolError(f"{name}: the pool `gap` does not lie directly "
+                            f"after root's region, {hex(first_at)}, with "
+                            f"4 KiB:\n{printed}")
+        first_at = int(gap.group(2), 16) + int(gap.group(3), 16)
     first = PLACED_PROCESS.search(printed)
-    if not first or int(first.group(2), 16) != base + length:
+    if not first or int(first.group(2), 16) != first_at:
         raise ToolError(f"{name}: the first process does not begin where "
-                        f"root's region ends, {hex(base + length)}:\n{printed}")
+                        f"the memory before it ends, {hex(first_at)}:\n"
+                        f"{printed}")
 
 
 def _build_image_file(packager, profile, arch, case, env, board=False):
@@ -25831,13 +25890,6 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
     if src and os.path.realpath(src) != os.path.realpath(
             os.path.join(KERNEL_DIR, "main.saw")):
         env = dict(env, SOSIMAGE_KERNEL=os.path.relpath(src, REPO_ROOT))
-    if case.get("no_oz"):
-        # The builder holds `SAWC` to each process's own optimization, `-Oz`
-        # unless its declaration says `oz = false`, whatever `-Oz` the
-        # environment carries, so a case whose `SAWC` has none shows that: a
-        # process built at the compiler's default level overruns the stack
-        # the board gives it.
-        env = dict(env, SAWC=tc().sawc_env_value())
     printed = _run_sosimage(packager, [
         "flash" if board else "build", profile, REPO_ROOT, REPO_ROOT,
         description, out], env=env)
@@ -27303,6 +27355,16 @@ RADIO_FIXTURES = os.path.join(TESTS_DIR, "radio-link")
 RADIO_CONFIG = os.path.join(RADIO_PKG, "config", "canada.saw")
 # Its `wificred` when the build has no credentials: the stub.
 RADIO_STUB = os.path.join(RADIO_PKG, "config", "stub.saw")
+# Its `radiostage`: what the radio runs. The default is the PHY's bring-up
+# (board stage B3); `scan.saw` is the scan (B4), and `radio-stage/` holds the
+# files the build must refuse.
+RADIO_STAGE = os.path.join(RADIO_PKG, "config", "bringup.saw")
+RADIO_STAGE_SCAN = os.path.join(RADIO_PKG, "config", "scan.saw")
+RADIO_STAGE_FIXTURES = os.path.join(TESTS_DIR, "radio-stage")
+RADIO_STAGE_REFUSALS = [
+    ("stage_unknown",
+     "radiostage.STAGE is neither 3 (the bring-up) nor 4 (the scan)"),
+]
 # `radioconfig` files that the radio's build must refuse, each with the text
 # of its refusal: the key's own check in `src/main.saw`, or the missing name.
 RADIO_CONFIG_FIXTURES = os.path.join(TESTS_DIR, "radio-config")
@@ -27844,15 +27906,11 @@ def _radio_built(packager, profile, clang, lld, board_build, board):
         stack=STACK_LEN, slot=RADIO_SLOT,
         stagger={"index": 0, "processes": 1},
         inputs=[{"name": "radioconfig", "path": RADIO_CONFIG},
-                {"name": "wificred", "path": RADIO_STUB}])
+                {"name": "wificred", "path": RADIO_STUB},
+                {"name": "radiostage", "path": RADIO_STAGE}])
     path = os.path.join(out, f"{role}.process.json")
     _write_json(path, description)
-    # The radio's Saw is built without `-Oz`: Blade puts each
-    # `[native.<triple>]` table to the compiler as `sawc tools --target`, which
-    # `SAWC`'s trailing `-Oz` (the runner's value for every other package)
-    # makes fail, so this build takes the compiler alone.
     env = _blade_env(clang, lld)
-    env["SAWC"] = tc().sawc_env_value()
     try:
         _run_sosimage(packager, ["package", profile, path], env=env)
         with open(os.path.join(RADIO_PKG, "Saw.toml"), "rb") as f:
@@ -27889,9 +27947,12 @@ def _radio_built(packager, profile, clang, lld, board_build, board):
     return built
 
 
-def _radio_config_refused(packager, profile, clang, lld, name, path):
+def _radio_config_refused(packager, profile, clang, lld, name, path,
+                          stage=None):
     """Build the radio package as the process `radio-config-NAME` with
-    `radioconfig` the file at `path`, which must be refused: answers the
+    `radioconfig` the file at `path` (or, when `stage` is given, with
+    `radiostage` that file and `radioconfig` the Canadian one), which must be
+    refused: answers the
     builder's message, or None when the package built. The build goes where
     the radio's own does, one at a time (Blade writes its lock beside the
     manifest), under a role of its own, so it leaves the radio's image alone."""
@@ -27905,11 +27966,12 @@ def _radio_config_refused(packager, profile, clang, lld, name, path):
                              "len": RADIO_REGION_LEN},
             stack=STACK_LEN, slot=RADIO_SLOT,
             stagger={"index": 0, "processes": 1},
-            inputs=[{"name": "radioconfig", "path": path},
-                    {"name": "wificred", "path": RADIO_STUB}])
+            inputs=[{"name": "radioconfig",
+                     "path": RADIO_CONFIG if stage else path},
+                    {"name": "wificred", "path": RADIO_STUB},
+                    {"name": "radiostage", "path": stage or RADIO_STAGE}])
         _write_json(os.path.join(out, f"{role}.process.json"), description)
         env = _blade_env(clang, lld)
-        env["SAWC"] = tc().sawc_env_value()
         try:
             _run_sosimage(packager, ["package", profile,
                                      os.path.join(out, f"{role}.process.json")],
@@ -27944,11 +28006,11 @@ def _radio_env_build(packager, profile, clang, lld, name, variables):
             stack=STACK_LEN, slot=RADIO_SLOT,
             stagger={"index": 0, "processes": 1},
             inputs=[{"name": "radioconfig", "path": RADIO_CONFIG},
-                    {"name": "wificred", "path": RADIO_STUB, "env": "wifi"}])
+                    {"name": "wificred", "path": RADIO_STUB, "env": "wifi"},
+                    {"name": "radiostage", "path": RADIO_STAGE}])
         path = os.path.join(out, f"{role}.process.json")
         _write_json(path, description)
         env = _blade_env(clang, lld)
-        env["SAWC"] = tc().sawc_env_value()
         env["SAWC_CACHE_DIR"] = cache
         env.update(variables)
         shutil.rmtree(os.path.join(out, f"{role}.inputs"), ignore_errors=True)
@@ -27998,10 +28060,13 @@ def _radio_env_build(packager, profile, clang, lld, name, variables):
             data = fh.read()
         if any(x.encode() in data for x in secrets):
             return "the radio's ELF holds a secret, which nothing reads yet"
-        for line in (b"radio: credentials configured",
-                     b"radio: credentials stub"):
-            if line not in data:
-                return f"the radio's ELF lacks {line.decode()!r}"
+        # The radio is built at -Oz, so only the line of the branch this
+        # build takes survives: the configured one when the environment gave
+        # credentials, the stub's otherwise.
+        line = (b"radio: credentials configured" if secrets
+                else b"radio: credentials stub")
+        if line not in data:
+            return f"the radio's ELF lacks {line.decode()!r}"
         return None
 
 
@@ -33901,9 +33966,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # (`<image>_r8.toml`, the S3's with its board changed): the UART driver
     # claims the console and serves a client's lines, and the console service
     # prints through the kernel's. The kernel is the shipping one, so each
-    # asserts the PSRAM's line after the banner. Each is built under a `SAWC`
-    # with no `-Oz` (`no_oz`), as an image with the radio in it is: the
-    # servers are still built for size, or their stack overruns.
+    # asserts the PSRAM's line after the banner.
     for twin_of, twin_image in (("uart_s3_lines", "uart_s3_lines_r8.toml"),
                                 ("console_service",
                                  "console_service_r8.toml")):
@@ -33913,7 +33976,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         process_cases.append(dict(
             case, name=f"{twin_of}_r8", board="r8", expect_out=out,
             image_file={ESP32S3_R8_ARCH["name"]: twin_image},
-            flash_commands=flash_once, no_oz=True))
+            flash_commands=flash_once))
     # Cases at the hot key `all`: the shipping kernel with every group of
     # `kernel/hot.txt` and the HAL's list linked into IRAM, so a stale entry in
     # any group fails the link of these (the board's default places `core`
@@ -34160,6 +34223,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # stack's peak at the machine's stop.
     process_cases.append({
         "name": "radio_bringup",
+        "expect_gap": True,
         "expect_root_region": True,
         "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
         "board": "r8",
@@ -34173,7 +34237,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
         "image_file": {ESP32S3_R8_ARCH["name"]: "radio_bringup_s3.toml"},
-        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={four}",
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={five}",
                        *RADIO_BRINGUP_LINES],
         # It hangs (the case's timeout is the end it holds), on the last line
         # the radio prints before it calls the library's calibration; a stop
@@ -34190,6 +34254,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # emulator never reaches in `radio_bringup`.
     process_cases.append({
         "name": "radio_bringup_rom",
+        "expect_gap": True,
         "expect_root_region": True,
         "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
         "board": "r8",
@@ -34199,7 +34264,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
         "image_file": {ESP32S3_R8_ARCH["name"]: "radio_bringup_rom_s3.toml"},
-        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={four}",
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={five}",
                        "radio: credentials stub\n",
                        "radio: B3 stage 1: the ROM's delay rate\n",
                        "root: radio ended"],
@@ -34211,6 +34276,31 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                          r"(?:the program panicked|stack overflow))"],
         "expect_clean_exit": False,
     })
+    # The radio test image of board stage B4
+    # (`tests/images/radio_scan_s3.toml`): the same run to the PHY's
+    # calibration, which the emulator cannot finish, under B4's name. The
+    # emulator has no Wi-Fi MAC, so the scan itself is the board's.
+    process_cases.append({
+        "name": "radio_scan",
+        "expect_root_region": True,
+        "expect_gap": True,
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "stack_peak": True,
+        "hangs": True,
+        "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
+                  RADIO_EFUSE_MAC_0: 0x00123456,
+                  RADIO_EFUSE_MAC_1: 0x00005254},
+        "image_file": {ESP32S3_R8_ARCH["name"]: "radio_scan_s3.toml"},
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={five}",
+                       *RADIO_SCAN_LINES],
+        "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
+        "expect_absent": RADIO_SCAN_ABSENT,
+        # Nothing of the radio wrote into the memory below its region.
+        "expect_regex": [r"\A(?![\s\S]*radio: GUARD)"],
+        "expect_clean_exit": False,
+    })
     # The radio's image with a neighbour whose declaration asks for the full
     # band map, clamped by the image to level 3
     # (`tests/images/radio_band_clamped_s3.toml`): the builder accepts it, the
@@ -34218,7 +34308,6 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # `radio_bringup` does. The unclamped image is `radio_band_alone`.
     process_cases.append({
         "name": "radio_band_clamped",
-        "no_oz": True,
         "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
         "board": "r8",
         "flash_commands": flash_once,
@@ -34284,6 +34373,28 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                       + ["SOS: process exit: code={zero} process={one}",
                          "root: radio ended status=65536"],
         "expect_regex": RADIO_PHY_CLEAN,
+        "expect_clean_exit": True,
+    })
+    # The radio's own guard arming covers the unused pool placed just below
+    # its region (`tests/images/radio_phy_gap_s3.toml`): a write into it is
+    # reported before the next stage and counted in the guard's last line.
+    process_cases.append({
+        "name": "radio_phy_gap",
+        "expect_root_region": True,
+        "expect_gap": True,
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "stack_peak": True,
+        "image_file": {arch["name"]: "radio_phy_gap_s3.toml"},
+        "expect_out": ["{banner}", "SOS: boot regions={three}",
+                       "radio: B3 stage 1: the ROM's delay rate\n",
+                       "radio: GUARD: 512 bytes at 0x",
+                       " changed before the stage; now 0 0 0 0 0 deadbeef 0 0\n",
+                       "radio: B3 stage 2: the base MAC\n",
+                       "radio: guard: 4096 bytes, 1 blocks changed\n",
+                       "radio: B3: bring-up done, 0 rom words differ\n",
+                       "SOS radiophy: the gap run ended\n",
+                       "SOS: process exit: code={zero} process={one}",
+                       "root: radio ended status=65536"],
         "expect_clean_exit": True,
     })
     # The radio's declaration gives `radioconfig` no default, so an image that
@@ -34912,6 +35023,13 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                                           f"{which}.saw"),
              "expect_text": text}
             for which, text in RADIO_CONFIG_REFUSALS]
+        # And of `radiostage`, the build input the declaration gives a default.
+        radio_cases += [
+            {"name": f"radio_{which}", "radio_link": "s3",
+             "radio_stage": os.path.join(RADIO_STAGE_FIXTURES,
+                                         f"{which}.saw"),
+             "expect_text": text}
+            for which, text in RADIO_STAGE_REFUSALS]
         # The radio's eFuse window: the declaration's record, the boards'
         # rows, the address the adapter reads and the tag `main` takes agree.
         radio_cases.append({"name": "radio_efuse_window", "radio_link": "s3",
@@ -35806,17 +35924,18 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                               + ("from the environment" if case["radio_env"]
                                  else "the stub")
                               + ", no value in any file but its module"]
-        if case.get("radio_config"):
+        if case.get("radio_config") or case.get("radio_stage"):
             # A `radioconfig` the build must refuse, with the text it says.
             try:
                 refusal = _radio_config_refused(
                     packager, profiles[variant(case)], clang, lld,
-                    case["name"], case["radio_config"])
+                    case["name"], case.get("radio_config"),
+                    stage=case.get("radio_stage"))
             except (ToolError, OSError) as e:
                 return False, f"the radio's build did not run: {e}", []
             if refusal is None:
                 return False, ("the radio built with "
-                               f"{os.path.relpath(case['radio_config'], REPO_ROOT)}"
+                               f"{os.path.relpath(case.get('radio_config') or case['radio_stage'], REPO_ROOT)}"
                                f"; it must be refused with "
                                f"{case['expect_text']!r}"), []
             if case["expect_text"] not in refusal:

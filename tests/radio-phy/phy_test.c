@@ -309,14 +309,25 @@ static int word_differs;
 
 // Scenario 7's guarded block, and the switch that has the reader write in it
 // once, as the radio's first stage reads the delay rate.
+#if defined(__XTENSA__)
+extern char SOS_REGION_BASE[];
+#endif
 static uint32_t guarded[128] __attribute__((aligned(4)));
 static int guard_write_at_read;
+
+// Scenario 8: the reader writes a word at this address (the memory the
+// radio's own arming guards) instead.
+static volatile uint32_t *gap_write;
 
 static uint32_t rom_reader(uintptr_t address) {
     if (address == RADIO_ROM_TICKS_WORD) {
         if (guard_write_at_read) {
             guard_write_at_read = 0;
             guarded[5] = 0xdeadbeef;
+        }
+        if (gap_write != NULL) {
+            *gap_write = 0xdeadbeef;
+            gap_write = NULL;
         }
         return fake_word_rate;
     }
@@ -375,12 +386,36 @@ static void format_group(void) {
     // follow is not given its pointer.
     check("format: an unknown conversion ends the output with its text",
           formatted("v=%q", "v=%q%s tail", "never read"));
-    check("format: and so do the C conversions it left out",
-          formatted("<%c", "<%c>", 'x') && formatted("<%i", "<%i>", 1) &&
-          formatted("<%p", "<%p>", (void *)0) &&
-          formatted("<%.", "<%.2s>", "abc") && formatted("<%-", "<%-5d>", 1) &&
-          formatted("<%ll", "<%lld>", 1ll) && formatted("<%h", "<%hd>", 1) &&
-          formatted("<%%", "<%%>", 0));
+    check("format: a float conversion is one it does not know",
+          formatted("<%f", "<%f>", 1.5) && formatted("<%e", "<%e>", 1.5));
+    check("format: characters, integers by `i`, pointers and a percent",
+          formatted("x 7 -7 0x1f (nil) 100%", "%c %i %i %p %p 100%%", 'x', 7,
+                    -7, (void *)0x1f, (void *)0));
+    check("format: left justification",
+          formatted("[7    ]|[ab   ]|[-7   ]|[x ]", "[%-5d]|[%-5s]|[%-5d]|[%-2c]",
+                    7, "ab", -7, 'x'));
+    check("format: a precision is the least digits of a number",
+          formatted("[007]|[0042]|[12345]|[-007]|[ 007]",
+                    "[%.3d]|[%.4u]|[%.3d]|[%.3d]|[%4.3d]", 7, 42u, 12345, -7,
+                    7));
+    check("format: and the most characters of a string",
+          formatted("[abc]|[ab]|[]|[abc]", "[%.3s]|[%.*s]|[%.0s]|[%.9s]",
+                    "abcdef", 2, "abcdef", "abc", "abc"));
+    check("format: a width or a precision of `*` is an argument",
+          formatted("[   42]|[42   ]|[0042]", "[%*d]|[%*d]|[%.*d]", 5, 42, -5,
+                    42, 4, 42));
+    check("format: a precision turns the zero flag off",
+          formatted("[    007]", "[%07.3d]", 7));
+    check("format: two words with `ll`, a half with `h`",
+          formatted("4294967296 -4294967296 ffffffffff -1 255",
+                    "%llu %lld %llx %hd %hhu", 4294967296ull,
+                    -4294967296ll, 0xffffffffffull, -1, 255));
+    check("format: 64 bits of the largest",
+          formatted("18446744073709551615 -9223372036854775808",
+                    "%llu %lld", 0xffffffffffffffffull,
+                    (long long)0x8000000000000000ull));
+    check("format: a size is a word", formatted("5 ff", "%zu %zx", (size_t)5,
+                                                (size_t)255));
     check("format: with a width in the text it ends on",
           formatted("a%5q", "a%5q%d", 1));
     check("format: a lone percent at the end stands", formatted("50%", "50%"));
@@ -478,6 +513,124 @@ static void clock_group(void) {
     check("clock: the isolation entries do nothing without MAC and baseband "
           "power-down", write_count == 0);
     end_group("clock");
+}
+
+// ---- The modem's clocks as the system leaves them --------------------------
+
+static uint32_t sysclk_regs[3];
+
+static uint32_t sysclk_index(uintptr_t address) {
+    return address == RADIO_WIFI_CLK_EN_REG ? 0
+           : address == RADIO_BT_LPCK_DIV_INT_REG ? 1 : 2;
+}
+
+static uint32_t sysclk_read(uintptr_t address) {
+    return sysclk_regs[sysclk_index(address)];
+}
+
+static void sysclk_write(uintptr_t address, uint32_t value) {
+    if (write_count < 16) {
+        writes[write_count][0] = (uint32_t)address;
+        writes[write_count][1] = value;
+        write_count = write_count + 1;
+    }
+    sysclk_regs[sysclk_index(address)] = value;
+}
+
+// What ESP-IDF's start-up does to the modem's clocks, which the radio does
+// before Wi-Fi starts: the S3 boots with the MAC's clock gated.
+static void sysclk_group(void) {
+    radio_reg_set(sysclk_read, sysclk_write);
+    sysclk_regs[0] = 0xffff0000u | RADIO_WIFI_CLK_OFF;
+    sysclk_regs[1] = 0x12345ABCu;
+    sysclk_regs[2] = 0x0e000123u;
+    write_count = 0;
+    radio_wifi_clock_init();
+    check("sysclk: the modem's on-for-good clock bits are set and the three "
+          "it switches off are cleared, the others as they were",
+          sysclk_regs[0] == (((0xffff0000u | RADIO_WIFI_CLK_OFF) &
+                              ~RADIO_WIFI_CLK_OFF) | RADIO_WIFI_CLK_ON));
+    check("sysclk: the MAC's clock bits are in them",
+          (sysclk_regs[0] & 0x00FB9FCFu) == 0x00FB9FCFu &&
+          RADIO_WIFI_CLK_ON == 0x00FB9FCFu && RADIO_WIFI_CLK_OFF == 0x3020u);
+    check("sysclk: the light-sleep divider is 0 and its other bits stay",
+          sysclk_regs[1] == 0x12345000u);
+    check("sysclk: its clock is the RTC slow clock alone, the rest as they were",
+          sysclk_regs[2] == ((0x0e000123u & ~0x0f000000u) | 0x01000000u));
+    check("sysclk: all of it is the S3's addresses",
+          RADIO_WIFI_CLK_EN_REG == 0x60026014u &&
+          RADIO_BT_LPCK_DIV_INT_REG == 0x600C0028u &&
+          RADIO_BT_LPCK_DIV_FRAC_REG == 0x600C002Cu);
+    radio_reg_set(fake_read, fake_write);
+    end_group("sysclk");
+}
+
+// ---- The modem's power domain ---------------------------------------------
+
+// The four registers the domain's power-up reads and writes: RTC_CNTL's
+// `DIG_PWC` and `DIG_ISO`, and SYSCON's reset and clock registers.
+static uint32_t domain_regs[4];
+
+static uint32_t domain_index(uintptr_t address) {
+    return address == RADIO_RTC_DIG_PWC_REG ? 0
+           : address == RADIO_RTC_DIG_ISO_REG ? 1
+           : address == RADIO_WIFI_RST_EN_REG ? 2 : 3;
+}
+
+static uint32_t domain_read(uintptr_t address) {
+    return domain_regs[domain_index(address)];
+}
+
+static void domain_write(uintptr_t address, uint32_t value) {
+    if (write_count < 16) {
+        writes[write_count][0] = (uint32_t)address;
+        writes[write_count][1] = value;
+        write_count = write_count + 1;
+    }
+    domain_regs[domain_index(address)] = value;
+}
+
+static void domain_group(void) {
+    radio_reg_set(domain_read, domain_write);
+    domain_regs[0] = RADIO_RTC_WIFI_FORCE_PD | 0x5;
+    domain_regs[1] = RADIO_RTC_WIFI_FORCE_ISO | 0x6;
+    domain_regs[2] = 0x4020;
+    domain_regs[3] = 0x20;
+    write_count = 0;
+
+    esp_wifi_power_domain_on();
+    check("domain: the first power-up clears the force-off and the isolation, "
+          "and nothing else of those registers",
+          domain_regs[0] == 0x5 && domain_regs[1] == 0x6);
+    check("domain: the modem's reset is pulsed and left as it was",
+          domain_regs[2] == 0x4020 && write_count == 6 &&
+          writes[2][0] == RADIO_WIFI_RST_EN_REG &&
+          writes[2][1] == (0x4020 | RADIO_MODEM_RESET_WHEN_PU) &&
+          writes[3][0] == RADIO_WIFI_RST_EN_REG && writes[3][1] == 0x4020);
+    check("domain: the power comes before the reset, the isolation after it",
+          writes[0][0] == RADIO_RTC_DIG_PWC_REG &&
+          writes[4][0] == RADIO_RTC_DIG_ISO_REG);
+    check("domain: the common clock it needed is given back",
+          domain_regs[3] == 0x20 &&
+          writes[1][1] == (0x20 | RADIO_WIFI_CLK_COMMON_MASK) &&
+          writes[5][0] == RADIO_WIFI_CLK_EN_REG);
+    check("domain: the reset bits are the modem's",
+          RADIO_MODEM_RESET_WHEN_PU == 0x2a1fu);
+
+    esp_wifi_bt_power_domain_on();
+    check("domain: a second user writes nothing", write_count == 6);
+    esp_wifi_power_domain_off();
+    check("domain: one off of two writes nothing", write_count == 6 &&
+          domain_regs[0] == 0x5);
+    esp_wifi_bt_power_domain_off();
+    check("domain: the last off isolates and then powers down",
+          write_count == 8 &&
+          writes[6][0] == RADIO_RTC_DIG_ISO_REG &&
+          writes[7][0] == RADIO_RTC_DIG_PWC_REG &&
+          domain_regs[1] == (0x6 | RADIO_RTC_WIFI_FORCE_ISO) &&
+          domain_regs[0] == (0x5 | RADIO_RTC_WIFI_FORCE_PD));
+    radio_reg_set(fake_read, fake_write);
+    end_group("domain");
 }
 
 // ---- The PHY library's print hooks ----------------------------------------
@@ -738,6 +891,43 @@ static void phy_group(void) {
     end_group("phy");
 }
 
+// ---- The Wi-Fi table, for `wifi_test.c` -----------------------------------
+
+extern int32_t radio_wifi_test(void);
+
+void test_table_post(int32_t id, const void *data, uint32_t size) {
+    ((int32_t (*)(const char *, int32_t, void *, size_t, uint32_t))
+         g_wifi_osi_funcs._event_post)("WIFI_EVENT", id, (void *)data, size, 0);
+}
+
+int32_t test_table_coex_init(void) {
+    return ((int32_t (*)(void))g_wifi_osi_funcs._coex_init)();
+}
+
+void test_table_phy_enable(void) {
+    ((void (*)(void))g_wifi_osi_funcs._phy_enable)();
+}
+
+void test_table_phy_disable(void) {
+    ((void (*)(void))g_wifi_osi_funcs._phy_disable)();
+}
+
+uint32_t test_clock_register(void) {
+    return clock_register;
+}
+
+void test_clock_register_set(uint32_t value) {
+    clock_register = value;
+}
+
+const void *test_osi_funcs(void) {
+    return &g_wifi_osi_funcs;
+}
+
+const void *test_coex_funcs(void) {
+    return &g_coex_adapter_funcs;
+}
+
 // ---- The scenarios --------------------------------------------------------
 
 // Take every block of the internal arena that allocations of 64 bytes, then of
@@ -839,15 +1029,35 @@ int32_t radio_phy_test(int32_t scenario) {
         radio_bringup();
         out("SOS radiophy: the guard run ended\n");
         return 0;
+#if defined(__XTENSA__)
+    case 8:
+        // The radio's own arming (`radio_guard_arm`) guards the gap below its
+        // region, which the image leaves unused; a write into it is reported
+        // before the next stage, and the gap is the whole of what is guarded.
+        radio_guard_arm();
+        gap_write = (volatile uint32_t *)(SOS_REGION_BASE - 0x800 + 20);
+        efuse_block[0x44 / 4] = 0x00123456;
+        efuse_block[0x48 / 4] = 0x00005254;
+        radio_efuse_set_base(efuse_block);
+        radio_bringup_set_reader(rom_reader);
+        radio_bringup();
+        out("SOS radiophy: the gap run ended\n");
+        return 0;
+#endif
     default:
         break;
     }
     format_group();
     print_group();
     clock_group();
+    domain_group();
+    sysclk_group();
     say_group();
     bringup_group();
     phy_group();
+    if (radio_wifi_test() != 0) {
+        total_failed = total_failed + 1;
+    }
     out("SOS radiophy: done\n");
     return total_failed == 0 ? 0 : 1;
 }

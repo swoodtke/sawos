@@ -114,6 +114,56 @@ void radio_reg_set(radio_reg_read_fn read, radio_reg_write_fn write);
 // `SYSTEM_WIFIMAC_RST` (:205): the Wi-Fi MAC's reset bit.
 #define RADIO_WIFIMAC_RST 0x4u
 
+// ---- The modem's clocks as the system's start-up leaves them (clock.c) -----
+
+// `esp_perip_clk_init`'s Wi-Fi and Bluetooth part for the S3
+// (components/esp_system/port/soc/esp32s3/clk.c:326-333), which ESP-IDF runs
+// before any application: the clock bits of the modem that are on for good
+// (`SYSTEM_WIFI_CLK_EN`, the Wi-Fi MAC's among them) are set, the three it
+// switches off are cleared, and the light-sleep clock is the RTC slow clock.
+// The ESP32-S3 boots with them gated; the MAC's `hal_init` polls its ready bit
+// for ever without them. The radio runs it before it starts Wi-Fi.
+void radio_wifi_clock_init(void);
+
+// `SYSTEM_WIFI_CLK_EN` (soc/esp32s3/register/soc/syscon_reg.h:164), and the
+// bits the start-up clears first: `SYSTEM_WIFI_CLK_I2C_CLK_EN` (bit 5),
+// `SYSTEM_WIFI_CLK_UNUSED_BIT12` and `SYSTEM_WIFI_CLK_SDIO_HOST_EN` (bit 13);
+// the others it clears are masks the S3 defines as 0 (:170-177).
+#define RADIO_WIFI_CLK_ON 0x00FB9FCFu
+#define RADIO_WIFI_CLK_OFF 0x00003020u
+// SYSTEM's `BT_LPCK_DIV_INT` (`SYSTEM_BT_LPCK_DIV_NUM`, bits 11:0) and
+// `BT_LPCK_DIV_FRAC` (system_reg.h:629-667) with its clock selects
+// (`SYSTEM_LPCLK_SEL_XTAL32K`, `_XTAL`, `_8M`, `_RTC_SLOW`: bits 27 to 24).
+#define RADIO_BT_LPCK_DIV_INT_REG 0x600C0028u
+#define RADIO_BT_LPCK_DIV_FRAC_REG 0x600C002Cu
+#define RADIO_BT_LPCK_DIV_NUM 0x00000FFFu
+#define RADIO_LPCLK_SEL_ALL 0x0F000000u
+#define RADIO_LPCLK_SEL_RTC_SLOW 0x01000000u
+
+// ---- The modem's power domain (clock.c) -----------------------------------
+
+// `esp_wifi_bt_power_domain_on` and `_off` (components/esp_phy/src/
+// phy_init.c:394-430, S3's `SOC_PM_MODEM_PD_BY_SW`) with the count that makes
+// the first on and the last off act: clear (or set) the domain's force-off and
+// force-isolate bits in RTC_CNTL, with the modem reset pulsed between them.
+// `esp_wifi_power_domain_on` is the Wi-Fi's name for the first
+// (phy_init.c:1171).
+void esp_wifi_bt_power_domain_on(void);
+void esp_wifi_bt_power_domain_off(void);
+void esp_wifi_power_domain_on(void);
+void esp_wifi_power_domain_off(void);
+
+// RTC_CNTL (soc/esp32s3/register/soc/rtc_cntl_reg.h): `DIG_PWC` and `DIG_ISO`,
+// and their bits for the Wi-Fi's domain.
+#define RADIO_RTC_BASE 0x60008000u
+#define RADIO_RTC_DIG_PWC_REG (RADIO_RTC_BASE + 0x90u)
+#define RADIO_RTC_DIG_ISO_REG (RADIO_RTC_BASE + 0x94u)
+#define RADIO_RTC_WIFI_FORCE_PD (1u << 17)
+#define RADIO_RTC_WIFI_FORCE_ISO (1u << 28)
+// `MODEM_RESET_FIELD_WHEN_PU` (syscon_reg.h:213-220): Wi-Fi baseband, front
+// end and MAC, the Bluetooth baseband and MAC and their registers.
+#define RADIO_MODEM_RESET_WHEN_PU 0x2a1fu
+
 // ---- The library's print hooks (phy_entries.c) ----------------------------
 
 // `phy_printf` and `rtc_printf` (components/esp_phy/src/lib_printf.c:23-62):

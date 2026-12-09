@@ -105,3 +105,71 @@ void radio_wifi_reset_mac_registers(void) {
     clear_mask(RADIO_WIFI_RST_EN_REG, RADIO_WIFIMAC_RST);
     radio_cs_leave();
 }
+
+// ---- The modem's clocks as the system leaves them
+// ----------------------------
+
+void radio_wifi_clock_init(void) {
+    radio_cs_enter();
+    // clk.c:326-328: the clocks the S3 starts without, on.
+    clear_mask(RADIO_WIFI_CLK_EN_REG, RADIO_WIFI_CLK_OFF);
+    set_mask(RADIO_WIFI_CLK_EN_REG, RADIO_WIFI_CLK_ON);
+    // clk.c:330-333: the light-sleep clock is the RTC slow clock, undivided.
+    reg_write(RADIO_BT_LPCK_DIV_INT_REG,
+              reg_read(RADIO_BT_LPCK_DIV_INT_REG) & ~RADIO_BT_LPCK_DIV_NUM);
+    clear_mask(RADIO_BT_LPCK_DIV_FRAC_REG, RADIO_LPCLK_SEL_ALL);
+    set_mask(RADIO_BT_LPCK_DIV_FRAC_REG, RADIO_LPCLK_SEL_RTC_SLOW);
+    radio_cs_leave();
+}
+
+// ---- The modem's power domain ---------------------------------------------
+
+// `esp_wifi_bt_power_domain_on` and `_off` (phy_init.c:394-430), the bodies the
+// S3's `SOC_PM_MODEM_PD_BY_SW` selects, under the count `s_wifi_bt_pd_
+// controller` keeps. The clock the reset needs is the modem's common one.
+static uint32_t domain_count;
+
+// `esp_rom_delay_us` over the Monotonic clock: the ROM's loop needs its
+// calibrated rate, which the radio checks apart (`radio_rom_rate_check`).
+static void delay_us(uint64_t us) {
+    uint64_t end = radio_now_us() + us;
+    while (radio_now_us() < end) {
+    }
+}
+
+void esp_wifi_bt_power_domain_on(void) {
+    radio_cs_enter();
+    uint32_t first = domain_count == 0;
+    domain_count = domain_count + 1;
+    radio_cs_leave();
+    if (!first) {
+        return;
+    }
+    clear_mask(RADIO_RTC_DIG_PWC_REG, RADIO_RTC_WIFI_FORCE_PD);
+    delay_us(10);
+    wifi_bt_common_module_enable();
+    // The modem's reset, when it powers up.
+    set_mask(RADIO_WIFI_RST_EN_REG, RADIO_MODEM_RESET_WHEN_PU);
+    clear_mask(RADIO_WIFI_RST_EN_REG, RADIO_MODEM_RESET_WHEN_PU);
+    clear_mask(RADIO_RTC_DIG_ISO_REG, RADIO_RTC_WIFI_FORCE_ISO);
+    wifi_bt_common_module_disable();
+}
+
+void esp_wifi_bt_power_domain_off(void) {
+    radio_cs_enter();
+    domain_count = domain_count - 1;
+    uint32_t last = domain_count == 0;
+    radio_cs_leave();
+    if (last) {
+        set_mask(RADIO_RTC_DIG_ISO_REG, RADIO_RTC_WIFI_FORCE_ISO);
+        set_mask(RADIO_RTC_DIG_PWC_REG, RADIO_RTC_WIFI_FORCE_PD);
+    }
+}
+
+void esp_wifi_power_domain_on(void) {
+    esp_wifi_bt_power_domain_on();
+}
+
+void esp_wifi_power_domain_off(void) {
+    esp_wifi_bt_power_domain_off();
+}

@@ -103,6 +103,7 @@ static uintptr_t fill_waiting(void *buf, size_t len) {
 }
 
 int radio_wifi_get_random(uint8_t *buf, size_t len) {
+    RADIO_ENTRY();
     return fill_waiting(buf, len) == 0 ? 0 : -1;
 }
 
@@ -117,19 +118,23 @@ static uint32_t word_or_stop(void) {
 }
 
 unsigned long radio_wifi_random(void) {
+    RADIO_ENTRY();
     return word_or_stop();
 }
 
 uint32_t radio_wifi_rand(void) {
+    RADIO_ENTRY();
     return word_or_stop();
 }
 
 // The BLE controller's `rand` is an `int` (components/bt/controller/esp32c3/
 // bt.c:743-746); its `srand` does nothing (bt.c:738-741).
 int radio_bt_rand(void) {
+    RADIO_ENTRY();
     return (int)word_or_stop();
 }
 
 void radio_bt_srand(unsigned int seed) {
+    RADIO_ENTRY();
     (void)seed;
 }

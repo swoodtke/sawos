@@ -81,6 +81,7 @@ void radio_mac_base(uint8_t mac[6]) {
 }
 
 int radio_wifi_read_mac(uint8_t *mac, unsigned int type) {
+    RADIO_ENTRY();
     if (mac == NULL) {
         return ERR_INVALID_ARG;
     }
@@ -97,5 +98,6 @@ int radio_wifi_read_mac(uint8_t *mac, unsigned int type) {
 // The BLE controller's `_read_efuse_mac`: the Bluetooth address
 // (components/bt/controller/esp32c3/bt.c:728-736).
 int radio_bt_read_efuse_mac(uint8_t *mac) {
+    RADIO_ENTRY();
     return radio_wifi_read_mac(mac, MAC_BT);
 }

@@ -18,6 +18,8 @@
 #include "platform.h"
 #include "radio.h"
 #include "rtos.h"
+#include "sys.h"
+#include "watchdog.h"
 #include "adapter.h"
 
 // The mask ROM's, by the names its scripts give them (`radio.ld`).
@@ -57,7 +59,7 @@ void radio_bringup_set_reader(radio_rom_reader read) {
 }
 
 // Make a line and write it out.
-static void say(const char *format, ...) {
+void radio_say(const char *format, ...) {
     char line[160];
     va_list args;
     va_start(args, format);
@@ -71,15 +73,21 @@ static void say(const char *format, ...) {
 }
 
 // The guard: a range of memory, summed in blocks when it is armed and again
-// before every stage. In the radio test image the range is the memory just
-// below this process's region, which is root's (root's region ends where the
-// radio's begins): root is blocked while the radio runs and writes nothing
-// there, so a block that changed names the stage after which something of the
-// radio's wrote outside its region, and the words it holds now say what. The
-// radio's `main` arms that range (`radio_guard_arm`, the part's only); a test
-// arms one of its own, and a program that arms none is not guarded.
+// before every stage, so a block that changed names the stage after which
+// something wrote there, and the words it holds now say what. The radio test
+// images leave a gap of unused memory, a pool nothing uses, just below this
+// process's region, and the radio's `main` arms that gap (`radio_guard_arm`,
+// the part's only): nothing is meant to write there, so a block that changed
+// is a write outside the radio's region that landed in it. The guard sees only
+// the gap: a write that lands elsewhere outside the region (root's, another
+// process's or the kernel's memory, which others write legitimately) is not
+// one it can tell from theirs, and the allocator's range check and the fault
+// report are what name those. An image with no such gap guards whatever lies
+// below the region. A test arms a range of its own, and a program that arms
+// none is not guarded.
 #define GUARD_BLOCK 0x200u
-#define GUARD_MAX_BLOCKS 0x38u
+#define GUARD_GAP 0x1000u
+#define GUARD_MAX_BLOCKS (GUARD_GAP / GUARD_BLOCK)
 
 static uintptr_t guard_base;
 static uint32_t guard_blocks;
@@ -110,11 +118,20 @@ extern char SOS_REGION_BASE[];
 
 void radio_guard_arm(void) {
     radio_guard_arm_range(
-        SOS_REGION_BASE - GUARD_MAX_BLOCKS * GUARD_BLOCK, GUARD_MAX_BLOCKS);
+        SOS_REGION_BASE - GUARD_GAP, GUARD_MAX_BLOCKS);
 }
 #else
 void radio_guard_arm(void) {}
 #endif
+
+// The guard block an address is in, or -1.
+int radio_guard_block_of(uintptr_t address) {
+    if (guard_blocks == 0 || address < guard_base ||
+        address >= guard_base + guard_blocks * GUARD_BLOCK) {
+        return -1;
+    }
+    return (int)((address - guard_base) / GUARD_BLOCK);
+}
 
 // Report each block that changed since the last look, once, with its first
 // words, and take its sum again.
@@ -128,28 +145,51 @@ static void guard_check(const char *when) {
             (const volatile uint32_t *)(guard_base + b * GUARD_BLOCK);
         guard_sums[b] = now;
         guard_changes = guard_changes + 1;
-        say("radio: GUARD: %u bytes at 0x%x changed %s; now %x %x %x %x %x %x "
+        radio_say("radio: GUARD: %u bytes at 0x%x changed %s; now %x %x %x %x %x %x "
             "%x %x",
             GUARD_BLOCK, (uint32_t)(uintptr_t)p, when, p[0], p[1], p[2], p[3],
             p[4], p[5], p[6], p[7]);
+        // A descriptor of the MAC's DMA is words that point: which of the
+        // guarded blocks do the words of this one point into?
+        uint32_t told = 0;
+        for (uint32_t w = 0; w < GUARD_BLOCK / 4u && told < 6; w = w + 1) {
+            int into = radio_guard_block_of(p[w]);
+            if (into >= 0) {
+                radio_say("radio: GUARD:   word %u (0x%x) = %x points into "
+                          "guard block %d at offset %u",
+                          w, (uint32_t)(uintptr_t)&p[w], p[w], into,
+                          (uint32_t)(p[w] - guard_base) % GUARD_BLOCK);
+                told = told + 1;
+            }
+        }
     }
 }
 
 static void guard_report(void) {
     if (guard_blocks != 0) {
         guard_check("by the end");
-        say("radio: guard: %u bytes, %u blocks changed",
+        radio_say("radio: guard: %u bytes, %u blocks changed",
             guard_blocks * GUARD_BLOCK, guard_changes);
     }
 }
 
-static void stage(uint32_t number, const char *what) {
+void radio_log_finish(void) {
+    radio_log_drain();
+    radio_console_sync();
+}
+
+void radio_guard_report(void) {
+    guard_report();
+}
+
+void radio_stage(const char *board, uint32_t number, const char *what) {
     guard_check("before the stage");
-    say("radio: B3 stage %u: %s", number, what);
+    radio_progress(what);
+    radio_say("radio: %s stage %u: %s", board, number, what);
 }
 
 void radio_rom_rate_check(uint32_t word, uint32_t frequency) {
-    say("radio: rom delay rate: s_ticks_per_us=%u, ets_get_cpu_frequency=%u "
+    radio_say("radio: rom delay rate: s_ticks_per_us=%u, ets_get_cpu_frequency=%u "
         "(the image's clock is %u MHz)", word, frequency,
         RADIO_ROM_TICKS_PER_US);
     if (word != RADIO_ROM_TICKS_PER_US || frequency != RADIO_ROM_TICKS_PER_US) {
@@ -167,7 +207,7 @@ void radio_rom_rate_check(uint32_t word, uint32_t frequency) {
 int radio_rom_word_check(const char *when, const struct radio_rom_word *word) {
     uint32_t actual = reader(word->address);
     int same = actual == word->initial;
-    say("radio: rom word %s %s at 0x%x = 0x%x, the ROM's image has 0x%x: %s",
+    radio_say("radio: rom word %s %s at 0x%x = 0x%x, the ROM's image has 0x%x: %s",
         when, word->name, (uint32_t)word->address, actual, word->initial,
         same ? "same" : "DIFFERS");
     return same;
@@ -183,61 +223,74 @@ static uint32_t check_words(const char *when) {
     return differ;
 }
 
-int radio_bringup(void) {
+uint32_t radio_bringup_begin(const char *board, const char *what) {
+    radio_self_name("main");
     // The first act: the ROM's prints go to the ring, not to UART0, and a
     // stop writes the ring out.
     radio_rom_putc_install(ets_install_putc1, ets_install_putc2);
     radio_set_stop_hook(radio_log_drain);
     radio_core_check();
-    say("radio: B3: bring-up begins");
+    radio_section_set_fires(radio_intr_fires_total);
+    radio_say("radio: %s: %s begins", board, what);
 
-    stage(1, "the ROM's delay rate");
+    radio_stage(board, 1, "the ROM's delay rate");
     radio_rom_rate_check(reader(RADIO_ROM_TICKS_WORD), ets_get_cpu_frequency());
 
-    stage(2, "the base MAC");
+    radio_stage(board, 2, "the base MAC");
     uint8_t mac[6];
     radio_mac_base(mac);
-    say("radio: mac %02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2],
-        mac[3], mac[4], mac[5]);
+    radio_say("radio: mac %02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1],
+              mac[2], mac[3], mac[4], mac[5]);
 
-    stage(3, "the ROM's data words, before the PHY");
+    radio_stage(board, 3, "the ROM's data words, before the PHY");
     uint32_t differ = check_words("before");
 
-    stage(4, "the PHY enabled, with a full calibration");
+    radio_stage(board, 4, "the PHY enabled, with a full calibration");
     uint64_t begin = radio_now_us();
     radio_wifi_phy_enable();
-    say("radio: phy enabled; the first enable took %u us",
-        (uint32_t)(radio_now_us() - begin));
+    radio_say("radio: phy enabled; the first enable took %u us",
+              (uint32_t)(radio_now_us() - begin));
 
-    stage(5, "the PHY's version");
-    say("radio: phy version %s", get_phy_version_str());
+    radio_stage(board, 5, "the PHY's version");
+    radio_say("radio: phy version %s", get_phy_version_str());
 
-    stage(6, "the ROM's data words, after the PHY");
+    radio_stage(board, 6, "the ROM's data words, after the PHY");
     differ = differ + check_words("after");
+    return differ;
+}
 
-    stage(7, "the arenas' high-water marks and the longest sections");
+uint32_t radio_bringup_report(const char *board, uint32_t stage) {
+    radio_stage(board, stage,
+                "the arenas' high-water marks and the longest sections");
     radio_mem_report();
+    radio_obj_report(board);
     radio_section_report(4);
     radio_log_drain();
 
-    stage(8, "the interrupt lines' latency records");
+    radio_stage(board, stage + 1, "the interrupt lines' latency records");
     // Each interrupt thread reads a line's record as it takes a fire
     // (`radio_intr_note`), so a line's count and worst are the fires the
     // kernel measured since the thread began. A line that fired no time reads
     // zero for both.
-    say("radio: interrupt lines bound: %u", radio_intr_bound());
+    radio_say("radio: interrupt lines bound: %u", radio_intr_bound());
     for (uint32_t slot = 0; slot < RADIO_LINES; slot = slot + 1) {
         if (radio_intr_is_bound(slot)) {
-            say("radio: interrupt line %s: %u fires, worst %u ns",
-                radio_intr_name(slot), radio_intr_fires(slot),
-                radio_intr_worst_ns(slot));
+            radio_say("radio: interrupt line %s: %u fires, worst %u ns",
+                      radio_intr_name(slot), radio_intr_fires(slot),
+                      radio_intr_worst_ns(slot));
         }
     }
+    return stage + 2;
+}
 
-    stage(9, "the PHY disabled");
+int radio_bringup(void) {
+    uint32_t differ = radio_bringup_begin("B3", "bring-up");
+    uint32_t next = radio_bringup_report("B3", 7);
+    radio_stage("B3", next, "the PHY disabled");
     radio_wifi_phy_disable();
 
     guard_report();
-    say("radio: B3: bring-up done, %u rom words differ", differ);
+    radio_say("radio: B3: bring-up done, %u rom words differ", differ);
+    radio_log_finish();
     return differ == 0 ? 0 : 1;
 }

@@ -36,6 +36,7 @@
 #define RADIO_BAND_HIGH 3u
 #define RADIO_BAND_RT0 4u
 #define RADIO_BAND_RT1 5u
+#define RADIO_BAND_RT3 7u
 
 // FreeRTOS priority that `configMAX_PRIORITIES` is one past.
 #define RADIO_MAX_PRIORITIES 25u
@@ -50,6 +51,8 @@ typedef enum {
     RADIO_OWNER_WIFI,
     RADIO_OWNER_BT,
     RADIO_OWNER_TIMER,
+    // The watchdog, above every other thread the radio has.
+    RADIO_OWNER_WATCHDOG,
 } radio_owner;
 
 // ---- The critical section (section.c) -------------------------------------
@@ -96,12 +99,134 @@ void radio_section_reset(void);
 void radio_section_report(uint32_t top);
 void radio_section_set_clock(uint32_t (*source)(void));
 
+// Kernel calls (traps, waits, console writes) made while a section was open,
+// counted over the run, and the last one's name (sys.h notes each). The
+// adapter's sections cover its own state and nothing that calls the kernel, so
+// a run of the adapter's operations leaves the count at 0.
+uint32_t radio_section_traps(void);
+const char *radio_section_trap_last(void);
+
+// Wake the thread `id`, after the last leave when a section is open: a wake
+// is a trap and the section covers state. A thread is woken once for a
+// section.
+void radio_section_wake(uintptr_t id);
+
+// `probe` returns a count of the interrupt fires so far: each long section
+// is kept with how many came while it was open. `radio_section_long_count` is
+// how many sections were over the length a long one is (a quarter of a
+// millisecond).
+void radio_section_set_fires(uint32_t (*probe)(void));
+uint32_t radio_section_long_count(void);
+
+// Whether the section now open has been open for more than `limit_ms`, as an
+// interrupt thread asks at each fire. It says so, once for each section:
+// `radio: section held N ms by thread T at site S`. A section that holds the
+// core keeps the asking thread from running at all, so this is for a section
+// the holder left, or a clock the test moves.
+int radio_section_held_check(uint32_t limit_ms);
+
 // Whether the calling thread is inside a section: a call that would park must
 // not be made there.
 int radio_in_section(void);
 
 // Stop the radio if the calling thread is not on core 0.
 void radio_core_check(void);
+
+// ---- The trace and the dump (rtos.c) --------------------------------------
+
+// Write down one call of the adapter's: its name, the object it was on and a
+// value (a timeout or an answer), and the thread. The last `RADIO_TRACE`
+// are kept, oldest first when read. It takes the section and nothing else, so
+// it is legal where the ring's append is. A call that may block writes down
+// its entry before it blocks and its answer after.
+#define RADIO_TRACE 64u
+void radio_trace(const char *what, uintptr_t object, uint32_t value);
+// How many are held (at most `RADIO_TRACE`) and the `i`th, oldest first.
+uint32_t radio_trace_count(void);
+uint32_t radio_trace_get(uint32_t i, const char **what, uintptr_t *object,
+                         uint32_t *value, uint32_t *thread);
+void radio_trace_reset(void);
+
+// Where each thread is, for the dump: the adapter's table entries mark their
+// entry and leave (`RADIO_ENTRY` in a function's first line), and the waits
+// that are not an object's (an interrupt thread's Waiter) mark theirs. A thread
+// that is in none is running library code. `radio_cycles` is the clock the
+// marks are in: the core's cycle count, nanoseconds elsewhere.
+struct radio_thread;
+struct radio_mark {
+    struct radio_thread *thread;
+};
+uint32_t radio_cycles(void);
+// The cycle counts in a millisecond: the core's at the image's 240 MHz,
+// nanoseconds elsewhere.
+#if defined(__XTENSA__)
+#define RADIO_COUNTS_PER_MS 240000u
+#else
+#define RADIO_COUNTS_PER_MS 1000000u
+#endif
+struct radio_mark radio_mark_enter(const char *name);
+void radio_mark_leave(struct radio_mark *mark);
+#define RADIO_ENTRY()                                                         \
+    struct radio_mark radio_mark_ __attribute__((cleanup(radio_mark_leave))) = \
+        radio_mark_enter(__func__)
+// The same for a wait that is not an entry of the adapter's.
+void radio_wait_begin(const char *what);
+void radio_wait_end(void);
+
+// Leave the calling thread's own calls out of the trace (the watchdog's).
+void radio_trace_ignore_self(void);
+
+// Name the calling thread for the dump (the adapter's own tasks are named
+// when they are made).
+void radio_self_name(const char *name);
+
+// The table entry the calling thread is in (`RADIO_ENTRY`), or `no entry`.
+const char *radio_current_entry(void);
+
+// Say what the calling thread is parked on, for the dump: a kind and an object
+// (NULL, NULL when it is parked on nothing of the adapter's). The timer thread
+// says it is parked on the timer list.
+void radio_self_wait(const char *kind, const void *object);
+
+// Log, as lines of the ring, every thread the adapter knows: its name, ID and
+// band, and what it is parked on (the kind of object and its address, its
+// counts and how many wait on it, the timer list, or running when it is not
+// parked). It takes the section for each read and parks nowhere, so another
+// thread's stall can be reported from a thread that is not stalled.
+void radio_rtos_dump(void);
+
+// ---- The kernel objects the adapter makes (rtos.c) -----------------------
+
+// What the adapter has made through the kernel and not given back, by kind,
+// with the most there has been of each: its own counts, to size the
+// declaration's quota from. The threads are those of tasks (by owner) and of
+// the interrupt threads, which `intr.c` counts with the Waiter and Event each
+// holds; the main thread is the process's and not counted. The adapter makes
+// no Timer (its timers are a list) and its locks are words, not kernel
+// objects.
+typedef enum {
+    RADIO_OBJ_WIFI,
+    RADIO_OBJ_BT,
+    RADIO_OBJ_TIMER,
+    RADIO_OBJ_INTR,
+    RADIO_OBJ_WAITER,
+    RADIO_OBJ_EVENT,
+    RADIO_OBJ_KINDS,
+} radio_obj;
+
+void radio_obj_add(radio_obj kind);
+void radio_obj_sub(radio_obj kind);
+uint32_t radio_obj_now(radio_obj kind);
+uint32_t radio_obj_peak(radio_obj kind);
+// The threads of the four owners together, and the most they have been at once.
+uint32_t radio_obj_threads_now(void);
+uint32_t radio_obj_threads_peak(void);
+// Forget every count.
+void radio_obj_reset(void);
+// Log the counts: `radio: BOARD objects: threads now N peak N (wifi N, bt N,
+// timer N, intr N); waiters now N peak N; events now N peak N`, where each of
+// the four is its own peak.
+void radio_obj_report(const char *board);
 
 // ---- Time (rtos.c) --------------------------------------------------------
 
@@ -136,6 +261,10 @@ uint32_t radio_log_dropped(void);
 // Write everything waiting to the runtime's console. A thread that may park
 // calls this outside a section: the console's writer takes a lock.
 void radio_log_drain(void);
+
+// Write what a drain takes to `write` instead of the console (NULL restores
+// it): a test reads the transcript a run made.
+void radio_log_set_sink(void (*write)(const char *bytes, uintptr_t len));
 
 // ---- Tasks ----------------------------------------------------------------
 
@@ -180,6 +309,15 @@ const uint8_t *radio_thread_stack(const struct radio_thread *task);
 // `id`, and not before. A stack that finds the list full of live threads is
 // leaked, and the ring says so.
 void radio_stack_retire(uint8_t *stack, uint32_t bytes, uint32_t id);
+
+// The tests' seams on the list of dead stacks: a stack of at least `bytes`
+// from it, the hook called between a thread's probe and the re-check of its
+// entry, every entry given an id as another thread's relisting would, and
+// whether a stack is listed.
+uint8_t *radio_stack_take(uint32_t bytes, uint32_t *have);
+void radio_stack_set_probe_hook(void (*hook)(void));
+void radio_stack_relist_as(uint32_t id);
+int radio_stack_is_listed(const uint8_t *stack);
 
 // The calling thread's own binary semaphore, made on first use.
 struct radio_sem *radio_thread_sem(void);

@@ -60,7 +60,36 @@ struct radio_arena_stats {
     uint32_t grown;
     uint32_t refusal;
     uint32_t quota;
+    // Blocks the arena has served, and the bytes they were asked for; and of
+    // those the blocks of `RADIO_BUFFER_SIZE` bytes or more, the size of a
+    // frame buffer, with their bytes: what the libraries' RX and TX buffers
+    // are among.
+    // The lowest address a block of the arena began at and the end of the
+    // highest, or 0 and 0 before it served one.
+    uintptr_t lowest;
+    uintptr_t highest;
+    uint32_t taken;
+    uint32_t taken_bytes;
+    uint32_t buffers;
+    uint32_t buffer_bytes;
 };
+
+// The range a block of `which` must lie in: a block the heap returns outside it
+// stops the radio, naming the entry it was returned to and the address. The
+// internal arena's is the process's region (the linker's `SOS_REGION_BASE` and
+// `_LEN`, on the part), so a pointer into another process's memory is told at
+// the allocation and not at the fault it makes later; `0, 0` is no check. A
+// call sets the one arena's range and leaves the other's as it was.
+void radio_mem_set_range(radio_arena which, uintptr_t low, uintptr_t high);
+
+// Whether `which` has a range its blocks are held to (the internal arena's
+// default on the part, or what `radio_mem_set_range` gave).
+int radio_mem_range_on(radio_arena which);
+
+// The smallest payload `buffers` counts: IDF's `WIFI_MGMT_BUF`/RX buffer
+// payload is 1600 bytes, a TX buffer's a little more, so a block of this size
+// or more is one of the libraries' frame buffers or something as large.
+#define RADIO_BUFFER_SIZE 1500u
 
 // Internal only. `radio_alloc` zeroes what it returns; none of them answers a
 // block for a size of 0, as `heap_caps_malloc` does not, and a call whose

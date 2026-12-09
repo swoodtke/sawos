@@ -31,74 +31,57 @@
 #include "rtos.h"
 
 void radio_wifi_phy_enable(void) {
+    RADIO_ENTRY();
+    radio_trace("phy_enable", 0, 0);
     esp_phy_enable(PHY_MODEM_WIFI);
     phy_wifi_enable_set(1);
 }
 
 void radio_wifi_phy_disable(void) {
+    RADIO_ENTRY();
+    radio_trace("phy_disable", 0, 0);
     phy_wifi_enable_set(0);
     esp_phy_disable(PHY_MODEM_WIFI);
 }
 
 int32_t radio_wifi_phy_update_country_info(const char *country) {
+    RADIO_ENTRY();
     (void)country;
     return 0;
 }
 
 void radio_wifi_wifi_reset_mac(void) {
+    RADIO_ENTRY();
     radio_wifi_reset_mac_registers();
 }
 
 void radio_wifi_wifi_clock_enable(void) {
+    RADIO_ENTRY();
     wifi_module_enable();
 }
 
 void radio_wifi_wifi_clock_disable(void) {
+    RADIO_ENTRY();
     wifi_module_disable();
 }
 
 void radio_wifi_wifi_rtc_enable_iso(void) {
+    RADIO_ENTRY();
 }
 
 void radio_wifi_wifi_rtc_disable_iso(void) {
+    RADIO_ENTRY();
 }
 
 // ---- The PHY library's log ------------------------------------------------
 
-// The library's text, formatted into the 79 characters ESP-IDF gives it
-// (`VPRINTF_STACK_BUFFER_SIZE` less one), cut of its trailing newlines,
-// carriage returns and spaces, and logged behind `tag` when something other
-// than a single character is left (lib_printf.c:25-41, which tests the index
-// of the last character, not the length). The ring is drained when it is half
-// full and the caller is not in a section, so a long calibration's log is not
-// lost to a ring that never gets a turn.
-static int lib_printf(const char *tag, const char *format, va_list args) {
-    char text[80];
-    int len = radio_vsnprintf(text, sizeof text - 1, format, args);
-    text[sizeof text - 1] = '\0';
-    int kept = len < (int)sizeof text - 1 ? len : (int)sizeof text - 2;
-    int i;
-    for (i = kept - 1; i >= 0; i = i - 1) {
-        if (text[i] != '\n' && text[i] != '\r' && text[i] != ' ') {
-            break;
-        }
-        text[i] = '\0';
-    }
-    if (i > 0) {
-        char line[96];
-        int n = radio_snprintf(line, sizeof line, "%s: %s", tag, text);
-        radio_log_write(line, (uint32_t)n);
-        if (radio_log_pending() > 1024u && !radio_in_section()) {
-            radio_log_drain();
-        }
-    }
-    return len;
-}
+// The text goes through `radio_lib_printf` (wifi_entries.c), which formats it
+// as components/esp_phy/src/lib_printf.c:25-41 does.
 
 int phy_printf(const char *format, ...) {
     va_list args;
     va_start(args, format);
-    int n = lib_printf("phy", format, args);
+    int n = radio_lib_printf("phy", format, args);
     va_end(args);
     return n;
 }
@@ -106,7 +89,7 @@ int phy_printf(const char *format, ...) {
 int rtc_printf(const char *format, ...) {
     va_list args;
     va_start(args, format);
-    int n = lib_printf("rtc", format, args);
+    int n = radio_lib_printf("rtc", format, args);
     va_end(args);
     return n;
 }

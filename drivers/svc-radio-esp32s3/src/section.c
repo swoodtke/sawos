@@ -89,6 +89,114 @@ static uint32_t lost_longest;
 // The outermost section now open: its call site and the clock at its enter.
 static uintptr_t open_site;
 static uint32_t open_at;
+static uint32_t open_thread;
+static uint32_t open_traps;
+static uint32_t open_fires;
+
+// The calls that trap into the kernel while a section is open, counted over
+// the run (`radio_section_trap`, which sys.h puts before each such call).
+static uint32_t traps;
+static const char *trap_last;
+
+void radio_section_trap(const char *what) {
+    if (depth != 0) {
+        traps = traps + 1;
+        trap_last = what;
+    }
+}
+
+uint32_t radio_section_traps(void) {
+    return traps;
+}
+
+const char *radio_section_trap_last(void) {
+    return trap_last != NULL ? trap_last : "none";
+}
+
+// Wakes asked for inside a section run after its last leave: a wake is a trap,
+// and the section covers state, not a call into the kernel. A thread wakes at
+// most once for a section, whatever the number of asks.
+#define WAKES 16u
+static uintptr_t wakes[WAKES];
+static uint32_t wakes_pending;
+
+void radio_section_wake(uintptr_t id) {
+    if (depth == 0) {
+        sos_thread_wake(id);
+        return;
+    }
+    for (uint32_t i = 0; i < wakes_pending; i = i + 1) {
+        if (wakes[i] == id) {
+            return;
+        }
+    }
+    if (wakes_pending == WAKES) {
+        radio_stop("radio: more wakes in one section than the adapter holds");
+    }
+    wakes[wakes_pending] = id;
+    wakes_pending = wakes_pending + 1;
+}
+
+// The longest outermost sections, the most that were over `LONG_COUNTS`, with
+// what each held: the kernel traps it made and the interrupt lines' fires
+// that came while it was open (`radio_section_set_fires`), which say whether
+// the time was the section's own or the system's.
+#define LONGS 8u
+struct long_section {
+    uintptr_t site;
+    uint32_t length;
+    uint32_t traps;
+    uint32_t fires;
+    uint32_t thread;
+    const char *entry;
+};
+static struct long_section longs[LONGS];
+static uint32_t longs_kept;
+static uint32_t longs_seen;
+static uint32_t (*fires_probe)(void);
+
+void radio_section_set_fires(uint32_t (*probe)(void)) {
+    fires_probe = probe;
+}
+
+static void note_long(uint32_t length) {
+    longs_seen = longs_seen + 1;
+    struct long_section *at = NULL;
+    if (longs_kept < LONGS) {
+        at = &longs[longs_kept];
+        longs_kept = longs_kept + 1;
+    } else {
+        for (uint32_t i = 0; i < LONGS; i = i + 1) {
+            if (longs[i].length < length &&
+                (at == NULL || longs[i].length < at->length)) {
+                at = &longs[i];
+            }
+        }
+    }
+    if (at == NULL) {
+        return;
+    }
+    at->site = open_site;
+    at->length = length;
+    at->traps = traps - open_traps;
+    at->fires = (fires_probe != NULL ? fires_probe() : 0) - open_fires;
+    at->thread = open_thread;
+    at->entry = radio_current_entry();
+}
+// The section `radio_section_held_check` last told of, by its clock count.
+static uint32_t told_at;
+static uint32_t told_valid;
+
+// The clock's counts in a millisecond: the core's cycles at the image's 240
+// MHz, nanoseconds elsewhere.
+#if defined(__XTENSA__)
+#define COUNTS_PER_MS 240000u
+#else
+#define COUNTS_PER_MS 1000000u
+#endif
+
+// A section this long is kept with what it held.
+#define LONG_COUNTS (COUNTS_PER_MS / 4u)
 
 static void record(uintptr_t address, uint32_t length) {
     uint32_t slot = (uint32_t)(address >> 1) % SITES;
@@ -117,6 +225,9 @@ void radio_cs_enter_at(void *call_site) {
     if (depth == 0) {
         open_site = radio_section_key((uintptr_t)call_site);
         open_at = clock_source();
+        open_thread = (uint32_t)sos_rt_thread_id();
+        open_traps = traps;
+        open_fires = fires_probe != NULL ? fires_probe() : 0;
     }
     depth = depth + 1;
 }
@@ -126,15 +237,55 @@ void radio_cs_enter(void) {
 }
 
 void radio_cs_leave(void) {
-    depth = depth - 1;
-    if (depth == 0) {
-        record(open_site, clock_source() - open_at);
+    uintptr_t wake_ids[WAKES];
+    uint32_t wake_count = 0;
+    if (depth == 1) {
+        uint32_t length = clock_source() - open_at;
+        // The long section's entry is looked up while the section is still
+        // open: the lookup may enter a section of its own, for a thread the
+        // adapter has not met, which is then inside this one and records
+        // nothing.
+        if (length >= LONG_COUNTS) {
+            note_long(length);
+        }
+        depth = 0;
+        record(open_site, length);
+        wake_count = wakes_pending;
+        for (uint32_t i = 0; i < wake_count; i = i + 1) {
+            wake_ids[i] = wakes[i];
+        }
+        wakes_pending = 0;
+    } else {
+        depth = depth - 1;
     }
     sos_section_leave();
+    for (uint32_t i = 0; i < wake_count; i = i + 1) {
+        sos_thread_wake(wake_ids[i]);
+    }
 }
 
 int radio_in_section(void) {
     return depth != 0;
+}
+
+int radio_section_held_check(uint32_t limit_ms) {
+    if (depth == 0) {
+        return 0;
+    }
+    uint32_t at = open_at;
+    uint32_t held = (clock_source() - at) / COUNTS_PER_MS;
+    if (held <= limit_ms) {
+        return 0;
+    }
+    // One line for each section, however many fires find it open.
+    if (told_valid && told_at == at) {
+        return 1;
+    }
+    told_valid = 1;
+    told_at = at;
+    radio_logf("radio: section held %u ms by thread %u at site %x", held,
+               open_thread, (uint32_t)open_site);
+    return 1;
 }
 
 void radio_core_check(void) {
@@ -180,6 +331,8 @@ void radio_section_reset(void) {
     sites_used = 0;
     lost_count = 0;
     lost_longest = 0;
+    longs_kept = 0;
+    longs_seen = 0;
     sos_section_leave();
 }
 
@@ -241,4 +394,18 @@ void radio_section_report(uint32_t top) {
         radio_logf("radio: sections: %u past the table, the longest %u " UNIT,
                    lost_count, lost_longest);
     }
+    radio_logf("radio: sections: %u kernel calls made while one was open "
+               "(the last: %s)", traps, radio_section_trap_last());
+    radio_logf("radio: sections: %u were over %u " UNIT ", the longest %u "
+               "kept", longs_seen, LONG_COUNTS, longs_kept);
+    for (uint32_t i = 0; i < longs_kept; i = i + 1) {
+        radio_logf("radio: long section: site 0x%x %u " UNIT ", %u kernel "
+                   "calls, %u interrupt fires, thread %u, in %s",
+                   (uint32_t)longs[i].site, longs[i].length, longs[i].traps,
+                   longs[i].fires, longs[i].thread, longs[i].entry);
+    }
+}
+
+uint32_t radio_section_long_count(void) {
+    return longs_seen;
 }

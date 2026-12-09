@@ -40,6 +40,33 @@ int radio_bringup(void);
 // `main` calls the first; a program that arms none guards nothing.
 void radio_guard_arm(void);
 void radio_guard_arm_range(const void *base, uint32_t blocks);
+// The guarded block an address is in, or -1 (also for no range).
+int radio_guard_block_of(uintptr_t address);
+
+// Report the guard's range: the line `radio: guard: ...` that says how many
+// blocks changed. A run calls it before its last line.
+void radio_guard_report(void);
+
+// The pieces `radio_bringup` is made of, which the scan (`scanrun.c`) runs
+// under its own board stage's name:
+//   `radio_say`            make a line and write it to the console at once
+//   `radio_stage`          `radio: BOARD stage N: WHAT`
+//   `radio_bringup_begin`  the first line and stages 1 to 6, the PHY enabled
+//                          with its full calibration; answers how many ROM
+//                          words differ. `what` is the first line's noun
+//   `radio_bringup_report` the two stages that report, `stage` and the one
+//                          after: the arenas' marks and the longest sections,
+//                          and the interrupt lines' records; answers the stage
+//                          number that follows
+void radio_say(const char *format, ...);
+
+// The end of a run: write the ring out and wait for the console to have
+// written it, so the last lines are on it when the process ends (a console
+// driver writes after its client has posted). A thread that may park.
+void radio_log_finish(void);
+void radio_stage(const char *board, uint32_t number, const char *what);
+uint32_t radio_bringup_begin(const char *board, const char *what);
+uint32_t radio_bringup_report(const char *board, uint32_t stage);
 
 // The ROM's words: how many, and one's name, address and initial value.
 #define RADIO_ROM_WORDS 4u

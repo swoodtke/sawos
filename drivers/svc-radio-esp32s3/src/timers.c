@@ -96,9 +96,11 @@ static void serve(void *unused) {
             callback(arg);
             continue;
         }
+        radio_self_wait("the timer list", NULL);
         sos_rt_wait_until(next);
         sos_park();
         sos_rt_wait_clear();
+        radio_self_wait(NULL, NULL);
     }
 }
 

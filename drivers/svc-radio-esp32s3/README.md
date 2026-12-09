@@ -191,6 +191,19 @@ the tables' entries and the tests call directly.
   `radio_section_report` logs the longest few, which the bring-up prints at its
   stage 7 with the arenas' marks; the address names a function in the radio's
   ELF (`llvm-addr2line -f -e svc-radio-esp32s3.elf ADDRESS`).
+  **A section covers the adapter's state and no call into the kernel.** A
+  section defers a sibling's preemption and nothing else: a trap, a wait or a
+  console write made inside one is time every sibling above it waits through.
+  The calls that do those (`sys.h`) are noted when made inside a section
+  (`radio_section_traps`, with the last one's name), a wake asked for inside
+  one runs after its last leave (`radio_section_wake`), and `radio_rtos` and
+  `radio_phy` hold the count at 0 across every group. A section's length is
+  wall time: it also holds whatever ran on the core in its place (the kernel's
+  interrupt and tick work, another process's thread), which the adapter
+  cannot see. So each section over a quarter of a millisecond is kept with
+  its call site, the traps it made, the interrupt fires that came while it
+  was open, its thread and the table entry it was in (`radio: long section:`
+  lines after the longest sites, stage 10).
 - **The log ring** (`ring.c`) holds the lines the radio prints: with a console
   driver in the image the kernel's debug print answers `Claimed`, so a line
   would reach nothing. An append is a whole line or nothing, makes no trap and
@@ -524,11 +537,16 @@ with no memory for its lock or its calibration data (`radio_phy_nolock`,
 (`radio_phy_guard`). The PLL tracking is held on a clock the test sets, the
 critical sections' lengths by `tests/radio-rtos`'s section group.
 
-The radio test image arms a guard over the 28 KiB below the radio's region,
-which is root's in that image: root is blocked while the radio runs, so a block
-that changed (a `radio: GUARD:` line, with the stage it was seen before and the
-block's first words) is the radio's own write outside its region, and the
-last guard line counts them.
+The radio test images leave 4 KiB of unused memory just below the radio's
+region, a pool nothing uses (`unused = true` in the image's `[[pool]]`, placed
+before the processes), and the radio arms a guard over exactly that gap: a
+block that changed (a `radio: GUARD:` line, with the stage it was seen before
+and the block's first words) is a write into memory nothing is meant to write,
+and the last guard line counts them. It sees no more than the gap: a write
+that lands in root's, another process's or the kernel's memory is one it
+cannot tell from theirs, and the allocator's range check and the fault report
+name those. `radio_phy_gap` writes into the gap through the radio's own
+arming. An image with no gap guards whatever lies below the radio's region.
 
 ## The radio test image
 
@@ -552,15 +570,6 @@ runs, which the emulator never reaches in `radio_bringup`. Both cases hold
 that no `radio: GUARD:` line is printed.
 
 The eFuse words the case gives the emulator make the MAC `52:54:00:12:34:56`.
-
-## Built without `-Oz`
-
-The image builder builds each process with `-Oz` on the end of `SAWC`, unless
-its `process.toml` says `oz = false` under `[build]`, as this package's does:
-Blade checks each `[native.<triple>]` table by running `sawc tools --target`,
-which that `-Oz` makes fail. Its C units are compiled by Blade at `-O2` either
-way. The other processes of an image with the radio in it are built for size
-as in any image; at the compiler's default level their stacks overrun.
 
 ## What the link does to the libraries' addends
 
@@ -637,3 +646,42 @@ reads, or a pin unreadable; the archives not folded (check 6), and folded by a
 fold that skips one archive, which check 6 holds the files to and check 8
 refuses; a NULL table member that is not, or missing; a table member, an
 entry's or a stub's, that holds another address.
+
+## Wi-Fi as a station, the scan and the stall report
+
+`radiostage` (a build input, `config/bringup.saw` by default) picks what
+`main` runs: board stage B3 (`bringup.c`, the PHY's bring-up) or B4
+(`scanrun.c`, which brings the PHY up the same way, then runs `wifi.c`: the
+system's coexistence registration and ESP-IDF's `esp_wifi_init` steps as far as
+a station's scan reaches, `esp_wifi_set_country`, `_set_mode`, `_start`, one
+`esp_wifi_scan_start(NULL, 0)` and its results, then stop and deinit). Each
+call is written to the console before it is made (`radio_calling`), and its
+answer after. The Wi-Fi table's event post is a bounded queue (`events.c`) the
+main thread drains, logging each event by name; a post to a full queue is lost,
+counted and reported. `scan.c` prints the networks, escaping an SSID's bytes
+outside printable ASCII as `\xNN`.
+
+The adapter counts the kernel objects it makes (`radio_obj_*`) and prints them
+at the stage that reports the arenas. The declaration's `[quota]` is provisional
+and generous until the board's peaks trim it.
+
+**The stall report** (`watchdog.c`). The log ring is written out by the main
+thread, so a library call that never returns leaves what the other threads
+logged unseen. A thread of the radio's own watches the stage and the call in
+progress; when neither has moved for `RADIO_WATCHDOG_NS` it writes the ring out,
+dumps every thread (name, band, what it is parked on, with that object's counts
+and waiters), the interrupt lines, the event queue and the last
+`RADIO_TRACE` calls of the adapter (`radio_trace`), and ends the process.
+`tests/radio-phy/wifi_test.c` holds it with a start that blocks.
+
+**Reading a fault.** The kernel prints `SOS: fault KIND cause=0x.. epc=0x..
+tval=0x..`, and the sampler (`prof = "sampler"`) `pc=0x..` once a second. The
+radio's ELF is the image build's `radio/svc-radio-esp32s3.elf`: `llvm-nm -n
+ELF` gives the function at or below the pc (the offset after it is the pc less
+its address), and `llvm-objdump -d --start-address=FUNCTION
+--stop-address=PC+16 ELF` the instructions; a `tval` of a small number is a
+null pointer and the offset into what it was meant to point at. Use the ELF of
+the image that ran: another build's addresses differ.
+The allocator stops with `radio: a block of N bytes at 0x.., returned to
+ENTRY, is outside the internal arena`, and the guard's `GUARD` lines say which
+guarded block each changed word points into.

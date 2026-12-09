@@ -555,6 +555,10 @@ A pool of memory the image carves out for processes to share or own.
 - `len` -- size, required. The pool's bytes, which the board's word must hold.
 - `ram` -- name, optional. Default: the board's `[ram.default] pool`. The
   board RAM range the pool lies in.
+- `unused` -- boolean, optional. Default false. True makes a pool that is bound
+  to nothing on purpose: the image places it, in image order before any
+  process's region, for the memory it takes, as a gap nothing writes. A pool
+  without it is bound once.
 
 ### `[rows]`
 

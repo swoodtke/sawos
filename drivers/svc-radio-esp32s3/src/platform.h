@@ -11,12 +11,9 @@
 
 // ---- NVS (nvs.c) ----------------------------------------------------------
 
-// The `nvs_enable` the radio's initialization is to carry (design rule 2.3):
-// the Wi-Fi library keeps its configuration out of NVS. The initialization's
-// configuration struct is not laid out yet (it holds the supplicant's function
-// table), so the field is set with R5a's, from this macro; today the zero in
-// `entries.c`'s `wifi_config` is zero-fill, and the macro reaches only the
-// line the first open prints. The `_nvs_*` entries serve a library that asks,
+// The `nvs_enable` the radio's initialization carries (design rule 2.3): the
+// Wi-Fi library keeps its configuration out of NVS (`wifi.c`'s
+// `radio_wifi_init_config`). The `_nvs_*` entries serve a library that asks,
 // from RAM, and say so in the log.
 #define RADIO_NVS_ENABLE 0
 

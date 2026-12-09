@@ -7,6 +7,7 @@
 #ifndef RADIO_ADAPTER_H
 #define RADIO_ADAPTER_H
 
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -88,6 +89,29 @@ void radio_wifi_wifi_clock_enable(void);
 void radio_wifi_wifi_clock_disable(void);
 void radio_wifi_wifi_rtc_enable_iso(void);
 void radio_wifi_wifi_rtc_disable_iso(void);
+
+// ---- The rest of the Wi-Fi table (wifi_entries.c) -------------------------
+
+int32_t radio_wifi_env_is_chip(void);
+void radio_wifi_dport_access_stall_other_cpu_start_wrap(void);
+void radio_wifi_dport_access_stall_other_cpu_end_wrap(void);
+void radio_wifi_wifi_apb80m_request(void);
+void radio_wifi_wifi_apb80m_release(void);
+int32_t radio_wifi_get_time(void *time);
+uint32_t radio_wifi_slowclk_cal_get(void);
+void radio_wifi_log_write(uint32_t level, const char *tag, const char *format,
+                          ...);
+void radio_wifi_log_writev(uint32_t level, const char *tag, const char *format,
+                           va_list args);
+uint32_t radio_wifi_log_timestamp(void);
+
+// The registers the slow clock's calibration is read through: a test replaces
+// the reader (NULL restores the device's).
+void radio_slowclk_set_reader(uint32_t (*read)(uintptr_t address));
+
+// The libraries' print hooks' common body: `text` formatted into 79
+// characters, its trailing newlines and spaces cut, and logged behind `tag`.
+int radio_lib_printf(const char *tag, const char *format, va_list args);
 
 // ---- Coexistence: coex_adapter_funcs_t ------------------------------------
 

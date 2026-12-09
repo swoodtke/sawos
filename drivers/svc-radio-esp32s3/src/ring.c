@@ -14,6 +14,7 @@
 // where lines are missing. One reader at a time drains it.
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "rtos.h"
@@ -170,6 +171,13 @@ uint32_t radio_log_dropped(void) {
     return n;
 }
 
+// Where a drain writes: the runtime's console, or a test's sink.
+static void (*sink)(const char *bytes, uintptr_t len);
+
+void radio_log_set_sink(void (*write)(const char *bytes, uintptr_t len)) {
+    sink = write;
+}
+
 void radio_log_drain(void) {
     char chunk[64];
     for (;;) {
@@ -177,6 +185,10 @@ void radio_log_drain(void) {
         if (n == 0) {
             return;
         }
-        sos_rt_write(chunk, n);
+        if (sink != NULL) {
+            sink(chunk, n);
+        } else {
+            sos_rt_write(chunk, n);
+        }
     }
 }

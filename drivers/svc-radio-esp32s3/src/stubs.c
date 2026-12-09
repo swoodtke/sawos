@@ -6,10 +6,11 @@
 // script.
 //
 // By group: the C library names the libraries call and the ROM's `newlib`
-// script lacks (`puts`), the libraries' print hooks, `hexstr2bin`, and the
-// Wi-Fi mesh and power-save hooks a station never reaches. The PHY's
+// script lacks (`puts`), `hexstr2bin`, and the Wi-Fi mesh hooks a station
+// never reaches. The PHY's
 // critical-section hooks are `adapter.c`'s, its print hook and `sprintf`
-// (`format.c`) are real, `phy_printf` among them (`phy_entries.c`).
+// (`format.c`) are real, `phy_printf` among them (`phy_entries.c`), and the
+// Wi-Fi and coexistence libraries' print hooks are `wifi_entries.c`'s.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -24,19 +25,10 @@ const char *WIFI_EVENT = "WIFI_EVENT";
 RADIO_STUB(puts)
 RADIO_STUB(hexstr2bin)
 
-// The print hooks.
-RADIO_STUB(coexist_printf)
-RADIO_STUB(net80211_printf)
-RADIO_STUB(pp_printf)
-
-// The library's own hooks, which the IDF glue defines.
-RADIO_STUB(add_mic_ie_bip)
-RADIO_STUB(cnx_node_leave)
-RADIO_STUB(ieee80211_free_beacon_eb)
+// The library's own hooks, which the IDF glue defines and a station never
+// reaches: the mesh's. The print hooks and the hooks IDF defines as no-ops are
+// `wifi_entries.c`'s.
 RADIO_STUB(ieee80211_init_mesh_assoc_ie)
-RADIO_STUB(ieee80211_is_bufferable_mmpdu)
-RADIO_STUB(ieee80211_pwrsave)
-RADIO_STUB(ieee80211_set_tim)
 RADIO_STUB(ieee80211_vnd_mesh_quick_get)
 RADIO_STUB(ieee80211_vnd_mesh_quick_set)
 RADIO_STUB(ieee80211_vnd_mesh_roots_get)

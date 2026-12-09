@@ -14,6 +14,7 @@
 
 #include "platform.h"
 #include "radio.h"
+#include "wifi.h"
 
 // The mask ROM's, by the names its scripts give them (`radio.ld`).
 extern void ets_install_putc1(radio_rom_putc_fn function);
@@ -52,20 +53,12 @@ extern int btdm_controller_enable(int mode);
 extern int API_vhci_host_register_callback(const void *callback);
 extern void API_vhci_host_send_packet(uint8_t *data, uint16_t length);
 
-// What `esp_wifi_init_internal` is given: IDF's `wifi_init_config_t` begins
-// with the pointer to the table, and the stubs read nothing past it.
-struct init_config {
-    const struct wifi_osi_funcs *osi_funcs;
-    uint32_t rest[64];
-};
-
-static const struct init_config wifi_config = {&g_wifi_osi_funcs, {0}};
 static uint8_t scratch[64];
 
 void radio_link_entries(void) {
     // The first act: the ROM's own prints go to the log ring, not to UART0.
     radio_rom_putc_install(ets_install_putc1, ets_install_putc2);
-    esp_wifi_init_internal(&wifi_config);
+    esp_wifi_init_internal(&radio_wifi_init_config);
     esp_wifi_set_mode(1);
     esp_wifi_start();
     esp_wifi_scan_start(scratch, 0);

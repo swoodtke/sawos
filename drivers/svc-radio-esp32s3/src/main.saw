@@ -1,9 +1,11 @@
-// The radio process, as far as its bring-up: `main` says whether its build has
+// The radio process, as far as its scan: `main` says whether its build has
 // credentials, maps the eFuse window, records the build's regulatory
-// configuration (`radioconfig`) and runs the bring-up (`src/bringup.c`): the
-// PHY enabled with a full calibration, and the lines board stage B3 reads. The
-// libraries are linked behind it, all of them, and the part of them that
-// bring-up does not run is held by the link checks; the tables' members the
+// configuration (`radioconfig`) and runs what the build's `radiostage` names:
+// the bring-up (`src/bringup.c`, the PHY enabled with a full calibration and
+// the lines board stage B3 reads) or the scan (`src/scanrun.c`, the same PHY
+// bring-up, Wi-Fi started as a station, one scan and the lines board stage B4
+// reads). The libraries are linked behind it, all of them, and the part of
+// them that neither runs is held by the link checks; the tables' members the
 // adapter does not implement and every name no ROM script resolves are stubs
 // that stop the process (`src/stubs.c`).
 //
@@ -11,6 +13,9 @@
 // Wi-Fi's `mac` and `pwr` and BT's baseband and BLE core, and run the handlers
 // the libraries register (`drivers/radiothread`, `src/intr.c`); they are
 // started before the bring-up and ended after it.
+//
+// `radiostage` is a build input with a default (`config/bringup.saw`; the
+// scan's is `config/scan.saw`), checked here as `radioconfig` is.
 //
 // `radioconfig` is a build input the declaration names and gives no default:
 // the country is the image's to state (`config/canada.saw` says every key). It
@@ -22,6 +27,7 @@
 import radiothread
 import radiothread.{intr_group, GROUP_WIFI, GROUP_BT}
 import radioconfig
+import radiostage
 import sos.{BootSet, Interrupt, IoMemory, SosStatus}
 import sosmain
 import wificred
@@ -30,6 +36,7 @@ extern "C" {
     func radio_link_keep()
     func radio_guard_arm()
     func radio_bringup() -> Int32
+    func radio_scan_run() -> Int32
     func radio_country_set(first: UInt, second: UInt, schan: UInt,
                            nchan: UInt, policy: UInt)
     func radio_efuse_set_base(base: UInt)
@@ -47,6 +54,8 @@ static_assert(radioconfig.FIRST_CHANNEL + radioconfig.CHANNEL_COUNT - 1 <= 14,
               "radioconfig's channels pass channel 14, the last of the 2.4 GHz band")
 static_assert(radioconfig.POLICY == 0 || radioconfig.POLICY == 1,
               "radioconfig.POLICY is neither 0 (auto) nor 1 (manual)")
+static_assert(radiostage.STAGE == 3 || radiostage.STAGE == 4,
+              "radiostage.STAGE is neither 3 (the bring-up) nor 4 (the scan)")
 
 /// The eFuse window's tag, as `process.toml` declares it, and the four
 /// interrupt lines': the adapter's slots (`src/intr.h`) in the same order.
@@ -103,7 +112,11 @@ func run() unsafe -> Result<Int32, SosStatus> {
     try bt.start()
     radio_link_keep()
     radio_guard_arm()
-    let differ = radio_bringup()
+    let differ = if radiostage.STAGE == 4 {
+        radio_scan_run()
+    } else {
+        radio_bringup()
+    }
     try bt.finish()
     try wifi.finish()
     let _ = move mapping
@@ -114,9 +127,12 @@ func main() -> Int {
     radiothread.say_credentials(wificred.CONFIGURED)
     let differ = try run() catch {
         print("radio: failed: {}", error)
+        let _ = sosmain.flush()
         return 1
     }
     // The bring-up's own answer: 0, or 1 when a ROM word differs
-    // (`bringup.c`, whose tests hold it).
+    // (`bringup.c`, whose tests hold it). The console has the last lines
+    // before the process ends.
+    let _ = sosmain.flush()
     differ as Int
 }

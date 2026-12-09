@@ -20,6 +20,8 @@
 #include <stdint.h>
 
 #include "adapter.h"
+#include "coex.h"
+#include "events.h"
 #include "intr.h"
 #include "platform.h"
 #include "radio.h"
@@ -251,42 +253,10 @@ _Static_assert(sizeof(struct bt_osi_funcs) == 60 * 4,
 
 // The Wi-Fi table. IDF's initializer never sets `_coex_condition_set`, so it
 // stays NULL here as it does there.
-RADIO_STUB(radio_wifi_env_is_chip)
-RADIO_STUB(radio_wifi_event_post)
-RADIO_STUB(radio_wifi_dport_access_stall_other_cpu_start_wrap)
-RADIO_STUB(radio_wifi_dport_access_stall_other_cpu_end_wrap)
-RADIO_STUB(radio_wifi_wifi_apb80m_request)
-RADIO_STUB(radio_wifi_wifi_apb80m_release)
-RADIO_STUB(radio_wifi_get_time)
-RADIO_STUB(radio_wifi_slowclk_cal_get)
-RADIO_STUB(radio_wifi_log_write)
-RADIO_STUB(radio_wifi_log_writev)
-RADIO_STUB(radio_wifi_log_timestamp)
-RADIO_STUB(radio_wifi_coex_init)
-RADIO_STUB(radio_wifi_coex_deinit)
-RADIO_STUB(radio_wifi_coex_enable)
-RADIO_STUB(radio_wifi_coex_disable)
-RADIO_STUB(radio_wifi_coex_status_get)
-RADIO_STUB(radio_wifi_coex_wifi_request)
-RADIO_STUB(radio_wifi_coex_wifi_release)
-RADIO_STUB(radio_wifi_coex_wifi_channel_set)
-RADIO_STUB(radio_wifi_coex_event_duration_get)
-RADIO_STUB(radio_wifi_coex_pti_get)
-RADIO_STUB(radio_wifi_coex_schm_status_bit_clear)
-RADIO_STUB(radio_wifi_coex_schm_status_bit_set)
-RADIO_STUB(radio_wifi_coex_schm_interval_set)
-RADIO_STUB(radio_wifi_coex_schm_interval_get)
-RADIO_STUB(radio_wifi_coex_schm_curr_period_get)
-RADIO_STUB(radio_wifi_coex_schm_curr_phase_get)
-RADIO_STUB(radio_wifi_coex_schm_process_restart)
-RADIO_STUB(radio_wifi_coex_schm_register_cb)
-RADIO_STUB(radio_wifi_coex_register_start_cb)
-RADIO_STUB(radio_wifi_coex_schm_flexible_period_set)
-RADIO_STUB(radio_wifi_coex_schm_flexible_period_get)
 
 struct wifi_osi_funcs g_wifi_osi_funcs = {
     ._version = 8,
-    ._env_is_chip = radio_wifi_env_is_chip,
+    ._env_is_chip = RF(radio_wifi_env_is_chip),
     ._set_intr = RF(radio_wifi_set_intr),
     ._clear_intr = RF(radio_wifi_clear_intr),
     ._set_isr = RF(radio_wifi_set_isr),
@@ -330,15 +300,15 @@ struct wifi_osi_funcs g_wifi_osi_funcs = {
     ._task_get_max_priority = RF(radio_wifi_task_get_max_priority),
     ._malloc = RF(radio_wifi_malloc),
     ._free = RF(radio_wifi_free),
-    ._event_post = radio_wifi_event_post,
+    ._event_post = RF(radio_wifi_event_post),
     ._get_free_heap_size = RF(radio_wifi_get_free_heap_size),
     ._rand = RF(radio_wifi_rand),
     ._dport_access_stall_other_cpu_start_wrap =
-        radio_wifi_dport_access_stall_other_cpu_start_wrap,
+        RF(radio_wifi_dport_access_stall_other_cpu_start_wrap),
     ._dport_access_stall_other_cpu_end_wrap =
-        radio_wifi_dport_access_stall_other_cpu_end_wrap,
-    ._wifi_apb80m_request = radio_wifi_wifi_apb80m_request,
-    ._wifi_apb80m_release = radio_wifi_wifi_apb80m_release,
+        RF(radio_wifi_dport_access_stall_other_cpu_end_wrap),
+    ._wifi_apb80m_request = RF(radio_wifi_wifi_apb80m_request),
+    ._wifi_apb80m_release = RF(radio_wifi_wifi_apb80m_release),
     ._phy_disable = radio_wifi_phy_disable,
     ._phy_enable = radio_wifi_phy_enable,
     ._phy_update_country_info = RF(radio_wifi_phy_update_country_info),
@@ -367,12 +337,12 @@ struct wifi_osi_funcs g_wifi_osi_funcs = {
     ._nvs_get_blob = RF(radio_wifi_nvs_get_blob),
     ._nvs_erase_key = RF(radio_wifi_nvs_erase_key),
     ._get_random = RF(radio_wifi_get_random),
-    ._get_time = radio_wifi_get_time,
+    ._get_time = RF(radio_wifi_get_time),
     ._random = RF(radio_wifi_random),
-    ._slowclk_cal_get = radio_wifi_slowclk_cal_get,
-    ._log_write = radio_wifi_log_write,
-    ._log_writev = radio_wifi_log_writev,
-    ._log_timestamp = radio_wifi_log_timestamp,
+    ._slowclk_cal_get = RF(radio_wifi_slowclk_cal_get),
+    ._log_write = RF(radio_wifi_log_write),
+    ._log_writev = RF(radio_wifi_log_writev),
+    ._log_timestamp = RF(radio_wifi_log_timestamp),
     ._malloc_internal = RF(radio_wifi_malloc_internal),
     ._realloc_internal = RF(radio_wifi_realloc_internal),
     ._calloc_internal = RF(radio_wifi_calloc_internal),
@@ -383,34 +353,33 @@ struct wifi_osi_funcs g_wifi_osi_funcs = {
     ._wifi_zalloc = RF(radio_wifi_wifi_zalloc),
     ._wifi_create_queue = RF(radio_wifi_wifi_create_queue),
     ._wifi_delete_queue = RF(radio_wifi_wifi_delete_queue),
-    ._coex_init = radio_wifi_coex_init,
-    ._coex_deinit = radio_wifi_coex_deinit,
-    ._coex_enable = radio_wifi_coex_enable,
-    ._coex_disable = radio_wifi_coex_disable,
-    ._coex_status_get = radio_wifi_coex_status_get,
+    ._coex_init = RF(radio_wifi_coex_init),
+    ._coex_deinit = RF(radio_wifi_coex_deinit),
+    ._coex_enable = RF(radio_wifi_coex_enable),
+    ._coex_disable = RF(radio_wifi_coex_disable),
+    ._coex_status_get = RF(radio_wifi_coex_status_get),
     ._coex_condition_set = NULL,
-    ._coex_wifi_request = radio_wifi_coex_wifi_request,
-    ._coex_wifi_release = radio_wifi_coex_wifi_release,
-    ._coex_wifi_channel_set = radio_wifi_coex_wifi_channel_set,
-    ._coex_event_duration_get = radio_wifi_coex_event_duration_get,
-    ._coex_pti_get = radio_wifi_coex_pti_get,
-    ._coex_schm_status_bit_clear = radio_wifi_coex_schm_status_bit_clear,
-    ._coex_schm_status_bit_set = radio_wifi_coex_schm_status_bit_set,
-    ._coex_schm_interval_set = radio_wifi_coex_schm_interval_set,
-    ._coex_schm_interval_get = radio_wifi_coex_schm_interval_get,
-    ._coex_schm_curr_period_get = radio_wifi_coex_schm_curr_period_get,
-    ._coex_schm_curr_phase_get = radio_wifi_coex_schm_curr_phase_get,
-    ._coex_schm_process_restart = radio_wifi_coex_schm_process_restart,
-    ._coex_schm_register_cb = radio_wifi_coex_schm_register_cb,
-    ._coex_register_start_cb = radio_wifi_coex_register_start_cb,
-    ._coex_schm_flexible_period_set = radio_wifi_coex_schm_flexible_period_set,
-    ._coex_schm_flexible_period_get = radio_wifi_coex_schm_flexible_period_get,
+    ._coex_wifi_request = RF(radio_wifi_coex_wifi_request),
+    ._coex_wifi_release = RF(radio_wifi_coex_wifi_release),
+    ._coex_wifi_channel_set = RF(radio_wifi_coex_wifi_channel_set),
+    ._coex_event_duration_get = RF(radio_wifi_coex_event_duration_get),
+    ._coex_pti_get = RF(radio_wifi_coex_pti_get),
+    ._coex_schm_status_bit_clear = RF(radio_wifi_coex_schm_status_bit_clear),
+    ._coex_schm_status_bit_set = RF(radio_wifi_coex_schm_status_bit_set),
+    ._coex_schm_interval_set = RF(radio_wifi_coex_schm_interval_set),
+    ._coex_schm_interval_get = RF(radio_wifi_coex_schm_interval_get),
+    ._coex_schm_curr_period_get = RF(radio_wifi_coex_schm_curr_period_get),
+    ._coex_schm_curr_phase_get = RF(radio_wifi_coex_schm_curr_phase_get),
+    ._coex_schm_process_restart = RF(radio_wifi_coex_schm_process_restart),
+    ._coex_schm_register_cb = RF(radio_wifi_coex_schm_register_cb),
+    ._coex_register_start_cb = RF(radio_wifi_coex_register_start_cb),
+    ._coex_schm_flexible_period_set = RF(radio_wifi_coex_schm_flexible_period_set),
+    ._coex_schm_flexible_period_get = RF(radio_wifi_coex_schm_flexible_period_get),
     ._magic = 0xDEADBEAF,
 };
 
 // The coexistence table. IDF's S3 initializer leaves `_env_is_chip` and
 // `_xtal_freq_get` unset, so they stay NULL here.
-RADIO_STUB(radio_coex_debug_matrix_init)
 
 struct coex_adapter_funcs g_coex_adapter_funcs = {
     ._version = 2,
@@ -430,7 +399,7 @@ struct coex_adapter_funcs g_coex_adapter_funcs = {
     ._timer_done = RF(radio_coex_timer_done),
     ._timer_setfn = RF(radio_coex_timer_setfn),
     ._timer_arm_us = RF(radio_coex_timer_arm_us),
-    ._debug_matrix_init = radio_coex_debug_matrix_init,
+    ._debug_matrix_init = RF(radio_coex_debug_matrix_init),
     ._xtal_freq_get = NULL,
     ._magic = 0xDEADBEAF,
 };

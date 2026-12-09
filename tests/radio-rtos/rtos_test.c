@@ -16,12 +16,15 @@
 // and starts when main yields, which returns once everything runnable at that
 // level has run until it waited or ended.
 
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "../../drivers/svc-radio-esp32s3/src/tables.c"
 #include "../../drivers/svc-radio-esp32s3/src/intr.h"
+#include "../../drivers/svc-radio-esp32s3/src/memory.h"
 #include "../../drivers/svc-radio-esp32s3/src/rtos.h"
+#include "../../drivers/svc-radio-esp32s3/src/scan.h"
 #include "../../drivers/svc-radio-esp32s3/src/sys.h"
 
 // ---- Reporting ------------------------------------------------------------
@@ -79,7 +82,19 @@ static void group(const char *name) {
 
 static uint32_t total_failed;
 
+static uint32_t traps_seen;
+
 static void end_group(const char *name) {
+    // A group that made a kernel call inside a section says which, and what
+    // the last one was.
+    if (radio_section_traps() != traps_seen) {
+        traps_seen = radio_section_traps();
+        out("SOS radiortos: kernel call inside a section in ");
+        out(name);
+        out(": ");
+        out(radio_section_trap_last());
+        out("\n");
+    }
     group(name);
     total_failed = total_failed + failed;
     failed = 0;
@@ -1827,6 +1842,11 @@ static void fire_uart(void) {
     *(volatile uint32_t *)(uart_base + 0x0cu) = 2;
 }
 
+static void fire_uart_stubborn(void) {
+    *(volatile uint32_t *)(uart_base + 0x0cu) = 0;
+    *(volatile uint32_t *)(uart_base + 0x0cu) = 2;
+}
+
 static void quiet_uart(void) {
     *(volatile uint32_t *)(uart_base + 0x0cu) = 0;
 }
@@ -1863,6 +1883,11 @@ static void timer_init(void) {
 
 static void fire_uart(void) {
     uart_armed = 1;
+    ((volatile uint8_t *)uart_base)[1] = 2;
+}
+
+static void fire_uart_stubborn(void) {
+    ((volatile uint8_t *)uart_base)[1] = 0;
     ((volatile uint8_t *)uart_base)[1] = 2;
 }
 
@@ -1953,6 +1978,29 @@ static int trace_is(const char *expected) {
 // Whether each `_is_in_isr` answered true inside a handler.
 static volatile int seen_wifi, seen_coex, seen_bt;
 static volatile uint32_t uart_hits, rtc_hits;
+
+// What a round's logging sink took, and a handler that never quiets its
+// source.
+#define guard_text ring_text
+static uint32_t guard_text_length;
+static volatile uint32_t storm_runs;
+
+static void guard_sink(const char *bytes, uintptr_t len) {
+    for (uintptr_t i = 0; i < len && guard_text_length < sizeof ring_text - 1;
+         i = i + 1) {
+        guard_text[guard_text_length] = bytes[i];
+        guard_text_length = guard_text_length + 1;
+    }
+    guard_text[guard_text_length] = '\0';
+}
+
+// It leaves the source asserted: the emulated UART raises its line again when
+// its enable is written, as a device that was never quieted does.
+static void storm_handler(void *argument) {
+    (void)argument;
+    storm_runs = storm_runs + 1;
+    fire_uart_stubborn();
+}
 
 static void uart_handler(void *argument) {
     if (!uart_answers()) {
@@ -2092,9 +2140,14 @@ static void round_wifi(void) {
     // A line starts off, and a fire before its number is on, or before any
     // handler is registered, is held and not a stop.
     w_set_intr(0, RADIO_SOURCE_WIFI_MAC, 5, 1);
+    guard_text_length = 0;
+    radio_log_set_sink(guard_sink);
     fire_uart();
     WAIT_FOR(radio_intr_claimed(RADIO_LINE_MAC) == 1);
     settle();
+    radio_log_set_sink(NULL);
+    check("first fire: the line says it came up, written out by its thread",
+          contains(guard_text, "radio: first fire on mac"));
     check("start: a fire with no handler and no `_ints_on` is held",
           radio_intr_ran(RADIO_LINE_MAC) == 0 && uart_hits == 0);
     w_set_isr(5, (void *)uart_handler, (void *)(uintptr_t)'M');
@@ -2119,6 +2172,24 @@ static void round_wifi(void) {
     check("isr: the held fire runs once its number is on, with the handler's "
           "argument",
           trace_is("M"));
+    // The history the dump prints: the routes, handlers and masks as the
+    // libraries made them, and each line's state.
+    guard_text_length = 0;
+    radio_log_set_sink(guard_sink);
+    radio_intr_dump();
+    radio_log_set_sink(NULL);
+    check("history: the routes, handlers and masks are told in order",
+          contains(guard_text, "set_intr cpu 0 source 0 number 5 priority 1") &&
+              contains(guard_text, "set_isr number 5 handler ") &&
+              contains(guard_text, "ints_on mask 60") &&
+              radio_intr_history_count() >= 5);
+    check("history: and each line's state, its number and its handler",
+          contains(guard_text, "radio: line mac: source 0 number 5, on, a "
+                               "handler is registered, handler ") &&
+              contains(guard_text, "radio: line pwr: source 2 number 6, on, a "
+                                   "handler is registered") &&
+              contains(guard_text, "radio: line bb: source 5 number -1, held "
+                                   "(off), no handler registered"));
     check("isr: it is in a handler for all three tables",
           seen_wifi && seen_coex && seen_bt);
     check("isr: and main is not, after it", !w_is_from_isr());
@@ -2181,6 +2252,39 @@ static void round_wifi(void) {
     check("handler: a task it wakes runs after it returns", trace_is("HhT"));
     settle();
     w_sem_delete(wake_sem);
+
+    // A storm: a handler that does not quiet its source. The line fires again
+    // as soon as it is acknowledged, and its thread, above everything but BT's,
+    // would run for ever; the guard holds the line, and main runs again. The
+    // window is a second so that a host that fires slowly still counts.
+    radio_intr_set_storm(40, 1000000000ull);
+    w_set_isr(5, (void *)storm_handler, NULL);
+    storm_runs = 0;
+    guard_text_length = 0;
+    radio_log_set_sink(guard_sink);
+    fire_uart_stubborn();
+    WAIT_FOR(radio_intr_storms(RADIO_LINE_MAC) == 1);
+    radio_log_set_sink(NULL);
+    check("storm: a line that fires and fires is held after the guard's number",
+          radio_intr_off(RADIO_LINE_MAC) != 0 && storm_runs >= 10 &&
+              storm_runs <= 40);
+    check("storm: and the fires and the handler are kept",
+          radio_intr_storm_fires(RADIO_LINE_MAC) == 41 &&
+              radio_intr_storm_handler(RADIO_LINE_MAC) ==
+                  (uintptr_t)storm_handler);
+    check("storm: the thread says so, written out",
+          contains(guard_text, "radio: storm on mac: 41 fires in "));
+    check("first fire: told once for a line, not at every fire",
+          !contains(guard_text, "radio: first fire on"));
+    check("storm: the other line of the group is not held",
+          radio_intr_storms(RADIO_LINE_PWR) == 0);
+    quiet_uart();
+    settle();
+    uint32_t runs = storm_runs;
+    radio_log_set_sink(NULL);
+    check("storm: main ran again, and the held line runs no more",
+          storm_runs == runs);
+    radio_intr_set_storm(0, 0);
     measured();
 }
 
@@ -2317,6 +2421,1017 @@ int32_t radio_intr_test_round(uint32_t round) {
     return total_failed == 0 ? 0 : 1;
 }
 
+// ---- The Wi-Fi event queue ------------------------------------------------
+
+WIFI_FN(int32_t, w_event_post, _event_post,
+        (const char *b, int32_t id, void *d, size_t n, uint32_t t),
+        (b, id, d, n, t))
+
+static const char wifi_base[] = "WIFI_EVENT";
+static volatile uint32_t poster_done;
+
+static void poster_task(void *arg) {
+    (void)arg;
+    // Another thread's post, which the main thread's wait is parked for.
+    uint8_t data[2] = {7, 9};
+    w_event_post(wifi_base, RADIO_WIFI_EVENT_STA_START, data, sizeof data, 0);
+    poster_done = 1;
+}
+
+static void wifi_events(void) {
+    radio_event_init();
+    struct radio_event e;
+    check("events: none at the start", radio_event_pending() == 0 &&
+                                           !radio_event_take(&e));
+
+    // A post is copied: its id, its size and its data.
+    uint8_t data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    check("events: a post is answered ESP_OK",
+          w_event_post(wifi_base, RADIO_WIFI_EVENT_SCAN_DONE, data,
+                       sizeof data, 0xffffffffu) == RADIO_ESP_OK);
+    data[0] = 99;
+    check("events: and queued", radio_event_pending() == 1 &&
+                                    radio_event_posted() == 1);
+    check("events: take gives it", radio_event_take(&e) == 1);
+    check("events: its id", e.id == RADIO_WIFI_EVENT_SCAN_DONE && e.wifi == 1);
+    check("events: its size", e.size == 8 && e.kept == 8);
+    check("events: its data, as it was when the library posted it",
+          e.data[0] == 1 && e.data[7] == 8);
+    check("events: its name", same(radio_event_name(&e),
+                                   "WIFI_EVENT_SCAN_DONE"));
+    check("events: and nothing is left", radio_event_pending() == 0);
+
+    // The base is a string compared by its text: a copy of it is the base.
+    char copy[sizeof wifi_base];
+    for (uint32_t i = 0; i < sizeof wifi_base; i = i + 1) {
+        copy[i] = wifi_base[i];
+    }
+    w_event_post(copy, RADIO_WIFI_EVENT_STA_STOP, NULL, 0, 0);
+    radio_event_take(&e);
+    check("events: a base is told by its text", e.wifi == 1 &&
+              same(radio_event_name(&e), "WIFI_EVENT_STA_STOP"));
+    w_event_post("IP_EVENT", 1, NULL, 0, 0);
+    radio_event_take(&e);
+    check("events: another base is not a Wi-Fi event",
+          e.wifi == 0 && same(radio_event_name(&e), "OTHER_EVENT"));
+    w_event_post("WIFI_EVENTS", 1, NULL, 0, 0);
+    radio_event_take(&e);
+    check("events: a base that begins with the name is another",
+          e.wifi == 0);
+    w_event_post(NULL, 1, NULL, 0, 0);
+    radio_event_take(&e);
+    check("events: and a null base", e.wifi == 0);
+    w_event_post(wifi_base, RADIO_WIFI_EVENT_MAX, NULL, 0, 0);
+    radio_event_take(&e);
+    check("events: an id past the last is named ?",
+          same(radio_event_name(&e), "?"));
+    w_event_post(wifi_base, -1, NULL, 0, 0);
+    radio_event_take(&e);
+    check("events: and so is a negative one", same(radio_event_name(&e), "?"));
+    w_event_post(wifi_base, RADIO_WIFI_EVENT_MAX - 1, NULL, 0, 0);
+    radio_event_take(&e);
+    check("events: the last id has its name",
+          same(radio_event_name(&e), "WIFI_EVENT_AP_WRONG_PASSWORD"));
+    w_event_post(wifi_base, 0, NULL, 0, 0);
+    radio_event_take(&e);
+    check("events: and the first", same(radio_event_name(&e),
+                                        "WIFI_EVENT_WIFI_READY"));
+
+    // The data is cut at a record and the cut is counted; data that is not
+    // there is no data.
+    uint8_t big[100];
+    for (uint32_t i = 0; i < sizeof big; i = i + 1) {
+        big[i] = (uint8_t)(i + 1);
+    }
+    uint32_t cut = radio_event_truncated();
+    w_event_post(wifi_base, 5, big, sizeof big, 0);
+    radio_event_take(&e);
+    check("events: a post of more data than a record holds is cut",
+          e.size == 100 && e.kept == RADIO_EVENT_DATA &&
+              e.data[RADIO_EVENT_DATA - 1] == RADIO_EVENT_DATA);
+    check("events: and the cut is counted", radio_event_truncated() == cut + 1);
+    w_event_post(wifi_base, 5, big, RADIO_EVENT_DATA, 0);
+    radio_event_take(&e);
+    check("events: data that fits is not counted as cut",
+          e.kept == RADIO_EVENT_DATA && radio_event_truncated() == cut + 1);
+    w_event_post(wifi_base, 5, NULL, 12, 0);
+    radio_event_take(&e);
+    check("events: a size with no data keeps none", e.size == 12 &&
+                                                     e.kept == 0);
+
+    // A full queue loses the post, answers the timeout code a post that is
+    // told not to wait gets, and counts it; the events in it are whole.
+    uint32_t base_posted = radio_event_posted();
+    uint32_t base_dropped = radio_event_dropped();
+    int32_t last = 0;
+    for (uint32_t i = 0; i < RADIO_EVENT_QUEUE; i = i + 1) {
+        uint8_t one = (uint8_t)(50 + i);
+        last = w_event_post(wifi_base, (int32_t)i, &one, 1, 0);
+    }
+    check("events: the queue holds its length", last == RADIO_ESP_OK &&
+              radio_event_pending() == RADIO_EVENT_QUEUE);
+    check("events: a post to a full queue answers ESP_ERR_TIMEOUT",
+          w_event_post(wifi_base, 40, NULL, 0, 0) == RADIO_ESP_ERR_TIMEOUT);
+    check("events: and does not wait, whatever it is told",
+          w_event_post(wifi_base, 41, NULL, 0, 0xffffffffu) ==
+              RADIO_ESP_ERR_TIMEOUT);
+    check("events: the lost posts are counted",
+          radio_event_dropped() == base_dropped + 2 &&
+              radio_event_posted() == base_posted + RADIO_EVENT_QUEUE);
+    check("events: the full queue is as it was",
+          radio_event_pending() == RADIO_EVENT_QUEUE);
+    uint32_t in_order = 1;
+    for (uint32_t i = 0; i < RADIO_EVENT_QUEUE; i = i + 1) {
+        if (!radio_event_take(&e) || e.id != (int32_t)i ||
+            e.data[0] != (uint8_t)(50 + i)) {
+            in_order = 0;
+        }
+    }
+    check("events: drained, they come in the order they were posted",
+          in_order == 1 && radio_event_pending() == 0);
+    // The queue wraps: a drained queue takes its length again, past the end of
+    // its storage.
+    for (uint32_t round = 0; round < 3; round = round + 1) {
+        for (uint32_t i = 0; i < RADIO_EVENT_QUEUE - 3; i = i + 1) {
+            w_event_post(wifi_base, (int32_t)(round * 10 + i), NULL, 0, 0);
+        }
+        uint32_t seen_in_order = 1;
+        for (uint32_t i = 0; i < RADIO_EVENT_QUEUE - 3; i = i + 1) {
+            if (!radio_event_take(&e) || e.id != (int32_t)(round * 10 + i)) {
+                seen_in_order = 0;
+            }
+        }
+        check("events: the queue wraps", seen_in_order == 1);
+    }
+
+    // The report says what was lost.
+    take_ring();
+    radio_event_report();
+    take_ring();
+    check("events: the report counts the posts, the losses and the cuts",
+          contains(ring_text, "radio: events: posted ") &&
+              contains(ring_text, ", dropped 2, truncated 1"));
+
+    // A post is legal inside a section: it is queued and not parked.
+    radio_cs_enter();
+    int32_t inside = w_event_post(wifi_base, 3, NULL, 0, 0);
+    radio_cs_leave();
+    check("events: a post inside a section", inside == RADIO_ESP_OK &&
+                                              radio_event_pending() == 1);
+    radio_event_take(&e);
+
+    // A log line for an event: its name, id, size and the head of its data.
+    uint8_t tag[3] = {0xab, 0x01, 0xff};
+    w_event_post(wifi_base, RADIO_WIFI_EVENT_SCAN_DONE, tag, sizeof tag, 0);
+    radio_event_take(&e);
+    take_ring();
+    radio_event_log(&e);
+    take_ring();
+    check("events: a line names the event",
+          same(ring_text, "radio: event WIFI_EVENT_SCAN_DONE id=1 size=3 "
+                          "data=ab01ff\n"));
+
+    // A wait that finds one returns at once; one that finds none and has no
+    // time polls; one with time waits at least as long as it was given.
+    w_event_post(wifi_base, 9, NULL, 0, 0);
+    check("events: a wait that finds an event takes it",
+          radio_event_wait(&e, 0) == 1 && e.id == 9);
+    check("events: a poll that finds none answers 0",
+          radio_event_wait(&e, 0) == 0);
+    uint64_t before = radio_now_ns();
+    check("events: a wait with time and no event answers 0",
+          radio_event_wait(&e, 2 * MS) == 0);
+    check("events: and has waited at least its time",
+          radio_now_ns() - before >= 2 * MS);
+
+    // A wait is parked and another thread's post wakes it.
+    poster_done = 0;
+    make_task(poster_task, "poster", 5, NULL);
+    check("events: a wait is woken by another thread's post",
+          radio_event_wait(&e, RADIO_FOREVER) == 1 &&
+              e.id == RADIO_WIFI_EVENT_STA_START && e.kept == 2 &&
+              e.data[1] == 9);
+    YIELD_UNTIL(poster_done == 1);
+    end_group("wifi events");
+}
+
+// ---- The scan's lines ------------------------------------------------------
+
+static struct radio_ap_record make_record(const char *ssid, uint8_t channel,
+                                          int8_t rssi, uint32_t auth) {
+    struct radio_ap_record r;
+    uint8_t *raw = (uint8_t *)&r;
+    for (uint32_t i = 0; i < sizeof r; i = i + 1) {
+        raw[i] = 0;
+    }
+    for (uint32_t i = 0; ssid[i] != '\0' && i < 32; i = i + 1) {
+        r.ssid[i] = (uint8_t)ssid[i];
+    }
+    r.primary = channel;
+    r.rssi = rssi;
+    r.authmode = auth;
+    r.bssid[0] = 0x0a;
+    r.bssid[1] = 0x1b;
+    r.bssid[2] = 0x2c;
+    r.bssid[3] = 0x3d;
+    r.bssid[4] = 0x4e;
+    r.bssid[5] = 0x5f;
+    return r;
+}
+
+static void scan_lines(void) {
+    check("scan: the authentication modes have their names",
+          same(radio_scan_auth_name(0), "OPEN") &&
+              same(radio_scan_auth_name(1), "WEP") &&
+              same(radio_scan_auth_name(2), "WPA_PSK") &&
+              same(radio_scan_auth_name(3), "WPA2_PSK") &&
+              same(radio_scan_auth_name(4), "WPA_WPA2_PSK") &&
+              same(radio_scan_auth_name(5), "WPA2_ENTERPRISE") &&
+              same(radio_scan_auth_name(6), "WPA3_PSK") &&
+              same(radio_scan_auth_name(7), "WPA2_WPA3_PSK") &&
+              same(radio_scan_auth_name(8), "WAPI_PSK") &&
+              same(radio_scan_auth_name(9), "OWE") &&
+              same(radio_scan_auth_name(10), "WPA3_ENT_192") &&
+              same(radio_scan_auth_name(13), "DPP") &&
+              same(radio_scan_auth_name(15), "WPA2_WPA3_ENTERPRISE"));
+    check("scan: a mode the library has not been given is UNKNOWN",
+          same(radio_scan_auth_name(16), "UNKNOWN") &&
+              same(radio_scan_auth_name(0xffffffffu), "UNKNOWN"));
+
+    char out_text[200];
+    const uint8_t plain[] = "Cafe Wi-Fi 5";
+    check("scan: a printable SSID is as it is",
+          radio_scan_escape_ssid(out_text, sizeof out_text, plain, 33) == 12 &&
+              same(out_text, "Cafe Wi-Fi 5"));
+    const uint8_t quoted[] = "a\"b\\c";
+    radio_scan_escape_ssid(out_text, sizeof out_text, quoted, 33);
+    check("scan: a quote and a backslash are printable ASCII",
+          same(out_text, "a\"b\\c"));
+    const uint8_t edges[] = {0x20, 0x7e, 0x1f, 0x7f, 0x80, 0xff, 0x00, 'z'};
+    check("scan: a byte outside 0x20 to 0x7e is \\xNN",
+          radio_scan_escape_ssid(out_text, sizeof out_text, edges, 33) == 18 &&
+              same(out_text, " ~\\x1f\\x7f\\x80\\xff"));
+    const uint8_t utf8[] = {'c', 'a', 'f', 0xc3, 0xa9, 0};
+    radio_scan_escape_ssid(out_text, sizeof out_text, utf8, 33);
+    check("scan: UTF-8 is escaped byte by byte", same(out_text, "caf\\xc3\\xa9"));
+    const uint8_t newline[] = {'a', '\n', '\r', '\t', 'b', 0};
+    radio_scan_escape_ssid(out_text, sizeof out_text, newline, 33);
+    check("scan: a control character cannot make a line of its own",
+          same(out_text, "a\\x0a\\x0d\\x09b"));
+    const uint8_t empty[] = {0};
+    check("scan: an empty SSID is empty",
+          radio_scan_escape_ssid(out_text, sizeof out_text, empty, 33) == 0 &&
+              out_text[0] == '\0');
+    uint8_t full[33];
+    for (uint32_t i = 0; i < 32; i = i + 1) {
+        full[i] = 'A';
+    }
+    full[32] = 0;
+    check("scan: an SSID of the longest length",
+          radio_scan_escape_ssid(out_text, sizeof out_text, full, 33) == 32);
+    uint8_t unterminated[8] = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'};
+    check("scan: a field with no end is read to its length only",
+          radio_scan_escape_ssid(out_text, sizeof out_text, unterminated, 8) ==
+              8);
+    char small[6];
+    check("scan: a small buffer is cut, and the answer is the whole length",
+          radio_scan_escape_ssid(small, sizeof small, edges, 33) == 18 &&
+              same(small, " ~\\x1"));
+    check("scan: a buffer of nothing is not written",
+          radio_scan_escape_ssid(NULL, 0, edges, 33) == 18);
+
+    struct radio_ap_record cafe = make_record("Cafe", 6, -57, 3);
+    uint32_t n = radio_scan_format(out_text, sizeof out_text, &cafe);
+    check("scan: a network's line",
+          same(out_text, "radio: B4 network: ssid=\"Cafe\" channel=6 rssi=-57 "
+                         "auth=WPA2_PSK bssid=0a:1b:2c:3d:4e:5f") &&
+              n == length(out_text));
+    struct radio_ap_record hidden = make_record("", 11, -91, 0);
+    radio_scan_format(out_text, sizeof out_text, &hidden);
+    check("scan: a hidden network has an empty name",
+          same(out_text, "radio: B4 network: ssid=\"\" channel=11 rssi=-91 "
+                         "auth=OPEN bssid=0a:1b:2c:3d:4e:5f"));
+    struct radio_ap_record odd = make_record("a\x01z", 1, 5, 99);
+    radio_scan_format(out_text, sizeof out_text, &odd);
+    check("scan: an escaped name, a signal above 0 and an unknown mode",
+          same(out_text, "radio: B4 network: ssid=\"a\\x01z\" channel=1 "
+                         "rssi=5 auth=UNKNOWN bssid=0a:1b:2c:3d:4e:5f"));
+    cafe.bssid[0] = 0x00;
+    cafe.bssid[5] = 0x07;
+    radio_scan_format(out_text, sizeof out_text, &cafe);
+    check("scan: an address octet is two digits",
+          contains(out_text, "bssid=00:1b:2c:3d:4e:07"));
+    char cut[30];
+    check("scan: a line that does not fit is cut",
+          radio_scan_format(cut, sizeof cut, &cafe) == 29 &&
+              same(cut, "radio: B4 network: ssid=\"Cafe"));
+    end_group("scan lines");
+}
+
+// ---- The rest of the Wi-Fi table and the libraries' hooks -------------------
+
+WIFI_FN(int32_t, w_env_is_chip, _env_is_chip, (void), ())
+WIFI_VOID(w_dport_start, _dport_access_stall_other_cpu_start_wrap, (void), ())
+WIFI_VOID(w_dport_end, _dport_access_stall_other_cpu_end_wrap, (void), ())
+WIFI_VOID(w_apb_request, _wifi_apb80m_request, (void), ())
+WIFI_VOID(w_apb_release, _wifi_apb80m_release, (void), ())
+WIFI_FN(int32_t, w_get_time, _get_time, (void *t), (t))
+WIFI_FN(uint32_t, w_slowclk, _slowclk_cal_get, (void), ())
+WIFI_FN(uint32_t, w_log_timestamp, _log_timestamp, (void), ())
+
+extern int net80211_printf(const char *format, ...);
+extern int pp_printf(const char *format, ...);
+extern int coexist_printf(const char *format, ...);
+extern int add_mic_ie_bip(void *p);
+extern void ieee80211_free_beacon_eb(void);
+extern int ieee80211_pwrsave(void *p1, void *p2);
+extern int ieee80211_set_tim(void *p, int arg);
+extern int ieee80211_is_bufferable_mmpdu(void *p);
+extern void cnx_node_leave(void *p, uint8_t arg);
+
+static uint32_t slow_regs[2];
+
+static uint32_t slow_reader(uintptr_t address) {
+    return address == 0x600C002Cu ? slow_regs[0]
+           : address == 0x60008054u ? slow_regs[1]
+                                    : 0xdeadbeefu;
+}
+
+static void log_writev_through_table(uint32_t level, const char *tag,
+                                     const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    void (*writev)(uint32_t, const char *, const char *, va_list) =
+        (void (*)(uint32_t, const char *, const char *, va_list))
+            g_wifi_osi_funcs._log_writev;
+    writev(level, tag, format, args);
+    va_end(args);
+}
+
+static void wifi_entries(void) {
+    check("entries: the chip is a chip", w_env_is_chip() != 0);
+    w_dport_start();
+    w_dport_end();
+    w_apb_request();
+    w_apb_release();
+    check("entries: the stall and the APB requests do nothing", 1);
+
+    // `os_get_time`: seconds and microseconds from the Monotonic clock.
+    struct {
+        int64_t sec;
+        int32_t usec;
+    } t1 = {-1, -1}, t2 = {-1, -1};
+    uint64_t lo = radio_now_us();
+    check("entries: the time is answered 0", w_get_time(&t1) == 0);
+    uint64_t hi = radio_now_us();
+    uint64_t composed = (uint64_t)t1.sec * 1000000u + (uint64_t)t1.usec;
+    check("entries: and is the clock's microseconds", composed >= lo &&
+                                                      composed <= hi);
+    check("entries: in seconds and microseconds",
+          t1.sec >= 0 && t1.usec >= 0 && t1.usec < 1000000);
+    uint64_t start = radio_now_ns();
+    while (radio_now_ns() - start < 3 * MS) {
+    }
+    w_get_time(&t2);
+    check("entries: a later time is not an earlier one",
+          t2.sec > t1.sec || (t2.sec == t1.sec && t2.usec > t1.usec));
+    uint32_t stamp1 = w_log_timestamp();
+    uint32_t spin = (uint32_t)(radio_now_ns() / 1000000ull);
+    while ((uint32_t)(radio_now_ns() / 1000000ull) == spin) {
+    }
+    check("entries: the log's timestamp counts milliseconds, forward",
+          w_log_timestamp() > stamp1);
+
+    // The slow clock: the crystal's, the register's or the nominal one, a
+    // 19-bit period cut to the 12 bits the libraries keep.
+    radio_slowclk_set_reader(slow_reader);
+    slow_regs[0] = 1u << 26;
+    slow_regs[1] = 0x400000u;
+    check("entries: the slow clock on the crystal is a microsecond a tick",
+          w_slowclk() == 4096u);
+    slow_regs[0] = 0;
+    check("entries: the slow clock is the calibration, in 12 bits",
+          w_slowclk() == (0x400000u >> 7));
+    slow_regs[0] = 0xfbffffffu;
+    check("entries: only bit 26 chooses the crystal",
+          w_slowclk() == (0x400000u >> 7));
+    slow_regs[1] = 0;
+    check("entries: an uncalibrated clock is the RC oscillator's period",
+          w_slowclk() == 30117u);
+    radio_slowclk_set_reader(NULL);
+
+    // The log: the library's own line, whole.
+    take_ring();
+    log_writev_through_table(3, "wifi", "I (%u) %s: mode %d\n", 7u, "wifi", -3);
+    take_ring();
+    check("entries: the log's line is the library's, newline cut",
+          same(ring_text, "I (7) wifi: mode -3\n"));
+    log_writev_through_table(3, "wifi",
+                             "\033[0;32mI (%u) %s: up\033[0m\n", 8u, "wifi");
+    take_ring();
+    check("entries: and a colour code is not part of it",
+          same(ring_text, "I (8) wifi: up\n"));
+    log_writev_through_table(3, "wifi", "\n");
+    take_ring();
+    check("entries: a log of nothing is no line", ring_text[0] == '\0');
+    log_writev_through_table(3, "wifi", "%c%c", 'o', 'k');
+    take_ring();
+    check("entries: a character", same(ring_text, "ok\n"));
+    // `_log_write` is variadic: called through its table with the arguments
+    // the library gives it.
+    ((void (*)(uint32_t, const char *, const char *, ...))
+         g_wifi_osi_funcs._log_write)(3, "wifi", "I (%u) %s: v%d\n", 9u, "wifi",
+                                      12);
+    take_ring();
+    check("entries: the variadic entry takes the library's arguments",
+          same(ring_text, "I (9) wifi: v12\n"));
+
+    // The print hooks: `tag: text`, cut as ESP-IDF cuts it.
+    take_ring();
+    net80211_printf("scan %d done\n", 4);
+    pp_printf("rx %s", "ok  \r\n");
+    coexist_printf("coex %u\n", 9u);
+    take_ring();
+    check("entries: the libraries' print hooks name themselves",
+          same(ring_text, "net80211: scan 4 done\npp: rx ok\ncoexist: coex 9\n"));
+    check("entries: and answer the length formatted",
+          net80211_printf("%s\n", "abc") == 4);
+    take_ring();
+    net80211_printf("\n");
+    net80211_printf("x");
+    take_ring();
+    check("entries: a text with nothing or one character is not logged",
+          ring_text[0] == '\0');
+
+    // The hooks the library expects its host to define: no-ops, as ESP-IDF's.
+    check("entries: the libraries' hooks answer what ESP-IDF's do",
+          add_mic_ie_bip(NULL) == 0 && ieee80211_pwrsave(NULL, NULL) == 0 &&
+              ieee80211_set_tim(NULL, 1) == 0 &&
+              ieee80211_is_bufferable_mmpdu(NULL) == 0);
+    ieee80211_free_beacon_eb();
+    cnx_node_leave(NULL, 0);
+    end_group("wifi entries");
+}
+
+// ---- Coexistence ------------------------------------------------------------
+
+WIFI_FN(int32_t, w_coex_init, _coex_init, (void), ())
+WIFI_VOID(w_coex_deinit, _coex_deinit, (void), ())
+WIFI_FN(int32_t, w_coex_enable, _coex_enable, (void), ())
+WIFI_VOID(w_coex_disable, _coex_disable, (void), ())
+WIFI_FN(uint32_t, w_coex_status, _coex_status_get, (void), ())
+WIFI_FN(int32_t, w_coex_request, _coex_wifi_request,
+        (uint32_t e, uint32_t l, uint32_t d), (e, l, d))
+WIFI_FN(int32_t, w_coex_release, _coex_wifi_release, (uint32_t e), (e))
+WIFI_FN(int32_t, w_coex_channel, _coex_wifi_channel_set,
+        (uint8_t p, uint8_t s), (p, s))
+WIFI_FN(int32_t, w_coex_duration, _coex_event_duration_get,
+        (uint32_t e, uint32_t *d), (e, d))
+WIFI_FN(int32_t, w_coex_pti, _coex_pti_get, (uint32_t e, uint8_t *p), (e, p))
+WIFI_VOID(w_coex_bit_clear, _coex_schm_status_bit_clear,
+          (uint32_t t, uint32_t s), (t, s))
+WIFI_VOID(w_coex_bit_set, _coex_schm_status_bit_set, (uint32_t t, uint32_t s),
+          (t, s))
+WIFI_FN(int32_t, w_coex_interval_set, _coex_schm_interval_set, (uint32_t i),
+        (i))
+WIFI_FN(uint32_t, w_coex_interval_get, _coex_schm_interval_get, (void), ())
+WIFI_FN(uint8_t, w_coex_period, _coex_schm_curr_period_get, (void), ())
+WIFI_FN(void *, w_coex_phase, _coex_schm_curr_phase_get, (void), ())
+WIFI_FN(int32_t, w_coex_start_cb, _coex_register_start_cb,
+        (int (*cb)(void)), (cb))
+WIFI_FN(int32_t, w_coex_restart, _coex_schm_process_restart, (void), ())
+WIFI_FN(int32_t, w_coex_register_cb, _coex_schm_register_cb,
+        (int t, int (*cb)(int)), (t, cb))
+WIFI_FN(int32_t, w_coex_flex_set, _coex_schm_flexible_period_set, (uint8_t p),
+        (p))
+WIFI_FN(uint8_t, w_coex_flex_get, _coex_schm_flexible_period_get, (void), ())
+COEX_FN(int32_t, c_debug_matrix, _debug_matrix_init, (int e, int s, int r),
+        (e, s, r))
+
+// What the stand-in library saw: the last call's name and arguments.
+static const char *coex_called;
+static uint32_t coex_args[3];
+
+static int fake_init(void) {
+    coex_called = "init";
+    return 11;
+}
+static void fake_deinit(void) {
+    coex_called = "deinit";
+}
+static int fake_enable(void) {
+    coex_called = "enable";
+    return 12;
+}
+static void fake_disable(void) {
+    coex_called = "disable";
+}
+static uint32_t fake_status(uint8_t bitmap) {
+    coex_called = "status";
+    coex_args[0] = bitmap;
+    return 0x55;
+}
+static int fake_request(uint32_t e, uint32_t l, uint32_t d) {
+    coex_called = "request";
+    coex_args[0] = e;
+    coex_args[1] = l;
+    coex_args[2] = d;
+    return 13;
+}
+static int fake_release(uint32_t e) {
+    coex_called = "release";
+    coex_args[0] = e;
+    return 14;
+}
+static int fake_channel(uint8_t p, uint8_t s) {
+    coex_called = "channel";
+    coex_args[0] = p;
+    coex_args[1] = s;
+    return 15;
+}
+static int fake_duration(uint32_t e, uint32_t *d) {
+    coex_called = "duration";
+    coex_args[0] = e;
+    *d = 77;
+    return 16;
+}
+static int fake_pti(uint32_t e, uint8_t *p) {
+    coex_called = "pti";
+    coex_args[0] = e;
+    *p = 5;
+    return 17;
+}
+static void fake_bit_clear(uint32_t t, uint32_t s) {
+    coex_called = "bit_clear";
+    coex_args[0] = t;
+    coex_args[1] = s;
+}
+static void fake_bit_set(uint32_t t, uint32_t s) {
+    coex_called = "bit_set";
+    coex_args[0] = t;
+    coex_args[1] = s;
+}
+static int fake_interval_set(uint32_t i) {
+    coex_called = "interval_set";
+    coex_args[0] = i;
+    return 18;
+}
+static uint32_t fake_interval_get(void) {
+    coex_called = "interval_get";
+    return 19;
+}
+static uint8_t fake_period(void) {
+    coex_called = "period";
+    return 20;
+}
+static void *fake_phase(void) {
+    coex_called = "phase";
+    return (void *)0x1234;
+}
+static int fake_start_cb(int (*cb)(void)) {
+    coex_called = "start_cb";
+    coex_args[0] = (uint32_t)(uintptr_t)cb;
+    return 21;
+}
+static int fake_restart(void) {
+    coex_called = "restart";
+    return 22;
+}
+static int fake_register_cb(int type, int (*cb)(int)) {
+    coex_called = "register_cb";
+    coex_args[0] = (uint32_t)type;
+    coex_args[1] = (uint32_t)(uintptr_t)cb;
+    return 23;
+}
+static int a_start_callback(void) {
+    return 0;
+}
+static int a_callback(int x) {
+    return x;
+}
+
+static void coexistence(void) {
+    // No library installed: what ESP-IDF's wrappers answer when coexistence
+    // is off.
+    radio_coex_install(NULL);
+    uint32_t duration = 5;
+    uint8_t pti = 5;
+    check("coex: with no library every member answers its wrapper's default",
+          w_coex_init() == 0 && w_coex_enable() == 0 && w_coex_status() == 0 &&
+              w_coex_request(1, 2, 3) == 0 && w_coex_release(1) == 0 &&
+              w_coex_channel(6, 0) == 0 && w_coex_duration(1, &duration) == 0 &&
+              w_coex_pti(1, &pti) == 0 && w_coex_interval_set(3) == 0 &&
+              w_coex_interval_get() == 0 && w_coex_period() == 0 &&
+              w_coex_phase() == NULL && w_coex_start_cb(a_start_callback) == 0 &&
+              w_coex_restart() == 0 &&
+              w_coex_register_cb(1, a_callback) == 0);
+    w_coex_deinit();
+    w_coex_disable();
+    w_coex_bit_set(1, 2);
+    w_coex_bit_clear(1, 2);
+    check("coex: and an argument is left as it was",
+          duration == 5 && pti == 5);
+
+    static const struct radio_coex_lib fakes = {
+        .init = fake_init,
+        .deinit = fake_deinit,
+        .enable = fake_enable,
+        .disable = fake_disable,
+        .status_get = fake_status,
+        .wifi_request = fake_request,
+        .wifi_release = fake_release,
+        .wifi_channel_set = fake_channel,
+        .event_duration_get = fake_duration,
+        .pti_get = fake_pti,
+        .schm_status_bit_clear = fake_bit_clear,
+        .schm_status_bit_set = fake_bit_set,
+        .schm_interval_set = fake_interval_set,
+        .schm_interval_get = fake_interval_get,
+        .schm_curr_period_get = fake_period,
+        .schm_curr_phase_get = fake_phase,
+        .register_start_cb = fake_start_cb,
+        .schm_process_restart = fake_restart,
+        .schm_register_cb = fake_register_cb,
+    };
+    radio_coex_install(&fakes);
+    coex_called = "";
+    check("coex: init is the library's init", w_coex_init() == 11 &&
+              same(coex_called, "init"));
+    check("coex: enable is the library's enable", w_coex_enable() == 12 &&
+              same(coex_called, "enable"));
+    w_coex_deinit();
+    check("coex: deinit", same(coex_called, "deinit"));
+    w_coex_disable();
+    check("coex: disable", same(coex_called, "disable"));
+    check("coex: status asks for the Wi-Fi's bitmap",
+          w_coex_status() == 0x55 && same(coex_called, "status") &&
+              coex_args[0] == 1);
+    check("coex: a request's three words", w_coex_request(4, 5, 6) == 13 &&
+              same(coex_called, "request") && coex_args[0] == 4 &&
+              coex_args[1] == 5 && coex_args[2] == 6);
+    check("coex: a release", w_coex_release(9) == 14 && coex_args[0] == 9);
+    check("coex: the channel's two", w_coex_channel(11, 2) == 15 &&
+              coex_args[0] == 11 && coex_args[1] == 2);
+    check("coex: the duration is written through",
+          w_coex_duration(8, &duration) == 16 && duration == 77 &&
+              coex_args[0] == 8);
+    check("coex: and the PTI", w_coex_pti(7, &pti) == 17 && pti == 5 &&
+                                   coex_args[0] == 7);
+    w_coex_bit_clear(3, 4);
+    check("coex: a status bit cleared", same(coex_called, "bit_clear") &&
+              coex_args[0] == 3 && coex_args[1] == 4);
+    w_coex_bit_set(5, 6);
+    check("coex: and set", same(coex_called, "bit_set") && coex_args[0] == 5 &&
+                               coex_args[1] == 6);
+    check("coex: the interval", w_coex_interval_set(90) == 18 &&
+              coex_args[0] == 90 && w_coex_interval_get() == 19);
+    check("coex: the period and the phase", w_coex_period() == 20 &&
+              w_coex_phase() == (void *)0x1234);
+    check("coex: the start callback is passed on",
+          w_coex_start_cb(a_start_callback) == 21 &&
+              coex_args[0] == (uint32_t)(uintptr_t)a_start_callback);
+    check("coex: the scheme's restart", w_coex_restart() == 22);
+    check("coex: a callback of a type", w_coex_register_cb(2, a_callback) == 23 &&
+              coex_args[0] == 2 &&
+              coex_args[1] == (uint32_t)(uintptr_t)a_callback);
+
+    // The flexible period is the wrapper's own, whatever the library is: the
+    // power management it belongs to is off.
+    coex_called = "";
+    check("coex: the flexible period is set to nothing and read as 1",
+          w_coex_flex_set(7) == 0 && w_coex_flex_get() == 1 &&
+              same(coex_called, ""));
+    check("coex: the debug matrix is not supported",
+          c_debug_matrix(1, 2, 0) == 0x106);
+    radio_coex_install(NULL);
+    check("coex: a library taken away is gone", w_coex_init() == 0);
+    end_group("coexistence");
+}
+
+// ---- The kernel objects the adapter counts ---------------------------------
+
+// A task that parks on a semaphore until it is given one: the tasks of the
+// higher bands cannot be waited for by yielding, a yield reaching no lower
+// level.
+static struct radio_sem *obj_sem;
+
+static void obj_task(void *arg) {
+    (void)arg;
+    idle_started = idle_started + 1;
+    radio_sem_take(obj_sem, RADIO_FOREVER);
+    idle_ended = idle_ended + 1;
+}
+
+static void objects(void) {
+    obj_sem = radio_sem_create(8, 0);
+    radio_obj_reset();
+    check("objects: none at the start", radio_obj_threads_now() == 0 &&
+                                         radio_obj_threads_peak() == 0);
+    released = 0;
+    idle_started = 0;
+    idle_ended = 0;
+    void *h = NULL;
+    int made = radio_task_create(RADIO_OWNER_WIFI, obj_task, "o1", 2304, NULL,
+                                 5, &h, 0);
+    made += radio_task_create(RADIO_OWNER_WIFI, obj_task, "o2", 2304, NULL, 5,
+                              &h, 0);
+    made += radio_task_create(RADIO_OWNER_BT, obj_task, "o3", 2304, NULL, 5,
+                              &h, 0);
+    made += radio_task_create(RADIO_OWNER_TIMER, obj_task, "o4", 2304, NULL, 5,
+                              &h, 0);
+    check("objects: the four tasks are made", made == 4);
+    if (made != 4) {
+        end_group("kernel objects");
+        return;
+    }
+    check("objects: each task is counted under its owner",
+          radio_obj_now(RADIO_OBJ_WIFI) == 2 &&
+              radio_obj_now(RADIO_OBJ_BT) == 1 &&
+              radio_obj_now(RADIO_OBJ_TIMER) == 1 &&
+              radio_obj_now(RADIO_OBJ_INTR) == 0);
+    check("objects: the threads are their sum, and that is the peak",
+          radio_obj_threads_now() == 4 && radio_obj_threads_peak() == 4);
+    YIELD_UNTIL(idle_started == 4);
+    check("objects: running does not change them",
+          radio_obj_threads_now() == 4);
+    for (uint32_t i = 0; i < 4; i = i + 1) {
+        radio_sem_give(obj_sem);
+    }
+    YIELD_UNTIL(idle_ended == 4 && radio_obj_threads_now() == 0);
+    check("objects: a task that ended is no longer counted",
+          radio_obj_now(RADIO_OBJ_WIFI) == 0 && radio_obj_now(RADIO_OBJ_BT) == 0 &&
+              radio_obj_now(RADIO_OBJ_TIMER) == 0);
+    check("objects: and the peak of each is held",
+          radio_obj_peak(RADIO_OBJ_WIFI) == 2 &&
+              radio_obj_peak(RADIO_OBJ_BT) == 1 &&
+              radio_obj_peak(RADIO_OBJ_TIMER) == 1 &&
+              radio_obj_threads_peak() == 4);
+    released = 0;
+    idle_started = 0;
+    idle_ended = 0;
+    radio_task_create(RADIO_OWNER_WIFI, obj_task, "o5", 2304, NULL, 5, &h, 0);
+    YIELD_UNTIL(idle_started == 1);
+    check("objects: a later task counts from where the others left it",
+          radio_obj_now(RADIO_OBJ_WIFI) == 1 && radio_obj_threads_now() == 1 &&
+              radio_obj_peak(RADIO_OBJ_WIFI) == 2);
+    radio_sem_give(obj_sem);
+    YIELD_UNTIL(idle_ended == 1 && radio_obj_threads_now() == 0);
+
+    // An interrupt thread counts itself, a Waiter and an Event.
+    radio_intr_begin(RADIO_GROUP_WIFI);
+    check("objects: an interrupt thread holds a Waiter and an Event",
+          radio_obj_now(RADIO_OBJ_INTR) == 1 &&
+              radio_obj_now(RADIO_OBJ_WAITER) == 1 &&
+              radio_obj_now(RADIO_OBJ_EVENT) == 1 &&
+              radio_obj_threads_now() == 1);
+    radio_intr_unbind(RADIO_GROUP_WIFI);
+    check("objects: and gives them back when it is unbound",
+          radio_obj_now(RADIO_OBJ_INTR) == 0 &&
+              radio_obj_now(RADIO_OBJ_WAITER) == 0 &&
+              radio_obj_now(RADIO_OBJ_EVENT) == 0 &&
+              radio_obj_peak(RADIO_OBJ_WAITER) == 1 &&
+              radio_obj_threads_now() == 0);
+    radio_intr_unbind(RADIO_GROUP_WIFI);
+    check("objects: a second unbind gives nothing twice",
+          radio_obj_now(RADIO_OBJ_WAITER) == 0 && radio_obj_threads_now() == 0);
+    radio_obj_sub(RADIO_OBJ_WIFI);
+    check("objects: a count does not go below none",
+          radio_obj_now(RADIO_OBJ_WIFI) == 0 && radio_obj_threads_now() == 0);
+
+    take_ring();
+    radio_obj_report("B4");
+    take_ring();
+    check("objects: the report",
+          same(ring_text, "radio: B4 objects: threads now 0 peak 4 (wifi 2, "
+                          "bt 1, timer 1, intr 1); waiters now 0 peak 1; "
+                          "events now 0 peak 1\n"));
+    radio_obj_reset();
+    end_group("kernel objects");
+}
+
+// ---- The guards -------------------------------------------------------------
+
+static uint32_t guard_clock;
+
+static uint32_t guard_clock_now(void) {
+    return guard_clock;
+}
+
+#if defined(__XTENSA__)
+#define COUNTS_PER_MS 240000u
+#else
+#define COUNTS_PER_MS 1000000u
+#endif
+
+// Another thread's dump of a thread that is in a table entry, and one that has
+// left it.
+static void *where_sem;
+static volatile uint32_t where_dumped;
+
+static void where_task(void *arg) {
+    (void)arg;
+    radio_trace_ignore_self();
+    radio_rtos_dump();
+    where_dumped = 1;
+    radio_sem_give(where_sem);
+}
+
+// A send whose item is taken, then preempted by the receiver for longer than
+// the send's timeout, still answers success: the item was queued before the
+// preemption, and the deadline is read only by a wait.
+static void *late_queue;
+
+static void late_receiver(void *arg) {
+    (void)arg;
+    uint32_t item = 0;
+    radio_queue_recv(late_queue, &item, RADIO_FOREVER);
+    // Longer than the sender's 10 ms timeout, at the level that keeps it from
+    // running: only the clock ends it.
+    uint64_t start = radio_now_ns();
+    while (radio_now_ns() - start < 40 * MS) {
+    }
+}
+
+// ---- The list of dead stacks ----------------------------------------------
+
+// A stack is listed while its thread is still on it, and handed to a new task
+// only once the thread is gone. An entry read before that is asked of the
+// kernel is claimed afterwards only if it still holds the same thread's stack:
+// a stack taken and listed again by another thread, while the call was away, is
+// not the one the call found gone. The hook stands for that other thread.
+static volatile uint32_t ended_id;
+static volatile uint32_t ended_at;
+
+static void ended_task(void *arg) {
+    (void)arg;
+    ended_id = (uint32_t)sos_rt_thread_id();
+    ended_at = 1;
+}
+
+static void relist_as_main(void) {
+    radio_stack_relist_as((uint32_t)sos_rt_thread_id());
+}
+
+static void dead_stack_group(void) {
+    ended_at = 0;
+    void *handle = make_task(ended_task, "ended", 5, NULL);
+    check("dead stacks: a short task is made", handle != NULL);
+    YIELD_UNTIL(ended_at);
+    // Its thread is gone when the kernel says so: its stack is then listed.
+    while (sos_thread_wake(ended_id) != SOS_STATUS_REVOKED) {
+        radio_task_yield();
+    }
+    uint32_t have = 0;
+    radio_stack_set_probe_hook(relist_as_main);
+    uint8_t *taken = radio_stack_take(16, &have);
+    radio_stack_set_probe_hook(NULL);
+    check("dead stacks: an entry listed again for another thread while the "
+          "call was away is not handed out", taken == NULL);
+    // The entry is as the other thread left it; give it its own id back and
+    // the stack is the call's.
+    radio_stack_relist_as(ended_id);
+    taken = radio_stack_take(16, &have);
+    check("dead stacks: with the thread that is gone it is", taken != NULL &&
+                                                          have >= 16);
+    radio_free(taken);
+
+    // The list full of threads that are gone: a stack to be listed makes room
+    // by freeing one. With every entry listed again meanwhile, none is freed.
+    uint8_t *mine[40];
+    uint32_t listed = 0;
+    int full = 0;
+    for (uint32_t k = 0; k < 40 && !full; k = k + 1) {
+        mine[k] = radio_malloc_internal(16);
+        radio_stack_retire(mine[k], 16, ended_id);
+        listed = k + 1;
+        for (uint32_t j = 0; j < k; j = j + 1) {
+            full = full || !radio_stack_is_listed(mine[j]);
+        }
+    }
+    check("dead stacks: the list filled", full);
+    uint8_t *extra = radio_malloc_internal(16);
+    radio_stack_set_probe_hook(relist_as_main);
+    radio_stack_retire(extra, 16, ended_id);
+    radio_stack_set_probe_hook(NULL);
+    check("dead stacks: no entry listed again meanwhile is freed to make room",
+          !radio_stack_is_listed(extra));
+    // The list is emptied: every entry is a thread that is gone again, and a
+    // take that nothing fits frees them all.
+    radio_stack_relist_as(ended_id);
+    uint32_t big = 0;
+    (void)radio_stack_take(0x7fffffffu, &big);
+    check("dead stacks: and the list is emptied", !radio_stack_is_listed(extra));
+    radio_free(extra);
+    (void)listed;
+    end_group("dead stacks");
+}
+
+// The adapter's sections cover its state and nothing that calls the kernel
+// (sys.h notes each such call that is made inside one). Every group before
+// this one ran with the count watched: none made a call. A call made inside a
+// section is counted, with its name, and a wake asked for inside one runs after
+// its last leave.
+static uint32_t traps_baseline;
+
+static void traps_group(void) {
+    check("every group before this one made no kernel call inside a section",
+          radio_section_traps() == 0);
+    uint32_t before = radio_section_traps();
+    radio_cs_enter();
+    radio_section_wake((uintptr_t)sos_rt_thread_id());
+    check("a wake asked for inside a section is not made inside it",
+          radio_section_traps() == before);
+    sos_thread_wake((uintptr_t)sos_rt_thread_id());
+    check("a kernel call made inside a section is counted",
+          radio_section_traps() == before + 1);
+    check("and named", same(radio_section_trap_last(), "sos_thread_wake"));
+    radio_cs_leave();
+    sos_thread_wake((uintptr_t)sos_rt_thread_id());
+    check("a call outside a section is not counted",
+          radio_section_traps() == before + 1);
+    // The wake that was deferred set this thread's latch; a wakeable park
+    // answers it at once, which the later groups' threads would otherwise find.
+    sos_rt_wait_until(UINT64_MAX);
+    (void)sos_park();
+    sos_rt_wait_clear();
+    traps_baseline = radio_section_traps();
+    end_group("section traps");
+}
+
+static void where_group(void) {
+    late_queue = radio_queue_create(1, 4);
+    uint32_t item = 7;
+    make_task(late_receiver, "late", 23, NULL);
+    // The receiver (High) runs at once and parks on the empty queue.
+    int sent = radio_queue_send(late_queue, &item, 0, 10 * MS);
+    check("queue: a send preempted by its receiver past its timeout still "
+          "succeeds", sent == 1);
+    radio_queue_delete(late_queue);
+    radio_self_name("main");
+    where_sem = w_sem_create(1, 0);
+    (void)w_sem_create(1, 0);
+    guard_text_length = 0;
+    radio_log_set_sink(guard_sink);
+    radio_rtos_dump();
+    radio_log_set_sink(NULL);
+    check("where: a thread that has left an entry says which and how long ago",
+          contains(guard_text, "radio: thread main id ") &&
+              contains(guard_text, "not in the adapter (last left "
+                                  "radio_wifi_semphr_create "));
+    where_dumped = 0;
+    guard_text_length = 0;
+    radio_log_set_sink(guard_sink);
+    make_task(where_task, "where", 5, NULL);
+    w_sem_take(where_sem, 0xffffffffu);
+    radio_log_set_sink(NULL);
+    check("where: the other thread's dump was made while this one waited",
+          where_dumped == 1);
+    check("where: and says this thread is in the table's take, with what it "
+          "waits on",
+          contains(guard_text, "radio: thread main id ") &&
+              contains(guard_text, ": in radio_wifi_semphr_take for ") &&
+              contains(guard_text, "radio:   parked on semaphore ") &&
+              contains(guard_text, "radio: thread where id "));
+    radio_sem_delete(where_sem);
+    end_group("where");
+}
+
+static void guards(void) {
+    check("watchdog: the watchdog is at Rt3, above every other owner",
+          radio_band(RADIO_OWNER_WATCHDOG, 22) == RADIO_BAND_RT3 &&
+              RADIO_BAND_RT3 == 7u &&
+              radio_band(RADIO_OWNER_TIMER, 22) == RADIO_BAND_RT0 &&
+              radio_band(RADIO_OWNER_BT, 22) == RADIO_BAND_RT1);
+    take_ring();
+    radio_section_set_clock(guard_clock_now);
+    guard_clock = 1000;
+    check("section: outside a section nothing is held",
+          radio_section_held_check(50) == 0);
+    radio_cs_enter();
+    guard_clock = 1000 + 40 * COUNTS_PER_MS;
+    check("section: one held less than the limit is not told",
+          radio_section_held_check(50) == 0);
+    guard_clock = 1000 + 60 * COUNTS_PER_MS;
+    check("section: one held more is", radio_section_held_check(50) == 1);
+    take_ring();
+    check("section: and said, with its length, thread and site",
+          contains(ring_text, "radio: section held 60 ms by thread ") &&
+              contains(ring_text, " at site "));
+    check("section: once for each section",
+          radio_section_held_check(50) == 1 && radio_log_pending() == 0);
+    radio_cs_leave();
+    check("section: and not when it is left", radio_section_held_check(50) == 0);
+    radio_cs_enter();
+    guard_clock = guard_clock + 70 * COUNTS_PER_MS;
+    check("section: the next section is told again",
+          radio_section_held_check(50) == 1 && radio_log_pending() != 0);
+    radio_cs_leave();
+    radio_section_set_clock(NULL);
+    radio_section_reset();
+    take_ring();
+    end_group("guards");
+}
+
 int32_t radio_rtos_test(void) {
     // Before any round has reset them, the lines are as the process starts.
     for (uint32_t slot = 0; slot < RADIO_LINES; slot = slot + 1) {
@@ -2332,11 +3447,23 @@ int32_t radio_rtos_test(void) {
     sections();
     section_lengths();
     ring();
+    wifi_events();
+    scan_lines();
+    wifi_entries();
+    coexistence();
+    objects();
+    where_group();
+    guards();
+    dead_stack_group();
+    traps_group();
     return total_failed == 0 ? 0 : 1;
 }
 
 // The last line of the run, after the interrupt rounds.
 int32_t radio_rtos_finish(void) {
+    check("no kernel call was made inside a section, in any group or round",
+          radio_section_traps() == traps_baseline);
+    end_group("sections held no kernel call");
     out("SOS radiortos: done\n");
     return total_failed == 0 ? 0 : 1;
 }

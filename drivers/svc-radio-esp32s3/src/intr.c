@@ -71,6 +71,15 @@ struct line {
     volatile uint32_t ran;
     uint32_t fires;
     uint32_t worst;
+    // The storm guard: the window's start and its fires, the lines held for
+    // a storm, the last storm's fires and handler, and whether the first fire
+    // has been told.
+    uint64_t window_at;
+    uint32_t window_fires;
+    uint32_t storms;
+    uint32_t storm_fires;
+    uintptr_t storm_handler;
+    uint32_t first_told;
 };
 
 static struct line lines[RADIO_LINES] = {
@@ -92,6 +101,35 @@ static struct isr isrs[CPU_INTERRUPTS];
 
 // Registrations the adapter refused.
 static uint32_t refused;
+
+// What the libraries did to the lines, the last `RADIO_INTR_HISTORY`.
+struct history {
+    uint32_t at;
+    const char *what;
+    uint32_t a, b, c, d;
+};
+
+static struct history history[RADIO_INTR_HISTORY];
+static uint32_t history_written;
+
+static void note_history(const char *what, uint32_t a, uint32_t b, uint32_t c,
+                         uint32_t d) {
+    radio_cs_enter();
+    struct history *h = &history[history_written % RADIO_INTR_HISTORY];
+    h->at = radio_cycles();
+    h->what = what;
+    h->a = a;
+    h->b = b;
+    h->c = c;
+    h->d = d;
+    history_written = history_written + 1;
+    radio_cs_leave();
+}
+
+uint32_t radio_intr_history_count(void) {
+    return history_written < RADIO_INTR_HISTORY ? history_written
+                                                 : RADIO_INTR_HISTORY;
+}
 
 // The interrupt threads' IDs, 0 for none.
 static volatile uint32_t thread_ids[2];
@@ -140,6 +178,11 @@ void radio_intr_unbind(uintptr_t group) {
             lines[i].bound = 0;
         }
     }
+    if (thread_ids[group] != 0) {
+        radio_obj_sub(RADIO_OBJ_INTR);
+        radio_obj_sub(RADIO_OBJ_WAITER);
+        radio_obj_sub(RADIO_OBJ_EVENT);
+    }
     thread_ids[group] = 0;
 }
 
@@ -167,6 +210,23 @@ void radio_intr_begin(uintptr_t group) {
     // that calls it is.
     (void)radio_self();
     thread_ids[group] = (uint32_t)sos_rt_thread_id();
+    radio_self_name(group == RADIO_GROUP_WIFI ? "intr_wifi" : "intr_bt");
+    // The group's thread holds a Waiter and an Event of its own.
+    radio_obj_add(RADIO_OBJ_INTR);
+    radio_obj_add(RADIO_OBJ_WAITER);
+    radio_obj_add(RADIO_OBJ_EVENT);
+}
+
+// The thread's wait on its Waiter, marked for the dump: a thread in it is
+// parked on its lines and its stop event, which is where an idle one belongs.
+void radio_intr_wait_begin(uintptr_t group) {
+    radio_wait_begin(group == RADIO_GROUP_WIFI
+                         ? "the Wi-Fi interrupt thread's Waiter wait"
+                         : "the BT interrupt thread's Waiter wait");
+}
+
+void radio_intr_wait_end(void) {
+    radio_wait_end();
 }
 
 void radio_intr_note(uintptr_t slot, uintptr_t fires, uintptr_t worst_ns) {
@@ -190,10 +250,64 @@ static void (*handler_of(const struct line *l, void **argument))(void *) {
     return NULL;
 }
 
+// A line that fires more than `storm_fires` times in `storm_window_ns` is
+// held, as `_ints_off` holds one: the kernel keeps it masked until the
+// libraries turn it on, and the threads below the interrupt thread run again.
+// A fire costs the trap path about a hundred microseconds, so more than a
+// hundred in ten milliseconds cannot happen; the default is well above any
+// rate the libraries' lines have.
+static uint32_t storm_fires = RADIO_STORM_FIRES;
+static uint64_t storm_window_ns = RADIO_STORM_WINDOW_NS;
+
+void radio_intr_set_storm(uint32_t fires, uint64_t window_ns) {
+    storm_fires = fires != 0 ? fires : RADIO_STORM_FIRES;
+    storm_window_ns = window_ns != 0 ? window_ns : RADIO_STORM_WINDOW_NS;
+}
+
 uintptr_t radio_intr_claim(uintptr_t slot) {
     struct line *l = &lines[slot];
     l->claimed = l->claimed + 1;
+    // The first fire of a line is written out at once: it says the line came
+    // up, whatever the main thread is doing.
+    if (!l->first_told) {
+        l->first_told = 1;
+        radio_logf("radio: first fire on %s", l->name);
+        radio_log_drain();
+    }
+    radio_section_held_check(RADIO_SECTION_LIMIT_MS);
+    uint64_t now = radio_now_ns();
+    if (now - l->window_at >= storm_window_ns) {
+        l->window_at = now;
+        l->window_fires = 0;
+    }
+    l->window_fires = l->window_fires + 1;
+    if (l->off == 0 && l->window_fires > storm_fires) {
+        void *argument = NULL;
+        void (*handler)(void *) = handler_of(l, &argument);
+        l->storms = l->storms + 1;
+        l->storm_fires = l->window_fires;
+        l->storm_handler = (uintptr_t)handler;
+        l->off = 1;
+        radio_logf("radio: storm on %s: %u fires in %u us, handler %x",
+                   l->name, l->window_fires,
+                   (uint32_t)(now - l->window_at) / 1000u,
+                   (uint32_t)(uintptr_t)handler);
+        radio_log_drain();
+        return 0;
+    }
     return l->off == 0;
+}
+
+uint32_t radio_intr_storms(uint32_t slot) {
+    return lines[slot].storms;
+}
+
+uint32_t radio_intr_storm_fires(uint32_t slot) {
+    return lines[slot].storm_fires;
+}
+
+uintptr_t radio_intr_storm_handler(uint32_t slot) {
+    return lines[slot].storm_handler;
 }
 
 uintptr_t radio_intr_off(uintptr_t slot) {
@@ -217,6 +331,7 @@ void radio_intr_run(uintptr_t slot) {
 
 void radio_wifi_set_intr(int32_t cpu, uint32_t source, uint32_t number,
                          int32_t priority) {
+    RADIO_ENTRY();
     (void)cpu;
     (void)priority;
     struct line *l = by_source(source);
@@ -230,15 +345,18 @@ void radio_wifi_set_intr(int32_t cpu, uint32_t source, uint32_t number,
         return;
     }
     l->number = (int32_t)number;
+    note_history("set_intr", (uint32_t)cpu, source, number, (uint32_t)priority);
 }
 
 void radio_wifi_clear_intr(uint32_t source, uint32_t number) {
+    RADIO_ENTRY();
     // IDF's own is empty: the route stays until it is set again.
     (void)source;
     (void)number;
 }
 
 void radio_wifi_set_isr(int32_t number, void *handler, void *argument) {
+    RADIO_ENTRY();
     if (number < 0 || (uint32_t)number >= CPU_INTERRUPTS) {
         radio_logf("radio: a handler for interrupt number %d is refused",
                    number);
@@ -249,6 +367,8 @@ void radio_wifi_set_isr(int32_t number, void *handler, void *argument) {
     isrs[number].handler = (void (*)(void *))handler;
     isrs[number].argument = argument;
     radio_cs_leave();
+    note_history("set_isr", (uint32_t)number, (uint32_t)(uintptr_t)handler,
+                 (uint32_t)(uintptr_t)argument, 0);
 }
 
 // The lines a mask of CPU interrupt numbers names.
@@ -266,10 +386,16 @@ static void set_mask(uint32_t mask, uint32_t off) {
 }
 
 void radio_wifi_ints_on(uint32_t mask) {
+    RADIO_ENTRY();
+    radio_trace("ints_on", 0, mask);
+    note_history("ints_on", mask, 0, 0, 0);
     set_mask(mask, 0);
 }
 
 void radio_wifi_ints_off(uint32_t mask) {
+    RADIO_ENTRY();
+    radio_trace("ints_off", 0, mask);
+    note_history("ints_off", mask, 0, 0, 0);
     set_mask(mask, 1);
 }
 
@@ -295,6 +421,7 @@ int32_t radio_bt_is_in_isr(void) {
 
 int32_t radio_bt_interrupt_alloc(int32_t cpu, int32_t source, void *handler,
                                  void *argument, void **handle) {
+    RADIO_ENTRY();
     (void)cpu;
     struct line *l = by_source((uint32_t)source);
     if (l == NULL || l->group != RADIO_GROUP_BT || handler == NULL) {
@@ -305,6 +432,8 @@ int32_t radio_bt_interrupt_alloc(int32_t cpu, int32_t source, void *handler,
     l->argument = argument;
     l->off = 0;
     radio_cs_leave();
+    note_history("bt_alloc", (uint32_t)source, (uint32_t)(uintptr_t)handler,
+                 (uint32_t)(uintptr_t)argument, 0);
     // A fire the line held while it was off runs now.
     wake_group(RADIO_GROUP_BT);
     if (handle != NULL) {
@@ -323,6 +452,7 @@ static struct line *of_handle(void *handle) {
 }
 
 int32_t radio_bt_interrupt_free(void *handle) {
+    RADIO_ENTRY();
     struct line *l = of_handle(handle);
     if (l == NULL) {
         return -1;
@@ -338,25 +468,69 @@ int32_t radio_bt_interrupt_free(void *handle) {
 }
 
 int32_t radio_bt_interrupt_enable(void *handle) {
+    RADIO_ENTRY();
     struct line *l = of_handle(handle);
     if (l == NULL) {
         return -1;
     }
     l->off = 0;
+    note_history("bt_enable", l->source, 0, 0, 0);
     wake_group(RADIO_GROUP_BT);
     return 0;
 }
 
 int32_t radio_bt_interrupt_disable(void *handle) {
+    RADIO_ENTRY();
     struct line *l = of_handle(handle);
     if (l == NULL) {
         return -1;
     }
     l->off = 1;
+    note_history("bt_disable", l->source, 0, 0, 0);
     return 0;
 }
 
 // ---- Reports --------------------------------------------------------------
+
+void radio_intr_dump(void) {
+    uint32_t now = radio_cycles();
+    uint32_t count = radio_intr_history_count();
+    radio_logf("radio: interrupt setup, the last %u of %u, oldest first", count,
+               history_written);
+    uint32_t first = history_written - count;
+    for (uint32_t i = 0; i < count; i = i + 1) {
+        const struct history *h = &history[(first + i) % RADIO_INTR_HISTORY];
+        uint32_t ago = (now - h->at) / RADIO_COUNTS_PER_MS;
+        if (h->what[0] == 's' && h->what[4] == 'i' && h->what[5] == 'n') {
+            radio_logf("radio: %u ms ago: set_intr cpu %u source %u number %u "
+                       "priority %u", ago, h->a, h->b, h->c, h->d);
+        } else if (h->what[0] == 's') {
+            radio_logf("radio: %u ms ago: set_isr number %u handler %x arg %x",
+                       ago, h->a, h->b, h->c);
+        } else if (h->what[0] == 'i') {
+            radio_logf("radio: %u ms ago: %s mask %x", ago, h->what, h->a);
+        } else {
+            radio_logf("radio: %u ms ago: %s source %u handler %x", ago,
+                       h->what, h->a, h->b);
+        }
+        if (i % 8 == 7) {
+            radio_log_drain();
+        }
+    }
+    for (uint32_t slot = 0; slot < RADIO_LINES; slot = slot + 1) {
+        const struct line *l = &lines[slot];
+        void *argument = NULL;
+        void (*handler)(void *) = handler_of(l, &argument);
+        radio_logf("radio: line %s: source %u number %d, %s, %s, handler %x, "
+                   "bound %u, claimed %u, ran %u, fires %u, storms %u",
+                   l->name, l->source, l->number, l->off ? "held (off)" : "on",
+                   handler != NULL ? "a handler is registered"
+                                   : "no handler registered",
+                   (uint32_t)(uintptr_t)handler, l->bound, l->claimed, l->ran,
+                   l->fires, l->storms);
+    }
+    radio_log_drain();
+}
 
 uint32_t radio_intr_bound(void) {
     uint32_t n = 0;
@@ -376,6 +550,16 @@ int radio_intr_is_bound(uint32_t slot) {
 
 uint32_t radio_intr_fires(uint32_t slot) {
     return lines[slot].fires;
+}
+
+// Every line's fires so far, which each long section is kept with the change
+// of (`radio_section_set_fires`).
+uint32_t radio_intr_fires_total(void) {
+    uint32_t total = 0;
+    for (uint32_t slot = 0; slot < RADIO_LINES; slot = slot + 1) {
+        total = total + lines[slot].fires;
+    }
+    return total;
 }
 
 uint32_t radio_intr_worst_ns(uint32_t slot) {
@@ -410,7 +594,15 @@ void radio_intr_reset(void) {
         l->ran = 0;
         l->fires = 0;
         l->worst = 0;
+        l->window_at = 0;
+        l->window_fires = 0;
+        l->storms = 0;
+        l->storm_fires = 0;
+        l->storm_handler = 0;
+        l->first_told = 0;
     }
+    radio_intr_set_storm(0, 0);
+    history_written = 0;
     for (uint32_t n = 0; n < CPU_INTERRUPTS; n = n + 1) {
         isrs[n].handler = NULL;
         isrs[n].argument = NULL;

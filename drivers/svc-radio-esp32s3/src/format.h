@@ -14,11 +14,14 @@
 // to `out` (nothing when `cap` is 0), and answer the length the whole output
 // has, as C's `vsnprintf` does.
 //
-// Conversions: `d` `u` `x` `X` (32-bit, with the `l` modifier allowed, a
-// width, and a `0` flag before it) and `s` (with a width, padded with spaces
-// on the left). A conversion it does not know ends the output: what was
-// written stands, then the conversion as it was written, and nothing after,
-// since the arguments past it can no longer be told apart.
+// Conversions: `d` `i` `u` `x` `X` (a word, or two with `ll`), `s`, `c`, `p`
+// (`0x` and the digits, `(nil)` for a null pointer) and `%%`, with the flags
+// `-` and `0`, a width and a precision (a number or `*`), and the modifiers
+// `h`, `l`, `ll` and `z`; a precision is the least digits of a number and the
+// most characters of a string. A conversion it does not know (a float's
+// among them) ends the output: what was written stands, then the conversion
+// as it was written, and nothing after, since the arguments past it can no
+// longer be told apart.
 int radio_vsnprintf(char *out, size_t cap, const char *format, va_list args);
 
 int radio_snprintf(char *out, size_t cap, const char *format, ...);

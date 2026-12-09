@@ -72,6 +72,14 @@ uintptr_t sos_arena_size(void);
 uintptr_t radio_thread_spawn(uintptr_t entry, uintptr_t arg,
                              uintptr_t stack_top, uintptr_t band);
 
+// `drivers/radiothread`: park until the console has written what was posted to
+// it. Not for a section.
+void radio_console_sync(void);
+
+// `drivers/radiothread`: end the process with `code`, after the console has
+// written what was posted to it. Any thread may call it; it does not return.
+void radio_process_exit(uintptr_t code) __attribute__((noreturn));
+
 // `drivers/radiothread`: the frames heap, the heap over the pool the process's
 // declaration gives as `[heap.frames]`. An allocation answers 0 when the heap
 // refuses or the process has none. `radio_pool_state` writes four words: the
@@ -87,5 +95,34 @@ void radio_pool_state(uintptr_t *out);
 // `SosStatus` tag the draw was refused with.
 #define SOS_STATUS_UNSEEDED 15u
 uintptr_t radio_system_random_u32(uint32_t *out);
+
+// The calls that trap into the kernel (or park, or write to the console),
+// each noted when the calling thread is inside a section (section.c): the
+// adapter's own sections cover its state and nothing that waits on the kernel,
+// and a test holds the count of such calls to nothing. A call through these
+// names is the call, with the note first. The clock's read is not one: it
+// is a trap that only reads, and the libraries call the adapter's timers from
+// inside their own sections.
+void radio_section_trap(const char *what);
+#define sos_park() (radio_section_trap("sos_park"), (sos_park)())
+#define sos_thread_wake(id) \
+    (radio_section_trap("sos_thread_wake"), (sos_thread_wake)(id))
+#define sos_lock_take(word) \
+    (radio_section_trap("sos_lock_take"), (sos_lock_take)(word))
+#define sos_lock_give(word) \
+    (radio_section_trap("sos_lock_give"), (sos_lock_give)(word))
+#define sos_rt_yield() (radio_section_trap("sos_rt_yield"), (sos_rt_yield)())
+#define sos_rt_write(bytes, len) \
+    (radio_section_trap("sos_rt_write"), (sos_rt_write)((bytes), (len)))
+#define radio_console_sync() \
+    (radio_section_trap("radio_console_sync"), (radio_console_sync)())
+#define radio_thread_spawn(entry, arg, top, band)                             \
+    (radio_section_trap("radio_thread_spawn"),                                \
+     (radio_thread_spawn)((entry), (arg), (top), (band)))
+#define radio_pool_alloc(size, align)                                         \
+    (radio_section_trap("radio_pool_alloc"),                                  \
+     (radio_pool_alloc)((size), (align)))
+#define radio_pool_free(block)                                                \
+    (radio_section_trap("radio_pool_free"), (radio_pool_free)(block))
 
 #endif

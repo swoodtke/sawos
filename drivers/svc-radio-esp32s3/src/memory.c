@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "format.h"
 #include "memory.h"
 #include "radio.h"
 #include "rtos.h"
@@ -51,6 +52,65 @@ static struct radio_arena_stats counters[2];
 static uint8_t failure_told[2];
 
 static const char *const arena_name[2] = {"internal", "frames"};
+
+// Where the heaps' blocks may be (`radio_mem_set_range`). On the part the
+// internal arena is the process's region, whose bounds the process script
+// gives.
+#if defined(__XTENSA__)
+extern char SOS_REGION_BASE[];
+extern char SOS_REGION_LEN[];
+static uintptr_t range_low[2] = {0, 0};
+static uintptr_t range_high[2] = {0, 0};
+#else
+static uintptr_t range_low[2];
+static uintptr_t range_high[2];
+#endif
+// Each arena's range is its own once it is set: one call leaves the other
+// arena's default as it was.
+static int range_set[2];
+
+void radio_mem_set_range(radio_arena which, uintptr_t low, uintptr_t high) {
+    range_low[which] = low;
+    range_high[which] = high;
+    range_set[which] = 1;
+}
+
+#if defined(__XTENSA__)
+static void range_defaults(void) {
+    if (!range_set[RADIO_ARENA_INTERNAL]) {
+        range_set[RADIO_ARENA_INTERNAL] = 1;
+        range_low[RADIO_ARENA_INTERNAL] = (uintptr_t)SOS_REGION_BASE;
+        range_high[RADIO_ARENA_INTERNAL] =
+            (uintptr_t)SOS_REGION_BASE + (uintptr_t)SOS_REGION_LEN;
+    }
+}
+#else
+static void range_defaults(void) {
+}
+#endif
+
+int radio_mem_range_on(radio_arena which) {
+    range_defaults();
+    return range_high[which] != 0;
+}
+
+// A block outside the range stops the radio with the entry it was returned to,
+// the address and the range.
+static void check_range(radio_arena which, uintptr_t raw, uintptr_t total) {
+    range_defaults();
+    if (range_high[which] == 0 ||
+        (raw >= range_low[which] && raw + total <= range_high[which])) {
+        return;
+    }
+    static char why[160];
+    radio_snprintf(why, sizeof why,
+                   "radio: a block of %u bytes at 0x%x, returned to %s, is "
+                   "outside the %s arena (0x%x to 0x%x)",
+                   (uint32_t)total, (uint32_t)raw, radio_current_entry(),
+                   arena_name[which], (uint32_t)range_low[which],
+                   (uint32_t)range_high[which]);
+    radio_stop(why);
+}
 
 // A size whose block (payload and header) is still a size the arenas' word can
 // hold.
@@ -132,10 +192,26 @@ static void *take(radio_arena which, uintptr_t size) {
         note_refusal(which);
         return NULL;
     }
+    check_range(which, raw, total);
     struct block *block = (struct block *)raw;
     block->size = (uint32_t)size;
     block->mark = mark_of((uint32_t)size, tag);
     charge(which, spent((const void *)raw));
+    radio_cs_enter();
+    if (counters[which].lowest == 0 || raw < counters[which].lowest) {
+        counters[which].lowest = raw;
+    }
+    if (raw + total > counters[which].highest) {
+        counters[which].highest = raw + total;
+    }
+    counters[which].taken = counters[which].taken + 1;
+    counters[which].taken_bytes = counters[which].taken_bytes + (uint32_t)size;
+    if (size >= RADIO_BUFFER_SIZE) {
+        counters[which].buffers = counters[which].buffers + 1;
+        counters[which].buffer_bytes =
+            counters[which].buffer_bytes + (uint32_t)size;
+    }
+    radio_cs_leave();
     return (uint8_t *)block + RADIO_BLOCK_HEADER;
 }
 
@@ -146,14 +222,14 @@ static struct block *header_of(const void *payload) {
         (struct block *)((uint8_t *)payload - RADIO_BLOCK_HEADER);
     uint32_t tag = tag_of(block);
     if (block->mark != mark_of(block->size, tag)) {
-        radio_logf("radio: block %x is not one the adapter allocated",
-                   (uint32_t)(uintptr_t)payload);
+        radio_logf("radio: block %x is not one the adapter allocated (in %s)",
+                   (uint32_t)(uintptr_t)payload, radio_current_entry());
         radio_stop("radio: a free or realloc of a block the adapter did not "
                    "allocate");
     }
     if (tag == TAG_FREED) {
-        radio_logf("radio: block %x was freed already",
-                   (uint32_t)(uintptr_t)payload);
+        radio_logf("radio: block %x was freed already (in %s)",
+                   (uint32_t)(uintptr_t)payload, radio_current_entry());
         radio_stop("radio: a free or realloc of a block already freed");
     }
     if (tag != TAG_INTERNAL && tag != TAG_FRAMES) {
@@ -363,6 +439,8 @@ void radio_mem_report(void) {
                    "%u, peak %u; refused %u, failed %u",
                    arena_name[i], s.used, s.peak, s.capacity, s.blocks,
                    s.peak_blocks, s.refused, s.failed);
+        radio_logf("radio: memory %s: blocks served from %x to %x", arena_name[i],
+                   (uint32_t)s.lowest, (uint32_t)s.highest);
         if (i == RADIO_ARENA_FRAMES) {
             radio_logf("radio: memory frames heap: region %u bytes, last "
                        "refusal to grow: %s",

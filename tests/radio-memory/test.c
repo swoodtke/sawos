@@ -568,6 +568,54 @@ static void memory_marks(void) {
     check("marks: its peak stays too",
           frames_stats().peak == f1.peak && frames_stats().used == f0.used);
 
+    // The span the arena's blocks have been served from.
+    struct radio_arena_stats span = internal_stats();
+    check("marks: the lowest and highest address a block was served at",
+          span.lowest != 0 && span.highest > span.lowest);
+    void *spanned = w_malloc_internal(100);
+    check("marks: a block's address and its end are inside the span",
+          (uintptr_t)spanned - RADIO_BLOCK_HEADER >= internal_stats().lowest &&
+              (uintptr_t)spanned + 100 <= internal_stats().highest);
+    w_free(spanned);
+    // A range the arena lies in lets its blocks through, one that does not
+    // hold them is for the stop's case.
+    radio_mem_set_range(RADIO_ARENA_INTERNAL, internal_stats().lowest,
+                        internal_stats().highest + 4096);
+    void *inside = w_malloc_internal(8);
+    check("marks: a block inside the range is served", inside != NULL);
+    w_free(inside);
+    radio_mem_set_range(RADIO_ARENA_INTERNAL, 0, 0);
+
+    // What an arena has served, and how much of it is frame-buffer sized
+    // (`RADIO_BUFFER_SIZE`), which the scan's report reads.
+    check("marks: a frame buffer is 1500 bytes or more", RADIO_BUFFER_SIZE == 1500u);
+    struct radio_arena_stats t0 = frames_stats();
+    void *small_block = w_wifi_malloc(RADIO_BUFFER_SIZE - 1);
+    void *edge_block = w_wifi_malloc(RADIO_BUFFER_SIZE);
+    void *large_block = w_wifi_malloc(RADIO_BUFFER_SIZE + 600);
+    struct radio_arena_stats t1 = frames_stats();
+    check("marks: the blocks served and their bytes are counted",
+          t1.taken == t0.taken + 3 &&
+              t1.taken_bytes == t0.taken_bytes + RADIO_BUFFER_SIZE - 1 +
+                                    RADIO_BUFFER_SIZE +
+                                    RADIO_BUFFER_SIZE + 600);
+    check("marks: a block of the buffer size or more is a buffer, one less is "
+          "not", t1.buffers == t0.buffers + 2 &&
+              t1.buffer_bytes == t0.buffer_bytes + RADIO_BUFFER_SIZE +
+                                     RADIO_BUFFER_SIZE + 600);
+    struct radio_arena_stats ti0 = internal_stats();
+    void *internal_block = w_malloc_internal(RADIO_BUFFER_SIZE);
+    check("marks: each arena counts its own",
+          frames_stats().buffers == t1.buffers &&
+              internal_stats().buffers == ti0.buffers + 1);
+    w_free(internal_block);
+    w_free(small_block);
+    w_free(edge_block);
+    w_free(large_block);
+    check("marks: a block given back is still counted as served",
+          frames_stats().taken == t1.taken &&
+              frames_stats().buffers == t1.buffers);
+
     // The report names both arenas with the numbers the counters hold.
     struct radio_arena_stats i = internal_stats();
     struct radio_arena_stats f = frames_stats();
@@ -1240,6 +1288,15 @@ static void stop_get_random_in_section(void) {
     out("SOS radiomem: the adapter let it through\n");
 }
 
+static void stop_outside_block(void) {
+    // An arena that is nowhere near the heap's blocks: the first block the
+    // heap returns is outside it.
+    radio_mem_set_range(RADIO_ARENA_INTERNAL, 0x10, 0x20);
+    out("SOS radiomem: a block outside the arena\n");
+    (void)w_malloc_internal(24);
+    out("SOS radiomem: the adapter let it through\n");
+}
+
 static void stop_mac_unread(void) {
     uint8_t mac[6];
     radio_efuse_set_base(NULL);
@@ -1277,9 +1334,21 @@ int32_t radio_memory_test(int32_t scenario, uintptr_t base, uintptr_t len) {
     case 8:
         stop_mac_unread();
         return 1;
+    case 9:
+        stop_outside_block();
+        return 1;
     default:
         break;
     }
+#if defined(__XTENSA__)
+    // Before any allocation, so the defaults are not yet applied: on the part
+    // the internal arena's range is its default, and setting the frames arena's
+    // leaves it.
+    radio_mem_set_range(RADIO_ARENA_FRAMES, 0, 0);
+    check("range: setting the frames arena's range leaves the internal "
+          "arena's check on", radio_mem_range_on(RADIO_ARENA_INTERNAL) &&
+                                  !radio_mem_range_on(RADIO_ARENA_FRAMES));
+#endif
     memory_routing();
     memory_realloc();
     memory_marks();
