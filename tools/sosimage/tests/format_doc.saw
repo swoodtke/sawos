@@ -1,0 +1,353 @@
+// `docs/formats.md` held to the readers of the three description formats,
+// both ways: every key a reader accepts is listed in the document under its
+// table, and every key the document lists is one its reader accepts. Then
+// the check itself, on a reader or a document that has drifted: a key added
+// to a reader and not to the document, a key in the document no reader
+// accepts, a table the readers lack and one the document lacks, and a key
+// listed twice. The test runs in the package's directory, two below the
+// tree's top.
+//
+// The document's shape: a format is a `##` section (`process.toml`, `Image
+// description`, `board.toml`); a `###` heading with backticked names in it
+// starts a table of those names; and each `- ` item that begins with a
+// backticked word, up to the next heading, is a key of it.
+
+import sosimage.board.{board_tables}
+import sosimage.declaration.{declaration_tables}
+import sosimage.imagefile.{image_tables}
+import sosimage.rules.{KeyTable}
+import sosimage.tool.{read_text}
+
+/// The keys the document lists: `keys[i]` is under the table `tables[i]`.
+struct DocKeys {
+    tables: Vector<String>
+    keys: Vector<String>
+}
+
+extension DocKeys: NoCopy {}
+
+/// The text between each pair of backticks in `s`.
+func spans(s: String) -> Vector<String> {
+    var out = Vector<String>()
+    var open = -1
+    var i = 0
+    while i < s.len() {
+        if s.byte_at(i) == 96 {
+            if open < 0 {
+                open = i
+            } else {
+                try! out.push(s.substring(open + 1, i))
+                open = -1
+            }
+        }
+        i = i + 1
+    }
+    move out
+}
+
+/// The lines of `doc`.
+func lines_of(doc: String) -> Vector<String> {
+    try! doc.split("\n")
+}
+
+/// The lines of the `##` section titled `title`, not counting its heading.
+func section(lines: &Vector<String>, title: String) -> Vector<String> {
+    var out = Vector<String>()
+    var inside = false
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        if line.starts_with("## ") {
+            inside = line.equals("## {title}")
+            continue
+        }
+        if inside {
+            try! out.push(line)
+        }
+    }
+    move out
+}
+
+/// The keys the lines of one format list, each under the table of the
+/// heading it follows.
+func doc_keys(lines: &Vector<String>) -> DocKeys {
+    var out = DocKeys(tables: Vector<String>(), keys: Vector<String>())
+    var current = Vector<String>()
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        if line.starts_with("#") {
+            current = Vector<String>()
+            if line.starts_with("### ") {
+                current = spans(line)
+            }
+            continue
+        }
+        if line.starts_with("- `") {
+            let named = spans(line)
+            if named.len() > 0 {
+                var t = 0
+                while t < current.len() {
+                    try! out.tables.push(current.get(t) ?? "")
+                    try! out.keys.push(named.get(0) ?? "")
+                    t = t + 1
+                }
+            }
+        }
+    }
+    move out
+}
+
+func listed(keys: &Vector<String>, key: String) -> Bool {
+    var i = 0
+    while i < keys.len() {
+        if (keys.get(i) ?? "").equals(key) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+func has_table(tables: &Vector<KeyTable>, name: String) -> Bool {
+    var i = 0
+    while i < tables.len() {
+        borrow let table = tables[i] {
+            if table.table.equals(name) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// How the document `listed_keys` differs from the reader's one `table`,
+/// appended to `out`.
+func differences_in(table: &KeyTable, listed_keys: &DocKeys, out: &var Vector<String>) {
+    var found = Vector<String>()
+    var d = 0
+    while d < listed_keys.keys.len() {
+        let name = listed_keys.tables.get(d) ?? ""
+        let key = listed_keys.keys.get(d) ?? ""
+        d = d + 1
+        if name.equals(table.table) {
+            if listed(&found, key) {
+                try! out.push("{name}: `{key}` is listed twice")
+            }
+            try! found.push(key)
+        }
+    }
+    var k = 0
+    while k < table.keys.len() {
+        let key = table.keys.get(k) ?? ""
+        k = k + 1
+        if not listed(&found, key) {
+            try! out.push("{table.table}: the reader accepts `{key}`, and the document does not list it")
+        }
+    }
+    k = 0
+    while k < found.len() {
+        let key = found.get(k) ?? ""
+        k = k + 1
+        if not listed(&table.keys, key) {
+            try! out.push("{table.table}: the document lists `{key}`, and the reader does not accept it")
+        }
+    }
+}
+
+/// How the document `listed_keys` differs from the readers' `tables`, one
+/// line each; empty when they agree.
+func differences(tables: &Vector<KeyTable>, listed_keys: &DocKeys) -> Vector<String> {
+    var out = Vector<String>()
+    var t = 0
+    while t < tables.len() {
+        borrow let table = tables[t] {
+            differences_in(&table, &listed_keys, &var out)
+        }
+        t = t + 1
+    }
+    var d = 0
+    while d < listed_keys.tables.len() {
+        let name = listed_keys.tables.get(d) ?? ""
+        d = d + 1
+        if not has_table(&tables, name) {
+            let line = "{name}: the document lists a table no reader has"
+            if not listed(&out, line) {
+                try! out.push(line)
+            }
+        }
+    }
+    move out
+}
+
+/// Whether some line of `found` holds `needle`.
+func mentions(found: &Vector<String>, needle: String) -> Bool {
+    var i = 0
+    while i < found.len() {
+        if (found.get(i) ?? "").contains(needle) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// `lines` with `extra` after each line equal to `after`.
+func inserted(lines: &Vector<String>, after: String, extra: String) -> Vector<String> {
+    var out = Vector<String>()
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        try! out.push(line)
+        if line.equals(after) {
+            try! out.push(extra)
+        }
+    }
+    move out
+}
+
+/// `lines` without those that start with `prefix`.
+func without(lines: &Vector<String>, prefix: String) -> Vector<String> {
+    var out = Vector<String>()
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        if not line.starts_with(prefix) {
+            try! out.push(line)
+        }
+    }
+    move out
+}
+
+/// `lines` with the line `old` replaced by `new`.
+func renamed(lines: &Vector<String>, old: String, new: String) -> Vector<String> {
+    var out = Vector<String>()
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        try! out.push(if line.equals(old) { new } else { line })
+    }
+    move out
+}
+
+/// `tables` with `key` added to the table `name`.
+func with_key(tables: &Vector<KeyTable>, name: String, key: String) -> Vector<KeyTable> {
+    var out = Vector<KeyTable>()
+    var i = 0
+    while i < tables.len() {
+        borrow let table = tables[i] {
+            var keys = table.keys.copy()
+            if table.table.equals(name) {
+                try! keys.push(key)
+            }
+            try! out.push(KeyTable.of(table.table.copy(), move keys))
+        }
+        i = i + 1
+    }
+    move out
+}
+
+/// `tables` without the table `name`.
+func without_table(tables: &Vector<KeyTable>, name: String) -> Vector<KeyTable> {
+    var out = Vector<KeyTable>()
+    var i = 0
+    while i < tables.len() {
+        borrow let table = tables[i] {
+            if not table.table.equals(name) {
+                try! out.push(KeyTable.of(table.table.copy(), table.keys.copy()))
+            }
+        }
+        i = i + 1
+    }
+    move out
+}
+
+/// What the document's section `title` says against `tables`.
+func check(lines: &Vector<String>, title: String, tables: &Vector<KeyTable>) -> Vector<String> {
+    let body = section(&lines, title)
+    assert(body.len() > 0, "the document has a section `{title}`")
+    let keys = doc_keys(&body)
+    differences(&tables, &keys)
+}
+
+func report(what: String, found: &Vector<String>) {
+    var i = 0
+    while i < found.len() {
+        print("{what}: {found.get(i) ?? ""}")
+        i = i + 1
+    }
+}
+
+func main() {
+    let doc = try! read_text("../../docs/formats.md")
+    let lines = lines_of(doc)
+    let declaration = declaration_tables()
+    let image = image_tables()
+    let board = board_tables()
+
+    // The document and the readers agree, in each format.
+    let a = check(&lines, "process.toml", &declaration)
+    report("process.toml", &a)
+    assert(a.len() == 0, "process.toml's keys and the document's agree")
+    let b = check(&lines, "Image description", &image)
+    report("image description", &b)
+    assert(b.len() == 0, "an image description's keys and the document's agree")
+    let c = check(&lines, "board.toml", &board)
+    report("board.toml", &c)
+    assert(c.len() == 0, "board.toml's keys and the document's agree")
+
+    // A section holds its own format's keys: a board's are no declaration's.
+    let across = check(&lines, "board.toml", &declaration)
+    assert(across.len() > 0, "board.toml is not a process declaration")
+
+    // A key added to a reader and not to the document is found, in each
+    // format.
+    let d1 = with_key(&declaration, "[build]", "zz-reader-key")
+    let r1 = check(&lines, "process.toml", &d1)
+    assert(mentions(&r1, "the reader accepts `zz-reader-key`"), "a declaration key added to a reader")
+    let d2 = with_key(&image, "[[process]]", "zz-reader-key")
+    let r2 = check(&lines, "Image description", &d2)
+    assert(mentions(&r2, "the reader accepts `zz-reader-key`"), "an image key added to a reader")
+    let d3 = with_key(&board, "[devices.NAME]", "zz-reader-key")
+    let r3 = check(&lines, "board.toml", &d3)
+    assert(mentions(&r3, "the reader accepts `zz-reader-key`"), "a board key added to a reader")
+
+    // A key in the document no reader accepts is found, in each format.
+    let p = section(&lines, "process.toml")
+    let q = inserted(&p, "### `[build]`", "- `zz-doc-key` -- a key no reader has.")
+    let r4 = differences(&declaration, &doc_keys(&q))
+    assert(mentions(&r4, "the document lists `zz-doc-key`"), "a declaration key only the document has")
+    let i = section(&lines, "Image description")
+    let j = inserted(&i, "### `[[pool]]`", "- `zz-doc-key` -- a key no reader has.")
+    let r5 = differences(&image, &doc_keys(&j))
+    assert(mentions(&r5, "the document lists `zz-doc-key`"), "an image key only the document has")
+    let m = section(&lines, "board.toml")
+    let n = inserted(&m, "### `[lines]`", "- `zz-doc-key` -- a key no reader has.")
+    let r6 = differences(&board, &doc_keys(&n))
+    assert(mentions(&r6, "the document lists `zz-doc-key`"), "a board key only the document has")
+
+    // A reader's key dropped from the document is found.
+    let dropped = without(&p, "- `oz`")
+    let r7 = differences(&declaration, &doc_keys(&dropped))
+    assert(mentions(&r7, "the reader accepts `oz`"), "a key dropped from the document")
+
+    // A key listed twice is found.
+    let twice = inserted(&p, "### `[build]`", "- `oz` -- again.")
+    let r8 = differences(&declaration, &doc_keys(&twice))
+    assert(mentions(&r8, "`oz` is listed twice"), "a key listed twice")
+
+    // A table the document lacks, and one the readers lack, are found.
+    let ghost = renamed(&p, "### `[fragments]`", "### `[ghost]`")
+    let r9 = differences(&declaration, &doc_keys(&ghost))
+    assert(mentions(&r9, "[fragments]: the reader accepts `text`"), "a table the document lacks")
+    assert(mentions(&r9, "[ghost]: the document lists a table no reader has"), "a table no reader has")
+    let fewer = without_table(&declaration, "[fragments]")
+    let r10 = differences(&fewer, &doc_keys(&p))
+    assert(mentions(&r10, "[fragments]: the document lists a table no reader has"), "a table dropped from the readers")
+}

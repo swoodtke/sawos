@@ -4,6 +4,10 @@ A product is a repository of its own whose images run on sawos: its
 processes' packages, its image descriptions in `images/`, and the inputs
 those name. It builds against one sawos commit, the one `sawos.pin` names.
 
+The keys of an image description, a process's `process.toml` and a board's
+`board.toml` are listed in `docs/formats.md` of the sawos tree
+(`.sawos/docs/formats.md`).
+
 Make one from a sawos checkout:
 
 ```bash

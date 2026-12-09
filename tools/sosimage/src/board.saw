@@ -1,198 +1,42 @@
 //! A board description: `board.toml`, one complete file in each board's HAL
-//! directory. A board that is a variant of another (a build profile) has a
-//! HAL directory and a file of its own; nothing is inherited.
+//! directory. `docs/formats.md` states the format; this module reads it
+//! (`Board.read`). `sosimage.boardcheck` holds it to the profile, the board's
+//! linker script and the HAL's numbers.
 //!
-//!     format = 1
+//! Each table's keys are the lists `board_tables` names, which `only_keys`
+//! holds the file to and the document is tested against.
 //!
-//!     [board]
-//!     name = "riscv32-virt"              the name an image's `board` gives
-//!     triple = "riscv32-unknown-none-elf"
-//!     cpu = "esp32"                      optional: sawc's --target-cpu
-//!     tier = "isolated"                  or "flat"
-//!     hal = "hal/riscv32"                this file's directory, in the tree
-//!     placement = "copied"               or "in-place", "translated"
-//!     modules = ["rv32core=../riscv32-common/kernel"]
-//!     cflags = ["-march=rv32imac_zicsr", "-mabi=ilp32"]
-//!     cores = 2                          optional: 1 when left out
-//!     root-region = "s3root"             optional: a plain module of `modules`
+//! A line's number is checked against `[lines]` as `read_device_lines` reads
+//! it; the plan refuses an image that binds a number twice, naming both
+//! devices, and a `line` record that names a line its device lacks, or none
+//! for a device with several (`sosimage.plan`). `sosimage devices` prints a
+//! device with one line as `line=N` and one with several as
+//! `lines=NAME:N,NAME:N`, in file order.
 //!
-//!     [emulator]
-//!     program = "qemu-system-riscv32"
-//!     args = ["-M", "virt", "-bios", "none"]
+//! `[hot]` is linked by `sosimage.hotiram`: a region's name names its
+//! generated script pieces (`hot_NAME.ld`, `hot_NAME_sections.ld`) and its
+//! symbols (`HOT_NAME_BASE`, `HOT_NAME_LEN` and `HOT_NAME_BYTES`, the name in
+//! capitals, and `_NAME_start` and `_NAME_end`). The gather's block is held to
+//! the cache's `len` and counted by set.
 //!
-//!     [ram.kernel]                       one range with use = "kernel"
-//!     use = "kernel"                     or "process", or "rom"
-//!     speed = "fast"                     or "slow"
-//!     base = 0x8000_0000
-//!     len = 0x20_0000
-//!     atomics = true                     optional: word atomics work here
+//! A RAM range's `atomics` is what `sosimage.imagefile.bind` holds a
+//! process's region and a heap's pool to. A range with `use = "rom"` lies
+//! outside the HAL's `KERNEL_RAM_BASE` to `RAM_TOP` (`sosimage.boardcheck`),
+//! and `[ram.default]` takes none; an image's `ram`, `heap-ram` or pool `ram`
+//! naming one is refused.
 //!
-//!     [ram.rom_radio]                    optional, any number: memory the
-//!     use = "rom"                        mask ROM keeps for itself, which
-//!     speed = "fast"                     nothing of an image is placed in
-//!     base = 0x3FCE_EE34
-//!     len = 0x11CC
-//!
-//!     [ram.default]                      the ranges a process and a pool
-//!     process = "ram"                    take when an image names none
-//!     pool = "ram"
-//!
-//!     [flash]                            an in-place board's, and only its
-//!     chip = "esp32s3"                   the part, as esptool names it
-//!     base = 0x0                         the part's flash
-//!     len = 0x40_0000
-//!     boot = { format = "direct", magic-at = 0x400 }
-//!     ibus = { base = 0x4200_0000, len = 0x200_0000 }
-//!     dbus = { base = 0x3C00_0000, len = 0x200_0000 }
-//!     root-slot = { base = 0x10_0000, len = 0x8_0000 }
-//!     slots = { base = 0x18_0000, len = 0x8_0000 }
-//!     page = 0x1_0000                    the flash MMU's page
-//!
-//!     [types.ns16550]                    the board inputs each instance of
-//!     inputs = ["uartpins"]              the type may fix
-//!
-//!     [devices.UART0]
-//!     type = "ns16550"
-//!     base = 0x1000_0000
-//!     len = 0x1000
-//!     line = 10                          optional: its one interrupt line
-//!     kernel = true                      optional: the console
-//!     registers.LSR = { offset = 0x14 }  optional, 4 bytes each
-//!     arrays.pad = { offset = 0x4, stride = 4, count = 49 }
-//!     inputs = { uartpins = "config/uart0-pins.saw" }
-//!
-//!     [devices.WIFI_MAC]                 a device with several lines: each
-//!     type = "esp32s3-wifi-mac"          is named, and a process names the
-//!     base = 0x6003_3000                 one its `line` record takes
-//!     len = 0x3000
-//!     lines = { mac = 0, pwr = 2 }       instead of `line`
-//!
-//!     [limits.default]                   optional: an image's `[limits]`
-//!
-//!     [keys.clock]                       a build key, one per keyed module
-//!     module = "s3clock"
-//!     values = ["rom", "xtal40", "pll80"]
-//!
-//!     [lines]
-//!     reserved = [57]                    lines no device may have
-//!     count = 99                         optional: the controller's sources,
-//!                                        a line being 0 to count - 1
-//!
-//!     [hot]                              optional: the kernel's hot path
-//!     list = "kernel/hot.txt"            this HAL's list, from its directory
-//!     default = "core"                   the `hot` key's value when unstated
-//!
-//!     [hot.regions.iram]                 one table per region of fast memory
-//!     groups = ["core", "waiters"]       the groups the region holds
-//!     base = 0x4037_8000                 where the region begins
-//!     len = 0x4000                       its length with no group chosen
-//!     limit = 0x403A_0000                the address its growth may not pass
-//!     grain = 0x400                      each group's growth rounds up to this
-//!     gives = "kernel"                   optional: the [ram.*] range whose
-//!                                        start moves up as much as it grows
-//!
-//!     [hot.regions.text]                 optional: gather the functions no
-//!     gather = true                      fast region took, ahead of `.text`
-//!
-//!     [cache.icache]                     optional: the instruction cache in
-//!     len = 0x8000                       front of the flash windows, bytes
-//!     ways = 8
-//!     line = 32                          bytes
-//!     shared = false                     true: it also serves the data window
-//!
-//! A RAM range with `use = "rom"` is the part's own: the mask ROM keeps state
-//! there, so no kernel or process range overlaps it and no process region,
-//! pool or heap is placed in it; `[ram.default]` takes none, and an image's
-//! `ram`, `heap-ram` or pool `ram` naming one is refused. A rom range lies
-//! outside the HAL's `KERNEL_RAM_BASE` to `RAM_TOP` (`sosimage.boardcheck`).
-//!
-//! A device has no interrupt line, one, or several. `line = N` is the
-//! one-entry table `lines = { line = N }`; a device states one key or the
-//! other, and `lines` names at least one line, each a name (a letter, then
-//! letters, digits, `_` and `-`) and its number. A line's number is not
-//! reserved, is below `[lines] count` when the board states one, and has one
-//! name in its device. Two devices may name the same number: a board lists the
-//! devices of every machine it runs on, and a source is one device's on the
-//! part and another's on the emulator (source 0 is the Wi-Fi MAC's, and the
-//! emulator's Ethernet MAC's). An image binds a number once, to one process,
-//! whichever device's it is, and the plan refuses an image that binds it
-//! twice, naming both devices (`sosimage.plan`). A
-//! process names a line of a device by the `line` of a `line` record of its
-//! declaration (`sosimage.declaration`), which may be left out only for a
-//! device with one line; the plan refuses a record that names a line its
-//! device lacks, or none for a device with several (`sosimage.plan`).
-//! `sosimage devices` prints a device with one line as `line=N` and one with
-//! several as `lines=NAME:N,NAME:N`, in file order. Lines are a table of names
-//! to numbers whatever their count, so a design that gives a device several
-//! kinds of object adds to the table's entries and leaves the form alone.
-//!
-//! `[hot]` describes where the kernel's hot path goes: `kernel/hot.txt`, the
-//! tree's list of groups of kernel functions, and the list of the HAL's own,
-//! which the kernel's script links into the regions named here
-//! (`sosimage.hotiram`). An image's `hot` build key chooses the groups:
-//! `none`, `all`, or group names joined by `-`, in the order the regions list
-//! them. A region's name is the name of its generated script pieces
-//! (`hot_NAME.ld`, `hot_NAME_sections.ld`) and of its symbols (`HOT_NAME_BASE`,
-//! `HOT_NAME_LEN` and `HOT_NAME_BYTES`, the name in capitals, and
-//! `_NAME_start` and `_NAME_end`). A board without `[hot]` places nothing.
-//!
-//! The one region named `text` is the gather's: `gather = true` and no other
-//! key. The functions of the lists that no chosen group took are linked
-//! contiguously at the head of the flash code, in list order, between
-//! `_hot_text_start` and `_hot_text_end` (`hot_text_sections.ld`), so the
-//! flash-resident part of the hot path keeps its shape whatever is linked
-//! around it.
-//!
-//! `[cache.icache]` states the cache a board's flash code runs through: its
-//! `len` in bytes, `ways`, `line` in bytes, and whether it is `shared`, also
-//! serving the flash data window. `len` is `ways` times `line` times a whole
-//! number of sets, and the board has a `[flash]`, whose code window the cache
-//! covers. `sosimage board` holds the three numbers to the HAL's
-//! `ICACHE_BYTES`, `ICACHE_WAYS` and `ICACHE_LINE`, and the gather's block is
-//! held to `len` and counted by set (`sosimage.hotiram`).
-//!
-//! `[board] root-region` names a module of `modules` (not a keyed one) whose
-//! `ROOT_REGION_TOP` the builder writes for each image it places: root's
-//! region then follows root's measured need, and the HAL's own number, in the
-//! module's directory, is the default the runner's images are built with. A
-//! board that states none has root's region the HAL's.
-//!
-//! `[board] cpu` is the processor sawc compiles the kernel for, held to a
-//! `-mcpu=` of `cflags` and, against the profile, to its `target_cpu` and to
-//! the `cpu` line `sawc tools --target-cpu` prints; a board that states none
-//! is built for the triple's default.
-//!
-//! `[flash] boot` says how the part's ROM starts the image. `direct` has the
-//! ROM read a word at `magic-at`. `esptool` has it load an image of its own
-//! format from flash offset `at`, whose header names `chip-id`, the flash
-//! `mode` (`qio`, `qout`, `dio` or `dout`) and `speed` (`40m`, `26m`, `20m`
-//! or `80m`), the size being the flash's `len`; `at` lies below root's slot
-//! and the slot range. `ibus` and `dbus` each state their own `len`, which the
+//! `[flash]`'s `ibus` and `dbus` each state their own `len`, which the
 //! profile's `instruction_bytes` and `data_bytes` must match
-//! (`sosimage.flash` says how the segments are written).
+//! (`sosimage.flash` says how the segments are written). `[cache.icache]`'s
+//! numbers are held to the HAL's `ICACHE_BYTES`, `ICACHE_WAYS` and
+//! `ICACHE_LINE`. `cores` is the HAL's `CORES`, and `cpu` is held to the
+//! profile's `target_cpu` and to the `cpu` line `sawc tools --target-cpu`
+//! prints.
 //!
-//! A RAM range's `atomics` states that the processor's word atomics work on
-//! its bytes. A process's region and a heap's pool take only such a range:
-//! the region holds the runtime's own atomic words, its locks and its heap
-//! table, and what a program allocates may hold more, a lock's or a shared
-//! count's (`sosimage.imagefile.bind`). A range that states nothing is taken
-//! to have none.
-//!
-//! `cores` is how many cores the kernel runs on, its HAL's `CORES`
-//! (`sosimage.boardcheck`): a process's declaration and an image's plan may
-//! place a process on core 0 up to one below it. A core set is a byte, so a
-//! board has from 1 to 8.
-//!
-//! `modules` are the kernel's extra module paths, `NAME=PATH`. A keyed
-//! module, whose directory each image chooses from several, ends its path in
-//! `*` after the part every choice's name starts with: `s3clock=keys/clock-*`.
-//! Its build key, a table of `[keys]`, names it and lists the values an
-//! image's own `[keys]` may choose, each the directory of the path with the
-//! value in place of the `*`: `keys/clock-xtal40`. A path is relative to the
-//! HAL directory, but `hal`, which names that directory from the tree's top.
-//! A size, an address, an offset, a stride or a line is a TOML integer that
-//! the triple's word holds, and a range runs no further than its address
-//! space.
+//! A keyed module's path is read by `keyed_prefix`: the part before the `*` is
+//! what every choice's name starts with. A size, an address, an offset, a
+//! stride or a line is a TOML integer that the triple's word holds, and a
+//! range runs no further than its address space.
 //!
 //! Beyond the rules of `sosimage.rules`, a board is refused by name for: a
 //! `tier`, `placement`, `use` or `speed` outside its words; not exactly one
@@ -203,8 +47,8 @@
 //! a `cpu` that `cflags` has no `-mcpu=` for; a `boot` that is not a table, has
 //! a format other than `direct` or `esptool`, a key its format does not take,
 //! a `magic-at` whose word is not inside the flash, an `at` off a 4-byte
-//! boundary, without room for the header, or not below root's slot and the slot
-//! range, a `chip-id` over 16 bits, or a mode or speed (with the flash's
+//! boundary, without room for the header, or not below root's slot and the
+//! slot range, a `chip-id` over 16 bits, or a mode or speed (with the flash's
 //! length) a header has no byte for;
 //! a `page` that is not a power of two, a slot range that is not a whole number
 //! of pages from a page, a slot range outside the flash, or root's slot and
@@ -234,7 +78,7 @@ import sosimage.hex.{hex}
 import sosimage.rules.{
     DeviceRef, check_format, check_input_name, check_name, check_path,
     check_ram_name, count,
-    element_at, fits_space, fits_word, flag, holds, name_list, only_keys, optional_size, optional_text,
+    KeyTable, element_at, fits_space, fits_word, flag, holds, name_list, only_keys, optional_size, optional_text,
     parse_description, refused, size, strings, text, toml_refused, where_is,
     word_count,
 }
@@ -461,6 +305,142 @@ public func read_counts(t: &TomlTable, keys: &Vector<String>, file: String,
     return move out
 }
 
+/// The keys of a board description's top level.
+public func board_description_keys() -> Vector<String> {
+    ["format", "board", "emulator", "ram", "flash", "types", "devices", "limits",
+     "keys", "lines", "hot", "cache"]
+}
+
+/// The keys of `[board]`.
+public func board_table_keys() -> Vector<String> {
+    ["name", "triple", "tier", "hal", "placement", "modules", "cflags", "cores",
+     "cpu", "root-region"]
+}
+
+/// The keys of `[emulator]`.
+public func emulator_table_keys() -> Vector<String> {
+    ["program", "args"]
+}
+
+/// The keys of one `[ram.NAME]`.
+public func ram_range_keys() -> Vector<String> {
+    ["use", "speed", "base", "len", "atomics"]
+}
+
+/// The keys of `[ram.default]`.
+public func ram_default_keys() -> Vector<String> {
+    ["process", "pool"]
+}
+
+/// The keys of `[flash]`.
+public func flash_table_keys() -> Vector<String> {
+    ["chip", "base", "len", "boot", "ibus", "dbus", "root-slot", "slots", "page"]
+}
+
+/// The keys of a `{ base, len }` span of `[flash]`.
+public func span_table_keys() -> Vector<String> {
+    ["base", "len"]
+}
+
+/// The keys of `boot` in `[flash]` when its `format` is `direct`.
+public func direct_boot_keys() -> Vector<String> {
+    ["format", "magic-at"]
+}
+
+/// The keys of `boot` in `[flash]` when its `format` is `esptool`.
+public func esptool_boot_keys() -> Vector<String> {
+    ["format", "at", "chip-id", "mode", "speed"]
+}
+
+/// The keys of one `[types.NAME]`.
+public func type_table_keys() -> Vector<String> {
+    ["inputs"]
+}
+
+/// The keys of one `[devices.NAME]`.
+public func device_table_keys() -> Vector<String> {
+    ["type", "base", "len", "line", "lines", "kernel", "registers", "arrays",
+     "inputs"]
+}
+
+/// The keys of a device's register (`array` false) or array.
+public func member_table_keys(array: Bool) -> Vector<String> {
+    if array { ["offset", "stride", "count"] } else { ["offset"] }
+}
+
+/// The keys of `[limits]` in a board description: the tables that hold limits.
+public func limits_table_keys() -> Vector<String> {
+    ["default"]
+}
+
+/// The keys of one `[keys.NAME]`.
+public func key_table_keys() -> Vector<String> {
+    ["module", "values"]
+}
+
+/// The keys of `[lines]`.
+public func lines_table_keys() -> Vector<String> {
+    ["reserved", "count"]
+}
+
+/// The keys of `[hot]`.
+public func hot_table_keys() -> Vector<String> {
+    ["list", "default", "regions"]
+}
+
+/// The keys of one `[hot.regions.NAME]` that holds groups.
+public func hot_region_keys() -> Vector<String> {
+    ["groups", "base", "len", "limit", "grain", "gives"]
+}
+
+/// The keys of the gather region, `[hot.regions.text]`.
+public func gather_table_keys() -> Vector<String> {
+    ["gather"]
+}
+
+/// The keys of `[cache]`: the caches a board describes.
+public func cache_table_keys() -> Vector<String> {
+    ["icache"]
+}
+
+/// The keys of `[cache.icache]`.
+public func icache_table_keys() -> Vector<String> {
+    ["len", "ways", "line", "shared"]
+}
+
+/// Each table of a board description and the keys it accepts, as
+/// `docs/formats.md` names them.
+public func board_tables() -> Vector<KeyTable> {
+    var out = Vector<KeyTable>()
+    try! out.push(KeyTable.of("(top level)", board_description_keys()))
+    try! out.push(KeyTable.of("[board]", board_table_keys()))
+    try! out.push(KeyTable.of("[emulator]", emulator_table_keys()))
+    try! out.push(KeyTable.of("[ram.NAME]", ram_range_keys()))
+    try! out.push(KeyTable.of("[ram.default]", ram_default_keys()))
+    try! out.push(KeyTable.of("[flash]", flash_table_keys()))
+    try! out.push(KeyTable.of("[flash] boot direct", direct_boot_keys()))
+    try! out.push(KeyTable.of("[flash] boot esptool", esptool_boot_keys()))
+    try! out.push(KeyTable.of("[flash] ibus", span_table_keys()))
+    try! out.push(KeyTable.of("[flash] dbus", span_table_keys()))
+    try! out.push(KeyTable.of("[flash] root-slot", span_table_keys()))
+    try! out.push(KeyTable.of("[flash] slots", span_table_keys()))
+    try! out.push(KeyTable.of("[types.NAME]", type_table_keys()))
+    try! out.push(KeyTable.of("[devices.NAME]", device_table_keys()))
+    try! out.push(KeyTable.of("[devices.NAME] registers", member_table_keys(false)))
+    try! out.push(KeyTable.of("[devices.NAME] arrays", member_table_keys(true)))
+    try! out.push(KeyTable.of("[limits]", limits_table_keys()))
+    try! out.push(KeyTable.of("[limits.default]", limits_keys()))
+    try! out.push(KeyTable.of("[limits.default] quota", quota_keys()))
+    try! out.push(KeyTable.of("[keys.NAME]", key_table_keys()))
+    try! out.push(KeyTable.of("[lines]", lines_table_keys()))
+    try! out.push(KeyTable.of("[hot]", hot_table_keys()))
+    try! out.push(KeyTable.of("[hot.regions.NAME]", hot_region_keys()))
+    try! out.push(KeyTable.of("[hot.regions.text]", gather_table_keys()))
+    try! out.push(KeyTable.of("[cache]", cache_table_keys()))
+    try! out.push(KeyTable.of("[cache.icache]", icache_table_keys()))
+    return move out
+}
+
 /// A `[limits]` table: its counts, and its `quota` table's.
 public struct LimitsSpec {
     totals: Vector<NamedCount>
@@ -677,8 +657,7 @@ extension Board {
 
     /// Reads a board description's top-level table.
     public static func read(root: &TomlTable, file: String) -> Result<Board, BuildError> {
-        let top_keys: Vector<String> = ["format", "board", "emulator", "ram", "flash",
-                                        "types", "devices", "limits", "keys", "lines", "hot", "cache"]
+        let top_keys = board_description_keys()
         try only_keys(&root, &top_keys, file, "a board description")
         try check_format(&root, file)
 
@@ -696,7 +675,7 @@ extension Board {
         var program = ""
         var args = Vector<String>()
         if let e = root.table("emulator") {
-            let emulator_keys: Vector<String> = ["program", "args"]
+            let emulator_keys = emulator_table_keys()
             try only_keys(&e, &emulator_keys, file, "[emulator]")
             program = try text(&e, "program", file)
             try e.require("args", TomlKind.Array) catch {
@@ -769,7 +748,7 @@ extension Board {
         var has_limits = false
         try expect_table(&root, "limits", file)
         if let l = root.table("limits") {
-            let limit_tables: Vector<String> = ["default"]
+            let limit_tables = limits_table_keys()
             try only_keys(&l, &limit_tables, file, "[limits]")
             try require_table(&l, "default", file)
             if let d = l.table("default") {
@@ -799,7 +778,7 @@ extension Board {
         var has_cache = false
         try expect_table(&root, "cache", file)
         if let c = root.table("cache") {
-            let cache_tables: Vector<String> = ["icache"]
+            let cache_tables = cache_table_keys()
             try only_keys(&c, &cache_tables, file, "[cache]")
             try require_table(&c, "icache", file)
             if let i = c.table("icache") {
@@ -1124,7 +1103,7 @@ func read_keys(ks: &TomlTable, modules: &Vector<String>,
         try require_table(&ks, name, file)
         if let t = ks.table(name) {
             let what = "[keys.{name}]"
-            let key_keys: Vector<String> = ["module", "values"]
+            let key_keys = key_table_keys()
             try only_keys(&t, &key_keys, file, what)
             let module = try text(&t, "module", file)
             guard let prefix = keyed_prefix(&modules, module) else {
@@ -1218,7 +1197,7 @@ func hot_values_of(regions: &Vector<HotRegion>) -> Vector<String> {
 /// `[hot]`: the HAL's list, the key's default and the regions, each group in
 /// exactly one region.
 func read_hot(h: &TomlTable, ram: &RamSet, word: Int, file: String) -> Result<HotSpec, BuildError> {
-    let hot_keys: Vector<String> = ["list", "default", "regions"]
+    let hot_keys = hot_table_keys()
     try only_keys(&h, &hot_keys, file, "[hot]")
     let list = try text(&h, "list", file)
     let default = try text(&h, "default", file)
@@ -1267,7 +1246,7 @@ func read_gather(t: &TomlTable, name: String, file: String) -> Result<Void, Buil
         return refused(file, where_is(&t, "gather"),
                        "`gather` is the key of [hot.regions.{gather_region()}] alone, and {what} states it")
     }
-    let gather_keys: Vector<String> = ["gather"]
+    let gather_keys = gather_table_keys()
     try only_keys(&t, &gather_keys, file, what)
     let on = try t.boolean("gather") catch {
         return toml_refused(file, error)
@@ -1283,7 +1262,7 @@ func read_gather(t: &TomlTable, name: String, file: String) -> Result<Void, Buil
 /// whether it is shared with the data window.
 func read_icache(t: &TomlTable, word: Int, file: String) -> Result<CacheSpec, BuildError> {
     let what = "[cache.icache]"
-    let cache_keys: Vector<String> = ["len", "ways", "line", "shared"]
+    let cache_keys = icache_table_keys()
     try only_keys(&t, &cache_keys, file, what)
     let len = try size(&t, "len", word, file, what)
     let ways = try size(&t, "ways", word, file, what)
@@ -1339,7 +1318,7 @@ func read_hot_region(t: &TomlTable, name: String, ram: &RamSet, word: Int, file:
     if not is_region_name(name) {
         return refused(file, at, "`{name}` is a region's name in [hot.regions]: a lower case letter, then lower case letters, digits and `_`, since the generated scripts and symbols are named by it")
     }
-    let region_keys: Vector<String> = ["groups", "base", "len", "limit", "grain", "gives"]
+    let region_keys = hot_region_keys()
     try only_keys(&t, &region_keys, file, what)
     let groups = try name_list(&t, "groups", file, "a group's name")
     if groups.len() == 0 {
@@ -1524,7 +1503,7 @@ func read_member(m: &TomlTable, device: String, name: String, array: Bool, len: 
                  key: String, at: TomlPosition, file: String,
                  what: String) -> Result<Member, BuildError> {
     let member_what = "`{key}.{name}` in {what}"
-    let member_keys: Vector<String> = if array { ["offset", "stride", "count"] } else { ["offset"] }
+    let member_keys = member_table_keys(array)
     try only_keys(&m, &member_keys, file, member_what)
     let offset = try size(&m, "offset", word, file, member_what)
     var stride: UInt64 = 4
@@ -1549,7 +1528,7 @@ func read_member(m: &TomlTable, device: String, name: String, array: Bool, len: 
 
 /// An in-place board's `[flash]`.
 func read_flash(f: &TomlTable, word: Int, file: String) -> Result<FlashSpec, BuildError> {
-    let flash_keys: Vector<String> = ["chip", "base", "len", "boot", "ibus", "dbus", "root-slot", "slots", "page"]
+    let flash_keys = flash_table_keys()
     try only_keys(&f, &flash_keys, file, "[flash]")
     let chip = try text(&f, "chip", file)
     let base = try size(&f, "base", word, file, "[flash]")
@@ -1606,7 +1585,7 @@ func read_boot_table(t: &TomlTable, flash_len: UInt64, root_slot: Span, slots: S
     let formats: Vector<String> = ["direct", "esptool"]
     try one_of(&t, "format", format, &formats, file, what)
     if format.equals("direct") {
-        let direct_keys: Vector<String> = ["format", "magic-at"]
+        let direct_keys = direct_boot_keys()
         try only_keys(&t, &direct_keys, file, what)
         let magic_at = try size(&t, "magic-at", word, file, what)
         if magic_at > flash_len || flash_len - magic_at < MAGIC_BYTES {
@@ -1615,7 +1594,7 @@ func read_boot_table(t: &TomlTable, flash_len: UInt64, root_slot: Span, slots: S
         }
         return BootSpec(esptool: false, magic_at: magic_at, at: 0, chip_id: 0, mode: "", speed: "")
     }
-    let esptool_keys: Vector<String> = ["format", "at", "chip-id", "mode", "speed"]
+    let esptool_keys = esptool_boot_keys()
     try only_keys(&t, &esptool_keys, file, what)
     let at = try size(&t, "at", word, file, what)
     if at % 4 != 0 || at > flash_len || flash_len - at < ESPTOOL_HEADER_BYTES {
@@ -1658,7 +1637,7 @@ func read_span(f: &TomlTable, key: String, word: Int, file: String) -> Result<Sp
     try require_table(&f, key, file)
     if let t = f.table(key) {
         let what = "`{key}` in [flash]"
-        let span_keys: Vector<String> = ["base", "len"]
+        let span_keys = span_table_keys()
         try only_keys(&t, &span_keys, file, what)
         let base = try size(&t, "base", word, file, what)
         let len = try size(&t, "len", word, file, what)
@@ -1670,8 +1649,7 @@ func read_span(f: &TomlTable, key: String, word: Int, file: String) -> Result<Sp
 
 /// `[board]`.
 func read_head(b: &TomlTable, file: String) -> Result<Head, BuildError> {
-    let board_keys: Vector<String> = ["name", "triple", "tier", "hal", "placement",
-                                      "modules", "cflags", "cores", "cpu", "root-region"]
+    let board_keys = board_table_keys()
     try only_keys(&b, &board_keys, file, "[board]")
     let name = try text(&b, "name", file)
     try check_name(name, file, where_is(&b, "name"), "a board's name")
@@ -1767,7 +1745,7 @@ extension Board {
 
 /// `[lines]`.
 func read_lines(l: &TomlTable, word: Int, file: String) -> Result<Vector<Int>, BuildError> {
-    let line_keys: Vector<String> = ["reserved", "count"]
+    let line_keys = lines_table_keys()
     try only_keys(&l, &line_keys, file, "[lines]")
     let _ = try l.expect("reserved", TomlKind.Array) catch {
         return toml_refused(file, error)
@@ -1850,7 +1828,7 @@ func read_ram(r: &TomlTable, word: Int, file: String) -> Result<RamSet, BuildErr
     var process = ""
     var pool = ""
     if let d = r.table("default") {
-        let default_keys: Vector<String> = ["process", "pool"]
+        let default_keys = ram_default_keys()
         try only_keys(&d, &default_keys, file, "[ram.default]")
         process = try text(&d, "process", file)
         pool = try text(&d, "pool", file)
@@ -1867,7 +1845,7 @@ func read_ram(r: &TomlTable, word: Int, file: String) -> Result<RamSet, BuildErr
 func read_range(t: &TomlTable, range: String, word: Int, file: String,
                 at: TomlPosition) -> Result<RamRange, BuildError> {
     let what = "[ram.{range}]"
-    let range_keys: Vector<String> = ["use", "speed", "base", "len", "atomics"]
+    let range_keys = ram_range_keys()
     try only_keys(&t, &range_keys, file, what)
     let use_word = try text(&t, "use", file)
     let uses: Vector<String> = ["kernel", "process", "rom"]
@@ -1899,7 +1877,7 @@ func read_types(ts: &TomlTable, file: String) -> Result<Vector<TypeInput>, Build
         try check_name(type_name, file, where_is(&ts, type_name), "a device type")
         try require_table(&ts, type_name, file)
         if let t = ts.table(type_name) {
-            let type_keys: Vector<String> = ["inputs"]
+            let type_keys = type_table_keys()
             try only_keys(&t, &type_keys, file, "[types.{type_name}]")
             let inputs = try name_list(&t, "inputs", file, "a board input's name")
             var j = 0
@@ -1959,8 +1937,7 @@ func read_device(t: &TomlTable, device: String, device_at: TomlPosition, word: I
                  inputs: &var Vector<DeviceInput>,
                  file: String) -> Result<BoardDevice, BuildError> {
     let what = "[devices.{device}]"
-    let device_keys: Vector<String> = ["type", "base", "len", "line", "lines", "kernel",
-                                       "registers", "arrays", "inputs"]
+    let device_keys = device_table_keys()
     try only_keys(&t, &device_keys, file, what)
     let type_name = try text(&t, "type", file)
     try check_name(type_name, file, where_is(&t, "type"), "a device type")

@@ -1,149 +1,38 @@
 //! A process's declaration: `process.toml`, beside the `Saw.toml` of each
-//! package the stock root launches.
+//! package the stock root launches. `docs/formats.md` states the format; this
+//! module reads it (`Declaration.read`) and holds it to a board and an image.
 //!
-//!     format = 1
-//!     arena = 0x1000                     optional: the built-in heap's size
-//!     ram = "fast"                       optional: it needs fast memory
-//!     bands = "full"                     optional: "simple" (the default),
-//!                                        "full", or a table of the eight
-//!                                        bands' levels (below)
-//!     bands-alone-above = 4              optional: no other child's map
-//!                                        reaches a level above this
-//!     cores = [0, 1]                     optional: the cores it may run on
-//!     core = 1                           optional: its main thread's, one of
-//!                                        `cores`; their lowest by default
+//! Each table's keys are the lists `declaration_tables` names, which
+//! `only_keys` holds the file to and the document is tested against.
 //!
-//!     [[boot]]                           in the order the launcher gives them
-//!     name = "system"
-//!     kind = "system"
-//!     tag = 1
-//!     rights = ["debug", "clock-get"]    optional
+//! `bands` and `cores` are applied by the stock root from the packed words
+//! `Declaration.bands` and `Declaration.cores` (`sosimage.plan`), and an image
+//! may replace them (`sosimage.imagefile`). A `bands-alone-above` is checked
+//! against every child's effective map, `bands` of its image else of its
+//! declaration, by `sosimage.plan.check_alone_above`; a `serve` record's
+//! `clients-above` lifts the check of a client's level against the server's,
+//! `sosimage.plan.check_bands`.
 //!
-//!     [[boot]]
-//!     name = "uart"
-//!     kind = "window"                    system, window, line, serve, client
-//!     type = "esp32s3-uart"              or memory
-//!     tag = 2
+//! `[ceilings]` is read into one `CeilingRow` per kind (`sosimage.rights` is
+//! the table of kinds and rights). Without it the process keeps the
+//! launcher's ceilings but for the opt-in rights (`sosimage.rights.is_opt_in`),
+//! which it asks for there and its image must grant
+//! (`Declaration.within_image`). A record's `rights` is its give's keep mask,
+//! within the kind's ceiling; with none, the whole of the ceiling, or without
+//! `[ceilings]` every right its source holds but the opt-in ones
+//! (`Declaration.keep_word`). A `[ceilings]` that withholds a right the
+//! program's runtime spends is refused by name (`check_runtime`), and so is an
+//! image's `ceilings` that leaves it one that does
+//! (`Declaration.within_image`).
 //!
-//!     [ceilings]                         optional; complete when present
-//!     process = ["thread-create", "exit", "boot-handles", "thread-self"]
-//!     event = ["signal", "receive", "wait"]
-//!
-//!     [quota]                            optional, each key optional
-//!     handles = 8
-//!     waiters = 1
-//!
-//!     [build]                            optional
-//!     inputs = ["uartpins", "uartconfig"]
-//!     defaults = { uartconfig = "config/default.saw" }
-//!     env = { wificred = "wifi" }        optional: inputs an image may take
-//!                                        from the build environment
-//!     oz = false                         optional: build the process without
-//!                                        `-Oz`
-//!
-//!     [heap.default]                     optional: the global allocator's
-//!     len = 0x2_0000                     the pool: the heap and its shares
-//!     ram = "fast"                       optional: the pool in fast memory
-//!
-//!     [heap.data]                        a named heap, `sos.Heap<1>`
-//!     slot = 1
-//!     len = 0x4_0000
-//!
-//!     [fragments]                        optional: linker-script lines
-//!     text = ["*(.iram1 .iram1.*)"]      for the Xtensa process script's
-//!     rodata = ["*(.rodata_wlog_*)"]     `.text`, `.rodata` and `.data`
-//!     data = ["*(.dram1 .dram1.*)"]      rules, each key optional
-//!
-//! By kind, a record also has: `system`, an optional `rights` (exactly one
-//! record, whose tag is the start tag); `window`, `type` and an optional
-//! `part = true` (a register range of the device will do, and the image names
-//! it); `line`, `type` and an optional `line`, the name of the interrupt line
-//! it takes of a device that has several (a key of the `lines` table of the
-//! board's `[devices.NAME]`; a device's `line = N` is its one line named
-//! `line`, which a record may leave unnamed). A need that wants several of a
-//! device's lines has a `line` record for each, under the need's name and its
-//! own `line`; `serve` and `client`, `protocol`, the protocol
-//! package's name, and a `serve` an optional `clients-above = true`: a client
-//! of the connection may have a `Normal` level above the server's, which the
-//! image builder otherwise refuses (`sosimage.plan.check_bands`; a server sets
-//! it when its clients post and wait on it only when its rings are full);
-//! `memory`, nothing (the image binds it to a pool). Each of them but `system`
-//! may also have `rights`, which is the rights it is given with (below). A path
-//! is relative to the package's directory.
-//!
-//! `bands` asks the launcher for the process's band map (spec §7): `simple`,
-//! the default, is the map every created process has, and `full` is the
-//! identity map, each band at the level of its own rank. A table names all
-//! eight bands, by the names root's `[sos.priorities]` uses (`background`,
-//! `low`, `normal`, `high`, `rt0` to `rt3`), each at a level from 0 to 7:
-//!
-//!     bands = { background = 0, low = 1, normal = 5, high = 6,
-//!               rt0 = 6, rt1 = 6, rt2 = 7, rt3 = 7 }
-//!
-//! A map whose levels fall as the bands rise (a band below another mapped
-//! above it) is refused, as is a band left out, a name that is no band and a
-//! level past 7. An image may state its own `bands` for a process, with the
-//! same forms, which replaces the declaration's (`sosimage.imagefile`). The
-//! stock root applies the packed word (`Declaration.bands`, `sosimage.plan`).
-//!
-//! `bands-alone-above = N`, a level from 0 to 6, says that the process's
-//! bands stand alone above level N: in an image that runs it, the map of
-//! every other child tops out at N or below, and every band of its own from
-//! `normal` up (`normal`, `high`, `rt0` to `rt3`) maps above N, in its
-//! effective map, its image's `bands` or else its declaration's. `background`
-//! and `low` may be at or below N: the process's idle and housekeeping threads
-//! live there. The name says what the check protects, the levels only this
-//! process's threads can hold. Root is not a child and is exempt, so its own
-//! map is its image header's whatever N is. The builder refuses an image that
-//! breaks it, naming both processes (`sosimage.plan.check_alone_above`).
-//!
-//! `cores` asks the launcher for the cores the process's threads may run on
-//! (spec §7), each a core number from 0, and `core` for the one its main
-//! thread runs on, which `cores` must hold; with `cores` alone it is their
-//! lowest. A process that states neither runs where its launcher's thread
-//! that starts it runs, alone. Its other threads choose their cores among
-//! `cores` in its own code (`Thread.start(core:)`). The stock root grants
-//! them (`Declaration.cores`, `sosimage.plan`).
-//!
-//! `[ceilings]` narrows, per kind of handle, the rights of the handles the
-//! kernel mints into the process's table below the launcher's (spec §2.7: a
-//! ceiling does not cap a handle the process is sent in a message). A key is
-//! a kind in kebab case (`process`, `thread`, `event`, `waiter`, `interrupt`, `clock`, `timer`, `memory`, `iomemory`,
-//! `mapping`, `pool`, `pipe-inlet`, `pipe-outlet`, `pipe-reply`,
-//! `pipe-request`; `sosimage.rights` is the table), and its value lists the
-//! rights of that kind the process may hold, each by its name in the kind's
-//! rights enum in kebab case (`map-execute`). The table is complete when
-//! present: a kind it does not list gets no rights, and without the table the
-//! process keeps the launcher's ceilings but for the opt-in rights
-//! (`sosimage.rights.is_opt_in`), which it asks for here and its image must
-//! grant (`Declaration.within_image`). The System rights
-//! are not among them: they stay on the `system` record.
-//!
-//! A record's `rights` is its give's keep mask, a list of its kind's rights
-//! (a window's are `iomemory`'s, a line's `interrupt`'s, a serve's
-//! `pipe-outlet`'s, a client's `pipe-inlet`'s, a `memory` record's `pool`'s).
-//! With `[ceilings]` they lie within the kind's ceiling, and a record with
-//! none is given with the whole of it; without `[ceilings]` a record with
-//! none is given with every right its source holds but the opt-in ones
-//! (`Declaration.keep_word`).
-//! A `[ceilings]` that withholds a right the program's runtime spends is
-//! refused by name (`check_runtime`), and so is an image's `ceilings` that
-//! leaves it one that does (`Declaration.within_image`).
-//!
-//! A `system` record's `rights` names the `SystemRight`s its System handle
-//! keeps, each by its name in kebab case, and the process gets exactly those:
-//! an empty list gives it none. A record with no `rights` gets the image's
-//! default (`sosimage.imagefile`'s `[system]`). When the image states none,
-//! that is the launch convention's five (spec §12), `debug`, `process-self`,
-//! `clock-get`, `transfer` and `random`, or in an image that names a console
-//! the four without `debug` (`console_rights`): there a program written with
-//! `main` prints through the console, so `debug` is for a process that writes
-//! through the kernel's debug print, the console's driver among them, and it
-//! names it. The five are also every right an image may name, and with
-//! `console` every right a declaration may name, since any other System right
-//! is the launcher's to give. `console` (`SystemRight.Console`, the console
-//! claim) is the console's driver's: the stock root gives it only to the
-//! process serving its image's `[image] console`, and the builder refuses a
+//! A `system` record's `rights` names `SystemRight`s in kebab case, and the
+//! process gets exactly those. A record with none gets the image's default
+//! (`sosimage.imagefile`'s `[system]`), which is the launch convention's five
+//! (spec §12), or in an image that names a console the four without `debug`
+//! (`console_rights`). The five are every right an image may name, and with
+//! `console` every right a declaration may name. `console` is the console
+//! claim, the console driver's: the stock root gives it only to the process
+//! serving its image's `[image] console`, and the builder refuses a
 //! declaration naming it in any other process (`sosimage.imagefile.bind`) and
 //! in an image with a hand-written root
 //! (`sosimage.product.refuse_console_right`).
@@ -176,28 +65,17 @@
 //! written with `main` its main thread's own Thread handle) and once its heaps
 //! have grown (`heap_handles`).
 //!
-//! `arena` sizes the process's built-in heap, which is linked into its image;
-//! with none, the image's `[image] arena` sizes it, and with neither it is
-//! 4 KiB (`sosimage.product.process_arena`). Each `[heap.NAME]` is a heap over
-//! a pool the launcher gives the process under the heap's slot's tag
-//! (`bootplan.HEAP_TAG` and up), for the runtime to grow the heap into from
-//! the pool's front and to take shares from its back: `default` is slot 0,
-//! which the global allocator asks before the built-in heap, and a named heap
-//! states the slot its program names it by (`sos.Heap<SLOT>`). Heaps are kept
-//! in slot order. A heap is refused by name for a name that is no Saw
-//! identifier, a `slot` on `default`, a named heap without one or with one of
-//! 0 or of `bootplan.MAX_HEAPS` or more, a slot two heaps take, and a `ram`
-//! other than `fast`. Its `len` is held to the board's word by
-//! `check_against`, and to the board's grain and RAM where the image binds it
-//! (`sosimage.imagefile.bind`).
+//! `arena` sizes the process's built-in heap (`sosimage.product.process_arena`
+//! picks it). Heaps are kept in slot order, and a heap is refused by name for
+//! a name that is no Saw identifier, a `slot` on `default`, a named heap
+//! without one or with one of 0 or of `bootplan.MAX_HEAPS` or more, a slot two
+//! heaps take, and a `ram` other than `fast`. Its `len` is held to the
+//! board's word by `check_against`, and to the board's grain and RAM where the
+//! image binds it (`sosimage.imagefile.bind`).
 //!
-//! `[fragments]` lists input-section patterns for the sections of a prebuilt
-//! library that the Xtensa process script (`hal/xtensa-common/user/user.ld`)
-//! does not name. Each key's lines are written inside the braces of the
-//! script's rule of that name, one to a line, by `sosimage.package`
-//! (`write_fragments`): `text` in `.text`, `rodata` in `.rodata` and `data`
-//! in `.data`. A line is refused for a line break or a brace, which could
-//! leave the rule. No other board's script reads them.
+//! `[fragments]` is written into the Xtensa process script by
+//! `sosimage.package` (`write_fragments`), and a line is refused for a line
+//! break or a brace, which could leave the rule it is written inside.
 //!
 //! A program written with `main` is one whose `Saw.toml`, beside its
 //! `process.toml`, depends on `sosmain`: that package's start-up mints the
@@ -228,7 +106,7 @@ import sosimage.rights.{CEILING_KINDS, CeilingKindInfo, ceiling_keys, ceiling_ki
 import sosimage.tool.{read_text}
 import sosimage.rules.{
     check_format, check_input_name, check_name, check_path, count, element_at, fits_board_word, flag, holds,
-    is_name, name_list, only_keys, optional_size, parse_description, refused, size, strings,
+    KeyTable, is_name, name_list, only_keys, optional_size, parse_description, refused, size, strings,
     text, toml_refused, where_is,
 }
 
@@ -249,7 +127,7 @@ func read_fragments(root: &TomlTable, file: String) -> Result<Fragments, BuildEr
     var fragments = Fragments.none()
     try expect_table(&root, "fragments", file)
     if let t = root.table("fragments") {
-        let keys: Vector<String> = ["text", "rodata", "data"]
+        let keys = fragment_keys()
         try only_keys(&t, &keys, file, "[fragments]")
         fragments.text = try fragment_lines(&t, "text", file)
         fragments.rodata = try fragment_lines(&t, "rodata", file)
@@ -270,6 +148,64 @@ func fragment_lines(t: &TomlTable, key: String, file: String) -> Result<Vector<S
         i = i + 1
     }
     return move lines
+}
+
+/// The keys of a declaration's top level.
+public func declaration_keys() -> Vector<String> {
+    ["format", "arena", "ram", "boot", "ceilings", "quota", "build", "heap",
+     "bands", "bands-alone-above", "cores", "core", "fragments"]
+}
+
+/// The keys of `[build]`.
+public func build_table_keys() -> Vector<String> {
+    ["inputs", "defaults", "env", "oz"]
+}
+
+/// The keys of one `[heap.NAME]`.
+public func heap_table_keys() -> Vector<String> {
+    ["len", "slot", "ram"]
+}
+
+/// The keys of `[fragments]`: the output sections of the Xtensa process
+/// script that take lines.
+public func fragment_keys() -> Vector<String> {
+    ["text", "rodata", "data"]
+}
+
+/// The keys of a `[[boot]]` record of `kind`.
+public func record_keys(kind: RecordKind) -> Vector<String> {
+    match kind {
+        case Window -> ["name", "kind", "tag", "type", "part", "rights"],
+        case Line -> ["name", "kind", "tag", "type", "line", "rights"],
+        case Serve -> ["name", "kind", "tag", "protocol", "clients-above", "rights"],
+        case Client -> ["name", "kind", "tag", "protocol", "rights"],
+        case System -> ["name", "kind", "tag", "rights"],
+        case Memory -> ["name", "kind", "tag", "rights"]
+    }
+}
+
+/// Each table of a declaration and the keys it accepts, as
+/// `docs/formats.md` names them: a `[[boot]]` record by its kind, and the
+/// tables whose keys are a set the builder knows (`[ceilings]`' kinds,
+/// `[quota]`'s counts and a band map's bands).
+public func declaration_tables() -> Vector<KeyTable> {
+    var out = Vector<KeyTable>()
+    try! out.push(KeyTable.of("(top level)", declaration_keys()))
+    let kinds: Vector<RecordKind> = [RecordKind.System, RecordKind.Window, RecordKind.Line,
+                                     RecordKind.Serve, RecordKind.Client, RecordKind.Memory]
+    var k = 0
+    while k < kinds.len() {
+        let kind = kinds.get(k)!
+        try! out.push(KeyTable.of("[[boot]] {kind_word(kind)}", record_keys(kind)))
+        k = k + 1
+    }
+    try! out.push(KeyTable.of("[ceilings]", ceiling_keys()))
+    try! out.push(KeyTable.of("[quota]", quota_keys()))
+    try! out.push(KeyTable.of("[build]", build_table_keys()))
+    try! out.push(KeyTable.of("[heap.NAME]", heap_table_keys()))
+    try! out.push(KeyTable.of("bands table", band_names()))
+    try! out.push(KeyTable.of("[fragments]", fragment_keys()))
+    return move out
 }
 
 /// The handles each heap holds once it has grown: its pool, its `Memory` and
@@ -619,9 +555,7 @@ extension Declaration {
     /// Reads a declaration's top-level table.
     public static func read(root: &TomlTable, file: String,
                             main: Bool) -> Result<Declaration, BuildError> {
-        let top_keys: Vector<String> = ["format", "arena", "ram", "boot", "ceilings", "quota",
-                                        "build", "heap", "bands", "bands-alone-above", "cores", "core",
-                                        "fragments"]
+        let top_keys = declaration_keys()
         try only_keys(&root, &top_keys, file, "a process declaration")
         try check_format(&root, file)
         let arena = try optional_size(&root, "arena", 8, file, "the declaration")
@@ -716,7 +650,7 @@ extension Declaration {
         var oz = true
         try expect_table(&root, "build", file)
         if let b = root.table("build") {
-            let build_keys: Vector<String> = ["inputs", "defaults", "env", "oz"]
+            let build_keys = build_table_keys()
             try only_keys(&b, &build_keys, file, "[build]")
             oz = try flag(&b, "oz", true, file)
             inputs = try name_list(&b, "inputs", file, "an input's name")
@@ -1338,7 +1272,7 @@ func read_heaps(h: &TomlTable, file: String) -> Result<Vector<HeapDecl>, BuildEr
 func read_heap(t: &TomlTable, name: String, file: String,
                at: TomlPosition) -> Result<HeapDecl, BuildError> {
     let what = "[heap.{name}]"
-    let heap_keys: Vector<String> = ["len", "slot", "ram"]
+    let heap_keys = heap_table_keys()
     try only_keys(&t, &heap_keys, file, what)
     let len = try size(&t, "len", 8, file, what)
     var slot = DEFAULT_HEAP_SLOT
@@ -1383,14 +1317,7 @@ func read_record(r: &TomlTable, file: String) -> Result<BootRecord, BuildError> 
                        "`kind` in [[boot]] is \"{kind_text}\", not one of \"system\", \"window\", \"line\", \"serve\", \"client\", \"memory\"")
     }
     let what = "a [[boot]] record of kind {kind_text}"
-    let known: Vector<String> = match kind {
-        case Window -> ["name", "kind", "tag", "type", "part", "rights"],
-        case Line -> ["name", "kind", "tag", "type", "line", "rights"],
-        case Serve -> ["name", "kind", "tag", "protocol", "clients-above", "rights"],
-        case Client -> ["name", "kind", "tag", "protocol", "rights"],
-        case System -> ["name", "kind", "tag", "rights"],
-        case _ -> ["name", "kind", "tag", "rights"]
-    }
+    let known = record_keys(kind)
     try only_keys(&r, &known, file, what)
     let name = try text(&r, "name", file)
     try check_name(name, file, where_is(&r, "name"), "a record's name")

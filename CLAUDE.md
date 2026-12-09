@@ -87,12 +87,12 @@ hal/xtensa-esp32-spurious/ # the ESP32's HAL as a facade over itself (`e32hal`)
                    # key (`--prof spurious`), so no other image changes
 hal/*/board.toml   # each board's description, one complete file per HAL
                    # directory (the flat profile's too): the TOML an image is
-                   # built against; tools/sosimage/src/board.saw states it
+                   # built against; docs/formats.md states it
 drivers/           # userspace device drivers and the protocol packages their
                    # clients share (`uartproto`), each an ordinary package like
                    # those in `tests/`; a process's `process.toml` beside its
                    # Saw.toml says what a stock root gives it
-                   # (tools/sosimage/src/declaration.saw). esp32s3io/ is the
+                   # (docs/formats.md). esp32s3io/ is the
                    # ESP32-S3's GPIO, IO MUX and LEDC as its drivers use
                    # them, with hosted tests a full run `blade test`s;
                    # gpioproto/ is the GPIO driver's wire and
@@ -149,12 +149,14 @@ root/              # the stock root: it launches an image's processes as
                    # the plan the image builder writes for the image
                    # (`imageplan`) says; bootplan/ holds the plan's types.
                    # It builds only with a plan (tools/sosimage/src/plan.saw)
-templates/product/ # the product template `tools/product.py new` copies: a
+docs/              # formats.md: every key of the board, process and image
+formats templates/product/ # the product template `tools/product.py new` copies:
+a
                    # product's tools/sawos.py, a process package and an image
                    # (its README says how a product builds)
 tests/             # kernel entries, test packages, hand-assembled payloads;
                    # images/ holds hand-written image descriptions (TOML,
-                   # tools/sosimage/src/imagefile.saw); product/ the gate's
+                   # docs/formats.md); product/ the gate's
                    # product fixture; xtensa-esp32/probe/ the plain ESP32's
                    # boot probes, hand-written images run by their own
                    # script, not cases of the suite (its README);
