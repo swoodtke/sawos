@@ -6,11 +6,11 @@
 // script.
 //
 // By group: the C library names the libraries call and the ROM's `newlib`
-// script lacks (`puts`), `hexstr2bin`, and the Wi-Fi mesh hooks a station
-// never reaches. The PHY's
-// critical-section hooks are `adapter.c`'s, its print hook and `sprintf`
+// script lacks (`puts`), and the Wi-Fi mesh hooks a station never reaches. The
+// PHY's critical-section hooks are `adapter.c`'s, its print hook and `sprintf`
 // (`format.c`) are real, `phy_printf` among them (`phy_entries.c`), and the
-// Wi-Fi and coexistence libraries' print hooks are `wifi_entries.c`'s.
+// Wi-Fi and coexistence libraries' print hooks are `wifi_entries.c`'s. The
+// supplicant's own names are `supplicant/`'s.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -23,7 +23,6 @@ const char *WIFI_EVENT = "WIFI_EVENT";
 
 // The C library.
 RADIO_STUB(puts)
-RADIO_STUB(hexstr2bin)
 
 // The library's own hooks, which the IDF glue defines and a station never
 // reaches: the mesh's. The print hooks and the hooks IDF defines as no-ops are

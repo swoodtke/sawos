@@ -24,8 +24,6 @@
 #include "../../drivers/svc-radio-esp32s3/src/scan.h"
 #include "../../drivers/svc-radio-esp32s3/src/sys.h"
 #include "../../drivers/svc-radio-esp32s3/src/watchdog.h"
-#include "../../drivers/svc-radio-esp32s3/src/wpa.h"
-#include "../../drivers/svc-radio-esp32s3/src/wpa_ie.h"
 #include "../../drivers/svc-radio-esp32s3/src/wifi.h"
 
 // ---- Reporting ------------------------------------------------------------
@@ -87,7 +85,7 @@ enum {
     L_REGISTER = 1, L_PRE_INIT, L_SLEEP_MIN, L_KEEP_ALIVE, L_BROADCAST,
     L_COEX_INIT, L_LOG_LEVEL, L_INIT, L_COUNTRY, L_MODE, L_START, L_SCAN_START,
     L_AP_NUM, L_AP_RECORDS, L_STOP, L_USER_FLAG, L_RXCB_STA, L_RXCB_AP,
-    L_DEINIT, L_WPA, L_WPA_UNREG,
+    L_DEINIT, L_SUPP_INIT, L_SUPP_DEINIT,
 };
 
 static uint32_t calls[40];
@@ -191,33 +189,32 @@ int esp_wifi_init_internal(const void *config) {
     return code;
 }
 
-// The supplicant's callback table: the radio registers an empty one.
-static const void *wpa_table_given;
-static uint32_t wpa_table_words_set;
-static int wpa_table_freed;
-static int wpa_table_arena = -1;
+// The supplicant: its `esp_supplicant_init` registers its callbacks with the
+// library and `esp_supplicant_deinit` unregisters them, which here are the
+// calls the radio makes, and its crypto table is words the configuration is
+// checked to carry.
+#define FAKE_CRYPTO_FIRST 0x4200a001u
+#define FAKE_CRYPTO_LAST 0x4200a009u
+const struct {
+    uint32_t size;
+    uint32_t version;
+    uint32_t functions[9];
+} g_wifi_default_wpa_crypto_funcs = {
+    44, 1,
+    {FAKE_CRYPTO_FIRST, 0x4200a002u, 0x4200a003u, 0x4200a004u, 0x4200a005u,
+     0x4200a006u, 0x4200a007u, 0x4200a008u, FAKE_CRYPTO_LAST}};
 
-int esp_wifi_register_wpa_cb_internal(const void *callbacks) {
-    wpa_table_given = callbacks;
-    wpa_table_words_set = 0;
-    wpa_table_arena = (int)radio_block_arena(callbacks);
-    for (uint32_t i = 0; i < RADIO_WPA_FUNCS; i = i + 1) {
-        if (((const uint32_t *)callbacks)[i] != 0) {
-            wpa_table_words_set = wpa_table_words_set + 1;
-        }
-    }
-    return answer(L_WPA);
+// `esp_wifi_connect` (wifi.c) is the library's connect.
+int esp_wifi_connect_internal(void) {
+    return 0;
 }
 
-int esp_wifi_unregister_wpa_cb_internal(void) {
-    call(L_WPA_UNREG);
-    // The library frees the table it was given, as ESP-IDF's unregistration
-    // frees the supplicant's: through the adapter's `_free`.
-    if (wpa_table_given != NULL) {
-        radio_free((void *)wpa_table_given);
-        wpa_table_freed = 1;
-        wpa_table_given = NULL;
-    }
+int radio_supplicant_init(void) {
+    return answer(L_SUPP_INIT);
+}
+
+int esp_supplicant_deinit(void) {
+    call(L_SUPP_DEINIT);
     return 0;
 }
 
@@ -487,7 +484,7 @@ static void up_group(void) {
           (test_clock_register() & 0x00FB9FCFu) == 0x00FB9FCFu);
     static const uint32_t order[] = {
         L_REGISTER, L_PRE_INIT, L_SLEEP_MIN, L_KEEP_ALIVE, L_BROADCAST,
-        L_COEX_INIT, L_LOG_LEVEL, L_INIT, L_WPA, L_COUNTRY, L_MODE, L_START,
+        L_COEX_INIT, L_LOG_LEVEL, L_INIT, L_SUPP_INIT, L_COUNTRY, L_MODE, L_START,
     };
     uint32_t in_order = 1;
     for (uint32_t i = 1; i < sizeof order / sizeof order[0]; i = i + 1) {
@@ -506,34 +503,8 @@ static void up_group(void) {
     check("up: the coexistence is initialized by the start and by the library "
           "through the table (the seam is installed)", coex_inits == 2);
     check("up: the country is the build's", country_given == radio_country_get());
-    check("up: the supplicant's callbacks are registered: 25 of the 26 are "
-          "functions, as ESP-IDF's table is",
-          wpa_table_given != (const void *)radio_wpa_funcs &&
-              wpa_table_words_set == 25);
-    check("up: and the table is a block of the internal arena, which the "
-          "library frees when it unregisters it",
-          wpa_table_arena == (int)RADIO_ARENA_INTERNAL);
-    check("up: `wpa_config_bss` is the one ESP-IDF leaves NULL",
-          radio_wpa_funcs[RADIO_WPA_CONFIG_BSS] == NULL);
-    for (uint32_t i = 0; i < RADIO_WPA_FUNCS; i = i + 1) {
-        check("up: every other member is a function",
-              i == RADIO_WPA_CONFIG_BSS || radio_wpa_funcs[i] != NULL);
-    }
-    check("up: the minimal members answer as a station that only scans needs",
-          ((radio_wpa_bool_fn)radio_wpa_funcs[RADIO_WPA_STA_INIT])() == 1 &&
-              ((radio_wpa_bool_fn)radio_wpa_funcs[RADIO_WPA_STA_DEINIT])() == 1 &&
-              ((radio_wpa_bool_fn)
-                   radio_wpa_funcs[RADIO_WPA_STA_IN_4WAY_HANDSHAKE])() == 0);
-    ((void (*)(void))radio_wpa_funcs[RADIO_WPA_CONFIG_DONE])();
-    ((void (*)(void))radio_wpa_funcs[RADIO_WPA_STA_CLEAR_CURR_PMKSA])();
-    check("up: a beacon, a probe response and an action frame are not handled "
-          "(-1, as ESP-IDF's default case)",
-          ((radio_wpa_rx_mgmt_fn)radio_wpa_funcs[RADIO_WPA_STA_RX_MGMT])(
-               8, NULL, 0, NULL, -50, 6, 0) == -1 &&
-              ((radio_wpa_rx_mgmt_fn)radio_wpa_funcs[RADIO_WPA_STA_RX_MGMT])(
-                  5, NULL, 0, NULL, -50, 6, 0) == -1 &&
-              ((radio_wpa_rx_mgmt_fn)radio_wpa_funcs[RADIO_WPA_STA_RX_MGMT])(
-                  13, NULL, 0, NULL, -50, 6, 0) == -1);
+    check("up: the supplicant is started after the library's initialization",
+          called(L_SUPP_INIT));
     check("up: the mode is the station's", mode_given == 1);
 
     // The configuration `WIFI_INIT_CONFIG_DEFAULT` makes for the S3.
@@ -542,8 +513,9 @@ static void up_group(void) {
               (const void *)(uintptr_t)config_word(0) == test_osi_funcs());
     check("up: its crypto table is 44 bytes, version 1, as the library checks",
           config_word(4) == 44 && config_word(8) == 1);
-    check("up: and its nine functions are empty (a scan calls none)",
-          config_word(12) == 0 && config_word(44) == 0);
+    check("up: and its nine functions are the supplicant's",
+          config_word(12) == FAKE_CRYPTO_FIRST &&
+              config_word(44) == FAKE_CRYPTO_LAST);
     check("up: static RX buffers 10, dynamic RX buffers 32",
           config_word(48) == 10 && config_word(52) == 32);
     check("up: TX buffers dynamic, none static, 32 dynamic",
@@ -558,8 +530,9 @@ static void up_group(void) {
     check("up: block-ack window 6, core 0, beacon 752, 32 short buffers",
           config_word(104) == 6 && config_word(108) == 0 &&
               config_word(112) == 752 && config_word(116) == 32);
-    check("up: the feature bits are SAE, GMAC and enterprise",
-          config_word(120) == 0xa1 && config_word(124) == 0);
+    check("up: no feature bits, as the supplicant is built without WPA3-SAE, "
+          "GMAC and enterprise",
+          config_word(120) == 0 && config_word(124) == 0);
     check("up: ESP-NOW peers 7, one HE TB queue",
           config_word(132) == 7 && config_word(136) == 1);
     check("up: and the magic the library checks",
@@ -571,7 +544,7 @@ static void up_group(void) {
         uint32_t last;
     } refusals[] = {
         {L_REGISTER, L_REGISTER}, {L_PRE_INIT, L_PRE_INIT},
-        {L_COEX_INIT, L_COEX_INIT}, {L_INIT, L_INIT}, {L_WPA, L_WPA},
+        {L_COEX_INIT, L_COEX_INIT}, {L_INIT, L_INIT}, {L_SUPP_INIT, L_SUPP_INIT},
         {L_COUNTRY, L_COUNTRY}, {L_MODE, L_MODE}, {L_START, L_START},
     };
     for (uint32_t i = 0; i < sizeof refusals / sizeof refusals[0]; i = i + 1) {
@@ -640,14 +613,11 @@ static void scan_start_group(void) {
 static void down_group(void) {
     reset_fakes();
     check("down: a stop is 0", radio_wifi_down() == 0);
-    check("down: the unregistration freed the supplicant's table, a block "
-          "the adapter allocated, without stopping the radio",
-          wpa_table_freed == 1);
     check("down: the library stops, is asked whether it has, clears the "
           "receive callbacks and deinitializes, in that order",
           position(L_STOP) < position(L_USER_FLAG) &&
-              position(L_USER_FLAG) < position(L_WPA_UNREG) &&
-              position(L_WPA_UNREG) < position(L_RXCB_STA) &&
+              position(L_USER_FLAG) < position(L_SUPP_DEINIT) &&
+              position(L_SUPP_DEINIT) < position(L_RXCB_STA) &&
               position(L_RXCB_STA) < position(L_RXCB_AP) &&
               position(L_RXCB_AP) < position(L_DEINIT));
     reset_fakes();
@@ -701,204 +671,6 @@ static int before(const char *a, const char *b) {
     int i = index_of(transcript, a);
     int j = index_of(transcript, b);
     return i >= 0 && j >= 0 && i < j;
-}
-
-// ---- The supplicant's parse of an information element -----------------------
-
-// The public cipher types and the supplicant's key management bits the
-// answers are held to.
-enum { C_NONE = 0, C_TKIP = 3, C_CCMP = 4, C_TKIP_CCMP = 5, C_CMAC = 6,
-       C_UNKNOWN = 12 };
-#define KM_8021X 0x1
-#define KM_PSK 0x2
-#define KM_SAE 0x400
-#define KM_OWE 0x400000
-
-static int parse(const uint8_t *ie, size_t len, struct radio_wifi_wpa_ie *out) {
-    uint8_t *raw = (uint8_t *)out;
-    for (uint32_t i = 0; i < sizeof *out; i = i + 1) {
-        raw[i] = 0xee;
-    }
-    return radio_wpa_parse_wpa_ie_wrapper(ie, len, out);
-}
-
-static void ie_group(void) {
-    struct radio_wifi_wpa_ie d;
-    // WPA2-PSK, CCMP.
-    static const uint8_t wpa2[] = {
-        0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00};
-    check("ie: a WPA2-PSK CCMP IE parses", parse(wpa2, sizeof wpa2, &d) == 0);
-    check("ie: as RSN, CCMP both ways, PSK, no capabilities, no PMKID",
-          d.proto == 2 && d.pairwise_cipher == C_CCMP &&
-              d.group_cipher == C_CCMP && d.key_mgmt == KM_PSK &&
-              d.capabilities == 0 && d.pmkid == NULL);
-    check("ie: and the management group cipher is the default, AES-CMAC",
-          d.mgmt_group_cipher == C_CMAC);
-
-    // WPA/WPA2 mixed: TKIP group, TKIP and CCMP pairwise.
-    static const uint8_t mixed[] = {
-        0x30, 0x18, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x02, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x00, 0x0f, 0xac, 0x02, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
-        0x00, 0x00};
-    check("ie: a TKIP and CCMP IE parses", parse(mixed, sizeof mixed, &d) == 0);
-    check("ie: the group is TKIP, the pairwise ciphers are both",
-          d.group_cipher == C_TKIP && d.pairwise_cipher == C_TKIP_CCMP &&
-              d.key_mgmt == KM_PSK);
-
-    // WPA3-SAE, with the capabilities and a management group cipher.
-    static const uint8_t sae[] = {
-        0x30, 0x1a, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x08, 0xc0, 0x00, 0x00, 0x00,
-        0x00, 0x0f, 0xac, 0x06};
-    check("ie: a WPA3-SAE IE parses", parse(sae, sizeof sae, &d) == 0);
-    check("ie: its key management is SAE, its capabilities are MFPC and MFPR",
-          d.key_mgmt == KM_SAE && d.capabilities == 0xc0);
-    check("ie: and its management group cipher is AES-CMAC",
-          d.mgmt_group_cipher == C_CMAC);
-
-    // OWE.
-    static const uint8_t owe[] = {
-        0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x12, 0x00, 0x00};
-    check("ie: an OWE IE parses to the OWE key management",
-          parse(owe, sizeof owe, &d) == 0 && d.key_mgmt == KM_OWE);
-
-    // A PMKID.
-    static const uint8_t pmk[] = {
-        0x30, 0x26, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00, 0x01, 0x00,
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    check("ie: an IE with a PMKID parses and points at it",
-          parse(pmk, sizeof pmk, &d) == 0 && d.pmkid == pmk + 24 &&
-              d.pmkid[0] == 1);
-
-    // The WPA vendor IE.
-    static const uint8_t wpa1[] = {
-        0xdd, 0x16, 0x00, 0x50, 0xf2, 0x01, 0x01, 0x00, 0x00, 0x50, 0xf2, 0x02,
-        0x01, 0x00, 0x00, 0x50, 0xf2, 0x02, 0x01, 0x00, 0x00, 0x50, 0xf2, 0x02};
-    check("ie: a WPA IE parses", parse(wpa1, sizeof wpa1, &d) == 0);
-    check("ie: as WPA, TKIP both ways, PSK",
-          d.proto == 1 && d.pairwise_cipher == C_TKIP &&
-              d.group_cipher == C_TKIP && d.key_mgmt == KM_PSK);
-    check("ie: and no management group cipher, which the public types call "
-          "unknown, as ESP-IDF's mapping does of 0",
-          d.mgmt_group_cipher == C_UNKNOWN);
-
-    // What is refused, each as ESP-IDF's does.
-    static const uint8_t no_ie[] = {0};
-    check("ie: no IE is -1", parse(no_ie, 0, &d) == -1);
-    static const uint8_t short_rsn[] = {0x30};
-    check("ie: an RSN IE too short for its header is -1",
-          parse(short_rsn, sizeof short_rsn, &d) == -1);
-    uint8_t bad[sizeof wpa2];
-    for (uint32_t i = 0; i < sizeof wpa2; i = i + 1) {
-        bad[i] = wpa2[i];
-    }
-    bad[2] = 2;
-    check("ie: an unknown version is -2", parse(bad, sizeof bad, &d) == -2);
-    bad[2] = 1;
-    bad[1] = 0x13;
-    check("ie: a length that is not the IE's is -2",
-          parse(bad, sizeof bad, &d) == -2);
-    static const uint8_t cut_group[] = {0x30, 0x04, 0x01, 0x00, 0x00, 0x0f};
-    check("ie: a group cipher cut short is -3",
-          parse(cut_group, sizeof cut_group, &d) == -3);
-    static const uint8_t cut_pair[] = {0x30, 0x07, 0x01, 0x00, 0x00, 0x0f,
-                                       0xac, 0x04, 0x00};
-    check("ie: one byte past the group cipher is -5",
-          parse(cut_pair, sizeof cut_pair, &d) == -5);
-    static const uint8_t zero_pair[] = {0x30, 0x0a, 0x01, 0x00, 0x00, 0x0f, 0xac,
-                                        0x04, 0x00, 0x00, 0x00, 0x00};
-    check("ie: a pairwise count of 0 is -4",
-          parse(zero_pair, sizeof zero_pair, &d) == -4);
-    static const uint8_t over_pair[] = {0x30, 0x0c, 0x01, 0x00, 0x00, 0x0f, 0xac,
-                                        0x04, 0x02, 0x00, 0x00, 0x0f, 0xac, 0x04};
-    check("ie: a pairwise count past the IE is -4",
-          parse(over_pair, sizeof over_pair, &d) == -4);
-    static const uint8_t zero_akm[] = {
-        0x30, 0x0e, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x00, 0x00};
-    check("ie: a key management count of 0 is -6",
-          parse(zero_akm, sizeof zero_akm, &d) == -6);
-    static const uint8_t over_akm[] = {
-        0x30, 0x12, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x02, 0x00, 0x00, 0x0f, 0xac, 0x02};
-    check("ie: a key management count past the IE is -6",
-          parse(over_akm, sizeof over_akm, &d) == -6);
-    static const uint8_t bare_wpa[] = {0xdd, 0x06, 0x00, 0x50, 0xf2, 0x01, 0x01,
-                                       0x00};
-    check("ie: a WPA IE with nothing after its version has the defaults, TKIP "
-          "and 802.1X", parse(bare_wpa, sizeof bare_wpa, &d) == 0 &&
-              d.pairwise_cipher == C_TKIP && d.group_cipher == C_TKIP &&
-              d.key_mgmt == KM_8021X);
-    static const uint8_t cut_caps[] = {
-        0x30, 0x0d, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x00};
-    check("ie: one byte past the pairwise ciphers is -7",
-          parse(cut_caps, sizeof cut_caps, &d) == -7);
-    static const uint8_t trailing[] = {
-        0x30, 0x13, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00};
-    check("ie: one byte past the key management is ignored, not refused",
-          parse(trailing, sizeof trailing, &d) == 0 && d.key_mgmt == KM_PSK);
-    static const uint8_t pmk_under[] = {
-        0x30, 0x16, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00, 0x01, 0x00};
-    check("ie: a PMKID count past the IE is -9",
-          parse(pmk_under, sizeof pmk_under, &d) == -9);
-    static const uint8_t bad_mgmt[] = {
-        0x30, 0x1a, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f,
-        0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x08, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x0f, 0xac, 0x04};
-    check("ie: a management group cipher that is not one is -10",
-          parse(bad_mgmt, sizeof bad_mgmt, &d) == -10);
-    uint8_t not_wpa[sizeof wpa1];
-    for (uint32_t i = 0; i < sizeof wpa1; i = i + 1) {
-        not_wpa[i] = wpa1[i];
-    }
-    not_wpa[2] = 0x01;
-    check("ie: a vendor IE that is not WPA's is -2",
-          parse(not_wpa, sizeof not_wpa, &d) == -2);
-    static const uint8_t wapi[] = {0x44, 0x00};
-    check("ie: a WAPI IE is 0", parse(wapi, sizeof wapi, &d) == 0);
-    // Nothing is read of an element that is not there, or that is too short
-    // for the byte asked of it.
-    check("ie: no element at all, at length 0 and with no pointer, is -1",
-          parse(NULL, 0, &d) == -1 && parse(wapi, 0, &d) == -1);
-    static const uint8_t rsnx_one[] = {0xf4};
-    static const uint8_t rsnx_empty[] = {0xf4, 0x00};
-    static const uint8_t rsnx_two[] = {0xf4, 0x01};
-    check("ie: an RSNXE of one byte is -1, whatever the station requires",
-          parse(rsnx_one, sizeof rsnx_one, &d) == -1);
-    check("ie: and an empty one, which is legal, and one cut before its "
-          "capability byte",
-          parse(rsnx_empty, sizeof rsnx_empty, &d) == -1 &&
-              parse(rsnx_two, sizeof rsnx_two, &d) == -1);
-    radio_wpa_set_sae_pwe(1);
-    check("ie: the same when the station requires hash-to-element",
-          parse(rsnx_one, sizeof rsnx_one, &d) == -1 &&
-              parse(rsnx_empty, sizeof rsnx_empty, &d) == -1);
-    radio_wpa_set_sae_pwe(0);
-    // The wrapper writes the PMKID count, which it pre-filled with junk.
-    check("ie: the wrapper writes the PMKID count, 1 and 0",
-          parse(pmk, sizeof pmk, &d) == 0 && d.num_pmkid == 1 &&
-              parse(wpa2, sizeof wpa2, &d) == 0 && d.num_pmkid == 0);
-
-    // The RSN extension.
-    static const uint8_t rsnx[] = {0xf4, 0x01, 0x20};
-    check("ie: an RSNXE parses to its capabilities",
-          parse(rsnx, sizeof rsnx, &d) == 0 && d.rsnxe_capa == 0x20 &&
-              d.proto == 0);
-    static const uint8_t rsnx_none[] = {0xf4, 0x01, 0x00};
-    radio_wpa_set_sae_pwe(1);
-    check("ie: and one without hash-to-element is refused when the station "
-          "requires it", parse(rsnx_none, sizeof rsnx_none, &d) == -1);
-    check("ie: one with it is not", parse(rsnx, sizeof rsnx, &d) == 0);
-    radio_wpa_set_sae_pwe(0);
-    check("ie: nor is one without it when the station does not require it",
-          parse(rsnx_none, sizeof rsnx_none, &d) == 0);
-    end_group("wifi ie");
 }
 
 // ---- The guard says where a changed block points
@@ -1172,7 +944,6 @@ int32_t radio_wifi_test(void) {
     scan_start_group();
     down_group();
     guard_group();
-    ie_group();
     run_group();
     quiet_group();
     stall_group();

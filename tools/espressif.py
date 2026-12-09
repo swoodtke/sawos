@@ -2,9 +2,10 @@
 """Espressif's radio libraries and ROM scripts, located by pin.
 
 The radio package links against files of one ESP-IDF release: the Wi-Fi, PHY,
-coexistence and BLE archives, the mask ROM's linker scripts and three headers
-the adapter tables follow. They are Espressif's, about 4 MB of binary, so the
-tree does not carry them; `espressif.pin` names each by repository, commit,
+coexistence and BLE archives, the mask ROM's linker scripts, the headers the
+adapter tables follow and the units of the WPA supplicant the radio compiles,
+with the headers they read. They are Espressif's, about 5 MB, so the tree does
+not carry them; `espressif.pin` names each by repository, commit,
 path and SHA-256, as `sawlang.pin` names the toolchain, and this module puts
 them in one directory.
 

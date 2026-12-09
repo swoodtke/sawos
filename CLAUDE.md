@@ -456,8 +456,10 @@ the runtime takes std's `SpinLock`, which sawlang refuses on a target without
 atomics, so the smoke stops at its first kernel compile. It needs the
 Espressif toolchain (QEMU with the esp32c3 machine, esp-clang).
 
-**Espressif's files.** The radio's archives, the mask ROM's linker scripts and
-three headers are Espressif's and are not in the tree; `espressif.pin` names
+**Espressif's files.** The radio's archives, the mask ROM's linker scripts,
+the headers the adapter tables follow and the units of ESP-IDF's WPA supplicant
+the radio compiles, with the headers they read, are Espressif's and are not in
+the tree; `espressif.pin` names
 each (repository, commit, path, SHA-256) and `tools/espressif.py` puts them in
 a directory, as `toolchain.py` does the toolchain. `SAWOS_ESPRESSIF_ROOT=/dir`
 names a directory that holds each file at `NAME/PATH`; otherwise each file the
@@ -495,6 +497,16 @@ member, read off the pinned archives, holds the address GNU ld would put there
 string by the bytes it points at). Each check has a case that must refuse one
 slip (`radio_link_mutant_*`, over `tests/radio-link/`). The cases boot nothing
 and need the pin's files, so a run without them fails by name.
+
+**The supplicant's tests.** `tests/radio-supp` runs ESP-IDF's supplicant units,
+compiled from the pinned files as the radio compiles them, against the
+standards' known-answer vectors, and the radio's OS port over the adapter:
+`radio_supp` boots on riscv32 in the gate and `radio_supp_windowed` windowed in
+the ESP32-S3 smoke, and each `radio_supp_mutant_*` corrupts one byte of one
+group's expected answer and requires that group to fail. A case with
+`needs_espressif` links `.espressif` before it builds, so the gate needs the
+pin's files, from `SAWOS_ESPRESSIF_ROOT`, the cache or the fetch, as the radio
+cases do.
 
 `make sos-smoke-esp32s3` is the ESP32-S3 board smoke. It is gating: the server
 runs it after `sos-test`, it needs the Espressif toolchain

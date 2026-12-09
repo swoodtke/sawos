@@ -27,10 +27,12 @@
 //                                               of the PHY's registers for
 //                                               light sleep
 // (phy_init.c:433-449) esp_supplicant_init                         :470-474:
-// the supplicant is the next unit's; a scan never
-//                                               calls it, and the crypto
-//                                               table in the configuration
-//                                               is empty
+//                                               the supplicant's own, built
+//                                               in (supplicant/), which
+//                                               registers its callbacks with
+//                                               the library; the crypto table
+//                                               in the configuration is the
+//                                               supplicant's
 //
 // What is left out, and why: `esp_wifi_psram_check` (:285-315) is for ESP-IDF's
 // own PSRAM, and the radio's frames heap is the adapter's; the power-management
@@ -56,7 +58,6 @@
 #include "rtos.h"
 #include "scan.h"
 #include "watchdog.h"
-#include "wpa.h"
 #include "wifi.h"
 
 // ---- The libraries' entry points ------------------------------------------
@@ -76,9 +77,14 @@ extern int esp_wifi_set_keep_alive_time(uint32_t time);
 extern int esp_wifi_set_sleep_wait_broadcast_data_time(uint32_t time);
 extern int esp_wifi_internal_set_log_level(int level);
 extern int esp_wifi_internal_reg_rxcb(int interface, void *callback);
-extern int esp_wifi_register_wpa_cb_internal(const void *callbacks);
-extern int esp_wifi_unregister_wpa_cb_internal(void);
 extern uint8_t esp_wifi_get_user_init_flag_internal(void);
+extern int esp_wifi_connect_internal(void);
+
+// The supplicant (esp_wpa_main.c, crypto_ops.c).
+// `esp_supplicant_init` and the table's parse made safe to call on any
+// station's element (supplicant/parse_guard.c).
+extern int radio_supplicant_init(void);
+extern int esp_supplicant_deinit(void);
 
 // libcoexist.
 extern int esp_coex_adapter_register(void *functions);
@@ -116,12 +122,16 @@ extern struct coex_adapter_funcs g_coex_adapter_funcs;
 // 395-407): its size and version, and nine functions (`hmac_sha256_vector`,
 // `pbkdf2_sha1`, `aes_128_encrypt`, `aes_128_decrypt`, `omac1_aes_128`,
 // `ccmp_decrypt`, `ccmp_encrypt`, `aes_gmac`, `sha256_vector`), which the
-// supplicant fills (`crypto_ops.c:36-48`) and a scan does not call.
+// supplicant fills (`crypto_ops.c:36-48`): `g_wifi_default_wpa_crypto_funcs`.
 struct radio_wpa_crypto_funcs {
     uint32_t size;
     uint32_t version;
     void *functions[9];
 };
+
+// The supplicant's table (crypto_ops.c), what `WIFI_INIT_CONFIG_DEFAULT` puts
+// in the configuration.
+extern const struct radio_wpa_crypto_funcs g_wifi_default_wpa_crypto_funcs;
 
 // The library checks `size` against its own `sizeof(wpa_crypto_funcs_t)`.
 #define RADIO_CRYPTO_SIZE 44u
@@ -182,13 +192,15 @@ _Static_assert(sizeof(struct radio_wifi_init_config) == 152,
 //   AMPDU RX and TX on, the RX block-ack window 6, AMSDU TX, CSI and the nano
 //   format off, the Wi-Fi task on core 0, the soft-AP's beacon 752 bytes,
 //   32 management short buffers,
-//   `feature_caps`: WPA3-SAE (bit 0), GMAC (bit 5) and enterprise (bit 7),
+//   `feature_caps`: none, as the supplicant is built (WPA3-SAE, GMAC and
+//   enterprise, the bits `WIFI_FEATURE_CAPS` sets for them, are off with
+//   their options),
 //   the station's power management when disconnected on, 7 ESP-NOW encrypted
 //   peers, and 1 TX HE TB queue (`CONFIG_ESP_WIFI_TX_HETB_QUEUE_NUM` needs
 //   `SOC_WIFI_HE_SUPPORT`).
 // `nvs_enable` is 0, the radio's own (design rule 2.3: the Wi-Fi library keeps
 // its configuration out of NVS; ESP-IDF's default is 1), and the crypto table
-// is empty: the supplicant, which fills it, is not here yet.
+// is the supplicant's, copied in by `radio_wifi_up`.
 const struct radio_wifi_init_config radio_wifi_init_config = {
     .osi_funcs = &g_wifi_osi_funcs,
     .wpa_crypto_funcs = {RADIO_CRYPTO_SIZE,
@@ -212,20 +224,13 @@ const struct radio_wifi_init_config radio_wifi_init_config = {
     .wifi_task_core_id = 0,
     .beacon_max_len = 752,
     .mgmt_sbuf_num = 32,
-    .feature_caps = (1u << 0) | (1u << 5) | (1u << 7),
+    .feature_caps = 0,
     .sta_disconnected_pm = 1,
     .espnow_max_encrypt_num = 7,
     .tx_hetb_queue_num = 1,
     .dump_hesigb_enable = 0,
     .magic = RADIO_INIT_MAGIC,
 };
-
-// ---- The supplicant's callbacks ------------------------------------------
-
-// The library calls through `struct wpa_funcs` (wpa.h) without a check for the
-// table itself, and for some members without a check at all: the table is
-// registered full, with the least a scan needs of each member and a stop that
-// names the member for the rest (wpa.c).
 
 // ---- The coexistence library, for the seam --------------------------------
 
@@ -309,18 +314,15 @@ int radio_wifi_up(void) {
     esp_wifi_internal_set_log_level(WIFI_LOG_INFO);
     esp_wifi_power_domain_on();
     radio_logf("radio: wifi: esp_wifi_power_domain_on");
+    // `WIFI_INIT_CONFIG_DEFAULT` builds its configuration in a local, with
+    // the supplicant's crypto table copied in.
+    struct radio_wifi_init_config config = radio_wifi_init_config;
+    config.wpa_crypto_funcs = g_wifi_default_wpa_crypto_funcs;
     if ((code = step("esp_wifi_init_internal",
-                     esp_wifi_init_internal(&radio_wifi_init_config))) != 0) {
+                     esp_wifi_init_internal(&config))) != 0) {
         return code;
     }
-    void **wpa_table = radio_wpa_table_make();
-    if (wpa_table == NULL) {
-        radio_logf("radio: wifi: no memory for the supplicant's table");
-        return 0x3004;
-    }
-    if ((code = step("esp_wifi_register_wpa_cb_internal",
-                     esp_wifi_register_wpa_cb_internal(wpa_table))) != 0) {
-        radio_free(wpa_table);
+    if ((code = step("esp_supplicant_init", radio_supplicant_init())) != 0) {
         return code;
     }
     // The application's calls.
@@ -333,6 +335,13 @@ int radio_wifi_up(void) {
         return code;
     }
     return step("esp_wifi_start", esp_wifi_start());
+}
+
+// `esp_wifi_connect` (components/esp_wifi/src/wifi_init.c:482-491, without the
+// roaming application, which is off): the supplicant's reconnect after a
+// disconnect (esp_common.c) and an association both name it.
+int esp_wifi_connect(void) {
+    return esp_wifi_connect_internal();
 }
 
 int radio_wifi_scan_start(void) {
@@ -371,11 +380,10 @@ int radio_wifi_down(void) {
         radio_logf("radio: wifi: not stopped");
         return 0x3003;
     }
-    // esp_supplicant_deinit's unregistration, which frees the table the
-    // registration was given, then
-    // wifi_deinit_internal: the receive callbacks cleared, the library
+    // esp_supplicant_deinit, which unregisters the supplicant's callbacks,
+    // then wifi_deinit_internal: the receive callbacks cleared, the library
     // deinitialized, and the power domain given back.
-    esp_wifi_unregister_wpa_cb_internal();
+    esp_supplicant_deinit();
     esp_wifi_internal_reg_rxcb(WIFI_IF_STA, NULL);
     esp_wifi_internal_reg_rxcb(WIFI_IF_AP, NULL);
     code = step("esp_wifi_deinit_internal", esp_wifi_deinit_internal());

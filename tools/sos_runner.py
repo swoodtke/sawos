@@ -507,7 +507,6 @@ RADIO_PHY_LINES = [
     "SOS radiophy: wifi scan: ok\n",
     "SOS radiophy: wifi down: ok\n",
     "SOS radiophy: wifi guard: ok\n",
-    "SOS radiophy: wifi ie: ok\n",
     "SOS radiophy: wifi run: ok\n",
     "SOS radiophy: wifi watchdog: ok\n",
     "SOS radiophy: wifi stall: ok\n",
@@ -520,6 +519,19 @@ RADIO_PHY_LINES = [
 RADIO_PHY_CLEAN = [r"\A(?![\s\S]*SOS radiophy: FAIL)",
                    r"\nradio: rom word w{143}\r?\n"]
 RADIO_PHY_PKG = os.path.join(TESTS_DIR, "radio-phy")
+# The supplicant's known-answer tests and the OS port's (`tests/radio-supp`):
+# each group's line, and the groups a mutant case corrupts one at a time.
+RADIO_SUPP_GROUPS = ["pbkdf2", "prf", "ptk", "wrap", "unwrap", "hmac_sha1",
+                     "hmac_md5", "mic", "ie", "os", "guard"]
+# The checks of the guard group the unguarded parse fails, which its mutant
+# case requires one by one.
+RADIO_SUPP_GUARD_RED = {"guard": [
+    "guard: a zero-length element is refused, whatever follows it",
+    "guard: an RSNXE of one byte is refused",
+    "guard: an RSNXE of two bytes is refused",
+    "guard: the WAPI element is 0 and clears the data",
+    "guard: the PMKID count and the PMKID are written"]}
+RADIO_SUPP_LINES = [f"SOS radiosupp: {g}: ok\n" for g in RADIO_SUPP_GROUPS]
 
 RADIO_RTOS_CORE_PKG = os.path.join(TESTS_DIR, "radio-rtos-core")
 RADIO_INTR_STOP_PKG = os.path.join(TESTS_DIR, "radio-intr-stop")
@@ -6618,6 +6630,38 @@ TEST_CASES = [
         "expect_regex": RADIO_PHY_CLEAN,
         "expect_clean_exit": True,
     },
+    {
+        # The supplicant's station crypto against the standards' vectors and
+        # the OS port's memory, clock and generator (`tests/radio-supp`): the
+        # radio's ESP-IDF units, built from the pinned files, on riscv32; the
+        # S3 smoke runs it windowed (`radio_supp_windowed`).
+        "name": "radio_supp",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "radio_supp.toml"},
+        "needs_espressif": True,
+        "expect_out": ["{banner}", "SOS: boot regions={two}"]
+                      + RADIO_SUPP_LINES
+                      + ["SOS: process exit: code={zero} process={one}",
+                         "root: radio ended status=65536"],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiosupp: FAIL)"],
+        "expect_clean_exit": True,
+    },
+    # One byte of one group's expected answer wrong: the group reports failed,
+    # and no other does.
+    *[{
+        "name": f"radio_supp_mutant_{g}",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": f"radio_supp_mutant_{g}.toml"},
+        "needs_espressif": True,
+        "expect_out": ["{banner}"]
+                      + [f"SOS radiosupp: FAIL {line}\n"
+                         for line in RADIO_SUPP_GUARD_RED.get(g, [])]
+                      + [f"SOS radiosupp: {g}: failed\n"],
+        "expect_regex": [rf"\A(?![\s\S]*SOS radiosupp: {g}: ok)"],
+        "expect_clean_exit": False,
+    } for g in RADIO_SUPP_GROUPS],
     {
         # A ROM delay rate that is not the image's 240 stops the radio, with
         # the rate in the line before the stop.
@@ -25894,6 +25938,10 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
     (hal/xtensa-esp32s3/ABI.md §14d)."""
     import tomllib
 
+    if case.get("needs_espressif"):
+        # The case's package reads Espressif's pinned files through
+        # `.espressif`.
+        _radio_espressif()
     description = os.path.join(TESTS_DIR, "images",
                                case["image_file"][arch["name"]])
     named = [k for k in ("clock", "flash_key", "console", "console_stall",
@@ -27932,7 +27980,7 @@ def _radio_built(packager, profile, clang, lld, board_build, board):
         stagger={"index": 0, "processes": 1},
         inputs=[{"name": "radioconfig", "path": RADIO_CONFIG},
                 {"name": "wificred", "path": RADIO_STUB},
-                {"name": "radiostage", "path": RADIO_STAGE}])
+                {"name": "radiostage", "path": RADIO_STAGE_SCAN}])
     path = os.path.join(out, f"{role}.process.json")
     _write_json(path, description)
     env = _blade_env(clang, lld)
@@ -27962,7 +28010,8 @@ def _radio_built(packager, profile, clang, lld, board_build, board):
             elf=os.path.join(built_dir, "svc-radio-esp32s3.elf"),
             limits=(RADIO_SLOT["len"], RADIO_REGION_LEN),
             tables_c=os.path.join(RADIO_PKG, "src", "tables.c"),
-            linked=os.path.realpath(os.path.join(REPO_ROOT, ".espressif")))
+            linked=os.path.realpath(os.path.join(REPO_ROOT, ".espressif")),
+            supplicant=radiolink.supplicant_stems(RADIO_PKG))
         built = inputs
     except Exception as e:
         built = e
@@ -34400,6 +34449,20 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                       + ["SOS: process exit: code={zero} process={one}",
                          "root: radio ended status=65536"],
         "expect_regex": RADIO_PHY_CLEAN,
+        "expect_clean_exit": True,
+    })
+    # The supplicant's tests, windowed as the radio is (`tests/radio-supp`, the
+    # gate's `radio_supp`).
+    process_cases.append({
+        "name": "radio_supp_windowed",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {arch["name"]: "radio_supp_s3.toml"},
+        "needs_espressif": True,
+        "expect_out": ["{banner}", "SOS: boot regions={two}"]
+                      + RADIO_SUPP_LINES
+                      + ["SOS: process exit: code={zero} process={one}",
+                         "root: radio ended status=65536"],
+        "expect_regex": [r"\A(?![\s\S]*SOS radiosupp: FAIL)"],
         "expect_clean_exit": True,
     })
     # The radio's own guard arming covers the unused pool placed just below

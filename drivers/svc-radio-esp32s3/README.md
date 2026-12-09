@@ -1,8 +1,9 @@
 # svc-radio-esp32s3
 
-The ESP32-S3's radio as far as the PHY's calibration. Espressif's Wi-Fi, PHY,
-coexistence and BLE archives are linked, windowed, into one process behind
-adapter tables, against the mask ROM's linker scripts. The tables' RTOS
+The ESP32-S3's radio as far as a station's scan. Espressif's Wi-Fi, PHY,
+coexistence and BLE archives, and ESP-IDF's WPA supplicant, are linked,
+windowed, into one process behind adapter tables, against the mask ROM's
+linker scripts. The tables' RTOS
 objects, software timers, critical sections, memory, RAM store, random numbers,
 MAC addresses, the ROM's character output, the PHY's enable, clock and
 reset, and the interrupt entries are the adapter's own; every other member is
@@ -39,6 +40,11 @@ symbol table. `R_XTENSA_32` is the one relocation type of these archives whose
 in-place word is data (the others are the instruction's own bytes, or an
 alignment hint).
 
+The pin also holds the supplicant: the units of ESP-IDF's
+`components/wpa_supplicant` the radio compiles and every ESP-IDF header they
+read (see "The supplicant", below). They are source, and the link reads them
+through `.espressif` as it reads the archives.
+
 The pin holds the seven archives a station and the BLE controller link
 (`libcore`, `libnet80211`, `libpp`, `libphy`, `libcoexist`, `libbtbb`,
 `libbtdm_app`), the six ROM scripts ESP-IDF links by default for the S3
@@ -50,6 +56,10 @@ The pin holds the seven archives a station and the BLE controller link
 - `Saw.toml`: windowed throughout (`target-features = "+windowed"`, which
   reaches the Saw module graph, the C units and the syscall stub alike), the
   archives, and the C units.
+- `supplicant/`: what stands between ESP-IDF's supplicant and the radio
+  ("The supplicant", below): `include/` (the `sdkconfig.h` and the headers of
+  the system the supplicant is built against), `os_port.c` and
+  `supp_stubs.c`.
 - `radio.ld`: INCLUDEs the six ROM scripts, then the process script
   (`hal/xtensa-common/user/user.ld`). No `esp32s3.rom.ble_*.ld` is linked:
   those scripts are knock-outs, pointing a disabled feature's handlers at
@@ -594,6 +604,101 @@ that no `radio: GUARD:` line is printed.
 
 The eFuse words the case gives the emulator make the MAC `52:54:00:12:34:56`.
 
+## The supplicant
+
+ESP-IDF v5.4.1's `components/wpa_supplicant`, the station side, built as the
+radio's own C: windowed, at the board's C flags, from the files `espressif.pin`
+names (the sources and their headers, read through `.espressif`; none is in the
+tree). `Saw.toml` lists the units under `c-sources`, and gives the compiler
+the include directories and the macros ESP-IDF's build gives the component
+(`components/wpa_supplicant/CMakeLists.txt`), less the ones for the features
+that are off. `esp_supplicant_init` is ESP-IDF's own: it fills a `wpa_funcs`
+table with the supplicant's members and registers it with the library
+(`esp_wifi_register_wpa_cb_internal`), and `radio_wifi_up` calls it where
+`esp_wifi_init` does; `radio_wifi_down` calls `esp_supplicant_deinit`. The
+crypto table the library is given (`wpa_crypto_funcs`) is the supplicant's
+(`g_wifi_default_wpa_crypto_funcs`).
+
+**What is built.** A WPA2-PSK station, with the supplicant's own crypto
+(`src/crypto`, ESP-IDF's `CONFIG_ESP_WIFI_MBEDTLS_CRYPTO` off) and no mbedTLS.
+The Kconfig names, which `supplicant/include/sdkconfig.h` lists, are off:
+`ESP_WIFI_MBEDTLS_CRYPTO`, `ESP_WIFI_ENABLE_WPA3_SAE`, `ESP_WIFI_ENABLE_SAE_PK`,
+`ESP_WIFI_SOFTAP_SAE_SUPPORT`, `ESP_WIFI_ENABLE_WPA3_OWE_STA`,
+`ESP_WIFI_ENTERPRISE_SUPPORT`, `ESP_WIFI_SOFTAP_SUPPORT`,
+`ESP_WIFI_WPS_SOFTAP_REGISTRAR`, `ESP_WIFI_11KV_SUPPORT` (and with it RRM, WNM
+and MBO), `ESP_WIFI_11R_SUPPORT`, `ESP_WIFI_ENABLE_ROAMING_APP`,
+`ESP_WIFI_DPP_SUPPORT`, `ESP_WIFI_GCMP_SUPPORT`, `ESP_WIFI_GMAC_SUPPORT`,
+`ESP_WIFI_SUITE_B_192`, `ESP_WIFI_WAPI_PSK`, `ESP_WIFI_TESTING_OPTIONS`,
+`ESP_WIFI_DEBUG_PRINT` and `ESP_WIFI_SCAN_CACHE`. IDF's CMake builds the EAP,
+WPS, SAE and soft-AP units whatever the options say, and the linker drops what
+nothing reaches; here the units a station does not reach are not compiled. The
+units are `Saw.toml`'s `c-sources` under `.espressif/`. With
+`ESP_WIFI_DEBUG_PRINT` off the supplicant's `wpa_printf` and hex dumps are
+empty, so nothing of a passphrase, a key or a neighbour's frame can reach the
+log from it.
+
+The library's `feature_caps` is 0, as `WIFI_FEATURE_CAPS` is for these options
+(`wifi.c`). The `wpa_funcs` members of the soft-AP, SAE, OWE and WPS are NULL
+where ESP-IDF leaves them NULL with the options off.
+
+**The system the supplicant is built against** is `supplicant/include/`: the
+C library's declarations the units use (`string.h`, `stdlib.h`, `stdio.h`,
+`time.h`, `assert.h`, `sys/types.h`, `machine/endian.h`; the definitions are the
+mask ROM's through the scripts, or `os_port.c`'s), and the few headers of
+FreeRTOS, the event loop, the network interface, logging and the ROM's
+`ets_sys.h` that ESP-IDF's headers include for types the supplicant does not
+use or only names. A header of ESP-IDF's that a quoted include reaches next to
+the file that includes it is the pinned one.
+
+**The OS port** (`supplicant/os_port.c`). ESP-IDF's `port/os_xtensa.c` and the C
+library the supplicant calls, over the adapter:
+
+| entry | is |
+|---|---|
+| `malloc`, `calloc`, `realloc` (`os_malloc`, `os_zalloc`, `os_realloc`) | the internal arena (`memory.h`); `free` is `adapter.c`'s |
+| `os_get_time` | the monotonic clock `radio_now_us`, as seconds and microseconds |
+| `os_random`, `os_get_random` | the kernel's generator (`platform.h`) |
+| `os_sleep` | the calling thread parked, in whole ticks rounded up |
+| `snprintf`, `vsnprintf` | `format.c`'s |
+| `__assert_func` | `radio_stop` with the expression |
+
+`os_mutex_*`, `os_semphr_*`, `os_queue_*`, `os_task_*` and the timer calls of
+`os.h` go through `wifi_funcs`, which is the Wi-Fi adapter table (`tables.c`).
+
+**The table's parse** (`supplicant/parse_guard.c`). The library calls the
+supplicant's `wpa_parse_wpa_ie` for the element of each access point a scan
+finds, which any station in range sends. ESP-IDF's wrapper and parse read
+`wpa_ie[0]` at length 0, read `rsnxe_ie[2]` of an RSNXE shorter than three
+bytes, and copy an uninitialized result for the WAPI element; the pinned files
+cannot change, so `radio_supplicant_init` calls `esp_supplicant_init` and puts
+`radio_wpa_parse_wpa_ie` in the registered table in place of the wrapper. It
+clears the caller's data, refuses what the parse would read past, answers 0 for
+the WAPI element, and otherwise does what the wrapper does, with the number of
+PMKIDs written as well. The library does not name the parsers; the supplicant's
+other calls of them (`wpa_common.c`, `rsn_supp/wpa.c`) are on the handshake's
+and the association record's elements, not the table's. The `guard` group of
+`radio_supp` holds each refusal, and its mutant, which runs ESP-IDF's parse
+with no guard, fails four of them.
+
+**What is a stub** (`supplicant/supp_stubs.c`): `gmtime`, `mktime` and
+`wpa_receive` stop the radio with their names. `wps_get_wps_sm_cb` is not a
+stop: ESP-IDF's answers the WPS callbacks while a WPS session runs and NULL
+otherwise, the station's disconnect handler asks for them at every disconnect,
+and WPS is not built, so it answers NULL.
+
+**Tests.** `tests/radio-supp` (`radio_supp` on riscv32 in the gate,
+`radio_supp_windowed` windowed in the ESP32-S3 smoke) runs the units against
+known-answer vectors: PBKDF2-SHA1 from a passphrase and an SSID to the PMK
+(IEEE 802.11 Annex J), the PRF-SHA1 test cases, the PTK `wpa_pmk_to_ptk`
+derives over that PMK, AES key wrap and unwrap (RFC 3394 section 4, three key
+sizes), HMAC-SHA-1 and HMAC-MD5 (RFC 2202), the EAPOL-Key MIC in both key
+descriptor versions, the parse of a WPA2-PSK and a WPA element, and the OS
+port's entries. `supp_test.c` says where each expected answer comes from. Each
+`radio_supp_mutant_*` case builds the program with one byte of one group's
+expected answer wrong and requires that group, and no other, to report failed.
+The tests need the pinned files, so those cases link `.espressif` before they
+build.
+
 ## What the link does to the libraries' addends
 
 The archives are built by GCC, whose Xtensa objects keep the offset of a
@@ -639,7 +744,8 @@ build the package through the image builder at scratch addresses and run
 4. Sections. The ELF's allocated sections are exactly `.text`, `.rodata`,
    `.data` and `.bss`; from the link's map, every RAM-code input is in
    `.text`, every wlog string in `.rodata` and every `.dram1` in `.data`.
-5. Sizes, printed.
+5. Sizes, printed: the image's, and the bytes of the supplicant's units the
+   link kept, from the map.
 6. The pin: every file matches `espressif.pin`; the directory the link reads
    holds each as `espressif.derive` makes it (the archives folded, every
    other file as it is); every archive and ROM script linked is a file of it.

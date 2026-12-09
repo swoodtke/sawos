@@ -1,0 +1,2 @@
+typedef struct esp_netif_obj esp_netif_t;
+typedef struct esp_netif_inherent_config esp_netif_inherent_config_t;

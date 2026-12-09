@@ -48,6 +48,7 @@ import os
 import re
 import struct
 import subprocess
+import tomllib
 
 import espressif
 
@@ -126,7 +127,9 @@ class Inputs:
     `linked` the directory the link reads the pinned files from, each as
     `espressif.derive` makes it (`espressif` itself when None); `fold` the
     function that made them (`espressif.folded` when None), which only the
-    runner's fixtures change.
+    runner's fixtures change; `supplicant` the object names (without the
+    build's hash) of the package's ESP-IDF units, for the report of what the
+    link kept of them (`supplicant_stems`; none are reported when None).
     Every object of `objects` was built by LLVM: the archives
     are the GCC-built inputs.
     """
@@ -134,7 +137,8 @@ class Inputs:
     def __init__(self, package, script, objects, archives, espressif_dir,
                  scratch, bindir, provide_overrides, entries, floor,
                  elf=None, limits=(0, 0), elf_patch=None, tables_c=None,
-                 table_patch=None, pin_root=None, linked=None, fold=None):
+                 table_patch=None, pin_root=None, linked=None, fold=None,
+                 supplicant=None):
         self.package = package
         self.script = script
         self.objects = list(objects)
@@ -153,6 +157,7 @@ class Inputs:
         self.pin_root = pin_root
         self.linked = linked
         self.fold = fold
+        self.supplicant = supplicant
 
     def copy(self, **changes):
         new = Inputs(self.package, self.script, self.objects, self.archives,
@@ -160,7 +165,7 @@ class Inputs:
                      self.provide_overrides, self.entries, self.floor,
                      self.elf, self.limits, self.elf_patch,
                      self.tables_c, self.table_patch, self.pin_root,
-                     self.linked, self.fold)
+                     self.linked, self.fold, self.supplicant)
         for key, value in changes.items():
             setattr(new, key, value)
         return new
@@ -832,6 +837,9 @@ def check(inputs):
                  f"{size.get('.data', 0)}, .bss {size.get('.bss', 0)})"
                  + (f"; slot {slot}, region {region}" if slot else ""))
 
+    if inputs.supplicant:
+        lines.append(_supplicant_sizes(inputs))
+
     # 6. The pin, and the files the link reads: the pinned ones, and the
     # directory the link reads them from, which holds each as `espressif.derive`
     # makes it.
@@ -968,6 +976,45 @@ def _placement(map_path):
         if m and out_name:
             placed.append((out_name, m.group(1)))
     return placed
+
+
+def supplicant_stems(package):
+    """The object names (without the build's hash) of the package's C units
+    that are ESP-IDF's: the manifest's `c-sources` under the pinned files."""
+    with open(os.path.join(package, "Saw.toml"), "rb") as f:
+        manifest = tomllib.load(f)
+    native = manifest["native"]["xtensa-esp-unknown-elf"]["c-sources"]
+    return {os.path.splitext(os.path.basename(s))[0] for s in native
+            if "/.espressif/" in "/" + s}
+
+
+def _supplicant_sizes(inputs):
+    """The report line for the bytes the link kept of ESP-IDF's supplicant
+    units, by what the map says each input section is."""
+    stems = inputs.supplicant
+    kept = {"text": 0, "rodata": 0, "data": 0, "bss": 0}
+    units = set()
+    pattern = re.compile(r"^\s*[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]+)\s+\d+\s+"
+                         r"(?:\S*/)?[0-9a-f]+-([^/]+)\.o:\((\.[^)\s]*)\)$")
+    with open(os.path.join(inputs.scratch, "radio.map"), encoding="utf-8",
+              errors="replace") as f:
+        for line in f:
+            m = pattern.match(line)
+            if not m or m.group(2) not in stems:
+                continue
+            size, section = int(m.group(1), 16), m.group(3)
+            units.add(m.group(2))
+            if section.startswith((".text", ".literal")):
+                kept["text"] += size
+            elif section.startswith(".rodata"):
+                kept["rodata"] += size
+            elif section.startswith(".bss"):
+                kept["bss"] += size
+            elif section.startswith(".data"):
+                kept["data"] += size
+    return (f"supplicant: {len(units)} of {len(stems)} units kept, .text "
+            f"{kept['text']}, .rodata {kept['rodata']}, .data {kept['data']}, "
+            f".bss {kept['bss']} bytes")
 
 
 def _windowed(inputs, obj):
