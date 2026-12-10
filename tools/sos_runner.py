@@ -1625,7 +1625,31 @@ NET_DHCP_PEER = [
 # and a slower machine only makes the guest wait longer.
 SERIAL_TYPE_DELAY_S = 0.15
 
-QEMU_TIMEOUT_S = 10
+# How long an emulator may run before the harness kills it, on the gate's
+# profiles; `ESP32S3_TIMEOUT_S` is the Xtensa smokes'. A timeout is the
+# harness's end for a run that hung, never an assertion, and a passing case
+# does not wait for it, so it is set far above any case's boot on a loaded
+# host: a boot's time is host speed times the work, and a loaded host stretches
+# it with no bound. The rule is a margin of at least four times a case's
+# slowest boot at twice as many jobs as the host has cores, which each suite's
+# default clears for every case but a few; such a case carries its own
+# `timeout_s`, the emulator's deadline in seconds in place of the suite's. A
+# case that `hangs` by its nature runs its whole timeout, which is its length
+# and not a margin: it asserts the transcript up to the hang, which is printed
+# in a small fraction of that time, and a host too slow to print it fails the
+# case and cannot pass it.
+QEMU_TIMEOUT_S = 30
+
+
+# How long a case that `hangs` runs: its length, which the transcript it
+# asserts is printed in a small part of (see `QEMU_TIMEOUT_S`).
+HANG_S = 20
+
+
+def _case_timeout(case, default):
+    """The seconds the emulator may run for `case`: its `timeout_s`, else the
+    suite's `default`."""
+    return (case or {}).get("timeout_s", default)
 
 # =============================================================================
 # The architectures
@@ -24769,6 +24793,33 @@ def _check_timing_unwritable():
                         f"timing directory: {out.getvalue()!r}")
 
 
+def _check_case_timeout():
+    """Hold a case's `timeout_s` to the emulator's deadline: a fixture that
+    runs past the suite's default (set shorter here) is killed as a hang
+    without the key and ends by itself with it. The fixture stands where
+    QEMU does."""
+    global QEMU_TIMEOUT_S
+    import tempfile
+
+    arch = {"name": "fixture", "qemu_args": []}
+    default = QEMU_TIMEOUT_S
+    with tempfile.TemporaryDirectory() as tmp:
+        qemu = os.path.join(tmp, "slow-qemu")
+        with open(qemu, "w") as f:
+            f.write("#!/bin/sh\nsleep 3\necho fixture-done\n")
+        os.chmod(qemu, 0o755)
+        QEMU_TIMEOUT_S = 1
+        try:
+            plain = _run_qemu(qemu, arch, "none")
+            keyed = _run_qemu(qemu, arch, "none", case={"timeout_s": 30})
+        finally:
+            QEMU_TIMEOUT_S = default
+    if plain[2] is not True or keyed[2] is not False or \
+            keyed[1].strip() != "fixture-done":
+        raise ToolError("a case's `timeout_s` does not set its deadline: "
+                        f"without it {plain}, with it {keyed}")
+
+
 def _check_seed_refusal():
     """Hold `_is_qemu_seed` to every spelling of `-seed`, and to the
     neighbours it must let through."""
@@ -24816,11 +24867,12 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
     always was, without the shared device underneath it.
     """
     cmd = [qemu, *_qemu_args(arch, case), "-nographic", "-kernel", elf]
+    timeout_s = _case_timeout(case, QEMU_TIMEOUT_S)
     if feed is None:
         read_fd, write_fd = os.pipe()
         try:
             proc = subprocess.run(cmd, stdin=read_fd, capture_output=True,
-                                  text=True, timeout=QEMU_TIMEOUT_S)
+                                  text=True, timeout=timeout_s)
             return proc.returncode, proc.stdout, False
         except subprocess.TimeoutExpired as e:
             return None, (e.stdout or (e.stdout and e.stdout.decode()) or ""), True
@@ -24852,7 +24904,7 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
 
     threading.Thread(target=typist, daemon=True).start()
     try:
-        out, _err = proc.communicate(timeout=QEMU_TIMEOUT_S)
+        out, _err = proc.communicate(timeout=timeout_s)
         return proc.returncode, out, False
     except subprocess.TimeoutExpired:
         proc.kill()
@@ -25045,6 +25097,7 @@ def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None,
     read_fd, write_fd = os.pipe()
     proc = None
     peer = None
+    timeout_s = _case_timeout(case, QEMU_TIMEOUT_S)
     try:
         peer, port = _start_peer(netpeer, net.get("script", "ping"))
         if command is not None:
@@ -25056,7 +25109,7 @@ def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None,
                                 stderr=subprocess.PIPE, text=True,
                                 pass_fds=(child.fileno(),))
         child.close()
-        qmp = _Qmp(parent, time.monotonic() + QEMU_TIMEOUT_S)
+        qmp = _Qmp(parent, time.monotonic() + timeout_s)
         qmp.greeting()
         qmp.command("qmp_capabilities")
         # An event raised before `qmp_capabilities` is not delivered, so the
@@ -25080,10 +25133,11 @@ def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None,
         qmp.command("cont")
         hooks = net.get("on_console", [])
         if hooks:
-            out, status, timed_out = _watch_console(proc, qmp, peer, hooks)
+            out, status, timed_out = _watch_console(proc, qmp, peer, hooks,
+                                                     timeout_s)
         else:
             try:
-                out, _err = proc.communicate(timeout=QEMU_TIMEOUT_S)
+                out, _err = proc.communicate(timeout=timeout_s)
                 status, timed_out = proc.returncode, False
             except subprocess.TimeoutExpired:
                 proc.kill()
@@ -25116,13 +25170,13 @@ def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None,
         errors="replace"))
 
 
-def _watch_console(proc, qmp, peer, hooks):
+def _watch_console(proc, qmp, peer, hooks, timeout_s):
     """Read QEMU's console to its end, doing each hook once, the first time
     its text is in what has been read: its QMP command sent, or its line
     written to the peer's standard input. Returns (output, exit status, timed
     out), as `communicate` does. The reads are bounded by the case's timeout,
     which only a hung case reaches."""
-    deadline = time.monotonic() + QEMU_TIMEOUT_S
+    deadline = time.monotonic() + timeout_s
     pending = list(hooks)
     seen = b""
     fd = proc.stdout.fileno()
@@ -25320,7 +25374,8 @@ def _check(case, arch, status, out, timed_out):
     # the exit's do not, since there is none.
     hung = timed_out and case.get("hangs")
     if timed_out and not hung:
-        return False, (f"QEMU hung (> {QEMU_TIMEOUT_S}s) — no clean exit "
+        limit = _case_timeout(case, QEMU_TIMEOUT_S)
+        return False, (f"QEMU hung (> {limit}s) — no clean exit "
                        f"(got {out!r})")
     # A `hangs` case must hang: a run that ends instead (a stop, a fault, a
     # machine that halts) is not the run the case holds the transcript of, and
@@ -27202,8 +27257,9 @@ def _board_key_values(hal, key):
         return tuple(tomllib.load(f)["keys"][key]["values"])
 
 
-# How long an S3 image may run under the emulator before it is killed.
-ESP32S3_TIMEOUT_S = 20
+# How long an S3 image may run under the emulator before it is killed, unless
+# its case gives `timeout_s` (`QEMU_TIMEOUT_S` says how it is set).
+ESP32S3_TIMEOUT_S = 90
 
 # How long a board image booted under the emulator runs before it is killed:
 # its stops end in a quiet loop, so the deadline is its end (`quiet_halt`).
@@ -29163,7 +29219,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 command=lambda port, fd: _net_command_esp32s3(
                     qemu, flash, extra, machine, port, fd))
             return out, (None if timed_out else status), peer
-        out, status = _boot_esp32s3(qemu, flash, timeout_s, extra,
+        out, status = _boot_esp32s3(qemu, flash,
+                                    _case_timeout(case, timeout_s), extra,
                                     feed=case.get("stdin"),
                                     at_once=case.get("stdin_at_once", False),
                                     feed_after=case.get("stdin_after"),
@@ -34292,6 +34349,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # any clock; the retries, the losses and the cache's counts are printed
     # for the record, and the cache's read 0 here.
     stress_want = 4 * 8 * 512
+    STRESS_S = 120
 
     def stress(name, tick, plain, retries, verdict, clean_exit):
         counters = (
@@ -34310,6 +34368,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "src": os.path.join(board_tests, "psram_stress.saw"),
             "root_pkg": os.path.join(TESTS_DIR, "psram-stress"),
             "tick": tick,
+            # The run is host-bound: the emulator executes every instruction
+            # of the threads' bursts and walks, so its boot is as long as the
+            # host is slow, several times over on a loaded one.
+            "timeout_s": STRESS_S,
             "pool": True,
             "pool_bytes": 0x2_1000,
             "devices": ["EXTMEM"],
@@ -34514,6 +34576,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # master's status register, which it does not model, and never
         # returns. The transcript to that point is the case's.
         "hangs": True,
+        "timeout_s": HANG_S,
         "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
@@ -34572,6 +34635,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         "flash_commands": flash_once,
         "stack_peak": True,
         "hangs": True,
+        "timeout_s": HANG_S,
         "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
@@ -34598,6 +34662,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # The emulator has no radio: as `radio_bringup`, the calibration never
         # returns, and the case ends at the emulator's timeout.
         "hangs": True,
+        "timeout_s": HANG_S,
         "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
@@ -34625,6 +34690,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # The emulator has no radio: as `radio_bringup`, the calibration never
         # returns, and the case ends at the emulator's timeout.
         "hangs": True,
+        "timeout_s": HANG_S,
         "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
@@ -36430,7 +36496,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
 
         if status is None and not case.get("hangs"):
             ok, reason = False, f"the emulator was still running after " \
-                                f"{timeout_s}s"
+                                f"{_case_timeout(case, timeout_s)}s"
         else:
             # The first boot is already run; a case with `boots` boots again
             # (`_judge_boots`), each a fresh emulator on the same image.
@@ -38407,6 +38473,7 @@ def main():
                     _test_sosimage(blade_bin)
                     _check_wipe_volatile()
                     _check_seed_refusal()
+                    _check_case_timeout()
                     _check_timing_unwritable()
                     _lap("wipe and seed checks")
         except ToolError as e:
