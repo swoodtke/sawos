@@ -260,8 +260,9 @@ with `main`, and each grown heap's handles).
   naming the process, the key and the value. No default is inferred, since
   what an unstated key builds at is the profile's. A board without the key
   refuses the image.
-- `oz` -- boolean, optional, default `true`. Build the process with `-Oz`.
-  Set it `false` for a program that wants speed over size.
+- `oz` -- boolean, optional, default `true`. Build the process for size
+  (`blade build --optimize size`, which covers its Saw code and its C). Set it
+  `false` for a program that wants speed over size (`--optimize speed`).
 
 ### `[heap.NAME]`
 

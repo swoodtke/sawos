@@ -22832,11 +22832,9 @@ def _environ():
 
 def _blade_env(clang, lld=None):
     env = _environ()
-    # The trailing -Oz rides into every blade-driven sawc invocation: the SAWC
-    # value is a full command line split on spaces (blade's documented
-    # `CC="ccache gcc"` convention), which carries -Oz on all freestanding
-    # builds to the packages blade builds (root and every test sosimg).
-    env["SAWC"] = tc().sawc_env_value() + " -Oz"
+    # Blade refuses an -O in SAWC: a process's level is the image builder's
+    # `--optimize` (package.saw's `build_process`).
+    env["SAWC"] = tc().sawc_env_value()
     # macOS's Apple clang mis-drives the riscv integrated assembler; hand Blade
     # the same clang this harness probed for.
     env["SOS_CLANG"] = clang
@@ -23387,8 +23385,8 @@ def _build_elf(case, arch, shared_objs, lld, clang):
     #
     # Every freestanding Saw build asks for -Oz: size is the scarce resource
     # on target, and one configuration keeps one baseline. The C objects keep
-    # their own -O2; blade-built packages get the same -Oz through the SAWC
-    # env value in `_blade_env`.
+    # their own -O2; blade-built packages get the same size level from the
+    # builder's `--optimize size`.
     cmd = tc().sawc() + [case["src"], "-o", obj, "-Oz",
                          "--freestanding", "--no-hidden-alloc",
                          "--runtime-provider", "--target", arch["triple"]]
