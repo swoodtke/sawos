@@ -41,9 +41,9 @@ in-place word is data (the others are the instruction's own bytes, or an
 alignment hint).
 
 The pin also holds the supplicant: the units of ESP-IDF's
-`components/wpa_supplicant` the radio compiles and every ESP-IDF header they
-read (see "The supplicant", below). They are source, and the link reads them
-through `.espressif` as it reads the archives.
+`components/wpa_supplicant` the radio and `tests/radio-supp` compile and every
+ESP-IDF header they read (see "The supplicant", below). They are source, and the
+link reads them through `.espressif` as it reads the archives.
 
 The pin holds the seven archives a station and the BLE controller link
 (`libcore`, `libnet80211`, `libpp`, `libphy`, `libcoexist`, `libbtbb`,
@@ -632,7 +632,15 @@ and MBO), `ESP_WIFI_11R_SUPPORT`, `ESP_WIFI_ENABLE_ROAMING_APP`,
 `ESP_WIFI_DEBUG_PRINT` and `ESP_WIFI_SCAN_CACHE`. IDF's CMake builds the EAP,
 WPS, SAE and soft-AP units whatever the options say, and the linker drops what
 nothing reaches; here the units a station does not reach are not compiled. The
-units are `Saw.toml`'s `c-sources` under `.espressif/`. With
+units are `Saw.toml`'s `c-sources` under `.espressif/`. A unit the link would
+drop whole is left out too, as `esp_owe.c`, `esp_wpa3.c`, `aes-ctr.c`,
+`crypto_internal.c`, `md5.c`, `md5-internal.c`, `aes-wrap.c`, `wpabuf.c` and
+`ieee802_11_common.c` are (the tests compile the last five, for the HMAC-MD5,
+key wrap and parse vectors, so the pin holds them); `wpa_debug.c` is compiled
+though it keeps no code, because code the link drops (`pmksa_cache_list`)
+names its `wpa_snprintf_hex` and the link without `--gc-sections` refuses an
+undefined name. What the supplicant is built at is Blade's native level, `-O2`
+for every package's C (no per-package setting). With
 `ESP_WIFI_DEBUG_PRINT` off the supplicant's `wpa_printf` and hex dumps are
 empty, so nothing of a passphrase, a key or a neighbour's frame can reach the
 log from it.
