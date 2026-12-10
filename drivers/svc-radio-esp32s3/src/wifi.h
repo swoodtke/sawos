@@ -49,6 +49,11 @@ int radio_wifi_down(void);
 // word differed, else a code that says which step failed.
 int radio_scan_run(void);
 
+// Stage 12 of a run: how much of each heap the libraries and the adapter took,
+// and whether a frame buffer came from the frames heap (`scanrun.c`; the served
+// run, `serve.c`, ends with it too).
+void radio_scan_report_frames(void);
+
 // How long the scan's waits are, in nanoseconds: for the station's start and
 // stop events and for the scan's done event (0 keeps a default). A test of the
 // scan with a library that never answers shortens them.

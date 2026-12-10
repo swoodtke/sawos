@@ -8,6 +8,8 @@
 // The queue's state is guarded by the radio's section, which a post may
 // already be inside; a post gives the drain's semaphore, which makes no trap
 // and does not park (a give is legal in a section, as the libraries' own are).
+// A scan-done event also calls the hook `radio_event_set_scan_notify` set,
+// outside the section, after the event is queued.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -73,6 +75,13 @@ static uint32_t posted;
 static uint32_t dropped;
 static uint32_t truncated;
 static struct radio_sem *wake;
+static void (*scan_notify)(void);
+
+void radio_event_set_scan_notify(void (*notify)(void)) {
+    radio_cs_enter();
+    scan_notify = notify;
+    radio_cs_leave();
+}
 
 void radio_event_init(void) {
     radio_cs_enter();
@@ -130,9 +139,14 @@ int32_t radio_wifi_event_post(const char *base, int32_t id, void *data,
     head = head + 1;
     posted = posted + 1;
     struct radio_sem *sem = wake;
+    void (*notify)(void) =
+        event->wifi && id == RADIO_WIFI_EVENT_SCAN_DONE ? scan_notify : NULL;
     radio_cs_leave();
     if (sem != NULL) {
         radio_sem_give(sem);
+    }
+    if (notify != NULL) {
+        notify();
     }
     return RADIO_ESP_OK;
 }

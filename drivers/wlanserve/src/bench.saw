@@ -1,0 +1,214 @@
+//! A model of the radio process's loop over the core and the fake radio, for
+//! hosted tests.
+//!
+//! `Bench` does what the process does with the pieces the core leaves to it:
+//! a connection that holds posted messages until the process takes them, the
+//! one obligation a held `WaitEvent` is, and replies that may or may not land.
+//! Each message gets an id when it is posted, and every reply is logged
+//! against the id of the request it answers, in the order it was made, so a
+//! test reads which request was answered, when, and with what.
+//!
+//! The loop is the one `core` documents and no other: every message is taken
+//! (`pump`), a request is answered at once or held, and a held request is
+//! answered only after the radio gave the core an event (`radio_result`,
+//! `radio_done`), by `next_answer`. A reply that does not land is put back with
+//! `undeliver`.
+
+import wlanproto.{BODY_BYTES, Frame, Network, Ssid, WlanAuth, WlanBody, WlanEvent, WlanOp,
+                  WlanStatus, event_reply}
+import wlanserve.core.{Answered, Core, Served}
+import wlanserve.fake.{FakeRadio}
+
+/// Messages the connection holds, and replies the log holds.
+static INBOX_MAX: Int = 32
+static REPLIES_MAX: Int = 64
+
+/// A network for a test: the channel and RSSI are the test's, the BSSID's
+/// last byte is the channel, and the name is made up.
+public func sample(channel: UInt8, rssi: Int8) -> Network {
+    Network(bssid: [2, 0, 0, 0, 0, channel], channel: channel, rssi: rssi,
+            auth: WlanAuth.Wpa2Psk, ssid: try! Ssid(text: "lab"))
+}
+
+public struct Reply {
+    /// The id of the request this answers.
+    public id: Int,
+    public frame: Frame,
+    /// Whether the reply found its client.
+    public landed: Bool,
+}
+
+public struct Bench<const Q: Int> {
+    public core: Core<Q>,
+    public radio: FakeRadio,
+    /// Whether replies land. A test clears it for the replies it wants to
+    /// fail.
+    public lands: Bool,
+    inbox: [Frame; INBOX_MAX],
+    inbox_ids: [Int; INBOX_MAX],
+    in_head: Int,
+    in_n: Int,
+    held_id: Int,
+    public replies: [Reply; REPLIES_MAX],
+    public reply_n: Int,
+    next_id: Int,
+}
+
+extension Bench<Q> {
+    public static func over(radio: FakeRadio) -> Bench<Q> {
+        let blank = try! Frame(0, [0; BODY_BYTES])
+        let none = Reply(id: -1, frame: blank, landed: true)
+        Bench<Q>(core: Core<Q>.new(), radio: radio, lands: true,
+                 inbox: [blank; INBOX_MAX], inbox_ids: [0; INBOX_MAX],
+                 in_head: 0, in_n: 0, held_id: -1, replies: [none; REPLIES_MAX],
+                 reply_n: 0, next_id: 0)
+    }
+
+    /// A radio that starts every scan.
+    public static func working() -> Bench<Q> {
+        Bench<Q>.over(FakeRadio.working())
+    }
+
+    /// Posts a message and answers its id. It is taken at the next `pump`.
+    public func post(&var self, frame: Frame) -> Int {
+        if self.in_n >= INBOX_MAX {
+            panic("the connection's ring is full")
+        }
+        let id = self.next_id
+        self.next_id = self.next_id + 1
+        let at = (self.in_head + self.in_n) % INBOX_MAX
+        self.inbox[at] = frame
+        self.inbox_ids[at] = id
+        self.in_n = self.in_n + 1
+        id
+    }
+
+    /// A request of `op` alone.
+    public func post_op(&var self, op: WlanOp) -> Int {
+        var body = WlanBody.empty()
+        let n = body.bare(op)
+        self.post(try! Frame(n, body.bytes))
+    }
+
+    public func post_scan(&var self) -> Int { self.post_op(WlanOp.Scan) }
+    public func post_wait(&var self) -> Int { self.post_op(WlanOp.WaitEvent) }
+    public func post_status(&var self) -> Int { self.post_op(WlanOp.Status) }
+    public func post_disconnect(&var self) -> Int { self.post_op(WlanOp.Disconnect) }
+
+    /// A message of `len` bytes whose op byte is `op`, the rest zero.
+    public func post_raw(&var self, op: UInt8, len: UInt) -> Int {
+        var body = WlanBody.empty()
+        let _ = body.raw(op, 0)
+        self.post(try! Frame(len, body.bytes))
+    }
+
+    /// Takes every message posted, in order, and makes every answer ready.
+    public func pump(&var self) {
+        while self.in_n > 0 {
+            let frame = self.inbox[self.in_head]
+            let id = self.inbox_ids[self.in_head]
+            self.in_head = (self.in_head + 1) % INBOX_MAX
+            self.in_n = self.in_n - 1
+            var body = WlanBody.empty()
+            match self.core.request(&var self.radio, &frame, &var body) {
+                case Now(a) -> {
+                    let landed = self.log(id, &body, a.len)
+                    if not landed {
+                        self.core.undeliver(&a)
+                    }
+                },
+                case Held -> {
+                    self.held_id = id
+                },
+            }
+        }
+        self.deliver()
+    }
+
+    /// The radio found a network.
+    public func radio_result(&var self, network: Network) {
+        self.core.scan_result(network)
+        self.deliver()
+    }
+
+    /// The radio's scan ended with `found` networks.
+    public func radio_done(&var self, found: UInt16) {
+        self.core.scan_done(found)
+        self.deliver()
+    }
+
+    /// The client gave up the held `WaitEvent`.
+    public func abandon(&var self) {
+        self.held_id = -1
+        self.core.abandon_wait()
+    }
+
+    /// Makes the held request's answer when the core has it.
+    func deliver(&var self) {
+        var body = WlanBody.empty()
+        while let a = self.core.next_answer(&var body) {
+            assert(self.held_id >= 0, "an answer is made only for a held request")
+            let id = self.held_id
+            self.held_id = -1
+            // A reply that does not land means the client is gone: the
+            // obligation is discharged, the event is the next one's.
+            if not self.log(id, &body, a.len) {
+                self.core.undeliver(&a)
+            }
+        }
+    }
+
+    /// Logs a reply and answers whether it landed.
+    func log(&var self, id: Int, body: &WlanBody, len: UInt) -> Bool {
+        if self.reply_n >= REPLIES_MAX {
+            panic("the reply log is full")
+        }
+        let landed = self.lands
+        self.replies[self.reply_n] = Reply(id: id, frame: try! Frame(len, body.bytes),
+                                           landed: landed)
+        self.reply_n = self.reply_n + 1
+        landed
+    }
+
+    /// The index of the reply that answers request `id`, or -1.
+    public func find(&self, id: Int) -> Int {
+        var i = 0
+        while i < self.reply_n {
+            if self.replies[i].id == id { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// Whether request `id` has been answered.
+    public func answered(&self, id: Int) -> Bool {
+        self.find(id) >= 0
+    }
+
+    /// The reply to request `id`; the request must be answered.
+    public func reply(&self, id: Int) -> Frame {
+        let at = self.find(id)
+        assert(at >= 0, "the request has been answered")
+        self.replies[at].frame
+    }
+
+    /// Whether the reply to request `id` found its client.
+    public func reply_landed(&self, id: Int) -> Bool {
+        let at = self.find(id)
+        assert(at >= 0, "the request has been answered")
+        self.replies[at].landed
+    }
+
+    /// Whether `id` was answered with the status alone.
+    public func status_only(&self, id: Int, status: WlanStatus) -> Bool {
+        if not self.answered(id) { return false }
+        let f = self.reply(id)
+        f.len() == 1 && f.byte(0) == (status as UInt8)
+    }
+
+    /// The event request `id`'s reply carries, or why it carries none.
+    public func event_of(&self, id: Int) -> WlanEvent {
+        let f = self.reply(id)
+        try! event_reply(&f)
+    }
+}

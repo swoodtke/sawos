@@ -1,0 +1,91 @@
+// The statuses a request is answered when it is no request the radio serves:
+// BadOp and BadArg from the wire, in the protocol's order, and Unsupported
+// for a Connect that decodes and for a Disconnect. None of them reaches the
+// radio or the queue.
+
+import wlanproto.{BODY_BYTES, Frame, Key, Ssid, WlanAuth, WlanBody, WlanStatus}
+import wlanserve.bench.{Bench}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func connect(ssid: &Ssid, auth: WlanAuth, key: &Key) -> Frame {
+    var body = WlanBody.empty()
+    let n = body.connect(&ssid, auth, &key)
+    try! Frame(n, body.bytes)
+}
+
+func wire() {
+    var b = Bench<8>.working()
+    let none = b.post(try! Frame(0, [0; BODY_BYTES]))
+    let zero = b.post_raw(0, 1)
+    let nine = b.post_raw(9, 1)
+    let high = b.post_raw(255, 1)
+    let scan_payload = b.post_raw(1, 2)
+    let status_payload = b.post_raw(4, 2)
+    let wait_payload = b.post_raw(5, 2)
+    let disconnect_payload = b.post_raw(3, 2)
+    b.pump()
+    check(b.status_only(none, WlanStatus.BadOp), "no bytes is BadOp")
+    check(b.status_only(zero, WlanStatus.BadOp), "op 0 is BadOp")
+    check(b.status_only(nine, WlanStatus.BadOp), "op 9 is BadOp")
+    check(b.status_only(high, WlanStatus.BadOp), "op 255 is BadOp")
+    check(b.status_only(scan_payload, WlanStatus.BadOp), "a Scan with a payload is BadOp")
+    check(b.status_only(status_payload, WlanStatus.BadOp), "a Status with a payload is BadOp")
+    check(b.status_only(wait_payload, WlanStatus.BadOp), "a WaitEvent with a payload is BadOp")
+    check(b.status_only(disconnect_payload, WlanStatus.BadOp),
+          "a Disconnect with a payload is BadOp")
+    check(b.radio.asked == 0, "a refused Scan never reaches the radio")
+    check(not b.core.scanning(), "and starts none")
+    check(not b.core.waiting(), "a refused WaitEvent holds nothing")
+    check(b.core.queued() == 0, "and queues nothing")
+}
+
+func connects() {
+    var b = Bench<8>.working()
+    let ssid = try! Ssid(text: "lab")
+    let open = b.post(connect(&ssid, WlanAuth.Open, &Key.none()))
+    let psk = b.post(connect(&ssid, WlanAuth.Wpa2Psk, &try! Key(text: "passphrase")))
+    let wep = b.post(connect(&ssid, WlanAuth.Wep, &Key.none()))
+    b.pump()
+    check(b.status_only(open, WlanStatus.Unsupported), "an Open Connect is Unsupported")
+    check(b.status_only(psk, WlanStatus.Unsupported), "a Wpa2Psk Connect is Unsupported")
+    check(b.status_only(wep, WlanStatus.Unsupported), "a Wep Connect is Unsupported")
+
+    // What does not decode is answered what its refusal says, not Unsupported.
+    var no_ssid = WlanBody.empty()
+    let n0 = no_ssid.raw(2, 3)
+    no_ssid.bytes[1] = 0
+    let empty_ssid = b.post(try! Frame(n0, no_ssid.bytes))
+    var bad_auth = WlanBody.empty()
+    let n1 = bad_auth.connect(&ssid, WlanAuth.Open, &Key.none())
+    bad_auth.bytes[1 + 1 + 3] = 9
+    let unknown_auth = b.post(try! Frame(n1, bad_auth.bytes))
+    let short_key = b.post(connect(&ssid, WlanAuth.Wpa2Psk, &try! Key(text: "short")))
+    let open_key = b.post(connect(&ssid, WlanAuth.Open, &try! Key(text: "passphrase")))
+    let short_message = b.post_raw(2, 0)
+    b.pump()
+    check(b.status_only(empty_ssid, WlanStatus.BadArg), "a Connect with no SSID is BadArg")
+    check(b.status_only(unknown_auth, WlanStatus.BadArg), "a Connect with an auth that is none is BadArg")
+    check(b.status_only(short_key, WlanStatus.BadArg), "a passphrase of 5 bytes is BadArg")
+    check(b.status_only(open_key, WlanStatus.BadArg), "a key on an Open network is BadArg")
+    check(b.status_only(short_message, WlanStatus.BadOp), "a Connect of one byte is BadOp")
+}
+
+func disconnects() {
+    var b = Bench<8>.working()
+    let d = b.post_disconnect()
+    b.pump()
+    check(b.status_only(d, WlanStatus.Unsupported), "a Disconnect is Unsupported")
+    check(b.core.queued() == 0, "and queues no Disconnected event")
+}
+
+func main() {
+    wire()
+    connects()
+    disconnects()
+}

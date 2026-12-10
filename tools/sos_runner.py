@@ -481,11 +481,25 @@ RADIO_SCAN_LINES = [
         f"phy_init: phy_version {RADIO_PHY_LIB_VERSION}\n", [],
         board="B4", what="scan"),
 ]
+# The served radio's image (`radio_wlan`) says it has its connection, then runs
+# the same stages under the name of board stage B4.
+RADIO_WLAN_LINES = [
+    "radio: credentials stub\n",
+    "radio: wlan connection taken\n",
+    *_radio_bringup_lines(
+        f"phy_init: phy_version {RADIO_PHY_LIB_VERSION}\n", [],
+        board="B4", what="wlan"),
+]
 # What the scan's run does only after the PHY's calibration returns: no line of
 # it may be on the emulator's console.
 RADIO_SCAN_ABSENT = [*RADIO_BRINGUP_ABSENT, "radio: wifi:",
                      "radio: B4 stage 7", "radio: B4 network:",
                      "radio: B4 scan done"]
+# The served radio's: the same, and no refusal of its connection, no report of
+# a run that was served, and no line of the manager, which waits for the radio
+# to serve.
+RADIO_WLAN_ABSENT = [*RADIO_SCAN_ABSENT, "radio: failed", "radio: wlan served",
+                     "radio: wlan serving failed", "wlan:"]
 
 # The radio's PHY bring-up on the gate and windowed (`tests/radio-phy`), with
 # the PHY library stood in for by a program that names itself in its version
@@ -509,6 +523,7 @@ RADIO_PHY_LINES = [
     "SOS radiophy: wifi guard: ok\n",
     "SOS radiophy: wifi run: ok\n",
     "SOS radiophy: wifi watchdog: ok\n",
+    "SOS radiophy: wifi serve: ok\n",
     "SOS radiophy: wifi stall: ok\n",
     "SOS radiophy: wifi sections: ok\n",
     "SOS radiophy: done\n",
@@ -24130,6 +24145,7 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "netdevproto"),
                 os.path.join(DRIVERS_DIR, "hciproto"),
                 os.path.join(DRIVERS_DIR, "wlanproto"),
+                os.path.join(DRIVERS_DIR, "wlanserve"),
                 os.path.join(DRIVERS_DIR, "sockproto"),
                 os.path.join(DRIVERS_DIR, "netstack"),
                 os.path.join(DRIVERS_DIR, "netserve"),
@@ -27684,7 +27700,7 @@ RADIO_STAGE_SCAN = os.path.join(RADIO_PKG, "config", "scan.saw")
 RADIO_STAGE_FIXTURES = os.path.join(TESTS_DIR, "radio-stage")
 RADIO_STAGE_REFUSALS = [
     ("stage_unknown",
-     "radiostage.STAGE is neither 3 (the bring-up) nor 4 (the scan)"),
+     "radiostage.STAGE is none of 3 (the bring-up), 4 (the scan), 5 (served)"),
 ]
 # `radioconfig` files that the radio's build must refuse, each with the text
 # of its refusal: the key's own check in `src/main.saw`, or the missing name.
@@ -34644,6 +34660,33 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                        *RADIO_SCAN_LINES],
         "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
         "expect_absent": RADIO_SCAN_ABSENT,
+        # Nothing of the radio wrote into the memory below its region.
+        "expect_regex": [r"\A(?![\s\S]*radio: GUARD)"],
+        "expect_clean_exit": False,
+    })
+    # The served radio (`tests/images/radio_wlan_s3.toml`): the radio at
+    # `radiostage` 5 with a network manager that scans over `wlanproto`. The
+    # emulator has no Wi-Fi MAC, so as `radio_scan` the run goes to the PHY's
+    # calibration, which it cannot finish: the connection is the radio's by
+    # then (its line says so and it did not fail taking it), and the scan and
+    # the manager's counts are the board's.
+    process_cases.append({
+        "name": "radio_wlan",
+        "expect_root_region": True,
+        "expect_gap": True,
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "stack_peak": True,
+        "hangs": True,
+        "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
+                  RADIO_EFUSE_MAC_0: 0x00123456,
+                  RADIO_EFUSE_MAC_1: 0x00005254},
+        "image_file": {ESP32S3_R8_ARCH["name"]: "radio_wlan_s3.toml"},
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={seven}",
+                       *RADIO_WLAN_LINES],
+        "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
+        "expect_absent": RADIO_WLAN_ABSENT,
         # Nothing of the radio wrote into the memory below its region.
         "expect_regex": [r"\A(?![\s\S]*radio: GUARD)"],
         "expect_clean_exit": False,

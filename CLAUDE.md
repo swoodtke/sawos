@@ -104,7 +104,10 @@ drivers/           # userspace device drivers and the protocol packages their
                    # accessors; netdevproto/ (frames), hciproto/ (H4
                    # packets) and sockproto/ (sockets) are the protocols
                    # that carry their bulk data in one, wlanproto/ the radio's
-                   # join control; netstack/ is the TCP/IP stack's first
+                   # join control, and wlanserve/ the radio's hosted serving
+                   # core for it (scan, the held WaitEvent, the event queue,
+                   # over a `Radio` trait; tests/wlan-manager is a client);
+                   # netstack/ is the TCP/IP stack's first
                    # layer (Ethernet, ARP, IPv4, ICMP, UDP, TCP, and a DHCP
                    # client and a DNS stub over UDP) over byte buffers, with
                    # no device and no clock of its own;
@@ -269,9 +272,9 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/pwmproto/`, `drivers/uartproto/`, `drivers/consolecore/`,
 `drivers/uartcore/`,
 `drivers/pktring/`, `drivers/netdevproto/`, `drivers/hciproto/`,
-`drivers/wlanproto/`, `drivers/sockproto/`, `drivers/netstack/`,
-`drivers/netserve/`, `drivers/virtio/`, `drivers/openeth/`, `tools/netpeer/`
-and `rt/common/`,
+`drivers/wlanproto/`, `drivers/wlanserve/`, `drivers/sockproto/`,
+`drivers/netstack/`, `drivers/netserve/`, `drivers/virtio/`, `drivers/openeth/`,
+`tools/netpeer/` and `rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A full run also
 compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails

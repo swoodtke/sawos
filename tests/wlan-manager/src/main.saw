@@ -1,0 +1,115 @@
+// A network manager of the least kind: a `wlanproto` client that asks the radio
+// for a scan and reports what it found, as counts.
+//
+// It prints, in order:
+//
+//   wlan: scan requested        before the call, so a radio that never answers
+//                               leaves the line that says what was asked
+//   wlan: scan done: N networks N is what the radio found, from `ScanDone`
+//   wlan: channel C: M          for each channel with a network, in order
+//   wlan: R results were not delivered      only when fewer `ScanResult`s
+//                               arrived than N, which is the queue's loss
+//
+// It never prints a network's name or address: a scan hears the neighbours'.
+// It ends with 0 when the scan ended, and with 1 when the radio refused a
+// request or sent a reply that is none.
+
+import sos.{BootSet, PipeInlet, SosStatus}
+import wlanproto.{BODY_BYTES, Frame, WlanBody, WlanError, WlanEvent, WlanOp, empty_reply,
+                  event_reply}
+import sosmain
+
+/// The tag its declaration gives its `wlan` record (`process.toml`).
+static TAG_WLAN: UInt = 2
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+/// Why a call stopped: the pipe's own status, or the protocol's.
+enum Failed {
+    case Pipe(status: SosStatus),
+    case Wlan(error: WlanError),
+}
+
+/// A request of `op` alone, answered by the radio.
+func call(inlet: &PipeInlet, op: WlanOp) -> Result<Frame, Failed> {
+    var body = WlanBody.empty()
+    let n = body.bare(op)
+    let reply = try inlet.send(body: &body.bytes, len: n) catch {
+        return Failed.Pipe(error)
+    }
+    let frame = try Frame(len: reply.len, body: reply.bytes) catch {
+        return Failed.Wlan(WlanError.Malformed(error))
+    }
+    let _ = move reply
+    return frame
+}
+
+/// The manager's tally of a scan.
+struct Tally {
+    /// What `ScanDone` said was found.
+    found: UInt16,
+    /// The `ScanResult`s that arrived.
+    received: UInt32,
+    /// How many of them were on each channel.
+    channels: [UInt32; 256],
+}
+
+/// Asks for a scan and waits for its end.
+func scan(inlet: &PipeInlet) -> Result<Tally, Failed> {
+    print("wlan: scan requested")
+    let reply = try call(&inlet, WlanOp.Scan)
+    try empty_reply(&reply) catch { return Failed.Wlan(error) }
+    var tally = Tally(found: 0, received: 0, channels: [0; 256])
+    while {
+        let frame = try call(&inlet, WlanOp.WaitEvent)
+        let event = try event_reply(&frame) catch { return Failed.Wlan(error) }
+        match event {
+            case ScanResult(network) -> {
+                tally.received = tally.received + 1
+                let at = network.channel as Int
+                tally.channels[at] = tally.channels[at] + 1
+            },
+            case ScanDone(found) -> {
+                tally.found = found
+                return tally
+            },
+            case _ -> {},
+        }
+    }
+}
+
+func report(tally: &Tally) {
+    print("wlan: scan done: {} networks", tally.found)
+    var channel = 0
+    while channel < 256 {
+        if tally.channels[channel] != 0 {
+            print("wlan: channel {}: {}", channel, tally.channels[channel])
+        }
+        channel = channel + 1
+    }
+    if (tally.received as UInt) < (tally.found as UInt) {
+        print("wlan: {} results were not delivered", (tally.found as UInt32) - tally.received)
+    }
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_WLAN) else {
+        print("wlan: no record {}", TAG_WLAN)
+        return EXIT_FAILED
+    }
+    guard let inlet = record.take_inlet() else {
+        print("wlan: record {} is no inlet", TAG_WLAN)
+        return EXIT_FAILED
+    }
+    let tally = try scan(&inlet) catch {
+        match error {
+            case Pipe(status) -> print("wlan: the radio did not answer: {}", status),
+            case Wlan(why) -> print("wlan: the radio's answer: {}", why),
+        }
+        return EXIT_FAILED
+    }
+    report(&tally)
+    EXIT_OK
+}

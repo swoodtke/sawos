@@ -1,0 +1,106 @@
+// A Scan: answered Ok when the radio starts one and Busy while one runs, each
+// network a ScanResult and the end a ScanDone with the count, and Status as
+// the scan's state.
+
+import wlanproto.{WlanEvent, WlanState, WlanStatus, status_reply}
+import wlanserve.bench.{Bench, sample}
+import wlanserve.fake.{FakeRadio}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func scan_and_events() {
+    var b = Bench<8>.working()
+    let s = b.post_scan()
+    b.pump()
+    check(b.status_only(s, WlanStatus.Ok), "a Scan is Ok when it starts")
+    check(b.radio.started == 1, "the radio started one scan")
+    check(b.core.scanning(), "the scan is under way")
+
+    let again = b.post_scan()
+    b.pump()
+    check(b.status_only(again, WlanStatus.Busy), "a Scan while one runs is Busy")
+    check(b.radio.asked == 1, "and does not reach the radio")
+
+    b.radio_result(sample(1, -40))
+    b.radio_result(sample(6, -55))
+    b.radio_done(2)
+    check(not b.core.scanning(), "the scan ended")
+    check(b.core.queued() == 3, "two results and the end are queued")
+
+    let w0 = b.post_wait()
+    let w1 = b.post_wait()
+    let w2 = b.post_wait()
+    b.pump()
+    check(b.event_of(w0) == WlanEvent.ScanResult(sample(1, -40)), "the first network")
+    check(b.event_of(w1) == WlanEvent.ScanResult(sample(6, -55)), "the second network")
+    check(b.event_of(w2) == WlanEvent.ScanDone(2), "then the end, with the count")
+    check(b.core.queued() == 0, "the queue is empty")
+
+    let next = b.post_scan()
+    b.pump()
+    check(b.status_only(next, WlanStatus.Ok), "a Scan after the end starts another")
+    check(b.radio.started == 2, "the radio started a second scan")
+}
+
+func nothing_found() {
+    var b = Bench<4>.working()
+    let s = b.post_scan()
+    b.pump()
+    b.radio_done(0)
+    let w = b.post_wait()
+    b.pump()
+    check(b.status_only(s, WlanStatus.Ok), "the Scan is Ok")
+    check(b.event_of(w) == WlanEvent.ScanDone(0), "a scan that found nothing ends at 0")
+}
+
+func the_radio_refuses() {
+    var b = Bench<8>.working()
+    b.radio.refuses = true
+    let s = b.post_scan()
+    b.pump()
+    check(b.status_only(s, WlanStatus.Busy), "a Scan the radio cannot start is Busy")
+    check(b.radio.asked == 1 && b.radio.started == 0, "the radio was asked and did not start")
+    check(not b.core.scanning(), "no scan is under way")
+    b.radio.refuses = false
+    let t = b.post_scan()
+    b.pump()
+    check(b.status_only(t, WlanStatus.Ok), "a later Scan starts")
+}
+
+func status() {
+    var b = Bench<8>.working()
+    let idle = b.post_status()
+    b.pump()
+    let reply = b.reply(idle)
+    let st = try! status_reply(&reply)
+    check(st.state == WlanState.Idle, "the station is idle")
+    check(st.bssid == [0; 6] && st.channel == 0 && st.rssi == 0, "it names no network")
+    check(st.ssid.len() == 0, "and no SSID")
+    check(reply.len() == 11, "the reply is the state, the fields and an SSID of none")
+
+    let s = b.post_scan()
+    let during = b.post_status()
+    b.pump()
+    let r1 = b.reply(during)
+    let during_status = try! status_reply(&r1)
+    check(during_status.state == WlanState.Scanning, "the station is scanning")
+    b.radio_done(0)
+    let after = b.post_status()
+    b.pump()
+    let r2 = b.reply(after)
+    let after_status = try! status_reply(&r2)
+    check(after_status.state == WlanState.Idle, "and idle again after the scan")
+    check(b.status_only(s, WlanStatus.Ok), "the Scan was Ok")
+}
+
+func main() {
+    scan_and_events()
+    nothing_found()
+    the_radio_refuses()
+    status()
+}

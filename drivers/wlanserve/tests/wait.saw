@@ -1,0 +1,123 @@
+// A WaitEvent: answered at once from the queue, held when there is none (one
+// at a time), answered by the next event, and handed back to the queue when
+// its reply does not land.
+
+import wlanproto.{WlanEvent, WlanStatus}
+import wlanserve.bench.{Bench, sample}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func held() {
+    var b = Bench<8>.working()
+    let s = b.post_scan()
+    let w = b.post_wait()
+    b.pump()
+    check(b.status_only(s, WlanStatus.Ok), "the Scan is Ok")
+    check(not b.answered(w), "a WaitEvent with nothing queued is held")
+    check(b.core.waiting(), "the core says so")
+
+    let second = b.post_wait()
+    b.pump()
+    check(b.status_only(second, WlanStatus.Busy), "a second WaitEvent is Busy")
+    check(not b.answered(w), "and the held one is still held")
+
+    b.radio_result(sample(11, -70))
+    check(b.answered(w), "the held WaitEvent is answered by the next event")
+    check(b.event_of(w) == WlanEvent.ScanResult(sample(11, -70)), "with that event")
+    check(not b.core.waiting(), "and nothing is held")
+    check(b.core.queued() == 0, "the event left the queue")
+
+    let third = b.post_wait()
+    b.pump()
+    check(not b.answered(third), "the next WaitEvent is held again")
+    b.radio_done(1)
+    check(b.event_of(third) == WlanEvent.ScanDone(1), "and answered the end")
+}
+
+func queued_between() {
+    var b = Bench<8>.working()
+    let _ = b.post_scan()
+    b.pump()
+    b.radio_result(sample(1, -30))
+    b.radio_result(sample(2, -31))
+    b.radio_result(sample(3, -32))
+    check(b.core.queued() == 3, "three results wait with no WaitEvent")
+    let w0 = b.post_wait()
+    b.pump()
+    check(b.event_of(w0) == WlanEvent.ScanResult(sample(1, -30)), "the oldest first")
+    check(b.core.queued() == 2, "the rest still wait")
+    check(not b.core.waiting(), "an answered WaitEvent holds nothing")
+    b.radio_done(3)
+    let w1 = b.post_wait()
+    let w2 = b.post_wait()
+    let w3 = b.post_wait()
+    b.pump()
+    check(b.event_of(w1) == WlanEvent.ScanResult(sample(2, -31)), "in order")
+    check(b.event_of(w2) == WlanEvent.ScanResult(sample(3, -32)), "in order again")
+    check(b.event_of(w3) == WlanEvent.ScanDone(3), "and the end last")
+}
+
+func abandoned() {
+    var b = Bench<8>.working()
+    let _ = b.post_scan()
+    let w = b.post_wait()
+    b.pump()
+    check(b.core.waiting(), "a WaitEvent is held")
+    b.abandon()
+    check(not b.core.waiting(), "an abandoned WaitEvent holds nothing")
+    let again = b.post_wait()
+    b.pump()
+    check(not b.answered(again), "a new one is held, not Busy")
+    b.radio_result(sample(4, -60))
+    check(not b.answered(w), "the abandoned one is never answered")
+    check(b.event_of(again) == WlanEvent.ScanResult(sample(4, -60)), "the new one is")
+}
+
+func reply_does_not_land() {
+    var b = Bench<8>.working()
+    let _ = b.post_scan()
+    b.pump()
+    b.radio_result(sample(5, -50))
+    b.radio_result(sample(7, -52))
+
+    // An answer made at once that finds no client puts its event back.
+    b.lands = false
+    let lost = b.post_wait()
+    b.pump()
+    check(b.answered(lost) && not b.reply_landed(lost), "the reply did not land")
+    check(b.core.queued() == 2, "the event is queued again")
+    b.lands = true
+    let w = b.post_wait()
+    b.pump()
+    check(b.event_of(w) == WlanEvent.ScanResult(sample(5, -50)), "and is the next one's, first")
+
+}
+
+func held_reply_does_not_land() {
+    var b = Bench<8>.working()
+    let _ = b.post_scan()
+    let w = b.post_wait()
+    b.pump()
+    b.lands = false
+    b.radio_result(sample(9, -61))
+    check(b.answered(w) && not b.reply_landed(w), "the held reply did not land")
+    check(b.core.queued() == 1, "its event is queued again")
+    check(not b.core.waiting(), "the lost client holds nothing")
+    b.lands = true
+    let next = b.post_wait()
+    b.pump()
+    check(b.event_of(next) == WlanEvent.ScanResult(sample(9, -61)), "the next client has it")
+}
+
+func main() {
+    held()
+    queued_between()
+    abandoned()
+    reply_does_not_land()
+    held_reply_does_not_land()
+}

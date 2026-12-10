@@ -114,6 +114,8 @@ The pin holds the seven archives a station and the BLE controller link
   `country.c`, with `rtos.h`, `memory.h`, `platform.h` and `sys.h`.
 - The interrupt lines, below: `intr.c` and `intr.h`, with the interrupt
   threads in `drivers/radiothread`.
+- The served radio, below: `serve.c` and `serve.h`, with the serving thread in
+  `src/main.saw` over `drivers/wlanserve`.
 - The PHY's bring-up, below: `phy.c`, `clock.c`, `phy_init_data.c`,
   `phy_entries.c`, `format.c`, `bringup.c`, with `phy.h`, `format.h` and
   `bringup.h`. `phy_none.c` is the same entries as stubs, for the test programs
@@ -787,7 +789,9 @@ entry's or a stub's, that holds another address.
 ## Wi-Fi as a station, the scan and the stall report
 
 `radiostage` (a build input, `config/bringup.saw` by default) picks what
-`main` runs: board stage B3 (`bringup.c`, the PHY's bring-up) or B4
+`main` runs: board stage B3 (`bringup.c`, the PHY's bring-up), B4 (below) or
+the radio served to a manager (`config/served.saw`, "Served to a manager"
+below). B4
 (`scanrun.c`, which brings the PHY up the same way, then runs `wifi.c`: the
 system's coexistence registration and ESP-IDF's `esp_wifi_init` steps as far as
 a station's scan reaches, `esp_wifi_set_country`, `_set_mode`, `_start`, one
@@ -822,3 +826,60 @@ the image that ran: another build's addresses differ.
 The allocator stops with `radio: a block of N bytes at 0x.., returned to
 ENTRY, is outside the internal arena`, and the guard's `GUARD` lines say which
 guarded block each changed word points into.
+
+## Served to a manager
+
+With `radiostage` 5 (`config/served.saw`) the radio brings up the PHY and Wi-Fi
+as B4 does (stages 1 to 7, `serve.c`, still under B4's name), and then serves
+`wlanproto` on its `wlan` connection (`process.toml`, a `serve` record) until
+every client is gone, and stops Wi-Fi as B4 does (stages 9 to 13). B4 itself,
+which scans once and prints the networks with their names, is unchanged and is
+`config/scan.saw`; the default stage is still B3. The served stages never print
+a network's name or address: the radio's line is `radio: B4 scan done: N
+networks`, a count.
+
+Every decision is `drivers/wlanserve`'s `Core`, tested on the host:
+
+- `Scan` is `Ok` when the library took the scan, `Busy` while one runs, when the
+  library refused it, or when the queue has no room for a result and the
+  scan's end;
+- each network the scan found is a `ScanResult` event, then `ScanDone` carries
+  how many there were;
+- `WaitEvent` is answered from the queue, held when it is empty (one at a time,
+  a second is `Busy`) and answered by the next event;
+- `Status` is `Scanning` while a scan runs and `Idle` otherwise, naming no
+  network; `Connect` and `Disconnect` are `Unsupported`.
+
+The queue is 48 events, which holds the 40 networks the radio lists
+(`RADIO_SCAN_MAX`) and the end. A result is queued only while two places are
+free, so the last is the `ScanDone`'s and a scan never loses its end; a result
+past that is dropped and counted. `wlanproto` has no field for the loss:
+`ScanDone` carries the number the library found, so a client that received
+fewer `ScanResult`s than that number knows the rest were lost, between the
+library and the radio's list (more than `RADIO_SCAN_MAX`) or in the queue.
+
+The serving thread (`src/main.saw`) runs at `Normal`, with the main thread
+parked in its join. Its Waiter has the connection's outlet, the held
+`WaitEvent` (so a client that gives it up is seen) and an Event the scan's end
+signals: the event queue's `WIFI_EVENT_SCAN_DONE` post calls a hook
+(`radio_event_set_scan_notify`) on the posting thread, outside the queue's
+section, which signals it. The thread then drains the queue
+(`radio_serve_poll`), reads the library's records (`radio_serve_collect`, which
+lists at most `RADIO_SCAN_MAX`) and gives each to the core, then the end. An
+event posted to a full queue is lost, as in B4, and a lost `SCAN_DONE` would
+leave a scan unfinished; nothing in a scan posts enough events to fill it.
+
+The stall report watches the bring-up and Wi-Fi's start and stop, and is stopped
+while the radio serves: a radio that waits for a manager is not stalled. A scan
+the library never finishes leaves the manager's `WaitEvent` held.
+
+`tests/wlan-manager` is a client that scans and prints counts (`wlan: scan
+done: N networks`, `wlan: channel C: M`), and `tests/images/radio_wlan_s3.toml`
+is the image: the radio first, the manager clamped below the radio's bands, as
+the declaration requires. Root starts the manager only once the radio lets it
+run, and ending the manager ends the machine. The case `radio_wlan` runs it
+under the emulator, which has no radio, to the PHY's calibration, as
+`radio_scan` does; it holds that the radio took its connection. The serving is
+held by `tests/radio-phy`'s `wifi serve` group (the C half over stand-ins for
+the libraries) and `drivers/wlanserve`'s tests. `--emit-flash radio_wlan --out
+FILE` writes the board image.

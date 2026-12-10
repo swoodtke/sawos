@@ -2,12 +2,14 @@
 // credentials, maps the eFuse window, records the build's regulatory
 // configuration (`radioconfig`) and runs what the build's `radiostage` names:
 // the bring-up (`src/bringup.c`, the PHY enabled with a full calibration and
-// the lines board stage B3 reads) or the scan (`src/scanrun.c`, the same PHY
+// the lines board stage B3 reads), the scan (`src/scanrun.c`, the same PHY
 // bring-up, Wi-Fi started as a station, one scan and the lines board stage B4
-// reads). The libraries are linked behind it, all of them, and the part of
-// them that neither runs is held by the link checks; the tables' members the
-// adapter does not implement and every name no ROM script resolves are stubs
-// that stop the process (`src/stubs.c`).
+// reads) or the radio served (`src/serve.c` and the serving thread below: the
+// same bring-up and Wi-Fi start, then `wlanproto` answered to a network
+// manager, whose `Scan` is the scan). The libraries are linked behind it, all
+// of them, and the part of them that neither runs is held by the link checks;
+// the tables' members the adapter does not implement and every name no ROM
+// script resolves are stubs that stop the process (`src/stubs.c`).
 //
 // The radio's four interrupt lines are boot records. Two threads hold them,
 // Wi-Fi's `mac` and `pwr` and BT's baseband and BLE core, and run the handlers
@@ -15,7 +17,8 @@
 // started before the bring-up and ended after it.
 //
 // `radiostage` is a build input with a default (`config/bringup.saw`; the
-// scan's is `config/scan.saw`), checked here as `radioconfig` is.
+// scan's is `config/scan.saw`, the served radio's `config/served.saw`), checked
+// here as `radioconfig` is.
 //
 // `radioconfig` is a build input the declaration names and gives no default:
 // the country is the image's to state (`config/canada.saw` says every key). It
@@ -28,15 +31,27 @@ import radiothread
 import radiothread.{intr_group, GROUP_WIFI, GROUP_BT}
 import radioconfig
 import radiostage
-import sos.{BootSet, Interrupt, IoMemory, SosStatus}
+import sos.{AttachMode, BootSet, Event, Interrupt, IoMemory, OutletLevel, PipeOutlet,
+            PipeRequest, Priority, SosStatus, WaitResult, Waiter, PIPE_BODY_BYTES}
 import sosmain
 import wificred
+import wlanproto.{BODY_BYTES, BSSID_BYTES, Frame, Network, Ssid, SSID_BYTES, WlanBody}
+import wlanserve.{Core, Radio, Served, auth_from_mode}
 
 extern "C" {
     func radio_link_keep()
     func radio_guard_arm()
     func radio_bringup() -> Int32
     func radio_scan_run() -> Int32
+    func radio_serve_begin() -> Int32
+    func radio_serve_scan_start() -> Int32
+    func radio_serve_poll() -> UInt32
+    func radio_serve_collect() -> Int32
+    func radio_serve_found() -> UInt32
+    func radio_serve_listed() -> UInt32
+    func radio_serve_net(index: UInt32, out: UnsafePointer<UInt8>) -> UInt32
+    func radio_serve_end(served: Int32) -> Int32
+    func radio_intr_poke_failed()
     func radio_country_set(first: UInt, second: UInt, schan: UInt,
                            nchan: UInt, policy: UInt)
     func radio_efuse_set_base(base: UInt)
@@ -54,8 +69,9 @@ static_assert(radioconfig.FIRST_CHANNEL + radioconfig.CHANNEL_COUNT - 1 <= 14,
               "radioconfig's channels pass channel 14, the last of the 2.4 GHz band")
 static_assert(radioconfig.POLICY == 0 || radioconfig.POLICY == 1,
               "radioconfig.POLICY is neither 0 (auto) nor 1 (manual)")
-static_assert(radiostage.STAGE == 3 || radiostage.STAGE == 4,
-              "radiostage.STAGE is neither 3 (the bring-up) nor 4 (the scan)")
+static_assert(radiostage.STAGE == 3 || radiostage.STAGE == 4 || radiostage.STAGE == 5,
+              "radiostage.STAGE is none of 3 (the bring-up), 4 (the scan), 5 (served)")
+static_assert(BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
 
 /// The eFuse window's tag, as `process.toml` declares it, and the four
 /// interrupt lines': the adapter's slots (`src/intr.h`) in the same order.
@@ -64,6 +80,8 @@ static TAG_MAC: UInt = 3
 static TAG_PWR: UInt = 4
 static TAG_BB: UInt = 5
 static TAG_BLE: UInt = 6
+/// The `wlanproto` connection's server end.
+static TAG_WLAN: UInt = 7
 
 /// The device window record `tag`, or `None` when the set has no such record.
 func take_window(set: &var BootSet, tag: UInt) -> IoMemory? {
@@ -75,6 +93,361 @@ func take_window(set: &var BootSet, tag: UInt) -> IoMemory? {
 func take_line(set: &var BootSet, tag: UInt) -> Interrupt? {
     guard var record = set.take(tag) else { return None }
     record.take_interrupt()
+}
+
+/// The `wlanproto` outlet, or `None` when the set has no such record.
+func take_outlet(set: &var BootSet, tag: UInt) -> PipeOutlet? {
+    guard var record = set.take(tag) else { return None }
+    record.take_outlet()
+}
+
+// =============================================================================
+// The radio served to a network manager
+// =============================================================================
+//
+// With `radiostage` 5 the radio brings the PHY and Wi-Fi up as the scan does
+// (`radio_serve_begin`, `src/serve.c`) and then answers `wlanproto` on its
+// connection until the manager is gone. Every decision is `wlanserve`'s
+// (`Core`): which request gets which status, the one held `WaitEvent`, the
+// queue of events. This is the rest: the thread, its Waiter, the obligation a
+// held reply is made through, and the Wi-Fi library's side, which is C
+// (`radio_serve_*`).
+//
+// # The thread
+//
+// The main thread brings the radio up, starts the serving thread at `Normal`
+// (the band the main thread runs at, so the Wi-Fi tasks at or above it are
+// not held back by it) and joins it. The serving thread owns the connection's
+// outlet, the Waiter and the core. It calls the libraries only to start a scan
+// and to read its results, as the main thread does at stage B4.
+//
+// # The loop
+//
+// The Waiter has the outlet (a level, taken until it would block), the event
+// a scan's end signals (`radio_serve_signal`, called by the posting thread
+// through the event queue's hook), and, while a `WaitEvent` is held, that
+// request, so a client that gives it up is seen. Each wake is one of:
+//
+//   scan end    the event queue is drained (`radio_serve_poll`), the results
+//               are read and given to the core, then the end of the scan;
+//   abandoned   the client dropped the held `WaitEvent`: the obligation goes;
+//   readable    a message is staged, or every inlet is gone, which ends the
+//               loop.
+//
+// After each, messages are taken and every answer the core has ready is made.
+// A reply that does not land is not an error: the client is gone, and the
+// event goes back to the core's queue.
+//
+// The stall report does not watch this loop: it waits for a manager without
+// end, which the report would read as a stall (`radio_serve_begin` stops it
+// and `radio_serve_end` starts it again). So a scan the library never
+// finishes leaves the manager's `WaitEvent` held, and the harness's timeout
+// is the end.
+
+/// The events the core queues: the radio lists at most `RADIO_SCAN_MAX` (40)
+/// networks (`src/wifi.h`), a result and the end of the scan each take one,
+/// and a few places are left over.
+static QUEUE: Int = 48
+
+/// The serving thread's stack, in words: the core's queue, the bodies and the
+/// loop's own frames.
+static SERVE_STACK_WORDS: Int = 3072
+unsafe static var SERVE_STACK: [UInt; SERVE_STACK_WORDS] = [0; SERVE_STACK_WORDS]
+
+/// The Waiter's keys.
+static KEY_OUTLET: UInt = 1
+static KEY_SCAN: UInt = 2
+static KEY_HELD: UInt = 3
+
+/// What the scan's end signals.
+static BIT_SCAN: UInt = 1
+
+/// The serving thread's event, by its address: 0 until the main thread has
+/// made it, and again once the thread is gone.
+unsafe static var SCAN_EVENT: UInt = 0
+
+/// `radio_serve_net`'s bytes for a network: BSSID, channel, RSSI, auth mode,
+/// SSID length, SSID.
+static RADIO_NET_BYTES: Int = 42
+
+/// The radio as the core sees it.
+struct WifiRadio {
+    /// How many scans the library took.
+    started: UInt32,
+}
+
+extension WifiRadio: Radio {
+    func scan_start(&var self) -> Bool {
+        if radio_serve_scan_start() != 0 {
+            return false
+        }
+        self.started = self.started &+ 1
+        true
+    }
+}
+
+/// A scan's end, for the serving thread: signalled by whichever thread posts
+/// the library's `WIFI_EVENT_SCAN_DONE`, outside the event queue's section. A
+/// signal that fails would leave a manager waiting for ever, so it stops the
+/// radio.
+@export("radio_serve_signal")
+public func radio_serve_signal() unsafe {
+    let at = SCAN_EVENT
+    if at == 0 {
+        return
+    }
+    let event = at as UnsafePointer<Event>
+    try event[0].signal(BIT_SCAN) catch { radio_intr_poke_failed() }
+}
+
+/// What the main thread hands the serving thread, by its address. It lives in
+/// `serve_wlan`'s frame, which outlives the thread, since that function joins
+/// it; the main thread touches none of it until then.
+struct Shared {
+    waiter: Waiter,
+    event: Event,
+    outlet: PipeOutlet,
+    /// Why the thread stopped, when it failed.
+    failed: SosStatus?,
+    served: UInt32,
+    scans: UInt32,
+    abandoned: UInt32,
+}
+
+extension Shared: NoCopy {}
+
+/// A status this file can never legitimately produce, so meeting it means an
+/// assertion in this file failed rather than a call did.
+static BUG: SosStatus = SosStatus.BadImage
+
+/// What a wake is, decided by borrowing the record.
+static WAKE_SCAN: Int = 0
+static WAKE_ABANDONED: Int = 1
+static WAKE_GONE: Int = 2
+static WAKE_OTHER: Int = 3
+
+func wake_of(r: &WaitResult) -> Int {
+    match r.what {
+        case Event(_) -> WAKE_SCAN,
+        case Abandoned -> WAKE_ABANDONED,
+        case Readable(state) -> {
+            if state == OutletLevel.PeerGone { WAKE_GONE } else { WAKE_OTHER }
+        },
+        case _ -> WAKE_OTHER,
+    }
+}
+
+/// The serving thread's state.
+struct Server {
+    core: Core<QUEUE>,
+    radio: WifiRadio,
+    /// The held `WaitEvent`'s obligation.
+    held: PipeRequest?,
+    body: WlanBody,
+    /// Whether a client may still post: false once every inlet is gone.
+    open: Bool,
+    served: UInt32,
+    scans: UInt32,
+    abandoned: UInt32,
+}
+
+extension Server: NoCopy {}
+
+/// Answers `request` with `n` bytes of `body`; whether the reply landed. A
+/// client that dropped its claim is not a failure: the obligation is
+/// discharged either way.
+func answer(request: PipeRequest, body: &WlanBody, n: UInt) -> Bool {
+    var r = move request
+    try (move r).reply(body: &body.bytes, len: n) catch {
+        return false
+    }
+    true
+}
+
+/// A network the C half listed, as `wlanproto` names it.
+func network_of(raw: &[UInt8; RADIO_NET_BYTES]) -> Network {
+    var bssid: [UInt8; BSSID_BYTES] = [0; BSSID_BYTES]
+    var i = 0
+    while i < BSSID_BYTES {
+        bssid[i] = raw[i]
+        i = i + 1
+    }
+    var name: [UInt8; SSID_BYTES] = [0; SSID_BYTES]
+    i = 0
+    while i < SSID_BYTES {
+        name[i] = raw[10 + i]
+        i = i + 1
+    }
+    // The C half writes a length of at most 32, so the name is always made.
+    let ssid = try! Ssid(len: raw[9], bytes: name)
+    Network(bssid: bssid, channel: raw[6], rssi: Int8.from(truncating: raw[7]),
+            auth: auth_from_mode(raw[8] as UInt32), ssid: ssid)
+}
+
+extension Server {
+    /// Makes every answer the core has ready.
+    func deliver(&var self) {
+        while let a = self.core.next_answer(&var self.body) {
+            guard let request = self.held.take() else {
+                self.core.undeliver(&a)
+                continue
+            }
+            if not answer(move request, &self.body, a.len) {
+                self.core.undeliver(&a)
+            }
+        }
+    }
+
+    /// The scan ended: its results to the core, then its end. A scan whose
+    /// results the library refused is an end with none found, and the C half
+    /// has said why.
+    func scan_ended(&var self) unsafe {
+        if radio_serve_poll() == 0 || not self.core.scanning() {
+            return
+        }
+        self.scans = self.scans &+ 1
+        let code = radio_serve_collect()
+        let listed = if code == 0 { radio_serve_listed() } else { 0 }
+        var index: UInt32 = 0
+        while index < listed {
+            var raw: [UInt8; RADIO_NET_BYTES] = [0; RADIO_NET_BYTES]
+            let at = (&var raw) as UnsafePointer<UInt8>
+            if radio_serve_net(index, at) == 0 {
+                self.core.scan_result(network_of(&raw))
+            }
+            index = index + 1
+        }
+        var found = radio_serve_found()
+        if found > 0xFFFF { found = 0xFFFF }
+        self.core.scan_done(found as UInt16)
+    }
+
+    /// Takes and serves messages until none is staged or every inlet is gone.
+    func take_all(&var self, s: &var Shared) -> Result<Void, SosStatus> {
+        while self.open {
+            let taken = try s.outlet.take() catch {
+                if error == SosStatus.WouldBlock {
+                    break
+                }
+                if error == SosStatus.PeerClosed {
+                    self.open = false
+                    break
+                }
+                return error
+            }
+            let (msg, request) = move taken
+            // The bytes are copied out and the message dropped, so whatever
+            // handles it carried are released before anything else is done.
+            let frame = try Frame(len: msg.len, body: msg.bytes) catch { return BUG }
+            let _ = move msg
+            self.served = self.served &+ 1
+            try self.serve(&var s, &frame, move request)
+        }
+        return
+    }
+
+    /// One request: answered now, or held.
+    func serve(&var self, s: &var Shared, frame: &Frame,
+               request: PipeRequest) -> Result<Void, SosStatus> {
+        match self.core.request(&var self.radio, &frame, &var self.body) {
+            case Now(a) -> {
+                if not answer(move request, &self.body, a.len) {
+                    self.core.undeliver(&a)
+                }
+            },
+            case Held -> {
+                var obligation = move request
+                // Watched for abandonment, so a client that gives up frees
+                // the one place there is.
+                try s.waiter.add(request: &obligation, key: KEY_HELD,
+                                 mode: AttachMode.OneShot)
+                self.held = move obligation
+            },
+        }
+        return
+    }
+}
+
+/// The serving loop, until every inlet is gone.
+func serve_loop(s: &var Shared) unsafe -> Result<Void, SosStatus> {
+    var server = Server(core: Core<QUEUE>.new(), radio: WifiRadio(started: 0),
+                        held: None, body: WlanBody.empty(), open: true,
+                        served: 0, scans: 0, abandoned: 0)
+    // A manager may have posted before the loop began.
+    try server.take_all(&var s)
+    server.deliver()
+    while server.open {
+        let wake = try s.waiter.wait()
+        let what = wake_of(&wake)
+        let key = wake.key
+        let _ = move wake
+        if what == WAKE_SCAN {
+            server.scan_ended()
+        } else if what == WAKE_ABANDONED {
+            if key == KEY_HELD {
+                let _ = server.held.take()
+                server.core.abandon_wait()
+                server.abandoned = server.abandoned &+ 1
+            }
+        } else if what == WAKE_GONE {
+            server.open = false
+        }
+        try server.take_all(&var s)
+        server.deliver()
+    }
+    s.served = server.served
+    s.scans = server.scans
+    s.abandoned = server.abandoned
+    return
+}
+
+/// The serving thread: `at` is `serve_wlan`'s `Shared`.
+func serving(at: UInt) unsafe sync -> UInt {
+    let s = at as UnsafePointer<Shared>
+    try serve_loop(&var s[0]) catch {
+        s[0].failed = error
+        return 1
+    }
+    0
+}
+
+/// Starts the serving thread over `outlet` and joins it. 0 when every client
+/// went and the loop ended, 1 when the loop failed, which is said.
+func serve_wlan(outlet: PipeOutlet) unsafe -> Result<Int32, SosStatus> {
+    let waiter = try sosmain.context().process().waiter_create()
+    let event = try sosmain.context().process().event_create()
+    var shared = Shared(waiter: move waiter, event: move event, outlet: move outlet,
+                        failed: None, served: 0, scans: 0, abandoned: 0)
+    try shared.waiter.add(event: &shared.event, key: KEY_SCAN)
+    try shared.waiter.add(outlet: &shared.outlet, key: KEY_OUTLET)
+    let top = ((&var SERVE_STACK) as UnsafePointer<UInt>) as UInt +
+              (SERVE_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+    let entry: FuncPointer<(UInt) sync -> UInt> = serving
+    let at = ((&var shared) as UnsafePointer<Shared>) as UInt
+    let thread = try sosmain.context().process().thread_create(run: entry, arg: at,
+                                                              stack_top: top)
+    SCAN_EVENT = ((&var shared.event) as UnsafePointer<Event>) as UInt
+    try thread.start(band: Priority.Normal)
+    let _ = try thread.join()
+    SCAN_EVENT = 0
+    if let why = shared.failed {
+        print("radio: wlan serving failed: {}", why)
+        return 1
+    }
+    print("radio: wlan served: {} messages, {} scans, {} abandoned", shared.served,
+          shared.scans, shared.abandoned)
+    return 0
+}
+
+/// The served radio: up, the serving loop if it came up, down. The radio's
+/// exit code.
+func serve(outlet: PipeOutlet) unsafe -> Result<Int32, SosStatus> {
+    print("radio: wlan connection taken")
+    var served = radio_serve_begin()
+    if served == 0 {
+        served = try serve_wlan(move outlet)
+    }
+    return radio_serve_end(served)
 }
 
 /// Maps the eFuse window and has the adapter read the base MAC through the
@@ -99,6 +472,9 @@ func run() unsafe -> Result<Int32, SosStatus> {
     guard let ble = take_line(&var set, TAG_BLE) else {
         return SosStatus.NoResource
     }
+    guard let wlan = take_outlet(&var set, TAG_WLAN) else {
+        return SosStatus.NoResource
+    }
     let mapping = try sosmain.context().process().map(iomemory: &window)
     radio_efuse_set_base(try mapping.base())
     radio_country_set(radioconfig.COUNTRY_FIRST as UInt,
@@ -112,7 +488,9 @@ func run() unsafe -> Result<Int32, SosStatus> {
     try bt.start()
     radio_link_keep()
     radio_guard_arm()
-    let differ = if radiostage.STAGE == 4 {
+    let differ = if radiostage.STAGE == 5 {
+        try serve(move wlan)
+    } else if radiostage.STAGE == 4 {
         radio_scan_run()
     } else {
         radio_bringup()

@@ -1,0 +1,228 @@
+//! The serve state machine.
+//!
+//! `Core` decides what the radio answers a network manager and touches no
+//! kernel object: a request is a `Frame` in and a reply in a `WlanBody` out.
+//! The one request that cannot be answered at once, a `WaitEvent` with no
+//! event queued, is `Served.Held`: the process keeps its obligation, and the
+//! core later returns that request's answer from `next_answer`.
+//!
+//! # The process's loop
+//!
+//! ```text
+//! take messages:
+//!     match core.request(radio, frame, body):
+//!         Now(a)  reply with body[0..a.len]; if it does not land,
+//!                 core.undeliver(a)
+//!         Held    keep the obligation
+//! when the radio found a network:  core.scan_result(network)
+//! when the radio's scan ended:     core.scan_done(found)
+//! after either, and after a request:
+//!     while let a = core.next_answer(body):
+//!         reply with body[0..a.len] to the held obligation; if it does not
+//!         land, core.undeliver(a)
+//! when the client abandons the held WaitEvent: core.abandon_wait()
+//! ```
+//!
+//! # The requests
+//!
+//! Statuses are `wlanproto`'s, in its order: a message that does not decode
+//! is answered the status its `WireError` names, before anything else is
+//! looked at.
+//!
+//!   - `Scan` is `Ok` when the radio started a scan, and `Busy` when one is
+//!     under way, when the queue has no room for a result and the `ScanDone`
+//!     behind it, or when the radio refused to start one.
+//!   - `WaitEvent` is answered at once with the oldest queued event, held
+//!     when there is none, and `Busy` when one is already held.
+//!   - `Status` is `Scanning` while a scan runs and `Idle` otherwise, with no
+//!     network named: the station joins none yet.
+//!   - `Connect` and `Disconnect` are `Unsupported`: a `Connect` that decodes
+//!     is refused whatever its auth, and one that does not decode is
+//!     answered the status its refusal names.
+//!
+//! # The queue, and what a full one loses
+//!
+//! Events wait in a ring of `Q`. A `ScanResult` is queued only while the ring
+//! has two free slots, so the last is always the `ScanDone`'s: a scan that
+//! found more than the ring holds loses results and never its end, and a
+//! client that waits for `ScanDone` always gets it. A result that does not fit
+//! is counted (`dropped`) and not queued. The protocol has no field for the
+//! loss: `ScanDone` carries `found`, the networks the radio found, so a client
+//! that received fewer `ScanResult`s than `found` knows how many were lost
+//! between the radio and it, whether in this queue or in the radio's own list.
+//! A `Scan` begins only with room for one result and the `ScanDone`, so a
+//! scan's events never need a slot another has taken.
+
+import wlanproto.{Frame, Network, StationStatus, Ssid, WlanBody, WlanEvent, WlanRequest,
+                  WlanState, WlanStatus, BSSID_BYTES}
+
+/// What the core needs of the radio.
+public trait Radio {
+    /// Starts a scan: whether the radio did. The results and the end of the
+    /// scan are the process's to give the core (`Core.scan_result`,
+    /// `Core.scan_done`).
+    func scan_start(&var self) -> Bool
+}
+
+/// A reply made, in the body the caller gave.
+public struct Answered {
+    /// The reply's length.
+    public len: UInt,
+    /// The event the reply carries, which `undeliver` puts back.
+    public event: WlanEvent?,
+}
+
+/// What a request comes to.
+public enum Served {
+    /// Answered: the reply is in the body.
+    case Now(answer: Answered),
+    /// Kept: the process holds the obligation, a `WaitEvent`'s.
+    case Held,
+}
+
+public struct Core<const Q: Int> {
+    queue: [WlanEvent; Q],
+    head: Int,
+    count: Int,
+    scan_on: Bool,
+    wait_held: Bool,
+    lost: UInt32,
+}
+
+extension Core<Q> {
+    public static func new() -> Core<Q> {
+        assert(Q >= 2, "the queue holds a result and the end of a scan")
+        Core<Q>(queue: [WlanEvent.ScanDone(0); Q], head: 0, count: 0,
+                scan_on: false, wait_held: false, lost: 0)
+    }
+
+    /// The events queued.
+    public func queued(&self) -> Int { self.count }
+
+    /// How many results the ring has refused for want of room, since `new`.
+    public func dropped(&self) -> UInt32 { self.lost }
+
+    /// Whether a scan is under way: started, and not yet `scan_done`.
+    public func scanning(&self) -> Bool { self.scan_on }
+
+    /// Whether a `WaitEvent` is held.
+    public func waiting(&self) -> Bool { self.wait_held }
+
+    /// The client gave up the held `WaitEvent`: the next one may be held.
+    public func abandon_wait(&var self) {
+        self.wait_held = false
+    }
+
+    func free(&self) -> Int { Q - self.count }
+
+    func push(&var self, event: WlanEvent) {
+        assert(self.count < Q, "an event is queued only into room")
+        self.queue[(self.head + self.count) % Q] = event
+        self.count = self.count + 1
+    }
+
+    func pop(&var self) -> WlanEvent {
+        assert(self.count > 0, "an event is taken only from a queue that has one")
+        let event = self.queue[self.head]
+        self.head = (self.head + 1) % Q
+        self.count = self.count - 1
+        event
+    }
+
+    /// The radio found a network: queued if the ring keeps room for the
+    /// `ScanDone`, counted as dropped if not.
+    public func scan_result(&var self, network: Network) {
+        assert(self.scan_on, "a result comes only from a scan that was started")
+        if self.free() >= 2 {
+            self.push(WlanEvent.ScanResult(network))
+        } else {
+            self.lost = self.lost &+ 1
+        }
+    }
+
+    /// The radio's scan ended having found `found` networks, which the
+    /// `ScanDone` carries whatever of them were queued.
+    public func scan_done(&var self, found: UInt16) {
+        assert(self.scan_on, "a scan ends only if it was started")
+        self.scan_on = false
+        self.push(WlanEvent.ScanDone(found))
+    }
+
+    /// Decides one request. The reply, when there is one now, is in `body`.
+    public func request<R: Radio>(&var self, radio: &var R, frame: &Frame,
+                                  body: &var WlanBody) -> Served {
+        let request = try frame.request() catch {
+            return Core<Q>.refuse(&var body, error.status())
+        }
+        match request {
+            case Scan -> self.scan_request(&var radio, &var body),
+            case Connect(_, _, _) -> Core<Q>.refuse(&var body, WlanStatus.Unsupported),
+            case Disconnect -> Core<Q>.refuse(&var body, WlanStatus.Unsupported),
+            case Status -> self.status_request(&var body),
+            case WaitEvent -> self.wait_request(&var body),
+        }
+    }
+
+    static func answer(len: UInt, event: WlanEvent?) -> Served {
+        Served.Now(Answered(len: len, event: event))
+    }
+
+    /// A reply of the status alone; `Ok` is the status of nothing else.
+    static func refuse(body: &var WlanBody, status: WlanStatus) -> Served {
+        Core<Q>.answer(body.refuse(status), None)
+    }
+
+    func scan_request<R: Radio>(&var self, radio: &var R,
+                                body: &var WlanBody) -> Served {
+        if self.scan_on || self.free() < 2 {
+            return Core<Q>.refuse(&var body, WlanStatus.Busy)
+        }
+        if not radio.scan_start() {
+            return Core<Q>.refuse(&var body, WlanStatus.Busy)
+        }
+        self.scan_on = true
+        Core<Q>.answer(body.ok(), None)
+    }
+
+    func status_request(&self, body: &var WlanBody) -> Served {
+        let state = if self.scan_on { WlanState.Scanning } else { WlanState.Idle }
+        let status = StationStatus(state: state, bssid: [0; BSSID_BYTES], channel: 0,
+                                   rssi: 0, ssid: Ssid.none())
+        Core<Q>.answer(body.ok_status(&status), None)
+    }
+
+    func wait_request(&var self, body: &var WlanBody) -> Served {
+        if self.wait_held {
+            return Core<Q>.refuse(&var body, WlanStatus.Busy)
+        }
+        if self.count == 0 {
+            self.wait_held = true
+            return Served.Held
+        }
+        let event = self.pop()
+        Core<Q>.answer(body.ok_event(&event), event)
+    }
+
+    /// The held `WaitEvent`'s answer, in `body`, once an event is queued.
+    public func next_answer(&var self, body: &var WlanBody) -> Answered? {
+        if not self.wait_held || self.count == 0 {
+            return None
+        }
+        self.wait_held = false
+        let event = self.pop()
+        let len = body.ok_event(&event)
+        Answered(len: len, event: event)
+    }
+
+    /// A reply that carried an event did not land: the event is the oldest
+    /// again, and the next `WaitEvent` is answered it. Called at once after
+    /// the reply, before the core is used again.
+    public func undeliver(&var self, answered: &Answered) {
+        if let event = answered.event {
+            assert(self.count < Q, "the slot the event left is still free")
+            self.head = (self.head + Q - 1) % Q
+            self.queue[self.head] = event
+            self.count = self.count + 1
+        }
+    }
+}

@@ -1,4 +1,5 @@
-// The radio's Wi-Fi start, scan and stop (`wifi.c`, `scanrun.c`), driven with
+// The radio's Wi-Fi start, scan and stop (`wifi.c`, `scanrun.c`, and `serve.c`
+// for the served radio), driven with
 // the Wi-Fi library and the coexistence library stood in for by functions of
 // this file that write down what they were asked and answer what a group
 // tells them to. It runs inside `radio_phy_test` (`phy_test.c`), whose
@@ -22,6 +23,7 @@
 #include "../../drivers/svc-radio-esp32s3/src/platform.h"
 #include "../../drivers/svc-radio-esp32s3/src/rtos.h"
 #include "../../drivers/svc-radio-esp32s3/src/scan.h"
+#include "../../drivers/svc-radio-esp32s3/src/serve.h"
 #include "../../drivers/svc-radio-esp32s3/src/sys.h"
 #include "../../drivers/svc-radio-esp32s3/src/watchdog.h"
 #include "../../drivers/svc-radio-esp32s3/src/wifi.h"
@@ -334,7 +336,9 @@ int esp_wifi_scan_get_ap_records(uint16_t *number, void *records) {
         } else if (i == 1) {
             fill_record(&r[i], cafe, sizeof cafe, 11, -77, 0, 2);
         } else {
-            fill_record(&r[i], NULL, 0, 1, -90, 6, (uint8_t)(i + 1));
+            // The fourth carries an auth mode no byte holds.
+            fill_record(&r[i], NULL, 0, 1, -90, i == 3 ? 0x103u : 6u,
+                        (uint8_t)(i + 1));
         }
     }
     return 0;
@@ -959,6 +963,205 @@ static void quiet_group(void) {
     end_group("wifi watchdog");
 }
 
+// ---- The served radio ------------------------------------------------------
+
+// Saw's `radio_serve_signal`, which the radio's `main` defines: here it counts.
+static uint32_t signals;
+
+void radio_serve_signal(void) {
+    signals = signals + 1;
+}
+
+static void start_transcript(void) {
+    transcript_len = 0;
+    transcript[0] = '\0';
+    radio_log_set_sink(take_transcript);
+}
+
+static void stop_transcript(void) {
+    radio_log_drain();
+    radio_log_set_sink(NULL);
+}
+
+// A listed network as the accessor writes it.
+static int net_is(uint32_t index, uint8_t channel, int8_t rssi, uint8_t auth,
+                  uint8_t ssid_length, uint8_t last_octet) {
+    uint8_t net[RADIO_SERVE_NET_BYTES];
+    for (uint32_t i = 0; i < sizeof net; i = i + 1) {
+        net[i] = 0xee;
+    }
+    if (radio_serve_net(index, net) != 0) {
+        return 0;
+    }
+    return net[0] == 0x02 && net[5] == last_octet && net[6] == channel &&
+           (int8_t)net[7] == rssi && net[8] == auth && net[9] == ssid_length;
+}
+
+static void serve_group(void) {
+    radio_serve_set_wait(20000000ull);
+
+    // Up, a scan, its results, down.
+    reset_fakes();
+    signals = 0;
+    start_transcript();
+    int begin = radio_serve_begin();
+    radio_log_drain();
+    check("serve: begin is 0 when Wi-Fi is up", begin == 0);
+    check("serve: it runs as board stage B4, under the name wlan",
+          says("radio: B4: wlan begins") &&
+          says("radio: B4 stage 4: the PHY enabled, with a full calibration") &&
+          before("radio: B4 stage 7: Wi-Fi started as a station",
+                 "radio: B4: the station started") &&
+          before("radio: B4: the station started",
+                 "radio: B4 stage 8: serving wlanproto"));
+    check("serve: the station's start event does not signal a scan's end",
+          signals == 0);
+    check("serve: and nothing is polled that is not a scan's end",
+          radio_serve_poll() == 0);
+    post_event(17, NULL, 0);
+    check("serve: an event of another kind signals nothing, and is not a "
+          "scan's end", signals == 0 && radio_serve_poll() == 0);
+
+    int code = radio_serve_scan_start();
+    check("serve: a scan is the library's default one, not blocking",
+          code == 0 && called(L_SCAN_START) && scan_config_given == NULL &&
+              scan_block_given == 0);
+    check("serve: its end signals the serving thread once", signals == 1);
+    check("serve: the poll sees the end once", radio_serve_poll() == 1 &&
+                                                  radio_serve_poll() == 0);
+    check("serve: the end is logged by name",
+          says("radio: event WIFI_EVENT_SCAN_DONE id=1 size=8 "
+               "data=0000000003010000"));
+
+    code = radio_serve_collect();
+    radio_log_drain();
+    check("serve: the results are read", code == 0 && records_in == 3 &&
+                                             radio_serve_found() == 3 &&
+                                             radio_serve_listed() == 3);
+    check("serve: each network as its bytes", net_is(0, 6, -50, 3, 4, 1) &&
+                                                 net_is(1, 11, -77, 0, 5, 2) &&
+                                                 net_is(2, 1, -90, 6, 0, 3));
+    uint8_t net[RADIO_SERVE_NET_BYTES];
+    radio_serve_net(0, net);
+    check("serve: the SSID follows, zero past its length",
+          net[10] == 'H' && net[13] == 'e' && net[14] == 0 && net[41] == 0);
+    radio_serve_net(1, net);
+    check("serve: an SSID's bytes are kept as they are",
+          net[10] == 'c' && net[13] == 0xc3 && net[14] == 0xa9 && net[15] == 0);
+    check("serve: an index past the list is refused",
+          radio_serve_net(3, net) == 1);
+    check("serve: the radio's own line is the count",
+          says("radio: B4 scan done: 3 networks"));
+    check("serve: no name and no address is on the console",
+          !says("Home") && !says("caf") && !says("02:00:00") &&
+              !says("ssid") && !says("bssid"));
+
+    // A second scan: the events are signalled again.
+    code = radio_serve_scan_start();
+    check("serve: a second scan signals again", code == 0 && signals == 2 &&
+                                                   radio_serve_poll() == 1);
+
+    // An auth mode past a byte is the byte's top.
+    scan_count = 4;
+    code = radio_serve_scan_start();
+    check("serve: a scan of four", code == 0 && radio_serve_poll() == 1);
+    code = radio_serve_collect();
+    radio_log_drain();
+    check("serve: an auth mode that does not fit a byte is 255",
+          code == 0 && radio_serve_listed() == 4 &&
+              net_is(3, 1, -90, 255, 0, 4) && net_is(2, 1, -90, 6, 0, 3));
+    scan_count = 3;
+
+    // More networks than the radio lists.
+    scan_count = 45;
+    code = radio_serve_scan_start();
+    check("serve: a scan that finds more", code == 0 && radio_serve_poll() == 1);
+    code = radio_serve_collect();
+    radio_log_drain();
+    check("serve: lists the most it keeps and says how many it found",
+          code == 0 && radio_serve_found() == 45 && radio_serve_listed() == 40 &&
+              records_in == 40 && radio_serve_net(39, net) == 0 &&
+              radio_serve_net(40, net) == 1);
+    check("serve: and says how many were left out",
+          says("radio: B4: 5 networks were not listed") &&
+              says("radio: B4 scan done: 45 networks"));
+    scan_count = 3;
+
+    // A scan the library did not start has no end to signal.
+    post_scan_done = 0;
+    uint32_t before_signals = signals;
+    code = radio_serve_scan_start();
+    check("serve: a scan with no end event signals nothing",
+          code == 0 && signals == before_signals && radio_serve_poll() == 0);
+    post_scan_done = 1;
+
+    // The library refuses a scan, and then its results.
+    fail_id = L_SCAN_START;
+    code = radio_serve_scan_start();
+    check("serve: a scan the library refuses is its code", code == 0x100 + L_SCAN_START);
+    fail_id = 0;
+    code = radio_serve_scan_start();
+    check("serve: the poll before it", code == 0 && radio_serve_poll() == 1);
+    fail_id = L_AP_RECORDS;
+    code = radio_serve_collect();
+    radio_log_drain();
+    check("serve: results the library refuses are its code, and none are listed",
+          code == 0x100 + L_AP_RECORDS && radio_serve_found() == 0 &&
+              radio_serve_listed() == 0 && radio_serve_net(0, net) == 1);
+    check("serve: and the radio says so",
+          says("radio: B4: the scan's results were refused: 0x10e"));
+    fail_id = 0;
+
+    // Down: the hook is dropped, so a late scan's end signals nothing.
+    int result = radio_serve_end(0);
+    radio_log_drain();
+    check("serve: a served run that ended well is 0", result == 0);
+    check("serve: Wi-Fi is stopped, then the reports as stages 10 to 13",
+          before("radio: B4 stage 9: Wi-Fi stopped",
+                 "radio: wifi: esp_wifi_stop -> 0") &&
+          before("radio: B4 stage 10: the arenas' high-water marks",
+                 "radio: B4 stage 12: the frames heap") &&
+          before("radio: B4 stage 12: the frames heap",
+                 "radio: B4 stage 13: the PHY disabled"));
+    check("serve: the last line", says("radio: B4: done, 0 rom words differ, "
+                                       "result 0"));
+    uint32_t after_end = signals;
+    post_event(RADIO_WIFI_EVENT_SCAN_DONE, NULL, 0);
+    check("serve: after the end a scan's end signals nothing", signals == after_end);
+    stop_transcript();
+
+    // The station does not start: the run is the refusal's code, and ends.
+    reset_fakes();
+    fail_id = L_START;
+    start_transcript();
+    begin = radio_serve_begin();
+    result = radio_serve_end(begin);
+    radio_log_drain();
+    check("serve: a start the library refuses is result 2",
+          begin == 2 && result == 2 &&
+              says("radio: B4: Wi-Fi did not start: 0x10b") &&
+              !says("radio: B4 stage 8: serving wlanproto"));
+    stop_transcript();
+
+    // The start's event never comes.
+    reset_fakes();
+    post_start = 0;
+    start_transcript();
+    signals = 0;
+    begin = radio_serve_begin();
+    result = radio_serve_end(begin);
+    radio_log_drain();
+    check("serve: a station that never reports its start is result 3",
+          begin == 3 && result == 3 &&
+              says("radio: B4: no station start event in 20 ms") &&
+              !says("radio: B4 stage 8: serving wlanproto"));
+    check("serve: and a run that did not serve hooks nothing", signals == 0);
+    stop_transcript();
+
+    radio_serve_set_wait(0);
+    end_group("wifi serve");
+}
+
 int32_t radio_wifi_test(void) {
     up_group();
     scan_start_group();
@@ -966,6 +1169,7 @@ int32_t radio_wifi_test(void) {
     guard_group();
     run_group();
     quiet_group();
+    serve_group();
     stall_group();
     check("sections: no kernel call was made inside one by the up, scan, down "
           "and run groups", radio_section_traps() == 0);

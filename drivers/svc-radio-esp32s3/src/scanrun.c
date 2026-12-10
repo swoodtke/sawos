@@ -164,7 +164,7 @@ static int scan(void) {
 
 // Stage 12: how much of each heap the libraries and the adapter took, and
 // whether a frame buffer came from the frames heap (`RADIO_BUFFER_SIZE`).
-static void report_frames(void) {
+void radio_scan_report_frames(void) {
     radio_stage(BOARD, 12, "the frames heap");
     struct radio_arena_stats internal;
     struct radio_arena_stats frames;
@@ -226,7 +226,7 @@ int radio_scan_run(void) {
     radio_log_drain();
 
     uint32_t next = radio_bringup_report(BOARD, 10);
-    report_frames();
+    radio_scan_report_frames();
     radio_stage(BOARD, next + 1, "the PHY disabled");
     // The PHY's modem flag is a flag, not a count (phy.c): Wi-Fi's start set
     // it again over the one stage 4 set, and Wi-Fi's stop cleared it and

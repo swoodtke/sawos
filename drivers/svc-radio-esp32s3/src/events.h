@@ -48,6 +48,12 @@ void radio_event_init(void);
 int32_t radio_wifi_event_post(const char *base, int32_t id, void *data,
                               size_t size, uint32_t ticks);
 
+// Have `notify` called, on the posting thread and outside the queue's section,
+// after each `WIFI_EVENT_SCAN_DONE` is queued (NULL for none). The radio's
+// serving loop parks on a kernel object, not on the drain's semaphore, and
+// this is how a scan's end reaches it.
+void radio_event_set_scan_notify(void (*notify)(void));
+
 // Take the oldest event: 1 and `*out` written, or 0 when none is waiting.
 int radio_event_take(struct radio_event *out);
 

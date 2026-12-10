@@ -1,0 +1,87 @@
+// The bounded queue: results past the room that leaves the ScanDone a slot
+// are dropped and counted, the ScanDone is never lost and carries the count
+// the radio found, and a Scan is refused while the queue could not hold a
+// result and its end.
+
+import wlanproto.{WlanEvent, WlanStatus}
+import wlanserve.bench.{Bench, sample}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func overflow() {
+    var b = Bench<4>.working()
+    let s = b.post_scan()
+    b.pump()
+    var c: UInt8 = 1
+    while c <= 5 {
+        b.radio_result(sample(c, -40))
+        c = c + 1
+    }
+    b.radio_done(7)
+    check(b.status_only(s, WlanStatus.Ok), "the Scan was Ok")
+    check(b.core.queued() == 4, "the queue is full: three results and the end")
+    check(b.core.dropped() == 2, "two results were dropped and counted")
+
+    let w0 = b.post_wait()
+    let w1 = b.post_wait()
+    let w2 = b.post_wait()
+    let w3 = b.post_wait()
+    b.pump()
+    check(b.event_of(w0) == WlanEvent.ScanResult(sample(1, -40)), "the first result is kept")
+    check(b.event_of(w1) == WlanEvent.ScanResult(sample(2, -40)), "the second")
+    check(b.event_of(w2) == WlanEvent.ScanResult(sample(3, -40)), "the third")
+    check(b.event_of(w3) == WlanEvent.ScanDone(7), "the end is kept, with the count found")
+}
+
+func scan_needs_room() {
+    var b = Bench<4>.working()
+    let _ = b.post_scan()
+    b.pump()
+    b.radio_result(sample(1, -40))
+    b.radio_result(sample(2, -40))
+    b.radio_done(2)
+    check(b.core.queued() == 3, "three events wait")
+
+    // One slot is free, which holds a result or the end and not both.
+    let busy = b.post_scan()
+    b.pump()
+    check(b.status_only(busy, WlanStatus.Busy), "a Scan with no room for a result and its end is Busy")
+    check(b.radio.asked == 1, "the radio was not asked")
+    check(not b.core.scanning(), "and no scan is under way")
+
+    let w = b.post_wait()
+    b.pump()
+    check(b.answered(w), "an event is taken")
+    let ok = b.post_scan()
+    b.pump()
+    check(b.status_only(ok, WlanStatus.Ok), "with two slots free a Scan starts")
+}
+
+func done_survives_a_full_queue() {
+    // Whatever a scan finds, its end is queued: the results stop at the
+    // slot before the last.
+    var b = Bench<2>.working()
+    let _ = b.post_scan()
+    b.pump()
+    b.radio_result(sample(1, -40))
+    b.radio_result(sample(2, -40))
+    b.radio_result(sample(3, -40))
+    b.radio_done(3)
+    check(b.core.dropped() == 2, "of three results the queue of two kept one place for the end")
+    let w0 = b.post_wait()
+    let w1 = b.post_wait()
+    b.pump()
+    check(b.event_of(w0) == WlanEvent.ScanResult(sample(1, -40)), "the one result")
+    check(b.event_of(w1) == WlanEvent.ScanDone(3), "and the end")
+}
+
+func main() {
+    overflow()
+    scan_needs_room()
+    done_survives_a_full_queue()
+}
