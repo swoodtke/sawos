@@ -1148,9 +1148,15 @@ static void timers(void) {
     // A one-shot fires on the timer thread with its argument, after at least
     // its delay.
     w_timer_setfn(timer_a, (void *)fire_a, (void *)0x1234);
+    // The arm and the read of the count share one section, which the timer
+    // thread cannot enter, so no delay of the host lets it fire between.
+    void *arm_mux = w_spin_create();
+    uint32_t arm_level = w_int_disable(arm_mux);
     uint64_t t0 = radio_now_ns();
     w_timer_arm(timer_a, 20, 0);
-    check("timer: it has not fired as it is armed", fires_a == 0);
+    uint32_t fires_at_arm = fires_a;
+    w_int_restore(arm_mux, arm_level);
+    check("timer: it has not fired as it is armed", fires_at_arm == 0);
     w_sem_take(tsem, FOREVER);
     uint64_t waited = radio_now_ns() - t0;
     check("timer: it fired once", fires_a == 1);

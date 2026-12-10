@@ -884,6 +884,16 @@ uint32_t radio_sem_count(struct radio_sem *sem) {
     return count;
 }
 
+uint32_t radio_sem_waiting(struct radio_sem *sem) {
+    radio_cs_enter();
+    uint32_t waiting = 0;
+    for (struct radio_thread *t = sem->waiting.head; t != NULL; t = t->link) {
+        waiting = waiting + 1;
+    }
+    radio_cs_leave();
+    return waiting;
+}
+
 struct radio_sem *radio_thread_sem(void) {
     struct radio_thread *self = radio_self();
     if (self->own_sem == NULL) {

@@ -228,6 +228,21 @@ int esp_wifi_set_mode(int mode) {
     return answer(L_MODE);
 }
 
+static void release_the_start(void);
+
+static void arm_when_parked(void *arg) {
+    (void)arg;
+    // The trace leaves out one thread's calls, the watchdog's, so this wait is
+    // a timed take of a semaphore nobody gives, which the dump may show.
+    struct radio_sem *never = radio_sem_create(1, 0);
+    while (radio_sem_waiting(block_sem) == 0) {
+        (void)radio_sem_take(never, 10000000ull);
+    }
+    radio_sem_delete(never);
+    radio_watchdog_set(250000000ull, release_the_start);
+    radio_task_delete(NULL);
+}
+
 int esp_wifi_start(void) {
     int code = answer(L_START);
     if (start_blocks) {
@@ -238,6 +253,12 @@ int esp_wifi_start(void) {
         for (uint32_t i = 0; i < 70; i = i + 1) {
             radio_trace("filler", 0, i);
         }
+        // The watchdog's short limit is set once the thread is parked, by a
+        // thread above it that waits on the park and not on the clock, so a
+        // host that stalls earlier in the run cannot make the watchdog dump
+        // before the start has blocked.
+        (void)radio_task_create(RADIO_OWNER_WIFI, arm_when_parked, "arm", 4096,
+                                NULL, RADIO_WIFI_HIGH_PRIO, NULL, 0);
         radio_sem_take(block_sem, RADIO_FOREVER);
     }
     if (code != 0) {
@@ -900,7 +921,6 @@ static void stall_group(void) {
     block_sem = radio_sem_create(1, 0);
     reset_fakes();
     start_blocks = 1;
-    radio_watchdog_set(250000000ull, release_the_start);
     int result = run_scan();
     radio_watchdog_set(0, NULL);
     check("stall: a start that never returns is dumped once",

@@ -1,29 +1,34 @@
 // The spin of `sampler-spin` on a core it shares with a thread of a higher
-// level, for the stall sampler (`prof = "sampler"`). The waker's Timer fires
-// every tick's length; each fire wakes it above the spinner, it does a
-// trivial thing and waits again. The spinner is switched away from at every
-// wake, so it holds no unbroken run, yet it is found at nearly every tick of a
-// window, and the sampler reports it with its PC.
+// level, for the stall sampler (`prof = "sampler"`). The spinner signals an
+// Event at every look at its count; each signal wakes the waker above it, which
+// does a trivial thing and waits again. The spinner is switched away from at
+// every wake, so it holds no unbroken run, yet it is found at nearly every tick
+// of a window, and the sampler reports it with its PC.
 //
 // Neither side's end is the clock's: the spinner ends on its process's
 // `interrupts` column, as `sampler-spin`'s does, and the waker on a word the
-// spinner sets, seen at the Timer's next fire.
+// spinner sets and signals. The waker is woken by an Event and not a Timer, so
+// the only interrupts the process takes are ticks (a Timer's own interrupts
+// land apart from the tick's and would count in the column), and 250 of them
+// hold a whole sampler window.
 
-import sos.{Priority, SosStatus}
+import sos.{Event, Priority, SosStatus, Waiter}
 import sosmain
 
 /// Ticks the spin waits for: past two of the sampler's one-second windows
 /// (`TICK_PERIOD_US` is 10 ms), and then some.
 static TICKS: UInt64 = 250
 
-/// The waker's period, one tick's length.
-static PERIOD_NS: UInt64 = 10_000_000
-
 /// Work between two looks at the count, long against the look.
 static BURN: UInt = 2_000_000
 
 unsafe static var SINK: UInt = 0
 unsafe static var DONE: UInt = 0
+
+/// The spinner's Event and the waker's Waiter holding it, which live in
+/// `main`'s frame.
+unsafe static var EVENT_AT: UInt = 0
+unsafe static var WAITER_AT: UInt = 0
 
 static STACK_WORDS: Int = 1024
 unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
@@ -41,6 +46,12 @@ func finish() unsafe {
     DONE = 1
 }
 
+/// Wake the waker.
+func poke() unsafe {
+    let event = EVENT_AT as UnsafePointer<Event>
+    let _ = event[0].signal(bits: 1)
+}
+
 @export("sampler_shared_here")
 func spin_here() unsafe {
     while true {
@@ -51,6 +62,7 @@ func spin_here() unsafe {
             n = n + 1
         }
         SINK = x
+        poke()
         let seen = try sosmain.context().process().stats() catch {
             return
         }
@@ -60,20 +72,12 @@ func spin_here() unsafe {
     }
 }
 
-/// Wake on each fire of the Timer until the spinner is done.
-func waker(arg: UInt) sync -> UInt {
-    let clock = try sosmain.context().system().clock_get() catch { return 1 }
-    let waiter = try sosmain.context().process().waiter_create() catch {
-        return 2
-    }
-    let timer = try clock.timer_create() catch { return 3 }
-    try waiter.add(&timer, 1) catch { return 4 }
-    try timer.arm(after_ns: PERIOD_NS, interval_ns: PERIOD_NS) catch {
-        return 5
-    }
+/// Wake on each signal of the Event until the spinner is done.
+func waker(arg: UInt) unsafe sync -> UInt {
+    let waiter = WAITER_AT as UnsafePointer<Waiter>
     var wakes: UInt = 0
     while not done() {
-        let _ = try waiter.wait() catch { return 6 }
+        let _ = try waiter[0].wait() catch { return 6 }
         wakes = wakes + 1
     }
     if wakes == 0 {
@@ -82,13 +86,19 @@ func waker(arg: UInt) sync -> UInt {
     0
 }
 
-func main() -> Result<Void, SosStatus> {
+func main() unsafe -> Result<Void, SosStatus> {
     print("SOS sampler: spin begins")
+    var event = try sosmain.context().process().event_create()
+    var waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(&event, 1)
+    EVENT_AT = ((&var event) as UnsafePointer<Event>) as UInt
+    WAITER_AT = ((&var waiter) as UnsafePointer<Waiter>) as UInt
     let w = try sosmain.context().process().thread_create(run: waker, arg: 0,
                                                           stack_top: top())
     try w.start(band: Priority.High)
     spin_here()
     finish()
+    poke()
     let code = try w.join()
     print("SOS sampler: spin ends, waker={}", code)
     return

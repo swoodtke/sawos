@@ -337,6 +337,9 @@ void radio_sem_delete(struct radio_sem *sem);
 int radio_sem_take(struct radio_sem *sem, uint64_t timeout_ns);
 int radio_sem_give(struct radio_sem *sem);
 uint32_t radio_sem_count(struct radio_sem *sem);
+// The threads parked on `sem`, which a thread that waits on another's park
+// reads instead of the clock.
+uint32_t radio_sem_waiting(struct radio_sem *sem);
 
 // A recursive mutex over `sos.Lock`: the holder is raised to the level of the
 // threads waiting for it. Unlocking a mutex the caller does not hold fails.
