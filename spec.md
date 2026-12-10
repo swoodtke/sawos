@@ -5348,7 +5348,8 @@ counters in its body's row until a create reuses the body.
 - **A stack that ran past its bottom faults the process.** The loader plants
   a guard, 256 words of `0xCA9A21E5` (1 KiB), in the lowest words of the
   stack grant (the first thread's stack, which is the destination's top
-  `ROOT_STACK_LEN` bytes) when it places an image, root's or a child's. At
+  `ROOT_STACK_LEN` bytes, less the hardware guard below) when it places an
+  image, root's or a child's. At
   the head of every trap, interrupts included, the kernel reads sixteen of
   its words, spread over it, from the running thread's process, and the
   panic op, and a process's exit (`ProcessOp.Exit` or its last thread's
@@ -5364,14 +5365,41 @@ counters in its body's row until a create reuses the body.
   use only at the cost of the fault. Another thread's stack, which the
   process's runtime takes from its arena, is not covered: the kernel does
   not know its bottom.
+
+  **On a tier that isolates the hardware holds the bottom first.** The
+  destination's top `ROOT_STACK_LEN` bytes are the stack grant and, below it,
+  one page (`STACK_GUARD_BYTES`, 4 KiB) that the loader grants in no row: a
+  page the translation tables of arm64 leave unmapped, and bytes no PMP
+  region of riscv32 covers. A store, load or fetch of the first thread's
+  stack there is the hardware's denial, and the kernel, which reads the
+  fault's address, ends the process with `FaultReason.StackOverflow` as the
+  band does, at the first byte past the stack's bottom and not at a later
+  trap; its line, `SOS: process fault: stack overflow process=N`, then
+  carries ` tval=` and the address, which lies in the guard, then the
+  registers every fault line carries (` ra=`, ` sp=`, ` caller=` as the HAL
+  gives them). The hardware
+  guard is checked first: the trap's own address decides before the band is
+  read, since the frames that reached it have written the band on their way.
+  A frame of a kilobyte or two cannot step over a page. The guard is address
+  space and not memory in the process's use, but it is bytes of the
+  destination: the stack length the HAL states (`ROOT_STACK_LEN`) includes it,
+  so a process's usable stack is the same 16 KiB on every profile and its
+  region is a page longer on the isolated ones (the image builder takes the
+  length from the HAL, and a segment may not reach the guard). The flat
+  profile and the Xtensa boards cannot deny an access, have no guard page
+  (`prot_isolated()` is false and the guard is no bytes), and keep the band as
+  their only detection; on every profile the band stays as the backstop for
+  an overflow the hardware's guard does not see, a stack the kernel does not
+  know, and the tiers' exit and panic checks.
 - **The first thread's stack is measured.** As the loader places an image it
-  also fills the stack grant above the guard with a paint word
+  also fills the stack grant above the guard band with a paint word
   (`kcore.stackdepth.STACK_PAINT`), one pass over the stack at load. As a
   process ends, whatever the end (exit, fault, kill), the teardown scans up
   from the top of the guard for the first word that is not the paint, and the
   peak is the bytes from there to the stack's top. The teardown line is
   reported as the `stack=N/L` field of the peak line (§2.9), `L` being
-  `ROOT_STACK_LEN`, the stack of every process on every board. A stack that
+  the stack grant's length, `ROOT_STACK_LEN` less the guard below it, the
+  same on every board. A stack that
   ran into the guard reads as nearly all of `L`. Only the first thread's
   stack is measured: the stacks a process's own threads take from its arena
   are not painted. A word the program wrote with the paint's own value reads

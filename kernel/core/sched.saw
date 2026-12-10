@@ -123,8 +123,9 @@ import kcore.waitables.{
     waiters,
 }
 import kcore.process.{DOOM_PENDING, UNSTARTED_PENDING, clear_domain, doomed,
-                      load_domain, refresh_domain, set_doom, stack_canary_broken,
-                      stack_measured, stack_peak_of}
+                      in_stack_guard, load_domain, refresh_domain, set_doom,
+                      stack_canary_broken, stack_measured, stack_peak_of,
+                      stack_usable_len}
 
 import kcore.irq.{has_external_wake_source, idle_poll}
 
@@ -1209,7 +1210,7 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     // The stack is read before anything of the process is taken apart, and
     // before its body goes back.
     if body != NO_BODY && stack_measured(p) {
-        counts.stack_len = hal.ROOT_STACK_LEN
+        counts.stack_len = stack_usable_len()
         counts.stack_peak = stack_peak_of(p)
     }
 
@@ -2081,6 +2082,70 @@ func report_fault(p: ProcessIndex, reason: FaultReason) unsafe {
     uart.write_str("\n")
 }
 
+/// Does a fault with the HAL's `tag` carry the address it was taken at? The
+/// three access faults do, on every architecture's cause decode; a decode of
+/// another cause leaves its address register meaning something else.
+func names_an_address(tag: String) -> Bool {
+    match tag {
+        case "store-access-fault" -> true,
+        case "load-access-fault" -> true,
+        case "instruction-access-fault" -> true,
+        case _ -> false,
+    }
+}
+
+/// The registers every hardware fault line ends with: the faulting thread's
+/// return-address register and stack pointer (`ra=`, `sp=`) and, where the HAL
+/// decodes one, the PC of the call a windowed thread's return address names
+/// (`caller=`). The guard's own fault line shares them.
+func write_fault_registers(frame_addr: UInt, cause: UInt, text_hint: UInt) unsafe {
+    let uart = console()
+    uart.write_str(" ra=")
+    uart.write_hex(hal.trap_ra(frame_addr))
+    uart.write_str(" sp=")
+    uart.write_hex(hal.trap_sp(frame_addr))
+    let caller = hal.trap_caller(frame_addr, cause, text_hint)
+    if caller != 0 {
+        uart.write_str(" caller=")
+        uart.write_hex(caller)
+    }
+}
+
+/// Is the trap with `cause` and `tval` an access the hardware denied inside
+/// `p`'s stack guard? `fault_trap` ends such a process as its stack overflow.
+public(package) func guard_hit(p: ProcessIndex, cause: UInt, tval: UInt) unsafe -> Bool {
+    if hal.is_interrupt(cause) || hal.is_syscall(cause) {
+        return false
+    }
+    names_an_address(hal.cause_tag(cause)) && in_stack_guard(p, tval)
+}
+
+/// End process `p` for an access inside its stack's guard: the fault
+/// `StackOverflow`, with the faulting address on the line. The ending is
+/// `fault_process`'s, so the status word and the death record read as the
+/// sampled guard's do.
+func fault_stack_guard(p: ProcessIndex, tval: UInt, frame_addr: UInt,
+                       cause: UInt, text_hint: UInt) unsafe -> Never {
+    end_begins(p, ProcessStatusKind.Faulted,
+               (FaultReason.StackOverflow as UInt8) as UInt,
+               ExitCode.ProcessFault as UInt)
+    record_cause(p, DeathCause.Fault)
+    if death_line(p) {
+        let uart = console()
+        uart.write_str("SOS: process fault: ")
+        uart.write_str(FaultReason.StackOverflow.describe())
+        uart.write_str(" process=")
+        uart.write_hex(p as UInt)
+        uart.write_str(" tval=")
+        uart.write_hex(tval)
+        write_fault_registers(frame_addr, cause, text_hint)
+        uart.write_str("\n")
+    }
+    end_process(p, ProcessStatusKind.Faulted,
+                (FaultReason.StackOverflow as UInt8) as UInt,
+                ExitCode.ProcessFault as UInt)
+}
+
 /// The same termination, reached from a hardware fault rather than a syscall
 /// (spec §8: a thread fault kills its process). The harness reads the report's
 /// wording and shape, so keep them; which process it was is in the teardown
@@ -2108,6 +2173,12 @@ public(package) func fault_trap(tag: String, cause: UInt, epc: UInt, tval: UInt,
     } else {
         0
     }
+    // A store, load or fetch the hardware denied inside the stack's guard is
+    // the process's stack overflow, named as the sampled guard names it
+    // (spec §8), at its first byte and not at a later trap.
+    if p != NO_PROCESS && names_an_address(tag) && in_stack_guard(p, tval) {
+        fault_stack_guard(p, tval, frame_addr, cause, text_hint)
+    }
     if p == NO_PROCESS {
         console_stop()
     } else {
@@ -2129,15 +2200,7 @@ public(package) func fault_trap(tag: String, cause: UInt, epc: UInt, tval: UInt,
         uart.write_hex(epc)
         uart.write_str(" tval=")
         uart.write_hex(tval)
-        uart.write_str(" ra=")
-        uart.write_hex(hal.trap_ra(frame_addr))
-        uart.write_str(" sp=")
-        uart.write_hex(hal.trap_sp(frame_addr))
-        let caller = hal.trap_caller(frame_addr, cause, text_hint)
-        if caller != 0 {
-            uart.write_str(" caller=")
-            uart.write_hex(caller)
-        }
+        write_fault_registers(frame_addr, cause, text_hint)
         uart.write_str("\n")
     }
     if p != NO_PROCESS {

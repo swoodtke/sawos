@@ -28,7 +28,8 @@ import kcore.limits.{MAX_GRANT_ROWS, MemoryIndex, NO_MEMORY, ProcessIndex,
                      ROOT_PROCESS, SYSTEM_LEVELS}
 import kcore.threads.{band_level, with_band_level}
 import kcore.process.{claim_root, load_domain, record_grant, start_process,
-                      plant_stack_canary, paint_stack}
+                      plant_stack_canary, paint_stack, record_stack_guard,
+                      stack_guard_len, STACK_GUARD_BYTES}
 import kcore.pslot.{processes, body_of}
 import kcore.areas.{install_image_slabs}
 
@@ -75,13 +76,17 @@ public(package) struct LoadRegion {
     public(package) link_base: UInt,
 }
 
-// The stack grant is a destination's top `ROOT_STACK_LEN` bytes, and a child's
+// The stack is a destination's top `ROOT_STACK_LEN` bytes, and a child's
 // destination has its top on the grain (`process_create` refuses one that
 // does not), so the grant begins on the grain only if its length is whole
 // grains. Every HAL publishes both numbers, so one assert here holds each
-// profile's pair.
+// profile's pair. On a tier that isolates the length includes the stack's
+// guard (`STACK_GUARD_BYTES`), which lies at its bottom, and no segment may
+// reach it.
 static_assert((hal.ROOT_STACK_LEN % hal.PROT_GRAIN) == 0,
               "the stack grant must be a whole number of protection grains")
+static_assert(hal.ROOT_STACK_LEN > STACK_GUARD_BYTES,
+              "the stack must be longer than its guard")
 
 extension LoadRegion {
     /// The virtual top: the link base plus the destination's own length.
@@ -679,11 +684,17 @@ public(package) func place_image(p: ProcessIndex, img_base: UInt, table: &ImageT
 
     // The stack is the kernel's grant, not the image's. Its two ranges sit at
     // their own ends of the destination: the user sees the top of the linked
-    // region, the bytes are the top of the frames.
-    record_grant(p, dest.link_top() - dest.stack_len, dest.link_top(),
-                 dest.top - dest.stack_len,
+    // region, the bytes are the top of the frames. On a tier that isolates
+    // the grant is the stack length less the guard, and the guard's bytes
+    // below it are in no row: the hardware denies them, and a fault there is
+    // the process's stack overflow (`in_stack_guard`).
+    let gap = stack_guard_len()
+    let usable = dest.stack_len - gap
+    record_grant(p, dest.link_top() - usable, dest.link_top(),
+                 dest.top - usable,
                  (SegFlag.Read as UInt8) | (SegFlag.Write as UInt8), false,
                  region)
+    record_stack_guard(p, if gap == 0 { 0 } else { dest.link_top() - dest.stack_len })
 
     // Every row so far is the image's, and no row is recorded before them.
     let b = body_of(p)
@@ -693,7 +704,7 @@ public(package) func place_image(p: ProcessIndex, img_base: UInt, table: &ImageT
 
     // The word the stack's overflow would write first, where the kernel can
     // read it at every trap (`stack_canary_broken`).
-    plant_stack_canary(p, hal.phys_to_virt(dest.top - dest.stack_len))
+    plant_stack_canary(p, hal.phys_to_virt(dest.top - usable))
     // The rest of the stack is painted for the scan at the process's end.
     paint_stack(p)
 }

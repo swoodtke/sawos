@@ -718,6 +718,43 @@ public static STACK_CANARY_TRAP_STRIDE: UInt = 16
 /// Bytes in a guard word.
 static CANARY_WORD_BYTES: UInt = 4
 
+/// The stack's hardware guard on a tier that isolates: the bytes below the
+/// stack grant that no row covers, so a store or a fetch there is the
+/// hardware's denial. A whole page, since a frame of a kilobyte or two
+/// cannot step over it. The HAL's `ROOT_STACK_LEN` includes it: a stack of
+/// this length has the guard at its bottom and the grant above it. On a tier
+/// that does not isolate there is nothing to deny with, and the guard is no
+/// bytes.
+public static STACK_GUARD_BYTES: UInt = 4096
+
+static_assert((STACK_GUARD_BYTES % hal.PROT_GRAIN) == 0,
+              "the stack guard must be a whole number of protection grains")
+
+/// The bytes of guard this build's stacks have under the grant.
+public(package) func stack_guard_len() -> UInt {
+    if hal.prot_isolated() { STACK_GUARD_BYTES } else { 0 }
+}
+
+/// The bytes of the first thread's stack grant: the HAL's stack length less
+/// the hardware guard below it. The band, the paint and the scan lie in it.
+public(package) func stack_usable_len() -> UInt {
+    hal.ROOT_STACK_LEN - stack_guard_len()
+}
+
+/// Record that the first thread's stack of `p` has its guard at the user
+/// address `at`, `stack_guard_len()` bytes long.
+public(package) func record_stack_guard(p: ProcessIndex, at: UInt) unsafe {
+    processes().at(body_of(p)).guard_at = at
+}
+
+/// Does a hardware fault at `addr` lie in the stack guard of `p`? Only a
+/// fault that names an address can: the caller asks only of a data or
+/// instruction access fault.
+public(package) func in_stack_guard(p: ProcessIndex, addr: UInt) unsafe -> Bool {
+    let at = processes().at(body_of(p)).guard_at
+    at != 0 && addr >= at && addr - at < stack_guard_len()
+}
+
 /// Plant the guard at `at`, the address the kernel reads the bottom of `p`'s
 /// stack grant at, and record it on `p`'s body.
 public(package) func plant_stack_canary(p: ProcessIndex, at: UInt) unsafe {
@@ -733,10 +770,10 @@ public(package) func plant_stack_canary(p: ProcessIndex, at: UInt) unsafe {
 /// planted, with `kcore.stackdepth.STACK_PAINT`, so the scan at the process's
 /// end (`stack_peak_of`) can tell what the first thread's stack reached. It is
 /// one pass over the stack, made once as the image is placed. The stack's top
-/// is the guard's address plus `hal.ROOT_STACK_LEN`.
+/// is the band's address plus `stack_usable_len()`.
 public(package) func paint_stack(p: ProcessIndex) unsafe {
     let at = processes().at(body_of(p)).canary_at
-    paint(at + STACK_CANARY_WORDS * CANARY_WORD_BYTES, at + hal.ROOT_STACK_LEN)
+    paint(at + STACK_CANARY_WORDS * CANARY_WORD_BYTES, at + stack_usable_len())
 }
 
 /// The bytes of `p`'s first thread's stack that were written, from the top of
@@ -748,7 +785,7 @@ public(package) func stack_peak_of(p: ProcessIndex) unsafe -> UInt {
     if at == 0 {
         return 0
     }
-    used(at + STACK_CANARY_WORDS * CANARY_WORD_BYTES, at + hal.ROOT_STACK_LEN)
+    used(at + STACK_CANARY_WORDS * CANARY_WORD_BYTES, at + stack_usable_len())
 }
 
 /// Whether the stack grant of `p` is painted and measured: the loader placed

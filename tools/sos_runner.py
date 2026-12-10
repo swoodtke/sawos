@@ -1662,6 +1662,14 @@ QEMU_TIMEOUT_S = 10
 TIER_ISOLATED = "isolated"
 TIER_FLAT = "flat"
 
+# The stack at the top of a process's region: `STACK_LEN`, the stack proper,
+# on a board that cannot deny an access; on an isolated board the length the
+# HAL states (`ROOT_STACK_LEN`) is longer by the guard below the stack, bytes
+# that lie in no row (`kcore.process.STACK_GUARD_BYTES`).
+STACK_LEN = 0x4000
+STACK_GUARD_BYTES = 0x1000
+ISOLATED_STACK_LEN = STACK_LEN + STACK_GUARD_BYTES
+
 # The full suite runs on riscv32 and arm64, the 32-bit and the 64-bit target.
 # The other platforms run a smoke: the cases named for them here (the flat
 # profile's below, and the ESP32-S3's, the R8's and the ESP32's in
@@ -2140,6 +2148,9 @@ ARCHES = [
         # Root's region, mirroring `hal.ROOT_LOAD_BASE` and `ROOT_REGION_TOP`:
         # what root's package is linked for (`_process_placement`).
         "root_region": (0x80200000, 0x40000),
+        # The stack at a region's top, mirroring `hal.ROOT_STACK_LEN`: the
+        # stack proper and the guard below it.
+        "stack_len": ISOLATED_STACK_LEN,
         # Where a child process's memory is. The build assigns this destination
         # range: the kernel never knows it, the region table publishes it as an
         # ordinary free-RAM row, and root learns it as a capability. It is one
@@ -2222,6 +2233,8 @@ ARCHES = [
         # addresses coincide.
         "root_entry": 0x40200000,
         "root_region": (0x40200000, 0x40000),
+        # Mirroring `hal.ROOT_STACK_LEN`: the stack proper and its guard page.
+        "stack_len": ISOLATED_STACK_LEN,
         # A child's destination frames: physical, and not an address any
         # program sees (the kernel translates, and a child links at
         # `root_entry`). One region above root's, as on riscv32. The build's
@@ -2528,8 +2541,8 @@ def _child_region_len(arch):
 
 
 # The stack at the top of every process's region, mirroring each HAL's
-# `ROOT_STACK_LEN`.
-STACK_LEN = 0x4000
+# `ROOT_STACK_LEN` (an arch entry's `stack_len` where it differs; the
+# constants are defined with `TIER_ISOLATED`).
 
 # A test image's flash slots are the runner's, as its regions are: child i's is
 # the i-th slot of `TEST_SLOT_LEN` bytes from the base of the board's slot
@@ -2562,7 +2575,8 @@ def _process_placement(arch, role):
         index = int(role[len("child"):].split("-")[0])
         length = _child_region_len(arch)
         base = arch["child_region_base"] + index * length
-    placement = {"region": {"base": base, "len": length}, "stack": STACK_LEN}
+    placement = {"region": {"base": base, "len": length},
+                 "stack": arch.get("stack_len", STACK_LEN)}
     if "slots" in arch:
         if index is None:
             slot_base, slot_len = arch["root_slot"]
@@ -3037,6 +3051,15 @@ def arch_dirs(arch):
     }
 
 
+def _guard_page(arch, width):
+    """The digits of the page of the first child's stack guard (see
+    `expectations`'s `guard_page`)."""
+    link = arch["root_entry"] if width == 16 else arch.get("child_region_base", 0)
+    top = link + _child_region_len(arch)
+    low = top - arch.get("stack_len", STACK_LEN)
+    return f"{low:0{width}x}"[:-3]
+
+
 def expectations(arch):
     """The per-architecture substitutions a case's expected output is written in.
 
@@ -3134,6 +3157,13 @@ def expectations(arch):
         "board_child_handles": str(arch.get("board_child_handles", 28)),
         "board_mappings_word": f"0x{arch.get('board_mappings', 0):0{width}x}",
         "board_exit_status": str(0x10000 | arch.get("board_mappings", 0)),
+        # The first child's stack guard, as the page its fault's address
+        # lies in: the hex digits above the page offset, which follow `0x`
+        # (`stack_guard`). The child sees its region at the board's one link
+        # base where an image is translated, and at its destination where
+        # not; the guard is the bytes under the stack grant, which the HAL's
+        # `ROOT_STACK_LEN` ends the stack's length with.
+        "guard_page": _guard_page(arch, width),
         "zero": f"0x{0:0{width}x}",
         "one": f"0x{1:0{width}x}",
         "two": f"0x{2:0{width}x}",
@@ -3487,6 +3517,63 @@ _WIFI_ENV = {"SAWOS_WIFI_SSID": _WIFI_SSID,
 
 # `tests/stock-wifi` under the stock root: root starts it with its System
 # handle and nothing else.
+# What `stack_guard` expects, and each of its mutants holds the same, which
+# must be red: the child's first store into the guard ends it with the named
+# fault and the address (`{guard_page}` is the page it lies in), and the
+# hardware's own line, which a fault the kernel did not name prints, is never
+# written.
+_STACK_GUARD_OUT = [
+    "{banner}",
+    "SOS: boot regions={two}",
+    "SOS lifecycle: boot regions tag0=0 tag1=1",
+    "SOS lifecycle: created",
+    "SOS lifecycle: started",
+    "SOS: process fault: stack overflow process={one} tval=0x{guard_page}",
+    "SOS: process teardown handles={zero} threads={one} "
+    "events={zero} waiters={zero} interrupts={zero} "
+    "timers={zero} process={one}",
+    "SOS lifecycle: root survived child status=131089",
+    "SOS lifecycle: done",
+]
+
+
+def _stack_guard_mutants():
+    """The cases that hold `stack_guard`'s expectations to a kernel with one
+    slip each, red when the expectations see it (`mutate`, `expect_red`):
+
+    - `stack_guard_mutant_mapped`: the guard is granted with the stack (a
+      page mapped on arm64, the gap covered by the region on riscv32), so
+      the overrun is no fault of the hardware's and the sampled band names
+      it later, without an address.
+    - `stack_guard_mutant_unnamed`: the hardware denies the access and the
+      kernel does not name it, so the process ends with the plain access
+      fault.
+    """
+    base = {"tier": TIER_ISOLATED,
+            "tier_reason": "the hardware guard is a denial of access, which "
+                           "the flat tier disclaims",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": PROCESS_LIFECYCLE_PKG,
+            "children": [CHILD_STACK_OVERFLOW_PKG],
+            "expect_out": _STACK_GUARD_OUT,
+            "expect_absent": ["SOS: fault "],
+            "expect_red": True,
+            "expect_clean_exit": True}
+    return [
+        dict(base, name="stack_guard_mutant_mapped",
+             red_by=["SOS: process fault: stack overflow process={one}\\n"],
+             mutate=[("loader.saw",
+                      "let usable = dest.stack_len - gap",
+                      "let usable = dest.stack_len")]),
+        dict(base, name="stack_guard_mutant_unnamed",
+             red_by=["SOS: fault "],
+             mutate=[("sched.saw",
+                      "names_an_address(tag) && in_stack_guard(p, tval) {",
+                      "names_an_address(tag) && in_stack_guard(p, tval) "
+                      "&& false {")]),
+    ]
+
+
 _STOCK_WIFI = {
     "arches": ["riscv32"],
     "src": os.path.join(KERNEL_DIR, "main.saw"),
@@ -8824,6 +8911,29 @@ TEST_CASES = [
         "expect_out": ["{banner}", "SOS: fault "],
         "expect_regex": [r"SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ "
                          r"tval=0x[0-9a-f]+" + FAULT_REGS + r"\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The hardware guard under a child's stack (spec §8): the bytes below
+        # the stack grant lie in no row, so the first store that runs past the
+        # bottom is the hardware's denial, and the kernel names it `stack
+        # overflow` from the address, which the line carries and which lies in
+        # the guard's page (`{guard_page}`). The same child as
+        # `stack_overflow`; on a flat board the sampled guard band is what
+        # ends it, and here the band is never reached.
+        "name": "stack_guard",
+        "tier": TIER_ISOLATED,
+        "tier_reason": "the hardware guard is a denial of access, which the "
+                       "flat tier disclaims; its sampled guard band is "
+                       "`stack_overflow`",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": PROCESS_LIFECYCLE_PKG,
+        "children": [CHILD_STACK_OVERFLOW_PKG],
+        "expect_out": _STACK_GUARD_OUT,
+        "expect_absent": ["SOS: fault "],
+        # The line carries the registers every fault line does.
+        "expect_regex": [r"stack overflow process=\S+ tval=0x[0-9a-f]+"
+                         + FAULT_REGS + r"\n"],
         "expect_clean_exit": True,
     },
     {
@@ -16004,6 +16114,7 @@ TEST_CASES = [
     },
     *_stock_wifi_cases(),
     *_radio_cred_cases(),
+    *_stack_guard_mutants(),
     {
         # The money shot on riscv32. Read the transcript as an order:
         #
@@ -24217,12 +24328,54 @@ def _gate_profile(arch, clang, lld, blade, build=None):
     return path
 
 
-def _kernel_object(arch, src):
+def _case_kernel_key(case):
+    """What names the kernel a case boots: its entry's path, or for a mutant
+    case (`mutate`) the entry's path and the case's name, since its kernel is
+    compiled from a changed copy of the core."""
+    if case.get("mutate"):
+        return f"{case['src']}#{case['name']}"
+    return case["src"]
+
+
+def _kernel_object(arch, key):
     """Where one kernel entry's object goes: a path of its own per profile and
-    entry, since two compiles must never write one output."""
+    entry (`key` is `_case_kernel_key`'s), since two compiles must never write
+    one output."""
+    src, _, mutant = key.partition("#")
     rel = os.path.relpath(src, REPO_ROOT)
     stem = os.path.splitext(rel)[0].replace(os.sep, "-")
+    if mutant:
+        stem = f"{stem}-mutant-{mutant}"
     return os.path.join(arch_dirs(arch)["build"], "kernels", f"{stem}.o")
+
+
+def _mutant_profile(arch, profile, case):
+    """A copy of `profile`, in the case's own directory, whose `kcore` is a
+    copy of the core with the case's `mutate` edits made: a list of
+    (file under `kernel/core`, text, replacement), each text found once. A
+    mutant case holds the same expectations as the case it mutates and must
+    be red (`expect_red`), which proves the expectations see the change."""
+    base = os.path.join(arch_dirs(arch)["build"], "mutants", case["name"])
+    shutil.rmtree(base, ignore_errors=True)
+    core = os.path.join(base, "core")
+    shutil.copytree(CORE_DIR, core)
+    for rel, old, new in case["mutate"]:
+        path = os.path.join(core, rel)
+        with open(path) as f:
+            text = f.read()
+        if text.count(old) != 1:
+            raise ToolError(f"mutant {case['name']}: {rel} holds "
+                            f"{text.count(old)} copies of {old!r}, not one")
+        with open(path, "w") as f:
+            f.write(text.replace(old, new))
+    with open(profile) as f:
+        description = json.load(f)
+    description["module_paths"] = [
+        f"kcore={core}" if m.startswith("kcore=") else m
+        for m in description["module_paths"]]
+    out = os.path.join(base, "sosimage.profile.json")
+    _write_json(out, description)
+    return out
 
 
 def _build_kernels(builder, profile, arch, cases, jobs):
@@ -24233,16 +24386,23 @@ def _build_kernels(builder, profile, arch, cases, jobs):
     is reported by each case that boots it, with the builder's message.
     """
     entries = []
+    by_key = {}
     for case in cases:
-        if case["src"] not in entries:
-            entries.append(case["src"])
+        key = _case_kernel_key(case) if "name" in case else case["src"]
+        if key not in entries:
+            entries.append(key)
+            by_key[key] = case
 
-    def compile_entry(src):
-        out = _kernel_object(arch, src)
+    def compile_entry(key):
+        src = key.partition("#")[0]
+        out = _kernel_object(arch, key)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         try:
             with _unit("kernel compiles"):
-                _run_sosimage(builder, ["kernel", profile, src, out])
+                use = profile
+                if "#" in key:
+                    use = _mutant_profile(arch, profile, by_key[key])
+                _run_sosimage(builder, ["kernel", use, src, out])
             return None
         except ToolError as e:
             return e
@@ -24299,7 +24459,7 @@ def _link_image(builder, profile, case, arch, output, flash=None,
     Any other payload the caller writes is `payload`, the assembly's text,
     written there as `payload.S`.
     """
-    kernel_obj = _kernel_object(arch, case["src"])
+    kernel_obj = _kernel_object(arch, _case_kernel_key(case))
     board_limits = None
     if case.get("limits") == BOARD_LIMITS:
         board_limits = _board_defaults(builder, arch, kernel_obj)
@@ -25698,7 +25858,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             elif builder is None:
                 elf = _build_elf(case, arch, shared_objs, lld, clang)
             else:
-                failure = kernel_failures[case["src"]]
+                failure = kernel_failures[_case_kernel_key(case)]
                 if failure is not None:
                     raise failure
                 elf = os.path.join(dirs["build"], f"{name}.elf")
@@ -25751,6 +25911,20 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             return (False, f"{CROSS} {name}  "
                            f"({'network start-up' if case.get('net') else 'QEMU start'})",
                     [f"    {line}" for line in str(e).splitlines()])
+        if case.get("expect_red"):
+            # A mutant: the kernel was changed (`mutate`), and the
+            # expectations, the clean case's, must see it.
+            if ok:
+                return (False, f"{CROSS} {name}  (the mutant passed: the "
+                               f"expectations do not see its change)", frames)
+            # And red for the reason the mutant was made for: `red_by`
+            # lists text the transcript the judge refused must hold.
+            fmt = expectations(arch)
+            for text in case.get("red_by", ()):
+                if text.format(**fmt) not in reason:
+                    return (False, f"{CROSS} {name}  (red, but not by "
+                                   f"{text!r}: {reason[:200]})", frames)
+            return True, f"{CHECK} {name}  (red, as it must be)", frames
         if ok:
             return True, f"{CHECK} {name}", frames + _stack_peak_lines(case, out)
         return False, f"{CROSS} {name}  ({reason})", frames

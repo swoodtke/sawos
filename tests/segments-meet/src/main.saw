@@ -72,9 +72,11 @@ static RW: UInt32 = MapAccess.Read | MapAccess.Write
 static DEST_LEN: UInt = 0x1_0000
 static IMAGE_LEN: UInt = 0x1000
 
-/// The kernel's stack grant at a destination's top (`hal.ROOT_STACK_LEN`),
-/// the same on every profile here.
+/// The kernel's stack grant at a destination's top, the same on every
+/// profile here, and below it, on a tier that isolates, the page of guard
+/// that no row covers (`hal.ROOT_STACK_LEN` is the two).
 static STACK_LEN: UInt = 0x4000
+static GUARD_LEN: UInt = 0x1000
 
 /// The sosimg format as `imgformat` lays it out: a 24-byte header and a
 /// 24-byte record per segment, little-endian.
@@ -114,6 +116,8 @@ struct Target {
     link: UInt,
     grain: UInt,
     arch: UInt32,
+    /// The stack's length with its guard, which no segment reaches into.
+    stack: UInt,
 }
 
 @export("_start")
@@ -141,7 +145,7 @@ func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
     let image = try pool.allocate(len: IMAGE_LEN)
     let view = try proc.map(memory: &image, access: RW)
     let at = try view.base()
-    let target = try target_of(&proc, &dest)
+    let target = try target_of(&system, &proc, &dest)
     let g = target.grain
 
     try expect(&system, &image, &dest, at, &target,
@@ -195,7 +199,7 @@ func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
     try empty_refused(&system, &image, &dest, at, &target, target.link - g,
                       "no bytes below the destination: BadImage")
     try empty_refused(&system, &image, &dest, at, &target,
-                      target.link + DEST_LEN - STACK_LEN + g,
+                      target.link + DEST_LEN - target.stack + g,
                       "no bytes above the room below the stack: BadImage")
     try part_filled_grain(&system, &image, &dest, at, &target)
     print("SOS segmeet: a stack top at a part-filled grain's end: {}\n",
@@ -235,14 +239,20 @@ func none() -> Seg {
 /// canonical base. On riscv32 an image links where its destination is,
 /// learned through a mapping of root's own that is gone again by the time
 /// this returns: a mapping takes its memory's own address there.
-func target_of(proc: &Process, dest: &Memory) -> Result<Target, SosStatus> {
+func target_of(system: &System, proc: &Process,
+               dest: &Memory) -> Result<Target, SosStatus> {
+    let stack = match try system.tier() {
+        case Isolated -> STACK_LEN + GUARD_LEN,
+        case Flat -> STACK_LEN,
+    }
     if sizeof<UInt>() == 8 {
-        return Target(link: ARM64_LINK_BASE, grain: 0x1000, arch: ARCH_ARM64)
+        return Target(link: ARM64_LINK_BASE, grain: 0x1000, arch: ARCH_ARM64,
+                      stack: stack)
     }
     let view = try proc.map(memory: &dest, access: RW)
     let base = try view.base()
     try view.unmap()
-    return Target(link: base, grain: 4, arch: ARCH_RISCV32)
+    return Target(link: base, grain: 4, arch: ARCH_RISCV32, stack: stack)
 }
 
 /// Write the image of `count` segments (`a`, `b`, then `c`) at `at`, create a
