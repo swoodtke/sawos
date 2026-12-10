@@ -25441,18 +25441,21 @@ def _check(case, arch, status, out, timed_out):
                            f"the calling function, {low:#x}..{high:#x} "
                            f"(got {out!r})")
     # A `sampler_pc_in` case holds every stall sampler line's `pc` to the
-    # address range of the function the process spins in, which the build
-    # read out of the process's ELF (`_sampler_pc_range`).
+    # address ranges of the function the process spins in and of what its
+    # loop calls, which the build read out of the process's ELF
+    # (`_sampler_pc_range`).
     if case.get("sampler_range"):
-        low, high = case["sampler_range"]
+        ranges = case["sampler_range"]
         pcs = [int(m.group(1), 16) for m in _SAMPLER_LINE.finditer(hay)]
         if not pcs:
             return False, (f"no sampler line to hold to the spin "
                            f"(got {out!r})")
         for pc in pcs:
-            if not low <= pc < high:
+            if not any(low <= pc < high for low, high in ranges):
+                spans = ", ".join(f"{low:#x}..{high:#x}"
+                                  for low, high in ranges)
                 return False, (f"a sampler line's pc {pc:#x} lies outside "
-                               f"the spin, {low:#x}..{high:#x} "
+                               f"the spin and what it calls, {spans} "
                                f"(got {out!r})")
     # A case may say how the console ends: the transcript, trailing whitespace
     # aside, must end with this text. It asserts that nothing was written after
@@ -26348,16 +26351,33 @@ def _check_case_symbols(case, elf):
                             f"containing {text!r}: {', '.join(found)}")
 
 
+# The functions the sampler cases' spin loop calls to read its process's
+# interrupt count, as the ELF names them: the boot context, the memset of the
+# stats record and the stats syscall with its stub. (The failure paths end the
+# process and are not a place a line can come from.)
+SAMPLER_SPIN_CALLS = (
+    "saw sosmain.boot_at()",
+    "saw prologue sosmain.Context.boot_process() receiver shared",
+    "memset",
+    "sos_process_stats",
+    "sos_syscall3",
+)
+
+
 def _sampler_pc_range(case, elf):
-    """The address range of the function a `sampler_pc_in` case spins in,
-    read from the ELF of the package it names, which the image builder wrote
-    beside the image's own."""
+    """The address ranges of the function a `sampler_pc_in` case spins in and
+    of each function its loop calls (`SAMPLER_SPIN_CALLS`), read from the ELF
+    of the package it names, which the image builder wrote beside the image's
+    own. The spin looks at its process's interrupt count between bursts, and
+    a tick that came due in that call is taken at the first instruction after
+    it, so the spin's whole call tree is where a line's `pc` may lie."""
     package, function = case["sampler_pc_in"]
     found = glob.glob(os.path.join(os.path.dirname(elf), "*", f"{package}.elf"))
     if len(found) != 1:
         raise ToolError(f"{case['name']}: expected one {package}.elf beside "
                         f"{elf}, found {found}")
-    return _elf32_function_range(found[0], function)
+    return [_elf32_function_range(found[0], name)
+            for name in (function,) + SAMPLER_SPIN_CALLS]
 
 
 def _elf_function_range(path, name):
