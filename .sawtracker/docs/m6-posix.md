@@ -40,6 +40,8 @@ they named `fsd`.
 >    signal thread, and an atomic pending set re-checked after the mask
 >    store. Case: a two-core toggle-under-kill-storm case with a racy
 >    mutant that must fail. (Section 3.8, unit U16.)
+> 6. **`Cover` rides a host-only channel (t6, revision 2).** `Cover` goes in `nsproto`'s op tables on the mount handle's connection (or a host link made with the mount), never on a namespace connection, so a process holding a namespace connection directly (per-process namespaces later) can't cover names. Hosted `nscore` tests: `Cover` on a namespace connection is refused, and a covered name's `Lookup` answers `EXDEV`; a mutant accepting `Cover` from any connection must fail them. (Section 3.3, unit U4.)
+> 7. **Servers accept only canonical paths (t7, revision 2).** `nscore` refuses any path with a `.`, `..` or empty component (and a trailing `/`) with `EINVAL`, so no server depends on the backend's lexical resolution and none can be walked above its root. Hosted `nscore` tests for each refused shape at a server's root and under a mount point, with a mutant that lets `..` through. (Section 3.3, unit U4.)
 
 Versions this design was checked against (fetched into the designer's scratch
 directory only, to read and to probe-build):
