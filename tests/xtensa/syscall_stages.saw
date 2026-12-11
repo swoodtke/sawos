@@ -1,0 +1,59 @@
+// The kernel of the `syscall_profile` image: `kernel/main.saw`'s entry with
+// the system call stamps turned on (`kcore.prof`, built in by the image's
+// `prof` key), so the clean stop prints each stage of a trivial system call.
+// The program arms the stamps with a call of the core's number.
+
+import kcore.{console, load_root_and_enter, boot_tick_enabled, TICK_PERIOD_US,
+              paint_kernel_stack, random_init, start_cores,
+              enable_sys_stages}
+import hal
+
+@export("kmain")
+func kmain() {
+    // Before anything uses the stack's far end, so the deepest use of the
+    // whole run can be read back (`kcore.stackdepth`).
+    paint_kernel_stack()
+
+    // The CPU clock first: the console and every time the kernel reads run on
+    // the clock this leaves. A HAL whose image keeps the clock it booted with
+    // writes nothing here.
+    hal.clock_init()
+
+    let uart = console()
+    uart.write_str("SOS M1: kernel up on ")
+    uart.write_str(hal.arch_name())
+    uart.write_str("\n")
+
+    // Any RAM the board describes beyond what the boot left usable, brought
+    // up and proven before anything could be loaded into it. It runs after
+    // `clock_init`, whose clock it is brought up for: a clock change after it
+    // would move the RAM's bus with it, so none comes later. A board that
+    // cannot bring up what it describes stops here with a line saying why.
+    hal.memory_init()
+
+    // The generator's boot seed, from the board's source. It precedes the
+    // loader because a board's boot-time source bring-up may use routines
+    // that are reachable only before the loader's first read of the root
+    // image. A board whose source fails runs unseeded with one console line.
+    random_init()
+
+    // The interrupt controller comes up with every line masked. Binding an
+    // Interrupt (`SystemOp.InterruptBind`) unmasks one line and nothing else,
+    // so the controller must already be initialised; masked, nothing is
+    // deliverable until a driver asks.
+    //
+    // The scheduler tick (spec §7) is armed unless the image's boot flags ask
+    // for none (`boot_tick_enabled`). It is not armed here: the loader arms it
+    // as the last step before the first entry to user mode (see
+    // `start_process`). A period of 0 is "no tick".
+    hal.intc_init()
+
+    // The other cores, released once the interrupt controller is up and
+    // before root is loaded: each sets up its own interrupt sources, says it
+    // is up and waits for the kernel lock, which this core holds until root's
+    // first entry to user mode. A board of one core has none.
+    start_cores()
+
+    enable_sys_stages()
+    load_root_and_enter(if boot_tick_enabled() { TICK_PERIOD_US } else { 0 })
+}

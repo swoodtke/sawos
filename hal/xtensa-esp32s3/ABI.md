@@ -3892,6 +3892,23 @@ and `kernel_leave`. The first `TICK_SKIP` records are dropped and the next
 over the kept records that have the first one's stamps. The runner's
 `tick_stages` case builds it (README.md's board stage 8).
 
+**The system call's stamps** are a third set, `sys_stamp` with the `SysStamp`
+points, behind the same `if hal.PROF_STAMPS` and recording nothing until a
+harness kernel calls `enable_sys_stages` (`tests/xtensa/syscall_stages.saw`).
+A record runs from `kernel_enter` to `kernel_leave`'s last line and is opened
+only while the program has the ring armed, by a call of the core's number
+(`CORE_OP`) that a second such call disarms; `sys_confirm`, called once the
+frame's handle and op are known, keeps the record of a thread's own-id call
+(`THREAD_ID_OP`) or a handle query (`INFO_OP`) and drops every other. The stop
+prints one table per distinct run of stamps, each stage's cycles since the
+previous stamp as the first three calls and the minimum, median and maximum of
+the rest; the stage of `Cal` is one stamp's cost. The stamps sit in Saw, so
+the trap path's assembly (the vector, the save with its window spill, the
+restore) is in the stage before `Enter` and the one after `Released`, and
+shows only in the program's own reading of CCOUNT around the call
+(`tests/syscall-profile`, the `syscall_profile` case, built for a board with
+`--emit-flash`).
+
 **The caches' mode.** Every image sets it, first thing in `clock_init`
 (`ICACHE_BYTES`, `ICACHE_WAYS` and `ICACHE_LINE` in `lib.saw`: 32 KiB, 8 ways,
 32-byte lines, the larger of the two sizes ESP-IDF offers). ESP-IDF v5.4.1's

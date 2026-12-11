@@ -291,7 +291,8 @@ import kcore.objects.{
 import kcore.diag.{ExitCode, console, console_claim, console_claimed, console_held_by, console_line,
                    console_refuses_byte, console_return, console_stop,
                    fatal_kernel}
-import kcore.prof.{Stamp, TickStamp, report as report_prof, stamp, tick_stamp}
+import kcore.prof.{Stamp, TickStamp, SysStamp, report as report_prof, stamp,
+                   tick_stamp, sys_stamp, sys_confirm}
 import kcore.stackdepth.{report_stack_peak}
 import kcore.stats.{stats_bump, stats_clear, stats_name, stats_read,
                     stats_pin_raise, stats_pin_lower, stats_region_phys, stats_region_len}
@@ -6494,6 +6495,7 @@ func detach_watcher(watched: WaitableKind, target: Int) unsafe {
 /// go the way of every op, and no kind's table reaches their numbers.
 func dispatch(handle: UInt, op: UInt,
               arg0: UInt, arg1: UInt, arg2: UInt) unsafe -> SyscallResult { if hal.PROF_STAMPS { stamp(Stamp.Dispatch) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Dispatch) }
     let p = calling_process()
     if handle == NO_HANDLE {
         if op == PANIC_OP {
@@ -6506,7 +6508,10 @@ func dispatch(handle: UInt, op: UInt,
             panic_process(p, arg0, arg1)
         }
         if op == THREAD_ID_OP {
-            return op_value(caller_thread_id())
+            if hal.PROF_STAMPS { sys_stamp(SysStamp.OpBegin) }
+            let id = op_value(caller_thread_id())
+            if hal.PROF_STAMPS { sys_stamp(SysStamp.OpEnd) }
+            return id
         }
         if op == LOCK_WAIT_OP {
             return lock_wait(p, arg0)
@@ -6531,6 +6536,7 @@ func dispatch(handle: UInt, op: UInt,
         }
     }
     let entry = lookup_handle(p, handle)
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Looked) }
     if op == RELEASE_OP {
         return release_handle(p, handle, entry)
     }
@@ -6538,7 +6544,10 @@ func dispatch(handle: UInt, op: UInt,
         return mint_sibling(p, entry, arg0)
     }
     if op == INFO_OP {
-        return handle_info(p, entry, arg0)
+        if hal.PROF_STAMPS { sys_stamp(SysStamp.OpBegin) }
+        let info = handle_info(p, entry, arg0)
+        if hal.PROF_STAMPS { sys_stamp(SysStamp.OpEnd) }
+        return info
     }
     match entry.obj_type {
         case Unbound -> fault_process(p, FaultReason.BadHandle),
@@ -6754,6 +6763,7 @@ func count_trap(t: ThreadIndex, kind: TrapKind) unsafe {
 @export("ktrap")
 public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if hal.PROF_STAMPS { stamp(Stamp.Trap) }
     if hal.PROF_STAMPS { tick_stamp(TickStamp.Trap) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Trap) }
     let me = this_core()
     let t = thread_on(me)
     if current_torn_down(t) {
@@ -6774,6 +6784,7 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if
             fault_process(p, FaultReason.StackOverflow)
         }
     }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Guarded) }
     if hal.is_interrupt(cause) {
         count_trap(t, TrapKind.Interrupt)
         if hal.PROF_STAMPS { tick_stamp(TickStamp.Counted) }
@@ -6816,6 +6827,10 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) unsafe -> UInt { if
     // terminates) is counted against the process that made it, and an op that
     // switches to a different process is charged to the one that asked.
     count_trap(t, TrapKind.Syscall)
+    if hal.PROF_STAMPS {
+        sys_confirm(hal.syscall_handle(frame_addr), hal.syscall_op(frame_addr))
+        sys_stamp(SysStamp.Counted)
+    }
     syscall(frame_addr)
 }
 
@@ -6850,6 +6865,7 @@ func syscall(frame_addr: UInt) unsafe -> UInt {
         fault_process(calling_process(), FaultReason.SectionHeld)
     }
     if hal.PROF_STAMPS { stamp(Stamp.Dispatched) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Dispatched) }
     leave(pick_next(frame_addr))
 }
 
@@ -6863,6 +6879,7 @@ func syscall(frame_addr: UInt) unsafe -> UInt {
 /// the thread are resolved here and not taken from the trap's head.
 func leave(frame: UInt) unsafe -> UInt {
     if hal.PROF_STAMPS { tick_stamp(TickStamp.Picked) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Picked) }
     if frame == IDLE_ANSWER {
         return frame
     }
@@ -6874,6 +6891,7 @@ func leave(frame: UInt) unsafe -> UInt {
     let _ = refresh_domain(me)
     stamp_interrupt_latency(t); if hal.PROF_STAMPS { stamp(Stamp.Exit) }
     if hal.PROF_STAMPS { tick_stamp(TickStamp.Left) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Left) }
     frame
 }
 
@@ -6991,10 +7009,13 @@ public func kcore_secondary() unsafe -> Never {
 @export("sos_kernel_enter")
 public func kernel_enter() unsafe {
     if hal.PROF_STAMPS { tick_stamp(TickStamp.Enter); tick_stamp(TickStamp.Cal); tick_stamp(TickStamp.Cal2) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Enter); sys_stamp(SysStamp.Cal); sys_stamp(SysStamp.Cal2) }
     set_running_process(NO_PROCESS)
     if hal.PROF_STAMPS { tick_stamp(TickStamp.Published) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Published) }
     take_kernel_lock()
     if hal.PROF_STAMPS { tick_stamp(TickStamp.Locked) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Locked) }
 }
 
 /// The trap path's last step before it resumes `frame`, the thread this core
@@ -7011,8 +7032,10 @@ public func kernel_leave(frame: UInt) unsafe -> UInt {
     }
     set_running_process(p)
     if hal.PROF_STAMPS { tick_stamp(TickStamp.Unpublished) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Unpublished) }
     give_kernel_lock()
     if hal.PROF_STAMPS { tick_stamp(TickStamp.Released) }
+    if hal.PROF_STAMPS { sys_stamp(SysStamp.Released) }
     frame
 }
 

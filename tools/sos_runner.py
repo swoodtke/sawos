@@ -28860,7 +28860,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         hot = case.get("hot")
         if hot is None and os.path.basename(case.get("src", "")) not in (
                 "main.saw", "stack_peak.saw", "psram_stress.saw",
-                "tick_cost.saw", "tick_stages.saw"):
+                "tick_cost.saw", "tick_stages.saw", "syscall_stages.saw"):
             hot = "none"
         return (case.get("clock", default_clock), case.get("console_stall") or False,
                 bool(case.get("psram_fault")), case.get("board") == "r8",
@@ -34048,6 +34048,42 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                            halt_pass],
             "expect_clean_exit": True,
         },
+        *([{
+            # Where the cycles of one trivial system call go, for a board
+            # (`--emit-flash`, which builds it as `ipc_profile` is built) and
+            # for the emulator, which counts instructions (`icount`): a
+            # program calls the cheapest object-free call, the thread's own
+            # id, and a call that does one handle-table lookup, a handle's
+            # rights, 35 times each, reading the cycle counter around each
+            # (`tests/syscall-profile`), and the harness kernel, built with
+            # the `prof` key on and the system call stamps enabled
+            # (`tests/xtensa/syscall_stages.saw`, `kcore.prof`), stamps the
+            # stages of each call and prints its table at the clean stop.
+            # Both tables are printed for a reader and nothing in them is
+            # asserted. It is not on `S3_SMOKE`, so the smoke builds and
+            # links it and boots it with `--case`.
+            "name": "syscall_profile",
+            "src": os.path.join(board_tests, "syscall_stages.saw"),
+            "image_file": {arch["name"]: "syscall_profile_s3.toml"},
+            "icount": True,
+            "expect_out": ["{banner}",
+                           "SOS sysprof: calls=",
+                           "SOS sysstages: records=",
+                           halt_pass],
+            "expect_clean_exit": True,
+        },
+        {
+            # The shipping kernel at the default `prof` key holds no part of
+            # the stage stamps, whatever the process does: no symbol of
+            # `kcore.prof` is linked.
+            "name": "prof_off_absent",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "prof_off_absent_s3.toml"},
+            "symbols_absent": ["kcore.prof"],
+            "expect_out": ["{banner}", "SOS sampler: spin begins",
+                           "SOS sampler: spin ends"],
+            "expect_clean_exit": True,
+        }] if not esp32 else []),
         {
             # The stock root on a plan of the case's own (`root_plan`), over
             # rows the case names (`devices`): the GPIO block, then timer

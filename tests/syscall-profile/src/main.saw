@@ -1,0 +1,117 @@
+//! The program of the system call profile: it makes the two cheapest calls
+//! there are, `CALLS` times each, reading the cycle counter just before and
+//! just after every call, and prints the cycles a call took as the program sees
+//! it.
+//!
+//!   thread_id   `sos_thread_id`: the calling thread's own number. It names no
+//!               handle (`NO_HANDLE`), the second test of the kernel's dispatch,
+//!               and answers from the thread's slot, so it is the cheapest
+//!               call: no table lookup, no object.
+//!   info        `sos_handle_info` for the rights of a handle the process
+//!               holds: the same trap and the dispatch's one lookup in the
+//!               process's handle table, and a read of the entry.
+//!   empty       the two counter reads with nothing between them, which is the
+//!               cost of reading the counter and storing it, and is in the
+//!               other two.
+//!
+//! The first `COLD` calls of each kind are printed one by one, and the rest as
+//! their minimum, median and maximum. The kernel prints its own table, of the
+//! stages inside the kernel, at the clean stop (`kcore.prof`, which the harness
+//! kernel turns on); it records only the calls between the two calls of the
+//! core's number that arm and disarm it. Nothing is asserted: the numbers are
+//! the part's.
+//!
+//!   SOS sysprof: calls=N cold=C
+//!   SOS sysprof: KIND c0 c1 c2 min med max
+
+import sos.{System, HandleInfo, sos_thread_id, sos_core, sos_handle_info}
+import ipcprofkit.{cycles}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// Calls of each kind, and the ones printed one by one.
+static CALLS: Int = 35
+static COLD: Int = 3
+
+/// The cycles each call of a kind took.
+unsafe static var EMPTY: [UInt32; CALLS] = [0; CALLS]
+unsafe static var THREAD_ID: [UInt32; CALLS] = [0; CALLS]
+unsafe static var INFO: [UInt32; CALLS] = [0; CALLS]
+
+/// The warm calls of the kind being shown, sorted.
+unsafe static var SORTED: [UInt32; CALLS] = [0; CALLS]
+
+/// What the calls answered, kept so none is dropped as dead.
+unsafe static var SINK: UInt = 0
+
+/// Print one kind: its first `COLD` calls, then the minimum, median and
+/// maximum of the others.
+func show(name: String, took: &[UInt32; CALLS]) unsafe {
+    var n = 0
+    var i = COLD
+    while i < CALLS {
+        SORTED[n] = took[i]
+        n += 1
+        i += 1
+    }
+    var a = 1
+    while a < n {
+        let v = SORTED[a]
+        var b = a
+        while b > 0 && SORTED[b - 1] > v {
+            SORTED[b] = SORTED[b - 1]
+            b -= 1
+        }
+        SORTED[b] = v
+        a += 1
+    }
+    print("SOS sysprof: {} {} {} {} {} {} {}", name, took[0], took[1], took[2],
+          SORTED[0], SORTED[n / 2], SORTED[n - 1])
+}
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+
+    // The call of the core's number arms the kernel's stamps, and the one
+    // after the loops disarms them.
+    SINK = sos_core()
+    var i = 0
+    while i < CALLS {
+        let before = cycles()
+        let after = cycles()
+        EMPTY[i] = after &- before
+        i += 1
+    }
+    i = 0
+    while i < CALLS {
+        let before = cycles()
+        SINK = sos_thread_id()
+        let after = cycles()
+        THREAD_ID[i] = after &- before
+        i += 1
+    }
+    var value: UInt = 0
+    i = 0
+    while i < CALLS {
+        let before = cycles()
+        let _ = sos_handle_info(boot_handle, HandleInfo.Rights as UInt,
+                                (&var value) as UnsafePointer<UInt>)
+        let after = cycles()
+        INFO[i] = after &- before
+        i += 1
+    }
+    SINK = sos_core()
+
+    print("SOS sysprof: calls={} cold={}", CALLS, COLD)
+    print("SOS sysprof: kind c0 c1 c2 min med max (cycles)")
+    show("empty", &EMPTY)
+    show("thread_id", &THREAD_ID)
+    show("info", &INFO)
+    let _ = proc.exit(EXIT_OK)
+}
