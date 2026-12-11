@@ -4240,6 +4240,45 @@ _CONSOLE_PRINT_CASES = _console_print_cases(
                   "arm64": f"{name}_arm64.toml"})
 
 
+# What a round trip and a trivial system call cost on arm64, timed in batches
+# by the kernel's monotonic clock (`tests/armprof-client`,
+# `tests/armprof-server`, `tests/armprof-syscall`). Both cases boot on arm64
+# alone and hold each program's lines by their shape, the figures free: they
+# are printed for a reader, and a program that stops early prints the step
+# that failed in their place. The emulator counts instructions
+# (`-icount shift=0`), so the figures a program prints are instructions per
+# call; under a hardware accelerator (`-accel hvf -cpu host`, a command
+# written by hand, which `-icount` excludes) they are time.
+_ARMPROF_CASES = [
+    {
+        "name": "armprof_ipc",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "armprof_ipc_arm64.toml"},
+        "qemu_args": ["-icount", "shift=0,align=off,sleep=off"],
+        "expect_out": ["{banner}"],
+        "expect_regex": [r"SOS armprof: ipc calls=\d+ batches=\d+\n"
+                         r"SOS armprof: ipc cold ps/trip=\d+\n"
+                         r"SOS armprof: ipc ps/trip min=\d+ med=\d+ "
+                         r"max=\d+\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        "name": "armprof_syscall",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "armprof_syscall_arm64.toml"},
+        "qemu_args": ["-icount", "shift=0,align=off,sleep=off"],
+        "expect_out": ["{banner}"],
+        "expect_regex": [r"SOS armprof: syscall calls=\d+ batches=\d+\n"
+                         r"SOS armprof: syscall cold ps/call=\d+\n"
+                         r"SOS armprof: syscall ps/call min=\d+ med=\d+ "
+                         r"max=\d+\n"],
+        "expect_clean_exit": True,
+    },
+]
+
+
 # What the console's watchdog prints, through the debug print, once it has
 # killed a stalled claimant, and the kill's status word: `Killed` with the
 # watchdog's code, `CONSOLE_STALLED` (root/src/main.saw).
@@ -16555,6 +16594,7 @@ TEST_CASES = [
     },
     *_CONSOLE_PRINT_CASES,
     *_CONSOLE_WATCHDOG_CASES,
+    *_ARMPROF_CASES,
     {
         # A UART driver answers a `Read` from bytes it holds, and the reader
         # has dropped its claim (`tests/images/uart_dropped_read*.toml`): the

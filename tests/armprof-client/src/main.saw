@@ -1,0 +1,132 @@
+//! The client of the arm64 profile: it calls the server in batches and prints
+//! what a round trip cost.
+//!
+//! A batch is `BATCH_CALLS` calls between two readings of the kernel's
+//! monotonic clock, so the readings' own cost is spread over the batch.
+//! Batch 0 follows a single call and is the cold one; the others follow
+//! `WARM_CALLS` calls and are summarised as minimum, median and maximum. A
+//! figure is picoseconds per round trip. The figures are printed, not
+//! asserted: they are the machine's, and the emulator's clock follows host time
+//! unless it counts instructions. A failed step prints its name and exits.
+//!
+//!   SOS armprof: ipc calls=N batches=B
+//!   SOS armprof: ipc cold ps/trip=P
+//!   SOS armprof: ipc ps/trip min=A med=B max=C
+
+import sos.{System, BootSet, PIPE_BODY_BYTES}
+import armprofkit.{BATCH_CALLS, BATCHES, WARM_CALLS, REQUEST_LEN}
+
+/// The tag its declaration gives its connection (`process.toml`).
+static TAG_PEER: UInt = 2
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// Yields before the first call, so the server has reached its wait.
+static SETTLE_YIELDS: Int = 3
+
+/// Each batch's picoseconds per call.
+unsafe static var PS: [UInt64; BATCHES] = [0; BATCHES]
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        print("SOS armprof: ipc failed at process")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let clock = try system.clock_get() catch {
+        print("SOS armprof: ipc failed at clock")
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    var set = try BootSet(process: &proc) catch {
+        print("SOS armprof: ipc failed at boot set")
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    guard var record = set.take(TAG_PEER) else {
+        print("SOS armprof: ipc failed at peer")
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    guard let inlet = record.take_inlet() else {
+        print("SOS armprof: ipc failed at inlet")
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let me = try proc.thread_self() catch {
+        print("SOS armprof: ipc failed at thread")
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    var y = 0
+    while y < SETTLE_YIELDS {
+        try me.yield_now() catch {
+            print("SOS armprof: ipc failed at yield")
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        y += 1
+    }
+
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    var b = 0
+    while b < BATCHES {
+        var warm = WARM_CALLS
+        if b == 0 {
+            warm = 1
+        }
+        var w = 0
+        while w < warm {
+            let reply = try inlet.send(body: &body, len: REQUEST_LEN) catch {
+                print("SOS armprof: ipc failed at warm send")
+                let _ = proc.exit(EXIT_FAILED)
+                return
+            }
+            let _ = move reply
+            w += 1
+        }
+        let start = try clock.now() catch {
+            print("SOS armprof: ipc failed at start")
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        var i = 0
+        while i < BATCH_CALLS {
+            let reply = try inlet.send(body: &body, len: REQUEST_LEN) catch {
+                print("SOS armprof: ipc failed at send")
+                let _ = proc.exit(EXIT_FAILED)
+                return
+            }
+            let _ = move reply
+            i += 1
+        }
+        let end = try clock.now() catch {
+            print("SOS armprof: ipc failed at end")
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        PS[b] = ((end - start) * 1000) / (BATCH_CALLS as UInt64)
+        b += 1
+    }
+
+    // The warm batches, sorted.
+    var a = 2
+    while a < BATCHES {
+        let v = PS[a]
+        var j = a
+        while j > 1 && PS[j - 1] > v {
+            PS[j] = PS[j - 1]
+            j -= 1
+        }
+        PS[j] = v
+        a += 1
+    }
+    print("SOS armprof: ipc calls={} batches={}", BATCH_CALLS, BATCHES)
+    print("SOS armprof: ipc cold ps/trip={}", PS[0])
+    print("SOS armprof: ipc ps/trip min={} med={} max={}", PS[1],
+          PS[1 + (BATCHES - 1) / 2], PS[BATCHES - 1])
+    let _ = proc.exit(EXIT_OK)
+}

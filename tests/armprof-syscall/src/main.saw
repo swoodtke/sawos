@@ -1,0 +1,77 @@
+//! The program of the arm64 system call profile: it makes the cheapest call
+//! there is, the thread's own id, in batches between two readings of the
+//! kernel's monotonic clock, and prints what a call cost in picoseconds.
+//!
+//! A batch is `SYSCALLS` calls. Batch 0 is the cold one; the rest are
+//! summarised as minimum, median and maximum. The figures are printed, not
+//! asserted; a failed step prints its name and exits.
+//!
+//!   SOS armprof: syscall calls=N batches=B
+//!   SOS armprof: syscall cold ps/call=P
+//!   SOS armprof: syscall ps/call min=A med=B max=C
+
+import sos.{System, sos_thread_id}
+import armprofkit.{BATCHES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// Calls in one batch: a call is much shorter than a round trip.
+static SYSCALLS: Int = 20000
+
+/// Each batch's picoseconds per call.
+unsafe static var PS: [UInt64; BATCHES] = [0; BATCHES]
+
+/// What the calls answered, kept so none is dropped as dead.
+unsafe static var SINK: UInt = 0
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        print("SOS armprof: syscall failed at process")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let clock = try system.clock_get() catch {
+        print("SOS armprof: syscall failed at clock")
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    var b = 0
+    while b < BATCHES {
+        let start = try clock.now() catch {
+            print("SOS armprof: syscall failed at start")
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        var i = 0
+        while i < SYSCALLS {
+            SINK = sos_thread_id()
+            i += 1
+        }
+        let end = try clock.now() catch {
+            print("SOS armprof: syscall failed at end")
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        PS[b] = ((end - start) * 1000) / (SYSCALLS as UInt64)
+        b += 1
+    }
+    var a = 2
+    while a < BATCHES {
+        let v = PS[a]
+        var j = a
+        while j > 1 && PS[j - 1] > v {
+            PS[j] = PS[j - 1]
+            j -= 1
+        }
+        PS[j] = v
+        a += 1
+    }
+    print("SOS armprof: syscall calls={} batches={}", SYSCALLS, BATCHES)
+    print("SOS armprof: syscall cold ps/call={}", PS[0])
+    print("SOS armprof: syscall ps/call min={} med={} max={}", PS[1],
+          PS[1 + (BATCHES - 1) / 2], PS[BATCHES - 1])
+    let _ = proc.exit(EXIT_OK)
+}
