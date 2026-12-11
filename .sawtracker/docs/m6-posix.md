@@ -1,16 +1,45 @@
 # M6: a POSIX-lite userspace on arm64 (toybox and a real shell)
 
-> **Review findings accepted by the lead (Dec 11), to be carried into the unit briefs:**
-> 1. **Execute bit enforced by fsd, not the parent (t1).** `fsd` refuses `Image` for a file without an execute bit (or a description not opened `O_EXEC`); `procd` relies on that. Case: spawn through an `O_RDONLY` connection on a mode-644 file is `EACCES`.
-> 2. **Image cache keyed by a write generation (t2).** `fsd` keeps a per-vnode write generation, bumped on every `Write` and `Truncate`, which no client can set; the cached `Memory` is dropped when it moves. Case: write, spawn, rewrite, restore the mtime with `utimens`, spawn again; the new code runs.
-> 3. **Signal exits can't collide with `_exit` (t3).** The backend's `_exit` and `exit` mask the code with `0xff` before `ProcessOp.Exit`, so only the signal thread produces 256 and up (or a status form `_exit` can't produce, if the exit code allows). Case: `_exit(258)` reports exited 2.
-> 4. **Signal state the signal thread reads is atomic (t5).** One atomic word per signal for the disposition kind (default, ignore, caught) and one atomic word for the blocked set of the 64 real signals, stored with release in `sigaction` and `sigprocmask` and loaded with acquire in the signal thread; the full `struct sigaction` stays the main thread's. The pending set is atomic too, and the main thread re-checks pending after the mask store. Case on two cores: a `sigaction`/`sigprocmask` toggle loop under a `kill` storm, no ignored signal kills and no unblocked signal stays pending, paired with a racy mutant.
-> 5. **From the authority check (t4):** §6.5 names `procd` as part of the POSIX trusted base. `procd` releases a child-mode pid reservation when the reserving process dies without `SpawnGo` or `Zombie` (killed mid-vfork), with a case.
+Design for the owner's review, revision 2. Nothing here is built; nothing in
+the tree was changed. Section 8 lists the questions that need a ruling, each
+with a recommendation.
 
+This revision adopts the owner's namespace architecture: a root namespace
+server, `namespaced`, into which namespace servers (imagefs, tmpfs, devfs,
+later others) are mounted, with opens forwarded down the chain with the
+mounted prefix stripped, and servers that host mounts of their own (ttyd on
+devfs). It replaces revision 1's single file server `fsd`. Sections 0, 1, 3,
+5, 6, 7 and 8 changed; Sections 2, 4 and the appendices changed only where
+they named `fsd`.
 
-Design for the owner's review. Nothing here is built; nothing in the tree was
-changed. Section 8 lists the questions that need a ruling, each with a
-recommendation.
+> **Review findings accepted by the lead (Dec 11), carried into the unit
+> briefs.** Each is now placed with the server it belongs to:
+> 1. **The execute bit is enforced by the file's server, not the parent
+>    (t1).** imagefs and tmpfs refuse `Image` for a file without an execute
+>    bit, or through a description not opened `O_EXEC`; `procd` relies on
+>    that. Case: a spawn through an `O_RDONLY` connection on a mode-644
+>    tmpfs file is `EACCES`. (Section 3.3, units U7 and U8.)
+> 2. **The image cache is keyed by a write generation (t2).** tmpfs keeps a
+>    per-vnode write generation, bumped on every `Write` and `Truncate`,
+>    which no client can set, and drops a cached `Memory` when it moves.
+>    imagefs's files never change, so its cache is keyed by file alone.
+>    Case: write a program to `/tmp`, spawn it, rewrite it, restore the
+>    mtime with `utimens`, spawn again; the new code runs. (Section 3.3,
+>    units U7 and U8.)
+> 3. **Signal exits cannot collide with `_exit` (t3).** The backend's
+>    `_exit` and `exit` mask the code with `0xff` before `ProcessOp.Exit`,
+>    so only the signal thread produces codes of 256 and up. Case:
+>    `_exit(258)` reports exited 2. (Sections 3.6 and 3.8, unit U16.)
+> 4. **`procd` is part of the POSIX trusted base (t4)** (Section 6.5). It
+>    releases a child-mode pid reservation when the reserving process dies
+>    without `SpawnGo` or `Zombie` (killed mid-vfork), with a case.
+>    (Section 3.6, units U11 and U12.)
+> 5. **The signal state the signal thread reads is atomic (t5).** One atomic
+>    word per signal for its disposition kind, one atomic blocked set,
+>    release stores in `sigaction` and `sigprocmask`, acquire loads in the
+>    signal thread, and an atomic pending set re-checked after the mask
+>    store. Case: a two-core toggle-under-kill-storm case with a racy
+>    mutant that must fail. (Section 3.8, unit U16.)
 
 Versions this design was checked against (fetched into the designer's scratch
 directory only, to read and to probe-build):
@@ -24,9 +53,9 @@ directory only, to read and to probe-build):
 
 A POSIX program on SOS is one ordinary process image: the program (toybox),
 musl, and a Saw backend underneath musl, linked statically at
-`hal.USER_IMAGE_BASE` and stored as an sosimg in a read-only archive. POSIX
-lives in that backend and in three new userspace servers. No new kernel call
-is needed; the kernel changes are raised limits on arm64.
+`hal.USER_IMAGE_BASE` and stored as an sosimg in a read-only image archive.
+POSIX lives in that backend and in userspace servers. No new kernel call is
+needed; the kernel changes are raised limits on arm64.
 
 - **The musl boundary is musl's own syscall layer.** musl reaches the kernel
   through six arm64 files that hold an `svc` (Section 2). The vendored musl
@@ -39,39 +68,52 @@ is needed; the kernel changes are raised limits on arm64.
   reaches **80 distinct syscall numbers**. M6 implements about 55 of them and
   gives the rest designed refusals that musl and toybox already fall back
   from.
-- **Three servers.** `fsd` serves the namespace: the read-only archive,
-  a tmpfs, POSIX pipes and the small `/dev` nodes, through one protocol,
-  `fileproto`. `ttyd` is the terminal: a line discipline over the existing
-  UART driver, minimal termios, Ctrl-C. `procd` is the process server: POSIX
-  pids, `posix_spawn`, exec, `waitpid`, `kill`, signal routing. It holds
-  `SystemRight.ProcessCreate`, delegated by root.
+- **The namespace is a chain of mounts.** Every POSIX process holds a
+  connection to `namespaced`, the root namespace server, which holds nothing
+  but mounts: imagefs (the read-only archive) at `/`, tmpfs at `/tmp`, devfs
+  at `/dev`. Every namespace server speaks one protocol, `nsproto`, and may
+  host mounts of its own: ttyd is mounted on devfs. An open walks the chain
+  by longest mounted prefix, each hop stripping its prefix and **forwarding
+  the client's reply obligation**, so the last server answers the client
+  directly with a connection of its own. Only lookups walk the chain; reads,
+  writes and closes go straight to the server that holds the file.
 - **An open file is a kernel pipe connection.** Every open file description
-  is its own connection to the server that serves it. An fd is a handle;
+  is its own connection to the server that holds it. An fd is a handle;
   inheritance is `give`; sharing an offset across processes is sharing a
   connection; `close` is releasing a handle, and the server learns the last
   close from the peer-gone level. Small data rides the 128-byte message body;
-  bulk data crosses a per-process I/O window (shared memory) registered once
-  with each server.
+  bulk data crosses a per-process I/O window registered once with each server
+  that moves bulk data.
+- **Mounting is a capability.** A mount handle is a connection to a host
+  server bound to one mount point. The boot plan makes M6's mounts and hands
+  ttyd its handle on devfs; no server can mount where it holds no handle.
+- **Pipes are not paths**, so they leave the namespace: a small pipe service,
+  `piped`, serves POSIX pipes through the same file ops.
+- **`procd`** is the process server: POSIX pids, `posix_spawn`, exec,
+  `waitpid`, `kill`, signal routing. It holds `SystemRight.ProcessCreate`,
+  delegated by root. **`ttyd`** is the terminal: a line discipline over the
+  existing UART driver, minimal termios, Ctrl-C.
 - **No fork.** `posix_spawn` and `vfork` both become one backend mechanism,
   "child mode": the process records fd, cwd and signal changes in a shadow
   state until `execve` or `_exit`, then asks `procd` to spawn. `vfork`
   returns twice through a small register-saving assembly file. toybox's
   no-MMU path (`TOYBOX_FORCE_NOMMU`) is exactly vfork-then-exec.
 - **Signals** go through `procd` to a per-process signal pipe, drained by a
-  small floor-only signal thread in the backend. Default actions end the
-  process at once; caught signals run at syscall boundaries, and a blocked
-  call is interrupted through the kernel's existing wakeable parks
-  (`THREAD_WAKE_OP`), which gives `EINTR` with no new kernel op. `SIGKILL` is
-  `ProcessOp.Kill`.
+  small floor-only signal thread in the backend, which reads the signal
+  state through atomics. Default actions end the process at once; caught
+  signals run at syscall boundaries, and a blocked call is interrupted
+  through the kernel's existing wakeable parks (`THREAD_WAKE_OP`), which
+  gives `EINTR` with no new kernel op. `SIGKILL` is `ProcessOp.Kill`.
 - **Kernel changes** are policy numbers on arm64: a 64 MiB user window
   instead of 4 MiB, 64 process bodies instead of 16, 64 grant rows per
   process instead of 16, a larger kernel region and board RAM, and longer
-  handle tables (Section 5).
+  handle tables (Section 5). Raising the message body from 128 to 248 bytes,
+  which doubles the longest path a lookup carries, is a question.
 - **Build.** musl and toybox are vendored Blade packages compiled by the
   clang `sawc tools` names, with the generated headers committed. One gap
   needs a ruling: aarch64's `long double` needs 15 binary128 soft-float
   helpers that neither musl nor sawc's std provides.
-- **Thirteen units**, in dependency order, three of them parallel from the
+- **Seventeen units**, in dependency order, four of them parallel from the
   start (Section 7). The first transcript is a shell session on the arm64
   QEMU board: prompt, `ls /bin`, `echo hi | cat`, a file written to `/tmp`
   and read back, a pipeline, exit statuses and Ctrl-C (Section 6.6).
@@ -83,11 +125,15 @@ is needed; the kernel changes are raised limits on arm64.
   +--------------------------------------------------------------------+
   | kernel (unchanged surface; raised limits)                          |
   +--------------------------------------------------------------------+
-     root (stock root, plan)  launches the servers below, supervises
-       |
+     root (stock root, plan)  launches the servers below, wires the
+       |                      mounts, supervises
        +-- svc-uart-pl011    UART driver, the image's console (exists)
-       +-- ttyd              terminal: line discipline over uartproto
-       +-- fsd               namespace: archive + tmpfs + pipes + /dev
+       +-- namespaced        the root namespace: mounts only
+       +-- imagefs           the read-only image archive   mounted at /
+       +-- tmpfs             files in RAM                  mounted at /tmp
+       +-- devfs             null, zero, urandom, aliases  mounted at /dev
+       +-- ttyd              terminals                     mounted on devfs
+       +-- piped             POSIX pipes                   (no path)
        +-- procd             POSIX processes; holds ProcessCreate
              |
              +-- /bin/sh (toybox, pid 1)       POSIX processes, spawned
@@ -96,24 +142,38 @@ is needed; the kernel changes are raised limits on arm64.
   every POSIX process = toybox (C) + musl (C) + sosposix (Saw backend)
 ```
 
+The namespace as M6 boots it:
+
+```text
+  namespaced           /       -> imagefs
+                       /tmp    -> tmpfs      (covers imagefs's empty /tmp)
+                       /dev    -> devfs      (covers imagefs's empty /dev)
+  devfs                /term   -> ttyd       (covers devfs's empty /term)
+                       /console, /tty        aliases forwarded to ttyd's /0
+```
+
 Who talks to whom:
 
 | client | server | over |
 |---|---|---|
-| a POSIX process | fsd | its root and cwd connections, one connection per open file |
-| a POSIX process | ttyd | the connection of an open terminal (its stdio) |
+| a POSIX process | namespaced | its namespace connection: every path lookup |
+| a POSIX process | imagefs, tmpfs, devfs, ttyd | one connection per open file description, made by the server that holds the file |
+| a POSIX process | piped | a shared connection for `pipe2`, then one connection per pipe end |
 | a POSIX process | procd | its own `procproto` connection, made at its spawn |
 | procd | a POSIX process | the process's signal pipe (procd posts, the process serves) |
-| procd | fsd | its root connection, and the `Image` op on a file's connection |
-| fsd | ttyd | a forwarding connection for opens of `/dev/console` and `/dev/tty` |
+| procd | namespaced, imagefs, tmpfs | a lookup of the first program; `Image` on an executable's connection |
+| namespaced | imagefs, tmpfs, devfs | each mounted server's namespace connection, for forwarded lookups |
+| devfs | ttyd | ttyd's namespace connection, mounted at `/term` |
+| a mounted server | its host | its mount handle, a connection to the host bound to its mount point |
 | ttyd | procd | signal requests (Ctrl-C) |
 | ttyd | UART driver | `uartproto`, as every console client does today |
 
-The servers are ordinary Saw processes built the house way: a hosted core
-with fake transports and hosted tests (`netserve`, `uartcore`), and a process
-around it (`svc-net`, `svc-uart-*`). They are arch-free, so their Saw-client
-cases run on all three gate profiles. Only the POSIX userland (musl, the
-backend and toybox) is arm64-only in M6.
+The servers are ordinary Saw processes built the house way: hosted cores with
+fake transports and hosted tests (`netserve`, `uartcore`), and processes
+around them (`svc-net`, `svc-uart-*`). Every namespace server is built on one
+shared hosted library, `nscore` (Section 3.3). They are arch-free, so their
+Saw-client cases run on all three gate profiles. Only the POSIX userland
+(musl, the backend and toybox) is arm64-only in M6.
 
 ## 2. The musl boundary
 
@@ -208,7 +268,9 @@ that musl or toybox already handles by falling back or reporting.
 | group | syscalls | M6 |
 |---|---|---|
 | files | `openat close read write readv writev lseek fstat newfstatat getdents64 pipe2 dup dup3 fcntl ioctl` | served |
-| names | `mkdirat unlinkat symlinkat linkat renameat readlinkat faccessat faccessat2 fchmod fchmodat fchmodat2 utimensat statfs` | served (tmpfs; the archive answers `EROFS` to writes) |
+| names | `mkdirat unlinkat linkat renameat faccessat faccessat2 fchmod fchmodat fchmodat2 utimensat statfs` | served (tmpfs; imagefs answers `EROFS` to writes; `EXDEV` across mounts) |
+| names | `symlinkat` | `EPERM`: M6 has no symbolic links (Section 3.3) |
+| names | `readlinkat` | `EINVAL`, but for `/proc/self/exe` (Section 3.6) |
 | names | `renameat2` | served for flags 0; other flags `EINVAL` |
 | cwd | `getcwd chdir fchdir umask` | served |
 | process | `execve wait4 kill exit exit_group getpid getppid` | served |
@@ -247,7 +309,7 @@ marks it TODO), so neither does M6.
   Saw cannot spell (a call through a C function pointer, the `vfork`
   register save, a thread-local variable). It has two layers:
   - **the core** (`sosposix.core`): typed Saw. An fd table, file operations
-    over `fileproto`, the I/O windows, child mode, spawn, wait, signals,
+    over `nsproto`, the I/O windows, child mode, spawn, wait, signals,
     time, identity. Its functions answer `Result<T, Errno>`.
   - **the Linux decoder** (`sosposix.linux`): `__sos_syscall` and the Linux
     struct layouts (`struct stat`, `linux_dirent64`, `termios`, the auxiliary
@@ -327,15 +389,17 @@ server's own refusal arrives as an errno in its reply.
 
 ### 3.2 File descriptors
 
-**The table is the backend's.** An fd is an index into a table in the core:
-each entry holds a handle onto a `PipeInlet` (the open file description's
-connection), the description's kind as the server reported it at open
-(regular, directory, terminal, pipe, character device), its server, and the
-fd's own `FD_CLOEXEC` flag. Two fds that `dup` made share one entry's handle
+**The table is the backend's.** An fd is an index into a table in the core: each
+entry holds a handle onto a `PipeInlet` (the open file description's
+connection), the description's kind as the server reported it at open (regular,
+directory, terminal, pipe, character device), its server, the fd's own
+`FD_CLOEXEC` flag, and for a directory its absolute path, which `openat` and
+`fchdir` need (Section 3.3). Two fds that `dup` made share one entry's handle
 through a reference count in the table, so `dup` and `dup2` cost no syscall.
 
 **What an fd is in SOS terms:** a client end of a kernel pipe connection
-whose server keeps the open file description: the file, the offset, the
+whose server, the one that holds the file and never `namespaced`, keeps
+the open file description: the file, the offset, the
 status flags (`O_APPEND`, `O_NONBLOCK`). Everything POSIX says about sharing
 falls out of the kernel's existing rules:
 
@@ -368,32 +432,74 @@ blocks of 16). M6 raises `MAX_TABLE_BLOCKS` to 13, a 240-entry table, so a
 POSIX process may hold about 200 open descriptions beside its own handles.
 `RLIMIT_NOFILE` answers the table's real room.
 
-### 3.3 The namespace: `fileproto` and `fsd`
+### 3.3 The namespace: `nsproto`, `namespaced` and the mounted servers
 
-**One protocol, `fileproto`**, for every file-like server: `fsd` and `ttyd`
-in M6. A request is one message (the kernel's 128-byte body): byte 0 the op,
-then a small fixed header, then inline data or a window reference. A reply's
-byte 0 is a status (0 or an errno), then the op's answer. It follows
-`uartproto` and `sockproto`: a hosted package with no dependency, whose
-tests hold the wire's bytes.
+**The model** (the owner's). A namespace is a tree of names served by
+namespace servers. Every namespace server speaks one protocol, `nsproto`,
+has a tree of its own (possibly empty) and a mount table of its own, and
+answers every path relative to its own root. `namespaced` is the root
+namespace: its tree is empty and its mount table holds `/`, `/tmp` and
+`/dev`. A server may host mounts on its own tree, as devfs hosts ttyd at
+`/term`.
 
-Ops sent on a **directory's** connection (the root, a cwd, any open
-directory), with the path relative to that directory, as `openat` has it:
+**A lookup walks the chain.** Every path op (`Open`, `Stat`, `Mkdir`, and the
+rest below) goes to a server with a path relative to that server's root. The
+server:
+
+1. finds the **longest mount point in its own mount table** that is a prefix
+   of the path, on whole components (`/dev` matches `/dev/null` and `/dev`,
+   never `/devices`);
+2. if there is one, **forwards** the request to the mounted server with the
+   prefix stripped (`/dev/null` reaches devfs as `/null`; `/dev` itself
+   reaches it as `/`), and is done with it;
+3. otherwise resolves the path in its own tree and answers: a connection to
+   the resource, a status, or `ENOENT`.
+
+**Forwarding carries the reply obligation.** A server that forwards sends the
+mounted server one message on that server's namespace connection, carrying
+the stripped path, the op's words and, as a carried handle, the
+`PipeRequest` obligation it received from its client. The last server in the
+chain answers through that obligation, so the reply lands at the client's
+original claim and travels back along no chain. This is §2.1's delegation
+primitive, used for the purpose the spec names. The forwarder holds nothing
+afterwards: it posts the message and releases its own claim on it (a tell).
+Three consequences:
+
+- **Only lookups walk the chain.** An `Open`'s answer is a connection to the
+  server that holds the file, so `read`, `write`, `fstat`, `readdir` and
+  `close` go straight there and never pass through `namespaced` or a host.
+- **The last server knows the client.** The obligation names its exchange,
+  not its holder, so `PipeRequestOp.Sender` on a forwarded obligation names
+  the original client (§2.1), which is how a server keys a client's window
+  or, later, its credentials. The pid stamped on the forwarded message names
+  the forwarder, and servers do not use it for forwarded requests.
+- **A hop costs two traps in the forwarder** (the post and the release; its
+  wait is the trap it was already in), one message copied by the kernel, and
+  a switch. Section 3.10 counts the chains.
+
+**`nsproto`**, one protocol for every namespace server, a hosted package with
+no dependency whose tests hold the wire's bytes, as `uartproto` and
+`sockproto` do. A request is one message (the kernel's 128-byte body): byte 0
+the op, a small fixed header, then a path, inline data or a window reference.
+A reply's byte 0 is a status (0 or an errno), then the op's answer.
+
+Path ops, sent to a server's namespace connection (by a client to
+`namespaced`, by a forwarder to the next server), with the path relative to
+that server's root:
 
 | op | carries | answers |
 |---|---|---|
 | `Open` | flags, mode, path | kind, size, the new connection's inlet |
-| `Stat` | flags (no-follow), path | the stat record |
-| `Mkdir`, `Unlink` (with `AT_REMOVEDIR`), `Symlink`, `Readlink`, `Access`, `Chmod`, `Utimens` | path and the op's words | status, or the link text |
-| `Rename`, `Link` | old path, new path, and a token for the new path's directory when it is another fd | status |
-| `Token` | - | a nonce naming this connection's directory, for one `Rename` or `Link` |
-| `MakePipe` | - | two inlets, the read end and the write end |
-| `Statfs` | - | counts |
+| `Stat` | flags, path | the stat record |
+| `Mkdir`, `Unlink` (with `AT_REMOVEDIR`), `Access`, `Chmod`, `Utimens` | path and the op's words | status |
+| `Rename`, `Link` | two paths | status; `EXDEV` across mounts (below) |
+| `Statfs` | path | counts |
 
-Ops sent on **any open** description:
+Ops sent on a connection an `Open` made (an open file description):
 
 | op | carries | answers |
 |---|---|---|
+| `Lookup` | a plain name (no `/`, not `.` or `..`) and the `Open` words | as `Open`, relative to this directory |
 | `Read` | length, or a window range | the bytes inline (up to about 120), or a count in the window |
 | `Write` | the bytes inline, or a window range | the count |
 | `Seek` | offset, whence | the new offset |
@@ -406,52 +512,107 @@ Ops sent on **any open** description:
 | `Attach` | the client's window, as a carried `Memory` | status (Section 3.4) |
 | `Image` | - | a `Memory` holding the file, for `procd` (Section 4.1) |
 
-Paths longer than the inline room travel in the window. Absolute paths go on
-the root connection with the leading `/` stripped, relative ones on the cwd
-connection, `openat(dirfd)` on the fd's connection. `..` is resolved by the
-server within its tree, so a relative lookup can climb above the directory
-it was sent on, as POSIX requires.
+Ops on a mount handle (below): `Mount`, carrying the mounted server's
+namespace inlet; `Unmount`, reserved.
 
-A server cannot tell which of its own connections an inlet it receives
-names: a handle's info says its kind and rights, not its object. So an op
-that names two directories (`renameat` with two different dirfds) takes the
-second as a `Token` the client fetched on that directory's connection first,
-one more round trip, and only then. `rename(old, new)` from the cwd, what
-`mv` does, is one call.
+**Paths in the backend.** No server ever resolves a path above its own mount
+root: a server sees only paths relative to its root, and `..` never reaches
+one. The backend keeps the cwd as an absolute path string and makes every
+relative path absolute before it is sent, resolving `.` and `..` lexically.
+That is sound only because **M6 has no symbolic links**: with none, `a/b/..`
+is always `a`. imagefs's applet names are hard links (`cpio` newc carries
+them), tmpfs refuses `symlink` with `EPERM`, and `readlink` answers `EINVAL`
+but for `/proc/self/exe`. Symbolic links come with a resolver that can
+restart a lookup from the root, a later design.
 
-**`fsd` is one process with four back ends behind one vnode layer:**
+**`openat` with a directory fd.** A plain name (one component, not `.` or
+`..`) goes straight to the directory's own server as `Lookup` on the
+directory's connection: one server, no chain, which is what `find`, `ls -R`
+and `rm -r` do in toybox's `dirtree`. Anything else (a name with `/`, or
+`..`) is made absolute from the path the fd table keeps for the directory
+and goes to `namespaced`. A server answers a `Lookup` of a name that is a
+mount point on its tree with `EXDEV`, and the backend retries it as an
+absolute path through `namespaced`; a server knows its covered names because
+every mount on its tree is made through a mount handle it serves, or, for a
+mount held by a parent (`namespaced`'s `/tmp` over imagefs's tree), because
+the parent tells it with `Cover` when the mount is made.
 
-- **the archive**: the read-only image archive (Section 6.4), given by root
-  as a `Memory`, mapped once read-only. `fsd` indexes it at start-up.
-  Writes answer `EROFS`.
-- **tmpfs**: files, directories and symlinks in `fsd`'s own memory (its heap
-  pool), at `/tmp`. A file unlinked while open lives until its last
-  description closes: toysh keeps here-documents exactly so
-  (`mkstemp`, `unlink`, write, `lseek`). Hard links are allowed within tmpfs.
-- **pipes**: Section 3.5.
-- **`/dev`**: a synthetic directory with `null`, `zero` and `urandom` served
-  by `fsd` itself (`urandom` through `RandomFill`), and `console` and `tty`
-  as forwarding entries to `ttyd`.
+**Mount points cover an existing directory**, the Unix rule. imagefs ships
+empty `/tmp` and `/dev`, and devfs an empty `/term`; a mount over a name that
+is not a directory of the host's tree is refused. A listing of `/` comes from
+imagefs and so shows `tmp` and `dev`; a listing of `/dev` comes from devfs,
+because opening `/dev` reaches devfs's root. `stat` of a mount point is the
+mounted root's.
 
-**Forwarding is the kernel's delegation primitive.** An `Open` that resolves
-to `/dev/console` is not answered by `fsd`: `fsd` sends the obligation it
-received (`PipeRequest`, transferable) to `ttyd` in a message, and `ttyd`
-makes the description and replies through it straight to the client.
-`fsd` never sees the terminal's traffic. This is §2.1's canonical zero-copy
-example, used for the purpose the spec names, and it is the path for any
-later server mounted into the tree (a block filesystem, `/proc`).
+**`rename` and `link` across mounts answer `EXDEV`**, decided by the first
+server in the chain whose mount table separates the two paths: `namespaced`
+for `/tmp/a` to `/b`. Both paths ride one message, so each is at most half of
+the inline room (Section 5, the path-length question).
 
-**One process or several.** The archive, tmpfs and pipes could each be a
-process; M6 puts them in one, because path walking, `..`, rename across
-directories and mount points are then one data structure, and an `open`
-never costs a forwarding hop except to `ttyd`. Splitting later needs no
-kernel change: a mount is a forwarding entry, as `/dev/console` already is.
-That is §12's design test applied to the namespace.
+**Mounting is a capability.** A mount handle is the inlet of a connection
+whose outlet the host server serves, bound by the host to one mount point
+when the connection is made. Sending `Mount` on it, with the mounted
+server's own namespace inlet as a carried handle, installs the mount; the
+host then forwards lookups under that point through the carried inlet. A
+server can mount only where it holds a handle, and a handle names exactly one
+point, so no server mounts anywhere it was not given. In M6 the boot plan
+makes every mount handle (Section 6.5): `namespaced` hosts `/`, `/tmp` and
+`/dev` for imagefs, tmpfs and devfs, and devfs hosts `/term` for ttyd. A
+lookup under a declared point that is not mounted yet is held until the
+mount arrives, so start-up order needs no care. Dynamic mounts later are the
+same op on handles a running server hands out.
+
+**One global namespace in M6.** Every POSIX process holds a sibling of one
+inlet to `namespaced`. Per-process namespaces (Plan 9's, or `chroot`'s) are
+later, and need no new mechanism: a process's namespace is whichever
+namespace connection it holds, so `procd` would give a child a connection to
+a different `namespaced`, or to a namespace server mounted elsewhere.
+
+**Failure.** A server that dies drops every obligation it held, a forwarded
+one included, and the kernel answers each waiting client `PeerClosed`; the
+backend reports `EIO`. A request still staged in a dead server's ring is
+dropped with the ring, with the same answer. A host learns that a mounted
+server died from the mount handle's peer-gone level (the handle was the
+mounted server's), and from then on answers lookups under that point
+`ENXIO` until something mounts there again. Descriptions the dead server
+held answer `EIO` at their next op.
+
+**The servers.**
+
+- **`namespaced`**: mounts only, no tree of its own beyond the mount points.
+  It never sees file data and maps no windows.
+- **imagefs**: the read-only image archive (Section 6.4), given by root as a
+  `Memory` and mapped once read-only; indexed at start-up. Writes answer
+  `EROFS`. It answers `Image` from a cache keyed by file alone, since its
+  files never change.
+- **tmpfs**: files and directories in its own memory (its heap pool), with
+  hard links. A file unlinked while open lives until its last description
+  closes: toysh keeps here-documents exactly so (`mkstemp`, `unlink`, write,
+  `lseek`). It keeps a per-file write generation, bumped on every `Write`
+  and `Truncate` and settable by no client, and its `Image` cache drops a
+  file's `Memory` when the generation moves (finding 2).
+- **devfs**: `null`, `zero` and `urandom` (through `RandomFill`), an empty
+  `/term` for ttyd's mount, and `console` and `tty`, alias nodes it forwards
+  to ttyd's `/0` (Section 3.7, and question 7).
+- **ttyd** (Section 3.7) is a namespace server too: its tree is its
+  terminals, `/0` in M6.
+
+**`Image` and the execute bit** (finding 1). `procd` asks a file's own server
+for its image through the connection the parent opened. imagefs and tmpfs
+refuse `Image` with `EACCES` for a file whose mode has no execute bit, or
+through a description not opened `O_EXEC`, so `procd`, which reads no mode
+bits itself, relies on the file's server for the check.
 
 **Permissions.** M6 is single-user: every process is uid 0. Modes are stored
 and reported, and enforced only where a program would notice their absence:
-the execute bit at spawn, `EROFS` on the archive, directory-ness. A
-permission model is a later milestone.
+the execute bit at `Image`, `EROFS` on imagefs, directory-ness. A permission
+model is a later milestone.
+
+**The shared core.** Path splitting, the mount table and longest-prefix
+match, forwarding, covered names, the description connections and their
+Waiter attachments, the windows and the reply framing are the same in every
+namespace server, so they are one hosted library, `nscore`, with a fake
+transport and hosted tests; each server adds its tree.
 
 ### 3.4 Bulk data: the I/O window
 
@@ -459,16 +620,19 @@ A message body is 128 bytes, so a 4 KiB read cannot ride one. The
 established answer (`pktring`) is shared memory carried at an `Attach`.
 M6 uses the simplest form of it:
 
-- Each POSIX process allocates one **window** per server it uses (64 KiB by
-  default) from its user pool, maps it, and gives a minted sibling to the
-  server with `Attach` on any of its connections to that server. It does so
-  lazily: the first window op to a server that answers `NoWindow` attaches
-  and retries.
-- The server maps the window once and keys it by the **sender pid** the
-  kernel stamps on every message, so it needs no id on the wire and a
-  client cannot use another's window. It takes the sender's Process handle
-  (`PipeRequestOp.Sender`, the observe set) and attaches it, so it unmaps the
-  window when the client dies.
+- Each POSIX process allocates one **window** per server that moves file data
+  for it (imagefs, tmpfs, devfs, ttyd and piped; never `namespaced`, which moves
+  none) (64 KiB by default) from its user pool, maps it, and gives a minted
+  sibling to the server with `Attach` on any of its connections to that server.
+  It does so lazily: the first window op to a server that answers `NoWindow`
+  attaches and retries.
+- The server maps the window once and keys it by the **sender pid** the kernel
+  stamps on every message, so it needs no id on the wire and a client cannot use
+  another's window. Window ops travel only on description connections, which a
+  client reaches directly, so the stamped pid is the client's; forwarded lookups
+  carry their paths inline and use no window. It takes the sender's Process
+  handle (`PipeRequestOp.Sender`, the observe set) and attaches it, so it unmaps
+  the window when the client dies.
 - A request names a range of the window. A single-threaded process has one
   request in flight per server, so the whole window is that request's; a
   later multi-threaded backend divides it.
@@ -476,43 +640,63 @@ M6 uses the simplest form of it:
   and offset is read once, checked, and used only as copied.
 
 Data up to about 120 bytes never touches the window: a short `write` to the
-terminal, a `read` of a typed line, a `stat`, a path.
+terminal, a `read` of a typed line, a `stat`, a path. A path is always
+inline, because it may cross several servers (Section 5, the path-length
+question).
 
 Cost of the window: one grant row per client in each server it uses, and one
 in the client per server. That is why the grant-row budget rises (Section 5).
 
-### 3.5 Pipes
+### 3.5 Pipes: `piped`
 
-**A POSIX pipe is served by `fsd`**, through the same protocol as a file.
-`pipe2()` is one `MakePipe` call on the root connection; `fsd` makes two
-connections, the read end's and the write end's, and replies with both
-inlets. The pipe's buffer (64 KiB) is in `fsd`.
+**A POSIX pipe has no name, so it is not the namespace's.** M6 serves pipes
+from a small service of their own, `piped`, through the same description ops
+a file has (`Read`, `Write`, `Fstat`, `SetFlags`, `Poll`, `Attach`), so the
+backend treats a pipe end as any other fd. Every POSIX process holds a
+sibling of one inlet to `piped`, given at spawn. `pipe2()` is one `MakePipe`
+call on it; `piped` makes two connections, the read end's and the write
+end's, and replies with both inlets. The pipe's buffer (64 KiB) is in
+`piped`.
 
-- A `read` of an empty pipe is held: `fsd` keeps the obligation and answers
+- A `read` of an empty pipe is held: `piped` keeps the obligation and answers
   when data arrives, as the UART driver holds a `Read` today.
 - A `write` to a full pipe is held the same way. A write of at most
   `PIPE_BUF` (4096 bytes) is copied into the buffer whole or not at all, so
   writes from several writers never interleave below that size.
 - **End of file is the kernel's.** When every holder of the write end has
   closed, in any process, the write end's inlet column reaches zero, and
-  `fsd`'s attachment on its outlet delivers peer-gone; held reads are then
+  `piped`'s attachment on its outlet delivers peer-gone; held reads are then
   answered with what is left, then 0. When every reader has gone, writes
   answer `EPIPE` and the backend raises `SIGPIPE` in its own process.
 
-**Why not a raw kernel pipe per POSIX pipe.** A kernel connection already
-has the right close semantics, but its messages are 128 bytes and its ring
-16 slots: a 4 KiB write would be 32 posts, each followed by a release of the
+**Why a service of its own, and not tmpfs.** Both would work: tmpfs already
+has memory and descriptions. A separate `piped` wins on three counts. A
+shell makes a pipe for every `|`, and a pipe's traffic is the hottest data
+path in a pipeline, so it should not queue behind file I/O in tmpfs's one
+serve loop. Its accounting is its own: each pipe is two connections charged
+to `piped`'s `Pipe` row, which root sizes for pipes alone. And it is small
+and has no tree, so it is easy to test exhaustively. Named FIFOs, later,
+are tmpfs nodes whose `Open` tmpfs forwards to `piped` with the FIFO's id,
+the same forwarding a mount uses, so the two designs meet without either
+growing the other's job.
+
+**Why not a raw kernel pipe per POSIX pipe.** A kernel connection already has
+the right close semantics, but its messages are 128 bytes and its ring 16
+slots: a 4 KiB write would be 32 posts, each followed by a release of the
 claim, and the reader would take and release 32 obligations, about 128 traps
-for 4 KiB against about 6 through `fsd`. A byte ring in shared memory per
+for 4 KiB against about 4 through `piped`. A byte ring in shared memory per
 pipe would be fast but needs a reader's Waiter on a doorbell Event, and an
 object can be attached to one Waiter only, which breaks for a pipe end two
-processes hold. `fsd` keeps POSIX semantics whole (`PIPE_BUF` atomicity,
-several readers and writers, `poll`) for two copies per transfer.
+processes hold. `piped` keeps POSIX semantics whole (`PIPE_BUF` atomicity,
+several readers and writers, `poll`) for four copies of the data per
+transfer: into and out of the writer's window, the buffer, and the reader's.
 
 ### 3.6 The process server `procd`
 
 **What it holds.** The System right `ProcessCreate`, delegated by root
-(Section 6.5); a user RAM pool; the RTC's window; the Process handle of
+(Section 6.5); a user RAM pool; the RTC's window; inlets to `namespaced`
+(to open the first program and its terminal, `/dev/console`) and to
+`piped`, which it hands on to every child; the Process handle of
 every POSIX process it made, each attached to its Waiter so it learns every
 death; and, per process, the inlet of the process's signal pipe and the
 outlet of its `procproto` connection.
@@ -523,6 +707,9 @@ are unique forever but assigned only at `ProcessCreate`; a POSIX pid has to
 exist sooner, because a `vfork` child calls `getpid` before its `exec`
 (toysh compares `getpid()` with the shell's pid in the child). Child mode's
 `getpid` reserves a pid from `procd` on first use, and the spawn takes it.
+A reservation belongs to the reserving process: if that process dies before
+its `SpawnGo` or `Zombie` (killed mid-vfork), `procd` releases the pid when
+it sees the death (finding 4).
 `pid_t` is 32 bits, so the counter refuses to wrap rather than reuse a pid
 while a process or zombie holds it. Servers go on keying clients by the
 kernel pid every message carries; `procd` alone translates.
@@ -537,7 +724,7 @@ status, and root's plan stops the machine (`on-exit = "shutdown"`).
 
 | op | carries | answers |
 |---|---|---|
-| `SpawnBegin` | the executable's file connection, root and cwd inlets (carried handles), flags (exec or spawn), the argv/envp sizes; argv and envp in the window | a spawn id |
+| `SpawnBegin` | the executable's file connection and a sibling of the parent's `namespaced` inlet (carried handles), flags (exec or spawn), the argv/envp sizes; argv, envp and the cwd path in the window | a spawn id |
 | `SpawnFds` | up to four fd inlets per message with their fd numbers | status |
 | `SpawnGo` | pgid and signal state from child mode | the pid |
 | `Reserve` | - | a pid, for child mode's `getpid` |
@@ -552,30 +739,31 @@ waiting process starve another's requests.
 
 **`posix_spawn`, as the parent's backend runs it.**
 
-1. Open the executable through the namespace (`Open` with `O_EXEC`
-   semantics: the server checks it is a regular file with an execute bit):
-   the file's connection.
-2. `SpawnBegin` with that connection, minted siblings of the root and cwd
-   inlets, and argv and envp in the window.
+1. Open the executable through `namespaced` with `O_EXEC`: the lookup walks
+   the chain to imagefs or tmpfs, which answers the file's connection.
+2. `SpawnBegin` with that connection, a minted sibling of the parent's
+   `namespaced` inlet (the child's namespace), and argv, envp and the cwd
+   path in the window.
 3. `SpawnFds` with a minted sibling of each fd that is not close-on-exec, at
    its child-side number.
 4. `SpawnGo`; the reply is the pid.
 
 **What `procd` does in between:**
 
-1. `Image` on the file's connection: `fsd` answers a `Memory` holding the
-   file's bytes, cached per file, so spawning `toybox` again costs one round
-   trip and no copy (Section 4.1).
+1. `Image` on the file's connection, straight to the file's server
+   (imagefs or tmpfs), which checks the execute bit and the `O_EXEC` open
+   (finding 1) and answers a `Memory` holding the file's bytes, cached, so
+   spawning `toybox` again costs one round trip and no copy (Section 4.1).
 2. Size the destination from the sosimg header (`imgformat`), allocate it
    from the user pool, and `ProcessCreate(image, destination)` with no
    ceiling source.
-3. Set the child's quota rows, narrow its ceilings, set its band map
-   (Normal below every server's), create its `procproto` connection and its
-   signal pipe (`PipeCreate` twice), give its System sibling (`Debug` left
-   out, `ProcessSelf`, `ClockGet`, `Random`, `Transfer`), a sibling of the
-   user pool (`Allocate | Map | Transfer | Mint`, no `MapExecute`, no
-   `Physical`), the spawn record (a small `Memory`), and every handle the
-   parent sent, under fixed tags.
+3. Set the child's quota rows, narrow its ceilings, set its band map (Normal
+   below every server's), create its `procproto` connection and its signal pipe
+   (`PipeCreate` twice), give its System sibling (`Debug` left out,
+   `ProcessSelf`, `ClockGet`, `Random`, `Transfer`), a sibling of `procd`'s own
+   `piped` inlet, a sibling of the user pool (`Allocate | Map | Transfer |
+   Mint`, no `MapExecute`, no `Physical`), the spawn record (a small `Memory`),
+   and every handle the parent sent, under fixed tags.
 4. Attach the child's Process handle to its Waiter, and `Start` it.
 
 **`exec` without `vfork`** (the shell's `exec` builtin, or `execvp` from a
@@ -625,8 +813,8 @@ Linux's:
 
 | kernel status | Linux status |
 |---|---|
-| `Exited`, code below 256 | exited with that code |
-| `Exited`, code `0x100 \| sig` (the backend's convention for a default-action signal) | killed by `sig` |
+| `Exited`, code below 256 | exited with that code; the backend's `_exit` and `exit` mask their code with `0xff`, so `_exit(258)` reports exited 2 (finding 3) |
+| `Exited`, code `0x100 \| sig` (the backend's convention for a default-action signal, which only the signal thread produces) | killed by `sig` |
 | `Killed`, code `sig` (`procd`'s own `Kill`) | killed by `sig` |
 | `Faulted`, a memory fault | killed by `SIGSEGV`; an illegal instruction `SIGILL`; a panic `SIGABRT` |
 
@@ -635,9 +823,22 @@ Linux's:
 ### 3.7 The terminal `ttyd`
 
 `ttyd` owns the console's input and output. It is a client of the UART driver
-(`uartproto`), as root and every console client already are, and a server of
-`fileproto`. It serves one terminal in M6, reached as `/dev/console` and
-`/dev/tty` through `fsd`'s forwarding.
+(`uartproto`), as root and every console client already are, and a namespace
+server: its tree is its terminals, `/0` in M6, and it is mounted on devfs
+through the mount handle the boot plan gives it. An open of `/dev/term/0`
+walks `namespaced`, then devfs, then ttyd, which answers with the
+description's connection; from then on the terminal's reads and writes go
+straight to ttyd.
+
+**Where it is mounted.** The owner's example mounts ttyd at `/tty` on devfs,
+so the console is `/dev/tty/0`. This design mounts it at `/term` instead
+(`/dev/term/0`) and asks (question 7): POSIX gives `/dev/tty` a fixed meaning,
+the calling process's controlling terminal as a file, which `getpass` and
+toybox's `xvdaemon` open, and a directory there breaks them. devfs keeps
+`/dev/tty` and `/dev/console` as alias nodes, which it answers by forwarding
+the `Open` to ttyd as `/0`: the "forward to the next server" answer the
+model already allows. With ttyd at `/tty` everything else here stands; only
+the two aliases go.
 
 - **Input.** `ttyd` keeps a `Read` outstanding on the driver (the driver
   holds it until a byte arrives) and runs each byte through the line
@@ -681,11 +882,39 @@ bit and is retried when the inlet has room.
 
 **The signal thread.** The backend runs a second thread that waits on the
 signal pipe and does only floor ops (no lock, no allocation, no musl). For
-each signal it reads the disposition and the blocked mask, which the main
-thread keeps in static memory:
+each signal it reads the disposition and the blocked set, which the main
+thread writes, so the two threads share that state, and it is atomic
+(finding 5):
+
+- one atomic word per signal holds its disposition's kind (default, ignore,
+  caught), stored with release by `sigaction` after the handler and its
+  flags are in place, and loaded with acquire by the signal thread;
+- one atomic word holds the blocked set, stored with release by
+  `sigprocmask` (and by child mode, the handler epilogue and
+  `uc_sigmask`), loaded with acquire by the signal thread;
+- one atomic word holds the pending set. The signal thread sets a signal
+  pending before it reads the blocked set; `sigprocmask`, after its release
+  store of a narrower mask, reads the pending set again and delivers
+  anything now unblocked, so a signal that arrives while the mask is being
+  lowered is delivered by one side or the other and never lost.
+
+The order is the whole argument, so it has a case that tries to break it: a
+toggle-under-kill-storm case, one thread flipping `sigprocmask` and `sigaction`
+in a loop while `procd` posts a storm of signals, which asserts that none is
+lost (each signal posted is handled at least once after its last post, as
+standard signals coalesce) and that no signal ends the process or runs its
+handler while it is blocked. It runs as a hosted test of the signal-state module
+on two host threads, which are truly parallel, and on arm64 under QEMU, where M6
+has one core and the threads interleave by preemption, so the QEMU run gains its
+second core when arm64's is built (§11). A mutant with plain stores and loads in
+place of the atomics must fail the hosted run.
+
+For each signal it reads:
 
 - **default action terminate** (most signals), not blocked: end the process
-  at once with `ProcessOp.Exit(0x100 | sig)`. A process in a compute loop
+  at once with `ProcessOp.Exit(0x100 | sig)`. Only this thread makes a code
+  of 256 or more: the backend's `_exit` and `exit` mask theirs with `0xff`
+  (finding 3). A process in a compute loop
   dies on `^C` as it should; nothing waits for the main thread.
 - **default ignore** (`SIGCHLD`, `SIGWINCH`) or **ignored**: drop it.
 - **caught**: set the signal pending, and wake the main thread with
@@ -727,7 +956,7 @@ for the owner as the one kernel call POSIX would eventually want (Section 8).
 | facility | M6 |
 |---|---|
 | argv, envp | from the spawn record; `environ` is musl's |
-| cwd | the cwd connection; `chdir` opens the directory and swaps; `getcwd` asks `fsd` for the directory's path, and the backend caches it |
+| cwd | an absolute path string in the backend (Section 3.3); `chdir` checks the target with a `Stat` through `namespaced` and stores the lexically resolved path; `getcwd` answers the string; `fchdir` takes the path the fd table keeps for the directory |
 | umask | the backend's word, given to the child at spawn |
 | monotonic time | `ClockOp.Now` on the process's Clock |
 | wall-clock time | monotonic plus an offset `procd` computes once from the board's PL031 RTC at start, given in every spawn record |
@@ -745,28 +974,49 @@ for the owner as the one kernel call POSIX would eventually want (Section 8).
 Traps are syscalls, counted the way `ProcessOp.Stats` counts them. A
 server's loop is the one-trap shape: outlets attached consuming, so a wait
 delivers the message and its obligation, and `ReplyWait` answers and waits
-again in one trap. Counts are design estimates; the cases in Section 6.6
-pin the client-side ones exactly.
+again in one trap. A server that forwards spends two traps more per request
+(the post to the next server and the release of its claim), and every hop
+adds a kernel message copy and a switch. Counts are design estimates; the
+cases in Section 6.6 pin the client-side ones exactly.
 
-| operation | round trips | client traps | server traps | data copies |
+**Per hop of a lookup:** 2 traps in the forwarding server, 1 message copy,
+1 switch. **The answering server:** 3 traps for an `Open` (`PipeCreate`,
+`Waiter.give`, `ReplyWait`), 1 for any other path op. **The client:** 1 trap
+whatever the chain's length, because the answer comes straight back to its
+claim.
+
+| operation | chain | client traps | server traps | data copies |
 |---|---|---|---|---|
-| `open` of a tmpfs or archive file | 1 | 1 (`Call`) | 3 (`PipeCreate`, `Waiter.give`, `ReplyWait`) | path inline |
-| `open("/dev/console")` | 1 | 1 | fsd 2 (forward post, release); ttyd 3 | path inline |
-| `read` of 4 KiB from a file, window attached | 1 | 1 | 1 | 2 of 4 KiB (server to window, window to buffer) |
-| first window op to a server, once per process | +1 | +4 (allocate, map, mint, `Call`) | +4 (map, release, sender handle, attach it) | - |
-| `write` of up to 120 bytes to the terminal | 1 | 1 | ttyd 3 (`ReplyWait`, the driver's post, release) | inline |
-| `close` of the last fd on a description | 0 | 1 (release) | 1 (the peer-gone delivery) | - |
-| `dup`, `dup2`, `fcntl(F_SETFD)` | 0 | 0 | 0 | - |
-| `pipe2` | 1 | 1 | 5 | - |
-| 4 KiB through a pipe, writer and reader | 2 | 1 + 1 | 2 | 4 of 4 KiB (in and out of each window and the pipe's buffer) |
-| `posix_spawn` of toybox with 3 fds, image cached | 4 (open, 3 to procd) | about 12 (open, 5 mints, 3 calls, window use) | procd about 40; fsd 4 | argv and envp twice; the kernel copies the image's segments |
-| the child's start-up, before `main` | 0 | about 25 (drain, map, stack, wait word, signal thread) | - | - |
-| `waitpid` | 1 | 1 | 1 at the death | - |
+| `open("/bin/ls")` (imagefs) | namespaced, imagefs | 1 (`Call`) | namespaced 2, imagefs 3 | path inline |
+| `open("/tmp/x")` (tmpfs) | namespaced, tmpfs | 1 | namespaced 2, tmpfs 3 | path inline |
+| `open("/dev/null")` | namespaced, devfs | 1 | namespaced 2, devfs 3 | path inline |
+| `open("/dev/term/0")` or `/dev/console` | namespaced, devfs, ttyd | 1 | namespaced 2, devfs 2, ttyd 3 | path inline |
+| `openat(dirfd, "name")` | the directory's server only | 1 | 3 | name inline |
+| `stat("/tmp/x")` | namespaced, tmpfs | 1 | namespaced 2, tmpfs 1 | path inline |
+| `read` of 4 KiB from a file, window attached | direct | 1 | 1 | 2 of 4 KiB (server to window, window to buffer) |
+| first window op to a server, once per process | direct | +4 (allocate, map, mint, `Call`) | +4 (map, release, sender handle, attach it) | - |
+| `write` of up to 120 bytes to the terminal | direct | 1 | ttyd 3 (`ReplyWait`, the driver's post, release) | inline |
+| `close` of the last fd on a description | direct | 1 (release) | 1 (the peer-gone delivery) | - |
+| `dup`, `dup2`, `fcntl(F_SETFD)` | none | 0 | 0 | - |
+| `chdir`, `getcwd` | a `Stat` chain; none | 1; 0 | as `stat`; - | - |
+| `pipe2` | piped | 1 | 5 | - |
+| 4 KiB through a pipe, writer and reader | direct | 1 + 1 | piped 2 | 4 of 4 KiB |
+| `posix_spawn` of toybox with 3 fds, image cached | open: namespaced, imagefs; then 3 calls to procd | about 11 (open, 4 mints, 3 calls, window use) | namespaced 2, imagefs 3 + 1 (`Image`), procd about 40 | argv and envp twice; the kernel copies the image's segments |
+| the child's start-up, before `main` | none | about 25 (drain, map, stack, wait word, signal thread) | - | - |
+| `waitpid` | direct to procd | 1 | 1 at the death | - |
 | `^C` to a foreground command | - | - | driver 1, ttyd 3, procd 2 per member, the child's signal thread 3 | - |
+
+What the chain costs, and what it does not: a lookup costs 2 traps and a
+switch per hop above the answering server, so `/bin/ls` costs 2 more than
+revision 1's single server and `/dev/term/0` 4 more; every later op on the
+file costs nothing extra, because the description is a direct connection.
+toybox opens few paths per command and moves its data through descriptions,
+so the chain is paid once per file.
 
 The dominant cost of a spawn is the kernel copying the image's segments
 (about 330 KiB for the probe's toybox) into the destination, not IPC. A
-cached image in `fsd` makes every later spawn of `toybox` a copy and no read.
+cached image in imagefs makes every later spawn of `toybox` a copy and no
+read.
 
 ## 4. The loader and memory
 
@@ -787,9 +1037,12 @@ This is a launcher reading a header to size memory, not computing a load
 address, so §12's "root never parses" is untouched; `procd` is a different
 launcher with a different job.
 
-The `Image` op makes the image a `Memory`: `fsd` copies the file into a
-fresh allocation once and keeps it, keyed by file and modification time, and
-answers each `Image` with a minted sibling. `ProcessCreate` only reads its
+The `Image` op makes the image a `Memory`: the file's server (imagefs or
+tmpfs) copies the file into a fresh allocation once and keeps it, and
+answers each `Image` with a minted sibling. imagefs keys its cache by file
+alone, since its files never change; tmpfs keys it by file and write
+generation, never by a time a client can set (finding 2). Each checks the
+execute bit first (finding 1). `ProcessCreate` only reads its
 image, so one `Memory` serves every spawn of `toybox`.
 
 ### 4.2 What is in the way, and what grows
@@ -861,7 +1114,8 @@ by the pool and by its `Memory` quota row, and a greedy process can use the
 pool up. Sub-pools are the later answer; the owner is asked (Section 8).
 
 **Rows in practice.** A process spends 4 grant rows on its image, 1 on the
-kernel stack, 1 on the big stack, one per window (fsd, ttyd, procd: 3), and
+kernel stack, 1 on the big stack, one per window (imagefs, tmpfs, ttyd,
+piped, procd: up to 5), and
 one per chunk: with doubling chunks, 64 rows cover far more than the 64 MiB
 window.
 
@@ -879,6 +1133,7 @@ and `TPIDR_EL0` state on arm64. The changes are numbers:
 | K1 | arm64: user window 4 MiB to 64 MiB, process bodies 16 to 64, grant rows 16 to 64, kernel region 2 MiB to 32 MiB, board RAM 128 MiB to 512 MiB | Section 4.2 |
 | K2 | `MAX_TABLE_BLOCKS` 6 to 13 (the longest table 128 to 240 entries; the 8-bit index field allows 255) | every fd is a handle (Section 3.2) |
 | K3 | `MAX_SLAB_EXTENTS` 4 to 8 | room for run-time donation on top of an image's areas; optional in M6, whose image sizes its slabs at build time |
+| K4 | `PIPE_BODY_BYTES` 128 to 248 (a multiple of 8 below the length byte's 255), if the owner rules so (question 8) | a path rides one message across every hop of a chain, so the body bounds the longest path |
 
 Not in M6, marked for the owner as the kernel calls POSIX will want later,
 each with the reason it is deferred:
@@ -889,18 +1144,25 @@ each with the reason it is deferred:
   (Section 4.3).
 - **A ready order in Waiter delivery.** A wait scans its attachments in list
   order and delivers the first ready one, with interrupts masked. A server
-  with hundreds of connections (`fsd`) pays that scan per message, and an
-  early busy connection is always served first. M6's scale is tens of
-  connections; the cases measure it before anything changes.
+  with hundreds of connections (tmpfs, `piped`) pays that scan per message,
+  and an early busy connection is always served first. M6's scale is tens
+  of connections; the cases measure it before anything changes.
 
 **Not needed, contrary to first guesses:**
 
 - **Process and System handles in messages** (§11): `procd` keeps every
   Process handle; clients name processes by pid.
 - **A per-process stack length** (§11): the backend switches stacks.
-- **A larger `PIPE_BODY_BYTES`.** It could go from 128 to 248 (the length
-  byte bounds it at 255), which would double what rides inline. M6 does not
-  need it; the cost cases decide.
+
+**Paths and the message body (K4).** A lookup's path must ride one
+message, because each hop forwards it on and only the client's own server
+could read the client's window. With a 128-byte body a path is at most
+about 112 bytes after the header, and the two of a `rename` about 54 each;
+with K4, about 232 and 114. A longer path answers `ENAMETOOLONG` in M6.
+The later form for any length is a path page: a small `Memory` the client
+sends with the request, forwarded hop by hop beside the obligation and
+mapped read-only by the server that reads it. Costing a map per long path,
+it is not M6's.
 
 ## 6. Build
 
@@ -912,9 +1174,15 @@ each with the reason it is deferred:
 | `posix/rt/` | `sosposix`, the backend: Saw core, Linux decoder, glue |
 | `posix/toybox/` | the vendored toybox, a Blade package building the image |
 | `posix/tests/` | C test programs for the backend's cases |
-| `drivers/fileproto/`, `drivers/fsserve/`, `drivers/svc-fs/` | the protocol, `fsd`'s hosted core and its process |
-| `drivers/procproto/`, `drivers/procserve/`, `drivers/svc-proc/` | the same for `procd` |
-| `drivers/ttycore/`, `drivers/svc-tty/` | `ttyd`'s line discipline and its process (`fileproto` is its protocol) |
+| `drivers/nsproto/` | the namespace protocol, every namespace server's wire |
+| `drivers/nscore/` | the hosted library every namespace server is built on: mount table, forwarding, descriptions, windows |
+| `drivers/svc-namespace/` | `namespaced` |
+| `drivers/imagefs/`, `drivers/svc-imagefs/` | the archive's hosted tree and its server |
+| `drivers/tmpfs/`, `drivers/svc-tmpfs/` | tmpfs's hosted tree and its server |
+| `drivers/svc-devfs/` | devfs (its tree is small enough to live in the process) |
+| `drivers/pipeserve/`, `drivers/svc-pipe/` | `piped`'s hosted core and its process |
+| `drivers/procproto/`, `drivers/procserve/`, `drivers/svc-proc/` | `procd`'s protocol, hosted core and process |
+| `drivers/ttycore/`, `drivers/svc-tty/` | `ttyd`'s line discipline and its process (`nsproto` is its protocol) |
 | `tools/vendor/` | the re-import tool for musl and toybox |
 
 The servers go in `drivers/`, following `svc-net` and `netserve`. A new
@@ -989,22 +1257,35 @@ fallback if it cannot land before the backend's first unit needs `printf`.
 ### 6.4 The archive and the images
 
 **The archive format: `cpio` "newc"**, the format of Linux's initramfs. It
-carries paths, modes, sizes, times, symlinks and hard links; every host has
-tools that list it; it is trivial to write and to index. `fsd` scans it once
-at start-up into an index in its own memory. A custom format with a sorted
-table would save that scan; at M6's size (one binary and a few dozen links
-and files) it is not worth a format of our own.
+carries paths, modes, sizes, times and hard links; every host has tools that
+list it; it is trivial to write and to index. imagefs scans it once at start-up
+into an index in its own memory. Its symbolic links are not used: M6 has none
+(Section 3.3), so toybox's command names are hard links. A custom format with a
+sorted table would save that scan; at M6's size (one binary and a few dozen
+links and files) it is not worth a format of our own.
 
-**`sosimage` grows three things:**
+**`sosimage` grows four things:**
 
 - an `[archive]` table in an image description: entries that are a built
-  package's sosimg (`{ path = "/bin/toybox", package = "sawos:posix/toybox"
-  }`), a link (`{ path = "/bin/ls", link = "toybox" }`), or a host file
-  (`{ path = "/etc/profile", file = "..." }`), with modes. The builder builds
-  each package for the board's `USER_IMAGE_BASE` through the POSIX link
-  script, writes the archive, and makes it one more region row;
-- a `blob` record kind, through which root gives that row to `fsd` as a
+  package's sosimg (`{ path = "/bin/toybox", package = "sawos:posix/toybox" }`),
+  a hard link (`{ path = "/bin/ls", link = "/bin/toybox" }`), an empty directory
+  (`{ path = "/tmp", dir = true }`, the mount points), or a host file (`{ path =
+  "/etc/profile", file = "..." }`), with modes. The builder builds each package
+  for the board's `USER_IMAGE_BASE` through the POSIX link script, writes the
+  archive, and makes it one more region row;
+- a `blob` record kind, through which root gives that row to imagefs as a
   read-only `Memory` (rights `Map`, no `MapExecute`, no `Transfer`);
+- `[[mount]]` entries in an image description, each naming a host process,
+  a mount point and the mounted process (`{ host = "namespaced", at =
+  "/tmp", server = "tmpfs" }`). For each, the builder makes one connection
+  in the plan, gives its outlet to the host and its inlet to the mounted
+  server, each under a tag their declarations reserve for mounts, and writes
+  the host's mount points (tag to path) into the host's build input
+  `mountconfig`, as `netconfig` is written for `svc-net`. The builder
+  refuses a mount point the host's tree does not have as a directory (for
+  imagefs, an archive `dir` entry; for devfs, a directory its declaration
+  lists), two mounts at one point, and a mount
+  whose host is not a namespace server;
 - a `process-create` System right name, which the builder grants only to the
   process an image names as its `[image] spawner`, as `console` is granted
   only to the image's console.
@@ -1052,20 +1333,58 @@ name = "ttyd"
 package = "sawos:drivers/svc-tty"
 
 [[process]]
-name = "fsd"
-package = "sawos:drivers/svc-fs"
+name = "namespaced"
+package = "sawos:drivers/svc-namespace"
+
+[[process]]
+name = "imagefs"
+package = "sawos:drivers/svc-imagefs"
+
+[[process]]
+name = "tmpfs"
+package = "sawos:drivers/svc-tmpfs"
+
+[[process]]
+name = "devfs"
+package = "sawos:drivers/svc-devfs"
+
+[[process]]
+name = "piped"
+package = "sawos:drivers/svc-pipe"
 
 [[process]]
 name = "procd"
 package = "sawos:drivers/svc-proc"
 on-exit = "shutdown"
 
+[[mount]]
+host = "namespaced"
+at = "/"
+server = "imagefs"
+
+[[mount]]
+host = "namespaced"
+at = "/tmp"
+server = "tmpfs"
+
+[[mount]]
+host = "namespaced"
+at = "/dev"
+server = "devfs"
+
+[[mount]]
+host = "devfs"
+at = "/term"
+server = "ttyd"
+
 [archive]
 files = [
   { path = "/bin/toybox", package = "sawos:posix/toybox", mode = 0o755 },
-  { path = "/bin/sh", link = "toybox" },
-  { path = "/bin/ls", link = "toybox" },
+  { path = "/bin/sh", link = "/bin/toybox" },
+  { path = "/bin/ls", link = "/bin/toybox" },
   # ... one link per command
+  { path = "/tmp", dir = true, mode = 0o755 },
+  { path = "/dev", dir = true, mode = 0o755 },
   { path = "/etc/m6.sh", file = "posix/tests/m6.sh", mode = 0o644 },
 ]
 ```
@@ -1083,13 +1402,33 @@ environment (`PATH=/bin`, `HOME=/`, `TERM=vt100`).
   does not: `procd` is that split, holding a System sibling with
   `ProcessCreate`. It is the one new grant of authority in M6, so it is
   marked for the owner.
+- **`procd` is part of the POSIX trusted base** (finding 4). It holds
+  `ProcessCreate`, the Process handle of every POSIX process and the kill
+  right over each, so a fault in it is a fault of every POSIX process.
+- **Mount authority is a capability.** A mount handle is a connection to a
+  host server bound by the host to one mount point (Section 3.3). Only the
+  boot plan makes them in M6, from the image's `[[mount]]` entries: root
+  creates each connection, gives the outlet to the host and the inlet to the
+  mounted server, so `namespaced` hosts `/`, `/tmp` and `/dev` and devfs hosts
+  `/term`, and ttyd holds exactly one handle, for `/term` on devfs. A server
+  holding no handle cannot mount, and a handle mounts at one point only.
+  Holding a handle is also how the host learns the mounted server died (the
+  handle's peer-gone level). Dynamic mounts later are hosts handing out new
+  handles over the same connection kind, under whatever policy decides who
+  may ask.
+- **Namespace authority is the connection.** A process can name only what
+  the namespace connection it holds reaches; in M6 every POSIX process holds
+  a sibling of one `namespaced` inlet, so there is one namespace. Per-process
+  namespaces later are `procd` giving a different connection.
 - **Ceilings.** `procd` narrows every POSIX child's ceilings: no
   `MapExecute`, no `Physical`, no `ProcessCreate` (it holds no System right
   that could), and a Process ceiling without `Kill` on other processes'
   handles (it holds none anyway).
-- **Bands.** The UART driver at `Rt0` (as today), `ttyd`, `fsd` and `procd`
-  at `High`, POSIX processes at `Normal`: a server never runs below a
-  client. The image arms the tick, so a compute loop is preempted and `^C`
+- **Bands.** The UART driver at `Rt0` (as today); `namespaced`, imagefs,
+  tmpfs, devfs, ttyd, `piped` and `procd` at `High`; POSIX processes at
+  `Normal`: a server never runs below a client. A forwarding server is the
+  next server's client, and they share a band, which the builder's rule
+  allows. The image arms the tick, so a compute loop is preempted and `^C`
   reaches it.
 
 ### 6.6 QEMU cases and the first transcript
@@ -1107,13 +1446,16 @@ Nothing waits on time: the Ctrl-C case waits for text the command printed.
 
 | case | what it holds |
 |---|---|
-| `fileproto_*`, `fsd_*`, `procd_*`, `ttyd_*` | each server driven by a Saw client: open, read, write, stat, readdir, pipes and end of file, rename and unlink-while-open; spawn of a Saw child from the archive, wait, kill, zombies, orphans; typed lines, erase, `^C` reaching `procd`. On riscv32, arm64 and riscv32-flat |
+| `ns_*` | `namespaced` with test servers mounted: longest-prefix forwarding, prefix stripping, a chain of three, a lookup held until its mount arrives, `EXDEV` across mounts, a mounted server killed mid-chain (the client's call answers `PeerClosed`, later lookups `ENXIO`), a mount refused without a handle |
+| `imagefs_*`, `tmpfs_*`, `devfs_*`, `pipe_*` | each server driven by a Saw client through `namespaced`: open, read, write, stat, readdir, `Lookup` on a directory and `EXDEV` at a covered name, rename and unlink while open, hard links, `Image` and its execute-bit refusal (finding 1), tmpfs's write generation (finding 2); pipes and end of file, `PIPE_BUF` |
+| `procd_*`, `ttyd_*` | spawn of a Saw child from the archive, wait, kill, zombies, orphans, a reservation released when the reserver is killed mid-vfork (finding 4); typed lines, erase, `^C` reaching `procd`, `/dev/console` reached through devfs's alias |
 | `posix_hello` | a C program through musl and the backend: `printf` (including `%Lf`), `exit(3)` read back by root |
 | `posix_malloc` | `mallocng` over the chunk allocator: many sizes, frees, a chunk returned to the pool (the pool's `Available` before and after) |
 | `posix_files` | `open`, `read`, `write`, `lseek`, `stat`, `getdents64`, `unlink` while open, `rename`, on `/tmp` and the archive |
-| `posix_spawn_wait` | `posix_spawn`, `waitpid` statuses: exit codes, killed by signal, faulted |
+| `posix_spawn_wait` | `posix_spawn`, `waitpid` statuses: exit codes, `_exit(258)` reporting exited 2 (finding 3), killed by signal, faulted; spawn through an `O_RDONLY` connection on a mode-644 tmpfs file is `EACCES` (finding 1); write, spawn, rewrite, restore the mtime, spawn again runs the new code (finding 2) |
 | `posix_vfork` | child mode: `dup2`, `close`, `exec`; `_exit(127)` after a failed exec; `getpid` in the child |
 | `posix_signals` | a caught `SIGUSR1` interrupting a blocked pipe read (`EINTR`, and `SA_RESTART`), default `SIGTERM`, `SIGKILL`, `SIGPIPE` |
+| `posix_signal_storm` | the toggle-under-kill-storm case (finding 5): on arm64, and as a hosted test on two host threads with a racy mutant that must fail |
 | `posix_ipc_costs` | the client's exact syscall counts for each row of Section 3.10's table, from `ProcessOp.Stats` before and after |
 | `toybox_script` | `sh /etc/m6.sh`: the commands of the transcript below, non-interactive, output asserted line for line |
 | `toybox_shell` | the interactive transcript below, typed as a dialogue |
@@ -1156,29 +1498,39 @@ status. `ls /bin` prints in columns because its output is a terminal
 
 In dependency order. Each is one agent's work, lands on its own and is
 tested on its own. "Owner" marks a unit that waits on a ruling of Section 8.
+Revision 1's two file-server units (`fileproto` with `fsserve`, and `svc-fs`)
+are now U4 and U6 to U10.
 
 | # | unit | depends on | test plan | owner |
 |---|---|---|---|---|
-| U1 | **arm64 limits (K1, K2, K3).** Window, bodies, grant rows, kernel region, board RAM, handle blocks, extents; root's physical base apart from `USER_IMAGE_BASE`; board.toml and the builder's numbers. | - | a case mapping and touching 48 MiB in a process; a destination over 2 MiB loads; a 200-entry handle table; the whole arm64 suite unchanged | Q6 |
-| U2 | **musl package.** `tools/vendor` for musl, the subset, `generated/`, the overlay with `__sos_syscall` as a stub answering `-ENOSYS`, Blade package. | - | builds for aarch64; a C test (`strlen`, `qsort`, `snprintf` of integers, `strtol`) printing through a raw debug-print stub, on arm64 | Q1, Q14 |
-| U3 | **binary128 helpers**, by SL request or vendored compiler-rt. | - | the helpers' own tests; `posix_hello`'s `%Lf` line | Q7 |
-| U4 | **`fileproto` and `fsserve`.** The wire, the vnode layer, archive (newc), tmpfs, pipes, `/dev`, forwarding; hosted, over fake transports. | - | hosted tests: every op and refusal, end of file, `PIPE_BUF`, unlink while open, rename, `..`, window checks; added to `HOSTED_TESTS` | Q2, Q3, Q4, Q9 |
-| U5 | **The archive in `sosimage`.** `[archive]`, the newc writer, the row, the `blob` record, POSIX packages built for the archive. | U2 (a POSIX package to build) | builder tests (bytes of an archive, refusals); a case where a Saw process given the blob lists it | Q8, Q9 |
-| U6 | **`svc-fs` (`fsd`).** The process around `fsserve`; windows; sender-pid keying. | U4, U5 | `fsd_*` Saw-client cases on the three gate profiles | - |
-| U7 | **`procproto` and `procserve`.** Pids, tree, groups, spawn state, wait matching, status words, signal routing and coalescing; hosted, over a fake kernel. | - | hosted tests for every op, zombies, orphans, reserved pids, exec replacement | Q10 |
-| U8 | **`svc-proc` (`procd`)** and the `process-create` right with `[image] spawner`. Image from `fsd`, destination sizing, gives, signal pipes, the RTC offset. | U1, U6, U7 | `procd_*` cases: spawn a Saw child from the archive, wait, kill, zombie | Q5 |
-| U9 | **`ttycore` and `svc-tty` (`ttyd`)**, and the runner's `dialogue`. | U6 (forwarding), U8 (signals) | hosted tests of the line discipline over a fake UART; `ttyd_*` cases typing lines, erase, `^C` | - |
-| U10 | **The backend's base** (`sosposix`): `_start`, the spawn record, the stack switch, the auxiliary vector, TLS and the thread word, `__libc_start_main`, the decoder's skeleton, identity, time, `mmap` chunks, `exit`. | U1, U2, U3 | `posix_hello`, `posix_malloc` | Q11 |
-| U11 | **The backend's files.** The fd table, `fileproto` client, windows, every file and name syscall, `ioctl`, `poll`, pipes. | U6, U9, U10 | `posix_files`; the file rows of `posix_ipc_costs` | - |
-| U12 | **The backend's processes and signals.** Child mode, the `vfork` and `posix_spawn` overlays, `execve`, `wait4`, `kill`, the signal thread, wakeable calls, handlers. | U8, U11 | `posix_spawn_wait`, `posix_vfork`, `posix_signals`; the rest of `posix_ipc_costs` | Q10 |
-| U13 | **toybox and the M6 image.** `tools/vendor` for toybox, the package, the image description, `/etc/m6.sh`, the transcript cases. | U5, U12 | `toybox_script`, `toybox_shell` | Q13 |
+| U1 | **arm64 limits (K1, K2, K3, and K4 if ruled).** Window, bodies, grant rows, kernel region, board RAM, handle blocks, extents, the message body; root's physical base apart from `USER_IMAGE_BASE`; board.toml and the builder's numbers. | - | a case mapping and touching 48 MiB in a process; a destination over 2 MiB loads; a 200-entry handle table; the whole suite unchanged on every profile | Q5, Q8 |
+| U2 | **musl package.** `tools/vendor` for musl, the subset, `generated/`, the overlay with `__sos_syscall` as a stub answering `-ENOSYS`, Blade package. | - | builds for aarch64; a C test (`strlen`, `qsort`, `snprintf` of integers, `strtol`) printing through a raw debug-print stub, on arm64 | Q1, Q15 |
+| U3 | **binary128 helpers**, by SL request or vendored compiler-rt. | - | the helpers' own tests; `posix_hello`'s `%Lf` line | Q6 |
+| U4 | **`nsproto` and `nscore`.** The wire; path splitting; the mount table and longest-prefix match; forwarding with the obligation; covered names and `Cover`; `EXDEV` across mounts; held lookups under an unmounted point; `ENXIO` after a mounted server's death; description connections and their attachments; windows keyed by sender; the server-side reply framing. Hosted, over a fake transport. | - | hosted tests for every op and refusal, a three-server chain, a death mid-chain; added to `HOSTED_TESTS` | Q2, Q3 |
+| U5 | **The archive and mounts in `sosimage`.** `[archive]` (packages, hard links, directories, files), the newc writer, the row, the `blob` record; `[[mount]]` entries, their connections in the plan, the hosts' `mountconfig`, and their refusals. | U2 (a POSIX package to build) | builder tests (an archive's bytes, every refusal); a case where a Saw process given the blob lists it | Q9, Q10 |
+| U6 | **`namespaced`** (`svc-namespace`) on `nscore`, hosting the plan's mounts. | U4, U5 | `ns_*` cases with small Saw test servers mounted, on the three gate profiles | Q4 |
+| U7 | **imagefs**: the archive's tree on `nscore`, `Image` from a cache keyed by file, the execute-bit check (finding 1). | U5, U6 | `imagefs_*` cases through `namespaced`, on the three gate profiles; hosted tests of the newc index | - |
+| U8 | **tmpfs**: files, directories, hard links, unlink while open, rename, the write generation and its `Image` cache (finding 2), the execute-bit check (finding 1). | U6 | hosted tests of the tree; `tmpfs_*` cases through `namespaced` | Q12 |
+| U9 | **devfs**: `null`, `zero`, `urandom`, the `/term` mount point and the `console` and `tty` aliases. | U6 | `devfs_*` cases; an alias forwarding to a test server mounted at `/term` | Q7 |
+| U10 | **`piped`**: pipes over the description ops; held reads and writes, `PIPE_BUF`, end of file and `EPIPE`. Hosted core and process. | U4 | hosted tests; `pipe_*` cases on the three gate profiles | - |
+| U11 | **`procproto` and `procserve`.** Pids, reservations and their release at the reserver's death (finding 4), tree, groups, spawn state, wait matching, status words (finding 3's table), signal routing and coalescing; hosted, over a fake kernel. | - | hosted tests for every op, zombies, orphans, reserved pids, exec replacement | Q11 |
+| U12 | **`procd`** (`svc-proc`) and the `process-create` right with `[image] spawner`. Opens through `namespaced`, `Image` from the file's server, destination sizing, gives, signal pipes, the RTC offset. | U1, U7, U8, U11 | `procd_*` cases: spawn a Saw child from the archive, wait, kill, zombie, a reservation released when its holder is killed | Q4 |
+| U13 | **`ttycore` and `ttyd`** (`svc-tty`), mounted on devfs, and the runner's `dialogue`. | U9, U12 | hosted tests of the line discipline over a fake UART; `ttyd_*` cases typing lines, erase, `^C`, `/dev/console` through the alias | Q7 |
+| U14 | **The backend's base** (`sosposix`): `_start`, the spawn record, the stack switch, the auxiliary vector, TLS and the thread word, `__libc_start_main`, the decoder's skeleton, identity, time, `mmap` chunks, `exit` and its `0xff` mask (finding 3). | U1, U2, U3 | `posix_hello`, `posix_malloc` | Q13 |
+| U15 | **The backend's files.** The fd table, the cwd string and lexical `..`, `nsproto` client, `Lookup` for plain names and the `EXDEV` retry, windows, every file and name syscall, `ioctl`, `poll`, pipes. | U7, U8, U9, U10, U13, U14 | `posix_files`; the file rows of `posix_ipc_costs` | - |
+| U16 | **The backend's processes and signals.** Child mode, the `vfork` and `posix_spawn` overlays, `execve`, `wait4`, `kill`, the signal thread and its atomic state (finding 5), wakeable calls, handlers. | U12, U15 | `posix_spawn_wait`, `posix_vfork`, `posix_signals`, `posix_signal_storm` with its mutant; the rest of `posix_ipc_costs` | Q11 |
+| U17 | **toybox and the M6 image.** `tools/vendor` for toybox, the package, the image description, `/etc/m6.sh`, the transcript cases. | U5, U16 | `toybox_script`, `toybox_shell` | Q14 |
 
-U2, U4 and U7 can start at once; U1 and U5 soon after. The protocol and
-server cores (U4, U7, U9's core) are hosted and need no board.
+U2, U3, U4 and U11 can start at once; U1 and U5 soon after. Once U6 lands,
+U7 to U10 are four independent units. The protocol and server cores (U4,
+U10's and U11's cores, U13's line discipline) are hosted and need no board.
 
 ## 8. Questions for the owner
 
-Each with the recommendation.
+Each with the recommendation. Revision 1's questions 3 (one file server) and
+4 (pipes in the file server) are settled by the owner's namespace
+architecture and are gone; questions 3, 4, 7, 8 and 16 are new or rewritten
+for it.
 
 1. **The musl boundary.** Implement below musl's syscall layer (six
    assembly and header files replaced, plus `posix_spawn.c`), with the
@@ -1187,44 +1539,73 @@ Each with the recommendation.
 2. **One kernel connection per open file description**, rather than ids
    inside one connection per client, accepting one Pipe slab slot and one
    server attachment per open description. *Recommend yes* (Section 3.2).
-3. **One file server.** `fsd` serves the archive, tmpfs, pipes and `/dev` in
-   one process, with `ttyd` reached by forwarding; split later by the same
-   forwarding. *Recommend yes* (Section 3.3).
-4. **POSIX pipes in `fsd`**, not raw kernel pipes or per-pipe shared rings.
-   *Recommend yes* (Section 3.5).
-5. **Delegating `ProcessCreate` to `procd`**, a userspace launcher service,
-   with the builder's `process-create` right granted only to the image's
-   `[image] spawner`. *Recommend yes*; it is the one new grant of authority
+3. **The namespace's working rules**, the lead's proposals, all adopted:
+   lookups forward the client's reply obligation so the last server answers
+   directly, and only lookups walk the chain; no server resolves above its
+   own root, the backend keeps the cwd as a string and resolves `..`
+   lexically, which is sound because M6 has no symbolic links (command names
+   are hard links, `symlink` answers `EPERM`); `openat` with a plain name
+   goes straight to the directory's server, which answers `EXDEV` at a
+   covered name and the backend retries through `namespaced`; a mount covers
+   an existing directory; `rename` and `link` across mounts answer `EXDEV`;
+   a server dying mid-chain gives the client `EIO`, and a mount whose server
+   died answers `ENXIO`; one global namespace in M6, per-process namespaces
+   later by which connection a process holds. *Recommend yes* (Section 3.3).
+   The one addition the design needed is `Cover`: a host that mounts over
+   another server's directory tells that server, so its plain-name lookups
+   know where its tree is covered.
+4. **The two grants of authority.** Root delegates `ProcessCreate` to
+   `procd` (the builder's `process-create` right, given only to the image's
+   `[image] spawner`), and mount handles are made only by the boot plan, from
+   the image's `[[mount]]` entries, each bound to one point. *Recommend yes*
    (Section 6.5).
-6. **arm64 memory: raise the static limits** (64 MiB window, 64 bodies, 64
+5. **arm64 memory: raise the static limits** (64 MiB window, 64 bodies, 64
    rows, 32 MiB kernel region, 512 MiB RAM) rather than build level-3 tables
    on demand. *Recommend the static raise for M6*, and on-demand tables as
    the first "dynamic object counts" step after it (Section 4.2).
-7. **binary128 soft-float helpers**: an SL request for Saw ones in
+6. **binary128 soft-float helpers**: an SL request for Saw ones in
    `std/builtins`, or a vendored compiler-rt subset. *Recommend the SL
    request*, compiler-rt only if it cannot land in time (Section 6.3).
-8. **The archive holds sosimg images, not ELF**, and `procd` reads the
+7. **Where ttyd is mounted.** The owner's example puts it at `/tty` on
+   devfs (`/dev/tty/0`), but POSIX's `/dev/tty` is a file, the controlling
+   terminal, which `getpass` and toybox's `xvdaemon` open. *Recommend
+   mounting ttyd at `/term` (`/dev/term/0`)* and keeping `/dev/tty` and
+   `/dev/console` as devfs aliases that forward to ttyd's `/0`. With `/tty`,
+   only the two aliases change (Section 3.7).
+8. **The longest path.** A lookup's path rides one message across every hop,
+   so a 128-byte body allows paths of about 112 bytes (and two of about 54
+   for `rename`); longer ones answer `ENAMETOOLONG`. *Recommend raising
+   `PIPE_BODY_BYTES` to 248* (K4: about 232 bytes, and 114 for `rename`; the
+   cost is about 2 KiB more staging per connection), with a path page for any
+   length later (Section 5).
+9. **The archive holds sosimg images, not ELF**, and `procd` reads the
    sosimg header to size a destination. *Recommend yes*; an ELF-to-sosimg
    converter in `procd` can come when a binary arrives from outside the
    build (Section 4.1).
-9. **The archive format is `cpio` newc.** *Recommend yes* (Section 6.4).
-10. **Signals**: a floor-only signal thread per process, default actions at
-    once, caught handlers at syscall boundaries with `EINTR` through
-    wakeable parks; asynchronous handlers deferred until a thread divert op
-    is designed. *Recommend yes for M6*, and record the divert op as the
-    later kernel call (Section 3.8).
-11. **Memory policy**: one shared user pool for every POSIX process, no
-    per-process byte budget until sub-pools exist. *Recommend accepting it
-    for M6* (Section 4.3).
+10. **The archive format is `cpio` newc, with hard links and no symbolic
+    links.** *Recommend yes* (Section 6.4).
+11. **Signals**: a floor-only signal thread per process reading atomic
+    signal state, default actions at once, caught handlers at syscall
+    boundaries with `EINTR` through wakeable parks; asynchronous handlers
+    deferred until a thread divert op is designed. *Recommend yes for M6*,
+    and record the divert op as the later kernel call (Section 3.8).
 12. **Single user**: every process uid 0; modes stored, enforced only for
     execute and the read-only archive. *Recommend yes* (Section 3.3).
-13. **toysh is the shell.** It lives in toybox's `pending` and has no job
+13. **Memory policy**: one shared user pool for every POSIX process, no
+    per-process byte budget until sub-pools exist. *Recommend accepting it
+    for M6* (Section 4.3).
+14. **toysh is the shell.** It lives in toybox's `pending` and has no job
     control in 0.8.15. *Recommend accepting it*, with job control
     (`setpgid`, `tcsetpgrp`, `SIGTSTP`) out of M6 (Section 3.7).
-14. **Tree layout and tools**: `posix/musl`, `posix/rt`, `posix/toybox`,
+15. **Tree layout and tools**: `posix/musl`, `posix/rt`, `posix/toybox`,
     servers in `drivers/`, and the re-import tool in Saw with fetching by
     hand and the Saw gaps (SHA-256, gzip, tar) filed as SL items.
-    *Recommend yes* (Section 6.1, 6.2).
+    *Recommend yes* (Sections 6.1, 6.2).
+16. **Pipes in a service of their own, `piped`**, not in tmpfs: pipes are
+    the hottest data path in a pipeline and should not queue behind file
+    I/O, their connections are charged to their own server's row, and named
+    FIFOs later are tmpfs nodes forwarded to `piped`. *Recommend `piped`*
+    (Section 3.5).
 
 ## Appendix A. The probe, reproducibly
 
@@ -1266,16 +1647,23 @@ The 80 numbers: 7 fsetxattr, 10 fgetxattr, 13 flistxattr, 17 getcwd, 23 dup,
 ## Appendix B. Risks the units should watch
 
 - **The thread word in TLS** (Section 3.1) is the one place the Saw runtime
-  and musl share a register. U10's first test is a lock taken before and
+  and musl share a register. U14's first test is a lock taken before and
   after `main`.
 - **Child mode's register restore** must save what the AAPCS64 calls
   callee-saved, `d8` to `d15` included, and the compiler must know `vfork`
   returns twice (musl declares it; clang treats `vfork` by name).
-- **Waiter scan order** (Section 5) under `fsd`'s connection count;
-  `posix_ipc_costs` and a many-files case measure it.
+- **Waiter scan order** (Section 5) under tmpfs's and `piped`'s connection
+  counts; `posix_ipc_costs` and a many-files case measure it.
+- **Lookups held for a mount** (Section 3.3) must stay bounded: a host holds
+  them in its ring until the mount arrives, and the case that kills a
+  mounter before it mounts holds that they are then answered `ENXIO`.
+- **The chain's depth.** Each hop is a switch at the same band; `ns_*`
+  measures a three-server chain and `posix_ipc_costs` pins the client's one
+  trap, so a later deeper namespace has its numbers.
 - **Gate time.** musl is about 1,500 C files; Blade compiles them once per
   build directory and in parallel. The gate's fresh checkout pays it every
   run.
 - **toysh is unfinished code** (`pending`). Its no-MMU subshell path
   (re-executing itself and piping its state on fd 254) is the least-used
   path in toybox and the one M6 leans on for `( ... )` and `$( ... )`.
+
