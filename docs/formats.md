@@ -624,6 +624,26 @@ but that module. The gate's builds always use stubs and strip the variables
 from every environment. Credentials come from the environment and never from
 the tree.
 
+## svc-net's inputs
+
+The network server (`drivers/svc-net`) takes two build inputs, each a Saw
+module an image's `[[process]] inputs` names by path.
+
+- `netconfig` exports `setup() -> Setup`: how the interface gets its address
+  (`Setup.Dhcp`, `Setup.Static`, `Setup.DhcpDns`). Its default is DHCP.
+- `nettiming` exports `timing() -> Timing`, the limits the server gives up
+  at (`netserve.Timing`):
+  - `arp_pending_ms`: how long a frame waits on its next hop's address
+    before it is dropped;
+  - `dns_tries`: how many times a `Resolve`'s query goes out before the
+    `Resolve` is answered `TimedOut`.
+
+  Its default, `Timing.standard()`, is 3000 ms and 3 tries. A retry keeps its
+  protocol interval whatever is set (ARP asks again each second, a DNS query
+  goes again each second): only how long the server keeps trying moves. An
+  image that must not give up on a stalled peer states a `nettiming` with
+  limits far past any stall.
+
 ## board.toml
 
 A board description is one complete file in each HAL directory; a board that

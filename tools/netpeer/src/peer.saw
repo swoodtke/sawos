@@ -461,6 +461,13 @@ public struct Peer {
     dns_seen: Seen,
     syn_seen: Seen,
     sink: Sink,
+    /// Whether the first ARP request for the peer and the first DNS query
+    /// have been held (`stalls`).
+    stalled_arp: Bool,
+    stalled_dns: Bool,
+    /// The SYN,ACKs `svc` sent again, whose duplicate acknowledgments the
+    /// guest has yet to send: each is taken as sent again, not counted.
+    owed_acks: Int,
 }
 
 /// The most of one kind `svc` remembers answering: past it a frame is
@@ -501,7 +508,36 @@ extension Peer {
                         behind: 0),
              dial: Dial(state: DialState.Idle, port: 0, rcv_nxt: 0, notify_port: 0),
              arp_seen: Seen.none(), dhcp_seen: Seen.none(), dns_seen: Seen.none(),
-             syn_seen: Seen.none(), sink: Sink.fresh(0))
+             syn_seen: Seen.none(), sink: Sink.fresh(0),
+             stalled_arp: false, stalled_dns: false, owed_acks: 0)
+    }
+
+    /// Whether the answer to `frame` is the one a harness holds back to model
+    /// a stalled peer: the first ARP request for the peer's address and the
+    /// first DNS query, which are the two waits a stack gives up on. Each is
+    /// true once; the guest's later requests for the same are answered at
+    /// once, as the peer takes them in order.
+    public func stalls(&var self, frame: &Data) -> Bool {
+        if frame.len() < ETHER_BYTES + ARP_BYTES || not self.script.answers() {
+            return false
+        }
+        let kind = be16(&frame, 12)
+        if kind == ETHER_ARP {
+            if be16(&frame, 20) == 1 && be32(&frame, 38) == PEER_IP &&
+               be32(&frame, 28) != be32(&frame, 38) && not self.stalled_arp {
+                self.stalled_arp = true
+                return true
+            }
+            return false
+        }
+        if kind == ETHER_IPV4 && byte_at(&frame, 23) == PROTO_UDP {
+            let at = ETHER_BYTES + 4 * ((byte_at(&frame, ETHER_BYTES) & 0x0F) as Int)
+            if frame.len() >= at + 4 && be16(&frame, at + 2) == 53 && not self.stalled_dns {
+                self.stalled_dns = true
+                return true
+            }
+        }
+        return false
     }
 
     /// The frames received so far, but those `svc` took as sent again.
@@ -1108,6 +1144,15 @@ extension Peer {
                                                           &var out) {
             return
         }
+        // A SYN,ACK sent again to a repeated SYN is acknowledged again by the
+        // guest, once the handshake is done and before any data of the
+        // echo: the bare acknowledgment of the handshake's sequence number.
+        if self.script.serves_sockets() && self.owed_acks > 0 && flags == TCP_ACK && data == 0 &&
+           ack == ECHO_ISS + 1 && self.echo.state != EchoState.SynReceived {
+            self.owed_acks = self.owed_acks - 1
+            self.repeated(&var out)
+            return
+        }
         if (flags & TCP_RST) != 0 {
             if self.script.serves_sockets() {
                 self.echo.state = EchoState.Closed
@@ -1341,6 +1386,9 @@ extension Peer {
         }
         out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
         self.repeated(&var out)
+        if syn_again {
+            self.owed_acks = self.owed_acks + 1
+        }
         true
     }
 }

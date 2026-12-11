@@ -21800,15 +21800,24 @@ TEST_CASES = [
     # every connection's, and `svc-net`'s idle follow from what each side did,
     # never from a clock.
     #
-    # Two answers are given up on, and a stall longer than either reddens a
-    # case: a frame waiting on the peer's address is dropped after
-    # `arp.PENDING_TIMEOUT_MS` (3 s; TCP sends again, a UDP datagram is lost),
-    # and a `Resolve` is answered `TimedOut` after `DNS_TRIES` tries
-    # `DNS_RETRY_MS` apart (3 s) with no answer taken. A stall of the peer's
-    # process does it, and so does one of the whole host, after which the
-    # guest's clock has jumped: `svc-net` takes the frames the driver
-    # published before it ages anything, so what arrived in the stall is not
-    # given up on.
+    # Two answers are given up on in `svc-net`'s defaults, and a stall longer
+    # than either would redden a case: a frame waiting on the peer's address
+    # is dropped after `arp.PENDING_TIMEOUT_MS` (3 s; TCP sends again, a UDP
+    # datagram is lost), and a `Resolve` is answered `TimedOut` after
+    # `DNS_TRIES` tries `DNS_RETRY_MS` apart (3 s) with no answer taken. A
+    # stall of the peer's process does it, and so does one of the whole host,
+    # after which the guest's clock has jumped: `svc-net` takes the frames the
+    # driver published before it ages anything, so what arrived in the stall
+    # is not given up on. The gate's images give neither up: their
+    # `nettiming` (`tests/images/svcnet/patient.saw`) is an hour for the
+    # first and an hour of tries for the second, while a retry keeps its
+    # protocol interval, and `net_svc_udp_stalled` and
+    # `net_svc_refusals_stalled` hold that with a peer that answers its first
+    # ARP request and first DNS query `NET_STALL_MS` late (`stall_ms`).
+    # `_stalled_standard` copies of those two run the same stall against an
+    # image that states no `nettiming`, and must be red. The other `net_*` cases
+    # (`net_dns`, `net_dhcp`, `net_tcp_*`, `net_ping`, ...) run a stack that
+    # keeps no clock, and give nothing up.
     {
         # A UDP echo through `svc-net`, whose interface comes up by DHCP, its
         # default: the DISCOVER and the REQUEST from 0.0.0.0, the lease, then
@@ -22332,6 +22341,43 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
 ]
+
+# The stall a `stall_ms` of a net case may be given for the whole run
+# (`SOS_NET_STALL_MS`), and the stall of the `*_stalled` cases: past ARP's 3 s
+# and a `Resolve`'s three tries.
+NET_STALL_ENV_MS = int(os.environ.get("SOS_NET_STALL_MS", "0"))
+NET_STALL_MS = 4000
+
+
+def _net_stall_cases(cases):
+    """The `svc-net` cases run against a peer that answers late. For each of
+    `net_svc_udp` (its ARP wait) and `net_svc_refusals` (its ARP wait and its
+    `Resolve`): the case again with its first ARP request and first DNS query
+    answered `NET_STALL_MS` late, which the gate's `nettiming` outlasts, and
+    the same stall against an image that states no `nettiming`,
+    which gives up at 3 s and must be red."""
+    by_name = {case["name"]: case for case in cases}
+    out = []
+    # Red for the give-up each loses: the datagram dropped at 3 s is never
+    # echoed, so the application waits until the run's timeout, and the
+    # `Resolve` answered `TimedOut` is not the address the case expects.
+    red_by = {"net_svc_udp": "QEMU hung",
+              "net_svc_refusals": "missing expected output 'SOS sockclient: "
+                                  "resolve sawos.test: 10.0.2.7'"}
+    for base in ("net_svc_udp", "net_svc_refusals"):
+        case = by_name[base]
+        net = dict(case["net"], stall_ms=NET_STALL_MS)
+        out.append(dict(case, name=f"{base}_stalled", net=net,
+                        arches=["riscv32"],
+                        image_file={"riscv32": f"{base}_stalled.toml"}))
+        out.append(dict(case, name=f"{base}_stalled_standard", net=net,
+                        arches=["riscv32"],
+                        image_file={"riscv32": f"{base}_stalled_standard.toml"},
+                        expect_red=True, red_by=[red_by[base]], timeout_s=20))
+    return out
+
+
+TEST_CASES += _net_stall_cases(TEST_CASES)
 
 # The kernel stack's depth, measured on cases that exercise the heaviest
 # paths. Each name below is an existing case, run again on `stack_peak.saw`,
@@ -25035,6 +25081,12 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
 #   device   the `-device` driver, default `virtio-net-device`; `none` leaves
 #            the device out, so the transport reads empty
 #   props    extra `-device` properties, as `key=value,key=value`
+#   stall_ms the peer answers its first ARP request for itself and its first
+#            DNS query that many milliseconds late, as a peer whose host
+#            stalled would (`netpeer --stall-ms`); `SOS_NET_STALL_MS` in the
+#            environment gives every case without one a stall, to try the
+#            suite under it. This is a wait the peer makes in real time, which
+#            asserts nothing: it only holds an answer back
 #   legacy   leave the transports legacy (version 1), which QEMU does by
 #            default; without it they are modern (version 2)
 #   before_cont  QMP commands, each `[execute, arguments]`, sent while QEMU is
@@ -25052,6 +25104,7 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
 # than the profile's.
 
 NET_MAC = "52:54:00:12:34:56"
+
 NET_DEVICE = "virtio-net-device"
 
 
@@ -25156,10 +25209,14 @@ def _net_bus(case, arch):
     return case.get("net_bus", {}).get(arch["name"], arch["net_bus"])
 
 
-def _start_peer(netpeer, script):
+def _start_peer(netpeer, script, stall_ms=0):
     """Start `netpeer serve` and return (process, its port): the port is the
-    first line it prints."""
-    peer = subprocess.Popen([netpeer, "serve", "--script", script],
+    first line it prints. With `stall_ms` the peer answers its first ARP
+    request and first DNS query that long late."""
+    argv = [netpeer, "serve", "--script", script]
+    if stall_ms:
+        argv += ["--stall-ms", str(stall_ms)]
+    peer = subprocess.Popen(argv,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, bufsize=0)
     deadline = time.monotonic() + QEMU_TIMEOUT_S
@@ -25201,7 +25258,8 @@ def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None,
     peer = None
     timeout_s = _case_timeout(case, QEMU_TIMEOUT_S)
     try:
-        peer, port = _start_peer(netpeer, net.get("script", "ping"))
+        peer, port = _start_peer(netpeer, net.get("script", "ping"),
+                                 net.get("stall_ms", NET_STALL_ENV_MS))
         if command is not None:
             cmd = command(port, child.fileno())
         else:

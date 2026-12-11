@@ -131,7 +131,8 @@ drivers/           # userspace device drivers and the protocol packages their
                    # model of the process's loop (a second stack the peer)
                    # for its hosted tests, and svc-net/ the process around
                    # it, whose interface setup is its build input
-                   # `netconfig` and which draws its key through seeddraw/,
+                   # `netconfig`, whose give-up limits are its build input
+                   # `nettiming`, and which draws its key through seeddraw/,
                    # the draw that waits for the kernel's seed. uartcore/ is
                    # the UART drivers' hosted core: the receive and transmit
                    # rings, gap marks, held reads and writes, sync marks and the

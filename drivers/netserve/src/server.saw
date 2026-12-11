@@ -91,6 +91,7 @@ import sockproto.{Accepted, Frame, InterfaceStatus, Opened, RingCounts, SockBody
 import netstack.{CallError, Config, ConnId, Delivery, Ipv4Addr, MacAddr, OpenError, Sink,
                  SinkError, SocketAddr, Stack, MAX_UDP_DATA, PORT_KEY_BYTES}
 import netstack.bytes.{count_up, put_bytes}
+import netstack.arp
 import netstack.dhcp
 import netstack.dns
 import netstack.isn.{KEY_BYTES, siphash}
@@ -132,6 +133,27 @@ public static BACKLOG: Int = 4
 /// before a `Resolve` is answered `TimedOut`.
 public static DNS_RETRY_MS: UInt64 = 1000
 public static DNS_TRIES: UInt32 = 3
+
+/// How the server's give-ups are set. A give-up is the end of a wait on a
+/// peer: a frame dropped for want of its next hop's address, a `Resolve`
+/// answered `TimedOut`. A retry keeps its protocol interval whatever is set
+/// here (ARP asks each `arp.REQUEST_INTERVAL_MS`, a DNS query goes again each
+/// `DNS_RETRY_MS`); only how long the server keeps trying moves.
+public struct Timing {
+    /// How long a frame waits on its next hop's address before it is dropped.
+    public arp_pending_ms: UInt64,
+    /// How many times a `Resolve`'s query goes out before it is answered
+    /// `TimedOut`.
+    public dns_tries: UInt32,
+}
+
+extension Timing {
+    /// The limits a server has unless it is given others:
+    /// `arp.PENDING_TIMEOUT_MS` and `DNS_TRIES`.
+    public static func standard() -> Timing {
+        Timing(arp_pending_ms: arp.PENDING_TIMEOUT_MS, dns_tries: DNS_TRIES)
+    }
+}
 
 /// The bytes of the secret a server is made with: the first `KEY_BYTES` key
 /// the stack's TCP sequence numbers, the next `KEY_BYTES` key the server's
@@ -814,6 +836,8 @@ public struct Server<M: Shared, L: Link> {
     /// The TCP connections a client closed, which go on to their end after
     /// the socket is gone.
     private closing: [ConnId?; TCP_CONNECTIONS],
+    /// The tries a `Resolve` gets (`Timing.dns_tries`).
+    private dns_tries: UInt32,
 }
 
 extension Server<M: Shared, L: Link>: NoCopy {}
@@ -908,7 +932,14 @@ extension Server<M: Shared, L: Link> {
         }
         Server(dns_note: DnsNote.none(), stack: stack, io: move io, clients: move list, setup: setup, mtu: mtu, dhcp: None,
                dns_server: dns_server, k0: le64(&secret, KEY_BYTES), k1: le64(&secret, KEY_BYTES + 8), draws: 0,
-               closing: [None; TCP_CONNECTIONS])
+               closing: [None; TCP_CONNECTIONS], dns_tries: DNS_TRIES)
+    }
+
+    /// Sets the limits the server gives up at, in place of
+    /// `Timing.standard()`'s.
+    public func set_timing(&var self, timing: Timing) {
+        self.stack.set_arp_pending_timeout(timing.arp_pending_ms)
+        self.dns_tries = timing.dns_tries
     }
 
     // -------------------------------------------------------------------------
@@ -1691,14 +1722,14 @@ extension Server<M: Shared, L: Link> {
     }
 
     /// Sends each unanswered query again after `DNS_RETRY_MS`, and gives
-    /// one up after `DNS_TRIES`.
+    /// one up after `dns_tries` (`DNS_TRIES` unless `set_timing` changed it).
     func retry_resolves(&var self, now: UInt64) {
         var c = 0
         while c < self.clients.len() {
             let held = self.clients[c].resolving
             if let r = held {
                 if not r.done && now >= r.sent_at && now - r.sent_at >= DNS_RETRY_MS {
-                    if r.tries >= DNS_TRIES {
+                    if r.tries >= self.dns_tries {
                         var given_up = r
                         given_up.done = true
                         given_up.status = SockStatus.TimedOut

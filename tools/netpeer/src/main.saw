@@ -1,6 +1,6 @@
 //! netpeer: the gate's network peer.
 //!
-//!     netpeer serve --script NAME
+//!     netpeer serve --script NAME [--stall-ms N]
 //!         listens on a loopback port the system picks and prints `port N` as
 //!         its first line, accepts the one connection QEMU's `-netdev stream`
 //!         makes, and answers the guest's frames as the script NAME (`ping`,
@@ -8,7 +8,11 @@
 //!         `tcp_echo`, `tcp_reorder`, `svc`, `svc_ids` or `tcp_drop`;
 //!         src/peer.saw) says. It
 //!         prints a line for each thing it saw, and `peer: closed after N
-//!         frames` when the guest's end of the stream closes, then exits 0
+//!         frames` when the guest's end of the stream closes, then exits 0.
+//!         With `--stall-ms N` the peer answers the first ARP request for its
+//!         address and the first DNS query N milliseconds late, as a peer
+//!         whose host stalled would, which a stack's give-ups are tested
+//!         against (`Peer.stalls`)
 //!
 //! A frame crosses the stream as a four-byte big-endian length and the frame.
 //! The peer sends only what a guest frame caused, and the one frame `greet`
@@ -17,6 +21,7 @@
 //! `error: ...` and a nonzero exit.
 
 import std.data.{Data}
+import std.task.{sleep}
 import std.env.{Env}
 import std.file.{File}
 import std.path.{Path}
@@ -36,7 +41,7 @@ extension Failure: Error {
 }
 
 func usage() -> String {
-    "usage: netpeer serve --script ping|burst|log|silent|greet|dhcp|dhcp_retry|dns|tcp_echo|tcp_reorder|svc|tcp_drop"
+    "usage: netpeer serve --script ping|burst|log|silent|greet|dhcp|dhcp_retry|dns|tcp_echo|tcp_reorder|svc|tcp_drop [--stall-ms N]"
 }
 
 func main() -> Int {
@@ -51,7 +56,7 @@ func run() -> Result<Void, Failure> {
     let args = try Env.args() catch {
         return Failure(message: "could not read the arguments: {error}")
     }
-    if args.len() != 4 || not (args.get(1) ?? "").equals("serve") ||
+    if (args.len() != 4 && args.len() != 6) || not (args.get(1) ?? "").equals("serve") ||
        not (args.get(2) ?? "").equals("--script") {
         return Failure(message: usage())
     }
@@ -59,11 +64,22 @@ func run() -> Result<Void, Failure> {
     guard let script = Script.named(name) else {
         return Failure(message: "no script named `{name}`: {usage()}")
     }
-    try serve(script)
+    var stall_ms: UInt64 = 0
+    if args.len() == 6 {
+        let digits = args.get(5) ?? ""
+        guard let n = digits.to_uint() else {
+            return Failure(message: usage())
+        }
+        if not (args.get(4) ?? "").equals("--stall-ms") {
+            return Failure(message: usage())
+        }
+        stall_ms = n as UInt64
+    }
+    try serve(script, stall_ms)
 }
 
 /// Listens, announces the port and serves the one connection to its end.
-func serve(script: Script) -> Result<Void, Failure> {
+func serve(script: Script, stall_ms: UInt64) -> Result<Void, Failure> {
     let listener = try TcpListener.listen(port: 0) catch {
         return Failure(message: "listen: {error}")
     }
@@ -105,7 +121,7 @@ func serve(script: Script) -> Result<Void, Failure> {
                 return Failure(message: "{error}")
             }
             guard let frame = next else { break }
-            let sent = try answer(&stream, &var peer, &frame)
+            let sent = try answer(&stream, &var peer, &frame, stall_ms)
             if not sent {
                 // The guest has ended and closed its end: nothing was waiting
                 // for this answer.
@@ -135,8 +151,12 @@ func wait_for_go() unsafe -> Result<Void, Failure> {
 /// has gone, which is how a guest that has finished looks to a peer answering
 /// its last frame.
 func answer(stream: &TcpStream, peer: &var Peer,
-            frame: &Data) -> Result<Bool, Failure> {
+            frame: &Data, stall_ms: UInt64) -> Result<Bool, Failure> {
+    let stalled = stall_ms > 0 && peer.stalls(&frame)
     let handled = peer.handle(&frame)
+    if stalled {
+        sleep(Duration.ms(stall_ms))
+    }
     return try send(&stream, &handled)
 }
 
