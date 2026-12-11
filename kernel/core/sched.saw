@@ -81,6 +81,8 @@ import kcore.refs.{disown_shared, drop_reference, free_object, notify_ready,
                    unref_object, waitable_obj_type}
 import kcore.threads.{
     CURRENT_THREAD,
+    DOMAIN_STALE,
+    Entry,
     current_thread,
     thread_on,
     LAST_PROT_PROCESS,
@@ -238,8 +240,47 @@ public(package) func stamp_interrupt_latency(t: ThreadIndex) unsafe {
     }
 }
 
+/// Whether the entry `e`, which has dispatched its op, returns to the thread
+/// it began with, and none of what the exit path does (`drain_deaths`,
+/// `pick_next`, `leave`) has anything to do: the exit then resumes the
+/// thread's own frame without running any of them.
+///
+/// Each condition is one that makes the full path act, so a thread that fails
+/// one takes the full path, which is the whole of the exit's behaviour:
+///
+///   - no thread runs: the harness kernels, whose full path answers the same
+///     frame;
+///   - a process is owed an end (`DOOM_PENDING`, `DOOM_DEFERRED`) or a
+///     `Created` one nothing names (`UNSTARTED_PENDING`): `drain_deaths` makes
+///     it. A thread's own process owed an end is among these, since the doom
+///     raises `DOOM_PENDING` and nothing clears it but the drain;
+///   - a reschedule is asked of this core (`NEED_RESCHED`): a tick, a wake
+///     above the thread, a yield, a section's deferral;
+///   - the thread is not `Running`: it parked, exited or was readied behind
+///     another;
+///   - this core's domain is stale (`DOMAIN_STALE`): `leave` replays it;
+///   - the thread is owed a latency reading (`latency_irq`):
+///     `stamp_interrupt_latency` takes it.
+///
+/// `e` is valid on the terms `Entry` gives: the thread has not been switched
+/// or retired since the entry began.
+public(package) func stays_current(e: &Entry) unsafe -> Bool {
+    let me = e.core
+    if e.thread == NO_THREAD || DOOM_PENDING || UNSTARTED_PENDING ||
+       DOOM_DEFERRED || NEED_RESCHED[me] || DOMAIN_STALE[me] {
+        return false
+    }
+    borrow var thread = threads().at(e.thread) {
+        match thread.state {
+            case Running -> thread.latency_irq == 0,
+            case _ -> false,
+        }
+    }
+}
+
 /// Choose the thread to run next and return the frame to resume in, or
-/// `IDLE_ANSWER` when this core has nothing to run.
+/// `IDLE_ANSWER` when this core has nothing to run. `me` is this core
+/// (`this_core()`), which the caller has resolved.
 ///
 /// This is the only switch point. `ktrap` returns whatever this returns, and
 /// the HAL's trap entry resumes that frame, so every context switch is this
@@ -249,7 +290,7 @@ public(package) func stamp_interrupt_latency(t: ThreadIndex) unsafe {
 /// Both early returns keep the same thread, so the protection domain cannot
 /// have changed at either. That is why the reload lives at the tail, in
 /// `run_thread`, and not at the top of this function.
-public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF_STAMPS { stamp(Stamp.PickBegin) }
+public(package) func pick_next(me: Int, current_frame: UInt) unsafe -> UInt { if hal.PROF_STAMPS { stamp(Stamp.PickBegin) }
     if hal.PROF_STAMPS { tick_stamp(TickStamp.PickBegin) }
     if hal.PROF_STAMPS { sys_stamp(SysStamp.PickBegin) }
     // First, so that what the trap just did is whole before anything is
@@ -259,7 +300,6 @@ public(package) func pick_next(current_frame: UInt) unsafe -> UInt { if hal.PROF
     // (`drain_deaths`).
     drain_deaths()
     if hal.PROF_STAMPS { tick_stamp(TickStamp.Drained) }
-    let me = this_core()
     let cur = thread_on(me)
     if cur == NO_THREAD {
         return current_frame
@@ -2009,6 +2049,13 @@ public(package) func current_doomed(t: ThreadIndex) unsafe -> Bool {
     if not doomed(p) {
         return false
     }
+    settle_owed(p)
+}
+
+/// `current_doomed`'s answer for a process `p` known to be owed an end, for a
+/// caller that read the record itself: the end is made here, or, while another
+/// core runs `p`, the core's retry is set on it and the answer is yes.
+public(package) func settle_owed(p: ProcessIndex) unsafe -> Bool {
     if running_elsewhere(p) >= 0 {
         set_retry_process(p)
         return true

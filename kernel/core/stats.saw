@@ -137,10 +137,20 @@ unsafe static var STATS_STORAGE: [UInt64; STORAGE_DOUBLEWORDS] = [0; STORAGE_DOU
 /// falls on. A grain finer than a doubleword is already satisfied and the
 /// distance is zero; a coarser one is a multiple of eight.
 func stats_first() unsafe -> Int {
+    if FIRST_KNOWN != 0 {
+        return FIRST_KNOWN - 1
+    }
     let raw = ((&var STATS_STORAGE) as UnsafePointer<UInt64>) as UInt
     let aligned = align_up(raw, hal.PROT_GRAIN)
-    ((aligned - raw) / (DOUBLEWORD_BYTES as UInt)) as Int
+    let first = ((aligned - raw) / (DOUBLEWORD_BYTES as UInt)) as Int
+    FIRST_KNOWN = first + 1
+    first
 }
+
+/// `stats_first`'s answer plus one once it has been worked out, or 0 before:
+/// the storage does not move, so the measure is made once and every trap's
+/// count reads it.
+unsafe static var FIRST_KNOWN: Int = 0
 
 /// Where the region is to the kernel: the address the kernel's own loads and
 /// stores use, aligned to this target's real protection granularity.
@@ -191,17 +201,24 @@ func row_ok(row: BodyIndex) -> Bool {
     true
 }
 
-/// Add one to a column of `row`. The trap path's whole contact with the region.
-///
-/// One load and one store, which is why the write side does not go through a
-/// typed overlay (see the section header above).
-public(package) func stats_bump(row: BodyIndex, column: Int) unsafe {
+/// Which doubleword of the storage `row`'s first column sits at, for a trap
+/// to charge: the trap path asks once per entry and adds the column's slot to
+/// it for each count (`stats_bump_at`).
+public(package) func stats_row_at(row: BodyIndex) unsafe -> Int {
     if not row_ok(row) {
         fatal_kernel("a trap was charged to a process body with no stats row",
                      row as UInt)
-        return
+        return 0
     }
-    let at = column_at(stats_first(), row, column)
+    column_at(stats_first(), row, 0)
+}
+
+/// Add one to the doubleword `at` of the storage, a column of the row
+/// `stats_row_at` named. The trap path's whole contact with the region.
+///
+/// One load and one store, which is why the write side does not go through a
+/// typed overlay (see the section header above).
+public(package) func stats_bump_at(at: Int) unsafe {
     STATS_STORAGE[at] = STATS_STORAGE[at] + 1
 }
 

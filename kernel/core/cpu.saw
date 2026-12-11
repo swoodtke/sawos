@@ -67,7 +67,13 @@ static LOCK_HOLDER: Atomic<Int> = Atomic(1)
 
 /// Whether this core holds the kernel lock.
 public func kernel_lock_held() -> Bool {
-    LOCK_HOLDER.load() == this_core() + 1
+    kernel_lock_held_by(this_core())
+}
+
+/// Whether core `me`, which the caller has resolved (`this_core()`), holds the
+/// kernel lock.
+public func kernel_lock_held_by(me: Int) -> Bool {
+    LOCK_HOLDER.load() == me + 1
 }
 
 /// Take the kernel lock, waiting for the cores ahead in the queue. Every take
@@ -77,13 +83,29 @@ public func kernel_lock_held() -> Bool {
 /// otherwise take the free lock and run on. The caller has checked that this
 /// core does not hold it.
 public func kernel_lock_take() {
-    let ticket = LOCK_NEXT.fetch_add(1)
-    stop_poll()
-    while LOCK_SERVING.load() != ticket {
-        stop_poll()
+    kernel_lock_take_by(this_core())
+}
+
+/// `kernel_lock_take` for core `me`, which the caller has resolved.
+///
+/// The lock is free exactly when the next ticket is the one being served, and
+/// then one compare-and-swap of the next-ticket word takes the ticket being
+/// served: the take is served at once, in the order the queue would have given
+/// it, and the wait loop is not entered. The swap fails when another core took
+/// a ticket between the read and the swap, and the take then queues behind it
+/// as every take does.
+public func kernel_lock_take_by(me: Int) {
+    let serving = LOCK_SERVING.load()
+    var ticket = serving
+    if LOCK_NEXT.compare_exchange(serving, serving + 1).is_err() {
+        ticket = LOCK_NEXT.fetch_add(1)
     }
-    LOCK_HOLDER.store(this_core() + 1)
-    stop_poll()
+    stop_poll_on(me)
+    while LOCK_SERVING.load() != ticket {
+        stop_poll_on(me)
+    }
+    LOCK_HOLDER.store(me + 1)
+    stop_poll_on(me)
 }
 
 /// Give the kernel lock back to the next core in the queue. The caller holds
@@ -171,7 +193,12 @@ func running_words() unsafe -> UnsafePointer<Atomic<Int>> {
 
 /// Publish `p` as the process this core runs, `NO_PROCESS` for none.
 public func set_running_process(p: ProcessIndex) unsafe {
-    running_words()[this_core()].store(p)
+    set_running_process_on(this_core(), p)
+}
+
+/// `set_running_process` for core `me`, which the caller has resolved.
+public func set_running_process_on(me: Int, p: ProcessIndex) unsafe {
+    running_words()[me].store(p)
 }
 
 /// The core other than this one that is running process `p`'s user code, or
@@ -375,11 +402,16 @@ public func stop_other_cores() unsafe {
 /// Park this core if another core is stopping the machine, and raise the stop
 /// a harness kernel asked of it (`ask_stop`).
 public func stop_poll() {
+    stop_poll_on(this_core())
+}
+
+/// `stop_poll` for core `me`, which the caller has resolved.
+public func stop_poll_on(me: Int) {
     let s = STOP.load()
-    if s != 0 && s != this_core() + 1 {
+    if s != 0 && s != me + 1 {
         stop_park()
     }
-    if STOP_ASKED.load() == this_core() + 1 {
+    if STOP_ASKED.load() == me + 1 {
         sos_stop_asked()
     }
 }

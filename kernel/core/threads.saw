@@ -12,6 +12,7 @@ import hal
 
 import sosabi.{BANDS}
 import kcore.limits.{
+    BodyIndex,
     ProcessIndex,
     FRAME_ARENA_WORDS,
     MAX_SLAB_EXTENTS,
@@ -419,9 +420,46 @@ public(package) func current_thread() unsafe -> ThreadIndex {
 /// Core `me`'s running thread's slot, or `NO_THREAD`: `current_thread` for a
 /// caller that already resolved its core (`kcore.cpu.this_core`) and asks
 /// more than once. The answer holds until the core installs another thread
-/// (`kcore.sched.run_thread`) or retires its own (`retire_current`).
+/// (`kcore.sched.run_thread`) or retires its own (`retire_current`); an
+/// `Entry` made from it holds for the same span.
 public(package) func thread_on(me: Int) unsafe -> ThreadIndex {
     CURRENT_THREAD[me]
+}
+
+/// What one kernel entry resolves at its start, once: the core it runs on, the
+/// thread that core is running, that thread's process and what the entry's
+/// checks and counts read of the two. Every step of the entry takes it in
+/// place of asking `this_core`, `current_thread` or `body_of` again, each of
+/// which is a slab lookup or a read of the hardware.
+///
+/// It is valid from the entry until this core installs another thread
+/// (`kcore.sched.run_thread`) or retires its own (`retire_current`), and
+/// nothing after that point may read it: `leave` and the switch resolve their
+/// own. It holds because the whole entry runs under the kernel lock (spec
+/// §9b), each core writes only its own `CURRENT_THREAD`, and the entry does
+/// not move to another core. A thread's slot, its process's record and the
+/// body behind it are not freed while the thread is the core's current thread
+/// (`spared`).
+///
+/// The copied fields are read once and are not kept current. `canary_at`
+/// is fixed from the process's load to its end, and `stats_at`, the storage
+/// index of the body's row of the stats region (`kcore.stats.stats_row_at`),
+/// for as long as the body is the process's (`ProcessBody.stats_at`). `process`
+/// and `body` are fixed for the thread's life: a thread never changes process,
+/// and a process keeps its body until it is torn down, which an op of the
+/// entry's own does only by ending the process, so nothing after such an op
+/// returns to read the record.
+///
+/// With no running thread (the harness kernels, which enter user mode with no
+/// object model) `process` is process 0, the only one there is, and
+/// `body` is `NO_BODY`: nothing that reads the body runs without a thread.
+public(package) struct Entry {
+    public(package) core: Int,
+    public(package) thread: ThreadIndex,
+    public(package) process: ProcessIndex,
+    public(package) body: BodyIndex,
+    public(package) canary_at: UInt,
+    public(package) stats_at: Int,
 }
 
 /// The ready lists (spec §7): per core, one FIFO of runnable threads per
@@ -1258,15 +1296,4 @@ public(package) func lock_recompute(t: ThreadIndex) {
             ThreadIndex(thread.lock_holder - 1)
         }
     }
-}
-
-/// The calling process: the process of the running thread. Before there are
-/// threads it is process 0, the only one there is (harness kernels that enter
-/// user mode with no object model still make syscalls).
-public(package) func calling_process() unsafe -> ProcessIndex {
-    let t = current_thread()
-    if t == NO_THREAD {
-        return ProcessIndex(0)
-    }
-    ProcessIndex(threads().at(t).process)
 }
