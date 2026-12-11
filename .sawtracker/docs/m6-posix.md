@@ -96,7 +96,10 @@ without fork, interactive `SIGINT`), and builds toybox with
 >    windows. (Section 3.4.)
 > 13. **A disarm or re-arm keeps a due `SIGALRM` (t14).** The main thread
 >    raises it itself when it finds the deadline passed and the fire not yet
->    delivered. Case: `posix_alarm_race`. (Section 3.8, unit U16.)
+>    taken; the signal thread counts a fire as taken (fetch-add, release) the
+>    moment its wait returns, before delivering it, so one expiry runs the
+>    handler once. Cases: `posix_alarm_race` and its two-core variant.
+>    (Section 3.8, unit U16.)
 > 14. **The signal pipe is scanned before the Timer (t15).** The Timer is
 >    attached first and the pipe last; a wait delivers the first ready
 >    attachment and `Add` prepends. Case: a 1 µs interval, then `kill
@@ -1215,18 +1218,23 @@ multi-source wait, so the second job needs no executor and no new mechanism.
 - A fire is `SIGALRM`, taken through the same disposition and blocked-set
   reads as a signal from the pipe: pending if blocked, the main thread woken
   if caught, the process ended with `0x100 | SIGALRM` if default. A fire count
-  above one is one `SIGALRM`, as standard signals coalesce. The thread adds
-  each count to an atomic word of fires delivered, stored with release.
+  above one is one `SIGALRM`, as standard signals coalesce. As soon as its
+  wait returns the Timer, before it delivers anything, the thread adds the
+  count to an atomic word of fires taken (a fetch-add with release), so the
+  word counts what the thread has taken from the Timer, not what it has
+  delivered, and the main thread's check below never raises a fire the
+  thread already holds.
 - **A disarm or re-arm keeps a due `SIGALRM`** (finding 13). Arming and
   disarming a Timer clear its fire count, and the signal thread, at the main
   thread's level, may not have run since a fire: a wake does not preempt.
   So before it re-arms or disarms, the main thread compares what its record
   says is due (one fire once a one-shot's deadline has passed; for an
   interval, one more for each period since the first expiry) with the fires
-  delivered (an acquire load), and when more are due it raises `SIGALRM`
-  itself through the atomic pending set and the disposition rules, as the
-  signal thread would. A duplicate from the signal thread coalesces, since
-  standard signals are a set. The idiom `alarm(n); blocking op; alarm(0)`
+  taken (an acquire load), and when more are due it raises `SIGALRM` itself
+  through the atomic pending set and the disposition rules, as the signal
+  thread would. A fire the thread has taken is counted before it is
+  delivered, so a fire is raised by one side or the other, never both: the
+  handler runs once per expiry. The idiom `alarm(n); blocking op; alarm(0)`
   thus never loses a timeout that expired as the op returned.
 - `getitimer` is computed by the main thread from what it armed (the first
   expiry on the monotonic clock, and the interval) and the clock: the time to
@@ -1921,7 +1929,7 @@ Nothing waits on time: the Ctrl-C case waits for text the command printed.
 | `posix_spawn_actions` | file actions applied in order: `addclose` (and of an fd not open, ignored), `adddup2` (onto itself clearing `FD_CLOEXEC`; `0` to `1` before a pipe to `0`, the swap `xpopen_setup` makes), `addopen` with `O_CREAT` in `/tmp` relative to an `addchdir_np`, `addchdir_np("/bin")` then the path `./ls`, which runs `/bin/ls` (finding 9), `posix_spawnp` with an `addopen(O_CREAT\|O_EXCL)` and a `PATH` whose first entry holds a mode-644 copy of the program, which succeeds with the second entry and creates the file once (finding 10), close-on-exec fds not inherited, a directory fd inherited with its path (the child's `fchdir` to it and `openat` of a plain name under it), the parent's table unchanged after; attributes: `SETPGROUP` (a `kill` of the new group reaches the child alone), `SETSID`, `SETSIGMASK` (a signal sent before the child unblocks it is delivered at the unblock), `SETSIGDEF` (an ignored `SIGTERM` defaulted in the child; a caught one is default in any case) |
 | `posix_spawn_fail` | `posix_spawn` answers `ENOENT`, `ENOEXEC` (a text file), `EBADF` (an `adddup2` from a closed fd) and leaves no child (`waitpid` answers `ECHILD`); argv and envp counted at exactly `sysconf(_SC_ARG_MAX)` spawn and the child sees them whole, and one byte more answers `E2BIG` (finding 11); `posix_spawnp` goes past an `EACCES` entry of `PATH` to a later one; `fork` and `vfork` answer `ENOSYS` |
 | `posix_alarm` | a caught `SIGALRM`: `alarm(1)`, then `pause()` until the handler's flag is set, each `pause` answering `EINTR` once the handler has run, whether the signal came before the park or during it (the case waits on the handler, never on the clock); `alarm(1000)` then `alarm(0)` answers more than 0 and at most 1000, and `getitimer` then reads zero (a stall long enough to break the lower bound outlasts the harness's timeout first); `setitimer` with an interval: the handler's count reaches 2, waited on; `ITIMER_VIRTUAL` is `EINVAL`; a negative `tv_sec` and a `tv_usec` of 10^6 are `EINVAL`, and the largest `tv_sec` is accepted and never fires before the case ends; a 1 µs interval with a caught `SIGALRM`, after which the parent's `kill -TERM` ends the child, read as killed by `SIGTERM` (finding 14); default `SIGALRM` ends a child, which its parent reads as killed by `SIGALRM` |
-| `posix_alarm_race` | in an image with no tick, on one core, so the signal thread cannot run while the main thread does: `alarm(1)`, a spin on `clock_gettime` (a syscall that never reschedules) until the deadline has passed, then `alarm(0)` answers 0 and the `SIGALRM` handler runs at its return (finding 13). A stalled host only lengthens the spin |
+| `posix_alarm_race` | in an image with no tick, on one core, so the signal thread cannot run while the main thread does: `alarm(1)`, a spin on `clock_gettime` (a syscall that never reschedules) until the deadline has passed, then `alarm(0)` answers 0 and the `SIGALRM` handler runs at its return (finding 13). A stalled host only lengthens the spin. Two-core variant: the signal thread on core 1 is held by a probe hook between its wait's return and its delivery, and released only once the main thread's `alarm(0)` has answered; the handler must run exactly once. A mutant that adds the count after delivery runs it twice |
 | `posix_signals` | a caught `SIGUSR1` interrupting a blocked pipe read (`EINTR`, and `SA_RESTART`), default `SIGTERM`, `SIGKILL`, `SIGPIPE`; a blocked `SIGUSR1` left pending across `exec`, delivered when the new image unblocks it, and an interval timer still firing after the `exec` (finding 16) |
 | `posix_signal_storm` | the toggle-under-kill-storm case (finding 5): on arm64, and as a hosted test on two host threads with a racy mutant that must fail |
 | `posix_ipc_costs` | the client's exact syscall counts for each row of Section 3.10's table, from `ProcessOp.Stats` before and after |
