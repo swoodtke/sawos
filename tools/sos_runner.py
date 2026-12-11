@@ -650,6 +650,9 @@ LOCK_RAW_PKG = os.path.join(TESTS_DIR, "lock-raw")
 LOCK_WORD_PKG = os.path.join(TESTS_DIR, "lock-word")
 WAIT_WORD_ROOT_PKG = os.path.join(TESTS_DIR, "wait-word-root")
 WAIT_WORD_CHILD_PKG = os.path.join(TESTS_DIR, "wait-word-child")
+DOOR_ALIGN_OUT_ROOT_PKG = os.path.join(TESTS_DIR, "door-align-out-root")
+DOOR_ALIGN_IN_ROOT_PKG = os.path.join(TESTS_DIR, "door-align-in-root")
+DOOR_ALIGN_CHILD_PKG = os.path.join(TESTS_DIR, "door-align-child")
 DEADLINE_WAITER_PKG = os.path.join(TESTS_DIR, "deadline-waiter")
 DEADLINE_JOIN_PKG = os.path.join(TESTS_DIR, "deadline-join")
 DEADLINE_LOCK_PKG = os.path.join(TESTS_DIR, "deadline-lock")
@@ -7284,6 +7287,49 @@ TEST_CASES = [
             "SOS: process fault: access denied process={one}",
             "SOS waitwords: latched ended status=131075",
             "SOS waitwords: done",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
+        # The copy-out door's own alignment test. `Clock.Now` copies its record
+        # out with no check of the buffer before it, so a buffer one byte off a
+        # word is refused by the door alone: `BadAlign` (10) for the first
+        # round, and the same read into an aligned buffer is `Ok` for the
+        # second. A status word is `Exited` (1) << 16 with the child's code, or
+        # `Faulted` (2) << 16 with the reason.
+        "name": "copy_out_door_align",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DOOR_ALIGN_OUT_ROOT_PKG,
+        "children": [DOOR_ALIGN_CHILD_PKG],
+        "expect_out": [
+            "{banner}",
+            "SOS dooralign: clock odd: a read into a buffer one byte off",
+            "SOS: process fault: buffer is not word-aligned process={one}",
+            "SOS dooraligns: clock odd ended status=131082",
+            "SOS dooralign: clock ok: status 0",
+            "SOS dooraligns: clock ok ended status=65536",
+            "SOS dooraligns: done",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
+        # The copy-in door's own alignment test. `Timer.Arm` copies its record
+        # in with no check of the source before it, so a record one byte off a
+        # word is refused by the door alone: `BadAlign` (10) for the first
+        # round, and the same arm from an aligned record is `Ok` for the
+        # second.
+        "name": "copy_in_door_align",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DOOR_ALIGN_IN_ROOT_PKG,
+        "children": [DOOR_ALIGN_CHILD_PKG],
+        "expect_out": [
+            "{banner}",
+            "SOS dooralign: timer odd: an arm from a record one byte off",
+            "SOS: process fault: buffer is not word-aligned process={one}",
+            "SOS dooraligns: timer odd ended status=131082",
+            "SOS dooralign: timer ok: status 0",
+            "SOS dooraligns: timer ok ended status=65536",
+            "SOS dooraligns: done",
         ],
         "expect_clean_exit": True,
     },
@@ -33968,10 +34014,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         },
         {
             # Where the cycles of one IPC round trip go, for a board
-            # (`--emit-flash`, at `--clock pll240 --flash qio80`; `--prof`
-            # and `--hot` choose the variant, `stamps` and the default hot
-            # key being the case's own; `--hot none` builds it without the
-            # kernel's hot path in IRAM): a client calls a server that
+            # (`--emit-flash`, with no `--clock`, `--flash` or `--prof`: the
+            # image description states them, `pll240`, `qio80` and `stamps`;
+            # `--hot` chooses the variant, `--hot none` building it without
+            # the kernel's hot path in IRAM): a client calls a server that
             # replies at once 37 times, reading the cycle counter around each
             # call (`tests/ipc-profile-client`, `tests/ipc-profile-server`),
             # and the kernel, built with the `prof` key on, stamps the stages
@@ -33986,7 +34032,6 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "image_file": {arch["name"]: "ipc_profile_esp32.toml" if esp32
                            else "ipc_profile_s3.toml"},
-            "prof": "stamps",
             "board_only": "its numbers are the part's: the emulator counts "
                           "instructions, not the cache's stalls",
             "expect_out": ["{banner}",

@@ -589,11 +589,20 @@ func grants_execute(p: ProcessIndex, pa: UInt, bytes: UInt) -> Bool {
     }
     var i: Int = 0
     borrow var body = processes().at(b) {
-        while i < body.grant_count {
-            let row = body.grants[i]
-            if row_executes(row) && pa < row_pa_end(row) &&
-               (row.pa <= pa || row.pa < end) {
-                return true
+        let n = body.grant_count
+        while i < n {
+            // Most rows do not execute, and a row is copied only when one does.
+            if (body.grants[i].perms & (SegFlag.Execute as UInt8)) != 0 {
+                // Fields in place, as `row_pa_end` reads them from a copy.
+                let row_pa = body.grants[i].pa
+                let span = body.grants[i].top - body.grants[i].base
+                var row_end = UInt.max
+                if span <= UInt.max - row_pa {
+                    row_end = row_pa + span
+                }
+                if pa < row_end && (row_pa <= pa || row_pa < end) {
+                    return true
+                }
             }
             i = i + 1
         }
@@ -679,22 +688,33 @@ public(package) func translate_user(
     need: UInt8
 ) -> Result<UInt, FaultReason> {
     let b = body_of(p)
-    var i: Int = 0
-    while i < processes().at(b).grant_count {
-        let row = processes().at(b).grants[i]
-        // Ordered so the subtraction cannot underflow: `row.top - va` is
-        // computed only once `va` is known to be inside the row.
-        if not row.device && (row.perms & need) == need &&
-           va >= row.base && va < row.top && bytes <= row.top - va {
-            let pa = row.pa + (va - row.base)
-            if grants_execute(p, pa, bytes) {
-                return FaultReason.BadBuffer
+    var found = false
+    var pa: UInt = 0
+    // One borrow of the body and fields read in place: a row is not copied
+    // out, and the slab accessor is not asked again for each row.
+    borrow var body = processes().at(b) {
+        let n = body.grant_count
+        var i: Int = 0
+        while i < n {
+            // Ordered so the subtraction cannot underflow: `top - va` is
+            // computed only once `va` is known to be inside the row.
+            if not body.grants[i].device && (body.grants[i].perms & need) == need &&
+               va >= body.grants[i].base && va < body.grants[i].top &&
+               bytes <= body.grants[i].top - va {
+                pa = body.grants[i].pa + (va - body.grants[i].base)
+                found = true
+                break
             }
-            return pa
+            i = i + 1
         }
-        i = i + 1
     }
-    return FaultReason.BadBuffer
+    if not found {
+        return FaultReason.BadBuffer
+    }
+    if grants_execute(p, pa, bytes) {
+        return FaultReason.BadBuffer
+    }
+    return pa
 }
 
 /// What each word of a process's stack guard holds from its placement on. Not
@@ -803,12 +823,21 @@ public(package) func stack_canary_broken(p: ProcessIndex, stride: UInt) unsafe -
     if at == 0 {
         return false
     }
-    var i = STACK_CANARY_WORDS
-    while i > 0 {
-        i = i - stride
-        if UnsafeMemory<UInt32, Normal>(at + (i + stride - 1) * CANARY_WORD_BYTES).read() != STACK_CANARY {
+    // The words read are the last of each run of `stride` words, highest
+    // first: an address stepped down by `stride` words from the guard's top
+    // word, `STACK_CANARY_WORDS / stride` times. The guard is
+    // `STACK_CANARY_WORDS` words long from `at`, so every address read is in
+    // it, and the step below the last one read, which nothing reads, wraps at
+    // worst to a number the loop does not use.
+    let step = stride &* CANARY_WORD_BYTES
+    var addr = at &+ (STACK_CANARY_WORDS - 1) &* CANARY_WORD_BYTES
+    var left = STACK_CANARY_WORDS / stride
+    while left > 0 {
+        if UnsafeMemory<UInt32, Normal>(addr).read() != STACK_CANARY {
             return true
         }
+        left = left - 1
+        addr = addr &- step
     }
     false
 }
@@ -1159,8 +1188,13 @@ public(package) func copy_out_check(p: ProcessIndex, dst: UInt, bytes: UInt) uns
 /// Nothing else in the kernel may dereference a user address for writing
 /// but `copy_out_swap`, below.
 public(package) func copy_out(p: ProcessIndex, dst: UInt, src: UInt, bytes: UInt) unsafe -> FaultReason? {
-    if let why = copy_out_check(p, dst, bytes) {
-        return why
+    // The check's two questions, asked once: alignment, then the one
+    // translation both the check and the copy would make. The translation
+    // holds across the copy because the caller's rows change only under the
+    // kernel lock (§9b), which this syscall holds throughout, and the copy
+    // takes no preemption point.
+    if (dst % word_bytes()) != 0 {
+        return FaultReason.BadAlign
     }
     // `dst` is the process's address and is resolved through its record
     // (`translate_user`: which bytes) and then reached through the linear map
@@ -1249,8 +1283,11 @@ public(package) func copy_in_check(p: ProcessIndex, src: UInt, bytes: UInt) unsa
 /// §2.1). Nothing else in the kernel may dereference a user address for
 /// reading.
 public(package) func copy_in(p: ProcessIndex, dst: UInt, src: UInt, bytes: UInt) unsafe -> FaultReason? {
-    if let why = copy_in_check(p, src, bytes) {
-        return why
+    // `copy_in_check`'s alignment rule, and its translation made once, the
+    // one the copy goes on to use; it holds for the reason `copy_out`'s does
+    // (the kernel lock is held from the translation to the end of the copy).
+    if (src % word_bytes()) != 0 {
+        return FaultReason.BadAlign
     }
     // As in `copy_out`: `src` is the process's address, resolved through its
     // record and then reached through the linear map; `dst` is the kernel's own

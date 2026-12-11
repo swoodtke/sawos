@@ -1,0 +1,151 @@
+// Test child for `copy_out_door_align` and `copy_in_door_align`, at the C
+// altitude: the address a call hands the kernel is its own to pick, which a
+// typed caller never names. The role its launcher gives it, as the bits of an
+// Event under `TAG_ROLE`, says which call it makes.
+//
+//   CLOCK ODD    reads the Clock into a buffer one byte past a word: the copy
+//                out door's alignment rule, the `BadAlign` fault. The call
+//                writes through `copy_out` with no check of the buffer before
+//                it, so the door's own test is the only one that can refuse
+//   CLOCK OK     the same read into an aligned buffer: `Ok`, the control
+//   TIMER ODD    arms a Timer from a record one byte past a word: the copy in
+//                door's alignment rule, the `BadAlign` fault, by the same
+//                reasoning
+//   TIMER OK     the same arm from an aligned record: `Ok`, the control
+
+import sos.{System, ClockType, ALL_RIGHTS,
+            sos_system_process_self, sos_system_clock_get,
+            sos_process_boot_handle_next, sos_process_exit, sos_event_receive,
+            sos_clock_now, sos_clock_timer_create, sos_timer_arm,
+            sos_timer_disarm}
+
+static TAG_ROLE: UInt = 40
+
+static ROLE_CLOCK_ODD: UInt = 1
+static ROLE_CLOCK_OK: UInt = 2
+static ROLE_TIMER_ODD: UInt = 3
+static ROLE_TIMER_OK: UInt = 4
+
+/// A call came back where it was to end this process.
+static EXIT_SURVIVED: UInt = 99
+/// A step before the one under test was refused, or no role was given.
+static EXIT_SETUP: UInt = 97
+
+static STATUS_OK: UInt = 0
+static NONE: UInt = 0
+
+/// A one-shot's delay, long enough that the Timer does not fire before the
+/// process ends.
+static ARM_DELAY_NS: UInt64 = 1000000000
+
+/// The words in a boot-handle record.
+static BOOT_WORDS: Int = 3
+
+unsafe static var ROLE: UInt = 0
+
+/// The buffer and the record: two doublewords, so one byte past the first is
+/// still this process's memory and the only thing wrong with it is its
+/// alignment.
+unsafe static var WORDS: [UInt64; 2] = [0; 2]
+
+func words() unsafe -> UnsafePointer<UInt64> {
+    (&var WORDS) as UnsafePointer<UInt64>
+}
+
+/// An address one byte past `words()`: in the process's memory, aligned to
+/// nothing.
+func odd() unsafe -> UnsafePointer<UInt64> {
+    (((&var WORDS) as UnsafePointer<UInt64>) as UInt + 1) as UnsafePointer<UInt64>
+}
+
+func word_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+/// The word an Event holds, drained.
+func event_word(handle: UInt) unsafe -> UInt {
+    var word: UInt = 0
+    let _ = sos_event_receive(handle, (&var word) as UnsafePointer<UInt>)
+    word
+}
+
+/// Take every record of the boot set and keep what the role's tag names.
+func drain(proc: UInt) unsafe {
+    var rec: [UInt; BOOT_WORDS] = [0; BOOT_WORDS]
+    let bytes = (BOOT_WORDS as UInt) * word_bytes()
+    while sos_process_boot_handle_next(proc, (&var rec) as UnsafePointer<UInt>,
+                                       bytes) == STATUS_OK {
+        if rec[0] == TAG_ROLE {
+            ROLE = event_word(rec[2])
+        }
+    }
+}
+
+/// A Monotonic Clock's word, or `NONE`.
+func clock(boot_handle: UInt) unsafe -> UInt {
+    var c: UInt = NONE
+    if sos_system_clock_get(boot_handle, ClockType.Monotonic as UInt,
+                            (&var c) as UnsafePointer<UInt>) != STATUS_OK {
+        return NONE
+    }
+    c
+}
+
+/// A Timer on the Clock, or `NONE`.
+func timer(boot_handle: UInt) unsafe -> UInt {
+    var t: UInt = NONE
+    if sos_clock_timer_create(clock(boot_handle),
+                              (&var t) as UnsafePointer<UInt>) != STATUS_OK {
+        return NONE
+    }
+    t
+}
+
+/// Run this process's role, and answer the exit code it ends with.
+func run_role(boot_handle: UInt) unsafe -> UInt {
+    let clock_bytes = sizeof<UInt64>() as UInt
+    let arm_bytes = (2 * sizeof<UInt64>()) as UInt
+    if ROLE == ROLE_CLOCK_ODD {
+        print("SOS dooralign: clock odd: a read into a buffer one byte off")
+        let _ = sos_clock_now(clock(boot_handle), odd(), clock_bytes)
+    } else if ROLE == ROLE_CLOCK_OK {
+        let status = sos_clock_now(clock(boot_handle), words(), clock_bytes)
+        print("SOS dooralign: clock ok: status {}", status)
+        return status
+    } else if ROLE == ROLE_TIMER_ODD {
+        let t = timer(boot_handle)
+        if t == NONE {
+            return EXIT_SETUP
+        }
+        print("SOS dooralign: timer odd: an arm from a record one byte off")
+        let _ = sos_timer_arm(t, odd(), arm_bytes)
+    } else if ROLE == ROLE_TIMER_OK {
+        let t = timer(boot_handle)
+        if t == NONE {
+            return EXIT_SETUP
+        }
+        WORDS[0] = ARM_DELAY_NS
+        WORDS[1] = 0
+        let status = sos_timer_arm(t, words(), arm_bytes)
+        print("SOS dooralign: timer ok: status {}", status)
+        let _ = sos_timer_disarm(t)
+        return status
+    } else {
+        return EXIT_SETUP
+    }
+    EXIT_SURVIVED
+}
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+    var proc: UInt = NONE
+    if sos_system_process_self(
+           boot_handle, ALL_RIGHTS as UInt,
+           (&var proc) as UnsafePointer<UInt>) != STATUS_OK {
+        let _ = system.debug_print("SOS dooralign: no process handle\n")
+        return
+    }
+    drain(proc)
+    let _ = sos_process_exit(proc, run_role(boot_handle))
+}

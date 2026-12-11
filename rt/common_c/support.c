@@ -95,3 +95,109 @@ extern unsigned char _arena_end[];
 usize sos_arena_base(void) { return (usize)_arena_start; }
 
 usize sos_arena_size(void) { return (usize)(_arena_end - _arena_start); }
+
+// ---- memcpy, memset, memmove ------------------------------------------------
+//
+// The compiler calls these to copy and zero values (a record handed through a
+// frame, an array initialised). The language's own definitions are weak and
+// copy a byte at a time; these are the environment's, which win at the link,
+// and move a word at a time when the addresses allow it. A word access on
+// a target that traps an unaligned one is made only when every address it
+// touches is aligned, so a byte-aligned buffer takes the byte loop. Each is
+// built without the builtin forms so a loop here is never rewritten into a
+// call of the routine it implements.
+
+typedef u32 __attribute__((may_alias)) word_t;
+
+#define SOS_NO_BUILTIN __attribute__((no_builtin))
+
+SOS_NO_BUILTIN void *memcpy(void *dst, const void *src, usize n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    // Both addresses misaligned the same way: bytes up to the first aligned
+    // address, then words.
+    if ((((usize)d ^ (usize)s) & (sizeof(word_t) - 1)) == 0) {
+        while (n != 0 && (((usize)d) & (sizeof(word_t) - 1)) != 0) {
+            *d++ = *s++;
+            n--;
+        }
+    }
+    if ((((usize)d | (usize)s) & (sizeof(word_t) - 1)) == 0) {
+        while (n >= 4 * sizeof(word_t)) {
+            word_t a = ((const word_t *)s)[0];
+            word_t b = ((const word_t *)s)[1];
+            word_t c = ((const word_t *)s)[2];
+            word_t e = ((const word_t *)s)[3];
+            ((word_t *)d)[0] = a;
+            ((word_t *)d)[1] = b;
+            ((word_t *)d)[2] = c;
+            ((word_t *)d)[3] = e;
+            d += 4 * sizeof(word_t);
+            s += 4 * sizeof(word_t);
+            n -= 4 * sizeof(word_t);
+        }
+        while (n >= sizeof(word_t)) {
+            *(word_t *)d = *(const word_t *)s;
+            d += sizeof(word_t);
+            s += sizeof(word_t);
+            n -= sizeof(word_t);
+        }
+    }
+    while (n != 0) {
+        *d++ = *s++;
+        n--;
+    }
+    return dst;
+}
+
+SOS_NO_BUILTIN void *memset(void *dst, int c, usize n) {
+    unsigned char *d = (unsigned char *)dst;
+    unsigned char byte = (unsigned char)c;
+    if ((((usize)d) & (sizeof(word_t) - 1)) == 0) {
+        word_t w = byte;
+        w |= w << 8;
+        w |= w << 16;
+        while (n >= 4 * sizeof(word_t)) {
+            ((word_t *)d)[0] = w;
+            ((word_t *)d)[1] = w;
+            ((word_t *)d)[2] = w;
+            ((word_t *)d)[3] = w;
+            d += 4 * sizeof(word_t);
+            n -= 4 * sizeof(word_t);
+        }
+        while (n >= sizeof(word_t)) {
+            *(word_t *)d = w;
+            d += sizeof(word_t);
+            n -= sizeof(word_t);
+        }
+    }
+    while (n != 0) {
+        *d++ = byte;
+        n--;
+    }
+    return dst;
+}
+
+SOS_NO_BUILTIN void *memmove(void *dst, const void *src, usize n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if ((usize)d <= (usize)s || (usize)d >= (usize)s + n) {
+        return memcpy(dst, src, n);
+    }
+    // Overlapping with the destination above the source: copy downward.
+    d += n;
+    s += n;
+    if ((((usize)d | (usize)s) & (sizeof(word_t) - 1)) == 0) {
+        while (n >= sizeof(word_t)) {
+            d -= sizeof(word_t);
+            s -= sizeof(word_t);
+            *(word_t *)d = *(const word_t *)s;
+            n -= sizeof(word_t);
+        }
+    }
+    while (n != 0) {
+        *--d = *--s;
+        n--;
+    }
+    return dst;
+}
