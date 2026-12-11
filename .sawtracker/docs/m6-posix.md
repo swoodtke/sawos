@@ -1,5 +1,12 @@
 # M6: a POSIX-lite userspace on arm64 (toybox and a real shell)
 
+> **Review findings accepted by the lead (Dec 11), to be carried into the unit briefs:**
+> 1. **Execute bit enforced by fsd, not the parent (t1).** `fsd` refuses `Image` for a file without an execute bit (or a description not opened `O_EXEC`); `procd` relies on that. Case: spawn through an `O_RDONLY` connection on a mode-644 file is `EACCES`.
+> 2. **Image cache keyed by a write generation (t2).** `fsd` keeps a per-vnode write generation, bumped on every `Write` and `Truncate`, which no client can set; the cached `Memory` is dropped when it moves. Case: write, spawn, rewrite, restore the mtime with `utimens`, spawn again; the new code runs.
+> 3. **Signal exits can't collide with `_exit` (t3).** The backend's `_exit` and `exit` mask the code with `0xff` before `ProcessOp.Exit`, so only the signal thread produces 256 and up (or a status form `_exit` can't produce, if the exit code allows). Case: `_exit(258)` reports exited 2.
+> 4. **From the authority check (t4):** §6.5 names `procd` as part of the POSIX trusted base. `procd` releases a child-mode pid reservation when the reserving process dies without `SpawnGo` or `Zombie` (killed mid-vfork), with a case.
+
+
 Design for the owner's review. Nothing here is built; nothing in the tree was
 changed. Section 8 lists the questions that need a ruling, each with a
 recommendation.
