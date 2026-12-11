@@ -94,12 +94,12 @@ without fork, interactive `SIGINT`), and builds toybox with
 >    `E2BIG` past it. Case in `posix_spawn_fail`. (Section 3.6, unit U16.)
 > 12. **The window lists disagreed (t13).** Settled by areas: there are no
 >    windows. (Section 3.4.)
-> 13. **A disarm or re-arm keeps a due `SIGALRM` (t14).** The main thread
->    raises it itself when it finds the deadline passed and the fire not yet
->    taken; the signal thread counts a fire as taken (fetch-add, release) the
->    moment its wait returns, before delivering it, so one expiry runs the
->    handler once. Cases: `posix_alarm_race` and its two-core variant.
->    (Section 3.8, unit U16.)
+> 13. **A disarm or re-arm keeps a due `SIGALRM` (t14).** The kernel's
+>    Timer `Arm` and `Disarm` answer the fire count they clear (K5), so each
+>    fire has one owner under the kernel lock: the main thread raises
+>    `SIGALRM` for the fires its re-arm or disarm cleared, the signal thread
+>    for those its wait returned. Cases: `posix_alarm_race` and its two-core
+>    variant. (Section 3.8, units U1 and U16.)
 > 14. **The signal pipe is scanned before the Timer (t15).** The Timer is
 >    attached first and the pipe last; a wait delivers the first ready
 >    attachment and `Add` prepends. Case: a 1 µs interval, then `kill
@@ -1218,24 +1218,20 @@ multi-source wait, so the second job needs no executor and no new mechanism.
 - A fire is `SIGALRM`, taken through the same disposition and blocked-set
   reads as a signal from the pipe: pending if blocked, the main thread woken
   if caught, the process ended with `0x100 | SIGALRM` if default. A fire count
-  above one is one `SIGALRM`, as standard signals coalesce. As soon as its
-  wait returns the Timer, before it delivers anything, the thread adds the
-  count to an atomic word of fires taken (a fetch-add with release), so the
-  word counts what the thread has taken from the Timer, not what it has
-  delivered, and the main thread's check below never raises a fire the
-  thread already holds.
+  above one is one `SIGALRM`, as standard signals coalesce. The thread
+  delivers exactly the fires its wait returned.
 - **A disarm or re-arm keeps a due `SIGALRM`** (finding 13). Arming and
   disarming a Timer clear its fire count, and the signal thread, at the main
   thread's level, may not have run since a fire: a wake does not preempt.
-  So before it re-arms or disarms, the main thread compares what its record
-  says is due (one fire once a one-shot's deadline has passed; for an
-  interval, one more for each period since the first expiry) with the fires
-  taken (an acquire load), and when more are due it raises `SIGALRM` itself
+  The kernel therefore answers `TimerOp.Arm` and `TimerOp.Disarm` with the
+  fire count they cleared (K5). Each fire then has exactly one owner, decided
+  under the kernel lock: the signal thread's wait takes the fires it returns,
+  and a re-arm or disarm takes the ones it cleared. When the main thread's
+  re-arm or disarm answers a count above zero, it raises `SIGALRM` itself
   through the atomic pending set and the disposition rules, as the signal
-  thread would. A fire the thread has taken is counted before it is
-  delivered, so a fire is raised by one side or the other, never both: the
-  handler runs once per expiry. The idiom `alarm(n); blocking op; alarm(0)`
-  thus never loses a timeout that expired as the op returned.
+  thread would. No fire is raised by both sides and none is lost, so the
+  handler runs once per expiry, and the idiom `alarm(n); blocking op;
+  alarm(0)` never loses a timeout that expired as the op returned.
 - `getitimer` is computed by the main thread from what it armed (the first
   expiry on the monotonic clock, and the interval) and the clock: the time to
   the next expiry, zero once a one-shot has passed, and the interval.
@@ -1475,6 +1471,7 @@ changes are numbers:
 | K1 | arm64: user window 4 MiB to 64 MiB, process bodies 16 to 64, grant rows 16 to 64, kernel region 2 MiB to 32 MiB, board RAM 128 MiB to 512 MiB | Section 4.2 |
 | K2 | `MAX_TABLE_BLOCKS` 6 to 13 (the longest table 128 to 240 entries; the 8-bit index field allows 255) | every fd is a handle (Section 3.2) |
 | K3 | `MAX_SLAB_EXTENTS` 4 to 8 | room for run-time donation on top of an image's areas; optional in M6, whose image sizes its slabs at build time |
+| K5 | `TimerOp.Arm` and `TimerOp.Disarm` answer the fire count they cleared (today both clear it silently); a kernel case arms, lets the Timer fire, re-arms and reads the count, and a mutant that answers 0 fails it | each `SIGALRM` has one owner under the kernel lock (Section 3.8, finding 13) |
 
 Not in M6, marked for the owner as the kernel calls POSIX will want later,
 each with the reason it is deferred:
@@ -1929,7 +1926,7 @@ Nothing waits on time: the Ctrl-C case waits for text the command printed.
 | `posix_spawn_actions` | file actions applied in order: `addclose` (and of an fd not open, ignored), `adddup2` (onto itself clearing `FD_CLOEXEC`; `0` to `1` before a pipe to `0`, the swap `xpopen_setup` makes), `addopen` with `O_CREAT` in `/tmp` relative to an `addchdir_np`, `addchdir_np("/bin")` then the path `./ls`, which runs `/bin/ls` (finding 9), `posix_spawnp` with an `addopen(O_CREAT\|O_EXCL)` and a `PATH` whose first entry holds a mode-644 copy of the program, which succeeds with the second entry and creates the file once (finding 10), close-on-exec fds not inherited, a directory fd inherited with its path (the child's `fchdir` to it and `openat` of a plain name under it), the parent's table unchanged after; attributes: `SETPGROUP` (a `kill` of the new group reaches the child alone), `SETSID`, `SETSIGMASK` (a signal sent before the child unblocks it is delivered at the unblock), `SETSIGDEF` (an ignored `SIGTERM` defaulted in the child; a caught one is default in any case) |
 | `posix_spawn_fail` | `posix_spawn` answers `ENOENT`, `ENOEXEC` (a text file), `EBADF` (an `adddup2` from a closed fd) and leaves no child (`waitpid` answers `ECHILD`); argv and envp counted at exactly `sysconf(_SC_ARG_MAX)` spawn and the child sees them whole, and one byte more answers `E2BIG` (finding 11); `posix_spawnp` goes past an `EACCES` entry of `PATH` to a later one; `fork` and `vfork` answer `ENOSYS` |
 | `posix_alarm` | a caught `SIGALRM`: `alarm(1)`, then `pause()` until the handler's flag is set, each `pause` answering `EINTR` once the handler has run, whether the signal came before the park or during it (the case waits on the handler, never on the clock); `alarm(1000)` then `alarm(0)` answers more than 0 and at most 1000, and `getitimer` then reads zero (a stall long enough to break the lower bound outlasts the harness's timeout first); `setitimer` with an interval: the handler's count reaches 2, waited on; `ITIMER_VIRTUAL` is `EINVAL`; a negative `tv_sec` and a `tv_usec` of 10^6 are `EINVAL`, and the largest `tv_sec` is accepted and never fires before the case ends; a 1 µs interval with a caught `SIGALRM`, after which the parent's `kill -TERM` ends the child, read as killed by `SIGTERM` (finding 14); default `SIGALRM` ends a child, which its parent reads as killed by `SIGALRM` |
-| `posix_alarm_race` | in an image with no tick, on one core, so the signal thread cannot run while the main thread does: `alarm(1)`, a spin on `clock_gettime` (a syscall that never reschedules) until the deadline has passed, then `alarm(0)` answers 0 and the `SIGALRM` handler runs at its return (finding 13). A stalled host only lengthens the spin. Two-core variant: the signal thread on core 1 is held by a probe hook between its wait's return and its delivery, and released only once the main thread's `alarm(0)` has answered; the handler must run exactly once. A mutant that adds the count after delivery runs it twice |
+| `posix_alarm_race` | in an image with no tick, on one core, so the signal thread cannot run while the main thread does: `alarm(1)`, a spin on `clock_gettime` (a syscall that never reschedules) until the deadline has passed, then `alarm(0)` answers 0 and the `SIGALRM` handler runs at its return (finding 13). A stalled host only lengthens the spin. Two-core variant: the signal thread on core 1 is held by a probe hook between its wait's return and its delivery, and released only once the main thread's `alarm(0)` has answered; the handler must run exactly once. A mutant whose disarm raises on the deadline alone, ignoring the count `Disarm` answered, runs it twice |
 | `posix_signals` | a caught `SIGUSR1` interrupting a blocked pipe read (`EINTR`, and `SA_RESTART`), default `SIGTERM`, `SIGKILL`, `SIGPIPE`; a blocked `SIGUSR1` left pending across `exec`, delivered when the new image unblocks it, and an interval timer still firing after the `exec` (finding 16) |
 | `posix_signal_storm` | the toggle-under-kill-storm case (finding 5): on arm64, and as a hosted test on two host threads with a racy mutant that must fail |
 | `posix_ipc_costs` | the client's exact syscall counts for each row of Section 3.10's table, from `ProcessOp.Stats` before and after |
@@ -1993,7 +1990,7 @@ areas needs unit 3 too.
 
 | # | unit | depends on | test plan | owner |
 |---|---|---|---|---|
-| U1 | **arm64 limits (K1, K2, K3).** Window, bodies, grant rows, kernel region, board RAM, handle blocks, extents; root's physical base apart from `USER_IMAGE_BASE`; board.toml and the builder's numbers. | - | a case mapping and touching 48 MiB in a process; a destination over 2 MiB loads; a 200-entry handle table; the whole suite unchanged on every profile | Q5 |
+| U1 | **arm64 limits (K1, K2, K3) and the Timer's cleared count (K5).** Window, bodies, grant rows, kernel region, board RAM, handle blocks, extents; root's physical base apart from `USER_IMAGE_BASE`; board.toml and the builder's numbers; `TimerOp.Arm` and `Disarm` answering the fire count they clear. | - | a case mapping and touching 48 MiB in a process; a destination over 2 MiB loads; a 200-entry handle table; a Timer re-armed after a fire answers its count, with a mutant answering 0; the whole suite unchanged on every profile | Q5 |
 | U2 | **musl package.** `tools/vendor` for musl, the subset, `generated/`, the overlay with `__sos_syscall` as a stub answering `-ENOSYS`, Blade package. | - | builds for aarch64; a C test (`strlen`, `qsort`, `snprintf` of integers, `strtol`) printing through a raw debug-print stub, on arm64 | Q1, Q15 |
 | U3 | **binary128 helpers**, by SL request or vendored compiler-rt. | - | the helpers' own tests; `posix_hello`'s `%Lf` line | Q6 |
 | U4 | **`nsproto` and `nscore`.** The wire; path reading from area 0 at the forwarded offset and splitting; the canonical-path check (finding 7); the mount table and longest-prefix match; forwarding with the obligation and the skip offset; covered names and the `Covers` exchange on the mount handle (finding 6); `EXDEV` across mounts; held lookups under an unmounted point and `ENXIO` when the mounter dies or exits first (finding 8); `ENXIO` after a mounted server's death; description connections and their attachments; area copies and `NoArea` answered `EFAULT`; the server-side reply framing. Hosted, over a fake transport that models areas. | - (no kernel) | hosted tests for every op and refusal, each refused path shape with the `..` mutant, `Covers` refused on a namespace connection with its mutant, a three-server chain reading one path at three offsets, a death mid-chain; added to `HOSTED_TESTS` | Q2, Q3 |
