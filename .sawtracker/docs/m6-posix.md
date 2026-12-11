@@ -1223,8 +1223,8 @@ multi-source wait, so the second job needs no executor and no new mechanism.
 - **A disarm or re-arm keeps a due `SIGALRM`** (finding 13). Arming and
   disarming a Timer clear its fire count, and the signal thread, at the main
   thread's level, may not have run since a fire: a wake does not preempt.
-  The kernel therefore answers `TimerOp.Arm` and `TimerOp.Disarm` with the
-  fire count they cleared (K5). Each fire then has exactly one owner, decided
+  The kernel therefore brings the Timer up to now and answers `TimerOp.Arm`
+  and `TimerOp.Disarm` with the fire count they cleared (K5). Each fire then has exactly one owner, decided
   under the kernel lock: the signal thread's wait takes the fires it returns,
   and a re-arm or disarm takes the ones it cleared. When the main thread's
   re-arm or disarm answers a count above zero, it raises `SIGALRM` itself
@@ -1471,7 +1471,7 @@ changes are numbers:
 | K1 | arm64: user window 4 MiB to 64 MiB, process bodies 16 to 64, grant rows 16 to 64, kernel region 2 MiB to 32 MiB, board RAM 128 MiB to 512 MiB | Section 4.2 |
 | K2 | `MAX_TABLE_BLOCKS` 6 to 13 (the longest table 128 to 240 entries; the 8-bit index field allows 255) | every fd is a handle (Section 3.2) |
 | K3 | `MAX_SLAB_EXTENTS` 4 to 8 | room for run-time donation on top of an image's areas; optional in M6, whose image sizes its slabs at build time |
-| K5 | `TimerOp.Arm` and `TimerOp.Disarm` answer the fire count they cleared (today both clear it silently); a kernel case arms, lets the Timer fire, re-arms and reads the count, and a mutant that answers 0 fails it | each `SIGALRM` has one owner under the kernel lock (Section 3.8, finding 13) |
+| K5 | `TimerOp.Arm` and `TimerOp.Disarm` first bring the Timer up to now (`catch_up_timer`, as a wait's scan does), then answer the fire count they clear (today both clear it silently). A one-shot whose deadline has passed with its interrupt not yet serviced must count. Kernel case: on an image with no tick and interrupts masked across the expiry, the deadline passes, then `Disarm` answers 1; its mutant drops the catch-up and answers 0 | each `SIGALRM` has one owner under the kernel lock (Section 3.8, finding 13) |
 
 Not in M6, marked for the owner as the kernel calls POSIX will want later,
 each with the reason it is deferred:
@@ -1990,7 +1990,7 @@ areas needs unit 3 too.
 
 | # | unit | depends on | test plan | owner |
 |---|---|---|---|---|
-| U1 | **arm64 limits (K1, K2, K3) and the Timer's cleared count (K5).** Window, bodies, grant rows, kernel region, board RAM, handle blocks, extents; root's physical base apart from `USER_IMAGE_BASE`; board.toml and the builder's numbers; `TimerOp.Arm` and `Disarm` answering the fire count they clear. | - | a case mapping and touching 48 MiB in a process; a destination over 2 MiB loads; a 200-entry handle table; a Timer re-armed after a fire answers its count, with a mutant answering 0; the whole suite unchanged on every profile | Q5 |
+| U1 | **arm64 limits (K1, K2, K3) and the Timer's cleared count (K5).** Window, bodies, grant rows, kernel region, board RAM, handle blocks, extents; root's physical base apart from `USER_IMAGE_BASE`; board.toml and the builder's numbers; `TimerOp.Arm` and `Disarm` answering the fire count they clear. | - | a case mapping and touching 48 MiB in a process; a destination over 2 MiB loads; a 200-entry handle table; a Timer disarmed after its deadline passed with the interrupt not yet serviced answers 1, with a mutant dropping the catch-up; the whole suite unchanged on every profile | Q5 |
 | U2 | **musl package.** `tools/vendor` for musl, the subset, `generated/`, the overlay with `__sos_syscall` as a stub answering `-ENOSYS`, Blade package. | - | builds for aarch64; a C test (`strlen`, `qsort`, `snprintf` of integers, `strtol`) printing through a raw debug-print stub, on arm64 | Q1, Q15 |
 | U3 | **binary128 helpers**, by SL request or vendored compiler-rt. | - | the helpers' own tests; `posix_hello`'s `%Lf` line | Q6 |
 | U4 | **`nsproto` and `nscore`.** The wire; path reading from area 0 at the forwarded offset and splitting; the canonical-path check (finding 7); the mount table and longest-prefix match; forwarding with the obligation and the skip offset; covered names and the `Covers` exchange on the mount handle (finding 6); `EXDEV` across mounts; held lookups under an unmounted point and `ENXIO` when the mounter dies or exits first (finding 8); `ENXIO` after a mounted server's death; description connections and their attachments; area copies and `NoArea` answered `EFAULT`; the server-side reply framing. Hosted, over a fake transport that models areas. | - (no kernel) | hosted tests for every op and refusal, each refused path shape with the `..` mutant, `Covers` refused on a namespace connection with its mutant, a three-server chain reading one path at three offsets, a death mid-chain; added to `HOSTED_TESTS` | Q2, Q3 |
