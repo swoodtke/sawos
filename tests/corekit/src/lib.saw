@@ -57,6 +57,9 @@ static ROLE_READER: UInt = 9
 static ROLE_REMAP: UInt = 10
 static ROLE_RING_SERVER: UInt = 11
 static ROLE_TRAP_BARE: UInt = 12
+static ROLE_UNMAP_OWN: UInt = 13
+static ROLE_TOUCH: UInt = 14
+static ROLE_PROBE: UInt = 15
 
 static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
                                | SystemRight.Transfer)
@@ -78,6 +81,10 @@ static SIBLING_EXIT: UInt = 5
 /// What `exit_on_go` exits with.
 static GO_EXIT: UInt = 7
 
+/// What `unmap_own`'s reader exits with if a read after the unmap answered
+/// succeeded.
+static STALE_READ: UInt = 11
+
 /// The word a first child's spinner keeps storing, which a second child in
 /// the same memory must never read.
 static PATTERN: Int = 0x5A5A_1234
@@ -86,8 +93,19 @@ static PATTERN: Int = 0x5A5A_1234
 /// was unmapped.
 static SAW_PATTERN: UInt = 9
 
-/// The bytes each growth, and the first allocation, add.
+/// The bytes each growth, and the first allocation, add on a board whose
+/// protection grain is finer. A pool serves whole grains, so `step_for` takes
+/// the grain when it is larger, as on a board with pages.
 static STEP: UInt = 0x40
+
+/// The step the round in progress uses, which its launcher sets before any
+/// thread that reads it starts.
+static STEP_NOW: Atomic<UInt>
+
+/// `unmap_own`'s two steps: the reader has read the row, and the unmap has
+/// answered.
+static TOUCHED: Atomic<Int>
+static UNMAPPED: Atomic<Int>
 
 /// How many growths `grow` makes.
 static GROWTHS: Int = 32
@@ -161,6 +179,24 @@ func take_memory(set: &var BootSet, tag: UInt) -> Memory {
         panic("SOS corekit: the record under tag {} is no Memory", tag)
     }
     move memory
+}
+
+/// The pool's grain: the finest length it serves, the lowest set bit of the
+/// granularities it accepts.
+func grain_of(pool: &Pool) -> Result<UInt, SosStatus> {
+    let available = try pool.available()
+    return available.granularities & (0 &- available.granularities)
+}
+
+/// The step `pool` serves: `STEP`, or its grain when that is larger.
+func step_for(pool: &Pool) -> Result<UInt, SosStatus> {
+    let grain = try grain_of(&pool)
+    return if grain > STEP { grain } else { STEP }
+}
+
+/// `len` up to a whole number of `grain`s, a power of two.
+func round_up(len: UInt, grain: UInt) -> UInt {
+    (len + grain - 1) & ~(grain - 1)
 }
 
 func take_pool(set: &var BootSet, tag: UInt) -> Pool {
@@ -475,7 +511,8 @@ public func unmap() -> Result<Void, SosStatus> {
     let ram = take_memory(&var set, TAG_RAM)
     let pool = take_pool(&var set, TAG_POOL_ONE)
     let c = try child(&img, &ram, 2, 1, ROLE_READER)
-    let mem = try pool.allocate(len: STEP)
+    let step = try step_for(&pool)
+    let mem = try pool.allocate(len: step)
     let row = try c.map(memory: &mem, access: RW)
     let row_base = try row.base()
     let _ = move mem
@@ -485,20 +522,20 @@ public func unmap() -> Result<Void, SosStatus> {
     try start_and_wait_ready(&c)
     let r = answer(row.unmap())
     print("SOS coreunmap: the unmap answered {}", r)
-    let again = try pool.allocate(len: STEP)
+    let again = try pool.allocate(len: step)
     let mine = try sosmain.context().process().map(memory: &again, access: RW)
     let base = try mine.base()
     if base == row_base {
         print("SOS coreunmap: the range came back, and root stores its pattern")
     }
-    store_pattern(base)
+    store_pattern(base, step)
     print("SOS coreunmap: the reader ended status={}", try ended(move c))
     return
 }
 
-func store_pattern(base: UInt) unsafe {
+func store_pattern(base: UInt, len: UInt) unsafe {
     var at = base
-    while at < base + STEP {
+    while at < base + len {
         UnsafeMemory<UInt32, Normal>(at).write(PATTERN as UInt32)
         at = at + 4
     }
@@ -515,6 +552,54 @@ public func unmap_remap() -> Result<Void, SosStatus> {
     try give_pool(&c, move pool, TAG_POOL)
     try start(&c)
     print("SOS coreunmapremap: the child ended status={}", try ended(move c))
+    return
+}
+
+/// `core_unmap_own`: a child on {0, 1} unmaps its own row on core 0 while its
+/// sibling on core 1 has read it.
+public func unmap_own() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let c = try child(&img, &ram, 3, 0, ROLE_UNMAP_OWN)
+    try give_pool(&c, move pool, TAG_POOL)
+    try start(&c)
+    print("SOS coreunmapown: the child ended status={}", try ended(move c))
+    return
+}
+
+/// `core_asid_reuse`: a child on {0, 1} reads a row root mapped for it from a
+/// thread on core 1, which ends, and its main thread waits on core 0 for good.
+/// Root, on core 0, kills it, so core 0 makes its end while core 1 runs nothing
+/// of it. A second child on {1} follows, which takes the first's process body
+/// again, and reads the same address with no row there: where a core keeps
+/// translations tagged by the body, the first child's entry on core 1 must not
+/// outlive it, and the read faults.
+public func asid_reuse() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let mem = try pool.allocate(len: try step_for(&pool))
+    let first = try child(&img, &ram, 3, 0, ROLE_TOUCH)
+    let go = try sosmain.context().process().event_create()
+    try give_event(&first, try go.mint(), TAG_GO)
+    let row = try first.map(memory: &mem, access: RW)
+    let row_base = try row.base()
+    let at = try sosmain.context().process().event_create()
+    try at.signal(bits: row_base)
+    try give_event(&first, move at, TAG_ROW)
+    try start_and_wait_ready(&first)
+    let r = answer(first.kill(code: KILL_CODE))
+    print("SOS coreasid: the kill answered {}", r)
+    print("SOS coreasid: the first child ended status={}", try ended(move first))
+    let second = try child(&img, &ram, 2, 1, ROLE_PROBE)
+    let again = try sosmain.context().process().event_create()
+    try again.signal(bits: row_base)
+    try give_event(&second, move again, TAG_ROW)
+    try start(&second)
+    print("SOS coreasid: the second child ended status={}", try ended(move second))
     return
 }
 
@@ -702,7 +787,7 @@ public func ring() -> Result<Void, SosStatus> {
     let ram = take_memory(&var set, TAG_RAM)
     let pool = take_pool(&var set, TAG_POOL_ONE)
     let l = layout()
-    let mem = try pool.allocate(len: l.bytes())
+    let mem = try pool.allocate(len: round_up(l.bytes(), try grain_of(&pool)))
     let server = try child(&img, &ram, 2, 1, ROLE_RING_SERVER)
     try give_memory(&server, try mem.mint(), TAG_RING)
     // The client lays the ring out; the server attaches once it has.
@@ -802,11 +887,37 @@ public func child_main() unsafe -> Result<Int, SosStatus> {
     if role == ROLE_REMAP {
         return try remap(&var set)
     }
+    if role == ROLE_UNMAP_OWN {
+        return try unmap_own_child(&var set)
+    }
+    if role == ROLE_TOUCH {
+        let at = try take_event(&var set, TAG_ROW).receive()
+        let t = try sosmain.context().process().thread_create(
+            run: touch_row, arg: at, stack_top: top(0))
+        try t.start(core: 1)
+        let _ = try t.join()
+        let go = take_event(&var set, TAG_GO)
+        let waiter = try sosmain.context().process().waiter_create()
+        try waiter.add(event: &go, key: KEY_GO)
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        let _ = try waiter.wait()
+        return 0
+    }
+    if role == ROLE_PROBE {
+        let at = try take_event(&var set, TAG_ROW).receive()
+        let _ = UnsafeMemory<UInt32, Device>(at).read()
+        return STALE_READ as Int
+    }
     if role == ROLE_RING_SERVER {
         return try ring_server(&var set)
     }
     print("SOS coreacross: no role {}", role)
     return 1
+}
+
+/// `asid_reuse`'s toucher: read the row, so core 1 holds its translation.
+func touch_row(at: UInt) unsafe sync -> UInt {
+    UnsafeMemory<UInt32, Device>(at).read() as UInt
 }
 
 /// A bare thread, which no handle names once its starter drops its own:
@@ -864,7 +975,9 @@ func end_with(code: UInt) sync -> UInt {
 /// waiting for the toucher to have touched the new bytes.
 func grow(set: &var BootSet) -> Result<Int, SosStatus> {
     let pool = take_pool(&var set, TAG_POOL)
-    let mem = try pool.allocate(len: STEP, from: AllocateFrom.Front)
+    let step = try step_for(&pool)
+    STEP_NOW.store(step)
+    let mem = try pool.allocate(len: step, from: AllocateFrom.Front)
     let row = try sosmain.context().process().map(memory: &mem, access: RW)
     let base = try row.base()
     PUBLISHED.store(0)
@@ -873,8 +986,8 @@ func grow(set: &var BootSet) -> Result<Int, SosStatus> {
     try t.start(core: 1)
     var round = 1
     while round <= GROWTHS {
-        try mem.extend(len: STEP)
-        try row.grow(len: STEP)
+        try mem.extend(len: step)
+        try row.grow(len: step)
         PUBLISHED.store(round)
         while ACKED.load() < round {
         }
@@ -892,10 +1005,11 @@ func touch_growths(base: UInt) sync -> UInt {
 }
 
 func touch_rounds(base: UInt) unsafe sync -> UInt {
+    let step = STEP_NOW.load()
     var round = 1
-    var from = base + STEP
+    var from = base + step
     while round <= GROWTHS {
-        let to = base + STEP * ((round + 1) as UInt)
+        let to = base + step * ((round + 1) as UInt)
         while PUBLISHED.load() < round {
         }
         var at = from
@@ -919,7 +1033,7 @@ func touch_rounds(base: UInt) unsafe sync -> UInt {
 /// and the new row stays mapped: both threads write and read it after.
 func remap(set: &var BootSet) unsafe -> Result<Int, SosStatus> {
     let pool = take_pool(&var set, TAG_POOL)
-    let mem = try pool.allocate(len: STEP)
+    let mem = try pool.allocate(len: try step_for(&pool))
     let row = try sosmain.context().process().map(memory: &mem, access: RW)
     let base = try row.base()
     REMAP_MEMORY = ((&mem) as UnsafePointer<Memory>) as UInt
@@ -942,6 +1056,44 @@ func remap(set: &var BootSet) unsafe -> Result<Int, SosStatus> {
         print("SOS coreacross: the map landed after the unmap answered")
     }
     return 0
+}
+
+/// `unmap_own`'s child: map a row, start the reader on core 1 and wait until
+/// it has read the row, so core 1 holds the row's translation. Then unmap the
+/// row on core 0 and say so. The unmap answers once core 1 has left user
+/// mode, and from there the reader's next read must fault, which ends the
+/// process; a read that succeeds ends it with `STALE_READ` instead.
+func unmap_own_child(set: &var BootSet) unsafe -> Result<Int, SosStatus> {
+    let pool = take_pool(&var set, TAG_POOL)
+    let mem = try pool.allocate(len: try step_for(&pool))
+    let row = try sosmain.context().process().map(memory: &mem, access: RW)
+    let base = try row.base()
+    let t = try sosmain.context().process().thread_create(
+        run: read_until_unmapped, arg: base, stack_top: top(0))
+    try t.start(core: 1)
+    while TOUCHED.load() == 0 {
+    }
+    let r = answer(row.unmap())
+    print("SOS coreunmapown: the unmap answered {}", r)
+    UNMAPPED.store(1)
+    let _ = try t.join()
+    return 0
+}
+
+/// The reader: read the row, say so, wait for the unmap to have answered, and
+/// read it again. The second read faults.
+func read_until_unmapped(base: UInt) sync -> UInt {
+    read_rounds(base)
+}
+
+func read_rounds(base: UInt) unsafe sync -> UInt {
+    let first = UnsafeMemory<UInt32, Normal>(base).read()
+    TOUCHED.store(1)
+    while UNMAPPED.load() == 0 {
+    }
+    let second = UnsafeMemory<UInt32, Normal>(base).read()
+    let _ = sosmain.context().process().exit(status: STALE_READ)
+    (first + second) as UInt
 }
 
 /// The sibling: say it runs, wait for the unmap to begin, and map the

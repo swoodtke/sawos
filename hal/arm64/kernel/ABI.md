@@ -82,6 +82,37 @@ readiness is FR bit 5 clear (transmit FIFO not full), the opposite sense to the
 16550's LSR bit 5 set, and `put` stores a `UInt32` to DR rather than a byte to
 THR.
 
+## Cores
+
+`CORES` is 2, the emulator's `-smp 2`, and `ENTRY_STACKS` in `virt.ld` agrees.
+The Saw surface is the riscv32 HAL's, and these are the differences:
+
+- `start_core(core)` is PSCI `CPU_ON` (see `_secondary_start` below). It also
+  enables core 0's reschedule interrupt. `core_init()` runs on the released
+  core: its CPU interface, and its own reschedule interrupt, whose enable and
+  priority are banked per core.
+- The reschedule interrupt is software-generated interrupt 1 (`SGI_IPI`),
+  raised through `GICD_SGIR` by `ipi_send(core)`, and `irq_claim` answers it as
+  `IRQ_IPI` on every core. The acknowledge value carries the sender's number,
+  so it is kept per core until `irq_complete(IRQ_IPI)` gives it back. Device
+  lines stay core 0's (`GICD_ITARGETSR` names it); the timer's line is a
+  per-core private one.
+- The timer is each core's own system registers, so `timer_set_deadline_ns`,
+  which carries the schedule on core 0's comparator, cannot reach it from core
+  1. Core 1 records the deadline and raises core 0's reschedule interrupt, and
+  core 0 programs its comparator when it claims it. A deadline core 0 programs
+  itself first drops an unapplied request, which is older than it.
+  `tick_set_deadline_ns`
+  programs the calling core's own.
+- Every TLB invalidation after boot is the inner-shareable form: `tlbi
+  aside1is` for an edit to a process's tables and for its teardown (the one
+  place its address-space number, the process body's index, is released for
+  reuse), `tlbi vmalle1is` for `prot_commit`, each between `dsb ishst` and
+  `dsb ish; isb`. `prot_switch` is a `TTBR0_EL1` write and flushes nothing.
+- The per-core words are `CURRENT_SET` (the set each core's `TTBR0_EL1`
+  holds), `EL0_FP_ON` (each core's `CPACR_EL1`) and the reschedule
+  interrupt's acknowledge value.
+
 ## The native half
 
 | Symbol | Where | Contract | Why not Saw |
@@ -105,6 +136,8 @@ THR.
 | `sos_kernel_slabs_start()` / `sos_kernel_slabs_end()` | sink.c | `_sos_slabs_start` and `_sos_slabs_end`, **masked to physical**: the kernel's slab region, where an image's slab areas must lie, compared with an area's base after `hal.virt_to_phys`. | Same reason. |
 | `sos_kernel_stack_bottom()` / `sos_kernel_stack_top()` / `sos_stack_pointer()` | sink.c | `_stack_bottom` and `_stack_top`, the kernel stack's bounds (high addresses, **not** masked: the kernel reads and writes the stack through them), and `sp` as it stands inside the call. `kcore.stackdepth` paints the stack below the caller's frame at boot and reads the deepest use back (`hal.kernel_stack_bottom`, `kernel_stack_top`, `stack_pointer`). | A linker symbol's address, and a register Saw cannot name. |
 | `sos_entry_stacks_bottom()` / `sos_entry_stacks_top()` / `sos_core_number()` | sink.c | `_entry_stacks_bottom` and `_entry_stacks_top`, the entry stacks' bounds (high addresses, one `ENTRY_STACK_SIZE` stack per core from core 0's up), and `MPIDR_EL1`'s first affinity field, by which `boot.S` finds a core's own entry stack too (`hal.entry_stacks_bottom`, `entry_stacks_top`, `core_id`). | Linker symbols' addresses, and a register Saw cannot name. |
+| `_secondary_start` | boot.S | The entry of every core but 0, which PSCI `CPU_ON` releases (`start_core`) at this label's physical address, at EL1 with the MMU off and the core's number in x0. It sets FP access, MAIR and TCR as core 0 did, brings the MMU up on the boot table, branches high, installs the vectors and the TTBR1 and TTBR0 bases core 0 stored in `_secondary_ttbrs`, and enters the kernel on its own entry stack (`sos_core_enter`, then `kcore_secondary` on the kernel stack). Its invalidations are local: the TLB holds nothing but what this sequence put there. | The relocation window again, and `msr`. |
+| `sos_secondary_entry()` / `sos_psci_cpu_on(target, entry, context)` | sink.c | `_secondary_start` masked to physical, and PSCI `CPU_ON` (function 0xC4000003) over the `hvc` conduit, which is what the device tree's `/psci` node names on `-M virt` with no `virtualization` or `secure` (the kernel runs at EL1, there is no EL2 or EL3, and QEMU answers the call itself). Answers PSCI's status. `start_core` stops the machine on a refusal. | `hvc` is an instruction with its arguments pinned, and a label's address is a linker symbol's. |
 | `sos_wait_for_irq()` | sink.c | Park the core until an interrupt is pending, behind `wait_for_irq`. | `wfi` is an instruction. |
 | `sos_thread_register_read()` / `sos_thread_register_write(v)` | sink.c | The user thread register, `TPIDR_EL0`, which a switch saves into the outgoing thread's area and loads from the incoming thread's ("Thread contexts"). | `mrs`/`msr` name a system register at assembly time. |
 | `virt.ld` | — | Links the image at `0x4000_0000 + LINMAP_OFFSET` and loads it at 0x4000_0000 (one VMA cursor, a per-section `AT(ADDR(.x) - LINMAP_OFFSET)`), bounds the appended payload on page boundaries, and exports `LINMAP_PHYS_MASK` as an absolute symbol for `boot.S`. Asserts `_bss_end` below `ROOT_LOAD_BASE` — which is also the top of the one RAM block the linear map leaves executable. | Not a program. |

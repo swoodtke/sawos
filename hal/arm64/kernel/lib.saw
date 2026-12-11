@@ -731,17 +731,22 @@ public func frame_init(frame_addr: UInt, entry: UInt, stack_top: UInt,
 
 static WORD_BYTES: UInt = 8
 
+/// The trap path's answers below this are its sentinels (`kcore.cpu`'s
+/// `IDLE_ANSWER` and `RETRY_ANSWER`, 0 and 1), not frames.
+static ANSWER_SENTINELS: UInt = 2
+
 /// Resume the context saved in `frame_addr`, in user mode. Never returns.
 ///
 /// The first entry to user mode, and a resume `kcore` makes from inside the
 /// kernel after a death: the entries that are not `ktrap` handing a frame back
 /// to the trap entry. The assembly behind it is a single branch into that
 /// entry's own handling of `ktrap`'s answer (`boot.S`) rather than a second
-/// copy of it, so `frame_addr` may be the idle sentinel, 0, as that answer
-/// may: the kernel lock is given back and the core sleeps, and there is no
+/// copy of it, so `frame_addr` may be a sentinel, as that answer may: the idle
+/// one, 0, where the kernel lock is given back and the core sleeps, or the
+/// retry one, 1, where it waits for another core and asks again. Neither has a
 /// thread register to install.
 public func resume_frame(frame_addr: UInt) -> Never {
-    if frame_addr != 0 {
+    if frame_addr >= ANSWER_SENTINELS {
         thread_register_in(frame_addr)
     }
     sos_resume_frame(frame_addr)
@@ -792,11 +797,12 @@ extern "C" {
     func sos_thread_register_write(value: UInt)
 }
 
-/// Whether `CPACR_EL1` currently lets EL0 execute floating point and SIMD.
-/// Boot leaves it off. Kernel state read and written only under the kernel
-/// lock with interrupts masked; it mirrors a register of each core, so it is
-/// one word because the kernel runs on one core (`CORES`).
-unsafe static var EL0_FP_ON: UInt = 0
+/// Whether each core's `CPACR_EL1` currently lets EL0 execute floating point
+/// and SIMD. Boot leaves it off. Kernel state read and written only under the
+/// kernel lock with interrupts masked; the register is each core's own, so the
+/// mirror is a word per core, indexed by `core_id`, and a core writes only its
+/// own.
+unsafe static var EL0_FP_ON: [UInt; CORES] = [0; CORES]
 
 /// A fault from a floating-point or SIMD instruction at EL0, as `ESR_EL1`'s
 /// exception class reports it.
@@ -814,9 +820,10 @@ func fp_active(area: UInt) unsafe -> Bool {
 
 func set_el0_fp(on: Bool) unsafe {
     let want: UInt = if on { 1 } else { 0 }
-    if want != EL0_FP_ON {
+    let me = core_id()
+    if want != EL0_FP_ON[me] {
         sos_fp_enable(want)
-        EL0_FP_ON = want
+        EL0_FP_ON[me] = want
     }
 }
 
@@ -966,45 +973,108 @@ public func core_id() -> Int {
 // Cores
 // =============================================================================
 
-/// How many cores the kernel runs on. `kcore` sizes its per-core state by it
-/// and reserves an entry stack for each (`ENTRY_STACKS` in `virt.ld`, which
-/// must agree).
-public static CORES: Int = 1
+/// How many cores the kernel runs on: this board's cores it starts, the
+/// emulator's `-smp 2`. `kcore` sizes its per-core state by it and reserves an
+/// entry stack for each (`ENTRY_STACKS` in `virt.ld`, which must agree).
+public static CORES: Int = 2
 
-/// Signal core `c` that the machine is stopping (`kcore.cpu`'s stop). One
-/// core: there is never another to signal.
-public func stop_core(c: Int) {
+/// How many entry stacks the board script reserves: one per core, `CORES`.
+public static ENTRY_STACKS: Int = 2
+
+/// The reschedule interrupt's line (`kcore.cpu`'s `send_reschedule`): the
+/// software-generated interrupt `SGI_IPI` seen through `irq_claim`, as a number
+/// no source of this board's has, so it is never taken for a device's or for
+/// the acknowledge register's own encoding of one.
+public static IRQ_IPI: UInt = 1025
+
+/// The software-generated interrupt that carries it. Not 0: the seam's "no
+/// line" is `IRQ_NONE`, which is 0.
+static SGI_IPI: UInt = 1
+
+/// A software-generated interrupt's number is below this; the acknowledge
+/// register adds the sender's core number to it, in bits 12:10.
+static GIC_SGI_LINES: UInt = 16
+static GIC_ACK_LINE_MASK: UInt = 0x3FF
+
+/// The target list of the software-trigger register, from bit 16: one bit per
+/// core.
+static GICD_SGIR_TARGET_SHIFT: UInt32 = 16
+
+static_assert(IRQ_IPI >= 1024,
+              "the reschedule line must be past the controller's lines")
+static_assert(CORES <= 8, "a GICv2 target list names at most eight cores")
+
+extern "C" {
+    func sos_secondary_entry() -> UInt
+    func sos_psci_cpu_on(target: UInt, entry: UInt, context: UInt) -> Int
 }
 
-/// Hold core `c` once the stop has waited for it. One core: there is never
-/// another to hold.
+/// PSCI's success status.
+static PSCI_SUCCESS: Int = 0
+
+/// A boot-time bug stop for a core that PSCI refuses to start, distinct from
+/// the codes `sink.c` and this file's neighbours use.
+static ABORT_CORE_START: UInt = 69
+
+/// Release core `c`, which is powered off until PSCI's `CPU_ON` starts it at
+/// `boot.S`'s `_secondary_start` (the conduit and the call's number are
+/// `sink.c`'s), and make core 0 ready for the other cores: its reschedule
+/// interrupt, which they raise to reschedule it, is enabled. Core 0 calls it
+/// under the kernel lock. A core that PSCI refuses is a bug in the boot, and
+/// stops the machine.
+public func start_core(c: Int) {
+    Gic().unmask(SGI_IPI)
+    let status = sos_psci_cpu_on(c as UInt, sos_secondary_entry(), c as UInt)
+    if status != PSCI_SUCCESS {
+        report_str("SOS: PSCI CPU_ON refused: ")
+        report_hex(status as UInt)
+        report_str("\n")
+        exit_fail(ABORT_CORE_START)
+    }
+}
+
+/// Set up this core's own interrupt sources as it comes up, a core other than
+/// 0: its interface to the controller, then its reschedule interrupt, whose
+/// enable and priority are banked per core. Its timer's line is enabled when
+/// its tick is first programmed (`tick_set_deadline_ns`). Device lines stay
+/// core 0's: `Gic.unmask` targets each shared line at core 0.
+public func core_init() unsafe {
+    let gic = Gic()
+    gic.cpu.pmr.write(GIC_PRIORITY_FLOOR)
+    gic.cpu.ctlr.write(GIC_ENABLE)
+    gic.unmask(SGI_IPI)
+}
+
+/// Raise core `c`'s reschedule interrupt: the software trigger, aimed at that
+/// core alone. It stays pending at the controller until that core claims it
+/// (`irq_claim`), so it is never lost to a core that is waiting for the lock or
+/// about to sleep.
+public func ipi_send(c: Int) unsafe {
+    let trigger = UnsafeMemory<UInt32, Device>(
+        phys_to_virt(GIC_DIST_BASE + GICD_SGIR))
+    trigger.write(((1 as UInt32) << (GICD_SGIR_TARGET_SHIFT + (c as UInt32)))
+                  | (SGI_IPI as UInt32))
+}
+
+/// Signal core `c` that the machine is stopping (`kcore.cpu`'s stop): its
+/// reschedule interrupt, which brings it into the kernel, where its take of
+/// the kernel lock finds the stop word set and parks it.
+public func stop_core(c: Int) {
+    ipi_send(c)
+}
+
+/// Hold core `c` once the stop has waited for it: nothing more. A core that
+/// has not acknowledged takes no further part, since every take of the lock,
+/// sleep and wait polls the stop word, and the machine's exit ends them all.
 public func hold_core(c: Int, acknowledged: Bool) {
 }
 
-/// How many entry stacks the board script reserves: one, `CORES`.
-public static ENTRY_STACKS: Int = 1
-
-/// The reschedule interrupt's line (`kcore.cpu`'s `send_reschedule`): a
-/// number no source of this board's has. With one core nothing raises it.
-public static IRQ_IPI: UInt = 1025
-
-/// Release core `c`. One core: there is never another to release.
-public func start_core(c: Int) {
-}
-
-/// Raise core `c`'s reschedule interrupt. One core: there is never another.
-public func ipi_send(c: Int) {
-}
-
-/// Set up a released core's own interrupt sources. One core: core 0's are
-/// `intc_init`'s, and there is no other.
-public func core_init() {
-}
-
-/// Program this core's own tick comparator, for a core other than 0. One
-/// core: core 0's tick rides the schedule's comparator, so this is that.
+/// Program this core's own tick comparator, for a core other than 0: its
+/// scheduler tick, which is all it carries. The timer is this core's own
+/// registers, and its line is a per-core one, so the enable and the unmask
+/// are banked to it.
 public func tick_set_deadline_ns(at_ns: UInt64) {
-    timer_set_deadline_ns(at_ns)
+    program_timer(at_ns)
 }
 
 // =============================================================================
@@ -1224,10 +1294,9 @@ func report_hex(v: UInt) {
 /// Set once a kernel fault is being reported, so a second fault taken while
 /// reporting exits immediately instead of looping on the console.
 ///
-/// An `unsafe static var` rather than an `Atomic`: the kernel runs on one core
-/// here (`CORES`) and enables no interrupt sources in kernel mode (spec §7),
-/// and this flag is only touched with the machine already failing.
-unsafe static var IN_KERNEL_FAULT: UInt8 = 0
+/// An `Atomic`, claimed by a compare-and-swap: two cores can fault at once,
+/// and the one that loses the claim is the second fault.
+static IN_KERNEL_FAULT: Atomic<Int> = Atomic(0)
 
 /// A trap the kernel itself took, i.e. a kernel bug. Reports the exception
 /// class and stops the machine with it as the status, the arm64 spelling of
@@ -1239,10 +1308,9 @@ unsafe static var IN_KERNEL_FAULT: UInt8 = 0
 @export("sos_kernel_fault")
 public func kernel_fault(esr: UInt, elr: UInt, far: UInt) unsafe {
     let ec = (esr >> ESR_EC_SHIFT) & ESR_EC_MASK
-    if IN_KERNEL_FAULT != 0 {
+    if IN_KERNEL_FAULT.compare_exchange(0, 1).is_err() {
         exit_fail(ec)
     }
-    IN_KERNEL_FAULT = 1
     sos_console_stop()
     report_str("SOS: kernel fault ec=")
     report_hex(ec)
@@ -1402,7 +1470,8 @@ static PT_DESCRIPTORS: Int = (PT_SET_DESCRIPTORS * PROT_DOMAIN_SLOTS
 
 unsafe static var PAGE_TABLES: [UInt64; PT_DESCRIPTORS] = [0; PT_DESCRIPTORS]
 
-/// Which set is live in `TTBR0_EL1`. Written only by `prot_switch`.
+/// Which set is live in each core's `TTBR0_EL1`. Written only by `prot_switch`,
+/// to the word of the core that runs it.
 ///
 /// It makes `prot_reset` / `prot_region` / `prot_device` mean "edit the
 /// currently loaded set", which the legacy harness kernels in `tests/` rely on:
@@ -1410,11 +1479,10 @@ unsafe static var PAGE_TABLES: [UInt64; PT_DESCRIPTORS] = [0; PT_DESCRIPTORS]
 /// switch a domain, so they must keep reaching the set the machine is running
 /// on.
 ///
-/// `unsafe static var`: one word of compound global state resting on the
-/// kernel lock (spec §9b), and every writer runs with no preemption point in
-/// it. It names the set one core is running on, so it is one word because the
-/// kernel runs on one core (`CORES`).
-unsafe static var CURRENT_SET: UInt = 0
+/// `unsafe static var`: compound global state resting on the kernel lock (spec
+/// §9b), and every writer runs with no preemption point in it. It names the set
+/// each core is running on, so it is a word per core, indexed by `core_id`.
+unsafe static var CURRENT_SET: [UInt; CORES] = [0; CORES]
 
 /// Descriptors per table at the 4 KiB granule: a table is one page of 8-byte
 /// entries.
@@ -1606,10 +1674,10 @@ func set_base(set: UInt) -> UInt {
     pool_base() + set * PT_SET_BYTES
 }
 
-/// The page-aligned base of the live set's tables: the set the machine is
+/// The page-aligned base of the live set's tables: the set this core is
 /// running on.
 func tables_base() unsafe -> UInt {
-    set_base(CURRENT_SET)
+    set_base(CURRENT_SET[core_id()])
 }
 
 /// Write descriptor `index` of the table at physical address `table`.
@@ -2073,7 +2141,7 @@ public func prot_isolated() -> Bool { true }
 /// `ATTR_NG` and is therefore tagged with the ASID that installed it: the
 /// switch changes which tag matches, it does not invalidate anything.
 public func prot_switch(p: UInt) unsafe {
-    CURRENT_SET = p
+    CURRENT_SET[core_id()] = p
     sos_ttbr0_write(set_base(p) | (p << TTBR_ASID_SHIFT))
 }
 
@@ -2367,22 +2435,43 @@ public func irq_mask(line: UInt) {
 /// answers the timer half out of the cause word, which is why the seam passes
 /// it at all.)
 ///
-/// The acknowledge value is returned whole rather than masked to its line
-/// number, because on a multi-core machine it also carries which core sent a
-/// software-generated line and the completion has to give that back. The
-/// kernel runs on one core here (`CORES`) and sends no software-generated
-/// line, so the field is always zero and the value is the line; a second
-/// core on this board is where that stops being true.
-public func irq_claim(cause: UInt) -> UInt {
+/// The acknowledge value is what the completion has to give back, and for a
+/// software-generated line it also carries the sending core's number. The
+/// reschedule interrupt is the one such line another core raises, so it is
+/// answered as `IRQ_IPI`, and the value it was acknowledged as is kept for this
+/// core's completion (`IPI_ACKNOWLEDGED`). Every other line is returned whole:
+/// a device's or the timer's has no sender field, and the self-test's is raised
+/// by core 0 at itself, so its field is zero and the value is the line.
+///
+/// Claiming the reschedule interrupt on core 0 also applies the deadline
+/// another core asked its comparator for (`apply_requested_deadline`).
+public func irq_claim(cause: UInt) unsafe -> UInt {
     let acknowledged = Gic().claim()
     if acknowledged == GIC_SPURIOUS {
         return IRQ_NONE
     }
+    if (acknowledged & GIC_ACK_LINE_MASK) == SGI_IPI {
+        let me = core_id()
+        IPI_ACKNOWLEDGED[me] = acknowledged
+        if me == 0 {
+            apply_requested_deadline()
+        }
+        return IRQ_IPI
+    }
     acknowledged
 }
 
+/// What each core's last reschedule interrupt was acknowledged as, line and
+/// sender, for the end of interrupt it is completed with. A core writes and
+/// reads its own word, between its claim and its completion.
+unsafe static var IPI_ACKNOWLEDGED: [UInt; CORES] = [0; CORES]
+
 /// End of service for `line`.
-public func irq_complete(line: UInt) {
+public func irq_complete(line: UInt) unsafe {
+    if line == IRQ_IPI {
+        Gic().complete(IPI_ACKNOWLEDGED[core_id()])
+        return
+    }
     Gic().complete(line)
 }
 
@@ -2395,7 +2484,7 @@ public func irq_complete(line: UInt) {
 /// controller line here; the kernel excludes it arch-free, because "the tick is
 /// not for rent" is a policy rather than a fact about the board.
 public func irq_line_valid(line: UInt) -> Bool {
-    line != IRQ_NONE && line < Gic().line_count()
+    line != IRQ_NONE && line != SGI_IPI && line < Gic().line_count()
 }
 
 /// Ask for a pending line without a trap having delivered one: the idle path's
@@ -2566,7 +2655,8 @@ public func timer_now_ns() -> UInt64 {
     units_to_ns(sos_timer_count() as UInt64)
 }
 
-/// Program the one compare register to interrupt at `at_ns`.
+/// Program the schedule's compare register, core 0's, to interrupt at `at_ns`,
+/// from any core.
 ///
 /// A deadline already past fires as soon as interrupts are deliverable. A
 /// deadline of `UInt64.max` is the kernel's "never", and saturates to a counter
@@ -2576,7 +2666,44 @@ public func timer_now_ns() -> UInt64 {
 /// value left over from an earlier schedule can never assert in the gap.
 /// Enabling and unmasking every time is idempotent and lets a kernel that armed
 /// no tick at boot still serve a Timer a process armed later.
-public func timer_set_deadline_ns(at_ns: UInt64) {
+///
+/// The compare register is each core's own and the schedule rides core 0's
+/// (spec §2.6), so another core cannot program it. It records the deadline
+/// and raises core 0's reschedule interrupt, and core 0 programs it when it
+/// claims that (`apply_requested_deadline`), a little after this returns; the
+/// next deadline core 0 programs itself supersedes a request it has not yet
+/// applied, since the kernel computes each from everything owed.
+public func timer_set_deadline_ns(at_ns: UInt64) unsafe {
+    if core_id() != 0 {
+        REQUESTED_DEADLINE_NS = at_ns
+        DEADLINE_REQUESTED = true
+        ipi_send(0)
+        return
+    }
+    DEADLINE_REQUESTED = false
+    program_timer(at_ns)
+}
+
+/// The deadline another core asked core 0's comparator for, and whether core 0
+/// has yet to apply it. Both are written under the kernel lock, by a core
+/// other than 0 to ask and by core 0 to apply or to supersede, and the ask's
+/// interrupt is raised after the words are written, so core 0's claim of it,
+/// which is under the lock too, reads them whole.
+unsafe static var REQUESTED_DEADLINE_NS: UInt64 = 0
+unsafe static var DEADLINE_REQUESTED: Bool = false
+
+/// Program core 0's comparator for a deadline another core asked for, if one is
+/// waiting. Core 0 calls it as it claims its reschedule interrupt.
+func apply_requested_deadline() unsafe {
+    if DEADLINE_REQUESTED {
+        DEADLINE_REQUESTED = false
+        program_timer(REQUESTED_DEADLINE_NS)
+    }
+}
+
+/// Program this core's own compare register for `at_ns`, enable the timer and
+/// open its line.
+func program_timer(at_ns: UInt64) {
     sos_timer_set_compare(ns_to_units(at_ns) as UInt)
     sos_timer_ctl_write(TIMER_CTL_ENABLE)
     irq_unmask(IRQ_TIMER)

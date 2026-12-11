@@ -241,14 +241,18 @@ make sos-test-full   # the same with every case booted on riscv32-flat too
 ```
 
 **The suite's shape.** The full suite is riscv32 (the 32-bit target) and
-arm64 (the 64-bit one): every case boots on both. riscv32 boots on two harts
+arm64 (the 64-bit one): every case boots on both. Each boots on two cores
 (`-smp 2`, the board's `cores`; multi-threaded TCG is this QEMU's default for
-the target, so each hart is a host thread of its own) and arm64 on one. A case
-that places nothing runs every process on core 0, as on one core, and its
-transcript is the same; the `core_*` cases, which place processes and threads
-on both cores, boot on riscv32 alone in the gate, and the ESP32-S3 smoke,
-whose two boards run two cores too, builds those that fit it
-(`CORE_CASES_S3`). The other platforms run a
+both targets, so each core is a host thread of its own): riscv32's second hart
+is released by its software interrupt, arm64's second core by PSCI `CPU_ON`
+over `hvc`. A case that places nothing runs every process on core 0, as on one
+core, and its transcript is the same; the `core_*` cases, which place
+processes and threads on both cores, boot on both in the gate, and the
+ESP32-S3 smoke, whose two boards run two cores too, builds those that fit it
+(`CORE_CASES_S3`). arm64 is the one board with page tables, so
+`core_unmap`, `core_unmap_own` and `core_asid_reuse` hold that a revocation
+made on one core reaches the translations the other has cached. The other
+platforms run a
 smoke, a named list in `tools/sos_runner.py` (`FLAT_SMOKE`, `S3_SMOKE`,
 `R8_SMOKE`; each list's comment says what it holds): one case through each
 hardware-specific path (boot, trap entry, a syscall on each object kind, IPC,

@@ -1,0 +1,92 @@
+// The root of core_timer_race: a Timer armed on core 0 while core 1 arms and
+// disarms Timers that are hours away.
+//
+// Core 0's comparator carries every Timer (spec §2.6), so a core other than 0
+// that changes what is owed asks for it to be reprogrammed, and the request
+// reaches core 0 through its reschedule interrupt. A request that is still
+// unapplied when core 0 programs the comparator itself, for a Timer it has
+// just armed, must be dropped: the kernel computed core 0's deadline from
+// everything owed, the other core's request included, and applying the older
+// one afterwards would leave the comparator at a far deadline or at never.
+//
+// Core 1 loops arming a Timer an hour out and disarming it, each of which
+// asks for a new comparator value, until core 0 is done. Core 0 arms a short
+// Timer and waits on it, `ROUNDS` times. The interleaving needs core 0 to be
+// entering the kernel while core 1 holds it, which core 1's loop makes every
+// round's chance and not a certainty, so the rounds are many. Nothing here
+// reads the clock: that every wait returns is the harness timeout's to judge,
+// and a stalled host can only change how often the interleaving comes up.
+//
+// A kernel that applies the stale request leaves some round's wait parked
+// for good, and the case times out.
+
+import sos.{SosStatus}
+import sosmain
+
+static FAR_NS: UInt64 = 3_600_000_000_000
+static SHORT_NS: UInt64 = 50_000
+static ROUNDS: Int = 500
+static KEY: UInt = 1
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// The top of core 1's stack.
+func top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// Whether core 0 is done, and how many times core 1 has gone round.
+static STOP: Atomic<Int>
+static C1_ROUNDS: Atomic<Int>
+
+/// Core 1's loop: arm a far Timer and disarm it.
+func run_c1(arg: UInt) sync -> UInt {
+    c1_loop()
+}
+
+func c1_loop() unsafe sync -> UInt {
+    let clock = try sosmain.context().system().clock_get() catch {
+        panic("SOS coretimerrace: no clock: {}", error)
+    }
+    let t = try clock.timer_create() catch {
+        panic("SOS coretimerrace: no timer: {}", error)
+    }
+    while STOP.load() == 0 {
+        try t.arm(after_ns: FAR_NS) catch {
+            panic("SOS coretimerrace: the far arm was refused: {}", error)
+        }
+        try t.disarm() catch {
+            panic("SOS coretimerrace: the disarm was refused: {}", error)
+        }
+        let _ = C1_ROUNDS.fetch_add(1)
+    }
+    0
+}
+
+func main() -> Result<Void, SosStatus> {
+    round()
+}
+
+func round() unsafe -> Result<Void, SosStatus> {
+    let clock = try sosmain.context().system().clock_get()
+    let t = try clock.timer_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(timer: &t, key: KEY)
+    let c1 = try sosmain.context().process().thread_create(
+        run: run_c1, arg: 0, stack_top: top())
+    try c1.start(core: 1)
+    while C1_ROUNDS.load() == 0 {
+    }
+    var i = 0
+    while i < ROUNDS {
+        try t.arm(after_ns: SHORT_NS)
+        let _ = try waiter.wait()
+        i = i + 1
+    }
+    STOP.store(1)
+    let _ = try c1.join()
+    print("SOS coretimerrace: {} waits returned", i)
+    return
+}

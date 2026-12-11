@@ -6,7 +6,10 @@
  * is placed first by virt.ld, so the ELF entry is the reset target.
  *
  * The shim sets up the stack, lets EL1 execute FP/SIMD, zeroes .bss, builds
- * the boot map, installs the vector table, and calls the Saw `kmain`.
+ * the boot map, installs the vector table, and calls the Saw `kmain`. That is
+ * core 0. The other cores start powered off, and core 0 releases each through
+ * PSCI (`hal.start_core`) at `_secondary_start` below, which brings its MMU up
+ * on the same tables and enters the kernel on its own entry stack.
  *
  * The kernel executes no FP/SIMD instruction. sawc builds freestanding aarch64
  * code with `-neon,-fp-armv8`, the runner builds the kernel's C with
@@ -202,6 +205,13 @@ _start:
     bl      sos_page_tables_build       /* -> process set 0's level-1 base    */
     mov     x20, x0
 
+    /* The two bases a released core installs after its own MMU comes up
+     * (`_secondary_start`). Stored now, by core 0 with translation on, and
+     * read by that core with its own translation on, through the same
+     * inner-shareable cacheable mapping. */
+    ldr     x1, =_secondary_ttbrs
+    stp     x19, x20, [x1]
+
     /* Install TTBR1 from the identity map. Branching low first gives the swap
      * somewhere to stand: the instruction after `msr ttbr1_el1` is fetched
      * through TTBR0, which this does not touch. */
@@ -359,6 +369,97 @@ _vectors:
     mov     x1, x20
     mov     x2, x21
     .endm
+
+/* ---- the other cores ------------------------------------------------------
+ *
+ * A core other than 0 is released by PSCI `CPU_ON` (`hal.start_core`), which
+ * enters it here, at the physical address `sos_secondary_entry` gave, at EL1
+ * with the MMU and caches off and every interrupt masked. x0 holds the context
+ * word, which is its number. It takes the same steps core 0's reset path does,
+ * with no zeroing and no table builds, since the tables exist:
+ *
+ *   1. FP/SIMD, MAIR and TCR as core 0 set them, and the boot table in both
+ *      base registers, so the MMU comes on with an identity map and the jump
+ *      into the high half is a plain branch;
+ *   2. the vector table, and the swap to the real tables core 0 stored in
+ *      `_secondary_ttbrs`, TTBR1 from the identity map as core 0 does it and
+ *      then TTBR0, the same set 0 core 0 left;
+ *   3. its entry stack, where `sos_core_enter` sets up its interrupt sources,
+ *      says it is up and takes the kernel lock, which core 0 holds until the
+ *      first entry to user mode; then the kernel stack from its top, and
+ *      `kcore_secondary`, which goes idle through the trap path's answer
+ *      handling and never returns.
+ *
+ * The invalidations here are local: this core's TLB holds nothing but what
+ * this sequence put there. */
+    .section .text.boot, "ax", @progbits
+    .globl _secondary_start
+_secondary_start:
+    ldr     x9, =LINMAP_PHYS_MASK
+
+    mov     x0, #CPACR_FPEN_EL1
+    msr     cpacr_el1, x0
+    isb
+
+    ldr     x1, =sos_boot_mair
+    and     x1, x1, x9
+    ldr     x1, [x1]
+    msr     mair_el1, x1
+    ldr     x1, =sos_boot_tcr
+    and     x1, x1, x9
+    ldr     x1, [x1]
+    msr     tcr_el1, x1
+
+    ldr     x0, =_boot_l1
+    and     x0, x0, x9
+    msr     ttbr0_el1, x0
+    msr     ttbr1_el1, x0
+    dsb     ish
+    isb
+
+    mrs     x1, sctlr_el1
+    ldr     x2, =(SCTLR_M | SCTLR_C | SCTLR_I)
+    orr     x1, x1, x2
+    msr     sctlr_el1, x1
+    isb
+
+    ldr     x0, =.Lsec_high
+    br      x0
+
+.Lsec_high:
+    ldr     x0, =_vectors
+    msr     vbar_el1, x0
+
+    ldr     x1, =_secondary_ttbrs
+    ldp     x19, x20, [x1]
+
+    ldr     x9, =LINMAP_PHYS_MASK
+    ldr     x0, =.Lsec_swap_phys
+    and     x0, x0, x9
+    br      x0
+
+.Lsec_swap_phys:
+    msr     ttbr1_el1, x19
+    isb
+    tlbi    vmalle1
+    dsb     nsh
+    isb
+    ldr     x0, =.Lsec_final
+    br      x0
+
+.Lsec_final:
+    msr     ttbr0_el1, x20
+    isb
+    tlbi    vmalle1
+    dsb     nsh
+    isb
+
+    entry_stack
+    bl      sos_core_enter
+    kernel_stack
+    bl      kcore_secondary
+5:  wfi
+    b       5b
 
     .section .text.trap, "ax", @progbits
     .globl user_trap_entry
@@ -575,3 +676,10 @@ sos_resume_frame:
     .globl _boot_l1
 _boot_l1:
     .skip 4096
+
+/* The two table bases core 0 installed (TTBR1's linear map, TTBR0's set 0),
+ * for a released core to install the same ones. */
+    .balign 16
+    .globl _secondary_ttbrs
+_secondary_ttbrs:
+    .skip 16

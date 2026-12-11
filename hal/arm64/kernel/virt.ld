@@ -112,7 +112,7 @@ KERNEL_STACK_SIZE = 64K;
  * there are, one per core: `CORES` in the board's `lib.saw`. The stack-depth
  * report (`kcore.stackdepth`) holds the size to the deepest use. */
 ENTRY_STACK_SIZE = 1K;
-ENTRY_STACKS = 1;
+ENTRY_STACKS = 2;
 
 OUTPUT_ARCH(aarch64)
 ENTRY(_start_phys)

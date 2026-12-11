@@ -1,0 +1,141 @@
+// The root of core_fp_mirror: each core keeps its own floating-point enable.
+//
+// One process, three threads of interest and two cores. A kernel that kept one
+// record of whether EL0 may use floating point for both cores would skip the
+// write to a core's register when the other core had left the record at the
+// value wanted. Two things then go wrong, and the round makes each:
+//
+//   - a leak: core 1 runs A, which fills the vector registers, then switches
+//     to B, which has never used floating point, while core 0 switched to a
+//     thread with none in between. The record says "off", core 1's register
+//     was left "on", and B reads A's registers with no trap, where a first
+//     use must trap and be handed zeroed state;
+//   - a hang: core 1 switches to A, which is active, after a thread without
+//     floating point has turned it off there, while core 0 has since turned
+//     it on. The record says "on", core 1's register says "off", and A traps
+//     for good.
+//
+// Every ordering waits on what another thread does: an Event, a thread's end
+// (`join`), or a word both read. A stays on core 1 and is parked on an Event
+// whenever another thread runs there, so each switch is one a thread makes.
+//
+//   B's count of nonzero registers is the leak's, 0 when its first use was
+//   handed zeroed state; A's count of registers that lost the pattern is the
+//   hang's evidence, and a hang is the harness timeout's.
+
+import sos.{Event, SosStatus}
+import sosmain
+
+extern "C" {
+    func fp_fill(seed: UInt)
+    func fp_check(seed: UInt) -> UInt
+    func fp_zero_count() -> UInt
+}
+
+static SEED_A: UInt = 0x1111_0000_0000_0001
+static SEED_MAIN: UInt = 0x2222_0000_0000_0002
+
+static KEY: UInt = 1
+
+static STACK_WORDS: Int = 1024
+static STACKS: Int = 3
+unsafe static var STACK: [UInt; STACK_WORDS * STACKS] = (
+    [0; STACK_WORDS * STACKS])
+
+/// The top of stack `i`.
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+/// The Events A signals once its pattern is in the registers, and waits on
+/// afterwards, by address.
+unsafe static var PLANTED: UInt = 0
+unsafe static var RESUME: UInt = 0
+
+/// How many of A's registers lost the pattern across its park, plus one; zero
+/// until A has checked.
+static A_BAD: Atomic<UInt>
+
+/// A, on core 1: fill the registers with a pattern, say so, park until root
+/// resumes it, and count the registers that no longer hold the pattern.
+func run_a(arg: UInt) sync -> UInt {
+    a_rounds()
+}
+
+func a_rounds() unsafe sync -> UInt {
+    fp_fill(SEED_A)
+    let planted = PLANTED as UnsafePointer<Event>
+    try planted[0].signal(bits: 1) catch {
+        panic("SOS corefpmirror: A's signal was refused: {}", error)
+    }
+    let resume = RESUME as UnsafePointer<Event>
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        panic("SOS corefpmirror: A has no Waiter: {}", error)
+    }
+    try waiter.add(event: &resume[0], key: KEY) catch {
+        panic("SOS corefpmirror: A's attach was refused: {}", error)
+    }
+    let _ = try waiter.wait() catch {
+        panic("SOS corefpmirror: A's wait was refused: {}", error)
+    }
+    A_BAD.store(fp_check(SEED_A) + 1)
+    0
+}
+
+/// B, on core 1, after A has parked there: its first floating-point use. The
+/// answer is how many registers were not zero.
+func run_b(arg: UInt) sync -> UInt {
+    b_count()
+}
+
+func b_count() unsafe sync -> UInt {
+    fp_zero_count()
+}
+
+/// D, on core 1: no floating point at all.
+func run_d(arg: UInt) sync -> UInt {
+    0
+}
+
+func main() -> Result<Void, SosStatus> {
+    round()
+}
+
+func round() unsafe -> Result<Void, SosStatus> {
+    let planted = try sosmain.context().process().event_create()
+    let resume = try sosmain.context().process().event_create()
+    PLANTED = ((&planted) as UnsafePointer<Event>) as UInt
+    RESUME = ((&resume) as UnsafePointer<Event>) as UInt
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &planted, key: KEY)
+
+    // A fills the registers on core 1; this thread, which has used none, is
+    // switched in on core 0 once A has said so.
+    let a = try sosmain.context().process().thread_create(
+        run: run_a, arg: 0, stack_top: top(0))
+    try a.start(core: 1)
+    let _ = try waiter.wait()
+
+    // B runs on core 1 only once A has parked there. Its first use must see
+    // zeros.
+    let b = try sosmain.context().process().thread_create(
+        run: run_b, arg: 0, stack_top: top(1))
+    try b.start(core: 1)
+    let nonzero = try b.join()
+    print("SOS corefpmirror: B first used the registers with {} nonzero", nonzero)
+
+    // This thread now uses floating point on core 0, and D runs on core 1
+    // without any, turning it off there. This thread is switched in again on
+    // core 0 when D ends, turning it on there, and then resumes A on core 1.
+    fp_fill(SEED_MAIN)
+    let d = try sosmain.context().process().thread_create(
+        run: run_d, arg: 0, stack_top: top(2))
+    try d.start(core: 1)
+    let _ = try d.join()
+    try resume.signal(bits: 1)
+    let _ = try a.join()
+    print("SOS corefpmirror: A lost {} registers across its park",
+          A_BAD.load() - 1)
+    return
+}

@@ -176,7 +176,8 @@ u64 sos_stack_pointer(void) {
 // The entry stacks, `[_entry_stacks_bottom, _entry_stacks_top)`, one per core
 // from core 0's up, as the high addresses the stack pointer holds, and this
 // core's number, which `boot.S` finds its entry stack by: `MPIDR_EL1`'s first
-// affinity field.
+// affinity field. `virt` numbers its cores from 0 in that field, so it is also
+// the target a PSCI `CPU_ON` names a core by.
 
 extern unsigned char _entry_stacks_bottom[];
 extern unsigned char _entry_stacks_top[];
@@ -188,6 +189,38 @@ u64 sos_core_number(void) {
     u64 mpidr;
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     return mpidr & 0xFF;
+}
+
+// ---- starting another core --------------------------------------------------
+//
+// C because: `hvc` is an instruction with its arguments pinned in x0-x3
+// (reason 1), and the entry label's address is a linker symbol's (reason 2).
+//
+// On `-M virt` without `virtualization=on` or `secure=on` the machine has no
+// EL2 and no EL3, the kernel runs at EL1, and QEMU implements PSCI itself over
+// the `hvc` conduit (the device tree's `/psci` node says `method = "hvc"` and
+// `cpu_on = <0xc4000003>`). Every core but 0 starts powered off; `CPU_ON`
+// releases one at the physical address it is given, at EL1 with the MMU off
+// and its first argument register holding the context word.
+
+#define PSCI_CPU_ON_64 0xC4000003UL
+
+extern unsigned char _secondary_start[];
+
+// Where a released core begins: `boot.S`'s `_secondary_start`, as a physical
+// address, because it runs with translation off.
+u64 sos_secondary_entry(void) { return (u64)_secondary_start & SOS_LINMAP_PHYS_MASK; }
+
+// PSCI `CPU_ON` for the core whose `MPIDR_EL1` affinity is `target`, entering
+// at the physical address `entry` with `context` in x0. Answers PSCI's status:
+// 0 for success, a negative number for a refusal.
+long sos_psci_cpu_on(u64 target, u64 entry, u64 context) {
+    register u64 x0 __asm__("x0") = PSCI_CPU_ON_64;
+    register u64 x1 __asm__("x1") = target;
+    register u64 x2 __asm__("x2") = entry;
+    register u64 x3 __asm__("x3") = context;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return (long)x0;
 }
 
 // ---- the real translation tables -------------------------------------------
@@ -223,9 +256,15 @@ u64 sos_mmu_tables(void) {
 // descriptor writes are `lib.saw`'s; what is needed after them is ordering and
 // a flush. The table walks are cacheable and inner-shareable, so no cache
 // maintenance is required on this machine.
+//
+// Every invalidation after boot is the inner-shareable form (`vmalle1is`,
+// `aside1is`), bracketed by `dsb ishst` before and `dsb ish; isb` after, so it
+// reaches every core's TLB: the tables are shared, and a mapping changed on one
+// core must stop translating on the others. `boot.S`'s own invalidations are a
+// core's first, on a TLB nothing else has filled, and stay local.
 
 void sos_prot_commit(void) {
-    __asm__ volatile("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
+    __asm__ volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
 }
 
 // ---- switching a persistent domain ----------------------------------------
