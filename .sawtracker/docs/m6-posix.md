@@ -1222,15 +1222,15 @@ multi-source wait, so the second job needs no executor and no new mechanism.
   delivers exactly the fires its wait returned.
 - **A disarm or re-arm keeps a due `SIGALRM`** (finding 13). Arming and
   disarming a Timer clear its fire count, and the signal thread, at the main
-  thread's level, may not have run since a fire: a wake does not preempt.
-  The kernel therefore brings the Timer up to now and answers `TimerOp.Arm`
-  and `TimerOp.Disarm` with the fire count they cleared (K5). Each fire then has exactly one owner, decided
-  under the kernel lock: the signal thread's wait takes the fires it returns,
-  and a re-arm or disarm takes the ones it cleared. When the main thread's
-  re-arm or disarm answers a count above zero, it raises `SIGALRM` itself
-  through the atomic pending set and the disposition rules, as the signal
-  thread would. No fire is raised by both sides and none is lost, so the
-  handler runs once per expiry, and the idiom `alarm(n); blocking op;
+  thread's level, may not have run since a fire: a wake does not preempt. The
+  kernel therefore brings the Timer up to now and answers `TimerOp.Arm` and
+  `TimerOp.Disarm` with the fire count they cleared (K5). Each fire then has
+  exactly one owner, decided under the kernel lock: the signal thread's wait
+  takes the fires it returns, and a re-arm or disarm takes the ones it cleared.
+  When the main thread's re-arm or disarm answers a count above zero, it raises
+  `SIGALRM` itself through the atomic pending set and the disposition rules, as
+  the signal thread would. No fire is raised by both sides and none is lost, so
+  the handler runs once per expiry, and the idiom `alarm(n); blocking op;
   alarm(0)` never loses a timeout that expired as the op returned.
 - `getitimer` is computed by the main thread from what it armed (the first
   expiry on the monotonic clock, and the interval) and the clock: the time to
