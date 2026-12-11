@@ -1367,6 +1367,7 @@ RANDOM_DRAW_PKG = os.path.join(TESTS_DIR, "random-draw")
 CHILD_KILL_VICTIM_PKG = os.path.join(TESTS_DIR, "child-kill-victim")
 KILL_CHURN_PKG = os.path.join(TESTS_DIR, "kill-churn")
 KILL_CHURN_PROFILE_PKG = os.path.join(TESTS_DIR, "kill-churn-profile")
+ALIGN_PROBE_PKG = os.path.join(TESTS_DIR, "align-probe")
 KILL_RUNNABLE_PKG = os.path.join(TESTS_DIR, "kill-runnable")
 KILL_LATE_DOOR_PKG = os.path.join(TESTS_DIR, "kill-late-door")
 # The kernel's panic op (spec §8): `child-panic-op` ends through it in the way
@@ -2028,8 +2029,9 @@ E32_SMOKE = [
     # console burst; the emulator runs each to its halt line
     "bus_probe", "cache_probe", "flash_clock", "console_burst",
     "timer_rates", "timer_arm_stamps", "timer_counts",
-    # and the cycle profile of an IPC round trip, built for the board alone
-    "ipc_profile",
+    # and the cycle profile of an IPC round trip and the unaligned-load
+    # probe, each built for the board alone
+    "ipc_profile", "align_probe",
     # the entropy source: the window raw at `rom` (no feed, nothing written)
     # and at `pll80` (opened, paced, closed, the clocks unmoved), `random_api`
     # at `pll80` (`random_api` above is at `rom`), the shipping kernel's seed
@@ -34105,6 +34107,26 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                              "ldo=default dig=0x0000001c rtc=0x0000001c"),
                          *by_name["kill_churn"]["expect_out"]]),
         {
+            # A struct read through an `UnsafePointer` at an address that is
+            # 2 mod 4 (`tests/align-probe`), for a board (`--emit-flash`).
+            # The emulator forgives an unaligned load, and so does the
+            # ESP32-S3's DRAM (ABI.md §3c), which prints the straddling word
+            # below. A part that raises `LoadStoreAlignment` instead ends the
+            # process with a fault line (cause 9, `load-store-misaligned`)
+            # and no word. Never run here.
+            "name": "align_probe",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "board_only": "the emulator forgives an unaligned load, so only "
+                          "the part can say whether it faults",
+            "root_pkg": ALIGN_PROBE_PKG,
+            "expect_out": ["{banner}",
+                           "SOS align: begin",
+                           "SOS align: the word at +2 reads 100992003",
+                           "SOS align: done",
+                           halt_pass],
+            "expect_clean_exit": True,
+        },
+        {
             # `kill_churn` timed: root stamps the clock around each phase of
             # a round and prints the six totals and the whole once, in
             # microseconds, and the kernel counts the console's stalls from
@@ -36250,6 +36272,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                             f"inside {ESP32_IRAM_BASE:#x} to "
                             f"{ESP32_IRAM_LIMIT:#x}")
         for func in ("memcpy", "memmove", "memset"):
+            # A kernel that moves no overlapping bytes links no `memmove`
+            # (the hot list marks it `?` for the same reason).
+            if func == "memmove" and func not in symbols:
+                continue
             if not start <= symbols[func] < end:
                 raise ToolError(f"{name}: {func} is at {symbols[func]:#x}, "
                                 f"outside IRAM ({start:#x} to {end:#x})")
