@@ -32357,7 +32357,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                             "    r->sysclk = rd(STEP_S0_3, SYSCLK_CONF);\n"),
              "mspi.c: SYSCLK_CONF"),
             ("hal_store", ("hal/xtensa-esp32s3/kernel/lib.saw",
-                           "public func memory_init() unsafe {\n",
+                           "public func memory_init() {\n",
                            "public func memory_init() unsafe {\n"
                            "    UnsafeMemory<UInt32, Device>(0x600C_0060)"
                            ".write(0)\n"),
@@ -32376,7 +32376,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
              "kernel/main.saw calls hal.memory_init() before "
              "hal.clock_init()"),
             ("key_store", ("hal/xtensa-esp32s3/keys/clock-rom/lib.saw",
-                           "public func clock_init() unsafe { }\n",
+                           "public func clock_init() { }\n",
                            "public func clock_init() unsafe {\n"
                            "    UnsafeMemory<UInt32, Device>(0x600C_0010)"
                            ".write(0)\n}\n"),
