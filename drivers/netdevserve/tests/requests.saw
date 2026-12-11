@@ -1,0 +1,152 @@
+// The requests: each status in the protocol's order, the `Attach` reply, the
+// doorbells' range checks against the ring, and `Stats`.
+
+import pktring.{Endpoint, SlotRange}
+import netdevproto.{NetdevOp, NetdevStatus, attach_reply, Frame}
+import netdevserve.core.{Served}
+import netdevserve.bench.{MTU, Rig, station}
+import netdevserve.fake.{FakeMemory}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func is_ring(served: &Served) -> Bool {
+    match served {
+        case Attach(_, _, _) -> true,
+        case _ -> false,
+    }
+}
+
+func is_held(served: &Served) -> Bool {
+    match served {
+        case Held -> true,
+        case _ -> false,
+    }
+}
+
+func wire_refusals() {
+    var r = Rig.fresh()
+    // A message of no bytes, an op that is none and a payload of the wrong
+    // length are `BadOp`, before anything else is looked at: even the ops that
+    // would be `NotAttached`.
+    var s = r.ask(0)
+    check(r.status(&s) == NetdevStatus.BadOp, "no bytes is BadOp")
+    let n = r.req.raw(99, 0)
+    s = r.ask(n)
+    check(r.status(&s) == NetdevStatus.BadOp, "an op that is none is BadOp")
+    let long = r.req.raw(NetdevOp.Tx as UInt8, 7)
+    s = r.ask(long)
+    check(r.status(&s) == NetdevStatus.BadOp, "a Tx of the wrong length is BadOp")
+    let w = r.req.wait_event()
+    s = r.ask_with_handles(w, 1)
+    check(r.status(&s) == NetdevStatus.BadOp, "a request that carries a handle is BadOp")
+    // Slot counts of none or past the most a ring has are `BadArg`, with no
+    // ring made.
+    var a = r.req.attach(0, 4)
+    s = r.ask(a)
+    check(r.status(&s) == NetdevStatus.BadArg, "an Attach for no ToServer slots is BadArg")
+    a = r.req.attach(4, 0)
+    s = r.ask(a)
+    check(r.status(&s) == NetdevStatus.BadArg, "an Attach for no ToClient slots is BadArg")
+    a = r.req.attach(4, 300)
+    s = r.ask(a)
+    check(r.status(&s) == NetdevStatus.BadArg, "an Attach past MAX_SLOTS is BadArg")
+    check(not r.core.is_attached(), "none of them made a ring")
+}
+
+func nothing_before_attach() {
+    var r = Rig.fresh()
+    let t = r.req.tx(SlotRange(first: 0, count: 1))
+    var s = r.ask(t)
+    check(r.status(&s) == NetdevStatus.NotAttached, "Tx before Attach")
+    let b = r.req.rx_return(SlotRange(first: 0, count: 1))
+    s = r.ask(b)
+    check(r.status(&s) == NetdevStatus.NotAttached, "RxReturn before Attach")
+    s = r.wait()
+    check(r.status(&s) == NetdevStatus.NotAttached, "WaitEvent before Attach")
+    let st = r.req.stats()
+    s = r.ask(st)
+    check(r.status(&s) == NetdevStatus.NotAttached, "Stats before Attach")
+    check(not r.core.is_wait_held(), "no WaitEvent was held")
+    // A range the wire cannot carry is `BadArg` before `NotAttached`.
+    let far = r.req.tx(SlotRange(first: 0, count: 300))
+    s = r.ask(far)
+    check(r.status(&s) == NetdevStatus.BadArg, "a range past MAX_SLOTS is BadArg whatever the state")
+}
+
+func attach_asks_for_a_ring_once() {
+    var r = Rig.fresh()
+    let a = r.req.attach(8, 4)
+    var s = r.ask(a)
+    check(is_ring(&s), "an Attach asks for a ring")
+    // The ring is the process's to make; nothing is attached until it is.
+    check(not r.core.is_attached(), "no ring yet")
+    var b = Rig.attached(8, 4, false)
+    check(b.core.is_attached(), "attached")
+    let n = b.req.attach(8, 4)
+    s = b.ask(n)
+    check(b.status(&s) == NetdevStatus.Attached, "a second Attach is Attached")
+}
+
+func the_reply_to_attach() {
+    var r = Rig.fresh()
+    let a = r.req.attach(8, 4)
+    let s = r.ask(a)
+    match s {
+        case Attach(shape, to_server, to_client) -> {
+            check(to_server == 8 && to_client == 4, "the shape asked for")
+            let memory = FakeMemory.fresh()
+            let end = Endpoint.server_laid_out(memory, shape)
+            let n = r.core.attached(end, to_server, to_client, &var r.rep)
+            let frame = try! Frame(len: n, body: r.rep.bytes, handles: 1)
+            let info = try! attach_reply(&frame)
+            check(info.mac == station(), "the station's MAC address")
+            check(info.mtu == MTU, "the MTU")
+            check(info.to_server == 8 && info.to_client == 4, "the slot counts")
+        },
+        case _ -> panic("an Attach asks for a ring"),
+    }
+}
+
+func doorbells_are_checked_against_the_ring() {
+    var r = Rig.attached(8, 4, false)
+    // `Tx` names ToServer slots, `RxReturn` ToClient's.
+    var t = r.req.tx(SlotRange(first: 6, count: 2))
+    var s = r.ask(t)
+    check(r.status(&s) == NetdevStatus.Ok, "a Tx inside the ring is Ok")
+    t = r.req.tx(SlotRange(first: 7, count: 2))
+    s = r.ask(t)
+    check(r.status(&s) == NetdevStatus.Ok, "a Tx range may wrap")
+    t = r.req.tx(SlotRange(first: 8, count: 1))
+    s = r.ask(t)
+    check(r.status(&s) == NetdevStatus.BadArg, "a Tx past the ring's slots is BadArg")
+    t = r.req.tx(SlotRange(first: 0, count: 9))
+    s = r.ask(t)
+    check(r.status(&s) == NetdevStatus.BadArg, "a Tx of more than the ring's slots is BadArg")
+    var b = r.req.rx_return(SlotRange(first: 2, count: 2))
+    s = r.ask(b)
+    check(r.status(&s) == NetdevStatus.Ok, "an RxReturn inside the ring is Ok")
+    b = r.req.rx_return(SlotRange(first: 4, count: 1))
+    s = r.ask(b)
+    check(r.status(&s) == NetdevStatus.BadArg, "an RxReturn past ToClient's four slots is BadArg")
+}
+
+func stats_after_attach() {
+    var r = Rig.attached(8, 4, false)
+    let n = r.req.stats()
+    let s = r.ask(n)
+    check(r.status(&s) == NetdevStatus.Ok, "Stats after Attach")
+}
+
+func main() {
+    wire_refusals()
+    nothing_before_attach()
+    attach_asks_for_a_ring_once()
+    the_reply_to_attach()
+    doorbells_are_checked_against_the_ring()
+    stats_after_attach()
+}

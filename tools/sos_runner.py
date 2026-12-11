@@ -481,11 +481,12 @@ RADIO_SCAN_LINES = [
         f"phy_init: phy_version {RADIO_PHY_LIB_VERSION}\n", [],
         board="B4", what="scan"),
 ]
-# The served radio's image (`radio_wlan`) says it has its connection, then runs
+# The served radio's image (`radio_wlan`) says it has its connections, then runs
 # the same stages under the name of board stage B4.
 RADIO_WLAN_LINES = [
     "radio: credentials stub\n",
     "radio: wlan connection taken\n",
+    "radio: netdev connection taken\n",
     *_radio_bringup_lines(
         f"phy_init: phy_version {RADIO_PHY_LIB_VERSION}\n", [],
         board="B4", what="wlan"),
@@ -500,6 +501,11 @@ RADIO_SCAN_ABSENT = [*RADIO_BRINGUP_ABSENT, "radio: wifi:",
 # to serve.
 RADIO_WLAN_ABSENT = [*RADIO_SCAN_ABSENT, "radio: failed", "radio: wlan served",
                      "radio: wlan serving failed", "wlan:"]
+
+# The radio carrying frames (`radio_net`): the served radio's, and no line of
+# the stack's, the application's or the radio's own about its frames.
+RADIO_NET_ABSENT = [*RADIO_WLAN_ABSENT, "radio: net:", "net: up", "net: http",
+                    "SOS sockclient", "SOS svcnet"]
 
 # The radio's PHY bring-up on the gate and windowed (`tests/radio-phy`), with
 # the PHY library stood in for by a program that names itself in its version
@@ -524,6 +530,7 @@ RADIO_PHY_LINES = [
     "SOS radiophy: wifi run: ok\n",
     "SOS radiophy: wifi watchdog: ok\n",
     "SOS radiophy: wifi serve: ok\n",
+    "SOS radiophy: wifi net: ok\n",
     "SOS radiophy: wifi stall: ok\n",
     "SOS radiophy: wifi sections: ok\n",
     "SOS radiophy: done\n",
@@ -21839,6 +21846,38 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # `net_svc_udp` with the interface's setup `DhcpDns`: the address from
+        # the lease and the DNS server the setup names (the peer, 10.0.2.2)
+        # in place of the one the lease names (10.0.2.3). The stack's line and
+        # the interface the application reads say the setup's; with the lease's
+        # taken they would say 10.0.2.3.
+        "name": "net_svc_dns_pinned",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_svc_dns_pinned.toml"},
+        "net": {"script": "svc"},
+        "expect_out": ["{banner}",
+                       *NET_SVC_UP,
+                       "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 "
+                       "gateway 10.0.2.2 dns 10.0.2.2, by dhcp",
+                       "SOS sockclient: attached, slots 4 and 4",
+                       "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 "
+                       "dns 10.0.2.2 mtu 1500",
+                       "SOS sockclient: udp socket 0 on an ephemeral port",
+                       "SOS sockclient: udp echo from 10.0.2.2:7: hello over "
+                       "udp",
+                       "SOS sockclient: udp closed",
+                       *net_svc_end(0, 0)],
+        "expect_peer": [
+            "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+            "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+            *NET_SVC_PEER_UP,
+            "peer: udp 14 bytes from 10.0.2.15:ephemeral to port 7, echoed",
+            "peer: closed after 5 frames",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
         # `net_svc_udp`'s image booted twice with the peer logging every DHCP
         # transaction id and DNS (id, port) the guest drew (`svc_ids`): each
         # boot logs some, and the two boots' sets differ, since `svc-net`'s
@@ -24192,6 +24231,7 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "hciproto"),
                 os.path.join(DRIVERS_DIR, "wlanproto"),
                 os.path.join(DRIVERS_DIR, "wlanserve"),
+                os.path.join(DRIVERS_DIR, "netdevserve"),
                 os.path.join(DRIVERS_DIR, "sockproto"),
                 os.path.join(DRIVERS_DIR, "netstack"),
                 os.path.join(DRIVERS_DIR, "netserve"),
@@ -34686,7 +34726,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
         "image_file": {ESP32S3_R8_ARCH["name"]: "radio_bringup_s3.toml"},
-        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={five}",
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={six}",
                        *RADIO_BRINGUP_LINES],
         # It hangs (the case's timeout is the end it holds), on the last line
         # the radio prints before it calls the library's calibration; a stop
@@ -34715,7 +34755,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
         "image_file": {ESP32S3_R8_ARCH["name"]: "radio_bringup_rom_s3.toml"},
-        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={five}",
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={six}",
                        "radio: credentials stub\n",
                        "radio: B3 stage 1: the ROM's delay rate\n",
                        "root: radio ended"],
@@ -34745,7 +34785,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
         "image_file": {ESP32S3_R8_ARCH["name"]: "radio_scan_s3.toml"},
-        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={five}",
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={six}",
                        *RADIO_SCAN_LINES],
         "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
         "expect_absent": RADIO_SCAN_ABSENT,
@@ -34772,7 +34812,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
         "image_file": {ESP32S3_R8_ARCH["name"]: "radio_wlan_s3.toml"},
-        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={seven}",
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={eight}",
                        *RADIO_WLAN_LINES],
         "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
         "expect_absent": RADIO_WLAN_ABSENT,
@@ -34800,10 +34840,41 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   RADIO_EFUSE_MAC_0: 0x00123456,
                   RADIO_EFUSE_MAC_1: 0x00005254},
         "image_file": {ESP32S3_R8_ARCH["name"]: "radio_wlan_join_s3.toml"},
-        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={seven}",
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={eight}",
                        *RADIO_WLAN_LINES],
         "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
         "expect_absent": RADIO_WLAN_ABSENT,
+        # Nothing of the radio wrote into the memory below its region.
+        "expect_regex": [r"\A(?![\s\S]*radio: GUARD)"],
+        "expect_clean_exit": False,
+    })
+    # The radio carrying frames to a network stack
+    # (`tests/images/radio_net_s3.toml`): the served radio of `radio_wlan_join`
+    # with a manager that stays joined, `svc-net` on the radio's `netdev`
+    # connection and an application that fetches a web server's first line.
+    # The gate's builds hold no credentials and the emulator has no radio, so
+    # as in `radio_wlan` the run goes to the PHY's calibration, which it cannot
+    # finish: the radio has taken both its connections by then, and the stack,
+    # the manager and the application wait for it (the stack for the link, an
+    # event of the connection) and print nothing. The image's board build with
+    # credentials is `--emit-flash radio_net` with the variables set.
+    process_cases.append({
+        "name": "radio_net",
+        "expect_root_region": True,
+        "expect_gap": True,
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "stack_peak": True,
+        "hangs": True,
+        "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
+                  RADIO_EFUSE_MAC_0: 0x00123456,
+                  RADIO_EFUSE_MAC_1: 0x00005254},
+        "image_file": {ESP32S3_R8_ARCH["name"]: "radio_net_s3.toml"},
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions=0x0000000d",
+                       *RADIO_WLAN_LINES],
+        "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
+        "expect_absent": RADIO_NET_ABSENT,
         # Nothing of the radio wrote into the memory below its region.
         "expect_regex": [r"\A(?![\s\S]*radio: GUARD)"],
         "expect_clean_exit": False,
@@ -34828,7 +34899,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   RADIO_EFUSE_MAC_1: 0x00005254},
         "image_file": {ESP32S3_R8_ARCH["name"]: "radio_band_clamped_s3.toml"},
         # The neighbour's lines come first, then the radio's to the calibration.
-        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={six}",
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={seven}",
                        *RADIO_BRINGUP_LINES],
         "expect_regex": [r"SOS neighbour: the Rt3 thread ran\n"
                          r"[\s\S]*SOS neighbour: done\n"],
@@ -34858,7 +34929,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # The radio runs above the driver (level 4 over 3) and holds the core
         # in the calibration, so the driver drains its ring only as far as the
         # stage that begins it; the lines the radio posts after it wait.
-        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={seven}",
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={eight}",
                        "SOS: console handover\n",
                        *RADIO_BRINGUP_LINES[
                            :RADIO_BRINGUP_LINES.index(
@@ -34964,6 +35035,24 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                               "7, above level 3, which the process radio "
                               "holds alone (`bands-alone-above` in its "
                               "declaration): give bystander a `bands` in the "
+                              "image that stops at level 3",
+        "expect_out": [],
+        "expect_clean_exit": False,
+    })
+    # The same refusal for the radio's stack: `radio_net`'s image with
+    # `svcnet`'s band map reaching level 7 is refused, naming the stack
+    # (`tests/images/refused/radio_net_unclamped_s3.toml`); the clamped image
+    # is `radio_net_s3.toml`.
+    process_cases.append({
+        "name": "radio_net_unclamped",
+        "board": "r8",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {ESP32S3_R8_ARCH["name"]:
+                       "refused/radio_net_unclamped_s3.toml"},
+        "expect_build_error": "the process svcnet's band map reaches level "
+                              "7, above level 3, which the process radio "
+                              "holds alone (`bands-alone-above` in its "
+                              "declaration): give svcnet a `bands` in the "
                               "image that stops at level 3",
         "expect_out": [],
         "expect_clean_exit": False,

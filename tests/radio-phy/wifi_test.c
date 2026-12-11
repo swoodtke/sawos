@@ -19,6 +19,7 @@
 #include "../../drivers/svc-radio-esp32s3/src/bringup.h"
 #include "../../drivers/svc-radio-esp32s3/src/coex.h"
 #include "../../drivers/svc-radio-esp32s3/src/events.h"
+#include "../../drivers/svc-radio-esp32s3/src/net.h"
 #include "../../drivers/svc-radio-esp32s3/src/phy.h"
 #include "../../drivers/svc-radio-esp32s3/src/platform.h"
 #include "../../drivers/svc-radio-esp32s3/src/rtos.h"
@@ -88,7 +89,7 @@ enum {
     L_COEX_INIT, L_LOG_LEVEL, L_INIT, L_COUNTRY, L_MODE, L_START, L_SCAN_START,
     L_AP_NUM, L_AP_RECORDS, L_STOP, L_USER_FLAG, L_RXCB_STA, L_RXCB_AP,
     L_DEINIT, L_SUPP_INIT, L_SUPP_DEINIT, L_SET_CONFIG, L_CONNECT, L_DISCONNECT,
-    L_AP_INFO,
+    L_AP_INFO, L_RXCB_SET,
 };
 
 static uint32_t calls[40];
@@ -385,10 +386,50 @@ uint8_t esp_wifi_get_user_init_flag_internal(void) {
     return (uint8_t)flag_answer;
 }
 
+// The callback the station has, which `radio_net_register` sets and a clear
+// takes away.
+static void *sta_callback;
+
 int esp_wifi_internal_reg_rxcb(int interface, void *callback) {
-    (void)callback;
+    if (callback != NULL) {
+        if (interface == 0) {
+            sta_callback = callback;
+        }
+        return answer(L_RXCB_SET);
+    }
+    if (interface == 0) {
+        sta_callback = NULL;
+    }
     call(interface == 0 ? L_RXCB_STA : L_RXCB_AP);
     return 0;
+}
+
+// The buffers the library was given back, and the frames it was handed.
+#define NET_FREED_MAX 8
+static void *net_freed[NET_FREED_MAX];
+static uint32_t net_freed_count;
+
+void esp_wifi_internal_free_rx_buffer(void *buffer) {
+    if (net_freed_count < NET_FREED_MAX) {
+        net_freed[net_freed_count] = buffer;
+    }
+    net_freed_count = net_freed_count + 1;
+}
+
+static int net_tx_interface = -1;
+static uint16_t net_tx_length;
+static uint8_t net_tx_copy[64];
+static uint32_t net_tx_calls;
+static int net_tx_answer;
+
+int esp_wifi_internal_tx(int interface, void *buffer, uint16_t length) {
+    net_tx_calls = net_tx_calls + 1;
+    net_tx_interface = interface;
+    net_tx_length = length;
+    for (uint32_t i = 0; i < sizeof net_tx_copy && i < length; i = i + 1) {
+        net_tx_copy[i] = ((const uint8_t *)buffer)[i];
+    }
+    return net_tx_answer;
 }
 
 int esp_wifi_deinit_internal(void) {
@@ -1488,6 +1529,171 @@ static void serve_group(void) {
     end_group("wifi serve");
 }
 
+// ---- The radio's frames ----------------------------------------------------
+
+// Saw's `radio_net_rx` and `radio_net_signal`, which the radio's `main`
+// defines: here the first answers what the test says and notes what it was
+// given, and the second notes whether it was called outside every section,
+// which is the whole of what it must be.
+static uint32_t net_rx_calls;
+static const uint8_t *net_rx_frame;
+static uint32_t net_rx_length;
+static uint32_t net_rx_answer;
+static uint32_t net_signals;
+static uint32_t net_signals_in_section;
+
+uint32_t radio_net_rx(const uint8_t *frame, uint32_t len) {
+    net_rx_calls = net_rx_calls + 1;
+    net_rx_frame = frame;
+    net_rx_length = len;
+    return net_rx_answer;
+}
+
+void radio_net_signal(void) {
+    net_signals = net_signals + 1;
+    if (radio_in_section()) {
+        net_signals_in_section = net_signals_in_section + 1;
+    }
+}
+
+typedef int (*rx_callback_t)(void *buffer, uint16_t len, void *eb);
+
+// How many times `needle` is in the transcript.
+static uint32_t occurrences(const char *needle) {
+    uint32_t n = 0;
+    for (const char *at = transcript; *at != ' '; at = at + 1) {
+        int j = 0;
+        while (needle[j] != ' ' && at[j] == needle[j]) {
+            j = j + 1;
+        }
+        if (needle[j] == ' ') {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+static void net_reset(void) {
+    net_rx_calls = 0;
+    net_rx_frame = NULL;
+    net_rx_length = 0;
+    net_rx_answer = 1;
+    net_signals = 0;
+    net_signals_in_section = 0;
+    net_freed_count = 0;
+    net_tx_calls = 0;
+    net_tx_answer = 0;
+    net_tx_interface = -1;
+}
+
+static void net_group(void) {
+    static uint8_t frame[64];
+    for (uint32_t i = 0; i < sizeof frame; i = i + 1) {
+        frame[i] = (uint8_t)(0x40 + i);
+    }
+    int eb_a, eb_b, eb_c;
+
+    // The callback is the station's, set and cleared.
+    reset_fakes();
+    sta_callback = NULL;
+    check("net: the receive callback is the station's, registered",
+          radio_net_register() == 0 && sta_callback == (void *)radio_net_rx_cb &&
+              called(L_RXCB_SET));
+    radio_net_unregister();
+    check("net: and cleared", sta_callback == NULL && called(L_RXCB_STA));
+    reset_fakes();
+    fail_id = L_RXCB_SET;
+    check("net: a registration the library refuses is its code",
+          radio_net_register() == (int)(0x100 + L_RXCB_SET));
+    fail_id = 0;
+
+    // A frame that was queued: handed over once, its buffer freed once, and a
+    // doorbell, made outside every section.
+    net_reset();
+    uint32_t calls_before = radio_net_calls();
+    uint32_t queued_before = radio_net_queued();
+    uint32_t freed_before = radio_net_freed();
+    int result = radio_net_rx_cb(frame, 60, &eb_a);
+    check("net: a queued frame is handed over as it was received",
+          result == 0 && net_rx_calls == 1 && net_rx_frame == frame &&
+              net_rx_length == 60);
+    check("net: its library buffer is freed, once, whatever the callback was "
+          "given as the frame", net_freed_count == 1 && net_freed[0] == &eb_a);
+    check("net: a frame that was queued is a doorbell, and made outside every "
+          "section", net_signals == 1 && net_signals_in_section == 0);
+    check("net: the counts say so",
+          radio_net_calls() == calls_before + 1 &&
+              radio_net_queued() == queued_before + 1 &&
+              radio_net_freed() == freed_before + 1);
+
+    // A frame that was dropped: the buffer is as much the callee's, and nobody
+    // is rung.
+    net_reset();
+    net_rx_answer = 0;
+    result = radio_net_rx_cb(frame, 60, &eb_b);
+    check("net: a dropped frame's buffer is freed all the same",
+          result == 0 && net_freed_count == 1 && net_freed[0] == &eb_b);
+    check("net: and nobody is rung for it", net_signals == 0);
+
+    // A callback with no frame, or no buffer to give back.
+    net_reset();
+    result = radio_net_rx_cb(NULL, 0, &eb_c);
+    check("net: a callback with no frame is not handed over, and its buffer is "
+          "freed", result == 0 && net_rx_calls == 0 && net_freed_count == 1 &&
+                       net_signals == 0);
+    net_reset();
+    result = radio_net_rx_cb(frame, 60, NULL);
+    check("net: a callback with no buffer frees none",
+          result == 0 && net_rx_calls == 1 && net_freed_count == 0 &&
+              net_signals == 1);
+
+    // Inside a section of the library's: the doorbell waits for its last
+    // leave, and the many frames of the section are one.
+    net_reset();
+    radio_cs_enter();
+    radio_cs_enter();
+    (void)radio_net_rx_cb(frame, 60, &eb_a);
+    (void)radio_net_rx_cb(frame, 61, &eb_b);
+    radio_cs_leave();
+    check("net: inside a section no doorbell is made, and the frames are handed "
+          "over and their buffers freed", net_signals == 0 && net_rx_calls == 2 &&
+                                             net_freed_count == 2);
+    uint32_t traps = radio_section_traps();
+    radio_cs_leave();
+    check("net: it is made at the last leave, once, outside the section",
+          net_signals == 1 && net_signals_in_section == 0);
+    check("net: and the section made no kernel call", radio_section_traps() == traps);
+
+    // Transmit: the library takes a copy of the frame on the station's
+    // interface.
+    net_reset();
+    uint32_t sent_before = radio_net_sent();
+    uint32_t refused_before = radio_net_refused();
+    check("net: a frame is sent on the station's interface, as long as it is",
+          radio_net_tx(frame, 60) == 0 && net_tx_calls == 1 &&
+              net_tx_interface == 0 && net_tx_length == 60);
+    check("net: with its bytes", net_tx_copy[0] == 0x40 && net_tx_copy[59] == 0x40 + 59);
+    check("net: counted", radio_net_sent() == sent_before + 1 &&
+                              radio_net_refused() == refused_before);
+    start_transcript();
+    net_tx_answer = 0x3011;
+    check("net: a frame the library refuses is its code, counted",
+          radio_net_tx(frame, 60) == 0x3011 &&
+              radio_net_refused() == refused_before + 1 &&
+              radio_net_sent() == sent_before + 1);
+    check("net: and told, once",
+          radio_net_tx(frame, 60) == 0x3011 && radio_net_refused() == refused_before + 2);
+    stop_transcript();
+    check("net: the line says which call and its code, and only the first "
+          "refusal is told",
+          says("radio: net: esp_wifi_internal_tx -> 0x3011") &&
+              occurrences("esp_wifi_internal_tx") == 1);
+    net_reset();
+    check("net: a length the library cannot take is refused without a call",
+          radio_net_tx(frame, 0x10000) != 0 && net_tx_calls == 0);
+    end_group("wifi net");
+}
+
 int32_t radio_wifi_test(void) {
     up_group();
     scan_start_group();
@@ -1496,6 +1702,7 @@ int32_t radio_wifi_test(void) {
     run_group();
     quiet_group();
     serve_group();
+    net_group();
     stall_group();
     check("sections: no kernel call was made inside one by the up, scan, down "
           "and run groups", radio_section_traps() == 0);

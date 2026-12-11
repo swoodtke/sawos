@@ -1,0 +1,177 @@
+// The events and the held `WaitEvent`: the link's state at attach and when it
+// changes, the order of the events, the one held request, an abandoned one,
+// and a reply that did not land.
+
+import pktring.{SlotRange}
+import netdevproto.{NetdevEvent, NetdevStatus}
+import netdevserve.core.{Served, Rx, SLOT}
+import netdevserve.bench.{Rig}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func is_held(served: &Served) -> Bool {
+    match served {
+        case Held -> true,
+        case _ -> false,
+    }
+}
+
+/// A frame of `len` bytes, each `fill`.
+func frame_of(len: Int, fill: UInt8) -> [UInt8; SLOT] {
+    var p: [UInt8; SLOT] = [0; SLOT]
+    var i = 0
+    while i < len {
+        p[i] = fill
+        i = i + 1
+    }
+    p
+}
+
+func the_link_is_reported_at_attach() {
+    // The first event is the link's state, whichever it is, so the client
+    // learns it without waiting for a change.
+    var down = Rig.attached(8, 8, false)
+    var s = down.wait()
+    check(down.answered_event(&s) == NetdevEvent.LinkDown, "a link down at attach is reported down")
+    var up = Rig.attached(8, 8, true)
+    s = up.wait()
+    check(up.answered_event(&s) == NetdevEvent.LinkUp, "a link up at attach is reported up")
+    // Reported once: the next WaitEvent is held.
+    s = up.wait()
+    check(is_held(&s), "with nothing more to report the next WaitEvent is held")
+}
+
+func a_change_answers_the_held_wait() {
+    var r = Rig.attached(8, 8, false)
+    var s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.LinkDown, "down at attach")
+    s = r.wait()
+    check(is_held(&s), "held")
+    check(r.core.is_wait_held(), "the core says one is held")
+    check(r.answer() == None, "nothing to answer it with")
+    r.core.set_link(true)
+    check(r.answer() == NetdevEvent.LinkUp, "the link coming up answers it")
+    check(not r.core.is_wait_held(), "and it is no longer held")
+    // The same state again is no event.
+    r.core.set_link(true)
+    s = r.wait()
+    check(is_held(&s), "a link set to the state it has is not reported")
+    r.core.set_link(false)
+    check(r.answer() == NetdevEvent.LinkDown, "the link going down is")
+}
+
+func one_wait_is_held_at_a_time() {
+    var r = Rig.attached(8, 8, true)
+    var s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.LinkUp, "up")
+    s = r.wait()
+    check(is_held(&s), "held")
+    s = r.wait()
+    check(r.status(&s) == NetdevStatus.Busy, "a second WaitEvent while one is held is Busy")
+    check(r.core.is_wait_held(), "the first is still held")
+}
+
+func an_abandoned_wait_frees_the_place() {
+    var r = Rig.attached(8, 8, true)
+    var s = r.wait()
+    s = r.wait()
+    check(is_held(&s), "held")
+    r.core.abandon_wait()
+    check(not r.core.is_wait_held(), "the client's drop frees it")
+    r.core.set_link(false)
+    check(r.answer() == None, "nothing is answered to a request that is gone")
+    s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.LinkDown, "the next WaitEvent takes the event that waited")
+}
+
+func events_come_in_order() {
+    // The link, then frames, then slots sent.
+    var r = Rig.attached(8, 8, true)
+    let frame = frame_of(60, 0x11)
+    check(r.core.receive(&frame, 60) == Rx.Queued, "a frame is queued")
+    // A frame the client published, taken, releases its slot: a TxDone.
+    var c = r.client!
+    let _ = try! c.send(&frame, 60)
+    let _ = try! c.publish()
+    r.client = c
+    let mut = frame_of(0, 0)
+    var bounce = mut
+    let _ = r.core.take_tx(&var bounce)
+    var s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.LinkUp, "the link first")
+    s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.RxReady(SlotRange(first: 0, count: 1)), "then the frame")
+    s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.TxDone(SlotRange(first: 0, count: 1)), "then the slot sent")
+    s = r.wait()
+    check(is_held(&s), "and then there is none")
+}
+
+func a_reply_that_did_not_land_is_put_back() {
+    var r = Rig.attached(8, 8, true)
+    let frame = frame_of(60, 0x22)
+    let _ = r.core.receive(&frame, 60)
+    var s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.LinkUp, "the link")
+    // The RxReady answer is made and does not land: it goes back, and frames
+    // that came since are counted with it.
+    s = r.wait()
+    match s {
+        case Now(a) -> {
+            check(a.event == NetdevEvent.RxReady(SlotRange(first: 0, count: 1)), "the frame")
+            let _ = r.core.receive(&frame, 60)
+            r.core.undeliver(&a)
+        },
+        case _ -> panic("expected an answer"),
+    }
+    s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.RxReady(SlotRange(first: 0, count: 2)), "both frames, in one range")
+    // A link event that did not land is reported again, as the state it is.
+    r.core.set_link(false)
+    s = r.wait()
+    match s {
+        case Now(a) -> r.core.undeliver(&a),
+        case _ -> panic("expected an answer"),
+    }
+    s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.LinkDown, "the link change is not lost")
+}
+
+func a_tx_done_that_did_not_land_is_put_back() {
+    var r = Rig.attached(8, 8, true)
+    var s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.LinkUp, "the link")
+    var c = r.client!
+    let frame = frame_of(60, 0x33)
+    let _ = try! c.send(&frame, 60)
+    let _ = try! c.publish()
+    r.client = c
+    var out: [UInt8; SLOT] = [0; SLOT]
+    let _ = r.core.take_tx(&var out)
+    s = r.wait()
+    match s {
+        case Now(a) -> {
+            check(a.event == NetdevEvent.TxDone(SlotRange(first: 0, count: 1)), "the slot sent")
+            r.core.undeliver(&a)
+        },
+        case _ -> panic("expected an answer"),
+    }
+    s = r.wait()
+    check(r.answered_event(&s) == NetdevEvent.TxDone(SlotRange(first: 0, count: 1)),
+          "the slot is reported again")
+}
+
+func main() {
+    a_tx_done_that_did_not_land_is_put_back()
+    the_link_is_reported_at_attach()
+    a_change_answers_the_held_wait()
+    one_wait_is_held_at_a_time()
+    an_abandoned_wait_frees_the_place()
+    events_come_in_order()
+    a_reply_that_did_not_land_is_put_back()
+}

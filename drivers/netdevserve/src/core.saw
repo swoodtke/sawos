@@ -1,0 +1,462 @@
+//! The serve state machine.
+//!
+//! `Core` decides what a copying `netdevproto` driver answers its client and
+//! touches no kernel object and no device: a request is a `Frame` in and a
+//! reply in a `NetdevBody` out. The one request that cannot be answered at
+//! once, a `WaitEvent` with no event pending, is `Served.Held`: the process
+//! keeps its obligation, and the core later returns that request's answer from
+//! `next_answer`.
+//!
+//! # The process's loop
+//!
+//! ```text
+//! take messages:
+//!     match core.request(frame, body):
+//!         Now(a)         reply with body[0..a.len]; if it does not land,
+//!                        core.undeliver(a)
+//!         Held           keep the obligation
+//!         Attach(shape)  make the ring (allocate, map, lay out) and
+//!                        core.attached(end, to_server, to_client, body), or
+//!                        answer a refusal (`NetdevBody.refuse`) and keep
+//!                        the connection; reply with the ring in handle slot 0
+//! when the link changed:   core.set_link(up)
+//! when a frame arrived:    core.receive(frame, len)
+//! after a Tx doorbell, and whenever the radio can take a frame:
+//!     while core.take_tx(bounce) is Frame(len): hand bounce[0..len] to the
+//!         radio; core.sent(whether it took it)
+//! after any of these, and after a request:
+//!     while let a = core.next_answer(body):
+//!         reply with body[0..a.len] to the held obligation; if it does not
+//!         land, core.undeliver(a)
+//! when the client abandons the held WaitEvent: core.abandon_wait()
+//! when the client is gone or the ring failed a check: core.detach()
+//! ```
+//!
+//! `receive`, `take_tx`, `sent` and `set_link` make no call into the kernel
+//! and never wait, so a process may call them under a lock of its own, or where
+//! a call into the kernel is not allowed.
+//!
+//! # The requests
+//!
+//! Statuses are `netdevproto`'s, in its order: a message that does not decode
+//! is answered the status its `WireError` names, before anything else is
+//! looked at.
+//!
+//!   - `Attach` is `Attached` while a ring is attached, and otherwise asks the
+//!     process for the ring (`Served.Attach`). The answer is the station's MAC
+//!     address, the MTU and the slot counts, with the ring in handle slot 0.
+//!   - `Tx` and `RxReturn` are `NotAttached` before an `Attach`, `BadArg` for a
+//!     range the ring does not hold, and `Ok` otherwise. They need not be acted
+//!     on: the ring's index words say the same or more, and `take_tx` and
+//!     `receive` read them.
+//!   - `WaitEvent` is `NotAttached` before an `Attach`, `Busy` while one is
+//!     held, answered at once with the next pending event, and held when there
+//!     is none.
+//!   - `Stats` is `NotAttached` before an `Attach` and the counts after.
+//!
+//! # The events
+//!
+//! In this order: the link's state, which is reported to each client once at
+//! its `Attach` and again whenever it changes; frames received, as the slots
+//! they were published in; and slots sent, as the `ToServer` slots released.
+//! A range grows as frames arrive while none is asked for, up to the ring's
+//! slots, and an event whose reply does not land is put back ahead of what
+//! came since.
+//!
+//! # The frames
+//!
+//! A frame is dropped and counted (`rx_dropped`, or `tx_errors` for one the
+//! client sent) when the link is down, when its length is not an Ethernet frame
+//! of the MTU, when the client has no free slot for it, and, for one received,
+//! when no client is attached. A ring value of the client's that fails a check
+//! is a fault: the ring latches it (`pktring`), the core counts it once in
+//! `ring_faults`, and `faulted` says so; the process ends the connection.
+
+import pktring.{Endpoint, Layout, RingError, Shared, SlotRange}
+import netdevproto.{AttachInfo, ETHERNET_HEADER_BYTES, Frame, MAC_BYTES, NetdevBody,
+                    NetdevEvent, NetdevRequest, NetdevStats, NetdevStatus, SLOT_BYTES, layout}
+
+/// A slot, as an array length.
+public static SLOT: Int = 2048
+
+static_assert(SLOT_BYTES == 2048, "a slot buffer is one slot")
+
+/// A reply made, in the body the caller gave.
+public struct Answered {
+    /// The reply's length.
+    public len: UInt,
+    /// The event the reply carries, which `undeliver` puts back.
+    public event: NetdevEvent?,
+}
+
+/// What a request comes to.
+public enum Served {
+    /// Answered: the reply is in the body.
+    case Now(answer: Answered),
+    /// Kept: the process holds the obligation, a `WaitEvent`'s.
+    case Held,
+    /// An `Attach` the core took: the process makes a ring of this shape and
+    /// gives it to `Core.attached`, or answers a refusal.
+    case Attach(shape: Layout, to_server: UInt16, to_client: UInt16),
+}
+
+/// What `Core.receive` made of a frame.
+public enum Rx {
+    /// Copied into a `ToClient` slot and published: an event is pending.
+    case Queued,
+    /// Dropped and counted.
+    case Dropped,
+}
+
+@synthesize
+extension Rx: Equatable {}
+
+/// What `Core.take_tx` found.
+public enum Tx {
+    /// A frame of this many bytes, in the buffer given. Its slot is released.
+    case Frame(len: UInt),
+    /// No frame the client published remains.
+    case Nothing,
+}
+
+@synthesize
+extension Tx: Equatable {}
+
+/// The attached client's ring.
+///
+/// `NoCopy`: there is one ring, and its cursors are its state; a copy would act
+/// on cursors the ring has moved past.
+struct Ring<M: Shared> {
+    end: Endpoint<M>,
+}
+
+extension Ring<M: Shared>: NoCopy {}
+
+extension Ring<M: Shared> {
+    /// Copies the first `len` bytes of `packet` into the next free `ToClient`
+    /// slot and publishes it: the slots published. `Full` when there is no free
+    /// slot.
+    func put<const N: Int>(&var self, packet: &[UInt8; N],
+                           len: UInt) -> Result<SlotRange, RingError> {
+        let _ = try self.end.send(&packet, len)
+        let range = try self.end.publish()
+        return range
+    }
+
+    /// The next slot the client published, copied into `into` and released: its
+    /// length and the slot range released. `Empty` when there is none.
+    func take_one(&var self, into: &var [UInt8; SLOT]) -> Result<(UInt, SlotRange), RingError> {
+        // A bad head is latched by the ring and `receive` answers it as the
+        // ring's fault; an empty ring is `receive`'s `Empty` too.
+        let _ = try self.end.poll() catch { SlotRange(first: 0, count: 0) }
+        let len = try self.end.receive(&var into)
+        let range = try self.end.release_taken(1)
+        return (len, range)
+    }
+}
+
+/// No slots.
+func no_range() -> SlotRange {
+    SlotRange(first: 0, count: 0)
+}
+
+/// `pending` with `later` reported after it. The count stops at the ring's
+/// `slots`: a doorbell need not be acted on, since the ring's index words say
+/// the same or more.
+func merge(pending: SlotRange, later: SlotRange, slots: UInt32) -> SlotRange {
+    if pending.count == 0 { return later }
+    let total = (pending.count as UInt32) + (later.count as UInt32)
+    let count: UInt16 = if total > slots { slots as UInt16 } else { total as UInt16 }
+    SlotRange(first: pending.first, count: count)
+}
+
+public struct Core<M: Shared> {
+    mac: [UInt8; MAC_BYTES],
+    mtu: UInt16,
+    ring: Ring<M>?,
+    /// The attached ring's slot counts.
+    to_server: UInt32,
+    to_client: UInt32,
+    link_up: Bool,
+    /// The link changed since it was last reported, or a client just attached.
+    link_pending: Bool,
+    /// `ToClient` slots published and `ToServer` slots released since the last
+    /// report.
+    rx_pending: SlotRange,
+    tx_pending: SlotRange,
+    wait_held: Bool,
+    stats: NetdevStats,
+    /// A ring fault was counted.
+    fault_counted: Bool,
+}
+
+extension Core<M: Shared>: NoCopy {}
+
+extension Core<M: Shared> {
+    /// A core for a station of address `mac` and a link of `mtu` bytes, with no
+    /// client and the link down.
+    public static func new(mac: [UInt8; MAC_BYTES], mtu: UInt16) -> Core<M> {
+        Core(mac: mac, mtu: mtu, ring: None, to_server: 0, to_client: 0, link_up: false,
+             link_pending: false, rx_pending: no_range(), tx_pending: no_range(),
+             wait_held: false,
+             stats: NetdevStats(rx_frames: 0, rx_dropped: 0, tx_frames: 0, tx_errors: 0,
+                                ring_faults: 0),
+             fault_counted: false)
+    }
+
+    /// Whether a client's ring is attached.
+    public func is_attached(&self) -> Bool {
+        self.ring.is_some()
+    }
+
+    /// Whether the link is up.
+    public func is_link_up(&self) -> Bool {
+        self.link_up
+    }
+
+    /// Whether a `WaitEvent` is held.
+    public func is_wait_held(&self) -> Bool {
+        self.wait_held
+    }
+
+    /// Whether a ring value of the client's failed a check: the process ends
+    /// the connection.
+    public func faulted(&self) -> Bool {
+        self.fault_counted
+    }
+
+    /// The counts since the core was made.
+    public func counts(&self) -> NetdevStats {
+        self.stats
+    }
+
+    /// The longest frame, header included, a client may send or be sent.
+    func most(&self) -> UInt {
+        (ETHERNET_HEADER_BYTES as UInt) + (self.mtu as UInt)
+    }
+
+    /// The reply of `status` alone.
+    func status(&self, body: &var NetdevBody, status: NetdevStatus) -> Served {
+        let n = body.refuse(status)
+        Served.Now(Answered(len: n, event: None))
+    }
+
+    /// One request: answered now, held, or a ring to make.
+    public func request(&var self, frame: &Frame, body: &var NetdevBody) -> Served {
+        let op = try frame.request() catch {
+            return self.status(&var body, error.status())
+        }
+        match op {
+            case Attach(to_server, to_client) -> {
+                if self.ring.is_some() {
+                    return self.status(&var body, NetdevStatus.Attached)
+                }
+                // The wire holds the counts to one and `MAX_SLOTS`, which a
+                // layout takes.
+                let shape = try layout(to_server, to_client) catch {
+                    return self.status(&var body, NetdevStatus.BadArg)
+                }
+                return Served.Attach(shape, to_server, to_client)
+            },
+            case Tx(range) -> {
+                let status = self.doorbell(&range, true)
+                return self.status(&var body, status)
+            },
+            case RxReturn(range) -> {
+                let status = self.doorbell(&range, false)
+                return self.status(&var body, status)
+            },
+            case WaitEvent -> {
+                if self.ring.is_none() {
+                    return self.status(&var body, NetdevStatus.NotAttached)
+                }
+                if self.wait_held {
+                    return self.status(&var body, NetdevStatus.Busy)
+                }
+                if let event = self.take_event() {
+                    return Served.Now(self.answer(&var body, event))
+                }
+                self.wait_held = true
+                return Served.Held
+            },
+            case Stats -> {
+                if self.ring.is_none() {
+                    return self.status(&var body, NetdevStatus.NotAttached)
+                }
+                let n = body.ok_stats(&self.stats)
+                return Served.Now(Answered(len: n, event: None))
+            },
+        }
+    }
+
+    /// A `Tx` or `RxReturn` doorbell's status: the range against the ring.
+    func doorbell(&self, range: &SlotRange, to_server: Bool) -> NetdevStatus {
+        if self.ring.is_none() {
+            return NetdevStatus.NotAttached
+        }
+        let slots = if to_server { self.to_server } else { self.to_client }
+        if range.fits(slots) {
+            return NetdevStatus.Ok
+        }
+        NetdevStatus.BadArg
+    }
+
+    /// The `Attach` the process made a ring for: the server's end of it, laid
+    /// out (`Endpoint.server_laid_out`), and its slot counts. The reply, in
+    /// `body`, carries the ring in handle slot 0 when the process sends it. The
+    /// next `WaitEvent` is answered at once with the link's state.
+    public func attached(&var self, end: Endpoint<M>, to_server: UInt16, to_client: UInt16,
+                         body: &var NetdevBody) -> UInt {
+        self.ring = Ring(end: move end)
+        self.to_server = to_server as UInt32
+        self.to_client = to_client as UInt32
+        self.rx_pending = no_range()
+        self.tx_pending = no_range()
+        self.wait_held = false
+        self.link_pending = true
+        let info = AttachInfo(mac: self.mac, mtu: self.mtu, to_server: to_server,
+                              to_client: to_client)
+        body.ok_attach(&info)
+    }
+
+    /// The client is gone, or the ring failed a check: the ring is let go, and
+    /// nothing is held for the client.
+    public func detach(&var self) {
+        self.ring = None
+        self.wait_held = false
+        self.rx_pending = no_range()
+        self.tx_pending = no_range()
+        self.link_pending = false
+    }
+
+    /// The link is `up`. A change is reported to the client; the same state
+    /// again is not.
+    public func set_link(&var self, up: Bool) {
+        if up != self.link_up {
+            self.link_up = up
+            self.link_pending = true
+        }
+    }
+
+    /// Counts the ring's latched fault, once.
+    func note_fault(&var self, error: &RingError) {
+        if error.is_fatal() && not self.fault_counted {
+            self.fault_counted = true
+            self.stats.ring_faults = self.stats.ring_faults + 1
+        }
+    }
+
+    /// Copies the first `len` bytes of `packet`, a frame the radio received,
+    /// into the next free `ToClient` slot and publishes it. A frame the link
+    /// being down, its length, no client or no free slot leaves nowhere to go
+    /// is dropped and counted.
+    public func receive<const N: Int>(&var self, packet: &[UInt8; N], len: UInt) -> Rx {
+        if not self.link_up || len < (ETHERNET_HEADER_BYTES as UInt) || len > self.most() {
+            self.stats.rx_dropped = self.stats.rx_dropped + 1
+            return Rx.Dropped
+        }
+        let published = match self.ring {
+            case Some(var a) -> a.put(&packet, len),
+            case None -> {
+                self.stats.rx_dropped = self.stats.rx_dropped + 1
+                return Rx.Dropped
+            },
+        }
+        let range = try published catch {
+            self.note_fault(&error)
+            self.stats.rx_dropped = self.stats.rx_dropped + 1
+            return Rx.Dropped
+        }
+        self.rx_pending = merge(self.rx_pending, range, self.to_client)
+        self.stats.rx_frames = self.stats.rx_frames + 1
+        Rx.Queued
+    }
+
+    /// The next frame the client published, copied into `into` and its slot
+    /// released. A frame whose length is not an Ethernet frame of the MTU, or
+    /// that arrives with the link down, is released, counted in `tx_errors` and
+    /// skipped. Whoever sends the frame says so with `sent`.
+    public func take_tx(&var self, into: &var [UInt8; SLOT]) -> Tx {
+        while {
+            let taken = match self.ring {
+                case Some(var a) -> a.take_one(&var into),
+                case None -> { return Tx.Nothing },
+            }
+            let (len, range) = try taken catch {
+                self.note_fault(&error)
+                return Tx.Nothing
+            }
+            self.tx_pending = merge(self.tx_pending, range, self.to_server)
+            if not self.link_up || len < (ETHERNET_HEADER_BYTES as UInt) || len > self.most() {
+                self.stats.tx_errors = self.stats.tx_errors + 1
+                continue
+            }
+            return Tx.Frame(len)
+        }
+    }
+
+    /// The radio took (`ok`) or refused the frame `take_tx` answered.
+    public func sent(&var self, ok: Bool) {
+        if ok {
+            self.stats.tx_frames = self.stats.tx_frames + 1
+        } else {
+            self.stats.tx_errors = self.stats.tx_errors + 1
+        }
+    }
+
+    /// The next event to report, in order: a link change, frames received,
+    /// slots sent. `None` when none is pending.
+    func take_event(&var self) -> NetdevEvent? {
+        if self.link_pending {
+            self.link_pending = false
+            return if self.link_up { NetdevEvent.LinkUp } else { NetdevEvent.LinkDown }
+        }
+        if self.rx_pending.count != 0 {
+            let range = self.rx_pending
+            self.rx_pending = no_range()
+            return NetdevEvent.RxReady(range)
+        }
+        if self.tx_pending.count != 0 {
+            let range = self.tx_pending
+            self.tx_pending = no_range()
+            return NetdevEvent.TxDone(range)
+        }
+        return None
+    }
+
+    /// The reply for `event`, in `body`.
+    func answer(&self, body: &var NetdevBody, event: NetdevEvent) -> Answered {
+        let n = body.ok_event(&event)
+        Answered(len: n, event: event)
+    }
+
+    /// The answer to the held `WaitEvent`, when an event is pending: `None`
+    /// while none is held or none is pending.
+    public func next_answer(&var self, body: &var NetdevBody) -> Answered? {
+        if not self.wait_held { return None }
+        guard let event = self.take_event() else { return None }
+        self.wait_held = false
+        return self.answer(&var body, event)
+    }
+
+    /// A reply that did not land, to a claim the client dropped or a call it
+    /// told, reported nothing: its event goes back ahead of what came since.
+    public func undeliver(&var self, answered: &Answered) {
+        guard let event = answered.event else { return }
+        match event {
+            case LinkUp -> { self.link_pending = true },
+            case LinkDown -> { self.link_pending = true },
+            case RxReady(range) -> {
+                self.rx_pending = merge(range, self.rx_pending, self.to_client)
+            },
+            case TxDone(range) -> {
+                self.tx_pending = merge(range, self.tx_pending, self.to_server)
+            },
+        }
+    }
+
+    /// The client dropped its claim on the held `WaitEvent`.
+    public func abandon_wait(&var self) {
+        self.wait_held = false
+    }
+}

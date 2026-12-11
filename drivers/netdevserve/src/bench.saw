@@ -1,0 +1,109 @@
+//! A rig for the tests: a `Core` over a fake ring, and the client's end of the
+//! same ring.
+//!
+//! `Rig.fresh` is a core with no client; `Rig.attached` has made the ring
+//! through the core's own `Attach`, as the process does, and holds the client's
+//! end of it. Requests are built in `req` and answered into `rep`, so a test
+//! reads the reply the process would have sent.
+
+import pktring.{Endpoint, Layout}
+import netdevproto.{Frame, NetdevBody, NetdevEvent, NetdevStatus, event_reply, layout}
+import netdevserve.core.{Answered, Core, Served}
+import netdevserve.fake.{FakeMemory}
+
+/// The station's address.
+public func station() -> [UInt8; 6] {
+    [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
+}
+
+/// The link's MTU.
+public static MTU: UInt16 = 1500
+
+public struct Rig {
+    public core: Core<FakeMemory>,
+    /// The client's end of the ring, once attached.
+    public client: Endpoint<FakeMemory>?,
+    /// The ring's store, once attached.
+    public store: Int,
+    /// The request being built, and the reply it was answered with.
+    public req: NetdevBody,
+    public rep: NetdevBody,
+}
+
+extension Rig: NoCopy {}
+
+extension Rig {
+    /// A core with no client, its link down.
+    public static func fresh() -> Rig {
+        Rig(core: Core<FakeMemory>.new(station(), MTU), client: None, store: 0,
+            req: NetdevBody.empty(), rep: NetdevBody.empty())
+    }
+
+    /// A core a client attached to with `to_server` and `to_client` slots,
+    /// through the core's own `Attach`, its link as given.
+    public static func attached(to_server: UInt16, to_client: UInt16, up: Bool) -> Rig {
+        var r = Rig.fresh()
+        r.core.set_link(up)
+        let n = r.req.attach(to_server, to_client)
+        let served = r.ask(n)
+        match served {
+            case Attach(shape, _, _) -> {
+                let memory = FakeMemory.fresh()
+                r.store = memory.store()
+                let end = Endpoint.server_laid_out(memory, shape)
+                let _ = r.core.attached(end, to_server, to_client, &var r.rep)
+                r.client = Endpoint.client_given(FakeMemory.at(r.store), shape)
+            },
+            case _ -> panic("Rig.attached: the Attach did not ask for a ring"),
+        }
+        move r
+    }
+
+    /// The request in `req`, `n` bytes of it, as the core is asked.
+    public func ask(&var self, n: UInt) -> Served {
+        let frame = try! Frame(len: n, body: self.req.bytes)
+        self.core.request(&frame, &var self.rep)
+    }
+
+    /// The same, as a request that carried `handles` handles.
+    public func ask_with_handles(&var self, n: UInt, handles: UInt) -> Served {
+        let frame = try! Frame(len: n, body: self.req.bytes, handles: handles)
+        self.core.request(&frame, &var self.rep)
+    }
+
+    /// The status a request was answered with at once, or `None` for one that
+    /// was held or asked for a ring.
+    public func status(&self, served: &Served) -> NetdevStatus? {
+        match served {
+            case Now(_) -> NetdevStatus.from(raw: self.rep.bytes[0]),
+            case _ -> None,
+        }
+    }
+
+    /// The event the reply in `rep` carries, `n` bytes of it.
+    public func event_in(&self, n: UInt) -> NetdevEvent? {
+        let frame = try Frame(len: n, body: self.rep.bytes) catch { return None }
+        let event = try event_reply(&frame) catch { return None }
+        event
+    }
+
+    /// The event a request was answered with at once, as the client decodes it.
+    public func answered_event(&self, served: &Served) -> NetdevEvent? {
+        match served {
+            case Now(a) -> self.event_in(a.len),
+            case _ -> None,
+        }
+    }
+
+    /// `WaitEvent`, asked.
+    public func wait(&var self) -> Served {
+        let n = self.req.wait_event()
+        self.ask(n)
+    }
+
+    /// The held `WaitEvent`'s answer, when an event is pending.
+    public func answer(&var self) -> NetdevEvent? {
+        guard let a = self.core.next_answer(&var self.rep) else { return None }
+        self.event_in(a.len)
+    }
+}

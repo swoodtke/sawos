@@ -3339,6 +3339,26 @@ static void dead_stack_group(void) {
 // its last leave.
 static uint32_t traps_baseline;
 
+// What `radio_section_defer` is asked to call: counts, and whether a call was
+// made inside a section.
+static uint32_t defer_calls;
+static uint32_t defer_other_calls;
+static uint32_t defer_inside;
+
+static void defer_probe(void) {
+    defer_calls = defer_calls + 1;
+    if (radio_in_section()) {
+        defer_inside = defer_inside + 1;
+    }
+}
+
+static void defer_other(void) {
+    defer_other_calls = defer_other_calls + 1;
+    if (radio_in_section()) {
+        defer_inside = defer_inside + 1;
+    }
+}
+
 static void traps_group(void) {
     check("every group before this one made no kernel call inside a section",
           radio_section_traps() == 0);
@@ -3354,6 +3374,32 @@ static void traps_group(void) {
     radio_cs_leave();
     sos_thread_wake((uintptr_t)sos_rt_thread_id());
     check("a call outside a section is not counted",
+          radio_section_traps() == before + 1);
+    // A call asked for inside a section is made after its last leave, once.
+    defer_calls = 0;
+    defer_inside = 0;
+    radio_section_defer(defer_probe);
+    check("a deferred call asked for outside a section is made at once",
+          defer_calls == 1 && defer_inside == 0);
+    radio_cs_enter();
+    radio_cs_enter();
+    radio_section_defer(defer_probe);
+    radio_section_defer(defer_probe);
+    radio_section_defer(defer_other);
+    check("a deferred call asked for inside a section is not made inside it",
+          defer_calls == 1 && defer_other_calls == 0);
+    radio_cs_leave();
+    check("nor at the leave of a section inside another",
+          defer_calls == 1 && defer_other_calls == 0);
+    radio_cs_leave();
+    check("it is made at the last leave, once however often it was asked for",
+          defer_calls == 2 && defer_other_calls == 1);
+    check("outside every section", defer_inside == 0);
+    radio_cs_enter();
+    radio_cs_leave();
+    check("and a later section does not make it again",
+          defer_calls == 2 && defer_other_calls == 1);
+    check("the section made no kernel call asking for it",
           radio_section_traps() == before + 1);
     // The wake that was deferred set this thread's latch; a wakeable park
     // answers it at once, which the later groups' threads would otherwise find.

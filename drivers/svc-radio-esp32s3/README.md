@@ -116,6 +116,8 @@ The pin holds the seven archives a station and the BLE controller link
   threads in `drivers/radiothread`.
 - The served radio, below: `serve.c` and `serve.h`, with the serving thread in
   `src/main.saw` over `drivers/wlanserve`.
+- The frames, below: `net.c` and `net.h`, with the `netdevproto` serving in
+  `src/main.saw` over `drivers/netdevserve`.
 - The PHY's bring-up, below: `phy.c`, `clock.c`, `phy_init_data.c`,
   `phy_entries.c`, `format.c`, `bringup.c`, with `phy.h`, `format.h` and
   `bringup.h`. `phy_none.c` is the same entries as stubs, for the test programs
@@ -970,3 +972,134 @@ and `SAWOS_WIFI_PASSPHRASE` has the manager join that network, and the case
 links and runs as far as `radio_wlan` does. `tests/radio-phy`'s `wifi serve`
 group holds the join's C half: the configuration the library is given, the key
 wiped, the events and their lines, and the library lines that are withheld.
+
+## Frames for a network stack
+
+The served radio is also a network driver. Its `netdev` connection
+(`process.toml`, tag 8) is `netdevproto`: a stack (`svc-net`) attaches, the
+radio cuts it a ring, and the station's frames cross in the ring's slots by
+copy. The image binds the stack's client to it (`clients = { netdev =
+"radio.netdev" }`); an image that binds none leaves the connection to end at the
+start, which the serving thread sees and goes on without. Every decision is
+`drivers/netdevserve`'s `Core`, tested on the host over a fake ring: which
+request gets which status (`netdevproto`'s own order), the one held `WaitEvent`,
+the events (the link, frames received, slots sent) and a reply that did not
+land, the counts, and what is copied into a slot and out of one. The process is
+the rest: the connection, the ring's memory, and the two places the Wi-Fi
+library is reached.
+
+**The ring.** `Attach` takes a share of the heap `ring` (`[heap.ring]`, slot 2,
+the pool the image places with `heap-ram = { ring = ... }`), maps it, lays it out
+(`Endpoint.server_laid_out`) and sends the client a sibling of its `Memory` that
+carries `Map` and `Transfer` and nothing else. A pool that cannot give the share,
+a row or a handle the quota has no room for is the status `NoMemory`, and the
+client may ask again. The ring is not pinned, as `svc-openeth`'s is: nothing
+addresses it but the processor, since the library copies a frame in each
+direction and the radio copies it in and out of the ring.
+
+**Receive.** The radio registers `radio_net_rx_cb` as the station's receive
+callback (`esp_wifi_internal_reg_rxcb(WIFI_IF_STA, cb)`, ESP-IDF v5.4.1
+`components/esp_wifi/include/esp_private/wifi.h:235`, the type `wifi_rxcb_t` at
+:221: `esp_err_t (*)(void *buffer, uint16_t len, void *eb)`). The library calls
+it on its own thread for each frame, and the callback copies the first `len`
+bytes of `buffer` into the next free `ToClient` slot (`Core.receive`, through
+the Saw export `radio_net_rx`), frees the library's buffer with
+`esp_wifi_internal_free_rx_buffer(eb)` (:118, "free the rx buffer which allocated
+by wifi driver") whatever became of the frame, and returns `ESP_OK`. A frame
+that finds the link down, no client, no free slot, or a length that is no Ethernet
+frame of the MTU (14 to 1514 bytes) is dropped and counted in `rx_dropped`; the
+buffer is freed all the same.
+
+The copy is under the radio's section and the callback makes no call into the
+kernel, since it runs where one is not allowed: the library may hold a critical
+section of its own across it, and a call into the kernel is time every thread the
+section holds back waits through. The doorbell to the serving thread, which is
+one, is asked for after the callback is done (`radio_section_defer`, which makes
+the call at once outside a section and after the last leave inside one, once
+for any number of frames), and signals an event of the serving thread's Waiter
+(`radio_net_signal`). The serving thread then answers the stack's held
+`WaitEvent`: `RxReady` names the slots.
+
+**Transmit.** The serving thread takes each frame the stack published out of the
+`ToServer` slot into a buffer of its own, in the section (`Core.take_tx`: the ring
+is the stack's and may change at any moment, so what the library reads is a
+copy), releases the slot, and hands the copy to the library outside the section:
+`esp_wifi_internal_tx(WIFI_IF_STA, buffer, len)` (`wifi.h:142`, whose comment says
+it "makes a copy of the input buffer and then forwards the buffer copy to WiFi
+driver", so the buffer is the radio's again as it returns). A refusal is the
+library's code, counted in `tx_errors` and told once in the log ring, never a
+frame. A frame of a length that is no Ethernet frame of the MTU, or one sent
+with the link down, is dropped, counted in `tx_errors` and its slot released;
+the stack is told which slots are free (`TxDone`).
+
+**The link** is the station's: up when the library reports `STA_CONNECTED` and down
+on `STA_DISCONNECTED` (the same link events the manager's `Connected` and
+`Disconnected` come from), told to the stack as `LinkUp` and `LinkDown`. The first
+`WaitEvent` of a stack that attaches answers the link as it is, so a stack that
+attached before the join waits on `LinkDown`, and the event that brings it up is
+the manager's join, not a time. A stack that waits for its first `LinkUp` starts
+its interface then, and DHCP runs over the radio.
+
+**The ring's end.** The stack's end gone, or a ring value of its that fails a
+check (`pktring`'s: an index past its count, out of order, a length past the
+slot), ends the connection: the core lets the ring go under the section before
+it is unmapped, the server end leaves the Waiter so every claim answers
+`PeerClosed`, and the radio goes on serving `wlanproto`. A ring fault is counted
+once, in `ring_faults`.
+
+**The lines.** `radio: net: rx=N rx_dropped=N tx=N tx_errors=N ring_faults=N
+abandoned=N refused=N` at the end of the serving, when a stack attached, and
+`radio: net: client gone` or `radio: net: connection ended: a ring value failed a
+check` when it ends. The radio prints no frame's bytes or addresses, and the
+manager and the stack's application print what they say below.
+
+`tests/images/radio_net_s3.toml` is the image: the served radio with a manager
+that joins and stays joined (its build input `wlanstay`, `config/stay.saw`,
+which waits on the radio's events until the machine ends and joins again if the
+station is lost, never on a timer), `svc-net` over the `netdev` connection (DHCP
+by default, once the radio reports the link), and the application `web_head` of
+`tests/sock-client`, which prints `net: up, address A, gateway G, dns D` (the
+interface's lease: a private network's addresses), `net: resolved example.com:
+A`, `net: connected to port 80`, sends `HEAD / HTTP/1.0` and prints `net: http:
+` and the first line of the reply, closes, and ends, which ends the machine.
+Every process but the radio is clamped to level 3 or below, as the declaration
+requires. The case `radio_net` builds it, with no credentials as the gate does,
+and runs it under the emulator, which has no radio, to the PHY's calibration as
+`radio_wlan` does, holding that the radio took both connections; the rest is the
+board's. `--emit-flash radio_net --out FILE`, with `SAWOS_WIFI_SSID` and
+`SAWOS_WIFI_PASSPHRASE` set, writes the board image.
+
+The frames are held by `drivers/netdevserve`'s tests (the requests and their
+statuses, the events, the frames in each direction and every way one is dropped,
+the ring faults, the client's end), by `tests/radio-phy`'s `wifi net` group (the C
+half over stand-ins for the libraries: the callback's buffer freed once, the
+doorbell outside every section, the transmit call's interface and length, the
+refusals) and by `tests/radio-rtos`'s section checks of `radio_section_defer`.
+
+**The stack's DNS server.** `svc-net`'s default is DHCP's address and DHCP's DNS
+server, which `radio_net` uses. Its `netconfig` may also be `Setup.DhcpDns`:
+the address from DHCP, and the DNS server the setup names whatever the lease
+says (`netserve.Setup`), for a network whose own resolver cannot be used.
+`net_svc_dns_pinned` holds it on the gate: the peer's lease names 10.0.2.3 and
+the stack and the application say 10.0.2.2, and `netserve`'s hosted test holds
+that the setup names its server before any lease. `svc-net` tells what it read of each DNS answer (`SOS svcnet: dns: N
+bytes, flags F, rcode R, questions .., answers .., authority .., additional ..`
+and what the parser made of it): a header's numbers, no name and no address,
+so they stay in every build. The application resolves `one.one.one.one`, not
+`example.com`: some resolvers answer the names RFC 2606 reserves for
+documentation as nonexistent. Its probe (a query for that name put to 1.1.1.1
+directly) and its fallback run only when the
+stack's own resolve fails, and say so.
+
+**Board stage B6** (R8 board, `radio_net`, `pll240`, `qio80`; the network's
+name and addresses are not recorded): the station joined and stayed joined
+(`wlan: connected`, `wlan: staying joined`), the stack took a lease and its
+DNS server over the radio by DHCP (`net: up, address ..., gateway ..., dns ...`,
+private addresses), a TCP connection to a public web server's port 80 was made
+and `HEAD /` was answered with a status line; the radio's counts at the end of
+the connection were `rx=10 rx_dropped=0 tx=12 tx_errors=0 ring_faults=0`
+(a fetch from 1.1.1.1 gave `HTTP/1.1 301 Moved Permanently` with `rx=9 tx=11`).
+The first rounds' `example.com` failed because the network's resolver answers
+that name `rcode 3` (it treats the reserved documentation names as
+nonexistent) while answering the same query to 1.1.1.1 with two records; the
+application's name is `one.one.one.one` since.

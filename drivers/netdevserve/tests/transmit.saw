@@ -1,0 +1,185 @@
+// Frames the client published: copied out of the `ToServer` slot and the slot
+// released, the order, the event that names the slots, what is dropped and
+// counted (a length that is no Ethernet frame of the MTU, the link down), and a
+// client's ring value that fails a check. And a client's end and a new
+// attach after it.
+
+import pktring.{Ring, SlotRange}
+import netdevproto.{NetdevEvent, NetdevStatus}
+import netdevserve.core.{Tx, SLOT}
+import netdevserve.bench.{Rig}
+import netdevserve.fake.{poke}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func frame_of(len: Int, seed: UInt8) -> [UInt8; SLOT] {
+    var p: [UInt8; SLOT] = [0; SLOT]
+    var i = 0
+    while i < len {
+        p[i] = seed &+ UInt8.from(truncating: i)
+        i = i + 1
+    }
+    p
+}
+
+/// The client publishes one frame of `len` bytes.
+func client_sends(r: &var Rig, len: UInt, seed: UInt8) {
+    var c = r.client!
+    let f = frame_of(len as Int, seed)
+    let _ = try! c.send(&f, len)
+    let _ = try! c.publish()
+    r.client = c
+}
+
+func frames_come_out_in_order() {
+    var r = Rig.attached(8, 4, true)
+    client_sends(&var r, 60, 1)
+    client_sends(&var r, 1514, 2)
+    client_sends(&var r, 14, 3)
+    var out: [UInt8; SLOT] = [0; SLOT]
+    var t = r.core.take_tx(&var out)
+    check(t == Tx.Frame(60), "the first")
+    check(out[0] == 1 && out[59] == 60, "its bytes")
+    r.core.sent(true)
+    t = r.core.take_tx(&var out)
+    check(t == Tx.Frame(1514), "the longest")
+    check(out[0] == 2 && out[1513] == 2 &+ UInt8.from(truncating: 1513), "its bytes")
+    r.core.sent(true)
+    t = r.core.take_tx(&var out)
+    check(t == Tx.Frame(14), "a header alone")
+    r.core.sent(false)
+    t = r.core.take_tx(&var out)
+    check(t == Tx.Nothing, "then none")
+    check(r.core.counts().tx_frames == 2, "two the radio took")
+    check(r.core.counts().tx_errors == 1, "one it refused")
+    // The slots are free again, and the client is told which.
+    let _ = r.wait()
+    let w = r.wait()
+    check(r.answered_event(&w) == NetdevEvent.TxDone(SlotRange(first: 0, count: 3)), "the three slots sent")
+    client_sends(&var r, 70, 4)
+    check(r.core.take_tx(&var out) == Tx.Frame(70), "and the ring is not full")
+}
+
+func a_slot_is_free_once_taken() {
+    // The slot is released as it is taken, so a client that fills the ring
+    // finds room as the radio drains it.
+    var r = Rig.attached(2, 4, true)
+    client_sends(&var r, 60, 1)
+    client_sends(&var r, 60, 2)
+    var c = r.client!
+    let f = frame_of(60, 3)
+    var full = false
+    let _ = try c.send(&f, 60) catch { full = true; 0 }
+    check(full, "two slots, both published")
+    var out: [UInt8; SLOT] = [0; SLOT]
+    check(r.core.take_tx(&var out) == Tx.Frame(60), "the first is taken")
+    let _ = try! c.send(&f, 60)
+    let _ = try! c.publish()
+    r.client = c
+}
+
+func a_length_that_is_no_frame_is_dropped() {
+    var r = Rig.attached(8, 4, true)
+    var out: [UInt8; SLOT] = [0; SLOT]
+    client_sends(&var r, 13, 1)
+    client_sends(&var r, 1515, 2)
+    client_sends(&var r, 60, 3)
+    check(r.core.take_tx(&var out) == Tx.Frame(60), "the runt and the long frame are skipped")
+    check(out[0] == 3, "the frame after them")
+    check(r.core.counts().tx_errors == 2, "both counted")
+    check(r.core.take_tx(&var out) == Tx.Nothing, "and their slots released")
+    let _ = r.wait()
+    let w = r.wait()
+    check(r.answered_event(&w) == NetdevEvent.TxDone(SlotRange(first: 0, count: 3)), "all three")
+}
+
+func the_link_down_drops_what_is_sent() {
+    var r = Rig.attached(8, 4, false)
+    var out: [UInt8; SLOT] = [0; SLOT]
+    client_sends(&var r, 60, 1)
+    client_sends(&var r, 60, 2)
+    check(r.core.take_tx(&var out) == Tx.Nothing, "nothing is handed to a radio with no link")
+    check(r.core.counts().tx_errors == 2, "each frame counted")
+    check(r.core.counts().tx_frames == 0, "none as sent")
+    r.core.set_link(true)
+    client_sends(&var r, 60, 3)
+    check(r.core.take_tx(&var out) == Tx.Frame(60), "with the link up")
+    check(out[0] == 3, "the new frame, the old ones gone")
+}
+
+func a_bad_length_word_is_a_fault() {
+    var r = Rig.attached(8, 4, true)
+    client_sends(&var r, 60, 1)
+    let layout = r.client!.layout()
+    // A length past the slot is not a length.
+    poke(r.store, layout.length_offset(Ring.ToServer, 0), 4096)
+    var out: [UInt8; SLOT] = [0; SLOT]
+    check(r.core.take_tx(&var out) == Tx.Nothing, "nothing comes of it")
+    check(r.core.faulted(), "the core says the ring failed a check")
+    check(r.core.counts().ring_faults == 1, "counted")
+    check(r.core.take_tx(&var out) == Tx.Nothing, "and stays so")
+    check(r.core.counts().ring_faults == 1, "once")
+}
+
+func a_bad_head_is_a_fault() {
+    var r = Rig.attached(8, 4, true)
+    let layout = r.client!.layout()
+    poke(r.store, layout.head_offset(Ring.ToServer), 99)
+    var out: [UInt8; SLOT] = [0; SLOT]
+    check(r.core.take_tx(&var out) == Tx.Nothing, "nothing comes of it")
+    check(r.core.faulted(), "a head past twice the slots is a fault")
+    check(r.core.counts().ring_faults == 1, "counted")
+}
+
+func a_head_that_runs_ahead_is_a_fault() {
+    var r = Rig.attached(8, 4, true)
+    let layout = r.client!.layout()
+    // More slots published than the ring holds.
+    poke(r.store, layout.head_offset(Ring.ToServer), 9)
+    var out: [UInt8; SLOT] = [0; SLOT]
+    check(r.core.take_tx(&var out) == Tx.Nothing, "nothing comes of it")
+    check(r.core.faulted(), "nine slots of eight is a fault")
+}
+
+func the_client_is_gone() {
+    var r = Rig.attached(8, 4, true)
+    var s = r.wait()
+    s = r.wait()
+    check(r.core.is_wait_held(), "a WaitEvent is held")
+    client_sends(&var r, 60, 1)
+    s = r.wait()
+    check(r.status(&s) == NetdevStatus.Busy, "a second WaitEvent is Busy while one is held")
+    r.core.detach()
+    check(not r.core.is_attached(), "no ring")
+    check(not r.core.is_wait_held(), "nothing is held for a client that is gone")
+    var out: [UInt8; SLOT] = [0; SLOT]
+    check(r.core.take_tx(&var out) == Tx.Nothing, "nothing to take")
+    let t = r.req.tx(SlotRange(first: 0, count: 1))
+    s = r.ask(t)
+    check(r.status(&s) == NetdevStatus.NotAttached, "a doorbell is NotAttached")
+    // A new client may attach: the core asks for a ring again.
+    let a = r.req.attach(8, 4)
+    s = r.ask(a)
+    var asked = false
+    match s {
+        case Attach(_, _, _) -> { asked = true },
+        case _ -> {},
+    }
+    check(asked, "an Attach after the client's end asks for a ring")
+}
+
+func main() {
+    frames_come_out_in_order()
+    a_slot_is_free_once_taken()
+    a_length_that_is_no_frame_is_dropped()
+    the_link_down_drops_what_is_sent()
+    a_bad_length_word_is_a_fault()
+    a_bad_head_is_a_fault()
+    a_head_that_runs_ahead_is_a_fault()
+    the_client_is_gone()
+}

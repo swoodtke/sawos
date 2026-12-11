@@ -1,0 +1,187 @@
+// Frames the radio received: copied into a `ToClient` slot and published, the
+// event that names them, the ring's wrap, and each way a frame is dropped and
+// counted: the link down, a length that is no Ethernet frame of the MTU, no
+// client, no free slot; and a client's ring value that fails a check.
+
+import pktring.{Ring, SlotRange}
+import netdevproto.{NetdevEvent}
+import netdevserve.core.{Rx, SLOT}
+import netdevserve.bench.{Rig}
+import netdevserve.fake.{poke}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// A frame of `len` bytes, byte `i` being `seed + i`.
+func frame_of(len: Int, seed: UInt8) -> [UInt8; SLOT] {
+    var p: [UInt8; SLOT] = [0; SLOT]
+    var i = 0
+    while i < len {
+        p[i] = seed &+ UInt8.from(truncating: i)
+        i = i + 1
+    }
+    p
+}
+
+/// The client takes one frame and gives its slot back: its length and bytes.
+func client_takes(r: &var Rig) -> Result<(UInt, [UInt8; SLOT]), Int> {
+    var c = r.client!
+    var buf: [UInt8; SLOT] = [0; SLOT]
+    let _ = try c.poll() catch { return 1 }
+    let n = try c.receive(&var buf) catch { return 2 }
+    let _ = try c.release() catch { return 3 }
+    r.client = c
+    return (n, buf)
+}
+
+func a_frame_is_copied_into_a_slot() {
+    var r = Rig.attached(8, 4, true)
+    let frame = frame_of(100, 7)
+    check(r.core.receive(&frame, 100) == Rx.Queued, "queued")
+    let (n, got) = try! client_takes(&var r)
+    check(n == 100, "the length")
+    var same = true
+    var i = 0
+    while i < 100 {
+        if got[i] != frame[i] { same = false }
+        i = i + 1
+    }
+    check(same, "the bytes the radio received")
+    check(r.core.counts().rx_frames == 1 && r.core.counts().rx_dropped == 0, "counted as received")
+    // Just the link's state first, then the frame.
+    let _ = r.core.next_answer(&var r.rep)
+    var w = r.wait()
+    check(r.answered_event(&w) == NetdevEvent.LinkUp, "the link")
+    w = r.wait()
+    check(r.answered_event(&w) == NetdevEvent.RxReady(SlotRange(first: 0, count: 1)), "the frame's slot")
+}
+
+func the_extremes_of_a_frame() {
+    var r = Rig.attached(8, 4, true)
+    let least = frame_of(14, 1)
+    check(r.core.receive(&least, 14) == Rx.Queued, "a header alone is a frame")
+    let most = frame_of(1514, 2)
+    check(r.core.receive(&most, 1514) == Rx.Queued, "a header and the MTU is the longest")
+    let (a, _) = try! client_takes(&var r)
+    let (b, got) = try! client_takes(&var r)
+    check(a == 14 && b == 1514, "both arrive whole")
+    check(got[1513] == most[1513], "to the last byte")
+    check(r.core.counts().rx_dropped == 0, "none dropped")
+}
+
+func a_frame_that_is_no_frame_is_dropped() {
+    var r = Rig.attached(8, 4, true)
+    let runt = frame_of(13, 3)
+    check(r.core.receive(&runt, 13) == Rx.Dropped, "shorter than an Ethernet header")
+    let long = frame_of(1515, 4)
+    check(r.core.receive(&long, 1515) == Rx.Dropped, "longer than the header and the MTU")
+    check(r.core.counts().rx_dropped == 2, "counted")
+    check(r.core.counts().rx_frames == 0, "not as received")
+    var c = r.client!
+    let polled = try c.poll() catch { SlotRange(first: 9, count: 9) }
+    check(polled.count == 9, "no slot was published")
+}
+
+func the_link_down_drops() {
+    var r = Rig.attached(8, 4, false)
+    let frame = frame_of(60, 5)
+    check(r.core.receive(&frame, 60) == Rx.Dropped, "with the link down")
+    check(r.core.counts().rx_dropped == 1, "counted")
+    r.core.set_link(true)
+    check(r.core.receive(&frame, 60) == Rx.Queued, "with it up")
+    r.core.set_link(false)
+    check(r.core.receive(&frame, 60) == Rx.Dropped, "down again")
+    check(r.core.counts().rx_dropped == 2, "counted")
+}
+
+func no_client_drops() {
+    var r = Rig.fresh()
+    r.core.set_link(true)
+    let frame = frame_of(60, 6)
+    check(r.core.receive(&frame, 60) == Rx.Dropped, "no ring to put it in")
+    check(r.core.counts().rx_dropped == 1, "counted")
+    check(not r.core.faulted(), "and no fault")
+}
+
+func a_full_ring_drops_and_wraps() {
+    var r = Rig.attached(8, 4, true)
+    var k: UInt8 = 0
+    while k < 4 {
+        let f = frame_of(60 + (k as Int), k)
+        check(r.core.receive(&f, 60 + (k as UInt)) == Rx.Queued, "four slots take four frames")
+        k = k + 1
+    }
+    let extra = frame_of(60, 9)
+    check(r.core.receive(&extra, 60) == Rx.Dropped, "a fifth finds no free slot")
+    check(r.core.counts().rx_dropped == 1, "counted")
+    check(not r.core.faulted(), "a full ring is the radio's own condition")
+    // The client frees two, and two more are taken, past the ring's end.
+    let (n0, g0) = try! client_takes(&var r)
+    let (n1, g1) = try! client_takes(&var r)
+    check(n0 == 60 && n1 == 61 && g0[0] == 0 && g1[0] == 1, "in order")
+    let f4 = frame_of(70, 4)
+    let f5 = frame_of(71, 5)
+    check(r.core.receive(&f4, 70) == Rx.Queued, "a slot freed")
+    check(r.core.receive(&f5, 71) == Rx.Queued, "another")
+    check(r.core.receive(&extra, 60) == Rx.Dropped, "full again")
+    let (n2, _) = try! client_takes(&var r)
+    let (n3, _) = try! client_takes(&var r)
+    let (n4, g4) = try! client_takes(&var r)
+    let (n5, g5) = try! client_takes(&var r)
+    check(n2 == 62 && n3 == 63 && n4 == 70 && n5 == 71, "in the order they came, across the wrap")
+    check(g4[0] == 4 && g5[0] == 5, "with their own bytes")
+    // The events name at most the ring's slots, whatever came.
+    var w = r.wait()
+    check(r.answered_event(&w) == NetdevEvent.LinkUp, "the link")
+    w = r.wait()
+    check(r.answered_event(&w) == NetdevEvent.RxReady(SlotRange(first: 0, count: 4)), "a range no longer than the ring")
+}
+
+func a_bad_tail_is_a_fault() {
+    var r = Rig.attached(8, 4, true)
+    let f = frame_of(60, 1)
+    var k = 0
+    while k < 4 {
+        check(r.core.receive(&f, 60) == Rx.Queued, "fill the ring")
+        k = k + 1
+    }
+    // The ring is full, so the next frame reads the client's tail: a value
+    // past twice the slots is no index.
+    let layout = r.client!.layout()
+    poke(r.store, layout.tail_offset(Ring.ToClient), 99)
+    check(r.core.receive(&f, 60) == Rx.Dropped, "a frame that finds a bad tail is dropped")
+    check(r.core.faulted(), "and the core says the ring failed a check")
+    check(r.core.counts().ring_faults == 1, "counted")
+    check(r.core.receive(&f, 60) == Rx.Dropped, "later frames are dropped")
+    check(r.core.counts().ring_faults == 1, "the fault is counted once")
+}
+
+func a_tail_that_goes_backwards_is_a_fault() {
+    var r = Rig.attached(8, 4, true)
+    let f = frame_of(60, 1)
+    var k = 0
+    while k < 4 {
+        let _ = r.core.receive(&f, 60)
+        k = k + 1
+    }
+    // The client claims to have released slots that were never published.
+    let layout = r.client!.layout()
+    poke(r.store, layout.tail_offset(Ring.ToClient), 7)
+    check(r.core.receive(&f, 60) == Rx.Dropped, "dropped")
+    check(r.core.faulted() && r.core.counts().ring_faults == 1, "a tail past the head is a fault")
+}
+
+func main() {
+    a_frame_is_copied_into_a_slot()
+    the_extremes_of_a_frame()
+    a_frame_that_is_no_frame_is_dropped()
+    the_link_down_drops()
+    no_client_drops()
+    a_full_ring_drops_and_wraps()
+    a_bad_tail_is_a_fault()
+    a_tail_that_goes_backwards_is_a_fault()
+}

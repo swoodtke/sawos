@@ -20,6 +20,19 @@
 //!                  it whose claim is dropped before `svc-net` takes it: the
 //!                  connection, which the application never learns of, is
 //!                  aborted, and its id is free.
+//!   - `web_head`   once the interface is up, its lease (`net: up, address A,
+//!                  gateway G, dns D`), the address `one.one.one.one`
+//!                  resolves to,
+//!                  a TCP connection to its port 80, a `HEAD` request, the
+//!                  first line of the reply (`net: http: ...`) and the close.
+//!                  The name is Cloudflare's, which answers port 80 with a
+//!                  redirect, and not `example.com`: some resolvers answer the
+//!                  names RFC 2606 reserves for documentation as nonexistent.
+//!                  A name that does not resolve is said, and the same request
+//!                  goes to 1.1.1.1, so TCP is shown whatever DNS did; the exit
+//!                  is then 1.
+//!                  It is the application of an image that has a real network
+//!                  behind it, so it names no address of the peer's.
 //!
 //! Every wait is a held call `svc-net` answers for something the peer sent,
 //! or a call it answers at once; nothing here reads the clock.
@@ -385,6 +398,7 @@ func application(inlet: PipeInlet, spare: PipeInlet) -> Int {
     if which.equals("tcp_dies") { return tcp_echo(&var conn, false) }
     if which.equals("driver_gone") { return driver_gone(&var conn) }
     if which.equals("accept_dropped") { return accept_dropped(&var conn) }
+    if which.equals("web_head") { return web_head(&var conn) }
     print("SOS sockclient: no application named {}", which)
     EXIT_FAILED
 }
@@ -578,6 +592,219 @@ func driver_gone(c: &var Conn) -> Int {
     n = body.tcp_connect(&to, ECHO_PORT)
     let cf = try c.call(&body, n) catch { return failed("tcp_connect", &error) }
     said("tcp_connect with the driver gone", opened_reply(&cf))
+    EXIT_OK
+}
+
+/// The web server's port, and the request `web_head` sends it.
+static WEB_PORT: UInt16 = 80
+
+/// The first line of `text`: up to the first carriage return or line feed.
+func first_line(text: &Text) -> Text {
+    var line = Text(bytes: [0; 64], len: 0)
+    while line.len < text.len && text.bytes[line.len] != 13 && text.bytes[line.len] != 10 {
+        line.bytes[line.len] = text.bytes[line.len]
+        line.len = line.len + 1
+    }
+    line
+}
+
+/// Whether `text` holds a whole line: a line feed.
+func has_line(text: &Text) -> Bool {
+    var i = 0
+    while i < text.len {
+        if text.bytes[i] == 10 { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// The interface's lease, the address a name resolves to, a TCP connection to
+/// its web port, a `HEAD` request and the first line of the answer, and the
+/// close. Every wait is a held call `svc-net` answers for something the network
+/// sent; a step that does not come out is a line naming it and exit 1.
+func web_head(c: &var Conn) -> Int {
+    var body = SockBody.empty()
+    var n = body.if_status()
+    let sf = try c.call(&body, n) catch { return failed("if_status", &error) }
+    let st = try if_status_reply(&sf) catch { return failed("if_status", &error) }
+    if not st.up { return failed_plainly("the interface is down") }
+    print("net: up, address {}, gateway {}, dns {}", AddrText(addr: st.addr),
+          AddrText(addr: st.gateway), AddrText(addr: st.dns))
+    let host = try Name(text: "one.one.one.one") catch { return failed_plainly("a name refused") }
+    n = body.resolve(&host)
+    let resolved = c.call(&body, n)
+    var code = EXIT_OK
+    var addr: [UInt8; 4] = [1, 1, 1, 1]
+    let request = Text.from("HEAD / HTTP/1.0\r\nHost: one.one.one.one\r\n\r\n")
+    match resolved {
+        case Ok(rf) -> {
+            match resolved_reply(&rf) {
+                case Ok(found) -> {
+                    addr = found
+                    print("net: resolved one.one.one.one: {}", AddrText(addr: found))
+                },
+                case Err(why) -> {
+                    print("net: resolve one.one.one.one failed: {}", why)
+                    code = EXIT_FAILED
+                },
+            }
+        },
+        case Err(why) -> {
+            print("net: resolve one.one.one.one failed: {}", why)
+            code = EXIT_FAILED
+        },
+    }
+    if code != EXIT_OK {
+        // The name did not resolve through the interface's resolver: the same
+        // question is put to a public one, whose answer, if it has one, is
+        // used; failing that, TCP is tried all the same, to a well-known
+        // address that names its own host.
+        let probed = probe(&var c)
+        if probed.len() == 4 {
+            addr = [probed.a, probed.b, probed.c, probed.d]
+            print("net: probe resolved one.one.one.one: {}", AddrText(addr: addr))
+        } else {
+            print("net: trying {} without the name", AddrText(addr: addr))
+        }
+    }
+    let fetched = fetch(&var c, addr, &request)
+    if fetched != EXIT_OK { return fetched }
+    code
+}
+
+/// The query for the A record of `one.one.one.one`, recursion desired, as a DNS
+/// client sends it: 12 bytes of header, `3 one 3 one 3 one 3 one 0`, type A,
+/// class IN.
+func example_query() -> [UInt8; 33] {
+    [0x5A, 0x5A, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     3, 0x6F, 0x6E, 0x65, 3, 0x6F, 0x6E, 0x65, 3, 0x6F, 0x6E, 0x65, 3, 0x6F, 0x6E, 0x65, 0,
+     0x00, 0x01, 0x00, 0x01]
+}
+
+/// The bytes after a name at `at` in `msg` of `n` bytes: past its labels, or
+/// past a pointer. `None` for a name that runs off the message.
+func skip_name(msg: &[UInt8; SLOT], at: Int, n: Int) -> Int? {
+    var i = at
+    while i < n {
+        let b = msg[i]
+        if b == 0 { return i + 1 }
+        if (b & 0xC0) == 0xC0 { return i + 2 }
+        i = i + 1 + (b as Int)
+    }
+    None
+}
+
+/// The question put to a public resolver directly (1.1.1.1, port 53) over a UDP
+/// socket: what it answers is said (`net: probe 1.1.1.1: ...`), with the
+/// address of the first A record when it has one. Four bytes of it, or none.
+/// It runs only when the interface's own resolver did not answer, and is a
+/// diagnostic.
+func probe(c: &var Conn) -> Vec4 {
+    var body = SockBody.empty()
+    var n = body.udp_open(0)
+    let of = try c.call(&body, n) catch { return Vec4.none() }
+    let o = try opened_reply(&of) catch { return Vec4.none() }
+    let server: [UInt8; 4] = [1, 1, 1, 1]
+    var slot: [UInt8; SLOT] = [0; SLOT]
+    let q = example_query()
+    var i = 0
+    while i < 33 {
+        slot[6 + i] = q[i]
+        i = i + 1
+    }
+    var at = put_datagram_header(&var slot, &server, 53) as Int
+    if at != 6 { return Vec4.none() }
+    let _ = try c.end.send(&slot, 39) catch { return Vec4.none() }
+    let range = try c.end.publish() catch { return Vec4.none() }
+    n = body.send(o.id, range)
+    let sf = try c.call(&body, n) catch { return Vec4.none() }
+    try empty_reply(&sf) catch { return Vec4.none() }
+    let rf = try c.socket_op(SockOp.Recv, o.id) catch { return Vec4.none() }
+    let got = try received_reply(&rf) catch { return Vec4.none() }
+    let _ = try c.end.poll() catch { return Vec4.none() }
+    let len = try c.end.receive(&var slot) catch { return Vec4.none() }
+    let _ = try c.end.release() catch { return Vec4.none() }
+    let d = try datagram(&slot, len) catch { return Vec4.none() }
+    let first = d.payload_at as Int
+    let end = first + (d.payload_len as Int)
+    var msg: [UInt8; SLOT] = [0; SLOT]
+    i = first
+    while i < end {
+        msg[i - first] = slot[i]
+        i = i + 1
+    }
+    let size = end - first
+    if size < 12 || got.count == 0 { return Vec4.none() }
+    let rcode = (msg[3] & 0xF) as UInt
+    let answers = ((msg[6] as UInt) << 8) | (msg[7] as UInt)
+    print("net: probe 1.1.1.1: {} bytes, flags {}, rcode {}, answers {}", size,
+          ((msg[2] as UInt) << 8) | (msg[3] as UInt), rcode, answers)
+    var out = Vec4.none()
+    var pos = 12
+    // The question, then each answer's owner, type, class, TTL and data.
+    if let past = skip_name(&msg, pos, size) { pos = past + 4 } else { return out }
+    var k: UInt = 0
+    while k < answers && out.n == 0 {
+        k = k + 1
+        guard let after = skip_name(&msg, pos, size) else { return out }
+        if after + 10 > size { return out }
+        let kind = ((msg[after] as UInt) << 8) | (msg[after + 1] as UInt)
+        let rdlen = (((msg[after + 8] as UInt) << 8) | (msg[after + 9] as UInt)) as Int
+        let data = after + 10
+        if data + rdlen > size { return out }
+        if kind == 1 && rdlen == 4 {
+            out = Vec4(a: msg[data], b: msg[data + 1], c: msg[data + 2], d: msg[data + 3], n: 4)
+        }
+        pos = data + rdlen
+    }
+    out
+}
+
+/// A found address, or none: four bytes and how many are set.
+struct Vec4 {
+    a: UInt8,
+    b: UInt8,
+    c: UInt8,
+    d: UInt8,
+    n: Int,
+}
+
+extension Vec4 {
+    static func none() -> Vec4 {
+        Vec4(a: 0, b: 0, c: 0, d: 0, n: 0)
+    }
+
+    func len(&self) -> Int {
+        self.n
+    }
+}
+
+/// A TCP connection to `addr`'s web port, `request` sent, the first line of the
+/// reply printed, and the close.
+func fetch(c: &var Conn, addr: [UInt8; 4], request: &Text) -> Int {
+    var body = SockBody.empty()
+    let to = addr
+    let n = body.tcp_connect(&to, WEB_PORT)
+    let of = try c.call(&body, n) catch { return failed("tcp_connect", &error) }
+    let o = try opened_reply(&of) catch { return failed("tcp_connect", &error) }
+    print("net: connected to port {}", WEB_PORT)
+    try c.send_text(o.id, false, addr, WEB_PORT, &request) catch {
+        return failed("send", &error)
+    }
+    var got = Text(bytes: [0; 64], len: 0)
+    var from: [UInt8; 4] = [0; 4]
+    while not has_line(&got) && got.len < 64 {
+        let _ = try c.recv(o.id, false, &var got, &var from) catch {
+            if got.len == 0 { return failed("recv", &error) }
+            break
+        }
+    }
+    let line = first_line(&got)
+    if line.len == 0 { return failed_plainly("the reply has no first line") }
+    print("net: http: {}", line)
+    let cf = try c.socket_op(SockOp.Close, o.id) catch { return failed("close", &error) }
+    try empty_reply(&cf) catch { return failed("close", &error) }
+    print("net: closed")
     EXIT_OK
 }
 

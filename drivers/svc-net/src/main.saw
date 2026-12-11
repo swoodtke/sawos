@@ -90,7 +90,7 @@ import netdevproto.{AttachInfo, NetdevBody, NetdevError, attach_reply, event_rep
 import sockproto
 import sockproto.{SockBody, SockStatus}
 import netstack.{Config, Ipv4Addr, MacAddr}
-import netserve.{Counts, Keys, Link, LinkError, Server, MAX_HELD, SECRET_BYTES}
+import netserve.{Counts, DnsNote, Keys, Link, LinkError, Server, MAX_HELD, SECRET_BYTES}
 import netconfig.{setup}
 import seeddraw.{draw_seeded}
 import sosmain
@@ -216,6 +216,25 @@ func report_ended(conn: Int) {
 
 func report_gone(conn: Int) {
     print("SOS svcnet: connection {} gone", conn)
+}
+
+// Each line is printed by a function of its own: a `print` renders its
+// arguments into scratch in the frame of the function it is written in.
+
+func report_dns_header(n: &DnsNote) {
+    print("SOS svcnet: dns: {} bytes, flags {}, rcode {}, questions {}, answers {}, authority {}, additional {}",
+          n.len, n.flags, n.rcode(), n.questions, n.answers, n.authority, n.additional)
+}
+
+func report_dns_said(what: String) {
+    print("SOS svcnet: dns: {}", what)
+}
+
+/// What the last datagram read as a DNS answer was: its header and what the
+/// parser made of it. No name and no address is in it.
+func report_dns(n: &DnsNote) {
+    report_dns_header(&n)
+    report_dns_said(n.what())
 }
 
 func report_idle(c: &Counts) {
@@ -446,6 +465,7 @@ extension Shell {
             let by_dhcp = match setup() {
                 case Dhcp(_) -> true,
                 case Static(_, _) -> false,
+                case DhcpDns(_, _) -> true,
             }
             report_up(&config, self.server.value().resolver(), by_dhcp)
         }
@@ -827,6 +847,13 @@ func start(inlet: PipeInlet, outlets: Vector<PipeOutlet?>) -> Result<Shell, UInt
     return move shell
 }
 
+/// Tells the note on a DNS answer the server read, if there is one.
+func poll_dns(s: &var Shell) {
+    if let note = s.server.value().take_dns_note() {
+        report_dns(&note)
+    }
+}
+
 /// Every delivery, until every connection has ended and the server is idle.
 func serve(s: &var Shell) -> UInt {
     while {
@@ -845,6 +872,7 @@ func serve(s: &var Shell) -> UInt {
             s.abandoned(key, now)
         }
         try s.settle(now) catch { return failed("serving", &error) }
+        poll_dns(&var s)
         if s.done() { break }
     }
     let counts = s.server.value().counts()

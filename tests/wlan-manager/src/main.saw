@@ -24,6 +24,16 @@
 //   wlan: disconnected          after `Disconnect`, once the radio said
 //                               `Disconnected(Requested)`
 //
+// With `wlanstay.STAY` (an image's `config/stay.saw`) it does not leave: after
+// `wlan: connected` it waits on the radio's events for as long as the machine
+// runs, and says
+//
+//   wlan: staying joined        once, after the line that says it joined
+//   wlan: disconnected: WHY     when the station is lost, and WHY the
+//                               protocol's reason; a loss is joined again
+//                               (`wlan: join requested`), any other end, or a
+//                               join that fails, ends it with 1
+//
 // It never prints a network's name or address, or the key: a scan hears the
 // neighbours', and the join's are the owner's. Every wait is on an event of the
 // radio's, never on time. It ends with 0 when the scan ended and, with
@@ -32,6 +42,7 @@
 
 import sos.{BootSet, PipeInlet, SosStatus}
 import wificred
+import wlanstay
 import wlanproto.{BODY_BYTES, DisconnectReason, Frame, Key, Ssid, WlanAuth, WlanBody, WlanError,
                   WlanEvent, WlanOp, empty_reply, event_reply, status_reply}
 import sosmain
@@ -187,6 +198,35 @@ func leave(inlet: &PipeInlet) -> Result<Void, Failed> {
     }
 }
 
+/// Stays joined: waits on the radio's events, and joins again when the
+/// station is lost, which a stack waiting for the link would otherwise wait out
+/// for ever. It answers only when the manager is to end: the station was told
+/// to go, or the join failed, which is said.
+func stay(inlet: &PipeInlet) -> Result<Void, Failed> {
+    print("wlan: staying joined")
+    while {
+        let frame = try call(&inlet, WlanOp.WaitEvent)
+        let event = try event_reply(&frame) catch { return Failed.Wlan(error) }
+        match event {
+            case Disconnected(reason) -> {
+                print("wlan: disconnected: {}", describe(reason))
+                if reason != DisconnectReason.Lost {
+                    return
+                }
+                let again = try join(&inlet)
+                match again {
+                    case Yes(channel, rssi) -> print("wlan: connected, channel {}, rssi {}", channel, rssi),
+                    case No(why) -> {
+                        print("wlan: join failed: {}", describe(why))
+                        return
+                    },
+                }
+            },
+            case _ -> {},
+        }
+    }
+}
+
 /// The join, and the leave after it, when the build has credentials.
 func join_and_leave(inlet: &PipeInlet) -> Int {
     if not wificred.CONFIGURED {
@@ -206,6 +246,15 @@ func join_and_leave(inlet: &PipeInlet) -> Int {
             print("wlan: join failed: {}", describe(reason))
             return EXIT_FAILED
         },
+    }
+    if wlanstay.STAY {
+        try stay(&inlet) catch {
+            match error {
+                case Pipe(status) -> print("wlan: the radio did not answer: {}", status),
+                case Wlan(why) -> print("wlan: the radio's answer: {}", why),
+            }
+        }
+        return EXIT_FAILED
     }
     try leave(&inlet) catch {
         match error {

@@ -107,6 +107,10 @@ drivers/           # userspace device drivers and the protocol packages their
                    # join control, and wlanserve/ the radio's hosted serving
                    # core for it (scan, the held WaitEvent, the event queue,
                    # over a `Radio` trait; tests/wlan-manager is a client);
+                   # netdevserve/ is the hosted core of a `netdevproto` driver
+                   # that moves frames by copy, as the radio does (the
+                   # requests, the events, the ring's frames and every way one
+                   # is dropped), over a fake ring for its tests;
                    # netstack/ is the TCP/IP stack's first
                    # layer (Ethernet, ARP, IPv4, ICMP, UDP, TCP, and a DHCP
                    # client and a DNS stub over UDP) over byte buffers, with
@@ -272,9 +276,9 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/pwmproto/`, `drivers/uartproto/`, `drivers/consolecore/`,
 `drivers/uartcore/`,
 `drivers/pktring/`, `drivers/netdevproto/`, `drivers/hciproto/`,
-`drivers/wlanproto/`, `drivers/wlanserve/`, `drivers/sockproto/`,
-`drivers/netstack/`, `drivers/netserve/`, `drivers/virtio/`, `drivers/openeth/`,
-`tools/netpeer/` and `rt/common/`,
+`drivers/wlanproto/`, `drivers/wlanserve/`, `drivers/netdevserve/`,
+`drivers/sockproto/`, `drivers/netstack/`, `drivers/netserve/`,
+`drivers/virtio/`, `drivers/openeth/`, `tools/netpeer/` and `rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A full run also
 compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails

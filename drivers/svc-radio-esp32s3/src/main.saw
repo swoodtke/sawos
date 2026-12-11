@@ -6,7 +6,9 @@
 // bring-up, Wi-Fi started as a station, one scan and the lines board stage B4
 // reads) or the radio served (`src/serve.c` and the serving thread below: the
 // same bring-up and Wi-Fi start, then `wlanproto` answered to a network
-// manager, whose `Scan` is the scan). The libraries are linked behind it, all
+// manager, whose `Scan` is the scan, and `netdevproto` answered to a network
+// stack, which the station's frames cross to). The libraries are linked behind
+// it, all
 // of them, and the part of them that neither runs is held by the link checks;
 // the tables' members the adapter does not implement and every name no ROM
 // script resolves are stubs that stop the process (`src/stubs.c`).
@@ -31,10 +33,15 @@ import radiothread
 import radiothread.{intr_group, GROUP_WIFI, GROUP_BT}
 import radioconfig
 import radiostage
-import sos.{AttachMode, BootSet, Event, Interrupt, IoMemory, OutletLevel, PipeOutlet,
-            PipeRequest, Priority, SosStatus, WaitResult, Waiter, PIPE_BODY_BYTES}
+import sos.{AttachMode, BootSet, Event, Heap, Interrupt, IoMemory, MapAccess, Mapping, Memory,
+            MemoryRight, OutletLevel, PipeHandles, PipeMsg, PipeOutlet, PipeRequest, Priority,
+            SosStatus, WaitResult, Waiter, PIPE_BODY_BYTES, PIPE_MSG_HANDLES}
 import sosmain
 import wificred
+import pktring.{Endpoint, Layout, SharedWindow}
+import netdevproto
+import netdevproto.{NetdevBody, NetdevStatus}
+import netdevserve.{Answered as NetAnswered, Core as NetCore, Rx as NetRx, SLOT}
 import wlanproto.{BODY_BYTES, BSSID_BYTES, Frame, Key, Network, Ssid, SSID_BYTES, WlanAuth,
                   WlanBody}
 import wlanserve.{Core, Radio, Served, auth_from_mode, reason_from_code}
@@ -57,6 +64,13 @@ extern "C" {
     func radio_serve_listed() -> UInt32
     func radio_serve_net(index: UInt32, out: UnsafePointer<UInt8>) -> UInt32
     func radio_serve_end(served: Int32) -> Int32
+    func radio_cs_enter()
+    func radio_cs_leave()
+    func radio_mac_base(mac: UnsafePointer<UInt8>)
+    func radio_net_register() -> Int32
+    func radio_net_unregister()
+    func radio_net_tx(frame: UnsafePointer<UInt8>, len: UInt32) -> Int32
+    func radio_net_refused() -> UInt32
     func radio_intr_poke_failed()
     func radio_country_set(first: UInt, second: UInt, schan: UInt,
                            nchan: UInt, policy: UInt)
@@ -78,6 +92,8 @@ static_assert(radioconfig.POLICY == 0 || radioconfig.POLICY == 1,
 static_assert(radiostage.STAGE == 3 || radiostage.STAGE == 4 || radiostage.STAGE == 5,
               "radiostage.STAGE is none of 3 (the bring-up), 4 (the scan), 5 (served)")
 static_assert(BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+static_assert(netdevproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+static_assert(netdevproto.SLOT_BYTES == 2048, "the bounce buffer is one slot")
 
 /// The eFuse window's tag, as `process.toml` declares it, and the four
 /// interrupt lines': the adapter's slots (`src/intr.h`) in the same order.
@@ -86,8 +102,9 @@ static TAG_MAC: UInt = 3
 static TAG_PWR: UInt = 4
 static TAG_BB: UInt = 5
 static TAG_BLE: UInt = 6
-/// The `wlanproto` connection's server end.
+/// The `wlanproto` connection's server end, and the `netdevproto` one's.
 static TAG_WLAN: UInt = 7
+static TAG_NETDEV: UInt = 8
 
 /// The device window record `tag`, or `None` when the set has no such record.
 func take_window(set: &var BootSet, tag: UInt) -> IoMemory? {
@@ -139,14 +156,20 @@ func take_outlet(set: &var BootSet, tag: UInt) -> PipeOutlet? {
 //               ended, its results are read and given to the core, then the
 //               end of the scan; each outcome of a join the drain kept
 //               (`radio_serve_link_event`) is given to the core, `joined` or
-//               `left` with the reason the library's code maps to;
+//               `left` with the reason the library's code maps to, and is the
+//               link of the frames' connection (below);
+//   ring event  the receive callback queued a frame: nothing to do but what
+//               follows every wake;
 //   abandoned   the client dropped the held `WaitEvent`: the obligation goes;
 //   readable    a message is staged, or every inlet is gone, which ends the
 //               loop.
 //
-// After each, messages are taken and every answer the core has ready is made.
-// A reply that does not land is not an error: the client is gone, and the
-// event goes back to the core's queue.
+// After each, messages are taken and every answer the core has ready is made,
+// for each of the two connections: `wlanproto`'s, and the frames' with the
+// frames the stack published handed to the library. A reply that does not land
+// is not an error: the client is gone, and the event goes back to the core's
+// queue. The loop ends when the manager is gone; a stack that is gone ends its
+// connection and no more.
 //
 // The stall report does not watch this loop: it waits for a manager without
 // end, which the report would read as a stall (`radio_serve_begin` stops it
@@ -161,7 +184,7 @@ static QUEUE: Int = 48
 
 /// The serving thread's stack, in words: the core's queue, the bodies and the
 /// loop's own frames.
-static SERVE_STACK_WORDS: Int = 3072
+static SERVE_STACK_WORDS: Int = 4096
 unsafe static var SERVE_STACK: [UInt; SERVE_STACK_WORDS] = [0; SERVE_STACK_WORDS]
 
 /// The Waiter's keys.
@@ -172,9 +195,48 @@ static KEY_HELD: UInt = 3
 /// What the scan's end signals.
 static BIT_SCAN: UInt = 1
 
+/// The `netdevproto` connection's keys: its server end, the event the ring's
+/// doorbell signals, and the one `WaitEvent` held.
+static KEY_NET_OUTLET: UInt = 4
+static KEY_NET_EVENT: UInt = 5
+static KEY_NET_HELD: UInt = 6
+
+/// What the ring's doorbell signals.
+static BIT_NET: UInt = 1
+
+/// The heap the clients' rings are cut from (`process.toml`, `[heap.ring]`).
+static RING_HEAP: Int = 2
+
+/// A page: the grain of a share, on every board.
+static PAGE: UInt = 0x1000
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// What the client's sibling of its ring carries: it maps the ring and may
+/// hand it on, and cannot mint another.
+static CLIENT_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.Transfer
+
+/// The link's MTU: an Ethernet frame's payload.
+static MTU: UInt16 = 1500
+
 /// The serving thread's event, by its address: 0 until the main thread has
 /// made it, and again once the thread is gone.
 unsafe static var SCAN_EVENT: UInt = 0
+
+/// The ring's doorbell event, by its address, on the same terms.
+unsafe static var NET_EVENT: UInt = 0
+
+/// The network core, by its address: 0 until the serving thread has made it
+/// and again once it has ended its use of it. The Wi-Fi library's receive
+/// callback (`radio_net_rx`) reaches the ring through it, and so does the
+/// serving thread: every access to the core, on either thread, is made inside
+/// the radio's section.
+unsafe static var NET_AT: UInt = 0
+
+/// The frame the serving thread takes out of the client's ring to hand to the
+/// library: the client may write its ring at any moment, so the library is
+/// given a copy of it.
+unsafe static var NET_BOUNCE: [UInt8; SLOT] = [0; SLOT]
 
 /// `radio_serve_net`'s bytes for a network: BSSID, channel, RSSI, auth mode,
 /// SSID length, SSID.
@@ -260,6 +322,44 @@ public func radio_serve_signal() unsafe {
     try event[0].signal(BIT_SCAN) catch { radio_intr_poke_failed() }
 }
 
+/// The ring has something to report, for the serving thread: signalled by the
+/// receive callback after the last leave of the section it ran in. A signal
+/// that fails would leave the client waiting for ever, so it stops the radio.
+@export("radio_net_signal")
+public func radio_net_signal() unsafe {
+    let at = NET_EVENT
+    if at == 0 {
+        return
+    }
+    let event = at as UnsafePointer<Event>
+    try event[0].signal(BIT_NET) catch { radio_intr_poke_failed() }
+}
+
+/// The Wi-Fi library's receive callback hands the radio a frame: copied into
+/// the next free `ToClient` slot of the attached client's ring, under the
+/// radio's section, and published. 1 when it was queued and the serving thread
+/// is owed a doorbell, 0 when it was dropped and counted. It makes no call into
+/// the kernel: the callback runs on the library's thread, where one is not
+/// allowed.
+@export("radio_net_rx")
+public func radio_net_rx(frame: UnsafePointer<UInt8>, len: UInt32) unsafe -> UInt32 {
+    radio_cs_enter()
+    var queued: UInt32 = 0
+    let at = NET_AT
+    if at != 0 {
+        let core = at as UnsafePointer<NetCore<SharedWindow>>
+        // `receive` reads the first `len` bytes of the packet and no more, and
+        // a length past a frame is dropped before it reads any: the library's
+        // buffer is `len` bytes, not a slot.
+        let packet = frame as UnsafePointer<[UInt8; SLOT]>
+        if core[0].receive(&packet[0], len as UInt) == NetRx.Queued {
+            queued = 1
+        }
+    }
+    radio_cs_leave()
+    queued
+}
+
 /// What the main thread hands the serving thread, by its address. It lives in
 /// `serve_wlan`'s frame, which outlives the thread, since that function joins
 /// it; the main thread touches none of it until then.
@@ -267,6 +367,11 @@ struct Shared {
     waiter: Waiter,
     event: Event,
     outlet: PipeOutlet,
+    /// The `netdevproto` connection's server end, until the connection ends
+    /// (dropping it is what answers the client's claims `PeerClosed`), and the
+    /// event the receive callback's doorbell signals.
+    netdev: PipeOutlet?,
+    net_event: Event,
     /// Why the thread stopped, when it failed.
     failed: SosStatus?,
     served: UInt32,
@@ -309,6 +414,8 @@ struct Server {
     served: UInt32,
     scans: UInt32,
     abandoned: UInt32,
+    /// The frames the radio carries.
+    net: Net,
 }
 
 extension Server: NoCopy {}
@@ -383,12 +490,14 @@ extension Server {
                     i = i + 1
                 }
                 self.core.joined(bssid, raw[7])
+                self.net_link(true)
             } else if raw[0] == LINK_DISCONNECTED {
                 if raw[8] == LEAVE_REPORTED {
                     self.core.departed()
                 } else {
                     self.core.left(reason_from_code(raw[8] as UInt32))
                 }
+                self.net_link(false)
             }
         }
     }
@@ -464,36 +573,432 @@ extension Server {
     }
 }
 
+// =============================================================================
+// The frames: `netdevproto` served from the radio
+// =============================================================================
+//
+// The radio is a network driver to a stack (`svc-net`): the stack attaches,
+// the radio cuts it a ring (`Attach`, the share of the heap `ring`) and gives
+// it a sibling, and frames cross in the ring's slots by copy. Every decision is
+// `netdevserve`'s (`NetCore`): which request gets which status, the one held
+// `WaitEvent`, the events, the counts, what is copied into a slot and out of
+// one. This is the rest: the connection, the ring's memory, and the two places
+// the Wi-Fi library is reached.
+//
+// # Receive
+//
+// The library calls `radio_net_rx_cb` (`src/net.c`) on its own thread for each
+// frame. That runs `radio_net_rx` above, which copies the frame into the
+// ring and publishes it, in the radio's section, and the callback then asks for
+// a doorbell once it is out of every section: `radio_net_signal`, which signals
+// `KEY_NET_EVENT`. The core is the one thing the callback and the serving
+// thread share, and each reaches it only inside the section: the section
+// excludes the other thread on the core the radio is granted, and nothing the
+// core does inside it waits or calls the kernel.
+//
+// # Transmit and the rest
+//
+// The serving thread takes each frame the client published out of the ring
+// into `NET_BOUNCE` (`NetCore.take_tx`, in the section), hands that copy to the
+// library outside it (`radio_net_tx`, `esp_wifi_internal_tx`, which copies it
+// again), and says how it went. The link follows the join: `Connected` is up
+// and `Disconnected` is down (`net_link`), and a frame sent or received with it
+// down is dropped and counted.
+//
+// # The ring's end
+//
+// The client's end gone, or a ring value of its failing a check, ends the
+// connection: the core lets the ring go before it is unmapped, so a frame the
+// library hands over after that is dropped, and every claim of the client's
+// answers `PeerClosed`. The radio goes on serving `wlanproto`.
+
+/// The ring's memory, and its mapping here.
+struct NetRing {
+    memory: Memory,
+    view: Mapping,
+}
+
+extension NetRing: NoCopy {}
+
+/// What the frames keep.
+struct Net {
+    core: NetCore<SharedWindow>,
+    /// The held `WaitEvent`'s obligation.
+    held: PipeRequest?,
+    ring: NetRing?,
+    body: NetdevBody,
+    /// Whether the connection may still carry a request: false once the client
+    /// is gone or its ring failed a check.
+    open: Bool,
+    /// Whether a client ever attached.
+    ever: Bool,
+    served: UInt32,
+    abandoned: UInt32,
+}
+
+extension Net: NoCopy {}
+
+/// Why an `Attach` made no ring: a status to answer it with, the connection
+/// staying, or a status to stop for.
+enum Unmade {
+    case Refused(status: NetdevStatus),
+    case Stopped(status: SosStatus),
+}
+
+/// What a refused share, map or mint makes of an `Attach`: the radio cannot
+/// hold the ring, `NoMemory`. Any other status is the kernel's.
+func refusal(status: SosStatus) -> Unmade {
+    if status == SosStatus.NoMemory || status == SosStatus.QuotaExceeded ||
+       status == SosStatus.NoResource {
+        return Unmade.Refused(NetdevStatus.NoMemory)
+    }
+    return Unmade.Stopped(status)
+}
+
+/// `len` rounded up to a whole number of `grain`, a power of two.
+func round_up(len: UInt, grain: UInt) -> UInt {
+    (len + grain - 1) & ~(grain - 1)
+}
+
+/// How many handles `m` carried.
+func carried(m: &PipeMsg) -> UInt {
+    var n: UInt = 0
+    var i = 0
+    while i < PIPE_MSG_HANDLES {
+        if m.handles[i].is_some() { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+/// Answers `request` with `n` bytes of `body`; whether the reply landed.
+func net_answer(request: PipeRequest, body: &NetdevBody, n: UInt) -> Bool {
+    var r = move request
+    try (move r).reply(body: &body.bytes, len: n) catch {
+        return false
+    }
+    true
+}
+
+extension Net {
+    /// The frames of a station with address `mac`: no client, the link down.
+    static func new(mac: [UInt8; 6]) -> Net {
+        Net(core: NetCore<SharedWindow>.new(mac, MTU), held: None, ring: None,
+            body: NetdevBody.empty(), open: true, ever: false, served: 0, abandoned: 0)
+    }
+
+    /// A reply that did not land puts its event back, in the section.
+    func undeliver(&var self, answered: &NetAnswered) unsafe {
+        radio_cs_enter()
+        self.core.undeliver(&answered)
+        radio_cs_leave()
+    }
+}
+
+extension Server {
+    /// Takes and serves the connection's messages until none is staged or the
+    /// client is gone.
+    func net_take_all(&var self, s: &var Shared) unsafe -> Result<Void, SosStatus> {
+        while self.net.open {
+            let outlet = match s.netdev {
+                case Some(o) -> o.take(),
+                case None -> { break },
+            }
+            let taken = try move outlet catch {
+                if error == SosStatus.WouldBlock {
+                    break
+                }
+                if error == SosStatus.PeerClosed {
+                    try self.net_gone(&var s, false)
+                    break
+                }
+                return error
+            }
+            let (msg, request) = move taken
+            let handles = carried(&msg)
+            let decoded = netdevproto.Frame(len: msg.len, body: msg.bytes, handles: handles)
+            // The bytes are copied out and the message dropped, so whatever
+            // handles it carried are released before anything acts on it.
+            let _ = move msg
+            let frame = try decoded catch { return BUG }
+            self.net.served = self.net.served &+ 1
+            try self.net_serve(&var s, &frame, move request)
+        }
+        return
+    }
+
+    /// One request: answered now, held, or a ring to make.
+    func net_serve(&var self, s: &var Shared, frame: &netdevproto.Frame,
+                   request: PipeRequest) unsafe -> Result<Void, SosStatus> {
+        radio_cs_enter()
+        let served = self.net.core.request(&frame, &var self.net.body)
+        radio_cs_leave()
+        match served {
+            case Now(a) -> {
+                if not net_answer(move request, &self.net.body, a.len) {
+                    self.net.undeliver(&a)
+                }
+            },
+            case Held -> {
+                var obligation = move request
+                // Watched for abandonment, so a client that gives up frees the
+                // one place there is.
+                try s.waiter.add(request: &obligation, key: KEY_NET_HELD,
+                                 mode: AttachMode.OneShot)
+                self.net.held = move obligation
+            },
+            case Attach(shape, to_server, to_client) -> {
+                try self.net_attach(shape, to_server, to_client, move request)
+            },
+        }
+        return
+    }
+
+    /// A ring of `shape`: a share of the ring heap, mapped and laid out, the
+    /// server's end of it and the client's sibling of its memory.
+    func net_make_ring(&var self, shape: Layout) unsafe -> Result<(Endpoint<SharedWindow>, Memory), Unmade> {
+        let memory = try Heap<RING_HEAP>().share(len: round_up(shape.bytes(), PAGE)) catch {
+            return refusal(error)
+        }
+        let view = try sosmain.context().process().map(memory: &memory, access: RW) catch {
+            return refusal(error)
+        }
+        let at = try view.base() catch { return Unmade.Stopped(error) }
+        let len = try view.len() catch { return Unmade.Stopped(error) }
+        let window = try SharedWindow(at: at as UnsafePointer<UInt32>, len: len, layout: &shape) catch {
+            // The row is the share's whole length: a kernel that maps less
+            // answers what it cannot.
+            return Unmade.Stopped(SosStatus.Unknown)
+        }
+        // The sibling is minted before the ring is kept, so a refusal leaves
+        // nothing of it and the share goes home once its row does.
+        let client = try memory.mint(rights: CLIENT_RIGHTS) catch {
+            let why = error
+            try view.unmap() catch { return Unmade.Stopped(error) }
+            return refusal(why)
+        }
+        self.net.ring = NetRing(memory: move memory, view: move view)
+        let end = Endpoint.server_laid_out(window, shape)
+        return (end, move client)
+    }
+
+    /// An `Attach` the core took: the ring made, attached, and sent to the
+    /// client as the reply. The pool's refusals are `NoMemory` and keep the
+    /// connection.
+    func net_attach(&var self, shape: Layout, to_server: UInt16, to_client: UInt16,
+                    request: PipeRequest) unsafe -> Result<Void, SosStatus> {
+        let (end, client) = try self.net_make_ring(shape) catch {
+            match error {
+                case Refused(status) -> {
+                    var body = NetdevBody.empty()
+                    let n = body.refuse(status)
+                    let _ = net_answer(move request, &body, n)
+                    return
+                },
+                case Stopped(status) -> { return status },
+            }
+        }
+        radio_cs_enter()
+        let n = self.net.core.attached(end, to_server, to_client, &var self.net.body)
+        radio_cs_leave()
+        self.net.ever = true
+        var handles = PipeHandles.none()
+        handles.put(at: 0, memory: move client)
+        var r = move request
+        // A reply that does not land is a claim the client dropped: the ring is
+        // made and attached, and the client's next request, or its end, settles
+        // it.
+        let _ = (move r).reply_with(body: &self.net.body.bytes, len: n, handles: &var handles)
+        return
+    }
+
+    /// The client dropped its claim on the held `WaitEvent`.
+    func net_abandon(&var self) unsafe {
+        if self.net.held.is_none() { return }
+        let _ = self.net.held.take()
+        radio_cs_enter()
+        self.net.core.abandon_wait()
+        radio_cs_leave()
+        self.net.abandoned = self.net.abandoned &+ 1
+    }
+
+    /// The connection is over: the client's end is gone (`peer_gone`), or a
+    /// value of its ring failed a check. Its server end leaves the Waiter, so
+    /// every claim on it answers `PeerClosed`; the core lets the ring go before
+    /// it is unmapped.
+    func net_gone(&var self, s: &var Shared, faulted: Bool) unsafe -> Result<Void, SosStatus> {
+        if not self.net.open { return }
+        self.net.open = false
+        try s.waiter.remove(KEY_NET_OUTLET)
+        // The server end goes with the connection: every claim of the client's
+        // answers `PeerClosed`.
+        let _ = s.netdev.take()
+        if self.net.held.is_some() {
+            try s.waiter.remove(KEY_NET_HELD)
+            let _ = self.net.held.take()
+        }
+        radio_cs_enter()
+        self.net.core.detach()
+        radio_cs_leave()
+        if let ring = self.net.ring.take() {
+            try ring.view.unmap()
+            let _ = move ring
+        }
+        if self.net.ever {
+            if faulted {
+                print("radio: net: connection ended: a ring value failed a check")
+            } else {
+                print("radio: net: client gone")
+            }
+            // The counts are told at the end of the connection, which is the
+            // end the machine may never leave the loop to tell.
+            self.net_report()
+        }
+        return
+    }
+
+    /// The link follows the join.
+    func net_link(&var self, up: Bool) unsafe {
+        radio_cs_enter()
+        self.net.core.set_link(up)
+        radio_cs_leave()
+    }
+
+    /// Hands the library each frame the client published, then answers the held
+    /// `WaitEvent` if an event is pending, and ends the connection if the ring
+    /// failed a check.
+    func net_pump(&var self, s: &var Shared) unsafe -> Result<Void, SosStatus> {
+        if not self.net.open { return }
+        while true {
+            radio_cs_enter()
+            let taken = self.net.core.take_tx(&var NET_BOUNCE)
+            radio_cs_leave()
+            match taken {
+                case Frame(len) -> {
+                    let code = radio_net_tx((&var NET_BOUNCE) as UnsafePointer<UInt8>,
+                                            len as UInt32)
+                    radio_cs_enter()
+                    self.net.core.sent(code == 0)
+                    radio_cs_leave()
+                },
+                case Nothing -> { break },
+            }
+        }
+        self.net_deliver()
+        radio_cs_enter()
+        let faulted = self.net.core.faulted()
+        radio_cs_leave()
+        if faulted {
+            try self.net_gone(&var s, true)
+        }
+        return
+    }
+
+    /// Answers the held `WaitEvent` when an event is pending.
+    func net_deliver(&var self) unsafe {
+        while true {
+            radio_cs_enter()
+            let next = self.net.core.next_answer(&var self.net.body)
+            radio_cs_leave()
+            guard let answered = next else { break }
+            guard let request = self.net.held.take() else {
+                self.net.undeliver(&answered)
+                break
+            }
+            if not net_answer(move request, &self.net.body, answered.len) {
+                self.net.undeliver(&answered)
+            }
+        }
+    }
+
+    /// The counts, as a line: when the connection ends, and when the serving
+    /// does with a connection still open.
+    func net_report(&self) unsafe {
+        if not self.net.ever { return }
+        radio_cs_enter()
+        let counts = self.net.core.counts()
+        radio_cs_leave()
+        print("radio: net: rx={} rx_dropped={} tx={} tx_errors={} ring_faults={} abandoned={} refused={}",
+              counts.rx_frames, counts.rx_dropped, counts.tx_frames, counts.tx_errors,
+              counts.ring_faults, self.net.abandoned, radio_net_refused())
+    }
+}
+
 /// The serving loop, until every inlet is gone.
 func serve_loop(s: &var Shared) unsafe -> Result<Void, SosStatus> {
+    // The station's address is the base address, as `esp_read_mac` answers it
+    // for the station interface.
+    var mac: [UInt8; 6] = [0; 6]
+    radio_mac_base((&var mac) as UnsafePointer<UInt8>)
     var server = Server(core: Core<QUEUE>.new(), radio: WifiRadio(started: 0, joins: 0),
                         held: None, body: WlanBody.empty(), open: true,
-                        served: 0, scans: 0, abandoned: 0)
-    // A manager may have posted before the loop began.
+                        served: 0, scans: 0, abandoned: 0, net: Net.new(mac))
+    // The library's callback reaches the core through `NET_AT` once it is
+    // registered, and not before.
+    NET_AT = ((&var server.net.core) as UnsafePointer<NetCore<SharedWindow>>) as UInt
+    let refused = radio_net_register()
+    if refused != 0 {
+        NET_AT = 0
+        print("radio: net: the receive callback was refused: {}", refused)
+        return SosStatus.Unknown
+    }
+    let ended = serve_until_gone(&var server, &var s)
+    // The callback is cleared before the core goes. One that is running ends
+    // inside its section, which the next enter waits for, and a frame handed
+    // over after this finds no core.
+    radio_net_unregister()
+    radio_cs_enter()
+    NET_AT = 0
+    radio_cs_leave()
+    if server.net.open {
+        server.net_report()
+    }
+    try ended
+    s.served = server.served
+    s.scans = server.scans
+    s.abandoned = server.abandoned
+    return
+}
+
+/// The loop itself.
+func serve_until_gone(server: &var Server, s: &var Shared) unsafe -> Result<Void, SosStatus> {
+    // A manager or a stack may have posted before the loop began.
     try server.take_all(&var s)
     server.deliver()
+    try server.net_take_all(&var s)
+    try server.net_pump(&var s)
     while server.open {
         let wake = try s.waiter.wait()
         let what = wake_of(&wake)
         let key = wake.key
         let _ = move wake
         if what == WAKE_SCAN {
-            server.radio_events()
+            // The ring's doorbell is the pump's to answer, below.
+            if key == KEY_SCAN {
+                server.radio_events()
+            }
         } else if what == WAKE_ABANDONED {
             if key == KEY_HELD {
                 let _ = server.held.take()
                 server.core.abandon_wait()
                 server.abandoned = server.abandoned &+ 1
+            } else if key == KEY_NET_HELD {
+                server.net_abandon()
             }
         } else if what == WAKE_GONE {
-            server.open = false
+            if key == KEY_NET_OUTLET {
+                // A stack that is gone is not a manager that is: the radio
+                // goes on serving `wlanproto`.
+                try server.net_gone(&var s, false)
+            } else {
+                server.open = false
+            }
         }
         try server.take_all(&var s)
         server.deliver()
+        try server.net_take_all(&var s)
+        try server.net_pump(&var s)
     }
-    s.served = server.served
-    s.scans = server.scans
-    s.abandoned = server.abandoned
     return
 }
 
@@ -509,13 +1014,20 @@ func serving(at: UInt) unsafe sync -> UInt {
 
 /// Starts the serving thread over `outlet` and joins it. 0 when every client
 /// went and the loop ended, 1 when the loop failed, which is said.
-func serve_wlan(outlet: PipeOutlet) unsafe -> Result<Int32, SosStatus> {
+func serve_wlan(outlet: PipeOutlet, netdev: PipeOutlet) unsafe -> Result<Int32, SosStatus> {
     let waiter = try sosmain.context().process().waiter_create()
     let event = try sosmain.context().process().event_create()
+    let net_event = try sosmain.context().process().event_create()
     var shared = Shared(waiter: move waiter, event: move event, outlet: move outlet,
+                        netdev: move netdev, net_event: move net_event,
                         failed: None, served: 0, scans: 0, abandoned: 0)
     try shared.waiter.add(event: &shared.event, key: KEY_SCAN)
+    try shared.waiter.add(event: &shared.net_event, key: KEY_NET_EVENT)
     try shared.waiter.add(outlet: &shared.outlet, key: KEY_OUTLET)
+    match shared.netdev {
+        case Some(o) -> { try shared.waiter.add(outlet: &o, key: KEY_NET_OUTLET) },
+        case None -> {},
+    }
     let top = ((&var SERVE_STACK) as UnsafePointer<UInt>) as UInt +
               (SERVE_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
     let entry: FuncPointer<(UInt) sync -> UInt> = serving
@@ -523,9 +1035,11 @@ func serve_wlan(outlet: PipeOutlet) unsafe -> Result<Int32, SosStatus> {
     let thread = try sosmain.context().process().thread_create(run: entry, arg: at,
                                                               stack_top: top)
     SCAN_EVENT = ((&var shared.event) as UnsafePointer<Event>) as UInt
+    NET_EVENT = ((&var shared.net_event) as UnsafePointer<Event>) as UInt
     try thread.start(band: Priority.Normal)
     let _ = try thread.join()
     SCAN_EVENT = 0
+    NET_EVENT = 0
     if let why = shared.failed {
         print("radio: wlan serving failed: {}", why)
         return 1
@@ -537,11 +1051,12 @@ func serve_wlan(outlet: PipeOutlet) unsafe -> Result<Int32, SosStatus> {
 
 /// The served radio: up, the serving loop if it came up, down. The radio's
 /// exit code.
-func serve(outlet: PipeOutlet) unsafe -> Result<Int32, SosStatus> {
+func serve(outlet: PipeOutlet, netdev: PipeOutlet) unsafe -> Result<Int32, SosStatus> {
     print("radio: wlan connection taken")
+    print("radio: netdev connection taken")
     var served = radio_serve_begin()
     if served == 0 {
-        served = try serve_wlan(move outlet)
+        served = try serve_wlan(move outlet, move netdev)
     }
     return radio_serve_end(served)
 }
@@ -571,6 +1086,9 @@ func run() unsafe -> Result<Int32, SosStatus> {
     guard let wlan = take_outlet(&var set, TAG_WLAN) else {
         return SosStatus.NoResource
     }
+    guard let netdev = take_outlet(&var set, TAG_NETDEV) else {
+        return SosStatus.NoResource
+    }
     let mapping = try sosmain.context().process().map(iomemory: &window)
     radio_efuse_set_base(try mapping.base())
     radio_country_set(radioconfig.COUNTRY_FIRST as UInt,
@@ -585,7 +1103,7 @@ func run() unsafe -> Result<Int32, SosStatus> {
     radio_link_keep()
     radio_guard_arm()
     let differ = if radiostage.STAGE == 5 {
-        try serve(move wlan)
+        try serve(move wlan, move netdev)
     } else if radiostage.STAGE == 4 {
         radio_scan_run()
     } else {

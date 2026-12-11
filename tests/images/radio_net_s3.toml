@@ -1,0 +1,90 @@
+# The radio carrying frames to a network stack, on the ESP32-S3 with its PSRAM
+# at the `pll240` clock key: the served radio of `radio_wlan_join_s3.toml` with
+# a manager that joins its network and stays joined (`config/stay.saw`),
+# `svc-net` as the stack over the radio's `netdev` connection (its address and
+# DNS server by DHCP once the link is up), and an application of
+# `tests/sock-client` that, once the stack is up, prints its lease, resolves
+# `one.one.one.one`, sends a `HEAD` request to its port 80 and prints the first
+# line of the reply (`web_head`).
+#
+# The manager's `wificred` is `env`: a build whose environment holds
+# SAWOS_WIFI_SSID and SAWOS_WIFI_PASSPHRASE has it join that network, and a
+# build without them gives it the stub, which scans and ends. It prints no
+# name, address of a network or key; the application prints the addresses of
+# the interface (a private network's) and what the name resolved to. The stack
+# waits for the radio's link (an event of the connection), never for a time.
+# The application ends and root ends the machine, which ends the rest.
+#
+# Every process but the radio is clamped to level 3 or below, so every level
+# above it is the radio's alone (`bands-alone-above` in the radio's
+# declaration). The radio is the first process and begins at the gap pool, as
+# `radio_scan`'s does. The console is the kernel's debug print. The case that
+# builds this image, `radio_net`, runs it under the emulator as far as the
+# emulator can, and `--emit-flash radio_net` writes the board image.
+format = 1
+
+[image]
+name = "radio_net"
+board = "esp32s3-r8"
+# The tick is on, as the radio runs under FreeRTOS's: threads of one level take
+# turns, so a Wi-Fi task that spins in a library does not starve the main
+# thread and the timer thread, which are at its level or below.
+tick = true
+
+[keys]
+clock = "pll240"
+# The radio runs in place from the flash, whose cache refills at the `rom` key
+# are 20 MHz on one line: a line costs thousands of cycles. The radio's
+# declaration allows only the 80 MHz keys.
+flash = "qio80"
+
+# The radio's quota (`process.toml`) is above the board's totals: the image
+# raises the slabs it draws from, and the stack and the application draw on them
+# too.
+[limits]
+waiters = 24
+events = 24
+timers = 16
+
+[root]
+package = "stock"
+
+[[process]]
+name = "radio"
+package = "sawos:drivers/svc-radio-esp32s3"
+device = { efuse = "EFUSE" }
+heap-ram = { frames = "psram", ring = "psram" }
+inputs = { radioconfig = "drivers/svc-radio-esp32s3/config/canada.saw", radiostage = "drivers/svc-radio-esp32s3/config/served.saw" }
+on-exit = "shutdown"
+
+[[process]]
+name = "manager"
+package = "sawos:tests/wlan-manager"
+inputs = { wificred = "env", wlanstay = "tests/wlan-manager/config/stay.saw" }
+clients = { wlan = "radio.wlan" }
+bands = { background = 0, low = 1, normal = 3, high = 3, rt0 = 3, rt1 = 3, rt2 = 3, rt3 = 3 }
+on-exit = "shutdown"
+
+[[process]]
+name = "svcnet"
+package = "sawos:drivers/svc-net"
+clients = { netdev = "radio.netdev" }
+ram = "psram"
+bands = { background = 0, low = 1, normal = 3, high = 3, rt0 = 3, rt1 = 3, rt2 = 3, rt3 = 3 }
+
+[[process]]
+name = "app"
+package = "sawos:tests/sock-client"
+clients = { sockets = "svcnet.sockets", spare = "svcnet.sockets2" }
+inputs = { sockcase = "tests/images/svcnet/web_head.saw" }
+ram = "psram"
+bands = { background = 0, low = 1, normal = 3, high = 3, rt0 = 3, rt1 = 3, rt2 = 3, rt3 = 3 }
+on-exit = "shutdown"
+
+# The memory just below the radio's region, which nothing uses: the radio's
+# guard (`src/bringup.c`) watches it for a write. The pool is placed first, so
+# the radio's region follows it.
+[[pool]]
+name = "gap"
+len = 0x1000
+unused = true

@@ -710,8 +710,94 @@ extension Io<M: Shared, L: Link>: Sink {
 // The server
 // =============================================================================
 
+/// What the last datagram read as a DNS answer was: its header, and what the
+/// parser made of it. It names no host and holds no address. It is small
+/// because the server is held on a stack with little to spare.
+public struct DnsNote {
+    /// The datagram's length, and the header's flags word, whose low four bits
+    /// are the response code, and its question, answer, authority and
+    /// additional counts.
+    public len: UInt16,
+    public flags: UInt16,
+    public questions: UInt16,
+    public answers: UInt16,
+    public authority: UInt16,
+    public additional: UInt16,
+    /// What the parser made of it: 0 for no note, 1 to 13 the refusal that
+    /// ended it (the datagram waits on for another), 16 to 19 what a taken
+    /// answer said.
+    kind: UInt8,
+    /// The response code of a server that failed (19).
+    code: UInt8,
+}
+
+extension DnsNote {
+    static func none() -> DnsNote {
+        DnsNote(len: 0, flags: 0, questions: 0, answers: 0, authority: 0, additional: 0,
+                kind: 0, code: 0)
+    }
+
+    /// What the parser made of the datagram, in words.
+    public func what(&self) -> String {
+        match self.kind {
+            case 1 -> "refused: truncated",
+            case 2 -> "refused: from another source than the server",
+            case 3 -> "refused: another query's id",
+            case 4 -> "refused: not a response",
+            case 5 -> "refused: not a standard query's response",
+            case 6 -> "refused: cut by the server",
+            case 7 -> "refused: not the question asked",
+            case 8 -> "refused: another name than the one asked",
+            case 9 -> "refused: a label of a kind that does not exist",
+            case 10 -> "refused: a pointer that leads nowhere sound",
+            case 11 -> "refused: a name too long",
+            case 12 -> "refused: a malformed record",
+            case 13 -> "refused: an address no host has",
+            case 16 -> "an address",
+            case 17 -> "no such name",
+            case 18 -> "the name has no A record",
+            case 19 -> "the server failed",
+            case _ -> "no note",
+        }
+    }
+
+    /// The response code of the header.
+    public func rcode(&self) -> UInt16 {
+        self.flags & 0xF
+    }
+
+    /// The code of a server that failed, the header's response code.
+    public func failure(&self) -> UInt8 {
+        self.code
+    }
+}
+
+func refusal_kind(r: dns.Refusal) -> UInt8 {
+    match r {
+        case Truncated -> 1,
+        case WrongSource -> 2,
+        case WrongId -> 3,
+        case NotResponse -> 4,
+        case BadOpcode -> 5,
+        case Cut -> 6,
+        case BadQuestion -> 7,
+        case WrongQuestion -> 8,
+        case BadLabel -> 9,
+        case BadPointer -> 10,
+        case NameTooLong -> 11,
+        case BadRecord -> 12,
+        case BadAddress -> 13,
+    }
+}
+
+/// The big-endian half-word at byte `at` of the datagram `inbox` holds.
+func word_at(inbox: &Inbox, at: Int) -> UInt16 {
+    ((inbox.data[at] as UInt16) << 8) | (inbox.data[at + 1] as UInt16)
+}
+
 /// One interface's stack, served to `clients` connections.
 public struct Server<M: Shared, L: Link> {
+    private dns_note: DnsNote,
     private stack: Stack,
     private io: Io<M, L>,
     private clients: Vector<Client<M>>,
@@ -818,8 +904,9 @@ extension Server<M: Shared, L: Link> {
         let dns_server = match setup {
             case Static(_, dns) -> dns,
             case Dhcp(_) -> Ipv4Addr.unspecified(),
+            case DhcpDns(_, dns) -> dns,
         }
-        Server(stack: stack, io: move io, clients: move list, setup: setup, mtu: mtu, dhcp: None,
+        Server(dns_note: DnsNote.none(), stack: stack, io: move io, clients: move list, setup: setup, mtu: mtu, dhcp: None,
                dns_server: dns_server, k0: le64(&secret, KEY_BYTES), k1: le64(&secret, KEY_BYTES + 8), draws: 0,
                closing: [None; TCP_CONNECTIONS])
     }
@@ -854,6 +941,14 @@ extension Server<M: Shared, L: Link> {
     /// answered `Down` and their ends are seen.
     public func ready(&self) -> Bool {
         self.is_up() || self.io.lost
+    }
+
+    /// The note on the last datagram read as a DNS answer, once.
+    public func take_dns_note(&var self) -> DnsNote? {
+        if self.dns_note.kind == 0 { return None }
+        let note = self.dns_note
+        self.dns_note = DnsNote.none()
+        return note
     }
 
     /// What the server counted.
@@ -926,17 +1021,30 @@ extension Server<M: Shared, L: Link> {
         let setup = self.setup
         match setup {
             case Static(config, _) -> self.stack.configure(config, &var self.io),
-            case Dhcp(first) -> {
-                let opened = try self.stack.udp_open(dhcp.CLIENT_PORT) catch {
-                    panic("Server.start: the DHCP client's port is taken")
-                }
-                self.io.owners[opened.id as Int] = Owner(conn: OWNER_DHCP, socket: opened.id as Int)
-                let xid = self.draw()
-                self.dhcp = dhcp.Client(self.stack.mac(), xid, first)
-                self.dhcp_step(now)
-            },
+            case Dhcp(first) -> self.start_dhcp(first, now),
+            case DhcpDns(first, _) -> self.start_dhcp(first, now),
         }
         self.after(now)
+    }
+
+    /// The DHCP client, begun.
+    func start_dhcp(&var self, first: UInt64, now: UInt64) {
+        let opened = try self.stack.udp_open(dhcp.CLIENT_PORT) catch {
+            panic("Server.start: the DHCP client's port is taken")
+        }
+        self.io.owners[opened.id as Int] = Owner(conn: OWNER_DHCP, socket: opened.id as Int)
+        let xid = self.draw()
+        self.dhcp = dhcp.Client(self.stack.mac(), xid, first)
+        self.dhcp_step(now)
+    }
+
+    /// The DNS server a lease or its loss leaves: the setup's own when it
+    /// names one, else the lease's, or none.
+    func lease_dns(&self, lease: Ipv4Addr) -> Ipv4Addr {
+        match self.setup {
+            case DhcpDns(_, dns) -> dns,
+            case _ -> lease,
+        }
     }
 
     /// Asks the driver for its next event. `Full` when the pipe has no room
@@ -1139,11 +1247,11 @@ extension Server<M: Shared, L: Link> {
         match step {
             case Leased(lease) -> {
                 self.stack.configure(lease.config, &var self.io)
-                self.dns_server = lease.dns
+                self.dns_server = self.lease_dns(lease.dns)
             },
             case Lost -> {
                 self.stack.deconfigure()
-                self.dns_server = Ipv4Addr.unspecified()
+                self.dns_server = self.lease_dns(Ipv4Addr.unspecified())
                 self.abort_all(now)
             },
             case _ -> {},
@@ -1546,10 +1654,31 @@ extension Server<M: Shared, L: Link> {
         self.io.incoming[conn].dns.full = false
         let len = self.io.incoming[conn].dns.len
         let from = self.io.incoming[conn].dns.from
+        var note = DnsNote.none()
+        note.len = UInt16.from(truncating: len)
+        if len >= 12 {
+            note.flags = word_at(&self.io.incoming[conn].dns, 2)
+            note.questions = word_at(&self.io.incoming[conn].dns, 4)
+            note.answers = word_at(&self.io.incoming[conn].dns, 6)
+            note.authority = word_at(&self.io.incoming[conn].dns, 8)
+            note.additional = word_at(&self.io.incoming[conn].dns, 10)
+        }
         let said = try r.query.parse(&self.io.incoming[conn].dns.data[..len], from) catch {
             // Not an answer to this query: it waits on.
+            note.kind = refusal_kind(error)
+            self.dns_note = note
             return
         }
+        match said {
+            case Found(_, _) -> { note.kind = 16 },
+            case NoSuchName -> { note.kind = 17 },
+            case NoData -> { note.kind = 18 },
+            case Failed(code) -> {
+                note.kind = 19
+                note.code = code
+            },
+        }
+        self.dns_note = note
         r.done = true
         match said {
             case Found(address, _) -> {

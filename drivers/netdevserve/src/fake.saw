@@ -1,0 +1,85 @@
+//! A fake ring memory, for hosted tests.
+//!
+//! A ring's memory is a store in a static pool, named by its index, so both
+//! ends of a ring (the `Endpoint` the core holds and the one the test holds as
+//! the client) and the test itself reach the same words, and the test can write
+//! what a hostile client would (`poke`).
+
+import pktring.{Shared}
+
+/// The words of one store: a ring of sixteen 2048-byte slots each way, and its
+/// header.
+public static STORE_WORDS: Int = 16_448
+
+/// The stores one test program may make.
+static STORES: Int = 64
+
+struct Store {
+    words: [UInt32; STORE_WORDS],
+}
+
+unsafe static var POOL: [Store; STORES] = [Store(words: [0; STORE_WORDS]); STORES]
+unsafe static var USED: Int = 0
+
+/// A ring's memory in the pool, read and written as an `Endpoint` does.
+public struct FakeMemory {
+    at: Int,
+}
+
+extension FakeMemory {
+    /// A fresh store, its words zero.
+    public static func fresh() -> FakeMemory {
+        FakeMemory(at: claim_store())
+    }
+
+    /// The memory of store `at`, which another end already uses.
+    public static func at(store: Int) -> FakeMemory {
+        FakeMemory(at: store)
+    }
+
+    /// The store's index, for `poke` and `peek`.
+    public func store(&self) -> Int {
+        self.at
+    }
+}
+
+func claim_store() unsafe -> Int {
+    if USED == STORES { panic("fake: every store is taken") }
+    let at = USED
+    USED = USED + 1
+    POOL[at].words = [0; STORE_WORDS]
+    at
+}
+
+func word_at(offset: UInt) -> Int {
+    (offset / 4) as Int
+}
+
+extension FakeMemory: Shared {
+    func load(&var self, offset: UInt) unsafe -> UInt32 {
+        POOL[self.at].words[word_at(offset)]
+    }
+
+    func store(&var self, offset: UInt, word: UInt32) unsafe {
+        POOL[self.at].words[word_at(offset)] = word
+    }
+
+    // An index word is kept in the word at its offset: every index fits one.
+    func load_index(&var self, offset: UInt) unsafe -> UInt {
+        POOL[self.at].words[word_at(offset)] as UInt
+    }
+
+    func store_index(&var self, offset: UInt, index: UInt) unsafe {
+        POOL[self.at].words[word_at(offset)] = UInt32.from(truncating: index)
+    }
+}
+
+/// Writes `value` at `offset` of store `at`, as a hostile client would.
+public func poke(at: Int, offset: UInt, value: UInt32) unsafe {
+    POOL[at].words[word_at(offset)] = value
+}
+
+/// The word at `offset` of store `at`.
+public func peek(at: Int, offset: UInt) unsafe -> UInt32 {
+    POOL[at].words[word_at(offset)]
+}

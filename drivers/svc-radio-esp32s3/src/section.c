@@ -137,6 +137,31 @@ void radio_section_wake(uintptr_t id) {
     wakes_pending = wakes_pending + 1;
 }
 
+// Calls asked for inside a section run after its last leave, as the wakes do:
+// the call is one that traps (the radio's doorbell to its serving thread is an
+// event's signal), and the section covers state. A call is made once for a
+// section, whatever the number of asks; outside a section it is made at once.
+#define DEFERS 4u
+static void (*defers[DEFERS])(void);
+static uint32_t defers_pending;
+
+void radio_section_defer(void (*call)(void)) {
+    if (depth == 0) {
+        call();
+        return;
+    }
+    for (uint32_t i = 0; i < defers_pending; i = i + 1) {
+        if (defers[i] == call) {
+            return;
+        }
+    }
+    if (defers_pending == DEFERS) {
+        radio_stop("radio: more deferred calls in one section than the adapter holds");
+    }
+    defers[defers_pending] = call;
+    defers_pending = defers_pending + 1;
+}
+
 // The longest outermost sections, the most that were over `LONG_COUNTS`, with
 // what each held: the kernel traps it made and the interrupt lines' fires
 // that came while it was open (`radio_section_set_fires`), which say whether
@@ -239,6 +264,8 @@ void radio_cs_enter(void) {
 void radio_cs_leave(void) {
     uintptr_t wake_ids[WAKES];
     uint32_t wake_count = 0;
+    void (*defer_calls[DEFERS])(void);
+    uint32_t defer_count = 0;
     if (depth == 1) {
         uint32_t length = clock_source() - open_at;
         // The long section's entry is looked up while the section is still
@@ -255,12 +282,20 @@ void radio_cs_leave(void) {
             wake_ids[i] = wakes[i];
         }
         wakes_pending = 0;
+        defer_count = defers_pending;
+        for (uint32_t i = 0; i < defer_count; i = i + 1) {
+            defer_calls[i] = defers[i];
+        }
+        defers_pending = 0;
     } else {
         depth = depth - 1;
     }
     sos_section_leave();
     for (uint32_t i = 0; i < wake_count; i = i + 1) {
         sos_thread_wake(wake_ids[i]);
+    }
+    for (uint32_t i = 0; i < defer_count; i = i + 1) {
+        defer_calls[i]();
     }
 }
 

@@ -111,6 +111,11 @@ const char *radio_section_trap_last(void);
 // section.
 void radio_section_wake(uintptr_t id);
 
+// Make the call `call`, after the last leave when a section is open: it is a
+// call into the kernel and the section covers state. A call is made once for
+// a section, however often it was asked for; the adapter holds four.
+void radio_section_defer(void (*call)(void));
+
 // `probe` returns a count of the interrupt fires so far: each long section
 // is kept with how many came while it was open. `radio_section_long_count` is
 // how many sections were over the length a long one is (a quarter of a
