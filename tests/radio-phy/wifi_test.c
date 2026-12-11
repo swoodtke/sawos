@@ -87,7 +87,8 @@ enum {
     L_REGISTER = 1, L_PRE_INIT, L_SLEEP_MIN, L_KEEP_ALIVE, L_BROADCAST,
     L_COEX_INIT, L_LOG_LEVEL, L_INIT, L_COUNTRY, L_MODE, L_START, L_SCAN_START,
     L_AP_NUM, L_AP_RECORDS, L_STOP, L_USER_FLAG, L_RXCB_STA, L_RXCB_AP,
-    L_DEINIT, L_SUPP_INIT, L_SUPP_DEINIT,
+    L_DEINIT, L_SUPP_INIT, L_SUPP_DEINIT, L_SET_CONFIG, L_CONNECT, L_DISCONNECT,
+    L_AP_INFO,
 };
 
 static uint32_t calls[40];
@@ -208,7 +209,30 @@ const struct {
 
 // `esp_wifi_connect` (wifi.c) is the library's connect.
 int esp_wifi_connect_internal(void) {
-    return 0;
+    return answer(L_CONNECT);
+}
+
+int esp_wifi_disconnect_internal(void) {
+    return answer(L_DISCONNECT);
+}
+
+// What the library was given by `esp_wifi_set_config`: a copy of the
+// configuration, which the radio wipes after the call.
+static uint8_t config_seen[256];
+static int config_interface = -1;
+static int ap_info_rssi = -57;
+
+int esp_wifi_set_config(int interface, void *config) {
+    config_interface = interface;
+    for (uint32_t i = 0; i < sizeof config_seen; i = i + 1) {
+        config_seen[i] = ((const uint8_t *)config)[i];
+    }
+    return answer(L_SET_CONFIG);
+}
+
+int esp_wifi_sta_get_ap_info(void *record) {
+    ((struct radio_ap_record *)record)->rssi = (int8_t)ap_info_rssi;
+    return answer(L_AP_INFO);
 }
 
 int radio_supplicant_init(void) {
@@ -997,6 +1021,307 @@ static int net_is(uint32_t index, uint8_t channel, int8_t rssi, uint8_t auth,
            (int8_t)net[7] == rssi && net[8] == auth && net[9] == ssid_length;
 }
 
+// ---- A join -----------------------------------------------------------------
+
+// The made-up network and key the join is driven with, and what `wifi.c`
+// lays out of `wifi_sta_config_t`: the offsets the radio's static asserts hold.
+#define NETWORK "sawos-test-ssid"
+#define PASSPHRASE "sawos-test-passphrase"
+#define CFG_PASSWORD 32u
+#define CFG_SCAN_METHOD 96u
+#define CFG_BSSID_SET 100u
+#define CFG_THRESHOLD_AUTH 120u
+#define CFG_PMF_CAPABLE 128u
+#define CFG_PMF_REQUIRED 129u
+
+static void text_copy(uint8_t *to, const char *from) {
+    uint32_t n = 0;
+    do {
+        to[n] = (uint8_t)from[n];
+        n = n + 1;
+    } while (from[n - 1] != '\0');
+}
+
+// The made-up key in a buffer of 64 bytes, the rest zero.
+static void put_key(uint8_t *key) {
+    for (uint32_t i = 0; i < 64; i = i + 1) {
+        key[i] = 0;
+    }
+    text_copy(key, PASSPHRASE);
+}
+
+static int bytes_are(const uint8_t *at, const char *text) {
+    for (uint32_t i = 0; text[i] != '\0'; i = i + 1) {
+        if (at[i] != (uint8_t)text[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int all_zero(const uint8_t *at, uint32_t n) {
+    for (uint32_t i = 0; i < n; i = i + 1) {
+        if (at[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// A `wifi_event_sta_connected_t` of the made-up network, on `channel`.
+static void post_connected(uint8_t channel) {
+    uint8_t data[47] = {0};
+    text_copy(data, NETWORK);
+    data[32] = (uint8_t)(sizeof NETWORK - 1);
+    for (uint32_t i = 0; i < 6; i = i + 1) {
+        data[33 + i] = (uint8_t)(0x02 + i);
+    }
+    data[39] = channel;
+    data[40] = 3;
+    post_event(RADIO_WIFI_EVENT_STA_CONNECTED, data, sizeof data);
+}
+
+// A `wifi_event_sta_disconnected_t` of the made-up network for `reason`.
+static void post_disconnected(uint8_t reason) {
+    uint8_t data[41] = {0};
+    text_copy(data, NETWORK);
+    data[32] = (uint8_t)(sizeof NETWORK - 1);
+    for (uint32_t i = 0; i < 6; i = i + 1) {
+        data[33 + i] = (uint8_t)(0x02 + i);
+    }
+    data[39] = reason;
+    data[40] = (uint8_t)-60;
+    post_event(RADIO_WIFI_EVENT_STA_DISCONNECTED, data, sizeof data);
+}
+
+static int link_event_is(uint32_t kind, uint8_t channel, uint8_t reason) {
+    uint8_t out[RADIO_LINK_EVENT_BYTES];
+    for (uint32_t i = 0; i < sizeof out; i = i + 1) {
+        out[i] = 0xee;
+    }
+    if (radio_serve_link_event(out) != 1 || out[0] != kind) {
+        return 0;
+    }
+    if (kind == RADIO_LINK_CONNECTED) {
+        for (uint32_t i = 0; i < 6; i = i + 1) {
+            if (out[1 + i] != 0x02 + i) {
+                return 0;
+            }
+        }
+        return out[7] == channel;
+    }
+    return out[8] == reason;
+}
+
+extern int net80211_printf(const char *format, ...);
+
+extern void radio_wifi_log_write(uint32_t level, const char *tag,
+                                 const char *format, ...);
+
+static void join_checks(void) {
+    uint8_t ssid[32];
+    uint8_t key[64];
+
+    // A WPA2-PSK join: the configuration, the library's two calls in order,
+    // the key gone from the caller's buffer, and no name or key in the log.
+    reset_fakes();
+    start_transcript();
+    int begin = radio_serve_begin();
+    check("join: the radio is up", begin == 0);
+    text_copy(ssid, NETWORK);
+    put_key(key);
+    int code = radio_serve_connect(ssid, sizeof NETWORK - 1, 2,
+                                   key, sizeof PASSPHRASE - 1);
+    radio_log_drain();
+    check("join: the library took the join", code == 0);
+    check("join: set_config for the station, then connect",
+          config_interface == 0 && called(L_SET_CONFIG) && called(L_CONNECT) &&
+              position(L_SET_CONFIG) < position(L_CONNECT));
+    check("join: it was given the SSID and the key",
+          bytes_are(config_seen, NETWORK) &&
+              config_seen[sizeof NETWORK - 1] == 0 &&
+              bytes_are(config_seen + CFG_PASSWORD, PASSPHRASE) &&
+              config_seen[CFG_PASSWORD + sizeof PASSPHRASE - 1] == 0);
+    check("join: the weakest mode is WPA2-PSK, PMF capable and not required",
+          config_seen[CFG_THRESHOLD_AUTH] == 3 && config_seen[CFG_PMF_CAPABLE] == 1 &&
+              config_seen[CFG_PMF_REQUIRED] == 0);
+    check("join: the BSSID is not pinned and the scan is the default",
+          config_seen[CFG_BSSID_SET] == 0 && config_seen[CFG_SCAN_METHOD] == 0);
+    check("join: the caller's key is wiped", all_zero(key, sizeof key));
+    check("join: the log says a join began, and names no network and no key",
+          says("radio: wlan connect") && !says("sawos-test") &&
+              !says("73 61 77") && !says("7361776f73"));
+    check("join: the steps are named with their answers",
+          says("radio: wifi: esp_wifi_set_config -> 0") &&
+              says("radio: wifi: esp_wifi_connect -> 0"));
+
+    // An Open join states the open mode and no key.
+    reset_fakes();
+    text_copy(ssid, NETWORK);
+    code = radio_serve_connect(ssid, sizeof NETWORK - 1, 0, key, 0);
+    check("join: an open join is taken", code == 0 && config_seen[CFG_THRESHOLD_AUTH] == 0 &&
+                                              all_zero(config_seen + CFG_PASSWORD, 64));
+
+    // A 64-digit key is the library's own pre-shared form: the whole field.
+    reset_fakes();
+    for (uint32_t i = 0; i < 64; i = i + 1) {
+        key[i] = (uint8_t)'a';
+    }
+    code = radio_serve_connect(ssid, sizeof NETWORK - 1, 2, key, 64);
+    check("join: a key of 64 bytes fills the password field",
+          code == 0 && config_seen[CFG_PASSWORD + 63] == 'a' && all_zero(key, 64));
+
+    // The library refuses the configuration: connect is not asked, the key is
+    // wiped, and the answer is the library's.
+    reset_fakes();
+    fail_id = L_SET_CONFIG;
+    put_key(key);
+    code = radio_serve_connect(ssid, sizeof NETWORK - 1, 2, key, sizeof PASSPHRASE - 1);
+    check("join: a configuration the library refuses is its code and no connect",
+          code == (int)(0x100 + L_SET_CONFIG) && !called(L_CONNECT));
+    check("join: and the key is wiped all the same", all_zero(key, sizeof key));
+
+    // The library refuses to connect.
+    reset_fakes();
+    fail_id = L_CONNECT;
+    put_key(key);
+    code = radio_serve_connect(ssid, sizeof NETWORK - 1, 2, key, sizeof PASSPHRASE - 1);
+    check("join: a connect the library refuses is its code",
+          code == (int)(0x100 + L_CONNECT) && called(L_SET_CONFIG));
+    check("join: and the key is wiped", all_zero(key, sizeof key));
+
+    // Arguments the radio does not pass to the library.
+    reset_fakes();
+    put_key(key);
+    check("join: an SSID of no bytes is refused, the key wiped",
+          radio_serve_connect(ssid, 0, 2, key, sizeof PASSPHRASE - 1) == 0x102 &&
+              all_zero(key, sizeof key));
+    put_key(key);
+    check("join: an SSID of 33 bytes is refused",
+          radio_serve_connect(ssid, 33, 2, key, sizeof PASSPHRASE - 1) == 0x102 &&
+              all_zero(key, sizeof key));
+    put_key(key);
+    check("join: an auth the station does not join is refused",
+          radio_serve_connect(ssid, sizeof NETWORK - 1, 3, key,
+                              sizeof PASSPHRASE - 1) == 0x102 &&
+              all_zero(key, sizeof key));
+    check("join: a key past 64 bytes is refused",
+          radio_serve_connect(ssid, sizeof NETWORK - 1, 2, key, 65) == 0x102);
+    check("join: none of them reached the library", !called(L_SET_CONFIG));
+
+    // The outcomes: connected with its BSSID and channel, then disconnected
+    // with the library's reason, each signalling the serving thread and each a
+    // line with no name, address or data.
+    reset_fakes();
+    signals = 0;
+    post_connected(6);
+    check("join: a connected event signals the serving thread", signals == 1);
+    check("join: it is not a scan's end", radio_serve_poll() == 0);
+    check("join: it is a link event with the BSSID and channel",
+          link_event_is(RADIO_LINK_CONNECTED, 6, 0));
+    post_disconnected(15);
+    check("join: a disconnected event signals too", signals == 2);
+    radio_serve_poll();
+    check("join: and is a link event with the library's reason",
+          link_event_is(RADIO_LINK_DISCONNECTED, 0, 15));
+    uint8_t spare[RADIO_LINK_EVENT_BYTES];
+    check("join: then there are none", radio_serve_link_event(spare) == 0);
+    radio_log_drain();
+    check("join: the lines say the channel and the reason",
+          says("radio: wlan connected channel 6") &&
+              says("radio: wlan disconnected reason 15"));
+    check("join: the event lines carry no data",
+          says("radio: event WIFI_EVENT_STA_CONNECTED id=4 size=47 data=\n") &&
+              says("radio: event WIFI_EVENT_STA_DISCONNECTED id=5 size=41 data=\n"));
+    check("join: and nothing of the network, in text or in hex",
+          !says("sawos-test") && !says("7361776f73") && !says("73:61"));
+    for (uint32_t i = 0; i < 10; i = i + 1) {
+        post_disconnected((uint8_t)(20 + i));
+    }
+    radio_serve_poll();
+    uint32_t taken = 0;
+    int in_order = 1;
+    while (radio_serve_link_event(spare) == 1) {
+        in_order = in_order && spare[8] == 20 + taken;
+        taken = taken + 1;
+    }
+    radio_log_drain();
+    check("join: past eight outcomes the newest are lost, in order, and said",
+          taken == 8 && in_order &&
+              says("radio: wlan: a join's event was lost, the ring is full"));
+    // The other events are not outcomes.
+    post_event(RADIO_WIFI_EVENT_STA_START, NULL, 0);
+    radio_serve_poll();
+    check("join: a station start is no link event", radio_serve_link_event(spare) == 0);
+
+    // A disconnected event too short to hold its reason is not an outcome.
+    uint8_t short_data[8] = {0};
+    post_event(RADIO_WIFI_EVENT_STA_DISCONNECTED, short_data, sizeof short_data);
+    radio_serve_poll();
+    check("join: a disconnected event that lacks its reason is none",
+          radio_serve_link_event(spare) == 0);
+
+    // Leaving, and the signal.
+    reset_fakes();
+    code = radio_serve_disconnect();
+    radio_log_drain();
+    check("join: Disconnect is the library's", code == 0 && called(L_DISCONNECT) &&
+                                                says("radio: wifi: esp_wifi_disconnect -> 0"));
+    fail_id = L_DISCONNECT;
+    check("join: and answers its code", radio_serve_disconnect() == (int)(0x100 + L_DISCONNECT));
+    fail_id = 0;
+    int32_t rssi = 0;
+    check("join: the signal is the library's", radio_serve_rssi(&rssi) == 0 && rssi == -57);
+    fail_id = L_AP_INFO;
+    check("join: and none when the station is not joined",
+          radio_serve_rssi(&rssi) == (int)(0x100 + L_AP_INFO));
+    fail_id = 0;
+
+    // The libraries' own lines that name a network are withheld; the rest are
+    // as they were.
+    reset_fakes();
+    radio_wifi_log_write(3, "wifi", "wifi:connected with %s, aid = %d", NETWORK, 1);
+    radio_wifi_log_write(3, "wifi", "I (1) wifi: SSID is %s", NETWORK);
+    radio_wifi_log_write(3, "wifi", "wifi:bssid = %02x:%02x", 0xaa, 0xbb);
+    radio_wifi_log_write(3, "wifi", "wifi:state: %d -> %d", 1, 2);
+    net80211_printf("ieee80211 ssid %s\n", NETWORK);
+    net80211_printf("auth timeout %d\n", 5);
+    radio_wifi_log_write(3, "pp",
+                         "<ba-add>idx:%d (ifx:%d, %02x:%02x:%02x:%02x:%02x:%02x), tid:%d",
+                         1, 0, 0xde, 0xad, 0xbe, 0xef, 0x12, 0x34, 7);
+    net80211_printf("ap found, mac=%02X-%02X-%02X-%02X-%02X-%02X\n", 0xde, 0xad,
+                    0xbe, 0xef, 0x12, 0x34);
+    radio_wifi_log_write(3, "wifi", "hash %02x%02x%02x%02x%02x%02x ok", 0xde, 0xad,
+                         0xbe, 0xef, 0x12, 0x34);
+    radio_wifi_log_write(3, "wifi", "five bytes %02x:%02x:%02x:%02x:%02x", 1, 2, 3, 4, 5);
+    radio_log_drain();
+    check("join: the library's association line is its text alone",
+          says("wifi:connected with %s, aid = %d (arguments withheld)"));
+    check("join: so is a line that says SSID in capitals",
+          says("I (1) wifi: SSID is %s (arguments withheld)"));
+    check("join: and one that says BSSID",
+          says("wifi:bssid = %02x:%02x (arguments withheld)"));
+    check("join: and the net80211 hook's",
+          says("net80211: ieee80211 ssid %s (arguments withheld)"));
+    check("join: a line that prints a MAC address is its text alone, in any spelling",
+          says("(ifx:%d, %02x:%02x:%02x:%02x:%02x:%02x), tid:%d (arguments withheld)") &&
+              says("net80211: ap found, mac=%02X-%02X-%02X-%02X-%02X-%02X (arguments withheld)") &&
+              says("hash %02x%02x%02x%02x%02x%02x ok (arguments withheld)"));
+    check("join: and none of it is on the log, in either case",
+          !says("de:ad") && !says("DE-AD") && !says("deadbeef") && !says("dead"));
+    check("join: five conversions are not an address",
+          says("five bytes 01:02:03:04:05"));
+    check("join: and no part of the network's name is on the log",
+          !says(NETWORK) && !says("aa:bb"));
+    check("join: a line that names none is as it was",
+          says("wifi:state: 1 -> 2") && says("net80211: auth timeout 5"));
+
+    int result = radio_serve_end(begin);
+    radio_log_drain();
+    check("join: the run ends well", result == 0);
+    stop_transcript();
+}
+
 static void serve_group(void) {
     radio_serve_set_wait(20000000ull);
 
@@ -1158,6 +1483,7 @@ static void serve_group(void) {
     check("serve: and a run that did not serve hooks nothing", signals == 0);
     stop_transcript();
 
+    join_checks();
     radio_serve_set_wait(0);
     end_group("wifi serve");
 }

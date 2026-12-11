@@ -28637,6 +28637,14 @@ def _radio_mutant(which, base, clang, scratch):
             if not os.path.islink(at):
                 os.symlink(target, at)
         mutant.package = package
+    elif which == "log_rule_misses":
+        # The filter's rule asked for a longer run of conversions than a MAC
+        # address has, so the archives' formats pass.
+        mutant.log_flags = ["-DRADIO_LOG_MAC_RUN=7"]
+    elif which == "log_format_missed":
+        # A library format that prints a MAC address with more between the
+        # conversions than the rule reads across.
+        mutant.log_formats = ["peer " + "%02x,,,,,," * 5 + "%02x"]
     elif which in ("fold_missing", "fold_missing_link", "fold_missed"):
         # The files the link reads, made by a fold that does nothing (the
         # archives as Espressif ships them) or by one that skips libphy: a
@@ -34736,6 +34744,34 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         "expect_regex": [r"\A(?![\s\S]*radio: GUARD)"],
         "expect_clean_exit": False,
     })
+    # The served radio with a manager that joins a network
+    # (`tests/images/radio_wlan_join_s3.toml`): `radio_wlan`'s image with the
+    # manager's `wificred` given the value `env`. The gate's builds hold no
+    # credentials, so the manager has the stub and would scan and say so; the
+    # emulator never reaches it, as in `radio_wlan`, and the run is
+    # `radio_wlan`'s to the PHY's calibration. The image's board build with
+    # credentials is `--emit-flash radio_wlan_join` with the variables set.
+    process_cases.append({
+        "name": "radio_wlan_join",
+        "expect_root_region": True,
+        "expect_gap": True,
+        "src": os.path.join(TESTS_DIR, "stack_peak.saw"),
+        "board": "r8",
+        "flash_commands": flash_once,
+        "stack_peak": True,
+        "hangs": True,
+        "efuse": {EFUSE_RD_BASE + EFUSE_SYS_4_OFFSET: EFUSE_SYS_4["8M"],
+                  RADIO_EFUSE_MAC_0: 0x00123456,
+                  RADIO_EFUSE_MAC_1: 0x00005254},
+        "image_file": {ESP32S3_R8_ARCH["name"]: "radio_wlan_join_s3.toml"},
+        "expect_out": ["{banner}", psram_up_line, "SOS: boot regions={seven}",
+                       *RADIO_WLAN_LINES],
+        "expect_tail": RADIO_PHY_REGISTER_LINE.rstrip("\n"),
+        "expect_absent": RADIO_WLAN_ABSENT,
+        # Nothing of the radio wrote into the memory below its region.
+        "expect_regex": [r"\A(?![\s\S]*radio: GUARD)"],
+        "expect_clean_exit": False,
+    })
     # The radio's image with a neighbour whose declaration asks for the full
     # band map, clamped by the image to level 3
     # (`tests/images/radio_band_clamped_s3.toml`): the builder accepts it, the
@@ -35463,6 +35499,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
              "lack the in-place word the object kept"),
             ("fold_missed", "check 8",
              "lack the in-place word the object kept"),
+            ("log_rule_misses", "check 9",
+             "print a MAC address and the log filter does not withhold"),
+            ("log_format_missed", "check 9",
+             "print a MAC address and the log filter does not withhold"),
         ]
         radio_cases = [
             {"name": "radio_link", "radio_link": "s3"},
@@ -37898,6 +37938,12 @@ def main():
     parser.add_argument("--out-dir", metavar="DIR",
                         help="where --emit-set writes its images")
     args = parser.parse_args()
+    # A board image for a part (`--emit-flash`) is built to be flashed and
+    # runs nothing: it is not the gate, and an image that says `env` for a
+    # `wificred` input has its network from the variables, as a product's
+    # does. Every other run is the gate and builds stubs.
+    if args.emit_flash is not None:
+        _GATE = False
 
     if args.emit_set is not None:
         if args.board != "esp32s3" or args.out_dir is None:

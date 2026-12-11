@@ -329,7 +329,9 @@ the tables' entries and the tests call directly.
   builder write it from `SAWOS_WIFI_SSID`
   and `SAWOS_WIFI_PASSPHRASE`. The radio's `main` says `radio: credentials
   configured` or `radio: credentials stub` first, never a value
-  (`radiothread.say_credentials`), and reads the values nowhere else yet.
+  (`radiothread.say_credentials`), and reads the values nowhere else: the
+  network the station joins is the manager's (`tests/wlan-manager` declares its
+  own `wificred`), which sends it over `wlanproto`.
   `radio_cred_*` boot `tests/radio-cred`, which makes the same call, from a
   file and from the environment with made-up values; `radio_cred_env_build`
   and `radio_cred_stub_build` build the radio itself both ways and read what
@@ -847,8 +849,26 @@ Every decision is `drivers/wlanserve`'s `Core`, tested on the host:
   how many there were;
 - `WaitEvent` is answered from the queue, held when it is empty (one at a time,
   a second is `Busy`) and answered by the next event;
-- `Status` is `Scanning` while a scan runs and `Idle` otherwise, naming no
-  network; `Connect` and `Disconnect` are `Unsupported`.
+- `Connect` is `Unsupported` for an auth the station does not join, `Busy`
+  while a scan runs or the station is joining or joined, with no room for the
+  join's two events, or when the library refused the join, and otherwise `Ok`
+  (the station is `Joining`); the library's word is a `Connected` event (the
+  station is `Joined`) or a `Disconnected` one with a reason (it is idle);
+- `Disconnect` is always `Ok`: a joining or joined station is told to leave, is
+  idle at once and queues `Disconnected(Requested)`, and owes one report: the
+  library's own `STA_DISCONNECTED` for that leave (reason `ASSOC_LEAVE`, 8) is
+  the core's `departed`, which uses the debt up and queues nothing, even when
+  the client's next `Connect` was answered before the drain brought it. Any
+  other reason is `left` and is never taken for it. The library may not
+  post a report for a leave made mid-join; that changes no outcome, since it
+  posts its events in order from one task, so a report owed for a leave before
+  a join comes before that join's `STA_CONNECTED`, and the core's `joined`
+  clears any debt still owed. A join and a scan never overlap: `Scan`
+  is `Busy` while joining or joined;
+- `Status` is `Joining` or `Joined` while the station is, naming the SSID of
+  the `Connect` and, once joined, the BSSID and channel of `Connected` and the
+  RSSI the library reads at the request; otherwise `Scanning` while a scan runs
+  and `Idle`, naming no network.
 
 The queue is 48 events, which holds the 40 networks the radio lists
 (`RADIO_SCAN_MAX`) and the end. A result is queued only while two places are
@@ -861,25 +881,92 @@ library and the radio's list (more than `RADIO_SCAN_MAX`) or in the queue.
 The serving thread (`src/main.saw`) runs at `Normal`, with the main thread
 parked in its join. Its Waiter has the connection's outlet, the held
 `WaitEvent` (so a client that gives it up is seen) and an Event the scan's end
-signals: the event queue's `WIFI_EVENT_SCAN_DONE` post calls a hook
-(`radio_event_set_scan_notify`) on the posting thread, outside the queue's
+signals: the event queue's `WIFI_EVENT_SCAN_DONE`, `WIFI_EVENT_STA_CONNECTED`
+and `WIFI_EVENT_STA_DISCONNECTED` posts call a hook
+(`radio_event_set_notify`) on the posting thread, outside the queue's
 section, which signals it. The thread then drains the queue
-(`radio_serve_poll`), reads the library's records (`radio_serve_collect`, which
-lists at most `RADIO_SCAN_MAX`) and gives each to the core, then the end. An
-event posted to a full queue is lost, as in B4, and a lost `SCAN_DONE` would
-leave a scan unfinished; nothing in a scan posts enough events to fill it.
+(`radio_serve_poll`); if a scan ended it reads the library's records
+(`radio_serve_collect`, which lists at most `RADIO_SCAN_MAX`) and gives each to
+the core, then the end; and each join outcome the drain kept
+(`radio_serve_link_event`, a ring of eight) goes to the core as `joined` (the
+BSSID and channel from `wifi_event_sta_connected_t`) or `left` (the reason code
+of `wifi_event_sta_disconnected_t`, mapped to a `DisconnectReason` by
+`wlanserve.reason_from_code`). An event posted to a full queue is lost, as in
+B4, and a lost `SCAN_DONE` would leave a scan unfinished; nothing in a scan or
+a join posts enough events to fill it.
+
+**Joining** (`radio_wifi_connect`, `wifi.c`). `Connect` is
+`esp_wifi_set_config(WIFI_IF_STA, ...)` and then `esp_wifi_connect`
+(`esp_wifi_connect_internal`, as `esp_wifi_connect`, which the supplicant's
+reconnect also names, already is). The station configuration is
+`wifi_sta_config_t` as ESP-IDF v5.4.1 lays it out
+(`components/esp_wifi/include/esp_wifi_types_generic.h:533-565`, held by static
+asserts on its offsets): the SSID and the key as given (a 64-digit key is the
+library's pre-shared form), the weakest authentication mode WPA2-PSK
+(`threshold.authmode`, :357-362; `WIFI_AUTH_OPEN` for an `Open` join) and
+Protected Management Frames advertised capable and not required (`pmf_cfg`,
+:483-486), which are the values of ESP-IDF's station example
+(`examples/wifi/getting_started/station`), and every other field zero: a fast
+scan sorted by signal, no BSSID or channel pinned, no SAE. The library's NVS is
+off (`nvs_enable` 0), so the configuration is not stored. The 4-way handshake
+runs in the supplicant (`supplicant/`); a stub it reaches stops the radio by
+its name. `esp_wifi_disconnect` (`wifi_init.c`) is `Disconnect`'s
+`esp_wifi_disconnect_internal`, and the RSSI of `Status` is
+`esp_wifi_sta_get_ap_info`.
+
+**What reaches a log line.** The radio's own lines are `radio: wlan connect`,
+`radio: wlan connected channel C`, `radio: wlan disconnected reason N` and the
+library calls' names with their answers (`radio: wifi: esp_wifi_set_config ->
+0`): never an SSID, a BSSID or a key. The event queue's line for the three
+events that begin with the SSID (`STA_CONNECTED`, `STA_DISCONNECTED`,
+`STA_AUTHMODE_CHANGE`) leaves their data out (`data=`). The key crosses the
+connection once (`wlanproto`): the manager wipes the body it sent it in, the
+radio's `radio_wifi_connect` wipes its configuration and the buffer the key
+was copied to in `main.saw` (`radio_join`) as soon as the library has the
+configuration, whatever the answer, and the supplicant's debug output is off
+(`supplicant/`). The copies that remain are the ones the protocol's module
+doc lists, among them the `Frame` and the `WlanRequest` the serving thread
+decodes; the serving thread zeroes the `Frame` and the decoded request
+(`Frame.wipe`, `wipe_request`) once a request is served. The Wi-Fi library's
+own lines are another matter: a line whose format names a network or prints
+an address is logged as its format and `(arguments withheld)`. The rule is
+`src/logfilter.h`: the words `ssid` and `bssid` in any case, `connected with`,
+and six hex conversions in a row (`%02x:%02x:%02x:%02x:%02x:%02x`, `MACSTR`'s
+expansion, in any spelling of the separator up to four characters). The link
+check (`tools/radiolink.py`, check 9) compiles that header for the host and
+runs every format the pinned archives hold that prints an address through it,
+so the rule it holds them to is the code the radio runs, and an archive that
+adds one the rule misses fails the gate. The library may name a network in a
+line that matches none of these, so a capture of a join is read before it is
+shared.
 
 The stall report watches the bring-up and Wi-Fi's start and stop, and is stopped
 while the radio serves: a radio that waits for a manager is not stalled. A scan
 the library never finishes leaves the manager's `WaitEvent` held.
 
 `tests/wlan-manager` is a client that scans and prints counts (`wlan: scan
-done: N networks`, `wlan: channel C: M`), and `tests/images/radio_wlan_s3.toml`
-is the image: the radio first, the manager clamped below the radio's bands, as
-the declaration requires. Root starts the manager only once the radio lets it
-run, and ending the manager ends the machine. The case `radio_wlan` runs it
-under the emulator, which has no radio, to the PHY's calibration, as
-`radio_scan` does; it holds that the radio took its connection. The serving is
-held by `tests/radio-phy`'s `wifi serve` group (the C half over stand-ins for
-the libraries) and `drivers/wlanserve`'s tests. `--emit-flash radio_wlan --out
-FILE` writes the board image.
+done: N networks`, `wlan: channel C: M`) and then joins the network its build
+input `wificred` names, if the build had one: `Connect`, a `WaitEvent` for
+`Connected` or `Disconnected`, `wlan: connected, channel C, rssi R` (the
+channel and RSSI of `Status`), `Disconnect` and a `WaitEvent` for
+`Disconnected(Requested)`. With the stub it says `wlan: no credentials, scan
+only`. It never prints a name, an address or the key, and waits on the radio's
+events alone. The manager declares `wificred`
+(`tests/wlan-manager/process.toml`, `env = { wificred = "wifi" }`); the radio
+declares it too, since its first line (`radio: credentials stub` or
+`configured`) reads whether the build had one, and an image gives the radio's
+the stub. `tests/images/radio_wlan_s3.toml` is the image: the radio first, the
+manager clamped below the radio's bands, as the declaration requires. Root
+starts the manager only once the radio lets it run, and ending the manager ends
+the machine. The case `radio_wlan` runs it under the emulator, which has no
+radio, to the PHY's calibration, as `radio_scan` does; it holds that the radio
+took its connection. The serving is held by `tests/radio-phy`'s `wifi serve`
+group (the C half over stand-ins for the libraries) and `drivers/wlanserve`'s
+tests. `--emit-flash radio_wlan --out FILE` writes the board image.
+`tests/images/radio_wlan_join_s3.toml` is the same image with the manager's
+`wificred` set to `env`, so a build whose environment holds `SAWOS_WIFI_SSID`
+and `SAWOS_WIFI_PASSPHRASE` has the manager join that network, and the case
+`radio_wlan_join` (which builds it with neither, as the gate does) holds that it
+links and runs as far as `radio_wlan` does. `tests/radio-phy`'s `wifi serve`
+group holds the join's C half: the configuration the library is given, the key
+wiped, the events and their lines, and the library lines that are withheld.

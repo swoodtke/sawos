@@ -28,6 +28,9 @@
 #define RADIO_WIFI_EVENT_SCAN_DONE 1
 #define RADIO_WIFI_EVENT_STA_START 2
 #define RADIO_WIFI_EVENT_STA_STOP 3
+#define RADIO_WIFI_EVENT_STA_CONNECTED 4
+#define RADIO_WIFI_EVENT_STA_DISCONNECTED 5
+#define RADIO_WIFI_EVENT_STA_AUTHMODE_CHANGE 6
 #define RADIO_WIFI_EVENT_MAX 46
 
 struct radio_event {
@@ -49,10 +52,11 @@ int32_t radio_wifi_event_post(const char *base, int32_t id, void *data,
                               size_t size, uint32_t ticks);
 
 // Have `notify` called, on the posting thread and outside the queue's section,
-// after each `WIFI_EVENT_SCAN_DONE` is queued (NULL for none). The radio's
-// serving loop parks on a kernel object, not on the drain's semaphore, and
-// this is how a scan's end reaches it.
-void radio_event_set_scan_notify(void (*notify)(void));
+// after each `WIFI_EVENT_SCAN_DONE`, `WIFI_EVENT_STA_CONNECTED` and
+// `WIFI_EVENT_STA_DISCONNECTED` is queued (NULL for none). The radio's serving
+// loop parks on a kernel object, not on the drain's semaphore, and this is how
+// a scan's end and a join's outcome reach it.
+void radio_event_set_notify(void (*notify)(void));
 
 // Take the oldest event: 1 and `*out` written, or 0 when none is waiting.
 int radio_event_take(struct radio_event *out);
@@ -83,8 +87,24 @@ const char *radio_event_name(const struct radio_event *event);
 int radio_event_scan_done(const struct radio_event *event, uint32_t *status,
                           uint32_t *number);
 
+// `WIFI_EVENT_STA_CONNECTED`'s data, `wifi_event_sta_connected_t`: the SSID
+// and its length, the BSSID and the channel (esp_wifi_types_generic.h:
+// 1052-1060). 1 and the BSSID (6 bytes) and the channel written when `event`
+// is a Wi-Fi connected event that kept its data through the channel, else 0.
+int radio_event_sta_connected(const struct radio_event *event, uint8_t *bssid,
+                              uint8_t *channel);
+
+// `WIFI_EVENT_STA_DISCONNECTED`'s data, `wifi_event_sta_disconnected_t`
+// (esp_wifi_types_generic.h:1063-1069): 1 and the reason code written when
+// `event` is a Wi-Fi disconnected event that kept its data through the reason,
+// else 0.
+int radio_event_sta_disconnected(const struct radio_event *event,
+                                 uint32_t *reason);
+
 // Write one line for `event`: its name, id, size and, up to eight bytes, its
-// data in hex.
+// data in hex. The data of the events that name a network (connected,
+// disconnected and the authentication mode's change, which begin with the
+// SSID) is left out: a line never carries a network's name or address.
 void radio_event_log(const struct radio_event *event);
 
 // Log the counts: `radio: events: posted N, dropped N, truncated N`.

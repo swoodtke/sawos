@@ -1,9 +1,9 @@
 // The statuses a request is answered when it is no request the radio serves:
 // BadOp and BadArg from the wire, in the protocol's order, and Unsupported
-// for a Connect that decodes and for a Disconnect. None of them reaches the
+// for a Connect of an auth the station does not join. None of them reaches the
 // radio or the queue.
 
-import wlanproto.{BODY_BYTES, Frame, Key, Ssid, WlanAuth, WlanBody, WlanStatus}
+import wlanproto.{BODY_BYTES, Frame, Key, Ssid, WlanAuth, WlanBody, WlanState, WlanStatus}
 import wlanserve.bench.{Bench}
 
 func check(ok: Bool, what: String) {
@@ -46,15 +46,20 @@ func wire() {
 }
 
 func connects() {
+    // An auth the station does not join is Unsupported, whatever the key, and
+    // never reaches the radio.
     var b = Bench<8>.working()
     let ssid = try! Ssid(text: "lab")
-    let open = b.post(connect(&ssid, WlanAuth.Open, &Key.none()))
-    let psk = b.post(connect(&ssid, WlanAuth.Wpa2Psk, &try! Key(text: "passphrase")))
     let wep = b.post(connect(&ssid, WlanAuth.Wep, &Key.none()))
+    let sae = b.post(connect(&ssid, WlanAuth.Wpa3Sae, &try! Key(text: "passphrase")))
+    let enterprise = b.post(connect(&ssid, WlanAuth.Enterprise, &Key.none()))
     b.pump()
-    check(b.status_only(open, WlanStatus.Unsupported), "an Open Connect is Unsupported")
-    check(b.status_only(psk, WlanStatus.Unsupported), "a Wpa2Psk Connect is Unsupported")
     check(b.status_only(wep, WlanStatus.Unsupported), "a Wep Connect is Unsupported")
+    check(b.status_only(sae, WlanStatus.Unsupported), "a Wpa3Sae Connect is Unsupported")
+    check(b.status_only(enterprise, WlanStatus.Unsupported), "an Enterprise Connect is Unsupported")
+    check(b.radio.joins_asked == 0, "none reaches the radio")
+    check(b.core.state() == WlanState.Idle, "and the station stays idle")
+    check(b.core.queued() == 0, "and queues nothing")
 
     // What does not decode is answered what its refusal says, not Unsupported.
     var no_ssid = WlanBody.empty()
@@ -74,18 +79,12 @@ func connects() {
     check(b.status_only(short_key, WlanStatus.BadArg), "a passphrase of 5 bytes is BadArg")
     check(b.status_only(open_key, WlanStatus.BadArg), "a key on an Open network is BadArg")
     check(b.status_only(short_message, WlanStatus.BadOp), "a Connect of one byte is BadOp")
-}
-
-func disconnects() {
-    var b = Bench<8>.working()
-    let d = b.post_disconnect()
-    b.pump()
-    check(b.status_only(d, WlanStatus.Unsupported), "a Disconnect is Unsupported")
-    check(b.core.queued() == 0, "and queues no Disconnected event")
+    check(b.radio.joins_asked == 0, "no refused Connect reaches the radio")
+    check(b.core.state() == WlanState.Idle, "and none starts a join")
+    check(b.core.queued() == 0, "or queues an event")
 }
 
 func main() {
     wire()
     connects()
-    disconnects()
 }

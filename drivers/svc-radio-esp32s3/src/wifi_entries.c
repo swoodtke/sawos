@@ -34,6 +34,7 @@
 
 #include "adapter.h"
 #include "format.h"
+#include "logfilter.h"
 #include "rtos.h"
 
 // ---- Entries --------------------------------------------------------------
@@ -156,10 +157,40 @@ static uint32_t strip_escapes(char *text, uint32_t length) {
     return kept;
 }
 
+// The line of such a format: its own text without its closing newlines, and
+// no arguments. Answers the length written, as `snprintf` does for one that
+// fits.
+static int withheld(char *text, uint32_t size, const char *format) {
+    static const char tail[] = " (arguments withheld)";
+    uint32_t n = 0;
+    while (format[n] != '\0') {
+        n = n + 1;
+    }
+    while (n != 0 && (format[n - 1] == '\n' || format[n - 1] == '\r')) {
+        n = n - 1;
+    }
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < n && at + 1 < size; i = i + 1) {
+        text[at] = format[i];
+        at = at + 1;
+    }
+    for (uint32_t i = 0; i < sizeof tail - 1 && at + 1 < size; i = i + 1) {
+        text[at] = tail[i];
+        at = at + 1;
+    }
+    text[at] = '\0';
+    return (int)at;
+}
+
 // What `esp_log_write` prints: the library's own formatted line, whole.
 static void log_line(const char *format, va_list args) {
     char text[200];
-    int n = radio_vsnprintf(text, sizeof text, format, args);
+    int n;
+    if (radio_log_names_a_network(format)) {
+        n = withheld(text, sizeof text, format);
+    } else {
+        n = radio_vsnprintf(text, sizeof text, format, args);
+    }
     if (n >= (int)sizeof text) {
         n = (int)sizeof text - 1;
     }
@@ -212,7 +243,9 @@ uint32_t radio_wifi_log_timestamp(void) {
 // calibration's log is not lost to a ring that never gets a turn.
 int radio_lib_printf(const char *tag, const char *format, va_list args) {
     char text[80];
-    int len = radio_vsnprintf(text, sizeof text - 1, format, args);
+    int len = radio_log_names_a_network(format)
+                  ? withheld(text, sizeof text - 1, format)
+                  : radio_vsnprintf(text, sizeof text - 1, format, args);
     text[sizeof text - 1] = '\0';
     int kept = len < (int)sizeof text - 1 ? len : (int)sizeof text - 2;
     int i;

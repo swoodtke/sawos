@@ -1,0 +1,402 @@
+// A join: Connect for Open && Wpa2Psk, the station's states && what Status
+// names in each, the radio's word on how it went (Connected, Disconnected and
+// its reasons), Disconnect from each state, && every Busy.
+
+import wlanproto.{DisconnectReason, Frame, Key, Ssid, WlanAuth, WlanBody, WlanEvent,
+                  WlanState, WlanStatus, status_reply}
+import wlanserve.bench.{Bench, sample}
+import wlanserve.fake.{FakeRadio}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+static AP: [UInt8; 6] = [2, 0, 0, 0, 0, 9]
+static AP2: [UInt8; 6] = [2, 0, 0, 0, 0, 10]
+
+func name() -> Ssid {
+    try! Ssid(text: "lab")
+}
+
+func phrase() -> Key {
+    try! Key(text: "passphrase")
+}
+
+func state_of(b: &var Bench<8>) -> WlanState {
+    let id = b.post_status()
+    b.pump()
+    let reply = b.reply(id)
+    let st = try! status_reply(&reply)
+    st.state
+}
+
+func accepted() {
+    var b = Bench<8>.working()
+    let open = b.post_connect(&name(), WlanAuth.Open, &Key.none())
+    b.pump()
+    check(b.status_only(open, WlanStatus.Ok), "an Open Connect is Ok")
+    check(b.radio.joins_started == 1, "the radio started the join")
+    check(b.radio.join_ssid == name(), "it was given the SSID")
+    check(b.radio.join_auth == WlanAuth.Open, "and the auth")
+    check(b.radio.join_key.len() == 0, "and no key")
+    check(b.core.state() == WlanState.Joining, "the station is joining")
+    check(b.core.queued() == 0, "a join that has not ended queues nothing")
+
+    var c = Bench<8>.working()
+    let psk = c.post_connect(&name(), WlanAuth.Wpa2Psk, &phrase())
+    c.pump()
+    check(c.status_only(psk, WlanStatus.Ok), "a Wpa2Psk Connect is Ok")
+    check(c.radio.join_auth == WlanAuth.Wpa2Psk, "the radio was given Wpa2Psk")
+    check(c.radio.join_key == phrase(), "and the key, once")
+    check(c.core.state() == WlanState.Joining, "the station is joining")
+}
+
+func connected_and_status() {
+    var b = Bench<8>.working()
+    b.radio.signal = -61
+    let c = b.post_connect(&name(), WlanAuth.Wpa2Psk, &phrase())
+    b.pump()
+    let joining = b.post_status()
+    b.pump()
+    let r0 = b.reply(joining)
+    let during = try! status_reply(&r0)
+    check(during.state == WlanState.Joining, "Status says Joining")
+    check(during.ssid == name(), "and names the SSID being joined")
+    check(during.bssid == [0; 6] && during.channel == 0 && during.rssi == 0,
+          "and no BSSID, channel or RSSI yet")
+
+    // The wait is held until the join ends, then answered the event.
+    let w = b.post_wait()
+    b.pump()
+    check(not b.answered(w), "a WaitEvent waits for the join")
+    b.radio_joined(AP, 6)
+    check(b.core.state() == WlanState.Joined, "the station is joined")
+    check(b.event_of(w) == WlanEvent.Connected(AP, 6), "Connected carries the BSSID && channel")
+
+    let after = b.post_status()
+    b.pump()
+    let r1 = b.reply(after)
+    let joined = try! status_reply(&r1)
+    check(joined.state == WlanState.Joined, "Status says Joined")
+    check(joined.bssid == AP, "with the BSSID")
+    check(joined.channel == 6, "the channel")
+    check(joined.rssi == -61, "the radio's RSSI")
+    check(joined.ssid == name(), "and the SSID")
+    check(b.status_only(c, WlanStatus.Ok), "the Connect was Ok")
+
+    b.radio.signal = -70
+    let again = b.post_status()
+    b.pump()
+    let r2 = b.reply(again)
+    let moved = try! status_reply(&r2)
+    check(moved.rssi == -70, "the RSSI is read at each Status")
+}
+
+func failed_join() {
+    var b = Bench<8>.working()
+    let _ = b.post_connect(&name(), WlanAuth.Wpa2Psk, &phrase())
+    b.pump()
+    b.radio_left(DisconnectReason.AuthFailed)
+    check(b.core.state() == WlanState.Idle, "a join that failed leaves the station idle")
+    let w = b.post_wait()
+    b.pump()
+    check(b.event_of(w) == WlanEvent.Disconnected(DisconnectReason.AuthFailed),
+          "Disconnected carries the radio's reason")
+    check(b.core.queued() == 0, "and nothing else is queued")
+    let st = b.post_status()
+    b.pump()
+    let reply = b.reply(st)
+    let idle = try! status_reply(&reply)
+    check(idle.state == WlanState.Idle && idle.ssid.len() == 0, "Status names no network")
+
+    // Each reason crosses as itself.
+    var n = Bench<8>.working()
+    let _ = n.post_connect(&name(), WlanAuth.Open, &Key.none())
+    n.pump()
+    n.radio_left(DisconnectReason.NotFound)
+    let wn = n.post_wait()
+    n.pump()
+    check(n.event_of(wn) == WlanEvent.Disconnected(DisconnectReason.NotFound), "NotFound")
+
+    // A station that is idle takes the radio's report of nothing.
+    var i = Bench<8>.working()
+    i.radio_left(DisconnectReason.Lost)
+    i.radio_joined(AP, 1)
+    check(i.core.queued() == 0, "an idle station queues no event the radio reports")
+    check(i.core.state() == WlanState.Idle, "and stays idle")
+}
+
+func lost() {
+    var b = Bench<8>.working()
+    let _ = b.post_connect(&name(), WlanAuth.Open, &Key.none())
+    b.pump()
+    b.radio_joined(AP, 11)
+    b.radio_left(DisconnectReason.Lost)
+    check(b.core.state() == WlanState.Idle, "a network lost leaves the station idle")
+    check(b.core.queued() == 2, "Connected && Disconnected are queued")
+    let w0 = b.post_wait()
+    let w1 = b.post_wait()
+    b.pump()
+    check(b.event_of(w0) == WlanEvent.Connected(AP, 11), "Connected first")
+    check(b.event_of(w1) == WlanEvent.Disconnected(DisconnectReason.Lost), "then Lost")
+    let st = b.post_status()
+    b.pump()
+    let reply = b.reply(st)
+    let idle = try! status_reply(&reply)
+    check(idle.bssid == [0; 6] && idle.channel == 0 && idle.rssi == 0,
+          "the network is forgotten")
+    check(idle.ssid.len() == 0, "and its SSID")
+
+    // A joined station reports Joined once: a second Connected is stale.
+    var d = Bench<8>.working()
+    let _ = d.post_connect(&name(), WlanAuth.Open, &Key.none())
+    d.pump()
+    d.radio_joined(AP, 11)
+    d.radio_joined(AP, 1)
+    check(d.core.queued() == 1, "a second Connected is not queued")
+}
+
+func disconnect() {
+    // Idle: Ok, nothing queued, the radio not asked.
+    var a = Bench<8>.working()
+    let idle = a.post_disconnect()
+    a.pump()
+    check(a.status_only(idle, WlanStatus.Ok), "a Disconnect of an idle station is Ok")
+    check(a.core.queued() == 0, "and queues nothing")
+    check(a.radio.leaves == 0, "and does not reach the radio")
+
+    // Joining.
+    var j = Bench<8>.working()
+    let _ = j.post_connect(&name(), WlanAuth.Wpa2Psk, &phrase())
+    j.pump()
+    let d = j.post_disconnect()
+    j.pump()
+    check(j.status_only(d, WlanStatus.Ok), "a Disconnect while joining is Ok")
+    check(j.radio.leaves == 1, "the radio was told to leave")
+    check(j.core.state() == WlanState.Idle, "the station is idle at once")
+    let w = j.post_wait()
+    j.pump()
+    check(j.event_of(w) == WlanEvent.Disconnected(DisconnectReason.Requested),
+          "Disconnected(Requested) is queued")
+    j.radio_departed()
+    check(j.core.queued() == 0, "the radio's own report of the departure queues nothing")
+
+    // Joined.
+    var k = Bench<8>.working()
+    let _ = k.post_connect(&name(), WlanAuth.Open, &Key.none())
+    k.pump()
+    k.radio_joined(AP, 3)
+    let kd = k.post_disconnect()
+    k.pump()
+    check(k.status_only(kd, WlanStatus.Ok), "a Disconnect while joined is Ok")
+    check(k.radio.leaves == 1, "the radio was told to leave")
+    check(k.core.state() == WlanState.Idle, "the station is idle")
+    check(k.core.queued() == 2, "Connected && Disconnected(Requested) are queued")
+    let w0 = k.post_wait()
+    let w1 = k.post_wait()
+    k.pump()
+    check(k.event_of(w0) == WlanEvent.Connected(AP, 3), "Connected first")
+    check(k.event_of(w1) == WlanEvent.Disconnected(DisconnectReason.Requested), "then Requested")
+
+    // A join can follow.
+    let again = k.post_connect(&name(), WlanAuth.Open, &Key.none())
+    k.pump()
+    check(k.status_only(again, WlanStatus.Ok), "a Connect after a Disconnect is Ok")
+    check(k.radio.joins_started == 2, "and starts a second join")
+
+    // The Disconnect does not echo twice.
+    var e = Bench<8>.working()
+    let _ = e.post_connect(&name(), WlanAuth.Open, &Key.none())
+    e.pump()
+    e.radio_joined(AP, 3)
+    let d1 = e.post_disconnect()
+    let d2 = e.post_disconnect()
+    e.pump()
+    check(e.status_only(d1, WlanStatus.Ok) && e.status_only(d2, WlanStatus.Ok), "both are Ok")
+    check(e.radio.leaves == 1, "the radio left once")
+    check(e.core.queued() == 2, "and one Disconnected is queued")
+}
+
+// The library's report of a leave reaches the core after the next join began.
+func late_departure() {
+    var b = Bench<8>.working()
+    let _ = b.post_connect(&name(), WlanAuth.Wpa2Psk, &phrase())
+    b.pump()
+    b.radio_joined(AP, 6)
+    let d = b.post_disconnect()
+    let c = b.post_connect(&name(), WlanAuth.Wpa2Psk, &phrase())
+    b.pump()
+    check(b.status_only(d, WlanStatus.Ok) && b.status_only(c, WlanStatus.Ok),
+          "the Disconnect and the next Connect are Ok")
+    check(b.core.state() == WlanState.Joining, "the second join is under way")
+    b.radio_departed()
+    check(b.core.state() == WlanState.Joining, "the late report does not end it")
+    check(b.core.queued() == 2, "and queues nothing: Connected and Requested only")
+    b.radio_joined(AP2, 11)
+    check(b.core.state() == WlanState.Joined, "the second join is joined")
+    let w0 = b.post_wait()
+    let w1 = b.post_wait()
+    let w2 = b.post_wait()
+    b.pump()
+    check(b.event_of(w0) == WlanEvent.Connected(AP, 6), "the first Connected")
+    check(b.event_of(w1) == WlanEvent.Disconnected(DisconnectReason.Requested), "Requested")
+    check(b.event_of(w2) == WlanEvent.Connected(AP2, 11), "the second Connected")
+
+    // A real failure is not the echo: another reason ends the join, and the
+    // debt stays for the echo.
+    var f = Bench<8>.working()
+    let _ = f.post_connect(&name(), WlanAuth.Open, &Key.none())
+    f.pump()
+    f.radio_joined(AP, 6)
+    let _ = f.post_disconnect()
+    let _ = f.post_connect(&name(), WlanAuth.Open, &Key.none())
+    f.pump()
+    f.radio_left(DisconnectReason.AuthFailed)
+    check(f.core.state() == WlanState.Idle, "a failure of the second join ends it")
+    f.radio_departed()
+    check(f.core.queued() == 3, "and the echo after it queues nothing more")
+
+    // One report pays one leave: the next, with none owed, is a loss.
+    var u = Bench<8>.working()
+    let _ = u.post_connect(&name(), WlanAuth.Open, &Key.none())
+    u.pump()
+    u.radio_joined(AP, 6)
+    let _ = u.post_disconnect()
+    u.pump()
+    u.radio_departed()
+    let _ = u.post_connect(&name(), WlanAuth.Open, &Key.none())
+    u.pump()
+    u.radio_joined(AP2, 1)
+    u.radio_departed()
+    check(u.core.state() == WlanState.Idle, "a second report is the network's own leaving")
+
+    // A leave the library never reported is not owed once the next join is
+    // joined: the network's own leaving after it is a loss.
+    var m = Bench<8>.working()
+    let _ = m.post_connect(&name(), WlanAuth.Open, &Key.none())
+    m.pump()
+    let _ = m.post_disconnect()
+    let _ = m.post_connect(&name(), WlanAuth.Open, &Key.none())
+    m.pump()
+    m.radio_joined(AP2, 1)
+    m.radio_departed()
+    check(m.core.state() == WlanState.Idle, "the AP's leave after a join is reported, not swallowed")
+    check(m.core.queued() == 3, "Requested, Connected and Disconnected are queued")
+
+    // With no leave owed, a network's own ASSOC_LEAVE is a loss.
+    var g = Bench<8>.working()
+    let _ = g.post_connect(&name(), WlanAuth.Open, &Key.none())
+    g.pump()
+    g.radio_joined(AP, 6)
+    g.radio_departed()
+    check(g.core.state() == WlanState.Idle, "an unrequested leave ends the join")
+    let gw0 = g.post_wait()
+    let gw1 = g.post_wait()
+    g.pump()
+    check(g.event_of(gw1) == WlanEvent.Disconnected(DisconnectReason.Lost), "as Lost")
+    check(g.answered(gw0), "after Connected")
+}
+
+func busy() {
+    var b = Bench<8>.working()
+    let first = b.post_connect(&name(), WlanAuth.Open, &Key.none())
+    let second = b.post_connect(&name(), WlanAuth.Wpa2Psk, &phrase())
+    let scan = b.post_scan()
+    b.pump()
+    check(b.status_only(first, WlanStatus.Ok), "the first Connect is Ok")
+    check(b.status_only(second, WlanStatus.Busy), "a Connect while joining is Busy")
+    check(b.status_only(scan, WlanStatus.Busy), "a Scan while joining is Busy")
+    check(b.radio.joins_asked == 1 && b.radio.asked == 0, "neither reaches the radio")
+
+    b.radio_joined(AP, 2)
+    let third = b.post_connect(&name(), WlanAuth.Open, &Key.none())
+    let scan2 = b.post_scan()
+    b.pump()
+    check(b.status_only(third, WlanStatus.Busy), "a Connect while joined is Busy")
+    check(b.status_only(scan2, WlanStatus.Busy), "a Scan while joined is Busy")
+    check(b.radio.joins_asked == 1 && b.radio.asked == 0, "neither reaches the radio")
+    check(b.core.state() == WlanState.Joined, "the join is undisturbed")
+
+    // While a scan runs.
+    var s = Bench<8>.working()
+    let _ = s.post_scan()
+    let c = s.post_connect(&name(), WlanAuth.Open, &Key.none())
+    s.pump()
+    check(s.status_only(c, WlanStatus.Busy), "a Connect while scanning is Busy")
+    check(s.radio.joins_asked == 0, "and does not reach the radio")
+    check(s.core.state() == WlanState.Scanning, "the scan goes on")
+    s.radio_done(0)
+    let c2 = s.post_connect(&name(), WlanAuth.Open, &Key.none())
+    s.pump()
+    check(s.status_only(c2, WlanStatus.Ok), "a Connect after the scan ends is Ok")
+
+    // The radio refuses.
+    var r = Bench<8>.working()
+    r.radio.refuses_join = true
+    let refused = r.post_connect(&name(), WlanAuth.Open, &Key.none())
+    r.pump()
+    check(r.status_only(refused, WlanStatus.Busy), "a join the radio cannot start is Busy")
+    check(r.radio.joins_asked == 1 && r.radio.joins_started == 0, "it was asked, && did not")
+    check(r.core.state() == WlanState.Idle, "the station is idle")
+    r.radio.refuses_join = false
+    let later = r.post_connect(&name(), WlanAuth.Open, &Key.none())
+    r.pump()
+    check(r.status_only(later, WlanStatus.Ok), "a later Connect starts")
+
+    // No room for the join's two events.
+    var q = Bench<4>.working()
+    let _ = q.post_scan()
+    q.pump()
+    q.radio_result(sample(1, -40))
+    q.radio_done(1)
+    check(q.core.queued() == 2, "two events wait in a queue of four")
+    let fits = q.post_connect(&name(), WlanAuth.Open, &Key.none())
+    q.pump()
+    check(q.status_only(fits, WlanStatus.Ok), "a Connect with room for two events is Ok")
+    var f = Bench<4>.working()
+    let _ = f.post_scan()
+    f.pump()
+    f.radio_result(sample(1, -40))
+    f.radio_done(1)
+    let w = f.post_wait()
+    f.pump()
+    check(f.core.queued() == 1, "one event waits")
+    let _ = f.post_scan()
+    f.pump()
+    f.radio_result(sample(2, -40))
+    f.radio_done(1)
+    check(f.core.queued() == 3, "three events wait in a queue of four")
+    let full = f.post_connect(&name(), WlanAuth.Open, &Key.none())
+    f.pump()
+    check(f.status_only(full, WlanStatus.Busy), "a Connect with room for one event is Busy")
+    check(f.radio.joins_asked == 0, "and does not reach the radio")
+    check(f.core.state() == WlanState.Idle, "the station is idle")
+    check(f.answered(w), "the earlier wait was answered")
+}
+
+func scan_after_join() {
+    var b = Bench<8>.working()
+    let _ = b.post_connect(&name(), WlanAuth.Open, &Key.none())
+    b.pump()
+    b.radio_left(DisconnectReason.NotFound)
+    let s = b.post_scan()
+    b.pump()
+    check(b.status_only(s, WlanStatus.Ok), "a Scan after a failed join is Ok")
+    check(b.core.state() == WlanState.Scanning, "the station is scanning")
+    let join_state = state_of(&var b)
+    check(join_state == WlanState.Scanning, "Status says Scanning")
+}
+
+func main() {
+    accepted()
+    connected_and_status()
+    failed_join()
+    lost()
+    disconnect()
+    busy()
+    late_departure()
+    scan_after_join()
+}

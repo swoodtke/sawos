@@ -46,6 +46,7 @@ which the mutants of the runner's cases use to link a modified input set;
 
 import os
 import re
+import shutil
 import struct
 import subprocess
 import tomllib
@@ -138,7 +139,7 @@ class Inputs:
                  scratch, bindir, provide_overrides, entries, floor,
                  elf=None, limits=(0, 0), elf_patch=None, tables_c=None,
                  table_patch=None, pin_root=None, linked=None, fold=None,
-                 supplicant=None):
+                 supplicant=None, log_flags=(), log_formats=()):
         self.package = package
         self.script = script
         self.objects = list(objects)
@@ -158,6 +159,8 @@ class Inputs:
         self.linked = linked
         self.fold = fold
         self.supplicant = supplicant
+        self.log_flags = list(log_flags)
+        self.log_formats = list(log_formats)
 
     def copy(self, **changes):
         new = Inputs(self.package, self.script, self.objects, self.archives,
@@ -165,7 +168,8 @@ class Inputs:
                      self.provide_overrides, self.entries, self.floor,
                      self.elf, self.limits, self.elf_patch,
                      self.tables_c, self.table_patch, self.pin_root,
-                     self.linked, self.fold, self.supplicant)
+                     self.linked, self.fold, self.supplicant,
+                     self.log_flags, self.log_formats)
         for key, value in changes.items():
             setattr(new, key, value)
         return new
@@ -867,6 +871,9 @@ def check(inputs):
                 if not real.startswith(home + os.sep):
                     fail(6, f"{path} is linked from outside {home}")
 
+    # 9. The library's log formats that print a MAC address.
+    _check_log_filter(inputs, lines, fail)
+
     # 8. The in-place words.
     if pin is not None:
         try:
@@ -939,6 +946,73 @@ def check(inputs):
                 f"{len(stopped)} stubs; real: "
                 + ", ".join(n[len(prefix):] for n in real))
     return lines, findings
+
+
+# A format that prints a MAC address, as the check reads one off the
+# archives: six hex conversions in a row, at most `MAC_SEPARATOR` characters
+# apart. The radio's rule (`src/logfilter.h`) takes fewer between them, so a
+# format it would miss is a finding.
+MAC_SEPARATOR = 8
+_HEX = rb"%[0-9\-#]*[lhz]*[xX]"
+MAC_FORMAT = re.compile(
+    b"(?:" + _HEX + rb"[^%]{0," + str(MAC_SEPARATOR).encode() + rb"}){5}" + _HEX)
+FORMAT_RUN = re.compile(rb"[\x09\x0a\x0d\x20-\x7e]{6,}")
+
+
+def archive_formats(path):
+    """The runs of printable bytes in the archive at `path` that hold a `%`:
+    the library's format strings, and some text that is none."""
+    with open(path, "rb") as f:
+        data = f.read()
+    return {m.group() for m in FORMAT_RUN.finditer(data) if b"%" in m.group()}
+
+
+def _check_log_filter(inputs, lines, fail):
+    """Check 9: every format in the archives that prints a MAC address is one
+    the radio's log rule withholds the arguments of. The rule is
+    `src/logfilter.h`, compiled for the host and run on each format, so it is
+    the code the radio runs that is held to the archives. `log_flags` change
+    its macros and `log_formats` add formats, for the fixtures."""
+    cc = shutil.which("cc") or shutil.which("clang")
+    header = os.path.join(inputs.package, "src")
+    if cc is None or not os.path.isfile(os.path.join(header, "logfilter.h")):
+        fail(9, "the log filter's rule (src/logfilter.h) cannot be compiled "
+                "for the host")
+        return
+    exe = os.path.join(inputs.scratch, "logfilter")
+    harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "radiolink_logfilter.c")
+    rc, _out, err = run([cc, "-O1", "-I", header, *inputs.log_flags,
+                         harness, "-o", exe])
+    if rc != 0:
+        fail(9, "the log filter's rule does not compile for the host:\n"
+                + _head(err))
+        return
+    formats = set()
+    for path in inputs.archives:
+        if path.endswith(".a"):
+            formats |= archive_formats(path)
+    macs = sorted(f for f in formats if MAC_FORMAT.search(f))
+    macs += [f.encode() for f in inputs.log_formats]
+    if not macs:
+        fail(9, "no archive holds a format that prints a MAC address, which "
+                "the check is about")
+        return
+    proc = subprocess.run([exe], input="".join(f.hex() + "\n" for f in macs),
+                          capture_output=True, text=True)
+    verdicts = proc.stdout.split()
+    if proc.returncode != 0 or len(verdicts) != len(macs):
+        fail(9, "the log filter's rule did not answer")
+        return
+    missed = [f for f, v in zip(macs, verdicts) if v != "1"]
+    if missed:
+        shown = "; ".join(repr(f.decode(errors="replace")[:70])
+                          for f in missed[:5])
+        fail(9, f"{len(missed)} formats print a MAC address and the log "
+                f"filter does not withhold them: {shown}")
+        return
+    lines.append(f"log: {len(macs)} formats that print a MAC address are all "
+                 "withheld")
 
 
 def _head(text, lines=12):

@@ -1,5 +1,6 @@
 // A network manager of the least kind: a `wlanproto` client that asks the radio
-// for a scan and reports what it found, as counts.
+// for a scan and reports what it found, as counts, then joins the network its
+// build input `wificred` names, if the build had one.
 //
 // It prints, in order:
 //
@@ -10,13 +11,29 @@
 //   wlan: R results were not delivered      only when fewer `ScanResult`s
 //                               arrived than N, which is the queue's loss
 //
-// It never prints a network's name or address: a scan hears the neighbours'.
-// It ends with 0 when the scan ended, and with 1 when the radio refused a
-// request or sent a reply that is none.
+// and then, with no credentials in the build (the stub),
+//
+//   wlan: no credentials, scan only
+//
+// or, with them,
+//
+//   wlan: join requested        before the call
+//   wlan: connected, channel C, rssi R      when the station joined, from
+//                               `Status`
+//   wlan: join failed: WHY      when it did not, WHY the protocol's reason
+//   wlan: disconnected          after `Disconnect`, once the radio said
+//                               `Disconnected(Requested)`
+//
+// It never prints a network's name or address, or the key: a scan hears the
+// neighbours', and the join's are the owner's. Every wait is on an event of the
+// radio's, never on time. It ends with 0 when the scan ended and, with
+// credentials, the join went and was left, and with 1 when the radio refused a
+// request, sent a reply that is none, or the join failed.
 
 import sos.{BootSet, PipeInlet, SosStatus}
-import wlanproto.{BODY_BYTES, Frame, WlanBody, WlanError, WlanEvent, WlanOp, empty_reply,
-                  event_reply}
+import wificred
+import wlanproto.{BODY_BYTES, DisconnectReason, Frame, Key, Ssid, WlanAuth, WlanBody, WlanError,
+                  WlanEvent, WlanOp, empty_reply, event_reply, status_reply}
 import sosmain
 
 /// The tag its declaration gives its `wlan` record (`process.toml`).
@@ -31,11 +48,9 @@ enum Failed {
     case Wlan(error: WlanError),
 }
 
-/// A request of `op` alone, answered by the radio.
-func call(inlet: &PipeInlet, op: WlanOp) -> Result<Frame, Failed> {
-    var body = WlanBody.empty()
-    let n = body.bare(op)
-    let reply = try inlet.send(body: &body.bytes, len: n) catch {
+/// A message of `len` bytes of `body`, answered by the radio.
+func send(inlet: &PipeInlet, body: &var WlanBody, len: UInt) -> Result<Frame, Failed> {
+    let reply = try inlet.send(body: &body.bytes, len: len) catch {
         return Failed.Pipe(error)
     }
     let frame = try Frame(len: reply.len, body: reply.bytes) catch {
@@ -43,6 +58,13 @@ func call(inlet: &PipeInlet, op: WlanOp) -> Result<Frame, Failed> {
     }
     let _ = move reply
     return frame
+}
+
+/// A request of `op` alone, answered by the radio.
+func call(inlet: &PipeInlet, op: WlanOp) -> Result<Frame, Failed> {
+    var body = WlanBody.empty()
+    let n = body.bare(op)
+    send(&inlet, &var body, n)
 }
 
 /// The manager's tally of a scan.
@@ -93,6 +115,108 @@ func report(tally: &Tally) {
     }
 }
 
+/// What the join came to.
+enum Joined {
+    /// The station joined: the channel and RSSI `Status` reported.
+    case Yes(channel: UInt8, rssi: Int8),
+    /// It did not, for this reason.
+    case No(reason: DisconnectReason),
+}
+
+/// The reason, as a word the transcript can hold.
+func describe(reason: DisconnectReason) -> String {
+    match reason {
+        case Requested -> "requested",
+        case NotFound -> "not found",
+        case AuthFailed -> "authentication failed",
+        case Lost -> "lost",
+    }
+}
+
+/// Asks to join the network `wificred` names and waits for the radio to say
+/// how it went. The body the key went out in is wiped once the pipe has it,
+/// whatever the answer.
+func join(inlet: &PipeInlet) -> Result<Joined, Failed> {
+    let ssid = try Ssid(text: wificred.ssid()) catch {
+        return Failed.Wlan(WlanError.Malformed(error))
+    }
+    var key = try Key(text: wificred.passphrase()) catch {
+        return Failed.Wlan(WlanError.Malformed(error))
+    }
+    print("wlan: join requested")
+    var body = WlanBody.empty()
+    let n = body.connect(&ssid, WlanAuth.Wpa2Psk, &key)
+    let sent = send(&inlet, &var body, n)
+    body.wipe()
+    key = Key.none()
+    let reply = try sent
+    try empty_reply(&reply) catch { return Failed.Wlan(error) }
+    while {
+        let frame = try call(&inlet, WlanOp.WaitEvent)
+        let event = try event_reply(&frame) catch { return Failed.Wlan(error) }
+        match event {
+            case Connected(_, _) -> {
+                let status_frame = try call(&inlet, WlanOp.Status)
+                let status = try status_reply(&status_frame) catch { return Failed.Wlan(error) }
+                return Joined.Yes(status.channel, status.rssi)
+            },
+            case Disconnected(reason) -> {
+                return Joined.No(reason)
+            },
+            case _ -> {},
+        }
+    }
+}
+
+/// Leaves the network and waits for the radio to say it did.
+func leave(inlet: &PipeInlet) -> Result<Void, Failed> {
+    let reply = try call(&inlet, WlanOp.Disconnect)
+    try empty_reply(&reply) catch { return Failed.Wlan(error) }
+    while {
+        let frame = try call(&inlet, WlanOp.WaitEvent)
+        let event = try event_reply(&frame) catch { return Failed.Wlan(error) }
+        match event {
+            case Disconnected(reason) -> {
+                if reason == DisconnectReason.Requested {
+                    print("wlan: disconnected")
+                    return
+                }
+            },
+            case _ -> {},
+        }
+    }
+}
+
+/// The join, and the leave after it, when the build has credentials.
+func join_and_leave(inlet: &PipeInlet) -> Int {
+    if not wificred.CONFIGURED {
+        print("wlan: no credentials, scan only")
+        return EXIT_OK
+    }
+    let joined = try join(&inlet) catch {
+        match error {
+            case Pipe(status) -> print("wlan: the radio did not answer: {}", status),
+            case Wlan(why) -> print("wlan: the radio's answer: {}", why),
+        }
+        return EXIT_FAILED
+    }
+    match joined {
+        case Yes(channel, rssi) -> print("wlan: connected, channel {}, rssi {}", channel, rssi),
+        case No(reason) -> {
+            print("wlan: join failed: {}", describe(reason))
+            return EXIT_FAILED
+        },
+    }
+    try leave(&inlet) catch {
+        match error {
+            case Pipe(status) -> print("wlan: the radio did not answer: {}", status),
+            case Wlan(why) -> print("wlan: the radio's answer: {}", why),
+        }
+        return EXIT_FAILED
+    }
+    EXIT_OK
+}
+
 func main() -> Int {
     var set = sosmain.take_boot_set()
     guard var record = set.take(TAG_WLAN) else {
@@ -111,5 +235,5 @@ func main() -> Int {
         return EXIT_FAILED
     }
     report(&tally)
-    EXIT_OK
+    join_and_leave(&inlet)
 }

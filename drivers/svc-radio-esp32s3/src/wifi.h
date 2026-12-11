@@ -40,6 +40,26 @@ struct radio_ap_record;
 int radio_wifi_scan_results(struct radio_ap_record *records, uint32_t capacity,
                             uint32_t *found, uint32_t *written);
 
+// Join a network as a station: `esp_wifi_set_config` for the station with the
+// SSID (`ssid_len`, 1 to 32 bytes), the key (`key_len` bytes: none for `auth`
+// 0, a passphrase of 8 to 63 bytes or 64 hex digits for 2) and the weakest
+// authentication mode the network may have (`auth` is `wlanproto`'s
+// `WlanAuth`: 0 is Open, 2 is Wpa2Psk), then `esp_wifi_connect`. How it went is
+// a connected or a disconnected event. The key is wiped from the buffer `key`
+// names and from the radio's own copy before this returns, whatever the
+// answer; no step writes the SSID or the key to the log. 0, or the first
+// answer that was not `ESP_OK`.
+int radio_wifi_connect(const uint8_t *ssid, uint32_t ssid_len, uint32_t auth,
+                       uint8_t *key, uint32_t key_len);
+
+// `esp_wifi_disconnect`: leave the network, or give up the join. 0, or the
+// library's code.
+int radio_wifi_disconnect(void);
+
+// The station's signal strength, in dBm, from `esp_wifi_sta_get_ap_info`: 0
+// and `*rssi` written, or the library's code (the station is not joined).
+int radio_wifi_sta_rssi(int8_t *rssi);
+
 // `esp_wifi_stop` and `esp_wifi_deinit`'s steps: 0, or the first code.
 int radio_wifi_down(void);
 

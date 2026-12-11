@@ -8,8 +8,9 @@
 // The queue's state is guarded by the radio's section, which a post may
 // already be inside; a post gives the drain's semaphore, which makes no trap
 // and does not park (a give is legal in a section, as the libraries' own are).
-// A scan-done event also calls the hook `radio_event_set_scan_notify` set,
-// outside the section, after the event is queued.
+// A scan-done, connected or disconnected event also calls the hook
+// `radio_event_set_notify` set, outside the section, after the event is
+// queued.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -75,11 +76,11 @@ static uint32_t posted;
 static uint32_t dropped;
 static uint32_t truncated;
 static struct radio_sem *wake;
-static void (*scan_notify)(void);
+static void (*notify_hook)(void);
 
-void radio_event_set_scan_notify(void (*notify)(void)) {
+void radio_event_set_notify(void (*notify)(void)) {
     radio_cs_enter();
-    scan_notify = notify;
+    notify_hook = notify;
     radio_cs_leave();
 }
 
@@ -139,8 +140,10 @@ int32_t radio_wifi_event_post(const char *base, int32_t id, void *data,
     head = head + 1;
     posted = posted + 1;
     struct radio_sem *sem = wake;
-    void (*notify)(void) =
-        event->wifi && id == RADIO_WIFI_EVENT_SCAN_DONE ? scan_notify : NULL;
+    int notifies = event->wifi && (id == RADIO_WIFI_EVENT_SCAN_DONE ||
+                                   id == RADIO_WIFI_EVENT_STA_CONNECTED ||
+                                   id == RADIO_WIFI_EVENT_STA_DISCONNECTED);
+    void (*notify)(void) = notifies ? notify_hook : NULL;
     radio_cs_leave();
     if (sem != NULL) {
         radio_sem_give(sem);
@@ -249,9 +252,47 @@ int radio_event_scan_done(const struct radio_event *event, uint32_t *status,
     return 1;
 }
 
+// The events whose data begins with a network's name.
+static int names_a_network(const struct radio_event *event) {
+    return event->wifi && (event->id == RADIO_WIFI_EVENT_STA_CONNECTED ||
+                           event->id == RADIO_WIFI_EVENT_STA_DISCONNECTED ||
+                           event->id == RADIO_WIFI_EVENT_STA_AUTHMODE_CHANGE);
+}
+
+// `wifi_event_sta_connected_t` and `wifi_event_sta_disconnected_t` begin with
+// the SSID (32 bytes) and its length; the BSSID follows, then the channel or
+// the reason (esp_wifi_types_generic.h:1052-1069).
+#define EVENT_BSSID_AT 33u
+#define EVENT_CHANNEL_AT 39u
+#define EVENT_REASON_AT 39u
+
+int radio_event_sta_connected(const struct radio_event *event, uint8_t *bssid,
+                              uint8_t *channel) {
+    if (!event->wifi || event->id != RADIO_WIFI_EVENT_STA_CONNECTED ||
+        event->kept <= EVENT_CHANNEL_AT) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < 6; i = i + 1) {
+        bssid[i] = event->data[EVENT_BSSID_AT + i];
+    }
+    *channel = event->data[EVENT_CHANNEL_AT];
+    return 1;
+}
+
+int radio_event_sta_disconnected(const struct radio_event *event,
+                                 uint32_t *reason) {
+    if (!event->wifi || event->id != RADIO_WIFI_EVENT_STA_DISCONNECTED ||
+        event->kept <= EVENT_REASON_AT) {
+        return 0;
+    }
+    *reason = event->data[EVENT_REASON_AT];
+    return 1;
+}
+
 void radio_event_log(const struct radio_event *event) {
     char hex[24];
-    uint32_t shown = event->kept < 8u ? event->kept : 8u;
+    uint32_t shown = names_a_network(event) ? 0u
+                     : (event->kept < 8u ? event->kept : 8u);
     uint32_t n = 0;
     for (uint32_t i = 0; i < shown; i = i + 1) {
         n = n + (uint32_t)radio_snprintf(hex + n, sizeof hex - n, "%02x",

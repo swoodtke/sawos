@@ -376,7 +376,9 @@ environment` or `PROCESS: input NAME is the stub (SAWOS_WIFI_SSID not set)`:
 never a value, and the values go nowhere else. The gate always builds stubs:
 `_environ` leaves both variables out of every builder, Blade and product-phase
 environment once `main` has made the run the gate (a product's own
-`tools/product.py` run keeps them). A case gives `env` as an input's value and
+`tools/product.py` run keeps them, and so does `--emit-flash`, which builds a
+board image to flash and runs nothing: its image's `env` inputs take the
+variables). A case gives `env` as an input's value and
 sets the variables for its own build alone with `input_env`; `secrets` and
 `wifi_module` hold that build's outputs to the leak rules (`_wifi_leaks`),
 `expect_builder_says` holds the lines the builder printed, and
@@ -497,9 +499,11 @@ the pin and the folded files the link reads, the table members ESP-IDF leaves
 NULL staying NULL, and the in-place words: each `R_XTENSA_32` word of a kept
 member, read off the pinned archives, holds the address GNU ld would put there
 (the symbol, plus the addend, plus the word the object kept in place; a merged
-string by the bytes it points at). Each check has a case that must refuse one
-slip (`radio_link_mutant_*`, over `tests/radio-link/`). The cases boot nothing
-and need the pin's files, so a run without them fails by name.
+string by the bytes it points at), and the log filter: every format in the
+archives that prints a MAC address is withheld by the rule the radio runs
+(`src/logfilter.h`, compiled for the host). Each check has a case that must
+refuse one slip (`radio_link_mutant_*`, over `tests/radio-link/`). The cases
+boot nothing and need the pin's files, so a run without them fails by name.
 
 **The supplicant's tests.** `tests/radio-supp` runs ESP-IDF's supplicant units,
 compiled from the pinned files as the radio compiles them, against the

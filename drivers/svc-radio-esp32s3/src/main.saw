@@ -35,8 +35,9 @@ import sos.{AttachMode, BootSet, Event, Interrupt, IoMemory, OutletLevel, PipeOu
             PipeRequest, Priority, SosStatus, WaitResult, Waiter, PIPE_BODY_BYTES}
 import sosmain
 import wificred
-import wlanproto.{BODY_BYTES, BSSID_BYTES, Frame, Network, Ssid, SSID_BYTES, WlanBody}
-import wlanserve.{Core, Radio, Served, auth_from_mode}
+import wlanproto.{BODY_BYTES, BSSID_BYTES, Frame, Key, Network, Ssid, SSID_BYTES, WlanAuth,
+                  WlanBody}
+import wlanserve.{Core, Radio, Served, auth_from_mode, reason_from_code}
 
 extern "C" {
     func radio_link_keep()
@@ -46,6 +47,11 @@ extern "C" {
     func radio_serve_begin() -> Int32
     func radio_serve_scan_start() -> Int32
     func radio_serve_poll() -> UInt32
+    func radio_serve_connect(ssid: UnsafePointer<UInt8>, ssid_len: UInt32, auth: UInt32,
+                             key: UnsafePointer<UInt8>, key_len: UInt32) -> Int32
+    func radio_serve_disconnect() -> Int32
+    func radio_serve_rssi(rssi: UnsafePointer<Int32>) -> Int32
+    func radio_serve_link_event(out: UnsafePointer<UInt8>) -> UInt32
     func radio_serve_collect() -> Int32
     func radio_serve_found() -> UInt32
     func radio_serve_listed() -> UInt32
@@ -124,12 +130,16 @@ func take_outlet(set: &var BootSet, tag: UInt) -> PipeOutlet? {
 // # The loop
 //
 // The Waiter has the outlet (a level, taken until it would block), the event
-// a scan's end signals (`radio_serve_signal`, called by the posting thread
-// through the event queue's hook), and, while a `WaitEvent` is held, that
-// request, so a client that gives it up is seen. Each wake is one of:
+// a scan's end or a join's outcome signals (`radio_serve_signal`, called by
+// the posting thread through the event queue's hook), and, while a `WaitEvent`
+// is held, that request, so a client that gives it up is seen. Each wake is
+// one of:
 //
-//   scan end    the event queue is drained (`radio_serve_poll`), the results
-//               are read and given to the core, then the end of the scan;
+//   radio event the event queue is drained (`radio_serve_poll`); if a scan
+//               ended, its results are read and given to the core, then the
+//               end of the scan; each outcome of a join the drain kept
+//               (`radio_serve_link_event`) is given to the core, `joined` or
+//               `left` with the reason the library's code maps to;
 //   abandoned   the client dropped the held `WaitEvent`: the obligation goes;
 //   readable    a message is staged, or every inlet is gone, which ends the
 //               loop.
@@ -170,10 +180,42 @@ unsafe static var SCAN_EVENT: UInt = 0
 /// SSID length, SSID.
 static RADIO_NET_BYTES: Int = 42
 
+/// What `radio_serve_link_event` writes: the kind, the BSSID, the channel and
+/// the library's reason code, and the kinds.
+static LINK_EVENT_BYTES: Int = 9
+static LINK_CONNECTED: UInt8 = 1
+static LINK_DISCONNECTED: UInt8 = 2
+
+/// `WIFI_REASON_ASSOC_LEAVE`: the library's report of a leave the radio asked
+/// for with `esp_wifi_disconnect`, which the core owes (`Core.departed`).
+static LEAVE_REPORTED: UInt8 = 8
+
+/// Starts the library's join. The C half wipes the key from the copy this
+/// function made of it, whatever the answer; the SSID is not a secret.
+func radio_join(ssid: &Ssid, auth: WlanAuth, key: &Key) unsafe -> Bool {
+    var name = ssid.bytes()
+    var secret = key.bytes()
+    let code = radio_serve_connect((&var name) as UnsafePointer<UInt8>, ssid.len() as UInt32,
+                                   (auth as UInt8) as UInt32,
+                                   (&var secret) as UnsafePointer<UInt8>, key.len() as UInt32)
+    code == 0
+}
+
+/// The joined network's RSSI, in dBm; zero when the library has none.
+func radio_signal() unsafe -> Int8 {
+    var dbm: Int32 = 0
+    if radio_serve_rssi((&var dbm) as UnsafePointer<Int32>) != 0 {
+        return 0
+    }
+    Int8.from(truncating: dbm)
+}
+
 /// The radio as the core sees it.
 struct WifiRadio {
     /// How many scans the library took.
     started: UInt32,
+    /// How many joins it took.
+    joins: UInt32,
 }
 
 extension WifiRadio: Radio {
@@ -183,6 +225,24 @@ extension WifiRadio: Radio {
         }
         self.started = self.started &+ 1
         true
+    }
+
+    func connect(&var self, ssid: &Ssid, auth: WlanAuth, key: &Key) -> Bool {
+        if not radio_join(&ssid, auth, &key) {
+            return false
+        }
+        self.joins = self.joins &+ 1
+        true
+    }
+
+    func disconnect(&var self) {
+        // The core is idle at once whatever the library says; the step's line
+        // names its answer.
+        let _ = radio_serve_disconnect()
+    }
+
+    func rssi(&var self) -> Int8 {
+        radio_signal()
     }
 }
 
@@ -298,13 +358,45 @@ extension Server {
         }
     }
 
+    /// The radio posted an event: the queue is drained, a scan that ended is
+    /// given to the core and so is each outcome of a join.
+    func radio_events(&var self) unsafe {
+        let ended = radio_serve_poll()
+        if ended != 0 && self.core.scanning() {
+            self.scan_ended()
+        }
+        self.link_events()
+    }
+
+    /// The join's outcomes the drain kept, in order.
+    func link_events(&var self) unsafe {
+        while true {
+            var raw: [UInt8; LINK_EVENT_BYTES] = [0; LINK_EVENT_BYTES]
+            if radio_serve_link_event((&var raw) as UnsafePointer<UInt8>) == 0 {
+                break
+            }
+            if raw[0] == LINK_CONNECTED {
+                var bssid: [UInt8; BSSID_BYTES] = [0; BSSID_BYTES]
+                var i = 0
+                while i < BSSID_BYTES {
+                    bssid[i] = raw[1 + i]
+                    i = i + 1
+                }
+                self.core.joined(bssid, raw[7])
+            } else if raw[0] == LINK_DISCONNECTED {
+                if raw[8] == LEAVE_REPORTED {
+                    self.core.departed()
+                } else {
+                    self.core.left(reason_from_code(raw[8] as UInt32))
+                }
+            }
+        }
+    }
+
     /// The scan ended: its results to the core, then its end. A scan whose
     /// results the library refused is an end with none found, and the C half
     /// has said why.
     func scan_ended(&var self) unsafe {
-        if radio_serve_poll() == 0 || not self.core.scanning() {
-            return
-        }
         self.scans = self.scans &+ 1
         let code = radio_serve_collect()
         let listed = if code == 0 { radio_serve_listed() } else { 0 }
@@ -338,10 +430,14 @@ extension Server {
             let (msg, request) = move taken
             // The bytes are copied out and the message dropped, so whatever
             // handles it carried are released before anything else is done.
-            let frame = try Frame(len: msg.len, body: msg.bytes) catch { return BUG }
+            var frame = try Frame(len: msg.len, body: msg.bytes) catch { return BUG }
             let _ = move msg
             self.served = self.served &+ 1
-            try self.serve(&var s, &frame, move request)
+            let result = self.serve(&var s, &frame, move request)
+            // A `Connect`'s key is in the frame: it does not outlive the
+            // request.
+            frame.wipe()
+            try result
         }
         return
     }
@@ -370,7 +466,7 @@ extension Server {
 
 /// The serving loop, until every inlet is gone.
 func serve_loop(s: &var Shared) unsafe -> Result<Void, SosStatus> {
-    var server = Server(core: Core<QUEUE>.new(), radio: WifiRadio(started: 0),
+    var server = Server(core: Core<QUEUE>.new(), radio: WifiRadio(started: 0, joins: 0),
                         held: None, body: WlanBody.empty(), open: true,
                         served: 0, scans: 0, abandoned: 0)
     // A manager may have posted before the loop began.
@@ -382,7 +478,7 @@ func serve_loop(s: &var Shared) unsafe -> Result<Void, SosStatus> {
         let key = wake.key
         let _ = move wake
         if what == WAKE_SCAN {
-            server.scan_ended()
+            server.radio_events()
         } else if what == WAKE_ABANDONED {
             if key == KEY_HELD {
                 let _ = server.held.take()

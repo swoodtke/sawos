@@ -11,8 +11,9 @@
 //   13  the PHY disabled
 //
 // The serving thread takes the events: `radio_serve_poll` drains the queue
-// when a scan's end signals it. Nothing here prints a network's name or
-// address; a scan's line is a count.
+// when a scan's end or a join's outcome signals it. Nothing here prints a
+// network's name or address, or a key; a scan's line is a count and a join's
+// are its channel and its reason code.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -69,6 +70,32 @@ static struct net nets[RADIO_SCAN_MAX];
 static uint32_t found;
 static uint32_t listed;
 
+// The join's outcomes, in the order the library posted them, until the serving
+// thread takes them (`radio_serve_link_event`): a ring of `LINK_QUEUE`. One
+// thread drains and one takes, never at once, so it needs no section. A full
+// ring loses the newest and says so.
+#define LINK_QUEUE 8u
+
+struct link_event {
+    uint8_t kind;
+    uint8_t bssid[6];
+    uint8_t channel;
+    uint8_t reason;
+};
+
+static struct link_event link_ring[LINK_QUEUE];
+static uint32_t link_head;
+static uint32_t link_tail;
+
+static void link_push(const struct link_event *event) {
+    if (link_head - link_tail == LINK_QUEUE) {
+        radio_logf("radio: wlan: a join's event was lost, the ring is full");
+        return;
+    }
+    link_ring[link_head % LINK_QUEUE] = *event;
+    link_head = link_head + 1;
+}
+
 static void note(const struct radio_event *event) {
     if (!event->wifi) {
         return;
@@ -80,6 +107,22 @@ static void note(const struct radio_event *event) {
     } else if (event->id == RADIO_WIFI_EVENT_SCAN_DONE) {
         scan_done = scan_done + 1;
         radio_event_scan_done(event, &scan_status, &scan_number);
+    } else if (event->id == RADIO_WIFI_EVENT_STA_CONNECTED) {
+        struct link_event joined = {.kind = RADIO_LINK_CONNECTED};
+        if (radio_event_sta_connected(event, joined.bssid, &joined.channel)) {
+            radio_logf("radio: wlan connected channel %u",
+                       (uint32_t)joined.channel);
+            link_push(&joined);
+        }
+    } else if (event->id == RADIO_WIFI_EVENT_STA_DISCONNECTED) {
+        struct link_event left = {.kind = RADIO_LINK_DISCONNECTED};
+        uint32_t reason;
+        if (radio_event_sta_disconnected(event, &reason)) {
+            // The wire's reason is a byte; the library's codes are 1 to 212.
+            left.reason = (uint8_t)reason;
+            radio_logf("radio: wlan disconnected reason %u", reason);
+            link_push(&left);
+        }
     }
 }
 
@@ -120,7 +163,8 @@ static int wait_for(const uint32_t *count, uint64_t timeout_ns) {
     }
 }
 
-// The scan's end reaches the serving thread through Saw's event.
+// The scan's end and a join's outcome reach the serving thread through Saw's
+// event.
 static void notify(void) {
     radio_serve_signal();
 }
@@ -134,6 +178,8 @@ int radio_serve_begin(void) {
     dropped_told = 0;
     found = 0;
     listed = 0;
+    link_head = 0;
+    link_tail = 0;
     up = 0;
 
     radio_watchdog_start();
@@ -153,7 +199,7 @@ int radio_serve_begin(void) {
     // The loop waits for a manager for as long as there is one, which the
     // report would read as a stall.
     radio_watchdog_stop();
-    radio_event_set_scan_notify(notify);
+    radio_event_set_notify(notify);
     radio_stage(BOARD, 8, "serving wlanproto");
     return 0;
 }
@@ -161,6 +207,39 @@ int radio_serve_begin(void) {
 int radio_serve_scan_start(void) {
     scan_done = 0;
     return radio_wifi_scan_start();
+}
+
+int radio_serve_connect(const uint8_t *ssid, uint32_t ssid_len, uint32_t auth,
+                       uint8_t *key, uint32_t key_len) {
+    return radio_wifi_connect(ssid, ssid_len, auth, key, key_len);
+}
+
+int radio_serve_disconnect(void) {
+    return radio_wifi_disconnect();
+}
+
+int radio_serve_rssi(int32_t *rssi) {
+    int8_t dbm = 0;
+    int code = radio_wifi_sta_rssi(&dbm);
+    if (code == 0) {
+        *rssi = dbm;
+    }
+    return code;
+}
+
+uint32_t radio_serve_link_event(uint8_t *out) {
+    if (link_head == link_tail) {
+        return 0;
+    }
+    const struct link_event *event = &link_ring[link_tail % LINK_QUEUE];
+    out[0] = event->kind;
+    for (uint32_t i = 0; i < 6; i = i + 1) {
+        out[1 + i] = event->bssid[i];
+    }
+    out[7] = event->channel;
+    out[8] = event->reason;
+    link_tail = link_tail + 1;
+    return 1;
 }
 
 uint32_t radio_serve_poll(void) {
@@ -241,7 +320,7 @@ uint32_t radio_serve_net(uint32_t index, uint8_t *out) {
 }
 
 int radio_serve_end(int served) {
-    radio_event_set_scan_notify(NULL);
+    radio_event_set_notify(NULL);
     radio_watchdog_start();
     int result = served;
     radio_stage(BOARD, 9, "Wi-Fi stopped");

@@ -79,6 +79,9 @@ extern int esp_wifi_internal_set_log_level(int level);
 extern int esp_wifi_internal_reg_rxcb(int interface, void *callback);
 extern uint8_t esp_wifi_get_user_init_flag_internal(void);
 extern int esp_wifi_connect_internal(void);
+extern int esp_wifi_disconnect_internal(void);
+extern int esp_wifi_set_config(int interface, void *config);
+extern int esp_wifi_sta_get_ap_info(void *record);
 
 // The supplicant (esp_wpa_main.c, crypto_ops.c).
 // `esp_supplicant_init` and the table's parse made safe to call on any
@@ -342,6 +345,153 @@ int radio_wifi_up(void) {
 // disconnect (esp_common.c) and an association both name it.
 int esp_wifi_connect(void) {
     return esp_wifi_connect_internal();
+}
+
+// ---- Joining a network ----------------------------------------------------
+
+// `wifi_sta_config_t` as ESP-IDF v5.4.1 lays it out for the S3
+// (components/esp_wifi/include/esp_wifi_types_generic.h:533-565): the enums are
+// words, a `bool` a byte, and each bit field a word. The fields the radio does
+// not set are zero, which is each one's default: a fast scan sorted by
+// signal, no BSSID or channel pinned, the library's listen interval, no
+// radio-measurement, BSS-transition, MBO, FT, OWE or transition-disable
+// feature, no SAE, no HE option.
+struct radio_scan_threshold {
+    int8_t rssi;
+    uint32_t authmode;
+    uint8_t rssi_5g_adjustment;
+};
+
+struct radio_pmf_config {
+    uint8_t capable;
+    uint8_t required;
+};
+
+struct radio_sta_config {
+    uint8_t ssid[32];
+    uint8_t password[64];
+    uint32_t scan_method;
+    uint8_t bssid_set;
+    uint8_t bssid[6];
+    uint8_t channel;
+    uint16_t listen_interval;
+    uint32_t sort_method;
+    struct radio_scan_threshold threshold; // `wifi_scan_threshold_t` (:357-362)
+    struct radio_pmf_config pmf_cfg;       // `wifi_pmf_config_t` (:483-486)
+    uint32_t feature_bits;
+    uint32_t sae_pwe_h2e;
+    uint32_t sae_pk_mode;
+    uint8_t failure_retry_cnt;
+    uint32_t he_bits;
+    uint8_t sae_h2e_identifier[32];
+};
+
+_Static_assert(offsetof(struct radio_sta_config, password) == 32,
+               "wifi_sta_config_t's password is at 32");
+_Static_assert(offsetof(struct radio_sta_config, scan_method) == 96,
+               "wifi_sta_config_t's scan_method is at 96");
+_Static_assert(offsetof(struct radio_sta_config, bssid_set) == 100,
+               "wifi_sta_config_t's bssid_set is at 100");
+_Static_assert(offsetof(struct radio_sta_config, listen_interval) == 108,
+               "wifi_sta_config_t's listen_interval is at 108");
+_Static_assert(offsetof(struct radio_sta_config, sort_method) == 112,
+               "wifi_sta_config_t's sort_method is at 112");
+_Static_assert(offsetof(struct radio_sta_config, threshold) == 116,
+               "wifi_sta_config_t's threshold is at 116");
+_Static_assert(offsetof(struct radio_scan_threshold, authmode) == 4 &&
+                   sizeof(struct radio_scan_threshold) == 12,
+               "wifi_scan_threshold_t is 12 bytes, its authmode at 4");
+_Static_assert(offsetof(struct radio_sta_config, pmf_cfg) == 128,
+               "wifi_sta_config_t's pmf_cfg is at 128");
+_Static_assert(offsetof(struct radio_sta_config, feature_bits) == 132,
+               "wifi_sta_config_t's first bit field is at 132");
+_Static_assert(offsetof(struct radio_sta_config, failure_retry_cnt) == 144,
+               "wifi_sta_config_t's failure_retry_cnt is at 144");
+_Static_assert(offsetof(struct radio_sta_config, sae_h2e_identifier) == 152,
+               "wifi_sta_config_t's sae_h2e_identifier is at 152");
+_Static_assert(sizeof(struct radio_sta_config) == 184,
+               "wifi_sta_config_t is 184 bytes on the S3");
+
+// `wifi_config_t` is a union of the soft-AP's, the station's and NAN's
+// configurations; the library reads the station's member. The buffer is the
+// station's, with room past it so that a union the library sees as larger
+// reads zeros and not the caller's stack.
+union radio_wifi_config {
+    struct radio_sta_config sta;
+    uint32_t words[64];
+};
+
+// `wifi_auth_mode_t`'s WIFI_AUTH_OPEN and WIFI_AUTH_WPA2_PSK (:82-85), the
+// weakest mode the join accepts, and `WIFI_IF_STA`'s value is `WIFI_IF_STA`
+// above.
+#define WIFI_AUTH_OPEN_VALUE 0u
+#define WIFI_AUTH_WPA2_PSK_VALUE 3u
+
+// `wlanproto`'s `WlanAuth` of the two the station joins.
+#define WLAN_AUTH_OPEN 0u
+#define WLAN_AUTH_WPA2_PSK 2u
+
+// Stores that stay: a plain store into memory that is never read again is
+// one the compiler may drop.
+static void wipe(volatile uint8_t *at, uint32_t length) {
+    for (uint32_t i = 0; i < length; i = i + 1) {
+        at[i] = 0;
+    }
+}
+
+// The station's configuration for a join, as the station example of ESP-IDF
+// v5.4.1 (examples/wifi/getting_started/station/main/station_example_main.c)
+// sets it: the weakest authentication mode the network may have is WPA2-PSK,
+// and Protected Management Frames are advertised as capable and not required.
+// An open join states `WIFI_AUTH_OPEN`, as no key is then given. The SSID is
+// the config's own bytes and the key the password's, a 64-digit hex key being
+// the library's pre-shared key form.
+int radio_wifi_connect(const uint8_t *ssid, uint32_t ssid_len, uint32_t auth,
+                       uint8_t *key, uint32_t key_len) {
+    union radio_wifi_config config;
+    wipe((volatile uint8_t *)&config, sizeof config);
+    int code = 0x102; // ESP_ERR_INVALID_ARG
+    if (ssid_len >= 1 && ssid_len <= sizeof config.sta.ssid &&
+        key_len <= sizeof config.sta.password &&
+        (auth == WLAN_AUTH_OPEN || auth == WLAN_AUTH_WPA2_PSK)) {
+        for (uint32_t i = 0; i < ssid_len; i = i + 1) {
+            config.sta.ssid[i] = ssid[i];
+        }
+        for (uint32_t i = 0; i < key_len; i = i + 1) {
+            config.sta.password[i] = key[i];
+        }
+        config.sta.threshold.authmode = auth == WLAN_AUTH_OPEN
+                                            ? WIFI_AUTH_OPEN_VALUE
+                                            : WIFI_AUTH_WPA2_PSK_VALUE;
+        config.sta.pmf_cfg.capable = 1;
+        config.sta.pmf_cfg.required = 0;
+        radio_logf("radio: wlan connect");
+        code = step("esp_wifi_set_config",
+                    esp_wifi_set_config(WIFI_IF_STA, &config));
+    }
+    // The library copied what it keeps; ours and the caller's are done with.
+    wipe((volatile uint8_t *)&config, sizeof config);
+    wipe((volatile uint8_t *)key, key_len);
+    if (code != 0) {
+        return code;
+    }
+    return step("esp_wifi_connect", esp_wifi_connect());
+}
+
+// `esp_wifi_disconnect` (wifi_init.c): without the roaming application, which
+// is off, it is `esp_wifi_disconnect_internal`, as `esp_wifi_connect` is
+// `esp_wifi_connect_internal`.
+int radio_wifi_disconnect(void) {
+    return step("esp_wifi_disconnect", esp_wifi_disconnect_internal());
+}
+
+int radio_wifi_sta_rssi(int8_t *rssi) {
+    struct radio_ap_record record;
+    int code = esp_wifi_sta_get_ap_info(&record);
+    if (code == 0) {
+        *rssi = record.rssi;
+    }
+    return code;
 }
 
 int radio_wifi_scan_start(void) {

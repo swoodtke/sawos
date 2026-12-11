@@ -16,6 +16,8 @@
 //!         Held    keep the obligation
 //! when the radio found a network:  core.scan_result(network)
 //! when the radio's scan ended:     core.scan_done(found)
+//! when the radio's join succeeded: core.joined(bssid, channel)
+//! when the station left, or the join failed:  core.left(reason)
 //! after either, and after a request:
 //!     while let a = core.next_answer(body):
 //!         reply with body[0..a.len] to the held obligation; if it does not
@@ -31,14 +33,40 @@
 //!
 //!   - `Scan` is `Ok` when the radio started a scan, and `Busy` when one is
 //!     under way, when the queue has no room for a result and the `ScanDone`
-//!     behind it, or when the radio refused to start one.
+//!     behind it, when the radio refused to start one, or while the station
+//!     is joining or joined: a join and a scan never overlap, so a join's
+//!     events always find room.
 //!   - `WaitEvent` is answered at once with the oldest queued event, held
 //!     when there is none, and `Busy` when one is already held.
-//!   - `Status` is `Scanning` while a scan runs and `Idle` otherwise, with no
-//!     network named: the station joins none yet.
-//!   - `Connect` and `Disconnect` are `Unsupported`: a `Connect` that decodes
-//!     is refused whatever its auth, and one that does not decode is
-//!     answered the status its refusal names.
+//!   - `Connect` is `Unsupported` for an auth the station does not join
+//!     (`WlanAuth.joinable`), `Busy` while a scan runs or the station is
+//!     joining or joined (a `Disconnect` frees it), when the queue has no room
+//!     for the join's two events and when the radio refused to start the
+//!     join, and `Ok` otherwise: the station is then `Joining`. The radio's
+//!     word on how it went is `joined` (the station is `Joined`, and
+//!     `Connected` is queued) or `left` (the station is idle, and
+//!     `Disconnected` with the radio's reason is queued). A join queues at
+//!     most those two events, and a `Connect` is accepted only with room for
+//!     both.
+//!   - `Disconnect` is always `Ok`. A station that was joining or joined asks
+//!     the radio to leave, is idle at once, and queues
+//!     `Disconnected(Requested)`, and owes one report: the library posts
+//!     `STA_DISCONNECTED` with reason `ASSOC_LEAVE` for its own leave, and
+//!     that report, which reaches the core when the serving thread next drains
+//!     the library's events, may come after the client's next `Connect` was
+//!     answered. The process gives the core such a report as `departed`, which
+//!     uses up the debt and queues nothing, in whatever state the station
+//!     then is; a report with any other reason is `left` and is never
+//!     swallowed, so a real failure is not taken for the echo. A leave the
+//!     library does not report leaves the debt until the next `joined`, which
+//!     clears it: the library's events are in order, so a report owed for a
+//!     leave before a join precedes that join's `Connected`. A `Disconnect`
+//!     while idle queues nothing and owes nothing.
+//!   - `Status` is `Joining` or `Joined` while the station is, then
+//!     `Scanning` while a scan runs and `Idle` otherwise. A joined station
+//!     names its network: the BSSID and channel `joined` gave, the RSSI the
+//!     radio reads at the request, and the SSID of the `Connect`. A joining
+//!     one names the SSID alone; an idle or scanning one names none.
 //!
 //! # The queue, and what a full one loses
 //!
@@ -53,8 +81,8 @@
 //! A `Scan` begins only with room for one result and the `ScanDone`, so a
 //! scan's events never need a slot another has taken.
 
-import wlanproto.{Frame, Network, StationStatus, Ssid, WlanBody, WlanEvent, WlanRequest,
-                  WlanState, WlanStatus, BSSID_BYTES}
+import wlanproto.{wipe_request, DisconnectReason, Frame, Key, Network, StationStatus, Ssid, WlanAuth,
+                  WlanBody, WlanEvent, WlanRequest, WlanState, WlanStatus, BSSID_BYTES}
 
 /// What the core needs of the radio.
 public trait Radio {
@@ -62,7 +90,29 @@ public trait Radio {
     /// scan are the process's to give the core (`Core.scan_result`,
     /// `Core.scan_done`).
     func scan_start(&var self) -> Bool
+
+    /// Starts a join of `ssid` with `key` (none for `Open`): whether the
+    /// radio did. How it went is the process's to give the core
+    /// (`Core.joined`, `Core.left`). The radio's copy of the key is its to
+    /// wipe once the library has it.
+    func connect(&var self, ssid: &Ssid, auth: WlanAuth, key: &Key) -> Bool
+
+    /// Leaves the network, or gives up the join.
+    func disconnect(&var self)
+
+    /// The joined network's signal strength, in dBm.
+    func rssi(&var self) -> Int8
 }
+
+/// Where the station is in a join.
+enum Link {
+    case Idle,
+    case Joining,
+    case Joined,
+}
+
+@synthesize
+extension Link: Equatable {}
 
 /// A reply made, in the body the caller gave.
 public struct Answered {
@@ -87,13 +137,22 @@ public struct Core<const Q: Int> {
     scan_on: Bool,
     wait_held: Bool,
     lost: UInt32,
+    /// The departures the radio was told to make and has not reported.
+    owed: UInt8,
+    link: Link,
+    /// The SSID of the join under way or made.
+    ssid: Ssid,
+    /// The BSSID and channel the join was made to, once `Joined`.
+    bssid: [UInt8; BSSID_BYTES],
+    channel: UInt8,
 }
 
 extension Core<Q> {
     public static func new() -> Core<Q> {
         assert(Q >= 2, "the queue holds a result and the end of a scan")
         Core<Q>(queue: [WlanEvent.ScanDone(0); Q], head: 0, count: 0,
-                scan_on: false, wait_held: false, lost: 0)
+                scan_on: false, wait_held: false, lost: 0, owed: 0, link: Link.Idle,
+                ssid: Ssid.none(), bssid: [0; BSSID_BYTES], channel: 0)
     }
 
     /// The events queued.
@@ -107,6 +166,20 @@ extension Core<Q> {
 
     /// Whether a `WaitEvent` is held.
     public func waiting(&self) -> Bool { self.wait_held }
+
+    /// What the station is doing. A join and a scan never overlap, so at most
+    /// one of them is going on.
+    public func state(&self) -> WlanState {
+        if self.link == Link.Joined {
+            WlanState.Joined
+        } else if self.link == Link.Joining {
+            WlanState.Joining
+        } else if self.scan_on {
+            WlanState.Scanning
+        } else {
+            WlanState.Idle
+        }
+    }
 
     /// The client gave up the held `WaitEvent`: the next one may be held.
     public func abandon_wait(&var self) {
@@ -148,17 +221,74 @@ extension Core<Q> {
         self.push(WlanEvent.ScanDone(found))
     }
 
+    /// The radio joined the network: `Connected` is queued. Only a station
+    /// that is joining takes it; the report of a join that was given up is
+    /// ignored.
+    public func joined(&var self, bssid: [UInt8; BSSID_BYTES], channel: UInt8) {
+        if self.link != Link.Joining {
+            return
+        }
+        self.link = Link.Joined
+        // The library posts its events in order from one task, so the report
+        // of a leave asked for before this join came before this `Connected`:
+        // a debt still owed now is one it will never pay.
+        self.owed = 0
+        self.bssid = bssid
+        self.channel = channel
+        self.push(WlanEvent.Connected(bssid, channel))
+    }
+
+    /// The join failed or the network was lost, for `reason`: the station is
+    /// idle and `Disconnected` is queued. A station that is idle takes
+    /// nothing: the departure a `Disconnect` asked for is reported after its
+    /// event was already queued.
+    public func left(&var self, reason: DisconnectReason) {
+        if self.link == Link.Idle {
+            return
+        }
+        self.leave()
+        self.push(WlanEvent.Disconnected(reason))
+    }
+
+    /// The library reported the leave a `Disconnect` asked for (reason
+    /// `ASSOC_LEAVE`): a debt used up and nothing queued. With none owed it is
+    /// the network's own leaving, which is `left` for `Lost`.
+    public func departed(&var self) {
+        if self.owed == 0 {
+            self.left(DisconnectReason.Lost)
+            return
+        }
+        self.owed = self.owed - 1
+    }
+
+    /// The station is idle and names no network: the BSSID and channel are
+    /// read only of a joined station, and `joined` sets them.
+    func leave(&var self) {
+        self.link = Link.Idle
+        self.ssid = Ssid.none()
+    }
+
     /// Decides one request. The reply, when there is one now, is in `body`.
     public func request<R: Radio>(&var self, radio: &var R, frame: &Frame,
                                   body: &var WlanBody) -> Served {
-        let request = try frame.request() catch {
+        var request = try frame.request() catch {
             return Core<Q>.refuse(&var body, error.status())
         }
+        let served = self.decide(&var radio, &var body, &request)
+        // A `Connect`'s key is in the request: it does not outlive the call.
+        wipe_request(&var request)
+        served
+    }
+
+    func decide<R: Radio>(&var self, radio: &var R, body: &var WlanBody,
+                          request: &WlanRequest) -> Served {
         match request {
             case Scan -> self.scan_request(&var radio, &var body),
-            case Connect(_, _, _) -> Core<Q>.refuse(&var body, WlanStatus.Unsupported),
-            case Disconnect -> Core<Q>.refuse(&var body, WlanStatus.Unsupported),
-            case Status -> self.status_request(&var body),
+            case Connect(ssid, auth, key) -> {
+                self.connect_request(&var radio, &var body, &ssid, auth, &key)
+            },
+            case Disconnect -> self.disconnect_request(&var radio, &var body),
+            case Status -> self.status_request(&var radio, &var body),
             case WaitEvent -> self.wait_request(&var body),
         }
     }
@@ -174,7 +304,7 @@ extension Core<Q> {
 
     func scan_request<R: Radio>(&var self, radio: &var R,
                                 body: &var WlanBody) -> Served {
-        if self.scan_on || self.free() < 2 {
+        if self.scan_on || self.link != Link.Idle || self.free() < 2 {
             return Core<Q>.refuse(&var body, WlanStatus.Busy)
         }
         if not radio.scan_start() {
@@ -184,10 +314,44 @@ extension Core<Q> {
         Core<Q>.answer(body.ok(), None)
     }
 
-    func status_request(&self, body: &var WlanBody) -> Served {
-        let state = if self.scan_on { WlanState.Scanning } else { WlanState.Idle }
-        let status = StationStatus(state: state, bssid: [0; BSSID_BYTES], channel: 0,
-                                   rssi: 0, ssid: Ssid.none())
+    func connect_request<R: Radio>(&var self, radio: &var R, body: &var WlanBody,
+                                   ssid: &Ssid, auth: WlanAuth, key: &Key) -> Served {
+        if not auth.joinable() {
+            return Core<Q>.refuse(&var body, WlanStatus.Unsupported)
+        }
+        if self.scan_on || self.link != Link.Idle || self.free() < 2 {
+            return Core<Q>.refuse(&var body, WlanStatus.Busy)
+        }
+        if not radio.connect(&ssid, auth, &key) {
+            return Core<Q>.refuse(&var body, WlanStatus.Busy)
+        }
+        self.link = Link.Joining
+        self.ssid = ssid
+        Core<Q>.answer(body.ok(), None)
+    }
+
+    func disconnect_request<R: Radio>(&var self, radio: &var R,
+                                      body: &var WlanBody) -> Served {
+        if self.link != Link.Idle {
+            radio.disconnect()
+            if self.owed < 255 {
+                self.owed = self.owed + 1
+            }
+            self.leave()
+            self.push(WlanEvent.Disconnected(DisconnectReason.Requested))
+        }
+        Core<Q>.answer(body.ok(), None)
+    }
+
+    func status_request<R: Radio>(&var self, radio: &var R,
+                                  body: &var WlanBody) -> Served {
+        var status = StationStatus(state: self.state(), bssid: [0; BSSID_BYTES], channel: 0,
+                                   rssi: 0, ssid: self.ssid)
+        if self.link == Link.Joined {
+            status.bssid = self.bssid
+            status.channel = self.channel
+            status.rssi = radio.rssi()
+        }
         Core<Q>.answer(body.ok_status(&status), None)
     }
 
