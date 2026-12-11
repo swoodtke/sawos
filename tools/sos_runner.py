@@ -1424,6 +1424,7 @@ MAP_OVERLAP_CARVES_PKG = os.path.join(TESTS_DIR, "map-overlap-carves")
 SEGMENTS_MEET_PKG = os.path.join(TESTS_DIR, "segments-meet")
 EMPTY_SEGMENT_PKG = os.path.join(TESTS_DIR, "empty-segment")
 DEST_GRAIN_PKG = os.path.join(TESTS_DIR, "dest-grain")
+IMAGE_ALIGN_PKG = os.path.join(TESTS_DIR, "image-align")
 MAP_OFF_GRAIN_PKG = os.path.join(TESTS_DIR, "map-off-grain")
 DEST_WINDOW_PKG = os.path.join(TESTS_DIR, "dest-window")
 MAP_USER_ADDRESS_PKG = os.path.join(TESTS_DIR, "map-user-address")
@@ -1829,6 +1830,9 @@ S3_SMOKE = [
     # heap
     "image_held", "data_init", "image_limits", "board_limits", "main_start",
     "start_print", "heap_grow", "section", "thread_run",
+    # the loader's read of an image at a base off a doubleword, on a part
+    # that faults on a misaligned access
+    "image_align",
     # the second core: its start and a process on it in place from flash,
     # the reschedule interrupt, its own tick, a Timer through core 0's
     # comparator, a kill and a stop across the cores, and word atomics
@@ -1981,6 +1985,9 @@ E32_SMOKE = [
     "stack_peak_pipe_pingpong", "stack_peak_kill_churn",
     # images in the flash's windows, limits, the stock root, the random source
     "image_held", "board_limits", "stock_root", "random_api",
+    # the loader's read of an image at a base off a doubleword, on a part
+    # that faults on a misaligned access
+    "image_align",
     # the harness kernels that are about the core and the kernel's entry
     "excsave_fault", "kernel_irq_fault", "kernel_irq_stray_waiti",
     "idle_wake", "irq_takeback", "rom_call", "rom_call_refused",
@@ -3157,6 +3164,18 @@ def expectations(arch):
                           if arch["name"] == "arm64" else
                           "SOS mapgrain: a length past the end of the "
                           "address space: no room for what was asked"),
+        # What a create from an image root wrote answers (`image_align`): the
+        # Xtensa boards run code in place from flash and refuse a copied
+        # segment of it, so the image's second record is refused there; every
+        # other profile loads it. The line for an image a word past a
+        # doubleword is the case's only where a grain is smaller than one.
+        "image_copy": ("BadImage" if arch["name"].startswith("xtensa")
+                       else "loaded"),
+        "image_off_line": ("no base a word past a doubleword at this grain"
+                           if arch.get("prot_grain", 0) >= 8 else
+                           "an image a word past a doubleword: "
+                           + ("BadImage" if arch["name"].startswith("xtensa")
+                              else "loaded")),
         "wide_destination": ("BadImage"
                              if arch.get("image_window_len") is not None
                              and arch["image_window_len"]
@@ -19247,6 +19266,29 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # An image's records are read bytewise (spec §5.6). Root writes one
+        # image twice, into an allocation on a doubleword and into one a word
+        # past it, which the grain of the riscv32 and Xtensa profiles allows
+        # and a grain of a page does not, and creates a process from each. The
+        # header's `entry` and each record's `load_addr` are doublewords, so a
+        # kernel that read them through a doubleword's view of the image would
+        # fault on a machine that traps a misaligned access. The two answers
+        # agree: `{image_copy}` on this profile.
+        "name": "image_align",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": IMAGE_ALIGN_PKG,
+        "children": [CHILD_FAULT_PKG],
+        "pool": True,
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS imgalign: an image on a doubleword: "
+                       "{image_copy}",
+                       "SOS imgalign: {image_off_line}",
+                       "SOS imgalign: the two answered alike",
+                       "SOS imgalign: done"],
+        "expect_clean_exit": True,
+    },
+    {
         # A destination is on the grain (spec §5.6). The build gives root two
         # allocations off the grain (`off_grain_destinations`): one whose
         # length is not whole grains and one whose base is a byte past the
@@ -32754,7 +32796,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                      "map_into_child",
                      "iomemory_carve", "interrupt_give", "tick_spinner",
                      "copy_from_code_refused", "thread_entry_not_exec",
-                     "image_held", "data_init", "pool_ops",
+                     "image_held", "image_align", "data_init", "pool_ops",
                      "kill_churn", "kill_runnable", "image_limits",
                      "board_limits", "panic_op", "start_no_heap",
                      "boot_set_release", "main_start", "main_no_heap",

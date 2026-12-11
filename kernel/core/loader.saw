@@ -19,7 +19,7 @@
 
 import hal
 import imgformat.{SosimgHeader, SosimgSeg, SegFlag, fits_target_word}
-import kcore.mem.{align_up}
+import kcore.mem.{align_up, copy_bytes}
 import kcore.diag.{console, fatal_image}
 import kcore.stats.{stats_publish}
 import kcore.preempt.{long_copy, long_zero}
@@ -46,11 +46,11 @@ static HIGH_HALF_SHIFT: Int = 32
 // The image is not ELF; a microkernel-sized loader gets a flat header.
 //
 // The layout is not described here. It is the `imgformat` package, shared with
-// the Blade target that emits it, and this loader overlays those structs on the
-// appended bytes: one `UnsafeMemory` view construction per record, then plain
-// field names (`seg.mem_len`). The format's alignment discipline (every u32
-// 4-aligned, no interior padding, pinned there by `static_assert`) is what
-// makes the overlay exact and turns a layout edit into a compile error.
+// the Blade target that emits it, and this loader reads those structs from the
+// appended bytes: one byte move per record into a struct of the kernel's, then
+// plain field names (`seg.mem_len`). The format's alignment discipline (every
+// u32 4-aligned, no interior padding, pinned there by `static_assert`) is what
+// makes the move exact and turns a layout edit into a compile error.
 //
 // Where a process's region is, how many grants there are to spend and what a
 // permission bit does to the hardware are the HAL's, so the numbers are read
@@ -128,19 +128,33 @@ public(package) func root_region() -> LoadRegion {
                link_base: hal.image_link_base(hal.ROOT_LOAD_BASE))
 }
 
-/// Overlay the header on the image's first bytes. One view construction, then
-/// an ordinary safe struct; the unsafety is confined to this line.
+/// Read the header from the image's first bytes into a value of the kernel's.
+///
+/// The image is memory a process wrote, at the base of a `Memory` it was
+/// allocated, and such a base is on the grain and no more (four bytes on a
+/// profile with a small grain), where the header's 64-bit `entry` wants eight.
+/// So the bytes are moved into a local with `copy_bytes`, which takes words
+/// only where both ends are word-aligned, and never read through a pointer
+/// typed for an alignment the image's offset may lack.
 ///
 /// `addr` is physical (a sosimg blob's base is an address-as-data and stays
 /// physical). The kernel reaches it through the linear map; `hal.phys_to_virt`
 /// is the identity on the tier without translation.
 func header_at(addr: UInt) unsafe -> SosimgHeader {
-    UnsafeMemory<SosimgHeader, Normal>(hal.phys_to_virt(addr)).read()
+    var header = ImageTable.empty().header
+    copy_bytes(((&var header) as UnsafePointer<SosimgHeader>) as UInt,
+               hal.phys_to_virt(addr), sizeof<SosimgHeader>() as UInt)
+    header
 }
 
-/// Overlay one segment record. Same conversion, same reason.
+/// Read one segment record. Same move, same reason: the table follows the
+/// header by 24 bytes and each record is 24 bytes, so a record is as aligned
+/// as the image's base and no more.
 func seg_at(addr: UInt) unsafe -> SosimgSeg {
-    UnsafeMemory<SosimgSeg, Normal>(hal.phys_to_virt(addr)).read()
+    var seg = ImageTable.empty().segs[0]
+    copy_bytes(((&var seg) as UnsafePointer<SosimgSeg>) as UInt,
+               hal.phys_to_virt(addr), sizeof<SosimgSeg>() as UInt)
+    seg
 }
 
 /// Validate one segment record against the image bounds and the destination

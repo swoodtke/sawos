@@ -1,0 +1,235 @@
+// An image the kernel reads sits wherever its `Memory` does (spec §5.6): the
+// header's 64-bit `entry` and each segment's 64-bit `load_addr` are
+// doubleword fields, and the base of an allocation is only on the grain, which
+// is four bytes on the riscv32 and Xtensa profiles. The loader moves the
+// records out of the image bytewise, so an image a word past a doubleword
+// answers a create as the same image on one does, and no read of it can stop
+// a machine that faults on a misaligned access.
+//
+// Root writes the same image twice, into an allocation of the pool whose base
+// is on a doubleword and into one whose base is a word past it (the second is
+// cut behind a pad of a word), and creates a process from each. The image is
+// two zero-filled segments, a read-write one and then a read-execute one
+// holding the entry, so the loader reads the header and both records before it
+// can answer. A profile that serves a copied segment of code loads it; one that
+// does not, the Xtensa boards, whose code runs in place from flash, refuses it
+// at the second record, and answers `BadImage` for both copies. Either way the
+// two answers must agree.
+//
+//   SOS imgalign: an image on a doubleword: <loaded | BadImage>
+//   SOS imgalign: an image a word past a doubleword: <loaded | BadImage>
+//   SOS imgalign: the two answered alike
+//   SOS imgalign: done
+//
+// A grain of a page (arm64) has no base a word past a doubleword, and the
+// second line is replaced by a line that says so.
+
+import sos.{System, Process, Pool, Memory, AllocateFrom, MapAccess, SosStatus}
+
+extern "C" {
+    func sos_test_image_arch() -> UInt
+}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.Unknown
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// The image's allocation: a whole number of grains on every profile, and of
+/// doublewords.
+static IMAGE_LEN: UInt = 0x1000
+
+/// The doubleword, and a word.
+static DOUBLEWORD: UInt = 8
+static WORD: UInt = 4
+
+/// The kernel's stack grant at a destination's top, as `segments-meet`'s.
+static STACK_LEN: UInt = 0x4000
+static GUARD_LEN: UInt = 0x1000
+
+/// The sosimg format as `imgformat` lays it out: a 24-byte header and a
+/// 24-byte record per segment, little-endian.
+static MAGIC: UInt32 = 0x4953_4F53
+static VERSION: UInt32 = 3
+static PRIO: UInt32 = 0x0101_0100
+static HEADER_BYTES: UInt = 24
+static SEG_BYTES: UInt = 24
+
+/// `SegFlag`'s bits.
+static READ: UInt32 = 1
+static WRITE: UInt32 = 2
+static EXECUTE: UInt32 = 4
+
+/// arm64's canonical link base, `hal.USER_IMAGE_BASE`, and the grain there.
+static ARM64_LINK_BASE: UInt = 0x4020_0000
+static ARM64_GRAIN: UInt = 0x1000
+
+/// What a create answered.
+static LOADED: UInt = 1
+static REFUSED: UInt = 2
+
+/// Where images link, and what tag they carry.
+struct Target {
+    link: UInt,
+    grain: UInt,
+    arch: UInt32,
+    stack: UInt,
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS imgalign: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS imgalign: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS imgalign: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    // The boot set in the table's order: the child's image blob, which this
+    // case does not use, its destination, and the pool.
+    var blob_rec = try proc.boot_handle_next()
+    var dest_rec = try proc.boot_handle_next()
+    var pool_rec = try proc.boot_handle_next()
+    guard let dest = dest_rec.take_memory() else { return BUG }
+    guard let pool = pool_rec.take_pool() else { return BUG }
+
+    let target = try target_of(&system, &proc, &dest)
+
+    let on_image = try pool.allocate(len: IMAGE_LEN)
+    let on = try launch(&system, &proc, &on_image, &dest, &target, 0)
+    say("an image on a doubleword", on)
+
+    var off = on
+    if target.grain >= DOUBLEWORD {
+        say_plain("no base a word past a doubleword at this grain")
+    } else {
+        let off_image = try pool_off(&pool)
+        off = try launch(&system, &proc, &off_image, &dest, &target, WORD)
+        say("an image a word past a doubleword", off)
+    }
+    if on != off {
+        let _ = system.debug_print("SOS imgalign: the answers differ\n")
+        return BUG
+    }
+    say_plain("the two answered alike")
+    return
+}
+
+/// Write the image into `image`, whose base must be `past` bytes past a
+/// doubleword, and create a process from it into `dest`.
+func launch(system: &System, proc: &Process, image: &Memory, dest: &Memory,
+            target: &Target, past: UInt) -> Result<UInt, SosStatus> {
+    let view = try proc.map(memory: &image, access: RW)
+    let at = try view.base()
+    if (at % DOUBLEWORD) != past {
+        let _ = system.debug_print("SOS imgalign: an image at the wrong base\n")
+        return BUG
+    }
+    write_image(at, &target)
+    let answer = try create(&system, &image, &dest)
+    try view.unmap()
+    return answer
+}
+
+/// An allocation of `IMAGE_LEN` bytes whose base is a word past a doubleword:
+/// cut from the front of the pool's frontier behind a pad of a word, which
+/// follows the first image's allocation (a whole number of doublewords from
+/// an allocation on one), so the base is a word past the doubleword it
+/// follows. The pad goes back to the pool on return.
+func pool_off(pool: &Pool) -> Result<Memory, SosStatus> {
+    let pad = try pool.allocate(len: WORD, from: AllocateFrom.Front)
+    let image = try pool.allocate(len: IMAGE_LEN, from: AllocateFrom.Front)
+    let _ = move pad
+    return move image
+}
+
+func say(what: String, answer: UInt) {
+    if answer == LOADED {
+        print("SOS imgalign: {}: loaded\n", what)
+    } else {
+        print("SOS imgalign: {}: BadImage\n", what)
+    }
+}
+
+func say_plain(line: String) {
+    print("SOS imgalign: {}\n", line)
+}
+
+/// Create a process from `image` into `dest`, which the answer says, and let
+/// it go.
+func create(system: &System, image: &Memory,
+            dest: &Memory) -> Result<UInt, SosStatus> {
+    match system.process_create(image: &image, memory: &dest) {
+        case Ok(child) -> {
+            let _ = move child
+            return LOADED
+        },
+        case Err(why) -> {
+            match why {
+                case BadImage -> { return REFUSED },
+                case _ -> { return why },
+            }
+        },
+    }
+}
+
+/// What the images are written for.
+func target_of(system: &System, proc: &Process,
+               dest: &Memory) -> Result<Target, SosStatus> {
+    let stack = match try system.tier() {
+        case Isolated -> STACK_LEN + GUARD_LEN,
+        case Flat -> STACK_LEN,
+    }
+    let arch = sos_test_image_arch() as UInt32
+    if sizeof<UInt>() == 8 {
+        return Target(link: ARM64_LINK_BASE, grain: ARM64_GRAIN, arch: arch,
+                      stack: stack)
+    }
+    let view = try proc.map(memory: &dest, access: RW)
+    let base = try view.base()
+    try view.unmap()
+    return Target(link: base, grain: 4, arch: arch, stack: stack)
+}
+
+func poke(at: UInt, value: UInt32) unsafe {
+    UnsafeMemory<UInt32, Device>(at).write(value)
+}
+
+/// One zero-filled segment record at `at`, `len` bytes linked at `addr`.
+func write_seg(at: UInt, addr: UInt, len: UInt, flags: UInt32) unsafe {
+    poke(at, addr as UInt32)
+    poke(at + 4, 0)
+    poke(at + 8, 0)
+    poke(at + 12, 0)
+    poke(at + 16, len as UInt32)
+    poke(at + 20, flags)
+}
+
+/// The image at `at`: a header, a read-write segment of a grain at the link
+/// base and a read-execute segment of a grain above it, which holds the
+/// entry.
+func write_image(at: UInt, target: &Target) unsafe {
+    let g = target.grain
+    poke(at, MAGIC)
+    poke(at + 4, VERSION | ((2 as UInt32) << 16) | (target.arch << 24))
+    poke(at + 8, PRIO)
+    poke(at + 12, 0)
+    poke(at + 16, (target.link + g) as UInt32)
+    poke(at + 20, 0)
+    write_seg(at + HEADER_BYTES, target.link, g, READ | WRITE)
+    write_seg(at + HEADER_BYTES + SEG_BYTES, target.link + g, g,
+              READ | EXECUTE)
+}
