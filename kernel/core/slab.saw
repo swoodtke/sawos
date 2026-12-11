@@ -169,16 +169,34 @@ extension Slab<T, N> {
     /// accessor always does: an index past the capacity is a kernel bug, not a
     /// caller's mistake, because every index reaching here came from a slab
     /// scan or from a handle entry the table validated.
+    ///
+    /// Only the common case is inlined: an index into extent 0 is two
+    /// compares, which fold to one unsigned compare, and the array's own
+    /// address. `total` starts at `N` and `donate_paired` only adds to it, so
+    /// `0 <= i < N` implies `i < total` and the bounds check has nothing left
+    /// to do there. The test is signed, so it carries no conversion that could
+    /// panic at the call site. Every other index, a negative one and every
+    /// donated slot included, goes through `slot_far`, which makes the full
+    /// check.
+    @inline(always)
     public(package) func [](&var self, i: Int) unsafe borrows -> &var T {
+        if i >= 0 && i < N {
+            lend self.inline[i]
+        } else {
+            let p = self.slot_far(i) as UnsafePointer<T>
+            lend p[0]
+        }
+    }
+
+    /// The address of slot `i` when it is not in extent 0: the whole bounds
+    /// check, with `Slab.[]`'s failure text, then `extent_addr`. Kept out of
+    /// line so the accessor's inlined body stays its fast path.
+    @inline(never)
+    func slot_far(&self, i: Int) unsafe -> UInt {
         if i < 0 || i >= self.total {
             slab_index_fail(i, self.total)
         }
-        if i < N {
-            lend self.inline[i]
-        } else {
-            let p = self.extent_addr(i) as UnsafePointer<T>
-            lend p[0]
-        }
+        self.extent_addr(i)
     }
 
     /// How many slots this slab holds right now: the compiled floor plus every
