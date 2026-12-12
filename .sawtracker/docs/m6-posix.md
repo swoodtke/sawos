@@ -206,7 +206,7 @@ needed; the kernel changes are raised limits on arm64.
   clang `sawc tools` names, with the generated headers committed. Two gaps
   are SL requests: aarch64's `long double` needs 15 binary128 soft-float
   helpers that neither musl nor sawc's std provides (ruled), and musl must be
-  linked lazily, as an archive is, which Blade does not do for compiled C
+  linked as an archive, which Blade does not yet make of compiled C
   (Section 6.2; question 17).
 - **Tests in four layers** (Section 6.7): the Saw core as thoroughly as
   possible, mostly hosted; the Linux decoder for every syscall number and
@@ -436,10 +436,11 @@ marks it TODO), so neither does M6. A spawn's own group and session ride
   - **the core** (`sosposix.core`): typed Saw. All of POSIX's visible state
     and one function per POSIX operation, over `nsproto`, `procproto` and
     message areas. Its functions answer `Result<T, Errno>`. Its glue,
-    `glue/core.c`, holds the call through a C function pointer, the thread
-    word and the TLS accessor.
+    `glue/core.c`, holds the call through a C function pointer and the
+    thread word, and names no musl symbol.
   - **the C boundary** (`sosposix.cabi`): the one place a C argument becomes
-    a Saw value, shared by every front end.
+    a Saw value, shared by every front end. Its glue, `glue/cabi.c`, holds
+    the errno table and the TLS accessor for `errno`.
   - **the Linux front end** (`sosposix.linux`): `__sos_syscall` and its
     decoder from Linux syscall numbers to core operations; the Linux struct
     layouts (`struct stat`, `linux_dirent64`, `termios`, the kernel's
@@ -501,9 +502,10 @@ whatever underlies `__syscall(SYS_read, ...)` must be what a Saw
    an error stores the C value of the `Errno` in `errno` and answers -1; its
    C values come from a table `glue/cabi.c` compiles from the `<errno.h>` it
    is built against, so no Saw file spells one. `errno` lives in musl's
-   thread descriptor today, and `c_ret` writes it through the glue's TLS
-   accessor, `sos_errno_slot()`, which answers musl's `__errno_location()`:
-   the descriptor's `errno_val`, reached through `TPIDR_EL0`.
+   thread descriptor today, and `c_ret` writes it through the TLS accessor
+   in the same file, `sos_errno_slot()`, which answers musl's
+   `__errno_location()`: the descriptor's `errno_val`, reached through
+   `TPIDR_EL0`.
 4. **Everything POSIX-visible is in the core.** The fd table, the cwd, the
    umask, the signal masks and dispositions, the pending set and the
    interval timer are the core's module state, one instance in a process.
@@ -535,11 +537,12 @@ whatever underlies `__syscall(SYS_read, ...)` must be what a Saw
    the handler left as a `SigSet` (Section 3.8).
 6. **The core never calls musl.** Its own allocations (a directory fd's
    path, the spawn plan) come from the Saw runtime's heap, never from musl's
-   `malloc`, and it never reads or writes `errno`. The one musl dependency
-   on the core's side is the TLS accessor's call of `__errno_location`, in
-   `glue/core.c`, which only `cabi.c_ret` reaches. The thread word needs
-   only the TLS block the C runtime installed (below), and names no musl
-   symbol.
+   `malloc`, it never reads or writes `errno`, and neither its Saw nor its
+   glue (`glue/core.c`) names a musl symbol. The thread word needs only the
+   TLS block the C runtime installed (below). The one musl symbol the
+   backend's shared modules name is `__errno_location`, in the C boundary's
+   glue (`glue/cabi.c`), reached only by `cabi.c_ret`; a native libc that
+   takes `errno` over defines that symbol itself.
 
 The decoder and a native export, to make the boundary concrete (a sketch;
 the units write the real ones):
@@ -577,39 +580,79 @@ func native_read(fd: Int32, buf: UInt, count: UInt) -> Int {
 }
 ```
 
-**How the split is held** (units U14 and U15, cases in Section 6.6):
+**How the split is held** (units U14 and U15, cases in Section 6.6). Each
+rule has a check that goes red when the rule is broken, except where this
+list says plainly that none can:
 
-- **A Saw test calls the core directly** (`posix_core`): a POSIX image whose
-  program is Saw, `@export("main")` under musl's start-up, imports
-  `sosposix.core` and no front end, and opens, reads, writes, stats, lists,
-  renames, pipes, spawns and waits through core operations alone, with no
-  syscall number anywhere in it.
-- **Only `sosposix.linux` holds Linux numbers and layouts**
+- **Rule 1, and rule 4 through it: a Saw test calls the core directly**
+  (`posix_core`). A POSIX image whose program is Saw, `@export("main")`
+  under musl's start-up, imports `sosposix.core` and no front end, and
+  opens, reads, writes, stats, lists, renames, pipes, spawns and waits
+  through core operations alone, with no syscall number anywhere in it. It
+  also installs a handler through `core.sigaction`, with a frame writer of
+  its own (a Saw function exported to C that counts its calls and hands the
+  mask back unchanged), and holds three things: a signal the program sends
+  itself runs the handler once at the return of the next core operation; a
+  blocked core `read` of a pipe interrupted by the signal answers `EINTR`
+  with the handler run; and with `SA_RESTART`, the same read resumes and
+  answers the bytes written after the handler. Red case:
+  `posix_core_mutant_finish`, the core built with `finish`'s handler step
+  taken out (as if it had moved into the decoder's epilogue), in which the
+  handler never runs and the case fails.
+- **Rules 1 and 5, and rule 6 on the Saw side: only `sosposix.linux` holds
+  Linux numbers and layouts, and the core names no musl symbol**
   (`posix_split`). The syscall numbers are one table, `LinuxSyscall`, which
   `tools/vendor` generates from musl's `generated/bits/syscall.h`, and every
-  Linux layout is a type of `sosposix.linux` whose name begins `Linux`. A
-  hosted check, `posix/tests/split-check/` in `HOSTED_TESTS`, reads
-  `posix/rt/src/` and fails, naming the file and the line, when a file
-  outside `src/linux/` imports `sosposix.linux`, names `LinuxSyscall` or a
-  `Linux` type, or names a `SYS_` or `__NR_` constant. Its red cases are
-  fixture trees beside it, each a copy of the core with one slip (a core
-  file that imports `sosposix.linux`, one that names
-  `LinuxSyscall.Openat`, one that declares a `LinuxStat`), which the check
-  must refuse by file and name. A bare integer literal is not something a
-  check can tell from any other; rule 1 leaves the core no function that
-  takes a syscall number to use one in.
-- **A native export shares the core's state** (`posix_native_read`): a test
-  fixture, built for this case and shipped in no image, exports `read` from
-  Saw as above, linked ahead of musl (Section 6.2). A C program opens a file
-  with musl's `open`, calls the exported `read` for its first bytes, then
-  `fdopen` and musl's `fread` on the same fd, then the exported `read`
-  again after an `lseek`, and holds every answer to the file's bytes: one fd
-  table and one description serve both. The fixture's image is checked to
-  hold no musl `read`: the link refuses a second definition, so the one
-  `read` in it is the fixture's.
-  Red case: `posix_native_read_mutant_table`, the fixture built with a fd
-  table of its own in the export, which answers `EBADF` for the fd musl
-  opened and must fail the case.
+  Linux layout is a type of `sosposix.linux` whose name begins `Linux`. The
+  check is a runner check after the arm64 build of `posix_core`'s image, as
+  `_check_wipe_volatile` is after its compile, and it reads three things:
+  - `posix/rt/src/`: it fails, naming the file and the line, when a file
+    outside `src/linux/` imports `sosposix.linux`, names `LinuxSyscall` or a
+    `Linux` type, or names a `SYS_` or `__NR_` constant; and when a file
+    under `src/core/` declares a foreign C function whose name musl
+    defines;
+  - the C glue: the symbols `glue/core.c`'s object leaves undefined must
+    include none that musl defines, and those of `glue/cabi.c`'s object
+    exactly one, `__errno_location`; `linux/` may name any;
+  - musl's defined symbols, read with `llvm-nm --defined-only` from the
+    musl objects of the same build, which is the list both tests above use.
+
+  Its red cases are fixture trees beside it, each a copy of the backend with
+  one slip, which the check must refuse by file and name: a core file that
+  imports `sosposix.linux`, one that names `LinuxSyscall.Openat`, one that
+  declares a `LinuxStat`, a core file that declares `malloc` as a foreign
+  function, and a `glue/core.c` that calls `getenv`.
+- **Rule 2, in part: every C memory access goes through `sosposix.cabi`.**
+  The same check fails when a file under `src/linux/`, or a native export's
+  module, makes an `UnsafePointer` or reads or writes C memory by any other
+  means than `cabi`'s views (the Linux struct writers write through
+  `cabi`'s output views too); red case: a decoder arm that walks a path's
+  bytes with a pointer of its own. Whether a front end adds an argument
+  check of its own beside `cabi`'s (an early `EINVAL` for a length, say) is
+  not something a check can tell from conversion; review holds that part.
+- **Rule 1's literals.** A bare integer literal is not something a check can
+  tell from any other, so no check holds that the core never spells a Linux
+  number as a literal; rule 1 leaves the core no function that takes a
+  syscall number to use one in, and review holds the rest.
+- **Rule 4 for two front ends at once: a native export shares the core's
+  state** (`posix_native_read`). A test fixture, built for this case and
+  shipped in no image, exports `read` from Saw as above, linked ahead of
+  musl (Section 6.2), and counts its own calls in a C-visible word,
+  `native_read_calls`. A C program opens a file with musl's `open`, calls
+  `read` for its first bytes, then `fdopen` and musl's `fread` on the same
+  fd, then `read` again after an `lseek`. It holds every answer to the
+  file's bytes (one fd table and one description serve both), and it holds
+  `native_read_calls` to exactly its own two `read` calls, so the `read`
+  that ran is known to be the fixture's and `fread`, which reaches the
+  kernel through `readv` and the decoder, never counted. Red cases:
+  - `posix_native_read_mutant_table`: the export with a fd table of its
+    own, which answers `EBADF` for the fd musl opened;
+  - `posix_native_read_mutant_noexport`: the fixture built without its
+    `@export("read")`, so musl's `read` runs and the counter stays 0;
+  - `posix_native_read_mutant_muslfirst`: musl's archive placed ahead of
+    the image's objects, which pulls musl's `read.o` for the C program's
+    reference before the Saw object defines `read`, so the link fails on a
+    duplicate `read`.
 
 **Start-up.** The core exports `_start`, as `sosmain` does for a Saw
 program, and never imports `sosmain`. In order:
@@ -617,13 +660,14 @@ program, and never imports `sosmain`. In order:
 1. Adopt the System handle in the first argument register, derive the
    Process handle, drain the boot set into static storage (no allocation, no
    lock, as `sosmain` already does).
-2. Allocate and map the main stack (Section 4.3). Map the spawn record
-   `procd` gave (argv, envp, cwd path, each inherited fd's number, kind and,
-   for a directory, path, umask, signal dispositions and mask, pids, the
-   realtime clock offset, and for an exec the pending set and the real-time
-   timer's time left and interval), build the fd table from it and the
-   inlets given beside it, copy what must outlive it onto the new stack and
-   into static storage, then unmap and release the record.
+2. Map the spawn record `procd` gave (argv, envp, cwd path, each inherited
+   fd's number, kind and, for a directory, path, umask, signal dispositions
+   and mask, pids, the realtime clock offset, and for an exec the pending set
+   and the real-time timer's time left and interval). Allocate and map the
+   main stack, sized from the record's argv and envp so the arguments never
+   eat the program's own stack (Section 4.3). Build the fd table from the
+   record and the inlets given beside it, copy what must outlive it onto the
+   new stack and into static storage, then unmap and release the record.
 3. Switch to the new stack and call the C runtime's entry,
    `__sos_crt_entry(argc, argv, envp)`, which the front end that owns
    start-up defines; in M6 that is `sosposix.linux`'s `linux/start.c`. It
@@ -997,19 +1041,34 @@ carries and nothing else in M6.
 - a `read` of a regular file loops until the count is met or a request
   answers short (end of file);
 - a `read` of a pipe, a terminal or a character device stops after the
-  first request that answers anything, as POSIX's short count allows, so a
-  reader is never held for bytes nobody has written;
+  first request that answers anything, so a reader is never held for bytes
+  nobody has written. **M6 differs from Linux here:** a pipe `read` of 64
+  KiB on Linux answers everything the pipe holds, up to the count, while M6
+  answers at most 8 KiB, one request's worth, even when more is waiting.
+  POSIX allows it: `read` may answer fewer bytes than asked whenever fewer
+  are available in one go, and every reader of a pipe already loops on a
+  short count (musl's `fread` does, and so does toybox's `readall`);
 - a `write` loops until every byte is written or a request answers short
   (`ENOSPC`, a non-blocking pipe that filled), and the count so far is the
   answer.
 
-**`O_APPEND` over 8 KiB.** The server appends each request whole, at the
-end of the file as it stands when the request arrives. A `write` of more
-than 8 KiB is several requests, so another process appending to the same
-file can land its bytes between two of them, at an 8 KiB boundary of this
-write. A write of at most 8 KiB is one request and never interleaves.
-Linux on a local file system keeps a large append whole; M6 does not
-(question 18).
+**Regular-file transfers over 8 KiB are not atomic: a POSIX
+non-conformance** (question 18). POSIX requires a regular file's `read`,
+`write`, `readv` and `writev` to be atomic with respect to each other,
+shared offsets included (XSH 2.9.7), and an `O_APPEND` write to have no
+intervening file modification between setting the offset and writing. The
+server keeps each request whole, so a transfer of at most 8 KiB is atomic.
+One of more than 8 KiB is several requests, each taking the description's
+offset (or, with `O_APPEND`, the file's end) as it stands when it arrives, so
+on a description two processes share, or a file two processes append to,
+another process's request can land between two of its pieces: two `write`s
+interleave at 8 KiB boundaries, and two `read`s take alternating pieces.
+`{ a & b; } > file`, whose two commands share stdout's description after
+the spawn, is the common shape. Such writes are not rare: musl's `fwrite`
+hands a write longer than the room in its buffer to `__stdio_write` as one
+`writev` of the whole of it (`__fwritex`, `src/stdio/fwrite.c`), and toybox's
+`sort` writes each line whole. Pipes are unaffected: `PIPE_BUF` is 4096, one
+area, and POSIX lets pipe writes above it interleave.
 
 Data of at most about 120 bytes may ride the body instead, which saves the
 server a trap: a short `write` to the terminal, a `read` of a typed line.
@@ -1051,7 +1110,11 @@ judges it:
 
 POSIX leaves an invalid buffer undefined (`EFAULT` is a "may"), and `procd`
 reports either death as `SIGSEGV` (Section 3.6), as Linux does for a bad
-pointer a program dereferences itself. The backend's own lends must stay
+pointer a program dereferences itself. The end is the kernel's doom, not a
+signal: a `SIGSEGV` the process catches or ignores changes nothing, its
+handler never runs, and the same holds for a memory fault the process makes
+itself. Linux would run such a handler; no program M6 carries installs
+one. The backend's own lends must stay
 within `PIPE_AREA_LEN_MAX` and use the access the call needs: a mistake
 there is the process's `BadArg` or `BadBuffer` too, and its cases hold each
 call shape's lends (Section 6.6).
@@ -1163,7 +1226,7 @@ in pid 1 is not pid 1 ending (below).
 | `SpawnFds` | up to four fd inlets per message with their fd numbers | status |
 | `SpawnGo` | for an exec, the caller's pending set | the pid, or an errno; nothing to a successful exec, whose caller `procd` ends |
 | `Wait` | a pid or group, `WNOHANG` | held until a matching child has ended: its pid and Linux status word |
-| `Kill` | pid, process group or `-1`, signal | status |
+| `Kill` | pid, process group or `-1` (every POSIX process but the caller, as on Linux), signal | status |
 | `SetPgid`, `SetSid`, `GetPgid` | the words | status, or the id |
 
 Each process has its own connection because `Wait` is held: a held exchange
@@ -1203,7 +1266,9 @@ own. The core then, in this order:
    with a `Stat` as `chdir` is. Then the entries still marked `FD_CLOEXEC`
    are dropped, as an exec drops them. The parent's own table never changes.
    An action that fails ends the spawn with its errno before `procd` hears
-   of it.
+   of it. The plan's cwd and its fd records, with each directory's path,
+   must fit `SPAWN_META_MAX` (64 KiB), and a plan that does not answers
+   `ENOMEM` before anything is sent.
 3. **Finds the executable, relative to the plan's cwd.** A path with a `/`,
    or any path without the search flag, is opened through `namespaced` with
    `O_EXEC`, a relative one against the plan's cwd, as musl's child resolves
@@ -1253,7 +1318,8 @@ connection.
 
 `posix_spawn` then answers 0 and the pid, or the errno: `E2BIG`, `ENOENT`,
 `EACCES` (finding 1's execute-bit check), `ENOEXEC` (a file that is not an
-sosimg), `ENOMEM`, `EBADF`, or what an `addopen` answered. A failed spawn
+sosimg), `ENOMEM`, `EBADF`, `EAGAIN` (evicted at `procd`'s cap, below), or
+what an `addopen` answered. A failed spawn
 leaves no child, so nothing is left to reap. M6's backend supports every file
 action musl defines, `addopen` and the two `chdir` ones included, because
 each is a few lines over what the backend already does for `open` and
@@ -1302,7 +1368,7 @@ order:
    each says the offset it continues at, which must be the count of bytes
    `procd` has taken so far, and lends the next `min(8192, what remains)`
    bytes in the same shape. The common spawn's block is far below 8 KiB, so
-   it sends none; a block at `ARG_MAX` sends 16.
+   it sends none; a block of length `L` sends `ceil((L - 8192) / 8192)`.
 3. **`SpawnFds`**, zero or more, once the block is whole: up to four fd
    inlets a message with their child-side numbers.
 4. **`SpawnGo`**, once: the reply is the pid or the errno, or nothing to a
@@ -1311,7 +1377,24 @@ order:
 Each is a plain `Call`, which `procd` answers once it has copied the
 request's areas, so the parent's lends end at each reply and the core's spawn
 is never cut short by a signal (a write is plain for the same reason,
-Section 3.8). `procd` copies each request's areas straight into the spawn
+Section 3.8).
+
+**Where the block lives in the parent: nowhere whole.** argv and envp lie
+scattered in the caller's memory, and an area is one range, so the block is
+made in pieces. The core keeps one fixed 8 KiB staging buffer in its static
+storage, never in the Saw arena (64 KiB, Section 6.4) and never in a chunk
+of its own. Step 1's count has already given the block's length and the
+header's numbers, so the core writes the header and then walks the block's
+parts in order with a cursor (argv's strings, envp's strings, the cwd, each
+planned fd's record with a directory's path), copying from the caller's
+memory into the staging buffer until it is full or the block ends; it lends
+the buffer's two halves with `SpawnBegin` or a `SpawnArgs`, and refills it
+once the plain `Call` has returned, which is after `procd` copied it. The
+main thread is the only one that spawns, so one buffer serves every spawn.
+A string the caller does not own faults the process at the copy (Section
+3.4).
+
+`procd` copies each request's areas straight into the spawn
 record at the request's offset, one kernel copy from the parent's memory to
 the record, and holds every area op to the lengths the request's meta gave.
 SO-268, a restartable area copy that would let `PIPE_AREA_LEN_MAX` grow past
@@ -1328,6 +1411,33 @@ pieces come), the fd inlets and numbers taken so far, and, for an exec, the
 signals it is holding for the caller's pid (below). No process exists until
 `SpawnGo`.
 
+**How many `procd` holds.** A raw client can send `SpawnBegin` and stop, and
+nothing else ends that spawn while the client lives, so half-built spawns
+are bounded three ways:
+- **A cap.** `procd` holds at most `SPAWN_PENDING_MAX` (8) half-built
+  spawns at once, across all its connections. A `SpawnBegin` that finds the
+  cap reached abandons the half-built spawn that has waited longest for its
+  next message, counted in `procd`'s own sequence of spawn messages and not
+  by any clock, and goes on; that client's next message on the spawn
+  answers `EAGAIN`. A spawn in progress sends its messages back to back, so
+  the one evicted is a stalled one unless more than the cap begin while it
+  is between two messages; then it fails with `EAGAIN`, a resource error
+  `posix_spawn` may answer, and the core does not retry it.
+- **Rows.** A record is the only grant row a spawn takes in `procd`, so
+  half-built spawns hold at most `SPAWN_PENDING_MAX` of `procd`'s 64 rows,
+  and its image, heap and own mappings keep the rest whatever its clients
+  do.
+- **Bytes.** The block's bound is `ARG_MAX` for argv and envp plus
+  `SPAWN_META_MAX` (64 KiB) for the cwd and the fd records with their
+  directory paths, so a record is at most about 192 KiB and the half-built
+  spawns at most about 1.5 MiB of the user pool, charged to `procd`. A spawn
+  whose cwd and inherited directory paths exceed `SPAWN_META_MAX` answers
+  `ENOMEM` at the core's count, before anything is sent.
+
+The case `procd_spawn_stall` holds it: `SPAWN_PENDING_MAX` + 2 raw clients
+each send `SpawnBegin` and stop; a spawn of a Saw child from the archive
+then succeeds, and each evicted client's next message answers `EAGAIN`.
+
 **An abandoned spawn releases all of it**: the record, unmapped and released
 to the pool; every carried handle; and, for an exec, the held signals,
 posted to the old signal pipe if the caller is still alive (as a failed
@@ -1343,11 +1453,10 @@ reaches its own parent's `wait4` as killed by `SIGSEGV`.
 **`E2BIG` at `ARG_MAX`.** The core counts argv and envp before it sends
 anything (step 1). `procd` holds a raw client to the same bound twice: at
 `SpawnBegin`, a declared argv and envp count above `ARG_MAX`, or a declared
-length above the block's bound (`ARG_MAX`, plus `PATH_MAX` for the cwd and
-for each declared fd, plus a fixed header per fd, the fd count being at most
-the child's handle-table room), answers `E2BIG` and abandons the spawn before
-anything is allocated or copied; at `SpawnGo`, the block it parses must count
-exactly what was declared, and one that does not is `E2BIG` too.
+length above the block's bound (`ARG_MAX` plus `SPAWN_META_MAX`), answers
+`E2BIG` and abandons the spawn before anything is allocated or copied; at
+`SpawnGo`, the block it parses must count exactly what was declared, and one
+that does not is `E2BIG` too.
 
 **Misuse** of the sequence is possible only for a client that writes its own
 requests (finding 4); each kind is answered as below and abandons the spawn
@@ -1357,7 +1466,8 @@ as above:
 |---|---|
 | a second `SpawnBegin` while one is half-built | `EINVAL`; both spawns released |
 | `SpawnArgs`, `SpawnFds` or `SpawnGo` with no `SpawnBegin` | `EINVAL`; the message's handles released |
-| a `SpawnArgs` whose offset is not the count of block bytes taken, or that comes after `SpawnFds` | `EINVAL`; the spawn released |
+| a `SpawnArgs` whose offset is not the count of block bytes taken, or that comes after the block is whole (it would lend 0 bytes and pass as a no-op) or after `SpawnFds` | `EINVAL`; the spawn released |
+| any message on a spawn `procd` evicted at the cap | `EAGAIN`; its handles released |
 | a `SpawnBegin` or `SpawnArgs` whose areas are not the shape above (`Read` areas, one of up to 4 KiB or two of which the first is 4 KiB, together exactly `min(8192, what remains)`), judged from the request's meta before any copy, so `procd` never faults itself | `EINVAL`; the spawn released |
 | `SpawnFds` or `SpawnGo` before the block is whole | `EINVAL`; the spawn released |
 | a declared argv and envp count above `ARG_MAX`, a declared length above the block's bound, or a parsed block that does not count what was declared | `E2BIG`; the spawn released |
@@ -1430,17 +1540,28 @@ without `/proc`.
 
 **`waitpid` and exit status.** `wait4` is a `Wait` call, held by `procd`
 until a matching child ends. `procd` turns the kernel's status word into
-Linux's:
+Linux's, reading the child's `Process.Death` record (`DeathRecord`) for a
+fault: its `cause` says which kind of end it was, and for a hardware fault
+(`DeathCause.Trap`, whose status code is 0) its `trap_cause` holds the HAL's
+cause word, on arm64 the `ESR_EL1` the trap was taken with, whose exception
+class tells a memory fault from an illegal instruction:
 
-| kernel status | Linux status |
+| kernel status (`DeathRecord.cause`) | Linux status |
 |---|---|
 | `Exited`, code below 256 | exited with that code; the backend's `_exit` and `exit` mask their code with `0xff`, so `_exit(258)` reports exited 2 (finding 3) |
 | `Exited`, code `0x100 \| sig` (the backend's convention for a default-action signal, which only the signal thread produces) | killed by `sig` |
 | `Killed`, code `sig` (`procd`'s own `Kill`) | killed by `sig` |
-| `Faulted`, a memory fault, or a bad buffer or argument handed to the kernel (`BadBuffer`, the death of Section 3.4's bad pointer, at the send or at a server's copy; `BadArg`, a backend bug) | killed by `SIGSEGV` |
-| `Faulted`, an illegal instruction | killed by `SIGILL` |
-| `Faulted`, a panic (`Panic`) | killed by `SIGABRT` |
-| `Faulted`, any other code the kernel ends a process for (a backend bug) | killed by `SIGSEGV` |
+| `Trap`, `trap_cause` an instruction or data abort (a memory fault) | killed by `SIGSEGV` |
+| `Trap`, `trap_cause` an undefined instruction | killed by `SIGILL` |
+| `Trap`, `trap_cause` a PC or SP alignment fault | killed by `SIGBUS` |
+| `Fault`, code `BadBuffer` (the death of Section 3.4's bad pointer, at the send or at a server's copy) or `BadArg` (a backend bug) | killed by `SIGSEGV` |
+| `Panic` | killed by `SIGABRT` |
+| any other cause or code the kernel ends a process for (a backend bug) | killed by `SIGSEGV` |
+
+These are the kernel's ends, not signal deliveries: a process that has
+caught or ignored `SIGSEGV`, `SIGILL` or `SIGBUS` is ended all the same,
+and its handler never runs, because SOS delivers no fault to the faulting
+process (Section 3.4).
 
 `SIGCHLD` is posted to the parent's signal pipe at each child's death.
 
@@ -1539,8 +1660,23 @@ that none is lost (each signal posted is handled at least once after its last
 post, as standard signals coalesce) and that no signal ends the process or
 runs its handler while it is blocked. It runs as a hosted test of the
 signal-state module on two host threads, which are truly parallel, and on
-arm64 under QEMU on both of the board's cores. A mutant with plain stores and
-loads in place of the atomics must fail the hosted run.
+arm64 under QEMU on both of the board's cores.
+
+A storm finds an ordering bug only when the threads happen to meet in the
+window, so its mutants are not relied on to go red:
+- **The ordering is held deterministically.** The signal-state module's
+  two sides are written as steps (set pending, read the mask; store the
+  mask, re-read pending), and a hosted test runs every interleaving of one
+  signal's arrival against one `sigprocmask` lowering, step by step on one
+  thread. Its mutant, a `sigprocmask` that does not re-read the pending set
+  after its store, loses the signal in the interleaving where the arrival
+  reads the old mask, and goes red every run.
+- **The atomics are a review-time mutant.** A mutant with plain stores and
+  loads in place of the atomics is wrong on a weakly ordered core, but a
+  storm on a coherent host or under QEMU's TCG need not show it in any
+  number of runs, so it is not a case; the atomics are held by review and by
+  the interleaving test's step boundaries, each of which is one atomic
+  access.
 
 For each signal it reads:
 
@@ -1699,7 +1835,15 @@ per request (the path's `ReadArea`, the post to the next server and the
 release of its claim), and a server that was itself forwarded the request
 spends one more first, the length query of Section 3.3; every hop adds a
 kernel message copy and a switch. Counts are design estimates; the cases in
-Section 6.6 pin the client-side ones exactly.
+Section 6.6 pin the client-side ones exactly, with one restriction:
+`ProcessOp.Stats` counts every trap the process takes, its signal thread's
+included, and a child's death posts `SIGCHLD`, which the signal thread takes
+and drops on whichever core and at whatever moment it runs. So the case
+asserts exact counts only on rows whose window holds no signal post (it
+keeps the spawn row's child alive until after its second read), and prints
+the `waitpid` and `^C` rows without asserting them. Waiting on a count the
+signal thread keeps would not do: the thread's next wait is a trap it takes
+after it has counted, so a read can fall between the two.
 
 **Per hop of a lookup:** 3 traps in the first forwarding server, 4 in a
 later one, 1 message copy, 1 switch. **The answering server:** 4 traps for
@@ -1806,8 +1950,16 @@ it (Section 8, question 5).
 
 **The stack.** The kernel grants every process a 16 KiB stack at its
 destination's top (`ROOT_STACK_LEN`), the same for every child. toysh's
-recursive parser needs more, so the backend's start-up allocates a 256 KiB
-stack from the user pool, maps it, and switches to it before musl runs. An
+recursive parser needs more, so the backend's start-up allocates a stack
+from the user pool, maps it, and switches to it before musl runs. Its
+length is `POSIX_STACK_LEN` (256 KiB) plus the argument block the start-up
+lays on it (argv's and envp's strings and pointers and the auxiliary
+vector), rounded up to whole pages, so the program has 256 KiB of stack
+below its arguments whatever they are: about 260 KiB for a common command,
+and at `ARG_MAX` (128 KiB of argv and envp, counted as toybox counts) about
+388 KiB, of which the arguments take 128 KiB and the program keeps 256 KiB.
+A fixed 256 KiB would have left toysh half its stack at `ARG_MAX`, which no
+measurement says is enough. An
 overflow must fault, so the stack needs a page below it that no row grants:
 the unit places it so (as the first mapping, directly above the kernel's own
 stack grant, whose guard page then lies below both, is one way), and a case
@@ -1911,7 +2063,7 @@ bytes on every board.
 | `posix/musl/` | the vendored musl, a Blade package (`musl`) |
 | `posix/rt/` | `sosposix`, the backend: `src/core/` (the core), `src/cabi/` (the C boundary), `src/linux/` (the Linux front end, its generated `LinuxSyscall` table among it), `glue/` (the core's and the C boundary's C), `linux/` (the Linux front end's C) |
 | `posix/toybox/` | the vendored toybox, a Blade package building the image, with toybox's own `tests/` for the configured commands (Section 6.7) |
-| `posix/tests/` | the C programs of the backend's guest cases and of the seam suite (Section 6.7), each a POSIX program written against the POSIX API alone; `layouts.c`, the decoder's layout asserts; `native-read/`, the native-export fixture (Section 3.1), shipped in no image; `split-check/`, the hosted check of the core's split |
+| `posix/tests/` | the C programs of the backend's guest cases and of the seam suite (Section 6.7), each a POSIX program written against the POSIX API alone; `layouts.c`, the decoder's layout asserts; `native-read/`, the native-export fixture (Section 3.1), shipped in no image; `split-check/`, the fixture trees of `posix_split`'s red cases |
 | `posix/libc-test/` | the vendored subset of musl's libc-test, with its expected-failure list (Section 6.7) |
 | `posix/runner/` | `posixrun`, the single-boot runner's guest process (Section 6.8) |
 | `drivers/nsproto/` | the namespace protocol, every namespace server's wire |
@@ -1994,8 +2146,10 @@ link error, never a silent choice of one.
 Blade today links a package's compiled C as objects only, so musl's objects
 would all be linked and a native `read` would be a duplicate definition. The
 lazy link is an SL request (question 17): a `[native]` key that has Blade
-link a package's compiled C as archive members, by `ld.lld`'s
-`--start-lib`/`--end-lib` around them or by an archive it makes. M6's images
+make an archive of a package's compiled C (`llvm-ar` over the objects it
+already compiles) and pass it to sawc with `--link-archive`, as Blade's link
+plan already passes a prebuilt archive, in place of one `--link-object` per
+object. M6's images
 ship no native export, so only the `posix_native_read` fixture needs it, and
 the shipped images link the same code either way: `--gc-sections` already
 drops what nothing reaches, and the lazy link only stops pulling it in. The
@@ -2218,8 +2372,10 @@ fail if the two disagree.
 **The POSIX link script** (`posix/rt/posix.ld`) is the board's user script
 plus `.tdata`/`.tbss` with the symbols the backend's program header needs,
 and `.init_array`/`.fini_array` kept. Its arena (the Saw runtime's) is small,
-64 KiB, and serves the core's own allocations (Section 3.1, rule 6); musl's
-`malloc` serves the program.
+64 KiB, and serves the core's own small allocations (Section 3.1, rule 6):
+the spawn plan, a directory fd's path. A spawn's argument block never lives
+there: it is made 8 KiB at a time in a fixed staging buffer in the core's
+static storage (Section 3.6). musl's `malloc` serves the program.
 
 **The image.** One hand-written description,
 `tests/images/posix_shell_arm64.toml`:
@@ -2376,22 +2532,22 @@ boot of their own run through the single-boot runner (Sections 6.7 and
 |---|---|
 | `ns_*` | `namespaced` with test servers mounted: longest-prefix forwarding, prefix stripping by the forwarded offset into the client's path area, a chain of three, a lookup held until its mount arrives, a mount handle given to a process that exits without mounting, after which a lookup under the point answers `ENXIO` (finding 8), `EXDEV` across mounts, a mounted server killed mid-chain (the client's call answers `PeerClosed`, later lookups `ENXIO`), a mount refused without a handle, a mounted server's `Covers` answered with the points below it and a `Lookup` of a covered name answering `EXDEV` (finding 6), a raw client's path with `.`, `..`, an empty component or a trailing `/` answering `EINVAL` at a server's root and under a mount point (finding 7), a far server's length query before it reads the path, and a raw forwarder's skip past the path answered `EINVAL` to the client with no server ended; and in `nscore`'s hosted tests, `Covers` refused on a namespace connection and the two mutants (`Covers` from any connection, `..` let through) failing, and over the fake transport's two outcomes of a bad area: a server op outside what was lent failing the test, and a client's broken area answering `NoArea` with the request dropped and the server's state whole |
 | `imagefs_*`, `tmpfs_*`, `devfs_*`, `pipe_*` | each server driven by a Saw client through `namespaced`: open, read and write through areas (4 KiB in one area, 8 KiB in two, 64 KiB in 8 requests, a short one inline), stat, readdir into two areas with an entry across their boundary, `Lookup` on a directory and `EXDEV` at a covered name, rename and unlink while open, hard links, `Image` and its execute-bit refusal (finding 1), tmpfs's write generation (finding 2); a client whose sibling thread unmaps a read's buffer while the request is out, which ends with `BadBuffer` while the server's op answers `NoArea` and the server serves the next client with its state whole; pipes and end of file, `PIPE_BUF` in one area, a write over 4 KiB taken in part, and a writer whose buffer is gone at a held write's copy, which ends while the pipe keeps nothing of it and a reader then reads the bytes written before |
-| `procd_*`, `ttyd_*` | spawn of a Saw child from the archive, wait, kill, zombies, orphans, a child ended for a bad buffer read back as killed by `SIGSEGV`; a spawn block of over 8 KiB in `SpawnArgs` pieces; from a raw `procproto` client: a parent killed between `SpawnBegin` and `SpawnGo`, and one killed between two `SpawnArgs`, each leaving no process, pid, record or handle behind (finding 4), a parent whose lent block is unmapped before a `SpawnArgs` copy, which ends with `BadBuffer` while `procd` releases the spawn and serves on, each misuse of Section 3.6's table answered as it says, `Image` through an `O_RDONLY` connection on a mode-644 tmpfs file answering `EACCES` (finding 1), and an exec whose sender keeps running and posts a `Wait`: it is ended, its `Wait` reaps nothing and is never answered, and the new image runs as its pid (finding 15); an exec in pid 1 leaving the machine up; typed lines, erase, `^C` reaching `procd`, `/dev/console` reached through devfs's alias |
+| `procd_*`, `ttyd_*` | spawn of a Saw child from the archive, wait, kill, zombies, orphans, a child ended for a bad buffer read back as killed by `SIGSEGV`; a spawn block of over 8 KiB in `SpawnArgs` pieces; from a raw `procproto` client: a parent killed between `SpawnBegin` and `SpawnGo`, and one killed between two `SpawnArgs`, each leaving no process, pid, record or handle behind (finding 4), a parent whose lent block is unmapped before a `SpawnArgs` copy, which ends with `BadBuffer` while `procd` releases the spawn and serves on, `procd_spawn_stall` (`SPAWN_PENDING_MAX` + 2 raw clients stop after `SpawnBegin`, a normal spawn still succeeds, the evicted clients' next messages answer `EAGAIN`), each misuse of Section 3.6's table answered as it says, `Image` through an `O_RDONLY` connection on a mode-644 tmpfs file answering `EACCES` (finding 1), and an exec whose sender keeps running and posts a `Wait`: it is ended, its `Wait` reaps nothing and is never answered, and the new image runs as its pid (finding 15); an exec in pid 1 leaving the machine up; typed lines, erase, `^C` reaching `procd`, `/dev/console` reached through devfs's alias |
 | `posix_hello` | a C program through musl and the backend: `printf` (including `%Lf`), `exit(3)` read back by root |
 | `posix_malloc` | `mallocng` over the chunk allocator: many sizes, frees, a chunk returned to the pool (the pool's `Available` before and after) |
 | `posix_files` | `open`, `read`, `write`, `readv` and `writev` of three vectors, one longer than 4 KiB, whole; a 64 KiB `read` of a file in 8 requests and a pipe's `read` that answers after its first request's bytes; `getdents64` with a 64 KiB buffer answering at most 8 KiB; `lseek`, `stat`, `unlink` while open, `rename`, on `/tmp` and the archive; two processes appending 4 KiB records with `O_APPEND`, none interleaved; a path of `PATH_MAX` bytes and one longer (`ENAMETOOLONG`) |
 | `posix_bad_pointer` | each child dies and its parent's `waitpid` reads killed by `SIGSEGV`: `read` into an unmapped address, `read` into a string literal (read-only), `write` from an unmapped address, `stat` of a path pointer past the mapping, `posix_spawn` with an argv string past the mapping; and a caught `SIGUSR1` whose `SA_RESTART` handler unmaps the buffer of a blocked pipe `read`, after which the writer's bytes end the reader and stay in the pipe for the parent to read. No case expects `EFAULT` |
 | `posix_spawn_wait` | `posix_spawn`, `waitpid` statuses: exit codes, `_exit(258)` reporting exited 2 (finding 3), killed by signal, faulted; a mode-644 tmpfs file is `EACCES` (finding 1; the `O_RDONLY` half is `procd_*`'s, since the backend always opens `O_EXEC`); write, spawn, rewrite, restore the mtime, spawn again runs the new code (finding 2) |
 | `posix_spawn_actions` | file actions applied in order: `addclose` (and of an fd not open, ignored), `adddup2` (onto itself clearing `FD_CLOEXEC`; `0` to `1` before a pipe to `0`, the swap `xpopen_setup` makes), `addopen` with `O_CREAT` in `/tmp` relative to an `addchdir_np`, `addchdir_np("/bin")` then the path `./ls`, which runs `/bin/ls` (finding 9), `posix_spawnp` with an `addopen(O_CREAT\|O_EXCL)` and a `PATH` whose first entry holds a mode-644 copy of the program, which succeeds with the second entry and creates the file once (finding 10), close-on-exec fds not inherited, a directory fd inherited with its path (the child's `fchdir` to it and `openat` of a plain name under it), the parent's table unchanged after; attributes: `SETPGROUP` (a `kill` of the new group reaches the child alone), `SETSID`, `SETSIGMASK` (a signal sent before the child unblocks it is delivered at the unblock), `SETSIGDEF` (an ignored `SIGTERM` defaulted in the child; a caught one is default in any case) |
-| `posix_spawn_fail` | `posix_spawn` answers `ENOENT`, `ENOEXEC` (a text file), `EBADF` (an `adddup2` from a closed fd) and leaves no child (`waitpid` answers `ECHILD`); argv and envp counted at exactly `sysconf(_SC_ARG_MAX)` spawn, in `SpawnBegin` and 16 `SpawnArgs`, and the child sees them whole, and one byte more answers `E2BIG` before anything is sent (finding 11); `posix_spawnp` goes past an `EACCES` entry of `PATH` to a later one; `fork` and `vfork` answer `ENOSYS` |
+| `posix_spawn_fail` | `posix_spawn` answers `ENOENT`, `ENOEXEC` (a text file), `EBADF` (an `adddup2` from a closed fd) and leaves no child (`waitpid` answers `ECHILD`); argv and envp counted at exactly `sysconf(_SC_ARG_MAX)` spawn, in `SpawnBegin` and as many `SpawnArgs` as the block needs (the guest case asserts no count; layer 1's hosted spawn tests assert the count for fixed argv shapes), and the child sees them whole, and one byte more answers `E2BIG` before anything is sent (finding 11); `posix_spawnp` goes past an `EACCES` entry of `PATH` to a later one; `fork` and `vfork` answer `ENOSYS` |
 | `posix_alarm` | a caught `SIGALRM`: `alarm(1)`, then `pause()` until the handler's flag is set, each `pause` answering `EINTR` once the handler has run, whether the signal came before the park or during it (the case waits on the handler, never on the clock); `alarm(1000)` then `alarm(0)` answers more than 0 and at most 1000, and `getitimer` then reads zero (a stall long enough to break the lower bound outlasts the harness's timeout first); `setitimer` with an interval: the handler's count reaches 2, waited on; `ITIMER_VIRTUAL` is `EINVAL`; a negative `tv_sec` and a `tv_usec` of 10^6 are `EINVAL`, and the largest `tv_sec` is accepted and never fires before the case ends; a 1 µs interval with a caught `SIGALRM`, after which the parent's `kill -TERM` ends the child, read as killed by `SIGTERM` (finding 14); default `SIGALRM` ends a child, which its parent reads as killed by `SIGALRM` |
 | `posix_alarm_race` | in an image with no tick, on one core, so the signal thread cannot run while the main thread does: `alarm(1)`, a spin on `clock_gettime` (a syscall that never reschedules) until the deadline has passed, then `alarm(0)` answers 0 and the `SIGALRM` handler runs at its return (finding 13). A stalled host only lengthens the spin. Two-core variant: the signal thread on core 1 is held by a probe hook between its wait's return and its delivery, and released only once the main thread's `alarm(0)` has answered; the handler must run exactly once. A mutant whose disarm raises on the deadline alone, ignoring the count `Disarm` answered, runs it twice |
 | `posix_signals` | a caught `SIGUSR1` interrupting a blocked pipe read (`EINTR`, and `SA_RESTART`), default `SIGTERM`, `SIGKILL`, `SIGPIPE`; a blocked `SIGUSR1` left pending across `exec`, delivered when the new image unblocks it, and an interval timer still firing after the `exec` (finding 16) |
-| `posix_signal_storm` | the toggle-under-kill-storm case (finding 5): on arm64, and as a hosted test on two host threads with a racy mutant that must fail |
-| `posix_ipc_costs` | the client's exact syscall counts for each row of Section 3.10's table, from `ProcessOp.Stats` before and after |
-| `posix_core` | a Saw program under musl's start-up that calls the core's operations directly and names no syscall number (Section 3.1) |
-| `posix_split` | the hosted split check of Section 3.1 over `posix/rt/src/`, with its three mutant trees refused by file and name |
-| `posix_native_read` | the native `read` fixture beside musl's `fread` on one fd (Section 3.1); `posix_native_read_mutant_table` must fail |
+| `posix_signal_storm` | the toggle-under-kill-storm case (finding 5): on arm64, and as a hosted test on two host threads; the hosted interleaving test with its ordering mutant, which must fail (Section 3.8) |
+| `posix_ipc_costs` | the process's exact syscall counts for each row of Section 3.10's table that has no signal traffic in its window, from `ProcessOp.Stats` before and after; the spawn row's child is held alive (blocked on a pipe the case holds) until after the second read, so no `SIGCHLD` is posted inside the window; the `waitpid` and `^C` rows, whose windows hold a post the signal thread takes on either core, are printed and not asserted (Section 3.10) |
+| `posix_core` | a Saw program under musl's start-up that calls the core's operations directly, names no syscall number, and installs a handler through `core.sigaction` that runs at an operation's return, at `EINTR` and before an `SA_RESTART` resume (Section 3.1); `posix_core_mutant_finish` must fail |
+| `posix_split` | the runner check of Section 3.1 over `posix/rt/src/`, the glue's objects and musl's defined symbols, with its six mutant trees refused by file and name |
+| `posix_native_read` | the native `read` fixture beside musl's `fread` on one fd, its call counter at exactly the program's own `read` calls (Section 3.1); `_mutant_table`, `_mutant_noexport` and `_mutant_muslfirst` must fail |
 | `toybox_script` | `sh /etc/m6.sh`: the commands of the transcript below, non-interactive, output asserted line for line, plus the spawn patch's paths and the shell's features without fork: `( ... )` and `$( ... )` (the re-exec of `/bin/toybox`, with a variable set before it read inside); `sh -c 'exit 4' & wait $!; echo $?` printing 4; `{ echo a; echo b; } \| cat` (a compound command in a non-last segment, a subshell) printing `a` and `b`; a here-doc (`cat <<EOF`, kept by toysh in an unlinked `/tmp` file); a missing command (127); a script without `#!` run through `sh --`; a file without its execute bit run through `find -exec` (126); `xargs` running a command with `/dev/null` as its stdin, and splitting a long input into more than one command with none refused; process substitution (`cat <(echo x)`) failing with `ENOENT`, as M6 cuts it (Section 6.4) |
 | `toybox_shell` | the interactive transcript below, typed as a dialogue |
 
@@ -2555,6 +2711,17 @@ before M6's last unit lands; the gate carries one or two quick shards (the
 seam suite's `stdio` and `dirent`, and one toybox shard) on the arm64
 profile, so a change that breaks the seam is red at once.
 
+**Where there is no hvf.** `arm64-hvf` needs the host's hypervisor. The
+runner asks for it before the profile builds anything, as sawlang's
+freestanding runner asks for its emulators: where it is known absent (a
+host that is not an Apple arm64 Mac, or `sysctl kern.hv_support` answering
+0), the profile is skipped by name with the reason printed, and nothing is
+skipped silently; where it cannot be determined (the `sysctl` fails or
+answers something else), the profile fails by name. The gate server runs on
+an Apple M4 Max with `kern.hv_support` 1, so the server runs `arm64-hvf`,
+and that machine is where U19 to U21 must go green; a run elsewhere without
+hvf can still run the shards on TCG arm64 with `--arch arm64`.
+
 ### 6.8 The single-boot runner
 
 Layers 3 and 4, and any guest suite that is not testing the kernel itself,
@@ -2578,16 +2745,25 @@ test, in list order:
    `/dev/null`, stdout and stderr one file in the directory, a process group
    of its own (`SETPGROUP` 0), the default dispositions.
 3. It waits for the test with a **hang guard**: an `alarm` of the suite's
-   guard length, a generous multiple of what any test needs, so that only a
-   test that is stuck reaches it. When it fires, the runner kills the test's
-   process group with `SIGKILL` and records the test as hung. The guard
-   guards against hangs and asserts nothing about time: a test that finishes
-   is judged by its status alone, however long it took, and a hung test is
-   red as a harness timeout is (CLAUDE.md's timing rule).
-4. It kills whatever is left of the test's process group, and reaps every
-   child until `waitpid(-1)` answers `ECHILD`; being pid 1, it is also the
-   parent of every orphan the test left. No test's process outlives its
-   turn.
+   guard length. When it fires, the runner records the test as hung and
+   goes on to step 4. The guard guards against hangs and asserts nothing
+   about time: a test that finishes is judged by its status alone, however
+   long it took, and a hung test is red as a harness timeout is (CLAUDE.md's
+   timing rule). The guard is measured in guest time, which follows the
+   host, and the same shards run on `arm64-hvf` and on TCG, which is many
+   times slower, so the guard is sized for the slowest profile a suite runs
+   on, TCG arm64, and is the same on every profile: a generous multiple of
+   the slowest test's TCG run. A test that needs more than that on TCG is
+   split, not given a longer guard.
+4. It kills **every process but itself** with `SIGKILL` (`kill(-1,
+   SIGKILL)`, which `procd` serves as every POSIX process but the caller),
+   and then reaps every child until `waitpid(-1)` answers `ECHILD`; being
+   pid 1, it is the parent of every orphan the test left. Killing only the
+   test's process group would not do: a test may make groups and sessions
+   of its own (`SETPGROUP`, `SETSID`, toybox's `setsid`), a survivor
+   outside the group would be re-parented to pid 1, and `waitpid(-1)` would
+   then block on it and lose every later test of the boot. No test's process
+   outlives its turn.
 5. It prints the test's output file, each line indented, then its result
    line, and removes the directory.
 
@@ -2632,8 +2808,13 @@ way the case is red, with the tests after it reported as not run.
   transcript whose `END` count disagrees with the `RESULT` lines;
 - compares them with the suite's checked-in expected-results file
   (`expected.toml`: each test's or testcase's expected outcome, `pass` by
-  default, or `fail` or `hung` with the reason), so a test that newly passes
-  is reported too and its entry must go;
+  default, or `fail` with the reason), so a test that newly passes is
+  reported too and its entry must go. `hung` is allowed only for a test
+  that blocks forever by construction (it waits on a pipe nothing writes,
+  say), and its entry says what the construction is; a test that is merely
+  slow may never be expected `hung`, since the same test can hang on TCG
+  and pass on `arm64-hvf`, and an outcome that flips with the host's speed
+  is no expectation;
 - reports each failure by name, with its output lines;
 - takes a subset: `--case NAME --test T1,T2` boots the shard holding them
   and types their names, which is how one test is rerun.
@@ -2661,7 +2842,7 @@ a request with its areas needs SO-271 too.
 | # | unit | depends on | test plan | rulings |
 |---|---|---|---|---|
 | U1 | **arm64 limits (K1, K2, K3) and the Timer's cleared count (K5).** Window, bodies, grant rows, kernel region, board RAM, handle blocks, extents; root's physical base apart from `USER_IMAGE_BASE`; board.toml and the builder's numbers; `TimerOp.Arm` and `Disarm` answering the fire count they clear. | - | a case mapping and touching 48 MiB in a process; a destination over 2 MiB loads; a 200-entry handle table; a Timer disarmed after its deadline passed with the interrupt not yet serviced answers 1, with a mutant dropping the catch-up; the whole suite unchanged on every profile | Q5, K5 |
-| U2 | **musl package.** `tools/vendor` for musl, the subset, `generated/`, `LinuxSyscall` generated from `bits/syscall.h`, the overlay with `__sos_syscall` as a stub answering `-ENOSYS`, Blade package, linked lazily once Blade can (question 17; objects until then). | - | builds for aarch64; a C test (`strlen`, `qsort`, `snprintf` of integers, `strtol`) printing through a raw debug-print stub, on arm64 | Q1, Q15, Q17 |
+| U2 | **musl package.** `tools/vendor` for musl, the subset, `generated/`, `LinuxSyscall` generated from `bits/syscall.h`, the overlay with `__sos_syscall` as a stub answering `-ENOSYS`, Blade package, linked as an archive through `--link-archive` once Blade can (question 17; objects until then). | - | builds for aarch64; a C test (`strlen`, `qsort`, `snprintf` of integers, `strtol`) printing through a raw debug-print stub, on arm64 | Q1, Q15, Q17 |
 | U3 | **binary128 helpers**, by SL request or vendored compiler-rt. | - | the helpers' own tests; `posix_hello`'s `%Lf` line | Q6 |
 | U4 | **`nsproto` and `nscore`.** The wire; path reading from area 0 at the forwarded offset, after the far server's length query, and splitting; every area op held to the lengths given or asked; the canonical-path check (finding 7); the mount table and longest-prefix match; forwarding with the obligation and the skip offset, a skip past the path answered `EINVAL`; covered names and the `Covers` exchange on the mount handle (finding 6); `EXDEV` across mounts; held lookups under an unmounted point and `ENXIO` when the mounter dies or exits first (finding 8); `ENXIO` after a mounted server's death; description connections and their attachments; area copies of one or two areas, copy before commit, and `NoArea` as "drop the request and release its state"; the server-side reply framing. Hosted, over a fake transport that models areas and both outcomes of a bad one. | - (no kernel) | hosted tests for every op and refusal, each refused path shape with the `..` mutant, `Covers` refused on a namespace connection with its mutant, a three-server chain reading one path at three offsets, a death mid-chain, a far server's query and a forwarder's bad skip, a server op outside what was lent failing the test, a client's broken area answering `NoArea` with the server's state whole; added to `HOSTED_TESTS` | Q2, Q3 |
 | U5 | **The archive and mounts in `sosimage`.** `[archive]` (packages, hard links, directories, files), the newc writer, the row, the `blob` record; `[[mount]]` entries, their connections in the plan, the hosts' `mountconfig`, and their refusals. | U2 (a POSIX package to build) | builder tests (an archive's bytes, every refusal); a case where a Saw process given the blob lists it | Q9, Q10 |
@@ -2670,14 +2851,14 @@ a request with its areas needs SO-271 too.
 | U8 | **tmpfs**: files, directories, hard links, unlink while open, rename, the write generation and its `Image` cache (finding 2), the execute-bit check (finding 1), `O_APPEND` per request. | U6; SO-270, SO-271 | hosted tests of the tree; `tmpfs_*` cases through `namespaced` | Q12, Q18 |
 | U9 | **devfs**: `null`, `zero`, `urandom`, the `/term` mount point and the `console` and `tty` aliases. | U6; SO-270, SO-271 | `devfs_*` cases; an alias forwarding to a test server mounted at `/term` | Q7 |
 | U10 | **`piped`**: pipes over the description ops; held reads and writes, `PIPE_BUF` in one area op, a longer write taken in part, copy before commit, `NoArea` at a held copy leaving the pipe whole, end of file and `EPIPE`. Hosted core and process. | U4; SO-270 | hosted tests, exhaustive over the ring, with a writer whose buffer is gone at the held copy; `pipe_*` cases on the three gate profiles | Q16 |
-| U11 | **`procproto` and `procserve`.** Pids given at creation, the half-built spawn and its record, the `SpawnBegin`, `SpawnArgs`, `SpawnFds`, `SpawnGo` order, its release on every path (parent death, misuse, `NoArea` or `PeerClosed` at a copy, `E2BIG`) and every misuse's answer (finding 4), the spawn block's layout and bound, tree, groups and sessions from the spawn's attributes, spawn state, the exec's held signals, fence and replacement (findings 15 and 16), wait matching, status words (Section 3.6's table, `BadBuffer` and `BadArg` as `SIGSEGV`), signal routing and coalescing; hosted, over a fake kernel. | - | hosted tests for every op and every misuse, zombies, orphans, a spawn abandoned between `SpawnBegin` and `SpawnGo` and between two `SpawnArgs`, a `NoArea` mid-block leaving `procd`'s table whole, a failed spawn showing no pid, exec replacement with signals held and the old process ended, an exec in pid 1 | Q11 |
-| U12 | **`procd`** (`svc-proc`) and the `process-create` right with `[image] spawner`. Opens through `namespaced`, `Image` from the file's server, destination sizing, the spawn block copied by area ops into the record as its pieces come, gives, signal pipes and the fence, ending the old image at an exec, the RTC offset. | U1, U7, U8, U11; SO-270 | `procd_*` cases: spawn a Saw child from the archive, wait, kill, zombie, a parent killed mid-request leaving nothing behind, a block over 8 KiB, a parent's block unmapped before a `SpawnArgs` copy, each misuse, the raw exec, pid 1's exec, the `O_RDONLY` `Image` refusal, a bad-buffer death read as `SIGSEGV` | Q4 |
+| U11 | **`procproto` and `procserve`.** Pids given at creation, the half-built spawn and its record, the `SpawnBegin`, `SpawnArgs`, `SpawnFds`, `SpawnGo` order, its release on every path (parent death, misuse, `NoArea` or `PeerClosed` at a copy, `E2BIG`, eviction at `SPAWN_PENDING_MAX`) and every misuse's answer (finding 4), the spawn block's layout and bound, tree, groups and sessions from the spawn's attributes, spawn state, the exec's held signals, fence and replacement (findings 15 and 16), wait matching, status words (Section 3.6's table, `BadBuffer` and `BadArg` as `SIGSEGV`), signal routing and coalescing; hosted, over a fake kernel. | - | hosted tests for every op and every misuse, zombies, orphans, a spawn abandoned between `SpawnBegin` and `SpawnGo` and between two `SpawnArgs`, the cap's eviction by message order with stalled spawns, a `SpawnArgs` after the block is whole, a `NoArea` mid-block leaving `procd`'s table whole, a failed spawn showing no pid, exec replacement with signals held and the old process ended, an exec in pid 1 | Q11 |
+| U12 | **`procd`** (`svc-proc`) and the `process-create` right with `[image] spawner`. Opens through `namespaced`, `Image` from the file's server, destination sizing, the spawn block copied by area ops into the record as its pieces come, gives, signal pipes and the fence, ending the old image at an exec, the RTC offset. | U1, U7, U8, U11; SO-270 | `procd_*` cases: spawn a Saw child from the archive, wait, kill, zombie, a parent killed mid-request leaving nothing behind, a block over 8 KiB, a parent's block unmapped before a `SpawnArgs` copy, `procd_spawn_stall`, each misuse, the raw exec, pid 1's exec, the `O_RDONLY` `Image` refusal, a bad-buffer death read as `SIGSEGV` | Q4 |
 | U13 | **`ttycore` and `ttyd`** (`svc-tty`), mounted on devfs, and the runner's `dialogue`. | U9, U12; SO-270, SO-271 | hosted tests of the line discipline over a fake UART, a line kept for the next reader after a `NoArea`; `ttyd_*` cases typing lines, erase, `^C`, `/dev/console` through the alias | Q7 |
-| U14 | **The backend's base and its split** (`sosposix`): the core, C-boundary and Linux front-end modules under Section 3.1's six rules; the core's traits and `finish`; `cabi` (buffer views, paths, iovecs, `c_ret`) and `linux.ret`; `glue/core.c` (the thread word and `sos_errno_slot`) and `linux/start.c` (`__sos_crt_entry`, the auxiliary vector, the `.init_array` entry); `_start`, the spawn record and the fd table built from it, the stack switch; the decoder's skeleton with its layout tables; identity, time, `mmap` chunks, `exit` and its `0xff` mask (finding 3). | U1, U2, U3 | `posix_hello`, `posix_malloc`; the core's hosted tests (layer 1) for what it builds; the decoder's hosted tests (layer 2) for its numbers, with the arm-walk test; `layouts.c` and `layouts_mutant`; `posix_split` with its three mutant trees; `posix_core`'s first operations | Q1, Q13 |
-| U15 | **The backend's files.** The fd table, the cwd string and lexical `..`, the `nsproto` client, paths and buffers lent as areas, the 8 KiB loops by fd kind, `readv`/`writev` in 4 KiB pieces with `PIPE_BUF` gathering, `getdents64`'s clamp, `Lookup` for plain names and the `EXDEV` retry, every file and name operation and its decoder arm, `ioctl`, `poll`, pipes; the native `read` fixture. | U7, U8, U9, U10, U13, U14; SO-270 | `posix_files`, `posix_bad_pointer`'s file rows; the file rows of `posix_ipc_costs`; layer 1's file, fd-table and short-answer tests; layer 2's file numbers; `posix_core`'s files; `posix_native_read` and its mutant (once question 17's link lands) | Q17 |
-| U16 | **The backend's processes and signals.** The `posix_spawn` overlay, `__sos_posix_spawn` and the core's spawn (the `ARG_MAX` bound and `E2BIG`, the fd and cwd plan built once, every file action, the `PATH` search against the plan's cwd, the attributes, the block in `SpawnBegin` and `SpawnArgs`, the request), `execve` with the fence, the pending set and the timer carried, `wait4`, `kill`, the signal thread on its Waiter (Timer first, pipe last) and its atomic state (finding 5), wakeable calls, `finish`'s handler runs and `SA_RESTART`, the frame writer, and `alarm`/`setitimer` on the thread's Timer with the value checks and the disarm's raise (findings 13 and 14). | U12, U15; SO-270 | `posix_spawn_wait`, `posix_spawn_actions`, `posix_spawn_fail`, `posix_signals`, `posix_signal_storm` with its mutant, `posix_alarm`, `posix_alarm_race`, `posix_bad_pointer`'s spawn and handler rows; the rest of `posix_ipc_costs`; layer 1's spawn and signal tests; layer 2's remaining numbers | Q11 |
+| U14 | **The backend's base and its split** (`sosposix`): the core, C-boundary and Linux front-end modules under Section 3.1's six rules; the core's traits and `finish`; `cabi` (buffer views, paths, iovecs, `c_ret`) and `linux.ret`; `glue/core.c` (the call through a pointer and the thread word) and `glue/cabi.c` (the errno table and `sos_errno_slot`) and `linux/start.c` (`__sos_crt_entry`, the auxiliary vector, the `.init_array` entry); `_start`, the spawn record and the fd table built from it, the stack sized from the arguments and the switch to it; the decoder's skeleton with its layout tables; identity, time, `mmap` chunks, `exit` and its `0xff` mask (finding 3). | U1, U2, U3 | `posix_hello`, `posix_malloc`; the core's hosted tests (layer 1) for what it builds; the decoder's hosted tests (layer 2) for its numbers, with the arm-walk test; `layouts.c` and `layouts_mutant`; `posix_split` with its six mutant trees; `posix_core`'s first operations, with its handler and `posix_core_mutant_finish` | Q1, Q13 |
+| U15 | **The backend's files.** The fd table, the cwd string and lexical `..`, the `nsproto` client, paths and buffers lent as areas, the 8 KiB loops by fd kind, `readv`/`writev` in 4 KiB pieces with `PIPE_BUF` gathering, `getdents64`'s clamp, `Lookup` for plain names and the `EXDEV` retry, every file and name operation and its decoder arm, `ioctl`, `poll`, pipes; the native `read` fixture. | U7, U8, U9, U10, U13, U14; SO-270 | `posix_files`, `posix_bad_pointer`'s file rows; the file rows of `posix_ipc_costs`; layer 1's file, fd-table and short-answer tests; layer 2's file numbers; `posix_core`'s files; `posix_native_read` and its three mutants (once question 17's link lands) | Q17 |
+| U16 | **The backend's processes and signals.** The `posix_spawn` overlay, `__sos_posix_spawn` and the core's spawn (the `ARG_MAX` bound and `E2BIG`, the fd and cwd plan built once, every file action, the `PATH` search against the plan's cwd, the attributes, the block made 8 KiB at a time in the static staging buffer and sent in `SpawnBegin` and `SpawnArgs`, `SPAWN_META_MAX`, the request), `execve` with the fence, the pending set and the timer carried, `wait4`, `kill`, the signal thread on its Waiter (Timer first, pipe last) and its atomic state (finding 5), wakeable calls, `finish`'s handler runs and `SA_RESTART`, the frame writer, and `alarm`/`setitimer` on the thread's Timer with the value checks and the disarm's raise (findings 13 and 14). | U12, U15; SO-270 | `posix_spawn_wait`, `posix_spawn_actions`, `posix_spawn_fail`, `posix_signals`, `posix_signal_storm` and the interleaving test with its ordering mutant, `posix_alarm`, `posix_alarm_race`, `posix_bad_pointer`'s spawn and handler rows; the rest of `posix_ipc_costs`; layer 1's spawn and signal tests; layer 2's remaining numbers | Q11 |
 | U17 | **toybox and the M6 image.** `tools/vendor` for toybox with the spawn patch (applied with exact context, its refusal of a hunk that does not apply), the patch itself (`xpopen_setup`, toysh's two spawns, `xargs`, `find`'s reserve; Section 6.4), the package with `TOYBOX_SELF` and `TOYBOX_FLOAT`, toybox's `tests/` vendored beside it, the probe run again on the patched build, the image description, `/etc/m6.sh`, the transcript cases. | U5, U16 | `toybox_script` with the patch's paths and the shell's features, `toybox_shell`; the import tool's refusal of a changed hunk | Q14 |
-| U18 | **The single-boot runner** (Section 6.8): `posixrun`, the `suite` case kind in the runner (parsing, the expected-results file, failures by name, `--test` subsets, shards and the check that every test lies in one shard), the results format. | U16 | the host parser's tests over fixture transcripts (a crash mid-test, a hung test, an `END` count that disagrees, a `SUB` line, a newly passing test); a small suite of three C programs, one passing, one failing, one hanging, whose results it reports exactly, on `arm64-hvf` and TCG arm64 | - |
+| U18 | **The single-boot runner** (Section 6.8): `posixrun`, the `suite` case kind in the runner (parsing, the expected-results file, failures by name, `--test` subsets, shards and the check that every test lies in one shard), the results format. | U16 | the host parser's tests over fixture transcripts (a crash mid-test, a hung test, an `END` count that disagrees, a `SUB` line, a newly passing test); a small suite of C programs whose results it reports exactly, on `arm64-hvf` and TCG arm64: one passing, one failing, one that blocks forever by construction (a read of a pipe nothing writes) and is reported `hung`, and one that spawns a child with `SETSID` which sleeps forever and then exits, after which the next test still runs and the child is gone; red without the kill of every process (with only the test's group killed, the shard stops at the survivor) | - |
 | U19 | **The seam suite** (layer 3's C programs, Section 6.7) in shards, with the archive's `/etc/passwd` and time-zone file, and the gate's quick shard. | U17, U18 | every program green on `arm64-hvf` and TCG arm64; the gate's shard | - |
 | U20 | **libc-test's subset**: `tools/vendor` for libc-test with its pin, the subset the probe settled, the expected-failure list with a reason per entry, its shards. | U3, U18 | the subset green against its list under `--full` on `arm64-hvf` | Q6 |
 | U21 | **toybox's own tests** (layer 4): the `.test` files for the configured commands run by toysh through the runner, their `SUB` testcases, the expected-failure list, its shards and the gate's quick shard. M6's last unit: it lands when the list holds only what M6 chose not to support, with U19's and U20's suites green under `--full`. | U17, U18, U19, U20 | the toybox suite green against its list under `--full` on `arm64-hvf` | Q14 |
@@ -2796,30 +2977,89 @@ numbers the units cite stand. Questions 17 and 18 are new and open.
 - **K5: a Timer's `Arm` and `Disarm` answer the fire count they clear**,
   after bringing the Timer up to now, so each `SIGALRM` has one owner under
   the kernel lock. *Ruled as recommended* (Sections 3.8 and 5; unit U1).
-17. **musl linked lazily, through an SL request to Blade.** *Open.* A native
-    export displaces musl's member only if musl is linked as an archive is
-    (Section 6.2), and Blade links a package's compiled C as objects, so
-    with a native `read` musl's `read.o` would be a second definition. The
-    choices: (a) an SL request for a `[native]` key that links a package's
-    compiled C lazily (`ld.lld`'s `--start-lib`/`--end-lib`, or an archive
-    Blade makes); (b) `tools/vendor` leaving out of musl's source list each
-    member a native family replaces, an explicit list like the overlay's;
-    (c) a prebuilt `libc.a` in the tree, a binary that no review can read.
-    *Recommend (a)*: it is how musl's static library is meant to link,
-    replacement needs no edit anywhere, and a missing symbol in a family is
-    a link error. Nothing M6 ships needs it; only `posix_native_read` waits
-    on it, so U15 lands without that case if the request is late.
-18. **`O_APPEND` writes over 8 KiB can interleave.** *Open.* A write longer
-    than one request (8 KiB) is appended request by request, so another
-    process's append can land between two of its pieces (Section 3.4); Linux
-    on a local file system keeps such a write whole. The fix would be a
-    tmpfs append held across a write's requests (a "more follows" flag, the
-    file's other appenders queued until the last piece or the writer's
-    peer-gone), which is new state in tmpfs for a case no M6 program makes:
-    toybox writes through buffers of at most 4 KiB, and stdio's appends of
-    long data are rare. *Recommend accepting it for M6*, held by
-    `posix_files`' 4 KiB `O_APPEND` row, and recording the fix for when a
-    program needs it.
+17. **musl linked as an archive, through an SL request to Blade.** *Open.*
+    A native export displaces musl's member only if musl is linked as an
+    archive is (Section 6.2), and Blade links a package's compiled C as
+    objects, so with a native `read` musl's `read.o` would be a second
+    definition. The choices: (a) an SL request that has Blade make an
+    archive of a package's compiled C (`llvm-ar` over the objects it already
+    compiles) and pass it to sawc with `--link-archive`, which Blade's link
+    plan already speaks for prebuilt archives, in place of one
+    `--link-object` per object; (b) `tools/vendor` leaving out of musl's
+    source list each member a native family replaces, an explicit list like
+    the overlay's; (c) a prebuilt `libc.a` in the tree, a binary no review
+    can read. *Recommend (a)*: it is how musl's static library is meant to
+    link, replacement needs no edit anywhere, and a missing symbol in a
+    family is a link error. Nothing M6 ships needs it; only
+    `posix_native_read` and its mutants wait on it, so U15 lands without
+    them if the request is late.
+18. **Regular-file transfers over 8 KiB are not atomic.** *Open.* This is a
+    POSIX non-conformance, not a difference from Linux alone. POSIX requires
+    `read`, `write`, `readv` and `writev` on a regular file to be atomic with
+    respect to each other, shared offsets included (XSH 2.9.7), and an
+    `O_APPEND` write to see no intervening modification between setting the
+    offset and writing. M6 keeps every transfer of at most 8 KiB whole and
+    splits a longer one into requests, so on a description two processes
+    share, or a file two processes append to, another process's request can
+    land between two pieces: writes interleave at 8 KiB boundaries and reads
+    take alternating pieces (Section 3.4). It is reachable from ordinary
+    programs: `{ a & b; } > file` shares stdout's description, musl's
+    `fwrite` hands a write longer than its buffer's room to one `writev` of
+    the whole (`__fwritex` in musl 1.2.6's `src/stdio/fwrite.c`, checked),
+    and toybox's `sort` writes each line whole. Pipes are unaffected
+    (`PIPE_BUF` is one area). The options, with their costs:
+    - **(a) Accept it for M6.** No cost now. The non-conformance is
+      documented, and a test that writes more than 8 KiB through a shared
+      description goes on the expected-failure lists with this reason.
+    - **(b) Reserve the range first.** A transfer of more than 8 KiB opens
+      with one request, `ReserveWrite(total)` or `ReserveRead(total)`, which
+      the server answers by moving the description's offset (or, with
+      `O_APPEND`, the file's end) by the whole length at once and answering
+      where the range starts; the pieces then go to explicit offsets inside
+      it and move nothing shared. Two writers' ranges can no longer
+      interleave, appends land whole, and two readers each read one
+      contiguous range. It leaves one part of 2.9.7 unmet: a reader running
+      while a reserved write is in progress can see the range part written.
+      A writer that dies or gets a short answer part-way leaves the rest of
+      its range as zeros, which tmpfs trims back when the range is still the
+      file's tail. Cost: two `nsproto` ops, one more request per long
+      transfer, no state kept between requests (the claim is the offset's
+      move), and the hole rule in tmpfs (U4, U7, U8, U15).
+    - **(c) Hold the file's I/O whole across a long transfer.** The first
+      piece says the total and that more follows; the server holds every
+      other request on that file (as held obligations, each in its client's
+      ring) until the last piece arrives, the holder's claim or connection
+      goes, or a bounded hold runs out (a server policy, such as a count of
+      requests queued behind it or a time limit, which a hold that runs out
+      answers short). This is full conformance for tmpfs, and imagefs needs
+      it only for shared-offset reads. Cost: per-file lock state and a queue
+      of held requests in tmpfs, the bound's policy, a raw client able to
+      stall others on one file up to the bound, and hosted tests for every
+      interleaving of holders and queued requests (U4, U7, U8, U15).
+    - **(d) Larger areas through SO-268.** A restartable piecewise area copy
+      would let `PIPE_AREA_LEN_MAX` grow past the preemption stride, so one
+      request carries a whole transfer up to the new limit and the server's
+      one-request handling makes it atomic, with no protocol; it would also
+      retire `SpawnArgs` and the 8 KiB loops. Cost: a kernel design and its
+      units (SO-268 holds the note), and a limit still exists (a transfer
+      above it splits again, as Linux itself caps one transfer near 2 GiB).
+      Not on M6's path.
+    - **(e) Raise `PIPE_MSG_AREAS`.** More areas a request move the boundary
+      (sixteen would make it 64 KiB) but do not remove it, and each added
+      area costs a slot in every exchange on every board (SO:msg-areas,
+      Section 2.1), which the ESP32 boards' DRAM cannot spare for an arm64
+      need.
+    - **(f) Bounce through a shared `Memory`.** The core copies a long write
+      into a `Memory` it gives the server, which applies it in one request.
+      Cost: an allocation, a map in the server (a grant row) and a second
+      copy per long transfer, and nothing for reads.
+
+    *Recommend (b) for M6*, and (d) as the complete answer when SO-268 is
+    designed. (b) closes the gap programs meet (interleaved output in a
+    shared file, torn appends) for two small ops and no held state; the part
+    it leaves, a concurrent reader seeing a write in progress, is the part
+    no M6 program relies on. If the owner rules (a), `posix_files` keeps its
+    4 KiB `O_APPEND` row and gains an expected-failure row for 16 KiB.
 
 ## Appendix A. The probe, reproducibly
 
@@ -2889,8 +3129,9 @@ The 80 numbers: 7 fsetxattr, 10 fgetxattr, 13 flistxattr, 17 getcwd, 23 dup,
   the test where the kernel would end the server.
 - **The split is easy to erode.** A convenience that reads a Linux flag in
   the core, or a signal step added to `__sos_syscall`, compiles and passes
-  every musl test. `posix_split` holds the names, `posix_core` and
-  `posix_native_read` hold the reach; review holds the literals.
+  every musl test. `posix_split` holds the names and the symbols,
+  `posix_core` the epilogue and `posix_native_read` the shared state; review
+  holds the literals and any argument check a front end adds of its own.
 - **Lookups held for a mount** (Section 3.3) must stay bounded: a host holds
   them in its ring until the mount arrives, and the case that kills a
   mounter before it mounts holds that they are then answered `ENXIO`.
