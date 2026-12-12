@@ -51,6 +51,8 @@ comes from `tools/toolchain.py`, the one place allowed to locate a sawlang
 artifact.
 
 `--arch <name>` runs one architecture, for development; the gate runs all.
+`--arch arm64-hvf` is the arm64 board under the host's hardware accelerator,
+which the gate does not run (`ARM64_HVF`).
 
 The full suite is riscv32 and arm64, the 32-bit and the 64-bit target, where
 every case boots. riscv32-flat, the ESP32-S3 and its R8 board and the ESP32
@@ -2264,13 +2266,16 @@ ARCHES = [
         "tier": TIER_ISOLATED,
         # `-cpu neoverse-v1`: an ARMv8.4 core with `FEAT_RNG`, which the
         # kernel's seed source reads, and EL1 as well exercised as any.
-        # `-semihosting` is
-        # what makes SYS_EXIT carry a status code (see hal/arm64/kernel/sink.c
-        # for why not PSCI). `gic-version=2` is pinned rather than defaulted:
-        # the HAL programs a v2 controller, and a newer emulator changing its
-        # default would swap the hardware under a kernel that cannot say so.
-        "qemu_args": ["-M", "virt,gic-version=2", "-cpu", "neoverse-v1",
-                      "-semihosting", "-smp", "2"],
+        # `gic-version=3` is pinned rather than defaulted: the HAL programs a
+        # v3 controller (the one controller a hardware accelerator offers), and
+        # a newer emulator changing its default would swap the hardware under a
+        # kernel that cannot say so.
+        "qemu_args": ["-M", "virt,gic-version=3", "-cpu", "neoverse-v1",
+                      "-smp", "2"],
+        # The kernel stops the machine with PSCI, which exits the emulator
+        # with status 0, and says its status on the console's last line
+        # (`_console_exit`; hal/arm64/kernel/sink.c).
+        "exit_on_console": True,
         # The virtio-mmio bus a network device is placed at: the first
         # transport of the page the board's `VIRTIO24` is
         # (`hal/arm64/board.toml`), so the transport sits at the window's
@@ -2418,6 +2423,43 @@ ARCHES = [
         "grant_budget": 8,
     },
 ]
+
+# The arm64 board under the host's hardware accelerator: the same images as
+# `arm64`, run by `-accel hvf -cpu host` (Apple's Hypervisor.framework) in place
+# of the emulated core. A development profile: not in `ARCHES`, so the gate does
+# not run it, and `--arch arm64-hvf` does. It keeps `arm64`'s `name`, which is
+# what every table keyed by profile (cases' `arches`, `image_file`, `net_bus`,
+# the build directory, the board file) reads, so it builds and links nothing of
+# its own; `label` is what names it in the report and `--arch`, and `cpu_key` is
+# the key of a case's own `cpu` for it, which no case has: `host` is the one
+# core there is.
+#
+# `exclude` names the cases that cannot run here, each with the reason, printed
+# above the rows as the flat profile prints its own. QEMU ignores SIGALRM, so
+# the harness's timeout kills a hung emulator with SIGKILL (`_run_qemu`'s
+# `subprocess` deadline does), which `-accel hvf` needs as much as TCG.
+ARM64_HVF = dict(
+    next(a for a in ARCHES if a["name"] == "arm64"),
+    label="arm64-hvf",
+    cpu_key="arm64-hvf",
+    qemu_args=["-M", "virt,gic-version=3", "-accel", "hvf", "-cpu", "host",
+               "-smp", "2"],
+    exclude={
+        "armprof_ipc": "the case's `-icount` counts guest instructions, "
+                       "which a hardware accelerator does not emulate",
+        "armprof_syscall": "the case's `-icount` counts guest instructions, "
+                           "which a hardware accelerator does not emulate",
+    })
+
+# The profiles `--arch` also names, which the gate's default run does not.
+EXTRA_PROFILES = [ARM64_HVF]
+
+
+def _profile_name(arch):
+    """What names a profile in the report and on `--arch`: its `label`, else
+    its `name`."""
+    return arch.get("label", arch["name"])
+
 
 # The ESP32-S3 board, Xtensa, as an arch entry. Not in `ARCHES`: the gate does
 # not run it, `--board esp32s3` does (`_xtensa_smoke`). It has the shape of an
@@ -19024,15 +19066,36 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
-        # A CPU without the source (`cpu`, per profile: riscv32 without Zkr,
-        # arm64 without `FEAT_RNG`) boots with no trap reaching the kernel's
-        # fault path: the kernel prints that it is unseeded and goes on, and
-        # root's fill is answered `Unseeded` (15).
+        # A CPU without `FEAT_RNG` (arm64 only: `cpu`, per profile, a core
+        # that has none; the hardware accelerator's has none either, so it
+        # runs the same case on its own core) boots seeded all the same, from
+        # the seed in the device tree the machine hands the kernel, and with
+        # no trap reaching the kernel's fault path. The boots differ as the
+        # shipping boot's do.
+        "name": "random_boots_differ_no_rng",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": RANDOM_DRAW_PKG,
+        "arches": ["arm64"],
+        "cpu": {"arm64": "cortex-a53"},
+        "boots": 2,
+        "differ": "draw: ",
+        "expect_out": [
+            "{banner}",
+            "SOS randomdraw: done"],
+        "expect_absent": ["random unseeded"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A CPU without the source (`cpu`, per profile: riscv32 without Zkr)
+        # boots with no trap reaching the kernel's fault path: the kernel
+        # prints that it is unseeded and goes on, and root's fill is answered
+        # `Unseeded` (15). arm64 has no such boot: the machine always hands
+        # the kernel a seed (`random_boots_differ_no_rng`).
         "name": "random_no_source",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": RANDOM_DRAW_PKG,
-        "cpu": {"riscv32": "rv32", "riscv32-flat": "rv32",
-                "arm64": "cortex-a53"},
+        "arches": ["riscv32", "riscv32-flat"],
+        "cpu": {"riscv32": "rv32", "riscv32-flat": "rv32"},
         "expect_out": [
             "{banner}",
             "SOS: random unseeded: no source\n",
@@ -19052,8 +19115,8 @@ TEST_CASES = [
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": SEED_LATE_ROOT_PKG,
         "children": [SEED_LATE_CHILD_PKG],
-        "cpu": {"riscv32": "rv32", "riscv32-flat": "rv32",
-                "arm64": "cortex-a53"},
+        "arches": ["riscv32", "riscv32-flat"],
+        "cpu": {"riscv32": "rv32", "riscv32-flat": "rv32"},
         "expect_out": [
             "{banner}",
             "SOS: random unseeded: no source\n",
@@ -22761,6 +22824,45 @@ def _net_stall_cases(cases):
 
 TEST_CASES += _net_stall_cases(TEST_CASES)
 
+
+def _arm64_hal_mutants(cases):
+    """The arm64 HAL's checks, each held to a HAL with one slip (`mutate`
+    naming the `hal` module), red when the case it copies sees it, on the
+    emulated core and under the hardware accelerator alike:
+
+    - `core_wake_mutant_no_sgi`: the reschedule interrupt is never raised, so
+      the core that waits for a wake across cores waits for ever.
+    - `random_no_rng_mutant_no_seed`: the device tree's seed is not read, so
+      a CPU without `FEAT_RNG` boots unseeded.
+    - `umode_bad_calls_mutant_status_zero`: a failing stop says status 0 on
+      the console, which the harness must see as the pass it is not.
+    """
+    by_name = {case["name"]: case for case in cases}
+    return [
+        dict(by_name["core_wake"], name="core_wake_mutant_no_sgi",
+             arches=["arm64"], expect_red=True, timeout_s=20,
+             red_by=["QEMU hung"],
+             mutate=[("hal", "lib.saw", "    Gic().send(c as UInt, SGI_IPI)\n",
+                      "    let _ = c\n")]),
+        dict(by_name["random_boots_differ_no_rng"],
+             name="random_no_rng_mutant_no_seed",
+             expect_red=True,
+             red_by=["the boot printed 0 lines starting 'draw: '"],
+             mutate=[("hal", "lib.saw",
+                      "    DTB_SEED_TAKEN = 0\n    dtb_load_seed()\n",
+                      "    DTB_SEED_TAKEN = 0\n    false\n")]),
+        dict(by_name["umode_bad_calls"],
+             name="umode_bad_calls_mutant_status_zero",
+             arches=["arm64"], expect_red=True,
+             red_by=["expected a failing (non-zero) exit, got 0"],
+             mutate=[("hal", "lib.saw",
+                      "    sos_platform_exit(abort_status(code))\n",
+                      "    sos_platform_exit(0)\n")]),
+    ]
+
+
+TEST_CASES += _arm64_hal_mutants(TEST_CASES)
+
 # The kernel stack's depth, measured on cases that exercise the heaviest
 # paths. Each name below is an existing case, run again on `stack_peak.saw`,
 # the shipping kernel with the stack report on: the run ends with the stack's
@@ -24906,16 +25008,27 @@ def _kernel_object(arch, key):
 
 def _mutant_profile(arch, profile, case):
     """A copy of `profile`, in the case's own directory, whose `kcore` is a
-    copy of the core with the case's `mutate` edits made: a list of
-    (file under `kernel/core`, text, replacement), each text found once. A
-    mutant case holds the same expectations as the case it mutates and must
-    be red (`expect_red`), which proves the expectations see the change."""
+    copy of the core, and whose `hal` is a copy of the profile's HAL module
+    where an edit names it, with the case's `mutate` edits made: a list of
+    (file under `kernel/core`, text, replacement) or of (module, file under
+    that module's directory, text, replacement) with the module `kcore` or
+    `hal`, each text found once. A mutant case holds the same expectations as
+    the case it mutates and must be red (`expect_red`), which proves the
+    expectations see the change. Only a module's Saw is compiled again: an
+    edit to the HAL names `lib.saw`, since the native units are the
+    profile's."""
     base = os.path.join(arch_dirs(arch)["build"], "mutants", case["name"])
     shutil.rmtree(base, ignore_errors=True)
-    core = os.path.join(base, "core")
-    shutil.copytree(CORE_DIR, core)
-    for rel, old, new in case["mutate"]:
-        path = os.path.join(core, rel)
+    copies = {"kcore": os.path.join(base, "core")}
+    shutil.copytree(CORE_DIR, copies["kcore"])
+    for edit in case["mutate"]:
+        module, rel, old, new = edit if len(edit) == 4 else ("kcore", *edit)
+        if module not in copies:
+            if module != "hal":
+                raise ToolError(f"mutant {case['name']}: no module {module!r}")
+            copies[module] = os.path.join(base, "hal")
+            shutil.copytree(arch_dirs(arch)["hal_kernel"], copies[module])
+        path = os.path.join(copies[module], rel)
         with open(path) as f:
             text = f.read()
         if text.count(old) != 1:
@@ -24926,7 +25039,8 @@ def _mutant_profile(arch, profile, case):
     with open(profile) as f:
         description = json.load(f)
     description["module_paths"] = [
-        f"kcore={core}" if m.startswith("kcore=") else m
+        f"{m.partition('=')[0]}={copies[m.partition('=')[0]]}"
+        if m.partition("=")[0] in copies else m
         for m in description["module_paths"]]
     out = os.path.join(base, "sosimage.profile.json")
     _write_json(out, description)
@@ -25280,7 +25394,7 @@ def _qemu_args(arch, case=None):
     case's is a `ToolError`, the case's build error.
     """
     args = list(arch["qemu_args"])
-    cpu = (case or {}).get("cpu", {}).get(arch["name"])
+    cpu = (case or {}).get("cpu", {}).get(arch.get("cpu_key", arch["name"]))
     if cpu is not None:
         if "-cpu" in args:
             args[args.index("-cpu") + 1] = cpu
@@ -25362,6 +25476,33 @@ def _check_seed_refusal():
              + [a for a in passed if _is_qemu_seed(a)])
     if wrong:
         raise ToolError("the -seed refusal misjudges: " + ", ".join(wrong))
+
+
+# What a profile whose kernel says its exit status on the console gets for a
+# run whose last line is not that line (`_console_exit`): the machine stopped
+# without the kernel saying why, which no status of the kernel's is.
+NO_EXIT_LINE = -1
+
+# The line the arm64 kernel writes last, before it powers the machine off:
+# the status in decimal, between two newlines (hal/arm64/kernel/sink.c).
+EXIT_LINE = re.compile(r"\nSOS exit status ([0-9]+)\n\Z")
+
+
+def _console_exit(arch, status, out, timed_out):
+    """The exit status and transcript of a boot on a profile whose kernel
+    stops the machine with PSCI (`exit_on_console`): the emulator's own
+    status is 0 whatever the kernel meant, so the status is the number in the
+    transcript's last line, taken out of the transcript, and held to the
+    eight bits an emulator's exit status has. A run with no such line, a
+    machine that stopped by itself or a kernel that never got to say, has
+    `NO_EXIT_LINE`, and never the emulator's 0, which would read as a pass it
+    did not earn. A run that timed out has neither a status nor a line."""
+    if not arch.get("exit_on_console") or timed_out:
+        return status, out
+    found = EXIT_LINE.search(out)
+    if found is None:
+        return (status if status else NO_EXIT_LINE), out
+    return int(found.group(1)) & 0xFF, out[:found.start()]
 
 
 @_boot_timed
@@ -26121,6 +26262,7 @@ def _judge_boots(case, arch, boot):
     first = None
     for n in range(case.get("boots", 1)):
         status, out, timed_out, peer = boot()
+        status, out = _console_exit(arch, status, out, timed_out)
         if first is None:
             first = out
         judged = out
@@ -26203,7 +26345,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     stays contiguous.
     """
     dirs = arch_dirs(arch)
-    print(f"{BOLD}{arch['name']}{RESET}  ({arch['triple']}, {os.path.basename(qemu)} `virt`)")
+    print(f"{BOLD}{_profile_name(arch)}{RESET}  ({arch['triple']}, {os.path.basename(qemu)} `virt`)")
     _set_group(arch["name"])
     _lap_restart()
 
@@ -26237,6 +26379,12 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         need = case.get("tier")
         (runnable if need is None or need == arch["tier"] else excluded).append(case)
     cases = runnable
+
+    # A profile may also name cases it cannot run, each with its reason
+    # (`ARM64_HVF`'s `exclude`). They are printed with the rows, never dropped
+    # silently.
+    unrunnable = [c for c in cases if c["name"] in arch.get("exclude", ())]
+    cases = [c for c in cases if c["name"] not in arch.get("exclude", ())]
 
     def boots(case):
         """Whether the case is booted here: every case on a full profile,
@@ -26540,6 +26688,12 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     # riscv32 and arm64 sections free of it: on an isolated profile every
     # `tier` key matches and nothing is excluded. Only the flat profile's
     # section grows it.
+    if unrunnable:
+        print(f"  {_profile_name(arch)}: {len(unrunnable)} "
+              f"{'case' if len(unrunnable) == 1 else 'cases'} excluded "
+              f"(this profile cannot run them, and says so)")
+        for case in unrunnable:
+            print(f"    - {case['name']}: {arch['exclude'][case['name']]}")
     if excluded:
         print(f"  tier {arch['tier']}: {len(excluded)} isolation "
               f"{'proof' if len(excluded) == 1 else 'proofs'} excluded "
@@ -36100,7 +36254,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         # plumbing and nothing of the source).
         process_cases += [
             dict({k: v for k, v in by_name["random_no_source"].items()
-                  if k != "cpu"}, name="random_unseeded_rom", clock="rom"),
+                  if k not in ("cpu", "arches")},
+                 name="random_unseeded_rom", clock="rom"),
         ]
     if not esp32:
         # The radio's link: build-only, so nothing here is in a smoke list
@@ -39156,9 +39311,11 @@ def main():
 
     arches = ARCHES
     if args.arch:
-        arches = [a for a in ARCHES if a["name"] == args.arch]
+        arches = [a for a in [*ARCHES, *EXTRA_PROFILES]
+                  if _profile_name(a) == args.arch]
         if not arches:
-            names = ", ".join(a["name"] for a in ARCHES)
+            names = ", ".join(_profile_name(a)
+                              for a in [*ARCHES, *EXTRA_PROFILES])
             print(f"{RED}unknown --arch {args.arch!r}; known: {names}{RESET}",
                   file=sys.stderr)
             sys.exit(2)
@@ -39287,7 +39444,8 @@ def main():
 
     print("=" * 60)
     if total_failed == 0:
-        names = " + ".join([*(a["name"] for a in arches if selected_cases),
+        names = " + ".join([*(_profile_name(a) for a in arches
+                              if selected_cases),
                             *([PRODUCT_PHASE] if run_product else [])])
         print(f"{GREEN}{BOLD}ALL SOS TESTS PASSED{RESET} "
               f"({total_passed} passed across {names})")

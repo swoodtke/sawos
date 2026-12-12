@@ -78,32 +78,60 @@ const u64 sos_boot_tcr = 25UL                   // T0SZ
 
 // ---- stopping the machine -------------------------------------------------
 //
-// C because: `hlt #0xf000` with the semihosting call number and parameter block
-// pinned in x0/x1, an instruction and a register assignment Saw cannot spell.
+// C because: `hvc` with the PSCI function number pinned in x0, an instruction
+// and a register assignment Saw cannot spell, and the status line is written
+// the way the kernel's own panic path writes, straight to the console
+// register.
 //
-// Semihosting rather than PSCI: `-M virt` offers PSCI SYSTEM_OFF over the HVC
-// conduit and the ARM semihosting SYS_EXIT call. PSCI always exits the emulator
-// with status 0, and the harness asserts on exit status, so a failing kernel
-// would read as a passing run; `umode_bad_calls` encodes its whole verdict in
-// the number. SYS_EXIT carries a 64-bit subcode QEMU exits with, so it is the
-// only mechanism shaped like the RISC-V finisher. It needs `-semihosting` on
-// the QEMU command line, which `tools/sos_runner.py` passes for this target.
+// PSCI `SYSTEM_OFF` over the `hvc` conduit stops the machine under every
+// accelerator (semihosting's `hlt` is an emulator service the hardware
+// accelerators do not offer), but the emulator exits with status 0 whatever
+// the guest meant, and the harness asserts on the status: `umode_bad_calls`
+// encodes its whole verdict in the number, and a failing kernel must never
+// read as a passing run. So the status travels on the console, as the last
+// line before the power-off, and the harness reads it from there
+// (`tools/sos_runner.py`, `EXIT_LINE`). The line is
 //
-// Real hardware has neither; a board build replaces this with a reset.
+//     <newline> SOS exit status <decimal> <newline>
+//
+// the first newline so it begins a line whatever the console left unfinished.
+//
+// Real hardware has no emulator to read it; a board build replaces this with
+// a reset.
 
-#define ADP_STOPPED_APPLICATION_EXIT 0x20026UL
-#define SYS_EXIT 0x18
+#define PSCI_SYSTEM_OFF 0x84000008UL
+#define SOS_LINMAP_OFFSET (~SOS_LINMAP_PHYS_MASK)
+#define PL011_BASE 0x09000000UL
+#define PL011_FR_TXFF 0x20u
+
+static void exit_put(char c) {
+    volatile u32 *uart = (volatile u32 *)(PL011_BASE | SOS_LINMAP_OFFSET);
+    while (uart[0x18 / 4] & PL011_FR_TXFF) {
+    }
+    uart[0] = (u32)(unsigned char)c;
+}
+
+static void exit_text(const char *s) {
+    while (*s) {
+        exit_put(*s++);
+    }
+}
 
 __attribute__((noreturn))
 void sos_platform_exit(u64 code) {
-    // The A64 form of SYS_EXIT takes a two-word parameter block; the second
-    // word is the status the emulator exits with.
-    volatile u64 block[2];
-    block[0] = ADP_STOPPED_APPLICATION_EXIT;
-    block[1] = code;
-    register u64 x0 __asm__("x0") = SYS_EXIT;
-    register u64 x1 __asm__("x1") = (u64)&block[0];
-    __asm__ volatile("hlt #0xf000" :: "r"(x0), "r"(x1) : "memory");
+    char digits[24];
+    int n = 0;
+    do {
+        digits[n++] = (char)('0' + code % 10);
+        code /= 10;
+    } while (code != 0);
+    exit_text("\nSOS exit status ");
+    while (n > 0) {
+        exit_put(digits[--n]);
+    }
+    exit_put('\n');
+    register u64 x0 __asm__("x0") = PSCI_SYSTEM_OFF;
+    __asm__ volatile("hvc #0" : "+r"(x0) :: "memory", "x1", "x2", "x3");
     for (;;) { __asm__ volatile("wfi"); }
 }
 
@@ -294,25 +322,85 @@ void sos_tlbi_asid(u64 asid) {
                      :: "r"(asid << 48) : "memory");
 }
 
-// ---- the core's physical timer --------------------------------------------
+// ---- the core's virtual timer ---------------------------------------------
 //
 // C because: `mrs`/`msr` name a system register at assembly time (reason 1).
 // This timer is system registers, so there is no way to reach it from Saw. One
 // instruction each; the period arithmetic, the tick policy and the interrupt
 // controller are `lib.saw`'s.
 //
+// The virtual timer and its counter, not the physical ones: a hardware
+// accelerator runs them on the host's own timer, where an access to either
+// physical register traps to the emulator (a counter read costs hundreds of
+// times what it does natively, and the kernel reads it on every
+// clock call). The machine has no hypervisor, so the virtual counter is the
+// physical one less an offset of zero, and nothing differs for the kernel
+// under the emulated core.
+//
 // `sos_timer_count` and `sos_timer_set_compare` are the absolute pair: the
 // counter is free-running and 64 bits wide, and the compare register is a
 // 64-bit deadline on the same scale, so writing a deadline in the future lowers
 // the line for a fire already taken. Don't use the down-counter
-// (`cntp_tval_el0`): it is 32 bits signed, so it cannot express a deadline
-// more than ~34 seconds out at this machine's 62.5 MHz.
+// (`cntv_tval_el0`): it is 32 bits signed, so it cannot express a deadline
+// more than ~34 seconds out at this machine's counter rate.
 
 u64 sos_timer_freq(void) { u64 v; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v)); return v; }
-u64 sos_timer_ctl_read(void) { u64 v; __asm__ volatile("mrs %0, cntp_ctl_el0" : "=r"(v)); return v; }
-void sos_timer_ctl_write(u64 v) { __asm__ volatile("msr cntp_ctl_el0, %0" :: "r"(v)); }
-u64 sos_timer_count(void) { u64 v; __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v)); return v; }
-void sos_timer_set_compare(u64 v) { __asm__ volatile("msr cntp_cval_el0, %0" :: "r"(v)); }
+u64 sos_timer_ctl_read(void) { u64 v; __asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(v)); return v; }
+void sos_timer_ctl_write(u64 v) { __asm__ volatile("msr cntv_ctl_el0, %0" :: "r"(v)); }
+u64 sos_timer_count(void) { u64 v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+void sos_timer_set_compare(u64 v) { __asm__ volatile("msr cntv_cval_el0, %0" :: "r"(v)); }
+
+// ---- the core's interface to the interrupt controller ---------------------
+//
+// C because: `mrs`/`msr` name a system register at assembly time (reason 1);
+// each is spelled by encoding (`S3_op1_Cn_Cm_op2`), so this file needs no
+// target feature for the GIC. The controller's memory-mapped halves, which
+// line is enabled and where it is routed, are `lib.saw`'s.
+//
+// `ICC_SRE_EL1` (S3_0_C12_C12_5) selects the system-register interface, which
+// the kernel does for itself, there being no exception level above it here;
+// `ICC_PMR_EL1` (S3_0_C4_C6_0) is the priority floor and
+// `ICC_IGRPEN1_EL1` (S3_0_C12_C12_7) opens Group 1 delivery to this core.
+
+void sos_gic_enable(u64 floor) {
+    u64 sre;
+    __asm__ volatile("mrs %0, S3_0_C12_C12_5" : "=r"(sre));
+    __asm__ volatile("msr S3_0_C12_C12_5, %0\n\tisb" :: "r"(sre | 1) : "memory");
+    __asm__ volatile("msr S3_0_C4_C6_0, %0\n\tisb" :: "r"(floor) : "memory");
+    __asm__ volatile("msr S3_0_C12_C12_7, %0\n\tisb" :: "r"(1UL) : "memory");
+}
+
+// `ICC_IAR1_EL1` (S3_0_C12_C12_0): reading it picks the highest-priority
+// pending Group 1 line, marks it active and answers its number. The barrier
+// after it is the architecture's: the read is a device access that what acts
+// on its answer must follow.
+u64 sos_gic_acknowledge(void) {
+    u64 v;
+    __asm__ volatile("mrs %0, S3_0_C12_C12_0\n\tdsb sy" : "=r"(v) :: "memory");
+    return v & 0xFFFFFF;
+}
+
+// `ICC_EOIR1_EL1` (S3_0_C12_C12_1): priority drop and deactivation in one.
+void sos_gic_end(u64 line) {
+    __asm__ volatile("msr S3_0_C12_C12_1, %0\n\tisb" :: "r"(line) : "memory");
+}
+
+// `ICC_SGI1R_EL1` (S3_0_C12_C11_5): raise a software-generated line. The `dsb
+// ishst` orders the stores that made the reason (a word another core reads
+// when it takes the line) ahead of the trigger.
+void sos_gic_send(u64 value) {
+    __asm__ volatile("dsb ishst\n\tmsr S3_0_C12_C11_5, %0\n\tisb"
+                     :: "r"(value) : "memory");
+}
+
+// This core's affinity as `GICR_TYPER` holds it: affinity levels 2 to 0 of
+// `MPIDR_EL1` in bits 23:0 and level 3, which `MPIDR_EL1` holds apart, in
+// bits 31:24.
+u64 sos_core_affinity(void) {
+    u64 mpidr;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    return (mpidr & 0xFFFFFF) | ((mpidr >> 8) & 0xFF000000);
+}
 
 // ---- parking the core while the kernel idles ------------------------------
 //

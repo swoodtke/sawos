@@ -3,15 +3,17 @@
 What the SOS kernel needs from its architecture, and nothing more. This
 directory implements the same list `hal/riscv32/kernel/ABI.md` states, for
 Profile B (spec §5b): kernel at EL1, processes at EL0, QEMU `virt` with
-`-cpu neoverse-v1`, which has `FEAT_RNG`, the kernel's seed source. The
+`-cpu neoverse-v1`, which has `FEAT_RNG`, the kernel's seed source, or under
+a hardware accelerator (`-accel hvf -cpu host`), whose core has none and whose
+seed is the device tree's. The same images run on both. The
 kernel above it does not change, and
 `tools/sos_runner.py` checks that by scanning `kernel/core/` for architecture
 names and failing the run if it finds one.
 
 The seam has two halves. The Saw half (`lib.saw`) is the module the kernel
 imports as `hal`. The native half (`boot.S`, `sink.c`) is what Saw cannot
-express: a vector table, an `eret`, a system-register write, a semihosting
-call, and a linker symbol.
+express: a vector table, an `eret`, a system-register write, a PSCI call, and
+a linker symbol.
 
 Almost everything is Saw: the PL011 write loop, the page-table construction,
 the grant editing, and the kernel-fault report with its hex formatting. The
@@ -22,8 +24,9 @@ sequencing shim between Saw and assembly.
 This profile's timer is system registers, so reading its frequency and counter,
 reading and writing its control, and setting its compare value are
 instructions, one line each. Everything above them is Saw: the nanosecond
-deadline arithmetic, the tick policy, and the whole interrupt controller, which
-is memory-mapped.
+deadline arithmetic, the tick policy, and the interrupt controller's
+distributor and redistributors, which are memory-mapped (its core interface is
+system registers too, `sos_gic_*`).
 
 A thread context is a frame the kernel owns, built by `frame_init` in Saw with
 its `SPSR` among the words. The privilege transition is a single branch into
@@ -89,14 +92,13 @@ The Saw surface is the riscv32 HAL's, and these are the differences:
 
 - `start_core(core)` is PSCI `CPU_ON` (see `_secondary_start` below). It also
   enables core 0's reschedule interrupt. `core_init()` runs on the released
-  core: its CPU interface, and its own reschedule interrupt, whose enable and
-  priority are banked per core.
+  core: its redistributor and CPU interface, and its own reschedule interrupt,
+  whose enable and priority are banked per core.
 - The reschedule interrupt is software-generated interrupt 1 (`SGI_IPI`),
-  raised through `GICD_SGIR` by `ipi_send(core)`, and `irq_claim` answers it as
-  `IRQ_IPI` on every core. The acknowledge value carries the sender's number,
-  so it is kept per core until `irq_complete(IRQ_IPI)` gives it back. Device
-  lines stay core 0's (`GICD_ITARGETSR` names it); the timer's line is a
-  per-core private one.
+  raised through `ICC_SGI1R_EL1` by `ipi_send(core)`, and `irq_claim` answers it
+  as `IRQ_IPI` on every core; the acknowledge value is the line alone, so the
+  completion gives back `SGI_IPI`. Device lines stay core 0's (their
+  `GICD_IROUTER` names it); the timer's line is a per-core private one.
 - The timer is each core's own system registers, so `timer_set_deadline_ns`,
   which carries the schedule on core 0's comparator, cannot reach it from core
   1. Core 1 records the deadline and raises core 0's reschedule interrupt, and
@@ -125,12 +127,13 @@ The Saw surface is the riscv32 HAL's, and these are the differences:
 | `sos_fp_save(area)` / `sos_fp_load(area)` | boot.S | Store V0-V31, `FPCR` and `FPSR` to a thread's FP area, and load them back (the area layout is in "Thread contexts"). The only kernel code that executes FP/SIMD instructions: the runner's disassembly check allows them in these two symbols and nowhere else. They clobber V0-V31 and x1/x2. | `stp q`, `mrs`/`msr fpcr`. |
 | `sos_fp_enable(on)` | boot.S | Set `CPACR_EL1.FPEN` to 0b11 (`on` nonzero: EL0 may use FP/SIMD) or 0b01 (EL0 traps), with an `isb`. | `msr` names a system register at assembly time. |
 | `sos_resume_frame(frame)` | boot.S | Enter EL0 in a saved context, behind `resume_frame`. One branch into the handling of `ktrap`'s answer above, because the frame already holds the `SPSR` that selects EL0t; `frame` may be 0, the idle sentinel. | The `eret` the restore path owns. |
-| `sos_platform_exit(code)` | sink.c | Stop the machine through semihosting `SYS_EXIT`. | `hlt #0xf000` with the call number and parameter block pinned in x0/x1. |
+| `sos_platform_exit(code)` | sink.c | Write `SOS exit status <code>` on its own console line, then stop the machine through PSCI `SYSTEM_OFF`. The emulator's own exit status is 0, so the harness reads the status from that line (`_console_exit`). | `hvc` with the function number pinned in x0. |
+| `sos_gic_enable(floor)` / `sos_gic_acknowledge()` / `sos_gic_end(line)` / `sos_gic_send(value)` / `sos_core_affinity()` | sink.c | The core's interface to the controller: select the system-register interface, set the priority floor and open Group 1; acknowledge the winning line (`ICC_IAR1_EL1`); end it (`ICC_EOIR1_EL1`); raise a software-generated line (`ICC_SGI1R_EL1`); and the core's affinity in `GICR_TYPER`'s encoding, which `core_init` holds the core's redistributor to. | `mrs`/`msr` name a system register at assembly time, spelled by encoding so no target feature is needed. |
 | `sos_mmu_tables()` | sink.c | Build the kernel linear map and hand back its level-1 physical base, for `boot.S` to install in TTBR1. Checks `sos_boot_mair` against `lib.saw`s `sos_mair_value()` first and stops the machine (68) on drift. Called from the high half, so the tables below it are built with translation already on. `boot.S` enables the MMU, not this function. | A sequencing shim between two Saw builders and one assembly caller. |
 | `sos_prot_commit()` | sink.c | Publish the staged grant set. It serves only the legacy harness kernels in `tests/` that program the protection surface directly; the kernel's own switch is `sos_ttbr0_write`. | `dsb`/`isb` barriers and a `tlbi`. The descriptors are Saw. |
 | `sos_ttbr0_write(value)` | sink.c | **The process switch**: install a persistent per-process table set. `value` is the set's level-1 base with the ASID already in bits 63:48 — one word, assembled in Saw. | `msr` names a system register at assembly time; the `dsb ishst`/`isb` around it are barriers. |
 | `sos_tlbi_asid(asid)` | sink.c | Drop every cached translation carrying this ASID — the maintenance behind a grant install, a revocation, and a domain clear. Shifts the argument into bits 63:48 itself. | `tlbi` is a maintenance instruction and the fences are barriers. |
-| `sos_timer_freq()` / `sos_timer_ctl_read()` / `sos_timer_ctl_write(v)` / `sos_timer_count()` / `sos_timer_set_compare(v)` | sink.c | The core's physical timer: its frequency, its control register (enabled / masked / fired), the free-running 64-bit counter, and the 64-bit absolute deadline it is compared against. | `mrs`/`msr` name a system register at assembly time. One instruction each; the nanosecond arithmetic, the tick policy and the deadline composition are Saw. |
+| `sos_timer_freq()` / `sos_timer_ctl_read()` / `sos_timer_ctl_write(v)` / `sos_timer_count()` / `sos_timer_set_compare(v)` | sink.c | The core's virtual timer: its frequency, its control register (enabled / masked / fired), the free-running 64-bit counter, and the 64-bit absolute deadline it is compared against. | `mrs`/`msr` name a system register at assembly time. One instruction each; the nanosecond arithmetic, the tick policy and the deadline composition are Saw. |
 | `sos_payload_start()` / `sos_payload_end()` | sink.c | Bounds of the appended payload, **masked to physical**: the symbol is a high link address, but these bounds are granted to EL0 and read as an image base, which are both physical readings. | A linker symbol's address, which Saw cannot name. |
 | `sos_region_table_start()` / `sos_region_table_end()` | sink.c | Bounds of the `.regions` section — the boot region table. The table's blob rows carry bases the linker resolved when it placed the generated stub, so no per-child symbol has to be nameable here. | Same reason. |
 | `sos_kernel_slabs_start()` / `sos_kernel_slabs_end()` | sink.c | `_sos_slabs_start` and `_sos_slabs_end`, **masked to physical**: the kernel's slab region, where an image's slab areas must lie, compared with an area's base after `hal.virt_to_phys`. | Same reason. |
@@ -274,12 +277,14 @@ entered once has no storage a second thread could have.
     `resume_frame` does at the first entry to user mode. A new thread's is
     zero, and no thread reads a value another thread, or another process,
     wrote. The runtime keeps a thread's lock-owner identity there.
-- **Semihosting, not PSCI, for shutdown.** PSCI `SYSTEM_OFF` over the HVC
-  conduit works on `-M virt` but always exits the emulator with status 0, and
-  this harness asserts on exit status — one case encodes its entire verdict in
-  the number. Semihosting `SYS_EXIT` carries a subcode QEMU exits with, which
-  is the SiFive finisher's shape. It needs `-semihosting` on the QEMU command
-  line.
+- **PSCI for shutdown, the status on the console.** PSCI `SYSTEM_OFF` over the
+  HVC conduit stops `-M virt` under every accelerator, which semihosting's
+  `hlt` does not (a hardware accelerator offers no such service), but it always
+  exits the emulator with status 0, and this harness asserts on exit status —
+  one case encodes its entire verdict in the number. So the kernel's last
+  console line is `SOS exit status N`, preceded by a newline, and the harness
+  takes the status from it and the line out of the transcript. A run with no
+  such line is a failure, not the emulator's 0.
 - **Translation tables instead of PMP.** The pool is the static
   `PAGE_TABLES` in `lib.saw`, one region rounded up to a page at run time (a
   Saw static has no alignment attribute), laid out as:
@@ -339,12 +344,15 @@ entered once has no storage a second thread could have.
   the MMU off, and the boot table (`_boot_l1`) is written with it off too; a
   real board would want a data-cache clean first; QEMU does not model caches,
   and a board port is where that stops being free.
-- **The interrupt controller is v2, and it is pinned.** `tools/sos_runner.py`
-  passes `gic-version=2` rather than taking the machine's default: this HAL
-  programs a v2 distributor and CPU interface, and a newer emulator changing
-  its default would swap the hardware under a kernel with no way to say so. A
-  v3 port is system registers instead of the CPU-interface window and is a HAL
-  change, not a kernel one.
+- **The interrupt controller is v3, and it is pinned.** `tools/sos_runner.py`
+  passes `gic-version=3` rather than taking the machine's default: this HAL
+  programs a v3 distributor, one redistributor per core and the `ICC_*` system
+  registers, and a newer emulator changing its default would swap the hardware
+  under a kernel with no way to say so. v3 is the one controller a hardware
+  accelerator offers. The machine runs with affinity routing and every line in
+  Group 1. Each core's redistributor is the one its own affinity names
+  (`GICR_TYPER` is read as one doubleword, the one access the accelerator's
+  controller answers), and a mismatch stops the boot (70).
 - **The timer is a controller line here** (a per-core one, `TIMER_IRQ`), which
   is the seam difference a reader trips over: Profile A's timer is a core-local
   comparator with an interrupt class of its own and never reaches its
@@ -353,19 +361,26 @@ entered once has no storage a second thread could have.
   claim/complete cycle, which is also why this profile exercises that cycle
   without the selftest line and Profile A does not.
 - **One compare register, three customers.** The scheduler tick, the Timer
-  objects and the deadlines of parked threads share `cntp_cval_el0`, and the
+  objects and the deadlines of parked threads share `cntv_cval_el0`, and the
   sharing is the kernel's arithmetic, not this HAL's: the seam is
   `timer_now_ns()` + `timer_set_deadline_ns(at)` — a counter read and an
   absolute deadline — and `kernel/core/` programs the earliest deadline it
   owes anybody. What this machine does with such a
   deadline: converts nanoseconds to counter units at `cntfrq_el0`, rounding up
-  so a deadline never fires early; writes `cntp_cval_el0` before enabling, so a
-  stale compare value cannot assert in the gap; then enables `cntp_ctl_el0` and
+  so a deadline never fires early; writes `cntv_cval_el0` before enabling, so a
+  stale compare value cannot assert in the gap; then enables `cntv_ctl_el0` and
   unmasks the timer's line (`TIMER_IRQ`) at the distributor, both idempotently.
   The kernel's "never" deadline (`UInt64.max`) saturates to a counter value this
   machine never reaches. The compare register is used rather than
-  `cntp_tval_el0` because `cntp_tval_el0` is 32 bits signed and cannot express a
+  `cntv_tval_el0` because `cntv_tval_el0` is 32 bits signed and cannot express a
   deadline as far out as a Timer object can ask for.
+- **The virtual timer, not the physical one.** Under a hardware accelerator the
+  virtual timer and counter run on the host's own, and every access to a
+  physical timer register or to the physical counter traps to the emulator, at
+  about a microsecond each against a few nanoseconds; the kernel reads the
+  counter on every clock call and writes the compare and control registers on
+  every deadline. The machine has no hypervisor, so the virtual counter is the
+  physical one and the virtual timer's line is private interrupt 27.
 - **Interrupts are masked in the kernel, and a stray one hits a vector.** The
   kernel runs with interrupts masked at its own exception level throughout —
   the hardware masks on every exception entry, and the boot path never unmasks
@@ -385,7 +400,19 @@ entered once has no storage a second thread could have.
   make a real device interrupt instead — the same seam, answered by what each
   board can do.
 
-## The entropy source: `RNDRRS`
+## The entropy source: `RNDRRS`, or the device tree's seed
+
+A CPU without `FEAT_RNG` has the second source, the machine's device tree. The
+emulator loads one for a kernel that is an ELF file at the machine's first
+address (read-only memory, so nothing the kernel does overwrites it), and its
+`/chosen/rng-seed` is 32 bytes drawn from the host's generator for each boot.
+`entropy_init` walks the tree's structure block (`dtb_load_seed`: it checks the
+magic, every block's bounds and each token, and stops at the first it does not
+know) and, when it finds the property, hands the seed out as four `Fresh`
+samples crediting 64 bits each, which is the 256 the generator's first
+extraction needs, and `Pending` after. A tree with no such property leaves the
+boot unseeded, as a CPU with neither source is. An emulator's own `-seed`
+makes this repeat as it does the instruction, which the runner refuses.
 
 `entropy_*` in `lib.saw` read `RNDRRS` (`S3_3_C2_C4_1`), which reseeds before it
 answers, through two leaves in `sink.c` spelled by encoding so the C needs no
@@ -398,5 +425,7 @@ the rate to the implementation. The boot's seed is 8 successes. EL0 can read
 `RNDRRS` too; nothing here traps it.
 
 The QEMU machine runs `-cpu neoverse-v1`, which has `FEAT_RNG`; the case that
-boots without it (`random_no_source`) runs `-cpu cortex-a53`. QEMU's `-seed`
-makes the instruction repeat, which the runner refuses.
+boots without it (`random_boots_differ_no_rng`) runs `-cpu cortex-a53`, and
+boots seeded from the tree. No machine this runs on boots with neither, so the
+unseeded boot is the riscv32 profiles' alone (`random_no_source`). QEMU's
+`-seed` makes both sources repeat, which the runner refuses.

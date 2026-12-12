@@ -2587,7 +2587,7 @@ a whole.
 | op | right | what it does |
 |---|---|---|
 | `DebugPrint` | `SystemRight.Debug` | places a byte on the console (§9a); `Claimed` while a process holds the console claim (below) |
-| `Shutdown(status)` | `SystemRight.Shutdown` | stops the machine (QEMU: `sifive_test` on Profile A, semihosting on Profile B) |
+| `Shutdown(status)` | `SystemRight.Shutdown` | stops the machine (QEMU: `sifive_test` on Profile A, PSCI `SYSTEM_OFF` on Profile B, with the status on the console's last line) |
 | `ProcessSelf` | `SystemRight.ProcessSelf` | mints the caller's own Process handle, narrowed by a keep mask |
 | `ClockGet` | `SystemRight.ClockGet` | mints a Clock handle (§2.6) |
 | `ProcessCreate` | `SystemRight.ProcessCreate` | creates an inert process (§8, §12); the third argument is a Process handle naming a ceiling source the child's rights ceilings are intersected with, or `NO_HANDLE` for none (§2.7) |
@@ -4374,7 +4374,7 @@ and there are only two reasons in the whole system:
 
 1. **An instruction with no Saw spelling.** `ecall` / `svc`, `mret` / `eret`,
    the vector tables, `csrw` / `msr` / `mrs`, `dsb` / `isb` / `tlbi`, `wfi`,
-   the semihosting `hlt`, and the register pinning each of them needs (so, for
+   the PSCI `hvc`, and the register pinning each of them needs (so, for
    example, `sos_syscall3` and `sos_wait_for_irq` per profile, and the
    interrupt-mask and timer system registers). Inline asm in Saw is a separate
    design conversation.

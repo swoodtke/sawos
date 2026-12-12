@@ -269,6 +269,19 @@ case everywhere. A case that exists for a smoke platform alone is on its list
 by being outside the gate's case names (`_s3_boots`); a new S3-only case boots
 without being listed, and a gate case belongs on a list only when it is the
 one that covers a hardware path there.
+**The arm64-hvf profile.** `--arch arm64-hvf` boots the arm64 cases on the
+host's own cores, `-accel hvf -cpu host` (Apple Silicon, QEMU's
+Hypervisor.framework), with the images of `arm64` and no build of its own: the
+kernel's controller (a GICv3), tick (the virtual timer), seed (`FEAT_RNG`, else
+the device tree's) and exit are the same on both, which is what lets one image
+run on either. It is not in the gate's default profiles. The cases that count
+guest instructions (`armprof_*`, `-icount`) are excluded by name, with the
+reason printed above the rows. The kernel stops the machine with PSCI, which
+exits the emulator with status 0, and says its status on the console's last
+line (`SOS exit status N`); on both arm64 profiles the runner takes the status
+from that line and the line out of the transcript, and a run without it is a
+failure. QEMU ignores SIGALRM, so a hung emulator is ended with SIGKILL.
+
 The runner does not build images itself: `tools/sosimage/` does. The runner
 builds Blade, points `.sawlang` at the resolved checkout, builds the builder
 (`blade build --force` in `tools/sosimage/`), and in an unnarrowed

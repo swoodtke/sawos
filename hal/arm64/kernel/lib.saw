@@ -173,16 +173,18 @@ static FR_TX_FULL: UInt32 = 0x20         // FR bit 5 — transmit FIFO full
 /// The line the board's console interrupts on: the PL011's SPI 1.
 static CONSOLE_IRQ: UInt = 33
 
-/// The interrupt controller: a distributor shared by the machine and a
-/// per-core interface. This board wires the v2 layout, which
-/// `tools/sos_runner.py` pins on the command line so a newer emulator's default
-/// cannot become a controller this HAL does not program.
+/// The interrupt controller: a distributor shared by the machine, and a
+/// redistributor frame pair per core (`GIC_REDIST_STRIDE` apart from core 0's)
+/// whose banked half holds the core's own lines. This board wires the v3
+/// layout, which `tools/sos_runner.py` pins on the command line so an
+/// emulator's default cannot become a controller this HAL does not program.
+/// The core's own end of it is `ICC_*` system registers, not memory.
 static GIC_DIST_BASE: UInt = 0x0800_0000
-static GIC_CPU_BASE: UInt = 0x0801_0000
+static GIC_REDIST_BASE: UInt = 0x080A_0000
 
-/// The line the core's physical timer arrives on: a per-core interrupt, so it
-/// is the same number on every core and needs no distributor target.
-static TIMER_IRQ: UInt = 30
+/// The line the core's virtual timer arrives on: a per-core interrupt, so it
+/// is the same number on every core and needs no distributor route.
+static TIMER_IRQ: UInt = 27
 
 // =============================================================================
 // The linear-map seam
@@ -246,8 +248,8 @@ static_assert(UART_BASE <= LINMAP_PHYS_MASK,
               "the console UART must fit under the linear-map offset")
 static_assert(GIC_DIST_BASE <= LINMAP_PHYS_MASK,
               "the GIC distributor must fit under the linear-map offset")
-static_assert(GIC_CPU_BASE <= LINMAP_PHYS_MASK,
-              "the GIC CPU interface must fit under the linear-map offset")
+static_assert(GIC_REDIST_BASE <= LINMAP_PHYS_MASK,
+              "the GIC redistributors must fit under the linear-map offset")
 
 /// A physical address as the kernel must spell it to dereference it.
 ///
@@ -348,9 +350,9 @@ extern "C" {
 // Stopping the machine
 // =============================================================================
 
-// `hlt #0xf000` is not expressible in Saw and neither is the register pinning
-// the semihosting call needs, so both exits go through the C half. See `sink.c`
-// for why semihosting rather than PSCI.
+// The PSCI call is `hvc` with its function number pinned in a register, which
+// Saw cannot express, so both exits go through the C half. See `sink.c` for how
+// the status reaches the harness.
 extern "C" {
     func sos_platform_exit(code: UInt)
     func sos_wait_for_irq()
@@ -367,8 +369,8 @@ public func exit_pass() {
 ///
 /// What status is `sosrt.abort_status`'s call: a zero code would report
 /// success, and the rule that a failing exit never reads as a passing one is
-/// decided once, for every board. How to stop is this file's: a semihosting
-/// exit through the C leaf.
+/// decided once, for every board. How to stop is this file's: a PSCI power-off
+/// through the C leaf, after the status line.
 public func exit_fail(code: UInt) {
     sos_console_stop()
     sos_platform_exit(abort_status(code))
@@ -389,7 +391,7 @@ public func exit_fail(code: UInt) {
 /// The promote-zero rule lives in `exit_fail`.
 ///
 /// `-> Never` is what `sosrt` declares this hook to be. `exit_fail` diverges on
-/// its own (it spins if the semihosting exit is somehow ignored) but is typed
+/// its own (it spins if the power-off is somehow ignored) but is typed
 /// `Void`, so the trailing loop carries the promise up to this signature.
 @export("sos_rt_abort")
 public func rt_abort(ptr: UnsafePointer<Int8>, len: UInt,
@@ -991,18 +993,15 @@ public static IRQ_IPI: UInt = 1025
 /// line" is `IRQ_NONE`, which is 0.
 static SGI_IPI: UInt = 1
 
-/// A software-generated interrupt's number is below this; the acknowledge
-/// register adds the sender's core number to it, in bits 12:10.
-static GIC_SGI_LINES: UInt = 16
-static GIC_ACK_LINE_MASK: UInt = 0x3FF
-
-/// The target list of the software-trigger register, from bit 16: one bit per
-/// core.
-static GICD_SGIR_TARGET_SHIFT: UInt32 = 16
+/// The software-trigger register's fields (`ICC_SGI1R_EL1`): the interrupt
+/// number from bit 24, and a target list of one bit per core, counted by the
+/// first affinity level, in bits 15:0. The affinity levels above it are zero
+/// for every core of this board.
+static SGI_LINE_SHIFT: UInt = 24
 
 static_assert(IRQ_IPI >= 1024,
               "the reschedule line must be past the controller's lines")
-static_assert(CORES <= 8, "a GICv2 target list names at most eight cores")
+static_assert(CORES <= 16, "an SGI target list names at most sixteen cores")
 
 extern "C" {
     func sos_secondary_entry() -> UInt
@@ -1034,14 +1033,14 @@ public func start_core(c: Int) {
 }
 
 /// Set up this core's own interrupt sources as it comes up, a core other than
-/// 0: its interface to the controller, then its reschedule interrupt, whose
-/// enable and priority are banked per core. Its timer's line is enabled when
-/// its tick is first programmed (`tick_set_deadline_ns`). Device lines stay
-/// core 0's: `Gic.unmask` targets each shared line at core 0.
+/// 0: its redistributor and its interface to the controller, then its
+/// reschedule interrupt, whose enable and priority are banked per core. Its
+/// timer's line is enabled when its tick is first programmed
+/// (`tick_set_deadline_ns`). Device lines stay core 0's: `Gic.unmask` routes
+/// each shared line to core 0.
 public func core_init() unsafe {
     let gic = Gic()
-    gic.cpu.pmr.write(GIC_PRIORITY_FLOOR)
-    gic.cpu.ctlr.write(GIC_ENABLE)
+    gic.core_up()
     gic.unmask(SGI_IPI)
 }
 
@@ -1050,10 +1049,7 @@ public func core_init() unsafe {
 /// (`irq_claim`), so it is never lost to a core that is waiting for the lock or
 /// about to sleep.
 public func ipi_send(c: Int) unsafe {
-    let trigger = UnsafeMemory<UInt32, Device>(
-        phys_to_virt(GIC_DIST_BASE + GICD_SGIR))
-    trigger.write(((1 as UInt32) << (GICD_SGIR_TARGET_SHIFT + (c as UInt32)))
-                  | (SGI_IPI as UInt32))
+    Gic().send(c as UInt, SGI_IPI)
 }
 
 /// Signal core `c` that the machine is stopping (`kcore.cpu`'s stop): its
@@ -2251,10 +2247,17 @@ func invalidate_domain(p: UInt) {
 // The interrupt controller
 // =============================================================================
 //
-// Every interrupt on this board arrives through one controller, in two halves:
-// a distributor that decides which line wins, shared by the machine, and a
-// per-core interface the winner is delivered through. Both are ordinary MMIO,
-// so all of this is Saw.
+// Every interrupt on this board arrives through one GICv3, in three parts: a
+// distributor that decides which shared line wins, one redistributor per core
+// that holds the core's own lines (its software-generated and private
+// peripheral ones, the timer among them), and the core's interface to both, a
+// set of `ICC_*` system registers. The first two are ordinary MMIO, so all of
+// them are Saw; the third is system registers, which only C can name
+// (`sink.c`), one instruction each.
+//
+// The machine runs with affinity routing: a shared line is routed to a core by
+// its route register, not by a target mask, and every line is Group 1, the
+// group `ICC_IAR1_EL1` acknowledges.
 //
 // The cycle is claim-then-complete: reading the acknowledge register both says
 // which line won and marks it active, and writing the same value back ends it.
@@ -2265,17 +2268,24 @@ func invalidate_domain(p: UInt) {
 // tick path exercises this claim/complete cycle on every tick and the seam's
 // `IRQ_TIMER` is a real line number.
 
-/// The per-core interface: what may be delivered, what won, and what is done.
-struct GicCpuRegs {
-    ctlr: UInt32,               // +0x00  deliver to this core at all
-    pmr: UInt32,                // +0x04  the priority a line must beat
-    bpr: UInt32,                // +0x08  preemption grouping (unused: no nesting)
-    iar: ReadOnly<UInt32>,      // +0x0C  acknowledge: claims the winning line
-    eoir: WriteOnly<UInt32>,    // +0x10  end of interrupt
+extern "C" {
+    // The interface's registers. `sos_gic_enable` makes the system-register
+    // interface the one in use, opens the priority floor and Group 1.
+    func sos_gic_enable(floor: UInt)
+    // `ICC_IAR1_EL1`: the winning line, or a number from 1020 up when none is
+    // deliverable.
+    func sos_gic_acknowledge() -> UInt
+    // `ICC_EOIR1_EL1`.
+    func sos_gic_end(line: UInt)
+    // `ICC_SGI1R_EL1`, ordered after the stores that made its reason.
+    func sos_gic_send(value: UInt)
+    // This core's affinity in `GICR_TYPER`'s encoding: the four levels of
+    // `MPIDR_EL1` packed in 32 bits.
+    func sos_core_affinity() -> UInt
 }
 
-/// The distributor's own two registers. Everything else it has is an array
-/// indexed by line (enables, priorities, targets), reached by address below,
+/// The distributor's own registers. Everything else it has is an array
+/// indexed by line (enables, priorities, routes), reached by address below,
 /// because a register block struct cannot describe a 1024-entry table this
 /// kernel touches a few entries of.
 struct GicDistRegs {
@@ -2285,44 +2295,72 @@ struct GicDistRegs {
 
 struct Gic {
     dist: UnsafeMemory<GicDistRegs, Device>,
-    cpu: UnsafeMemory<GicCpuRegs, Device>,
 }
 
-/// Distributor array offsets, and the one write-only command register.
+/// Distributor array offsets. Its group, enable and priority arrays begin at
+/// line 0, but the first word of the first two and the first 32 priorities are
+/// the redistributors' once affinity routing is on.
+static GICD_IGROUPR: UInt = 0x080
 static GICD_ISENABLER: UInt = 0x100
 static GICD_ICENABLER: UInt = 0x180
 static GICD_IPRIORITYR: UInt = 0x400
-static GICD_ITARGETSR: UInt = 0x800
-static GICD_SGIR: UInt = 0xF00
+static GICD_IROUTER: UInt = 0x6000
 
-static GIC_ENABLE: UInt32 = 1
+/// `GICD_CTLR`: group 1 forwarded (both spellings, the one a machine with two
+/// security states reads and the one a single-state machine does), affinity
+/// routing for the non-secure state, and the register-write-pending flag a
+/// write of the control register is followed by.
+static GICD_CTLR_ENABLE: UInt32 = 0x3
+static GICD_CTLR_ARE: UInt32 = 0x10
+static GICD_CTLR_RWP: UInt32 = 0x8000_0000
+
+/// A redistributor is two 64 KiB frames, control then banked lines, and the
+/// frames of the cores follow each other from core 0's.
+static GIC_REDIST_STRIDE: UInt = 0x2_0000
+static GICR_SGI_FRAME: UInt = 0x1_0000
+static GICR_TYPER: UInt = 0x08
+static GICR_WAKER: UInt = 0x14
+static GICR_WAKER_SLEEP: UInt32 = 0x2
+static GICR_WAKER_ASLEEP: UInt32 = 0x4
+/// The banked frame's arrays: the first word of the distributor's, for the
+/// first 32 lines.
+static GICR_IGROUPR0: UInt = 0x080
+static GICR_ISENABLER0: UInt = 0x100
+static GICR_ICENABLER0: UInt = 0x180
+static GICR_IPRIORITYR: UInt = 0x400
+
 /// The priority floor: a line is delivered only if its priority is numerically
 /// below this (lower means more urgent here), so one floor plus one shared
 /// active level is the whole policy; SOS prioritizes in software (spec §7).
-static GIC_PRIORITY_FLOOR: UInt32 = 0xF0
+static GIC_PRIORITY_FLOOR: UInt = 0xF0
 static GIC_PRIORITY_ACTIVE: UInt8 = 0x80
-static GIC_CPU0: UInt8 = 0x01
 
-/// Lines below this are per-core and have no target register: the
-/// software-generated ones and the per-core peripheral ones, the timer among
-/// them.
+/// Lines below this are per-core: the software-generated ones and the private
+/// peripheral ones, the timer among them. They live in the redistributor of
+/// the core that asks.
 static GIC_PERCORE_LINES: UInt = 32
 static GIC_LINES_PER_WORD: UInt = 32
 static GIC_LINES_PER_TYPER_STEP: UInt = 32
 static GIC_TYPER_LINES_MASK: UInt32 = 0x1F
-/// What the acknowledge register reads as when nothing is deliverable.
-static GIC_SPURIOUS: UInt = 1023
-/// Send to the requesting core only: the software-trigger register's target
-/// filter, in bits 25:24.
-static GIC_SGIR_TO_SELF: UInt32 = 0x200_0000
+/// What the acknowledge register reads as when nothing is deliverable is one
+/// of the numbers from here up (1020 to 1023 are special values, not lines).
+static GIC_SPURIOUS: UInt = 1020
+static GIC_ALL_LINES: UInt32 = 0xFFFF_FFFF
 static REGISTER_BYTES: UInt = 4
+/// A route register is 64 bits: the affinity of the core a line goes to, with
+/// the "any core" flag clear. Core 0's affinity is all zero.
+static GICD_ROUTE_BYTES: UInt = 8
+
+/// A boot-time bug stop for a redistributor frame that is not the one the
+/// core's own affinity names, distinct from the codes this file's neighbours
+/// use.
+static ABORT_GIC_REDIST: UInt = 70
 
 extension Gic {
     init() unsafe -> Gic {
-        // The two controller halves by their physical bases, reached through
-        // the linear map, the same conversion the console's driver makes.
-        Gic(dist: UnsafeMemory<GicDistRegs, Device>(phys_to_virt(GIC_DIST_BASE)),
-            cpu: UnsafeMemory<GicCpuRegs, Device>(phys_to_virt(GIC_CPU_BASE)))
+        // The distributor by its physical base, reached through the linear map,
+        // the same conversion the console's driver makes.
+        Gic(dist: UnsafeMemory<GicDistRegs, Device>(phys_to_virt(GIC_DIST_BASE)))
     }
 
     /// How many lines this board wired, out of the field that counts them in
@@ -2332,71 +2370,137 @@ extension Gic {
         blocks * GIC_LINES_PER_TYPER_STEP
     }
 
-    func word_at(&self, base: UInt, line: UInt) unsafe -> UnsafeMemory<UInt32, Device> {
+    func dist_word(&self, base: UInt, line: UInt) unsafe -> UnsafeMemory<UInt32, Device> {
         UnsafeMemory<UInt32, Device>(phys_to_virt(
             GIC_DIST_BASE + base + (line / GIC_LINES_PER_WORD) * REGISTER_BYTES))
     }
 
-    /// A per-line byte register: priorities and targets are one byte each,
-    /// which is why these are not the word view above.
-    func byte_at(&self, base: UInt, line: UInt) unsafe -> UnsafeMemory<UInt8, Device> {
+    /// A per-line byte register of the distributor: priorities are one byte
+    /// each, which is why this is not the word view above.
+    func dist_byte(&self, base: UInt, line: UInt) unsafe -> UnsafeMemory<UInt8, Device> {
         UnsafeMemory<UInt8, Device>(phys_to_virt(GIC_DIST_BASE + base + line))
     }
 
-    /// Every line masked, then both halves on. Nothing is deliverable until
-    /// `irq_unmask` opens a line.
+    /// A word of core `core`'s redistributor: `frame` is 0 for the control
+    /// frame and `GICR_SGI_FRAME` for the banked lines.
+    func redist_word(&self, core: UInt, frame: UInt,
+                     offset: UInt) unsafe -> UnsafeMemory<UInt32, Device> {
+        UnsafeMemory<UInt32, Device>(phys_to_virt(
+            GIC_REDIST_BASE + core * GIC_REDIST_STRIDE + frame + offset))
+    }
+
+    /// A per-line priority byte of this core's banked frame.
+    func redist_byte(&self, line: UInt) unsafe -> UnsafeMemory<UInt8, Device> {
+        UnsafeMemory<UInt8, Device>(phys_to_virt(
+            GIC_REDIST_BASE + (core_id() as UInt) * GIC_REDIST_STRIDE
+            + GICR_SGI_FRAME + GICR_IPRIORITYR + line))
+    }
+
+    /// Wait for the distributor to finish applying a write of its control
+    /// register or of an enable array.
+    func dist_settle(&self) unsafe {
+        while (self.dist.ctlr.read() & GICD_CTLR_RWP) != 0 {
+        }
+    }
+
+    /// Every shared line masked and in Group 1, then the distributor on with
+    /// affinity routing, then core 0's own half (`core_up`). Nothing is
+    /// deliverable until `irq_unmask` opens a line.
     ///
-    /// No preemption point. The distributor is off for the whole loop, so a
-    /// half-disabled controller is in-flight IRQ-shared state, and there is
+    /// No preemption point. The distributor is off for the loops, so a
+    /// half-configured controller is in-flight IRQ-shared state, and there is
     /// nothing to deliver anyway since this brings the controller up. At most
-    /// 32 word writes.
+    /// 32 word writes each.
     func reset(&self) unsafe {
         self.dist.ctlr.write(0)
+        self.dist_settle()
         let lines = self.line_count()
-        var word: UInt = 0
+        // Word 0 is the redistributors' (`core_up`).
+        var word: UInt = 1
         while word * GIC_LINES_PER_WORD < lines {
-            let disable = UnsafeMemory<UInt32, Device>(phys_to_virt(
-                GIC_DIST_BASE + GICD_ICENABLER + word * REGISTER_BYTES))
-            disable.write(0xFFFF_FFFF)
+            self.dist_word(GICD_ICENABLER, word * GIC_LINES_PER_WORD).write(GIC_ALL_LINES)
+            self.dist_word(GICD_IGROUPR, word * GIC_LINES_PER_WORD).write(GIC_ALL_LINES)
             word = word + 1
         }
-        self.dist.ctlr.write(GIC_ENABLE)
-        self.cpu.pmr.write(GIC_PRIORITY_FLOOR)
-        self.cpu.ctlr.write(GIC_ENABLE)
+        self.dist_settle()
+        self.dist.ctlr.write(GICD_CTLR_ARE | GICD_CTLR_ENABLE)
+        self.dist_settle()
+        self.core_up()
+    }
+
+    /// This core's own half, which each core does for itself: wake its
+    /// redistributor, put its banked lines masked and in Group 1, and open its
+    /// interface to Group 1 at the priority floor. A redistributor that is not
+    /// the one this core's affinity names stops the machine, since every
+    /// banked line would then be a different core's.
+    func core_up(&self) unsafe {
+        let core = core_id() as UInt
+        // One 64-bit access: the register is a doubleword, and a controller
+        // that implements it so (the hardware accelerator's) answers a word
+        // access to either half with zero.
+        let typer = UnsafeMemory<UInt64, Device>(phys_to_virt(
+            GIC_REDIST_BASE + core * GIC_REDIST_STRIDE + GICR_TYPER))
+        if ((typer.read() >> 32) as UInt) != sos_core_affinity() {
+            exit_fail(ABORT_GIC_REDIST)
+        }
+        let waker = self.redist_word(core, 0, GICR_WAKER)
+        waker.write(waker.read() & (GIC_ALL_LINES ^ GICR_WAKER_SLEEP))
+        while (waker.read() & GICR_WAKER_ASLEEP) != 0 {
+        }
+        self.redist_word(core, GICR_SGI_FRAME, GICR_ICENABLER0).write(GIC_ALL_LINES)
+        self.redist_word(core, GICR_SGI_FRAME, GICR_IGROUPR0).write(GIC_ALL_LINES)
+        sos_gic_enable(GIC_PRIORITY_FLOOR)
     }
 
     func unmask(&self, line: UInt) unsafe {
-        self.byte_at(GICD_IPRIORITYR, line).write(GIC_PRIORITY_ACTIVE)
-        // A per-core line is delivered to the core it belongs to and its target
-        // register is read-only; a shared one has to be pointed at a core, and
-        // core 0 serves every device line.
-        if line >= GIC_PERCORE_LINES {
-            self.byte_at(GICD_ITARGETSR, line).write(GIC_CPU0)
+        // A per-core line is this core's own and lives in its redistributor; a
+        // shared one has to be routed to a core, and core 0 serves every device
+        // line.
+        if line < GIC_PERCORE_LINES {
+            self.redist_byte(line).write(GIC_PRIORITY_ACTIVE)
+            let enable = self.redist_word(core_id() as UInt, GICR_SGI_FRAME,
+                                          GICR_ISENABLER0)
+            enable.write((1 as UInt32) << (line as UInt32))
+            return
         }
-        let enable = self.word_at(GICD_ISENABLER, line)
+        self.dist_byte(GICD_IPRIORITYR, line).write(GIC_PRIORITY_ACTIVE)
+        let route = UnsafeMemory<UInt64, Device>(phys_to_virt(
+            GIC_DIST_BASE + GICD_IROUTER + line * GICD_ROUTE_BYTES))
+        route.write(0)
+        let enable = self.dist_word(GICD_ISENABLER, line)
         enable.write((1 as UInt32) << ((line % GIC_LINES_PER_WORD) as UInt32))
     }
 
     /// Masking is a write-one-to-clear register, so this touches one line and
     /// needs no read-modify-write of the word around it.
     func mask(&self, line: UInt) unsafe {
-        let disable = self.word_at(GICD_ICENABLER, line)
+        if line < GIC_PERCORE_LINES {
+            let disable = self.redist_word(core_id() as UInt, GICR_SGI_FRAME,
+                                           GICR_ICENABLER0)
+            disable.write((1 as UInt32) << (line as UInt32))
+            return
+        }
+        let disable = self.dist_word(GICD_ICENABLER, line)
         disable.write((1 as UInt32) << ((line % GIC_LINES_PER_WORD) as UInt32))
     }
 
     func claim(&self) unsafe -> UInt {
-        self.cpu.iar.read() as UInt
+        sos_gic_acknowledge()
     }
 
     func complete(&self, line: UInt) unsafe {
-        self.cpu.eoir.write(line as UInt32)
+        sos_gic_end(line)
+    }
+
+    /// Raise software-generated line `line` on core `core`: the trigger names
+    /// the core by the first affinity level, which is its number.
+    func send(&self, core: UInt, line: UInt) unsafe {
+        sos_gic_send((line << SGI_LINE_SHIFT) | ((1 as UInt) << core))
     }
 
     /// Raise a software-generated line on this core.
     func raise_to_self(&self, line: UInt) unsafe {
-        let trigger = UnsafeMemory<UInt32, Device>(
-            phys_to_virt(GIC_DIST_BASE + GICD_SGIR))
-        trigger.write(GIC_SGIR_TO_SELF | (line as UInt32))
+        self.send(core_id() as UInt, line)
     }
 }
 
@@ -2435,25 +2539,19 @@ public func irq_mask(line: UInt) {
 /// answers the timer half out of the cause word, which is why the seam passes
 /// it at all.)
 ///
-/// The acknowledge value is what the completion has to give back, and for a
-/// software-generated line it also carries the sending core's number. The
-/// reschedule interrupt is the one such line another core raises, so it is
-/// answered as `IRQ_IPI`, and the value it was acknowledged as is kept for this
-/// core's completion (`IPI_ACKNOWLEDGED`). Every other line is returned whole:
-/// a device's or the timer's has no sender field, and the self-test's is raised
-/// by core 0 at itself, so its field is zero and the value is the line.
+/// The reschedule interrupt is the one software-generated line another core
+/// raises, so it is answered as `IRQ_IPI`, a number no line of the controller
+/// has; every other line is returned whole.
 ///
 /// Claiming the reschedule interrupt on core 0 also applies the deadline
 /// another core asked its comparator for (`apply_requested_deadline`).
 public func irq_claim(cause: UInt) unsafe -> UInt {
     let acknowledged = Gic().claim()
-    if acknowledged == GIC_SPURIOUS {
+    if acknowledged >= GIC_SPURIOUS {
         return IRQ_NONE
     }
-    if (acknowledged & GIC_ACK_LINE_MASK) == SGI_IPI {
-        let me = core_id()
-        IPI_ACKNOWLEDGED[me] = acknowledged
-        if me == 0 {
+    if acknowledged == SGI_IPI {
+        if core_id() == 0 {
             apply_requested_deadline()
         }
         return IRQ_IPI
@@ -2461,15 +2559,10 @@ public func irq_claim(cause: UInt) unsafe -> UInt {
     acknowledged
 }
 
-/// What each core's last reschedule interrupt was acknowledged as, line and
-/// sender, for the end of interrupt it is completed with. A core writes and
-/// reads its own word, between its claim and its completion.
-unsafe static var IPI_ACKNOWLEDGED: [UInt; CORES] = [0; CORES]
-
 /// End of service for `line`.
 public func irq_complete(line: UInt) unsafe {
     if line == IRQ_IPI {
-        Gic().complete(IPI_ACKNOWLEDGED[core_id()])
+        Gic().complete(SGI_IPI)
         return
     }
     Gic().complete(line)
@@ -2529,11 +2622,20 @@ public func irq_raise_selftest_line() -> UInt {
 // The entropy seam
 // =============================================================================
 //
-// What the kernel's generator reads (`kcore.random`). The source is the
-// CPU's `RNDRRS`, which exists only with `FEAT_RNG`: `entropy_init` reads
-// `ID_AA64ISAR0_EL1.RNDR` first, and a CPU without it answers no source, so
-// the instruction (undefined there) is never executed. EL0 can read it too;
+// What the kernel's generator reads (`kcore.random`). There are two sources,
+// and a boot has one.
+//
+// The first is the CPU's `RNDRRS`, which exists only with `FEAT_RNG`:
+// `entropy_init` reads `ID_AA64ISAR0_EL1.RNDR` first, and a CPU without it
+// never executes the instruction (undefined there). EL0 can read it too;
 // nothing here traps it.
+//
+// The second is the seed the machine's device tree carries, for a CPU without
+// the first (a hardware accelerator's core has none): `/chosen/rng-seed`,
+// 32 bytes the emulator draws from the host's generator for each boot and
+// writes into the tree it loads for the kernel. It is one value, so it is
+// handed out as the four doublewords the generator needs to be seeded, and
+// then the source has nothing more to give.
 
 extern "C" {
     func sos_id_aa64isar0() -> UInt64
@@ -2551,17 +2653,190 @@ static RNDRRS_CREDIT_BITS: UInt8 = 32
 /// Whether `entropy_init` found `FEAT_RNG`.
 unsafe static var RNDRRS_PRESENT: Bool = false
 
-/// Brings the board's entropy source up for the boot and answers whether
-/// there is one: whether the CPU has `FEAT_RNG`.
-public func entropy_init() unsafe -> Bool {
-    RNDRRS_PRESENT = (sos_id_aa64isar0() >> ISAR0_RNDR_SHIFT) != 0
-    RNDRRS_PRESENT
+/// Where the emulator puts the device tree for a kernel that is an ELF file and
+/// not a Linux image: the machine's first address, ahead of the RAM. It is
+/// read-only memory, so it is the same at every boot of the kernel and the
+/// seed in it is not overwritten by anything the kernel does.
+static DTB_BASE: UInt = 0
+
+/// The tree's header words, each four big-endian bytes (offsets from its base).
+static DTB_MAGIC: UInt32 = 0xD00D_FEED
+static DTB_TOTAL_SIZE: UInt = 4
+static DTB_STRUCT_OFFSET: UInt = 8
+static DTB_STRINGS_OFFSET: UInt = 12
+static DTB_STRINGS_SIZE: UInt = 32
+static DTB_STRUCT_SIZE: UInt = 36
+static DTB_HEADER_BYTES: UInt = 40
+
+/// The most a tree's declared size may be and still be read: the machine's
+/// first megabyte is the one the emulator fills with it. A tree that claims
+/// more is not one this reads.
+static DTB_SIZE_LIMIT: UInt = 0x10_0000
+
+/// The structure block's tokens.
+static DTB_BEGIN_NODE: UInt32 = 1
+static DTB_END_NODE: UInt32 = 2
+static DTB_PROP: UInt32 = 3
+static DTB_NOP: UInt32 = 4
+static DTB_END: UInt32 = 9
+
+/// `/chosen/rng-seed`'s length, and the doublewords it comes to.
+static DTB_SEED_BYTES: UInt = 32
+static DTB_SEED_WORDS: UInt = 4
+
+/// Bits credited for a doubleword of the tree's seed: the whole of it, since
+/// the emulator draws it from the host's generator, so the four credit the
+/// 256 bits the generator's first extraction asks for and no more.
+static DTB_SEED_CREDIT_BITS: UInt8 = 64
+
+/// The seed's doublewords, in the order the tree holds them, and how many of
+/// them `entropy_sample` has handed out. A word is cleared as it is taken.
+unsafe static var DTB_SEED: [UInt64; 4] = [0; 4]
+unsafe static var DTB_SEED_TAKEN: UInt = 0
+
+/// A word of the tree, as the number its four bytes make, most significant
+/// first. The tree sits in the device gigabyte of the linear map, which wants
+/// aligned accesses, and every field read here is.
+func dtb_word(offset: UInt) unsafe -> UInt32 {
+    let raw = UnsafeMemory<UInt32, Device>(phys_to_virt(DTB_BASE + offset)).read()
+    let low = ((raw & 0xFF) << 24) | ((raw & 0xFF00) << 8)
+    let high = ((raw >> 8) & 0xFF00) | (raw >> 24)
+    low | high
 }
 
-/// One sample of the source: a successful `RNDRRS` is `Fresh`, crediting 32
-/// bits; a failed one is `Pending`. `wait` changes nothing, since a read never
-/// blocks. A CPU `entropy_init` found no source on is never read.
+func dtb_byte(offset: UInt) unsafe -> UInt8 {
+    UnsafeMemory<UInt8, Device>(phys_to_virt(DTB_BASE + offset)).read()
+}
+
+/// Whether the NUL-terminated name at `offset` is exactly `text`.
+func dtb_name_is(offset: UInt, text: String) unsafe -> Bool {
+    var at = offset
+    for scalar in text.scalars() {
+        if dtb_byte(at) != ascii_byte(scalar) {
+            return false
+        }
+        at = at + 1
+    }
+    dtb_byte(at) == 0
+}
+
+/// The length of the NUL-terminated name at `offset`, within `limit` bytes of
+/// the structure block's end; `limit` itself when there is no end.
+func dtb_name_len(offset: UInt, limit: UInt) unsafe -> UInt {
+    var n: UInt = 0
+    while n < limit && dtb_byte(offset + n) != 0 {
+        n = n + 1
+    }
+    n
+}
+
+func dtb_align4(n: UInt) -> UInt {
+    (n + 3) & (UInt.max ^ 3)
+}
+
+/// Read `/chosen/rng-seed` out of the tree into `DTB_SEED`. Answers whether
+/// there was one of the right length: a tree without the magic, with a block
+/// outside it, with a token this does not know or with no such property is
+/// not an error, it is a machine with no seed, and the generator stays
+/// unseeded (`random_init`).
+func dtb_load_seed() unsafe -> Bool {
+    if dtb_word(0) != DTB_MAGIC {
+        return false
+    }
+    let total = dtb_word(DTB_TOTAL_SIZE) as UInt
+    if total < DTB_HEADER_BYTES || total > DTB_SIZE_LIMIT {
+        return false
+    }
+    let blocks = dtb_word(DTB_STRUCT_OFFSET) as UInt
+    let blocks_size = dtb_word(DTB_STRUCT_SIZE) as UInt
+    let names = dtb_word(DTB_STRINGS_OFFSET) as UInt
+    let names_size = dtb_word(DTB_STRINGS_SIZE) as UInt
+    if blocks % 4 != 0 || blocks > total || blocks_size > total - blocks ||
+       names > total || names_size > total - names {
+        return false
+    }
+    let end = blocks + blocks_size
+    var at = blocks
+    var depth: UInt = 0
+    var in_chosen = false
+    while at + 4 <= end {
+        let token = dtb_word(at)
+        at = at + 4
+        if token == DTB_BEGIN_NODE {
+            // Node names run to a NUL and are padded to four bytes; the root's
+            // is empty, and `/chosen` is one level below it.
+            let len = dtb_name_len(at, end - at)
+            if depth == 1 && dtb_name_is(at, "chosen") {
+                in_chosen = true
+            }
+            depth = depth + 1
+            at = dtb_align4(at + len + 1)
+        } else if token == DTB_END_NODE {
+            if depth == 0 {
+                return false
+            }
+            depth = depth - 1
+            if depth == 1 {
+                in_chosen = false
+            }
+        } else if token == DTB_PROP {
+            if at + 8 > end {
+                return false
+            }
+            let len = dtb_word(at) as UInt
+            let name = dtb_word(at + 4) as UInt
+            at = at + 8
+            if len > end - at {
+                return false
+            }
+            if in_chosen && depth == 2 && len == DTB_SEED_BYTES &&
+               name < names_size && dtb_name_is(names + name, "rng-seed") {
+                var w: UInt = 0
+                while w < DTB_SEED_WORDS {
+                    let low = dtb_word(at + w * 8) as UInt64
+                    let high = dtb_word(at + w * 8 + 4) as UInt64
+                    DTB_SEED[w as Int] = (low << 32) | high
+                    w = w + 1
+                }
+                return true
+            }
+            at = dtb_align4(at + len)
+        } else if token == DTB_END {
+            return false
+        } else if token != DTB_NOP {
+            return false
+        }
+    }
+    false
+}
+
+/// Brings the board's entropy source up for the boot and answers whether
+/// there is one: the CPU's, when it has `FEAT_RNG`, else the tree's seed.
+public func entropy_init() unsafe -> Bool {
+    RNDRRS_PRESENT = (sos_id_aa64isar0() >> ISAR0_RNDR_SHIFT) != 0
+    if RNDRRS_PRESENT {
+        return true
+    }
+    DTB_SEED_TAKEN = 0
+    dtb_load_seed()
+}
+
+/// One sample of the source. With `FEAT_RNG`, a successful `RNDRRS` is `Fresh`,
+/// crediting 32 bits, and a failed one is `Pending`; `wait` changes nothing,
+/// since a read never blocks. Without it, the tree's seed is `Fresh` a
+/// doubleword at a time, and `Pending` once it is all given. A boot that
+/// `entropy_init` found no source for is never read.
 public func entropy_sample(wait: Bool) unsafe -> Sample {
+    if not RNDRRS_PRESENT {
+        if DTB_SEED_TAKEN >= DTB_SEED_WORDS {
+            return Sample(word: 0, test: 0, credit: 0, state: SampleState.Pending)
+        }
+        let word = DTB_SEED[DTB_SEED_TAKEN as Int]
+        DTB_SEED[DTB_SEED_TAKEN as Int] = 0
+        DTB_SEED_TAKEN = DTB_SEED_TAKEN + 1
+        return Sample(word: word, test: word, credit: DTB_SEED_CREDIT_BITS,
+                      state: SampleState.Fresh)
+    }
     var word: UInt64 = 0
     if sos_rndrrs(((&var word) as UnsafePointer<UInt64>) as UInt) == 0 {
         return Sample(word: 0, test: 0, credit: 0, state: SampleState.Pending)
@@ -2570,12 +2845,13 @@ public func entropy_sample(wait: Bool) unsafe -> Sample {
            state: SampleState.Fresh)
 }
 
-/// Ends the boot's use of the source. Nothing was brought up for it.
+/// Ends the boot's use of the source. Nothing was brought up for it, and the
+/// tree's seed was cleared as it was taken.
 public func entropy_boot_done() {
 }
 
 // =============================================================================
-// The core's physical timer
+// The core's virtual timer
 // =============================================================================
 //
 // The periodic tick comes from the core's own timer, which is system registers

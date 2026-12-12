@@ -6,9 +6,9 @@ unsigned long driver_irq_line(void) {
     return 33;
 }
 
-// The kernel's own timer line: the EL1 physical timer's private interrupt. It
+// The kernel's own timer line: the EL1 virtual timer's private interrupt. It
 // is an ordinary controller line on this board, so only the kernel's policy
 // refuses it.
 unsigned long timer_irq_line(void) {
-    return 30;
+    return 27;
 }
