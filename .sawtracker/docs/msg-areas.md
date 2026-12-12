@@ -1,6 +1,6 @@
 # Message areas: memory a request lends its server
 
-Design for the owner's review, revision 3. Nothing here is built and nothing
+Design for the owner's review, revision 4. Nothing here is built and nothing
 in the tree was changed. Section 16 records the owner's rulings on the five
 questions. The design builds on SO-260's typed spans (`UserAddr`,
 `KernelSpan`, `HeldSpan`, `GrantRecord.checked`, `map_gen`, `slice`,
@@ -38,14 +38,18 @@ every op.
   copy op, an area the client's rows no longer grant (a sibling unmapped it,
   or a launcher did) ends the client with `BadBuffer`, by the doom a delivery
   already owes a process whose parked buffer is gone, and the server's op
-  answers `NoArea`. The server's own bad arguments (an index or a range the
-  area does not hold, its own buffer) end the server. A client that died,
-  was killed or dropped its claim is no one's error: the op answers
-  `Revoked` or `PeerClosed`, and nothing ends.
+  answers `NoArea`, as does every later op on any of that client's requests
+  until its end is made. A root that breaks its lent memory stops the
+  machine, as root's bad buffer at a syscall does. The server's own bad
+  arguments (an index or a range the area does not hold, its own buffer) end
+  the server. A client that died, was killed or dropped its claim is no one's
+  error: the op answers `Revoked` or `PeerClosed`, and nothing ends.
 - **Lifetime.** Areas live with the exchange: from the stage until the reply
-  is written or the claim is abandoned, and only while the claim stays the
-  sender's. A claim given or carried away ends the lend, so the sender can
-  always end it by dropping its claim; later ops answer `NoArea`. The client
+  is written or the claim is abandoned, and only while the sender can still
+  end the lend by letting go of its claim. A claim given or carried away ends
+  the lend at the transfer, and a claim held through a Waiter keeps it only
+  while that Waiter is the sender's own and the sender can still remove the
+  attachment, which every op asks; later ops answer `NoArea`. The client
   promises the bytes stay mapped with the access it lent until then, as with
   DMA.
 - **Concurrency.** Rows change only under the kernel lock, which an op holds
@@ -593,13 +597,26 @@ and nothing ends.
    sender in another process's hands. Nothing faults. This check also keeps
    the next step from translating against, and ending, a process that took a
    reclaimed sender's record (Section 7).
-8. **The lend**: ended (the claim left the sender, or an earlier op found the
-   sender's memory gone; Section 6) answers `NoArea`. Nothing faults.
+8. **The lend** answers `NoArea`, and nothing faults, when any of three holds:
+   - it has ended (`lend_ended`): the claim was given or carried away
+     (Section 6);
+   - the sender can no longer end it: the claim is held through an
+     attachment on a Waiter the sender did not create, or no longer names
+     with `WaiterRight.Attach` (Section 6). This test ends the lend for good
+     (`end_lend`), so a Waiter handed back later does not revive it;
+   - the sender is owed an end (`doomed(sender)`): an earlier op found its
+     memory under an area gone, or a kill or a fault of its own is waiting
+     for another core to leave it. A doomed process is `Running` until its
+     end is made, so step 7 passes it; this test keeps every server, on this
+     exchange or any other the sender has out, from copying into a process
+     that is already ending, as a delivery skips one (`wake_one_waiter`).
 9. **The sender's memory now**, when the length is not zero: the buffer rule
    asked of `[area.addr + offset, len)` against the sender's rows as they are
    at this op, for the area's direction (`SOURCE` for a `Read` area, `DEST`
-   for a `Write` area). A refusal ends the lend, ends the sender with
-   `BadBuffer`, and answers the server `NoArea` (Section 6). When the sender
+   for a `Write` area). A refusal ends the sender with `BadBuffer` and
+   answers the server `NoArea` (Section 6); from then on step 8's doomed test
+   answers every op on the sender's requests until its teardown drops its
+   claims, when step 6 answers `PeerClosed` first. When the sender
    is the server's own process (a process serving its own pipe), the doom is
    its own and is made as the op's syscall returns, so the answer is never
    seen: the process ends with `BadBuffer`, as at any door.
@@ -608,8 +625,8 @@ and nothing ends.
 
 An op of no bytes asks 1, 2, 4 and 5 to 8 and copies nothing: `Ok` with `L`,
 the slot's length for the op's direction, while the exchange is awaiting its
-reply with a live claim and a live sender and the lend stands, and the status
-of the first of 6 to 8 that fails otherwise.
+reply with a live claim and a live sender that is owed no end and the lend
+stands, and the status of the first of 6 to 8 that fails otherwise.
 
 **Why the query never faults.** A server that holds a forwarded obligation
 never saw the meta. An op of no bytes at offset 0 passes step 5 whatever was
@@ -622,12 +639,13 @@ right for a server: neither holds a byte to copy.
 areas". It has two causes, which a server answers the same way (stop copying,
 reply with an error, which a dying client never reads):
 
-- the claim left the sender (given, or carried in a message), which ends the
-  lend so the sender could reuse its memory (Section 6); the client lives;
-- an op found the sender's memory under an area gone, and the sender has been
-  ended for it (step 9); every later op on the exchange answers `NoArea` too,
-  until the client's teardown drops its claim, when step 6 answers
-  `PeerClosed` first.
+- the sender can no longer end the lend: its claim was given or carried
+  away, or is held through a Waiter that is not the sender's own any more
+  (Section 6); the client lives;
+- the sender is ending: an op found its memory under an area gone and it has
+  been doomed for it (step 9), or it is owed another end; every later op on
+  any of its requests answers `NoArea` too, until its teardown drops its
+  claims, when step 6 answers `PeerClosed` first.
 
 A slot that was never lent is not a `NoArea`: it is the server's `BadArg`
 (step 5). So the status tells the server exactly "the client's lend is over,
@@ -670,11 +688,11 @@ to say what an overlapping copy produced.
 
 ## 6. Lifetime
 
-**Areas live with the exchange, while the claim is the sender's.** They are
-set at the stage, by `Post`, by `Call`, or at a room-parked call's resume, and
-they are usable while the exchange is `Taken`, its claim is live and still the
-sender's, the sender is live, and the lend has not ended. They end at
-whichever comes first:
+**Areas live with the exchange, while the sender can end the lend.** They
+are set at the stage, by `Post`, by `Call`, or at a room-parked call's resume,
+and they are usable while the exchange is `Taken`, its claim is live, the
+sender is live and owed no end, and the sender can still end the lend by
+letting go of its claim. They end at whichever comes first:
 
 - **The reply.** `Reply` or `ReplyWait` moves the exchange to `Replied`; the
   obligation's one name is gone with it. The reply's own stamp rewrites the
@@ -684,33 +702,47 @@ whichever comes first:
   last attachment of the claim goes, or it dies; the claim column reaches
   zero. So a TELL lends nothing usable: an area needs the claim held until the
   reply, and a client that drops a claim may reuse its buffer at once.
-- **The claim leaves the sender.** A claim is transferable, and a lend the
-  sender cannot end would keep copying whatever the sender later keeps at
-  those addresses. So the kernel ends the lend (`end_lend`, below) when the
-  claim moves out of the sender's hands:
-  - `ProcessOp.Give` of a `PipeReply` handle;
-  - a `PipeReply` carried in a message, at the post that takes it from the
-    sender (`hold_staged`), whether or not the message is ever taken;
-  - `ProcessOp.Give`, or carrying in a message, of a Waiter that holds the
-    claim in an attachment, borrowing or consuming: whoever holds that Waiter
-    holds the claim, and the sender can no longer remove the attachment. The
-    give walks the Waiter's attachments, a scan bounded by its attachment
-    list, and ends the lend of each claim among them.
+- **The sender can no longer end the lend.** A claim is transferable, and a
+  lend the sender cannot end would keep copying whatever the sender later
+  keeps at those addresses. The claim column counts three kinds of name: the
+  parked thread of a fused call, handle entries, and at most one attachment
+  (`Exchange.reply_attach`). The sender can end the lend while every one of
+  them is one it can let go of, and the kernel ends the lend when one stops
+  being so:
+  - **A handle entry** leaves the sender only by a transfer, since a
+    `PipeReply` is a one-shot with no `Mint`. So the lend ends (`end_lend`,
+    below) at `ProcessOp.Give` of a `PipeReply`, and at every `hold_staged`
+    that takes one from the sender into a message: a `Post` or `Call`, a
+    `Reply` or `ReplyWait` (`NO_PIPE`), and a room-parked `Call`'s resume,
+    whether or not the message is ever taken.
+  - **An attachment** belongs to a Waiter, and the sender can let go of it
+    while it holds an entry naming that Waiter with `WaiterRight.Attach`,
+    which gates `Remove`. A Waiter is shared by minting a sibling, before or
+    after the claim is attached, and the sender's own entries can be released
+    later, so no one moment of transfer covers it. Every op asks instead, at
+    step 8: the attachment's Waiter must be one the sender created
+    (`WaiterSlot.process`) and must still be named in the sender's table by
+    an entry with `Attach` (`WaiterSlot.keep_refs`, below). A Waiter shared
+    while the sender keeps its own entry leaves the lend standing, since the
+    sender can still remove the attachment; a Waiter the sender did not
+    create never carries a lend, because the count is kept for the creator's
+    table alone. A failed test ends the lend for good.
+  - **The parked thread** of a plain fused call is the sender's and has no
+    handle; a wakeable park's claim cannot move (§2.1: giving or carrying it
+    is `BadState`). Neither needs a rule.
 
   Later ops answer `NoArea` (step 8). The claim itself goes on working: its
-  holder resolves or waits for the reply as before. A wakeable park's claim
-  cannot move (§2.1: giving or carrying it is `BadState`), and a plain fused
-  call's claim is the parked thread's and has no handle, so neither needs the
-  rule. Ending the lend rather than refusing the give keeps every existing use
-  of a transferable claim working, the TELL handed to a helper and the claim
-  collected by a supervisor among them. It is not the client's error: a
-  client that hands its claim away has ended its lend, as one that drops it
-  has, and nothing faults.
-- **The sender's memory is found gone** by an op (step 9): the lend ends and
-  the sender is ended (below).
-- **The sender's death** while another process holds the claim. That claim
-  was given or carried, so its lend had already ended; `Revoked` answers
-  first (step 7).
+  holder resolves or waits for the reply as before. Ending the lend rather
+  than refusing the give keeps every existing use of a transferable claim
+  working, the TELL handed to a helper and the claim collected by a
+  supervisor among them. It is not the client's error: a client that hands
+  its claim away has ended its lend, as one that drops it has, and nothing
+  faults.
+- **The sender's memory is found gone** by an op (step 9): the sender is
+  doomed, and step 8 answers every later op (below).
+- **The sender's death** while another process holds the claim, given,
+  carried, or held through a Waiter another process also names. `Revoked`
+  answers first (step 7), whether or not the lend had already ended.
 
 **The record of a lend.** The exchange keeps, per area, the user address, the
 length and the access, and one byte for the whole lend:
@@ -728,6 +760,12 @@ static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF, "an area's length fits its field")
 // Exchange gains, beside its existing fields:
 //   lend_ended: Bool,                          // in the pad byte after `state`
 //   areas: [ExchangeArea; PIPE_MSG_AREAS],
+
+// WaiterSlot gains, in the padding after `refs`:
+//   /// Entries in the creator's own table (`process`) that name this Waiter
+//   /// with `WaiterRight.Attach`: whether its creator can still remove an
+//   /// attachment from it.
+//   keep_refs: UInt16,
 ```
 
 `ExchangeArea` is 8 bytes on 32-bit and 16 on 64-bit; zero is no area and a
@@ -735,6 +773,15 @@ standing lend, so the slab stays `.bss`. `end_lend(x)` sets `lend_ended` and
 nothing else: the slots stay as the stage wrote them, so step 5 judges the
 server's arguments by what it was told, before and after the end. It is one
 byte store under the lock.
+
+`keep_refs` is kept where a Waiter entry is bound and unbound, the two
+funnels every handle passes (`mint_handle` and `unbind_handle` in
+`kcore.objects`): an entry bound in, or unbound from, the table of the
+Waiter's `process`, with `Attach` in its rights, adds or takes one. A rights
+word never changes once bound (a narrowing mints a sibling), so the count
+needs no other site. It costs no bytes (the padding after `refs` holds it on
+both word sizes) and two compares on each Waiter bind and unbind; it replaces
+a walk of a Waiter's attachments at every give and carry of it.
 
 **The stage writes every area field a delivery or an op reads, on every
 send.** `lend_ended` is cleared, and each slot's access and length are
@@ -767,10 +814,14 @@ Every op translates the area afresh against the client's rows at that moment
   ends that process). The ways a row stops granting an area today are an
   unmap (`MappingOp.Unmap`, by a sibling thread, or by whoever holds the
   Mapping: a launcher, or a process the client gave the Mapping to) and the
-  process's teardown; any future mutator that narrows a row (a shrink, a
-  protection change) is caught the same way, since the test is the row
-  walk. A launcher's unmap ends the client as it ends a child parked with a
-  buffer in the unmapped range today.
+  process's teardown. Two more end it without an unmap, both found by the
+  same walk: the bytes mapped again at the area's address without the access
+  (a `Write` area remapped read-only), and an executable view of the same
+  bytes mapped later at another address, which `buffer_row` refuses through
+  the record's executable summary (`exec_alias`, `executes`) whichever row
+  the area lies in. Any future mutator that narrows a row (a shrink, a
+  protection change) is caught the same way. A launcher's unmap ends the
+  client as it ends a child parked with a buffer in the unmapped range today.
 
 **How the client is ended.** Step 9 runs in the server's syscall, under the
 kernel lock, and the client is another process. Ending a process is a
@@ -779,15 +830,23 @@ of its op, so the step does what a delivery does when it finds a parked
 thread's buffer gone (`late_door_buffer_gone`'s shape, `doom_process` in
 `kcore.process`):
 
-1. `end_lend(x)`, so no later op on the exchange copies;
-2. `doom_process(sender, FaultReason.BadBuffer)`: the sender's record is owed
+1. `doom_process(sender, FaultReason.BadBuffer)`: the sender's record is owed
    the end `Faulted` with code `BadBuffer`, with its fault line still to
    write, and `DOOM_PENDING` is raised. The first doom stands: a sender already
    owed an end (an earlier area op of another server, a kill) keeps that one;
-3. the op answers `NoArea`.
+2. the op answers `NoArea`.
 
-A sender that is root is doomed the same way, and its end stops the machine,
-as every end of root does.
+From the doom on, step 8 answers `NoArea` for every op on any of the sender's
+requests, so no server copies for it again, and nothing on the exchange need
+be written: the doom is the record.
+
+**A sender that is root** is doomed the same way, and its end stops the
+machine with `ExitCode.ProcessFault` (`pay_doom`'s root arm, `finish_end`).
+That is the faults ruling applied to root as to every process: root's bad
+buffer at a syscall of its own already stops the machine (`fault_process` on
+root), and a buffer root lent and then unmapped is root's bad buffer found at
+a later door. A server can reach that end only through memory root itself
+stopped granting, as with any client.
 
 The end is made at the next switch point, by the machinery every delivery's
 doom uses (`drain_deaths` in `kcore.sched`):
@@ -808,8 +867,9 @@ doom uses (`drain_deaths` in `kcore.sched`):
   client's thread may run a few more user instructions, which touch only the
   client's own memory; any syscall it makes meanwhile finds the doom at its
   entry and makes the end instead. Its rows cannot change after the doom
-  except by its own syscalls, which end it first, or a launcher's, and the
-  ended lend keeps every later op of this exchange from copying either way.
+  except by its own syscalls, which end it first, or a launcher's, and step
+  8's doomed test keeps every later op on its requests from copying either
+  way.
   This is the end `ProcessOp.Kill` makes of a target another core runs
   (`core_kill`'s shape), except that the deciding thread does not wait: a
   delivery's doom has no caller to hold.
@@ -832,12 +892,16 @@ the client's supervisor learns nothing it can act on from the server's pid;
 a server that wants to say which request it was replies to the claim, which a
 supervisor holding the claim reads.
 
-**Why ending the client is safe for the server.** The server cannot end a
-client by what it chooses: step 5 holds every range it names inside what the
+**Why ending the client is safe for the server.** A server cannot end a
+client by its ops alone: step 5 holds every range it names inside what the
 client lent, and step 9 refuses only when the client's own rows have stopped
 granting what the client itself lent, checked at the send. A server can time
 its op against a client whose sibling has unmapped a lent buffer, which is
-exactly the client's error the ruling ends it for.
+exactly the client's error the ruling ends it for. The one exception is a
+server that holds the client's Mapping (given to it, or its launcher's): it
+can unmap the area and then make its op. That is no new power, since the
+unmap alone already breaks the client's lend and ends the client at whatever
+door next uses the buffer.
 
 ## 7. Concurrency
 
@@ -1077,7 +1141,6 @@ generation `map_gen` (read by `generation_of(b)`), the direction constants
   let theirs = try processes().at(sb).grants.checked(
       slot.user.plus(offset), len, DEST, align: 1)
       catch {
-          end_lend(x)
           doom_process(sender, FaultReason.BadBuffer)
           return op_status(SosStatus.NoArea)
       }
@@ -1203,12 +1266,12 @@ the longer send record on the send paths and at the room park's resume (+24 /
 stack-peak cases re-measure it.
 
 **Text**, estimated: the send check, the resume's re-check, the lend's end at
-a claim's give or carry and the Waiter walk, the op with its checks and the
-client's doom, the cross door and the downward copy loop, about 1.5 KiB on
-riscv32 (compressed), 1.6 KiB on Xtensa (in flash), 2.4 KiB on arm64. The
-runner's image-size report prints the real numbers. The area op joins no hot
-group in v1: it stays in flash on the S3, costing speed only, and the profile
-case says whether it should join `pipes`.
+a claim's give or carry, `keep_refs` and the op's Waiter test, the op with
+its checks and the client's doom, the cross door and the downward copy loop,
+about 1.5 KiB on riscv32 (compressed), 1.6 KiB on Xtensa (in flash),
+2.4 KiB on arm64. The runner's image-size report prints the real numbers. The
+area op joins no hot group in v1: it stays in flash on the S3, costing speed
+only, and the profile case says whether it should join `pipes`.
 
 ### 11.3 The case that measures it
 
@@ -1239,7 +1302,9 @@ prefix and the stage's stores.
   after "Messages carry handles"; the message record's layout (the area
   words); the op list (`ReadArea`, `WriteArea`); the delegation example (a
   forwarded obligation carries its areas, and keeps `Area`); the transfer
-  rule for claims (a claim given or carried ends its exchange's lend); the
+  rule for claims (a claim given or carried ends its exchange's lend, and one
+  attached to a Waiter keeps it only while the sender can remove the
+  attachment); the
   obligation's "Who can withhold it" paragraph gains `Area` beside `Sender`.
 - **§2.2**: the wait record's regions (the area words between the handle
   region and the sender, and the published prefix sizes); "Copy-out is
@@ -1321,18 +1386,21 @@ The new block, after "Messages carry handles":
 >   risk, which a server holding a forwarded obligation, which never saw the
 >   record, does first. Then, in order, the op answers a status and ends no
 >   one: `PeerClosed` for an abandoned claim, `Revoked` for a dead sender,
->   `NoArea` for a lend that has ended. Last, the bytes: when the area and
+>   `NoArea` for a lend that has ended or a sender that is being ended.
+>   Last, the bytes: when the area and
 >   the caller's buffer name the same bytes the copy is a memmove, the
 >   destination ending with what the source held.
-> - **Areas live with the exchange, while the claim is the sender's.** They
->   are usable while the exchange awaits its reply with a live claim, still
->   the sender's, and a live sender, and end with no act of their own at the
->   reply, at the claim's abandonment, or at the sender's death. A claim given
->   (`ProcessOp.Give`) or carried in a message, or a Waiter given or carried
->   with the claim attached to it, ends its exchange's lend, since the sender
->   could no longer end it by dropping its claim; the claim goes on working,
->   and later area ops answer `NoArea`. A TELL therefore lends nothing a
->   server can use.
+> - **Areas live with the exchange, while the sender can end the lend.**
+>   They are usable while the exchange awaits its reply with a live claim and
+>   a live sender owed no end, and while the sender can still let go of every
+>   name of the claim, and they end with no act of their own at the reply, at
+>   the claim's abandonment, or at the sender's death. A claim handle given
+>   (`ProcessOp.Give`) or carried in any message ends its exchange's lend at
+>   the transfer. A claim attached to a Waiter keeps its lend only while that
+>   Waiter is one the sender created and still names with
+>   `WaiterRight.Attach`, which every area op asks; once it is not, the lend
+>   is over for good. The claim goes on working either way, and later area
+>   ops answer `NoArea`. A TELL therefore lends nothing a server can use.
 > - **The sender keeps an area's bytes mapped with the access it lent until
 >   the exchange ends**, as a buffer lent to a device is kept. The kernel
 >   holds nothing in place: each op translates the area again against the
@@ -1340,10 +1408,11 @@ The new block, after "Messages carry handles":
 >   preemption point before the copy is done (§9b), so it copies only memory
 >   the sender holds at that moment and never memory an unmap has given to
 >   another process. An area the sender's rows no longer grant for its access
->   is the sender's error, found at a late door (§2.2): the lend ends, the
->   sender is owed the `BadBuffer` fault and ends at the next switch point,
->   as a process whose parked buffer a delivery finds gone does (§8), and the
->   op answers `NoArea`.
+>   is the sender's error, found at a late door (§2.2): the sender is owed
+>   the `BadBuffer` fault and ends at the next switch point, as a process
+>   whose parked buffer a delivery finds gone does (§8), and the op answers
+>   `NoArea`, as does every later area op on the sender's requests while it
+>   is owed that end. For root, the end stops the machine.
 > - **A forwarded obligation carries its areas.** They are kept on the
 >   exchange, which the obligation names wherever it goes, and the ops check
 >   the exchange's own sender, so a server down a chain reads the client's
@@ -1407,12 +1476,12 @@ After "Sendable over pipes ... (the shared-memory primitive)":
 > it names inside an area, which the record its request arrived in describes.
 > The sender's lent memory is the sender's: a range its rows no longer grant
 > ends the sender, at a late door (§2.2). The exchange's state is no one's
-> mistake: an abandoned claim, a dead sender and an ended lend answer
-> `PeerClosed`, `Revoked` and `NoArea`.
+> mistake: an abandoned claim, a dead sender, and an ended lend or a sender
+> already owed an end answer `PeerClosed`, `Revoked` and `NoArea`.
 
 and the status list gains "`NoArea` (16: the request no longer lends its
-areas, because its claim left the sender or an op found the sender's memory
-gone, §2.1)".
+areas, because its sender can no longer end the lend, or is owed an end,
+§2.1)".
 
 §8's "An end across cores" names the area op in its list: "... a kill, a
 delivery's fault, or an area op's (§2.1)"; and "a delivery's fault line,
@@ -1443,7 +1512,7 @@ named fault and nothing is staged (the server's ring stays empty).
 | case | what it holds | red without |
 |---|---|---|
 | `area_meta` | a `Post` and a `Call` lending a `Read` and a `Write` area; the server sees each access and length in the take record and in a delivery-as-take record; a reply record carries zeros | the stage, the records |
-| `area_stale_slot` | one ring slot (the ring's first, free again after each settle) carries in turn a message lending two areas, a plain message, and a message lending area 0 only; each exchange is replied to before the next is sent; the second reads access 0 and length 0 in both slots of its take record, and the third length 0 in slot 1 | the stage writing every slot on every send |
+| `area_stale_slot` | one ring slot (the ring's first, free again after each settle) carries in turn a message lending two areas, a plain message, and a message lending area 0 only; each exchange is replied to before the next is sent; the second reads access 0 and length 0 in both slots of its take record, and the third length 0 in slot 1; with unit 2's ops, an op of no bytes on either slot of the second message answers 0, and on slot 1 of the third | the stage writing every slot on every send |
 | `area_send_max` | an area of exactly `PIPE_AREA_LEN_MAX` bytes is accepted and its length delivered | the length test's bound being `<=` |
 | `area_send_refused_long` | an area of `PIPE_AREA_LEN_MAX + 1` bytes: `BadArg`; in a second child the same length at an address no row holds is `BadArg`, not `BadBuffer` | the length test, and its place before the rows |
 | `area_send_refused_unmapped` | a `Read` area at an address no row holds: `BadBuffer` | the row test |
@@ -1455,9 +1524,9 @@ named fault and nothing is staged (the server's ring stays empty).
 | `area_send_refused_wrap` | a range whose end wraps: `BadBuffer` | the wrap |
 | `area_send_refused_access` | access word 3: `BadArg` | the access word |
 | `area_send_refused_empty` | an empty slot with an address, and in a second child with a length: `BadArg` | the empty-slot test, both halves |
-| `area_send_refused_reply` | an areas record handed to `Reply`: `BadArg` | the plain-length rule on replies |
+| `area_send_refused_reply` | an areas record handed to `Reply`, and in a second child to `ReplyWait`: `BadArg` | the plain-length rule on both replying ops |
 | `area_send_zero_unmapped` | a `Read` area of length 0 at an address no row holds is accepted, and delivered with length 0 | the zero-length exemption |
-| `area_call_room` | a `Call` with the longer record that parks for room stages both areas at the resume; a second run where a sibling unmaps an area during the room park ends the caller with `BadBuffer` at the resume; a third where the sibling rewrites an access word to 3, and a fourth a length to `PIPE_AREA_LEN_MAX + 1`, end it with `BadArg` | the resume's larger local, its re-check |
+| `area_call_room` | a `Call` with the longer record that parks for room stages both areas at the resume; a second run where a sibling unmaps an area during the room park ends the caller with `BadBuffer` at the resume; a third where the sibling rewrites an access word to 3, a fourth a length to `PIPE_AREA_LEN_MAX + 1`, and a fifth an address into an empty slot, end it with `BadArg` | the resume's larger local, its re-check |
 
 **The ops, and the server's own mistakes.**
 
@@ -1482,8 +1551,10 @@ named fault and nothing is staged (the server's ring stays empty).
 |---|---|---|
 | `area_client_unmapped` | below | the client's end at a copy op |
 | `area_remapped` | the client lends a `Write` area over its mapping of `M`, unmaps `M` and maps it again at the same address (the case checks the address `MappingOp` reports); the server's write answers `Ok`, the bytes are in `M`, and the client exits 0 | the fresh translation: a lend that refused any change of the client's rows since the send would end a client that did nothing wrong |
+| `area_remapped_readonly` | the client lends a `Write` area over its mapping of `M`, unmaps `M` and maps it again read-only at the same address; the server's write answers `NoArea`, the client ends with `BadBuffer`, and `M` is unchanged. On arm64 a second trial maps `M` again executable at another address, keeping the writable row: the same answer and end | step 9 asking for the area's direction, not only for a row; the execute walk at step 9 |
+| `area_root_unmapped` | root posts to a child server lending a `Write` area, unmaps it, and tells the server; the server's write stops the machine with `ExitCode.ProcessFault`, after the line `SOS: process fault: bad buffer process={zero}` (`expect_status`, as `start_band_past` holds root's own faults) | the doom reaching root's arm |
 | `area_regrant` | below | the fresh translation |
-| `area_claim_given` | the client posts lending a `Write` area and keeps running; in turn it gives its claim to root, carries its claim to root in a message, gives root a Waiter with the claim attached borrowing, and one with it attached consuming; after each, root tells the server, whose write answers `NoArea`, the client's bytes under the area are unchanged, the claim still resolves the reply, and the client lives to exit 0 | the lend's end at a given or carried claim; that end ending no one |
+| `area_claim_given` | below | every site where the sender stops being able to end the lend, and that end ending no one |
 | `area_stale_lend` | a ring slot whose last exchange's lend ended (its claim was given) carries a new message lending an area; the server's write on it answers `Ok` | the stage clearing `lend_ended` |
 | `area_sender_reused` | below | the sender check, against a reused record |
 | `area_flash_rodata` | S3: the client lends a `Read` area over its read-only data used in place in flash, starting at an odd address; the server reads it and checks the bytes | the data-window name, the byte path from flash |
@@ -1525,6 +1596,41 @@ Two mutants:
   (`fault_process` on the caller). The server's third op never comes; red by
   its missing line and its status.
 
+**`area_claim_given`.** The client posts lending a `Write` area and keeps
+running; root holds a Process handle on it and tells the server when each
+trial's act has answered. One trial per way the sender's hold on its claim
+goes:
+
+1. it gives its claim to root;
+2. it carries its claim to root in a `Post`;
+3. it carries its claim in a `Reply` to a request root sent it, and
+4. in a `ReplyWait`;
+5. it carries its claim in a `Call` that parks for room on a full ring, so
+   the claim leaves at the resume;
+6. it attaches the claim to its Waiter `W` consuming, and gives root `W`'s
+   only entry; root later gives `W` back, and the server's second write
+   still answers `NoArea`;
+7. as 6, with `W` carried to root in a message;
+8. as 6, with the claim attached borrowing, the claim's own entry kept;
+9. it mints a sibling of `W` while `W` holds nothing and gives it to root,
+   then attaches the claim to `W` consuming, then releases its own entry on
+   `W`;
+10. as 9, but it keeps its entry on `W`: the server's write answers `Ok`;
+    the client then removes the attachment, and the server's next op answers
+    `PeerClosed`;
+11. as 9, but the entry it keeps is a sibling minted without
+    `WaiterRight.Attach`;
+12. it attaches the claim to a Waiter root created and gave it.
+
+In every trial but 10 the server's write answers `NoArea`, the client's bytes
+under the area are unchanged, the claim still resolves the reply wherever it
+is, and the client lives to exit 0. Red without: trials 1 to 5 each without
+its `end_lend` site (`ProcessOp.Give`, and `hold_staged` on a `Post`, a
+`Reply`, a `ReplyWait` and the room-park resume); 6, 7, 9 and 11 without the
+op's Waiter test or without `keep_refs` kept at the bind or the unbind; 6's
+second write without the test ending the lend for good; 12 without the
+creator test; 10 under a test that ended the lend at any give of a sibling.
+
 **`area_regrant`.** The client lends a `Write` area over its mapping of a
 `Memory` `M`. The server writes once (`Ok`). The client unmaps `M` and tells
 root; root, holding `M`, fills it with a pattern and tells the server; the
@@ -1535,7 +1641,15 @@ root finds its pattern whole. Two mutants:
   made and copies through it at the later ones. The second copy meets
   `copy_across`'s generation test (the unmap moved the client's generation),
   which stops the machine: red by the kernel's stop line. This holds the
-  generation check live. `area_remapped` is red under it the same way.
+  generation check live. `area_remapped` is red under it the same way. The
+  mutant cannot keep a `HeldSpan` and call `current`, which heals: it
+  translates again when the generation differs, which is the correct
+  kernel's behaviour. It patches `kcore.span` with a forging accessor,
+  `HeldSpan.as_held()`, which answers the stored translation as a
+  `KernelSpan` carrying its stored generation and asks nothing, since only
+  `span.saw` can build a `KernelSpan` (its fields are private); it gives
+  `ExchangeArea` a `HeldSpan`, stored at the first op, and has later ops
+  copy through `as_held()` in place of step 9's translation.
 - **`area_regrant_mutant_stale_nogen`**: the same, with the generation test
   in `copy_across` dropped too: the second write lands in `M`, root's
   pattern is broken, and the write answers `Ok` where `NoArea` is expected.
@@ -1601,42 +1715,62 @@ number later than the last `Ok` before the unmap. Each is red every time,
 since that op comes after the unmap by construction.
 
 **`core_area_doom`: the client's end across cores.** A `core_*` case, as
-above.
+above. Every ordering is a word one side stores and the other spins on in user
+mode, with the tick off and each spinning thread alone on its core.
 
-- The client C has two threads: T1 posts to S with a `Write` area over its
-  mapping of `M` and keeps its claim, then parks on an Event; T2 runs on core
-  1 with the tick off. T2 unmaps the area, sets the flag word `F` (shared with
-  S), and then spins in user mode forever, never entering the kernel.
-- S, on core 0, waits on `F` (a wait word, `WAIT_WORD_OP`), then makes its
-  `WriteArea`: `NoArea`. The client's user code is running on core 1, so the
-  doom is deferred and core 1 is sent its reschedule interrupt; S's op has
-  answered without waiting, and S tells root.
-- Root waits on its Process handle on C: C ends with `BadBuffer`, its
-  teardown line once, its fault line once. T2's spin never ends on its own,
-  so the case passes only if the deferred doom reached core 1 and ended the
-  process there.
+- The client C has two threads. T1, on core 0, posts to the server S with a
+  `Write` area over its mapping of `M` and keeps its claim, sets the word
+  `P` in C's own memory, and parks on an Event. T2, on core 1, spins until
+  `P` is set, unmaps the area, sets the flag word `F` (mapped in C and in S),
+  and then spins in user mode forever, never entering the kernel, storing a
+  pattern into C's own memory.
+- S, on core 0 once T1 parks, has taken the request; it spins in user mode
+  until `F` is set, then makes its `WriteArea`: `NoArea`. The unmap had
+  answered before `F` was set, so the row is gone by construction. C's user
+  code is running on core 1, so the doom is deferred and core 1 is sent its
+  reschedule interrupt; S's op has answered without waiting.
+- At once, S makes an op of no bytes on the same exchange. It must answer
+  `NoArea` (step 8's doomed test, the interrupt still in flight) or
+  `PeerClosed` (core 1 has already made the end and the teardown dropped the
+  claim), never `Ok`. S prints which and tells root; the case asserts only
+  "not `Ok`".
+- Root waits on its Process handle on C: C ends with `BadBuffer`, its teardown
+  line once, its fault line once. T2's spin never ends on its own, so the
+  case passes only if the deferred doom reached core 1 and ended C there.
+- Root then starts a second child in the body C had, placed on core 0, which
+  reports whether it ever read T2's pattern (`core_exit_sibling`'s shape,
+  through `CORE_ACROSS_PKG`): it never does.
 
-- T2's spin stores a pattern into C's own memory. After root has seen C's
-  end, it starts a second child in the body C had, on core 1, which reports
-  whether it ever read C's pattern (`core_exit_sibling`'s shape, through
-  `CORE_ACROSS_PKG`): it never does.
+**Its red cases.**
 
-Its mutant is **`core_area_doom_mutant_nodefer`**: the doom is paid at once
-with C still on core 1 (`pay_doom` in place of `pay_or_defer`, and no
-reschedule interrupt), which tears C down under a core still running its user
-code. T2 goes on storing its pattern into memory that is no longer C's, and
-the second child reads it: red by its line. No existing case defers a
-delivery-shaped doom to another core; this one does.
+- **`core_area_doom_mutant_nodefer`**: the doom is paid at once with C still
+  on core 1 (`pay_doom` in place of `pay_or_defer`, and no reschedule
+  interrupt), which tears C down under a core still running its user code.
+  On riscv32 hart 1 keeps C's PMP entries until it next loads a domain, so
+  T2 goes on storing its pattern into memory the second child now has, and
+  the second child reads it: red by its line. On arm64 the teardown's
+  `prot_clear` resets C's tables and its `tlbi aside1is` reaches core 1, so
+  T2 faults at its next store and stops before the second child loads; the
+  mutant runs on riscv32 only. No existing case defers a delivery-shaped doom
+  to another core; this one does.
+- **`core_area_doom_mutant_nodoomtest`**: step 8 without its doomed test. The
+  op of no bytes answers `Ok` with the area's length while the interrupt is
+  in flight: red by "not `Ok`". It is red whenever that op wins the race with
+  the interrupt, which is likely, since S's two ops are back to back on its
+  own core while core 1 must take the interrupt, trap and take the lock. A
+  stalled host only delays core 1's entry and widens the window; the case
+  passes this mutant only when core 1 has made the end first, and then
+  without testing the test (`PeerClosed`). No case can hold the window open:
+  it is the reschedule interrupt's flight.
 
-The lend's end on the broken path (`end_lend` before the doom) has no case of
-its own that can be red every time. The window it closes is a deferred doom's,
-between the server's op and the other core's entry: the client's own threads
-cannot change its rows in it (each syscall they make finds the doom first), so
-only a launcher's map into the doomed client at the area's address could make
-a later op on the exchange copy, and no case can hold that open
-deterministically. Its read is held by `area_claim_given`, which ends the lend
-through the same function, and `core_area_unmap` asserts after every run that
-no op answered `Ok` after its first `NoArea`.
+The doomed test is the one guard on the deferred window. The broken path does
+not also end the exchange's lend: a doom is permanent until the end it owes
+is made, so the test answers every later op on this exchange and on every
+other request the client has out, where a per-exchange mark would cover one.
+In the window the client's own threads cannot change its rows (each syscall
+they make finds the doom first), so without either guard a later op could
+copy only through a row a launcher mapped into the doomed client meanwhile,
+and that copy would land in memory the client then held.
 
 ## 14. Units
 
@@ -1661,32 +1795,39 @@ Each unit is landable and testable alone, in this order, on SO-260.
    `WriteArea`, `PipeRequestRight.Area`, `SosStatus.NoArea`, the
    `PIPE_AREA_LEN_MAX <= PREEMPT_STRIDE` assert, `pipe_area_count`, the cross
    door `copy_across` with its overlap rule and `kcore.mem`'s downward copy,
-   the dispatch arm in Section 5.3's order with step 4's assertion, `end_lend`
-   and step 9's doom (`doom_process`'s comment widened to the area op), the
-   floor's two exports; optionally `copy_bytes`'s head loop. Cases:
+   the dispatch arm in Section 5.3's order with step 4's assertion, step 8's
+   doomed test, step 9's doom (`doom_process`'s comment widened to the area
+   op), the floor's two exports; optionally `copy_bytes`'s head loop. Cases:
    `area_basics`, `area_unaligned`, `area_full`, `area_overlap`, `area_query`,
    `area_server_range`, `area_over_limit`, `area_server_buffer`,
    `area_access_denied`, `area_after_reply`, `area_after_abandon`,
    `area_sender_dead`, `area_client_unmapped`, `area_remapped`,
-   `area_regrant`. Red cases: `area_client_unmapped_mutant_spare` and
-   `_mutant_blame_server`, `area_regrant_mutant_stale` and `_stale_nogen`.
+   `area_remapped_readonly`, `area_root_unmapped`, `area_regrant`, and
+   `area_stale_slot`'s ops. Red cases: `area_client_unmapped_mutant_spare` and
+   `_mutant_blame_server`, `area_regrant_mutant_stale` (with its forging
+   accessor in `kcore.span`) and `_stale_nogen`, and each new row's "red
+   without".
    Spec: §2.1's ops and the contract, §2.2's door text, §5.7's statuses and
    faults reading, §8's end across cores, §9.
-3. **The lend's end at a claim's transfer, and forwarding.** `end_lend` at
-   `ProcessOp.Give` of a `PipeReply`, at `hold_staged` for a carried one, and
-   at a Waiter's give or carry, with the walk of its attachments; the far
+3. **The lend's end when the sender lets go, and forwarding.** `end_lend` at
+   `ProcessOp.Give` of a `PipeReply` and at every `hold_staged` that carries
+   one (`Post`, `Call`, `Reply`, `ReplyWait`, the room-park resume); step 8's
+   `lend_ended` read and its Waiter test, which ends the lend for good;
+   `WaiterSlot.keep_refs`, kept at `mint_handle` and `unbind_handle`; the far
    server's query. No kernel code for forwarding itself (the areas are the
-   exchange's, and §2.7 is unchanged). Cases: `area_claim_given`,
-   `area_stale_lend`, `area_sender_reused`, `area_forward`,
-   `area_access_denied_forwarded`. Red cases: `area_sender_reused`'s three
-   mutants, `area_access_denied_forwarded`'s cap at the mint. Spec: §2.1's
+   exchange's, and §2.7 is unchanged). Cases: `area_claim_given` (its twelve
+   trials), `area_stale_lend`, `area_sender_reused`, `area_forward`,
+   `area_access_denied_forwarded`. Red cases: `area_claim_given`'s per-site
+   reds, `area_sender_reused`'s three mutants,
+   `area_access_denied_forwarded`'s cap at the mint. Spec: §2.1's
    lifetime, claim transfer and delegation paragraphs, the obligation's "Who
    can withhold it".
 4. **Two cores and the boards.** Cases: `core_area_unmap` and its two
-   mutants, `core_area_doom` and `_mutant_nodefer`, all joining
-   `CORE_CASES_S3`; `area_flash_rodata` (S3), `area_psram` (R8); the smoke
-   lists of Section 13. No kernel code is expected; a case that finds a gap
-   in unit 2's deferral or in a board's copy path carries its fix.
+   mutants, `core_area_doom` with `_mutant_nodefer` (riscv32) and
+   `_mutant_nodoomtest`, all joining `CORE_CASES_S3`; `area_flash_rodata`
+   (S3), `area_psram` (R8); the smoke lists of Section 13. No kernel code is
+   expected; a case that finds a gap in unit 2's deferral or in a board's
+   copy path carries its fix.
 5. **The `sos` API and docs.** `PipeAreas`, `lend_read`, `lend_write`,
    `send_areas`, `post_areas`, `send_reading`, `send_writing` (with their
    split into consecutive areas and the `NoResource` refusal past
@@ -1731,9 +1872,11 @@ it, for its next revision:
   of 8 KiB, which is above POSIX's minimum (4096) but below what musl's
   `sysconf` answers and what `find -exec +` and `xargs` size from, so toybox
   and musl would need patching.
-- **Section 3.3's tables**: `Readdir`'s `Write` area is at most 4 KiB (the
-  backend clamps `getdents64`'s count, which POSIX allows to come back short);
-  `Read` and `Write` as above.
+- **Section 3.3's tables**: `Readdir` lends the caller's buffer as `read`
+  does, one `Write` area up to 4 KiB and two adjacent halves up to 8 KiB; the
+  backend clamps `getdents64`'s count to 8 KiB, which POSIX allows to come
+  back short. The server fills the two areas as one buffer, so an entry that
+  straddles the boundary is written as two ops. `Read` and `Write` as above.
 - **Section 3.10's table**: `read` of 64 KiB is 8 client calls, server 24
   (16 `WriteArea`, 8 `ReplyWait`), 8 switches each way; the `posix_spawn`
   row's "one `ReadArea` per 4 KiB of the spawn block" becomes one `SpawnArgs`
@@ -1820,13 +1963,15 @@ on this design's units 1 to 3, `namespaced` (U6) on unit 3.
    server: the index, the length, its buffer, and a range the area does not
    hold for the op's direction, which the meta tells it; an op of no bytes at
    offset 0 is the query and never faults on what was lent (Section 5.3).
-4. **The client's memory gone at a copy op.** *Ruled.* The lend ends, the
-   client is ended with `BadBuffer` by a delivery's doom (paid at the next
-   switch point, deferred to the other core while that core runs the client),
-   and the server's op answers `NoArea`, which now means only that the lend is
-   over through nothing the server did (Sections 5.3, 6). A client that died,
-   was killed or let its claim go is no one's error: `Revoked` or
-   `PeerClosed`, or `NoArea` for a claim given away, and nothing ends.
+4. **The client's memory gone at a copy op.** *Ruled.* The client is ended
+   with `BadBuffer` by a delivery's doom (paid at the next switch point,
+   deferred to the other core while that core runs the client), the server's
+   op answers `NoArea`, and so does every later op on the client's requests
+   while it is owed that end (Sections 5.3, 6). For root the end stops the
+   machine, as root's bad buffer at a syscall does. `NoArea` means only that
+   the lend is over through nothing the server did. A client that died, was
+   killed or let its claim go is no one's error: `Revoked` or `PeerClosed`,
+   or `NoArea` for a claim it can no longer let go of, and nothing ends.
 5. **A forwarded obligation's `Area` right.** *Ruled (a).* §2.7's first
    exception stands for every received handle, so a forwarded obligation keeps
    the rights it was minted with, `Area` included: `Area`, like `Sender`, is
@@ -1835,9 +1980,16 @@ on this design's units 1 to 3, `namespaced` (U6) on unit 3.
    that could forward to it (Section 8). `area_access_denied_forwarded` holds
    it, red under a cap at the mint.
 
-No new questions. Three points the rulings left open are settled from the
-code, and the changes file names them for the owner's eye: an op of no bytes
-never faults on the meta (Section 5.3); a claim given away ends the lend with
-`NoArea` and ends no one (Section 6); and the death record of a client ended
-for its area is a late door's, `Fault` with `BadBuffer`, naming neither the
-server nor the area (Section 6).
+No new questions. These points the rulings left open are settled from the
+code, for the owner's eye:
+
+- an op of no bytes never faults on the meta (Section 5.3);
+- a claim the sender can no longer let go of ends the lend with `NoArea` and
+  ends no one; through a Waiter, that is asked at every op, and a Waiter the
+  sender did not create never carries a lend (Section 6);
+- the death record of a client ended for its area is a late door's, `Fault`
+  with `BadBuffer`, naming neither the server nor the area (Section 6);
+- a sender already owed an end answers `NoArea` at every op, so no server
+  copies into a process that is ending (Section 5.3);
+- root's lent memory gone stops the machine, the faults ruling applied to
+  root as at its own syscalls (Section 6).
