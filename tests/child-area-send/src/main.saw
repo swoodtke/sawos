@@ -1,0 +1,913 @@
+// Test child: a request that lends areas, sent in the way its build input's
+// trial says, for `area-send-root` (spec §2.1).
+//
+// Root launches this process once per variant and gives it five allocations
+// and tells it where the device window is; this process maps the allocations
+// for itself as its trial needs
+// (a process has few rows to spend, and it holds the Mapping it may unmap):
+// `A` and `B`, two read-write allocations side by side, `C`, a read-write one
+// that is also read-execute where a mapping has an address of its own, `D`,
+// read-only, and `E`, which the trial that unmaps one uses; the window is
+// mapped by the launcher, which tells where. A variant is an
+// operation and a sub-trial: the low bit picks `Post` or `Call` for a trial
+// that refuses a send, the rest the sub-trial. A variant the trial does not
+// have ends with `NO_VARIANT`.
+//
+// The trials (the `areatrial` input's `TRIAL`):
+//
+//    1  an area longer than `PIPE_AREA_LEN_MAX`, at a mapped address and at
+//       one no row holds
+//    2  a `Read` area at an address no row holds
+//    3  a `Write` area over read-only memory
+//    4  a `Write` and a `Read` area over this process's code
+//    5  a `Write` area over the writable view of memory also mapped executable
+//    6  an area over the device window
+//    7  an area that runs from one mapping into the next
+//    8  an area whose end wraps the address space
+//    9  an access word that is not an access
+//   10  an empty slot that names an address, and one that names a length
+//   11  an areas record handed to `Reply`, and to `ReplyWait`
+//   12  an area of exactly `PIPE_AREA_LEN_MAX` bytes, taken
+//   13  a `Read` area of no bytes at an address no row holds, taken
+//   14  two areas lent by a `Post` and by a `Call`, and what each delivery
+//       says of them
+//   15  one ring slot's three messages in turn: two areas, none, one
+//   16  a `Call` that parks for room, staged at the resume (sub-trials 0), and
+//       ended there for a mapping unmapped (1), an access word rewritten (2),
+//       a length rewritten (3) and an address put in an empty slot (4)
+//
+// A send the kernel takes ends this process with `EXIT_TAKEN`, a code of its
+// own that the launcher can tell apart from every fault, and a check that
+// failed with a code of its own. A refusal ends it with the fault.
+//
+// It works at the C altitude because the records are words this program lays
+// out, which the typed tier never lets a caller do.
+
+import areatrial.{TRIAL}
+import sos.{System, ALL_RIGHTS, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
+            PIPE_AREA_LEN_MAX, MapAccess, sos_system_process_self,
+            sos_process_boot_handle_next, sos_process_exit,
+            sos_process_pipe_create, sos_process_waiter_create,
+            sos_process_thread_self, sos_pipe_inlet_post, sos_pipe_inlet_call,
+            sos_pipe_outlet_take, sos_pipe_request_reply,
+            sos_pipe_request_reply_wait, sos_pipe_reply_resolve,
+            sos_event_receive, sos_handle_release, sos_waiter_add,
+            sos_waiter_wait, sos_memory_map, sos_mapping_unmap,
+            sos_thread_yield}
+
+extern "C" {
+    func sos_text_end() -> UInt
+    func sos_syscall3(handle: UInt, op: UInt, arg0: UInt, arg1: UInt, arg2: UInt,
+                      value_out: UnsafePointer<UInt>) -> UInt
+}
+
+/// The tags the launcher gives things under.
+static TAG_VARIANT: UInt = 32
+static TAG_A: UInt = 33
+static TAG_B: UInt = 34
+static TAG_C: UInt = 35
+static TAG_D: UInt = 36
+static TAG_WINDOW: UInt = 38
+static TAG_E: UInt = 37
+
+/// How this process ends when the kernel took the send and every check held.
+static EXIT_TAKEN: UInt = 7
+/// The send came back where the kernel had to end this process.
+static EXIT_SURVIVED: UInt = 99
+/// The trial has no variant of the number it was given.
+static EXIT_NO_VARIANT: UInt = 90
+/// A step before the send under test was refused.
+static EXIT_SETUP: UInt = 97
+/// The first of the codes of a check that failed: the code is this and the
+/// check's number.
+static EXIT_CHECK: UInt = 20
+
+static STATUS_OK: UInt = 0
+
+/// A word that names nothing, which also marks an empty handle slot.
+static NONE: UInt = 0
+
+/// Map access words (`MapAccess`).
+static MAP_READ: UInt = 1
+static MAP_WRITE: UInt = 2
+static MAP_EXECUTE: UInt = 4
+
+static ACCESS_READ: UInt = 1
+static ACCESS_WRITE: UInt = 2
+
+/// `WAITER_ADD_CONSUMING`, and the key the outlet is attached under.
+static ADD_CONSUMING: UInt = 2
+static KEY_OUTLET: UInt = 5
+
+/// `MappingOp.Base`.
+static MAPPING_BASE: UInt = 1
+
+/// The tag of a message delivery in a wait record's second word.
+static TAG_MESSAGE: UInt = 8
+
+/// A send record's words: body address, length, then the handle words. The
+/// record that lends areas has `PIPE_MSG_AREAS` slots of three words after
+/// them: address, length, access.
+static SEND_WORDS: Int = 2 + PIPE_MSG_HANDLES
+static AREA_WORDS: Int = 3
+static AREAS_SEND_WORDS: Int = SEND_WORDS + AREA_WORDS * PIPE_MSG_AREAS
+
+/// The words in a boot-handle record, and in the buffers a call answers into
+/// (more than any record the kernel writes).
+static BOOT_WORDS: Int = 3
+static REC_WORDS: Int = 64
+
+/// Where the second thread's stack is, in this process's own data.
+static STACK_WORDS: Int = 1024
+static STACK_ALIGN: UInt = 16
+
+/// The ring is filled with at most this many messages.
+static MAX_FILL: Int = 256
+
+/// What the launcher gave.
+unsafe static var BOOT: UInt = 0
+unsafe static var PROC: UInt = 0
+unsafe static var VARIANT: UInt = 0
+unsafe static var HANDLE_A: UInt = 0
+unsafe static var HANDLE_B: UInt = 0
+unsafe static var HANDLE_C: UInt = 0
+unsafe static var HANDLE_D: UInt = 0
+unsafe static var HANDLE_E: UInt = 0
+
+/// Where each is mapped, once this process has mapped it, and `E`'s Mapping.
+unsafe static var A: UInt = 0
+unsafe static var B: UInt = 0
+unsafe static var C: UInt = 0
+unsafe static var D: UInt = 0
+unsafe static var WINDOW: UInt = 0
+unsafe static var MAPPING_E: UInt = 0
+
+/// The pipe this process sends on and takes from, and the claim of the last
+/// post.
+unsafe static var INLET: UInt = 0
+unsafe static var OUTLET: UInt = 0
+unsafe static var CLAIM: UInt = 0
+unsafe static var WAITER: UInt = 0
+
+/// The records.
+unsafe static var SEND: [UInt; AREAS_SEND_WORDS] = [0; AREAS_SEND_WORDS]
+unsafe static var PLAIN: [UInt; SEND_WORDS] = [0; SEND_WORDS]
+unsafe static var TAKE: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var WAIT: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var REPLY: [UInt; REC_WORDS] = [0; REC_WORDS]
+
+/// What the second thread reports: the result of its call, whether it came
+/// back, and the code of a check it made.
+unsafe static var CALL_STATUS: UInt = 0
+unsafe static var CALLED: UInt = 0
+unsafe static var WORKER_CODE: UInt = 0
+
+unsafe static var STACK: [UInt64; STACK_WORDS] = [0; STACK_WORDS]
+
+func word() -> Int {
+    sizeof<UInt>()
+}
+
+func word_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+func align_up(n: Int, to: Int) -> Int {
+    ((n + to - 1) / to) * to
+}
+
+func stack_top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt64>) as UInt
+    let top = base + (STACK_WORDS as UInt) * 8
+    top - (top % STACK_ALIGN)
+}
+
+/// This process's own Process handle as a raw word, or `NONE`.
+func ask_process(boot_handle: UInt) unsafe -> UInt {
+    var out: UInt = NONE
+    let status = sos_system_process_self(boot_handle, ALL_RIGHTS as UInt,
+                                         (&var out) as UnsafePointer<UInt>)
+    if status != STATUS_OK {
+        return NONE
+    }
+    out
+}
+
+/// The word an Event holds, drained.
+func event_word(handle: UInt) unsafe -> UInt {
+    var value: UInt = 0
+    let _ = sos_event_receive(handle, (&var value) as UnsafePointer<UInt>)
+    value
+}
+
+/// The next record of the boot set, in `rec`.
+func next_record(proc: UInt, rec: &var [UInt; BOOT_WORDS]) unsafe -> UInt {
+    sos_process_boot_handle_next(proc, (&var rec) as UnsafePointer<UInt>,
+                                 (BOOT_WORDS as UInt) * word_bytes())
+}
+
+/// Take every record of the boot set and keep what each tag names.
+func drain(proc: UInt) unsafe {
+    var rec: [UInt; BOOT_WORDS] = [0; BOOT_WORDS]
+    while next_record(proc, &var rec) == STATUS_OK {
+        let tag = rec[0]
+        let handle = rec[2]
+        if tag == TAG_VARIANT {
+            VARIANT = event_word(handle)
+        } else if tag == TAG_A {
+            HANDLE_A = handle
+        } else if tag == TAG_B {
+            HANDLE_B = handle
+        } else if tag == TAG_C {
+            HANDLE_C = handle
+        } else if tag == TAG_D {
+            HANDLE_D = handle
+        } else if tag == TAG_E {
+            HANDLE_E = handle
+        } else if tag == TAG_WINDOW {
+            WINDOW = event_word(handle)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The memory a trial names
+// -----------------------------------------------------------------------------
+
+/// Where mapping `mapping` landed in this process.
+func base_of(mapping: UInt) unsafe -> UInt {
+    var at: UInt = 0
+    if sos_syscall3(mapping, MAPPING_BASE, 0, 0, 0,
+                    (&var at) as UnsafePointer<UInt>) != STATUS_OK {
+        return 0
+    }
+    at
+}
+
+/// Map allocation `handle` into this process with `access`, answering where
+/// (0 where it was refused), and the Mapping in `mapping`.
+func map_piece(proc: UInt, handle: UInt, access: UInt,
+               mapping: &var UInt) unsafe -> UInt {
+    if sos_memory_map(handle, proc, access, 0,
+                      (&var mapping) as UnsafePointer<UInt>) != STATUS_OK {
+        return 0
+    }
+    base_of(mapping)
+}
+
+/// Map what the trial names: the allocations it sends from, as it needs them.
+/// Answers whether every map it asked for was made.
+func prepare(proc: UInt) unsafe -> Bool {
+    var mapping: UInt = 0
+    let rw = MAP_READ | MAP_WRITE
+    if TRIAL == 1 || TRIAL == 7 || TRIAL == 9 || TRIAL == 12 || TRIAL == 14 ||
+       TRIAL == 15 {
+        A = map_piece(proc, HANDLE_A, rw, &var mapping)
+        if A == 0 {
+            return false
+        }
+    }
+    if TRIAL == 7 {
+        B = map_piece(proc, HANDLE_B, rw, &var mapping)
+        if B != A + 0x2000 {
+            return false
+        }
+    }
+    if TRIAL == 3 {
+        D = map_piece(proc, HANDLE_D, MAP_READ, &var mapping)
+        if D == 0 {
+            return false
+        }
+    }
+    if TRIAL == 5 {
+        C = map_piece(proc, HANDLE_C, rw, &var mapping)
+        if C == 0 {
+            return false
+        }
+        // Where a mapping takes its memory's own address the second map is
+        // refused and installs nothing, and the trial is not run there.
+        let _ = map_piece(proc, HANDLE_C, MAP_READ | MAP_EXECUTE, &var mapping)
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// Records
+// -----------------------------------------------------------------------------
+
+/// Slot `slot` of the areas record in `SEND`.
+func put_area(slot: Int, addr: UInt, len: UInt, access: UInt) unsafe {
+    let at = SEND_WORDS + slot * AREA_WORDS
+    SEND[at] = addr
+    SEND[at + 1] = len
+    SEND[at + 2] = access
+}
+
+func clear_send() unsafe {
+    var i: Int = 0
+    while i < AREAS_SEND_WORDS {
+        SEND[i] = 0
+        i = i + 1
+    }
+}
+
+/// Bytes of the record that lends areas, and of the plain one.
+func areas_bytes() -> UInt {
+    (AREAS_SEND_WORDS as UInt) * word_bytes()
+}
+
+func plain_bytes() -> UInt {
+    (SEND_WORDS as UInt) * word_bytes()
+}
+
+/// A buffer's words all set to ones, so that a record the kernel writes shows
+/// every word it did not.
+func scrub(rec: &var [UInt; REC_WORDS]) {
+    var i: Int = 0
+    while i < REC_WORDS {
+        rec[i] = UInt.max
+        i = i + 1
+    }
+}
+
+func byte_at(rec: &[UInt; REC_WORDS], off: Int) -> UInt {
+    (rec[off / word()] >> (((off % word()) * 8) as UInt)) & 0xFF
+}
+
+/// The access byte of area `slot` and its length, in a record whose packed
+/// meta begins `base` bytes in and whose handle region has `slots` words: a
+/// take record (8, `PIPE_MSG_HANDLES`), a wait record (the header, one more),
+/// a reply (0, `PIPE_MSG_HANDLES`).
+func area_access(rec: &[UInt; REC_WORDS], base: Int, slot: Int) -> UInt {
+    byte_at(&rec, base + 1 + PIPE_MSG_HANDLES + slot)
+}
+
+func area_len(rec: &[UInt; REC_WORDS], base: Int, slots: Int,
+              slot: Int) -> UInt {
+    let handles = align_up(base + 1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS, word())
+    rec[(handles + slots * word()) / word() + slot]
+}
+
+static TAKE_BASE: Int = 8
+static REPLY_BASE: Int = 0
+
+func wait_base() -> Int {
+    3 * word()
+}
+
+/// Whether a delivered record says area `slot` is `access` bytes long `len`.
+func take_says(slot: Int, access: UInt, len: UInt) unsafe -> Bool {
+    area_access(&TAKE, TAKE_BASE, slot) == access &&
+        area_len(&TAKE, TAKE_BASE, PIPE_MSG_HANDLES, slot) == len
+}
+
+func wait_says(slot: Int, access: UInt, len: UInt) unsafe -> Bool {
+    area_access(&WAIT, wait_base(), slot) == access &&
+        area_len(&WAIT, wait_base(), 1 + PIPE_MSG_HANDLES, slot) == len
+}
+
+func reply_says_none() unsafe -> Bool {
+    var slot: Int = 0
+    while slot < PIPE_MSG_AREAS {
+        if area_access(&REPLY, REPLY_BASE, slot) != 0 ||
+           area_len(&REPLY, REPLY_BASE, PIPE_MSG_HANDLES, slot) != 0 {
+            return false
+        }
+        slot = slot + 1
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// The pipe
+// -----------------------------------------------------------------------------
+
+/// A pipe of this process's own, in `INLET` and `OUTLET`.
+func make_pipe(proc: UInt) unsafe -> Bool {
+    var ends: [UInt; 2] = [NONE; 2]
+    if sos_process_pipe_create(proc, (&var ends) as UnsafePointer<UInt>,
+                               2 * word_bytes()) != STATUS_OK {
+        return false
+    }
+    INLET = ends[0]
+    OUTLET = ends[1]
+    true
+}
+
+/// Post `SEND` (`bytes` of it), the claim in `CLAIM`.
+func post(bytes: UInt) unsafe -> UInt {
+    sos_pipe_inlet_post(INLET, (&var SEND) as UnsafePointer<UInt>, bytes,
+                        (&var CLAIM) as UnsafePointer<UInt>)
+}
+
+/// Take the oldest message into `TAKE`, every word of it written by the kernel.
+func take() unsafe -> UInt {
+    scrub(&var TAKE)
+    sos_pipe_outlet_take(OUTLET, (&var TAKE) as UnsafePointer<UInt>,
+                         (REC_WORDS as UInt) * word_bytes())
+}
+
+/// Reply to the request in `request` with an empty plain message.
+func reply_plain(request: UInt) unsafe -> UInt {
+    var i: Int = 0
+    while i < SEND_WORDS {
+        PLAIN[i] = 0
+        i = i + 1
+    }
+    sos_pipe_request_reply(request, (&var PLAIN) as UnsafePointer<UInt>,
+                           plain_bytes())
+}
+
+/// Resolve the claim in `CLAIM`, its reply record in `REPLY`.
+func resolve() unsafe -> UInt {
+    scrub(&var REPLY)
+    var value: UInt = 0
+    sos_pipe_reply_resolve(CLAIM, (&var REPLY) as UnsafePointer<UInt>,
+                           (REC_WORDS as UInt) * word_bytes(),
+                           (&var value) as UnsafePointer<UInt>)
+}
+
+/// The `Post` or the `Call` (`op` 0 or 1) of `SEND`, `bytes` of it, through
+/// `INLET`. A `Call` that came back is a status.
+func send_op(op: UInt, bytes: UInt) unsafe -> UInt {
+    if op == 0 {
+        return post(bytes)
+    }
+    scrub(&var REPLY)
+    var value: UInt = 0
+    sos_pipe_inlet_call(INLET, (&var SEND) as UnsafePointer<UInt>, bytes,
+                        (&var REPLY) as UnsafePointer<UInt>,
+                        (&var value) as UnsafePointer<UInt>)
+}
+
+// -----------------------------------------------------------------------------
+// The refusals
+// -----------------------------------------------------------------------------
+
+/// Lay out `SEND` for sub-trial `sub` of a trial that refuses a send, and
+/// answer whether the trial has that sub-trial.
+func refusal_record(sub: Int) unsafe -> Bool {
+    clear_send()
+    let unmapped: UInt = 0x10
+    if TRIAL == 1 {
+        if sub == 0 {
+            put_area(0, A, (PIPE_AREA_LEN_MAX as UInt) + 1, ACCESS_READ)
+            return true
+        }
+        if sub == 1 {
+            put_area(0, unmapped, (PIPE_AREA_LEN_MAX as UInt) + 1, ACCESS_READ)
+            return true
+        }
+        return false
+    }
+    if sub != 0 && TRIAL != 4 && TRIAL != 10 {
+        return false
+    }
+    if TRIAL == 2 {
+        put_area(0, unmapped, 8, ACCESS_READ)
+        return true
+    }
+    if TRIAL == 3 {
+        put_area(0, D, 8, ACCESS_WRITE)
+        return true
+    }
+    if TRIAL == 4 {
+        if sub > 1 {
+            return false
+        }
+        let code = sos_text_end() - 64
+        if sub == 0 {
+            put_area(0, code, 8, ACCESS_WRITE)
+        } else {
+            put_area(0, code, 8, ACCESS_READ)
+        }
+        return true
+    }
+    if TRIAL == 5 {
+        put_area(0, C, 8, ACCESS_WRITE)
+        return true
+    }
+    if TRIAL == 6 {
+        put_area(0, WINDOW, 8, ACCESS_READ)
+        return true
+    }
+    if TRIAL == 7 {
+        put_area(0, A + 0x2000 - 8, 16, ACCESS_READ)
+        return true
+    }
+    if TRIAL == 8 {
+        put_area(0, UInt.max - 3, 8, ACCESS_WRITE)
+        return true
+    }
+    if TRIAL == 9 {
+        put_area(0, A, 8, 3)
+        return true
+    }
+    if TRIAL == 10 {
+        if sub > 1 {
+            return false
+        }
+        if sub == 0 {
+            put_area(0, unmapped, 0, 0)
+        } else {
+            put_area(0, 0, 8, 0)
+        }
+        return true
+    }
+    false
+}
+
+/// Trials 1 to 10: the send of the variant's operation, which the kernel
+/// refuses by ending this process.
+func refuse(proc: UInt) unsafe -> UInt {
+    if not refusal_record((VARIANT / 2) as Int) {
+        return EXIT_NO_VARIANT
+    }
+    if not make_pipe(proc) {
+        return EXIT_SETUP
+    }
+    let _ = send_op(VARIANT % 2, areas_bytes())
+    EXIT_SURVIVED
+}
+
+/// Trial 11: an areas record handed to a replying op.
+func refuse_reply(proc: UInt) unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    if not make_pipe(proc) {
+        return EXIT_SETUP
+    }
+    clear_send()
+    if post(plain_bytes()) != STATUS_OK || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let request = TAKE[0]
+    put_area(0, A, 8, ACCESS_READ)
+    if VARIANT == 0 {
+        let _ = sos_pipe_request_reply(request,
+                                       (&var SEND) as UnsafePointer<UInt>,
+                                       areas_bytes())
+    } else {
+        // The reply-wait record is a waiter word and a send record, so the
+        // areas record with a waiter word in front of it is a length it never
+        // has.
+        var value: UInt = 0
+        let _ = sos_pipe_request_reply_wait(request,
+                                            (&var SEND) as UnsafePointer<UInt>,
+                                            areas_bytes() + word_bytes(),
+                                            (&var WAIT) as UnsafePointer<UInt>,
+                                            (&var value) as UnsafePointer<UInt>)
+    }
+    EXIT_SURVIVED
+}
+
+// -----------------------------------------------------------------------------
+// The sends the kernel takes
+// -----------------------------------------------------------------------------
+
+/// Trials 12 and 13: one area, posted, taken, and what the take says of it.
+func one_area(proc: UInt) unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    if not make_pipe(proc) {
+        return EXIT_SETUP
+    }
+    clear_send()
+    var expect_len: UInt = 0
+    var access = ACCESS_WRITE
+    if TRIAL == 12 {
+        put_area(0, A, PIPE_AREA_LEN_MAX as UInt, ACCESS_WRITE)
+        expect_len = PIPE_AREA_LEN_MAX as UInt
+    } else {
+        put_area(0, 0x10, 0, ACCESS_READ)
+        access = ACCESS_READ
+    }
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if take() != STATUS_OK {
+        return EXIT_CHECK + 2
+    }
+    if not take_says(0, access, expect_len) || not take_says(1, 0, 0) {
+        return EXIT_CHECK + 3
+    }
+    EXIT_TAKEN
+}
+
+/// The second thread of trial 14's `Call`: the server, which waits on the
+/// Waiter its outlet is attached to, so the message arrives as a delivery that
+/// is a take, checks what the record says, and replies.
+func serve_wait() unsafe {
+    scrub(&var WAIT)
+    if sos_waiter_wait(WAITER, (&var WAIT) as UnsafePointer<UInt>,
+                       (REC_WORDS as UInt) * word_bytes()) != STATUS_OK {
+        WORKER_CODE = EXIT_CHECK + 10
+        return
+    }
+    // What the record says is judged after the reply, which the caller of the
+    // `Call` is parked for, so a record that is wrong ends the trial with its
+    // code and not with a call that never returns.
+    var code = EXIT_TAKEN
+    if WAIT[1] != TAG_MESSAGE {
+        code = EXIT_CHECK + 11
+    } else if not wait_says(0, ACCESS_READ, 100) ||
+              not wait_says(1, ACCESS_WRITE, 200) {
+        code = EXIT_CHECK + 12
+    }
+    // The request is the wait record's first handle word.
+    let handles = align_up(wait_base() + 1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS,
+                           word())
+    if reply_plain(WAIT[handles / word()]) != STATUS_OK {
+        code = EXIT_CHECK + 13
+    }
+    WORKER_CODE = code
+}
+
+/// Trial 14: two areas, by a `Post` taken and by a `Call` delivered as a take,
+/// and a reply that lends nothing.
+func meta(proc: UInt, system: &System) unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    if not make_pipe(proc) {
+        return EXIT_SETUP
+    }
+    clear_send()
+    put_area(0, A, 100, ACCESS_READ)
+    put_area(1, A + 256, 200, ACCESS_WRITE)
+    if VARIANT == 0 {
+        if post(areas_bytes()) != STATUS_OK || take() != STATUS_OK {
+            return EXIT_CHECK + 1
+        }
+        if not take_says(0, ACCESS_READ, 100) ||
+           not take_says(1, ACCESS_WRITE, 200) {
+            return EXIT_CHECK + 2
+        }
+        if reply_plain(TAKE[0]) != STATUS_OK {
+            return EXIT_CHECK + 3
+        }
+        if resolve() != STATUS_OK || not reply_says_none() {
+            return EXIT_CHECK + 4
+        }
+        return EXIT_TAKEN
+    }
+    let waiter_out = (&var WAITER) as UnsafePointer<UInt>
+    if sos_process_waiter_create(proc, waiter_out) != STATUS_OK {
+        return EXIT_SETUP
+    }
+    if sos_waiter_add(WAITER, OUTLET, KEY_OUTLET, ADD_CONSUMING) != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let me = try system.process_self() catch { return EXIT_SETUP }
+    let worker = try me.thread_create(stack_top: stack_top(), arg: 1) catch {
+        return EXIT_SETUP
+    }
+    let _ = worker.start()
+    let status = send_op(1, areas_bytes())
+    if status != STATUS_OK {
+        return EXIT_CHECK + 5
+    }
+    if WORKER_CODE != EXIT_TAKEN {
+        return WORKER_CODE
+    }
+    if not reply_says_none() {
+        return EXIT_CHECK + 6
+    }
+    EXIT_TAKEN
+}
+
+/// Trial 15: one ring slot carries, in turn, a message lending two areas, a
+/// plain message and a message lending the first area only, each exchange
+/// answered and let go of before the next is sent. Each take is written whole
+/// by the kernel, so a slot that handed on what the message before it lent
+/// shows it.
+func stale_slot(proc: UInt) unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    if not make_pipe(proc) {
+        return EXIT_SETUP
+    }
+    clear_send()
+    put_area(0, A, 100, ACCESS_READ)
+    put_area(1, A + 256, 200, ACCESS_WRITE)
+    if post(areas_bytes()) != STATUS_OK || take() != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if not take_says(0, ACCESS_READ, 100) || not take_says(1, ACCESS_WRITE, 200) {
+        return EXIT_CHECK + 2
+    }
+    if reply_plain(TAKE[0]) != STATUS_OK || sos_handle_release(CLAIM) != STATUS_OK {
+        return EXIT_CHECK + 3
+    }
+    clear_send()
+    if post(plain_bytes()) != STATUS_OK || take() != STATUS_OK {
+        return EXIT_CHECK + 4
+    }
+    if not take_says(0, 0, 0) || not take_says(1, 0, 0) {
+        return EXIT_CHECK + 5
+    }
+    if reply_plain(TAKE[0]) != STATUS_OK || sos_handle_release(CLAIM) != STATUS_OK {
+        return EXIT_CHECK + 6
+    }
+    put_area(0, A, 64, ACCESS_READ)
+    if post(areas_bytes()) != STATUS_OK || take() != STATUS_OK {
+        return EXIT_CHECK + 7
+    }
+    if not take_says(0, ACCESS_READ, 64) || not take_says(1, 0, 0) {
+        return EXIT_CHECK + 8
+    }
+    EXIT_TAKEN
+}
+
+// -----------------------------------------------------------------------------
+// A call that parks for room
+// -----------------------------------------------------------------------------
+
+/// Trial 16's second thread: the call whose ring is full, parked until the
+/// first thread makes room.
+func parked_call() unsafe {
+    CALL_STATUS = send_op(1, areas_bytes())
+    CALLED = 1
+    var me: UInt = NONE
+    let _ = sos_process_thread_self(PROC, (&var me) as UnsafePointer<UInt>)
+    while {
+        let _ = sos_thread_yield(me)
+    }
+}
+
+/// Post empty messages until the ring is full, each claim dropped.
+func fill_ring() unsafe -> Bool {
+    var i: Int = 0
+    while i < MAX_FILL {
+        clear_send()
+        let status = post(plain_bytes())
+        if status == STATUS_OK {
+            let _ = sos_handle_release(CLAIM)
+            i = i + 1
+        } else {
+            return i > 0
+        }
+    }
+    false
+}
+
+/// Trial 16: a thread calls on a full ring with areas in its record and parks;
+/// the first thread changes the record or the memory it names, then takes and
+/// answers every message in turn, the first of which makes the room the call
+/// is staged in. Where nothing was changed, the last message is the call's,
+/// and carries both areas.
+func room(proc: UInt, system: &System) unsafe -> UInt {
+    if VARIANT > 4 {
+        return EXIT_NO_VARIANT
+    }
+    if not make_pipe(proc) {
+        return EXIT_SETUP
+    }
+    let base = map_piece(proc, HANDLE_E, MAP_READ | MAP_WRITE, &var MAPPING_E)
+    if base == 0 {
+        return EXIT_SETUP
+    }
+    if not fill_ring() {
+        return EXIT_SETUP
+    }
+    clear_send()
+    put_area(0, base, 64, ACCESS_WRITE)
+    if VARIANT != 4 {
+        put_area(1, base + 128, 32, ACCESS_READ)
+    }
+    let me = try system.process_self() catch { return EXIT_SETUP }
+    let worker = try me.thread_create(stack_top: stack_top(), arg: 1) catch {
+        return EXIT_SETUP
+    }
+    let _ = worker.start()
+    // The call is made by the thread just started: this one yields, and the
+    // call parks for room before this thread runs again.
+    var self_thread: UInt = NONE
+    let _ = sos_process_thread_self(proc, (&var self_thread) as UnsafePointer<UInt>)
+    let _ = sos_thread_yield(self_thread)
+    if CALLED != 0 {
+        return EXIT_SETUP
+    }
+    if VARIANT == 1 {
+        if sos_mapping_unmap(MAPPING_E) != STATUS_OK {
+            return EXIT_SETUP
+        }
+    } else if VARIANT == 2 {
+        SEND[SEND_WORDS + 2] = 3
+    } else if VARIANT == 3 {
+        SEND[SEND_WORDS + 1] = (PIPE_AREA_LEN_MAX as UInt) + 1
+    } else if VARIANT == 4 {
+        SEND[SEND_WORDS + AREA_WORDS] = 1
+    }
+    var seen: Int = 0
+    while seen < MAX_FILL {
+        if take() != STATUS_OK {
+            return EXIT_CHECK + 1
+        }
+        let carries = area_access(&TAKE, TAKE_BASE, 0) != 0
+        if carries {
+            if not take_says(0, ACCESS_WRITE, 64) {
+                return EXIT_CHECK + 2
+            }
+            if VARIANT == 4 {
+                if not take_says(1, 0, 0) {
+                    return EXIT_CHECK + 3
+                }
+            } else if not take_says(1, ACCESS_READ, 32) {
+                return EXIT_CHECK + 3
+            }
+        }
+        // A filler's claim was let go of, so its reply is `PeerClosed`, and
+        // discharges the obligation all the same; the call's is the thread
+        // parked on it.
+        let answered = reply_plain(TAKE[0])
+        if carries && answered != STATUS_OK {
+            return EXIT_CHECK + 4
+        }
+        if carries {
+            let _ = sos_thread_yield(self_thread)
+            if CALLED == 0 || CALL_STATUS != STATUS_OK {
+                return EXIT_CHECK + 5
+            }
+            if not reply_says_none() {
+                return EXIT_CHECK + 6
+            }
+            return EXIT_TAKEN
+        }
+        seen = seen + 1
+    }
+    EXIT_SURVIVED
+}
+
+// -----------------------------------------------------------------------------
+// The trials
+// -----------------------------------------------------------------------------
+
+func act(proc: UInt, system: &System) unsafe -> UInt {
+    if TRIAL >= 1 && TRIAL <= 10 {
+        return refuse(proc)
+    }
+    if TRIAL == 11 {
+        return refuse_reply(proc)
+    }
+    if TRIAL == 12 || TRIAL == 13 {
+        return one_area(proc)
+    }
+    if TRIAL == 14 {
+        return meta(proc, &system)
+    }
+    if TRIAL == 15 {
+        return stale_slot(proc)
+    }
+    if TRIAL == 16 {
+        return room(proc, &system)
+    }
+    EXIT_NO_VARIANT
+}
+
+func first(boot_handle: UInt) unsafe {
+    BOOT = boot_handle
+    let system = System(boot_handle: boot_handle)
+    let proc = ask_process(boot_handle)
+    if proc == NONE {
+        return
+    }
+    PROC = proc
+    drain(proc)
+    var code = EXIT_SETUP
+    if prepare(proc) {
+        code = act(proc, &system)
+    }
+    let _ = sos_process_exit(proc, code)
+}
+
+/// Whether this thread is the second one: the first parks the boot handle.
+func is_worker() unsafe -> Bool {
+    BOOT != 0
+}
+
+/// The second thread: the server of trial 14, or the parked call of trial 16.
+func worker() unsafe {
+    if TRIAL == 14 {
+        serve_wait()
+    } else {
+        parked_call()
+    }
+    var me: UInt = NONE
+    let _ = sos_process_thread_self(PROC, (&var me) as UnsafePointer<UInt>)
+    while {
+        let _ = sos_thread_yield(me)
+    }
+}
+
+@export("_start")
+func _start(arg: UInt) {
+    if not is_worker() {
+        first(arg)
+    } else {
+        worker()
+    }
+}

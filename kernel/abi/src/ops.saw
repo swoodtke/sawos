@@ -1123,9 +1123,10 @@ public enum MappingOp: UInt {
 /// `Ok(claim)` or fails, and a caller that genuinely polls writes a
 /// `WouldBlock` arm. No wire value depends on that.
 ///
-/// Its arguments are a `PipeSendRecord`: (record address, record bytes) through
-/// the copy-in funnel `Timer.Arm` opened. A message carries handles, so the
-/// body's address, its length and the handle words travel together in one
+/// Its arguments are a `PipeSendRecord`, or a `PipeSendAreasRecord` that lends
+/// areas (spec §2.1), the length telling which: (record address, record bytes)
+/// through the copy-in funnel `Timer.Arm` opened. A message carries handles, so
+/// the body's address, its length and the handle words travel together in one
 /// record. A length of zero is legal, because §2.1 makes a data-free message an
 /// option, and so is a record whose handle slots are all `NO_HANDLE`, which is
 /// what an ordinary data-only post looks like.
@@ -1830,6 +1831,50 @@ static_assert(PIPE_MSG_HANDLES >= 1,
 static_assert(PIPE_MSG_HANDLES <= 8,
               "a message's handles move inside one rendezvous — keep the count bounded")
 
+/// Areas one request may lend its server (spec §2.1): ranges of the sender's
+/// own memory the server copies from or to through the obligation. A published
+/// contract, as `PIPE_MSG_HANDLES` is: the length of the area array in a send
+/// record and of the area words in every delivered message.
+///
+/// Raising it costs one `PipeAreaRecord` in the send record, one
+/// `ExchangeArea` in every exchange, and one access byte and one length word
+/// in every delivered record, and touches nothing else: every structure and
+/// loop that holds or walks areas is sized by it, and the record layouts
+/// restate themselves from it.
+public static PIPE_MSG_AREAS: Int = 2
+
+static_assert(PIPE_MSG_AREAS >= 1,
+              "a request must be able to lend at least one area")
+
+/// The most bytes one area may span, and so the most one area copy moves.
+public static PIPE_AREA_LEN_MAX: Int = 4096
+
+/// The low bits of an area op's count word that name the area; the length is
+/// the rest of the word (`pipe_area_count`).
+public static PIPE_AREA_INDEX_BITS: Int = 4
+
+static_assert(PIPE_MSG_AREAS <= (1 << PIPE_AREA_INDEX_BITS),
+              "every area index must fit the count word's index bits")
+static_assert(PIPE_AREA_LEN_MAX % 8 == 0 && PIPE_AREA_LEN_MAX <= 0xFFFF,
+              "an area's length fits the 16-bit field the kernel keeps it in")
+
+/// An area op's count word: `len` above the index bits, `area` in them. The
+/// kernel decodes it by a mask and a shift, so a bit set above the length's
+/// range lands in the length and is refused by the length's own check.
+public func pipe_area_count(area: Int, len: UInt) -> UInt {
+    (len << (PIPE_AREA_INDEX_BITS as UInt)) | (area as UInt)
+}
+
+/// What the server of a request may do with one of its areas. Named from the
+/// server's side, because the server's ops are what it gates: `Read` is data
+/// going out of the sender (a path, `write`'s bytes), `Write` data coming in
+/// (`read`'s buffer).
+public enum PipeAreaAccess: UInt8 {
+    case Absent = 0,
+    case Read = 1,
+    case Write = 2,
+}
+
 // The one range the packed meta word rests on: a delivery's body length rides a
 // single byte beside the kind bytes rather than spending a machine word of its
 // own, which is only honest while the longest body a message can carry still
@@ -1874,7 +1919,11 @@ public struct PipeMsgMeta {
     /// What each message slot names: a `BootHandleKind` raw value, or 0 for an
     /// empty slot.
     public kinds: [UInt8; PIPE_MSG_HANDLES],
+    /// What the server may do with each of the request's areas: a
+    /// `PipeAreaAccess` raw value, 0 for an absent slot and for every slot of
+    /// a message that lends nothing (a reply among them).
+    public areas: [UInt8; PIPE_MSG_AREAS],
 }
 
-static_assert(sizeof<PipeMsgMeta>() == 1 + PIPE_MSG_HANDLES,
-              "the packed meta is one length byte and one kind byte per slot")
+static_assert(sizeof<PipeMsgMeta>() == 1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS,
+              "the packed meta is one length byte, one kind byte per handle slot and one access byte per area")

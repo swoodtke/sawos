@@ -75,7 +75,9 @@ import kcore.cpu.{this_core}
 import imgformat.{SegFlag}
 import sosabi.{EventMode, FaultReason, NO_HANDLE, CALL_NOT_STAGED, ObjType,
                OutletLevel,
-               PIPE_BODY_BYTES, QuotaKind,
+               PIPE_BODY_BYTES, QuotaKind, PIPE_MSG_AREAS, PIPE_AREA_LEN_MAX,
+               PipeAreaAccess, PipeAreaRecord, PipeSendAreasRecord,
+               pipe_send_areas_record_bytes, pipe_send_record_bytes,
                PIPE_MSG_HANDLES, PipeMsgMeta, ReplyLevel, SosStatus,
                WAIT_HANDLE_SLOTS, WAIT_MSG_SLOT_0, WAIT_REQUEST_SLOT,
                PipeMsgRecord, PipeSendRecord, PipeTakeRecord, WaitBuffer,
@@ -164,7 +166,7 @@ import kcore.waitables.{
     waiters,
 }
 import kcore.process.{doom_process, generation_of, reclaim_process_record}
-import kcore.span.{KernelSpan, NO_HELD_SPAN, NO_USER_ADDR, SOURCE, UserAddr,
+import kcore.span.{DEST, KernelSpan, NO_HELD_SPAN, NO_USER_ADDR, SOURCE, UserAddr,
                    copy_in, copy_out, no_bytes}
 
 /// Something now names object `slot` of kind `kind`.
@@ -1216,16 +1218,47 @@ public(package) struct PipeMsgPrefix {
     public(package) meta: PipeMsgMeta,
     public(package) pad: [UInt8; MSG_META_PAD],
     public(package) handles: [UInt; PIPE_MSG_HANDLES],
+    public(package) areas: [UInt; PIPE_MSG_AREAS],
     public(package) sender: UInt64,
 }
 
-/// The bytes between the meta (one length byte and one kind byte per slot) and
-/// the word-aligned handle words: the one count below a word that aligns them.
-static MSG_META_PAD: Int = 3
+/// The bytes between the meta (one length byte, one kind byte per handle slot
+/// and one access byte per area) and the word-aligned handle words: the one
+/// count below a word that aligns them.
+static MSG_META_PAD: Int = 1
 
-static_assert((1 + PIPE_MSG_HANDLES + MSG_META_PAD) % sizeof<UInt>() == 0
+static_assert((1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS + MSG_META_PAD)
+              % sizeof<UInt>() == 0
               && MSG_META_PAD < sizeof<UInt>(),
               "the message prefix's pad must be exactly the gap before the handle words")
+
+/// What a delivered record says of a request's areas: each slot's access and
+/// length, as the stage wrote them into the exchange. Zero for an absent slot.
+public(package) struct LentAreas {
+    public(package) access: [UInt8; PIPE_MSG_AREAS],
+    public(package) lens: [UInt; PIPE_MSG_AREAS],
+}
+
+/// No area lent: what every reply, and every message that lends nothing,
+/// delivers.
+public(package) func no_lent() -> LentAreas {
+    LentAreas(access: [0; PIPE_MSG_AREAS], lens: [0; PIPE_MSG_AREAS])
+}
+
+/// The areas exchange `x`'s request lends, for the record its take or its
+/// delivery writes.
+public(package) func lent_areas(x: ExchangeIndex) -> LentAreas {
+    var out = no_lent()
+    borrow var e = exchanges().at(x) {
+        var i: Int = 0
+        while i < PIPE_MSG_AREAS {
+            out.access[i] = e.areas[i].access
+            out.lens[i] = e.areas[i].len as UInt
+            i = i + 1
+        }
+    }
+    out
+}
 
 static_assert(sizeof<PipeMsgPrefix>() == sizeof<PipeMsgRecord>() - PIPE_BODY_BYTES,
               "the kernel's message prefix must be exactly the record sosabi publishes, less its body")
@@ -1250,11 +1283,14 @@ static_assert(sizeof<PipeTakePrefix>() == sizeof<PipeTakeRecord>() - PIPE_BODY_B
 /// together, so a take, a resolve and a fused call's reply cannot disagree
 /// about the layout.
 public(package) func msg_prefix(len: UInt, sender: UInt64,
-                                moved: &StagedHandles) -> PipeMsgPrefix {
+                                moved: &StagedHandles,
+                                lent: &LentAreas) -> PipeMsgPrefix {
     var rec = PipeMsgPrefix(meta: PipeMsgMeta(len: len as UInt8,
-                                              kinds: [0; PIPE_MSG_HANDLES]),
+                                              kinds: [0; PIPE_MSG_HANDLES],
+                                              areas: lent.access),
                             pad: [0; MSG_META_PAD],
                             handles: [NO_HANDLE; PIPE_MSG_HANDLES],
+                            areas: lent.lens,
                             sender: sender)
     var i: Int = 0
     while i < PIPE_MSG_HANDLES {
@@ -1396,6 +1432,83 @@ public(package) func hold_staged(p: ProcessIndex, x: ExchangeIndex,
             }
         }
         i = i + 1
+    }
+}
+
+/// The refusal of a send record's areas, asked before anything is staged:
+/// `BadArg` for what the sender wrote wrong in the record, then `BadBuffer`
+/// for an area its rows do not grant.
+///
+/// The record's own questions are asked of every slot before any slot's memory
+/// is, so a length past `PIPE_AREA_LEN_MAX` is `BadArg` at whatever address it
+/// names, as a send record's body length is asked before its body: an access
+/// word that is not a `PipeAreaAccess`, an empty slot naming an address or a
+/// length, and a length past the published maximum. Then the buffer rule, asked
+/// with no alignment (an area is bytes) for the direction the server will
+/// copy: a `Read` area is a source, a `Write` area a destination. It holds the
+/// range whole in one non-device row that permits the access and no byte of it
+/// granted by a row that permits execute, and covers a range whose end wraps.
+/// An area of no bytes is legal at any address and its address is not looked
+/// at.
+///
+/// It answers the refusal and ends no one: `check_areas` ends the caller where
+/// the caller is running, and `resume_call_room` owes it to a caller that is
+/// parked.
+public(package) func areas_refusal(b: BodyIndex,
+                                   areas: &[PipeAreaRecord; PIPE_MSG_AREAS]) -> Result<Void, FaultReason> {
+    var i: Int = 0
+    while i < PIPE_MSG_AREAS {
+        let area = areas[i]
+        if area.access > (PipeAreaAccess.Write as UInt) {
+            return FaultReason.BadArg
+        }
+        if area.access == 0 && (area.addr != 0 || area.len != 0) {
+            return FaultReason.BadArg
+        }
+        if area.len > (PIPE_AREA_LEN_MAX as UInt) {
+            return FaultReason.BadArg
+        }
+        i = i + 1
+    }
+    var j: Int = 0
+    while j < PIPE_MSG_AREAS {
+        let area = areas[j]
+        if area.len != 0 {
+            let need = if area.access == (PipeAreaAccess.Read as UInt) {
+                SOURCE
+            } else {
+                DEST
+            }
+            if not processes().at(b).grants.is_buffer(area.addr, area.len, need) {
+                return FaultReason.BadBuffer
+            }
+        }
+        j = j + 1
+    }
+    return
+}
+
+/// Write the areas a request lends into exchange `x`, at its stage.
+///
+/// Every slot is written on every stage and the lend is made live again, so a
+/// ring slot whose last message lent areas, or whose lend had ended, never
+/// shows either to the next message: an absent slot, and a plain record, are
+/// written as zero. The address is written only for a present slot, since
+/// nothing reads an address whose access is zero. The areas were checked
+/// (`areas_refusal`) before the stage, so each length fits its field.
+public(package) func stage_areas(x: ExchangeIndex,
+                                 areas: &[PipeAreaRecord; PIPE_MSG_AREAS]) {
+    borrow var e = exchanges().at(x) {
+        e.lend_ended = false
+        var i: Int = 0
+        while i < PIPE_MSG_AREAS {
+            e.areas[i].access = areas[i].access as UInt8
+            e.areas[i].len = areas[i].len as UInt16
+            if areas[i].access != 0 {
+                e.areas[i].user = UserAddr(word: areas[i].addr)
+            }
+            i = i + 1
+        }
     }
 }
 
@@ -1567,6 +1680,7 @@ struct WaitPrefix {
     meta: PipeMsgMeta,
     pad: [UInt8; MSG_META_PAD],
     handles: [UInt; WAIT_HANDLE_SLOTS],
+    areas: [UInt; PIPE_MSG_AREAS],
     sender: UInt64,
 }
 
@@ -1718,9 +1832,11 @@ public(package) func deliver_attachment(p: ProcessIndex, b: BodyIndex,
     var rec = WaitPrefix(key: key, tag: answer.tag as UInt,
                          payload: answer.payload,
                          meta: PipeMsgMeta(len: answer.body_len as UInt8,
-                                           kinds: [0; PIPE_MSG_HANDLES]),
+                                           kinds: [0; PIPE_MSG_HANDLES],
+                                           areas: [0; PIPE_MSG_AREAS]),
                          pad: [0; MSG_META_PAD],
                          handles: [NO_HANDLE; WAIT_HANDLE_SLOTS],
+                         areas: [0; PIPE_MSG_AREAS],
                          sender: 0)
 
     let message = reply_carries_handles(kind, &answer)
@@ -1824,12 +1940,15 @@ func deliver_take(p: ProcessIndex, b: BodyIndex, dst: &KernelSpan, key: UInt,
     let (len, sender_pid) = borrow var e = exchanges().at(x) {
         (e.len, e.sender_pid)
     }
+    let lent = lent_areas(x)
     var rec = WaitPrefix(key: key, tag: WaitTag.Message as UInt,
                          payload: OutletLevel.Msg as UInt,
                          meta: PipeMsgMeta(len: len as UInt8,
-                                           kinds: [0; PIPE_MSG_HANDLES]),
+                                           kinds: [0; PIPE_MSG_HANDLES],
+                                           areas: lent.access),
                          pad: [0; MSG_META_PAD],
                          handles: [NO_HANDLE; WAIT_HANDLE_SLOTS],
+                         areas: lent.lens,
                          sender: sender_pid)
     rec.handles[WAIT_REQUEST_SLOT] = request
     var i: Int = 0
@@ -2116,8 +2235,9 @@ func wake_call_reply(t: ThreadIndex, x: ExchangeIndex) unsafe {
             result = op_status(mint_refusal(p))
         } else {
             let moved = mint_staged(x, p)
+            let none = no_lent()
             var rec = msg_prefix(answer.body_len,
-                                 exchanges().at(x).sender_pid, &moved)
+                                 exchanges().at(x).sender_pid, &moved, &none)
             let gen_now = generation_of(b)
             copy_out(&span.slice(0, sizeof<PipeMsgPrefix>() as UInt),
                      ((&var rec) as UnsafePointer<PipeMsgPrefix>) as UInt,
@@ -2221,37 +2341,60 @@ func resume_call_room(t: ThreadIndex, c: PipeIndex) unsafe -> Bool {
     // caller is blocked, so no thread of its own moves them, but a sibling may
     // have written them since `pipe_call` looked, which is what the length
     // check and `hold_staged` ask about below.
-    var args = PipeSendRecord(body: 0, len: 0,
-                              handles: [NO_HANDLE; PIPE_MSG_HANDLES])
-    let args_at = ((&var args) as UnsafePointer<PipeSendRecord>) as UInt
+    //
+    // The local is the longer record, which holds either length a call is
+    // handed: a plain record leaves the area slots as written here, empty.
+    var args = PipeSendAreasRecord(
+        msg: PipeSendRecord(body: 0, len: 0,
+                            handles: [NO_HANDLE; PIPE_MSG_HANDLES]),
+        areas: [PipeAreaRecord(addr: 0, len: 0, access: 0); PIPE_MSG_AREAS])
+    let args_at = ((&var args) as UnsafePointer<PipeSendAreasRecord>) as UInt
     let record = try held.current(&processes().at(b).grants) catch {
         doom_process(p, error)
         clear_pending_call(t)
         return true
+    }
+    // The span is the length the call was handed, which the call held to the
+    // two record lengths. The copy is as long as the span, so a length that
+    // is neither is a write past this local, with bytes the caller chose.
+    let record_len = record.length()
+    if record_len != (pipe_send_record_bytes() as UInt) &&
+       record_len != (pipe_send_areas_record_bytes() as UInt) {
+        fatal_kernel("a parked call's record length is not a send record's",
+                     record_len)
     }
     copy_in(args_at, &record, generation_of(b))
     // The order `pipe_call` asks in: the record, its length, the body, and
     // only then the connection's state. The length is what sizes the body copy
     // below and the exchange's length field, both of which assume one slot's
     // worth.
-    if args.len > (PIPE_BODY_BYTES as UInt) {
+    if args.msg.len > (PIPE_BODY_BYTES as UInt) {
         doom_process(p, FaultReason.BadArg)
         clear_pending_call(t)
         return true
     }
-    let len = args.len
+    let len = args.msg.len
     // The body's span, when there is a body: a length of zero reads nothing
     // and asks nothing of the address. The span is used below, after the
     // connection's questions, none of which can change a row.
     let body = if len != 0 {
         try processes().at(b).grants.checked(
-            UserAddr(word: args.body), len, SOURCE) catch {
+            UserAddr(word: args.msg.body), len, SOURCE) catch {
             doom_process(p, error)
             clear_pending_call(t)
             return true
         }
     } else {
         no_bytes(SegFlag.Read as UInt8)
+    }
+    // The areas are asked again in the call's order, after the body: a sibling
+    // may have rewritten a slot, or unmapped what it names, while the call
+    // waited for room. Nothing is staged, so the owed end leaves nothing to
+    // undo.
+    try areas_refusal(b, &args.areas) catch {
+        doom_process(p, error)
+        clear_pending_call(t)
+        return true
     }
     if pipes().at(c).outlet_refs == 0 {
         // Terminal, and the message was never staged: the carried handles are
@@ -2261,7 +2404,7 @@ func resume_call_room(t: ThreadIndex, c: PipeIndex) unsafe -> Bool {
         write_result(frame_slot(t), op_status(SosStatus.PeerClosed))
         threads().at(t).state = ThreadState.Runnable
         ready_push(t)
-        release_carried(p, &args)
+        release_carried(p, &args.msg)
         return true
     }
     let x = alloc_exchange(c)
@@ -2292,6 +2435,7 @@ func resume_call_room(t: ThreadIndex, c: PipeIndex) unsafe -> Bool {
         }
     }
     exchanges().at(x).len = len as UInt16
+    stage_areas(x, &args.areas)
     // The caller is the process whose thread made the call, not whichever
     // process freed the room.
     stamp_sender(x, p)
@@ -2308,7 +2452,7 @@ func resume_call_room(t: ThreadIndex, c: PipeIndex) unsafe -> Bool {
     // stage a handle its process does not hold or may not send, an outlet of
     // this connection, or a claim a wakeable park holds, this call's own
     // among them.
-    hold_staged(p, x, &args, c)
+    hold_staged(p, x, &args.msg, c)
     // One reference for the parked thread, and one more for the claim's handle
     // when the park borrows one.
     borrow var e = exchanges().at(x) {

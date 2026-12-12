@@ -1421,6 +1421,10 @@ CHILD_LATE_DOOR2_PKG = os.path.join(TESTS_DIR, "child-late-door2")
 # Any memory a row grants is a buffer, judged by the row (spec §2.2).
 BUFFER_RULE_PKG = os.path.join(TESTS_DIR, "buffer-rule")
 BUFFER_ALIAS_PKG = os.path.join(TESTS_DIR, "buffer-alias")
+# Message areas' send side (spec §2.1): a launcher, and a child whose trial is
+# its build input.
+AREA_SEND_ROOT_PKG = os.path.join(TESTS_DIR, "area-send-root")
+CHILD_AREA_SEND_PKG = os.path.join(TESTS_DIR, "child-area-send")
 CHILD_BUFFER_RULE_PKG = os.path.join(TESTS_DIR, "child-buffer-rule")
 CHILD_DATA_FIRST_PKG = os.path.join(TESTS_DIR, "child-data-first")
 # A process's rows never overlap (spec §2.5, §5.6).
@@ -3662,6 +3666,206 @@ def _stack_guard_mutants():
                       "names_an_address(tag) && in_stack_guard(p, tval) {",
                       "names_an_address(tag) && in_stack_guard(p, tval) "
                       "&& false {")]),
+    ]
+
+
+# The §8 status words of `area-send-root`'s lines: `Exited` with the child's own
+# code 7 where every check of a trial held, and `Faulted` with `BadArg` (9) or
+# `BadBuffer` (11) where the kernel refused a send.
+AREA_TAKEN = 65543
+AREA_BAD_ARG = 131081
+AREA_BAD_BUFFER = 131083
+
+
+def _area_send_cases():
+    """The send side of message areas: one case per trial of
+    `tests/child-area-send`, each the same launcher and the trial its build
+    input names, holding the status word every variant of the trial ends with.
+    A trial that refuses a send runs it by `Post` and by `Call`, so its first
+    two variants are those.
+
+    Each case is red without the check its trial exists for: the mutants
+    (`_area_send_mutants`) take the check out and must change a line.
+    """
+    def case(name, trial, statuses, **extra):
+        out = ["{banner}", "SOS: boot regions={four}"]
+        for v, status in enumerate(statuses):
+            out.append(f"SOS areasend: variant {v}: status {status}")
+        out.append("SOS areasend: done")
+        return dict({
+            "name": name,
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": AREA_SEND_ROOT_PKG,
+            "children": [CHILD_AREA_SEND_PKG],
+            "pool": True,
+            "limits": {"slabs": {"mappings": 16}, "root-handles": 64},
+            "device": True,
+            "inputs": {"areatrial": f"tests/child-area-send/trials/{trial}.saw"},
+            "expect_out": out,
+            "expect_clean_exit": True,
+        }, **extra)
+
+    arg = AREA_BAD_ARG
+    buf = AREA_BAD_BUFFER
+    ok = AREA_TAKEN
+    cases = [
+        case("area_meta", "meta", [ok, ok]),
+        case("area_stale_slot", "stale_slot", [ok]),
+        case("area_send_max", "max", [ok]),
+        case("area_send_refused_long", "refused_long", [arg] * 4),
+        case("area_send_refused_unmapped", "refused_unmapped", [buf] * 2),
+        case("area_send_refused_readonly", "refused_readonly", [buf] * 2),
+        case("area_send_refused_code", "refused_code", [buf] * 4),
+        case("area_send_refused_alias", "refused_alias", [buf] * 2,
+             arches=["arm64"]),
+        case("area_send_refused_device", "refused_device", [buf] * 2),
+        case("area_send_refused_seam", "refused_seam", [buf] * 2),
+        case("area_send_refused_wrap", "refused_wrap", [buf] * 2),
+        case("area_send_refused_access", "refused_access", [arg] * 2),
+        case("area_send_refused_empty", "refused_empty", [arg] * 4),
+        case("area_send_refused_reply", "refused_reply", [arg] * 2),
+        case("area_send_zero_unmapped", "zero_unmapped", [ok]),
+        case("area_call_room", "call_room", [ok, buf, arg, arg, arg]),
+    ]
+    return cases + _area_send_mutants(cases)
+
+
+def _area_send_mutants(cases):
+    """The cases that hold each send-side check's case to a kernel without
+    that check (`mutate`, `expect_red`): each takes the one check out, or moves
+    it, and its clean case's expectations must see it, by the line of the
+    first variant that no longer ends as it should (`red_by`).
+
+    - `area_send_max_mutant_bound`: the length test refuses the maximum too.
+    - `area_send_refused_long_mutant_nolength` and `_mutant_afterrows`: no
+      length test, and one asked after the rows.
+    - `area_send_refused_unmapped_mutant_rows` and
+      `area_send_refused_wrap_mutant_rows`: the rows are not asked.
+    - `area_send_refused_readonly_mutant_access`: every area is asked as a
+      source.
+    - `area_send_refused_code_mutant_nowalk` and
+      `area_send_refused_alias_mutant_nowalk`: the walk of executable rows is
+      not made.
+    - `area_send_refused_device_mutant_device`: a device row is a candidate.
+    - `area_send_refused_seam_mutant_onerow`: a range may leave its row.
+    - `area_send_refused_access_mutant_word`: any access word is taken.
+    - `area_send_refused_empty_mutant_addr` and `_mutant_len`: an empty slot
+      may name an address, and a length.
+    - `area_send_refused_reply_mutant_length` and `_mutant_replywait`: a
+      replying op takes the longer record.
+    - `area_send_zero_unmapped_mutant_exempt`: an area of no bytes is asked
+      about its address too.
+    - `area_call_room_mutant_norecheck` and `_mutant_nostage`: the resume does
+      not ask the areas again, and does not stage them.
+    - `area_stale_slot_mutant_plain` and `area_meta_mutant_stage`: a plain
+      message does not clear the slots, and a stage does not write the access.
+    """
+    by_name = {c["name"]: c for c in cases}
+    refs = "refs.saw"
+    dispatch = "dispatch.saw"
+    span = "span.saw"
+    length = "        if area.len > (PIPE_AREA_LEN_MAX as UInt) {\n" \
+             "            return FaultReason.BadArg\n        }\n"
+    second = "        if area.len != 0 {\n            let need = if"
+    walk = ("if (self.rows[i].perms & EXECUTE) != 0 || self.exec_alias ||\n"
+            "                   bytes == 0 {")
+    plain_check = ("    if bytes != (pipe_send_record_bytes() as UInt) {\n"
+                   "        fault_process(p, FaultReason.BadArg)\n    }\n"
+                   "    try processes().at(b).grants.checked(\n"
+                   "        src, bytes, SOURCE) catch { fault_process(p, error) }\n")
+    rows = ("if not processes().at(b).grants.is_buffer(area.addr, area.len, "
+            "need) {")
+
+    def mutant(base, suffix, mutate, variant, status):
+        clean = by_name[base]
+        return dict(clean, name=f"{base}_mutant_{suffix}", mutate=mutate,
+                    expect_red=True,
+                    red_by=[f"SOS areasend: variant {variant}: status "
+                            f"{status}"])
+
+    arg = AREA_BAD_ARG
+    buf = AREA_BAD_BUFFER
+    ok = AREA_TAKEN
+    return [
+        mutant("area_send_max", "bound",
+               [(refs, "if area.len > (PIPE_AREA_LEN_MAX as UInt) {",
+                 "if area.len >= (PIPE_AREA_LEN_MAX as UInt) {")], 0, ok),
+        mutant("area_send_refused_long", "nolength", [(refs, length, "")],
+               0, arg),
+        mutant("area_send_refused_long", "afterrows",
+               [(refs, length, ""),
+                (refs, "        j = j + 1\n", length + "        j = j + 1\n")],
+               2, arg),
+        mutant("area_send_refused_unmapped", "rows",
+               [(refs, rows, "if false {")], 0, buf),
+        mutant("area_send_refused_wrap", "rows",
+               [(refs, rows, "if false {")], 0, buf),
+        mutant("area_send_refused_readonly", "access",
+               [(refs, "            let need = if area.access == "
+                       "(PipeAreaAccess.Read as UInt) {\n"
+                       "                SOURCE\n            } else {\n"
+                       "                DEST\n            }\n",
+                 "            let need = SOURCE\n")], 0, buf),
+        mutant("area_send_refused_code", "nowalk",
+               [(span, walk, "if false {")], 2, buf),
+        mutant("area_send_refused_alias", "nowalk",
+               [(span, walk, "if false {")], 0, buf),
+        mutant("area_send_refused_device", "device",
+               [(span, "if not self.rows[i].device && "
+                       "(self.rows[i].perms & need) == need &&",
+                 "if (self.rows[i].perms & need) == need &&")], 0, buf),
+        mutant("area_send_refused_seam", "onerow",
+               [(span, "bytes <= self.rows[i].top - at {", "true {")], 0, buf),
+        mutant("area_send_refused_access", "word",
+               [(refs, "if area.access > (PipeAreaAccess.Write as UInt) {",
+                 "if area.access > 99 {")], 0, arg),
+        mutant("area_send_refused_empty", "addr",
+               [(refs, "if area.access == 0 && (area.addr != 0 || "
+                       "area.len != 0) {",
+                 "if area.access == 0 && (area.len != 0) {")], 0, arg),
+        mutant("area_send_refused_empty", "len",
+               [(refs, "if area.access == 0 && (area.addr != 0 || "
+                       "area.len != 0) {",
+                 "if area.access == 0 && (area.addr != 0) {")], 2, arg),
+        mutant("area_send_refused_reply", "length",
+               [(dispatch, plain_check,
+                 "    if bytes != (pipe_send_record_bytes() as UInt) &&\n"
+                 "       bytes != (pipe_send_areas_record_bytes() as UInt) {\n"
+                 "        fault_process(p, FaultReason.BadArg)\n    }\n"
+                 "    try processes().at(b).grants.checked(\n"
+                 "        src, pipe_send_record_bytes() as UInt, SOURCE) "
+                 "catch { fault_process(p, error) }\n")], 0, arg),
+        mutant("area_send_refused_reply", "replywait",
+               [(dispatch,
+                 "if args_bytes != (pipe_reply_wait_record_bytes() as UInt) {",
+                 "if args_bytes < (pipe_reply_wait_record_bytes() as UInt) {"),
+                (dispatch, "args_src, args_bytes, SOURCE) catch {",
+                 "args_src, pipe_reply_wait_record_bytes() as UInt, SOURCE) "
+                 "catch {")], 1, arg),
+        mutant("area_send_zero_unmapped", "exempt",
+               [(refs, second, "        if true {\n            let need = if")],
+               0, ok),
+        mutant("area_call_room", "norecheck",
+               [(refs, "    try areas_refusal(b, &args.areas) catch {\n"
+                       "        doom_process(p, error)\n"
+                       "        clear_pending_call(t)\n        return true\n"
+                       "    }\n", "")], 1, buf),
+        mutant("area_call_room", "nostage",
+               [(refs, "    stage_areas(x, &args.areas)\n"
+                       "    // The caller is the process whose thread made "
+                       "the call", "    // The caller is the process whose "
+                       "thread made the call")], 0, ok),
+        mutant("area_stale_slot", "plain",
+               [(dispatch, "    stage_areas(x, &args.areas)\n"
+                           "    stamp_sender(x, p)\n"
+                           "    // The handles leave the sender here",
+                 "    if args_bytes == (pipe_send_areas_record_bytes() as "
+                 "UInt) {\n        stage_areas(x, &args.areas)\n    }\n"
+                 "    stamp_sender(x, p)\n"
+                 "    // The handles leave the sender here")], 0, ok),
+        mutant("area_meta", "stage",
+               [(refs, "            e.areas[i].access = areas[i].access as "
+                       "UInt8\n", "")], 0, ok),
     ]
 
 
@@ -16356,6 +16560,7 @@ TEST_CASES = [
     *_stock_wifi_cases(),
     *_radio_cred_cases(),
     *_stack_guard_mutants(),
+    *_area_send_cases(),
     {
         # The money shot on riscv32. Read the transcript as an order:
         #
@@ -33082,6 +33287,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "root_pkg": os.path.join(TESTS_DIR, "irq-latency"),
             "children": [os.path.join(TESTS_DIR, "irq-latency-spin")],
             "pool": True,
+            "limits": {"slabs": {"mappings": 16}, "root-handles": 64},
             "devices": ["TIMG1", "SYSTEM"],
             "expect_out": ["{banner}",
                            "SOS irqlat: line 53 bound;",
@@ -33234,6 +33440,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "root_pkg": os.path.join(TESTS_DIR, "xtensa-fp-idle"),
             "children": [os.path.join(TESTS_DIR, "xtensa-child-fp-idle")],
             "pool": True,
+            "limits": {"slabs": {"mappings": 16}, "root-handles": 64},
             "expect_out": ["{banner}",
                            "SOS: boot regions={three}",
                            "SOS fpidle: the child ended with BadBuffer\n",
@@ -34830,6 +35037,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             # host is slow, several times over on a loaded one.
             "timeout_s": STRESS_S,
             "pool": True,
+            "limits": {"slabs": {"mappings": 16}, "root-handles": 64},
             "pool_bytes": 0x2_1000,
             "devices": ["EXTMEM"],
             "icount": True,

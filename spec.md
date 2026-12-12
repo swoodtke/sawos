@@ -129,8 +129,12 @@ it existed.
   optional: data-only, handles-only, or both.
 - **Bounded by design, kept simple on purpose:** a fixed maximum body size
   and a fixed maximum handle count per message, so the kernel stages messages
-  in fixed slots with zero dynamic kernel allocation. Bulk data goes through
-  shared memory (§2.5); the small message carries the MemoryObject handle.
+  in fixed slots with zero dynamic kernel allocation. Data larger than a body
+  rides **areas** (below): a request lends its server up to `PIPE_MSG_AREAS`
+  ranges of the sender's memory, each at most `PIPE_AREA_LEN_MAX` bytes. Data
+  that outlives one exchange, or that both sides keep touching (a ring, a frame
+  buffer), goes through shared memory (§2.5); the small message carries the
+  MemoryObject handle.
 - **Request/reply is a primitive, not a convention.** `send` returns a
   **PipeReplyHandle** — a single-use, one-shot "reply pipe" the sender
   waits on. `receive(...) -> (message, PipeRequestHandle)` returns a
@@ -479,9 +483,10 @@ through two copy-out records, laid out in declaration order (§5.7):
 
 - **The message record** is what `Resolve` and a fused `Call`'s reply write,
   and it lays a message out as §2.2's wait record does: the packed meta (one
-  length byte and `PIPE_MSG_HANDLES` kind bytes), then, aligned to a word, the
-  `PIPE_MSG_HANDLES` handle words, then, aligned to a doubleword, the sender's
-  pid (below), then `PIPE_BODY_BYTES` of body.
+  length byte, `PIPE_MSG_HANDLES` kind bytes and `PIPE_MSG_AREAS` area access
+  bytes), then, aligned to a word, the `PIPE_MSG_HANDLES` handle words, then
+  the `PIPE_MSG_AREAS` area lengths, then, aligned to a doubleword, the
+  sender's pid (below), then `PIPE_BODY_BYTES` of body.
 - **The take record** is what `Take` writes: the obligation's handle word
   first, then a message record aligned to a doubleword, since the message
   record holds a doubleword. On the 32-bit profile that leaves four bytes of
@@ -491,6 +496,38 @@ Every gap the alignment leaves is padding, and the kernel writes every padding
 byte as zero, so a record carries nothing of the kernel's own memory. `sosabi`
 publishes each record's size and body offset, and a copy-out is the prefix
 that ends at the message's length.
+
+**Areas: a request lends its server memory.** A `Post` or a `Call` may lend up
+to `PIPE_MSG_AREAS` areas, each an address and a length of at most
+`PIPE_AREA_LEN_MAX` bytes in the sender's memory, with an access, `Read` (the
+server may read it) or `Write` (the server may write it), named from the
+server's side. A reply lends nothing.
+
+- **The send record.** `Post` and `Call` take either the send record or
+  `PipeSendAreasRecord`, which is the send record followed by the area slots
+  (an address, a length and an access word each), and the length they are
+  handed says which. `Reply` and `ReplyWait` take only the send record, so a
+  record that lends areas handed to either is `BadArg`. An area is checked at
+  the send, before anything is staged. An access word outside the three
+  `PipeAreaAccess` values, an empty slot (access 0) naming an address or a
+  length, and a length past `PIPE_AREA_LEN_MAX` are each `BadArg`, asked of
+  every slot before any slot's memory is. Then the buffer rule (§2.2), asked
+  with no alignment, since an area is bytes: a `Read` area must lie whole in
+  one non-device row of the sender that permits read, a `Write` area in one
+  that permits write, and no byte of either may be granted by a row that
+  permits execute, else `BadBuffer`. Each refusal ends the sender, on this
+  section's rule for every part of a send record, and nothing is delivered. An
+  area of no bytes is legal at any address, which is not looked at. A `Call`
+  that parks for room reads its record again at the resume, at the length it
+  was given, and asks the area questions again after the body's, in the same
+  order; a failure is owed to the caller at its next switch point (§8), `BadArg`
+  for a record a sibling rewrote and `BadBuffer` for memory a row no longer
+  grants.
+- **What the server learns.** The record a request arrives in carries each
+  area's access (a byte of the packed meta) and its length (a word of the area
+  region, after the handle words). An absent slot, and every slot of a reply,
+  reads access 0 and length 0, because the stage writes every slot of the
+  exchange on every send and a reply is built with none.
 
 **A send is half of a move — take-at-post.** The handles a message carries
 leave the sender at the post: each entry is unbound, the reference it held is
@@ -1012,16 +1049,20 @@ a reply delivery carries, which is why there is one type and not two — and
   rule:
   1. a **header** of three words — key, tag, payload;
   2. the **packed meta**, one byte of body length followed by one kind byte
-     per message handle slot (a `BootHandleKind` value, 0 = empty);
+     per message handle slot (a `BootHandleKind` value, 0 = empty) and one
+     access byte per area slot (a `PipeAreaAccess` value, 0 = absent);
   3. the **handle region**, one word per slot: the request slot first, then
      one per message slot;
-  4. the **sender**, one doubleword-aligned doubleword: the pid of the
+  4. the **area region**, one word per area slot: the length of the area the
+     request lends there, 0 for an absent slot and for every message that
+     lends nothing (§2.1);
+  5. the **sender**, one doubleword-aligned doubleword: the pid of the
      process that sent the message (§2.1), 64 bits on every profile because a
      pid is;
-  5. the **body**, `PIPE_BODY_BYTES` of it, last because it is the only
+  6. the **body**, `PIPE_BODY_BYTES` of it, last because it is the only
      region whose used length varies.
 
-  The published capacity a caller must supply is all five together. Bytes
+  The published capacity a caller must supply is all six together. Bytes
   last is what makes every copy-out a contiguous prefix: a delivery carrying
   handles and no data writes up to the end of the sender and stops, rather
   than skipping the body region to reach a region behind it. There are
@@ -1037,8 +1078,11 @@ a reply delivery carries, which is why there is one type and not two — and
   needs regardless — one machine word of it on the 64-bit profile, two on the
   32-bit one — and the fixed prefix stays a whole number of machine words on
   both, which is what makes "a prefix ending at the body's length" an
-  arithmetic rather than a hope. `sosabi` publishes the region offsets and
-  `static_assert`s all three facts.
+  arithmetic rather than a hope. The prefix's size is one formula of the
+  dimensions, `align(align(header + 1 + H + A, w) + (1 + H + A) * w, 8) + 8`
+  for `H` handle slots, `A` area slots and word `w`, so raising `PIPE_MSG_AREAS`
+  restates it. `sosabi` publishes the region offsets and `static_assert`s all
+  three facts.
 - **The delivery may be the take.** A consuming, persistent attachment on a
   `PipeOutlet` is handed each message through `wait` itself: its own tag
   (`WaitTag.Message`, distinct from `Readable` because the two say different
@@ -4064,7 +4108,10 @@ would let a caller poll a readiness it may not be woken by — the
 and up to `PIPE_MSG_HANDLES` handle words, which do not fit three registers on
 any profile. So `Post`, `Call`, `Reply` and `ReplyWait` each take one argument
 record through the copy-in funnel, and `Take` and `Resolve` answer through one
-copy-out record:
+copy-out record. `Post` and `Call` take either of two record lengths, the
+plain send record and the longer one that lends areas (§2.1); the length they
+are handed says which, any other is `BadArg`, and `Reply` and `ReplyWait` take
+the plain record alone:
 
 - `Call` is (argument record, its length, reply buffer); the reply buffer
   carries no capacity of its own — it is checked against
@@ -4092,7 +4139,10 @@ copy-out record:
   infallible, so a half-staged message is unrepresentable rather than merely
   unlikely. A caller error ends the caller by the faults ruling. One path asks
   twice, and it has to: a `Call` that met a full ring re-reads its argument
-  record at the resume, since a sibling thread may have rewritten it. The three
+  record at the resume, since a sibling thread may have rewritten it, at either
+  of the two lengths a call may hand over, into a local that holds the longer
+  and a held span whose length is checked to be one of the two before it is
+  copied. The areas are asked again there too (§2.1). The three
   questions are asked again there, with a fourth, whether the word names a
   claim a wakeable park holds (§2.1), and a slot that fails one simply arrives
   empty — there is no honest fault to raise at a resume, because the caller is

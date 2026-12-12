@@ -8,11 +8,12 @@
 //! Reached through the `sosabi` facade; see `lib.saw`.
 
 // The one edge that crosses a leaf boundary. `PIPE_BODY_BYTES`,
-// `PIPE_MSG_HANDLES` and `PipeMsgMeta` are the pipe body's dimensions and its
-// packed meta, and they are declared in `ops`. The dependency is one-way:
+// `PIPE_MSG_HANDLES`, `PIPE_MSG_AREAS` and `PipeMsgMeta` are the pipe body's
+// dimensions and its packed meta, and they are declared in `ops`. The
+// dependency is one-way:
 // nothing in `ops` names a record, so the leaf graph stays acyclic.
 import sosabi.ops.{PANIC_TEXT_BYTES, PIPE_BODY_BYTES, PIPE_MSG_HANDLES,
-                   PipeMsgMeta}
+                   PIPE_MSG_AREAS, PipeMsgMeta}
 
 // =============================================================================
 // The wait record (spec §2.2)
@@ -158,16 +159,21 @@ public struct WaitBuffer {
     public header: [UInt; WAIT_HEADER_WORDS],
     public meta: PipeMsgMeta,
     public handles: [UInt; WAIT_HANDLE_SLOTS],
+    /// The length of each area the request lends (spec §2.1), one word per
+    /// slot, after the handle words: 0 for an absent slot and for every
+    /// message that lends nothing. The access of each is a byte of `meta`.
+    public areas: [UInt; PIPE_MSG_AREAS],
     public sender: UInt64,
     public body: [UInt8; PIPE_BODY_BYTES],
 }
 
-/// A wait buffer as far as the handle region, which is what the asserts below
+/// A wait buffer as far as the area region, which is what the asserts below
 /// measure the sender's position against.
 struct WaitHead {
     header: [UInt; WAIT_HEADER_WORDS],
     meta: PipeMsgMeta,
     handles: [UInt; WAIT_HANDLE_SLOTS],
+    areas: [UInt; PIPE_MSG_AREAS],
 }
 
 /// Bytes in a wait record's header: where the packed meta starts.
@@ -194,7 +200,7 @@ public func wait_meta_end_bytes() -> Int {
     // so the un-bracketed spelling parses as a discarded subtraction followed
     // by a negated tail, which is a silently wrong answer rather than an error.
     (sizeof<WaitBuffer>() - PIPE_BODY_BYTES - sizeof<UInt64>()
-     - WAIT_HANDLE_SLOTS * sizeof<UInt>())
+     - (WAIT_HANDLE_SLOTS + PIPE_MSG_AREAS) * sizeof<UInt>())
 }
 
 /// Bytes a message delivery writes before its body: the whole fixed prefix, and
@@ -217,6 +223,7 @@ public func wait_record_bytes() -> Int {
 static_assert(sizeof<WaitBuffer>() >= WAIT_HEADER_WORDS * sizeof<UInt>()
                                       + sizeof<PipeMsgMeta>()
                                       + WAIT_HANDLE_SLOTS * sizeof<UInt>()
+                                      + PIPE_MSG_AREAS * sizeof<UInt>()
                                       + sizeof<UInt64>()
                                       + PIPE_BODY_BYTES,
               "a wait buffer must hold the header, the meta, every handle slot AND a whole message body")
@@ -232,7 +239,7 @@ static_assert((sizeof<WaitBuffer>() - PIPE_BODY_BYTES) % sizeof<UInt>() == 0,
 // And the meta fits the region the short prefix ends at. This catches a
 // `PIPE_MSG_HANDLES` raised past what the padding absorbs.
 static_assert(sizeof<WaitBuffer>() - PIPE_BODY_BYTES - sizeof<UInt64>()
-                  - WAIT_HANDLE_SLOTS * sizeof<UInt>()
+                  - (WAIT_HANDLE_SLOTS + PIPE_MSG_AREAS) * sizeof<UInt>()
               >= WAIT_HEADER_WORDS * sizeof<UInt>() + sizeof<PipeMsgMeta>(),
               "the packed meta must fit between the header and the handle region")
 
@@ -241,19 +248,26 @@ static_assert(sizeof<WaitBuffer>() - PIPE_BODY_BYTES - sizeof<UInt64>()
 // is the doubleword that ends the fixed prefix. These two are what make
 // `wait_meta_end_bytes` and `wait_prefix_bytes` offsets rather than estimates.
 static_assert(sizeof<WaitHead>() % sizeof<UInt64>() == 0,
-              "a wait record's handle region must end on a doubleword boundary")
+              "a wait record's area region must end on a doubleword boundary")
 static_assert(sizeof<WaitBuffer>() - PIPE_BODY_BYTES
               == sizeof<WaitHead>() + sizeof<UInt64>(),
               "a wait record's sender must follow its handle region directly")
 
-// The fixed prefix's published size on each word size: 48 bytes on a 32-bit
-// profile and 80 on a 64-bit one.
-static_assert(sizeof<UInt>() != 4
-              || sizeof<WaitBuffer>() - PIPE_BODY_BYTES == 48,
-              "a 32-bit wait record's fixed prefix is 48 bytes")
-static_assert(sizeof<UInt>() != 8
-              || sizeof<WaitBuffer>() - PIPE_BODY_BYTES == 80,
-              "a 64-bit wait record's fixed prefix is 80 bytes")
+// The fixed prefix's size as one formula of the dimensions, `w` the word: the
+// header and the packed meta padded to a word, then the handle words and the
+// area words, then the sender's doubleword, a doubleword boundary leading it:
+//
+//   prefix = align(align(header + 1 + H + A, w) + (1 + H + A) * w, 8) + 8
+//
+// Nothing here names a number of areas, so raising `PIPE_MSG_AREAS`
+// restates it.
+static_assert(sizeof<WaitBuffer>() - PIPE_BODY_BYTES
+              == (((((WAIT_HEADER_WORDS * sizeof<UInt>()
+                      + 1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS
+                      + sizeof<UInt>() - 1) / sizeof<UInt>()) * sizeof<UInt>()
+                    + (WAIT_HANDLE_SLOTS + PIPE_MSG_AREAS) * sizeof<UInt>()
+                    + 7) / 8) * 8) + 8,
+              "a wait record's fixed prefix is the formula of its dimensions")
 
 // The decoded forms (`WaitPayload`, `WaitResult`, `PipeMsg`, `ReplyDelivery`)
 // live in `sos.pipe`, not here. A handle at the typed tier is an owning `sos`
@@ -482,15 +496,20 @@ public func memory_pin_record_bytes() -> Int {
 public struct PipeMsgRecord {
     public meta: PipeMsgMeta,
     public handles: [UInt; PIPE_MSG_HANDLES],
+    /// The length of each area the request lends (spec §2.1), one word per
+    /// slot after the handle words: 0 for an absent slot, for every message
+    /// that lends nothing and for every reply.
+    public areas: [UInt; PIPE_MSG_AREAS],
     public sender: UInt64,
     public bytes: [UInt8; PIPE_BODY_BYTES],
 }
 
-/// A message record as far as the handle words, which the asserts below
+/// A message record as far as the area words, which the asserts below
 /// measure the sender's position against.
 struct PipeMsgHead {
     meta: PipeMsgMeta,
     handles: [UInt; PIPE_MSG_HANDLES],
+    areas: [UInt; PIPE_MSG_AREAS],
 }
 
 /// A delivered message plus the obligation to answer it: `PipeOutlet.Take`'s
@@ -546,31 +565,27 @@ static_assert((sizeof<PipeTakeRecord>() - PIPE_BODY_BYTES) % sizeof<UInt>() == 0
 // followed by the message record at a doubleword boundary: the padding the
 // 32-bit profile gains is exactly the four bytes between them.
 static_assert(sizeof<PipeMsgHead>() % sizeof<UInt64>() == 0,
-              "a message record's handle words end on a doubleword boundary")
+              "a message record's area words end on a doubleword boundary")
 static_assert(sizeof<PipeMsgRecord>() - PIPE_BODY_BYTES
               == sizeof<PipeMsgHead>() + sizeof<UInt64>(),
-              "a message record's sender must follow its handle words directly")
+              "a message record's sender must follow its area words directly")
 static_assert(sizeof<PipeTakeRecord>() - sizeof<PipeMsgRecord>()
               == sizeof<UInt64>(),
               "a take record is a request doubleword, then the message")
 
-// The published sizes on each word size: the message record is 160 bytes on a
-// 32-bit profile and 176 on a 64-bit one, the take record 168 and 184, and the
-// body begins 32 and 48 bytes into the message record.
-static_assert(sizeof<UInt>() != 4 || sizeof<PipeMsgRecord>() == 160,
-              "a 32-bit message record is 160 bytes")
-static_assert(sizeof<UInt>() != 8 || sizeof<PipeMsgRecord>() == 176,
-              "a 64-bit message record is 176 bytes")
-static_assert(sizeof<UInt>() != 4 || sizeof<PipeTakeRecord>() == 168,
-              "a 32-bit take record is 168 bytes")
-static_assert(sizeof<UInt>() != 8 || sizeof<PipeTakeRecord>() == 184,
-              "a 64-bit take record is 184 bytes")
-static_assert(sizeof<UInt>() != 4
-              || sizeof<PipeMsgRecord>() - PIPE_BODY_BYTES == 32,
-              "a 32-bit message record's body begins at byte 32")
-static_assert(sizeof<UInt>() != 8
-              || sizeof<PipeMsgRecord>() - PIPE_BODY_BYTES == 48,
-              "a 64-bit message record's body begins at byte 48")
+// The message record's body offset as one formula of the dimensions, `w` the
+// word: the packed meta padded to a word, the handle words and the area words,
+// then the sender's doubleword, a doubleword boundary leading it:
+//
+//   body offset = align(align(1 + H + A, w) + (H + A) * w, 8) + 8
+//
+// and the take record is the request doubleword and then the message record.
+static_assert(sizeof<PipeMsgRecord>() - PIPE_BODY_BYTES
+              == (((((1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS
+                      + sizeof<UInt>() - 1) / sizeof<UInt>()) * sizeof<UInt>()
+                    + (PIPE_MSG_HANDLES + PIPE_MSG_AREAS) * sizeof<UInt>()
+                    + 7) / 8) * 8) + 8,
+              "a message record's body offset is the formula of its dimensions")
 
 /// A message to send: the argument record `Post`, `Call` and `Reply` are handed
 /// (spec §2.1's `send(data?, handles?)`).
@@ -605,6 +620,41 @@ public struct PipeSendRecord {
 public func pipe_send_record_bytes() -> Int {
     sizeof<PipeSendRecord>()
 }
+
+/// One area a request lends: where it is in the sender, how long (at most
+/// `PIPE_AREA_LEN_MAX`), and what the server may do with it (a
+/// `PipeAreaAccess` raw value). A slot with access 0 is empty, and its
+/// address and length must be 0 too.
+///
+/// Three words, so the record has no padding on either word size.
+public struct PipeAreaRecord {
+    public addr: UInt,
+    public len: UInt,
+    public access: UInt,
+}
+
+/// A send record that lends areas: `Post` and `Call` only (spec §2.1). It
+/// nests the plain record, as `PipeReplyWaitRecord` does, so the two cannot
+/// drift about what a message is, and the length an op is handed says which of
+/// the two it was given. `Reply` and `ReplyWait` take only the plain one: a
+/// reply lends nothing.
+public struct PipeSendAreasRecord {
+    public msg: PipeSendRecord,
+    public areas: [PipeAreaRecord; PIPE_MSG_AREAS],
+}
+
+/// Bytes in the send record that lends areas, the other length `Post` and
+/// `Call` accept. A function for `pipe_create_record_bytes`' reason.
+public func pipe_send_areas_record_bytes() -> Int {
+    sizeof<PipeSendAreasRecord>()
+}
+
+static_assert(sizeof<PipeSendAreasRecord>()
+              == sizeof<PipeSendRecord>()
+                 + PIPE_MSG_AREAS * 3 * sizeof<UInt>(),
+              "the areas record is the send record and its area slots, with no padding")
+static_assert(sizeof<PipeSendAreasRecord>() != sizeof<PipeSendRecord>(),
+              "the two send records are told apart by their length")
 
 /// `PipeRequest.ReplyWait`'s argument record: the waiter handle, then an
 /// ordinary send record.

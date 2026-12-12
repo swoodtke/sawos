@@ -1,0 +1,165 @@
+// The send side of message areas (spec §2.1), through `child-area-send`.
+//
+// Root launches the child once per variant of the trial its build input names,
+// with memory of every kind a send can name mapped into it, and prints the
+// status word each child ends with. The trial, and so the lines this prints, is
+// the case's: the case holds the words each variant must end with.
+//
+//   SOS areasend: variant 0: status 131081
+//   ...
+//   SOS areasend: done
+//
+// A child that has no variant of that number ends with `Exited` and the code
+// `NO_VARIANT`, which ends the loop. The child's words are the §8 status:
+// `Exited` with its own code 7 where every check the trial makes held, the
+// fault the kernel ended it with where a send was refused.
+//
+// What the child is given: five allocations (`A` to `E`), which it maps for
+// itself as its trial needs, so that it holds the Mappings it may unmap, and a
+// process has few rows to spend, and the device window, mapped into it here,
+// with its address.
+
+import sos.{System, Process, Memory, Pool, IoMemory, SosStatus, QuotaKind,
+            SystemRight}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.BadImage
+
+static TAG_BOOT: UInt = 31
+static TAG_VARIANT: UInt = 32
+static TAG_A: UInt = 33
+static TAG_B: UInt = 34
+static TAG_C: UInt = 35
+static TAG_D: UInt = 36
+static TAG_E: UInt = 37
+static TAG_WINDOW: UInt = 38
+
+static KEY_DEATH: UInt = 6
+
+/// What a child of this launcher may ask its System object for.
+static CHILD_SYSTEM: UInt32 = (SystemRight.ProcessSelf | SystemRight.Transfer)
+
+/// An allocation: two pages, a whole number of grains on every profile.
+static PIECE_LEN: UInt = 0x2000
+
+/// The most variants a trial has, which the loop gives up after.
+static MAX_VARIANTS: UInt = 16
+
+/// `Exited` in the high bits and the code `NO_VARIANT` the child ends with
+/// when it has no variant of the number it was given.
+static NO_VARIANT_STATUS: UInt = 65626
+
+static_assert((1 * 65536) + 90 == 65626,
+              "an exit word is Exited in the high bits, then the code")
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS areasend: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS areasend: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS areasend: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    // The image, the child's destination, the pool, then the device window:
+    // the table's order.
+    var image_rec = try proc.boot_handle_next()
+    var ram_rec = try proc.boot_handle_next()
+    var pool_rec = try proc.boot_handle_next()
+    var window_rec = try proc.boot_handle_next()
+    guard let image = image_rec.take_memory() else { return BUG }
+    guard let ram = ram_rec.take_memory() else { return BUG }
+    guard let pool = pool_rec.take_pool() else { return BUG }
+    guard let window = window_rec.take_iomemory() else { return BUG }
+
+    var variant: UInt = 0
+    while variant < MAX_VARIANTS {
+        let status = try one_child(&system, &proc, &image, &ram, &pool, &window,
+                                   variant)
+        if status == NO_VARIANT_STATUS {
+            return
+        }
+        print("SOS areasend: variant {}: status {}\n", variant, status)
+        variant = variant + 1
+    }
+    return BUG
+}
+
+/// Give `child` an Event that carries `value`, under `tag`.
+func tell(proc: &Process, child: &Process, tag: UInt,
+          value: UInt) -> Result<Void, SosStatus> {
+    let ev = try proc.event_create()
+    try ev.signal(bits: value)
+    try child.give(event: move ev, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// Give `child` the allocation `piece` under `tag`.
+func give_piece(child: &Process, piece: Memory, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(memory: move piece, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// One child: the memory it maps for itself, its variant and its System handle
+/// as the boot tag, started, and the status word it ends with.
+func one_child(system: &System, proc: &Process, image: &Memory, ram: &Memory,
+               pool: &Pool, window: &IoMemory,
+               variant: UInt) -> Result<UInt, SosStatus> {
+    let child = try system.process_create(image: &image, memory: &ram)
+    try child.quota_set(kind: QuotaKind.Mapping, limit: 4)
+    try child.quota_set(kind: QuotaKind.Event, limit: 8)
+    try child.quota_set(kind: QuotaKind.Memory, limit: 8)
+    let piece_a = try pool.allocate(len: PIECE_LEN)
+    let piece_b = try pool.allocate(len: PIECE_LEN)
+    let piece_c = try pool.allocate(len: PIECE_LEN)
+    let piece_d = try pool.allocate(len: PIECE_LEN)
+    let piece_e = try pool.allocate(len: PIECE_LEN)
+    try tell(&proc, &child, TAG_VARIANT, variant)
+    try give_piece(&child, move piece_a, TAG_A)
+    try give_piece(&child, move piece_b, TAG_B)
+    try give_piece(&child, move piece_c, TAG_C)
+    try give_piece(&child, move piece_d, TAG_D)
+    try give_piece(&child, move piece_e, TAG_E)
+    let map_window = try child.map(iomemory: &window)
+    let at_window = try map_window.base()
+    try tell(&proc, &child, TAG_WINDOW, at_window)
+    let boot = try system.mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    let wake = try waiter.wait()
+    let (key, what) = (move wake).open()
+    match what {
+        case Process(status) -> {
+            if key != KEY_DEATH { return BUG }
+            return status
+        },
+        case _ -> { return BUG },
+    }
+}

@@ -95,6 +95,10 @@ import sosabi.{
     boot_handle_record_bytes,
     PIPE_BODY_BYTES,
     PIPE_MSG_HANDLES,
+    PIPE_MSG_AREAS,
+    PipeAreaRecord,
+    PipeSendAreasRecord,
+    pipe_send_areas_record_bytes,
     PIPE_CREATE_RECORD_WORDS,
     pipe_create_record_bytes,
     POOL_AVAILABLE_RECORD_WORDS,
@@ -302,7 +306,8 @@ import kcore.prof.{Stamp, TickStamp, SysStamp, report as report_prof, stamp,
 import kcore.stackdepth.{report_stack_peak}
 import kcore.stats.{stats_bump_at, stats_row_at, stats_clear, stats_name, stats_read,
                     stats_pin_raise, stats_pin_lower, stats_region_phys, stats_region_len}
-import kcore.refs.{PipeMsgPrefix, PipeTakePrefix, deliver_attachment, end_park,
+import kcore.refs.{PipeMsgPrefix, PipeTakePrefix, areas_refusal, deliver_attachment, end_park,
+                   lent_areas, no_lent, stage_areas,
                    hold_staged, is_outlet_of, mint_staged, move_entry, msg_prefix,
                    notify_claim, notify_if_ready,
                    notify_ready, parked_claim, ref_object, ref_waitable, release_carried,
@@ -5379,6 +5384,42 @@ func send_record(p: ProcessIndex, b: BodyIndex, src: UserAddr,
         src, bytes, SOURCE) catch { fault_process(p, error) }
 }
 
+/// The send record `Post` and `Call` name, `bytes` bytes at `src` in process
+/// `p`, whose body is `b`, checked as a source: either of the two lengths a
+/// send record has, the plain record or the one that lends areas
+/// (`PipeSendAreasRecord`), and any other length is the caller's `BadArg`.
+func send_areas_record(p: ProcessIndex, b: BodyIndex, src: UserAddr,
+                       bytes: UInt) -> KernelSpan {
+    if bytes != (pipe_send_record_bytes() as UInt) &&
+       bytes != (pipe_send_areas_record_bytes() as UInt) {
+        fault_process(p, FaultReason.BadArg)
+    }
+    try processes().at(b).grants.checked(
+        src, bytes, SOURCE) catch { fault_process(p, error) }
+}
+
+/// `send_args` for the ops that may lend areas: the record is copied in whole
+/// at the length it was handed, so a plain record leaves every area slot empty,
+/// and the message half is held to `check_send`'s rules. The areas are asked
+/// by `check_areas`, where the op's own order puts them.
+func send_areas_args(p: ProcessIndex, b: BodyIndex, src: &KernelSpan,
+                     invoking: UInt, pipe: PipeIndex) unsafe -> PipeSendAreasRecord {
+    var args = PipeSendAreasRecord(
+        msg: PipeSendRecord(body: 0, len: 0,
+                            handles: [NO_HANDLE; PIPE_MSG_HANDLES]),
+        areas: [PipeAreaRecord(addr: 0, len: 0, access: 0); PIPE_MSG_AREAS])
+    copy_in(((&var args) as UnsafePointer<PipeSendAreasRecord>) as UInt, &src,
+            generation_of(b))
+    check_send(p, &args.msg, invoking, NO_HANDLE, pipe)
+    args
+}
+
+/// A send record's areas, asked of the caller while it is the running process:
+/// a refusal (`areas_refusal`) ends it, before anything is staged.
+func check_areas(p: ProcessIndex, b: BodyIndex, args: &PipeSendAreasRecord) {
+    try areas_refusal(b, &args.areas) catch { fault_process(p, error) }
+}
+
 /// The domain half of `send_args`, split out for the one op whose record
 /// arrives nested inside another: `PipeRequestOp.ReplyWait` copies in a waiter
 /// and a message together, so it has the message already and needs only the
@@ -5473,13 +5514,14 @@ func check_send(p: ProcessIndex, args: &PipeSendRecord, invoking: UInt,
 /// taken, so `PIPE_INFLIGHT` bounds awaiting-reply exchanges.
 func pipe_post(p: ProcessIndex, b: BodyIndex, slot: PipeIndex, args_src: UserAddr,
                args_bytes: UInt) -> SyscallResult {
-    let record = send_record(p, b, args_src, args_bytes)
-    let args = send_args(p, b, &record, NO_HANDLE, slot)
-    let len = args.len
+    let record = send_areas_record(p, b, args_src, args_bytes)
+    let args = send_areas_args(p, b, &record, NO_HANDLE, slot)
+    check_areas(p, b, &args)
+    let len = args.msg.len
     if pipes().at(slot).outlet_refs == 0 {
         // Terminal: the carried handles are consumed, as they would have been
         // by a delivery.
-        release_carried(p, &args)
+        release_carried(p, &args.msg)
         return op_status(SosStatus.PeerClosed)
     }
     let x = alloc_exchange(slot)
@@ -5494,7 +5536,7 @@ func pipe_post(p: ProcessIndex, b: BodyIndex, slot: PipeIndex, args_src: UserAdd
         // the slot it writes is still `Free`, and a `Free` slot's bytes are
         // read by nothing.
         let body = try processes().at(b).grants.checked(
-            UserAddr(word: args.body), len, SOURCE) catch {
+            UserAddr(word: args.msg.body), len, SOURCE) catch {
             fault_process(p, error)
         }
         copy_in(exchange_body_addr(x), &body, generation_of(b))
@@ -5514,12 +5556,13 @@ func pipe_post(p: ProcessIndex, b: BodyIndex, slot: PipeIndex, args_src: UserAdd
     // width. An out-of-range value here would be a kernel bug, which is when
     // `as` is the right spelling.
     exchanges().at(x).len = len as UInt16
+    stage_areas(x, &args.areas)
     stamp_sender(x, p)
     // The handles leave the sender here (take at post). This is the last line
     // that can change anything the caller owns and every refusal is already
     // behind it, so the message is committed from this point and nothing the
     // sender does afterwards (releasing, exiting) can make it arrive empty.
-    hold_staged(p, x, &args, slot)
+    hold_staged(p, x, &args.msg, slot)
     // One column starts at one and the other at zero, and the asymmetry is the
     // state machine: the claim exists from the post, the obligation does not
     // exist until somebody takes the message. That is why `Staged` is a
@@ -5589,9 +5632,9 @@ func pipe_post(p: ProcessIndex, b: BodyIndex, slot: PipeIndex, args_src: UserAdd
 func pipe_call(e: &Entry, p: ProcessIndex, slot: PipeIndex, args_src: UserAddr,
                args_bytes: UInt, reply_dst: UserAddr) -> SyscallResult { if hal.PROF_STAMPS { stamp(Stamp.CallBegin) }
     let b = entry_body(&e)
-    let record = send_record(p, b, args_src, args_bytes)
-    let args = send_args(p, b, &record, NO_HANDLE, slot)
-    let len = args.len
+    let record = send_areas_record(p, b, args_src, args_bytes)
+    let args = send_areas_args(p, b, &record, NO_HANDLE, slot)
+    let len = args.msg.len
     let reply = try processes().at(b).grants.checked(
         reply_dst, pipe_msg_record_bytes() as UInt, DEST) catch {
         fault_process(p, error)
@@ -5599,12 +5642,14 @@ func pipe_call(e: &Entry, p: ProcessIndex, slot: PipeIndex, args_src: UserAddr,
     // A zero-length call reads no buffer at all, as a zero-length post does.
     let body = if len != 0 {
         try processes().at(b).grants.checked(
-            UserAddr(word: args.body), len, SOURCE) catch {
+            UserAddr(word: args.msg.body), len, SOURCE) catch {
             fault_process(p, error)
         }
     } else {
         no_bytes(SegFlag.Read as UInt8)
     }
+    // The areas come after the body, in the order the resume asks again.
+    check_areas(p, b, &args)
     // A full ring parks this call with its message still in the caller's
     // memory, and `resume_call_room` re-reads the record as well as the body
     // (the handle words are in it), so the record's span is held until the
@@ -5622,7 +5667,7 @@ func pipe_call(e: &Entry, p: ProcessIndex, slot: PipeIndex, args_src: UserAddr,
 
     if pipes().at(slot).outlet_refs == 0 {
         // Terminal: the carried handles are consumed, as `pipe_post`'s are.
-        release_carried(p, &args)
+        release_carried(p, &args.msg)
         return op_status(SosStatus.PeerClosed)
     }
     let me = e.thread
@@ -5672,8 +5717,9 @@ func pipe_call(e: &Entry, p: ProcessIndex, slot: PipeIndex, args_src: UserAddr,
         }
     }
     exchanges().at(x).len = len as UInt16
+    stage_areas(x, &args.areas)
     stamp_sender(x, p)
-    hold_staged(p, x, &args, slot)
+    hold_staged(p, x, &args.msg, slot)
     // One column at one for a thread rather than for a handle: the only line
     // here that is not `pipe_post`'s. The asymmetry with the request column
     // means what it means there: the claim exists from the call, the obligation
@@ -5812,8 +5858,9 @@ func pipe_take(p: ProcessIndex, b: BodyIndex, slot: PipeIndex, rec_dst: UserAddr
         (e.len, e.sender_pid)
     }
     let len = msg_len as UInt
+    let lent = lent_areas(x)
     var rec = PipeTakePrefix(request: request as UInt64,
-                             msg: msg_prefix(len, sender_pid, &moved)); if hal.PROF_STAMPS { stamp(Stamp.TakeCopy) }
+                             msg: msg_prefix(len, sender_pid, &moved, &lent)); if hal.PROF_STAMPS { stamp(Stamp.TakeCopy) }
     // The one door outward, twice, as one contiguous prefix ending at the
     // message's length: the fixed part, then the bytes straight out of the ring
     // slot. A short message pays for no part of the body region.
@@ -5970,7 +6017,9 @@ func pipe_resolve(e: &Entry, p: ProcessIndex, word: UInt, x: ExchangeIndex,
                 return op_status(why)
             }
             let moved = mint_staged(x, p)
-            var rec = msg_prefix(len, exchanges().at(x).sender_pid, &moved)
+            let none = no_lent()
+            var rec = msg_prefix(len, exchanges().at(x).sender_pid, &moved,
+                                 &none)
             let gen_now = generation_of(b)
             copy_out(&out.slice(0, sizeof<PipeMsgPrefix>() as UInt),
                      ((&var rec) as UnsafePointer<PipeMsgPrefix>) as UInt,

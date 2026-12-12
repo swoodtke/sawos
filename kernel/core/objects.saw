@@ -48,7 +48,9 @@ import sosabi.{
     PipeReplyRight,
     PipeRequestHandle,
     PipeRequestRight,
+    PIPE_AREA_LEN_MAX,
     PIPE_BODY_BYTES,
+    PIPE_MSG_AREAS,
     PIPE_MSG_HANDLES,
     BootHandleKind,
     HandleKind,
@@ -102,6 +104,7 @@ import kcore.limits.{
 }
 import kcore.diag.{fatal_kernel}
 import kcore.slab.{Slab}
+import kcore.span.{NO_USER_ADDR, UserAddr}
 // The handle table and the boot-handle queue are fields of the process body
 // (`processes()`, at the index `body_of` answers) and the quota ledger of the
 // process record (`process_records()`). Both live below this file (in `pslot`)
@@ -2676,11 +2679,30 @@ public(package) func no_staged_ref() -> StagedRef {
 // `slab_donate` install a donated extent by zeroing it, and keeps the inline
 // array in `.bss`.
 
+/// One area a request lends: where it lies in the sender's memory, how long
+/// (at most `PIPE_AREA_LEN_MAX`), and what the server may do with it, a
+/// `PipeAreaAccess` raw value. Zero is no area.
+///
+/// The address is kept as the number the sender gave and nothing is translated
+/// for keeping: every area copy checks it again against the sender's rows as
+/// they are at that op.
+public(package) struct ExchangeArea {
+    public(package) user: UserAddr,
+    public(package) len: UInt16,
+    public(package) access: UInt8,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF, "an area's length fits its field")
+
 /// One exchange: a ring slot's whole state, and what a `PipeReply` or a
 /// `PipeRequest` handle targets.
 public(package) struct Exchange {
     /// Where this exchange is in its life.
     public(package) state: ExchangeState,
+    /// Whether the lend of this request's areas has ended: set when the sender
+    /// can no longer end it by letting go of its claim. Written clear by every
+    /// stage, so a ring slot never hands an ended lend to the next message.
+    public(package) lend_ended: Bool,
     /// How long the message in this staging slot is and, once a reply has been
     /// written, how long that is. One number, because a slot holds one body at
     /// a time and the exchange's state says which body it is.
@@ -2749,6 +2771,11 @@ public(package) struct Exchange {
     /// The take collects what it minted, so a reply stages into slots that are
     /// provably empty.
     public(package) held: [StagedRef; PIPE_MSG_HANDLES],
+    /// The areas the request lends: every slot is written at every stage, zero
+    /// for an absent slot and for a request that lends nothing. A reply leaves
+    /// them as the request's stage wrote them, and nothing reads them once the
+    /// exchange is no longer `Taken`.
+    public(package) areas: [ExchangeArea; PIPE_MSG_AREAS],
     /// This staging slot's message bytes: the request, then the reply.
     ///
     /// The promise to callers is `PIPE_BODY_BYTES` contiguous writable bytes,
@@ -2806,11 +2833,14 @@ extension ExchangeTable {
 /// Every exchange in the machine. A chain in lockstep with `PIPES`; see the
 /// block header above for why "lockstep" is arithmetic rather than bookkeeping.
 unsafe static var EXCHANGES: ExchangeTable = ExchangeTable(slab: Slab<Exchange, PIPE_EXCHANGES>(
-    inline: [Exchange(state: ExchangeState.Free, len: 0, reply_refs: 0,
+    inline: [Exchange(state: ExchangeState.Free, lend_ended: false, len: 0,
+                      reply_refs: 0,
                       request_refs: 0, reply_attach: 0, request_attach: 0,
                       caller: 0, sender_pid: 0, sender_rec: 0, next: 0,
                       held: [StagedRef(obj_type: ObjType.Unbound, rights: 0,
                                        target: 0); PIPE_MSG_HANDLES],
+                      areas: [ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0); PIPE_MSG_AREAS],
                       body: [0; PIPE_BODY_BYTES]);
              PIPE_EXCHANGES],
     ext_base: [0; MAX_SLAB_EXTENTS],
