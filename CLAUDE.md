@@ -689,13 +689,17 @@ sos-smoke-esp32s3 sos-smoke-esp32`), so a local run and the server's queue on
 one lock.
 
 ## Workflow
-- The lead writes a brief for each unit as a sawtracker issue.
+- Each unit is a sawtracker issue that says what to change and how: the
+  design it follows, what it builds on, its cases and red cases. It holds no
+  instructions to an agent (user ruling); the lead's dispatch gives those and
+  points the implementer at the issue, which it reads from
+  `.sawtracker/issues/`.
 - Implementers are subagents: Sonnet by default, Opus for units whose judgment
   warrants it (spec and API contracts). By default at most 2 run at once,
   whatever the model, unless the owner sets another number for a stretch of
   work (user ruling). An implementer never spawns subagents or forks, and
   never disables the sandbox.
-- An implementer who finds a brief wrong or incomplete stops and returns a
+- An implementer who finds an issue wrong or incomplete stops and returns a
   `CLARIFICATION REQUEST:` to the lead rather than guessing.
 - The lead reviews the diff and uploads it (`sawtracker patch add`).
 - The reviewer (`claude-air-reviewer`) reviews, approves and merges.
@@ -736,10 +740,14 @@ it's interesting or prevents a real mistake. Prose wraps at 80 columns.
 ## Tracker and design records
 Work is tracked in sawtracker, project `SO`, through `~/bin/sawtracker` with
 `SAWTRACKER_TOKEN` set. The token lives in the git-ignored
-`.claude/sawtracker.token`; never print it or commit it. A unit's brief is its
-issue description, epics group units, and longer design documents are
-sawtracker docs (`sawtracker doc`). sawlang's archive is still cited as
+`.claude/sawtracker.token`; never print it or commit it. A unit's issue
+description says what to change and how, epics group units, and longer
+design documents are sawtracker docs (`sawtracker doc`, readable in the tree
+at `.sawtracker/docs/`). sawlang's archive is still cited as
 `sawlang#NNN`.
+An issue or a design cites only what every machine has: a tracker doc
+(`SO:slug`), an issue, a commit or a path in the tree, never a private local
+file such as a scratch directory or a git-ignored working file (user ruling).
 
 `.sawtracker/` is sawtracker's own store: issues, events, docs and the
 project description (`project.md`). Read it freely, but never edit it by hand;
