@@ -34,8 +34,8 @@
 //! table is a field of one entry or the other (all inner dimensions are
 //! per-process constants); a parallel table would not grow with a donation.
 //!
-//! Cost: the body table lives in `.data`, not `.bss`, because
-//! `GrantRow.region`'s `NO_MEMORY` sentinel is `-1` and the body's initializer
+//! Cost: the body table lives in `.data`, not `.bss`, because the `NO_MEMORY`
+//! sentinel of `kcore.span.GrantRow.region` is `-1` and the body's initializer
 //! is therefore not all-zero. A plus-one encoding for that field (as
 //! `ProcessRecord.attachment` and `ProcessRecord.body_link` use) would put it
 //! back in `.bss`. The record table is all-zero, and so is a donated extent of
@@ -45,7 +45,6 @@ import sosabi.{BootHandleKind, DeathRecord, HANDLE_KINDS, ObjType,
                PANIC_TEXT_BYTES, ProcessStatusKind, QUOTA_KINDS, StatsRow}
 import kcore.limits.{
     HANDLE_BLOCK,
-    MAX_GRANT_ROWS,
     MAX_HANDLES,
     MAX_HANDLE_BLOCKS,
     MAX_PROCESSES,
@@ -53,13 +52,13 @@ import kcore.limits.{
     MAX_SLAB_EXTENTS,
     MAX_TABLE_BLOCKS,
     NO_BODY,
-    NO_MEMORY,
     BlockIndex,
     BodyIndex,
     ProcessIndex,
 }
 import kcore.diag.{fatal_kernel}
 import kcore.slab.{Slab}
+import kcore.span.{EMPTY_GRANT_RECORD, GrantRecord}
 
 /// One handle-table entry: the object a handle names, the rights its holder has
 /// on it (spec §3), which object of that kind it is, and which life of this
@@ -110,58 +109,6 @@ public(package) enum ProcessState: UInt8 {
     case Running = 1,
     case Gone = 2,
     case Created = 3,
-}
-
-/// One installed protection row: a range, what may be done with it, and whether
-/// it names hardware.
-///
-/// It is the argument list of a `hal.prot_region` / `hal.prot_device` call,
-/// remembered, so the scheduler can replay it when it switches the process in.
-/// What a permission bit does to the machine is the HAL's business.
-///
-/// `base` and `top` are the user's range, the numbers the process itself
-/// issues; `pa` is the physical base that `base` translates to. On tiers
-/// without translation they are equal (`hal.prot_update` asserts `pa == base`
-/// on the region-protection tier).
-///
-/// The mapping is affine over the row: the physical address of a user address
-/// `va` inside it is `pa + (va - base)`, which is what `translate_user`
-/// computes. A row is the largest unit over which that holds, so the copy
-/// funnels resolve against one row rather than a span of them.
-public(package) struct GrantRow {
-    public(package) base: UInt,
-    public(package) top: UInt,
-    public(package) pa: UInt,
-    /// Address space kept free above the row for it to grow into (`map`'s
-    /// `room`), on a target that translates; zero on every other row.
-    ///
-    /// `free_user_va` treats `[base, top + room)` as claimed, so no later
-    /// `map` is placed in it, and a `Grow` spends it as it raises `top`. It is
-    /// a reservation and not a grant: nothing reaches the addresses it covers.
-    /// On an identity target a row's addresses are its bytes', so there is
-    /// nothing to keep and it is always zero.
-    public(package) room: UInt,
-    public(package) perms: UInt8,
-    public(package) device: Bool,
-    /// Which `Memory` region these bytes are, or `NO_MEMORY`.
-    ///
-    /// The back-reference rides the row because the row is what
-    /// `MemorySlot.maps` counts. A row outlives its `Mapping` object (freeing
-    /// the slot leaves the row installed), so a link on the Mapping slot would
-    /// be lost exactly when the region still needs to know something grants its
-    /// bytes. A row is born in `record_grant`, dies in `remove_grant` or
-    /// `clear_domain`, and its region travels with it through compaction
-    /// because compaction copies whole rows.
-    ///
-    /// `NO_MEMORY` means the bytes are not a region the pool lent out: root's
-    /// image segments and stack grant, which HAL constants and the linker
-    /// place, or any device row (an IoMemory is pinned and returns nothing,
-    /// spec §5.9). A child's image rows name its destination or, for a
-    /// segment used in place, its image.
-    ///
-    /// Because `NO_MEMORY` is `-1` and every other field rests at zero, this
-    /// field is what keeps the body table out of `.bss`; see the module header.
-    public(package) region: Int,
 }
 
 /// One process as the rest of the kernel names it (spec §2.7): what must
@@ -302,12 +249,13 @@ public(package) static NO_DOOM: Doom = Doom(kind: 0, line: false, code: 0,
 /// grant ends there, and `free_user_va` places a mapping at or above it. No
 /// copy door reads it; a buffer is judged by the grant rows alone.
 ///
-/// `grants`/`grant_count` are the grant record: the rows this process's domain
-/// is made of, written by whoever grants and replayed by the scheduler when it
-/// switches in. The domain is data because a hardware protection set cannot be
-/// assumed to hold more than one process's rows at a time. The body's index is
-/// the domain's number at the HAL (`hal.prot_switch` and its siblings), which
-/// is why `process_slots_usable` caps the bodies and not the records.
+/// `grants` is the grant record (`kcore.span.GrantRecord`): the rows this
+/// process's domain is made of, written by whoever grants and replayed by the
+/// scheduler when it switches in. The domain is data because a hardware
+/// protection set cannot be assumed to hold more than one process's rows at a
+/// time. The body's index is the domain's number at the HAL (`hal.prot_switch`
+/// and its siblings), which is why `process_slots_usable` caps the bodies and
+/// not the records.
 public(package) struct ProcessBody {
     /// Whether a record names this body. False is free, and it is zero, so a
     /// donated extent is an extent of free bodies.
@@ -319,8 +267,7 @@ public(package) struct ProcessBody {
     /// numbers at start.
     public(package) stack_top: UInt,
     public(package) region_top: UInt,
-    public(package) grant_count: Int,
-    public(package) grants: [GrantRow; MAX_GRANT_ROWS],
+    public(package) grants: GrantRecord,
     /// The first `MAX_HANDLES` entries of this process's handle table (spec
     /// §3). Handle index `i` (0-based) below `MAX_HANDLES` is `handles[i]`,
     /// and the word the process holds carries `i + 1` in its low byte
@@ -586,11 +533,7 @@ unsafe static var PROCESS_RECORDS: ProcessRecordTable = ProcessRecordTable(slab:
 unsafe static var PROCESSES: ProcessBodyTable = ProcessBodyTable(slab: Slab<ProcessBody, MAX_PROCESSES>(
     inline: [ProcessBody(live: false, entry: 0,
                          stack_top: 0, region_top: 0,
-                         grant_count: 0,
-                         grants: [GrantRow(base: 0, top: 0, pa: 0, room: 0,
-                                           perms: 0, device: false,
-                                           region: NO_MEMORY);
-                                  MAX_GRANT_ROWS],
+                         grants: EMPTY_GRANT_RECORD,
                          handles: [HandleEntry(obj_type: ObjType.Unbound,
                                                rights: 0, target: 0, gen: 0);
                                    MAX_HANDLES],

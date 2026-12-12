@@ -1,19 +1,20 @@
-//! A process: the grant record, the two doors into and out of its memory, and
-//! the one way into user mode.
+//! A process: the grant record's funnels, the checks of the two doors into
+//! and out of its memory, and the one way into user mode.
 //!
 //! The teardown is not here; it lives in `kcore.sched`. Ending a process ends
 //! in a reschedule, choosing what runs next can idle, and idling delivers,
-//! which reaches back down into this module's copy doors. Putting the teardown
-//! here would be an import cycle. Consequently the copy doors report a bad
+//! which reaches back down into the copy doors. Putting the teardown here
+//! would be an import cycle. Consequently the doors' checks report a bad
 //! buffer as a `FaultReason` instead of terminating, and the callers above the
 //! scheduler terminate on it. See `sched.saw`'s header.
 //!
 //! This module holds what acts on a process: the protection domain each body
-//! records, the copy doors, and `start_process`. The record and body tables are
-//! in `kcore.pslot`, below `kcore.objects`, whose handle functions index them.
-//! `alloc_process`, `link_process` and `process_slots_usable` stay here because
-//! taking a record and a body is an action and it is where the domain-pool
-//! limit is applied.
+//! records, the doors' checks, and `start_process`. The copies themselves and
+//! the translation the checks make are `kcore.span`'s. The record and body
+//! tables are in `kcore.pslot`, below `kcore.objects`, whose handle functions
+//! index them. `alloc_process`, `link_process` and `process_slots_usable` stay
+//! here because taking a record and a body is an action and it is where the
+//! domain-pool limit is applied.
 //!
 //! Every `p` here is a process number, a record's index (`ProcessIndex`). The
 //! grant record is the body's, reached through `body_of(p)`, and the HAL's
@@ -21,7 +22,6 @@
 
 import hal
 import kcore.cpu.{domain_installed, this_core}
-import imgformat.{SegFlag}
 import sosabi.{
     ObjType,
     QuotaKind,
@@ -54,14 +54,14 @@ import kcore.limits.{
     ROOT_PROCESS,
     SYSTEM_LEVELS,
 }
-import kcore.mem.{align_up, copy_bytes, word_bytes}
+import kcore.mem.{word_bytes}
 import kcore.diag.{ExitCode, console, fatal_image, fatal_kernel}
 import kcore.stackdepth.{paint, used}
 import kcore.stats.{stats_clear, stats_name}
 import kcore.time.{start_tick}
+import kcore.span.{DEST, GrantRow, NO_HELD_SPAN, NO_USER_ADDR}
 import kcore.pslot.{
     Doom,
-    GrantRow,
     processes,
     process_records,
     ProcessState,
@@ -103,12 +103,12 @@ import kcore.threads.{
     slot_generation,
 }
 
-// `ProcessState`, `GrantRow`, `ProcessRecord`, `ProcessBody` and their tables
-// are declared in `kcore.pslot`. They hold every storage keyed by a process
+// `ProcessState`, `ProcessRecord`, `ProcessBody` and their tables are
+// declared in `kcore.pslot`, and the grant record's type, its rows and its
+// translation in `kcore.span`. They hold every storage keyed by a process
 // index, so they must sit below `kcore.objects`, whose functions index them.
-// Everything that acts on a process stays here: the grant record,
-// `translate_user`, the copy doors, `load_domain`, `clear_domain` and
-// `start_process`.
+// Everything that acts on a process stays here: the grant record's funnels,
+// the copy doors' checks, `load_domain`, `clear_domain` and `start_process`.
 
 
 /// How many process bodies this machine can actually run: the body slab's
@@ -424,7 +424,8 @@ public(package) func reclaim_process_record(p: ProcessIndex) unsafe {
 // The grant record, and installing a domain
 // -----------------------------------------------------------------------------
 
-/// Record one row of process `p`'s protection domain.
+/// Record one row of process `p`'s protection domain, with `room` bytes of
+/// address space kept free above it (`GrantRow.room`).
 ///
 /// Rows are appended in the order they are granted. On a tier whose
 /// `hal.prot_region` index names a numbered hardware region, replaying row `i`
@@ -456,20 +457,17 @@ public(package) func reclaim_process_record(p: ProcessIndex) unsafe {
 /// `unsafe` though it names nothing unsafe: the row grants `p` the bytes at
 /// `pa`, so the caller owes that they are memory `p` may be given.
 public(package) func record_grant(p: ProcessIndex, base: UInt, top: UInt, pa: UInt,
-                                  perms: UInt8,
+                                  room: UInt, perms: UInt8,
                                   device: Bool, region: MemoryIndex) unsafe {
     let b = body_of(p)
-    if processes().at(b).grant_count >= MAX_GRANT_ROWS {
+    let held = processes().at(b).grants.count()
+    if held >= MAX_GRANT_ROWS {
         fatal_image("more grants than a process's record can hold",
-                    processes().at(b).grant_count as UInt)
+                    held as UInt)
     }
-    borrow var body = processes().at(b) {
-        let n = body.grant_count
-        body.grants[n] = GrantRow(base: base, top: top, pa: pa, room: 0,
-                                  perms: perms, device: device,
-                                  region: region)
-        body.grant_count = n + 1
-    }
+    processes().at(b).grants.append(GrantRow(base: base, top: top, pa: pa,
+                                             room: room, perms: perms,
+                                             device: device, region: region))
     ref_region_row(region)
     // The hardware learns here, on a tier that keeps a standing image. This is
     // the single funnel every grant row is appended through (the loader's at
@@ -506,9 +504,9 @@ public(package) func record_grant(p: ProcessIndex, base: UInt, top: UInt, pa: UI
 /// monotonic cursor: cases such as `mapping_slot_free` and `pool_allocate` rely
 /// on a freed address coming back.
 ///
-/// No preemption point: at most `grant_count + 1` passes over at most
-/// `MAX_GRANT_ROWS` rows, because every pass that changes anything moves `va`
-/// above one more row's top.
+/// No preemption point: at most one more pass than the record has rows, over
+/// at most `MAX_GRANT_ROWS` rows, because every pass that changes anything
+/// moves `va` above one more row's top (`GrantRecord.free_va`).
 ///
 /// The answer is not checked against the tier's window here: `install_row` asks
 /// `hal.map_target_ok` about the returned range, the one place a refusal has
@@ -516,98 +514,15 @@ public(package) func record_grant(p: ProcessIndex, base: UInt, top: UInt, pa: UI
 public(package) func free_user_va(p: ProcessIndex, len: UInt) -> UInt {
     let b = body_of(p)
     borrow var body = processes().at(b) {
-        var va = body.region_top
-        var pass: Int = 0
-        while pass <= body.grant_count {
-            // Checked before the addition that computes the candidate's top:
-            // overflow checks are always on, so a length that would run off the
-            // end of the address space must become a refusal upstairs
-            // (`install_row`'s window check) rather than a panic here.
-            if len > UInt.max - va {
-                return va
-            }
-            var bumped = false
-            var i: Int = 0
-            while i < body.grant_count {
-                let row = body.grants[i]
-                let claimed = row.top + row.room
-                if not row.device && va < claimed && row.base < va + len {
-                    va = align_up(claimed, hal.PROT_GRAIN)
-                    bumped = true
-                }
-                i = i + 1
-            }
-            if not bumped {
-                return va
-            }
-            pass = pass + 1
-        }
-        va
+        body.grants.free_va(body.region_top, len, hal.PROT_GRAIN)
     }
-}
-
-/// Does the row's permission set include execute?
-func row_executes(row: GrantRow) -> Bool {
-    (row.perms & (SegFlag.Execute as UInt8)) != 0
 }
 
 /// Does process `p`'s grant record hold a row that permits execute and covers
-/// `va`? A thread's entry must be such an address.
-///
-/// No device row is asked about: a device row never permits execute. An image's
-/// device segment that asks for it is refused by `imgformat`'s permission
-/// check, and a mapped `IoMemory` is installed read and write.
+/// `va`? A thread's entry must be such an address
+/// (`kcore.span.GrantRecord.executable_at`).
 public(package) func executable_at(p: ProcessIndex, va: UInt) -> Bool {
-    let b = body_of(p)
-    var i: Int = 0
-    borrow var body = processes().at(b) {
-        while i < body.grant_count {
-            let row = body.grants[i]
-            if row_executes(row) && va >= row.base && va < row.top {
-                return true
-            }
-            i = i + 1
-        }
-    }
-    false
-}
-
-/// Does any row of process `p` that permits execute grant a byte of the `bytes`
-/// bytes held at physical `pa`? A range of no bytes asks about `pa` alone.
-///
-/// Rows are compared by the bytes they grant (`row.pa` and the row's length),
-/// not by the user addresses they occupy: on a translating tier one allocation
-/// can be mapped at two addresses of one process, and a writable view of bytes
-/// the process may fetch from at the other address is memory it may execute.
-/// On the tiers that do not translate a row's two halves are one number, so
-/// the comparison is the same there either way.
-func grants_execute(p: ProcessIndex, pa: UInt, bytes: UInt) -> Bool {
-    let b = body_of(p)
-    var end = UInt.max
-    if bytes <= UInt.max - pa {
-        end = pa + bytes
-    }
-    var i: Int = 0
-    borrow var body = processes().at(b) {
-        let n = body.grant_count
-        while i < n {
-            // Most rows do not execute, and a row is copied only when one does.
-            if (body.grants[i].perms & (SegFlag.Execute as UInt8)) != 0 {
-                // Fields in place, as `row_pa_end` reads them from a copy.
-                let row_pa = body.grants[i].pa
-                let span = body.grants[i].top - body.grants[i].base
-                var row_end = UInt.max
-                if span <= UInt.max - row_pa {
-                    row_end = row_pa + span
-                }
-                if pa < row_end && (row_pa <= pa || row_pa < end) {
-                    return true
-                }
-            }
-            i = i + 1
-        }
-    }
-    false
+    processes().at(body_of(p)).grants.executable_at(va)
 }
 
 /// Does the user range `base..top` meet a row of process `p`'s grant record,
@@ -622,99 +537,7 @@ func grants_execute(p: ProcessIndex, pa: UInt, bytes: UInt) -> Bool {
 ///
 /// No preemption point: one pass over at most `MAX_GRANT_ROWS` rows.
 public(package) func meets_row(p: ProcessIndex, base: UInt, top: UInt) -> Bool {
-    let b = body_of(p)
-    var i: Int = 0
-    borrow var body = processes().at(b) {
-        while i < body.grant_count {
-            let row = body.grants[i]
-            if base < row.top && row.base < top {
-                return true
-            }
-            i = i + 1
-        }
-    }
-    false
-}
-
-/// Resolve a user range to the physical address it names in `p`'s domain, or
-/// `BadBuffer` if it is no buffer the kernel may touch for this direction.
-///
-/// This is the buffer rule (spec §2.2), and the only place it is decided: any
-/// memory a row of the process grants is a buffer, whichever row it is (a
-/// segment the loader recorded, copied or used in place, the stack grant, or a
-/// row `map` installed), judged by the row and by nothing else. Walks `p`'s
-/// grant rows for one that holds all `bytes` bytes at `va` and grants every
-/// permission in `need`; the caller then dereferences through the linear map.
-/// Bounded by `MAX_GRANT_ROWS`, twice.
-///
-/// `need` is the direction: `SegFlag.Read` for a source the kernel reads,
-/// `SegFlag.Write` for a destination it writes. A row that does not grant it is
-/// not a candidate, so a result is never written into memory no row of the
-/// process lets it write. No two rows of a process meet (the loader refuses
-/// an image whose segments do, and `meets_row` a mapping that would), so the
-/// row found is the one row at those addresses, the one whose permissions the
-/// hardware applies to the process's own accesses there.
-///
-/// The whole range must lie in one row. A row is the largest span over which
-/// the user-to-physical mapping is affine (`GrantRow`), so a copy that crossed
-/// a row boundary would need two translations and could not be one
-/// `copy_bytes`. Two rows side by side are still two: a range running out of
-/// one into the next is `BadBuffer`.
-///
-/// A device row is not a candidate: the kernel does not copy through a register
-/// window, and a memcpy over device memory would break the access-size
-/// discipline a driver's own reads keep.
-///
-/// Memory the process may execute is not a buffer. If any row that permits
-/// execute grants a byte of the range's bytes, the answer is `BadBuffer`
-/// whatever row the range lies in, so it does not depend on the order the rows
-/// were recorded in or on the address a view of the bytes is mapped at
-/// (`grants_execute`). A program's read-only data is a segment of its own, so
-/// its string literals are not in memory that permits execute. Code used in
-/// place is such memory, so the kernel never reads a process's code through its
-/// copy doors, which on the ESP32-S3 keeps it from a byte load in the flash
-/// instruction window.
-///
-/// A row's bytes are where the kernel holds them (`row.pa`): for a segment used
-/// in place, the image's own bytes, which on a board with two names for flash
-/// is the data-window name.
-///
-/// An address in no row is `BadBuffer`, because the process handed the kernel
-/// an address it does not own.
-public(package) func translate_user(
-    p: ProcessIndex,
-    va: UInt,
-    bytes: UInt,
-    need: UInt8
-) -> Result<UInt, FaultReason> {
-    let b = body_of(p)
-    var found = false
-    var pa: UInt = 0
-    // One borrow of the body and fields read in place: a row is not copied
-    // out, and the slab accessor is not asked again for each row.
-    borrow var body = processes().at(b) {
-        let n = body.grant_count
-        var i: Int = 0
-        while i < n {
-            // Ordered so the subtraction cannot underflow: `top - va` is
-            // computed only once `va` is known to be inside the row.
-            if not body.grants[i].device && (body.grants[i].perms & need) == need &&
-               va >= body.grants[i].base && va < body.grants[i].top &&
-               bytes <= body.grants[i].top - va {
-                pa = body.grants[i].pa + (va - body.grants[i].base)
-                found = true
-                break
-            }
-            i = i + 1
-        }
-    }
-    if not found {
-        return FaultReason.BadBuffer
-    }
-    if grants_execute(p, pa, bytes) {
-        return FaultReason.BadBuffer
-    }
-    return pa
+    processes().at(body_of(p)).grants.meets(base, top)
 }
 
 /// What each word of a process's stack guard holds from its placement on. Not
@@ -851,7 +674,8 @@ public(package) func canary_broken_at(at: UInt, stride: UInt) unsafe -> Bool {
 ///
 /// A stack grows down from its top, so the word below the top is the first
 /// thing the thread stores, and it must be memory the kernel could write for
-/// the process: `translate_user`'s destination test, which is two tests. The
+/// the process: the copy doors' destination test (`GrantRecord.is_buffer`),
+/// which is two tests. The
 /// word lies in one non-device row that permits write, and no row of the
 /// process that permits execute grants any of its bytes. Any kind of row
 /// serves, so a thread can run on memory `map` installed. No alignment is
@@ -867,9 +691,7 @@ public(package) func stack_top_ok(p: ProcessIndex, stack_top: UInt) -> Bool {
     if stack_top < word {
         return false
     }
-    let _ = try translate_user(p, stack_top - word, word,
-                               SegFlag.Write as UInt8) catch { return false }
-    true
+    processes().at(body_of(p)).grants.is_buffer(stack_top - word, word, DEST)
 }
 
 /// Make process `p`'s recorded domain the live one.
@@ -893,8 +715,8 @@ public(package) func load_domain(p: ProcessIndex) unsafe {
     if hal.prot_replay_at_switch() {
         hal.prot_reset()
         var i: Int = 0
-        while i < processes().at(b).grant_count {
-            let row = processes().at(b).grants[i]
+        while i < processes().at(b).grants.count() {
+            let row = processes().at(b).grants.row(i)
             // The replay programs the physical range. A replay tier filters
             // addresses the processor actually issues, where a user address is
             // its physical address, so `row.pa` and `row.base` are equal here
@@ -945,7 +767,7 @@ public(package) func refresh_domain(me: Int) unsafe -> Bool {
 /// (`compact_mapping_rows`).
 ///
 /// The caller has established that `row` is in range: a Mapping's stored index
-/// is the `grant_count` `install_row` read immediately before appending its
+/// is the row count `install_row` read immediately before appending its
 /// row, and only a compaction has moved it since, which `compact_mapping_rows`
 /// keeps in step.
 ///
@@ -968,7 +790,7 @@ public(package) func remove_grant(p: ProcessIndex,
     // first, here) and `region` (answered, for the caller to drop). The
     // compaction is about to move this storage.
     let b = body_of(p)
-    let gone = processes().at(b).grants[row]
+    let gone = processes().at(b).grants.row(row)
     // A thread's section pair the row holds is read by the scheduler through
     // the address the kernel kept, so it is unregistered before the row's
     // memory can go back to its pool (spec §7).
@@ -987,14 +809,7 @@ public(package) func remove_grant(p: ProcessIndex,
     // installation of deny. Zero is free to say so because neither door records
     // a row that permits nothing.
     hal.prot_update(b as UInt, gone.base, gone.top, gone.pa, 0, gone.device)
-    var i = row
-    borrow var body = processes().at(b) {
-        while i + 1 < body.grant_count {
-            body.grants[i] = body.grants[i + 1]
-            i = i + 1
-        }
-        body.grant_count = body.grant_count - 1
-    }
+    let _ = processes().at(b).grants.remove(row)
     MemoryIndex(gone.region)
 }
 
@@ -1015,28 +830,10 @@ public(package) func remove_grant(p: ProcessIndex,
 /// it inside the row's allocation.
 public(package) func grow_grant(p: ProcessIndex, row: Int, len: UInt) unsafe {
     let b = body_of(p)
-    let (old, top) = borrow var body = processes().at(b) {
-        let old = body.grants[row]
-        let top = old.top + len
-        body.grants[row].top = top
-        body.grants[row].room = if old.room > len {
-            old.room - len
-        } else {
-            0
-        }
-        (old, top)
-    }
+    let old = processes().at(b).grants.raise_top(row, len)
+    let top = old.top + len
     hal.prot_update(b as UInt, old.top, top, old.pa + (old.top - old.base),
                     old.perms, old.device)
-}
-
-/// Where row `row` ends physically: its `pa` plus its length, saturating.
-func row_pa_end(row: GrantRow) -> UInt {
-    let span = row.top - row.base
-    if span > UInt.max - row.pa {
-        return UInt.max
-    }
-    row.pa + span
 }
 
 /// The live-domain rule: any edit to process `p`'s grant record reloads
@@ -1092,11 +889,7 @@ public(package) func domain_changed(p: ProcessIndex) unsafe {
 /// overwritten by the next grant.
 public(package) func clear_domain(p: ProcessIndex) unsafe {
     let b = body_of(p)
-    let rows = borrow var body = processes().at(b) {
-        let rows = body.grant_count
-        body.grant_count = 0
-        rows
-    }
+    let rows = processes().at(b).grants.clear()
     // The standing image goes with the record, before the walk below can return
     // a range to its pool (the same composition as `remove_grant`). Zeroing the
     // count stops a replay tier from granting these bytes again; this call
@@ -1111,7 +904,7 @@ public(package) func clear_domain(p: ProcessIndex) unsafe {
     hal.prot_clear(b as UInt)
     var i: Int = 0
     while i < rows {
-        unref_region_row(MemoryIndex(processes().at(b).grants[i].region))
+        unref_region_row(MemoryIndex(processes().at(b).grants.retired_region(i)))
         i = i + 1
     }
     var c = 0
@@ -1123,184 +916,10 @@ public(package) func clear_domain(p: ProcessIndex) unsafe {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Copy-out: the one door from kernel memory into a process's
-// -----------------------------------------------------------------------------
-//
-// Spec §2.1's Pipe `receive` copies a message body into the receiver's address
-// space through this door. The writer may be a different thread from the one
-// that asked (a signaller waking a parked waiter). The destination is resolved
-// through the target process's own grant record (`translate_user`) and reached
-// through the linear map, so the copy does not depend on which process's domain
-// is installed.
-//
-// What it refuses, each as a fault rather than a status because the process
-// could have checked it:
-//
-//   - a destination that is not word-aligned (the kernel writes machine words;
-//     a misaligned store traps on some tiers and is merely wrong on others);
-//   - a destination in no row of the process that permits write, one that
-//     runs out of its row, one in a device row, and one in memory the process
-//     may execute (`translate_user`, which decides the buffer rule for both
-//     doors).
-//
-// The door reports and its caller faults: ending a process is a scheduling
-// event, so the termination lives above the scheduler and these functions
-// answer with the `FaultReason`. `None` means the buffer is good.
-//
-// These doors, with `copy_out_swap`'s word-sized compare-and-swap through
-// the outward one, are the only places the kernel dereferences a user
-// address, so they are the only places that turn one into a kernel
-// dereference.
-// `hal.phys_to_virt` is the conversion on a tier whose kernel does not run at
-// physical addresses, and the identity otherwise; the code reads the same
-// either way, which keeps this module arch-free.
-
-/// Validate a destination the kernel is about to write. `None` when it is fine.
-///
-/// Split out from `copy_out` for three reasons. Ops that park and copy at a
-/// later wake (`Waiter.Wait`, the fused pipe call) validate while parking, so a
-/// bad buffer ends the process that supplied it while that process is still the
-/// running one, rather than at some later wake in another thread's context. Ops
-/// that mint before they copy (`pipe_create`, `pipe_take`) validate first, so a
-/// bad buffer faults before anything is minted. A consumer with neither
-/// concern validates and copies in one step (`copy_out`).
-///
-/// The third is the late door. A buffer that passed when the call parked can be
-/// gone at the wake: a mapping's row may be unmapped, by a sibling thread or by
-/// the launcher that installed it, while the thread is parked. The wake asks
-/// this check again before it spends anything, and a refusal there ends the
-/// process (`doom_process`), as the same refusal at the call would have. The
-/// check and the copy right behind it see one grant record, because no user
-/// code runs between them.
-public(package) func copy_out_check(p: ProcessIndex, dst: UInt, bytes: UInt) -> FaultReason? {
-    if (dst % word_bytes()) != 0 {
-        return FaultReason.BadAlign
-    }
-    let _ = try translate_user(p, dst, bytes,
-                               SegFlag.Write as UInt8) catch { return error }
-    None
-}
-
-/// Copy `bytes` from kernel memory at `src` into process `p` at `dst`, unless
-/// the destination is refused, in which case nothing is written and the reason
-/// comes back.
-///
-/// The one door outward. Consumers include `Waiter.Wait` (ready and wake
-/// paths), the boot-handle iterator's record, `clock_now`, the stats ops, and
-/// the pipe ops that return a record or a message body (spec §2.1).
-///
-/// Nothing else in the kernel may dereference a user address for writing
-/// but `copy_out_swap`, below.
-public(package) func copy_out(p: ProcessIndex, dst: UInt, src: UInt, bytes: UInt) unsafe -> FaultReason? {
-    // The check's two questions, asked once: alignment, then the one
-    // translation both the check and the copy would make. The translation
-    // holds across the copy because the caller's rows change only under the
-    // kernel lock (§9b), which this syscall holds throughout, and the copy
-    // takes no preemption point.
-    if (dst % word_bytes()) != 0 {
-        return FaultReason.BadAlign
-    }
-    // `dst` is the process's address and is resolved through its record
-    // (`translate_user`: which bytes) and then reached through the linear map
-    // (`phys_to_virt`: how the kernel touches them). `src` is already a kernel
-    // address, from a `&var` of a record on this frame, and is neither.
-    let pa = try translate_user(p, dst, bytes,
-                                SegFlag.Write as UInt8) catch { return error }
-    copy_bytes(hal.phys_to_virt(pa), src, bytes)
-    None
-}
-
-/// Replace the machine word in process `p` at `dst` with `desired` when it
-/// holds `expected`, as one atomic compare-and-swap, and answer whether it
-/// did; a destination `copy_out` would refuse is refused with its reason and
-/// nothing is read or written.
-///
-/// The door outward for a word the process changes concurrently with its own
-/// atomics: a lock word, whose waiters bit `LOCK_WAIT_OP` sets while the
-/// holder's give may swap the word to 0. A plain copy could store a stale
-/// word over a give on a second core; the swap fails instead, and its caller
-/// reads the word again.
-public(package) func copy_out_swap(p: ProcessIndex, dst: UInt, expected: UInt,
-                                   desired: UInt) unsafe -> Result<Bool, FaultReason> {
-    if let why = copy_out_check(p, dst, word_bytes()) {
-        return why
-    }
-    let pa = try translate_user(p, dst, word_bytes(),
-                                SegFlag.Write as UInt8) catch { return error }
-    let word = hal.phys_to_virt(pa) as UnsafePointer<Atomic<Int>>
-    word[0].compare_exchange(Int.from(truncating: expected),
-                             Int.from(truncating: desired)).is_ok()
-}
-
-// -----------------------------------------------------------------------------
-// Copy-in: the one door from a process's memory into the kernel's
-// -----------------------------------------------------------------------------
-//
-// The mirror of `copy_out`. Spec §2.1's Pipe `send` copies a message body out
-// of the sender's address space through it, and `Timer.Arm` uses it because a
-// nanosecond time is 64 bits and `arm`'s (first deadline, interval) pair is
-// four words on a 32-bit tier, which does not fit the three argument registers
-// (spec §5.7).
-//
-// What it refuses, each as a fault rather than a status because the process
-// could have checked it:
-//
-//   - a source that is not word-aligned (the same rule as copy-out, so a caller
-//     learns one alignment rule for kernel records);
-//   - a source in no row of the process that permits read, one that runs out
-//     of its row, one in a device row, and one in memory the process may
-//     execute (`translate_user`); a program's string literals are not in the
-//     last, because its read-only data is a segment of its own.
-//
-// A source needs read and not write: a process may hand the kernel a record
-// out of its own read-only data, or out of memory `map` installed read-only,
-// so demanding a writable source would refuse correct programs. The kernel
-// reads through a row only what the process could load through it itself.
-
-/// Check a source the kernel is about to read from process `p`;
-/// `copy_out_check`'s twin. `None` when it is fine.
-///
-/// A door that can be used late owes an early check. A fused `PipeInletOp.Call`
-/// that meets a full ring parks on the inlet's room level with its message
-/// still in the caller's memory, so the copy happens at the resume, in
-/// whichever context freed the slot. Validating while the caller is still the
-/// running process is both the better diagnostic and simpler to reason about.
-///
-/// A row can be unmapped while the caller is parked, so a source that passed
-/// here can be gone at the resume. The resume asks again before it stages
-/// anything (see `copy_out_check` for what a refusal there does).
-public(package) func copy_in_check(p: ProcessIndex, src: UInt, bytes: UInt) -> FaultReason? {
-    if (src % word_bytes()) != 0 {
-        return FaultReason.BadAlign
-    }
-    let _ = try translate_user(p, src, bytes,
-                               SegFlag.Read as UInt8) catch { return error }
-    None
-}
-
-/// Copy `bytes` from process `p` at `src` into kernel memory at `dst`, unless
-/// the source is refused, in which case nothing is read and the reason comes
-/// back.
-///
-/// The one door inward. Consumers include `timer_arm` (the (after, interval)
-/// pair) and the pipe ops that read a send record or a message body (spec
-/// §2.1). Nothing else in the kernel may dereference a user address for
-/// reading.
-public(package) func copy_in(p: ProcessIndex, dst: UInt, src: UInt, bytes: UInt) unsafe -> FaultReason? {
-    // `copy_in_check`'s alignment rule, and its translation made once, the
-    // one the copy goes on to use; it holds for the reason `copy_out`'s does
-    // (the kernel lock is held from the translation to the end of the copy).
-    if (src % word_bytes()) != 0 {
-        return FaultReason.BadAlign
-    }
-    // As in `copy_out`: `src` is the process's address, resolved through its
-    // record and then reached through the linear map; `dst` is the kernel's own
-    // storage and is neither.
-    let pa = try translate_user(p, src, bytes,
-                                SegFlag.Read as UInt8) catch { return error }
-    copy_bytes(dst, hal.phys_to_virt(pa), bytes)
-    None
+/// The generation body `b`'s grant record is at (`GrantRecord.generation`):
+/// what a copy door holds a span to (`kcore.span.copy_out`).
+public(package) func generation_of(b: BodyIndex) -> UInt64 {
+    processes().at(b).grants.generation()
 }
 
 // =============================================================================
@@ -1783,7 +1402,7 @@ public func start_process(entry: UInt, stack_top: UInt, region_top: UInt,
     // already recorded root's grant rows, so the free-row count can be read
     // here.
     install_quota_limits(p, true,
-                         (hal.GRANT_ROW_BUDGET as Int) - processes().at(b).grant_count)
+                         (hal.GRANT_ROW_BUDGET as Int) - processes().at(b).grants.count())
 
     // Spec §12's order is the contract: the three are minted into a virgin
     // table, so each lands at generation 0 and its word is the bare index (1 =
@@ -1804,21 +1423,21 @@ public func start_process(entry: UInt, stack_top: UInt, region_top: UInt,
     // The boot Thread handle is the main thread's one reference.
     let level = band_level(bands, Priority.Normal as Int)
     threads().at(main) = ThreadSlot(state: ThreadState.Running, level: level,
-                               base_level: level,
-                               core: process_records().at(p).core,
-                               process: p, exit_code: 0,
-                               joiners: 0, link: 0, wait_buf: 0,
-                               call_pipe: 0, call_claim: 0, call_word: 0,
-                               call_src: 0,
-                               call_len: 0, latency_irq: 0, latency_from: 0,
-                               lock_at: 0, lock_holder: 0, lock_seq: 0,
-                               wait_word: 0,
-                               wait_clock: false, wake_latched: false,
-                               section_at: 0, section_va: 0,
-                               park_wakeable: false, park_deadline: UInt64.max,
-                               refs: 1,
-                               generation: slot_generation(main),
-                               kill_doom: 0, removal: 0)
+                                    base_level: level,
+                                    core: process_records().at(p).core,
+                                    process: p, exit_code: 0, joiners: 0,
+                                    link: 0, wait_buf: NO_HELD_SPAN,
+                                    call_pipe: 0, call_claim: 0, call_word: 0,
+                                    call_args: NO_HELD_SPAN, latency_irq: 0,
+                                    latency_from: 0, lock_at: NO_USER_ADDR,
+                                    lock_holder: 0, lock_seq: 0,
+                                    wait_word: NO_HELD_SPAN, wait_clock: false,
+                                    wake_latched: false, section_at: 0,
+                                    section_va: NO_USER_ADDR,
+                                    park_wakeable: false,
+                                    park_deadline: UInt64.max, refs: 1,
+                                    generation: slot_generation(main),
+                                    kill_doom: 0, removal: 0)
     quota_charge(p, QuotaKind.Thread)
     let me = this_core()
     CURRENT_THREAD[me] = main

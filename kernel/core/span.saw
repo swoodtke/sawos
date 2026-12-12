@@ -1,0 +1,729 @@
+//! A process's grant record, the addresses a process hands the kernel, and the
+//! spans the record translates them to: the one place a user address becomes
+//! one the kernel may touch.
+//!
+//! Three types carry the rule (spec §2.2's buffer rule):
+//!
+//!   - `UserAddr` is an address in a process's own space, as a syscall argument
+//!     or a stored field names it. It is never dereferenced; it is translated.
+//!   - `KernelSpan` is what a translation answers: the kernel's address of the
+//!     bytes, their length, the direction and alignment the translation was
+//!     asked for, and the user address and record generation it was made
+//!     from. The copy
+//!     doors take one, so a copy reaches only bytes a check passed,
+//!     and a part of a span is `slice`, a bounds compare and no walk. A span
+//!     is good for the syscall that made it: rows change only under the kernel
+//!     lock, which a syscall holds from its entry to its exit (§9b), and only
+//!     through this module's mutators, and no op that runs a mutator on a
+//!     process's record uses a span of that record made before it. The doors
+//!     hold every span to that: each compares the span's generation with its
+//!     record's and stops the machine on a difference.
+//!   - `HeldSpan` is the stored form, for a buffer a parked thread will be
+//!     answered into. It cannot be read or written through; `current` answers
+//!     a span, the one it holds while the record's generation is the one it
+//!     was made at, and a fresh translation of its user address otherwise.
+//!
+//! `KernelSpan` is `NoCopy`, which keeps it out of every slab record: a record
+//! holding one would have to be `NoCopy` too, and a slab's inline extent is a
+//! repeat literal, which the compiler refuses for a `NoCopy` element. Its
+//! fields are private, so no other module can build one. A span kept past its
+//! syscall would be a translation of rows that may since have changed; the
+//! stored form is `HeldSpan`, which asks the generation first.
+//!
+//! The grant record's rows are private too. Every change to them is one of the
+//! mutators below, and each ends in `changed`, which moves the generation on
+//! and recomputes the executable summary, so no row can change without both.
+
+import hal
+import imgformat.{SegFlag}
+import sosabi.{FaultReason}
+import kcore.limits.{MAX_GRANT_ROWS, NO_MEMORY}
+import kcore.mem.{align_up, copy_bytes, word_bytes}
+import kcore.diag.{fatal_kernel}
+
+// =============================================================================
+// User addresses
+// =============================================================================
+
+/// An address in a process's own address space: a syscall argument that names
+/// memory, or one the kernel keeps for a parked thread. The kernel never
+/// dereferences one; a grant record translates it (`GrantRecord.checked`).
+public(package) struct UserAddr {
+    private raw: UInt,
+}
+
+@synthesize
+extension UserAddr: Equatable {}
+
+extension UserAddr {
+    /// The address a process passed as the machine word `word`.
+    public(package) init(word: UInt) -> UserAddr { UserAddr(raw: word) }
+
+    /// The address as the process's own number: for a comparison with other
+    /// user addresses, a report, or arithmetic the process could do itself.
+    /// It is not a kernel address and is never dereferenced.
+    public(package) func word(&self) -> UInt { self.raw }
+
+    /// Whether the process passed 0, which some ops read as "none".
+    public(package) func is_zero(&self) -> Bool { self.raw == 0 }
+
+    /// The address `bytes` further on.
+    public(package) func plus(&self, bytes: UInt) -> UserAddr {
+        UserAddr(raw: self.raw + bytes)
+    }
+
+    /// Whether the address lies in the user range `base..top`.
+    public(package) func within(&self, base: UInt, top: UInt) -> Bool {
+        self.raw >= base && self.raw < top
+    }
+}
+
+/// The address 0: no address. A thread with no wait word or lock holds it.
+public(package) static NO_USER_ADDR: UserAddr = UserAddr(raw: 0)
+
+// =============================================================================
+// The grant record
+// =============================================================================
+
+/// One installed protection row: a range, what may be done with it, and whether
+/// it names hardware.
+///
+/// It is the argument list of a `hal.prot_region` / `hal.prot_device` call,
+/// remembered, so the scheduler can replay it when it switches the process in.
+/// What a permission bit does to the machine is the HAL's business.
+///
+/// `base` and `top` are the user's range, the numbers the process itself
+/// issues; `pa` is the physical base that `base` translates to. On tiers
+/// without translation they are equal (`hal.prot_update` asserts `pa == base`
+/// on the region-protection tier).
+///
+/// The mapping is affine over the row: the physical address of a user address
+/// `va` inside it is `pa + (va - base)`, which is what `checked` computes. A
+/// row is the largest unit over which that holds, so a translation resolves
+/// against one row rather than a span of them.
+public(package) struct GrantRow {
+    public(package) base: UInt,
+    public(package) top: UInt,
+    public(package) pa: UInt,
+    /// Address space kept free above the row for it to grow into (`map`'s
+    /// `room`), on a target that translates; zero on every other row.
+    ///
+    /// `free_va` treats `[base, top + room)` as claimed, so no later `map` is
+    /// placed in it, and a `Grow` spends it as it raises `top`. It is a
+    /// reservation and not a grant: nothing reaches the addresses it covers.
+    /// On an identity target a row's addresses are its bytes', so there is
+    /// nothing to keep and it is always zero.
+    public(package) room: UInt,
+    public(package) perms: UInt8,
+    public(package) device: Bool,
+    /// Which `Memory` region these bytes are, or `NO_MEMORY`.
+    ///
+    /// The back-reference rides the row because the row is what
+    /// `MemorySlot.maps` counts. A row outlives its `Mapping` object (freeing
+    /// the slot leaves the row installed), so a link on the Mapping slot would
+    /// be lost exactly when the region still needs to know something grants its
+    /// bytes. A row is born in `kcore.process.record_grant`, dies in
+    /// `remove_grant` or `clear_domain`, and its region travels with it through
+    /// compaction because compaction copies whole rows.
+    ///
+    /// `NO_MEMORY` means the bytes are not a region the pool lent out: root's
+    /// image segments and stack grant, which HAL constants and the linker
+    /// place, or any device row (an IoMemory is pinned and returns nothing,
+    /// spec §5.9). A child's image rows name its destination or, for a
+    /// segment used in place, its image.
+    ///
+    /// Because `NO_MEMORY` is `-1` and every other field rests at zero, this
+    /// field is what keeps the body table out of `.bss`; see `kcore.pslot`.
+    public(package) region: Int,
+}
+
+/// The execute bit of a row's permissions.
+static EXECUTE: UInt8 = SegFlag.Execute as UInt8
+
+/// The rows a process's protection domain is made of, with the generation and
+/// the executable summary every change keeps beside them (`changed`).
+///
+/// `map_gen` counts the record's changes. It moves on at every mutator and on
+/// nothing else, and nothing sets it back: a body reused by a later process
+/// keeps counting from where its last process's teardown left it, and that
+/// teardown's `clear` is itself a change. So a generation names one state of
+/// one body's rows for as long as the machine runs, and a span made at one
+/// matches no later state, the next process's included. It is 64 bits so
+/// that no count of changes a machine can make wraps it.
+///
+/// `exec_alias` is the executable summary: whether some row that permits
+/// execute grants a byte that some row which is neither executable nor a
+/// device row also grants. Rows are compared by the bytes they grant (`pa`
+/// and the row's length), as `executes` compares them. When it is false, no
+/// buffer in a non-executable row can share a byte with an executable one, and
+/// `buffer_row` skips the walk; see `buffer_row` for the argument.
+public(package) struct GrantRecord {
+    private rows: [GrantRow; MAX_GRANT_ROWS],
+    private used: Int,
+    private map_gen: UInt64,
+    private exec_alias: Bool,
+}
+
+/// An empty record: no rows, generation zero.
+public(package) static EMPTY_GRANT_RECORD: GrantRecord = GrantRecord(
+    rows: [GrantRow(base: 0, top: 0, pa: 0, room: 0, perms: 0, device: false,
+                    region: NO_MEMORY); MAX_GRANT_ROWS],
+    used: 0, map_gen: 0, exec_alias: false)
+
+/// Where a row ends physically: its `pa` plus its length, saturating.
+func row_pa_end(row: &GrantRow) -> UInt {
+    let span = row.top - row.base
+    if span > UInt.max - row.pa {
+        return UInt.max
+    }
+    row.pa + span
+}
+
+extension GrantRecord {
+    /// How many rows the record holds.
+    public(package) func count(&self) -> Int { self.used }
+
+    /// Row `i`, which the caller has established is one the record holds (a
+    /// Mapping's stored index, kept in step through every compaction, or a
+    /// walk below `count`).
+    public(package) func row(&self, i: Int) -> GrantRow { self.rows[i] }
+
+    /// The region row `i` named before the last `clear`, for a teardown
+    /// dropping the counts the rows held; `i` is below the count `clear`
+    /// answered. The rows' data stays in place until the next append.
+    public(package) func retired_region(&self, i: Int) -> Int {
+        self.rows[i].region
+    }
+
+    /// The record's generation (the type's header says what it counts).
+    public(package) func generation(&self) -> UInt64 { self.map_gen }
+
+    // -------------------------------------------------------------------------
+    // The mutators: every change to the rows, each ending in `changed`
+    // -------------------------------------------------------------------------
+
+    /// Append `row`. The caller has bounded the count (`record_grant`).
+    public(package) func append(&var self, row: GrantRow) {
+        let n = self.used
+        self.rows[n] = row
+        self.used = n + 1
+        self.changed()
+    }
+
+    /// Take row `i` out and compact what is left, answering the row.
+    public(package) func remove(&var self, i: Int) -> GrantRow {
+        let gone = self.rows[i]
+        var at = i
+        while at + 1 < self.used {
+            self.rows[at] = self.rows[at + 1]
+            at = at + 1
+        }
+        self.used = self.used - 1
+        self.changed()
+        gone
+    }
+
+    /// Raise row `i`'s top by `len` over the room above it, which shrinks by
+    /// as much, down to zero; answers the row as it was.
+    public(package) func raise_top(&var self, i: Int, len: UInt) -> GrantRow {
+        let old = self.rows[i]
+        self.rows[i].top = old.top + len
+        self.rows[i].room = if old.room > len { old.room - len } else { 0 }
+        self.changed()
+        old
+    }
+
+    /// Drop every row, answering how many there were. Their data stays in
+    /// place (`retired_region`).
+    public(package) func clear(&var self) -> Int {
+        let n = self.used
+        self.used = 0
+        self.changed()
+        n
+    }
+
+    /// The one hook every mutator ends in: the rows changed, so the
+    /// generation moves on and the executable summary is made again.
+    ///
+    /// The summary is a pass over every pair of rows, at most
+    /// `MAX_GRANT_ROWS` squared, and runs only when a row changes, which a
+    /// load, a map, an unmap, a grow and a teardown do.
+    func changed(&var self) {
+        self.map_gen = self.map_gen + 1
+        self.exec_alias = self.alias_exists()
+    }
+
+    /// Whether a row that permits execute grants a byte a row that neither
+    /// permits execute nor names a device also grants, comparing the bytes
+    /// each grants, saturating at the top of the address space as `executes`
+    /// does.
+    func alias_exists(&self) -> Bool {
+        var e: Int = 0
+        while e < self.used {
+            if (self.rows[e].perms & EXECUTE) != 0 {
+                let e_pa = self.rows[e].pa
+                let e_end = row_pa_end(&self.rows[e])
+                var r: Int = 0
+                while r < self.used {
+                    if (self.rows[r].perms & EXECUTE) == 0 && not self.rows[r].device {
+                        if self.rows[r].pa < e_end && e_pa < row_pa_end(&self.rows[r]) {
+                            return true
+                        }
+                    }
+                    r = r + 1
+                }
+            }
+            e = e + 1
+        }
+        false
+    }
+
+    // -------------------------------------------------------------------------
+    // Questions about the rows
+    // -------------------------------------------------------------------------
+
+    /// Does any row that permits execute grant a byte of the `bytes` bytes held
+    /// at physical `pa`? A range of no bytes asks about `pa` alone.
+    ///
+    /// Rows are compared by the bytes they grant (`row.pa` and the row's
+    /// length), not by the user addresses they occupy: on a translating tier
+    /// one allocation can be mapped at two addresses of one process, and a
+    /// writable view of bytes the process may fetch from at the other address
+    /// is memory it may execute. On the tiers that do not translate a row's two
+    /// halves are one number, so the comparison is the same there either way.
+    public(package) func executes(&self, pa: UInt, bytes: UInt) -> Bool {
+        var end = UInt.max
+        if bytes <= UInt.max - pa {
+            end = pa + bytes
+        }
+        var i: Int = 0
+        while i < self.used {
+            if (self.rows[i].perms & EXECUTE) != 0 {
+                let row_pa = self.rows[i].pa
+                let row_end = row_pa_end(&self.rows[i])
+                if pa < row_end && (row_pa <= pa || row_pa < end) {
+                    return true
+                }
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    /// Does a row that permits execute cover user address `va`? A thread's
+    /// entry must be such an address. No device row permits execute: an
+    /// image's device segment that asks for it is refused by `imgformat`'s
+    /// permission check, and a mapped `IoMemory` is installed read and write.
+    public(package) func executable_at(&self, va: UInt) -> Bool {
+        var i: Int = 0
+        while i < self.used {
+            if (self.rows[i].perms & EXECUTE) != 0 && va >= self.rows[i].base &&
+               va < self.rows[i].top {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    /// Does the user range `base..top` meet a row, whatever the row? A range
+    /// that only touches a row, ending where it begins or beginning where it
+    /// ends, does not meet it. Every row holds at least one byte.
+    public(package) func meets(&self, base: UInt, top: UInt) -> Bool {
+        var i: Int = 0
+        while i < self.used {
+            if base < self.rows[i].top && self.rows[i].base < top {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    /// The first address at or above `floor` where `len` bytes meet no row's
+    /// claim (its range and its room), every row's top rounded up to `grain`
+    /// as a candidate; device rows are stepped over, since they live in a
+    /// window of their own. At most `count + 1` passes, each of which moves the
+    /// candidate above one more row's claim or answers it. A length that would
+    /// run past the address space answers the candidate as it stands, for the
+    /// caller's window check to refuse.
+    public(package) func free_va(&self, floor: UInt, len: UInt, grain: UInt) -> UInt {
+        var va = floor
+        var pass: Int = 0
+        while pass <= self.used {
+            if len > UInt.max - va {
+                return va
+            }
+            var bumped = false
+            var i: Int = 0
+            while i < self.used {
+                let claimed = self.rows[i].top + self.rows[i].room
+                if not self.rows[i].device && va < claimed &&
+                   self.rows[i].base < va + len {
+                    va = align_up(claimed, grain)
+                    bumped = true
+                }
+                i = i + 1
+            }
+            if not bumped {
+                return va
+            }
+            pass = pass + 1
+        }
+        va
+    }
+
+    // -------------------------------------------------------------------------
+    // Translation: the buffer rule
+    // -------------------------------------------------------------------------
+
+    /// The door's check of a buffer: `BadAlign` for one that is not aligned to
+    /// `align` bytes, `BadBuffer` for one the buffer rule refuses
+    /// (`buffer_row`), and otherwise the span of kernel memory the `bytes`
+    /// bytes at `va` are, for the direction `need` asks: `DEST`, `SOURCE` or
+    /// `SOURCE_DEST`.
+    ///
+    /// `align` is a power of two, the alignment the kernel needs of the
+    /// buffer; it defaults to the buffer rule's word, which every door asks
+    /// for today. The span records it, and a typed view of the span asks no
+    /// more of it (`KernelSpan.view`): an op that needs a wider view than a
+    /// word asks for that alignment here, so a misaligned buffer is the
+    /// process's `BadAlign` and never a misaligned access by the kernel.
+    ///
+    /// The span is made here and nowhere else from a user address, and it is
+    /// good until the syscall that asked ends (this module's header).
+    public(package) func checked(&self, va: UserAddr, bytes: UInt, need: UInt8,
+                                 align: UInt = sizeof<UInt>() as UInt) -> Result<KernelSpan, FaultReason> {
+        let at = va.raw
+        if (at & (align - 1)) != 0 {
+            return FaultReason.BadAlign
+        }
+        let i = self.buffer_row(at, bytes, need)
+        if i < 0 {
+            return FaultReason.BadBuffer
+        }
+        KernelSpan(addr: hal.phys_to_virt(self.rows[i].pa + (at - self.rows[i].base)),
+                   bytes: bytes, perms: need, align: align as UInt8, user: va,
+                   gen: self.map_gen)
+    }
+
+    /// Whether the `bytes` bytes at `va` are a buffer for the direction
+    /// `need`, asked with no alignment: the rule `checked` applies after its
+    /// alignment test, for a caller that only needs the answer (a stack top).
+    public(package) func is_buffer(&self, va: UInt, bytes: UInt, need: UInt8) -> Bool {
+        self.buffer_row(va, bytes, need) >= 0
+    }
+
+    /// The row the `bytes` bytes at user address `at` are a buffer in, for the
+    /// direction `need`, or -1 when they are no buffer: the buffer rule (spec
+    /// §2.2), and the only place it is decided.
+    ///
+    /// Any memory a row of the process grants is a buffer, whichever row it is
+    /// (a segment the loader recorded, copied or used in place, the stack
+    /// grant, or a row `map` installed), judged by the row and by nothing
+    /// else. The walk looks for a row that holds all `bytes` bytes at `at` and
+    /// grants every permission in `need`: `Read` for a source the kernel
+    /// reads, `Write` for a destination it writes, both for a word it does
+    /// both to. A row that does not grant it is not a candidate, so a result
+    /// is never written into memory no row of the process lets it write. No
+    /// two rows of a process meet (the loader refuses an image whose segments
+    /// do, and `meets` a mapping that would), so the row found is the one row
+    /// at those addresses, the one whose permissions the hardware applies to
+    /// the process's own accesses there.
+    ///
+    /// The whole range must lie in one row: a row is the largest span over
+    /// which the user-to-physical mapping is affine, so a range running out of
+    /// one row into the next, adjacent or not, is no buffer. A device row is
+    /// not a candidate: the kernel does not copy through a register window.
+    /// An address in no row is no buffer, because the process handed the
+    /// kernel an address it does not own.
+    ///
+    /// Memory the process may execute is not a buffer: if any row that permits
+    /// execute grants a byte of the range's bytes, the answer is no
+    /// (`executes`). The walk is asked only when the summary leaves it open,
+    /// and the answer is the same either way. When the row found permits
+    /// execute, the walk is asked, and finds that row. Otherwise, with
+    /// `exec_alias` false and some bytes asked for, no executable row's bytes
+    /// meet the found row's: the range's bytes `[pa, pa + bytes)` lie inside
+    /// the row's `[row.pa, row_pa_end)`, because `at >= base` and
+    /// `bytes <= top - at` (saturating at the top only widens the row's end),
+    /// so an executable row meeting the range would meet the row, which is the
+    /// pair the summary looks for. A range of no bytes asks the walk too.
+    ///
+    /// A row's bytes are where the kernel holds them (`row.pa`): for a segment
+    /// used in place, the image's own bytes, which on a board with two names
+    /// for flash is the data-window name.
+    func buffer_row(&self, at: UInt, bytes: UInt, need: UInt8) -> Int {
+        let n = self.used
+        var i: Int = 0
+        while i < n {
+            // Ordered so the subtraction cannot underflow: `top - at` is
+            // computed only once `at` is known to be inside the row.
+            if not self.rows[i].device && (self.rows[i].perms & need) == need &&
+               at >= self.rows[i].base && at < self.rows[i].top &&
+               bytes <= self.rows[i].top - at {
+                if (self.rows[i].perms & EXECUTE) != 0 || self.exec_alias ||
+                   bytes == 0 {
+                    if self.executes(self.rows[i].pa + (at - self.rows[i].base),
+                                     bytes) {
+                        return -1
+                    }
+                }
+                return i
+            }
+            i = i + 1
+        }
+        -1
+    }
+}
+
+/// The direction a destination is checked for: the kernel writes it.
+public(package) static DEST: UInt8 = SegFlag.Write as UInt8
+
+/// The direction a source is checked for: the kernel reads it.
+public(package) static SOURCE: UInt8 = SegFlag.Read as UInt8
+
+/// Both directions, for a word the kernel reads and then writes (a lock word,
+/// a pid cursor): the one row at those addresses must permit both, so one
+/// check answers what a destination's check and then a source's would.
+public(package) static SOURCE_DEST: UInt8 = (SegFlag.Read as UInt8) | (SegFlag.Write as UInt8)
+
+// =============================================================================
+// Spans
+// =============================================================================
+
+/// The bytes a translation answered, as the kernel reaches them: a kernel
+/// address, a length, the permissions the translation asked of the row
+/// (`SegFlag` bits: `Read` for a source, `Write` for a destination) and the
+/// alignment it asked of the address (`view`); and the user address the
+/// translation was made from and the record generation it was made at, which
+/// its stored form keeps (`held`).
+///
+/// Made only by `GrantRecord.checked` and `HeldSpan.current`, and good
+/// until the syscall that made it ends (this module's header). `NoCopy`, so
+/// nothing that a slab holds can hold one.
+public(package) struct KernelSpan {
+    private addr: UInt,
+    private bytes: UInt,
+    private perms: UInt8,
+    private align: UInt8,
+    private user: UserAddr,
+    private gen: UInt64,
+}
+
+extension KernelSpan: NoCopy {}
+
+extension KernelSpan {
+    /// How many bytes the span covers.
+    public(package) func length(&self) -> UInt { self.bytes }
+
+    /// The `bytes` bytes at `offset` into the span, which must lie inside it:
+    /// a part of what the translation passed, asked nothing more. Out of range
+    /// is the kernel's own error, since the caller chose both numbers.
+    public(package) func slice(&self, offset: UInt, bytes: UInt) -> KernelSpan {
+        if offset > self.bytes || bytes > self.bytes - offset {
+            fatal_kernel("a span sliced past its end", offset)
+        }
+        // The part is aligned to the lowest set bit of its offset, at most to
+        // the whole's alignment.
+        var align = self.align as UInt
+        if offset != 0 {
+            let low = offset & (0 &- offset)
+            if low < align {
+                align = low
+            }
+        }
+        KernelSpan(addr: self.addr + offset, bytes: bytes, perms: self.perms,
+                   align: align as UInt8, user: self.user.plus(offset),
+                   gen: self.gen)
+    }
+
+    /// The span in its stored form, for a thread about to park with it: the
+    /// generation it carries is the one its translation was made at, so a
+    /// held span answers its stored address only while no row has changed
+    /// since that translation, wherever in the op it is held.
+    public(package) func held(&self) -> HeldSpan {
+        HeldSpan(user: self.user, bytes: self.bytes, perms: self.perms,
+                 align: self.align, addr: self.addr, gen: self.gen)
+    }
+
+    /// The span's bytes as one `T`: the only typed view the kernel makes of a
+    /// process's memory. `T` must fit the span and ask no wider alignment than
+    /// the check gave it (`GrantRecord.checked`'s `align`); a view that would,
+    /// is the kernel's own error and stops the machine, since the op chose
+    /// both the type and the alignment it asked for. The span's alignment is
+    /// the check's, a runtime number, so the test is made here and not by the
+    /// compiler.
+    ///
+    /// A thread's section pair is the one view the kernel keeps past its op,
+    /// by a rule of its own: the scheduler reads it with no check because a
+    /// removal of its row unregisters it first
+    /// (`kcore.threads.section_unregister_in`).
+    public(package) func view<T>(&self) unsafe -> UnsafePointer<T> {
+        if (alignof<T>() as UInt) > (self.align as UInt) ||
+           (sizeof<T>() as UInt) > self.bytes {
+            fatal_kernel("a typed view wider than its span was checked for",
+                         self.user.raw)
+        }
+        self.addr as UnsafePointer<T>
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The copy doors: a buffer checked once, and copied through what the check
+// answered
+// -----------------------------------------------------------------------------
+//
+// Spec §2.1's Pipe `receive` copies a message body into the receiver's address
+// space, and its `send` copies one out of the sender's; `Timer.Arm` reads a
+// record because a nanosecond time is 64 bits and `arm`'s (first deadline,
+// interval) pair is four words on a 32-bit tier, which does not fit the three
+// argument registers (spec §5.7). Every such copy is two steps. The check
+// resolves the user address through the target process's own grant record
+// (`GrantRecord.checked`) and answers a `KernelSpan`, and the copy
+// (`copy_out`, `copy_in`, `swap_word`) goes through that span and
+// nothing else, so it reaches only bytes the check passed and does not depend
+// on which process's domain is installed. The writer may be a different thread
+// from the one that asked (a signaller waking a parked waiter).
+//
+// What a check refuses, each as a fault rather than a status because the
+// process could have checked it:
+//
+//   - an address that is not word-aligned (the kernel moves machine words; a
+//     misaligned store traps on some tiers and is merely wrong on others), the
+//     same rule in both directions, so a caller learns one alignment rule for
+//     kernel records;
+//   - a destination in no row of the process that permits write, a source in
+//     none that permits read, one that runs out of its row, one in a device
+//     row, and one in memory the process may execute (`GrantRecord.buffer_row`,
+//     which decides the buffer rule for both directions).
+//
+// A source needs read and not write: a process may hand the kernel a record
+// out of its own read-only data, or out of memory `map` installed read-only,
+// so demanding a writable source would refuse correct programs. The kernel
+// reads through a row only what the process could load through it itself.
+//
+// The check reports and its caller faults: ending a process is a scheduling
+// event, so the termination lives above the scheduler and these functions
+// answer with the `FaultReason`.
+//
+// A span is good for the syscall that made it (this module's header). An op
+// that parks and is answered at a later wake (`Waiter.Wait`, the fused pipe
+// call) keeps the span's stored form (`HeldSpan`) and asks it for its current
+// form at the wake (`HeldSpan.current`), before it spends anything: a buffer
+// that passed at the call can be gone by then, unmapped by a sibling thread or
+// by the launcher that installed it, and a refusal there ends the process
+// (`doom_process`), as the same refusal at the call would have.
+
+/// The span of no bytes, for a buffer of length zero, which is legal at any
+/// address and asks nothing of it (spec §2.2), translated for `perms`. A copy
+/// through it, or through a slice of it, moves nothing.
+public(package) func no_bytes(perms: UInt8) -> KernelSpan {
+    KernelSpan(addr: 0, bytes: 0, perms: perms, align: 0, user: NO_USER_ADDR,
+               gen: 0)
+}
+
+/// Copy the span's length from kernel memory at `src` into the process: the
+/// one door outward. The span's translation was the check, so nothing here can
+/// refuse; a span not translated for writing is the kernel's own error.
+///
+/// `gen_now` is the generation the span's grant record is at now
+/// (`GrantRecord.generation`), and a span made at another one stops the
+/// machine: a row of its record changed between the check and the copy. No op
+/// changes a process's rows between checking one of its buffers and copying
+/// through it, so a correct kernel never stops here; the compare is what makes
+/// that a check rather than an audit.
+public(package) func copy_out(to: &KernelSpan, src: UInt, gen_now: UInt64) unsafe {
+    if (to.perms & (SegFlag.Write as UInt8)) == 0 {
+        fatal_kernel("a copy out through a span not checked for writing",
+                     to.addr)
+    }
+    if to.gen != gen_now {
+        fatal_kernel("a copy out through a span its rows have changed under",
+                     to.user.raw)
+    }
+    copy_bytes(to.addr, src, to.bytes)
+}
+
+/// Copy the span's length out of the process into kernel memory at `dst`:
+/// the one door inward, `copy_out`'s mirror, `gen_now` as there.
+public(package) func copy_in(dst: UInt, from: &KernelSpan, gen_now: UInt64) unsafe {
+    if (from.perms & (SegFlag.Read as UInt8)) == 0 {
+        fatal_kernel("a copy in through a span not checked for reading",
+                     from.addr)
+    }
+    if from.gen != gen_now {
+        fatal_kernel("a copy in through a span its rows have changed under",
+                     from.user.raw)
+    }
+    copy_bytes(dst, from.addr, from.bytes)
+}
+
+/// Replace the machine word the span covers with `desired` when it holds
+/// `expected`, as one atomic compare-and-swap, and answer whether it did: the
+/// door outward for a word the process changes concurrently with its own
+/// atomics. The span is one word, checked for writing; `gen_now` as at
+/// `copy_out`.
+public(package) func swap_word(at: &KernelSpan, expected: UInt, desired: UInt,
+                               gen_now: UInt64) unsafe -> Bool {
+    if (at.perms & (SegFlag.Write as UInt8)) == 0 || at.bytes != word_bytes() {
+        fatal_kernel("a word swap through a span that is not one writable word",
+                     at.addr)
+    }
+    if at.gen != gen_now {
+        fatal_kernel("a word swap through a span its rows have changed under",
+                     at.user.raw)
+    }
+    let word = at.view<Atomic<Int>>()
+    word[0].compare_exchange(Int.from(truncating: expected),
+                             Int.from(truncating: desired)).is_ok()
+}
+
+// =============================================================================
+// Held spans
+// =============================================================================
+
+/// A span stored for a parked thread: the user address, length, direction and
+/// alignment it was asked for, the kernel address the translation answered
+/// and the record generation it answered at. It cannot be read or written
+/// through; `current` makes a span of it.
+public(package) struct HeldSpan {
+    private user: UserAddr,
+    private bytes: UInt,
+    private perms: UInt8,
+    private align: UInt8,
+    private addr: UInt,
+    private gen: UInt64,
+}
+
+/// No span: what a thread holds when it is not parked with a buffer, or has
+/// no wait word.
+public(package) static NO_HELD_SPAN: HeldSpan = HeldSpan(
+    user: UserAddr(raw: 0), bytes: 0, perms: 0, align: 0, addr: 0, gen: 0)
+
+extension HeldSpan {
+    /// Whether this is a span and not `NO_HELD_SPAN`: every translation asks
+    /// some permission.
+    public(package) func is_set(&self) -> Bool { self.perms != 0 }
+
+    /// The user address the span was translated from.
+    public(package) func user(&self) -> UserAddr { self.user }
+
+    /// The span as the process's rows stand now, in `grants`, the record of
+    /// the process the span was made for.
+    ///
+    /// While the record's generation is the one the span was made at, no row
+    /// has changed since (every change moves it on, and it never repeats), so
+    /// a translation made now would answer what the span holds, and it is
+    /// answered without one. Otherwise the user address is checked and
+    /// translated again, as the door at the call did, and a buffer whose row
+    /// has gone, or no longer grants the access, is that check's refusal.
+    public(package) func current(&self, grants: &GrantRecord) -> Result<KernelSpan, FaultReason> {
+        if self.gen == grants.map_gen {
+            return KernelSpan(addr: self.addr, bytes: self.bytes,
+                              perms: self.perms, align: self.align,
+                              user: self.user, gen: self.gen)
+        }
+        grants.checked(self.user, self.bytes, self.perms, self.align as UInt)
+    }
+}

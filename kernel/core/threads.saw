@@ -27,6 +27,7 @@ import kcore.cpu.{send_reschedule, this_core}
 import kcore.diag.{fatal_kernel}
 import kcore.mem.{align_up}
 import kcore.slab.{Slab}
+import kcore.span.{HeldSpan, NO_HELD_SPAN, NO_USER_ADDR, UserAddr}
 import kcore.pslot.{process_records, ProcessState}
 
 // =============================================================================
@@ -204,19 +205,20 @@ public(package) struct ThreadSlot {
     /// `public(package)`: the list a parked thread is on may be a Waiter's,
     /// which `waitables` owns.
     public(package) link: Int,
-    /// Where a parked thread wants its answer written: a user address,
-    /// validated by `copy_out_check` at the call. Validating at the call makes
-    /// a bad buffer terminate the process that supplied it while it is still
-    /// the running one; the wake asks again before it spends anything, because
-    /// a mapped row can be unmapped while the thread is parked.
-    /// `public(package)` because the wait side sets it, at the park.
+    /// Where a parked thread wants its answer written: the destination the
+    /// call checked, held (`kcore.span.HeldSpan`), or `NO_HELD_SPAN`.
+    /// Checking at the call makes a bad buffer terminate the process that
+    /// supplied it while it is still the running one; the wake asks the held
+    /// span for its current form before it spends anything, because a mapped
+    /// row can be unmapped while the thread is parked. `public(package)`
+    /// because the wait side sets it, at the park.
     ///
     /// Two parks use it, and it is one field because a thread is inside at most
     /// one syscall: a `Waiter.Wait` writes a wait record here, and a fused
     /// `PipeInlet.Call` writes the reply body here. Both are the buffer this
     /// park will answer into, and `call_pipe` / `call_claim` say which one it
     /// is.
-    public(package) wait_buf: UInt,
+    public(package) wait_buf: HeldSpan,
     /// The fused call's room park: which connection this thread is waiting for
     /// space on (slot + 1; 0 = it is not).
     ///
@@ -245,15 +247,15 @@ public(package) struct ThreadSlot {
     /// same word. The answer that ends the park spends the handle if the word
     /// still names the exchange; another thread may have released it.
     public(package) call_word: UInt,
-    /// The request body's address in the caller's memory, and its length; live
-    /// only while `call_pipe` is set.
+    /// The request's args record in the caller's memory, as the call checked
+    /// it, held; live only while `call_pipe` is set.
     ///
     /// A room-parked call has not staged anything yet, so the message is still
-    /// where the caller put it and the resume copies it then. The address went
-    /// through `copy_in_check` at the call, while the caller was running, and
-    /// the resume asks again for the reason `wait_buf` gives.
-    public(package) call_src: UInt,
-    public(package) call_len: UInt,
+    /// where the caller put it and the resume reads the record, and the body
+    /// it names, then. The record was checked as a source at the call, while
+    /// the caller was running, and the resume asks the held span for its
+    /// current form, for the reason `wait_buf` gives.
+    public(package) call_args: HeldSpan,
     /// The Interrupt (slot + 1; 0 = none) whose fire was delivered to this
     /// thread and has not yet been stamped: the thread is owed a latency
     /// reading, taken at its first return to user mode
@@ -267,8 +269,8 @@ public(package) struct ThreadSlot {
     /// The lock this thread is parked on (`LOCK_WAIT_OP`), as the user
     /// address of its word; it means nothing unless `lock_holder` is set. A
     /// thread parked on a lock is on no list: the wake that answers it scans
-    /// for this address.
-    public(package) lock_at: UInt,
+    /// for this address. It is a name to match, never translated.
+    public(package) lock_at: UserAddr,
     /// The thread the lock's word named at the park (slot + 1; 0 =
     /// parked on no lock): the holder this thread raises for as long as it
     /// is parked there. A hand-off moves the waiters that stay parked to the
@@ -278,10 +280,12 @@ public(package) struct ThreadSlot {
     /// park; it means nothing unless `lock_holder` is set. Of the waiters a
     /// hand-off could choose at one level, the lowest has waited longest.
     public(package) lock_seq: UInt64,
-    /// The user address of the thread's wait word (spec §7), the doubleword
-    /// `WAIT_WORD_OP` registered, or 0 when none is: a thread with none parks
-    /// plain. The kernel reads the word once per op, at the op's first park.
-    public(package) wait_word: UInt,
+    /// The thread's wait word (spec §7), the doubleword `WAIT_WORD_OP`
+    /// registered, as the registration checked it as a source, held; or
+    /// `NO_HELD_SPAN` when none is: a thread with none parks plain. The kernel
+    /// reads the word once per op, at the op's first park, through the held
+    /// span's current form.
+    public(package) wait_word: HeldSpan,
     /// Whether a Monotonic Clock came with that registration. Only then may
     /// the word hold a finite deadline, which is a reading of the clock; the
     /// right was checked at the registration, so a park asks nothing more.
@@ -299,7 +303,7 @@ public(package) struct ThreadSlot {
     public(package) section_at: UInt,
     /// The pair's user address, which a row's removal is matched against;
     /// it means nothing unless `section_at` is set.
-    public(package) section_va: UInt,
+    public(package) section_va: UserAddr,
     /// Whether the thread's current park can end early, at its deadline or at
     /// a wake. It means something only while the thread is `Blocked`:
     /// `ready_push`, which every wake goes through, clears it, so a park that
@@ -376,14 +380,13 @@ extension ThreadTable {
 unsafe static var THREADS: ThreadTable = ThreadTable(slab: Slab<ThreadSlot, MAX_THREADS>(
     inline: [ThreadSlot(state: ThreadState.Free, level: 0, base_level: 0,
                         core: 0, process: 0, exit_code: 0, joiners: 0, link: 0,
-                        wait_buf: 0, call_pipe: 0, call_claim: 0,
-                        call_word: 0, call_src: 0, call_len: 0, latency_irq: 0,
-                        latency_from: 0,
-                        lock_at: 0, lock_holder: 0, lock_seq: 0, wait_word: 0,
-                        wait_clock: false, wake_latched: false,
-                        section_at: 0, section_va: 0,
-                        park_wakeable: false, park_deadline: UInt64.max,
-                        refs: 0, generation: 0,
+                        wait_buf: NO_HELD_SPAN, call_pipe: 0, call_claim: 0,
+                        call_word: 0, call_args: NO_HELD_SPAN, latency_irq: 0,
+                        latency_from: 0, lock_at: NO_USER_ADDR, lock_holder: 0,
+                        lock_seq: 0, wait_word: NO_HELD_SPAN, wait_clock: false,
+                        wake_latched: false, section_at: 0,
+                        section_va: NO_USER_ADDR, park_wakeable: false,
+                        park_deadline: UInt64.max, refs: 0, generation: 0,
                         kill_doom: 0, removal: 0); MAX_THREADS],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
@@ -819,9 +822,9 @@ public(package) func section_unregister_in(p: ProcessIndex, base: UInt,
     while i < threads().capacity() {
         borrow var thread = threads().at(i) {
             if (thread.section_at != 0 && thread.process == p
-                && thread.section_va >= base && thread.section_va < top) {
+                && thread.section_va.within(base, top)) {
                 thread.section_at = 0
-                thread.section_va = 0
+                thread.section_va = NO_USER_ADDR
             }
         }
         i = ThreadIndex(i + 1)
@@ -1044,18 +1047,18 @@ public(package) func free_thread_slot(t: ThreadIndex) unsafe {
     borrow var thread = threads().at(t) {
         let next = ((thread.generation as UInt) + 1) % GENERATION_MODULUS
         thread = ThreadSlot(state: ThreadState.Free, level: 0, base_level: 0,
-                            core: 0, process: 0, exit_code: 0, joiners: 0, link: 0,
-                            wait_buf: 0, call_pipe: 0, call_claim: 0,
-                            call_word: 0, call_src: 0, call_len: 0,
-                            latency_irq: 0,
-                            latency_from: 0, lock_at: 0, lock_holder: 0,
-                            lock_seq: 0,
-                            wait_word: 0, wait_clock: false,
-                            wake_latched: false, section_at: 0, section_va: 0,
-                            park_wakeable: false,
+                            core: 0, process: 0, exit_code: 0, joiners: 0,
+                            link: 0, wait_buf: NO_HELD_SPAN, call_pipe: 0,
+                            call_claim: 0, call_word: 0,
+                            call_args: NO_HELD_SPAN, latency_irq: 0,
+                            latency_from: 0, lock_at: NO_USER_ADDR,
+                            lock_holder: 0, lock_seq: 0,
+                            wait_word: NO_HELD_SPAN, wait_clock: false,
+                            wake_latched: false, section_at: 0,
+                            section_va: NO_USER_ADDR, park_wakeable: false,
                             park_deadline: UInt64.max, refs: 0,
-                            generation: next as UInt32,
-                            kill_doom: 0, removal: 0)
+                            generation: next as UInt32, kill_doom: 0,
+                            removal: 0)
     }
 }
 

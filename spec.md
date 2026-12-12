@@ -795,10 +795,12 @@ a reply delivery carries, which is why there is one type and not two — and
   buffer the kernel may write (the buffer rule, below); one that is not
   terminates the process (§5.7's faults ruling — a process knows its own
   memory: the image it linked and the mappings it holds). A single kernel
-  funnel, `copy_out`, performs that check for everything that copies out,
-  §2.1's message body included; with its mirror `copy_in` it is the only
-  place the kernel dereferences a user address, which is what keeps a
-  per-address-space mapping switch a one-place change. A buffer that was
+  funnel performs that check for everything that copies out, §2.1's message
+  body included: the grant record's check, whose answer, a span of kernel
+  memory, is the only thing the copy door `copy_out` copies through. With its
+  mirror `copy_in` that door is the only place the kernel dereferences a user
+  address, which is what keeps a per-address-space mapping switch a one-place
+  change. A buffer that was
   valid when a call parked and is not when the answer arrives (a mapping
   unmapped in between, or replaced by one that does not permit the access)
   ends its process as a bad buffer does: the delivery asks again before it
@@ -812,15 +814,20 @@ a reply delivery carries, which is why there is one type and not two — and
   permits execute (any such row covering a byte refuses the range; the buffer
   rule below says how rows are compared), never a device row. A refusal at any
   door, early or late, is that process's fault and ends that process, never the
-  machine. Nothing the kernel learns about a process's memory outlives a point
-  where another thread can run: a parked call keeps its buffer's user address
-  and never a translation of it, and the late door translates it again at the
-  wake, so a row unmapped and another mapped at the same addresses meanwhile (on
-  arm64 a new mapping can be placed at an address an unmap freed, §2.5) is
-  judged as the row it then is, for the permission the door needs: a row that
-  grants it is used, as any buffer is, and one that does not ends the process.
-  That is the program's error, and the kernel still writes only where the
-  process may write at that moment. Bytes another process can also reach (an
+  machine. Nothing the kernel learns about a process's memory is used past a
+  point where another thread can run unless it is known to be current: a
+  parked call keeps its buffer's user address, and the translation the call's
+  check made only beside the process's map generation at that check, a count
+  that every change to the process's rows moves on and that nothing sets back,
+  a reused body's included. The late door uses the kept translation only while
+  the generation is the one it was made at, when no row has changed and a
+  translation made then would answer the same, and otherwise translates the
+  address again, so a row unmapped and another mapped at the same addresses
+  meanwhile (on arm64 a new mapping can be placed at an address an unmap freed,
+  §2.5) is judged as the row it then is, for the permission the door needs: a
+  row that grants it is used, as any buffer is, and one that does not ends the
+  process. That is the program's error, and the kernel still writes only where
+  the process may write at that moment. Bytes another process can also reach (an
   allocation mapped into both, §2.5) may be rewritten at any moment, during a
   call that names them included, and nothing the kernel decides depends on
   them staying still: a record the kernel reads out of a process is copied
@@ -839,9 +846,10 @@ a reply delivery carries, which is why there is one type and not two — and
   a map. An op that changes a row in place (`Grow`, which raises its top, and
   any future one, its permissions, say) must be, to every door, an unmap
   followed by a map: the grant record and the hardware change together with no
-  preemption point between, nothing caches a row's permission or translation
-  across a switch point, and the next door to look, late doors included,
-  judges the new row.
+  preemption point between, the change moves the process's map generation on,
+  nothing uses a row's permission or translation kept across a switch point
+  without finding that generation unchanged, and the next door to look, late
+  doors included, judges the new row.
 - **`write_result` is the only function that writes an answer into a frame** —
   its callers are `ktrap` for an op that answered at once and the wake paths
   that answer a parked thread — which is what makes "exactly one write per
@@ -3996,8 +4004,9 @@ exports, that is missing.
 `copy_out` (§2.2 — the wait record and every answer wider than the registers,
 including the boot-set record) and its mirror `copy_in` (`Timer.Arm` and the
 message records) are the only code in the kernel that dereferences a user
-address. Each validates alignment and containment and terminates the process on
-a violation, on the faults ruling above; the asymmetry between what the two
+address, and each copies only through a span the grant record's check answered.
+The check validates alignment and containment and terminates the process on a
+violation, on the faults ruling above; the asymmetry between what the two
 doors accept is deliberate and is stated at §2.2. That keeps "where does the
 kernel read user memory" a two-site audit rather than a property of the whole
 dispatch table, and keeps a per-address-space mapping switch a one-place change.
@@ -4067,13 +4076,13 @@ copy-out record:
   buffer. `ReplyWait`'s record contains the send record it shares with `Reply`,
   because the fused op is the composition and its arguments are the composed
   ones: one layout, declared once, read at two arities.
-- **The copy-in funnel has an early-check twin.** A `Call` that meets a full
-  ring parks with its message still in the caller's memory, so the copy
-  happens at the resume, in whichever context freed the slot. So
-  `copy_in_check` validates at the call, while the caller is still the running
-  process and a refusal can still terminate it, and the resume asks it again
-  (§2.2), since a mapped row can go while the caller is parked. The audit
-  stays two sites: it is the same door, asked its question a moment earlier.
+- **The copy-in funnel checks early.** A `Call` that meets a full ring parks
+  with its message still in the caller's memory, so the copy happens at the
+  resume, in whichever context freed the slot. So the record is checked at the
+  call, while the caller is still the running process and a refusal can still
+  terminate it, and the resume asks the late door (§2.2), since a mapped row
+  can go while the caller is parked. The audit stays two sites: it is the same
+  door, asked its question a moment earlier.
 - **Validation happens before anything is unbound.** A send's handle words are
   resolved, checked for `Transfer`, and checked against the kinds a message may
   carry, all before the ring slot is touched — and the unbinds that take the

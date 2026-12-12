@@ -1,0 +1,102 @@
+//! The server of the IPC scan variants: the IPC profile's server, which holds
+//! `scanpad.PAD_HANDLES` extra live handles while it serves, so the handle
+//! table's lowest free slot lies past them and a take's table walks are as long
+//! as a process with that many handles has.
+//!
+//! It answers each request at once with the cycle counter read at three points
+//! of its own trip, and ends when its last client is gone.
+//!
+//! It is the shape a driver's loop has: a Waiter with the outlet attached, a
+//! wait, a take, a reply. So a round trip is four traps, the client's call and
+//! the server's take, reply and next wait, and the table the kernel prints
+//! holds all four.
+
+import sos.{System, Process, Waiter, PipeOutlet, BootSet, SosStatus,
+            PIPE_BODY_BYTES}
+import ipcprofkit.{cycles, put_word, REPLY_LEN, KEY_OUTLET}
+import scanpad.{PAD_HANDLES}
+
+/// The tag its declaration gives its connection (`process.toml`).
+static TAG_SERVE: UInt = 2
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// Serve until the last client is gone, then end the process.
+func serve(proc: &Process, waiter: &Waiter, outlet: &PipeOutlet) {
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    while true {
+        let ready = try waiter.wait() catch {
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        let woke = cycles()
+        let _ = move ready
+        let (msg, request) = try outlet.take() catch {
+            if error == SosStatus.PeerClosed {
+                break
+            }
+            if error == SosStatus.WouldBlock {
+                continue
+            }
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+        let took = cycles()
+        let _ = move msg
+        put_word(&var body, 0, woke)
+        put_word(&var body, 4, took)
+        put_word(&var body, 8, cycles())
+        try (move request).reply(body: &body, len: REPLY_LEN) catch {
+            let _ = proc.exit(EXIT_FAILED)
+            return
+        }
+    }
+    let _ = proc.exit(EXIT_OK)
+}
+
+/// Mint `left` sibling Process handles, each held in its own frame, and then
+/// serve. A sibling takes the lowest free slot, so the pad fills the holes the
+/// boot records left before it reaches the table's end.
+func hold(left: Int, proc: &Process, waiter: &Waiter, outlet: &PipeOutlet) {
+    if left == 0 {
+        serve(&proc, &waiter, &outlet)
+        return
+    }
+    let pad = try proc.mint() catch {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let held = move pad
+    hold(left - 1, &proc, &waiter, &outlet)
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    var set = try BootSet(process: &proc) catch {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    guard var record = set.take(TAG_SERVE) else {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    guard let outlet = record.take_outlet() else {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let waiter = try proc.waiter_create() catch {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    try waiter.add(outlet: &outlet, key: KEY_OUTLET) catch {
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    hold(PAD_HANDLES, &proc, &waiter, &outlet)
+}

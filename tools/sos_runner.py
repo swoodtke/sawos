@@ -3204,6 +3204,15 @@ def expectations(arch):
                        else "the read-execute map refused, taken"),
         "late_rx_rw": ("BadBuffer" if arch.get("map_places")
                        else "the read-write map refused, BadBuffer"),
+        # How a parked wait whose record a second view makes executable ends
+        # (`late_door_buffer_gone`): where a mapping has an address of its
+        # own the view is added, or grown over the record, and the wake ends
+        # the child; where a mapping takes its memory's own address the
+        # second view is refused.
+        "late_alias_map": ("BadBuffer" if arch.get("map_places")
+                           else "the read-execute map refused, delivered"),
+        "late_alias_grow": ("BadBuffer" if arch.get("map_places")
+                            else "the read-write map refused"),
         # Whether a pool case read an allocation's place from its mapping's
         # address: where a mapping's address is its memory's own the case
         # reads it and answers `yes`, and where a mapping has an address of
@@ -19625,6 +19634,10 @@ TEST_CASES = [
                        "{late_rw_rx}",
                        "SOS latedoor: exec row, record, rx then rw: "
                        "{late_rx_rw}",
+                       "SOS latedoor: wait record, made executable by a map "
+                       "while parked: {late_alias_map}",
+                       "SOS latedoor: wait record, made executable by a grow "
+                       "while parked: {late_alias_grow}",
                        "SOS latedoor: wait record gone, door reached from an "
                        "interrupt: BadBuffer",
                        "SOS latedoor: shared waiter, A's record first: both "
@@ -34354,6 +34367,60 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "expect_out": ["{banner}",
                            "SOS sysprof: calls=",
                            "SOS sysstages: records=",
+                           halt_pass],
+            "expect_clean_exit": True,
+        },
+        {
+            # `ipc_profile`'s trips with the server holding 0 extra live
+            # handles (`tests/ipc-scan-server`), at the clock and flash keys
+            # the figures are the part's at and with the profile off, booted
+            # on the instruction-counted clock so a trace of one trip counts
+            # the same instructions on every run. The client's table is
+            # printed for a reader and nothing in it is asserted. Not on
+            # `S3_SMOKE`; `--case` boots it.
+            "name": "ipc_scan_0",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "ipc_scan_0_s3.toml"},
+            "clock": "pll240", "flash_key": "qio80",
+            "icount": True,
+            "expect_out": ["{banner}",
+                           "SOS ipcprof: calls=",
+                           halt_pass],
+            "expect_clean_exit": True,
+        },
+        {
+            # `ipc_profile`'s trips with the server holding 8 extra live
+            # handles (`tests/ipc-scan-server`), at the clock and flash keys
+            # the figures are the part's at and with the profile off, booted
+            # on the instruction-counted clock so a trace of one trip counts
+            # the same instructions on every run. The client's table is
+            # printed for a reader and nothing in it is asserted. Not on
+            # `S3_SMOKE`; `--case` boots it.
+            "name": "ipc_scan_8",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "ipc_scan_8_s3.toml"},
+            "clock": "pll240", "flash_key": "qio80",
+            "icount": True,
+            "expect_out": ["{banner}",
+                           "SOS ipcprof: calls=",
+                           halt_pass],
+            "expect_clean_exit": True,
+        },
+        {
+            # `ipc_profile`'s trips with the server holding 20 extra live
+            # handles (`tests/ipc-scan-server`), at the clock and flash keys
+            # the figures are the part's at and with the profile off, booted
+            # on the instruction-counted clock so a trace of one trip counts
+            # the same instructions on every run. The client's table is
+            # printed for a reader and nothing in it is asserted. Not on
+            # `S3_SMOKE`; `--case` boots it.
+            "name": "ipc_scan_20",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {arch["name"]: "ipc_scan_20_s3.toml"},
+            "clock": "pll240", "flash_key": "qio80",
+            "icount": True,
+            "expect_out": ["{banner}",
+                           "SOS ipcprof: calls=",
                            halt_pass],
             "expect_clean_exit": True,
         },

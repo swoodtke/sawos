@@ -72,6 +72,7 @@
 
 import hal
 import kcore.cpu.{this_core}
+import imgformat.{SegFlag}
 import sosabi.{EventMode, FaultReason, NO_HANDLE, CALL_NOT_STAGED, ObjType,
                OutletLevel,
                PIPE_BODY_BYTES, QuotaKind,
@@ -83,18 +84,18 @@ import sosabi.{EventMode, FaultReason, NO_HANDLE, CALL_NOT_STAGED, ObjType,
                rights_allow_transfer,
                pipe_msg_record_bytes, wait_meta_end_bytes, wait_prefix_bytes,
                wait_record_bytes}
-import kcore.limits.{AttachmentIndex, EventIndex, ExchangeIndex,
+import kcore.limits.{AttachmentIndex, BodyIndex, EventIndex, ExchangeIndex,
                      InterruptIndex, IoMemoryIndex, MAX_IOMEMORIES,
                      MAX_MEMORIES, MappingIndex, MemoryIndex, NO_EXCHANGE,
                      NO_PROCESS, NO_THREAD, PIPE_INFLIGHT, PipeIndex,
                      ProcessIndex, ThreadIndex, TimerIndex, WaiterIndex}
-import kcore.diag.{ExitCode, fatal, fatal_kernel}
+import kcore.diag.{fatal_kernel}
 import kcore.result.{op_ok, op_status, op_status_value, op_value,
                      write_result}
 import kcore.threads.{current_thread, NEED_RESCHED, threads, ThreadState,
                       a_thread_is_running, frame_slot, free_thread_slot,
                       lock_recompute, ready_above, ready_push, unjoin_thread}
-import kcore.pslot.{HandleEntry, process_records}
+import kcore.pslot.{HandleEntry, body_of, process_records, processes}
 import kcore.objects.{
     ExchangeState,
     StagedRef,
@@ -162,8 +163,9 @@ import kcore.waitables.{
     waitable_ready,
     waiters,
 }
-import kcore.process.{copy_in, copy_in_check, copy_out, copy_out_check,
-                      doom_process, reclaim_process_record}
+import kcore.process.{doom_process, generation_of, reclaim_process_record}
+import kcore.span.{KernelSpan, NO_HELD_SPAN, NO_USER_ADDR, SOURCE, UserAddr,
+                   copy_in, copy_out, no_bytes}
 
 /// Something now names object `slot` of kind `kind`.
 ///
@@ -634,7 +636,7 @@ public(package) func revoke_blocked(w: WaiterIndex) unsafe {
         // moment it changes lists.
         cur = borrow var thread = threads().at(slot) {
             let link = thread.link
-            thread.wait_buf = 0
+            thread.wait_buf = NO_HELD_SPAN
             link
         }
         write_result(frame_slot(slot), op_status(SosStatus.Revoked))
@@ -682,7 +684,7 @@ public(package) func end_park(t: ThreadIndex, status: SosStatus) unsafe {
     let (holder, room, claim, word) = borrow var thread = threads().at(t) {
         let found = (thread.lock_holder, thread.call_pipe, thread.call_claim,
                      thread.call_word)
-        thread.lock_at = 0
+        thread.lock_at = NO_USER_ADDR
         thread.lock_holder = 0
         found
     }
@@ -691,7 +693,7 @@ public(package) func end_park(t: ThreadIndex, status: SosStatus) unsafe {
         value = word
         clear_pending_call(t)
     } else {
-        threads().at(t).wait_buf = 0
+        threads().at(t).wait_buf = NO_HELD_SPAN
         if holder == 0 && not unblock_thread(t) {
             let _ = unjoin_thread(t)
         }
@@ -911,8 +913,8 @@ public(package) func free_object(kind: ObjType, slot: Int) {
             // No quota is credited because the mapping quota counts the row
             // (see `QuotaKind.Mapping`). The charge follows the row: `Unmap`
             // credits it, the target's teardown zeroes it, and a leaked row
-            // stays charged while installed. That keeps `quota_used` and
-            // `grant_count` in step and `install_row`'s `fatal` unreachable.
+            // stays charged while installed. That keeps `quota_used` and the
+            // row count in step and `install_row`'s `fatal` unreachable.
             mappings().at(MappingIndex(slot)) = MappingSlot(
                 state: SlotState.Free, process: 0, target: 0, row: NO_ROW,
                 refs: 0)
@@ -1573,13 +1575,11 @@ static_assert(sizeof<WaitPrefix>() == sizeof<WaitBuffer>() - PIPE_BODY_BYTES,
 
 /// Build one and hand it to a process. The only producer of the wire form.
 ///
-/// A refused destination here is a kernel bug, not a process error, so it stops
-/// the machine rather than terminating anybody. The caller has asked
-/// `copy_out_check` about the whole record, `wait_record_bytes()`, in the same
-/// step and no user code has run since: a delivery to a thread that parked
-/// asks at the wake (`wake_one_waiter`), and one to the running thread follows
-/// the check `Waiter.Wait` made at the call. Both copies lie inside the one
-/// checked range, since `meta.len` never exceeds `PIPE_BODY_BYTES`.
+/// `dst` is the whole record, `wait_record_bytes()`, as checked in the same
+/// step, with no user code run since: a delivery to a thread that parked
+/// takes the held span's current form at the wake (`wake_one_waiter`), and one
+/// to the running thread the span `Waiter.Wait` checked at the call. Both
+/// copies are slices of it, since `meta.len` never exceeds `PIPE_BODY_BYTES`.
 ///
 /// The copy is sized to the delivery, in two lengths. A delivery that is not a
 /// message writes `wait_meta_end_bytes()` and stops, which covers almost every
@@ -1588,26 +1588,21 @@ static_assert(sizeof<WaitPrefix>() == sizeof<WaitBuffer>() - PIPE_BODY_BYTES,
 /// one included, or the delivery-as-take) writes the handle words and the
 /// sender, whatever else it carries, and a message with data writes a body. The
 /// meta, inside the short length, tells a decode which happened.
-func deliver_wait_record(p: ProcessIndex, dst: UInt, rec: &var WaitPrefix,
-                         body_src: UInt, message: Bool) unsafe {
+func deliver_wait_record(dst: &KernelSpan, gen_now: UInt64,
+                         rec: &var WaitPrefix, body_src: UInt,
+                         message: Bool) unsafe {
     var bytes = wait_meta_end_bytes() as UInt
     if message {
         bytes = wait_prefix_bytes() as UInt
     }
-    if let why = copy_out(p, dst, ((&var rec) as UnsafePointer<WaitPrefix>) as UInt,
-                          bytes) {
-        fatal("wait record refused by the copy door", (why as UInt8) as UInt,
-              dst, p as UInt, ExitCode.ProcessFault)
-    }
+    copy_out(&dst.slice(0, bytes),
+             ((&var rec) as UnsafePointer<WaitPrefix>) as UInt, gen_now)
     // The second copy happens only for a message with data, straight out of the
     // ring slot that holds the bytes, so a reply never transits a kernel
     // buffer.
     if rec.meta.len != 0 {
-        if let why = copy_out(p, dst + (wait_prefix_bytes() as UInt), body_src,
-                              rec.meta.len as UInt) {
-            fatal("wait record body refused by the copy door",
-                  (why as UInt8) as UInt, dst, p as UInt, ExitCode.ProcessFault)
-        }
+        copy_out(&dst.slice(wait_prefix_bytes() as UInt, rec.meta.len as UInt),
+                 body_src, gen_now)
     }
 }
 
@@ -1704,7 +1699,9 @@ func reply_carries_handles(kind: WaitableKind, answer: &WaitAnswer) -> Bool {
 /// written `Ok`, and a waiter that frees a slot and waits again gets the same
 /// message. This has `revoke_blocked`'s shape: a delivered wake with a
 /// distinguishable status and no record.
-public(package) func deliver_attachment(p: ProcessIndex, t: ThreadIndex, dst: UInt,
+public(package) func deliver_attachment(p: ProcessIndex, b: BodyIndex,
+                                        t: ThreadIndex,
+                                        dst: &KernelSpan,
                                         a: AttachmentIndex) -> SosStatus {
     let (kind, target, key, waiter, owns, oneshot) = borrow var att = attachments().at(a) {
         (att.kind, att.target, att.key, WaiterIndex(att.waiter), att.owns,
@@ -1713,7 +1710,7 @@ public(package) func deliver_attachment(p: ProcessIndex, t: ThreadIndex, dst: UI
     let ends = oneshot || delivery_consumes(kind)
 
     if outlet_take_delivery(kind, target, owns) {
-        return deliver_take(p, dst, key, waiter, a, PipeIndex(target), ends)
+        return deliver_take(p, b, &dst, key, waiter, a, PipeIndex(target), ends)
     }
 
     let answer = waitable_answer(kind, target)
@@ -1745,7 +1742,8 @@ public(package) func deliver_attachment(p: ProcessIndex, t: ThreadIndex, dst: UI
         }
     }
 
-    deliver_wait_record(p, dst, &var rec, answer.body_src, message)
+    deliver_wait_record(&dst, generation_of(b), &var rec, answer.body_src,
+                        message)
     waitable_consume(kind, target)
 
     if ends {
@@ -1801,7 +1799,8 @@ func mark_interrupt_latency(kind: WaitableKind, target: Int, t: ThreadIndex) {
 /// The staged message leaves the list and stays in the ring, as with a `Take`:
 /// the exchange is `Taken`, its slot is held by the obligation just minted, and
 /// the reply travels back through the same slot.
-func deliver_take(p: ProcessIndex, dst: UInt, key: UInt, waiter: WaiterIndex,
+func deliver_take(p: ProcessIndex, b: BodyIndex, dst: &KernelSpan, key: UInt,
+                  waiter: WaiterIndex,
                   a: AttachmentIndex, c: PipeIndex,
                   ends: Bool) -> SosStatus {
     let x = stage_peek(c)
@@ -1839,7 +1838,8 @@ func deliver_take(p: ProcessIndex, dst: UInt, key: UInt, waiter: WaiterIndex,
         rec.handles[WAIT_MSG_SLOT_0 + i] = moved.words[i]
         i = i + 1
     }
-    deliver_wait_record(p, dst, &var rec, exchange_body_addr(x), true)
+    deliver_wait_record(&dst, generation_of(b), &var rec, exchange_body_addr(x),
+                        true)
 
     // Consumed by delivery, and only after the copy succeeded (`pipe_take`'s
     // ordering), which makes "a staged message is handed over exactly once"
@@ -1878,17 +1878,17 @@ func deliver_take(p: ProcessIndex, dst: UInt, key: UInt, waiter: WaiterIndex,
 /// explicitly and reaches its memory through the linear map, so the write does
 /// not depend on which process's mappings are active when it runs.
 ///
-/// The buffer was checked at the `Wait`, and it is checked again here, because
-/// the row it lay in can go while the thread is parked (an unmap, by a sibling
-/// or by the launcher that mapped it). A thread whose
-/// buffer is gone is answered as a death would answer it: it leaves the list
-/// and nothing is delivered or spent, the readiness stays for the next parked
-/// thread, and its process is owed `BadBuffer` (`doom_process`), which the
-/// scheduler delivers at its next switch point. A thread of a process that is
-/// already owed a fault is passed over the same way, whatever its own buffer
-/// says, since the process is about to end and could not use the delivery. The
-/// walk goes on to the next thread, so a wake is never lost to a thread that
-/// will not live to use it.
+/// The buffer was checked at the `Wait`, and its held span is asked for its
+/// current form here (`HeldSpan.current`), because the row it lay in can go
+/// while the thread is parked (an unmap, by a sibling or by the launcher that
+/// mapped it). A thread whose buffer is gone is answered as a death would
+/// answer it: it leaves the list and nothing is delivered or spent, the
+/// readiness stays for the next parked thread, and its process is owed
+/// `BadBuffer` (`doom_process`), which the scheduler delivers at its next
+/// switch point. A thread of a process that is already owed a fault is passed
+/// over the same way, whatever its own buffer says, since the process is about
+/// to end and could not use the delivery. The walk goes on to the next thread,
+/// so a wake is never lost to a thread that will not live to use it.
 ///
 /// The thread leaves the blocked list before the delivery, so cascades from the
 /// delivery (which can free objects and whole connections) cannot reach a walk
@@ -1902,14 +1902,15 @@ public(package) func wake_one_waiter(w: WaiterIndex,
             thread.link = 0
             let p = ProcessIndex(thread.process)
             let dst = thread.wait_buf
-            thread.wait_buf = 0
+            thread.wait_buf = NO_HELD_SPAN
             (p, dst)
         }
         if process_records().at(p).doom.kind != 0 {
             continue
         }
-        if let why = copy_out_check(p, dst, wait_record_bytes() as UInt) {
-            doom_process(p, why)
+        let b = body_of(p)
+        let span = try dst.current(&processes().at(b).grants) catch {
+            doom_process(p, error)
             continue
         }
 
@@ -1918,7 +1919,7 @@ public(package) func wake_one_waiter(w: WaiterIndex,
         // status and an untouched buffer (`revoke_blocked`'s shape): the wake
         // is delivered either way, never a strand. The message stays staged
         // and its level raised, so waiting again is handed it.
-        let answered = deliver_attachment(p, slot, dst, a)
+        let answered = deliver_attachment(p, b, slot, &span, a)
         write_result(frame_slot(slot), op_status(answered))
         threads().at(slot).state = ThreadState.Runnable
         ready_push(slot)
@@ -2083,9 +2084,9 @@ func wake_call_reply(t: ThreadIndex, x: ExchangeIndex) unsafe {
         // buffers before it committed anything: a process whose buffer is gone
         // is being ended, so nothing is minted for it and no refusal status is
         // answered to a thread that will not run again.
-        let reply_bytes = pipe_msg_record_bytes() as UInt
-        if let why = copy_out_check(p, dst, reply_bytes) {
-            doom_process(p, why)
+        let b = body_of(p)
+        let span = try dst.current(&processes().at(b).grants) catch {
+            doom_process(p, error)
             waitable_consume(WaitableKind.PipeReply, x)
             clear_pending_call(t)
             if spent {
@@ -2117,20 +2118,14 @@ func wake_call_reply(t: ThreadIndex, x: ExchangeIndex) unsafe {
             let moved = mint_staged(x, p)
             var rec = msg_prefix(answer.body_len,
                                  exchanges().at(x).sender_pid, &moved)
-            if let why = copy_out(p, dst,
-                                  ((&var rec) as UnsafePointer<PipeMsgPrefix>) as UInt,
-                                  sizeof<PipeMsgPrefix>() as UInt) {
-                fatal("fused call reply refused by the copy door",
-                      (why as UInt8) as UInt, dst, p as UInt,
-                      ExitCode.ProcessFault)
-            }
+            let gen_now = generation_of(b)
+            copy_out(&span.slice(0, sizeof<PipeMsgPrefix>() as UInt),
+                     ((&var rec) as UnsafePointer<PipeMsgPrefix>) as UInt,
+                     gen_now)
             if answer.body_len != 0 {
-                if let why = copy_out(p, dst + (pipe_msg_body_offset() as UInt),
-                                      answer.body_src, answer.body_len) {
-                    fatal("fused call reply body refused by the copy door",
-                          (why as UInt8) as UInt, dst, p as UInt,
-                          ExitCode.ProcessFault)
-                }
+                copy_out(&span.slice(pipe_msg_body_offset() as UInt,
+                                     answer.body_len),
+                         answer.body_src, gen_now)
             }
             result = op_value(answer.body_len)
         }
@@ -2216,23 +2211,25 @@ public(package) func notify_room(c: PipeIndex) {
 /// and the carried handles still the caller's. That counts as the thread
 /// having stopped waiting, and the freed slot goes to the next waiter.
 func resume_call_room(t: ThreadIndex, c: PipeIndex) unsafe -> Bool {
-    let (p, src, wakeable) = borrow var thread = threads().at(t) {
-        (ProcessIndex(thread.process), thread.call_src,
+    let (p, held, wakeable) = borrow var thread = threads().at(t) {
+        (ProcessIndex(thread.process), thread.call_args,
          thread.park_wakeable)
     }
-    // The message is re-read out of its args record. `call_src` and `call_len`
-    // name the record, so the handle words and the body address come back
-    // together. The caller is blocked, so no thread of its own moves them, but
-    // a sibling may have written them since `pipe_call` looked, which is what
-    // the length check and `hold_staged` ask about below.
+    let b = body_of(p)
+    // The message is re-read out of its args record. `call_args` names the
+    // record, so the handle words and the body address come back together. The
+    // caller is blocked, so no thread of its own moves them, but a sibling may
+    // have written them since `pipe_call` looked, which is what the length
+    // check and `hold_staged` ask about below.
     var args = PipeSendRecord(body: 0, len: 0,
                               handles: [NO_HANDLE; PIPE_MSG_HANDLES])
     let args_at = ((&var args) as UnsafePointer<PipeSendRecord>) as UInt
-    if let why = copy_in(p, args_at, src, threads().at(t).call_len) {
-        doom_process(p, why)
+    let record = try held.current(&processes().at(b).grants) catch {
+        doom_process(p, error)
         clear_pending_call(t)
         return true
     }
+    copy_in(args_at, &record, generation_of(b))
     // The order `pipe_call` asks in: the record, its length, the body, and
     // only then the connection's state. The length is what sizes the body copy
     // below and the exchange's length field, both of which assume one slot's
@@ -2243,12 +2240,18 @@ func resume_call_room(t: ThreadIndex, c: PipeIndex) unsafe -> Bool {
         return true
     }
     let len = args.len
-    if len != 0 {
-        if let why = copy_in_check(p, args.body, len) {
-            doom_process(p, why)
+    // The body's span, when there is a body: a length of zero reads nothing
+    // and asks nothing of the address. The span is used below, after the
+    // connection's questions, none of which can change a row.
+    let body = if len != 0 {
+        try processes().at(b).grants.checked(
+            UserAddr(word: args.body), len, SOURCE) catch {
+            doom_process(p, error)
             clear_pending_call(t)
             return true
         }
+    } else {
+        no_bytes(SegFlag.Read as UInt8)
     }
     if pipes().at(c).outlet_refs == 0 {
         // Terminal, and the message was never staged: the carried handles are
@@ -2276,14 +2279,8 @@ func resume_call_room(t: ThreadIndex, c: PipeIndex) unsafe -> Bool {
         return true
     }
     let dst = threads().at(t).wait_buf
-    // The body was checked just above, in the same step: a refusal here is a
-    // kernel bug.
     if len != 0 {
-        if let why = copy_in(p, exchange_body_addr(x), args.body, len) {
-            fatal("parked call body refused by the copy door",
-                  (why as UInt8) as UInt, args.body, p as UInt,
-                  ExitCode.ProcessFault)
-        }
+        copy_in(exchange_body_addr(x), &body, generation_of(b))
     }
     var claim = NO_HANDLE
     if wakeable {

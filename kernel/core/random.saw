@@ -28,7 +28,10 @@ import sosrt.wipe.{wipe_bytes}
 import kcore.limits.{ProcessIndex}
 import kcore.diag.{console, console_line}
 import kcore.result.{SyscallResult, op_ok, op_status, op_value}
-import kcore.process.{copy_in, copy_in_check, copy_out, copy_out_check}
+import imgformat.{SegFlag}
+import kcore.pslot.{body_of, processes}
+import kcore.span.{DEST, SOURCE, UserAddr, copy_in, copy_out, no_bytes}
+import kcore.process.{generation_of}
 import kcore.sched.{fault_process}
 
 /// The most samples the boot's seed may take. A source that has not seeded
@@ -127,10 +130,13 @@ public func random_fill(p: ProcessIndex, address: UInt, len: UInt) unsafe -> Sys
     if len > (RANDOM_FILL_MAX as UInt) {
         fault_process(p, FaultReason.BadArg)
     }
-    if len > 0 {
-        if let why = copy_out_check(p, address, len) {
-            fault_process(p, why)
+    let dst = if len > 0 {
+        try processes().at(body_of(p)).grants.checked(
+            UserAddr(word: address), len, DEST) catch {
+            fault_process(p, error)
         }
+    } else {
+        no_bytes(SegFlag.Write as UInt8)
     }
     mix_one_sample()
     var buf: [UInt8; RANDOM_FILL_MAX] = [0; RANDOM_FILL_MAX]
@@ -140,12 +146,8 @@ public func random_fill(p: ProcessIndex, address: UInt, len: UInt) unsafe -> Sys
         return op_status(SosStatus.Unseeded)
     }
     if len > 0 {
-        if let why = copy_out(p, address,
-                              ((&var buf[0]) as UnsafePointer<UInt8>) as UInt,
-                              len) {
-            wipe_bytes(&var buf)
-            fault_process(p, why)
-        }
+        copy_out(&dst, ((&var buf[0]) as UnsafePointer<UInt8>) as UInt,
+                 generation_of(body_of(p)))
     }
     wipe_bytes(&var buf)
     op_value(len)
@@ -165,15 +167,13 @@ public func entropy_add(p: ProcessIndex, address: UInt, len: UInt,
     if len == 0 {
         return op_ok()
     }
-    if let why = copy_in_check(p, address, len) {
-        fault_process(p, why)
+    let src = try processes().at(body_of(p)).grants.checked(
+        UserAddr(word: address), len, SOURCE) catch {
+        fault_process(p, error)
     }
     var buf: [UInt8; ENTROPY_ADD_MAX] = [0; ENTROPY_ADD_MAX]
-    if let why = copy_in(p, ((&var buf[0]) as UnsafePointer<UInt8>) as UInt,
-                         address, len) {
-        wipe_bytes(&var buf)
-        fault_process(p, why)
-    }
+    copy_in(((&var buf[0]) as UnsafePointer<UInt8>) as UInt, &src,
+            generation_of(body_of(p)))
     let n = len as Int
     RNG.add(&buf[0..n], credit, hal.timer_now_ns())
     wipe_bytes(&var buf)

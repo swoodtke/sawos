@@ -22,6 +22,8 @@
 //   SOS latedoor: wait record unmapped by a sibling: the process ended with
 //                 BadBuffer
 //   SOS latedoor: wait record gone while idle: the process ended with BadBuffer
+//   SOS latedoor: wait record, made executable by a map while parked: ...
+//   SOS latedoor: wait record, made executable by a grow while parked: ...
 //   SOS latedoor: done
 //
 // Each trial is a different late door. The first two rows are the wait record:
@@ -35,6 +37,15 @@
 //
 // A ring is whole when it takes as many messages as a fresh one does: the
 // answer that found its buffer gone settled its exchange.
+//
+// Two trials make a parked thread's wait record executable rather than gone:
+// the record lies in a read-write view of the piece, and after the child has
+// parked root either maps the piece read-execute at another address, or grows
+// a read-execute view of the piece over the record's bytes. A row added or
+// raised changes what the record is, as a row removed does, so the wake ends
+// the child with `BadBuffer` and writes nothing into memory it may execute.
+// Where a mapping takes its memory's own address the second view would lie
+// over the first and is refused, and the trial says so instead.
 //
 // The trials after those map the piece into the child twice and call through
 // its read-write view (`exec_rows`: a row that permits execute over the same
@@ -73,7 +84,7 @@
 
 import sos.{System, Process, Memory, Pool, Mapping, Waiter, PipeInlet,
             PipeOutlet, PipeInletRight, ClockType, MapAccess, SosStatus,
-            SystemRight, PIPE_BODY_BYTES}
+            SystemRight, AllocateFrom, PIPE_BODY_BYTES}
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
@@ -147,6 +158,17 @@ static TAKEN: UInt = 65543
 static_assert((1 * 65536) + 7 == 65543,
               "an exit word is Exited in the high bits, then the code")
 
+/// The status word of a child whose wait was delivered: it exits with 99,
+/// `Exited` in the high half.
+static SURVIVED: UInt = 65635
+
+static_assert((1 * 65536) + 99 == 65635,
+              "an exit word is Exited in the high bits, then the code")
+
+/// What the piece is extended by, and the read-execute view grown by, in the
+/// grow trial: one page, a whole grain on every profile.
+static GROW_LEN: UInt = 0x1000
+
 /// What a mapping of the piece allows, and `NO_ACCESS` for "no second one".
 static RX: UInt32 = MapAccess.Read | MapAccess.Execute
 static NO_ACCESS: UInt32 = 0
@@ -196,6 +218,8 @@ func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
     try idle_door(&system, &proc, &image, &pool)
     try exec_rows(&system, &proc, &image, &pool, ROLE_SEND_AT, "send body")
     try exec_rows(&system, &proc, &image, &pool, ROLE_CREATE_AT, "record")
+    try alias_map_door(&system, &proc, &image, &pool)
+    try alias_grow_door(&system, &proc, &image, &pool)
     try interrupted_door(&system, &proc, &image, &pool)
     try shared_door(&system, &proc, &image, &pool, &image_b, &pool_b, true)
     try shared_door(&system, &proc, &image, &pool, &image_b, &pool_b, false)
@@ -578,6 +602,105 @@ func exec_trial(system: &System, proc: &Process, image: &Memory, pool: &Pool,
         try ended_with(&proc, &child, want)
     }
     return refused
+}
+
+/// A thread parked in `Waiter.Wait` with its record in a read-write view of
+/// the piece, and root maps the piece into the child again, read-execute, at
+/// an address of its own before the readiness arrives: the record is now
+/// memory the child may execute, and the wake must end the child with
+/// `BadBuffer` and write nothing there. Where the second map is refused, the
+/// record is what it was and the delivery is made.
+func alias_map_door(system: &System, proc: &Process, image: &Memory,
+                    pool: &Pool) -> Result<Void, SosStatus> {
+    let parts = try region(&system, &image, &pool)
+    let (child, hole) = move parts
+    let mapping = try child.map(memory: &hole, access: RW)
+    let at = try mapping.base()
+    try brief(&system, &proc, &child, ROLE_WAIT, at)
+    let ev = try proc.event_create()
+    let waiter = try proc.waiter_create()
+    try waiter.add(event: &ev, key: KEY_EVENT)
+    try child.give(waiter: move waiter, tag: TAG_WAITER) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try start_and_park(&proc, &child)
+
+    var refused = false
+    match child.map(memory: &hole, access: RX) {
+        case Ok(view) -> { let _ = move view },
+        case Err(why) -> {
+            match why {
+                case NoResource -> { refused = true },
+                case _ -> { return why },
+            }
+        },
+    }
+    try ev.signal(bits: SIGNAL_BITS)
+    if refused {
+        try ended_with(&proc, &child, SURVIVED)
+        print("SOS latedoor: wait record, made executable by a {} while parked: {}
+",
+              "map", "the read-execute map refused, delivered")
+    } else {
+        try ended_bad_buffer(&proc, &child)
+        say("wait record, made executable by a map while parked: BadBuffer")
+    }
+    return
+}
+
+/// A thread parked in `Waiter.Wait` with its record in a read-write view of
+/// the piece's third page, beside a read-execute view of its first two, and
+/// root grows the read-execute view over the third page before the readiness
+/// arrives: the grow is a row raised over the record's bytes, and the wake
+/// must end the child with `BadBuffer`. The piece is extended by the third
+/// page before the read-write view is made, so that view holds it from the
+/// start; it is cut from the pool's front, the allocation that may extend.
+/// Where a mapping takes its memory's own address the read-write view
+/// would lie over the read-execute one and is refused, and no child runs.
+func alias_grow_door(system: &System, proc: &Process, image: &Memory,
+                     pool: &Pool) -> Result<Void, SosStatus> {
+    // `region`'s pieces, but the piece cut from the pool's front, which is the
+    // allocation that carries `MemoryRight.Extend`.
+    let dst = try pool.allocate(len: DEST_LEN)
+    let child = try system.process_create(image: &image, memory: &dst)
+    let hole = try pool.allocate(len: HOLE_LEN, from: AllocateFrom.Front)
+    let _ = move dst
+    let code = try child.map(memory: &hole, access: RX, room: GROW_LEN)
+    try hole.extend(len: GROW_LEN)
+    let view = match child.map(memory: &hole, access: RW) {
+        case Ok(view) -> move view,
+        case Err(why) -> {
+            match why {
+                case NoResource -> {
+                    let _ = move child
+                    print("SOS latedoor: wait record, made executable by a {} while parked: {}
+",
+                          "grow", "the read-write map refused")
+                    return
+                },
+                case _ -> { return why },
+            }
+        },
+    }
+    let at = try view.base()
+    try brief(&system, &proc, &child, ROLE_WAIT, at + HOLE_LEN)
+    let ev = try proc.event_create()
+    let waiter = try proc.waiter_create()
+    try waiter.add(event: &ev, key: KEY_EVENT)
+    try child.give(waiter: move waiter, tag: TAG_WAITER) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try start_and_park(&proc, &child)
+
+    try code.grow(len: GROW_LEN)
+    try ev.signal(bits: SIGNAL_BITS)
+    try ended_bad_buffer(&proc, &child)
+    say("wait record, made executable by a grow while parked: BadBuffer")
+    return
 }
 
 /// `exec_trial` for one call, over the control and both orders of the two

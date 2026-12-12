@@ -101,8 +101,8 @@ extension LoadRegion {
     /// One affine map for the whole destination, so placement derives every
     /// segment's frames from its link address with one rule. (The copy funnels
     /// resolve a user address through the grant rows instead, in
-    /// `translate_user`, and refuse a range that crosses a row.) On the
-    /// identity tier `link_base == base`, so this is `va`.
+    /// `kcore.span.GrantRecord.translate`, and refuse a range that crosses a
+    /// row.) On the identity tier `link_base == base`, so this is `va`.
     public(package) func phys_of(&self, va: UInt) -> UInt {
         self.base + (va - self.link_base)
     }
@@ -597,12 +597,12 @@ func entry_is_executable(table: &ImageTable, entry: UInt) -> Bool {
 /// The copy goes through `kcore.preempt`'s strided movers (`long_copy`,
 /// `long_zero`), so the loop carries their preemption points, which is where
 /// the time is. The walk itself takes none. A delivery landing between two
-/// segments reads grant records only through the copy doors (`translate_user`),
-/// and the process being placed has no waiters yet, so it observes nothing in
-/// flight. A delivery can write, though: the record it hands a parked thread
-/// may land in the image's own memory, which is why the walk reads its
-/// segment records from `table`, the copy `validate_image` judged, and never
-/// from the image.
+/// segments reads grant records only through the copy doors
+/// (`GrantRecord.translate`), and the process being placed has no waiters yet,
+/// so it observes nothing in flight. A delivery can write, though: the record
+/// it hands a parked thread may land in the image's own memory, which is why
+/// the walk reads its segment records from `table`, the copy `validate_image`
+/// judged, and never from the image.
 ///
 /// A tick can fire mid-load in a harness kernel that arms one first
 /// (`tests/threads_timer.saw`), and that is legal: no thread is current, so the
@@ -664,7 +664,7 @@ public(package) func place_image(p: ProcessIndex, img_base: UInt, table: &ImageT
         // own address on every tier, so its row's two halves are one number (as
         // `hal.map_place` does for a mapped `IoMemory`).
         if seg.is_device_grant() {
-            record_grant(p, load_addr, top, load_addr, seg.flags, true,
+            record_grant(p, load_addr, top, load_addr, 0, seg.flags, true,
                          NO_MEMORY)
         } else if used_in_place(&seg, img_base) {
             // Nothing moves: the row names the image's own bytes, read where
@@ -672,7 +672,7 @@ public(package) func place_image(p: ProcessIndex, img_base: UInt, table: &ImageT
             // address, which `same_bytes` said names the same bytes.
             // `check_in_place` held the rounded grant inside the image.
             record_grant(p, load_addr, top, img_base + (seg.file_off as UInt),
-                         seg.flags, false, image)
+                         0, seg.flags, false, image)
         } else {
             // The segment loads at a frame and is mapped at its link address.
             // `load_addr` is what the linker wrote (a user address), and
@@ -690,7 +690,7 @@ public(package) func place_image(p: ProcessIndex, img_base: UInt, table: &ImageT
             // The sosimg flag bits are the protection vocabulary (`imgformat`
             // states the encoding; each HAL translates it), so a segment's
             // permissions become its grant with nothing in between.
-            record_grant(p, load_addr, top, load_pa, seg.flags, false,
+            record_grant(p, load_addr, top, load_pa, 0, seg.flags, false,
                          region)
         }
         s = s + 1
@@ -705,7 +705,7 @@ public(package) func place_image(p: ProcessIndex, img_base: UInt, table: &ImageT
     let gap = stack_guard_len()
     let usable = dest.stack_len - gap
     record_grant(p, dest.link_top() - usable, dest.link_top(),
-                 dest.top - usable,
+                 dest.top - usable, 0,
                  (SegFlag.Read as UInt8) | (SegFlag.Write as UInt8), false,
                  region)
     record_stack_guard(p, if gap == 0 { 0 } else { dest.link_top() - dest.stack_len })
@@ -713,7 +713,7 @@ public(package) func place_image(p: ProcessIndex, img_base: UInt, table: &ImageT
     // Every row so far is the image's, and no row is recorded before them.
     let b = body_of(p)
     borrow var body = processes().at(b) {
-        body.image_rows = body.grant_count
+        body.image_rows = body.grants.count()
     }
 
     // The word the stack's overflow would write first, where the kernel can

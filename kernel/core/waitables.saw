@@ -52,6 +52,7 @@ import kcore.objects.{
     pipes,
 }
 import kcore.threads.{NEED_RESCHED, threads, ThreadState}
+import kcore.span.{HeldSpan, NO_HELD_SPAN}
 import kcore.time.{catch_up_timer, saturating_add, timers}
 // Process is a waitable kind, so the per-kind matrix below reads the process
 // slot. `process` must not import this module.
@@ -1060,9 +1061,9 @@ public(package) func unblock_thread(t: ThreadIndex) -> Bool {
 }
 
 /// Park the running thread on `w`'s blocked list, remembering where its record
-/// goes. `dst` has already been through `copy_out_check`.
+/// goes: `dst`, the destination the call checked, held.
 public(package) func block_on_wait(slot: ThreadIndex, w: WaiterIndex,
-                                   dst: UInt) unsafe {
+                                   dst: HeldSpan) unsafe {
     borrow var thread = threads().at(slot) {
         thread.state = ThreadState.Blocked
         thread.wait_buf = dst
@@ -1093,19 +1094,19 @@ public(package) func block_on_wait(slot: ThreadIndex, w: WaiterIndex,
 /// Park the running thread until connection `c` has room to stage: the fused
 /// `Call`'s first park.
 ///
-/// `src`/`len` are the message the caller has not staged yet, and `dst` is
-/// where its reply will go. Both addresses were validated at the call, while
-/// the caller was the running process, and are validated again at the wake.
+/// `args` is the args record of the message the caller has not staged yet,
+/// and `dst` is where its reply will go, each as the call checked it, held.
+/// Both were checked at the call, while the caller was the running process,
+/// and are asked for their current form again at the resume and the wake.
 public(package) func block_on_call_room(slot: ThreadIndex, c: PipeIndex,
-                                        src: UInt, len: UInt,
-                                        dst: UInt) unsafe {
+                                        args: HeldSpan,
+                                        dst: HeldSpan) unsafe {
     borrow var thread = threads().at(slot) {
         thread.state = ThreadState.Blocked
         thread.wait_buf = dst
         thread.call_pipe = c + 1
         thread.call_claim = 0
-        thread.call_src = src
-        thread.call_len = len
+        thread.call_args = args
     }
     NEED_RESCHED[this_core()] = true
 }
@@ -1127,22 +1128,21 @@ public(package) func block_on_call_room(slot: ThreadIndex, c: PipeIndex,
 /// reference the tie stands for, and `x` must have no thread tied already, or
 /// a reply would wake the wrong thread.
 public(package) func tie_call_reply(slot: ThreadIndex, x: ExchangeIndex,
-                                    dst: UInt, word: UInt) unsafe {
+                                    dst: HeldSpan, word: UInt) unsafe {
     borrow var thread = threads().at(slot) {
         thread.state = ThreadState.Blocked
         thread.wait_buf = dst
         thread.call_pipe = 0
         thread.call_claim = x + 1
         thread.call_word = word
-        thread.call_src = 0
-        thread.call_len = 0
+        thread.call_args = NO_HELD_SPAN
     }
     exchanges().at(x).caller = slot + 1
 }
 
 /// The running thread's version: tie, and request the switch it now needs.
 public(package) func block_on_call_reply(slot: ThreadIndex, x: ExchangeIndex,
-                                         dst: UInt, word: UInt) unsafe {
+                                         dst: HeldSpan, word: UInt) unsafe {
     tie_call_reply(slot, x, dst, word)
     NEED_RESCHED[this_core()] = true
 }
@@ -1163,9 +1163,8 @@ public(package) func clear_pending_call(slot: ThreadIndex) unsafe {
         thread.call_pipe = 0
         thread.call_claim = 0
         thread.call_word = NO_HANDLE
-        thread.call_src = 0
-        thread.call_len = 0
-        thread.wait_buf = 0
+        thread.call_args = NO_HELD_SPAN
+        thread.wait_buf = NO_HELD_SPAN
     }
 }
 
