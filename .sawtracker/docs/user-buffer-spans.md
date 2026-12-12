@@ -101,8 +101,8 @@ Board images for the lead (S3, `--emit-flash` at the descriptions' keys,
 pll240 and qio80, Wi-Fi variables unset), each with the builder's line (IRAM
 with the `core` hot group, kernel DRAM left). The key-off image is
 `syscall_profile` built from a scratch copy of its description without
-`prof = "stamps"`; the tree's description was restored after each build. In
-`/private/tmp/claude-501/-Users-shawn-Projects-sawos/34c0d76b-723c-482d-939f-716d368f6e5c/scratchpad/spans/boards/`:
+`prof = "stamps"`; the tree's description was restored after each build. The
+images and their sizes:
 
 | image | base | items 1–7 (`spans/`) | + item 8 (`cache/`) |
 |---|---|---|---|
