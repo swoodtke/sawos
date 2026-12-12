@@ -1427,6 +1427,12 @@ BUFFER_ALIAS_PKG = os.path.join(TESTS_DIR, "buffer-alias")
 # its build input.
 AREA_SEND_ROOT_PKG = os.path.join(TESTS_DIR, "area-send-root")
 CHILD_AREA_SEND_PKG = os.path.join(TESTS_DIR, "child-area-send")
+# Message areas' ops (spec §2.1): a launcher that starts a client and a server
+# and does what a third process must for them, and the child that is either.
+AREA_OPS_ROOT_PKG = os.path.join(TESTS_DIR, "area-ops-root")
+CHILD_AREA_OPS_PKG = os.path.join(TESTS_DIR, "child-area-ops")
+# Root as the sender of a request that lends an area it then unmaps.
+AREA_ROOT_UNMAPPED_PKG = os.path.join(TESTS_DIR, "area-root-unmapped")
 CHILD_BUFFER_RULE_PKG = os.path.join(TESTS_DIR, "child-buffer-rule")
 CHILD_DATA_FIRST_PKG = os.path.join(TESTS_DIR, "child-data-first")
 # A process's rows never overlap (spec §2.5, §5.6).
@@ -1770,6 +1776,9 @@ FLAT_SMOKE = [
     "stack_overflow_panic", "deadline_waiter", "lock", "handle_remint", "quota_exceeded",
     # IPC
     "pipe_pingpong", "pipe_call_abandon",
+    # the area ops: a copy between two processes, and a client whose
+    # memory goes
+    "area_basics", "area_client_unmapped", "area_regrant",
     # the timer and preemption; `timer_interval` is the one case that
     # failed on this profile alone
     "timer_tick", "timer_interval", "timer_masked_in_kernel",
@@ -3908,6 +3917,299 @@ def _area_send_mutants(cases):
         mutant("area_meta", "stage",
                [(refs, "            e.areas[i].access = areas[i].access as "
                        "UInt8\n", "")], 0, ok),
+    ]
+
+
+# The §8 status words of `area-ops-root`'s lines, beside `AREA_TAKEN`: `Faulted`
+# with the reason in the low half, and `Killed` with the code root kills the
+# client with.
+AREA_BAD_HANDLE = 131073
+AREA_ACCESS_DENIED = 131075
+AREA_KILLED = 196615
+
+
+def _area_ops_cases():
+    """The area ops: one case per trial of `tests/child-area-ops`, each the
+    same launcher starting a client and a server from the trial its build
+    input names, and holding the pair of status words every variant of the
+    trial ends with (client, then server).
+
+    Each case is red without the check its trial exists for: the mutants
+    (`_area_ops_mutants`) take the check out and must change a line.
+    """
+    def case(name, trial, variants, **extra):
+        out = ["{banner}", "SOS: boot regions={four}"]
+        for v, (client, server) in enumerate(variants):
+            out.append(f"SOS areaops: variant {v}: client {client} "
+                       f"server {server}")
+        out.append("SOS areaops: done")
+        return dict({
+            "name": name,
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": AREA_OPS_ROOT_PKG,
+            "children": [CHILD_AREA_OPS_PKG, CHILD_AREA_OPS_PKG],
+            "pool_destinations": [0, 1],
+            "inputs": {"areatrial": f"tests/child-area-ops/trials/{trial}.saw"},
+            "expect_out": out,
+            "expect_clean_exit": True,
+        }, **extra)
+
+    ok = (AREA_TAKEN, AREA_TAKEN)
+    arg = (AREA_TAKEN, AREA_BAD_ARG)
+    buf = (AREA_TAKEN, AREA_BAD_BUFFER)
+    gone = (AREA_BAD_BUFFER, AREA_TAKEN)
+    cases = [
+        case("area_basics", "basics", [ok] * 2),
+        case("area_unaligned", "unaligned", [ok] * 3),
+        case("area_full", "full", [ok]),
+        case("area_overlap", "overlap", [ok] * 2),
+        case("area_query", "query", [ok] * 2),
+        case("area_server_range", "server_range",
+             [arg] * 8 + [(AREA_BAD_BUFFER, AREA_BAD_ARG)]),
+        case("area_over_limit", "over_limit", [arg] * 3),
+        case("area_server_buffer", "server_buffer", [buf] * 5),
+        case("area_access_denied", "access_denied",
+             [(AREA_TAKEN, AREA_ACCESS_DENIED)]),
+        case("area_after_reply", "after_reply",
+             [(AREA_TAKEN, AREA_BAD_HANDLE)]),
+        case("area_after_abandon", "after_abandon",
+             [ok, (AREA_KILLED, AREA_TAKEN)]),
+        case("area_sender_dead", "sender_dead", [ok]),
+        case("area_client_unmapped", "client_unmapped",
+             [gone] * 4 + [(AREA_TAKEN, AREA_BAD_BUFFER)]),
+        case("area_remapped", "remapped", [ok]),
+        case("area_remapped_readonly", "remapped_readonly", [gone]),
+        case("area_remapped_alias", "remapped_alias", [gone],
+             arches=["arm64"]),
+        case("area_regrant", "regrant", [gone]),
+        # Root lends an area and unmaps it, and the server's copy finds the
+        # sender's rows without it: root's end is the machine's.
+        {
+            "name": "area_root_unmapped",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": AREA_ROOT_UNMAPPED_PKG,
+            "children": [CHILD_AREA_OPS_PKG],
+            "pool": True,
+            "inputs": {"areatrial":
+                       "tests/child-area-ops/trials/root_unmapped.saw"},
+            "expect_out": ["{banner}",
+                           "SOS arearoot: the area is unmapped, starting the "
+                           "server\n",
+                           "SOS: process fault: buffer is outside the process's "
+                           "memory process={zero}"],
+            "expect_absent": ["SOS arearoot: the copy answered",
+                              "SOS arearoot: survived"],
+            "expect_clean_exit": False,
+            "expect_status": EXIT_PROCESS_FAULT,
+        },
+    ]
+    return cases + _area_ops_mutants(cases)
+
+
+def _area_ops_mutants(cases):
+    """The cases that hold each area op's checks to a kernel without that
+    check (`mutate`, `expect_red`): each takes the one check out, or moves it,
+    and its clean case's expectations must see it, by the line of the first
+    variant that no longer ends as it should (`red_by`).
+
+    - `area_basics_mutant_nocopy`: the op answers and copies nothing.
+    - `area_unaligned_mutant_align`: the server's buffer is asked for a word's
+      alignment.
+    - `area_full_mutant_bound`: the length test refuses the maximum too.
+    - `area_overlap_mutant_forward`: the copy never runs from the top down.
+    - `area_query_mutant_offset`: an offset at the area's length is refused.
+    - `area_server_range_mutant_norange`, `_mutant_nowrap` and `_mutant_order`:
+      no range test, one that wraps, and one asked after the claim, the
+      sender and the lend.
+    - `area_over_limit_mutant_nolength` and `_mutant_noindex`: the count
+      word's length and index are not asked.
+    - `area_server_buffer_mutant_nobuffer` and `_mutant_order`: the server's
+      buffer is not asked, and is asked after the claim.
+    - `area_access_denied_mutant_right`: the right is not asked.
+    - `area_after_reply_mutant_noconsume`: a reply leaves the obligation's
+      word standing.
+    - `area_after_abandon_mutant_claim`: an abandoned claim is not asked.
+    - `area_sender_dead_mutant_alive`: the sender's record is not asked
+      whether it is the sender's.
+    - `area_client_unmapped_mutant_spare` and `_mutant_blame_server`: the
+      refusal of the client's rows answers `NoArea` and ends no one, and ends
+      the server.
+    - `area_remapped_readonly_mutant_direction` and
+      `area_remapped_alias_mutant_nowalk`: the client's rows are asked as a
+      source for a write, and the walk of executable rows is not made.
+    - `area_regrant_mutant_stale` and `_mutant_stale_nogen`, and the first
+      of them on `area_remapped`: the op keeps the translation its first op
+      made, and the generation test of the cross door is dropped as well (the
+      bytes of a memory mapped again at its address are the same bytes, so
+      the second is red only where they have gone to another use).
+    - `area_root_unmapped_mutant_spare` and `_mutant_noroot`: the refusal ends
+      no one, and the end of root is not the machine's.
+    """
+    by_name = {c["name"]: c for c in cases}
+    dispatch = "dispatch.saw"
+    span = "span.saw"
+    objects = "objects.saw"
+    sched = "sched.saw"
+
+    def mutant(base, suffix, mutate, variant, pair=None, **extra):
+        clean = by_name[base]
+        if "expect_out" in clean and pair is not None:
+            red_by = [f"SOS areaops: variant {variant}: client {pair[0]} "
+                      f"server {pair[1]}"]
+        else:
+            red_by = extra.pop("red_by", [])
+        return dict(clean, name=f"{base}_mutant_{suffix}", mutate=mutate,
+                    expect_red=True, red_by=red_by, **extra)
+
+    ok = (AREA_TAKEN, AREA_TAKEN)
+    arg = (AREA_TAKEN, AREA_BAD_ARG)
+    buf = (AREA_TAKEN, AREA_BAD_BUFFER)
+    gone = (AREA_BAD_BUFFER, AREA_TAKEN)
+
+    step5 = ("    if offset > held || len > held - offset {\n"
+             "        fault_process(p, FaultReason.BadArg)\n    }\n")
+    claim = ("    if claims == 0 {\n"
+             "        return op_status(SosStatus.PeerClosed)\n    }\n")
+    mine = ("    let mine = if len != 0 {\n"
+            "        try processes().at(b).grants.checked(\n"
+            "            UserAddr(word: buf), len, if read { DEST } else { SOURCE },\n"
+            "            align: 1) catch { fault_process(p, error) }\n"
+            "    } else {\n"
+            "        no_bytes(if read { DEST } else { SOURCE })\n    }\n")
+    sender_alive_test = ("    if not sender_alive(x) {\n"
+                         "        return op_status(SosStatus.Revoked)\n    }\n"
+                         "    let sender = ProcessIndex(")
+    doom = "            doom_process(sender, FaultReason.BadBuffer)\n"
+    translate = ("        let theirs = try processes().at(sb).grants.checked(\n"
+                 "            lent_at.plus(offset), len, if read { SOURCE } else { DEST },\n"
+                 "            align: 1) catch {\n")
+    copy = ("        if read {\n"
+            "            copy_across(&mine, generation_of(b), &theirs, generation_of(sb))\n"
+            "        } else {\n"
+            "            copy_across(&theirs, generation_of(sb), &mine, generation_of(b))\n"
+            "        }\n")
+    # The kept translation of the stale mutants: a held span on each area, set
+    # by the first op that copies and used by every later one, through an
+    # accessor that answers it as the span it was made as.
+    as_held = ("    /// The span as the process's rows stand now, in `grants`, the record of\n")
+    forge = ("    public(package) func as_held(&self) -> KernelSpan {\n"
+             "        KernelSpan(addr: self.addr, bytes: self.bytes, perms: self.perms,\n"
+             "                   align: self.align, user: self.user, gen: self.gen)\n"
+             "    }\n\n")
+    stale = [
+        (span, as_held, forge + as_held),
+        (objects, "    public(package) access: UInt8,\n}\n\nstatic_assert(PIPE_AREA_LEN_MAX <= 0xFFFF",
+         "    public(package) access: UInt8,\n    public(package) held: HeldSpan,\n}\n\n"
+         "static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF"),
+        (objects, "import kcore.span.{NO_USER_ADDR, UserAddr}",
+         "import kcore.span.{NO_USER_ADDR, UserAddr, HeldSpan, NO_HELD_SPAN}"),
+        (objects, "ExchangeArea(user: NO_USER_ADDR, len: 0,\n"
+                  "                                           access: 0); PIPE_MSG_AREAS],",
+         "ExchangeArea(user: NO_USER_ADDR, len: 0,\n"
+         "                                           access: 0, held: NO_HELD_SPAN); PIPE_MSG_AREAS],"),
+        (dispatch, translate + "            doom_process(sender, FaultReason.BadBuffer)\n"
+                   "            return op_status(SosStatus.NoArea)\n        }\n",
+         "        let theirs = stale_theirs(x, area, lent_at.plus(offset), len, read,\n"
+         "                                  sb)\n"),
+        (dispatch, "/// `ReadArea` (`read` set) and `WriteArea`:",
+         "func stale_theirs(x: ExchangeIndex, area: Int, at: UserAddr, len: UInt,\n"
+         "                  read: Bool, sb: BodyIndex) unsafe -> KernelSpan {\n"
+         "    let kept = exchanges().at(x).areas[area].held\n"
+         "    if kept.is_set() {\n"
+         "        return kept.as_held()\n"
+         "    }\n"
+         "    let fresh = try processes().at(sb).grants.checked(\n"
+         "        at, len, if read { SOURCE } else { DEST },\n"
+         "        align: 1) catch { fatal_kernel(\"mutant\", 0)\n"
+         "            return no_bytes(DEST) }\n"
+         "    exchanges().at(x).areas[area].held = fresh.held()\n"
+         "    move fresh\n}\n\n"
+         "/// `ReadArea` (`read` set) and `WriteArea`:"),
+    ]
+    nogen = [
+        (span, "    if to.gen != to_gen {\n        fatal_kernel(\"a copy across into",
+         "    if false && to.gen != to_gen {\n        fatal_kernel(\"a copy across into"),
+        (span, "    if from.gen != from_gen {\n        fatal_kernel(\"a copy across from",
+         "    if false && from.gen != from_gen {\n        fatal_kernel(\"a copy across from"),
+    ]
+    walk = ("if (self.rows[i].perms & EXECUTE) != 0 || self.exec_alias ||\n"
+            "                   bytes == 0 {")
+    return [
+        mutant("area_basics", "nocopy", [(dispatch, copy, "")], 0, ok),
+        mutant("area_unaligned", "align",
+               [(dispatch, "UserAddr(word: buf), len, if read { DEST } else { SOURCE },\n"
+                           "            align: 1)",
+                 "UserAddr(word: buf), len, if read { DEST } else { SOURCE },\n"
+                 "            align: sizeof<UInt>() as UInt)")], 0, ok),
+        mutant("area_full", "bound",
+               [(dispatch, "if area >= PIPE_MSG_AREAS || len > (PIPE_AREA_LEN_MAX as UInt) {",
+                 "if area >= PIPE_MSG_AREAS || len >= (PIPE_AREA_LEN_MAX as UInt) {")],
+               0, ok),
+        mutant("area_overlap", "forward",
+               [(span, "if to.addr > from.addr && to.addr - from.addr < from.bytes {",
+                 "if false {")], 0, ok),
+        mutant("area_query", "offset",
+               [(dispatch, "if offset > held || len > held - offset {",
+                 "if offset >= held || len > held - offset {")], 0, ok),
+        mutant("area_server_range", "norange", [(dispatch, step5, "")], 0, arg),
+        mutant("area_server_range", "nowrap",
+               [(dispatch, "if offset > held || len > held - offset {",
+                 "if len > held - offset {")], 4, arg),
+        mutant("area_server_range", "order",
+               [(dispatch, step5, ""),
+                (dispatch, "    if len != 0 {\n        let sb = body_of(sender)\n",
+                 step5 + "    if len != 0 {\n        let sb = body_of(sender)\n")],
+               7, arg),
+        mutant("area_over_limit", "nolength",
+               [(dispatch, "if area >= PIPE_MSG_AREAS || len > (PIPE_AREA_LEN_MAX as UInt) {",
+                 "if area >= PIPE_MSG_AREAS {")], 0, arg),
+        mutant("area_over_limit", "noindex",
+               [(dispatch, "if area >= PIPE_MSG_AREAS || len > (PIPE_AREA_LEN_MAX as UInt) {",
+                 "if len > (PIPE_AREA_LEN_MAX as UInt) {")], 1, arg),
+        mutant("area_server_buffer", "nobuffer",
+               [(dispatch, "    let mine = if len != 0 {\n        try processes()",
+                 "    let mine = if false {\n        try processes()")], 0, buf),
+        mutant("area_server_buffer", "order",
+               [(dispatch, mine, ""),
+                (dispatch, claim, claim + mine)], 3, buf),
+        mutant("area_access_denied", "right",
+               [(dispatch, "        case ReadArea -> {\n"
+                           "            if not obj.allows(PipeRequestRight.Area) {\n"
+                           "                fault_process(p, FaultReason.AccessDenied)\n"
+                           "            }\n",
+                 "        case ReadArea -> {\n")], 0,
+               (AREA_TAKEN, AREA_ACCESS_DENIED)),
+        mutant("area_after_reply", "noconsume",
+               [(dispatch, "notify_claim(x); if hal.PROF_STAMPS { stamp(Stamp.ReplyWoke) }\n"
+                           "            consume_entry(p, word, ObjType.PipeRequest, x)\n"
+                           "            SosStatus.Ok",
+                 "notify_claim(x); if hal.PROF_STAMPS { stamp(Stamp.ReplyWoke) }\n"
+                 "            SosStatus.Ok")], 0,
+               (AREA_TAKEN, AREA_BAD_HANDLE)),
+        mutant("area_after_abandon", "claim", [(dispatch, claim, "")], 0, ok),
+        mutant("area_sender_dead", "alive",
+               [(dispatch, sender_alive_test, "    let sender = ProcessIndex(")],
+               0, ok),
+        mutant("area_client_unmapped", "spare", [(dispatch, doom, "")], 0, gone),
+        mutant("area_client_unmapped", "blame_server",
+               [(dispatch, doom + "            return op_status(SosStatus.NoArea)\n",
+                 "            fault_process(p, FaultReason.BadBuffer)\n")], 0, gone),
+        mutant("area_remapped_readonly", "direction",
+               [(dispatch, "lent_at.plus(offset), len, if read { SOURCE } else { DEST },",
+                 "lent_at.plus(offset), len, SOURCE,")], 0, gone),
+        mutant("area_remapped_alias", "nowalk", [(span, walk, "if false {")], 0,
+               gone),
+        mutant("area_regrant", "stale", stale, 0, gone),
+        mutant("area_regrant", "stale_nogen", stale + nogen, 0, gone),
+        mutant("area_remapped", "stale", stale, 0, ok),
+        mutant("area_root_unmapped", "spare", [(dispatch, doom, "")], 0,
+               red_by=["SOS: process fault: buffer is outside the process's "
+                       "memory process="]),
+        mutant("area_root_unmapped", "noroot",
+               [(sched, "if owns_current_thread(r) || r == ROOT_PROCESS {",
+                 "if owns_current_thread(r) {")], 0,
+               red_by=["SOS: process fault: buffer is outside the process's "
+                       "memory process="]),
     ]
 
 
@@ -16603,6 +16905,7 @@ TEST_CASES = [
     *_radio_cred_cases(),
     *_stack_guard_mutants(),
     *_area_send_cases(),
+    *_area_ops_cases(),
     {
         # The money shot on riscv32. Read the transcript as an order:
         #

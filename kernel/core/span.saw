@@ -38,7 +38,7 @@ import hal
 import imgformat.{SegFlag}
 import sosabi.{FaultReason}
 import kcore.limits.{MAX_GRANT_ROWS, NO_MEMORY}
-import kcore.mem.{align_up, copy_bytes, word_bytes}
+import kcore.mem.{align_up, copy_bytes, copy_bytes_down, word_bytes}
 import kcore.diag.{fatal_kernel}
 
 // =============================================================================
@@ -657,6 +657,44 @@ public(package) func copy_in(dst: UInt, from: &KernelSpan, gen_now: UInt64) unsa
                      from.user.raw)
     }
     copy_bytes(dst, from.addr, from.bytes)
+}
+
+/// Copy `from`'s bytes into `to`: the door between two processes' memory, or
+/// two places in one. `to` was checked for writing and `from` for reading, and
+/// the two are one length; each span's generation is held to the one its
+/// record is at now (`to_gen`, `from_gen`), as at `copy_out`, and a difference
+/// stops the machine. When the two overlap the copy runs from the top down
+/// where it must, so the destination ends with the bytes the source held.
+///
+/// The kernel addresses name each physical byte once (the linear map; on the
+/// ESP32 boards each row's `pa` is the data-bus name), so two compares decide
+/// whether the ranges overlap and which way round.
+public(package) func copy_across(to: &KernelSpan, to_gen: UInt64,
+                                 from: &KernelSpan, from_gen: UInt64) unsafe {
+    if (to.perms & (SegFlag.Write as UInt8)) == 0 {
+        fatal_kernel("a copy across into a span not checked for writing",
+                     to.addr)
+    }
+    if (from.perms & (SegFlag.Read as UInt8)) == 0 {
+        fatal_kernel("a copy across from a span not checked for reading",
+                     from.addr)
+    }
+    if to.bytes != from.bytes {
+        fatal_kernel("a copy across between spans of two lengths", to.bytes)
+    }
+    if to.gen != to_gen {
+        fatal_kernel("a copy across into a span its rows have changed under",
+                     to.user.raw)
+    }
+    if from.gen != from_gen {
+        fatal_kernel("a copy across from a span its rows have changed under",
+                     from.user.raw)
+    }
+    if to.addr > from.addr && to.addr - from.addr < from.bytes {
+        copy_bytes_down(to.addr, from.addr, from.bytes)
+    } else {
+        copy_bytes(to.addr, from.addr, from.bytes)
+    }
 }
 
 /// Replace the machine word the span covers with `desired` when it holds

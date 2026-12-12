@@ -251,8 +251,8 @@ and `post` carry no Optionals, and a genuine poller declares itself with a
 their own right (`PipeReplyRight.Resolve`, `PipeRequestRight.Reply`) and each
 destroy the caller's handle entry, a wakeable `Resolve` only at the end that
 answers it and never at an early end (below). `PipeInletOp.Call`,
-`PipeRequestOp.ReplyWait`, `PipeReplyOp.Ready` and `PipeRequestOp.Sender` are
-described below.
+`PipeRequestOp.ReplyWait`, `PipeReplyOp.Ready`, `PipeRequestOp.Sender` and the
+two area ops, `PipeRequestOp.ReadArea` and `WriteArea`, are described below.
 
 **The taken count.** A connection counts the messages its server has taken:
 the kernel adds one each time a staged message is handed over, by a `Take` or
@@ -528,6 +528,48 @@ server's side. A reply lends nothing.
   region, after the handle words). An absent slot, and every slot of a reply,
   reads access 0 and length 0, because the stage writes every slot of the
   exchange on every send and a reply is built with none.
+- **The ops.** `PipeRequestOp.ReadArea` copies from an area into the caller's
+  memory and `PipeRequestOp.WriteArea` from the caller's memory into an area,
+  each gated by `PipeRequestRight.Area`, each taking the offset in the area,
+  the caller's buffer, and a count word holding the area's index in its low
+  `PIPE_AREA_INDEX_BITS` bits and the length above them (`pipe_area_count`),
+  which the kernel decodes by a mask and a shift. Each answers the area's
+  length for the op's direction, 0 for a slot that lends nothing in that
+  direction. The caller's own mistakes end the caller: an index of
+  `PIPE_MSG_AREAS` or more or a length above `PIPE_AREA_LEN_MAX` (`BadArg`),
+  its buffer refused by the buffer rule with no alignment (`BadBuffer`), and a
+  range the area does not hold for the op's direction (`BadArg`), which the
+  record the request arrived in lets the caller check. An op of no bytes at
+  offset 0 passes that last test whatever was lent, so it asks the length
+  without risk, which a server holding a forwarded obligation, which never saw
+  the record, does first. Then, in order, the op answers a status and ends no
+  one: `PeerClosed` for an abandoned claim, `Revoked` for a dead sender,
+  `NoArea` for a sender that is being ended. Last, the bytes: the area is
+  translated against the sender's rows as they are at this op, and when the
+  area and the caller's buffer name the same bytes the copy is a memmove, the
+  destination ending with what the source held. The exchange itself is never
+  in a state but awaiting its reply when an area op reaches it, which the
+  kernel holds as an assertion: the obligation is minted as the exchange is
+  taken and consumed by the reply, so a word kept past the reply is the
+  `BadHandle` fault and names nothing.
+- **Areas live with the exchange.** They are usable while the exchange awaits
+  its reply with a live claim and a live sender owed no end, and they end with
+  no act of their own at the reply, at the claim's abandonment, or at the
+  sender's death.
+- **The sender keeps an area's bytes mapped with the access it lent until the
+  exchange ends**, as a buffer lent to a device is kept. The kernel holds
+  nothing in place: each op translates the area again against the sender's rows
+  as they are at that op, under the kernel lock, with no preemption point
+  before the copy is done (§9b), so it copies only memory the sender holds at
+  that moment and never memory an unmap has given to another process. Memory
+  unmapped and mapped again at the same address is the sender's memory again
+  and is copied. An area the sender's rows no longer grant for its access
+  (unmapped, mapped again without the access, or also mapped executable at
+  another address) is the sender's error, found at a late door (§2.2): the
+  sender is owed the `BadBuffer` fault and ends at the next switch point, as a
+  process whose parked buffer a delivery finds gone does (§8), and the op
+  answers `NoArea`, as does every later area op on the sender's requests while
+  it is owed that end. For root, the end stops the machine.
 
 **A send is half of a move — take-at-post.** The handles a message carries
 leave the sender at the post: each entry is unbound, the reference it held is
@@ -659,12 +701,15 @@ capability moves, so no System right is asked for.
 - **It leaves the exchange alone.** The obligation is not consumed and the
   reply is still owed; the exchange's state, its columns and its abandoned
   level are unchanged.
-- **Who can withhold it.** `PipeRequestRight.Sender` is in
-  `pipe_request_rights()`, and an obligation minted at a take or a delivery is
-  capped by the taker's ceiling for the `PipeRequest` kind (§2.7), so narrowing
-  a server's ceiling stops it naming the senders of the requests it takes. A
-  forwarded obligation is a handle its holder received, so it is not capped
-  again (§2.7): it carries `Sender` if it did when its forwarder took it. A
+- **Who can withhold it.** `PipeRequestRight.Sender` and
+  `PipeRequestRight.Area` are in `pipe_request_rights()`, and an obligation
+  minted at a take or a delivery is capped by the taker's ceiling for the
+  `PipeRequest` kind (§2.7), so narrowing a server's ceiling stops it naming
+  the senders of the requests it takes, and copying their areas. A forwarded
+  obligation is a handle its holder received, so it is not capped again
+  (§2.7): it carries `Sender` and `Area` if it did when its forwarder took
+  it. A launcher that must keep a server out of its clients' memory narrows
+  every server that could forward to it as well. A
   message moves a handle with its rights verbatim and a one-shot has no `Mint`
   to narrow it through, so a forwarder cannot strip the right from an obligation
   it sends on in a message, and only the forwarder's own ceiling withholds it
@@ -844,6 +889,16 @@ a reply delivery carries, which is why there is one type and not two — and
   spends anything, so what it was handing over is disposed of as for a
   receiver that died, and the process ends with `BadBuffer` at the next switch
   point rather than inside the delivery.
+- **A third door copies between two processes.** `copy_across` moves the
+  bytes of a span checked for reading into one checked for writing, which is
+  how an area op (§2.1) reaches the sender's memory and the server's, or two
+  places in one process's. Each span is held to the generation of its own
+  record, as at `copy_out`, and a difference stops the machine. When the
+  destination begins inside the source the copy runs from the top down (a word
+  at a time where both addresses are word-aligned, a byte otherwise), so the
+  destination ends with the bytes the source held. The kernel's addresses name
+  each physical byte once (on the ESP32 boards each row's `pa` is the data-bus
+  name), so two compares decide it.
 - **What every copy door keeps true.** The kernel touches a process's memory
   only through a door that, at the moment of the touch and for that direction,
   finds a row of that process covering the whole range with the permission the
@@ -851,7 +906,13 @@ a reply delivery carries, which is why there is one type and not two — and
   permits execute (any such row covering a byte refuses the range; the buffer
   rule below says how rows are compared), never a device row. A refusal at any
   door, early or late, is that process's fault and ends that process, never the
-  machine. Nothing the kernel learns about a process's memory is used past a
+  machine. An area (§2.1) is a buffer the sender hands the kernel at its send
+  and the kernel uses later, at another process's op: each `ReadArea` or
+  `WriteArea` is a late door onto it, asked for the area's direction at the
+  moment of the copy. Its refusal is the sender's fault like any other, owed to
+  the sender as a delivery's is and made at the next switch point, while the op
+  that found it answers its own caller `NoArea`. Nothing the kernel learns
+  about a process's memory is used past a
   point where another thread can run unless it is known to be current: a
   parked call keeps its buffer's user address, and the translation the call's
   check made only beside the process's map generation at that check, a count
@@ -960,8 +1021,10 @@ a reply delivery carries, which is why there is one type and not two — and
   on every profile. The row decides, and both doors ask the same questions,
   each with the permission its direction needs:
   - **A buffer is word-aligned**; one that is not is `BadAlign`. A body of
-    no bytes is the exception: it is legal at any address, and its address
-    is not looked at, the alignment included.
+    no bytes is an exception: it is legal at any address, and its address
+    is not looked at, the alignment included. An area and an area op's buffer
+    are the other: they are bytes, asked with no alignment, so `BadAlign` is
+    never their answer.
   - **A source lies whole in one non-device row of the process that permits
     read, and a destination in one that permits write**; anything else is
     `BadBuffer`. A buffer that runs out of one row into another is `BadBuffer`
@@ -3910,7 +3973,14 @@ never arises by construction: the wrapper boundary splits on the status — `Ok`
 `Result.Ok(value)`, anything else → `Err(status)`.
 
 **The faults ruling: a caller error faults, a condition the caller could not
-have known answers with a status.** A caller error the process could have
+have known answers with a status.** The area ops (§2.1) read the ruling by
+whose mistake it is. The caller's own arguments are its own: the index, the
+length, its buffer, and the range it names inside an area, which the record its
+request arrived in describes. The sender's lent memory is the sender's: a range
+its rows no longer grant ends the sender, at a late door (§2.2). The
+exchange's state is no one's mistake: an abandoned claim, a dead sender and a
+sender owed an end answer `PeerClosed`, `Revoked` and `NoArea`. A caller
+error the process could have
 checked — an invalid handle, a malformed op, a rights violation — terminates the
 offending process, so `BadHandle`, `BadOp` and `AccessDenied` are `FaultReason`
 tags rather than statuses, keeping their numbers — `SosStatus` leaves 1–3
@@ -3932,8 +4002,10 @@ pid the record table does not hold or holds for a process not yet started,
 had passed at the op, §7), `Woken` (13: another thread of the process ended
 a wakeable park, or a wake was latched at the op, §7) and `Claimed` (14: the
 console held by a process, answering the debug print while a claim stands and
-a second claimant, §2.8, §9a) and `Unseeded` (15: the kernel's generator has no
-seed yet, answering a `RandomFill`, §2.8) — with `Unknown` the userspace mapping artifact.
+a second claimant, §2.8, §9a), `Unseeded` (15: the kernel's generator has no
+seed yet, answering a `RandomFill`, §2.8) and `NoArea` (16: the request no
+longer lends its areas, because its sender is owed an end, §2.1) — with
+`Unknown` the userspace mapping artifact.
 A dynamic resource condition answers with a status; broken code faults.
 `TimedOut` and `Woken` are statuses because the clock or another thread
 decided, and neither consumes what the op waited for. They are not
@@ -4044,17 +4116,19 @@ runtime behind it (a `sos` build profile carrying the floor alone, or generated
 numbers). The C-ABI surface itself is correct; it is the linkability, not the
 exports, that is missing.
 
-**Two copy funnels are the only places the kernel touches user memory.**
+**Three copy doors are the only places the kernel touches user memory.**
 `copy_out` (§2.2 — the wait record and every answer wider than the registers,
-including the boot-set record) and its mirror `copy_in` (`Timer.Arm` and the
-message records) are the only code in the kernel that dereferences a user
-address, and each copies only through a span the grant record's check answered.
+including the boot-set record), its mirror `copy_in` (`Timer.Arm` and the
+message records) and `copy_across` (the area ops, §2.1) are the only code in
+the kernel that dereferences a user address, and each copies only through a
+span the grant record's check answered.
 The check validates alignment and containment and terminates the process on a
 violation, on the faults ruling above; the asymmetry between what the two
 doors accept is deliberate and is stated at §2.2. That keeps "where does the
-kernel read user memory" a two-site audit rather than a property of the whole
+kernel read user memory" a three-site audit rather than a property of the whole
 dispatch table, and keeps a per-address-space mapping switch a one-place change.
-A handle word arriving through either is data until dispatch resolves it against
+A handle word arriving through any of them is data until dispatch resolves it
+against
 the caller's table, which is the rule every op follows for a handle in a
 register.
 
@@ -5306,25 +5380,26 @@ another process's handle stays the `NotSelf` fault (§2.7): ending another
 process is the kill's, on a right of its own.
 
 **An end across cores.** No process is torn down while another core runs its
-user code, whatever ends it: its own exit, a fault the kernel raises against
-it or a trap of one of its threads, a kill, or a delivery's fault. Such an end
-is owed instead: the process is *doomed* with it (its kind, its code and, for
-root, the machine's status), the core running it is sent its reschedule
-interrupt, and the thread whose call or trap decided the end waits, without
-the kernel lock, until no other core runs the process (§9b). The first doom
-stands: a process already owed an end keeps that one and a later end of it
-records nothing, so its status word and every line about its death are the
-first end's. The lines an end writes as it is decided (an exit's code, a
-fault's reason, a panic's text, a trap's registers) are written by the end
-that is owed, and a delivery's fault line, which has no caller, as the end is
-made. A core never returns to a doomed process's user code and makes none of
-its calls: every take of the lock before a trap or a retry, and every return
-to user mode, asks whether the running thread's process is owed an end, and
-makes it there once no other core runs the process, or waits again. So the end
-is made by whichever core first holds the lock with the process off every
+user code, whatever ends it: its own exit, a fault the kernel raises against it
+or a trap of one of its threads, a kill, or a delivery's or an area op's fault
+(§2.1). Such an end is owed instead: the process is *doomed* with it (its kind,
+its code and, for root, the machine's status), the core running it is sent its
+reschedule interrupt, and the thread whose call or trap decided the end waits,
+without the kernel lock, until no other core runs the process (§9b). The first
+doom stands: a process already owed an end keeps that one and a later end of it
+records nothing, so its status word and every line about its death are the first
+end's. The lines an end writes as it is decided (an exit's code, a fault's
+reason, a panic's text, a trap's registers) are written by the end that is owed,
+and a delivery's or an area op's fault line, which has no caller of its own, as
+the end is made. A core never returns to a doomed process's user code and makes
+none of its calls: every take of the lock before a trap or a retry, and every
+return to user mode, asks whether the running thread's process is owed an end,
+and makes it there once no other core runs the process, or waits again. So the
+end is made by whichever core first holds the lock with the process off every
 other core, and a thread of it on the core that loses finds itself torn down.
-Two ends of one process made at once on two cores end it once. Root is never
-doomed: its end stops the machine, every other core with it.
+The thread whose op decided an area op's end does not wait for it, as it does
+not for a delivery's. Two ends of one process made at once on two cores end it
+once. Root is never doomed: its end stops the machine, every other core with it.
 
 **A process can end itself as a panic.** `PANIC_OP`, made with `NO_HANDLE`
 in the handle register, ends the calling process as `Faulted` with the
@@ -5848,8 +5923,10 @@ frame.
 - **What takes no point**: the console write loops and the UART ready spin
   (device-drain-bounded; a long diagnostic line is masked latency, accepted),
   the controller and grant walks (half-configured hardware is IRQ-shared state
-  in flight), the bounded slab scans, and process teardown (the scheduler is
-  dismantled across it).
+  in flight), the bounded slab scans, process teardown (the scheduler is
+  dismantled across it) and an area copy, which is bounded at one area, so at
+  most one stride of byte moves (`PIPE_AREA_LEN_MAX` is held to
+  `PREEMPT_STRIDE`).
 
 **A driver is a child process.** Every rule above holds; what the tree adds is
 who the driver is.

@@ -1,0 +1,1733 @@
+// Test child: the client or the server of a request that lends areas, for
+// `area-ops-root` (spec §2.1). One image serves both, by the role the launcher
+// tells it, and its trial is the build input `areatrial`.
+//
+// The launcher gives each process its pipe end, the memory its trial lends
+// and copies between, an Event of its own on a Waiter (the other process's way
+// to say that an act has been made) and the other's Event to signal, and a
+// connection to the launcher, which does for a trial what a third process
+// must: unmap what it mapped into the client, kill the client, fill an
+// allocation with a pattern and say whether it still holds one. The memory:
+//
+//   `M`   the client's, mapped by the client itself, which holds the Mapping
+//         it may unmap, and a view of which the launcher keeps;
+//   `M2`  mapped into the client by the launcher, at the address it tells;
+//   `X`   mapped by both, for the trials that put an area and a server buffer
+//         over the same bytes;
+//   `SB`  the server's buffer, and `D` its read-only memory.
+//
+// A variant is a sub-trial; one the trial does not have ends both processes
+// with `NO_VARIANT`. A process that found every check of its part holding
+// ends with `EXIT_TAKEN`, and one that found a check failing with a code of
+// its own. A mistake the kernel ends a process for ends it with the fault.
+//
+// The trials (the `areatrial` input's `TRIAL`):
+//
+//    1  a call lending a `Read` and a `Write` area; the server reads and
+//       writes them and answers the lengths (variants: `Call`, `Post`)
+//    2  the same at odd addresses and lengths, on either side or both
+//    3  two `Write` areas of `PIPE_AREA_LEN_MAX` bytes, one op each
+//    4  an area and the server's buffer over the same bytes (two processes,
+//       and one serving its own pipe)
+//    5  ops of no bytes, which ask each area's length
+//    6  the server's own mistakes about a range, which end it with `BadArg`
+//    7  a length past the limit, an index past the count, a stray count bit
+//    8  the server's own buffer refused
+//    9  a server whose ceiling lacks `PipeRequestRight.Area`
+//   10  an op through an obligation already replied to
+//   11  an op on a request whose client let go of its claim
+//   12  an op on a request whose sender has ended, its claim held by another
+//   13  the client's memory gone under an area, six ways
+//   14  the area's memory unmapped and mapped again at its address
+//   15  the same, mapped again read-only
+//   16  the area's memory unmapped, and its bytes put to another use
+//   17  a writable area whose bytes are also mapped executable
+//   18  root's area, unmapped by root before the server's first copy
+//
+// It works at the C altitude because the records are words this program lays
+// out, which the typed tier never lets a caller do.
+
+import areatrial.{TRIAL}
+import sos.{System, ALL_RIGHTS, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
+            PIPE_AREA_LEN_MAX, MapAccess, HandleKind, sos_system_process_self,
+            sos_process_boot_handle_next, sos_process_exit,
+            sos_process_restrict_rights, sos_process_thread_self,
+            sos_pipe_inlet_post, sos_pipe_inlet_call, sos_pipe_outlet_take,
+            sos_pipe_request_reply,
+            sos_pipe_request_read_area, sos_pipe_request_write_area,
+            sos_pipe_reply_resolve, sos_event_receive, sos_event_signal,
+            sos_handle_release, sos_waiter_add, sos_waiter_wait,
+            sos_memory_map, sos_mapping_unmap, sos_thread_yield}
+
+extern "C" {
+    func sos_text_end() -> UInt
+    func sos_syscall3(handle: UInt, op: UInt, arg0: UInt, arg1: UInt, arg2: UInt,
+                      value_out: UnsafePointer<UInt>) -> UInt
+}
+
+/// The tags the launcher gives things under.
+static TAG_VARIANT: UInt = 32
+static TAG_ROLE: UInt = 33
+static TAG_M: UInt = 34
+static TAG_M2ADDR: UInt = 35
+static TAG_X: UInt = 36
+static TAG_SB: UInt = 37
+static TAG_D: UInt = 38
+static TAG_INLET: UInt = 39
+static TAG_OUTLET: UInt = 40
+static TAG_INLET2: UInt = 41
+static TAG_SVC: UInt = 42
+static TAG_WAITER: UInt = 43
+static TAG_SIGNAL: UInt = 44
+static TAG_M_SERVER: UInt = 45
+static TAG_M2: UInt = 46
+
+static ROLE_CLIENT: UInt = 1
+static ROLE_SERVER: UInt = 2
+
+/// How this process ends when every check of its part held.
+static EXIT_TAKEN: UInt = 7
+/// An op came back where the kernel had to end this process.
+static EXIT_SURVIVED: UInt = 99
+/// The trial has no variant of the number it was given.
+static EXIT_NO_VARIANT: UInt = 90
+/// A step before the act under test was refused.
+static EXIT_SETUP: UInt = 97
+/// The first of the codes of a check that failed: this and the check's number.
+static EXIT_CHECK: UInt = 20
+
+/// `SosStatus` values the trials expect.
+static STATUS_OK: UInt = 0
+static STATUS_REVOKED: UInt = 8
+static STATUS_PEER_CLOSED: UInt = 9
+static STATUS_NO_AREA: UInt = 16
+
+/// A word that names nothing, which also marks an empty handle slot.
+static NONE: UInt = 0
+
+/// Map access words (`MapAccess`).
+static MAP_READ: UInt = 1
+static MAP_WRITE: UInt = 2
+static MAP_EXECUTE: UInt = 4
+
+static ACCESS_READ: UInt = 1
+static ACCESS_WRITE: UInt = 2
+
+/// `MappingOp.Base`.
+static MAPPING_BASE: UInt = 1
+
+/// `PipeRequestOp.ReadArea`, for the op whose count word is made by hand.
+static OP_READ_AREA: UInt = 3
+
+/// The services of the launcher: the first byte of its request.
+static SVC_UNMAP: UInt = 1
+static SVC_KILL: UInt = 2
+
+/// A send record's words: body address, length, then the handle words. The
+/// record that lends areas has `PIPE_MSG_AREAS` slots of three words after
+/// them: address, length, access.
+static SEND_WORDS: Int = 2 + PIPE_MSG_HANDLES
+static AREA_WORDS: Int = 3
+static AREAS_SEND_WORDS: Int = SEND_WORDS + AREA_WORDS * PIPE_MSG_AREAS
+
+/// The words in a boot-handle record, and in the buffers a call answers into
+/// (more than any record the kernel writes).
+static BOOT_WORDS: Int = 3
+static REC_WORDS: Int = 64
+
+/// The size of the launcher's request body, and of a pattern.
+static BODY_LEN: Int = 8
+static PATTERN_LEN: UInt = 64
+
+/// Where the second thread's stack is, in this process's own data.
+static STACK_WORDS: Int = 1024
+static STACK_ALIGN: UInt = 16
+
+/// What the launcher gave.
+unsafe static var BOOT: UInt = 0
+unsafe static var PROC: UInt = 0
+unsafe static var VARIANT: UInt = 0
+unsafe static var ROLE: UInt = 0
+unsafe static var HANDLE_M: UInt = 0
+unsafe static var HANDLE_X: UInt = 0
+unsafe static var HANDLE_SB: UInt = 0
+unsafe static var HANDLE_D: UInt = 0
+unsafe static var HANDLE_MV: UInt = 0
+unsafe static var HANDLE_MV2: UInt = 0
+unsafe static var M2ADDR: UInt = 0
+unsafe static var INLET: UInt = 0
+unsafe static var INLET2: UInt = 0
+unsafe static var OUTLET: UInt = 0
+unsafe static var SVC: UInt = 0
+unsafe static var WAITER: UInt = 0
+unsafe static var SIGNAL: UInt = 0
+
+/// Where each is mapped, once this process has mapped it, and the Mappings it
+/// may unmap.
+unsafe static var MA: UInt = 0
+unsafe static var XS: UInt = 0
+unsafe static var SB: UInt = 0
+unsafe static var DR: UInt = 0
+unsafe static var MAPPING_M: UInt = 0
+unsafe static var MAPPING_SB: UInt = 0
+unsafe static var MAPPING_MV: UInt = 0
+unsafe static var MV: UInt = 0
+unsafe static var MV2: UInt = 0
+
+/// The claim of the last post.
+unsafe static var CLAIM: UInt = 0
+
+/// What the last area op answered in its value register.
+unsafe static var VALUE: UInt = 0
+
+/// The records.
+unsafe static var SEND: [UInt; AREAS_SEND_WORDS] = [0; AREAS_SEND_WORDS]
+unsafe static var PLAIN: [UInt; SEND_WORDS] = [0; SEND_WORDS]
+unsafe static var SVC_REC: [UInt; SEND_WORDS] = [0; SEND_WORDS]
+unsafe static var TAKE: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var WAIT: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var REPLY: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var BODY: [UInt8; 64] = [0; 64]
+
+unsafe static var STACK: [UInt64; STACK_WORDS] = [0; STACK_WORDS]
+
+func word() -> Int {
+    sizeof<UInt>()
+}
+
+func word_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+func align_up(n: Int, to: Int) -> Int {
+    ((n + to - 1) / to) * to
+}
+
+func stack_top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt64>) as UInt
+    let top = base + (STACK_WORDS as UInt) * 8
+    top - (top % STACK_ALIGN)
+}
+
+/// This process's own Process handle as a raw word, or `NONE`.
+func ask_process(boot_handle: UInt) unsafe -> UInt {
+    var out: UInt = NONE
+    let status = sos_system_process_self(boot_handle, ALL_RIGHTS as UInt,
+                                         (&var out) as UnsafePointer<UInt>)
+    if status != STATUS_OK {
+        return NONE
+    }
+    out
+}
+
+/// The word an Event holds, drained.
+func event_word(handle: UInt) unsafe -> UInt {
+    var value: UInt = 0
+    let _ = sos_event_receive(handle, (&var value) as UnsafePointer<UInt>)
+    value
+}
+
+/// The next record of the boot set, in `rec`.
+func next_record(proc: UInt, rec: &var [UInt; BOOT_WORDS]) unsafe -> UInt {
+    sos_process_boot_handle_next(proc, (&var rec) as UnsafePointer<UInt>,
+                                 (BOOT_WORDS as UInt) * word_bytes())
+}
+
+/// Take every record of the boot set and keep what each tag names.
+func drain(proc: UInt) unsafe {
+    var rec: [UInt; BOOT_WORDS] = [0; BOOT_WORDS]
+    while next_record(proc, &var rec) == STATUS_OK {
+        let tag = rec[0]
+        let handle = rec[2]
+        if tag == TAG_VARIANT {
+            VARIANT = event_word(handle)
+        } else if tag == TAG_ROLE {
+            ROLE = event_word(handle)
+        } else if tag == TAG_M {
+            HANDLE_M = handle
+        } else if tag == TAG_M2ADDR {
+            M2ADDR = event_word(handle)
+        } else if tag == TAG_X {
+            HANDLE_X = handle
+        } else if tag == TAG_SB {
+            HANDLE_SB = handle
+        } else if tag == TAG_D {
+            HANDLE_D = handle
+        } else if tag == TAG_M_SERVER {
+            HANDLE_MV = handle
+        } else if tag == TAG_M2 {
+            HANDLE_MV2 = handle
+        } else if tag == TAG_INLET {
+            INLET = handle
+        } else if tag == TAG_INLET2 {
+            INLET2 = handle
+        } else if tag == TAG_OUTLET {
+            OUTLET = handle
+        } else if tag == TAG_SVC {
+            SVC = handle
+        } else if tag == TAG_WAITER {
+            WAITER = handle
+        } else if tag == TAG_SIGNAL {
+            SIGNAL = handle
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Memory
+// -----------------------------------------------------------------------------
+
+/// Where mapping `mapping` landed in this process.
+func base_of(mapping: UInt) unsafe -> UInt {
+    var at: UInt = 0
+    if sos_syscall3(mapping, MAPPING_BASE, 0, 0, 0,
+                    (&var at) as UnsafePointer<UInt>) != STATUS_OK {
+        return 0
+    }
+    at
+}
+
+/// Map allocation `handle` into this process with `access`, answering where
+/// (0 where it was refused), and the Mapping in `mapping`.
+func map_piece(handle: UInt, access: UInt, mapping: &var UInt) unsafe -> UInt {
+    if sos_memory_map(handle, PROC, access, 0,
+                      (&var mapping) as UnsafePointer<UInt>) != STATUS_OK {
+        return 0
+    }
+    base_of(mapping)
+}
+
+/// The byte `index` of the pattern `seed` names; the launcher's own.
+func pattern(seed: UInt, index: UInt) -> UInt8 {
+    ((seed * 31 + index * 7 + 1) & 0xFF) as UInt8
+}
+
+/// Fill `n` bytes at `at` with the pattern `seed` names, from its byte
+/// `first`.
+func fill_pat(at: UInt, n: UInt, seed: UInt, first: UInt) unsafe {
+    var i: UInt = 0
+    while i < n {
+        UnsafeMemory<UInt8, Normal>(at + i).write(pattern(seed, first + i))
+        i = i + 1
+    }
+}
+
+/// Whether the `n` bytes at `at` hold the pattern `seed` names from its byte
+/// `first`.
+func check_pat(at: UInt, n: UInt, seed: UInt, first: UInt) unsafe -> Bool {
+    var i: UInt = 0
+    while i < n {
+        if UnsafeMemory<UInt8, Normal>(at + i).read() != pattern(seed, first + i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Set `n` bytes at `at` to `value`.
+func fill_byte(at: UInt, n: UInt, value: UInt8) unsafe {
+    var i: UInt = 0
+    while i < n {
+        UnsafeMemory<UInt8, Normal>(at + i).write(value)
+        i = i + 1
+    }
+}
+
+/// Whether the `n` bytes at `at` are all `value`.
+func all_byte(at: UInt, n: UInt, value: UInt8) unsafe -> Bool {
+    var i: UInt = 0
+    while i < n {
+        if UnsafeMemory<UInt8, Normal>(at + i).read() != value {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// Records
+// -----------------------------------------------------------------------------
+
+/// Slot `slot` of the areas record in `SEND`.
+func put_area(slot: Int, addr: UInt, len: UInt, access: UInt) unsafe {
+    let at = SEND_WORDS + slot * AREA_WORDS
+    SEND[at] = addr
+    SEND[at + 1] = len
+    SEND[at + 2] = access
+}
+
+func clear_send() unsafe {
+    var i: Int = 0
+    while i < AREAS_SEND_WORDS {
+        SEND[i] = 0
+        i = i + 1
+    }
+}
+
+/// Bytes of the record that lends areas, and of the plain one.
+func areas_bytes() -> UInt {
+    (AREAS_SEND_WORDS as UInt) * word_bytes()
+}
+
+func plain_bytes() -> UInt {
+    (SEND_WORDS as UInt) * word_bytes()
+}
+
+/// A buffer's words all set to ones, so that a record the kernel writes shows
+/// every word it did not.
+func scrub(rec: &var [UInt; REC_WORDS]) {
+    var i: Int = 0
+    while i < REC_WORDS {
+        rec[i] = UInt.max
+        i = i + 1
+    }
+}
+
+func byte_at(rec: &[UInt; REC_WORDS], off: Int) -> UInt {
+    (rec[off / word()] >> (((off % word()) * 8) as UInt)) & 0xFF
+}
+
+/// The access byte of area `slot` and its length, in a take record, whose
+/// packed meta begins 8 bytes in and whose handle region has
+/// `PIPE_MSG_HANDLES` words.
+static TAKE_BASE: Int = 8
+
+func take_says(slot: Int, access: UInt, len: UInt) unsafe -> Bool {
+    let handles = align_up(TAKE_BASE + 1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS, word())
+    byte_at(&TAKE, TAKE_BASE + 1 + PIPE_MSG_HANDLES + slot) == access &&
+        TAKE[(handles + PIPE_MSG_HANDLES * word()) / word() + slot] == len
+}
+
+/// The word of take record `TAKE`'s first handle slot.
+func take_first_handle() unsafe -> UInt {
+    let handles = align_up(TAKE_BASE + 1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS, word())
+    TAKE[handles / word()]
+}
+
+// -----------------------------------------------------------------------------
+// The pipe, the ops, and the launcher
+// -----------------------------------------------------------------------------
+
+/// Post `SEND` (`bytes` of it) through `INLET`, the claim in `CLAIM`.
+func post(bytes: UInt) unsafe -> UInt {
+    sos_pipe_inlet_post(INLET, (&var SEND) as UnsafePointer<UInt>, bytes,
+                        (&var CLAIM) as UnsafePointer<UInt>)
+}
+
+/// The `Call` of `SEND`, `bytes` of it, through `INLET`: the status it came
+/// back with.
+func call(bytes: UInt) unsafe -> UInt {
+    scrub(&var REPLY)
+    var value: UInt = 0
+    sos_pipe_inlet_call(INLET, (&var SEND) as UnsafePointer<UInt>, bytes,
+                        (&var REPLY) as UnsafePointer<UInt>,
+                        (&var value) as UnsafePointer<UInt>)
+}
+
+/// Resolve the claim in `CLAIM`.
+func resolve() unsafe -> UInt {
+    scrub(&var REPLY)
+    var value: UInt = 0
+    sos_pipe_reply_resolve(CLAIM, (&var REPLY) as UnsafePointer<UInt>,
+                           (REC_WORDS as UInt) * word_bytes(),
+                           (&var value) as UnsafePointer<UInt>)
+}
+
+/// Take the oldest message into `TAKE`, every word of it written by the
+/// kernel; the obligation is `TAKE[0]`.
+func take() unsafe -> UInt {
+    scrub(&var TAKE)
+    sos_pipe_outlet_take(OUTLET, (&var TAKE) as UnsafePointer<UInt>,
+                         (REC_WORDS as UInt) * word_bytes())
+}
+
+/// Reply to the request in `request` with an empty plain message.
+func reply_plain(request: UInt) unsafe -> UInt {
+    var i: Int = 0
+    while i < SEND_WORDS {
+        PLAIN[i] = 0
+        i = i + 1
+    }
+    sos_pipe_request_reply(request, (&var PLAIN) as UnsafePointer<UInt>,
+                           plain_bytes())
+}
+
+/// `ReadArea`: copy `len` bytes from area `area` of `request`, `off` bytes in,
+/// to `dst`. The area's length for reading is left in `VALUE`.
+func rd(request: UInt, area: Int, off: UInt, dst: UInt, len: UInt) unsafe -> UInt {
+    VALUE = UInt.max
+    sos_pipe_request_read_area(request, area, off,
+                               dst as UnsafePointer<UInt8>, len,
+                               (&var VALUE) as UnsafePointer<UInt>)
+}
+
+/// `WriteArea`: the other way, from `src` into the area.
+func wr(request: UInt, area: Int, off: UInt, src: UInt, len: UInt) unsafe -> UInt {
+    VALUE = UInt.max
+    sos_pipe_request_write_area(request, area, off,
+                                src as UnsafePointer<UInt8>, len,
+                                (&var VALUE) as UnsafePointer<UInt>)
+}
+
+/// Tell the other process to go on, and park until told.
+func signal_peer() unsafe -> UInt {
+    sos_event_signal(SIGNAL, 1)
+}
+
+func wait_go() unsafe -> UInt {
+    scrub(&var WAIT)
+    sos_waiter_wait(WAITER, (&var WAIT) as UnsafePointer<UInt>,
+                    (REC_WORDS as UInt) * word_bytes())
+}
+
+/// A process that waits to be ended.
+func park_forever() unsafe {
+    while true {
+        let _ = wait_go()
+    }
+}
+
+/// One request to the launcher: service `cmd`.
+func svc(cmd: UInt) unsafe -> UInt {
+    BODY[0] = cmd as UInt8
+    var i: Int = 0
+    while i < SEND_WORDS {
+        SVC_REC[i] = 0
+        i = i + 1
+    }
+    SVC_REC[0] = ((&var BODY) as UnsafePointer<UInt8>) as UInt
+    SVC_REC[1] = 1
+    scrub(&var REPLY)
+    var value: UInt = 0
+    let status = sos_pipe_inlet_call(SVC, (&var SVC_REC) as UnsafePointer<UInt>,
+                                     plain_bytes(),
+                                     (&var REPLY) as UnsafePointer<UInt>,
+                                     (&var value) as UnsafePointer<UInt>)
+    status
+}
+
+/// Wait until the launcher says the client has ended.
+func wait_client_gone() unsafe -> UInt {
+    let waited = wait_go()
+    if waited != STATUS_OK {
+        return 300 + waited
+    }
+    if WAIT[2] != 2 {
+        return 400 + WAIT[2]
+    }
+    0
+}
+
+// -----------------------------------------------------------------------------
+// The client's part of each trial
+// -----------------------------------------------------------------------------
+
+/// Map `M` read-write for this process: where, or 0.
+func map_m() unsafe -> UInt {
+    map_piece(HANDLE_M, MAP_READ | MAP_WRITE, &var MAPPING_M)
+}
+
+/// The areas of trial 1: a `Read` area of 100 bytes and a `Write` area of 200,
+/// over `M`.
+func basics_client() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, 100, 1, 0)
+    fill_byte(MA + 256, 200, 0xEE)
+    clear_send()
+    put_area(0, MA, 100, ACCESS_READ)
+    put_area(1, MA + 256, 200, ACCESS_WRITE)
+    var status = STATUS_OK
+    if VARIANT == 0 {
+        status = call(areas_bytes())
+    } else {
+        status = post(areas_bytes())
+        if status == STATUS_OK {
+            status = resolve()
+        }
+    }
+    if status != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if not check_pat(MA + 256, 200, 2, 0) {
+        return EXIT_CHECK + 2
+    }
+    if not check_pat(MA, 100, 1, 0) {
+        return EXIT_CHECK + 3
+    }
+    EXIT_TAKEN
+}
+
+/// The server's part of trial 1.
+func basics_server() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if not take_says(0, ACCESS_READ, 100) || not take_says(1, ACCESS_WRITE, 200) {
+        return EXIT_CHECK + 1
+    }
+    // An op of no bytes asks the length for its direction.
+    if rd(req, 0, 0, SB, 0) != STATUS_OK || VALUE != 100 {
+        return EXIT_CHECK + 2
+    }
+    if wr(req, 1, 0, SB, 0) != STATUS_OK || VALUE != 200 {
+        return EXIT_CHECK + 3
+    }
+    if rd(req, 1, 0, SB, 0) != STATUS_OK || VALUE != 0 {
+        return EXIT_CHECK + 4
+    }
+    if wr(req, 0, 0, SB, 0) != STATUS_OK || VALUE != 0 {
+        return EXIT_CHECK + 5
+    }
+    // The first area at two offsets.
+    if rd(req, 0, 0, SB, 40) != STATUS_OK || VALUE != 100 ||
+       not check_pat(SB, 40, 1, 0) {
+        return EXIT_CHECK + 6
+    }
+    if rd(req, 0, 40, SB + 64, 60) != STATUS_OK ||
+       not check_pat(SB + 64, 60, 1, 40) {
+        return EXIT_CHECK + 7
+    }
+    // The second, written in two pieces.
+    fill_pat(SB + 256, 200, 2, 0)
+    if wr(req, 1, 0, SB + 256, 100) != STATUS_OK {
+        return EXIT_CHECK + 8
+    }
+    if wr(req, 1, 100, SB + 356, 100) != STATUS_OK || VALUE != 200 {
+        return EXIT_CHECK + 9
+    }
+    if reply_plain(req) != STATUS_OK {
+        return EXIT_CHECK + 10
+    }
+    EXIT_TAKEN
+}
+
+/// Trial 2: the same at odd addresses and lengths. Variant 0 is odd on both
+/// sides, 1 odd on the server's only, 2 odd on the client's only.
+func odd_client() unsafe -> UInt {
+    if VARIANT > 2 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    var at: UInt = 0
+    if VARIANT != 1 {
+        at = 1
+    }
+    fill_pat(MA + at, 101, 1, 0)
+    fill_byte(MA + 256 + at, 203, 0xEE)
+    clear_send()
+    put_area(0, MA + at, 101, ACCESS_READ)
+    put_area(1, MA + 256 + at, 203, ACCESS_WRITE)
+    if call(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    let w = MA + 256 + at
+    if not all_byte(w, 3, 0xEE) || not check_pat(w + 3, 199, 2, 0) ||
+       not all_byte(w + 202, 1, 0xEE) {
+        return EXIT_CHECK + 2
+    }
+    EXIT_TAKEN
+}
+
+func odd_server() unsafe -> UInt {
+    if VARIANT > 2 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    var at: UInt = 0
+    if VARIANT != 2 {
+        at = 1
+    }
+    if rd(req, 0, 1, SB + 2 + at, 99) != STATUS_OK || VALUE != 101 ||
+       not check_pat(SB + 2 + at, 99, 1, 1) {
+        return EXIT_CHECK + 1
+    }
+    fill_pat(SB + 256 + at, 199, 2, 0)
+    if wr(req, 1, 3, SB + 256 + at, 199) != STATUS_OK || VALUE != 203 {
+        return EXIT_CHECK + 2
+    }
+    if reply_plain(req) != STATUS_OK {
+        return EXIT_CHECK + 3
+    }
+    EXIT_TAKEN
+}
+
+/// Trial 3: two `Write` areas, adjacent halves of one buffer, a full 4096
+/// bytes each.
+func full_client() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    let n = PIPE_AREA_LEN_MAX as UInt
+    fill_byte(MA, 2 * n, 0xEE)
+    clear_send()
+    put_area(0, MA, n, ACCESS_WRITE)
+    put_area(1, MA + n, n, ACCESS_WRITE)
+    if call(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if not check_pat(MA, 2 * n, 3, 0) {
+        return EXIT_CHECK + 2
+    }
+    EXIT_TAKEN
+}
+
+func full_server() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    let n = PIPE_AREA_LEN_MAX as UInt
+    fill_pat(SB, 2 * n, 3, 0)
+    if wr(req, 0, 0, SB, n) != STATUS_OK || VALUE != n {
+        return EXIT_CHECK + 1
+    }
+    if wr(req, 1, 0, SB + n, n) != STATUS_OK || VALUE != n {
+        return EXIT_CHECK + 2
+    }
+    if reply_plain(req) != STATUS_OK {
+        return EXIT_CHECK + 3
+    }
+    EXIT_TAKEN
+}
+
+// -----------------------------------------------------------------------------
+// Trial 4: the area and the server's buffer over the same bytes
+// -----------------------------------------------------------------------------
+
+/// The bytes the sub-trial's region holds, and the area bytes it models.
+static OVERLAP_SPAN: UInt = 160
+static OVERLAP_LEN: UInt = 64
+
+/// One copy of 64 bytes between the area `area` over `rbase` (the server's
+/// view of the area's first byte) and a buffer at `rbase + bufoff`, at offset
+/// `aoff` of the area, in the direction `write` says, and whether the bytes
+/// the destination ends with are the source's as they were before the op.
+func overlap_one(req: UInt, area: Int, write: Bool, rbase: UInt, aoff: UInt,
+                 bufoff: UInt, seed: UInt) unsafe -> Bool {
+    fill_pat(rbase, OVERLAP_SPAN, seed, 0)
+    // What the region held, in the server's own memory.
+    var j: UInt = 0
+    while j < OVERLAP_SPAN {
+        UnsafeMemory<UInt8, Normal>(SB + j).write(
+            UnsafeMemory<UInt8, Normal>(rbase + j).read())
+        j = j + 1
+    }
+    var status = STATUS_OK
+    if write {
+        status = wr(req, area, aoff, rbase + bufoff, OVERLAP_LEN)
+    } else {
+        status = rd(req, area, aoff, rbase + bufoff, OVERLAP_LEN)
+    }
+    if status != STATUS_OK {
+        return false
+    }
+    var dst_off = bufoff
+    var src_off = aoff
+    if write {
+        dst_off = aoff
+        src_off = bufoff
+    }
+    j = 0
+    while j < OVERLAP_SPAN {
+        var want = UnsafeMemory<UInt8, Normal>(SB + j).read()
+        if j >= dst_off && j < dst_off + OVERLAP_LEN {
+            want = UnsafeMemory<UInt8, Normal>(SB + src_off + j - dst_off).read()
+        }
+        if UnsafeMemory<UInt8, Normal>(rbase + j).read() != want {
+            return false
+        }
+        j = j + 1
+    }
+    true
+}
+
+/// The eight sub-trials: each direction, the buffer one byte and one word
+/// from the area's start, and the buffer above and below the area's bytes.
+func overlap_all(req: UInt, xs: UInt) unsafe -> UInt {
+    var k: UInt = 0
+    while k < 8 {
+        let write = (k & 1) == 0
+        var d: UInt = 1
+        if (k & 2) != 0 {
+            d = word_bytes()
+        }
+        var aoff: UInt = 0
+        var bufoff: UInt = d
+        if (k & 4) != 0 {
+            aoff = d
+            bufoff = 0
+        }
+        var area: Int = 1
+        var rbase = xs + 512
+        if write {
+            area = 0
+            rbase = xs + 256
+        }
+        if not overlap_one(req, area, write, rbase, aoff, bufoff, 7 + k) {
+            return EXIT_CHECK + 1 + k
+        }
+        k = k + 1
+    }
+    EXIT_TAKEN
+}
+
+func overlap_client() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    if VARIANT == 1 {
+        return EXIT_TAKEN
+    }
+    XS = map_piece(HANDLE_X, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if XS == 0 {
+        return EXIT_SETUP
+    }
+    clear_send()
+    put_area(0, XS + 256, 128, ACCESS_WRITE)
+    put_area(1, XS + 512, 128, ACCESS_READ)
+    if call(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    EXIT_TAKEN
+}
+
+func overlap_server() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    var mapping_x: UInt = 0
+    XS = map_piece(HANDLE_X, MAP_READ | MAP_WRITE, &var mapping_x)
+    if SB == 0 || XS == 0 {
+        return EXIT_SETUP
+    }
+    if VARIANT == 1 {
+        // A process serving its own pipe: the same areas, lent to itself.
+        INLET = INLET2
+        clear_send()
+        put_area(0, XS + 256, 128, ACCESS_WRITE)
+        put_area(1, XS + 512, 128, ACCESS_READ)
+        if post(areas_bytes()) != STATUS_OK {
+            return EXIT_CHECK + 20
+        }
+    }
+    if take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    let code = overlap_all(req, XS)
+    if code != EXIT_TAKEN {
+        return code
+    }
+    if reply_plain(req) != STATUS_OK {
+        return EXIT_CHECK + 30
+    }
+    EXIT_TAKEN
+}
+
+// -----------------------------------------------------------------------------
+// Trial 5: the question
+// -----------------------------------------------------------------------------
+
+func query_client() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    clear_send()
+    if VARIANT == 0 {
+        put_area(0, MA, 100, ACCESS_READ)
+        put_area(1, MA + 256, 200, ACCESS_WRITE)
+    } else {
+        put_area(0, MA, 64, ACCESS_WRITE)
+    }
+    if call(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    EXIT_TAKEN
+}
+
+/// An op of no bytes at `off` on slot `slot`, in a direction, and the length
+/// it should answer.
+func asks(req: UInt, slot: Int, write: Bool, off: UInt, want: UInt) unsafe -> Bool {
+    var status = STATUS_OK
+    if write {
+        status = wr(req, slot, off, SB, 0)
+    } else {
+        status = rd(req, slot, off, SB, 0)
+    }
+    status == STATUS_OK && VALUE == want
+}
+
+func query_server() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if VARIANT == 0 {
+        if not asks(req, 0, false, 0, 100) || not asks(req, 0, true, 0, 0) ||
+           not asks(req, 1, false, 0, 0) || not asks(req, 1, true, 0, 200) {
+            return EXIT_CHECK + 1
+        }
+        // At the length: no bytes, and still a question.
+        if not asks(req, 0, false, 100, 100) || not asks(req, 1, true, 200, 200) {
+            return EXIT_CHECK + 2
+        }
+    } else {
+        if not asks(req, 0, true, 0, 64) || not asks(req, 0, false, 0, 0) ||
+           not asks(req, 1, false, 0, 0) || not asks(req, 1, true, 0, 0) {
+            return EXIT_CHECK + 1
+        }
+    }
+    if reply_plain(req) != STATUS_OK {
+        return EXIT_CHECK + 3
+    }
+    EXIT_TAKEN
+}
+
+// -----------------------------------------------------------------------------
+// Trials 6 to 12: the server's own mistakes, and a request nobody can serve
+// -----------------------------------------------------------------------------
+
+/// The client of the trials whose server ends itself: it lends what its
+/// variant says, calls, and is told `PeerClosed` when the server ends. A
+/// variant that has the client let go of its claim posts instead, and ends.
+/// `areas` says how many: 2, or 1 where the second slot is to be absent.
+func doomed_server_client(areas: Int, over_m2: Bool) unsafe -> UInt {
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    var at = MA
+    if over_m2 {
+        at = M2ADDR
+    }
+    fill_pat(at, 100, 3, 0)
+    clear_send()
+    put_area(0, at, 100, ACCESS_READ)
+    if areas > 1 {
+        put_area(1, MA + 256, 200, ACCESS_WRITE)
+    }
+    if call(areas_bytes()) != STATUS_PEER_CLOSED {
+        return EXIT_CHECK + 1
+    }
+    EXIT_TAKEN
+}
+
+/// The client that lets go: post, drop the claim, end.
+func letting_go_client() unsafe -> UInt {
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, 100, 3, 0)
+    clear_send()
+    put_area(0, MA, 100, ACCESS_READ)
+    put_area(1, MA + 256, 200, ACCESS_WRITE)
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if sos_handle_release(CLAIM) != STATUS_OK {
+        return EXIT_CHECK + 2
+    }
+    EXIT_TAKEN
+}
+
+/// Trial 6: variants 0 to 6 each make one op the server's own mistake about
+/// the range, 7 does it on an abandoned request, 8 on one whose sender is
+/// being ended.
+func range_client() unsafe -> UInt {
+    if VARIANT > 8 {
+        return EXIT_NO_VARIANT
+    }
+    if VARIANT == 7 {
+        return letting_go_client()
+    }
+    if VARIANT == 8 {
+        return doomed_server_client(1, true)
+    }
+    if VARIANT == 2 || VARIANT == 3 {
+        return doomed_server_client(1, false)
+    }
+    doomed_server_client(2, false)
+}
+
+func range_server() unsafe -> UInt {
+    if VARIANT > 8 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if VARIANT == 0 {
+        let _ = rd(req, 1, 0, SB, 8)
+    } else if VARIANT == 1 {
+        let _ = wr(req, 0, 0, SB, 8)
+    } else if VARIANT == 2 {
+        let _ = rd(req, 1, 0, SB, 8)
+    } else if VARIANT == 3 {
+        let _ = wr(req, 1, 0, SB, 8)
+    } else if VARIANT == 4 {
+        let _ = rd(req, 0, 101, SB, 0)
+    } else if VARIANT == 5 {
+        let _ = rd(req, 0, 90, SB, 20)
+    } else if VARIANT == 6 {
+        let _ = rd(req, 0, UInt.max - 3, SB, 8)
+    } else if VARIANT == 7 {
+        let _ = rd(req, 1, 0, SB, 8)
+    } else {
+        // The lend is over when the client's memory is found gone: the first
+        // op after the launcher unmaps it dooms the client and is answered
+        // `NoArea`, and the absent slot is still the server's own mistake.
+        if rd(req, 0, 0, SB, 8) != STATUS_OK {
+            return EXIT_CHECK + 1
+        }
+        if svc(SVC_UNMAP) != STATUS_OK {
+            return EXIT_CHECK + 2
+        }
+        if rd(req, 0, 0, SB, 8) != STATUS_NO_AREA {
+            return EXIT_CHECK + 3
+        }
+        let _ = rd(req, 1, 0, SB, 8)
+    }
+    EXIT_SURVIVED
+}
+
+/// Trial 7.
+func limit_client() unsafe -> UInt {
+    if VARIANT > 2 {
+        return EXIT_NO_VARIANT
+    }
+    doomed_server_client(2, false)
+}
+
+func limit_server() unsafe -> UInt {
+    if VARIANT > 2 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    // The buffer is no buffer, so that a length or an index the count word
+    // refuses is the count word's refusal and not the buffer's.
+    let unmapped: UInt = 0x10
+    if VARIANT == 0 {
+        let _ = rd(req, 0, 0, unmapped, (PIPE_AREA_LEN_MAX as UInt) + 1)
+    } else if VARIANT == 1 {
+        let _ = rd(req, PIPE_MSG_AREAS, 0, unmapped, 8)
+    } else {
+        // A bit set high in the count word lands in the length.
+        let count = ((1 as UInt) << ((word() * 8 - 1) as UInt)) | (8 << 4)
+        var value: UInt = 0
+        let _ = sos_syscall3(req, OP_READ_AREA, 0, unmapped, count,
+                             (&var value) as UnsafePointer<UInt>)
+    }
+    EXIT_SURVIVED
+}
+
+/// Trial 8.
+func buffer_client() unsafe -> UInt {
+    if VARIANT > 4 {
+        return EXIT_NO_VARIANT
+    }
+    if VARIANT == 3 {
+        return letting_go_client()
+    }
+    doomed_server_client(2, false)
+}
+
+func buffer_server() unsafe -> UInt {
+    if VARIANT > 4 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    DR = map_piece(HANDLE_D, MAP_READ, &var MAPPING_SB)
+    if SB == 0 || DR == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    let unmapped: UInt = 0x10
+    if VARIANT == 0 {
+        let _ = rd(req, 0, 0, unmapped, 8)
+    } else if VARIANT == 1 {
+        let _ = rd(req, 0, 0, sos_text_end() - 64, 8)
+    } else if VARIANT == 2 {
+        let _ = rd(req, 0, 0, DR, 8)
+    } else if VARIANT == 3 {
+        let _ = rd(req, 0, 0, unmapped, 8)
+    } else {
+        let _ = wr(req, 1, 0, unmapped, 8)
+    }
+    EXIT_SURVIVED
+}
+
+/// Trial 9: a server that has narrowed its own ceiling.
+func denied_client() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    doomed_server_client(2, false)
+}
+
+func denied_server() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    // The ceiling bounds every obligation this process takes from now on.
+    let area_bit = (1 as UInt) << 11
+    if sos_process_restrict_rights(PROC, HandleKind.PipeRequest as UInt,
+                                   UInt.max ^ area_bit) != STATUS_OK {
+        return EXIT_SETUP
+    }
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let _ = rd(TAKE[0], 0, 0, SB, 8)
+    EXIT_SURVIVED
+}
+
+/// Trial 10: the obligation's word kept past the reply.
+func after_reply_client() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    clear_send()
+    put_area(0, MA, 100, ACCESS_READ)
+    if call(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    EXIT_TAKEN
+}
+
+func after_reply_server() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if reply_plain(req) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    let _ = rd(req, 0, 0, SB, 8)
+    EXIT_SURVIVED
+}
+
+/// Trial 11: variant 0 has the client drop its claim and end, 1 has the
+/// launcher kill it, and the server's op finds the claim gone and lives.
+func abandon_client() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    if VARIANT == 0 {
+        return letting_go_client()
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, 100, 3, 0)
+    clear_send()
+    put_area(0, MA, 100, ACCESS_READ)
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    let _ = svc(SVC_KILL)
+    park_forever()
+    EXIT_SURVIVED
+}
+
+func abandon_server() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if VARIANT == 1 {
+        let gone = wait_client_gone()
+        if gone != 0 {
+            return gone
+        }
+    }
+    if rd(req, 0, 0, SB, 8) != STATUS_PEER_CLOSED {
+        return EXIT_CHECK + 2
+    }
+    EXIT_TAKEN
+}
+
+/// Trial 12: the client posts, then carries its claim to the server in a
+/// second message and ends. The server holds the claim, so the request is not
+/// abandoned, and its sender is gone.
+func dead_client() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, 100, 3, 0)
+    clear_send()
+    put_area(0, MA, 100, ACCESS_READ)
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    var i: Int = 0
+    while i < SEND_WORDS {
+        PLAIN[i] = 0
+        i = i + 1
+    }
+    PLAIN[2] = CLAIM
+    var claim_out: UInt = 0
+    if sos_pipe_inlet_post(INLET, (&var PLAIN) as UnsafePointer<UInt>,
+                           plain_bytes(),
+                           (&var claim_out) as UnsafePointer<UInt>) != STATUS_OK {
+        return EXIT_CHECK + 2
+    }
+    EXIT_TAKEN
+}
+
+func dead_server() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if take() != STATUS_OK || take_first_handle() == NONE {
+        return EXIT_CHECK + 1
+    }
+    let gone = wait_client_gone()
+    if gone != 0 {
+        return gone
+    }
+    if rd(req, 0, 0, SB, 8) != STATUS_REVOKED {
+        return EXIT_CHECK + 3
+    }
+    EXIT_TAKEN
+}
+
+// -----------------------------------------------------------------------------
+// Trials 13 to 17: the client's memory gone
+// -----------------------------------------------------------------------------
+
+/// The second thread of the client: it waits to be told, unmaps `M`, tells
+/// the server, and parks.
+func unmapping_worker() unsafe {
+    let _ = wait_go()
+    let _ = sos_mapping_unmap(MAPPING_M)
+    let _ = signal_peer()
+    park_forever()
+}
+
+/// Trial 13: the way the client's memory goes. 0: its posting thread unmaps
+/// after the `Post`; 1: a sibling thread while the posting thread is parked
+/// in a `Call`; 2: the launcher, while the client is parked in a `Call`; 3: as
+/// 1 with a `Read` area; 4: a process serving its own pipe.
+func gone_client(system: &System) unsafe -> UInt {
+    if VARIANT > 4 {
+        return EXIT_NO_VARIANT
+    }
+    if VARIANT == 4 {
+        return EXIT_TAKEN
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    var access = ACCESS_WRITE
+    var seed: UInt = 9
+    if VARIANT == 3 {
+        access = ACCESS_READ
+        seed = 3
+    }
+    var at = MA
+    if VARIANT == 2 {
+        at = M2ADDR
+    }
+    fill_pat(at, PATTERN_LEN, seed, 0)
+    clear_send()
+    put_area(0, at, PATTERN_LEN, access)
+    if VARIANT == 0 {
+        if post(areas_bytes()) != STATUS_OK {
+            return EXIT_CHECK + 1
+        }
+        let _ = wait_go()
+        let _ = sos_mapping_unmap(MAPPING_M)
+        let _ = signal_peer()
+        park_forever()
+        return EXIT_SURVIVED
+    }
+    if VARIANT == 1 || VARIANT == 3 {
+        let me = try system.process_self() catch { return EXIT_SETUP }
+        let worker = try me.thread_create(stack_top: stack_top(), arg: 1) catch {
+            return EXIT_SETUP
+        }
+        let _ = worker.start()
+    }
+    let _ = call(areas_bytes())
+    EXIT_SURVIVED
+}
+
+func gone_server() unsafe -> UInt {
+    if VARIANT > 4 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 {
+        return EXIT_SETUP
+    }
+    // A view of the memory the client's area lies in, to see what the ops left.
+    if VARIANT == 2 {
+        MV2 = map_piece(HANDLE_MV2, MAP_READ | MAP_WRITE, &var MAPPING_MV)
+        if MV2 == 0 {
+            return EXIT_SETUP
+        }
+    } else if VARIANT < 4 {
+        MV = map_piece(HANDLE_MV, MAP_READ | MAP_WRITE, &var MAPPING_MV)
+        if MV == 0 {
+            return EXIT_SETUP
+        }
+    }
+    let read = VARIANT == 3
+    if VARIANT == 4 {
+        // A process serving its own pipe lends itself an area, unmaps it, and
+        // copies: it is ended, and nothing after the op runs.
+        var mapping_x: UInt = 0
+        XS = map_piece(HANDLE_X, MAP_READ | MAP_WRITE, &var mapping_x)
+        if XS == 0 {
+            return EXIT_SETUP
+        }
+        INLET = INLET2
+        clear_send()
+        put_area(0, SB, PATTERN_LEN, ACCESS_WRITE)
+        if post(areas_bytes()) != STATUS_OK || take() != STATUS_OK {
+            return EXIT_SETUP
+        }
+        if sos_mapping_unmap(MAPPING_SB) != STATUS_OK {
+            return EXIT_SETUP
+        }
+        let _ = wr(TAKE[0], 0, 0, XS, PATTERN_LEN)
+        // A line this process does not reach.
+        let system = System(boot_handle: BOOT)
+        let _ = system.debug_print("SOS areaops: the copy answered\n")
+        return EXIT_SURVIVED
+    }
+    if take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if read {
+        if rd(req, 0, 0, SB, PATTERN_LEN) != STATUS_OK || VALUE != PATTERN_LEN ||
+           not check_pat(SB, PATTERN_LEN, 3, 0) {
+            return EXIT_CHECK + 1
+        }
+    } else {
+        fill_pat(SB, PATTERN_LEN, 3, 0)
+        if wr(req, 0, 0, SB, PATTERN_LEN) != STATUS_OK || VALUE != PATTERN_LEN {
+            return EXIT_CHECK + 1
+        }
+    }
+    if VARIANT == 2 {
+        if svc(SVC_UNMAP) != STATUS_OK {
+            return EXIT_CHECK + 2
+        }
+    } else {
+        let _ = signal_peer()
+        let _ = wait_go()
+    }
+    var status = STATUS_OK
+    if read {
+        status = rd(req, 0, 0, SB, PATTERN_LEN)
+    } else {
+        status = wr(req, 0, 0, SB, PATTERN_LEN)
+    }
+    if status != STATUS_NO_AREA {
+        return EXIT_CHECK + 3
+    }
+    // The client's teardown dropped its claim, which the next op finds.
+    if rd(req, 0, 0, SB, 0) != STATUS_PEER_CLOSED {
+        return EXIT_CHECK + 4
+    }
+    // What the first op left is whole in the memory.
+    var view = MV
+    if VARIANT == 2 {
+        view = MV2
+    }
+    if not check_pat(view, PATTERN_LEN, 3, 0) {
+        return EXIT_CHECK + 5
+    }
+    EXIT_TAKEN
+}
+
+/// Trials 14 and 15: the client lends a `Write` area over `M`, unmaps it and
+/// maps it again at the same address, writable (14) or read-only (15), then
+/// waits for the reply.
+func remap_client() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, PATTERN_LEN, 4, 0)
+    clear_send()
+    put_area(0, MA, PATTERN_LEN, ACCESS_WRITE)
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if TRIAL == 14 {
+        // The server copies once before the memory is mapped again.
+        let _ = wait_go()
+    }
+    if sos_mapping_unmap(MAPPING_M) != STATUS_OK {
+        return EXIT_SETUP
+    }
+    var access = MAP_READ | MAP_WRITE
+    if TRIAL == 15 {
+        access = MAP_READ
+    }
+    if map_piece(HANDLE_M, access, &var MAPPING_M) != MA {
+        return EXIT_SETUP
+    }
+    if TRIAL == 14 {
+        let _ = signal_peer()
+    }
+    if resolve() != STATUS_OK {
+        return EXIT_CHECK + 2
+    }
+    if not check_pat(MA, PATTERN_LEN, 6, 0) {
+        return EXIT_CHECK + 3
+    }
+    EXIT_TAKEN
+}
+
+func remap_server() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    MV = map_piece(HANDLE_MV, MAP_READ | MAP_WRITE, &var MAPPING_MV)
+    if SB == 0 || MV == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    fill_pat(SB, PATTERN_LEN, 5, 0)
+    if TRIAL == 14 {
+        // One copy, the memory taken out and mapped again at its address, and
+        // a second copy that reaches the bytes where they are now.
+        if wr(req, 0, 0, SB, PATTERN_LEN) != STATUS_OK || VALUE != PATTERN_LEN {
+            return EXIT_CHECK + 1
+        }
+        let _ = signal_peer()
+        let _ = wait_go()
+        fill_pat(SB, PATTERN_LEN, 6, 0)
+        if wr(req, 0, 0, SB, PATTERN_LEN) != STATUS_OK || VALUE != PATTERN_LEN {
+            return EXIT_CHECK + 2
+        }
+        if reply_plain(req) != STATUS_OK {
+            return EXIT_CHECK + 3
+        }
+        return EXIT_TAKEN
+    }
+    // Read-only now: the bytes are no destination, and the client is ended.
+    if wr(req, 0, 0, SB, PATTERN_LEN) != STATUS_NO_AREA {
+        return EXIT_CHECK + 1
+    }
+    if wr(req, 0, 0, SB, 0) != STATUS_PEER_CLOSED {
+        return EXIT_CHECK + 2
+    }
+    // The client's own pattern is what `M` still holds.
+    if not check_pat(MV, PATTERN_LEN, 4, 0) {
+        return EXIT_CHECK + 3
+    }
+    EXIT_TAKEN
+}
+
+/// Trial 17: a `Write` area over writable bytes that are also mapped
+/// executable at another address.
+func alias_client() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, PATTERN_LEN, 4, 0)
+    clear_send()
+    put_area(0, MA, PATTERN_LEN, ACCESS_WRITE)
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    var mapping_rx: UInt = 0
+    if map_piece(HANDLE_M, MAP_READ | MAP_EXECUTE, &var mapping_rx) == 0 {
+        return EXIT_SETUP
+    }
+    let _ = resolve()
+    EXIT_SURVIVED
+}
+
+/// Trial 16: the client unmaps `M` after the first copy, and the launcher puts
+/// a pattern of its own there; no later op may reach it.
+func regrant_client() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, PATTERN_LEN, 4, 0)
+    clear_send()
+    put_area(0, MA, PATTERN_LEN, ACCESS_WRITE)
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    let _ = wait_go()
+    let _ = sos_mapping_unmap(MAPPING_M)
+    let _ = signal_peer()
+    park_forever()
+    EXIT_SURVIVED
+}
+
+func regrant_server() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    MV = map_piece(HANDLE_MV, MAP_READ | MAP_WRITE, &var MAPPING_MV)
+    if SB == 0 || MV == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    fill_pat(SB, PATTERN_LEN, 6, 0)
+    if wr(req, 0, 0, SB, PATTERN_LEN) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    let _ = signal_peer()
+    let _ = wait_go()
+    // The launcher now holds the memory under a pattern of its own.
+    fill_pat(MV, PATTERN_LEN, 9, 0)
+    if wr(req, 0, 0, SB, PATTERN_LEN) != STATUS_NO_AREA {
+        return EXIT_CHECK + 3
+    }
+    if not check_pat(MV, PATTERN_LEN, 9, 0) {
+        return EXIT_CHECK + 4
+    }
+    if wr(req, 0, 0, SB, 0) != STATUS_PEER_CLOSED {
+        return EXIT_CHECK + 5
+    }
+    EXIT_TAKEN
+}
+
+// -----------------------------------------------------------------------------
+// The trials
+// -----------------------------------------------------------------------------
+
+func act_client(system: &System) unsafe -> UInt {
+    if TRIAL == 1 {
+        return basics_client()
+    }
+    if TRIAL == 2 {
+        return odd_client()
+    }
+    if TRIAL == 3 {
+        return full_client()
+    }
+    if TRIAL == 4 {
+        return overlap_client()
+    }
+    if TRIAL == 5 {
+        return query_client()
+    }
+    if TRIAL == 6 {
+        return range_client()
+    }
+    if TRIAL == 7 {
+        return limit_client()
+    }
+    if TRIAL == 8 {
+        return buffer_client()
+    }
+    if TRIAL == 9 {
+        return denied_client()
+    }
+    if TRIAL == 10 {
+        return after_reply_client()
+    }
+    if TRIAL == 11 {
+        return abandon_client()
+    }
+    if TRIAL == 12 {
+        return dead_client()
+    }
+    if TRIAL == 13 {
+        return gone_client(&system)
+    }
+    if TRIAL == 14 || TRIAL == 15 {
+        return remap_client()
+    }
+    if TRIAL == 16 {
+        return regrant_client()
+    }
+    if TRIAL == 17 {
+        return alias_client()
+    }
+    EXIT_NO_VARIANT
+}
+
+/// Trial 18: the server of a request root lent an area to and unmapped. The
+/// copy ends root, which stops the machine, so nothing after it is written.
+func root_server() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let _ = wr(TAKE[0], 0, 0, SB, PATTERN_LEN)
+    let system = System(boot_handle: BOOT)
+    let _ = system.debug_print("SOS arearoot: the copy answered\n")
+    EXIT_SURVIVED
+}
+
+func act_server() unsafe -> UInt {
+    if TRIAL == 18 {
+        return root_server()
+    }
+    if TRIAL == 1 {
+        return basics_server()
+    }
+    if TRIAL == 2 {
+        return odd_server()
+    }
+    if TRIAL == 3 {
+        return full_server()
+    }
+    if TRIAL == 4 {
+        return overlap_server()
+    }
+    if TRIAL == 5 {
+        return query_server()
+    }
+    if TRIAL == 6 {
+        return range_server()
+    }
+    if TRIAL == 7 {
+        return limit_server()
+    }
+    if TRIAL == 8 {
+        return buffer_server()
+    }
+    if TRIAL == 9 {
+        return denied_server()
+    }
+    if TRIAL == 10 {
+        return after_reply_server()
+    }
+    if TRIAL == 11 {
+        return abandon_server()
+    }
+    if TRIAL == 12 {
+        return dead_server()
+    }
+    if TRIAL == 13 {
+        return gone_server()
+    }
+    if TRIAL == 14 || TRIAL == 15 {
+        return remap_server()
+    }
+    if TRIAL == 16 {
+        return regrant_server()
+    }
+    if TRIAL == 17 {
+        return remap_server()
+    }
+    EXIT_NO_VARIANT
+}
+
+func first(boot_handle: UInt) unsafe {
+    BOOT = boot_handle
+    let system = System(boot_handle: boot_handle)
+    let proc = ask_process(boot_handle)
+    if proc == NONE {
+        return
+    }
+    PROC = proc
+    drain(proc)
+    var code = EXIT_SETUP
+    if ROLE == ROLE_CLIENT {
+        code = act_client(&system)
+    } else if ROLE == ROLE_SERVER {
+        code = act_server()
+    }
+    let _ = sos_process_exit(proc, code)
+}
+
+/// Whether this thread is the second one: the first parks the boot handle.
+func is_worker() unsafe -> Bool {
+    BOOT != 0
+}
+
+@export("_start")
+func _start(arg: UInt) {
+    if not is_worker() {
+        first(arg)
+    } else {
+        unmapping_worker()
+    }
+}

@@ -1,0 +1,187 @@
+// Root as the sender of a request that lends an area it then unmaps (spec
+// §2.1): a server child copies into the area, finds root's rows no longer grant
+// it, and root's end is the machine's.
+//
+// Root maps an allocation into itself, posts to the server lending a `Write`
+// area over it, unmaps it, and only then starts the server, so the server's
+// first copy is made after the area is gone. The kernel owes root the
+// `BadBuffer` fault found at that op, and a fault of root's stops the machine
+// with `ExitCode.ProcessFault`, after the line
+//
+//   SOS: process fault: buffer is outside the process's memory process=0x00000000
+//
+// Root prints a line before it starts the server, and the server's own line
+// that follows its copy is never written.
+//
+// It works at the C altitude because the send record is words this program
+// lays out, which the typed tier never lets a caller do.
+
+import sos.{System, ALL_RIGHTS, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
+            sos_system_process_self, sos_system_process_create,
+            sos_process_boot_handle_next, sos_process_give, sos_process_start,
+            sos_process_pipe_create, sos_process_event_create,
+            sos_pool_allocate, sos_memory_map, sos_mapping_unmap,
+            sos_pipe_inlet_post, sos_pipe_reply_resolve, sos_event_signal, sos_handle_mint,
+            sos_system_shutdown}
+
+extern "C" {
+    func sos_syscall3(handle: UInt, op: UInt, arg0: UInt, arg1: UInt, arg2: UInt,
+                      value_out: UnsafePointer<UInt>) -> UInt
+}
+
+static STATUS_OK: UInt = 0
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// The tags `child-area-ops` reads its server's boot set under.
+static TAG_BOOT: UInt = 31
+static TAG_VARIANT: UInt = 32
+static TAG_ROLE: UInt = 33
+static TAG_SB: UInt = 37
+static TAG_OUTLET: UInt = 40
+
+static ROLE_SERVER: UInt = 2
+
+/// Two pages, a whole grain on every profile.
+static PIECE_LEN: UInt = 0x2000
+
+static ACCESS_WRITE: UInt = 2
+static MAP_READ_WRITE: UInt = 3
+
+/// `MappingOp.Base`.
+static MAPPING_BASE: UInt = 1
+
+static SEND_WORDS: Int = 2 + PIPE_MSG_HANDLES
+static AREA_WORDS: Int = 3
+static AREAS_SEND_WORDS: Int = SEND_WORDS + AREA_WORDS * PIPE_MSG_AREAS
+static BOOT_WORDS: Int = 3
+
+unsafe static var SEND: [UInt; AREAS_SEND_WORDS] = [0; AREAS_SEND_WORDS]
+
+func word_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+/// Give `handle` to `child` under `tag`.
+func give(child: UInt, handle: UInt, tag: UInt) unsafe -> Bool {
+    sos_process_give(child, handle, tag, ALL_RIGHTS as UInt) == STATUS_OK
+}
+
+/// An Event of root's holding `value`, given to `child` under `tag`.
+func tell(proc: UInt, child: UInt, tag: UInt, value: UInt) unsafe -> Bool {
+    var ev: UInt = 0
+    if sos_process_event_create(proc, 0, (&var ev) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if value != 0 && sos_event_signal(ev, value) != STATUS_OK {
+        return false
+    }
+    give(child, ev, tag)
+}
+
+func run(boot_handle: UInt) unsafe -> UInt {
+    var proc: UInt = 0
+    if sos_system_process_self(boot_handle, ALL_RIGHTS as UInt,
+                               (&var proc) as UnsafePointer<UInt>) != STATUS_OK {
+        return 4
+    }
+    var rec: [UInt; BOOT_WORDS] = [0; BOOT_WORDS]
+    let cap = (BOOT_WORDS as UInt) * word_bytes()
+    if sos_process_boot_handle_next(proc, (&var rec) as UnsafePointer<UInt>, cap) != STATUS_OK {
+        return 1
+    }
+    let image = rec[2]
+    if sos_process_boot_handle_next(proc, (&var rec) as UnsafePointer<UInt>, cap) != STATUS_OK {
+        return 2
+    }
+    let ram = rec[2]
+    if sos_process_boot_handle_next(proc, (&var rec) as UnsafePointer<UInt>, cap) != STATUS_OK {
+        return 3
+    }
+    let pool = rec[2]
+
+    var child: UInt = 0
+    if sos_system_process_create(boot_handle, image, ram, 0,
+                                 (&var child) as UnsafePointer<UInt>) != STATUS_OK {
+        return 5
+    }
+    var lent: UInt = 0
+    var buffer: UInt = 0
+    if sos_pool_allocate(pool, PIECE_LEN, 0, 0, (&var lent) as UnsafePointer<UInt>) != STATUS_OK ||
+       sos_pool_allocate(pool, PIECE_LEN, 0, 0, (&var buffer) as UnsafePointer<UInt>) != STATUS_OK {
+        return 6
+    }
+
+    // Root's own view of the memory it lends.
+    var mapping: UInt = 0
+    if sos_memory_map(lent, proc, MAP_READ_WRITE, 0,
+                      (&var mapping) as UnsafePointer<UInt>) != STATUS_OK {
+        return 7
+    }
+    var at: UInt = 0
+    if sos_syscall3(mapping, MAPPING_BASE, 0, 0, 0,
+                    (&var at) as UnsafePointer<UInt>) != STATUS_OK {
+        return 8
+    }
+
+    var ends: [UInt; 2] = [0; 2]
+    if sos_process_pipe_create(proc, (&var ends) as UnsafePointer<UInt>,
+                               2 * word_bytes()) != STATUS_OK {
+        return 9
+    }
+    let inlet = ends[0]
+    let outlet = ends[1]
+
+    var system: UInt = 0
+    if sos_handle_mint(boot_handle, ALL_RIGHTS as UInt,
+                       (&var system) as UnsafePointer<UInt>) != STATUS_OK {
+        return 10
+    }
+    if not tell(proc, child, TAG_ROLE, ROLE_SERVER) ||
+       not tell(proc, child, TAG_VARIANT, 0) ||
+       not give(child, outlet, TAG_OUTLET) ||
+       not give(child, buffer, TAG_SB) ||
+       not give(child, system, TAG_BOOT) {
+        return 11
+    }
+
+    // The request: an area of 64 bytes the server may write, over the memory
+    // root has mapped.
+    var i: Int = 0
+    while i < AREAS_SEND_WORDS {
+        SEND[i] = 0
+        i = i + 1
+    }
+    SEND[SEND_WORDS] = at
+    SEND[SEND_WORDS + 1] = 64
+    SEND[SEND_WORDS + 2] = ACCESS_WRITE
+    var claim: UInt = 0
+    if sos_pipe_inlet_post(inlet, (&var SEND) as UnsafePointer<UInt>,
+                           (AREAS_SEND_WORDS as UInt) * word_bytes(),
+                           (&var claim) as UnsafePointer<UInt>) != STATUS_OK {
+        return 12
+    }
+    // The area is gone before the server's first copy.
+    if sos_mapping_unmap(mapping) != STATUS_OK {
+        return 13
+    }
+    let _ = System(boot_handle: boot_handle).debug_print("SOS arearoot: the area is unmapped, starting the server\n")
+    if sos_process_start(child, 1, TAG_BOOT) != STATUS_OK {
+        return 14
+    }
+    // Root waits on its own claim: the server's copy ends it first.
+    var reply: [UInt; 64] = [0; 64]
+    var value: UInt = 0
+    let _ = sos_pipe_reply_resolve(claim, (&var reply) as UnsafePointer<UInt>,
+                                   64 * word_bytes(),
+                                   (&var value) as UnsafePointer<UInt>)
+    0
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let why = run(boot_handle)
+    print("SOS arearoot: survived {}\n", why)
+    let _ = sos_system_shutdown(boot_handle, EXIT_FAILED)
+}

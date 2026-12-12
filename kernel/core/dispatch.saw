@@ -94,6 +94,9 @@ import sosabi.{
     BOOT_HANDLE_RECORD_WORDS,
     boot_handle_record_bytes,
     PIPE_BODY_BYTES,
+    PIPE_AREA_INDEX_BITS,
+    PipeAreaAccess,
+    PIPE_AREA_LEN_MAX,
     PIPE_MSG_HANDLES,
     PIPE_MSG_AREAS,
     PipeAreaRecord,
@@ -217,8 +220,8 @@ import kcore.result.{
 import kcore.pslot.{HandleEntry, processes, process_records, ProcessState,
                     body_of, has_body}
 import kcore.span.{DEST, HeldSpan, KernelSpan, NO_HELD_SPAN, NO_USER_ADDR,
-                   SOURCE, SOURCE_DEST, UserAddr, copy_in, copy_out, no_bytes,
-                   swap_word}
+                   SOURCE, SOURCE_DEST, UserAddr, copy_across, copy_in, copy_out,
+                   no_bytes, swap_word}
 import kcore.objects.{
     ClockObject,
     EventObject,
@@ -389,6 +392,7 @@ import kcore.process.{
     record_above_pid,
     record_of_pid,
     domain_changed,
+    doom_process,
     doomed,
     executable_at,
     generation_of,
@@ -6217,7 +6221,102 @@ func pipe_request_op_decoded(e: &Entry, op: PipeRequestOp, obj: &PipeRequestObje
             }
             pipe_request_sender(p, ExchangeIndex(obj.slot))
         },
+        // The two area ops (spec §2.1): one body, the direction the op's own.
+        case ReadArea -> {
+            if not obj.allows(PipeRequestRight.Area) {
+                fault_process(p, FaultReason.AccessDenied)
+            }
+            pipe_area_op(&e, p, ExchangeIndex(obj.slot), true, arg0, arg1, arg2)
+        },
+        case WriteArea -> {
+            if not obj.allows(PipeRequestRight.Area) {
+                fault_process(p, FaultReason.AccessDenied)
+            }
+            pipe_area_op(&e, p, ExchangeIndex(obj.slot), false, arg0, arg1, arg2)
+        },
     }
+}
+
+/// `ReadArea` (`read` set) and `WriteArea`: copy between an area of the request
+/// exchange `x` carries and the caller's own memory (spec §2.1), through the
+/// cross door. The value is the area's length for the op's direction.
+///
+/// The checks run in the order that decides whose mistake a refusal is. The
+/// caller's own arguments come first and end the caller: the count word's index
+/// and length, then its buffer. Then the exchange: its state is the kernel's
+/// own assertion; the range is judged against what the exchange says was lent,
+/// which the caller was told or can ask with an op of no bytes, and a range it
+/// does not hold ends the caller before any answer about the sender's state.
+/// Then three answers that end no one: an abandoned claim, a sender that is
+/// gone and a lend that is over (`lend_ended`) or a sender owed an end. Last
+/// the sender's memory as its rows stand at this op: a refusal is the sender's
+/// error, found at a late door, so the sender is owed the end and the caller is
+/// answered `NoArea`.
+///
+/// The op takes the kernel lock from entry to exit and no preemption point
+/// before the copy is done, so neither process's rows change between the two
+/// translations and the copy, and nothing is kept across ops: every op
+/// translates the sender's area again.
+func pipe_area_op(e: &Entry, p: ProcessIndex, x: ExchangeIndex, read: Bool,
+                  offset: UInt, buf: UInt, count: UInt) unsafe -> SyscallResult {
+    let area = (count & (((1 as UInt) << (PIPE_AREA_INDEX_BITS as UInt)) - 1)) as Int
+    let len = count >> (PIPE_AREA_INDEX_BITS as UInt)
+    if area >= PIPE_MSG_AREAS || len > (PIPE_AREA_LEN_MAX as UInt) {
+        fault_process(p, FaultReason.BadArg)
+    }
+    let b = entry_body(&e)
+    // The caller's own buffer is a destination for a read and a source for a
+    // write. It is asked before the exchange, so a bad buffer is the caller's
+    // fault whatever state the exchange is in.
+    let mine = if len != 0 {
+        try processes().at(b).grants.checked(
+            UserAddr(word: buf), len, if read { DEST } else { SOURCE },
+            align: 1) catch { fault_process(p, error) }
+    } else {
+        no_bytes(if read { DEST } else { SOURCE })
+    }
+    let (state, claims, access, lent_len, lent_at, ended) = borrow var ex = exchanges().at(x) {
+        (ex.state, ex.reply_refs, ex.areas[area].access, ex.areas[area].len as UInt,
+         ex.areas[area].user, ex.lend_ended)
+    }
+    match state {
+        case Taken -> {},
+        case _ -> {
+            fatal_kernel("an area op named an exchange that is not taken", x as UInt)
+        },
+    }
+    // What the area lends in this direction: its length when its access is the
+    // op's, and nothing otherwise.
+    let want = if read { PipeAreaAccess.Read as UInt8 } else { PipeAreaAccess.Write as UInt8 }
+    let held = if access == want { lent_len } else { 0 }
+    if offset > held || len > held - offset {
+        fault_process(p, FaultReason.BadArg)
+    }
+    if claims == 0 {
+        return op_status(SosStatus.PeerClosed)
+    }
+    if not sender_alive(x) {
+        return op_status(SosStatus.Revoked)
+    }
+    let sender = ProcessIndex(exchanges().at(x).sender_rec)
+    if ended || doomed(sender) {
+        return op_status(SosStatus.NoArea)
+    }
+    if len != 0 {
+        let sb = body_of(sender)
+        let theirs = try processes().at(sb).grants.checked(
+            lent_at.plus(offset), len, if read { SOURCE } else { DEST },
+            align: 1) catch {
+            doom_process(sender, FaultReason.BadBuffer)
+            return op_status(SosStatus.NoArea)
+        }
+        if read {
+            copy_across(&mine, generation_of(b), &theirs, generation_of(sb))
+        } else {
+            copy_across(&theirs, generation_of(sb), &mine, generation_of(b))
+        }
+    }
+    op_value(held)
 }
 
 /// Mint `p` a Process handle onto the sender of the request exchange `x`

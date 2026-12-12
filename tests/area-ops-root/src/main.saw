@@ -1,0 +1,362 @@
+// The area ops (spec §2.1), through `child-area-ops`.
+//
+// Root launches two processes from one image, a client and a server, once per
+// variant of the trial the image's build input names, and prints the status
+// word each ends with:
+//
+//   SOS areaops: variant 0: client 65543 server 65543
+//   ...
+//   SOS areaops: done
+//
+// A variant the trial does not have ends both with `NO_VARIANT`, which ends
+// the loop. The words are the §8 status: `Exited` with the child's own code 7
+// where every check of the trial held, and the fault the kernel ended it with
+// where a process made a mistake the kernel ends it for.
+//
+// Each child is given a pipe (the client's end and the server's), the memory
+// its trial lends and copies between, an Event of its own on a Waiter (the
+// other's way to tell it that an act has been made) and the other's Event to
+// signal, and a connection to root, which does for a trial what only a third
+// process can, as the launcher of both:
+//
+//   1  unmap the allocation it mapped into the client;
+//   2  kill the client.
+//
+// A server that waits for the client to be gone is told when root sees it end.
+//
+// Root starts the client first and lets it run until it parks, so a request is
+// staged before the server is started. Nothing ticks here, so every ordering
+// is a park, a death or a message.
+//
+// A server that ends while the client lives ends the client too, with a kill,
+// so a trial whose client should have been ended by the kernel reads red by
+// its status and not by a hang.
+
+import sos.{System, Process, Memory, Pool, Mapping, Waiter, Event, PipeInlet,
+            PipeOutlet, PipeRequest, PipeMsg, WaitPayload, SosStatus,
+            SystemRight, QuotaKind, MapAccess, PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.BadImage
+
+static TAG_BOOT: UInt = 31
+static TAG_VARIANT: UInt = 32
+static TAG_ROLE: UInt = 33
+static TAG_M: UInt = 34
+static TAG_M2ADDR: UInt = 35
+static TAG_X: UInt = 36
+static TAG_SB: UInt = 37
+static TAG_D: UInt = 38
+static TAG_INLET: UInt = 39
+static TAG_OUTLET: UInt = 40
+static TAG_INLET2: UInt = 41
+static TAG_SVC: UInt = 42
+static TAG_WAITER: UInt = 43
+static TAG_SIGNAL: UInt = 44
+static TAG_M_SERVER: UInt = 45
+static TAG_M2: UInt = 46
+
+static ROLE_CLIENT: UInt = 1
+static ROLE_SERVER: UInt = 2
+
+static KEY_GO: UInt = 5
+static KEY_CLIENT: UInt = 6
+static KEY_SERVER: UInt = 7
+static KEY_SVC: UInt = 8
+
+/// The services a child asks of root: the first body byte of its request.
+static SVC_UNMAP: UInt = 1
+static SVC_KILL: UInt = 2
+
+/// The code root kills the client with.
+static KILL_CODE: UInt = 7
+
+/// What a child of this launcher may ask its System object for.
+static CHILD_SYSTEM: UInt32 = (SystemRight.ProcessSelf | SystemRight.Debug
+                               | SystemRight.Transfer)
+
+/// The pieces behind a child's destination, which is allocated from the front
+/// of its pool and takes what they leave: two pages each, whole grains on every
+/// profile. The most pieces one pool holds is three.
+static PIECE_LEN: UInt = 0x2000
+static PIECES: UInt = 3
+
+/// The most variants a trial has, which the loop gives up after.
+static MAX_VARIANTS: UInt = 16
+
+/// `Exited` in the high bits and the code `NO_VARIANT` a child ends with when
+/// its trial has no variant of the number it was given.
+static NO_VARIANT_STATUS: UInt = 65626
+
+static_assert((1 * 65536) + 90 == 65626,
+              "an exit word is Exited in the high bits, then the code")
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS areaops: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS areaops: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS areaops: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    // Each child's image, then each child's destination, which is a pool here:
+    // the table's order.
+    var image_rec = try proc.boot_handle_next()
+    var image2_rec = try proc.boot_handle_next()
+    var pool0_rec = try proc.boot_handle_next()
+    var pool1_rec = try proc.boot_handle_next()
+    guard let image = image_rec.take_memory() else { return BUG }
+    guard let image2 = image2_rec.take_memory() else { return BUG }
+    guard let pool0 = pool0_rec.take_pool() else { return BUG }
+    guard let pool1 = pool1_rec.take_pool() else { return BUG }
+
+    var variant: UInt = 0
+    while variant < MAX_VARIANTS {
+        let (client_status, server_status) = try one_variant(
+            &system, &proc, &image, &image2, &pool0, &pool1, variant)
+        if client_status == NO_VARIANT_STATUS &&
+           server_status == NO_VARIANT_STATUS {
+            return
+        }
+        print("SOS areaops: variant {}: client {} server {}\n", variant,
+              client_status, server_status)
+        variant = variant + 1
+    }
+    return BUG
+}
+
+/// Give `child` an Event that carries `value`, under `tag`.
+func tell(proc: &Process, child: &Process, tag: UInt,
+          value: UInt) -> Result<Void, SosStatus> {
+    let ev = try proc.event_create()
+    try ev.signal(bits: value)
+    try child.give(event: move ev, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_memory(child: &Process, piece: Memory, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(memory: move piece, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_inlet(child: &Process, inlet: PipeInlet, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(inlet: move inlet, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_outlet(child: &Process, outlet: PipeOutlet, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(outlet: move outlet, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_event(child: &Process, event: Event, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(event: move event, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_waiter(child: &Process, waiter: Waiter, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(waiter: move waiter, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// What a child is given that is the same for both: its role and variant, its
+/// connection to root, and its System handle as the boot tag.
+func brief(system: &System, proc: &Process, child: &Process, role: UInt,
+           variant: UInt, svc: &PipeInlet) -> Result<Void, SosStatus> {
+    try tell(&proc, &child, TAG_ROLE, role)
+    try tell(&proc, &child, TAG_VARIANT, variant)
+    let mine = try svc.mint()
+    try give_inlet(&child, move mine, TAG_SVC)
+    let boot = try system.mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// One variant: a client and a server, started, served and waited for, and the
+/// status word each ended with.
+func one_variant(system: &System, proc: &Process, image: &Memory,
+                 image2: &Memory, pool0: &Pool, pool1: &Pool,
+                 variant: UInt) -> Result<(UInt, UInt), SosStatus> {
+    let room0 = try pool0.available()
+    let room1 = try pool1.available()
+    let dst0 = try pool0.allocate(len: room0.total - PIECES * PIECE_LEN)
+    let client = try system.process_create(image: &image, memory: &dst0)
+    let dst1 = try pool1.allocate(len: room1.total - PIECES * PIECE_LEN)
+    let server = try system.process_create(image: &image2, memory: &dst1)
+    let _ = move dst0
+    let _ = move dst1
+    try client.quota_set(kind: QuotaKind.Mapping, limit: 4)
+    try client.quota_set(kind: QuotaKind.Event, limit: 8)
+    try client.quota_set(kind: QuotaKind.Memory, limit: 8)
+    try client.quota_set(kind: QuotaKind.Handle, limit: 28)
+    try server.quota_set(kind: QuotaKind.Mapping, limit: 4)
+    try server.quota_set(kind: QuotaKind.Event, limit: 8)
+    try server.quota_set(kind: QuotaKind.Memory, limit: 8)
+    try server.quota_set(kind: QuotaKind.Handle, limit: 28)
+
+    // The pieces: `M` the client maps for itself, `M2` root maps into the
+    // client, `X` both map, `SB` the server's buffer, and `D` the server's
+    // read-only one. Root keeps a view of `M` and of `M2` of its own.
+    let m = try pool0.allocate(len: PIECE_LEN)
+    let m2 = try pool0.allocate(len: PIECE_LEN)
+    let x = try pool0.allocate(len: PIECE_LEN)
+    let sb = try pool1.allocate(len: PIECE_LEN)
+    let d = try pool1.allocate(len: PIECE_LEN)
+    let launched = try client.map(memory: &m2, access: RW)
+    let at_launched = try launched.base()
+
+    let pipe = try proc.pipe_create()
+    let (inlet, outlet) = move pipe
+    let inlet2 = try inlet.mint()
+    let svc_pair = try proc.pipe_create()
+    let (svc_in, svc_out) = move svc_pair
+
+    let ev_client = try proc.event_create()
+    let ev_server = try proc.event_create()
+    let waiter_client = try proc.waiter_create()
+    let waiter_server = try proc.waiter_create()
+    try waiter_client.add(event: &ev_client, key: KEY_GO)
+    try waiter_server.add(event: &ev_server, key: KEY_GO)
+
+    try brief(&system, &proc, &client, ROLE_CLIENT, variant, &svc_in)
+    try brief(&system, &proc, &server, ROLE_SERVER, variant, &svc_in)
+    try tell(&proc, &client, TAG_M2ADDR, at_launched)
+    let x_server = try x.mint()
+    let m_server = try m.mint()
+    let m2_server = try m2.mint()
+    try give_memory(&client, move m, TAG_M)
+    try give_memory(&client, move x, TAG_X)
+    try give_memory(&server, move x_server, TAG_X)
+    try give_memory(&server, move sb, TAG_SB)
+    try give_memory(&server, move d, TAG_D)
+    try give_memory(&server, move m_server, TAG_M_SERVER)
+    try give_memory(&server, move m2_server, TAG_M2)
+    try give_inlet(&client, move inlet, TAG_INLET)
+    try give_inlet(&server, move inlet2, TAG_INLET2)
+    try give_outlet(&server, move outlet, TAG_OUTLET)
+    try give_waiter(&client, move waiter_client, TAG_WAITER)
+    try give_waiter(&server, move waiter_server, TAG_WAITER)
+    let to_server = try ev_server.mint()
+    let to_client = try ev_client.mint()
+    try give_event(&client, move to_server, TAG_SIGNAL)
+    try give_event(&server, move to_client, TAG_SIGNAL)
+
+    let waiter = try proc.waiter_create()
+    try waiter.give(outlet: move svc_out, key: KEY_SVC) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try waiter.add(process: &client, key: KEY_CLIENT)
+    try waiter.add(process: &server, key: KEY_SERVER)
+
+    try client.start(boot_tag: TAG_BOOT)
+    let me = try proc.thread_self()
+    let _ = me.yield_now()
+    try server.start(boot_tag: TAG_BOOT)
+    let _ = me.yield_now()
+
+    var client_status: UInt = 0
+    var server_status: UInt = 0
+    var client_gone = false
+    var server_gone = false
+    while not (client_gone && server_gone) {
+        let wake = try waiter.wait()
+        let (key, what) = (move wake).open()
+        match what {
+            case Message(msg, request) -> {
+                try serve(&msg, move request, &client, &launched)
+            },
+            case Process(status) -> {
+                if key == KEY_CLIENT {
+                    client_status = status
+                    client_gone = true
+                    try waiter.remove(KEY_CLIENT)
+                    // The server may be waiting for exactly this.
+                    try ev_server.signal(bits: 2)
+                } else if key == KEY_SERVER {
+                    server_status = status
+                    server_gone = true
+                    try waiter.remove(KEY_SERVER)
+                    // A client that outlives its server is not waited for:
+                    // once it has had its turn (a call parked on the server
+                    // is answered as the server ends), it is killed if it is
+                    // still running.
+                    if not client_gone {
+                        let _ = me.yield_now()
+                        let now = try client.get_status()
+                        if (now >> 16) == 0 {
+                            let _ = client.kill(code: KILL_CODE)
+                        }
+                    }
+                } else {
+                    return BUG
+                }
+            },
+            case _ -> { return BUG },
+        }
+    }
+    let answer = (client_status, server_status)
+    return answer
+}
+
+/// Do what the message asks of root, and answer it with nothing.
+func serve(msg: &PipeMsg, request: PipeRequest, client: &Process,
+           launched: &Mapping) -> Result<Void, SosStatus> {
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let cmd = msg.bytes[0] as UInt
+    if cmd == SVC_UNMAP {
+        // The mapping root made into the client, taken out of it.
+        try launched.unmap()
+    } else if cmd == SVC_KILL {
+        try client.kill(code: KILL_CODE)
+    } else {
+        return BUG
+    }
+    let _ = (move request).reply(body: &body, len: 0)
+    return
+}
