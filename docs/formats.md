@@ -857,6 +857,10 @@ registers.LSR = { offset = 0x14 }
 - `root-region` -- name, optional. A plain module of `modules` whose
   `ROOT_REGION_TOP` the builder writes for each image it places, so root's
   region follows root's measured need. Default: the HAL's own number.
+- `kernel-optimize` -- string, optional, `"size"` or `"speed"`. The level the
+  board's kernels are compiled at: `-Oz` for size, `-O2` for speed. Default
+  `"size"`. A board whose fast memory holds the kernel's hot path stays at
+  size; one with room to spare may take speed.
 
 ### `[emulator]`
 

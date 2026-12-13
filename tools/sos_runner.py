@@ -2332,6 +2332,10 @@ ARCHES = [
         # HAL's assembly spells the user-state save and load with them, and a
         # user image's C is its own.
         "kernel_c_args": ["-mgeneral-regs-only"],
+        # The kernel's Saw is built for speed, as the board file says
+        # (`[board] kernel-optimize`): the 32 MiB kernel region holds the
+        # larger code, and there is no IRAM for the hot path to fit.
+        "kernel_optimize": "speed",
         "kernel_fp_free": True,
         "features": None,
         # There is one arm64 board, so its HAL is whole: its own `sink.c`, and
@@ -25425,11 +25429,13 @@ def _build_elf(case, arch, shared_objs, lld, clang):
     # defines them. Without it the `@export`s are refused by name; with it every
     # signature is checked against sawlang's runtime/ABI.md.
     #
-    # Every freestanding Saw build asks for -Oz: size is the scarce resource
-    # on target, and one configuration keeps one baseline. The C objects keep
+    # A freestanding Saw build asks for -Oz unless its board's
+    # `kernel-optimize` is speed: size is the scarce resource on most
+    # targets, and one configuration keeps one baseline. The C objects keep
     # their own -O2; blade-built packages get the same size level from the
     # builder's `--optimize size`.
-    cmd = tc().sawc() + [case["src"], "-o", obj, "-Oz",
+    level = "-O2" if arch.get("kernel_optimize") == "speed" else "-Oz"
+    cmd = tc().sawc() + [case["src"], "-o", obj, level,
                          "--freestanding", "--no-hidden-alloc",
                          "--runtime-provider", "--target", arch["triple"]]
     if arch["features"]:
@@ -26612,6 +26618,12 @@ HOSTED_MUTANTS = [
          new='ev = ev | POLLERR }',
          test='poll',
          why='a write end with no reader polls as an error without being writable'),
+    dict(name='kernel-level-ignored', package=SOSIMAGE_DIR,
+         file='src/build.saw',
+         old='if profile.kernel_optimize.equals("speed") { "-O2" } else { "-Oz" }',
+         new='"-Oz"',
+         test='kernel_args',
+         why="a kernel is built at -Oz whatever level its board states"),
     dict(name='archive-path-noncanonical', package=SOSIMAGE_DIR,
          file='src/archive.saw',
          old='    if not fault.is_empty() {\n        return refused(file, where_is(&e, "path"),',
@@ -27144,6 +27156,8 @@ def _profile_description(arch, clang, lld, native, linker_script,
         "native": [{"source": src, "object": obj} for src, obj in native],
         "linker_script": linker_script,
     }
+    if arch.get("kernel_optimize"):
+        profile["kernel_optimize"] = arch["kernel_optimize"]
     if blade is not None:
         profile["blade"] = blade
     if flash is not None:
