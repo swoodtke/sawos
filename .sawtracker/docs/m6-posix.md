@@ -2105,8 +2105,11 @@ tmpfs) copies the file into a fresh allocation once and keeps it, and
 answers each `Image` with a minted sibling. imagefs keys its cache by file
 alone, since its files never change; tmpfs keys it by file and write
 generation, never by a time a client can set (finding 2). Each checks the
-execute bit first (finding 1). `ProcessCreate` only reads its
-image, so one `Memory` serves every spawn of `toybox`.
+execute bit first (finding 1). The sibling carries `Map` and `Transfer` but
+not `MemoryRight.MapWrite` (spec §2.5), so a receiver can map it to read and
+never to write, and nothing it does changes what a later spawn loads.
+`ProcessCreate` only reads its image, so one `Memory` serves every spawn of
+`toybox`.
 
 ### 4.2 What is in the way, and what grows
 
