@@ -44,6 +44,11 @@
 //! held to the space its rows have above its link address
 //! (`sosimage.layout.check_window`).
 //!
+//! An image with an `[archive]` has each package its entries name built once,
+//! for the board's one link base, which only a board that translates has, and
+//! writes the archive (`build_archive`) as a child blob after the processes':
+//! its row is the plan's last, placed on a page and padded to one.
+//!
 //! A hand-written root's region table's rows are, in order: one image blob per
 //! process, one destination per process (its region), then `[rows] devices`,
 //! then `[rows] pools`, each its pool's region (`image_rows`). The image's `[limits]` over the board's
@@ -70,6 +75,7 @@
 //! coarser than 16 bytes, each child's blob is placed on and padded to the
 //! grain, since a root maps an image it runs in place (`blob_align`).
 
+import std.data.{Data}
 import std.directory.{Directory}
 import std.env.{Env}
 import std.file.{File}
@@ -81,8 +87,9 @@ import sosimage.flash.{load_segments}
 import sosimage.layout.{Ask, Placement, SlotAsk, Stagger, check_slot_pages, check_window,
                         child_slots, choose_range, first_placement, measured_root, place,
                         ram_span, region_align, root_trial, stagger_offset}
+import sosimage.archive.{ArchiveKind, archive_nodes, archive_packages, newc}
 import sosimage.package.{Extras, ModulePath, Optimize, build_process, check_header_bands, stock_root_extras, write_input,
-                         write_wifi_input}
+                         write_mount_input, write_wifi_input}
 import sosimage.plan.{ImagePlan, PlanSlabs, check_plan, plan_image, quota_of}
 import sosimage.declaration.{Declaration}
 import sosimage.envinput.{ssid_variable, wifi_from_environment}
@@ -97,7 +104,7 @@ import sosimage.kernel.{
 import sosimage.limits.{ImageLimits, PlanNeeds, plan_limits}
 import sosimage.profile.{Profile}
 import sosimage.regions.{BOOT_FLAG_NO_TICK, RegionKind}
-import sosimage.tool.{read_file, read_text, write_lines}
+import sosimage.tool.{read_file, read_text, write_file, write_lines}
 import sosimage.rules.{refused}
 
 /// The built-in heap a process is linked with when neither its declaration
@@ -297,6 +304,9 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
 
     // Every refusal that needs no build, before anything is built.
     try refuse_console_right(&image, sawos, product)
+    if image.has_archive && not board.placement.equals("translated") {
+        return refused(path, image.archive_at, "the image has an [archive], and the board {board.name} places processes at their own addresses: an archive's packages are linked once, at the one address a board that translates links every process at")
+    }
     let count = image.processes.len()
     // On an in-place board each child is first linked in the flash from the
     // start of the slot range, to measure it; its slot follows from the
@@ -376,7 +386,7 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
         }
         root_extras = try stock_root_extras(&plan, profile.word_bytes, out, "root", image.name)
         root_extras.optimize = Optimize.Size
-        plan_rows = stock_rows(&plan)
+        plan_rows = stock_rows(&plan, count)
         root_dir = "{sawos}/root"
     } else {
         var i = 0
@@ -501,6 +511,10 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
         try! children.push("{out}/{process.name}.sosimg")
         i = i + 1
     }
+    if image.has_archive {
+        try! children.push(try build_archive(&profile, &board, &image, sawos, product, out,
+                                             root_region, align, stack, path))
+    }
     p = 0
     while p < image.pools.len() {
         let region = regions.get(count + p)!
@@ -545,6 +559,55 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
         }
     }
     link(&profile, &spec)
+}
+
+/// Builds the image's archive into `OUT/archive.cpio` and answers its path:
+/// each package its entries name is built once, for the board's one link
+/// address (`first_placement` of the default process range, since a board that
+/// translates links every process at one base whatever its region), its image
+/// the entry's bytes, and each `file` entry's bytes are read from the path its
+/// value names from `sawos` or `product`.
+func build_archive(profile: &Profile, board: &Board, image: &ImageFile, sawos: String,
+                   product: String, out: String, root: Span, align: UInt64, stack: UInt64,
+                   file: String) -> Result<String, BuildError> {
+    let packages = archive_packages(&image.archive)
+    var images = Vector<Data>()
+    var k = 0
+    while k < packages.len() {
+        let package = packages.get(k) ?? ""
+        let name = "archive-{k}"
+        let placement = try first_placement(&board, root, align, stack, board.default_process,
+                                            None, Stagger.none(), name, file, image.archive_at)
+        let extras = Extras.none()
+        let built = try build_process(&profile, name, package_dir(package, sawos, product), out,
+                                      &placement, &extras)
+        try! images.push(try read_file(built.image))
+        k = k + 1
+    }
+    var contents = Vector<Data>()
+    var e = 0
+    while e < image.archive.len() {
+        let entry = image.archive.get(e)!
+        e = e + 1
+        var bytes = try! Data(capacity: 0)
+        if entry.kind == ArchiveKind.Package {
+            var at = 0
+            while not (packages.get(at) ?? "").equals(entry.source) {
+                at = at + 1
+            }
+            bytes = images.get(at)!
+        }
+        if entry.kind == ArchiveKind.File {
+            bytes = try read_file(package_dir(entry.source, sawos, product))
+        }
+        try! contents.push(bytes)
+    }
+    let nodes = archive_nodes(&image.archive, &contents)
+    let bytes = try newc(&nodes)
+    let path = "{out}/archive.cpio"
+    try write_file(path, bytes)
+    print("archive {nodes.len()} names, {bytes.len()} bytes")
+    return path
 }
 
 /// Refuses, on a board that translates, a process of `image` whose region in
@@ -740,6 +803,11 @@ public func process_extras(d: &Declaration, bound: &Bindings, board: &Board, pro
         if not value.process.equals(process) {
             continue
         }
+        if value.source == InputSource.Mounts {
+            try! modules.push(try write_mount_input(out, process, value.input,
+                                                    &bound.mount_points))
+            continue
+        }
         if value.source == InputSource.Environment {
             guard let credentials = try wifi_from_environment() else {
                 return BuildError(message: "the input {value.input} of the process {process} was bound to the environment, which no longer holds credentials ({ssid_variable()} is not set)")
@@ -764,25 +832,33 @@ public func input_path(source: InputSource, path: String, dir: String, hal: Stri
         case Image -> "{product}/{path}",
         case Board -> "{sawos}/{hal}/{path}",
         case Driver -> "{dir}/{path}",
-        case Environment -> "{dir}/{path}"
+        case Environment -> "{dir}/{path}",
+        case Mounts -> ""
     }
 }
 
 /// The rows after the blobs and destinations, as `plan` lays them out: a pool
 /// row's base and length are its region's, filled in once the pools are
-/// placed.
-func stock_rows(plan: &ImagePlan) -> Vector<RowSpec> {
+/// placed, and the archive's row is the blob `archive_blob`, the child after
+/// the processes', placed on a page.
+func stock_rows(plan: &ImagePlan, archive_blob: Int) -> Vector<RowSpec> {
     var rows = Vector<RowSpec>()
     var r = 0
     while r < plan.rows.len() {
         let row = plan.rows.get(r)!
+        if row.archive {
+            try! rows.push(RowSpec(what: "the archive's blob", kind: row.kind, blob: archive_blob,
+                                   base: 0, len: 0, page: true))
+            r = r + 1
+            continue
+        }
         let what = if row.kind != RegionKind.Pool { "{row.what}'s window" } else if row.heap.is_empty() {
             row.pool
         } else {
             row.heap
         }
         try! rows.push(RowSpec(what: what, kind: row.kind, blob: None, base: row.base,
-                               len: row.len))
+                               len: row.len, page: false))
         r = r + 1
     }
     move rows
@@ -851,7 +927,8 @@ public func image_rows(image: &ImageFile, regions: &Vector<Span>) -> Vector<RowS
     while i < image.row_devices.len() {
         let row = image.row_devices.get(i)!
         try! rows.push(RowSpec(what: "{row.window.device}'s window", kind: RegionKind.Device,
-                               blob: None, base: row.window.base, len: row.window.len))
+                               blob: None, base: row.window.base, len: row.window.len,
+                               page: false))
         i = i + 1
     }
     i = 0
@@ -860,7 +937,7 @@ public func image_rows(image: &ImageFile, regions: &Vector<Span>) -> Vector<RowS
         i = i + 1
         let region = regions.get(image.processes.len() + pool_index(&image, name))!
         try! rows.push(RowSpec(what: "the pool {name}", kind: RegionKind.Pool,
-                               blob: None, base: region.base, len: region.len))
+                               blob: None, base: region.base, len: region.len, page: false))
     }
     move rows
 }
@@ -874,7 +951,7 @@ func blob_and_destination_rows(image: &ImageFile, regions: &Vector<Span>) -> Vec
     while i < count {
         let process = image.processes.get(i)!
         try! rows.push(RowSpec(what: "{process.name}'s image blob", kind: RegionKind.Ram,
-                               blob: i, base: 0, len: 0))
+                               blob: i, base: 0, len: 0, page: false))
         i = i + 1
     }
     i = 0
@@ -882,7 +959,7 @@ func blob_and_destination_rows(image: &ImageFile, regions: &Vector<Span>) -> Vec
         let process = image.processes.get(i)!
         let region = regions.get(i)!
         try! rows.push(RowSpec(what: "{process.name}'s destination RAM", kind: RegionKind.Ram,
-                               blob: None, base: region.base, len: region.len))
+                               blob: None, base: region.base, len: region.len, page: false))
         i = i + 1
     }
     move rows

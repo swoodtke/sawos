@@ -1,0 +1,159 @@
+//! `[[mount]]` in an image description: a namespace server mounted into a host
+//! namespace server at a point.
+//!
+//!     [[mount]]
+//!     host = "namespaced"     # the process whose tree the point is in
+//!     at = "/tmp"             # its canonical absolute path; `/` for the root
+//!     server = "tmpfs"        # the process mounted there
+//!
+//! For each, the stock root makes one connection and gives its outlet to the
+//! host, under a tag of the host's `mounts` record (the record's own tag for
+//! the host's first mount in the image, the next tag for the second), and its
+//! inlet to the server, under its `mount` record's tag
+//! (`sosimage.plan.plan_image`). The host learns which point each of its tags
+//! is from the module `mountconfig`, which the builder writes into the host's
+//! build (`mount_config`): `MOUNTS`, how many there are, and `mount_tag(i)` and
+//! `mount_path(i)` for each, in the order the image lists them. The checks that
+//! need the processes' declarations are `sosimage.imagefile.bind`'s; those
+//! that need none are made here as the entries are read.
+//!
+//! Refused as the entries are read: a point that is not a canonical absolute
+//! path (`/` is one), a host that mounts itself, two mounts at one point of one
+//! host, and a server mounted twice.
+
+import toml.{TomlPosition, TomlTable}
+import sosimage.failure.{BuildError}
+import sosimage.rules.{check_name, holds, namespace_path_fault, only_keys, refused, text, where_is}
+
+/// One `[[mount]]`.
+public struct MountEntry {
+    host: String
+    /// The mount point, in the host's namespace.
+    point: String
+    server: String
+    at: TomlPosition
+}
+
+/// A mount made on a host, with the tag its handle is given under.
+public struct MountPoint {
+    host: String
+    tag: Int
+    point: String
+}
+
+/// The keys of one `[[mount]]`.
+public func mount_table_keys() -> Vector<String> {
+    ["host", "at", "server"]
+}
+
+/// Reads one `[[mount]]` and holds it to the entries before it in `before`.
+public func read_mount(t: &TomlTable, before: &Vector<MountEntry>,
+                       file: String) -> Result<MountEntry, BuildError> {
+    let known = mount_table_keys()
+    try only_keys(&t, &known, file, "[[mount]]")
+    let at = t.defined_at()
+    let host = try text(&t, "host", file)
+    try check_name(host, file, where_is(&t, "host"), "a mount's host")
+    let point = try text(&t, "at", file)
+    let fault = namespace_path_fault(point, true)
+    if not fault.is_empty() {
+        return refused(file, where_is(&t, "at"),
+                       "the mount point `{point}` {fault}: a point is a canonical absolute path in its host's namespace")
+    }
+    let server = try text(&t, "server", file)
+    try check_name(server, file, where_is(&t, "server"), "a mount's server")
+    if host.equals(server) {
+        return refused(file, at, "the process {host} is mounted on itself")
+    }
+    var i = 0
+    while i < before.len() {
+        let other = before.get(i)!
+        i = i + 1
+        if other.host.equals(host) && other.point.equals(point) {
+            return refused(file, at, "{host} has two mounts at `{point}`, here and at {other.at}: a point holds one")
+        }
+        if other.server.equals(server) {
+            return refused(file, at, "{server} is mounted twice, here and at {other.at}: a server takes one mount handle")
+        }
+    }
+    return MountEntry(host: host, point: point, server: server, at: at)
+}
+
+/// Refuses a ring in the mounts: a process that is, through the servers
+/// mounted into it and theirs, mounted into itself, which a lookup would be
+/// forwarded round for ever. The refusal names the mount that closes it.
+public func check_ring(mounts: &Vector<MountEntry>, file: String) -> Result<Void, BuildError> {
+    var m = 0
+    while m < mounts.len() {
+        let first = mounts.get(m)!
+        m = m + 1
+        // Every process reached from the server, walked once.
+        var reached = Vector<String>()
+        try! reached.push(first.server)
+        var w = 0
+        while w < reached.len() {
+            let at = reached.get(w) ?? ""
+            w = w + 1
+            if at.equals(first.host) {
+                return refused(file, first.at, "the process {first.host} is mounted into itself: {first.server}, mounted at `{first.point}` of {first.host}, has it mounted in turn: a lookup would be forwarded round the ring for ever")
+            }
+            var k = 0
+            while k < mounts.len() {
+                let other = mounts.get(k)!
+                k = k + 1
+                if other.host.equals(at) && not holds(&reached, other.server) {
+                    try! reached.push(other.server)
+                }
+            }
+        }
+    }
+    return
+}
+
+/// `text` as a Saw string literal.
+func quoted(text: String) -> String {
+    let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\}", "\\\}")
+    "\"{escaped}\""
+}
+
+/// The module `mountconfig` of the host `host`: its mounts in `points`, in
+/// the order they are given, each with the tag its handle is given under.
+public func mount_config(host: String, points: &Vector<MountPoint>) -> Vector<String> {
+    var mine = Vector<MountPoint>()
+    var i = 0
+    while i < points.len() {
+        let point = points.get(i)!
+        i = i + 1
+        if point.host.equals(host) {
+            try! mine.push(point)
+        }
+    }
+    var lines = Vector<String>()
+    try! lines.push("//! Generated by sosimage: the mounts the image makes on this process.")
+    try! lines.push("")
+    try! lines.push("/// How many mounts there are.")
+    try! lines.push("public static MOUNTS: Int = {mine.len()}")
+    try! lines.push("")
+    try! lines.push("/// The tag mount `index`'s handle is given under; 0 past the last.")
+    try! lines.push("public func mount_tag(index: Int) -> UInt \{")
+    var m = 0
+    while m < mine.len() {
+        let tag = (mine.get(m)!).tag
+        try! lines.push("    if index == {m} \{ return {tag} \}")
+        m = m + 1
+    }
+    try! lines.push("    return 0")
+    try! lines.push("\}")
+    try! lines.push("")
+    try! lines.push("/// Mount `index`'s point; empty past the last.")
+    try! lines.push("public func mount_path(index: Int) -> String \{")
+    m = 0
+    while m < mine.len() {
+        let path = quoted((mine.get(m)!).point)
+        try! lines.push("    if index == {m} \{ return {path} \}")
+        m = m + 1
+    }
+    try! lines.push("    return \"\"")
+    try! lines.push("\}")
+    return move lines
+}

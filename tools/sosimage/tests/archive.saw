@@ -1,0 +1,309 @@
+// The image's archive: `[archive]` read and refused by each rule, the names
+// and the bytes it comes to (a golden newc archive, the directories its
+// paths run through, hard links written as `cpio` writes them), the
+// directories and packages it names.
+
+import std.data.{Data}
+import sosimage.archive.{ArchiveEntry, ArchiveKind, ArchiveNode, archive_dirs, archive_nodes,
+                         archive_packages, newc, read_archive}
+import sosimage.failure.{BuildError}
+import sosimage.rules.{parse_description}
+
+func read(files: String) -> Result<Vector<ArchiveEntry>, BuildError> {
+    let doc = try parse_description("format = 1\n[archive]\nfiles = [{files}]\n", "a.toml")
+    borrow let root = doc.root() {
+        if let t = root.table("archive") {
+            return read_archive(&t, "a.toml")
+        }
+    }
+    return BuildError(message: "the test's archive vanished")
+}
+
+func entries(files: String) -> Vector<ArchiveEntry> {
+    try! read(files)
+}
+
+func refusal(files: String) -> String {
+    match read(files) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+// The reader refuses `files` with a message that holds `needle`.
+func expect_refusal(files: String, needle: String) {
+    let got = refusal(files)
+    if not got.contains(needle) {
+        print("expected: {needle}")
+        print("got:      {got}")
+    }
+    assert(got.contains(needle), "the archive reader's refusal holds [{needle}]")
+}
+
+// The archive reader refuses a table that is not `[archive]` with `files`.
+func expect_table_refusal(text: String, needle: String) {
+    let doc = try! parse_description(text, "a.toml")
+    var got = ""
+    borrow let root = doc.root() {
+        if let t = root.table("archive") {
+            got = match read_archive(&t, "a.toml") {
+                case Ok(_) -> "",
+                case Err(e) -> e.message
+            }
+        }
+    }
+    if not got.contains(needle) {
+        print("expected: {needle}")
+        print("got:      {got}")
+    }
+    assert(got.contains(needle), "the archive table's refusal holds [{needle}]")
+}
+
+func text_data(s: String) -> Data {
+    var d = try! Data(capacity: 16)
+    var i = 0
+    while i < s.len() {
+        try! d.push(s.byte_at(i))
+        i = i + 1
+    }
+    d
+}
+
+func nothing() -> Data {
+    try! Data(capacity: 0)
+}
+
+// Each byte of `d` as the character it is, a NUL as `.`.
+func shown(d: &Data) -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < d.len() {
+        let b = d.get(i) ?? Byte(0)
+        if b == 0 {
+            try! out.append(".")
+        } else {
+            try! out.append(b)
+        }
+        i = i + 1
+    }
+    out.build()
+}
+
+// One header as the format spells it: the magic, then thirteen fields of
+// eight hexadecimal digits, the ids, the time, the device numbers and the
+// check all 0.
+func header(ino: String, mode: String, nlink: String, size: String, namesize: String) -> String {
+    let zero = "00000000"
+    "070701{ino}{mode}{zero}{zero}{nlink}{zero}{size}{zero}{zero}{zero}{zero}{namesize}{zero}"
+}
+
+// The size of the file whose header is at `at` in `d`, and its name, as the
+// format's own arithmetic finds the next header: 110 bytes, the name and its
+// NUL padded to four, the data padded to four.
+struct Header {
+    name: String
+    mode: Int
+    nlink: Int
+    ino: Int
+    size: Int
+    next: Int
+}
+
+func field(d: &Data, at: Int, n: Int) -> Int {
+    var v = 0
+    var i = 0
+    while i < 8 {
+        let c = (d.get(at + 6 + 8 * n + i) ?? Byte(48)) as Int
+        let digit = if c >= 97 { c - 87 } else { c - 48 }
+        v = v * 16 + digit
+        i = i + 1
+    }
+    v
+}
+
+func header_at(d: &Data, at: Int) -> Header {
+    assert((d.get(at) ?? Byte(0)) == Byte(48) && (d.get(at + 5) ?? Byte(0)) == Byte(49), "a newc header: 070701")
+    let size = field(&d, at, 6)
+    let namesize = field(&d, at, 11)
+    var name = StringBuilder()
+    var i = 0
+    while i < namesize - 1 {
+        try! name.append(d.get(at + 110 + i) ?? Byte(0))
+        i = i + 1
+    }
+    let name_end = (at + 110 + namesize + 3) / 4 * 4
+    let data_end = (name_end + size + 3) / 4 * 4
+    Header(name: name.build(), mode: field(&d, at, 1), nlink: field(&d, at, 4),
+           ino: field(&d, at, 0), size: size, next: data_end)
+}
+
+// Every header of `d` up to the trailer, as `name:mode:nlink:ino:size`.
+func listing(d: &Data) -> Vector<String> {
+    var out = Vector<String>()
+    var at = 0
+    while true {
+        let h = header_at(&d, at)
+        if h.name.equals("TRAILER!!!") {
+            assert(h.next == d.len(), "the trailer ends the archive")
+            break
+        }
+        try! out.push("{h.name}:{h.mode}:{h.nlink}:{h.ino}:{h.size}")
+        at = h.next
+    }
+    move out
+}
+
+func contents_of(es: &Vector<ArchiveEntry>, files: &Vector<Data>) -> Vector<Data> {
+    var out = Vector<Data>()
+    var i = 0
+    while i < es.len() {
+        let e = es.get(i)!
+        let data = if e.kind == ArchiveKind.Package || e.kind == ArchiveKind.File {
+            files.get(i) ?? nothing()
+        } else {
+            nothing()
+        }
+        try! out.push(data)
+        i = i + 1
+    }
+    move out
+}
+
+func read_ok_and_modes() {
+    let es = entries("\{ path = \"/bin/tool\", package = \"sawos:tests/x\" \}, \{ path = \"/bin/t\", link = \"/bin/tool\" \}, \{ path = \"/tmp\", dir = true, mode = 0o700 \}, \{ path = \"/etc/m6.sh\", file = \"a/m6.sh\", mode = 0o600 \}, \{ path = \"/etc/motd\", file = \"a/motd\" \}")
+    assert(es.len() == 5, "five entries")
+    assert((es.get(0)!).kind == ArchiveKind.Package && (es.get(0)!).mode == 0x1ED, "a package is 0o755")
+    assert((es.get(0)!).source.equals("sawos:tests/x"), "its package")
+    assert((es.get(1)!).kind == ArchiveKind.Link && (es.get(1)!).source.equals("/bin/tool"), "a link")
+    assert((es.get(2)!).kind == ArchiveKind.Dir && (es.get(2)!).mode == 0x1C0, "a directory's own mode")
+    assert((es.get(3)!).kind == ArchiveKind.File && (es.get(3)!).mode == 0x180, "a file's own mode")
+    assert((es.get(4)!).mode == 0x1A4, "a file is 0o644")
+    let dirs = archive_dirs(&es)
+    assert(dirs.join(" ").equals("/bin /tmp /etc"), "the directories the paths run through and the stated ones: {dirs.join(" ")}")
+    let packages = archive_packages(&es)
+    assert(packages.join(" ").equals("sawos:tests/x"), "the packages to build")
+    let twice = entries("\{ path = \"/a\", package = \"p\" \}, \{ path = \"/b\", package = \"q\" \}, \{ path = \"/c\", package = \"p\" \}")
+    assert(archive_packages(&twice).join(" ").equals("p q"), "a package is built once however many entries name it")
+}
+
+func golden_bytes() {
+    // /a is a file of two links, /b its second name carrying the data, then a
+    // directory with its own mode.
+    let es = entries("\{ path = \"/a\", file = \"f\" \}, \{ path = \"/b\", link = \"/a\" \}, \{ path = \"/x\", dir = true, mode = 0o700 \}")
+    var contents = Vector<Data>()
+    try! contents.push(text_data("hi"))
+    try! contents.push(nothing())
+    try! contents.push(nothing())
+    let nodes = archive_nodes(&es, &contents)
+    let bytes = try! newc(&nodes)
+    let expected = "{header("00000001", "000081a4", "00000002", "00000000", "00000002")}a.{header("00000001", "000081a4", "00000002", "00000002", "00000002")}b.hi..{header("00000002", "000041c0", "00000002", "00000000", "00000002")}x.{header("00000000", "00000000", "00000001", "00000000", "0000000b")}TRAILER!!!...."
+    let got = shown(&bytes)
+    if not got.equals(expected) {
+        print("expected: {expected}")
+        print("got:      {got}")
+    }
+    assert(got.equals(expected), "the archive's bytes, header by header")
+    assert(bytes.len() % 4 == 0, "a whole number of words")
+}
+
+func directories_and_order() {
+    let es = entries("\{ path = \"/usr/bin/x\", file = \"f\" \}, \{ path = \"/usr\", dir = true, mode = 0o700 \}, \{ path = \"/tmp\", dir = true \}, \{ path = \"/etc/m6.sh\", file = \"g\" \}")
+    var files = Vector<Data>()
+    try! files.push(text_data("abc"))
+    try! files.push(nothing())
+    try! files.push(nothing())
+    try! files.push(text_data("0123456"))
+    let contents = contents_of(&es, &files)
+    let bytes = try! newc(&archive_nodes(&es, &contents))
+    let names = listing(&bytes)
+    // A directory a path runs through is written before the path, with the
+    // mode a later entry states for it, and once.
+    let want = "usr:{0x41c0}:2:1:0 usr/bin:{0x41ed}:2:2:0 usr/bin/x:{0x81a4}:1:3:3 tmp:{0x41ed}:2:4:0 etc:{0x41ed}:2:5:0 etc/m6.sh:{0x81a4}:1:6:7"
+    assert(names.join(" ").equals(want), "the names and their headers in order: {names.join(" ")}")
+    // A file's data, padded to four, follows its name.
+    assert(bytes.len() % 4 == 0, "padded to four")
+}
+
+func hard_links() {
+    // The links are listed before and after the file, and are written with
+    // it, the file first; each shares its inode and a count of the names, and
+    // only the last carries the data.
+    let es = entries("\{ path = \"/bin/ls\", link = \"/bin/toybox\" \}, \{ path = \"/bin/toybox\", package = \"p\" \}, \{ path = \"/bin/sh\", link = \"/bin/toybox\" \}, \{ path = \"/bin/cat\", link = \"/bin/toybox\" \}, \{ path = \"/etc/x\", file = \"f\" \}")
+    var files = Vector<Data>()
+    var i = 0
+    while i < 5 {
+        try! files.push(if i == 1 { text_data("ELF!") } else if i == 4 { text_data("x") } else { nothing() })
+        i = i + 1
+    }
+    let contents = contents_of(&es, &files)
+    let bytes = try! newc(&archive_nodes(&es, &contents))
+    let names = listing(&bytes)
+    let want = "bin:{0x41ed}:2:1:0 bin/toybox:{0x81ed}:4:2:0 bin/ls:{0x81ed}:4:2:0 bin/sh:{0x81ed}:4:2:0 bin/cat:{0x81ed}:4:2:4 etc:{0x41ed}:2:3:0 etc/x:{0x81a4}:1:4:1"
+    assert(names.join(" ").equals(want), "a file's names together, the data with the last: {names.join(" ")}")
+}
+
+func links_into_new_directories() {
+    // The file's directory, then the link's, then both names together.
+    let es = entries("\{ path = \"/bin/toybox\", file = \"f\" \}, \{ path = \"/usr/bin/env\", link = \"/bin/toybox\" \}")
+    var files = Vector<Data>()
+    try! files.push(text_data("ELF"))
+    try! files.push(nothing())
+    let contents = contents_of(&es, &files)
+    let bytes = try! newc(&archive_nodes(&es, &contents))
+    let names = listing(&bytes)
+    let want = "bin:16877:2:1:0 usr:16877:2:2:0 usr/bin:16877:2:3:0 bin/toybox:33188:2:4:0 usr/bin/env:33188:2:4:3"
+    assert(names.join(" ").equals(want), "a file's names together: {names.join(" ")}")
+}
+
+func refusals() {
+    let ok = "\{ path = \"/a\", file = \"f\" \}"
+    // Paths.
+    expect_refusal("\{ path = \"a/b\", file = \"f\" \}", "the archive path `a/b` is not absolute")
+    expect_refusal("\{ path = \"/\", dir = true \}", "the archive path `/` is the root, which names no entry")
+    expect_refusal("\{ path = \"/a//b\", file = \"f\" \}", "the archive path `/a//b` has an empty component")
+    expect_refusal("\{ path = \"/a/../b\", file = \"f\" \}", "the archive path `/a/../b` has a `..` component")
+    expect_refusal("\{ path = \"/a/./b\", file = \"f\" \}", "has a `.` component")
+    expect_refusal("\{ path = \"/a/\", dir = true \}", "the archive path `/a/` ends in `/`")
+    var run = StringBuilder()
+    var k = 0
+    while k < 256 {
+        try! run.append("x")
+        k = k + 1
+    }
+    let long = "/{run.build()}"
+    expect_refusal("\{ path = \"{long}\", file = \"f\" \}", "has a component longer than 255 bytes")
+    expect_refusal("\{ path = \"/a\\u0000b\", file = \"f\" \}", "has a control character")
+    expect_refusal("\{ path = \"/a\\nb\", file = \"f\" \}", "has a control character")
+    expect_refusal("\{ path = \"/a\\u007fb\", file = \"f\" \}", "has a control character")
+    // What an entry is.
+    expect_refusal("\{ path = \"/a\" \}", "the archive entry `/a` has 0 of `package`, `link`, `dir` and `file`; it has exactly one")
+    expect_refusal("\{ path = \"/a\", file = \"f\", package = \"p\" \}", "has 2 of `package`, `link`, `dir` and `file`")
+    expect_refusal("{ok}, \{ path = \"/d\", dir = false \}", "`dir` of `/d` is false")
+    expect_refusal("\{ path = \"/a\", file = \"f\", colour = \"red\" \}", "`colour` is not a key of an [archive] entry")
+    expect_refusal("\{ path = \"/a\", file = \"f\", mode = 0o10000 \}", "`mode` of `/a` is 0x1000: the permission bits are at most 0o7777")
+    expect_refusal("\{ path = \"/a\", file = \"f\", mode = \"0644\" \}", "a size or an address is a TOML integer")
+    expect_refusal("{ok}, \{ path = \"/l\", link = \"/a\", mode = 0o644 \}", "the link `/l` states a `mode`")
+    expect_refusal("{ok}, \{ path = \"/l\", link = \"a\" \}", "the link target `a` of `/l` is not absolute")
+    // Between entries.
+    expect_refusal("{ok}, \{ path = \"/a\", file = \"g\" \}", "the archive path `/a` is given twice")
+    expect_refusal("\{ path = \"/l\", link = \"/nothing\" \}", "the link `/l` names `/nothing`, which is no entry of the archive")
+    expect_refusal("{ok}, \{ path = \"/l\", link = \"/a\" \}, \{ path = \"/m\", link = \"/l\" \}", "the link `/m` names `/l`, which is a link itself")
+    expect_refusal("\{ path = \"/d\", dir = true \}, \{ path = \"/l\", link = \"/d\" \}", "the link `/l` names `/d`, a directory")
+    expect_refusal("{ok}, \{ path = \"/a/b\", file = \"g\" \}", "the archive path `/a/b` is under `/a`")
+    expect_refusal("\{ path = \"/a\", package = \"p\" \}, \{ path = \"/a/b\", dir = true \}", "is under `/a`")
+    // The table.
+    expect_table_refusal("format = 1\n[archive]\n", "`files` is missing")
+    expect_table_refusal("format = 1\n[archive]\nfiles = [\"/a\"]\n", "`files` in [archive] is an array of tables")
+    expect_table_refusal("format = 1\n[archive]\nfiles = []\nowner = 1\n", "`owner` is not a key of [archive]")
+    // A file's own mode survives where it is legal.
+    assert(refusal("{ok}, \{ path = \"/d/e\", file = \"g\", mode = 0o7777 \}").is_empty(), "the largest mode")
+}
+
+func main() {
+    read_ok_and_modes()
+    golden_bytes()
+    directories_and_order()
+    hard_links()
+    links_into_new_directories()
+    refusals()
+}

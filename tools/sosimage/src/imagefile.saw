@@ -22,6 +22,16 @@
 //! `arena` is `sosimage.product.process_arena`'s, and a heap's pool lies in
 //! the range `bind_heaps` picks and holds to the board.
 //!
+//! `[archive]` (`sosimage.archive`) and `[[mount]]` (`sosimage.mounts`) are
+//! the stock root's. An archive goes with exactly one process that has a
+//! `blob` record (`bind_archive`), and each mount is bound to the declarations
+//! of its host and its server (`bind_mounts`): the host has a `mounts`
+//! record with a tag left, the server a `mount` record, and a point other than
+//! `/` is a directory of the host's tree (`tree_has`: the archive's, a
+//! `mounts` record's `dirs`, or the tree of the process mounted at the host's
+//! `/`). A host's `mountconfig` input is the builder's
+//! (`InputSource.Mounts`).
+//!
 //! `[keys]` is read by `read_keys`: a key it states is one of the board's
 //! build keys (`sosimage.board`), and a key it does not state keeps the
 //! directory the profile maps (`sosimage.product.keyed_profile`). The `hot`
@@ -47,10 +57,13 @@
 //! `uartproto`.
 
 import toml.{TomlKind, TomlPosition, TomlTable}
+import sosimage.archive.{ArchiveEntry, archive_dirs, archive_entry_keys, archive_table_keys,
+                         read_archive}
+import sosimage.mounts.{check_ring, MountEntry, MountPoint, mount_table_keys, read_mount}
 import sosimage.board.{Board, MAX_CORES, LimitsSpec, NamedCount, RefUse, Window, expect_table,
                        limits_keys, quota_keys, read_counts, require_table}
 import sosimage.declaration.{band_names, read_bands, read_cores, BootRecord, Declaration, HeapDecl, ImageCeiling, RecordKind,
-                             child_rights, console_rights, kind_word, read_ceilings,
+                             child_rights, console_rights, kind_word, mount_input, read_ceilings,
                              read_rights}
 import sosimage.envinput.{ssid_variable, wifi_from_environment}
 import sosimage.failure.{BuildError}
@@ -189,6 +202,13 @@ public struct ImageFile {
     pools: Vector<PoolEntry>
     row_devices: Vector<RowDevice>
     row_pools: Vector<String>
+    /// Whether the image has an `[archive]`, its entries in file order, and
+    /// where it is written.
+    has_archive: Bool
+    archive: Vector<ArchiveEntry>
+    archive_at: TomlPosition
+    /// Each `[[mount]]`, in file order.
+    mounts: Vector<MountEntry>
 }
 
 @synthesize
@@ -527,6 +547,42 @@ extension ImageFile {
             e = e + 1
         }
 
+        var has_archive = false
+        var archive = Vector<ArchiveEntry>()
+        var archive_at = root.defined_at()
+        try expect_table(&root, "archive", file)
+        if let a = root.table("archive") {
+            if not stock {
+                return refused(file, a.defined_at(),
+                               "[archive] is the stock root's: a hand-written root gets its rows from `[rows]`")
+            }
+            has_archive = true
+            archive_at = a.defined_at()
+            archive = try read_archive(&a, file)
+        }
+
+        var mounts = Vector<MountEntry>()
+        let _ = try root.expect("mount", TomlKind.Array) catch {
+            return toml_refused(file, error)
+        }
+        if let a = root.array("mount") {
+            if not stock {
+                return refused(file, a.defined_at(),
+                               "[[mount]] is the stock root's: a hand-written root makes its own connections")
+            }
+            var i = 0
+            while i < a.len() {
+                if let m = a.table(i) {
+                    try! mounts.push(try read_mount(&m, &mounts, file))
+                } else {
+                    return refused(file, a.position(i) ?? a.defined_at(),
+                                   "`mount` is an array of tables: write each as [[mount]]")
+                }
+                i = i + 1
+            }
+            try check_ring(&mounts, file)
+        }
+
         return ImageFile(file: file, name: name, board: board_name, tick: tick,
                          console: console, console_at: console_at, arena: arena,
                          heap_ram: heap_ram, has_limits: has_limits, limits: move limits,
@@ -541,7 +597,9 @@ extension ImageFile {
                          quotas: parts.quotas.copy(), heap_rams: parts.heap_rams.copy(),
                          ceilings: parts.ceilings.copy(),
                          pools: move pools,
-                         row_devices: move row_devices, row_pools: move row_pools)
+                         row_devices: move row_devices, row_pools: move row_pools,
+                         has_archive: has_archive, archive: move archive, archive_at: archive_at,
+                         mounts: move mounts)
     }
 
     /// The process named `name`.
@@ -562,7 +620,7 @@ extension ImageFile {
 /// The keys of an image description's top level.
 public func image_description_keys() -> Vector<String> {
     ["format", "image", "limits", "keys", "root", "system", "setup", "process",
-     "pool", "rows"]
+     "pool", "rows", "archive", "mount"]
 }
 
 /// The keys of `[image]`.
@@ -620,6 +678,9 @@ public func image_tables() -> Vector<KeyTable> {
     try! out.push(KeyTable.of("[[process]] bands table", band_names()))
     try! out.push(KeyTable.of("[[pool]]", pool_table_keys()))
     try! out.push(KeyTable.of("[rows]", rows_table_keys()))
+    try! out.push(KeyTable.of("[archive]", archive_table_keys()))
+    try! out.push(KeyTable.of("[archive] files", archive_entry_keys()))
+    try! out.push(KeyTable.of("[[mount]]", mount_table_keys()))
     return move out
 }
 
@@ -924,7 +985,11 @@ public enum InputSource {
     /// The environment (`sosimage.envinput`): the image gave `env`, and the
     /// environment holds the value. The input's path is its default, which
     /// would stand were the environment empty.
-    case Environment
+    case Environment,
+    /// The builder: the module `mountconfig` of a process that hosts mounts,
+    /// written from the image's `[[mount]]` entries (`sosimage.mounts`). It
+    /// has no path.
+    case Mounts
 }
 
 @synthesize
@@ -957,6 +1022,9 @@ public struct Bindings {
     ranges: Vector<String>
     heaps: Vector<BoundHeap>
     notes: Vector<String>
+    /// Each mount, in the image's order, with the tag its host's handle is
+    /// given under.
+    mount_points: Vector<MountPoint>
 }
 
 @synthesize
@@ -1002,6 +1070,8 @@ public func bind(image: &ImageFile, board: &Board, decls: &Vector<Declaration>,
         try console_serve(&image, &decls, target)
     }
     try console_right(&image, &decls)
+    try bind_archive(&image, &decls)
+    let mount_points = try bind_mounts(&image, &decls)
 
     // Every device bound to more than one process, printed.
     var w = 0
@@ -1033,7 +1103,7 @@ public func bind(image: &ImageFile, board: &Board, decls: &Vector<Declaration>,
         }
     }
     return Bindings(windows: move windows, inputs: move values, ranges: move ranges,
-                    heaps: move heaps, notes: move notes)
+                    heaps: move heaps, notes: move notes, mount_points: move mount_points)
 }
 
 /// `bind` for the heaps of `process`, whose declaration is `d`, appended to
@@ -1202,6 +1272,14 @@ func bind_process(image: &ImageFile, board: &Board, d: &Declaration,
     while n < d.inputs.len() {
         let input = d.inputs.get(n) ?? ""
         n = n + 1
+        if input.equals(mount_input()) {
+            if let given = image.entry(&image.inputs, process.name, input) {
+                return refused(file, given.at, "`{input}` of the process {process.name} is the builder's: it writes the mount points of the image's [[mount]] entries, and the image gives no path for it")
+            }
+            try! values.push(InputValue(process: process.name, input: input, path: "",
+                                        source: InputSource.Mounts))
+            continue
+        }
         let board_value = board_value_of(&board, &windows, process.name, input)
         if let given = image.entry(&image.inputs, process.name, input) {
             if given.value.equals(env_value()) {
@@ -1449,6 +1527,161 @@ func console_right(image: &ImageFile, decls: &Vector<Declaration>) -> Result<Voi
         }
     }
     return
+}
+
+/// The index of the process of `image` named `name`.
+func find_process(image: &ImageFile, name: String) -> Int? {
+    var i = 0
+    while i < image.processes.len() {
+        if (image.processes.get(i)!).name.equals(name) {
+            return i
+        }
+        i = i + 1
+    }
+    None
+}
+
+/// Holds the image's archive and its `blob` records to each other: an image
+/// with an `[archive]` has exactly one process with a `blob` record, to which
+/// the stock root gives the archive's row, and an image without one has none.
+func bind_archive(image: &ImageFile, decls: &Vector<Declaration>) -> Result<Void, BuildError> {
+    var holder = ""
+    var i = 0
+    while i < image.processes.len() {
+        let p = image.processes.get(i)!
+        i = i + 1
+        borrow let d = decls[i - 1] {
+            guard let record = d.first_record(RecordKind.Blob) else {
+                continue
+            }
+            if not image.has_archive {
+                return refused(image.file, p.at, "the process {p.name}'s declaration has a blob record, `{record.name}`, and the image has no [archive]: there is no archive to give it")
+            }
+            if not holder.is_empty() {
+                return refused(image.file, p.at, "the processes {holder} and {p.name} both have a blob record: the archive's row is given to one process")
+            }
+            holder = p.name
+        }
+    }
+    if image.has_archive && holder.is_empty() {
+        return refused(image.file, image.archive_at, "the image has an [archive], and no process has a blob record to be given it")
+    }
+    return
+}
+
+/// Whether the tree `process` serves has the directory `path`: its archive's
+/// when it has a blob record, the directories its mounts record lists, and the
+/// tree of the process mounted at its `/`. `depth` bounds the walk down the
+/// mounts at `/`, which no image may close into a ring.
+func tree_has(image: &ImageFile, decls: &Vector<Declaration>, process: Int, path: String,
+              depth: Int, skip: Int) -> Bool {
+    if depth < 0 {
+        return false
+    }
+    let name = (image.processes.get(process)!).name
+    // A path under a mount point of the process's own is that server's, by
+    // the longest point, with the point stripped.
+    var best = -1
+    var m = 0
+    while m < image.mounts.len() {
+        let mount = image.mounts.get(m)!
+        if m != skip && mount.host.equals(name) && not mount.point.equals("/") &&
+           path.starts_with("{mount.point}/") &&
+           (best < 0 || mount.point.len() > (image.mounts.get(best)!).point.len()) {
+            best = m
+        }
+        m = m + 1
+    }
+    if best >= 0 {
+        let mount = image.mounts.get(best)!
+        if let server = find_process(&image, mount.server) {
+            return tree_has(&image, &decls, server,
+                            path.substring(mount.point.len(), path.len()), depth - 1, -1)
+        }
+        return false
+    }
+    var found = false
+    let dirs = archive_dirs(&image.archive)
+    borrow let d = decls[process] {
+        if let _ = d.first_record(RecordKind.Blob) {
+            if holds(&dirs, path) {
+                found = true
+            }
+        }
+        if holds(&d.mount_dirs, path) {
+            found = true
+        }
+    }
+    if found {
+        return true
+    }
+    m = 0
+    while m < image.mounts.len() {
+        let mount = image.mounts.get(m)!
+        let mine = m
+        m = m + 1
+        if mine != skip && mount.host.equals(name) && mount.point.equals("/") {
+            if let server = find_process(&image, mount.server) {
+                if tree_has(&image, &decls, server, path, depth - 1, -1) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Binds the image's `[[mount]]` entries to its processes' declarations and
+/// answers each with the tag its host's handle is given under: the `mounts`
+/// record's own for the host's first mount, the next tag for its second.
+/// Refused by name: a host or server that is no process of the image; a host
+/// with no `mounts` record, which is no namespace server; a server with no
+/// `mount` record, which has nowhere to take its handle; more mounts on a host
+/// than its record's `count`; and a point other than `/` that is not a
+/// directory of the host's tree (`tree_has`).
+func bind_mounts(image: &ImageFile,
+                 decls: &Vector<Declaration>) -> Result<Vector<MountPoint>, BuildError> {
+    var out = Vector<MountPoint>()
+    var m = 0
+    while m < image.mounts.len() {
+        let mount = image.mounts.get(m)!
+        m = m + 1
+        guard let host = find_process(&image, mount.host) else {
+            return refused(image.file, mount.at, "the mount at `{mount.point}` names the host `{mount.host}`, which is no process of the image")
+        }
+        guard let server = find_process(&image, mount.server) else {
+            return refused(image.file, mount.at, "the mount at `{mount.point}` of {mount.host} names the server `{mount.server}`, which is no process of the image")
+        }
+        var tag = 0
+        borrow let hd = decls[host] {
+            guard let record = hd.first_record(RecordKind.Mounts) else {
+                return refused(image.file, mount.at, "{mount.host} hosts the mount at `{mount.point}`, and its declaration has no mounts record: it is no namespace server")
+            }
+            var taken = 0
+            var o = 0
+            while o < out.len() {
+                if (out.get(o)!).host.equals(mount.host) {
+                    taken = taken + 1
+                }
+                o = o + 1
+            }
+            if taken >= record.count {
+                return refused(image.file, mount.at, "{mount.host} hosts {taken + 1} mounts, and its mounts record `{record.name}` takes {record.count}")
+            }
+            tag = record.tag + taken
+        }
+        borrow let sd = decls[server] {
+            guard let _ = sd.first_record(RecordKind.Mount) else {
+                return refused(image.file, mount.at, "{mount.server} is mounted at `{mount.point}` of {mount.host}, and its declaration has no mount record: it has no handle to take the mount through")
+            }
+        }
+        if not mount.point.equals("/") && not tree_has(&image, &decls, host, mount.point,
+                                                       image.mounts.len(), m - 1) {
+            return refused(image.file, mount.at, "the mount point `{mount.point}` is no directory of {mount.host}'s tree: a mount covers a directory, so the host's archive or its mounts record's `dirs` must have it")
+        }
+        try! out.push(MountPoint(host: mount.host, tag: tag, point: mount.point))
+    }
+    return move out
 }
 
 extension ImageFile {

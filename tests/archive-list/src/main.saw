@@ -1,0 +1,111 @@
+// A child of the gate's `archive_list` image: the stock root gives it the
+// image's archive as a read-only `Memory`, and it maps that and lists the
+// `cpio` newc archive it holds, one line for each name: the path, the mode in
+// octal, the link count and the size. A file's size is not printed when it is
+// a built package's image (`big`, since its length is the build's), and
+// `etc/motd`'s text is printed whole.
+//
+//   SOS archive: bin 40755 links=2 size=0
+//   SOS archive: bin/musl-smoke 100755 links=2 size=0
+//   ...
+//   SOS archive: etc/motd says hello, archive
+
+import sos.{MapAccess, SosStatus}
+import sosmain
+
+/// The archive's tag, as `process.toml` declares it.
+static TAG_ARCHIVE: UInt = 2
+
+/// A newc header: the magic, then thirteen fields of eight hexadecimal digits.
+static HEADER: UInt = 110
+
+/// The byte at `at`, mapped into this process.
+func byte(at: UInt) unsafe -> UInt {
+    UnsafeMemory<UInt8, Normal>(at).read() as UInt
+}
+
+/// Field `n` of the header at `at` in the archive at `base`.
+func field(base: UInt, at: UInt, n: UInt) -> UInt {
+    var v: UInt = 0
+    var i: UInt = 0
+    while i < 8 {
+        let c = byte(base + at + 6 + 8 * n + i)
+        v = v * 16 + (if c >= 97 { c - 87 } else { c - 48 })
+        i = i + 1
+    }
+    v
+}
+
+/// `n` in octal.
+func octal(n: UInt) -> String {
+    if n == 0 {
+        return "0"
+    }
+    var digits = Vector<Byte>()
+    var rest = n
+    while rest != 0 {
+        try! digits.push(Byte(48 + (rest % 8) as UInt8))
+        rest = rest / 8
+    }
+    var out = StringBuilder()
+    var i = digits.len()
+    while i > 0 {
+        i = i - 1
+        try! out.append(digits.get(i) ?? Byte(48))
+    }
+    out.build()
+}
+
+/// The `len` bytes at `at`, as text.
+func text(at: UInt, len: UInt) -> String {
+    var out = StringBuilder()
+    var i: UInt = 0
+    while i < len {
+        try! out.append(Byte(byte(at + i) as UInt8))
+        i = i + 1
+    }
+    out.build()
+}
+
+/// What a file's size is printed as: its number, or `big` for a built
+/// package's image.
+func size_text(size: UInt) -> String {
+    if size >= 4096 {
+        return "big"
+    }
+    "{size}"
+}
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    var record = set.take(TAG_ARCHIVE)!
+    let memory = record.take_memory()!
+    borrow let proc = sosmain.context().process() {
+        let row = try proc.map(memory: &memory, access: MapAccess.Read)
+        let base = try row.base()
+        let len = try row.len()
+        var at: UInt = 0
+        var names: UInt = 0
+        while at + HEADER <= len {
+            let size = field(base, at, 6)
+            let namesize = field(base, at, 11)
+            let name = text(base + at + HEADER, namesize - 1)
+            if name.equals("TRAILER!!!") {
+                break
+            }
+            let mode = field(base, at, 1)
+            let links = field(base, at, 4)
+            print("SOS archive: {} {} links={} size={}", name, octal(mode), links,
+                  size_text(size))
+            let data = (at + HEADER + namesize + 3) / 4 * 4
+            if name.equals("etc/motd") {
+                print("SOS archive: etc/motd says {}", text(base + data, size - 1))
+            }
+            at = data + (size + 3) / 4 * 4
+            names = names + 1
+        }
+        print("SOS archive: {} names", names)
+        try row.unmap()
+    }
+    return
+}

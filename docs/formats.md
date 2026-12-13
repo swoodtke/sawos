@@ -190,6 +190,54 @@ A pool the image gives the process.
 - `rights` -- list of `pool` right names, optional. Default: the whole of
   the kind's ceiling. The image binds the record to a `[[pool]]`.
 
+### `[[boot]] blob`
+
+The image's archive, which the stock root gives as a read-only `Memory`
+(`[archive]` in an image description). A process has at most one, and an
+image with an `[archive]` has exactly one process with it.
+
+- `name` -- name, required. Unique among the process's blob records.
+- `kind` -- string, required. `"blob"`.
+- `tag` -- count, required. As for `system`.
+
+The record is given with the `map` right of `memory` and no other, so the
+process can read the archive and cannot map it executable, extend it or pass
+it on. Its `[ceilings]` `memory` must keep `map`.
+
+### `[[boot]] mounts`
+
+The mount handles of a namespace server that hosts mounts: the serving end of
+a connection for each mount an image's `[[mount]]` entries make on it. A
+process has at most one. It takes the build input `mountconfig`, which the
+builder writes (see [mountconfig](#mountconfig)).
+
+- `name` -- name, required. Unique among the process's mounts and mount
+  records.
+- `kind` -- string, required. `"mounts"`.
+- `tag` -- count, required. The tag of the host's first mount in the image,
+  the next tag for its second, and so on; the `count` tags from it are the
+  record's, and no other record may take one of them.
+- `count` -- count, required, at least 1. The most mounts the process hosts.
+  An image that mounts more on it is refused.
+- `dirs` -- list of paths, optional. The directories of the process's own tree
+  a mount may be made over, each a canonical absolute path (no `.`, `..`,
+  empty component or trailing `/`). A server whose tree is another's, as
+  `namespaced`'s is its `/` mount's, lists none.
+- `rights` -- list of `pipe-outlet` right names, optional. Default: the whole
+  of the kind's ceiling. The keep mask each record is given with.
+
+### `[[boot]] mount`
+
+The mount handle of a process that is mounted: the inlet of the connection its
+host serves, through which it sends `Mount`. A process has at most one, and is
+mounted once.
+
+- `name` -- name, required. As for `mounts`.
+- `kind` -- string, required. `"mount"`.
+- `tag` -- count, required. As for `system`.
+- `rights` -- list of `pipe-inlet` right names, optional. Default: the whole
+  of the kind's ceiling.
+
 ### `[ceilings]`
 
 The table is complete when present: a kind it does not list gets no rights.
@@ -368,6 +416,10 @@ package is a hand-written root, whose processes give only `name` and
 - `pool` -- array of `[[pool]]` tables, optional. The pools processes' memory
   records bind to.
 - `rows` -- table, optional, hand-written root only. See `[rows]`.
+- `archive` -- table, optional, stock root only. The files the image's file
+  server reads. See `[archive]`.
+- `mount` -- array of `[[mount]]` tables, optional, stock root only. The
+  namespace servers mounted into one another.
 
 ### `[image]`
 
@@ -578,6 +630,76 @@ before it runs.
 - `devices` -- list of references, optional. Whole devices of the board, each
   once.
 - `pools` -- list of pool names, optional. Each must be a `[[pool]]`.
+
+### `[archive]`
+
+A `cpio` "newc" archive the builder writes and the stock root gives, as a
+read-only `Memory` row, to the process whose declaration has a `blob` record.
+The archive is built for a board that translates, whose every process links at
+one address, so a package in it runs in whatever region it is given. Each
+directory the entries' paths run through is in the archive, whether it is
+listed or not. Every id, time and device number in it is 0, a directory has
+two links and a file as many as it has names; a file's names follow each
+other and only the last carries the data, as `cpio` writes hard links.
+
+- `files` -- list of entries, required. Each is an inline table (see
+  `[archive] files`), in the order the archive lists them.
+
+### `[archive] files`
+
+One entry of `files`. Exactly one of `package`, `link`, `dir` and `file`.
+
+- `path` -- path, required. The entry's canonical absolute path in the
+  archive (no `.`, `..`, empty component or trailing `/`, each component at
+  most 255 bytes, the whole at most 4096). A path appears once, and nothing
+  lies under a file.
+- `package` -- path, optional. A package, in the form of a process's
+  `package`, which the builder builds and whose image is the entry's bytes.
+  Mode 0o755.
+- `link` -- path, optional. The `path` of a `package` or `file` entry, which
+  this entry is a hard link to. It takes that entry's mode, and a link to a
+  link or a directory is refused.
+- `dir` -- boolean, optional. `true` for a directory. Mode 0o755. A mount
+  point is one.
+- `file` -- path, optional. A host file, in the form of a process's `package`,
+  whose bytes are the entry's. Mode 0o644.
+- `mode` -- integer, optional. The permission bits, at most 0o7777. Not on a
+  `link`.
+
+### `[[mount]]`
+
+A namespace server mounted into another. The stock root makes one connection
+for each, gives its outlet to the host under a tag of the host's `mounts`
+record (the record's own for the host's first mount in the image, the next
+for its second) and its inlet to the server under the tag of the server's
+`mount` record, and the builder writes the host's mount points into its
+`mountconfig`.
+
+- `host` -- name, required. The process whose namespace the point is in. Its
+  declaration has a `mounts` record, and the image mounts no more on it than
+  the record's `count`.
+- `at` -- path, required. The mount point, a canonical absolute path in the
+  host's namespace, or `/` for its root. Other than `/`, it is a directory of
+  the host's tree: one of its `mounts` record's `dirs`, one of the archive's
+  directories when the host's `/` is served by the process with the archive,
+  or one of the tree served by the process mounted at the host's `/`. A host
+  has one mount at a point.
+- `server` -- name, required. The process mounted there. Its declaration has
+  a `mount` record, and a server is mounted once. A process is not mounted on
+  itself, and its `Normal` band may not be above its host's.
+
+## mountconfig
+
+A process whose declaration has a `mounts` record lists the build input
+`mountconfig` in `[build] inputs`, with no default and no source, and gives no
+path for it in an image: the builder writes the module from the image's
+`[[mount]]` entries on the process, in their order. It exports:
+
+- `MOUNTS`, an `Int`: how many mounts the image makes on the process.
+- `mount_tag(index) -> UInt`: the tag mount `index`'s handle is given under,
+  and 0 past the last.
+- `mount_path(index) -> String`: mount `index`'s point, and empty past the
+  last.
 
 ## Keyed modules
 

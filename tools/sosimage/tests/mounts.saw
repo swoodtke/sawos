@@ -1,0 +1,367 @@
+// `[[mount]]` and the image's archive, bound to the processes' declarations
+// and planned: the namespace the stock root builds (a root namespace server
+// with imagefs, tmpfs and devfs mounted into it and a terminal server into
+// devfs), each record the plan gives, the module the builder writes for a
+// host, and each refusal by its message.
+
+import sosimage.board.{Board}
+import sosimage.declaration.{Declaration}
+import sosimage.failure.{BuildError}
+import sosimage.imagefile.{ImageFile, InputSource, bind}
+import sosimage.mounts.{MountPoint, mount_config}
+import sosimage.plan.{ImagePlan, Source, plan_image}
+import sosimage.regions.{RegionKind}
+
+func join(lines: &Vector<String>) -> String {
+    "{lines.join("\n")}\n"
+}
+
+func board() -> Board {
+    let lines: Vector<String> = [
+        "format = 1",
+        "[board]",
+        "name = \"esp32s3\"",
+        "triple = \"xtensa-esp-unknown-elf\"",
+        "tier = \"flat\"",
+        "hal = \"hal/xtensa-esp32s3\"",
+        "placement = \"copied\"",
+        "modules = []",
+        "cflags = []",
+        "[emulator]",
+        "program = \"qemu-system-xtensa\"",
+        "args = []",
+        "[ram.kernel]",
+        "use = \"kernel\"",
+        "speed = \"fast\"",
+        "base = 0x3FC8_C000",
+        "len = 0x2_4000",
+        "[ram.sram]",
+        "use = \"process\"",
+        "speed = \"fast\"",
+        "base = 0x3FCB_0000",
+        "len = 0x4_0000",
+        "atomics = true",
+        "[ram.default]",
+        "process = \"sram\"",
+        "pool = \"sram\""]
+    try! Board.parse(join(&lines), "hal/xtensa-esp32s3/board.toml")
+}
+
+func decl(lines: Vector<String>, file: String) -> Declaration {
+    try! Declaration.parse(join(&lines), file)
+}
+
+func system() -> Vector<String> {
+    ["format = 1", "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1"]
+}
+
+func with(base: Vector<String>, more: Vector<String>) -> Vector<String> {
+    var out = base.copy()
+    var i = 0
+    while i < more.len() {
+        try! out.push(more.get(i) ?? "")
+        i = i + 1
+    }
+    move out
+}
+
+// The root namespace server: the connection clients reach it by, and room
+// for three mounts from tag 16.
+func namespaced_lines() -> Vector<String> {
+    with(system(), ["[[boot]]", "name = \"ns\"", "kind = \"serve\"", "protocol = \"nsproto\"",
+                    "tag = 2",
+                    "[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 16", "count = 3",
+                    "[build]", "inputs = [\"mountconfig\"]"])
+}
+
+// The file server: the archive, and its mount handle.
+func imagefs_lines() -> Vector<String> {
+    with(system(), ["[[boot]]", "name = \"archive\"", "kind = \"blob\"", "tag = 2",
+                    "[[boot]]", "name = \"mount\"", "kind = \"mount\"", "tag = 3"])
+}
+
+func mounted_lines() -> Vector<String> {
+    with(system(), ["[[boot]]", "name = \"mount\"", "kind = \"mount\"", "tag = 3"])
+}
+
+// A server that is mounted and hosts: one mount, over `/term`, a directory it
+// has itself.
+func devfs_lines() -> Vector<String> {
+    with(system(), ["[[boot]]", "name = \"mount\"", "kind = \"mount\"", "tag = 3",
+                    "[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 8", "count = 1",
+                    "dirs = [\"/term\"]",
+                    "[build]", "inputs = [\"mountconfig\"]"])
+}
+
+func decls() -> Vector<Declaration> {
+    var out = Vector<Declaration>()
+    try! out.push(decl(namespaced_lines(), "drivers/svc-namespace/process.toml"))
+    try! out.push(decl(imagefs_lines(), "drivers/svc-imagefs/process.toml"))
+    try! out.push(decl(mounted_lines(), "drivers/svc-tmpfs/process.toml"))
+    try! out.push(decl(devfs_lines(), "drivers/svc-devfs/process.toml"))
+    try! out.push(decl(mounted_lines(), "drivers/svc-tty/process.toml"))
+    move out
+}
+
+func processes() -> String {
+    "[[process]]\nname = \"namespaced\"\npackage = \"sawos:drivers/svc-namespace\"\n[[process]]\nname = \"imagefs\"\npackage = \"sawos:drivers/svc-imagefs\"\n[[process]]\nname = \"tmpfs\"\npackage = \"sawos:drivers/svc-tmpfs\"\n[[process]]\nname = \"devfs\"\npackage = \"sawos:drivers/svc-devfs\"\n[[process]]\nname = \"ttyd\"\npackage = \"sawos:drivers/svc-tty\"\n"
+}
+
+func mount(host: String, at: String, server: String) -> String {
+    "[[mount]]\nhost = \"{host}\"\nat = \"{at}\"\nserver = \"{server}\"\n"
+}
+
+func mounts() -> String {
+    "{mount("namespaced", "/", "imagefs")}{mount("namespaced", "/tmp", "tmpfs")}{mount("namespaced", "/dev", "devfs")}{mount("devfs", "/term", "ttyd")}"
+}
+
+func archive() -> String {
+    "[archive]\nfiles = [\n  \{ path = \"/bin/toybox\", package = \"sawos:posix/toybox\" \},\n  \{ path = \"/bin/ls\", link = \"/bin/toybox\" \},\n  \{ path = \"/tmp\", dir = true \},\n  \{ path = \"/dev\", dir = true \},\n]\n"
+}
+
+func head() -> String {
+    "format = 1\n[image]\nname = \"ns\"\nboard = \"esp32s3\"\ntick = false\n[root]\npackage = \"stock\"\n"
+}
+
+func image_text(extra: String) -> String {
+    "{head()}{processes()}{mounts()}{archive()}{extra}"
+}
+
+func parse_refusal(text: String) -> String {
+    let b = board()
+    match ImageFile.parse(text, "i.toml", &b, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func expect_parse_refusal(text: String, needle: String) {
+    let got = parse_refusal(text)
+    if not got.contains(needle) {
+        print("expected: {needle}")
+        print("got:      {got}")
+    }
+    assert(got.contains(needle), "the reader's refusal holds [{needle}]")
+}
+
+func bind_refusal(text: String, ds: &Vector<Declaration>) -> String {
+    let b = board()
+    let image = try! ImageFile.parse(text, "i.toml", &b, 4)
+    match bind(&image, &b, &ds, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func expect_bind_refusal(text: String, ds: &Vector<Declaration>, needle: String) {
+    let got = bind_refusal(text, &ds)
+    if not got.contains(needle) {
+        print("expected: {needle}")
+        print("got:      {got}")
+    }
+    assert(got.contains(needle), "the binding's refusal holds [{needle}]")
+}
+
+func planned(text: String, ds: &Vector<Declaration>) -> Result<ImagePlan, BuildError> {
+    let b = board()
+    let image = try ImageFile.parse(text, "i.toml", &b, 4)
+    let bound = try bind(&image, &b, &ds, 4)
+    plan_image(&image, &b, &ds, &bound, 4)
+}
+
+func record_is(plan: &ImagePlan, child: Int, index: Int, tag: Int, source: Source, from: UInt64) {
+    borrow let c = plan.children[child] {
+        let r = c.records.get(index)!
+        let ok = r.tag == tag && r.source == source && r.from == from
+        if not ok {
+            print("child {child} record {index}: tag {r.tag} source {r.source == source} from {r.from}")
+        }
+        assert(ok, "a record")
+    }
+}
+
+func the_namespace() {
+    let ds = decls()
+    let b = board()
+    let image = try! ImageFile.parse(image_text(""), "i.toml", &b, 4)
+    assert(image.mounts.len() == 4, "four mounts")
+    assert((image.mounts.get(3)!).host.equals("devfs") && (image.mounts.get(3)!).point.equals("/term"),
+           "the fourth is devfs's /term")
+    assert(image.has_archive && image.archive.len() == 4, "an archive of four entries")
+    let bound = try! bind(&image, &b, &ds, 4)
+
+    // Each mount's tag: the host's record's own for its first, the next for
+    // its second.
+    assert(bound.mount_points.len() == 4, "four points")
+    let tags = "{(bound.mount_points.get(0)!).tag} {(bound.mount_points.get(1)!).tag} {(bound.mount_points.get(2)!).tag} {(bound.mount_points.get(3)!).tag}"
+    assert(tags.equals("16 17 18 8"), "the tags: {tags}")
+
+    // The module each host's build gets.
+    let config = mount_config("namespaced", &bound.mount_points)
+    let want = "//! Generated by sosimage: the mounts the image makes on this process.\n\n/// How many mounts there are.\npublic static MOUNTS: Int = 3\n\n/// The tag mount `index`'s handle is given under; 0 past the last.\npublic func mount_tag(index: Int) -> UInt \{\n    if index == 0 \{ return 16 \}\n    if index == 1 \{ return 17 \}\n    if index == 2 \{ return 18 \}\n    return 0\n\}\n\n/// Mount `index`'s point; empty past the last.\npublic func mount_path(index: Int) -> String \{\n    if index == 0 \{ return \"/\" \}\n    if index == 1 \{ return \"/tmp\" \}\n    if index == 2 \{ return \"/dev\" \}\n    return \"\"\n\}"
+    assert(config.join("\n").equals(want), "namespaced's mountconfig: {config.join("\n")}")
+    let devfs = mount_config("devfs", &bound.mount_points)
+    assert(devfs.join("\n").contains("MOUNTS: Int = 1") && devfs.join("\n").contains("if index == 0 \{ return 8 \}") &&
+           devfs.join("\n").contains("return \"/term\""), "devfs's own")
+    let none = mount_config("ttyd", &bound.mount_points)
+    assert(none.join("\n").contains("MOUNTS: Int = 0") && not none.join("\n").contains("index == 0"),
+           "a process with no mounts has none")
+
+    // Each host's input is the builder's.
+    var mine = 0
+    var i = 0
+    while i < bound.inputs.len() {
+        let v = bound.inputs.get(i)!
+        i = i + 1
+        if v.input.equals("mountconfig") {
+            mine = mine + 1
+            assert(v.source == InputSource.Mounts && v.path.is_empty(), "written by the builder")
+        }
+    }
+    assert(mine == 2, "namespaced's and devfs's")
+
+    // The plan: a connection per serve, then one per mount.
+    let plan = try! plan_image(&image, &b, &ds, &bound, 4)
+    assert(plan.connections == 5, "namespaced's serve and four mounts")
+    // The archive's row follows the blobs and destinations (ten of them).
+    assert(plan.rows.len() == 1 && (plan.rows.get(0)!).archive, "the archive's row")
+    assert((plan.rows.get(0)!).kind == RegionKind.Ram, "a row of RAM")
+    // namespaced: its serve, then a handle for each of its three mounts.
+    record_is(&plan, 0, 1, 2, Source.Outlet, 0)
+    record_is(&plan, 0, 2, 16, Source.Outlet, 1)
+    record_is(&plan, 0, 3, 17, Source.Outlet, 2)
+    record_is(&plan, 0, 4, 18, Source.Outlet, 3)
+    borrow let namespaced = plan.children[0] {
+        assert(namespaced.records.len() == 5, "its System, its serve and three mounts")
+        // Three records and its Process handle, and the two more handles its
+        // one mounts record stands for.
+        assert(namespaced.floor == 6, "its handle floor: {namespaced.floor}")
+    }
+    // imagefs: the archive's row, then its inlet of namespaced's first mount.
+    record_is(&plan, 1, 1, 2, Source.Row, 10)
+    record_is(&plan, 1, 2, 3, Source.Inlet, 1)
+    // tmpfs and devfs: their inlets; devfs's own handle for /term.
+    record_is(&plan, 2, 1, 3, Source.Inlet, 2)
+    record_is(&plan, 3, 1, 3, Source.Inlet, 3)
+    record_is(&plan, 3, 2, 8, Source.Outlet, 4)
+    record_is(&plan, 4, 1, 3, Source.Inlet, 4)
+    borrow let imagefs = plan.children[1] {
+        // The archive is given with `map` and nothing else.
+        let kept = (imagefs.records.get(1)!).keep
+        assert(kept == (1 << 9), "the blob keeps `map` alone: {kept}")
+        assert(imagefs.floor == 4, "System, the blob, the mount and its Process handle")
+    }
+    // An image with no mount that names a server leaves its mount record
+    // unfilled, and its floor drops by the handle it is not given.
+    let lone = try! planned("{head()}{processes()}{mount("namespaced", "/", "imagefs")}{archive()}", &ds)
+    borrow let tmpfs = lone.children[2] {
+        assert(tmpfs.records.len() == 1, "no mount, no record")
+        assert(tmpfs.floor == 2, "System and its Process handle: {tmpfs.floor}")
+    }
+    borrow let lone_namespaced = lone.children[0] {
+        assert(lone_namespaced.records.len() == 3, "its serve and one mount handle")
+        assert(lone_namespaced.floor == 4, "System, serve, one mount, its Process handle")
+    }
+}
+
+func archive_and_blob() {
+    let ds = decls()
+    // An archive and the process that is given it go together.
+    var none = decls()
+    none[1] = decl(mounted_lines(), "drivers/svc-imagefs/process.toml")
+    expect_bind_refusal(image_text(""), &none, "the image has an [archive], and no process has a blob record to be given it")
+    expect_bind_refusal("{head()}{processes()}{mounts()}", &ds, "has a blob record, `archive`, and the image has no [archive]: there is no archive to give it")
+    var two = decls()
+    two[2] = decl(imagefs_lines(), "drivers/svc-tmpfs/process.toml")
+    expect_bind_refusal(image_text(""), &two, "the processes imagefs and tmpfs both have a blob record")
+    // A hand-written root has neither.
+    expect_parse_refusal("format = 1\n[image]\nname = \"x\"\nboard = \"esp32s3\"\ntick = false\n[root]\npackage = \"hand\"\n[[process]]\nname = \"a\"\npackage = \"a\"\n{archive()}", "[archive] is the stock root's")
+    expect_parse_refusal("format = 1\n[image]\nname = \"x\"\nboard = \"esp32s3\"\ntick = false\n[root]\npackage = \"hand\"\n[[process]]\nname = \"a\"\npackage = \"a\"\n{mount("a", "/", "b")}", "[[mount]] is the stock root's")
+}
+
+func reading_mounts() {
+    expect_parse_refusal(image_text("[[mount]]\nhost = \"a\"\nat = \"x\"\nserver = \"b\"\n"), "the mount point `x` is not absolute")
+    expect_parse_refusal(image_text("[[mount]]\nhost = \"a\"\nat = \"/x/\"\nserver = \"b\"\n"), "the mount point `/x/` ends in `/`")
+    expect_parse_refusal(image_text("[[mount]]\nhost = \"a\"\nat = \"/x/../y\"\nserver = \"b\"\n"), "the mount point `/x/../y` has a `..` component")
+    expect_parse_refusal(image_text("[[mount]]\nhost = \"a\"\nserver = \"b\"\n"), "`at` is missing")
+    expect_parse_refusal(image_text("[[mount]]\nhost = \"a\"\nat = \"/x\"\nserver = \"b\"\nreadonly = true\n"), "`readonly` is not a key of [[mount]]")
+    expect_parse_refusal(image_text("[[mount]]\nhost = \"a\"\nat = \"/x\"\nserver = \"a\"\n"), "the process a is mounted on itself")
+    expect_parse_refusal(image_text("[[mount]]\nhost = \"namespaced\"\nat = \"/tmp\"\nserver = \"ttyd\"\n"), "namespaced has two mounts at `/tmp`")
+    expect_parse_refusal(image_text("[[mount]]\nhost = \"devfs\"\nat = \"/x\"\nserver = \"tmpfs\"\n"), "tmpfs is mounted twice")
+    // Rings: two processes mounted into each other at `/`, and a longer one
+    // through the second mount of a host.
+    expect_parse_refusal("{head()}{processes()}{mount("namespaced", "/", "devfs")}{mount("devfs", "/", "namespaced")}", "the process namespaced is mounted into itself: devfs, mounted at `/` of namespaced, has it mounted in turn")
+    expect_parse_refusal(image_text("{mount("ttyd", "/x", "namespaced")}"), "the process namespaced is mounted into itself")
+    expect_parse_refusal("{head()}{processes()}{mount("namespaced", "/", "imagefs")}{mount("namespaced", "/a", "tmpfs")}{mount("tmpfs", "/", "devfs")}{mount("devfs", "/", "ttyd")}{mount("ttyd", "/", "namespaced")}", "the process namespaced is mounted into itself")
+    // Control characters in a point.
+    expect_parse_refusal(image_text("[[mount]]\nhost = \"devfs\"\nat = \"/a\\nb\"\nserver = \"tmpfs\"\n"), "has a control character")
+}
+
+func binding_mounts() {
+    let ds = decls()
+    expect_bind_refusal("{head()}{processes()}{mount("nobody", "/", "imagefs")}{archive()}", &ds, "names the host `nobody`, which is no process of the image")
+    expect_bind_refusal("{head()}{processes()}{mount("namespaced", "/", "nobody")}{archive()}", &ds, "names the server `nobody`, which is no process of the image")
+    // A host with no mounts record is no namespace server; a server with no
+    // mount record has nowhere to take its handle.
+    expect_bind_refusal("{head()}{processes()}{mount("tmpfs", "/", "ttyd")}{archive()}", &ds, "tmpfs hosts the mount at `/`, and its declaration has no mounts record: it is no namespace server")
+    var bare = decls()
+    bare[2] = decl(system(), "drivers/svc-tmpfs/process.toml")
+    expect_bind_refusal("{head()}{processes()}{mount("namespaced", "/", "imagefs")}{mount("namespaced", "/tmp", "tmpfs")}{archive()}", &bare, "tmpfs is mounted at `/tmp` of namespaced, and its declaration has no mount record")
+    // A point that is no directory of the host's tree.
+    expect_bind_refusal("{head()}{processes()}{mount("namespaced", "/", "imagefs")}{mount("namespaced", "/nowhere", "tmpfs")}{archive()}", &ds, "the mount point `/nowhere` is no directory of namespaced's tree")
+    expect_bind_refusal("{head()}{processes()}{mount("namespaced", "/", "imagefs")}{mount("devfs", "/other", "ttyd")}{archive()}", &ds, "the mount point `/other` is no directory of devfs's tree")
+    // A file of the archive is not a directory.
+    expect_bind_refusal("{head()}{processes()}{mount("namespaced", "/", "imagefs")}{mount("namespaced", "/bin/ls", "tmpfs")}{archive()}", &ds, "the mount point `/bin/ls` is no directory of namespaced's tree")
+    // A directory the archive's paths run through is one.
+    let through = try! planned("{head()}{processes()}{mount("namespaced", "/", "imagefs")}{mount("namespaced", "/bin", "tmpfs")}{archive()}", &ds)
+    assert(through.connections == 3, "a point the archive's paths run through takes a mount")
+    // Host with no mount at `/`: no tree but its own.
+    expect_bind_refusal("{head()}{processes()}{mount("namespaced", "/tmp", "tmpfs")}{archive()}", &ds, "the mount point `/tmp` is no directory of namespaced's tree")
+    // A point is judged against the tree its longest mount point gives, with
+    // the point stripped: devfs's at `/dev`, imagefs's at `/`. The archive
+    // has `/dev/other` and not `/dev/term`; devfs lists `/term` and not
+    // `/other`.
+    let split = "{head()}{processes()}{mount("namespaced", "/", "imagefs")}{mount("namespaced", "/dev", "devfs")}"
+    let dev_archive = "[archive]\nfiles = [\n  \{ path = \"/dev/other\", dir = true \},\n  \{ path = \"/dev/x\", file = \"sawos:tests/archive-list/motd.txt\" \},\n]\n"
+    let plain = try! planned("{split}{mount("namespaced", "/dev/term", "tmpfs")}{dev_archive}", &ds)
+    assert(plain.connections == 4, "a point devfs's tree has, which the archive lacks")
+    expect_bind_refusal("{split}{mount("namespaced", "/dev/other", "tmpfs")}{dev_archive}", &ds, "the mount point `/dev/other` is no directory of namespaced's tree")
+}
+
+func more_mounts_than_count() {
+    let ds = decls()
+    let four = "{head()}{processes()}{mount("namespaced", "/", "imagefs")}{mount("namespaced", "/tmp", "tmpfs")}{mount("namespaced", "/dev", "devfs")}{mount("namespaced", "/bin", "ttyd")}{archive()}"
+    expect_bind_refusal(four, &ds, "namespaced hosts 4 mounts, and its mounts record `mounts` takes 3")
+}
+
+func the_input_is_the_builders() {
+    let ds = decls()
+    let text = image_text("").replace("name = \"namespaced\"\npackage = \"sawos:drivers/svc-namespace\"\n", "name = \"namespaced\"\npackage = \"sawos:drivers/svc-namespace\"\ninputs = \{ mountconfig = \"x.saw\" \}\n")
+    expect_bind_refusal(text, &ds, "`mountconfig` of the process namespaced is the builder's")
+}
+
+func bands() {
+    let ds = decls()
+    // A mounted server may not be above its host: namespaced's Normal is 2.
+    let high = "name = \"imagefs\"\npackage = \"sawos:drivers/svc-imagefs\"\nbands = \{ background = 0, low = 1, normal = 3, high = 3, rt0 = 3, rt1 = 3, rt2 = 3, rt3 = 3 \}\n"
+    let text = image_text("").replace("name = \"imagefs\"\npackage = \"sawos:drivers/svc-imagefs\"\n", high)
+    let got = match planned(text, &ds) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    let want = "the process imagefs's `Normal` band is at level 3, above level 2, its host namespaced's, whose mount handle at `/` it holds: a client's `Normal` level may not be above its server's"
+    if not got.contains(want) {
+        print("got: {got}")
+    }
+    assert(got.contains(want), "a mounted server above its host")
+}
+
+func main() {
+    the_namespace()
+    archive_and_blob()
+    reading_mounts()
+    binding_mounts()
+    more_mounts_than_count()
+    the_input_is_the_builders()
+    bands()
+}

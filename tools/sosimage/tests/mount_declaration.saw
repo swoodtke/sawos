@@ -1,0 +1,159 @@
+// The three record kinds a namespace's processes declare: `blob`, the image's
+// archive as a read-only `Memory`; `mounts`, a host's mount handles, a tag for
+// each of `count` mounts; `mount`, a mounted server's handle. Each read clean,
+// and each refusal by its message.
+
+import sosimage.declaration.{Declaration, RecordKind}
+
+func join(lines: &Vector<String>) -> String {
+    "{lines.join("\n")}\n"
+}
+
+func with(base: Vector<String>, more: Vector<String>) -> Vector<String> {
+    var out = base.copy()
+    var i = 0
+    while i < more.len() {
+        try! out.push(more.get(i) ?? "")
+        i = i + 1
+    }
+    move out
+}
+
+func system() -> Vector<String> {
+    ["format = 1", "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1"]
+}
+
+func mounts_record() -> Vector<String> {
+    ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 16", "count = 3"]
+}
+
+func hosted() -> Vector<String> {
+    with(with(system(), mounts_record()), ["[build]", "inputs = [\"mountconfig\"]"])
+}
+
+func refusal(lines: Vector<String>) -> String {
+    match Declaration.parse(join(&lines), "p.toml") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func expect(bad: &var Vector<String>, lines: Vector<String>, message: String) {
+    let got = refusal(lines.copy())
+    // The message is the refusal's, after the position it is made at.
+    if not (got.starts_with("p.toml: line ") && got.ends_with(": {message}")) {
+        try! bad.push("expected [{message}], got [{got}]")
+    }
+}
+
+func blobs(bad: &var Vector<String>) {
+    let ok = try! Declaration.parse(join(&with(system(), ["[[boot]]", "name = \"archive\"", "kind = \"blob\"", "tag = 2"])), "p.toml")
+    let record = ok.first_record(RecordKind.Blob)!
+    assert(record.kind == RecordKind.Blob && record.tag == 2, "a blob record")
+    // Given with `map` and no other right, whatever the ceiling holds.
+    assert(ok.keep_word(&record) == (1 << 9), "the blob keeps `map` alone")
+    assert(ok.handle_floor() == 3, "System, the blob and its Process handle")
+
+    // The right it keeps is not its declaration's to choose.
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"archive\"", "kind = \"blob\"", "tag = 2",
+                          "rights = [\"map\", \"map-execute\"]"]),
+           "`rights` is not a key of a [[boot]] record of kind blob, which takes `name`, `kind`, `tag`")
+    // A process takes one archive.
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"a\"", "kind = \"blob\"", "tag = 2",
+                          "[[boot]]", "name = \"b\"", "kind = \"blob\"", "tag = 3"]),
+           "the process has a blob record at line 6, column 3 and another here: a process has at most one")
+    // A `[ceilings]` that withholds `map` of a `Memory` leaves nothing to
+    // give.
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"archive\"", "kind = \"blob\"", "tag = 2",
+                          "[ceilings]", "memory = [\"extend\"]"]),
+           "`rights` of the blob `archive` names `map`, which the `memory` ceiling in [ceilings] does not give: a record is given within its kind's ceiling")
+}
+
+func mounts(bad: &var Vector<String>) {
+    let ok = try! Declaration.parse(join(&with(hosted(), [])), "p.toml")
+    let record = ok.first_record(RecordKind.Mounts)!
+    assert(record.tag == 16 && record.count == 3, "a mounts record takes three tags from 16")
+    // One record, one handle each for its mounts: counted once.
+    assert(ok.handle_floor() == 3, "System, the record and its Process handle")
+    let dirs = try! Declaration.parse(join(&with(system(), ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 16", "count = 1", "dirs = [\"/term\", \"/a/b\"]", "[build]", "inputs = [\"mountconfig\"]"])), "p.toml")
+    assert(dirs.mount_dirs.join(" ").equals("/term /a/b"), "its directories")
+
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 16",
+                          "[build]", "inputs = [\"mountconfig\"]"]),
+           "the mounts record `mounts` states no `count`: the most mounts it hosts, which reserves that many tags from its own")
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 16", "count = 0",
+                          "[build]", "inputs = [\"mountconfig\"]"]),
+           "`count` of the mounts record `mounts` is 0: a record that hosts no mount is not declared")
+    // `count` is the mounts record's alone.
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"s\"", "kind = \"serve\"", "protocol = \"p\"",
+                          "tag = 2", "count = 2"]),
+           "`count` on a [[boot]] record is the list form, which is reserved: a record is one instance")
+    // The tags it takes are its own.
+    expect(&var bad, with(hosted(), ["[[boot]]", "name = \"other\"", "kind = \"serve\"", "protocol = \"p\"", "tag = 18"]),
+           "the tags 18 to 18 of `other` and the tags 16 to 18 of `mounts`, at line 6, column 3, overlap: a tag is unique in a declaration, and a mounts record takes `count` of them")
+    expect(&var bad, with(with(system(), ["[[boot]]", "name = \"other\"", "kind = \"serve\"", "protocol = \"p\"", "tag = 16"]), mounts_record()),
+           "the tags 16 to 18 of `mounts` and the tags 16 to 16 of `other`, at line 6, column 3, overlap: a tag is unique in a declaration, and a mounts record takes `count` of them")
+    // And all of them lie below the runtime's.
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 4294967038", "count = 4",
+                          "[build]", "inputs = [\"mountconfig\"]"]),
+           "the tag 0xffffff01 of `mounts` is one the runtime reserves, 0xffffff00 to 0xffffffff, for records it is given itself (the console's, under CONSOLE_TAG): a declaration's tags lie below the range")
+    // Any span that reaches the runtime's tags is refused, whichever end is
+    // below them, and a count too big to add to a tag is refused, not added.
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 4294966784", "count = 8192",
+                          "[build]", "inputs = [\"mountconfig\"]"]),
+           "the tag 0x100001dff of `mounts` is one the runtime reserves, 0xffffff00 to 0xffffffff, for records it is given itself (the console's, under CONSOLE_TAG): a declaration's tags lie below the range")
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 16", "count = 4611686018427387904",
+                          "[build]", "inputs = [\"mountconfig\"]"]),
+           "`count` of the mounts record `mounts` is 4611686018427387904: a record takes no more than 4294967295 tags")
+    // The directories are canonical paths, each once.
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 16", "count = 1", "dirs = [\"term\"]",
+                          "[build]", "inputs = [\"mountconfig\"]"]),
+           "`term` in `dirs` of the mounts record `mounts` is not absolute: a directory is named by its canonical absolute path")
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 16", "count = 1", "dirs = [\"/a/../b\"]",
+                          "[build]", "inputs = [\"mountconfig\"]"]),
+           "`/a/../b` in `dirs` of the mounts record `mounts` has a `..` component: a directory is named by its canonical absolute path")
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"mounts\"", "kind = \"mounts\"", "tag = 16", "count = 1", "dirs = [\"/a\", \"/a\"]",
+                          "[build]", "inputs = [\"mountconfig\"]"]),
+           "`/a` is in `dirs` of the mounts record `mounts` twice")
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"s\"", "kind = \"serve\"", "protocol = \"p\"", "tag = 2", "dirs = [\"/a\"]"]),
+           "`dirs` is not a key of a [[boot]] record of kind serve, which takes `name`, `kind`, `tag`, `protocol`, `clients-above`, `rights`")
+    // A process hosts through one record.
+    expect(&var bad, with(hosted(), ["[[boot]]", "name = \"more\"", "kind = \"mounts\"", "tag = 20", "count = 1"]),
+           "the process has a mounts record at line 6, column 3 and another here: a process has at most one")
+}
+
+func mount_records(bad: &var Vector<String>) {
+    let ok = try! Declaration.parse(join(&with(system(), ["[[boot]]", "name = \"mount\"", "kind = \"mount\"", "tag = 3"])), "p.toml")
+    let record = ok.first_record(RecordKind.Mount)!
+    assert(record.tag == 3, "a mount record")
+    // Its handle is an inlet: its ceiling is `pipe-inlet`'s.
+    assert(ok.keep_word(&record) == 0xFFFF_FFFF, "all of an inlet's rights")
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"a\"", "kind = \"mount\"", "tag = 2",
+                          "[[boot]]", "name = \"b\"", "kind = \"mount\"", "tag = 3"]),
+           "the process has a mount record at line 6, column 3 and another here: a process has at most one")
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"a\"", "kind = \"mount\"", "tag = 2", "rights = [\"take\"]"]),
+           "`rights` of the mount `a` names `take`, which is not a right of a PipeInlet: it is one of `transfer`, `mint`, `post`, `wait`")
+    // A mount handle and a record of another kind do not share a name.
+    expect(&var bad, with(system(), ["[[boot]]", "name = \"a\"", "kind = \"mount\"", "tag = 2",
+                          "[[boot]]", "name = \"a\"", "kind = \"mounts\"", "tag = 4", "count = 1",
+                          "[build]", "inputs = [\"mountconfig\"]"]),
+           "`a` names a mount record at line 6, column 3 and a mounts record here: a mount and a mounts record share one set of names")
+}
+
+func the_input(bad: &var Vector<String>) {
+    expect(&var bad, with(system(), mounts_record()),
+           "the declaration has a mounts record, and its build input `mountconfig`, the mount points the builder writes for it, is not among [build] inputs")
+    expect(&var bad, with(system(), ["[build]", "inputs = [\"mountconfig\"]"]),
+           "`mountconfig` is the build input the builder writes for a mounts record, and the declaration has none")
+    expect(&var bad, with(with(system(), mounts_record()), ["[build]", "inputs = [\"mountconfig\"]", "defaults = \{ mountconfig = \"x.saw\" \}"]),
+           "`mountconfig` is written by the builder and has no default")
+}
+
+func main() {
+    var bad = Vector<String>()
+    blobs(&var bad)
+    mounts(&var bad)
+    mount_records(&var bad)
+    the_input(&var bad)
+    assert(bad.len() == 0, "{bad.join("\n")}")
+}

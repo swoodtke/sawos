@@ -65,6 +65,14 @@
 //! a core set, and `Child.core`), and root grants them before it gives the
 //! child anything; a child with none runs on root's core.
 //!
+//! The image's archive (`[archive]`) is the last row, a row of RAM the builder
+//! lays the archive in (`PlanRow.archive`); the process with a `blob` record is
+//! given it, a row record kept with `map` alone. Each `[[mount]]` is a
+//! connection after the serves': its outlet is given to the host under the tag
+//! its `mounts` record takes for it (`Bindings.mount_points`), its inlet to the
+//! server under its `mount` record's. A process's handle floor counts the
+//! handles it is given for them, which a declaration's one record stands for.
+//!
 //! A `[[setup]]` write carves from its device's row the window of the board's
 //! grain (four bytes at least) that holds its register, and writes the
 //! register at its offset into that window.
@@ -308,6 +316,10 @@ public struct PlanRow {
     heap: String
     /// The range a heap's pool lies in; "" for any other row.
     ram: String
+    /// Whether this is the image's archive, a row of RAM the builder lays the
+    /// archive's bytes in and the stock root gives, as a read-only `Memory`,
+    /// to the process with the `blob` record.
+    archive: Bool
 }
 
 /// An image's plan.
@@ -454,7 +466,8 @@ public func plan_image(image: &ImageFile, board: &Board, declared: &Vector<Decla
     while q < image.pools.len() {
         let pool = image.pools.get(q)!
         try! rows.push(PlanRow(what: "the pool {pool.name}", kind: RegionKind.Pool, base: 0,
-                               len: pool.len, pool: pool.name, heap: "", ram: pool.ram))
+                               len: pool.len, pool: pool.name, heap: "", ram: pool.ram,
+                               archive: false))
         q = q + 1
     }
     let heap_first = first + rows.len()
@@ -463,8 +476,15 @@ public func plan_image(image: &ImageFile, board: &Board, declared: &Vector<Decla
         let b = bound.heaps.get(h)!
         try! rows.push(PlanRow(what: "the heap {b.heap.name} of {b.process}", kind: RegionKind.Pool,
                                base: 0, len: b.heap.len, pool: "",
-                               heap: "{b.process}.{b.heap.name}", ram: b.range))
+                               heap: "{b.process}.{b.heap.name}", ram: b.range,
+                               archive: false))
         h = h + 1
+    }
+    var archive_row = 0
+    if image.has_archive {
+        archive_row = first + rows.len()
+        try! rows.push(PlanRow(what: "the archive", kind: RegionKind.Ram, base: 0, len: 0,
+                               pool: "", heap: "", ram: "", archive: true))
     }
 
     // A connection per serve record, in image order and declaration order.
@@ -483,6 +503,15 @@ public func plan_image(image: &ImageFile, board: &Board, declared: &Vector<Decla
             }
         }
         p = p + 1
+    }
+
+    // A connection per mount, after the serves': the host's outlet and the
+    // server's inlet.
+    let mount_first = connections.len()
+    var mt = 0
+    while mt < image.mounts.len() {
+        try! connections.push("mount {mt}")
+        mt = mt + 1
     }
 
     // The console's connection and the process serving it, which `bind`
@@ -516,12 +545,16 @@ public func plan_image(image: &ImageFile, board: &Board, declared: &Vector<Decla
         borrow let d = decls[p] {
             var records = Vector<PlanRecord>()
             var start = 0
+            // The handles the declaration's one mounts or mount record is
+            // given, less the one it counts for.
+            var mount_extra = 0
             var r = 0
             while r < d.records.len() {
                 let record = d.records.get(r)!
                 r = r + 1
                 var made = PlanRecord(tag: record.tag, source: Source.System, from: 0, offset: 0,
                                       len: 0, keep: d.keep_word(&record))
+                var skip = false
                 match record.kind {
                     case System -> { start = record.tag },
                     case Window -> {
@@ -579,11 +612,52 @@ public func plan_image(image: &ImageFile, board: &Board, declared: &Vector<Decla
                         let pool = image.entry(&image.pool_bindings, process.name, record.name)!
                         made.source = Source.Row
                         made.from = (row_tag(&rows, first, "", pool.value)!) as UInt64
+                    },
+                    case Blob -> {
+                        made.source = Source.Row
+                        made.from = archive_row as UInt64
+                    },
+                    case Mounts -> {
+                        // One handle for each mount the image makes on this
+                        // process, under its own tag.
+                        skip = true
+                        var given = 0
+                        var k = 0
+                        while k < image.mounts.len() {
+                            if (image.mounts.get(k)!).host.equals(process.name) {
+                                try! records.push(PlanRecord(tag: (bound.mount_points.get(k)!).tag,
+                                                             source: Source.Outlet,
+                                                             from: (mount_first + k) as UInt64,
+                                                             offset: 0, len: 0, keep: made.keep))
+                                given = given + 1
+                            }
+                            k = k + 1
+                        }
+                        mount_extra = mount_extra + given - 1
+                    },
+                    case Mount -> {
+                        // The inlet of the mount this process is the server
+                        // of, if the image mounts it.
+                        skip = true
+                        var given = 0
+                        var k = 0
+                        while k < image.mounts.len() {
+                            if (image.mounts.get(k)!).server.equals(process.name) {
+                                try! records.push(PlanRecord(tag: record.tag, source: Source.Inlet,
+                                                             from: (mount_first + k) as UInt64,
+                                                             offset: 0, len: 0, keep: made.keep))
+                                given = given + 1
+                            }
+                            k = k + 1
+                        }
+                        mount_extra = mount_extra + given - 1
                     }
                 }
-                try! records.push(made)
+                if not skip {
+                    try! records.push(made)
+                }
             }
-            var floor = d.handle_floor()
+            var floor = d.handle_floor() + mount_extra
             if let index = console {
                 if not process.name.equals(console_server) {
                     try check_console_inlet(&d, process.name, file, process.at)
@@ -793,6 +867,20 @@ public func check_bands(image: &ImageFile, decls: &Vector<Declaration>, maps: &V
                 }
             }
         }
+        // A mounted server is a client of its host, which serves its mount
+        // handle.
+        var m = 0
+        while m < image.mounts.len() {
+            let mount = image.mounts.get(m)!
+            m = m + 1
+            if not mount.server.equals(process.name) {
+                continue
+            }
+            let theirs = normal_level(maps.get(process_index(&image, mount.host))!)
+            if mine > theirs {
+                return refused(file, process.at, "the process {process.name}'s `Normal` band is at level {mine}, above level {theirs}, its host {mount.host}'s, whose mount handle at `{mount.point}` it holds: a client's `Normal` level may not be above its server's")
+            }
+        }
         if not console_server.is_empty() && not process.name.equals(console_server) {
             let theirs = normal_level(maps.get(process_index(&image, console_server))!)
             if mine > theirs && not serves_clients_above(&image, &decls, image.console!) {
@@ -877,7 +965,7 @@ func add_device_row(rows: &var Vector<PlanRow>, board: &Board, device: String, f
     }
     let d = board.device(device)!
     try! rows.push(PlanRow(what: device, kind: RegionKind.Device, base: d.base, len: d.len,
-                           pool: "", heap: "", ram: ""))
+                           pool: "", heap: "", ram: "", archive: false))
 }
 
 /// The index of `name` in `names`.

@@ -1,0 +1,475 @@
+//! The image's archive: `[archive]` in an image description, and the `cpio`
+//! "newc" bytes the builder writes from it, which the stock root hands to the
+//! image's file server as a read-only `Memory` (a `blob` record).
+//!
+//! An entry is one of four things, each at an absolute canonical path
+//! (`sosimage.rules.namespace_path_fault`): a built package's sosimg
+//! (`package`, mode 0o755 unless it states one), a host file (`file`, 0o644),
+//! a directory (`dir = true`, 0o755) or a hard link to one of the first two
+//! (`link`, which names that entry's path and takes its mode). `mode` is the
+//! permission bits, at most 0o7777. A directory the archive's paths run
+//! through is in the archive whether it is stated or not, so a stated one only
+//! sets its mode and makes an empty one, as a mount point is.
+//!
+//! The bytes are the archive's: every file's ids, times and device numbers are
+//! 0, a directory has two links and a file as many as there are names for it.
+//! Each name is its path without the leading `/`, and each entry's header and
+//! name, and each file's data, are padded to four bytes, as the format says.
+//! The names of one hard-linked file follow each other, share an inode number
+//! and a link count, and only the last carries the data: its predecessors have
+//! a size of 0, as `cpio` writes them. An entry's directory is written before
+//! it, a stated one with its own mode, and the order is otherwise the order the
+//! description lists the entries in, a file's links following the file. After
+//! the last entry comes the trailer, `TRAILER!!!`.
+//!
+//! Refused by name: a path that is not canonical and absolute, or is `/`; a
+//! path two entries give; an entry that is not exactly one of `package`,
+//! `link`, `dir` and `file`, a `dir` that is not `true`, a `mode` past 0o7777
+//! or on a link; a link whose target is no entry, is a directory or is a link
+//! itself; a file or package with an entry under its path.
+
+import std.data.{Data}
+import toml.{TomlKind, TomlPosition, TomlTable}
+import sosimage.failure.{BuildError}
+import sosimage.hex.{hex}
+import sosimage.rules.{flag, holds, namespace_path_fault, only_keys, refused, size, text,
+                       toml_refused, where_is}
+
+/// What an entry is.
+public enum ArchiveKind {
+    /// A built package's image.
+    case Package,
+    /// A hard link to a package or a file.
+    case Link,
+    /// A directory.
+    case Dir,
+    /// A host file's bytes.
+    case File
+}
+
+@synthesize
+extension ArchiveKind: Equatable {}
+
+/// One entry of `[archive] files`.
+public struct ArchiveEntry {
+    /// The absolute path in the archive.
+    path: String
+    kind: ArchiveKind
+    /// The package or the host file, as the image writes it (`sawos:PATH`, or
+    /// a path from the product's root), or the path a link names; empty for a
+    /// directory.
+    source: String
+    /// The permission bits.
+    mode: UInt32
+    at: TomlPosition
+}
+
+/// One name in the archive, ready to write.
+public struct ArchiveNode {
+    /// The path without its leading `/`.
+    name: String
+    /// The permission bits.
+    mode: UInt32
+    dir: Bool
+    ino: Int
+    nlink: Int
+    /// What the name carries: nothing for a directory, and for all but the
+    /// last name of a hard-linked file.
+    data: Data
+}
+
+/// No bytes.
+func empty() -> Data {
+    try! Data(capacity: 0)
+}
+
+@synthesize
+extension ArchiveNode: Copy {}
+
+/// The permission bits a directory is given when no entry states them.
+static DIR_MODE: UInt32 = 0x1ED
+static PACKAGE_MODE: UInt32 = 0x1ED
+static FILE_MODE: UInt32 = 0x1A4
+static MODE_MAX: UInt64 = 0xFFF
+
+/// The file-type bits of a directory and of a regular file.
+static TYPE_DIR: UInt64 = 0x4000
+static TYPE_FILE: UInt64 = 0x8000
+
+/// The keys of `[archive]`.
+public func archive_table_keys() -> Vector<String> {
+    ["files"]
+}
+
+/// The keys of one `[archive] files` entry.
+public func archive_entry_keys() -> Vector<String> {
+    ["path", "package", "link", "dir", "file", "mode"]
+}
+
+/// Reads `[archive]`: its `files`, in file order, each held to the rules above.
+public func read_archive(t: &TomlTable, file: String) -> Result<Vector<ArchiveEntry>, BuildError> {
+    let known = archive_table_keys()
+    try only_keys(&t, &known, file, "[archive]")
+    try t.require("files", TomlKind.Array) catch {
+        return toml_refused(file, error)
+    }
+    var out = Vector<ArchiveEntry>()
+    if let a = t.array("files") {
+        var i = 0
+        while i < a.len() {
+            if let e = a.table(i) {
+                try! out.push(try read_entry(&e, file))
+            } else {
+                return refused(file, a.position(i) ?? a.defined_at(),
+                               "`files` in [archive] is an array of tables: write each entry as \{ path = \"/bin/x\", package = \"...\" \}")
+            }
+            i = i + 1
+        }
+    }
+    try check_entries(&out, file)
+    return move out
+}
+
+/// One entry.
+func read_entry(e: &TomlTable, file: String) -> Result<ArchiveEntry, BuildError> {
+    let known = archive_entry_keys()
+    try only_keys(&e, &known, file, "an [archive] entry")
+    let at = e.defined_at()
+    let path = try text(&e, "path", file)
+    let fault = namespace_path_fault(path, false)
+    if not fault.is_empty() {
+        return refused(file, where_is(&e, "path"),
+                       "the archive path `{path}` {fault}: an entry is named by its canonical absolute path")
+    }
+    var stated = 0
+    var kind = ArchiveKind.Dir
+    var source = ""
+    var mode = DIR_MODE
+    if e.contains("package") {
+        stated = stated + 1
+        kind = ArchiveKind.Package
+        source = try text(&e, "package", file)
+        mode = PACKAGE_MODE
+    }
+    if e.contains("link") {
+        stated = stated + 1
+        kind = ArchiveKind.Link
+        source = try text(&e, "link", file)
+        let target_fault = namespace_path_fault(source, false)
+        if not target_fault.is_empty() {
+            return refused(file, where_is(&e, "link"),
+                           "the link target `{source}` of `{path}` {target_fault}: a link names its file by its canonical absolute path")
+        }
+    }
+    if e.contains("dir") {
+        stated = stated + 1
+        kind = ArchiveKind.Dir
+        if not (try flag(&e, "dir", false, file)) {
+            return refused(file, where_is(&e, "dir"),
+                           "`dir` of `{path}` is false: a directory entry says `dir = true`, and any other entry leaves `dir` out")
+        }
+    }
+    if e.contains("file") {
+        stated = stated + 1
+        kind = ArchiveKind.File
+        source = try text(&e, "file", file)
+        mode = FILE_MODE
+    }
+    if stated != 1 {
+        return refused(file, at,
+                       "the archive entry `{path}` has {stated} of `package`, `link`, `dir` and `file`; it has exactly one")
+    }
+    if e.contains("mode") {
+        if kind == ArchiveKind.Link {
+            return refused(file, where_is(&e, "mode"),
+                           "the link `{path}` states a `mode`: a hard link is its file, and has the file's")
+        }
+        let word = try size(&e, "mode", 4, file, "an [archive] entry")
+        if word > MODE_MAX {
+            return refused(file, where_is(&e, "mode"),
+                           "`mode` of `{path}` is {hex(word)}: the permission bits are at most 0o7777")
+        }
+        mode = word as UInt32
+    }
+    return ArchiveEntry(path: path, kind: kind, source: source, mode: mode, at: at)
+}
+
+/// Holds `entries` to the rules between entries: a path once, a link's
+/// target a package or a file, nothing under a file.
+public func check_entries(entries: &Vector<ArchiveEntry>,
+                          file: String) -> Result<Void, BuildError> {
+    var i = 0
+    while i < entries.len() {
+        let entry = entries.get(i)!
+        var j = 0
+        while j < i {
+            let other = entries.get(j)!
+            j = j + 1
+            if other.path.equals(entry.path) {
+                return refused(file, entry.at,
+                               "the archive path `{entry.path}` is given twice, here and at {other.at}")
+            }
+        }
+        if entry.kind == ArchiveKind.Link {
+            guard let target = find_entry(&entries, entry.source) else {
+                return refused(file, entry.at,
+                               "the link `{entry.path}` names `{entry.source}`, which is no entry of the archive")
+            }
+            if target.kind == ArchiveKind.Link {
+                return refused(file, entry.at,
+                               "the link `{entry.path}` names `{entry.source}`, which is a link itself: name the file")
+            }
+            if target.kind == ArchiveKind.Dir {
+                return refused(file, entry.at,
+                               "the link `{entry.path}` names `{entry.source}`, a directory: a hard link is to a file")
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < entries.len() {
+        let entry = entries.get(i)!
+        i = i + 1
+        if entry.kind == ArchiveKind.Dir {
+            continue
+        }
+        var j = 0
+        while j < entries.len() {
+            let other = entries.get(j)!
+            j = j + 1
+            if other.path.starts_with("{entry.path}/") {
+                return refused(file, other.at,
+                               "the archive path `{other.path}` is under `{entry.path}`, at {entry.at}, which is a file")
+            }
+        }
+    }
+    return
+}
+
+/// The entry at `path`.
+func find_entry(entries: &Vector<ArchiveEntry>, path: String) -> ArchiveEntry? {
+    var i = 0
+    while i < entries.len() {
+        let entry = entries.get(i)!
+        if entry.path.equals(path) {
+            return entry
+        }
+        i = i + 1
+    }
+    None
+}
+
+/// The directories `path` runs through, the outermost first, each as an
+/// absolute path: `/a/b/c` is `/a` and `/a/b`.
+public func ancestors(path: String) -> Vector<String> {
+    var out = Vector<String>()
+    var i = 1
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            try! out.push(path.substring(0, i))
+        }
+        i = i + 1
+    }
+    move out
+}
+
+/// Every directory the archive holds: each stated, and each the paths of
+/// `entries` run through. Each once, as an absolute path; `/` is not among
+/// them.
+public func archive_dirs(entries: &Vector<ArchiveEntry>) -> Vector<String> {
+    var out = Vector<String>()
+    var i = 0
+    while i < entries.len() {
+        let entry = entries.get(i)!
+        i = i + 1
+        let above = ancestors(entry.path)
+        var a = 0
+        while a < above.len() {
+            let dir = above.get(a) ?? ""
+            a = a + 1
+            if not holds(&out, dir) {
+                try! out.push(dir)
+            }
+        }
+        if entry.kind == ArchiveKind.Dir && not holds(&out, entry.path) {
+            try! out.push(entry.path)
+        }
+    }
+    move out
+}
+
+/// The packages `entries` build, each once, in the order they first appear.
+public func archive_packages(entries: &Vector<ArchiveEntry>) -> Vector<String> {
+    var out = Vector<String>()
+    var i = 0
+    while i < entries.len() {
+        let entry = entries.get(i)!
+        i = i + 1
+        if entry.kind == ArchiveKind.Package && not holds(&out, entry.source) {
+            try! out.push(entry.source)
+        }
+    }
+    move out
+}
+
+/// The mode a directory at `path` is written with: the one an entry states,
+/// else `DIR_MODE`.
+func dir_mode(entries: &Vector<ArchiveEntry>, path: String) -> UInt32 {
+    if let entry = find_entry(&entries, path) {
+        if entry.kind == ArchiveKind.Dir {
+            return entry.mode
+        }
+    }
+    DIR_MODE
+}
+
+/// The names `entries` come to, in the order they are written: for each
+/// entry, the directories above it that are not written yet, then the entry,
+/// a file or package followed by its links. `contents` holds each entry's
+/// bytes in the order of `entries` (what a link and a directory carry in it is
+/// not read).
+public func archive_nodes(entries: &Vector<ArchiveEntry>,
+                          contents: &Vector<Data>) -> Vector<ArchiveNode> {
+    var out = Vector<ArchiveNode>()
+    var written = Vector<String>()
+    var inode = 1
+    var i = 0
+    while i < entries.len() {
+        let entry = entries.get(i)!
+        let data = contents.get(i) ?? empty()
+        i = i + 1
+        if entry.kind == ArchiveKind.Link {
+            continue
+        }
+        if entry.kind == ArchiveKind.Dir {
+            put_dirs(&var out, &var written, &var inode, &entries, entry.path)
+            put_dir(&var out, &var written, &var inode, &entries, entry.path)
+            continue
+        }
+        var names = Vector<String>()
+        try! names.push(entry.path)
+        var l = 0
+        while l < entries.len() {
+            let other = entries.get(l)!
+            l = l + 1
+            if other.kind == ArchiveKind.Link && other.source.equals(entry.path) {
+                try! names.push(other.path)
+            }
+        }
+        // Every name's directories come before the first name, so the names
+        // follow each other.
+        var d = 0
+        while d < names.len() {
+            put_dirs(&var out, &var written, &var inode, &entries, names.get(d) ?? "")
+            d = d + 1
+        }
+        let number = inode
+        inode = inode + 1
+        var n = 0
+        while n < names.len() {
+            let name = names.get(n) ?? ""
+            let last = n + 1 == names.len()
+            try! out.push(ArchiveNode(name: name.substring(1, name.len()), mode: entry.mode,
+                                      dir: false, ino: number, nlink: names.len(),
+                                      data: if last { data } else { empty() }))
+            n = n + 1
+        }
+    }
+    move out
+}
+
+/// Writes the directories above `path` that are not written yet.
+func put_dirs(out: &var Vector<ArchiveNode>, written: &var Vector<String>, inode: &var Int,
+              entries: &Vector<ArchiveEntry>, path: String) {
+    let above = ancestors(path)
+    var a = 0
+    while a < above.len() {
+        put_dir(&var out, &var written, &var inode, &entries, above.get(a) ?? "")
+        a = a + 1
+    }
+}
+
+/// Writes the directory `path` unless it is written already.
+func put_dir(out: &var Vector<ArchiveNode>, written: &var Vector<String>, inode: &var Int,
+             entries: &Vector<ArchiveEntry>, path: String) {
+    if holds(&written, path) {
+        return
+    }
+    try! written.push(path)
+    try! out.push(ArchiveNode(name: path.substring(1, path.len()), mode: dir_mode(&entries, path),
+                              dir: true, ino: inode, nlink: 2, data: empty()))
+    inode = inode + 1
+}
+
+/// `value` as eight lowercase hexadecimal digits, appended to `out` as the
+/// header's fields are.
+func put_word(out: &var Data, value: UInt64) {
+    var shift = 28
+    while shift >= 0 {
+        let digit = ((value >> (shift as UInt64)) & 0xF) as Int
+        try! out.push("0123456789abcdef".byte_at(digit))
+        shift = shift - 4
+    }
+}
+
+/// Pads `out` with zeros to a multiple of four bytes.
+func pad_to_four(out: &var Data) {
+    while out.len() % 4 != 0 {
+        try! out.push(0)
+    }
+}
+
+/// One entry: its header, its name and NUL, padded, then `data`, padded.
+func put_entry(out: &var Data, name: String, mode: UInt64, ino: Int, nlink: Int, data: &Data) {
+    var h = 0
+    while h < 6 {
+        try! out.push("070701".byte_at(h))
+        h = h + 1
+    }
+    put_word(&var out, ino as UInt64)
+    put_word(&var out, mode)
+    put_word(&var out, 0)
+    put_word(&var out, 0)
+    put_word(&var out, nlink as UInt64)
+    put_word(&var out, 0)
+    put_word(&var out, data.len() as UInt64)
+    put_word(&var out, 0)
+    put_word(&var out, 0)
+    put_word(&var out, 0)
+    put_word(&var out, 0)
+    put_word(&var out, (name.len() + 1) as UInt64)
+    put_word(&var out, 0)
+    var n = 0
+    while n < name.len() {
+        try! out.push(name.byte_at(n))
+        n = n + 1
+    }
+    try! out.push(0)
+    pad_to_four(&var out)
+    var b = 0
+    while b < data.len() {
+        try! out.push(data.get(b) ?? Byte(0))
+        b = b + 1
+    }
+    pad_to_four(&var out)
+}
+
+/// The archive `nodes` come to, with its trailer. A file of 4 GiB or more is
+/// refused: a header's size is eight hexadecimal digits.
+public func newc(nodes: &Vector<ArchiveNode>) -> Result<Data, BuildError> {
+    var out = try! Data(capacity: 4096)
+    var i = 0
+    while i < nodes.len() {
+        let node = nodes.get(i)!
+        i = i + 1
+        if node.data.len() > 0xFFFF_FFFF {
+            return BuildError(message: "the archive file /{node.name} is {node.data.len()} bytes, past what a newc header's size holds")
+        }
+        let type_bits = if node.dir { TYPE_DIR } else { TYPE_FILE }
+        put_entry(&var out, node.name, type_bits | (node.mode as UInt64), node.ino, node.nlink,
+                  &node.data)
+    }
+    let nothing = empty()
+    put_entry(&var out, "TRAILER!!!", 0, 0, 1, &nothing)
+    return move out
+}
