@@ -160,7 +160,12 @@ drivers/           # userspace device drivers and the protocol packages their
                    # delivered message, a host's mount handles and a mounted
                    # server's `Mount` and `Covers`), and svc-namespace/ the
                    # root namespace server `namespaced` on it, hosting the
-                   # image's mounts; svc-radio-esp32s3/ is the
+                   # image's mounts; imagefs/ is the image file server's
+                   # hosted core (the index of the archive's `cpio` newc
+                   # bytes, read through a `Bytes` trait, and the tree of
+                   # files it makes as an `NsTree`, every change `EROFS`),
+                   # and svc-imagefs/ the process around it, which maps the
+                   # archive and mounts into its host; svc-radio-esp32s3/ is the
                    # ESP32-S3's radio as far as its link: Espressif's Wi-Fi,
                    # PHY, coexistence and BLE archives linked windowed behind
                    # stub adapter tables, against the mask ROM's scripts (its
@@ -343,8 +348,8 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/sockproto/`, `drivers/netstack/`, `drivers/netserve/`,
 `drivers/virtio/`, `drivers/openeth/`, `drivers/nsproto/`,
 `drivers/nscore/`, `drivers/procproto/`, `drivers/procserve/`,
-`drivers/pipeserve/`, `tools/vendor/`, `posix/rt/`, `tools/netpeer/` and
-`rt/common/`,
+`drivers/pipeserve/`, `drivers/imagefs/`, `tools/vendor/`, `posix/rt/`,
+`tools/netpeer/` and `rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A hosted package
 shows that a check it makes can fail through `HOSTED_MUTANTS`, not through a

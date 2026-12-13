@@ -3842,6 +3842,39 @@ NS_DEAD_OUT = [
     'SOS nsclient: later lookups under it answer ENXIO',
     'SOS nsclient: the servers above it answer on',
 ]
+IMAGEFS_SERVE_OUT = [
+    'SOS imagefsclient: the file in the archive reads back: its 15 bytes',
+    'SOS imagefsclient: and Fstat says 15',
+    'SOS imagefsclient: a read at the end is 0',
+    'SOS imagefsclient: the two names of a hard link are one file of one size',
+    'SOS imagefsclient: and read the same bytes',
+    'SOS imagefsclient: a read across the end answers what is there',
+    'SOS imagefsclient: a transfer asked for more than the file has moves the '
+    'file, whole',
+    'SOS imagefsclient: two readers of one description get disjoint, '
+    'contiguous ranges',
+    'SOS imagefsclient: an open for writing is EROFS',
+    'SOS imagefsclient: so are O_TRUNC and a create',
+    'SOS imagefsclient: mkdir, unlink, chmod and utimens are EROFS',
+    'SOS imagefsclient: rename and link are EROFS',
+    'SOS imagefsclient: a write Begin on a description opened for reading is '
+    'EBADF',
+    'SOS imagefsclient: and so is a write',
+    'SOS imagefsclient: access: execute is EACCES where there is no execute '
+    'bit',
+    'SOS imagefsclient: the root lists bin, etc, tmp and dev, and nothing '
+    'else',
+    'SOS imagefsclient: a missing name is ENOENT and a path through a file '
+    'ENOTDIR',
+    'SOS imagefsclient: statfs of the root answers real counts',
+    "SOS imagefsclient: Image of an executable answers a Memory holding the "
+    "file's bytes",
+    'SOS imagefsclient: another name of the link answers its own sibling, the '
+    'same bytes',
+    'SOS imagefsclient: Image on a description not opened to execute is '
+    'EACCES',
+    'SOS imagefsclient: and on a file with no execute bit',
+]
 NS_PORT_OUT = [
     "SOS nsport: an image with no pool is refused",
     "SOS nsport: no image is kept before one is built",
@@ -23561,6 +23594,22 @@ TEST_CASES = [
         "expect_tail": "root: client ended status=65536",
         "expect_clean_exit": True,
     },
+    # `imagefs` (`drivers/svc-imagefs`) mounted at `/` of `namespaced`, serving
+    # the image's archive (`tests/images/imagefs_arm64.toml`) to a client
+    # (`tests/imagefs-client`) that reads it as the POSIX backend will.
+    # arm64 alone: the builder writes an archive only for a board that
+    # translates. Every step is a call the server answers for what the client
+    # did.
+    {
+        "name": "imagefs_serve",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "imagefs_arm64.toml"},
+        "expect_out": ["{banner}"] + IMAGEFS_SERVE_OUT + ["root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
     # `svc-net`, the stack as a server of `sockproto`, between the virtio
     # network driver and one application of `tests/sock-client`, against the
     # peer's `svc` script. `svc-net` runs the stack's clock on a Timer, so a
@@ -24472,6 +24521,58 @@ def _binary128_mutants(cases):
 
 
 TEST_CASES += _binary128_mutants(TEST_CASES)
+
+
+def _imagefs_mutants(cases):
+    """`imagefs_serve`'s checks, each held to a package with one slip (a
+    `("package", ...)` row of `mutate`), red when the case sees it:
+
+    - `imagefs_serve_mutant_link_bearer`: the names of a hard link are not
+      joined to the entry that carries the data, so the earlier name is an
+      empty file.
+    - `imagefs_serve_mutant_exec_unchecked`: an execute access of a file with
+      no execute bit passes.
+    - `imagefs_serve_mutant_image_no_exec`: `Image` of a file with no execute
+      bit is answered.
+    - `imagefs_serve_mutant_write_begin`: the core takes a write `Begin` on a
+      description opened for reading, which is not refused EBADF.
+    - `imagefs_serve_mutant_map_offset`: the process reads the archive one
+      byte off, so the index is not the archive's.
+    """
+    serve = {c["name"]: c for c in cases}["imagefs_serve"]
+    return [
+        dict(serve, name="imagefs_serve_mutant_link_bearer", expect_red=True,
+             red_by=["SOS imagefsclient: the two names of a hard link are one "
+                     "file of one size"],
+             mutate=[("package", "drivers/imagefs", "src/newc.saw",
+                      "self.entries[j].id = i + n - 1",
+                      "self.entries[j].id = j")]),
+        dict(serve, name="imagefs_serve_mutant_exec_unchecked", expect_red=True,
+             red_by=["SOS imagefsclient: access: execute is EACCES where "
+                     "there is no execute bit"],
+             mutate=[("package", "drivers/imagefs", "src/tree.saw",
+                      "if e.kind == FileKind.Regular && (e.mode & EXEC_BITS) == 0 {",
+                      "if false {")]),
+        dict(serve, name="imagefs_serve_mutant_image_no_exec", expect_red=True,
+             red_by=["SOS imagefsclient: and on a file with no execute bit"],
+             mutate=[("package", "drivers/imagefs", "src/tree.saw",
+                      "if e.kind != FileKind.Regular || (e.mode & EXEC_BITS) == 0 { return NsErr.EACCES }",
+                      "if e.kind != FileKind.Regular { return NsErr.EACCES }")]),
+        dict(serve, name="imagefs_serve_mutant_write_begin", expect_red=True,
+             red_by=["SOS imagefsclient: a write Begin on a description opened "
+                     "for reading is EBADF"],
+             mutate=[("package", "drivers/nscore", "src/serve.saw",
+                      "if (write && not d.writable) || (not write && not d.readable) {",
+                      "if (not write && not d.readable) {")]),
+        dict(serve, name="imagefs_serve_mutant_map_offset", expect_red=True,
+             red_by=["SOS imagefsclient: the file in the archive reads back"],
+             mutate=[("package", "drivers/svc-imagefs", "src/main.saw",
+                      "self.base + (at as UInt)",
+                      "self.base + (at as UInt) + 1")]),
+    ]
+
+
+TEST_CASES += _imagefs_mutants(TEST_CASES)
 
 
 def _dczid_mutants(cases):
@@ -26446,6 +26547,7 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "procproto"),
                 os.path.join(DRIVERS_DIR, "procserve"),
                 os.path.join(DRIVERS_DIR, "pipeserve"),
+                os.path.join(DRIVERS_DIR, "imagefs"),
                 NETPEER_DIR,
                 os.path.dirname(SOSRT_DIR)]
 
@@ -26458,6 +26560,48 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
 # hosted package shows its check can fail, with no test-only branch in its
 # code: `--mutant NAME` (repeatable, comma-separated, or `all`) runs some.
 HOSTED_MUTANTS = [
+    dict(name='imagefs-link-bearer', package=os.path.join(DRIVERS_DIR, "imagefs"),
+         file='src/newc.saw',
+         old='self.entries[j].id = i + n - 1',
+         new='self.entries[j].id = j',
+         test='index',
+         why='the names of a hard link are not joined to the entry that carries the data'),
+    dict(name='imagefs-open-writable', package=os.path.join(DRIVERS_DIR, "imagefs"),
+         file='src/tree.saw',
+         old='if writes {',
+         new='if false {',
+         test='serve',
+         why='an open for writing is not refused'),
+    dict(name='imagefs-statfs-zero', package=os.path.join(DRIVERS_DIR, "imagefs"),
+         file='src/tree.saw',
+         old='blocks: (len + BLOCK - 1) / BLOCK,',
+         new='blocks: 0,',
+         test='serve',
+         why='`Statfs` answers no blocks'),
+    dict(name='imagefs-exec-unchecked', package=os.path.join(DRIVERS_DIR, "imagefs"),
+         file='src/tree.saw',
+         old='if e.kind == FileKind.Regular && (e.mode & EXEC_BITS) == 0 {',
+         new='if false {',
+         test='serve',
+         why='a file with no execute bit passes an execute access check'),
+    dict(name='imagefs-image-no-exec', package=os.path.join(DRIVERS_DIR, "imagefs"),
+         file='src/tree.saw',
+         old='if e.kind != FileKind.Regular || (e.mode & EXEC_BITS) == 0 { return NsErr.EACCES }',
+         new='if e.kind != FileKind.Regular { return NsErr.EACCES }',
+         test='image',
+         why='`Image` of a file with no execute bit is answered'),
+    dict(name='imagefs-through-file', package=os.path.join(DRIVERS_DIR, "imagefs"),
+         file='src/tree.saw',
+         old='if at >= 0 && self.index.entries[at].kind != FileKind.Directory {',
+         new='if false {',
+         test='serve',
+         why='a path through a file is not `ENOTDIR`'),
+    dict(name='imagefs-write-ops', package=os.path.join(DRIVERS_DIR, "imagefs"),
+         file='src/tree.saw',
+         old='case _ -> return NsErr.EROFS,',
+         new='case _ -> return Reply.status(NsErr.Ok),',
+         test='serve',
+         why='a path op that would change the tree answers success'),
     dict(name='path-dotdot', package=os.path.join(DRIVERS_DIR, "nscore"),
          file='src/path.saw',
          old='if dots || dotdot {',

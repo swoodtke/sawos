@@ -1,0 +1,116 @@
+//! A small newc archive for the tests to build: directories, files whose bytes
+//! count from a seed, and hard links as the builder writes them (the names
+//! adjacent, the last carrying the data).
+
+import imagefs.newc.{Bytes}
+
+public static ARCHIVE_BYTES: Int = 65536
+
+public static DIR: UInt32 = 0x41ED
+public static FILE: UInt32 = 0x81A4
+public static EXEC: UInt32 = 0x81ED
+
+public struct Mem {
+    public data: [UInt8; ARCHIVE_BYTES],
+    public used: Int,
+}
+
+extension Mem {
+    public static func new() -> Mem { Mem(data: [0; ARCHIVE_BYTES], used: 0) }
+
+    /// Byte `i` of a file made by `add_file` from `seed`.
+    public static func pattern(seed: UInt8, i: Int) -> UInt8 {
+        (((seed as Int) + i * 7) % 251) as UInt8
+    }
+
+    func put(&var self, b: UInt8) {
+        self.data[self.used] = b
+        self.used = self.used + 1
+    }
+
+    func pad(&var self) {
+        while self.used % 4 != 0 { self.put(0) }
+    }
+
+    func hex(&var self, v: Int) {
+        var shift = 28
+        while shift >= 0 {
+            let d = (v >> shift) & 15
+            if d < 10 { self.put((0x30 + d) as UInt8) } else { self.put((0x57 + d) as UInt8) }
+            shift = shift - 4
+        }
+    }
+
+    func header(&var self, name: String, mode: Int, nlink: Int, size: Int) {
+        let magic = "070701"
+        var i = 0
+        while i < 6 {
+            self.put(magic.byte_at(i))
+            i = i + 1
+        }
+        // ino, mode, uid, gid, nlink, mtime, filesize, devmajor, devminor,
+        // rdevmajor, rdevminor, namesize, check
+        self.hex(0)
+        self.hex(mode)
+        self.hex(0)
+        self.hex(0)
+        self.hex(nlink)
+        self.hex(0)
+        self.hex(size)
+        self.hex(0)
+        self.hex(0)
+        self.hex(0)
+        self.hex(0)
+        self.hex(name.len() + 1)
+        self.hex(0)
+        i = 0
+        while i < name.len() {
+            self.put(name.byte_at(i))
+            i = i + 1
+        }
+        self.put(0)
+        self.pad()
+    }
+
+    public func add_dir(&var self, name: String) {
+        self.header(name, DIR as Int, 2, 0)
+    }
+
+    /// A name of a hard-linked file that is not its last: no data.
+    public func add_hard(&var self, name: String, mode: UInt32, nlink: Int) {
+        self.header(name, mode as Int, nlink, 0)
+    }
+
+    /// A file of `len` bytes counting from `seed`; with `nlink` above one, the
+    /// last name of the group.
+    public func add_file(&var self, name: String, mode: UInt32, nlink: Int, len: Int,
+                         seed: UInt8) {
+        self.header(name, mode as Int, nlink, len)
+        var i = 0
+        while i < len {
+            self.put(Mem.pattern(seed, i))
+            i = i + 1
+        }
+        self.pad()
+    }
+
+    /// A file holding `text`.
+    public func add_text(&var self, name: String, mode: UInt32, text: String) {
+        self.header(name, mode as Int, 1, text.len())
+        var i = 0
+        while i < text.len() {
+            self.put(text.byte_at(i))
+            i = i + 1
+        }
+        self.pad()
+    }
+
+    /// The trailer.
+    public func finish(&var self) { self.header("TRAILER!!!", 0, 1, 0) }
+}
+
+extension Mem: Bytes {
+    func len(&self) -> Int { self.used }
+
+    func byte(&self, at: Int) -> UInt8 { self.data[at] }
+}

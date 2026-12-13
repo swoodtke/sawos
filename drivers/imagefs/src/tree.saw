@@ -1,0 +1,279 @@
+//! The archive as a tree of files: `nscore`'s `NsTree` over an `Index`.
+//!
+//! A file's id is its data bearer's entry plus one, so every name of a hard
+//! link is the one file; a directory's is its own entry plus one; the root is
+//! 0. Nothing here changes: an open for writing, a create, a truncate and every
+//! path op that would change a name or an attribute answer `EROFS`.
+
+import imagefs.newc.{Bytes, Index, IndexError}
+import nscore.path.{Path}
+import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree}
+import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, NsStatfs, Reply, Request}
+
+static O_ACCMODE: UInt32 = 3
+static O_CREAT: UInt32 = 0x40
+static O_EXCL: UInt32 = 0x80
+static O_TRUNC: UInt32 = 0x200
+static F_OK_X: UInt32 = 1
+static F_OK_W: UInt32 = 2
+static BLOCK: UInt64 = 4096
+static EXEC_BITS: UInt32 = 0x49
+/// The generation of every image: the archive's bytes never change.
+static IMAGE_GEN: UInt64 = 1
+
+public struct ImageTree<B: Bytes> {
+    public bytes: B,
+    public index: Index,
+}
+
+extension ImageTree<B: Bytes> {
+    /// The tree of the archive in `bytes`.
+    public static func new(bytes: B) -> Result<ImageTree<B>, IndexError> {
+        let index = try Index.build(&bytes)
+        return ImageTree(bytes: move bytes, index: index)
+    }
+
+    /// The entry named by the first `n` components of `path`: its index, -1
+    /// for the root, or the status that says why there is none.
+    func resolve(&self, path: &Path) -> Result<Int, NsErr> {
+        let n = path.count()
+        var at = -1
+        var k = 0
+        while k < n {
+            if at >= 0 && self.index.entries[at].kind != FileKind.Directory {
+                return NsErr.ENOTDIR
+            }
+            let span = path.component(k)
+            let next = self.child(at, &path, span.start, span.len)
+            if next < 0 { return NsErr.ENOENT }
+            at = next
+            k = k + 1
+        }
+        return at
+    }
+
+    /// The entry of `parent` (-1 for the root) whose name is the `len` bytes
+    /// of `path` from `from`, or -1.
+    func child(&self, parent: Int, path: &Path, from: Int, len: Int) -> Int {
+        var i = 0
+        while i < self.index.count {
+            let e = self.index.entries[i]
+            if e.parent == parent && e.name_len - e.base_at == len {
+                var same = true
+                var j = 0
+                while j < len && same {
+                    if self.bytes.byte(e.name_at + e.base_at + j) != path.bytes[from + j] {
+                        same = false
+                    }
+                    j = j + 1
+                }
+                if same { return i }
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// The file id of entry `i`, -1 being the root.
+    func file_of(&self, i: Int) -> FileId {
+        if i < 0 { return FileId(id: 0) }
+        FileId(id: (self.index.entries[i].id + 1) as UInt64)
+    }
+
+    func found(&self, i: Int) -> Found {
+        if i < 0 { return Found(file: FileId(id: 0), kind: FileKind.Directory, size: 0) }
+        let e = self.index.entries[self.index.entries[i].id]
+        Found(file: self.file_of(i), kind: e.kind, size: e.size as UInt64)
+    }
+
+    /// The stat record of entry `i`, or of the root for -1.
+    func stat_of(&self, i: Int) -> NsStat {
+        if i < 0 {
+            return NsStat(kind: FileKind.Directory, mode: 0x41ED, nlink: 2, ino: 0, size: 0,
+                          blocks: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0,
+                          ctime_sec: 0, ctime_nsec: 0)
+        }
+        let e = self.index.entries[self.index.entries[i].id]
+        let size = e.size as UInt64
+        NsStat(kind: e.kind, mode: e.mode, nlink: e.nlink, ino: self.file_of(i).id, size: size,
+               blocks: (size + 511) / 512, atime_sec: 0, atime_nsec: 0, mtime_sec: 0,
+               mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0)
+    }
+
+    /// The `Statfs` counts: the archive's own blocks and names, nothing free.
+    func counts(&self) -> NsStatfs {
+        let len = self.bytes.len() as UInt64
+        NsStatfs(block_size: BLOCK, blocks: (len + BLOCK - 1) / BLOCK, blocks_free: 0,
+                 files: (self.index.count as UInt64) + 1, files_free: 0)
+    }
+
+    /// The entry a file id names, or -1 for the root.
+    func entry_of(&self, file: FileId) -> Int { (file.id as Int) - 1 }
+}
+
+extension ImageTree<B: Bytes>: NsTree {
+    func dir_exists(&self, path: &Path) -> Bool {
+        let i = try self.resolve(&path) catch { return false }
+        i < 0 || self.index.entries[i].kind == FileKind.Directory
+    }
+
+    func file_at(&self, path: &Path) -> Found? {
+        let i = try self.resolve(&path) catch { return None }
+        self.found(i)
+    }
+
+    func open(&var self, path: &Path, flags: UInt32, mode: UInt32) -> Result<Found, NsErr> {
+        let found = self.resolve(&path)
+        match found {
+            case Err(why) -> {
+                if why == NsErr.ENOENT && (flags & O_CREAT) != 0 { return NsErr.EROFS }
+                return why
+            },
+            case Ok(i) -> {
+                if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
+                return self.opened(i, flags)
+            },
+        }
+    }
+
+    func lookup(&var self, dir: FileId, name: &Path, flags: UInt32,
+                mode: UInt32) -> Result<Found, NsErr> {
+        let d = self.entry_of(dir)
+        let n = name.count()
+        if n != 1 { return NsErr.EINVAL }
+        let span = name.component(0)
+        let i = self.child(d, &name, span.start, span.len)
+        if i < 0 {
+            if (flags & O_CREAT) != 0 { return NsErr.EROFS }
+            return NsErr.ENOENT
+        }
+        if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
+        return self.opened(i, flags)
+    }
+
+    func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr> {
+        match req.op {
+            case Stat -> {
+                let i = try self.resolve(&a)
+                return Reply.stat(&self.stat_of(i))
+            },
+            case Statfs -> {
+                let _ = try self.resolve(&a)
+                return Reply.statfs(&self.counts())
+            },
+            case Access -> {
+                let i = try self.resolve(&a)
+                let want = req.a as UInt32
+                if (want & F_OK_W) != 0 { return NsErr.EROFS }
+                if (want & F_OK_X) != 0 && i >= 0 {
+                    let e = self.index.entries[i]
+                    if e.kind == FileKind.Regular && (e.mode & EXEC_BITS) == 0 {
+                        return NsErr.EACCES
+                    }
+                }
+                return Reply.status(NsErr.Ok)
+            },
+            case _ -> return NsErr.EROFS,
+        }
+    }
+
+    func size(&self, file: FileId) -> UInt64 {
+        let i = self.entry_of(file)
+        if i < 0 { return 0 }
+        self.index.entries[i].size as UInt64
+    }
+
+    func read(&self, file: FileId, offset: UInt64, len: Int, into: &var Buf) -> Int {
+        let i = self.entry_of(file)
+        if i < 0 { return 0 }
+        let e = self.index.entries[i]
+        if offset >= (e.size as UInt64) { return 0 }
+        let at = offset as Int
+        var n = len
+        if n > e.size - at { n = e.size - at }
+        var j = 0
+        while j < n {
+            into.bytes[j] = self.bytes.byte(e.data_at + at + j)
+            j = j + 1
+        }
+        n
+    }
+
+    func write(&var self, file: FileId, offset: UInt64, len: Int,
+               from: &Buf) -> Result<Int, NsErr> {
+        return NsErr.EROFS
+    }
+
+    func truncate(&var self, file: FileId, len: UInt64) -> Result<Void, NsErr> {
+        return NsErr.EROFS
+    }
+
+    func fstat(&self, file: FileId) -> Result<NsStat, NsErr> {
+        let i = self.entry_of(file)
+        if i < -1 || i >= self.index.count { return NsErr.EBADF }
+        return self.stat_of(i)
+    }
+
+    func readdir(&self, file: FileId, cookie: UInt64, len: Int,
+                 into: &var Buf) -> Result<DirChunk, NsErr> {
+        let dir = self.entry_of(file)
+        var at = 0
+        var seen: UInt64 = 0
+        var i = 0
+        while i < self.index.count {
+            let e = self.index.entries[i]
+            if e.parent == dir {
+                let nlen = e.name_len - e.base_at
+                if seen >= cookie {
+                    if at + 2 + nlen > len { return DirChunk(len: at, next: seen) }
+                    into.bytes[at] = e.kind as UInt8
+                    into.bytes[at + 1] = nlen as UInt8
+                    var j = 0
+                    while j < nlen {
+                        into.bytes[at + 2 + j] = self.bytes.byte(e.name_at + e.base_at + j)
+                        j = j + 1
+                    }
+                    at = at + 2 + nlen
+                }
+                seen = seen + 1
+            }
+            i = i + 1
+        }
+        return DirChunk(len: at, next: seen)
+    }
+
+    func other(&var self, req: &Request, file: FileId,
+               write_running: Bool) -> Result<Frame, NsErr> {
+        match req.op {
+            case Ioctl -> NsErr.ENOTTY,
+            case _ -> NsErr.ENOSYS,
+        }
+    }
+
+    func released(&var self, file: FileId) {}
+
+    /// A file with an execute bit is its own image, at a generation that never
+    /// moves: the archive does not change, and nothing writes to it.
+    func image(&var self, file: FileId, write_running: Bool) -> Result<ImageId, NsErr> {
+        let i = self.entry_of(file)
+        if i < 0 || i >= self.index.count { return NsErr.EBADF }
+        let e = self.index.entries[i]
+        if e.kind != FileKind.Regular || (e.mode & EXEC_BITS) == 0 { return NsErr.EACCES }
+        return ImageId(gen: IMAGE_GEN, len: e.size as UInt64)
+    }
+}
+
+extension ImageTree<B: Bytes> {
+    /// What an open of entry `i` finds, or the refusal: a write, a truncate
+    /// and a create are `EROFS`, a directory opened for writing `EISDIR`.
+    func opened(&self, i: Int, flags: UInt32) -> Result<Found, NsErr> {
+        let writes = (flags & O_ACCMODE) != 0 || (flags & O_TRUNC) != 0
+        if writes {
+            if i < 0 || self.index.entries[i].kind == FileKind.Directory {
+                return NsErr.EISDIR
+            }
+            return NsErr.EROFS
+        }
+        return self.found(i)
+    }
+}

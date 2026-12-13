@@ -1,0 +1,102 @@
+// The newc index: names and their directories, a hard link's names sharing
+// the data bearer, and each way an archive is refused.
+
+import imagefs.newc.{Index, IndexError}
+import imagefs.testar.{DIR, EXEC, FILE, Mem}
+import nsproto.{FileKind}
+
+func check(ok: Bool, what: String) {
+    if not ok { print("failed: {what}") }
+    assert(ok, what)
+}
+
+func main() {
+    names_and_links()
+    refusals()
+}
+
+func names_and_links() {
+    var m = Mem.new()
+    m.add_dir("bin")
+    m.add_hard("bin/a", EXEC, 3)
+    m.add_hard("bin/b", EXEC, 3)
+    m.add_file("bin/box", EXEC, 3, 20000, 5)
+    m.add_dir("etc")
+    m.add_text("etc/motd", FILE, "hello")
+    m.add_dir("etc/sub")
+    m.add_file("etc/sub/deep", FILE, 1, 0, 0)
+    m.add_text("top", FILE, "t")
+    m.finish()
+    let ix = try Index.build(&m) catch {
+        check(false, "the archive indexes: {error.text()}")
+        return
+    }
+    check(ix.count == 9, "nine names")
+    check(ix.entries[0].kind == FileKind.Directory && ix.entries[0].parent == -1, "bin is a root directory")
+    check(ix.entries[1].parent == 0 && ix.entries[3].parent == 0, "its names are in bin")
+    check(ix.entries[1].id == 3 && ix.entries[2].id == 3 && ix.entries[3].id == 3,
+          "the three names of a hard link share its data bearer")
+    check(ix.entries[1].size == 0 && ix.entries[3].size == 20000, "only the last carries the data")
+    check(ix.entries[5].parent == 4 && ix.entries[7].parent == 6, "a nested name's directory")
+    check(ix.entries[8].parent == -1 && ix.entries[8].id == 8, "a name at the root")
+    check(ix.entries[5].size == 5 && ix.entries[7].size == 0 && ix.entries[7].id == 7,
+          "an empty file is its own bearer")
+    check(ix.entries[0].id == 0, "a directory is its own")
+}
+
+func refusals() {
+    var empty = Mem.new()
+    check(refused(&empty) == IndexError.Truncated, "an archive of no bytes is cut short")
+
+    var bad = Mem.new()
+    bad.add_text("x", FILE, "x")
+    bad.finish()
+    bad.data[3] = 0x39
+    check(refused(&bad) == IndexError.BadMagic, "a wrong magic")
+
+    var cut = Mem.new()
+    cut.add_text("x", FILE, "xyz")
+    check(refused(&cut) == IndexError.Truncated, "no trailer")
+
+    var orphan = Mem.new()
+    orphan.add_text("nodir/x", FILE, "x")
+    orphan.finish()
+    check(refused(&orphan) == IndexError.NoParent, "a name whose directory is not there")
+
+    var slash = Mem.new()
+    slash.add_text("/x", FILE, "x")
+    slash.finish()
+    check(refused(&slash) == IndexError.BadField, "a leading slash")
+
+    var empty_part = Mem.new()
+    empty_part.add_dir("a")
+    empty_part.add_text("a//x", FILE, "x")
+    empty_part.finish()
+    check(refused(&empty_part) == IndexError.BadField, "an empty component")
+
+    var group = Mem.new()
+    group.add_hard("a", FILE, 2)
+    group.add_text("b", FILE, "x")
+    group.finish()
+    check(refused(&group) == IndexError.BadField, "a link group whose last is of one name")
+
+    var short = Mem.new()
+    short.add_hard("a", FILE, 3)
+    short.add_file("b", FILE, 3, 4, 0)
+    short.finish()
+    check(refused(&short) == IndexError.BadField, "a link group that runs past the archive")
+
+    var odd = Mem.new()
+    odd.add_text("link", 0xA1FF, "target")
+    odd.finish()
+    check(refused(&odd) == IndexError.BadField, "a symbolic link is not served")
+
+}
+
+func refused(m: &Mem) -> IndexError {
+    let r = Index.build(&m)
+    match r {
+        case Ok(_) -> IndexError.TooMany,
+        case Err(e) -> e,
+    }
+}

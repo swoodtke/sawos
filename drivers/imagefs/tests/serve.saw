@@ -1,0 +1,214 @@
+// The archive served through `nscore`: opens and stats by path, reads, a
+// directory's listing, hard links as one file, `Statfs`, and everything that
+// would change a name or a byte answering `EROFS`.
+
+import imagefs.harness.{check, sample, tree_of}
+import imagefs.testar.{Mem}
+import imagefs.tree.{ImageTree}
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{count_of, open_at, serve}
+import nsproto.{FileKind, NsErr, Reply, Request}
+
+func main() {
+    open_and_read()
+    stat_and_statfs()
+    listing()
+    links()
+    read_only()
+    resolution()
+}
+
+func status_of(net: &var Net, core: &var NsCore, tree: &var ImageTree<Mem>, req: &Request,
+               path: String) -> NsErr {
+    let e = net.call(0, Source.Ns, &req, 1, Lent.text(path), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.answered(e), "the request on {path} was answered")
+    net.status(e)
+}
+
+func open_and_read() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = NsCore.new(false)
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/bin/box", 0)
+    let a = net.call(0, Source.Desc(d), &Request.read(4096), 1, Lent.sink(4096), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, a) == 4096, "the first 4 KiB")
+    var same = true
+    var i = 0
+    while i < 4096 {
+        if net.byte(a, 0, i) != Mem.pattern(5, i) { same = false }
+        i = i + 1
+    }
+    check(same, "they are the file's bytes")
+    // The offset moved: the next read is the next bytes.
+    let b = net.call(0, Source.Desc(d), &Request.read(8192), 1, Lent.sink(4096), Lent.sink(4096))
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, b) == 8192 && net.byte(b, 1, 0) == Mem.pattern(5, 4096 + 4096),
+          "the next 8 KiB over two areas")
+    // A pread moves no offset, and a read at the end is a short one.
+    let c = net.call(0, Source.Desc(d), &Request.read_at(4096, 19000), 1, Lent.sink(4096),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, c) == 1000 && net.byte(c, 0, 999) == Mem.pattern(5, 19999),
+          "a read across the end is cut at the size")
+    check(core.descs.items[d].offset == 12288, "a pread moved no offset")
+    let e = net.call(0, Source.Desc(d), &Request.read_at(10, 20000), 1, Lent.sink(10), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(e) && count_of(&net, e) == 0 && net.status(e) == NsErr.Ok,
+          "a read at the end is 0")
+    // Text, inline.
+    let m = open_at(&var net, 0, &var core, &var fs, 1, "/etc/motd", 0)
+    let t = net.call(0, Source.Desc(m), &Request.read(64), 1, Lent.sink(64), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, t) == 12 && net.byte(t, 0, 0) == 0x68 && net.byte(t, 0, 11) == 0x65,
+          "hello, image")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func stat_and_statfs() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = NsCore.new(false)
+    let e = net.call(0, Source.Ns, &Request.stat(0), 1, Lent.text("/bin/box"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let st = try! Reply.stat_of(&net.reply(e))
+    check(st.kind == FileKind.Regular && st.mode == 0x81ED && st.size == 20000 && st.nlink == 3,
+          "a file's stat")
+    check(st.blocks == 40, "its blocks of 512")
+    let r = net.call(0, Source.Ns, &Request.stat(0), 1, Lent.text("/"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check((try! Reply.stat_of(&net.reply(r))).kind == FileKind.Directory, "the root is a directory")
+    let d = net.call(0, Source.Ns, &Request.stat(0), 1, Lent.text("/etc"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check((try! Reply.stat_of(&net.reply(d))).kind == FileKind.Directory, "so is etc")
+
+    let s = net.call(0, Source.Ns, &Request.statfs(), 1, Lent.text("/"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let sf = try! Reply.statfs_of(&net.reply(s))
+    check(sf.block_size == 4096 && sf.blocks > 0 && sf.files == 13, "real counts, never zeros")
+    check(sf.blocks_free == 0 && sf.files_free == 0, "and nothing free")
+    check(status_of(&var net, &var core, &var fs, &Request.statfs(), "/nope") == NsErr.ENOENT,
+          "statfs of a missing path")
+}
+
+func listing() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = NsCore.new(false)
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/", 0)
+    let r = net.call(0, Source.Desc(d), &Request.readdir(0, 64), 1, Lent.sink(64), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let dr = try! Reply.readdir_of(&net.reply(r))
+    // bin etc tmp dev top: 2 + 3, 2 + 3, 2 + 3, 2 + 3, 2 + 3
+    check(dr.count == 25 && dr.next == 5, "the root has its five names")
+    check(net.byte(r, 0, 0) == 2 && net.byte(r, 0, 1) == 3 && net.byte(r, 0, 2) == 0x62,
+          "bin, a directory, first")
+    check(net.byte(r, 0, 20) == 1 && net.byte(r, 0, 22) == 0x74, "top, a file, last")
+    let b = open_at(&var net, 0, &var core, &var fs, 1, "/bin", 0)
+    let r2 = net.call(0, Source.Desc(b), &Request.readdir(0, 64), 1, Lent.sink(64), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check((try! Reply.readdir_of(&net.reply(r2))).count == 20,
+          "bin has a, b, box, p and prog: every name of a link")
+    let t = open_at(&var net, 0, &var core, &var fs, 1, "/tmp", 0)
+    let r3 = net.call(0, Source.Desc(t), &Request.readdir(0, 64), 1, Lent.sink(64), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check((try! Reply.readdir_of(&net.reply(r3))).count == 0, "an empty directory")
+    // A Lookup on a directory's connection.
+    let l = net.call(0, Source.Desc(b), &Request.lookup(0, 0), 1, Lent.text("box"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(l) == NsErr.Ok, "a Lookup of box in bin")
+    let l2 = net.call(0, Source.Desc(b), &Request.lookup(0, 0), 1, Lent.text("zz"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(l2) == NsErr.ENOENT, "and of a name that is not")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func links() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = NsCore.new(false)
+    let x = open_at(&var net, 0, &var core, &var fs, 1, "/bin/a", 0)
+    let y = open_at(&var net, 0, &var core, &var fs, 1, "/bin/box", 0)
+    let z = open_at(&var net, 0, &var core, &var fs, 1, "/bin/b", 0)
+    check(core.descs.items[x].file == core.descs.items[y].file &&
+          core.descs.items[y].file == core.descs.items[z].file, "the names of a link are one file")
+    let a = net.call(0, Source.Desc(x), &Request.read(4), 1, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, a) == 4 && net.byte(a, 0, 3) == Mem.pattern(5, 3),
+          "a link reads the data its last name carries")
+    let o = open_at(&var net, 0, &var core, &var fs, 1, "/etc/plain", 0)
+    check(core.descs.items[o].file != core.descs.items[x].file, "another file is another id")
+}
+
+func read_only() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = NsCore.new(false)
+    let w = net.call(0, Source.Ns, &Request.open(1, 0), 1, Lent.text("/etc/plain"), Lent.absent())
+    let rw = net.call(0, Source.Ns, &Request.open(2, 0), 1, Lent.text("/etc/plain"), Lent.absent())
+    let tr = net.call(0, Source.Ns, &Request.open(0x200, 0), 1, Lent.text("/etc/plain"),
+                      Lent.absent())
+    let cr = net.call(0, Source.Ns, &Request.open(0x40, 0x1A4), 1, Lent.text("/new"),
+                      Lent.absent())
+    let ce = net.call(0, Source.Ns, &Request.open(0xC0, 0x1A4), 1, Lent.text("/etc/plain"),
+                      Lent.absent())
+    let dw = net.call(0, Source.Ns, &Request.open(1, 0), 1, Lent.text("/etc"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(w) == NsErr.EROFS && net.status(rw) == NsErr.EROFS, "no open for writing")
+    check(net.status(tr) == NsErr.EROFS, "no O_TRUNC")
+    check(net.status(cr) == NsErr.EROFS, "no create")
+    check(net.status(ce) == NsErr.EEXIST, "an exclusive create of a file that is there")
+    check(net.status(dw) == NsErr.EISDIR, "a directory is not opened for writing")
+    check(core.descs.count() == 0, "none of them is a description")
+
+    check(status_of(&var net, &var core, &var fs, &Request.mkdir(0x1ED), "/etc/d") == NsErr.EROFS,
+          "mkdir")
+    check(status_of(&var net, &var core, &var fs, &Request.unlink(0), "/etc/plain") == NsErr.EROFS,
+          "unlink")
+    check(status_of(&var net, &var core, &var fs, &Request.chmod(0x1ED), "/etc/plain") == NsErr.EROFS,
+          "chmod")
+    check(status_of(&var net, &var core, &var fs, &Request.utimens(1, 2, 3, 4), "/etc/plain") ==
+          NsErr.EROFS, "utimens")
+    check(status_of(&var net, &var core, &var fs, &Request.access(2), "/etc/plain") == NsErr.EROFS,
+          "access for writing")
+    check(status_of(&var net, &var core, &var fs, &Request.access(4), "/etc/plain") == NsErr.Ok,
+          "access for reading")
+    check(status_of(&var net, &var core, &var fs, &Request.access(1), "/etc/plain") == NsErr.EACCES,
+          "access for execution of a file with no execute bit")
+    check(status_of(&var net, &var core, &var fs, &Request.access(1), "/bin/box") == NsErr.Ok,
+          "and of one with")
+    check(status_of(&var net, &var core, &var fs, &Request.access(1), "/etc") == NsErr.Ok,
+          "and of a directory")
+
+    // A description cannot write or truncate; a write Begin is EBADF.
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/etc/plain", 0)
+    let wr = net.call(0, Source.Desc(d), &Request.write(3), 1, Lent.filled(3, 7), Lent.absent())
+    let tc = net.call(0, Source.Desc(d), &Request.truncate(0), 1, Lent.absent(), Lent.absent())
+    let bw = net.call(0, Source.Desc(d), &Request.begin(true, 50, 0), 1, Lent.absent(),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(wr) == NsErr.EBADF, "a write")
+    check(net.status(tc) == NsErr.EBADF, "a truncate")
+    check(net.answered(bw) && net.status(bw) == NsErr.EBADF, "a write Begin answers EBADF")
+    check(fs.index.count == 12, "the index is as it was")
+}
+
+func resolution() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = NsCore.new(false)
+    check(status_of(&var net, &var core, &var fs, &Request.stat(0), "/nope") == NsErr.ENOENT,
+          "a missing name")
+    check(status_of(&var net, &var core, &var fs, &Request.stat(0), "/bin/nope") == NsErr.ENOENT,
+          "a missing name in a directory")
+    check(status_of(&var net, &var core, &var fs, &Request.stat(0), "/top/x") == NsErr.ENOTDIR,
+          "a path through a file")
+    check(status_of(&var net, &var core, &var fs, &Request.stat(0), "/bin/box/x") == NsErr.ENOTDIR,
+          "and through a link")
+    check(status_of(&var net, &var core, &var fs, &Request.stat(0), "/tmp") == NsErr.Ok,
+          "a mount point's directory is there")
+    check(status_of(&var net, &var core, &var fs, &Request.stat(0), "/bi") == NsErr.ENOENT,
+          "a name is matched whole")
+}

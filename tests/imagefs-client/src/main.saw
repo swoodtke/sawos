@@ -1,0 +1,413 @@
+//! A client of `namespaced` with `imagefs` mounted at `/`: what the POSIX
+//! backend asks of the image's archive. A path is a `Read` area and a file's
+//! bytes a `Write` one; a step that does not come out as expected is a
+//! `FAILED` line and exit 1.
+//!
+//! Every wait is a call the server answers for something this program did;
+//! nothing here reads the clock.
+
+import sos.{MapAccess, Memory, PipeAreas, PipeHandles, PipeInlet, PipeMsg, SosStatus,
+            PIPE_BODY_BYTES}
+import nsproto
+import nsproto.{FileKind, Frame, NsErr, Reply, Request}
+import sosmain
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+static TAG_NS: UInt = 2
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+static NO_ANSWER: Int = 255
+
+static PATH_BYTES: Int = 256
+static BUF_BYTES: Int = 8192
+
+unsafe static var PATH0: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+unsafe static var PATH1: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+unsafe static var BUF: [UInt8; BUF_BYTES] = [0; BUF_BYTES]
+
+unsafe static var FAILS: Int = 0
+
+func say(ok: Bool, what: String) unsafe {
+    if ok {
+        print("SOS imagefsclient: {}", what)
+    } else {
+        FAILS = FAILS + 1
+        print("SOS imagefsclient: FAILED: {}", what)
+    }
+}
+
+func put_text(buf: &var [UInt8; PATH_BYTES], text: String) -> Int {
+    var i = 0
+    while i < text.len() && i < PATH_BYTES {
+        buf[i] = text.byte_at(i)
+        i = i + 1
+    }
+    i
+}
+
+func status_of(r: &Result<PipeMsg, SosStatus>) -> Int {
+    match r {
+        case Ok(msg) -> msg.bytes[0] as Int,
+        case Err(_) -> NO_ANSWER,
+    }
+}
+
+/// A path op on `ns` with the path in area 0, answered whole.
+func path_call(ns: &PipeInlet, req: &Request, path: String) unsafe -> Result<PipeMsg, SosStatus> {
+    let n = put_text(&var PATH0, path)
+    let f = req.encode()
+    ns.send_reading(&f.bytes, f.len, &PATH0[0..n])
+}
+
+func path_op(ns: &PipeInlet, req: &Request, path: String) unsafe -> Int {
+    let r = path_call(&ns, &req, path)
+    status_of(&r)
+}
+
+/// A path op with two paths, in areas 0 and 1.
+func two_paths(ns: &PipeInlet, req: &Request, a: String, b: String) unsafe -> Int {
+    let n0 = put_text(&var PATH0, a)
+    let n1 = put_text(&var PATH1, b)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n0 as UInt)
+    areas.lend_read(1, ((&var PATH1) as UnsafePointer<UInt>) as UInt, n1 as UInt)
+    var none = PipeHandles.none()
+    let f = req.encode()
+    let r = ns.send_areas(&f.bytes, f.len, &var none, &areas)
+    status_of(&r)
+}
+
+/// An open description: its status and its connection.
+struct Opened {
+    status: Int,
+    conn: PipeInlet?,
+}
+
+extension Opened: NoCopy {}
+
+func open(ns: &PipeInlet, path: String, flags: UInt32) unsafe -> Opened {
+    var msg = try path_call(&ns, &Request.open(flags, 0x1A4), path) catch {
+        return Opened(status: NO_ANSWER, conn: None)
+    }
+    let status = msg.bytes[0] as Int
+    var conn: PipeInlet? = None
+    if status == 0 {
+        if let h = msg.handles[0].take() {
+            match h {
+                case Inlet(i) -> { conn = move i },
+                case _ -> {},
+            }
+        }
+    }
+    Opened(status: status, conn: move conn)
+}
+
+func frame_of(msg: &PipeMsg) -> Frame { Frame(len: msg.len, bytes: msg.bytes) }
+
+/// The file's size by `Fstat`, or -1.
+func size_of(conn: &PipeInlet) -> Int {
+    let f = Request.fstat().encode()
+    let msg = try conn.send(&f.bytes, f.len) catch { return -1 }
+    if msg.bytes[0] != 0 { return -1 }
+    let st = try Reply.stat_of(&frame_of(&msg)) catch { return -1 }
+    st.size as Int
+}
+
+/// A weighted sum of the first `n` bytes of `BUF`, continuing `sum` from file
+/// position `at`: it tells a byte's value and its place.
+func fold(sum: UInt, at: Int, n: Int) unsafe -> UInt {
+    var s = sum
+    var i = 0
+    while i < n {
+        s = (s &* 31) &+ (BUF[i] as UInt) &+ (((at + i) as UInt) % 7)
+        i = i + 1
+    }
+    s
+}
+
+/// The sum of the file's bytes from `start` for `len`, by reads at explicit
+/// offsets of at most 4096; -1 in the count when one fails.
+func sum_range(conn: &PipeInlet, start: Int, len: Int) unsafe -> (UInt, Int) {
+    var sum: UInt = 0
+    var at = start
+    var got = 0
+    while got < len {
+        var n = len - got
+        if n > 4096 { n = 4096 }
+        let f = Request.read_at(n as UInt32, at as UInt64).encode()
+        let msg = try conn.send_writing(&f.bytes, f.len, &var BUF[0..n]) catch { return (0, -1) }
+        if msg.bytes[0] != 0 { return (0, -1) }
+        let c = Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+        sum = fold(sum, at, c)
+        at = at + c
+        got = got + c
+        if c < n { return (sum, got) }
+    }
+    (sum, got)
+}
+
+/// What a transfer made: the sum of the bytes its pieces moved, how many
+/// they moved, and the count its `Begin` answered.
+struct Moved {
+    sum: UInt,
+    moved: Int,
+    counted: Int,
+}
+
+/// A read transfer of `total` bytes in pieces of `piece`: `Begin` posted,
+/// the pieces called one after another to a short one, the claim resolved.
+/// `start` is the file position the transfer begins at, for the sum.
+func transfer(conn: &PipeInlet, token: UInt8, total: Int, piece: Int, start: Int) unsafe -> Moved {
+    let b = Request.begin(false, total as UInt64, token).encode()
+    let claim = try conn.post(&b.bytes, b.len) catch { return Moved(sum: 0, moved: -1, counted: -1) }
+    var sum: UInt = 0
+    var moved = 0
+    var done = false
+    while not done {
+        let f = Request.read_piece(piece as UInt32, token).encode()
+        let msg = try conn.send_writing(&f.bytes, f.len, &var BUF[0..piece]) catch {
+            return Moved(sum: 0, moved: -1, counted: -1)
+        }
+        if msg.bytes[0] != 0 { return Moved(sum: 0, moved: -2, counted: -1) }
+        let c = Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+        sum = fold(sum, start + moved, c)
+        moved = moved + c
+        if c < piece { done = true }
+    }
+    var counted = -1
+    let end = try (move claim).resolve() catch { return Moved(sum: sum, moved: moved, counted: -1) }
+    if end.bytes[0] == 0 { counted = Frame(len: end.len, bytes: end.bytes).word(8) as Int }
+    Moved(sum: sum, moved: moved, counted: counted)
+}
+
+/// Which of `bin`, `etc`, `tmp` and `dev` the directory `conn` lists, as bits
+/// 1, 2, 4 and 8, and 16 for any other name.
+func names_of(conn: &PipeInlet) unsafe -> Int {
+    let f = Request.readdir(0, 512).encode()
+    let msg = try conn.send_writing(&f.bytes, f.len, &var BUF[0..512]) catch { return -1 }
+    if msg.bytes[0] != 0 { return -1 }
+    let count = Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+    var mask = 0
+    var at = 0
+    while at < count {
+        let n = BUF[at + 1] as Int
+        let c = BUF[at + 2]
+        var bit = 16
+        if n == 3 && c == 0x62 { bit = 1 }
+        if n == 3 && c == 0x65 { bit = 2 }
+        if n == 3 && c == 0x74 { bit = 4 }
+        if n == 3 && c == 0x64 { bit = 8 }
+        mask = mask | bit
+        at = at + 2 + n
+    }
+    mask
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var rec = set.take(TAG_NS) else {
+        print("SOS imagefsclient: FAILED: no namespace connection")
+        return EXIT_FAILED
+    }
+    guard let ns = rec.take_inlet() else {
+        print("SOS imagefsclient: FAILED: no namespace connection")
+        return EXIT_FAILED
+    }
+    return run(&ns)
+}
+
+func run(ns: &PipeInlet) unsafe -> Int {
+    reads(&ns)
+    links(&ns)
+    transfers(&ns)
+    read_only(&ns)
+    names(&ns)
+    images(&ns)
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}
+
+func reads(ns: &PipeInlet) unsafe {
+    var o = open(&ns, "/etc/motd", 0)
+    guard let conn = o.conn.take() else {
+        say(false, "/etc/motd opens")
+        return
+    }
+    let f = Request.read(64).encode()
+    let msg = try conn.send_writing(&f.bytes, f.len, &var BUF[0..64]) catch {
+        say(false, "/etc/motd reads")
+        return
+    }
+    let n = Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+    say(msg.bytes[0] == 0 && n == 15 && BUF[0] == 0x68 && BUF[13] == 0x65 && BUF[14] == 0x0A,
+        "the file in the archive reads back: its 15 bytes")
+    say(size_of(&conn) == 15, "and Fstat says 15")
+    let more = try conn.send_writing(&f.bytes, f.len, &var BUF[0..64]) catch { return }
+    say(Frame(len: more.len, bytes: more.bytes).word(8) == 0, "a read at the end is 0")
+}
+
+func links(ns: &PipeInlet) unsafe {
+    var a = open(&ns, "/bin/musl-smoke", 0)
+    var b = open(&ns, "/bin/smoke", 0)
+    guard let ca = a.conn.take() else { say(false, "/bin/musl-smoke opens"); return }
+    guard let cb = b.conn.take() else { say(false, "/bin/smoke opens"); return }
+    let size = size_of(&ca)
+    say(size > 4096 && size == size_of(&cb),
+        "the two names of a hard link are one file of one size")
+    let sa = sum_range(&ca, 0, size)
+    let sb = sum_range(&cb, 0, size)
+    say(sa.1 == size && sa.0 == sb.0 && sb.1 == size, "and read the same bytes")
+    // A read past the end is cut at the size.
+    let tail = sum_range(&ca, size - 10, 4000)
+    say(tail.1 == 10, "a read across the end answers what is there")
+}
+
+func transfers(ns: &PipeInlet) unsafe {
+    var o = open(&ns, "/bin/musl-smoke", 0)
+    guard let conn = o.conn.take() else { say(false, "/bin/musl-smoke opens"); return }
+    let size = size_of(&conn)
+    let whole = sum_range(&conn, 0, size)
+    // A transfer asked for more than the file has is cut at its size.
+    let t = transfer(&conn, 0, size + 5000, 4096, 0)
+    say(t.moved == size && t.counted == size && t.sum == whole.0,
+        "a transfer asked for more than the file has moves the file, whole")
+    // Two transfers of one description, begun before either's pieces, are
+    // disjoint and contiguous: one description's offset is shared. The
+    // previous transfer moved it to the end, so a seek starts the pair.
+    let seek = Request.seek(0, 0).encode()
+    let _ = try conn.send(&seek.bytes, seek.len) catch { return }
+    let b0 = Request.begin(false, 2048, 0).encode()
+    let b1 = Request.begin(false, 2048, 1).encode()
+    let c0 = try conn.post(&b0.bytes, b0.len) catch { return }
+    let c1 = try conn.post(&b1.bytes, b1.len) catch { return }
+    let p1 = Request.read_piece(2048, 1).encode()
+    let m1 = try conn.send_writing(&p1.bytes, p1.len, &var BUF[0..2048]) catch { return }
+    let s1 = fold(0, 2048, 2048)
+    let p0 = Request.read_piece(2048, 0).encode()
+    let m0 = try conn.send_writing(&p0.bytes, p0.len, &var BUF[0..2048]) catch { return }
+    let s0 = fold(0, 0, 2048)
+    let r0 = try (move c0).resolve() catch { return }
+    let r1 = try (move c1).resolve() catch { return }
+    let first = sum_range(&conn, 0, 2048)
+    let second = sum_range(&conn, 2048, 2048)
+    say(m0.bytes[0] == 0 && m1.bytes[0] == 0 && r0.bytes[0] == 0 && r1.bytes[0] == 0 &&
+        Frame(len: r0.len, bytes: r0.bytes).word(8) == 2048 &&
+        Frame(len: r1.len, bytes: r1.bytes).word(8) == 2048 && s0 == first.0 && s1 == second.0,
+        "two readers of one description get disjoint, contiguous ranges")
+}
+
+func read_only(ns: &PipeInlet) unsafe {
+    say(open(&ns, "/etc/motd", 1).status == 30 && open(&ns, "/etc/motd", 2).status == 30,
+        "an open for writing is EROFS")
+    say(open(&ns, "/etc/motd", 0x200).status == 30 && open(&ns, "/new", 0x40).status == 30,
+        "so are O_TRUNC and a create")
+    say(path_op(&ns, &Request.mkdir(0x1ED), "/etc/d") == 30 &&
+        path_op(&ns, &Request.unlink(0), "/etc/motd") == 30 &&
+        path_op(&ns, &Request.chmod(0x1ED), "/etc/motd") == 30 &&
+        path_op(&ns, &Request.utimens(1, 2, 3, 4), "/etc/motd") == 30,
+        "mkdir, unlink, chmod and utimens are EROFS")
+    say(two_paths(&ns, &Request.rename(), "/etc/motd", "/etc/moved") == 30 &&
+        two_paths(&ns, &Request.link(), "/etc/motd", "/etc/linked") == 30,
+        "rename and link are EROFS")
+    var o = open(&ns, "/etc/motd", 0)
+    guard let conn = o.conn.take() else { say(false, "/etc/motd opens"); return }
+    let b = Request.begin(true, 10, 0).encode()
+    let r = conn.send(&b.bytes, b.len)
+    say(status_of(&r) == 9, "a write Begin on a description opened for reading is EBADF")
+    let w = Request.write(2).encode()
+    let wr = conn.send(&w.bytes, w.len)
+    say(status_of(&wr) == 9, "and so is a write")
+    say(path_op(&ns, &Request.access(1), "/etc/motd") == 13 &&
+        path_op(&ns, &Request.access(1), "/bin/smoke") == 0 &&
+        path_op(&ns, &Request.access(4), "/etc/motd") == 0,
+        "access: execute is EACCES where there is no execute bit")
+}
+
+func names(ns: &PipeInlet) unsafe {
+    var root = open(&ns, "/", 0)
+    guard let conn = root.conn.take() else { say(false, "/ opens"); return }
+    say(names_of(&conn) == 15, "the root lists bin, etc, tmp and dev, and nothing else")
+    say(path_op(&ns, &Request.stat(0), "/nope") == 2 && path_op(&ns, &Request.stat(0), "/etc/motd/x") == 20,
+        "a missing name is ENOENT and a path through a file ENOTDIR")
+    let r = path_call(&ns, &Request.statfs(), "/")
+    let ok = match r {
+        case Ok(msg) -> {
+            let s = try Reply.statfs_of(&frame_of(&msg)) catch { return }
+            msg.bytes[0] == 0 && s.blocks > 0 && s.files > 0
+        },
+        case Err(_) -> false,
+    }
+    say(ok, "statfs of the root answers real counts")
+}
+
+static O_EXEC: UInt32 = 0x200000
+
+/// The status of `Image` on `conn`, and the Memory it carried.
+func image_call(conn: &PipeInlet) -> (Int, Memory?) {
+    let f = Request.image().encode()
+    var msg = try conn.send(&f.bytes, f.len) catch { return (NO_ANSWER, None) }
+    var memory: Memory? = None
+    if let h = msg.handles[0].take() {
+        match h {
+            case Memory(m) -> { memory = move m },
+            case _ -> {},
+        }
+    }
+    (msg.bytes[0] as Int, move memory)
+}
+
+/// The sum of the first `len` bytes of `memory`, in the way `sum_range` sums a
+/// file's.
+func sum_memory(memory: &Memory, len: Int) unsafe -> (UInt, Int) {
+    let view = try sosmain.context().process().map(memory: &memory, access: MapAccess.Read) catch {
+        return (0, -1)
+    }
+    let base = try view.base() catch { return (0, -1) }
+    var sum: UInt = 0
+    var at = 0
+    while at < len {
+        var n = len - at
+        if n > 4096 { n = 4096 }
+        var i = 0
+        while i < n {
+            BUF[i] = UnsafeMemory<UInt8, Normal>(base + ((at + i) as UInt)).read()
+            i = i + 1
+        }
+        sum = fold(sum, at, n)
+        at = at + n
+    }
+    let _ = view.unmap()
+    (sum, len)
+}
+
+func images(ns: &PipeInlet) unsafe {
+    var plain = open(&ns, "/bin/smoke", 0)
+    var exec = open(&ns, "/bin/smoke", O_EXEC)
+    var other = open(&ns, "/bin/musl-smoke", O_EXEC)
+    var text = open(&ns, "/etc/motd", O_EXEC)
+    guard let cp = plain.conn.take() else { say(false, "/bin/smoke opens"); return }
+    guard let ce = exec.conn.take() else { say(false, "/bin/smoke opens to execute"); return }
+    guard let co = other.conn.take() else { say(false, "/bin/musl-smoke opens to execute"); return }
+    guard let ct = text.conn.take() else { say(false, "/etc/motd opens to execute"); return }
+    let size = size_of(&cp)
+    let whole = sum_range(&cp, 0, size)
+    let first = image_call(&ce)
+    var same = false
+    if first.1.is_some() {
+        let got = sum_memory(&first.1!, size)
+        same = first.0 == 0 && got.1 == size && got.0 == whole.0
+    }
+    say(same, "Image of an executable answers a Memory holding the file's bytes")
+    let second = image_call(&co)
+    var again = false
+    if second.1.is_some() {
+        again = second.0 == 0 && sum_memory(&second.1!, size).0 == whole.0
+    }
+    say(again, "another name of the link answers its own sibling, the same bytes")
+    let refused = image_call(&cp)
+    say(refused.0 == 13 && refused.1.is_none(),
+        "Image on a description not opened to execute is EACCES")
+    let nobit = image_call(&ct)
+    say(nobit.0 == 13 && nobit.1.is_none(), "and on a file with no execute bit")
+}

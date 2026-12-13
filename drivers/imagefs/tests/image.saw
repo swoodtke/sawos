@@ -1,0 +1,63 @@
+// `Image` of the archive: an executable file's bytes as a Memory, built once
+// and kept, every name of a hard link answered from the one image, and refused
+// without an execute open or an execute bit.
+
+import imagefs.harness.{check, sample, tree_of}
+import imagefs.testar.{Mem}
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{open_at, serve}
+import nsproto.{NsErr, Request}
+
+static EXEC: UInt32 = 0x200000
+
+func main() {
+    kept_and_shared()
+    refusals()
+}
+
+func kept_and_shared() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = NsCore.new(false)
+    let d1 = open_at(&var net, 0, &var core, &var fs, 1, "/bin/prog", EXEC)
+    let d2 = open_at(&var net, 0, &var core, &var fs, 2, "/bin/p", EXEC)
+    let e1 = net.call(0, Source.Desc(d1), &Request.image(), 10, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(e1) && net.status(e1) == NsErr.Ok, "Image on an executable answers")
+    let id = core.descs.items[d1].file.id
+    check(net.memory(e1) == id && net.reply(e1).word(8) == 12000, "a Memory of the file's length")
+    check(net.image_len(id) == 12000, "built to the file's length")
+    var same = true
+    var i = 0
+    while i < 12000 {
+        if net.image_byte(id, i) != Mem.pattern(3, i) { same = false }
+        i = i + 1
+    }
+    check(same, "whose bytes are the file's")
+    check(net.image_builds == 1 && net.image_mints == 1, "built once, one sibling")
+    // Another name of the link, another description: the same file, so the
+    // image kept for it.
+    let e2 = net.call(0, Source.Desc(d2), &Request.image(), 11, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e2) == NsErr.Ok && net.memory(e2) == id, "a hard link's name is the same image")
+    check(net.image_builds == 1 && net.image_mints == 2, "from the kept Memory, no second build")
+    check(net.violations == 0, "no op outside what was allowed")
+}
+
+func refusals() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = NsCore.new(false)
+    let plain = open_at(&var net, 0, &var core, &var fs, 1, "/bin/box", 0)
+    let nobit = open_at(&var net, 0, &var core, &var fs, 1, "/etc/plain", EXEC)
+    let dir = open_at(&var net, 0, &var core, &var fs, 1, "/bin", EXEC)
+    let a = net.call(0, Source.Desc(plain), &Request.image(), 10, Lent.absent(), Lent.absent())
+    let b = net.call(0, Source.Desc(nobit), &Request.image(), 10, Lent.absent(), Lent.absent())
+    let c = net.call(0, Source.Desc(dir), &Request.image(), 10, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(a) == NsErr.EACCES, "a description not opened to execute is EACCES")
+    check(net.status(b) == NsErr.EACCES, "a file with no execute bit is EACCES")
+    check(net.status(c) == NsErr.EISDIR, "a directory is EISDIR")
+    check(net.image_builds == 0 && net.image_mints == 0, "none of them built or minted anything")
+}
