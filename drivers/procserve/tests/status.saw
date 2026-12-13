@@ -1,0 +1,103 @@
+// How a death is read as a Linux status word, by the kernel's record, and
+// what a parent's wait answers for each.
+
+import procproto.{ProcRequest, Reply, status_exited, status_signaled}
+import procserve.bench.{Plan, Rig}
+import procserve.death.{DeathCause, DeathRecord, SIGNALED_EXIT}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func word(d: DeathRecord) -> UInt32 {
+    d.status_word()
+}
+
+func exits_are_their_code() {
+    check(word(DeathRecord.exited(0)) == 0, "exit 0")
+    check(word(DeathRecord.exited(3)) == 0x0300, "exit 3")
+    check(word(DeathRecord.exited(255)) == 0xFF00, "exit 255")
+}
+
+func a_default_action_signal_exit_is_killed_by_the_signal() {
+    check(word(DeathRecord.by_signal(2)) == status_signaled(2), "0x102 is SIGINT")
+    check(word(DeathRecord.by_signal(15)) == status_signaled(15), "SIGTERM")
+    check(word(DeathRecord.by_signal(64)) == status_signaled(64), "the last signal")
+    check(word(DeathRecord.exited(0x100 | 14)) == status_signaled(14), "0x100 | SIGALRM")
+}
+
+func an_exit_code_that_is_no_signal_is_a_backend_bug_read_as_sigsegv() {
+    check(word(DeathRecord.exited(0x100)) == status_signaled(11), "signal 0")
+    check(word(DeathRecord.exited(0x100 | 65)) == status_signaled(11), "signal 65")
+    check(word(DeathRecord.exited(0x200)) == status_signaled(11), "a code that is not 0x100 | signal")
+    check(word(DeathRecord.exited(0x1_0102)) == status_signaled(11), "high bits set")
+}
+
+func procds_kill_is_its_signal() {
+    check(word(DeathRecord.killed(9)) == status_signaled(9), "killed by 9")
+    check(word(DeathRecord.killed(15)) == status_signaled(15), "killed by 15")
+    check(word(DeathRecord.killed(0)) == status_signaled(11), "no signal named is a bug, read as SIGSEGV")
+    check(word(DeathRecord.killed(200)) == status_signaled(11), "an impossible one is too")
+    check(word(DeathRecord.killed(65)) == status_signaled(11), "one past the last")
+    check(word(DeathRecord.killed(64)) == status_signaled(64), "the last")
+}
+
+func a_trap_is_read_by_its_exception_class() {
+    // ESR_EL1's class is bits 31 to 26.
+    check(word(DeathRecord.trap(0x24 << 26)) == status_signaled(11), "a data abort from EL0")
+    check(word(DeathRecord.trap(0x25 << 26)) == status_signaled(11), "a data abort from EL1")
+    check(word(DeathRecord.trap(0x20 << 26)) == status_signaled(11), "an instruction abort from EL0")
+    check(word(DeathRecord.trap(0x21 << 26)) == status_signaled(11), "an instruction abort from EL1")
+    check(word(DeathRecord.trap(0x00 << 26)) == status_signaled(4), "an unknown reason is an illegal instruction")
+    check(word(DeathRecord.trap(0x0E << 26)) == status_signaled(4), "an illegal execution state")
+    check(word(DeathRecord.trap(0x22 << 26)) == status_signaled(7), "a PC alignment fault")
+    check(word(DeathRecord.trap(0x26 << 26)) == status_signaled(7), "an SP alignment fault")
+    check(word(DeathRecord.trap(0x3C << 26)) == status_signaled(11), "a BRK is none of those, and is SIGSEGV")
+    check(word(DeathRecord.trap((0x24 << 26) | 0x1FF_FFFF)) == status_signaled(11), "the low bits do not matter")
+}
+
+func a_kernel_end_for_a_bad_buffer_or_argument_is_sigsegv() {
+    check(word(DeathRecord.fault(1)) == status_signaled(11), "BadBuffer")
+    check(word(DeathRecord.fault(2)) == status_signaled(11), "BadArg, a backend bug")
+    check(word(DeathRecord.fault(99)) == status_signaled(11), "any other code")
+}
+
+func a_panic_is_sigabrt() {
+    check(word(DeathRecord.panic()) == status_signaled(6), "SIGABRT")
+}
+
+func a_wait_answers_each_kind_of_end() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    var ends = Vector<DeathRecord>()
+    try! ends.push(DeathRecord.exited(7))
+    try! ends.push(DeathRecord.by_signal(2))
+    try! ends.push(DeathRecord.trap(0x24 << 26))
+    try! ends.push(DeathRecord.fault(1))
+    try! ends.push(DeathRecord.panic())
+    var i = 0
+    while i < ends.len() {
+        let pid = r.spawn_pid(ca, &Plan.minimal())
+        r.end(pid, ends[i])
+        let w = r.call(ca, ProcRequest.Wait(pid, 0))
+        check(r.reply(&w) == Reply.waited(pid, ends[i].status_word()), "the wait of end {i}")
+        i = i + 1
+    }
+    check(SIGNALED_EXIT == 0x100, "the backend's convention")
+    check(ends[0].cause == DeathCause.Exited, "kinds are named")
+}
+
+func main() {
+    exits_are_their_code()
+    a_default_action_signal_exit_is_killed_by_the_signal()
+    an_exit_code_that_is_no_signal_is_a_backend_bug_read_as_sigsegv()
+    procds_kill_is_its_signal()
+    a_trap_is_read_by_its_exception_class()
+    a_kernel_end_for_a_bad_buffer_or_argument_is_sigsegv()
+    a_panic_is_sigabrt()
+    a_wait_answers_each_kind_of_end()
+}

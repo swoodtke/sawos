@@ -154,7 +154,12 @@ drivers/           # userspace device drivers and the protocol packages their
                    # ESP32-S3's radio as far as its link: Espressif's Wi-Fi,
                    # PHY, coexistence and BLE archives linked windowed behind
                    # stub adapter tables, against the mask ROM's scripts (its
-                   # README says how it is built and held)
+                   # README says how it is built and held); procproto/ is the
+                   # process server's wire (the ops, errno values, the spawn's
+                   # bounds, the spawn block's writer and parser, Linux's
+                   # status words) and procserve/ its hosted core: pids, the
+                   # tree, half-built spawns, exec, wait and signal routing,
+                   # over a `Host` trait of the kernel and a fake of it
 rt/common/         # `sosrt`: the SOS runtime, arch-free + role-free Saw, and
                    # the generator's crypto: `chacha`, `blake2s`, `drbg` (a
                    # ChaCha20 generator over a BLAKE2s pool) and `wipe`
@@ -317,8 +322,8 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/wlanproto/`, `drivers/wlanserve/`, `drivers/netdevserve/`,
 `drivers/sockproto/`, `drivers/netstack/`, `drivers/netserve/`,
 `drivers/virtio/`, `drivers/openeth/`, `drivers/nsproto/`,
-`drivers/nscore/`, `tools/vendor/`, `posix/rt/`, `tools/netpeer/` and
-`rt/common/`,
+`drivers/nscore/`, `drivers/procproto/`, `drivers/procserve/`,
+`tools/vendor/`, `posix/rt/`, `tools/netpeer/` and `rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A hosted package
 shows that a check it makes can fail through `HOSTED_MUTANTS`, not through a

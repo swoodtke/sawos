@@ -1,0 +1,301 @@
+//! The spawn block: what a `posix_spawn` sends beside its state.
+//!
+//! One byte string, little-endian, in this order:
+//!
+//! ```text
+//! header   argc u32, envc u32, fd_count u32, cwd_len u32
+//! argv     argc strings, each its bytes and a NUL
+//! envp     envc strings, each its bytes and a NUL
+//! cwd      cwd_len bytes and a NUL
+//! fds      fd_count records: number i32, kind u8, path_len u32, path bytes
+//! ```
+//!
+//! An fd record's path is the absolute path of a directory, and is empty for
+//! every other kind; the cwd holds no NUL of its own. The block is sent in
+//! pieces of `SPAWN_PIECE` bytes (`SpawnBegin`, then `SpawnArgs`), so a reader
+//! never sees it whole until `SpawnGo`; `parse_block` is what holds it to its
+//! layout then.
+//!
+//! The bytes of argv and envp are counted as a program counts its arguments
+//! (`arg_bytes`), which is what `ARG_MAX` bounds; the rest of the block is
+//! held to `SPAWN_META_MAX` by whoever writes it (`meta_bytes`).
+
+/// The bytes of the header.
+public static BLOCK_HEADER_BYTES: Int = 16
+
+/// The bytes of an fd record before its path.
+public static FD_RECORD_BYTES: Int = 9
+
+/// The bytes each argument or environment string costs beside its own: one
+/// pointer.
+public static POINTER_BYTES: Int = 8
+
+/// What an fd is, as its server reported it at open.
+public enum FdKind: UInt8 {
+    case Regular = 0,
+    case Directory = 1,
+    case Pipe = 2,
+    case Terminal = 3,
+    case Device = 4,
+}
+
+@synthesize
+extension FdKind: Equatable {}
+
+/// Why a block is not laid out as above.
+public enum BlockError {
+    /// The bytes end before a field, a string's NUL or a path does.
+    case Truncated,
+    /// Bytes remain after the last record.
+    case Trailing,
+    /// A kind byte that names no kind.
+    case BadKind(number: Int, kind: UInt8),
+    /// A path on an fd that is not a directory.
+    case PathOnNonDirectory(number: Int),
+    /// A count or length with its top bit set.
+    case Negative,
+    /// A cwd that does not end at its NUL, or has one inside it.
+    case CwdNul,
+    /// A directory record whose path is empty or not absolute.
+    case BadPath(number: Int),
+}
+
+@synthesize
+extension BlockError: Equatable {}
+
+/// What a block says about itself, read once the whole of it is in hand.
+public struct BlockInfo {
+    public argc: Int,
+    public envc: Int,
+    /// argv and envp counted as `ARG_MAX` counts them.
+    public arg_bytes: Int,
+    /// The fd numbers, in record order.
+    public numbers: Vector<Int>,
+    /// Each record's kind, in the same order.
+    public kinds: Vector<UInt8>,
+}
+
+extension BlockInfo: NoCopy {}
+
+extension BlockInfo {
+    /// How many fd records the block holds.
+    public func fd_count(&self) -> Int {
+        self.numbers.len()
+    }
+}
+
+func word(bytes: &[UInt8], at: Int) -> Int? {
+    if at < 0 || at + 4 > bytes.len() { return None }
+    var v: UInt64 = 0
+    var i = 3
+    while i >= 0 {
+        v = (v << 8) | (bytes[at + i] as UInt64)
+        i = i - 1
+    }
+    if v > 0x7FFF_FFFF { return None }
+    v as Int
+}
+
+/// Reads `bytes` as a spawn block: its counts and fd records, each string
+/// found its NUL, every length inside the bytes, and nothing left over.
+public func parse_block(bytes: &[UInt8]) -> Result<BlockInfo, BlockError> {
+    if bytes.len() < BLOCK_HEADER_BYTES { return BlockError.Truncated }
+    var fields: [Int; 4] = [0; 4]
+    var f = 0
+    while f < 4 {
+        fields[f] = word(&bytes, f * 4) ?? -1
+        f = f + 1
+    }
+    if fields[0] < 0 || fields[1] < 0 || fields[2] < 0 || fields[3] < 0 {
+        return BlockError.Negative
+    }
+    let argc = fields[0]
+    let envc = fields[1]
+    let fd_count = fields[2]
+    let cwd_len = fields[3]
+    var pos = BLOCK_HEADER_BYTES
+    var arg_bytes = 2 * POINTER_BYTES
+    var strings = argc + envc
+    while strings > 0 {
+        var end = pos
+        while end < bytes.len() && bytes[end] != 0 {
+            end = end + 1
+        }
+        if end >= bytes.len() { return BlockError.Truncated }
+        arg_bytes = arg_bytes + (end - pos) + 1 + POINTER_BYTES
+        pos = end + 1
+        strings = strings - 1
+    }
+    if cwd_len > bytes.len() - pos || bytes.len() - pos - cwd_len < 1 {
+        return BlockError.Truncated
+    }
+    if bytes[pos + cwd_len] != 0 { return BlockError.CwdNul }
+    var k = 0
+    while k < cwd_len {
+        if bytes[pos + k] == 0 { return BlockError.CwdNul }
+        k = k + 1
+    }
+    pos = pos + cwd_len + 1
+    var numbers = Vector<Int>()
+    var kinds = Vector<UInt8>()
+    var i = 0
+    while i < fd_count {
+        if bytes.len() - pos < FD_RECORD_BYTES { return BlockError.Truncated }
+        let number = Int32.from(truncating: (word_unsigned(&bytes, pos))) as Int
+        let kind_byte = bytes[pos + 4]
+        guard let kind = FdKind.from(raw: kind_byte) else {
+            return BlockError.BadKind(number, kind_byte)
+        }
+        let path_len = word(&bytes, pos + 5) ?? -1
+        if path_len < 0 { return BlockError.Negative }
+        if path_len > 0 && kind != FdKind.Directory {
+            return BlockError.PathOnNonDirectory(number)
+        }
+        if path_len > bytes.len() - pos - FD_RECORD_BYTES { return BlockError.Truncated }
+        if kind == FdKind.Directory && (path_len == 0 || bytes[pos + FD_RECORD_BYTES] != 0x2F) {
+            return BlockError.BadPath(number)
+        }
+        try! numbers.push(number)
+        try! kinds.push(kind_byte)
+        pos = pos + FD_RECORD_BYTES + path_len
+        i = i + 1
+    }
+    if pos != bytes.len() { return BlockError.Trailing }
+    return BlockInfo(argc: argc, envc: envc, arg_bytes: arg_bytes, numbers: move numbers,
+                     kinds: move kinds)
+}
+
+func word_unsigned(bytes: &[UInt8], at: Int) -> UInt32 {
+    var v: UInt32 = 0
+    var i = 3
+    while i >= 0 {
+        v = (v << 8) | (bytes[at + i] as UInt32)
+        i = i - 1
+    }
+    v
+}
+
+/// Writes a spawn block, a string and a record at a time.
+///
+/// The backend's own writer walks the caller's memory into a fixed buffer
+/// instead; this one builds the same bytes whole, for a raw client of
+/// `procproto` and for tests.
+public struct BlockBuilder {
+    argc: Int,
+    envc: Int,
+    args: Vector<UInt8>,
+    envs: Vector<UInt8>,
+    cwd: Vector<UInt8>,
+    fds: Vector<UInt8>,
+    fd_count: Int,
+    arg_total: Int,
+}
+
+extension BlockBuilder: NoCopy {}
+
+func push_u32(out: &var Vector<UInt8>, value: UInt64) -> Result<Void, AllocError> {
+    var i = 0
+    var v = value
+    while i < 4 {
+        try out.push(UInt8.from(truncating: v))
+        v = v >> 8
+        i = i + 1
+    }
+    return
+}
+
+func push_text(out: &var Vector<UInt8>, text: String) -> Result<Void, AllocError> {
+    var i = 0
+    while i < text.len() {
+        try out.push(text.byte_at(i))
+        i = i + 1
+    }
+    return
+}
+
+func push_filled(out: &var Vector<UInt8>, len: Int, fill: UInt8) -> Result<Void, AllocError> {
+    var i = 0
+    while i < len {
+        try out.push(fill)
+        i = i + 1
+    }
+    return
+}
+
+extension BlockBuilder {
+    /// A block with no strings or fds, in directory `cwd`.
+    public init(cwd: String) -> Result<BlockBuilder, AllocError> {
+        var dir = Vector<UInt8>()
+        try push_text(&var dir, cwd)
+        return BlockBuilder(argc: 0, envc: 0, args: Vector<UInt8>(), envs: Vector<UInt8>(),
+                            cwd: move dir, fds: Vector<UInt8>(), fd_count: 0,
+                            arg_total: 2 * POINTER_BYTES)
+    }
+
+    /// Appends an argument.
+    public func arg(&var self, text: String) -> Result<Void, AllocError> {
+        try push_text(&var self.args, text)
+        try self.args.push(0)
+        self.argc = self.argc + 1
+        self.arg_total = self.arg_total + text.len() + 1 + POINTER_BYTES
+        return
+    }
+
+    /// Appends an argument of `len` bytes, each `fill`.
+    public func arg_filled(&var self, len: Int, fill: UInt8) -> Result<Void, AllocError> {
+        try push_filled(&var self.args, len, fill)
+        try self.args.push(0)
+        self.argc = self.argc + 1
+        self.arg_total = self.arg_total + len + 1 + POINTER_BYTES
+        return
+    }
+
+    /// Appends an environment string.
+    public func env(&var self, text: String) -> Result<Void, AllocError> {
+        try push_text(&var self.envs, text)
+        try self.envs.push(0)
+        self.envc = self.envc + 1
+        self.arg_total = self.arg_total + text.len() + 1 + POINTER_BYTES
+        return
+    }
+
+    /// Appends an fd record; `path` is for a directory and empty otherwise.
+    public func fd(&var self, number: Int, kind: FdKind, path: String) -> Result<Void, AllocError> {
+        try push_u32(&var self.fds, UInt64.from(truncating: number))
+        try self.fds.push(kind as UInt8)
+        try push_u32(&var self.fds, path.len() as UInt64)
+        try push_text(&var self.fds, path)
+        self.fd_count = self.fd_count + 1
+        return
+    }
+
+    /// argv and envp counted as `ARG_MAX` counts them.
+    public func arg_bytes(&self) -> Int {
+        self.arg_total
+    }
+
+    /// How many fd records.
+    public func fds_written(&self) -> Int {
+        self.fd_count
+    }
+
+    /// The bytes the block holds beside argv and envp's strings.
+    public func meta_bytes(&self) -> Int {
+        BLOCK_HEADER_BYTES + self.cwd.len() + 1 + self.fds.len()
+    }
+
+    /// The block's bytes.
+    public func finish(&self) -> Result<Vector<UInt8>, AllocError> {
+        var out = Vector<UInt8>()
+        try push_u32(&var out, self.argc as UInt64)
+        try push_u32(&var out, self.envc as UInt64)
+        try push_u32(&var out, self.fd_count as UInt64)
+        try push_u32(&var out, self.cwd.len() as UInt64)
+        try out.append(&self.args)
+        try out.append(&self.envs)
+        try out.append(&self.cwd)
+        try out.push(0)
+        try out.append(&self.fds)
+        return move out
+    }
+}

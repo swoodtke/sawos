@@ -1,0 +1,101 @@
+//! What `procd` asks of the kernel, as a trait.
+//!
+//! The process implements `Host` over the kernel (area copies, `Image`,
+//! `ProcessCreate`, the signal pipes) and the tests over a fake. The core
+//! makes no other call out.
+
+import procproto.{Errno}
+
+/// A handle that rode in on a request: an opaque name for it and whether the
+/// kernel says it is a `PipeInlet`.
+public struct Handle {
+    public id: Int,
+    public inlet: Bool,
+}
+
+@synthesize
+extension Handle: Equatable {}
+
+/// Why an area copy found nothing to copy.
+public enum CopyError {
+    /// The client's lend is over through nothing the server did: it gave its
+    /// claim away, or broke its memory and is being ended.
+    case NoArea,
+    /// The client dropped its claim.
+    case PeerClosed,
+    /// The request's obligation is no longer valid.
+    case Revoked,
+}
+
+@synthesize
+extension CopyError: Equatable {}
+
+/// A process `procd` is asked to make: everything `ProcessCreate` and the
+/// child's start need that the core decided.
+public struct ChildSpec {
+    /// The pid the child will have.
+    public pid: Int,
+    /// The pid of its parent; 0 for none.
+    public parent: Int,
+    /// Whether this replaces the process that asked.
+    public exec: Bool,
+    /// The child's own `procproto` connection.
+    public conn: Int,
+    /// The executable's file connection.
+    public executable: Handle,
+    /// The child's namespace connection.
+    public namespace: Handle,
+    /// The child-side fd numbers and the inlets that are given there.
+    public numbers: Vector<Int>,
+    public inlets: Vector<Handle>,
+    /// The spawn block, whole.
+    public block: Vector<UInt8>,
+    public pgid: Int,
+    public sid: Int,
+    public blocked: UInt64,
+    public ignored: UInt64,
+    public umask: UInt32,
+    public timer_left: UInt64,
+    public timer_interval: UInt64,
+    /// For an exec, the signals the caller had pending.
+    public pending: UInt64,
+}
+
+extension ChildSpec: NoCopy {}
+
+/// The kernel, as `procd` uses it. A handle is the core's until it is given
+/// to `create` and `create` answers `Ok`, which makes it the child's.
+public trait Host {
+    /// Copies area `index` of request `ticket` into `into`, which is exactly
+    /// its length.
+    func copy_area(&var self, ticket: Int, index: Int, into: &var [UInt8]) -> Result<Void, CopyError>
+
+    /// Charges `bytes` of the user pool to `procd`, or `ENOMEM`.
+    func charge(&var self, bytes: Int) -> Result<Void, Errno>
+
+    /// Gives back what `charge` took.
+    func credit(&var self, bytes: Int)
+
+    /// Releases a handle `procd` holds.
+    func release(&var self, handle: Handle)
+
+    /// Makes the process `spec` names: `Image` on its executable, its
+    /// destination, `ProcessCreate`, its quota rows, its connection and signal
+    /// pipe, and every handle it is given. The answer is its kernel pid, or the
+    /// errno a step failed with (`EACCES`, `ENOEXEC`, `ENOMEM`).
+    func create(&var self, spec: &ChildSpec) -> Result<Int, Errno>
+
+    /// Starts a process `create` made.
+    func start(&var self, kpid: Int) -> Result<Void, Errno>
+
+    /// `ProcessOp.Kill` on the process with this kernel pid, and release of it.
+    func kill(&var self, kpid: Int, signal: Int)
+
+    /// Posts `signal` from `sender` to the process's signal pipe. `false`
+    /// means the ring is full and nothing was posted.
+    func post_signal(&var self, kpid: Int, signal: Int, sender: Int) -> Bool
+
+    /// Posts a `Fence` behind everything already in the ring. `false` means
+    /// the ring is full and nothing was posted.
+    func post_fence(&var self, kpid: Int) -> Bool
+}

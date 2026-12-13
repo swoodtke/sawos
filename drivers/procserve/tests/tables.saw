@@ -1,0 +1,159 @@
+// procd lives as long as the machine: what its clients make and end must not
+// leave it holding a row for each. Far more spawns than any fixed bound run,
+// and the tables stay as long as the most processes and connections there
+// were at once.
+
+import procproto.{Errno, FLAG_EXEC, ProcRequest, Reply, status_exited}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// More than any bound a table could be given.
+static CYCLES: Int = 400
+
+func spawn_and_wait_cycles_leave_the_tables_as_they_were() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let settled = r.core.table_rows()
+    var i = 0
+    while i < CYCLES {
+        let pid = r.spawn_pid(ca, &Plan.with_fds(2))
+        r.exit(pid, 1)
+        let w = r.call(ca, ProcRequest.Wait(pid, 0))
+        check(r.reply(&w) == Reply.waited(pid, status_exited(1)), "cycle {i}")
+        i = i + 1
+    }
+    check(r.core.table_rows() <= settled + 4, "the tables grew by {r.core.table_rows() - settled} rows")
+    check(r.core.process_count() == 1, "one process")
+    check(r.core.host.handles_held() == 0 && r.core.host.charged == 0, "nothing held")
+}
+
+func zombies_nobody_waits_for_do_not_pile_up() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    var i = 0
+    while i < CYCLES {
+        let pid = r.spawn_pid(ca, &Plan.minimal())
+        let b = r.child_of(pid)
+        r.exit(b, 0)
+        r.exit(pid, 0)
+        // b's zombie belonged to a parent that ended: procd reaped it. pid's
+        // is pid 1's, which waits.
+        let w = r.call(ca, ProcRequest.Wait(pid, 0))
+        check(r.reply(&w).id == pid, "reaped")
+        i = i + 1
+    }
+    check(r.core.table_rows() <= 12, "the tables stay small: {r.core.table_rows()} rows")
+}
+
+func connections_opened_and_closed_reuse_their_rows() {
+    var r = Rig.new()
+    let _ = r.boot()
+    let settled = r.core.table_rows()
+    var i = 0
+    while i < CYCLES {
+        let c = r.external()
+        let s = r.begin(c, &Plan.with_fds(1), 0)
+        check(r.is_ok(&s), "begin {i}")
+        r.core.disconnect(c)
+        i = i + 1
+    }
+    check(r.core.table_rows() <= settled + 2, "the tables grew by {r.core.table_rows() - settled} rows")
+    check(r.core.host.handles_held() == 0 && r.core.host.charged == 0, "nothing held")
+}
+
+func execs_and_failed_spawns_leave_the_tables_as_they_were() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let settled = r.core.table_rows()
+    var i = 0
+    while i < CYCLES {
+        let cb = r.conn_of(b)
+        let s = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+        check(s == Served.Silent, "exec {i}")
+        r.core.host.fail_next_create(Errno.ENOEXEC)
+        let ca = r.conn_of(a)
+        let bad = r.spawn(ca, &Plan.minimal(), 0)
+        check(r.errno(&bad) == Errno.ENOEXEC, "failed spawn {i}")
+        i = i + 1
+    }
+    check(r.core.table_rows() <= settled + 4, "the tables grew by {r.core.table_rows() - settled} rows")
+}
+
+func a_reused_row_is_a_clean_one() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let first = r.spawn_pid(ca, &Plan.minimal())
+    let first_conn = r.conn_of(first)
+    let w1 = r.call(first_conn, ProcRequest.Wait(-1, 0))
+    check(r.errno(&w1) == Errno.ECHILD, "no children")
+    r.exit(first, 0)
+    let reaped = r.call(ca, ProcRequest.Wait(first, 0))
+    check(r.is_ok(&reaped), "reaped")
+    let second = r.spawn_pid(ca, &Plan.minimal())
+    check(second != first, "a pid is not reused")
+    check(r.conn_of(second) == first_conn, "the connection's row is")
+    let p = r.core.process(second)!
+    check(not p.zombie && not p.holding && p.backlog.is_empty() && p.held.is_empty(), "with none of the old state")
+    check(r.core.waits_held(first_conn) == 0 && r.core.process(first) == None, "and none of the old process")
+}
+
+func a_process_that_ends_after_its_connection_closed_leaves_the_slots_new_owner_alone() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    // The kernel reports a connection's peer gone and a process's death as
+    // two events, in either order.
+    r.core.disconnect(cb)
+    let outside = r.external()
+    check(outside == cb, "the new connection took the closed one's slot")
+    let begun = r.begin(outside, &Plan.with_fds(1), 0)
+    check(r.is_ok(&begun), "its spawn")
+    r.exit(b, 0)
+    check(r.core.is_open(outside), "the new connection is still open")
+    check(r.core.has_spawn(outside), "and its spawn still stands")
+    let go = r.fds_at(outside, &Plan.with_fds(1), 0, 1)
+    check(r.is_ok(&go), "which goes on")
+    check(r.core.process(b)!.conn == -1, "the dead process names no connection")
+}
+
+func a_held_wait_on_a_reused_slot_survives_the_old_owners_end() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    r.core.disconnect(cb)
+    // The slot's new owner is a process with a child, waiting for it.
+    let c = r.child_of(a)
+    check(r.conn_of(c) == cb, "the slot is c's now")
+    let d = r.child_of(c)
+    let cc = r.conn_of(c)
+    let w = r.call(cc, ProcRequest.Wait(d, 0))
+    check(w == Served.Held, "c waits for d")
+    r.exit(b, 0)
+    check(r.core.waits_held(cc) == 1, "b's end does not drop c's wait")
+    r.exit(d, 3)
+    let answers = r.core.take_answers()
+    check(answers.len() == 1 && answers[0].reply == Reply.waited(d, status_exited(3)), "it is answered")
+}
+
+func main() {
+    spawn_and_wait_cycles_leave_the_tables_as_they_were()
+    zombies_nobody_waits_for_do_not_pile_up()
+    connections_opened_and_closed_reuse_their_rows()
+    execs_and_failed_spawns_leave_the_tables_as_they_were()
+    a_reused_row_is_a_clean_one()
+    a_process_that_ends_after_its_connection_closed_leaves_the_slots_new_owner_alone()
+    a_held_wait_on_a_reused_slot_survives_the_old_owners_end()
+}

@@ -1,0 +1,195 @@
+// The wire: each op's bytes, every request and reply built, decoded and
+// compared, each malformed message refused by name, and the areas a piece of
+// the block is lent in.
+
+import procproto.{ARG_MAX, AREA_LEN_MAX, Areas, BLOCK_MAX, BODY_BYTES, Errno, FLAG_EXEC,
+                  ProcBody, ProcOp, ProcRequest, Reply, SPAWN_META_MAX, SPAWN_PIECE,
+                  WireError, piece_len}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func roundtrip(req: ProcRequest) -> Bool {
+    var body = ProcBody.empty()
+    let n = req.encode(&var body)
+    if n != req.op().request_bytes() { return false }
+    match ProcRequest.decode(&body, n) {
+        case Ok(got) -> got == req,
+        case Err(_) -> false,
+    }
+}
+
+func every_request_round_trips() {
+    check(roundtrip(ProcRequest.SpawnBegin(FLAG_EXEC | 2, -3, 0x0123_4567_89AB_CDEF, 1, 18, 99, 100,
+                                          196_608, 131_072, 127)), "SpawnBegin")
+    check(roundtrip(ProcRequest.SpawnArgs(8192)), "SpawnArgs")
+    check(roundtrip(ProcRequest.SpawnFds(3, [0, 1, 2, 0])), "SpawnFds")
+    check(roundtrip(ProcRequest.SpawnFds(4, [7, 8, 9, 10])), "SpawnFds, four")
+    check(roundtrip(ProcRequest.SpawnGo(0xFFFF_FFFF_FFFF_FFFF)), "SpawnGo")
+    check(roundtrip(ProcRequest.Wait(-1, 1)), "Wait")
+    check(roundtrip(ProcRequest.Wait(-77, 0)), "Wait for a group")
+    check(roundtrip(ProcRequest.Kill(-1, 15)), "Kill")
+    check(roundtrip(ProcRequest.SetPgid(0, 0)), "SetPgid")
+    check(roundtrip(ProcRequest.SetSid), "SetSid")
+    check(roundtrip(ProcRequest.GetPgid(12)), "GetPgid")
+}
+
+func the_bytes_are_fixed() {
+    var body = ProcBody.empty()
+    let n = ProcRequest.Kill(5, 9).encode(&var body)
+    check(n == 9, "a Kill is 9 bytes")
+    check(body.bytes[0] == 6 && body.bytes[1] == 5 && body.bytes[2] == 0, "op 6, pid 5")
+    check(body.bytes[5] == 9, "signal 9")
+    let m = ProcRequest.SpawnArgs(0x0102_0304).encode(&var body)
+    check(m == 5 && body.bytes[1] == 4 && body.bytes[4] == 1, "an offset is little-endian")
+    let w = ProcRequest.Wait(-1, 1).encode(&var body)
+    check(w == 9 && body.bytes[1] == 0xFF && body.bytes[4] == 0xFF, "-1 is 0xFFFFFFFF")
+}
+
+func malformed_requests_are_refused_by_name() {
+    var body = ProcBody.empty()
+    match ProcRequest.decode(&body, 0) {
+        case Ok(_) -> check(false, "no bytes"),
+        case Err(e) -> check(e == WireError.NoBytes, "no bytes is NoBytes"),
+    }
+    body.bytes[0] = 77
+    match ProcRequest.decode(&body, 3) {
+        case Ok(_) -> check(false, "unknown op"),
+        case Err(e) -> check(e == WireError.UnknownOp(77), "an op that is none"),
+    }
+    body.bytes[0] = 6
+    match ProcRequest.decode(&body, 8) {
+        case Ok(_) -> check(false, "short Kill"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.Kill, 8), "a Kill of 8 bytes"),
+    }
+    match ProcRequest.decode(&body, 10) {
+        case Ok(_) -> check(false, "long Kill"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.Kill, 10), "a Kill of 10 bytes"),
+    }
+    var fds = ProcBody.empty()
+    let n = ProcRequest.SpawnFds(1, [3, 0, 0, 0]).encode(&var fds)
+    fds.bytes[1] = 0
+    match ProcRequest.decode(&fds, n) {
+        case Ok(_) -> check(false, "no fds"),
+        case Err(e) -> check(e == WireError.FdCount(0), "a SpawnFds of none"),
+    }
+    fds.bytes[1] = 5
+    match ProcRequest.decode(&fds, n) {
+        case Ok(_) -> check(false, "five fds"),
+        case Err(e) -> check(e == WireError.FdCount(5), "a SpawnFds of five"),
+    }
+    var args = ProcBody.empty()
+    let a = ProcRequest.SpawnArgs(0).encode(&var args)
+    args.bytes[4] = 0x80
+    match ProcRequest.decode(&args, a) {
+        case Ok(_) -> check(false, "negative offset"),
+        case Err(e) -> check(e == WireError.Negative, "an offset with its top bit set"),
+    }
+    var begin = ProcBody.empty()
+    let b = ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, 100, 100, 1).encode(&var begin)
+    begin.bytes[48] = 0x80
+    match ProcRequest.decode(&begin, b) {
+        case Ok(_) -> check(false, "negative length"),
+        case Err(e) -> check(e == WireError.Negative, "a length with its top bit set"),
+    }
+    check(WireError.NoBytes.errno() == Errno.EINVAL, "a malformed request is EINVAL")
+}
+
+func replies_round_trip_by_op() {
+    var body = ProcBody.empty()
+    var n = Reply.with_id(42).encode(ProcOp.SpawnGo, &var body)
+    check(n == 5, "a SpawnGo reply is a pid")
+    match Reply.decode(ProcOp.SpawnGo, &body, n) {
+        case Ok(r) -> check(r == Reply.with_id(42), "the pid"),
+        case Err(_) -> check(false, "decode"),
+    }
+    n = Reply.waited(9, 0x0300).encode(ProcOp.Wait, &var body)
+    check(n == 9, "a Wait reply is a pid and a status")
+    match Reply.decode(ProcOp.Wait, &body, n) {
+        case Ok(r) -> check(r == Reply.waited(9, 0x0300), "the pid and status"),
+        case Err(_) -> check(false, "decode"),
+    }
+    n = Reply.ok().encode(ProcOp.Kill, &var body)
+    check(n == 1, "a Kill reply is the errno alone")
+    n = Reply.refused(Errno.E2BIG).encode(ProcOp.SpawnBegin, &var body)
+    check(n == 1 && body.bytes[0] == 7, "a refusal is the errno byte alone")
+    match Reply.decode(ProcOp.SpawnBegin, &body, n) {
+        case Ok(r) -> check(r == Reply.refused(Errno.E2BIG), "E2BIG"),
+        case Err(_) -> check(false, "decode"),
+    }
+    n = Reply.with_id(3).encode(ProcOp.SetSid, &var body)
+    match Reply.decode(ProcOp.SetSid, &body, n) {
+        case Ok(r) -> check(r.id == 3, "a session"),
+        case Err(_) -> check(false, "decode"),
+    }
+    n = Reply.with_id(3).encode(ProcOp.GetPgid, &var body)
+    match Reply.decode(ProcOp.GetPgid, &body, n) {
+        case Ok(r) -> check(r.id == 3, "a group"),
+        case Err(_) -> check(false, "decode"),
+    }
+}
+
+func malformed_replies_are_refused() {
+    var body = ProcBody.empty()
+    body.bytes[0] = 99
+    match Reply.decode(ProcOp.Kill, &body, 1) {
+        case Ok(_) -> check(false, "unknown errno"),
+        case Err(e) -> check(e == WireError.UnknownErrno(99), "an errno that is none"),
+    }
+    body.bytes[0] = 0
+    match Reply.decode(ProcOp.Wait, &body, 5) {
+        case Ok(_) -> check(false, "short Wait reply"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.Wait, 5), "a Wait reply of 5"),
+    }
+    match Reply.decode(ProcOp.Kill, &body, 0) {
+        case Ok(_) -> check(false, "empty reply"),
+        case Err(e) -> check(e == WireError.NoBytes, "an empty reply"),
+    }
+    body.bytes[0] = 5
+    match Reply.decode(ProcOp.Kill, &body, 2) {
+        case Ok(_) -> check(false, "a refusal with a payload"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.Kill, 2), "a refusal of two bytes"),
+    }
+}
+
+func a_piece_is_lent_in_one_or_two_areas() {
+    check(Areas.piece(1) == Areas.one(1), "a byte is one area")
+    check(Areas.piece(AREA_LEN_MAX) == Areas.one(AREA_LEN_MAX), "4 KiB is one area")
+    check(Areas.piece(AREA_LEN_MAX + 1) == Areas.two(AREA_LEN_MAX, 1), "past 4 KiB is two")
+    check(Areas.piece(SPAWN_PIECE) == Areas.two(AREA_LEN_MAX, AREA_LEN_MAX), "8 KiB is two of 4 KiB")
+    check(Areas.piece(SPAWN_PIECE).is_piece(SPAWN_PIECE), "the shape holds its own total")
+    check(not Areas.one(10).is_piece(11), "a different total is another shape")
+    check(not Areas.two(100, 100).is_piece(200), "two areas the first not 4 KiB")
+    check(not Areas.two(AREA_LEN_MAX, 0).is_piece(AREA_LEN_MAX), "an empty second area")
+    check(not Areas.none().is_piece(0), "no piece of nothing")
+    check(not Areas.one(SPAWN_PIECE + 1).is_piece(SPAWN_PIECE + 1), "past the piece")
+    var write = Areas.one(10)
+    write.read = false
+    check(not write.is_piece(10) || write != Areas.one(10), "a Write area is not a Read one")
+    check(Areas.two(4096, 100).total() == 4196, "the bytes lent")
+    check(Areas.none().total() == 0, "none lent")
+}
+
+func pieces_cover_a_block() {
+    check(piece_len(100, 0) == 100, "a short block is one piece")
+    check(piece_len(8192, 0) == 8192, "exactly one piece")
+    check(piece_len(8193, 0) == 8192, "a longer block starts with a full piece")
+    check(piece_len(8193, 8192) == 1, "and ends with the rest")
+    check(piece_len(BLOCK_MAX, 0) == SPAWN_PIECE, "the longest block")
+    check(BLOCK_MAX == ARG_MAX + SPAWN_META_MAX, "the bound is its two parts")
+    check(BODY_BYTES == 128, "a body")
+}
+
+func main() {
+    every_request_round_trips()
+    the_bytes_are_fixed()
+    malformed_requests_are_refused_by_name()
+    replies_round_trip_by_op()
+    malformed_replies_are_refused()
+    a_piece_is_lent_in_one_or_two_areas()
+    pieces_cover_a_block()
+}

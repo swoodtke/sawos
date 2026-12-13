@@ -1,0 +1,523 @@
+//! The ops, the replies and the bounds of a spawn.
+//!
+//! A request is one message: byte 0 the op, then the payload, integers
+//! little-endian. A reply's byte 0 is an `Errno` (`Ok` is 0), then its
+//! payload. Handles and areas ride beside the body, not in it: the decoder
+//! here reads the body, and `Areas` names the shape of the lent ranges.
+//!
+//! ```text
+//! op          payload                                       reply payload
+//! SpawnBegin  1  flags u32, pgroup i32, blocked u64,        -
+//!                ignored u64, umask u32, timer_left u64,
+//!                timer_interval u64, length u32,
+//!                arg_bytes u32, fd_count u32;
+//!                handles: the executable, the namespace;
+//!                areas: the block's first piece
+//! SpawnArgs   2  offset u32;  areas: the next piece         -
+//! SpawnFds    3  count u8, four fd numbers i32;             -
+//!                handles: count inlets
+//! SpawnGo     4  pending u64                                pid i32
+//! Wait        5  who i32, options u32                       pid i32, status u32
+//! Kill        6  pid i32, signal i32                        -
+//! SetPgid     7  pid i32, pgid i32                          -
+//! SetSid      8  -                                          sid i32
+//! GetPgid     9  pid i32                                    pgid i32
+//! ```
+//!
+//! A reply that is not `Ok` carries the errno byte alone.
+
+/// The bytes of a message body: the kernel's `PIPE_BODY_BYTES`.
+public static BODY_BYTES: Int = 128
+
+/// The most bytes of argv and envp a spawn carries, counted as a program
+/// counts its arguments: each string its bytes, its NUL and one pointer, and
+/// each vector one pointer more. It is what `sysconf(_SC_ARG_MAX)` answers.
+public static ARG_MAX: Int = 131_072
+
+/// The most bytes of a spawn block beside argv and envp: its header, the cwd
+/// and the fd records with their directories' paths.
+public static SPAWN_META_MAX: Int = 65_536
+
+/// The most bytes a spawn block holds.
+public static BLOCK_MAX: Int = 196_608
+
+static_assert(BLOCK_MAX == ARG_MAX + SPAWN_META_MAX, "the block's bound is its two parts")
+
+/// How many half-built spawns `procd` holds at once, across its connections.
+public static SPAWN_PENDING_MAX: Int = 8
+
+/// The bytes of the block one message carries: two areas.
+public static SPAWN_PIECE: Int = 8192
+
+/// The most bytes of one lent area: the kernel's `PIPE_AREA_LEN_MAX`.
+public static AREA_LEN_MAX: Int = 4096
+
+/// How many areas a message lends: the kernel's `PIPE_MSG_AREAS`.
+public static AREAS_MAX: Int = 2
+
+/// The fd inlets one `SpawnFds` carries: the kernel's `PIPE_MSG_HANDLES`.
+public static FDS_PER_MESSAGE: Int = 4
+
+/// The handles a `SpawnBegin` carries: the executable and the namespace.
+public static BEGIN_HANDLES: Int = 2
+
+/// How many fds a child's handle table has room for: an fd number is below
+/// it.
+public static FD_ROOM: Int = 128
+
+/// The signals there are: 1 to this, as Linux numbers them.
+public static SIGNAL_MAX: Int = 64
+
+/// `SpawnBegin`'s flag: the request replaces the caller (an exec).
+public static FLAG_EXEC: UInt32 = 1
+
+/// `SpawnBegin`'s flag: the child joins the group `pgroup` names, or leads a
+/// new one for 0.
+public static FLAG_SETPGROUP: UInt32 = 2
+
+/// `SpawnBegin`'s flag: the child leads a new session and group.
+public static FLAG_SETSID: UInt32 = 4
+
+/// `Wait`'s option: answer at once, with pid 0 when no child has ended.
+public static WNOHANG: UInt32 = 1
+
+/// The `Wait` options a client may pass beside `WNOHANG`, which `procd`
+/// accepts and ignores: `WUNTRACED`, `WCONTINUED` and `__WALL`.
+public static WAIT_IGNORED: UInt32 = 0x4000_000A
+
+/// The values a reply's errno byte takes, Linux's numbers.
+public enum Errno: UInt8 {
+    case Ok = 0,
+    case EPERM = 1,
+    case ENOENT = 2,
+    case ESRCH = 3,
+    case EIO = 5,
+    case E2BIG = 7,
+    case ENOEXEC = 8,
+    case EBADF = 9,
+    case ECHILD = 10,
+    case EAGAIN = 11,
+    case ENOMEM = 12,
+    case EACCES = 13,
+    case EINVAL = 22,
+}
+
+@synthesize
+extension Errno: Equatable {}
+
+extension Errno {
+    /// What a transcript should call this.
+    public func describe(&self) -> String {
+        match self {
+            case Ok -> "Ok",
+            case EPERM -> "EPERM",
+            case ENOENT -> "ENOENT",
+            case ESRCH -> "ESRCH",
+            case EIO -> "EIO",
+            case E2BIG -> "E2BIG",
+            case ENOEXEC -> "ENOEXEC",
+            case EBADF -> "EBADF",
+            case ECHILD -> "ECHILD",
+            case EAGAIN -> "EAGAIN",
+            case ENOMEM -> "ENOMEM",
+            case EACCES -> "EACCES",
+            case EINVAL -> "EINVAL",
+        }
+    }
+}
+
+/// The op byte. Raw-backed because it crosses a wire: each value is stated.
+public enum ProcOp: UInt8 {
+    case SpawnBegin = 1,
+    case SpawnArgs = 2,
+    case SpawnFds = 3,
+    case SpawnGo = 4,
+    case Wait = 5,
+    case Kill = 6,
+    case SetPgid = 7,
+    case SetSid = 8,
+    case GetPgid = 9,
+}
+
+@synthesize
+extension ProcOp: Equatable {}
+
+extension ProcOp {
+    /// The bytes of a request of this op, the op byte included.
+    public func request_bytes(&self) -> UInt {
+        match self {
+            case SpawnBegin -> 57,
+            case SpawnArgs -> 5,
+            case SpawnFds -> 18,
+            case SpawnGo -> 9,
+            case Wait -> 9,
+            case Kill -> 9,
+            case SetPgid -> 9,
+            case SetSid -> 1,
+            case GetPgid -> 5,
+        }
+    }
+}
+
+/// A request, decoded.
+public enum ProcRequest {
+    case SpawnBegin(flags: UInt32, pgroup: Int, blocked: UInt64, ignored: UInt64,
+                    umask: UInt32, timer_left: UInt64, timer_interval: UInt64,
+                    length: Int, arg_bytes: Int, fd_count: Int),
+    case SpawnArgs(offset: Int),
+    /// `count` of the four numbers name the inlets carried.
+    case SpawnFds(count: Int, numbers: [Int; 4]),
+    case SpawnGo(pending: UInt64),
+    case Wait(who: Int, options: UInt32),
+    case Kill(pid: Int, signal: Int),
+    case SetPgid(pid: Int, pgid: Int),
+    case SetSid,
+    case GetPgid(pid: Int),
+}
+
+@synthesize
+extension ProcRequest: Equatable {}
+
+/// Why a message is malformed.
+public enum WireError {
+    /// A message of no bytes.
+    case NoBytes,
+    /// An op byte that names no op.
+    case UnknownOp(op: UInt8),
+    /// A length the message's op does not have.
+    case Length(op: ProcOp, got: UInt),
+    /// A `SpawnFds` count of none or past `FDS_PER_MESSAGE`.
+    case FdCount(count: UInt8),
+    /// A length, offset or count field that is negative as a signed word.
+    case Negative,
+    /// An errno byte that names none.
+    case UnknownErrno(code: UInt8),
+}
+
+@synthesize
+extension WireError: Equatable {}
+
+extension WireError {
+    /// The errno a server answers a request refused for this.
+    public func errno(&self) -> Errno {
+        Errno.EINVAL
+    }
+}
+
+/// A message body.
+public struct ProcBody {
+    public bytes: [UInt8; BODY_BYTES],
+}
+
+extension ProcBody {
+    /// A body of zeros.
+    public static func empty() -> ProcBody {
+        ProcBody(bytes: [0; BODY_BYTES])
+    }
+
+    /// Writes the low `width` bytes of `value` at `at`, little-endian.
+    public func put(&var self, at: Int, value: UInt64, width: Int) {
+        var i = 0
+        var v = value
+        while i < width {
+            self.bytes[at + i] = UInt8.from(truncating: v)
+            v = v >> 8
+            i = i + 1
+        }
+    }
+
+    /// The `width` bytes at `at`, little-endian.
+    public func get(&self, at: Int, width: Int) -> UInt64 {
+        var v: UInt64 = 0
+        var i = width
+        while i > 0 {
+            i = i - 1
+            v = (v << 8) | (self.bytes[at + i] as UInt64)
+        }
+        v
+    }
+
+    /// A signed 32-bit word at `at`, written.
+    public func put_signed(&var self, at: Int, value: Int) {
+        self.put(at, UInt64.from(truncating: value), 4)
+    }
+
+    /// The signed 32-bit word at `at`.
+    public func get_signed(&self, at: Int) -> Int {
+        Int32.from(truncating: self.get(at, 4)) as Int
+    }
+}
+
+/// The areas a request lends, judged from its meta.
+public struct Areas {
+    /// How many ranges are lent, 0 to `AREAS_MAX`.
+    public count: Int,
+    /// Whether every one is a `Read` area, which the server may read.
+    public read: Bool,
+    public len0: Int,
+    public len1: Int,
+}
+
+@synthesize
+extension Areas: Equatable {}
+
+extension Areas {
+    /// No areas.
+    public static func none() -> Areas {
+        Areas(count: 0, read: true, len0: 0, len1: 0)
+    }
+
+    /// One `Read` area of `len` bytes.
+    public static func one(len: Int) -> Areas {
+        Areas(count: 1, read: true, len0: len, len1: 0)
+    }
+
+    /// Two `Read` areas.
+    public static func two(len0: Int, len1: Int) -> Areas {
+        Areas(count: 2, read: true, len0: len0, len1: len1)
+    }
+
+    /// The areas a piece of `total` bytes of the block is lent in: one when
+    /// it is at most `AREA_LEN_MAX`, otherwise two of which the first is
+    /// `AREA_LEN_MAX`.
+    public static func piece(total: Int) -> Areas {
+        if total <= AREA_LEN_MAX {
+            return Areas.one(total)
+        }
+        return Areas.two(AREA_LEN_MAX, total - AREA_LEN_MAX)
+    }
+
+    /// Whether these are exactly the shape of a piece of `total` bytes.
+    public func is_piece(&self, total: Int) -> Bool {
+        if total <= 0 || total > SPAWN_PIECE { return false }
+        self == Areas.piece(total)
+    }
+
+    /// The bytes lent in all.
+    public func total(&self) -> Int {
+        if self.count == 0 { return 0 }
+        if self.count == 1 { return self.len0 }
+        self.len0 + self.len1
+    }
+}
+
+/// The bytes of the next piece of a block of `length` bytes of which `taken`
+/// have come: at most `SPAWN_PIECE`.
+public func piece_len(length: Int, taken: Int) -> Int {
+    let remains = length - taken
+    if remains > SPAWN_PIECE { return SPAWN_PIECE }
+    return remains
+}
+
+extension ProcRequest {
+    /// The op this request is.
+    public func op(&self) -> ProcOp {
+        match self {
+            case SpawnBegin(_, _, _, _, _, _, _, _, _, _) -> ProcOp.SpawnBegin,
+            case SpawnArgs(_) -> ProcOp.SpawnArgs,
+            case SpawnFds(_, _) -> ProcOp.SpawnFds,
+            case SpawnGo(_) -> ProcOp.SpawnGo,
+            case Wait(_, _) -> ProcOp.Wait,
+            case Kill(_, _) -> ProcOp.Kill,
+            case SetPgid(_, _) -> ProcOp.SetPgid,
+            case SetSid -> ProcOp.SetSid,
+            case GetPgid(_) -> ProcOp.GetPgid,
+        }
+    }
+
+    /// The request's bytes in `body`: how many.
+    public func encode(&self, body: &var ProcBody) -> UInt {
+        let op = self.op()
+        body.bytes = [0; BODY_BYTES]
+        body.bytes[0] = op as UInt8
+        match self {
+            case SpawnBegin(flags, pgroup, blocked, ignored, umask, left, interval, length,
+                            arg_bytes, fd_count) -> {
+                body.put(1, flags as UInt64, 4)
+                body.put_signed(5, pgroup)
+                body.put(9, blocked, 8)
+                body.put(17, ignored, 8)
+                body.put(25, umask as UInt64, 4)
+                body.put(29, left, 8)
+                body.put(37, interval, 8)
+                body.put(45, length as UInt64, 4)
+                body.put(49, arg_bytes as UInt64, 4)
+                body.put(53, fd_count as UInt64, 4)
+            },
+            case SpawnArgs(offset) -> body.put(1, offset as UInt64, 4),
+            case SpawnFds(count, numbers) -> {
+                body.bytes[1] = count as UInt8
+                var i = 0
+                while i < FDS_PER_MESSAGE {
+                    body.put_signed(2 + i * 4, numbers[i])
+                    i = i + 1
+                }
+            },
+            case SpawnGo(pending) -> body.put(1, pending, 8),
+            case Wait(who, options) -> {
+                body.put_signed(1, who)
+                body.put(5, options as UInt64, 4)
+            },
+            case Kill(pid, signal) -> {
+                body.put_signed(1, pid)
+                body.put_signed(5, signal)
+            },
+            case SetPgid(pid, pgid) -> {
+                body.put_signed(1, pid)
+                body.put_signed(5, pgid)
+            },
+            case SetSid -> {},
+            case GetPgid(pid) -> body.put_signed(1, pid),
+        }
+        op.request_bytes()
+    }
+
+    /// The request in the first `len` bytes of `body`.
+    public static func decode(body: &ProcBody, len: UInt) -> Result<ProcRequest, WireError> {
+        if len == 0 { return WireError.NoBytes }
+        guard let op = ProcOp.from(raw: body.bytes[0]) else {
+            return WireError.UnknownOp(body.bytes[0])
+        }
+        if len != op.request_bytes() { return WireError.Length(op, len) }
+        match op {
+            case SpawnBegin -> {
+                let length = body.get(45, 4)
+                let arg_bytes = body.get(49, 4)
+                let fd_count = body.get(53, 4)
+                if length > 0x7FFF_FFFF || arg_bytes > 0x7FFF_FFFF || fd_count > 0x7FFF_FFFF {
+                    return WireError.Negative
+                }
+                return ProcRequest.SpawnBegin(UInt32.from(truncating: body.get(1, 4)),
+                                              body.get_signed(5), body.get(9, 8), body.get(17, 8),
+                                              UInt32.from(truncating: body.get(25, 4)),
+                                              body.get(29, 8), body.get(37, 8), length as Int,
+                                              arg_bytes as Int, fd_count as Int)
+            },
+            case SpawnArgs -> {
+                let offset = body.get(1, 4)
+                if offset > 0x7FFF_FFFF { return WireError.Negative }
+                return ProcRequest.SpawnArgs(offset as Int)
+            },
+            case SpawnFds -> {
+                let count = body.bytes[1]
+                if count == 0 || (count as Int) > FDS_PER_MESSAGE {
+                    return WireError.FdCount(count)
+                }
+                var numbers: [Int; 4] = [0; 4]
+                var i = 0
+                while i < FDS_PER_MESSAGE {
+                    numbers[i] = body.get_signed(2 + i * 4)
+                    i = i + 1
+                }
+                return ProcRequest.SpawnFds(count as Int, numbers)
+            },
+            case SpawnGo -> return ProcRequest.SpawnGo(body.get(1, 8)),
+            case Wait -> return ProcRequest.Wait(body.get_signed(1),
+                                                 UInt32.from(truncating: body.get(5, 4))),
+            case Kill -> return ProcRequest.Kill(body.get_signed(1), body.get_signed(5)),
+            case SetPgid -> return ProcRequest.SetPgid(body.get_signed(1), body.get_signed(5)),
+            case SetSid -> return ProcRequest.SetSid,
+            case GetPgid -> return ProcRequest.GetPgid(body.get_signed(1)),
+        }
+    }
+}
+
+/// A reply: an errno and, when it is `Ok`, up to two words.
+public struct Reply {
+    public errno: Errno,
+    /// A pid, a group or a session; 0 when the reply has none.
+    public id: Int,
+    /// A `Wait`'s status word.
+    public status: UInt32,
+}
+
+@synthesize
+extension Reply: Equatable {}
+
+extension Reply {
+    /// `Ok` and nothing more.
+    public static func ok() -> Reply {
+        Reply(errno: Errno.Ok, id: 0, status: 0)
+    }
+
+    /// `Ok` and an id.
+    public static func with_id(id: Int) -> Reply {
+        Reply(errno: Errno.Ok, id: id, status: 0)
+    }
+
+    /// `Ok` and a waited pid with its status word.
+    public static func waited(pid: Int, status: UInt32) -> Reply {
+        Reply(errno: Errno.Ok, id: pid, status: status)
+    }
+
+    /// A refusal.
+    public static func refused(errno: Errno) -> Reply {
+        Reply(errno: errno, id: 0, status: 0)
+    }
+
+    /// Whether the reply is `Ok`.
+    public func is_ok(&self) -> Bool {
+        self.errno == Errno.Ok
+    }
+
+    /// The reply's bytes in `body` for a request of `op`: how many.
+    public func encode(&self, op: ProcOp, body: &var ProcBody) -> UInt {
+        body.bytes = [0; BODY_BYTES]
+        body.bytes[0] = self.errno as UInt8
+        if self.errno != Errno.Ok { return 1 }
+        match op {
+            case SpawnGo -> {
+                body.put_signed(1, self.id)
+                return 5
+            },
+            case Wait -> {
+                body.put_signed(1, self.id)
+                body.put(5, self.status as UInt64, 4)
+                return 9
+            },
+            case SetSid -> {
+                body.put_signed(1, self.id)
+                return 5
+            },
+            case GetPgid -> {
+                body.put_signed(1, self.id)
+                return 5
+            },
+            case _ -> return 1,
+        }
+    }
+
+    /// The reply in the first `len` bytes of `body`, to a request of `op`.
+    public static func decode(op: ProcOp, body: &ProcBody, len: UInt) -> Result<Reply, WireError> {
+        if len == 0 { return WireError.NoBytes }
+        guard let errno = Errno.from(raw: body.bytes[0]) else {
+            return WireError.UnknownErrno(body.bytes[0])
+        }
+        if errno != Errno.Ok {
+            if len != 1 { return WireError.Length(op, len) }
+            return Reply.refused(errno)
+        }
+        match op {
+            case SpawnGo -> {
+                if len != 5 { return WireError.Length(op, len) }
+                return Reply.with_id(body.get_signed(1))
+            },
+            case Wait -> {
+                if len != 9 { return WireError.Length(op, len) }
+                return Reply.waited(body.get_signed(1), UInt32.from(truncating: body.get(5, 4)))
+            },
+            case SetSid -> {
+                if len != 5 { return WireError.Length(op, len) }
+                return Reply.with_id(body.get_signed(1))
+            },
+            case GetPgid -> {
+                if len != 5 { return WireError.Length(op, len) }
+                return Reply.with_id(body.get_signed(1))
+            },
+            case _ -> {
+                if len != 1 { return WireError.Length(op, len) }
+                return Reply.ok()
+            },
+        }
+    }
+}

@@ -1,0 +1,309 @@
+//! A fake kernel, for hosted tests.
+//!
+//! `FakeHost` models what `procd` asks of the kernel and records it: handles
+//! it was given and has not released or passed on, the pool's charge, the
+//! areas a request lent (each a byte string a test sets for a ticket), the
+//! processes made, started and killed, the signals posted and the fences. A
+//! test makes each call fail where the kernel can: an area copy, the charge,
+//! the creation or start of a process, a full signal ring.
+
+import procproto.{Errno}
+import procserve.host.{ChildSpec, CopyError, Handle, Host}
+
+/// What the fake kernel saw `procd` do, in order.
+public enum Event {
+    case Created(kpid: Int, pid: Int),
+    case Started(kpid: Int),
+    case Killed(kpid: Int, signal: Int),
+    case Posted(kpid: Int, signal: Int, sender: Int),
+    case Fenced(kpid: Int),
+}
+
+@synthesize
+extension Event: Equatable {}
+
+/// A process the fake made: what `procd` told it.
+public struct Made {
+    public kpid: Int,
+    public pid: Int,
+    public parent: Int,
+    public exec: Bool,
+    public conn: Int,
+    public pgid: Int,
+    public sid: Int,
+    public blocked: UInt64,
+    public ignored: UInt64,
+    public umask: UInt32,
+    public timer_left: UInt64,
+    public timer_interval: UInt64,
+    public pending: UInt64,
+    public executable: Handle,
+    public namespace: Handle,
+    public numbers: Vector<Int>,
+    public block: Vector<UInt8>,
+}
+
+extension Made: NoCopy {}
+
+struct Lent {
+    ticket: Int,
+    index: Int,
+    bytes: Vector<UInt8>,
+}
+
+extension Lent: NoCopy {}
+
+public struct FakeHost {
+    /// The handles `procd` holds: made and neither released nor passed on.
+    held: Vector<Int>,
+    next_handle: Int,
+    lent: Vector<Lent>,
+    /// Copies made so far, and the copy (counted from 0) that fails, or -1.
+    copies: Int,
+    fail_copy_at: Int,
+    fail_copy_with: CopyError,
+    /// The pool's charge, and the most it will charge, or -1 for no limit.
+    public charged: Int,
+    public charge_limit: Int,
+    public made: Vector<Made>,
+    next_kpid: Int,
+    public events: Vector<Event>,
+    /// The errno `create` or `start` fails with, once, when set.
+    fail_create: Errno,
+    fail_start: Errno,
+    /// Whether the signal ring takes a post.
+    public ring_room: Bool,
+    /// How many more signals the ring takes while it has room, or -1 for any
+    /// number.
+    public ring_budget: Int,
+}
+
+extension FakeHost: NoCopy {}
+
+extension FakeHost {
+    /// A kernel with nothing in it.
+    public static func new() -> FakeHost {
+        FakeHost(held: Vector<Int>(), next_handle: 1, lent: Vector<Lent>(), copies: 0,
+                 fail_copy_at: -1, fail_copy_with: CopyError.NoArea, charged: 0, charge_limit: -1,
+                 made: Vector<Made>(), next_kpid: 100, events: Vector<Event>(),
+                 fail_create: Errno.Ok, fail_start: Errno.Ok, ring_room: true,
+                 ring_budget: -1)
+    }
+
+    /// A handle the core is given, `inlet` or not.
+    public func handle(&var self, inlet: Bool) -> Handle {
+        let id = self.next_handle
+        self.next_handle = id + 1
+        try! self.held.push(id)
+        Handle(id: id, inlet: inlet)
+    }
+
+    /// How many handles `procd` holds that it neither released nor gave away.
+    public func handles_held(&self) -> Int {
+        self.held.len()
+    }
+
+    /// Whether the handle is still `procd`'s.
+    public func holds(&self, handle: Handle) -> Bool {
+        var i = 0
+        while i < self.held.len() {
+            if self.held[i] == handle.id { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    /// What the areas of request `ticket` hold: area `index` is `bytes`.
+    public func put_area(&var self, ticket: Int, index: Int, bytes: &[UInt8]) {
+        try! self.lent.push(Lent(ticket: ticket, index: index, bytes: bytes.copy()))
+    }
+
+    /// Makes the copy numbered `n`, counting from this call, fail with `why`.
+    public func fail_copy(&var self, after: Int, why: CopyError) {
+        self.fail_copy_at = self.copies + after
+        self.fail_copy_with = why
+    }
+
+    /// Makes the next `create` fail with `errno`.
+    public func fail_next_create(&var self, errno: Errno) {
+        self.fail_create = errno
+    }
+
+    /// Makes the next `start` fail with `errno`.
+    public func fail_next_start(&var self, errno: Errno) {
+        self.fail_start = errno
+    }
+
+    /// The process made with this kernel pid, as an index into `made`, or -1.
+    public func made_index(&self, kpid: Int) -> Int {
+        var i = 0
+        while i < self.made.len() {
+            if self.made[i].kpid == kpid { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /// How many times `signal` was posted to `kpid`.
+    public func posts(&self, kpid: Int, signal: Int) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.events.len() {
+            match self.events[i] {
+                case Posted(k, s, _) -> if k == kpid && s == signal { n = n + 1 },
+                case _ -> {},
+            }
+            i = i + 1
+        }
+        return n
+    }
+
+    /// How many times `kpid` was killed.
+    public func kills(&self, kpid: Int) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.events.len() {
+            match self.events[i] {
+                case Killed(k, _) -> if k == kpid { n = n + 1 },
+                case _ -> {},
+            }
+            i = i + 1
+        }
+        return n
+    }
+
+    /// How many fences were posted to `kpid`.
+    public func fences(&self, kpid: Int) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.events.len() {
+            match self.events[i] {
+                case Fenced(k) -> if k == kpid { n = n + 1 },
+                case _ -> {},
+            }
+            i = i + 1
+        }
+        return n
+    }
+
+    /// The position of the first event equal to `e`, or -1.
+    public func position(&self, e: Event) -> Int {
+        var i = 0
+        while i < self.events.len() {
+            if self.events[i] == e { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    func drop_handle(&var self, handle: Handle) {
+        var i = 0
+        while i < self.held.len() {
+            if self.held[i] == handle.id {
+                let last = self.held.len() - 1
+                self.held.swap(i, last)
+                let _ = self.held.pop()
+                return
+            }
+            i = i + 1
+        }
+        panic("fake: handle {handle.id} is not held (released twice, or never given)")
+    }
+}
+
+extension FakeHost: Host {
+    func copy_area(&var self, ticket: Int, index: Int, into: &var [UInt8]) -> Result<Void, CopyError> {
+        let n = self.copies
+        self.copies = n + 1
+        if n == self.fail_copy_at {
+            self.fail_copy_at = -1
+            return self.fail_copy_with
+        }
+        var i = 0
+        while i < self.lent.len() {
+            if self.lent[i].ticket == ticket && self.lent[i].index == index {
+                if self.lent[i].bytes.len() != into.len() {
+                    panic("fake: area {index} of request {ticket} holds {self.lent[i].bytes.len()} bytes, the copy asks {into.len()}")
+                }
+                var k = 0
+                while k < into.len() {
+                    into[k] = self.lent[i].bytes[k]
+                    k = k + 1
+                }
+                return
+            }
+            i = i + 1
+        }
+        panic("fake: request {ticket} lent no area {index}")
+    }
+
+    func charge(&var self, bytes: Int) -> Result<Void, Errno> {
+        if self.charge_limit >= 0 && self.charged + bytes > self.charge_limit {
+            return Errno.ENOMEM
+        }
+        self.charged = self.charged + bytes
+        return
+    }
+
+    func credit(&var self, bytes: Int) {
+        self.charged = self.charged - bytes
+        if self.charged < 0 { panic("fake: more credited than charged") }
+    }
+
+    func release(&var self, handle: Handle) {
+        self.drop_handle(handle)
+    }
+
+    func create(&var self, spec: &ChildSpec) -> Result<Int, Errno> {
+        if self.fail_create != Errno.Ok {
+            let e = self.fail_create
+            self.fail_create = Errno.Ok
+            return e
+        }
+        self.drop_handle(spec.executable)
+        self.drop_handle(spec.namespace)
+        var i = 0
+        while i < spec.inlets.len() {
+            self.drop_handle(spec.inlets[i])
+            i = i + 1
+        }
+        let kpid = self.next_kpid
+        self.next_kpid = kpid + 1
+        try! self.made.push(Made(kpid: kpid, pid: spec.pid, parent: spec.parent, exec: spec.exec,
+                                 conn: spec.conn, pgid: spec.pgid, sid: spec.sid,
+                                 blocked: spec.blocked, ignored: spec.ignored, umask: spec.umask,
+                                 timer_left: spec.timer_left, timer_interval: spec.timer_interval,
+                                 pending: spec.pending, executable: spec.executable,
+                                 namespace: spec.namespace, numbers: spec.numbers.copy(),
+                                 block: spec.block.copy()))
+        try! self.events.push(Event.Created(kpid, spec.pid))
+        return kpid
+    }
+
+    func start(&var self, kpid: Int) -> Result<Void, Errno> {
+        if self.fail_start != Errno.Ok {
+            let e = self.fail_start
+            self.fail_start = Errno.Ok
+            return e
+        }
+        try! self.events.push(Event.Started(kpid))
+        return
+    }
+
+    func kill(&var self, kpid: Int, signal: Int) {
+        try! self.events.push(Event.Killed(kpid, signal))
+    }
+
+    func post_signal(&var self, kpid: Int, signal: Int, sender: Int) -> Bool {
+        if not self.ring_room || self.ring_budget == 0 { return false }
+        if self.ring_budget > 0 { self.ring_budget = self.ring_budget - 1 }
+        try! self.events.push(Event.Posted(kpid, signal, sender))
+        return true
+    }
+
+    func post_fence(&var self, kpid: Int) -> Bool {
+        if not self.ring_room { return false }
+        try! self.events.push(Event.Fenced(kpid))
+        return true
+    }
+}

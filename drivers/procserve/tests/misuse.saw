@@ -1,0 +1,540 @@
+// A client that writes its own requests: every misuse of the spawn sequence
+// is answered as `procproto` says and releases what the spawn held; every
+// way a half-built spawn ends releases it too; and the cap holds.
+
+import procproto.{ARG_MAX, Areas, BlockBuilder, Errno, FD_ROOM, FdKind, ProcRequest, Reply,
+                  SPAWN_PENDING_MAX}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.host.{CopyError, Handle}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// Nothing left held: no handle, no charge, no half-built spawn.
+func clean(r: &Rig, what: String) {
+    check(r.core.host.handles_held() == 0, "{what}: no handle left held")
+    check(r.core.host.charged == 0, "{what}: no charge left")
+    check(r.core.spawns_pending() == 0, "{what}: no spawn left half-built")
+}
+
+func errno_of(r: &var Rig, conn: Int, req: ProcRequest) -> Errno {
+    let s = r.call(conn, req)
+    r.errno(&s)
+}
+
+/// A plan whose block is `len` bytes of one argument and has `fds` fds.
+func big_plan(len: Int, fds: Int) -> Plan {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("prog")
+    try! b.arg_filled(len, 0x62)
+    var numbers = Vector<Int>()
+    var i = 0
+    while i < fds {
+        try! b.fd(i, FdKind.Pipe, "")
+        try! numbers.push(i)
+        i = i + 1
+    }
+    Plan.of(&b, &numbers)
+}
+
+/// A `SpawnBegin` declaring `length`, lending nothing, with `areas`: a core
+/// that copies from it fails the test.
+func raw_begin(r: &var Rig, conn: Int, length: Int, areas: Areas) -> Errno {
+    let h = r.inlets(2)
+    let s = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, length, 100, 0), &h, &areas)
+    r.errno(&s)
+}
+
+func a_second_begin_releases_both() {
+    var r = Rig.new()
+    let conn = r.external()
+    let plan = Plan.with_fds(1)
+    let s = r.begin(conn, &plan, 0)
+    check(r.is_ok(&s), "the first Begin")
+    check(r.core.spawns_pending() == 1 && r.core.host.handles_held() == 2, "half-built, two handles")
+    check(r.core.host.charged == plan.length(), "its record is charged")
+    let again = r.begin(conn, &plan, 0)
+    check(r.errno(&again) == Errno.EINVAL, "a second SpawnBegin is EINVAL")
+    clean(&r, "second begin")
+}
+
+func args_fds_and_go_with_no_begin_are_refused() {
+    var r = Rig.new()
+    let conn = r.external()
+    let plan = Plan.with_fds(1)
+    let a = r.args(conn, &plan, 0)
+    check(r.errno(&a) == Errno.EINVAL, "SpawnArgs with no SpawnBegin")
+    let f = r.fds_at(conn, &plan, 0, 1)
+    check(r.errno(&f) == Errno.EINVAL, "SpawnFds with no SpawnBegin")
+    check(r.core.host.handles_held() == 0, "its handle is released")
+    let g = r.go(conn, 0)
+    check(r.errno(&g) == Errno.EINVAL, "SpawnGo with no SpawnBegin")
+    clean(&r, "no begin")
+}
+
+func an_offset_that_is_not_the_bytes_taken_is_refused() {
+    var r = Rig.new()
+    let conn = r.external()
+    let plan = Plan.long(20000)
+    let b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "begin")
+    let a = r.args(conn, &plan, 100)
+    check(r.errno(&a) == Errno.EINVAL, "an offset inside the piece taken")
+    clean(&r, "short offset")
+    let b2 = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b2), "begin again")
+    let skip = r.args(conn, &plan, 8192 + 8192)
+    check(r.errno(&skip) == Errno.EINVAL, "an offset past the bytes taken")
+    clean(&r, "long offset")
+}
+
+func args_after_the_block_is_whole_is_refused() {
+    var r = Rig.new()
+    let conn = r.external()
+    let plan = Plan.minimal()
+    let b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "a block of one piece")
+    let h = Vector<Handle>()
+    let a = r.send(conn, &ProcRequest.SpawnArgs(plan.length()), &h, &Areas.none())
+    check(r.errno(&a) == Errno.EINVAL, "a SpawnArgs that would lend 0 bytes is not a no-op")
+    clean(&r, "args at the end")
+    let fp = Plan.with_fds(1)
+    let b2 = r.begin(conn, &fp, 0)
+    check(r.is_ok(&b2), "begin")
+    let f = r.fds_at(conn, &fp, 0, 1)
+    check(r.is_ok(&f), "fds")
+    let late = r.send(conn, &ProcRequest.SpawnArgs(fp.length()), &h, &Areas.none())
+    check(r.errno(&late) == Errno.EINVAL, "a SpawnArgs after SpawnFds")
+    clean(&r, "args after fds")
+}
+
+func areas_that_are_not_the_next_piece_are_refused_before_any_copy() {
+    var r = Rig.new()
+    let conn = r.external()
+    var write = Areas.one(8000)
+    write.read = false
+    check(raw_begin(&var r, conn, 8000, write) == Errno.EINVAL, "a Write area")
+    check(raw_begin(&var r, conn, 8192, Areas.one(8192)) == Errno.EINVAL, "one area where two are needed")
+    check(raw_begin(&var r, conn, 100, Areas.two(50, 50)) == Errno.EINVAL, "two areas where one will do")
+    check(raw_begin(&var r, conn, 8192, Areas.two(1000, 7192)) == Errno.EINVAL, "a first area that is not 4 KiB")
+    check(raw_begin(&var r, conn, 8192, Areas.two(4096, 4095)) == Errno.EINVAL, "a total one short")
+    check(raw_begin(&var r, conn, 8192, Areas.two(4096, 0)) == Errno.EINVAL, "an empty second area")
+    check(raw_begin(&var r, conn, 100, Areas.none()) == Errno.EINVAL, "no areas")
+    check(raw_begin(&var r, conn, 100, Areas.one(101)) == Errno.EINVAL, "an area longer than the piece")
+    check(raw_begin(&var r, conn, 20000, Areas.one(4096)) == Errno.EINVAL, "a long block's piece short")
+    clean(&r, "begin shapes")
+    // And a continuation.
+    let plan = Plan.long(20000)
+    let b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "begin")
+    let h = Vector<Handle>()
+    let a = r.send(conn, &ProcRequest.SpawnArgs(8192), &h, &Areas.one(5))
+    check(r.errno(&a) == Errno.EINVAL, "a continuation of the wrong shape")
+    clean(&r, "args shape")
+}
+
+func fds_and_go_before_the_block_is_whole_are_refused() {
+    var r = Rig.new()
+    let conn = r.external()
+    let plan = big_plan(20000, 1)
+    var b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "begin")
+    let f = r.fds_at(conn, &plan, 0, 1)
+    check(r.errno(&f) == Errno.EINVAL, "SpawnFds before the block is whole")
+    clean(&r, "fds early")
+    b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "begin again")
+    let g = r.go(conn, 0)
+    check(r.errno(&g) == Errno.EINVAL, "SpawnGo before the block is whole")
+    clean(&r, "go early")
+}
+
+func a_declared_count_the_block_does_not_have_is_e2big() {
+    var r = Rig.new()
+    let conn = r.external()
+    var plan = Plan.minimal()
+    plan.arg_bytes = plan.arg_bytes + 1
+    var s = r.spawn(conn, &plan, 0)
+    check(r.errno(&s) == Errno.E2BIG, "an argv count the parsed block does not match")
+    clean(&r, "arg count")
+    plan = Plan.minimal()
+    plan.fd_count = 1
+    s = r.spawn(conn, &plan, 0)
+    check(r.errno(&s) == Errno.E2BIG, "an fd count the parsed block does not match")
+    clean(&r, "fd count")
+    let g = r.core.host.made.len()
+    check(g == 0, "nothing was made")
+}
+
+func a_block_that_is_not_laid_out_is_refused_at_go() {
+    var r = Rig.new()
+    let conn = r.external()
+    var plan = Plan.minimal()
+    plan.block[0] = 9
+    let s = r.spawn(conn, &plan, 0)
+    check(r.errno(&s) == Errno.EINVAL, "a header that counts strings the block does not have")
+    clean(&r, "malformed block")
+}
+
+func an_fd_number_that_cannot_be_is_ebadf() {
+    var r = Rig.new()
+    let conn = r.external()
+    var plan = Plan.with_fds(2)
+    plan.numbers[0] = -1
+    var s = r.spawn(conn, &plan, 0)
+    check(r.errno(&s) == Errno.EBADF, "a negative number")
+    clean(&r, "negative")
+    plan = Plan.with_fds(2)
+    plan.numbers[0] = FD_ROOM
+    s = r.spawn(conn, &plan, 0)
+    check(r.errno(&s) == Errno.EBADF, "a number the table has no room for")
+    clean(&r, "room")
+    plan = Plan.with_fds(2)
+    plan.numbers[1] = 0
+    s = r.spawn(conn, &plan, 0)
+    check(r.errno(&s) == Errno.EBADF, "a number repeated in one message")
+    clean(&r, "repeat in one")
+    plan = Plan.with_fds(2)
+    let b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "begin")
+    let f1 = r.fds_at(conn, &plan, 0, 1)
+    check(r.is_ok(&f1), "the first fd")
+    plan.numbers[1] = 0
+    let f2 = r.fds_at(conn, &plan, 1, 1)
+    check(r.errno(&f2) == Errno.EBADF, "a number repeated across messages")
+    clean(&r, "repeat across")
+}
+
+func a_handle_that_is_not_an_inlet_is_refused() {
+    var r = Rig.new()
+    let conn = r.external()
+    let other = r.core.host.handle(false)
+    let inlet = r.core.host.handle(true)
+    var two = Vector<Handle>()
+    try! two.push(other)
+    try! two.push(inlet)
+    let b = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, 100, 100, 0), &two, &Areas.one(100))
+    check(r.errno(&b) == Errno.EINVAL, "a SpawnBegin carrying a handle that is not an inlet")
+    clean(&r, "begin handles")
+    var one = Vector<Handle>()
+    try! one.push(r.core.host.handle(true))
+    let few = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, 100, 100, 0), &one, &Areas.one(100))
+    check(r.errno(&few) == Errno.EINVAL, "a SpawnBegin carrying one handle")
+    clean(&r, "begin one")
+    let plan = Plan.with_fds(1)
+    let begin = r.begin(conn, &plan, 0)
+    check(r.is_ok(&begin), "begin")
+    var bad = Vector<Handle>()
+    try! bad.push(r.core.host.handle(false))
+    let f = r.send(conn, &ProcRequest.SpawnFds(1, [0, 0, 0, 0]), &bad, &Areas.none())
+    check(r.errno(&f) == Errno.EINVAL, "a SpawnFds carrying a handle that is not an inlet")
+    clean(&r, "fds handle")
+}
+
+func inlets_and_numbers_must_agree() {
+    var r = Rig.new()
+    let conn = r.external()
+    let plan = Plan.with_fds(2)
+    var b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "begin")
+    var one = Vector<Handle>()
+    try! one.push(r.core.host.handle(true))
+    var f = r.send(conn, &ProcRequest.SpawnFds(2, [0, 1, 0, 0]), &one, &Areas.none())
+    check(r.errno(&f) == Errno.EINVAL, "two numbers, one inlet")
+    clean(&r, "disagree")
+    b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "begin")
+    var three = r.inlets(3)
+    f = r.send(conn, &ProcRequest.SpawnFds(3, [0, 1, 2, 0]), &three, &Areas.none())
+    check(r.errno(&f) == Errno.EINVAL, "more fds than SpawnBegin declared")
+    clean(&r, "too many")
+}
+
+func go_holds_the_inlets_to_the_blocks_numbers() {
+    var r = Rig.new()
+    let conn = r.external()
+    var plan = Plan.with_fds(2)
+    var b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "begin")
+    plan.numbers[0] = 5
+    plan.numbers[1] = 6
+    var f = r.fds(conn, &plan)
+    check(r.is_ok(&f), "the inlets are given at 5 and 6")
+    var g = r.go(conn, 0)
+    check(r.errno(&g) == Errno.EINVAL, "the block names 0 and 1")
+    clean(&r, "different numbers")
+    plan = Plan.with_fds(2)
+    b = r.begin(conn, &plan, 0)
+    check(r.is_ok(&b), "begin")
+    g = r.go(conn, 0)
+    check(r.errno(&g) == Errno.EINVAL, "no inlets for two declared fds")
+    clean(&r, "no inlets")
+}
+
+func any_other_op_while_a_spawn_is_half_built_is_refused_and_not_performed() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let plan = Plan.minimal()
+    var ops = Vector<ProcRequest>()
+    try! ops.push(ProcRequest.Wait(-1, 1))
+    try! ops.push(ProcRequest.Kill(a, 15))
+    try! ops.push(ProcRequest.SetPgid(0, 0))
+    try! ops.push(ProcRequest.SetSid)
+    try! ops.push(ProcRequest.GetPgid(0))
+    var i = 0
+    while i < ops.len() {
+        let s = r.begin(cb, &plan, 0)
+        check(r.is_ok(&s), "begin")
+        let e = r.call(cb, ops[i])
+        check(r.errno(&e) == Errno.EINVAL, "op {i} while half-built")
+        clean(&r, "other op {i}")
+        i = i + 1
+    }
+    check(r.core.host.posts(r.kpid_of(a), 15) == 0, "the Kill was not performed")
+    check(r.core.process(b)!.pgid == 1, "and neither was the SetPgid")
+}
+
+func the_cap_evicts_the_spawn_that_has_waited_longest_by_message_order() {
+    var r = Rig.new()
+    let plan = Plan.minimal()
+    var clients = Vector<Int>()
+    var i = 0
+    while i < SPAWN_PENDING_MAX + 2 {
+        let c = r.external()
+        try! clients.push(c)
+        let s = r.begin(c, &plan, 0)
+        check(r.is_ok(&s), "client {i} begins")
+        i = i + 1
+    }
+    check(r.core.spawns_pending() == SPAWN_PENDING_MAX, "the cap holds")
+    check(r.core.host.handles_held() == 2 * SPAWN_PENDING_MAX, "evicted spawns released their handles")
+    check(r.core.host.charged == SPAWN_PENDING_MAX * plan.length(), "and their records")
+    check(not r.core.has_spawn(clients[0]) && not r.core.has_spawn(clients[1]), "the two oldest were evicted")
+    check(r.core.has_spawn(clients[2]) && r.core.has_spawn(clients[9]), "the rest stand")
+    // Each evicted client's next message is EAGAIN, once.
+    let e0 = r.call(clients[0], ProcRequest.GetPgid(0))
+    check(r.errno(&e0) == Errno.EAGAIN, "the evicted client's next message")
+    let e0b = r.call(clients[0], ProcRequest.GetPgid(0))
+    check(r.errno(&e0b) == Errno.ESRCH, "and then its messages are answered as any")
+    let go = r.go(clients[1], 0)
+    check(r.errno(&go) == Errno.EAGAIN, "SpawnGo on an evicted spawn")
+    let f = r.fds_at(clients[0], &Plan.with_fds(1), 0, 1)
+    check(r.errno(&f) == Errno.EINVAL, "after the one EAGAIN the client has no spawn, and its handle goes")
+    check(r.core.host.handles_held() == 2 * SPAWN_PENDING_MAX, "no handle leaked by the refusals")
+    // A spawn of a real child still succeeds beside the stalled ones.
+    let parent = r.external()
+    let pid = r.spawn_pid(parent, &Plan.minimal())
+    check(pid == 1, "a spawn goes through")
+    check(r.core.spawns_pending() == SPAWN_PENDING_MAX - 1, "the stalled ones stand, one fewer for the newcomer")
+    i = 0
+    while i < clients.len() {
+        r.core.disconnect(clients[i])
+        i = i + 1
+    }
+    clean(&r, "all disconnected")
+}
+
+func a_message_makes_a_spawn_the_newest() {
+    var r = Rig.new()
+    let long = Plan.long(20000)
+    let first = r.external()
+    var s = r.begin(first, &long, 0)
+    check(r.is_ok(&s), "the long spawn begins first")
+    var i = 1
+    while i < SPAWN_PENDING_MAX {
+        let filler = r.external()
+        s = r.begin(filler, &Plan.minimal(), 0)
+        check(r.is_ok(&s), "filler {i}")
+        i = i + 1
+    }
+    // The first spawn sends a piece: it is no longer the oldest.
+    s = r.args(first, &long, 8192)
+    check(r.is_ok(&s), "its next piece")
+    let extra = r.external()
+    s = r.begin(extra, &Plan.minimal(), 0)
+    check(r.is_ok(&s), "one over the cap")
+    check(r.core.has_spawn(first), "the spawn that just sent a piece stands")
+    check(r.core.spawns_pending() == SPAWN_PENDING_MAX, "one was evicted")
+}
+
+func a_newcomer_takes_the_oldest_slot_before_its_copy() {
+    var r = Rig.new()
+    var first = 0
+    var i = 0
+    while i < SPAWN_PENDING_MAX {
+        let c = r.external()
+        if i == 0 { first = c }
+        let s = r.begin(c, &Plan.minimal(), 0)
+        check(r.is_ok(&s), "filler {i}")
+        i = i + 1
+    }
+    r.core.host.fail_copy(0, CopyError.NoArea)
+    let newcomer = r.external()
+    let bad = r.begin(newcomer, &Plan.minimal(), 0)
+    check(r.errno(&bad) == Errno.EIO, "NoArea at the first copy is EIO")
+    check(not r.core.has_spawn(first), "the oldest was evicted when the newcomer found the cap reached")
+    check(r.core.spawns_pending() == SPAWN_PENDING_MAX - 1, "and the newcomer's copy failed")
+    check(r.core.host.handles_held() == 2 * (SPAWN_PENDING_MAX - 1), "every handle released")
+    let again = r.call(first, ProcRequest.GetPgid(0))
+    check(r.errno(&again) == Errno.EAGAIN, "the evicted client's next message")
+}
+
+func a_pool_sized_to_the_bound_still_admits_a_spawn_by_evicting() {
+    var r = Rig.new()
+    let plan = Plan.minimal()
+    r.core.host.charge_limit = SPAWN_PENDING_MAX * plan.length()
+    var i = 0
+    while i < SPAWN_PENDING_MAX {
+        let c = r.external()
+        let s = r.begin(c, &plan, 0)
+        check(r.is_ok(&s), "stalled {i}")
+        i = i + 1
+    }
+    check(r.core.host.charged == r.core.host.charge_limit, "the pool is full")
+    let parent = r.external()
+    let pid = r.spawn_pid(parent, &plan)
+    check(pid == 1, "the ninth spawn is not refused for want of room")
+    check(r.core.spawns_pending() == SPAWN_PENDING_MAX - 1, "one stalled spawn made room")
+}
+
+func a_message_that_does_not_decode_releases_the_half_built_spawn() {
+    var r = Rig.new()
+    let conn = r.external()
+    let s = r.begin(conn, &Plan.with_fds(1), 0)
+    check(r.is_ok(&s), "begin")
+    let h = r.inlets(2)
+    let e = r.core.malformed(conn, &h)
+    check(r.errno(&e) == Errno.EINVAL, "EINVAL")
+    clean(&r, "malformed")
+    let none = r.core.malformed(conn, &Vector<Handle>())
+    check(r.errno(&none) == Errno.EINVAL, "and with no spawn it is EINVAL too")
+    let ghost = r.core.malformed(99, &Vector<Handle>())
+    check(r.errno(&ghost) == Errno.ESRCH, "on no connection, ESRCH")
+}
+
+func a_copy_that_finds_no_area_drops_the_request_and_leaves_the_table_whole() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    var kinds = Vector<CopyError>()
+    try! kinds.push(CopyError.NoArea)
+    try! kinds.push(CopyError.PeerClosed)
+    try! kinds.push(CopyError.Revoked)
+    var i = 0
+    while i < kinds.len() {
+        r.core.host.fail_copy(0, kinds[i])
+        let b = r.begin(conn, &Plan.long(20000), 0)
+        check(r.errno(&b) == Errno.EIO, "at SpawnBegin's copy, {i}")
+        clean(&r, "begin copy {i}")
+        // The second of two areas.
+        r.core.host.fail_copy(1, kinds[i])
+        let b2 = r.begin(conn, &Plan.long(20000), 0)
+        check(r.errno(&b2) == Errno.EIO, "at SpawnBegin's second area, {i}")
+        clean(&r, "begin second area {i}")
+        // Mid-block.
+        let plan = Plan.long(30000)
+        let b3 = r.begin(conn, &plan, 0)
+        check(r.is_ok(&b3), "begin")
+        r.core.host.fail_copy(0, kinds[i])
+        let a3 = r.args(conn, &plan, 8192)
+        check(r.errno(&a3) == Errno.EIO, "at a SpawnArgs, {i}")
+        clean(&r, "args copy {i}")
+        let b4 = r.begin(conn, &plan, 0)
+        check(r.is_ok(&b4), "begin")
+        let a4 = r.args(conn, &plan, 8192)
+        check(r.is_ok(&a4), "first continuation")
+        r.core.host.fail_copy(1, kinds[i])
+        let a5 = r.args(conn, &plan, 16384)
+        check(r.errno(&a5) == Errno.EIO, "at the second area of a SpawnArgs, {i}")
+        clean(&r, "args second area {i}")
+        i = i + 1
+    }
+    check(r.core.process_count() == 1 && r.core.host.made.len() == 1, "procd's table is whole")
+    let again = r.spawn(conn, &Plan.long(30000), 0)
+    check(r.is_ok(&again), "and the next spawn goes")
+}
+
+func a_spawn_abandoned_between_ops_releases_everything() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    // Between Begin and Go: the parent dies.
+    var plan = big_plan(20000, 2)
+    var s = r.begin(cb, &plan, 0)
+    check(r.is_ok(&s), "begin")
+    s = r.rest(cb, &plan)
+    check(r.is_ok(&s), "the rest of the block")
+    s = r.fds_at(cb, &plan, 0, 2)
+    check(r.is_ok(&s), "the fds")
+    check(r.core.host.handles_held() == 4 && r.core.spawns_pending() == 1, "half-built, four handles")
+    r.exit(b, 0)
+    clean(&r, "parent died before go")
+    // Between two Args.
+    let c = r.child_of(a)
+    let cc = r.conn_of(c)
+    plan = Plan.long(30000)
+    s = r.begin(cc, &plan, 0)
+    check(r.is_ok(&s), "begin")
+    s = r.args(cc, &plan, 8192)
+    check(r.is_ok(&s), "one continuation")
+    check(r.core.spawns_pending() == 1, "half-built")
+    r.exit(c, 0)
+    clean(&r, "parent died between two args")
+    // The connection's peer gone, with the parent alive.
+    let d = r.child_of(a)
+    let cd = r.conn_of(d)
+    s = r.begin(cd, &plan, 0)
+    check(r.is_ok(&s), "begin")
+    r.core.disconnect(cd)
+    clean(&r, "peer gone")
+    check(r.core.process(d)!.zombie == false, "the process itself is not ended by it")
+    check(r.core.host.made.len() == 4, "no process came of any of them")
+}
+
+func a_spawn_that_stalls_does_not_cost_the_others_a_failed_spawn() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    var i = 0
+    while i < SPAWN_PENDING_MAX - 1 {
+        let stalled = r.external()
+        let s = r.begin(stalled, &Plan.minimal(), 0)
+        check(r.is_ok(&s), "stalled {i}")
+        i = i + 1
+    }
+    let whole = r.spawn(conn, &Plan.with_fds(2), 0)
+    check(r.is_ok(&whole), "a spawn that sends back to back goes through")
+    check(r.core.spawns_pending() == SPAWN_PENDING_MAX - 1, "and takes no slot after it")
+}
+
+func main() {
+    a_second_begin_releases_both()
+    args_fds_and_go_with_no_begin_are_refused()
+    an_offset_that_is_not_the_bytes_taken_is_refused()
+    args_after_the_block_is_whole_is_refused()
+    areas_that_are_not_the_next_piece_are_refused_before_any_copy()
+    fds_and_go_before_the_block_is_whole_are_refused()
+    a_declared_count_the_block_does_not_have_is_e2big()
+    a_block_that_is_not_laid_out_is_refused_at_go()
+    an_fd_number_that_cannot_be_is_ebadf()
+    a_handle_that_is_not_an_inlet_is_refused()
+    inlets_and_numbers_must_agree()
+    go_holds_the_inlets_to_the_blocks_numbers()
+    any_other_op_while_a_spawn_is_half_built_is_refused_and_not_performed()
+    the_cap_evicts_the_spawn_that_has_waited_longest_by_message_order()
+    a_message_makes_a_spawn_the_newest()
+    a_newcomer_takes_the_oldest_slot_before_its_copy()
+    a_pool_sized_to_the_bound_still_admits_a_spawn_by_evicting()
+    a_message_that_does_not_decode_releases_the_half_built_spawn()
+    a_copy_that_finds_no_area_drops_the_request_and_leaves_the_table_whole()
+    a_spawn_abandoned_between_ops_releases_everything()
+    a_spawn_that_stalls_does_not_cost_the_others_a_failed_spawn()
+}

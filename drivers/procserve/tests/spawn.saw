@@ -1,0 +1,363 @@
+// A spawn through the whole sequence: pids, the tree, groups and sessions,
+// the child's state, the block's pieces, and what a spawn that fails shows.
+
+import procproto.{ARG_MAX, Areas, BLOCK_MAX, BlockBuilder, Errno, FD_ROOM, FLAG_EXEC,
+                  FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcRequest, Reply}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{PID_LIMIT, Served}
+import procserve.fake.{Event}
+import procserve.host.{Handle}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func same_bytes(a: &Vector<UInt8>, b: &Vector<UInt8>) -> Bool {
+    if a.len() != b.len() { return false }
+    var i = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+func errno_of(r: &var Rig, conn: Int, req: ProcRequest) -> Errno {
+    let s = r.call(conn, req)
+    r.errno(&s)
+}
+
+func id_of(r: &var Rig, conn: Int, req: ProcRequest) -> Int {
+    let s = r.call(conn, req)
+    r.reply(&s).id
+}
+
+/// Nothing left held: no handle, no charge, no half-built spawn.
+func clean(r: &Rig, what: String) {
+    check(r.core.host.handles_held() == 0, "{what}: no handle left held")
+    check(r.core.host.charged == 0, "{what}: no charge left")
+    check(r.core.spawns_pending() == 0, "{what}: no spawn left half-built")
+}
+
+func the_first_program_is_pid_one() {
+    var r = Rig.new()
+    let first = r.boot()
+    check(first == 1, "pid 1")
+    check(r.core.process_count() == 1, "one process")
+    let p = r.core.process(1)!
+    check(p.parent == 0 && p.pgid == 1 && p.sid == 1, "it leads its group and session")
+    check(r.core.host.made.len() == 1, "one process made")
+    check(not r.core.host.made[0].exec, "not an exec")
+    check(r.core.host.made[0].parent == 0, "it has no parent")
+    clean(&r, "boot")
+}
+
+func the_child_gets_the_state_the_plan_declared() {
+    var r = Rig.new()
+    let init_pid = r.boot()
+    var plan = Plan.with_fds(3)
+    plan.blocked = 0x1234
+    plan.ignored = 0x5678
+    plan.umask = 63
+    plan.timer_left = 777
+    plan.timer_interval = 888
+    let conn = r.conn_of(init_pid)
+    let s = r.spawn(conn, &plan, 0)
+    check(r.reply(&s) == Reply.with_id(2), "pid 2")
+    let made = r.core.host.made.len() - 1
+    check(r.core.host.made[made].pid == 2 && r.core.host.made[made].parent == 1, "its pid and parent")
+    check(r.core.host.made[made].blocked == 0x1234 && r.core.host.made[made].ignored == 0x5678,
+          "the signal masks")
+    check(r.core.host.made[made].umask == 63, "the umask")
+    check(r.core.host.made[made].timer_left == 777 && r.core.host.made[made].timer_interval == 888,
+          "the timer")
+    check(r.core.host.made[made].pending == 0, "a spawn carries no pending set")
+    check(r.core.host.made[made].numbers.len() == 3 && r.core.host.made[made].numbers[2] == 2,
+          "the fd numbers")
+    check(same_bytes(&r.core.host.made[made].block, &plan.block), "the block as it was sent")
+    check(r.core.host.made[made].conn == r.conn_of(2), "the child's own connection")
+    check(r.conn_of(2) != conn, "which is not its parent's")
+    clean(&r, "spawn")
+}
+
+func fds_are_given_four_to_a_message_up_to_the_tables_room() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    let counts = [1, 4, 5, 9, FD_ROOM]
+    var i = 0
+    while i < 5 {
+        let plan = Plan.with_fds(counts[i])
+        let before = r.core.host.made.len()
+        let s = r.spawn(conn, &plan, 0)
+        check(r.is_ok(&s), "{counts[i]} fds")
+        let made = r.core.host.made.len() - 1
+        check(made == before, "one process")
+        check(r.core.host.made[made].numbers.len() == counts[i], "every fd arrived")
+        var k = 0
+        while k < counts[i] {
+            check(r.core.host.made[made].numbers[k] == k, "in order")
+            k = k + 1
+        }
+        clean(&r, "{counts[i]} fds")
+        i = i + 1
+    }
+}
+
+func pids_count_up_and_the_tree_follows() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let d = r.child_of(b)
+    check(a == 1 && b == 2 && c == 3 && d == 4, "pids are given in order")
+    check(r.core.process(b)!.parent == 1 && r.core.process(c)!.parent == 1, "children of 1")
+    check(r.core.process(d)!.parent == 2, "a grandchild")
+    check(r.core.process(d)!.pgid == 1 && r.core.process(d)!.sid == 1, "group and session are inherited")
+    check(r.core.process_count() == 4, "four processes")
+    clean(&r, "tree")
+}
+
+func a_connection_no_process_owns_spawns_under_pid_one() {
+    var r = Rig.new()
+    let _ = r.boot()
+    let outside = r.external()
+    let pid = r.spawn_pid(outside, &Plan.minimal())
+    check(pid == 2, "the next pid")
+    check(r.core.process(2)!.parent == 1, "its parent is pid 1")
+    clean(&r, "external")
+}
+
+func a_pid_is_given_only_once_the_process_started() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    r.core.host.fail_next_create(Errno.ENOEXEC)
+    let bad = r.spawn(conn, &Plan.with_fds(2), 0)
+    check(r.errno(&bad) == Errno.ENOEXEC, "the executable is not an image")
+    check(r.core.process_count() == 1, "nothing in the table")
+    clean(&r, "failed create")
+    r.core.host.fail_next_start(Errno.ENOMEM)
+    let bad2 = r.spawn(conn, &Plan.minimal(), 0)
+    check(r.errno(&bad2) == Errno.ENOMEM, "the start failed")
+    check(r.core.process_count() == 1, "a process that never started is not in the table")
+    let made = r.core.host.made.len() - 1
+    check(r.core.host.kills(r.core.host.made[made].kpid) == 1, "it was killed and released")
+    clean(&r, "failed start")
+    let good = r.spawn_pid(conn, &Plan.minimal())
+    check(good == 2, "the pid a failed spawn would have had is the next one's")
+}
+
+func a_pool_that_cannot_hold_the_record_refuses_the_spawn() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    r.core.host.charge_limit = 10
+    let s = r.spawn(conn, &Plan.minimal(), 0)
+    check(r.errno(&s) == Errno.ENOMEM, "the pool cannot hold the record")
+    clean(&r, "ENOMEM")
+    check(r.core.process_count() == 1, "no process")
+}
+
+func the_block_is_sent_in_pieces_of_8_kib() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    var lengths = Vector<Int>()
+    try! lengths.append(&[1, 4095, 4096, 4097, 8191, 8192, 8193, 12288, 16383, 16384, 16385, 40000])
+    var i = 0
+    while i < lengths.len() {
+        let want = lengths[i] + 24
+        let plan = Plan.long(lengths[i])
+        check(plan.length() == want, "the plan is the length asked")
+        let before = r.core.host.made.len()
+        let pid = r.spawn_pid(conn, &plan)
+        check(r.core.host.made.len() == before + 1, "one process made")
+        check(same_bytes(&r.core.host.made[before].block, &plan.block), "a block of {want} bytes arrives whole")
+        check(pid == i + 2, "the pid")
+        clean(&r, "a block of {want}")
+        i = i + 1
+    }
+}
+
+func the_largest_block_is_the_bound() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    // The longest argument that still counts exactly ARG_MAX.
+    let plan = Plan.long(ARG_MAX - 16 - 13 - 9)
+    check(plan.arg_bytes == ARG_MAX, "counts ARG_MAX")
+    let s = r.spawn(conn, &plan, 0)
+    check(r.is_ok(&s), "ARG_MAX is allowed")
+    check(plan.length() < BLOCK_MAX, "and is under the block's bound")
+    clean(&r, "ARG_MAX")
+    let over = Plan.long(ARG_MAX - 16 - 13 - 9 + 1)
+    check(over.arg_bytes == ARG_MAX + 1, "counts one past")
+    let e = r.spawn(conn, &over, 0)
+    check(r.errno(&e) == Errno.E2BIG, "one past ARG_MAX is E2BIG")
+    clean(&r, "past ARG_MAX")
+}
+
+func a_bound_is_held_before_anything_is_allocated_or_copied() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    // These lend nothing: a copy would fail the test.
+    var h = r.inlets(2)
+    var e = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, 1000, ARG_MAX + 1, 0), &h, &Areas.piece(1000))
+    check(r.errno(&e) == Errno.E2BIG, "a declared count over ARG_MAX")
+    check(r.core.host.handles_held() == 0, "the handles were released")
+    h = r.inlets(2)
+    e = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, BLOCK_MAX + 1, 100, 0), &h, &Areas.piece(8192))
+    check(r.errno(&e) == Errno.E2BIG, "a declared length over the block's bound")
+    h = r.inlets(2)
+    e = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, BLOCK_MAX, ARG_MAX, FD_ROOM + 1), &h, &Areas.piece(8192))
+    check(r.errno(&e) == Errno.EBADF, "more fds than the table has room for")
+    clean(&r, "bounds")
+    check(r.core.host.charged == 0, "nothing was charged")
+}
+
+func a_parent_may_not_join_a_group_outside_its_session() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    var plan = Plan.minimal()
+    plan.pgroup = 99
+    let e = r.spawn(conn, &plan, FLAG_SETPGROUP)
+    check(r.errno(&e) == Errno.EPERM, "a group that is nobody's")
+    clean(&r, "EPERM")
+    plan.pgroup = 1
+    let s = r.spawn(conn, &plan, FLAG_SETPGROUP)
+    check(r.is_ok(&s), "pid 1's own group")
+    check(r.core.process(2)!.pgid == 1 && r.core.process(2)!.sid == 1, "the child joined it")
+}
+
+func setpgroup_zero_makes_a_group_the_child_leads() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    var plan = Plan.minimal()
+    let s = r.spawn(conn, &plan, FLAG_SETPGROUP)
+    check(r.is_ok(&s), "spawned")
+    let p = r.core.process(2)!
+    check(p.pgid == 2 && p.sid == 1, "its own group, in its parent's session")
+    let again = r.spawn(conn, &plan, 0)
+    check(r.reply(&again).id == 3 && r.core.process(3)!.pgid == 1, "a spawn without the flag stays in the parent's")
+    plan.pgroup = 2
+    let join = r.spawn(conn, &plan, FLAG_SETPGROUP)
+    check(r.is_ok(&join) && r.core.process(4)!.pgid == 2, "a group that exists, in the session")
+}
+
+func setsid_makes_a_session_the_child_leads() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    let s = r.spawn(conn, &Plan.minimal(), FLAG_SETSID)
+    check(r.is_ok(&s), "spawned")
+    let p = r.core.process(2)!
+    check(p.sid == 2 && p.pgid == 2, "a new session and group")
+    // A group in another session is out of reach of the child's parent, not
+    // of a process in that session.
+    let inner = r.conn_of(2)
+    var plan = Plan.minimal()
+    plan.pgroup = 1
+    let e = r.spawn(inner, &plan, FLAG_SETPGROUP)
+    check(r.errno(&e) == Errno.EPERM, "pid 1's group is in another session")
+}
+
+func flags_that_mean_nothing_are_refused() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    let e = r.spawn(conn, &Plan.minimal(), 0x80)
+    check(r.errno(&e) == Errno.EINVAL, "an unknown flag")
+    clean(&r, "unknown flag")
+    let both = r.spawn(conn, &Plan.minimal(), FLAG_EXEC | FLAG_SETSID)
+    check(r.errno(&both) == Errno.EINVAL, "an exec that sets a session")
+    clean(&r, "exec and setsid")
+}
+
+func an_unknown_or_closed_connection_is_esrch() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ghost = r.call(77, ProcRequest.SetSid)
+    check(r.errno(&ghost) == Errno.ESRCH, "no such connection")
+    let conn = r.conn_of(a)
+    r.core.disconnect(conn)
+    check(not r.core.is_open(conn), "closed")
+    let gone = r.call(conn, ProcRequest.GetPgid(0))
+    check(r.errno(&gone) == Errno.ESRCH, "a closed connection")
+    let begin = r.begin(conn, &Plan.minimal(), 0)
+    check(r.errno(&begin) == Errno.ESRCH, "and its handles are released")
+    clean(&r, "closed")
+}
+
+func the_pid_counter_refuses_to_wrap() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    r.core.next_pid = PID_LIMIT - 1
+    let last = r.spawn(conn, &Plan.minimal(), 0)
+    check(r.reply(&last).id == PID_LIMIT - 1, "the last pid there is")
+    let none = r.spawn(conn, &Plan.minimal(), 0)
+    check(r.errno(&none) == Errno.EAGAIN, "there is no next one")
+    clean(&r, "pid limit")
+    check(r.core.process_count() == 2, "and nothing was made")
+}
+
+func group_and_session_ops_follow_posix() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let ca = r.conn_of(a)
+    let cb = r.conn_of(b)
+    check(id_of(&var r, ca, ProcRequest.GetPgid(0)) == 1, "GetPgid of itself")
+    check(id_of(&var r, ca, ProcRequest.GetPgid(b)) == 1, "GetPgid of a child")
+    check(errno_of(&var r, ca, ProcRequest.GetPgid(99)) == Errno.ESRCH, "GetPgid of nobody")
+    let outside = r.external()
+    check(errno_of(&var r, outside, ProcRequest.GetPgid(0)) == Errno.ESRCH, "GetPgid from outside")
+    // A session leader cannot move; a child may make its own group.
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(0, 5)) == Errno.EPERM, "pid 1 leads its session")
+    let own = r.call(cb, ProcRequest.SetPgid(0, 0))
+    check(r.is_ok(&own) && r.core.process(b)!.pgid == b, "SetPgid(0, 0) makes its own group")
+    check(errno_of(&var r, cb, ProcRequest.SetSid) == Errno.EPERM, "a group leader cannot SetSid")
+    // The parent places another child in it.
+    let placed = r.call(ca, ProcRequest.SetPgid(c, b))
+    check(r.is_ok(&placed) && r.core.process(c)!.pgid == b, "a parent moves a child into a group")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(c, -1)) == Errno.EINVAL, "a negative group")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(99, 0)) == Errno.ESRCH, "nobody")
+    check(errno_of(&var r, cb, ProcRequest.SetPgid(a, 0)) == Errno.ESRCH, "a process that is not a child")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(c, 77)) == Errno.EPERM, "a group that is nobody's")
+    // A non-leader makes a session.
+    let d = r.child_of(a)
+    let cd = r.conn_of(d)
+    let s = r.call(cd, ProcRequest.SetSid)
+    check(r.reply(&s) == Reply.with_id(d), "SetSid answers the session")
+    check(r.core.process(d)!.sid == d && r.core.process(d)!.pgid == d, "a new session and group")
+    check(errno_of(&var r, outside, ProcRequest.SetSid) == Errno.EINVAL, "a connection no process owns")
+    clean(&r, "groups")
+}
+
+func main() {
+    the_first_program_is_pid_one()
+    the_child_gets_the_state_the_plan_declared()
+    fds_are_given_four_to_a_message_up_to_the_tables_room()
+    pids_count_up_and_the_tree_follows()
+    a_connection_no_process_owns_spawns_under_pid_one()
+    a_pid_is_given_only_once_the_process_started()
+    a_pool_that_cannot_hold_the_record_refuses_the_spawn()
+    the_block_is_sent_in_pieces_of_8_kib()
+    the_largest_block_is_the_bound()
+    a_bound_is_held_before_anything_is_allocated_or_copied()
+    a_parent_may_not_join_a_group_outside_its_session()
+    setpgroup_zero_makes_a_group_the_child_leads()
+    setsid_makes_a_session_the_child_leads()
+    flags_that_mean_nothing_are_refused()
+    an_unknown_or_closed_connection_is_esrch()
+    the_pid_counter_refuses_to_wrap()
+    group_and_session_ops_follow_posix()
+}

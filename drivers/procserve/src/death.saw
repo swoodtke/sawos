@@ -1,0 +1,100 @@
+//! How a process's end is read as a Linux status word.
+//!
+//! The kernel's `Process.Death` record says what kind of end it was and, for
+//! a hardware fault, the HAL's cause word, which on arm64 is `ESR_EL1`. These
+//! are the kernel's ends, not signal deliveries: a process that caught or
+//! ignored `SIGSEGV` is ended all the same.
+
+import procproto.{status_exited, status_signaled}
+import procserve.sigset.{SIGABRT, SIGBUS, SIGILL, SIGSEGV}
+
+/// What kind of end it was.
+public enum DeathCause {
+    /// `ProcessOp.Exit` with a code.
+    case Exited,
+    /// `ProcessOp.Kill` by another process, with a signal number as the code.
+    case Killed,
+    /// A hardware fault; the code is 0 and `trap_cause` says which.
+    case Trap,
+    /// The kernel ended the process for a bad argument or buffer.
+    case Fault,
+    /// The process panicked.
+    case Panic,
+}
+
+@synthesize
+extension DeathCause: Equatable {}
+
+/// The kernel's death record, as far as `procd` reads it.
+public struct DeathRecord {
+    public cause: DeathCause,
+    public code: UInt32,
+    public trap_cause: UInt64,
+}
+
+@synthesize
+extension DeathRecord: Equatable {}
+
+/// The code `0x100 | signal` an `Exited` death carries when the backend's
+/// signal thread ended the process for a default-action signal.
+public static SIGNALED_EXIT: UInt32 = 0x100
+
+extension DeathRecord {
+    /// An exit with `code`.
+    public static func exited(code: UInt32) -> DeathRecord {
+        DeathRecord(cause: DeathCause.Exited, code: code, trap_cause: 0)
+    }
+
+    /// An exit the signal thread made for `signal`.
+    public static func by_signal(signal: Int) -> DeathRecord {
+        DeathRecord(cause: DeathCause.Exited, code: SIGNALED_EXIT | (signal as UInt32), trap_cause: 0)
+    }
+
+    /// A kill by `signal`.
+    public static func killed(signal: Int) -> DeathRecord {
+        DeathRecord(cause: DeathCause.Killed, code: signal as UInt32, trap_cause: 0)
+    }
+
+    /// A fault whose `ESR_EL1` was `esr`.
+    public static func trap(esr: UInt64) -> DeathRecord {
+        DeathRecord(cause: DeathCause.Trap, code: 0, trap_cause: esr)
+    }
+
+    /// The kernel ending the process for a bad buffer or argument, or any
+    /// other code of its own.
+    public static func fault(code: UInt32) -> DeathRecord {
+        DeathRecord(cause: DeathCause.Fault, code: code, trap_cause: 0)
+    }
+
+    /// A panic.
+    public static func panic() -> DeathRecord {
+        DeathRecord(cause: DeathCause.Panic, code: 0, trap_cause: 0)
+    }
+
+    /// The Linux status word this end is.
+    public func status_word(&self) -> UInt32 {
+        match self.cause {
+            case Exited -> {
+                if self.code < SIGNALED_EXIT { return status_exited(self.code) }
+                let signal = (self.code & 0xFF) as Int
+                if (self.code & 0xFFFF_FF00) != SIGNALED_EXIT || signal < 1 || signal > 64 {
+                    return status_signaled(SIGSEGV as UInt32)
+                }
+                return status_signaled(signal as UInt32)
+            },
+            case Killed -> {
+                let signal = self.code as Int
+                if signal < 1 || signal > 64 { return status_signaled(SIGSEGV as UInt32) }
+                return status_signaled(signal as UInt32)
+            },
+            case Trap -> {
+                let class = (self.trap_cause >> 26) & 0x3F
+                if class == 0x00 || class == 0x0E { return status_signaled(SIGILL as UInt32) }
+                if class == 0x22 || class == 0x26 { return status_signaled(SIGBUS as UInt32) }
+                return status_signaled(SIGSEGV as UInt32)
+            },
+            case Fault -> return status_signaled(SIGSEGV as UInt32),
+            case Panic -> return status_signaled(SIGABRT as UInt32),
+        }
+    }
+}

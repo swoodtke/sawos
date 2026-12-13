@@ -1,0 +1,296 @@
+//! A rig for the tests: a `Procd` over a fake kernel, and a client that
+//! sends its requests the way a backend does, or one piece at a time the way a
+//! raw client can.
+//!
+//! A `Plan` is a spawn: the block's bytes, how argv and envp count, and the
+//! fd numbers. `Rig.spawn` sends it whole (`SpawnBegin`, `SpawnArgs`s,
+//! `SpawnFds`, `SpawnGo`) and stops at the first answer that is not `Ok`;
+//! `begin`, `args`, `fds` and `go` send one op each.
+
+import procproto.{AREA_LEN_MAX, Areas, BlockBuilder, Errno, FdKind, FLAG_EXEC, ProcRequest, Reply,
+                  piece_len}
+import procserve.core.{Delivery, Procd, Served}
+import procserve.death.{DeathRecord}
+import procserve.fake.{FakeHost}
+import procserve.host.{Handle}
+
+/// A spawn to send.
+public struct Plan {
+    /// The block, whole.
+    public block: Vector<UInt8>,
+    /// argv and envp counted as `ARG_MAX` counts them, as declared.
+    public arg_bytes: Int,
+    /// The fd numbers, as `SpawnFds` gives them.
+    public numbers: Vector<Int>,
+    /// The fd count `SpawnBegin` declares.
+    public fd_count: Int,
+    public pgroup: Int,
+    public blocked: UInt64,
+    public ignored: UInt64,
+    public umask: UInt32,
+    public timer_left: UInt64,
+    public timer_interval: UInt64,
+}
+
+extension Plan: NoCopy {}
+
+extension Plan {
+    /// A plan of the block `b` writes, its fds numbered as `numbers`.
+    public static func of(b: &BlockBuilder, numbers: &[Int]) -> Plan {
+        var list = Vector<Int>()
+        try! list.append(&numbers)
+        Plan(block: try! b.finish(), arg_bytes: b.arg_bytes(), numbers: move list,
+             fd_count: b.fds_written(), pgroup: 0, blocked: 0x10, ignored: 0x20, umask: 18,
+             timer_left: 0, timer_interval: 0)
+    }
+
+    /// `prog`, no environment, no fds, in `/`.
+    public static func minimal() -> Plan {
+        var b = try! BlockBuilder(cwd: "/")
+        try! b.arg("prog")
+        Plan.of(&b, &Vector<Int>())
+    }
+
+    /// `prog` with fds 0 to `count - 1`, each a pipe.
+    public static func with_fds(count: Int) -> Plan {
+        var b = try! BlockBuilder(cwd: "/")
+        try! b.arg("prog")
+        var numbers = Vector<Int>()
+        var i = 0
+        while i < count {
+            try! b.fd(i, FdKind.Pipe, "")
+            try! numbers.push(i)
+            i = i + 1
+        }
+        Plan.of(&b, &numbers)
+    }
+
+    /// `prog` with one argument of `len` bytes, so a block of about that
+    /// length.
+    public static func long(len: Int) -> Plan {
+        var b = try! BlockBuilder(cwd: "/")
+        try! b.arg("prog")
+        try! b.arg_filled(len, 0x61)
+        Plan.of(&b, &Vector<Int>())
+    }
+
+    /// The block's length.
+    public func length(&self) -> Int {
+        self.block.len()
+    }
+}
+
+/// The rig.
+public struct Rig {
+    public core: Procd<FakeHost>,
+    tickets: Int,
+}
+
+extension Rig: NoCopy {}
+
+extension Rig {
+    /// A server with no process.
+    public static func new() -> Rig {
+        Rig(core: Procd<FakeHost>.new(FakeHost.new()), tickets: 0)
+    }
+
+    /// A fresh ticket.
+    public func ticket(&var self) -> Int {
+        self.tickets = self.tickets + 1
+        self.tickets
+    }
+
+    /// A connection no process owns.
+    public func external(&var self) -> Int {
+        self.core.connect_external()
+    }
+
+    /// A request with no handles and no areas.
+    public func call(&var self, conn: Int, req: ProcRequest) -> Served {
+        let t = self.ticket()
+        self.core.serve(conn, t, &req, &Vector<Handle>(), &Areas.none())
+    }
+
+    /// A request with these handles and areas, which lend nothing: a core
+    /// that copies from them fails the test.
+    public func send(&var self, conn: Int, req: &ProcRequest, handles: &[Handle],
+                     areas: &Areas) -> Served {
+        let t = self.ticket()
+        self.core.serve(conn, t, &req, &handles, &areas)
+    }
+
+    /// The reply a request was answered with; a test that expects one fails
+    /// on a held or silent request.
+    public func reply(&self, served: &Served) -> Reply {
+        match served {
+            case Now(r) -> r,
+            case Held -> panic("rig: the request was held"),
+            case Silent -> panic("rig: the request was answered nothing"),
+        }
+    }
+
+    /// The errno a request was answered with.
+    public func errno(&self, served: &Served) -> Errno {
+        self.reply(&served).errno
+    }
+
+    /// A request, answered `Ok`.
+    public func is_ok(&self, served: &Served) -> Bool {
+        match served {
+            case Now(r) -> r.is_ok(),
+            case _ -> false,
+        }
+    }
+
+    /// Lends `bytes` as the areas of a new request: one of up to 4 KiB, or
+    /// two. The ticket.
+    func lend_piece(&var self, bytes: &[UInt8]) -> Int {
+        let t = self.ticket()
+        if bytes.len() <= AREA_LEN_MAX {
+            self.core.host.put_area(t, 0, &bytes)
+        } else {
+            self.core.host.put_area(t, 0, &bytes[0..AREA_LEN_MAX])
+            self.core.host.put_area(t, 1, &bytes[AREA_LEN_MAX..bytes.len()])
+        }
+        t
+    }
+
+    /// `SpawnBegin` for `plan` with `flags`: the first piece, and two fresh
+    /// inlets.
+    public func begin(&var self, conn: Int, plan: &Plan, flags: UInt32) -> Served {
+        let piece = piece_len(plan.length(), 0)
+        let t = self.lend_piece(&plan.block[0..piece])
+        let handles = self.inlets(2)
+        let req = ProcRequest.SpawnBegin(flags, plan.pgroup, plan.blocked, plan.ignored, plan.umask,
+                                         plan.timer_left, plan.timer_interval, plan.length(),
+                                         plan.arg_bytes, plan.fd_count)
+        self.core.serve(conn, t, &req, &handles, &Areas.piece(piece))
+    }
+
+    /// `n` fresh inlets.
+    public func inlets(&var self, n: Int) -> Vector<Handle> {
+        var out = Vector<Handle>()
+        var i = 0
+        while i < n {
+            try! out.push(self.core.host.handle(true))
+            i = i + 1
+        }
+        move out
+    }
+
+    /// `SpawnArgs` continuing at `offset`: the piece the plan's block has
+    /// there.
+    public func args(&var self, conn: Int, plan: &Plan, offset: Int) -> Served {
+        let piece = piece_len(plan.length(), offset)
+        let t = self.lend_piece(&plan.block[offset..offset + piece])
+        self.core.serve(conn, t, &ProcRequest.SpawnArgs(offset), &Vector<Handle>(),
+                        &Areas.piece(piece))
+    }
+
+    /// The `SpawnArgs` a plan's block needs, in order, until one is refused.
+    public func rest(&var self, conn: Int, plan: &Plan) -> Served {
+        var offset = piece_len(plan.length(), 0)
+        var last = Served.Now(Reply.ok())
+        while offset < plan.length() {
+            last = self.args(conn, &plan, offset)
+            if not self.is_ok(&last) { return last }
+            offset = offset + piece_len(plan.length(), offset)
+        }
+        last
+    }
+
+    /// One `SpawnFds` for the numbers `from` to `from + count` of the plan,
+    /// each given a fresh inlet.
+    public func fds_at(&var self, conn: Int, plan: &Plan, from: Int, count: Int) -> Served {
+        var numbers: [Int; 4] = [0; 4]
+        var i = 0
+        while i < count {
+            numbers[i] = plan.numbers[from + i]
+            i = i + 1
+        }
+        let handles = self.inlets(count)
+        let t = self.ticket()
+        self.core.serve(conn, t, &ProcRequest.SpawnFds(count, numbers), &handles, &Areas.none())
+    }
+
+    /// Every `SpawnFds` the plan needs, four to a message, until one is
+    /// refused.
+    public func fds(&var self, conn: Int, plan: &Plan) -> Served {
+        var from = 0
+        var last = Served.Now(Reply.ok())
+        while from < plan.numbers.len() {
+            var n = plan.numbers.len() - from
+            if n > 4 { n = 4 }
+            last = self.fds_at(conn, &plan, from, n)
+            if not self.is_ok(&last) { return last }
+            from = from + n
+        }
+        last
+    }
+
+    /// `SpawnGo`.
+    public func go(&var self, conn: Int, pending: UInt64) -> Served {
+        self.call(conn, ProcRequest.SpawnGo(pending))
+    }
+
+    /// The whole spawn, stopping at the first answer that is not `Ok`.
+    public func spawn(&var self, conn: Int, plan: &Plan, flags: UInt32) -> Served {
+        var s = self.begin(conn, &plan, flags)
+        if not self.is_ok(&s) { return s }
+        s = self.rest(conn, &plan)
+        if not self.is_ok(&s) { return s }
+        s = self.fds(conn, &plan)
+        if not self.is_ok(&s) { return s }
+        self.go(conn, 0)
+    }
+
+    /// The whole spawn of `plan`, answered with a pid.
+    public func spawn_pid(&var self, conn: Int, plan: &Plan) -> Int {
+        let s = self.spawn(conn, &plan, 0)
+        let r = self.reply(&s)
+        if not r.is_ok() { panic("rig: the spawn was refused {r.errno.describe()}") }
+        r.id
+    }
+
+    /// The first program, spawned on a connection no process owns: pid 1.
+    public func boot(&var self) -> Int {
+        let conn = self.external()
+        let pid = self.spawn_pid(conn, &Plan.minimal())
+        pid
+    }
+
+    /// The `procproto` connection of the process with this pid.
+    public func conn_of(&self, pid: Int) -> Int {
+        match self.core.process(pid) {
+            case Some(p) -> p.conn,
+            case None -> panic("rig: no process {pid}"),
+        }
+    }
+
+    /// The kernel pid of the process with this pid.
+    public func kpid_of(&self, pid: Int) -> Int {
+        match self.core.process(pid) {
+            case Some(p) -> p.kpid,
+            case None -> panic("rig: no process {pid}"),
+        }
+    }
+
+    /// A child of `parent` (a pid), spawned from its connection.
+    public func child_of(&var self, parent: Int) -> Int {
+        let conn = self.conn_of(parent)
+        self.spawn_pid(conn, &Plan.minimal())
+    }
+
+    /// The process with this pid exits with `code`.
+    public func exit(&var self, pid: Int, code: UInt32) {
+        let k = self.kpid_of(pid)
+        self.core.died(k, &DeathRecord.exited(code))
+    }
+
+    /// The process with this pid ends as `death` says.
+    public func end(&var self, pid: Int, death: DeathRecord) {
+        let k = self.kpid_of(pid)
+        self.core.died(k, &death)
+    }
+}
+

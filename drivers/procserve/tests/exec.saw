@@ -1,0 +1,309 @@
+// exec: the caller is replaced under its pid. Signals are held from the
+// exec's SpawnBegin to the new image's start, a fence goes behind what the old
+// pipe held, the old image is ended by procd and its death is not reported,
+// and a failed exec leaves the caller as it was.
+
+import procproto.{Errno, FLAG_EXEC, FLAG_SETSID, ProcRequest, Reply, status_exited, status_signaled}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.death.{DeathRecord}
+import procserve.fake.{Event}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func clean(r: &Rig, what: String) {
+    check(r.core.host.handles_held() == 0, "{what}: no handle left held")
+    check(r.core.host.charged == 0, "{what}: no charge left")
+    check(r.core.spawns_pending() == 0, "{what}: no spawn left half-built")
+}
+
+func errno_of(r: &var Rig, conn: Int, req: ProcRequest) -> Errno {
+    let s = r.call(conn, req)
+    r.errno(&s)
+}
+
+func call_as(r: &var Rig, pid: Int, req: ProcRequest) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, req)
+}
+
+func spawn_as(r: &var Rig, pid: Int, plan: &Plan, flags: UInt32) -> Served {
+    let c = r.conn_of(pid)
+    r.spawn(c, &plan, flags)
+}
+
+func is_silent(s: &Served) -> Bool {
+    match s {
+        case Silent -> true,
+        case _ -> false,
+    }
+}
+
+func an_exec_replaces_the_caller_under_its_pid() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    let cb = r.conn_of(b)
+    let old_kpid = r.kpid_of(b)
+    var plan = Plan.with_fds(1)
+    plan.timer_left = 50
+    plan.timer_interval = 60
+    var s = r.begin(cb, &plan, FLAG_EXEC)
+    check(r.is_ok(&s), "SpawnBegin with the exec flag")
+    check(r.core.host.fences(old_kpid) == 1, "a fence is posted to the old pipe")
+    check(r.core.process(b)!.holding, "signals are held for the pid")
+    // A signal sent while the exec is half-built is held, not posted.
+    let sent = call_as(&var r, a, ProcRequest.Kill(b, 15))
+    check(r.is_ok(&sent), "the Kill is accepted")
+    check(r.core.host.posts(old_kpid, 15) == 0, "and held")
+    s = r.rest(cb, &plan)
+    s = r.fds(cb, &plan)
+    check(r.is_ok(&s), "the fds")
+    let go = r.go(cb, 0x4000)
+    check(is_silent(&go), "a successful exec answers nothing")
+    let made = r.core.host.made.len() - 1
+    let new_kpid = r.core.host.made[made].kpid
+    check(r.core.host.made[made].exec && r.core.host.made[made].pid == b, "the new image has the old pid")
+    check(r.core.host.made[made].parent == a, "and the old parent")
+    check(r.core.host.made[made].pending == 0x4000, "the caller's pending set rode SpawnGo")
+    check(r.core.host.made[made].timer_left == 50 && r.core.host.made[made].timer_interval == 60,
+          "the timer's two fields")
+    check(r.core.host.made[made].pgid == 1 && r.core.host.made[made].sid == 1, "group and session stay")
+    check(r.core.process(b)!.kpid == new_kpid, "the table names the new kernel process")
+    check(r.core.process(b)!.conn == r.core.host.made[made].conn, "and its connection")
+    check(r.core.process(c)!.parent == b, "the children stay")
+    // Ordering: created, the old image killed, the new one started, then the
+    // held signals.
+    let created = r.core.host.position(Event.Created(new_kpid, b))
+    let killed = r.core.host.position(Event.Killed(old_kpid, 9))
+    let started = r.core.host.position(Event.Started(new_kpid))
+    let posted = r.core.host.position(Event.Posted(new_kpid, 15, a))
+    check(created >= 0 && killed > created && started > killed, "create, then kill the old, then start")
+    check(posted > started, "the held signal is posted once the new image has started")
+    check(r.core.host.posts(new_kpid, 15) == 1 && r.core.host.posts(old_kpid, 15) == 0, "once, to the new pipe")
+    check(not r.core.process(b)!.holding, "nothing is held now")
+    check(errno_of(&var r, cb, ProcRequest.GetPgid(0)) == Errno.ESRCH, "the old connection is not served")
+    clean(&r, "exec")
+}
+
+func the_old_images_death_is_not_reported() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let old_kpid = r.kpid_of(b)
+    let s = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    check(is_silent(&s), "exec")
+    r.core.died(old_kpid, &DeathRecord.killed(9))
+    check(not r.core.process(b)!.zombie, "the pid is not a zombie")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 0, "no SIGCHLD")
+    let w = call_as(&var r, a, ProcRequest.Wait(b, 1))
+    check(r.reply(&w) == Reply.waited(0, 0), "a wait finds the child still running")
+    // The new image's own end is reported.
+    r.exit(b, 4)
+    check(r.core.process(b)!.zombie, "now it is a zombie")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 1, "with a SIGCHLD")
+    let w2 = call_as(&var r, a, ProcRequest.Wait(b, 0))
+    check(r.reply(&w2) == Reply.waited(b, status_exited(4)), "and its status")
+}
+
+func an_exec_in_pid_one_is_not_pid_ones_end() {
+    var r = Rig.new()
+    let a = r.boot()
+    let old_kpid = r.kpid_of(a)
+    let s = spawn_as(&var r, a, &Plan.minimal(), FLAG_EXEC)
+    check(is_silent(&s), "exec in pid 1")
+    check(r.core.ended() == None, "pid 1 has not ended")
+    r.core.died(old_kpid, &DeathRecord.killed(9))
+    check(r.core.ended() == None, "and the old image's death does not end it")
+    check(r.core.process(1)!.kpid != old_kpid, "pid 1 is the new image")
+    r.exit(1, 3)
+    check(r.core.ended() == status_exited(3), "the new image's exit does")
+}
+
+func a_failed_exec_leaves_the_caller_and_posts_the_held_signals_back() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let old_kpid = r.kpid_of(b)
+    var s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "begin")
+    s = call_as(&var r, a, ProcRequest.Kill(b, 10))
+    check(r.is_ok(&s), "a signal while it is half-built")
+    r.core.host.fail_next_create(Errno.EACCES)
+    s = r.go(cb, 0)
+    check(r.errno(&s) == Errno.EACCES, "SpawnGo answers the errno")
+    check(r.core.host.posts(old_kpid, 10) == 1, "the held signal goes to the old pipe")
+    check(r.core.host.kills(old_kpid) == 0, "the caller is not ended")
+    check(r.core.process(b)!.kpid == old_kpid && r.core.process(b)!.conn == cb, "the caller is as it was")
+    check(not r.core.process(b)!.holding, "nothing is held")
+    check(errno_of(&var r, cb, ProcRequest.GetPgid(0)) == Errno.Ok, "its connection serves")
+    clean(&r, "failed exec")
+    // And a signal now goes straight through.
+    let again = call_as(&var r, a, ProcRequest.Kill(b, 12))
+    check(r.is_ok(&again) && r.core.host.posts(old_kpid, 12) == 1, "later signals are posted")
+}
+
+func an_exec_abandoned_by_misuse_posts_the_held_signals_back() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let old_kpid = r.kpid_of(b)
+    var s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "begin")
+    s = call_as(&var r, a, ProcRequest.Kill(b, 10))
+    s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.errno(&s) == Errno.EINVAL, "a second begin")
+    check(r.core.host.posts(old_kpid, 10) == 1, "the held signal is posted to the old pipe")
+    check(not r.core.process(b)!.holding, "released")
+    clean(&r, "misused exec")
+}
+
+func a_caller_that_dies_in_an_exec_takes_its_held_signals_with_it() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let old_kpid = r.kpid_of(b)
+    var s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "begin")
+    s = call_as(&var r, a, ProcRequest.Kill(b, 10))
+    r.exit(b, 0)
+    check(r.core.host.posts(old_kpid, 10) == 0, "nothing is posted to a pipe that is gone")
+    check(r.core.process(b)!.zombie, "it is a zombie")
+    clean(&r, "caller died")
+}
+
+func signals_a_full_ring_kept_join_the_held_set() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let old_kpid = r.kpid_of(b)
+    r.core.host.ring_room = false
+    let k = call_as(&var r, a, ProcRequest.Kill(b, 10))
+    check(r.is_ok(&k), "accepted")
+    check(r.core.process(b)!.backlog.has(10), "kept as a pending bit")
+    r.core.host.ring_room = true
+    let s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "begin")
+    check(r.core.process(b)!.held.has(10) && not r.core.process(b)!.backlog.has(10), "it joined the held set")
+    let go = r.go(cb, 0)
+    check(is_silent(&go), "exec")
+    let new_kpid = r.kpid_of(b)
+    check(r.core.host.posts(new_kpid, 10) == 1 && r.core.host.posts(old_kpid, 10) == 0, "and went to the new image")
+}
+
+func an_exec_whose_fence_the_ring_cannot_take_goes_on_and_posts_it_later() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let old_kpid = r.kpid_of(b)
+    r.core.host.ring_room = false
+    let k = call_as(&var r, a, ProcRequest.Kill(b, 10))
+    check(r.is_ok(&k), "kept")
+    let s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "a signal storm does not make the exec fail")
+    check(r.core.process(b)!.holding && r.core.process(b)!.held.has(10), "the kept signal joined the held set")
+    check(r.core.process(b)!.backlog.is_empty(), "nothing is kept beside it")
+    check(r.core.host.fences(old_kpid) == 0, "no fence yet")
+    r.core.host.ring_room = true
+    r.core.ring_has_room(old_kpid)
+    check(r.core.host.fences(old_kpid) == 1, "the fence is posted once the ring has room")
+    r.core.ring_has_room(old_kpid)
+    check(r.core.host.fences(old_kpid) == 1, "once")
+    let go = r.go(cb, 0)
+    check(is_silent(&go), "exec")
+    check(r.core.host.posts(r.kpid_of(b), 10) == 1 && r.core.host.posts(old_kpid, 10) == 0,
+          "the signal goes to the new image")
+    clean(&r, "fence later")
+}
+
+func two_signals_held_across_an_exec_coalesce() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let cb = r.conn_of(b)
+    let s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "begin")
+    let k1 = call_as(&var r, a, ProcRequest.Kill(b, 10))
+    let k2 = call_as(&var r, c, ProcRequest.Kill(b, 10))
+    check(r.is_ok(&k1) && r.is_ok(&k2), "two senders")
+    let go = r.go(cb, 0)
+    check(is_silent(&go), "exec")
+    check(r.core.host.posts(r.kpid_of(b), 10) == 1, "one signal, as standard signals coalesce")
+    check(r.core.host.position(Event.Posted(r.kpid_of(b), 10, c)) >= 0, "from the latest sender")
+}
+
+func an_exec_that_cannot_be_asked_for_is_einval() {
+    var r = Rig.new()
+    let a = r.boot()
+    let outside = r.external()
+    let s = r.begin(outside, &Plan.minimal(), FLAG_EXEC)
+    check(r.errno(&s) == Errno.EINVAL, "from a connection no process owns")
+    clean(&r, "external exec")
+    let b = r.child_of(a)
+    r.exit(b, 0)
+    let dead_conn = r.conn_of(b)
+    let dead = r.begin(dead_conn, &Plan.minimal(), FLAG_EXEC)
+    check(r.errno(&dead) == Errno.ESRCH, "from an ended process the connection is closed")
+}
+
+func an_exec_keeps_the_children_and_their_waits() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    // A parent's wait for the exec-ing child is not answered by the exec.
+    let wait = call_as(&var r, a, ProcRequest.Wait(b, 0))
+    check(wait == Served.Held, "a held wait")
+    let ticket = r.tickets
+    let s = spawn_as(&var r, b, &Plan.minimal(), FLAG_EXEC)
+    check(is_silent(&s), "exec")
+    check(r.core.take_answers().len() == 0, "the wait is still held")
+    // The new image waits for its inherited child.
+    r.exit(c, 7)
+    let w = call_as(&var r, b, ProcRequest.Wait(c, 0))
+    check(r.reply(&w) == Reply.waited(c, status_exited(7)), "the child is its own")
+    r.exit(b, 1)
+    let answers = r.core.take_answers()
+    check(answers.len() == 1 && answers[0].ticket == ticket, "the parent's wait is answered when the new image ends")
+    check(answers[0].reply == Reply.waited(b, status_exited(1)), "with the new image's status")
+}
+
+func an_exec_whose_start_fails_ends_the_pid() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    r.core.host.fail_next_start(Errno.ENOMEM)
+    let s = spawn_as(&var r, b, &Plan.minimal(), FLAG_EXEC)
+    check(is_silent(&s), "nothing is answered to a caller that is gone")
+    check(r.core.process(b)!.zombie && r.core.process(b)!.status == status_signaled(9), "killed")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 1, "its parent is told")
+    clean(&r, "exec start failed")
+}
+
+func main() {
+    an_exec_replaces_the_caller_under_its_pid()
+    the_old_images_death_is_not_reported()
+    an_exec_in_pid_one_is_not_pid_ones_end()
+    a_failed_exec_leaves_the_caller_and_posts_the_held_signals_back()
+    an_exec_abandoned_by_misuse_posts_the_held_signals_back()
+    a_caller_that_dies_in_an_exec_takes_its_held_signals_with_it()
+    signals_a_full_ring_kept_join_the_held_set()
+    an_exec_whose_fence_the_ring_cannot_take_goes_on_and_posts_it_later()
+    two_signals_held_across_an_exec_coalesce()
+    an_exec_that_cannot_be_asked_for_is_einval()
+    an_exec_keeps_the_children_and_their_waits()
+    an_exec_whose_start_fails_ends_the_pid()
+}

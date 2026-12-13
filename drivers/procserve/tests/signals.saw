@@ -1,0 +1,227 @@
+// Signal routing: who is posted what, from whom; the signals procd refuses;
+// SIGKILL as the kernel's kill; and coalescing when a signal pipe is full.
+
+import procproto.{Errno, FLAG_SETPGROUP, ProcRequest, Reply, SIGNAL_MAX, status_exited}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.fake.{Event}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func kill_from(r: &var Rig, from: Int, pid: Int, signal: Int) -> Errno {
+    let c = r.conn_of(from)
+    let s = r.call(c, ProcRequest.Kill(pid, signal))
+    r.errno(&s)
+}
+
+func kill_outside(r: &var Rig, conn: Int, pid: Int, signal: Int) -> Errno {
+    let s = r.call(conn, ProcRequest.Kill(pid, signal))
+    r.errno(&s)
+}
+
+func a_signal_is_posted_to_its_target_with_the_senders_pid() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(kill_from(&var r, a, b, 15) == Errno.Ok, "kill(b, 15)")
+    check(r.core.host.position(Event.Posted(r.kpid_of(b), 15, a)) >= 0, "posted to b, from a")
+    check(kill_from(&var r, b, a, 10) == Errno.Ok, "and the other way")
+    check(r.core.host.position(Event.Posted(r.kpid_of(a), 10, b)) >= 0, "posted to a, from b")
+    check(kill_from(&var r, a, a, 12) == Errno.Ok, "a process may signal itself through procd")
+    check(r.core.host.position(Event.Posted(r.kpid_of(a), 12, a)) >= 0, "and is posted to")
+}
+
+func a_target_that_is_not_there_is_esrch() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(kill_from(&var r, a, 99, 15) == Errno.ESRCH, "no such pid")
+    check(kill_from(&var r, a, 99, 0) == Errno.ESRCH, "signal 0 asks whether there is one")
+    check(kill_from(&var r, a, b, 0) == Errno.Ok, "and there is")
+    check(r.core.host.posts(r.kpid_of(b), 0) == 0, "nothing is posted for signal 0")
+    check(kill_from(&var r, a, -99, 15) == Errno.ESRCH, "no such group")
+}
+
+func signals_procd_does_not_carry_are_refused() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(kill_from(&var r, a, b, -1) == Errno.EINVAL, "a negative signal")
+    check(kill_from(&var r, a, b, SIGNAL_MAX + 1) == Errno.EINVAL, "one past the last")
+    check(kill_from(&var r, a, b, 18) == Errno.EINVAL, "SIGCONT")
+    check(kill_from(&var r, a, b, 19) == Errno.EINVAL, "SIGSTOP")
+    check(kill_from(&var r, a, b, 20) == Errno.EINVAL, "SIGTSTP")
+    check(kill_from(&var r, a, b, SIGNAL_MAX) == Errno.Ok, "the last signal")
+    check(r.core.host.posts(r.kpid_of(b), SIGNAL_MAX) == 1, "is posted")
+}
+
+func sigkill_is_the_kernels_kill_and_never_posted() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(kill_from(&var r, a, b, 9) == Errno.Ok, "SIGKILL")
+    check(r.core.host.kills(kb) == 1, "one ProcessOp.Kill")
+    check(r.core.host.posts(kb, 9) == 0, "and nothing posted")
+    r.exit(b, 0)
+    check(kill_from(&var r, a, b, 9) == Errno.Ok, "a zombie may be killed, to no effect")
+    check(r.core.host.kills(kb) == 1, "not again")
+    check(kill_from(&var r, a, b, 15) == Errno.Ok, "or signalled")
+    check(r.core.host.posts(kb, 15) == 0, "with nothing posted")
+}
+
+func a_pid_of_minus_one_reaches_everyone_but_the_caller() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let d = r.child_of(b)
+    check(kill_from(&var r, b, -1, 15) == Errno.Ok, "kill(-1, 15) by b")
+    check(r.core.host.posts(r.kpid_of(a), 15) == 0, "pid 1 is spared, as init is on Linux")
+    check(r.core.host.posts(r.kpid_of(c), 15) == 1, "c is posted")
+    check(r.core.host.posts(r.kpid_of(d), 15) == 1, "d is posted")
+    check(r.core.host.posts(r.kpid_of(b), 15) == 0, "b is not")
+    let outside = r.external()
+    check(kill_outside(&var r, outside, -1, 2) == Errno.Ok, "the terminal's kill(-1, 2)")
+    check(r.core.host.posts(r.kpid_of(b), 2) == 1 && r.core.host.posts(r.kpid_of(a), 2) == 0,
+          "reaches all but pid 1")
+    check(r.core.host.position(Event.Posted(r.kpid_of(c), 2, 0)) >= 0, "from no pid")
+}
+
+func a_pid_of_minus_one_with_no_one_to_reach_is_esrch() {
+    var r = Rig.new()
+    let a = r.boot()
+    check(kill_from(&var r, a, -1, 15) == Errno.ESRCH, "pid 1 alone")
+    let b = r.child_of(a)
+    check(kill_from(&var r, b, -1, 15) == Errno.ESRCH, "a child with only pid 1 beside it")
+    check(r.core.host.posts(r.kpid_of(a), 15) == 0, "pid 1 was not posted")
+}
+
+func a_pid_of_zero_and_a_negative_pid_reach_a_group() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let plan = Plan.minimal()
+    let b = r.spawn_pid(ca, &plan)
+    let c = r.spawn_pid(ca, &plan)
+    let d = r.spawn_pid(ca, &plan)
+    let cb = r.conn_of(b)
+    let into = r.call(cb, ProcRequest.SetPgid(0, 0))
+    check(r.is_ok(&into), "b leads a group")
+    let join = r.call(ca, ProcRequest.SetPgid(c, b))
+    check(r.is_ok(&join), "c joins it")
+    check(kill_from(&var r, b, 0, 12) == Errno.Ok, "kill(0, 12) by b")
+    check(r.core.host.posts(r.kpid_of(b), 12) == 1 && r.core.host.posts(r.kpid_of(c), 12) == 1, "b's group")
+    check(r.core.host.posts(r.kpid_of(a), 12) == 0 && r.core.host.posts(r.kpid_of(d), 12) == 0, "and no other")
+    check(kill_from(&var r, a, -b, 10) == Errno.Ok, "kill(-b, 10) by a")
+    check(r.core.host.posts(r.kpid_of(b), 10) == 1 && r.core.host.posts(r.kpid_of(c), 10) == 1, "the same group")
+    check(r.core.host.posts(r.kpid_of(d), 10) == 0, "not d")
+    let outside = r.external()
+    check(kill_outside(&var r, outside, 0, 10) == Errno.EINVAL, "no group of one's own to signal")
+}
+
+func a_full_ring_keeps_one_bit_a_signal_and_the_latest_sender() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let kb = r.kpid_of(b)
+    r.core.host.ring_room = false
+    check(kill_from(&var r, a, b, 15) == Errno.Ok, "accepted with the ring full")
+    check(kill_from(&var r, c, b, 15) == Errno.Ok, "again")
+    check(kill_from(&var r, a, b, 12) == Errno.Ok, "and another signal")
+    check(r.core.host.posts(kb, 15) == 0, "nothing posted")
+    check(r.core.process(b)!.backlog.has(15) && r.core.process(b)!.backlog.has(12), "two bits kept")
+    r.core.host.ring_room = true
+    r.core.ring_has_room(kb)
+    check(r.core.host.posts(kb, 15) == 1 && r.core.host.posts(kb, 12) == 1, "one post each")
+    check(r.core.host.position(Event.Posted(kb, 15, c)) >= 0, "from the latest sender")
+    check(r.core.host.position(Event.Posted(kb, 12, a)) < r.core.host.position(Event.Posted(kb, 15, c)),
+          "the lowest signal first")
+    check(r.core.process(b)!.backlog.is_empty(), "nothing kept")
+    r.core.ring_has_room(kb)
+    check(r.core.host.posts(kb, 15) == 1, "and nothing again")
+}
+
+func a_ring_with_room_for_some_takes_them_lowest_first() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    r.core.host.ring_room = false
+    check(kill_from(&var r, a, b, 30) == Errno.Ok, "30")
+    check(kill_from(&var r, a, b, 5) == Errno.Ok, "5")
+    check(kill_from(&var r, a, b, 17) == Errno.Ok, "17")
+    r.core.host.ring_room = true
+    r.core.host.ring_budget = 2
+    r.core.ring_has_room(kb)
+    check(r.core.host.posts(kb, 5) == 1 && r.core.host.posts(kb, 17) == 1, "the two lowest")
+    check(r.core.process(b)!.backlog.has(30) && not r.core.process(b)!.backlog.has(5), "30 stays kept")
+    r.core.host.ring_budget = -1
+    r.core.ring_has_room(kb)
+    check(r.core.host.posts(kb, 30) == 1, "and goes when there is room")
+}
+
+func a_signal_sent_while_one_is_kept_joins_it() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    r.core.host.ring_room = false
+    check(kill_from(&var r, a, b, 15) == Errno.Ok, "kept")
+    r.core.host.ring_room = true
+    check(kill_from(&var r, b, b, 15) == Errno.Ok, "sent again, with room")
+    check(r.core.host.posts(kb, 15) == 0, "it joins the kept bit rather than overtaking it")
+    r.core.ring_has_room(kb)
+    check(r.core.host.posts(kb, 15) == 1, "one post")
+    check(r.core.host.position(Event.Posted(kb, 15, b)) >= 0, "from the later sender")
+}
+
+func sigchld_coalesces_for_a_parent_whose_ring_is_full() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let ka = r.kpid_of(a)
+    r.core.host.ring_room = false
+    r.exit(b, 0)
+    r.exit(c, 0)
+    check(r.core.host.posts(ka, 17) == 0, "none posted")
+    r.core.host.ring_room = true
+    r.core.ring_has_room(ka)
+    check(r.core.host.posts(ka, 17) == 1, "two deaths, one SIGCHLD, as standard signals coalesce")
+}
+
+func a_room_notice_for_a_process_that_is_gone_is_ignored() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    r.core.host.ring_room = false
+    check(kill_from(&var r, a, b, 15) == Errno.Ok, "kept")
+    r.core.host.ring_room = true
+    r.exit(b, 0)
+    r.core.ring_has_room(kb)
+    check(r.core.host.posts(kb, 15) == 0, "nothing is posted to an ended process")
+    r.core.ring_has_room(12345)
+}
+
+func main() {
+    a_signal_is_posted_to_its_target_with_the_senders_pid()
+    a_target_that_is_not_there_is_esrch()
+    signals_procd_does_not_carry_are_refused()
+    sigkill_is_the_kernels_kill_and_never_posted()
+    a_pid_of_minus_one_reaches_everyone_but_the_caller()
+    a_pid_of_minus_one_with_no_one_to_reach_is_esrch()
+    a_pid_of_zero_and_a_negative_pid_reach_a_group()
+    a_full_ring_keeps_one_bit_a_signal_and_the_latest_sender()
+    a_ring_with_room_for_some_takes_them_lowest_first()
+    a_signal_sent_while_one_is_kept_joins_it()
+    sigchld_coalesces_for_a_parent_whose_ring_is_full()
+    a_room_notice_for_a_process_that_is_gone_is_ignored()
+}

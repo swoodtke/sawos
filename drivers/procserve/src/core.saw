@@ -1,0 +1,1113 @@
+//! The serve state machine of `procd`.
+//!
+//! `Procd` decides what each `procproto` request is answered with and keeps
+//! the process table: pids, the tree, groups and sessions, zombies, the
+//! half-built spawns, held `Wait`s and the signals held across an exec. It
+//! touches no kernel object: it asks the `Host` for each area copy, each
+//! process made, started or killed, and each signal posted.
+//!
+//! # The process's loop
+//!
+//! ```text
+//! take a request on connection c, ticket t, with its handles and areas:
+//!     match core.serve(c, t, req, &handles, &areas):
+//!         Now(reply)  answer t with the reply
+//!         Held        keep t's obligation: a Wait, answered later
+//!         Silent      nothing: the caller was replaced by an exec
+//! after anything that can end a request held (a death, a disconnect):
+//!     for d in core.take_answers(): answer d.ticket with d.reply
+//! when a process ends:        core.died(kernel pid, death record)
+//! when a connection's peer is gone: core.disconnect(c)
+//! when a signal pipe has room again: core.ring_has_room(kernel pid)
+//! when core.ended() is Some: pid 1 ended with that status; stop
+//! ```
+//!
+//! # The spawn
+//!
+//! A spawn is `SpawnBegin`, `SpawnArgs` for each further piece of the block,
+//! `SpawnFds` and `SpawnGo`, one half-built spawn a connection and at most
+//! `SPAWN_PENDING_MAX` in all. The first is judged from the request's meta
+//! before anything is copied or allocated; every area copy is made before the
+//! state it feeds changes, so a copy that finds the client's lend gone leaves
+//! the table whole. A spawn ends one of four ways, and each releases every
+//! handle it holds, the charge for its record and, for an exec, the signals
+//! it held:
+//!
+//!   - `SpawnGo` makes the process: the handles are the child's;
+//!   - `SpawnGo` fails, or the sequence is misused (`Misuse` below), or a
+//!     copy answers `NoArea`, `PeerClosed` or `Revoked` (answered `EIO`), or
+//!     a bound is passed (`E2BIG`): the spawn is abandoned;
+//!   - the parent dies or its connection's peer is gone: abandoned, answered
+//!     nothing;
+//!   - another `SpawnBegin` finds the cap reached and this spawn the one that
+//!     has waited longest for its next message, by `procd`'s own count of
+//!     spawn messages: abandoned, and the connection's next message of any
+//!     kind answers `EAGAIN` once.
+//!
+//! # Misuse
+//!
+//! Each is answered as `procproto` documents and abandons the half-built
+//! spawn, if there is one:
+//!
+//!   - a second `SpawnBegin` while one is half-built: `EINVAL`, both
+//!     released;
+//!   - `SpawnArgs`, `SpawnFds` or `SpawnGo` with no `SpawnBegin`: `EINVAL`;
+//!   - a `SpawnArgs` whose offset is not the bytes taken, that comes once the
+//!     block is whole or after `SpawnFds`: `EINVAL`;
+//!   - areas that are not the shape of the piece the block needs next:
+//!     `EINVAL`;
+//!   - `SpawnFds` or `SpawnGo` before the block is whole: `EINVAL`;
+//!   - a declared argv and envp count above `ARG_MAX`, a declared length above
+//!     `BLOCK_MAX`, or a parsed block that does not count what was declared:
+//!     `E2BIG`;
+//!   - an fd number repeated, negative or not below `FD_ROOM`: `EBADF`;
+//!   - a carried handle that is not a `PipeInlet`, inlets and numbers that
+//!     disagree in count, or a `SpawnGo` whose inlets and block name
+//!     different numbers: `EINVAL`;
+//!   - any other op while a spawn is half-built: `EINVAL`, not performed.
+//!
+//! # The tree
+//!
+//! A pid is given once the process is made, from a counter that never wraps
+//! (`EAGAIN` at the limit) and never reuses a pid a process or zombie holds.
+//! A process whose parent dies is re-parented to pid 1, and the zombies it
+//! leaves are reaped by `procd`. When pid 1 ends, `ended` says so. An exec
+//! keeps the pid, parent, group and children; the old kernel process is ended
+//! by `procd` and its death is not reported.
+
+import procproto.{ARG_MAX, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
+                  FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_SETPGROUP, FLAG_SETSID, ProcRequest,
+                  Reply, SIGNAL_MAX, SPAWN_PENDING_MAX, WAIT_IGNORED, WNOHANG, parse_block,
+                  piece_len, status_signaled}
+import procserve.host.{ChildSpec, CopyError, Handle, Host}
+import procserve.sigset.{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SigSet}
+import procserve.death.{DeathRecord}
+
+/// The most pids: the counter stops here rather than wrap.
+public static PID_LIMIT: Int = 0x7FFF_FFFF
+
+/// What a request comes to.
+public enum Served {
+    /// Answered: the reply.
+    case Now(reply: Reply),
+    /// Kept: the process holds the obligation, a `Wait`'s; its answer comes
+    /// from `take_answers`.
+    case Held,
+    /// Nothing is answered: a successful exec ended the caller.
+    case Silent,
+}
+
+@synthesize
+extension Served: Equatable {}
+
+/// An answer to a request that was held.
+public struct Delivery {
+    public ticket: Int,
+    public reply: Reply,
+}
+
+@synthesize
+extension Delivery: Equatable {}
+
+/// A process the table holds.
+public struct Proc {
+    public pid: Int,
+    /// The kernel's pid for it; -1 once it has ended.
+    public kpid: Int,
+    public parent: Int,
+    public pgid: Int,
+    public sid: Int,
+    /// The process's own `procproto` connection.
+    public conn: Int,
+    /// Whether the entry is in the table: false once reaped, or if the
+    /// process never started.
+    public live: Bool,
+    public zombie: Bool,
+    public status: UInt32,
+    /// Whether an exec is half-built and signals are held.
+    public holding: Bool,
+    public held: SigSet,
+    /// Signals a full ring has not taken yet.
+    public backlog: SigSet,
+    /// Whether the exec's fence is still to be posted: the ring was full.
+    public fence_due: Bool,
+}
+
+struct HeldWait {
+    ticket: Int,
+    who: Int,
+    options: UInt32,
+}
+
+struct Conn {
+    /// The pid of the process that owns it; 0 for a connection no process
+    /// owns (root's, the terminal's).
+    pid: Int,
+    open: Bool,
+    evicted: Bool,
+    waits: Vector<HeldWait>,
+}
+
+extension Conn: NoCopy {}
+
+/// The half-built spawn of one connection.
+struct Spawn {
+    active: Bool,
+    exe: Handle,
+    ns: Handle,
+    exec: Bool,
+    flags: UInt32,
+    pgroup: Int,
+    blocked: UInt64,
+    ignored: UInt64,
+    umask: UInt32,
+    timer_left: UInt64,
+    timer_interval: UInt64,
+    length: Int,
+    arg_bytes: Int,
+    fd_count: Int,
+    taken: Int,
+    record: Vector<UInt8>,
+    charged: Int,
+    numbers: Vector<Int>,
+    inlets: Vector<Handle>,
+    fds_started: Bool,
+    /// The sequence number of the last spawn message on it.
+    seq: Int,
+}
+
+extension Spawn: NoCopy {}
+
+extension Spawn {
+    static func empty() -> Spawn {
+        let none = Handle(id: -1, inlet: false)
+        Spawn(active: false, exe: none, ns: none, exec: false, flags: 0, pgroup: 0, blocked: 0,
+              ignored: 0, umask: 0, timer_left: 0, timer_interval: 0, length: 0, arg_bytes: 0,
+              fd_count: 0, taken: 0, record: Vector<UInt8>(), charged: 0, numbers: Vector<Int>(),
+              inlets: Vector<Handle>(), fds_started: false, seq: 0)
+    }
+}
+
+struct Group {
+    pgid: Int,
+    sid: Int,
+}
+
+/// A `SpawnBegin`'s fields.
+struct Begin {
+    flags: UInt32,
+    pgroup: Int,
+    blocked: UInt64,
+    ignored: UInt64,
+    umask: UInt32,
+    timer_left: UInt64,
+    timer_interval: UInt64,
+    length: Int,
+    arg_bytes: Int,
+    fd_count: Int,
+}
+
+func refuse(errno: Errno) -> Served {
+    Served.Now(Reply.refused(errno))
+}
+
+/// The process server's state.
+public struct Procd<H: Host> {
+    /// The kernel.
+    public host: H,
+    public procs: Vector<Proc>,
+    conns: Vector<Conn>,
+    spawns: Vector<Spawn>,
+    answers: Vector<Delivery>,
+    next_pid: Int,
+    seq: Int,
+    finished: Bool,
+    finished_status: UInt32,
+}
+
+extension Procd<H: Host>: NoCopy {}
+
+extension Procd<H: Host> {
+    /// A server with no process, over `host`.
+    public static func new(host: H) -> Procd<H> {
+        Procd<H>(host: move host, procs: Vector<Proc>(), conns: Vector<Conn>(),
+                 spawns: Vector<Spawn>(), answers: Vector<Delivery>(), next_pid: 1, seq: 0,
+                 finished: false, finished_status: 0)
+    }
+
+    // -- connections -----------------------------------------------------
+
+    /// A connection no process owns: the one root makes the first program
+    /// through, and the terminal's signals.
+    public func connect_external(&var self) -> Int {
+        self.open_conn(0)
+    }
+
+    /// Opens a connection in the lowest slot no open connection holds, so the
+    /// tables stay as long as the most connections open at once. The host
+    /// serves nothing on a connection once the core has closed it, so a slot
+    /// is never read through a name that meant its earlier use.
+    func open_conn(&var self, pid: Int) -> Int {
+        let fresh = Conn(pid: pid, open: true, evicted: false, waits: Vector<HeldWait>())
+        var i = 0
+        while i < self.conns.len() {
+            if not self.conns[i].open {
+                self.conns[i] = move fresh
+                self.spawns[i] = Spawn.empty()
+                return i
+            }
+            i = i + 1
+        }
+        try! self.conns.push(move fresh)
+        try! self.spawns.push(Spawn.empty())
+        self.conns.len() - 1
+    }
+
+    /// Closes a connection and cuts the one name a row of another table has
+    /// for it: the process it served no longer names the slot, which a new
+    /// connection may take. The other direction needs no cut: a connection
+    /// names its owner by pid, and a pid is never given twice. A held wait
+    /// or a half-built spawn is part of the connection's own row and goes
+    /// with it.
+    func close_conn(&var self, c: Int) {
+        self.abandon(c)
+        self.conns[c].open = false
+        self.conns[c].evicted = false
+        self.conns[c].waits.clear()
+        var i = 0
+        while i < self.procs.len() {
+            if self.procs[i].conn == c { self.procs[i].conn = -1 }
+            i = i + 1
+        }
+    }
+
+    /// The connection's peer is gone: its half-built spawn is abandoned, its
+    /// held waits dropped, and nothing more is served on it.
+    public func disconnect(&var self, conn: Int) {
+        if conn < 0 || conn >= self.conns.len() { return }
+        self.close_conn(conn)
+    }
+
+    /// Whether the connection is open.
+    public func is_open(&self, conn: Int) -> Bool {
+        conn >= 0 && conn < self.conns.len() && self.conns[conn].open
+    }
+
+    /// The answers to requests that were held, in the order they were made.
+    public func take_answers(&var self) -> Vector<Delivery> {
+        let out = self.answers.copy()
+        self.answers.clear()
+        move out
+    }
+
+    // -- queries ---------------------------------------------------------
+
+    /// The status of pid 1's end, once it has ended.
+    public func ended(&self) -> UInt32? {
+        if self.finished { return self.finished_status }
+        return None
+    }
+
+    /// The table's index of the process with this pid, or -1.
+    public func find_pid(&self, pid: Int) -> Int {
+        var i = 0
+        while i < self.procs.len() {
+            if self.procs[i].live && self.procs[i].pid == pid { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /// The table's index of the process with this kernel pid, or -1.
+    public func find_kpid(&self, kpid: Int) -> Int {
+        var i = 0
+        while i < self.procs.len() {
+            if self.procs[i].live && not self.procs[i].zombie && self.procs[i].kpid == kpid {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /// The index of a table row no process holds: the lowest reaped one, else
+    /// a new row, so the table is as long as the most processes there have
+    /// been at once.
+    func proc_slot(&var self) -> Int {
+        var i = 0
+        while i < self.procs.len() {
+            if not self.procs[i].live { return i }
+            i = i + 1
+        }
+        try! self.procs.push(Proc(pid: 0, kpid: -1, parent: 0, pgid: 0, sid: 0, conn: -1,
+                                  live: false, zombie: false, status: 0, holding: false,
+                                  fence_due: false, held: SigSet.empty(),
+                                  backlog: SigSet.empty()))
+        self.procs.len() - 1
+    }
+
+    /// How many rows the process table and the connection table hold: what
+    /// they have grown to, not what is in use.
+    public func table_rows(&self) -> Int {
+        self.procs.len() + self.conns.len()
+    }
+
+    /// The process with this pid, as the table holds it.
+    public func process(&self, pid: Int) -> Proc? {
+        let i = self.find_pid(pid)
+        if i < 0 { return None }
+        return self.procs[i]
+    }
+
+    /// How many processes the table holds, zombies included.
+    public func process_count(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.procs.len() {
+            if self.procs[i].live { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+
+    /// How many half-built spawns there are.
+    public func spawns_pending(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.spawns.len() {
+            if self.spawns[i].active { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+
+    /// Whether the connection has a half-built spawn.
+    public func has_spawn(&self, conn: Int) -> Bool {
+        conn >= 0 && conn < self.spawns.len() && self.spawns[conn].active
+    }
+
+    /// How many waits the connection holds.
+    public func waits_held(&self, conn: Int) -> Int {
+        self.conns[conn].waits.len()
+    }
+
+    // -- the requests ----------------------------------------------------
+
+    /// Serves one request on connection `conn`; `ticket` names its obligation
+    /// and its lent areas to the host. Every handle in `handles` is the
+    /// core's from here on.
+    public func serve(&var self, conn: Int, ticket: Int, req: &ProcRequest, handles: &[Handle],
+                      areas: &Areas) -> Served {
+        if conn < 0 || conn >= self.conns.len() || not self.conns[conn].open {
+            self.release_slice(&handles)
+            return refuse(Errno.ESRCH)
+        }
+        if self.conns[conn].evicted {
+            self.conns[conn].evicted = false
+            self.release_slice(&handles)
+            return refuse(Errno.EAGAIN)
+        }
+        match req {
+            case SpawnBegin(flags, pgroup, blocked, ignored, umask, timer_left, timer_interval,
+                            length, arg_bytes, fd_count) -> {
+                self.seq = self.seq + 1
+                let begin = Begin(flags: flags, pgroup: pgroup, blocked: blocked, ignored: ignored,
+                                  umask: umask, timer_left: timer_left,
+                                  timer_interval: timer_interval, length: length,
+                                  arg_bytes: arg_bytes, fd_count: fd_count)
+                return self.spawn_begin(conn, ticket, &begin, &handles, &areas)
+            },
+            case SpawnArgs(offset) -> {
+                self.seq = self.seq + 1
+                self.release_slice(&handles)
+                return self.spawn_args(conn, ticket, offset, &areas)
+            },
+            case SpawnFds(count, numbers) -> {
+                self.seq = self.seq + 1
+                return self.spawn_fds(conn, count, &numbers, &handles)
+            },
+            case SpawnGo(pending) -> {
+                self.seq = self.seq + 1
+                self.release_slice(&handles)
+                return self.spawn_go(conn, pending)
+            },
+            case _ -> {},
+        }
+        // Every other op: a half-built spawn is misuse, and handles are not
+        // expected.
+        self.release_slice(&handles)
+        if self.spawns[conn].active {
+            self.abandon(conn)
+            return refuse(Errno.EINVAL)
+        }
+        match req {
+            case Wait(who, options) -> return self.wait_op(conn, ticket, who, options),
+            case Kill(pid, signal) -> return self.kill_op(conn, pid, signal),
+            case SetPgid(pid, pgid) -> return self.set_pgid(conn, pid, pgid),
+            case SetSid -> return self.set_sid(conn),
+            case GetPgid(pid) -> return self.get_pgid(conn, pid),
+            case _ -> return refuse(Errno.EINVAL),
+        }
+    }
+
+    /// A message that did not decode: it is an op that is none, so a half-built
+    /// spawn on the connection is released, and the answer is `EINVAL`.
+    public func malformed(&var self, conn: Int, handles: &[Handle]) -> Served {
+        if conn < 0 || conn >= self.conns.len() || not self.conns[conn].open {
+            self.release_slice(&handles)
+            return refuse(Errno.ESRCH)
+        }
+        if self.conns[conn].evicted {
+            self.conns[conn].evicted = false
+            self.release_slice(&handles)
+            return refuse(Errno.EAGAIN)
+        }
+        self.release_slice(&handles)
+        self.abandon(conn)
+        return refuse(Errno.EINVAL)
+    }
+
+    func release_slice(&var self, handles: &[Handle]) {
+        var i = 0
+        while i < handles.len() {
+            self.host.release(handles[i])
+            i = i + 1
+        }
+    }
+
+    // -- the spawn ---------------------------------------------------------
+
+    /// Releases a half-built spawn: its handles, the charge for its record,
+    /// and the signals an exec held.
+    func abandon(&var self, c: Int) {
+        if not self.spawns[c].active { return }
+        self.host.release(self.spawns[c].exe)
+        self.host.release(self.spawns[c].ns)
+        var i = 0
+        while i < self.spawns[c].inlets.len() {
+            self.host.release(self.spawns[c].inlets[i])
+            i = i + 1
+        }
+        if self.spawns[c].exec {
+            let idx = self.find_pid(self.conns[c].pid)
+            if idx >= 0 { self.end_hold(idx) }
+        }
+        self.host.credit(self.spawns[c].charged)
+        self.spawns[c] = Spawn.empty()
+    }
+
+    /// Ends a spawn whose handles the child now holds.
+    func finish_spawn(&var self, c: Int) {
+        self.host.credit(self.spawns[c].charged)
+        self.spawns[c] = Spawn.empty()
+    }
+
+    /// An exec's signals stop being held: those held are posted, to the old
+    /// pipe if the exec failed or was abandoned, to the new one once it has
+    /// started.
+    func end_hold(&var self, idx: Int) {
+        self.procs[idx].holding = false
+        self.procs[idx].fence_due = false
+        if self.procs[idx].zombie || not self.procs[idx].live {
+            self.procs[idx].held.clear()
+            return
+        }
+        while let signal = self.procs[idx].held.first() {
+            let sender = self.procs[idx].held.sender(signal)
+            self.procs[idx].held.remove(signal)
+            self.deliver(idx, signal, sender)
+        }
+    }
+
+    func spawn_begin(&var self, c: Int, ticket: Int, b: &Begin, handles: &[Handle],
+                     areas: &Areas) -> Served {
+        if self.spawns[c].active {
+            self.release_slice(&handles)
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        if handles.len() != BEGIN_HANDLES || not handles[0].inlet || not handles[1].inlet {
+            self.release_slice(&handles)
+            return refuse(Errno.EINVAL)
+        }
+        let exec = (b.flags & FLAG_EXEC) != 0
+        let known = FLAG_EXEC | FLAG_SETPGROUP | FLAG_SETSID
+        if (b.flags & ~known) != 0 || (exec && (b.flags & (FLAG_SETPGROUP | FLAG_SETSID)) != 0) {
+            self.release_slice(&handles)
+            return refuse(Errno.EINVAL)
+        }
+        let owner = self.find_pid(self.conns[c].pid)
+        if exec && (self.conns[c].pid == 0 || owner < 0 || self.procs[owner].zombie) {
+            self.release_slice(&handles)
+            return refuse(Errno.EINVAL)
+        }
+        // The shape of the request, from its meta alone.
+        if b.length < BLOCK_HEADER_BYTES + 1 || b.arg_bytes < 0 || b.fd_count < 0 {
+            self.release_slice(&handles)
+            return refuse(Errno.EINVAL)
+        }
+        if not areas.is_piece(piece_len(b.length, 0)) {
+            self.release_slice(&handles)
+            return refuse(Errno.EINVAL)
+        }
+        if b.arg_bytes > ARG_MAX || b.length > BLOCK_MAX {
+            self.release_slice(&handles)
+            return refuse(Errno.E2BIG)
+        }
+        if b.fd_count > FD_ROOM {
+            self.release_slice(&handles)
+            return refuse(Errno.EBADF)
+        }
+        if b.fd_count * FD_RECORD_BYTES > b.length {
+            self.release_slice(&handles)
+            return refuse(Errno.EINVAL)
+        }
+        if not exec {
+            let parent = self.parent_of_conn(c)
+            let _ = try self.resolve_group(parent, b.flags, b.pgroup, 0) catch {
+                self.release_slice(&handles)
+                return refuse(error)
+            }
+        }
+        // A newcomer that finds the cap reached takes the place of the spawn
+        // that has waited longest, before anything is charged for it.
+        self.evict_if_full(c)
+        // Copy before commit: nothing of the new spawn is installed until
+        // its piece is in hand.
+        let piece = piece_len(b.length, 0)
+        try self.host.charge(b.length) catch {
+            self.release_slice(&handles)
+            return refuse(error)
+        }
+        var record = Vector<UInt8>()
+        try self.copy_piece(ticket, &areas, piece, &var record) catch {
+            self.host.credit(b.length)
+            self.release_slice(&handles)
+            return refuse(error)
+        }
+        if exec {
+            // Signals are held from here: those a full ring kept join the
+            // held set, and a fence goes behind any already in the ring. A
+            // ring with no room for the fence takes it when it has room.
+            self.procs[owner].holding = true
+            self.procs[owner].held = self.procs[owner].backlog
+            self.procs[owner].backlog.clear()
+            self.procs[owner].fence_due = not self.host.post_fence(self.procs[owner].kpid)
+        }
+        self.spawns[c] = Spawn(active: true, exe: handles[0], ns: handles[1], exec: exec,
+                               flags: b.flags, pgroup: b.pgroup, blocked: b.blocked,
+                               ignored: b.ignored, umask: b.umask, timer_left: b.timer_left,
+                               timer_interval: b.timer_interval, length: b.length,
+                               arg_bytes: b.arg_bytes, fd_count: b.fd_count, taken: piece,
+                               record: move record, charged: b.length,
+                               numbers: Vector<Int>(), inlets: Vector<Handle>(),
+                               fds_started: false, seq: self.seq)
+        refuse_ok()
+    }
+
+    /// Abandons the half-built spawn that has waited longest for its next
+    /// message when the cap is reached.
+    func evict_if_full(&var self, keep: Int) {
+        if self.spawns_pending() < SPAWN_PENDING_MAX { return }
+        var oldest = -1
+        var i = 0
+        while i < self.spawns.len() {
+            if self.spawns[i].active && i != keep {
+                if oldest < 0 || self.spawns[i].seq < self.spawns[oldest].seq { oldest = i }
+            }
+            i = i + 1
+        }
+        if oldest >= 0 {
+            self.abandon(oldest)
+            self.conns[oldest].evicted = true
+        }
+    }
+
+    /// Copies a piece of `piece` bytes from the request's areas and appends
+    /// it to `out`. A copy that finds nothing to copy is `EIO`.
+    func copy_piece(&var self, ticket: Int, areas: &Areas, piece: Int,
+                    out: &var Vector<UInt8>) -> Result<Void, Errno> {
+        var tmp: [UInt8; 8192] = [0; 8192]
+        try self.host.copy_area(ticket, 0, &var tmp[0..areas.len0]) catch {
+            return Errno.EIO
+        }
+        if areas.count == 2 {
+            try self.host.copy_area(ticket, 1, &var tmp[areas.len0..areas.len0 + areas.len1]) catch {
+                return Errno.EIO
+            }
+        }
+        try out.append(&tmp[0..piece]) catch {
+            return Errno.ENOMEM
+        }
+        return
+    }
+
+    func spawn_args(&var self, c: Int, ticket: Int, offset: Int, areas: &Areas) -> Served {
+        if not self.spawns[c].active { return refuse(Errno.EINVAL) }
+        let s = self.spawns[c].taken
+        let length = self.spawns[c].length
+        if self.spawns[c].fds_started || s >= length || offset != s {
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        let piece = piece_len(length, s)
+        if not areas.is_piece(piece) {
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        // Into a scratch first: the record changes only once both areas are
+        // copied.
+        var scratch = Vector<UInt8>()
+        try self.copy_piece(ticket, &areas, piece, &var scratch) catch {
+            self.abandon(c)
+            return refuse(error)
+        }
+        try self.spawns[c].record.append(&scratch) catch {
+            self.abandon(c)
+            return refuse(Errno.ENOMEM)
+        }
+        self.spawns[c].taken = s + piece
+        self.spawns[c].seq = self.seq
+        refuse_ok()
+    }
+
+    func spawn_fds(&var self, c: Int, count: Int, numbers: &[Int; 4], handles: &[Handle]) -> Served {
+        if not self.spawns[c].active {
+            self.release_slice(&handles)
+            return refuse(Errno.EINVAL)
+        }
+        if self.spawns[c].taken < self.spawns[c].length {
+            self.release_slice(&handles)
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        if handles.len() != count || self.spawns[c].numbers.len() + count > self.spawns[c].fd_count {
+            self.release_slice(&handles)
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        var i = 0
+        while i < count {
+            if not handles[i].inlet {
+                self.release_slice(&handles)
+                self.abandon(c)
+                return refuse(Errno.EINVAL)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < count {
+            let n = numbers[i]
+            var bad = n < 0 || n >= FD_ROOM
+            var j = 0
+            while j < self.spawns[c].numbers.len() {
+                if self.spawns[c].numbers[j] == n { bad = true }
+                j = j + 1
+            }
+            j = 0
+            while j < i {
+                if numbers[j] == n { bad = true }
+                j = j + 1
+            }
+            if bad {
+                self.release_slice(&handles)
+                self.abandon(c)
+                return refuse(Errno.EBADF)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < count {
+            try! self.spawns[c].numbers.push(numbers[i])
+            try! self.spawns[c].inlets.push(handles[i])
+            i = i + 1
+        }
+        self.spawns[c].fds_started = true
+        self.spawns[c].seq = self.seq
+        refuse_ok()
+    }
+
+    func spawn_go(&var self, c: Int, pending: UInt64) -> Served {
+        if not self.spawns[c].active { return refuse(Errno.EINVAL) }
+        if self.spawns[c].taken < self.spawns[c].length {
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        let info = try parse_block(&self.spawns[c].record) catch {
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        if info.arg_bytes != self.spawns[c].arg_bytes || info.fd_count() != self.spawns[c].fd_count {
+            self.abandon(c)
+            return refuse(Errno.E2BIG)
+        }
+        if self.spawns[c].numbers.len() != info.fd_count() {
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        var i = 0
+        while i < info.fd_count() {
+            var known = false
+            var j = 0
+            while j < self.spawns[c].numbers.len() {
+                if self.spawns[c].numbers[j] == info.numbers[i] { known = true }
+                j = j + 1
+            }
+            j = 0
+            while j < i {
+                if info.numbers[j] == info.numbers[i] { known = false }
+                j = j + 1
+            }
+            if not known {
+                self.abandon(c)
+                return refuse(Errno.EINVAL)
+            }
+            i = i + 1
+        }
+        let exec = self.spawns[c].exec
+        var caller = -1
+        if exec {
+            caller = self.find_pid(self.conns[c].pid)
+            if caller < 0 || self.procs[caller].zombie {
+                self.abandon(c)
+                return refuse(Errno.ESRCH)
+            }
+        }
+        var pid = self.next_pid
+        var parent = 0
+        var group = Group(pgid: 0, sid: 0)
+        if exec {
+            pid = self.procs[caller].pid
+            parent = self.procs[caller].parent
+            group = Group(pgid: self.procs[caller].pgid, sid: self.procs[caller].sid)
+        } else {
+            if pid >= PID_LIMIT {
+                self.abandon(c)
+                return refuse(Errno.EAGAIN)
+            }
+            parent = self.parent_of_conn(c)
+            group = try self.resolve_group(parent, self.spawns[c].flags, self.spawns[c].pgroup, pid) catch {
+                self.abandon(c)
+                return refuse(error)
+            }
+        }
+        let conn = self.open_conn(pid)
+        let spec = ChildSpec(pid: pid, parent: parent, exec: exec, conn: conn,
+                             executable: self.spawns[c].exe, namespace: self.spawns[c].ns,
+                             numbers: self.spawns[c].numbers.copy(),
+                             inlets: self.spawns[c].inlets.copy(),
+                             block: self.spawns[c].record.copy(), pgid: group.pgid, sid: group.sid,
+                             blocked: self.spawns[c].blocked, ignored: self.spawns[c].ignored,
+                             umask: self.spawns[c].umask, timer_left: self.spawns[c].timer_left,
+                             timer_interval: self.spawns[c].timer_interval,
+                             pending: if exec { pending } else { 0 })
+        let kpid = try self.host.create(&spec) catch {
+            self.close_conn(conn)
+            self.abandon(c)
+            return refuse(error)
+        }
+        // The handles are the child's now.
+        self.finish_spawn(c)
+        if not exec {
+            let idx = self.proc_slot()
+            self.procs[idx] = Proc(pid: pid, kpid: kpid, parent: parent, pgid: group.pgid,
+                                   sid: group.sid, conn: conn, live: true, zombie: false,
+                                   status: 0, holding: false, fence_due: false,
+                                   held: SigSet.empty(), backlog: SigSet.empty())
+            try self.host.start(kpid) catch {
+                self.host.kill(kpid, SIGKILL)
+                self.procs[idx].live = false
+                self.procs[idx].kpid = -1
+                self.close_conn(conn)
+                return refuse(error)
+            }
+            self.next_pid = pid + 1
+            return Served.Now(Reply.with_id(pid))
+        }
+        // An exec: the old image ends by `procd`'s hand, then the new one
+        // starts under the old pid.
+        let old_kpid = self.procs[caller].kpid
+        self.host.kill(old_kpid, SIGKILL)
+        self.close_conn(c)
+        self.procs[caller].kpid = kpid
+        self.procs[caller].conn = conn
+        try self.host.start(kpid) catch {
+            self.host.kill(kpid, SIGKILL)
+            self.end_hold(caller)
+            self.end_process(caller, status_signaled(SIGKILL as UInt32))
+            return Served.Silent
+        }
+        self.end_hold(caller)
+        Served.Silent
+    }
+
+    /// The pid that owns a connection and is a parent to what it spawns: the
+    /// owner, or pid 1 for a connection no process owns, or none.
+    func parent_of_conn(&self, c: Int) -> Int {
+        let owner = self.conns[c].pid
+        if owner != 0 { return owner }
+        let first = self.find_pid(1)
+        if first >= 0 && not self.procs[first].zombie { return 1 }
+        return 0
+    }
+
+    /// The group and session a child of `parent` has, from a spawn's flags.
+    func resolve_group(&self, parent: Int, flags: UInt32, pgroup: Int, pid: Int) -> Result<Group, Errno> {
+        let p = self.find_pid(parent)
+        if p < 0 {
+            if (flags & FLAG_SETPGROUP) != 0 && pgroup != 0 { return Errno.EPERM }
+            return Group(pgid: pid, sid: pid)
+        }
+        if (flags & FLAG_SETSID) != 0 { return Group(pgid: pid, sid: pid) }
+        if (flags & FLAG_SETPGROUP) != 0 {
+            if pgroup < 0 { return Errno.EINVAL }
+            if pgroup == 0 { return Group(pgid: pid, sid: self.procs[p].sid) }
+            if not self.group_in_session(pgroup, self.procs[p].sid) { return Errno.EPERM }
+            return Group(pgid: pgroup, sid: self.procs[p].sid)
+        }
+        return Group(pgid: self.procs[p].pgid, sid: self.procs[p].sid)
+    }
+
+    func group_in_session(&self, pgid: Int, sid: Int) -> Bool {
+        var i = 0
+        while i < self.procs.len() {
+            if self.procs[i].live && self.procs[i].pgid == pgid && self.procs[i].sid == sid {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    // -- wait ----------------------------------------------------------------
+
+    func wait_matches(&self, i: Int, caller: Int, who: Int) -> Bool {
+        if who > 0 { return self.procs[i].pid == who }
+        if who == -1 { return true }
+        if who == 0 {
+            let me = self.find_pid(caller)
+            return me >= 0 && self.procs[i].pgid == self.procs[me].pgid
+        }
+        return self.procs[i].pgid == -who
+    }
+
+    /// The answer to a wait, or `None` when it must be held.
+    func try_wait(&var self, caller: Int, who: Int, options: UInt32) -> Reply? {
+        var found = -1
+        var any = false
+        var i = 0
+        while i < self.procs.len() {
+            if self.procs[i].live && self.procs[i].parent == caller && self.wait_matches(i, caller, who) {
+                any = true
+                if self.procs[i].zombie && found < 0 { found = i }
+            }
+            i = i + 1
+        }
+        if found >= 0 {
+            self.procs[found].live = false
+            return Reply.waited(self.procs[found].pid, self.procs[found].status)
+        }
+        if not any { return Reply.refused(Errno.ECHILD) }
+        if (options & WNOHANG) != 0 { return Reply.waited(0, 0) }
+        return None
+    }
+
+    func wait_op(&var self, c: Int, ticket: Int, who: Int, options: UInt32) -> Served {
+        if (options & ~(WNOHANG | WAIT_IGNORED)) != 0 { return refuse(Errno.EINVAL) }
+        let caller = self.conns[c].pid
+        if caller == 0 { return refuse(Errno.ECHILD) }
+        match self.try_wait(caller, who, options) {
+            case Some(reply) -> return Served.Now(reply),
+            case None -> {},
+        }
+        try! self.conns[c].waits.push(HeldWait(ticket: ticket, who: who, options: options))
+        Served.Held
+    }
+
+    /// Answers every held wait that a death or a reap has settled.
+    func settle_waits(&var self) {
+        var c = 0
+        while c < self.conns.len() {
+            if self.conns[c].open && self.conns[c].waits.len() > 0 {
+                var keep = Vector<HeldWait>()
+                let n = self.conns[c].waits.len()
+                var i = 0
+                while i < n {
+                    let w = self.conns[c].waits[i]
+                    match self.try_wait(self.conns[c].pid, w.who, w.options) {
+                        case Some(reply) -> try! self.answers.push(Delivery(ticket: w.ticket, reply: reply)),
+                        case None -> try! keep.push(w),
+                    }
+                    i = i + 1
+                }
+                self.conns[c].waits = move keep
+            }
+            c = c + 1
+        }
+    }
+
+    // -- signals -------------------------------------------------------------
+
+    func kill_op(&var self, c: Int, pid: Int, signal: Int) -> Served {
+        if signal < 0 || signal > SIGNAL_MAX { return refuse(Errno.EINVAL) }
+        if signal == SIGCONT || signal == SIGSTOP || signal == SIGTSTP { return refuse(Errno.EINVAL) }
+        let sender = self.conns[c].pid
+        let me = self.find_pid(sender)
+        if pid == 0 && me < 0 { return refuse(Errno.EINVAL) }
+        var targets = Vector<Int>()
+        var i = 0
+        while i < self.procs.len() {
+            if self.procs[i].live {
+                var hit = false
+                if pid > 0 { hit = self.procs[i].pid == pid }
+                if pid == 0 { hit = self.procs[i].pgid == self.procs[me].pgid }
+                if pid == -1 { hit = self.procs[i].pid != sender && self.procs[i].pid != 1 }
+                if pid < -1 { hit = self.procs[i].pgid == -pid }
+                if hit { try! targets.push(i) }
+            }
+            i = i + 1
+        }
+        if targets.len() == 0 { return refuse(Errno.ESRCH) }
+        if signal == 0 { return refuse_ok() }
+        i = 0
+        while i < targets.len() {
+            let t = targets[i]
+            if not self.procs[t].zombie {
+                if signal == SIGKILL {
+                    self.host.kill(self.procs[t].kpid, SIGKILL)
+                } else {
+                    self.deliver(t, signal, sender)
+                }
+            }
+            i = i + 1
+        }
+        refuse_ok()
+    }
+
+    /// Posts `signal` to the process at table index `idx`: held across an
+    /// exec, kept as a pending bit while the ring is full, else posted.
+    func deliver(&var self, idx: Int, signal: Int, sender: Int) {
+        if not self.procs[idx].live || self.procs[idx].zombie { return }
+        if self.procs[idx].holding {
+            self.procs[idx].held.add(signal, sender)
+            return
+        }
+        if self.procs[idx].backlog.has(signal) {
+            self.procs[idx].backlog.add(signal, sender)
+            return
+        }
+        if not self.host.post_signal(self.procs[idx].kpid, signal, sender) {
+            self.procs[idx].backlog.add(signal, sender)
+        }
+    }
+
+    /// The process's signal pipe has room again: the signals a full ring
+    /// kept as pending bits are posted, lowest first, until it fills.
+    public func ring_has_room(&var self, kpid: Int) {
+        let idx = self.find_kpid(kpid)
+        if idx < 0 { return }
+        if self.procs[idx].holding {
+            if self.procs[idx].fence_due && self.host.post_fence(kpid) {
+                self.procs[idx].fence_due = false
+            }
+            return
+        }
+        while let signal = self.procs[idx].backlog.first() {
+            let sender = self.procs[idx].backlog.sender(signal)
+            if not self.host.post_signal(kpid, signal, sender) { return }
+            self.procs[idx].backlog.remove(signal)
+        }
+    }
+
+    // -- groups and sessions -------------------------------------------------
+
+    func set_pgid(&var self, c: Int, pid: Int, pgid: Int) -> Served {
+        let me = self.find_pid(self.conns[c].pid)
+        if me < 0 { return refuse(Errno.EINVAL) }
+        var target = me
+        if pid != 0 { target = self.find_pid(pid) }
+        if target < 0 || (target != me && self.procs[target].parent != self.procs[me].pid) {
+            return refuse(Errno.ESRCH)
+        }
+        if pgid < 0 { return refuse(Errno.EINVAL) }
+        if self.procs[target].zombie { return refuse(Errno.ESRCH) }
+        if self.procs[target].sid != self.procs[me].sid { return refuse(Errno.EPERM) }
+        if self.procs[target].sid == self.procs[target].pid { return refuse(Errno.EPERM) }
+        var group = pgid
+        if group == 0 { group = self.procs[target].pid }
+        if group != self.procs[target].pid && not self.group_in_session(group, self.procs[target].sid) {
+            return refuse(Errno.EPERM)
+        }
+        self.procs[target].pgid = group
+        refuse_ok()
+    }
+
+    func set_sid(&var self, c: Int) -> Served {
+        let me = self.find_pid(self.conns[c].pid)
+        if me < 0 { return refuse(Errno.EINVAL) }
+        if self.procs[me].pgid == self.procs[me].pid { return refuse(Errno.EPERM) }
+        self.procs[me].sid = self.procs[me].pid
+        self.procs[me].pgid = self.procs[me].pid
+        Served.Now(Reply.with_id(self.procs[me].pid))
+    }
+
+    func get_pgid(&self, c: Int, pid: Int) -> Served {
+        var target = pid
+        if pid == 0 { target = self.conns[c].pid }
+        let idx = self.find_pid(target)
+        if target == 0 || idx < 0 { return refuse(Errno.ESRCH) }
+        Served.Now(Reply.with_id(self.procs[idx].pgid))
+    }
+
+    // -- ends ----------------------------------------------------------------
+
+    /// A process ended, as the kernel says. A kernel pid the table does not
+    /// know, such as the old image of an exec, is ignored: that death is not
+    /// reported.
+    public func died(&var self, kpid: Int, death: &DeathRecord) {
+        let idx = self.find_kpid(kpid)
+        if idx < 0 { return }
+        self.end_process(idx, death.status_word())
+    }
+
+    func end_process(&var self, idx: Int, status: UInt32) {
+        let pid = self.procs[idx].pid
+        let parent = self.procs[idx].parent
+        self.procs[idx].zombie = true
+        self.procs[idx].status = status
+        self.procs[idx].kpid = -1
+        self.procs[idx].holding = false
+        self.procs[idx].held.clear()
+        self.procs[idx].backlog.clear()
+        if self.procs[idx].conn >= 0 { self.close_conn(self.procs[idx].conn) }
+        // Children: zombies are reaped here, the rest go to pid 1.
+        var j = 0
+        while j < self.procs.len() {
+            if self.procs[j].live && self.procs[j].parent == pid && j != idx {
+                if self.procs[j].zombie {
+                    self.procs[j].live = false
+                } else if pid == 1 {
+                    self.procs[j].parent = 0
+                } else {
+                    self.procs[j].parent = 1
+                }
+            }
+            j = j + 1
+        }
+        if pid == 1 {
+            self.finished = true
+            self.finished_status = status
+        }
+        let p = self.find_pid(parent)
+        if parent == 0 || p < 0 {
+            self.procs[idx].live = false
+        } else {
+            self.deliver(p, SIGCHLD, pid)
+        }
+        self.settle_waits()
+    }
+}
+
+func refuse_ok() -> Served {
+    Served.Now(Reply.ok())
+}

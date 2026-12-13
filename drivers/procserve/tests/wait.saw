@@ -1,0 +1,230 @@
+// Wait: matching by pid, group and any, zombies, held waits and their
+// answers, WNOHANG, orphans re-parented to pid 1, and pid 1's end.
+
+import procproto.{Errno, FLAG_SETPGROUP, ProcRequest, Reply, WNOHANG, status_exited,
+                  status_signaled}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Delivery, Served}
+import procserve.death.{DeathRecord}
+import procserve.fake.{Event}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func call_as(r: &var Rig, pid: Int, req: ProcRequest) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, req)
+}
+
+func wait_as(r: &var Rig, pid: Int, who: Int, options: UInt32) -> Served {
+    call_as(&var r, pid, ProcRequest.Wait(who, options))
+}
+
+func is_held(s: &Served) -> Bool {
+    match s {
+        case Held -> true,
+        case _ -> false,
+    }
+}
+
+func a_process_with_no_children_waits_for_nothing() {
+    var r = Rig.new()
+    let a = r.boot()
+    let w = wait_as(&var r, a, -1, 0)
+    check(r.errno(&w) == Errno.ECHILD, "ECHILD")
+    let h = wait_as(&var r, a, -1, WNOHANG)
+    check(r.errno(&h) == Errno.ECHILD, "ECHILD even with WNOHANG")
+    let outside = r.external()
+    let o = r.call(outside, ProcRequest.Wait(-1, 0))
+    check(r.errno(&o) == Errno.ECHILD, "a connection no process owns has no children")
+}
+
+func a_zombie_is_waited_for_once() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let live = wait_as(&var r, a, b, WNOHANG)
+    check(r.reply(&live) == Reply.waited(0, 0), "WNOHANG with a child still running answers 0")
+    r.exit(b, 5)
+    check(r.core.process(b)!.zombie, "a zombie")
+    let w = wait_as(&var r, a, b, 0)
+    check(r.reply(&w) == Reply.waited(b, status_exited(5)), "its pid and status")
+    check(r.core.process(b) == None, "it is reaped")
+    let again = wait_as(&var r, a, b, 0)
+    check(r.errno(&again) == Errno.ECHILD, "waited for once")
+    check(r.core.process_count() == 1, "gone from the table")
+}
+
+func a_held_wait_is_answered_at_the_childs_death() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let w = wait_as(&var r, a, -1, 0)
+    check(is_held(&w), "held")
+    let ticket = r.tickets
+    check(r.core.waits_held(r.conn_of(a)) == 1, "one held")
+    check(r.core.take_answers().len() == 0, "nothing yet")
+    r.exit(b, 2)
+    let answers = r.core.take_answers()
+    check(answers.len() == 1, "one answer")
+    check(answers[0].ticket == ticket && answers[0].reply == Reply.waited(b, status_exited(2)), "to that ticket")
+    check(r.core.waits_held(r.conn_of(a)) == 0, "none held")
+    check(r.core.process(b) == None, "and the child is reaped")
+}
+
+func wait_matches_by_pid_group_and_any() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    // b and c in a group of their own, d in pid 1's.
+    var plan = Plan.minimal()
+    let b = r.spawn_pid(ca, &plan)
+    let c = r.spawn_pid(ca, &plan)
+    let d = r.spawn_pid(ca, &plan)
+    let move_b = r.call(r.conn_of(b), ProcRequest.SetPgid(0, 0))
+    check(r.is_ok(&move_b), "b leads a group")
+    let move_c = r.call(ca, ProcRequest.SetPgid(c, b))
+    check(r.is_ok(&move_c), "c joins it")
+    r.exit(c, 3)
+    // A specific pid not yet ended is held; the group's other process has.
+    let by_pid = wait_as(&var r, a, d, 0)
+    check(is_held(&by_pid), "waiting for d")
+    let by_group = wait_as(&var r, a, -b, 0)
+    check(r.reply(&by_group) == Reply.waited(c, status_exited(3)), "waiting for b's group finds c")
+    let own_group = wait_as(&var r, a, 0, WNOHANG)
+    check(r.reply(&own_group) == Reply.waited(0, 0), "waiting for a's own group: d is not over")
+    r.exit(d, 4)
+    let answers = r.core.take_answers()
+    check(answers.len() == 1 && answers[0].reply == Reply.waited(d, status_exited(4)), "d answers the held wait")
+    let own_after = wait_as(&var r, a, 0, WNOHANG)
+    check(r.errno(&own_after) == Errno.ECHILD, "no child of a's own group remains")
+    let any = wait_as(&var r, a, -1, WNOHANG)
+    check(r.reply(&any) == Reply.waited(0, 0), "b is still running")
+    let gone = wait_as(&var r, a, c, 0)
+    check(r.errno(&gone) == Errno.ECHILD, "c was waited for already")
+    let stranger = wait_as(&var r, a, 99, 0)
+    check(r.errno(&stranger) == Errno.ECHILD, "a pid that is not a child")
+}
+
+func held_waits_are_answered_in_order_and_a_reaped_child_is_echild() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let first = wait_as(&var r, a, -1, 0)
+    check(is_held(&first), "any, held")
+    let t1 = r.tickets
+    let second = wait_as(&var r, a, b, 0)
+    check(is_held(&second), "b, held")
+    let t2 = r.tickets
+    r.exit(b, 6)
+    let answers = r.core.take_answers()
+    check(answers.len() == 2, "two answers")
+    check(answers[0].ticket == t1 && answers[0].reply == Reply.waited(b, status_exited(6)), "the first held gets the child")
+    check(answers[1].ticket == t2 && answers[1].reply == Reply.refused(Errno.ECHILD), "the second has no child left")
+}
+
+func options_are_checked() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let bad = wait_as(&var r, a, b, 0x100)
+    check(r.errno(&bad) == Errno.EINVAL, "an option nobody defines")
+    let ok = wait_as(&var r, a, b, WNOHANG | 2)
+    check(r.reply(&ok) == Reply.waited(0, 0), "WUNTRACED is accepted and ignored")
+}
+
+func a_dying_parent_hands_its_children_to_pid_one_and_procd_reaps_the_zombies() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    let d = r.child_of(b)
+    r.exit(d, 1)
+    check(r.core.process(d)!.zombie, "d is a zombie of b's")
+    r.exit(b, 0)
+    check(r.core.process(c)!.parent == 1, "c is re-parented to pid 1")
+    check(r.core.process(d) == None, "d, a zombie no one can wait for, is reaped by procd")
+    check(r.core.process(b)!.zombie && r.core.process(b)!.parent == 1, "b is pid 1's zombie")
+    r.exit(c, 9)
+    let w1 = wait_as(&var r, a, -1, 0)
+    check(r.reply(&w1) == Reply.waited(b, status_exited(0)), "pid 1 waits for b")
+    let w2 = wait_as(&var r, a, -1, 0)
+    check(r.reply(&w2) == Reply.waited(c, status_exited(9)), "and for the orphan c")
+    check(r.core.process_count() == 1, "only pid 1 is left")
+}
+
+func an_orphan_that_dies_later_signals_pid_one() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    r.exit(b, 0)
+    let before = r.core.host.posts(r.kpid_of(a), 17)
+    r.exit(c, 0)
+    check(r.core.host.posts(r.kpid_of(a), 17) == before + 1, "SIGCHLD goes to pid 1")
+}
+
+func a_childs_death_posts_sigchld_to_its_parent_only() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    r.exit(c, 0)
+    check(r.core.host.posts(r.kpid_of(b), 17) == 1, "to b")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 0, "not to a")
+    check(r.core.host.position(Event.Posted(r.kpid_of(b), 17, c)) >= 0, "from c")
+}
+
+func pid_one_ending_ends_procd_with_its_status() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(r.core.ended() == None, "running")
+    r.exit(a, 3)
+    check(r.core.ended() == status_exited(3), "pid 1's status")
+    check(r.core.process(a) == None, "no one waits for pid 1: it is reaped")
+    check(r.core.process(b)!.parent == 0, "its children have no parent")
+}
+
+func a_held_wait_of_a_process_that_dies_is_dropped() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    let w = wait_as(&var r, b, c, 0)
+    check(is_held(&w), "b waits for c")
+    r.exit(b, 0)
+    r.exit(c, 0)
+    check(r.core.take_answers().len() == 0, "an answer for a process that is gone is not made")
+}
+
+func a_kill_by_a_signal_is_read_as_a_signal_status() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let k = call_as(&var r, a, ProcRequest.Kill(b, 9))
+    check(r.is_ok(&k), "SIGKILL")
+    check(r.core.host.kills(r.kpid_of(b)) == 1, "is ProcessOp.Kill")
+    r.end(b, DeathRecord.killed(9))
+    let w = wait_as(&var r, a, b, 0)
+    check(r.reply(&w) == Reply.waited(b, status_signaled(9)), "killed by 9")
+}
+
+func main() {
+    a_process_with_no_children_waits_for_nothing()
+    a_zombie_is_waited_for_once()
+    a_held_wait_is_answered_at_the_childs_death()
+    wait_matches_by_pid_group_and_any()
+    held_waits_are_answered_in_order_and_a_reaped_child_is_echild()
+    options_are_checked()
+    a_dying_parent_hands_its_children_to_pid_one_and_procd_reaps_the_zombies()
+    an_orphan_that_dies_later_signals_pid_one()
+    a_childs_death_posts_sigchld_to_its_parent_only()
+    pid_one_ending_ends_procd_with_its_status()
+    a_held_wait_of_a_process_that_dies_is_dropped()
+    a_kill_by_a_signal_is_read_as_a_signal_status()
+}
