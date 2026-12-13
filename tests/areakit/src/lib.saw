@@ -1,0 +1,1364 @@
+//! Message areas on two cores and on the boards that have one child region
+//! (spec §2.1): the rounds of the cases that serve a request from root and
+//! lend it from one child.
+//!
+//! Root is the server and one child is the client, so a board with a single
+//! child region runs them. The child is `child-area-core`, whose build input
+//! `areacase` says what it lends and what it does; each root package calls
+//! one round from its `_start`. Everything is raw words, because the records
+//! are words this program lays out and the typed tier does not yet lend an
+//! area.
+//!
+//! The cases, by the child's `areacase`:
+//!
+//!   1  `serve`: a call lending a `Read` and a `Write` area, over memory the
+//!      launcher allocated, aligned
+//!   2  `serve`: the same at odd addresses and lengths
+//!   3  `serve`: a `Read` area over the child's read-only data, which a board
+//!      that uses its image in place keeps in flash, at an odd address
+//!   4  `serve`: both of the first two over the launcher's pool, which on a
+//!      board with PSRAM lies there
+//!   5  `gone`: the client's memory goes under an area, two ways
+//!   6  `unmap`: the client's memory is unmapped by a thread of its own on
+//!      one core while root copies into it from the other
+//!   7  `doom`: as 6, with the client's own threads on both cores and a
+//!      second child to follow
+//!
+//! Every ordering across the cores waits on what the other side does, never
+//! on the clock, and the kernels these cases boot arm no tick, so a thread
+//! that spins keeps its core: on one core the cross-core cases time out.
+
+import sos.{System, ALL_RIGHTS, SystemRight, QuotaKind,
+            PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
+            sos_system_process_self, sos_system_process_create,
+            sos_process_boot_handle_next, sos_process_give, sos_process_start,
+            sos_process_pipe_create, sos_process_event_create,
+            sos_process_waiter_create, sos_process_quota_set,
+            sos_process_thread_self, sos_process_get_status,
+            sos_process_kill, sos_process_exit, sos_process_cores,
+            sos_pool_allocate, sos_memory_map, sos_mapping_unmap,
+            sos_waiter_add, sos_waiter_wait, sos_event_signal,
+            sos_event_receive, sos_handle_mint, sos_handle_release,
+            sos_thread_yield, sos_system_shutdown,
+            sos_pipe_inlet_post, sos_pipe_inlet_call, sos_pipe_outlet_take,
+            sos_pipe_request_reply, sos_pipe_request_read_area,
+            sos_pipe_request_write_area}
+
+extern "C" {
+    func sos_syscall3(handle: UInt, op: UInt, arg0: UInt, arg1: UInt, arg2: UInt,
+                      value_out: UnsafePointer<UInt>) -> UInt
+    func sos_area_rodata_addr() -> UInt
+}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+static STATUS_OK: UInt = 0
+static STATUS_PEER_CLOSED: UInt = 9
+static STATUS_WOULD_BLOCK: UInt = 10
+static STATUS_NO_AREA: UInt = 16
+
+/// The tags the launcher gives things under.
+static TAG_BOOT: UInt = 31
+static TAG_VARIANT: UInt = 32
+static TAG_ROLE: UInt = 33
+static TAG_M: UInt = 34
+static TAG_F: UInt = 35
+static TAG_INLET: UInt = 39
+static TAG_WAITER: UInt = 43
+static TAG_SIGNAL: UInt = 44
+
+/// What a stock root gives: the server's end of the connection, and the pool
+/// the client allocates its page from.
+static TAG_OUTLET: UInt = 40
+static TAG_POOL: UInt = 50
+
+/// What the child's boot set may name besides its tags.
+static ROLE_CLEAN: UInt = 6
+
+
+static KEY_GO: UInt = 5
+static KEY_CHILD: UInt = 6
+static KEY_DEATH: UInt = 7
+
+/// The cases, as the child's build input numbers them.
+static CASE_BASICS: UInt = 1
+static CASE_UNALIGNED: UInt = 2
+static CASE_FLASH: UInt = 3
+static CASE_PSRAM: UInt = 4
+static CASE_GONE: UInt = 5
+static CASE_UNMAP: UInt = 6
+static CASE_DOOM: UInt = 7
+
+/// What a child exits with: every check of its part held, and the ways one
+/// can fail. A mistake the kernel ends a process for ends it with the fault.
+static EXIT_TAKEN: UInt = 7
+static EXIT_SURVIVED: UInt = 99
+static EXIT_NO_VARIANT: UInt = 90
+static EXIT_SETUP: UInt = 97
+static EXIT_CHECK: UInt = 20
+
+static MAP_READ_WRITE: UInt = 3
+static ACCESS_READ: UInt = 1
+static ACCESS_WRITE: UInt = 2
+
+/// `MappingOp.Base`.
+static MAPPING_BASE: UInt = 1
+
+/// The pieces root allocates: two pages, a whole grain on every profile.
+static PIECE_LEN: UInt = 0x2000
+
+/// The word an area's copy leaves and the pattern a server writes: every
+/// area `i` a client reads from holds the pattern `i + 1` names, and every
+/// area it writes to receives the pattern `WRITE_SEED + i`.
+static WRITE_SEED: UInt = 10
+
+/// What a thread of a doomed client stores, which a second child in the same
+/// memory must never read.
+static PATTERN: Int = 0x5A5A_1234
+
+/// What the unmapping thread waits for: how many copies root has made.
+static COPIES_BEFORE_UNMAP: UInt32 = 3
+
+static SEND_WORDS: Int = 2 + PIPE_MSG_HANDLES
+static AREA_WORDS: Int = 3
+static AREAS_SEND_WORDS: Int = SEND_WORDS + AREA_WORDS * PIPE_MSG_AREAS
+static BOOT_WORDS: Int = 3
+static REC_WORDS: Int = 64
+
+/// The most turns root yields waiting on a process.
+static MAX_TURNS: Int = 20000
+
+static TAG_PRESENT: UInt = 1
+static NO_WORD: UInt = 0
+static NO_STATUS: UInt = 0xFFFF_FFFF
+
+/// What a child of these launchers may ask its System object for.
+static CHILD_SYSTEM: UInt = ((SystemRight.ProcessSelf | SystemRight.Debug
+                              | SystemRight.Transfer) as UInt)
+
+static STACK_WORDS: Int = 1024
+static STACKS: Int = 2
+unsafe static var STACK: [UInt; STACK_WORDS * STACKS] = [0; STACK_WORDS * STACKS]
+
+/// The top of stack `i`.
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+// -----------------------------------------------------------------------------
+// What a process holds
+// -----------------------------------------------------------------------------
+
+/// This process's own System, Process and main Thread handles.
+unsafe static var BOOT: UInt = 0
+unsafe static var PROC: UInt = 0
+unsafe static var THREAD: UInt = 0
+
+/// The records: the send record, a plain one, a take, a wait and a reply.
+unsafe static var SEND: [UInt; AREAS_SEND_WORDS] = [0; AREAS_SEND_WORDS]
+unsafe static var PLAIN: [UInt; SEND_WORDS] = [0; SEND_WORDS]
+unsafe static var TAKE: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var WAIT: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var REPLY: [UInt; REC_WORDS] = [0; REC_WORDS]
+
+/// What the last area op answered in its value register.
+unsafe static var VALUE: UInt = 0
+
+/// The claim of the last post.
+unsafe static var CLAIM: UInt = 0
+
+func word_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+/// The byte `index` of the pattern `seed` names.
+func pattern(seed: UInt, index: UInt) -> UInt8 {
+    ((seed * 31 + index * 7 + 1) & 0xFF) as UInt8
+}
+
+/// Fill `n` bytes at `at` with the pattern `seed` names, from its byte
+/// `first`.
+func fill_pat(at: UInt, n: UInt, seed: UInt, first: UInt) unsafe {
+    var i: UInt = 0
+    while i < n {
+        UnsafeMemory<UInt8, Normal>(at + i).write(pattern(seed, first + i))
+        i = i + 1
+    }
+}
+
+/// Whether the `n` bytes at `at` hold the pattern `seed` names from its byte
+/// `first`.
+func check_pat(at: UInt, n: UInt, seed: UInt, first: UInt) unsafe -> Bool {
+    var i: UInt = 0
+    while i < n {
+        if UnsafeMemory<UInt8, Normal>(at + i).read() != pattern(seed, first + i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Set `n` bytes at `at` to `value`.
+func fill_byte(at: UInt, n: UInt, value: UInt8) unsafe {
+    var i: UInt = 0
+    while i < n {
+        UnsafeMemory<UInt8, Normal>(at + i).write(value)
+        i = i + 1
+    }
+}
+
+/// Slot `slot` of the areas record in `SEND`.
+func put_area(slot: Int, addr: UInt, len: UInt, access: UInt) unsafe {
+    let at = SEND_WORDS + slot * AREA_WORDS
+    SEND[at] = addr
+    SEND[at + 1] = len
+    SEND[at + 2] = access
+}
+
+func clear_send() unsafe {
+    var i: Int = 0
+    while i < AREAS_SEND_WORDS {
+        SEND[i] = 0
+        i = i + 1
+    }
+}
+
+func areas_bytes() -> UInt {
+    (AREAS_SEND_WORDS as UInt) * word_bytes()
+}
+
+func plain_bytes() -> UInt {
+    (SEND_WORDS as UInt) * word_bytes()
+}
+
+/// A buffer's words all set to ones, so that a record the kernel writes shows
+/// every word it did not.
+func scrub(rec: &var [UInt; REC_WORDS]) {
+    var i: Int = 0
+    while i < REC_WORDS {
+        rec[i] = UInt.max
+        i = i + 1
+    }
+}
+
+/// The word of `UInt` `at`, read for each access: a loop that waits on a word
+/// another core writes must not have it hoisted.
+func read_word(at: UInt) unsafe -> UInt32 {
+    UnsafeMemory<UInt32, Device>(at).read()
+}
+
+func write_word(at: UInt, value: UInt32) unsafe {
+    UnsafeMemory<UInt32, Device>(at).write(value)
+}
+
+/// Where mapping `mapping` landed in this process.
+func base_of(mapping: UInt) unsafe -> UInt {
+    var at: UInt = 0
+    if sos_syscall3(mapping, MAPPING_BASE, 0, 0, 0,
+                    (&var at) as UnsafePointer<UInt>) != STATUS_OK {
+        return 0
+    }
+    at
+}
+
+/// Map allocation `handle` into this process read-write, answering where (0
+/// where it was refused), and the Mapping in `mapping`.
+func map_piece(handle: UInt, mapping: &var UInt) unsafe -> UInt {
+    if sos_memory_map(handle, PROC, MAP_READ_WRITE, 0,
+                      (&var mapping) as UnsafePointer<UInt>) != STATUS_OK {
+        return 0
+    }
+    base_of(mapping)
+}
+
+/// The word an Event holds, drained.
+func event_word(handle: UInt) unsafe -> UInt {
+    var value: UInt = 0
+    let _ = sos_event_receive(handle, (&var value) as UnsafePointer<UInt>)
+    value
+}
+
+/// Post `SEND`, `bytes` of it, through `inlet`, the claim in `CLAIM`.
+func post(inlet: UInt, bytes: UInt) unsafe -> UInt {
+    sos_pipe_inlet_post(inlet, (&var SEND) as UnsafePointer<UInt>, bytes,
+                        (&var CLAIM) as UnsafePointer<UInt>)
+}
+
+/// The `Call` of `SEND`, `bytes` of it, through `inlet`.
+func call(inlet: UInt, bytes: UInt) unsafe -> UInt {
+    scrub(&var REPLY)
+    var value: UInt = 0
+    sos_pipe_inlet_call(inlet, (&var SEND) as UnsafePointer<UInt>, bytes,
+                        (&var REPLY) as UnsafePointer<UInt>,
+                        (&var value) as UnsafePointer<UInt>)
+}
+
+/// Take the oldest message of `outlet` into `TAKE`, every word of it written
+/// by the kernel; the obligation is `TAKE[0]`.
+func take(outlet: UInt) unsafe -> UInt {
+    scrub(&var TAKE)
+    sos_pipe_outlet_take(outlet, (&var TAKE) as UnsafePointer<UInt>,
+                         (REC_WORDS as UInt) * word_bytes())
+}
+
+/// Reply to `request` with an empty plain message.
+func reply_plain(request: UInt) unsafe -> UInt {
+    var i: Int = 0
+    while i < SEND_WORDS {
+        PLAIN[i] = 0
+        i = i + 1
+    }
+    sos_pipe_request_reply(request, (&var PLAIN) as UnsafePointer<UInt>,
+                           plain_bytes())
+}
+
+/// `ReadArea`: copy `len` bytes from area `area` of `request`, `off` bytes in,
+/// to `dst`. The area's length for reading is left in `VALUE`.
+func rd(request: UInt, area: Int, off: UInt, dst: UInt, len: UInt) unsafe -> UInt {
+    VALUE = UInt.max
+    sos_pipe_request_read_area(request, area, off,
+                               dst as UnsafePointer<UInt8>, len,
+                               (&var VALUE) as UnsafePointer<UInt>)
+}
+
+/// `WriteArea`: the other way, from `src` into the area.
+func wr(request: UInt, area: Int, off: UInt, src: UInt, len: UInt) unsafe -> UInt {
+    VALUE = UInt.max
+    sos_pipe_request_write_area(request, area, off,
+                                src as UnsafePointer<UInt8>, len,
+                                (&var VALUE) as UnsafePointer<UInt>)
+}
+
+/// Yield this thread's turn.
+func yield_turn() unsafe {
+    let _ = sos_thread_yield(THREAD)
+}
+
+// -----------------------------------------------------------------------------
+// The launcher's steps
+// -----------------------------------------------------------------------------
+
+/// The image, the region and the pool root was given.
+unsafe static var IMAGE: UInt = 0
+unsafe static var RAM: UInt = 0
+unsafe static var POOL: UInt = 0
+
+/// The handle word of the next boot record, or `NO_WORD`.
+func next_word() unsafe -> UInt {
+    var rec: [UInt; BOOT_WORDS] = [0; BOOT_WORDS]
+    if sos_process_boot_handle_next(PROC, (&var rec) as UnsafePointer<UInt>,
+                                    (BOOT_WORDS as UInt) * word_bytes()) != STATUS_OK {
+        return NO_WORD
+    }
+    rec[2]
+}
+
+/// Root's own handles and its boot set. Answers whether all were there.
+func root_begin(boot: UInt) unsafe -> Bool {
+    BOOT = boot
+    if sos_system_process_self(boot, ALL_RIGHTS as UInt,
+                               (&var PROC) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if sos_process_thread_self(PROC, (&var THREAD) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    IMAGE = next_word()
+    RAM = next_word()
+    POOL = next_word()
+    POOL != NO_WORD
+}
+
+func allocate(len: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    if sos_pool_allocate(POOL, len, 0, 0, (&var out) as UnsafePointer<UInt>) != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+func sibling(handle: UInt, keep: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    if sos_handle_mint(handle, keep, (&var out) as UnsafePointer<UInt>) != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+func give(child: UInt, handle: UInt, tag: UInt) unsafe -> Bool {
+    if handle == NO_WORD {
+        return false
+    }
+    sos_process_give(child, handle, tag, ALL_RIGHTS as UInt) == STATUS_OK
+}
+
+/// An Event of root's holding `value`, given to `child` under `tag`.
+func tell(child: UInt, tag: UInt, value: UInt) unsafe -> Bool {
+    var ev: UInt = 0
+    if sos_process_event_create(PROC, 0, (&var ev) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if value != 0 && sos_event_signal(ev, value) != STATUS_OK {
+        return false
+    }
+    give(child, ev, tag)
+}
+
+/// A child made from the image, in the region, on the cores `mask` with its
+/// main thread on `main`, or `NO_WORD`.
+func make_child(mask: UInt, main: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    if sos_system_process_create(BOOT, IMAGE, RAM, NO_WORD,
+                                 (&var out) as UnsafePointer<UInt>) != STATUS_OK {
+        return NO_WORD
+    }
+    let _ = sos_process_quota_set(out, QuotaKind.Mapping as UInt, 4)
+    let _ = sos_process_quota_set(out, QuotaKind.Event as UInt, 8)
+    let _ = sos_process_quota_set(out, QuotaKind.Waiter as UInt, 4)
+    let _ = sos_process_quota_set(out, QuotaKind.Memory as UInt, 8)
+    let _ = sos_process_quota_set(out, QuotaKind.Handle as UInt, 28)
+    if sos_process_cores(out, mask, main) != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+/// What every child is given: its System, and the tags a round reads.
+func brief(child: UInt, role: UInt, variant: UInt) unsafe -> Bool {
+    let boot = sibling(BOOT, CHILD_SYSTEM)
+    tell(child, TAG_ROLE, role) && tell(child, TAG_VARIANT, variant) &&
+        give(child, boot, TAG_BOOT)
+}
+
+/// An Event of root's and a Waiter it is attached to, a sibling of the Waiter
+/// given to `child` under `TAG_WAITER`: what root signals, the child's wait
+/// ends on. The Event is answered in `event`.
+func listener(child: UInt, event: &var UInt) unsafe -> Bool {
+    var ev: UInt = 0
+    var waiter: UInt = 0
+    if sos_process_event_create(PROC, 0, (&var ev) as UnsafePointer<UInt>) != STATUS_OK ||
+       sos_process_waiter_create(PROC, (&var waiter) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if sos_waiter_add(waiter, ev, KEY_GO, 0) != STATUS_OK {
+        return false
+    }
+    event = ev
+    give(child, sibling(waiter, ALL_RIGHTS as UInt), TAG_WAITER)
+}
+
+/// An Event the child signals, which root's Waiter `waiter` is attached to: a
+/// sibling of the Event is given to `child` under `TAG_SIGNAL`.
+func hearer(child: UInt, waiter: UInt) unsafe -> Bool {
+    var ev: UInt = 0
+    if sos_process_event_create(PROC, 0, (&var ev) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if sos_waiter_add(waiter, ev, KEY_CHILD, 0) != STATUS_OK {
+        return false
+    }
+    give(child, sibling(ev, ALL_RIGHTS as UInt), TAG_SIGNAL)
+}
+
+func status_of(process: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    if sos_process_get_status(process, (&var out) as UnsafePointer<UInt>) != STATUS_OK {
+        return NO_STATUS
+    }
+    out
+}
+
+/// Yield until `process` is no longer running and answer its status word.
+func await_end(process: UInt) unsafe -> UInt {
+    var turns = 0
+    while turns < MAX_TURNS {
+        let status = status_of(process)
+        if status != 0 {
+            return status
+        }
+        yield_turn()
+        turns = turns + 1
+    }
+    status_of(process)
+}
+
+/// Park until `process` ends, on a Waiter of root's, and answer its status
+/// word. The wait does not spin, so a core the process runs on is left to it.
+func park_for_end(process: UInt) unsafe -> UInt {
+    var waiter: UInt = 0
+    if sos_process_waiter_create(PROC, (&var waiter) as UnsafePointer<UInt>) != STATUS_OK {
+        return NO_STATUS
+    }
+    if sos_waiter_add(waiter, process, KEY_DEATH, 0) != STATUS_OK {
+        return NO_STATUS
+    }
+    scrub(&var WAIT)
+    let _ = sos_waiter_wait(waiter, (&var WAIT) as UnsafePointer<UInt>,
+                            (REC_WORDS as UInt) * word_bytes())
+    let _ = sos_handle_release(waiter)
+    status_of(process)
+}
+
+func start(child: UInt) unsafe -> Bool {
+    sos_process_start(child, TAG_PRESENT, TAG_BOOT) == STATUS_OK
+}
+
+/// The pipe a child lends through: its inlet is given to `child`, and the
+/// outlet is answered.
+func connect(child: UInt, outlet: &var UInt) unsafe -> Bool {
+    var ends: [UInt; 2] = [0; 2]
+    if sos_process_pipe_create(PROC, (&var ends) as UnsafePointer<UInt>,
+                               2 * word_bytes()) != STATUS_OK {
+        return false
+    }
+    outlet = ends[1]
+    give(child, ends[0], TAG_INLET)
+}
+
+/// Take the next request of `outlet`, yielding while none is staged: the
+/// status is `Ok` with the request in `TAKE[0]`, or `PeerClosed`.
+func take_request(outlet: UInt) unsafe -> UInt {
+    var turns = 0
+    while turns < MAX_TURNS {
+        let status = take(outlet)
+        if status != STATUS_WOULD_BLOCK {
+            return status
+        }
+        yield_turn()
+        turns = turns + 1
+    }
+    STATUS_WOULD_BLOCK
+}
+
+/// Take the next request of `outlet`, spinning where it is: the status is `Ok`
+/// with the request in `TAKE[0]`, or `PeerClosed`. For a thread alone on its
+/// core.
+func take_spinning(outlet: UInt) unsafe -> UInt {
+    while true {
+        let status = take(outlet)
+        if status != STATUS_WOULD_BLOCK {
+            return status
+        }
+    }
+    STATUS_WOULD_BLOCK
+}
+
+// -----------------------------------------------------------------------------
+// serve: areas copied between the child and root
+// -----------------------------------------------------------------------------
+
+/// The buffer root copies through.
+unsafe static var SB: UInt = 0
+
+/// One request: ask each area what it lends, copy each it can in two
+/// pieces, an odd length at an odd place in the buffer, and check what was
+/// read. Prints a line for each copy that held and for each that did not.
+func serve_one(request: UInt, n: UInt) unsafe -> Bool {
+    var held = true
+    var i: Int = 0
+    while i < PIPE_MSG_AREAS {
+        let read_len = ask(request, i, false)
+        let write_len = ask(request, i, true)
+        if read_len != 0 {
+            let dst = SB + (read_len & 1)
+            let half = read_len / 2
+            let first = rd(request, i, 0, dst, half)
+            let second = rd(request, i, half, dst + half, read_len - half)
+            if first != STATUS_OK || second != STATUS_OK ||
+               not check_pat(dst, read_len, (i as UInt) + 1, 0) {
+                print("SOS areaserve: request {}: area {} read failed {} {}", n, i,
+                      first, second)
+                held = false
+            } else {
+                print("SOS areaserve: request {}: read area {}, {} bytes", n, i,
+                      read_len)
+            }
+        }
+        if write_len != 0 {
+            let src = SB + (write_len & 1)
+            fill_pat(src, write_len, WRITE_SEED + (i as UInt), 0)
+            let half = write_len / 2
+            let first = wr(request, i, 0, src, half)
+            let second = wr(request, i, half, src + half, write_len - half)
+            if first != STATUS_OK || second != STATUS_OK {
+                print("SOS areaserve: request {}: area {} write failed {} {}", n, i,
+                      first, second)
+                held = false
+            } else {
+                print("SOS areaserve: request {}: wrote area {}, {} bytes", n, i,
+                      write_len)
+            }
+        }
+        i = i + 1
+    }
+    held
+}
+
+/// What area `area` of `request` lends for the direction asked: its length,
+/// from an op of no bytes.
+func ask(request: UInt, area: Int, write: Bool) unsafe -> UInt {
+    let status = if write { wr(request, area, 0, SB, 0) } else { rd(request, area, 0, SB, 0) }
+    if status != STATUS_OK {
+        return 0
+    }
+    VALUE
+}
+
+/// Root serves every request the one child makes until it is gone, and prints
+/// the child's status.
+/// The buffer `serve_process` copies through, in words.
+unsafe static var SERVE_BUF: [UInt; 160] = [0; 160]
+
+/// The server of a described image (`tests/images/area_*`): a process of a
+/// stock root whose one connection is its client's, serving every request as
+/// `serve_root` does, from a buffer of its own. It ends once the client has,
+/// with `EXIT_TAKEN` where every copy held.
+public func serve_process(boot: UInt) unsafe {
+    // The System object is what `print` writes through.
+    let system = System(boot_handle: boot)
+    BOOT = boot
+    if sos_system_process_self(boot, ALL_RIGHTS as UInt,
+                               (&var PROC) as UnsafePointer<UInt>) != STATUS_OK ||
+       sos_process_thread_self(PROC, (&var THREAD) as UnsafePointer<UInt>) != STATUS_OK {
+        return
+    }
+    var outlet: UInt = 0
+    var rec: [UInt; BOOT_WORDS] = [0; BOOT_WORDS]
+    while sos_process_boot_handle_next(PROC, (&var rec) as UnsafePointer<UInt>,
+                                       (BOOT_WORDS as UInt) * word_bytes()) == STATUS_OK {
+        if rec[0] == TAG_OUTLET {
+            outlet = rec[2]
+        }
+    }
+    SB = ((&var SERVE_BUF) as UnsafePointer<UInt>) as UInt
+    var n: UInt = 0
+    var all = outlet != 0
+    while outlet != 0 {
+        if take_request(outlet) != STATUS_OK {
+            break
+        }
+        let req = TAKE[0]
+        if not serve_one(req, n) {
+            all = false
+        }
+        if reply_plain(req) != STATUS_OK {
+            all = false
+        }
+        n = n + 1
+    }
+    print("SOS areaserve: {} requests served", n)
+    let _ = sos_process_exit(PROC, if all { EXIT_TAKEN } else { EXIT_CHECK })
+}
+
+public func serve_root(boot: UInt) unsafe {
+    let system = System(boot_handle: boot)
+    if not root_begin(boot) {
+        refuse(&system, 1)
+        return
+    }
+    let m = allocate(PIECE_LEN)
+    let sb = allocate(PIECE_LEN)
+    if m == NO_WORD || sb == NO_WORD {
+        refuse(&system, 2)
+        return
+    }
+    var mapping: UInt = 0
+    SB = map_piece(sb, &var mapping)
+    let child = make_child(1, 0)
+    var outlet: UInt = 0
+    if SB == 0 || child == NO_WORD || not brief(child, 0, 0) ||
+       not give(child, sibling(m, ALL_RIGHTS as UInt), TAG_M) ||
+       not connect(child, &var outlet) || not start(child) {
+        refuse(&system, 3)
+        return
+    }
+    var n: UInt = 0
+    var all = true
+    while true {
+        if take_request(outlet) != STATUS_OK {
+            break
+        }
+        let req = TAKE[0]
+        if not serve_one(req, n) {
+            all = false
+        }
+        if reply_plain(req) != STATUS_OK {
+            all = false
+        }
+        n = n + 1
+    }
+    print("SOS areaserve: {} requests served", n)
+    print("SOS areaserve: the client ended status={}", await_end(child))
+    finish(&system, all)
+}
+
+
+// -----------------------------------------------------------------------------
+// gone: the client's memory goes under an area it lent
+// -----------------------------------------------------------------------------
+
+/// Root's view of the client's memory, to see what the first copy left.
+unsafe static var VIEW: UInt = 0
+
+static GONE_LEN: UInt = 64
+
+/// How many variants `gone` has: a post whose client unmaps after the first
+/// copy, and a call parked while a sibling thread of the client unmaps.
+static GONE_VARIANTS: UInt = 2
+
+/// The server's part of one variant of `gone`: the first copy lands, the
+/// client's memory is unmapped, the second answers `NoArea` and the third
+/// `PeerClosed`. Answers 7, or the number of the check that failed.
+func gone_server(outlet: UInt, ev_go: UInt, waiter: UInt) unsafe -> UInt {
+    if take_request(outlet) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    let req = TAKE[0]
+    fill_pat(SB, GONE_LEN, 3, 0)
+    if wr(req, 0, 0, SB, GONE_LEN) != STATUS_OK || VALUE != GONE_LEN {
+        return EXIT_CHECK + 2
+    }
+    // The client acts, and says it has.
+    if sos_event_signal(ev_go, 1) != STATUS_OK {
+        return EXIT_CHECK + 3
+    }
+    scrub(&var WAIT)
+    if sos_waiter_wait(waiter, (&var WAIT) as UnsafePointer<UInt>,
+                       (REC_WORDS as UInt) * word_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 3
+    }
+    if wr(req, 0, 0, SB, GONE_LEN) != STATUS_NO_AREA {
+        return EXIT_CHECK + 4
+    }
+    // The client's teardown dropped its claim, which the next op finds.
+    if rd(req, 0, 0, SB, 0) != STATUS_PEER_CLOSED {
+        return EXIT_CHECK + 5
+    }
+    if not check_pat(VIEW, GONE_LEN, 3, 0) {
+        return EXIT_CHECK + 6
+    }
+    EXIT_TAKEN
+}
+
+/// One variant of `gone`: a child run to the point its variant says, the
+/// status word it ends with in `client_status`, the server's code in `code`.
+func gone_variant(variant: UInt, m: UInt, client_status: &var UInt,
+                  code: &var UInt) unsafe -> Bool {
+    let child = make_child(1, 0)
+    if child == NO_WORD {
+        return false
+    }
+    var outlet: UInt = 0
+    var ev_go: UInt = 0
+    var waiter: UInt = 0
+    if sos_process_waiter_create(PROC, (&var waiter) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if not brief(child, 0, variant) || not listener(child, &var ev_go) ||
+       not hearer(child, waiter) ||
+       not give(child, sibling(m, ALL_RIGHTS as UInt), TAG_M) ||
+       not connect(child, &var outlet) || not start(child) {
+        return false
+    }
+    code = gone_server(outlet, ev_go, waiter)
+    client_status = await_end(child)
+    if client_status == 0 {
+        let _ = sos_process_kill(child, 1)
+        client_status = await_end(child)
+    }
+    let _ = sos_handle_release(child)
+    let _ = sos_handle_release(outlet)
+    let _ = sos_handle_release(waiter)
+    let _ = sos_handle_release(ev_go)
+    true
+}
+
+public func gone_root(boot: UInt) unsafe {
+    let system = System(boot_handle: boot)
+    if not root_begin(boot) {
+        refuse(&system, 1)
+        return
+    }
+    let m = allocate(PIECE_LEN)
+    let sb = allocate(PIECE_LEN)
+    if m == NO_WORD || sb == NO_WORD {
+        refuse(&system, 2)
+        return
+    }
+    var mapping: UInt = 0
+    var view_mapping: UInt = 0
+    SB = map_piece(sb, &var mapping)
+    VIEW = map_piece(m, &var view_mapping)
+    if SB == 0 || VIEW == 0 {
+        refuse(&system, 3)
+        return
+    }
+    var variant: UInt = 0
+    while variant < GONE_VARIANTS {
+        var client_status: UInt = 0
+        var code: UInt = 0
+        if not gone_variant(variant, m, &var client_status, &var code) {
+            refuse(&system, 4)
+            return
+        }
+        print("SOS areagone: variant {}: client {} server {}", variant,
+              client_status, code)
+        variant = variant + 1
+    }
+    finish(&system, true)
+}
+
+// -----------------------------------------------------------------------------
+// unmap: a copy on one core while a thread of the client unmaps its area
+// -----------------------------------------------------------------------------
+
+/// Root's thread on core 1 is the server: what it left for the thread of
+/// root on core 0 to read once the client has ended.
+unsafe static var S_OUTLET: UInt = 0
+unsafe static var S_FLAG: UInt = 0
+unsafe static var S_LAST: UInt = 0
+unsafe static var S_STOP: UInt = 0
+unsafe static var S_LATE: UInt = 0
+unsafe static var S_BUF: UInt32 = 0
+
+/// The client's area is its whole page, which the `Write` area names.
+static PAGE_LEN: UInt = 4096
+
+/// The server: write a word holding the number of the op into the client's
+/// area, op after op, and stop at the first answer that is not `Ok`. After each
+/// `Ok` it reads the flag the client's thread sets once its unmap has
+/// answered; the next op after it has read the flag set began after the
+/// unmap's first pass, so it must not answer `Ok`.
+func unmap_server(arg: UInt) unsafe sync -> UInt {
+    if take_spinning(S_OUTLET) != STATUS_OK {
+        S_STOP = 100
+        return 1
+    }
+    let req = TAKE[0]
+    var n: UInt32 = 1
+    var seen = false
+    while true {
+        S_BUF = n
+        let status = wr(req, 0, 0, ((&var S_BUF) as UnsafePointer<UInt32>) as UInt, 4)
+        if status != STATUS_OK {
+            S_STOP = status
+            break
+        }
+        if seen {
+            S_LATE = 1
+            break
+        }
+        S_LAST = n as UInt
+        if read_word(S_FLAG) == 1 {
+            seen = true
+        }
+        n = n + 1
+    }
+    0
+}
+
+/// `core_area_unmap`: the client C on core 0 calls root with a `Write` area
+/// over its page and parks. A second thread of C, also on core 0, waits until
+/// root has copied three words, unmaps the page and sets the flag, which
+/// root's thread on core 1 reads between its copies. Root's main thread
+/// checks that the copies stopped at `NoArea`, that none came after the flag,
+/// that the page holds the number of the last copy that answered `Ok`, and
+/// that C ended with `BadBuffer`.
+public func unmap_root(boot: UInt) unsafe {
+    let system = System(boot_handle: boot)
+    if not root_begin(boot) {
+        refuse(&system, 1)
+        return
+    }
+    let m = allocate(PIECE_LEN)
+    let f = allocate(PIECE_LEN)
+    if m == NO_WORD || f == NO_WORD {
+        refuse(&system, 2)
+        return
+    }
+    var view_mapping: UInt = 0
+    var flag_mapping: UInt = 0
+    VIEW = map_piece(m, &var view_mapping)
+    S_FLAG = map_piece(f, &var flag_mapping)
+    if VIEW == 0 || S_FLAG == 0 {
+        refuse(&system, 3)
+        return
+    }
+    write_word(VIEW, 0)
+    write_word(S_FLAG, 0)
+    let child = make_child(1, 0)
+    if child == NO_WORD || not brief(child, 0, 0) ||
+       not give(child, sibling(m, ALL_RIGHTS as UInt), TAG_M) ||
+       not give(child, sibling(f, ALL_RIGHTS as UInt), TAG_F) ||
+       not connect(child, &var S_OUTLET) {
+        refuse(&system, 4)
+        return
+    }
+    let me = try system.process_self() catch {
+        refuse(&system, 5)
+        return
+    }
+    let server = try me.thread_create(run: unmap_server, arg: 0,
+                                      stack_top: top(0)) catch {
+        refuse(&system, 6)
+        return
+    }
+    try server.start(core: 1) catch {
+        refuse(&system, 7)
+        return
+    }
+    if not start(child) {
+        refuse(&system, 8)
+        return
+    }
+    let status = park_for_end(child)
+    let _ = try server.join() catch {
+        refuse(&system, 9)
+        return
+    }
+    var all = true
+    if S_LATE == 0 {
+        print("SOS coreareaunmap: no copy was made after the unmap")
+    } else {
+        print("SOS coreareaunmap: a copy was made after the unmap")
+        all = false
+    }
+    if S_STOP == STATUS_NO_AREA {
+        print("SOS coreareaunmap: the copies ended at NoArea")
+    } else {
+        print("SOS coreareaunmap: the copies ended at status {}", S_STOP)
+        all = false
+    }
+    let held = read_word(VIEW) as UInt
+    if held == S_LAST {
+        print("SOS coreareaunmap: the page holds the last copy's number")
+    } else {
+        print("SOS coreareaunmap: the page holds {} and the last copy made was {}",
+              held, S_LAST)
+        all = false
+    }
+    print("SOS coreareaunmap: the client ended status={}", status)
+    finish(&system, all)
+}
+
+// -----------------------------------------------------------------------------
+// doom: the client's end, made while its thread runs on the other core
+// -----------------------------------------------------------------------------
+
+unsafe static var D_BUF: [UInt; 2] = [0; 2]
+
+/// `core_area_doom`: the client C has a thread on each core. Its thread on
+/// core 0 posts a `Write` area over its page, keeping its claim, and parks; its
+/// thread on core 1 unmaps the page, sets the flag and then stores a pattern
+/// for good, never entering the kernel. Root, on core 0, waits for the flag
+/// in user mode and copies: `NoArea`. The unmap had answered, so the row is
+/// gone; the client's user code is running on core 1, so its end is owed and
+/// core 1 is sent the reschedule interrupt. Root's next op, of no bytes, must
+/// not answer `Ok`: the end is owed (`NoArea`), or core 1 has made it already
+/// (`PeerClosed`). C ends with `BadBuffer`, which needs the interrupt to
+/// reach core 1, since the thread there never makes a call. A second child in
+/// the memory C had then reads the word C's thread stored: it must not see
+/// the pattern.
+public func doom_root(boot: UInt) unsafe {
+    let system = System(boot_handle: boot)
+    if not root_begin(boot) {
+        refuse(&system, 1)
+        return
+    }
+    let m = allocate(PIECE_LEN)
+    let f = allocate(PIECE_LEN)
+    if m == NO_WORD || f == NO_WORD {
+        refuse(&system, 2)
+        return
+    }
+    var flag_mapping: UInt = 0
+    S_FLAG = map_piece(f, &var flag_mapping)
+    if S_FLAG == 0 {
+        refuse(&system, 3)
+        return
+    }
+    write_word(S_FLAG, 0)
+    let child = make_child(3, 0)
+    if child == NO_WORD || not brief(child, 0, 0) ||
+       not give(child, sibling(m, ALL_RIGHTS as UInt), TAG_M) ||
+       not give(child, sibling(f, ALL_RIGHTS as UInt), TAG_F) ||
+       not connect(child, &var S_OUTLET) || not start(child) {
+        refuse(&system, 4)
+        return
+    }
+    if take_request(S_OUTLET) != STATUS_OK {
+        refuse(&system, 5)
+        return
+    }
+    let req = TAKE[0]
+    // Root waits on a word the client's thread on the other core sets, in
+    // user mode: with the tick off, nothing else runs on this core.
+    while read_word(S_FLAG) != 1 {
+    }
+    let buf = ((&var D_BUF) as UnsafePointer<UInt>) as UInt
+    var all = true
+    // The two ops are made back to back, with nothing between them that takes
+    // long: the second is made while the interrupt that ends the client is
+    // still in flight, unless the other core has been quick.
+    let first = wr(req, 0, 0, buf, 8)
+    let second = rd(req, 0, 0, buf, 0)
+    // Nothing is printed until the client has ended: the kernel prints the
+    // end's lines from the other core, and a line of root's written beside
+    // them would be cut by one.
+    let status = park_for_end(child)
+    if first == STATUS_NO_AREA {
+        print("SOS coreareadoom: the copy after the unmap answered NoArea")
+    } else {
+        print("SOS coreareadoom: the copy after the unmap answered {}", first)
+        all = false
+    }
+    // Which answer the second was depends on how fast the other core is, so
+    // the line below is for a reader and no case matches it.
+    print("SOS coreareadoom: (the op of no bytes answered status {})", second)
+    if second != STATUS_OK {
+        print("SOS coreareadoom: the op of no bytes did not answer Ok")
+    } else {
+        print("SOS coreareadoom: the op of no bytes answered Ok")
+        all = false
+    }
+    print("SOS coreareadoom: the client ended status={}", status)
+    let _ = sos_handle_release(child)
+    // The second child takes the first's memory, on core 0, and reads what
+    // the first's thread stored on core 1.
+    let second_child = make_child(1, 0)
+    if second_child == NO_WORD || not brief(second_child, ROLE_CLEAN, 0) ||
+       not start(second_child) {
+        refuse(&system, 6)
+        return
+    }
+    print("SOS coreareadoom: the second child ended status={}",
+          park_for_end(second_child))
+    finish(&system, all)
+}
+
+// -----------------------------------------------------------------------------
+// The child
+// -----------------------------------------------------------------------------
+
+/// What the launcher gave this child.
+unsafe static var ROLE: UInt = 0
+unsafe static var VARIANT: UInt = 0
+unsafe static var HANDLE_M: UInt = 0
+unsafe static var HANDLE_POOL: UInt = 0
+unsafe static var HANDLE_F: UInt = 0
+unsafe static var INLET: UInt = 0
+unsafe static var WAITER: UInt = 0
+unsafe static var SIGNAL: UInt = 0
+unsafe static var HANDLE_ROLE: UInt = 0
+unsafe static var HANDLE_VARIANT: UInt = 0
+
+/// Where the child mapped its pieces and the Mappings it may unmap.
+unsafe static var A: UInt = 0
+unsafe static var FA: UInt = 0
+unsafe static var MAPPING_A: UInt = 0
+unsafe static var MAPPING_FA: UInt = 0
+
+/// The Waiter a parked thread waits on, which nothing signals.
+unsafe static var PARK_WAITER: UInt = 0
+
+/// A word the first thread of the doom case sets for the second, and the word
+/// the second stores `PATTERN` in.
+static POSTED: Atomic<Int>
+static SCRATCH: Atomic<Int>
+
+/// Take every record of the boot set and keep what each tag names.
+func drain() unsafe {
+    var rec: [UInt; BOOT_WORDS] = [0; BOOT_WORDS]
+    while sos_process_boot_handle_next(PROC, (&var rec) as UnsafePointer<UInt>,
+                                       (BOOT_WORDS as UInt) * word_bytes()) == STATUS_OK {
+        let tag = rec[0]
+        let handle = rec[2]
+        if tag == TAG_VARIANT {
+            HANDLE_VARIANT = handle
+        } else if tag == TAG_POOL {
+            HANDLE_POOL = handle
+        } else if tag == TAG_ROLE {
+            HANDLE_ROLE = handle
+        } else if tag == TAG_M {
+            HANDLE_M = handle
+        } else if tag == TAG_F {
+            HANDLE_F = handle
+        } else if tag == TAG_INLET {
+            INLET = handle
+        } else if tag == TAG_WAITER {
+            WAITER = handle
+        } else if tag == TAG_SIGNAL {
+            SIGNAL = handle
+        }
+    }
+}
+
+/// Wait on the Waiter the launcher gave, for its Event.
+func wait_go() unsafe -> UInt {
+    scrub(&var WAIT)
+    sos_waiter_wait(WAITER, (&var WAIT) as UnsafePointer<UInt>,
+                    (REC_WORDS as UInt) * word_bytes())
+}
+
+/// Make the Waiter `park_forever` waits on, and its Event, which nothing
+/// signals.
+func park_begin() unsafe -> Bool {
+    var ev: UInt = 0
+    if sos_process_event_create(PROC, 0, (&var ev) as UnsafePointer<UInt>) != STATUS_OK ||
+       sos_process_waiter_create(PROC, (&var PARK_WAITER) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    sos_waiter_add(PARK_WAITER, ev, KEY_GO, 0) == STATUS_OK
+}
+
+/// A thread that waits to be ended.
+func park_forever() unsafe {
+    while true {
+        scrub(&var WAIT)
+        let _ = sos_waiter_wait(PARK_WAITER, (&var WAIT) as UnsafePointer<UInt>,
+                                (REC_WORDS as UInt) * word_bytes())
+    }
+}
+
+/// One call of `serve`: a `Read` area of `read_len` bytes at `read_at`, and a
+/// `Write` area of `write_len` at `write_at`, an area of no bytes left out.
+/// The read area holds the pattern 1 and the write area is filled with 0xEE;
+/// root reads the first and fills the second with the pattern 11. Answers 0
+/// where the call and the bytes were right, else the number of what was not.
+func call_one(read_at: UInt, read_len: UInt, write_at: UInt, write_len: UInt,
+              in_place: Bool) unsafe -> UInt {
+    if read_len != 0 && not in_place {
+        fill_pat(read_at, read_len, 1, 0)
+    }
+    if write_len != 0 {
+        fill_byte(write_at, write_len, 0xEE)
+    }
+    clear_send()
+    if read_len != 0 {
+        put_area(0, read_at, read_len, ACCESS_READ)
+    }
+    if write_len != 0 {
+        put_area(1, write_at, write_len, ACCESS_WRITE)
+    }
+    if call(INLET, areas_bytes()) != STATUS_OK {
+        return 1
+    }
+    if read_len != 0 && not check_pat(read_at, read_len, 1, 0) {
+        return 2
+    }
+    if write_len != 0 && not check_pat(write_at, write_len, WRITE_SEED + 1, 0) {
+        return 3
+    }
+    0
+}
+
+/// The client of `serve`.
+func serve_client(which: UInt) unsafe -> UInt {
+    var mapping: UInt = 0
+    let at = map_piece(HANDLE_M, &var mapping)
+    if at == 0 {
+        return EXIT_SETUP
+    }
+    var bad: UInt = 0
+    if which == CASE_BASICS || which == CASE_PSRAM {
+        bad = call_one(at, 100, at + 256, 200, false)
+    }
+    if bad == 0 && (which == CASE_UNALIGNED || which == CASE_PSRAM) {
+        bad = call_one(at + 3, 61, at + 259, 197, false)
+    }
+    if bad == 0 && which == CASE_FLASH {
+        bad = call_one(sos_area_rodata_addr() + 1, 63, 0, 0, true)
+    }
+    if bad != 0 {
+        return EXIT_CHECK + bad
+    }
+    EXIT_TAKEN
+}
+
+/// The thread of `gone` that unmaps once told.
+func unmapping_worker(arg: UInt) unsafe sync -> UInt {
+    let _ = wait_go()
+    let _ = sos_mapping_unmap(MAPPING_A)
+    let _ = sos_event_signal(SIGNAL, 1)
+    park_forever()
+    0
+}
+
+/// The client of `gone`: it lends a `Write` area over its page, the page is
+/// unmapped once root has copied, and root's next copy ends it.
+func gone_client(system: &System) unsafe -> UInt {
+    if VARIANT >= GONE_VARIANTS {
+        return EXIT_NO_VARIANT
+    }
+    A = map_piece(HANDLE_M, &var MAPPING_A)
+    if A == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(A, GONE_LEN, 9, 0)
+    clear_send()
+    put_area(0, A, GONE_LEN, ACCESS_WRITE)
+    if VARIANT == 0 {
+        if post(INLET, areas_bytes()) != STATUS_OK {
+            return EXIT_CHECK + 1
+        }
+        let _ = wait_go()
+        let _ = sos_mapping_unmap(MAPPING_A)
+        let _ = sos_event_signal(SIGNAL, 1)
+        park_forever()
+        return EXIT_SURVIVED
+    }
+    let me = try system.process_self() catch { return EXIT_SETUP }
+    let worker = try me.thread_create(run: unmapping_worker, arg: 0,
+                                      stack_top: top(0)) catch {
+        return EXIT_SETUP
+    }
+    try worker.start() catch { return EXIT_SETUP }
+    let _ = call(INLET, areas_bytes())
+    EXIT_SURVIVED
+}
+
+/// The second thread of `unmap`: wait for root to have copied the page's
+/// first word three times, which the kernel writes for root, then unmap the
+/// page and set the flag.
+func unmap_waiter(arg: UInt) unsafe sync -> UInt {
+    while read_word(A) < COPIES_BEFORE_UNMAP {
+    }
+    let _ = sos_mapping_unmap(MAPPING_A)
+    write_word(FA, 1)
+    park_forever()
+    0
+}
+
+func unmap_client(system: &System) unsafe -> UInt {
+    A = map_piece(HANDLE_M, &var MAPPING_A)
+    FA = map_piece(HANDLE_F, &var MAPPING_FA)
+    if A == 0 || FA == 0 {
+        return EXIT_SETUP
+    }
+    write_word(A, 0)
+    let me = try system.process_self() catch { return EXIT_SETUP }
+    let waiter = try me.thread_create(run: unmap_waiter, arg: 0,
+                                      stack_top: top(0)) catch {
+        return EXIT_SETUP
+    }
+    try waiter.start(core: 0) catch { return EXIT_SETUP }
+    clear_send()
+    put_area(0, A, PAGE_LEN, ACCESS_WRITE)
+    let _ = call(INLET, areas_bytes())
+    EXIT_SURVIVED
+}
+
+/// The second thread of `doom`: wait to be told the request is posted,
+/// unmap the page, set the flag, and store the pattern for good, in user mode
+/// on core 1.
+func doom_thread(arg: UInt) unsafe sync -> UInt {
+    while POSTED.load() == 0 {
+    }
+    let _ = sos_mapping_unmap(MAPPING_A)
+    write_word(FA, 1)
+    while true {
+        SCRATCH.store(PATTERN)
+    }
+    0
+}
+
+func doom_client(system: &System) unsafe -> UInt {
+    A = map_piece(HANDLE_M, &var MAPPING_A)
+    FA = map_piece(HANDLE_F, &var MAPPING_FA)
+    if A == 0 || FA == 0 {
+        return EXIT_SETUP
+    }
+    let me = try system.process_self() catch { return EXIT_SETUP }
+    let thread = try me.thread_create(run: doom_thread, arg: 0,
+                                      stack_top: top(0)) catch {
+        return EXIT_SETUP
+    }
+    try thread.start(core: 1) catch { return EXIT_SETUP }
+    clear_send()
+    put_area(0, A, GONE_LEN, ACCESS_WRITE)
+    if post(INLET, areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    POSTED.store(1)
+    park_forever()
+    EXIT_SURVIVED
+}
+
+/// The second child of `doom`: clear the word the first child's thread
+/// stored, then read it many times. A thread the first child's end left
+/// running on the other core would store the pattern again.
+func clean(system: &System) unsafe -> UInt {
+    SCRATCH.store(0)
+    var i = 0
+    while i < 200_000 {
+        if SCRATCH.load() == PATTERN {
+            let _ = system.debug_print("SOS coreareadoom: the second child read the first's pattern\n")
+            return 9
+        }
+        i = i + 1
+    }
+    let _ = system.debug_print("SOS coreareadoom: the second child never read the first's pattern\n")
+    0
+}
+
+/// The child's `_start`: read what was given and do the part `which` names,
+/// which ends the process with its code.
+public func child_main(boot: UInt, which: UInt) unsafe {
+    let system = System(boot_handle: boot)
+    BOOT = boot
+    if sos_system_process_self(boot, ALL_RIGHTS as UInt,
+                               (&var PROC) as UnsafePointer<UInt>) != STATUS_OK {
+        return
+    }
+    if sos_process_thread_self(PROC, (&var THREAD) as UnsafePointer<UInt>) != STATUS_OK {
+        return
+    }
+    drain()
+    if HANDLE_ROLE != 0 {
+        ROLE = event_word(HANDLE_ROLE)
+    }
+    // A stock root gives a pool where a launcher gives the page.
+    if HANDLE_M == 0 && HANDLE_POOL != 0 {
+        if sos_pool_allocate(HANDLE_POOL, PIECE_LEN, 0, 0,
+                             (&var HANDLE_M) as UnsafePointer<UInt>) != STATUS_OK {
+            HANDLE_M = 0
+        }
+    }
+    if HANDLE_VARIANT != 0 {
+        VARIANT = event_word(HANDLE_VARIANT)
+    }
+    var code = EXIT_SETUP
+    if not park_begin() {
+        code = EXIT_SETUP
+    } else if ROLE == ROLE_CLEAN {
+        code = clean(&system)
+    } else if which == CASE_GONE {
+        code = gone_client(&system)
+    } else if which == CASE_UNMAP {
+        code = unmap_client(&system)
+    } else if which == CASE_DOOM {
+        code = doom_client(&system)
+    } else {
+        code = serve_client(which)
+    }
+    let _ = sos_process_exit(PROC, code)
+}
+
+/// The end of a round: its closing line and the machine's status.
+func finish(system: &System, ok: Bool) unsafe {
+    if ok {
+        let _ = system.debug_print("SOS areakit: done\n")
+        let _ = sos_system_shutdown(BOOT, EXIT_OK)
+    } else {
+        let _ = system.debug_print("SOS areakit: a check failed\n")
+        let _ = sos_system_shutdown(BOOT, EXIT_FAILED)
+    }
+}
+
+func refuse(system: &System, why: UInt) unsafe {
+    print("SOS areakit: refused: {}", why)
+    let _ = sos_system_shutdown(BOOT, EXIT_FAILED)
+}

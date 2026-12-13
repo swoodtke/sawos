@@ -1834,6 +1834,13 @@ S3_SMOKE = [
     "map_into_child", "iomemory_carve", "deadline_waiter",
     # IPC through a hardware-specific path: a wait that parks
     "pipe_taken",
+    # the area ops: copies between a client and root at aligned and odd
+    # addresses, and a client whose memory goes under an area (the one-child
+    # shape of `_area_one_child_cases`, which the board's one child region
+    # holds), and from read-only data used in place in flash
+    # (`_area_board_cases`)
+    "area_one_basics", "area_one_unaligned", "area_one_gone",
+    "area_flash_rodata",
     # each fault kind
     "death_fault", "grow_faults", "thread_entry_not_exec",
     "copy_from_code_refused",
@@ -1859,11 +1866,17 @@ S3_SMOKE = [
     # contended by both
     "smp_up", "core_place", "core_wake", "core_tick", "core_timer",
     "core_kill", "core_stop", "core_stop_idle", "core_lock", "pktring",
+    # a copy into a client's area on one core while the client unmaps it on
+    # the other, and a client ended for its area while its thread runs on the
+    # other core
+    "core_area_unmap", "core_area_doom",
 ]
 
 # The gate's two-core cases the ESP32-S3 smoke builds, on both of its boards:
 # every one but those of a domain's removal and replay (`core_map_grow`,
-# `core_unmap`, `core_unmap_remap`), which a Flat board has nothing of;
+# `core_unmap`, `core_unmap_remap`), which a Flat board has nothing of (the
+# two area cases hold what the grant record and the end of a process decide,
+# which a Flat board has, and stay);
 # `core_parallel` and `core_refused`, whose two children the board's one
 # child region (`child_region_len`) does not hold; and `stock_cores`, an
 # image described for riscv32.
@@ -1875,6 +1888,7 @@ CORE_CASES_S3 = [
     "core_kill", "core_kill_trap", "core_kill_busy", "core_kill_exit",
     "core_exit_sibling", "core_fault_sibling", "core_two_ends",
     "core_lock_churn", "core_section", "core_lock", "pktring",
+    "core_area_unmap", "core_area_doom",
 ]
 
 # The images `--emit-set l0` writes for the part, as (case, clock key, flash
@@ -1995,6 +2009,9 @@ E32_SMOKE = [
     "iomemory_carve",
     # IPC through a wait that parks
     "pipe_taken",
+    # the area ops: a copy from a client to root, and a client whose memory
+    # goes under an area (the one-child shape, `_area_one_child_cases`)
+    "area_one_basics", "area_one_gone",
     # each fault kind
     "death_fault", "stack_overflow", "stack_overflow_exit",
     "stack_overflow_panic", "stack_peak_depth", "stack_peak_margin", "grow_faults",
@@ -2096,6 +2113,8 @@ R8_SMOKE = [
     # the second core started after the PSRAM's bring-up, and a process on
     # it in place from flash
     "core_place_r8",
+    # an area in the PSRAM, copied aligned and at odd addresses
+    "area_psram",
     # the console servers on this board, each built under a `SAWC` with no
     # `-Oz` as a radio image is: the UART driver's claim and its lines, and
     # the console service
@@ -4009,88 +4028,17 @@ def _area_ops_cases():
     return cases + _area_ops_mutants(cases)
 
 
-def _area_ops_mutants(cases):
-    """The cases that hold each area op's checks to a kernel without that
-    check (`mutate`, `expect_red`): each takes the one check out, or moves it,
-    and its clean case's expectations must see it, by the line of the first
-    variant that no longer ends as it should (`red_by`).
-
-    - `area_basics_mutant_nocopy`: the op answers and copies nothing.
-    - `area_unaligned_mutant_align`: the server's buffer is asked for a word's
-      alignment.
-    - `area_full_mutant_bound`: the length test refuses the maximum too.
-    - `area_overlap_mutant_forward`: the copy never runs from the top down.
-    - `area_query_mutant_offset`: an offset at the area's length is refused.
-    - `area_server_range_mutant_norange`, `_mutant_nowrap` and `_mutant_order`:
-      no range test, one that wraps, and one asked after the claim, the
-      sender and the lend.
-    - `area_over_limit_mutant_nolength` and `_mutant_noindex`: the count
-      word's length and index are not asked.
-    - `area_server_buffer_mutant_nobuffer` and `_mutant_order`: the server's
-      buffer is not asked, and is asked after the claim.
-    - `area_access_denied_mutant_right`: the right is not asked.
-    - `area_after_reply_mutant_noconsume`: a reply leaves the obligation's
-      word standing.
-    - `area_after_abandon_mutant_claim`: an abandoned claim is not asked.
-    - `area_sender_dead_mutant_alive`: the sender's record is not asked
-      whether it is the sender's.
-    - `area_client_unmapped_mutant_spare` and `_mutant_blame_server`: the
-      refusal of the client's rows answers `NoArea` and ends no one, and ends
-      the server.
-    - `area_remapped_readonly_mutant_direction` and
-      `area_remapped_alias_mutant_nowalk`: the client's rows are asked as a
-      source for a write, and the walk of executable rows is not made.
-    - `area_regrant_mutant_stale` and `_mutant_stale_nogen`, and the first
-      of them on `area_remapped`: the op keeps the translation its first op
-      made, and the generation test of the cross door is dropped as well (the
-      bytes of a memory mapped again at its address are the same bytes, so
-      the second is red only where they have gone to another use).
-    - `area_root_unmapped_mutant_spare` and `_mutant_noroot`: the refusal ends
-      no one, and the end of root is not the machine's.
-    """
-    by_name = {c["name"]: c for c in cases}
+def _area_stale_edits():
+    """The kernel edits of the stale mutants (`mutate`), as (`stale`,
+    `nogen`): the first keeps a held span on each area, set by the first op
+    that copies and used by every later one; the second drops the cross
+    door's generation test, to follow the first."""
     dispatch = "dispatch.saw"
     span = "span.saw"
     objects = "objects.saw"
-    sched = "sched.saw"
-
-    def mutant(base, suffix, mutate, variant, pair=None, **extra):
-        clean = by_name[base]
-        if "expect_out" in clean and pair is not None:
-            red_by = [f"SOS areaops: variant {variant}: client {pair[0]} "
-                      f"server {pair[1]}"]
-        else:
-            red_by = extra.pop("red_by", [])
-        return dict(clean, name=f"{base}_mutant_{suffix}", mutate=mutate,
-                    expect_red=True, red_by=red_by, **extra)
-
-    ok = (AREA_TAKEN, AREA_TAKEN)
-    arg = (AREA_TAKEN, AREA_BAD_ARG)
-    buf = (AREA_TAKEN, AREA_BAD_BUFFER)
-    gone = (AREA_BAD_BUFFER, AREA_TAKEN)
-
-    step5 = ("    if offset > held || len > held - offset {\n"
-             "        fault_process(p, FaultReason.BadArg)\n    }\n")
-    claim = ("    if claims == 0 {\n"
-             "        return op_status(SosStatus.PeerClosed)\n    }\n")
-    mine = ("    let mine = if len != 0 {\n"
-            "        try processes().at(b).grants.checked(\n"
-            "            UserAddr(word: buf), len, if read { DEST } else { SOURCE },\n"
-            "            align: 1) catch { fault_process(p, error) }\n"
-            "    } else {\n"
-            "        no_bytes(if read { DEST } else { SOURCE })\n    }\n")
-    sender_alive_test = ("    if not sender_alive(x) {\n"
-                         "        return op_status(SosStatus.Revoked)\n    }\n"
-                         "    let sender = ProcessIndex(")
-    doom = "            doom_process(sender, FaultReason.BadBuffer)\n"
     translate = ("        let theirs = try processes().at(sb).grants.checked(\n"
                  "            lent_at.plus(offset), len, if read { SOURCE } else { DEST },\n"
                  "            align: 1) catch {\n")
-    copy = ("        if read {\n"
-            "            copy_across(&mine, generation_of(b), &theirs, generation_of(sb))\n"
-            "        } else {\n"
-            "            copy_across(&theirs, generation_of(sb), &mine, generation_of(b))\n"
-            "        }\n")
     # The kept translation of the stale mutants: a held span on each area, set
     # by the first op that copies and used by every later one, through an
     # accessor that answers it as the span it was made as.
@@ -4135,6 +4083,88 @@ def _area_ops_mutants(cases):
         (span, "    if from.gen != from_gen {\n        fatal_kernel(\"a copy across from",
          "    if false && from.gen != from_gen {\n        fatal_kernel(\"a copy across from"),
     ]
+    return stale, nogen
+
+
+def _area_ops_mutants(cases):
+    """The cases that hold each area op's checks to a kernel without that
+    check (`mutate`, `expect_red`): each takes the one check out, or moves it,
+    and its clean case's expectations must see it, by the line of the first
+    variant that no longer ends as it should (`red_by`).
+
+    - `area_basics_mutant_nocopy`: the op answers and copies nothing.
+    - `area_unaligned_mutant_align`: the server's buffer is asked for a word's
+      alignment.
+    - `area_full_mutant_bound`: the length test refuses the maximum too.
+    - `area_overlap_mutant_forward`: the copy never runs from the top down.
+    - `area_query_mutant_offset`: an offset at the area's length is refused.
+    - `area_server_range_mutant_norange`, `_mutant_nowrap` and `_mutant_order`:
+      no range test, one that wraps, and one asked after the claim, the
+      sender and the lend.
+    - `area_over_limit_mutant_nolength` and `_mutant_noindex`: the count
+      word's length and index are not asked.
+    - `area_server_buffer_mutant_nobuffer` and `_mutant_order`: the server's
+      buffer is not asked, and is asked after the claim.
+    - `area_access_denied_mutant_right`: the right is not asked.
+    - `area_after_reply_mutant_noconsume`: a reply leaves the obligation's
+      word standing.
+    - `area_after_abandon_mutant_claim`: an abandoned claim is not asked.
+    - `area_sender_dead_mutant_alive`: the sender's record is not asked
+      whether it is the sender's.
+    - `area_client_unmapped_mutant_spare` and `_mutant_blame_server`: the
+      refusal of the client's rows answers `NoArea` and ends no one, and ends
+      the server.
+    - `area_remapped_readonly_mutant_direction` and
+      `area_remapped_alias_mutant_nowalk`: the client's rows are asked as a
+      source for a write, and the walk of executable rows is not made.
+    - `area_regrant_mutant_stale` and `_mutant_stale_nogen`, and the first
+      of them on `area_remapped`: the op keeps the translation its first op
+      made, and the generation test of the cross door is dropped as well (the
+      bytes of a memory mapped again at its address are the same bytes, so
+      the second is red only where they have gone to another use).
+    - `area_root_unmapped_mutant_spare` and `_mutant_noroot`: the refusal ends
+      no one, and the end of root is not the machine's.
+    """
+    by_name = {c["name"]: c for c in cases}
+    dispatch = "dispatch.saw"
+    span = "span.saw"
+    sched = "sched.saw"
+
+    def mutant(base, suffix, mutate, variant, pair=None, **extra):
+        clean = by_name[base]
+        if "expect_out" in clean and pair is not None:
+            red_by = [f"SOS areaops: variant {variant}: client {pair[0]} "
+                      f"server {pair[1]}"]
+        else:
+            red_by = extra.pop("red_by", [])
+        return dict(clean, name=f"{base}_mutant_{suffix}", mutate=mutate,
+                    expect_red=True, red_by=red_by, **extra)
+
+    ok = (AREA_TAKEN, AREA_TAKEN)
+    arg = (AREA_TAKEN, AREA_BAD_ARG)
+    buf = (AREA_TAKEN, AREA_BAD_BUFFER)
+    gone = (AREA_BAD_BUFFER, AREA_TAKEN)
+
+    step5 = ("    if offset > held || len > held - offset {\n"
+             "        fault_process(p, FaultReason.BadArg)\n    }\n")
+    claim = ("    if claims == 0 {\n"
+             "        return op_status(SosStatus.PeerClosed)\n    }\n")
+    mine = ("    let mine = if len != 0 {\n"
+            "        try processes().at(b).grants.checked(\n"
+            "            UserAddr(word: buf), len, if read { DEST } else { SOURCE },\n"
+            "            align: 1) catch { fault_process(p, error) }\n"
+            "    } else {\n"
+            "        no_bytes(if read { DEST } else { SOURCE })\n    }\n")
+    sender_alive_test = ("    if not sender_alive(x) {\n"
+                         "        return op_status(SosStatus.Revoked)\n    }\n"
+                         "    let sender = ProcessIndex(")
+    doom = "            doom_process(sender, FaultReason.BadBuffer)\n"
+    copy = ("        if read {\n"
+            "            copy_across(&mine, generation_of(b), &theirs, generation_of(sb))\n"
+            "        } else {\n"
+            "            copy_across(&theirs, generation_of(sb), &mine, generation_of(b))\n"
+            "        }\n")
+    stale, nogen = _area_stale_edits()
     walk = ("if (self.rows[i].perms & EXECUTE) != 0 || self.exec_alias ||\n"
             "                   bytes == 0 {")
     return [
@@ -4415,6 +4445,215 @@ def _area_lend_mutants(cases):
                [(refs, "let given = mint_handle(p, ref.obj_type, ref.rights, ref.target)",
                  "let given = mint_capped(p, ref.obj_type, ref.rights, ref.target)")],
                0, (AREA_TAKEN, AREA_BAD_HANDLE, AREA_TAKEN)),
+    ]
+
+
+# Message areas on two cores and on the boards that have one child region
+# (spec §2.1): root serves one child's requests, so a board with a single
+# child region runs them, and `tests/areakit` says what each round does. The
+# one child is `child-area-core`, whose build input `areacase` says what it
+# lends.
+AREA_SERVE_ROOT_PKG = os.path.join(TESTS_DIR, "area-serve-root")
+AREA_GONE_ROOT_PKG = os.path.join(TESTS_DIR, "area-gone-root")
+CORE_AREA_UNMAP_PKG = os.path.join(TESTS_DIR, "core-area-unmap")
+CORE_AREA_DOOM_PKG = os.path.join(TESTS_DIR, "core-area-doom")
+CHILD_AREA_CORE_PKG = os.path.join(TESTS_DIR, "child-area-core")
+
+# The pool root allocates the client's pages from: two pieces for each of the
+# rounds that map a second page, two pages a piece.
+AREA_CORE_POOL = 0x6000
+
+
+def _area_core_case(name, root, area_case, lines, **extra):
+    """A case of `tests/areakit`: one root and one child of
+    `child-area-core` built for `area_case`, holding `lines` and the round's
+    closing line."""
+    return dict({
+        "name": name,
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": root,
+        "children": [CHILD_AREA_CORE_PKG],
+        "heap_pools": [AREA_CORE_POOL],
+        "inputs": {"areacase": f"tests/child-area-core/cases/{area_case}.saw"},
+        "expect_out": ["{banner}", *lines, "SOS areakit: done"],
+        "expect_clean_exit": True,
+    }, **extra)
+
+
+def _area_one_child_cases():
+    """The cases of the boards with one child region, which the gate's
+    two-process cases do not fit: the S3 and the ESP32 smokes boot them.
+    Root serves the one child, and the gate runs them too, so the shape is
+    held where a kernel can be changed (`mutate`):
+
+    - `area_one_basics_mutant_nocopy`: the op answers and copies nothing.
+    - `area_one_gone_mutant_spare`: the refusal of the client's rows answers
+      `NoArea` and ends no one.
+    """
+    def served(requests, lines):
+        return [*lines, f"SOS areaserve: {requests} requests served\n",
+                f"SOS areaserve: the client ended status={AREA_TAKEN}\n"]
+
+    def read(n, area, length):
+        return f"SOS areaserve: request {n}: read area {area}, {length} bytes\n"
+
+    def wrote(n, area, length):
+        return f"SOS areaserve: request {n}: wrote area {area}, {length} bytes\n"
+
+    gone = [f"SOS areagone: variant {v}: client {AREA_BAD_BUFFER} "
+            f"server {AREA_TAKEN - 65536}\n" for v in range(2)]
+    cases = [
+        _area_core_case("area_one_basics", AREA_SERVE_ROOT_PKG, "basics",
+                        served(1, [read(0, 0, 100), wrote(0, 1, 200)])),
+        _area_core_case("area_one_unaligned", AREA_SERVE_ROOT_PKG, "unaligned",
+                        served(1, [read(0, 0, 61), wrote(0, 1, 197)])),
+        _area_core_case("area_one_gone", AREA_GONE_ROOT_PKG, "gone", gone),
+    ]
+    dispatch = "dispatch.saw"
+    copy = ("        if read {\n"
+            "            copy_across(&mine, generation_of(b), &theirs, generation_of(sb))\n"
+            "        } else {\n"
+            "            copy_across(&theirs, generation_of(sb), &mine, generation_of(b))\n"
+            "        }\n")
+    doom = "            doom_process(sender, FaultReason.BadBuffer)\n"
+    return cases + [
+        dict(cases[0], name="area_one_basics_mutant_nocopy",
+             mutate=[(dispatch, copy, "")], expect_red=True,
+             red_by=[read(0, 0, 100).rstrip("\n")]),
+        dict(cases[2], name="area_one_gone_mutant_spare",
+             mutate=[(dispatch, doom, "")], expect_red=True,
+             red_by=[gone[0].rstrip("\n")]),
+    ]
+
+
+def _area_board_cases(arch):
+    """The message-area cases of the ESP32-S3's own memory, each a described
+    image (`tests/images/area_*`) whose client lends areas over what only
+    this part has, and whose HAL slip turns its own line red (`mutate`,
+    `expect_red`, the smoke judging it as the gate does):
+
+    - `area_flash_rodata`: an area over the client's read-only data, which the
+      part uses in place in flash and reads through the data window, at an
+      odd address, copied in two pieces to a buffer of root's.
+      `area_flash_rodata_mutant_oddbyte` has the HAL's translation of the
+      data window (`phys_to_virt`, which the cross door reaches a row's bytes
+      through, as the loader reaches an image's) take an odd address one byte
+      on, as a broken byte path from flash would: the copy reads other bytes,
+      and the server's line is not printed.
+    - `area_psram`: areas over a page of a pool in the PSRAM, aligned and
+      odd, on the R8 board (`_xtensa_smoke`).
+      `area_psram_mutant_noram` has the board's `map_source_ok` take no
+      PSRAM as process RAM: the client cannot map its page and ends at its
+      first step.
+    """
+    flash = {
+        "name": "area_flash_rodata",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {arch["name"]: "area_flash_rodata_s3.toml"},
+        "expect_out": ["{banner}",
+                       "SOS areaserve: request 0: read area 0, 63 bytes",
+                       f"root: client ended status={AREA_TAKEN}",
+                       f"root: server ended status={AREA_TAKEN}"],
+        "expect_clean_exit": True,
+    }
+    odd = (
+        "public func phys_to_virt(pa: UInt) -> UInt {\n"
+        "    if pa >= FLASH_DBUS && pa < FLASH_DBUS + FLASH_WINDOW_LEN &&\n"
+        "       (pa & 1) == 1 {\n"
+        "        return pa + 1\n"
+        "    }\n"
+        "    pa\n"
+        "}\n\n")
+    marker = ("/// Does the user address `link` name the `len` bytes the kernel "
+              "holds at\n")
+    dbus = dict(
+        flash, name="area_flash_rodata_mutant_oddbyte",
+        image_file={arch["name"]: "area_flash_rodata_mutant_s3.toml"},
+        mutate=[("hal", "lib.saw", "    phys_to_virt, PROF_SAMPLER, ",
+                 "    PROF_SAMPLER, "),
+                ("hal", "lib.saw", marker, odd + marker)],
+        expect_red=True,
+        red_by=["SOS areaserve: request 0: read area 0, 63 bytes"])
+    return [flash, dbus]
+
+
+def _core_area_cases():
+    """The cross-core cases of message areas: the client's end and its
+    unmap, made on one core while root copies on the other
+    (`tests/areakit` says how each round is made and what turns it red).
+    They boot on every board with two cores, and wait on what the other core
+    does, never on the clock.
+
+    - `core_area_unmap`: a copy into an area on one core while a thread of
+      the client unmaps it on the other. Each copy that answers `Ok` is made
+      before the unmap's first pass, and the first one after the flag the
+      unmap's thread sets answers `NoArea`.
+    - `core_area_unmap_mutant_stale` and `_mutant_stale_nogen`: the op keeps
+      the translation its first op made, which the cross door's generation
+      test stops, and with that test dropped too the copy after the unmap
+      lands in memory that has gone elsewhere.
+    - `core_area_doom`: the client's end is owed while its thread runs on the
+      other core: the end is deferred and that core sent the reschedule
+      interrupt, and until it is made every op on the exchange answers
+      something other than `Ok`.
+    - `core_area_doom_mutant_nodefer`: the end is paid at once under the
+      core that still runs the client (riscv32 alone: only there does the
+      other core keep the client's protection entries).
+    - `core_area_doom_held` and `core_area_doom_mutant_nodoomtest`: the
+      same round on an emulator that counts instructions (`-icount`), which
+      runs the cores one at a time. Core 1 takes the reschedule interrupt
+      only when core 0's turn ends, so the op of no bytes root makes at once
+      after the copy meets the client's end still owed, every time. The
+      kernel answers `NoArea` there; one without the doomed test answers
+      `Ok`. With the cores running together (`core_area_doom`) core 1 is
+      nearly always quicker than that op, which finds the client already
+      gone (`PeerClosed`), so that case holds the end across cores and not
+      this test.
+    """
+    unmap = _area_core_case(
+        "core_area_unmap", CORE_AREA_UNMAP_PKG, "unmap",
+        ["SOS coreareaunmap: no copy was made after the unmap\n",
+         "SOS coreareaunmap: the copies ended at NoArea\n",
+         "SOS coreareaunmap: the page holds the last copy's number\n",
+         f"SOS coreareaunmap: the client ended status={AREA_BAD_BUFFER}\n"],
+        arches=["riscv32", "arm64"])
+    doom = _area_core_case(
+        "core_area_doom", CORE_AREA_DOOM_PKG, "doom",
+        ["SOS coreareadoom: the copy after the unmap answered NoArea\n",
+         "SOS coreareadoom: the op of no bytes did not answer Ok\n",
+         f"SOS coreareadoom: the client ended status={AREA_BAD_BUFFER}\n",
+         "SOS coreareadoom: the second child never read the first's pattern\n",
+         "SOS coreareadoom: the second child ended status=65536\n"],
+        arches=["riscv32", "arm64"],
+        # The client's fault is reported once.
+        expect_regex=[r"\A(?![\s\S]*SOS: process fault[\s\S]*"
+                      r"SOS: process fault)"])
+    held = dict(doom, name="core_area_doom_held",
+                qemu_args=["-icount", "shift=0,align=off,sleep=off"])
+    stale, nogen = _area_stale_edits()
+    dispatch = "dispatch.saw"
+    sched = "sched.saw"
+    return [
+        unmap, doom,
+        dict(unmap, name="core_area_unmap_mutant_stale", mutate=stale,
+             expect_red=True,
+             red_by=["SOS coreareaunmap: no copy was made after the unmap"]),
+        dict(unmap, name="core_area_unmap_mutant_stale_nogen",
+             mutate=stale + nogen, expect_red=True,
+             red_by=["SOS coreareaunmap: no copy was made after the unmap"]),
+        dict(doom, name="core_area_doom_mutant_nodefer", arches=["riscv32"],
+             mutate=[(sched, "    if c >= 0 {\n        DOOM_DEFERRED = true",
+                      "    if c >= 0 && false {\n        DOOM_DEFERRED = true")],
+             expect_red=True,
+             red_by=["SOS coreareadoom: the second child never read the "
+                     "first's pattern"]),
+        held,
+        dict(held, name="core_area_doom_mutant_nodoomtest",
+             mutate=[(dispatch, "    if was_ended || doomed(sender) {",
+                      "    if was_ended {")],
+             expect_red=True,
+             red_by=["SOS coreareadoom: the op of no bytes did not answer "
+                     "Ok"]),
     ]
 
 
@@ -17219,6 +17458,8 @@ TEST_CASES = [
     *_area_ops_cases(),
     *_area_lend_cases(),
     *_area_profile_cases(),
+    *_area_one_child_cases(),
+    *_core_area_cases(),
     {
         # The money shot on riscv32. Read the transcript as an order:
         #
@@ -25654,6 +25895,12 @@ def _mutant_profile(arch, profile, case):
             f.write(text.replace(old, new))
     with open(profile) as f:
         description = json.load(f)
+    if "hal" in copies:
+        # The profile says whose copy its `hal` is, which the builder's board
+        # check holds to the board's own directory.
+        description["hal_copy_of"] = next(
+            m.partition("=")[2] for m in description["module_paths"]
+            if m.partition("=")[0] == "hal")
     description["module_paths"] = [
         f"{m.partition('=')[0]}={copies[m.partition('=')[0]]}"
         if m.partition("=")[0] in copies else m
@@ -33958,6 +34205,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                      *[f"stack_peak_{b}" for b in STACK_PEAK_S3_BASES],
                      "death_record", "console_claim", "pipe_taken",
                      "random_api", "random_boots_differ",
+                     # The area ops in the one-child shape.
+                     "area_one_basics", "area_one_unaligned",
+                     "area_one_gone",
                      # The second core (ABI.md §21): the gate's two-core
                      # cases, but those of a domain's removal and replay,
                      # which a Flat board has nothing of.
@@ -35733,6 +35983,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         return dict(case, name=name, board="r8", expect_out=out,
                     flash_commands=flash_once)
     process_cases += _area_profile_board_cases(arch, esp32)
+    if not esp32:
+        process_cases += _area_board_cases(arch)
     r8_left_out = [case["name"] for case in process_cases
                    if case.get("image_file") or case.get("expect_build_error")
                    or case["name"] in s3_only]
@@ -35766,6 +36018,36 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         expect_regex=[_area_profile_regex(False)],
         image_file={ESP32S3_R8_ARCH["name"]: "area_profile_stamps_r8.toml"},
         flash_commands=flash_once))
+    # The message areas over the PSRAM (`area_psram_r8.toml`): the client's
+    # pool is the PSRAM's, and it lends areas over a page of it, aligned and
+    # at odd addresses. Without the PSRAM as process RAM for a map the client
+    # cannot map its page and ends at its first step.
+    if not esp32:
+        psram_lines = [
+            "SOS areaserve: request 0: read area 0, 100 bytes",
+            "SOS areaserve: request 0: wrote area 1, 200 bytes",
+            "SOS areaserve: request 1: read area 0, 61 bytes",
+            "SOS areaserve: request 1: wrote area 1, 197 bytes",
+            f"root: client ended status={AREA_TAKEN}",
+            f"root: server ended status={AREA_TAKEN}"]
+        psram = {
+            "name": "area_psram",
+            "board": "r8",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {ESP32S3_R8_ARCH["name"]: "area_psram_r8.toml"},
+            "expect_out": ["{banner}", psram_up_line, *psram_lines],
+            "expect_clean_exit": True,
+            "flash_commands": flash_once,
+        }
+        process_cases += [psram, dict(
+            psram, name="area_psram_mutant_noram",
+            image_file={ESP32S3_R8_ARCH["name"]: "area_psram_mutant_r8.toml"},
+            mutate=[("hal", "lib.saw",
+                     "public func map_source_ok(base: UInt, top: UInt) -> Bool {\n"
+                     "    process_ram(base, top, psram_bytes())",
+                     "public func map_source_ok(base: UInt, top: UInt) -> Bool {\n"
+                     "    process_ram(base, top, 0)")],
+            expect_red=True, red_by=[psram_lines[0]])]
     # Cases at the hot key `all`: the shipping kernel with every group of
     # `kernel/hot.txt` and the HAL's list linked into IRAM, so a stale entry in
     # any group fails the link of these (the board's default places `core`
