@@ -1,0 +1,90 @@
+// What the import writes from the vendored inputs: the three generated
+// headers, the block of source lists in `Saw.toml` and the table of Linux
+// system call numbers, each as the text it is and as the refusals it makes.
+
+import vendor.musl.{alltypes, block_of, linux_syscalls, syscall_h, version_h, with_block}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func expect(got: String, want: String, what: String) {
+    if not got.equals(want) {
+        print("{what}")
+        print("--- want\n{want}--- got\n{got}---")
+    }
+    assert(got.equals(want), what)
+}
+
+/// What a table made of `text` refuses with, or "" when it is made.
+func refusal(text: String) -> String {
+    match linux_syscalls(text) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func headers() {
+    // The three kinds of line musl's `mkalltypes.sed` rewrites, each followed
+    // by an empty line, and the lines it leaves be.
+    let arch = "#define _Int64 long\n\nTYPEDEF unsigned int nlink_t;\nSTRUCT timespec \{ time_t tv_sec; long tv_nsec; \};\n"
+    let generic = "UNION sigval \{ int sival_int; void *sival_ptr; \};\n#ifndef __cplusplus\nTYPEDEF struct _IO_FILE FILE;\n#endif\nTYPEDEF broken\n"
+    let want = "#define _Int64 long\n\n#if defined(__NEED_nlink_t) && !defined(__DEFINED_nlink_t)\ntypedef unsigned int nlink_t;\n#define __DEFINED_nlink_t\n#endif\n\n#if defined(__NEED_struct_timespec) && !defined(__DEFINED_struct_timespec)\nstruct timespec \{ time_t tv_sec; long tv_nsec; \};\n#define __DEFINED_struct_timespec\n#endif\n\n#if defined(__NEED_union_sigval) && !defined(__DEFINED_union_sigval)\nunion sigval \{ int sival_int; void *sival_ptr; \};\n#define __DEFINED_union_sigval\n#endif\n\n#ifndef __cplusplus\n#if defined(__NEED_FILE) && !defined(__DEFINED_FILE)\ntypedef struct _IO_FILE FILE;\n#define __DEFINED_FILE\n#endif\n\n#endif\nTYPEDEF broken\n"
+    expect(alltypes(arch, generic), want, "alltypes.h")
+
+    // `syscall.h` has each name twice: as `__NR_` and as `SYS_`.
+    let numbers = "#define __NR_read 63\n#define __NR_write\t64\n"
+    expect(syscall_h(numbers), "{numbers}#define SYS_read 63\n#define SYS_write\t64\n", "syscall.h")
+
+    expect(version_h("1.2.6\n"), "#define VERSION \"1.2.6\"\n", "version.h")
+}
+
+func block() {
+    let manifest = "a\n    # vendor: begin\n    \"x\",\n    # vendor: end\nb\n"
+    let old = try! block_of(manifest)
+    expect(old.join("|"), "    \"x\",", "the block read")
+    let fresh: Vector<String> = ["    \"y\",", "    \"z\","]
+    let made = try! with_block(manifest, &fresh)
+    expect(made, "a\n    # vendor: begin\n    \"y\",\n    \"z\",\n    # vendor: end\nb\n", "the block replaced")
+    let empty = Vector<String>()
+    expect(try! with_block(manifest, &empty), "a\n    # vendor: begin\n    # vendor: end\nb\n", "the block emptied")
+
+    // A manifest with no block, or with its markers the wrong way round, is
+    // refused, and so is one the replacement would not find.
+    let lost = match block_of("a\nb\n") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    check(lost.contains("vendor: begin") && lost.contains("vendor: end"), "no block: {lost}")
+    let swapped = match block_of("    # vendor: end\n    # vendor: begin\n") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    check(swapped.contains("in that order"), "markers the wrong way round: {swapped}")
+}
+
+func table() {
+    let made = try! linux_syscalls("#define __NR_read 63\n#define __NR_rt_sigaction\t134\n#define __NR_renameat2 276\n\n")
+    check(made.contains("public enum LinuxSyscall: Int \{\n    case Read = 63,\n    case RtSigaction = 134,\n    case Renameat2 = 276,\n\}\n"), "the cases, in order: {made}")
+    check(made.starts_with("//! The Linux system call numbers"), "the header")
+
+    let twice = refusal("#define __NR_read 63\n#define __NR_read 64\n")
+    check(twice.contains("line 2") && twice.contains("Read") && twice.contains("second time"), "a name twice: {twice}")
+    let joined = refusal("#define __NR_a_b 1\n#define __NR_a__b 2\n")
+    check(joined.contains("line 2") && joined.contains("case AB"), "two names, one case: {joined}")
+    let same = refusal("#define __NR_read 63\n#define __NR_pread 63\n")
+    check(same.contains("line 2") && same.contains("number 63"), "a number twice: {same}")
+    let bad = refusal("#define __NR_read 63\nread 64\n")
+    check(bad.contains("line 2") && bad.contains("not `#define __NR_name number`"), "a line that is no definition: {bad}")
+    let word = refusal("#define __NR_read sixty\n")
+    check(word.contains("line 1") && word.contains("not a number"), "a name for a number: {word}")
+}
+
+func main() {
+    headers()
+    block()
+    table()
+}

@@ -1,0 +1,178 @@
+//! Files, directories and the one program the tool runs.
+
+import std.data.{Data}
+import std.directory.{Directory}
+import std.file.{File}
+import std.path.{Path}
+import std.process.{Command}
+import vendor.failure.{VendorError}
+
+/// Runs `argv` (the program, then its arguments) to completion and answers
+/// what it printed on its standard output; one that cannot be started or
+/// exits with anything but 0 is a failure carrying what it printed.
+public func tool_stdout(argv: &Vector<String>) -> Result<String, VendorError> {
+    guard let program = argv.get(0) else {
+        return VendorError(message: "internal: a command with no program")
+    }
+    var cmd = Command(program: program)
+    var i = 1
+    while i < argv.len() {
+        try! cmd.arg(argv.get(i) ?? "")
+        i = i + 1
+    }
+    let out = try cmd.output() catch {
+        return VendorError(message: "could not run {argv.join(" ")}: {error}")
+    }
+    if not out.success() {
+        return VendorError(message: "command failed ({out.exit_code}): {argv.join(" ")}\n{out.stdout}")
+    }
+    return out.stdout
+}
+
+/// The whole of the file at `path`.
+public func read_file(path: String) -> Result<Data, VendorError> {
+    var f = try File.open(Path(s: path)) catch {
+        return VendorError(message: "could not open {path}: {error}")
+    }
+    let bytes = try f.read() catch {
+        return VendorError(message: "could not read {path}: {error}")
+    }
+    return bytes
+}
+
+/// The file at `path` as text.
+public func read_text(path: String) -> Result<String, VendorError> {
+    let bytes = try read_file(path)
+    let text = try bytes.to_string() catch {
+        return VendorError(message: "{path} is not UTF-8 text")
+    }
+    return text
+}
+
+/// Whether `path` lists as a directory. `Directory.exists` answers for a file
+/// too, and std tells the two apart by listing one.
+public func is_directory(path: String) -> Bool {
+    let _ = try Directory.list(Path(s: path)) catch {
+        return false
+    }
+    true
+}
+
+/// Makes `path` a directory, with its parents.
+public func ensure_directory(path: String) -> Result<Void, VendorError> {
+    if is_directory(path) {
+        return
+    }
+    let dir = Path(s: path)
+    if let up = dir.parent() {
+        let above = up.as_string()
+        if not above.is_empty() {
+            try ensure_directory(above)
+        }
+    }
+    try Directory.create(dir) catch {
+        if is_directory(path) {
+            return
+        }
+        return VendorError(message: "could not create the directory {path}: {error}")
+    }
+    return
+}
+
+/// Replaces the file at `path` with `bytes`, making its directory first.
+public func write_file(path: String, bytes: Data) -> Result<Void, VendorError> {
+    if let up = Path(s: path).parent() {
+        let above = up.as_string()
+        if not above.is_empty() {
+            try ensure_directory(above)
+        }
+    }
+    let size = bytes.len()
+    let f = try File.create(Path(s: path)) catch {
+        return VendorError(message: "could not create {path}: {error}")
+    }
+    let written = try f.write(bytes) catch {
+        return VendorError(message: "could not write {path}: {error}")
+    }
+    if written != size {
+        return VendorError(message: "short write to {path} ({written} of {size} bytes)")
+    }
+    return
+}
+
+/// Replaces the file at `path` with `text`.
+public func write_text(path: String, text: String) -> Result<Void, VendorError> {
+    let bytes = try! text.to_data()
+    write_file(path, bytes)
+}
+
+/// Every file under the directory `root`, as paths from `root` with `/`
+/// between the names, in byte order. A directory is walked and not listed.
+public func files_under(root: String) -> Result<Vector<String>, VendorError> {
+    var out = Vector<String>()
+    try walk(root, "", &var out)
+    out.sort()
+    return move out
+}
+
+func walk(root: String, below: String, out: &var Vector<String>) -> Result<Void, VendorError> {
+    let here = if below.is_empty() { root } else { "{root}/{below}" }
+    let entries = try Directory.list(Path(s: here)) catch {
+        return VendorError(message: "could not list {here}: {error}")
+    }
+    var i = 0
+    while i < entries.len() {
+        let name = (entries.get(i)!).file_name() ?? ""
+        i = i + 1
+        let relative = if below.is_empty() { name } else { "{below}/{name}" }
+        if is_directory("{root}/{relative}") {
+            try walk(root, relative, &var out)
+        } else {
+            try! out.push(relative)
+        }
+    }
+    return
+}
+
+/// Copies the file `from` to `to`, byte for byte.
+public func copy_file(from: String, to: String) -> Result<Void, VendorError> {
+    let bytes = try read_file(from)
+    write_file(to, bytes)
+}
+
+/// The SHA-256 of each of `paths`, in order, as 64 lowercase hex digits,
+/// asked of `shasum` a few hundred files at a time.
+public func sha256_of(paths: &Vector<String>) -> Result<Vector<String>, VendorError> {
+    var out = Vector<String>()
+    var at = 0
+    while at < paths.len() {
+        var argv: Vector<String> = ["shasum", "-a", "256"]
+        var taken = 0
+        while taken < 200 && at + taken < paths.len() {
+            try! argv.push(paths.get(at + taken) ?? "")
+            taken = taken + 1
+        }
+        let said = try tool_stdout(&argv)
+        let lines = try! said.split("\n")
+        var seen = 0
+        var l = 0
+        while l < lines.len() {
+            let line = lines.get(l) ?? ""
+            l = l + 1
+            if line.is_empty() {
+                continue
+            }
+            let space = line.index_of(32) ?? -1
+            if space != 64 {
+                return VendorError(message: "shasum answered a line that is not a digest: {line}")
+            }
+            try! out.push(line.substring(0, 64))
+            seen = seen + 1
+        }
+        if seen != taken {
+            return VendorError(message: "shasum answered {seen} digests for {taken} files")
+        }
+        at = at + taken
+    }
+    return move out
+}

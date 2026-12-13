@@ -1,0 +1,432 @@
+//! What the musl import writes, as pure functions of text: which of a
+//! release's files the package takes, the headers its build generates, the
+//! source lists of its manifest and the table of Linux syscall numbers.
+//!
+//! The rules are musl's own, applied for aarch64: musl's makefile compiles
+//! `src/*/*.c`, the one allocator it chooses (`src/malloc/mallocng`) and
+//! `src/*/ARCH/*.[csS]`, and a source of the architecture directory replaces
+//! the generic source of the same name. The package takes what that build
+//! compiles, plus the headers, so a directory can be named by a glob.
+
+import vendor.failure.{VendorError}
+
+/// The architecture the package is built for, as musl names it, and the
+/// directory its sources are in.
+func arch_dir() -> String {
+    "/aarch64"
+}
+
+/// The directories of the other ports, under `src/`.
+func other_arches() -> Vector<String> {
+    let names: Vector<String> = ["arm", "i386", "x86_64", "x32", "mips", "mips64",
+                                 "mipsn32", "powerpc", "powerpc64", "s390x", "sh",
+                                 "riscv32", "riscv64", "m68k", "or1k", "microblaze",
+                                 "loongarch64"]
+    return move names
+}
+
+/// Whether `items` holds `item`.
+public func contains(items: &Vector<String>, item: String) -> Bool {
+    var i = 0
+    while i < items.len() {
+        if (items.get(i) ?? "").equals(item) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Whether a directory of `path`, not its file name, is called `name`.
+func has_directory(path: String, name: String) -> Bool {
+    let parts = try! path.split("/")
+    var i = 0
+    while i + 1 < parts.len() {
+        if (parts.get(i) ?? "").equals(name) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Whether the release's file `path` is one the package may take, before the
+/// package's own omissions and the architecture's replacements.
+func wanted(path: String) -> Bool {
+    if path.equals("COPYRIGHT") || path.equals("VERSION") {
+        return true
+    }
+    if path.starts_with("include/") || path.starts_with("arch/aarch64/") || path.starts_with("arch/generic/") {
+        return true
+    }
+    if not path.starts_with("src/") {
+        return false
+    }
+    if path.starts_with("src/malloc/oldmalloc/") {
+        return false
+    }
+    let others = other_arches()
+    var i = 0
+    while i < others.len() {
+        if has_directory(path, others.get(i) ?? "") {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// The generic source an architecture source replaces: the `.c` of the same
+/// name one directory up, or "" for a file that is not in an architecture
+/// directory under `src/`.
+func replaced_by(path: String) -> String {
+    if not path.starts_with("src/") {
+        return ""
+    }
+    let slash = path.last_index_of(47) ?? -1
+    if slash < 0 {
+        return ""
+    }
+    let dir = path.substring(0, slash)
+    let tail = arch_dir()
+    if not dir.ends_with(tail) {
+        return ""
+    }
+    let name = path.substring(slash + 1, path.len())
+    let dot = name.last_index_of(46) ?? -1
+    let stem = if dot > 0 { name.substring(0, dot) } else { name }
+    "{dir.substring(0, dir.len() - tail.len())}/{stem}.c"
+}
+
+/// The files of the release `all` (paths from its top, sorted) that the
+/// package takes: the headers, `COPYRIGHT` and `VERSION`, and the sources musl
+/// compiles for aarch64, less `omitted` (the files the overlay stands in for,
+/// and the one the package leaves out for a reason of its own) and less the
+/// generic sources the architecture's replace. A source an omitted file would
+/// have replaced is therefore kept: an omission removes the file and its
+/// replacement rule with it.
+public func select(all: &Vector<String>, omitted: &Vector<String>) -> Vector<String> {
+    var first = Vector<String>()
+    var i = 0
+    while i < all.len() {
+        let path = all.get(i) ?? ""
+        i = i + 1
+        if wanted(path) && not contains(&omitted, path) {
+            try! first.push(path)
+        }
+    }
+    var replaced = Vector<String>()
+    i = 0
+    while i < first.len() {
+        let generic = replaced_by(first.get(i) ?? "")
+        i = i + 1
+        if not generic.is_empty() {
+            try! replaced.push(generic)
+        }
+    }
+    var out = Vector<String>()
+    i = 0
+    while i < first.len() {
+        let path = first.get(i) ?? ""
+        i = i + 1
+        if not contains(&replaced, path) {
+            try! out.push(path)
+        }
+    }
+    return move out
+}
+
+// =============================================================================
+// Text
+// =============================================================================
+
+/// The lines of `text`, without the empty piece after a last newline.
+public func lines_of(text: String) -> Vector<String> {
+    var lines = try! text.split("\n")
+    if lines.len() > 0 && (lines.get(lines.len() - 1) ?? "x").is_empty() {
+        let _ = lines.pop()
+    }
+    return move lines
+}
+
+/// `text` with a newline after each of `lines`.
+public func joined(lines: &Vector<String>) -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < lines.len() {
+        try! out.append(lines.get(i) ?? "")
+        try! out.append("\n")
+        i = i + 1
+    }
+    out.build()
+}
+
+// =============================================================================
+// bits/alltypes.h
+// =============================================================================
+
+/// What musl's `tools/mkalltypes.sed` makes of one line of `alltypes.h.in`:
+/// each `TYPEDEF type name;`, `STRUCT name body;` and `UNION name body;`
+/// becomes a definition guarded by `__NEED_name` and `__DEFINED_name`, followed
+/// by an empty line, and any other line is as it was.
+func alltypes_line(line: String) -> String {
+    if not line.ends_with(";") {
+        return line
+    }
+    if line.starts_with("TYPEDEF ") {
+        let rest = line.substring(8, line.len() - 1)
+        if let space = rest.last_index_of(32) {
+            let kind = rest.substring(0, space)
+            let name = rest.substring(space + 1, rest.len())
+            return "#if defined(__NEED_{name}) && !defined(__DEFINED_{name})\ntypedef {kind} {name};\n#define __DEFINED_{name}\n#endif\n"
+        }
+        return line
+    }
+    var keyword = ""
+    if line.starts_with("STRUCT") {
+        keyword = "struct"
+    } else if line.starts_with("UNION") {
+        keyword = "union"
+    }
+    if keyword.is_empty() {
+        return line
+    }
+    var at = keyword.len()
+    while at < line.len() && (line.byte_at(at) as Int) == 32 {
+        at = at + 1
+    }
+    if at == keyword.len() {
+        return line
+    }
+    let body = line.substring(at, line.len() - 1)
+    if let space = body.index_of(32) {
+        let name = body.substring(0, space)
+        let rest = body.substring(space + 1, body.len())
+        return "#if defined(__NEED_{keyword}_{name}) && !defined(__DEFINED_{keyword}_{name})\n{keyword} {name} {rest};\n#define __DEFINED_{keyword}_{name}\n#endif\n"
+    }
+    return line
+}
+
+/// `bits/alltypes.h`: the architecture's `alltypes.h.in` and then the generic
+/// one, each line made as `alltypes_line` says.
+public func alltypes(arch_in: String, generic_in: String) -> String {
+    var out = StringBuilder()
+    let texts: Vector<String> = [arch_in, generic_in]
+    var t = 0
+    while t < texts.len() {
+        let lines = lines_of(texts.get(t) ?? "")
+        var i = 0
+        while i < lines.len() {
+            try! out.append(alltypes_line(lines.get(i) ?? ""))
+            try! out.append("\n")
+            i = i + 1
+        }
+        t = t + 1
+    }
+    out.build()
+}
+
+// =============================================================================
+// bits/syscall.h and version.h
+// =============================================================================
+
+/// `bits/syscall.h`: `syscall.h.in` as it is, then each of its `__NR_` lines
+/// again with `SYS_` for the first `__NR_`, which is how musl's makefile makes
+/// the second set of names.
+public func syscall_h(syscall_in: String) -> String {
+    var out = StringBuilder()
+    try! out.append(syscall_in)
+    let lines = lines_of(syscall_in)
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        if line.contains("__NR_") {
+            try! out.append(line.replace("__NR_", "SYS_"))
+            try! out.append("\n")
+        }
+    }
+    out.build()
+}
+
+/// `version.h`, which `src/internal/version.c` includes: the release's
+/// `VERSION`, as musl's makefile writes it for a tree that is not a checkout.
+public func version_h(version: String) -> String {
+    "#define VERSION \"{version.trim()}\"\n"
+}
+
+// =============================================================================
+// The manifest's source lists
+// =============================================================================
+
+/// The marker lines of the block of `Saw.toml` the tool writes.
+public func block_begin() -> String {
+    "    # vendor: begin"
+}
+
+public func block_end() -> String {
+    "    # vendor: end"
+}
+
+/// The glob of each directory of `kept` that holds a kind of source, as
+/// `Saw.toml` says it from the package's directory: one per directory and
+/// extension (`.c`, `.s`, `.S`), in byte order.
+public func source_globs(kept: &Vector<String>) -> Vector<String> {
+    var globs = Vector<String>()
+    var i = 0
+    while i < kept.len() {
+        let path = kept.get(i) ?? ""
+        i = i + 1
+        let slash = path.last_index_of(47) ?? -1
+        let dot = path.last_index_of(46) ?? -1
+        if slash < 0 || dot < slash {
+            continue
+        }
+        let ext = path.substring(dot, path.len())
+        if not (ext.equals(".c") || ext.equals(".s") || ext.equals(".S")) {
+            continue
+        }
+        let glob = "upstream/{path.substring(0, slash)}/*{ext}"
+        if not contains(&globs, glob) {
+            try! globs.push(glob)
+        }
+    }
+    globs.sort()
+    return move globs
+}
+
+/// The block's lines: one quoted glob each, indented as the list is.
+public func block_lines(globs: &Vector<String>) -> Vector<String> {
+    var out = Vector<String>()
+    var i = 0
+    while i < globs.len() {
+        try! out.push("    \"{globs.get(i) ?? ""}\",")
+        i = i + 1
+    }
+    return move out
+}
+
+/// The block between the markers of `manifest`, the lines alone.
+public func block_of(manifest: String) -> Result<Vector<String>, VendorError> {
+    let lines = lines_of(manifest)
+    var begin = -1
+    var end = -1
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        if line.equals(block_begin()) {
+            begin = i
+        } else if line.equals(block_end()) {
+            end = i
+        }
+        i = i + 1
+    }
+    if begin < 0 || end < begin {
+        return VendorError(message: "Saw.toml has no `{block_begin().trim()}` and `{block_end().trim()}` lines, in that order")
+    }
+    var out = Vector<String>()
+    i = begin + 1
+    while i < end {
+        try! out.push(lines.get(i) ?? "")
+        i = i + 1
+    }
+    return move out
+}
+
+/// `manifest` with the lines between its markers replaced by `block`.
+public func with_block(manifest: String, block: &Vector<String>) -> Result<String, VendorError> {
+    let old = try block_of(manifest)
+    let lines = lines_of(manifest)
+    var out = Vector<String>()
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        try! out.push(line)
+        i = i + 1
+        if line.equals(block_begin()) {
+            var b = 0
+            while b < block.len() {
+                try! out.push(block.get(b) ?? "")
+                b = b + 1
+            }
+            i = i + old.len()
+        }
+    }
+    return joined(&out)
+}
+
+// =============================================================================
+// The table of Linux syscall numbers
+// =============================================================================
+
+/// The enum case a syscall's name makes: its words capitalized and joined
+/// (`rt_sigaction` is `RtSigaction`).
+func case_name(name: String) -> String {
+    let words = try! name.split("_")
+    var out = StringBuilder()
+    var i = 0
+    while i < words.len() {
+        let word = words.get(i) ?? ""
+        i = i + 1
+        if word.is_empty() {
+            continue
+        }
+        try! out.append(word.substring(0, 1).to_uppercase())
+        try! out.append(word.substring(1, word.len()))
+    }
+    out.build()
+}
+
+/// The Saw module that holds `LinuxSyscall`, made from the architecture's
+/// `syscall.h.in`: one case for each `#define __NR_name number`, in the file's
+/// order. Two names that make one case, or two cases of one number, are refused
+/// by the name, as is a line that is not a definition.
+public func linux_syscalls(syscall_in: String) -> Result<String, VendorError> {
+    var out = StringBuilder()
+    try! out.append("//! The Linux system call numbers musl's `syscall.h` names for aarch64, as the\n")
+    try! out.append("//! decoder takes them. Written by `tools/vendor` from `bits/syscall.h.in`; the\n")
+    try! out.append("//! vendor check holds this file to what the import would write.\n\n")
+    try! out.append("/// A Linux system call by its number. `from(raw:)` is total: a number musl does\n")
+    try! out.append("/// not name is no case.\n")
+    try! out.append("public enum LinuxSyscall: Int \{\n")
+    let lines = lines_of(syscall_in)
+    var names = Vector<String>()
+    var numbers = Vector<String>()
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        if line.trim().is_empty() {
+            continue
+        }
+        let words = try! line.replace("\t", " ").split(" ")
+        var fields = Vector<String>()
+        var w = 0
+        while w < words.len() {
+            let word = words.get(w) ?? ""
+            w = w + 1
+            if not word.is_empty() {
+                try! fields.push(word)
+            }
+        }
+        let define = fields.get(1) ?? ""
+        if fields.len() != 3 || not (fields.get(0) ?? "").equals("#define") || not define.starts_with("__NR_") {
+            return VendorError(message: "syscall.h.in line {i} is not `#define __NR_name number`: {line}")
+        }
+        guard let number = (fields.get(2) ?? "").to_int() else {
+            return VendorError(message: "syscall.h.in line {i}: `{fields.get(2) ?? ""}` is not a number")
+        }
+        let name = case_name(define.substring(5, define.len()))
+        if contains(&names, name) {
+            return VendorError(message: "syscall.h.in line {i}: {define} makes the case {name} a second time")
+        }
+        if contains(&numbers, "{number}") {
+            return VendorError(message: "syscall.h.in line {i}: {define} is the number {number} a second time")
+        }
+        try! names.push(name)
+        try! numbers.push("{number}")
+        try! out.append("    case {name} = {number},\n")
+    }
+    try! out.append("\}\n")
+    return out.build()
+}

@@ -1504,6 +1504,11 @@ STRAY_FREE_PKG = os.path.join(TESTS_DIR, "stray-free")
 C_HELLO_PKG = os.path.join(TESTS_DIR, "c-hello")
 C_CHILD_PKG = os.path.join(TESTS_DIR, "c-child")
 
+# The musl package (`posix/musl`) under a C program: `c-hello` launches it, as
+# it does `c-child`, and reads its exit back.
+POSIX_DIR = os.path.join(REPO_ROOT, "posix")
+MUSL_SMOKE_PKG = os.path.join(POSIX_DIR, "tests", "musl-smoke")
+
 # A dying process disowns the shared objects charged to it. Each case has one
 # child image beside a pool and a device window: `child-disown` plays both the
 # charger and the probe.
@@ -19255,6 +19260,38 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # musl, vendored and built for SOS (`posix/musl`), under a C program
+        # that calls four of its families and prints what they computed:
+        # `strlen`, `qsort`, `snprintf` of integers and `strtol`, on the stub
+        # that answers every Linux syscall `-ENOSYS`, through the raw console.
+        # `c-hello` launches it as it does `c-child`.
+        #
+        # Each line is a value worked out by hand, so a library that linked and
+        # ran and computed wrongly (a wrong `snprintf` conversion, an unsorted
+        # array) shows in the transcript, and the status is `Exited` << 16 |
+        # 55, which the program returns only when every check inside it held;
+        # a failed check prints its own `FAIL` line and returns another code.
+        #
+        # arm64 alone: musl is built for aarch64 only.
+        "name": "musl_smoke",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": C_HELLO_PKG,
+        "children": [MUSL_SMOKE_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       "SOS chello: started",
+                       "SOS musl: strlen 11",
+                       "SOS musl: qsort 1 2 3 3 5 7 8 9 ",
+                       "SOS musl: snprintf -42|42|beef|    7|7    |00007|"
+                       "1234567890123",
+                       "SOS musl: strtol -1234 rest=abc",
+                       "SOS musl: done",
+                       "SOS chello: woke status=65591",
+                       "SOS chello: done"],
+        "expect_clean_exit": True,
+    },
+    {
         # A dying process disowns the shared objects charged to it (spec
         # §2.10's refund rule), so a refund at a later free reaches nobody,
         # never the dead process's slot's next occupant.
@@ -25762,6 +25799,8 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "openeth"),
                 os.path.join(DRIVERS_DIR, "nsproto"),
                 os.path.join(DRIVERS_DIR, "nscore"),
+                os.path.join(REPO_ROOT, "tools", "vendor"),
+                os.path.join(POSIX_DIR, "rt"),
                 NETPEER_DIR,
                 os.path.dirname(SOSRT_DIR)]
 
@@ -25882,6 +25921,60 @@ HOSTED_MUTANTS = [
          new='if at < 0 || self.holds[i].seq > self.holds[at].seq { at = i }',
          test='mount_state',
          why='held lookups are not released in arrival order'),
+    dict(name='vendor-other-ports', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/musl.saw',
+         old='if has_directory(path, others.get(i) ?? "") {\n            return false\n        }',
+         new='if false {\n            return false\n        }',
+         test='subset',
+         why="another architecture's port is taken"),
+    dict(name='vendor-replaced-kept', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/musl.saw',
+         old='if not contains(&replaced, path) {\n            try! out.push(path)',
+         new='if true {\n            try! out.push(path)',
+         test='subset',
+         why='a generic source an aarch64 source replaces is taken'),
+    dict(name='vendor-omit-ignored', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/musl.saw',
+         old='if wanted(path) && not contains(&omitted, path) {',
+         new='if wanted(path) {',
+         test='subset',
+         why='a file the pin omits is taken'),
+    dict(name='vendor-digest-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='if not have.equals(want) {',
+         new='if false {',
+         test='reimport',
+         why='a file is not held to its digest'),
+    dict(name='vendor-written-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='if not have.equals(one.text) {',
+         new='if false {',
+         test='reimport',
+         why='a generated file is not held to what the import writes'),
+    dict(name='vendor-extra-file', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='if not contains(&pinned.names, name) {',
+         new='if false {',
+         test='reimport',
+         why='a file the pin does not list is allowed'),
+    dict(name='vendor-missing-file', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='if not contains(&found, name) {',
+         new='if false {',
+         test='reimport',
+         why='a file the pin lists may be missing'),
+    dict(name='vendor-version-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='if not said.equals(pin.version) {\n        return VendorError(message: "{release} is',
+         new='if false {\n        return VendorError(message: "{release} is',
+         test='reimport',
+         why='a release of another version is imported'),
+    dict(name='syscall-number', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/syscall.saw',
+         old='case Read = 63,',
+         new='case Read = 1000,',
+         test='syscall_table',
+         why='a call has a number musl does not give it'),
 ]
 
 # The link the builder's manifest reaches the sawlang checkout's packages
@@ -25947,7 +26040,9 @@ def _build_sosimage(blade_bin):
 
 def _hosted_mutant_copy(package, scratch):
     """Copies `package` and the packages it reaches by path into `scratch`,
-    at their places under the tree, and answers the copy of `package`."""
+    at their places under the tree, and answers the copy of `package`. A
+    package that reaches the sawlang checkout through `.sawlang` finds the
+    same checkout through a link in `scratch`."""
     copies = {}
 
     def visit(directory):
@@ -25965,9 +26060,16 @@ def _hosted_mutant_copy(package, scratch):
             manifest = tomllib.load(f)
         for dep in manifest.get("dependencies", {}).values():
             if isinstance(dep, dict) and "path" in dep:
+                if ".sawlang" in dep["path"].split("/"):
+                    # The sawlang checkout is not the tree's: the copy
+                    # reaches it through a link of its own, as the tree does.
+                    continue
                 visit(os.path.join(directory, dep["path"]))
 
     visit(package)
+    if os.path.lexists(SAWLANG_LINK):
+        os.symlink(os.path.realpath(SAWLANG_LINK),
+                   os.path.join(scratch, ".sawlang"))
     return copies[os.path.realpath(package)]
 
 
@@ -26715,6 +26817,45 @@ def _check_case_timeout():
             keyed[1].strip() != "fixture-done":
         raise ToolError("a case's `timeout_s` does not set its deadline: "
                         f"without it {plain}, with it {keyed}")
+
+
+VENDOR_DIR = os.path.join(REPO_ROOT, "tools", "vendor")
+MUSL_DIR = os.path.join(POSIX_DIR, "musl")
+LINUX_SYSCALL_FILE = os.path.join(POSIX_DIR, "rt", "src", "linux", "syscall.saw")
+
+
+def _check_vendored_musl(blade_bin):
+    """Hold the vendored musl to its pin: `vendor musl check` finds every taken
+    file as `upstream.sha256` states it, and every generated file, the source
+    lists of `Saw.toml` and the table of Linux system call numbers as the
+    import would write them. Then a copy of the package with one vendored
+    header changed must be refused, naming the file: a check that passed it
+    would hold nothing.
+    """
+    import shutil
+    import tempfile
+
+    env = _environ()
+    env["SAWC"] = tc().sawc_env_value()
+    _run([blade_bin, "build", "--force"], cwd=VENDOR_DIR, env=env)
+    vendor = os.path.join(VENDOR_DIR, ".build", "host", "vendor")
+    if not os.path.exists(vendor):
+        raise ToolError(f"blade built the vendor tool and left no {vendor}")
+    _run([vendor, "musl", "check", MUSL_DIR, LINUX_SYSCALL_FILE])
+    victim = os.path.join("upstream", "include", "stdio.h")
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "musl")
+        shutil.copytree(MUSL_DIR, copy)
+        with open(os.path.join(copy, victim), "a") as f:
+            f.write("/* edited */\n")
+        proc = subprocess.run(
+            [vendor, "musl", "check", copy, LINUX_SYSCALL_FILE],
+            capture_output=True, text=True, env=_environ())
+    said = proc.stdout + proc.stderr
+    if proc.returncode == 0 or victim not in said or \
+            "not the file the pin names" not in said:
+        raise ToolError("`vendor musl check` did not refuse a vendored file "
+                        f"that was edited ({victim}): {proc.returncode}, {said}")
 
 
 def _check_seed_refusal():
@@ -40759,6 +40900,7 @@ def main():
                     _test_sosimage(blade_bin)
                     _test_hosted_mutants(blade_bin)
                     _check_wipe_volatile()
+                    _check_vendored_musl(blade_bin)
                     _check_seed_refusal()
                     _check_case_timeout()
                     _check_timing_unwritable()

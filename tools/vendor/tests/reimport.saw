@@ -1,0 +1,155 @@
+// The commands on a package, end to end, on a release and a package made here:
+// the pin, the import and the check, and each way a release or a package can
+// differ from the pin, which the tool refuses naming the file. The test runs
+// in the package's directory, two below the tree's top.
+
+import vendor.failure.{VendorError}
+import vendor.tool.{read_text, tool_stdout, write_text}
+import vendor.vendor.{check_package, import_release, pin_release}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// What a command refused with, or "" when it succeeded.
+func said(r: Result<Void, VendorError>) -> String {
+    match r {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func ran(argv: Vector<String>) {
+    let _ = try! tool_stdout(&argv)
+}
+
+func put(path: String, text: String) {
+    try! write_text(path, text)
+}
+
+/// A release of two tops and a handful of files, at `dir`.
+func make_release(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/COPYRIGHT", "terms\n")
+    put("{dir}/VERSION", "9.9.9\n")
+    put("{dir}/include/alltypes.h.in", "TYPEDEF int pid_t;\n")
+    put("{dir}/include/stdio.h", "int puts(const char *);\n")
+    put("{dir}/arch/aarch64/bits/alltypes.h.in", "#define _Reg long\n")
+    put("{dir}/arch/aarch64/bits/syscall.h.in", "#define __NR_read 63\n#define __NR_write 64\n")
+    put("{dir}/src/string/strlen.c", "int strlen_;\n")
+    put("{dir}/src/string/memcpy.c", "int memcpy_generic;\n")
+    put("{dir}/src/string/aarch64/memcpy.S", "memcpy_port:\n")
+    put("{dir}/src/string/arm/memcpy.S", "memcpy_arm:\n")
+    put("{dir}/src/thread/clone.c", "int clone_generic;\n")
+    put("{dir}/Makefile", "all:\n")
+}
+
+/// A package at `dir` whose pin says 9.9.9 and omits `src/thread/clone.c`, and
+/// whose manifest has the markers.
+func make_package(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/VENDOR.toml", "[release]\nname = \"fake\"\nversion = \"9.9.9\"\n\n[[omit]]\npath = \"src/thread/clone.c\"\nreason = \"the overlay stands in\"\n")
+    put("{dir}/Saw.toml", "[package]\nname = \"fake\"\nc-sources = [\n    \"sos/clone.c\",\n    # vendor: begin\n    # vendor: end\n]\n")
+}
+
+func main() {
+    let top = "../../.build/vendor-tests/reimport"
+    ran(["rm", "-rf", top])
+    let release = "{top}/release"
+    let package = "{top}/package"
+    let syscalls = "{top}/syscall.saw"
+    make_release(release)
+    make_package(package)
+
+    // The pin, then the import: the taken files are copied, the generated
+    // ones written, the lists in place, and the check agrees.
+    check(said(pin_release(release, package)).is_empty(), "the pin")
+    let digests = try! read_text("{package}/upstream.sha256")
+    check(digests.contains("  src/string/aarch64/memcpy.S\n") && digests.contains("  COPYRIGHT\n"), "the pin lists the taken files: {digests}")
+    check(not digests.contains("src/string/memcpy.c") && not digests.contains("arm/") && not digests.contains("clone.c") && not digests.contains("Makefile"), "and no other: {digests}")
+    check(said(import_release(release, package, syscalls)).is_empty(), "the import")
+    check((try! read_text("{package}/upstream/src/string/strlen.c")).equals("int strlen_;\n"), "a file is copied")
+    check((try! read_text("{package}/COPYRIGHT")).equals("terms\n"), "COPYRIGHT is at the top")
+    check((try! read_text("{package}/generated/version.h")).equals("#define VERSION \"9.9.9\"\n"), "version.h")
+    check((try! read_text("{package}/generated/bits/syscall.h")).contains("#define SYS_write 64\n"), "syscall.h")
+    check((try! read_text("{package}/generated/bits/alltypes.h")).contains("typedef int pid_t;"), "alltypes.h")
+    check((try! read_text("{package}/Saw.toml")).contains("    # vendor: begin\n    \"upstream/src/string/*.c\",\n    \"upstream/src/string/aarch64/*.S\",\n    # vendor: end\n"), "the lists")
+    check((try! read_text(syscalls)).contains("case Write = 64,"), "the table")
+    let clean = said(check_package(package, syscalls))
+    check(clean.is_empty(), "the check agrees with the import: {clean}")
+
+    // An import is repeatable, and leaves nothing of an earlier one: a file
+    // the pin no longer lists is gone with it.
+    put("{package}/upstream/src/stale.c", "stale\n")
+    check(said(import_release(release, package, syscalls)).is_empty(), "a second import")
+    check(said(check_package(package, syscalls)).is_empty(), "leaves what the check agrees with")
+
+    // The release that is not the pinned one, each way, refused by file.
+    put("{release}/src/string/strlen.c", "int strlen_changed;\n")
+    let changed = said(import_release(release, package, syscalls))
+    check(changed.contains("release/src/string/strlen.c") && changed.contains("not the file the pin names"), "a changed file: {changed}")
+    put("{release}/src/string/strlen.c", "int strlen_;\n")
+
+    put("{release}/src/string/extra.c", "int extra;\n")
+    let extra = said(import_release(release, package, syscalls))
+    check(extra.contains("src/string/extra.c") && extra.contains("upstream.sha256 does not list it"), "a file the pin lacks: {extra}")
+    ran(["rm", "{release}/src/string/extra.c"])
+
+    ran(["rm", "{release}/include/stdio.h"])
+    let gone = said(import_release(release, package, syscalls))
+    check(gone.contains("upstream.sha256 lists include/stdio.h"), "a file the release lost: {gone}")
+    put("{release}/include/stdio.h", "int puts(const char *);\n")
+
+    put("{release}/VERSION", "9.9.10\n")
+    let version = said(import_release(release, package, syscalls))
+    check(version.contains("9.9.10") && version.contains("pins 9.9.9"), "another version: {version}")
+    put("{release}/VERSION", "9.9.9\n")
+    check(said(import_release(release, package, syscalls)).is_empty(), "the release restored imports again")
+
+    // The package that is not what the import wrote, each way.
+    put("{package}/upstream/include/stdio.h", "int puts_edited;\n")
+    let edited = said(check_package(package, syscalls))
+    check(edited.contains("package/upstream/include/stdio.h") && edited.contains("not the file the pin names"), "a vendored file edited: {edited}")
+    put("{package}/upstream/include/stdio.h", "int puts(const char *);\n")
+
+    put("{package}/upstream/include/new.h", "int new_;\n")
+    let stray = said(check_package(package, syscalls))
+    check(stray.contains("include/new.h") && stray.contains("upstream.sha256 does not list it"), "a file added: {stray}")
+    ran(["rm", "{package}/upstream/include/new.h"])
+
+    ran(["rm", "{package}/upstream/include/stdio.h"])
+    let removed = said(check_package(package, syscalls))
+    check(removed.contains("upstream.sha256 lists include/stdio.h"), "a file removed: {removed}")
+    put("{package}/upstream/include/stdio.h", "int puts(const char *);\n")
+
+    put("{package}/generated/version.h", "#define VERSION \"0\"\n")
+    let header = said(check_package(package, syscalls))
+    check(header.contains("generated/version.h") && header.contains("not what the import writes"), "a generated file edited: {header}")
+    check(said(import_release(release, package, syscalls)).is_empty(), "the import writes it back")
+
+    let manifest = try! read_text("{package}/Saw.toml")
+    put("{package}/Saw.toml", manifest.replace("\"upstream/src/string/*.c\",", "\"upstream/src/other/*.c\","))
+    let lists = said(check_package(package, syscalls))
+    check(lists.contains("Saw.toml") && lists.contains("not what the import writes"), "the lists edited: {lists}")
+    put("{package}/Saw.toml", manifest)
+
+    put(syscalls, "public enum LinuxSyscall: Int \{\n\}\n")
+    let table = said(check_package(package, syscalls))
+    check(table.contains("syscall.saw") && table.contains("not what the import writes"), "the table edited: {table}")
+    check(said(check_package(package, "")).is_empty(), "no table named, none held")
+
+    put("{package}/VERSION", "9.9.10\n")
+    let moved = said(check_package(package, syscalls))
+    check(moved.contains("package/VERSION") && moved.contains("not the file the pin names"), "the version file edited: {moved}")
+
+    // A pin that is not a pin.
+    put("{package}/VENDOR.toml", "[release]\nversion = \"9.9.9\"\n\n[[omit]]\npath = \"src/thread/clone.c\"\n")
+    let reasonless = said(check_package(package, syscalls))
+    check(reasonless.contains("states no reason"), "an omission with no reason: {reasonless}")
+    put("{package}/VENDOR.toml", "[other]\n")
+    let none = said(check_package(package, syscalls))
+    check(none.contains("has no [release]"), "no release: {none}")
+}

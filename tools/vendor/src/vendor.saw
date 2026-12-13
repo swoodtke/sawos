@@ -1,0 +1,213 @@
+//! The commands on a vendored package: `pin`, `import` and `check`.
+//!
+//! A package directory holds `VENDOR.toml` (the pin), `upstream.sha256` (the
+//! digest of each file taken), the files themselves under `upstream/` (and
+//! `COPYRIGHT` and `VERSION` at its top), the headers the build generates under
+//! `generated/` and `Saw.toml`, whose source lists sit between two marker
+//! lines. `pin` writes the digests from an unpacked release, `import` holds the
+//! release to them and writes everything else, and `check` holds the package to
+//! the digests and to what `import` would write from it, so a hand edit of a
+//! vendored file, of a generated one or of the lists is found by its name.
+
+import vendor.failure.{VendorError}
+import vendor.musl.{alltypes, block_lines, contains, linux_syscalls, select, source_globs,
+                    syscall_h, version_h, with_block, block_of, lines_of}
+import vendor.pin.{Digests, Pin, digests_text, read_digests, read_pin}
+import vendor.tool.{copy_file, files_under, is_directory, read_text, sha256_of, tool_stdout,
+                    write_text}
+
+/// A file the tool writes: where, and what it holds.
+public struct Made {
+    path: String
+    text: String
+}
+
+/// Where the file `name` of the release is in the package at `package`:
+/// `COPYRIGHT` and `VERSION` at its top, the rest under `upstream/`.
+func packaged(package: String, name: String) -> String {
+    if name.equals("COPYRIGHT") || name.equals("VERSION") {
+        return "{package}/{name}"
+    }
+    "{package}/upstream/{name}"
+}
+
+/// The release at `release`: its `VERSION` must be the pin's, and the files
+/// it has that the package takes are those the pin lists.
+func release_files(release: String, pin: &Pin) -> Result<Vector<String>, VendorError> {
+    if not is_directory(release) {
+        return VendorError(message: "{release} is not a directory: unpack the release there first")
+    }
+    let said = (try read_text("{release}/VERSION")).trim()
+    if not said.equals(pin.version) {
+        return VendorError(message: "{release} is musl {said}, and VENDOR.toml pins {pin.version}")
+    }
+    let all = try files_under(release)
+    return select(&all, &pin.omitted)
+}
+
+/// The names `found` and the digests `pinned` hold must be the same files:
+/// the first one in only one of them is refused by its name. `where_found`
+/// says where `found` was listed.
+func same_files(found: &Vector<String>, pinned: &Digests, where_found: String) -> Result<Void, VendorError> {
+    var i = 0
+    while i < found.len() {
+        let name = found.get(i) ?? ""
+        i = i + 1
+        if not contains(&pinned.names, name) {
+            return VendorError(message: "{name} is in {where_found} and upstream.sha256 does not list it")
+        }
+    }
+    i = 0
+    while i < pinned.names.len() {
+        let name = pinned.names.get(i) ?? ""
+        i = i + 1
+        if not contains(&found, name) {
+            return VendorError(message: "upstream.sha256 lists {name}, which {where_found} does not have")
+        }
+    }
+    return
+}
+
+/// Each of `names`, found at `base`'s own path for it (`place`), must hold
+/// the digest `pinned` states for it; the first that does not is refused by
+/// its name with both digests.
+func same_digests(names: &Vector<String>, paths: &Vector<String>, pinned: &Digests) -> Result<Void, VendorError> {
+    let got = try sha256_of(&paths)
+    var i = 0
+    while i < names.len() {
+        let name = names.get(i) ?? ""
+        var want = ""
+        var p = 0
+        while p < pinned.names.len() {
+            if (pinned.names.get(p) ?? "").equals(name) {
+                want = pinned.hashes.get(p) ?? ""
+            }
+            p = p + 1
+        }
+        let have = got.get(i) ?? ""
+        if not have.equals(want) {
+            return VendorError(message: "{paths.get(i) ?? ""} is not the file the pin names: its SHA-256 is {have}, upstream.sha256 has {want} for {name}")
+        }
+        i = i + 1
+    }
+    return
+}
+
+/// `pin RELEASE PACKAGE`: writes `PACKAGE/upstream.sha256` from the unpacked
+/// release at `release`. The release is taken to be the one the tarball's
+/// SHA-256 in `VENDOR.toml` names: that is checked by whoever unpacked it,
+/// against the tarball.
+public func pin_release(release: String, package: String) -> Result<Void, VendorError> {
+    let pin = try read_pin("{package}/VENDOR.toml")
+    let names = try release_files(release, &pin)
+    var paths = Vector<String>()
+    var i = 0
+    while i < names.len() {
+        try! paths.push("{release}/{names.get(i) ?? ""}")
+        i = i + 1
+    }
+    let hashes = try sha256_of(&paths)
+    try write_text("{package}/upstream.sha256", digests_text(&names, &hashes))
+    print("pinned {names.len()} files of musl {pin.version}")
+    return
+}
+
+/// The files the package holds that the tool writes, as `import` writes them
+/// and `check` expects them, from the vendored inputs: `kept` is the names of
+/// the files taken. `syscalls` is where the table of Linux system call numbers
+/// goes, or "" for none.
+public func made_files(package: String, kept: &Vector<String>, syscalls: String) -> Result<Vector<Made>, VendorError> {
+    let arch = "{package}/upstream/arch/aarch64/bits"
+    let syscall_in = try read_text("{arch}/syscall.h.in")
+    var made = Vector<Made>()
+    try! made.push(Made(path: "{package}/generated/bits/alltypes.h",
+                        text: alltypes(try read_text("{arch}/alltypes.h.in"),
+                                       try read_text("{package}/upstream/include/alltypes.h.in"))))
+    try! made.push(Made(path: "{package}/generated/bits/syscall.h", text: syscall_h(syscall_in)))
+    try! made.push(Made(path: "{package}/generated/version.h",
+                        text: version_h(try read_text("{package}/VERSION"))))
+    let globs = source_globs(&kept)
+    let block = block_lines(&globs)
+    try! made.push(Made(path: "{package}/Saw.toml",
+                        text: try with_block(try read_text("{package}/Saw.toml"), &block)))
+    if not syscalls.is_empty() {
+        try! made.push(Made(path: syscalls, text: try linux_syscalls(syscall_in)))
+    }
+    return move made
+}
+
+/// `import RELEASE PACKAGE [SYSCALLS]`: holds the unpacked release to the
+/// pin, replaces the package's `upstream/` with the files it takes and writes
+/// what is generated from them.
+public func import_release(release: String, package: String, syscalls: String) -> Result<Void, VendorError> {
+    let pin = try read_pin("{package}/VENDOR.toml")
+    let pinned = try read_digests("{package}/upstream.sha256")
+    let names = try release_files(release, &pin)
+    try same_files(&names, &pinned, "the release")
+    var paths = Vector<String>()
+    var i = 0
+    while i < names.len() {
+        try! paths.push("{release}/{names.get(i) ?? ""}")
+        i = i + 1
+    }
+    try same_digests(&names, &paths, &pinned)
+
+    // Replace the taken files: what a previous import took and this one does
+    // not must not stay.
+    var clear: Vector<String> = ["rm", "-rf", "{package}/upstream", "{package}/COPYRIGHT", "{package}/VERSION"]
+    let _ = try tool_stdout(&clear)
+    i = 0
+    while i < names.len() {
+        let name = names.get(i) ?? ""
+        try copy_file("{release}/{name}", packaged(package, name))
+        i = i + 1
+    }
+    let made = try made_files(package, &names, syscalls)
+    i = 0
+    while i < made.len() {
+        let one = made.find(i)!
+        try write_text(one.path, one.text)
+        i = i + 1
+    }
+    print("imported {names.len()} files of musl {pin.version}")
+    return
+}
+
+/// `check PACKAGE [SYSCALLS]`: holds the package's taken files to the pin and
+/// each file the tool writes to what it would write now.
+public func check_package(package: String, syscalls: String) -> Result<Void, VendorError> {
+    let pin = try read_pin("{package}/VENDOR.toml")
+    let pinned = try read_digests("{package}/upstream.sha256")
+    var found = try files_under("{package}/upstream")
+    let tops: Vector<String> = ["COPYRIGHT", "VERSION"]
+    var t = 0
+    while t < tops.len() {
+        try! found.push(tops.get(t) ?? "")
+        t = t + 1
+    }
+    found.sort()
+    try same_files(&found, &pinned, "the package")
+    var paths = Vector<String>()
+    var i = 0
+    while i < found.len() {
+        try! paths.push(packaged(package, found.get(i) ?? ""))
+        i = i + 1
+    }
+    try same_digests(&found, &paths, &pinned)
+    let said = (try read_text("{package}/VERSION")).trim()
+    if not said.equals(pin.version) {
+        return VendorError(message: "{package}/VERSION is musl {said}, and VENDOR.toml pins {pin.version}")
+    }
+    let made = try made_files(package, &found, syscalls)
+    i = 0
+    while i < made.len() {
+        let one = made.find(i)!
+        let have = try read_text(one.path)
+        if not have.equals(one.text) {
+            return VendorError(message: "{one.path} is not what the import writes: re-run the import, and do not edit the file")
+        }
+        i = i + 1
+    }
+    print("musl {pin.version}: {found.len()} files as pinned, {made.len()} written files as the import writes them")
+    return
+}

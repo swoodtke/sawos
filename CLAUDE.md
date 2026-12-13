@@ -162,6 +162,13 @@ rt/common_c/       # support.c — the arena accessors + word atomics, one copy
 rt/main/           # `sosmain`: the `_start` of a program written with `main`
                    # and the boot context `main` reads; a package opts in by
                    # depending on it and importing it
+posix/             # the POSIX userspace's C and its backend, arm64 only:
+                   # musl/ (musl vendored as a Blade package: upstream/ the
+                   # release's subset byte for byte, generated/, the overlay
+                   # sos/; VENDOR.toml and upstream.sha256 are its pin, its
+                   # README says how it is taken and linked), rt/ (`sosposix`,
+                   # the backend; so far the generated table of Linux system
+                   # call numbers) and tests/ (C programs of its cases)
 root/              # the stock root: it launches an image's processes as
                    # the plan the image builder writes for the image
                    # (`imageplan`) says; bootplan/ holds the plan's types.
@@ -185,6 +192,10 @@ tools/             # sos_runner.py (the harness: packages, cases, QEMU, every
                    # espressif.py (the fetch of Espressif's files by
                    # `espressif.pin`, as toolchain.py is of sawlang's) +
                    # radiolink.py (the radio link's checks)
+tools/vendor/      # the re-import tool for vendored C, a hosted Saw package:
+                   # `vendor musl pin|import|check` holds a release or the
+                   # vendored tree to the pin and writes what is generated
+                   # from it; hosted tests in tests/
 tools/netpeer/     # the network peer a `net` case boots beside QEMU: a hosted
                    # Saw package that answers the guest's frames over a
                    # loopback stream (ARP, ICMP echo, the scripts of
@@ -306,7 +317,8 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/wlanproto/`, `drivers/wlanserve/`, `drivers/netdevserve/`,
 `drivers/sockproto/`, `drivers/netstack/`, `drivers/netserve/`,
 `drivers/virtio/`, `drivers/openeth/`, `drivers/nsproto/`,
-`drivers/nscore/`, `tools/netpeer/` and `rt/common/`,
+`drivers/nscore/`, `tools/vendor/`, `posix/rt/`, `tools/netpeer/` and
+`rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A hosted package
 shows that a check it makes can fail through `HOSTED_MUTANTS`, not through a
@@ -323,7 +335,10 @@ that pass on its real code, and each rule one holds gets a row. A full run
 also
 compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails
 unless `sosrt.wipe.wipe` holds `store volatile`, which no test of a buffer's
-value can tell from a plain store. Per profile it writes
+value can tell from a plain store. It also runs `vendor musl check`
+(`_check_vendored_musl`), which holds the vendored musl to its pin and each
+generated file to what the import writes, and a copy with one vendored file
+edited must be refused by name. Per profile it writes
 a profile description (JSON) and calls `sosimage native`, then `sosimage board`
 on the profile's `hal/<profile>/board.toml`,
 then `sosimage package` once for

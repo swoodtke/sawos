@@ -1,0 +1,104 @@
+//! The pin: what a vendored release is held to.
+//!
+//! `VENDOR.toml` states the release (its version and where it comes from, and
+//! the SHA-256 of its tarball, which the person who unpacks it checks) and
+//! each file the package leaves out with its reason. `upstream.sha256` states
+//! the SHA-256 of each file the package takes from the unpacked release, one
+//! line each in `shasum`'s own format, so `shasum -a 256 -c` reads it from the
+//! top of the release.
+
+import toml.{TomlDoc, TomlTable}
+import vendor.failure.{VendorError}
+import vendor.tool.{read_text}
+
+/// What `VENDOR.toml` says that the tool acts on.
+public struct Pin {
+    version: String
+    /// The release's files the package does not take.
+    omitted: Vector<String>
+}
+
+extension Pin: NoCopy {}
+
+/// The pin `VENDOR.toml` at `path` states.
+public func read_pin(path: String) -> Result<Pin, VendorError> {
+    let doc = try TomlDoc.parse(try read_text(path)) catch {
+        return VendorError(message: "{path}: {error}")
+    }
+    borrow let root = doc.root() {
+        if let release = root.table("release") {
+            let version = try release.string("version") catch {
+                return VendorError(message: "{path}: {error}")
+            }
+            let omitted = try read_omitted(&root, path)
+            return Pin(version: version, omitted: move omitted)
+        } else {
+            return VendorError(message: "{path} has no [release]")
+        }
+    }
+}
+
+/// The `path` of each `[[omit]]` of the pin at `file`, which must say why.
+func read_omitted(root: &TomlTable, file: String) -> Result<Vector<String>, VendorError> {
+    var omitted = Vector<String>()
+    if let list = root.array("omit") {
+        var i = 0
+        while i < list.len() {
+            if let entry = list.table(i) {
+                let path = try entry.string("path") catch {
+                    return VendorError(message: "{file}: omit {i}: {error}")
+                }
+                let _ = try entry.string("reason") catch {
+                    return VendorError(message: "{file}: omit {i} ({path}) states no reason: {error}")
+                }
+                try! omitted.push(path)
+            } else {
+                return VendorError(message: "{file}: `omit` is an array of tables: write each as [[omit]]")
+            }
+            i = i + 1
+        }
+    }
+    return move omitted
+}
+
+/// The hashes `upstream.sha256` at `path` states: the file names, and the
+/// digest of each in the same order.
+public struct Digests {
+    names: Vector<String>
+    hashes: Vector<String>
+}
+
+extension Digests: NoCopy {}
+
+/// Reads `upstream.sha256`: a line is 64 hex digits, two spaces and a path.
+public func read_digests(path: String) -> Result<Digests, VendorError> {
+    let text = try read_text(path)
+    let lines = try! text.split("\n")
+    var names = Vector<String>()
+    var hashes = Vector<String>()
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        if line.is_empty() {
+            continue
+        }
+        if line.len() < 67 || (line.byte_at(64) as Int) != 32 || (line.byte_at(65) as Int) != 32 {
+            return VendorError(message: "{path} line {i} is not `DIGEST  PATH`: {line}")
+        }
+        try! hashes.push(line.substring(0, 64))
+        try! names.push(line.substring(66, line.len()))
+    }
+    return Digests(names: move names, hashes: move hashes)
+}
+
+/// The text of `upstream.sha256` for `names` and their `hashes`.
+public func digests_text(names: &Vector<String>, hashes: &Vector<String>) -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < names.len() {
+        try! out.append("{hashes.get(i) ?? ""}  {names.get(i) ?? ""}\n")
+        i = i + 1
+    }
+    out.build()
+}

@@ -1,0 +1,63 @@
+# musl
+
+musl 1.2.6 (MIT, `COPYRIGHT`), vendored as a Blade package of compiled C for
+aarch64. `VENDOR.toml` is the pin; `tools/vendor` holds the tree to it.
+
+## What is here
+
+- `upstream/`: the subset of the release that musl's own build compiles for
+  aarch64, plus its headers, byte for byte. A source an aarch64 source replaces
+  is not here (musl's rule), and neither is a file the overlay stands in for
+  (`VENDOR.toml` says each, with its reason). `upstream.sha256` has the SHA-256
+  of every file taken, `COPYRIGHT` and `VERSION` included.
+- `generated/`: the headers musl's build writes (`bits/alltypes.h`,
+  `bits/syscall.h`, `version.h`), written by `tools/vendor` by musl's own rules.
+- `sos/`: the overlay. `syscall_arch.h` makes musl's `__syscall0` to
+  `__syscall6` calls of `__sos_syscall`, the one function a program answers
+  every system call through; the other files stand in for the assembly and the
+  source that would make a clone or a signal return, which a process here
+  cannot. Each says what it does.
+- `Saw.toml`: the sources, by directory. The block between the `vendor:` marker
+  lines is the tool's.
+- `src/lib.saw`: the Saw file a package has to have, empty.
+
+A program that links musl defines `__sos_syscall` and `_start`, and takes the
+package as a dependency. A program reads musl's headers through four include
+directories of its own manifest, in this order (`tests/musl-smoke` in
+`posix/tests` is the worked example):
+
+    upstream/arch/aarch64
+    upstream/arch/generic
+    generated
+    upstream/include
+
+The package's C is compiled for the program's target, and with the floating
+point registers off unless the program's manifest turns them on, which musl
+needs (`target-features = "+fp-armv8,+neon"`). `long double` is binary128 in
+software, and the helpers it calls are the program's to supply.
+
+musl's compiled C is linked as objects, whole, until Blade archives a package's
+C; `Saw.toml` says where the one line goes that changes that.
+
+## Re-importing
+
+Nothing here reaches the network, and neither does the tool. Fetch and unpack
+the release outside the tree, check the tarball, and run the tool on the
+unpacked directory:
+
+    curl -fsSLO https://musl.libc.org/releases/musl-1.2.6.tar.gz
+    echo "d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a  musl-1.2.6.tar.gz" | shasum -a 256 -c -
+    tar -xzf musl-1.2.6.tar.gz
+
+    # in tools/vendor: blade build
+    vendor musl import musl-1.2.6 posix/musl posix/rt/src/linux/syscall.saw
+
+`import` holds the release to `upstream.sha256` (its version, each file and each
+digest) before it writes anything, and replaces `upstream/` whole. For a new
+release, change `[release]` in `VENDOR.toml` and run `vendor musl pin` on the
+unpacked tree first, which writes `upstream.sha256`; review the diff.
+
+`vendor musl check posix/musl posix/rt/src/linux/syscall.saw` holds the
+vendored tree to the pin and every written file to what the import would write;
+the runner runs it, and refuses an edited file by name. The table of Linux
+system call numbers (`posix/rt/src/linux/syscall.saw`) is one of those files.
