@@ -9,7 +9,7 @@
 
 import nscore.mounts.{Point}
 import nscore.path.{Path}
-import nscore.tree.{Buf, DirChunk, FileId, Found, NsTree}
+import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree}
 import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, NsStatfs, PIECE_BYTES, Reply, Request}
 
 public static MAX_NODES: Int = 6
@@ -21,6 +21,9 @@ public struct Node {
     public kind: FileKind,
     public size: Int,
     public mode: UInt32,
+    /// Moves with every change of the bytes, and is never reused.
+    public gen: UInt64,
+    public gone: Bool,
     public data: [UInt8; NODE_BYTES],
 }
 
@@ -33,6 +36,8 @@ public struct TestFs {
     public writes: Int,
     public released: Int,
     public last_released: UInt64,
+    /// The last generation given out.
+    public gens: UInt64,
 }
 
 static O_CREAT: UInt32 = 0x40
@@ -41,9 +46,9 @@ static O_TRUNC: UInt32 = 0x200
 extension TestFs {
     public static func new() -> TestFs {
         let blank = Node(used: false, path: Point.of(""), kind: FileKind.Regular, size: 0,
-                         mode: 0x1A4, data: [0; NODE_BYTES])
+                         mode: 0x1A4, gen: 0, gone: false, data: [0; NODE_BYTES])
         TestFs(nodes: [blank; MAX_NODES], last_op: NsOp.Stat, last_a: Path.root(),
-               last_b: Path.root(), path_ops: 0, writes: 0, released: 0, last_released: 0)
+               last_b: Path.root(), path_ops: 0, writes: 0, released: 0, last_released: 0, gens: 0)
     }
 
     /// Adds a regular file holding `text`; its `FileId` is the answer.
@@ -164,7 +169,10 @@ extension TestFs: NsTree {
             i = id.id as Int - 1
             self.nodes[i].mode = mode
         }
-        if (flags & O_TRUNC) != 0 { self.nodes[i].size = 0 }
+        if (flags & O_TRUNC) != 0 {
+            self.nodes[i].size = 0
+            self.bump(i)
+        }
         return self.found(i)
     }
 
@@ -236,6 +244,7 @@ extension TestFs: NsTree {
             j = j + 1
         }
         if at + n > self.nodes[i].size { self.nodes[i].size = at + n }
+        self.bump(i)
         return n
     }
 
@@ -249,6 +258,7 @@ extension TestFs: NsTree {
             z = z + 1
         }
         self.nodes[i].size = n
+        self.bump(i)
         return
     }
 
@@ -289,10 +299,6 @@ extension TestFs: NsTree {
                write_running: Bool) -> Result<Frame, NsErr> {
         match req.op {
             case Ioctl -> NsErr.ENOTTY,
-            case Image -> {
-                if write_running { return NsErr.ETXTBSY }
-                return Reply.status(NsErr.Ok)
-            },
             case _ -> NsErr.ENOSYS,
         }
     }
@@ -301,9 +307,27 @@ extension TestFs: NsTree {
         self.released = self.released + 1
         self.last_released = file.id
     }
+
+    func image(&var self, file: FileId, write_running: Bool) -> Result<ImageId, NsErr> {
+        let i = file.id as Int - 1
+        if (self.nodes[i].mode & 0x49) == 0 { return NsErr.EACCES }
+        if write_running { return NsErr.ETXTBSY }
+        if self.nodes[i].gen == 0 { self.bump(i) }
+        return ImageId(gen: self.nodes[i].gen, len: self.nodes[i].size as UInt64)
+    }
+
+    func gone(&self, file: FileId) -> Bool { self.nodes[file.id as Int - 1].gone }
 }
 
 extension TestFs {
+    func bump(&var self, i: Int) {
+        self.gens = self.gens + 1
+        self.nodes[i].gen = self.gens
+    }
+
+    /// The file is removed from the tree: `gone` says so once it is released.
+    public func mark_gone(&var self, f: FileId) { self.nodes[f.id as Int - 1].gone = true }
+
     func is_child(&self, i: Int, dir: &Path) -> Bool {
         let p = self.nodes[i].path
         if p.len <= dir.len + 1 { return false }

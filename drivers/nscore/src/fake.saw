@@ -26,11 +26,28 @@
 
 import nscore.areas.{Incoming, Source}
 import nscore.port.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Link, Ob, Port}
+import nscore.tree.{Buf}
 import nsproto.{AREAS, AREA_BYTES, Frame, NsErr, Request}
 
 public static MAX_EXCH: Int = 40
 public static MAX_SERVERS: Int = 4
 public static INBOX: Int = 16
+
+/// How many images the fake keeps, and the most bytes of one: building a
+/// fourth drops the oldest built.
+public static MAX_IMAGES: Int = 3
+public static IMAGE_BYTES: Int = 16384
+
+/// An image kept: the file, the generation it was built at and its bytes.
+public struct Image {
+    public used: Bool,
+    public file: UInt64,
+    public gen: UInt64,
+    public len: Int,
+    /// Build order.
+    public seq: UInt64,
+    public bytes: [UInt8; IMAGE_BYTES],
+}
 
 /// One of a client's lent areas: its access, its bytes (the client's own
 /// memory) and whether that memory has been broken.
@@ -97,6 +114,8 @@ public struct Exch {
     public peer_closed: Bool,
     /// The client let go of its claim.
     public abandoned: Bool,
+    /// The file whose image the reply carried a sibling of, or 0.
+    public memory: UInt64,
 }
 
 public struct Net {
@@ -122,20 +141,30 @@ public struct Net {
     /// area ops.
     public len_queries: Int,
     public copied: Int,
+    public images: [Image; MAX_IMAGES],
+    public image_seq: UInt64,
+    /// Images started, siblings minted, images dropped.
+    public image_builds: Int,
+    public image_mints: Int,
+    public image_drops: Int,
 }
 
 extension Net {
     public static func new() -> Net {
         let blank_exch = Exch(used: false, pid: 0, areas: [Lent.absent(); AREAS], holder: -1,
                               answered: false, reply: Frame.zeroed(0), carried: -1,
-                              carried2: -1, peer_closed: false, abandoned: false)
+                              carried2: -1, peer_closed: false, abandoned: false, memory: 0)
+        let blank_img = Image(used: false, file: 0, gen: 0, len: 0, seq: 0,
+                              bytes: [0; IMAGE_BYTES])
         let blank_inc = Incoming(ob: Ob(id: -1), source: Source.Ns, frame: Frame.zeroed(0),
                                  pid: 0, forwarded: false,
                                  areas: [AreaMeta.none(); AREAS], carried: None)
         Net(exch: [blank_exch; MAX_EXCH], inbox: [blank_inc; 64], head: [0; MAX_SERVERS],
             count: [0; MAX_SERVERS], dead: [false; MAX_SERVERS], ended: [0; 8],
             ended_count: 0, violations: 0, conns_made: 0, conns_closed: 0,
-            conn_room: -1, area_ops: 0, forwards: 0, len_queries: 0, copied: 0)
+            conn_room: -1, area_ops: 0, forwards: 0, len_queries: 0, copied: 0,
+            images: [blank_img; MAX_IMAGES], image_seq: 0, image_builds: 0, image_mints: 0,
+            image_drops: 0)
     }
 
     // The client's side.
@@ -188,6 +217,7 @@ extension Net {
         self.exch[e].carried2 = -1
         self.exch[e].peer_closed = false
         self.exch[e].abandoned = false
+        self.exch[e].memory = 0
         let metas = [AreaMeta(access: a0.access, len: a0.len),
                      AreaMeta(access: a1.access, len: a1.len)]
         self.push(server, Incoming(ob: Ob(id: e), source: source, frame: f, pid: pid,
@@ -236,6 +266,31 @@ extension Net {
 
     /// The inlet a reply carried: the connection's number, or -1.
     public func carried(&self, e: Int) -> Int { self.exch[e].carried }
+
+    /// The file whose image a reply carried a sibling of, or 0.
+    public func memory(&self, e: Int) -> UInt64 { self.exch[e].memory }
+
+    /// The image kept for `file`: its slot, or -1.
+    public func image_slot(&self, file: UInt64) -> Int {
+        var i = 0
+        while i < MAX_IMAGES {
+            if self.images[i].used && self.images[i].file == file { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// Byte `i` of the image kept for `file`, which must be kept.
+    public func image_byte(&self, file: UInt64, i: Int) -> UInt8 {
+        self.images[self.image_slot(file)].bytes[i]
+    }
+
+    /// The length of the image kept for `file`, or 0.
+    public func image_len(&self, file: UInt64) -> Int {
+        let at = self.image_slot(file)
+        if at < 0 { return 0 }
+        self.images[at].len
+    }
 
     /// The second inlet of a reply that carried two, or -1.
     public func carried2(&self, e: Int) -> Int { self.exch[e].carried2 }
@@ -419,5 +474,67 @@ extension Net: Port {
 
     func close_conn(&var self, c: Conn) {
         self.conns_closed = self.conns_closed + 1
+    }
+
+    func image_gen(&self, file: UInt64) -> UInt64? {
+        let at = self.image_slot(file)
+        if at < 0 { return None }
+        self.images[at].gen
+    }
+
+    func image_begin(&var self, file: UInt64, gen: UInt64, len: UInt64) -> Result<Void, NsErr> {
+        if len > (IMAGE_BYTES as UInt64) { return NsErr.ENOMEM }
+        var at = self.image_slot(file)
+        if at < 0 {
+            var oldest = 0
+            var i = 0
+            while i < MAX_IMAGES {
+                if not self.images[i].used {
+                    oldest = i
+                    break
+                }
+                if self.images[i].seq < self.images[oldest].seq { oldest = i }
+                i = i + 1
+            }
+            if self.images[oldest].used { self.image_drops = self.image_drops + 1 }
+            at = oldest
+        }
+        self.image_seq = self.image_seq + 1
+        self.image_builds = self.image_builds + 1
+        self.images[at].used = true
+        self.images[at].file = file
+        self.images[at].gen = gen
+        self.images[at].len = len as Int
+        self.images[at].seq = self.image_seq
+        return
+    }
+
+    func image_fill(&var self, file: UInt64, offset: UInt64, from: &Buf, n: Int) {
+        let at = self.image_slot(file)
+        if at < 0 || offset + (n as UInt64) > (self.images[at].len as UInt64) {
+            self.violations = self.violations + 1
+            return
+        }
+        var j = 0
+        while j < n {
+            self.images[at].bytes[(offset as Int) + j] = from.bytes[j]
+            j = j + 1
+        }
+    }
+
+    func image_drop(&var self, file: UInt64) {
+        let at = self.image_slot(file)
+        if at < 0 { return }
+        self.images[at].used = false
+        self.image_drops = self.image_drops + 1
+    }
+
+    func reply_memory(&var self, ob: Ob, f: &Frame, file: UInt64) {
+        if self.image_slot(file) < 0 {
+            self.violations = self.violations + 1
+        }
+        self.reply(ob, &f)
+        self.image_mints = self.image_mints + 1
+        self.exch[ob.id].memory = file
     }
 }

@@ -33,9 +33,10 @@
 //! never reused: `watch` attaches it and `by_key` finds it when the client
 //! has let go, so the core can forget it.
 
-import sos.{AttachMode, PipeAreaInfo, PipeHandles, PipeInlet, PipeMsg, PipeRequest, SosStatus,
-            Waiter, PIPE_BODY_BYTES, PIPE_MSG_AREAS}
-import nscore.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Link, Links, Ob,
+import sos.{AttachMode, MapAccess, Mapping, Memory, MemoryRight, PipeAreaInfo, PipeHandles,
+            PipeInlet, PipeMsg, PipeRequest, Pool, SosStatus, Waiter, PIPE_BODY_BYTES,
+            PIPE_MSG_AREAS}
+import nscore.{Buf, AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Link, Links, Ob,
                Port, Source}
 import nscore
 import nsproto
@@ -52,6 +53,19 @@ public static OB_SLOTS: Int = 40
 /// The connections the table holds: every description's, and the one a reply
 /// is carrying.
 public static CONN_SLOTS: Int = 16
+
+/// The images a server keeps: one `Memory` for each file asked for, as many
+/// files at once as this.
+public static IMAGE_SLOTS: Int = 8
+
+/// What a sibling of a kept image carries: it can be mapped read-only and
+/// handed on, and no more. It has no `MapWrite`, so a client that is sent one
+/// cannot change the bytes every later spawn of the file loads, and no
+/// `MapExecute`: process creation reads an image Memory's bytes and checks
+/// no right on it.
+static IMAGE_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.Transfer
+
+static IMAGE_ACCESS: UInt32 = MapAccess.Read | MapAccess.Write
 
 /// The namespace connections a server forwards over.
 public static LINK_SLOTS: Int = nscore.MAX_MOUNTS
@@ -74,6 +88,17 @@ public struct SosPort {
     /// Which links the host holds, as `nscore.Links` decides it: one entry
     /// for each of `links` that holds an inlet.
     public book: Links,
+    /// The pool the images are allocated from, once the server has one.
+    pool: Pool?,
+    /// The kept images, by slot: the Memory, the mapping that fills it until
+    /// its first reply, and what each is the image of.
+    image_mem: Vector<Memory?>,
+    image_map: Vector<Mapping?>,
+    image_file: [UInt64; IMAGE_SLOTS],
+    image_gen: [UInt64; IMAGE_SLOTS],
+    image_seq: [UInt64; IMAGE_SLOTS],
+    image_used: [Bool; IMAGE_SLOTS],
+    image_next: UInt64,
 }
 
 extension SosPort: NoCopy {}
@@ -100,9 +125,45 @@ extension SosPort {
             try! links.push(None)
             i = i + 1
         }
+        var image_mem = Vector<Memory?>()
+        var image_map = Vector<Mapping?>()
+        i = 0
+        while i < IMAGE_SLOTS {
+            try! image_mem.push(None)
+            try! image_map.push(None)
+            i = i + 1
+        }
         SosPort(waiter: move waiter, conn_key: conn_key, requests: move requests,
                 inlets: move inlets, conn_used: [false; CONN_SLOTS], links: move links,
-                keys: [0; OB_SLOTS], next_key: 0, book: Links.empty())
+                keys: [0; OB_SLOTS], next_key: 0, book: Links.empty(), pool: None,
+                image_mem: move image_mem, image_map: move image_map,
+                image_file: [0; IMAGE_SLOTS], image_gen: [0; IMAGE_SLOTS],
+                image_seq: [0; IMAGE_SLOTS], image_used: [false; IMAGE_SLOTS],
+                image_next: 0)
+    }
+
+    /// Gives the port the pool its images are allocated from. Without one,
+    /// `Image` answers `ENOSYS`.
+    public func set_pool(&var self, pool: Pool) {
+        self.pool = move pool
+    }
+
+    /// The slot holding the image of `file`, or -1.
+    func image_slot(&self, file: UInt64) -> Int {
+        var i = 0
+        while i < IMAGE_SLOTS {
+            if self.image_used[i] && self.image_file[i] == file { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// Takes the mapping that fills slot `at` out of this process, once its
+    /// image is whole.
+    func unmap_image(&var self, at: Int) {
+        if let view = self.image_map[at].take() {
+            let _ = view.unmap()
+        }
     }
 
     /// Keeps `request` under a free number, or answers -1.
@@ -315,6 +376,93 @@ extension SosPort: Port {
         self.conn_used[c.id] = false
         let _ = self.inlets[c.id].take()
         let _ = self.waiter.remove(self.conn_key + (c.id as UInt))
+    }
+
+    func image_gen(&self, file: UInt64) -> UInt64? {
+        let at = self.image_slot(file)
+        if at < 0 { return None }
+        self.image_gen[at]
+    }
+
+    func image_begin(&var self, file: UInt64, gen: UInt64, len: UInt64) -> Result<Void, NsErr> {
+        if self.pool.is_none() { return NsErr.ENOSYS }
+        self.image_drop(file)
+        var at = -1
+        var i = 0
+        while i < IMAGE_SLOTS && at < 0 {
+            if not self.image_used[i] { at = i }
+            i = i + 1
+        }
+        if at < 0 {
+            // Every slot is taken: the oldest built goes.
+            at = 0
+            i = 1
+            while i < IMAGE_SLOTS {
+                if self.image_seq[i] < self.image_seq[at] { at = i }
+                i = i + 1
+            }
+            self.image_drop(self.image_file[at])
+        }
+        let available = try self.pool!.available() catch { return NsErr.ENOMEM }
+        // The lowest set bit: the granularity zero names.
+        let grain = available.granularities & (0 &- available.granularities)
+        let bytes = ((len as UInt) + grain - 1) & ~(grain - 1)
+        let memory = try self.pool!.allocate(len: bytes) catch { return NsErr.ENOMEM }
+        let view = try sosmain.context().process().map(memory: &memory,
+                                                      access: IMAGE_ACCESS) catch {
+            return NsErr.ENOMEM
+        }
+        self.image_next = self.image_next + 1
+        self.image_used[at] = true
+        self.image_file[at] = file
+        self.image_gen[at] = gen
+        self.image_seq[at] = self.image_next
+        self.image_mem[at] = move memory
+        self.image_map[at] = move view
+        return
+    }
+
+    func image_fill(&var self, file: UInt64, offset: UInt64, from: &Buf, n: Int) {
+        let at = self.image_slot(file)
+        if at < 0 { return }
+        let base = try self.image_map[at]!.base() catch { return }
+        copy_in(base + (offset as UInt), &from, n)
+    }
+
+    func image_drop(&var self, file: UInt64) {
+        let at = self.image_slot(file)
+        if at < 0 { return }
+        self.unmap_image(at)
+        let _ = self.image_mem[at].take()
+        self.image_used[at] = false
+    }
+
+    func reply_memory(&var self, ob: Ob, f: &Frame, file: UInt64) {
+        let at = self.image_slot(file)
+        guard let request = self.take_request(ob) else { return }
+        var handles = PipeHandles.none()
+        if at < 0 {
+            let _ = answer(move request, &Reply.status(NsErr.EIO), &var handles)
+            return
+        }
+        // Whole now: the filling mapping goes, and the first sibling follows
+        // it.
+        self.unmap_image(at)
+        let sibling = try self.image_mem[at]!.mint(rights: IMAGE_RIGHTS) catch {
+            let _ = answer(move request, &Reply.status(NsErr.ENOMEM), &var handles)
+            return
+        }
+        handles.put(0, move sibling)
+        let _ = answer(move request, &f, &var handles)
+    }
+}
+
+/// Copies the first `n` bytes of `from` to `at`.
+func copy_in(at: UInt, from: &Buf, n: Int) unsafe {
+    var i = 0
+    while i < n {
+        UnsafeMemory<UInt8, Normal>(at + (i as UInt)).write(from.bytes[i])
+        i = i + 1
     }
 }
 

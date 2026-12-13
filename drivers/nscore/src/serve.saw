@@ -346,22 +346,40 @@ extension NsCore {
         var dir = Point.of("")
         if f.kind == FileKind.Directory {
             if path.len > POINT_MAX {
+                self.not_opened(&var port, &var tree, f.file)
                 self.refuse(&var port, inc.ob, NsErr.ENAMETOOLONG)
                 return
             }
             dir = Point.of_path(&path)
         }
         let conn = try port.open_conn() catch {
+            self.not_opened(&var port, &var tree, f.file)
             self.refuse(&var port, inc.ob, error)
             return
         }
         let _slot = try self.descs.alloc(conn, f.file, f.kind, flags, dir) catch {
             port.close_conn(conn)
+            self.not_opened(&var port, &var tree, f.file)
             self.refuse(&var port, inc.ob, error)
             return
         }
         let r = Reply.opened(&OpenedFile(kind: f.kind, size: f.size))
         port.reply_with(inc.ob, &r, conn)
+    }
+
+    /// The tree opened `file` for a description that was never made: when no
+    /// other description holds it, the tree is told it is released, as it is
+    /// at the last close.
+    func not_opened<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, file: FileId) {
+        self.release_file(&var port, &var tree, file)
+    }
+
+    /// `file` has no description left: the tree learns it, and a file that is
+    /// gone loses its image.
+    func release_file<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, file: FileId) {
+        if self.descs.of_file(file) != 0 { return }
+        tree.released(file)
+        if tree.gone(file) { port.image_drop(file.id) }
     }
 
     /// Forwards, holds or refuses a request whose path a mount holds.
@@ -629,6 +647,7 @@ extension NsCore {
             case Fstat -> self.single(&var port, &var tree, &inc, &req, slot, false),
             case Truncate -> self.single(&var port, &var tree, &inc, &req, slot, true),
             case Readdir -> self.do_readdir(&var port, &var tree, &inc, &req, slot),
+            case Image -> self.do_image(&var port, &var tree, &inc, slot),
             case SetFlags -> {
                 let flags = req.a as UInt32
                 self.descs.items[slot].append = (flags & O_APPEND) != 0
@@ -645,6 +664,67 @@ extension NsCore {
                 port.reply(inc.ob, &f)
             },
         }
+    }
+
+    // Image.
+
+    /// `Image`: the file's bytes as a `Memory`, built once for a generation of
+    /// the file and answered by a sibling of the kept one. It takes no side
+    /// of the file's lock and is never held: with a write running the tree
+    /// answers `ETXTBSY`, and otherwise nothing is writing, so the bytes read
+    /// here are the file's as of this request.
+    func do_image<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
+                                     inc: &Incoming, slot: Int) {
+        let d = self.descs.items[slot]
+        if not d.exec {
+            self.refuse(&var port, inc.ob, NsErr.EACCES)
+            return
+        }
+        if d.kind == FileKind.Directory {
+            self.refuse(&var port, inc.ob, NsErr.EISDIR)
+            return
+        }
+        if d.kind != FileKind.Regular {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        let running = self.locks.writer_running(d.file)
+        let id = try tree.image(d.file, running) catch {
+            self.refuse(&var port, inc.ob, error)
+            return
+        }
+        if id.len == 0 {
+            self.refuse(&var port, inc.ob, NsErr.ENOEXEC)
+            return
+        }
+        var kept = false
+        if let g = port.image_gen(d.file.id) {
+            if g == id.gen {
+                kept = true
+            } else {
+                port.image_drop(d.file.id)
+            }
+        }
+        if not kept {
+            try port.image_begin(d.file.id, id.gen, id.len) catch {
+                self.refuse(&var port, inc.ob, error)
+                return
+            }
+            var at: UInt64 = 0
+            while at < id.len {
+                var buf = Buf.empty()
+                let n = tree.read(d.file, at, min64(id.len - at, PIECE_LIMIT) as Int, &var buf)
+                if n == 0 {
+                    // The file is shorter than the tree said.
+                    port.image_drop(d.file.id)
+                    self.refuse(&var port, inc.ob, NsErr.EIO)
+                    return
+                }
+                port.image_fill(d.file.id, at, &buf, n)
+                at = at + (n as UInt64)
+            }
+        }
+        port.reply_memory(inc.ob, &Reply.count(id.len), d.file.id)
     }
 
     // Lookup.
@@ -1333,6 +1413,6 @@ extension NsCore {
         let conn = self.descs.items[slot].conn
         self.descs.items[slot].used = false
         port.close_conn(conn)
-        if self.descs.of_file(file) == 0 { tree.released(file) }
+        self.release_file(&var port, &var tree, file)
     }
 }

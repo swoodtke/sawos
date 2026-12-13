@@ -989,13 +989,13 @@ the rest: the connection, the ring's memory, and the two places the Wi-Fi
 library is reached.
 
 **The ring.** `Attach` takes a share of the heap `ring` (`[heap.ring]`, slot 2,
-the pool the image places with `heap-ram = { ring = ... }`), maps it, lays it out
-(`Endpoint.server_laid_out`) and sends the client a sibling of its `Memory` that
-carries `Map` and `Transfer` and nothing else. A pool that cannot give the share,
-a row or a handle the quota has no room for is the status `NoMemory`, and the
-client may ask again. The ring is not pinned, as `svc-openeth`'s is: nothing
-addresses it but the processor, since the library copies a frame in each
-direction and the radio copies it in and out of the ring.
+the pool the image places with `heap-ram = { ring = ... }`), maps it, lays it
+out (`Endpoint.server_laid_out`) and sends the client a sibling of its `Memory`
+that carries `Map`, `MapWrite` and `Transfer` and nothing else. A pool that
+cannot give the share, a row or a handle the quota has no room for is the status
+`NoMemory`, and the client may ask again. The ring is not pinned, as
+`svc-openeth`'s is: nothing addresses it but the processor, since the library
+copies a frame in each direction and the radio copies it in and out of the ring.
 
 **Receive.** The radio registers `radio_net_rx_cb` as the station's receive
 callback (`esp_wifi_internal_reg_rxcb(WIFI_IF_STA, cb)`, ESP-IDF v5.4.1

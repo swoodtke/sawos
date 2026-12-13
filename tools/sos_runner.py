@@ -1119,6 +1119,7 @@ MAP_PLACED_PKG = os.path.join(TESTS_DIR, "map-placed")
 CHILD_PLACED_PKG = os.path.join(TESTS_DIR, "child-placed")
 CHILD_SHARE_PKG = os.path.join(TESTS_DIR, "child-share")
 MAP_EXEC_GATED_PKG = os.path.join(TESTS_DIR, "map-exec-gated")
+MAP_WRITE_GATED_PKG = os.path.join(TESTS_DIR, "map-write-gated")
 MAP_WX_REFUSED_PKG = os.path.join(TESTS_DIR, "map-wx-refused")
 MAP_NEEDS_MAP_PKG = os.path.join(TESTS_DIR, "map-needs-map")
 # An allocation or a window carries the rights of the handle it came
@@ -3842,6 +3843,19 @@ NS_DEAD_OUT = [
     'SOS nsclient: the servers above it answer on',
 ]
 NS_PORT_OUT = [
+    "SOS nsport: an image with no pool is refused",
+    "SOS nsport: no image is kept before one is built",
+    "SOS nsport: an image of 10000 bytes is built",
+    "SOS nsport: and kept at its generation",
+    "SOS nsport: a reply carries a Memory",
+    "SOS nsport: whose bytes are the image's",
+    "SOS nsport: a second reply carries a sibling of the same bytes",
+    "SOS nsport: the file changes: the image is built again",
+    "SOS nsport: and the reply holds the new bytes",
+    "SOS nsport: while a sibling already handed out keeps its own",
+    "SOS nsport: a dropped image is not kept",
+    "SOS nsport: and a reply for it carries nothing",
+    "SOS nsport: an image is kept for the writable map",
     "SOS nsport: a connection's ring takes posts until it is full",
     'SOS nsport: a forward whose far ring is full is not a '
     'refusal of the link',
@@ -3853,6 +3867,11 @@ NS_PORT_OUT = [
     'refused',
     "SOS nsport: and the client's call answers PeerClosed, the "
     "obligation being the kernel's",
+    "SOS nsport: a reply carries a Memory to map",
+    "SOS nsport: which can be mapped and not written",
+    "SOS nsport: and maps read-only to the file's bytes",
+    "SOS nsport: asking for a writable mapping",
+    "SOS: process fault: access denied",
 ]
 
 AREA_TAKEN = 65543
@@ -11307,8 +11326,9 @@ TEST_CASES = [
     {
         # `INFO_OP` reads a handle's rights and kind. The default sets of an
         # Event, a boot Memory and the Process handle are the bits their kinds
-        # mint (1795 is Transfer, Mint and the three Event bits, 5635
-        # Transfer, Mint, Map, MapExecute and Physical, 33554179 the Process
+        # mint (1795 is Transfer, Mint and the three Event bits, 13827
+        # Transfer, Mint, Map, MapWrite, MapExecute and Physical, 33554179 the
+        # Process
         # set); a
         # sibling minted through a keep mask
         # reports exactly the narrowed set and not the keep bit the source
@@ -11325,7 +11345,7 @@ TEST_CASES = [
         "expect_out": ["{banner}",
                        "SOS: boot regions={two}",
                        "SOS handleinfo: event rights=1795",
-                       "SOS handleinfo: memory rights=5635",
+                       "SOS handleinfo: memory rights=13827",
                        "SOS handleinfo: process rights=33554179",
                        "SOS handleinfo: a narrowed sibling reports exactly "
                        "the narrowed set",
@@ -11405,9 +11425,9 @@ TEST_CASES = [
     {
         # Ceilings cap the handles minted from a held object. Root narrows its
         # Memory (no `MapExecute` or `Physical`), Mapping (no `Base`) and
-        # Process (no `Start`) ceilings; the pool it already held reads 73219
-        # (`pool_rights()`, the Memory default set 5635, `PoolRight.Extend` and
-        # `PoolRight.Allocate`), what it allocates reads 515, the Mapping
+        # Process (no `Start`) ceilings; the pool it already held reads 81411
+        # (`pool_rights()`, the Memory default set 13827, `PoolRight.Extend` and
+        # `PoolRight.Allocate`), what it allocates reads 8707, the Mapping
         # that installs that 258 (the
         # Mapping default set is 770), and the process it creates 33537795,
         # the Process default set without `Start`.
@@ -11418,8 +11438,8 @@ TEST_CASES = [
         "pool": True,
         "expect_out": ["{banner}",
                        "SOS: boot regions={three}",
-                       "SOS ceilderived: pool rights=73219",
-                       "SOS ceilderived: allocation rights=515",
+                       "SOS ceilderived: pool rights=81411",
+                       "SOS ceilderived: allocation rights=8707",
                        "SOS ceilderived: mapping rights=258",
                        "SOS ceilderived: created process rights=33537795",
                        "SOS ceilderived: done"],
@@ -11543,8 +11563,8 @@ TEST_CASES = [
         # its whole length twice and the grain's one bit as its set; the set's
         # lowest bit as the granularity answers what zero does. Four pages
         # allocated take four pages off both numbers, and an allocation's
-        # rights are the pool's word (73219) less `Extend` and `Allocate`
-        # (5635) under root's unrestricted ceiling. More than the pool holds
+        # rights are the pool's word (81411) less `Extend` and `Allocate`
+        # (13827) under root's unrestricted ceiling. More than the pool holds
         # is `NoMemory` and changes nothing the next report sees. With the
         # frontier spent and the first and third page home, two pages are free
         # in two ranges: one unit past `largest` and the two pages in one piece
@@ -11563,7 +11583,7 @@ TEST_CASES = [
                        "same=1",
                        "SOS poolops: four allocations: total fell by 16384 "
                        "largest fell by 16384",
-                       "SOS poolops: rights pool=73219 allocation=5635",
+                       "SOS poolops: rights pool=81411 allocation=13827",
                        "SOS poolops: more than the pool holds: this pool has "
                        "no free range that long unchanged=1",
                        "SOS poolops: fragmented total=8192 largest=4096",
@@ -11669,7 +11689,7 @@ TEST_CASES = [
         # refused for a different reason (`BadState`: a running process takes
         # no give). Then the roles that run to their end: `INFO_OP` names a
         # pool 15 and an allocation 8; a child's narrowed `Memory` ceiling caps
-        # what it allocates (515) under a pool word of 73219; a child takes
+        # what it allocates (8707) under a pool word of 81411; a child takes
         # all the pool holds and is refused one unit more; a child at its
         # `Memory` quota is answered `QuotaExceeded` before the pool is asked;
         # and a child at its handle budget with the Memory slab full (root
@@ -11721,7 +11741,7 @@ TEST_CASES = [
                        "status=131077",
                        "SOS poolleg: kinds pool=15 given=8 own=8",
                        "SOS poolfaults: kinds: status=65543",
-                       "SOS poolleg: capped rights pool=73219 allocation=515",
+                       "SOS poolleg: capped rights pool=81411 allocation=8707",
                        "SOS poolfaults: a capped allocation: status=65543",
                        "SOS poolleg: all it holds: ok; one unit more: this "
                        "pool has no free range that long",
@@ -11993,22 +12013,22 @@ TEST_CASES = [
     {
         # Each cut's own mint mask (spec §2.5), under root's unrestricted
         # `Memory` ceiling. A cut from the front carries the pool handle's
-        # `Map` (512), `MapExecute` (1024) and `Extend` (2048) and never
-        # `Transfer` or `Mint`: 3584 through the whole pool, 2560 through a
-        # sibling without `MapExecute`, 512 through one without `Extend` or
-        # `MapExecute`. A cut from anywhere or from the back never carries
-        # `Extend`: 5635 through the whole pool, 515 through the narrowest
-        # sibling.
+        # `Map` (512), `MapWrite` (8192), `MapExecute` (1024) and `Extend`
+        # (2048) and never `Transfer` or `Mint`: 11776 through the whole pool,
+        # 10752 through a sibling without `MapExecute`, 8704 through one
+        # without `Extend` or `MapExecute`. A cut from anywhere or from the
+        # back never carries `Extend`: 13827 through the whole pool, 8707
+        # through the narrowest sibling.
         "name": "pool_cut_rights",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": POOL_CUT_RIGHTS_PKG,
         "pool": True,
         "expect_out": ["{banner}",
                        "SOS: boot regions={one}",
-                       "SOS cutrights: whole pool: front=3584 any=5635 "
-                       "back=5635",
-                       "SOS cutrights: no MapExecute: front=2560",
-                       "SOS cutrights: no Extend: front=512 any=515 back=515",
+                       "SOS cutrights: whole pool: front=11776 any=13827 "
+                       "back=13827",
+                       "SOS cutrights: no MapExecute: front=10752",
+                       "SOS cutrights: no Extend: front=8704 any=8707 back=8707",
                        "SOS cutrights: done"],
         "expect_clean_exit": True,
     },
@@ -12697,7 +12717,9 @@ TEST_CASES = [
         # child maps each and asks its Mapping the row's length: the short
         # one is refused and counted, the long one accepted, and a mark the
         # child stores in its last word reads back through root's own
-        # mapping.
+        # mapping. A third Memory, as long, is given without `MapWrite`: the
+        # child refuses it by its rights, since mapping it read-write would
+        # end the server.
         "name": "ring_short",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": RING_SHORT_PKG,
@@ -12709,6 +12731,8 @@ TEST_CASES = [
                        "shorter than the ring: 4096, counted 1",
                        "SOS ringshort: ring accepted: the last word holds "
                        "its mark",
+                       "SOS ringshort: unwritable ring: refused: the rights "
+                       "lack MapWrite",
                        "SOS ringshort: the child ended: status=65536",
                        "SOS ringshort: root reads the mark: 305419896",
                        "SOS ringshort: done"],
@@ -14466,6 +14490,29 @@ TEST_CASES = [
         "expect_status": EXIT_PROCESS_FAULT,
     },
     {
+        # Writable is an authority. Root maps a page read-write through its
+        # full allocation handle and it installs, and unmaps it again; root
+        # then mints a sibling with `MemoryRight.MapWrite` masked out, proves
+        # that sibling is a working handle by mapping read-only through it,
+        # and asks for read-write through it, which ends the process.
+        "name": "map_write_gated",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": MAP_WRITE_GATED_PKG,
+        "pool": True,
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={one}",
+                       "SOS writegate: mapped read-write",
+                       "SOS writegate: minted a sibling without MapWrite",
+                       "SOS writegate: the sibling maps read-only",
+                       "SOS writegate: asking for write through it",
+                       "SOS: process fault: access denied",
+                       "SOS: process teardown handles={nine} threads={one} "
+                       "events={zero} waiters={zero} interrupts={zero} "
+                       "timers={zero} process={zero}"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_PROCESS_FAULT,
+    },
+    {
         # W^X, per row. One allocation is mapped read-write into root and
         # read-execute into a child, created and never started (two rows of one
         # process never overlap, spec §2.5), so the JIT-shaped pattern survives
@@ -14504,7 +14551,8 @@ TEST_CASES = [
         # Installing a region is `Memory.map`'s own right (spec §2.5, §3).
         # Root maps a page read-write through its full handle and unmaps it,
         # then mints a sibling keeping every right but `Map`: its word is
-        # `Transfer | Mint | MapExecute` (1027). Read-write through it asks
+        # `Transfer | Mint | MapWrite | MapExecute` (9219). Read-write through
+        # it asks
         # no execute, so the one right missing is `Map`, and the ask is an
         # `AccessDenied` fault, the case's last line.
         "name": "map_needs_map",
@@ -14514,7 +14562,7 @@ TEST_CASES = [
         "expect_out": ["{banner}",
                        "SOS: boot regions={one}",
                        "SOS mapright: the full handle maps read-write",
-                       "SOS mapright: a sibling without Map: rights=1027",
+                       "SOS mapright: a sibling without Map: rights=9219",
                        "SOS mapright: asking for read-write through it",
                        "SOS: process fault: access denied",
                        "SOS: process teardown"],
@@ -17178,11 +17226,11 @@ TEST_CASES = [
         "expect_out": ["{banner}",
                        "SOS physdefault: Memory ceiling=4294963199 holds "
                        "Physical: no",
-                       "SOS physdefault: Pool ceiling=67075 holds "
+                       "SOS physdefault: Pool ceiling=75267 holds "
                        "Physical: no",
-                       "SOS physdefault: the pool record's rights=67075 hold "
+                       "SOS physdefault: the pool record's rights=75267 hold "
                        "Physical: no",
-                       "SOS physdefault: a page from it rights=1539 holds "
+                       "SOS physdefault: a page from it rights=9731 holds "
                        "Physical: no",
                        "root: physdefault ended status=65536"],
         "expect_tail": "root: physdefault ended status=65536",
@@ -22126,8 +22174,8 @@ TEST_CASES = [
     },
     {
         # A share (`Heap.share(len:)`) is the back of the heap's pool. The
-        # child shares a page, which carries `Transfer`, `Mint` and `Map`
-        # (515), marks it, and sends it with a read-only sibling
+        # child shares a page, which carries `Transfer`, `Mint`, `Map` and
+        # `MapWrite` (8707), marks it, and sends it with a read-only sibling
         # (`Transfer | Map`, 513) to the launcher, which maps each and reads
         # the mark (90) at both ends. The child's heap meanwhile grows until
         # it meets the share and reads `Spent`; once the launcher has
@@ -22140,10 +22188,10 @@ TEST_CASES = [
         "heap_pools": [0x8000],
         "expect_out": ["{banner}",
                        "SOS: boot regions={three}",
-                       "SOS heapchild: a share of a page: rights 515, "
+                       "SOS heapchild: a share of a page: rights 8707, "
                        "Transfer, Mint and Map: yes",
                        "SOS heapchild: the heap met the share: Spent",
-                       "SOS heaplaunch: the share: rights 515, marked 90 90",
+                       "SOS heaplaunch: the share: rights 8707, marked 90 90",
                        "SOS heaplaunch: its read-only sibling: rights 513, "
                        "marked 90 90",
                        "SOS heapchild: with the share home, the heap grew "
@@ -23481,8 +23529,13 @@ TEST_CASES = [
                        "arm64": "ns_port_arm64.toml"},
         "expect_out": ["{banner}"] + NS_PORT_OUT,
         "expect_absent": ["FAILED"],
-        "expect_tail": "root: portcheck ended status=65536",
-        "expect_clean_exit": True,
+        # The writable map of an image's sibling is refused, the fault that
+        # ends the process: AccessDenied (3) in the reason's place, and the
+        # image's
+        # `on-exit` shutdown carries a failing status out.
+        "expect_tail": "root: portcheck ended status=131075",
+        "expect_clean_exit": False,
+        "expect_status": 1,
     },
     {
         "name": "ns_late",
@@ -23769,6 +23822,30 @@ TEST_CASES = [
             "peer: dns query nope.test from 10.0.2.15, no such name",
             "peer: closed after 5 frames",
         ],
+        "expect_clean_exit": True,
+    },
+    {
+        # A ring is input: a client that gives `svc-net` a whole ring without
+        # `MemoryRight.MapWrite` is answered `BadArg` and its connection
+        # ends, counted, and `svc-net` lives: the first connection, attached
+        # as usual, still answers. Mapped read-write, such a ring would end
+        # `svc-net`.
+        "name": "net_svc_ring_unwritable",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "net_svc_ring_unwritable.toml",
+                       "riscv32-flat": "net_svc_ring_unwritable_flat.toml",
+                       "arm64": "net_svc_ring_unwritable_arm64.toml"},
+        "net": {"script": "svc"},
+        "expect_out": ["{banner}",
+                       *NET_SVC_UP,
+                       NET_SVC_STATIC,
+                       "SOS svcnet: connection 1 ended",
+                       "SOS sockclient: spare: attach of a ring without "
+                       "MapWrite: refused: BadArg",
+                       "SOS sockclient: the first connection still answers: "
+                       "accepted"],
+        "expect_peer": [NET_SVC_PEER_UP[0], "peer: closed after 1 frames"],
         "expect_clean_exit": True,
     },
     {
@@ -24188,6 +24265,12 @@ def _ns_mutants(cases):
       refused for room loses the obligation, or ends the link.
     - `ns_mounts_mutant_covers`: a mounted server does not ask its host for
       the names mounted over its tree.
+    - `ns_port_mutant_image_writable`: an image's sibling carries `MapWrite`,
+      so a client can map it writable.
+    - `map_write_gated_mutant_unchecked`: `map` does not check `MapWrite`.
+    - `net_svc_ring_unwritable_mutant_map_only` and
+      `ring_short_mutant_map_only`: a server checks a received ring for
+      `Map` alone, so the read-write map ends it.
     - `child_nullcall_mutant_package`: the same row form on a case the runner
       builds (`root_pkg`), whose root's first line changes.
     - `ns_mutant_edit_none` and `ns_mutant_edit_twice`: an edit that matches
@@ -24247,6 +24330,30 @@ def _ns_mutants(cases):
                       "    try nsport.hold_covers(&handle, &shell.port.waiter, KEY_COVERS) catch {\n"
                       "        return failed(\"the held Covers\", &error)\n"
                       "    }\n", "")]),
+        dict(by["ns_port"], name="ns_port_mutant_image_writable",
+             expect_red=True,
+             red_by=["SOS nsport: which can be mapped and not written"],
+             mutate=[(*port,
+                      "static IMAGE_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.Transfer",
+                      "static IMAGE_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.MapWrite | MemoryRight.Transfer")]),
+        dict(by["map_write_gated"], name="map_write_gated_mutant_unchecked",
+             expect_red=True, red_by=["SOS: process fault: access denied"],
+             mutate=[("dispatch.saw",
+                      "&& not obj.allows(MemoryRight.MapWrite)) {",
+                      "&& false) {")]),
+        dict(by["net_svc_ring_unwritable"],
+             name="net_svc_ring_unwritable_mutant_map_only", expect_red=True,
+             red_by=["SOS svcnet: connection 1 ended"],
+             mutate=[("package", "drivers/svc-net", "src/main.saw",
+                      "static RING_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.MapWrite",
+                      "static RING_RIGHTS: UInt32 = MemoryRight.Map")]),
+        dict(by["ring_short"], name="ring_short_mutant_map_only",
+             expect_red=True,
+             red_by=["SOS ringshort: unwritable ring: refused: the rights "
+                     "lack MapWrite"],
+             mutate=[("package", "tests/child-ring-server", "src/main.saw",
+                      "static RING_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.MapWrite",
+                      "static RING_RIGHTS: UInt32 = MemoryRight.Map")]),
         dict(by["child_nullcall"], name="child_nullcall_mutant_package",
              expect_red=True, red_by=["SOS deathnotify: started"],
              mutate=[("package", "tests/death-notify", "src/main.saw",
@@ -26489,6 +26596,36 @@ HOSTED_MUTANTS = [
          new='if false {',
          test='compilerrt',
          why='an upstream file is not held to its digest'),
+    dict(name='image-no-exec', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='        if not d.exec {',
+         new='        if false {',
+         test='image',
+         why='an Image on a description not opened to execute is served'),
+    dict(name='image-held', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='            case Image -> self.do_image(&var port, &var tree, &inc, slot),',
+         new='            case Image -> self.single(&var port, &var tree, &inc, &req, slot, true),',
+         test='image',
+         why='an Image takes the exclusive side of the lock and is held behind a transfer'),
+    dict(name='image-rebuilt', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='            if g == id.gen {\n                kept = true',
+         new='            if false {\n                kept = true',
+         test='image',
+         why='the kept Memory is dropped and built again at every Image'),
+    dict(name='image-kept-stale', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='            if g == id.gen {\n                kept = true',
+         new='            if true {\n                kept = true',
+         test='image',
+         why="the kept Memory outlives the generation it was built at"),
+    dict(name='open-failed-no-release', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='file: FileId) {\n        self.release_file(&var port, &var tree, file)\n    }\n',
+         new='file: FileId) {\n    }\n',
+         test='image',
+         why='an open that fails after the tree opened the file does not release it'),
     dict(name='vendor-other-ports', package=os.path.join(REPO_ROOT, "tools", "vendor"),
          file='src/musl.saw',
          old='if has_directory(path, others.get(i) ?? "") {\n            return false\n        }',

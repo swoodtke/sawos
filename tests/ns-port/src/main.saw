@@ -12,21 +12,30 @@
 //!     answers `PeerClosed`, since the kernel released the obligation the
 //!     post carried.
 //!
+//! The image ops of the port, in the same process: an image built into the pool
+//! the image gives it, answered by a sibling a client maps and reads, kept for
+//! its generation, dropped, and refused for want of a pool. A client that asks
+//! for a writable mapping of the sibling is refused, which ends the process, so
+//! that step is the last.
+//!
 //! A step that does not come out as expected is a `FAILED` line and exit 1.
 
-import sos.{PipeHandle, PipeInlet, PipeMsg, PipeOutlet, PipeReply, PipeRequest, SosStatus,
-            Waiter}
-import nscore.{Link, Ob, Port, Source}
+import sos.{MapAccess, Memory, MemoryRight, PipeHandle, PipeInlet, PipeMsg, PipeOutlet, PipeReply,
+            PipeRequest, Pool, SosStatus, Waiter}
+import nscore.{Buf, Link, Ob, Port, Source}
 import nsport
 import nsport.{SosPort}
 import nsproto
 import nsproto.{Frame, NsErr, Reply, Request}
 import sosmain
 
+static TAG_IMAGES: UInt = 2
+
 static EXIT_OK: Int = 0
 static EXIT_FAILED: Int = 1
 
 static EAGAIN: UInt8 = 11
+static EIO: UInt8 = 5
 
 unsafe static var FAILS: Int = 0
 
@@ -80,7 +89,18 @@ func main() -> Int {
         return EXIT_FAILED
     }
     port.set_link(0, move far_in)
+    var set = sosmain.take_boot_set()
+    guard var rec = set.take(TAG_IMAGES) else {
+        print("SOS nsport: FAILED: no pool")
+        return EXIT_FAILED
+    }
+    guard let pool = rec.take_pool() else {
+        print("SOS nsport: FAILED: no pool")
+        return EXIT_FAILED
+    }
+    unsafe_images(&client, &served, &var port, move pool)
     unsafe_run(&client, &served, &poster, move far_out, &var port)
+    unsafe_write_refused(&client, &served, &var port)
     if unsafe_fails() == 0 { return EXIT_OK }
     EXIT_FAILED
 }
@@ -175,4 +195,113 @@ func unsafe_run(client: &PipeInlet, served: &PipeOutlet, poster: &PipeInlet,
     say(gone, "a forward to a link whose far end is gone is refused")
     say(status_of(move claim3) == 255,
         "and the client's call answers PeerClosed, the obligation being the kernel's")
+}
+
+/// One request on `client`, answered by `port` with the image kept for `file`:
+/// the answer's first byte and the Memory it carried, if any.
+func image_call(client: &PipeInlet, served: &PipeOutlet,
+                port: &var SosPort, file: UInt64, len: UInt64) unsafe -> (Int, Memory?) {
+    let f = Request.stat(0).encode()
+    let claim = try client.post(&f.bytes, f.len) catch { return (255, None) }
+    let (m, r) = try served.take() catch { return (255, None) }
+    guard let adm = port.admit(Source.Ns, move m, move r) else { return (255, None) }
+    port.reply_memory(adm.inc.ob, &Reply.count(len), file)
+    let c = move claim
+    match (move c).resolve() {
+        case Ok(msg) -> {
+            var got = move msg
+            var memory: Memory? = None
+            if let h = got.handles[0].take() {
+                match h {
+                    case Memory(mem) -> { memory = move mem },
+                    case _ -> {},
+                }
+            }
+            return (got.bytes[0] as Int, move memory)
+        },
+        case Err(_) -> { return (255, None) },
+    }
+}
+
+/// Whether the first `n` bytes `memory` maps are `b + i % 7`.
+func memory_holds(memory: &Memory, n: Int, b: UInt8) unsafe -> Bool {
+    let view = try sosmain.context().process().map(memory: &memory, access: MapAccess.Read) catch {
+        return false
+    }
+    let at = try view.base() catch { return false }
+    var ok = true
+    var i = 0
+    while i < n {
+        if UnsafeMemory<UInt8, Normal>(at + (i as UInt)).read() != b &+ ((i % 7) as UInt8) {
+            ok = false
+        }
+        i = i + 1
+    }
+    let _ = view.unmap()
+    ok
+}
+
+/// The range an image is filled from: static, since a `Buf` is 8 KiB and the
+/// process's stack is not.
+unsafe static var FILL: Buf = Buf(bytes: [0; 8192])
+
+func build(port: &var SosPort, file: UInt64, gen: UInt64, len: Int, b: UInt8) unsafe -> Bool {
+    try port.image_begin(file, gen, len as UInt64) catch { return false }
+    var at = 0
+    while at < len {
+        var n = len - at
+        if n > 8192 { n = 8192 }
+        var i = 0
+        while i < n {
+            FILL.bytes[i] = b &+ (((at + i) % 7) as UInt8)
+            i = i + 1
+        }
+        port.image_fill(file, at as UInt64, &FILL, n)
+        at = at + n
+    }
+    true
+}
+
+func unsafe_images(client: &PipeInlet, served: &PipeOutlet, port: &var SosPort,
+                   pool: Pool) unsafe {
+    // Without a pool, there is no image.
+    say(port.image_begin(5, 1, 100).is_err(), "an image with no pool is refused")
+    port.set_pool(move pool)
+    say(port.image_gen(5).is_none(), "no image is kept before one is built")
+    say(build(&var port, 5, 7, 10000, 0x30), "an image of 10000 bytes is built")
+    say(port.image_gen(5) == 7, "and kept at its generation")
+    let (s1, m1) = image_call(&client, &served, &var port, 5, 10000)
+    say(s1 == 0 && m1.is_some(), "a reply carries a Memory")
+    say(memory_holds(&m1!, 10000, 0x30), "whose bytes are the image's")
+    let (s2, m2) = image_call(&client, &served, &var port, 5, 10000)
+    say(s2 == 0 && m2.is_some() && memory_holds(&m2!, 10000, 0x30),
+        "a second reply carries a sibling of the same bytes")
+    say(build(&var port, 5, 8, 6000, 0x50), "the file changes: the image is built again")
+    let (s3, m3) = image_call(&client, &served, &var port, 5, 6000)
+    say(s3 == 0 && memory_holds(&m3!, 6000, 0x50) && port.image_gen(5) == 8,
+        "and the reply holds the new bytes")
+    say(memory_holds(&m1!, 10000, 0x30), "while a sibling already handed out keeps its own")
+    port.image_drop(5)
+    say(port.image_gen(5).is_none(), "a dropped image is not kept")
+    let (s4, m4) = image_call(&client, &served, &var port, 5, 6000)
+    say(s4 == (EIO as Int) && m4.is_none(), "and a reply for it carries nothing")
+    say(build(&var port, 6, 1, 5000, 0x11), "an image is kept for the writable map")
+}
+
+/// A client's view of an image: the sibling carries `Map` and not `MapWrite`,
+/// maps read-only and reads the file's bytes, and a writable map is the
+/// `AccessDenied` fault, which ends the process.
+func unsafe_write_refused(client: &PipeInlet, served: &PipeOutlet,
+                          port: &var SosPort) unsafe {
+    let (s, m) = image_call(&client, &served, &var port, 6, 5000)
+    say(s == 0 && m.is_some(), "a reply carries a Memory to map")
+    let word = try m!.rights() catch { 0 }
+    say((word & (MemoryRight.Map as UInt32)) != 0
+        && (word & (MemoryRight.MapWrite as UInt32)) == 0,
+        "which can be mapped and not written")
+    say(memory_holds(&m!, 5000, 0x11), "and maps read-only to the file's bytes")
+    print("SOS nsport: asking for a writable mapping\n")
+    let _ = sosmain.context().process().map(memory: &m!,
+                                            access: MapAccess.Read | MapAccess.Write)
+    print("SOS nsport: FAILED: a writable mapping of an image\n")
 }

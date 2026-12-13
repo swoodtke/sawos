@@ -1,9 +1,11 @@
 // Test child: a ring's server that checks a received Memory's length before it
 // reads a byte of it, for `ring_short`.
 //
-// The launcher gives it two Memories, one shorter than the ring's layout and
-// one longer, and a System sibling. For each it follows pktring's attach
-// recipe: the Memory's rights hold `Map`, it is mapped read-write into this
+// The launcher gives it three Memories, one shorter than the ring's layout,
+// one longer, and one as long given without `MapWrite`, and a System sibling.
+// For each it follows pktring's attach recipe: the Memory's rights hold `Map`
+// and `MapWrite` (a ring given without either is refused, since mapping it
+// read-write would end this process), it is mapped read-write into this
 // process, and the window is made from the Mapping's `base()` and `len()`. A
 // short row is refused and counted. A row that holds the layout is accepted,
 // and the child stores a mark in the ring's last word and loads it back.
@@ -11,6 +13,7 @@
 //   SOS ringshort: short ring: refused: a memory shorter than the ring: 4096,
 //                  counted 1
 //   SOS ringshort: ring accepted: the last word holds its mark
+//   SOS ringshort: unwritable ring: refused: the rights lack MapWrite
 //
 // Without the check the short row's window would reach past the row: its last
 // word's store faults where the board protects memory, and reads back where it
@@ -21,6 +24,10 @@ import pktring.{Layout, SharedWindow, FaultCounts}
 
 static TAG_SHORT: UInt = 40
 static TAG_LONG: UInt = 41
+static TAG_UNWRITABLE: UInt = 42
+
+/// What a ring's Memory must carry to be mapped read-write.
+static RING_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.MapWrite
 
 static EXIT_DONE: UInt = 0
 /// Something this program needs was refused with a status.
@@ -41,8 +48,9 @@ func layout() -> Layout {
 func attach(proc: &Process, mem: &Memory, what: String,
             counts: &var FaultCounts) unsafe -> Result<Void, SosStatus> {
     let rights = try mem.rights()
-    if (rights & (MemoryRight.Map as UInt32)) == 0 {
-        return SosStatus.Unknown
+    if (rights & RING_RIGHTS) != RING_RIGHTS {
+        print("SOS ringshort: {}: refused: the rights lack MapWrite\n", what)
+        return
     }
     let view = try proc.map(memory: &mem, access: RW)
     let base = try view.base()
@@ -73,6 +81,7 @@ func attach(proc: &Process, mem: &Memory, what: String,
 func serve(proc: &Process) -> UInt {
     var short_mem: Memory? = None
     var long_mem: Memory? = None
+    var unwritable_mem: Memory? = None
     var going = true
     while going {
         var rec = try proc.boot_handle_next() catch {
@@ -83,10 +92,13 @@ func serve(proc: &Process) -> UInt {
             short_mem = rec.take_memory()
         } else if rec.tag == TAG_LONG {
             long_mem = rec.take_memory()
+        } else if rec.tag == TAG_UNWRITABLE {
+            unwritable_mem = rec.take_memory()
         }
     }
     guard let short = short_mem.take() else { return EXIT_SETUP }
     guard let long = long_mem.take() else { return EXIT_SETUP }
+    guard let unwritable = unwritable_mem.take() else { return EXIT_SETUP }
     var counts = FaultCounts.zero()
     try attach(&proc, &short, "short ring", &var counts) catch {
         print("SOS ringshort: short ring: setup: {}\n", error)
@@ -94,6 +106,10 @@ func serve(proc: &Process) -> UInt {
     }
     try attach(&proc, &long, "long ring", &var counts) catch {
         print("SOS ringshort: long ring: setup: {}\n", error)
+        return EXIT_SETUP
+    }
+    try attach(&proc, &unwritable, "unwritable ring", &var counts) catch {
+        print("SOS ringshort: unwritable ring: setup: {}\n", error)
         return EXIT_SETUP
     }
     return EXIT_DONE

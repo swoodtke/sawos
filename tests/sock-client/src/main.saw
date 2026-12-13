@@ -14,6 +14,10 @@
 //!   - `refusals`   the protocol's refusals, each through `svc-net`, and on
 //!                  the second connection an `Attach` whose ring is shorter
 //!                  than its layout, which ends that connection alone.
+//!   - `ring_unwritable` an `Attach` whose ring is whole but carries `Map`
+//!                  without `MapWrite`, on the second connection: answered
+//!                  `BadArg`, which ends that connection alone, and the first
+//!                  connection, attached as usual, still answers.
 //!   - `driver_gone` in an image whose driver is gone before the link came
 //!                  up: the interface down, and `Down` for what needs it.
 //!   - `accept_dropped` a listener the peer connects to, and an `Accept` on
@@ -37,7 +41,7 @@
 //! Every wait is a held call `svc-net` answers for something the peer sent,
 //! or a call it answers at once; nothing here reads the clock.
 
-import sos.{Heap, MapAccess, Mapping, PipeHandles, PipeInlet, PipeMsg, PipeReply,
+import sos.{Heap, MapAccess, Mapping, MemoryRight, PipeHandles, PipeInlet, PipeMsg, PipeReply,
             SosStatus, PIPE_BODY_BYTES}
 import pktring.{Endpoint, Layout, RingError, SharedWindow, SlotRange}
 import sockproto
@@ -392,6 +396,7 @@ func no_record(tag: UInt) -> Int {
 func application(inlet: PipeInlet, spare: PipeInlet) -> Int {
     let which = name()
     if which.equals("refusals") { return refusals(move inlet, move spare) }
+    if which.equals("ring_unwritable") { return ring_unwritable(move inlet, move spare) }
     var conn = try attach(move inlet) catch { return error }
     if which.equals("udp_echo") { return udp_echo(&var conn) }
     if which.equals("tcp_echo") { return tcp_echo(&var conn, true) }
@@ -570,6 +575,37 @@ func short_ring(inlet: PipeInlet) -> Int {
     said("spare: attach of a short ring", attach_reply(&frame))
     n = body.if_status()
     said_failure("spare: if_status after it", call(&inlet, &body, n))
+    EXIT_OK
+}
+
+/// What a ring given to be read only carries: it can be mapped read-only and
+/// handed on, which `svc-net` cannot use.
+static READ_ONLY: UInt32 = MemoryRight.Map | MemoryRight.Transfer
+
+/// On the second connection: an `Attach` of one slot each way whose ring has
+/// the layout's length and is given without `MapWrite`. `svc-net` answers
+/// `BadArg` and ends that connection, and the first connection, attached here,
+/// still answers.
+func ring_unwritable(inlet: PipeInlet, spare: PipeInlet) -> Int {
+    var c = try attach(move inlet) catch { return error }
+    let shape = try sockproto.layout(1, 1) catch { return failed("the layout", &error) }
+    let memory = try Heap<0>().share(len: pages(shape.bytes())) catch {
+        return failed("the ring", &error)
+    }
+    let narrow = try memory.mint(rights: READ_ONLY) catch { return failed("the sibling", &error) }
+    var handles = PipeHandles.none()
+    handles.put(at: 0, memory: move narrow)
+    var body = SockBody.empty()
+    var n = body.attach(1, 1)
+    let reply = try spare.send_with(body: &body.bytes, len: n, handles: &var handles) catch {
+        return failed("attach of a ring without MapWrite", &error)
+    }
+    let frame = try frame_of(&reply) catch { return failed("attach of a ring without MapWrite", &error) }
+    let _ = move reply
+    said("spare: attach of a ring without MapWrite", attach_reply(&frame))
+    n = body.if_status()
+    let f = try c.call(&body, n) catch { return failed("if_status", &error) }
+    said("the first connection still answers", if_status_reply(&f))
     EXIT_OK
 }
 

@@ -36,7 +36,7 @@ The kernel's object kinds, each a slab-allocated kernel struct:
 | `AddressSpace` | Isolation domain, defined abstractly. P4: PMP region set + APM/REE security context (see §5.5 — the P4's MMU is real but global and external-memory-only, not per-process). Paging targets: page-table root. There is no AddressSpace object: the domain is the process (see below). |
 | `Thread` | Kernel-scheduled execution context bound to an AddressSpace. Saw's cooperative TaskGroups run *inside* a thread, in userspace — the kernel never sees tasks. Ops `Start`/`Join`/`Exit`/`Yield`; `Exit` releases the handle it is invoked through; every thread has an ID, and the in-process inheritance lock's two traps are made with no handle (§7); rights `ThreadRight.Start`/`.Join`/`.Control`. The saved trap frame is the context, so a switch is the trap handler returning a different frame (§7). Lifecycle: §8. |
 | `Pool` | RAM not yet allocated: what a `MemoryObject` is allocated from. Two ops (`Allocate`, and `Available`, which reads how much it can allocate); rights `PoolRight.Allocate` and the bits it hands down to what it allocates, `.Map`/`.MapExecute`/`.Extend`/`.Physical`. It has two ends: an allocation is cut from its front or its back. Minted at boot from the region table. A pool is never mapped and holds no row. Splitting a pool into a smaller one and a revoke are reserved, not built. §2.5. |
-| `MemoryObject` | An allocation: a range of RAM that can be mapped into AddressSpaces, used as a process's image or destination, given and donated; the kind is `Memory`. Four ops (`Map`; `Extend`, which grows it in place; `Pin`, which answers its physical range for a device and keeps it out of its pool until `Unpin`); rights `MemoryRight.Map`/`.MapExecute`/`.Extend`/`.Physical`. Allocated from a `Pool`, or minted at boot from the region table. Never cut. §2.5. |
+| `MemoryObject` | An allocation: a range of RAM that can be mapped into AddressSpaces, used as a process's image or destination, given and donated; the kind is `Memory`. Four ops (`Map`; `Extend`, which grows it in place; `Pin`, which answers its physical range for a device and keeps it out of its pool until `Unpin`); rights `MemoryRight.Map`/`.MapWrite`/`.MapExecute`/`.Extend`/`.Physical`. Allocated from a `Pool`, or minted at boot from the region table. Never cut. §2.5. |
 | `IoMemoryObject` | Physical memory-mapped device registers; the kind is `IoMemory`. A distinct kind rather than a flag on `MemoryObject`, so a driver cannot obtain a cacheable view of a register block by construction. Ops `Carve`/`Map`; rights `IoMemoryRight.Carve`/`.Map`. §2.5. |
 | `Mapping` | One installed protection row, with its own handle. Ops `Unmap`/`Base`/`Len`/`Grow`; rights `MappingRight.Unmap`/`.Base`/`.Grow`. Not givable. §2.5. |
 | `Pipe` | Synchronous message IPC with request/reply built in. Four kinds: `PipeInlet` and `PipeOutlet` (the client and server ends of a connection) and `PipeReply` and `PipeRequest` (the client's claim on one reply and the server's obligation to send it). §2.1. |
@@ -1341,7 +1341,8 @@ handle's kind says so (`INFO_OP`'s `Kind`, §3; a typed wrapper is one or the
 other).
 
 **`Pool`: two ops, `Allocate` and `Available`; rights `PoolRight.Allocate` and
-four bits it hands down, `.Map`, `.MapExecute`, `.Extend` and `.Physical`**,
+five bits it hands down, `.Map`, `.MapWrite`, `.MapExecute`, `.Extend` and
+`.Physical`**,
 beside the universal `Transfer` and `Mint`. A pool cannot be mapped, passed to
 `process_create` as an image or a destination, or attached to a Waiter, and no
 grant row is ever counted on one. Root receives the build's pools at boot
@@ -1511,37 +1512,34 @@ no more than the pool holds, and what it releases it can allocate again.
   pool it came from and its granularity. It is charged to the caller's
   `QuotaKind.Memory` row (§2.9), whoever's pool it is, and the bytes are charged
   to nobody: they are the pool's outstanding bytes until they come home.
-- **An allocation's rights come from the pool handle it was allocated
-  through.** The bits a `Memory` has are `Transfer`, `Mint`, `Map`,
+- **An allocation's rights come from the pool handle it was allocated through.**
+  The bits a `Memory` has are `Transfer`, `Mint`, `Map`, `MapWrite`,
   `MapExecute`, `Extend` and `Physical`. An allocation is minted with that
   handle's rights word intersected with all of them but `Extend`
-  (`memory_rights()`), or, for a `Front` allocation, with `Map`, `MapExecute`
-  and `Extend` alone (`front_allocation_rights()`), then capped by the
-  caller's `Memory` ceiling (§2.7). So `Extend` reaches only a `Front`
+  (`memory_rights()`), or, for a `Front` allocation, with `Map`, `MapWrite`,
+  `MapExecute` and `Extend` alone (`front_allocation_rights()`), then capped by
+  the caller's `Memory` ceiling (§2.7). So `Extend` reaches only a `Front`
   allocation, which can never be given, sent or minted out of the process that
   allocated it, and `Physical` never does: no allocation can both grow and be
-  pinned. A pool handle carries those six bits on behalf of what it allocates,
+  pinned. A pool handle carries those seven bits on behalf of what it allocates,
   at the bit numbers `MemoryRight` gives them, and its own `Allocate` is not
-  among them. So
-  narrowing a pool handle narrows everything allocated through it: a launcher
-  that gives a
-  child a pool sibling minted without `MapExecute` has given it memory it can
-  allocate, map, read and write and never execute from, and one minted
-  without `Transfer` has given it allocations it cannot give on. An
-  allocation is never wider than the pool handle it came through, and no
-  sequence of ops recovers a bit that handle lacked (§3).
+  among them. So narrowing a pool handle narrows everything allocated through
+  it: a launcher that gives a child a pool sibling minted without `MapExecute`
+  has given it memory it can allocate, map, read and write and never execute
+  from, and one minted without `Transfer` has given it allocations it cannot
+  give on. An allocation is never wider than the pool handle it came through,
+  and no sequence of ops recovers a bit that handle lacked (§3).
 - **The rights, bit by bit.** `PoolRight.Transfer` (bit 0) and `.Mint` (bit 1)
   are the universal pair (§3), and they are handed down as well. Bits 8 to 15
   are `MemoryRight`'s bits, carried for allocations and spent on nothing here:
-  `.Map` (bit 9), `.MapExecute` (bit 10), `.Extend` (bit 11) and `.Physical`
-  (bit 12). A pool's own
-  rights start at bit 16, so no bit of `MemoryRight`'s can ever be one of them:
-  `.Allocate` (bit 16) gates `allocate` and `available`, and bits 17 and 18 are
-  reserved for `Split` and `Revoke` (below). `pool_rights()`, the set a boot
-  pool is minted with, is
-  `Transfer | Mint | Allocate | Map | MapExecute | Extend | Physical`: every
-  defined bit, because attenuation is monotonic and a bit not minted at boot
-  could never appear later. It names `Extend` on its own, since
+  `.Map` (bit 9), `.MapExecute` (bit 10), `.Extend` (bit 11), `.Physical` (bit
+  12) and `.MapWrite` (bit 13). A pool's own rights start at bit 16, so no bit
+  of `MemoryRight`'s can ever be one of them: `.Allocate` (bit 16) gates
+  `allocate` and `available`, and bits 17 and 18 are reserved for `Split` and
+  `Revoke` (below). `pool_rights()`, the set a boot pool is minted with, is
+  `Transfer | Mint | Allocate | Map | MapWrite | MapExecute | Extend |
+  Physical`: every defined bit, because attenuation is monotonic and a bit not
+  minted at boot could never appear later. It names `Extend` on its own, since
   `memory_rights()` does not hold it.
 - **What holds a pool.** Its handles (and references in staged messages, §2)
   and its outstanding bytes, and nothing else. Its outstanding bytes are the
@@ -1563,12 +1561,11 @@ no more than the pool holds, and what it releases it can allocate again.
   sub-pool's mint will be capped by it (below).
 
 **`Memory`: four ops, `Map`, `Extend`, `Pin` and `Unpin`; rights
-`MemoryRight.Map`, `.MapExecute`, `.Extend` and `.Physical`** beside the
-universal `Transfer` and `Mint`. A
-`Memory` is an allocation: it is mapped, used as a process's image or
-destination (§8, §12), given, sent in a message, minted and donated, and it is
-never cut. It comes from a pool's `allocate`, or from a row of the region
-table typed as an allocation (§12).
+`MemoryRight.Map`, `.MapWrite`, `.MapExecute`, `.Extend` and `.Physical`**
+beside the universal `Transfer` and `Mint`. A `Memory` is an allocation: it is
+mapped, used as a process's image or destination (§8, §12), given, sent in a
+message, minted and donated, and it is never cut. It comes from a pool's
+`allocate`, or from a row of the region table typed as an allocation (§12).
 
 - **It records its pool and goes back whole.** An allocation's range returns
   to the pool it was allocated from, all of it at once, when no handle and no
@@ -1577,8 +1574,9 @@ table typed as an allocation (§12).
   and when it frees its bytes go nowhere; its granularity is the profile's
   grain, and it is contiguous by construction, a row of the region table.
 - **The rights, bit by bit.** `MemoryRight.Transfer` (bit 0) and `.Mint`
-  (bit 1) are the universal pair; `.Map` (bit 9) gates `map`, and
-  `.MapExecute` (bit 10) gates an executable `map` (below). `.Extend` (bit 11)
+  (bit 1) are the universal pair; `.Map` (bit 9) gates `map`,
+  `.MapWrite` (bit 13) gates a writable `map`, and `.MapExecute` (bit 10)
+  gates an executable `map` (below). `.Extend` (bit 11)
   is the authority to grow the allocation in place over its pool's next bytes,
   and only a `Front` allocation carries it (above). `.Physical` (bit 12) is
   spent by `Pin` and `Unpin` and by nothing else. Bit 8 is not assigned.
@@ -1606,7 +1604,8 @@ table typed as an allocation (§12).
   Process is `BadHandle`, and a target handle without `ProcessRight.Map`
   `AccessDenied`; an access word with a bit outside `MapAccess`, one asking
   for nothing, for write without read or for write with execute is `BadArg`;
-  execute asked through a handle without `MapExecute` is `AccessDenied`; and
+  write asked through a handle without `MapWrite` is `AccessDenied`, and
+  execute asked through a handle without `MapExecute` likewise; and
   a `room` off the grain is `BadArg`, the caller's own word. Then the
   statuses, the first of them about the region, which a caller may have been
   handed and could not check (a server maps its client's Memory, and a client
@@ -1675,6 +1674,14 @@ table typed as an allocation (§12).
   caller on the profiles where it does not. `NoResource` because it is what
   `map` already answers when the target's address space has no room for the
   range.
+- **Writable is a right.** `MemoryOp.Map` refuses `MapAccess.Write` unless the
+  Memory handle carries **`MemoryRight.MapWrite`**, the same `AccessDenied`
+  fault. A handle with `Map` alone maps read-only, so a holder of bytes it
+  must not change (a file server's kept image, sent to every client that asks
+  for it) is given a sibling minted without `MapWrite`: the receiver can map
+  it and read it, and no sequence of ops gives it the bit back (§3).
+  `memory_rights()`, `pool_rights()` and `front_allocation_rights()` carry it,
+  so every handle that maps writable today still does.
 - **Executable is a right.** `MemoryOp.Map` refuses `MapAccess.Execute`
   unless the Memory handle carries **`MemoryRight.MapExecute`** — the same
   refusal (`AccessDenied`, a fault) every unspent right answers. It is

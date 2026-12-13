@@ -1,0 +1,117 @@
+// Writable is an authority, not a default (spec §2.5, §3).
+//
+// A region carries no R/W/X triple, and `MemoryRight.MapWrite` says whether a
+// handle may ask for `MapAccess.Write` at all. A handle with `Map` alone maps
+// its region read-only, which is how a holder of bytes it must not change
+// (a file server's kept image, sent to every client that asks for it) gives
+// them away.
+//
+// The transcript reads as an order:
+//
+//   SOS writegate: mapped read-write                      <- root's full handle
+//   SOS writegate: minted a sibling without MapWrite
+//   SOS writegate: the sibling maps read-only             <- it is a live
+// handle
+//   SOS writegate: asking for write through it
+//   SOS: process fault: access denied
+//
+// The third line is what makes the fourth mean anything: a sibling that could
+// not map at all would produce the same refusal for the wrong reason, so this
+// program maps read-only through the narrowed handle first and only then asks
+// for write. One handle, two asks, one refusal: the difference is the bit.
+//
+// A rights refusal is a fault, so it ends whichever process meets it, and it
+// is the last thing this program does.
+
+import sos.{System, Process, Memory, Pool, Mapping, MapAccess, MemoryRight,
+            SosStatus}
+
+/// One page of the pool, which is the smallest thing either profile grants.
+static CHUNK: UInt = 0x1000
+
+static RO: UInt32 = MapAccess.Read
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// The policy a holder of bytes it must not change writes: the region can
+/// travel and be installed, and `MapWrite` is absent by silence.
+static CHILD_RAM: UInt32 = MemoryRight.Transfer | MemoryRight.Map
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS writegate: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    var pool_record = try proc.boot_handle_next() catch {
+        print("SOS writegate: no pool region: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    guard let pool = pool_record.take_pool() else {
+        let _ = system.debug_print("SOS writegate: pool record is not a pool\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let page = try pool.allocate(len: CHUNK) catch {
+        print("SOS writegate: allocation failed: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+
+    // Positive arm: the full handle maps read-write, and the row installing is
+    // the proof. Unmapped again, so the control below meets no row of its own
+    // (two rows of one process never overlap, spec §2.5).
+    let rw = try proc.map(memory: &page, access: RW) catch {
+        print("SOS writegate: mapping read-write failed: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS writegate: mapped read-write\n")
+    try rw.unmap() catch {
+        print("SOS writegate: unmap failed: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+
+    let narrow = try page.mint(rights: CHILD_RAM) catch {
+        print("SOS writegate: mint failed: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS writegate: minted a sibling without MapWrite\n")
+
+    // The control: the narrowed handle is a working Memory handle that maps
+    // the same page read-only, and is unmapped again so the refusal below is
+    // about the access word alone.
+    let view = try proc.map(memory: &narrow, access: RO) catch {
+        print("SOS writegate: mapping read-only failed: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS writegate: the sibling maps read-only\n")
+    try view.unmap() catch {
+        print("SOS writegate: unmap failed: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+
+    let _ = system.debug_print("SOS writegate: asking for write through it\n")
+    match proc.map(memory: &narrow, access: RW) {
+        case Ok(_) -> {
+            let _ = system.debug_print("SOS writegate: UNREACHABLE\n")
+            let _ = system.shutdown(EXIT_FAILED)
+        },
+        case Err(e) -> {
+            print("SOS writegate: UNREACHABLE status {}\n", e)
+            let _ = system.shutdown(EXIT_FAILED)
+        },
+    }
+    let _ = proc.exit(EXIT_OK)
+}
