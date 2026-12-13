@@ -1,0 +1,123 @@
+//! The process's POSIX state: what one process has of it, once.
+//!
+//! The pids, the umask, the working directory, the realtime clock's offset,
+//! the signal sets and the interval timer's words a spawn record carries, and
+//! the fd table. There is one instance, the module's statics, so every front
+//! end that reaches the core reaches the same state. `start.saw` fills it from
+//! the record; the operations (the fd table's, the signals', the timer's) are
+//! built on it as they arrive.
+//!
+//! Nothing here points at the record: the strings it keeps (the working
+//! directory, a directory fd's path) live in the argument block `start.saw`
+//! lays on the process's stack, and the state holds their addresses.
+
+import procproto.{FD_ROOM, FdKind}
+
+/// One fd table entry, the part the core keeps.
+///
+/// The kernel side keeps the entry's inlet, the connection to the server that
+/// holds the description, at the same index.
+public struct FdEntry {
+    /// Whether the fd is open.
+    public open: Bool,
+    /// The kind, as `procproto.FdKind`'s number (`nsproto.FileKind`'s); 0 on a
+    /// closed entry.
+    public kind: UInt8,
+    /// `FD_CLOEXEC`.
+    public cloexec: Bool,
+    /// A directory's absolute path, NUL-terminated at `path_at + path_len`; 0
+    /// and 0 for every other kind.
+    public path_at: UInt,
+    public path_len: Int,
+}
+
+/// A closed entry.
+public static CLOSED: FdEntry = FdEntry(open: false, kind: 0, cloexec: false,
+                                        path_at: 0, path_len: 0)
+
+extension FdEntry {
+    /// The entry's kind, none when it is closed.
+    public func fd_kind(&self) -> FdKind? {
+        FdKind.from(raw: self.kind)
+    }
+}
+
+/// Everything the core keeps for the process.
+public struct State {
+    public pid: Int,
+    public ppid: Int,
+    public pgid: Int,
+    public sid: Int,
+    public umask: UInt32,
+    /// Nanoseconds from the monotonic clock to the realtime one.
+    public clock_offset: Int64,
+    /// The working directory, an absolute path with no NUL of its own,
+    /// followed by one NUL.
+    public cwd_at: UInt,
+    public cwd_len: Int,
+    /// The blocked set, the ignored set and, for an exec, the pending set:
+    /// signal n at bit n - 1.
+    public blocked: UInt64,
+    public ignored: UInt64,
+    public pending: UInt64,
+    /// For an exec, the real-time timer's time left and interval in
+    /// nanoseconds; 0 for none.
+    public timer_left: UInt64,
+    public timer_interval: UInt64,
+    /// Whether the process was made by an exec.
+    public exec: Bool,
+    public fds: [FdEntry; FD_ROOM],
+}
+
+/// A state with nothing in it: no process, no fds.
+public func empty_state() -> State {
+    State(pid: 0, ppid: 0, pgid: 0, sid: 0, umask: 0, clock_offset: 0,
+          cwd_at: 0, cwd_len: 0, blocked: 0, ignored: 0, pending: 0,
+          timer_left: 0, timer_interval: 0, exec: false,
+          fds: [CLOSED; FD_ROOM])
+}
+
+/// The process's state.
+public(package) unsafe static var STATE: State = State(
+    pid: 0, ppid: 0, pgid: 0, sid: 0, umask: 0, clock_offset: 0, cwd_at: 0,
+    cwd_len: 0, blocked: 0, ignored: 0, pending: 0, timer_left: 0,
+    timer_interval: 0, exec: false, fds: [CLOSED; FD_ROOM])
+
+/// The process's pid, the one the spawn record gave it.
+public func pid() unsafe -> Int {
+    STATE.pid
+}
+
+/// Its parent's pid, 0 for none.
+public func ppid() unsafe -> Int {
+    STATE.ppid
+}
+
+/// The file creation mask.
+public func umask() unsafe -> UInt32 {
+    STATE.umask
+}
+
+/// The realtime clock's offset from the monotonic one, in nanoseconds.
+public func clock_offset() unsafe -> Int64 {
+    STATE.clock_offset
+}
+
+/// The state, copied: for a reader that wants several fields at one instant.
+public func snapshot() unsafe -> State {
+    STATE
+}
+
+/// Forget everything: the state of a process before its start-up. A test's
+/// way back to a blank process between cases.
+public func reset() unsafe {
+    STATE = empty_state()
+}
+
+/// The fd table's entry `fd`, closed when `fd` is outside the table.
+public func fd_entry(fd: Int) unsafe -> FdEntry {
+    if fd < 0 || fd >= FD_ROOM {
+        return CLOSED
+    }
+    STATE.fds[fd]
+}

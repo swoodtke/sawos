@@ -1,0 +1,436 @@
+// The start-up's part of the core: a spawn record becomes the process's state,
+// its argument block and its fd table. Each of the record's fields reaches the
+// state, the fd table holds each entry's kind and a directory's path, the
+// block is laid as the Linux initial stack is, and every refusal names its
+// field or its tag.
+
+import procproto.{BlockBuilder, FdKind, FD_ROOM, RECORD_HEADER_BYTES, RECORD_EXEC,
+                  RecordError, RecordHeader, TAG_FD, TAG_POOL, TAG_RECORD, TAG_SYSTEM, fd_tag,
+                  write_header}
+import sosposix.core.start.{AUX_BYTES, Boot, BootKind, Layout, Measure, POSIX_STACK_LEN, StartError,
+                            adopt, check_system, check_tags, describe, measure, page_up, tag_name}
+import sosposix.core.state.{FdEntry, fd_entry, pid, ppid, reset, snapshot, umask, clock_offset}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// A boot set: the tags it was given with their kinds, and the fds' inlets
+/// the start-up kept.
+struct FakeBoot {
+    given: Vector<UInt>
+    kinds: Vector<BootKind>
+    kept: Vector<UInt>
+}
+
+extension FakeBoot: NoCopy {}
+
+extension FakeBoot: Boot {
+    func kind(&self, tag: UInt) -> BootKind? {
+        var i = 0
+        while i < self.given.len() {
+            if self.given[i] == tag { return self.kinds[i] }
+            i = i + 1
+        }
+        None
+    }
+
+    func keep_inlet(&var self, tag: UInt) {
+        try! self.kept.push(tag)
+    }
+}
+
+/// The kind a tag is given as when a test does not say: the record a Memory,
+/// the pool a Pool, anything else an inlet.
+func default_kind(tag: UInt) -> BootKind {
+    if tag == TAG_RECORD { return BootKind.Memory }
+    if tag == TAG_POOL { return BootKind.Pool }
+    BootKind.Inlet
+}
+
+func boot_with(tags: &[UInt]) -> FakeBoot {
+    var given = Vector<UInt>()
+    var kinds = Vector<BootKind>()
+    var i = 0
+    while i < tags.len() {
+        try! given.push(tags[i])
+        try! kinds.push(default_kind(tags[i]))
+        i = i + 1
+    }
+    FakeBoot(given: move given, kinds: move kinds, kept: Vector<UInt>())
+}
+
+func header(block_len: Int) -> RecordHeader {
+    RecordHeader(flags: 0, pid: 7, ppid: 3, pgid: 7, sid: 7, umask: 0o022, block_len: block_len,
+                 blocked: 1 << 9, ignored: 1 << 12, pending: 0, timer_left: 0,
+                 timer_interval: 0, clock_offset: 123_456_789)
+}
+
+/// A record of `header` and `block`.
+func record_of(header: &RecordHeader, block: &Vector<UInt8>) -> Vector<UInt8> {
+    var out = Vector<UInt8>()
+    var i = 0
+    while i < RECORD_HEADER_BYTES {
+        try! out.push(0)
+        i = i + 1
+    }
+    try! write_header(&header, &var out)
+    try! out.append(&block)
+    move out
+}
+
+func standard_block() -> Vector<UInt8> {
+    var b = try! BlockBuilder(cwd: "/tmp")
+    try! b.arg("prog")
+    try! b.arg("a")
+    try! b.env("X=1")
+    try! b.fd(3, FdKind.Directory, "/usr")
+    try! b.fd(5, FdKind.Pipe, "")
+    try! b.finish()
+}
+
+func standard_record() -> Vector<UInt8> {
+    let block = standard_block()
+    let h = header(block.len())
+    record_of(&h, &block)
+}
+
+func all_tags() -> [UInt; 4] {
+    [TAG_RECORD, TAG_POOL, fd_tag(3), fd_tag(5)]
+}
+
+/// A byte at the address `at`.
+func byte_at(at: UInt) unsafe -> UInt8 {
+    let p = at as UnsafePointer<UInt8>
+    p[0]
+}
+
+func word_at(at: UInt) unsafe -> UInt {
+    let p = at as UnsafePointer<UInt>
+    p[0]
+}
+
+/// Whether the NUL-terminated string at `at` is `text`.
+func cstr_is(at: UInt, text: String) unsafe -> Bool {
+    var i = 0
+    while i < text.len() {
+        if byte_at(at + (i as UInt)) != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    byte_at(at + (i as UInt)) == 0
+}
+
+/// Whether `entry` is open with kind `kind`.
+func is_kind(entry: FdEntry, kind: FdKind) -> Bool {
+    if not entry.open { return false }
+    guard let found = entry.fd_kind() else { return false }
+    found == kind
+}
+
+/// A zeroed, word-aligned region of `len` bytes and its address.
+func region(len: Int) -> Vector<UInt> {
+    var mem = Vector<UInt>()
+    var i = 0
+    while i < len / 8 {
+        try! mem.push(0)
+        i = i + 1
+    }
+    move mem
+}
+
+func address(mem: &Vector<UInt>) unsafe -> UInt {
+    ((&mem[0]) as UnsafePointer<UInt>) as UInt
+}
+
+func record_to_state() unsafe {
+    reset()
+    let record = standard_record()
+    var boot = boot_with(&all_tags())
+    let m = try! measure(&record)
+    var mem = region(m.stack_len)
+    let base = address(&mem)
+    let top = base + (m.stack_len as UInt)
+    let layout = try! adopt(&record, &var boot, top)
+
+    // The fields of the header.
+    check(pid() == 7, "pid")
+    check(ppid() == 3, "ppid")
+    check(umask() == 0o022, "umask")
+    check(clock_offset() == 123_456_789, "clock offset")
+    let s = snapshot()
+    check(s.pgid == 7 && s.sid == 7, "pgid and sid")
+    check(s.blocked == (1 << 9) && s.ignored == (1 << 12), "signal sets")
+    check(not s.exec, "a spawn is not an exec")
+    check(cstr_is(s.cwd_at, "/tmp") && s.cwd_len == 4, "cwd")
+
+    // The initial stack: argc, argv, a null, envp, a null, zeroed room.
+    check(layout.sp % 16 == 0, "sp is aligned")
+    check(word_at(layout.sp) == 2, "argc")
+    check(layout.argv == layout.sp + 8, "argv follows argc")
+    check(cstr_is(word_at(layout.argv), "prog"), "argv[0]")
+    check(cstr_is(word_at(layout.argv + 8), "a"), "argv[1]")
+    check(word_at(layout.argv + 16) == 0, "argv ends in a null")
+    check(layout.envp == layout.argv + 24, "envp follows argv's null")
+    check(cstr_is(word_at(layout.envp), "X=1"), "envp[0]")
+    check(word_at(layout.envp + 8) == 0, "envp ends in a null")
+    var room: UInt = 0
+    while room < (AUX_BYTES as UInt) {
+        check(byte_at(layout.envp + 16 + room) == 0, "the auxiliary room is zero")
+        room = room + 8
+    }
+    check(layout.sp >= base, "the block fits the stack")
+    check(top - layout.sp == (m.arg_len as UInt), "measure said how long it is")
+
+    // The fd table: each entry's kind and a directory's path; the rest closed.
+    let three = fd_entry(3)
+    check(is_kind(three, FdKind.Directory), "fd 3 is a directory")
+    check(cstr_is(three.path_at, "/usr") && three.path_len == 4, "fd 3's path")
+    check(not three.cloexec, "FD_CLOEXEC is clear")
+    let five = fd_entry(5)
+    check(is_kind(five, FdKind.Pipe), "fd 5 is a pipe")
+    check(five.path_len == 0 && five.path_at == 0, "a pipe has no path")
+    check(not fd_entry(4).open && not fd_entry(0).open, "other fds are closed")
+    check(not fd_entry(FD_ROOM).open && not fd_entry(-1).open, "outside the table is closed")
+    check(boot.kept.len() == 2, "each inlet was kept")
+    check(boot.kept[0] == fd_tag(3) && boot.kept[1] == fd_tag(5), "under its tag")
+}
+
+func exec_state() unsafe {
+    reset()
+    let block = standard_block()
+    var h = header(block.len())
+    h.flags = RECORD_EXEC
+    h.pending = 1 << 14
+    h.timer_left = 5_000_000
+    h.timer_interval = 7_000_000
+    let record = record_of(&h, &block)
+    var boot = boot_with(&all_tags())
+    let m = try! measure(&record)
+    var mem = region(m.stack_len)
+    let top = address(&mem) + (m.stack_len as UInt)
+    let _ = try! adopt(&record, &var boot, top)
+    let s = snapshot()
+    check(s.exec, "an exec is marked")
+    check(s.pending == (1 << 14), "an exec's pending set")
+    check(s.timer_left == 5_000_000 && s.timer_interval == 7_000_000, "an exec's timer")
+}
+
+/// The error `check_tags` refuses with, none for an accepted set.
+func refused(boot: &FakeBoot) -> StartError? {
+    match check_tags(&boot) {
+        case Ok(_) -> None,
+        case Err(e) -> e,
+    }
+}
+
+func is_refusal(found: StartError?, want: StartError) -> Bool {
+    guard let e = found else { return false }
+    e == want
+}
+
+/// A set with the usual record and pool, but `tag` given as `kind`: `tag` is
+/// the record or the pool, whose usual kind is replaced.
+func boot_without(tag: UInt, kind: BootKind) -> FakeBoot {
+    var boot = FakeBoot(given: Vector<UInt>(), kinds: Vector<BootKind>(), kept: Vector<UInt>())
+    if tag == TAG_RECORD {
+        try! boot.given.push(TAG_RECORD)
+        try! boot.kinds.push(kind)
+        try! boot.given.push(TAG_POOL)
+        try! boot.kinds.push(BootKind.Pool)
+    } else {
+        try! boot.given.push(TAG_RECORD)
+        try! boot.kinds.push(BootKind.Memory)
+        try! boot.given.push(TAG_POOL)
+        try! boot.kinds.push(kind)
+    }
+    move boot
+}
+
+func is_system_refusal(word: UInt, kind: BootKind, want: StartError) -> Bool {
+    match check_system(word, kind) {
+        case Ok(_) -> false,
+        case Err(e) -> e == want,
+    }
+}
+
+func is_system_accepted(word: UInt) -> Bool {
+    match check_system(word, BootKind.System) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+func refusals() unsafe {
+    // Each needed tag, missing.
+    var boot = boot_with(&[TAG_POOL])
+    check(is_refusal(refused(&boot), StartError.MissingTag(TAG_RECORD)), "no record is refused")
+    boot = boot_with(&[TAG_RECORD])
+    check(is_refusal(refused(&boot), StartError.MissingTag(TAG_POOL)), "no pool is refused")
+    boot = boot_with(&[TAG_RECORD, TAG_POOL])
+    check(refused(&boot) == None, "both given is accepted")
+    let not_memory = boot_without(TAG_RECORD, BootKind.Pool)
+    check(is_refusal(refused(&not_memory), StartError.NotKind(TAG_RECORD, BootKind.Memory)),
+          "a record that is not a Memory is refused")
+    let not_pool = boot_without(TAG_POOL, BootKind.Memory)
+    check(is_refusal(refused(&not_pool), StartError.NotKind(TAG_POOL, BootKind.Pool)),
+          "a pool that is not a Pool is refused")
+    check(describe(&StartError.NotKind(TAG_POOL, BootKind.Pool))
+          == "the handle under TAG_POOL is not a Pool", "the refusal names the tag and the kind")
+
+    // The System the process was started with: given, and a System.
+    check(is_system_refusal(0, BootKind.System, StartError.MissingTag(TAG_SYSTEM)),
+          "no boot word is refused")
+    check(is_system_refusal(5, BootKind.Memory, StartError.NotKind(TAG_SYSTEM, BootKind.System)),
+          "a boot word that is not a System is refused")
+    check(is_system_accepted(5), "a System is accepted")
+    check(tag_name(TAG_RECORD) == "TAG_RECORD" && tag_name(TAG_POOL) == "TAG_POOL", "tag names")
+    check(tag_name(TAG_FD + 3) == "TAG_FD + 3", "an fd tag's name")
+
+    // An fd record with no inlet under its tag.
+    reset()
+    let record = standard_record()
+    var without_five = boot_with(&[TAG_RECORD, TAG_POOL, fd_tag(3)])
+    let m = try! measure(&record)
+    var mem = region(m.stack_len)
+    let top = address(&mem) + (m.stack_len as UInt)
+    match adopt(&record, &var without_five, top) {
+        case Err(e) -> check(e == StartError.MissingTag(fd_tag(5)), "fd 5 has no inlet"),
+        case Ok(_) -> check(false, "an fd with no inlet is refused"),
+    }
+    check(describe(&StartError.MissingTag(fd_tag(5))) == "no handle was given under TAG_FD + 5",
+          "the refusal names the tag")
+
+    // An fd tag that holds a handle that is not an inlet.
+    reset()
+    var outlet = boot_with(&[TAG_RECORD, TAG_POOL, fd_tag(3)])
+    try! outlet.given.push(fd_tag(5))
+    try! outlet.kinds.push(BootKind.Other)
+    match adopt(&record, &var outlet, top) {
+        case Err(e) -> check(e == StartError.NotKind(fd_tag(5), BootKind.Inlet), "fd 5 is not an inlet"),
+        case Ok(_) -> check(false, "an fd that is not an inlet is refused"),
+    }
+
+    // A record the reader refuses, by its field.
+    var bad = standard_record()
+    bad[8] = 0
+    bad[9] = 0
+    bad[10] = 0
+    bad[11] = 0
+    match measure(&bad) {
+        case Err(e) -> {
+            check(e == StartError.Record(RecordError.Field(8)), "pid 0 is refused")
+            check(describe(&e) == "the spawn record's pid is out of range", "by its field")
+        },
+        case Ok(_) -> check(false, "pid 0 is refused"),
+    }
+    var other_version = standard_record()
+    other_version[0] = 9
+    match measure(&other_version) {
+        case Err(e) -> check(e == StartError.Record(RecordError.Version(9)), "another version is refused"),
+        case Ok(_) -> check(false, "another version is refused"),
+    }
+
+    // An fd number past the table, and one twice.
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("p")
+    try! b.fd(FD_ROOM, FdKind.Pipe, "")
+    let block = try! b.finish()
+    let h = header(block.len())
+    let past = record_of(&h, &block)
+    var all = boot_with(&[TAG_RECORD, TAG_POOL, fd_tag(FD_ROOM)])
+    let pm = try! measure(&past)
+    var pmem = region(pm.stack_len)
+    let ptop = address(&pmem) + (pm.stack_len as UInt)
+    match adopt(&past, &var all, ptop) {
+        case Err(e) -> check(e == StartError.FdNumber(FD_ROOM), "an fd past the table is refused"),
+        case Ok(_) -> check(false, "an fd past the table is refused"),
+    }
+    var d = try! BlockBuilder(cwd: "/")
+    try! d.arg("p")
+    try! d.fd(4, FdKind.Pipe, "")
+    try! d.fd(4, FdKind.Pipe, "")
+    let twice_block = try! d.finish()
+    let th = header(twice_block.len())
+    let twice = record_of(&th, &twice_block)
+    var four = boot_with(&[TAG_RECORD, TAG_POOL, fd_tag(4)])
+    let tm = try! measure(&twice)
+    var tmem = region(tm.stack_len)
+    let ttop = address(&tmem) + (tm.stack_len as UInt)
+    match adopt(&twice, &var four, ttop) {
+        case Err(e) -> check(e == StartError.FdTwice(4), "an fd named twice is refused"),
+        case Ok(_) -> check(false, "an fd named twice is refused"),
+    }
+}
+
+/// The stack's length for an argument block of `fill` filler bytes in argv.
+func stack_for(fill: Int, paths: Int) -> Measure {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg_filled(fill, 120)
+    if paths > 0 {
+        // Directory fds whose paths take `paths` bytes between them.
+        var left = paths
+        var n = 3
+        while left > 0 {
+            var len = left
+            if len > 4000 { len = 4000 }
+            var path = "/"
+            var k = 1
+            while k < len {
+                path = "{path}d"
+                k = k + 1
+            }
+            try! b.fd(n, FdKind.Directory, path)
+            left = left - len
+            n = n + 1
+        }
+    }
+    let block = try! b.finish()
+    let h = header(block.len())
+    let record = record_of(&h, &block)
+    try! measure(&record)
+}
+
+func stack_lengths() {
+    let small = stack_for(10, 0)
+    check(small.stack_len == POSIX_STACK_LEN + 4096, "a common command has a page of arguments")
+    check(small.stack_len % 4096 == 0, "a stack is whole pages")
+    check(small.arg_len > 512, "the auxiliary room counts")
+
+    // At a page's edge: one byte of argument more is a page more.
+    var fill = 1
+    var at_edge = 0
+    while fill < 8000 {
+        if stack_for(fill, 0).stack_len > small.stack_len {
+            at_edge = fill
+            break
+        }
+        fill = fill + 1
+    }
+    check(at_edge > 0, "arguments reach a second page")
+    check(stack_for(at_edge - 1, 0).stack_len == POSIX_STACK_LEN + 4096, "just below the edge")
+    check(stack_for(at_edge, 0).stack_len == POSIX_STACK_LEN + 8192, "at the edge")
+    check(stack_for(at_edge + 4095, 0).stack_len == POSIX_STACK_LEN + 8192, "a page on")
+    check(stack_for(at_edge + 4096, 0).stack_len == POSIX_STACK_LEN + 12288, "the next page")
+
+    // At ARG_MAX of arguments the program keeps its 256 KiB: the arguments
+    // take the 128 KiB and a little over.
+    let at_max = stack_for(131_072 - 16 - 8 - 1 - 8, 0)
+    check(at_max.stack_len == POSIX_STACK_LEN + page_up(at_max.arg_len), "at ARG_MAX")
+    check(at_max.stack_len >= POSIX_STACK_LEN + 131_072, "the arguments are in addition")
+    check(at_max.stack_len - POSIX_STACK_LEN < 131_072 + 8192, "and not much more")
+
+    // With SPAWN_META_MAX of paths as well, at most 64 KiB more.
+    let with_paths = stack_for(131_072 - 16 - 8 - 1 - 8, 65_000)
+    check(with_paths.stack_len >= at_max.stack_len + 60_000, "the paths count")
+    check(with_paths.stack_len <= at_max.stack_len + 65_536 + 8192, "by at most their length")
+}
+
+func main() unsafe {
+    record_to_state()
+    exec_state()
+    refusals()
+    stack_lengths()
+}

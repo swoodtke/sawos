@@ -1,0 +1,195 @@
+// The decoder's entry: the arms it has (`set_tid_address`, `exit`,
+// `exit_group`), a number with no arm answering `-ENOSYS`, a number that is no
+// call at all, and the arm-walk test, which fails for an arm the decoder's
+// list names and this test does not.
+
+import procproto.{BlockBuilder, RECORD_HEADER_BYTES, RecordHeader, write_header}
+import sosposix.core.errno.{Errno, ERRNO_COUNT}
+import sosposix.core.port.{Port, install}
+import sosposix.core.start.{Boot, BootKind, adopt, measure}
+import sosposix.core.state.{reset}
+import sosposix.linux.decode.{ARMS, sos_syscall}
+import sosposix.linux.ret.{linux_errno, ret_errno}
+import sosposix.linux.syscall.{LinuxSyscall}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+unsafe static var EXITED: Int = -1
+
+func fake_exit(code: UInt) unsafe sync {
+    EXITED = Int.from(truncating: code)
+}
+
+func fake_random(at: UInt, len: UInt) sync -> Int {
+    0
+}
+
+static ENOSYS: Int = -38
+
+/// One call the test makes: the call, its first argument, the answer it must
+/// give and the status the kernel was handed (-1 for none). Every arm of the
+/// decoder has a row, and the rows are what the walks below count.
+struct Row {
+    call: LinuxSyscall
+    a: Int
+    answer: Int
+    exited: Int
+}
+
+func row(i: Int) -> Row? {
+    match i {
+        case 0 -> Row(call: LinuxSyscall.SetTidAddress, a: 0, answer: 7, exited: -1),
+        case 1 -> Row(call: LinuxSyscall.SetTidAddress, a: 4096, answer: 7, exited: -1),
+        case 2 -> Row(call: LinuxSyscall.Exit, a: 3, answer: 0, exited: 3),
+        case 3 -> Row(call: LinuxSyscall.ExitGroup, a: 258, answer: 0, exited: 2),
+        case _ -> None,
+    }
+}
+
+/// Whether some row calls `call`.
+func named(call: LinuxSyscall) -> Bool {
+    var i = 0
+    while let r = row(i) {
+        if r.call == call { return true }
+        i = i + 1
+    }
+    false
+}
+
+func call_of(call: LinuxSyscall, a: Int) unsafe -> Int {
+    sos_syscall(call as Int, a, 0, 0, 0, 0, 0)
+}
+
+func arms() unsafe {
+    var i = 0
+    while let r = row(i) {
+        EXITED = -1
+        check(call_of(r.call, r.a) == r.answer, "an arm answers what its row says")
+        check(EXITED == r.exited, "and ends the process as its row says")
+        i = i + 1
+    }
+}
+
+/// Every call of the table is `-ENOSYS` but the arms.
+func the_rest() unsafe {
+    var n = 0
+    var found = 0
+    while n < 471 {
+        if let call = LinuxSyscall.from(raw: n) {
+            found = found + 1
+            if not named(call) {
+                EXITED = -1
+                let answer = sos_syscall(n, 1, 2, 3, 4, 5, 6)
+                check(answer == ENOSYS, "a call with no arm is -ENOSYS")
+                check(EXITED == -1, "and does nothing")
+            }
+        }
+        n = n + 1
+    }
+    check(found > 200, "the table was walked")
+    // A number no call has.
+    check(sos_syscall(471, 0, 0, 0, 0, 0, 0) == ENOSYS, "no call 471")
+    check(sos_syscall(100_000, 0, 0, 0, 0, 0, 0) == ENOSYS, "no call 100000")
+    check(sos_syscall(-1, 0, 0, 0, 0, 0, 0) == ENOSYS, "no call -1")
+}
+
+/// The decoder's own list holds exactly the arms this test names.
+func arm_walk() {
+    var listed = 0
+    var i = 0
+    while i < ARMS.len() {
+        check(named(ARMS[i]), "the decoder has an arm no test names")
+        listed = listed + 1
+        i = i + 1
+    }
+    var named_count = 0
+    var n = 0
+    while n < 471 {
+        if let call = LinuxSyscall.from(raw: n) {
+            if named(call) {
+                named_count = named_count + 1
+            }
+        }
+        n = n + 1
+    }
+    check(listed == named_count, "this test names an arm the decoder does not list")
+}
+
+/// Linux's numbers: each error has its own, and an error is answered negated.
+func errno_table() {
+    var seen = Vector<Int>()
+    var i = 0
+    while i < ERRNO_COUNT {
+        guard let errno = Errno.from(raw: i) else {
+            check(false, "every raw number below the count is an Errno")
+            return
+        }
+        let number = linux_errno(errno)
+        check(number > 0 && number < 134, "a Linux errno is a small positive number")
+        check(ret_errno(errno) == 0 - number, "answered negated")
+        var j = 0
+        while j < seen.len() {
+            check(seen[j] != number, "no two errors share a number")
+            j = j + 1
+        }
+        try! seen.push(number)
+        i = i + 1
+    }
+    check(Errno.from(raw: ERRNO_COUNT) == None, "the count is the number of cases")
+    check(linux_errno(Errno.ENOSYS) == 38, "ENOSYS is 38")
+    check(linux_errno(Errno.ENOENT) == 2, "ENOENT is 2")
+    check(linux_errno(Errno.EINTR) == 4, "EINTR is 4")
+}
+
+func main() unsafe {
+    reset()
+    install(Port(exit: fake_exit, random: fake_random))
+    set_pid()
+    arms()
+    the_rest()
+    arm_walk()
+    errno_table()
+}
+
+/// A boot set with no handles to keep.
+struct NoBoot {
+    none: Int
+}
+
+extension NoBoot: Boot {
+    func kind(&self, tag: UInt) -> BootKind? { None }
+    func keep_inlet(&var self, tag: UInt) {}
+}
+
+/// A process with pid 7, made by the start-up's own fill of the state.
+func set_pid() unsafe {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("p")
+    let block = try! b.finish()
+    let h = RecordHeader(flags: 0, pid: 7, ppid: 1, pgid: 7, sid: 7, umask: 0o022,
+                         block_len: block.len(), blocked: 0, ignored: 0, pending: 0,
+                         timer_left: 0, timer_interval: 0, clock_offset: 0)
+    var record = Vector<UInt8>()
+    var i = 0
+    while i < RECORD_HEADER_BYTES {
+        try! record.push(0)
+        i = i + 1
+    }
+    try! write_header(&h, &var record)
+    try! record.append(&block)
+    let m = try! measure(&record)
+    var mem = Vector<UInt>()
+    i = 0
+    while i < m.stack_len / 8 {
+        try! mem.push(0)
+        i = i + 1
+    }
+    let top = (((&mem[0]) as UnsafePointer<UInt>) as UInt) + (m.stack_len as UInt)
+    var boot = NoBoot(none: 0)
+    let _ = try! adopt(&record, &var boot, top)
+}

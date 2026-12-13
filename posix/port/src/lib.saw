@@ -1,0 +1,446 @@
+//! `posixport`: the POSIX backend's core on the kernel.
+//!
+//! It exports `_start`, the entry of a POSIX image, as `sosmain` does for a
+//! Saw program, and never imports `sosmain`: the two are the entries of two
+//! kinds of process, and an image has one. In order, `_start`:
+//!
+//!  1. adopts the System handle in its first argument register, derives the
+//!     Process handle and drains the boot set into static storage. Nothing
+//!     here allocates or takes a lock;
+//!  2. takes the spawn record (`TAG_RECORD`) and maps it, holds it to its
+//!     layout and asks the core how long a stack its arguments need;
+//!  3. takes the user pool (`TAG_POOL`), allocates the stack from it with a
+//!     page below it that no row grants, and maps it;
+//!  4. has the core fill the process's state from the record, lay the
+//!     argument block at the stack's top and build the fd table, and checks
+//!     that each fd record's inlet was given;
+//!  5. unmaps and releases the record, so nothing the process keeps points
+//!     into it, and switches to the new stack, where it calls the C
+//!     runtime's entry, `__sos_crt_entry`.
+//!
+//! Every way the start-up cannot go on is a panic that names the tag or the
+//! field: a record the reader refuses, a needed handle missing and an fd
+//! record with no inlet are a skew between the process's launcher and this
+//! backend.
+//!
+//! The Process, the System, the pool and the handles the record names stay in
+//! `_start`'s frame, on the stack the kernel made, which the switch leaves
+//! behind and `_start` never returns to; `KEPT_AT` is their address. The fd
+//! inlets stay in the boot set, in its static storage, until `sosposix_init`,
+//! the first constructor of the C runtime's `.init_array`, which has the
+//! runtime to allocate the table they are kept in.
+
+import sos.{System, Process, Pool, Memory, Mapping, MapAccess, QuotaKind, SosStatus, BootSet, BootHandleKind,
+            PipeInlet, PipeOutlet, HandleInfo, HandleKind, SystemRight, ProcessRight,
+            BOOT_SET_STORAGE_WORDS, sos_handle_info}
+import sos.rt.{ThreadBlock, enter_thread_block}
+import bootplan.{RESERVED_TAG_FIRST}
+import procproto.{FD_ROOM, TAG_FD, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD,
+                  TAG_SIGNALS, fd_tag}
+import sosposix.core.port.{Port, install}
+import sosposix.core.start.{Boot, BootKind, Layout, StartError, adopt, check_system, check_tags,
+                            describe, measure,
+                            PAGE_BYTES}
+
+static_assert(TAG_FD + (FD_ROOM as UInt) < RESERVED_TAG_FIRST,
+              "the fd tags lie below the runtime's reserved tags")
+
+// The C of `sosposix`'s `glue/core.c` and of the front end that owns start-up.
+extern "C" {
+    // Switch to the stack whose pointer is `sp` and call `entry(argc, argv,
+    // envp)`. It does not return.
+    func sosposix_enter(sp: UInt, entry: UInt, argc: UInt, argv: UInt, envp: UInt)
+
+    // The C runtime's entry (`linux/start.c`).
+    func __sos_crt_entry(argc: Int, argv: UInt, envp: UInt)
+}
+
+/// Set by the start-up's first act. A second thread made at the image entry
+/// finds it set.
+static STARTED: Atomic<Int> = Atomic(0)
+
+/// The boot set's storage: the drain builds the set in it, in place, so no
+/// frame holds a copy of its records.
+unsafe static var SET_STORE: [UInt; BOOT_SET_STORAGE_WORDS] = [0; BOOT_SET_STORAGE_WORDS]
+
+/// The main thread's block, which the Saw runtime keeps its locks by: the
+/// words of a `ThreadBlock`.
+unsafe static var BLOCK_STORE: [UInt; 7] = [0; 7]
+
+static_assert(sizeof<ThreadBlock>() == 7 * sizeof<UInt>(),
+              "a thread block is the seven words its storage is")
+
+/// The address of the start-up's `Kept` once it is published, and zero before.
+unsafe static var KEPT_AT: UInt = 0
+
+/// What the process holds for its life: the handles the core's operations
+/// reach the kernel through. The handles the record names that the start-up
+/// keeps may be absent, and then the facility is too: an operation that needs
+/// one answers `ENOSYS`.
+struct Kept {
+    system: System?
+    process: Process?
+    pool: Pool?
+    namespace: PipeInlet?
+    piped: PipeInlet?
+    proc: PipeInlet?
+    signals: PipeOutlet?
+    /// The page below the stack, mapped read-only for the process's life: no
+    /// later mapping can take its place, and a store that runs off the stack's
+    /// end faults on it.
+    guard_memory: Memory?
+    guard_map: Mapping?
+    /// Memory the process mapped after its start-up (`map_anonymous`).
+    chunks: Vector<Memory>
+    maps: Vector<Mapping>
+    /// Fd n's inlet, at index n, claimed by `sosposix_init`.
+    inlets: Vector<PipeInlet?>
+}
+
+extension Kept: NoCopy {}
+
+extension Kept {
+    /// Allocate `len` bytes from the pool and map them writable, keeping both
+    /// handles. 0 when any step is refused.
+    func map_chunk(&var self, len: UInt) unsafe -> UInt {
+        if self.pool == None || self.process == None {
+            return 0
+        }
+        let memory = try self.pool!.allocate(len: len) catch { return 0 }
+        let access = (MapAccess.Read as UInt32) | (MapAccess.Write as UInt32)
+        let mapping = try self.process!.map(&memory, access) catch { return 0 }
+        let base = try mapping.base() catch { return 0 }
+        try! self.chunks.push(move memory)
+        try! self.maps.push(move mapping)
+        base
+    }
+
+    /// Take the inlet of each fd from the boot set, which holds the ones the
+    /// record named, and keep them at their fd numbers.
+    func claim_inlets(&var self, set: &var BootSet) {
+        var n = 0
+        while n < FD_ROOM {
+            try! self.inlets.push(take_inlet(&var set, fd_tag(n), "an fd's tag"))
+            n = n + 1
+        }
+    }
+}
+
+/// The process's kept handles, by their address. Copy it freely.
+struct View {
+    at: UInt
+}
+
+extension View {
+    // The lends are declared before anything that forwards them.
+    func process_ref(&self) unsafe borrows -> &Process {
+        let kept = self.at as UnsafePointer<Kept>
+        if kept[0].process == None {
+            panic("sosposix: no Process handle")
+        }
+        lend kept[0].process!
+    }
+
+    func system_ref(&self) unsafe borrows -> &System {
+        let kept = self.at as UnsafePointer<Kept>
+        if kept[0].system == None {
+            panic("sosposix: no System handle")
+        }
+        lend kept[0].system!
+    }
+}
+
+/// The view of the start-up's `Kept`.
+func view() unsafe -> View {
+    let at = KEPT_AT
+    if at == 0 {
+        panic("sosposix: the kernel side is used before the start-up made it")
+    }
+    View(at: at)
+}
+
+/// The boot set as the core's start-up asks about it, over the static storage.
+struct SetBoot {
+    set: UnsafePointer<BootSet>
+}
+
+extension SetBoot: Boot {
+    func kind(&self, tag: UInt) unsafe -> BootKind? {
+        guard let found = find(self.set, tag) else {
+            return None
+        }
+        boot_kind(found)
+    }
+
+    /// An inlet stays in the set, which `sosposix_init` takes it from.
+    func keep_inlet(&var self, tag: UInt) {}
+}
+
+/// What the core asks of a record's kind.
+func boot_kind(kind: BootHandleKind) -> BootKind {
+    match kind {
+        case System -> BootKind.System,
+        case Memory -> BootKind.Memory,
+        case Pool -> BootKind.Pool,
+        case PipeInlet -> BootKind.Inlet,
+        case _ -> BootKind.Other,
+    }
+}
+
+/// The core's kind of the handle `word` names, from the kernel (`HandleInfo`).
+func word_kind(word: UInt) unsafe -> BootKind {
+    match HandleKind.from(raw: kind_of(word)) {
+        case Some(k) -> match k {
+            case System -> BootKind.System,
+            case _ -> BootKind.Other,
+        },
+        case None -> BootKind.Other,
+    }
+}
+
+/// The kind of the record under `tag` in `set`, none when there is none.
+func find(set: UnsafePointer<BootSet>, tag: UInt) unsafe -> BootHandleKind? {
+    var i = 0
+    while i < set[0].len() {
+        let entry = set[0].entry(i)
+        if entry.tag == tag {
+            return entry.kind
+        }
+        i = i + 1
+    }
+    None
+}
+
+func set_at() unsafe -> UnsafePointer<BootSet> {
+    let words = (&var SET_STORE[0]) as UnsafePointer<UInt>
+    (words as UInt) as UnsafePointer<BootSet>
+}
+
+/// The kind of the handle `word` names (`HandleInfo.Kind`), as its number.
+func kind_of(word: UInt) unsafe -> UInt {
+    var kind: UInt = 0
+    let _ = sos_handle_info(word, HandleInfo.Kind as UInt,
+                            (&var kind) as UnsafePointer<UInt>)
+    kind
+}
+
+/// Panic naming why the start-up cannot go on.
+func refuse(error: &StartError) -> Never {
+    panic("sosposix: start-up: {}", describe(&error))
+}
+
+/// The image entry of a POSIX program. Its first argument is the boot word:
+/// the System handle the launcher started it under (`TAG_SYSTEM`). It never
+/// returns: the C runtime ends the process through `exit`.
+@export("_start")
+func _start(boot: UInt) unsafe -> Never {
+    if STARTED.compare_exchange(0, 1).is_err() {
+        panic("sosposix: a thread entered the image entry")
+    }
+    var kept = Kept(system: None, process: None, pool: None, namespace: None,
+                    piped: None, proc: None, signals: None, guard_memory: None,
+                    guard_map: None, chunks: Vector<Memory>(), maps: Vector<Mapping>(),
+                    inlets: Vector<PipeInlet?>())
+    KEPT_AT = ((&var kept) as UnsafePointer<Kept>) as UInt
+    var layout = Layout(sp: 0, argc: 0, argv: 0, envp: 0)
+    start(boot, &var kept, &var layout)
+    let entry: FuncPointer<(Int, UInt, UInt) sync -> Void> = __sos_crt_entry
+    sosposix_enter(layout.sp, entry.address(), layout.argc as UInt, layout.argv, layout.envp)
+    while { }
+}
+
+/// Everything `_start` does before the switch.
+func start(boot: UInt, kept: &var Kept, layout: &var Layout) unsafe {
+    let word_is = if boot == 0 { BootKind.Other } else { word_kind(boot) }
+    try check_system(boot, word_is) catch {
+        refuse(&error)
+    }
+    let system = System(boot_handle: boot)
+    let rights = try system.rights() catch {
+        panic("sosposix: start-up: the System handle's rights cannot be read: {}", error)
+    }
+    if (rights & (SystemRight.ProcessSelf as UInt32)) == 0 {
+        panic("sosposix: start-up: the System handle lacks ProcessSelf")
+    }
+    let process = try system.process_self() catch {
+        panic("sosposix: start-up: no process handle: {}", error)
+    }
+    let process_rights = try process.rights() catch {
+        panic("sosposix: start-up: the Process handle's rights cannot be read: {}", error)
+    }
+    if (process_rights & (ProcessRight.BootHandles as UInt32)) == 0 {
+        panic("sosposix: start-up: the Process handle lacks BootHandles")
+    }
+    let set = set_at()
+    try BootSet.drain_into(at: set, process: &process) catch {
+        panic("sosposix: start-up: the boot set's drain answered {}", error)
+    }
+    var boot_set = SetBoot(set: set)
+    try check_tags(&boot_set) catch {
+        refuse(&error)
+    }
+
+    // The record, read once it is mapped.
+    guard var record_handle = set[0].take(TAG_RECORD) else {
+        panic("sosposix: start-up: no handle was given under TAG_RECORD")
+    }
+    guard let record_memory = record_handle.take_memory() else {
+        panic("sosposix: start-up: TAG_RECORD is not a Memory")
+    }
+    let record_map = try process.map(&record_memory, MapAccess.Read as UInt32) catch {
+        panic("sosposix: start-up: the spawn record cannot be mapped: {}", error)
+    }
+    let record_base = try record_map.base() catch {
+        panic("sosposix: start-up: the spawn record's mapping has no base: {}", error)
+    }
+    let record_len = try record_map.len() catch {
+        panic("sosposix: start-up: the spawn record's mapping has no length: {}", error)
+    }
+    borrow let bytes = (record_base as UnsafePointer<UInt8>)[0..(record_len as Int)] {
+        stage(&bytes, &process, &var boot_set, &var kept, &var layout)
+    }
+
+    // The handles the record names that the process keeps.
+    kept.namespace = take_inlet(&var set[0], TAG_NAMESPACE, "TAG_NAMESPACE")
+    kept.piped = take_inlet(&var set[0], TAG_PIPED, "TAG_PIPED")
+    kept.proc = take_inlet(&var set[0], TAG_PROC, "TAG_PROC")
+    if var signals = set[0].take(TAG_SIGNALS) {
+        guard let outlet = signals.take_outlet() else {
+            panic("sosposix: start-up: TAG_SIGNALS is not an outlet")
+        }
+        kept.signals = move outlet
+    }
+    kept.process = move process
+    kept.system = move system
+
+    try record_map.unmap() catch {
+        panic("sosposix: start-up: the spawn record cannot be unmapped: {}", error)
+    }
+    install(Port(exit: port_exit, random: port_random))
+}
+
+/// The part of the start-up that reads the record's bytes: how long a stack
+/// they need, the stack, and the core's adoption of the record. The pool stays
+/// in `kept`.
+func stage(bytes: &[UInt8], process: &Process, boot_set: &var SetBoot, kept: &var Kept,
+           layout: &var Layout) unsafe {
+    let found = try measure(&bytes) catch {
+        refuse(&error)
+    }
+
+    // The stack, with a page below it no row grants: a page is mapped first,
+    // the stack above it, and the page unmapped again.
+    guard var pool_handle = boot_set.set[0].take(TAG_POOL) else {
+        panic("sosposix: start-up: no handle was given under TAG_POOL")
+    }
+    guard let pool = pool_handle.take_pool() else {
+        panic("sosposix: start-up: TAG_POOL is not a Pool")
+    }
+    let guard_memory = try pool.allocate(len: PAGE_BYTES as UInt) catch {
+        panic("sosposix: start-up: the guard page cannot be allocated: {}", error)
+    }
+    let stack_memory = try pool.allocate(len: found.stack_len as UInt) catch {
+        panic("sosposix: start-up: a stack of {} bytes cannot be allocated: {}",
+              found.stack_len, error)
+    }
+    let access = (MapAccess.Read as UInt32) | (MapAccess.Write as UInt32)
+    let guard_map = try process.map(&guard_memory, MapAccess.Read as UInt32) catch {
+        panic("sosposix: start-up: the guard page cannot be mapped: {}", error)
+    }
+    let stack_map = try process.map(&stack_memory, access) catch {
+        panic("sosposix: start-up: the stack cannot be mapped: {}", error)
+    }
+    let stack_base = try stack_map.base() catch {
+        panic("sosposix: start-up: the stack's mapping has no base: {}", error)
+    }
+
+    layout = try adopt(&bytes, &var boot_set,
+                       stack_base + (found.stack_len as UInt)) catch {
+        refuse(&error)
+    }
+    kept.pool = move pool
+    kept.guard_memory = move guard_memory
+    kept.guard_map = move guard_map
+}
+
+/// The inlet given under `tag`, none when none was. One under another kind is
+/// a skew.
+func take_inlet(set: &var BootSet, tag: UInt, name: String) -> PipeInlet? {
+    guard var record = set.take(tag) else {
+        return None
+    }
+    guard let inlet = record.take_inlet() else {
+        panic("sosposix: start-up: {} is not an inlet", name)
+    }
+    move inlet
+}
+
+/// The core's `exit`: end the process with `code` (`ProcessOp.Exit`).
+func port_exit(code: UInt) unsafe sync {
+    borrow let process = view().process_ref() {
+        try process.exit(code) catch {
+            panic("sosposix: the exit with {} was refused: {}", code, error)
+        }
+    }
+}
+
+/// The core's `random`: fill `len` bytes at `at` (`RandomFill`).
+func port_random(at: UInt, len: UInt) unsafe sync -> Int {
+    var failed = 0
+    borrow let system = view().system_ref() {
+        borrow var into = (at as UnsafePointer<UInt8>)[0..(len as Int)] {
+            try system.random_fill(&var into) catch {
+                failed = 1
+            }
+        }
+    }
+    failed
+}
+
+/// The first constructor of the C runtime's `.init_array` (`linux/start.c`
+/// places it at priority 100): musl has its thread pointer, so the thread word
+/// is readable, and no constructor of the program's has run. It makes the
+/// main thread's block, which the Saw runtime keeps its locks by, and claims
+/// the fd inlets the start-up found.
+@export("sosposix_init")
+func sosposix_init() unsafe {
+    borrow let process = view().process_ref() {
+        let thread = try process.thread_self() catch {
+            panic("sosposix: no thread handle: {}", error)
+        }
+        let block = (&var BLOCK_STORE[0]) as UnsafePointer<ThreadBlock>
+        block[0] = ThreadBlock()
+        block[0].keep(move thread)
+        enter_thread_block(block)
+    }
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].claim_inlets(&var set_at()[0])
+    release_rest()
+}
+
+/// Release what the boot set still holds: the handles under tags nothing names.
+/// The set is dropped, and its records with it.
+func release_rest() unsafe {
+    let set = set_at()
+    let rest = move set[0]
+    let _ = rest.len()
+}
+
+/// Map `len` bytes of the user pool, read and write, for the life of the
+/// process, and answer where. It is the chunk the process allocates from
+/// until it is given a better one; 0 when the pool, the quota or the address
+/// space has no room.
+public func map_anonymous(len: UInt) unsafe -> UInt {
+    let kept = view().at as UnsafePointer<Kept>
+    return kept[0].map_chunk(len)
+}
+
+/// The handles the process holds, as its handle quota row counts them.
+public func handles_held() unsafe -> Int {
+    borrow let process = view().process_ref() {
+        let row = try process.quota_get(QuotaKind.Handle) catch {
+            panic("sosposix: the handle quota cannot be read: {}", error)
+        }
+        return row.used as Int
+    }
+}

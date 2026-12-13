@@ -1,0 +1,428 @@
+//! The start-up's part of the core: a spawn record in, the process's state and
+//! its argument block out.
+//!
+//! The kernel side reads the record it was given (`procproto.record`), asks
+//! `measure` how long a stack the arguments need, makes the stack, and calls
+//! `adopt`, which fills the state (`state`) from the record, lays the argument
+//! block at the top of the new stack and builds the fd table. It allocates
+//! nothing and takes no lock: both calls run before the C runtime does.
+//!
+//! # The argument block
+//!
+//! Everything the program's arguments need is laid above the program's own
+//! stack, so it never eats into it, from the stack's top down:
+//!
+//! ```text
+//! top
+//!   each directory fd's path, a NUL after each
+//!   the working directory, a NUL after it
+//!   the strings of argv, then of envp, a NUL after each
+//!   (up to 15 bytes of padding)
+//!   AUX_BYTES, zero: the room the front end writes its auxiliary vector in
+//! sp + 8 * (argc + envc + 3) is where the room begins:
+//!   0 (the end of envp), envp[envc - 1] .. envp[0]
+//!   0 (the end of argv), argv[argc - 1] .. argv[0]
+//! sp -> argc
+//! ```
+//!
+//! `sp` is 16-byte aligned and the vectors are contiguous with the room
+//! after them, which is the shape of the Linux initial stack the C runtime
+//! reads (`argc`, `argv`, `envp`, then the auxiliary vector).
+
+import procproto.{BlockError, RecordError, RecordView, BlockView, FdKind, FD_ROOM,
+                  RECORD_HEADER_BYTES, RECORD_EXEC, RECORD_VERSION, TAG_SYSTEM, TAG_RECORD, TAG_POOL,
+                  TAG_NAMESPACE, TAG_PIPED, TAG_PROC, TAG_SIGNALS, TAG_FD, fd_tag,
+                  read_record}
+import nsproto.{FileKind}
+import sosposix.core.state.{STATE, FdEntry, CLOSED}
+
+static_assert((FdKind.Regular as UInt8) == (FileKind.Regular as UInt8),
+              "a regular file is one number in the record and in nsproto")
+static_assert((FdKind.Directory as UInt8) == (FileKind.Directory as UInt8),
+              "a directory is one number in the record and in nsproto")
+static_assert((FdKind.CharDevice as UInt8) == (FileKind.CharDevice as UInt8),
+              "a character device is one number in the record and in nsproto")
+static_assert((FdKind.Pipe as UInt8) == (FileKind.Pipe as UInt8),
+              "a pipe is one number in the record and in nsproto")
+static_assert((FdKind.Terminal as UInt8) == (FileKind.Terminal as UInt8),
+              "a terminal is one number in the record and in nsproto")
+
+/// The length of the stack the program has below its arguments.
+public static POSIX_STACK_LEN: Int = 262_144
+
+/// The protection grain a stack is a multiple of.
+public static PAGE_BYTES: Int = 4096
+
+/// The bytes of room the argument block leaves after envp for the front end's
+/// auxiliary vector and the bytes it points at.
+public static AUX_BYTES: Int = 512
+
+/// Why a start-up cannot go on. Each is a skew between whatever launched the
+/// process and this backend, so the kernel side panics, naming it.
+public enum StartError {
+    /// The record the reader refuses, with its field or its version.
+    case Record(error: RecordError),
+    /// A handle the start-up needs that the boot set does not hold, by tag.
+    case MissingTag(tag: UInt),
+    /// A handle under a tag that is not the kind the tag is for.
+    case NotKind(tag: UInt, want: BootKind),
+    /// An fd record whose number is outside the table.
+    case FdNumber(number: Int),
+    /// Two fd records of one number.
+    case FdTwice(number: Int),
+}
+
+@synthesize
+extension StartError: Equatable {}
+
+/// What a handle in the boot set is, as far as the start-up asks.
+public enum BootKind {
+    case System,
+    case Memory,
+    case Pool,
+    case Inlet,
+    /// Any other kind.
+    case Other,
+}
+
+@synthesize
+extension BootKind: Equatable {}
+
+/// The boot set as the start-up asks about it.
+public trait Boot {
+    /// The kind of the handle given under `tag`, none when none was.
+    func kind(&self, tag: UInt) -> BootKind?
+
+    /// Keep the inlet given under `tag` as an fd's, at `tag`'s fd number. The
+    /// start-up has found it is an inlet.
+    func keep_inlet(&var self, tag: UInt)
+}
+
+/// What `measure` finds: the argument block's bytes and the stack's.
+public struct Measure {
+    /// The bytes the argument block takes, padding included.
+    public arg_len: Int,
+    /// The stack's length: `POSIX_STACK_LEN` below the arguments, and the
+    /// arguments, rounded up to whole pages.
+    public stack_len: Int,
+}
+
+/// Where `adopt` put each part of the argument block.
+public struct Layout {
+    /// The initial stack pointer: where `argc` is.
+    public sp: UInt,
+    public argc: Int,
+    /// `argv[0]`'s slot, the vector of `argc` pointers and a null.
+    public argv: UInt,
+    /// `envp[0]`'s slot.
+    public envp: UInt,
+}
+
+/// The names of the tags, for a refusal's text.
+public func tag_name(tag: UInt) -> String {
+    if tag == TAG_SYSTEM { return "TAG_SYSTEM" }
+    if tag == TAG_RECORD { return "TAG_RECORD" }
+    if tag == TAG_POOL { return "TAG_POOL" }
+    if tag == TAG_NAMESPACE { return "TAG_NAMESPACE" }
+    if tag == TAG_PIPED { return "TAG_PIPED" }
+    if tag == TAG_PROC { return "TAG_PROC" }
+    if tag == TAG_SIGNALS { return "TAG_SIGNALS" }
+    if tag >= TAG_FD && tag < TAG_FD + (FD_ROOM as UInt) {
+        return "TAG_FD + {tag - TAG_FD}"
+    }
+    "tag {tag}"
+}
+
+/// The record header's field that begins at `at`, for a refusal's text.
+public func field_name(at: Int) -> String {
+    match at {
+        case 4 -> "flags",
+        case 8 -> "pid",
+        case 12 -> "ppid",
+        case 16 -> "pgid",
+        case 20 -> "sid",
+        case 24 -> "umask",
+        case 28 -> "block_len",
+        case 32 -> "blocked",
+        case 40 -> "ignored",
+        case _ -> "the field at offset {at}",
+    }
+}
+
+/// What a start-up refusal says, in words: the field or the tag it names.
+public func describe(error: &StartError) -> String {
+    match error {
+        case Record(e) -> match e {
+            case Truncated -> "the spawn record is shorter than its header and block",
+            case Version(found) -> "the spawn record's version is {found}, not {RECORD_VERSION}",
+            case Field(at) -> "the spawn record's {field_name(at)} is out of range",
+            case Block(b) -> "the spawn record's block is not laid out as its layout says: {describe_block(&b)}",
+        },
+        case MissingTag(tag) -> "no handle was given under {tag_name(tag)}",
+        case NotKind(tag, want) -> "the handle under {tag_name(tag)} is not {kind_name(want)}",
+        case FdNumber(number) -> "fd {number} is outside the fd table",
+        case FdTwice(number) -> "the spawn record names fd {number} twice",
+    }
+}
+
+/// A block's refusal, in words, with the fd or the field it names.
+func describe_block(error: &BlockError) -> String {
+    match error {
+        case Truncated -> "it ends inside a field",
+        case Trailing -> "bytes remain after its last record",
+        case BadKind(number, kind) -> "fd {number} has the kind {kind}, which is none",
+        case PathOnNonDirectory(number) -> "fd {number} is not a directory and has a path",
+        case Negative -> "a count or length has its top bit set",
+        case CwdNul -> "the working directory holds a NUL or does not end at one",
+        case BadPath(number) -> "the path of fd {number} is not an absolute path with no NUL",
+    }
+}
+
+func kind_name(kind: BootKind) -> String {
+    match kind {
+        case System -> "a System",
+        case Memory -> "a Memory",
+        case Pool -> "a Pool",
+        case Inlet -> "an inlet",
+        case Other -> "another kind",
+    }
+}
+
+/// Check the handle under `tag` is there and is `want`.
+func check_kind<B: Boot>(boot: &B, tag: UInt, want: BootKind) -> Result<Void, StartError> {
+    guard let found = boot.kind(tag) else {
+        return StartError.MissingTag(tag)
+    }
+    if found != want {
+        return StartError.NotKind(tag, want)
+    }
+    return
+}
+
+/// Check the System handle the process was started with: given, and a System.
+/// `word` is the boot word, 0 for none, and `kind` its kind.
+public func check_system(word: UInt, kind: BootKind) -> Result<Void, StartError> {
+    if word == 0 {
+        return StartError.MissingTag(TAG_SYSTEM)
+    }
+    if kind != BootKind.System {
+        return StartError.NotKind(TAG_SYSTEM, BootKind.System)
+    }
+    return
+}
+
+/// Check that the handles the start-up needs were given, each of its kind:
+/// the spawn record, a Memory, and the user pool, a Pool.
+public func check_tags<B: Boot>(boot: &B) -> Result<Void, StartError> {
+    try check_kind(&boot, TAG_RECORD, BootKind.Memory)
+    try check_kind(&boot, TAG_POOL, BootKind.Pool)
+    return
+}
+
+func align_down(value: UInt, to: UInt) -> UInt {
+    value - (value % to)
+}
+
+/// `len` rounded up to whole pages.
+public func page_up(len: Int) -> Int {
+    ((len + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES
+}
+
+/// What the block's strings take: the bytes of argv's and envp's strings
+/// with their NULs, and of the directory fds' paths with theirs.
+struct Totals {
+    strings: Int,
+    paths: Int,
+}
+
+func totals(view: &BlockView, block: &[UInt8]) -> Totals {
+    var strings = 0
+    var at = view.argv_at
+    var count = view.argc + view.envc
+    while count > 0 {
+        let s = view.string_at(&block, at)
+        strings = strings + s.len + 1
+        at = s.next()
+        count = count - 1
+    }
+    var paths = 0
+    var fd_at = view.fds_at
+    var i = 0
+    while i < view.fd_count {
+        let record = view.fd_at(&block, fd_at)
+        if record.path_len > 0 {
+            paths = paths + record.path_len + 1
+        }
+        fd_at = record.next
+        i = i + 1
+    }
+    Totals(strings: strings, paths: paths)
+}
+
+/// The addresses of the argument block for a stack that ends at `top`.
+struct Places {
+    paths_at: UInt,
+    cwd_at: UInt,
+    strings_at: UInt,
+    vectors_at: UInt,
+    vector_bytes: Int,
+    sp: UInt,
+}
+
+func places(view: &BlockView, totals: &Totals, top: UInt) -> Places {
+    let paths_at = top - (totals.paths as UInt)
+    let cwd_at = paths_at - ((view.cwd_len + 1) as UInt)
+    let strings_at = cwd_at - (totals.strings as UInt)
+    // argc, argv and its null, envp and its null.
+    let vector_bytes = 8 * (view.argc + view.envc + 3)
+    let below = align_down(strings_at, 16) - (AUX_BYTES as UInt)
+    let sp = align_down(below - (vector_bytes as UInt), 16)
+    Places(paths_at: paths_at, cwd_at: cwd_at, strings_at: strings_at,
+           vectors_at: sp, vector_bytes: vector_bytes, sp: sp)
+}
+
+/// Read `record` and say how long a stack its arguments need. The record is
+/// held to its layout here, so `adopt` finds it sound.
+public func measure(record: &[UInt8]) -> Result<Measure, StartError> {
+    let view = try read_record(&record) catch {
+        return StartError.Record(error)
+    }
+    let end = RECORD_HEADER_BYTES + view.header.block_len
+    borrow let block = record[RECORD_HEADER_BYTES..end] {
+        let found = totals(&view.block, &block)
+        // Any 16-byte aligned top gives the same length.
+        let top: UInt = 0x1000_0000
+        let at = places(&view.block, &found, top)
+        let arg_len = (top - at.sp) as Int
+        return Measure(arg_len: arg_len,
+                       stack_len: POSIX_STACK_LEN + page_up(arg_len))
+    }
+}
+
+func write_byte(at: UInt, value: UInt8) unsafe {
+    let p = at as UnsafePointer<UInt8>
+    p[0] = value
+}
+
+func write_word(at: UInt, value: UInt) unsafe {
+    let p = at as UnsafePointer<UInt>
+    p[0] = value
+}
+
+/// Copy `len` bytes of `from`, beginning at `offset`, to `to`, and a NUL after
+/// them. Answers where the next byte goes.
+func put_string(to: UInt, from: &[UInt8], offset: Int, len: Int) unsafe -> UInt {
+    var i = 0
+    while i < len {
+        write_byte(to + (i as UInt), from[offset + i])
+        i = i + 1
+    }
+    write_byte(to + (len as UInt), 0)
+    to + (len as UInt) + 1
+}
+
+/// Fill the process's state from `record`, build the fd table out of the
+/// inlets `boot` keeps, and lay the argument block so that its stack ends at
+/// `top`, which is 16-byte aligned. Writes the bytes below `top` that
+/// `measure` counted, and nothing else.
+public func adopt<B: Boot>(record: &[UInt8], boot: &var B,
+                           top: UInt) unsafe -> Result<Layout, StartError> {
+    let view = try read_record(&record) catch {
+        return StartError.Record(error)
+    }
+    let end = RECORD_HEADER_BYTES + view.header.block_len
+    borrow let block = record[RECORD_HEADER_BYTES..end] {
+        return adopt_block(&view, &block, &var boot, top)
+    }
+}
+
+func adopt_block<B: Boot>(view: &RecordView, block: &[UInt8], boot: &var B,
+                          top: UInt) unsafe -> Result<Layout, StartError> {
+    let header = view.header
+    let found = totals(&view.block, &block)
+    let at = places(&view.block, &found, top)
+
+    // The zeroed room and the vectors first: argc, argv, envp.
+    var word = at.sp
+    var clear = at.sp
+    while clear < at.strings_at {
+        write_byte(clear, 0)
+        clear = clear + 1
+    }
+    write_word(word, view.block.argc as UInt)
+    word = word + 8
+    let argv = word
+    word = word + ((view.block.argc as UInt) + 1) * 8
+    let envp = word
+
+    // The strings, each with its pointer.
+    var string_at = at.strings_at
+    var index = 0
+    var cursor = view.block.argv_at
+    var slot = argv
+    while index < view.block.argc + view.block.envc {
+        if index == view.block.argc {
+            slot = envp
+        }
+        let s = view.block.string_at(&block, cursor)
+        write_word(slot, string_at)
+        slot = slot + 8
+        string_at = put_string(string_at, &block, s.offset, s.len)
+        cursor = s.next()
+        index = index + 1
+    }
+
+    let cwd = view.block.cwd()
+    let _ = put_string(at.cwd_at, &block, cwd.offset, cwd.len)
+
+    var table = empty_table()
+    var path_at = at.paths_at
+    var fd_cursor = view.block.fds_at
+    var n = 0
+    while n < view.block.fd_count {
+        let record_at = view.block.fd_at(&block, fd_cursor)
+        let number = record_at.number
+        if number < 0 || number >= FD_ROOM {
+            return StartError.FdNumber(number)
+        }
+        if table[number].open {
+            return StartError.FdTwice(number)
+        }
+        try check_kind(&boot, fd_tag(number), BootKind.Inlet)
+        boot.keep_inlet(fd_tag(number))
+        var entry = FdEntry(open: true, kind: record_at.kind as UInt8,
+                            cloexec: false, path_at: 0, path_len: 0)
+        if record_at.path_len > 0 {
+            entry.path_at = path_at
+            entry.path_len = record_at.path_len
+            path_at = put_string(path_at, &block, record_at.path_at,
+                                 record_at.path_len)
+        }
+        table[number] = entry
+        fd_cursor = record_at.next
+        n = n + 1
+    }
+
+    STATE.pid = header.pid
+    STATE.ppid = header.ppid
+    STATE.pgid = header.pgid
+    STATE.sid = header.sid
+    STATE.umask = header.umask
+    STATE.clock_offset = header.clock_offset
+    STATE.cwd_at = at.cwd_at
+    STATE.cwd_len = view.block.cwd_len
+    STATE.blocked = header.blocked
+    STATE.ignored = header.ignored
+    STATE.exec = (header.flags & RECORD_EXEC) != 0
+    // An exec's pending set and timer words are the caller's; a spawn's are
+    // zero in the record, and are kept as they are.
+    STATE.pending = header.pending
+    STATE.timer_left = header.timer_left
+    STATE.timer_interval = header.timer_interval
+    STATE.fds = table
+    Layout(sp: at.sp, argc: view.block.argc, argv: argv, envp: envp)
+}
+
+func empty_table() -> [FdEntry; FD_ROOM] {
+    [CLOSED; FD_ROOM]
+}

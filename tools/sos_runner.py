@@ -245,6 +245,10 @@ RADIO_CRED_PKG = os.path.join(TESTS_DIR, "radio-cred")
 # What a case's input is given as to have the builder write it from the
 # environment (`sosimage.envinput`).
 ENV_INPUT = "env"
+
+# The key of a test root's inputs among a case's resolved ones, which are
+# otherwise a child's index.
+ROOT_INPUTS = "root"
 # The ESP32-S3's GPIO driver, a child of a stock root (`drivers/`).
 GPIO_DRIVER_PKG = os.path.join(REPO_ROOT, "drivers", "svc-gpio-esp32s3")
 # The ESP32-S3's UART driver (`drivers/`), and a root that launches it and
@@ -1515,6 +1519,18 @@ MUSL_SMOKE_PKG = os.path.join(POSIX_DIR, "tests", "musl-smoke")
 # each to the answers `tools/binary128_vectors.py` worked out
 # (`posix/tests/binary128`): one line for each group of rows.
 BINARY128_PKG = os.path.join(POSIX_DIR, "tests", "binary128")
+
+# The POSIX backend's start-up cases: the test spawner (a root, which launches
+# one POSIX program as `procd` will, for the cases that run without `procd`)
+# and the program of the start-up checks. The RAM pool a case gives the spawner
+# is the user pool the program allocates its stack from: it holds the stack
+# (256 KiB, and the arguments on it) of a run with 120 KiB of arguments, and
+# the record, twice over.
+POSIX_SPAWNER_PKG = os.path.join(POSIX_DIR, "tests", "spawner")
+POSIX_START_PKG = os.path.join(POSIX_DIR, "tests", "start")
+POSIX_DEPTH_PKG = os.path.join(POSIX_DIR, "tests", "depth", "one", "two",
+                               "prog")
+POSIX_POOL_BYTES = 0x100000
 BINARY128_GROUPS = ["environment", "add", "sub", "mul", "div", "trunc_sf",
                     "trunc_df", "ext_sf", "ext_df", "fix_si", "fix_di",
                     "fixu_si", "float_si", "float_di", "floatu_si", "cmp",
@@ -2765,11 +2781,11 @@ def _case_processes(case):
     `child<i>` for each of its children, or `child<i>-<case>` for one built
     with build inputs (`_resolve_case`), since the inputs are the case's."""
     out = []
-    if case.get("root_plan") is not None:
+    inputs = case.get("_inputs", {})
+    if case.get("root_plan") is not None or inputs.get(ROOT_INPUTS):
         out.append((case["root_pkg"], f"root-{case['name']}"))
     elif case.get("root_pkg"):
         out.append((case["root_pkg"], case.get("root_link", "root")))
-    inputs = case.get("_inputs", {})
     for i, pkg in enumerate(case.get("children", ())):
         if inputs.get(i):
             out.append((pkg, f"child{i}-{case['name']}"))
@@ -2803,7 +2819,13 @@ def _case_builds(cases):
         if case.get("root_plan") is not None:
             builds[f"root-{case['name']}"] = (case["root_plan"], None, None)
         for i, inputs in case.get("_inputs", {}).items():
-            if inputs:
+            if inputs and i == ROOT_INPUTS:
+                # A root's inputs (a test root that declares some), beside the
+                # plan a stock root is given.
+                plan = builds.get(f"root-{case['name']}", (None,))[0]
+                builds[f"root-{case['name']}"] = (plan, inputs,
+                                                  case.get("input_env"))
+            elif inputs:
                 input_env = case.get("input_env")
                 if case.get("sawc_cache"):
                     # The compiler's cache of this build is the case's own,
@@ -2882,8 +2904,9 @@ def _resolve_case(case, arch, packager):
     as the module of its name (`sosimage package`). A case states every input
     its children declare, a default included, so a child's input the case
     does not give is refused; so is a file that does not exist, and an input
-    no child declares, which no build would read. Root takes none. An input
-    given as `ENV_INPUT` is built from the environment when its child's
+    no child declares, which no build would read. A test root that
+    declares inputs of its own (`posix/tests/spawner`) is given them the same
+    way. An input given as `ENV_INPUT` is built from the environment when its child's
     declaration says it may (`[build] env`), with its default the stub; the
     case's `input_env` is the environment of that build alone.
     """
@@ -2941,6 +2964,27 @@ def _resolve_case(case, arch, packager):
             inputs.append({"name": input_name,
                            "path": os.path.join(REPO_ROOT, given[input_name])})
         resolved[i] = inputs
+    # A test root may declare inputs too (`posix/tests/spawner`'s argv): the
+    # same rules, and it is built as `root-<case>`.
+    root_pkg = case.get("root_pkg")
+    if root_pkg and case.get("root_plan") is None:
+        inputs = []
+        for input_name in _declared_inputs(packager, root_pkg):
+            if input_name not in given:
+                raise ToolError(
+                    f"case {name!r}: root "
+                    f"({os.path.relpath(root_pkg, REPO_ROOT)}) declares the "
+                    f"input {input_name}, which the case does not give")
+            if given[input_name] == ENV_INPUT:
+                raise ToolError(
+                    f"case {name!r}: the input {input_name} is "
+                    f"{ENV_INPUT!r}, which only a child may take from the "
+                    "environment")
+            used.add(input_name)
+            inputs.append({"name": input_name,
+                           "path": os.path.join(REPO_ROOT, given[input_name])})
+        if inputs:
+            resolved[ROOT_INPUTS] = inputs
     unused = [n for n in given if n not in used]
     if unused:
         raise ToolError(f"case {name!r} gives the input {unused[0]}, which "
@@ -19547,6 +19591,149 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # The POSIX backend's start-up. The test spawner (`posix/tests/spawner`,
+        # a root) writes the program's spawn record and gives its handles as
+        # `procd` will, starts the program (`posix/tests/start`) and prints how
+        # it ended; the case reads the program's status, and nothing else.
+        #
+        # `start` is the program's whole list of checks of what musl's start-up
+        # was given: its arguments and environment, the auxiliary vector, the
+        # thread-local variables, the constructors' order, `atexit`, and a
+        # native export answering through `cabi.c_ret`. It exits 55 only when
+        # each held, and each check that fails exits with a code of its own.
+        #
+        # arm64 alone: the backend and musl are built for aarch64 only.
+        "name": "posix_start",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_START_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/start.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS spawner: exited 55\n",
+                       "SOS spawner: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A POSIX package five directories below `posix/` links and runs: the
+        # link script finds the board script by name, from the linker's search
+        # path, wherever the package is. The program returns 55.
+        "name": "posix_link_depth",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_DEPTH_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/default.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS spawner: exited 55\n",
+                       "SOS spawner: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # After its start-up a process maps four pages (a hole below its stack
+        # is what they would fill), then recurses 8 KiB past the stack's end.
+        # The page below the stack is mapped read-only for the process's life,
+        # so nothing takes its place and the store faults on it (class 0x24).
+        "name": "posix_stack_guard",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_START_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/guard.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS spawner: faulted cause=Trap class=0x24",
+                       "SOS spawner: done"],
+        "expect_absent": ["SOS spawner: exited"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The handles under tags nothing names (two connections here) are
+        # released with the boot set: the process holds only what its start-up
+        # keeps.
+        "name": "posix_boot_set",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_START_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/handles.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS spawner: exited 55\n",
+                       "SOS spawner: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # `_exit(258)` reads back as exited 2: the backend masks a status with
+        # 0xff before the kernel's exit, so only a signal's end can be 256 or
+        # more.
+        "name": "posix_exit_mask",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_START_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/exit258.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS spawner: exited 2\n",
+                       "SOS spawner: done"],
+        "expect_absent": ["SOS spawner: exited 258"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A lock of the Saw runtime taken from a constructor of the program
+        # (priority 101) and from `main` records one owner word, and not zero:
+        # the backend's thread word is readable and set before any constructor
+        # of the program runs.
+        "name": "posix_thread_word",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_START_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/word.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS spawner: exited 55\n",
+                       "SOS spawner: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The main stack's end is a page no row grants. The first run
+        # recurses without end and ends at it: the spawner reads a data abort
+        # (a hardware fault, class 0x24), and the case holds no address of
+        # the fault. The second run has 120 KiB of arguments and recurses
+        # through 240 KiB of stack, which only holds if the arguments are
+        # laid in addition to the program's 256 KiB: it returns and exits 0.
+        "name": "posix_stack_overflow",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_START_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/overflow.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS spawner: faulted cause=Trap class=0x24",
+                       "SOS spawner: exited 0\n",
+                       "SOS spawner: done"],
+        "expect_clean_exit": True,
+    },
+    {
         # A dying process disowns the shared objects charged to it (spec
         # §2.10's refund rule), so a refund at a later free reaches nobody,
         # never the dead process's slot's next occupant.
@@ -24420,6 +24607,77 @@ def _ns_mutants(cases):
 TEST_CASES += _ns_mutants(TEST_CASES)
 
 
+def _posix_start_mutants(cases):
+    """The POSIX start-up cases' checks, each held to a copy of the backend
+    with one slip (a `("package", ...)` row of `mutate`), red when the case
+    sees it:
+
+    - `posix_start_mutant_errno`: two rows of the errno table in `glue/cabi.c`
+      swapped, so `ENOENT` reaches C as `EPERM`'s number.
+    - `posix_start_mutant_aux`: the room after envp lowered in the core, which
+      the C of the hand-off holds against what it writes there and traps.
+    - `posix_stack_guard_mutant_unmapped`: the page below the stack unmapped
+      after the start-up, so mappings the process makes fill the hole and the
+      overflow runs on into them.
+    - `posix_boot_set_mutant_kept`: the boot set not released, so the
+      connections nothing names stay held.
+    - `posix_exit_mask_mutant`: `exit` without the `0xff` mask, so
+      `_exit(258)` reads back as exited 258.
+    - `posix_thread_word_mutant_late`: `sosposix_init` in the `.init_array`
+      with no priority, so the program's constructor, at 101, runs before it
+      and takes a lock before the thread word is the backend's.
+    - `posix_stack_overflow_mutant_fixed`: the stack sized at
+      `POSIX_STACK_LEN` alone, so the arguments are on it in place of the
+      program's own room, and the second run's recursion faults.
+    """
+    by = {c["name"]: c for c in cases}
+    return [
+        dict(by["posix_start"], name="posix_start_mutant_errno",
+             expect_red=True, red_by=["missing expected output "
+                                      "'SOS spawner: exited 55\\n'"],
+             mutate=[("package", "posix/rt", "glue/cabi.c",
+                      "\tEPERM, ENOENT, ESRCH,",
+                      "\tENOENT, EPERM, ESRCH,")]),
+        dict(by["posix_exit_mask"], name="posix_exit_mask_mutant",
+             expect_red=True, red_by=["missing expected output 'SOS spawner: exited 2\\n'"],
+             mutate=[("package", "posix/rt", "src/core/ops.saw",
+                      "port().exit(UInt.from(truncating: code) & EXIT_MASK)",
+                      "port().exit(UInt.from(truncating: code))")]),
+        dict(by["posix_thread_word"], name="posix_thread_word_mutant_late",
+             expect_red=True, red_by=["missing expected output "
+                                      "'SOS spawner: exited 55\\n'"],
+             mutate=[("package", "posix/rt", "linux/start.c",
+                      "__attribute__((section(\".init_array.00100\"), used))",
+                      "__attribute__((section(\".init_array\"), used))")]),
+        dict(by["posix_start"], name="posix_start_mutant_aux",
+             expect_red=True, red_by=["missing expected output "
+                                      "'SOS spawner: exited 55\\n'"],
+             mutate=[("package", "posix/rt", "src/core/start.saw",
+                      "public static AUX_BYTES: Int = 512",
+                      "public static AUX_BYTES: Int = 64")]),
+        dict(by["posix_stack_guard"], name="posix_stack_guard_mutant_unmapped",
+             expect_red=True, red_by=["missing expected output "
+                                      "'SOS spawner: faulted cause=Trap"],
+             mutate=[("package", "posix/port", "src/lib.saw",
+                      "    kept.guard_map = move guard_map\n",
+                      "    try guard_map.unmap() catch { panic(\"unmap\") }\n")]),
+        dict(by["posix_boot_set"], name="posix_boot_set_mutant_kept",
+             expect_red=True, red_by=["missing expected output "
+                                      "'SOS spawner: exited 55\\n'"],
+             mutate=[("package", "posix/port", "src/lib.saw",
+                      "    release_rest()\n", "")]),
+        dict(by["posix_stack_overflow"],
+             name="posix_stack_overflow_mutant_fixed", expect_red=True,
+             red_by=["missing expected output 'SOS spawner: exited 0\\n'"],
+             mutate=[("package", "posix/rt", "src/core/start.saw",
+                      "stack_len: POSIX_STACK_LEN + page_up(arg_len))",
+                      "stack_len: POSIX_STACK_LEN)")]),
+    ]
+
+
+TEST_CASES += _posix_start_mutants(TEST_CASES)
+
+
 def _binary128_mutants(cases):
     """The binary128 helpers' tests, each held to a copy of the package with
     one slip (a `("package", ...)` row of `mutate`), red when the group of
@@ -26824,6 +27082,79 @@ HOSTED_MUTANTS = [
          new='case Read = 1000,',
          test='syscall_table',
          why='a call has a number musl does not give it'),
+    dict(name='block-write-into-short', package=os.path.join(DRIVERS_DIR, 'procproto'),
+         file='src/block.saw',
+         old='if out.len() < self.len() { return BlockError.Truncated }',
+         new='if false { return BlockError.Truncated }',
+         test='block',
+         why='a block is written into a buffer too short for it'),
+    dict(name='posix-exit-mask', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/ops.saw',
+         old='port().exit(UInt.from(truncating: code) & EXIT_MASK)',
+         new='port().exit(UInt.from(truncating: code))',
+         test='exit',
+         why='an exit status is not masked with 0xff'),
+    dict(name='posix-stack-arguments', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='stack_len: POSIX_STACK_LEN + page_up(arg_len))',
+         new='stack_len: POSIX_STACK_LEN)',
+         test='start',
+         why='the stack is not lengthened by the argument block'),
+    dict(name='posix-fd-inlet-unchecked', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='        try check_kind(&boot, fd_tag(number), BootKind.Inlet)\n',
+         new='',
+         test='start',
+         why='an fd record whose tag holds no inlet, or another kind, is accepted'),
+    dict(name='posix-fd-number', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='        if number < 0 || number >= FD_ROOM {',
+         new='        if false {',
+         test='start',
+         why='an fd number outside the table is accepted'),
+    dict(name='posix-fd-twice', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='        if table[number].open {',
+         new='        if false {',
+         test='start',
+         why='an fd named by two records is accepted'),
+    dict(name='posix-record-tag', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='    try check_kind(&boot, TAG_RECORD, BootKind.Memory)\n',
+         new='',
+         test='start',
+         why='a start-up with no record, or one that is not a Memory, is accepted'),
+    dict(name='posix-pool-tag', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='    try check_kind(&boot, TAG_POOL, BootKind.Pool)\n',
+         new='',
+         test='start',
+         why='a start-up with no pool, or one that is not a Pool, is accepted'),
+    dict(name='posix-system-kind', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='    if kind != BootKind.System {',
+         new='    if false {',
+         test='start',
+         why='a boot word that is not a System is accepted'),
+    dict(name='posix-linux-errno', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/ret.saw',
+         old='case ENOENT -> 2,',
+         new='case ENOENT -> 3,',
+         test='decode',
+         why='an error answers a number Linux does not give it'),
+    dict(name='block-path-nul', package=os.path.join(DRIVERS_DIR, 'procproto'),
+         file='src/block.saw',
+         old='if bytes[pos + FD_RECORD_BYTES + at] == 0 { return BlockError.BadPath(number) }',
+         new='if false { return BlockError.BadPath(number) }',
+         test='block',
+         why='a directory fd path with a NUL inside it is accepted'),
+    dict(name='posix-arm-unlisted', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='        case ExitGroup -> ret_void(exit(a)),\n',
+         new='        case ExitGroup -> ret_void(exit(a)),\n'
+             '        case Getpid -> 1,\n',
+         test='decode',
+         why='the decoder has an arm its list and the tests do not name'),
     dict(name='procserve-no-eviction', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
          old='        if self.spawns_pending() < SPAWN_PENDING_MAX { return }',

@@ -1,0 +1,110 @@
+//! The Saw of the start-up test program: what a C program cannot reach.
+//!
+//! The imports below are what compile the backend into the image: `posixport`
+//! holds the image's `_start`, and `sosposix.linux.decode` the Linux front
+//! end's `__sos_syscall`. Two exports are the program's: a native export
+//! that answers through `cabi.c_ret`, as a native libc's functions do, and a
+//! lock the program takes from two places to read its owner.
+
+import posixport.{handles_held, map_anonymous}
+import sosposix.linux.decode
+import sos.{sos_lock_give, sos_lock_take}
+import sosposix.cabi.errno.{c_ret}
+import sosposix.core.errno.{Errno, ERRNO_COUNT}
+import sosposix.linux.ret.{linux_errno}
+
+/// A native export that fails: -1 and `errno` set to `ENOENT`.
+@export("posix_probe_fail")
+func probe_fail() -> Int {
+    c_ret(failure())
+}
+
+func failure() -> Result<Int, Errno> {
+    return Errno.ENOENT
+}
+
+/// A native export that succeeds: 5, and `errno` as it was.
+@export("posix_probe_ok")
+func probe_ok() -> Int {
+    c_ret(success())
+}
+
+func success() -> Result<Int, Errno> {
+    return 5
+}
+
+/// How many errors the core has.
+@export("posix_errno_count")
+func errno_count() -> Int {
+    ERRNO_COUNT
+}
+
+/// A native export that fails with the core error whose raw number is
+/// `index`: -1 and `errno` set to its C value.
+@export("posix_errno_fail")
+func errno_fail(index: Int) -> Int {
+    c_ret(failure_of(index))
+}
+
+func failure_of(index: Int) -> Result<Int, Errno> {
+    guard let errno = Errno.from(raw: index) else {
+        return Errno.EINVAL
+    }
+    return errno
+}
+
+/// Linux's number for the same error, from the Linux front end's table, which
+/// is written apart from the C one.
+@export("posix_errno_linux")
+func errno_linux(index: Int) -> Int {
+    guard let errno = Errno.from(raw: index) else {
+        return -1
+    }
+    linux_errno(errno)
+}
+
+extern "C" {
+    // The runtime's lock-owner seam: the word every lock of the Saw runtime
+    // records as its holder, from the thread word.
+    func __saw_rt_lock_owner() -> Int
+}
+
+/// A lock of the program's own, taken and given back each time the owner is
+/// asked for.
+unsafe static var LOCK: UInt = 0
+
+/// Take a lock of the Saw runtime and answer the owner word it records: the
+/// runtime's lock-owner answer, which comes from the thread word. The same
+/// thread answers the same number whenever it asks, once the backend has made
+/// its thread block, and one that asks before has a number of its own.
+@export("posix_lock_owner")
+func lock_owner() unsafe -> Int {
+    let at = ((&var LOCK) as UnsafePointer<UInt>) as UInt
+    let _ = sos_lock_take(at)
+    let owner = __saw_rt_lock_owner()
+    let _ = sos_lock_give(at)
+    owner
+}
+
+/// Map `count` pages of the user pool, one mapping each, and answer how many
+/// were mapped: what a process does after its start-up that could take a hole
+/// below its stack.
+@export("posix_map_pages")
+func map_pages(count: Int) -> Int {
+    var done = 0
+    while done < count {
+        if map_one() == 0 { return done }
+        done = done + 1
+    }
+    done
+}
+
+func map_one() -> UInt {
+    map_anonymous(4096)
+}
+
+/// The handles the process holds.
+@export("posix_handles_held")
+func held() -> Int {
+    handles_held()
+}

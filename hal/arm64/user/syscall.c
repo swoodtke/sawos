@@ -79,12 +79,16 @@ u64 sos_syscall3(u64 handle, u64 op, u64 arg0, u64 arg1, u64 arg2, u64 *value_ou
 // loads the incoming thread's, zero for a new thread, so it is the thread's
 // own word; nothing the compilers emit here uses it. The runtime keeps the
 // thread's lock-owner identity in it (`kernel/sysapi/src/rt.saw`).
-u64 sos_thread_word(void) {
+//
+// Both are weak: a POSIX image, whose thread register is the C runtime's
+// thread pointer, links its own pair (`posix/rt/glue/core.c`), which the
+// linker takes over these whatever the order of the objects.
+__attribute__((weak)) u64 sos_thread_word(void) {
     u64 word;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(word));
     return word;
 }
 
-void sos_set_thread_word(u64 word) {
+__attribute__((weak)) void sos_set_thread_word(u64 word) {
     __asm__ volatile("msr tpidr_el0, %0" : : "r"(word));
 }

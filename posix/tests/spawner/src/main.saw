@@ -1,0 +1,284 @@
+// The test spawner: a root that launches one POSIX program as `procd` will.
+//
+// For each run its build input `spawnconfig` describes, the spawner creates the
+// program from the image blob and destination the case's table gives it,
+// writes the program's spawn record (`procproto`'s header writer and
+// `BlockBuilder`, held to `read_record` before it is given), and gives the
+// program what `procd` gives a child:
+//
+//   TAG_SYSTEM   a System sibling: ProcessSelf, ClockGet, Random, Transfer
+//   TAG_RECORD   the record, Map
+//   TAG_POOL     a sibling of the RAM pool: Allocate, Map, MapWrite, Transfer,
+//                Mint
+//   TAG_FD + n   one end of a pipe it holds the other end of, for each fd
+//
+// It starts the program under `TAG_SYSTEM`, waits for its death and prints it:
+//
+//   SOS spawner: exited N
+//   SOS spawner: faulted cause=Trap class=0x24      (a hardware fault: the
+//                                                    death's cause, and the
+//                                                    exception class of its
+//                                                    trap cause)
+//
+// A run of the program is one line, and the case's transcript is those lines
+// in run order and `SOS spawner: done`.
+
+import sos.{System, Process, Memory, Pool, Waiter, SosStatus, SystemRight, PoolRight,
+            MemoryRight, MapAccess, ProcessDeath, QuotaKind, DeathCause, PipeInlet, PipeOutlet,
+            BootHandle}
+import procproto.{BlockBuilder, RecordHeader, RECORD_HEADER_BYTES,
+                  FdKind, TAG_SYSTEM, TAG_RECORD, TAG_POOL, fd_tag, write_header,
+                  read_record}
+import spawnconfig.{RUNS, args, envs, extras, fill, fd_numbers, fd_kinds, fd_paths}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+static KEY_DEATH: UInt = 39
+
+/// The record the program is given: the fixed fields of a first process of a
+/// session, as `procd` gives the first program it runs.
+static PID: Int = 1
+static UMASK: UInt32 = 0o022
+static CLOCK_OFFSET: Int64 = 1_700_000_000_000_000_000
+
+/// What the program's System sibling may do.
+static CHILD_SYSTEM: UInt32 = (SystemRight.ProcessSelf | SystemRight.ClockGet
+                               | SystemRight.Random | SystemRight.Transfer)
+
+/// What its sibling of the pool may do.
+static CHILD_POOL: UInt32 = (PoolRight.Allocate | PoolRight.Map | PoolRight.MapWrite
+                             | PoolRight.Transfer | PoolRight.Mint)
+
+/// The first tag of the connections nothing names: past every fd tag.
+static TAG_EXTRA: UInt = 400
+
+static PAGE: Int = 4096
+
+/// Room for the strings of argv and envp beyond the filler, taken at once.
+static ARG_SLACK: Int = 256
+
+/// The program's quota rows.
+static QUOTA_MEMORY: UInt16 = 8
+static QUOTA_MAPPING: UInt16 = 8
+static QUOTA_HANDLE: UInt16 = 32
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS spawner: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS spawner: refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    print("SOS spawner: done")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+/// The case's boot set, in its row order: the program's image blob, its
+/// destination, and the RAM pool.
+func run(system: &System, proc: &Process) unsafe -> Result<Void, SosStatus> {
+    var image_row = try proc.boot_handle_next()
+    var dest_row = try proc.boot_handle_next()
+    var pool_row = try proc.boot_handle_next()
+    guard let image = image_row.take_memory() else { return SosStatus.BadImage }
+    guard let dest = dest_row.take_memory() else { return SosStatus.BadImage }
+    guard let pool = pool_row.take_pool() else { return SosStatus.BadImage }
+    var run = 0
+    while run < RUNS {
+        try launch(&system, &proc, &image, &dest, &pool, run)
+        run = run + 1
+    }
+    return
+}
+
+/// One run of the program: build it, give it its handles, start it and print
+/// how it ended.
+func launch(system: &System, proc: &Process, image: &Memory, dest: &Memory, pool: &Pool,
+            run: Int) unsafe -> Result<Void, SosStatus> {
+    let child = try system.process_create(image: &image, memory: &dest)
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+
+    // The quota rows a POSIX process is given: the record, the guard page, the
+    // stack and what it maps of its own; the handles of its start-up and its
+    // fds.
+    try child.quota_set(kind: QuotaKind.Memory, limit: QUOTA_MEMORY)
+    try child.quota_set(kind: QuotaKind.Mapping, limit: QUOTA_MAPPING)
+    try child.quota_set(kind: QuotaKind.Handle, limit: QUOTA_HANDLE)
+
+    let record = try make_record(&proc, &pool, run)
+    try give_memory(&child, move record, TAG_RECORD, MemoryRight.Map as UInt32)
+    let sibling = try pool.mint(rights: CHILD_POOL)
+    try give_pool(&child, move sibling, TAG_POOL)
+    let boot = try system.mint(rights: CHILD_SYSTEM)
+    try give_system(&child, move boot, TAG_SYSTEM)
+
+    // Each fd is a connection whose far end this process holds until the run
+    // is over.
+    var kept = Vector<PipeOutlet>()
+    let numbers = fd_numbers(run)
+    var i = 0
+    while i < numbers.len() {
+        let (inlet, outlet) = try proc.pipe_create()
+        try give_inlet(&child, move inlet, fd_tag(numbers[i]))
+        try! kept.push(move outlet)
+        i = i + 1
+    }
+
+    // Connections under tags the table does not name, which the program has
+    // to release with its boot set.
+    var spare = 0
+    while spare < extras(run) {
+        let (inlet, outlet) = try proc.pipe_create()
+        try give_inlet(&child, move inlet, TAG_EXTRA + (spare as UInt))
+        try! kept.push(move outlet)
+        spare = spare + 1
+    }
+
+    try child.start(boot_tag: TAG_SYSTEM)
+    let wake = try waiter.wait()
+    let _ = move wake
+    let death = try child.death()
+    show(&death)
+    return
+}
+
+
+/// The record for run `run`, in a Memory from `pool`: the header, then the
+/// spawn block, which `procproto`'s `BlockBuilder` writes. It is held to the
+/// reader before it is given.
+func make_record(proc: &Process, pool: &Pool, run: Int) unsafe -> Result<Memory, SosStatus> {
+    let argv = args(run)
+    let envp = envs(run)
+    let numbers = fd_numbers(run)
+    let kinds = fd_kinds(run)
+    let paths = fd_paths(run)
+    let filler = fill(run)
+
+    var block = try BlockBuilder(cwd: "/") catch { return SosStatus.NoMemory }
+    try block.reserve_args(filler + ARG_SLACK) catch { return SosStatus.NoMemory }
+    var i = 0
+    while i < argv.len() {
+        try block.arg(argv[i]) catch { return SosStatus.NoMemory }
+        i = i + 1
+    }
+    if filler > 0 {
+        try block.arg_filled(filler, 0x78) catch { return SosStatus.NoMemory }
+    }
+    i = 0
+    while i < envp.len() {
+        try block.env(envp[i]) catch { return SosStatus.NoMemory }
+        i = i + 1
+    }
+    i = 0
+    while i < numbers.len() {
+        try block.fd(numbers[i], kinds[i], paths[i]) catch { return SosStatus.NoMemory }
+        i = i + 1
+    }
+    let block_len = block.len()
+    let total = page_up(RECORD_HEADER_BYTES + block_len)
+
+    let memory = try pool.allocate(len: total as UInt)
+    let mapping = try proc.map(&memory, (MapAccess.Read as UInt32) | (MapAccess.Write as UInt32))
+    let base = try mapping.base()
+    let header = RecordHeader(flags: 0, pid: PID, ppid: 0, pgid: PID, sid: PID, umask: UMASK,
+                              block_len: block_len, blocked: 0, ignored: 0, pending: 0,
+                              timer_left: 0, timer_interval: 0, clock_offset: CLOCK_OFFSET)
+    borrow var bytes = (base as UnsafePointer<UInt8>)[0..total] {
+        try write_header(&header, &var bytes) catch {
+            print("SOS spawner: the record's header is refused")
+            return SosStatus.Unknown
+        }
+        try block.write_into(&var bytes[RECORD_HEADER_BYTES..total]) catch {
+            print("SOS spawner: the block does not fit its record")
+            return SosStatus.Unknown
+        }
+    }
+    borrow let held = (base as UnsafePointer<UInt8>)[0..total] {
+        try read_record(&held) catch {
+            print("SOS spawner: the record is refused by the reader")
+            return SosStatus.Unknown
+        }
+    }
+    try mapping.unmap()
+    return move memory
+}
+
+/// `len` rounded up to whole pages.
+func page_up(len: Int) -> Int {
+    ((len + PAGE - 1) / PAGE) * PAGE
+}
+
+/// How the run ended, in a line.
+func show(death: &ProcessDeath) {
+    match death.cause {
+        case Exited -> print("SOS spawner: exited {}", death.status & 0xFFFF),
+        case Trap -> print("SOS spawner: faulted cause=Trap class={}",
+                           hex((death.trap_cause >> 26) & 0x3F)),
+        case Fault -> print("SOS spawner: faulted cause=Fault status={}", death.status),
+        case Panic -> print("SOS spawner: faulted cause=Panic status={}", death.status),
+        case Killed -> print("SOS spawner: killed status={}", death.status),
+        case LockOwner -> print("SOS spawner: faulted cause=LockOwner status={}", death.status),
+    }
+}
+
+/// `v` as `0x` and its hex digits, lowercase, no leading zeros.
+func hex(v: UInt64) -> String {
+    var out = StringBuilder()
+    try! out.append("0x")
+    var started = false
+    var n = 15
+    while n >= 0 {
+        let d = ((v >> ((n * 4) as UInt64)) & 0xF) as Int
+        if d != 0 || started || n == 0 {
+            started = true
+            let c = if d < 10 { 0x30 + d } else { 0x57 + d }
+            try! out.append(Byte(c as UInt8))
+        }
+        n = n - 1
+    }
+    out.build()
+}
+
+func give_memory(child: &Process, memory: Memory, tag: UInt, keep: UInt32) -> Result<Void, SosStatus> {
+    try child.give(memory: move memory, tag: tag, keep: keep) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_pool(child: &Process, pool: Pool, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(pool: move pool, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_system(child: &Process, system: System, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(system: move system, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_inlet(child: &Process, inlet: PipeInlet, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(inlet: move inlet, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}

@@ -193,10 +193,21 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # flags in FPSR, builtins/ the patched tree it compiles,
                    # overlay/ the rounding and flag raising the patches
                    # share; VENDOR.toml and upstream.sha256 are its pin),
-                   # rt/ (`sosposix`, the backend; so far the generated table
-                   # of Linux system call numbers) and tests/ (C programs of
-                   # its cases: musl-smoke, binary128 with the vectors
-                   # `tools/binary128_vectors.py` writes)
+                   # rt/ (`sosposix`, the backend, hosted with no `sos`
+                   # dependency: core/ (the process's POSIX state, the
+                   # start-up that builds it from a spawn record, `finish`,
+                   # `exit`), cabi/ (the C convention's errors), linux/ (the
+                   # generated table of Linux system call numbers, the
+                   # decoder `__sos_syscall`) and the C that goes with each
+                   # (glue/, linux/start.c); posix.ld is the link script of a
+                   # POSIX image), port/ (`posixport`, the core on the kernel:
+                   # `_start`, which makes the process's stack from the spawn
+                   # record, and the core's calls into the kernel) and tests/
+                   # (C programs of its cases: musl-smoke, binary128 with the
+                   # vectors `tools/binary128_vectors.py` writes, start; and
+                   # spawner/, the test root that launches one POSIX program
+                   # with a spawn record, its arguments and fds the build
+                   # input `spawnconfig`)
 root/              # the stock root: it launches an image's processes as
                    # the plan the image builder writes for the image
                    # (`imageplan`) says; bootplan/ holds the plan's types.

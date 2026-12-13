@@ -209,6 +209,11 @@ extension BlockView {
             if kind == FdKind.Directory && (path_len == 0 || bytes[pos + FD_RECORD_BYTES] != 0x2F) {
                 return BlockError.BadPath(number)
             }
+            var at = 0
+            while at < path_len {
+                if bytes[pos + FD_RECORD_BYTES + at] == 0 { return BlockError.BadPath(number) }
+                at = at + 1
+            }
             pos = pos + FD_RECORD_BYTES + path_len
             i = i + 1
         }
@@ -415,18 +420,67 @@ extension BlockBuilder {
         BLOCK_HEADER_BYTES + self.cwd.len() + 1 + self.fds.len()
     }
 
+    /// Room for `bytes` more of argv's and envp's strings, taken at once, so a
+    /// block of a known size is built without the growth's copies.
+    public func reserve_args(&var self, bytes: Int) -> Result<Void, AllocError> {
+        try self.args.reserve(bytes)
+        return
+    }
+
+    /// The bytes the block takes.
+    public func len(&self) -> Int {
+        let strings = self.args.len() + self.envs.len() + self.cwd.len() + 1
+        BLOCK_HEADER_BYTES + strings + self.fds.len()
+    }
+
+    /// Write the block into the front of `out`, which is `Truncated` if it is
+    /// shorter than `len()`. The layout is written here and nowhere else.
+    public func write_into(&self, out: &var [UInt8]) -> Result<Void, BlockError> {
+        if out.len() < self.len() { return BlockError.Truncated }
+        var at = 0
+        at = put_word(&var out, at, self.argc as UInt64)
+        at = put_word(&var out, at, self.envc as UInt64)
+        at = put_word(&var out, at, self.fd_count as UInt64)
+        at = put_word(&var out, at, self.cwd.len() as UInt64)
+        at = copy_in(&var out, at, &self.args)
+        at = copy_in(&var out, at, &self.envs)
+        at = copy_in(&var out, at, &self.cwd)
+        out[at] = 0
+        at = at + 1
+        at = copy_in(&var out, at, &self.fds)
+        return
+    }
+
     /// The block's bytes.
     public func finish(&self) -> Result<Vector<UInt8>, AllocError> {
         var out = Vector<UInt8>()
-        try push_u32(&var out, self.argc as UInt64)
-        try push_u32(&var out, self.envc as UInt64)
-        try push_u32(&var out, self.fd_count as UInt64)
-        try push_u32(&var out, self.cwd.len() as UInt64)
-        try out.append(&self.args)
-        try out.append(&self.envs)
-        try out.append(&self.cwd)
-        try out.push(0)
-        try out.append(&self.fds)
+        try out.reserve(self.len())
+        var i = 0
+        while i < self.len() {
+            try out.push(0)
+            i = i + 1
+        }
+        try! self.write_into(&var out)
         return move out
     }
+}
+
+func put_word(out: &var [UInt8], at: Int, value: UInt64) -> Int {
+    var i = 0
+    var v = value
+    while i < 4 {
+        out[at + i] = UInt8.from(truncating: v)
+        v = v >> 8
+        i = i + 1
+    }
+    at + 4
+}
+
+func copy_in(out: &var [UInt8], at: Int, from: &Vector<UInt8>) -> Int {
+    var i = 0
+    while i < from.len() {
+        out[at + i] = from[i]
+        i = i + 1
+    }
+    at + from.len()
 }
