@@ -862,7 +862,7 @@ Ops sent on a connection an `Open` made (an open file description):
 | op | carries | answers |
 |---|---|---|
 | `Lookup` | a plain name (no `/`, not `.` or `..`) as area 0, and the `Open` words | as `Open`, relative to this directory |
-| `Read` | length, and the buffer as one `Write` area, or two adjacent halves for more than 4 KiB; optionally an explicit offset (`pread`), which moves no shared offset; or, as a piece of a transfer, the transfer's token (below) | the count; the bytes written into the areas, or inline when the request lends none and they fit (about 120) |
+| `Read` | length, and the buffer as one `Write` area, or two adjacent halves for more than 4 KiB; optionally an explicit offset (`pread`), which moves no shared offset; or, as a piece of a transfer, the transfer's token (below) | the count; the bytes written into the areas, or inline when the request lends none and they fit (about 120); for a piece whose key names no transfer, `EINVAL` |
 | `Write` | the bytes inline, or as one or two `Read` areas; an explicit offset or a transfer's token, as for `Read` | the count; for a piece whose key names no transfer, `EINVAL` |
 | `Begin` | a direction, read or write; a total length; a token; for `pread` and `pwrite` an explicit start. Posted, its claim kept by the client | held open for the transfer's life and answered at its end: the count moved, or an errno. `EINVAL` from a server whose description is not a regular file, or for a key (the stamped pid and the token) already held on the description; `EBADF` for a direction the description was not opened for |
 | `Seek` | offset, whence | the new offset |
