@@ -1,8 +1,10 @@
-/* musl, built for SOS, run: `strlen`, `qsort`, `snprintf` of integers and
- * `strtol`, each checked against a value worked out by hand, with each result
- * printed through the raw console so a transcript says what was computed.
+/* musl, built for SOS, run: `strlen`, `qsort`, `snprintf` of integers,
+ * `strtol` and `long double` (`strtold`, arithmetic and `printf`, through the
+ * binary128 helpers of `posix/compiler-rt`), each checked against a value
+ * worked out by hand, with each result printed through the raw console so a
+ * transcript says what was computed.
  *
- * None of the four makes a system call or touches `errno` on these inputs, so
+ * None of them makes a system call or touches `errno` on these inputs, so
  * the program needs nothing of musl's start-up (no thread pointer, no
  * auxiliary vector) and nothing of a backend: it runs on the stub that
  * answers every syscall `-ENOSYS`.
@@ -99,6 +101,22 @@ int main(void)
 	check(strtol("777", NULL, 8) == 511, "strtol octal");
 	check(strtol("0x10", NULL, 0) == 16 && strtol("010", NULL, 0) == 8 &&
 	      strtol("10", NULL, 0) == 10, "strtol base 0");
+
+	/* long double, which is binary128 in software on aarch64: printf and
+	 * strtold go through the helpers of `posix/compiler-rt`, and their
+	 * answers are checked as the values they stand for. */
+	{
+		long double q = strtold("1.5", &rest);
+
+		check(q == 1.5L && *rest == '\0', "strtold");
+		check(q * q == 2.25L && q + q == 3.0L && q / 2 == 0.75L,
+		      "long double arithmetic");
+		snprintf(buf, sizeof buf, "%.3Lf %Lg", q * q + 0.25L, q * 1000);
+		line("long double ", buf);
+		check(strcmp(buf, "2.500 1500") == 0, "snprintf of long double");
+		check((int)(q * 10) == 15 && (long long)(-q * 100) == -150,
+		      "long double to integer");
+	}
 
 	sos_puts(failed ? "SOS musl: failed\n" : "SOS musl: done\n");
 	return failed ? 100 + failed : PASS_CODE;

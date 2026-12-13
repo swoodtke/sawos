@@ -1,0 +1,245 @@
+//! The compiler-rt commands: `pin`, `import` and `check` on the package of
+//! compiler-rt's binary128 builtins.
+//!
+//! The package holds `VENDOR.toml` (the pin: the release, the files taken from
+//! it and the patches, in the order they apply), `upstream.sha256` (the digest
+//! of each file taken), `upstream/` (the files, byte for byte, laid out as the
+//! release's `compiler-rt/lib/builtins` is, with the licence at its top),
+//! `patches/` and `builtins/`, which is `upstream/` with every patch applied:
+//! the tree the package compiles. `import` holds the release to the digests,
+//! replaces `upstream/` and writes `builtins/`; `check` holds `upstream/` to
+//! the digests and `builtins/` to what the patches make of it, so an edit of
+//! either is found by the file's name, and a patch whose context is no longer
+//! the file's is refused by its name.
+
+import toml.{TomlDoc, TomlTable}
+import vendor.failure.{VendorError}
+import vendor.musl.{contains}
+import vendor.pin.{Digests, digests_text, read_digests}
+import vendor.tool.{copy_file, files_under, is_directory, read_file, read_text, sha256_of,
+                    tool_stdout, write_text}
+import vendor.vendor.{same_digests, same_files}
+
+/// The file of the licence, which stays in `upstream/` and is no part of the
+/// compiled tree.
+func licence() -> String {
+    "LICENSE.TXT"
+}
+
+/// What `VENDOR.toml` says that the tool acts on.
+public struct CrtPin {
+    tag: String
+    /// The release's files the package takes, as paths from its top.
+    files: Vector<String>
+    /// The patch files, from the package's top, in the order they apply.
+    patches: Vector<String>
+}
+
+extension CrtPin: NoCopy {}
+
+/// The strings of the array `key` of `table`, in order.
+func strings(table: &TomlTable, key: String, file: String) -> Result<Vector<String>, VendorError> {
+    var out = Vector<String>()
+    if let list = table.array(key) {
+        var i = 0
+        while i < list.len() {
+            let one = try list.string(i) catch {
+                return VendorError(message: "{file}: {key} {i}: {error}")
+            }
+            try! out.push(one)
+            i = i + 1
+        }
+    } else {
+        return VendorError(message: "{file} has no `{key}` list")
+    }
+    return move out
+}
+
+/// The pin `VENDOR.toml` at `path` states.
+public func read_crt_pin(path: String) -> Result<CrtPin, VendorError> {
+    let doc = try TomlDoc.parse(try read_text(path)) catch {
+        return VendorError(message: "{path}: {error}")
+    }
+    borrow let root = doc.root() {
+        if let release = root.table("release") {
+            let tag = try release.string("tag") catch {
+                return VendorError(message: "{path}: {error}")
+            }
+            let files = try strings(&release, "files", path)
+            var patches = Vector<String>()
+            if let list = root.array("patch") {
+                var i = 0
+                while i < list.len() {
+                    if let entry = list.table(i) {
+                        let at = try entry.string("path") catch {
+                            return VendorError(message: "{path}: patch {i}: {error}")
+                        }
+                        let _ = try entry.string("reason") catch {
+                            return VendorError(message: "{path}: patch {i} ({at}) states no reason: {error}")
+                        }
+                        try! patches.push(at)
+                    } else {
+                        return VendorError(message: "{path}: `patch` is an array of tables: write each as [[patch]]")
+                    }
+                    i = i + 1
+                }
+            }
+            return CrtPin(tag: tag, files: move files, patches: move patches)
+        } else {
+            return VendorError(message: "{path} has no [release]")
+        }
+    }
+}
+
+/// `pin RELEASE PACKAGE`: writes `PACKAGE/upstream.sha256` from the unpacked
+/// release at `release`, the files `VENDOR.toml` lists. The release is taken
+/// to be the tag `VENDOR.toml` names: whoever fetched the files checks that.
+public func pin_crt(release: String, package: String) -> Result<Void, VendorError> {
+    let pin = try read_crt_pin("{package}/VENDOR.toml")
+    var names = pin.files.copy()
+    names.sort()
+    var paths = Vector<String>()
+    var i = 0
+    while i < names.len() {
+        let path = "{release}/{names.get(i) ?? ""}"
+        if not (is_file(path)) {
+            return VendorError(message: "{path} is not in the release: VENDOR.toml lists {names.get(i) ?? ""}")
+        }
+        try! paths.push(path)
+        i = i + 1
+    }
+    let hashes = try sha256_of(&paths)
+    try write_text("{package}/upstream.sha256", digests_text(&names, &hashes))
+    print("pinned {names.len()} files of compiler-rt {pin.tag}")
+    return
+}
+
+/// Whether `path` is a file that can be read.
+func is_file(path: String) -> Bool {
+    let _ = try read_file(path) catch {
+        return false
+    }
+    true
+}
+
+/// Makes `into` the patched tree: each file of `upstream` but the licence,
+/// then each patch of `pin` applied in order with no fuzz and no offset
+/// tolerance beyond `patch`'s own line shift, which a refusal reports by the
+/// patch's name. A patch already applied is refused (`-N`), and `patch` never
+/// asks a question (`-t`), which would stop a run that has a terminal.
+func make_builtins(package: String, pin: &CrtPin, into: String) -> Result<Void, VendorError> {
+    let names = try files_under("{package}/upstream")
+    var i = 0
+    while i < names.len() {
+        let name = names.get(i) ?? ""
+        i = i + 1
+        if not name.equals(licence()) {
+            try copy_file("{package}/upstream/{name}", "{into}/{name}")
+        }
+    }
+    // `patch` runs in the tree it patches, so the patches are named by
+    // absolute paths.
+    var where_is: Vector<String> = ["sh", "-c", "cd \"$0\" && pwd", package]
+    let here = (try tool_stdout(&where_is)).trim()
+    i = 0
+    while i < pin.patches.len() {
+        let patch = pin.patches.get(i) ?? ""
+        i = i + 1
+        var argv: Vector<String> = ["patch", "-p1", "-F", "0", "-N", "-t", "--no-backup-if-mismatch", "-s", "-d", into,
+                                   "-i", "{here}/{patch}"]
+        let _ = try tool_stdout(&argv) catch {
+            return VendorError(message: "{patch} does not apply to the files it patches: {error.message}")
+        }
+    }
+    return
+}
+
+/// `import RELEASE PACKAGE`: holds the unpacked release to the digests,
+/// replaces the package's `upstream/` with its files and writes `builtins/`.
+public func import_crt(release: String, package: String) -> Result<Void, VendorError> {
+    let pin = try read_crt_pin("{package}/VENDOR.toml")
+    let pinned = try read_digests("{package}/upstream.sha256")
+    var names = pin.files.copy()
+    names.sort()
+    try same_files(&names, &pinned, "VENDOR.toml")
+    var paths = Vector<String>()
+    var i = 0
+    while i < names.len() {
+        let path = "{release}/{names.get(i) ?? ""}"
+        if not (is_file(path)) {
+            return VendorError(message: "{path} is not in the release: VENDOR.toml lists {names.get(i) ?? ""}")
+        }
+        try! paths.push(path)
+        i = i + 1
+    }
+    try same_digests(&names, &paths, &pinned)
+    var clear: Vector<String> = ["rm", "-rf", "{package}/upstream", "{package}/builtins"]
+    let _ = try tool_stdout(&clear)
+    i = 0
+    while i < names.len() {
+        let name = names.get(i) ?? ""
+        try copy_file("{release}/{name}", "{package}/upstream/{name}")
+        i = i + 1
+    }
+    try make_builtins(package, &pin, "{package}/builtins")
+    print("imported {names.len()} files of compiler-rt {pin.tag}, with {pin.patches.len()} patches")
+    return
+}
+
+/// `check PACKAGE`: holds `upstream/` to the digests and `builtins/` to what
+/// the patches make of it.
+public func check_crt(package: String) -> Result<Void, VendorError> {
+    let pin = try read_crt_pin("{package}/VENDOR.toml")
+    let pinned = try read_digests("{package}/upstream.sha256")
+    var found = try files_under("{package}/upstream")
+    try same_files(&found, &pinned, "the package")
+    var paths = Vector<String>()
+    var i = 0
+    while i < found.len() {
+        try! paths.push("{package}/upstream/{found.get(i) ?? ""}")
+        i = i + 1
+    }
+    try same_digests(&found, &paths, &pinned)
+    var listed = pin.files.copy()
+    listed.sort()
+    try same_files(&listed, &pinned, "VENDOR.toml")
+
+    var made: Vector<String> = ["mktemp", "-d"]
+    let scratch = (try tool_stdout(&made)).trim()
+    let result = compare_builtins(package, &pin, scratch)
+    var remove: Vector<String> = ["rm", "-rf", scratch]
+    let _ = try tool_stdout(&remove)
+    try result
+    print("compiler-rt {pin.tag}: {found.len()} files as pinned, {pin.patches.len()} patches, builtins/ as they make it")
+    return
+}
+
+/// Builds the patched tree in `scratch` and holds `builtins/` to it: the same
+/// files, with the same bytes.
+func compare_builtins(package: String, pin: &CrtPin, scratch: String) -> Result<Void, VendorError> {
+    try make_builtins(package, &pin, scratch)
+    let want = try files_under(scratch)
+    let have = try files_under("{package}/builtins")
+    var i = 0
+    while i < want.len() {
+        let name = want.get(i) ?? ""
+        i = i + 1
+        if not contains(&have, name) {
+            return VendorError(message: "{package}/builtins/{name} is missing: the patches make it")
+        }
+        let text = try read_text("{scratch}/{name}")
+        let there = try read_text("{package}/builtins/{name}")
+        if not text.equals(there) {
+            return VendorError(message: "{package}/builtins/{name} is not what the patches make of upstream/{name}: re-run the import, and do not edit the file")
+        }
+    }
+    i = 0
+    while i < have.len() {
+        let name = have.get(i) ?? ""
+        i = i + 1
+        if not contains(&want, name) {
+            return VendorError(message: "{package}/builtins/{name} is no file the patches make")
+        }
+    }
+    return
+}

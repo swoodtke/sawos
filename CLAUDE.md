@@ -181,9 +181,17 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # musl/ (musl vendored as a Blade package: upstream/ the
                    # release's subset byte for byte, generated/, the overlay
                    # sos/; VENDOR.toml and upstream.sha256 are its pin, its
-                   # README says how it is taken and linked), rt/ (`sosposix`,
-                   # the backend; so far the generated table of Linux system
-                   # call numbers) and tests/ (C programs of its cases)
+                   # README says how it is taken and linked), compiler-rt/
+                   # (the 24 binary128 helpers aarch64's `long double` needs,
+                   # from compiler-rt's builtins: upstream/ byte for byte,
+                   # patches/ that make each round by FPCR and raise IEEE's
+                   # flags in FPSR, builtins/ the patched tree it compiles,
+                   # overlay/ the rounding and flag raising the patches
+                   # share; VENDOR.toml and upstream.sha256 are its pin),
+                   # rt/ (`sosposix`, the backend; so far the generated table
+                   # of Linux system call numbers) and tests/ (C programs of
+                   # its cases: musl-smoke, binary128 with the vectors
+                   # `tools/binary128_vectors.py` writes)
 root/              # the stock root: it launches an image's processes as
                    # the plan the image builder writes for the image
                    # (`imageplan`) says; bootplan/ holds the plan's types.
@@ -210,7 +218,9 @@ tools/             # sos_runner.py (the harness: packages, cases, QEMU, every
 tools/vendor/      # the re-import tool for vendored C, a hosted Saw package:
                    # `vendor musl pin|import|check` holds a release or the
                    # vendored tree to the pin and writes what is generated
-                   # from it; hosted tests in tests/
+                   # from it; `vendor compilerrt pin|import|check` does so
+                   # for compiler-rt and applies its patches with the host's
+                   # `patch`, no fuzz; hosted tests in tests/
 tools/netpeer/     # the network peer a `net` case boots beside QEMU: a hosted
                    # Saw package that answers the guest's frames over a
                    # loopback stream (ARP, ICMP echo, the scripts of
@@ -367,7 +377,18 @@ unless `sosrt.wipe.wipe` holds `store volatile`, which no test of a buffer's
 value can tell from a plain store. It also runs `vendor musl check`
 (`_check_vendored_musl`), which holds the vendored musl to its pin and each
 generated file to what the import writes, and a copy with one vendored file
-edited must be refused by name. Per profile it writes
+edited must be refused by name. `_check_vendored_compilerrt` does the same
+for compiler-rt (`vendor compilerrt check`: upstream/ to its digests, builtins/
+to what the patches make, with an edited upstream file, an edited patched file
+and a patch whose context is not the file's each refused by name),
+`_check_signal_reaches_children` holds that a TERM sent to the runner's process
+group ends the commands `_run` started (a `sleep` under a driver in a session
+of its own, watched with `pgrep`; a runner whose commands start in sessions of
+their own must fail it, `_check_signal_reaches_children_red`), and
+`_check_binary128_vectors` holds the vector file of `posix/tests/binary128` to
+what `tools/binary128_vectors.py` writes. The `binary128` case runs the helpers
+in each rounding mode against those vectors, and each `binary128_mutant_*` case
+takes one patch or overlay rule out and must be red. Per profile it writes
 a profile description (JSON) and calls `sosimage native`, then `sosimage board`
 on the profile's `hal/<profile>/board.toml`,
 then `sosimage package` once for

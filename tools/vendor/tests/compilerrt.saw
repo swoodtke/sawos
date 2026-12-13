@@ -1,0 +1,137 @@
+// The compiler-rt commands, end to end, on a release and a package made here:
+// the pin, the import with a patch, the check, and each way a release, a
+// package or a patch can differ from what the pin and the patches say, which
+// the tool refuses naming the file. The test runs in the package's directory,
+// two below the tree's top.
+
+import vendor.compilerrt.{check_crt, import_crt, pin_crt}
+import vendor.failure.{VendorError}
+import vendor.tool.{read_text, tool_stdout, write_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// What a command refused with, or "" when it succeeded.
+func said(r: Result<Void, VendorError>) -> String {
+    match r {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func ran(argv: Vector<String>) {
+    let _ = try! tool_stdout(&argv)
+}
+
+func put(path: String, text: String) {
+    try! write_text(path, text)
+}
+
+/// A release of a licence and two sources, at `dir`.
+func make_release(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/LICENSE.TXT", "terms\n")
+    put("{dir}/addtf3.c", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
+    put("{dir}/aarch64/fp_mode.c", "mode\n")
+}
+
+/// A package at `dir` that takes the three files of the release and patches
+/// the first.
+func make_package(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/VENDOR.toml", "[release]\nname = \"fake\"\ntag = \"v1\"\nfiles = [\"LICENSE.TXT\", \"addtf3.c\", \"aarch64/fp_mode.c\"]\n\n[[patch]]\npath = \"patches/0001.patch\"\nreason = \"changes the fourth line\"\n")
+    put("{dir}/patches/0001.patch", "--- a/addtf3.c\n+++ b/addtf3.c\n@@ -2,5 +2,5 @@\n two\n three\n-four\n+FOUR\n five\n six\n")
+}
+
+func main() {
+    let top = "../../.build/vendor-tests/compilerrt"
+    ran(["rm", "-rf", top])
+    let release = "{top}/release"
+    let package = "{top}/package"
+    make_release(release)
+    make_package(package)
+
+    // The pin, then the import: the files are copied, the patch applied, the
+    // licence kept out of the compiled tree, and the check agrees.
+    check(said(pin_crt(release, package)).is_empty(), "the pin")
+    let digests = try! read_text("{package}/upstream.sha256")
+    check(digests.contains("  LICENSE.TXT\n") && digests.contains("  aarch64/fp_mode.c\n") && digests.contains("  addtf3.c\n"), "the pin lists the files: {digests}")
+    let imported = said(import_crt(release, package))
+    check(imported.is_empty(), "the import: {imported}")
+    check((try! read_text("{package}/upstream/addtf3.c")).equals("one\ntwo\nthree\nfour\nfive\nsix\nseven\n"), "upstream is byte for byte")
+    check((try! read_text("{package}/builtins/addtf3.c")).equals("one\ntwo\nthree\nFOUR\nfive\nsix\nseven\n"), "the patch is applied to builtins")
+    check((try! read_text("{package}/builtins/aarch64/fp_mode.c")).equals("mode\n"), "a file no patch names is copied")
+    let clean = said(check_crt(package))
+    check(clean.is_empty(), "the check agrees with the import: {clean}")
+
+    // A second import leaves nothing of an earlier one.
+    put("{package}/builtins/stale.c", "stale\n")
+    check(said(import_crt(release, package)).is_empty(), "a second import")
+    check(said(check_crt(package)).is_empty(), "leaves what the check agrees with")
+
+    // The release that is not the pinned one, each way, refused by file.
+    put("{release}/addtf3.c", "one\ntwo\nthree\nfour\nfive\nsix\nseven!\n")
+    let changed = said(import_crt(release, package))
+    check(changed.contains("release/addtf3.c") && changed.contains("not the file the pin names"), "a changed file: {changed}")
+    put("{release}/addtf3.c", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
+    ran(["rm", "{release}/aarch64/fp_mode.c"])
+    let gone = said(import_crt(release, package))
+    check(gone.contains("release/aarch64/fp_mode.c") && gone.contains("is not in the release"), "a file the release lost: {gone}")
+    put("{release}/aarch64/fp_mode.c", "mode\n")
+    check(said(import_crt(release, package)).is_empty(), "the release restored imports again")
+
+    // The package that is not what the import wrote, each way.
+    put("{package}/upstream/addtf3.c", "one\ntwo\nthree\nfour\nfive\nsix\nseven?\n")
+    let edited = said(check_crt(package))
+    check(edited.contains("package/upstream/addtf3.c") && edited.contains("not the file the pin names"), "an upstream file edited: {edited}")
+    put("{package}/upstream/addtf3.c", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
+
+    put("{package}/upstream/extra.c", "extra\n")
+    let extra = said(check_crt(package))
+    check(extra.contains("extra.c") && extra.contains("upstream.sha256 does not list it"), "a file added: {extra}")
+    ran(["rm", "{package}/upstream/extra.c"])
+
+    put("{package}/builtins/addtf3.c", "one\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\n")
+    let patched = said(check_crt(package))
+    check(patched.contains("package/builtins/addtf3.c") && patched.contains("not what the patches make"), "a patched file edited: {patched}")
+    check(said(import_crt(release, package)).is_empty(), "the import writes it back")
+
+    put("{package}/builtins/new.c", "new\n")
+    let added = said(check_crt(package))
+    check(added.contains("builtins/new.c") && added.contains("no file the patches make"), "a patched file added: {added}")
+    ran(["rm", "{package}/builtins/new.c"])
+
+    ran(["rm", "{package}/builtins/aarch64/fp_mode.c"])
+    let lost = said(check_crt(package))
+    check(lost.contains("builtins/aarch64/fp_mode.c") && lost.contains("is missing"), "a patched file removed: {lost}")
+    check(said(import_crt(release, package)).is_empty(), "the import writes it back")
+
+    // A patch whose context is not the file's is refused by its name, by the
+    // check and by the import alike, and one that is not listed is not applied.
+    put("{package}/patches/0001.patch", "--- a/addtf3.c\n+++ b/addtf3.c\n@@ -2,5 +2,5 @@\n two\n three\n-FOUR\n+four\n five\n six\n")
+    let context = said(check_crt(package))
+    check(context.contains("patches/0001.patch") && context.contains("does not apply"), "a patch that does not apply: {context}")
+    let again = said(import_crt(release, package))
+    check(again.contains("patches/0001.patch") && again.contains("does not apply"), "the import refuses it too: {again}")
+
+    // The files VENDOR.toml lists are the files the digests are for.
+    put("{package}/patches/0001.patch", "--- a/addtf3.c\n+++ b/addtf3.c\n@@ -2,5 +2,5 @@\n two\n three\n-four\n+FOUR\n five\n six\n")
+    check(said(import_crt(release, package)).is_empty(), "the patch restored imports again")
+    let manifest = try! read_text("{package}/VENDOR.toml")
+    put("{package}/VENDOR.toml", manifest.replace("\"aarch64/fp_mode.c\"", "\"aarch64/fp_mode.c\", \"other.c\""))
+    let listed = said(check_crt(package))
+    check(listed.contains("other.c") && listed.contains("upstream.sha256 does not list it"), "a file only VENDOR.toml lists: {listed}")
+    put("{package}/VENDOR.toml", manifest)
+
+    // A pin that is not a pin.
+    put("{package}/VENDOR.toml", "[release]\ntag = \"v1\"\nfiles = [\"addtf3.c\"]\n\n[[patch]]\npath = \"patches/0001.patch\"\n")
+    let reasonless = said(check_crt(package))
+    check(reasonless.contains("states no reason"), "a patch with no reason: {reasonless}")
+    put("{package}/VENDOR.toml", "[other]\n")
+    let none = said(check_crt(package))
+    check(none.contains("has no [release]"), "no release: {none}")
+}

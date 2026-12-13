@@ -34,7 +34,8 @@ directories of its own manifest, in this order (`tests/musl-smoke` in
 The package's C is compiled for the program's target, and with the floating
 point registers off unless the program's manifest turns them on, which musl
 needs (`target-features = "+fp-armv8,+neon"`). `long double` is binary128 in
-software, and the helpers it calls are the program's to supply.
+software, and the helpers it calls are `posix/compiler-rt`'s: a program that
+links musl takes that package as a dependency too.
 
 musl's compiled C is linked as objects, whole, until Blade archives a package's
 C; `Saw.toml` says where the one line goes that changes that.

@@ -91,6 +91,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1508,6 +1509,16 @@ C_CHILD_PKG = os.path.join(TESTS_DIR, "c-child")
 # it does `c-child`, and reads its exit back.
 POSIX_DIR = os.path.join(REPO_ROOT, "posix")
 MUSL_SMOKE_PKG = os.path.join(POSIX_DIR, "tests", "musl-smoke")
+
+# The binary128 helpers (`posix/compiler-rt`) under a C program that holds
+# each to the answers `tools/binary128_vectors.py` worked out
+# (`posix/tests/binary128`): one line for each group of rows.
+BINARY128_PKG = os.path.join(POSIX_DIR, "tests", "binary128")
+BINARY128_GROUPS = ["environment", "add", "sub", "mul", "div", "trunc_sf",
+                    "trunc_df", "ext_sf", "ext_df", "fix_si", "fix_di",
+                    "fixu_si", "float_si", "float_di", "floatu_si", "cmp",
+                    "mulsc3", "muldc3", "multc3"]
+BINARY128_LINES = [f"SOS binary128: {g}: ok\n" for g in BINARY128_GROUPS]
 
 # A dying process disowns the shared objects charged to it. Each case has one
 # child image beside a pool and a device window: `child-disown` plays both the
@@ -19424,9 +19435,34 @@ TEST_CASES = [
                        "SOS musl: snprintf -42|42|beef|    7|7    |00007|"
                        "1234567890123",
                        "SOS musl: strtol -1234 rest=abc",
+                       "SOS musl: long double 2.500 1500",
                        "SOS musl: done",
                        "SOS chello: woke status=65591",
                        "SOS chello: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The binary128 helpers (`posix/compiler-rt`, compiler-rt's builtins
+        # with the patches that make them round by FPCR and raise IEEE's
+        # flags in FPSR), each called in each rounding mode with the answers
+        # and flags `tools/binary128_vectors.py` worked out
+        # (`posix/tests/binary128`). The status is `Exited` << 16 | 55, which
+        # the program returns only when every group held; a group that did
+        # not prints each mismatch it found (the first few) and `failed`.
+        #
+        # arm64 alone: the helpers are built for aarch64 only.
+        "name": "binary128",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": C_HELLO_PKG,
+        "children": [BINARY128_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       "SOS chello: started"]
+                      + BINARY128_LINES
+                      + ["SOS binary128: done",
+                         "SOS chello: woke status=65591",
+                         "SOS chello: done"],
         "expect_clean_exit": True,
     },
     {
@@ -24228,6 +24264,109 @@ def _ns_mutants(cases):
 TEST_CASES += _ns_mutants(TEST_CASES)
 
 
+def _binary128_mutants(cases):
+    """The binary128 helpers' tests, each held to a copy of the package with
+    one slip (a `("package", ...)` row of `mutate`), red when the group of
+    rows that covers the slip fails:
+
+    - `binary128_mutant_WHOLE`: a patched source of `posix/compiler-rt` put
+      back as the release has it, so the helper it patches is as released;
+      one for each source a patch changes.
+    - the other rows each take back one thing a patch or the overlay does:
+      a zero sum's sign, a division's correction by the remainder, its
+      DivideByZero, an integer conversion's Inexact, an ordered comparison's
+      Invalid, a flag the raising leaves out, the largest finite number an
+      overflow answers in a directed mode, the tininess rule (after rounding in place of before) and a rounding
+      direction.
+    """
+    base = {c["name"]: c for c in cases}["binary128"]
+    crt = os.path.join(POSIX_DIR, "compiler-rt")
+    package = "posix/compiler-rt"
+
+    def read(*parts):
+        with open(os.path.join(crt, *parts)) as f:
+            return f.read()
+
+    def ok(group):
+        return f"SOS binary128: {group}: ok\\n"
+
+    out = []
+
+    def whole(source, group):
+        out.append(dict(
+            base, name="binary128_mutant_whole_" + source.split(".")[0],
+            expect_red=True, red_by=[ok(group)],
+            mutate=[("package", package, f"builtins/{source}",
+                     read("builtins", source), read("upstream", source))]))
+
+    def edit(name, rel, old, new, group):
+        out.append(dict(base, name=f"binary128_mutant_{name}",
+                        expect_red=True, red_by=[ok(group)],
+                        mutate=[("package", package, rel, old, new)]))
+
+    # One for each source a patch changes (the first patch's two headers
+    # only declare and include, and the others are held through the overlay).
+    whole("fp_add_impl.inc", "add")
+    whole("fp_mul_impl.inc", "mul")
+    whole("fp_div_impl.inc", "div")
+    whole("fp_trunc_impl.inc", "trunc_sf")
+    whole("fp_extend_impl.inc", "ext_sf")
+    whole("fp_fixint_impl.inc", "fix_si")
+    whole("fp_fixuint_impl.inc", "fixu_si")
+    whole("comparetf2.c", "cmp")
+
+    edit("zero_sum", "builtins/fp_add_impl.inc",
+         "    if (aSignificand == 0)\n"
+         "      return fromRep(__fe_getround() == CRT_FE_DOWNWARD ? signBit : 0);",
+         "    if (aSignificand == 0)\n      return fromRep(0);", "add")
+    edit("div_remainder", "builtins/fp_div_impl.inc",
+         "    quotient_UQ1++;\n", "", "div")
+    edit("div_by_zero", "builtins/fp_div_impl.inc",
+         "      __fe_raise(CRT_FE_DIVBYZERO);\n", "", "div")
+    edit("div_half", "builtins/fp_div_impl.inc",
+         "remainder << 1 < bSignificand ? 1 : signBit | 1",
+         "remainder << 1 < bSignificand ? 1 : 1", "div")
+    edit("mul_invalid", "builtins/fp_mul_impl.inc",
+         "      // infinity * zero = NaN\n      else {\n"
+         "        __fe_raise(CRT_FE_INVALID);\n",
+         "      // infinity * zero = NaN\n      else {\n", "mul")
+    edit("narrow_snan", "builtins/fp_trunc_impl.inc",
+         "      if (!(srcSigFrac & srcQNaN))\n        __fe_raise(CRT_FE_INVALID);\n",
+         "", "trunc_sf")
+    edit("extend_quiet", "builtins/fp_extend_impl.inc",
+         "      dstSigFrac |= DST_REP_C(1) << (dstSigFracBits - 1);\n", "",
+         "ext_sf")
+    edit("fix_inexact", "builtins/fp_fixint_impl.inc",
+         "  if (inexact)\n    __fe_raise(CRT_FE_INEXACT);\n", "", "fix_si")
+    edit("fix_range", "builtins/fp_fixuint_impl.inc",
+         "  if (negative) {\n    __fe_raise(CRT_FE_INVALID);\n    return 0;\n  }\n",
+         "  if (negative)\n    return 0;\n", "fixu_si")
+    edit("compare_ordered", "builtins/comparetf2.c",
+         "  if (ordered ? (aAbs > infRep || bAbs > infRep)",
+         "  if (ordered ? false", "cmp")
+    edit("raise_dividebyzero", "overlay/fp_raise.c",
+         "(CRT_FE_INVALID | CRT_FE_DIVBYZERO | CRT_FE_OVERFLOW | CRT_FE_UNDERFLOW |",
+         "(CRT_FE_INVALID | CRT_FE_OVERFLOW | CRT_FE_UNDERFLOW |",
+         "environment")
+    edit("round_up", "overlay/fp_ieee.h",
+         "    return !sign && lo != 0;", "    return lo != 0;", "add")
+    edit("overflow_zero", "overlay/fp_ieee.h",
+         "  default:\n    return max;\n  }\n}", "  default:\n    return inf;\n  }\n}",
+         "add")
+    edit("tiny_after_rounding", "overlay/fp_ieee.h",
+         "    tiny = true;\n",
+         "    tiny = !(e == 0 && hi == (implicit << 1) - 1 &&\n"
+         "             crt_round_up(mode, sign, 1, lo));\n", "mul")
+    edit("sticky_lost", "overlay/fp_ieee.h",
+         "      lo = (hi << (128 - shift)) | (lo >> shift) | (lost != 0);",
+         "      lo = (hi << (128 - shift)) | (lo >> shift);\n      (void)lost;",
+         "add")
+    return out
+
+
+TEST_CASES += _binary128_mutants(TEST_CASES)
+
+
 def _dczid_mutants(cases):
     """`dczid`'s check, held to a kernel with one slip (`native_mutate`, the
     HAL's `boot.S`), red when the case sees it, on the emulated core and under
@@ -24320,11 +24459,43 @@ class ToolError(Exception):
     pass
 
 
-def _run(cmd, **kw):
-    """Run a build command, raising ToolError with captured output on failure."""
+# How long one hosted package's or one hosted mutant's `blade test` may run
+# before it is ended as hung. Generous: it only has to tell a test that
+# finishes from one that never will.
+HOSTED_TEST_TIMEOUT_S = 900
+
+
+def _run_no_stdin(cmd, timeout=None, **kw):
+    """Runs `cmd` to completion with its standard input /dev/null, so a
+    program that asks a question of its terminal (`patch` does) reads the end
+    of the input instead of stopping the run, as a background job that reads
+    its terminal is stopped. The command stays in the runner's process group,
+    so a signal sent to the group reaches it. Past `timeout` seconds it is
+    killed and the command is a ToolError naming it. Answers the
+    CompletedProcess, output captured as text."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, **kw)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        # A grandchild may still hold the pipes: take what is there and go.
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        raise ToolError(f"{' '.join(cmd)} did not finish in {timeout}s and "
+                        f"was ended:\n{(out or '') + (err or '')}")
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def _run(cmd, timeout=None, **kw):
+    """Run a build command, raising ToolError with captured output on failure.
+    Its standard input is /dev/null (`_run_no_stdin`)."""
     if kw.get("env") is None:
         kw["env"] = _environ()
-    proc = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    proc = _run_no_stdin(cmd, timeout=timeout, **kw)
     if proc.returncode != 0:
         out = (proc.stdout or "") + (proc.stderr or "")
         raise ToolError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{out}")
@@ -26288,6 +26459,36 @@ HOSTED_MUTANTS = [
          new='if at < 0 || self.holds[i].seq > self.holds[at].seq { at = i }',
          test='mount_state',
          why='held lookups are not released in arrival order'),
+    dict(name='crt-patched-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/compilerrt.saw',
+         old='if not text.equals(there) {',
+         new='if false {',
+         test='compilerrt',
+         why='a patched file edited by hand is not found'),
+    dict(name='crt-patched-extra', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/compilerrt.saw',
+         old='if not contains(&want, name) {',
+         new='if false {',
+         test='compilerrt',
+         why='a file the patches do not make is allowed in builtins/'),
+    dict(name='crt-patch-reversed', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/compilerrt.saw',
+         old='"-F", "0", "-N", ',
+         new='"-F", "0", ',
+         test='compilerrt',
+         why='a patch whose change is already in the file, or reversed, is accepted'),
+    dict(name='crt-list-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/compilerrt.saw',
+         old='    try same_files(&listed, &pinned, "VENDOR.toml")\n',
+         new='',
+         test='compilerrt',
+         why='a file only VENDOR.toml lists passes the check'),
+    dict(name='crt-digest-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='if not have.equals(want) {',
+         new='if false {',
+         test='compilerrt',
+         why='an upstream file is not held to its digest'),
     dict(name='vendor-other-ports', package=os.path.join(REPO_ROOT, "tools", "vendor"),
          file='src/musl.saw',
          old='if has_directory(path, others.get(i) ?? "") {\n            return false\n        }',
@@ -27009,8 +27210,8 @@ def _check_hosted_mutant(blade_bin, mutant):
                 os.remove(os.path.join(tests, entry))
         env = _environ()
         env["SAWC"] = tc().sawc_env_value()
-        proc = subprocess.run([blade_bin, "test"], cwd=package, env=env,
-                              capture_output=True, text=True)
+        proc = _run_no_stdin([blade_bin, "test"], cwd=package, env=env,
+                             timeout=HOSTED_TEST_TIMEOUT_S)
         out = (proc.stdout or "") + (proc.stderr or "")
         if re.search(r"^ERROR\t", out, re.M):
             raise ToolError(f"hosted mutant {name} does not compile:\n{out}")
@@ -27053,7 +27254,8 @@ def _test_sosimage(blade_bin):
     detail = {}
     for package in [SOSIMAGE_DIR, *HOSTED_TESTS]:
         began = time.monotonic()
-        _run([blade_bin, "test"], cwd=package, env=env)
+        _run([blade_bin, "test"], cwd=package, env=env,
+             timeout=HOSTED_TEST_TIMEOUT_S)
         detail[os.path.relpath(package, REPO_ROOT)] = time.monotonic() - began
         if package == SOSIMAGE_DIR:
             _lap("image builder tests", detail)
@@ -27863,6 +28065,195 @@ def _check_vendored_musl(blade_bin):
             "not the file the pin names" not in said:
         raise ToolError("`vendor musl check` did not refuse a vendored file "
                         f"that was edited ({victim}): {proc.returncode}, {said}")
+
+
+COMPILERRT_DIR = os.path.join(POSIX_DIR, "compiler-rt")
+BINARY128_VECTORS = os.path.join(BINARY128_PKG, "vectors.inc")
+
+
+def _check_vendored_compilerrt(blade_bin):
+    """Hold the vendored compiler-rt to its pin: `vendor compilerrt check`
+    finds every file of `upstream/` as `upstream.sha256` states it and
+    `builtins/` as the patches make it from them. Then a copy of the package
+    with one slip must be refused, naming the file: an upstream file edited,
+    a patched one edited, and a patch whose context is not the file's.
+    """
+    import shutil
+    import tempfile
+
+    env = _environ()
+    env["SAWC"] = tc().sawc_env_value()
+    _run([blade_bin, "build", "--force"], cwd=VENDOR_DIR, env=env)
+    vendor = os.path.join(VENDOR_DIR, ".build", "host", "vendor")
+    if not os.path.exists(vendor):
+        raise ToolError(f"blade built the vendor tool and left no {vendor}")
+    _run([vendor, "compilerrt", "check", COMPILERRT_DIR])
+
+    def refused(rel, edit, text, what):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = os.path.join(tmp, "compiler-rt")
+            shutil.copytree(COMPILERRT_DIR, copy)
+            with open(os.path.join(copy, rel)) as f:
+                body = f.read()
+            with open(os.path.join(copy, rel), "w") as f:
+                f.write(edit(body))
+            proc = subprocess.run([vendor, "compilerrt", "check", copy],
+                                  capture_output=True, text=True,
+                                  env=_environ())
+        said = proc.stdout + proc.stderr
+        if proc.returncode == 0 or rel not in said or text not in said:
+            raise ToolError("`vendor compilerrt check` did not refuse "
+                            f"{what} ({rel}): {proc.returncode}, {said}")
+
+    refused("upstream/fp_lib.h", lambda body: body + "/* edited */\n",
+            "not the file the pin names", "an upstream file edited")
+    refused("builtins/fp_lib.h", lambda body: body + "/* edited */\n",
+            "not what the patches make", "a patched file edited")
+    refused("patches/0003-mul.patch",
+            lambda body: body.replace(
+                "     const rep_t bAbs = toRep(b) & absMask;",
+                "     const rep_t bAbs = toRep(b) & absMask; ", 1),
+            "does not apply", "a patch whose context is not the file's")
+
+
+def _differs(have, want):
+    return have != want
+
+
+def _check_binary128_vectors():
+    """Hold the vector file of `posix/tests/binary128` to what
+    `tools/binary128_vectors.py` writes, and that the comparison sees one
+    changed character."""
+    import binary128_vectors as gen
+
+    want = gen.render(gen.make_rows())
+    with open(BINARY128_VECTORS) as f:
+        have = f.read()
+    if _differs(have, want):
+        raise ToolError(f"{BINARY128_VECTORS} is not what "
+                        "tools/binary128_vectors.py writes: run it, and do "
+                        "not edit the file")
+    at = len(have) // 2
+    changed = have[:at] + ("a" if have[at] != "a" else "b") + have[at + 1:]
+    if not _differs(changed, want):
+        raise ToolError("the vector file check does not see a changed "
+                        "character")
+
+
+def _descendants(root):
+    """The processes below `root`, by parent, as (pid, command) pairs, read
+    with `pgrep`."""
+    found = []
+    todo = [root]
+    while todo:
+        out = subprocess.run(["pgrep", "-l", "-f", "-P", str(todo.pop())],
+                             capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            pid, _, cmd = line.strip().partition(" ")
+            if pid.isdigit():
+                found.append((int(pid), cmd))
+                todo.append(int(pid))
+    return found
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _check_signal_reaches_children(runner=None):
+    """Hold that a signal sent to the runner's process group ends the commands
+    it runs, as a Ctrl-C at `make sos-test` or the gate's stop does: a child
+    that left the group would go on running unowned, outside the suite lock,
+    and write into `.build/` while the next run began.
+
+    A process of its own imports the runner and has `_run` run `sleep`, in a
+    session of its own (this check's harness, not `_run`); the check waits
+    until the `sleep` exists, notes every process below the process, sends
+    SIGTERM to its process group, and requires that none of them is left
+    within a bound. A command that lived a few seconds only would be gone
+    in the bound whatever the signal did, which is why `sleep` is long.
+    `runner` is the script to import: the runner itself, or for the check's
+    red case a copy whose `_run_no_stdin` starts each command in a session of
+    its own, which must fail it. Needs `pgrep`.
+    """
+    import signal
+
+    runner = runner or os.path.abspath(__file__)
+    module = os.path.splitext(os.path.basename(runner))[0]
+    code = (f"import sys; sys.path.insert(0, {os.path.dirname(runner)!r}); "
+            f"import {module}; {module}._run(['sleep', '600'])")
+    proc = subprocess.Popen([sys.executable, "-c", code],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True, env=_environ())
+    below = []
+    try:
+        deadline = time.monotonic() + 60
+        while True:
+            below = _descendants(proc.pid)
+            if any(cmd.startswith("sleep ") for _, cmd in below):
+                break
+            if proc.poll() is not None or time.monotonic() > deadline:
+                raise ToolError("the signal check never saw the runner's "
+                                "`sleep` child")
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=60)
+        deadline = time.monotonic() + 10
+        while (any(_alive(pid) for pid, _ in below)
+               and time.monotonic() < deadline):
+            time.sleep(0.1)
+        left = [(pid, cmd) for pid, cmd in below if _alive(pid)]
+        if left:
+            raise ToolError("a signal to the runner's process group left its "
+                            "commands running: "
+                            + "; ".join(f"{pid} {cmd[:80]}"
+                                        for pid, cmd in left))
+    finally:
+        # Whatever the check found, none of it stays.
+        for pid, _ in below:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def _check_signal_reaches_children_red():
+    """The check's red case: the runner with each command started in a
+    session of its own must fail `_check_signal_reaches_children`."""
+    with open(os.path.abspath(__file__)) as f:
+        text = f.read()
+    old = ("                            stdout=subprocess.PIPE, "
+           "stderr=subprocess.PIPE,\n"
+           "                            text=True, **kw)\n")
+    if text.count(old) != 1:
+        raise ToolError("the signal check's red case does not find "
+                        "`_run_no_stdin`'s Popen")
+    mutant = os.path.join(REPO_ROOT, "tools", "sos_runner_session_mutant.py")
+    with open(mutant, "w") as f:
+        f.write(text.replace(old, old.replace("text=True, **kw)",
+                                              "text=True, "
+                                              "start_new_session=True, "
+                                              "**kw)")))
+    try:
+        try:
+            _check_signal_reaches_children(mutant)
+        except ToolError as e:
+            if "left its commands running" not in str(e):
+                raise
+            return
+        raise ToolError("the signal check passed a runner whose commands "
+                        "start in sessions of their own")
+    finally:
+        os.remove(mutant)
 
 
 def _check_seed_refusal():
@@ -41921,6 +42312,10 @@ def main():
                     _test_hosted_mutants(blade_bin)
                     _check_wipe_volatile()
                     _check_vendored_musl(blade_bin)
+                    _check_vendored_compilerrt(blade_bin)
+                    _check_binary128_vectors()
+                    _check_signal_reaches_children()
+                    _check_signal_reaches_children_red()
                     _check_seed_refusal()
                     _check_case_timeout()
                     _check_timing_unwritable()

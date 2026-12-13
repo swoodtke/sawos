@@ -1,0 +1,135 @@
+--- a/fp_trunc_impl.inc
++++ b/fp_trunc_impl.inc
+@@ -36,6 +36,7 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#include "fp_ieee.h"
+ #include "fp_trunc.h"
+ 
+ // The destination type may use a usual IEEE-754 interchange format or Intel
+@@ -49,16 +50,11 @@
+   const int srcExpBias = srcInfExp >> 1;
+ 
+   const src_rep_t srcMinNormal = SRC_REP_C(1) << srcSigFracBits;
+-  const src_rep_t roundMask =
+-      (SRC_REP_C(1) << (srcSigFracBits - dstSigFracBits)) - 1;
+-  const src_rep_t halfway = SRC_REP_C(1)
+-                            << (srcSigFracBits - dstSigFracBits - 1);
+   const src_rep_t srcQNaN = SRC_REP_C(1) << (srcSigFracBits - 1);
+   const src_rep_t srcNaNCode = srcQNaN - 1;
+ 
+   const int dstInfExp = (1 << dstExpBits) - 1;
+   const int dstExpBias = dstInfExp >> 1;
+-  const int overflowExponent = srcExpBias + dstInfExp - dstExpBias;
+ 
+   const dst_rep_t dstQNaN = DST_REP_C(1) << (dstSigFracBits - 1);
+   const dst_rep_t dstNaNCode = dstQNaN - 1;
+@@ -82,74 +78,42 @@
+     return dstFromRep(construct_dst_rep(dstSign, dstExp, dstSigFrac));
+   }
+ 
+-  const int dstExpCandidate = ((int)srcExp - srcExpBias) + dstExpBias;
+-  if (dstExpCandidate >= 1 && dstExpCandidate < dstInfExp) {
+-    // The exponent of a is within the range of normal numbers in the
+-    // destination format. We can convert by simply right-shifting with
+-    // rounding and adjusting the exponent.
+-    dstExp = dstExpCandidate;
+-    dstSigFrac = (dst_rep_t)(srcSigFrac >> sigFracTailBits);
+-
+-    const src_rep_t roundBits = srcSigFrac & roundMask;
+-    // Round to nearest.
+-    if (roundBits > halfway)
+-      dstSigFrac++;
+-    // Tie to even.
+-    else if (roundBits == halfway)
+-      dstSigFrac += dstSigFrac & 1;
+-
+-    // Rounding has changed the exponent.
+-    if (dstSigFrac >= (DST_REP_C(1) << dstSigFracBits)) {
+-      dstExp += 1;
+-      dstSigFrac ^= (DST_REP_C(1) << dstSigFracBits);
+-    }
+-  } else if (srcExp == srcInfExp && srcSigFrac) {
+-    // a is NaN.
+-    // Conjure the result by beginning with infinity, setting the qNaN
+-    // bit and inserting the (truncated) trailing NaN field.
++  if (srcExp == srcInfExp) {
+     dstExp = dstInfExp;
+-    dstSigFrac = dstQNaN;
+-    dstSigFrac |= ((srcSigFrac & srcNaNCode) >> sigFracTailBits) & dstNaNCode;
+-  } else if ((int)srcExp >= overflowExponent) {
+-    dstExp = dstInfExp;
+-    dstSigFrac = 0;
+-  } else {
+-    // a underflows on conversion to the destination type or is an exact
+-    // zero.  The result may be a denormal or zero.  Extract the exponent
+-    // to get the shift amount for the denormalization.
+-    src_rep_t significand = srcSigFrac;
+-    int shift = srcExpBias - dstExpBias - srcExp;
+-
+-    if (srcExp) {
+-      // Set the implicit integer bit if the source is a normal number.
+-      significand |= srcMinNormal;
+-      shift += 1;
+-    }
+-
+-    // Right shift by the denormalization amount with sticky.
+-    if (shift > srcSigFracBits) {
+-      dstExp = 0;
+-      dstSigFrac = 0;
++    if (srcSigFrac) {
++      // a is NaN, and a signaling one is invalid.
++      // Conjure the result by beginning with infinity, setting the qNaN
++      // bit and inserting the (truncated) trailing NaN field.
++      if (!(srcSigFrac & srcQNaN))
++        __fe_raise(CRT_FE_INVALID);
++      dstSigFrac = dstQNaN;
++      dstSigFrac |= ((srcSigFrac & srcNaNCode) >> sigFracTailBits) & dstNaNCode;
+     } else {
+-      dstExp = 0;
+-      const bool sticky = shift && ((significand << (srcBits - shift)) != 0);
+-      src_rep_t denormalizedSignificand = significand >> shift | sticky;
+-      dstSigFrac = denormalizedSignificand >> sigFracTailBits;
+-      const src_rep_t roundBits = denormalizedSignificand & roundMask;
+-      // Round to nearest
+-      if (roundBits > halfway)
+-        dstSigFrac++;
+-      // Ties to even
+-      else if (roundBits == halfway)
+-        dstSigFrac += dstSigFrac & 1;
+-
+-      // Rounding has changed the exponent.
+-      if (dstSigFrac >= (DST_REP_C(1) << dstSigFracBits)) {
+-        dstExp += 1;
+-        dstSigFrac ^= (DST_REP_C(1) << dstSigFracBits);
+-      }
++      dstSigFrac = 0;
+     }
++    return dstFromRep(construct_dst_rep(dstSign, dstExp, dstSigFrac));
+   }
++  if (srcExp == 0 && srcSigFrac == 0) {
++    // a is zero.
++    return dstFromRep(construct_dst_rep(dstSign, 0, 0));
++  }
+ 
+-  return dstFromRep(construct_dst_rep(dstSign, dstExp, dstSigFrac));
++  // a is finite and not zero. Normalize its significand, so that its leading
++  // one is at bit srcSigFracBits (a denormal's exponent field is 1 less for
++  // each place it moves), and round the bits below the destination's last
++  // place as the environment says.
++  src_rep_t significand = srcSigFrac;
++  int exponent = srcExp ? (int)srcExp : 1;
++  if (srcExp)
++    significand |= srcMinNormal;
++  while (!(significand & srcMinNormal)) {
++    significand <<= 1;
++    exponent -= 1;
++  }
++  exponent += dstExpBias - srcExpBias;
++  const crt_u128 whole = (crt_u128)(significand >> sigFracTailBits);
++  const crt_u128 below = (crt_u128)significand << (128 - sigFracTailBits);
++  return dstFromRep((dst_rep_t)crt_round_pack(dstSign != 0, exponent, whole,
++                                              below, dstSigFracBits,
++                                              dstExpBits));
+ }
