@@ -1,0 +1,300 @@
+// The server of the area profile (spec §2.1), for `area-profile-client`.
+//
+// It holds `AREA_LEN` bytes of data and answers each request the client makes
+// (`areaprofkit`'s `REQ_*`) by giving the client that data in the way the
+// request names: by an area, through the window both map, or in a reply's
+// body. The timed requests have it read the clock around one op over an area
+// the client lends, or around a loop of byte stores in its own memory, and
+// answer the time. The first request carries the window, which it maps.
+//
+// It serves until the client's last request has been answered and the client
+// has ended, so the client is the first of the two to end.
+//
+// It works at the C altitude because the area ops are words this program lays
+// out, and the typed tier has no spelling for them.
+
+import sos.{System, ClockType, ALL_RIGHTS, PIPE_MSG_HANDLES,
+            sos_system_process_self, sos_system_clock_get,
+            sos_process_boot_handle_next, sos_process_exit,
+            sos_process_waiter_create, sos_waiter_add, sos_waiter_wait,
+            sos_pipe_outlet_take, sos_pipe_request_reply,
+            sos_pipe_request_read_area, sos_pipe_request_write_area,
+            sos_memory_map}
+import areaprofkit.{TAG_PEER, REQ_SETUP, REQ_AREA, REQ_WINDOW, REQ_BODY,
+                    REQ_BULK, REQ_OP_WRITE, REQ_OP_READ, REQ_STRIDE, REQ_QUIT,
+                    AREA_LEN, ANSWER_LEN, BODY_HEADER, BODY_DATA, EXIT_TAKEN,
+                    REC_WORDS, pattern, now, take_body_offset, take_handle,
+                    byte_at, copy_words, copy_bytes}
+
+extern "C" {
+    func sos_syscall3(handle: UInt, op: UInt, arg0: UInt, arg1: UInt, arg2: UInt,
+                      value_out: UnsafePointer<UInt>) -> UInt
+}
+
+static STATUS_OK: UInt = 0
+static STATUS_PEER_CLOSED: UInt = 9
+static STATUS_WOULD_BLOCK: UInt = 10
+
+/// What `serve` answers for the request that ends the requests.
+static SERVED_QUIT: UInt = 1000
+
+/// How this process ends when a step before the requests is refused, and when
+/// a request is not one it knows.
+static EXIT_SETUP: UInt = 97
+static EXIT_REQUEST: UInt = 98
+
+static MAP_READ: UInt = 1
+static MAP_WRITE: UInt = 2
+
+/// `MappingOp.Base`.
+static MAPPING_BASE: UInt = 1
+
+/// A send record's words: body address, length, then the handle words.
+static SEND_WORDS: Int = 2 + PIPE_MSG_HANDLES
+
+static KEY_OUTLET: UInt = 1
+
+/// The bytes of data, and the room past them that the body chunks and an odd
+/// address run into: in doublewords, so the buffer is word aligned.
+static DATA_WORDS: Int = 1024 + 32
+
+/// What the launcher gave.
+unsafe static var PROC: UInt = 0
+unsafe static var CLOCK: UInt = 0
+unsafe static var OUTLET: UInt = 0
+unsafe static var WAITER: UInt = 0
+
+/// Where the window is mapped, once the client has sent it.
+unsafe static var WINDOW: UInt = 0
+unsafe static var MAPPING_WINDOW: UInt = 0
+
+/// The data, the records and the value an op answers.
+unsafe static var DATA: [UInt64; DATA_WORDS] = [0; DATA_WORDS]
+unsafe static var TAKE: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var WAIT: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var REPLY: [UInt; SEND_WORDS] = [0; SEND_WORDS]
+unsafe static var ANSWER: [UInt64; 1] = [0; 1]
+unsafe static var BODY: [UInt64; 16] = [0; 16]
+unsafe static var VALUE: UInt = 0
+
+func word_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+func data_at() unsafe -> UInt {
+    ((&var DATA) as UnsafePointer<UInt64>) as UInt
+}
+
+/// The next record of the boot set, in `rec`.
+func next_record(proc: UInt, rec: &var [UInt; 3]) unsafe -> UInt {
+    sos_process_boot_handle_next(proc, (&var rec) as UnsafePointer<UInt>,
+                                 3 * word_bytes())
+}
+
+/// Take every record of the boot set and keep what each tag names.
+func drain(proc: UInt) unsafe {
+    var rec: [UInt; 3] = [0; 3]
+    while next_record(proc, &var rec) == STATUS_OK {
+        if rec[0] == TAG_PEER {
+            OUTLET = rec[2]
+        }
+    }
+}
+
+/// Where mapping `mapping` landed in this process.
+func base_of(mapping: UInt) unsafe -> UInt {
+    var at: UInt = 0
+    if sos_syscall3(mapping, MAPPING_BASE, 0, 0, 0,
+                    (&var at) as UnsafePointer<UInt>) != STATUS_OK {
+        return 0
+    }
+    at
+}
+
+/// The data the client checks, in `DATA`.
+func fill_data() unsafe {
+    var i: UInt = 0
+    let at = data_at()
+    while i < ((DATA_WORDS as UInt) * 8) {
+        UnsafeMemory<UInt8, Normal>(at + i).write(pattern(i))
+        i = i + 1
+    }
+}
+
+/// Reply to `request` with `len` bytes at `body`.
+func reply(request: UInt, body: UInt, len: UInt) unsafe -> UInt {
+    var i: Int = 0
+    while i < SEND_WORDS {
+        REPLY[i] = 0
+        i = i + 1
+    }
+    REPLY[0] = body
+    REPLY[1] = len
+    sos_pipe_request_reply(request, (&var REPLY) as UnsafePointer<UInt>,
+                           (SEND_WORDS as UInt) * word_bytes())
+}
+
+/// `WriteArea`: copy `len` bytes at `src` into area `area` of `request`, from
+/// its start.
+func wr(request: UInt, area: Int, src: UInt, len: UInt) unsafe -> UInt {
+    VALUE = UInt.max
+    sos_pipe_request_write_area(request, area, 0, src as UnsafePointer<UInt8>,
+                                len, (&var VALUE) as UnsafePointer<UInt>)
+}
+
+/// `ReadArea`: the other way, from area `area` into `dst`.
+func rd(request: UInt, area: Int, dst: UInt, len: UInt) unsafe -> UInt {
+    VALUE = UInt.max
+    sos_pipe_request_read_area(request, area, 0, dst as UnsafePointer<UInt8>,
+                               len, (&var VALUE) as UnsafePointer<UInt>)
+}
+
+/// Answer `request` with the time `ns` in an eight-byte body.
+func answer(request: UInt, ns: UInt64) unsafe -> UInt {
+    ANSWER[0] = ns
+    reply(request, ((&var ANSWER) as UnsafePointer<UInt64>) as UInt, ANSWER_LEN)
+}
+
+/// Serve the request the take record holds. The answer is the status of the
+/// reply, `SERVED_QUIT` for the request that ends the requests, or a code
+/// this process ends with.
+func serve() unsafe -> UInt {
+    let request = TAKE[0]
+    let off = take_body_offset()
+    let kind = byte_at(&TAKE, off)
+    let arg = byte_at(&TAKE, off + 1) as UInt
+    let data = data_at()
+    if kind == REQ_SETUP {
+        if sos_memory_map(take_handle(&TAKE), PROC, MAP_READ | MAP_WRITE, 0,
+                          (&var MAPPING_WINDOW) as UnsafePointer<UInt>) != STATUS_OK {
+            return EXIT_SETUP
+        }
+        WINDOW = base_of(MAPPING_WINDOW)
+        if WINDOW == 0 {
+            return EXIT_SETUP
+        }
+        return reply(request, data, 0)
+    }
+    if kind == REQ_AREA {
+        if wr(request, 0, data, AREA_LEN) != STATUS_OK {
+            return EXIT_REQUEST
+        }
+        return reply(request, data, 0)
+    }
+    if kind == REQ_BULK {
+        if wr(request, 0, data, AREA_LEN) != STATUS_OK ||
+           wr(request, 1, data, AREA_LEN) != STATUS_OK {
+            return EXIT_REQUEST
+        }
+        return reply(request, data, 0)
+    }
+    if kind == REQ_WINDOW {
+        copy_words(WINDOW, data, AREA_LEN)
+        return reply(request, data, 0)
+    }
+    if kind == REQ_BODY {
+        // The header names the chunk; the rest of the body is its data.
+        let body = ((&var BODY) as UnsafePointer<UInt64>) as UInt
+        UnsafeMemory<UInt8, Normal>(body).write(arg as UInt8)
+        copy_bytes(body + (BODY_HEADER as UInt), data + arg * (BODY_DATA as UInt),
+                   BODY_DATA as UInt)
+        return reply(request, body, (BODY_HEADER + BODY_DATA) as UInt)
+    }
+    if kind == REQ_OP_WRITE {
+        let began = now(CLOCK)
+        let status = wr(request, 0, data + arg, AREA_LEN)
+        let ended = now(CLOCK)
+        if status != STATUS_OK {
+            return EXIT_REQUEST
+        }
+        return answer(request, ended - began)
+    }
+    if kind == REQ_OP_READ {
+        let began = now(CLOCK)
+        let status = rd(request, 0, data + arg, AREA_LEN)
+        let ended = now(CLOCK)
+        if status != STATUS_OK {
+            return EXIT_REQUEST
+        }
+        return answer(request, ended - began)
+    }
+    if kind == REQ_STRIDE {
+        // A stride of byte stores, the way `long_zero` makes them.
+        let began = now(CLOCK)
+        var i: UInt = 0
+        while i < AREA_LEN {
+            UnsafeMemory<UInt8, Normal>(data + i).write(0)
+            i = i + 1
+        }
+        let ended = now(CLOCK)
+        return answer(request, ended - began)
+    }
+    if kind == REQ_QUIT {
+        let _ = reply(request, data, 0)
+        return SERVED_QUIT
+    }
+    EXIT_REQUEST
+}
+
+/// Wait for the outlet and take what is there: the status of the take.
+func next_request() unsafe -> UInt {
+    if sos_waiter_wait(WAITER, (&var WAIT) as UnsafePointer<UInt>,
+                       (REC_WORDS as UInt) * word_bytes()) != STATUS_OK {
+        return EXIT_SETUP
+    }
+    var i: Int = 0
+    while i < REC_WORDS {
+        TAKE[i] = 0
+        i = i + 1
+    }
+    sos_pipe_outlet_take(OUTLET, (&var TAKE) as UnsafePointer<UInt>,
+                         (REC_WORDS as UInt) * word_bytes())
+}
+
+/// Serve requests until the one that ends them, then wait for the client's
+/// end, and answer the code this process ends with.
+func loop_requests() unsafe -> UInt {
+    var quit = false
+    while true {
+        let taken = next_request()
+        if taken == STATUS_WOULD_BLOCK {
+            continue
+        }
+        if quit {
+            if taken == STATUS_PEER_CLOSED {
+                return EXIT_TAKEN
+            }
+            return EXIT_REQUEST
+        }
+        if taken != STATUS_OK {
+            return EXIT_SETUP
+        }
+        let done = serve()
+        if done == SERVED_QUIT {
+            quit = true
+        } else if done != STATUS_OK {
+            return EXIT_REQUEST
+        }
+    }
+    EXIT_SETUP
+}
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    var proc: UInt = 0
+    if sos_system_process_self(boot_handle, ALL_RIGHTS as UInt,
+                               (&var proc) as UnsafePointer<UInt>) != STATUS_OK {
+        return
+    }
+    PROC = proc
+    drain(proc)
+    var code = EXIT_SETUP
+    if sos_system_clock_get(boot_handle, ClockType.Monotonic as UInt,
+                            (&var CLOCK) as UnsafePointer<UInt>) == STATUS_OK &&
+       sos_process_waiter_create(proc, (&var WAITER) as UnsafePointer<UInt>) == STATUS_OK &&
+       sos_waiter_add(WAITER, OUTLET, KEY_OUTLET, 0) == STATUS_OK {
+        fill_data()
+        code = loop_requests()
+    }
+    let _ = sos_process_exit(proc, code)
+}

@@ -1,0 +1,145 @@
+//! What the area profile's programs share.
+//!
+//! The client asks the server for the same 4 KiB of data three ways, for a
+//! larger read in requests of two areas, and for one op over each kind of
+//! memory the board has; the request's first body byte says which. The
+//! programs read the kernel's monotonic clock around what they measure, so a
+//! figure is nanoseconds on a board and, where the emulator counts
+//! instructions, instructions.
+
+import sos.{sos_clock_now, PIPE_MSG_HANDLES, PIPE_MSG_AREAS}
+
+/// The tags the declarations (`process.toml`) give the connection and the
+/// pool the client allocates from.
+public static TAG_PEER: UInt = 2
+public static TAG_POOL: UInt = 3
+
+/// The requests: the first byte of a request's body.
+///
+/// `REQ_SETUP` carries the window, a Memory the client allocated, for the
+/// server to map. `REQ_AREA` and `REQ_BULK` lend `Write` areas the server
+/// fills, one and two of `AREA_LEN` bytes; `REQ_WINDOW` has the server fill
+/// the shared window;
+/// `REQ_BODY` asks for chunk number `body[1]` of the data in a reply body.
+/// `REQ_OP_WRITE` and `REQ_OP_READ` have the server time one op over the area
+/// the request lends, at `body[1]` bytes into its own buffer, and answer the
+/// time in an eight-byte body. `REQ_STRIDE` has it time a byte-store loop of
+/// `AREA_LEN` bytes of its own memory.
+public static REQ_AREA: UInt8 = 1
+public static REQ_WINDOW: UInt8 = 2
+public static REQ_BODY: UInt8 = 3
+public static REQ_BULK: UInt8 = 4
+public static REQ_OP_WRITE: UInt8 = 5
+public static REQ_OP_READ: UInt8 = 6
+public static REQ_STRIDE: UInt8 = 7
+public static REQ_QUIT: UInt8 = 8
+public static REQ_SETUP: UInt8 = 9
+
+/// Bytes of an area and of the data one read asks for.
+public static AREA_LEN: UInt = 4096
+
+/// Bytes of a request's body, and of a timed answer's.
+public static REQUEST_LEN: UInt = 8
+public static ANSWER_LEN: UInt = 8
+
+/// The data a reply body carries when the data goes in bodies: a header, then
+/// the rest of the body. `BODY_CHUNKS` replies carry `AREA_LEN` bytes.
+public static BODY_HEADER: Int = 8
+public static BODY_DATA: Int = 120
+public static BODY_CHUNKS: Int = 35
+
+/// Samples of each way, and of each bulk read.
+public static SAMPLES: Int = 37
+public static BULK_SAMPLES: Int = 9
+
+/// How this process ends when every check of its part held.
+public static EXIT_TAKEN: UInt = 7
+
+/// Words in the buffers the kernel writes a record into: more than any record
+/// it writes.
+public static REC_WORDS: Int = 64
+
+/// The byte `index` of the data the server holds, which the client checks.
+public func pattern(index: UInt) -> UInt8 {
+    ((index * 7 + 1) & 0xFF) as UInt8
+}
+
+/// The monotonic clock's reading, in nanoseconds.
+public func now(clock: UInt) unsafe -> UInt64 {
+    var rec: [UInt64; 1] = [0; 1]
+    let _ = sos_clock_now(clock, (&var rec) as UnsafePointer<UInt64>, 8)
+    rec[0]
+}
+
+func align_up(n: Int, to: Int) -> Int {
+    ((n + to - 1) / to) * to
+}
+
+/// Where a delivered message record's body starts: the packed meta padded to a
+/// word, the handle and area words, then the sender's pid on a doubleword.
+public func msg_body_offset() -> Int {
+    let word = sizeof<UInt>()
+    let meta = align_up(1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS, word)
+    let words = meta + (PIPE_MSG_HANDLES + PIPE_MSG_AREAS) * word
+    align_up(words, 8) + 8
+}
+
+/// Where a take record's body starts: its request doubleword, then the message.
+public func take_body_offset() -> Int {
+    msg_body_offset() + 8
+}
+
+/// The first handle word of a take record: the packed meta, which begins 8
+/// bytes in, padded to a word, then the handle words.
+public func take_handle(rec: &[UInt; REC_WORDS]) -> UInt {
+    let word = sizeof<UInt>()
+    rec[align_up(8 + 1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS, word) / word]
+}
+
+/// Byte `off` of `rec`, the words a record is read as.
+public func byte_at(rec: &[UInt; REC_WORDS], off: Int) -> UInt8 {
+    let word = sizeof<UInt>()
+    ((rec[off / word] >> (((off % word) * 8) as UInt)) & 0xFF) as UInt8
+}
+
+/// Copy `len` bytes, a multiple of a word, from `src` to `dst`, both word
+/// aligned, a word at a time: the copy a program makes between a window and
+/// its own buffer.
+public func copy_words(dst: UInt, src: UInt, len: UInt) unsafe {
+    let step = sizeof<UInt>() as UInt
+    var i: UInt = 0
+    while i < len {
+        UnsafeMemory<UInt, Normal>(dst + i).write(UnsafeMemory<UInt, Normal>(src + i).read())
+        i = i + step
+    }
+}
+
+/// Copy `len` bytes from `src` to `dst`, a byte at a time.
+public func copy_bytes(dst: UInt, src: UInt, len: UInt) unsafe {
+    var i: UInt = 0
+    while i < len {
+        UnsafeMemory<UInt8, Normal>(dst + i).write(UnsafeMemory<UInt8, Normal>(src + i).read())
+        i = i + 1
+    }
+}
+
+/// Whether the `n` bytes at `at` hold the data the server holds.
+public func check_data(at: UInt, n: UInt) unsafe -> Bool {
+    var i: UInt = 0
+    while i < n {
+        if UnsafeMemory<UInt8, Normal>(at + i).read() != pattern(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Set `n` bytes at `at` to `value`.
+public func fill_byte(at: UInt, n: UInt, value: UInt8) unsafe {
+    var i: UInt = 0
+    while i < n {
+        UnsafeMemory<UInt8, Normal>(at + i).write(value)
+        i = i + 1
+    }
+}

@@ -1,0 +1,497 @@
+// The client of the area profile (spec §2.1), for `area-profile-server`: it
+// asks the server for the same 4 KiB of data three ways and for one more read
+// of many requests, and prints what each cost as the program sees it.
+//
+//   area     one request lending a `Write` area of 4 KiB, which the server
+//            fills with one `WriteArea`
+//   window   one request, the server copying the data into the window both
+//            map and the client copying it out of it into its buffer
+//   bodies   `BODY_CHUNKS` requests, each answered with 120 bytes of data in
+//            its reply's body, which the client copies out
+//   bulk     memory allocated from its pool, as much as the pool holds of
+//            64 KiB, read by requests of two areas each
+//
+// The window and the memory the bulk read fills come from the pool the image
+// gives it, and the window goes to the server in the first request.
+//
+// Each sample is the time between two readings of the monotonic clock around
+// the way's whole trip, so it holds the readings' own cost, the same in every
+// way. Then the timed ops: the server reads the clock around one op over each
+// kind of memory (an area in the client's own memory, word-aligned and on the
+// byte path, each direction, and its read-only data when the build input
+// `areakinds` says the board has it), and around a stride of byte stores in
+// its own memory, the loop `long_zero` makes, which is the window the kernel's
+// latency bound is held to. The figures are the machine's: the clock follows
+// host time unless the emulator counts instructions, so nothing is asserted
+// of them, and the first data of each way is checked.
+//
+//   SOS areaprof: samples=N bulk=B
+//   SOS areaprof: NAME min=A med=B max=C
+//
+// It works at the C altitude because the send record that lends areas is
+// words this program lays out, which the typed tier has no spelling for.
+
+import areakinds.{RODATA_ROW}
+import sos.{System, ClockType, ALL_RIGHTS, PIPE_BODY_BYTES, PIPE_MSG_HANDLES,
+            PIPE_MSG_AREAS, sos_system_process_self, sos_system_clock_get,
+            sos_process_boot_handle_next, sos_process_exit, sos_memory_map,
+            sos_pool_allocate, sos_handle_mint, sos_pipe_inlet_call}
+import areaprofkit.{TAG_PEER, TAG_POOL, REQ_SETUP, REQ_AREA, REQ_WINDOW,
+                    REQ_BODY, REQ_BULK, REQ_OP_WRITE, REQ_OP_READ,
+                    REQ_STRIDE, REQ_QUIT, AREA_LEN, REQUEST_LEN, BODY_HEADER, BODY_DATA, BODY_CHUNKS, SAMPLES, BULK_SAMPLES,
+                    EXIT_TAKEN, REC_WORDS, now, msg_body_offset, byte_at,
+                    copy_words, copy_bytes, check_data, fill_byte}
+
+extern "C" {
+    func sos_syscall3(handle: UInt, op: UInt, arg0: UInt, arg1: UInt, arg2: UInt,
+                      value_out: UnsafePointer<UInt>) -> UInt
+}
+
+static STATUS_OK: UInt = 0
+
+/// How this process ends when a step before the requests is refused, when a
+/// request is, and when data it asked for did not arrive.
+static EXIT_SETUP: UInt = 97
+static EXIT_CALL: UInt = 98
+static EXIT_DATA: UInt = 20
+
+static MAP_READ: UInt = 1
+static MAP_WRITE: UInt = 2
+
+/// `MappingOp.Base`.
+static MAPPING_BASE: UInt = 1
+
+static ACCESS_READ: UInt = 1
+static ACCESS_WRITE: UInt = 2
+
+/// A send record's words: body address, length, then the handle words. The
+/// record that lends areas has `PIPE_MSG_AREAS` slots of three words after
+/// them: address, length, access.
+static SEND_WORDS: Int = 2 + PIPE_MSG_HANDLES
+static AREA_WORDS: Int = 3
+static AREAS_SEND_WORDS: Int = SEND_WORDS + AREA_WORDS * PIPE_MSG_AREAS
+
+/// The memory the client reads into in bulk, as much as the pool holds of
+/// the first, and the window both map.
+static BULK_LEN_FULL: UInt = 0x10000
+static BULK_LEN_SMALL: UInt = 0x4000
+static WINDOW_LEN: UInt = 0x1000
+
+/// The bytes of the area the single reads fill, and the room past them an odd
+/// address runs into: in doublewords, so the buffer is word aligned.
+static BUF_WORDS: Int = 512 + 16
+
+/// Bytes of the read-only data a row measures an op over.
+static RODATA_LEN: Int = 4096
+
+/// The data one bulk request carries: two areas.
+static BULK_REQUEST_LEN: UInt = 2 * AREA_LEN
+
+/// What the launcher gave.
+unsafe static var PROC: UInt = 0
+unsafe static var CLOCK: UInt = 0
+unsafe static var HANDLE_POOL: UInt = 0
+unsafe static var INLET: UInt = 0
+
+/// Where the memory the launcher gave is mapped.
+unsafe static var BULK: UInt = 0
+unsafe static var BULK_LEN: UInt = 0
+unsafe static var WINDOW: UInt = 0
+unsafe static var MAPPING_BULK: UInt = 0
+unsafe static var MAPPING_WINDOW: UInt = 0
+
+/// The buffer the single reads fill, with the room an odd address needs: in
+/// doublewords, so it is word aligned.
+unsafe static var BUF: [UInt64; BUF_WORDS] = [0; BUF_WORDS]
+
+/// The read-only data a row lends to be read.
+static RODATA: [UInt8; RODATA_LEN] = [0; RODATA_LEN]
+
+/// The records.
+unsafe static var BODY: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+unsafe static var SEND: [UInt; AREAS_SEND_WORDS] = [0; AREAS_SEND_WORDS]
+unsafe static var REPLY: [UInt; REC_WORDS] = [0; REC_WORDS]
+
+/// The samples of the way being measured, in nanoseconds, and the same sorted.
+unsafe static var NS: [UInt64; SAMPLES] = [0; SAMPLES]
+
+func word_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+func buf_at() unsafe -> UInt {
+    ((&var BUF) as UnsafePointer<UInt64>) as UInt
+}
+
+/// Print one way: the least, median and greatest of its first `n` samples.
+func report(name: String, n: Int) unsafe {
+    var i = 1
+    while i < n {
+        let v = NS[i]
+        var j = i
+        while j > 0 && NS[j - 1] > v {
+            NS[j] = NS[j - 1]
+            j -= 1
+        }
+        NS[j] = v
+        i += 1
+    }
+    print("SOS areaprof: {} min={} med={} max={}", name, NS[0], NS[n / 2],
+          NS[n - 1])
+}
+
+/// The next record of the boot set, in `rec`.
+func next_record(proc: UInt, rec: &var [UInt; 3]) unsafe -> UInt {
+    sos_process_boot_handle_next(proc, (&var rec) as UnsafePointer<UInt>,
+                                 3 * word_bytes())
+}
+
+/// Take every record of the boot set and keep what each tag names.
+func drain(proc: UInt) unsafe {
+    var rec: [UInt; 3] = [0; 3]
+    while next_record(proc, &var rec) == STATUS_OK {
+        let tag = rec[0]
+        let handle = rec[2]
+        if tag == TAG_POOL {
+            HANDLE_POOL = handle
+        } else if tag == TAG_PEER {
+            INLET = handle
+        }
+    }
+}
+
+/// Where mapping `mapping` landed in this process.
+func base_of(mapping: UInt) unsafe -> UInt {
+    var at: UInt = 0
+    if sos_syscall3(mapping, MAPPING_BASE, 0, 0, 0,
+                    (&var at) as UnsafePointer<UInt>) != STATUS_OK {
+        return 0
+    }
+    at
+}
+
+/// Map allocation `handle` into this process read-write: where, or 0.
+func map_piece(handle: UInt, mapping: &var UInt) unsafe -> UInt {
+    if sos_memory_map(handle, PROC, MAP_READ | MAP_WRITE, 0,
+                      (&var mapping) as UnsafePointer<UInt>) != STATUS_OK {
+        return 0
+    }
+    base_of(mapping)
+}
+
+/// A new Memory of `len` bytes from the pool, in `memory`: whether it came.
+func allocate(len: UInt, memory: &var UInt) unsafe -> Bool {
+    sos_pool_allocate(HANDLE_POOL, len, 0, 0,
+                      (&var memory) as UnsafePointer<UInt>) == STATUS_OK
+}
+
+// -----------------------------------------------------------------------------
+// The requests
+// -----------------------------------------------------------------------------
+
+/// Slot `slot` of the areas record in `SEND`.
+func put_area(slot: Int, addr: UInt, len: UInt, access: UInt) unsafe {
+    let at = SEND_WORDS + slot * AREA_WORDS
+    SEND[at] = addr
+    SEND[at + 1] = len
+    SEND[at + 2] = access
+}
+
+/// `SEND` as a request of `kind` that lends nothing, with `arg` as the
+/// second byte of its body.
+func plain(kind: UInt8, arg: UInt) unsafe {
+    var i: Int = 0
+    while i < AREAS_SEND_WORDS {
+        SEND[i] = 0
+        i = i + 1
+    }
+    BODY[0] = kind
+    BODY[1] = arg as UInt8
+    SEND[0] = ((&var BODY) as UnsafePointer<UInt8>) as UInt
+    SEND[1] = REQUEST_LEN
+}
+
+/// Bytes of the record that lends areas, and of the plain one.
+func areas_bytes() -> UInt {
+    (AREAS_SEND_WORDS as UInt) * word_bytes()
+}
+
+func plain_bytes() -> UInt {
+    (SEND_WORDS as UInt) * word_bytes()
+}
+
+/// The `Call` of `SEND`, `bytes` of it, through `INLET`: the status it came
+/// back with, and the reply in `REPLY`.
+func call(bytes: UInt) unsafe -> UInt {
+    var value: UInt = 0
+    sos_pipe_inlet_call(INLET, (&var SEND) as UnsafePointer<UInt>, bytes,
+                        (&var REPLY) as UnsafePointer<UInt>,
+                        (&var value) as UnsafePointer<UInt>)
+}
+
+/// The time the server answered, the eight bytes of the reply's body.
+func answered() unsafe -> UInt64 {
+    var v: UInt64 = 0
+    var k = 7
+    while k >= 0 {
+        v = (v << 8) | (byte_at(&REPLY, msg_body_offset() + k) as UInt64)
+        k -= 1
+    }
+    v
+}
+
+// -----------------------------------------------------------------------------
+// The ways
+// -----------------------------------------------------------------------------
+
+/// One request lending a `Write` area.
+func way_area() unsafe -> UInt {
+    fill_byte(buf_at(), AREA_LEN, 0xEE)
+    var i = 0
+    while i < SAMPLES {
+        plain(REQ_AREA, 0)
+        put_area(0, buf_at(), AREA_LEN, ACCESS_WRITE)
+        let began = now(CLOCK)
+        let status = call(areas_bytes())
+        let ended = now(CLOCK)
+        if status != STATUS_OK {
+            return EXIT_CALL
+        }
+        if i == 0 && not check_data(buf_at(), AREA_LEN) {
+            return EXIT_DATA + 1
+        }
+        NS[i] = ended - began
+        i += 1
+    }
+    report("area 4096", SAMPLES)
+    0
+}
+
+/// One request, the server copying into the window and the client out of it.
+func way_window() unsafe -> UInt {
+    fill_byte(buf_at(), AREA_LEN, 0xEE)
+    var i = 0
+    while i < SAMPLES {
+        plain(REQ_WINDOW, 0)
+        let began = now(CLOCK)
+        let status = call(plain_bytes())
+        if status == STATUS_OK {
+            copy_words(buf_at(), WINDOW, AREA_LEN)
+        }
+        let ended = now(CLOCK)
+        if status != STATUS_OK {
+            return EXIT_CALL
+        }
+        if i == 0 && not check_data(buf_at(), AREA_LEN) {
+            return EXIT_DATA + 2
+        }
+        NS[i] = ended - began
+        i += 1
+    }
+    report("window 4096", SAMPLES)
+    0
+}
+
+/// `BODY_CHUNKS` requests, each answered with its chunk in a reply body.
+func way_bodies() unsafe -> UInt {
+    fill_byte(buf_at(), AREA_LEN, 0xEE)
+    let reply_at = ((&var REPLY) as UnsafePointer<UInt>) as UInt
+    let from = reply_at + (msg_body_offset() as UInt) + (BODY_HEADER as UInt)
+    var i = 0
+    while i < SAMPLES {
+        let began = now(CLOCK)
+        var k = 0
+        var status = STATUS_OK
+        while k < BODY_CHUNKS && status == STATUS_OK {
+            plain(REQ_BODY, k as UInt)
+            status = call(plain_bytes())
+            if status == STATUS_OK {
+                copy_bytes(buf_at() + (k as UInt) * (BODY_DATA as UInt), from,
+                           BODY_DATA as UInt)
+            }
+            k += 1
+        }
+        let ended = now(CLOCK)
+        if status != STATUS_OK {
+            return EXIT_CALL
+        }
+        if i == 0 && not check_data(buf_at(), AREA_LEN) {
+            return EXIT_DATA + 3
+        }
+        NS[i] = ended - began
+        i += 1
+    }
+    report("bodies 4096", SAMPLES)
+    0
+}
+
+/// The memory the launcher gave, read by requests of two areas each.
+func way_bulk() unsafe -> UInt {
+    fill_byte(BULK, BULK_LEN, 0xEE)
+    let requests = BULK_LEN / BULK_REQUEST_LEN
+    var i = 0
+    while i < BULK_SAMPLES {
+        let began = now(CLOCK)
+        var r: UInt = 0
+        var status = STATUS_OK
+        while r < requests && status == STATUS_OK {
+            plain(REQ_BULK, 0)
+            put_area(0, BULK + r * BULK_REQUEST_LEN, AREA_LEN, ACCESS_WRITE)
+            put_area(1, BULK + r * BULK_REQUEST_LEN + AREA_LEN, AREA_LEN,
+                     ACCESS_WRITE)
+            status = call(areas_bytes())
+            r += 1
+        }
+        let ended = now(CLOCK)
+        if status != STATUS_OK {
+            return EXIT_CALL
+        }
+        if i == 0 && not check_data(BULK, AREA_LEN) {
+            return EXIT_DATA + 4
+        }
+        NS[i] = ended - began
+        i += 1
+    }
+    print("SOS areaprof: bulk {} bytes in {} requests", BULK_LEN, requests)
+    report("bulk", BULK_SAMPLES)
+    0
+}
+
+/// The server's time for one op of `kind` over the area at `addr` (`access`),
+/// `SAMPLES` times; `arg` is how far into its own buffer the server reads or
+/// writes.
+func timed_op(name: String, kind: UInt8, addr: UInt, access: UInt,
+              arg: UInt) unsafe -> UInt {
+    var i = 0
+    while i < SAMPLES {
+        plain(kind, arg)
+        put_area(0, addr, AREA_LEN, access)
+        if call(areas_bytes()) != STATUS_OK {
+            return EXIT_CALL
+        }
+        NS[i] = answered()
+        i += 1
+    }
+    report(name, SAMPLES)
+    0
+}
+
+/// The server's time for a stride of byte stores in its own memory.
+func stride() unsafe -> UInt {
+    var i = 0
+    while i < SAMPLES {
+        plain(REQ_STRIDE, 0)
+        if call(plain_bytes()) != STATUS_OK {
+            return EXIT_CALL
+        }
+        NS[i] = answered()
+        i += 1
+    }
+    report("stride 4096", SAMPLES)
+    0
+}
+
+/// The memory the client reads into, as much as the pool holds of
+/// `BULK_LEN_FULL`, then `BULK_LEN_SMALL`; and the window, mapped here and
+/// given to the server, which maps it. The code this process ends with when a
+/// step is refused, else 0.
+func setup() unsafe -> UInt {
+    var window: UInt = 0
+    var bulk: UInt = 0
+    BULK_LEN = BULK_LEN_FULL
+    if not allocate(BULK_LEN, &var bulk) {
+        BULK_LEN = BULK_LEN_SMALL
+        if not allocate(BULK_LEN, &var bulk) {
+            return EXIT_SETUP
+        }
+    }
+    if not allocate(WINDOW_LEN, &var window) {
+        return EXIT_SETUP
+    }
+    BULK = map_piece(bulk, &var MAPPING_BULK)
+    WINDOW = map_piece(window, &var MAPPING_WINDOW)
+    if BULK == 0 || WINDOW == 0 {
+        return EXIT_SETUP
+    }
+    // The server's name for the window rides the first request.
+    var lent: UInt = 0
+    if sos_handle_mint(window, ALL_RIGHTS as UInt,
+                       (&var lent) as UnsafePointer<UInt>) != STATUS_OK {
+        return EXIT_SETUP
+    }
+    plain(REQ_SETUP, 0)
+    SEND[2] = lent
+    if call(plain_bytes()) != STATUS_OK {
+        return EXIT_CALL
+    }
+    0
+}
+
+/// Every measurement, in order, and the code this process ends with.
+func measure() unsafe -> UInt {
+    var code = way_area()
+    if code == 0 {
+        code = way_window()
+    }
+    if code == 0 {
+        code = way_bodies()
+    }
+    if code == 0 {
+        code = way_bulk()
+    }
+    if code == 0 {
+        code = timed_op("op write aligned", REQ_OP_WRITE, buf_at(),
+                        ACCESS_WRITE, 0)
+    }
+    if code == 0 {
+        code = timed_op("op write odd", REQ_OP_WRITE, buf_at() + 1,
+                        ACCESS_WRITE, 1)
+    }
+    if code == 0 {
+        code = timed_op("op read aligned", REQ_OP_READ, buf_at(), ACCESS_READ,
+                        0)
+    }
+    if code == 0 {
+        code = timed_op("op read odd", REQ_OP_READ, buf_at() + 1, ACCESS_READ,
+                        1)
+    }
+    if code == 0 && RODATA_ROW {
+        code = timed_op("op read rodata", REQ_OP_READ,
+                        ((&RODATA) as UnsafePointer<UInt8>) as UInt,
+                        ACCESS_READ, 0)
+    }
+    if code == 0 {
+        code = stride()
+    }
+    if code == 0 {
+        plain(REQ_QUIT, 0)
+        if call(plain_bytes()) != STATUS_OK {
+            return EXIT_CALL
+        }
+        return EXIT_TAKEN
+    }
+    code
+}
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    // The System object parks the handle `print` writes through.
+    let system = System(boot_handle: boot_handle)
+    var proc: UInt = 0
+    if sos_system_process_self(boot_handle, ALL_RIGHTS as UInt,
+                               (&var proc) as UnsafePointer<UInt>) != STATUS_OK {
+        return
+    }
+    PROC = proc
+    drain(proc)
+    var code = EXIT_SETUP
+    if sos_system_clock_get(boot_handle, ClockType.Monotonic as UInt,
+                            (&var CLOCK) as UnsafePointer<UInt>) == STATUS_OK {
+        code = setup()
+        if code == 0 {
+            print("SOS areaprof: samples={} bulk={}", SAMPLES, BULK_LEN)
+            code = measure()
+        }
+    }
+    let _ = sos_process_exit(proc, code)
+}

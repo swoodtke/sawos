@@ -2047,6 +2047,9 @@ E32_SMOKE = [
     # and the cycle profile of an IPC round trip and the unaligned-load
     # probe, each built for the board alone
     "ipc_profile", "align_probe",
+    # the area profile: the kernel's stamps of an area op, and the case for
+    # the part
+    "area_profile_stamps",
     # the entropy source: the window raw at `rom` (no feed, nothing written)
     # and at `pll80` (opened, paced, closed, the clocks unmoved), `random_api`
     # at `pll80` (`random_api` above is at `rom`), the shipping kernel's seed
@@ -4562,6 +4565,112 @@ def _radio_cred_cases():
                                    "wificred is the stub (SAWOS_WIFI_SSID not "
                                    "set)"]),
     ]
+
+
+# The lines of the area profile's client (`tests/area-profile-client`), each
+# with its figures free: they are printed for a reader, and a program that
+# stops early prints less, so the shape is what a case holds. `rodata` adds
+# the row of the read-only data.
+_AREA_PROFILE_ROWS = ["area 4096", "window 4096", "bodies 4096"]
+_AREA_PROFILE_OPS = ["op write aligned", "op write odd", "op read aligned",
+                     "op read odd"]
+
+
+def _area_profile_regex(rodata):
+    def row(name):
+        return rf"SOS areaprof: {name} min=\d+ med=\d+ max=\d+\n"
+    ops = _AREA_PROFILE_OPS + (["op read rodata"] if rodata else [])
+    return ("SOS areaprof: samples=\\d+ bulk=\\d+\n"
+            + "".join(row(r) for r in _AREA_PROFILE_ROWS)
+            + "SOS areaprof: bulk \\d+ bytes in \\d+ requests\n"
+            + row("bulk")
+            + "".join(row(r) for r in ops)
+            + row("stride 4096"))
+
+
+# What the stock root says of the client and of the server when each has
+# found every step of its part done: `Exited` with the code 7 of a process
+# that has. The server waits for the client's end, so the client's is first.
+_AREA_PROFILE_ENDS = ["root: client ended status=65543",
+                      "root: server ended status=65543"]
+
+
+def _area_profile_cases():
+    """The area profile: a client reads the same 4 KiB from a server by an
+    area, through a window both map and in 128-byte bodies, and a bulk read by
+    requests of two areas, and the server times one op over each kind of
+    memory and a stride of byte stores. The emulator counts instructions
+    (`-icount`), so the figures a program prints are instructions; the
+    boards' own are `area_profile_board` (`--emit-flash`).
+
+    The case is red without its data check: a kernel whose op copies nothing
+    ends the client with the first way's data check
+    (`area_profile_mutant_nocopy`).
+    """
+    expect = {
+        "name": "area_profile",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "area_profile.toml",
+                       "riscv32-flat": "area_profile_flat.toml",
+                       "arm64": "area_profile_arm64.toml"},
+        "qemu_args": ["-icount", "shift=0,align=off,sleep=off"],
+        "expect_out": ["{banner}", *_AREA_PROFILE_ENDS],
+        "expect_regex": [_area_profile_regex(False)],
+        "expect_clean_exit": True,
+    }
+    copy = ("        if read {\n"
+            "            copy_across(&mine, generation_of(b), &theirs, generation_of(sb))\n"
+            "        } else {\n"
+            "            copy_across(&theirs, generation_of(sb), &mine, generation_of(b))\n"
+            "        }\n")
+    nocopy = dict(expect, name="area_profile_mutant_nocopy",
+                  arches=["riscv32"],
+                  image_file={"riscv32": "area_profile_mutant_nocopy.toml"},
+                  mutate=[("dispatch.saw", copy, "")],
+                  expect_red=True, red_by=["root: client ended status=65557"])
+    return [expect, nocopy]
+
+
+def _area_profile_board_cases(arch, esp32):
+    """The area profile on an Xtensa board (`tests/images/
+    area_profile_stamps_*.toml`): `area_profile_stamps` boots, the emulator
+    counting instructions and the kernel built with the `prof` key on, which
+    stamps an area op (`AreaBegin`, `AreaCopied`) and prints its table at the
+    clean stop, which holds the op's own stages.
+
+    It is also the case for the part: `--emit-flash area_profile_stamps`
+    builds its image as `ipc_profile`'s is built, at the clock and flash keys
+    the figures are the part's at. Its description gives the client a row of
+    its own read-only data, which these boards read through the data cache
+    from the image's slot in flash, for the server to time an op over.
+    """
+    keys = {"clock": "pll240", "prof": "stamps"}
+    if not esp32:
+        keys["flash_key"] = "qio80"
+    stamps = {
+        "name": "area_profile_stamps",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {arch["name"]: "area_profile_stamps_"
+                                     + ("esp32" if esp32 else "s3") + ".toml"},
+        "icount": True,
+        "expect_out": ["{banner}", *_AREA_PROFILE_ENDS, "SOS prof: trips=",
+                       "AreaBegin", "AreaCopied"],
+        "expect_regex": [_area_profile_regex(True)],
+        "expect_clean_exit": True,
+        **keys,
+    }
+    if esp32:
+        return [stamps]
+    # The table must hold the stamp after the copy: a kernel without it
+    # prints the table with no `AreaCopied`.
+    nostamp = dict(
+        stamps, name="area_profile_stamps_mutant_nostamp",
+        image_file={arch["name"]: "area_profile_stamps_mutant_nostamp_s3.toml"},
+        mutate=[("dispatch.saw",
+                 "if hal.PROF_STAMPS { stamp(Stamp.AreaCopied) }; "
+                 "op_value(held)", "op_value(held)")],
+        expect_red=True, red_by=["AreaCopied"])
+    return [stamps, nostamp]
 
 
 # What `tests/uart-text-client` writes through its driver, in order, before
@@ -17109,6 +17218,7 @@ TEST_CASES = [
     *_area_send_cases(),
     *_area_ops_cases(),
     *_area_lend_cases(),
+    *_area_profile_cases(),
     {
         # The money shot on riscv32. Read the transcript as an order:
         #
@@ -27108,7 +27218,11 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             if placed is not None and placed["error"] is not None:
                 raise placed["error"]
             if case.get("image_file"):
-                elf, _printed = _build_image_file(packager, profile, arch,
+                # A mutant of a described image builds its kernel from the
+                # changed copy of the core.
+                use = (_mutant_profile(arch, profile, case)
+                       if case.get("mutate") else profile)
+                elf, _printed = _build_image_file(packager, use, arch,
                                                   case, _blade_env(clang))
             elif builder is None:
                 elf = _build_elf(case, arch, shared_objs, lld, clang)
@@ -35618,6 +35732,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 else f"{case['name']}_r8")
         return dict(case, name=name, board="r8", expect_out=out,
                     flash_commands=flash_once)
+    process_cases += _area_profile_board_cases(arch, esp32)
     r8_left_out = [case["name"] for case in process_cases
                    if case.get("image_file") or case.get("expect_build_error")
                    or case["name"] in s3_only]
@@ -35639,6 +35754,18 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             case, name=f"{twin_of}_r8", board="r8", expect_out=out,
             image_file={ESP32S3_R8_ARCH["name"]: twin_image},
             flash_commands=flash_once))
+    # The area profile on the PSRAM board (`area_profile_stamps_r8.toml`):
+    # the client's memory is the PSRAM's, so each row is the PSRAM's, and
+    # it has no row of read-only data.
+    stamps = next(c for c in process_cases
+                  if c["name"] == "area_profile_stamps")
+    out = list(stamps["expect_out"])
+    out.insert(out.index("{banner}") + 1, psram_up_line)
+    process_cases.append(dict(
+        stamps, name="area_profile_stamps_r8", board="r8", expect_out=out,
+        expect_regex=[_area_profile_regex(False)],
+        image_file={ESP32S3_R8_ARCH["name"]: "area_profile_stamps_r8.toml"},
+        flash_commands=flash_once))
     # Cases at the hot key `all`: the shipping kernel with every group of
     # `kernel/hot.txt` and the HAL's list linked into IRAM, so a stale entry in
     # any group fails the link of these (the board's default places `core`
@@ -37265,8 +37392,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         if case.get("read_only_probe"):
             check_read_only_probe(case["src"], case.get("pure_modules", {}))
         if case.get("image_file"):
+            use = profiles[variant(case)]
+            if case.get("mutate"):
+                use = _mutant_profile(variant_arch(variant(case)), use, case)
             elf, printed = _build_image_file(
-                packager, profiles[variant(case)], variant_arch(variant(case)),
+                packager, use, variant_arch(variant(case)),
                 case, _blade_env(clang, lld), board)
             _check_root_region(case, variant_arch(variant(case)), printed)
             _check_case_symbols(case, elf)
@@ -37946,6 +38076,19 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 return st, o, st is None, pr
             ok, reason, _first = _judge_boots(case, case_arch(case),
                                               boot_again)
+        if case.get("expect_red"):
+            # A mutant: the kernel was changed (`mutate`), and the
+            # expectations, the clean case's, must see it, by the text
+            # `red_by` names the refusal to hold.
+            if ok:
+                ok, reason = False, ("the mutant passed: the expectations "
+                                     "do not see its change")
+            elif all(text in reason for text in case.get("red_by", ())):
+                emit(f"{tag} {CHECK} {name}  (red, as it must be)")
+                return bad, only, lines
+            else:
+                reason = (f"red, but not by {case.get('red_by')!r}: "
+                          f"{reason[:200]}")
         # The flash's own view of the run: every command it decoded. In
         # every run each is the ROM's wake at boot or one of the reads
         # (`FLASH_COMMANDS_HEARD`), so no image of the smoke sends the flash

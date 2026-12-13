@@ -3878,6 +3878,17 @@ stage is. The user side of the same trips is the client's
 (`tests/ipc-profile-client`): it reads CCOUNT around each call and carries the
 server's in the reply.
 
+An area op (`pipe_area_op`) takes two stamps, `AreaBegin` at its first line
+and `AreaCopied` after the copy between the two processes' memory, so the
+stage of `AreaCopied` is the op's masked stretch, the interval the kernel's
+latency bound is held to. `area_profile_stamps` (`tests/images/
+area_profile_stamps_s3.toml`; `--emit-flash area_profile_stamps` builds it for
+the part) has a client read the same 4 KiB from a server by an area, through a
+window and in reply bodies, and has the server time one op over each kind of
+memory (its own SRAM, word-aligned and odd, and the client's read-only data,
+used in place from flash) and a stride of byte stores; the table is the
+trips of the area way, and the client's figures are the user side.
+
 **The tick's stamps** are a second set in `prof.saw`, `tick_stamp` with the
 `TickStamp` points, each on a line of its own behind the same
 `if hal.PROF_STAMPS`, which folds them away with the key off. They record
