@@ -459,15 +459,15 @@ public static PROT_GRAIN: UInt = 4096
 /// hostile header rather than a hardware limit.
 public static MAX_ROOT_SEGMENTS: UInt = 8
 
-/// Root's region on this board. The base is 2 MiB into RAM, the same offset
-/// Profile A uses, and here also a level-2 boundary, so root's pages come out
-/// of the grant window whole. Mirrored by the root linker script.
+/// Root's region on this board: the first bytes above the kernel's region
+/// (`KERNEL_REGION_LEN` of RAM from `RAM_BASE`), at a level-2 boundary, so
+/// root's pages come out of the grant window whole.
 ///
 /// `ROOT_LOAD_BASE` is the physical destination only. The address root sees its
-/// image at is `USER_IMAGE_BASE` below; root is the one process for which the
-/// two coincide.
-public static ROOT_LOAD_BASE: UInt = 0x4020_0000
-public static ROOT_REGION_TOP: UInt = 0x4024_0000
+/// image at is `USER_IMAGE_BASE` below, the same for every process; the two
+/// differ, and `image_link_base` is what answers the second.
+public static ROOT_LOAD_BASE: UInt = RAM_BASE + KERNEL_REGION_LEN
+public static ROOT_REGION_TOP: UInt = ROOT_LOAD_BASE + 0x4_0000
 
 /// The stack at the top of every process's region: the stack proper, 16 KiB,
 /// and below it the page the kernel leaves in no row (`STACK_GUARD_BYTES`), so
@@ -497,10 +497,9 @@ public static ROOT_STACK_LEN: UInt = 0x5000
 /// frames the identical virtual range resolves to, and that is the allocator's
 /// answer rather than the linker's.
 ///
-/// It equals `ROOT_LOAD_BASE`: root's image is placed at a HAL constant by the
-/// boot door, so keeping the canonical link base equal to it leaves root at the
-/// addresses it has always had, which keeps the boot transcript's `entry=` row
-/// stable.
+/// It is 2 MiB into the grant window, which keeps the boot transcript's
+/// `entry=` row at the address it has always had; it is not root's physical
+/// base (`ROOT_LOAD_BASE`), which lies above the kernel's region.
 ///
 /// Mirrored by `hal/arm64/user/user.ld`, the one user linker script this board
 /// has. Nothing at build time can compare the two (a Saw static's value is not
@@ -563,7 +562,7 @@ public func segment_bus_ok(addr: UInt, len: UInt, flags: UInt8,
 /// half of `map_target_ok`, which asks only about the virtual range.
 ///
 /// A descriptor's output address may be any frame the linear map covers, so the
-/// physical bound is RAM; the input range has to fit the 4 MiB grant window,
+/// physical bound is RAM; the input range has to fit the grant window,
 /// because that is the level-3 table's own span.
 ///
 /// On the MPU tier the two predicates have the same body: where a user address
@@ -593,12 +592,12 @@ static_assert((DEVICE_GRANT_BASE % PROT_GRAIN) == 0,
 /// hardware's only limit is the window's own size. What bounds a domain is the
 /// kernel's grant record, a fixed array per process body of `MAX_GRANT_ROWS`
 /// rows, and raising the budget raises the storage every body carries.
-public static GRANT_ROW_BUDGET: UInt = 16
+public static GRANT_ROW_BUDGET: UInt = 64
 
 /// Rows in a process's grant record (`kcore.limits.MAX_GRANT_ROWS`): the
 /// larger of `GRANT_ROW_BUDGET` and an image's segments plus its stack, which
 /// `kcore.limits` asserts. Here that is the budget.
-public static MAX_GRANT_ROWS: Int = 16
+public static MAX_GRANT_ROWS: Int = 64
 
 /// The handle entries every process body holds (`kcore.limits.MAX_HANDLES`);
 /// a process's table is longer by the handle blocks it holds. A policy
@@ -620,12 +619,12 @@ public static THREAD_ID_GENERATION_BITS: Int = 20
 
 /// May `[base, top)` be installed as a RAM row in a user domain?
 ///
-/// The 4 MiB grant window is the bound. `prot_region` enforces the same bound
-/// by stopping the machine (`grant_outside_window`), which is right for the
-/// loader path, where a memory map that outgrew the window is a kernel bug, and
-/// wrong for a `map`, where the range came from a region a process chose. This
-/// predicate moves that refusal to the op as a caller-visible `BadArg`;
-/// `grant_outside_window` stays for the loader path.
+/// The grant window (`GRANT_PAGES` pages) is the bound. `prot_region` enforces
+/// the same bound by stopping the machine (`grant_outside_window`), which is
+/// right for the loader path, where a memory map that outgrew the window is a
+/// kernel bug, and wrong for a `map`, where the range came from a region a
+/// process chose. This predicate moves that refusal to the op as a
+/// caller-visible `BadArg`; `grant_outside_window` stays for the loader path.
 ///
 /// Page alignment is not required of `base`: `prot_region` rounds down to the
 /// page it starts in, as it does for a segment, so a map of a region that
@@ -1341,7 +1340,7 @@ public func kernel_fault(esr: UInt, elr: UInt, far: UInt) unsafe {
 //   level 2 (over RAM)
 //     entries covering the grant window -> level 3 tables, page-granular
 //     rest             invalid
-//   level 3 (two tables, 4 KiB pages over the grant window, `GRANT_PAGES`)
+//   level 3 (`GRANT_PAGES` / 512 tables, 4 KiB pages over the grant window)
 //     ungranted        invalid (`DESC_ABSENT`)
 //     granted pages    EL0 RO or RW and EL0-executable as the grant asks,
 //                      never executable at EL1
@@ -1388,20 +1387,27 @@ public func kernel_fault(esr: UInt, elr: UInt, far: UInt) unsafe {
 // leaves.
 
 /// Descriptors in one per-process set, written once so the length and the
-/// initializer cannot disagree: level 1, level 2, the two RAM level-3 tables
-/// (`GRANT_PAGES`), the device level 2 and a device level 3 per device window.
+/// initializer cannot disagree: level 1, level 2, the RAM level-3 tables
+/// (`GRANT_PAGES` descriptors), the device level 2 and a device level 3 per
+/// device window.
 /// Within a set the tables sit at `LEVEL2_OFFSET`, `LEVEL3_OFFSET`,
 /// `DEVICE_LEVEL2_OFFSET` and `DEVICE_LEVEL3_OFFSET`, the device level 3s one
 /// table apart from there (`device_level3`).
 ///
 /// All-zero until built, so the pool costs no image bytes. An unwritten
 /// descriptor is invalid, which is the state a default-deny map wants.
-static PT_SET_DESCRIPTORS: Int = 512 + 512 + 1024 + 512 + 512 * 2
+static PT_SET_DESCRIPTORS: Int = 512 + 512 + 16384 + 512 + 512 * 2
 
 /// Bytes in one set. The same number as `PT_SET_DESCRIPTORS * DESC_BYTES`,
 /// spelled in `UInt` because it is address arithmetic; the assert below keeps
 /// the two spellings from drifting.
-static PT_SET_BYTES: UInt = (512 + 512 + 1024 + 512 + 512 * 2) * 8
+static PT_SET_BYTES: UInt = (512 + 512 + 16384 + 512 + 512 * 2) * 8
+
+static_assert(PT_SET_BYTES == (PT_SET_DESCRIPTORS as UInt) * 8,
+              "the set's two spellings of its length must agree")
+static_assert(DEVICE_LEVEL3_OFFSET + (DEVICE_WINDOWS as UInt) * PAGE_SIZE
+              == PT_SET_BYTES,
+              "a set ends with its last device level-3 table")
 
 /// How many persistent table sets the pool holds: one per process body.
 ///
@@ -1427,7 +1433,7 @@ static PT_SET_BYTES: UInt = (512 + 512 + 1024 + 512 + 512 * 2) * 8
 ///
 /// `virt.ld`'s `ASSERT` on `_bss_end` against `ROOT_LOAD_BASE` is what catches
 /// a raise that goes too far, which is why that assert names this constant.
-public static PROT_DOMAIN_SLOTS: Int = 16
+public static PROT_DOMAIN_SLOTS: Int = 64
 
 // The ASID is the body index (see `prot_switch`), and `TCR_EL1.AS` = 0 makes
 // the field 8 bits wide. Exceeding it would silently alias two domains' TLB
@@ -1484,8 +1490,8 @@ unsafe static var CURRENT_SET: [UInt; CORES] = [0; CORES]
 /// entries.
 static PT_ENTRIES: UInt = 512
 /// Pages the level-3 tables cover: the RAM grant window, reachable at page
-/// granularity.
-static GRANT_PAGES: UInt = 1024
+/// granularity. 64 MiB, from `RAM_BASE`.
+static GRANT_PAGES: UInt = 16384
 static PAGE_SIZE: UInt = 4096
 static DESC_BYTES: UInt = 8
 /// Byte offsets of the later tables within a per-process set. The linear map
@@ -1493,8 +1499,9 @@ static DESC_BYTES: UInt = 8
 /// tables.
 static LEVEL2_OFFSET: UInt = 4096
 static LEVEL3_OFFSET: UInt = 8192
-static DEVICE_LEVEL2_OFFSET: UInt = 16_384
-static DEVICE_LEVEL3_OFFSET: UInt = 20_480
+/// After the level-3 tables, one page each for `GRANT_PAGES` descriptors.
+static DEVICE_LEVEL2_OFFSET: UInt = LEVEL3_OFFSET + GRANT_PAGES * DESC_BYTES
+static DEVICE_LEVEL3_OFFSET: UInt = DEVICE_LEVEL2_OFFSET + PAGE_SIZE
 
 static RAM_BASE: UInt = 0x4000_0000
 
@@ -1503,7 +1510,12 @@ static RAM_BASE: UInt = 0x4000_0000
 /// exists (rather than the whole gigabyte the level-1 entry covers) makes a
 /// kernel dereference past the end of memory a translation fault instead of a
 /// read of nothing.
-static RAM_LEN: UInt = 128 * 1024 * 1024
+static RAM_LEN: UInt = 512 * 1024 * 1024
+
+/// The kernel's own region: `RAM_BASE` up to root's. The image, `.data` and
+/// `.bss` (the page-table pool is the largest part) lie in it, and the board's
+/// `[ram.kernel]` and `virt.ld`'s assert are held to this number.
+static KERNEL_REGION_LEN: UInt = 32 * 1024 * 1024
 
 /// Where the kernel's own RAM begins and where RAM ends. The kernel's image,
 /// `.data` and `.bss` run from `KERNEL_RAM_BASE` to root's region (`virt.ld`),
@@ -1739,8 +1751,8 @@ func linmap_base() -> UInt {
 }
 
 /// Which 2 MiB block of RAM the kernel image occupies: the one block the linear
-/// map leaves executable. Zero, and `virt.ld`'s `_bss_end` assert keeps it so;
-/// see `linmap_build`.
+/// map leaves executable. Zero, and `virt.ld`'s assert on the end of the loaded
+/// image keeps it so; see `linmap_build`.
 static KERNEL_IMAGE_BLOCK: UInt = 0
 
 /// This HAL's second failure code: the linker script and this file disagree
@@ -1790,12 +1802,12 @@ func linmap_offset_probe() unsafe {
 /// is kernel-executable, the one the image occupies. The device half is PXN and
 /// UXN throughout, since registers are not instructions.
 ///
-/// "Exactly one block" holds because `virt.ld` requires the whole kernel image
-/// to end below `ROOT_LOAD_BASE` (0x4020_0000) so `.bss` cannot overrun root's
-/// load address, and that bound is the top of RAM's first 2 MiB block. The
-/// linker script's ceiling and this carve-out are one number; an image that
-/// outgrew the block stops the build rather than silently running
-/// non-executable.
+/// "Exactly one block" holds because `virt.ld` requires everything the kernel
+/// loads (text, read-only data, data, the payload and the child images) to end
+/// within RAM's first 2 MiB block, and `.bss`, which nothing executes, to end
+/// below `ROOT_LOAD_BASE`, so it cannot overrun root's load address. The linker
+/// script's ceiling and this carve-out are one number; an image that outgrew
+/// the block stops the build rather than silently running non-executable.
 ///
 /// Per-section W^X inside that block (`.text` RX, `.rodata` RO, `.data`/`.bss`
 /// RW) is not done: it wants a level-3 table and page-aligned section bounds
@@ -1875,7 +1887,7 @@ func page_tables_build() -> UInt {
 /// Build one complete set at `level1`: the two user windows, empty, and the
 /// tables that reach them.
 ///
-/// `TTBR0_EL1` is purely the user's register. A set maps the 4 MiB RAM grant
+/// `TTBR0_EL1` is purely the user's register. A set maps the RAM grant
 /// window and the device blocks at page granularity, both starting
 /// ungranted, and every other address in the low half is invalid: no EL1 blocks
 /// over RAM, no EL1 device blocks, no kernel anything.

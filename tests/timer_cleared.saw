@@ -1,0 +1,123 @@
+// `Timer.Arm` and `Timer.Disarm` answer the fire count they clear, as of the
+// call.
+//
+// The case runs in the kernel, where no interrupt is ever taken (the tick is
+// not started and the kernel is never left), so a deadline passes with its
+// interrupt unserviced by construction: each section waits until the
+// hardware's interrupt is pending, which says the deadline has passed and
+// the interrupt has not been taken. The op's own sequence is run by hand
+// (`timer_probe_op_arm`, `timer_probe_op_disarm`), and what it answers is the
+// count the schedule it replaces or ends had owed.
+//
+// Nothing here asserts a duration. A periodic schedule's count is bracketed by
+// the periods owed as of clock readings taken either side of the call, so a
+// stalled host only moves it inside what it could have owed.
+
+import kcore.{console}
+import kcore.probe.{timer_probe_armed, timer_probe_attach, timer_probe_held,
+    timer_probe_interrupt, timer_probe_op_arm, timer_probe_op_disarm,
+    timer_probe_wait}
+import hal
+
+/// A period of 200 microseconds, as in the case this follows; the value is
+/// arbitrary.
+static PERIOD_NS: UInt64 = 200_000
+
+/// How many periods the periodic section lets pass before it asks.
+static PERIODS: UInt64 = 5
+
+/// An hour, as a deadline nothing here reaches.
+static FAR_NS: UInt64 = 3_600_000_000_000
+
+/// Periods owed on a schedule whose first deadline is `first`, as of `at`.
+func owed(first: UInt64, at: UInt64) -> UInt64 {
+    if at < first { 0 } else { ((at - first) / PERIOD_NS) + 1 }
+}
+
+func yes(b: Bool) -> UInt {
+    if b { 1 } else { 0 }
+}
+
+/// Let the clock pass the deadline `at`, and the hardware's interrupt for it
+/// be pending: the deadline has passed and nothing has taken the interrupt.
+func spin_due(at: UInt64) {
+    while hal.timer_now_ns() < at || not hal.timer_pending() {
+    }
+}
+
+@export("kmain")
+func kmain() {
+    let uart = console()
+    uart.write_str("SOS cleared: on ")
+    uart.write_str(hal.arch_name())
+    uart.write_str("\n")
+
+    timer_probe_attach()
+
+    // A one-shot whose deadline has passed, its interrupt not serviced:
+    // `Disarm` answers the one fire, and nothing is left for the interrupt.
+    let at = hal.timer_now_ns() + PERIOD_NS
+    let _ = timer_probe_op_arm(hal.timer_now_ns(), at, 0)
+    spin_due(at)
+    let untouched = timer_probe_held() == 0
+    let one = timer_probe_op_disarm(hal.timer_now_ns())
+    let held = timer_probe_held()
+    let armed = timer_probe_armed()
+    timer_probe_interrupt()
+    let after = timer_probe_wait()
+    uart.write_str("SOS cleared: oneshot disarm untouched=")
+    uart.write_hex(yes(untouched))
+    uart.write_str(" cleared=")
+    uart.write_hex(one)
+    uart.write_str(" held=")
+    uart.write_hex(held)
+    uart.write_str(" armed=")
+    uart.write_hex(yes(armed))
+    uart.write_str(" interrupt=")
+    uart.write_hex(after)
+    uart.write_str("\n")
+
+    // The same one-shot, re-armed instead: the new schedule's arm answers the
+    // fire the old one owed, and the new one is not ready.
+    let at2 = hal.timer_now_ns() + PERIOD_NS
+    let _ = timer_probe_op_arm(hal.timer_now_ns(), at2, 0)
+    spin_due(at2)
+    let now2 = hal.timer_now_ns()
+    let rearm = timer_probe_op_arm(now2, now2 + FAR_NS, 0)
+    let ready = timer_probe_wait()
+    uart.write_str("SOS cleared: oneshot rearm cleared=")
+    uart.write_hex(rearm)
+    uart.write_str(" ready=")
+    uart.write_hex(ready)
+    uart.write_str("\n")
+    let _ = timer_probe_op_disarm(hal.timer_now_ns())
+
+    // A periodic schedule that has run several periods: the answer is the
+    // periods owed as of the call, bracketed by the readings either side.
+    let first = hal.timer_now_ns() + PERIOD_NS
+    let _ = timer_probe_op_arm(hal.timer_now_ns(), first, PERIOD_NS)
+    while hal.timer_now_ns() < first + (PERIODS - 1) * PERIOD_NS {
+    }
+    let b = hal.timer_now_ns()
+    let many = timer_probe_op_disarm(b) as UInt64
+    let a = hal.timer_now_ns()
+    uart.write_str("SOS cleared: periodic atleast=")
+    uart.write_hex(yes(many >= PERIODS))
+    uart.write_str(" bracketed=")
+    uart.write_hex(yes(many >= owed(first, b) && many <= owed(first, a)))
+    uart.write_str(" held=")
+    uart.write_hex(timer_probe_held())
+    uart.write_str("\n")
+
+    // A Timer that is not armed owes nothing: both ops answer 0.
+    let nothing = timer_probe_op_disarm(hal.timer_now_ns())
+    let fresh = timer_probe_op_arm(hal.timer_now_ns(),
+                                   hal.timer_now_ns() + FAR_NS, 0)
+    uart.write_str("SOS cleared: unarmed disarm=")
+    uart.write_hex(nothing)
+    uart.write_str(" arm=")
+    uart.write_hex(fresh)
+    uart.write_str("\n")
+
+    hal.exit_pass()
+}

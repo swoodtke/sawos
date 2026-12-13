@@ -2,7 +2,7 @@
 // `poolbase_riscv32.c` beside this file for why a test knows this at all.
 //
 // The number is a virtual address, so the function name is the stale half. The
-// pool's frames are at 0x4028_0000 (`tools/sos_runner.py`'s `pool_base`), but a
+// pool's frames are at 0x4208_0000 (`tools/sos_runner.py`'s `pool_base`), but a
 // process that maps them sees them wherever the kernel put them. The kernel's
 // VA policy is first fit at or above the mapping process's own region top
 // (`kcore.process.free_user_va`), every image on this board links at

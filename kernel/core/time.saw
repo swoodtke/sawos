@@ -247,7 +247,8 @@ extension TimerSlot {
     /// count, because a count carried forward would be owed against a schedule
     /// the caller just threw away. Re-arming a running timer is the ordinary
     /// way to change a timeout, so refusing it would make the common idiom
-    /// unwritable.
+    /// unwritable. The count it clears is the caller's to read first
+    /// (`rearm_timer`).
     public(package) func arm(&var self, deadline: UInt64, interval: UInt64) {
         self.armed = true
         self.deadline_ns = deadline
@@ -258,7 +259,7 @@ extension TimerSlot {
     /// This timer is off and owes nothing.
     ///
     /// It clears the fire count as well as the schedule, which makes it a clean
-    /// cancel: a caller who wants the fires reads them with a wait first. Why
+    /// cancel; the op answers the count it cleared (`disarm_timer`). Why
     /// disarming an unarmed timer is a no-op rather than a fault is
     /// `timer_disarm`'s business, since that is the question the op answers.
     public(package) func disarm(&var self) {
@@ -366,6 +367,35 @@ public(package) func catch_up_timer(slot: TimerIndex, now: UInt64) {
     if fired {
         reprogram_timer()
     }
+}
+
+/// What `Timer.Arm` does to Timer `slot`'s schedule, at the clock reading
+/// `now`: bring the Timer up to `now`, replace its schedule, and answer the
+/// fire count the replacement cleared, which is every fire the old schedule
+/// owed as of `now` that no wait had delivered.
+///
+/// The look comes first so a deadline that has passed with its interrupt not
+/// yet serviced is counted in the answer and not lost with the schedule: the
+/// count has exactly one owner, the caller of this function, under the kernel
+/// lock. `deadline` is absolute and an `interval` of zero is a one-shot.
+public(package) func rearm_timer(slot: TimerIndex, now: UInt64,
+                                 deadline: UInt64, interval: UInt64) -> UInt {
+    catch_up_timer(slot, now)
+    let cleared = timers().at(slot).fires
+    timers().at(slot).arm(deadline, interval)
+    reprogram_timer()
+    cleared
+}
+
+/// What `Timer.Disarm` does to Timer `slot` at the clock reading `now`: bring
+/// the Timer up to `now`, switch it off, and answer the fire count that
+/// cleared (`rearm_timer`'s reasons).
+public(package) func disarm_timer(slot: TimerIndex, now: UInt64) -> UInt {
+    catch_up_timer(slot, now)
+    let cleared = timers().at(slot).fires
+    timers().at(slot).disarm()
+    reprogram_timer()
+    cleared
 }
 
 /// The earliest deadline any armed Timer is waiting on, or `soonest` if none is

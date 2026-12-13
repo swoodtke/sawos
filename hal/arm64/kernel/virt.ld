@@ -15,11 +15,11 @@
  *   0x0900_0000  PL011 UART                       (the board's device window)
  *   0x4000_0000  kernel image: .text .rodata .data .payload, then .bss
  *                (the stack, the arena and the page-table pool live in .bss)
- *   0x4020_0000  root region base: 2 MiB in, clear of the kernel image, and a
+ *   0x4200_0000  root region base: 32 MiB in, above the kernel's region, and a
  *                level-2 boundary so root's pages come out of the grant
  *                window whole; root's segments load here
- *   0x4023_C000  root stack bottom
- *   0x4024_0000  root region top (256 KiB region, 16 KiB stack)
+ *   0x4203_C000  root stack bottom
+ *   0x4204_0000  root region top (256 KiB region, 16 KiB stack)
  *
  * The root numbers are not set here: the HAL's `lib.saw` and the root linker
  * script own them, and the kernel validates every segment against the region
@@ -36,7 +36,7 @@
  * is granted, normally by mapping an `IoMemory` for it. The kernel's own
  * pages are EL1 read/write/execute.
  *
- * The grant window is the first 4 MiB of RAM at page granularity. It has to
+ * The grant window is the first 64 MiB of RAM at page granularity. It has to
  * cover the kernel image as well as the root region, because the harness's
  * payload cases grant a payload that executes in place inside the appended
  * `.payload` section.
@@ -94,7 +94,7 @@ ASSERT((LINMAP_OFFSET | LINMAP_PHYS_MASK) == 0xFFFFFFFFFFFFFFFF,
  *
  * KERNEL_STACK_SIZE: the boot stack `boot.S` loads into `sp`, and the stack
  *   the kernel runs on after a trap. A per-board number: this board has
- *   128 MiB, so 64 KiB costs nothing.
+ *   512 MiB, so 64 KiB costs nothing.
  *
  * CAPS is a number you may change; a leading underscore is an address the
  * program uses (`_stack_top` in `boot.S`, `_arena_start` / `_arena_end` through
@@ -118,7 +118,7 @@ OUTPUT_ARCH(aarch64)
 ENTRY(_start_phys)
 
 MEMORY {
-    RAM (rwxa) : ORIGIN = 0x40000000 + 0xFFFFFF8000000000, LENGTH = 128M
+    RAM (rwxa) : ORIGIN = 0x40000000 + 0xFFFFFF8000000000, LENGTH = 512M
 }
 
 SECTIONS {
@@ -235,7 +235,7 @@ ASSERT(_bss_start <= _sos_slabs_start && _sos_slabs_start <= _sos_slabs_end
         *(.ARM.exidx*)
     }
 
-    /* The kernel must end below root's region. Overrunning 0x40200000 puts the
+    /* The kernel must end below root's region. Overrunning 0x42000000 puts the
      * kernel's own .bss and root's image at the same addresses, which corrupts
      * root at load time with no diagnostic anywhere.
      *
@@ -245,14 +245,17 @@ ASSERT(_bss_start <= _sos_slabs_start && _sos_slabs_start <= _sos_slabs_end
      * A build that trips this assert should widen the region map rather than
      * silently shrink the pool.
      *
-     * The bound has a second job: 0x40200000 is also the top of RAM's first
-     * 2 MiB block, and the linear map leaves exactly that one block executable
-     * at EL1 (`KERNEL_IMAGE_BLOCK` in lib.saw) with every other block PXN. An
-     * image that outgrew this bound would also have its tail non-executable.
-     * Widening it means widening the carve-out there too.
+     * The second bound is the executable block. The linear map leaves exactly
+     * one 2 MiB block of RAM executable at EL1 (`KERNEL_IMAGE_BLOCK` in
+     * lib.saw), the first, and every other block PXN. Everything the image
+     * loads, text included, has to lie in it, which is where `.bss` begins:
+     * `.bss` itself is data and may run past it. Widening this bound means
+     * widening the carve-out there too.
      *
-     * Compared on the load address: `_bss_end` is a high symbol, and what has
-     * to stay below root's base is where the bytes land. */
-    ASSERT(_bss_end - LINMAP_OFFSET <= 0x40200000,
-           "kernel .bss overruns ROOT_LOAD_BASE (0x40200000) -- see PROT_DOMAIN_SLOTS")
+     * Compared on the load address: the symbols are high, and what has to stay
+     * below is where the bytes land. */
+    ASSERT(_bss_end - LINMAP_OFFSET <= 0x42000000,
+           "kernel .bss overruns ROOT_LOAD_BASE (0x42000000) -- see PROT_DOMAIN_SLOTS")
+    ASSERT(_bss_start - LINMAP_OFFSET <= 0x40200000,
+           "the loaded kernel image outgrew the one executable 2 MiB block (KERNEL_IMAGE_BLOCK)")
 }

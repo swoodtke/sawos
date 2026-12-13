@@ -109,6 +109,7 @@
 
     .equ SCTLR_M,        (1 << 0)   /* MMU on            */
     .equ SCTLR_C,        (1 << 2)   /* data cache        */
+    .equ SCTLR_DZE,      (1 << 14)  /* `dc zva` at EL0   */
     .equ SCTLR_I,        (1 << 12)  /* instruction cache */
 
     .section .text.boot, "ax", @progbits
@@ -173,11 +174,17 @@ _start:
     isb
 
     /* Read-modify-write rather than a constant: the reset value carries the
-     * stack-alignment and endianness bits this kernel leaves alone. The three
-     * bits together are not a logical immediate, so they arrive in a
-     * register. */
+     * stack-alignment and endianness bits this kernel leaves alone. The bits
+     * together are not a logical immediate, so they arrive in a register.
+     *
+     * DZE is set rather than left to the reset value, which the board does not
+     * promise: with it set, EL0 reads `DCZID_EL0` with `DZP` clear and may
+     * zero a block with `dc zva` (a store through the process's own
+     * translation, judged by its rows as any store is); with it clear the
+     * same read says `DZP` and `dc zva` traps. Every core and every emulator
+     * gives the same answer. */
     mrs     x1, sctlr_el1
-    ldr     x2, =(SCTLR_M | SCTLR_C | SCTLR_I)
+    ldr     x2, =(SCTLR_M | SCTLR_C | SCTLR_I | SCTLR_DZE)
     orr     x1, x1, x2
     msr     sctlr_el1, x1
     isb
@@ -418,7 +425,7 @@ _secondary_start:
     isb
 
     mrs     x1, sctlr_el1
-    ldr     x2, =(SCTLR_M | SCTLR_C | SCTLR_I)
+    ldr     x2, =(SCTLR_M | SCTLR_C | SCTLR_I | SCTLR_DZE)
     orr     x1, x1, x2
     msr     sctlr_el1, x1
     isb

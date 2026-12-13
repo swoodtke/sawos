@@ -45,8 +45,8 @@ kernel reads a HAL number rather than a shared constant:
 | Name | What it means here |
 |---|---|
 | `GRANT_ROW_BUDGET: UInt` | **A policy cap, not a hardware one.** There are no numbered regions to run out of — a grant is a walk of page descriptors — so what bounds a domain is the kernel's fixed-size grant record, whose length (`MAX_GRANT_ROWS`, here equal to it) this HAL states beside it. On Profile A the same name is the physical wall. The target's `Mapping` quota is clamped to its free rows, so a `map()` meeting either answers `QuotaExceeded` and the budget test behind it is a kernel stop; the difference is what a change that raises it would have to touch. |
-| `map_target_ok(base, top) -> Bool` | **The 4 MiB grant window, asked rather than died in.** `prot_region` already enforces this bound by stopping the machine (`grant_outside_window`) — correct for root's image, placed at boot from HAL constants, where a memory map that outgrew the window is a kernel bug, and wrong for a range a process chose. The kernel asks the predicate first and answers with a status: `NoResource` for a map, whose address the kernel chose, and `BadImage` for a create whose destination, linked at `USER_IMAGE_BASE`, would reach past the window. The HAL's kernel-bug stop stays for the boot path. Page alignment of `base` is not required: the walk rounds down to the page it starts in, exactly as it does for a segment. |
-| `map_source_ok(base, top) -> Bool` | **The other half of the question above.** `map_target_ok` asks about the range that indexes the level-3 table (the input, which must fit the 4 MiB window); this asks about the frames a descriptor's output address names (which must be RAM the linear map covers, `RAM_LEN`). On both riscv32 boards the two have the same body — where a user address is its physical address there is only one question — and that identity is the tier split visible in a single file. |
+| `map_target_ok(base, top) -> Bool` | **The 64 MiB grant window (`GRANT_PAGES`), asked rather than died in.** `prot_region` already enforces this bound by stopping the machine (`grant_outside_window`) — correct for root's image, placed at boot from HAL constants, where a memory map that outgrew the window is a kernel bug, and wrong for a range a process chose. The kernel asks the predicate first and answers with a status: `NoResource` for a map, whose address the kernel chose, and `BadImage` for a create whose destination, linked at `USER_IMAGE_BASE`, would reach past the window. The HAL's kernel-bug stop stays for the boot path. Page alignment of `base` is not required: the walk rounds down to the page it starts in, exactly as it does for a segment. |
+| `map_source_ok(base, top) -> Bool` | **The other half of the question above.** `map_target_ok` asks about the range that indexes the level-3 table (the input, which must fit the grant window); this asks about the frames a descriptor's output address names (which must be RAM the linear map covers, `RAM_LEN`). On both riscv32 boards the two have the same body — where a user address is its physical address there is only one question — and that identity is the tier split visible in a single file. |
 | `device_window_ok(base, len) -> Bool` | Whole pages, both ends, inside one of the two device windows (2 MiB blocks: the console's and the virtio-mmio transports') this board publishes a level-3 table for; a window that runs from one block into the next is refused. Profile A's rule differs in form (a naturally-aligned power of two, because a window there is one protection entry) and is identical in purpose, which is what makes the predicate per-HAL rather than a shared check with two branches. |
 
 A second group is where this profile's answers are not the identity:
@@ -55,7 +55,7 @@ flag the kernel branches on. Only this profile has the constant.
 
 | Name | What it means here |
 |---|---|
-| `USER_IMAGE_BASE: UInt` | `0x4020_0000`. **The one virtual base every user image on this board is linked at**, mirrored by `hal/arm64/user/user.ld`, the single user linker script. Root, a child and a grandchild all see their own image here, because each runs under its own table set and the whole low half belongs to whichever process is current. Its value equals `ROOT_LOAD_BASE` on purpose, which keeps root's `entry=` console row at that address. Nothing at build time can compare it with the linker script (a Saw static's value is not a linker symbol); the loader's `check_segment` catches a disagreement with a named diagnostic. |
+| `USER_IMAGE_BASE: UInt` | `0x4020_0000`. **The one virtual base every user image on this board is linked at**, mirrored by `hal/arm64/user/user.ld`, the single user linker script. Root, a child and a grandchild all see their own image here, because each runs under its own table set and the whole low half belongs to whichever process is current. Root's physical base, `ROOT_LOAD_BASE`, is above the kernel's region and is not this number; root's `entry=` console row shows this one. Nothing at build time can compare it with the linker script (a Saw static's value is not a linker symbol); the loader's `check_segment` catches a disagreement with a named diagnostic. |
 | `image_link_base(dest_base) -> UInt` | `USER_IMAGE_BASE`, whatever the frames are. `dest_base` is ignored here and is the answer on the MPU tier — the seam takes it so that an identity body has an argument to return and the kernel needs no tier conditional. |
 | `map_place(cursor, pa, device) -> UInt` | `cursor` for RAM: the address is the kernel's answer, and `map` takes no VA hint on any tier. `pa` for a device row, which is a statement about this board rather than a limitation of the seam — MMIO lives in a level-3 window of its own indexed by the hardware address, and the addresses in it are the ones the board's region table publishes. A translating tier could place MMIO; this one does not. |
 
@@ -219,7 +219,7 @@ entered once has no storage a second thread could have.
 - **No region budget.** Profile A's budget is a hardware wall (numbered PMP
   regions); here a domain is a page-table walk and there is nothing to widen.
   What bounds a domain instead is the kernel's grant record (`GRANT_ROW_BUDGET`
-  above) and the 4 MiB grant window, and neither is hardware. The two profiles'
+  above) and the grant window, and neither is hardware. The two profiles'
   row budgets mean different things, and a change that raises one has a
   different argument to make than a change that raises the other.
 - **Granting one page needs page-granular tables.** A block is not a grant
@@ -289,8 +289,8 @@ entered once has no storage a second thread could have.
   `PAGE_TABLES` in `lib.saw`, one region rounded up to a page at run time (a
   Saw static has no alignment attribute), laid out as:
   - `PROT_DOMAIN_SLOTS` per-process table sets, one per process body, each
-    `PT_SET_DESCRIPTORS` long: seven tables, namely level 1, level 2 over RAM,
-    two level-3 tables (`GRANT_PAGES` pages, the 4 MiB grant window),
+    `PT_SET_DESCRIPTORS` long: level 1, level 2 over RAM, the level-3
+    tables (`GRANT_PAGES` pages, the 64 MiB grant window: 32 tables),
     a device level 2 and two device level 3s, one per device window. Within a
     set the tables sit at `LEVEL2_OFFSET`, `LEVEL3_OFFSET`,
     `DEVICE_LEVEL2_OFFSET` and `DEVICE_LEVEL3_OFFSET`, the device level 3s one
@@ -312,8 +312,8 @@ entered once has no storage a second thread could have.
   | 1 rest | everything else in the low half | INVALID — which is what makes `UNMAPPED_PROBE` fault |
   | device 2 | the block holding the console and the block of the virtio-mmio transports (`DEVICE_WINDOW_BASES`) | a table -> device level 3 each; every other entry INVALID |
   | device 3 | 512 pages of a device block, one table per block | reset: INVALID (`DESC_ABSENT`). Granted: `Device-nGnRE`, EL0 RW, never executable |
-  | 2 | the first 4 MiB of RAM | tables -> level 3: the grant window; every other entry INVALID |
-  | 3 | 1024 pages | reset: INVALID (`DESC_ABSENT`). Granted: EL0 RO or RW, `PXN` always |
+  | 2 | the first 64 MiB of RAM | tables -> level 3: the grant window; every other entry INVALID |
+  | 3 | 16384 pages | reset: INVALID (`DESC_ABSENT`). Granted: EL0 RO or RW, `PXN` always |
 
   Kernel linear map (`TTBR1_EL1`, global, EL1 only):
 

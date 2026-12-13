@@ -2093,6 +2093,13 @@ its wait word instead (below, §7). Ops `Arm`/`Disarm`; rights `TimerRight.Arm`
   the same way, and disarming an unarmed one is a no-op, deliberately opposite
   to §9's ack-with-no-fire — a one-shot disarms itself, so cancelling a
   timeout that just expired is an ordinary race rather than a caller error.
+- **`Arm` and `Disarm` answer the fire count they clear.** Each first brings
+  the Timer up to the clock as a wait's look does (a one-shot whose deadline
+  has passed with its interrupt not yet serviced counts one, and a periodic
+  Timer every period passed), then clears the schedule and the count, and
+  answers the count it cleared in the value word. So every fire has one owner
+  under the kernel lock: the wait that delivered it, or the `Arm` or `Disarm`
+  that cleared it, never both and never neither.
 
 **One hardware timer, three customers.** Both machines have a single
 comparator per core, and core 0's carries all three customers: core 0's
@@ -4454,7 +4461,7 @@ can ask about (`SystemOp.TierGet`, §2.8):
 
 | target | tier | in the gate? | notes |
 |---|---|---|---|
-| arm64 `virt` | 1 | yes — Profile B | per-process table sets, higher-half kernel, `map` places. A process's RAM rows lie in a page-granular window of the first 4 MiB of RAM, and a child is linked at `hal.USER_IMAGE_BASE`, 2 MiB into it, so a destination longer than 2 MiB is one this profile cannot grant, and `ProcessCreate` answers it `BadImage` (§2.7) |
+| arm64 `virt` | 1 | yes — Profile B | per-process table sets, higher-half kernel, `map` places. A process's RAM rows lie in a page-granular window of the first 64 MiB of RAM, and a child is linked at `hal.USER_IMAGE_BASE`, 2 MiB into it, so a destination longer than 62 MiB is one this profile cannot grant, and `ProcessCreate` answers it `BadImage` (§2.7) |
 | riscv32 `virt` | 2 | yes — Profile A | PMP regions replayed through the one seam; each resident image linked for its own region, the living identity-tier demonstration |
 | riscv32 `virt`, flat build profile | 3 | yes — a third run | a module swap over the same board: `prot_*` no-ops, PMP opened with one TOR entry, `prot_isolated()` false. No new toolchain, and the tier-3 story's test target |
 | ESP32-C3 | 2, at the floor | no — a board smoke (`make sos-smoke-esp32c3`), not gating | 16 PMP entries exactly, 400 KB SRAM; XIP is the entry price |

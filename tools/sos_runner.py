@@ -957,6 +957,8 @@ QUOTA_SET_BELOW_HELD_PKG = os.path.join(TESTS_DIR, "quota-set-below-held")
 QUOTA_SET_ROWS_PKG = os.path.join(TESTS_DIR, "quota-set-rows")
 QUOTA_SET_HANDLES_PKG = os.path.join(TESTS_DIR, "quota-set-handles")
 HANDLE_BLOCKS_QUOTA_PKG = os.path.join(TESTS_DIR, "handle-blocks-quota")
+HANDLE_BLOCKS_WIDE_PKG = os.path.join(TESTS_DIR, "handle-blocks-wide")
+DCZID_PKG = os.path.join(TESTS_DIR, "dczid")
 HANDLE_BLOCKS_SHORT_PKG = os.path.join(TESTS_DIR, "handle-blocks-short")
 HANDLE_BLOCKS_PAST_LONGEST_PKG = os.path.join(TESTS_DIR,
                                               "handle-blocks-past-longest")
@@ -2302,7 +2304,7 @@ ARCHES = [
         # a newer emulator changing its default would swap the hardware under a
         # kernel that cannot say so.
         "qemu_args": ["-M", "virt,gic-version=3", "-cpu", "neoverse-v1",
-                      "-smp", "2"],
+                      "-smp", "2", "-m", "512M"],
         # The kernel stops the machine with PSCI, which exits the emulator
         # with status 0, and says its status on the console's last line
         # (`_console_exit`; hal/arm64/kernel/sink.c).
@@ -2330,11 +2332,12 @@ ARCHES = [
         "hal_asm": [],
         "hex_width": 16,
         # The one virtual base every image on this board is linked at,
-        # mirroring `hal.USER_IMAGE_BASE` and `hal/arm64/user/user.ld`. It is
-        # also root's physical destination: root is the one process whose two
-        # addresses coincide.
+        # mirroring `hal.USER_IMAGE_BASE` and `hal/arm64/user/user.ld`.
         "root_entry": 0x40200000,
-        "root_region": (0x40200000, 0x40000),
+        # Root's physical region, mirroring `hal.ROOT_LOAD_BASE` and
+        # `ROOT_REGION_TOP`: above the kernel's 32 MiB region, so not the
+        # address root sees its image at.
+        "root_region": (0x42000000, 0x40000),
         # Mirroring `hal.ROOT_STACK_LEN`: the stack proper and its guard page.
         "stack_len": ISOLATED_STACK_LEN,
         # A child's destination frames: physical, and not an address any
@@ -2345,7 +2348,7 @@ ARCHES = [
         # The frames must be RAM the linear map covers (`map_source_ok`), while
         # the virtual range must land in the HAL's grant window
         # (`map_target_ok`).
-        "child_region_base": 0x40240000,
+        "child_region_base": 0x42040000,
         # This controller has a software trigger, so the selftest line is a
         # software-generated one and no device is involved.
         "selftest_line": 5,
@@ -2353,7 +2356,7 @@ ARCHES = [
         # frames only have to be RAM the linear map covers (`map_source_ok`);
         # the grant window bounds the virtual range it can be mapped at
         # (`map_target_ok`).
-        "pool_base": 0x40280000,
+        "pool_base": 0x42080000,
         "pool_len": 0x40000,
         # The protection grain, mirroring `hal.PROT_GRAIN`: the one granularity
         # a pool accepts, which `available` answers as its set.
@@ -2363,18 +2366,19 @@ ARCHES = [
         "map_places": True,
         # How long a child's destination may be: a process's RAM rows lie in
         # the HAL's page-granular window (`map_target_ok`), which ends this far
-        # above `hal.USER_IMAGE_BASE`, and a destination's top is its stack
-        # grant's. The riscv32 profiles have no such window; any RAM serves.
-        "image_window_len": 0x200000,
+        # above `hal.USER_IMAGE_BASE` (`USER_RAM_TOP`), and a destination's
+        # top is its stack grant's. The riscv32 profiles have no such window;
+        # any RAM serves.
+        "image_window_len": 0x3E00000,
         # The console UART's page, mirroring `hal.DEVICE_GRANT_BASE` / `_LEN`.
         "device_base": 0x09000000,
         "device_len": 0x1000,
         # What the board's `[limits.default]` comes to (`board_limits`): the
-        # riscv32 board's areas, and the grant budget's sixteen rows less an
-        # image's four.
+        # riscv32 board's areas, and the board file's mapping default
+        # (`hal/arm64/board.toml`); the grant budget is `hal.GRANT_ROW_BUDGET`.
         "board_areas": VIRT_BOARD_AREAS,
         "board_mappings": 12,
-        "grant_budget": 16,
+        "grant_budget": 64,
     },
     # =========================================================================
     # The flat build profile
@@ -2474,13 +2478,12 @@ ARM64_HVF = dict(
     label="arm64-hvf",
     cpu_key="arm64-hvf",
     qemu_args=["-M", "virt,gic-version=3", "-accel", "hvf", "-cpu", "host",
-               "-smp", "2"],
-    exclude={
-        "armprof_ipc": "the case's `-icount` counts guest instructions, "
-                       "which a hardware accelerator does not emulate",
-        "armprof_syscall": "the case's `-icount` counts guest instructions, "
-                           "which a hardware accelerator does not emulate",
-    })
+               "-smp", "2", "-m", "512M"],
+    # A case that asks for `-icount` counts guest instructions, which a
+    # hardware accelerator does not emulate (QEMU refuses the pair), so the
+    # profile leaves out every such case by its arguments, with this reason.
+    exclude_icount="the case's `-icount` counts guest instructions, which a "
+                   "hardware accelerator does not emulate")
 
 # The profiles `--arch` also names, which the gate's default run does not.
 EXTRA_PROFILES = [ARM64_HVF]
@@ -6116,11 +6119,12 @@ _EDGE_AREAS = [{"kind": "processes", "slots": 1},
 
 # The largest default each quota kind may carry over `_EDGE_AREAS`: one below
 # its slab's capacity, the handle table's for `handle`, and for `mapping` the
-# grant rows an image leaves, which binds before the Mapping slab does.
+# slab's, unless the grant rows an image leaves bind first (a board whose
+# budget is small).
 _EDGE_QUOTAS = {"thread": 8, "event": 9, "waiter": 5, "timer": 10,
                 "memory": 16, "iomemory": 11,
-                "mapping": lambda f: (f["limits"]["budget"]
-                                      - f["limits"]["image_rows"]),
+                "mapping": lambda f: min(f["limits"]["budget"]
+                                         - f["limits"]["image_rows"], 12),
                 "handle": lambda f: f["limits"]["handles"] - 1, "pipe": 4}
 
 # Each quota kind's default at its slab's capacity over `_EDGE_AREAS`: refused.
@@ -9967,6 +9971,28 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # `Timer.Arm` and `Timer.Disarm` answer the fire count they clear
+        # after bringing the Timer up to the clock. A harness kernel, so no
+        # interrupt is taken: each section waits for the hardware's interrupt
+        # to be pending, which says the deadline passed with the interrupt
+        # unserviced, and then runs the op's own sequence by hand. A periodic
+        # count is bracketed by clock reads either side of the call, so no
+        # assertion reads a duration. `timer_cleared_mutant_disarm` and
+        # `_mutant_arm` drop the look from one op each.
+        "name": "timer_cleared",
+        "src": os.path.join(TESTS_DIR, "timer_cleared.saw"),
+        "expect_out": ["SOS cleared: on ",
+                       "SOS cleared: oneshot disarm untouched={one} "
+                       "cleared={one} held={zero} armed={zero} "
+                       "interrupt={zero}",
+                       "SOS cleared: oneshot rearm cleared={one} "
+                       "ready={zero}",
+                       "SOS cleared: periodic atleast={one} bracketed={one} "
+                       "held={zero}",
+                       "SOS cleared: unarmed disarm={zero} arm={zero}"],
+        "expect_clean_exit": True,
+    },
+    {
         # A call made in a loop cannot hold off the scheduler tick, end to end.
         # With the tick on, a worker thread runs only when the tick takes the
         # processor from the initial thread, which never parks: it reads the
@@ -13348,7 +13374,7 @@ TEST_CASES = [
         "root_pkg": QUOTA_SET_ROWS_PKG,
         "children": [CHILD_BYE_PKG],
         "pool": True,
-        "limits": {"slabs": {"mappings": 8}},
+        "limits": {"slabs": {"mappings": 64}},
         "expect_out": ["{banner}",
                        "SOS quotarows: child mapping row limit=2 used=1",
                        "SOS quotarows: root's own free rows taken",
@@ -13369,7 +13395,7 @@ TEST_CASES = [
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": QUOTA_SET_ROWS_CHILD_PKG,
         "children": [CHILD_QUOTA_TWOSEG_PKG],
-        "limits": {"slabs": {"mappings": 8}},
+        "limits": {"slabs": {"mappings": 64}},
         "expect_out": ["{banner}",
                        "SOS quotarowschild: one above root's own free rows: "
                        "taken",
@@ -13437,6 +13463,24 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # A table of 200 entries: the row is 200, eleven blocks past the
+        # body's entries, and the child holds all 200 and prints through the
+        # last.
+        "name": "handle_blocks_wide",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": HANDLE_BLOCKS_WIDE_PKG,
+        "children": [CHILD_BLOCKS_FILL_PKG],
+        "limits": {"slabs": {"handle-blocks": 11}},
+        "expect_out": ["{banner}",
+                       "SOS: slab area kind={thirteen} slots=",
+                       "SOS blockswide: child handle row limit=200",
+                       "SOS blocksfill: held=200 limit=200, the last printed=1, "
+                       "then over its quota",
+                       "SOS blockswide: child ended status=65736",
+                       "SOS blockswide: done"],
+        "expect_clean_exit": True,
+    },
+    {
         # Short of blocks: refused, the row unmoved, and nothing kept that
         # a second child's row would then miss.
         "name": "handle_blocks_short",
@@ -13454,19 +13498,19 @@ TEST_CASES = [
     },
     {
         # The longest table: with a block more than a table may take in
-        # the slab, 129 is refused by the bound and 128 taken; filled to its
+        # the slab, 241 is refused by the bound and 240 taken; filled to its
         # last index, the table still resolves a zero index field to nothing.
         "name": "handle_blocks_past_longest",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": HANDLE_BLOCKS_PAST_LONGEST_PKG,
         "children": [CHILD_BLOCKS_FILL_PKG],
-        "limits": {"slabs": {"handle-blocks": 7}},
+        "limits": {"slabs": {"handle-blocks": 14}},
         "expect_out": ["{banner}",
-                       "SOS blockslongest: limit 129: no room for what was "
+                       "SOS blockslongest: limit 241: no room for what was "
                        "asked",
                        "SOS blockslongest: the row still reads limit=16",
-                       "SOS blockslongest: limit 128 taken, reads limit=128",
-                       "SOS blocksfill: held=128 limit=128, the last "
+                       "SOS blockslongest: limit 240 taken, reads limit=240",
+                       "SOS blocksfill: held=240 limit=240, the last "
                        "printed=1, then over its quota",
                        "SOS blocksfill: the table is full; releasing the "
                        "word 0",
@@ -16661,19 +16705,37 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
-        # A child whose heaps' pools come to 2 MiB on arm64
+        # A process that maps 48 MiB and touches every page
+        # (`tests/images/stock_wide_map_arm64.toml`, `tests/stock-wide-map`):
+        # the grant window holds a span far past the 2 MiB it once had, and
+        # the pool, the mapping and every page's own translation hold with
+        # it.
+        "name": "stock_wide_map",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "stock_wide_map_arm64.toml"},
+        "expect_out": ["{banner}",
+                       "SOS widemap: mapped 48 MiB: yes",
+                       "SOS widemap: every page holds its own number: yes",
+                       "SOS: process exit: code={zero} process={one}",
+                       "root: wide ended status=65536"],
+        "expect_tail": "root: wide ended status=65536",
+        "expect_clean_exit": True,
+    },
+    {
+        # A child whose heaps' pools come to 64 MiB on arm64
         # (`tests/images/stock_heap_wide_arm64.toml`,
         # `tests/stock-heap-wide`): every process links at one address and
         # its rows lie above its image inside the grant window, so its region
-        # and pools pass the 2 MiB above the link address, and the builder
+        # and pools pass the 62 MiB above the link address, and the builder
         # refuses the image once it has measured the region
         # (`sosimage.product.check_windows`).
         "name": "stock_heap_window",
         "arches": ["arm64"],
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "image_file": {"arm64": "stock_heap_wide_arm64.toml"},
-        "expect_build_error": "and its heaps' pools, 0x200000 bytes, pass the "
-                              "0x200000 bytes its rows have above its link "
+        "expect_build_error": "and its heaps' pools, 0x4000000 bytes, pass the "
+                              "0x3e00000 bytes its rows have above its link "
                               "address on a board that translates",
         "expect_out": [],
         "expect_clean_exit": False,
@@ -16687,8 +16749,8 @@ TEST_CASES = [
         "arches": ["riscv32"],
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "image_file": {"riscv32": "stock_refused.toml"},
-        "expect_build_error": "the process client's `handles` row is 129, "
-                              "past the longest handle table (128)",
+        "expect_build_error": "the process client's `handles` row is 241, "
+                              "past the longest handle table (240)",
         "expect_out": [],
         "expect_clean_exit": False,
     },
@@ -18326,7 +18388,7 @@ TEST_CASES = [
     #
     # Root's three counts are the capacities at boot, before any donation
     # (`tests/image-limits`): five Waiters, three children beside root, and
-    # three donations to the raised Memory slab before the fourth meets the
+    # seven donations to the raised Memory slab before the eighth meets the
     # extent table, which the area took one row of.
     {
         "name": "image_limits",
@@ -18349,7 +18411,7 @@ TEST_CASES = [
                        "SOS imglimits: children before any donation=3",
                        "SOS imglimits: the next child refused: "
                        "no room for what was asked",
-                       "SOS imglimits: memory donations taken=3",
+                       "SOS imglimits: memory donations taken=7",
                        "SOS imglimits: the next donation refused: "
                        "no room for what was asked",
                        "SOS imglimits: done"],
@@ -18493,12 +18555,12 @@ TEST_CASES = [
 
     # An image whose areas outgrow the kernel's memory is a link error naming
     # it, on every board's script: the kernel's `.bss` would run into root's
-    # region. A hundred thousand Events, and the attachments derived from
+    # region. A million Events, and the attachments derived from
     # them, are more than any profile's kernel region holds.
     {
         "name": "image_limits_overrun",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
-        "limits": {"slabs": {"events": 100000}},
+        "limits": {"slabs": {"events": 1000000}},
         "expect_build_error": "kernel .bss overruns ROOT_LOAD_BASE",
         "expect_out": [],
         "expect_clean_exit": False,
@@ -18643,13 +18705,13 @@ TEST_CASES = [
     # slab holds them, and past what the slab holds at boot. Exactly the
     # longest table is taken, and the boot goes on to the root image.
     _slab_stop("slab_block_root_blocks_past_longest",
-               {"root_blocks": 7,
-                "areas": [{"kind": "handle-blocks", "slots": 7}]},
+               {"root_blocks": 14,
+                "areas": [{"kind": "handle-blocks", "slots": 14}]},
                "root's handle blocks are more than MAX_TABLE_BLOCKS"),
     _slab_taken("slab_block_root_blocks_longest",
-                {"root_blocks": 6,
-                 "areas": [{"kind": "handle-blocks", "slots": 6}]},
-                [("{thirteen}", "{six}")]),
+                {"root_blocks": 13,
+                 "areas": [{"kind": "handle-blocks", "slots": 13}]},
+                [("{thirteen}", "{thirteen}")]),
     _slab_stop("slab_block_root_blocks_past_capacity", {"root_blocks": 1},
                "root's handle blocks are more than the HandleBlocks slab "
                "holds"),
@@ -18868,6 +18930,22 @@ TEST_CASES = [
                                                   - f["limits"]["image_rows"])}},
                 [("{seven}", "{grant_budget}")]),
 
+    {
+        # `SCTLR_EL1.DZE` is set: EL0 reads `DCZID_EL0` with `DZP` clear and
+        # zeroes a block with `dc zva` (`tests/dczid`). arm64 only, on the
+        # emulated core and under the hardware accelerator alike.
+        # `dczid_mutant_dze_clear` clears the bit in both of `boot.S`'s
+        # writes of `SCTLR_EL1` (`native_mutate`), so the register reads
+        # `DZP` set, which the expectations must see.
+        "name": "dczid",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DCZID_PKG,
+        "expect_out": ["{banner}",
+                       "SOS dczid: DZP clear: yes",
+                       "SOS dczid: dc zva zeroed exactly its block: yes"],
+        "expect_clean_exit": True,
+    },
     {
         # =====================================================================
         # The tier word itself
@@ -20609,12 +20687,12 @@ TEST_CASES = [
         # segment and creates from it into a destination of two MiB and a
         # grain, out of a pool long enough to hold it: on arm64, where every
         # image links at one base and a process's RAM rows lie in a
-        # page-granular window that ends two MiB above it, that is
-        # `BadImage`; on the riscv32 profiles it loads
-        # (`{wide_destination}`). The room for processes and for handles,
-        # each counted by holding what it makes until one is refused, is the
-        # same after it as before. A destination of exactly two MiB then
-        # loads on every profile.
+        # page-granular window that ends 62 MiB above it, that loads, as it
+        # does on the riscv32 profiles (`{wide_destination}`, which would be
+        # `BadImage` on a board whose window ended below it). The room for
+        # processes and for handles, each counted by holding what it makes until
+        # one is refused, is the same after it as before. A destination of
+        # exactly two MiB then loads on every profile.
         "name": "destination_past_window",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": DEST_WINDOW_PKG,
@@ -23720,6 +23798,60 @@ def _arm64_hal_mutants(cases):
 
 TEST_CASES += _arm64_hal_mutants(TEST_CASES)
 
+
+def _timer_cleared_mutants(cases):
+    """`timer_cleared`'s checks, each held to a core with one slip (`mutate`),
+    red when the case sees it:
+
+    - `timer_cleared_mutant_disarm`: `Disarm` answers the count without the
+      look, so a deadline that passed with its interrupt unserviced answers 0.
+    - `timer_cleared_mutant_arm`: the same for `Arm`.
+    """
+    base = {c["name"]: c for c in cases}["timer_cleared"]
+    look = ("    catch_up_timer(slot, now)\n"
+            "    let cleared = timers().at(slot).fires\n")
+    return [
+        dict(base, name="timer_cleared_mutant_disarm", expect_red=True,
+             red_by=["SOS cleared: oneshot disarm untouched={one} "
+                     "cleared={zero}"],
+             mutate=[("time.saw", look + "    timers().at(slot).disarm()",
+                      "    let cleared = timers().at(slot).fires\n"
+                      "    timers().at(slot).disarm()")]),
+        dict(base, name="timer_cleared_mutant_arm", expect_red=True,
+             red_by=["SOS cleared: oneshot rearm cleared={zero}"],
+             mutate=[("time.saw", look + "    timers().at(slot).arm(",
+                      "    let cleared = timers().at(slot).fires\n"
+                      "    timers().at(slot).arm(")]),
+    ]
+
+
+TEST_CASES += _timer_cleared_mutants(TEST_CASES)
+
+
+def _dczid_mutants(cases):
+    """`dczid`'s check, held to a kernel with one slip (`native_mutate`, the
+    HAL's `boot.S`), red when the case sees it, on the emulated core and under
+    the hardware accelerator alike:
+
+    - `dczid_mutant_dze_clear`: both writes of `SCTLR_EL1` clear `DZE`, so
+      `DCZID_EL0` reads `DZP` set at EL0.
+    """
+    base = {c["name"]: c for c in cases}["dczid"]
+    msr = "    msr     sctlr_el1, x1\n    isb\n\n"
+    clear = "    bic     x1, x1, #0x4000\n"
+    return [
+        dict(base, name="dczid_mutant_dze_clear", expect_red=True,
+             red_by=["SOS dczid: DZP clear: yes"],
+             native_mutate=[
+                 ("boot.S", msr + "    /* Into the high half",
+                  clear + msr + "    /* Into the high half"),
+                 ("boot.S", msr + "    ldr     x0, =.Lsec_high",
+                  clear + msr + "    ldr     x0, =.Lsec_high")]),
+    ]
+
+
+TEST_CASES += _dczid_mutants(TEST_CASES)
+
 # The kernel stack's depth, measured on cases that exercise the heaviest
 # paths. Each name below is an existing case, run again on `stack_peak.saw`,
 # the shipping kernel with the stack report on: the run ends with the stack's
@@ -26015,7 +26147,50 @@ def _link_image(builder, profile, case, arch, output, flash=None,
     if case.get("script_without_slab_gathering"):
         profile = _profile_without_slab_gathering(profile,
                                                   description["staging"])
+    if case.get("native_mutate"):
+        profile = _profile_with_native_mutation(builder, profile, case,
+                                                description["staging"])
     return _run_sosimage(builder, ["link", profile, path])
+
+
+def _profile_with_native_mutation(builder, profile, case, staging):
+    """A copy of `profile`'s description, in `staging`, whose native units
+    are compiled again in `staging` with the case's `native_mutate` edits
+    made: a list of (file name of a native unit, text, replacement), each text
+    found once. The case links against these objects and the kernel it names,
+    so the edit is a slip in the HAL's assembly or C alone. A mutant case holds
+    the clean case's expectations and must be red (`expect_red`). Every unit's
+    object is moved into `staging`, so no other case's link reads one that is
+    being written."""
+    with open(profile) as f:
+        description = json.load(f)
+    native_dir = os.path.join(staging, "native_mutant")
+    shutil.rmtree(native_dir, ignore_errors=True)
+    os.makedirs(native_dir)
+    units = []
+    for unit in description["native"]:
+        name = os.path.basename(unit["source"])
+        source = os.path.join(native_dir, name)
+        shutil.copyfile(unit["source"], source)
+        units.append(dict(source=source,
+                          object=os.path.join(native_dir, name + ".o")))
+    for rel, old, new in case["native_mutate"]:
+        unit = next((u for u in units
+                     if os.path.basename(u["source"]) == rel), None)
+        if unit is None:
+            raise ToolError(f"mutant {case['name']}: no native unit {rel!r}")
+        with open(unit["source"]) as f:
+            text = f.read()
+        if text.count(old) != 1:
+            raise ToolError(f"mutant {case['name']}: {rel} holds "
+                            f"{text.count(old)} copies of {old!r}, not one")
+        with open(unit["source"], "w") as f:
+            f.write(text.replace(old, new))
+    description["native"] = units
+    out = os.path.join(native_dir, "sosimage.profile.json")
+    _write_json(out, description)
+    _run_sosimage(builder, ["native", out])
+    return out
 
 
 def _profile_without_slab_gathering(profile, staging):
@@ -27246,8 +27421,16 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     # A profile may also name cases it cannot run, each with its reason
     # (`ARM64_HVF`'s `exclude`). They are printed with the rows, never dropped
     # silently.
-    unrunnable = [c for c in cases if c["name"] in arch.get("exclude", ())]
-    cases = [c for c in cases if c["name"] not in arch.get("exclude", ())]
+    def excluded_here(case):
+        """Why this profile cannot run `case`, or None."""
+        if case["name"] in arch.get("exclude", {}):
+            return arch["exclude"][case["name"]]
+        if arch.get("exclude_icount") and "-icount" in case.get("qemu_args", ()):
+            return arch["exclude_icount"]
+        return None
+
+    unrunnable = [c for c in cases if excluded_here(c) is not None]
+    cases = [c for c in cases if excluded_here(c) is None]
 
     def boots(case):
         """Whether the case is booted here: every case on a full profile,
@@ -27560,7 +27743,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
               f"{'case' if len(unrunnable) == 1 else 'cases'} excluded "
               f"(this profile cannot run them, and says so)")
         for case in unrunnable:
-            print(f"    - {case['name']}: {arch['exclude'][case['name']]}")
+            print(f"    - {case['name']}: {excluded_here(case)}")
     if excluded:
         print(f"  tier {arch['tier']}: {len(excluded)} isolation "
               f"{'proof' if len(excluded) == 1 else 'proofs'} excluded "

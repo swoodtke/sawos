@@ -8,7 +8,7 @@
 
 import sosabi.{SosStatus, TimerHandle, NO_HANDLE, TIMER_ARM_RECORD_DOUBLEWORDS,
                TIMER_ARM_AFTER_SLOT, TIMER_ARM_INTERVAL_SLOT,
-               timer_arm_record_bytes, MINT_OP}
+               timer_arm_record_bytes, MINT_OP, TimerOp}
 
 import sos.floor.{checked, sos_handle_release, sos_timer_arm, sos_timer_disarm,
                   ALL_RIGHTS, call_value, handle_rights}
@@ -112,6 +112,25 @@ extension Timer {
         checked(sos_timer_disarm(self.handle))
     }
 
+    /// `arm`, answering the fires the replaced schedule had counted and no
+    /// wait had delivered, as of the call: a deadline that passed with its
+    /// interrupt not yet serviced is counted. Requires `TimerRight.Arm`.
+    ///
+    /// The count has one owner: the fires a re-arm clears are the ones this
+    /// returns, so a caller that owes the fires an action takes them from
+    /// here and never from a wait that raced the call.
+    public func arm_fires(&self, after_ns: UInt64,
+                          interval_ns: UInt64 = 0) -> Result<UInt, SosStatus> {
+        arm_fires_from_frame(self.handle, after_ns, interval_ns)
+    }
+
+    /// `disarm`, answering the fires it cleared, as `arm_fires` does.
+    /// Disarming a timer that is not armed answers whatever fires it still
+    /// held, which is zero unless a wait had not yet delivered them.
+    public func disarm_fires(&self) -> Result<UInt, SosStatus> {
+        call_value(self.handle, TimerOp.Disarm as UInt, 0, 0, 0)
+    }
+
     /// Mint a sibling of this Timer handle, narrowed by a keep mask: the
     /// universal `MINT_OP`, on `System.mint`'s exact terms. Requires the
     /// universal `TimerRight.Mint` on this handle.
@@ -143,4 +162,15 @@ func arm_from_frame(handle: TimerHandle, after_ns: UInt64,
     buf[TIMER_ARM_INTERVAL_SLOT] = interval_ns
     checked(sos_timer_arm(handle, (&var buf) as UnsafePointer<UInt64>,
                           timer_arm_record_bytes() as UInt))
+}
+
+/// The `unsafe` half of `Timer.arm_fires`, as `arm_from_frame` is of `arm`.
+func arm_fires_from_frame(handle: TimerHandle, after_ns: UInt64,
+                          interval_ns: UInt64) unsafe -> Result<UInt, SosStatus> {
+    var buf: [UInt64; TIMER_ARM_RECORD_DOUBLEWORDS] = [0; TIMER_ARM_RECORD_DOUBLEWORDS]
+    buf[TIMER_ARM_AFTER_SLOT] = after_ns
+    buf[TIMER_ARM_INTERVAL_SLOT] = interval_ns
+    call_value(handle, TimerOp.Arm as UInt,
+               ((&var buf) as UnsafePointer<UInt64>) as UInt,
+               timer_arm_record_bytes() as UInt, 0)
 }

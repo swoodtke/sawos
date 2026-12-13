@@ -6,4 +6,4 @@
 // `tests/poolbase_arm64.c` answers where a mapped page of the pool appears,
 // which on this board is another address: a mapping is placed by the kernel.
 
-unsigned long sos_test_pool_frames(void) { return 0x40280000UL; }
+unsigned long sos_test_pool_frames(void) { return 0x42080000UL; }
