@@ -3983,7 +3983,7 @@ def _area_ops_cases():
     cases = [
         case("area_basics", "basics", [ok] * 2),
         case("area_unaligned", "unaligned", [ok] * 3),
-        case("area_full", "full", [ok]),
+        case("area_full", "full", [ok] * 3),
         case("area_overlap", "overlap", [ok] * 2),
         case("area_query", "query", [ok] * 2),
         case("area_server_range", "server_range",

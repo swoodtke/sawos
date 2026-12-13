@@ -64,7 +64,8 @@
 import sosabi.{SosStatus, CALL_NOT_STAGED, PipeInletHandle, PipeInletOp, PipeOutletHandle,
                PipeOutletOp, PipeReplyHandle, PipeRequestHandle, MINT_OP,
                NO_HANDLE, PIPE_BODY_BYTES, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
-               PipeAreaAccess,
+               PipeAreaAccess, PipeAreaRecord, PipeSendAreasRecord,
+               PIPE_AREA_LEN_MAX, pipe_send_areas_record_bytes,
                BootHandleKind, InletLevel, OutletLevel, ReplyLevel,
                MemoryHandle, PoolHandle, IoMemoryHandle, EventHandle,
                ThreadHandle,
@@ -84,7 +85,9 @@ import sos.floor.{ALL_RIGHTS, call_value, checked, polled_ok,
                   sos_pipe_outlet_take, sos_pipe_reply_ready,
                   sos_pipe_reply_resolve,
                   sos_pipe_request_reply, sos_pipe_request_reply_wait,
+                  sos_pipe_request_read_area, sos_pipe_request_write_area,
                   sos_waiter_wait, handle_rights}
+import sosrt.areasplit.{area_pieces, area_piece_len}
 import sos.exec.{arm_drive, disarm_drive, ended_early, count_send_fallback}
 import sos.waiter.{AttachMode, Waiter, mode_flag}
 import sos.memory.{Memory}
@@ -336,6 +339,87 @@ extension PipeHandles {
     }
 }
 
+/// One area a request lends, as the record it arrived in describes it.
+public struct PipeAreaInfo {
+    /// What the server may do with the area, named from its side.
+    public access: PipeAreaAccess,
+    /// The area's length in bytes; 0 for an absent slot.
+    public len: UInt,
+}
+
+/// The memory a request lends its server: up to `PIPE_MSG_AREAS` slots, each
+/// at most `PIPE_AREA_LEN_MAX` bytes of this process's memory and each lent
+/// for the server to read or to write (spec §2.1).
+///
+/// A value, not a capability: it holds addresses and lengths and nothing owns
+/// them. Lending is what is `unsafe`, because the promise that the bytes stay
+/// mapped, with the access lent, until the exchange ends is the caller's and
+/// Saw has no lifetime to carry it. `send_reading` and `send_writing` are the
+/// forms where the call itself is the exchange. The kernel holds nothing in
+/// place, so a copy that finds the bytes gone ends this process with
+/// `BadBuffer`, as a buffer gone at any late door does.
+///
+/// A slot that is not lent is empty, and a send reads it as no area. The
+/// kernel checks every slot at the send (`BadArg` for a length past
+/// `PIPE_AREA_LEN_MAX`, `BadBuffer` for bytes the process's rows do not grant
+/// for the access), so a lend asks nothing itself.
+public struct PipeAreas {
+    public(package) slots: [PipeAreaRecord; PIPE_MSG_AREAS],
+}
+
+extension PipeAreas {
+    /// No area lent in any slot.
+    public static func none() -> PipeAreas {
+        PipeAreas(slots: [PipeAreaRecord(addr: 0, len: 0, access: 0);
+                          PIPE_MSG_AREAS])
+    }
+
+    /// Lend `len` bytes at `addr` in slot `at` for the server to read (a
+    /// path, the bytes of a `write`). A slot lent before is replaced. `at`
+    /// outside `0 ..< PIPE_MSG_AREAS` panics: the count is published.
+    ///
+    /// `unsafe`: the bytes must stay mapped and readable until the exchange
+    /// ends, which is when the reply is written or the claim is dropped or
+    /// given away (spec §2.1).
+    public func lend_read(&var self, at: Int, addr: UInt, len: UInt) unsafe {
+        self.put_slot(at, addr, len, PipeAreaAccess.Read)
+    }
+
+    /// The same, for the server to write (the buffer of a `read`).
+    public func lend_write(&var self, at: Int, addr: UInt, len: UInt) unsafe {
+        self.put_slot(at, addr, len, PipeAreaAccess.Write)
+    }
+
+    func put_slot(&var self, at: Int, addr: UInt, len: UInt,
+              access: PipeAreaAccess) {
+        if at < 0 || at >= PIPE_MSG_AREAS {
+            panic("PipeAreas: slot out of range: {} (slots {})", at,
+                  PIPE_MSG_AREAS)
+        }
+        self.slots[at] = PipeAreaRecord(addr: addr, len: len,
+                                        access: access as UInt)
+    }
+
+    /// Lend the `len` bytes at `addr` as consecutive areas from slot 0, each
+    /// at most `PIPE_AREA_LEN_MAX` long. `NoResource`, with nothing lent, when
+    /// the run needs more areas than `PIPE_MSG_AREAS`. A run of no bytes lends
+    /// nothing.
+    func lend_run(&var self, addr: UInt, len: UInt,
+                  access: PipeAreaAccess) -> Result<Void, SosStatus> {
+        let piece_max = PIPE_AREA_LEN_MAX as UInt
+        let pieces = try area_pieces(len, piece_max, PIPE_MSG_AREAS) catch {
+            return SosStatus.NoResource
+        }
+        var at = 0
+        while at < pieces {
+            self.put_slot(at, addr + (at as UInt) * piece_max,
+                      area_piece_len(len, piece_max, at), access)
+            at = at + 1
+        }
+        return
+    }
+}
+
 /// A message: how many of its bytes are real, the handles it carried, the pid
 /// of the process that sent it, and the bytes.
 ///
@@ -358,14 +442,6 @@ extension PipeHandles {
 /// leaves the sender's table at the post, so there is no window in which one
 /// can go stale and no way for a slot to arrive empty that the sender did not
 /// choose.
-/// One area a request lends, as the record it arrived in describes it.
-public struct PipeAreaInfo {
-    /// What the server may do with the area, named from its side.
-    public access: PipeAreaAccess,
-    /// The area's length in bytes; 0 for an absent slot.
-    public len: UInt,
-}
-
 public struct PipeMsg {
     public len: UInt,
     public handles: [PipeHandle?; PIPE_MSG_HANDLES],
@@ -860,7 +936,8 @@ extension PipeInlet {
     public func post(&self, body: &[UInt8; PIPE_BODY_BYTES],
                      len: UInt) -> Result<PipeReply, SosStatus> {
         var none = PipeHandles.none()
-        return post_body(self.handle, &body, len, &var none)
+        let no_areas = PipeAreas.none()
+        return post_body(self.handle, &body, len, &var none, &no_areas, false)
     }
 
     /// The same post, carrying handles (spec §2.1's `send(data?, handles?)`).
@@ -901,7 +978,8 @@ extension PipeInlet {
     /// the kernel terminates the caller with a `BadArg` fault.
     public func post_with(&self, body: &[UInt8; PIPE_BODY_BYTES], len: UInt,
                           handles: &var PipeHandles) -> Result<PipeReply, SosStatus> {
-        post_body(self.handle, &body, len, &var handles)
+        let no_areas = PipeAreas.none()
+        post_body(self.handle, &body, len, &var handles, &no_areas, false)
     }
 
     /// Send a message and wait for its answer in one trap: §2.1's `send`.
@@ -951,7 +1029,8 @@ extension PipeInlet {
     public func send(&self, body: &[UInt8; PIPE_BODY_BYTES],
                      len: UInt) -> Result<PipeMsg, SosStatus> {
         var none = PipeHandles.none()
-        return call_body(self.handle, &body, len, &var none)
+        let no_areas = PipeAreas.none()
+        return call_body(self.handle, &body, len, &var none, &no_areas, false)
     }
 
     /// The same call, carrying handles. Everything `post_with` says about when
@@ -970,7 +1049,67 @@ extension PipeInlet {
     /// connection in the carrier terminates the caller with a `BadArg` fault.
     public func send_with(&self, body: &[UInt8; PIPE_BODY_BYTES], len: UInt,
                           handles: &var PipeHandles) -> Result<PipeMsg, SosStatus> {
-        call_body(self.handle, &body, len, &var handles)
+        let no_areas = PipeAreas.none()
+        call_body(self.handle, &body, len, &var handles, &no_areas, false)
+    }
+
+    /// The same post, lending `areas` to the server (spec §2.1). The kernel
+    /// checks every slot before it stages anything: a length past
+    /// `PIPE_AREA_LEN_MAX` terminates the caller with `BadArg`, and a slot
+    /// whose bytes this process's rows do not grant for the access lent (or
+    /// that run into code) with `BadBuffer`. Nothing is delivered then.
+    ///
+    /// Everything `post_with` says of the carrier and the answers holds. The
+    /// areas stay as the caller built them, whatever the answer: the kernel
+    /// keeps numbers, not the value, and a lent area is the caller's to keep
+    /// mapped until the exchange ends, which is when the reply is written or
+    /// the claim is dropped or given away. The claim returned is that
+    /// exchange's, so a caller that resolves it has the whole of it.
+    public func post_areas(&self, body: &[UInt8; PIPE_BODY_BYTES], len: UInt,
+                           handles: &var PipeHandles,
+                           areas: &PipeAreas) -> Result<PipeReply, SosStatus> {
+        post_body(self.handle, &body, len, &var handles, &areas, true)
+    }
+
+    /// The fused call, lending `areas` to the server: `post_areas` and the
+    /// wait for the answer in one trap, on `send_with`'s terms. A call that
+    /// returns has ended the exchange, so the areas are the caller's again.
+    public func send_areas(&self, body: &[UInt8; PIPE_BODY_BYTES], len: UInt,
+                           handles: &var PipeHandles,
+                           areas: &PipeAreas) -> Result<PipeMsg, SosStatus> {
+        call_body(self.handle, &body, len, &var handles, &areas, true)
+    }
+
+    /// Send a message and wait for its answer, lending `from` to the server
+    /// to read: a path, the bytes of a `write`. Safe where `lend_read` is not,
+    /// because the call is the exchange: it returns only once the reply is
+    /// written or the claim is dropped, and `from` is borrowed for exactly
+    /// that.
+    ///
+    /// A slice longer than `PIPE_AREA_LEN_MAX` is lent as consecutive areas,
+    /// from slot 0, and one longer than all of them together,
+    /// `PIPE_MSG_AREAS` times that, answers `Err(SosStatus.NoResource)` before
+    /// anything is sent: a single request cannot carry more, and a caller
+    /// with more sends more requests. An empty slice lends nothing. The rest
+    /// is `send`'s.
+    public func send_reading(&self, body: &[UInt8; PIPE_BODY_BYTES], len: UInt,
+                             from: &[UInt8]) -> Result<PipeMsg, SosStatus> {
+        var areas = PipeAreas.none()
+        var none = PipeHandles.none()
+        try areas.lend_run(slice_addr(&from), from.len() as UInt,
+                           PipeAreaAccess.Read)
+        return call_body(self.handle, &body, len, &var none, &areas, true)
+    }
+
+    /// The same, lending `into` for the server to write: the buffer of a
+    /// `read`. The server's copies are in `into` when the call returns.
+    public func send_writing(&self, body: &[UInt8; PIPE_BODY_BYTES], len: UInt,
+                             into: &var [UInt8]) -> Result<PipeMsg, SosStatus> {
+        var areas = PipeAreas.none()
+        var none = PipeHandles.none()
+        try areas.lend_run(slice_addr_mut(&var into), into.len() as UInt,
+                           PipeAreaAccess.Write)
+        return call_body(self.handle, &body, len, &var none, &areas, true)
     }
 
     /// Mint a sibling of this inlet, narrowed by a keep mask: the universal
@@ -1010,14 +1149,16 @@ extension PipeInlet {
 /// is ever seen as a number: the wrapper is built here and everything above
 /// this line owns a `PipeReply` instead.
 func post_body(handle: PipeInletHandle, body: &[UInt8; PIPE_BODY_BYTES],
-               len: UInt,
-               handles: &var PipeHandles) unsafe -> Result<PipeReply, SosStatus> {
+               len: UInt, handles: &var PipeHandles, areas: &PipeAreas,
+               lent: Bool) unsafe -> Result<PipeReply, SosStatus> {
     var staged: [UInt64; PIPE_STAGE_DWORDS] = [0; PIPE_STAGE_DWORDS]
-    var args = send_record(body_addr_for_kernel(&body, &var staged), len, &handles)
+    var args = send_areas_record(
+        send_record(body_addr_for_kernel(&body, &var staged), len, &handles),
+        &areas)
     var value: UInt = 0
     let raw = sos_pipe_inlet_post(handle,
                                   (&var args) as UnsafePointer<UInt>,
-                                  pipe_send_record_bytes() as UInt,
+                                  send_bytes(lent),
                                   (&var value) as UnsafePointer<UInt>)
     // `checked` decodes the answer: the wire still says `WouldBlock`, and the
     // typed answer puts it on the error channel.
@@ -1110,6 +1251,41 @@ func send_record(body_addr: UInt, len: UInt,
     args
 }
 
+/// The record `Post` and `Call` read: the plain send record and the area slots
+/// after it. A send that lends nothing is handed `send_bytes(false)` of it,
+/// which is the plain record alone, so the slots are read only by a send that
+/// lends.
+func send_areas_record(msg: PipeSendRecord,
+                       areas: &PipeAreas) -> PipeSendAreasRecord {
+    PipeSendAreasRecord(msg: msg, areas: areas.slots)
+}
+
+/// The address of a slice's first byte, or 0 for an empty one (which a lend
+/// of no bytes never has looked at).
+func slice_addr(bytes: &[UInt8]) unsafe -> UInt {
+    if bytes.len() == 0 {
+        return 0
+    }
+    ((&bytes[0]) as UnsafePointer<UInt8>) as UInt
+}
+
+func slice_addr_mut(bytes: &var [UInt8]) unsafe -> UInt {
+    if bytes.len() == 0 {
+        return 0
+    }
+    ((&var bytes[0]) as UnsafePointer<UInt8>) as UInt
+}
+
+/// The length of the record a send is handed: the longer one when it lends
+/// areas, the plain one when it does not.
+func send_bytes(lent: Bool) -> UInt {
+    if lent {
+        pipe_send_areas_record_bytes() as UInt
+    } else {
+        pipe_send_record_bytes() as UInt
+    }
+}
+
 /// The `unsafe` half of `PipeInlet.send`, confined to one small named helper.
 /// Neither address leaves it.
 ///
@@ -1124,10 +1300,12 @@ func send_record(body_addr: UInt, len: UInt,
 /// which distinguishes it from `post` beside it, though both decode through
 /// `checked`.
 func call_body(handle: PipeInletHandle, body: &[UInt8; PIPE_BODY_BYTES],
-               len: UInt,
-               handles: &var PipeHandles) unsafe -> Result<PipeMsg, SosStatus> {
+               len: UInt, handles: &var PipeHandles, areas: &PipeAreas,
+               lent: Bool) unsafe -> Result<PipeMsg, SosStatus> {
     var staged: [UInt64; PIPE_STAGE_DWORDS] = [0; PIPE_STAGE_DWORDS]
-    var args = send_record(body_addr_for_kernel(&body, &var staged), len, &handles)
+    var args = send_areas_record(
+        send_record(body_addr_for_kernel(&body, &var staged), len, &handles),
+        &areas)
     var reply = PipeMsgRecord(meta: PipeMsgMeta(len: 0,
                                                 kinds: [0; PIPE_MSG_HANDLES],
                                                 areas: [0; PIPE_MSG_AREAS]),
@@ -1144,7 +1322,7 @@ func call_body(handle: PipeInletHandle, body: &[UInt8; PIPE_BODY_BYTES],
         value = 0
         let raw = sos_pipe_inlet_call(handle,
                                       (&var args) as UnsafePointer<UInt>,
-                                      pipe_send_record_bytes() as UInt,
+                                      send_bytes(lent),
                                       (&var reply) as UnsafePointer<UInt>,
                                       (&var value) as UnsafePointer<UInt>)
         disarm_drive(armed)
@@ -1663,6 +1841,38 @@ extension PipeRequest {
         reply_wait_body(self.handle, &body, len, waiter.handle, &var handles)
     }
 
+    /// Copy from area `area` of the request this obligation is for, `offset`
+    /// bytes into it, into all of `into` (spec §2.1). Requires
+    /// `PipeRequestRight.Area`. The obligation is not consumed.
+    ///
+    /// The answer is the area's length for reading: what the client lent for
+    /// the server to read in that slot, 0 when it lent nothing there. A `into`
+    /// of no bytes copies nothing at offset 0 and so only asks that, with no
+    /// risk whatever was lent; a server holding a forwarded obligation, which
+    /// never saw the record the request arrived in (`PipeMsg.areas`), asks it
+    /// first.
+    ///
+    /// The caller's own mistakes terminate it: an `area` of `PIPE_MSG_AREAS`
+    /// or more, an `into` longer than `PIPE_AREA_LEN_MAX`, and a range the
+    /// area does not hold for reading (the answer is how long it is).
+    /// `PeerClosed` is a request whose client dropped its claim and `Revoked`
+    /// a client that is gone. `NoArea` is a request that no longer lends its
+    /// areas, because its sender can no longer end the lend, or is itself
+    /// being ended for having unmapped what it lent (the copy found it gone):
+    /// no one's mistake, and nothing was copied.
+    public func read_area(&self, area: Int, offset: UInt,
+                          into: &var [UInt8]) -> Result<UInt, SosStatus> {
+        area_read(self.handle, area, offset, &var into)
+    }
+
+    /// Copy all of `from` into area `area` of the request this obligation is
+    /// for, `offset` bytes into it: `read_area`'s mirror, on its terms, with
+    /// the area's length for writing as the answer.
+    public func write_area(&self, area: Int, offset: UInt,
+                           from: &[UInt8]) -> Result<UInt, SosStatus> {
+        area_write(self.handle, area, offset, &from)
+    }
+
     /// Mint a sibling of this obligation, narrowed by a keep mask. Everything
     /// `PipeReply.mint` says holds here with `Reply` in `Resolve`'s place,
     /// including the part that matters: `pipe_request_rights()` withholds the
@@ -1679,6 +1889,29 @@ extension PipeRequest {
         let raw = try call_value(self.handle, MINT_OP, rights as UInt, 0, 0)
         return PipeRequest(handle: PipeRequestHandle(raw))
     }
+}
+
+/// The `unsafe` half of `PipeRequest.read_area`: the buffer's address crosses
+/// to the kernel here and goes no further. The area's length is the answer.
+func area_read(handle: PipeRequestHandle, area: Int, offset: UInt,
+               into: &var [UInt8]) unsafe -> Result<UInt, SosStatus> {
+    var length: UInt = 0
+    let raw = sos_pipe_request_read_area(
+        handle, area, offset, slice_addr_mut(&var into) as UnsafePointer<UInt8>,
+        into.len() as UInt, (&var length) as UnsafePointer<UInt>)
+    try checked(raw)
+    return length
+}
+
+/// The `unsafe` half of `PipeRequest.write_area`.
+func area_write(handle: PipeRequestHandle, area: Int, offset: UInt,
+                from: &[UInt8]) unsafe -> Result<UInt, SosStatus> {
+    var length: UInt = 0
+    let raw = sos_pipe_request_write_area(
+        handle, area, offset, slice_addr(&from) as UnsafePointer<UInt8>,
+        from.len() as UInt, (&var length) as UnsafePointer<UInt>)
+    try checked(raw)
+    return length
 }
 
 /// The `unsafe` half of `PipeRequest.reply`, confined to one small named

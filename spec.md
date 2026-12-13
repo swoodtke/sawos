@@ -592,6 +592,27 @@ server's side. A reply lends nothing.
   in, and asks each area's length with an op of no bytes before it trusts a
   forwarder's numbers. A forwarder cannot narrow the areas.
 
+**Areas at the typed tier.** `sos` spells the send side with `PipeAreas`, a
+value of `PIPE_MSG_AREAS` slots: `lend_read(at:, addr:, len:)` and
+`lend_write(at:, addr:, len:)` fill a slot, and `PipeInlet.send_areas` and
+`post_areas` are the fused call and the post that carry it (the plain `send`
+and `post` lend nothing). The two lends are `unsafe`, because the promise that
+the bytes stay mapped with the access lent until the exchange ends is the
+caller's and the language has no lifetime to say it. `send_reading(from:)` and
+`send_writing(into:)` are the safe forms: the call is the exchange, so the
+slice is borrowed for exactly the time the areas are usable. A slice longer
+than `PIPE_AREA_LEN_MAX` is lent as consecutive areas from slot 0, every one
+but the last a full `PIPE_AREA_LEN_MAX` bytes, and one that needs more than
+`PIPE_MSG_AREAS` of them answers `NoResource` before anything is sent: one
+request cannot carry it, and a caller with more sends more requests. An empty
+slice lends nothing. What a take says of the areas is `PipeMsg.areas`, a
+`PipeAreaInfo` (access and length) a slot. The server's ops are
+`PipeRequest.read_area(area:, offset:, into:)` and `write_area(area:, offset:,
+from:)`, which copy all of the slice, answer the area's length for the
+direction, and leave the obligation held. The C floor is `sos_pipe_inlet_post`
+and `sos_pipe_inlet_call` handed a `PipeSendAreasRecord`, and
+`sos_pipe_request_read_area` and `sos_pipe_request_write_area`.
+
 **A send is half of a move — take-at-post.** The handles a message carries
 leave the sender at the post: each entry is unbound, the reference it held is
 parked in the ring note as a typed ref (object, target, rights), and the
@@ -1263,6 +1284,14 @@ kinds wherever they appear.
   primitive). Allocated from a pool, or narrowed from another handle onto the
   same allocation; root's pools and allocations come from the region table at
   boot (§12).
+- **Which bulk path to take.** A pipe moves data larger than its body two
+  ways. A request's areas (§2.1) are for data one exchange carries, at most
+  `PIPE_AREA_LEN_MAX` bytes an area and `PIPE_MSG_AREAS` areas a request: the
+  kernel copies it once, straight between the two processes, and nothing stays
+  shared afterwards. More is more requests. A `Memory` handle in a message is
+  for memory both sides keep: a ring, a frame buffer, anything that outlives
+  the exchange or that both touch while it runs. The kernel never splits a
+  copy, so neither path makes one long kernel copy.
 - **`map(aspace, ...) -> Mapping`.** Mapping is a distinct kernel object with
   its own handle, recording the virtual placement. **Only the Mapping handle
   can unmap** (`mapping.unmap()`).
@@ -6517,6 +6546,16 @@ included, beside the build-emitted region table and its kind column (§5.6,
 **Not built**, one area per line, with the section that specifies it:
 
 - **The direct switch** at an equal level (§7).
+- **Narrowing an area** (§2.1). A forwarder cannot shrink or drop an area
+  before it sends the obligation on, so the far server can read the whole of
+  it, the prefix included. That gives it nothing it could not be told, since
+  whoever holds the obligation already answers the client. The later form, if
+  a protocol needs to hide part of an area, is `PipeRequestOp.NarrowArea`, a
+  monotonic rewrite of the area's slot on the exchange, safe because the
+  obligation has one name. It is reserved and not specified.
+- **Areas on replies** (§2.1). A reply is the plain send record and lends
+  nothing, so a server cannot lend its own memory to the client for the
+  client to read or write.
 - **Tickless idle** (§7). The tick keeps firing while the machine is idle.
 - **Thread waitability** (§8). Attaching a thread is a `NotWaitable` fault. A
   supervisor learns a child died by reading `get_status` through the handle it

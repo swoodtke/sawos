@@ -51,11 +51,15 @@
 //   23  the same, the far process's ceiling lacking the right
 //   24  trial 21's second variant alone
 //
-// It works at the C altitude because the records are words this program lays
-// out, which the typed tier never lets a caller do.
+// Trials 1, 2, 3 and 5 are written at the typed tier, in `sos`'s own words.
+// The rest work at the C altitude, because what they test is a record's
+// words laid out by hand, a handle word kept past its use, or a count word
+// the typed tier would not let a caller write.
 
 import areatrial.{TRIAL}
-import sos.{System, ALL_RIGHTS, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
+import sos.{System, Process, BootSet, PipeInlet, PipeOutlet, PipeRequest,
+            PipeMsg, PipeAreas, PipeHandles, PipeAreaAccess, SosStatus,
+            PIPE_BODY_BYTES, ALL_RIGHTS, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
             PIPE_AREA_LEN_MAX, MapAccess, HandleKind, sos_system_process_self,
             sos_process_boot_handle_next, sos_process_exit,
             sos_process_restrict_rights, sos_process_thread_self,
@@ -522,6 +526,19 @@ func wr(request: UInt, area: Int, off: UInt, src: UInt, len: UInt) unsafe -> UIn
                                 (&var VALUE) as UnsafePointer<UInt>)
 }
 
+/// Whether an op of no bytes at `off` on slot `slot`, in a direction, answers
+/// the length `want`.
+func asks(req: UInt, slot: Int, write: Bool, off: UInt,
+          want: UInt) unsafe -> Bool {
+    var status = STATUS_OK
+    if write {
+        status = wr(req, slot, off, SB, 0)
+    } else {
+        status = rd(req, slot, off, SB, 0)
+    }
+    status == STATUS_OK && VALUE == want
+}
+
 /// Tell the other process to go on, and park until told.
 func signal_peer() unsafe -> UInt {
     sos_event_signal(SIGNAL, 1)
@@ -580,86 +597,247 @@ func map_m() unsafe -> UInt {
     map_piece(HANDLE_M, MAP_READ | MAP_WRITE, &var MAPPING_M)
 }
 
-/// The areas of trial 1: a `Read` area of 100 bytes and a `Write` area of 200,
-/// over `M`.
-func basics_client() unsafe -> UInt {
-    if VARIANT > 1 {
-        return EXIT_NO_VARIANT
+// -----------------------------------------------------------------------------
+// Trials 1, 2, 3 and 5, at the typed tier
+// -----------------------------------------------------------------------------
+//
+// These four are about what a request that lends areas and a server that
+// copies them do, which `sos` says in its own words, so they are written in
+// them: the lends are `PipeAreas`, `send_areas`, `post_areas` and
+// `send_writing`, the copies `read_area` and `write_area`, and what a take says
+// of the areas is `PipeMsg.areas`. They have a start of their own
+// (`typed_first`), which drains the boot set as a typed process does, and share
+// with the rest only the memory helpers that touch bytes.
+
+/// A read-write map.
+static MAP_RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// Whether this trial is one of the four written at the typed tier.
+func typed_trial() -> Bool {
+    TRIAL == 1 || TRIAL == 2 || TRIAL == 3 || TRIAL == 5
+}
+
+/// The word of the Event given under `tag`, drained: 0 for a gift that is
+/// missing or no Event.
+func gift_word(set: &var BootSet, tag: UInt) -> UInt {
+    guard var record = set.take(tag) else {
+        return 0
     }
-    MA = map_m()
-    if MA == 0 {
-        return EXIT_SETUP
+    guard let event = record.take_event() else {
+        return 0
     }
-    fill_pat(MA, 100, 1, 0)
-    fill_byte(MA + 256, 200, 0xEE)
-    clear_send()
-    put_area(0, MA, 100, ACCESS_READ)
-    put_area(1, MA + 256, 200, ACCESS_WRITE)
-    var status = STATUS_OK
-    if VARIANT == 0 {
-        status = call(areas_bytes())
+    try event.receive() catch { 0 }
+}
+
+/// The allocation given under `tag`, mapped read-write into this process:
+/// where it landed, or 0 where it was not given or the map was refused.
+func gift_map(proc: &Process, set: &var BootSet, tag: UInt) -> UInt {
+    guard var record = set.take(tag) else {
+        return 0
+    }
+    guard let memory = record.take_memory() else {
+        return 0
+    }
+    let mapping = try proc.map(memory: &memory, access: MAP_RW) catch {
+        return 0
+    }
+    try mapping.base() catch { 0 }
+}
+
+func gift_inlet(set: &var BootSet, tag: UInt) -> PipeInlet? {
+    guard var record = set.take(tag) else {
+        return None
+    }
+    record.take_inlet()
+}
+
+func gift_outlet(set: &var BootSet, tag: UInt) -> PipeOutlet? {
+    guard var record = set.take(tag) else {
+        return None
+    }
+    record.take_outlet()
+}
+
+/// Whether delivered slot `slot` of `msg` says the server may do `access` to
+/// `len` bytes.
+func msg_says(msg: &PipeMsg, slot: Int, access: PipeAreaAccess,
+              len: UInt) -> Bool {
+    (msg.areas[slot].access as UInt8) == (access as UInt8) &&
+        msg.areas[slot].len == len
+}
+
+/// Copy `n` bytes from area `area` of `request`, `off` bytes in, to `dst`:
+/// the area's length for reading.
+func rd_area(request: &PipeRequest, area: Int, off: UInt,
+            dst: UInt, n: UInt) unsafe -> Result<UInt, SosStatus> {
+    let p = dst as UnsafePointer<UInt8>
+    request.read_area(area, off, &var p[0..(n as Int)])
+}
+
+/// The same the other way, from `src` into the area: the area's length for
+/// writing.
+func wr_area(request: &PipeRequest, area: Int, off: UInt,
+            src: UInt, n: UInt) unsafe -> Result<UInt, SosStatus> {
+    let p = src as UnsafePointer<UInt8>
+    request.write_area(area, off, &p[0..(n as Int)])
+}
+
+/// The one answer an op of no bytes gives at `off` on slot `slot`, in a
+/// direction.
+func ask_area(request: &PipeRequest, slot: Int, write: Bool, off: UInt,
+              at: UInt) unsafe -> Result<UInt, SosStatus> {
+    if write {
+        wr_area(&request, slot, off, at, 0)
     } else {
-        status = post(areas_bytes())
-        if status == STATUS_OK {
-            status = resolve()
+        rd_area(&request, slot, off, at, 0)
+    }
+}
+
+/// The first thread of a process running a typed trial: the boot set, the
+/// role and the variant, then the part, whose code ends the process. The set
+/// stays held until then, as the raw trials hold their words.
+func typed_first(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch { return }
+    var set = try BootSet(process: &proc) catch { return }
+    let variant = gift_word(&var set, TAG_VARIANT)
+    let role = gift_word(&var set, TAG_ROLE)
+    var code = EXIT_SETUP
+    if role == ROLE_CLIENT {
+        if TRIAL == 1 {
+            code = basics_client(&proc, &var set, variant)
+        } else if TRIAL == 2 {
+            code = odd_client(&proc, &var set, variant)
+        } else if TRIAL == 3 {
+            code = full_client(&proc, &var set, variant)
+        } else {
+            code = query_client(&proc, &var set, variant)
+        }
+    } else if role == ROLE_SERVER {
+        if TRIAL == 1 {
+            code = basics_server(&proc, &var set, variant)
+        } else if TRIAL == 2 {
+            code = odd_server(&proc, &var set, variant)
+        } else if TRIAL == 3 {
+            code = full_server(&proc, &var set, variant)
+        } else {
+            code = query_server(&proc, &var set, variant)
         }
     }
-    if status != STATUS_OK {
-        return EXIT_CHECK + 1
+    let _ = proc.exit(code)
+}
+
+/// The areas of trial 1: a `Read` area of 100 bytes and a `Write` area of 200,
+/// over `M`.
+func basics_client(proc: &Process, set: &var BootSet,
+                   variant: UInt) unsafe -> UInt {
+    if variant > 1 {
+        return EXIT_NO_VARIANT
     }
-    if not check_pat(MA + 256, 200, 2, 0) {
+    let ma = gift_map(&proc, &var set, TAG_M)
+    guard let inlet = gift_inlet(&var set, TAG_INLET) else {
+        return EXIT_SETUP
+    }
+    if ma == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(ma, 100, 1, 0)
+    fill_byte(ma + 256, 200, 0xEE)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ma, 100)
+    areas.lend_write(1, ma + 256, 200)
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    var none = PipeHandles.none()
+    if variant == 0 {
+        let answer = try inlet.send_areas(&body, 0, &var none, &areas) catch {
+            return EXIT_CHECK + 1
+        }
+        let _ = move answer
+    } else {
+        let claim = try inlet.post_areas(&body, 0, &var none, &areas) catch {
+            return EXIT_CHECK + 1
+        }
+        let answer = try (move claim).resolve() catch { return EXIT_CHECK + 1 }
+        let _ = move answer
+    }
+    if not check_pat(ma + 256, 200, 2, 0) {
         return EXIT_CHECK + 2
     }
-    if not check_pat(MA, 100, 1, 0) {
+    if not check_pat(ma, 100, 1, 0) {
         return EXIT_CHECK + 3
     }
     EXIT_TAKEN
 }
 
 /// The server's part of trial 1.
-func basics_server() unsafe -> UInt {
-    if VARIANT > 1 {
+func basics_server(proc: &Process, set: &var BootSet,
+                   variant: UInt) unsafe -> UInt {
+    if variant > 1 {
         return EXIT_NO_VARIANT
     }
-    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
-    if SB == 0 || take() != STATUS_OK {
+    let sb = gift_map(&proc, &var set, TAG_SB)
+    guard let outlet = gift_outlet(&var set, TAG_OUTLET) else {
         return EXIT_SETUP
     }
-    let req = TAKE[0]
-    if not take_says(0, ACCESS_READ, 100) || not take_says(1, ACCESS_WRITE, 200) {
+    if sb == 0 {
+        return EXIT_SETUP
+    }
+    let (msg, request) = try outlet.take() catch { return EXIT_SETUP }
+    if not msg_says(&msg, 0, PipeAreaAccess.Read, 100) ||
+       not msg_says(&msg, 1, PipeAreaAccess.Write, 200) {
         return EXIT_CHECK + 1
     }
     // An op of no bytes asks the length for its direction.
-    if rd(req, 0, 0, SB, 0) != STATUS_OK || VALUE != 100 {
+    let read0 = try rd_area(&request, 0, 0, sb, 0) catch {
         return EXIT_CHECK + 2
     }
-    if wr(req, 1, 0, SB, 0) != STATUS_OK || VALUE != 200 {
+    if read0 != 100 {
+        return EXIT_CHECK + 2
+    }
+    let write1 = try wr_area(&request, 1, 0, sb, 0) catch {
         return EXIT_CHECK + 3
     }
-    if rd(req, 1, 0, SB, 0) != STATUS_OK || VALUE != 0 {
+    if write1 != 200 {
+        return EXIT_CHECK + 3
+    }
+    let read1 = try rd_area(&request, 1, 0, sb, 0) catch {
         return EXIT_CHECK + 4
     }
-    if wr(req, 0, 0, SB, 0) != STATUS_OK || VALUE != 0 {
+    if read1 != 0 {
+        return EXIT_CHECK + 4
+    }
+    let write0 = try wr_area(&request, 0, 0, sb, 0) catch {
+        return EXIT_CHECK + 5
+    }
+    if write0 != 0 {
         return EXIT_CHECK + 5
     }
     // The first area at two offsets.
-    if rd(req, 0, 0, SB, 40) != STATUS_OK || VALUE != 100 ||
-       not check_pat(SB, 40, 1, 0) {
+    let first = try rd_area(&request, 0, 0, sb, 40) catch {
         return EXIT_CHECK + 6
     }
-    if rd(req, 0, 40, SB + 64, 60) != STATUS_OK ||
-       not check_pat(SB + 64, 60, 1, 40) {
+    if first != 100 || not check_pat(sb, 40, 1, 0) {
+        return EXIT_CHECK + 6
+    }
+    let _ = try rd_area(&request, 0, 40, sb + 64, 60) catch {
+        return EXIT_CHECK + 7
+    }
+    if not check_pat(sb + 64, 60, 1, 40) {
         return EXIT_CHECK + 7
     }
     // The second, written in two pieces.
-    fill_pat(SB + 256, 200, 2, 0)
-    if wr(req, 1, 0, SB + 256, 100) != STATUS_OK {
+    fill_pat(sb + 256, 200, 2, 0)
+    let _ = try wr_area(&request, 1, 0, sb + 256, 100) catch {
         return EXIT_CHECK + 8
     }
-    if wr(req, 1, 100, SB + 356, 100) != STATUS_OK || VALUE != 200 {
+    let second = try wr_area(&request, 1, 100, sb + 356, 100) catch {
         return EXIT_CHECK + 9
     }
-    if reply_plain(req) != STATUS_OK {
+    if second != 200 {
+        return EXIT_CHECK + 9
+    }
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let _ = try (move request).reply(body: &body, len: 0) catch {
         return EXIT_CHECK + 10
     }
     EXIT_TAKEN
@@ -667,27 +845,34 @@ func basics_server() unsafe -> UInt {
 
 /// Trial 2: the same at odd addresses and lengths. Variant 0 is odd on both
 /// sides, 1 odd on the server's only, 2 odd on the client's only.
-func odd_client() unsafe -> UInt {
-    if VARIANT > 2 {
+func odd_client(proc: &Process, set: &var BootSet,
+                variant: UInt) unsafe -> UInt {
+    if variant > 2 {
         return EXIT_NO_VARIANT
     }
-    MA = map_m()
-    if MA == 0 {
+    let ma = gift_map(&proc, &var set, TAG_M)
+    guard let inlet = gift_inlet(&var set, TAG_INLET) else {
+        return EXIT_SETUP
+    }
+    if ma == 0 {
         return EXIT_SETUP
     }
     var at: UInt = 0
-    if VARIANT != 1 {
+    if variant != 1 {
         at = 1
     }
-    fill_pat(MA + at, 101, 1, 0)
-    fill_byte(MA + 256 + at, 203, 0xEE)
-    clear_send()
-    put_area(0, MA + at, 101, ACCESS_READ)
-    put_area(1, MA + 256 + at, 203, ACCESS_WRITE)
-    if call(areas_bytes()) != STATUS_OK {
+    fill_pat(ma + at, 101, 1, 0)
+    fill_byte(ma + 256 + at, 203, 0xEE)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ma + at, 101)
+    areas.lend_write(1, ma + 256 + at, 203)
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    var none = PipeHandles.none()
+    let answer = try inlet.send_areas(&body, 0, &var none, &areas) catch {
         return EXIT_CHECK + 1
     }
-    let w = MA + 256 + at
+    let _ = move answer
+    let w = ma + 256 + at
     if not all_byte(w, 3, 0xEE) || not check_pat(w + 3, 199, 2, 0) ||
        not all_byte(w + 202, 1, 0xEE) {
         return EXIT_CHECK + 2
@@ -695,78 +880,198 @@ func odd_client() unsafe -> UInt {
     EXIT_TAKEN
 }
 
-func odd_server() unsafe -> UInt {
-    if VARIANT > 2 {
+func odd_server(proc: &Process, set: &var BootSet,
+                variant: UInt) unsafe -> UInt {
+    if variant > 2 {
         return EXIT_NO_VARIANT
     }
-    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
-    if SB == 0 || take() != STATUS_OK {
+    let sb = gift_map(&proc, &var set, TAG_SB)
+    guard let outlet = gift_outlet(&var set, TAG_OUTLET) else {
         return EXIT_SETUP
     }
-    let req = TAKE[0]
+    if sb == 0 {
+        return EXIT_SETUP
+    }
+    let (msg, request) = try outlet.take() catch { return EXIT_SETUP }
+    let _ = move msg
     var at: UInt = 0
-    if VARIANT != 2 {
+    if variant != 2 {
         at = 1
     }
-    if rd(req, 0, 1, SB + 2 + at, 99) != STATUS_OK || VALUE != 101 ||
-       not check_pat(SB + 2 + at, 99, 1, 1) {
+    let got = try rd_area(&request, 0, 1, sb + 2 + at, 99) catch {
         return EXIT_CHECK + 1
     }
-    fill_pat(SB + 256 + at, 199, 2, 0)
-    if wr(req, 1, 3, SB + 256 + at, 199) != STATUS_OK || VALUE != 203 {
+    if got != 101 || not check_pat(sb + 2 + at, 99, 1, 1) {
+        return EXIT_CHECK + 1
+    }
+    fill_pat(sb + 256 + at, 199, 2, 0)
+    let put = try wr_area(&request, 1, 3, sb + 256 + at, 199) catch {
         return EXIT_CHECK + 2
     }
-    if reply_plain(req) != STATUS_OK {
+    if put != 203 {
+        return EXIT_CHECK + 2
+    }
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let _ = try (move request).reply(body: &body, len: 0) catch {
         return EXIT_CHECK + 3
     }
     EXIT_TAKEN
 }
 
-/// Trial 3: two `Write` areas, adjacent halves of one buffer, a full 4096
-/// bytes each.
-func full_client() unsafe -> UInt {
-    if VARIANT > 0 {
+/// Trial 3: a slice lent as areas. Variant 0 lends two `Write` areas, adjacent
+/// halves of one buffer, a full 4096 bytes each: one slice, which
+/// `send_writing` cuts into the two. Variant 1 lends the same two as `Read`
+/// areas with `send_reading`, after a slice one byte longer than a request
+/// carries was refused by both, and nothing of either reached the server.
+/// Variant 2 lends a slice of no bytes, which lends no area.
+func full_client(proc: &Process, set: &var BootSet,
+                 variant: UInt) unsafe -> UInt {
+    if variant > 2 {
         return EXIT_NO_VARIANT
     }
-    MA = map_m()
-    if MA == 0 {
+    let ma = gift_map(&proc, &var set, TAG_M)
+    guard let inlet = gift_inlet(&var set, TAG_INLET) else {
+        return EXIT_SETUP
+    }
+    if ma == 0 {
         return EXIT_SETUP
     }
     let n = PIPE_AREA_LEN_MAX as UInt
-    fill_byte(MA, 2 * n, 0xEE)
-    clear_send()
-    put_area(0, MA, n, ACCESS_WRITE)
-    put_area(1, MA + n, n, ACCESS_WRITE)
-    if call(areas_bytes()) != STATUS_OK {
-        return EXIT_CHECK + 1
+    let buffer = ma as UnsafePointer<UInt8>
+    let whole = (2 * n) as Int
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    if variant == 0 {
+        fill_byte(ma, 2 * n, 0xEE)
+        let answer = try inlet.send_writing(&body, 0,
+                                            &var buffer[0..whole]) catch {
+            return EXIT_CHECK + 1
+        }
+        let _ = move answer
+        if not check_pat(ma, 2 * n, 3, 0) {
+            return EXIT_CHECK + 2
+        }
+        return EXIT_TAKEN
     }
-    if not check_pat(MA, 2 * n, 3, 0) {
-        return EXIT_CHECK + 2
+    if variant == 1 {
+        fill_pat(ma, 2 * n, 4, 0)
+        // One byte past what a request carries: refused before anything is
+        // sent, whichever way it would be lent. A message that got out would
+        // carry the first body byte.
+        body[0] = 1
+        let over = whole + 1
+        let reading = inlet.send_reading(&body, 1, &buffer[0..over])
+        if not refused_for_room(&reading) {
+            return EXIT_CHECK + 3
+        }
+        let writing = inlet.send_writing(&body, 1, &var buffer[0..over])
+        if not refused_for_room(&writing) {
+            return EXIT_CHECK + 4
+        }
+        body[0] = 2
+        let answer = try inlet.send_reading(&body, 1, &buffer[0..whole]) catch {
+            return EXIT_CHECK + 5
+        }
+        let _ = move answer
+        return EXIT_TAKEN
+    }
+    body[0] = 3
+    let answer = try inlet.send_reading(&body, 1, &buffer[0..0]) catch {
+        return EXIT_CHECK + 6
+    }
+    let _ = move answer
+    EXIT_TAKEN
+}
+
+/// Whether a send answered that the request cannot carry that much.
+func refused_for_room(answer: &Result<PipeMsg, SosStatus>) -> Bool {
+    match answer {
+        case Err(status) -> status == SosStatus.NoResource,
+        case Ok(_) -> false,
+    }
+}
+
+func full_server(proc: &Process, set: &var BootSet,
+                 variant: UInt) unsafe -> UInt {
+    if variant > 2 {
+        return EXIT_NO_VARIANT
+    }
+    let sb = gift_map(&proc, &var set, TAG_SB)
+    guard let outlet = gift_outlet(&var set, TAG_OUTLET) else {
+        return EXIT_SETUP
+    }
+    if sb == 0 {
+        return EXIT_SETUP
+    }
+    let (msg, request) = try outlet.take() catch { return EXIT_SETUP }
+    let n = PIPE_AREA_LEN_MAX as UInt
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    if variant == 0 {
+        // The slice was cut where the limit says: two areas of a full length.
+        if not msg_says(&msg, 0, PipeAreaAccess.Write, n) ||
+           not msg_says(&msg, 1, PipeAreaAccess.Write, n) {
+            return EXIT_CHECK + 4
+        }
+        fill_pat(sb, 2 * n, 3, 0)
+        let first = try wr_area(&request, 0, 0, sb, n) catch {
+            return EXIT_CHECK + 1
+        }
+        if first != n {
+            return EXIT_CHECK + 1
+        }
+        let second = try wr_area(&request, 1, 0, sb + n, n) catch {
+            return EXIT_CHECK + 2
+        }
+        if second != n {
+            return EXIT_CHECK + 2
+        }
+    } else if variant == 1 {
+        // The first message out is the one that was lent, not a refused one.
+        if msg.bytes[0] != 2 {
+            return EXIT_CHECK + 5
+        }
+        if not msg_says(&msg, 0, PipeAreaAccess.Read, n) ||
+           not msg_says(&msg, 1, PipeAreaAccess.Read, n) {
+            return EXIT_CHECK + 4
+        }
+        let first = try rd_area(&request, 0, 0, sb, n) catch {
+            return EXIT_CHECK + 1
+        }
+        let second = try rd_area(&request, 1, 0, sb + n, n) catch {
+            return EXIT_CHECK + 2
+        }
+        if first != n || second != n || not check_pat(sb, 2 * n, 4, 0) {
+            return EXIT_CHECK + 6
+        }
+    } else {
+        if msg.bytes[0] != 3 {
+            return EXIT_CHECK + 5
+        }
+        if not msg_says(&msg, 0, PipeAreaAccess.Absent, 0) ||
+           not msg_says(&msg, 1, PipeAreaAccess.Absent, 0) {
+            return EXIT_CHECK + 4
+        }
+    }
+    let _ = try (move request).reply(body: &body, len: 0) catch {
+        return EXIT_CHECK + 3
+    }
+    if variant == 1 {
+        // Nothing else was ever sent.
+        let more = outlet.take()
+        if not refused_for_nothing(&more) {
+            return EXIT_CHECK + 7
+        }
     }
     EXIT_TAKEN
 }
 
-func full_server() unsafe -> UInt {
-    if VARIANT > 0 {
-        return EXIT_NO_VARIANT
+/// Whether a take found the ring empty.
+func refused_for_nothing(
+    taken: &Result<(PipeMsg, PipeRequest), SosStatus>
+) -> Bool {
+    match taken {
+        case Err(status) -> status == SosStatus.WouldBlock,
+        case Ok(_) -> false,
     }
-    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
-    if SB == 0 || take() != STATUS_OK {
-        return EXIT_SETUP
-    }
-    let req = TAKE[0]
-    let n = PIPE_AREA_LEN_MAX as UInt
-    fill_pat(SB, 2 * n, 3, 0)
-    if wr(req, 0, 0, SB, n) != STATUS_OK || VALUE != n {
-        return EXIT_CHECK + 1
-    }
-    if wr(req, 1, 0, SB + n, n) != STATUS_OK || VALUE != n {
-        return EXIT_CHECK + 2
-    }
-    if reply_plain(req) != STATUS_OK {
-        return EXIT_CHECK + 3
-    }
-    EXIT_TAKEN
 }
 
 // -----------------------------------------------------------------------------
@@ -908,64 +1213,80 @@ func overlap_server() unsafe -> UInt {
 // Trial 5: the question
 // -----------------------------------------------------------------------------
 
-func query_client() unsafe -> UInt {
-    if VARIANT > 1 {
+func query_client(proc: &Process, set: &var BootSet,
+                  variant: UInt) unsafe -> UInt {
+    if variant > 1 {
         return EXIT_NO_VARIANT
     }
-    MA = map_m()
-    if MA == 0 {
+    let ma = gift_map(&proc, &var set, TAG_M)
+    guard let inlet = gift_inlet(&var set, TAG_INLET) else {
         return EXIT_SETUP
     }
-    clear_send()
-    if VARIANT == 0 {
-        put_area(0, MA, 100, ACCESS_READ)
-        put_area(1, MA + 256, 200, ACCESS_WRITE)
-    } else {
-        put_area(0, MA, 64, ACCESS_WRITE)
+    if ma == 0 {
+        return EXIT_SETUP
     }
-    if call(areas_bytes()) != STATUS_OK {
+    var areas = PipeAreas.none()
+    if variant == 0 {
+        areas.lend_read(0, ma, 100)
+        areas.lend_write(1, ma + 256, 200)
+    } else {
+        areas.lend_write(0, ma, 64)
+    }
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    var none = PipeHandles.none()
+    let answer = try inlet.send_areas(&body, 0, &var none, &areas) catch {
         return EXIT_CHECK + 1
     }
+    let _ = move answer
     EXIT_TAKEN
 }
 
-/// An op of no bytes at `off` on slot `slot`, in a direction, and the length
-/// it should answer.
-func asks(req: UInt, slot: Int, write: Bool, off: UInt, want: UInt) unsafe -> Bool {
-    var status = STATUS_OK
-    if write {
-        status = wr(req, slot, off, SB, 0)
-    } else {
-        status = rd(req, slot, off, SB, 0)
+/// Whether an op of no bytes at `off` on slot `slot`, in a direction, answers
+/// the length `want`.
+func asks_area(request: &PipeRequest, slot: Int, write: Bool, off: UInt,
+               at: UInt, want: UInt) unsafe -> Bool {
+    let got = try ask_area(&request, slot, write, off, at) catch {
+        return false
     }
-    status == STATUS_OK && VALUE == want
+    got == want
 }
 
-func query_server() unsafe -> UInt {
-    if VARIANT > 1 {
+func query_server(proc: &Process, set: &var BootSet,
+                  variant: UInt) unsafe -> UInt {
+    if variant > 1 {
         return EXIT_NO_VARIANT
     }
-    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
-    if SB == 0 || take() != STATUS_OK {
+    let sb = gift_map(&proc, &var set, TAG_SB)
+    guard let outlet = gift_outlet(&var set, TAG_OUTLET) else {
         return EXIT_SETUP
     }
-    let req = TAKE[0]
-    if VARIANT == 0 {
-        if not asks(req, 0, false, 0, 100) || not asks(req, 0, true, 0, 0) ||
-           not asks(req, 1, false, 0, 0) || not asks(req, 1, true, 0, 200) {
+    if sb == 0 {
+        return EXIT_SETUP
+    }
+    let (msg, request) = try outlet.take() catch { return EXIT_SETUP }
+    let _ = move msg
+    if variant == 0 {
+        if not asks_area(&request, 0, false, 0, sb, 100) ||
+           not asks_area(&request, 0, true, 0, sb, 0) ||
+           not asks_area(&request, 1, false, 0, sb, 0) ||
+           not asks_area(&request, 1, true, 0, sb, 200) {
             return EXIT_CHECK + 1
         }
         // At the length: no bytes, and still a question.
-        if not asks(req, 0, false, 100, 100) || not asks(req, 1, true, 200, 200) {
+        if not asks_area(&request, 0, false, 100, sb, 100) ||
+           not asks_area(&request, 1, true, 200, sb, 200) {
             return EXIT_CHECK + 2
         }
     } else {
-        if not asks(req, 0, true, 0, 64) || not asks(req, 0, false, 0, 0) ||
-           not asks(req, 1, false, 0, 0) || not asks(req, 1, true, 0, 0) {
+        if not asks_area(&request, 0, true, 0, sb, 64) ||
+           not asks_area(&request, 0, false, 0, sb, 0) ||
+           not asks_area(&request, 1, false, 0, sb, 0) ||
+           not asks_area(&request, 1, true, 0, sb, 0) {
             return EXIT_CHECK + 1
         }
     }
-    if reply_plain(req) != STATUS_OK {
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let _ = try (move request).reply(body: &body, len: 0) catch {
         return EXIT_CHECK + 3
     }
     EXIT_TAKEN
@@ -2305,20 +2626,8 @@ func forward_far() unsafe -> UInt {
 // -----------------------------------------------------------------------------
 
 func act_client(system: &System) unsafe -> UInt {
-    if TRIAL == 1 {
-        return basics_client()
-    }
-    if TRIAL == 2 {
-        return odd_client()
-    }
-    if TRIAL == 3 {
-        return full_client()
-    }
     if TRIAL == 4 {
         return overlap_client()
-    }
-    if TRIAL == 5 {
-        return query_client()
     }
     if TRIAL == 6 {
         return range_client()
@@ -2388,20 +2697,8 @@ func act_server() unsafe -> UInt {
     if TRIAL == 18 {
         return root_server()
     }
-    if TRIAL == 1 {
-        return basics_server()
-    }
-    if TRIAL == 2 {
-        return odd_server()
-    }
-    if TRIAL == 3 {
-        return full_server()
-    }
     if TRIAL == 4 {
         return overlap_server()
-    }
-    if TRIAL == 5 {
-        return query_server()
     }
     if TRIAL == 6 {
         return range_server()
@@ -2462,6 +2759,10 @@ func act_third() unsafe -> UInt {
 }
 
 func first(boot_handle: UInt) unsafe {
+    if typed_trial() {
+        typed_first(boot_handle)
+        return
+    }
     BOOT = boot_handle
     let system = System(boot_handle: boot_handle)
     let proc = ask_process(boot_handle)

@@ -40,11 +40,14 @@
 // own that the launcher can tell apart from every fault, and a check that
 // failed with a code of its own. A refusal ends it with the fault.
 //
-// It works at the C altitude because the records are words this program lays
-// out, which the typed tier never lets a caller do.
+// Trials 12 and 13 are written at the typed tier, in `sos`'s own words. The
+// rest work at the C altitude, because the records are words this program lays
+// out, or reads back whole from the kernel, which the typed tier never lets a
+// caller do.
 
 import areatrial.{TRIAL}
-import sos.{System, ALL_RIGHTS, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
+import sos.{System, Process, BootSet, PipeAreas, PipeHandles, PipeAreaAccess,
+            PIPE_BODY_BYTES, ALL_RIGHTS, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
             PIPE_AREA_LEN_MAX, MapAccess, sos_system_process_self,
             sos_process_boot_handle_next, sos_process_exit,
             sos_process_pipe_create, sos_process_waiter_create,
@@ -567,33 +570,82 @@ func refuse_reply(proc: UInt) unsafe -> UInt {
 // The sends the kernel takes
 // -----------------------------------------------------------------------------
 
-/// Trials 12 and 13: one area, posted, taken, and what the take says of it.
-func one_area(proc: UInt) unsafe -> UInt {
-    if VARIANT > 0 {
+/// The word of the Event given under `tag`, drained: 0 for a gift that is
+/// missing or no Event.
+func gift_word(set: &var BootSet, tag: UInt) -> UInt {
+    guard var record = set.take(tag) else {
+        return 0
+    }
+    guard let event = record.take_event() else {
+        return 0
+    }
+    try event.receive() catch { 0 }
+}
+
+/// Allocation `A`, given under its tag, mapped read-write into this process:
+/// where it landed, or 0 where it was not given or the map was refused.
+func gift_map_a(proc: &Process, set: &var BootSet) -> UInt {
+    guard var record = set.take(TAG_A) else {
+        return 0
+    }
+    guard let memory = record.take_memory() else {
+        return 0
+    }
+    let access: UInt32 = MapAccess.Read | MapAccess.Write
+    let mapping = try proc.map(memory: &memory, access: access) catch {
+        return 0
+    }
+    try mapping.base() catch { 0 }
+}
+
+/// Trials 12 and 13, at the typed tier: one area, posted, taken, and what the
+/// take says of it. The trial has one variant and its own start, which drains
+/// the boot set as a typed process does.
+func one_area(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch { return }
+    var set = try BootSet(process: &proc) catch { return }
+    let code = one_area_code(&proc, &var set)
+    let _ = proc.exit(code)
+}
+
+func one_area_code(proc: &Process, set: &var BootSet) unsafe -> UInt {
+    if gift_word(&var set, TAG_VARIANT) > 0 {
         return EXIT_NO_VARIANT
     }
-    if not make_pipe(proc) {
-        return EXIT_SETUP
-    }
-    clear_send()
-    var expect_len: UInt = 0
-    var access = ACCESS_WRITE
+    var area_at: UInt = 0
     if TRIAL == 12 {
-        put_area(0, A, PIPE_AREA_LEN_MAX as UInt, ACCESS_WRITE)
+        area_at = gift_map_a(&proc, &var set)
+        if area_at == 0 {
+            return EXIT_SETUP
+        }
+    }
+    let (inlet, outlet) = try proc.pipe_create() catch { return EXIT_SETUP }
+    var areas = PipeAreas.none()
+    var access = PipeAreaAccess.Write
+    var expect_len: UInt = 0
+    if TRIAL == 12 {
+        areas.lend_write(0, area_at, PIPE_AREA_LEN_MAX as UInt)
         expect_len = PIPE_AREA_LEN_MAX as UInt
     } else {
-        put_area(0, 0x10, 0, ACCESS_READ)
-        access = ACCESS_READ
+        // An area of no bytes names no memory, so any address will do.
+        areas.lend_read(0, 0x10, 0)
+        access = PipeAreaAccess.Read
     }
-    if post(areas_bytes()) != STATUS_OK {
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    var none = PipeHandles.none()
+    let claim = try inlet.post_areas(&body, 0, &var none, &areas) catch {
         return EXIT_CHECK + 1
     }
-    if take() != STATUS_OK {
-        return EXIT_CHECK + 2
-    }
-    if not take_says(0, access, expect_len) || not take_says(1, 0, 0) {
+    let (msg, request) = try outlet.take() catch { return EXIT_CHECK + 2 }
+    if (msg.areas[0].access as UInt8) != (access as UInt8) ||
+       msg.areas[0].len != expect_len ||
+       (msg.areas[1].access as UInt8) != (PipeAreaAccess.Absent as UInt8) ||
+       msg.areas[1].len != 0 {
         return EXIT_CHECK + 3
     }
+    let _ = move request
+    let _ = move claim
     EXIT_TAKEN
 }
 
@@ -876,9 +928,6 @@ func act(proc: UInt, system: &System) unsafe -> UInt {
     if TRIAL == 11 {
         return refuse_reply(proc)
     }
-    if TRIAL == 12 || TRIAL == 13 {
-        return one_area(proc)
-    }
     if TRIAL == 14 {
         return meta(proc, &system)
     }
@@ -892,6 +941,10 @@ func act(proc: UInt, system: &System) unsafe -> UInt {
 }
 
 func first(boot_handle: UInt) unsafe {
+    if TRIAL == 12 || TRIAL == 13 {
+        one_area(boot_handle)
+        return
+    }
     BOOT = boot_handle
     let system = System(boot_handle: boot_handle)
     let proc = ask_process(boot_handle)
