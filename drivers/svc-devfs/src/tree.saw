@@ -1,0 +1,278 @@
+//! devfs's tree: `null`, `zero` and `urandom`, a `term` directory ttyd is
+//! mounted over, and the `console` and `tty` aliases, in the process's memory.
+//!
+//! A node is a number: 0 is the root, then the nodes in `node_name`'s order.
+//! The root holds all of them, and `term` is empty. The devices have no
+//! length (a read says how many bytes it gave, and `NsCore` does not cut it at
+//! a size), and no node can be created, removed, renamed or linked: those
+//! answer `EROFS`, or `EEXIST` for a name that is there. A path that goes
+//! through a node that is not a directory (`/null/x`) answers `ENOTDIR`.
+//!
+//! `console` and `tty` are names of this tree and never opened here: the core
+//! forwards a path op on them to their target (`NsCore.declare_alias`), so the
+//! tree sees them only in a listing and in the ops that change a namespace,
+//! which refuse them as any other node.
+//!
+//! `urandom` reads the kernel's generator. While the generator has no seed the
+//! read retries on a timer of its own and answers once it has one, so a read
+//! never answers bytes the kernel did not draw.
+
+import nscore.path.{Path}
+import nscore.tree.{Buf, DirChunk, FileId, Found, NsTree}
+import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, NsStatfs, Reply, Request}
+import seeddraw.{draw_seeded}
+import sos.{Timer, Waiter}
+import sosmain
+
+static NODES: Int = 6
+static N_NULL: Int = 1
+static N_ZERO: Int = 2
+static N_URANDOM: Int = 3
+static N_TERM: Int = 4
+static N_CONSOLE: Int = 5
+static N_TTY: Int = 6
+
+static O_ACCMODE: UInt32 = 3
+static O_CREAT: UInt32 = 0x40
+static O_EXCL: UInt32 = 0x80
+
+static POLLIN: UInt64 = 1
+static POLLOUT: UInt64 = 4
+
+/// How often a read of `urandom` asks the generator again while it has no
+/// seed.
+static SEED_RETRY_MS: UInt64 = 10
+
+static S_IFDIR: UInt32 = 0x4000
+static S_IFCHR: UInt32 = 0x2000
+
+/// What a path names: a node (0 for the root), or none. A path below a node
+/// that is not a directory is `through`.
+struct Walk {
+    id: Int,
+    through: Bool,
+}
+
+/// A node's name.
+func node_name(id: Int) -> String {
+    if id == N_NULL { return "null" }
+    if id == N_ZERO { return "zero" }
+    if id == N_URANDOM { return "urandom" }
+    if id == N_TERM { return "term" }
+    if id == N_CONSOLE { return "console" }
+    "tty"
+}
+
+func node_kind(id: Int) -> FileKind {
+    if id == 0 || id == N_TERM { return FileKind.Directory }
+    if id == N_CONSOLE || id == N_TTY { return FileKind.Terminal }
+    FileKind.CharDevice
+}
+
+/// Where `path` goes in the tree.
+func walk(path: &Path) -> Walk {
+    if path.is_root() { return Walk(id: 0, through: false) }
+    let first = path.component(0)
+    var id = -1
+    var i = 1
+    while i <= NODES {
+        if path.component_is(first, node_name(i)) { id = i }
+        i = i + 1
+    }
+    if path.count() == 1 { return Walk(id: id, through: false) }
+    // Below a node: nothing is, and a node that is no directory says so.
+    if id >= 1 && id != N_TERM { return Walk(id: -1, through: true) }
+    Walk(id: -1, through: false)
+}
+
+/// The status for a path that names no node.
+func missing(w: &Walk) -> NsErr {
+    if w.through { NsErr.ENOTDIR } else { NsErr.ENOENT }
+}
+
+func found(id: Int) -> Found {
+    Found(file: FileId(id: id as UInt64), kind: node_kind(id), size: 0)
+}
+
+func stat_of(id: Int) -> NsStat {
+    var mode = S_IFCHR | 0x1B6
+    if node_kind(id) == FileKind.Directory { mode = S_IFDIR | 0x1ED }
+    NsStat(kind: node_kind(id), mode: mode, nlink: 1, ino: id as UInt64, size: 0, blocks: 0,
+           atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0,
+           ctime_nsec: 0)
+}
+
+public struct DevTree {
+    /// The Timer, and the Waiter that holds it alone, a read of `urandom`
+    /// waits for the generator's seed on.
+    waiter: Waiter,
+    timer: Timer,
+}
+
+extension DevTree: NoCopy {}
+
+extension DevTree {
+    public static func new(waiter: Waiter, timer: Timer) -> DevTree {
+        DevTree(waiter: move waiter, timer: move timer)
+    }
+
+    /// What a creating or removing op on `path` answers: the name's absence,
+    /// its presence, or the tree's refusal to change.
+    func refuse_change(&self, path: &Path, create: Bool) -> NsErr {
+        let w = walk(&path)
+        if w.id < 0 {
+            if w.through { return NsErr.ENOTDIR }
+            if create { return NsErr.EROFS }
+            return NsErr.ENOENT
+        }
+        if create { return NsErr.EEXIST }
+        NsErr.EROFS
+    }
+}
+
+extension DevTree: NsTree {
+    func dir_exists(&self, path: &Path) -> Bool {
+        let w = walk(&path)
+        w.id == 0 || w.id == N_TERM
+    }
+
+    func file_at(&self, path: &Path) -> Found? {
+        let w = walk(&path)
+        if w.id < 0 { return None }
+        found(w.id)
+    }
+
+    func open(&var self, path: &Path, flags: UInt32, mode: UInt32) -> Result<Found, NsErr> {
+        let w = walk(&path)
+        if w.id < 0 {
+            if w.through { return NsErr.ENOTDIR }
+            if (flags & O_CREAT) != 0 { return NsErr.EROFS }
+            return NsErr.ENOENT
+        }
+        if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
+        if node_kind(w.id) == FileKind.Directory && (flags & O_ACCMODE) != 0 {
+            return NsErr.EISDIR
+        }
+        return found(w.id)
+    }
+
+    func lookup(&var self, dir: FileId, name: &Path, flags: UInt32,
+                mode: UInt32) -> Result<Found, NsErr> {
+        if dir.id != 0 {
+            // `term` is empty: ttyd's mount is reached through the namespace.
+            if dir.id == (N_TERM as UInt64) { return NsErr.ENOENT }
+            return NsErr.ENOTDIR
+        }
+        return self.open(&name, flags, mode)
+    }
+
+    func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr> {
+        match req.op {
+            case Stat -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return Reply.stat(&stat_of(w.id))
+            },
+            case Access -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return Reply.status(NsErr.Ok)
+            },
+            // The times of a device are not kept; setting them is not a
+            // failure, as it is not on a device node anywhere.
+            case Utimens -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return Reply.status(NsErr.Ok)
+            },
+            case Statfs -> {
+                return Reply.statfs(&NsStatfs(block_size: 4096, blocks: 0, blocks_free: 0,
+                                              files: NODES as UInt64, files_free: 0))
+            },
+            // Nothing is made, removed, renamed, linked or given a mode: a
+            // name that is there is `EEXIST` to make and `EROFS` to change,
+            // and one that is not is `ENOENT` to change.
+            case Mkdir -> {
+                return self.refuse_change(&a, true)
+            },
+            case _ -> {
+                return self.refuse_change(&a, false)
+            },
+        }
+    }
+
+    func size(&self, file: FileId) -> UInt64 { 0 }
+
+    func read(&self, file: FileId, offset: UInt64, len: Int, into: &var Buf) -> Int {
+        let id = file.id as Int
+        if id == N_ZERO {
+            var i = 0
+            while i < len {
+                into.bytes[i] = 0
+                i = i + 1
+            }
+            return len
+        }
+        if id == N_URANDOM {
+            try draw_seeded(&sosmain.context().system(), "devfs", &var into.bytes[0..len],
+                            &self.timer, &self.waiter, SEED_RETRY_MS) catch {
+                print("SOS devfs: FAILED: the random draw: {}", &error)
+                return 0
+            }
+            return len
+        }
+        0
+    }
+
+    func write(&var self, file: FileId, offset: UInt64, len: Int,
+               from: &Buf) -> Result<Int, NsErr> {
+        // Everything is taken: a write to a device is not stored.
+        return len
+    }
+
+    func truncate(&var self, file: FileId, len: UInt64) -> Result<Void, NsErr> {
+        return NsErr.EINVAL
+    }
+
+    func fstat(&self, file: FileId) -> Result<NsStat, NsErr> { stat_of(file.id as Int) }
+
+    func readdir(&self, file: FileId, cookie: UInt64, len: Int,
+                 into: &var Buf) -> Result<DirChunk, NsErr> {
+        let dir = file.id as Int
+        if dir != 0 && dir != N_TERM { return NsErr.ENOTDIR }
+        var at = 0
+        var seen: UInt64 = 0
+        if dir == 0 {
+            var id = 1
+            while id <= NODES {
+                let name = node_name(id)
+                if seen >= cookie {
+                    if at + 2 + name.len() > len { return DirChunk(len: at, next: seen) }
+                    into.bytes[at] = node_kind(id) as UInt8
+                    into.bytes[at + 1] = name.len() as UInt8
+                    var j = 0
+                    while j < name.len() {
+                        into.bytes[at + 2 + j] = name.byte_at(j)
+                        j = j + 1
+                    }
+                    at = at + 2 + name.len()
+                }
+                seen = seen + 1
+                id = id + 1
+            }
+        }
+        return DirChunk(len: at, next: seen)
+    }
+
+    func other(&var self, req: &Request, file: FileId,
+               write_running: Bool) -> Result<Frame, NsErr> {
+        match req.op {
+            case Ioctl -> NsErr.ENOTTY,
+            // A device is always ready.
+            case Poll -> Reply.count(req.a & (POLLIN | POLLOUT)),
+            case _ -> NsErr.ENOSYS,
+        }
+    }
+
+    func released(&var self, file: FileId) {}
+}

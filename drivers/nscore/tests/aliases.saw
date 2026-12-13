@@ -1,0 +1,149 @@
+// Alias nodes: a path op on an alias is the same op on its target, sent on
+// inline in place of a skip, so the far server reads no area for the path; the
+// ops that change the namespace are the alias's own; a `Lookup` of an alias's
+// name is `EXDEV`; an alias of a name of the server's own tree is served by
+// its tree; and a declaration the table refuses is refused by name.
+
+import nscore.{Conn, Link, NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, serve}
+import nscore.notree.{NoTree}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, NsOp, Request}
+
+func main() {
+    forwarded_inline()
+    namespace_ops_are_the_aliases_own()
+    a_name_below_an_alias_is_no_alias()
+    lookup_is_exdev()
+    an_alias_of_the_servers_own_name()
+    declarations_are_refused()
+}
+
+/// A host whose tree is `fs_host`, with `/tty` an alias of `/term/0`, a
+/// server 1 mounted at `/term`, and the net that joins them.
+func fixture(host: &var NsCore, net: &var Net) {
+    let term = try! host.declare("/term")
+    try! host.declare_alias("/tty", "/term/0")
+    net.call_mount(0, Source.Mount(term), 40, Link(id: 1))
+    var none = NoTree.new()
+    serve(&var net, 0, &var host, &var none)
+}
+
+func forwarded_inline() {
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var far = NsCore.new(false)
+    var fs_host = TestFs.new()
+    var fs_far = TestFs.new()
+    fixture(&var host, &var net)
+    let id = fs_far.add_file("/0", "terminal")
+
+    let queries = net.len_queries
+    let e1 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tty"), Lent.absent())
+    serve(&var net, 0, &var host, &var fs_host)
+    serve(&var net, 1, &var far, &var fs_far)
+    check(net.status(e1) == NsErr.Ok, "a Stat of the alias is answered by the far server")
+    check(fs_far.last_a.is_text("/0"), "the far server saw the target, stripped of /term")
+    check(fs_host.path_ops == 0, "the host's own tree was not asked")
+    check(net.forwards == 1, "one forward")
+    check(net.len_queries == queries, "the far server read no area for the path")
+
+    let e2 = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/tty"), Lent.absent())
+    serve(&var net, 0, &var host, &var fs_host)
+    serve(&var net, 1, &var far, &var fs_far)
+    check(net.status(e2) == NsErr.Ok, "an Open of the alias opens the target")
+    check(far.descs.live(far.descs.slot_of(Conn(id: net.carried(e2)))),
+          "the description is the far server's")
+    check(net.violations == 0, "no area op outside what was lent")
+    let _ = id
+}
+
+func namespace_ops_are_the_aliases_own() {
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var far = NsCore.new(false)
+    var fs_host = TestFs.new()
+    var fs_far = TestFs.new()
+    fixture(&var host, &var net)
+    let _ = fs_far.add_file("/0", "terminal")
+
+    let e1 = net.call(0, Source.Ns, &Request.unlink(0), 9, Lent.text("/tty"), Lent.absent())
+    serve(&var net, 0, &var host, &var fs_host)
+    check(net.pending(1) == 0, "an Unlink of the alias is not sent to the target")
+    check(fs_host.last_op == NsOp.Unlink && fs_host.last_a.is_text("/tty"),
+          "the host's tree is asked, for the alias")
+    check(net.answered(e1), "and answers it")
+
+    let e2 = net.call(0, Source.Ns, &Request.mkdir(0), 9, Lent.text("/tty"), Lent.absent())
+    serve(&var net, 0, &var host, &var fs_host)
+    check(net.pending(1) == 0 && fs_host.last_op == NsOp.Mkdir, "nor is a Mkdir")
+    check(net.answered(e2), "which the host's tree answers")
+
+    let e3 = net.call(0, Source.Ns, &Request.rename(), 9, Lent.text("/tty"), Lent.text("/x"))
+    serve(&var net, 0, &var host, &var fs_host)
+    check(net.pending(1) == 0 && fs_host.last_op == NsOp.Rename, "nor is a Rename")
+    check(net.answered(e3), "which the host's tree answers")
+}
+
+func a_name_below_an_alias_is_no_alias() {
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var fs_host = TestFs.new()
+    fixture(&var host, &var net)
+
+    let e1 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tty/x"), Lent.absent())
+    serve(&var net, 0, &var host, &var fs_host)
+    check(net.pending(1) == 0, "a name below an alias is not forwarded")
+    check(fs_host.last_a.is_text("/tty/x"), "the host's tree is asked for it")
+    check(net.answered(e1), "and answers")
+}
+
+func lookup_is_exdev() {
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var fs_host = TestFs.new()
+    fixture(&var host, &var net)
+    let dir = open_at(&var net, 0, &var host, &var fs_host, 9, "/", 0)
+
+    let l1 = net.call(0, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text("tty"),
+                      Lent.absent())
+    let l2 = net.call(0, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text("tt"),
+                      Lent.absent())
+    serve(&var net, 0, &var host, &var fs_host)
+    check(net.status(l1) == NsErr.EXDEV, "a Lookup of an alias's name is EXDEV")
+    check(net.status(l2) == NsErr.ENOENT, "a name that is not one is absent")
+}
+
+func an_alias_of_the_servers_own_name() {
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var fs_host = TestFs.new()
+    let real = fs_host.add_file("/real", "hello")
+    try! host.declare_alias("/n", "/real")
+
+    let slot = open_at(&var net, 0, &var host, &var fs_host, 9, "/n", 0)
+    check(host.descs.items[slot].file == real, "the alias opens the target's file")
+    check(fs_host.path_ops == 0, "no path op reached the tree")
+}
+
+func declarations_are_refused() {
+    var host = NsCore.new(false)
+    check(refusal(host.declare_alias("/a", "/b")) == NsErr.Ok, "a declaration is accepted")
+    check(refusal(host.declare_alias("/a", "/c")) == NsErr.EEXIST, "a name twice is EEXIST")
+    check(refusal(host.declare_alias("", "/c")) == NsErr.EINVAL, "the root is no alias")
+    check(refusal(host.declare_alias("/x", "")) == NsErr.EINVAL, "an alias of the root is refused")
+    check(refusal(host.declare_alias("/x", "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) == NsErr.ENAMETOOLONG, "a target past what a message carries is refused")
+    try! host.declare_alias("/b", "/c")
+    try! host.declare_alias("/c", "/d")
+    try! host.declare_alias("/d", "/e")
+    check(refusal(host.declare_alias("/e", "/f")) == NsErr.ENOMEM, "a full table is ENOMEM")
+}
+
+/// The status a declaration was refused with, `Ok` for none.
+func refusal(r: Result<Void, NsErr>) -> NsErr {
+    match r {
+        case Ok(_) -> NsErr.Ok,
+        case Err(e) -> e,
+    }
+}

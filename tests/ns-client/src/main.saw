@@ -11,7 +11,10 @@
 //!     client that holds no mount handle may not do;
 //!   - `late`: a lookup held until its server mounts, and one under a point
 //!     whose server ends without mounting;
-//!   - `dead`: a server that ends in the middle of a lookup.
+//!   - `dead`: a server that ends in the middle of a lookup;
+//!   - `devfs`: devfs mounted at `/dev`, with a server of the test's mounted on
+//!     it at `/term`: its devices, the aliases that forward to the server at
+//!     `/term`, and what a path through a device answers.
 //!
 //! Every wait is a call a server answers for something this program did, or a
 //! retry of one until the answer is the one a server's death makes; nothing
@@ -37,9 +40,15 @@ static EXIT_FAILED: Int = 1
 static OK: Int = 0
 static ENOENT: Int = 2
 static ENXIO: Int = 6
+static EACCES: Int = 13
 static EBUSY: Int = 16
+static EEXIST: Int = 17
 static EXDEV: Int = 18
+static ENOTDIR: Int = 20
+static EISDIR: Int = 21
 static EINVAL: Int = 22
+static ENOTTY: Int = 25
+static EROFS: Int = 30
 static NO_ANSWER: Int = 255
 
 static PATH_BYTES: Int = 256
@@ -48,6 +57,7 @@ static PATH_BYTES: Int = 256
 unsafe static var PATH0: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
 unsafe static var PATH1: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
 unsafe static var IN: [UInt8; 64] = [0; 64]
+unsafe static var OUT: [UInt8; 64] = [0x55; 64]
 
 unsafe static var FAILS: Int = 0
 
@@ -113,8 +123,12 @@ struct Opened {
 extension Opened: NoCopy {}
 
 func open(ns: &PipeInlet, path: String) unsafe -> Opened {
+    open_flags(&ns, path, 0)
+}
+
+func open_flags(ns: &PipeInlet, path: String, flags: UInt32) unsafe -> Opened {
     let n = put_text(&var PATH0, path)
-    let f = Request.open(0, 0).encode()
+    let f = Request.open(flags, 0).encode()
     var msg = try ns.send_reading(&f.bytes, f.len, &PATH0[0..n]) catch {
         return Opened(status: NO_ANSWER, kind: 0, conn: None)
     }
@@ -391,6 +405,156 @@ func dead(ns: &PipeInlet) unsafe {
 }
 
 // =============================================================================
+// devfs
+// =============================================================================
+
+static CHAR_DEVICE: Int = 3
+static DIRECTORY: Int = 2
+static TERMINAL: Int = 5
+
+/// A `Write` of `n` bytes of `OUT` on `conn`: the count, or -1.
+func write(conn: &PipeInlet, n: Int) unsafe -> Int {
+    let f = Request.write(n as UInt32).encode()
+    let msg = try conn.send_reading(&f.bytes, f.len, &OUT[0..n]) catch { return -1 }
+    if msg.bytes[0] != 0 { return -1 }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+/// A `Read` of 64 bytes on `conn` into `IN`, which holds 0xAA first.
+func read_fresh(conn: &PipeInlet) unsafe -> Int {
+    var i = 0
+    while i < 64 {
+        IN[i] = 0xAA
+        i = i + 1
+    }
+    read(&conn)
+}
+
+func all_in(n: Int, b: UInt8) unsafe -> Bool {
+    var i = 0
+    while i < n {
+        if IN[i] != b { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Whether `IN` holds, from `at`, an entry of `kind` named `name`: the kind,
+/// the name's length and its bytes.
+func entry_is(at: Int, kind: Int, name: String) unsafe -> Bool {
+    if (IN[at] as Int) != kind || (IN[at + 1] as Int) != name.len() { return false }
+    var i = 0
+    while i < name.len() {
+        if IN[at + 2 + i] != name.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// A `Readdir` on `conn` into `IN`: the bytes of the entries, or -1.
+func readdir(conn: &PipeInlet) unsafe -> Int {
+    let f = Request.readdir(0, 64).encode()
+    let r = conn.send_writing(&f.bytes, f.len, &var IN[0..64])
+    match r {
+        case Ok(msg) -> {
+            if msg.bytes[0] != 0 { return -1 }
+            Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+        },
+        case Err(_) -> -1,
+    }
+}
+
+func devfs(ns: &PipeInlet) unsafe {
+    var null = open_flags(&ns, "/dev/null", 2)
+    guard let n = null.conn.take() else {
+        say(false, "/dev/null opens")
+        return
+    }
+    say(null.kind == CHAR_DEVICE && read_fresh(&n) == 0 && write(&n, 40) == 40,
+        "/dev/null is a device that reads end of file and takes every byte written")
+    var zero = open_flags(&ns, "/dev/zero", 2)
+    guard let z = zero.conn.take() else {
+        say(false, "/dev/zero opens")
+        return
+    }
+    say(zero.kind == CHAR_DEVICE && read_fresh(&z) == 64 && all_in(64, 0) && write(&z, 8) == 8 &&
+        read_fresh(&z) == 64 && all_in(64, 0),
+        "/dev/zero reads as many zero bytes as asked, as often as asked, and takes writes")
+    var urand = open(&ns, "/dev/urandom")
+    guard let u = urand.conn.take() else {
+        say(false, "/dev/urandom opens")
+        return
+    }
+    var ok = urand.kind == CHAR_DEVICE && read_fresh(&u) == 64
+    var first: [UInt8; 64] = [0; 64]
+    var i = 0
+    var drawn = false
+    while i < 64 {
+        first[i] = IN[i]
+        if IN[i] != 0xAA { drawn = true }
+        i = i + 1
+    }
+    ok = ok && drawn && read_fresh(&u) == 64
+    var same = true
+    i = 0
+    while i < 64 {
+        if first[i] != IN[i] { same = false }
+        i = i + 1
+    }
+    say(ok && not same, "/dev/urandom reads 64 bytes, and different ones the next time")
+    say(reads(&ns, "/dev/term/0", "terminal") && reads(&ns, "/dev/tty", "terminal") &&
+        reads(&ns, "/dev/console", "terminal"),
+        "/dev/tty and /dev/console reach the server mounted at /dev/term, which answers its /0")
+    say(stat(&ns, "/dev/tty") == OK && stat(&ns, "/dev/console") == OK &&
+        stat(&ns, "/dev/term") == OK && stat(&ns, "/dev/term/0") == OK &&
+        stat(&ns, "/dev/term/1") == ENOENT,
+        "a Stat of an alias is a Stat of its target, and /dev/term is the mounted server's root")
+    say(stat(&ns, "/dev/null/x") == ENOTDIR && stat(&ns, "/dev/zero/x/y") == ENOTDIR &&
+        stat(&ns, "/dev/tty/x") == ENOTDIR && stat(&ns, "/dev/urandom/..") == EINVAL &&
+        open(&ns, "/dev/null/x").status == ENOTDIR &&
+        open(&ns, "/dev/console/x").status == ENOTDIR,
+        "a path through a device or an alias is ENOTDIR")
+    say(stat(&ns, "/dev/nosuch") == ENOENT && stat(&ns, "/dev/nosuch/x") == ENOENT &&
+        open(&ns, "/dev/nosuch").status == ENOENT && stat(&ns, "/dev") == OK,
+        "a name devfs does not have is ENOENT, and /dev is its root")
+    var root = open(&ns, "/dev")
+    guard let dir = root.conn.take() else {
+        say(false, "/dev opens")
+        return
+    }
+    let count = readdir(&dir)
+    say(root.kind == DIRECTORY && count == 41 && entry_is(0, CHAR_DEVICE, "null") &&
+        entry_is(6, CHAR_DEVICE, "zero") && entry_is(12, CHAR_DEVICE, "urandom") &&
+        entry_is(21, DIRECTORY, "term") && entry_is(27, TERMINAL, "console") &&
+        entry_is(36, TERMINAL, "tty"),
+        "a listing of /dev is its six names, from devfs's own root")
+    say(lookup(&dir, "null") == OK && lookup(&dir, "urandom") == OK && lookup(&dir, "zz") == ENOENT &&
+        lookup(&dir, "tty") == EXDEV && lookup(&dir, "console") == EXDEV &&
+        lookup(&dir, "term") == EXDEV,
+        "a Lookup in /dev finds a device, and answers EXDEV for an alias and for the mount point")
+    let begin = Request.begin(false, 100, 0).encode()
+    let b = n.send(&begin.bytes, begin.len)
+    let image = Request.image().encode()
+    let im = n.send(&image.bytes, image.len)
+    let ioctl = Request.ioctl(0x5401).encode()
+    let io = n.send(&ioctl.bytes, ioctl.len)
+    say(status_of(&b) == EINVAL && status_of(&im) == EACCES && status_of(&io) == ENOTTY,
+        "a device answers Begin EINVAL, Image EACCES and Ioctl ENOTTY")
+    say(path_op(&ns, &Request.mkdir(0), "/dev/null") == EEXIST &&
+        path_op(&ns, &Request.mkdir(0), "/dev/new") == EROFS &&
+        path_op(&ns, &Request.unlink(0), "/dev/null") == EROFS &&
+        path_op(&ns, &Request.unlink(0), "/dev/tty") == EROFS &&
+        path_op(&ns, &Request.unlink(0), "/dev/nosuch") == ENOENT &&
+        two_paths(&ns, &Request.rename(), "/dev/null", "/dev/x") == EROFS &&
+        open_flags(&ns, "/dev/new", 0x40).status == EROFS &&
+        open_flags(&ns, "/dev/", 0).status == EINVAL &&
+        open_flags(&ns, "/dev", 1).status == EISDIR,
+        "devfs makes, removes and renames nothing, and a directory opens for reading only")
+    say(reads(&ns, "/id", "root") && reads(&ns, "/dev/tty", "terminal"),
+        "the namespace answers on")
+}
+
+// =============================================================================
 // start
 // =============================================================================
 
@@ -431,6 +595,8 @@ func run(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe -> Int {
         late(&ns, &go, &go2)
     } else if which.equals("dead") {
         dead(&ns)
+    } else if which.equals("devfs") {
+        devfs(&ns)
     } else {
         print("SOS nsclient: FAILED: no scenario {}", which)
         return EXIT_FAILED

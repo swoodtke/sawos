@@ -3919,6 +3919,30 @@ IMAGEFS_SERVE_OUT = [
     'EACCES',
     'SOS imagefsclient: and on a file with no execute bit',
 ]
+DEVFS_OUT = [
+    'SOS nsclient: /dev/null is a device that reads end of file '
+    'and takes every byte written',
+    'SOS nsclient: /dev/zero reads as many zero bytes as asked, as '
+    'often as asked, and takes writes',
+    'SOS nsclient: /dev/urandom reads 64 bytes, and different ones '
+    'the next time',
+    'SOS nsclient: /dev/tty and /dev/console reach the server '
+    'mounted at /dev/term, which answers its /0',
+    'SOS nsclient: a Stat of an alias is a Stat of its target, and '
+    "/dev/term is the mounted server's root",
+    'SOS nsclient: a path through a device or an alias is ENOTDIR',
+    'SOS nsclient: a name devfs does not have is ENOENT, and /dev '
+    'is its root',
+    'SOS nsclient: a listing of /dev is its six names, from '
+    "devfs's own root",
+    'SOS nsclient: a Lookup in /dev finds a device, and answers '
+    'EXDEV for an alias and for the mount point',
+    'SOS nsclient: a device answers Begin EINVAL, Image EACCES and '
+    'Ioctl ENOTTY',
+    'SOS nsclient: devfs makes, removes and renames nothing, and a '
+    'directory opens for reading only',
+    'SOS nsclient: the namespace answers on',
+]
 NS_PORT_OUT = [
     "SOS nsport: an image with no pool is refused",
     "SOS nsport: no image is kept before one is built",
@@ -23797,6 +23821,24 @@ TEST_CASES = [
         "expect_tail": "root: client ended status=65536",
         "expect_clean_exit": True,
     },
+    # devfs (`drivers/svc-devfs`) mounted at `/dev` of `namespaced`, with a
+    # test server standing for ttyd mounted on it at `/term` and the ns
+    # client's `devfs` scenario: the devices, the `tty` and `console` aliases
+    # forwarded to `/term/0` with the target path inline, `ENOTDIR` for a path
+    # through a device, the listing and the refusals of a tree nothing can be
+    # made in.
+    {
+        "name": "devfs_basic",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "devfs_basic.toml",
+                       "riscv32-flat": "devfs_basic_flat.toml",
+                       "arm64": "devfs_basic_arm64.toml"},
+        "expect_out": ["{banner}"] + DEVFS_OUT + ["root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
     # `svc-net`, the stack as a server of `sockproto`, between the virtio
     # network driver and one application of `tests/sock-client`, against the
     # peer's `svc` script. `svc-net` runs the stack's clock on a Timer, so a
@@ -24507,6 +24549,15 @@ def _ns_mutants(cases):
     - `net_svc_ring_unwritable_mutant_map_only` and
       `ring_short_mutant_map_only`: a server checks a received ring for
       `Map` alone, so the read-write map ends it.
+    - `devfs_basic_mutant_notdir`: a path through a device is not told from
+      one that names nothing, so `/dev/null/x` answers `ENOENT`.
+    - `devfs_basic_mutant_alias_area`: an alias is forwarded with its target
+      path not inline, so the far server reads the alias's name from the
+      client's area.
+    - `devfs_basic_mutant_device_cut`: a device's read is cut at the size its
+      tree reports, which is 0, so `/dev/zero` reads nothing.
+    - `devfs_basic_mutant_urandom`: `urandom` draws nothing, so a read of it
+      is empty.
     - `child_nullcall_mutant_package`: the same row form on a case the runner
       builds (`root_pkg`), whose root's first line changes.
     - `ns_mutant_edit_none` and `ns_mutant_edit_twice`: an edit that matches
@@ -24590,6 +24641,34 @@ def _ns_mutants(cases):
              mutate=[("package", "tests/child-ring-server", "src/main.saw",
                       "static RING_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.MapWrite",
                       "static RING_RIGHTS: UInt32 = MemoryRight.Map")]),
+        dict(by["devfs_basic"], name="devfs_basic_mutant_notdir",
+             expect_red=True,
+             red_by=["SOS nsclient: a path through a device or an alias "
+                     "is ENOTDIR"],
+             mutate=[("package", "drivers/svc-devfs", "src/tree.saw",
+                      "return Walk(id: -1, through: true)",
+                      "return Walk(id: -1, through: false)")]),
+        dict(by["devfs_basic"], name="devfs_basic_mutant_alias_area",
+             expect_red=True,
+             red_by=["SOS nsclient: /dev/tty and /dev/console reach the "
+                     "server mounted at /dev/term, which answers its /0"],
+             mutate=[("package", "drivers/nscore", "src/serve.saw",
+                      "let rewritten = req.skipping(0).with_inline(&bytes, t.len)",
+                      "let rewritten = req.skipping(0)")]),
+        dict(by["devfs_basic"], name="devfs_basic_mutant_device_cut",
+             expect_red=True,
+             red_by=["SOS nsclient: /dev/zero reads as many zero bytes as "
+                     "asked, as often as asked, and takes writes"],
+             mutate=[("package", "drivers/nscore", "src/serve.saw",
+                      "if d.kind != FileKind.CharDevice {",
+                      "if true {")]),
+        dict(by["devfs_basic"], name="devfs_basic_mutant_urandom",
+             expect_red=True,
+             red_by=["SOS nsclient: /dev/urandom reads 64 bytes, and "
+                     "different ones the next time"],
+             mutate=[("package", "drivers/svc-devfs", "src/tree.saw",
+                      "        if id == N_URANDOM {\n            try draw_seeded",
+                      "        if id == N_URANDOM + 100 {\n            try draw_seeded")]),
         dict(by["child_nullcall"], name="child_nullcall_mutant_package",
              expect_red=True, red_by=["SOS deathnotify: started"],
              mutate=[("package", "tests/death-notify", "src/main.saw",
@@ -27721,6 +27800,26 @@ HOSTED_MUTANTS = [
          new='        let was = self.held[i]\n        was',
          test='host_links',
          why="a handle whose far end is gone leaves its server's link held"),
+    dict(name='alias-not-inline', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='let rewritten = req.skipping(0).with_inline(&bytes, t.len)',
+         new='let rewritten = req.skipping(0)',
+         test='aliases',
+         why="an alias's target is not sent inline: the far server reads the "
+             "alias's name from the client's area"),
+    dict(name='alias-follows-unlink', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/aliases.saw',
+         old='            case Statfs -> true,\n            case _ -> false,',
+         new='            case Statfs -> true,\n            case _ -> true,',
+         test='aliases',
+         why='an Unlink, a Mkdir or a Rename of an alias is sent on to its '
+             'target'),
+    dict(name='alias-lookup-found', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='self.covered.has(&target) || self.aliases.has(&target) ||',
+         new='self.covered.has(&target) ||',
+         test='aliases',
+         why="a Lookup of an alias's name is not EXDEV"),
 ]
 
 # The link the builder's manifest reaches the sawlang checkout's packages

@@ -165,7 +165,11 @@ drivers/           # userspace device drivers and the protocol packages their
                    # bytes, read through a `Bytes` trait, and the tree of
                    # files it makes as an `NsTree`, every change `EROFS`),
                    # and svc-imagefs/ the process around it, which maps the
-                   # archive and mounts into its host; svc-radio-esp32s3/ is the
+                   # archive and mounts into its host; svc-devfs/ is devfs
+                   # (`null`, `zero`, `urandom`, an empty `term` for ttyd's
+                   # mount, and the `console` and `tty` aliases nscore
+                   # forwards to `/term/0` with the path inline);
+                   # svc-radio-esp32s3/ is the
                    # ESP32-S3's radio as far as its link: Espressif's Wi-Fi,
                    # PHY, coexistence and BLE archives linked windowed behind
                    # stub adapter tables, against the mask ROM's scripts (its

@@ -83,6 +83,7 @@
 //! that answers short, and when its client abandons it (`abandoned`); the
 //! bytes a dying writer placed stay.
 
+import nscore.aliases.{Aliases}
 import nscore.areas.{Fail, Incoming, Source, gather, lent_bytes, path_lent, read_path, scatter}
 import nscore.descs.{Descs, MAX_DESCS, O_APPEND, O_NONBLOCK, O_TRUNC}
 import nscore.locks.{Locks, MAX_HELD_IO, MAX_PIECES, MAX_QUEUE, MAX_XFERS, QKind}
@@ -90,8 +91,8 @@ import nscore.mounts.{Covered, MAX_MOUNTS, MountMatch, MountState, Mounts, POINT
 import nscore.path.{Path}
 import nscore.port.{AreaAccess, AreaDir, AreaMeta, Chunk, Conn, Link, Ob, Port}
 import nscore.tree.{Buf, FileId, Found, NsTree}
-import nsproto.{AREAS, AREA_BYTES, DirRead, FileKind, Frame, MAX_REPLY_INLINE, NAME_MAX, NsErr, NsOp,
-                OpClass, OpenedFile, PATH_MAX, Reply, Request}
+import nsproto.{AREAS, AREA_BYTES, DirRead, FileKind, Frame, MAX_INLINE_DATA, MAX_REPLY_INLINE,
+                NAME_MAX, NsErr, NsOp, OpClass, OpenedFile, PATH_MAX, Reply, Request}
 
 /// How many lookups are held, across every point not yet mounted.
 public static MAX_PATH_HELD: Int = 16
@@ -113,6 +114,8 @@ public struct NsCore {
     public tree_mounts: Bool,
     public mounts: Mounts,
     public covered: Covered,
+    /// The names of the tree that are another path.
+    public aliases: Aliases,
     public descs: Descs,
     public locks: Locks,
     public holds: [PathHold; MAX_PATH_HELD],
@@ -130,7 +133,7 @@ extension NsCore {
                                  pid: 0, forwarded: false,
                                  areas: [AreaMeta.none(); AREAS], carried: None)
         NsCore(tree_mounts: tree_mounts, mounts: Mounts.empty(),
-               covered: Covered.empty(), descs: Descs.empty(),
+               covered: Covered.empty(), aliases: Aliases.empty(), descs: Descs.empty(),
                locks: Locks.empty(blank_inc, blank_req),
                holds: [PathHold(used: false, mount: 0, ob: Ob(id: -1),
                                 frame: Frame.zeroed(0), seq: 0); MAX_PATH_HELD],
@@ -147,6 +150,12 @@ extension NsCore {
     /// tree.
     public func learn_cover(&var self, point: String) -> Result<Void, NsErr> {
         self.covered.add(Point.of(point))
+    }
+
+    /// Declares `name`, a leaf of this server's tree, an alias of `target`: a
+    /// path op on it is the same op on the target, which a mount may hold.
+    public func declare_alias(&var self, name: String, target: String) -> Result<Void, NsErr> {
+        self.aliases.declare(name, target)
     }
 
     // Answers.
@@ -252,6 +261,25 @@ extension NsCore {
         if two {
             b = try read_path(&var port, &inc, &req, 1, l1) catch {
                 self.fail(&var port, inc.ob, error)
+                return
+            }
+        }
+        if not two && req.op.follows_alias() {
+            if let t = self.aliases.target_of(&a) {
+                // The alias's target, sent inline: the client's area holds
+                // the alias's name.
+                var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+                var i = 0
+                while i < t.len {
+                    bytes[i] = t.bytes[i]
+                    i = i + 1
+                }
+                let rewritten = req.skipping(0).with_inline(&bytes, t.len)
+                if let m = self.mounts.best(&t) {
+                    self.through_mount(&var port, &inc, &rewritten, &t, m)
+                } else {
+                    self.path_tail(&var port, &var tree, &inc, &rewritten, &t, &b, admitted)
+                }
                 return
             }
         }
@@ -773,7 +801,8 @@ extension NsCore {
         let target = d.dir.child_path(&name)
         // A covered name is a mount point of this tree: the client retries
         // it as an absolute path through the namespace.
-        if self.covered.has(&target) || self.mounts.best(&target).is_some() {
+        if self.covered.has(&target) || self.aliases.has(&target) ||
+           self.mounts.best(&target).is_some() {
             self.refuse(&var port, inc.ob, NsErr.EXDEV)
             return
         }
@@ -888,12 +917,16 @@ extension NsCore {
         let want = req.a as Int
         var start = d.offset
         if req.explicit_offset() { start = req.b }
-        let size = tree.size(d.file)
         var n = want
-        if size <= start {
-            n = 0
-        } else if min64(size - start, want as UInt64) < (want as UInt64) {
-            n = (size - start) as Int
+        // A device has no length to cut at: its read says how many bytes it
+        // gave.
+        if d.kind != FileKind.CharDevice {
+            let size = tree.size(d.file)
+            if size <= start {
+                n = 0
+            } else if min64(size - start, want as UInt64) < (want as UInt64) {
+                n = (size - start) as Int
+            }
         }
         let lent = lent_bytes(&inc.areas, AreaAccess.Write)
         var buf = Buf.empty()

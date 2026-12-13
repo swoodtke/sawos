@@ -1,0 +1,103 @@
+//! A server's alias nodes: names of its tree that are another path.
+//!
+//! An alias is a leaf of the tree whose every use is a use of its target: a
+//! path op on it is the same op on the target, which a server of the chain
+//! may hold (`/tty` is `/term/0`, and `/term` is another server's mount). The
+//! server therefore never resolves an alias in its own tree. It rewrites the
+//! path and sends the new one inline in the message, in place of a skip (the
+//! client's area holds the alias's name, not the target's), so the far server
+//! reads no area for it.
+//!
+//! An alias is a name and a target, both canonical paths relative to the
+//! server's root. `target_of` answers the target of a path that is an alias
+//! exactly: a path below one is not, since an alias has nothing below it.
+
+import nscore.mounts.{Point}
+import nscore.path.{Path}
+import nsproto.{MAX_INLINE_PATH, NsErr, NsOp}
+
+/// How many aliases a server keeps.
+public static MAX_ALIASES: Int = 4
+
+public struct Aliases {
+    public used: [Bool; MAX_ALIASES],
+    public names: [Point; MAX_ALIASES],
+    public targets: [Point; MAX_ALIASES],
+}
+
+extension Aliases {
+    public static func empty() -> Aliases {
+        Aliases(used: [false; MAX_ALIASES], names: [Point.of(""); MAX_ALIASES],
+                targets: [Point.of(""); MAX_ALIASES])
+    }
+
+    /// Declares `name` an alias of `target`. Neither is the root, and the
+    /// target is at most `MAX_INLINE_PATH` bytes, the most a rewritten path
+    /// can carry.
+    public func declare(&var self, name: String, target: String) -> Result<Void, NsErr> {
+        if name.len() < 2 || target.len() < 2 { return NsErr.EINVAL }
+        if target.len() > MAX_INLINE_PATH { return NsErr.ENAMETOOLONG }
+        let n = Point.of(name)
+        var free = -1
+        var i = 0
+        while i < MAX_ALIASES {
+            if self.used[i] {
+                if self.names[i].same(&n) { return NsErr.EEXIST }
+            } else if free < 0 {
+                free = i
+            }
+            i = i + 1
+        }
+        if free < 0 { return NsErr.ENOMEM }
+        self.used[free] = true
+        self.names[free] = n
+        self.targets[free] = Point.of(target)
+        return
+    }
+
+    /// The alias `path` names exactly, or -1.
+    func find(&self, path: &Path) -> Int {
+        var i = 0
+        while i < MAX_ALIASES {
+            if self.used[i] && self.names[i].len == path.len {
+                var same = true
+                var j = 0
+                while j < path.len {
+                    if self.names[i].bytes[j] != path.bytes[j] { same = false }
+                    j = j + 1
+                }
+                if same { return i }
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// The target of the alias `path` names, if it names one.
+    public func target_of(&self, path: &Path) -> Path? {
+        let i = self.find(&path)
+        if i < 0 { return None }
+        Path.of_point(self.targets[i])
+    }
+
+    /// Whether `path` names an alias.
+    public func has(&self, path: &Path) -> Bool { self.find(&path) >= 0 }
+}
+
+extension NsOp {
+    /// Whether the op, sent to an alias, is an op on its target. The ops that
+    /// change the namespace are the alias's own and the tree refuses them: a
+    /// `Rename` or an `Unlink` forwarded to the target would remove the
+    /// target's name, not the alias's.
+    public func follows_alias(&self) -> Bool {
+        match self {
+            case Open -> true,
+            case Stat -> true,
+            case Access -> true,
+            case Chmod -> true,
+            case Utimens -> true,
+            case Statfs -> true,
+            case _ -> false,
+        }
+    }
+}
