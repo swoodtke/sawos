@@ -4213,6 +4213,208 @@ def _area_ops_mutants(cases):
     ]
 
 
+# Message areas' lends that end (spec §2.1): a launcher at the C altitude that
+# gives its client a Process handle onto the server, and the launcher of three
+# processes for a forwarded obligation. Both start the children of
+# `child-area-ops`, through its trial.
+AREA_GIVE_ROOT_PKG = os.path.join(TESTS_DIR, "area-give-root")
+AREA_FORWARD_ROOT_PKG = os.path.join(TESTS_DIR, "area-forward-root")
+
+# The §8 status word of a client that ends asking the launcher for its record.
+AREA_REUSE = 65613
+
+
+def _area_lend_cases():
+    """The lend's end when the sender lets go, and forwarding: one case per
+    trial of `tests/child-area-ops` from the nineteenth, each holding the
+    status words every variant of the trial ends with.
+
+    Each case is red without the check its trial exists for: the mutants
+    (`_area_lend_mutants`) take the check out and must change a line.
+    """
+    ok = AREA_TAKEN
+
+    def case(name, trial, lines, root=AREA_GIVE_ROOT_PKG, children=2,
+             **extra):
+        out = ["{banner}", "SOS: boot regions={four}"]
+        if children == 3:
+            out = ["{banner}", "SOS: boot regions={six}"]
+        out += lines
+        out.append("SOS areaops: done")
+        return dict({
+            "name": name,
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": root,
+            "children": [CHILD_AREA_OPS_PKG] * children,
+            "pool_destinations": list(range(children)),
+            "inputs": {"areatrial": f"tests/child-area-ops/trials/{trial}.saw"},
+            "expect_out": out,
+            "expect_clean_exit": True,
+        }, **extra)
+
+    def pair(variant, client, server):
+        return (f"SOS areaops: variant {variant}: client {client} "
+                f"server {server}")
+
+    def triple(variant, client, middle, far):
+        return (f"SOS areaops: variant {variant}: client {client} "
+                f"middle {middle} far {far}")
+
+    def reused(variant, status):
+        return f"SOS areaops: variant {variant}: reused {status}"
+
+    cases = [
+        case("area_claim_given", "claim_given",
+             [pair(v, ok, ok) for v in range(13)]),
+        case("area_stale_lend", "stale_lend", [pair(0, ok, ok)]),
+        case("area_sender_reused", "sender_reused",
+             [pair(0, AREA_REUSE, ok), reused(0, ok),
+              pair(1, AREA_REUSE, ok), reused(1, ok)]),
+        # Three children and root are four processes, one past the floor.
+        case("area_forward", "forward",
+             [triple(0, ok, AREA_BAD_HANDLE, ok)],
+             root=AREA_FORWARD_ROOT_PKG, children=3,
+             limits={"slabs": {"processes": 1}}),
+        case("area_access_denied_forwarded", "forward_denied",
+             [triple(0, ok, AREA_BAD_HANDLE, ok)],
+             root=AREA_FORWARD_ROOT_PKG, children=3,
+             limits={"slabs": {"processes": 1}}),
+    ]
+    return cases + _area_lend_mutants(cases)
+
+
+def _area_lend_mutants(cases):
+    """The cases that hold each place a lend ends to a kernel without it
+    (`mutate`, `expect_red`): each takes the one check out and its clean case's
+    expectations must see it, by the line of the first variant that no longer
+    ends as it should (`red_by`).
+
+    - `area_claim_given_mutant_give`, `_post`, `_call`, `_reply` and `_resume`:
+      a claim given away, carried in a `Post`, in a `Call` that stages, in a
+      `Reply` or `ReplyWait`, and in a `Call` that parked for room, does not
+      end the lend.
+    - `area_claim_given_mutant_waiter`: the op does not ask whether the
+      sender can still remove the claim's attachment.
+    - `area_claim_given_mutant_keep_bind` and `_mutant_keep_unbind`: a Waiter's
+      creator is not counted when an entry is bound, and not uncounted when
+      one is unbound.
+    - `area_claim_given_mutant_creator`: a Waiter another process created
+      carries a lend while its creator keeps an entry.
+    - `area_claim_given_mutant_forever`: the Waiter test answers `NoArea` and
+      does not end the lend, so a Waiter handed back revives it.
+    - `area_claim_given_mutant_shared`: a Waiter another process also names
+      carries no lend, though the sender keeps its entry.
+    - `area_stale_lend_mutant_stage`: the stage does not make the lend live.
+    - `area_sender_reused_mutant_alive`, `_mutant_lend` and `_mutant_unmapped`:
+      the sender's record is not asked whether it is the sender's, nor is the
+      lend ended at a give, and the new process holds the address or does not.
+    - `area_access_denied_forwarded_mutant_cap`: a message's handles are
+      capped by the receiver's ceilings at the mint.
+    """
+    by_name = {c["name"]: c for c in cases}
+    dispatch = "dispatch.saw"
+    refs = "refs.saw"
+    objects = "objects.saw"
+
+    def mutant(base, suffix, mutate, variant, pair=None, **extra):
+        clean = by_name[base]
+        if pair is not None and len(pair) == 2:
+            red_by = [f"SOS areaops: variant {variant}: client {pair[0]} "
+                      f"server {pair[1]}"]
+        elif pair is not None:
+            red_by = [f"SOS areaops: variant {variant}: client {pair[0]} "
+                      f"middle {pair[1]} far {pair[2]}"]
+        else:
+            red_by = extra.pop("red_by", [])
+        return dict(clean, name=f"{base}_mutant_{suffix}", mutate=mutate,
+                    expect_red=True, red_by=red_by, **extra)
+
+    ok = (AREA_TAKEN, AREA_TAKEN)
+    give_end = ("    // A claim given away is one its sender can no longer let go of.\n"
+                "    match entry.obj_type {\n"
+                "        case PipeReply -> { end_lend(ExchangeIndex(entry.target)) },\n"
+                "        case _ -> {},\n"
+                "    }\n")
+    post_end = ("    end_carried_lends(p, &args.msg, slot)\n"
+                "    hold_staged(p, x, &args.msg, slot)\n"
+                "    // One column starts at one and the other at zero")
+    call_end = ("    end_carried_lends(p, &args.msg, slot)\n"
+                "    hold_staged(p, x, &args.msg, slot)\n"
+                "    // One column at one for a thread")
+    reply_end = ("            end_carried_lends(p, &args, NO_PIPE)\n"
+                 "            hold_staged(p, x, &args, NO_PIPE)")
+    resume_end = ("    end_carried_lends(p, &args.msg, c)\n"
+                  "    hold_staged(p, x, &args.msg, c)")
+    sender_alive_test = ("    if not sender_alive(x) {\n"
+                         "        return op_status(SosStatus.Revoked)\n    }\n"
+                         "    let sender = ProcessIndex(")
+    waiter_test = "    if not was_ended && not sender_can_detach(x, sender) {\n"
+    return [
+        mutant("area_claim_given", "give", [(dispatch, give_end, "")], 0, ok),
+        mutant("area_claim_given", "post",
+               [(dispatch, post_end,
+                 "    hold_staged(p, x, &args.msg, slot)\n"
+                 "    // One column starts at one and the other at zero")],
+               1, ok),
+        mutant("area_claim_given", "call",
+               [(dispatch, call_end,
+                 "    hold_staged(p, x, &args.msg, slot)\n"
+                 "    // One column at one for a thread")],
+               12, ok),
+        mutant("area_claim_given", "reply",
+               [(dispatch, reply_end,
+                 "            hold_staged(p, x, &args, NO_PIPE)")], 2, ok),
+        mutant("area_claim_given", "resume",
+               [(refs, resume_end, "    hold_staged(p, x, &args.msg, c)")],
+               4, ok),
+        mutant("area_claim_given", "waiter",
+               [(dispatch, waiter_test, "    if false {\n")], 5, ok),
+        mutant("area_claim_given", "keep_bind",
+               [(objects, "            w.keep_refs = w.keep_refs + 1\n",
+                 "            w.keep_refs = w.keep_refs\n")], 0, ok),
+        mutant("area_claim_given", "keep_unbind",
+               [(objects, "            w.keep_refs = w.keep_refs - 1\n",
+                 "            w.keep_refs = w.keep_refs\n")], 5, ok),
+        mutant("area_claim_given", "creator",
+               [(dispatch, "waiter.process == (sender as Int) && waiter.keep_refs != 0",
+                 "waiter.keep_refs != 0")], 11, ok),
+        mutant("area_claim_given", "forever",
+               [(dispatch, "        end_lend(x)\n        return op_status(SosStatus.NoArea)\n",
+                 "        return op_status(SosStatus.NoArea)\n")], 6, ok),
+        mutant("area_claim_given", "shared",
+               [(dispatch,
+                 "waiter.process == (sender as Int) && waiter.keep_refs != 0",
+                 "waiter.process == (sender as Int) && waiter.keep_refs != 0 "
+                 "&& waiter.refs <= 1")], 9, ok),
+        mutant("area_stale_lend", "stage",
+               [(refs, "        e.lend_ended = false\n", "")], 0, ok),
+        mutant("area_sender_reused", "alive",
+               [(dispatch, sender_alive_test, "    let sender = ProcessIndex(")],
+               0, (AREA_REUSE, AREA_TAKEN)),
+        mutant("area_sender_reused", "lend",
+               [(dispatch, sender_alive_test, "    let sender = ProcessIndex("),
+                (dispatch, give_end, "")], 0, (AREA_REUSE, AREA_TAKEN)),
+        dict(by_name["area_sender_reused"],
+             name="area_sender_reused_mutant_unmapped",
+             inputs={"areatrial":
+                     "tests/child-area-ops/trials/sender_reused_unmapped.saw"},
+             mutate=[(dispatch, sender_alive_test, "    let sender = ProcessIndex("),
+                     (dispatch, give_end, "")],
+             expect_out=["{banner}", "SOS: boot regions={four}",
+                         f"SOS areaops: variant 0: client {AREA_REUSE} "
+                         f"server {AREA_TAKEN}",
+                         f"SOS areaops: variant 0: reused {AREA_TAKEN}",
+                         "SOS areaops: done"],
+             expect_red=True,
+             red_by=[f"SOS areaops: variant 0: client {AREA_REUSE} "
+                     f"server {AREA_TAKEN}"]),
+        mutant("area_access_denied_forwarded", "cap",
+               [(refs, "let given = mint_handle(p, ref.obj_type, ref.rights, ref.target)",
+                 "let given = mint_capped(p, ref.obj_type, ref.rights, ref.target)")],
+               0, (AREA_TAKEN, AREA_BAD_HANDLE, AREA_TAKEN)),
+    ]
+
+
 _STOCK_WIFI = {
     "arches": ["riscv32"],
     "src": os.path.join(KERNEL_DIR, "main.saw"),
@@ -16906,6 +17108,7 @@ TEST_CASES = [
     *_stack_guard_mutants(),
     *_area_send_cases(),
     *_area_ops_cases(),
+    *_area_lend_cases(),
     {
         # The money shot on riscv32. Read the transcript as an order:
         #

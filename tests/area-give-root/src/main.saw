@@ -1,0 +1,459 @@
+// The sender of a request that lends areas lets go of its claim (spec §2.1),
+// through `child-area-ops`.
+//
+// Root launches two processes from one image, a client and a server, once per
+// variant of the trial the image's build input names, and prints the status
+// word each ends with:
+//
+//   SOS areaops: variant 0: client 65543 server 65543
+//   ...
+//   SOS areaops: done
+//
+// A variant the trial does not have ends both with `NO_VARIANT`, which ends
+// the loop. The words are the §8 status: `Exited` with the child's own code 7
+// where every check of the trial held, and the fault the kernel ended it with
+// where a process made a mistake the kernel ends it for.
+//
+// The client is started first and runs until it parks, so its request is
+// staged before the server starts, and the server has not started when the
+// client acts: the client is given a Process handle onto the server, which
+// carries the right to give and no other, so that a trial can hand a claim or
+// a Waiter to a process that is not yet running. Each is given an Event of its
+// own on a Waiter and the other's to signal, which is how a trial orders its
+// two parts: every ordering is a park, a death or a message, and nothing
+// here depends on the clock.
+//
+// A client that ends with the code `child-area-ops` uses to ask for it has its
+// record taken (trial 21): root releases the Process handle it holds on the
+// client, so the record is freed, makes a third process from the client's own
+// image, which takes the freed record, and only then tells the server to go on.
+// The third process ends when told, and its status is printed on a line of its
+// own:
+//
+//   SOS areaops: variant 0: reused 65543
+//
+// It works at the C altitude because the Process handle it gives the client is
+// a raw word, and the typed tier has no Process give.
+//
+// Every wait is bounded by a count of yields, and a client that is still
+// running when the server has ended is killed, so a trial whose client should
+// have been ended by the kernel reads red by its status and not by a hang.
+
+import sos.{System, SystemRight, ALL_RIGHTS, QuotaKind, ProcessRight,
+            sos_system_process_self, sos_system_process_create,
+            sos_process_boot_handle_next, sos_process_give, sos_process_start,
+            sos_process_pipe_create, sos_process_event_create,
+            sos_process_waiter_create, sos_process_quota_set,
+            sos_process_thread_self, sos_process_get_status,
+            sos_process_kill, sos_pool_allocate, sos_pool_available,
+            sos_waiter_add, sos_event_signal, sos_handle_mint,
+            sos_handle_release, sos_thread_yield, sos_system_shutdown}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+static STATUS_OK: UInt = 0
+
+/// The tags `child-area-ops` reads its boot set under.
+static TAG_BOOT: UInt = 31
+static TAG_VARIANT: UInt = 32
+static TAG_ROLE: UInt = 33
+static TAG_M: UInt = 34
+static TAG_SB: UInt = 37
+static TAG_INLET: UInt = 39
+static TAG_OUTLET: UInt = 40
+static TAG_WAITER: UInt = 43
+static TAG_SIGNAL: UInt = 44
+static TAG_SERVERP: UInt = 47
+
+static ROLE_CLIENT: UInt = 1
+static ROLE_SERVER: UInt = 2
+static ROLE_THIRD: UInt = 3
+
+static KEY_GO: UInt = 5
+
+/// The way the client of trial 21 asks to have its record taken, and the code
+/// the kernel's `Exited` status word carries for it.
+static EXITED: UInt = 65536
+static EXIT_REUSE_STATUS: UInt = 65536 + 77
+static KILL_CODE: UInt = 7
+
+static_assert((1 * 65536) == 65536,
+              "an exit word is Exited in the high bits, then the code")
+
+/// `Exited` and the code `NO_VARIANT` a child ends with when its trial has no
+/// variant of the number it was given.
+static NO_VARIANT_STATUS: UInt = 65626
+
+/// The pieces behind a child's destination, which is allocated from the front
+/// of its pool and takes what they leave: two pages each, whole grains on every
+/// profile.
+static PIECE_LEN: UInt = 0x2000
+static PIECES: UInt = 3
+
+/// The most variants a trial has, which the loop gives up after.
+static MAX_VARIANTS: UInt = 16
+
+/// The most turns root yields waiting on a process, and waiting on the client
+/// after the server has ended.
+static MAX_TURNS: Int = 20000
+static CLIENT_TURNS: Int = 200
+
+/// What a child of this launcher may ask its System object for.
+static CHILD_SYSTEM: UInt = ((SystemRight.ProcessSelf | SystemRight.Debug
+                              | SystemRight.Transfer) as UInt)
+
+/// The right a Process handle given to the client carries, beside the universal
+/// `Transfer` that `give` asks of what it moves.
+static SERVER_HANDLE_RIGHTS: UInt = ((ProcessRight.Give | ProcessRight.Transfer) as UInt)
+
+/// The `BootTagForm` that names a tag.
+static TAG_PRESENT: UInt = 1
+
+static BOOT_WORDS: Int = 3
+static POOL_WORDS: Int = 5
+
+static NO_WORD: UInt = 0
+static NO_STATUS: UInt = 0xFFFF_FFFF
+
+/// What the launcher holds of one variant, which the end of the variant
+/// releases.
+unsafe static var BOOT: UInt = 0
+unsafe static var PROC: UInt = 0
+unsafe static var THREAD: UInt = 0
+
+/// The handles root keeps of one variant, which its end releases: the Waiters
+/// whose siblings it gave, because a Waiter's creator keeping an entry is what
+/// a trial can ask about.
+unsafe static var KEPT: [UInt; 8] = [0; 8]
+unsafe static var KEPT_COUNT: Int = 0
+
+/// How long the last destination made was, which the process that takes a
+/// record is made in as well.
+unsafe static var DEST_LEN: UInt = 0
+
+func word_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+/// The handle word of the next boot record, or `NO_WORD`.
+func next_word(process: UInt) unsafe -> UInt {
+    var rec: [UInt; BOOT_WORDS] = [0; BOOT_WORDS]
+    if sos_process_boot_handle_next(process, (&var rec) as UnsafePointer<UInt>,
+                                    (BOOT_WORDS as UInt) * word_bytes()) != STATUS_OK {
+        return NO_WORD
+    }
+    rec[2]
+}
+
+/// The bytes a pool could allocate.
+func pool_total(pool: UInt) unsafe -> UInt {
+    var rec: [UInt; POOL_WORDS] = [0; POOL_WORDS]
+    if sos_pool_available(pool, 0, (&var rec) as UnsafePointer<UInt>,
+                          (POOL_WORDS as UInt) * word_bytes()) != STATUS_OK {
+        return 0
+    }
+    rec[0]
+}
+
+func allocate(pool: UInt, len: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    if sos_pool_allocate(pool, len, 0, 0, (&var out) as UnsafePointer<UInt>) != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+/// A process made from `image` in a destination of `len` bytes off the front
+/// of `pool`, or, for a `len` of zero, in all of it but the pieces the trial
+/// gives out.
+func make_process(pool: UInt, image: UInt, len: UInt) unsafe -> UInt {
+    var want = len
+    if want == 0 {
+        let total = pool_total(pool)
+        if total <= PIECES * PIECE_LEN {
+            return NO_WORD
+        }
+        want = total - PIECES * PIECE_LEN
+    }
+    let dst = allocate(pool, want)
+    if dst == NO_WORD {
+        return NO_WORD
+    }
+    var out: UInt = 0
+    let status = sos_system_process_create(BOOT, image, dst, NO_WORD,
+                                           (&var out) as UnsafePointer<UInt>)
+    // The process holds what it runs in.
+    let _ = sos_handle_release(dst)
+    if status != STATUS_OK {
+        return NO_WORD
+    }
+    let _ = sos_process_quota_set(out, QuotaKind.Mapping as UInt, 4)
+    let _ = sos_process_quota_set(out, QuotaKind.Event as UInt, 8)
+    let _ = sos_process_quota_set(out, QuotaKind.Waiter as UInt, 4)
+    let _ = sos_process_quota_set(out, QuotaKind.Memory as UInt, 8)
+    let _ = sos_process_quota_set(out, QuotaKind.Pipe as UInt, 4)
+    let _ = sos_process_quota_set(out, QuotaKind.Handle as UInt, 28)
+    DEST_LEN = want
+    out
+}
+
+func sibling(handle: UInt, keep: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    if sos_handle_mint(handle, keep, (&var out) as UnsafePointer<UInt>) != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+func give(child: UInt, handle: UInt, tag: UInt) unsafe -> Bool {
+    if handle == NO_WORD {
+        return false
+    }
+    sos_process_give(child, handle, tag, ALL_RIGHTS as UInt) == STATUS_OK
+}
+
+/// An Event of root's holding `value`, given to `child` under `tag`.
+func tell(child: UInt, tag: UInt, value: UInt) unsafe -> Bool {
+    var ev: UInt = 0
+    if sos_process_event_create(PROC, 0, (&var ev) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if value != 0 && sos_event_signal(ev, value) != STATUS_OK {
+        return false
+    }
+    give(child, ev, tag)
+}
+
+/// An Event of root's and a Waiter it is attached to, a sibling of the Waiter
+/// given to `child` under `TAG_WAITER` and root's own entry kept. The Event is
+/// answered in `event`, and root keeps it.
+func listener(child: UInt, event: &var UInt) unsafe -> Bool {
+    var ev: UInt = 0
+    var waiter: UInt = 0
+    if sos_process_event_create(PROC, 0, (&var ev) as UnsafePointer<UInt>) != STATUS_OK ||
+       sos_process_waiter_create(PROC, (&var waiter) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if sos_waiter_add(waiter, ev, KEY_GO, 0) != STATUS_OK {
+        return false
+    }
+    event = ev
+    KEPT[KEPT_COUNT] = waiter
+    KEPT_COUNT = KEPT_COUNT + 1
+    give(child, sibling(waiter, ALL_RIGHTS as UInt), TAG_WAITER)
+}
+
+func release_kept() unsafe {
+    var i: Int = 0
+    while i < KEPT_COUNT {
+        let _ = sos_handle_release(KEPT[i])
+        i = i + 1
+    }
+    KEPT_COUNT = 0
+}
+
+/// What every child is given: its role and variant and its System object.
+func brief(child: UInt, role: UInt, variant: UInt) unsafe -> Bool {
+    let boot = sibling(BOOT, CHILD_SYSTEM)
+    tell(child, TAG_ROLE, role) && tell(child, TAG_VARIANT, variant) &&
+        give(child, boot, TAG_BOOT)
+}
+
+func status_of(process: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    if sos_process_get_status(process, (&var out) as UnsafePointer<UInt>) != STATUS_OK {
+        return NO_STATUS
+    }
+    out
+}
+
+/// Yield until `process` is no longer running and answer its status word, or
+/// zero when it still is after `limit` turns.
+func await_turns(process: UInt, limit: Int) unsafe -> UInt {
+    var turns = 0
+    while turns < limit {
+        let status = status_of(process)
+        if status != 0 {
+            return status
+        }
+        let _ = sos_thread_yield(THREAD)
+        turns = turns + 1
+    }
+    status_of(process)
+}
+
+func await_end(process: UInt) unsafe -> UInt {
+    await_turns(process, MAX_TURNS)
+}
+
+func start(child: UInt) unsafe -> Bool {
+    if sos_process_start(child, TAG_PRESENT, TAG_BOOT) != STATUS_OK {
+        return false
+    }
+    let _ = sos_thread_yield(THREAD)
+    true
+}
+
+/// Make the process that takes the freed record of the client, from its image,
+/// and bring it to the point where it waits to be told. Its status is answered
+/// by `finish_third`.
+func make_third(pool: UInt, image: UInt, len: UInt, m: UInt, variant: UInt,
+                event: &var UInt) unsafe -> UInt {
+    let third = make_process(pool, image, len)
+    if third == NO_WORD {
+        return NO_WORD
+    }
+    if not brief(third, ROLE_THIRD, variant) || not listener(third, &var event) ||
+       not give(third, sibling(m, ALL_RIGHTS as UInt), TAG_M) || not start(third) {
+        return NO_WORD
+    }
+    third
+}
+
+/// One variant: a client and a server, started, left to run and waited for.
+/// The status words are answered in `client_status`, `server_status` and
+/// `third_status` (`NO_STATUS` where there was no third).
+func one_variant(image: UInt, image2: UInt, pool0: UInt, pool1: UInt,
+                 variant: UInt, client_status: &var UInt, server_status: &var UInt,
+                 third_status: &var UInt) unsafe -> Bool {
+    let client = make_process(pool0, image, 0)
+    let client_len = DEST_LEN
+    let server = make_process(pool1, image2, 0)
+    if client == NO_WORD || server == NO_WORD {
+        return false
+    }
+    let m = allocate(pool0, PIECE_LEN)
+    let sb = allocate(pool1, PIECE_LEN)
+    if m == NO_WORD || sb == NO_WORD {
+        return false
+    }
+
+    var ends: [UInt; 2] = [0; 2]
+    if sos_process_pipe_create(PROC, (&var ends) as UnsafePointer<UInt>,
+                               2 * word_bytes()) != STATUS_OK {
+        return false
+    }
+    var ev_client: UInt = 0
+    var ev_server: UInt = 0
+    if not brief(client, ROLE_CLIENT, variant) ||
+       not brief(server, ROLE_SERVER, variant) ||
+       not listener(client, &var ev_client) || not listener(server, &var ev_server) {
+        return false
+    }
+    if not give(client, sibling(m, ALL_RIGHTS as UInt), TAG_M) ||
+       not give(client, ends[0], TAG_INLET) ||
+       not give(client, sibling(ev_server, ALL_RIGHTS as UInt), TAG_SIGNAL) ||
+       not give(client, sibling(server, SERVER_HANDLE_RIGHTS), TAG_SERVERP) {
+        return false
+    }
+    if not give(server, sb, TAG_SB) || not give(server, ends[1], TAG_OUTLET) ||
+       not give(server, sibling(ev_client, ALL_RIGHTS as UInt), TAG_SIGNAL) {
+        return false
+    }
+
+    // The client runs until it parks or ends, the server not yet started.
+    if not start(client) {
+        return false
+    }
+    var third: UInt = NO_WORD
+    var ev_third: UInt = 0
+    var reused = false
+    let first = status_of(client)
+    if first == EXIT_REUSE_STATUS {
+        // The client ended and asked for its record. Releasing the one handle
+        // that names it frees the record, and the next process takes it.
+        reused = true
+        let _ = sos_handle_release(client)
+        third = make_third(pool0, image, client_len, m, variant, &var ev_third)
+        if third == NO_WORD {
+            return false
+        }
+        if not start(server) {
+            return false
+        }
+        // The server has taken its request and waits to be told to go on.
+        let _ = sos_event_signal(ev_server, 1)
+        let _ = sos_thread_yield(THREAD)
+        server_status = await_end(server)
+        let _ = sos_event_signal(ev_third, 1)
+        third_status = await_end(third)
+        client_status = first
+        let _ = sos_handle_release(third)
+    } else {
+        if not start(server) {
+            return false
+        }
+        server_status = await_end(server)
+        // The client may have been woken by the server's last act and not run
+        // since; a few turns let it.
+        client_status = await_turns(client, CLIENT_TURNS)
+        if client_status == 0 {
+            // Still running with the server gone: told so by the kill.
+            let _ = sos_process_kill(client, KILL_CODE)
+            client_status = await_end(client)
+        }
+        third_status = NO_STATUS
+        let _ = sos_handle_release(client)
+    }
+    release_kept()
+    let _ = sos_handle_release(server)
+    let _ = sos_handle_release(m)
+    let _ = sos_handle_release(ev_client)
+    let _ = sos_handle_release(ev_server)
+    if reused {
+        let _ = sos_handle_release(ev_third)
+    }
+    true
+}
+
+func run(boot_handle: UInt) unsafe -> UInt {
+    BOOT = boot_handle
+    if sos_system_process_self(boot_handle, ALL_RIGHTS as UInt,
+                               (&var PROC) as UnsafePointer<UInt>) != STATUS_OK {
+        return 1
+    }
+    if sos_process_thread_self(PROC, (&var THREAD) as UnsafePointer<UInt>) != STATUS_OK {
+        return 2
+    }
+    let image = next_word(PROC)
+    let image2 = next_word(PROC)
+    let pool0 = next_word(PROC)
+    let pool1 = next_word(PROC)
+    if pool1 == NO_WORD {
+        return 3
+    }
+    var variant: UInt = 0
+    while variant < MAX_VARIANTS {
+        var client_status: UInt = 0
+        var server_status: UInt = 0
+        var third_status: UInt = NO_STATUS
+        if not one_variant(image, image2, pool0, pool1, variant, &var client_status,
+                           &var server_status, &var third_status) {
+            return 4
+        }
+        if client_status == NO_VARIANT_STATUS && server_status == NO_VARIANT_STATUS {
+            return 0
+        }
+        print("SOS areaops: variant {}: client {} server {}\n", variant,
+              client_status, server_status)
+        if third_status != NO_STATUS {
+            print("SOS areaops: variant {}: reused {}\n", variant, third_status)
+        }
+        variant = variant + 1
+    }
+    5
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let why = run(boot_handle)
+    if why != 0 {
+        print("SOS areaops: refused: {}\n", why)
+        let _ = sos_system_shutdown(boot_handle, EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS areaops: done\n")
+    let _ = sos_system_shutdown(boot_handle, EXIT_OK)
+}

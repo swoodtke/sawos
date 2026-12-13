@@ -101,6 +101,7 @@ import kcore.limits.{
     MemoryIndex,
     PipeIndex,
     ProcessIndex,
+    WaiterIndex,
 }
 import kcore.diag.{fatal_kernel}
 import kcore.slab.{Slab}
@@ -524,6 +525,10 @@ public(package) func mint_handle(p: ProcessIndex, kind: ObjType, rights: UInt32,
     }
     let b = body_of(p)
     var h = HandleIndex(0)
+    // The word of the entry the body's own part bound, if it did: the count a
+    // Waiter keeps is updated after the window closes, since it can stop the
+    // machine.
+    var bound_word = NO_HANDLE
     borrow var body = processes().at(b) {
         while h < MAX_HANDLES {
             let entry = body.handles[h]
@@ -534,12 +539,20 @@ public(package) func mint_handle(p: ProcessIndex, kind: ObjType, rights: UInt32,
                                                   target: target,
                                                   gen: entry.gen)
                     quota_charge(p, QuotaKind.Handle)
-                    return handle_word(h, entry.gen)
+                    bound_word = handle_word(h, entry.gen)
+                    break
                 },
                 case _ -> {},
             }
             h = HandleIndex(h + 1)
         }
+    }
+    if bound_word != NO_HANDLE {
+        match kind {
+            case Waiter -> { waiter_entry_kept(p, rights, target, true) },
+            case _ -> {},
+        }
+        return bound_word
     }
     // The blocks continue the body's entries in the order they were attached,
     // so the lowest free index is still the one a mint takes.
@@ -551,6 +564,10 @@ public(package) func mint_handle(p: ProcessIndex, kind: ObjType, rights: UInt32,
                 set_entry(b, h, HandleEntry(obj_type: kind, rights: rights,
                                             target: target, gen: entry.gen))
                 quota_charge(p, QuotaKind.Handle)
+                match kind {
+                    case Waiter -> { waiter_entry_kept(p, rights, target, true) },
+                    case _ -> {},
+                }
                 return handle_word(h, entry.gen)
             },
             case _ -> {},
@@ -683,6 +700,51 @@ public(package) func unbind_handle(p: ProcessIndex, index: HandleIndex) {
     // Credited at the one place a binding is destroyed, so the entry count and
     // the quota count are the same fact.
     quota_credit(p, QuotaKind.Handle)
+    match entry.obj_type {
+        case Waiter -> {
+            waiter_entry_kept(p, entry.rights, entry.target, false)
+        },
+        case _ -> {},
+    }
+}
+
+/// Keep `WaiterSlot.keep_refs` for an entry of `p`'s table naming a Waiter
+/// (`target`) that was just bound (`bound`) or is just unbound: only an entry
+/// naming a live Waiter that `p` created, with `WaiterRight.Attach`, is
+/// counted, since that is what lets its creator remove an attachment from it.
+///
+/// A rights word never changes once an entry is bound (a narrowing mints a
+/// sibling), so the bind and the unbind are the only two places the count can
+/// move. A Waiter's creating entry is bound before the slot is live
+/// (`waiter_create` counts it once the slot is written), and an invalid Waiter
+/// names no process, so neither is counted here.
+func waiter_entry_kept(p: ProcessIndex, rights: UInt32, target: Int,
+                       bound: Bool) {
+    if (rights & (WaiterRight.Attach as UInt32)) == 0 {
+        return
+    }
+    let broken = borrow var w = waiters().at(WaiterIndex(target)) {
+        match w.state {
+            case Live -> {},
+            case _ -> { return },
+        }
+        if w.process != (p as Int) {
+            return
+        }
+        if bound {
+            w.keep_refs = w.keep_refs + 1
+            false
+        } else if w.keep_refs == 0 {
+            true
+        } else {
+            w.keep_refs = w.keep_refs - 1
+            false
+        }
+    }
+    if broken {
+        fatal_kernel("a waiter's creator unbound an entry it had not counted",
+                     target as UInt)
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2649,6 +2711,117 @@ public(package) func no_staged_ref() -> StagedRef {
 }
 
 // =============================================================================
+// The Waiter record
+// =============================================================================
+//
+// The Waiter's slot and table sit here, below the handle table's operations,
+// because `mint_handle` and `unbind_handle` keep `WaiterSlot.keep_refs`: every
+// entry that names a Waiter is bound and unbound through them. The wait
+// machinery that acts on a Waiter is in `kcore.waitables`.
+
+/// Where a Waiter is in its life (spec §2.10).
+///
+/// A Waiter is bound to the process that created it, so it has an invalid
+/// state the shared kinds lack: `Invalid` is a Waiter whose owner died while a
+/// handle elsewhere still named it. Its attachments are gone, nothing is parked
+/// on it, every op through a handle onto it answers `Revoked`, and the slot is
+/// held only for those handles: the last one going frees it.
+///
+/// It is this kind's own enum rather than a third `SlotState` case, so the
+/// kinds that have no invalid state need no arm for one, and rather than a flag
+/// beside `SlotState`, so that every match on a Waiter's state has to say what
+/// an invalid one means.
+public(package) enum WaiterState: UInt8 {
+    case Free = 0,
+    case Live = 1,
+    case Invalid = 2,
+}
+
+/// One Waiter (spec §2.2): the generic wait aggregator.
+///
+/// Two lists and nothing else. `attached` is the subscription set (§2.2 has no
+/// one-shot mode at the Waiter level; one-shot is a property of the attachment,
+/// `Attachment.oneshot`, and a kind whose delivery consumes ends its attachment
+/// at delivery too). `blocked` is the threads parked in `Wait`, which §2.2
+/// allows to be several. Readiness is not a third list: it is derived by
+/// scanning `attached` for something ready, which is the level-triggered
+/// semantics implemented rather than maintained beside it.
+public(package) struct WaiterSlot {
+    public(package) state: WaiterState,
+    /// The process that created this Waiter and is charged for it, or
+    /// `NO_PROCESS` once it is invalid. Test for that before using it as an
+    /// index.
+    public(package) process: Int,
+    /// Head of the attachment list (attachment slot + 1).
+    public(package) attached: Int,
+    /// Head of the list of threads parked in `Wait` (thread slot + 1).
+    ///
+    /// When this Waiter's last reference goes, or its owner dies, every thread
+    /// on this list is answered `SosStatus.Revoked` (`revoke_blocked`). A
+    /// readiness feeds one of them (§2.2's distribution); a revocation answers
+    /// all of them.
+    public(package) blocked: Int,
+    /// Handle entries naming this waiter, plus the staged messages that carry
+    /// it. No attachment: an attachment is a reference to the waitable, not to
+    /// the Waiter that holds it. A Waiter owns its attachment list, so
+    /// counting them here would be an object counting itself and nothing would
+    /// reach zero. This asymmetry is why the Waiter's free cascades.
+    public(package) refs: UInt16,
+    /// Entries in the creator's own table (`process`) that name this Waiter
+    /// with `WaiterRight.Attach`: whether its creator can still remove an
+    /// attachment from it. Kept by `mint_handle` and `unbind_handle`, where
+    /// every entry is bound and unbound.
+    public(package) keep_refs: UInt16,
+}
+
+/// The Waiter table: the slab, reached only by a `WaiterIndex`,
+/// as the record table is by a `ProcessIndex`.
+public(package) struct WaiterTable {
+    private slab: Slab<WaiterSlot, MAX_WAITERS>,
+}
+
+extension WaiterTable {
+    /// Slot `i`, lent where it sits.
+    public(package) func at(&var self, i: WaiterIndex) borrows -> &var WaiterSlot {
+        lend self.slab[i]
+    }
+
+    /// How many slots the table holds now, donations included: the bound of
+    /// every scan.
+    public(package) func capacity(&self) -> Int { self.slab.capacity() }
+
+    /// One slot's bytes.
+    public(package) func slot_bytes(&self) -> Int { self.slab.slot_bytes() }
+
+    /// What a donated extent's base must be aligned to.
+    public(package) func slot_align(&self) -> Int { self.slab.slot_align() }
+
+    /// How many more extents the table can accept.
+    public(package) func extents_left(&self) -> Int { self.slab.extents_left() }
+
+    /// Append a donated extent of `slots` slots at `base`; `Slab.donate`.
+    public(package) func donate(&var self, base: UnsafePointer<WaiterSlot>,
+                                slots: Int) unsafe -> Bool {
+        self.slab.donate(base, slots)
+    }
+}
+
+unsafe static var WAITERS: WaiterTable = WaiterTable(slab: Slab<WaiterSlot, MAX_WAITERS>(
+    inline: [WaiterSlot(state: WaiterState.Free, process: 0, attached: 0,
+                        blocked: 0, refs: 0, keep_refs: 0); MAX_WAITERS],
+    ext_base: [0; MAX_SLAB_EXTENTS],
+    ext_slots: [0; MAX_SLAB_EXTENTS],
+    ext_side: [0; MAX_SLAB_EXTENTS],
+    ext_count: 0,
+    total: MAX_WAITERS))
+
+/// The Waiter table, lent whole: the one function that names `WAITERS`,
+/// on `process_records()`'s terms.
+public(package) func waiters() unsafe sync borrows(sync, WAITERS) -> &var WaiterTable {
+    lend WAITERS
+}
+
+// =============================================================================
 // The exchange record
 // =============================================================================
 //
@@ -2891,6 +3064,15 @@ public(package) func sender_alive(x: ExchangeIndex) -> Bool {
             case _ -> false,
         }
     }
+}
+
+/// End the lend of exchange `x`'s areas (spec §2.1): its sender can no longer
+/// let go of the claim, so no later area op may copy for it. The slots stay as
+/// the stage wrote them, so an op judges the server's arguments by what it was
+/// told whether or not the lend has ended; the next stage makes the lend live
+/// again.
+public(package) func end_lend(x: ExchangeIndex) {
+    exchanges().at(x).lend_ended = true
 }
 
 /// How many references exchange `x` is holding.

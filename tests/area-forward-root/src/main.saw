@@ -1,0 +1,264 @@
+// A forwarded obligation carries its areas (spec §2.1), through
+// `child-area-ops`.
+//
+// Root launches three processes from one image, once per variant of the trial
+// the image's build input names, and prints the status word each ends with:
+//
+//   SOS areaops: variant 0: client 65543 middle 131073 far 65543
+//   SOS areaops: done
+//
+// The client calls the middle process, lending a path and a buffer. The
+// middle process reads the path, forwards its obligation to the far process in
+// a message and lets go of its own claim, and then uses its word for the
+// obligation, which names nothing now: that ends it with `BadHandle`, which is
+// the status the line expects of it. The far process copies through the
+// forwarded obligation and answers the client, which never knew of it.
+//
+// A variant the trial does not have ends all three with `NO_VARIANT`, which
+// ends the loop.
+//
+// Each process is given the pipe ends and memory its role needs, and a System
+// object of its own. Root starts the client and lets it run until it parks, so
+// the request is staged before the middle process starts, and starts the far
+// process after the middle one has ended, so that what it takes is the
+// forwarded message. Nothing ticks here, so every ordering is a park or a
+// death.
+
+import sos.{System, Process, Memory, Pool, Waiter, PipeInlet, PipeOutlet,
+            WaitPayload, SosStatus, SystemRight, QuotaKind}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.BadImage
+
+static TAG_BOOT: UInt = 31
+static TAG_VARIANT: UInt = 32
+static TAG_ROLE: UInt = 33
+static TAG_M: UInt = 34
+static TAG_SB: UInt = 37
+static TAG_INLET: UInt = 39
+static TAG_OUTLET: UInt = 40
+static TAG_INLET2: UInt = 41
+
+static ROLE_CLIENT: UInt = 1
+static ROLE_MIDDLE: UInt = 2
+static ROLE_FAR: UInt = 3
+
+static KEY_CLIENT: UInt = 6
+static KEY_MIDDLE: UInt = 7
+static KEY_FAR: UInt = 8
+
+/// What a child of this launcher may ask its System object for.
+static CHILD_SYSTEM: UInt32 = (SystemRight.ProcessSelf | SystemRight.Debug
+                               | SystemRight.Transfer)
+
+/// The pieces behind a child's destination, which is allocated from the front
+/// of its pool and takes what they leave: two pages each, whole grains on every
+/// profile.
+static PIECE_LEN: UInt = 0x2000
+static PIECES: UInt = 3
+
+/// The most variants a trial has, which the loop gives up after.
+static MAX_VARIANTS: UInt = 16
+
+/// `Exited` in the high bits and the code `NO_VARIANT` a child ends with when
+/// its trial has no variant of the number it was given.
+static NO_VARIANT_STATUS: UInt = 65626
+
+static_assert((1 * 65536) + 90 == 65626,
+              "an exit word is Exited in the high bits, then the code")
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS areaops: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS areaops: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS areaops: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    // Each child's image, then each child's destination, which is a pool here:
+    // the table's order.
+    var image_rec = try proc.boot_handle_next()
+    var image2_rec = try proc.boot_handle_next()
+    var image3_rec = try proc.boot_handle_next()
+    var pool0_rec = try proc.boot_handle_next()
+    var pool1_rec = try proc.boot_handle_next()
+    var pool2_rec = try proc.boot_handle_next()
+    guard let image = image_rec.take_memory() else { return BUG }
+    guard let image2 = image2_rec.take_memory() else { return BUG }
+    guard let image3 = image3_rec.take_memory() else { return BUG }
+    guard let pool0 = pool0_rec.take_pool() else { return BUG }
+    guard let pool1 = pool1_rec.take_pool() else { return BUG }
+    guard let pool2 = pool2_rec.take_pool() else { return BUG }
+
+    var variant: UInt = 0
+    while variant < MAX_VARIANTS {
+        let (client_status, middle_status, far_status) = try one_variant(
+            &system, &proc, &image, &image2, &image3, &pool0, &pool1, &pool2,
+            variant)
+        if client_status == NO_VARIANT_STATUS &&
+           middle_status == NO_VARIANT_STATUS &&
+           far_status == NO_VARIANT_STATUS {
+            return
+        }
+        print("SOS areaops: variant {}: client {} middle {} far {}\n", variant,
+              client_status, middle_status, far_status)
+        variant = variant + 1
+    }
+    return BUG
+}
+
+/// Give `child` an Event that carries `value`, under `tag`.
+func tell(proc: &Process, child: &Process, tag: UInt,
+          value: UInt) -> Result<Void, SosStatus> {
+    let ev = try proc.event_create()
+    try ev.signal(bits: value)
+    try child.give(event: move ev, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_memory(child: &Process, piece: Memory, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(memory: move piece, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_inlet(child: &Process, inlet: PipeInlet, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(inlet: move inlet, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_outlet(child: &Process, outlet: PipeOutlet, tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(outlet: move outlet, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// What a child is given that is the same for all: its role and variant and
+/// its System object as the boot tag.
+func brief(system: &System, proc: &Process, child: &Process, role: UInt,
+           variant: UInt) -> Result<Void, SosStatus> {
+    try tell(&proc, &child, TAG_ROLE, role)
+    try tell(&proc, &child, TAG_VARIANT, variant)
+    let boot = try system.mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// A child made from `image` in a destination taken off the front of `pool`.
+func make_child(system: &System, pool: &Pool,
+                image: &Memory) -> Result<Process, SosStatus> {
+    let room = try pool.available()
+    let dst = try pool.allocate(len: room.total - PIECES * PIECE_LEN)
+    let child = try system.process_create(image: &image, memory: &dst)
+    let _ = move dst
+    try child.quota_set(kind: QuotaKind.Mapping, limit: 4)
+    try child.quota_set(kind: QuotaKind.Event, limit: 8)
+    try child.quota_set(kind: QuotaKind.Memory, limit: 8)
+    try child.quota_set(kind: QuotaKind.Handle, limit: 28)
+    return move child
+}
+
+/// One variant: three processes, started, left to run and waited for, and the
+/// status word each ended with.
+func one_variant(system: &System, proc: &Process, image: &Memory,
+                 image2: &Memory, image3: &Memory, pool0: &Pool, pool1: &Pool,
+                 pool2: &Pool, variant: UInt) -> Result<(UInt, UInt, UInt), SosStatus> {
+    let client = try make_child(&system, &pool0, &image)
+    let middle = try make_child(&system, &pool1, &image2)
+    let far = try make_child(&system, &pool2, &image3)
+
+    let m = try pool0.allocate(len: PIECE_LEN)
+    let sb_middle = try pool1.allocate(len: PIECE_LEN)
+    let sb_far = try pool2.allocate(len: PIECE_LEN)
+
+    // The client asks the middle process, which asks the far one.
+    let first = try proc.pipe_create()
+    let (first_in, first_out) = move first
+    let second = try proc.pipe_create()
+    let (second_in, second_out) = move second
+
+    try brief(&system, &proc, &client, ROLE_CLIENT, variant)
+    try brief(&system, &proc, &middle, ROLE_MIDDLE, variant)
+    try brief(&system, &proc, &far, ROLE_FAR, variant)
+    try give_memory(&client, move m, TAG_M)
+    try give_memory(&middle, move sb_middle, TAG_SB)
+    try give_memory(&far, move sb_far, TAG_SB)
+    try give_inlet(&client, move first_in, TAG_INLET)
+    try give_outlet(&middle, move first_out, TAG_OUTLET)
+    try give_inlet(&middle, move second_in, TAG_INLET2)
+    try give_outlet(&far, move second_out, TAG_OUTLET)
+
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &client, key: KEY_CLIENT)
+    try waiter.add(process: &middle, key: KEY_MIDDLE)
+    try waiter.add(process: &far, key: KEY_FAR)
+
+    // The client parks in its call before the middle process starts, and the
+    // middle process has forwarded and ended before the far one starts.
+    let me = try proc.thread_self()
+    try client.start(boot_tag: TAG_BOOT)
+    let _ = me.yield_now()
+    try middle.start(boot_tag: TAG_BOOT)
+    let _ = me.yield_now()
+    try far.start(boot_tag: TAG_BOOT)
+    let _ = me.yield_now()
+
+    var client_status: UInt = 0
+    var middle_status: UInt = 0
+    var far_status: UInt = 0
+    var gone: UInt = 0
+    while gone < 3 {
+        let wake = try waiter.wait()
+        let (key, what) = (move wake).open()
+        match what {
+            case Process(status) -> {
+                if key == KEY_CLIENT {
+                    client_status = status
+                } else if key == KEY_MIDDLE {
+                    middle_status = status
+                } else if key == KEY_FAR {
+                    far_status = status
+                } else {
+                    return BUG
+                }
+                try waiter.remove(key)
+                gone = gone + 1
+            },
+            case _ -> { return BUG },
+        }
+    }
+    let answer = (client_status, middle_status, far_status)
+    return answer
+}

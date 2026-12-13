@@ -224,6 +224,10 @@ import kcore.span.{DEST, HeldSpan, KernelSpan, NO_HELD_SPAN, NO_USER_ADDR,
                    no_bytes, swap_word}
 import kcore.objects.{
     ClockObject,
+    WaiterSlot,
+    end_lend,
+    WaiterState,
+    waiters,
     EventObject,
     iomemories,
     InterruptObject,
@@ -311,7 +315,7 @@ import kcore.stats.{stats_bump_at, stats_row_at, stats_clear, stats_name, stats_
                     stats_pin_raise, stats_pin_lower, stats_region_phys, stats_region_len}
 import kcore.refs.{PipeMsgPrefix, PipeTakePrefix, areas_refusal, deliver_attachment, end_park,
                    lent_areas, no_lent, stage_areas,
-                   hold_staged, is_outlet_of, mint_staged, move_entry, msg_prefix,
+                   end_carried_lends, hold_staged, is_outlet_of, mint_staged, move_entry, msg_prefix,
                    notify_claim, notify_if_ready,
                    notify_ready, parked_claim, ref_object, ref_waitable, release_carried,
                    signal_event,
@@ -360,8 +364,6 @@ import kcore.waitables.{
     InterruptState,
     Waitable,
     WaitableKind,
-    WaiterSlot,
-    WaiterState,
     alloc_attachment,
     alloc_event,
     alloc_interrupt,
@@ -379,7 +381,6 @@ import kcore.waitables.{
     waitable_attachment,
     waitable_ready,
     waiter_ready_attachment,
-    waiters,
 }
 import kcore.process.{
     all_cores,
@@ -1987,6 +1988,11 @@ func process_give(p: ProcessIndex, child: ProcessIndex, word: UInt, tag: UInt,
         // furnishing too much needs to hear.
         return op_status(mint_refusal(child))
     }
+    // A claim given away is one its sender can no longer let go of.
+    match entry.obj_type {
+        case PipeReply -> { end_lend(ExchangeIndex(entry.target)) },
+        case _ -> {},
+    }
     op_ok()
 }
 
@@ -2311,8 +2317,14 @@ func waiter_create(p: ProcessIndex, owner: ProcessIndex) -> SyscallResult {
         return op_status(mint_refusal(p))
     }
     waiters().at(slot) = WaiterSlot(state: WaiterState.Live, process: owner,
-                                    attached: 0, blocked: 0, refs: 1)
+                                    attached: 0, blocked: 0, refs: 1,
+                                    keep_refs: 0)
     quota_charge(owner, QuotaKind.Waiter)
+    // The creating entry was bound before the slot was live, so it is counted
+    // here when the creator is the owner and the entry can attach.
+    if owner == p && (lookup_handle(p, handle).rights & (WaiterRight.Attach as UInt32)) != 0 {
+        waiters().at(slot).keep_refs = 1
+    }
     op_value(handle)
 }
 
@@ -5566,6 +5578,7 @@ func pipe_post(p: ProcessIndex, b: BodyIndex, slot: PipeIndex, args_src: UserAdd
     // that can change anything the caller owns and every refusal is already
     // behind it, so the message is committed from this point and nothing the
     // sender does afterwards (releasing, exiting) can make it arrive empty.
+    end_carried_lends(p, &args.msg, slot)
     hold_staged(p, x, &args.msg, slot)
     // One column starts at one and the other at zero, and the asymmetry is the
     // state machine: the claim exists from the post, the obligation does not
@@ -5723,6 +5736,7 @@ func pipe_call(e: &Entry, p: ProcessIndex, slot: PipeIndex, args_src: UserAddr,
     exchanges().at(x).len = len as UInt16
     stage_areas(x, &args.areas)
     stamp_sender(x, p)
+    end_carried_lends(p, &args.msg, slot)
     hold_staged(p, x, &args.msg, slot)
     // One column at one for a thread rather than for a handle: the only line
     // here that is not `pipe_post`'s. The asymmetry with the request column
@@ -6237,6 +6251,27 @@ func pipe_request_op_decoded(e: &Entry, op: PipeRequestOp, obj: &PipeRequestObje
     }
 }
 
+/// Can the sender of the request exchange `x` still end its lend by letting go
+/// of the claim's attachment? A claim attached to no Waiter is held by the
+/// sender's own entry or thread, which the transfers end the lend at
+/// (`end_lend`). One attached to a Waiter is the sender's to remove only while
+/// that Waiter is one the sender created and its own table still names with
+/// `WaiterRight.Attach` (`WaiterSlot.keep_refs`): a Waiter the sender did not
+/// create never carries a lend.
+func sender_can_detach(x: ExchangeIndex, sender: ProcessIndex) -> Bool {
+    let attach = exchanges().at(x).reply_attach
+    if attach == 0 {
+        return true
+    }
+    let w = WaiterIndex(attachments().at(AttachmentIndex(attach - 1)).waiter)
+    borrow var waiter = waiters().at(w) {
+        match waiter.state {
+            case Live -> waiter.process == (sender as Int) && waiter.keep_refs != 0,
+            case _ -> false,
+        }
+    }
+}
+
 /// `ReadArea` (`read` set) and `WriteArea`: copy between an area of the request
 /// exchange `x` carries and the caller's own memory (spec §2.1), through the
 /// cross door. The value is the area's length for the op's direction.
@@ -6275,7 +6310,7 @@ func pipe_area_op(e: &Entry, p: ProcessIndex, x: ExchangeIndex, read: Bool,
     } else {
         no_bytes(if read { DEST } else { SOURCE })
     }
-    let (state, claims, access, lent_len, lent_at, ended) = borrow var ex = exchanges().at(x) {
+    let (state, claims, access, lent_len, lent_at, was_ended) = borrow var ex = exchanges().at(x) {
         (ex.state, ex.reply_refs, ex.areas[area].access, ex.areas[area].len as UInt,
          ex.areas[area].user, ex.lend_ended)
     }
@@ -6299,7 +6334,14 @@ func pipe_area_op(e: &Entry, p: ProcessIndex, x: ExchangeIndex, read: Bool,
         return op_status(SosStatus.Revoked)
     }
     let sender = ProcessIndex(exchanges().at(x).sender_rec)
-    if ended || doomed(sender) {
+    // The lend has ended, or ends here for good: a claim the sender can no
+    // longer let go of is no lend, and a Waiter handed back later does not
+    // revive it.
+    if not was_ended && not sender_can_detach(x, sender) {
+        end_lend(x)
+        return op_status(SosStatus.NoArea)
+    }
+    if was_ended || doomed(sender) {
         return op_status(SosStatus.NoArea)
     }
     if len != 0 {
@@ -6412,6 +6454,7 @@ func pipe_reply_status(p: ProcessIndex, b: BodyIndex, word: UInt, x: ExchangeInd
             // obligation moved every handle the request carried and cleared the
             // note. §2.1's `send(data?, handles?)` is symmetric, so this is the
             // identical act one direction over.
+            end_carried_lends(p, &args, NO_PIPE)
             hold_staged(p, x, &args, NO_PIPE)
             exchanges().at(x).state = ExchangeState.Replied
             // The claim's level is now ready. A client parked on this claim is

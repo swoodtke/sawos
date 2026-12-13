@@ -43,6 +43,13 @@
 //   16  the area's memory unmapped, and its bytes put to another use
 //   17  a writable area whose bytes are also mapped executable
 //   18  root's area, unmapped by root before the server's first copy
+//   19  the sender lets go of its claim, thirteen ways (variants), and the
+//       server's copy after it
+//   20  a ring slot whose last lend ended carries a new request that lends
+//   21  the sender ended, its record taken by another process
+//   22  the obligation forwarded to a third process, which copies
+//   23  the same, the far process's ceiling lacking the right
+//   24  trial 21's second variant alone
 //
 // It works at the C altitude because the records are words this program lays
 // out, which the typed tier never lets a caller do.
@@ -52,8 +59,11 @@ import sos.{System, ALL_RIGHTS, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
             PIPE_AREA_LEN_MAX, MapAccess, HandleKind, sos_system_process_self,
             sos_process_boot_handle_next, sos_process_exit,
             sos_process_restrict_rights, sos_process_thread_self,
+            sos_process_give, sos_process_pipe_create,
+            sos_process_event_create, sos_process_waiter_create,
+            sos_waiter_remove, sos_handle_mint,
             sos_pipe_inlet_post, sos_pipe_inlet_call, sos_pipe_outlet_take,
-            sos_pipe_request_reply,
+            sos_pipe_request_reply, sos_pipe_request_reply_wait,
             sos_pipe_request_read_area, sos_pipe_request_write_area,
             sos_pipe_reply_resolve, sos_event_receive, sos_event_signal,
             sos_handle_release, sos_waiter_add, sos_waiter_wait,
@@ -81,9 +91,20 @@ static TAG_WAITER: UInt = 43
 static TAG_SIGNAL: UInt = 44
 static TAG_M_SERVER: UInt = 45
 static TAG_M2: UInt = 46
+static TAG_SERVERP: UInt = 47
+
+/// The tags this process gives under, to a process that is not yet started.
+static TAG_CLAIMGIVEN: UInt = 48
+static TAG_WGIVEN: UInt = 49
 
 static ROLE_CLIENT: UInt = 1
 static ROLE_SERVER: UInt = 2
+/// The third process of a trial: the far process of a forwarded obligation, or
+/// the process that takes a finished client's record.
+static ROLE_THIRD: UInt = 3
+
+/// How the client of trial 21 ends, so that the launcher takes its record.
+static EXIT_REUSE: UInt = 77
 
 /// How this process ends when every check of its part held.
 static EXIT_TAKEN: UInt = 7
@@ -100,6 +121,7 @@ static EXIT_CHECK: UInt = 20
 static STATUS_OK: UInt = 0
 static STATUS_REVOKED: UInt = 8
 static STATUS_PEER_CLOSED: UInt = 9
+static STATUS_WOULD_BLOCK: UInt = 10
 static STATUS_NO_AREA: UInt = 16
 
 /// A word that names nothing, which also marks an empty handle slot.
@@ -118,6 +140,12 @@ static MAPPING_BASE: UInt = 1
 
 /// `PipeRequestOp.ReadArea`, for the op whose count word is made by hand.
 static OP_READ_AREA: UInt = 3
+
+/// `WAITER_ADD_CONSUMING`, and the `WaiterRight.Attach` bit a keep mask drops.
+static ADD_CONSUMING: UInt = 2
+static WAITER_ATTACH: UInt = 1 << 8
+static KEEP_NO_ATTACH: UInt = 0xFFFF_FFFF ^ (1 << 8)
+static KEY_CLAIM: UInt = 9
 
 /// The services of the launcher: the first byte of its request.
 static SVC_UNMAP: UInt = 1
@@ -161,6 +189,25 @@ unsafe static var OUTLET: UInt = 0
 unsafe static var SVC: UInt = 0
 unsafe static var WAITER: UInt = 0
 unsafe static var SIGNAL: UInt = 0
+unsafe static var SERVERP: UInt = 0
+unsafe static var CLAIM_GIVEN: UInt = 0
+
+/// This process's own pipe, the claim of the request it lends areas in, and
+/// the claim of the last request it made of itself.
+unsafe static var SELF_IN: UInt = 0
+unsafe static var SELF_OUT: UInt = 0
+unsafe static var AREA_CLAIM: UInt = 0
+unsafe static var CLAIM2: UInt = 0
+unsafe static var JUNK: UInt = 0
+unsafe static var WAITER_OWN: UInt = 0
+
+/// How many messages the client of trial 19 put in its ring to fill it, and
+/// the record of the call it makes on it.
+unsafe static var FILLED: UInt = 0
+unsafe static var CALLREC: [UInt; SEND_WORDS] = [0; SEND_WORDS]
+
+/// The argument record of a `ReplyWait`: the waiter, then a send record.
+unsafe static var RW: [UInt; SEND_WORDS + 1] = [0; SEND_WORDS + 1]
 
 /// Where each is mapped, once this process has mapped it, and the Mappings it
 /// may unmap.
@@ -269,6 +316,10 @@ func drain(proc: UInt) unsafe {
             WAITER = handle
         } else if tag == TAG_SIGNAL {
             SIGNAL = handle
+        } else if tag == TAG_SERVERP {
+            SERVERP = handle
+        } else if tag == TAG_CLAIMGIVEN {
+            CLAIM_GIVEN = handle
         }
     }
 }
@@ -1262,8 +1313,8 @@ func dead_server() unsafe -> UInt {
 // Trials 13 to 17: the client's memory gone
 // -----------------------------------------------------------------------------
 
-/// The second thread of the client: it waits to be told, unmaps `M`, tells
-/// the server, and parks.
+/// The second thread of the client of trials 13 to 17: it waits to be told,
+/// unmaps `M`, tells the server, and parks.
 func unmapping_worker() unsafe {
     let _ = wait_go()
     let _ = sos_mapping_unmap(MAPPING_M)
@@ -1574,6 +1625,682 @@ func regrant_server() unsafe -> UInt {
 }
 
 // -----------------------------------------------------------------------------
+// Trials 19 to 21: the sender lets go of its claim
+// -----------------------------------------------------------------------------
+
+/// A pipe of this process's own: the way it carries a claim away and takes it
+/// back, and the way it makes a request it answers itself.
+func self_pipe() unsafe -> Bool {
+    var ends: [UInt; 2] = [0; 2]
+    if sos_process_pipe_create(PROC, (&var ends) as UnsafePointer<UInt>,
+                               2 * word_bytes()) != STATUS_OK {
+        return false
+    }
+    SELF_IN = ends[0]
+    SELF_OUT = ends[1]
+    true
+}
+
+/// `PLAIN` as an empty plain message carrying `first` as its first handle.
+func prep_plain(first: UInt) unsafe {
+    var i: Int = 0
+    while i < SEND_WORDS {
+        PLAIN[i] = 0
+        i = i + 1
+    }
+    PLAIN[2] = first
+}
+
+/// Post an empty message carrying `first` through the pipe of its own; the
+/// claim of the post is left in `CLAIM2`.
+func send_self(first: UInt) unsafe -> UInt {
+    prep_plain(first)
+    sos_pipe_inlet_post(SELF_IN, (&var PLAIN) as UnsafePointer<UInt>,
+                        plain_bytes(), (&var CLAIM2) as UnsafePointer<UInt>)
+}
+
+/// A message that fills a place in the ring: its claim let go at once.
+func send_self_fill() unsafe -> UInt {
+    prep_plain(NONE)
+    let status = sos_pipe_inlet_post(SELF_IN, (&var PLAIN) as UnsafePointer<UInt>,
+                                     plain_bytes(),
+                                     (&var JUNK) as UnsafePointer<UInt>)
+    if status == STATUS_OK {
+        let _ = sos_handle_release(JUNK)
+    }
+    status
+}
+
+/// Take the oldest message of the pipe of its own into `TAKE`.
+func take_self() unsafe -> UInt {
+    scrub(&var TAKE)
+    sos_pipe_outlet_take(SELF_OUT, (&var TAKE) as UnsafePointer<UInt>,
+                         (REC_WORDS as UInt) * word_bytes())
+}
+
+/// Give `handle` to the server, which has not started.
+func give_to_server(handle: UInt, tag: UInt) unsafe -> Bool {
+    sos_process_give(SERVERP, handle, tag, ALL_RIGHTS as UInt) == STATUS_OK
+}
+
+/// A sibling of `handle` carrying `keep`'s rights, or `NONE`.
+func sibling_of(handle: UInt, keep: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    if sos_handle_mint(handle, keep, (&var out) as UnsafePointer<UInt>) != STATUS_OK {
+        return NONE
+    }
+    out
+}
+
+/// Attach the claim of the request that lends the areas to `waiter`.
+func attach_claim(waiter: UInt, flags: UInt) unsafe -> Bool {
+    sos_waiter_add(waiter, AREA_CLAIM, KEY_CLAIM, flags) == STATUS_OK
+}
+
+func new_waiter() unsafe -> UInt {
+    var out: UInt = 0
+    if sos_process_waiter_create(PROC, (&var out) as UnsafePointer<UInt>) != STATUS_OK {
+        return NONE
+    }
+    out
+}
+
+/// The second thread of the client of trial 19, for the two variants that
+/// answer a request of the client's own while the first thread is parked in a
+/// `Call` on it. Variant 4 answers the messages of the full ring first, which
+/// makes room and so lets the parked call stage; the call's message is the
+/// next one the ring gives, so taking it is the proof that the call has staged,
+/// the claim in it gone from the table. Variant 12 takes the call itself. Each
+/// then tells the server that the act is made, waits until the server is done,
+/// and answers the call.
+func lend_worker() unsafe {
+    var me: UInt = 0
+    let _ = sos_process_thread_self(PROC, (&var me) as UnsafePointer<UInt>)
+    if VARIANT == 4 {
+        var i: UInt = 0
+        while i < FILLED {
+            if take_self() != STATUS_OK {
+                let _ = sos_process_exit(PROC, EXIT_CHECK + 20)
+            }
+            let _ = reply_plain(TAKE[0])
+            i = i + 1
+        }
+    }
+    // The call's message arrives once the call has staged; yielding lets the
+    // thread parked for room run.
+    var turns: UInt = 0
+    while take_self() != STATUS_OK {
+        let _ = sos_thread_yield(me)
+        turns = turns + 1
+        if turns > 1000 {
+            let _ = sos_process_exit(PROC, EXIT_CHECK + 21)
+        }
+    }
+    let call = TAKE[0]
+    let _ = signal_peer()
+    let _ = wait_go()
+    let _ = reply_plain(call)
+    park_forever()
+}
+
+/// `ReplyWait` of `req`, carrying the claim of the request that lends the
+/// areas, on an Event already signalled so that the wait answers at once.
+func reply_wait_carrying(req: UInt) unsafe -> UInt {
+    var ev: UInt = 0
+    var waiter: UInt = 0
+    if sos_process_event_create(PROC, 0, (&var ev) as UnsafePointer<UInt>) != STATUS_OK ||
+       sos_process_waiter_create(PROC, (&var waiter) as UnsafePointer<UInt>) != STATUS_OK {
+        return EXIT_CHECK + 4
+    }
+    if sos_waiter_add(waiter, ev, 1, 0) != STATUS_OK ||
+       sos_event_signal(ev, 1) != STATUS_OK {
+        return EXIT_CHECK + 4
+    }
+    var i: Int = 0
+    while i < SEND_WORDS + 1 {
+        RW[i] = 0
+        i = i + 1
+    }
+    RW[0] = waiter
+    RW[3] = AREA_CLAIM
+    scrub(&var REPLY)
+    var value: UInt = 0
+    if sos_pipe_request_reply_wait(req, (&var RW) as UnsafePointer<UInt>,
+                                   ((SEND_WORDS + 1) as UInt) * word_bytes(),
+                                   (&var REPLY) as UnsafePointer<UInt>,
+                                   (&var value) as UnsafePointer<UInt>) != STATUS_OK {
+        return EXIT_CHECK + 5
+    }
+    0
+}
+
+/// The act of variants 4 and 12: a `Call` on the pipe of its own that carries
+/// the claim, parked for room on a full ring (4) or not (12). The second
+/// thread answers what the call needs answered.
+func call_carrying(full: Bool, system: &System) unsafe -> UInt {
+    if not self_pipe() {
+        return EXIT_CHECK + 2
+    }
+    if full {
+        var n: UInt = 0
+        var status = STATUS_OK
+        while n < 64 && status == STATUS_OK {
+            status = send_self_fill()
+            if status == STATUS_OK {
+                n = n + 1
+            }
+        }
+        if status != STATUS_WOULD_BLOCK {
+            return EXIT_CHECK + 3
+        }
+        FILLED = n
+    }
+    let me = try system.process_self() catch { return EXIT_SETUP }
+    let worker = try me.thread_create(stack_top: stack_top(), arg: 1) catch {
+        return EXIT_SETUP
+    }
+    let _ = worker.start()
+    // The call's record is its own: a call parked for room reads it again at
+    // the resume, and the second thread makes plain records of `PLAIN`.
+    var i: Int = 0
+    while i < SEND_WORDS {
+        CALLREC[i] = 0
+        i = i + 1
+    }
+    CALLREC[2] = AREA_CLAIM
+    scrub(&var REPLY)
+    var value: UInt = 0
+    if sos_pipe_inlet_call(SELF_IN, (&var CALLREC) as UnsafePointer<UInt>,
+                           plain_bytes(), (&var REPLY) as UnsafePointer<UInt>,
+                           (&var value) as UnsafePointer<UInt>) != STATUS_OK {
+        return EXIT_CHECK + 4
+    }
+    0
+}
+
+/// The act of variants 5 to 11: the claim goes to a Waiter, and the Waiter's
+/// entries go where the variant says.
+func waiter_act() unsafe -> UInt {
+    let v = VARIANT
+    var w = WAITER
+    if v != 11 {
+        w = new_waiter()
+        if w == NONE {
+            return EXIT_CHECK + 2
+        }
+    }
+    WAITER_OWN = w
+    if v == 5 {
+        // The only entry goes to the server.
+        if not attach_claim(w, ADD_CONSUMING) || not give_to_server(w, TAG_WGIVEN) {
+            return EXIT_CHECK + 3
+        }
+    } else if v == 6 {
+        // The only entry is carried away in a message, and taken back later.
+        if not attach_claim(w, ADD_CONSUMING) || not self_pipe() ||
+           send_self(w) != STATUS_OK {
+            return EXIT_CHECK + 3
+        }
+    } else if v == 7 {
+        // Attached borrowing: the claim's own entry stays.
+        if not attach_claim(w, 0) || not give_to_server(w, TAG_WGIVEN) {
+            return EXIT_CHECK + 3
+        }
+    } else if v == 11 {
+        // A Waiter the launcher created.
+        if not attach_claim(w, ADD_CONSUMING) {
+            return EXIT_CHECK + 3
+        }
+    } else {
+        // A sibling goes to the server while the Waiter holds nothing, and
+        // the claim is attached after.
+        let w2 = sibling_of(w, ALL_RIGHTS as UInt)
+        if w2 == NONE || not give_to_server(w2, TAG_WGIVEN) {
+            return EXIT_CHECK + 3
+        }
+        if v == 10 {
+            // The entry it keeps cannot attach.
+            if sibling_of(w, KEEP_NO_ATTACH) == NONE {
+                return EXIT_CHECK + 3
+            }
+        }
+        if not attach_claim(w, ADD_CONSUMING) {
+            return EXIT_CHECK + 3
+        }
+        if v == 8 || v == 10 {
+            if sos_handle_release(w) != STATUS_OK {
+                return EXIT_CHECK + 3
+            }
+        }
+    }
+    0
+}
+
+/// The act of the client of trial 19, in the variant's way. Zero when it was
+/// made.
+func lend_act(system: &System) unsafe -> UInt {
+    let v = VARIANT
+    if v == 0 {
+        // Given to a process that has not started.
+        if not give_to_server(AREA_CLAIM, TAG_CLAIMGIVEN) {
+            return EXIT_CHECK + 2
+        }
+    } else if v == 1 {
+        // Carried in a `Post`.
+        if not self_pipe() || send_self(AREA_CLAIM) != STATUS_OK {
+            return EXIT_CHECK + 2
+        }
+    } else if v == 2 || v == 3 {
+        // Carried in the reply to a request it made of itself.
+        if not self_pipe() || send_self(NONE) != STATUS_OK {
+            return EXIT_CHECK + 2
+        }
+        if take_self() != STATUS_OK {
+            return EXIT_CHECK + 3
+        }
+        let req = TAKE[0]
+        if v == 2 {
+            prep_plain(AREA_CLAIM)
+            if sos_pipe_request_reply(req, (&var PLAIN) as UnsafePointer<UInt>,
+                                      plain_bytes()) != STATUS_OK {
+                return EXIT_CHECK + 4
+            }
+        } else {
+            return reply_wait_carrying(req)
+        }
+    } else if v == 4 || v == 12 {
+        return call_carrying(v == 4, &system)
+    } else {
+        return waiter_act()
+    }
+    0
+}
+
+/// Trial 19: the client lends a `Write` area over `M` and posts, lets go of
+/// its claim in the variant's way, tells the server, and waits to be told that
+/// the server has made its copies. The server's copy after the act answers
+/// `NoArea` in every variant but 9, whose client keeps the Waiter entry that
+/// can remove the attachment: there the copy is made, and the next one, after
+/// the client has removed the attachment, answers `PeerClosed`.
+func claim_client(system: &System) unsafe -> UInt {
+    if VARIANT > 12 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, PATTERN_LEN, 4, 0)
+    clear_send()
+    put_area(0, MA, PATTERN_LEN, ACCESS_WRITE)
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    AREA_CLAIM = CLAIM
+    let act = lend_act(&system)
+    if act != 0 {
+        return act
+    }
+    // Variants 4 and 12 made the act and the telling in the second thread,
+    // while this one was parked in the call.
+    if VARIANT != 4 && VARIANT != 12 {
+        let _ = signal_peer()
+        if wait_go() != STATUS_OK {
+            return EXIT_CHECK + 5
+        }
+    }
+    if VARIANT == 6 {
+        // The Waiter comes back, and the lend stays over.
+        if take_self() != STATUS_OK {
+            return EXIT_CHECK + 6
+        }
+        let _ = signal_peer()
+        if wait_go() != STATUS_OK {
+            return EXIT_CHECK + 7
+        }
+    } else if VARIANT == 9 {
+        if sos_waiter_remove(WAITER_OWN, KEY_CLAIM) != STATUS_OK {
+            return EXIT_CHECK + 6
+        }
+        let _ = signal_peer()
+        if wait_go() != STATUS_OK {
+            return EXIT_CHECK + 7
+        }
+    }
+    var seed: UInt = 4
+    if VARIANT == 9 {
+        seed = 5
+    }
+    if not check_pat(MA, PATTERN_LEN, seed, 0) {
+        return EXIT_CHECK + 8
+    }
+    if VARIANT == 1 {
+        // The claim in the message still resolves the reply.
+        if take_self() != STATUS_OK || take_first_handle() == NONE {
+            return EXIT_CHECK + 9
+        }
+        CLAIM = take_first_handle()
+        if resolve() != STATUS_OK {
+            return EXIT_CHECK + 10
+        }
+    }
+    EXIT_TAKEN
+}
+
+/// The server of trial 19.
+func claim_server() unsafe -> UInt {
+    if VARIANT > 12 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if wait_go() != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    fill_pat(SB, PATTERN_LEN, 5, 0)
+    var first = STATUS_NO_AREA
+    if VARIANT == 9 {
+        first = STATUS_OK
+    }
+    if wr(req, 0, 0, SB, PATTERN_LEN) != first {
+        return EXIT_CHECK + 2
+    }
+    if VARIANT == 6 || VARIANT == 9 {
+        let _ = signal_peer()
+        if wait_go() != STATUS_OK {
+            return EXIT_CHECK + 3
+        }
+        var second = STATUS_NO_AREA
+        if VARIANT == 9 {
+            second = STATUS_PEER_CLOSED
+        }
+        if wr(req, 0, 0, SB, PATTERN_LEN) != second {
+            return EXIT_CHECK + 4
+        }
+    }
+    let _ = signal_peer()
+    let _ = reply_plain(req)
+    if VARIANT == 0 {
+        // The claim it was given is the client's reply, and it resolves.
+        if resolve_given() != STATUS_OK {
+            return EXIT_CHECK + 6
+        }
+    }
+    EXIT_TAKEN
+}
+
+/// Resolve the claim the client gave this process.
+func resolve_given() unsafe -> UInt {
+    scrub(&var REPLY)
+    var value: UInt = 0
+    sos_pipe_reply_resolve(CLAIM_GIVEN, (&var REPLY) as UnsafePointer<UInt>,
+                           (REC_WORDS as UInt) * word_bytes(),
+                           (&var value) as UnsafePointer<UInt>)
+}
+
+/// Trial 20: a request whose lend ended (its claim given to the server) and,
+/// once that exchange has settled, a second request that lends an area. The
+/// ring slot the first used is the second's, and the second's lend is live.
+func stale_client() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, PATTERN_LEN, 4, 0)
+    clear_send()
+    put_area(0, MA, PATTERN_LEN, ACCESS_WRITE)
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if not give_to_server(CLAIM, TAG_CLAIMGIVEN) {
+        return EXIT_CHECK + 2
+    }
+    let _ = signal_peer()
+    if wait_go() != STATUS_OK {
+        return EXIT_CHECK + 3
+    }
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 4
+    }
+    let _ = signal_peer()
+    if wait_go() != STATUS_OK {
+        return EXIT_CHECK + 5
+    }
+    if resolve() != STATUS_OK {
+        return EXIT_CHECK + 6
+    }
+    if not check_pat(MA, PATTERN_LEN, 5, 0) {
+        return EXIT_CHECK + 7
+    }
+    EXIT_TAKEN
+}
+
+func stale_server() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let first = TAKE[0]
+    if wait_go() != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    fill_pat(SB, PATTERN_LEN, 5, 0)
+    if wr(first, 0, 0, SB, PATTERN_LEN) != STATUS_NO_AREA {
+        return EXIT_CHECK + 2
+    }
+    if reply_plain(first) != STATUS_OK || resolve_given() != STATUS_OK {
+        return EXIT_CHECK + 3
+    }
+    // The exchange has settled, so its slot is free again.
+    let _ = signal_peer()
+    if wait_go() != STATUS_OK {
+        return EXIT_CHECK + 4
+    }
+    if take() != STATUS_OK {
+        return EXIT_CHECK + 5
+    }
+    let second = TAKE[0]
+    if wr(second, 0, 0, SB, PATTERN_LEN) != STATUS_OK || VALUE != PATTERN_LEN {
+        return EXIT_CHECK + 6
+    }
+    if reply_plain(second) != STATUS_OK {
+        return EXIT_CHECK + 7
+    }
+    let _ = signal_peer()
+    EXIT_TAKEN
+}
+
+/// Trial 21: the client lends an area, gives its claim to the server, and ends
+/// in a way that has the launcher free its record and make a process in it.
+/// The server's copy then finds a sender record that is another process's:
+/// `Revoked`, and nothing of the new process's is touched.
+func reused_client() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, PATTERN_LEN, 4, 0)
+    clear_send()
+    put_area(0, MA, PATTERN_LEN, ACCESS_WRITE)
+    if post(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if not give_to_server(CLAIM, TAG_CLAIMGIVEN) {
+        return EXIT_CHECK + 2
+    }
+    EXIT_REUSE
+}
+
+func reused_server() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if wait_go() != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    fill_pat(SB, PATTERN_LEN, 5, 0)
+    if wr(req, 0, 0, SB, PATTERN_LEN) != STATUS_REVOKED {
+        return EXIT_CHECK + 2
+    }
+    EXIT_TAKEN
+}
+
+/// The process that takes the client's record. Variant 0 maps `M`, which it
+/// fills with a pattern of its own, where the client had it; variant 1 maps
+/// nothing. It ends when told, and finds its pattern whole.
+func reused_third() unsafe -> UInt {
+    if VARIANT > 1 {
+        return EXIT_NO_VARIANT
+    }
+    if VARIANT == 0 {
+        MA = map_m()
+        if MA == 0 {
+            return EXIT_SETUP
+        }
+        fill_pat(MA, PATTERN_LEN, 11, 0)
+    }
+    if wait_go() != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if VARIANT == 0 && not check_pat(MA, PATTERN_LEN, 11, 0) {
+        return EXIT_CHECK + 2
+    }
+    EXIT_TAKEN
+}
+
+// -----------------------------------------------------------------------------
+// Trials 22 and 23: a forwarded obligation
+// -----------------------------------------------------------------------------
+
+/// The bytes of the path the middle process skips, which it tells the far one
+/// in the body of the message that carries the obligation.
+static FWD_SKIP: UInt = 8
+
+/// The client lends its path as area 0 (`Read`) and a buffer as area 1
+/// (`Write`), and calls the middle process.
+func forward_client() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    MA = map_m()
+    if MA == 0 {
+        return EXIT_SETUP
+    }
+    fill_pat(MA, 64, 3, 0)
+    fill_byte(MA + 256, 128, 0xEE)
+    clear_send()
+    put_area(0, MA, 64, ACCESS_READ)
+    put_area(1, MA + 256, 128, ACCESS_WRITE)
+    if call(areas_bytes()) != STATUS_OK {
+        return EXIT_CHECK + 1
+    }
+    if not check_pat(MA + 256, 100, 7, 0) || not all_byte(MA + 256 + 100, 28, 0xEE) {
+        return EXIT_CHECK + 2
+    }
+    EXIT_TAKEN
+}
+
+/// The middle process reads the path through its own obligation, forwards the
+/// obligation in a message to the far process, and lets go of its claim. Its
+/// word for the obligation is then stale, and the op that uses it ends it.
+func forward_middle() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let req = TAKE[0]
+    if not take_says(0, ACCESS_READ, 64) || not take_says(1, ACCESS_WRITE, 128) {
+        return EXIT_CHECK + 1
+    }
+    if rd(req, 0, 0, SB, 64) != STATUS_OK || not check_pat(SB, 64, 3, 0) {
+        return EXIT_CHECK + 2
+    }
+    BODY[0] = FWD_SKIP as UInt8
+    var i: Int = 0
+    while i < SEND_WORDS {
+        PLAIN[i] = 0
+        i = i + 1
+    }
+    PLAIN[0] = ((&var BODY) as UnsafePointer<UInt8>) as UInt
+    PLAIN[1] = 1
+    PLAIN[2] = req
+    if sos_pipe_inlet_post(INLET2, (&var PLAIN) as UnsafePointer<UInt>,
+                           plain_bytes(),
+                           (&var CLAIM) as UnsafePointer<UInt>) != STATUS_OK {
+        return EXIT_CHECK + 3
+    }
+    // Its own claim on the forward is let go: the far process answers the
+    // client, not this one.
+    if sos_handle_release(CLAIM) != STATUS_OK {
+        return EXIT_CHECK + 4
+    }
+    let _ = rd(req, 0, 0, SB, 8)
+    EXIT_SURVIVED
+}
+
+/// The far process: it takes the forwarded obligation, asks what the client
+/// lent, reads the path past what the middle process skipped, writes the
+/// client's buffer and answers it. In trial 23 its ceiling for obligations
+/// lacks the right to copy areas, which a forwarded one does not lose.
+func forward_far() unsafe -> UInt {
+    if VARIANT > 0 {
+        return EXIT_NO_VARIANT
+    }
+    SB = map_piece(HANDLE_SB, MAP_READ | MAP_WRITE, &var MAPPING_SB)
+    if TRIAL == 23 {
+        let area_bit = (1 as UInt) << 11
+        if sos_process_restrict_rights(PROC, HandleKind.PipeRequest as UInt,
+                                       UInt.max ^ area_bit) != STATUS_OK {
+            return EXIT_SETUP
+        }
+    }
+    if SB == 0 || take() != STATUS_OK {
+        return EXIT_SETUP
+    }
+    let fwd = take_first_handle()
+    if fwd == NONE {
+        return EXIT_CHECK + 1
+    }
+    // It saw no meta of the request: it asks, which never faults.
+    if not asks(fwd, 0, false, 0, 64) || not asks(fwd, 1, true, 0, 128) ||
+       not asks(fwd, 0, true, 0, 0) || not asks(fwd, 1, false, 0, 0) {
+        return EXIT_CHECK + 2
+    }
+    if rd(fwd, 0, FWD_SKIP, SB, 64 - FWD_SKIP) != STATUS_OK ||
+       not check_pat(SB, 64 - FWD_SKIP, 3, FWD_SKIP) {
+        return EXIT_CHECK + 3
+    }
+    fill_pat(SB + 256, 100, 7, 0)
+    if wr(fwd, 1, 0, SB + 256, 100) != STATUS_OK || VALUE != 128 {
+        return EXIT_CHECK + 4
+    }
+    if reply_plain(fwd) != STATUS_OK {
+        return EXIT_CHECK + 5
+    }
+    EXIT_TAKEN
+}
+
+// -----------------------------------------------------------------------------
 // The trials
 // -----------------------------------------------------------------------------
 
@@ -1625,6 +2352,18 @@ func act_client(system: &System) unsafe -> UInt {
     }
     if TRIAL == 17 {
         return alias_client()
+    }
+    if TRIAL == 19 {
+        return claim_client(&system)
+    }
+    if TRIAL == 20 {
+        return stale_client()
+    }
+    if TRIAL == 21 || TRIAL == 24 {
+        return reused_client()
+    }
+    if TRIAL == 22 || TRIAL == 23 {
+        return forward_client()
     }
     EXIT_NO_VARIANT
 }
@@ -1697,6 +2436,28 @@ func act_server() unsafe -> UInt {
     if TRIAL == 17 {
         return remap_server()
     }
+    if TRIAL == 19 {
+        return claim_server()
+    }
+    if TRIAL == 20 {
+        return stale_server()
+    }
+    if TRIAL == 21 || TRIAL == 24 {
+        return reused_server()
+    }
+    if TRIAL == 22 || TRIAL == 23 {
+        return forward_middle()
+    }
+    EXIT_NO_VARIANT
+}
+
+func act_third() unsafe -> UInt {
+    if TRIAL == 21 || TRIAL == 24 {
+        return reused_third()
+    }
+    if TRIAL == 22 || TRIAL == 23 {
+        return forward_far()
+    }
     EXIT_NO_VARIANT
 }
 
@@ -1709,11 +2470,21 @@ func first(boot_handle: UInt) unsafe {
     }
     PROC = proc
     drain(proc)
+    if TRIAL == 24 {
+        // Trial 21's second variant alone.
+        if VARIANT == 0 {
+            VARIANT = 1
+        } else {
+            VARIANT = 99
+        }
+    }
     var code = EXIT_SETUP
     if ROLE == ROLE_CLIENT {
         code = act_client(&system)
     } else if ROLE == ROLE_SERVER {
         code = act_server()
+    } else if ROLE == ROLE_THIRD {
+        code = act_third()
     }
     let _ = sos_process_exit(proc, code)
 }
@@ -1727,6 +2498,8 @@ func is_worker() unsafe -> Bool {
 func _start(arg: UInt) {
     if not is_worker() {
         first(arg)
+    } else if TRIAL == 19 {
+        lend_worker()
     } else {
         unmapping_worker()
     }

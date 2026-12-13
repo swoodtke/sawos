@@ -100,6 +100,10 @@ import kcore.threads.{current_thread, NEED_RESCHED, threads, ThreadState,
 import kcore.pslot.{HandleEntry, body_of, process_records, processes}
 import kcore.objects.{
     ExchangeState,
+    WaiterSlot,
+    end_lend,
+    WaiterState,
+    waiters,
     StagedRef,
     StagedRefs,
     iomemories,
@@ -146,8 +150,6 @@ import kcore.waitables.{
     InterruptState,
     WaitAnswer,
     WaitableKind,
-    WaiterSlot,
-    WaiterState,
     accumulate,
     attachments,
     call_room_waiter,
@@ -163,7 +165,6 @@ import kcore.waitables.{
     waitable_attachment,
     waitable_consume,
     waitable_ready,
-    waiters,
 }
 import kcore.process.{doom_process, generation_of, reclaim_process_record}
 import kcore.span.{DEST, KernelSpan, NO_HELD_SPAN, NO_USER_ADDR, SOURCE, UserAddr,
@@ -824,7 +825,7 @@ public(package) func free_object(kind: ObjType, slot: Int) {
             // what makes the list honestly empty.
             waiters().at(waiter) = WaiterSlot(state: WaiterState.Free,
                                               process: 0, attached: 0,
-                                              blocked: 0, refs: 0)
+                                              blocked: 0, refs: 0, keep_refs: 0)
             if refund {
                 credit_shared(owner, QuotaKind.Waiter)
             }
@@ -1363,6 +1364,42 @@ public(package) func parked_claim(kind: ObjType, target: Int) -> Bool {
     }
 }
 
+/// Whether the send of `entry` into a message on connection `pipe` moves it:
+/// the five questions `hold_staged` asks of every slot, so that what it moves
+/// and what `end_carried_lends` ends the lend of are one set.
+func stageable(entry: HandleEntry, pipe: PipeIndex) -> Bool {
+    let may_send = rights_allow_transfer(entry.rights)
+    let spellable = msg_kind_of(entry.obj_type).is_some()
+    let own = is_outlet_of(entry.obj_type, entry.target, pipe)
+    let parked = parked_claim(entry.obj_type, entry.target)
+    may_send && spellable && not own && not parked
+}
+
+/// End the lend of every claim the send record `args` carries away
+/// (`hold_staged` is about to move it): a claim in a message is one its sender
+/// can no longer let go of, whether or not the message is ever taken (spec
+/// §2.1). Called by each send before it holds the handles, since once held the
+/// words name nothing in the sender's table.
+public(package) func end_carried_lends(p: ProcessIndex, args: &PipeSendRecord,
+                                       pipe: PipeIndex) {
+    var i: Int = 0
+    while i < PIPE_MSG_HANDLES {
+        let word = args.handles[i]
+        if word != NO_HANDLE {
+            let entry = lookup_handle(p, word)
+            match entry.obj_type {
+                case PipeReply -> {
+                    if stageable(entry, pipe) {
+                        end_lend(ExchangeIndex(entry.target))
+                    }
+                },
+                case _ -> {},
+            }
+        }
+        i = i + 1
+    }
+}
+
 /// Take `p`'s handle entries and hold them against exchange `x`: the first half
 /// of the rendezvous move.
 ///
@@ -1412,11 +1449,7 @@ public(package) func hold_staged(p: ProcessIndex, x: ExchangeIndex,
             match entry.obj_type {
                 case Unbound -> {},
                 case _ -> {
-                    let may_send = rights_allow_transfer(entry.rights)
-                    let spellable = msg_kind_of(entry.obj_type).is_some()
-                    let own = is_outlet_of(entry.obj_type, entry.target, pipe)
-                    let parked = parked_claim(entry.obj_type, entry.target)
-                    if may_send && spellable && not own && not parked {
+                    if stageable(entry, pipe) {
                         // Up before down, per handle: the kernel's own
                         // reference is taken before the entry's is dropped, so
                         // nothing can reach zero between two lines of one op.
@@ -2452,6 +2485,7 @@ func resume_call_room(t: ThreadIndex, c: PipeIndex) unsafe -> Bool {
     // stage a handle its process does not hold or may not send, an outlet of
     // this connection, or a claim a wakeable park holds, this call's own
     // among them.
+    end_carried_lends(p, &args.msg, c)
     hold_staged(p, x, &args.msg, c)
     // One reference for the parked thread, and one more for the claim's handle
     // when the park borrows one.

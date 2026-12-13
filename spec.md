@@ -544,7 +544,8 @@ server's side. A reply lends nothing.
   without risk, which a server holding a forwarded obligation, which never saw
   the record, does first. Then, in order, the op answers a status and ends no
   one: `PeerClosed` for an abandoned claim, `Revoked` for a dead sender,
-  `NoArea` for a sender that is being ended. Last, the bytes: the area is
+  `NoArea` for a lend that has ended or a sender that is being ended. Last,
+  the bytes: the area is
   translated against the sender's rows as they are at this op, and when the
   area and the caller's buffer name the same bytes the copy is a memmove, the
   destination ending with what the source held. The exchange itself is never
@@ -552,10 +553,22 @@ server's side. A reply lends nothing.
   kernel holds as an assertion: the obligation is minted as the exchange is
   taken and consumed by the reply, so a word kept past the reply is the
   `BadHandle` fault and names nothing.
-- **Areas live with the exchange.** They are usable while the exchange awaits
-  its reply with a live claim and a live sender owed no end, and they end with
-  no act of their own at the reply, at the claim's abandonment, or at the
-  sender's death.
+- **Areas live with the exchange, while the sender can end the lend.** They
+  are usable while the exchange awaits its reply with a live claim and a live
+  sender owed no end, and while the sender can still let go of every name of
+  the claim, and they end with no act of their own at the reply, at the claim's
+  abandonment, or at the sender's death. A claim handle given
+  (`ProcessOp.Give`) or carried in any message (`Post`, `Call`, `Reply`,
+  `ReplyWait`, and a `Call` that parked for room, at its resume) ends its
+  exchange's lend at the transfer, whether or not the message is ever taken. A
+  claim attached to a Waiter keeps its lend only while that Waiter is one the
+  sender created and still names in its own table with `WaiterRight.Attach`,
+  which is what `Remove` needs, and every area op asks it: once it is not so,
+  the lend is over for good, and a Waiter handed back later does not revive
+  it. A Waiter the sender did not create never carries a lend. The claim goes
+  on working either way, its holder resolves or waits for the reply as before,
+  and later area ops answer `NoArea`; the sender is not at fault and nothing
+  ends. A TELL therefore lends nothing a server can use.
 - **The sender keeps an area's bytes mapped with the access it lent until the
   exchange ends**, as a buffer lent to a device is kept. The kernel holds
   nothing in place: each op translates the area again against the sender's rows
@@ -570,6 +583,14 @@ server's side. A reply lends nothing.
   process whose parked buffer a delivery finds gone does (§8), and the op
   answers `NoArea`, as does every later area op on the sender's requests while
   it is owed that end. For root, the end stops the machine.
+- **A forwarded obligation carries its areas.** They are kept on the
+  exchange, which the obligation names wherever it goes, and the ops check the
+  exchange's own sender, so a server down a chain reads the client's path or
+  writes its buffer directly, and an op it makes on memory the client no longer
+  holds ends the client as the first server's would. A server that received
+  the obligation in a message did not receive the record the request arrived
+  in, and asks each area's length with an op of no bytes before it trusts a
+  forwarder's numbers. A forwarder cannot narrow the areas.
 
 **A send is half of a move — take-at-post.** The handles a message carries
 leave the sender at the post: each entry is unbound, the reference it held is
@@ -622,7 +643,15 @@ with the names filled in: root asks a middle process, the middle forwards the
 obligation in a message and exits, and a far process answers it, the bytes
 landing at root's original claim. The middle is a different principal from
 both ends — its own table, its own quota, its own death — and the answer lands
-after that death, which take-at-post makes irrelevant.
+after that death, which take-at-post makes irrelevant. The same shape carries
+a request's areas (§2.1): in `tests/child-area-ops` (trial 22) a client lends
+a path and a buffer, the middle process reads the path and forwards the
+obligation with the bytes to skip, and the far process, which saw no record of
+the request, asks each area's length, reads the path from the skip, writes the
+client's buffer and answers it; the middle's word for the obligation is then
+`BadHandle`. A far process whose ceiling lacks `PipeRequestRight.Area` still
+copies through the obligation it was forwarded (trial 23), which a message
+moves with its rights verbatim.
 
 **Every message carries its sender's pid.** The kernel writes the pid (§2.7) of
 the sending process into each message at the op that sends it, and the
@@ -3979,7 +4008,8 @@ length, its buffer, and the range it names inside an area, which the record its
 request arrived in describes. The sender's lent memory is the sender's: a range
 its rows no longer grant ends the sender, at a late door (§2.2). The
 exchange's state is no one's mistake: an abandoned claim, a dead sender and a
-sender owed an end answer `PeerClosed`, `Revoked` and `NoArea`. A caller
+sender owed an end, or one that can no longer end its lend, answer
+`PeerClosed`, `Revoked` and `NoArea`. A caller
 error the process could have
 checked — an invalid handle, a malformed op, a rights violation — terminates the
 offending process, so `BadHandle`, `BadOp` and `AccessDenied` are `FaultReason`
@@ -4004,7 +4034,8 @@ a wakeable park, or a wake was latched at the op, §7) and `Claimed` (14: the
 console held by a process, answering the debug print while a claim stands and
 a second claimant, §2.8, §9a), `Unseeded` (15: the kernel's generator has no
 seed yet, answering a `RandomFill`, §2.8) and `NoArea` (16: the request no
-longer lends its areas, because its sender is owed an end, §2.1) — with
+longer lends its areas, because its sender can no longer end the lend or is
+owed an end, §2.1) — with
 `Unknown` the userspace mapping artifact.
 A dynamic resource condition answers with a status; broken code faults.
 `TimedOut` and `Woken` are statuses because the clock or another thread
