@@ -862,9 +862,9 @@ Ops sent on a connection an `Open` made (an open file description):
 | op | carries | answers |
 |---|---|---|
 | `Lookup` | a plain name (no `/`, not `.` or `..`) as area 0, and the `Open` words | as `Open`, relative to this directory |
-| `Read` | length, and the buffer as one `Write` area, or two adjacent halves for more than 4 KiB; optionally an explicit offset (`pread`), which moves no shared offset; or marked a piece of the open transfer (below) | the count; the bytes written into the areas, or inline when the request lends none and they fit (about 120) |
-| `Write` | the bytes inline, or as one or two `Read` areas; an explicit offset or the piece mark, as for `Read` | the count |
-| `Begin` | a direction, read or write; a total length; for `pread` and `pwrite` an explicit start. Posted, its claim kept by the client | held open for the transfer's life and answered at its end: the count moved, or an errno. `EINVAL` from a server whose description is not a regular file; `EBADF` for a direction the description was not opened for |
+| `Read` | length, and the buffer as one `Write` area, or two adjacent halves for more than 4 KiB; optionally an explicit offset (`pread`), which moves no shared offset; or, as a piece of a transfer, the transfer's token (below) | the count; the bytes written into the areas, or inline when the request lends none and they fit (about 120) |
+| `Write` | the bytes inline, or as one or two `Read` areas; an explicit offset or a transfer's token, as for `Read` | the count; for a piece whose key names no transfer, `EINVAL` |
+| `Begin` | a direction, read or write; a total length; a token; for `pread` and `pwrite` an explicit start. Posted, its claim kept by the client | held open for the transfer's life and answered at its end: the count moved, or an errno. `EINVAL` from a server whose description is not a regular file, or for a key (the stamped pid and the token) already held on the description; `EBADF` for a direction the description was not opened for |
 | `Seek` | offset, whence | the new offset |
 | `Fstat` | - | the stat record, inline |
 | `Readdir` | a cookie, and one `Write` area, or two adjacent halves for more than 4 KiB | entries in the areas, filled as one buffer (an entry across the boundary is written by two ops), and the next cookie |
@@ -1016,26 +1016,61 @@ the queue: a write alone, or else every read up to the next queued write,
 which then run together. The pieces of a transfer already admitted are
 never held; they belong to the side it holds.
 
-**A transfer's messages.**
-- **`Begin`.** The core opens a transfer with `Begin(direction, total)`, and
-  for `pread` and `pwrite` an explicit start, which it posts and keeps the
-  claim of. The direction is the client's to say, since an `O_RDWR`
-  description can do both and the two take different sides of the lock.
-  When `Begin` is admitted the server fixes the transfer's range as above,
-  keeps `Begin`'s obligation open for the transfer's life, and answers it
-  at the end with the count moved.
+**A transfer's messages.** Two transfers can be in flight on one
+description at once (two processes that share it after a spawn, as
+`{ a & b; } > file` does, or later two threads of one process), and the
+core posts `Begin` and sends its pieces without waiting, so every piece
+names its transfer. A transfer is named by its **key**: the sender's kernel
+pid, which the kernel stamps on every message and no process can forge,
+together with a one-byte **token** the client chooses, which only has to
+be unique among its own transfers in flight. The pid makes keys unique
+across every process sharing the connection without their coordinating,
+and the token lets one process have several (the core uses token 0 while
+M6's I/O runs on one thread; with threads, each thread's index).
+- **`Begin`.** The core opens a transfer with `Begin(direction, total,
+  token)`, and for `pread` and `pwrite` an explicit start, which it posts
+  and keeps the claim of. The direction is the client's to say, since an
+  `O_RDWR` description can do both and the two take different sides of the
+  lock. The server refuses, with `EINVAL`, a `Begin` whose key is already
+  held by a transfer open or queued on that description. When `Begin` is
+  admitted the server fixes the transfer's range as above, keeps `Begin`'s
+  obligation open for the transfer's life, and answers it at the end with
+  the count moved.
 - **Pieces.** The core then sends the pieces back to back, each a plain
-  `Call` of up to 8 KiB, a `Read` or `Write` marked as a piece of the open
-  transfer, with no offset of its own: the server places each after the
-  last, inside the range. A piece that arrives while its `Begin` is still
-  queued waits with it. A piece that answers short (end of file, `ENOSPC`)
-  ends the transfer.
-- **Release.** A transfer releases its side of the lock at its last piece,
-  at a piece that answers short, and when the client abandons it: the
-  server watches `Begin`'s claim, so the client's death, or a client that
-  drops the claim, ends the transfer at once (the abandoned level that ends
-  a held read in `ttyd`). The bytes a dying writer's pieces placed stay, as
-  a write cut short by a fatal signal stays on Linux.
+  `Call` of up to 8 KiB, a `Read` or `Write` that carries the transfer's
+  token, with no offset of its own. The server looks the piece up by its
+  key (the stamped pid and the token): a piece whose transfer is admitted is
+  placed after the transfer's last, inside its range; a piece whose
+  transfer is still queued waits with it, in order behind it; a piece whose
+  key names no transfer open or queued on that description (never begun,
+  already ended, abandoned, or another process's token, which under its own
+  pid is a key it does not hold) answers `EINVAL` and moves nothing. A
+  piece that answers short (end of file, `ENOSPC`) ends the transfer.
+- **Release.** A transfer releases its side of the lock, and its key, at its
+  last piece, at a piece that answers short, and when the client abandons
+  it: the server watches `Begin`'s claim, so the client's death, or a client
+  that drops the claim, ends the transfer at once (the abandoned level that
+  ends a held read in `ttyd`). The bytes a dying writer's pieces placed
+  stay, as a write cut short by a fatal signal stays on Linux.
+- **Bounds and reuse.** A key is free again the moment its transfer is
+  released, and the core's next transfer reuses token 0. Kernel pids are
+  never reused, so a key can never name a transfer of a process that has
+  ended. The transfers a server tracks on one description are bounded by
+  the posted `Begin`s holding them, each of which keeps one slot of its
+  client's ring until it is answered, so by the connection's ring
+  (`PIPE_INFLIGHT`); a token is one byte, so one process can have at most
+  256 keys on a description.
+
+Why the key is the client's and not an id the server answers at admission:
+an admission id would need `Begin` answered when it is admitted, but the
+server keeps `Begin`'s obligation open for the transfer's life to see the
+client abandon it, and one request has one answer. A second, posted request
+to hold the claim after the id came back would leave a window in which a
+client that died held nothing the server could watch, and the transfer
+would never be released. It would also cost a round trip before the first
+piece. The stamped pid gives the uniqueness across processes that a token
+alone could not, and makes a piece unforgeable: no process can place bytes
+in another's transfer.
 
 So reads and writes over 8 KiB are whole against everything else on the
 file, appends and truncates are ordered with them, and reads never see a
@@ -1066,7 +1101,7 @@ asserts.
 write running, each open transfer's range, position and `Begin`
 obligation, and the queue of held requests, each in its own client's ring
 slot and so bounded by the clients' rings), and two pieces of `nsproto`:
-the `Begin` op and the piece marking of `Read` and `Write`. A long transfer
+the `Begin` op and the token on a piece's `Read` or `Write`. A long transfer
 costs one request more than its pieces (`Begin`), and one trap more in the
 client, which resolves `Begin`'s claim at the end.
 
@@ -1178,14 +1213,17 @@ intervening file modification between setting the offset and writing. A
 transfer of at most 8 KiB is one request, which the server handles whole. A
 longer one on a regular file is a transfer of Section 3.3:
 
-1. The core posts `Begin(direction, total)` on the description, with the
-   explicit start for a `pread` or `pwrite`, and keeps its claim.
-2. It sends the pieces back to back, 8 KiB a plain `Call`, each marked a
-   piece of the open transfer; the server places each after the last, from
+1. The core posts `Begin(direction, total, token)` on the description,
+   with the explicit start for a `pread` or `pwrite`, and keeps its claim;
+   the token is 0, the one I/O thread's.
+2. It sends the pieces back to back, 8 KiB a plain `Call`, each carrying
+   the token; the server finds the transfer by the token and the pid the
+   kernel stamped, and places each piece after the transfer's last, from
    the start it fixed when it admitted `Begin` (the offset, the explicit
-   start, or under `O_APPEND` the file's end). A piece that arrives while
-   its `Begin` is still queued waits with it. A piece that answers short
-   ends the loop with the count so far.
+   start, or under `O_APPEND` the file's end). A piece whose `Begin` is
+   still queued waits with it, so another process's transfer on the same
+   description never takes it. A piece that answers short ends the loop
+   with the count so far.
 3. It resolves `Begin`'s claim, whose answer is the count moved, or the
    errno that refused the transfer (`EBADF`, `EINVAL`).
 
@@ -2724,7 +2762,7 @@ boot of their own run through the single-boot runner (Sections 6.7 and
 | `procd_*`, `ttyd_*` | spawn of a Saw child from the archive, wait, kill, zombies, orphans, a child ended for a bad buffer read back as killed by `SIGSEGV`; a spawn block of over 8 KiB in `SpawnArgs` pieces; from a raw `procproto` client: a parent killed between `SpawnBegin` and `SpawnGo`, and one killed between two `SpawnArgs`, each leaving no process, pid, record or handle behind (finding 4), a parent whose lent block is unmapped before a `SpawnArgs` copy, which ends with `BadBuffer` while `procd` releases the spawn and serves on, `procd_spawn_stall` (`SPAWN_PENDING_MAX` + 2 raw clients stop after `SpawnBegin`, a normal spawn still succeeds, the evicted clients' next messages answer `EAGAIN`), each misuse of Section 3.6's table answered as it says, `Image` through an `O_RDONLY` connection on a mode-644 tmpfs file answering `EACCES` (finding 1), and an exec whose sender keeps running and posts a `Wait`: it is ended, its `Wait` reaps nothing and is never answered, and the new image runs as its pid (finding 15); an exec in pid 1 leaving the machine up; typed lines, erase, `^C` reaching `procd`, `/dev/console` reached through devfs's alias |
 | `posix_hello` | a C program through musl and the backend: `printf` (including `%Lf`), `exit(3)` read back by root |
 | `posix_malloc` | `mallocng` over the chunk allocator: many sizes, frees, a chunk returned to the pool (the pool's `Available` before and after) |
-| `posix_files` | `open`, `read`, `write`, `readv` and `writev` of three vectors, one longer than 4 KiB, whole; a pipe's `read` that answers after its first request's bytes; `getdents64` with a 64 KiB buffer answering at most 8 KiB; `lseek`, `stat`, `unlink` while open, `rename`, on `/tmp` and the archive; two processes appending 4 KiB records with `O_APPEND`, and two appending 32 KiB records through two `>>` opens, each record whole and contiguous; two processes sharing stdout's description after a spawn (`{ a & b; } > file`'s shape) writing 32 KiB records, each whole; two readers sharing a description reading 32 KiB each, each answer one contiguous range of the file and the two disjoint; a 32 KiB read 8 KiB short of the end answering 8 KiB and leaving the offset at the end; a 64 KiB `read` of a file as one transfer, `Begin` and 8 pieces; a 32 KiB `pwrite` and `pread`; a truncate by path while another process writes 32 KiB, after which the file is the write then the truncate, or the truncate then the write, and never a mix; a path of `PATH_MAX` bytes and one longer (`ENAMETOOLONG`) |
+| `posix_files` | `open`, `read`, `write`, `readv` and `writev` of three vectors, one longer than 4 KiB, whole; a pipe's `read` that answers after its first request's bytes; `getdents64` with a 64 KiB buffer answering at most 8 KiB; `lseek`, `stat`, `unlink` while open, `rename`, on `/tmp` and the archive; two processes appending 4 KiB records with `O_APPEND`, and two appending 32 KiB records through two `>>` opens, each record whole and contiguous; two processes sharing stdout's description after a spawn (`{ a & b; } > file`'s shape) writing 32 KiB records, each whole; two readers sharing a description reading 32 KiB each, each answer one contiguous range of the file and the two disjoint; a 32 KiB read 8 KiB short of the end answering 8 KiB and leaving the offset at the end; a 64 KiB `read` of a file as one transfer, `Begin` and 8 pieces; a 32 KiB `pwrite` and `pread`; two processes sharing one description each writing 16 KiB at once, each landing whole and contiguous; a truncate by path while another process writes 32 KiB, after which the file is the write then the truncate, or the truncate then the write, and never a mix; a path of `PATH_MAX` bytes and one longer (`ENAMETOOLONG`) |
 | `posix_bad_pointer` | each child dies and its parent's `waitpid` reads killed by `SIGSEGV`: `read` into an unmapped address, `read` into a string literal (read-only), `write` from an unmapped address, `stat` of a path pointer past the mapping, `posix_spawn` with an argv string past the mapping; and a caught `SIGUSR1` whose `SA_RESTART` handler unmaps the buffer of a blocked pipe `read`, after which the writer's bytes end the reader and stay in the pipe for the parent to read. No case expects `EFAULT` |
 | `posix_spawn_wait` | `posix_spawn`, `waitpid` statuses: exit codes, `_exit(258)` reporting exited 2 (finding 3), killed by signal, faulted; a mode-644 tmpfs file is `EACCES` (finding 1; the `O_RDONLY` half is `procd_*`'s, since the backend always opens `O_EXEC`); write, spawn, rewrite, restore the mtime, spawn again runs the new code (finding 2) |
 | `posix_spawn_actions` | file actions applied in order: `addclose` (and of an fd not open, ignored), `adddup2` (onto itself clearing `FD_CLOEXEC`; `0` to `1` before a pipe to `0`, the swap `xpopen_setup` makes), `addopen` with `O_CREAT` in `/tmp` relative to an `addchdir_np`, `addchdir_np("/bin")` then the path `./ls`, which runs `/bin/ls` (finding 9), `posix_spawnp` with an `addopen(O_CREAT\|O_EXCL)` and a `PATH` whose first entry holds a mode-644 copy of the program, which succeeds with the second entry and creates the file once (finding 10), close-on-exec fds not inherited, a directory fd inherited with its path (the child's `fchdir` to it and `openat` of a plain name under it), the parent's table unchanged after; attributes: `SETPGROUP` (a `kill` of the new group reaches the child alone), `SETSID`, `SETSIGMASK` (a signal sent before the child unblocks it is delivered at the unblock), `SETSIGDEF` (an ignored `SIGTERM` defaulted in the child; a caught one is default in any case) |
@@ -3081,7 +3119,7 @@ a request with its areas needs SO-271 too.
 | U1 | **arm64 limits (K1, K2, K3), the Timer's cleared count (K5) and `SCTLR_EL1.DZE` (K6).** Window, bodies, grant rows, kernel region, board RAM, handle blocks, extents; root's physical base apart from `USER_IMAGE_BASE`; board.toml and the builder's numbers; `TimerOp.Arm` and `Disarm` answering the fire count they clear. | - | a case mapping and touching 48 MiB in a process; a destination over 2 MiB loads; a 200-entry handle table; a Timer disarmed after its deadline passed with the interrupt not yet serviced answers 1, with a mutant dropping the catch-up; `DCZID_EL0` read from EL0 with `DZP` clear (K6), red under a mutant that clears `DZE` instead; the whole suite unchanged on every profile | Q5, K5 |
 | U2 | **musl package.** `tools/vendor` for musl, the subset, `generated/`, `LinuxSyscall` generated from `bits/syscall.h`, the overlay with `__sos_syscall` as a stub answering `-ENOSYS`, Blade package with `[native] archive = true`, linked as an archive once SL-1286 lands (objects until then). | - | builds for aarch64; a C test (`strlen`, `qsort`, `snprintf` of integers, `strtol`) printing through a raw debug-print stub, on arm64 | Q1, Q15, Q17 |
 | U3 | **binary128 helpers**: the 24 of Section 6.3, rounding by `FPCR` and raising in `FPSR`, by SL request or vendored compiler-rt (with `fp_mode.c`). | - | the helpers' own tests, each rounding mode among them; `posix_hello`'s `%Lf` line | Q6 |
-| U4 | **`nsproto` and `nscore`.** The wire; path reading from area 0 at the forwarded offset, after the far server's length query, and splitting; every area op held to the lengths given or asked; the canonical-path check (finding 7); the mount table and longest-prefix match; forwarding with the obligation and the skip offset, a skip past the path answered `EINVAL`; covered names and the `Covers` exchange on the mount handle (finding 6); `EXDEV` across mounts; held lookups under an unmounted point and `ENXIO` when the mounter dies or exits first (finding 8); `ENXIO` after a mounted server's death; description connections and their attachments; area copies of one or two areas, copy before commit, and `NoArea` as "drop the request and release its state"; the server-side reply framing; `Begin`'s wire (a direction, a total, an explicit start) and `Read` and `Write` with an explicit offset or the piece mark; the readers-writer lock as a hosted library every file server uses (the two sides, the arrival-order queue with reads batched up to the next write, release at the last piece, a short piece or the abandoned claim of `Begin`), over the fake transport. Hosted, over a fake transport that models areas and both outcomes of a bad one. | - (no kernel) | hosted tests for every op and refusal, each refused path shape with the `..` mutant, `Covers` refused on a namespace connection with its mutant, a three-server chain reading one path at three offsets, a death mid-chain, a far server's query and a forwarder's bad skip, a server op outside what was lent failing the test, a client's broken area answering `NoArea` with the server's state whole; `Begin`'s and the piece ops' bytes; and the lock, each case driven step by step and ordered by what each side does, never by time, each with its red case: two multi-request reads run together, the second's first piece answered while the first is mid-transfer (red: a lock exclusive for reads, which holds the second until the first ends); a write arriving mid-read waits, the read's later pieces answer the old bytes and the write lands after (red: a write that does not wait for readers); a read arriving behind a waiting write is held until the write ends and sees its bytes (red: a read that joins the running readers past a waiting write, which also starves the write); two appenders through two descriptions each placed whole (red: no lock, so their pieces interleave); a truncate arriving mid-write held until the write ends (red: no lock, so it cuts the write and the later pieces leave a hole); two readers of one description given disjoint contiguous ranges (red: a read's range not fixed at its start, so the pieces split the ranges); a transfer abandoned by its client releasing the lock, and the queue served (red: no release on abandonment, so the queued request is never answered and the test fails at its harness timeout); added to `HOSTED_TESTS` | Q2, Q3, Q18 |
+| U4 | **`nsproto` and `nscore`.** The wire; path reading from area 0 at the forwarded offset, after the far server's length query, and splitting; every area op held to the lengths given or asked; the canonical-path check (finding 7); the mount table and longest-prefix match; forwarding with the obligation and the skip offset, a skip past the path answered `EINVAL`; covered names and the `Covers` exchange on the mount handle (finding 6); `EXDEV` across mounts; held lookups under an unmounted point and `ENXIO` when the mounter dies or exits first (finding 8); `ENXIO` after a mounted server's death; description connections and their attachments; area copies of one or two areas, copy before commit, and `NoArea` as "drop the request and release its state"; the server-side reply framing; `Begin`'s wire (a direction, a total, a token, an explicit start) and `Read` and `Write` with an explicit offset or a token; transfers keyed by the stamped pid and the token, with their refusals; the readers-writer lock as a hosted library every file server uses (the two sides, the arrival-order queue with reads batched up to the next write, release at the last piece, a short piece or the abandoned claim of `Begin`), over the fake transport. Hosted, over a fake transport that models areas and both outcomes of a bad one. | - (no kernel) | hosted tests for every op and refusal, each refused path shape with the `..` mutant, `Covers` refused on a namespace connection with its mutant, a three-server chain reading one path at three offsets, a death mid-chain, a far server's query and a forwarder's bad skip, a server op outside what was lent failing the test, a client's broken area answering `NoArea` with the server's state whole; `Begin`'s and the piece ops' bytes; the transfer key: two processes sharing one description each write 16 KiB at once, B's `Begin` and first piece arriving between two of A's pieces, and each write lands whole and contiguous (red: pieces that carry no token and are matched to the open transfer, under which B's first piece lands in A's range and the two interleave), a piece naming no transfer, an ended one or another process's token answering `EINVAL` and moving nothing, a `Begin` reusing a held key answering `EINVAL`, and a key free again after its transfer ends; and the lock, each case driven step by step and ordered by what each side does, never by time, each with its red case: two multi-request reads run together, the second's first piece answered while the first is mid-transfer (red: a lock exclusive for reads, which holds the second until the first ends); a write arriving mid-read waits, the read's later pieces answer the old bytes and the write lands after (red: a write that does not wait for readers); a read arriving behind a waiting write is held until the write ends and sees its bytes (red: a read that joins the running readers past a waiting write, which also starves the write); two appenders through two descriptions each placed whole (red: no lock, so their pieces interleave); a truncate arriving mid-write held until the write ends (red: no lock, so it cuts the write and the later pieces leave a hole); two readers of one description given disjoint contiguous ranges (red: a read's range not fixed at its start, so the pieces split the ranges); a transfer abandoned by its client releasing the lock, and the queue served (red: no release on abandonment, so the queued request is never answered and the test fails at its harness timeout); added to `HOSTED_TESTS` | Q2, Q3, Q18 |
 | U5 | **The archive and mounts in `sosimage`.** `[archive]` (packages, hard links, directories, files), the newc writer, the row, the `blob` record; `[[mount]]` entries, their connections in the plan, the hosts' `mountconfig`, and their refusals. | U2 (a POSIX package to build) | builder tests (an archive's bytes, every refusal); a case where a Saw process given the blob lists it | Q9, Q10 |
 | U6 | **`namespaced`** (`svc-namespace`) on `nscore`, hosting the plan's mounts. | U4, U5; SO-270, SO-271 | `ns_*` cases with small Saw test servers mounted, on the three gate profiles | Q4 |
 | U7 | **imagefs**: the archive's tree on `nscore`, `Image` from a cache keyed by file, the execute-bit check (finding 1), the file lock's shared side (every request on it a read), a write `Begin` answering `EBADF`, a `Statfs` of real counts. | U5, U6; SO-270, SO-271 | `imagefs_*` cases through `namespaced`, on the three gate profiles; hosted tests of the newc index and of its reads under the lock: two readers of one description given disjoint contiguous ranges, a multi-request read clamped at the file's size; `statfs("/")` non-zero | Q18 |
@@ -3225,26 +3263,26 @@ numbers the units cite stand.
     out is a link error (Section 6.2). Nothing M6 ships needs it;
     `posix_native_read` and its mutants wait on SL-1286, and U15 lands
     without them if it is late.
-18. **Regular-file transfers over 8 KiB hold a per-file readers-writer
-    lock.** *Ruled (c), refined by the owner.* A request of at most 8 KiB
-    is atomic as the server handles it. A longer transfer opens with a
-    posted `Begin(direction, total)`, continues with pieces back to back,
+18. **Regular-file transfers over 8 KiB hold a per-file readers-writer lock.**
+    *Ruled (c), refined by the owner.* A request of at most 8 KiB is atomic as
+    the server handles it. A longer transfer opens with a posted
+    `Begin(direction, total, token)`, continues with pieces back to back, each
+    naming its transfer by the token and the kernel-stamped pid of its sender,
     and ends at its last piece; the lock is per file, since two `>>` opens
     append through two descriptions and a truncate arrives by another
-    description or by path. Reads share the lock, each with its range fixed
-    when it starts and the shared offset moved past it at once, so two
-    readers of one description get disjoint ranges; writes, appends and
-    truncates are exclusive, wait for the reads in progress, and hold every
-    other request on the file while they run. Held requests are admitted in
-    arrival order, consecutive reads together, so a waiting write is never
-    starved by later reads. A transfer releases the lock at its last piece,
-    at a short piece, or when its client abandons `Begin`'s claim, at its
-    death included. Reads and writes over 8 KiB are then whole against
-    everything on the file, and no reader sees a range half-written
-    (Sections 3.3 and 3.4). The remaining risk, a client writing its own
-    requests that opens a transfer and stops, is bounded and accepted for
-    M6 (Section 3.3). SO-268's larger areas remain the later answer, which
-    removes multi-request transfers altogether.
+    description or by path. Reads share the lock, each with its range fixed when
+    it starts and the shared offset moved past it at once, so two readers of one
+    description get disjoint ranges; writes, appends and truncates are
+    exclusive, wait for the reads in progress, and hold every other request on
+    the file while they run. Held requests are admitted in arrival order,
+    consecutive reads together, so a waiting write is never starved by later
+    reads. A transfer releases the lock at its last piece, at a short piece, or
+    when its client abandons `Begin`'s claim, at its death included. Reads and
+    writes over 8 KiB are then whole against everything on the file, and no
+    reader sees a range half-written (Sections 3.3 and 3.4). The remaining risk,
+    a client writing its own requests that opens a transfer and stops, is
+    bounded and accepted for M6 (Section 3.3). SO-268's larger areas remain the
+    later answer, which removes multi-request transfers altogether.
 
 ## Appendix A. The probe, reproducibly
 
