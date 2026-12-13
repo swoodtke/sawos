@@ -1,0 +1,88 @@
+// The canonical-path check: every refused shape, at a server's root and
+// after a prefix, answers EINVAL and reaches no tree; a plain path reaches it.
+// The scenario runs over the sound core, where it must hold, and over the
+// core whose check lets `.` and `..` through, where it must fail.
+
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+/// Sends `Stat` of `path` with `skip` bytes consumed to server 0, directly or
+/// as a forwarded request, and answers its status and how many ops reached the
+/// tree.
+func stat_shape(path: String, skip: UInt32, forwarded: Bool) -> (NsErr, Int) {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let req = Request.stat(0).skipping(skip)
+    var e = 0
+    if forwarded {
+        e = net.call_forwarded(0, &req, 5, Lent.text(path), Lent.absent())
+    } else {
+        e = net.call(0, Source.Ns, &req, 5, Lent.text(path), Lent.absent())
+    }
+    serve(&var net, 0, &var core, &var fs)
+    check(net.violations == 0, "no area op outside what was lent for {path}")
+    (net.status(e), fs.path_ops)
+}
+
+/// Holds that each shape is refused with `want`, naming the first that is not:
+/// the empty string when all are.
+func refused_shapes() -> String {
+    // At a server's root, from byte 0.
+    let direct = ["", "a", "a/b", "/a//b", "//", "/a/./b", "/.", "/a/.", "/..", "/a/..",
+                  "/../a", "/a/../b", "/a/b/", "/a/"]
+    var i = 0
+    while i < 14 {
+        let (st, ops) = stat_shape(direct[i], 0, false)
+        if st != NsErr.EINVAL || ops != 0 { return "direct {direct[i]}" }
+        i = i + 1
+    }
+    // After a prefix: a path that continues with a bad shape, as a far
+    // server reads it from the forwarded offset.
+    let after = ["/a//b", "/./b", "/..", "/a/..", "/b/", "a", "//"]
+    var j = 0
+    while j < 7 {
+        let (st, ops) = stat_shape(after[j], 0, true)
+        if st != NsErr.EINVAL || ops != 0 { return "forwarded {after[j]}" }
+        j = j + 1
+    }
+    // A prefix of four bytes, then each shape; the remainder is judged.
+    let (st1, ops1) = stat_shape("/dev/../x", 4, true)
+    if st1 != NsErr.EINVAL || ops1 != 0 { return "skip 4 /../x" }
+    let (st2, ops2) = stat_shape("/dev/", 4, true)
+    if st2 != NsErr.EINVAL || ops2 != 0 { return "skip 4 trailing slash" }
+    let (st3, ops3) = stat_shape("/dev/x/./y", 4, true)
+    if st3 != NsErr.EINVAL || ops3 != 0 { return "skip 4 /x/./y" }
+    // A skip that stops inside a component is not a boundary.
+    let (st4, ops4) = stat_shape("/dev/x", 2, true)
+    if st4 != NsErr.EINVAL || ops4 != 0 { return "skip 2 mid-component" }
+    ""
+}
+
+func main() {
+    // The sound core refuses every shape.
+    check(refused_shapes() == "", "every refused shape is refused")
+
+    // Plain paths are not refused, from byte 0 and after a prefix.
+    let (s0, o0) = stat_shape("/", 0, false)
+    check(s0 == NsErr.ENOENT || s0 == NsErr.Ok, "the root is accepted")
+    check(o0 == 1, "the root reaches the tree")
+    let (s1, o1) = stat_shape("/a/b", 0, false)
+    check(s1 == NsErr.ENOENT && o1 == 1, "a plain path reaches the tree")
+    let (s2, o2) = stat_shape("/dev", 4, true)
+    check(o2 == 1 && s2 == NsErr.Ok, "everything consumed is the root")
+    let (s3, o3) = stat_shape("/dev/x", 4, true)
+    check(o3 == 1 && s3 == NsErr.ENOENT, "the remainder after a prefix is judged")
+    // A component of more than NAME_MAX bytes.
+    var long = "/"
+    var n = 0
+    while n < 256 {
+        long = "{long}x"
+        n = n + 1
+    }
+    let (s4, o4) = stat_shape(long, 0, false)
+    check(s4 == NsErr.ENAMETOOLONG && o4 == 0, "a component of 256 bytes is too long")
+}

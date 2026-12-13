@@ -1,0 +1,40 @@
+// A truncate that arrives mid-write is held until the write ends.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_read_piece, send_write_piece,
+                       serve, sink_is}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func main() {
+    let held = truncate_waits()
+    check(held == "", "truncate_waits: {held}")
+}
+
+/// A truncate that arrives mid-write is held until the write ends.
+func truncate_waits() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let t = open_at(&var net, 0, &var core, &var fs, 2, "/f", 1)
+
+    let ba = send_begin(&var net, 0, w, 100, 0, true, 16384)
+    let a1 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    let tt = net.call(0, Source.Desc(t), &Request.truncate(5000), 200, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(tt) { return "a truncate arriving mid-write waits" }
+    if fs.size_of(f) != 8192 { return "and cuts nothing" }
+    let a2 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, ba) != 16384 { return "the write ends whole" }
+    if not net.answered(tt) { return "the truncate is served when it does" }
+    if fs.size_of(f) != 5000 { return "the file is cut to what the truncate said" }
+    if not fs.all(f, 0, 5000, 0x41) { return "and leaves no hole" }
+    if net.violations != 0 { return "no area op outside what was lent" }
+    ""
+}

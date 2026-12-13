@@ -1,0 +1,155 @@
+// Covered names: a mounted server learns, over its own mount handle, which of
+// its names are mounted over (`Covers`), and answers EXDEV at a `Lookup` of
+// one; `Covers` is not an op of a namespace connection, so a client holding
+// one cannot cover names.
+
+import nscore.{Chunk, Conn, Link, NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, serve}
+import nscore.notree.{NoTree}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+/// Area 0 of request `e`, `n` bytes, as the server's chunk.
+func chunk_of(net: &Net, e: Int, n: Int) -> Chunk {
+    var c = Chunk.empty()
+    var i = 0
+    while i < n {
+        c.bytes[i] = net.byte(e, 0, i)
+        i = i + 1
+    }
+    c
+}
+
+/// The covers exchange and its consequences, over a host with imagefs at
+/// `/`, tmpfs at `/tmp` and devfs at `/dev`. Answers the first thing that
+/// does not hold, or the empty string.
+func scenario() -> String {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var image = NsCore.new(false)
+    var fs = TestFs.new()
+    fs.add_dir("/tmp")
+    fs.add_dir("/dev")
+    fs.add_dir("/etc")
+    fs.add_file("/motd", "hello")
+    let root = try! host.declare("")
+    let tmp = try! host.declare("/tmp")
+    let dev = try! host.declare("/dev")
+    net.call_mount(0, Source.Mount(root), 40, Link(id: 1))
+    net.call_mount(0, Source.Mount(tmp), 41, Link(id: 2))
+    net.call_mount(0, Source.Mount(dev), 42, Link(id: 3))
+    serve(&var net, 0, &var host, &var none)
+
+    // The mounted server's first `Covers`: every point below its own, declared
+    // or mounted, relative to its root.
+    let c1 = net.call(0, Source.Mount(root), &Request.covers(), 40, Lent.sink(100),
+                      Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    if not net.answered(c1) || st(&net, c1) != NsErr.Ok { return "the first Covers is answered" }
+    // "tmp" and "dev", each a length byte and the name.
+    if net.reply(c1).bytes[8] != 8 { return "the first Covers answers 8 bytes" }
+    if net.byte(c1, 0, 0) != 3 || net.byte(c1, 0, 1) != 0x74 || net.byte(c1, 0, 4) != 3 {
+        return "the names are laid out as length and bytes"
+    }
+    try! image.learn_covers(&chunk_of(&net, c1, 8), 8)
+    if image.covered.count() != 2 { return "two names are covered" }
+
+    // The image server's directory, and a Lookup of each name in it.
+    let dir = open_at(&var net, 1, &var image, &var fs, 9, "/", 0)
+    let l1 = net.call(1, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text("tmp"),
+                      Lent.absent())
+    let l2 = net.call(1, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text("dev"),
+                      Lent.absent())
+    let l3 = net.call(1, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text("etc"),
+                      Lent.absent())
+    let l4 = net.call(1, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text("nosuch"),
+                      Lent.absent())
+    serve(&var net, 1, &var image, &var fs)
+    if st(&net, l1) != NsErr.EXDEV || st(&net, l2) != NsErr.EXDEV {
+        return "a covered name's Lookup answers EXDEV"
+    }
+    if st(&net, l3) != NsErr.Ok { return "an uncovered name is found" }
+    if st(&net, l4) != NsErr.ENOENT { return "an absent name is absent" }
+    // Plain names only.
+    let n1 = net.call(1, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text("etc/x"),
+                      Lent.absent())
+    let n2 = net.call(1, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text(".."),
+                      Lent.absent())
+    let n3 = net.call(1, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text("."),
+                      Lent.absent())
+    let n4 = net.call(1, Source.Desc(dir), &Request.lookup(0, 0), 9, Lent.text(""),
+                      Lent.absent())
+    serve(&var net, 1, &var image, &var fs)
+    if st(&net, n1) != NsErr.EINVAL || st(&net, n2) != NsErr.EINVAL ||
+       st(&net, n3) != NsErr.EINVAL || st(&net, n4) != NsErr.EINVAL {
+        return "a name with a slash, `.`, `..` or nothing is not a plain name"
+    }
+    // The covered name below a directory: `/etc` has no covered child.
+    let sub = net.carried(l3)
+    let sdir = image.descs.slot_of(Conn(id: sub))
+    let l5 = net.call(1, Source.Desc(sdir), &Request.lookup(0, 0), 9, Lent.text("tmp"),
+                      Lent.absent())
+    serve(&var net, 1, &var image, &var fs)
+    if st(&net, l5) != NsErr.ENOENT { return "a covered name is covered only at its own place" }
+
+    // The second `Covers` is held, and answered with each mount made below.
+    let c2 = net.call(0, Source.Mount(tmp), &Request.covers(), 41, Lent.sink(100),
+                      Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    if not net.answered(c2) { return "the first Covers of /tmp is answered" }
+    let c3 = net.call(0, Source.Mount(tmp), &Request.covers(), 41, Lent.sink(100),
+                      Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    if net.answered(c3) { return "the second Covers is held" }
+    let c4 = net.call(0, Source.Mount(tmp), &Request.covers(), 41, Lent.sink(100),
+                      Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    if st(&net, c4) != NsErr.EBUSY { return "a third Covers while one is held is EBUSY" }
+    let deep = try! host.declare("/tmp/cache")
+    net.call_mount(0, Source.Mount(deep), 43, Link(id: 2))
+    serve(&var net, 0, &var host, &var none)
+    if not net.answered(c3) || st(&net, c3) != NsErr.Ok {
+        return "a mount made below answers the held Covers"
+    }
+    if net.byte(c3, 0, 0) != 5 || net.byte(c3, 0, 1) != 0x63 {
+        return "the answer is the name relative to the mounted root: cache"
+    }
+    // The held `Covers` of a mount whose holder is gone answers ENXIO.
+    let c5 = net.call(0, Source.Mount(dev), &Request.covers(), 42, Lent.sink(100), Lent.absent())
+    let c6 = net.call(0, Source.Mount(dev), &Request.covers(), 42, Lent.sink(100), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    host.mount_gone(&var net, dev)
+    if st(&net, c6) != NsErr.ENXIO { return "a held Covers of a dead mount answers ENXIO" }
+    // Room: the first Covers must fit its area, or it is refused whole.
+    let vr = try! host.declare("/var")
+    let vl = try! host.declare("/var/log")
+    let c7 = net.call(0, Source.Mount(vr), &Request.covers(), 44, Lent.sink(3), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    if st(&net, c7) != NsErr.E2BIG { return "a first Covers that does not fit is E2BIG" }
+    let c8 = net.call(0, Source.Mount(vr), &Request.covers(), 44, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    if st(&net, c8) != NsErr.Ok || net.byte(c8, 0, 0) != 3 { return "one that fits is answered" }
+    if net.violations != 0 { return "no area op outside what was lent" }
+
+    // `Covers` is the mounted server's request on its own mount handle: on a
+    // namespace connection it is refused.
+    let bad = net.call(1, Source.Ns, &Request.covers(), 9, Lent.sink(100), Lent.absent())
+    serve(&var net, 1, &var image, &var fs)
+    if st(&net, bad) != NsErr.EINVAL { return "Covers on a namespace connection is refused" }
+    ""
+}
+
+func st(net: &Net, e: Int) -> NsErr {
+    if not net.answered(e) {
+        print("unanswered request {e}")
+        return NsErr.EIO
+    }
+    net.status(e)
+}
+
+func main() {
+    let held = scenario()
+    check(held == "", "covers: {held}")
+}

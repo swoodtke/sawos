@@ -1,0 +1,45 @@
+// A write that arrives mid-read waits: the read's later pieces answer the
+// old bytes, and the write lands after.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_read_piece, send_write_piece,
+                       serve, sink_is}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func main() {
+    let held = write_waits_for_read()
+    check(held == "", "write_waits_for_read: {held}")
+}
+
+/// A write that arrives mid-read waits: the read's later pieces answer the
+/// old bytes, and the write lands after.
+func write_waits_for_read() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_filled("/f", 16384, 0x6F)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let w = open_at(&var net, 0, &var core, &var fs, 2, "/f", 1)
+
+    let ba = send_begin(&var net, 0, r, 100, 0, false, 16384)
+    let a1 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, a1) != 8192 { return "the read's first piece" }
+    // A write into the half the read has not reached.
+    let ww = net.call(0, Source.Desc(w), &Request.write_at(100, 9000), 200,
+                      Lent.filled(100, 0x4E), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(ww) { return "a write arriving mid-read waits" }
+    if fs.byte(f, 9000) != 0x6F { return "and has written nothing" }
+    let a2 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    if not sink_is(&net, a2, 8192, 0x6F) { return "the read's later pieces answer the old bytes" }
+    if count_of(&net, ba) != 16384 { return "the read ends" }
+    if not net.answered(ww) { return "the write is served when the read ends" }
+    if fs.byte(f, 9000) != 0x4E || fs.byte(f, 9099) != 0x4E { return "and lands after" }
+    if net.violations != 0 { return "no area op outside what was lent" }
+    ""
+}

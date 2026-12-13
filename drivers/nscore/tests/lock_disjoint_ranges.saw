@@ -1,0 +1,56 @@
+// Two readers of one description are given disjoint contiguous ranges: each
+// range is fixed at its `Begin`.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_read_piece, send_write_piece,
+                       serve, sink_is}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func main() {
+    let held = disjoint_ranges()
+    check(held == "", "disjoint_ranges: {held}")
+}
+
+/// Two readers of one description are given disjoint contiguous ranges: each
+/// range is fixed at its `Begin`.
+func disjoint_ranges() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "")
+    // A file of four 4 KiB runs, each its own byte.
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let wa = net.call(0, Source.Desc(w), &Request.write(4096), 1, Lent.filled(4096, 0x41),
+                      Lent.absent())
+    let wb = net.call(0, Source.Desc(w), &Request.write(4096), 1, Lent.filled(4096, 0x42),
+                      Lent.absent())
+    let wc = net.call(0, Source.Desc(w), &Request.write(4096), 1, Lent.filled(4096, 0x43),
+                      Lent.absent())
+    let wd = net.call(0, Source.Desc(w), &Request.write(4096), 1, Lent.filled(4096, 0x44),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let d = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+
+    let ba = send_begin(&var net, 0, d, 100, 0, false, 8192)
+    let bb = send_begin(&var net, 0, d, 200, 0, false, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    // Their pieces interleave.
+    let a1 = send_read_piece(&var net, 0, d, 100, 0, 4096)
+    let b1 = send_read_piece(&var net, 0, d, 200, 0, 4096)
+    let a2 = send_read_piece(&var net, 0, d, 100, 0, 4096)
+    let b2 = send_read_piece(&var net, 0, d, 200, 0, 4096)
+    serve(&var net, 0, &var core, &var fs)
+    if not sink_is(&net, a1, 4096, 0x41) || not sink_is(&net, a2, 4096, 0x42) {
+        return "the first reader has the first 8 KiB, contiguous"
+    }
+    if not sink_is(&net, b1, 4096, 0x43) || not sink_is(&net, b2, 4096, 0x44) {
+        return "the second reader has the next 8 KiB, contiguous"
+    }
+    if count_of(&net, ba) != 8192 || count_of(&net, bb) != 8192 { return "both end whole" }
+    if core.descs.items[d].offset != 16384 { return "the offset is past both ranges" }
+    if net.violations != 0 { return "no area op outside what was lent" }
+    ""
+}

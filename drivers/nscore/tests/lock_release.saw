@@ -1,0 +1,93 @@
+// What else a transfer does to the lock: the last piece releases its side,
+// `Image` takes neither side, and closing a description ends its transfers.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_read_piece, send_write_piece,
+                       serve, sink_is}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func main() {
+    released_at_the_last_piece()
+    image_is_never_held()
+    a_closed_description_releases()
+}
+
+/// A transfer releases its side at its last piece, and the queue behind is
+/// served at that piece.
+func released_at_the_last_piece() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_filled("/f", 16384, 0x6F)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let w = open_at(&var net, 0, &var core, &var fs, 2, "/f", 1)
+    let b = send_begin(&var net, 0, r, 100, 0, false, 16384)
+    let ww = net.call(0, Source.Desc(w), &Request.write_at(1, 0), 200, Lent.filled(1, 0x4E),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(ww), "the write waits")
+    let a1 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(ww) && core.locks.readers_running(core.descs.items[r].file) == 1,
+          "mid-transfer the side is held")
+    let a2 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(ww) && core.locks.readers_running(core.descs.items[r].file) == 0,
+          "the last piece releases it")
+}
+
+/// `Image` takes neither side: it is served while a read runs, and answers
+/// `ETXTBSY` while a write runs, never held.
+func image_is_never_held() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_filled("/f", 16384, 0x6F)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let w = open_at(&var net, 0, &var core, &var fs, 2, "/f", 1)
+    let i = open_at(&var net, 0, &var core, &var fs, 3, "/f", 0)
+
+    let br = send_begin(&var net, 0, r, 100, 0, false, 16384)
+    serve(&var net, 0, &var core, &var fs)
+    let during_read = net.call(0, Source.Desc(i), &Request.image(), 300, Lent.absent(),
+                               Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(during_read) && net.status(during_read) == NsErr.Ok,
+          "Image is served while a read runs")
+    // Let the read end, then start a write.
+    let a1 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    let a2 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    let bw = send_begin(&var net, 0, w, 200, 0, true, 16384)
+    serve(&var net, 0, &var core, &var fs)
+    let during_write = net.call(0, Source.Desc(i), &Request.image(), 300, Lent.absent(),
+                                Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(during_write) && net.status(during_write) == NsErr.ETXTBSY,
+          "Image answers ETXTBSY while a write runs, and is not held")
+}
+
+/// The last inlet of a description is gone mid-transfer: the transfer ends,
+/// its side is released and what was queued behind it runs.
+func a_closed_description_releases() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let r = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+    let b = send_begin(&var net, 0, w, 100, 0, true, 16384)
+    let p1 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    let q = net.call(0, Source.Desc(r), &Request.read_at(4, 0), 200, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(q), "the read waits")
+    core.desc_closed(&var net, &var fs, w)
+    check(net.answered(q) && net.byte(q, 0, 0) == 0x41, "closing the writer's description frees it")
+    check(core.descs.live(r) && not core.descs.live(w), "its slot is free")
+    check(fs.released == 0, "the file is still open through the reader")
+    core.desc_closed(&var net, &var fs, r)
+    check(fs.released == 1, "and released when the last description closes")
+}

@@ -1,0 +1,269 @@
+// A transfer longer than one request is `Begin` and pieces, named by the pid
+// the kernel stamps and the client's token. Two processes that share one
+// description each write 16 KiB at once, B's `Begin` and first piece arriving
+// between two of A's pieces, and each write lands whole and contiguous. A
+// piece that names no transfer, an ended one, or another process's token
+// answers EINVAL and moves nothing; a `Begin` that reuses a held key is
+// refused; a key is free again once its transfer ends.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_begin_at, send_read_piece,
+                       send_write_piece, serve, sink_is}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func st(net: &Net, e: Int) -> NsErr {
+    if not net.answered(e) {
+        return NsErr.EIO
+    }
+    net.status(e)
+}
+
+/// Two writers of one description, interleaved as the design's case has it.
+/// Answers the first thing that does not hold, or the empty string.
+func two_writers() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/shared", "")
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/shared", 1)
+    let a: UInt32 = 100
+    let b: UInt32 = 200
+
+    let begin_a = send_begin(&var net, 0, d, a, 0, true, 16384)
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(begin_a) { return "A's Begin is held open for the transfer" }
+    let a1 = send_write_piece(&var net, 0, d, a, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, a1) != 8192 { return "A's first piece is placed" }
+
+    // B's Begin and first piece arrive between two of A's pieces.
+    let begin_b = send_begin(&var net, 0, d, b, 0, true, 16384)
+    let b1 = send_write_piece(&var net, 0, d, b, 0, 8192, 0x42)
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(b1) { return "B's piece waits with its transfer" }
+    if net.answered(begin_b) { return "B's Begin is not answered yet" }
+    if fs.size_of(f) != 8192 { return "nothing of B's reached the file" }
+
+    let a2 = send_write_piece(&var net, 0, d, a, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, a2) != 8192 { return "A's second piece is placed" }
+    if count_of(&net, begin_a) != 16384 { return "A's Begin answers the count moved" }
+    if count_of(&net, b1) != 8192 { return "B's first piece ran when its transfer was admitted" }
+    let b2 = send_write_piece(&var net, 0, d, b, 0, 8192, 0x42)
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, b2) != 8192 || count_of(&net, begin_b) != 16384 { return "B's transfer ends" }
+
+    if fs.size_of(f) != 32768 { return "32 KiB were written" }
+    if not fs.all(f, 0, 16384, 0x41) { return "A's write landed whole and contiguous" }
+    if not fs.all(f, 16384, 16384, 0x42) { return "B's write landed whole and contiguous" }
+    if core.descs.items[d].offset != 32768 { return "the offset is after both" }
+    if net.violations != 0 { return "no area op outside what was lent" }
+    ""
+}
+
+func main() {
+    let held = two_writers()
+    check(held == "", "two writers: {held}")
+
+    refusals()
+    keys_and_reuse()
+    explicit_start()
+    reads_end_short()
+    a_short_write_ends()
+    a_piece_that_cannot_be_copied()
+}
+
+func refusals() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "")
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/f", 2)
+
+    // A piece of a transfer never begun.
+    let p0 = send_write_piece(&var net, 0, d, 100, 0, 100, 0x31)
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, p0) == NsErr.EINVAL, "a piece naming no transfer is EINVAL")
+    check(fs.writes == 0 && core.descs.items[d].offset == 0, "and moves nothing")
+
+    let begin = send_begin(&var net, 0, d, 100, 0, true, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    // Another process's token: the key is (pid, token), and C holds none.
+    let pc = send_write_piece(&var net, 0, d, 300, 0, 100, 0x32)
+    // The right process, a token it did not begin.
+    let pt = send_write_piece(&var net, 0, d, 100, 1, 100, 0x33)
+    // A read piece for a write transfer.
+    let pr = send_read_piece(&var net, 0, d, 100, 0, 100)
+    // A piece longer than a request moves, and one past the total.
+    let pl = send_write_piece(&var net, 0, d, 100, 0, 8192 + 1, 0x34)
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, pc) == NsErr.EINVAL, "another process's token is EINVAL")
+    check(st(&net, pt) == NsErr.EINVAL, "a token the process never began is EINVAL")
+    check(st(&net, pr) == NsErr.EINVAL, "a read piece of a write transfer is EINVAL")
+    check(st(&net, pl) == NsErr.EINVAL, "a piece over 8 KiB is EINVAL")
+    check(fs.writes == 0 && fs.size_of(f) == 0, "none of them moved a byte")
+
+    // The transfer is whole: it ends at its last piece, and the key is
+    // refused afterwards.
+    let p1 = send_write_piece(&var net, 0, d, 100, 0, 8192, 0x35)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, p1) == 8192 && count_of(&net, begin) == 8192, "the transfer ends")
+    let late = send_write_piece(&var net, 0, d, 100, 0, 100, 0x36)
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, late) == NsErr.EINVAL, "a piece of an ended transfer is EINVAL")
+    check(fs.size_of(f) == 8192 && fs.all(f, 0, 8192, 0x35), "and moved nothing")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func keys_and_reuse() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_file("/f", "")
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/f", 2)
+
+    let b1 = send_begin(&var net, 0, d, 100, 0, true, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    // A Begin reusing a key that is held open.
+    let dup = send_begin(&var net, 0, d, 100, 0, false, 100)
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, dup) == NsErr.EINVAL, "a Begin with a held key is EINVAL")
+    // The same process with another token is a second transfer, queued behind
+    // the first on the same file, and the same key queued is refused too.
+    let b2 = send_begin(&var net, 0, d, 100, 1, true, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(b2), "a second token is a second transfer: held")
+    let dup2 = send_begin(&var net, 0, d, 100, 1, true, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, dup2) == NsErr.EINVAL, "a key that is queued is held too")
+    // Another process may use the same token.
+    let b3 = send_begin(&var net, 0, d, 200, 0, true, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(b3), "another process's token 0 is its own key")
+
+    // End the first: the second, then the third, are admitted in turn.
+    let p1 = send_write_piece(&var net, 0, d, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, b1) == 8192, "the first ends")
+    check(core.locks.xfers_of(d) == 2, "two transfers remain")
+    // The key (100, 0) is free again the moment its transfer ended.
+    let again = send_begin(&var net, 0, d, 100, 0, true, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(again) || st(&net, again) == NsErr.Ok,
+          "a key is free again after its transfer ends")
+    check(st(&net, again) != NsErr.EINVAL, "and is not refused as held")
+    check(core.locks.xfers_of(d) == 3, "queued behind the others")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func explicit_start() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "")
+    fs.add_filled("/g", 20000, 0x47)
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/f", 2)
+
+    // pwrite of 8 KiB at 100: placed there, no shared offset moves.
+    let b = send_begin_at(&var net, 0, d, 100, 3, true, 8192, 100)
+    serve(&var net, 0, &var core, &var fs)
+    let p = send_write_piece(&var net, 0, d, 100, 3, 8192, 0x50)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, b) == 8192 && fs.all(f, 100, 8192, 0x50), "a pwrite transfer")
+    check(fs.size_of(f) == 8292 && core.descs.items[d].offset == 0, "the shared offset stayed")
+
+    // pread of 16384 at 3000: range [3000, 19384), whole.
+    var core2 = NsCore.new(false)
+    let g = open_at(&var net, 1, &var core2, &var fs, 1, "/g", 0)
+    let rb = send_begin_at(&var net, 1, g, 100, 0, false, 16384, 3000)
+    serve(&var net, 1, &var core2, &var fs)
+    let r1 = send_read_piece(&var net, 1, g, 100, 0, 8192)
+    let r2 = send_read_piece(&var net, 1, g, 100, 0, 8192)
+    serve(&var net, 1, &var core2, &var fs)
+    check(count_of(&net, r1) == 8192 && count_of(&net, r2) == 8192 &&
+          count_of(&net, rb) == 16384, "a pread transfer")
+    check(core2.descs.items[g].offset == 0, "no shared offset moved")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func reads_end_short() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_filled("/r", 10000, 0x52)
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/r", 0)
+    let b = send_begin(&var net, 0, d, 100, 0, false, 16384)
+    serve(&var net, 0, &var core, &var fs)
+    check(core.descs.items[d].offset == 10000, "the offset moves past the range at once")
+    let r1 = send_read_piece(&var net, 0, d, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, r1) == 8192 && sink_is(&net, r1, 8192, 0x52), "the first piece")
+    check(not net.answered(b), "Begin stays open")
+    let r2 = send_read_piece(&var net, 0, d, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, r2) == 1808 && sink_is(&net, r2, 1808, 0x52), "a short piece")
+    check(count_of(&net, b) == 10000, "a short piece ends the transfer, with the count moved")
+    check(core.locks.xfers_of(d) == 0 && core.locks.readers_running(core.descs.items[d].file) == 0,
+          "and releases its side")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func a_short_write_ends() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/full", "")
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/full", 1)
+    let b = send_begin(&var net, 0, d, 100, 0, true, 40960)
+    serve(&var net, 0, &var core, &var fs)
+    // A reader queued behind the write.
+    let rd = open_at(&var net, 0, &var core, &var fs, 2, "/full", 0)
+    let q = net.call(0, Source.Desc(rd), &Request.read(10), 2, Lent.sink(10), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(q), "a read waits for the write")
+    var i = 0
+    var last = 0
+    while i < 5 {
+        last = send_write_piece(&var net, 0, d, 100, 0, 8192, 0x5A)
+        serve(&var net, 0, &var core, &var fs)
+        i = i + 1
+    }
+    check(count_of(&net, last) == 4096, "the fifth piece answers short: the file system is full")
+    check(count_of(&net, b) == 36864, "and ends the transfer with the count moved")
+    check(core.descs.items[d].offset == 36864, "the offset is what was placed")
+    check(net.answered(q) && count_of(&net, q) == 10, "the queued read is served at the release")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func a_piece_that_cannot_be_copied() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "")
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let b = send_begin(&var net, 0, d, 100, 0, true, 16384)
+    serve(&var net, 0, &var core, &var fs)
+    let p1 = send_write_piece(&var net, 0, d, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    // A piece whose memory is gone: the request is dropped, the transfer's
+    // state is whole.
+    let before = fs.writes
+    var bad = Lent.filled(4096, 0x42)
+    bad.broken = true
+    let p2 = net.call(0, Source.Desc(d), &Request.write_piece(8192, 0), 101, bad,
+                      Lent.filled(4096, 0x42))
+    serve(&var net, 0, &var core, &var fs)
+    // That was pid 101's piece, with no transfer: refused before any copy.
+    check(st(&net, p2) == NsErr.EINVAL && fs.writes == before, "another process's piece")
+    // The transfer's own client, with memory that breaks.
+    let p3 = net.call(0, Source.Desc(d), &Request.write_piece(8192, 0), 100, bad,
+                      Lent.filled(4096, 0x42))
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, p3) == NsErr.EIO && fs.writes == before, "a piece from broken memory is dropped")
+    check(not net.answered(b) && core.locks.xfers_of(d) == 1, "the transfer stands")
+    check(core.locks.xfers[core.locks.find_xfer(d, 100, 0)].placed == 8192,
+          "and has placed what it had")
+    check(net.client_ended(100), "its client is ended")
+}

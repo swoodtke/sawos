@@ -1,0 +1,194 @@
+//! A path, as a server reads it: the bytes from the forwarded offset on,
+//! checked canonical, and split into components.
+//!
+//! A `Path` is the part of a request's path that is this server's to resolve,
+//! relative to its root: the root itself is the empty path, and anything else
+//! is `/` and a component, repeated. The check holds every path a server
+//! accepts to that shape, so no server depends on the backend's lexical
+//! resolution and none can be walked above its root by a client that writes
+//! its own requests:
+//!
+//!   - a path of no bytes, past the first server, is the root: the chain
+//!     consumed all of it;
+//!   - `/` alone is the root, but only as the whole of a path nothing was
+//!     consumed from: after a prefix it is a trailing slash;
+//!   - otherwise it begins with `/`, and every component is non-empty, is not
+//!     `.` or `..`, and is at most `NAME_MAX` bytes, with no `/` after the
+//!     last.
+//!
+//! A refused shape is `EINVAL`, a component too long `ENAMETOOLONG`.
+
+import nsproto.{NAME_MAX, NsErr, PATH_MAX}
+
+/// A canonical path relative to a server's root.
+public struct Path {
+    public bytes: [UInt8; PATH_MAX],
+    public len: Int,
+}
+
+static SLASH: UInt8 = 0x2F
+static DOT: UInt8 = 0x2E
+
+extension Path {
+    /// The root.
+    public static func root() -> Path { Path(bytes: [0; PATH_MAX], len: 0) }
+
+    /// The path of `text`, which the caller knows is canonical (a test's).
+    public static func of(text: String) -> Path {
+        var p = Path.root()
+        var i = 0
+        while i < text.len() {
+            p.bytes[i] = text.byte_at(i)
+            i = i + 1
+        }
+        p.len = text.len()
+        p
+    }
+
+    /// Reads `len` bytes of `bytes` as a path, `skipped` being how many bytes
+    /// of the client's path the chain consumed before this server. A refused
+    /// shape answers the status for it.
+    public static func canonical(bytes: &[UInt8; PATH_MAX], len: Int, skipped: Bool) -> Result<Path, NsErr> {
+        if len > PATH_MAX { return NsErr.ENAMETOOLONG }
+        var p = Path.root()
+        if len == 0 {
+            if skipped { return p }
+            return NsErr.EINVAL
+        }
+        if bytes[0] != SLASH { return NsErr.EINVAL }
+        if len == 1 {
+            if skipped { return NsErr.EINVAL }
+            return p
+        }
+        if bytes[len - 1] == SLASH { return NsErr.EINVAL }
+        var start = 1
+        var i = 1
+        while i <= len {
+            if i == len || bytes[i] == SLASH {
+                let n = i - start
+                if n == 0 { return NsErr.EINVAL }
+                if n > NAME_MAX { return NsErr.ENAMETOOLONG }
+                let dot = bytes[start] == DOT
+                let dots = n == 1 && dot
+                let dotdot = n == 2 && dot && bytes[start + 1] == DOT
+                if dots || dotdot {
+                    return NsErr.EINVAL
+                }
+                start = i + 1
+            }
+            i = i + 1
+        }
+        var j = 0
+        while j < len {
+            p.bytes[j] = bytes[j]
+            j = j + 1
+        }
+        p.len = len
+        return p
+    }
+
+    public func is_root(&self) -> Bool { self.len == 0 }
+
+    /// How many components the path has.
+    public func count(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.len {
+            if self.bytes[i] == SLASH { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// Where component `k` begins and how long it is. `k` is below `count`.
+    public func component(&self, k: Int) -> Span {
+        var seen = 0
+        var i = 0
+        while i < self.len {
+            if self.bytes[i] == SLASH {
+                if seen == k {
+                    var j = i + 1
+                    while j < self.len && self.bytes[j] != SLASH { j = j + 1 }
+                    return Span(start: i + 1, len: j - i - 1)
+                }
+                seen = seen + 1
+            }
+            i = i + 1
+        }
+        Span(start: self.len, len: 0)
+    }
+
+    /// Whether the component named by `span` is `name`.
+    public func component_is(&self, span: Span, name: String) -> Bool {
+        if span.len != name.len() { return false }
+        var i = 0
+        while i < span.len {
+            if self.bytes[span.start + i] != name.byte_at(i) { return false }
+            i = i + 1
+        }
+        true
+    }
+
+    /// Whether `other` is the same path.
+    public func same(&self, other: &Path) -> Bool {
+        if self.len != other.len { return false }
+        var i = 0
+        while i < self.len {
+            if self.bytes[i] != other.bytes[i] { return false }
+            i = i + 1
+        }
+        true
+    }
+
+    /// Whether the path is `text`.
+    public func is_text(&self, text: String) -> Bool {
+        if self.len != text.len() { return false }
+        var i = 0
+        while i < self.len {
+            if self.bytes[i] != text.byte_at(i) { return false }
+            i = i + 1
+        }
+        true
+    }
+
+    /// The path with its first `n` bytes taken off, which end on a component
+    /// boundary: `/dev/null` less 4 is `/null`, and `/dev` less 4 is the
+    /// root.
+    public func after(&self, n: Int) -> Path {
+        var p = Path.root()
+        var i = n
+        while i < self.len {
+            p.bytes[i - n] = self.bytes[i]
+            i = i + 1
+        }
+        p.len = self.len - n
+        p
+    }
+
+    /// This path and `name` as one component more.
+    public func child(&self, name: &Path, from: Int, n: Int) -> Path {
+        var p = Path.root()
+        var i = 0
+        while i < self.len {
+            p.bytes[i] = self.bytes[i]
+            i = i + 1
+        }
+        p.bytes[self.len] = SLASH
+        var j = 0
+        while j < n {
+            p.bytes[self.len + 1 + j] = name.bytes[from + j]
+            j = j + 1
+        }
+        p.len = self.len + 1 + n
+        p
+    }
+}
+
+/// A run of a path's bytes.
+public struct Span {
+    public start: Int,
+    public len: Int,
+}
+
+@synthesize
+extension Span: Equatable {}

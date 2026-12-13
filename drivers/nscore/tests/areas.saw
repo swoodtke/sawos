@@ -1,0 +1,213 @@
+// The area copies' two outcomes of a bad area, as the kernel decides them.
+// A client whose lent memory is broken, or whose claim is dropped, makes the
+// server's copy answer `Gone`: the request is dropped, the server's state is
+// whole (no offset moved, no byte written, no connection made) and the answer
+// is `EIO`, to a client that never reads it. A server op outside what was
+// lent is the server's own fault, which the fake counts, and every other test
+// holds to zero.
+
+import nscore.{AreaDir, Chunk, Conn, NsCore, Ob, Port, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, serve}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Reply, Request}
+
+func st(net: &Net, e: Int) -> NsErr {
+    if not net.answered(e) {
+        print("unanswered request {e}")
+        return NsErr.EIO
+    }
+    net.status(e)
+}
+
+func main() {
+    a_path_that_cannot_be_read()
+    a_read_that_cannot_land()
+    a_write_that_cannot_be_read()
+    a_lookup_and_a_readdir()
+    ops_outside_what_was_lent()
+}
+
+func a_path_that_cannot_be_read() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_file("/hello", "hi")
+
+    net.end_client(5)
+    let e = net.call(0, Source.Ns, &Request.open(0, 0), 5, Lent.text("/hello"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, e) == NsErr.EIO, "a request of an ended client is dropped")
+    check(core.dropped == 1 && core.refused == 0, "dropped, not refused")
+    check(net.conns_made == 0 && core.descs.count() == 0, "no connection was made for it")
+    check(fs.path_ops == 0, "the tree was not reached")
+
+    // Broken memory under the path: the copy finds it, and ends the client.
+    var path = Lent.text("/hello")
+    path.broken = true
+    let e2 = net.call(0, Source.Ns, &Request.open(0, 0), 6, path, Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, e2) == NsErr.EIO && net.client_ended(6), "broken memory ends the client")
+    // Every later request of that client is dropped too, and others' are not.
+    let e3 = net.call(0, Source.Ns, &Request.open(0, 0), 6, Lent.text("/hello"), Lent.absent())
+    let e4 = net.call(0, Source.Ns, &Request.open(0, 0), 7, Lent.text("/hello"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, e3) == NsErr.EIO && st(&net, e4) == NsErr.Ok, "only the client that broke")
+    check(core.dropped == 3 && core.descs.count() == 1, "three dropped, one description")
+
+    // A claim dropped before the server read the path.
+    let e5 = net.call(0, Source.Ns, &Request.stat(0), 8, Lent.text("/hello"), Lent.absent())
+    net.drop_claim(e5)
+    let before = fs.path_ops
+    serve(&var net, 0, &var core, &var fs)
+    check(core.dropped == 4 && fs.path_ops == before, "an abandoned request is dropped")
+
+    // A path forwarded: the far server's copy finds the same.
+    var far = NsCore.new(false)
+    var p2 = Lent.text("/a/hello")
+    p2.broken = true
+    let e6 = net.call_forwarded(1, &Request.stat(0).skipping(2), 9, p2, Lent.absent())
+    serve(&var net, 1, &var far, &var fs)
+    check(st(&net, e6) == NsErr.EIO && far.dropped == 1, "a forwarded request is dropped the same")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func a_read_that_cannot_land() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_file("/hello", "hello world")
+    let d = open_at(&var net, 0, &var core, &var fs, 9, "/hello", 0)
+
+    var sink = Lent.sink(5)
+    sink.broken = true
+    let r1 = net.call(0, Source.Desc(d), &Request.read(5), 18, sink, Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, r1) == NsErr.EIO, "a read into broken memory is dropped")
+    check(core.descs.items[d].offset == 0, "the description's offset did not move")
+
+    // Another client reads the same description: the bytes are still there.
+    let r2 = net.call(0, Source.Desc(d), &Request.read(5), 10, Lent.sink(5), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, r2) == NsErr.Ok && net.byte(r2, 0, 0) == 0x68, "the next reader gets the start")
+
+    // The first of two areas is good and the second broken: nothing commits.
+    var second = Lent.sink(4096)
+    second.broken = true
+    let r3 = net.call(0, Source.Desc(d), &Request.read(8), 11, Lent.sink(4), second)
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, r3) == NsErr.EIO && core.descs.items[d].offset == 5,
+          "one area copied and the other not: the offset still did not move")
+
+    // A pread's offset is the client's own: nothing to keep whole.
+    var s4 = Lent.sink(5)
+    s4.broken = true
+    let r4 = net.call(0, Source.Desc(d), &Request.read_at(5, 0), 12, s4, Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, r4) == NsErr.EIO && core.descs.items[d].offset == 5, "a pread too")
+    check(core.dropped == 3, "three dropped")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func a_write_that_cannot_be_read() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "0123456789")
+    let d = open_at(&var net, 0, &var core, &var fs, 9, "/f", 2)
+
+    var src = Lent.text("abcd")
+    src.broken = true
+    let w1 = net.call(0, Source.Desc(d), &Request.write(4), 12, src, Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, w1) == NsErr.EIO, "a write from broken memory is dropped")
+    check(fs.writes == 0 && fs.byte(f, 0) == 0x30 && fs.size_of(f) == 10,
+          "no byte reached the file")
+    check(core.descs.items[d].offset == 0, "the offset did not move")
+
+    // The same with the second area broken, after the first was copied in.
+    var second = Lent.text("efgh")
+    second.broken = true
+    let w2 = net.call(0, Source.Desc(d), &Request.write(8), 13, Lent.text("abcd"), second)
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, w2) == NsErr.EIO && fs.writes == 0 && core.descs.items[d].offset == 0,
+          "a gather that fails half way commits nothing")
+
+    // An O_APPEND write dropped finds the file as it was.
+    let a = open_at(&var net, 0, &var core, &var fs, 9, "/f", 0x401)
+    var s3 = Lent.text("zz")
+    s3.broken = true
+    let w3 = net.call(0, Source.Desc(a), &Request.write(2), 14, s3, Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, w3) == NsErr.EIO && fs.size_of(f) == 10, "an append dropped appends nothing")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func a_lookup_and_a_readdir() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_dir("/dir")
+    fs.add_file("/dir/x", "")
+    fs.add_file("/y", "")
+    let d = open_at(&var net, 0, &var core, &var fs, 9, "/", 0)
+
+    var name = Lent.text("y")
+    name.broken = true
+    let made = net.conns_made
+    let l1 = net.call(0, Source.Desc(d), &Request.lookup(0, 0), 15, name, Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, l1) == NsErr.EIO && net.conns_made == made && core.descs.count() == 1,
+          "a Lookup whose name cannot be read makes no connection")
+
+    var sink = Lent.sink(64)
+    sink.broken = true
+    let r1 = net.call(0, Source.Desc(d), &Request.readdir(0, 64), 16, sink, Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, r1) == NsErr.EIO, "a Readdir into broken memory is dropped")
+    // Asked again with the same cookie, it gives the same entries: the cookie
+    // is the client's, and nothing advanced.
+    let r2 = net.call(0, Source.Desc(d), &Request.readdir(0, 64), 17, Lent.sink(64), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, r2) == NsErr.Ok && net.byte(r2, 0, 1) == 3, "the first entry is still first")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// The fake's side of the other outcome: every server op outside what was
+/// lent is counted, and a test that holds `violations` to zero fails on it.
+func ops_outside_what_was_lent() {
+    var net = Net.new()
+    let e = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/abc"), Lent.sink(8))
+    let ob = Ob(id: e)
+    var chunk = Chunk.empty()
+    check(net.violations == 0, "nothing yet")
+
+    // What was lent: a Read area of 4 bytes at 0, a Write area of 8 at 1.
+    check(net.read_area(ob, 0, 0, 4, &var chunk).is_ok(), "the whole Read area")
+    check(net.read_area(ob, 0, 2, 2, &var chunk).is_ok(), "a range inside it")
+    check(net.write_area(ob, 1, 0, 8, &chunk).is_ok(), "the whole Write area")
+    check(net.read_area(ob, 0, 4, 0, &var chunk).is_ok(), "no bytes at the end")
+    check(net.violations == 0, "all of it inside what was lent")
+
+    check(net.read_area(ob, 0, 0, 5, &var chunk).is_err(), "a range past the area")
+    check(net.violations == 1, "is counted")
+    check(net.read_area(ob, 0, 5, 0, &var chunk).is_err() && net.violations == 2,
+          "an offset past the area")
+    check(net.write_area(ob, 0, 0, 1, &chunk).is_err() && net.violations == 3,
+          "a write into an area lent to read")
+    check(net.read_area(ob, 1, 0, 1, &var chunk).is_err() && net.violations == 4,
+          "a read of an area lent to write")
+    check(net.read_area(ob, 2, 0, 0, &var chunk).is_err() && net.violations == 5,
+          "an area that was never lent")
+    check(net.write_area(ob, 1, 7, 2, &chunk).is_err() && net.violations == 6,
+          "a write that runs past its area")
+    check(net.area_len(ob, 0, AreaDir.Write).is_ok() && net.violations == 6,
+          "the op of no bytes asks what was lent and never faults")
+    check((try! net.area_len(ob, 0, AreaDir.Read)) == 4 &&
+          (try! net.area_len(ob, 0, AreaDir.Write)) == 0 &&
+          (try! net.area_len(ob, 1, AreaDir.Write)) == 8, "and answers 0 for the other direction")
+    // After the reply nothing may be copied.
+    net.reply(ob, &Reply.status(NsErr.Ok))
+    check(net.read_area(ob, 0, 0, 1, &var chunk).is_err() && net.violations == 7,
+          "an op after the reply")
+}

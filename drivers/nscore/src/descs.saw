@@ -1,0 +1,114 @@
+//! The open file descriptions a server keeps.
+//!
+//! An `Open` makes a connection per description:
+//! its inlet goes to the client in the reply, and the server keeps its
+//! outlet, with one attachment on the server's Waiter that reports the peer
+//! gone. A description holds the file it names, its kind as the server
+//! reported it, the access it was opened for, the status flags, the offset
+//! and, for a directory, its path relative to the server's root, which the
+//! covered-name check of a `Lookup` needs.
+//!
+//! The slot is the number the driver gives the core to say which description
+//! a request arrived on, and which one closed.
+
+import nscore.mounts.{Point}
+import nscore.port.{Conn}
+import nscore.tree.{FileId}
+import nsproto.{FileKind, NsErr}
+
+/// How many descriptions a server keeps.
+public static MAX_DESCS: Int = 32
+
+/// `open` flags: the access mode is the low two bits, as on Linux.
+public static O_ACCMODE: UInt32 = 3
+public static O_WRONLY: UInt32 = 1
+public static O_RDWR: UInt32 = 2
+public static O_TRUNC: UInt32 = 0x200
+public static O_APPEND: UInt32 = 0x400
+public static O_NONBLOCK: UInt32 = 0x800
+
+public struct Desc {
+    public used: Bool,
+    public conn: Conn,
+    public file: FileId,
+    public kind: FileKind,
+    public readable: Bool,
+    public writable: Bool,
+    public append: Bool,
+    public nonblock: Bool,
+    public offset: UInt64,
+    /// A directory's path relative to the server's root.
+    public dir: Point,
+}
+
+public struct Descs {
+    public items: [Desc; MAX_DESCS],
+}
+
+extension Descs {
+    public static func empty() -> Descs {
+        let blank = Desc(used: false, conn: Conn(id: -1), file: FileId(id: 0),
+                         kind: FileKind.Regular, readable: false, writable: false,
+                         append: false, nonblock: false, offset: 0, dir: Point.of(""))
+        Descs(items: [blank; MAX_DESCS])
+    }
+
+    /// Takes a slot for a description of `file`, opened with `flags`.
+    public func alloc(&var self, conn: Conn, file: FileId, kind: FileKind, flags: UInt32,
+                      dir: Point) -> Result<Int, NsErr> {
+        var i = 0
+        while i < MAX_DESCS {
+            if not self.items[i].used {
+                let acc = flags & O_ACCMODE
+                self.items[i].used = true
+                self.items[i].conn = conn
+                self.items[i].file = file
+                self.items[i].kind = kind
+                self.items[i].readable = acc != O_WRONLY
+                self.items[i].writable = acc == O_WRONLY || acc == O_RDWR
+                self.items[i].append = (flags & O_APPEND) != 0
+                self.items[i].nonblock = (flags & O_NONBLOCK) != 0
+                self.items[i].offset = 0
+                self.items[i].dir = dir
+                return i
+            }
+            i = i + 1
+        }
+        return NsErr.EMFILE
+    }
+
+    /// The slot of the description whose connection is `conn`, or -1.
+    public func slot_of(&self, conn: Conn) -> Int {
+        var i = 0
+        while i < MAX_DESCS {
+            if self.items[i].used && self.items[i].conn == conn { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    public func live(&self, slot: Int) -> Bool {
+        slot >= 0 && slot < MAX_DESCS && self.items[slot].used
+    }
+
+    /// How many descriptions name `file`.
+    public func of_file(&self, file: FileId) -> Int {
+        var n = 0
+        var i = 0
+        while i < MAX_DESCS {
+            if self.items[i].used && self.items[i].file == file { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    public func count(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < MAX_DESCS {
+            if self.items[i].used { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+}

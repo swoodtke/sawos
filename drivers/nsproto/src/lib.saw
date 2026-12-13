@@ -1,0 +1,857 @@
+//! The namespace protocol: what a client and a namespace server, or two
+//! namespace servers, say to each other.
+//!
+//! A request is one message (the kernel's 128-byte body): an eight-byte head,
+//! the op's words, then inline bytes. A reply's byte 0 is a status, 0 or an
+//! errno, then the op's answer. Integers are little-endian.
+//!
+//! ```text
+//! head   0  op
+//!        1  flags: FLAG_OFFSET, FLAG_TOKEN, FLAG_INLINE, FLAG_WRITE
+//!        2  token: the transfer a piece or a `Begin` names
+//!        3  inline_len: the inline bytes (FLAG_INLINE)
+//!        4  skip u32: the bytes of the path the chain has consumed
+//! words  8  a u64     16  b u64     24  c u64     32  d u64
+//! inline at 40 for a path op, at 24 for any other op
+//! ```
+//!
+//! # Path ops
+//!
+//! Sent to a server's namespace connection, the path relative to that
+//! server's root riding as area 0 (a second path as area 1) of the request,
+//! read from byte `skip` on. A forwarder that rewrites a path instead sends it
+//! inline (`FLAG_INLINE`), and `skip` is then 0.
+//!
+//! ```text
+//! op        words                              answers
+//! Open      a flags, b mode                    kind, size; the connection
+//! Stat      a flags                            the stat record
+//! Mkdir     a mode                             status
+//! Unlink    a flags (AT_REMOVEDIR)             status
+//! Access    a mode                             status
+//! Chmod     a mode                             status
+//! Utimens   a atime sec, b atime nsec,         status
+//!           c mtime sec, d mtime nsec
+//! Rename    - (two paths: areas 0 and 1)       status; EXDEV across mounts
+//! Link      - (two paths: areas 0 and 1)       status; EXDEV across mounts
+//! Statfs    -                                  the counts
+//! ```
+//!
+//! # Description ops
+//!
+//! Sent on the connection an `Open` made, one per open file description.
+//!
+//! ```text
+//! op        words                              answers
+//! Lookup    a flags, b mode; name: area 0      as Open, in this directory
+//! Read      a len, b offset (FLAG_OFFSET),     the count, the bytes in the
+//!           token (FLAG_TOKEN); Write areas    areas or inline
+//! Write     a len, b offset (FLAG_OFFSET),     the count
+//!           token (FLAG_TOKEN); Read areas
+//!           or inline bytes
+//! Begin     a total, b start (FLAG_OFFSET),    held to the transfer's end:
+//!           token, FLAG_WRITE for a write      the count moved
+//! Seek      a offset, b whence                 the new offset
+//! Fstat     -                                  the stat record
+//! Readdir   a cookie, b len; Write areas       the count, the next cookie
+//! Truncate  a len                              status
+//! SetFlags  a flags (O_APPEND, O_NONBLOCK)     status
+//! Ioctl     a command; inline argument         inline result
+//! Poll      a events                           held until ready
+//! Image     -                                  a memory holding the file
+//! ```
+//!
+//! # Mount handle ops
+//!
+//! ```text
+//! op        words                              answers
+//! Mount     the mounted server's inlet,        status
+//!           carried
+//! Covers    one Write area                     the names mounted over it
+//! Unmount   reserved
+//! ```
+//!
+//! # Replies
+//!
+//! Byte 0 is the status. A reply that is not `Ok` is the status alone. The
+//! builders (`Reply`) lay out each answer, and a reader decodes it.
+
+/// The bytes of a message body: the kernel's `PIPE_BODY_BYTES`.
+public static BODY_BYTES: Int = 128
+
+/// How many areas a request lends: the kernel's `PIPE_MSG_AREAS`.
+public static AREAS: Int = 2
+
+/// The most bytes of one area: the kernel's `PIPE_AREA_LEN_MAX`.
+public static AREA_BYTES: Int = 4096
+
+/// The most bytes of a path.
+public static PATH_MAX: Int = 4096
+
+/// The most bytes of a plain name, and of a mount point.
+public static NAME_MAX: Int = 255
+
+/// The head's bytes, and where the words begin.
+public static HEAD_BYTES: Int = 8
+
+/// Where inline bytes sit: after a path op's words, and after any other op's.
+public static INLINE_PATH_AT: Int = 40
+public static INLINE_DATA_AT: Int = 24
+
+/// The most inline bytes of a path op and of any other.
+public static MAX_INLINE_PATH: Int = BODY_BYTES - INLINE_PATH_AT
+public static MAX_INLINE_DATA: Int = BODY_BYTES - INLINE_DATA_AT
+
+/// Where a reply's inline data sits, and how many bytes fit.
+public static REPLY_INLINE_AT: Int = 8
+public static MAX_REPLY_INLINE: Int = BODY_BYTES - REPLY_INLINE_AT
+
+/// The most bytes a request moves through its areas: two of `AREA_BYTES`.
+public static PIECE_BYTES: Int = 8192
+
+/// The flags byte.
+public static FLAG_OFFSET: UInt8 = 1
+public static FLAG_TOKEN: UInt8 = 2
+public static FLAG_INLINE: UInt8 = 4
+public static FLAG_WRITE: UInt8 = 8
+static FLAG_KNOWN: UInt8 = 15
+
+/// The op byte. Raw-backed because it crosses a wire: each value is stated.
+public enum NsOp: UInt8 {
+    case Open = 1,
+    case Stat = 2,
+    case Mkdir = 3,
+    case Unlink = 4,
+    case Access = 5,
+    case Chmod = 6,
+    case Utimens = 7,
+    case Rename = 8,
+    case Link = 9,
+    case Statfs = 10,
+    case Lookup = 16,
+    case Read = 17,
+    case Write = 18,
+    case Begin = 19,
+    case Seek = 20,
+    case Fstat = 21,
+    case Readdir = 22,
+    case Truncate = 23,
+    case SetFlags = 24,
+    case Ioctl = 25,
+    case Poll = 26,
+    case Image = 27,
+    case Mount = 32,
+    case Covers = 33,
+    case Unmount = 34,
+}
+
+@synthesize
+extension NsOp: Equatable {}
+
+/// Which connection an op belongs on.
+public enum OpClass {
+    /// A server's namespace connection.
+    case Path,
+    /// An open file description's connection.
+    case Desc,
+    /// A mount handle.
+    case Mount,
+}
+
+@synthesize
+extension OpClass: Equatable {}
+
+extension NsOp {
+    /// The kind of connection this op is sent on.
+    public func class(&self) -> OpClass {
+        match self {
+            case Open -> OpClass.Path,
+            case Stat -> OpClass.Path,
+            case Mkdir -> OpClass.Path,
+            case Unlink -> OpClass.Path,
+            case Access -> OpClass.Path,
+            case Chmod -> OpClass.Path,
+            case Utimens -> OpClass.Path,
+            case Rename -> OpClass.Path,
+            case Link -> OpClass.Path,
+            case Statfs -> OpClass.Path,
+            case Lookup -> OpClass.Desc,
+            case Read -> OpClass.Desc,
+            case Write -> OpClass.Desc,
+            case Begin -> OpClass.Desc,
+            case Seek -> OpClass.Desc,
+            case Fstat -> OpClass.Desc,
+            case Readdir -> OpClass.Desc,
+            case Truncate -> OpClass.Desc,
+            case SetFlags -> OpClass.Desc,
+            case Ioctl -> OpClass.Desc,
+            case Poll -> OpClass.Desc,
+            case Image -> OpClass.Desc,
+            case Mount -> OpClass.Mount,
+            case Covers -> OpClass.Mount,
+            case Unmount -> OpClass.Mount,
+        }
+    }
+
+    /// How many of the four words the op carries.
+    public func words(&self) -> Int {
+        match self {
+            case Open -> 2,
+            case Stat -> 1,
+            case Mkdir -> 1,
+            case Unlink -> 1,
+            case Access -> 1,
+            case Chmod -> 1,
+            case Utimens -> 4,
+            case Rename -> 0,
+            case Link -> 0,
+            case Statfs -> 0,
+            case Lookup -> 2,
+            case Read -> 2,
+            case Write -> 2,
+            case Begin -> 2,
+            case Seek -> 2,
+            case Fstat -> 0,
+            case Readdir -> 2,
+            case Truncate -> 1,
+            case SetFlags -> 1,
+            case Ioctl -> 1,
+            case Poll -> 1,
+            case Image -> 0,
+            case Mount -> 0,
+            case Covers -> 0,
+            case Unmount -> 0,
+        }
+    }
+
+    /// Where inline bytes sit for this op.
+    public func inline_at(&self) -> Int {
+        if self.class() == OpClass.Path { INLINE_PATH_AT } else { INLINE_DATA_AT }
+    }
+}
+
+/// A reply's status byte: 0, or an errno by Linux's numbers.
+public enum NsErr: UInt8 {
+    case Ok = 0,
+    case EPERM = 1,
+    case ENOENT = 2,
+    case ESRCH = 3,
+    case EINTR = 4,
+    case EIO = 5,
+    case ENXIO = 6,
+    case E2BIG = 7,
+    case ENOEXEC = 8,
+    case EBADF = 9,
+    case ECHILD = 10,
+    case EAGAIN = 11,
+    case ENOMEM = 12,
+    case EACCES = 13,
+    case EBUSY = 16,
+    case EEXIST = 17,
+    case EXDEV = 18,
+    case ENODEV = 19,
+    case ENOTDIR = 20,
+    case EISDIR = 21,
+    case EINVAL = 22,
+    case ENFILE = 23,
+    case EMFILE = 24,
+    case ENOTTY = 25,
+    case ETXTBSY = 26,
+    case EFBIG = 27,
+    case ENOSPC = 28,
+    case ESPIPE = 29,
+    case EROFS = 30,
+    case EMLINK = 31,
+    case EPIPE = 32,
+    case ERANGE = 34,
+    case ENAMETOOLONG = 36,
+    case ENOSYS = 38,
+    case ENOTEMPTY = 39,
+}
+
+@synthesize
+extension NsErr: Equatable {}
+
+/// What kind of file a description is, as the server reports it at open.
+public enum FileKind: UInt8 {
+    case Regular = 1,
+    case Directory = 2,
+    case CharDevice = 3,
+    case Pipe = 4,
+    case Terminal = 5,
+}
+
+@synthesize
+extension FileKind: Equatable {}
+
+/// Why a message is malformed.
+public enum WireError {
+    /// Fewer bytes than the head.
+    case NoHead,
+    /// An op byte that names no op.
+    case UnknownOp(op: UInt8),
+    /// A flag bit the protocol does not define.
+    case Flags(flags: UInt8),
+    /// Fewer bytes than the op's words and its inline bytes need, or inline
+    /// bytes past the room the op has for them.
+    case Length(len: UInt),
+    /// A status byte that names no status.
+    case UnknownStatus(status: UInt8),
+    /// A kind byte that names no kind.
+    case UnknownKind(kind: UInt8),
+}
+
+@synthesize
+extension WireError: Equatable {}
+
+extension WireError {
+    /// The status a server answers a message refused for this.
+    public func status(&self) -> NsErr {
+        match self {
+            case UnknownOp(_) -> NsErr.ENOSYS,
+            case _ -> NsErr.EINVAL,
+        }
+    }
+}
+
+/// A message body and how much of it is the message.
+public struct Frame {
+    public len: UInt,
+    public bytes: [UInt8; BODY_BYTES],
+}
+
+@synthesize
+extension Frame: Equatable {}
+
+extension Frame {
+    /// A zeroed frame of `len` bytes.
+    public static func zeroed(len: UInt) -> Frame {
+        Frame(len: len, bytes: [0; BODY_BYTES])
+    }
+
+    /// The eight bytes at `at`, little-endian.
+    public func word(&self, at: Int) -> UInt64 {
+        var v: UInt64 = 0
+        var i = 7
+        while i >= 0 {
+            v = (v << 8) | (self.bytes[at + i] as UInt64)
+            i = i - 1
+        }
+        v
+    }
+
+    public func put_word(&var self, at: Int, v: UInt64) {
+        var i = 0
+        while i < 8 {
+            self.bytes[at + i] = ((v >> ((i * 8) as UInt64)) & 0xFF) as UInt8
+            i = i + 1
+        }
+    }
+
+    /// The four bytes at `at`, little-endian.
+    public func u32(&self, at: Int) -> UInt32 {
+        var v: UInt32 = 0
+        var i = 3
+        while i >= 0 {
+            v = (v << 8) | (self.bytes[at + i] as UInt32)
+            i = i - 1
+        }
+        v
+    }
+
+    public func put_u32(&var self, at: Int, v: UInt32) {
+        var i = 0
+        while i < 4 {
+            self.bytes[at + i] = ((v >> ((i * 8) as UInt32)) & 0xFF) as UInt8
+            i = i + 1
+        }
+    }
+
+    /// The reply's status, or `UnknownStatus`.
+    public func status(&self) -> Result<NsErr, WireError> {
+        if self.len == 0 { return WireError.NoHead }
+        guard let s = NsErr.from(raw: self.bytes[0]) else {
+            return WireError.UnknownStatus(self.bytes[0])
+        }
+        return s
+    }
+}
+
+/// A request, decoded or to be encoded: the head, the four words and the
+/// inline bytes. Each op's words are named by its builder.
+public struct Request {
+    public op: NsOp,
+    public flags: UInt8,
+    public token: UInt8,
+    /// The bytes of the path the chain has consumed.
+    public skip: UInt32,
+    public a: UInt64,
+    public b: UInt64,
+    public c: UInt64,
+    public d: UInt64,
+    public inline_len: Int,
+    public inline: [UInt8; MAX_INLINE_DATA],
+}
+
+@synthesize
+extension Request: Equatable {}
+
+extension Request {
+    /// A request of `op` with every word zero.
+    public init(op: NsOp) -> Request {
+        Request(op: op, flags: 0, token: 0, skip: 0, a: 0, b: 0, c: 0, d: 0,
+                inline_len: 0, inline: [0; MAX_INLINE_DATA])
+    }
+
+    public static func open(flags: UInt32, mode: UInt32) -> Request {
+        var r = Request(op: NsOp.Open)
+        r.a = flags as UInt64
+        r.b = mode as UInt64
+        r
+    }
+
+    public static func stat(flags: UInt32) -> Request {
+        var r = Request(op: NsOp.Stat)
+        r.a = flags as UInt64
+        r
+    }
+
+    public static func mkdir(mode: UInt32) -> Request {
+        var r = Request(op: NsOp.Mkdir)
+        r.a = mode as UInt64
+        r
+    }
+
+    public static func unlink(flags: UInt32) -> Request {
+        var r = Request(op: NsOp.Unlink)
+        r.a = flags as UInt64
+        r
+    }
+
+    public static func access(mode: UInt32) -> Request {
+        var r = Request(op: NsOp.Access)
+        r.a = mode as UInt64
+        r
+    }
+
+    public static func chmod(mode: UInt32) -> Request {
+        var r = Request(op: NsOp.Chmod)
+        r.a = mode as UInt64
+        r
+    }
+
+    public static func utimens(atime_sec: UInt64, atime_nsec: UInt64,
+                               mtime_sec: UInt64, mtime_nsec: UInt64) -> Request {
+        var r = Request(op: NsOp.Utimens)
+        r.a = atime_sec
+        r.b = atime_nsec
+        r.c = mtime_sec
+        r.d = mtime_nsec
+        r
+    }
+
+    public static func rename() -> Request { Request(op: NsOp.Rename) }
+
+    public static func link() -> Request { Request(op: NsOp.Link) }
+
+    public static func statfs() -> Request { Request(op: NsOp.Statfs) }
+
+    public static func lookup(flags: UInt32, mode: UInt32) -> Request {
+        var r = Request(op: NsOp.Lookup)
+        r.a = flags as UInt64
+        r.b = mode as UInt64
+        r
+    }
+
+    /// A `Read` of `len` bytes at the description's offset.
+    public static func read(len: UInt32) -> Request {
+        var r = Request(op: NsOp.Read)
+        r.a = len as UInt64
+        r
+    }
+
+    /// A `pread`: `len` bytes at `offset`, moving no shared offset.
+    public static func read_at(len: UInt32, offset: UInt64) -> Request {
+        var r = Request.read(len)
+        r.flags = FLAG_OFFSET
+        r.b = offset
+        r
+    }
+
+    /// A piece of the transfer named by `token`.
+    public static func read_piece(len: UInt32, token: UInt8) -> Request {
+        var r = Request.read(len)
+        r.flags = FLAG_TOKEN
+        r.token = token
+        r
+    }
+
+    public static func write(len: UInt32) -> Request {
+        var r = Request(op: NsOp.Write)
+        r.a = len as UInt64
+        r
+    }
+
+    public static func write_at(len: UInt32, offset: UInt64) -> Request {
+        var r = Request.write(len)
+        r.flags = FLAG_OFFSET
+        r.b = offset
+        r
+    }
+
+    public static func write_piece(len: UInt32, token: UInt8) -> Request {
+        var r = Request.write(len)
+        r.flags = FLAG_TOKEN
+        r.token = token
+        r
+    }
+
+    /// A `Begin` of a transfer of `total` bytes, a write when `write`.
+    public static func begin(write: Bool, total: UInt64, token: UInt8) -> Request {
+        var r = Request(op: NsOp.Begin)
+        r.a = total
+        r.token = token
+        if write { r.flags = FLAG_WRITE }
+        r
+    }
+
+    /// A `Begin` of a `pread` or `pwrite`, with its explicit start.
+    public static func begin_at(write: Bool, total: UInt64, token: UInt8,
+                                start: UInt64) -> Request {
+        var r = Request.begin(write, total, token)
+        r.flags = r.flags | FLAG_OFFSET
+        r.b = start
+        r
+    }
+
+    public static func seek(offset: UInt64, whence: UInt32) -> Request {
+        var r = Request(op: NsOp.Seek)
+        r.a = offset
+        r.b = whence as UInt64
+        r
+    }
+
+    public static func fstat() -> Request { Request(op: NsOp.Fstat) }
+
+    public static func readdir(cookie: UInt64, len: UInt32) -> Request {
+        var r = Request(op: NsOp.Readdir)
+        r.a = cookie
+        r.b = len as UInt64
+        r
+    }
+
+    public static func truncate(len: UInt64) -> Request {
+        var r = Request(op: NsOp.Truncate)
+        r.a = len
+        r
+    }
+
+    public static func set_flags(flags: UInt32) -> Request {
+        var r = Request(op: NsOp.SetFlags)
+        r.a = flags as UInt64
+        r
+    }
+
+    public static func ioctl(command: UInt32) -> Request {
+        var r = Request(op: NsOp.Ioctl)
+        r.a = command as UInt64
+        r
+    }
+
+    public static func poll(events: UInt32) -> Request {
+        var r = Request(op: NsOp.Poll)
+        r.a = events as UInt64
+        r
+    }
+
+    public static func image() -> Request { Request(op: NsOp.Image) }
+
+    public static func mount() -> Request { Request(op: NsOp.Mount) }
+
+    public static func covers() -> Request { Request(op: NsOp.Covers) }
+
+    public static func unmount() -> Request { Request(op: NsOp.Unmount) }
+
+    /// The request with `skip` bytes of its path consumed.
+    public func skipping(&self, skip: UInt32) -> Request {
+        var r = Request(op: self.op)
+        r.flags = self.flags
+        r.token = self.token
+        r.skip = skip
+        r.a = self.a
+        r.b = self.b
+        r.c = self.c
+        r.d = self.d
+        r.inline_len = self.inline_len
+        r.inline = self.inline
+        r
+    }
+
+    /// The request carrying `bytes` inline: a path op's are the path itself.
+    public func with_inline(&self, bytes: &[UInt8; MAX_INLINE_DATA], len: Int) -> Request {
+        var r = self.skipping(self.skip)
+        r.flags = r.flags | FLAG_INLINE
+        r.inline_len = len
+        r.inline = bytes
+        r
+    }
+
+    public func explicit_offset(&self) -> Bool { (self.flags & FLAG_OFFSET) != 0 }
+
+    public func has_token(&self) -> Bool { (self.flags & FLAG_TOKEN) != 0 }
+
+    public func is_inline(&self) -> Bool { (self.flags & FLAG_INLINE) != 0 }
+
+    public func is_write(&self) -> Bool { (self.flags & FLAG_WRITE) != 0 }
+
+    /// The message's bytes.
+    public func encode(&self) -> Frame {
+        var f = Frame.zeroed(HEAD_BYTES as UInt)
+        f.bytes[0] = self.op as UInt8
+        f.bytes[1] = self.flags
+        f.bytes[2] = self.token
+        f.bytes[3] = self.inline_len as UInt8
+        f.put_u32(4, self.skip)
+        let w = self.op.words()
+        var len = HEAD_BYTES + w * 8
+        if w > 0 { f.put_word(8, self.a) }
+        if w > 1 { f.put_word(16, self.b) }
+        if w > 2 { f.put_word(24, self.c) }
+        if w > 3 { f.put_word(32, self.d) }
+        if self.is_inline() {
+            let at = self.op.inline_at()
+            // Bytes past the body are not written: the head still counts them,
+            // which is the malformed message a decoder test needs.
+            var n = self.inline_len
+            if n > BODY_BYTES - at { n = BODY_BYTES - at }
+            var i = 0
+            while i < n {
+                f.bytes[at + i] = self.inline[i]
+                i = i + 1
+            }
+            len = at + n
+        }
+        f.len = len as UInt
+        f
+    }
+
+    /// Reads a request, refusing each malformed shape by name.
+    public static func decode(f: &Frame) -> Result<Request, WireError> {
+        if f.len < (HEAD_BYTES as UInt) { return WireError.NoHead }
+        guard let op = NsOp.from(raw: f.bytes[0]) else {
+            return WireError.UnknownOp(f.bytes[0])
+        }
+        let flags = f.bytes[1]
+        if (flags & ~FLAG_KNOWN) != 0 { return WireError.Flags(flags) }
+        let w = op.words()
+        if f.len < ((HEAD_BYTES + w * 8) as UInt) { return WireError.Length(f.len) }
+        var r = Request(op: op)
+        r.flags = flags
+        r.token = f.bytes[2]
+        r.skip = f.u32(4)
+        if w > 0 { r.a = f.word(8) }
+        if w > 1 { r.b = f.word(16) }
+        if w > 2 { r.c = f.word(24) }
+        if w > 3 { r.d = f.word(32) }
+        let n = f.bytes[3] as Int
+        if (flags & FLAG_INLINE) != 0 {
+            let at = op.inline_at()
+            if n > BODY_BYTES - at || f.len < ((at + n) as UInt) {
+                return WireError.Length(f.len)
+            }
+            r.inline_len = n
+            var i = 0
+            while i < n {
+                r.inline[i] = f.bytes[at + i]
+                i = i + 1
+            }
+        } else if n != 0 {
+            return WireError.Length(f.len)
+        }
+        return r
+    }
+}
+
+/// The stat record of `Stat` and `Fstat`.
+public struct NsStat {
+    public kind: FileKind,
+    public mode: UInt32,
+    public nlink: UInt32,
+    public ino: UInt64,
+    public size: UInt64,
+    public blocks: UInt64,
+    public atime_sec: UInt64,
+    public atime_nsec: UInt32,
+    public mtime_sec: UInt64,
+    public mtime_nsec: UInt32,
+    public ctime_sec: UInt64,
+    public ctime_nsec: UInt32,
+}
+
+@synthesize
+extension NsStat: Equatable {}
+
+/// The counts `Statfs` answers.
+public struct NsStatfs {
+    public block_size: UInt64,
+    public blocks: UInt64,
+    public blocks_free: UInt64,
+    public files: UInt64,
+    public files_free: UInt64,
+}
+
+@synthesize
+extension NsStatfs: Equatable {}
+
+/// An `Open` or `Lookup` answer: the kind and size; the new connection rides
+/// the reply as a carried handle.
+public struct OpenedFile {
+    public kind: FileKind,
+    public size: UInt64,
+}
+
+@synthesize
+extension OpenedFile: Equatable {}
+
+/// A `Readdir` answer.
+public struct DirRead {
+    public count: UInt64,
+    public next: UInt64,
+}
+
+@synthesize
+extension DirRead: Equatable {}
+
+/// The reply builders, each answering the message's frame, and their readers.
+///
+/// ```text
+/// status     status                                         1
+/// count      status, count u64 at 8                         16
+/// data       status, count u32 at 4, the bytes from 8       8 + count
+/// opened     status, kind at 1, size u64 at 8               16
+/// stat       status, kind 1, mode u32 4, nlink u32 8, ino 16, size 24,
+///            blocks 32, atime 40 (nsec u32 48), mtime 56 (64),
+///            ctime 72 (80)                                  84
+/// statfs     status, block_size 8, blocks 16, free 24, files 32,
+///            files_free 40                                  48
+/// readdir    status, count u64 at 8, next cookie u64 at 16  24
+/// ```
+public struct Reply {}
+
+public static STAT_REPLY_BYTES: Int = 84
+
+extension Reply {
+    /// A reply of the status alone.
+    public static func status(e: NsErr) -> Frame {
+        var f = Frame.zeroed(1)
+        f.bytes[0] = e as UInt8
+        f
+    }
+
+    /// `Ok` and a count: what `Write`, `Begin`, a piece, `Seek` (the new
+    /// offset) and `Covers` (the bytes of the names) answer.
+    public static func count(n: UInt64) -> Frame {
+        var f = Frame.zeroed(16)
+        f.put_word(8, n)
+        f
+    }
+
+    /// The count of a `count` reply.
+    public static func counted(f: &Frame) -> Result<UInt64, WireError> {
+        if f.len < 16 { return WireError.Length(f.len) }
+        return f.word(8)
+    }
+
+    /// `Ok` and the bytes themselves, for a `Read` that lent no area.
+    public static func data(bytes: &[UInt8; MAX_REPLY_INLINE], n: Int) -> Frame {
+        var f = Frame.zeroed((REPLY_INLINE_AT + n) as UInt)
+        f.put_u32(4, n as UInt32)
+        var i = 0
+        while i < n {
+            f.bytes[REPLY_INLINE_AT + i] = bytes[i]
+            i = i + 1
+        }
+        f
+    }
+
+    /// The count of an inline `data` reply.
+    public static func data_len(f: &Frame) -> Result<Int, WireError> {
+        if f.len < (REPLY_INLINE_AT as UInt) { return WireError.Length(f.len) }
+        let n = f.u32(4) as Int
+        if f.len != ((REPLY_INLINE_AT + n) as UInt) { return WireError.Length(f.len) }
+        return n
+    }
+
+    public static func opened(o: &OpenedFile) -> Frame {
+        var f = Frame.zeroed(16)
+        f.bytes[1] = o.kind as UInt8
+        f.put_word(8, o.size)
+        f
+    }
+
+    public static func opened_of(f: &Frame) -> Result<OpenedFile, WireError> {
+        if f.len < 16 { return WireError.Length(f.len) }
+        guard let kind = FileKind.from(raw: f.bytes[1]) else {
+            return WireError.UnknownKind(f.bytes[1])
+        }
+        return OpenedFile(kind: kind, size: f.word(8))
+    }
+
+    public static func stat(s: &NsStat) -> Frame {
+        var f = Frame.zeroed(STAT_REPLY_BYTES as UInt)
+        f.bytes[1] = s.kind as UInt8
+        f.put_u32(4, s.mode)
+        f.put_u32(8, s.nlink)
+        f.put_word(16, s.ino)
+        f.put_word(24, s.size)
+        f.put_word(32, s.blocks)
+        f.put_word(40, s.atime_sec)
+        f.put_u32(48, s.atime_nsec)
+        f.put_word(56, s.mtime_sec)
+        f.put_u32(64, s.mtime_nsec)
+        f.put_word(72, s.ctime_sec)
+        f.put_u32(80, s.ctime_nsec)
+        f
+    }
+
+    public static func stat_of(f: &Frame) -> Result<NsStat, WireError> {
+        if f.len != (STAT_REPLY_BYTES as UInt) { return WireError.Length(f.len) }
+        guard let kind = FileKind.from(raw: f.bytes[1]) else {
+            return WireError.UnknownKind(f.bytes[1])
+        }
+        return NsStat(kind: kind, mode: f.u32(4), nlink: f.u32(8), ino: f.word(16),
+                      size: f.word(24), blocks: f.word(32), atime_sec: f.word(40),
+                      atime_nsec: f.u32(48), mtime_sec: f.word(56),
+                      mtime_nsec: f.u32(64), ctime_sec: f.word(72),
+                      ctime_nsec: f.u32(80))
+    }
+
+    public static func statfs(s: &NsStatfs) -> Frame {
+        var f = Frame.zeroed(48)
+        f.put_word(8, s.block_size)
+        f.put_word(16, s.blocks)
+        f.put_word(24, s.blocks_free)
+        f.put_word(32, s.files)
+        f.put_word(40, s.files_free)
+        f
+    }
+
+    public static func statfs_of(f: &Frame) -> Result<NsStatfs, WireError> {
+        if f.len != 48 { return WireError.Length(f.len) }
+        return NsStatfs(block_size: f.word(8), blocks: f.word(16),
+                        blocks_free: f.word(24), files: f.word(32),
+                        files_free: f.word(40))
+    }
+
+    public static func readdir(d: &DirRead) -> Frame {
+        var f = Frame.zeroed(24)
+        f.put_word(8, d.count)
+        f.put_word(16, d.next)
+        f
+    }
+
+    public static func readdir_of(f: &Frame) -> Result<DirRead, WireError> {
+        if f.len != 24 { return WireError.Length(f.len) }
+        return DirRead(count: f.word(8), next: f.word(16))
+    }
+}

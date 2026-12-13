@@ -1,0 +1,43 @@
+// Two multi-request reads run together: the second one's first piece
+// is answered while the first is mid-transfer.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_read_piece, send_write_piece,
+                       serve, sink_is}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func main() {
+    let held = reads_together()
+    check(held == "", "reads_together: {held}")
+}
+
+/// Two multi-request reads run together: the second's first piece is
+/// answered while the first is mid-transfer.
+func reads_together() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_filled("/f", 16384, 0x52)
+    let d1 = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let d2 = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+
+    let ba = send_begin(&var net, 0, d1, 100, 0, false, 16384)
+    let a1 = send_read_piece(&var net, 0, d1, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, a1) != 8192 { return "the first reader's first piece" }
+    let bb = send_begin(&var net, 0, d2, 200, 0, false, 16384)
+    let b1 = send_read_piece(&var net, 0, d2, 200, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    if not net.answered(b1) { return "the second reader's first piece waits for the first" }
+    if count_of(&net, b1) != 8192 || not sink_is(&net, b1, 8192, 0x52) { return "the bytes" }
+    if net.answered(ba) { return "the first transfer is still mid-way" }
+    let a2 = send_read_piece(&var net, 0, d1, 100, 0, 8192)
+    let b2 = send_read_piece(&var net, 0, d2, 200, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, ba) != 16384 || count_of(&net, bb) != 16384 { return "both end whole" }
+    if net.violations != 0 { return "no area op outside what was lent" }
+    ""
+}

@@ -95,6 +95,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -25759,8 +25760,129 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "netserve"),
                 os.path.join(DRIVERS_DIR, "virtio"),
                 os.path.join(DRIVERS_DIR, "openeth"),
+                os.path.join(DRIVERS_DIR, "nsproto"),
+                os.path.join(DRIVERS_DIR, "nscore"),
                 NETPEER_DIR,
                 os.path.dirname(SOSRT_DIR)]
+
+# Hosted mutants: for each, a hosted package, a file in it, an exact text
+# edit that breaks one rule the package's code enforces (the edit must match
+# once), and the test of the package that must go red under it. The package
+# and what it depends on by path are copied to a scratch directory, the edit
+# is applied there, the package's other tests are removed and `blade test`
+# must report the named test failed, not a compile error. A mutant is how a
+# hosted package shows its check can fail, with no test-only branch in its
+# code: `--mutant NAME` (repeatable, comma-separated, or `all`) runs some.
+HOSTED_MUTANTS = [
+    dict(name='path-dotdot', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/path.saw',
+         old='if dots || dotdot {',
+         new='if false {',
+         test='path_canonical',
+         why='the canonical check lets `.` and `..` components through'),
+    dict(name='covers-anywhere', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='                    self.path_request(&var port, &var tree, &inc, &req, false)\n                } else {',
+         new='                    self.path_request(&var port, &var tree, &inc, &req, false)\n                } else if req.op == NsOp.Covers {\n                    self.covers_request(&var port, &inc, 0)\n                } else {',
+         test='covers',
+         why='`Covers` is accepted on a namespace connection'),
+    dict(name='piece-no-key', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='let x = self.locks.find_xfer(slot, inc.pid, req.token)',
+         new='let x = self.locks.open_xfer(slot)',
+         test='xfer_key',
+         why="a piece is matched to the description's open transfer, not to its key"),
+    dict(name='reads-exclusive', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/locks.saw',
+         old='        not self.gates[g].writer\n    }\n\n    /// Whether a request that has just arrived',
+         new='        not self.gates[g].writer && self.gates[g].readers == 0\n    }\n\n    /// Whether a request that has just arrived',
+         test='lock_reads_together',
+         why='reads take the exclusive side of the lock'),
+    dict(name='write-no-wait', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/locks.saw',
+         old='            return not self.gates[g].writer && self.gates[g].readers == 0\n        }',
+         new='            return not self.gates[g].writer\n        }',
+         test='lock_write_waits',
+         why='a write does not wait for the reads in progress'),
+    dict(name='read-past-writer', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/locks.saw',
+         old='if self.queued(self.gates[g].file) { return false }',
+         new='if self.queued(self.gates[g].file) && exclusive { return false }',
+         test='lock_no_starved_writer',
+         why='a read joins the running reads past a waiting write'),
+    dict(name='no-lock-appenders', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/locks.saw',
+         old='public func admit_arrival(&self, g: Int, exclusive: Bool) -> Bool {\n',
+         new='public func admit_arrival(&self, g: Int, exclusive: Bool) -> Bool {\n        if true { return true }\n',
+         test='lock_appenders',
+         why='no lock: every request is admitted at once'),
+    dict(name='no-lock-truncate', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/locks.saw',
+         old='public func admit_arrival(&self, g: Int, exclusive: Bool) -> Bool {\n',
+         new='public func admit_arrival(&self, g: Int, exclusive: Bool) -> Bool {\n        if true { return true }\n',
+         test='lock_truncate_waits',
+         why='no lock: every request is admitted at once'),
+    dict(name='read-range-late', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='            let start = self.locks.xfers[x].start + placed\n            let left = self.locks.xfers[x].len - min64(placed, self.locks.xfers[x].len)\n',
+         new='            let start = d.offset\n            let left = tree.size(d.file) - min64(d.offset, tree.size(d.file))\n',
+         test='lock_disjoint_ranges',
+         why="a read's range is taken at each piece, not fixed at its start"),
+    dict(name='no-release-on-abandon', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='            let g = self.locks.gate(file)\n            if g >= 0 { self.locks.leave(g, write) }\n            if write && not self.locks.xfers[x].explicit {\n                self.descs.items[slot].offset = (',
+         new='            if write && not self.locks.xfers[x].explicit {\n                self.descs.items[slot].offset = (',
+         test='lock_abandoned',
+         why='an abandoned transfer keeps the lock'),
+    dict(name='seek-overflow', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='if delta > 0 && base > Int64.max - delta {',
+         new='if false {',
+         test='no_overflow',
+         why="a client's offset overflows a seek's sum"),
+    dict(name='begin-unbounded', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='if req.a > OFFSET_LIMIT || (req.explicit_offset() && req.b > OFFSET_LIMIT) {',
+         new='if false {',
+         test='no_overflow',
+         why="a Begin's total and start are not bounded"),
+    dict(name='inline-skip', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='if req.is_inline() && req.skip != 0 {',
+         new='if false {',
+         test='no_overflow',
+         why="an inline path op's skip is added to the prefix"),
+    dict(name='gate-takeover', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/locks.saw',
+         old='if free < 0 { return -1 }',
+         new='if free < 0 { free = 0 }',
+         test='gate_pool',
+         why='a full gate pool takes over a gate in use'),
+    dict(name='path-ops-skip-lock', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='if not admitted && (truncating || req.op == NsOp.Stat) {',
+         new='if false {',
+         test='lock_path_ops',
+         why='an O_TRUNC open and a path Stat take no side of the lock'),
+    dict(name='abandoned-no-drain', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='                // What was queued behind it may be admitted now.\n                self.drain(&var port, &var tree, file)\n',
+         new='                // What was queued behind it may be admitted now.\n',
+         test='lock_drop_queued',
+         why='a queued request dropped does not serve the queue'),
+    dict(name='closed-no-drain', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='                self.drain(&var port, &var tree, held_file)\n',
+         new='',
+         test='lock_drop_queued',
+         why="a closed description's held request does not serve the queue"),
+    dict(name='holds-slot-order', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='if at < 0 || self.holds[i].seq < self.holds[at].seq { at = i }',
+         new='if at < 0 || self.holds[i].seq > self.holds[at].seq { at = i }',
+         test='mount_state',
+         why='held lookups are not released in arrival order'),
+]
 
 # The link the builder's manifest reaches the sawlang checkout's packages
 # through: `imgformat = { path = "../../.sawlang/libs/imgformat" }`.
@@ -25821,6 +25943,96 @@ def _build_sosimage(blade_bin):
     if not os.path.exists(binary):
         raise ToolError(f"blade built the image builder and left no {binary}")
     return binary
+
+
+def _hosted_mutant_copy(package, scratch):
+    """Copies `package` and the packages it reaches by path into `scratch`,
+    at their places under the tree, and answers the copy of `package`."""
+    copies = {}
+
+    def visit(directory):
+        directory = os.path.realpath(directory)
+        if directory in copies:
+            return
+        rel = os.path.relpath(directory, os.path.realpath(REPO_ROOT))
+        if rel.startswith(".."):
+            raise ToolError(f"hosted package {directory} lies outside the tree")
+        dest = os.path.join(scratch, rel)
+        shutil.copytree(directory, dest,
+                        ignore=shutil.ignore_patterns(".build", ".blade"))
+        copies[directory] = dest
+        with open(os.path.join(directory, "Saw.toml"), "rb") as f:
+            manifest = tomllib.load(f)
+        for dep in manifest.get("dependencies", {}).values():
+            if isinstance(dep, dict) and "path" in dep:
+                visit(os.path.join(directory, dep["path"]))
+
+    visit(package)
+    return copies[os.path.realpath(package)]
+
+
+def _check_hosted_mutant(blade_bin, mutant):
+    """Holds that one hosted mutant is caught: its edit matches once, the
+    package still compiles, and the named test fails. Raises ToolError naming
+    the mutant otherwise."""
+    name = mutant["name"]
+    base = os.path.join(REPO_ROOT, ".build", "hosted-mutants")
+    os.makedirs(base, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix=name + "-", dir=base)
+    try:
+        package = _hosted_mutant_copy(mutant["package"], scratch)
+        path = os.path.join(package, mutant["file"])
+        with open(path) as f:
+            text = f.read()
+        found = text.count(mutant["old"])
+        if found != 1:
+            raise ToolError(f"hosted mutant {name}: its edit matches {found} "
+                            f"times in {mutant['file']}, not once")
+        with open(path, "w") as f:
+            f.write(text.replace(mutant["old"], mutant["new"]))
+        tests = os.path.join(package, "tests")
+        kept = mutant["test"] + ".saw"
+        if not os.path.exists(os.path.join(tests, kept)):
+            raise ToolError(f"hosted mutant {name}: the package has no test "
+                            f"{mutant['test']}")
+        for entry in os.listdir(tests):
+            if entry.endswith(".saw") and entry != kept:
+                os.remove(os.path.join(tests, entry))
+        env = _environ()
+        env["SAWC"] = tc().sawc_env_value()
+        proc = subprocess.run([blade_bin, "test"], cwd=package, env=env,
+                              capture_output=True, text=True)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        if re.search(r"^ERROR\t", out, re.M):
+            raise ToolError(f"hosted mutant {name} does not compile:\n{out}")
+        if re.search(r"^test %s \.\.\. FAILED" % re.escape(mutant["test"]),
+                     out, re.M):
+            return
+        raise ToolError(f"hosted mutant {name} is not caught: "
+                        f"{mutant['test']} passes with {mutant['why']}\n{out}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _test_hosted_mutants(blade_bin, names=None):
+    """Runs the hosted mutants (all of them, or those named); prints nothing
+    when each is red as it must be."""
+    known = [m["name"] for m in HOSTED_MUTANTS]
+    if len(set(known)) != len(known):
+        raise ToolError("two hosted mutants share a name")
+    chosen = HOSTED_MUTANTS
+    if names is not None:
+        for n in names:
+            if n not in known:
+                raise ToolError(f"no hosted mutant {n}; they are: "
+                                + ", ".join(known))
+        chosen = [m for m in HOSTED_MUTANTS if m["name"] in names]
+    detail = {}
+    for m in chosen:
+        began = time.monotonic()
+        _check_hosted_mutant(blade_bin, m)
+        detail[m["name"]] = time.monotonic() - began
+    _lap("hosted mutants", detail)
 
 
 def _test_sosimage(blade_bin):
@@ -39790,6 +40002,13 @@ def main():
                              "comma-separated list; hyphens and underscores are "
                              "interchangeable. A DEVELOPMENT convenience: the "
                              "GATE is every case on every architecture")
+    parser.add_argument("--mutant", metavar="NAME", action="append",
+                        dest="mutants",
+                        help="run only the named hosted mutant(s), or `all`: "
+                             "repeatable, or one comma-separated list. Each "
+                             "must turn its test red (HOSTED_MUTANTS). A "
+                             "DEVELOPMENT convenience: the GATE runs them "
+                             "all, with the hosted tests")
     parser.add_argument("--full", action="store_true",
                         help="boot every case on every platform. The "
                              "default boots every case on riscv32 and arm64 "
@@ -40494,6 +40713,19 @@ def main():
     print()
     _lap("tools and toolchain")
 
+    if args.mutants:
+        wanted = [n for item in args.mutants for n in item.split(",") if n]
+        shared_build = os.path.join(REPO_ROOT, ".build", "sos-host")
+        os.makedirs(shared_build, exist_ok=True)
+        try:
+            _test_hosted_mutants(
+                _build_blade(shared_build),
+                None if "all" in wanted else wanted)
+        except ToolError as e:
+            print(f"{CROSS} {e}", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
+
     # Blade is architecture-neutral (a host binary), so it is built once and
     # driven per target. It builds the image builder too, which is why it is
     # built whenever the builder is used, whatever the cases need; only a run
@@ -40525,6 +40757,7 @@ def main():
                 builder = packager
                 if not args.cases and not args.arch:
                     _test_sosimage(blade_bin)
+                    _test_hosted_mutants(blade_bin)
                     _check_wipe_volatile()
                     _check_seed_refusal()
                     _check_case_timeout()

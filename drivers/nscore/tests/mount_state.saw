@@ -1,0 +1,263 @@
+// A mount point from its declaration to its death: lookups held under a point
+// not mounted yet and released in order at `Mount`; ENXIO when the holder of
+// the mount handle goes first, and after a mounted server's death, until
+// something mounts there again; the refusals of `Mount`; and EXDEV for a
+// rename or a link across mounts.
+
+import nscore.{Link, MountState, NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve}
+import nscore.notree.{NoTree}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, NsOp, Request}
+
+func main() {
+    held_lookups_are_released_in_order()
+    the_mounter_goes_first()
+    a_mounted_server_dies()
+    mount_refusals()
+    exdev_across_mounts()
+    an_abandoned_lookup_is_forgotten()
+    held_lookups_keep_arrival_order()
+}
+
+func held_lookups_are_released_in_order() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var far = NsCore.new(false)
+    var fs = TestFs.new()
+    let tmp = try! host.declare("/tmp")
+
+    let e1 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/a"), Lent.absent())
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/b"), Lent.absent())
+    let e3 = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/tmp/c"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(not net.answered(e1) && not net.answered(e2) && not net.answered(e3),
+          "a lookup under a point not mounted yet is held, not answered")
+    check(net.pending(1) == 0 && net.forwards == 0, "and nothing is sent to a server not there")
+
+    let m = net.call_mount(0, Source.Mount(tmp), 40, Link(id: 1))
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(m) == NsErr.Ok, "the mount is answered")
+    check(net.pending(1) == 3, "the held lookups were forwarded at the mount")
+    serve(&var net, 1, &var far, &var fs)
+    check(net.status(e1) == NsErr.ENOENT && net.status(e2) == NsErr.ENOENT &&
+          net.status(e3) == NsErr.ENOENT, "each was answered by the mounted server")
+    check(fs.path_ops == 2, "the Stats reached the tree")
+    check(fs.last_a.is_text("/b"), "in the order they came")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func the_mounter_goes_first() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var far = NsCore.new(false)
+    var fs = TestFs.new()
+    let tmp = try! host.declare("/tmp")
+    let e1 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/a"), Lent.absent())
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/b"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(not net.answered(e1), "held")
+
+    // The process that held the mount handle exits without mounting.
+    host.mount_gone(&var net, tmp)
+    check(net.status(e1) == NsErr.ENXIO && net.status(e2) == NsErr.ENXIO,
+          "every lookup held under the point answers ENXIO")
+    check(host.mounts.items[tmp].state == MountState.Dead, "the point is dead")
+    let e3 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/c"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e3) == NsErr.ENXIO, "and so does every later one")
+    let e4 = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/tmp"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e4) == NsErr.ENXIO, "the mount point itself too")
+    check(net.forwards == 0, "nothing was forwarded")
+
+    // Something mounts there again.
+    let m = net.call_mount(0, Source.Mount(tmp), 41, Link(id: 1))
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(m) == NsErr.Ok, "a new mount is accepted over a dead one")
+    let e5 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/d"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var far, &var fs)
+    check(net.status(e5) == NsErr.ENOENT && fs.last_a.is_text("/d"), "and serves again")
+}
+
+func a_mounted_server_dies() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var far = NsCore.new(false)
+    var fs = TestFs.new()
+    let tmp = try! host.declare("/tmp")
+    let m = net.call_mount(0, Source.Mount(tmp), 40, Link(id: 1))
+    serve(&var net, 0, &var host, &var none)
+    let e1 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/a"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var far, &var fs)
+    check(net.status(e1) == NsErr.ENOENT, "served while it lives")
+
+    // The mount handle was the mounted server's: its peer-gone is the death.
+    net.kill_server(1)
+    host.mount_gone(&var net, tmp)
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/b"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e2) == NsErr.ENXIO, "a lookup under a dead mount answers ENXIO")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func mount_refusals() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = NsCore.new(false)
+    let a = try! host.declare("/a")
+    check(host.declare("/a").is_err(), "a point is declared once")
+
+    // A `Mount` that carries no inlet.
+    let e1 = net.call(0, Source.Mount(a), &Request.mount(), 40, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e1) == NsErr.EINVAL, "a Mount with no inlet is refused")
+    // A mount handle that names no point.
+    let e2 = net.call_mount(0, Source.Mount(5), 40, Link(id: 1))
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e2) == NsErr.EINVAL, "a mount handle that names no point")
+    // Mounted twice.
+    let e3 = net.call_mount(0, Source.Mount(a), 40, Link(id: 1))
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e3) == NsErr.Ok, "mounted")
+    let e4 = net.call_mount(0, Source.Mount(a), 40, Link(id: 2))
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e4) == NsErr.EBUSY, "a point mounted is not mounted again")
+    // Unmount is reserved.
+    let e5 = net.call(0, Source.Mount(a), &Request.unmount(), 40, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e5) == NsErr.ENOSYS, "Unmount is reserved")
+    // A mount op on a namespace connection, and a path op on a mount handle.
+    let e6 = net.call_mount(0, Source.Ns, 40, Link(id: 1))
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e6) == NsErr.EINVAL, "Mount on a namespace connection is refused")
+    let e7 = net.call(0, Source.Mount(a), &Request.stat(0), 40, Lent.text("/x"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e7) == NsErr.EINVAL, "a path op on a mount handle is refused")
+    // A description op on a namespace connection, and one on no description.
+    let e8 = net.call(0, Source.Ns, &Request.fstat(), 40, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e8) == NsErr.EINVAL, "a description op on a namespace connection")
+    let e9 = net.call(0, Source.Desc(3), &Request.fstat(), 40, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(e9) == NsErr.EBADF, "a description that is not open")
+
+    // A mount covers a directory of a host's tree.
+    var dev = NsCore.new(true)
+    var fs = TestFs.new()
+    let term = try! dev.declare("/term")
+    let file = try! dev.declare("/null")
+    let absent = try! dev.declare("/nothing")
+    fs.add_dir("/term")
+    fs.add_file("/null", "")
+    let f1 = net.call_mount(1, Source.Mount(term), 40, Link(id: 2))
+    let f2 = net.call_mount(1, Source.Mount(file), 40, Link(id: 2))
+    let f3 = net.call_mount(1, Source.Mount(absent), 40, Link(id: 2))
+    serve(&var net, 1, &var dev, &var fs)
+    check(net.status(f1) == NsErr.Ok, "a mount over a directory")
+    check(net.status(f2) == NsErr.ENOTDIR, "a mount over a file is refused")
+    check(net.status(f3) == NsErr.ENOTDIR, "a mount over no name is refused")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func exdev_across_mounts() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var tmpfs = NsCore.new(false)
+    var root = NsCore.new(false)
+    var fs_tmp = TestFs.new()
+    var fs_root = TestFs.new()
+    let a = try! host.declare("/tmp")
+    let b = try! host.declare("")
+    net.call_mount(0, Source.Mount(a), 40, Link(id: 1))
+    net.call_mount(0, Source.Mount(b), 40, Link(id: 2))
+    serve(&var net, 0, &var host, &var none)
+
+    let rn = net.call(0, Source.Ns, &Request.rename(), 9, Lent.text("/tmp/a"), Lent.text("/b"))
+    let ln = net.call(0, Source.Ns, &Request.link(), 9, Lent.text("/b"), Lent.text("/tmp/a"))
+    serve(&var net, 0, &var host, &var none)
+    check(net.status(rn) == NsErr.EXDEV && net.status(ln) == NsErr.EXDEV,
+          "a rename and a link across mounts answer EXDEV")
+    check(net.forwards == 0, "and are forwarded nowhere")
+
+    // Both under one mount: forwarded whole, one skip for both paths.
+    let r2 = net.call(0, Source.Ns, &Request.rename(), 9, Lent.text("/tmp/a"),
+                      Lent.text("/tmp/b"))
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var tmpfs, &var fs_tmp)
+    check(net.status(r2) == NsErr.Ok, "a rename within a mount is that server's")
+    check(fs_tmp.last_op == NsOp.Rename && fs_tmp.last_a.is_text("/a") &&
+          fs_tmp.last_b.is_text("/b"), "both paths reach it with the prefix stripped")
+    let l2 = net.call(0, Source.Ns, &Request.link(), 9, Lent.text("/x"), Lent.text("/y"))
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 2, &var root, &var fs_root)
+    check(net.status(l2) == NsErr.Ok && fs_root.last_op == NsOp.Link, "and a link in the root mount")
+
+    // A server whose table separates two paths: one under a mount, one not.
+    var dev = NsCore.new(false)
+    var fs = TestFs.new()
+    let d = try! dev.declare("/term")
+    net.call_mount(3, Source.Mount(d), 40, Link(id: 1))
+    serve(&var net, 3, &var dev, &var fs)
+    let r3 = net.call(3, Source.Ns, &Request.rename(), 9, Lent.text("/term/a"), Lent.text("/b"))
+    let r4 = net.call(3, Source.Ns, &Request.rename(), 9, Lent.text("/b"), Lent.text("/term/a"))
+    let r5 = net.call(3, Source.Ns, &Request.rename(), 9, Lent.text("/b"), Lent.text("/c"))
+    serve(&var net, 3, &var dev, &var fs)
+    check(net.status(r3) == NsErr.EXDEV && net.status(r4) == NsErr.EXDEV,
+          "one path under a mount and one not is EXDEV either way round")
+    check(net.status(r5) == NsErr.Ok && fs.last_a.is_text("/b") && fs.last_b.is_text("/c"),
+          "two paths in the server's own tree are its own")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A lookup held under a point whose client gives up is forgotten: it is not
+/// forwarded when the mount arrives.
+func an_abandoned_lookup_is_forgotten() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var far = NsCore.new(false)
+    var fs = TestFs.new()
+    let tmp = try! host.declare("/tmp")
+    let e1 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/a"), Lent.absent())
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/b"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    net.drop_claim(e1)
+    host.abandoned(&var net, &var none, Ob(id: e1))
+    let m = net.call_mount(0, Source.Mount(tmp), 40, Link(id: 1))
+    serve(&var net, 0, &var host, &var none)
+    check(net.pending(1) == 1, "only the lookup whose client stayed is forwarded")
+    serve(&var net, 1, &var far, &var fs)
+    check(net.status(e2) == NsErr.ENOENT && fs.last_a.is_text("/b"), "and answered")
+    check(not net.answered(e1), "the abandoned one is not answered")
+}
+
+/// A slot freed by an abandoned lookup is taken by a later one, which is
+/// still later than the ones held before it.
+func held_lookups_keep_arrival_order() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var far = NsCore.new(false)
+    var fs = TestFs.new()
+    let tmp = try! host.declare("/tmp")
+    let e1 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/a"), Lent.absent())
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/b"), Lent.absent())
+    let e3 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/c"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    net.drop_claim(e1)
+    host.abandoned(&var net, &var none, Ob(id: e1))
+    let e4 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/d"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    let m = net.call_mount(0, Source.Mount(tmp), 40, Link(id: 1))
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var far, &var fs)
+    check(fs.last_a.is_text("/d"), "the latest lookup is forwarded last")
+}

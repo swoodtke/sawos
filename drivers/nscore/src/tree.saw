@@ -1,0 +1,97 @@
+//! What a namespace server adds to the core: its tree.
+//!
+//! The core reads a request, checks its path, forwards what belongs to a
+//! mounted server and keeps the descriptions, the area copies and the lock;
+//! what is left is the server's own: finding a file by its path, and the
+//! file's bytes, size and attributes. `NsTree` is that, with no kernel in it:
+//! every method works on the server's own memory, and a file is named by an
+//! id the tree chooses (`FileId`), which the core keeps in the description.
+//!
+//! Reads and writes take and give a `Buf`, so the core copies between it and
+//! the client's areas: it copies in before the tree writes and out before the
+//! description's offset moves (copy before commit), which a tree method never
+//! sees.
+
+import nscore.path.{Path}
+import nsproto.{FileKind, Frame, NsErr, NsStat, PIECE_BYTES, Request}
+
+/// A file's id, the tree's own number for it.
+public struct FileId {
+    public id: UInt64,
+}
+
+@synthesize
+extension FileId: Equatable {}
+
+/// Up to two areas' worth of a request's bytes.
+public struct Buf {
+    public bytes: [UInt8; PIECE_BYTES],
+}
+
+extension Buf {
+    public static func empty() -> Buf { Buf(bytes: [0; PIECE_BYTES]) }
+}
+
+/// What an `Open` or `Lookup` found.
+public struct Found {
+    public file: FileId,
+    public kind: FileKind,
+    public size: UInt64,
+}
+
+/// A `Readdir` answer: the entries' bytes in the buffer, and the next
+/// cookie.
+public struct DirChunk {
+    public len: Int,
+    public next: UInt64,
+}
+
+public trait NsTree {
+    /// Whether `path` names a directory of the tree: a mount covers one.
+    func dir_exists(&self, path: &Path) -> Bool
+
+    /// The file at `path`, if there is one: what a path op takes the lock
+    /// of before it runs.
+    func file_at(&self, path: &Path) -> Found?
+
+    /// Opens the file at `path`, creating it when `flags` say so.
+    func open(&var self, path: &Path, flags: UInt32, mode: UInt32) -> Result<Found, NsErr>
+
+    /// Opens the entry `name` of the directory `dir`; `name` is one plain
+    /// component.
+    func lookup(&var self, dir: FileId, name: &Path, flags: UInt32,
+                mode: UInt32) -> Result<Found, NsErr>
+
+    /// A path op other than `Open`, which answers its reply. `a` is the
+    /// path, and `b` the second path of `Rename` and `Link`.
+    func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr>
+
+    /// The file's size.
+    func size(&self, file: FileId) -> UInt64
+
+    /// Copies up to `len` bytes of the file from `offset` into `into`, and
+    /// answers how many it copied.
+    func read(&self, file: FileId, offset: UInt64, len: Int, into: &var Buf) -> Int
+
+    /// Writes the first `len` bytes of `from` at `offset`, and answers how
+    /// many it took: fewer when the file system is full.
+    func write(&var self, file: FileId, offset: UInt64, len: Int,
+               from: &Buf) -> Result<Int, NsErr>
+
+    func truncate(&var self, file: FileId, len: UInt64) -> Result<Void, NsErr>
+
+    func fstat(&self, file: FileId) -> Result<NsStat, NsErr>
+
+    /// The directory's entries from `cookie`, at most `len` bytes of them,
+    /// in the buffer.
+    func readdir(&self, file: FileId, cookie: UInt64, len: Int,
+                 into: &var Buf) -> Result<DirChunk, NsErr>
+
+    /// `Ioctl`, `Poll`, `Image` and whatever else the core does not decide:
+    /// the reply, built by the tree.
+    func other(&var self, req: &Request, file: FileId,
+               write_running: Bool) -> Result<Frame, NsErr>
+
+    /// The last description of `file` is closed.
+    func released(&var self, file: FileId)
+}

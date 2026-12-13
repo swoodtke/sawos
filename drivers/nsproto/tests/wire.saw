@@ -1,0 +1,221 @@
+// Every op and status value written out, each builder's bytes, every request
+// built and decoded back, each malformed message refused by name, and each
+// reply's layout round-tripped.
+
+import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, DirRead, FLAG_INLINE, FLAG_OFFSET,
+                FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, INLINE_DATA_AT, INLINE_PATH_AT,
+                MAX_INLINE_DATA, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, NsStatfs,
+                OpClass, OpenedFile, Reply, Request, WireError}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func roundtrip(r: Request) -> Bool {
+    let f = r.encode()
+    match Request.decode(&f) {
+        case Ok(got) -> got == r,
+        case Err(_) -> false,
+    }
+}
+
+func refused(f: Frame, want: WireError) -> Bool {
+    match Request.decode(&f) {
+        case Ok(_) -> false,
+        case Err(e) -> e == want,
+    }
+}
+
+func main() {
+    check(BODY_BYTES == 128 && AREAS == 2 && AREA_BYTES == 4096,
+          "the body and the areas are the kernel's")
+    check(FLAG_OFFSET == 1 && FLAG_TOKEN == 2 && FLAG_INLINE == 4 && FLAG_WRITE == 8,
+          "the flag bits")
+
+    // The op bytes, one by one.
+    check(NsOp.Open as UInt8 == 1 && NsOp.Statfs as UInt8 == 10, "path op bytes")
+    check(NsOp.Lookup as UInt8 == 16 && NsOp.Image as UInt8 == 27, "description op bytes")
+    check(NsOp.Begin as UInt8 == 19 && NsOp.Readdir as UInt8 == 22, "Begin and Readdir")
+    check(NsOp.Mount as UInt8 == 32 && NsOp.Covers as UInt8 == 33 &&
+          NsOp.Unmount as UInt8 == 34, "mount handle op bytes")
+    check(NsOp.from(raw: 0).is_none() && NsOp.from(raw: 11).is_none() &&
+          NsOp.from(raw: 28).is_none() && NsOp.from(raw: 35).is_none(), "no other op")
+    check(NsOp.Open.class() == OpClass.Path && NsOp.Statfs.class() == OpClass.Path &&
+          NsOp.Read.class() == OpClass.Desc && NsOp.Image.class() == OpClass.Desc &&
+          NsOp.Covers.class() == OpClass.Mount, "each op's connection")
+
+    // The statuses are Linux's errno numbers.
+    check(NsErr.Ok as UInt8 == 0 && NsErr.ENOENT as UInt8 == 2 &&
+          NsErr.EIO as UInt8 == 5 && NsErr.ENXIO as UInt8 == 6 &&
+          NsErr.EBADF as UInt8 == 9 && NsErr.EXDEV as UInt8 == 18 &&
+          NsErr.ENOTDIR as UInt8 == 20 && NsErr.EINVAL as UInt8 == 22 &&
+          NsErr.ETXTBSY as UInt8 == 26 && NsErr.EROFS as UInt8 == 30 &&
+          NsErr.ENAMETOOLONG as UInt8 == 36 && NsErr.ENOSYS as UInt8 == 38,
+          "the statuses are errnos")
+    check(NsErr.from(raw: 14).is_none() && NsErr.from(raw: 255).is_none(),
+          "no status 14")
+
+    // `Begin`'s bytes: op, flags, token, then the total and the explicit start.
+    let begin = Request.begin(true, 16384, 7).encode()
+    check(begin.len == 24, "a Begin is the head and two words")
+    check(begin.bytes[0] == 19 && begin.bytes[1] == 8 && begin.bytes[2] == 7 &&
+          begin.bytes[3] == 0, "Begin's head: op 19, FLAG_WRITE, token 7")
+    check(begin.bytes[8] == 0x00 && begin.bytes[9] == 0x40 && begin.bytes[10] == 0 &&
+          begin.bytes[16] == 0, "Begin's total, little-endian")
+    let pbegin = Request.begin_at(false, 100, 3, 0x0102_0304_0506).encode()
+    check(pbegin.bytes[1] == 1 && pbegin.bytes[2] == 3 && pbegin.bytes[16] == 0x06 &&
+          pbegin.bytes[17] == 0x05 && pbegin.bytes[21] == 0x01,
+          "a pread's Begin: FLAG_OFFSET and the start")
+
+    // The piece ops: the token rides the head, no offset of their own.
+    let piece = Request.write_piece(8192, 7).encode()
+    check(piece.bytes[0] == 18 && piece.bytes[1] == 2 && piece.bytes[2] == 7 &&
+          piece.bytes[8] == 0x00 && piece.bytes[9] == 0x20 && piece.len == 24,
+          "a write piece: op 18, FLAG_TOKEN, token 7, the length")
+    let rpiece = Request.read_piece(4096, 0).encode()
+    check(rpiece.bytes[0] == 17 && rpiece.bytes[1] == 2 && rpiece.bytes[2] == 0 &&
+          rpiece.bytes[9] == 0x10, "a read piece: token 0 is a token")
+    let pread = Request.read_at(10, 0x1_0000_0000).encode()
+    check(pread.bytes[1] == 1 && pread.bytes[8] == 10 && pread.bytes[20] == 1,
+          "a pread carries FLAG_OFFSET and its offset")
+    let plain = Request.read(10).encode()
+    check(plain.bytes[1] == 0 && plain.bytes[2] == 0, "a plain read has no flags")
+
+    // A forwarded path op's skip.
+    let fwd = Request.open(0x42, 0x1A4).skipping(4).encode()
+    check(fwd.len == 24 && fwd.bytes[0] == 1 && fwd.bytes[4] == 4 && fwd.bytes[5] == 0,
+          "an Open's skip rides bytes 4 to 7")
+    check(fwd.bytes[8] == 0x42 && fwd.bytes[16] == 0xA4 && fwd.bytes[17] == 1,
+          "an Open's flags and mode")
+    let times = Request.utimens(1, 2, 3, 4).encode()
+    check(times.len == 40 && times.bytes[8] == 1 && times.bytes[16] == 2 &&
+          times.bytes[24] == 3 && times.bytes[32] == 4, "Utimens carries four words")
+    check(Request.rename().encode().len == 8 && Request.statfs().encode().len == 8 &&
+          Request.fstat().encode().len == 8 && Request.image().encode().len == 8 &&
+          Request.mount().encode().len == 8 && Request.covers().encode().len == 8,
+          "an op with no words is the head")
+
+    // An inline path.
+    var path: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+    path[0] = 0x2F
+    path[1] = 0x78
+    let inl = Request.stat(0).with_inline(&path, 2).encode()
+    check(inl.len == 42 && inl.bytes[1] == 4 && inl.bytes[3] == 2 &&
+          inl.bytes[INLINE_PATH_AT] == 0x2F && inl.bytes[INLINE_PATH_AT + 1] == 0x78,
+          "a path op's inline bytes sit at 40")
+    let wi = Request.write(2).with_inline(&path, 2).encode()
+    check(wi.len == 26 && wi.bytes[INLINE_DATA_AT] == 0x2F, "other ops' inline bytes sit at 24")
+
+    // Every op builds and decodes back to itself.
+    check(roundtrip(Request.open(2, 3)) && roundtrip(Request.stat(4)) &&
+          roundtrip(Request.mkdir(0x1ED)) && roundtrip(Request.unlink(0x200)) &&
+          roundtrip(Request.access(7)) && roundtrip(Request.chmod(0x1FF)) &&
+          roundtrip(Request.utimens(1, 2, 3, 4)) && roundtrip(Request.rename()) &&
+          roundtrip(Request.link()) && roundtrip(Request.statfs()), "path ops round-trip")
+    check(roundtrip(Request.lookup(1, 2)) && roundtrip(Request.read(5)) &&
+          roundtrip(Request.read_at(5, 9)) && roundtrip(Request.read_piece(5, 2)) &&
+          roundtrip(Request.write(5)) && roundtrip(Request.write_at(5, 9)) &&
+          roundtrip(Request.write_piece(5, 2)) &&
+          roundtrip(Request.begin(false, 77, 1)) &&
+          roundtrip(Request.begin_at(true, 77, 1, 5)) &&
+          roundtrip(Request.seek(0xFFFF_FFFF_FFFF_FFF0, 2)) &&
+          roundtrip(Request.fstat()) && roundtrip(Request.readdir(3, 8192)) &&
+          roundtrip(Request.truncate(0)) && roundtrip(Request.set_flags(0x400)) &&
+          roundtrip(Request.ioctl(0x5401)) && roundtrip(Request.poll(1)) &&
+          roundtrip(Request.image()), "description ops round-trip")
+    check(roundtrip(Request.mount()) && roundtrip(Request.covers()) &&
+          roundtrip(Request.unmount()) && roundtrip(Request.open(0, 0).skipping(4000)) &&
+          roundtrip(inl_request(path)) && roundtrip(Request.write(2).with_inline(&path, 104)),
+          "mount ops, a skip and inline bytes round-trip")
+
+    // Malformed messages, each by name.
+    check(refused(Frame.zeroed(0), WireError.NoHead) &&
+          refused(Frame.zeroed(7), WireError.NoHead), "fewer bytes than the head")
+    var bad = Frame.zeroed(8)
+    bad.bytes[0] = 0
+    check(refused(bad, WireError.UnknownOp(0)), "op 0 names no op")
+    bad.bytes[0] = 99
+    check(refused(bad, WireError.UnknownOp(99)), "an unknown op")
+    check(WireError.UnknownOp(99).status() == NsErr.ENOSYS &&
+          WireError.NoHead.status() == NsErr.EINVAL, "an unknown op is ENOSYS, the rest EINVAL")
+    bad.bytes[0] = 19
+    bad.bytes[1] = 16
+    check(refused(bad, WireError.Flags(16)), "a flag bit the protocol lacks")
+    bad.bytes[1] = 0
+    check(refused(bad, WireError.Length(8)), "a Begin with no words")
+    var short = Request.begin(true, 1, 0).encode()
+    short.len = 23
+    check(refused(short, WireError.Length(23)), "a Begin cut by one byte")
+    var stray = Request.open(0, 0).encode()
+    stray.bytes[3] = 4
+    check(refused(stray, WireError.Length(24)), "inline bytes with no FLAG_INLINE")
+    var over = Request.write(1).with_inline(&path, 4).encode()
+    over.bytes[3] = 105
+    check(refused(over, WireError.Length(over.len)), "inline bytes past the body")
+    var cut = Request.write(1).with_inline(&path, 4).encode()
+    cut.len = 26
+    check(refused(cut, WireError.Length(26)), "inline bytes the message does not hold")
+    var cutp = Request.stat(0).with_inline(&path, 89).encode()
+    check(refused(cutp, WireError.Length(cutp.len)), "a path op's inline bytes end at 128")
+
+    // The replies.
+    let ok = Reply.status(NsErr.Ok)
+    check(ok.len == 1 && ok.bytes[0] == 0, "an Ok is one byte")
+    check(Reply.status(NsErr.EXDEV).bytes[0] == 18, "a refusal is its errno")
+    match Reply.status(NsErr.ENXIO).status() {
+        case Ok(s) -> check(s == NsErr.ENXIO, "a status reads back"),
+        case Err(_) -> check(false, "a status reads back"),
+    }
+    var odd = Frame.zeroed(1)
+    odd.bytes[0] = 14
+    check(odd.status().is_err() && Frame.zeroed(0).status().is_err(), "a bad status byte")
+    let c = Reply.count(0x0102_0304_0506_0708)
+    check(c.len == 16 && c.bytes[8] == 8 && c.bytes[15] == 1, "a count at byte 8")
+    check((try! Reply.counted(&c)) == 0x0102_0304_0506_0708, "a count reads back")
+    check(Reply.counted(&Reply.status(NsErr.Ok)).is_err(), "a short count is refused")
+
+    var bytes: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+    bytes[0] = 9
+    bytes[2] = 7
+    let d = Reply.data(&bytes, 3)
+    check(d.len == 11 && d.bytes[4] == 3 && d.bytes[8] == 9 && d.bytes[10] == 7,
+          "inline data: the count at 4, the bytes from 8")
+    check((try! Reply.data_len(&d)) == 3, "inline data's length reads back")
+    check(Reply.data(&bytes, MAX_REPLY_INLINE).len == 128, "inline data fills the body")
+
+    let o = Reply.opened(&OpenedFile(kind: FileKind.Regular, size: 0x1234))
+    check(o.len == 16 && o.bytes[1] == 1 && o.bytes[8] == 0x34 && o.bytes[9] == 0x12,
+          "an opened file: kind at 1, size at 8")
+    check((try! Reply.opened_of(&o)) == OpenedFile(kind: FileKind.Regular, size: 0x1234),
+          "an opened file reads back")
+    var wrong = o
+    wrong.bytes[1] = 9
+    check(Reply.opened_of(&wrong).is_err(), "a kind byte that names no kind")
+
+    let st = NsStat(kind: FileKind.Directory, mode: 0x41ED, nlink: 3, ino: 77, size: 4096,
+                    blocks: 8, atime_sec: 10, atime_nsec: 11, mtime_sec: 12,
+                    mtime_nsec: 13, ctime_sec: 14, ctime_nsec: 15)
+    let sf = Reply.stat(&st)
+    check(sf.len == 84 && sf.bytes[1] == 2 && sf.bytes[4] == 0xED && sf.bytes[5] == 0x41 &&
+          sf.bytes[8] == 3 && sf.bytes[16] == 77 && sf.bytes[24] == 0 && sf.bytes[25] == 0x10 &&
+          sf.bytes[32] == 8 && sf.bytes[40] == 10 && sf.bytes[48] == 11 && sf.bytes[56] == 12 &&
+          sf.bytes[64] == 13 && sf.bytes[72] == 14 && sf.bytes[80] == 15,
+          "the stat record's layout")
+    check((try! Reply.stat_of(&sf)) == st, "the stat record reads back")
+    let fs = NsStatfs(block_size: 4096, blocks: 100, blocks_free: 40, files: 20, files_free: 5)
+    check((try! Reply.statfs_of(&Reply.statfs(&fs))) == fs, "statfs reads back")
+    check(Reply.statfs(&fs).len == 48 && Reply.statfs(&fs).bytes[9] == 0x10, "statfs's layout")
+    let dr = DirRead(count: 300, next: 12)
+    let df = Reply.readdir(&dr)
+    check(df.len == 24 && df.bytes[8] == 0x2C && df.bytes[9] == 1 && df.bytes[16] == 12,
+          "readdir: the count at 8, the next cookie at 16")
+    check((try! Reply.readdir_of(&df)) == dr, "readdir reads back")
+}
+
+func inl_request(path: [UInt8; MAX_INLINE_DATA]) -> Request {
+    Request.stat(0).with_inline(&path, 88)
+}

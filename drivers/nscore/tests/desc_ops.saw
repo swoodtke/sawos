@@ -1,0 +1,369 @@
+// Every description op and each of its refusals, over one server and the test
+// tree: Open's connection, Read and Write by areas and inline, pread and
+// pwrite, O_APPEND, Seek, Fstat, Truncate, Readdir, SetFlags, the ops the
+// tree answers, wrong-connection ops, and close.
+
+import nscore.{Conn, NsCore, Path, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, serve}
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind, Frame, MAX_INLINE_DATA, NsErr, NsOp, NsStat, Reply, Request}
+
+func st(net: &Net, e: Int) -> NsErr {
+    if not net.answered(e) {
+        print("unanswered request {e}")
+        return NsErr.EIO
+    }
+    net.status(e)
+}
+
+func main() {
+    open_and_close()
+    reads()
+    writes()
+    seek_stat_truncate()
+    readdir()
+    refusals()
+}
+
+func open_and_close() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/hello", "hello world")
+    let e = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/hello"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, e) == NsErr.Ok, "an Open of a file")
+    let opened = try! Reply.opened_of(&net.reply(e))
+    check(opened.kind == FileKind.Regular && opened.size == 11, "its kind and size")
+    check(net.carried(e) > 0 && net.conns_made == 1, "a connection made, its inlet carried")
+    let slot = core.descs.slot_of(Conn(id: net.carried(e)))
+    check(slot >= 0 && core.descs.count() == 1, "one description")
+
+    // A second description of the same file, then both close.
+    let slot2 = open_at(&var net, 0, &var core, &var fs, 9, "/hello", 0)
+    check(core.descs.count() == 2 && fs.released == 0, "two descriptions, none released")
+    core.desc_closed(&var net, &var fs, slot)
+    check(core.descs.count() == 1 && fs.released == 0, "one closed, the file is still open")
+    core.desc_closed(&var net, &var fs, slot2)
+    check(core.descs.count() == 0 && fs.released == 1 && fs.last_released == f.id,
+          "the last close releases the file")
+    check(net.conns_closed == 2, "both connections were closed")
+    core.desc_closed(&var net, &var fs, slot2)
+    check(fs.released == 1, "a close of a closed slot is nothing")
+
+    // An Open that finds nothing makes no connection.
+    let made = net.conns_made
+    let e2 = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/nope"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, e2) == NsErr.ENOENT && net.conns_made == made, "ENOENT, no connection")
+    // O_CREAT makes the file.
+    let e3 = net.call(0, Source.Ns, &Request.open(0x40, 0x180), 9, Lent.text("/new"),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, e3) == NsErr.Ok && fs.find(&Path.of("/new")) >= 0, "O_CREAT")
+    // A connection that cannot be made, and a table that is full.
+    net.conn_room = 0
+    let e4 = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/hello"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, e4) == NsErr.EMFILE && core.descs.count() == 1, "no connection: EMFILE")
+    net.conn_room = -1
+    var k = 0
+    while k < 40 && core.descs.count() < 32 {
+        let q = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/hello"),
+                         Lent.absent())
+        serve(&var net, 0, &var core, &var fs)
+        net.release(q)
+        k = k + 1
+    }
+    let closed = net.conns_closed
+    let e5 = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/hello"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, e5) == NsErr.EMFILE, "a full description table: EMFILE")
+    check(net.conns_closed == closed + 1, "the connection made for it was given back")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func reads() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_file("/hello", "hello world")
+    let d = open_at(&var net, 0, &var core, &var fs, 9, "/hello", 0)
+
+    let r1 = net.call(0, Source.Desc(d), &Request.read(5), 9, Lent.sink(5), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, r1) == NsErr.Ok && try! Reply.counted(&net.reply(r1)) == 5, "read 5")
+    check(net.byte(r1, 0, 0) == 0x68 && net.byte(r1, 0, 4) == 0x6F, "the bytes")
+    check(core.descs.items[d].offset == 5, "the description's offset moved")
+    let r2 = net.call(0, Source.Desc(d), &Request.read(100), 9, Lent.sink(100), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(try! Reply.counted(&net.reply(r2)) == 6 && net.byte(r2, 0, 0) == 0x20,
+          "a read past the end is short")
+    let r3 = net.call(0, Source.Desc(d), &Request.read(10), 9, Lent.sink(10), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(try! Reply.counted(&net.reply(r3)) == 0, "at the end, nothing")
+
+    // pread: its own offset, and the shared one stays.
+    let p = net.call(0, Source.Desc(d), &Request.read_at(5, 6), 9, Lent.sink(5), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(try! Reply.counted(&net.reply(p)) == 5 && net.byte(p, 0, 0) == 0x77,
+          "pread at 6 reads world")
+    check(core.descs.items[d].offset == 11, "and moves no shared offset")
+
+    // No area lent: the bytes ride the reply.
+    let s = net.call(0, Source.Desc(d), &Request.seek(2, 0), 9, Lent.absent(), Lent.absent())
+    let i1 = net.call(0, Source.Desc(d), &Request.read(4), 9, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(try! Reply.data_len(&net.reply(i1)) == 4, "an inline read answers its length")
+    check(net.reply(i1).bytes[8] == 0x6C && net.reply(i1).bytes[11] == 0x20, "llo ")
+    let i2 = net.call(0, Source.Desc(d), &Request.read(121), 9, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, i2) == NsErr.EINVAL, "too much to ride the reply, and no area")
+
+    // Two areas: a read of 6000 bytes into 4096 and 2048.
+    var big = TestFs.new()
+    big.add_filled("/big", 9000, 0x5A)
+    var bcore = NsCore.new(false)
+    let bd = open_at(&var net, 1, &var bcore, &var big, 9, "/big", 0)
+    let b1 = net.call(1, Source.Desc(bd), &Request.read(6000), 9, Lent.sink(4096), Lent.sink(2048))
+    serve(&var net, 1, &var bcore, &var big)
+    check(st(&net, b1) == NsErr.Ok && try! Reply.counted(&net.reply(b1)) == 6000,
+          "a read over two areas")
+    check(net.byte(b1, 0, 4095) == 0x5A && net.byte(b1, 1, 1903) == 0x5A &&
+          net.byte(b1, 1, 1904) == 0, "4096 in the first area, 1904 in the second")
+    check(bcore.descs.items[bd].offset == 6000, "the offset moved by what was read")
+
+    // A request that asks for more than it lent, and more than a request moves.
+    let x1 = net.call(0, Source.Desc(d), &Request.read(50), 9, Lent.sink(10), Lent.absent())
+    let x2 = net.call(1, Source.Desc(bd), &Request.read(8193), 9, Lent.sink(4096),
+                      Lent.sink(4096))
+    serve(&var net, 0, &var core, &var fs)
+    serve(&var net, 1, &var bcore, &var big)
+    check(st(&net, x1) == NsErr.EINVAL && st(&net, x2) == NsErr.EINVAL,
+          "a length past the areas, or past 8 KiB, is refused")
+    // A read lent only a Read area has nowhere to put bytes: the areas are
+    // not its direction.
+    let x3 = net.call(0, Source.Desc(d), &Request.read(4), 9, Lent.text("abcd"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func writes() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "0123456789")
+    let w = open_at(&var net, 0, &var core, &var fs, 9, "/f", 2)
+
+    let w1 = net.call(0, Source.Desc(w), &Request.write(3), 9, Lent.text("abc"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(try! Reply.counted(&net.reply(w1)) == 3, "write 3")
+    check(fs.byte(f, 0) == 0x61 && fs.byte(f, 3) == 0x33 && core.descs.items[w].offset == 3,
+          "at the offset, which moves")
+    // pwrite: its own offset.
+    let w2 = net.call(0, Source.Desc(w), &Request.write_at(2, 8), 9, Lent.text("XY"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(fs.byte(f, 8) == 0x58 && core.descs.items[w].offset == 3, "pwrite moves no shared offset")
+    // Inline bytes.
+    var inl: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+    inl[0] = 0x71
+    inl[1] = 0x72
+    let w3 = net.call(0, Source.Desc(w), &Request.write(2).with_inline(&inl, 2), 9,
+                      Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(try! Reply.counted(&net.reply(w3)) == 2 && fs.byte(f, 3) == 0x71, "an inline write")
+    let w4 = net.call(0, Source.Desc(w), &Request.write(5).with_inline(&inl, 2), 9,
+                      Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, w4) == NsErr.EINVAL, "an inline write whose length is not the bytes")
+    // Two areas: 5000 bytes, from two areas, whole.
+    var big = TestFs.new()
+    let bf = big.add_file("/big", "")
+    var bcore = NsCore.new(false)
+    let bw = open_at(&var net, 1, &var bcore, &var big, 9, "/big", 1)
+    let b1 = net.call(1, Source.Desc(bw), &Request.write(6000), 9, Lent.counting(4096, 0),
+                      Lent.counting(2048, 7))
+    serve(&var net, 1, &var bcore, &var big)
+    check(try! Reply.counted(&net.reply(b1)) == 6000 && big.size_of(bf) == 6000,
+          "a write over two areas")
+    check(big.byte(bf, 4095) == ((4095 % 251) as UInt8) && big.byte(bf, 4096) == 7 &&
+          big.byte(bf, 4097) == 8, "area 0 then area 1, in order")
+    // A write that lends less than it says.
+    let b2 = net.call(1, Source.Desc(bw), &Request.write(100), 9, Lent.filled(10, 1), Lent.absent())
+    serve(&var net, 1, &var bcore, &var big)
+    check(st(&net, b2) == NsErr.EINVAL, "a length past the areas")
+    // The file system is full: a short write, and the offset follows.
+    let nospace = big.add_file("/full", "")
+    let fw = open_at(&var net, 1, &var bcore, &var big, 9, "/full", 1)
+    var wrote = 0
+    var t = 0
+    while t < 12 {
+        let q = net.call(1, Source.Desc(fw), &Request.write(4096), 9, Lent.filled(4096, 9),
+                         Lent.absent())
+        serve(&var net, 1, &var bcore, &var big)
+        wrote = wrote + (try! Reply.counted(&net.reply(q)) as Int)
+        net.release(q)
+        t = t + 1
+    }
+    check(wrote == 36864 && bcore.descs.items[fw].offset == 36864,
+          "a full file system takes what fits, and the offset says so")
+
+    // O_APPEND: the write goes to the end whatever the offset.
+    var afs = TestFs.new()
+    let af = afs.add_file("/log", "AAAA")
+    var acore = NsCore.new(false)
+    let a = open_at(&var net, 2, &var acore, &var afs, 9, "/log", 0x401)
+    let a1 = net.call(2, Source.Desc(a), &Request.write(2), 9, Lent.text("bb"), Lent.absent())
+    let a2 = net.call(2, Source.Desc(a), &Request.write(2), 9, Lent.text("cc"), Lent.absent())
+    serve(&var net, 2, &var acore, &var afs)
+    check(afs.size_of(af) == 8 && afs.byte(af, 4) == 0x62 && afs.byte(af, 6) == 0x63,
+          "appended, in order")
+    // SetFlags turns it off, and on.
+    let s1 = net.call(2, Source.Desc(a), &Request.set_flags(0), 9, Lent.absent(), Lent.absent())
+    serve(&var net, 2, &var acore, &var afs)
+    check(not acore.descs.items[a].append, "SetFlags clears O_APPEND")
+    let s2 = net.call(2, Source.Desc(a), &Request.set_flags(0x400), 9, Lent.absent(),
+                      Lent.absent())
+    serve(&var net, 2, &var acore, &var afs)
+    check(acore.descs.items[a].append, "and sets it")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func seek_stat_truncate() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/hello", "hello world")
+    let d = open_at(&var net, 0, &var core, &var fs, 9, "/hello", 2)
+
+    let s1 = net.call(0, Source.Desc(d), &Request.seek(4, 0), 9, Lent.absent(), Lent.absent())
+    let s2 = net.call(0, Source.Desc(d), &Request.seek(3, 1), 9, Lent.absent(), Lent.absent())
+    let s3 = net.call(0, Source.Desc(d), &Request.seek(0xFFFF_FFFF_FFFF_FFFE, 2), 9,
+                      Lent.absent(), Lent.absent())
+    let s4 = net.call(0, Source.Desc(d), &Request.seek(0xFFFF_FFFF_FFFF_FFF0, 1), 9,
+                      Lent.absent(), Lent.absent())
+    let s5 = net.call(0, Source.Desc(d), &Request.seek(1, 3), 9, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(try! Reply.counted(&net.reply(s1)) == 4, "SEEK_SET")
+    check(try! Reply.counted(&net.reply(s2)) == 7, "SEEK_CUR")
+    check(try! Reply.counted(&net.reply(s3)) == 9, "SEEK_END with a negative offset")
+    check(st(&net, s4) == NsErr.EINVAL && core.descs.items[d].offset == 9, "before the start")
+    check(st(&net, s5) == NsErr.EINVAL, "a whence that is none")
+
+    let fst = net.call(0, Source.Desc(d), &Request.fstat(), 9, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let stat = try! Reply.stat_of(&net.reply(fst))
+    check(stat.size == 11 && stat.kind == FileKind.Regular && stat.ino == f.id, "Fstat")
+
+    let t1 = net.call(0, Source.Desc(d), &Request.truncate(5), 9, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, t1) == NsErr.Ok && fs.size_of(f) == 5, "Truncate")
+    let t2 = net.call(0, Source.Desc(d), &Request.truncate(8), 9, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(fs.size_of(f) == 8 && fs.all(f, 5, 3, 0), "Truncate longer reads zeros")
+
+    // The ops the tree answers: Ioctl, Poll, Image.
+    let o1 = net.call(0, Source.Desc(d), &Request.ioctl(0x5401), 9, Lent.absent(), Lent.absent())
+    let o2 = net.call(0, Source.Desc(d), &Request.poll(1), 9, Lent.absent(), Lent.absent())
+    let o3 = net.call(0, Source.Desc(d), &Request.image(), 9, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, o1) == NsErr.ENOTTY, "Ioctl on a file is ENOTTY, the tree's answer")
+    check(st(&net, o2) == NsErr.ENOSYS, "Poll is the tree's")
+    check(st(&net, o3) == NsErr.Ok, "Image is the tree's")
+}
+
+func readdir() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_file("/a", "")
+    fs.add_dir("/d")
+    fs.add_file("/b", "")
+    let d = open_at(&var net, 0, &var core, &var fs, 9, "/", 0)
+
+    let r1 = net.call(0, Source.Desc(d), &Request.readdir(0, 64), 9, Lent.sink(64), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let dr = try! Reply.readdir_of(&net.reply(r1))
+    check(dr.count == 9 && dr.next == 3, "three entries of three bytes")
+    check(net.byte(r1, 0, 0) == 1 && net.byte(r1, 0, 1) == 1 && net.byte(r1, 0, 2) == 0x61 &&
+          net.byte(r1, 0, 3) == 2 && net.byte(r1, 0, 5) == 0x64, "kind, length, name")
+    let r2 = net.call(0, Source.Desc(d), &Request.readdir(0, 7), 9, Lent.sink(7), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let dr2 = try! Reply.readdir_of(&net.reply(r2))
+    check(dr2.count == 6 && dr2.next == 2, "an entry that does not fit waits for the next call")
+    let r3 = net.call(0, Source.Desc(d), &Request.readdir(dr2.next, 64), 9, Lent.sink(64),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let dr3 = try! Reply.readdir_of(&net.reply(r3))
+    check(dr3.count == 3 && dr3.next == 3 && net.byte(r3, 0, 2) == 0x62, "and is there")
+    let r4 = net.call(0, Source.Desc(d), &Request.readdir(3, 64), 9, Lent.sink(64), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check((try! Reply.readdir_of(&net.reply(r4))).count == 0, "no more")
+    // Over two areas: the entries are one buffer.
+    let r5 = net.call(0, Source.Desc(d), &Request.readdir(0, 64), 9, Lent.sink(4), Lent.sink(60))
+    serve(&var net, 0, &var core, &var fs)
+    check((try! Reply.readdir_of(&net.reply(r5))).count == 9 && net.byte(r5, 0, 3) == 2 &&
+          net.byte(r5, 1, 0) == 1 && net.byte(r5, 1, 1) == 0x64, "an entry across the boundary")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func refusals() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_file("/f", "data")
+    fs.add_dir("/dir")
+    let ro = open_at(&var net, 0, &var core, &var fs, 9, "/f", 0)
+    let wo = open_at(&var net, 0, &var core, &var fs, 9, "/f", 1)
+    let dr = open_at(&var net, 0, &var core, &var fs, 9, "/dir", 0)
+
+    let a1 = net.call(0, Source.Desc(wo), &Request.read(2), 9, Lent.sink(2), Lent.absent())
+    let a2 = net.call(0, Source.Desc(ro), &Request.write(2), 9, Lent.text("ab"), Lent.absent())
+    let a3 = net.call(0, Source.Desc(dr), &Request.read(2), 9, Lent.sink(2), Lent.absent())
+    let a4 = net.call(0, Source.Desc(dr), &Request.write(2), 9, Lent.text("ab"), Lent.absent())
+    let a5 = net.call(0, Source.Desc(ro), &Request.truncate(0), 9, Lent.absent(), Lent.absent())
+    let a6 = net.call(0, Source.Desc(ro), &Request.readdir(0, 8), 9, Lent.sink(8), Lent.absent())
+    let a7 = net.call(0, Source.Desc(ro), &Request.lookup(0, 0), 9, Lent.text("x"), Lent.absent())
+    let a8 = net.call(0, Source.Desc(ro), &Request.stat(0), 9, Lent.text("/f"), Lent.absent())
+    let a9 = net.call(0, Source.Desc(ro), &Request.mount(), 9, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, a1) == NsErr.EBADF, "a read of a write-only description")
+    check(st(&net, a2) == NsErr.EBADF, "a write to a read-only description")
+    check(st(&net, a3) == NsErr.EISDIR, "a read of a directory")
+    check(st(&net, a4) == NsErr.EISDIR || st(&net, a4) == NsErr.EBADF, "a write to a directory")
+    check(st(&net, a5) == NsErr.EBADF, "a truncate through a read-only description")
+    check(st(&net, a6) == NsErr.ENOTDIR, "Readdir of a file")
+    check(st(&net, a7) == NsErr.ENOTDIR, "Lookup in a file")
+    check(st(&net, a8) == NsErr.EINVAL, "a path op on a description")
+    check(st(&net, a9) == NsErr.EINVAL, "a mount op on a description")
+
+    // Begin refusals.
+    let b1 = net.call(0, Source.Desc(dr), &Request.begin(false, 9000, 0), 9, Lent.absent(),
+                      Lent.absent())
+    let b2 = net.call(0, Source.Desc(ro), &Request.begin(true, 9000, 0), 9, Lent.absent(),
+                      Lent.absent())
+    let b3 = net.call(0, Source.Desc(wo), &Request.begin(false, 9000, 0), 9, Lent.absent(),
+                      Lent.absent())
+    let b4 = net.call(0, Source.Desc(ro), &Request.begin(false, 0, 0), 9, Lent.absent(),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, b1) == NsErr.EINVAL, "Begin on a directory: EINVAL")
+    check(st(&net, b2) == NsErr.EBADF, "a write Begin on a read-only description: EBADF")
+    check(st(&net, b3) == NsErr.EBADF, "a read Begin on a write-only description: EBADF")
+    check(st(&net, b4) == NsErr.EINVAL, "a Begin of nothing")
+
+    // Malformed requests.
+    let m1 = net.call_raw(0, Source.Desc(ro), Frame.zeroed(3), 9)
+    var bad = Request.read(4).encode()
+    bad.bytes[1] = 0x80
+    let m2 = net.call_raw(0, Source.Desc(ro), bad, 9)
+    var unknown = Request.read(4).encode()
+    unknown.bytes[0] = 99
+    let m3 = net.call_raw(0, Source.Desc(ro), unknown, 9)
+    serve(&var net, 0, &var core, &var fs)
+    check(st(&net, m1) == NsErr.EINVAL && st(&net, m2) == NsErr.EINVAL, "malformed: EINVAL")
+    check(st(&net, m3) == NsErr.ENOSYS, "an unknown op: ENOSYS")
+    check(core.refused >= 12, "refusals are counted")
+    check(net.violations == 0, "no area op outside what was lent")
+}

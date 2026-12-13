@@ -1,0 +1,162 @@
+//! A request as the driver hands it to the core, and the area copies the core
+//! makes for it.
+//!
+//! Every copy is held to the lengths the server was given or asked. A request
+//! the server took itself carries its meta (each area's access and length). A
+//! forwarded one does not, so the server asks `Port.area_len` first, which
+//! never faults, and refuses a skip that lies past the length with `EINVAL`
+//! without copying anything. A copy that answers `AreaEnd.Gone` is "the
+//! client's lend is over": the caller drops the request and releases what it
+//! set aside for it.
+
+import nscore.path.{Path}
+import nscore.port.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Link, Ob, Port}
+import nscore.tree.{Buf}
+import nsproto.{AREAS, AREA_BYTES, Frame, NsErr, PATH_MAX, PIECE_BYTES, Request}
+
+/// The connection a request arrived on.
+public enum Source {
+    /// A server's namespace connection.
+    case Ns,
+    /// An open description's connection, by slot.
+    case Desc(slot: Int),
+    /// A mount handle, by the mount's index.
+    case Mount(point: Int),
+}
+
+@synthesize
+extension Source: Equatable {}
+
+/// A request taken from the server's Waiter: the driver says which obligation
+/// answers it and which connection it came on.
+public struct Incoming {
+    public ob: Ob,
+    public source: Source,
+    public frame: Frame,
+    /// The kernel pid the message was stamped with: the sender's, or the
+    /// forwarder's.
+    public pid: UInt32,
+    /// Whether the obligation was carried to this server in a message, so
+    /// that it never saw the request's meta.
+    public forwarded: Bool,
+    /// The request's meta; meaningless when `forwarded`.
+    public areas: [AreaMeta; AREAS],
+    /// The inlet a `Mount` carries.
+    public carried: Link?,
+}
+
+/// Why the core stopped.
+public enum Fail {
+    /// The request is refused with this status.
+    case Refuse(e: NsErr),
+    /// The client's lend is over: drop the request.
+    case Drop,
+}
+
+@synthesize
+extension Fail: Equatable {}
+
+/// How many bytes of path `area` the request lent: its meta says, for a
+/// request this server took, and for one forwarded to it the op of no bytes
+/// asks, which never faults on what was lent.
+public func path_lent<P: Port>(port: &var P, inc: &Incoming, area: Int) -> Result<Int, Fail> {
+    if inc.forwarded {
+        return try port.area_len(inc.ob, area, AreaDir.Read) catch { return Fail.Drop }
+    }
+    let m = inc.areas[area]
+    if m.access != AreaAccess.Read { return Fail.Refuse(NsErr.EINVAL) }
+    return m.len
+}
+
+/// Reads path `area` of the request, of which `lent` bytes were lent: the
+/// bytes from the skip on, checked canonical. A skip past what was lent is
+/// `EINVAL`, and nothing is copied for it.
+public func read_path<P: Port>(port: &var P, inc: &Incoming, req: &Request, area: Int,
+                               lent: Int) -> Result<Path, Fail> {
+    var chunk = Chunk.empty()
+    if req.is_inline() {
+        if area != 0 { return Fail.Refuse(NsErr.EINVAL) }
+        var i = 0
+        while i < req.inline_len {
+            chunk.bytes[i] = req.inline[i]
+            i = i + 1
+        }
+        let p = try Path.canonical(&chunk.bytes, req.inline_len, false) catch {
+            return Fail.Refuse(error)
+        }
+        return p
+    }
+    let skip = req.skip as Int
+    if skip > lent { return Fail.Refuse(NsErr.EINVAL) }
+    let n = lent - skip
+    if n > 0 {
+        try port.read_area(inc.ob, area, skip, n, &var chunk) catch { return Fail.Drop }
+    }
+    let p = try Path.canonical(&chunk.bytes, n, skip > 0) catch {
+        return Fail.Refuse(error)
+    }
+    return p
+}
+
+/// How many bytes the request lent for `want`.
+public func lent_bytes(areas: &[AreaMeta; AREAS], want: AreaAccess) -> Int {
+    var n = 0
+    var i = 0
+    while i < AREAS {
+        if areas[i].access == want { n = n + areas[i].len }
+        i = i + 1
+    }
+    n
+}
+
+/// Copies `len` bytes of the request's `Read` areas, in order, into `buf`.
+/// The areas hold at least `len`: the caller checks `lent_bytes`.
+public func gather<P: Port>(port: &var P, ob: Ob, areas: &[AreaMeta; AREAS], len: Int,
+                            buf: &var Buf) -> Result<Void, AreaEnd> {
+    var at = 0
+    var i = 0
+    while i < AREAS && at < len {
+        if areas[i].access == AreaAccess.Read {
+            var n = areas[i].len
+            if n > len - at { n = len - at }
+            if n > 0 {
+                var chunk = Chunk.empty()
+                try port.read_area(ob, i, 0, n, &var chunk)
+                var j = 0
+                while j < n {
+                    buf.bytes[at + j] = chunk.bytes[j]
+                    j = j + 1
+                }
+                at = at + n
+            }
+        }
+        i = i + 1
+    }
+    return
+}
+
+/// Copies the first `len` bytes of `buf` into the request's `Write` areas, in
+/// order. The areas hold at least `len`.
+public func scatter<P: Port>(port: &var P, ob: Ob, areas: &[AreaMeta; AREAS], len: Int,
+                             buf: &Buf) -> Result<Void, AreaEnd> {
+    var at = 0
+    var i = 0
+    while i < AREAS && at < len {
+        if areas[i].access == AreaAccess.Write {
+            var n = areas[i].len
+            if n > len - at { n = len - at }
+            if n > 0 {
+                var chunk = Chunk.empty()
+                var j = 0
+                while j < n {
+                    chunk.bytes[j] = buf.bytes[at + j]
+                    j = j + 1
+                }
+                try port.write_area(ob, i, 0, n, &chunk)
+                at = at + n
+            }
+        }
+        i = i + 1
+    }
+    return
+}

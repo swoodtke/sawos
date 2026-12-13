@@ -1,0 +1,210 @@
+// The mount table and forwarding: the longest point wins on whole components,
+// the prefix is stripped and the obligation carried, so the last server
+// answers the client; a path read at three offsets through three servers; a
+// far server's length query before it trusts a skip; and a server that dies
+// in the middle of a chain.
+
+import nscore.{Link, MountState, NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve}
+import nscore.notree.{NoTree}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, NsOp, Request}
+
+/// Declares `point` on `host` and mounts server `far` there, through the
+/// mount handle the plan would have made.
+func mount_at(net: &var Net, host_id: Int, host: &var NsCore, point: String, far: Int) {
+    let idx = try! host.declare(point)
+    let e = net.call_mount(host_id, Source.Mount(idx), 40, Link(id: far))
+    var none = NoTree.new()
+    serve(&var net, host_id, &var host, &var none)
+    check(net.status(e) == NsErr.Ok, "mount {point}")
+}
+
+func main() {
+    longest_prefix_on_components()
+    three_servers_three_offsets()
+    a_far_server_asks_before_it_trusts()
+    a_server_that_dies_in_the_chain()
+}
+
+/// `/dev` is not `/devices`, and a point at `/` takes the rest.
+func longest_prefix_on_components() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var dev = NsCore.new(false)
+    var devices = NsCore.new(false)
+    var rest = NsCore.new(false)
+    var fs_dev = TestFs.new()
+    var fs_devices = TestFs.new()
+    var fs_rest = TestFs.new()
+    mount_at(&var net, 0, &var host, "/dev", 1)
+    mount_at(&var net, 0, &var host, "/devices", 2)
+    mount_at(&var net, 0, &var host, "", 3)
+
+    let e1 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/dev/null"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var dev, &var fs_dev)
+    check(net.status(e1) == NsErr.ENOENT, "the answer comes from /dev's server")
+    check(fs_dev.last_a.is_text("/null"), "/dev/null reaches /dev's server as /null")
+
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/devices/x"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 2, &var devices, &var fs_devices)
+    check(net.status(e2) == NsErr.ENOENT, "the answer comes from /devices' server")
+    check(fs_devices.last_a.is_text("/x"), "/devices/x reaches its server as /x")
+    check(fs_dev.path_ops == 1, "/dev saw no other request")
+
+    let e3 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/dev"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var dev, &var fs_dev)
+    check(net.status(e3) == NsErr.Ok, "the mount point itself is the root of its server")
+    check(fs_dev.last_a.is_root() && fs_dev.path_ops == 2, "/dev reaches /dev's server as /")
+
+    let e4 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/devx/y"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 3, &var rest, &var fs_rest)
+    check(fs_rest.last_a.is_text("/devx/y"), "/devx is not /dev: the root mount takes it whole")
+    check(net.status(e4) == NsErr.ENOENT, "answered by the root mount's server")
+
+    let e5 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 3, &var rest, &var fs_rest)
+    check(net.status(e5) == NsErr.Ok && fs_rest.last_a.is_root(), "/ is the root of the root mount")
+    check(net.violations == 0, "no area op outside what was lent")
+    // The forwarder holds nothing: each forward is one message, no copy of
+    // the path.
+    check(net.forwards == 5, "one forward a request")
+}
+
+/// `/a` mounts a server that mounts `/b` over a third: one path read at
+/// offsets 0, 2 and 4.
+func three_servers_three_offsets() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var s0 = NsCore.new(false)
+    var s1 = NsCore.new(false)
+    var s2 = NsCore.new(false)
+    var fs1 = TestFs.new()
+    var fs2 = TestFs.new()
+    let f = fs2.add_file("/c", "found it")
+    let d = fs2.add_dir("/dir")
+    mount_at(&var net, 0, &var s0, "/a", 1)
+    mount_at(&var net, 1, &var s1, "/b", 2)
+
+    let e = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/a/b/c"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    check(not net.answered(e), "the first server has not answered: it forwarded")
+    check(net.pending(1) == 1, "the request is in the second server's inbox")
+    serve(&var net, 1, &var s1, &var fs1)
+    check(not net.answered(e) && net.pending(2) == 1, "and on to the third")
+    serve(&var net, 2, &var s2, &var fs2)
+    check(net.answered(e) && net.status(e) == NsErr.Ok, "the last server answers the client")
+    check(fs2.last_a.is_text("/c"), "the third server read /c, from offset 4")
+    check(fs1.path_ops == 0, "the middle server's tree was not asked")
+    check(net.forwards == 2, "two forwards")
+    check(net.len_queries == 2, "the two forwarded servers asked the length first")
+
+    // Other offsets of the same chain.
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/a/zz"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    check(net.status(e2) == NsErr.ENOENT && fs1.last_a.is_text("/zz"),
+          "the middle server resolves what is its own, read from offset 2")
+    let e3 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/a"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    check(net.status(e3) == NsErr.Ok && fs1.last_a.is_root(), "/a is the middle server's root")
+    let e4 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/a/b"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    serve(&var net, 2, &var s2, &var fs2)
+    check(net.status(e4) == NsErr.Ok && fs2.last_a.is_root(), "/a/b is the third server's root")
+
+    // An Open at the end of the chain makes its connection in the last
+    // server, and the reply reaches the client with it.
+    let e5 = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/a/b/c"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    serve(&var net, 2, &var s2, &var fs2)
+    check(net.status(e5) == NsErr.Ok && net.carried(e5) > 0, "the connection rides the reply")
+    check(s2.descs.count() == 1 && s1.descs.count() == 0 && s0.descs.count() == 0,
+          "the description is in the server that holds the file")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A server that was forwarded an obligation never saw the meta: it asks the
+/// length, and a skip past it is refused with nothing copied.
+func a_far_server_asks_before_it_trusts() {
+    var net = Net.new()
+    var far = NsCore.new(false)
+    var fs = TestFs.new()
+    let queries = net.len_queries
+    // A forwarder that claims 50 bytes consumed of a 5-byte path.
+    let e = net.call_forwarded(0, &Request.stat(0).skipping(50), 9, Lent.text("/a/bc"),
+                               Lent.absent())
+    serve(&var net, 0, &var far, &var fs)
+    check(net.status(e) == NsErr.EINVAL, "a skip past the path is EINVAL")
+    check(net.len_queries == queries + 1, "the far server asked the length")
+    check(net.copied == 0, "and copied nothing")
+    check(fs.path_ops == 0, "the tree was not reached")
+    check(net.violations == 0, "the query is not an op outside what was lent")
+
+    // A skip of exactly the length is the root.
+    let e2 = net.call_forwarded(0, &Request.stat(0).skipping(5), 9, Lent.text("/a/bc"),
+                                Lent.absent())
+    serve(&var net, 0, &var far, &var fs)
+    check(net.status(e2) == NsErr.Ok && fs.last_a.is_root(), "a skip of the whole path is the root")
+
+    // The two paths of a Rename: both are asked before either is read.
+    let before = net.len_queries
+    let copied = net.copied
+    let e3 = net.call_forwarded(0, &Request.rename().skipping(4), 9, Lent.text("/ab/cd"),
+                                Lent.text("/a"))
+    serve(&var net, 0, &var far, &var fs)
+    check(net.status(e3) == NsErr.EINVAL, "a skip past the second path is EINVAL")
+    check(net.len_queries == before + 2 && net.copied == copied,
+          "both lengths were asked and nothing was copied")
+
+    // A path that was never lent (a Write area in its place) is not a path.
+    let e4 = net.call_forwarded(0, &Request.stat(0), 9, Lent.sink(8), Lent.absent())
+    serve(&var net, 0, &var far, &var fs)
+    check(net.status(e4) == NsErr.EINVAL, "an area lent for the wrong direction holds no path")
+    check(net.violations == 0, "asking is never a violation")
+}
+
+/// A server that dies holding a forwarded obligation: the client is told, and
+/// the host answers `ENXIO` for the mount from then on.
+func a_server_that_dies_in_the_chain() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var s0 = NsCore.new(false)
+    var s1 = NsCore.new(false)
+    var s2 = NsCore.new(false)
+    var fs1 = TestFs.new()
+    var fs2 = TestFs.new()
+    mount_at(&var net, 0, &var s0, "/a", 1)
+    mount_at(&var net, 1, &var s1, "/b", 2)
+
+    let e = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/a/b/c"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    // The request is in the third server's inbox, which dies unserved.
+    net.kill_server(2)
+    check(net.peer_closed(e) && not net.answered(e), "the client is told the server is gone")
+
+    // A request the dying server had taken but not answered is the same.
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/a/b/d"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    check(net.answered(e2) && net.status(e2) == NsErr.ENXIO,
+          "a forward to a dead server is answered ENXIO by the forwarder")
+    check(s1.mounts.items[0].state == MountState.Dead, "the dead server's mount is dead")
+    // The middle server's own tree still answers.
+    let e3 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/a/q"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    check(net.status(e3) == NsErr.ENOENT, "what is not under the dead mount is still served")
+    check(net.violations == 0, "no area op outside what was lent")
+}

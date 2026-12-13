@@ -141,7 +141,16 @@ drivers/           # userspace device drivers and the protocol packages their
                    # svc-uart-esp32s3/ is the ESP32-S3's UART0 driver on it,
                    # interrupt-driven both ways, which holds the console claim
                    # while it serves and whose rings and thresholds are its
-                   # build input `uartconfig`; svc-radio-esp32s3/ is the
+                   # build input `uartconfig`; nsproto/ is the namespace
+                   # protocol's wire (the path ops, the description ops, the
+                   # mount handle's) and nscore/ the namespace servers' hosted
+                   # core: path reading from the forwarded offset and the
+                   # canonical check, the mount table, forwarding, covered
+                   # names, held lookups, the descriptions, the area copies and
+                   # each file's readers-writer lock with its transfers, over
+                   # a `Port` trait and an `NsTree` trait, with a fake
+                   # transport that models areas and both outcomes of a bad
+                   # one; svc-radio-esp32s3/ is the
                    # ESP32-S3's radio as far as its link: Espressif's Wi-Fi,
                    # PHY, coexistence and BLE archives linked windowed behind
                    # stub adapter tables, against the mask ROM's scripts (its
@@ -296,9 +305,22 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/pktring/`, `drivers/netdevproto/`, `drivers/hciproto/`,
 `drivers/wlanproto/`, `drivers/wlanserve/`, `drivers/netdevserve/`,
 `drivers/sockproto/`, `drivers/netstack/`, `drivers/netserve/`,
-`drivers/virtio/`, `drivers/openeth/`, `tools/netpeer/` and `rt/common/`,
+`drivers/virtio/`, `drivers/openeth/`, `drivers/nsproto/`,
+`drivers/nscore/`, `tools/netpeer/` and `rt/common/`,
 the runtime's heap and generator),
-which need no emulator and print nothing when they pass. A full run also
+which need no emulator and print nothing when they pass. A hosted package
+shows that a check it makes can fail through `HOSTED_MUTANTS`, not through a
+test-only branch in its code: each row names a package, a file in it, an exact
+text edit that breaks one rule (it must match once) and the test that must go
+red. The runner copies the package and what it reaches by path to a scratch
+directory, applies the edit, keeps only that test, and fails the run, naming
+the mutant, unless `blade test` reports the test failed (a mutant that passes,
+that does not compile, or whose edit matches no or several places is a
+failure); a mutant red as it must be prints nothing. They run with
+`HOSTED_TESTS` in an unnarrowed `make sos-test`; `--mutant NAME` (repeatable,
+comma-separated, or `all`) runs some alone. A package's scenarios are tests
+that pass on its real code, and each rule one holds gets a row. A full run
+also
 compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails
 unless `sosrt.wipe.wipe` holds `store volatile`, which no test of a buffer's
 value can tell from a plain store. Per profile it writes

@@ -1,0 +1,103 @@
+//! Helpers the hosted tests share: serving a server's inbox over a tree,
+//! opening a description, and holding an answer.
+
+import nscore.areas.{Incoming, Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{Conn, Link}
+import nscore.serve.{NsCore}
+import nscore.tree.{NsTree}
+import nsproto.{NsErr, Request}
+
+/// Serves every request in `server`'s inbox, and answers how many.
+public func serve<T: NsTree>(net: &var Net, server: Int, core: &var NsCore,
+                             tree: &var T) -> Int {
+    var n = 0
+    while let inc = net.take(server) {
+        core.request(&var net, &var tree, &inc)
+        n = n + 1
+    }
+    n
+}
+
+/// Holds `ok`, naming what failed when it does not.
+public func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// A `Begin` posted as client `pid` on description `slot`: its claim is the
+/// answer's number, held by the test.
+public func send_begin(net: &var Net, server: Int, slot: Int, pid: UInt32, token: UInt8,
+                       write: Bool, total: UInt64) -> Int {
+    net.call(server, Source.Desc(slot), &Request.begin(write, total, token), pid, Lent.absent(),
+             Lent.absent())
+}
+
+/// A `Begin` of a `pread` or `pwrite`, with its explicit start.
+public func send_begin_at(net: &var Net, server: Int, slot: Int, pid: UInt32, token: UInt8,
+                          write: Bool, total: UInt64, start: UInt64) -> Int {
+    net.call(server, Source.Desc(slot), &Request.begin_at(write, total, token, start), pid,
+             Lent.absent(), Lent.absent())
+}
+
+/// A write piece of `len` bytes (at most 8 KiB), each `fill`, lent as one
+/// area or two.
+public func send_write_piece(net: &var Net, server: Int, slot: Int, pid: UInt32, token: UInt8,
+                             len: Int, fill: UInt8) -> Int {
+    var first = len
+    if first > 4096 { first = 4096 }
+    var second = Lent.absent()
+    if len > 4096 { second = Lent.filled(len - 4096, fill) }
+    net.call(server, Source.Desc(slot), &Request.write_piece(len as UInt32, token), pid,
+             Lent.filled(first, fill), second)
+}
+
+/// A read piece of `len` bytes (at most 8 KiB), lent as one area or two to
+/// write into.
+public func send_read_piece(net: &var Net, server: Int, slot: Int, pid: UInt32, token: UInt8,
+                            len: Int) -> Int {
+    var first = len
+    if first > 4096 { first = 4096 }
+    var second = Lent.absent()
+    if len > 4096 { second = Lent.sink(len - 4096) }
+    net.call(server, Source.Desc(slot), &Request.read_piece(len as UInt32, token), pid,
+             Lent.sink(first), second)
+}
+
+/// Whether the first `len` bytes a read answered into its areas are all `b`.
+public func sink_is(net: &Net, e: Int, len: Int, b: UInt8) -> Bool {
+    var i = 0
+    while i < len {
+        var a = 0
+        var at = i
+        if i >= 4096 {
+            a = 1
+            at = i - 4096
+        }
+        if net.byte(e, a, at) != b { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// The count a reply carries, or 0 when it is not a count.
+public func count_of(net: &Net, e: Int) -> UInt64 {
+    if not net.answered(e) { return 0 }
+    if net.status(e) != NsErr.Ok { return 0 }
+    net.reply(e).word(8)
+}
+
+/// An `Open` of `path` as client `pid`, served; answers the description's
+/// slot, which the test holds the open to have succeeded for.
+public func open_at<T: NsTree>(net: &var Net, server: Int, core: &var NsCore, tree: &var T,
+                               pid: UInt32, path: String, flags: UInt32) -> Int {
+    let e = net.call(server, Source.Ns, &Request.open(flags, 0x1A4), pid, Lent.text(path),
+                     Lent.absent())
+    serve(&var net, server, &var core, &var tree)
+    check(net.answered(e), "the Open of {path} was answered")
+    let got = net.status(e)
+    check(got == NsErr.Ok, "the Open of {path} succeeded, not {got as UInt8}")
+    core.descs.slot_of(Conn(id: net.carried(e)))
+}

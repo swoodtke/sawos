@@ -1,0 +1,336 @@
+//! A small in-memory tree for the tests: a flat table of files and
+//! directories, found by their paths relative to the server's root.
+//!
+//! It is `NsTree` and nothing more: no lock, no description, no offset, which
+//! are `NsCore`'s. It records the last path op it was given (`last_op`,
+//! `last_a`, `last_b`) so a test can hold what reached it, counts the files
+//! `released` and the writes it took, and refuses a write past its room
+//! (`NODE_BYTES`) by taking fewer bytes, as a full file system does.
+
+import nscore.mounts.{Point}
+import nscore.path.{Path}
+import nscore.tree.{Buf, DirChunk, FileId, Found, NsTree}
+import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, NsStatfs, PIECE_BYTES, Reply, Request}
+
+public static MAX_NODES: Int = 6
+public static NODE_BYTES: Int = 36864
+
+public struct Node {
+    public used: Bool,
+    public path: Point,
+    public kind: FileKind,
+    public size: Int,
+    public mode: UInt32,
+    public data: [UInt8; NODE_BYTES],
+}
+
+public struct TestFs {
+    public nodes: [Node; MAX_NODES],
+    public last_op: NsOp,
+    public last_a: Path,
+    public last_b: Path,
+    public path_ops: Int,
+    public writes: Int,
+    public released: Int,
+    public last_released: UInt64,
+}
+
+static O_CREAT: UInt32 = 0x40
+static O_TRUNC: UInt32 = 0x200
+
+extension TestFs {
+    public static func new() -> TestFs {
+        let blank = Node(used: false, path: Point.of(""), kind: FileKind.Regular, size: 0,
+                         mode: 0x1A4, data: [0; NODE_BYTES])
+        TestFs(nodes: [blank; MAX_NODES], last_op: NsOp.Stat, last_a: Path.root(),
+               last_b: Path.root(), path_ops: 0, writes: 0, released: 0, last_released: 0)
+    }
+
+    /// Adds a regular file holding `text`; its `FileId` is the answer.
+    public func add_file(&var self, path: String, text: String) -> FileId {
+        let id = self.add(path, FileKind.Regular)
+        var i = 0
+        while i < text.len() {
+            self.nodes[id.id as Int - 1].data[i] = text.byte_at(i)
+            i = i + 1
+        }
+        self.nodes[id.id as Int - 1].size = text.len()
+        id
+    }
+
+    /// Adds a regular file of `len` bytes, each `fill`.
+    public func add_filled(&var self, path: String, len: Int, fill: UInt8) -> FileId {
+        let id = self.add(path, FileKind.Regular)
+        var i = 0
+        while i < len {
+            self.nodes[id.id as Int - 1].data[i] = fill
+            i = i + 1
+        }
+        self.nodes[id.id as Int - 1].size = len
+        id
+    }
+
+    public func add_dir(&var self, path: String) -> FileId { self.add(path, FileKind.Directory) }
+
+    public func add_node(&var self, path: String, kind: FileKind) -> FileId {
+        self.add(path, kind)
+    }
+
+    func add(&var self, path: String, kind: FileKind) -> FileId {
+        self.add_point(Point.of(path), kind)
+    }
+
+    func add_point(&var self, p: Point, kind: FileKind) -> FileId {
+        var i = 0
+        while i < MAX_NODES {
+            if not self.nodes[i].used {
+                self.nodes[i].used = true
+                self.nodes[i].path = p
+                self.nodes[i].kind = kind
+                self.nodes[i].size = 0
+                return FileId(id: (i + 1) as UInt64)
+            }
+            i = i + 1
+        }
+        assert(false, "the test tree is full")
+        FileId(id: 0)
+    }
+
+    /// The node at `path`, or -1.
+    public func find(&self, path: &Path) -> Int {
+        var i = 0
+        while i < MAX_NODES {
+            if self.nodes[i].used && self.nodes[i].path.len == path.len {
+                var same = true
+                var j = 0
+                while j < path.len {
+                    if self.nodes[i].path.bytes[j] != path.bytes[j] { same = false }
+                    j = j + 1
+                }
+                if same { return i }
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// Byte `i` of the file `f`.
+    public func byte(&self, f: FileId, i: Int) -> UInt8 {
+        self.nodes[f.id as Int - 1].data[i]
+    }
+
+    public func size_of(&self, f: FileId) -> Int { self.nodes[f.id as Int - 1].size }
+
+    /// Whether the file's bytes `[from, from + len)` are all `b`.
+    public func all(&self, f: FileId, from: Int, len: Int, b: UInt8) -> Bool {
+        var i = 0
+        while i < len {
+            if self.nodes[f.id as Int - 1].data[from + i] != b { return false }
+            i = i + 1
+        }
+        true
+    }
+
+    func found(&self, i: Int) -> Found {
+        Found(file: FileId(id: (i + 1) as UInt64), kind: self.nodes[i].kind,
+              size: self.nodes[i].size as UInt64)
+    }
+}
+
+extension TestFs: NsTree {
+    func dir_exists(&self, path: &Path) -> Bool {
+        if path.is_root() { return true }
+        let i = self.find(&path)
+        i >= 0 && self.nodes[i].kind == FileKind.Directory
+    }
+
+    func file_at(&self, path: &Path) -> Found? {
+        if path.is_root() {
+            return Found(file: FileId(id: 0), kind: FileKind.Directory, size: 0)
+        }
+        let i = self.find(&path)
+        if i < 0 { return None }
+        self.found(i)
+    }
+
+    func open(&var self, path: &Path, flags: UInt32, mode: UInt32) -> Result<Found, NsErr> {
+        if path.is_root() {
+            return Found(file: FileId(id: 0), kind: FileKind.Directory, size: 0)
+        }
+        var i = self.find(&path)
+        if i < 0 {
+            if (flags & O_CREAT) == 0 { return NsErr.ENOENT }
+            let id = self.add_point(Point.of_path(&path), FileKind.Regular)
+            i = id.id as Int - 1
+            self.nodes[i].mode = mode
+        }
+        if (flags & O_TRUNC) != 0 { self.nodes[i].size = 0 }
+        return self.found(i)
+    }
+
+    func lookup(&var self, dir: FileId, name: &Path, flags: UInt32,
+                mode: UInt32) -> Result<Found, NsErr> {
+        var p = Path.root()
+        if dir.id != 0 { p = Path.of_point(self.nodes[dir.id as Int - 1].path) }
+        let child = Point.of_path(&p).child_path(&name)
+        return self.open(&child, flags, mode)
+    }
+
+    func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr> {
+        self.last_op = req.op
+        self.last_a = a
+        self.last_b = b
+        self.path_ops = self.path_ops + 1
+        if req.op == NsOp.Stat {
+            if a.is_root() {
+                return Reply.stat(&self.stat_of(-1))
+            }
+            let i = self.find(&a)
+            if i < 0 { return NsErr.ENOENT }
+            return Reply.stat(&self.stat_of(i))
+        }
+        if req.op == NsOp.Statfs {
+            return Reply.statfs(&NsStatfs(block_size: 4096, blocks: 9, blocks_free: 3,
+                                          files: 6, files_free: 2))
+        }
+        return Reply.status(NsErr.Ok)
+    }
+
+    func size(&self, file: FileId) -> UInt64 {
+        if file.id == 0 { return 0 }
+        self.nodes[file.id as Int - 1].size as UInt64
+    }
+
+    func read(&self, file: FileId, offset: UInt64, len: Int, into: &var Buf) -> Int {
+        let i = file.id as Int - 1
+        let size = self.nodes[i].size
+        if offset >= (size as UInt64) { return 0 }
+        let at = offset as Int
+        var n = len
+        if n > size - at { n = size - at }
+        var j = 0
+        while j < n {
+            into.bytes[j] = self.nodes[i].data[at + j]
+            j = j + 1
+        }
+        n
+    }
+
+    func write(&var self, file: FileId, offset: UInt64, len: Int,
+               from: &Buf) -> Result<Int, NsErr> {
+        let i = file.id as Int - 1
+        self.writes = self.writes + 1
+        if offset > (NODE_BYTES as UInt64) { return NsErr.ENOSPC }
+        let at = offset as Int
+        var n = len
+        if n > NODE_BYTES - at { n = NODE_BYTES - at }
+        // A gap a write leaves past the end reads as zeros.
+        var z = self.nodes[i].size
+        while z < at {
+            self.nodes[i].data[z] = 0
+            z = z + 1
+        }
+        var j = 0
+        while j < n {
+            self.nodes[i].data[at + j] = from.bytes[j]
+            j = j + 1
+        }
+        if at + n > self.nodes[i].size { self.nodes[i].size = at + n }
+        return n
+    }
+
+    func truncate(&var self, file: FileId, len: UInt64) -> Result<Void, NsErr> {
+        let i = file.id as Int - 1
+        if len > (NODE_BYTES as UInt64) { return NsErr.EFBIG }
+        let n = len as Int
+        var z = self.nodes[i].size
+        while z < n {
+            self.nodes[i].data[z] = 0
+            z = z + 1
+        }
+        self.nodes[i].size = n
+        return
+    }
+
+    func fstat(&self, file: FileId) -> Result<NsStat, NsErr> {
+        if file.id == 0 { return self.stat_of(-1) }
+        return self.stat_of(file.id as Int - 1)
+    }
+
+    func readdir(&self, file: FileId, cookie: UInt64, len: Int,
+                 into: &var Buf) -> Result<DirChunk, NsErr> {
+        var dir = Path.root()
+        if file.id != 0 { dir = Path.of_point(self.nodes[file.id as Int - 1].path) }
+        var at = 0
+        var seen: UInt64 = 0
+        var i = 0
+        while i < MAX_NODES {
+            if self.nodes[i].used && self.is_child(i, &dir) {
+                let nlen = self.nodes[i].path.len - dir.len - 1
+                if seen >= cookie {
+                    if at + 2 + nlen > len { return DirChunk(len: at, next: seen) }
+                    into.bytes[at] = self.nodes[i].kind as UInt8
+                    into.bytes[at + 1] = nlen as UInt8
+                    var j = 0
+                    while j < nlen {
+                        into.bytes[at + 2 + j] = self.nodes[i].path.bytes[dir.len + 1 + j]
+                        j = j + 1
+                    }
+                    at = at + 2 + nlen
+                }
+                seen = seen + 1
+            }
+            i = i + 1
+        }
+        return DirChunk(len: at, next: seen)
+    }
+
+    func other(&var self, req: &Request, file: FileId,
+               write_running: Bool) -> Result<Frame, NsErr> {
+        match req.op {
+            case Ioctl -> NsErr.ENOTTY,
+            case Image -> {
+                if write_running { return NsErr.ETXTBSY }
+                return Reply.status(NsErr.Ok)
+            },
+            case _ -> NsErr.ENOSYS,
+        }
+    }
+
+    func released(&var self, file: FileId) {
+        self.released = self.released + 1
+        self.last_released = file.id
+    }
+}
+
+extension TestFs {
+    func is_child(&self, i: Int, dir: &Path) -> Bool {
+        let p = self.nodes[i].path
+        if p.len <= dir.len + 1 { return false }
+        var j = 0
+        while j < dir.len {
+            if p.bytes[j] != dir.bytes[j] { return false }
+            j = j + 1
+        }
+        if p.bytes[dir.len] != 0x2F { return false }
+        j = dir.len + 1
+        while j < p.len {
+            if p.bytes[j] == 0x2F { return false }
+            j = j + 1
+        }
+        true
+    }
+
+    /// The stat record of node `i`, or of the root for -1.
+    func stat_of(&self, i: Int) -> NsStat {
+        if i < 0 {
+            return NsStat(kind: FileKind.Directory, mode: 0x41ED, nlink: 2, ino: 0, size: 0,
+                          blocks: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0,
+                          mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0)
+        }
+        NsStat(kind: self.nodes[i].kind, mode: self.nodes[i].mode, nlink: 1,
+               ino: (i + 1) as UInt64, size: self.nodes[i].size as UInt64, blocks: 0,
+               atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0,
+               ctime_nsec: 0)
+    }
+}

@@ -1,0 +1,50 @@
+// A transfer whose client abandons it releases the lock, and the queue is
+// served.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_read_piece, send_write_piece,
+                       serve, sink_is}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func main() {
+    let held = abandoned_releases()
+    check(held == "", "abandoned_releases: {held}")
+}
+
+/// A transfer whose client abandons it releases the lock, and the queue is
+/// served.
+func abandoned_releases() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let r = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+
+    let ba = send_begin(&var net, 0, w, 100, 0, true, 16384)
+    let a1 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    // A single read and a write queue behind it.
+    let q1 = net.call(0, Source.Desc(r), &Request.read_at(4, 0), 200, Lent.sink(4), Lent.absent())
+    let q2 = net.call(0, Source.Desc(w), &Request.write_at(2, 9000), 300, Lent.filled(2, 0x5A),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(q1) || net.answered(q2) { return "both wait for the write" }
+    // The writer's client dies: its claim on `Begin` is dropped.
+    net.drop_claim(ba)
+    core.abandoned(&var net, &var fs, Ob(id: ba))
+    if not net.answered(q1) { return "the queued read is served: the lock was released" }
+    if not net.answered(q2) { return "and the queued write after it" }
+    // What the dying writer placed stays.
+    if not fs.all(f, 0, 8192, 0x41) { return "the bytes the writer placed stay" }
+    if net.byte(q1, 0, 0) != 0x41 { return "and are what the read sees" }
+    if core.locks.xfers_of(w) != 0 { return "the transfer's key is free" }
+    // And the file takes a new transfer.
+    let again = send_begin(&var net, 0, w, 100, 0, true, 100)
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(again) { return "a new transfer begins and holds" }
+    ""
+}

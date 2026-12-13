@@ -1,0 +1,405 @@
+//! A fake transport for hosted tests: the kernel's pipes and message areas as
+//! they decide them, with the clients and servers on both ends played by a
+//! test.
+//!
+//! A test makes a client call (`call`), which lends up to two areas of the
+//! client's own memory (`Lent`), and the call lands in a server's inbox
+//! (`take` pops one as an `Incoming`). The server answers through `Net` as its
+//! `Port`: area ops, replies, forwards and connections. A forward moves the
+//! obligation to the far server's inbox, whose `Incoming` is marked forwarded
+//! and carries no meta, as in the kernel.
+//!
+//! # Both outcomes of a bad area
+//!
+//!   - A server op outside what was lent (an area not lent for the op's
+//!     direction, or a range past its length) is the server's own fault: the
+//!     kernel would end the server. The fake counts it in `violations`, and
+//!     every test holds `violations` to 0, so the op fails the test.
+//!   - A client whose lent memory is gone (`break_area`) or that is being
+//!     ended (`end_client`) is the client's fault: the server's op answers
+//!     `AreaEnd.Gone`, as does every later op on that client's requests, and
+//!     nothing is a violation.
+//!
+//! A claim the client dropped (`drop_claim`) answers `Gone` at the next area
+//! op too, and a server that died (`kill_server`) answers every request it
+//! held as peer-closed, which the client's backend reports as `EIO`.
+
+import nscore.areas.{Incoming, Source}
+import nscore.port.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Link, Ob, Port}
+import nsproto.{AREAS, AREA_BYTES, Frame, NsErr, Request}
+
+public static MAX_EXCH: Int = 40
+public static MAX_SERVERS: Int = 4
+public static INBOX: Int = 16
+
+/// One of a client's lent areas: its access, its bytes (the client's own
+/// memory) and whether that memory has been broken.
+public struct Lent {
+    public access: AreaAccess,
+    public len: Int,
+    public bytes: [UInt8; AREA_BYTES],
+    public broken: Bool,
+}
+
+extension Lent {
+    /// An area not lent.
+    public static func absent() -> Lent {
+        Lent(access: AreaAccess.Absent, len: 0, bytes: [0; AREA_BYTES], broken: false)
+    }
+
+    /// A `Read` area holding the bytes of `text`.
+    public static func text(text: String) -> Lent {
+        var l = Lent(access: AreaAccess.Read, len: text.len(), bytes: [0; AREA_BYTES],
+                     broken: false)
+        var i = 0
+        while i < text.len() {
+            l.bytes[i] = text.byte_at(i)
+            i = i + 1
+        }
+        l
+    }
+
+    /// A `Read` area of `len` bytes, each byte `fill`.
+    public static func filled(len: Int, fill: UInt8) -> Lent {
+        Lent(access: AreaAccess.Read, len: len, bytes: [fill; AREA_BYTES], broken: false)
+    }
+
+    /// A `Read` area of `len` bytes counting up from `first`, wrapping.
+    public static func counting(len: Int, first: UInt8) -> Lent {
+        var l = Lent(access: AreaAccess.Read, len: len, bytes: [0; AREA_BYTES], broken: false)
+        var i = 0
+        while i < len {
+            l.bytes[i] = (((first as Int) + i) % 251) as UInt8
+            i = i + 1
+        }
+        l
+    }
+
+    /// A `Write` area of `len` bytes for the server to fill.
+    public static func sink(len: Int) -> Lent {
+        Lent(access: AreaAccess.Write, len: len, bytes: [0; AREA_BYTES], broken: false)
+    }
+}
+
+/// A request in flight.
+public struct Exch {
+    public used: Bool,
+    public pid: UInt32,
+    public areas: [Lent; AREAS],
+    /// The server that holds the obligation, or -1.
+    public holder: Int,
+    public answered: Bool,
+    public reply: Frame,
+    public carried: Int,
+    /// The server that held it died.
+    public peer_closed: Bool,
+    /// The client let go of its claim.
+    public abandoned: Bool,
+}
+
+public struct Net {
+    public exch: [Exch; MAX_EXCH],
+    public inbox: [Incoming; 64],
+    public head: [Int; MAX_SERVERS],
+    public count: [Int; MAX_SERVERS],
+    public dead: [Bool; MAX_SERVERS],
+    /// Pids whose requests' areas answer `Gone`.
+    public ended: [UInt32; 8],
+    public ended_count: Int,
+    /// Server ops outside what was lent: each is a test failure.
+    public violations: Int,
+    public conns_made: Int,
+    public conns_closed: Int,
+    /// How many connections `open_conn` may still make; -1 for no limit.
+    public conn_room: Int,
+    /// How many area ops the server has made.
+    public area_ops: Int,
+    /// How many forwards the net has carried.
+    public forwards: Int,
+    /// How many length queries (`area_len`) and how many bytes copied by the
+    /// area ops.
+    public len_queries: Int,
+    public copied: Int,
+}
+
+extension Net {
+    public static func new() -> Net {
+        let blank_exch = Exch(used: false, pid: 0, areas: [Lent.absent(); AREAS], holder: -1,
+                              answered: false, reply: Frame.zeroed(0), carried: -1,
+                              peer_closed: false, abandoned: false)
+        let blank_inc = Incoming(ob: Ob(id: -1), source: Source.Ns, frame: Frame.zeroed(0),
+                                 pid: 0, forwarded: false,
+                                 areas: [AreaMeta.none(); AREAS], carried: None)
+        Net(exch: [blank_exch; MAX_EXCH], inbox: [blank_inc; 64], head: [0; MAX_SERVERS],
+            count: [0; MAX_SERVERS], dead: [false; MAX_SERVERS], ended: [0; 8],
+            ended_count: 0, violations: 0, conns_made: 0, conns_closed: 0,
+            conn_room: -1, area_ops: 0, forwards: 0, len_queries: 0, copied: 0)
+    }
+
+    // The client's side.
+
+    /// A client `pid` calls `server` on `source` with `req`, lending `a0` and
+    /// `a1`. Answers the request's number.
+    public func call(&var self, server: Int, source: Source, req: &Request, pid: UInt32,
+                     a0: Lent, a1: Lent) -> Int {
+        self.send(server, source, req.encode(), pid, a0, a1, None)
+    }
+
+    /// As `call`, but the request reaches `server` as one forwarded to it: the
+    /// obligation carried, no meta. A test's stand-in for a forwarder that
+    /// sends numbers the far server must not trust.
+    public func call_forwarded(&var self, server: Int, req: &Request, pid: UInt32, a0: Lent,
+                               a1: Lent) -> Int {
+        let e = self.send(server, Source.Ns, req.encode(), pid, a0, a1, None)
+        // `send` queued it as a direct request; make it a forwarded one.
+        let at = server * INBOX + ((self.head[server] + self.count[server] - 1) % INBOX)
+        self.inbox[at].forwarded = true
+        self.inbox[at].areas = [AreaMeta.none(); AREAS]
+        e
+    }
+
+    /// As `call`, for a message of raw bytes: the malformed ones a decoder
+    /// test sends.
+    public func call_raw(&var self, server: Int, source: Source, f: Frame, pid: UInt32) -> Int {
+        self.send(server, source, f, pid, Lent.absent(), Lent.absent(), None)
+    }
+
+    /// A `Mount` of `link`'s server, carried on the mount handle `source`.
+    public func call_mount(&var self, server: Int, source: Source, pid: UInt32,
+                           link: Link) -> Int {
+        self.send(server, source, Request.mount().encode(), pid, Lent.absent(),
+                  Lent.absent(), link)
+    }
+
+    func send(&var self, server: Int, source: Source, f: Frame, pid: UInt32, a0: Lent,
+              a1: Lent, carried: Link?) -> Int {
+        var e = 0
+        while e < MAX_EXCH && self.exch[e].used { e = e + 1 }
+        assert(e < MAX_EXCH, "the fake has no exchange free")
+        self.exch[e].used = true
+        self.exch[e].pid = pid
+        self.exch[e].areas[0] = a0
+        self.exch[e].areas[1] = a1
+        self.exch[e].holder = server
+        self.exch[e].answered = false
+        self.exch[e].carried = -1
+        self.exch[e].peer_closed = false
+        self.exch[e].abandoned = false
+        let metas = [AreaMeta(access: a0.access, len: a0.len),
+                     AreaMeta(access: a1.access, len: a1.len)]
+        self.push(server, Incoming(ob: Ob(id: e), source: source, frame: f, pid: pid,
+                                   forwarded: false, areas: metas, carried: carried))
+        e
+    }
+
+    func push(&var self, server: Int, inc: Incoming) {
+        if self.dead[server] {
+            // A request staged in a dead server's ring is dropped with it.
+            self.exch[inc.ob.id].peer_closed = true
+            return
+        }
+        assert(self.count[server] < INBOX, "the fake's inbox is full")
+        let at = server * INBOX + ((self.head[server] + self.count[server]) % INBOX)
+        self.inbox[at] = inc
+        self.count[server] = self.count[server] + 1
+    }
+
+    /// The next request in `server`'s inbox.
+    public func take(&var self, server: Int) -> Incoming? {
+        if self.count[server] == 0 { return None }
+        let at = server * INBOX + self.head[server]
+        let inc = self.inbox[at]
+        self.head[server] = (self.head[server] + 1) % INBOX
+        self.count[server] = self.count[server] - 1
+        inc
+    }
+
+    public func pending(&self, server: Int) -> Int { self.count[server] }
+
+    /// The client is done with request `e`: its slot is free for another.
+    public func release(&var self, e: Int) { self.exch[e].used = false }
+
+    public func answered(&self, e: Int) -> Bool { self.exch[e].answered }
+
+    public func peer_closed(&self, e: Int) -> Bool { self.exch[e].peer_closed }
+
+    /// The reply's status byte; the request must have been answered.
+    public func status(&self, e: Int) -> NsErr {
+        assert(self.exch[e].answered, "the request was not answered")
+        NsErr.from(raw: self.exch[e].reply.bytes[0]) ?? NsErr.EIO
+    }
+
+    public func reply(&self, e: Int) -> Frame { self.exch[e].reply }
+
+    /// The inlet a reply carried: the connection's number, or -1.
+    public func carried(&self, e: Int) -> Int { self.exch[e].carried }
+
+    /// Byte `i` of area `a` of the client's memory.
+    public func byte(&self, e: Int, a: Int, i: Int) -> UInt8 { self.exch[e].areas[a].bytes[i] }
+
+    /// The client drops its claim: the next area op on the request answers
+    /// `Gone`.
+    public func drop_claim(&var self, e: Int) { self.exch[e].abandoned = true }
+
+    /// The client's memory under area `a` is gone: the server's next copy
+    /// finds it, and the client is ended.
+    public func break_area(&var self, e: Int, a: Int) { self.exch[e].areas[a].broken = true }
+
+    public func end_client(&var self, pid: UInt32) {
+        if self.ended_count < 8 {
+            self.ended[self.ended_count] = pid
+            self.ended_count = self.ended_count + 1
+        }
+    }
+
+    public func client_ended(&self, pid: UInt32) -> Bool {
+        var i = 0
+        while i < self.ended_count {
+            if self.ended[i] == pid { return true }
+            i = i + 1
+        }
+        false
+    }
+
+    /// A server dies: every request it holds is answered peer-closed, and
+    /// what is staged in its inbox is dropped.
+    public func kill_server(&var self, server: Int) {
+        self.dead[server] = true
+        var i = 0
+        while i < self.count[server] {
+            let at = server * INBOX + ((self.head[server] + i) % INBOX)
+            self.exch[self.inbox[at].ob.id].peer_closed = true
+            i = i + 1
+        }
+        self.count[server] = 0
+        var e = 0
+        while e < MAX_EXCH {
+            if self.exch[e].used && self.exch[e].holder == server && not self.exch[e].answered {
+                self.exch[e].peer_closed = true
+            }
+            e = e + 1
+        }
+    }
+
+    /// The server's view of a request: whether it was answered or dropped.
+    func live(&self, ob: Ob) -> Bool {
+        ob.id >= 0 && ob.id < MAX_EXCH && self.exch[ob.id].used
+    }
+
+    /// Whether area ops on `ob` answer `Gone`: the claim dropped, or the
+    /// client ended.
+    func gone(&self, ob: Ob) -> Bool {
+        self.exch[ob.id].abandoned || self.client_ended(self.exch[ob.id].pid)
+    }
+
+    /// Holds a server's area op to what was lent for `dir`.
+    func lent_ok(&var self, ob: Ob, area: Int, dir: AreaDir, offset: Int, len: Int) -> Bool {
+        if not self.live(ob) || self.exch[ob.id].answered {
+            self.violations = self.violations + 1
+            return false
+        }
+        if area < 0 || area >= AREAS {
+            self.violations = self.violations + 1
+            return false
+        }
+        let want = if dir == AreaDir.Read { AreaAccess.Read } else { AreaAccess.Write }
+        let l = self.exch[ob.id].areas[area]
+        var lent = 0
+        if l.access == want { lent = l.len }
+        if offset < 0 || len < 0 || offset > lent || len > lent - offset {
+            self.violations = self.violations + 1
+            return false
+        }
+        true
+    }
+}
+
+extension Net: Port {
+    func area_len(&var self, ob: Ob, area: Int, dir: AreaDir) -> Result<Int, AreaEnd> {
+        if not self.live(ob) || area < 0 || area >= AREAS {
+            self.violations = self.violations + 1
+            return AreaEnd.Gone
+        }
+        self.area_ops = self.area_ops + 1
+        self.len_queries = self.len_queries + 1
+        if self.gone(ob) { return AreaEnd.Gone }
+        let want = if dir == AreaDir.Read { AreaAccess.Read } else { AreaAccess.Write }
+        let l = self.exch[ob.id].areas[area]
+        if l.access == want { return l.len }
+        return 0
+    }
+
+    func read_area(&var self, ob: Ob, area: Int, offset: Int, len: Int,
+                   into: &var Chunk) -> Result<Void, AreaEnd> {
+        self.area_ops = self.area_ops + 1
+        if not self.lent_ok(ob, area, AreaDir.Read, offset, len) { return AreaEnd.Gone }
+        if self.gone(ob) { return AreaEnd.Gone }
+        if self.exch[ob.id].areas[area].broken {
+            self.end_client(self.exch[ob.id].pid)
+            return AreaEnd.Gone
+        }
+        var i = 0
+        while i < len {
+            into.bytes[i] = self.exch[ob.id].areas[area].bytes[offset + i]
+            i = i + 1
+        }
+        self.copied = self.copied + len
+        return
+    }
+
+    func write_area(&var self, ob: Ob, area: Int, offset: Int, len: Int,
+                    from: &Chunk) -> Result<Void, AreaEnd> {
+        self.area_ops = self.area_ops + 1
+        if not self.lent_ok(ob, area, AreaDir.Write, offset, len) { return AreaEnd.Gone }
+        if self.gone(ob) { return AreaEnd.Gone }
+        if self.exch[ob.id].areas[area].broken {
+            self.end_client(self.exch[ob.id].pid)
+            return AreaEnd.Gone
+        }
+        var i = 0
+        while i < len {
+            self.exch[ob.id].areas[area].bytes[offset + i] = from.bytes[i]
+            i = i + 1
+        }
+        self.copied = self.copied + len
+        return
+    }
+
+    func reply(&var self, ob: Ob, f: &Frame) {
+        if not self.live(ob) || self.exch[ob.id].answered {
+            self.violations = self.violations + 1
+            return
+        }
+        self.exch[ob.id].answered = true
+        self.exch[ob.id].reply = f
+    }
+
+    func reply_with(&var self, ob: Ob, f: &Frame, conn: Conn) {
+        self.reply(ob, &f)
+        self.exch[ob.id].carried = conn.id
+    }
+
+    func forward(&var self, ob: Ob, to: Link, f: &Frame) -> Result<Void, AreaEnd> {
+        if not self.live(ob) || to.id < 0 || to.id >= MAX_SERVERS {
+            self.violations = self.violations + 1
+            return AreaEnd.Gone
+        }
+        if self.dead[to.id] { return AreaEnd.Gone }
+        self.forwards = self.forwards + 1
+        self.exch[ob.id].holder = to.id
+        self.push(to.id, Incoming(ob: ob, source: Source.Ns, frame: f, pid: 0, forwarded: true,
+                                  areas: [AreaMeta.none(); AREAS], carried: None))
+        return
+    }
+
+    func open_conn(&var self) -> Result<Conn, NsErr> {
+        if self.conn_room == 0 { return NsErr.EMFILE }
+        if self.conn_room > 0 { self.conn_room = self.conn_room - 1 }
+        self.conns_made = self.conns_made + 1
+        return Conn(id: self.conns_made)
+    }
+
+    func close_conn(&var self, c: Conn) {
+        self.conns_closed = self.conns_closed + 1
+    }
+}
