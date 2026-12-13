@@ -1,0 +1,328 @@
+// The ops of a pipe's two ends and each refusal: MakePipe and its flags, a
+// write and a read by areas and inline, end of file, EPIPE, a non-blocking
+// end, Fstat, SetFlags, and the ops a pipe does not take.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{Conn}
+import nsproto.{FileKind, Frame, NsErr, Reply, Request}
+import pipeserve.core.{PipeCore, PIPE_BUF}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{Store}
+
+func status(net: &Net, e: Int) -> NsErr {
+    if not net.answered(e) {
+        print("unanswered request {e}")
+        return NsErr.EIO
+    }
+    net.status(e)
+}
+
+func main() {
+    make_and_flags()
+    read_write()
+    inline_io()
+    eof_and_epipe()
+    nonblock()
+    other_ops()
+    refusals()
+}
+
+func make_and_flags() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let e = net.call(0, Source.Ns, &Request.make_pipe(0), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, e) == NsErr.Ok, "a MakePipe")
+    check(net.carried(e) > 0 && net.carried2(e) > 0 && net.carried(e) != net.carried2(e),
+          "it carries two connections")
+    check(net.conns_made == 2 && core.pipes_open() == 1 && core.ends_open() == 2,
+          "one pipe, two ends")
+    let r = core.end_of(Conn(id: net.carried(e)))
+    let w = core.end_of(Conn(id: net.carried2(e)))
+    check(core.ends[r].is_read && not core.ends[w].is_read, "the first inlet is the read end")
+    check(core.end_of(Conn(id: 999)) == -1, "no end for another connection")
+
+    // Flags: only O_NONBLOCK, which both ends take.
+    let nb = make_pipe(&var net, &var core, &var store, 7, 0x800)
+    check(core.ends[nb.read].nonblock && core.ends[nb.write].nonblock, "O_NONBLOCK on both")
+    let bad = net.call(0, Source.Ns, &Request.make_pipe(0x400), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, bad) == NsErr.EINVAL, "another flag is EINVAL")
+    check(core.pipes_open() == 2, "and makes no pipe")
+
+    // A full table: EMFILE, and no connection is made for it.
+    var k = 0
+    while k < 6 {
+        make_pipe(&var net, &var core, &var store, 7, 0)
+        k = k + 1
+    }
+    check(core.pipes_open() == 8, "the table is full")
+    let made = net.conns_made
+    let full = net.call(0, Source.Ns, &Request.make_pipe(0), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, full) == NsErr.EMFILE && net.conns_made == made, "a full table: EMFILE")
+
+    // A kernel that cannot make a connection: EMFILE, and the one made is
+    // given back.
+    var net2 = Net.new()
+    var core2 = PipeCore.new(8192)
+    net2.conn_room = 1
+    let half = net2.call(0, Source.Ns, &Request.make_pipe(0), 7, Lent.absent(), Lent.absent())
+    serve(&var net2, 0, &var core2, &var store)
+    check(status(&net2, half) == NsErr.EMFILE, "no second connection: EMFILE")
+    check(net2.conns_made == 1 && net2.conns_closed == 1 && core2.pipes_open() == 0 &&
+          core2.ends_open() == 0, "the first was given back, nothing is left")
+    net2.conn_room = 0
+    let none = net2.call(0, Source.Ns, &Request.make_pipe(0), 7, Lent.absent(), Lent.absent())
+    serve(&var net2, 0, &var core2, &var store)
+    check(status(&net2, none) == NsErr.EMFILE && core2.pipes_open() == 0,
+          "no connection: EMFILE")
+    check(net.violations == 0 && net2.violations == 0, "nothing outside the lends")
+}
+
+func read_write() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+
+    // 100 bytes in, 100 bytes out.
+    let w = send_write(&var net, p.write, 7, 100, 5)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 100 && core.pipes[0].ring.count == 100, "a write of 100")
+    let r = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 100 && counting_is(&net, r, 100, 5), "and read back")
+    check(core.pipes[0].ring.count == 0, "the ring is empty")
+
+    // A read of more than the pipe holds answers what it holds.
+    let w2 = send_write(&var net, p.write, 7, 30, 9)
+    let r2 = send_read(&var net, p.read, 8, 5000)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w2) == 30 && count_of(&net, r2) == 30 &&
+          counting_is(&net, r2, 30, 9), "a read answers what there is, not its length")
+
+    // PIPE_BUF in one area, 8 KiB in two, and a read of 8 KiB in two.
+    let w3 = send_write(&var net, p.write, 7, PIPE_BUF, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w3) == 4096, "PIPE_BUF in one area")
+    let r3 = send_read(&var net, p.read, 8, 8192)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r3) == 4096 && counting_is(&net, r3, 4096, 1),
+          "the read of 8 KiB answers the 4 KiB there is")
+    let w4 = send_write(&var net, p.write, 7, 8192, 3)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w4) == 8192, "8 KiB in two areas fits an 8 KiB pipe")
+    let r4 = send_read(&var net, p.read, 8, 8192)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r4) == 8192 && counting_is(&net, r4, 8192, 3),
+          "and comes out of two areas")
+
+    // A zero-length read and write answer 0 and move nothing.
+    let z = net.call(0, Source.Desc(p.read), &Request.read(0), 8, Lent.sink(10), Lent.absent())
+    let zw = net.call(0, Source.Desc(p.write), &Request.write(0), 7, Lent.absent(),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, z) == 0 && count_of(&net, zw) == 0, "zero bytes, zero")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func inline_io() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    // The bytes ride the request, and a read lending nothing gets them in its
+    // reply.
+    var bytes: [UInt8; 104] = [0; 104]
+    bytes[0] = 0x68
+    bytes[1] = 0x69
+    let w = net.call(0, Source.Desc(p.write), &Request.write(2).with_inline(&bytes, 2), 7,
+                     Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 2 && core.pipes[0].ring.count == 2, "an inline write")
+    let r = net.call(0, Source.Desc(p.read), &Request.read(10), 8, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(try! Reply.data_len(&net.reply(r)) == 2 && net.reply(r).bytes[8] == 0x68 &&
+          net.reply(r).bytes[9] == 0x69, "an inline read answers the bytes in its reply")
+    let big = net.call(0, Source.Desc(p.read), &Request.read(121), 8, Lent.absent(),
+                       Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, big) == NsErr.EINVAL, "an inline read that does not fit is EINVAL")
+    let liar = net.call(0, Source.Desc(p.write), &Request.write(3).with_inline(&bytes, 2), 7,
+                        Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, liar) == NsErr.EINVAL && core.pipes[0].ring.count == 0,
+          "an inline write whose length disagrees is EINVAL")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func eof_and_epipe() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let w = send_write(&var net, p.write, 7, 10, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 10, "ten bytes written")
+    // The write end closes: what is left, then 0.
+    core.end_closed(&var net, &var store, p.write)
+    check(core.ends_open() == 1 && core.pipes_open() == 1 && net.conns_closed == 1,
+          "one end closed, its connection given back")
+    let r1 = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r1) == 10, "the bytes left are read")
+    let r2 = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r2) == 0, "then end of file, not a hold")
+    let r3 = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r3) == 0 && core.held_count() == 0, "and again")
+    core.end_closed(&var net, &var store, p.read)
+    check(core.pipes_open() == 0 && core.ends_open() == 0 && net.conns_closed == 2,
+          "both closed: the pipe is gone")
+
+    // The read end closes first: a write is EPIPE.
+    let q = make_pipe(&var net, &var core, &var store, 7, 0)
+    let qp = core.ends[q.write].pipe
+    core.end_closed(&var net, &var store, q.read)
+    let e = send_write(&var net, q.write, 7, 10, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, e) == NsErr.EPIPE && core.pipes[qp].ring.count == 0,
+          "a write with no reader is EPIPE")
+    let e0 = net.call(0, Source.Desc(q.write), &Request.write(0), 7, Lent.absent(),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, e0) == NsErr.EPIPE, "so is an empty one")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func nonblock() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0x800)
+    let r = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, r) == NsErr.EAGAIN && core.held_count() == 0,
+          "an empty pipe read non-blocking is EAGAIN")
+    let w1 = send_write(&var net, p.write, 7, 4096, 1)
+    let w2 = send_write(&var net, p.write, 7, 4096, 1)
+    let w3 = send_write(&var net, p.write, 7, 1, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w1) == 4096 && count_of(&net, w2) == 4096 &&
+          status(&net, w3) == NsErr.EAGAIN && core.held_count() == 0,
+          "a full pipe written non-blocking is EAGAIN")
+    // SetFlags is one end's own.
+    let sf = net.call(0, Source.Desc(p.read), &Request.set_flags(0), 8, Lent.absent(),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, sf) == NsErr.Ok && not core.ends[p.read].nonblock &&
+          core.ends[p.write].nonblock, "SetFlags is the description's own")
+    let sf2 = net.call(0, Source.Desc(p.read), &Request.set_flags(0x800 | 0x400), 8,
+                       Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(core.ends[p.read].nonblock, "and O_NONBLOCK turns it on")
+    check(status(&net, sf2) == NsErr.Ok && net.violations == 0, "no area op outside the lends")
+}
+
+func other_ops() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let w = send_write(&var net, p.write, 7, 50, 1)
+    serve(&var net, 0, &var core, &var store)
+    let f = net.call(0, Source.Desc(p.read), &Request.fstat(), 8, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    let st = try! Reply.stat_of(&net.reply(f))
+    check(st.kind == FileKind.Pipe && st.size == 50 && st.nlink == 1 && st.ino == 1,
+          "Fstat: a pipe, the bytes it holds")
+    check(count_of(&net, w) == 50, "the write")
+
+    let a = net.call(0, Source.Desc(p.read), &Request.seek(0, 0), 8, Lent.absent(),
+                     Lent.absent())
+    let b = net.call(0, Source.Desc(p.read), &Request.ioctl(0x5401), 8, Lent.absent(),
+                     Lent.absent())
+    let c = net.call(0, Source.Desc(p.read), &Request.image(), 8, Lent.absent(), Lent.absent())
+    let d = net.call(0, Source.Desc(p.read), &Request.begin(false, 100, 0), 8, Lent.absent(),
+                     Lent.absent())
+    let g = net.call(0, Source.Desc(p.write), &Request.truncate(0), 8, Lent.absent(),
+                     Lent.absent())
+    let h = net.call(0, Source.Desc(p.read), &Request.readdir(0, 100), 8, Lent.sink(100),
+                     Lent.absent())
+    let i = net.call(0, Source.Desc(p.read), &Request.lookup(0, 0), 8, Lent.text("x"),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, a) == NsErr.ESPIPE, "Seek is ESPIPE")
+    check(status(&net, b) == NsErr.ENOTTY, "Ioctl is ENOTTY")
+    check(status(&net, c) == NsErr.EACCES, "Image is refused")
+    check(status(&net, d) == NsErr.EINVAL, "Begin is EINVAL: a pipe takes no transfer")
+    check(status(&net, g) == NsErr.EINVAL, "Truncate is EINVAL")
+    check(status(&net, h) == NsErr.ENOTDIR && status(&net, i) == NsErr.ENOTDIR,
+          "a pipe is no directory")
+    check(core.pipes[0].ring.count == 50, "none of them touched the bytes")
+}
+
+func refusals() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    // The wrong end.
+    let a = net.call(0, Source.Desc(p.read), &Request.write(1), 8, Lent.filled(1, 1),
+                     Lent.absent())
+    let b = net.call(0, Source.Desc(p.write), &Request.read(1), 8, Lent.sink(1), Lent.absent())
+    // An offset and a token are a file's.
+    let c = net.call(0, Source.Desc(p.read), &Request.read_at(1, 0), 8, Lent.sink(1),
+                     Lent.absent())
+    let d = net.call(0, Source.Desc(p.write), &Request.write_at(1, 0), 8, Lent.filled(1, 1),
+                     Lent.absent())
+    let e = net.call(0, Source.Desc(p.read), &Request.read_piece(1, 0), 8, Lent.sink(1),
+                     Lent.absent())
+    let f = net.call(0, Source.Desc(p.write), &Request.write_piece(1, 0), 8, Lent.filled(1, 1),
+                     Lent.absent())
+    // A length past what was lent, and past a request's most.
+    let g = net.call(0, Source.Desc(p.read), &Request.read(10), 8, Lent.sink(5), Lent.absent())
+    let h = net.call(0, Source.Desc(p.write), &Request.write(10), 8, Lent.filled(5, 1),
+                     Lent.absent())
+    let i = net.call(0, Source.Desc(p.read), &Request.read(9000), 8, Lent.sink(4096),
+                     Lent.sink(4096))
+    let j = net.call(0, Source.Desc(p.write), &Request.write(9000), 8, Lent.filled(4096, 1),
+                     Lent.filled(4096, 1))
+    // An area lent for the wrong direction counts for nothing.
+    let k = net.call(0, Source.Desc(p.write), &Request.write(4), 8, Lent.sink(4), Lent.absent())
+    // A request on the wrong connection, and a malformed one.
+    let l = net.call(0, Source.Ns, &Request.read(1), 8, Lent.sink(1), Lent.absent())
+    let m = net.call(0, Source.Desc(p.read), &Request.make_pipe(0), 8, Lent.absent(),
+                     Lent.absent())
+    let n = net.call(0, Source.Desc(99), &Request.read(1), 8, Lent.sink(1), Lent.absent())
+    let o = net.call(0, Source.Desc(p.read), &Request.open(0, 0), 8, Lent.text("/x"),
+                     Lent.absent())
+    let q = net.call_raw(0, Source.Desc(p.read), Frame.zeroed(3), 8)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, a) == NsErr.EBADF && status(&net, b) == NsErr.EBADF, "the wrong end")
+    check(status(&net, c) == NsErr.ESPIPE && status(&net, d) == NsErr.ESPIPE,
+          "an explicit offset is ESPIPE")
+    check(status(&net, e) == NsErr.EINVAL && status(&net, f) == NsErr.EINVAL,
+          "a token is EINVAL")
+    check(status(&net, g) == NsErr.EINVAL && status(&net, h) == NsErr.EINVAL,
+          "a length past what was lent")
+    check(status(&net, i) == NsErr.EINVAL && status(&net, j) == NsErr.EINVAL,
+          "a length past a request's most")
+    check(status(&net, k) == NsErr.EINVAL, "an area lent the wrong way holds no bytes")
+    check(status(&net, l) == NsErr.EINVAL && status(&net, m) == NsErr.EINVAL,
+          "an op on the wrong connection")
+    check(status(&net, n) == NsErr.EBADF, "a slot that is no end")
+    check(status(&net, o) == NsErr.EINVAL && status(&net, q) == NsErr.EINVAL,
+          "a path op, and a malformed message")
+    // A forwarded request is refused: nothing forwards here, and it has no
+    // meta.
+    let fw = net.call_forwarded(0, &Request.read(1), 8, Lent.sink(1), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, fw) == NsErr.EINVAL, "a forwarded request")
+    check(core.pipes[0].ring.count == 0 && net.violations == 0 && net.copied == 0,
+          "nothing was copied and no area op went outside the lends")
+}

@@ -1787,6 +1787,9 @@ FLAT_SMOKE = [
     # the area ops: a copy between two processes, and a client whose
     # memory goes
     "area_basics", "area_client_unmapped", "area_regrant",
+    # the pipe service, over the area ops: a client's pipes through message
+    # areas, and a held write whose client's page goes
+    "pipe_basic", "pipe_gone",
     # the timer and preemption; `timer_interval` is the one case that
     # failed on this profile alone
     "timer_tick", "timer_interval", "timer_masked_in_kernel",
@@ -23206,6 +23209,79 @@ TEST_CASES = [
         ],
         "expect_clean_exit": True,
     },
+    # The pipe service (`drivers/svc-pipe`) and one client
+    # (`tests/pipe-client`): pipes through message areas. Every step waits on
+    # a call the service answers for something the client did, never on the
+    # clock, and the client prints what each answered.
+    {
+        "name": "pipe_basic",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "pipe_basic.toml",
+                       "riscv32-flat": "pipe_basic_flat.toml",
+                       "arm64": "pipe_basic_arm64.toml"},
+        "expect_out": ["{banner}",
+                       "SOS pipeclient: 100 bytes written and read back, the "
+                       "bytes the same",
+                       "SOS pipeclient: 4096 bytes in one area, and a read of "
+                       "8192 answers the 4096 there are",
+                       "SOS pipeclient: 5 bytes inline both ways",
+                       "SOS pipeclient: a read of an empty pipe held, and "
+                       "answered by a write of 50 bytes",
+                       "SOS pipeclient: 16 writes of 4096 fill the pipe",
+                       "SOS pipeclient: a write held on the full pipe goes in "
+                       "when 4096 bytes are read",
+                       "SOS pipeclient: 61540 bytes come out, in order, the "
+                       "held write's last",
+                       "SOS pipeclient: a write of 8192 with 4096 free is "
+                       "taken in part: 4096",
+                       "SOS pipeclient: and the pipe holds 65536 bytes in "
+                       "order",
+                       "SOS pipeclient: the write end released: its 10 bytes, "
+                       "then end of file",
+                       "SOS pipeclient: the read end released: the poll "
+                       "reports it, and a write is EPIPE",
+                       "SOS pipeclient: a non-blocking pipe: an empty read "
+                       "and a write to a full pipe are EAGAIN",
+                       "SOS pipeclient: Fstat: a pipe holding 123 bytes"],
+        # The client's end and the service's are each in the order they came
+        # in, and the one before the other is the scheduler's.
+        "expect_groups": [
+            ["SOS pipeclient: Fstat: a pipe holding 123 bytes",
+             "root: client ended status=65536"],
+            ["SOS piped: done, dropped=0 refused=3",
+             "root: piped ended status=65536"]],
+        "expect_clean_exit": True,
+    },
+    # A client whose page goes while the service holds its write: the held
+    # write's copy finds it gone, the kernel ends the client there, and the
+    # pipe keeps nothing of the write. The reader, which holds the read end
+    # the client handed over, gets exactly the bytes written before, then end
+    # of file once the client's write end is closed by its end.
+    {
+        "name": "pipe_gone",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "pipe_gone.toml",
+                       "riscv32-flat": "pipe_gone_flat.toml",
+                       "arm64": "pipe_gone_arm64.toml"},
+        "expect_out": ["{banner}",
+                       "SOS pipevictim: a write held on a full pipe, its page "
+                       "unmapped, the read end handed over",
+                       "SOS: process fault: buffer is outside the process's "
+                       "memory",
+                       "SOS pipewitness: 65536 bytes in order, nothing of the "
+                       "held write, then end of file"],
+        "expect_groups": [
+            ["SOS: process fault: buffer is outside the process's memory",
+             "root: victim ended status=131083"],
+            ["SOS pipewitness: 65536 bytes in order, nothing of the held "
+             "write, then end of file",
+             "root: witness ended status=65536"],
+            ["SOS piped: done, dropped=1 refused=0",
+             "root: piped ended status=65536"]],
+        "expect_clean_exit": True,
+    },
     # `svc-net`, the stack as a server of `sockproto`, between the virtio
     # network driver and one application of `tests/sock-client`, against the
     # peer's `svc` script. `svc-net` runs the stack's clock on a Timer, so a
@@ -25803,6 +25879,7 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(POSIX_DIR, "rt"),
                 os.path.join(DRIVERS_DIR, "procproto"),
                 os.path.join(DRIVERS_DIR, "procserve"),
+                os.path.join(DRIVERS_DIR, "pipeserve"),
                 NETPEER_DIR,
                 os.path.dirname(SOSRT_DIR)]
 
@@ -26157,6 +26234,102 @@ HOSTED_MUTANTS = [
          new='            if false { self.procs[i].conn = -1 }',
          test='tables',
          why="a closed connection's slot stays named by its process, and the process's later end closes the slot's new connection"),
+    dict(name='pipe-ring-wrap', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/ring.saw',
+         old='            tail = tail + 1\n            if tail == self.cap { tail = 0 }',
+         new='            tail = tail + 1\n            if tail == self.cap + 1 { tail = 0 }',
+         test='ring',
+         why='a push past the end of the ring does not wrap to its start'),
+    dict(name='pipe-read-uncopied', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        try scatter(&var port, inc.ob, &inc.areas, n, &buf) catch {\n            self.drop(&var port, inc.ob)\n            return\n        }\n        self.pipes[p].ring.discard(n)',
+         new='        let _ = scatter(&var port, inc.ob, &inc.areas, n, &buf)\n        self.pipes[p].ring.discard(n)',
+         test='noarea',
+         why='a read whose copy failed still takes its bytes from the pipe'),
+    dict(name='pipe-write-uncopied', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='            try gather(&var port, inc.ob, &inc.areas, take, &var buf) catch {\n                self.drop(&var port, inc.ob)\n                return Wrote.Done\n            }',
+         new='            let _ = gather(&var port, inc.ob, &inc.areas, take, &var buf)',
+         test='noarea',
+         why='a write whose copy failed still commits its bytes to the pipe'),
+    dict(name='pipe-write-split', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        if want <= PIPE_BUF {',
+         new='        if false {',
+         test='held_write',
+         why='a write of at most PIPE_BUF is taken in part like a longer one'),
+    dict(name='pipe-write-whole', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='            if free == 0 { return Wrote.Blocked }\n            if free < want { take = free }',
+         new='            if free < want { return Wrote.Blocked }',
+         test='held_write',
+         why='a write longer than PIPE_BUF is held until it fits whole'),
+    dict(name='pipe-eof-held', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        } else {\n            self.settle(&var port, &var store, p)\n        }\n    }\n}',
+         new='        } else {\n        }\n    }\n}',
+         test='held_read',
+         why="a closed end does not answer the other end's held requests"),
+    dict(name='pipe-no-epipe', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        if not self.readers_open(p) {\n            self.refuse(&var port, inc.ob, NsErr.EPIPE)\n            return\n        }',
+         new='        if false {\n            self.refuse(&var port, inc.ob, NsErr.EPIPE)\n            return\n        }',
+         test='basic',
+         why='a write to a pipe with no reader is not refused'),
+    dict(name='pipe-held-newest-first', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='if at < 0 || self.holds[i].seq < self.holds[at].seq { at = i }',
+         new='if at < 0 || self.holds[i].seq > self.holds[at].seq { at = i }',
+         test='held_read',
+         why='held requests are answered newest first'),
+    dict(name='pipe-abandon-no-settle', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='                let p = self.ends[self.holds[i].end].pipe\n                self.holds[i].used = false\n                self.settle(&var port, &var store, p)',
+         new='                self.holds[i].used = false',
+         test='held_write',
+         why='a write abandoned at the head of the line leaves those behind it held'),
+    dict(name='pipe-nonblock-held', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        if self.ends[slot].nonblock {\n            self.refuse(&var port, inc.ob, NsErr.EAGAIN)\n            return\n        }',
+         new='        if false {\n            self.refuse(&var port, inc.ob, NsErr.EAGAIN)\n            return\n        }',
+         test='basic',
+         why='a non-blocking read of an empty pipe is held'),
+    dict(name='pipe-no-hangup', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='            if not self.writers_open(p) { ev = ev | POLLHUP }',
+         new='            if false { ev = ev | POLLHUP }',
+         test='poll',
+         why='a poll of a read end with no writer left reports no hang-up'),
+    dict(name='pipe-conn-kept', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        port.close_conn(conn)\n        if self.pipes[p].read_end < 0',
+         new='        if self.pipes[p].read_end < 0',
+         test='close',
+         why="a closed end's connection is not given back"),
+    dict(name='pipe-inline-discard-first', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='            if port.reply_landed(inc.ob, &Reply.data(&data, n)) {\n                self.pipes[p].ring.discard(n)\n            } else {\n                self.dropped = self.dropped + 1\n            }',
+         new='            self.pipes[p].ring.discard(n)\n            port.reply(inc.ob, &Reply.data(&data, n))',
+         test='held_read',
+         why='an inline read takes its bytes from the pipe before its reply has landed'),
+    dict(name='pipe-write-overtakes', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        if not behind {\n            step = self.try_write',
+         new='        if true {\n            step = self.try_write',
+         test='held_write',
+         why='a new write goes in ahead of an older held write'),
+    dict(name='pipe-unwatched-kept', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='                self.holds[i].used = false\n                self.refuse(&var port, ob, NsErr.ENOMEM)',
+         new='                self.refuse(&var port, ob, NsErr.ENOMEM)',
+         test='held_read',
+         why='a held request the driver could not watch stays held'),
+    dict(name='pipe-no-pollout-on-epipe', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='ev = ev | POLLERR | POLLOUT }',
+         new='ev = ev | POLLERR }',
+         test='poll',
+         why='a write end with no reader polls as an error without being writable'),
 ]
 
 # The link the builder's manifest reaches the sawlang checkout's packages

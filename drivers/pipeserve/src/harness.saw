@@ -1,0 +1,94 @@
+//! Helpers the hosted tests share: serving a server's inbox, making a pipe,
+//! and the calls a client makes on its ends.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{Conn}
+import nsproto.{NsErr, Request}
+import pipeserve.core.{PipeCore}
+import pipeserve.ring.{Store}
+
+/// Serves every request in `server`'s inbox, and answers how many.
+public func serve(net: &var Net, server: Int, core: &var PipeCore, store: &var Store) -> Int {
+    var n = 0
+    while let inc = net.take(server) {
+        core.request(&var net, &var store, &inc)
+        n = n + 1
+    }
+    n
+}
+
+/// Holds `ok`, naming what failed when it does not.
+public func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// The two ends of a pipe, by the core's slots.
+public struct Ends {
+    public read: Int,
+    public write: Int,
+}
+
+/// A `MakePipe` of `flags` by client `pid`, served; the ends' slots, which
+/// the test holds the call to have succeeded for.
+public func make_pipe(net: &var Net, core: &var PipeCore, store: &var Store, pid: UInt32,
+                      flags: UInt32) -> Ends {
+    let e = net.call(0, Source.Ns, &Request.make_pipe(flags), pid, Lent.absent(),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(net.answered(e), "the MakePipe was answered")
+    check(net.status(e) == NsErr.Ok, "the MakePipe succeeded")
+    let r = core.end_of(Conn(id: net.carried(e)))
+    let w = core.end_of(Conn(id: net.carried2(e)))
+    check(r >= 0 && w >= 0 && r != w, "both ends are there")
+    net.release(e)
+    Ends(read: r, write: w)
+}
+
+/// A write of `data` as client `pid` on end `slot`, lent as one or two areas
+/// of counting bytes from `first`. The call is not served.
+public func send_write(net: &var Net, slot: Int, pid: UInt32, len: Int, first: UInt8) -> Int {
+    var a = len
+    if a > 4096 { a = 4096 }
+    var second = Lent.absent()
+    if len > 4096 { second = Lent.counting(len - 4096, (((first as Int) + 4096) % 251) as UInt8) }
+    net.call(0, Source.Desc(slot), &Request.write(len as UInt32), pid,
+             Lent.counting(a, first), second)
+}
+
+/// A read of `len` bytes as client `pid` on end `slot`, lent as one or two
+/// areas to write into. The call is not served.
+public func send_read(net: &var Net, slot: Int, pid: UInt32, len: Int) -> Int {
+    var a = len
+    if a > 4096 { a = 4096 }
+    var second = Lent.absent()
+    if len > 4096 { second = Lent.sink(len - 4096) }
+    net.call(0, Source.Desc(slot), &Request.read(len as UInt32), pid, Lent.sink(a), second)
+}
+
+/// The count a reply carries, or -1 when it is not an answered count.
+public func count_of(net: &Net, e: Int) -> Int {
+    if not net.answered(e) { return -1 }
+    if net.status(e) != NsErr.Ok { return -1 }
+    net.reply(e).word(8) as Int
+}
+
+/// Whether the first `len` bytes a read answered into its areas count up
+/// from `first`, as `send_write` wrote them.
+public func counting_is(net: &Net, e: Int, len: Int, first: UInt8) -> Bool {
+    var i = 0
+    while i < len {
+        var a = 0
+        var at = i
+        if i >= 4096 {
+            a = 1
+            at = i - 4096
+        }
+        if net.byte(e, a, at) != ((((first as Int) + i) % 251) as UInt8) { return false }
+        i = i + 1
+    }
+    true
+}

@@ -150,7 +150,12 @@ drivers/           # userspace device drivers and the protocol packages their
                    # each file's readers-writer lock with its transfers, over
                    # a `Port` trait and an `NsTree` trait, with a fake
                    # transport that models areas and both outcomes of a bad
-                   # one; svc-radio-esp32s3/ is the
+                   # one; pipeserve/ is the pipe service's hosted core (the
+                   # rings, the ends, the held reads, writes and polls, copy
+                   # before commit) over that `Port`, and svc-pipe/ the
+                   # process around it, serving pipes through message areas
+                   # (`MakePipe` in nsproto, then the description ops);
+                   # svc-radio-esp32s3/ is the
                    # ESP32-S3's radio as far as its link: Espressif's Wi-Fi,
                    # PHY, coexistence and BLE archives linked windowed behind
                    # stub adapter tables, against the mask ROM's scripts (its
@@ -323,7 +328,8 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/sockproto/`, `drivers/netstack/`, `drivers/netserve/`,
 `drivers/virtio/`, `drivers/openeth/`, `drivers/nsproto/`,
 `drivers/nscore/`, `drivers/procproto/`, `drivers/procserve/`,
-`tools/vendor/`, `posix/rt/`, `tools/netpeer/` and `rt/common/`,
+`drivers/pipeserve/`, `tools/vendor/`, `posix/rt/`, `tools/netpeer/` and
+`rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A hosted package
 shows that a check it makes can fail through `HOSTED_MUTANTS`, not through a

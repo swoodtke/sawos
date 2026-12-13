@@ -1,0 +1,396 @@
+//! A client of the pipe service: it makes pipes and drives their ends through
+//! message areas, the way the POSIX backend will, and says what each step
+//! answered. A step that does not come out as expected is a `FAILED` line and
+//! exit 1.
+//!
+//! The steps, in order: a write and a read by areas; PIPE_BUF in one area and
+//! an 8 KiB read answering what there is; inline bytes both ways; a read of an
+//! empty pipe held and answered by a write; a full pipe, a held write and the
+//! read that makes room for it; a long write taken in part; end of file when
+//! the write end is released; `EPIPE` once the read end is (a poll with no
+//! events is held until the pipe reports it); a non-blocking pipe; and
+//! `Fstat`.
+//!
+//! Every wait is a call the service answers for something this program did
+//! on one of the pipe's ends; nothing here reads the clock.
+
+import sos.{PipeAreas, PipeHandle, PipeHandles, PipeInlet, PipeMsg, PIPE_BODY_BYTES}
+import nsproto
+import nsproto.{FileKind, Frame, MAX_INLINE_DATA, Reply, Request}
+import sosmain
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+static TAG_PIPES: UInt = 2
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+/// The statuses a reply carries, as the wire numbers them.
+static EAGAIN: Int = 11
+static EPIPE: Int = 32
+
+static PIPE_BUF: Int = 4096
+static RING: Int = 65536
+
+/// The events of `Poll`.
+static POLLERR: Int = 8
+
+/// The buffers the calls lend: bytes written, bytes read, and the bytes a held
+/// write keeps lent while the program does other things.
+unsafe static var OUT: [UInt8; 8192] = [0; 8192]
+unsafe static var IN: [UInt8; 8192] = [0; 8192]
+unsafe static var HELD: [UInt8; 4096] = [0; 4096]
+
+unsafe static var FAILS: Int = 0
+
+/// The byte at place `i` of the stream every pipe here carries.
+func pat(i: Int) -> UInt8 { ((i * 7 + 3) % 251) as UInt8 }
+
+/// What a reply answered: the status byte, and the count a count reply
+/// carries.
+struct Answer {
+    status: Int,
+    count: Int,
+    /// The bytes a read answered are the stream's from `first`.
+    same: Bool,
+}
+
+static NO_ANSWER: Int = 255
+
+func answer_of(msg: &PipeMsg) -> Answer {
+    let f = Frame(len: msg.len, bytes: msg.bytes)
+    var count = 0
+    if f.bytes[0] == 0 && f.len >= 16 {
+        count = f.word(8) as Int
+    }
+    Answer(status: f.bytes[0] as Int, count: count, same: true)
+}
+
+func say(ok: Bool, what: String) unsafe {
+    if ok {
+        print("SOS pipeclient: {}", what)
+    } else {
+        FAILS = FAILS + 1
+        print("SOS pipeclient: FAILED: {}", what)
+    }
+}
+
+struct Ends {
+    read: PipeInlet,
+    write: PipeInlet,
+}
+
+extension Ends: NoCopy {}
+
+extension Ends {
+    /// The read end; the write end is released.
+    func only_read(&var self) consumes -> PipeInlet { move self.read }
+
+    /// The write end; the read end is released.
+    func only_write(&var self) consumes -> PipeInlet { move self.write }
+}
+
+/// A `MakePipe` of `flags`: both ends, or the step that failed.
+func make_pipe(svc: &PipeInlet, flags: UInt32) -> Result<Ends, Int> {
+    let req = Request.make_pipe(flags).encode()
+    var msg = try svc.send(&req.bytes, req.len) catch { return 1 }
+    if msg.bytes[0] != 0 { return 2 }
+    guard let a = msg.handles[0].take() else { return 3 }
+    guard let b = msg.handles[1].take() else { return 4 }
+    let read = match a {
+        case Inlet(i) -> move i,
+        case _ -> { return 5 },
+    }
+    let write = match b {
+        case Inlet(i) -> move i,
+        case _ -> { return 6 },
+    }
+    return Ends(read: move read, write: move write)
+}
+
+/// A write of `n` bytes of the stream from `first`, lent as one or two areas.
+func put(end: &PipeInlet, n: Int, first: Int) unsafe -> Answer {
+    var i = 0
+    while i < n {
+        OUT[i] = pat(first + i)
+        i = i + 1
+    }
+    let req = Request.write(n as UInt32).encode()
+    let msg = try end.send_reading(&req.bytes, req.len, &OUT[0..n]) catch {
+        return Answer(status: NO_ANSWER, count: 0, same: false)
+    }
+    answer_of(&msg)
+}
+
+/// A read of up to `n` bytes into one or two areas, and whether what it
+/// answered is the stream from `first`.
+func take(end: &PipeInlet, n: Int, first: Int) unsafe -> Answer {
+    let req = Request.read(n as UInt32).encode()
+    let msg = try end.send_writing(&req.bytes, req.len, &var IN[0..n]) catch {
+        return Answer(status: NO_ANSWER, count: 0, same: false)
+    }
+    var a = answer_of(&msg)
+    var i = 0
+    while i < a.count {
+        if IN[i] != pat(first + i) { a.same = false }
+        i = i + 1
+    }
+    a
+}
+
+/// Whether `a` answered `n` bytes.
+func got(a: &Answer, n: Int) -> Bool { a.status == 0 && a.count == n && a.same }
+
+func writes_and_reads(e: &Ends) unsafe {
+    let w = put(&e.write, 100, 0)
+    let r = take(&e.read, 100, 0)
+    say(got(&w, 100) && got(&r, 100), "100 bytes written and read back, the bytes the same")
+
+    let w2 = put(&e.write, PIPE_BUF, 100)
+    let r2 = take(&e.read, 8192, 100)
+    say(got(&w2, 4096) && got(&r2, 4096),
+        "4096 bytes in one area, and a read of 8192 answers the 4096 there are")
+}
+
+func inline_bytes(e: &Ends) unsafe {
+    var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+    var i = 0
+    while i < 5 {
+        bytes[i] = pat(i)
+        i = i + 1
+    }
+    let wreq = Request.write(5).with_inline(&bytes, 5).encode()
+    let wmsg = try e.write.send(&wreq.bytes, wreq.len) catch {
+        say(false, "an inline write")
+        return
+    }
+    let w = answer_of(&wmsg)
+    let rreq = Request.read(10).encode()
+    let rmsg = try e.read.send(&rreq.bytes, rreq.len) catch {
+        say(false, "an inline read")
+        return
+    }
+    let rframe = Frame(len: rmsg.len, bytes: rmsg.bytes)
+    let n = try Reply.data_len(&rframe) catch {
+        say(false, "an inline read answers data")
+        return
+    }
+    var same = n == 5
+    i = 0
+    while i < n && i < 5 {
+        if rframe.bytes[8 + i] != pat(i) { same = false }
+        i = i + 1
+    }
+    say(w.status == 0 && w.count == 5 && same, "5 bytes inline both ways")
+}
+
+/// A read posted on an empty pipe is held until a write answers it.
+func held_read(e: &Ends) unsafe {
+    var areas = PipeAreas.none()
+    areas.lend_write(0, ((&var IN) as UnsafePointer<UInt8>) as UInt, 100)
+    var none = PipeHandles.none()
+    let req = Request.read(100).encode()
+    let claim = try e.read.post_areas(&req.bytes, req.len, &var none, &areas) catch {
+        say(false, "a read posted")
+        return
+    }
+    let w = put(&e.write, 50, 7000)
+    let msg = try (move claim).resolve() catch {
+        say(false, "the held read answered")
+        return
+    }
+    let a = answer_of(&msg)
+    var same = true
+    var i = 0
+    while i < 50 {
+        if IN[i] != pat(7000 + i) { same = false }
+        i = i + 1
+    }
+    say(got(&w, 50) && a.status == 0 && a.count == 50 && same,
+        "a read of an empty pipe held, and answered by a write of 50 bytes")
+}
+
+/// The pipe filled, a write held, and the read that makes room for it.
+func held_write(e: &Ends) unsafe {
+    var sent = 0
+    var full = true
+    while sent < RING {
+        let w = put(&e.write, PIPE_BUF, sent)
+        if not got(&w, PIPE_BUF) { full = false }
+        sent = sent + PIPE_BUF
+    }
+    var i = 0
+    while i < 100 {
+        HELD[i] = pat(RING + i)
+        i = i + 1
+    }
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var HELD) as UnsafePointer<UInt8>) as UInt, 100)
+    var none = PipeHandles.none()
+    let req = Request.write(100).encode()
+    let claim = try e.write.post_areas(&req.bytes, req.len, &var none, &areas) catch {
+        say(false, "a write posted")
+        return
+    }
+    say(full, "16 writes of 4096 fill the pipe")
+    let r = take(&e.read, 4096, 0)
+    let msg = try (move claim).resolve() catch {
+        say(false, "the held write answered")
+        return
+    }
+    let a = answer_of(&msg)
+    say(got(&r, 4096) && a.status == 0 && a.count == 100,
+        "a write held on the full pipe goes in when 4096 bytes are read")
+    // What the pipe holds now is the rest of the stream, then the held bytes.
+    var total = 0
+    var same = true
+    var first = 4096
+    while true {
+        let rd = take(&e.read, 8192, first)
+        if rd.status != 0 || rd.count == 0 { break }
+        if not rd.same { same = false }
+        first = first + rd.count
+        total = total + rd.count
+        if total >= RING - 4096 + 100 { break }
+    }
+    say(same && total == RING - 4096 + 100, "61540 bytes come out, in order, the held write's last")
+}
+
+/// A write longer than PIPE_BUF with less room than it needs is taken in
+/// part.
+func long_write(e: &Ends) unsafe {
+    var sent = 0
+    while sent < RING - PIPE_BUF {
+        let _ = put(&e.write, PIPE_BUF, sent)
+        sent = sent + PIPE_BUF
+    }
+    let w = put(&e.write, 8192, sent)
+    say(w.status == 0 && w.count == PIPE_BUF,
+        "a write of 8192 with 4096 free is taken in part: 4096")
+    var total = 0
+    var same = true
+    var first = 0
+    while total < RING {
+        let rd = take(&e.read, 8192, first)
+        if rd.status != 0 || rd.count == 0 { break }
+        if not rd.same { same = false }
+        first = first + rd.count
+        total = total + rd.count
+    }
+    say(same && total == RING, "and the pipe holds 65536 bytes in order")
+}
+
+func end_of_file(svc: &PipeInlet) unsafe {
+    let e = try make_pipe(&svc, 0) catch {
+        say(false, "a pipe for end of file")
+        return
+    }
+    let w = put(&e.write, 10, 0)
+    let r1 = take(&e.read, 100, 0)
+    // A read of the empty pipe, with the write end still held, is held by the
+    // service; releasing the write end is what answers it, with end of file.
+    var areas = PipeAreas.none()
+    areas.lend_write(0, ((&var IN) as UnsafePointer<UInt8>) as UInt, 100)
+    var none = PipeHandles.none()
+    let req = Request.read(100).encode()
+    let claim = try e.read.post_areas(&req.bytes, req.len, &var none, &areas) catch {
+        say(false, "a read posted")
+        return
+    }
+    let read = (move e).only_read()
+    let msg = try (move claim).resolve() catch {
+        say(false, "the read answered")
+        return
+    }
+    let r2 = answer_of(&msg)
+    let _ = move read
+    say(got(&w, 10) && got(&r1, 10) && r2.status == 0 && r2.count == 0,
+        "the write end released: its 10 bytes, then end of file")
+}
+
+func broken_pipe(svc: &PipeInlet) unsafe {
+    let e = try make_pipe(&svc, 0) catch {
+        say(false, "a pipe for EPIPE")
+        return
+    }
+    let write = (move e).only_write()
+    // A poll that asks for nothing answers only when the pipe has an error to
+    // report: the read end's last holder gone.
+    let req = Request.poll(0).encode()
+    let msg = try write.send(&req.bytes, req.len) catch {
+        say(false, "a poll answered")
+        return
+    }
+    let p = answer_of(&msg)
+    let w = put(&write, 10, 0)
+    say(p.status == 0 && p.count == POLLERR && w.status == EPIPE,
+        "the read end released: the poll reports it, and a write is EPIPE")
+}
+
+func nonblocking(svc: &PipeInlet) unsafe {
+    let e = try make_pipe(&svc, 0x800) catch {
+        say(false, "a non-blocking pipe")
+        return
+    }
+    let r = take(&e.read, 100, 0)
+    var sent = 0
+    var full = true
+    while sent < RING {
+        let w = put(&e.write, PIPE_BUF, sent)
+        if not got(&w, PIPE_BUF) { full = false }
+        sent = sent + PIPE_BUF
+    }
+    let w2 = put(&e.write, 1, 0)
+    say(r.status == EAGAIN && full && w2.status == EAGAIN,
+        "a non-blocking pipe: an empty read and a write to a full pipe are EAGAIN")
+}
+
+func fstat(svc: &PipeInlet) unsafe {
+    let e = try make_pipe(&svc, 0) catch {
+        say(false, "a pipe for Fstat")
+        return
+    }
+    let _ = put(&e.write, 123, 0)
+    let req = Request.fstat().encode()
+    let msg = try e.read.send(&req.bytes, req.len) catch {
+        say(false, "an Fstat")
+        return
+    }
+    let frame = Frame(len: msg.len, bytes: msg.bytes)
+    let st = try Reply.stat_of(&frame) catch {
+        say(false, "an Fstat answers a stat record")
+        return
+    }
+    say(st.kind == FileKind.Pipe && st.size == 123, "Fstat: a pipe holding 123 bytes")
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_PIPES) else {
+        print("SOS pipeclient: no PipeInlet under tag {}", TAG_PIPES)
+        return EXIT_FAILED
+    }
+    guard let svc = record.take_inlet() else {
+        print("SOS pipeclient: no PipeInlet under tag {}", TAG_PIPES)
+        return EXIT_FAILED
+    }
+    return unsafe_run(&svc)
+}
+
+func unsafe_run(svc: &PipeInlet) unsafe -> Int {
+    let e = try make_pipe(&svc, 0) catch {
+        print("SOS pipeclient: MakePipe failed at step {}", error)
+        return EXIT_FAILED
+    }
+    writes_and_reads(&e)
+    inline_bytes(&e)
+    held_read(&e)
+    held_write(&e)
+    long_write(&e)
+    end_of_file(&svc)
+    broken_pipe(&svc)
+    nonblocking(&svc)
+    fstat(&svc)
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}

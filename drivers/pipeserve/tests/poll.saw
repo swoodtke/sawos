@@ -1,0 +1,118 @@
+// Poll on a pipe's ends: answered at once when an event is there, held until
+// one is, with hang-up and error reported whether asked for or not.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{Ob}
+import nsproto.{NsErr, Request}
+import pipeserve.core.{PipeCore, POLLERR, POLLHUP, POLLIN, POLLOUT}
+import pipeserve.harness.{check, count_of, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{Store}
+
+func poll(net: &var Net, slot: Int, events: UInt32) -> Int {
+    net.call(0, Source.Desc(slot), &Request.poll(events), 8, Lent.absent(), Lent.absent())
+}
+
+func main() {
+    read_end()
+    write_end()
+    hang_up_and_error()
+    abandoned_poll()
+}
+
+func read_end() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = poll(&var net, p.read, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(a) && core.held_count() == 1, "nothing to read: held")
+    let w = send_write(&var net, p.write, 7, 5, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 5 && count_of(&net, a) == (POLLIN as Int) &&
+          core.held_count() == 0, "a write answers it with POLLIN")
+    let b = poll(&var net, p.read, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, b) == (POLLIN as Int), "with bytes in the pipe, at once")
+    // An event not asked for is not reported.
+    let c = poll(&var net, p.read, 4)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(c), "POLLOUT asked of a read end: nothing")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func write_end() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = poll(&var net, p.write, 4)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == (POLLOUT as Int), "room: POLLOUT at once")
+    // 4097 bytes in leaves 4095: less than PIPE_BUF, so not writable.
+    let w1 = send_write(&var net, p.write, 7, 4096, 1)
+    let w2 = send_write(&var net, p.write, 7, 1, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w1) == 4096 && count_of(&net, w2) == 1, "4097 bytes in")
+    let b = poll(&var net, p.write, 4)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(b), "with less than PIPE_BUF free, held")
+    let r = send_read(&var net, p.read, 8, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 1 && count_of(&net, b) == (POLLOUT as Int),
+          "a read making PIPE_BUF free answers it")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func hang_up_and_error() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    // Hang-up is reported to a poll that asked for nothing.
+    let a = poll(&var net, p.read, 0)
+    let b = poll(&var net, p.read, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(core.held_count() == 2, "two held polls")
+    core.end_closed(&var net, &var store, p.write)
+    check(count_of(&net, a) == (POLLHUP as Int) && count_of(&net, b) == (POLLHUP as Int),
+          "the last writer closing: POLLHUP")
+    let c = poll(&var net, p.read, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, c) == (POLLHUP as Int), "and for a later poll")
+    // A write end with no reader is writable and in error, as on Linux.
+    let q2 = make_pipe(&var net, &var core, &var store, 7, 0)
+    let f1 = send_write(&var net, q2.write, 7, 4096, 1)
+    let f2 = send_write(&var net, q2.write, 7, 4096, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, f1) == 4096 && count_of(&net, f2) == 4096, "a full pipe")
+    core.end_closed(&var net, &var store, q2.read)
+    let e = poll(&var net, q2.write, 4)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, e) == ((POLLERR | POLLOUT) as Int), "POLLERR and POLLOUT")
+
+    let q = make_pipe(&var net, &var core, &var store, 7, 0)
+    let d = poll(&var net, q.write, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(d), "a write end with room and nothing asked: held")
+    core.end_closed(&var net, &var store, q.read)
+    check(count_of(&net, d) == (POLLERR as Int), "the last reader closing: POLLERR")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func abandoned_poll() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = poll(&var net, p.read, 1)
+    serve(&var net, 0, &var core, &var store)
+    net.drop_claim(a)
+    core.abandoned(&var net, &var store, Ob(id: a))
+    check(core.held_count() == 0, "a poll whose claim was dropped is forgotten")
+    let w = send_write(&var net, p.write, 7, 5, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 5 && not net.answered(a) && net.status(w) == NsErr.Ok,
+          "and a write answers nothing to it")
+}

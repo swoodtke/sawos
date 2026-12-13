@@ -1,0 +1,94 @@
+// The ring, exhaustively at a small size: every position of the oldest byte,
+// every fill, every push and every peek and discard that fits, against the
+// bytes a plain sequence says; and the edges of the full-size ring.
+
+import nscore.tree.{Buf}
+import pipeserve.harness.{check}
+import pipeserve.ring.{RING_BYTES, Ring, Store}
+
+/// The byte the model puts at sequence number `n`.
+func model(n: Int) -> UInt8 { ((n * 7 + 3) % 251) as UInt8 }
+
+/// One case: a ring of `cap` bytes whose oldest byte is at `head`, holding
+/// `fill` bytes, then `push` more, then a peek and discard of `pop`.
+func one(store: &var Store, cap: Int, head: Int, fill: Int, push: Int, pop: Int) {
+    var ring = Ring.at(0, cap)
+    // The ring as it was left by earlier traffic: the bytes at their places.
+    ring.head = head
+    ring.count = fill
+    var i = 0
+    while i < fill {
+        store.bytes[(head + i) % cap] = model(i)
+        i = i + 1
+    }
+    var buf = Buf.empty()
+    i = 0
+    while i < push {
+        buf.bytes[i] = model(fill + i)
+        i = i + 1
+    }
+    check(ring.free() == cap - fill, "the room is the capacity less the fill")
+    ring.push(&var store, &buf, push)
+    check(ring.count == fill + push && ring.head == head, "a push adds to the count only")
+    var out = Buf.empty()
+    ring.peek(&store, &var out, pop)
+    i = 0
+    while i < pop {
+        check(out.bytes[i] == model(i), "a peek reads the oldest bytes in order")
+        i = i + 1
+    }
+    check(ring.count == fill + push && ring.head == head, "a peek moves nothing")
+    ring.discard(pop)
+    check(ring.count == fill + push - pop, "a discard drops what was read")
+    // What is left is the rest of the sequence, from the new head.
+    var rest = Buf.empty()
+    let left = fill + push - pop
+    var seen = left
+    if seen > 8192 { seen = 8192 }
+    ring.peek(&store, &var rest, seen)
+    i = 0
+    while i < seen {
+        check(rest.bytes[i] == model(pop + i), "the rest follows the discard")
+        i = i + 1
+    }
+    check(ring.free() == cap - left, "the room after")
+}
+
+func main() {
+    var store = Store.new()
+    // Every state of a ring of 11 bytes (a size that is not a power of two,
+    // so no mask hides a wrap).
+    let cap = 11
+    var head = 0
+    while head < cap {
+        var fill = 0
+        while fill <= cap {
+            var push = 0
+            while push <= cap - fill {
+                var pop = 0
+                while pop <= fill + push {
+                    one(&var store, cap, head, fill, push, pop)
+                    pop = pop + 1
+                }
+                push = push + 1
+            }
+            fill = fill + 1
+        }
+        head = head + 1
+    }
+
+    // A ring of one byte, and the full-size ring at its edges.
+    one(&var store, 1, 0, 0, 1, 1)
+    one(&var store, 1, 0, 1, 0, 1)
+    var edge = 0
+    while edge < 3 {
+        var h = 0
+        if edge == 1 { h = 1 }
+        if edge == 2 { h = RING_BYTES - 1 }
+        one(&var store, RING_BYTES, h, 0, 8192, 8192)
+        one(&var store, RING_BYTES, h, RING_BYTES - 8192, 8192, 8192)
+        one(&var store, RING_BYTES, h, 8192, 0, 8192)
+        one(&var store, RING_BYTES, (RING_BYTES - 4096) + (h % 5), 4096, 4096, 8192)
+        edge = edge + 1
+    }
+}

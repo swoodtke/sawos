@@ -1,0 +1,93 @@
+//! The byte rings of the pipes: one region of memory the process owns, cut
+//! into a ring for each pipe.
+//!
+//! A `Ring` is only the position of one ring in the region: where it begins,
+//! how long it is, where its oldest byte is and how many bytes it holds. The
+//! bytes are in the region (`Store`), which the caller passes to every call,
+//! so a process keeps the region in memory of its own and the position
+//! structures are small to copy.
+//!
+//! Every change is made in two steps, so that a request's bytes are copied
+//! before the ring moves: `push` and `discard` are the only calls that move
+//! it, and `peek` only reads.
+
+import nscore.tree.{Buf}
+import nsproto.{PIECE_BYTES}
+
+/// The most bytes of one pipe's ring.
+public static RING_BYTES: Int = 65536
+
+/// How many pipes the service holds at once.
+public static MAX_PIPES: Int = 8
+
+/// The bytes of every ring together.
+public static STORE_BYTES: Int = MAX_PIPES * RING_BYTES
+
+/// The memory of the rings: pipe `p`'s is the `RING_BYTES` from
+/// `p * RING_BYTES`.
+public struct Store {
+    public bytes: [UInt8; STORE_BYTES],
+}
+
+extension Store {
+    public static func new() -> Store { Store(bytes: [0; STORE_BYTES]) }
+}
+
+public struct Ring {
+    /// Where the ring begins in the store.
+    public base: Int,
+    /// How many bytes it can hold.
+    public cap: Int,
+    /// The offset of its oldest byte.
+    public head: Int,
+    public count: Int,
+}
+
+extension Ring {
+    /// An empty ring of `cap` bytes at `base`.
+    public static func at(base: Int, cap: Int) -> Ring {
+        assert(cap > 0 && cap <= RING_BYTES, "a ring holds between 1 and RING_BYTES bytes")
+        Ring(base: base, cap: cap, head: 0, count: 0)
+    }
+
+    /// How many more bytes fit.
+    public func free(&self) -> Int { self.cap - self.count }
+
+    /// Appends the first `n` bytes of `from` after the newest byte. The room
+    /// is the caller's to have checked: `n` is at most `free()`.
+    public func push(&var self, store: &var Store, from: &Buf, n: Int) {
+        assert(n >= 0 && n <= PIECE_BYTES && n <= self.cap - self.count, "a push fits")
+        var tail = self.head + self.count
+        if tail >= self.cap { tail = tail - self.cap }
+        var i = 0
+        while i < n {
+            store.bytes[self.base + tail] = from.bytes[i]
+            tail = tail + 1
+            if tail == self.cap { tail = 0 }
+            i = i + 1
+        }
+        self.count = self.count + n
+    }
+
+    /// Copies the oldest `n` bytes into the front of `into`, and leaves the
+    /// ring as it was. `n` is at most `count`.
+    public func peek(&self, store: &Store, into: &var Buf, n: Int) {
+        assert(n >= 0 && n <= PIECE_BYTES && n <= self.count, "a peek is of bytes held")
+        var at = self.head
+        var i = 0
+        while i < n {
+            into.bytes[i] = store.bytes[self.base + at]
+            at = at + 1
+            if at == self.cap { at = 0 }
+            i = i + 1
+        }
+    }
+
+    /// Drops the oldest `n` bytes. `n` is at most `count`.
+    public func discard(&var self, n: Int) {
+        assert(n >= 0 && n <= self.count, "a discard is of bytes held")
+        self.head = self.head + n
+        if self.head >= self.cap { self.head = self.head - self.cap }
+        self.count = self.count - n
+    }
+}

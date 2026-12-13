@@ -1,0 +1,83 @@
+// The byte stream through a pipe, over the ring's wrap: a writer sending
+// requests of one size and a reader taking requests of another, each pair of
+// sizes at around the capacity and PIPE_BUF, with every byte checked against
+// its place in the stream. A held write or read is left to the other side to
+// release, so a pair that stalls is a failure.
+
+import nscore.fake.{Net}
+import pipeserve.core.{PipeCore}
+import pipeserve.harness.{check, counting_is, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{Store}
+
+/// Sends `total` bytes through a pipe of `cap` bytes, written `wsize` at a
+/// time and read `rsize` at a time.
+func run(store: &var Store, cap: Int, wsize: Int, rsize: Int, total: Int) {
+    var net = Net.new()
+    var core = PipeCore.new(cap)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    var sent = 0
+    var received = 0
+    var wreq = -1
+    var wlen = 0
+    var rreq = -1
+    var turns = 0
+    while received < total {
+        turns = turns + 1
+        check(turns < 4 * total + 100, "the stream makes progress")
+        if wreq < 0 && sent < total {
+            wlen = wsize
+            if wlen > total - sent { wlen = total - sent }
+            wreq = send_write(&var net, p.write, 7, wlen, ((sent % 251) as UInt8))
+        }
+        if rreq < 0 {
+            rreq = send_read(&var net, p.read, 8, rsize)
+        }
+        serve(&var net, 0, &var core, &var store)
+        if wreq >= 0 && net.answered(wreq) {
+            check(net.reply(wreq).bytes[0] == 0, "a write succeeded")
+            let c = net.reply(wreq).word(8) as Int
+            check(c > 0 && c <= wlen, "a write took some of its bytes")
+            // A request of at most PIPE_BUF is taken whole.
+            check(wlen > 4096 || c == wlen, "a write of at most PIPE_BUF is atomic")
+            sent = sent + c
+            net.release(wreq)
+            wreq = -1
+        }
+        if rreq >= 0 && net.answered(rreq) {
+            check(net.reply(rreq).bytes[0] == 0, "a read succeeded")
+            let c = net.reply(rreq).word(8) as Int
+            check(c > 0 && c <= rsize, "a read answers some bytes")
+            check(counting_is(&net, rreq, c, ((received % 251) as UInt8)),
+                  "the bytes are the stream's")
+            received = received + c
+            net.release(rreq)
+            rreq = -1
+        }
+    }
+    check(sent == total && received == total && core.pipes[0].ring.count == 0,
+          "every byte went through")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func main() {
+    var store = Store.new()
+    let sizes = [1, 7, 4095, 4096, 4097, 8192]
+    let caps = [4096, 5000, 8192]
+    var c = 0
+    while c < 3 {
+        var w = 0
+        while w < 6 {
+            var r = 0
+            while r < 6 {
+                run(&var store, caps[c], sizes[w], sizes[r], 3 * caps[c] + 1000)
+                r = r + 1
+            }
+            w = w + 1
+        }
+        c = c + 1
+    }
+    // The full-size ring, past its end.
+    run(&var store, 65536, 4096, 8192, 140000)
+    run(&var store, 65536, 8192, 4096, 140000)
+    run(&var store, 65536, 4095, 4097, 140000)
+}

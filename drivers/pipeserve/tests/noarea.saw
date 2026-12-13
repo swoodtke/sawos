@@ -1,0 +1,169 @@
+// A client whose lent memory is gone at a copy: the request is dropped and the
+// pipe is exactly as it was. The cases are the copy at the request, the copy
+// of a held write when room comes, the copy of a held read when bytes come, a
+// claim dropped before the copy, and a second area that fails after the first
+// copied.
+
+import nscore.fake.{Net}
+import nscore.port.{Ob}
+import nsproto.{NsErr}
+import pipeserve.core.{PipeCore}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{Store}
+
+func main() {
+    write_gone_at_the_request()
+    held_write_gone_at_the_copy()
+    read_gone_at_the_request()
+    held_read_gone_at_the_copy()
+    claim_dropped_before_the_copy()
+    second_area_gone()
+}
+
+/// Reads everything the pipe holds, as a reader that is not the one at fault.
+func drain(net: &var Net, core: &var PipeCore, store: &var Store, p: Int, len: Int) -> Int {
+    let r = send_read(&var net, p, 99, len)
+    serve(&var net, 0, &var core, &var store)
+    count_of(&net, r)
+}
+
+func write_gone_at_the_request() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let first = send_write(&var net, p.write, 7, 10, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, first) == 10, "ten bytes in")
+    let w = send_write(&var net, p.write, 8, 100, 50)
+    net.break_area(w, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(net.answered(w) && net.status(w) == NsErr.EIO && core.dropped == 1,
+          "the write is dropped")
+    check(core.pipes[0].ring.count == 10 && net.client_ended(8), "the pipe holds only the ten")
+    let r = send_read(&var net, p.read, 9, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 10 && counting_is(&net, r, 10, 1), "and a reader reads them")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func held_write_gone_at_the_copy() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 1)
+    let b = send_write(&var net, p.write, 7, 4096, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 4096, "full")
+    // A writer's request is held; its memory goes while the core holds it.
+    let w = send_write(&var net, p.write, 8, 100, 60)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(w) && core.held_count() == 1, "held")
+    net.break_area(w, 0)
+    // A read makes room, and the held copy is what finds the memory gone.
+    let r = send_read(&var net, p.read, 9, 4096)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 4096, "the read is answered")
+    check(net.answered(w) && net.status(w) == NsErr.EIO && core.held_count() == 0 &&
+          core.dropped == 1, "the held write is dropped at its copy")
+    check(core.pipes[0].ring.count == 4096 && net.client_ended(8),
+          "the pipe keeps nothing of it")
+    // A reader then reads the bytes written before, and nothing after them.
+    let r2 = send_read(&var net, p.read, 9, 8192)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r2) == 4096 && counting_is(&net, r2, 4096, 1),
+          "the bytes written before")
+    let r3 = send_read(&var net, p.read, 9, 8192)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(r3), "and then the pipe is empty: that read is held")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func read_gone_at_the_request() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let w = send_write(&var net, p.write, 7, 20, 3)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 20, "twenty bytes in")
+    let r = send_read(&var net, p.read, 8, 20)
+    net.break_area(r, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(net.answered(r) && net.status(r) == NsErr.EIO && core.dropped == 1,
+          "the read is dropped")
+    check(core.pipes[0].ring.count == 20, "nothing was taken from the pipe")
+    check(drain(&var net, &var core, &var store, p.read, 20) == 20,
+          "the bytes stay for the next reader")
+}
+
+func held_read_gone_at_the_copy() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let r = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(core.held_count() == 1, "a read is held")
+    net.break_area(r, 0)
+    let w = send_write(&var net, p.write, 7, 50, 9)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 50, "bytes arrive")
+    check(net.answered(r) && net.status(r) == NsErr.EIO && core.held_count() == 0 &&
+          net.client_ended(8), "the held read is dropped at its copy")
+    check(core.pipes[0].ring.count == 50, "the bytes are still in the pipe")
+    let r2 = send_read(&var net, p.read, 9, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r2) == 50 && counting_is(&net, r2, 50, 9),
+          "and the next reader has them")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func claim_dropped_before_the_copy() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 1)
+    let b = send_write(&var net, p.write, 7, 4096, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 4096, "full")
+    // The claim is dropped, and the room comes before the driver has told
+    // the core: the copy answers that the lend is over.
+    let w = send_write(&var net, p.write, 8, 100, 60)
+    serve(&var net, 0, &var core, &var store)
+    net.drop_claim(w)
+    let r = send_read(&var net, p.read, 9, 4096)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 4096 && net.answered(w) && core.dropped == 1,
+          "dropped at the copy")
+    check(core.pipes[0].ring.count == 4096 && core.held_count() == 0,
+          "the pipe holds only what was there")
+    check(not net.client_ended(8), "a client that dropped its claim is not ended")
+}
+
+func second_area_gone() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    // A write of 8 KiB whose second area fails after the first was copied.
+    let w = send_write(&var net, p.write, 8, 8192, 5)
+    net.break_area(w, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(net.answered(w) && net.status(w) == NsErr.EIO && core.pipes[0].ring.count == 0,
+          "nothing of the first area is kept")
+    // A read whose second area fails after the first was filled.
+    let ok = send_write(&var net, p.write, 7, 4096, 1)
+    let ok2 = send_write(&var net, p.write, 7, 4096, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, ok) == 4096 && count_of(&net, ok2) == 4096, "8 KiB in")
+    let r = send_read(&var net, p.read, 8, 8192)
+    net.break_area(r, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(net.answered(r) && net.status(r) == NsErr.EIO && core.pipes[0].ring.count == 8192,
+          "nothing is taken for a read that did not arrive whole")
+    check(drain(&var net, &var core, &var store, p.read, 8192) == 8192, "the next reader has it all")
+    check(net.violations == 0, "no area op outside what was lent")
+}

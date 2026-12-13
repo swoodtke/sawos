@@ -1,0 +1,125 @@
+//! A client of the pipe service whose memory goes while the service holds its
+//! write.
+//!
+//! It fills a pipe, posts a write of 100 bytes from a page of its heap (the
+//! pipe has no room, so the service holds it), unmaps the page, and hands the
+//! pipe's read end to `pipe-witness` in a message. The witness reads, which
+//! makes room, and the service's copy of the held write finds the page gone:
+//! the kernel ends this process there, and the service drops the write. The
+//! program waits for the write's answer and never gets one.
+//!
+//! The ordering is the program's own: the write is posted before the read end
+//! leaves it, the page is unmapped before the hand-off, and the witness reads
+//! only once it has the read end. Nothing waits on the clock.
+
+import sos.{Heap, MapAccess, PipeAreas, PipeHandles, PipeInlet, PIPE_BODY_BYTES}
+import nsproto
+import nsproto.{Request}
+import sosmain
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+static TAG_PIPES: UInt = 2
+static TAG_HAND: UInt = 3
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+static PIPE_BUF: Int = 4096
+static RING: Int = 65536
+static PAGE: UInt = 0x1000
+
+unsafe static var OUT: [UInt8; 4096] = [0; 4096]
+
+/// The byte at place `i` of the stream the pipe carries.
+func pat(i: Int) -> UInt8 { ((i * 7 + 3) % 251) as UInt8 }
+
+func failed(what: String) -> Int {
+    print("SOS pipevictim: FAILED: {}", what)
+    EXIT_FAILED
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var pipes = set.take(TAG_PIPES) else { return failed("no pipe service") }
+    guard let svc = pipes.take_inlet() else { return failed("no pipe service") }
+    guard var hand = set.take(TAG_HAND) else { return failed("no witness") }
+    guard let witness = hand.take_inlet() else { return failed("no witness") }
+    return run(&svc, &witness)
+}
+
+func run(svc: &PipeInlet, witness: &PipeInlet) -> Int {
+    let make = Request.make_pipe(0).encode()
+    var msg = try svc.send(&make.bytes, make.len) catch { return failed("MakePipe") }
+    guard let a = msg.handles[0].take() else { return failed("MakePipe's read end") }
+    guard let b = msg.handles[1].take() else { return failed("MakePipe's write end") }
+    let read = match a {
+        case Inlet(i) -> move i,
+        case _ -> { return failed("MakePipe's read end is no inlet") },
+    }
+    let write = match b {
+        case Inlet(i) -> move i,
+        case _ -> { return failed("MakePipe's write end is no inlet") },
+    }
+
+    // Fill the pipe: 16 writes of 4096 bytes of the stream.
+    var sent = 0
+    while sent < RING {
+        if not put(&write, sent) { return failed("a write that fills the pipe") }
+        sent = sent + PIPE_BUF
+    }
+
+    // A page of the heap, 100 bytes in it, lent to a write the full pipe
+    // holds.
+    let memory = try Heap<0>().share(len: PAGE) catch { return failed("the page") }
+    let view = try sosmain.context().process().map(memory: &memory, access: RW) catch {
+        return failed("the page's mapping")
+    }
+    let at = try view.base() catch { return failed("the page's base") }
+    fill(at)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, at, 100)
+    var none = PipeHandles.none()
+    let req = Request.write(100).encode()
+    let claim = try write.post_areas(&req.bytes, req.len, &var none, &areas) catch {
+        return failed("the held write")
+    }
+    // The page goes while the write is held.
+    try view.unmap() catch { return failed("the unmap") }
+    print("SOS pipevictim: a write held on a full pipe, its page unmapped, the read end handed over")
+
+    // The read end goes to the witness, which reads and so makes room.
+    var handles = PipeHandles.none()
+    handles.put(0, move read)
+    let hello = Request.fstat().encode()
+    let _ = try witness.send_with(&hello.bytes, hello.len, &var handles) catch {
+        return failed("the hand-off")
+    }
+    // Held until the service answers, which it cannot: its copy ends this
+    // process first.
+    let _ = try (move claim).resolve() catch { return failed("the write's claim") }
+    failed("the write was answered")
+}
+
+/// The page's first 100 bytes: the stream from `RING`.
+func fill(at: UInt) unsafe {
+    var i = 0
+    while i < 100 {
+        UnsafeMemory<UInt8, Normal>(at + (i as UInt)).write(pat(RING + i))
+        i = i + 1
+    }
+}
+
+/// One write of `PIPE_BUF` bytes of the stream from `first`, answered whole.
+func put(end: &PipeInlet, first: Int) unsafe -> Bool {
+    var i = 0
+    while i < PIPE_BUF {
+        OUT[i] = pat(first + i)
+        i = i + 1
+    }
+    let req = Request.write(PIPE_BUF as UInt32).encode()
+    let msg = try end.send_reading(&req.bytes, req.len, &OUT[0..PIPE_BUF]) catch { return false }
+    msg.bytes[0] == 0 && msg.len >= 16
+}

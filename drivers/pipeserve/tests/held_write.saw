@@ -1,0 +1,220 @@
+// A write that does not fit is held and answered when a read makes room: a
+// write of at most PIPE_BUF whole or not at all, a longer one taken in part,
+// the held ones in the order they arrived with the first that cannot go
+// stopping those behind it, EPIPE for every held write when the last reader
+// goes, and a head-of-line write whose claim was dropped no longer in the way.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{Ob}
+import pipeserve.core.{PipeCore}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{Store}
+import nsproto.{NsErr, Request}
+
+func main() {
+    held_until_room()
+    atomic_up_to_pipe_buf()
+    longer_taken_in_part()
+    in_order_and_head_of_line()
+    readers_gone()
+    abandoned_head_of_line()
+    no_overtaking()
+    unwatched_head_of_line()
+}
+
+func held_until_room() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 1)
+    let b = send_write(&var net, p.write, 7, 4096, 2)
+    let c = send_write(&var net, p.write, 7, 100, 3)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 4096, "the pipe fills")
+    check(not net.answered(c) && core.held_count() == 1 && core.is_held(Ob(id: c)),
+          "a write to a full pipe is held")
+    let r = send_read(&var net, p.read, 8, 4096)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 4096 && counting_is(&net, r, 4096, 1), "a read of the first 4 KiB")
+    check(count_of(&net, c) == 100 && core.held_count() == 0,
+          "which makes room for the held write")
+    // The rest, in order: the second 4 KiB, then the held write's bytes.
+    let r2 = send_read(&var net, p.read, 8, 8192)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r2) == 4196 && counting_is(&net, r2, 4096, 2), "then what is behind it")
+    check(net.byte(r2, 1, 0) == 3 && net.byte(r2, 1, 99) == (((3 + 99) % 251) as UInt8),
+          "the held write's bytes follow")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func atomic_up_to_pipe_buf() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 1)
+    let b = send_write(&var net, p.write, 7, 4000, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 4000, "8096 bytes in")
+    // 96 bytes are free: a write of PIPE_BUF takes none of them.
+    let c = send_write(&var net, p.write, 7, 4096, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(c) && core.pipes[0].ring.count == 8096,
+          "a write of PIPE_BUF is held whole, not taken in part")
+    let r = send_read(&var net, p.read, 8, 3000)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 3000 && not net.answered(c),
+          "3096 bytes free are not 4096: it still waits")
+    let r2 = send_read(&var net, p.read, 8, 1000)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r2) == 1000 && count_of(&net, c) == 4096 &&
+          core.pipes[0].ring.count == 8192, "with 4096 free it goes in whole")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func longer_taken_in_part() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 1)
+    let a2 = send_write(&var net, p.write, 7, 1096, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, a2) == 1096, "5192 bytes in")
+    // 3000 free: a write of 8192 takes 3000 and says so.
+    let w = send_write(&var net, p.write, 7, 8192, 7)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 3000 && core.pipes[0].ring.count == 8192,
+          "a longer write takes what fits and answers the count")
+    // Full: a longer write is held, and taken in part when room comes.
+    let w2 = send_write(&var net, p.write, 7, 8192, 7)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(w2), "held when there is no room at all")
+    let r = send_read(&var net, p.read, 8, 1000)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 1000 && count_of(&net, w2) == 1000,
+          "1000 bytes of room: the held write takes 1000")
+    check(core.pipes[0].ring.count == 8192 && net.violations == 0, "the pipe is full again")
+}
+
+func in_order_and_head_of_line() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 0)
+    let b = send_write(&var net, p.write, 7, 4096, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 4096, "full")
+    // A write of PIPE_BUF waits, and a small one behind it may not pass.
+    let big = send_write(&var net, p.write, 7, 4096, 1)
+    let small = send_write(&var net, p.write, 9, 10, 2)
+    serve(&var net, 0, &var core, &var store)
+    check(core.held_count() == 2, "two held writes")
+    let r = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 100 && not net.answered(big) && not net.answered(small),
+          "100 bytes free: the big write cannot go, and the small one waits behind it")
+    let r2 = send_read(&var net, p.read, 8, 4010)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r2) == 4010 && count_of(&net, big) == 4096, "room for the big one")
+    check(count_of(&net, small) == 10 && core.held_count() == 0, "and for the small one")
+    // The ring's order is their order: what was left of the first fill, then
+    // big, then small.
+    let r3 = send_read(&var net, p.read, 8, 8192)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r3) == 8188, "all of it")
+    check(net.byte(r3, 0, 4082) == 1 && net.byte(r3, 1, 4081) == 80,
+          "the big write's bytes, whole")
+    check(net.byte(r3, 1, 4082) == 2, "the small write's bytes come last")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func readers_gone() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 0)
+    let b = send_write(&var net, p.write, 7, 4096, 0)
+    let c = send_write(&var net, p.write, 7, 10, 0)
+    let d = send_write(&var net, p.write, 7, 10, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 4096 && core.held_count() == 2,
+          "full, two held")
+    core.end_closed(&var net, &var store, p.read)
+    check(net.answered(c) && net.status(c) == NsErr.EPIPE && net.status(d) == NsErr.EPIPE &&
+          core.held_count() == 0, "every held write answers EPIPE when the last reader goes")
+    check(core.pipes[core.ends[p.write].pipe].ring.count == 8192, "and adds nothing")
+}
+
+func abandoned_head_of_line() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 0)
+    let b = send_write(&var net, p.write, 7, 4096, 0)
+    let big = send_write(&var net, p.write, 7, 4096, 1)
+    let small = send_write(&var net, p.write, 9, 10, 2)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 4096 && core.held_count() == 2,
+          "full, two held")
+    let r = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 100 && not net.answered(small), "100 bytes of room, held behind")
+    net.drop_claim(big)
+    core.abandoned(&var net, &var store, Ob(id: big))
+    check(count_of(&net, small) == 10 && core.held_count() == 0,
+          "the write in front gone, the small one goes")
+}
+
+/// A write held for want of room is not passed by a smaller one that fits.
+func no_overtaking() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 0)
+    let b = send_write(&var net, p.write, 7, 3996, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 3996, "100 bytes free")
+    let big = send_write(&var net, p.write, 7, 4096, 1)
+    let small = send_write(&var net, p.write, 9, 10, 2)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(big) && not net.answered(small) && core.pipes[0].ring.count == 8092,
+          "the small write fits but waits behind the big one")
+    // A non-blocking end is refused instead.
+    let nb = net.call(0, Source.Desc(p.write), &Request.set_flags(0x800), 7, Lent.absent(),
+                      Lent.absent())
+    let nbw = send_write(&var net, p.write, 9, 10, 2)
+    serve(&var net, 0, &var core, &var store)
+    check(net.status(nb) == NsErr.Ok && net.status(nbw) == NsErr.EAGAIN,
+          "and a non-blocking write is EAGAIN")
+    let r = send_read(&var net, p.read, 8, 4096)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 4096 && count_of(&net, big) == 4096 &&
+          count_of(&net, small) == 10, "room: the big one goes, then the small")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A held write the driver could not watch is dropped, and the one behind it
+/// goes if it can.
+func unwatched_head_of_line() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 0)
+    let b = send_write(&var net, p.write, 7, 3996, 0)
+    let big = send_write(&var net, p.write, 7, 4096, 1)
+    let small = send_write(&var net, p.write, 9, 10, 2)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 3996 && core.held_count() == 2,
+          "two held")
+    core.unwatched(&var net, &var store, Ob(id: big))
+    check(net.status(big) == NsErr.ENOMEM && count_of(&net, small) == 10 &&
+          core.held_count() == 0, "the first answered ENOMEM, the second goes")
+}

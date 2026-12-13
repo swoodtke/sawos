@@ -1,0 +1,82 @@
+// A pipe's life: its ends closing in either order and every way a request
+// can be held when one does, a table that is used and reused, and pipes that
+// share nothing.
+
+import nscore.fake.{Net}
+import nsproto.{NsErr}
+import pipeserve.core.{PipeCore}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{MAX_PIPES, Store}
+
+func main() {
+    cycles()
+    pipes_share_nothing()
+    stale_slots()
+}
+
+func cycles() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    var i = 0
+    while i < 3 * MAX_PIPES {
+        let p = make_pipe(&var net, &var core, &var store, 7, 0)
+        // Whatever the last pipe left behind in its slot is not this one's.
+        check(core.pipes[core.ends[p.read].pipe].ring.count == 0, "a new pipe is empty")
+        let w = send_write(&var net, p.write, 7, 100, 3)
+        serve(&var net, 0, &var core, &var store)
+        check(count_of(&net, w) == 100, "bytes in")
+        net.release(w)
+        if i % 2 == 0 {
+            core.end_closed(&var net, &var store, p.read)
+            core.end_closed(&var net, &var store, p.write)
+        } else {
+            core.end_closed(&var net, &var store, p.write)
+            core.end_closed(&var net, &var store, p.read)
+        }
+        i = i + 1
+    }
+    check(core.pipes_open() == 0 && core.ends_open() == 0, "nothing is left open")
+    check(net.conns_made == net.conns_closed && net.conns_made == 6 * MAX_PIPES,
+          "every connection was given back")
+}
+
+func pipes_share_nothing() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let a = make_pipe(&var net, &var core, &var store, 7, 0)
+    let b = make_pipe(&var net, &var core, &var store, 7, 0)
+    let held = send_read(&var net, b.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    let w = send_write(&var net, a.write, 7, 50, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 50 && not net.answered(held),
+          "a write to one pipe does not answer a read held on the other")
+    let r = send_read(&var net, a.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 50 && counting_is(&net, r, 50, 1), "it is in the first")
+    // Closing one pipe's write end ends only its own reads.
+    core.end_closed(&var net, &var store, a.write)
+    check(not net.answered(held), "the other pipe's read is still held")
+    core.end_closed(&var net, &var store, b.write)
+    check(count_of(&net, held) == 0, "until its own writer closes")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func stale_slots() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    core.end_closed(&var net, &var store, p.read)
+    core.end_closed(&var net, &var store, p.read)
+    core.end_closed(&var net, &var store, -1)
+    core.end_closed(&var net, &var store, 999)
+    check(net.conns_closed == 1 && core.ends_open() == 1, "a closed slot closes once")
+    // A request on the closed end's slot answers EBADF, as a slot that was
+    // never an end does.
+    let r = send_read(&var net, p.read, 8, 10)
+    serve(&var net, 0, &var core, &var store)
+    check(net.answered(r) && net.status(r) == NsErr.EBADF, "a closed end is EBADF")
+}

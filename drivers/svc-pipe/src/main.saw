@@ -1,0 +1,444 @@
+// svc-pipe: the pipe service as a process.
+//
+// Every decision is `pipeserve.PipeCore`'s: the rings, the ends, the held
+// reads, writes and polls, and when each answers. This file is the process
+// around it: `nscore`'s `Port` over the kernel's pipes and message areas, the
+// Waiter, and the memory of the rings.
+//
+// # The loop
+//
+// One serving thread, and every delivery through the Waiter: a request on the
+// service's connection (`MakePipe`) or on an end's, an end's connection gone
+// (its last inlet released), and a held request's claim dropped. The service's
+// connection and each end's server end are given to the Waiter, which owns
+// them: removing the attachment ends the connection, and its clients answer
+// `PeerClosed`.
+//
+// A request is taken with its obligation, which is kept in a table under the
+// number the core knows it by (`Ob`) until the core answers it. One the core
+// holds is attached to the Waiter one-shot under a key of its own, so a claim
+// its client drops is a delivery; the key is never reused, so a delivery that
+// crosses the answer finds nothing to act on.
+//
+// # The end
+//
+// The process ends, exit 0, when the service's connection has no client end
+// left and every pipe's ends are closed.
+
+import sos.{AttachMode, PipeAreaInfo, PipeHandles, PipeInlet, PipeMsg, PipeRequest, SosStatus,
+            WaitResult, Waiter, PIPE_BODY_BYTES, PIPE_MSG_AREAS}
+import nscore.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Link, Ob, Port, Source}
+import nsproto
+import nsproto.{AREAS, Frame, NsErr}
+import pipeserve.{MAX_ENDS, MAX_HELD, PipeCore, RING_BYTES, Store, STORE_BYTES}
+import sosmain
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+static_assert(AREAS == PIPE_MSG_AREAS, "the wire's areas are the kernel's")
+
+static TAG_PIPES: UInt = 2
+
+static KEY_SERVICE: UInt = 1
+/// End connection `c`'s server end is attached under `KEY_CONN + c`.
+static KEY_CONN: UInt = 16
+/// Each held obligation under a key of its own, from this one.
+static KEY_HELD: UInt = 1024
+
+/// The obligations the table holds: `MAX_HELD` held and the one being served,
+/// with some to spare.
+static OB_SLOTS: Int = MAX_HELD + 4
+
+/// The connections the table holds: every end's, and the two a `MakePipe` is
+/// making.
+static CONN_SLOTS: Int = MAX_ENDS + 2
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+// =============================================================================
+// The kernel, as `Port`
+// =============================================================================
+
+struct SosPort {
+    waiter: Waiter,
+    /// The obligations taken and not yet answered, by `Ob`, and the key a
+    /// held one's attachment answers under (0 for one not attached).
+    requests: Vector<PipeRequest?>,
+    keys: [UInt; OB_SLOTS],
+    /// The inlet of each connection made, until its reply carries it.
+    inlets: Vector<PipeInlet?>,
+    conn_used: [Bool; CONN_SLOTS],
+    next_key: UInt,
+}
+
+extension SosPort: NoCopy {}
+
+extension SosPort {
+    static func new(waiter: Waiter) -> SosPort {
+        var requests = Vector<PipeRequest?>()
+        var i = 0
+        while i < OB_SLOTS {
+            try! requests.push(None)
+            i = i + 1
+        }
+        var inlets = Vector<PipeInlet?>()
+        i = 0
+        while i < CONN_SLOTS {
+            try! inlets.push(None)
+            i = i + 1
+        }
+        SosPort(waiter: move waiter, requests: move requests, keys: [0; OB_SLOTS],
+                inlets: move inlets, conn_used: [false; CONN_SLOTS], next_key: 0)
+    }
+
+    /// Keeps `request` under a free number, or answers -1.
+    func put_request(&var self, request: PipeRequest) -> Int {
+        var i = 0
+        while i < OB_SLOTS {
+            if self.requests[i].is_none() {
+                self.requests[i] = move request
+                self.keys[i] = 0
+                return i
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    func live(&self, ob: Ob) -> Bool {
+        ob.id >= 0 && ob.id < OB_SLOTS && self.requests[ob.id].is_some()
+    }
+
+    /// Attaches request `ob` for its claim's drop, under a key of its own.
+    func watch(&var self, ob: Ob) -> Result<Void, SosStatus> {
+        if not self.live(ob) { return }
+        self.next_key = self.next_key + 1
+        let key = KEY_HELD + self.next_key
+        try self.waiter.add(request: &self.requests[ob.id]!, key: key, mode: AttachMode.OneShot)
+        self.keys[ob.id] = key
+        return
+    }
+
+    /// The number of the obligation attached under `key`, or -1.
+    func by_key(&self, key: UInt) -> Int {
+        var i = 0
+        while i < OB_SLOTS {
+            if self.keys[i] == key && self.requests[i].is_some() { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// Takes the obligation out: it is answered or dropped by whoever has it.
+    func take_request(&var self, ob: Ob) -> PipeRequest? {
+        if not self.live(ob) { return None }
+        self.keys[ob.id] = 0
+        self.requests[ob.id].take()
+    }
+}
+
+/// Answers `request` with the frame, carrying `handles`. A reply that does not
+/// land, to a claim the client dropped, has discharged the obligation all the
+/// same.
+func answer(request: PipeRequest, f: &Frame, handles: &var PipeHandles) -> Bool {
+    var r = move request
+    match (move r).reply_with(&f.bytes, f.len, &var handles) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+extension SosPort: Port {
+    func area_len(&var self, ob: Ob, area: Int, dir: AreaDir) -> Result<Int, AreaEnd> {
+        if not self.live(ob) { return AreaEnd.Gone }
+        var none: [UInt8; 1] = [0; 1]
+        if dir == AreaDir.Read {
+            let n = try self.requests[ob.id]!.read_area(area, 0, &var none[0..0]) catch {
+                return AreaEnd.Gone
+            }
+            return n as Int
+        }
+        let n = try self.requests[ob.id]!.write_area(area, 0, &none[0..0]) catch {
+            return AreaEnd.Gone
+        }
+        return n as Int
+    }
+
+    func read_area(&var self, ob: Ob, area: Int, offset: Int, len: Int,
+                   into: &var Chunk) -> Result<Void, AreaEnd> {
+        if not self.live(ob) { return AreaEnd.Gone }
+        let _ = try self.requests[ob.id]!.read_area(area, offset as UInt, &var into.bytes[0..len]) catch {
+            return AreaEnd.Gone
+        }
+        return
+    }
+
+    func write_area(&var self, ob: Ob, area: Int, offset: Int, len: Int,
+                    from: &Chunk) -> Result<Void, AreaEnd> {
+        if not self.live(ob) { return AreaEnd.Gone }
+        let _ = try self.requests[ob.id]!.write_area(area, offset as UInt, &from.bytes[0..len]) catch {
+            return AreaEnd.Gone
+        }
+        return
+    }
+
+    func reply(&var self, ob: Ob, f: &Frame) {
+        guard let request = self.take_request(ob) else { return }
+        var handles = PipeHandles.none()
+        let _ = answer(move request, &f, &var handles)
+    }
+
+    func reply_landed(&var self, ob: Ob, f: &Frame) -> Bool {
+        guard let request = self.take_request(ob) else { return false }
+        var handles = PipeHandles.none()
+        answer(move request, &f, &var handles)
+    }
+
+    func reply_with(&var self, ob: Ob, f: &Frame, conn: Conn) {
+        guard let request = self.take_request(ob) else { return }
+        var handles = PipeHandles.none()
+        if let inlet = self.inlets[conn.id].take() {
+            handles.put(0, move inlet)
+        }
+        let _ = answer(move request, &f, &var handles)
+    }
+
+    func reply_with_pair(&var self, ob: Ob, f: &Frame, first: Conn, second: Conn) {
+        guard let request = self.take_request(ob) else { return }
+        var handles = PipeHandles.none()
+        if let inlet = self.inlets[first.id].take() {
+            handles.put(0, move inlet)
+        }
+        if let inlet = self.inlets[second.id].take() {
+            handles.put(1, move inlet)
+        }
+        let _ = answer(move request, &f, &var handles)
+    }
+
+    /// Nothing forwards from the pipe service.
+    func forward(&var self, ob: Ob, to: Link, f: &Frame) -> Result<Void, AreaEnd> {
+        AreaEnd.Gone
+    }
+
+    func open_conn(&var self) -> Result<Conn, NsErr> {
+        var id = -1
+        var i = 0
+        while i < CONN_SLOTS && id < 0 {
+            if not self.conn_used[i] { id = i }
+            i = i + 1
+        }
+        if id < 0 { return NsErr.EMFILE }
+        let (inlet, outlet) = try sosmain.context().process().pipe_create() catch {
+            return NsErr.EMFILE
+        }
+        try self.waiter.give(outlet: move outlet, key: KEY_CONN + (id as UInt),
+                             mode: AttachMode.Persistent) catch {
+            let (_, back) = move error
+            let _ = move back
+            return NsErr.EMFILE
+        }
+        self.conn_used[id] = true
+        self.inlets[id] = move inlet
+        return Conn(id: id)
+    }
+
+    func close_conn(&var self, c: Conn) {
+        if c.id < 0 || c.id >= CONN_SLOTS || not self.conn_used[c.id] { return }
+        self.conn_used[c.id] = false
+        let _ = self.inlets[c.id].take()
+        let _ = self.waiter.remove(KEY_CONN + (c.id as UInt))
+    }
+}
+
+// =============================================================================
+// The serving state
+// =============================================================================
+
+struct Shell {
+    port: SosPort,
+    core: PipeCore,
+}
+
+extension Shell: NoCopy {}
+
+func area_of(info: &PipeAreaInfo) -> AreaMeta {
+    let len = info.len as Int
+    match info.access {
+        case Read -> AreaMeta(access: AreaAccess.Read, len: len),
+        case Write -> AreaMeta(access: AreaAccess.Write, len: len),
+        case Absent -> AreaMeta.none(),
+    }
+}
+
+extension Shell {
+    /// One request: taken as an `Incoming`, served, and kept attached when the
+    /// core holds it.
+    func message(&var self, store: &var Store, source: Source, m: PipeMsg, request: PipeRequest) {
+        var msg = move m
+        let len = msg.len
+        let bytes = msg.bytes
+        let sender = msg.sender
+        let areas = [area_of(&msg.areas[0]), area_of(&msg.areas[1])]
+        // Whatever handles the message carried are released before anything
+        // acts on it.
+        let _ = move msg
+        let at = self.port.put_request(move request)
+        if at < 0 {
+            // Cannot happen: the core holds at most `MAX_HELD`.
+            return
+        }
+        let ob = Ob(id: at)
+        let inc = Incoming(ob: ob, source: source, frame: Frame(len: len, bytes: bytes),
+                           pid: UInt32.from(truncating: sender), forwarded: false,
+                           areas: areas, carried: None)
+        self.core.request(&var self.port, &var store, &inc)
+        if self.core.is_held(ob) {
+            // A held request that cannot be watched for its claim's drop would
+            // stay held after its client is gone: it is dropped and answered.
+            try self.port.watch(ob) catch {
+                self.core.unwatched(&var self.port, &var store, ob)
+            }
+        }
+    }
+
+    /// The claim behind the obligation attached under `key` was dropped.
+    func abandoned(&var self, store: &var Store, key: UInt) {
+        let at = self.port.by_key(key)
+        if at < 0 { return }
+        let ob = Ob(id: at)
+        let _ = self.port.take_request(ob)
+        self.core.abandoned(&var self.port, &var store, ob)
+    }
+
+    /// A delivery on end connection `c`'s server end: a request on it, or its
+    /// last client gone.
+    func conn(&var self, store: &var Store, c: Int, wake: WaitResult) {
+        if kind_of(&wake) == KIND_GONE {
+            let slot = self.core.end_of(Conn(id: c))
+            self.core.end_closed(&var self.port, &var store, slot)
+            return
+        }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                let slot = self.core.end_of(Conn(id: c))
+                self.message(&var store, Source.Desc(slot), move m, move r)
+            },
+            case _ -> {},
+        }
+    }
+}
+
+static KIND_MESSAGE: Int = 0
+static KIND_GONE: Int = 1
+static KIND_ABANDONED: Int = 2
+static KIND_OTHER: Int = 3
+
+func kind_of(r: &WaitResult) -> Int {
+    match r.what {
+        case Message(_, _) -> KIND_MESSAGE,
+        case Readable(state) -> match state {
+            case PeerGone -> KIND_GONE,
+            case Msg -> KIND_OTHER,
+        },
+        case Abandoned -> KIND_ABANDONED,
+        case _ -> KIND_OTHER,
+    }
+}
+
+// =============================================================================
+// Start
+// =============================================================================
+
+/// The serving thread's stack: building the core holds copies of it in the
+/// frames that return it, a request's buffers are copies of its areas, and a
+/// held one is a copy of its message; the main thread only starts the worker
+/// and joins it.
+static WORK_STACK_WORDS: Int = 65536
+unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
+
+/// The rings' memory.
+unsafe static var STORE: Store = Store(bytes: [0; STORE_BYTES])
+
+func work_stack_top() unsafe -> UInt {
+    let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+    base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Int {
+    let worker = try sosmain.context().process().thread_create(run: work, arg: 0,
+                                                             stack_top: work_stack_top()) catch {
+        return failed("the worker", &error) as Int
+    }
+    try worker.start() catch { return failed("the worker's start", &error) as Int }
+    let code = try worker.join() catch { return failed("the worker's end", &error) as Int }
+    code as Int
+}
+
+func failed<E: Printable>(what: String, why: &E) -> UInt {
+    print("SOS piped: {}: {}", what, why)
+    EXIT_FAILED
+}
+
+func no_record(kind: String, tag: UInt) -> UInt {
+    print("SOS piped: no {} under tag {}", kind, tag)
+    EXIT_FAILED
+}
+
+func report_done(core: &PipeCore) {
+    print("SOS piped: done, dropped={} refused={}", core.dropped, core.refused)
+}
+
+/// The process, on the worker's stack.
+func work(arg: UInt) unsafe sync -> UInt {
+    let code = run(&var STORE)
+    try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
+    code
+}
+
+func run(store: &var Store) -> UInt {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_PIPES) else { return no_record("PipeOutlet", TAG_PIPES) }
+    guard let outlet = record.take_outlet() else { return no_record("PipeOutlet", TAG_PIPES) }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the Waiter", &error)
+    }
+    var shell = Shell(port: SosPort.new(move waiter), core: PipeCore.new(RING_BYTES))
+    try shell.port.waiter.give(outlet: move outlet, key: KEY_SERVICE,
+                               mode: AttachMode.Persistent) catch {
+        let (why, back) = move error
+        let _ = move back
+        return failed("the service's attach", &why)
+    }
+    serve(&var shell, &var store)
+}
+
+/// Every delivery, until the service has no client left and no pipe is open.
+func serve(s: &var Shell, store: &var Store) -> UInt {
+    var service_gone = false
+    while true {
+        let wake = try s.port.waiter.wait() catch { return failed("wait", &error) }
+        let key = wake.key
+        if key == KEY_SERVICE {
+            if kind_of(&wake) == KIND_GONE {
+                service_gone = true
+                let _ = s.port.waiter.remove(KEY_SERVICE)
+            } else {
+                var w = move wake
+                let (_, what) = (move w).open()
+                match what {
+                    case Message(m, r) -> { s.message(&var store, Source.Ns, move m, move r) },
+                    case _ -> {},
+                }
+            }
+        } else if key >= KEY_CONN && key < KEY_CONN + (CONN_SLOTS as UInt) {
+            s.conn(&var store, (key - KEY_CONN) as Int, move wake)
+        } else if key >= KEY_HELD {
+            s.abandoned(&var store, key)
+        }
+        if service_gone && s.core.ends_open() == 0 { break }
+    }
+    report_done(&s.core)
+    EXIT_OK
+}

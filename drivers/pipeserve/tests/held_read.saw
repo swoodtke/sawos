@@ -1,0 +1,184 @@
+// A read of an empty pipe is held and answered when bytes arrive, in the order
+// the reads arrived; end of file answers every held read; a read whose claim
+// was dropped is forgotten and takes nothing; a read held on an end that
+// closes is answered to nobody.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{Ob}
+import nsproto.{NsErr, Reply, Request}
+import pipeserve.core.{MAX_HELD, PipeCore}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{Store}
+
+func main() {
+    held_then_written()
+    first_come_first_served()
+    end_of_file_answers_every_read()
+    abandoned_read_takes_nothing()
+    closed_end_answers_nobody()
+    inline_read_whose_claim_dropped()
+    table_full()
+    unwatched_read()
+}
+
+func held_then_written() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let r = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(r) && core.held_count() == 1 && core.is_held(Ob(id: r)),
+          "a read of an empty pipe is held")
+    let w = send_write(&var net, p.write, 7, 30, 4)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 30, "the write is answered")
+    check(count_of(&net, r) == 30 && counting_is(&net, r, 30, 4),
+          "and the held read with the bytes, not its whole length")
+    check(core.held_count() == 0 && core.pipes[0].ring.count == 0, "nothing is left held")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func first_come_first_served() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let r1 = send_read(&var net, p.read, 8, 10)
+    let r2 = send_read(&var net, p.read, 9, 10)
+    serve(&var net, 0, &var core, &var store)
+    check(core.held_count() == 2, "two held reads")
+    let w = send_write(&var net, p.write, 7, 15, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 15, "15 bytes arrive")
+    check(count_of(&net, r1) == 10 && counting_is(&net, r1, 10, 0),
+          "the first read has the first bytes")
+    check(count_of(&net, r2) == 5 && counting_is(&net, r2, 5, 10),
+          "the second what is left")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func end_of_file_answers_every_read() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let r1 = send_read(&var net, p.read, 8, 10)
+    let r2 = send_read(&var net, p.read, 9, 10)
+    serve(&var net, 0, &var core, &var store)
+    check(core.held_count() == 2, "two held reads")
+    core.end_closed(&var net, &var store, p.write)
+    check(count_of(&net, r1) == 0 && count_of(&net, r2) == 0 && core.held_count() == 0,
+          "the last writer closing answers every held read with end of file")
+
+    // What was written before the close is read first.
+    let q = make_pipe(&var net, &var core, &var store, 7, 0)
+    let w = send_write(&var net, q.write, 7, 4, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 4, "four bytes")
+    let a = send_read(&var net, q.read, 8, 3)
+    let b = send_read(&var net, q.read, 8, 3)
+    let c = send_read(&var net, q.read, 8, 3)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 3 && count_of(&net, b) == 1 && not net.answered(c),
+          "three, one, then a held read")
+    core.end_closed(&var net, &var store, q.write)
+    check(count_of(&net, c) == 0, "and the close ends it")
+}
+
+func abandoned_read_takes_nothing() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let r = send_read(&var net, p.read, 8, 10)
+    serve(&var net, 0, &var core, &var store)
+    check(core.is_held(Ob(id: r)), "held")
+    net.drop_claim(r)
+    core.abandoned(&var net, &var store, Ob(id: r))
+    check(core.held_count() == 0 && not core.is_held(Ob(id: r)), "forgotten")
+    let w = send_write(&var net, p.write, 7, 5, 9)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 5 && core.pipes[0].ring.count == 5,
+          "a write after it stays in the pipe")
+    let r2 = send_read(&var net, p.read, 8, 10)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r2) == 5 && counting_is(&net, r2, 5, 9), "for the next reader")
+    check(not net.answered(r) && net.violations == 0, "the dropped claim was never answered")
+}
+
+func closed_end_answers_nobody() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let r = send_read(&var net, p.read, 8, 10)
+    serve(&var net, 0, &var core, &var store)
+    core.end_closed(&var net, &var store, p.read)
+    check(net.answered(r) && core.held_count() == 0 && core.dropped == 1,
+          "a read held on the closed end is dropped")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A held inline read whose claim was dropped, with the drop not yet told to
+/// the core: the bytes arrive, the reply lands nowhere, and they stay.
+func inline_read_whose_claim_dropped() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let r = net.call(0, Source.Desc(p.read), &Request.read(10), 8, Lent.absent(),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(core.held_count() == 1, "an inline read is held")
+    net.drop_claim(r)
+    let w = send_write(&var net, p.write, 7, 5, 9)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 5 && core.held_count() == 0, "bytes arrive")
+    check(core.pipes[0].ring.count == 5, "the reply that did not land took nothing")
+    let r2 = net.call(0, Source.Desc(p.read), &Request.read(10), 9, Lent.absent(),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(try! Reply.data_len(&net.reply(r2)) == 5 && net.reply(r2).bytes[8] == 9,
+          "the next reader has them")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// The table of held requests is full: a blocking read is answered EAGAIN
+/// rather than held, and the held ones stay.
+func table_full() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    var i = 0
+    while i < MAX_HELD {
+        let r = send_read(&var net, p.read, 8, 10)
+        serve(&var net, 0, &var core, &var store)
+        check(not net.answered(r), "held")
+        i = i + 1
+    }
+    check(core.held_count() == MAX_HELD, "the table is full")
+    let extra = send_read(&var net, p.read, 8, 10)
+    serve(&var net, 0, &var core, &var store)
+    check(net.answered(extra) && net.status(extra) == NsErr.EAGAIN &&
+          core.held_count() == MAX_HELD, "one more is refused with EAGAIN")
+}
+
+/// A held request the driver could not watch is dropped and answered.
+func unwatched_read() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let r = send_read(&var net, p.read, 8, 10)
+    serve(&var net, 0, &var core, &var store)
+    core.unwatched(&var net, &var store, Ob(id: r))
+    check(net.answered(r) && net.status(r) == NsErr.ENOMEM && core.held_count() == 0,
+          "answered ENOMEM, no longer held")
+    let w = send_write(&var net, p.write, 7, 5, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 5 && core.pipes[0].ring.count == 5,
+          "and a write after it stays in the pipe")
+}
