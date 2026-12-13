@@ -30,13 +30,15 @@ public static FD_RECORD_BYTES: Int = 9
 /// pointer.
 public static POINTER_BYTES: Int = 8
 
-/// What an fd is, as its server reported it at open.
+/// What an fd is, as its server reported it at open. The numbers are
+/// `nsproto.FileKind`'s, so a kind crosses the block, the spawn record and
+/// the namespace protocol as one number; 0 is no kind.
 public enum FdKind: UInt8 {
-    case Regular = 0,
-    case Directory = 1,
-    case Pipe = 2,
-    case Terminal = 3,
-    case Device = 4,
+    case Regular = 1,
+    case Directory = 2,
+    case CharDevice = 3,
+    case Pipe = 4,
+    case Terminal = 5,
 }
 
 @synthesize
@@ -96,73 +98,202 @@ func word(bytes: &[UInt8], at: Int) -> Int? {
     v as Int
 }
 
-/// Reads `bytes` as a spawn block: its counts and fd records, each string
-/// found its NUL, every length inside the bytes, and nothing left over.
-public func parse_block(bytes: &[UInt8]) -> Result<BlockInfo, BlockError> {
-    if bytes.len() < BLOCK_HEADER_BYTES { return BlockError.Truncated }
-    var fields: [Int; 4] = [0; 4]
-    var f = 0
-    while f < 4 {
-        fields[f] = word(&bytes, f * 4) ?? -1
-        f = f + 1
+/// One string of a block, found: where its bytes begin and how many there
+/// are before its NUL.
+public struct StringAt {
+    public offset: Int,
+    public len: Int,
+}
+
+extension StringAt {
+    /// Where the string after this one begins.
+    public func next(&self) -> Int {
+        self.offset + self.len + 1
     }
-    if fields[0] < 0 || fields[1] < 0 || fields[2] < 0 || fields[3] < 0 {
-        return BlockError.Negative
+}
+
+/// One fd record of a block, found.
+public struct FdAt {
+    public number: Int,
+    public kind: FdKind,
+    /// Where the path's bytes begin, and how many there are.
+    public path_at: Int,
+    public path_len: Int,
+    /// Where the next record begins.
+    public next: Int,
+}
+
+/// A spawn block held to its layout, by its counts and where each part
+/// begins. It keeps no bytes and allocates nothing: each question is given
+/// the bytes the view was made from, and the strings and records are walked
+/// with the cursors `string_at` and `fd_at` answer, so code that may not
+/// allocate reads a block with it.
+public struct BlockView {
+    public argc: Int,
+    public envc: Int,
+    public fd_count: Int,
+    /// argv and envp counted as `ARG_MAX` counts them.
+    public arg_bytes: Int,
+    /// Where argv's first string, envp's first string, the cwd and the first
+    /// fd record begin.
+    public argv_at: Int,
+    public envp_at: Int,
+    public cwd_at: Int,
+    public cwd_len: Int,
+    public fds_at: Int,
+}
+
+extension BlockView {
+    /// Holds `bytes` to the block's layout: its counts, each string found its
+    /// NUL, the cwd, each fd record's kind and path inside the bytes, and
+    /// nothing left over.
+    public init(bytes: &[UInt8]) -> Result<BlockView, BlockError> {
+        if bytes.len() < BLOCK_HEADER_BYTES { return BlockError.Truncated }
+        var fields: [Int; 4] = [0; 4]
+        var f = 0
+        while f < 4 {
+            fields[f] = word(&bytes, f * 4) ?? -1
+            f = f + 1
+        }
+        if fields[0] < 0 || fields[1] < 0 || fields[2] < 0 || fields[3] < 0 {
+            return BlockError.Negative
+        }
+        let argc = fields[0]
+        let envc = fields[1]
+        let fd_count = fields[2]
+        let cwd_len = fields[3]
+        var pos = BLOCK_HEADER_BYTES
+        var arg_bytes = 2 * POINTER_BYTES
+        var envp_at = pos
+        var strings = argc + envc
+        var index = 0
+        while strings > 0 {
+            if index == argc { envp_at = pos }
+            var end = pos
+            while end < bytes.len() && bytes[end] != 0 {
+                end = end + 1
+            }
+            if end >= bytes.len() { return BlockError.Truncated }
+            arg_bytes = arg_bytes + (end - pos) + 1 + POINTER_BYTES
+            pos = end + 1
+            strings = strings - 1
+            index = index + 1
+        }
+        if envc == 0 { envp_at = pos }
+        if cwd_len > bytes.len() - pos || bytes.len() - pos - cwd_len < 1 {
+            return BlockError.Truncated
+        }
+        if bytes[pos + cwd_len] != 0 { return BlockError.CwdNul }
+        var k = 0
+        while k < cwd_len {
+            if bytes[pos + k] == 0 { return BlockError.CwdNul }
+            k = k + 1
+        }
+        let cwd_at = pos
+        pos = pos + cwd_len + 1
+        let fds_at = pos
+        var i = 0
+        while i < fd_count {
+            if bytes.len() - pos < FD_RECORD_BYTES { return BlockError.Truncated }
+            let number = Int32.from(truncating: (word_unsigned(&bytes, pos))) as Int
+            let kind_byte = bytes[pos + 4]
+            guard let kind = FdKind.from(raw: kind_byte) else {
+                return BlockError.BadKind(number, kind_byte)
+            }
+            let path_len = word(&bytes, pos + 5) ?? -1
+            if path_len < 0 { return BlockError.Negative }
+            if path_len > 0 && kind != FdKind.Directory {
+                return BlockError.PathOnNonDirectory(number)
+            }
+            if path_len > bytes.len() - pos - FD_RECORD_BYTES { return BlockError.Truncated }
+            if kind == FdKind.Directory && (path_len == 0 || bytes[pos + FD_RECORD_BYTES] != 0x2F) {
+                return BlockError.BadPath(number)
+            }
+            pos = pos + FD_RECORD_BYTES + path_len
+            i = i + 1
+        }
+        if pos != bytes.len() { return BlockError.Trailing }
+        return BlockView(argc: argc, envc: envc, fd_count: fd_count, arg_bytes: arg_bytes,
+                         argv_at: BLOCK_HEADER_BYTES, envp_at: envp_at, cwd_at: cwd_at,
+                         cwd_len: cwd_len, fds_at: fds_at)
     }
-    let argc = fields[0]
-    let envc = fields[1]
-    let fd_count = fields[2]
-    let cwd_len = fields[3]
-    var pos = BLOCK_HEADER_BYTES
-    var arg_bytes = 2 * POINTER_BYTES
-    var strings = argc + envc
-    while strings > 0 {
-        var end = pos
+
+    /// The string beginning at `offset`: `argv_at`, `envp_at`, or the `next`
+    /// of the string before it.
+    public func string_at(&self, bytes: &[UInt8], offset: Int) -> StringAt {
+        var end = offset
         while end < bytes.len() && bytes[end] != 0 {
             end = end + 1
         }
-        if end >= bytes.len() { return BlockError.Truncated }
-        arg_bytes = arg_bytes + (end - pos) + 1 + POINTER_BYTES
-        pos = end + 1
-        strings = strings - 1
+        StringAt(offset: offset, len: end - offset)
     }
-    if cwd_len > bytes.len() - pos || bytes.len() - pos - cwd_len < 1 {
-        return BlockError.Truncated
+
+    /// The `index`th argv string.
+    public func arg(&self, bytes: &[UInt8], index: Int) -> StringAt {
+        var at = self.argv_at
+        var i = 0
+        while i < index {
+            at = self.string_at(&bytes, at).next()
+            i = i + 1
+        }
+        self.string_at(&bytes, at)
     }
-    if bytes[pos + cwd_len] != 0 { return BlockError.CwdNul }
-    var k = 0
-    while k < cwd_len {
-        if bytes[pos + k] == 0 { return BlockError.CwdNul }
-        k = k + 1
+
+    /// The `index`th envp string.
+    public func env(&self, bytes: &[UInt8], index: Int) -> StringAt {
+        var at = self.envp_at
+        var i = 0
+        while i < index {
+            at = self.string_at(&bytes, at).next()
+            i = i + 1
+        }
+        self.string_at(&bytes, at)
     }
-    pos = pos + cwd_len + 1
+
+    /// The cwd.
+    public func cwd(&self) -> StringAt {
+        StringAt(offset: self.cwd_at, len: self.cwd_len)
+    }
+
+    /// The fd record beginning at `offset`: `fds_at`, or the `next` of the
+    /// record before it.
+    public func fd_at(&self, bytes: &[UInt8], offset: Int) -> FdAt {
+        let number = Int32.from(truncating: (word_unsigned(&bytes, offset))) as Int
+        let kind = FdKind.from(raw: bytes[offset + 4]) ?? FdKind.Regular
+        let path_len = word(&bytes, offset + 5) ?? 0
+        FdAt(number: number, kind: kind, path_at: offset + FD_RECORD_BYTES, path_len: path_len,
+             next: offset + FD_RECORD_BYTES + path_len)
+    }
+
+    /// The `index`th fd record.
+    public func fd(&self, bytes: &[UInt8], index: Int) -> FdAt {
+        var at = self.fds_at
+        var i = 0
+        while i < index {
+            at = self.fd_at(&bytes, at).next
+            i = i + 1
+        }
+        self.fd_at(&bytes, at)
+    }
+}
+
+/// Reads `bytes` as a spawn block: its counts and fd records, each string
+/// found its NUL, every length inside the bytes, and nothing left over.
+public func parse_block(bytes: &[UInt8]) -> Result<BlockInfo, BlockError> {
+    let view = try BlockView(&bytes)
     var numbers = Vector<Int>()
     var kinds = Vector<UInt8>()
+    var at = view.fds_at
     var i = 0
-    while i < fd_count {
-        if bytes.len() - pos < FD_RECORD_BYTES { return BlockError.Truncated }
-        let number = Int32.from(truncating: (word_unsigned(&bytes, pos))) as Int
-        let kind_byte = bytes[pos + 4]
-        guard let kind = FdKind.from(raw: kind_byte) else {
-            return BlockError.BadKind(number, kind_byte)
-        }
-        let path_len = word(&bytes, pos + 5) ?? -1
-        if path_len < 0 { return BlockError.Negative }
-        if path_len > 0 && kind != FdKind.Directory {
-            return BlockError.PathOnNonDirectory(number)
-        }
-        if path_len > bytes.len() - pos - FD_RECORD_BYTES { return BlockError.Truncated }
-        if kind == FdKind.Directory && (path_len == 0 || bytes[pos + FD_RECORD_BYTES] != 0x2F) {
-            return BlockError.BadPath(number)
-        }
-        try! numbers.push(number)
-        try! kinds.push(kind_byte)
-        pos = pos + FD_RECORD_BYTES + path_len
+    while i < view.fd_count {
+        let record = view.fd_at(&bytes, at)
+        try! numbers.push(record.number)
+        try! kinds.push(record.kind as UInt8)
+        at = record.next
         i = i + 1
     }
-    if pos != bytes.len() { return BlockError.Trailing }
-    return BlockInfo(argc: argc, envc: envc, arg_bytes: arg_bytes, numbers: move numbers,
-                     kinds: move kinds)
+    return BlockInfo(argc: view.argc, envc: view.envc, arg_bytes: view.arg_bytes,
+                     numbers: move numbers, kinds: move kinds)
 }
 
 func word_unsigned(bytes: &[UInt8], at: Int) -> UInt32 {

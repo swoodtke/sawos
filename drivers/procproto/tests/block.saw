@@ -1,9 +1,9 @@
 // The spawn block: the bytes a builder writes, a block read back, how argv
 // and envp are counted, and each shape the parser refuses.
 
-import procproto.{ARG_MAX, BLOCK_HEADER_BYTES, BlockBuilder, BlockError, FD_RECORD_BYTES, FdKind,
-                  SPAWN_META_MAX, parse_block, status_exit_code, status_exited, status_is_exited,
-                  status_signal, status_signaled}
+import procproto.{ARG_MAX, BLOCK_HEADER_BYTES, BlockBuilder, BlockError, BlockView,
+                  FD_RECORD_BYTES, FdKind, SPAWN_META_MAX, parse_block, status_exit_code, status_exited, status_is_exited,
+                  status_signal, status_signaled, StringAt}
 
 func check(ok: Bool, what: String) {
     if not ok {
@@ -12,11 +12,37 @@ func check(ok: Bool, what: String) {
     assert(ok, what)
 }
 
+// Both readers must refuse with the same error.
 func is_refused(bytes: &Vector<UInt8>, want: BlockError) -> Bool {
-    match parse_block(&bytes) {
+    let view_refuses = match BlockView(&bytes) {
         case Ok(_) -> false,
         case Err(e) -> e == want,
     }
+    let parse_refuses = match parse_block(&bytes) {
+        case Ok(_) -> false,
+        case Err(e) -> e == want,
+    }
+    view_refuses && parse_refuses
+}
+
+// The view and the parser agree on every count, string and record.
+func agree(bytes: &Vector<UInt8>) {
+    let info = try! parse_block(&bytes)
+    let view = try! BlockView(&bytes)
+    check(view.argc == info.argc && view.envc == info.envc, "the counts")
+    check(view.arg_bytes == info.arg_bytes, "arg_bytes")
+    check(view.fd_count == info.fd_count(), "the fd count")
+    var at = view.fds_at
+    var i = 0
+    while i < view.fd_count {
+        let record = view.fd_at(&bytes, at)
+        check(record.number == info.numbers[i], "fd number")
+        check((record.kind as UInt8) == info.kinds[i], "fd kind")
+        check(view.fd(&bytes, i).next == record.next, "fd by index")
+        at = record.next
+        i = i + 1
+    }
+    check(at == bytes.len(), "the records end at the block's end")
 }
 
 func a_block_is_laid_out_as_documented() {
@@ -49,8 +75,83 @@ func a_block_reads_back() {
     check(info.argc == 3 && info.envc == 2, "the counts")
     check(info.fd_count() == 3, "three fds")
     check(info.numbers[0] == 0 && info.numbers[1] == 1 && info.numbers[2] == 9, "the numbers in order")
-    check(info.kinds[0] == 3 && info.kinds[1] == 2 && info.kinds[2] == 1, "the kinds")
+    check(info.kinds[0] == 5 && info.kinds[1] == 4 && info.kinds[2] == 2, "the kinds")
     check(info.arg_bytes == b.arg_bytes(), "the parser counts as the builder does")
+    agree(&bytes)
+}
+
+func text_is(bytes: &Vector<UInt8>, at: StringAt, want: String) -> Bool {
+    if at.len != want.len() { return false }
+    var i = 0
+    while i < at.len {
+        if bytes[at.offset + i] != want.byte_at(i) { return false }
+        i = i + 1
+    }
+    bytes[at.offset + at.len] == 0
+}
+
+func a_view_finds_each_part() {
+    var b = try! BlockBuilder(cwd: "/home")
+    try! b.arg("sh")
+    try! b.arg("-c")
+    try! b.env("PATH=/bin")
+    try! b.env("HOME=/")
+    try! b.env("X=")
+    try! b.fd(0, FdKind.Terminal, "")
+    try! b.fd(9, FdKind.Directory, "/tmp/x")
+    try! b.fd(4, FdKind.CharDevice, "")
+    let bytes = try! b.finish()
+    agree(&bytes)
+    let view = try! BlockView(&bytes)
+    check(text_is(&bytes, view.arg(&bytes, 0), "sh"), "argv 0")
+    check(text_is(&bytes, view.arg(&bytes, 1), "-c"), "argv 1")
+    check(text_is(&bytes, view.env(&bytes, 0), "PATH=/bin"), "envp 0")
+    check(text_is(&bytes, view.env(&bytes, 1), "HOME=/"), "envp 1")
+    check(text_is(&bytes, view.env(&bytes, 2), "X="), "envp 2")
+    check(text_is(&bytes, view.cwd(), "/home"), "the cwd")
+    let dir = view.fd(&bytes, 1)
+    check(dir.number == 9 && dir.kind == FdKind.Directory && dir.path_len == 6, "a directory record")
+    check(bytes[dir.path_at] == 0x2F && bytes[dir.path_at + 5] == 0x78, "its path")
+    check(view.fd(&bytes, 2).kind == FdKind.CharDevice, "a device record")
+    var none = try! BlockBuilder(cwd: "/")
+    try! none.env("E=1")
+    let nbytes = try! none.finish()
+    agree(&nbytes)
+    let nview = try! BlockView(&nbytes)
+    check(text_is(&nbytes, nview.env(&nbytes, 0), "E=1"), "envp with no argv")
+    var args = try! BlockBuilder(cwd: "/")
+    try! args.arg("a")
+    let abytes = try! args.finish()
+    let aview = try! BlockView(&abytes)
+    check(aview.envp_at == aview.cwd_at, "no envp: its start is the cwd's")
+}
+
+func a_kind_is_the_number_nsproto_uses() {
+    // nsproto.FileKind's numbers; the backend, which imports both packages,
+    // holds the two enums equal.
+    check(FdKind.Regular as UInt8 == 1, "Regular")
+    check(FdKind.Directory as UInt8 == 2, "Directory")
+    check(FdKind.CharDevice as UInt8 == 3, "CharDevice")
+    check(FdKind.Pipe as UInt8 == 4, "Pipe")
+    check(FdKind.Terminal as UInt8 == 5, "Terminal")
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.fd(0, FdKind.Regular, "")
+    try! b.fd(1, FdKind.Directory, "/d")
+    try! b.fd(2, FdKind.CharDevice, "")
+    try! b.fd(3, FdKind.Pipe, "")
+    try! b.fd(4, FdKind.Terminal, "")
+    let bytes = try! b.finish()
+    let view = try! BlockView(&bytes)
+    check(bytes[view.fds_at + 4] == 1, "the first kind on the wire")
+    check(view.fd(&bytes, 0).kind == FdKind.Regular && view.fd(&bytes, 4).kind == FdKind.Terminal,
+          "each kind reads back")
+    check(bytes[view.fd(&bytes, 4).next - FD_RECORD_BYTES + 4] == 5, "a kind on the wire")
+    var zero = bytes.copy()
+    zero[view.fds_at + 4] = 0
+    check(is_refused(&zero, BlockError.BadKind(0, 0)), "kind 0 is none")
+    var six = bytes.copy()
+    six[view.fds_at + 4] = 6
+    check(is_refused(&six, BlockError.BadKind(0, 6)), "kind 6 is none")
 }
 
 func arguments_are_counted_as_a_program_counts_them() {
@@ -64,6 +165,7 @@ func arguments_are_counted_as_a_program_counts_them() {
     check(b.arg_bytes() == 16 + 11 + 12 + 109, "a filled argument")
     let bytes = try! b.finish()
     let info = try! parse_block(&bytes)
+    agree(&bytes)
     check(info.arg_bytes == b.arg_bytes(), "read back the same")
     check(ARG_MAX == 131_072, "musl's _SC_ARG_MAX")
     check(b.meta_bytes() == BLOCK_HEADER_BYTES + 2, "a one-byte cwd and its NUL")
@@ -75,6 +177,7 @@ func an_empty_block_is_a_block() {
     let bytes = try! b.finish()
     check(bytes.len() == BLOCK_HEADER_BYTES + 1, "the header and the cwd's NUL")
     let info = try! parse_block(&bytes)
+    agree(&bytes)
     check(info.argc == 0 && info.envc == 0 && info.fd_count() == 0, "nothing in it")
     check(info.arg_bytes == 16, "two terminators")
 }
@@ -141,6 +244,8 @@ func status_words_are_linuxs() {
 func main() {
     a_block_is_laid_out_as_documented()
     a_block_reads_back()
+    a_view_finds_each_part()
+    a_kind_is_the_number_nsproto_uses()
     arguments_are_counted_as_a_program_counts_them()
     an_empty_block_is_a_block()
     each_malformed_block_is_refused_by_name()

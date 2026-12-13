@@ -1,0 +1,313 @@
+// The spawn record: the header's bytes at each offset against a record written
+// by hand, a round trip of every field, each refusal by its field, and a
+// record held in a fixed array and read without a Vector.
+
+import procproto.{BLOCK_MAX, BlockBuilder, BlockError, FD_ROOM, FdKind, RECORD_EXEC,
+                  RECORD_HEADER_BYTES, RECORD_VERSION, RecordError, RecordHeader, TAG_FD,
+                  TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
+                  TAG_SYSTEM, fd_tag, read_header, read_record, write_header}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+static ROOM: Int = 512
+static SIGKILL_BIT: UInt64 = 1 << 8
+static SIGSTOP_BIT: UInt64 = 1 << 18
+
+// A header with a distinct value in every field, and no signal a set may not
+// hold.
+func distinct() -> RecordHeader {
+    RecordHeader(flags: RECORD_EXEC, pid: 0x1112_1314, ppid: 0x2122_2324, pgid: 0x3132_3334,
+                 sid: 0x4142_4344, umask: 0o644, block_len: 17, blocked: 0xB8B7_B6B5_B4B3_B2B1,
+                 ignored: 0xC8C7_C6C5_C4C3_C2C1, pending: 0xD8D7_D6D5_D4D3_D2D1,
+                 timer_left: 0xE8E7_E6E5_E4E3_E2E1, timer_interval: 0xF8F7_F6F5_F4F3_F2F1,
+                 clock_offset: Int64.from(truncating: 0x8877_6655_4433_2211u64))
+}
+
+func headed(h: &RecordHeader) -> [UInt8; ROOM] {
+    var rec: [UInt8; ROOM] = [0; ROOM]
+    try! write_header(&h, &var rec)
+    rec
+}
+
+func set32(rec: &var [UInt8], at: Int, value: UInt32) {
+    var i = 0
+    var v = value
+    while i < 4 {
+        rec[at + i] = UInt8.from(truncating: v)
+        v = v >> 8
+        i = i + 1
+    }
+}
+
+func set64(rec: &var [UInt8], at: Int, value: UInt64) {
+    var i = 0
+    var v = value
+    while i < 8 {
+        rec[at + i] = UInt8.from(truncating: v)
+        v = v >> 8
+        i = i + 1
+    }
+}
+
+func header_error(rec: &[UInt8]) -> RecordError? {
+    match read_header(&rec) {
+        case Ok(_) -> None,
+        case Err(e) -> e,
+    }
+}
+
+func refused_as(rec: &[UInt8], want: RecordError) -> Bool {
+    match read_header(&rec) {
+        case Ok(_) -> false,
+        case Err(e) -> e == want,
+    }
+}
+
+func the_header_is_laid_out_as_documented() {
+    let h = distinct()
+    let rec = headed(&h)
+    let want: [UInt8; 80] = [
+        0x01, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00,
+        0x14, 0x13, 0x12, 0x11,
+        0x24, 0x23, 0x22, 0x21,
+        0x34, 0x33, 0x32, 0x31,
+        0x44, 0x43, 0x42, 0x41,
+        0xA4, 0x01, 0x00, 0x00,
+        0x11, 0x00, 0x00, 0x00,
+        0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8,
+        0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8,
+        0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8,
+        0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8,
+        0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+    ]
+    check(RECORD_HEADER_BYTES == 80 && RECORD_VERSION == 1, "the constants")
+    var i = 0
+    while i < 80 {
+        if rec[i] != want[i] {
+            print("byte {i}: {rec[i]} is not {want[i]}")
+        }
+        assert(rec[i] == want[i], "the header's byte")
+        i = i + 1
+    }
+    check(rec[80] == 0, "the writer stops at the header")
+    var short: [UInt8; 79] = [0; 79]
+    check(match write_header(&h, &var short) {
+        case Ok(_) -> false,
+        case Err(e) -> e == RecordError.Truncated,
+    }, "a buffer shorter than the header")
+}
+
+func every_field_round_trips() {
+    let h = distinct()
+    let rec = headed(&h)
+    check(try! read_header(&rec) == h, "distinct values")
+    var most = distinct()
+    most.pid = 0x7FFF_FFFF
+    most.ppid = 0x7FFF_FFFF
+    most.pgid = 0x7FFF_FFFF
+    most.sid = 0x7FFF_FFFF
+    most.umask = 0o777
+    most.block_len = 0
+    most.blocked = ~(SIGKILL_BIT | SIGSTOP_BIT)
+    most.ignored = ~(SIGKILL_BIT | SIGSTOP_BIT)
+    most.pending = 0xFFFF_FFFF_FFFF_FFFF
+    most.timer_left = 0xFFFF_FFFF_FFFF_FFFF
+    most.timer_interval = 0xFFFF_FFFF_FFFF_FFFF
+    most.clock_offset = -1
+    let r2 = headed(&most)
+    check(try! read_header(&r2) == most, "every bit set but the two")
+    var least = distinct()
+    least.flags = 0
+    least.pid = 1
+    least.ppid = 0
+    least.pgid = 1
+    least.sid = 1
+    least.umask = 0
+    least.block_len = BLOCK_MAX
+    least.blocked = 0
+    least.ignored = 0
+    least.pending = 0
+    least.timer_left = 0
+    least.timer_interval = 0
+    least.clock_offset = -0x7FFF_FFFF_FFFF_FFFF
+    var big: [UInt8; 200_000] = [0; 200_000]
+    try! write_header(&least, &var big)
+    check(try! read_header(&big) == least, "the least, with the block's bound")
+    most.block_len = 0
+    most.clock_offset = Int64.from(truncating: 0x8000_0000_0000_0000u64)
+    let r3 = headed(&most)
+    let back = try! read_header(&r3)
+    check(back.clock_offset == most.clock_offset, "the smallest clock offset")
+}
+
+func each_field_is_held_to_its_range() {
+    let h = distinct()
+    let good = headed(&h)
+    check(header_error(&good) == None, "the distinct header reads")
+
+    var rec = good
+    check(refused_as(&rec[..79], RecordError.Truncated), "a record one byte short of the header")
+
+    rec = good
+    set32(&var rec, 0, 0)
+    check(refused_as(&rec, RecordError.Version(0)), "version 0")
+    set32(&var rec, 0, 2)
+    check(refused_as(&rec, RecordError.Version(2)), "version 2")
+
+    rec = good
+    set32(&var rec, 4, 2)
+    check(refused_as(&rec, RecordError.Field(4)), "a flag bit it does not know")
+    set32(&var rec, 4, 0x8000_0001)
+    check(refused_as(&rec, RecordError.Field(4)), "the top flag bit")
+
+    rec = good
+    set32(&var rec, 8, 0)
+    check(refused_as(&rec, RecordError.Field(8)), "pid 0")
+    set32(&var rec, 8, 0xFFFF_FFFF)
+    check(refused_as(&rec, RecordError.Field(8)), "pid -1")
+
+    rec = good
+    set32(&var rec, 12, 0)
+    check(header_error(&rec) == None, "ppid 0 is none")
+    set32(&var rec, 12, 0xFFFF_FFFF)
+    check(refused_as(&rec, RecordError.Field(12)), "ppid -1")
+
+    rec = good
+    set32(&var rec, 16, 0)
+    check(refused_as(&rec, RecordError.Field(16)), "pgid 0")
+    set32(&var rec, 16, 0x8000_0000)
+    check(refused_as(&rec, RecordError.Field(16)), "pgid below zero")
+
+    rec = good
+    set32(&var rec, 20, 0)
+    check(refused_as(&rec, RecordError.Field(20)), "sid 0")
+    set32(&var rec, 20, 0x8000_0000)
+    check(refused_as(&rec, RecordError.Field(20)), "sid below zero")
+
+    rec = good
+    set32(&var rec, 24, 0o777)
+    check(header_error(&rec) == None, "umask 0o777")
+    set32(&var rec, 24, 0o1000)
+    check(refused_as(&rec, RecordError.Field(24)), "umask 0o1000")
+
+    rec = good
+    var exact: [UInt8; 97] = [0; 97]
+    try! write_header(&h, &var exact)
+    check(header_error(&exact) == None, "a block_len that ends at the bytes")
+    check(refused_as(&exact[..96], RecordError.Truncated), "one byte short of the block")
+    set32(&var exact, 28, 18)
+    check(refused_as(&exact, RecordError.Truncated), "a block_len one past the bytes")
+    set32(&var rec, 28, (BLOCK_MAX + 1) as UInt32)
+    check(refused_as(&rec, RecordError.Field(28)), "a block_len one above BLOCK_MAX")
+    set32(&var rec, 28, 0xFFFF_FFFF)
+    check(refused_as(&rec, RecordError.Field(28)), "a block_len of 4 GiB")
+
+    rec = good
+    set64(&var rec, 32, SIGKILL_BIT)
+    check(refused_as(&rec, RecordError.Field(32)), "SIGKILL blocked")
+    set64(&var rec, 32, SIGSTOP_BIT)
+    check(refused_as(&rec, RecordError.Field(32)), "SIGSTOP blocked")
+    set64(&var rec, 32, 0x0000_0000_0000_0080)
+    check(header_error(&rec) == None, "signal 8 blocked")
+    set64(&var rec, 32, 0x0000_0000_0004_0000 >> 1)
+    check(header_error(&rec) == None, "signal 18 blocked")
+
+    rec = good
+    set64(&var rec, 40, SIGKILL_BIT)
+    check(refused_as(&rec, RecordError.Field(40)), "SIGKILL ignored")
+    set64(&var rec, 40, SIGSTOP_BIT)
+    check(refused_as(&rec, RecordError.Field(40)), "SIGSTOP ignored")
+    set64(&var rec, 40, 0xFFFF_FFFF_FFFF_FFFF)
+    check(refused_as(&rec, RecordError.Field(40)), "every signal ignored")
+}
+
+func a_record_is_read_from_a_fixed_array() {
+    var b = try! BlockBuilder(cwd: "/work")
+    try! b.arg("ls")
+    try! b.arg("-l")
+    try! b.env("PATH=/bin")
+    try! b.fd(0, FdKind.Terminal, "")
+    try! b.fd(3, FdKind.Directory, "/etc")
+    let block = try! b.finish()
+    var h = distinct()
+    h.block_len = block.len()
+    var rec = headed(&h)
+    var i = 0
+    while i < block.len() {
+        rec[RECORD_HEADER_BYTES + i] = block[i]
+        i = i + 1
+    }
+    let view = try! read_record(&rec)
+    check(view.header == h, "the header")
+    let base = RECORD_HEADER_BYTES
+    let end = base + h.block_len
+    check(view.block.argc == 2 && view.block.envc == 1 && view.block.fd_count == 2, "the counts")
+    let a1 = view.block.arg(&rec[base..end], 1)
+    check(a1.len == 2 && rec[base + a1.offset] == 0x2D && rec[base + a1.offset + 1] == 0x6C, "argv 1")
+    check(view.block.env(&rec[base..end], 0).len == 9, "envp 0")
+    check(view.block.cwd().len == 5 && rec[base + view.block.cwd().offset] == 0x2F, "the cwd")
+    let dir = view.block.fd(&rec[base..end], 1)
+    check(dir.number == 3 && dir.kind == FdKind.Directory && dir.path_len == 4, "the directory fd")
+    check(view.block.fd(&rec[base..end], 0).kind == FdKind.Terminal, "the terminal fd")
+
+    // The bytes past the record are not the record's.
+    rec[RECORD_HEADER_BYTES + h.block_len] = 0x55
+    check(match read_record(&rec) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }, "trailing bytes in the buffer")
+
+    // A block the view refuses is the block's own error.
+    var bad = rec
+    bad[RECORD_HEADER_BYTES + h.block_len - 4] = 0x78
+    check(match read_record(&bad) {
+        case Ok(_) -> false,
+        case Err(e) -> e == RecordError.Block(BlockError.BadPath(3)),
+    }, "a bad block")
+    var cut = rec
+    set32(&var cut, 28, (h.block_len - 1) as UInt32)
+    check(match read_record(&cut) {
+        case Ok(_) -> false,
+        case Err(e) -> e == RecordError.Block(BlockError.Truncated),
+    }, "a block that ends inside a record")
+    var bad_version = rec
+    set32(&var bad_version, 0, 2)
+    check(match read_record(&bad_version) {
+        case Ok(_) -> false,
+        case Err(e) -> e == RecordError.Version(2),
+    }, "the record reader reads the version first")
+}
+
+func the_tags_are_distinct_and_in_range() {
+    let named: [UInt; 7] = [TAG_SYSTEM, TAG_RECORD, TAG_POOL, TAG_NAMESPACE, TAG_PIPED, TAG_PROC,
+                            TAG_SIGNALS]
+    var i = 0
+    while i < 7 {
+        var j = i + 1
+        while j < 7 {
+            check(named[i] != named[j], "distinct tags")
+            j = j + 1
+        }
+        check(named[i] > 0 && named[i] < TAG_FD, "a named tag lies below the fd tags")
+        i = i + 1
+    }
+    check(TAG_SYSTEM == 1 && TAG_SIGNALS == 7 && TAG_FD == 256, "the table's numbers")
+    check(fd_tag(0) == TAG_FD && fd_tag(5) == 261, "fd n's tag")
+    check(TAG_FD + (FD_ROOM as UInt) < 0xFFFF_FF00, "below the runtime's reserved tags")
+    check(fd_tag(FD_ROOM - 1) < 0xFFFF_FF00, "the last fd's tag")
+}
+
+func main() {
+    the_header_is_laid_out_as_documented()
+    every_field_round_trips()
+    each_field_is_held_to_its_range()
+    a_record_is_read_from_a_fixed_array()
+    the_tags_are_distinct_and_in_range()
+}

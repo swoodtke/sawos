@@ -1,0 +1,229 @@
+//! The spawn record: what a child is given to start from.
+//!
+//! One byte string, little-endian: a header of `RECORD_HEADER_BYTES`, then
+//! the spawn block (`block`) byte for byte as the parent sent it. The writer
+//! and the reader here are the only code that knows the header's layout.
+//!
+//! ```text
+//! offset  bytes      field
+//!  0      4          version u32: RECORD_VERSION
+//!  4      4          flags u32: RECORD_EXEC when the image replaces a caller
+//!  8      4          pid i32: the process's POSIX pid
+//! 12      4          ppid i32: its parent's pid, 0 for none
+//! 16      4          pgid i32
+//! 20      4          sid i32
+//! 24      4          umask u32, at most 0o777
+//! 28      4          block_len u32: the block's bytes, at most BLOCK_MAX
+//! 32      8          blocked u64: the blocked set
+//! 40      8          ignored u64: the signals whose disposition is ignore
+//! 48      8          pending u64: with RECORD_EXEC, the caller's pending set
+//! 56      8          timer_left u64: with RECORD_EXEC, nanoseconds to the
+//!                    real-time timer's next expiry; 0 for none
+//! 64      8          timer_interval u64: with RECORD_EXEC, its interval in
+//!                    nanoseconds; 0 for a one-shot
+//! 72      8          clock_offset i64: nanoseconds from the monotonic clock
+//!                    to the realtime one
+//! 80      block_len  the spawn block
+//! ```
+//!
+//! A signal set holds signal n at bit n - 1. A record may lie in a larger
+//! buffer (a mapped `Memory` is rounded up to its pages): the bytes past
+//! `RECORD_HEADER_BYTES + block_len` are not the record's.
+//!
+//! The reader allocates nothing, so a process's start-up reads its record
+//! with it.
+//!
+//! # Tags
+//!
+//! A child is given its handles under these tags, `TAG_FD` + n being fd n's
+//! inlet. Each says the handle it names and the rights the child keeps of it.
+
+import procproto.block.{BlockError, BlockView}
+import procproto.wire.{BLOCK_MAX, FD_ROOM}
+
+/// The header's version word. It changes with any change to the header or to
+/// the block's layout.
+public static RECORD_VERSION: UInt32 = 1
+
+/// The bytes of the header.
+public static RECORD_HEADER_BYTES: Int = 80
+
+/// The flag of a record whose image replaces a caller (an exec): its pending
+/// set and timer words are the caller's. Without it they are zero.
+public static RECORD_EXEC: UInt32 = 1
+
+/// The System sibling: `ProcessSelf`, `ClockGet`, `Random`, `Transfer`. The
+/// child's boot word. The start-up needs it.
+public static TAG_SYSTEM: UInt = 1
+
+/// The spawn record's `Memory`: `Map`. The start-up needs it.
+public static TAG_RECORD: UInt = 2
+
+/// A sibling of the user pool: `Allocate`, `Map`, `MapWrite`, `Transfer`,
+/// `Mint`. The start-up needs it.
+public static TAG_POOL: UInt = 3
+
+/// The namespace inlet `SpawnBegin` carried, with the rights it was carried
+/// with. The start-up keeps it if given.
+public static TAG_NAMESPACE: UInt = 4
+
+/// A sibling of the process server's `piped` inlet: `Post`, `Wait`,
+/// `Transfer`, `Mint`. Kept if given.
+public static TAG_PIPED: UInt = 5
+
+/// The inlet of the process's own `procproto` connection: `Post`, `Wait`.
+/// Kept if given.
+public static TAG_PROC: UInt = 6
+
+/// The outlet of the process's signal pipe: `Take`, `Wait`. Kept if given.
+public static TAG_SIGNALS: UInt = 7
+
+/// The first of the fd inlets: fd n's inlet is under `TAG_FD` + n, with the
+/// rights it was carried with, for each fd record of the block (n below
+/// `FD_ROOM`). The start-up needs each the block names.
+public static TAG_FD: UInt = 256
+
+static_assert(TAG_FD > TAG_SIGNALS, "the fd tags lie above the named ones")
+static_assert(TAG_FD + (FD_ROOM as UInt) < 0xFFFF_FF00,
+              "every tag lies below the runtime's reserved tags")
+
+/// The tag fd `number` (0 to `FD_ROOM` - 1) is given under.
+public func fd_tag(number: Int) -> UInt {
+    TAG_FD + (number as UInt)
+}
+
+/// The signals a set may not hold, as bits.
+static SIGKILL_BIT: UInt64 = 1 << 8
+static SIGSTOP_BIT: UInt64 = 1 << 18
+
+/// A record's header, as fields.
+public struct RecordHeader {
+    public flags: UInt32,
+    public pid: Int,
+    public ppid: Int,
+    public pgid: Int,
+    public sid: Int,
+    public umask: UInt32,
+    /// The block's bytes.
+    public block_len: Int,
+    public blocked: UInt64,
+    public ignored: UInt64,
+    public pending: UInt64,
+    public timer_left: UInt64,
+    public timer_interval: UInt64,
+    public clock_offset: Int64,
+}
+
+@synthesize
+extension RecordHeader: Equatable {}
+
+/// Why a record is not one the reader takes.
+public enum RecordError {
+    /// Fewer bytes than the header, or than the header and its `block_len`.
+    case Truncated,
+    /// A version word other than `RECORD_VERSION`.
+    case Version(found: UInt32),
+    /// The header's field at this offset is out of range.
+    case Field(at: Int),
+    /// The block does not hold to its layout.
+    case Block(error: BlockError),
+}
+
+@synthesize
+extension RecordError: Equatable {}
+
+func put(out: &var [UInt8], at: Int, value: UInt64, width: Int) {
+    var i = 0
+    var v = value
+    while i < width {
+        out[at + i] = UInt8.from(truncating: v)
+        v = v >> 8
+        i = i + 1
+    }
+}
+
+func get(bytes: &[UInt8], at: Int, width: Int) -> UInt64 {
+    var v: UInt64 = 0
+    var i = width
+    while i > 0 {
+        i = i - 1
+        v = (v << 8) | (bytes[at + i] as UInt64)
+    }
+    v
+}
+
+func get_signed(bytes: &[UInt8], at: Int) -> Int {
+    Int32.from(truncating: get(&bytes, at, 4)) as Int
+}
+
+/// Writes `header`, with the version, into the first `RECORD_HEADER_BYTES`
+/// of `out`, which is `Truncated` if it is shorter. The block goes at
+/// `RECORD_HEADER_BYTES` after it.
+public func write_header(header: &RecordHeader, out: &var [UInt8]) -> Result<Void, RecordError> {
+    if out.len() < RECORD_HEADER_BYTES { return RecordError.Truncated }
+    put(&var out, 0, RECORD_VERSION as UInt64, 4)
+    put(&var out, 4, header.flags as UInt64, 4)
+    put(&var out, 8, UInt64.from(truncating: header.pid), 4)
+    put(&var out, 12, UInt64.from(truncating: header.ppid), 4)
+    put(&var out, 16, UInt64.from(truncating: header.pgid), 4)
+    put(&var out, 20, UInt64.from(truncating: header.sid), 4)
+    put(&var out, 24, header.umask as UInt64, 4)
+    put(&var out, 28, UInt64.from(truncating: header.block_len), 4)
+    put(&var out, 32, header.blocked, 8)
+    put(&var out, 40, header.ignored, 8)
+    put(&var out, 48, header.pending, 8)
+    put(&var out, 56, header.timer_left, 8)
+    put(&var out, 64, header.timer_interval, 8)
+    put(&var out, 72, UInt64.from(truncating: header.clock_offset), 8)
+    return
+}
+
+/// Reads the header at the front of `bytes`: the version, then each field in
+/// its range, then that `block_len` bytes follow. It does not read the block.
+public func read_header(bytes: &[UInt8]) -> Result<RecordHeader, RecordError> {
+    if bytes.len() < RECORD_HEADER_BYTES { return RecordError.Truncated }
+    let version = UInt32.from(truncating: get(&bytes, 0, 4))
+    if version != RECORD_VERSION { return RecordError.Version(version) }
+    let flags = UInt32.from(truncating: get(&bytes, 4, 4))
+    if (flags & ~RECORD_EXEC) != 0 { return RecordError.Field(4) }
+    let pid = get_signed(&bytes, 8)
+    if pid < 1 { return RecordError.Field(8) }
+    let ppid = get_signed(&bytes, 12)
+    if ppid < 0 { return RecordError.Field(12) }
+    let pgid = get_signed(&bytes, 16)
+    if pgid < 1 { return RecordError.Field(16) }
+    let sid = get_signed(&bytes, 20)
+    if sid < 1 { return RecordError.Field(20) }
+    let umask = UInt32.from(truncating: get(&bytes, 24, 4))
+    if umask > 0o777 { return RecordError.Field(24) }
+    let block_len = get(&bytes, 28, 4)
+    if block_len > (BLOCK_MAX as UInt64) { return RecordError.Field(28) }
+    let blocked = get(&bytes, 32, 8)
+    if (blocked & (SIGKILL_BIT | SIGSTOP_BIT)) != 0 { return RecordError.Field(32) }
+    let ignored = get(&bytes, 40, 8)
+    if (ignored & (SIGKILL_BIT | SIGSTOP_BIT)) != 0 { return RecordError.Field(40) }
+    if (block_len as Int) > bytes.len() - RECORD_HEADER_BYTES { return RecordError.Truncated }
+    return RecordHeader(flags: flags, pid: pid, ppid: ppid, pgid: pgid, sid: sid, umask: umask,
+                        block_len: block_len as Int, blocked: blocked, ignored: ignored,
+                        pending: get(&bytes, 48, 8), timer_left: get(&bytes, 56, 8),
+                        timer_interval: get(&bytes, 64, 8),
+                        clock_offset: Int64.from(truncating: get(&bytes, 72, 8)))
+}
+
+/// A record read whole: its header and its block's view. The view's offsets
+/// are into the block, which begins at `RECORD_HEADER_BYTES` of the record.
+public struct RecordView {
+    public header: RecordHeader,
+    public block: BlockView,
+}
+
+/// Reads `bytes` as a record: the header (`read_header`), then the block that
+/// follows it, held to its layout with `BlockView`.
+public func read_record(bytes: &[UInt8]) -> Result<RecordView, RecordError> {
+    let header = try read_header(&bytes)
+    let end = RECORD_HEADER_BYTES + header.block_len
+    let block = try BlockView(&bytes[RECORD_HEADER_BYTES..end]) catch {
+        return RecordError.Block(error)
+    }
+    return RecordView(header: header, block: block)
+}
