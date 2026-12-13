@@ -1,0 +1,439 @@
+//! A client of `namespaced`. It makes path ops on its namespace connection
+//! and reads back what the servers mounted behind it answer, the way the POSIX
+//! backend will: a path is a `Read` area, a file's bytes a `Write` one. A step
+//! that does not come out as expected is a `FAILED` line and exit 1.
+//!
+//! The scenario is its build input `nscase`:
+//!
+//!   - `mounts`: lookups through the root namespace and the servers mounted
+//!     into it, the names a mount covers, the forms a path may not take, two
+//!     paths across mounts, a request a forwarder lies about, and what a
+//!     client that holds no mount handle may not do;
+//!   - `late`: a lookup held until its server mounts, and one under a point
+//!     whose server ends without mounting;
+//!   - `dead`: a server that ends in the middle of a lookup.
+//!
+//! Every wait is a call a server answers for something this program did, or a
+//! retry of one until the answer is the one a server's death makes; nothing
+//! here reads the clock.
+
+import sos.{PipeAreas, PipeHandles, PipeInlet, PipeMsg, PipeReply, SosStatus, PIPE_BODY_BYTES}
+import nsproto
+import nsproto.{AREA_BYTES, FileKind, Frame, Request}
+import sosmain
+import nscase.{name}
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+static TAG_NS: UInt = 2
+static TAG_GO: UInt = 3
+static TAG_GO2: UInt = 4
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+/// The statuses a reply carries, as the wire numbers them, and the one a call
+/// that never got an answer reports.
+static OK: Int = 0
+static ENOENT: Int = 2
+static ENXIO: Int = 6
+static EBUSY: Int = 16
+static EXDEV: Int = 18
+static EINVAL: Int = 22
+static NO_ANSWER: Int = 255
+
+static PATH_BYTES: Int = 256
+
+/// The paths a call lends, and the bytes a read lends to be written.
+unsafe static var PATH0: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+unsafe static var PATH1: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+unsafe static var IN: [UInt8; 64] = [0; 64]
+
+unsafe static var FAILS: Int = 0
+
+func say(ok: Bool, what: String) unsafe {
+    if ok {
+        print("SOS nsclient: {}", what)
+    } else {
+        FAILS = FAILS + 1
+        print("SOS nsclient: FAILED: {}", what)
+    }
+}
+
+/// Copies `text` into `buf` and answers its length.
+func put_text(buf: &var [UInt8; PATH_BYTES], text: String) -> Int {
+    var i = 0
+    while i < text.len() && i < PATH_BYTES {
+        buf[i] = text.byte_at(i)
+        i = i + 1
+    }
+    i
+}
+
+/// The status of a reply, or `NO_ANSWER`.
+func status_of(r: &Result<PipeMsg, SosStatus>) -> Int {
+    match r {
+        case Ok(msg) -> msg.bytes[0] as Int,
+        case Err(_) -> NO_ANSWER,
+    }
+}
+
+/// A path op on `ns` with the path in area 0.
+func path_op(ns: &PipeInlet, req: &Request, path: String) unsafe -> Int {
+    let n = put_text(&var PATH0, path)
+    let f = req.encode()
+    let r = ns.send_reading(&f.bytes, f.len, &PATH0[0..n])
+    status_of(&r)
+}
+
+func stat(ns: &PipeInlet, path: String) unsafe -> Int {
+    path_op(&ns, &Request.stat(0), path)
+}
+
+/// A path op on `ns` with two paths, in areas 0 and 1.
+func two_paths(ns: &PipeInlet, req: &Request, a: String, b: String) unsafe -> Int {
+    let n0 = put_text(&var PATH0, a)
+    let n1 = put_text(&var PATH1, b)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n0 as UInt)
+    areas.lend_read(1, ((&var PATH1) as UnsafePointer<UInt>) as UInt, n1 as UInt)
+    var none = PipeHandles.none()
+    let f = req.encode()
+    let r = ns.send_areas(&f.bytes, f.len, &var none, &areas)
+    status_of(&r)
+}
+
+/// An open description: its status, and its connection.
+struct Opened {
+    status: Int,
+    kind: Int,
+    conn: PipeInlet?,
+}
+
+extension Opened: NoCopy {}
+
+func open(ns: &PipeInlet, path: String) unsafe -> Opened {
+    let n = put_text(&var PATH0, path)
+    let f = Request.open(0, 0).encode()
+    var msg = try ns.send_reading(&f.bytes, f.len, &PATH0[0..n]) catch {
+        return Opened(status: NO_ANSWER, kind: 0, conn: None)
+    }
+    let status = msg.bytes[0] as Int
+    var conn: PipeInlet? = None
+    if status == OK {
+        if let h = msg.handles[0].take() {
+            match h {
+                case Inlet(i) -> { conn = move i },
+                case _ -> {},
+            }
+        }
+    }
+    Opened(status: status, kind: msg.bytes[1] as Int, conn: move conn)
+}
+
+/// A `Read` of up to 64 bytes on `conn`: the count, or -1.
+func read(conn: &PipeInlet) unsafe -> Int {
+    let f = Request.read(64).encode()
+    let msg = try conn.send_writing(&f.bytes, f.len, &var IN[0..64]) catch { return -1 }
+    if msg.bytes[0] != 0 { return -1 }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+/// Whether the first `n` bytes read are `text`.
+func in_is(n: Int, text: String) unsafe -> Bool {
+    if n != text.len() { return false }
+    var i = 0
+    while i < n {
+        if IN[i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Whether `path` opens, through the namespace, to a file that reads `text`.
+func reads(ns: &PipeInlet, path: String, text: String) unsafe -> Bool {
+    var o = open(&ns, path)
+    guard let conn = o.conn.take() else { return false }
+    in_is(read(&conn), text)
+}
+
+/// A `Lookup` of `name` on the directory `dir`.
+func lookup(dir: &PipeInlet, name: String) unsafe -> Int {
+    let n = put_text(&var PATH0, name)
+    let f = Request.lookup(0, 0).encode()
+    let r = dir.send_reading(&f.bytes, f.len, &PATH0[0..n])
+    status_of(&r)
+}
+
+func yield_now() {
+    let me = try sosmain.context().process().thread_self() catch { return }
+    let _ = me.yield_now()
+}
+
+// =============================================================================
+// mounts
+// =============================================================================
+
+func mounts(ns: &PipeInlet) unsafe {
+    say(reads(&ns, "/id", "root") && reads(&ns, "/tmp/id", "tmp") && reads(&ns, "/dev/id", "dev") &&
+        reads(&ns, "/a/id", "a") && reads(&ns, "/a/b/id", "b"),
+        "five servers answer their own /id: the root, /tmp, /dev, /a and /a/b behind it")
+    say(reads(&ns, "/f", "root-f") && reads(&ns, "/tmp/f", "tmp-f") &&
+        reads(&ns, "/dev/null", "dev-null") && reads(&ns, "/a/c", "a-c") &&
+        reads(&ns, "/a/b/c", "b-c"),
+        "each server is asked for the path below its point: /f, /f, /null, /c and /c")
+    say(stat(&ns, "/devx") == ENOENT && stat(&ns, "/dev") == OK && stat(&ns, "/a/b") == OK &&
+        stat(&ns, "/a") == OK,
+        "a point matches whole components: /devx is the root's, /dev and /a/b are roots of their servers")
+    say(stat(&ns, "/a/b/zz") == ENOENT && stat(&ns, "/a/zz") == ENOENT && stat(&ns, "/zz") == ENOENT,
+        "a name no tree has is ENOENT from the server that owns its prefix")
+    canonical(&ns)
+    across_mounts(&ns)
+    covered(&ns)
+    say(reads(&ns, "/tmp/remount", "busy"),
+        "a second Mount on a mounted point is refused EBUSY, and the first stays")
+    refusals(&ns)
+    liar(&ns)
+    say(reads(&ns, "/id", "root") && reads(&ns, "/a/b/c", "b-c"),
+        "the namespace still answers after what a client may not do")
+}
+
+/// A path that is not canonical is `EINVAL`, wherever it points.
+func canonical(ns: &PipeInlet) unsafe {
+    var ok = true
+    ok = ok && stat(&ns, "/a/../id") == EINVAL
+    ok = ok && stat(&ns, "//id") == EINVAL
+    ok = ok && stat(&ns, "/a/") == EINVAL
+    ok = ok && stat(&ns, "/./id") == EINVAL
+    ok = ok && stat(&ns, "/dev/../id") == EINVAL
+    ok = ok && stat(&ns, "/a//id") == EINVAL
+    ok = ok && stat(&ns, "/tmp/./f") == EINVAL
+    ok = ok && stat(&ns, "/dev/null/..") == EINVAL
+    ok = ok && stat(&ns, "id") == EINVAL
+    say(ok, "paths with `.`, `..`, an empty component, a trailing / or no leading / are EINVAL, at the root and under a mount point")
+}
+
+/// Two paths no one mount holds are across mounts.
+func across_mounts(ns: &PipeInlet) unsafe {
+    let rename = Request.rename()
+    let link = Request.link()
+    say(two_paths(&ns, &rename, "/tmp/f", "/g") == EXDEV &&
+        two_paths(&ns, &link, "/a/c", "/a/b/c") == EXDEV &&
+        two_paths(&ns, &rename, "/f", "/dev/x") == EXDEV,
+        "a rename or link between two mounts is EXDEV")
+    say(two_paths(&ns, &rename, "/tmp/f", "/tmp/g") == OK &&
+        two_paths(&ns, &link, "/f", "/g") == OK,
+        "and within one mount it reaches that mount's server")
+}
+
+/// The names mounted over a server's tree answer `EXDEV` to a `Lookup` there.
+func covered(ns: &PipeInlet) unsafe {
+    var root = open(&ns, "/")
+    guard let top = root.conn.take() else {
+        say(false, "the root directory opens")
+        return
+    }
+    say(root.kind == (FileKind.Directory as Int) &&
+        lookup(&top, "tmp") == EXDEV && lookup(&top, "dev") == EXDEV &&
+        lookup(&top, "a") == EXDEV && lookup(&top, "liar") == EXDEV &&
+        lookup(&top, "id") == OK && lookup(&top, "zz") == ENOENT,
+        "the root server was told the names mounted over it: a Lookup of each is EXDEV, of its own files not")
+    var a = open(&ns, "/a")
+    guard let dir = a.conn.take() else {
+        say(false, "/a opens")
+        return
+    }
+    say(lookup(&dir, "b") == EXDEV && lookup(&dir, "c") == OK && lookup(&dir, "zz") == ENOENT,
+        "a server that hosts a mount knows its own covered name: /a's Lookup of b is EXDEV")
+}
+
+/// What a client holding no mount handle may not do.
+func refusals(ns: &PipeInlet) unsafe {
+    var ok = true
+    // `Mount` carrying an inlet, sent on the namespace connection.
+    let (spare, outlet) = try sosmain.context().process().pipe_create() catch {
+        say(false, "a connection to carry in a Mount")
+        return
+    }
+    let _ = move outlet
+    var handles = PipeHandles.none()
+    handles.put(0, inlet: move spare)
+    let f = Request.mount().encode()
+    let r = ns.send_with(&f.bytes, f.len, &var handles)
+    ok = ok && status_of(&r) == EINVAL
+    let covers = Request.covers().encode()
+    let r1 = ns.send(&covers.bytes, covers.len)
+    ok = ok && status_of(&r1) == EINVAL
+    let seek = Request.seek(0, 0).encode()
+    let r2 = ns.send(&seek.bytes, seek.len)
+    ok = ok && status_of(&r2) == EINVAL
+    say(ok, "on the namespace connection, Mount, Covers and a description's op are all EINVAL: only a mount handle mounts")
+}
+
+/// A forwarder that claims more of the path consumed than there is: the far
+/// server answers `EINVAL` having read nothing, and is not ended.
+func liar(ns: &PipeInlet) unsafe {
+    say(stat(&ns, "/liar/xyz") == EINVAL,
+        "a skip past the path, from a forwarder that lies, is EINVAL to the client")
+}
+
+// =============================================================================
+// late
+// =============================================================================
+
+/// Posts a `Stat` of `path` on `ns`, keeping its claim; the path is lent until
+/// the exchange ends.
+func post_stat(ns: &PipeInlet, path: String) unsafe -> Result<PipeReply, SosStatus> {
+    let n = put_text(&var PATH0, path)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n as UInt)
+    var none = PipeHandles.none()
+    let f = Request.stat(0).encode()
+    ns.post_areas(&f.bytes, f.len, &var none, &areas)
+}
+
+/// Waits until the server has taken one message more than `before`.
+func wait_taken(ns: &PipeInlet, before: UInt) -> Bool {
+    while true {
+        let now = try ns.taken() catch { return false }
+        if now != before { return true }
+        yield_now()
+    }
+    true
+}
+
+func late(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe {
+    // As many lookups held under the point as the server holds, each one's
+    // claim then dropped: the server forgets each, so that its slot and the
+    // client's are free again. A post meets `WouldBlock` until it has.
+    var held = Vector<PipeReply?>()
+    let start = try ns.taken() catch { return say(false, "the inlet's count") }
+    var i = 0
+    while i < 16 {
+        let c = try post_stat(&ns, "/late/id") catch { return say(false, "a held lookup posts") }
+        try! held.push(move c)
+        i = i + 1
+    }
+    // Every one of them taken, and so held, before they are dropped.
+    var taken_all = false
+    while not taken_all {
+        let now = try ns.taken() catch { return say(false, "the inlet's count") }
+        if now == start + 16 { taken_all = true } else { yield_now() }
+    }
+    held = Vector<PipeReply?>()
+    var posted = false
+    var claim: PipeReply? = None
+    var before: UInt = 0
+    while not posted {
+        before = try ns.taken() catch { return say(false, "the inlet's count") }
+        match post_stat(&ns, "/late/id") {
+            case Ok(c) -> {
+                claim = move c
+                posted = true
+            },
+            case Err(_) -> yield_now(),
+        }
+    }
+    say(true, "a lookup whose client let go is forgotten, and its slot is free again")
+    // The server takes the lookup, and it is held: its point is not mounted,
+    // since its server waits for the message sent below.
+    if not wait_taken(&ns, before) { return say(false, "the inlet's count") }
+    guard let mine = claim.take() else { return say(false, "the claim") }
+    let ready = try mine.ready() catch { return say(false, "the claim's state") }
+    say(not ready, "a lookup under a point not yet mounted is held: taken, and not answered")
+    let g = Request.stat(0).encode()
+    let sent = go.send(&g.bytes, g.len)
+    say(status_of(&sent) == OK, "the server is told to mount")
+    let reply = (move mine).resolve()
+    say(status_of(&reply) == OK, "the held lookup is forwarded when the mount arrives, and the server answers it")
+    say(reads(&ns, "/late/id", "late"), "and what is mounted answers as any")
+    // A lookup held under a point whose server then ends without mounting.
+    let before2 = try ns.taken() catch { return say(false, "the inlet's count") }
+    let exits = try post_stat(&ns, "/gone/id") catch { return say(false, "the lookup posts") }
+    if not wait_taken(&ns, before2) { return say(false, "the inlet's count") }
+    let waiting = try exits.ready() catch { return say(false, "the claim's state") }
+    say(not waiting, "a lookup under the point of a server yet to end is held")
+    let g2 = Request.stat(0).encode()
+    let sent2 = go2.send(&g2.bytes, g2.len)
+    say(status_of(&sent2) == OK, "that server is told to end without mounting")
+    let ended = (move exits).resolve()
+    say(status_of(&ended) == ENXIO,
+        "the lookup held when the mounter ends answers ENXIO, and so does every later one")
+    say(stat(&ns, "/gone/id") == ENXIO && stat(&ns, "/gone") == ENXIO,
+        "the point answers ENXIO from then on")
+    say(stat(&ns, "/never/id") == ENXIO && stat(&ns, "/never") == ENXIO,
+        "a point whose server ended without mounting answers ENXIO")
+    say(reads(&ns, "/id", "root"), "the rest of the namespace is untouched")
+}
+
+// =============================================================================
+// dead
+// =============================================================================
+
+func dead(ns: &PipeInlet) unsafe {
+    say(reads(&ns, "/frag/id", "frag"), "a server the root namespace mounted answers while it is up")
+    say(stat(&ns, "/frag/die") == NO_ANSWER,
+        "and one that ends in the middle of a lookup leaves its client PeerClosed")
+    // A lookup that meets the end before the host has learned of it is
+    // itself answered `PeerClosed`; once the host has, `ENXIO`.
+    while stat(&ns, "/frag/id") != ENXIO { yield_now() }
+    say(stat(&ns, "/frag") == ENXIO,
+        "every later lookup under its point answers ENXIO")
+    say(reads(&ns, "/id", "root"), "the rest of the namespace answers on")
+    say(reads(&ns, "/a/b/id", "b"), "the chain /a/b answers while its servers are up")
+    say(stat(&ns, "/a/b/die") == NO_ANSWER,
+        "a server behind another that ends in the middle of a lookup leaves its client PeerClosed")
+    // The same, a hop down: the server above it is the host that learns.
+    while stat(&ns, "/a/b/id") != ENXIO { yield_now() }
+    say(true, "later lookups under it answer ENXIO")
+    say(reads(&ns, "/a/id", "a") && reads(&ns, "/id", "root") && stat(&ns, "/a/b") == ENXIO,
+        "the servers above it answer on")
+}
+
+// =============================================================================
+// start
+// =============================================================================
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var ns_rec = set.take(TAG_NS) else {
+        print("SOS nsclient: no PipeInlet under tag {}", TAG_NS)
+        return EXIT_FAILED
+    }
+    guard let ns = ns_rec.take_inlet() else {
+        print("SOS nsclient: no PipeInlet under tag {}", TAG_NS)
+        return EXIT_FAILED
+    }
+    guard var go_rec = set.take(TAG_GO) else {
+        print("SOS nsclient: no PipeInlet under tag {}", TAG_GO)
+        return EXIT_FAILED
+    }
+    guard let go = go_rec.take_inlet() else {
+        print("SOS nsclient: no PipeInlet under tag {}", TAG_GO)
+        return EXIT_FAILED
+    }
+    guard var go2_rec = set.take(TAG_GO2) else {
+        print("SOS nsclient: no PipeInlet under tag {}", TAG_GO2)
+        return EXIT_FAILED
+    }
+    guard let go2 = go2_rec.take_inlet() else {
+        print("SOS nsclient: no PipeInlet under tag {}", TAG_GO2)
+        return EXIT_FAILED
+    }
+    return run(&ns, &go, &go2)
+}
+
+func run(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe -> Int {
+    let which = name()
+    if which.equals("mounts") {
+        mounts(&ns)
+    } else if which.equals("late") {
+        late(&ns, &go, &go2)
+    } else if which.equals("dead") {
+        dead(&ns)
+    } else {
+        print("SOS nsclient: FAILED: no scenario {}", which)
+        return EXIT_FAILED
+    }
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}

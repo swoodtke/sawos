@@ -1,0 +1,86 @@
+//! A host's side of its mount handles.
+//!
+//! A namespace server that hosts mounts holds the serving end of one
+//! connection for each, attached to its Waiter, and mount `i` of the image is
+//! the core's point `i`. A `Mount` on handle `i` carries the inlet of the
+//! mounted server's namespace connection, which the port keeps as link `i`
+//! while the point is mounted; the inlet of a `Mount` that is refused is
+//! released with it. When the handle's far end is gone, the process that held
+//! it is, and the point answers `ENXIO` from then on.
+
+import sos.{PipeMsg, PipeRequest, AttachMode, PipeOutlet, SosStatus}
+import nscore.{Link, MountState, NsCore, NsTree, Ob, Source}
+import nsport.port.{SosPort}
+
+/// Declares `point` as the core's next mount and attaches its handle's server
+/// end to the port's Waiter under `key`. The point's number is the answer,
+/// which is the mount's number when the points are declared in the image's
+/// order into a core with none. The image writes a root mount `/`; the core's
+/// point for it has no bytes.
+public func host_mount(port: &var SosPort, core: &var NsCore, point: String, outlet: PipeOutlet,
+                       key: UInt) -> Result<Int, SosStatus> {
+    var text = point
+    if point.equals("/") { text = "" }
+    let at = try core.declare(text) catch { return SosStatus.NoResource }
+    try port.waiter.give(outlet: move outlet, key: key, mode: AttachMode.Persistent) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return at
+}
+
+/// A request that arrived on mount `i`'s handle: taken in and served, and
+/// watched when the core holds it.
+public func mount_request<T: NsTree>(port: &var SosPort, core: &var NsCore, tree: &var T, i: Int,
+                                     m: PipeMsg, r: PipeRequest, key_held: UInt) {
+    guard var adm = port.admit(Source.Mount(i), move m, move r) else { return }
+    let before = core.mounts.items[i].state
+    var carries = false
+    // The inlet of a `Mount` is the link to the mounted server: kept before
+    // the core installs it. One that arrives where a server is mounted
+    // already is released, and the core refuses the op with the link that
+    // stands.
+    if let inlet = adm.inlet.take() {
+        carries = true
+        if port.book.arrives(i, before) { port.set_link(i, move inlet) }
+        adm.inc.carried = Link(id: i)
+    }
+    core.request(&var port, &var tree, &adm.inc)
+    if carries && port.book.settles(i, before, core.mounts.items[i].state) {
+        port.drop_link(i)
+    }
+    watch_held(&var port, &var core, &var tree, adm.inc.ob, key_held)
+}
+
+/// Watches request `ob` for its claim's drop when the core holds it, under a
+/// key from `key_held` up. A request that cannot be watched would stay held
+/// after its client is gone, so it is forgotten and dropped: the client's
+/// call answers `PeerClosed`.
+public func watch_held<T: NsTree>(port: &var SosPort, core: &var NsCore, tree: &var T, ob: Ob,
+                                  key_held: UInt) {
+    if not core.is_held(ob) { return }
+    try port.watch(ob, key_held) catch {
+        core.abandoned(&var port, &var tree, ob)
+        port.release(ob)
+    }
+}
+
+/// The claim behind the held request attached under `key` was dropped: the
+/// core forgets it and its slot is free. A key whose request was answered or
+/// forwarded since finds nothing.
+public func abandoned<T: NsTree>(port: &var SosPort, core: &var NsCore, tree: &var T, key: UInt) {
+    let at = port.by_key(key)
+    if at < 0 { return }
+    let ob = Ob(id: at)
+    port.release(ob)
+    core.abandoned(&var port, &var tree, ob)
+}
+
+/// Mount `i`'s handle has no far end left: its attachment ends, the point
+/// answers `ENXIO` and the link to the mounted server is released.
+public func mount_gone(port: &var SosPort, core: &var NsCore, i: Int, key: UInt) {
+    let _ = port.waiter.remove(key)
+    core.mount_gone(&var port, i)
+    if port.book.gone(i) { port.drop_link(i) }
+}

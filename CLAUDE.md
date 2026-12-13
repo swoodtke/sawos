@@ -155,7 +155,12 @@ drivers/           # userspace device drivers and the protocol packages their
                    # before commit) over that `Port`, and svc-pipe/ the
                    # process around it, serving pipes through message areas
                    # (`MakePipe` in nsproto, then the description ops);
-                   # svc-radio-esp32s3/ is the
+                   # nsport/ is a namespace server's access to the kernel
+                   # (`nscore`'s `Port` over `sos`, the admission of a
+                   # delivered message, a host's mount handles and a mounted
+                   # server's `Mount` and `Covers`), and svc-namespace/ the
+                   # root namespace server `namespaced` on it, hosting the
+                   # image's mounts; svc-radio-esp32s3/ is the
                    # ESP32-S3's radio as far as its link: Espressif's Wi-Fi,
                    # PHY, coexistence and BLE archives linked windowed behind
                    # stub adapter tables, against the mask ROM's scripts (its
@@ -342,8 +347,21 @@ that does not compile, or whose edit matches no or several places is a
 failure); a mutant red as it must be prints nothing. They run with
 `HOSTED_TESTS` in an unnarrowed `make sos-test`; `--mutant NAME` (repeatable,
 comma-separated, or `all`) runs some alone. A package's scenarios are tests
-that pass on its real code, and each rule one holds gets a row. A full run
-also
+that pass on its real code, and each rule one holds gets a row.
+
+A booted case shows the same of code it runs through `mutate`, a list of
+edits that make the case a mutant, which also sets `expect_red` and `red_by`
+(text the judge's reason must hold). A row is `(file, old, new)` or
+`(module, file, old, new)` for the kernel (`kcore` or `hal`, compiled again
+from a changed copy), or `("package", "PATH", "file", old, new)` for a
+package of the tree, `PATH` its directory under the tree and `file` one in it.
+A case with package rows is built against a copy of the whole tree made under
+`.build/pkg-mutants/NAME/`, so every process that reaches the package by a
+`path` dependency builds the changed copy, for a described image (`image_file`)
+and for a case built by the runner (`root_pkg`, `children`) alike; the tree
+itself is never touched. Each edit must match once, or the case fails naming
+the row (`ns_mutant_edit_none` and `ns_mutant_edit_twice` hold that). A full
+run also
 compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails
 unless `sosrt.wipe.wipe` holds `store volatile`, which no test of a buffer's
 value can tell from a plain store. It also runs `vendor musl check`

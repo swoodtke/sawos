@@ -1,0 +1,93 @@
+//! A mounted server's side of its mount handle.
+//!
+//! The handle is the inlet of a connection its host serves, bound by the host
+//! to one mount point. The server sends `Mount` carrying the inlet of its own
+//! namespace connection, then calls `Covers` for the names its host has
+//! mounted over its tree, and keeps a second `Covers` held, which the host
+//! answers with each name mounted later. The server holds the handle for as
+//! long as it serves: its host learns the server is gone from the handle's
+//! far end.
+//!
+//! The one `Write` area every `Covers` lends is this module's, and at most one
+//! request lends it at a time: the answered call has ended its lend before the
+//! held one is posted, and a held one answered before the next is posted.
+
+import sos.{AttachMode, PipeAreas, PipeHandles, PipeInlet, PipeMsg, ReplyDelivery, SosStatus, Waiter}
+import nscore.{Chunk, NsCore}
+import nsproto.{AREA_BYTES, Frame, NsErr, Request}
+
+/// The names a `Covers` answer writes, until the server has read them.
+unsafe static var COVERS_AREA: Chunk = Chunk(bytes: [0; AREA_BYTES])
+
+/// Sends `Mount` on `handle`, carrying `ns`, the inlet of the server's own
+/// namespace connection, and answers the host's status.
+public func mount(handle: &PipeInlet, ns: PipeInlet) -> NsErr {
+    let req = Request.mount().encode()
+    var handles = PipeHandles.none()
+    handles.put(0, move ns)
+    let msg = try handle.send_with(&req.bytes, req.len, &var handles) catch {
+        return NsErr.EIO
+    }
+    let f = Frame(len: msg.len, bytes: msg.bytes)
+    try f.status() catch { return NsErr.EIO }
+}
+
+/// Calls `Covers` on `handle` and tells `core` every name the host has
+/// mounted over this server's tree. The answer is the host's status.
+public func covers(handle: &PipeInlet, core: &var NsCore) -> NsErr {
+    let req = Request.covers().encode()
+    let msg = try unsafe_send(&handle, &req) catch { return NsErr.EIO }
+    let f = Frame(len: msg.len, bytes: msg.bytes)
+    let status = try f.status() catch { return NsErr.EIO }
+    if status != NsErr.Ok { return status }
+    let n = f.word(8) as Int
+    if n > AREA_BYTES { return NsErr.EIO }
+    unsafe_learn(&var core, n)
+}
+
+func unsafe_send(handle: &PipeInlet, req: &Frame) unsafe -> Result<PipeMsg, SosStatus> {
+    handle.send_writing(&req.bytes, req.len, &var COVERS_AREA.bytes[0..AREA_BYTES])
+}
+
+func unsafe_learn(core: &var NsCore, n: Int) unsafe -> NsErr {
+    try core.learn_covers(&COVERS_AREA, n) catch { return error }
+    NsErr.Ok
+}
+
+func lend_area(areas: &var PipeAreas) unsafe {
+    areas.lend_write(0, ((&var COVERS_AREA.bytes) as UnsafePointer<UInt>) as UInt,
+                     AREA_BYTES as UInt)
+}
+
+/// Posts the held `Covers` on `handle` and gives its claim to `waiter` under
+/// `key`: the delivery is the host's answer, to hand to `covers_answered`.
+public func hold_covers(handle: &PipeInlet, waiter: &Waiter, key: UInt) -> Result<Void, SosStatus> {
+    let req = Request.covers().encode()
+    var areas = PipeAreas.none()
+    lend_area(&var areas)
+    var none = PipeHandles.none()
+    let claim = try handle.post_areas(&req.bytes, req.len, &var none, &areas)
+    try waiter.give(reply: move claim, key: key, mode: AttachMode.OneShot) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// Reads the name a held `Covers` answered, and tells `core`. `false` when the
+/// answer was none: the host dropped the request or refused it, and nothing
+/// is held any more.
+public func covers_answered(core: &var NsCore, outcome: ReplyDelivery) -> Bool {
+    match outcome {
+        case Data(msg) -> {
+            let f = Frame(len: msg.len, bytes: msg.bytes)
+            let status = try f.status() catch { return false }
+            if status != NsErr.Ok { return false }
+            let n = f.word(8) as Int
+            if n > AREA_BYTES { return false }
+            unsafe_learn(&var core, n) == NsErr.Ok
+        },
+        case PeerClosed -> false,
+    }
+}

@@ -1,0 +1,96 @@
+// ns-liar: a raw forwarder for the cases of `namespaced`.
+//
+// It mounts into its host as a namespace server does, and then forwards every
+// request it is given, obligation and all, to the connection it holds to
+// `namespaced`, with the number of path bytes consumed raised by more than any
+// path has: the forwarder a far server may not trust. It holds no tree and
+// answers nothing itself.
+
+import sos.{AttachMode, WaitPayload}
+import nscore.{Link, Port, Source}
+import nsport
+import nsport.{SosPort}
+import nsproto
+import nsproto.{NsErr, Request}
+import sosmain
+
+static TAG_MOUNT: UInt = 2
+static TAG_UP: UInt = 4
+
+static KEY_NS: UInt = 1
+static KEY_CONN: UInt = 32
+
+/// The consumed bytes it claims on top of the real count: more than a path
+/// the cases lend.
+static LIE: UInt32 = 200
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+static WORK_STACK_WORDS: Int = 16384
+unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
+
+func work_stack_top() unsafe -> UInt {
+    let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+    base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Int {
+    let worker = try sosmain.context().process().thread_create(run: work, arg: 0,
+                                                             stack_top: work_stack_top()) catch {
+        return failed("the worker", &error) as Int
+    }
+    try worker.start() catch { return failed("the worker's start", &error) as Int }
+    let code = try worker.join() catch { return failed("the worker's end", &error) as Int }
+    code as Int
+}
+
+func failed<E: Printable>(what: String, why: &E) -> UInt {
+    print("SOS nsliar: FAILED: {}: {}", what, why)
+    EXIT_FAILED
+}
+
+func work(arg: UInt) unsafe sync -> UInt {
+    let code = run()
+    try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
+    code
+}
+
+func run() -> UInt {
+    var set = sosmain.take_boot_set()
+    guard var mount_rec = set.take(TAG_MOUNT) else { return failed("the mount handle", &TAG_MOUNT) }
+    guard let handle = mount_rec.take_inlet() else { return failed("the mount handle", &TAG_MOUNT) }
+    guard var up_rec = set.take(TAG_UP) else { return failed("the connection up", &TAG_UP) }
+    guard let up = up_rec.take_inlet() else { return failed("the connection up", &TAG_UP) }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the Waiter", &error)
+    }
+    var port = SosPort.new(move waiter, KEY_CONN)
+    port.set_link(0, move up)
+    let (ns_inlet, ns_outlet) = try sosmain.context().process().pipe_create() catch {
+        return failed("the namespace connection", &error)
+    }
+    try port.waiter.give(outlet: move ns_outlet, key: KEY_NS, mode: AttachMode.Persistent) catch {
+        let (why, back) = move error
+        let _ = move back
+        return failed("the namespace connection's attach", &why)
+    }
+    let mounted = nsport.mount(&handle, move ns_inlet)
+    if mounted != NsErr.Ok { return failed("Mount", &(mounted as UInt8)) }
+    while true {
+        let wake = try port.waiter.wait() catch { return failed("wait", &error) }
+        if wake.key != KEY_NS { continue }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                guard let adm = port.admit(Source.Ns, move m, move r) else { continue }
+                let req = try Request.decode(&adm.inc.frame) catch { continue }
+                let lie = req.skipping(req.skip + LIE).encode()
+                let _ = port.forward(adm.inc.ob, Link(id: 0), &lie)
+            },
+            case _ -> {},
+        }
+    }
+    EXIT_OK
+}

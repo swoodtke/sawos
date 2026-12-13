@@ -1,0 +1,245 @@
+// svc-namespace: the root namespace server, `namespaced`, as a process.
+//
+// Every decision is `nscore.NsCore`'s: the path's canonical check, the mount
+// table and its longest-prefix match, forwarding with the obligation, held
+// lookups, covered names and `ENXIO`. This file is the process around it:
+// `nsport`'s `Port` over the kernel's pipes and message areas, the Waiter,
+// and one mount handle for each mount the image makes on it.
+//
+// # The loop
+//
+// One serving thread, and every delivery through the Waiter: a request on
+// the namespace connection, a request on a mount handle (`Mount`, `Covers`),
+// and a mount handle's far end gone. The namespace connection and each mount
+// handle's server end are given to the Waiter, which owns them.
+//
+// # Mounts
+//
+// Mount `i` of the image's `mountconfig` is the core's point `i`, and the
+// handle it is given under is the Waiter's key `KEY_MOUNT + i`. A `Mount`
+// carries the inlet of the mounted server's namespace connection, which the
+// port keeps as link `i` while the point is mounted; the inlet of a `Mount`
+// that is refused is released. When a handle's far end is gone, the process
+// that held it is, and the point answers `ENXIO` from then on.
+//
+// # The end
+//
+// The process ends, exit 0, when the namespace connection has no client end
+// left and every mount handle's far end is gone.
+
+import sos.{AttachMode, PIPE_MSG_HANDLES, SosStatus, WaitResult}
+import nscore.{MAX_MOUNTS, NsCore, Source}
+import nscore.notree.{NoTree}
+import nsport
+import nsport.{SosPort}
+import nsproto
+import sosmain
+import mountconfig
+
+static TAG_NS: UInt = 2
+
+static KEY_NS: UInt = 1
+/// Mount `i`'s handle is attached under `KEY_MOUNT + i`.
+static KEY_MOUNT: UInt = 8
+/// The port's description connections, none of which a namespace server with
+/// no tree of its own makes.
+static KEY_CONN: UInt = 32
+/// A held request's claim is watched under a key from here up.
+static KEY_HELD: UInt = 1024
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// The handles the process may hold, `process.toml`'s `handles`. A wait that
+/// answers `NoResource` or `QuotaExceeded` has found its table full, so the
+/// loop's own count is held below it: the port keeps at most `OB_SLOTS`
+/// obligations and `LINK_SLOTS` links, and one more delivery mints its
+/// obligation and the handles it carries before the table says no; the rest is
+/// the process's own (its Process, two Threads, the Waiter) with some to spare.
+/// A wait that fails so is retried all the same, after a yield.
+static HANDLE_QUOTA: Int = 64
+static_assert(nsport.OB_SLOTS + 1 + PIPE_MSG_HANDLES + nsport.LINK_SLOTS + 8 <= HANDLE_QUOTA,
+              "the port's tables fit the handle quota with a delivery in hand")
+
+/// Whether a wait that failed with `why` is to be waited again: the table was
+/// full and the message stays staged.
+func temporary(why: &SosStatus) -> Bool {
+    match why {
+        case NoResource -> true,
+        case QuotaExceeded -> true,
+        case _ -> false,
+    }
+}
+
+struct Shell {
+    port: SosPort,
+    core: NsCore,
+    tree: NoTree,
+    /// How many mount handles still have a far end.
+    mounts_alive: Int,
+}
+
+extension Shell: NoCopy {}
+
+/// What a delivery was, for the loop.
+static KIND_MESSAGE: Int = 0
+static KIND_GONE: Int = 1
+static KIND_OTHER: Int = 2
+
+func kind_of(r: &WaitResult) -> Int {
+    match r.what {
+        case Message(_, _) -> KIND_MESSAGE,
+        case Readable(state) -> match state {
+            case PeerGone -> KIND_GONE,
+            case Msg -> KIND_OTHER,
+        },
+        case _ -> KIND_OTHER,
+    }
+}
+
+extension Shell {
+    /// A request on the namespace connection, or a forward to it.
+    func ns_message(&var self, wake: WaitResult) {
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                guard let adm = self.port.admit(Source.Ns, move m, move r) else { return }
+                // An inlet a client sent is not a mount: it is released with
+                // the message, and the core refuses the op.
+                self.core.request(&var self.port, &var self.tree, &adm.inc)
+                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob,
+                                  KEY_HELD)
+            },
+            case _ -> {},
+        }
+    }
+
+    /// Mount `i`'s handle has no far end left: whoever held it is gone.
+    func mount_gone(&var self, i: Int) {
+        self.mounts_alive = self.mounts_alive - 1
+        nsport.mount_gone(&var self.port, &var self.core, i, KEY_MOUNT + (i as UInt))
+    }
+}
+
+// =============================================================================
+// Start
+// =============================================================================
+
+/// The serving thread's stack: building the core holds copies of it in the
+/// frames that return it; the main thread only starts the worker and joins it.
+static WORK_STACK_WORDS: Int = 65536
+unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
+
+func work_stack_top() unsafe -> UInt {
+    let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+    base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Int {
+    let worker = try sosmain.context().process().thread_create(run: work, arg: 0,
+                                                             stack_top: work_stack_top()) catch {
+        return failed("the worker", &error) as Int
+    }
+    try worker.start() catch { return failed("the worker's start", &error) as Int }
+    let code = try worker.join() catch { return failed("the worker's end", &error) as Int }
+    code as Int
+}
+
+func failed<E: Printable>(what: String, why: &E) -> UInt {
+    print("SOS namespaced: {}: {}", what, why)
+    EXIT_FAILED
+}
+
+func no_record(kind: String, tag: UInt) -> UInt {
+    print("SOS namespaced: no {} under tag {}", kind, tag)
+    EXIT_FAILED
+}
+
+/// The process, on the worker's stack.
+func work(arg: UInt) unsafe sync -> UInt {
+    let code = run()
+    try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
+    code
+}
+
+func run() -> UInt {
+    var set = sosmain.take_boot_set()
+    guard var ns = set.take(TAG_NS) else { return no_record("PipeOutlet", TAG_NS) }
+    guard let ns_outlet = ns.take_outlet() else { return no_record("PipeOutlet", TAG_NS) }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the Waiter", &error)
+    }
+    var shell = Shell(port: SosPort.new(move waiter, KEY_CONN), core: NsCore.new(false),
+                      tree: NoTree.new(), mounts_alive: 0)
+    var i = 0
+    while i < mountconfig.MOUNTS {
+        // Mount `i` is the core's point `i`: the points are declared in the
+        // image's order into an empty table.
+        let tag = mountconfig.mount_tag(i)
+        guard var rec = set.take(tag) else { return no_record("mount handle", tag) }
+        guard let outlet = rec.take_outlet() else { return no_record("mount handle", tag) }
+        let at = try nsport.host_mount(&var shell.port, &var shell.core, mountconfig.mount_path(i),
+                                       move outlet, KEY_MOUNT + (i as UInt)) catch {
+            return failed("a mount point", &error)
+        }
+        if at != i { return failed("a mount point's number", &at) }
+        shell.mounts_alive = shell.mounts_alive + 1
+        i = i + 1
+    }
+    try shell.port.waiter.give(outlet: move ns_outlet, key: KEY_NS,
+                               mode: AttachMode.Persistent) catch {
+        let (why, back) = move error
+        let _ = move back
+        return failed("the namespace connection's attach", &why)
+    }
+    serve(&var shell)
+}
+
+/// Every delivery, until the namespace connection has no client left and every
+/// mount handle's far end is gone.
+func serve(s: &var Shell) -> UInt {
+    var ns_gone = false
+    while true {
+        let wake = try s.port.waiter.wait() catch {
+            // A delivery that hands over handles finds the table full, and the
+            // message stays staged. See `HANDLE_QUOTA`.
+            if temporary(&error) {
+                let me = try sosmain.context().process().thread_self() catch { continue }
+                let _ = me.yield_now()
+                continue
+            }
+            return failed("wait", &error)
+        }
+        let key = wake.key
+        let kind = kind_of(&wake)
+        if key == KEY_NS {
+            if kind == KIND_GONE {
+                ns_gone = true
+                let _ = s.port.waiter.remove(KEY_NS)
+            } else {
+                s.ns_message(move wake)
+            }
+        } else if key >= KEY_MOUNT && key < KEY_MOUNT + (MAX_MOUNTS as UInt) {
+            let i = (key - KEY_MOUNT) as Int
+            if kind == KIND_GONE {
+                s.mount_gone(i)
+            } else {
+                var w = move wake
+                let (_, what) = (move w).open()
+                match what {
+                    case Message(m, r) -> {
+                        nsport.mount_request(&var s.port, &var s.core, &var s.tree, i, move m,
+                                             move r, KEY_HELD)
+                    },
+                    case _ -> {},
+                }
+            }
+        } else if key >= KEY_HELD {
+            nsport.abandoned(&var s.port, &var s.core, &var s.tree, key)
+        }
+        if ns_gone && s.mounts_alive == 0 { break }
+    }
+    print("SOS namespaced: done, dropped={} refused={}", s.core.dropped, s.core.refused)
+    EXIT_OK
+}

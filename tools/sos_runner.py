@@ -2872,6 +2872,12 @@ def _resolve_case(case, arch, packager):
     case's `input_env` is the environment of that build alone.
     """
     name = case["name"]
+    tree = _case_tree(case)
+    if tree != REPO_ROOT:
+        if case.get("root_pkg"):
+            case["root_pkg"] = _in_tree(case["root_pkg"], tree)
+        if case.get("children"):
+            case["children"] = [_in_tree(pkg, tree) for pkg in case["children"]]
     wanted = case.get("devices", ())
     if wanted:
         devices = _board_devices(packager, arch)
@@ -3757,6 +3763,83 @@ def _stack_guard_mutants():
 # The §8 status words of `area-send-root`'s lines: `Exited` with the child's own
 # code 7 where every check of a trial held, and `Faulted` with `BadArg` (9) or
 # `BadBuffer` (11) where the kernel refused a send.
+NS_MOUNTS_OUT = [
+    'SOS nsclient: five servers answer their own /id: the root, '
+    '/tmp, /dev, /a and /a/b behind it',
+    'SOS nsclient: each server is asked for the path below its '
+    'point: /f, /f, /null, /c and /c',
+    'SOS nsclient: a point matches whole components: /devx is the '
+    "root's, /dev and /a/b are roots of their servers",
+    'SOS nsclient: a name no tree has is ENOENT from the server '
+    'that owns its prefix',
+    'SOS nsclient: paths with `.`, `..`, an empty component, a '
+    'trailing / or no leading / are EINVAL, at the root and under '
+    'a mount point',
+    'SOS nsclient: a rename or link between two mounts is EXDEV',
+    "SOS nsclient: and within one mount it reaches that mount's "
+    'server',
+    'SOS nsclient: the root server was told the names mounted '
+    'over it: a Lookup of each is EXDEV, of its own files not',
+    'SOS nsclient: a server that hosts a mount knows its own '
+    "covered name: /a's Lookup of b is EXDEV",
+    'SOS nsclient: a second Mount on a mounted point is refused '
+    'EBUSY, and the first stays',
+    'SOS nsclient: on the namespace connection, Mount, Covers and '
+    "a description's op are all EINVAL: only a mount handle "
+    'mounts',
+    'SOS nsclient: a skip past the path, from a forwarder that '
+    'lies, is EINVAL to the client',
+    'SOS nsclient: the namespace still answers after what a '
+    'client may not do',
+]
+NS_LATE_OUT = [
+    'SOS nsclient: a lookup whose client let go is forgotten, and '
+    'its slot is free again',
+    'SOS nsclient: a lookup under a point not yet mounted is '
+    'held: taken, and not answered',
+    'SOS nsclient: the server is told to mount',
+    'SOS nsclient: the held lookup is forwarded when the mount '
+    'arrives, and the server answers it',
+    'SOS nsclient: and what is mounted answers as any',
+    'SOS nsclient: a lookup under the point of a server yet to '
+    'end is held',
+    'SOS nsclient: that server is told to end without mounting',
+    'SOS nsclient: the lookup held when the mounter ends answers '
+    'ENXIO, and so does every later one',
+    'SOS nsclient: the point answers ENXIO from then on',
+    'SOS nsclient: a point whose server ended without mounting '
+    'answers ENXIO',
+    'SOS nsclient: the rest of the namespace is untouched',
+]
+NS_DEAD_OUT = [
+    'SOS nsclient: a server the root namespace mounted answers '
+    'while it is up',
+    'SOS nsclient: and one that ends in the middle of a lookup '
+    'leaves its client PeerClosed',
+    'SOS nsclient: every later lookup under its point answers '
+    'ENXIO',
+    'SOS nsclient: the rest of the namespace answers on',
+    'SOS nsclient: the chain /a/b answers while its servers are '
+    'up',
+    'SOS nsclient: a server behind another that ends in the '
+    'middle of a lookup leaves its client PeerClosed',
+    'SOS nsclient: later lookups under it answer ENXIO',
+    'SOS nsclient: the servers above it answer on',
+]
+NS_PORT_OUT = [
+    "SOS nsport: a connection's ring takes posts until it is full",
+    'SOS nsport: a forward whose far ring is full is not a '
+    'refusal of the link',
+    'SOS nsport: and the client is answered EAGAIN',
+    'SOS nsport: once a slot is free the link takes the forward '
+    'again',
+    'SOS nsport: and the far end answers the client directly',
+    'SOS nsport: a forward to a link whose far end is gone is '
+    'refused',
+    "SOS nsport: and the client's call answers PeerClosed, the "
+    "obligation being the kernel's",
+]
+
 AREA_TAKEN = 65543
 AREA_BAD_ARG = 131081
 AREA_BAD_BUFFER = 131083
@@ -23330,6 +23413,61 @@ TEST_CASES = [
              "root: piped ended status=65536"]],
         "expect_clean_exit": True,
     },
+    # `namespaced` (`drivers/svc-namespace`) with small test servers mounted
+    # into it (`tests/ns-server`, one instance each with its own tree), and a
+    # client that asks for paths (`tests/ns-client`). Every step is a call a
+    # server answers for what the client did; a server that must be in a state
+    # first is put there by a message the client sends, or the client retries
+    # until the answer is the one that state gives. A server prints only a
+    # `FAILED` line, so the transcript is the client's alone.
+    {
+        "name": "ns_mounts",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "ns_mounts.toml",
+                       "riscv32-flat": "ns_mounts_flat.toml",
+                       "arm64": "ns_mounts_arm64.toml"},
+        "expect_out": ["{banner}"] + NS_MOUNTS_OUT + ["root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
+    {
+        "name": "ns_port",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "ns_port.toml",
+                       "riscv32-flat": "ns_port_flat.toml",
+                       "arm64": "ns_port_arm64.toml"},
+        "expect_out": ["{banner}"] + NS_PORT_OUT,
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: portcheck ended status=65536",
+        "expect_clean_exit": True,
+    },
+    {
+        "name": "ns_late",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "ns_late.toml",
+                       "riscv32-flat": "ns_late_flat.toml",
+                       "arm64": "ns_late_arm64.toml"},
+        "expect_out": ["{banner}"] + NS_LATE_OUT + ["root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
+    {
+        "name": "ns_dead",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "ns_dead.toml",
+                       "riscv32-flat": "ns_dead_flat.toml",
+                       "arm64": "ns_dead_arm64.toml"},
+        "expect_out": ["{banner}"] + NS_DEAD_OUT + ["root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
     # `svc-net`, the stack as a server of `sockproto`, between the virtio
     # network driver and one application of `tests/sock-client`, against the
     # peer's `svc` script. `svc-net` runs the stack's clock on a Timer, so a
@@ -23988,6 +24126,102 @@ def _timer_cleared_mutants(cases):
 
 
 TEST_CASES += _timer_cleared_mutants(TEST_CASES)
+
+
+def _ns_mutants(cases):
+    """The namespace cases' checks, each held to a package with one slip (a
+    `("package", ...)` row of `mutate`), red when the case sees it, and the
+    refusals of the package form itself:
+
+    - `ns_mounts_mutant_forwarded`: a message that carries an obligation is
+      not taken for a forward, so the far servers read the forwarder's skip
+      without asking the path's length.
+    - `ns_late_mutant_mount_gone`: a mount handle whose far end is gone is
+      not told to the core, so the lookup held under its point is never
+      answered (the case's harness timeout ends it).
+    - `ns_late_mutant_not_watched`: a held lookup is not watched for its
+      claim's drop, so the lookups whose clients let go keep their slots.
+    - `ns_dead_mutant_never_dead`: a server namespaced mounted ends, and
+      namespaced neither hears of it from the mount handle (the point and its
+      link stay) nor from a refused forward, so its point is never dead.
+    - `ns_port_mutant_busy_dropped` and `ns_port_mutant_busy_gone`: a forward
+      refused for room loses the obligation, or ends the link.
+    - `ns_mounts_mutant_covers`: a mounted server does not ask its host for
+      the names mounted over its tree.
+    - `child_nullcall_mutant_package`: the same row form on a case the runner
+      builds (`root_pkg`), whose root's first line changes.
+    - `ns_mutant_edit_none` and `ns_mutant_edit_twice`: an edit that matches
+      no text, or two, is refused by name before anything is built.
+    """
+    by = {c["name"]: c for c in cases}
+    mounts = by["ns_mounts"]
+    late = by["ns_late"]
+    port = ("package", "drivers/nsport", "src/port.saw")
+    hosting = ("package", "drivers/nsport", "src/hosting.saw")
+    server = ("package", "tests/ns-server", "src/main.saw")
+    refused = dict({k: v for k, v in late.items() if k != "expect_tail"},
+                   expect_out=[], expect_clean_exit=False)
+    return [
+        dict(mounts, name="ns_mounts_mutant_forwarded", expect_red=True,
+             red_by=["SOS nsclient: five servers answer their own /id"],
+             mutate=[(*port,
+                      "pid: UInt32.from(truncating: sender), forwarded: forwarded,",
+                      "pid: UInt32.from(truncating: sender), forwarded: false,")]),
+        dict(late, name="ns_late_mutant_mount_gone", expect_red=True,
+             red_by=["SOS nsclient: the lookup held when the mounter ends "
+                     "answers ENXIO"],
+             mutate=[(*hosting, "    core.mount_gone(&var port, i)\n", "")]),
+        dict(late, name="ns_late_mutant_not_watched", expect_red=True,
+             red_by=["QEMU hung"],
+             mutate=[(*hosting, "    if not core.is_held(ob) { return }",
+                      "    if true { return }")]),
+        dict(by["ns_dead"], name="ns_dead_mutant_never_dead", expect_red=True,
+             red_by=["QEMU hung", "SOS nsclient: and one that ends in the "
+                     "middle of a lookup leaves its client PeerClosed"],
+             mutate=[(*hosting, "    core.mount_gone(&var port, i)\n", ""),
+                     (*hosting, "    if port.book.gone(i) { port.drop_link(i) }\n", ""),
+                     (*port, "case PeerClosed -> { return AreaEnd.Gone },",
+                      "case PeerClosed -> { return },")]),
+        dict(by["ns_port"], name="ns_port_mutant_busy_dropped",
+             expect_red=True,
+             red_by=["SOS nsport: and the client is answered EAGAIN"],
+             mutate=[(*port,
+                      "                        self.requests[ob.id] = move rq\n"
+                      "                        self.reply(ob, &Reply.status(NsErr.EAGAIN))\n",
+                      "                        let _ = move rq\n")]),
+        dict(by["ns_port"], name="ns_port_mutant_busy_gone", expect_red=True,
+             red_by=["SOS nsport: a forward whose far ring is full is not a "
+                     "refusal of the link"],
+             mutate=[(*port,
+                      "                        self.reply(ob, &Reply.status(NsErr.EAGAIN))\n"
+                      "                    }\n                    return\n",
+                      "                        self.reply(ob, &Reply.status(NsErr.EAGAIN))\n"
+                      "                    }\n                    return AreaEnd.Gone\n")]),
+        dict(mounts, name="ns_mounts_mutant_covers", expect_red=True,
+             red_by=["SOS nsclient: the root server was told the names "
+                     "mounted over it"],
+             mutate=[(*server,
+                      "    let covered = nsport.covers(&handle, &var shell.core)",
+                      "    let covered = NsErr.Ok"),
+                     (*server,
+                      "    try nsport.hold_covers(&handle, &shell.port.waiter, KEY_COVERS) catch {\n"
+                      "        return failed(\"the held Covers\", &error)\n"
+                      "    }\n", "")]),
+        dict(by["child_nullcall"], name="child_nullcall_mutant_package",
+             expect_red=True, red_by=["SOS deathnotify: started"],
+             mutate=[("package", "tests/death-notify", "src/main.saw",
+                      '"SOS deathnotify: started\\n"',
+                      '"SOS deathnotify: begun\\n"')]),
+        dict(refused, name="ns_mutant_edit_none",
+             expect_build_error="holds 0 copies of 'no such text'",
+             mutate=[(*port, "no such text", "x")]),
+        dict(refused, name="ns_mutant_edit_twice",
+             expect_build_error="holds 2 copies of 'port.drop_link(i)'",
+             mutate=[(*hosting, "port.drop_link(i)", "port.drop_link(0)")]),
+    ]
+
+
+TEST_CASES += _ns_mutants(TEST_CASES)
 
 
 def _dczid_mutants(cases):
@@ -26612,6 +26846,30 @@ HOSTED_MUTANTS = [
          new='    if false {',
          test='mount_declaration',
          why='a count too big to add to a tag'),
+    dict(name='held-not-watched', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='            if self.holds[i].used && self.holds[i].ob == ob { return true }',
+         new='            if false { return true }',
+         test='mount_state',
+         why='a lookup held under a point not mounted yet is not reported held, so a driver never watches it for its claim'),
+    dict(name='host-link-overwritten', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/host.saw',
+         old='        if before == MountState.Mounted { return false }',
+         new='        if false { return false }',
+         test='host_links',
+         why="the inlet of a refused second Mount replaces the first server's link"),
+    dict(name='host-refused-link-kept', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/host.saw',
+         old='        if before != MountState.Mounted && after != MountState.Mounted && self.held[i] {',
+         new='        if false {',
+         test='host_links',
+         why='the inlet a refused Mount carried stays as the point\'s link'),
+    dict(name='host-gone-link-kept', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/host.saw',
+         old='        let was = self.held[i]\n        self.held[i] = false\n        was',
+         new='        let was = self.held[i]\n        was',
+         test='host_links',
+         why="a handle whose far end is gone leaves its server's link held"),
 ]
 
 # The link the builder's manifest reaches the sawlang checkout's packages
@@ -26925,11 +27183,109 @@ def _gate_profile(arch, clang, lld, blade, build=None):
     return path
 
 
+def _kernel_mutate(case):
+    """The rows of a case's `mutate` that change the kernel: those of the
+    forms `(file, old, new)` and `(module, file, old, new)`."""
+    return [row for row in case.get("mutate", ()) if row[0] != "package"]
+
+
+def _package_mutate(case):
+    """The rows of a case's `mutate` that change a package of the tree:
+    `("package", path, file, old, new)`, `path` a package's directory under
+    the tree and `file` one under it."""
+    return [row for row in case.get("mutate", ()) if row[0] == "package"]
+
+
+# The trees `_case_tree` made, by case name, and the lock that makes each once.
+_CASE_TREES = {}
+_CASE_TREES_LOCK = threading.Lock()
+
+
+def _case_tree(case):
+    """The tree a case is built against: the tree itself, or for a case whose
+    `mutate` has package rows, a copy of it made under the case's own build
+    directory, `.build/pkg-mutants/NAME/tree`, with each row's edit made once
+    in the copy. The copy holds every package of the tree, so a package that
+    reaches the changed one by a `path` dependency, as every process that
+    links `nsport` does, builds against the changed copy; its `.sawlang` link
+    is the tree's. The tree itself is never touched. A row whose edit does not
+    match exactly once is a `ToolError` naming the row."""
+    rows = _package_mutate(case)
+    if not rows:
+        return REPO_ROOT
+    name = case["name"]
+    with _CASE_TREES_LOCK:
+        if name in _CASE_TREES:
+            return _CASE_TREES[name]
+        tree = os.path.join(REPO_ROOT, ".build", "pkg-mutants", name, "tree")
+        shutil.rmtree(os.path.dirname(tree), ignore_errors=True)
+        os.makedirs(os.path.dirname(tree))
+        shutil.copytree(
+            REPO_ROOT, tree, symlinks=True,
+            # A checkout's own working state stays behind: `.claude` holds
+            # other worktrees and credentials, `.leadwork` working notes.
+            ignore=shutil.ignore_patterns(".build", ".blade", ".git",
+                                          ".sawtracker", ".toolchains",
+                                          ".claude", ".leadwork",
+                                          "__pycache__"))
+        for _, package, rel, old, new in rows:
+            where = os.path.join(tree, package, rel)
+            if not os.path.isfile(where):
+                raise ToolError(f"mutant {name}: {package}/{rel} is no file "
+                                "of the tree")
+            with open(where) as f:
+                text = f.read()
+            if text.count(old) != 1:
+                raise ToolError(f"mutant {name}: {package}/{rel} holds "
+                                f"{text.count(old)} copies of {old!r}, not "
+                                "one")
+            with open(where, "w") as f:
+                f.write(text.replace(old, new))
+        _CASE_TREES[name] = tree
+        return tree
+
+
+def _in_tree(path, tree):
+    """`path`, a place in the tree, as the same place in `tree`."""
+    if (tree == REPO_ROOT or not path.startswith(REPO_ROOT + os.sep)
+            or path.startswith(tree + os.sep)):
+        return path
+    return os.path.join(tree, os.path.relpath(path, REPO_ROOT))
+
+
+def _profile_in_tree(profile, tree, case):
+    """A copy of the profile description `profile` that names the places of
+    the tree (the HAL, the runtime, the root) as the same places of `tree`,
+    beside the tree, and its path. What lies under the tree's `.build` stays,
+    as the kernel's objects do."""
+    with open(profile) as f:
+        description = json.load(f)
+    build = os.path.join(REPO_ROOT, ".build")
+
+    def move(value):
+        if isinstance(value, str):
+            at = value.find(REPO_ROOT + os.sep)
+            if at >= 0 and not value.startswith(build, at):
+                return (value[:at] + tree
+                        + value[at + len(REPO_ROOT):])
+            return value
+        if isinstance(value, list):
+            return [move(v) for v in value]
+        if isinstance(value, dict):
+            return {k: move(v) for k, v in value.items()}
+        return value
+
+    out = os.path.join(os.path.dirname(tree),
+                       f"{os.path.basename(profile)}")
+    _write_json(out, move(description))
+    return out
+
+
 def _case_kernel_key(case):
     """What names the kernel a case boots: its entry's path, or for a mutant
     case (`mutate`) the entry's path and the case's name, since its kernel is
     compiled from a changed copy of the core."""
-    if case.get("mutate"):
+    if _kernel_mutate(case):
         return f"{case['src']}#{case['name']}"
     return case["src"]
 
@@ -26961,7 +27317,7 @@ def _mutant_profile(arch, profile, case):
     shutil.rmtree(base, ignore_errors=True)
     copies = {"kcore": os.path.join(base, "core")}
     shutil.copytree(CORE_DIR, copies["kcore"])
-    for edit in case["mutate"]:
+    for edit in _kernel_mutate(case):
         module, rel, old, new = edit if len(edit) == 4 else ("kcore", *edit)
         if module not in copies:
             if module != "hal":
@@ -28641,7 +28997,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 # A mutant of a described image builds its kernel from the
                 # changed copy of the core.
                 use = (_mutant_profile(arch, profile, case)
-                       if case.get("mutate") else profile)
+                       if _kernel_mutate(case) else profile)
                 elf, _printed = _build_image_file(packager, use, arch,
                                                   case, _blade_env(clang))
             elif builder is None:
@@ -28932,14 +29288,23 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
     if src and os.path.realpath(src) != os.path.realpath(
             os.path.join(KERNEL_DIR, "main.saw")):
         env = dict(env, SOSIMAGE_KERNEL=os.path.relpath(src, REPO_ROOT))
+    tree = _case_tree(case)
+    if tree != REPO_ROOT:
+        profile = _profile_in_tree(profile, tree, case)
     printed = _run_sosimage(packager, [
-        "flash" if board else "build", profile, REPO_ROOT, REPO_ROOT,
+        "flash" if board else "build", profile, tree, tree,
         description, out], env=env)
     if arch["name"] == ESP32_ARCH["name"]:
         for elf in sorted(glob.glob(os.path.join(out, "*", "*.elf"))):
             _check_xtensa_process_cpu(elf, f"{case['name']}:"
                                            f"{os.path.basename(elf)}")
-    return os.path.join(out, f"{case['name']}.elf"), printed
+    elf = os.path.join(out, f"{case['name']}.elf")
+    if not os.path.exists(elf):
+        # A mutant of a described image is a case of its own, over the
+        # description of the case it mutates: the image is named for that.
+        with open(description, "rb") as f:
+            elf = os.path.join(out, f"{tomllib.load(f)['image']['name']}.elf")
+    return elf, printed
 
 
 def _process_image(pkg, role, arch):
@@ -38848,7 +39213,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             check_read_only_probe(case["src"], case.get("pure_modules", {}))
         if case.get("image_file"):
             use = profiles[variant(case)]
-            if case.get("mutate"):
+            if _kernel_mutate(case):
                 use = _mutant_profile(variant_arch(variant(case)), use, case)
             elf, printed = _build_image_file(
                 packager, use, variant_arch(variant(case)),

@@ -1,0 +1,386 @@
+//! A namespace server's access to the kernel.
+//!
+//! `SosPort` is `nscore`'s `Port` over `sos`: the obligations of the requests
+//! taken and not yet answered, the connections a description makes, and the
+//! namespace connections a request is forwarded over. `admit` turns a
+//! delivered message into an `Incoming` for the core, and `mounting` is a
+//! mounted server's side of the mount handle's two ops.
+//!
+//! # The tables
+//!
+//! An obligation is kept in a table under the number the core knows it by
+//! (`Ob`) until the core answers it or forwards it. A connection the core
+//! makes for a description is a `Conn`, its server end given to the server's
+//! Waiter under `conn_key + id` and its client end kept until the reply that
+//! hands it over. A `Link` is the client end of another server's namespace
+//! connection, which a `Mount` carried to this server.
+//!
+//! # Forwarding
+//!
+//! `forward` posts the message on the link carrying the obligation, and
+//! lets go of the claim the post gives: the forwarder holds nothing
+//! afterwards. A link whose far end is gone refuses, which the core takes for
+//! a dead mount; the kernel released the obligation the post carried, so that
+//! client's call answers `PeerClosed`, and the lookups after it `ENXIO`. A far
+//! ring with no room, or a table with no room for the post's claim, leaves the
+//! obligation in the carrier: the port answers the client `EAGAIN` itself and
+//! the link stays.
+//!
+//! # Held requests
+//!
+//! A request the core holds (a lookup under a point not mounted yet) is
+//! attached to the Waiter for its claim's drop, under a key of its own that is
+//! never reused: `watch` attaches it and `by_key` finds it when the client
+//! has let go, so the core can forget it.
+
+import sos.{AttachMode, PipeAreaInfo, PipeHandles, PipeInlet, PipeMsg, PipeRequest, SosStatus,
+            Waiter, PIPE_BODY_BYTES, PIPE_MSG_AREAS}
+import nscore.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Link, Links, Ob,
+               Port, Source}
+import nscore
+import nsproto
+import nsproto.{AREAS, Frame, NsErr, Reply}
+import sosmain
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+static_assert(AREAS == PIPE_MSG_AREAS, "the wire's areas are the kernel's")
+
+/// The obligations the table holds: the ones the core holds and the one being
+/// served, with some to spare.
+public static OB_SLOTS: Int = 40
+
+/// The connections the table holds: every description's, and the one a reply
+/// is carrying.
+public static CONN_SLOTS: Int = 16
+
+/// The namespace connections a server forwards over.
+public static LINK_SLOTS: Int = nscore.MAX_MOUNTS
+
+public struct SosPort {
+    /// The Waiter the port attaches its connections to, which the server's
+    /// loop waits on.
+    public waiter: Waiter,
+    conn_key: UInt,
+    /// The obligations taken and not yet answered, by `Ob`.
+    requests: Vector<PipeRequest?>,
+    /// The inlet of each connection made, until its reply carries it.
+    inlets: Vector<PipeInlet?>,
+    conn_used: [Bool; CONN_SLOTS],
+    /// The client end of each namespace connection forwarded over, by `Link`.
+    links: Vector<PipeInlet?>,
+    /// The key a held obligation's attachment answers under, by `Ob`, or 0.
+    keys: [UInt; OB_SLOTS],
+    next_key: UInt,
+    /// Which links the host holds, as `nscore.Links` decides it: one entry
+    /// for each of `links` that holds an inlet.
+    public book: Links,
+}
+
+extension SosPort: NoCopy {}
+
+extension SosPort {
+    /// A port over `waiter`, whose connections' server ends it attaches under
+    /// `conn_key` and the next `CONN_SLOTS - 1` keys.
+    public static func new(waiter: Waiter, conn_key: UInt) -> SosPort {
+        var requests = Vector<PipeRequest?>()
+        var i = 0
+        while i < OB_SLOTS {
+            try! requests.push(None)
+            i = i + 1
+        }
+        var inlets = Vector<PipeInlet?>()
+        i = 0
+        while i < CONN_SLOTS {
+            try! inlets.push(None)
+            i = i + 1
+        }
+        var links = Vector<PipeInlet?>()
+        i = 0
+        while i < LINK_SLOTS {
+            try! links.push(None)
+            i = i + 1
+        }
+        SosPort(waiter: move waiter, conn_key: conn_key, requests: move requests,
+                inlets: move inlets, conn_used: [false; CONN_SLOTS], links: move links,
+                keys: [0; OB_SLOTS], next_key: 0, book: Links.empty())
+    }
+
+    /// Keeps `request` under a free number, or answers -1.
+    func put_request(&var self, request: PipeRequest) -> Int {
+        var i = 0
+        while i < OB_SLOTS {
+            if self.requests[i].is_none() {
+                self.requests[i] = move request
+                return i
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    func live(&self, ob: Ob) -> Bool {
+        ob.id >= 0 && ob.id < OB_SLOTS && self.requests[ob.id].is_some()
+    }
+
+    /// Takes the obligation out: it is answered, forwarded or dropped by
+    /// whoever has it.
+    func take_request(&var self, ob: Ob) -> PipeRequest? {
+        if not self.live(ob) { return None }
+        self.keys[ob.id] = 0
+        self.requests[ob.id].take()
+    }
+
+    /// Attaches obligation `ob` to the Waiter for its claim's drop, under
+    /// `key_held` and a number of its own.
+    public func watch(&var self, ob: Ob, key_held: UInt) -> Result<Void, SosStatus> {
+        if not self.live(ob) { return }
+        self.next_key = self.next_key + 1
+        let key = key_held + self.next_key
+        try self.waiter.add(request: &self.requests[ob.id]!, key: key,
+                            mode: AttachMode.OneShot)
+        self.keys[ob.id] = key
+        return
+    }
+
+    /// The obligation attached under `key`, or -1 when it was answered,
+    /// forwarded or dropped since.
+    public func by_key(&self, key: UInt) -> Int {
+        var i = 0
+        while i < OB_SLOTS {
+            if self.keys[i] == key && self.requests[i].is_some() { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// Drops obligation `ob`, whose client has let go.
+    public func release(&var self, ob: Ob) {
+        let _ = self.take_request(ob)
+    }
+
+    /// Keeps `inlet` as link `at`, the server a `Mount` reached; one already
+    /// there is released.
+    public func set_link(&var self, at: Int, inlet: PipeInlet) {
+        if at < 0 || at >= LINK_SLOTS { return }
+        self.links[at] = move inlet
+    }
+
+    /// Releases link `at`: the far server's namespace connection loses this
+    /// client.
+    public func drop_link(&var self, at: Int) {
+        if at < 0 || at >= LINK_SLOTS { return }
+        let _ = self.links[at].take()
+    }
+
+    /// Which description connection `key` is, or -1 when it is none.
+    public func conn_of(&self, key: UInt) -> Int {
+        if key >= self.conn_key && key < self.conn_key + (CONN_SLOTS as UInt) {
+            return (key - self.conn_key) as Int
+        }
+        -1
+    }
+}
+
+/// Answers `request` with the frame, carrying `handles`. A reply that does not
+/// land, to a claim the client dropped, has discharged the obligation all the
+/// same.
+func answer(request: PipeRequest, f: &Frame, handles: &var PipeHandles) -> Bool {
+    var r = move request
+    match (move r).reply_with(&f.bytes, f.len, &var handles) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+extension SosPort: Port {
+    func area_len(&var self, ob: Ob, area: Int, dir: AreaDir) -> Result<Int, AreaEnd> {
+        if not self.live(ob) { return AreaEnd.Gone }
+        var none: [UInt8; 1] = [0; 1]
+        if dir == AreaDir.Read {
+            let n = try self.requests[ob.id]!.read_area(area, 0, &var none[0..0]) catch {
+                return AreaEnd.Gone
+            }
+            return n as Int
+        }
+        let n = try self.requests[ob.id]!.write_area(area, 0, &none[0..0]) catch {
+            return AreaEnd.Gone
+        }
+        return n as Int
+    }
+
+    func read_area(&var self, ob: Ob, area: Int, offset: Int, len: Int,
+                   into: &var Chunk) -> Result<Void, AreaEnd> {
+        if not self.live(ob) { return AreaEnd.Gone }
+        let _ = try self.requests[ob.id]!.read_area(area, offset as UInt, &var into.bytes[0..len]) catch {
+            return AreaEnd.Gone
+        }
+        return
+    }
+
+    func write_area(&var self, ob: Ob, area: Int, offset: Int, len: Int,
+                    from: &Chunk) -> Result<Void, AreaEnd> {
+        if not self.live(ob) { return AreaEnd.Gone }
+        let _ = try self.requests[ob.id]!.write_area(area, offset as UInt, &from.bytes[0..len]) catch {
+            return AreaEnd.Gone
+        }
+        return
+    }
+
+    func reply(&var self, ob: Ob, f: &Frame) {
+        guard let request = self.take_request(ob) else { return }
+        var handles = PipeHandles.none()
+        let _ = answer(move request, &f, &var handles)
+    }
+
+    func reply_landed(&var self, ob: Ob, f: &Frame) -> Bool {
+        guard let request = self.take_request(ob) else { return false }
+        var handles = PipeHandles.none()
+        answer(move request, &f, &var handles)
+    }
+
+    func reply_with(&var self, ob: Ob, f: &Frame, conn: Conn) {
+        guard let request = self.take_request(ob) else { return }
+        var handles = PipeHandles.none()
+        if let inlet = self.inlets[conn.id].take() {
+            handles.put(0, move inlet)
+        }
+        let _ = answer(move request, &f, &var handles)
+    }
+
+    func reply_with_pair(&var self, ob: Ob, f: &Frame, first: Conn, second: Conn) {
+        guard let request = self.take_request(ob) else { return }
+        var handles = PipeHandles.none()
+        if let inlet = self.inlets[first.id].take() {
+            handles.put(0, move inlet)
+        }
+        if let inlet = self.inlets[second.id].take() {
+            handles.put(1, move inlet)
+        }
+        let _ = answer(move request, &f, &var handles)
+    }
+
+    func forward(&var self, ob: Ob, to: Link, f: &Frame) -> Result<Void, AreaEnd> {
+        if to.id < 0 || to.id >= LINK_SLOTS || self.links[to.id].is_none() {
+            return AreaEnd.Gone
+        }
+        guard let request = self.take_request(ob) else { return AreaEnd.Gone }
+        var handles = PipeHandles.none()
+        handles.put(0, move request)
+        let claim = try self.links[to.id]!.post_with(&f.bytes, f.len, &var handles) catch {
+            match error {
+                // The far end is gone, and the kernel released what the post
+                // carried: the client's call answers `PeerClosed`, as a call
+                // does that was with the server when it ended.
+                case PeerClosed -> { return AreaEnd.Gone },
+                // A refusal for room leaves the obligation in the carrier:
+                // it is answered `EAGAIN` here, and the link stays.
+                case _ -> {
+                    if let rq = handles.take_request(0) {
+                        self.requests[ob.id] = move rq
+                        self.reply(ob, &Reply.status(NsErr.EAGAIN))
+                    }
+                    return
+                },
+            }
+        }
+        // A tell: the claim is let go as the post returns.
+        let _ = move claim
+        return
+    }
+
+    func open_conn(&var self) -> Result<Conn, NsErr> {
+        var id = -1
+        var i = 0
+        while i < CONN_SLOTS && id < 0 {
+            if not self.conn_used[i] { id = i }
+            i = i + 1
+        }
+        if id < 0 { return NsErr.EMFILE }
+        let (inlet, outlet) = try sosmain.context().process().pipe_create() catch {
+            return NsErr.EMFILE
+        }
+        try self.waiter.give(outlet: move outlet, key: self.conn_key + (id as UInt),
+                             mode: AttachMode.Persistent) catch {
+            let (_, back) = move error
+            let _ = move back
+            return NsErr.EMFILE
+        }
+        self.conn_used[id] = true
+        self.inlets[id] = move inlet
+        return Conn(id: id)
+    }
+
+    func close_conn(&var self, c: Conn) {
+        if c.id < 0 || c.id >= CONN_SLOTS || not self.conn_used[c.id] { return }
+        self.conn_used[c.id] = false
+        let _ = self.inlets[c.id].take()
+        let _ = self.waiter.remove(self.conn_key + (c.id as UInt))
+    }
+}
+
+/// What a request's area says it lent, as the meta of a request the server
+/// took itself.
+public func area_of(info: &PipeAreaInfo) -> AreaMeta {
+    let len = info.len as Int
+    match info.access {
+        case Read -> AreaMeta(access: AreaAccess.Read, len: len),
+        case Write -> AreaMeta(access: AreaAccess.Write, len: len),
+        case Absent -> AreaMeta.none(),
+    }
+}
+
+/// A delivered message as the core takes it, and the inlet it carried.
+public struct Admitted {
+    public inc: Incoming,
+    /// The inlet a `Mount` carried: the mounted server's namespace connection.
+    public inlet: PipeInlet?,
+}
+
+extension Admitted: NoCopy {}
+
+extension SosPort {
+    /// Takes a delivered message and its obligation into the tables.
+    ///
+    /// A message that carries an obligation is a forward: the carried one is
+    /// the request to answer, the message's own is let go (its forwarder holds
+    /// no claim on it), and the core is told it was forwarded so that it asks
+    /// the path's length before it trusts the skip. A message that carries an
+    /// inlet is a `Mount`'s, and the inlet is handed back for the caller to
+    /// keep as a link when the mount is made. `None` is a table with no room
+    /// for the obligation, which is dropped: the client's call answers
+    /// `PeerClosed`.
+    public func admit(&var self, source: Source, m: PipeMsg,
+                      request: PipeRequest) -> Admitted? {
+        var msg = move m
+        let len = msg.len
+        let bytes = msg.bytes
+        let sender = msg.sender
+        let areas = [area_of(&msg.areas[0]), area_of(&msg.areas[1])]
+        var carried: PipeRequest? = None
+        var inlet: PipeInlet? = None
+        if let h = msg.handles[0].take() {
+            match h {
+                case Request(rq) -> { carried = move rq },
+                case Inlet(i) -> { inlet = move i },
+                case _ -> {},
+            }
+        }
+        // Whatever else the message carried is released before anything acts
+        // on it.
+        let _ = move msg
+        let forwarded = carried.is_some()
+        var at = -1
+        if let rq = carried.take() {
+            // The message's own obligation goes with its forwarder's claim.
+            let _ = move request
+            at = self.put_request(move rq)
+        } else {
+            at = self.put_request(move request)
+        }
+        if at < 0 { return None }
+        let inc = Incoming(ob: Ob(id: at), source: source, frame: Frame(len: len, bytes: bytes),
+                           pid: UInt32.from(truncating: sender), forwarded: forwarded,
+                           areas: areas, carried: None)
+        return Admitted(inc: inc, inlet: move inlet)
+    }
+}

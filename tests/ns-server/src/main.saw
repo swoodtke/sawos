@@ -1,0 +1,296 @@
+// ns-server: a small namespace server for the cases of `namespaced`.
+//
+// It serves `nscore` over the tests' in-memory tree, which its build input
+// `nsscript` fills, and mounts into its host through the handle the image
+// gives it: it sends `Mount` carrying the inlet of its own namespace
+// connection, calls `Covers` for the names its host has mounted over its tree
+// and keeps a second one held. When the image mounts servers on it, it hosts
+// them as `namespaced` does. A message here that does not come out as
+// expected is a `FAILED` line and exit 1; what each instance does otherwise is
+// what the client reads back.
+//
+// The loop is `svc-namespace`'s, with the description connections a server
+// with a tree has: one serving thread, every delivery through the Waiter.
+
+import sos.{AttachMode, BootSet, PipeInlet, WaitResult}
+import nscore.{Conn, MAX_MOUNTS, NsCore, Source}
+import nsport
+import nsport.{SosPort}
+import nsproto
+import nsproto.{NsErr, Reply}
+import sosmain
+import mountconfig
+import nsscript
+import tree.{ScriptTree}
+
+static TAG_MOUNT: UInt = 2
+static TAG_GO: UInt = 5
+
+static KEY_NS: UInt = 1
+static KEY_GO: UInt = 2
+static KEY_COVERS: UInt = 3
+/// Mount `i`'s handle is attached under `KEY_MOUNT + i`.
+static KEY_MOUNT: UInt = 8
+/// The port's description connections.
+static KEY_CONN: UInt = 32
+/// A held request's claim is watched under a key from here up.
+static KEY_HELD: UInt = 1024
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+static MODE_EXIT: Int = 1
+static MODE_GO: Int = 2
+static MODE_GO_EXIT: Int = 3
+
+struct Shell {
+    port: SosPort,
+    core: NsCore,
+    tree: ScriptTree,
+}
+
+extension Shell: NoCopy {}
+
+static KIND_MESSAGE: Int = 0
+static KIND_GONE: Int = 1
+static KIND_OTHER: Int = 2
+
+func kind_of(r: &WaitResult) -> Int {
+    match r.what {
+        case Message(_, _) -> KIND_MESSAGE,
+        case Readable(state) -> match state {
+            case PeerGone -> KIND_GONE,
+            case Msg -> KIND_OTHER,
+        },
+        case _ -> KIND_OTHER,
+    }
+}
+
+extension Shell {
+    func ns_message(&var self, wake: WaitResult) {
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                guard let adm = self.port.admit(Source.Ns, move m, move r) else { return }
+                self.core.request(&var self.port, &var self.tree, &adm.inc)
+                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob,
+                                  KEY_HELD)
+            },
+            case _ -> {},
+        }
+    }
+
+    /// A delivery on description connection `c`: a request on it, or its
+    /// last client gone.
+    func conn(&var self, c: Int, wake: WaitResult) {
+        let slot = self.core.descs.slot_of(Conn(id: c))
+        if kind_of(&wake) == KIND_GONE {
+            self.core.desc_closed(&var self.port, &var self.tree, slot)
+            return
+        }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                guard let adm = self.port.admit(Source.Desc(slot), move m, move r) else { return }
+                self.core.request(&var self.port, &var self.tree, &adm.inc)
+                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob,
+                                  KEY_HELD)
+            },
+            case _ -> {},
+        }
+    }
+}
+
+// =============================================================================
+// Start
+// =============================================================================
+
+/// The serving thread's stack: building the core and the tree holds copies of
+/// them in the frames that return them; the main thread only starts the worker
+/// and joins it.
+static WORK_STACK_WORDS: Int = 262144
+unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
+
+func work_stack_top() unsafe -> UInt {
+    let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+    base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Int {
+    let worker = try sosmain.context().process().thread_create(run: work, arg: 0,
+                                                             stack_top: work_stack_top()) catch {
+        return failed("the worker", &error) as Int
+    }
+    try worker.start() catch { return failed("the worker's start", &error) as Int }
+    let code = try worker.join() catch { return failed("the worker's end", &error) as Int }
+    code as Int
+}
+
+func failed<E: Printable>(what: String, why: &E) -> UInt {
+    print("SOS nsserver {}: FAILED: {}: {}", nsscript.name(), what, why)
+    EXIT_FAILED
+}
+
+func no_record(kind: String, tag: UInt) -> UInt {
+    print("SOS nsserver {}: FAILED: no {} under tag {}", nsscript.name(), kind, tag)
+    EXIT_FAILED
+}
+
+/// The process, on the worker's stack.
+func work(arg: UInt) unsafe sync -> UInt {
+    let code = run()
+    try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
+    code
+}
+
+func run() -> UInt {
+    var set = sosmain.take_boot_set()
+    guard var mount_rec = set.take(TAG_MOUNT) else { return no_record("mount handle", TAG_MOUNT) }
+    guard let handle = mount_rec.take_inlet() else { return no_record("mount handle", TAG_MOUNT) }
+    if nsscript.mode() == MODE_EXIT {
+        // The handle's far end goes with the process, and the host learns it.
+        return EXIT_OK
+    }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the Waiter", &error)
+    }
+    var shell = Shell(port: SosPort.new(move waiter, KEY_CONN), core: NsCore.new(true),
+                      tree: ScriptTree.new())
+    nsscript.populate(&var shell.tree.fs)
+    var i = 0
+    while i < mountconfig.MOUNTS {
+        let tag = mountconfig.mount_tag(i)
+        guard var rec = set.take(tag) else { return no_record("mount handle", tag) }
+        guard let outlet = rec.take_outlet() else { return no_record("mount handle", tag) }
+        let at = try nsport.host_mount(&var shell.port, &var shell.core, mountconfig.mount_path(i),
+                                       move outlet, KEY_MOUNT + (i as UInt)) catch {
+            return failed("a mount point", &error)
+        }
+        if at != i { return failed("a mount point's number", &at) }
+        // The mount covers a name of this tree.
+        try shell.core.learn_cover(mountconfig.mount_path(i)) catch {
+            return failed("a covered name", &(error as UInt8))
+        }
+        i = i + 1
+    }
+    if nsscript.mode() == MODE_GO || nsscript.mode() == MODE_GO_EXIT {
+        let code = wait_for_go(&var shell, &var set)
+        if code != EXIT_OK { return code }
+    }
+    if nsscript.mode() == MODE_GO_EXIT {
+        // Told to go, and ends without mounting: the host learns it from the
+        // handle's far end.
+        return EXIT_OK
+    }
+    let (ns_inlet, ns_outlet) = try sosmain.context().process().pipe_create() catch {
+        return failed("the namespace connection", &error)
+    }
+    try shell.port.waiter.give(outlet: move ns_outlet, key: KEY_NS,
+                               mode: AttachMode.Persistent) catch {
+        let (why, back) = move error
+        let _ = move back
+        return failed("the namespace connection's attach", &why)
+    }
+    let mounted = nsport.mount(&handle, move ns_inlet)
+    if mounted != NsErr.Ok { return failed("Mount", &(mounted as UInt8)) }
+    let covered = nsport.covers(&handle, &var shell.core)
+    if covered != NsErr.Ok { return failed("Covers", &(covered as UInt8)) }
+    try nsport.hold_covers(&handle, &shell.port.waiter, KEY_COVERS) catch {
+        return failed("the held Covers", &error)
+    }
+    if nsscript.remount() {
+        remount(&var shell, &handle)
+    }
+    serve(&var shell, &handle)
+}
+
+/// Waits for the message on the `go` connection and answers it, before the
+/// server mounts.
+func wait_for_go(shell: &var Shell, set: &var BootSet) -> UInt {
+    guard var rec = set.take(TAG_GO) else { return no_record("go connection", TAG_GO) }
+    guard let outlet = rec.take_outlet() else { return no_record("go connection", TAG_GO) }
+    try shell.port.waiter.give(outlet: move outlet, key: KEY_GO,
+                               mode: AttachMode.Persistent) catch {
+        let (why, back) = move error
+        let _ = move back
+        return failed("the go connection's attach", &why)
+    }
+    let wake = try shell.port.waiter.wait() catch { return failed("wait for go", &error) }
+    var w = move wake
+    let (_, what) = (move w).open()
+    match what {
+        case Message(m, r) -> {
+            let _ = move m
+            let f = Reply.status(NsErr.Ok)
+            let _ = (move r).reply(&f.bytes, f.len)
+        },
+        case _ -> { return failed("go", &"not a message") },
+    }
+    let _ = shell.port.waiter.remove(KEY_GO)
+    EXIT_OK
+}
+
+/// Sends `Mount` a second time and keeps what the host answered in
+/// `/remount`, which a client reads: the point is mounted, so the host
+/// refuses it.
+func remount(shell: &var Shell, handle: &PipeInlet) {
+    let (spare, spare_outlet) = try sosmain.context().process().pipe_create() catch { return }
+    let _ = move spare_outlet
+    let again = nsport.mount(&handle, move spare)
+    var text = "refused"
+    if again == NsErr.Ok { text = "accepted" }
+    if again == NsErr.EBUSY { text = "busy" }
+    let _ = shell.tree.fs.add_file("/remount", text)
+}
+
+/// Every delivery.
+func serve(s: &var Shell, handle: &PipeInlet) -> UInt {
+    while true {
+        let wake = try s.port.waiter.wait() catch { return failed("wait", &error) }
+        let key = wake.key
+        let kind = kind_of(&wake)
+        if key == KEY_NS {
+            if kind == KIND_GONE {
+                // The host is gone: nothing can ask this server anything.
+                return EXIT_OK
+            }
+            s.ns_message(move wake)
+        } else if key == KEY_COVERS {
+            var w = move wake
+            let (_, what) = (move w).open()
+            match what {
+                case Reply(outcome) -> {
+                    if nsport.covers_answered(&var s.core, move outcome) {
+                        try nsport.hold_covers(&handle, &s.port.waiter, KEY_COVERS) catch {
+                            return failed("the held Covers again", &error)
+                        }
+                    }
+                },
+                case _ -> {},
+            }
+        } else if key >= KEY_MOUNT && key < KEY_MOUNT + (MAX_MOUNTS as UInt) {
+            let i = (key - KEY_MOUNT) as Int
+            if kind == KIND_GONE {
+                nsport.mount_gone(&var s.port, &var s.core, i, key)
+            } else {
+                var w = move wake
+                let (_, what) = (move w).open()
+                match what {
+                    case Message(m, r) -> {
+                        nsport.mount_request(&var s.port, &var s.core, &var s.tree, i, move m,
+                                             move r, KEY_HELD)
+                    },
+                    case _ -> {},
+                }
+            }
+        } else if key >= KEY_HELD {
+            nsport.abandoned(&var s.port, &var s.core, &var s.tree, key)
+        } else {
+            let c = s.port.conn_of(key)
+            if c >= 0 { s.conn(c, move wake) }
+        }
+    }
+    EXIT_OK
+}

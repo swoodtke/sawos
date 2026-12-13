@@ -1,0 +1,178 @@
+//! `nsport`'s forward, driven by one process that is both ends of it.
+//!
+//! The process makes a connection for its clients (`C1`), whose messages it
+//! takes as a server would, and a connection that stands for the mounted
+//! server (`C2`), whose inlet is the port's link. It holds the obligation of a
+//! request from `C1` and forwards it over the link:
+//!
+//!   - with the link's ring full, the post is refused for room: the port
+//!     answers the client `EAGAIN`, and the link stays, so the same forward
+//!     goes through once a slot is free and the far end gets the obligation;
+//!   - with the link's far end gone, the forward refuses and the client's call
+//!     answers `PeerClosed`, since the kernel released the obligation the
+//!     post carried.
+//!
+//! A step that does not come out as expected is a `FAILED` line and exit 1.
+
+import sos.{PipeHandle, PipeInlet, PipeMsg, PipeOutlet, PipeReply, PipeRequest, SosStatus,
+            Waiter}
+import nscore.{Link, Ob, Port, Source}
+import nsport
+import nsport.{SosPort}
+import nsproto
+import nsproto.{Frame, NsErr, Reply, Request}
+import sosmain
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+static EAGAIN: UInt8 = 11
+
+unsafe static var FAILS: Int = 0
+
+func say(ok: Bool, what: String) unsafe {
+    if ok {
+        print("SOS nsport: {}", what)
+    } else {
+        FAILS = FAILS + 1
+        print("SOS nsport: FAILED: {}", what)
+    }
+}
+
+/// A message posted on `client` (`C1`) and taken from `server`: the claim the
+/// client holds, and the obligation the port admits.
+func call(client: &PipeInlet, server: &PipeOutlet,
+          port: &var SosPort) -> Result<(PipeReply, Ob), Int> {
+    let f = Request.stat(0).encode()
+    let claim = try client.post(&f.bytes, f.len) catch { return 1 }
+    let (m, r) = try server.take() catch { return 2 }
+    guard let adm = port.admit(Source.Ns, move m, move r) else { return 3 }
+    return (move claim, adm.inc.ob)
+}
+
+/// The status byte a claim resolves to, or 255 for a claim that never gets an
+/// answer.
+func status_of(claim: PipeReply) -> Int {
+    let c = move claim
+    match (move c).resolve() {
+        case Ok(msg) -> msg.bytes[0] as Int,
+        case Err(_) -> 255,
+    }
+}
+
+func main() -> Int {
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        print("SOS nsport: FAILED: the Waiter")
+        return EXIT_FAILED
+    }
+    var port = SosPort.new(move waiter, 32)
+    let (client, served) = try sosmain.context().process().pipe_create() catch {
+        print("SOS nsport: FAILED: the clients' connection")
+        return EXIT_FAILED
+    }
+    let (far_in, far_out) = try sosmain.context().process().pipe_create() catch {
+        print("SOS nsport: FAILED: the far connection")
+        return EXIT_FAILED
+    }
+    // A sibling to post on, to fill the link's ring.
+    let poster = try far_in.mint() catch {
+        print("SOS nsport: FAILED: the poster")
+        return EXIT_FAILED
+    }
+    port.set_link(0, move far_in)
+    unsafe_run(&client, &served, &poster, move far_out, &var port)
+    if unsafe_fails() == 0 { return EXIT_OK }
+    EXIT_FAILED
+}
+
+func unsafe_fails() unsafe -> Int { FAILS }
+
+func unsafe_run(client: &PipeInlet, served: &PipeOutlet, poster: &PipeInlet,
+                far: PipeOutlet, port: &var SosPort) unsafe {
+    // Fill the link's ring: posts that nobody takes, each holding its slot
+    // until the exchange settles.
+    var claims = Vector<PipeReply?>()
+    var full = false
+    let body = Request.stat(0).encode()
+    while not full {
+        let c = try poster.post(&body.bytes, body.len) catch { full = true; continue }
+        try! claims.push(move c)
+    }
+    say(claims.len() > 0, "a connection's ring takes posts until it is full")
+
+    // 1. Refused for room.
+    let (claim1, ob1) = try call(&client, &served, &var port) catch {
+        say(false, "a request to forward")
+        return
+    }
+    let f = Request.stat(0).encode()
+    let sent = port.forward(ob1, Link(id: 0), &f)
+    var kept = true
+    match sent {
+        case Ok(_) -> {},
+        case Err(_) -> { kept = false },
+    }
+    say(kept, "a forward whose far ring is full is not a refusal of the link")
+    say(status_of(move claim1) == (EAGAIN as Int),
+        "and the client is answered EAGAIN")
+
+    // 2. The link stays: a slot freed, the same forward goes through.
+    let (fm, fr) = try far.take() catch {
+        say(false, "the far end takes a post")
+        return
+    }
+    let _ = move fm
+    let nothing = Reply.status(NsErr.Ok)
+    let _ = (move fr).reply(&nothing.bytes, nothing.len)
+    let _ = claims[0].take()
+    let (claim2, ob2) = try call(&client, &served, &var port) catch {
+        say(false, "a second request to forward")
+        return
+    }
+    let again = port.forward(ob2, Link(id: 0), &f)
+    var through = true
+    match again {
+        case Ok(_) -> {},
+        case Err(_) -> { through = false },
+    }
+    say(through, "once a slot is free the link takes the forward again")
+    // The far end takes posts until it finds the one that carries the
+    // obligation, and answers it: the answer goes to the client.
+    var answered = false
+    var guard_n = 0
+    while not answered && guard_n < 32 {
+        guard_n = guard_n + 1
+        let (m, r) = try far.take() catch { break }
+        var msg = move m
+        var carried = msg.handles[0].take()
+        if let h = carried.take() {
+            match h {
+                case Request(rq) -> {
+                    let ok = Reply.status(NsErr.Ok)
+                    let _ = (move rq).reply(&ok.bytes, ok.len)
+                    answered = true
+                },
+                case _ -> {},
+            }
+        }
+        let _ = move r
+    }
+    say(answered && status_of(move claim2) == 0,
+        "and the far end answers the client directly")
+
+    // 3. The far end gone.
+    let (claim3, ob3) = try call(&client, &served, &var port) catch {
+        say(false, "a third request to forward")
+        return
+    }
+    let _ = move far
+    var gone = false
+    let last = port.forward(ob3, Link(id: 0), &f)
+    match last {
+        case Ok(_) -> {},
+        case Err(_) -> { gone = true },
+    }
+    say(gone, "a forward to a link whose far end is gone is refused")
+    say(status_of(move claim3) == 255,
+        "and the client's call answers PeerClosed, the obligation being the kernel's")
+}

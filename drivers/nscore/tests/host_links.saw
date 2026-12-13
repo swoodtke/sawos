@@ -1,0 +1,99 @@
+// The links a host keeps to its mounted servers, in the order a driver makes
+// its decisions: kept when a `Mount` reaches a point that is not mounted, let
+// go when the core refuses it, kept for the first server when a second
+// `Mount` reaches a mounted point, and let go when the handle's far end is.
+
+import nscore.{Link, MountState, NsCore, NsTree, Source}
+import nscore.fake.{Net}
+import nscore.harness.{check, serve}
+import nscore.host.{Links}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr}
+
+/// A `Mount` of the server behind link `far` on handle `i`, as a driver serves
+/// it: the link decided before the core serves it, and settled after. Answers
+/// the core's status.
+func mount<T: NsTree>(net: &var Net, host: &var NsCore, tree: &var T, links: &var Links,
+                             i: Int, far: Int, pid: UInt32) -> NsErr {
+    let before = host.mounts.items[i].state
+    let _ = links.arrives(i, before)
+    let e = net.call_mount(0, Source.Mount(i), pid, Link(id: far))
+    serve(&var net, 0, &var host, &var tree)
+    let _ = links.settles(i, before, host.mounts.items[i].state)
+    net.status(e)
+}
+
+func main() {
+    a_mount_keeps_its_link()
+    a_second_mount_keeps_the_first_link()
+    a_refused_mount_lets_its_link_go()
+    a_handle_gone_lets_its_link_go()
+    a_dead_point_takes_a_new_link()
+}
+
+func a_mount_keeps_its_link() {
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var none = TestFs.new()
+    var links = Links.empty()
+    let tmp = try! host.declare("/tmp")
+    check(not links.has(tmp), "no link before the mount")
+    let s = mount(&var net, &var host, &var none, &var links, tmp, 1, 40)
+    check(s == NsErr.Ok, "the mount is made")
+    check(links.has(tmp), "its inlet is kept as the point's link")
+}
+
+func a_second_mount_keeps_the_first_link() {
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var none = TestFs.new()
+    var links = Links.empty()
+    let tmp = try! host.declare("/tmp")
+    let _ = mount(&var net, &var host, &var none, &var links, tmp, 1, 40)
+    check(not links.arrives(tmp, host.mounts.items[tmp].state),
+          "an inlet that arrives at a mounted point is not kept")
+    let s = mount(&var net, &var host, &var none, &var links, tmp, 2, 41)
+    check(s == NsErr.EBUSY, "a second mount is refused")
+    check(links.has(tmp), "and the first server's link stays")
+    check(host.mounts.items[tmp].link == Link(id: 1), "the core still forwards to the first")
+}
+
+func a_refused_mount_lets_its_link_go() {
+    var net = Net.new()
+    // A host with a tree, which has no /tmp: a mount over it is refused.
+    var host = NsCore.new(true)
+    var fs = TestFs.new()
+    var links = Links.empty()
+    let tmp = try! host.declare("/tmp")
+    let s = mount(&var net, &var host, &var fs, &var links, tmp, 1, 40)
+    check(s == NsErr.ENOTDIR, "a mount over a name that is no directory is refused")
+    check(not links.has(tmp), "the inlet it carried is let go")
+    check(host.mounts.items[tmp].state == MountState.Declared, "and the point is as it was")
+}
+
+func a_handle_gone_lets_its_link_go() {
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var none = TestFs.new()
+    var links = Links.empty()
+    let tmp = try! host.declare("/tmp")
+    let _ = mount(&var net, &var host, &var none, &var links, tmp, 1, 40)
+    check(links.gone(tmp), "a handle whose far end is gone ends the link it had")
+    check(not links.has(tmp), "which is no longer held")
+    check(not links.gone(tmp), "and a second end of it has nothing to let go")
+}
+
+func a_dead_point_takes_a_new_link() {
+    var net = Net.new()
+    var host = NsCore.new(false)
+    var none = TestFs.new()
+    var links = Links.empty()
+    let tmp = try! host.declare("/tmp")
+    let _ = mount(&var net, &var host, &var none, &var links, tmp, 1, 40)
+    host.mount_gone(&var net, tmp)
+    let _ = links.gone(tmp)
+    check(host.mounts.items[tmp].state == MountState.Dead, "the point is dead")
+    let s = mount(&var net, &var host, &var none, &var links, tmp, 2, 41)
+    check(s == NsErr.Ok && links.has(tmp), "a new mount over it is accepted, with its link")
+    check(host.mounts.items[tmp].link == Link(id: 2), "and forwarded to")
+}
