@@ -13,9 +13,9 @@
 //! and one placed on {0, 1} runs its main thread on core 0 and starts a
 //! sibling on core 1.
 
-import sos.{AllocateFrom, BootSet, Event, EventMode, Lock, MapAccess,
-            Memory, PipeInlet, PipeInletRight, Pool, Process, QuotaKind,
-            Section, SosStatus, SystemRight, Waiter, this_core,
+import sos.{AllocateFrom, BootSet, Event, EventMode, IoMemory, Lock,
+            MapAccess, Memory, PipeInlet, PipeInletRight, Pool, Process,
+            QuotaKind, Section, SosStatus, SystemRight, Waiter, this_core,
             PIPE_BODY_BYTES}
 import pktring.{Endpoint, Layout, RingError, SharedWindow}
 import sosmain
@@ -28,6 +28,8 @@ static TAG_IMAGE: UInt = 0
 static TAG_RAM: UInt = 1
 /// The first pool row after one child's two rows.
 static TAG_POOL_ONE: UInt = 2
+/// The device window of a root booted with one and no pool.
+static TAG_DEVICE: UInt = 0
 
 static TAG_BOOT: UInt = 31
 static TAG_ROLE: UInt = 40
@@ -207,6 +209,16 @@ func take_pool(set: &var BootSet, tag: UInt) -> Pool {
         panic("SOS corekit: the record under tag {} is no Pool", tag)
     }
     move pool
+}
+
+func take_iomemory(set: &var BootSet, tag: UInt) -> IoMemory {
+    guard var record = set.take(tag) else {
+        panic("SOS corekit: no record under tag {}", tag)
+    }
+    guard let window = record.take_iomemory() else {
+        panic("SOS corekit: the record under tag {} is no IoMemory", tag)
+    }
+    move window
 }
 
 func take_event(set: &var BootSet, tag: UInt) -> Event {
@@ -567,6 +579,39 @@ public func unmap_own() -> Result<Void, SosStatus> {
     try start(&c)
     print("SOS coreunmapown: the child ended status={}", try ended(move c))
     return
+}
+
+/// `core_unmap_device`: root, on core 0, unmaps its own device window and then
+/// the stats row while its thread on core 1 spins in user mode. A row of
+/// either names no Memory, and its unmap must wait for core 1 like any other
+/// and answer `Ok`. The spinner ends on a word root sets once both have
+/// answered.
+public func unmap_device() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let window = take_iomemory(&var set, TAG_DEVICE)
+    let t = try sosmain.context().process().thread_create(
+        run: spin_until_done, arg: 0, stack_top: top(0))
+    try t.start(core: 1)
+    while ARRIVED.load() == 0 {
+    }
+    let row = try sosmain.context().process().map(iomemory: &window)
+    print("SOS coreunmapdevice: the window unmap answered {}",
+          answer(row.unmap()))
+    let region = try sosmain.context().system().stats_region_map()
+    print("SOS coreunmapdevice: the stats row unmap answered {}",
+          answer(region.unmap()))
+    DONE.store(1)
+    let _ = try t.join()
+    return
+}
+
+/// `unmap_device`'s spinner: say it runs, then stay in user mode until the
+/// unmaps have answered.
+func spin_until_done(arg: UInt) sync -> UInt {
+    let _ = ARRIVED.fetch_add(1)
+    while DONE.load() == 0 {
+    }
+    arg
 }
 
 /// `core_asid_reuse`: a child on {0, 1} reads a row root mapped for it from a

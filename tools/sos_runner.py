@@ -338,6 +338,7 @@ CORE_MAP_GROW_PKG = os.path.join(TESTS_DIR, "core-map-grow")
 CORE_UNMAP_PKG = os.path.join(TESTS_DIR, "core-unmap")
 CORE_UNMAP_REMAP_PKG = os.path.join(TESTS_DIR, "core-unmap-remap")
 CORE_UNMAP_OWN_PKG = os.path.join(TESTS_DIR, "core-unmap-own")
+CORE_UNMAP_DEVICE_PKG = os.path.join(TESTS_DIR, "core-unmap-device")
 CORE_ASID_REUSE_PKG = os.path.join(TESTS_DIR, "core-asid-reuse")
 CORE_FP_MIRROR_PKG = os.path.join(TESTS_DIR, "core-fp-mirror")
 CORE_TIMER_RACE_PKG = os.path.join(TESTS_DIR, "core-timer-race")
@@ -8025,6 +8026,43 @@ TEST_CASES = [
                        "SOS coreacross: the new row stayed mapped: true\n",
                        "SOS coreunmapremap: the child ended status=65536\n"],
         "expect_clean_exit": True,
+    },
+    {
+        # Root on {0, 1} unmaps its own device window and then the stats row
+        # while its thread on core 1 spins in user mode: a row that names no
+        # Memory still waits for core 1 and answers Ok.
+        "name": "core_unmap_device",
+        "arches": ["riscv32", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_UNMAP_DEVICE_PKG,
+        "device": True,
+        "expect_out": ["{banner}",
+                       "SOS coreunmapdevice: the window unmap answered Ok\n"
+                       "SOS coreunmapdevice: the stats row unmap answered "
+                       "Ok\n"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The removal word as one more than the region, which reads a row
+        # that names no Memory as nothing held: the retry decides the unmap
+        # again, finds the row gone and faults the caller.
+        "name": "core_unmap_device_mutant_plus_one",
+        "arches": ["riscv32", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CORE_UNMAP_DEVICE_PKG,
+        "device": True,
+        "expect_out": ["{banner}",
+                       "SOS coreunmapdevice: the window unmap answered Ok\n"
+                       "SOS coreunmapdevice: the stats row unmap answered "
+                       "Ok\n"],
+        "expect_clean_exit": True,
+        "expect_red": True,
+        "red_by": ["SOS: process fault: object in the wrong state "
+                   "process="],
+        "mutate": [("dispatch.saw", "removal = region + 2",
+                    "removal = region + 1"),
+                   ("sched.saw", "MemoryIndex(held - 2)",
+                    "MemoryIndex(held - 1)")],
     },
     {
         # A child on {0, 1} unmaps its own row on core 0 after its sibling on
