@@ -3012,8 +3012,8 @@ servers. It covers:
   the server answer or the argument that produces it;
 - every server outcome a call can meet: an area op that answers `NoArea`
   (the core's request dropped, its state whole), `PeerClosed` from a server
-  that died (`EPIPE` on a write, end of file on a read, as the errors of
-  Section 3.1 say) and from a pipe's last writer (end of file), `Woken`
+  that died (`EIO`, as the errors of Section 3.1 say), a pipe's last writer
+  gone (end of file) and its last reader gone (`EPIPE`, `piped`'s answer), `Woken`
   with and without `SA_RESTART` (`EINTR`, or the same claim resolved again
   with its areas still lent and nothing sent twice), and short answers at
   the 4 KiB and 8 KiB boundaries, which a regular file's `read` loops past
