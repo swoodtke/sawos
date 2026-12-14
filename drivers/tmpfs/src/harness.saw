@@ -1,0 +1,105 @@
+//! Helpers the package's tests share: path ops and single requests served
+//! over the fake transport, answering what the request did.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve}
+import nscore.serve.{NsCore}
+import nscore.port.{Conn}
+import nsproto.{NsErr, NsStat, Request, Reply}
+import tmpfs.tree.{TmpTree}
+
+/// A path op of client `pid` on the namespace connection, served: the
+/// exchange.
+public func path_op(net: &var Net, core: &var NsCore, tree: &var TmpTree, req: &Request,
+                    a: String) -> Int {
+    let e = net.call(0, Source.Ns, &req, 7, Lent.text(a), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.answered(e), "the path op on {a} was answered")
+    e
+}
+
+/// A path op of two paths, served.
+public func path_op2(net: &var Net, core: &var NsCore, tree: &var TmpTree, req: &Request,
+                     a: String, b: String) -> Int {
+    let e = net.call(0, Source.Ns, &req, 7, Lent.text(a), Lent.text(b))
+    serve(&var net, 0, &var core, &var tree)
+    check(net.answered(e), "the path op on {a} and {b} was answered")
+    e
+}
+
+/// The status of a path op.
+public func status_of(net: &var Net, core: &var NsCore, tree: &var TmpTree, req: &Request,
+                      a: String) -> NsErr {
+    let e = path_op(&var net, &var core, &var tree, &req, a)
+    let st = net.status(e)
+    net.release(e)
+    st
+}
+
+public func status_of2(net: &var Net, core: &var NsCore, tree: &var TmpTree, req: &Request,
+                       a: String, b: String) -> NsErr {
+    let e = path_op2(&var net, &var core, &var tree, &req, a, b)
+    let st = net.status(e)
+    net.release(e)
+    st
+}
+
+/// An `Open` of `path` with `flags`, served: its status, and the
+/// description's slot when it succeeded (else -1).
+public func open_status(net: &var Net, core: &var NsCore, tree: &var TmpTree, path: String,
+                        flags: UInt32) -> (NsErr, Int) {
+    let e = path_op(&var net, &var core, &var tree, &Request.open(flags, 0x1A4), path)
+    let st = net.status(e)
+    let conn = net.carried(e)
+    net.release(e)
+    if st != NsErr.Ok { return (st, -1) }
+    (st, core.descs.slot_of(Conn(id: conn)))
+}
+
+/// A write of `len` bytes (at most 4096), each `fill`, at `offset`, on the
+/// description `slot`: the count it answered, or 0.
+public func write_at(net: &var Net, core: &var NsCore, tree: &var TmpTree, slot: Int, offset: UInt64,
+                     len: Int, fill: UInt8) -> UInt64 {
+    let e = net.call(0, Source.Desc(slot), &Request.write_at(len as UInt32, offset), 7,
+                     Lent.filled(len, fill), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.answered(e), "the write was answered")
+    var n: UInt64 = 0
+    if net.status(e) == NsErr.Ok { n = net.reply(e).word(8) }
+    net.release(e)
+    n
+}
+
+/// A read of `len` bytes (at most 4096) at `offset` on `slot`: the exchange,
+/// whose area 0 holds the bytes.
+public func read_at(net: &var Net, core: &var NsCore, tree: &var TmpTree, slot: Int, offset: UInt64,
+                    len: Int) -> Int {
+    let e = net.call(0, Source.Desc(slot), &Request.read_at(len as UInt32, offset), 7,
+                     Lent.sink(len), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.answered(e), "the read was answered")
+    e
+}
+
+/// Whether the read `e` answered `len` bytes that are all `b`; the exchange
+/// is let go.
+public func read_is(net: &var Net, e: Int, len: Int, b: UInt8) -> Bool {
+    var ok = net.status(e) == NsErr.Ok && net.reply(e).word(8) == (len as UInt64)
+    var i = 0
+    while ok && i < len {
+        if net.byte(e, 0, i) != b { ok = false }
+        i = i + 1
+    }
+    net.release(e)
+    ok
+}
+
+/// The `Stat` of `path`, which must succeed.
+public func stat(net: &var Net, core: &var NsCore, tree: &var TmpTree, path: String) -> NsStat {
+    let e = path_op(&var net, &var core, &var tree, &Request.stat(0), path)
+    check(net.status(e) == NsErr.Ok, "Stat of {path}")
+    let st = try! Reply.stat_of(&net.reply(e))
+    net.release(e)
+    st
+}

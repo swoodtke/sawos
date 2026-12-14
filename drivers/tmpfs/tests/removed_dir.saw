@@ -1,0 +1,73 @@
+// A directory removed while a description holds it has no name left, and
+// nothing is made in it: a `Lookup` through the description answers `ENOENT`
+// and takes no directory entry, so none is left behind when the last close
+// frees the inode.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve}
+import nscore.serve.{NsCore}
+import nsproto.{NsErr, Request}
+import tmpfs.harness.{open_status, status_of, status_of2}
+import tmpfs.tree.{TmpTree}
+
+static CREATE: UInt32 = 0x42
+
+/// A `Lookup` of `name` through directory description `slot`: its status.
+func lookup(net: &var Net, core: &var NsCore, tree: &var TmpTree, slot: Int, name: String,
+            flags: UInt32) -> NsErr {
+    let e = net.call(0, Source.Desc(slot), &Request.lookup(flags, 0x1A4), 7, Lent.text(name),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.answered(e), "the Lookup was answered")
+    let st = net.status(e)
+    net.release(e)
+    st
+}
+
+func main() {
+    removed_by_rmdir()
+    replaced_by_a_rename()
+}
+
+func removed_by_rmdir() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/d")
+    let (a, dir) = open_status(&var net, &var core, &var tree, "/d", 0)
+    check(lookup(&var net, &var core, &var tree, dir, "x", CREATE) == NsErr.Ok,
+          "a name is made in a directory that is there")
+    status_of(&var net, &var core, &var tree, &Request.unlink(0), "/d/x")
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0x200), "/d") == NsErr.Ok,
+          "the directory is removed while held open")
+    let names = tree.names_free()
+    check(lookup(&var net, &var core, &var tree, dir, "y", CREATE) == NsErr.ENOENT,
+          "a create through the description is ENOENT")
+    check(lookup(&var net, &var core, &var tree, dir, "y", 0) == NsErr.ENOENT,
+          "and so is a lookup")
+    check(tree.names_free() == names, "and takes no entry")
+    core.desc_closed(&var net, &var tree, dir)
+    // The slot comes back as a new directory with nothing in it.
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/e")
+    let (b, e) = open_status(&var net, &var core, &var tree, "/e", 0)
+    let r = net.call(0, Source.Desc(e), &Request.readdir(0, 64), 7, Lent.sink(64), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.status(r) == NsErr.Ok && net.reply(r).word(8) == 0, "the new directory is empty")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func replaced_by_a_rename() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/b")
+    let (c, dir) = open_status(&var net, &var core, &var tree, "/b", 0)
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/a", "/b") == NsErr.Ok,
+          "a directory is renamed over an empty one that is held open")
+    let names = tree.names_free()
+    check(lookup(&var net, &var core, &var tree, dir, "x", CREATE) == NsErr.ENOENT,
+          "a create through the replaced directory is ENOENT")
+    check(tree.names_free() == names, "and takes no entry")
+}

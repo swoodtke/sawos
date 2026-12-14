@@ -1,0 +1,847 @@
+//! The tree: inodes, directory entries and blocks, and every op of
+//! `NsTree` over them. The module doc of the package says what it holds.
+//!
+//! A file is named by a `FileId`: 0 is the root directory, and `k` the inode
+//! in slot `k - 1`. A directory entry is a slot of its own table, found by
+//! the id of its directory and its name.
+
+import nscore.path.{Path}
+import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree}
+import nsproto.{FileKind, Frame, NAME_MAX, NsErr, NsOp, NsStat, NsStatfs, PIECE_BYTES, Reply,
+                Request}
+
+public static MAX_INODES: Int = 128
+public static MAX_DIRENTS: Int = 256
+public static BLOCK_BYTES: Int = 4096
+public static BLOCKS: Int = 256
+public static MAX_FILE: Int = BLOCK_BYTES * NODE_BLOCKS
+
+public static NODE_BLOCKS: Int = 256
+static STORE_BYTES: Int = BLOCK_BYTES * BLOCKS
+
+static O_CREAT: UInt32 = 0x40
+static O_EXCL: UInt32 = 0x80
+static O_TRUNC: UInt32 = 0x200
+static O_DIRECTORY: UInt32 = 0x4000
+static O_ACCMODE: UInt32 = 3
+static AT_REMOVEDIR: UInt32 = 0x200
+
+static S_IFREG: UInt32 = 0x8000
+static S_IFDIR: UInt32 = 0x4000
+static PERM_MASK: UInt32 = 0xFFF
+static EXEC_BITS: UInt32 = 0x49
+
+/// `Utimens`'s two special nanosecond values: set to now, and leave alone.
+static UTIME_NOW: UInt64 = 0x3FFFFFFF
+static UTIME_OMIT: UInt64 = 0x3FFFFFFE
+
+/// The largest value a 32-bit word of a request holds.
+static WORD32: UInt64 = 0xFFFFFFFF
+
+static SLASH: UInt8 = 0x2F
+
+public struct Inode {
+    public used: Bool,
+    public kind: FileKind,
+    /// The permission bits.
+    public mode: UInt32,
+    public nlink: UInt32,
+    public size: Int,
+    public gen: UInt64,
+    /// How many descriptions hold it, at most: `released` clears it.
+    public opens: Int,
+    /// A directory's parent, which a rename checks a directory is not moved
+    /// below itself with.
+    public parent: Int,
+    public atime_sec: UInt64,
+    public atime_nsec: UInt32,
+    public mtime_sec: UInt64,
+    public mtime_nsec: UInt32,
+    public ctime_sec: UInt64,
+    public ctime_nsec: UInt32,
+    /// The file's blocks: block `k` of the file is the pool's block
+    /// `map[k] - 1`, and 0 is a hole.
+    public map: [UInt16; NODE_BLOCKS],
+}
+
+public struct Dirent {
+    public used: Bool,
+    /// The id of the directory the name is in.
+    public dir: Int,
+    /// The id of what it names.
+    public ino: Int,
+    public name_len: Int,
+    public name: [UInt8; NAME_MAX],
+}
+
+public struct TmpTree {
+    public inodes: [Inode; MAX_INODES],
+    public dirents: [Dirent; MAX_DIRENTS],
+    public block_used: [Bool; BLOCKS],
+    public blocks_used: Int,
+    public store: [UInt8; STORE_BYTES],
+    /// The last generation given out.
+    public gens: UInt64,
+    /// The inode the last change freed, or 0: `take_freed` hands it out.
+    public freed: Int,
+    /// The time the next change stamps.
+    public now_sec: UInt64,
+    public now_nsec: UInt32,
+    /// The root directory's own times, mode and generation.
+    public root_mode: UInt32,
+    public root_mtime_sec: UInt64,
+    public root_mtime_nsec: UInt32,
+    public root_ctime_sec: UInt64,
+    public root_ctime_nsec: UInt32,
+}
+
+/// An empty tree: a root directory of mode 0755 and nothing in it. A process
+/// starts its static from this, which a program can do without building the
+/// value on its stack.
+public static EMPTY: TmpTree = TmpTree(
+    inodes: [Inode(used: false, kind: FileKind.Regular, mode: 0, nlink: 0, size: 0, gen: 0,
+                   opens: 0, parent: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0,
+                   ctime_sec: 0, ctime_nsec: 0, map: [0; NODE_BLOCKS]); MAX_INODES],
+    dirents: [Dirent(used: false, dir: 0, ino: 0, name_len: 0, name: [0; NAME_MAX]); MAX_DIRENTS],
+    block_used: [false; BLOCKS], blocks_used: 0, store: [0; STORE_BYTES], gens: 0, freed: 0,
+    now_sec: 0,
+    now_nsec: 0, root_mode: 0x1ED, root_mtime_sec: 0, root_mtime_nsec: 0, root_ctime_sec: 0,
+    root_ctime_nsec: 0)
+
+extension TmpTree {
+    /// An empty tree.
+    public static func new() -> TmpTree { EMPTY }
+
+    /// Sets the time the changes that follow are stamped with.
+    public func set_now(&var self, sec: UInt64, nsec: UInt32) {
+        self.now_sec = sec
+        self.now_nsec = nsec
+    }
+
+    /// How many blocks are free, and how many inodes.
+    public func blocks_free(&self) -> Int { BLOCKS - self.blocks_used }
+
+    public func inodes_free(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < MAX_INODES {
+            if not self.inodes[i].used { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// How many directory entries are free.
+    public func names_free(&self) -> Int {
+        var n = 0
+        var e = 0
+        while e < MAX_DIRENTS {
+            if not self.dirents[e].used { n = n + 1 }
+            e = e + 1
+        }
+        n
+    }
+
+    /// The generation of a file, or 0 for the root and a free slot.
+    public func gen_of(&self, file: FileId) -> UInt64 {
+        if file.id == 0 { return 0 }
+        self.inodes[file.id as Int - 1].gen
+    }
+
+    /// Whether the inode `file` names is in use.
+    public func live(&self, file: FileId) -> Bool {
+        file.id == 0 || self.inodes[file.id as Int - 1].used
+    }
+
+    /// The link count of a file.
+    public func links_of(&self, file: FileId) -> UInt32 {
+        if file.id == 0 { return 2 }
+        self.inodes[file.id as Int - 1].nlink
+    }
+
+    // The stamps.
+
+    func stamp(&var self, id: Int, a: Bool, m: Bool, c: Bool) {
+        if id == 0 {
+            if m {
+                self.root_mtime_sec = self.now_sec
+                self.root_mtime_nsec = self.now_nsec
+            }
+            if c {
+                self.root_ctime_sec = self.now_sec
+                self.root_ctime_nsec = self.now_nsec
+            }
+            return
+        }
+        let i = id - 1
+        if a {
+            self.inodes[i].atime_sec = self.now_sec
+            self.inodes[i].atime_nsec = self.now_nsec
+        }
+        if m {
+            self.inodes[i].mtime_sec = self.now_sec
+            self.inodes[i].mtime_nsec = self.now_nsec
+        }
+        if c {
+            self.inodes[i].ctime_sec = self.now_sec
+            self.inodes[i].ctime_nsec = self.now_nsec
+        }
+    }
+
+    /// A file's bytes changed: it takes a generation no other state has had.
+    func bump(&var self, id: Int) {
+        self.gens = self.gens + 1
+        self.inodes[id - 1].gen = self.gens
+    }
+
+    // Names.
+
+    /// Whether directory `id` still has a name: a directory removed while a
+    /// description holds it has none, and nothing is made in it.
+    func linked(&self, id: Int) -> Bool {
+        id == 0 || self.inodes[id - 1].nlink != 0
+    }
+
+    func is_dir(&self, id: Int) -> Bool {
+        id == 0 || self.inodes[id - 1].kind == FileKind.Directory
+    }
+
+    /// The entry naming `name` (`n` bytes of `p` from `from`) in directory
+    /// `dir`, or -1.
+    func find(&self, dir: Int, p: &Path, from: Int, n: Int) -> Int {
+        var e = 0
+        while e < MAX_DIRENTS {
+            if self.dirents[e].used && self.dirents[e].dir == dir && self.dirents[e].name_len == n {
+                var same = true
+                var j = 0
+                while j < n {
+                    if self.dirents[e].name[j] != p.bytes[from + j] { same = false }
+                    j = j + 1
+                }
+                if same { return e }
+            }
+            e = e + 1
+        }
+        -1
+    }
+
+    /// The id the first `n` components of `p` name.
+    func walk(&self, p: &Path, n: Int) -> Result<Int, NsErr> {
+        var cur = 0
+        var k = 0
+        while k < n {
+            if not self.is_dir(cur) { return NsErr.ENOTDIR }
+            let s = p.component(k)
+            let e = self.find(cur, &p, s.start, s.len)
+            if e < 0 { return NsErr.ENOENT }
+            cur = self.dirents[e].ino
+            k = k + 1
+        }
+        return cur
+    }
+
+    func resolve(&self, p: &Path) -> Result<Int, NsErr> { self.walk(&p, p.count()) }
+
+    /// The directory `p`'s last component is in. `p` is not the root.
+    func parent_of(&self, p: &Path) -> Result<Int, NsErr> {
+        let dir = try self.walk(&p, p.count() - 1) catch { return error }
+        if not self.is_dir(dir) { return NsErr.ENOTDIR }
+        return dir
+    }
+
+    /// Whether directory `id` holds no entry.
+    func empty_dir(&self, id: Int) -> Bool {
+        var e = 0
+        while e < MAX_DIRENTS {
+            if self.dirents[e].used && self.dirents[e].dir == id { return false }
+            e = e + 1
+        }
+        true
+    }
+
+    /// How many directories directory `id` holds.
+    func subdirs(&self, id: Int) -> UInt32 {
+        var n: UInt32 = 0
+        var e = 0
+        while e < MAX_DIRENTS {
+            if self.dirents[e].used && self.dirents[e].dir == id && self.is_dir(self.dirents[e].ino) {
+                n = n + 1
+            }
+            e = e + 1
+        }
+        n
+    }
+
+    // Making and freeing.
+
+    /// A new inode of `kind` and `mode`, named `n` bytes of `p` from `from` in
+    /// `dir`: its id.
+    func create(&var self, dir: Int, p: &Path, from: Int, n: Int, kind: FileKind,
+                mode: UInt32) -> Result<Int, NsErr> {
+        var slot = -1
+        var i = 0
+        while i < MAX_INODES && slot < 0 {
+            if not self.inodes[i].used { slot = i }
+            i = i + 1
+        }
+        var entry = -1
+        var e = 0
+        while e < MAX_DIRENTS && entry < 0 {
+            if not self.dirents[e].used { entry = e }
+            e = e + 1
+        }
+        if slot < 0 || entry < 0 { return NsErr.ENOSPC }
+        self.inodes[slot].used = true
+        self.inodes[slot].kind = kind
+        self.inodes[slot].mode = mode & PERM_MASK
+        self.inodes[slot].nlink = 1
+        self.inodes[slot].size = 0
+        self.inodes[slot].opens = 0
+        self.inodes[slot].parent = dir
+        self.inodes[slot].atime_sec = self.now_sec
+        self.inodes[slot].atime_nsec = self.now_nsec
+        self.inodes[slot].mtime_sec = self.now_sec
+        self.inodes[slot].mtime_nsec = self.now_nsec
+        self.inodes[slot].ctime_sec = self.now_sec
+        self.inodes[slot].ctime_nsec = self.now_nsec
+        self.bump(slot + 1)
+        self.name_entry(entry, dir, slot + 1, &p, from, n)
+        self.stamp(dir, false, true, true)
+        return slot + 1
+    }
+
+    func name_entry(&var self, e: Int, dir: Int, ino: Int, p: &Path, from: Int, n: Int) {
+        self.dirents[e].used = true
+        self.dirents[e].dir = dir
+        self.dirents[e].ino = ino
+        self.dirents[e].name_len = n
+        var j = 0
+        while j < n {
+            self.dirents[e].name[j] = p.bytes[from + j]
+            j = j + 1
+        }
+    }
+
+    /// Frees an inode and its blocks.
+    func free_inode(&var self, id: Int) {
+        self.drop_blocks(id, 0)
+        self.inodes[id - 1].used = false
+        self.inodes[id - 1].size = 0
+        self.freed = id
+    }
+
+    /// An entry for inode `id` is gone: when it was the last and no
+    /// description holds the inode, it is freed.
+    func unlinked(&var self, id: Int) {
+        self.inodes[id - 1].nlink = self.inodes[id - 1].nlink - 1
+        self.stamp(id, false, false, true)
+        if self.inodes[id - 1].nlink == 0 && self.inodes[id - 1].opens == 0 {
+            self.free_inode(id)
+        }
+    }
+
+    /// Frees file `id`'s blocks from block index `from` on.
+    func drop_blocks(&var self, id: Int, from: Int) {
+        var k = from
+        while k < NODE_BLOCKS {
+            let b = self.inodes[id - 1].map[k] as Int
+            if b != 0 {
+                self.block_used[b - 1] = false
+                self.blocks_used = self.blocks_used - 1
+                self.inodes[id - 1].map[k] = 0
+            }
+            k = k + 1
+        }
+    }
+
+    /// A free block, zeroed and taken, or -1.
+    func take_block(&var self) -> Int {
+        var b = 0
+        while b < BLOCKS {
+            if not self.block_used[b] {
+                self.block_used[b] = true
+                self.blocks_used = self.blocks_used + 1
+                var j = 0
+                while j < BLOCK_BYTES {
+                    self.store[b * BLOCK_BYTES + j] = 0
+                    j = j + 1
+                }
+                return b
+            }
+            b = b + 1
+        }
+        -1
+    }
+
+    /// Sets file `id`'s size to `len`, freeing what lies past it and zeroing
+    /// the rest of the last block.
+    func resize(&var self, id: Int, len: Int) {
+        let size = self.inodes[id - 1].size
+        if len < size {
+            let keep = (len + BLOCK_BYTES - 1) / BLOCK_BYTES
+            self.drop_blocks(id, keep)
+            let tail = len % BLOCK_BYTES
+            if tail != 0 {
+                let b = self.inodes[id - 1].map[len / BLOCK_BYTES] as Int
+                if b != 0 {
+                    var j = tail
+                    while j < BLOCK_BYTES {
+                        self.store[(b - 1) * BLOCK_BYTES + j] = 0
+                        j = j + 1
+                    }
+                }
+            }
+        }
+        self.inodes[id - 1].size = len
+        self.bump(id)
+        self.stamp(id, false, true, true)
+    }
+
+    // What an Open and a Lookup find.
+
+    func found(&self, id: Int) -> Found {
+        if id == 0 { return Found(file: FileId(id: 0), kind: FileKind.Directory, size: 0) }
+        Found(file: FileId(id: id as UInt64), kind: self.inodes[id - 1].kind,
+              size: self.inodes[id - 1].size as UInt64)
+    }
+
+    /// Opens entry `n` bytes of `p` from `from` of directory `dir`, creating
+    /// it as `flags` say.
+    func open_in(&var self, dir: Int, p: &Path, from: Int, n: Int, flags: UInt32,
+                 mode: UInt32) -> Result<Found, NsErr> {
+        // Nothing is found or made in a directory that has no name left.
+        if not self.linked(dir) { return NsErr.ENOENT }
+        let e = self.find(dir, &p, from, n)
+        var id = 0
+        if e < 0 {
+            if (flags & O_CREAT) == 0 { return NsErr.ENOENT }
+            id = try self.create(dir, &p, from, n, FileKind.Regular, mode) catch { return error }
+        } else {
+            if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
+            id = self.dirents[e].ino
+            let dirlike = self.is_dir(id)
+            if dirlike && ((flags & O_ACCMODE) != 0 || (flags & O_CREAT) != 0 ||
+                           (flags & O_TRUNC) != 0) {
+                return NsErr.EISDIR
+            }
+            if (flags & O_DIRECTORY) != 0 && not dirlike { return NsErr.ENOTDIR }
+            if (flags & O_TRUNC) != 0 && not dirlike {
+                self.resize(id, 0)
+            }
+        }
+        if id != 0 { self.inodes[id - 1].opens = self.inodes[id - 1].opens + 1 }
+        return self.found(id)
+    }
+
+    // The stat record.
+
+    func stat_of(&self, id: Int) -> NsStat {
+        if id == 0 {
+            return NsStat(kind: FileKind.Directory, mode: S_IFDIR | self.root_mode,
+                          nlink: 2 + self.subdirs(0), ino: 1, size: 0, blocks: 0, atime_sec: 0,
+                          atime_nsec: 0, mtime_sec: self.root_mtime_sec,
+                          mtime_nsec: self.root_mtime_nsec, ctime_sec: self.root_ctime_sec,
+                          ctime_nsec: self.root_ctime_nsec)
+        }
+        let i = id - 1
+        var kind_bits = S_IFREG
+        var links = self.inodes[i].nlink
+        var blocks: UInt64 = 0
+        if self.inodes[i].kind == FileKind.Directory {
+            kind_bits = S_IFDIR
+            links = 2 + self.subdirs(id)
+        } else {
+            var k = 0
+            while k < NODE_BLOCKS {
+                if self.inodes[i].map[k] != 0 { blocks = blocks + 8 }
+                k = k + 1
+            }
+        }
+        NsStat(kind: self.inodes[i].kind, mode: kind_bits | self.inodes[i].mode, nlink: links,
+               ino: (id + 1) as UInt64, size: self.inodes[i].size as UInt64, blocks: blocks,
+               atime_sec: self.inodes[i].atime_sec, atime_nsec: self.inodes[i].atime_nsec,
+               mtime_sec: self.inodes[i].mtime_sec, mtime_nsec: self.inodes[i].mtime_nsec,
+               ctime_sec: self.inodes[i].ctime_sec, ctime_nsec: self.inodes[i].ctime_nsec)
+    }
+
+    // The path ops.
+
+    func do_mkdir(&var self, a: &Path, mode: UInt32) -> Result<Void, NsErr> {
+        if a.is_root() { return NsErr.EEXIST }
+        let dir = try self.parent_of(&a) catch { return error }
+        let s = a.component(a.count() - 1)
+        if self.find(dir, &a, s.start, s.len) >= 0 { return NsErr.EEXIST }
+        let _ = try self.create(dir, &a, s.start, s.len, FileKind.Directory, mode) catch {
+            return error
+        }
+        return
+    }
+
+    func do_unlink(&var self, a: &Path, flags: UInt32) -> Result<Void, NsErr> {
+        if a.is_root() { return NsErr.EBUSY }
+        let dir = try self.parent_of(&a) catch { return error }
+        let s = a.component(a.count() - 1)
+        let e = self.find(dir, &a, s.start, s.len)
+        if e < 0 { return NsErr.ENOENT }
+        let id = self.dirents[e].ino
+        if (flags & AT_REMOVEDIR) != 0 {
+            if not self.is_dir(id) { return NsErr.ENOTDIR }
+            if not self.empty_dir(id) { return NsErr.ENOTEMPTY }
+        } else if self.is_dir(id) {
+            return NsErr.EISDIR
+        }
+        self.dirents[e].used = false
+        self.stamp(dir, false, true, true)
+        self.unlinked(id)
+        return
+    }
+
+    func do_access(&self, a: &Path, mode: UInt32) -> Result<Void, NsErr> {
+        let id = try self.resolve(&a) catch { return error }
+        if (mode & 1) != 0 && id != 0 && self.inodes[id - 1].kind == FileKind.Regular &&
+           (self.inodes[id - 1].mode & EXEC_BITS) == 0 {
+            return NsErr.EACCES
+        }
+        return
+    }
+
+    func do_chmod(&var self, a: &Path, mode: UInt32) -> Result<Void, NsErr> {
+        let id = try self.resolve(&a) catch { return error }
+        if id == 0 {
+            self.root_mode = mode & PERM_MASK
+        } else {
+            self.inodes[id - 1].mode = mode & PERM_MASK
+        }
+        self.stamp(id, false, false, true)
+        return
+    }
+
+    func do_utimens(&var self, a: &Path, req: &Request) -> Result<Void, NsErr> {
+        let id = try self.resolve(&a) catch { return error }
+        if req.b > UTIME_NOW || req.d > UTIME_NOW { return NsErr.EINVAL }
+        if req.b >= 1000000000 && req.b != UTIME_NOW && req.b != UTIME_OMIT { return NsErr.EINVAL }
+        if req.d >= 1000000000 && req.d != UTIME_NOW && req.d != UTIME_OMIT { return NsErr.EINVAL }
+        if id != 0 {
+            let i = id - 1
+            if req.b == UTIME_NOW {
+                self.inodes[i].atime_sec = self.now_sec
+                self.inodes[i].atime_nsec = self.now_nsec
+            } else if req.b != UTIME_OMIT {
+                self.inodes[i].atime_sec = req.a
+                self.inodes[i].atime_nsec = req.b as UInt32
+            }
+            if req.d == UTIME_NOW {
+                self.inodes[i].mtime_sec = self.now_sec
+                self.inodes[i].mtime_nsec = self.now_nsec
+            } else if req.d != UTIME_OMIT {
+                self.inodes[i].mtime_sec = req.c
+                self.inodes[i].mtime_nsec = req.d as UInt32
+            }
+        } else {
+            if req.d == UTIME_NOW {
+                self.root_mtime_sec = self.now_sec
+                self.root_mtime_nsec = self.now_nsec
+            } else if req.d != UTIME_OMIT {
+                self.root_mtime_sec = req.c
+                self.root_mtime_nsec = req.d as UInt32
+            }
+        }
+        self.stamp(id, false, false, true)
+        return
+    }
+
+    func do_link(&var self, a: &Path, b: &Path) -> Result<Void, NsErr> {
+        let id = try self.resolve(&a) catch { return error }
+        if self.is_dir(id) { return NsErr.EPERM }
+        if b.is_root() { return NsErr.EEXIST }
+        let dir = try self.parent_of(&b) catch { return error }
+        let s = b.component(b.count() - 1)
+        if self.find(dir, &b, s.start, s.len) >= 0 { return NsErr.EEXIST }
+        var entry = -1
+        var e = 0
+        while e < MAX_DIRENTS && entry < 0 {
+            if not self.dirents[e].used { entry = e }
+            e = e + 1
+        }
+        if entry < 0 { return NsErr.ENOSPC }
+        self.name_entry(entry, dir, id, &b, s.start, s.len)
+        self.inodes[id - 1].nlink = self.inodes[id - 1].nlink + 1
+        self.stamp(id, false, false, true)
+        self.stamp(dir, false, true, true)
+        return
+    }
+
+    func do_rename(&var self, a: &Path, b: &Path) -> Result<Void, NsErr> {
+        if a.is_root() || b.is_root() { return NsErr.EBUSY }
+        let sdir = try self.parent_of(&a) catch { return error }
+        let ss = a.component(a.count() - 1)
+        let e = self.find(sdir, &a, ss.start, ss.len)
+        if e < 0 { return NsErr.ENOENT }
+        let ddir = try self.parent_of(&b) catch { return error }
+        let ds = b.component(b.count() - 1)
+        let sid = self.dirents[e].ino
+        let src_dir = self.is_dir(sid)
+        if src_dir {
+            // A directory is not moved below itself.
+            var up = ddir
+            while true {
+                if up == sid { return NsErr.EINVAL }
+                if up == 0 { break }
+                up = self.inodes[up - 1].parent
+            }
+        }
+        let f = self.find(ddir, &b, ds.start, ds.len)
+        if f >= 0 {
+            if f == e { return }
+            let did = self.dirents[f].ino
+            if did == sid { return }
+            let dst_dir = self.is_dir(did)
+            if src_dir && not dst_dir { return NsErr.ENOTDIR }
+            if not src_dir && dst_dir { return NsErr.EISDIR }
+            if dst_dir && not self.empty_dir(did) { return NsErr.ENOTEMPTY }
+            self.dirents[f].used = false
+            self.unlinked(did)
+        }
+        self.dirents[e].dir = ddir
+        self.dirents[e].name_len = ds.len
+        var j = 0
+        while j < ds.len {
+            self.dirents[e].name[j] = b.bytes[ds.start + j]
+            j = j + 1
+        }
+        if src_dir { self.inodes[sid - 1].parent = ddir }
+        self.stamp(sid, false, false, true)
+        self.stamp(sdir, false, true, true)
+        self.stamp(ddir, false, true, true)
+        return
+    }
+}
+
+extension TmpTree: NsTree {
+    func dir_exists(&self, path: &Path) -> Bool {
+        let id = try self.resolve(&path) catch { return false }
+        self.is_dir(id)
+    }
+
+    func file_at(&self, path: &Path) -> Found? {
+        let id = try self.resolve(&path) catch { return None }
+        self.found(id)
+    }
+
+    func open(&var self, path: &Path, flags: UInt32, mode: UInt32) -> Result<Found, NsErr> {
+        if path.is_root() {
+            if (flags & O_ACCMODE) != 0 || (flags & O_CREAT) != 0 || (flags & O_TRUNC) != 0 {
+                return NsErr.EISDIR
+            }
+            return self.found(0)
+        }
+        let dir = try self.parent_of(&path) catch { return error }
+        let s = path.component(path.count() - 1)
+        return self.open_in(dir, &path, s.start, s.len, flags, mode)
+    }
+
+    func lookup(&var self, dir: FileId, name: &Path, flags: UInt32,
+                mode: UInt32) -> Result<Found, NsErr> {
+        let d = dir.id as Int
+        if not self.is_dir(d) { return NsErr.ENOTDIR }
+        // The name is one component: `/name`.
+        return self.open_in(d, &name, 1, name.len - 1, flags, mode)
+    }
+
+    func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr> {
+        // The word these ops narrow to 32 bits must fit.
+        if req.a > WORD32 && (req.op == NsOp.Mkdir || req.op == NsOp.Unlink ||
+                              req.op == NsOp.Access || req.op == NsOp.Chmod) {
+            return NsErr.EINVAL
+        }
+        match req.op {
+            case Stat -> {
+                let id = try self.resolve(&a) catch { return error }
+                return Reply.stat(&self.stat_of(id))
+            },
+            case Statfs -> {
+                return Reply.statfs(&NsStatfs(block_size: BLOCK_BYTES as UInt64,
+                                              blocks: BLOCKS as UInt64,
+                                              blocks_free: (BLOCKS - self.blocks_used) as UInt64,
+                                              files: MAX_INODES as UInt64,
+                                              files_free: self.inodes_free() as UInt64))
+            },
+            case Mkdir -> {
+                try self.do_mkdir(&a, req.a as UInt32) catch { return error }
+            },
+            case Unlink -> {
+                try self.do_unlink(&a, req.a as UInt32) catch { return error }
+            },
+            case Access -> {
+                try self.do_access(&a, req.a as UInt32) catch { return error }
+            },
+            case Chmod -> {
+                try self.do_chmod(&a, req.a as UInt32) catch { return error }
+            },
+            case Utimens -> {
+                try self.do_utimens(&a, &req) catch { return error }
+            },
+            case Link -> {
+                try self.do_link(&a, &b) catch { return error }
+            },
+            case Rename -> {
+                try self.do_rename(&a, &b) catch { return error }
+            },
+            case _ -> { return NsErr.ENOSYS },
+        }
+        return Reply.status(NsErr.Ok)
+    }
+
+    func size(&self, file: FileId) -> UInt64 {
+        if file.id == 0 { return 0 }
+        self.inodes[file.id as Int - 1].size as UInt64
+    }
+
+    func read(&self, file: FileId, offset: UInt64, len: Int, into: &var Buf) -> Int {
+        if file.id == 0 { return 0 }
+        let i = file.id as Int - 1
+        let size = self.inodes[i].size
+        if offset >= (size as UInt64) { return 0 }
+        let at = offset as Int
+        var n = len
+        if n > size - at { n = size - at }
+        var done = 0
+        while done < n {
+            let pos = at + done
+            let off = pos % BLOCK_BYTES
+            var chunk = BLOCK_BYTES - off
+            if chunk > n - done { chunk = n - done }
+            let b = self.inodes[i].map[pos / BLOCK_BYTES] as Int
+            var j = 0
+            while j < chunk {
+                if b == 0 {
+                    into.bytes[done + j] = 0
+                } else {
+                    into.bytes[done + j] = self.store[(b - 1) * BLOCK_BYTES + off + j]
+                }
+                j = j + 1
+            }
+            done = done + chunk
+        }
+        n
+    }
+
+    func write(&var self, file: FileId, offset: UInt64, len: Int,
+               from: &Buf) -> Result<Int, NsErr> {
+        if file.id == 0 { return NsErr.EISDIR }
+        let id = file.id as Int
+        let i = id - 1
+        if offset >= (MAX_FILE as UInt64) { return NsErr.EFBIG }
+        let at = offset as Int
+        var n = len
+        if n > MAX_FILE - at { n = MAX_FILE - at }
+        if n == 0 { return 0 }
+        var done = 0
+        var full = false
+        while done < n && not full {
+            let pos = at + done
+            let k = pos / BLOCK_BYTES
+            let off = pos % BLOCK_BYTES
+            var b = self.inodes[i].map[k] as Int
+            if b == 0 {
+                let nb = self.take_block()
+                if nb < 0 {
+                    full = true
+                } else {
+                    self.inodes[i].map[k] = (nb + 1) as UInt16
+                    b = nb + 1
+                }
+            }
+            if not full {
+                var chunk = BLOCK_BYTES - off
+                if chunk > n - done { chunk = n - done }
+                var j = 0
+                while j < chunk {
+                    self.store[(b - 1) * BLOCK_BYTES + off + j] = from.bytes[done + j]
+                    j = j + 1
+                }
+                done = done + chunk
+            }
+        }
+        if done == 0 { return NsErr.ENOSPC }
+        if at + done > self.inodes[i].size { self.inodes[i].size = at + done }
+        self.bump(id)
+        self.stamp(id, false, true, true)
+        return done
+    }
+
+    func truncate(&var self, file: FileId, len: UInt64) -> Result<Void, NsErr> {
+        if file.id == 0 { return NsErr.EISDIR }
+        if len > (MAX_FILE as UInt64) { return NsErr.EFBIG }
+        self.resize(file.id as Int, len as Int)
+        return
+    }
+
+    func fstat(&self, file: FileId) -> Result<NsStat, NsErr> {
+        return self.stat_of(file.id as Int)
+    }
+
+    func readdir(&self, file: FileId, cookie: UInt64, len: Int,
+                 into: &var Buf) -> Result<DirChunk, NsErr> {
+        let dir = file.id as Int
+        var at = 0
+        var e = 0
+        if cookie < (MAX_DIRENTS as UInt64) { e = cookie as Int } else { e = MAX_DIRENTS }
+        while e < MAX_DIRENTS {
+            if self.dirents[e].used && self.dirents[e].dir == dir {
+                let nlen = self.dirents[e].name_len
+                if at + 2 + nlen > len {
+                    // The entry waits for the next call, which must have room
+                    // for it.
+                    if at == 0 { return NsErr.EINVAL }
+                    return DirChunk(len: at, next: e as UInt64)
+                }
+                into.bytes[at] = self.inodes[self.dirents[e].ino - 1].kind as UInt8
+                into.bytes[at + 1] = nlen as UInt8
+                var j = 0
+                while j < nlen {
+                    into.bytes[at + 2 + j] = self.dirents[e].name[j]
+                    j = j + 1
+                }
+                at = at + 2 + nlen
+            }
+            e = e + 1
+        }
+        return DirChunk(len: at, next: MAX_DIRENTS as UInt64)
+    }
+
+    func other(&var self, req: &Request, file: FileId,
+               write_running: Bool) -> Result<Frame, NsErr> {
+        match req.op {
+            case Ioctl -> NsErr.ENOTTY,
+            case _ -> NsErr.ENOSYS,
+        }
+    }
+
+    func released(&var self, file: FileId) {
+        if file.id == 0 { return }
+        let i = file.id as Int - 1
+        self.inodes[i].opens = 0
+        if self.inodes[i].used && self.inodes[i].nlink == 0 { self.free_inode(file.id as Int) }
+    }
+
+    func image(&var self, file: FileId, write_running: Bool) -> Result<ImageId, NsErr> {
+        if file.id == 0 { return NsErr.EISDIR }
+        let i = file.id as Int - 1
+        if (self.inodes[i].mode & EXEC_BITS) == 0 { return NsErr.EACCES }
+        if write_running { return NsErr.ETXTBSY }
+        return ImageId(gen: self.inodes[i].gen, len: self.inodes[i].size as UInt64)
+    }
+
+    func take_freed(&var self) -> FileId? {
+        if self.freed == 0 { return None }
+        let id = self.freed
+        self.freed = 0
+        FileId(id: id as UInt64)
+    }
+
+    func gone(&self, file: FileId) -> Bool {
+        if file.id == 0 { return false }
+        not self.inodes[file.id as Int - 1].used
+    }
+}

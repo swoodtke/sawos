@@ -1,0 +1,161 @@
+// `Image` on tmpfs: the execute bit and the open that asks for it, the write
+// generation that keeps a kept image honest (a rewrite with the mtime put
+// back is a new image), the generation of a reused inode, and what a running
+// write or read does to it. Driven step by step, never by time.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, send_begin, send_read_piece, serve}
+import nscore.serve.{NsCore}
+import nsproto.{NsErr, Request}
+import tmpfs.harness.{open_status, status_of, status_of2, write_at}
+import tmpfs.tree.{TmpTree}
+
+static EXEC: UInt32 = 0x200000
+static CREATE: UInt32 = 0x42
+
+func main() {
+    the_execute_bit()
+    rewrite_with_the_mtime_put_back()
+    a_reused_inode_is_a_new_generation()
+    never_held()
+    a_freed_file_loses_its_image()
+}
+
+func image(net: &var Net, core: &var NsCore, tree: &var TmpTree, slot: Int) -> Int {
+    let e = net.call(0, Source.Desc(slot), &Request.image(), 30, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.answered(e), "Image is answered at once")
+    e
+}
+
+func the_execute_bit() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (c, w) = open_status(&var net, &var core, &var tree, "/prog", CREATE)
+    write_at(&var net, &var core, &var tree, w, 0, 100, 0x41)
+    // Mode 644: refused through an exec open.
+    let (a, x) = open_status(&var net, &var core, &var tree, "/prog", EXEC)
+    let e1 = image(&var net, &var core, &var tree, x)
+    check(net.status(e1) == NsErr.EACCES, "a file with no execute bit is EACCES to an exec open")
+    status_of(&var net, &var core, &var tree, &Request.chmod(0x1ED), "/prog")
+    let e2 = image(&var net, &var core, &var tree, x)
+    check(net.status(e2) == NsErr.Ok, "and served once it has one")
+    // Mode 755 through an open that is not an exec one.
+    let (b, plain) = open_status(&var net, &var core, &var tree, "/prog", 0)
+    let e3 = image(&var net, &var core, &var tree, plain)
+    check(net.status(e3) == NsErr.EACCES, "an O_RDONLY description of a mode-755 file is EACCES")
+    check(net.image_builds == 1, "one image built")
+    let (d, dd) = open_status(&var net, &var core, &var tree, "/", EXEC)
+    let e4 = image(&var net, &var core, &var tree, dd)
+    check(net.status(e4) == NsErr.EISDIR, "a directory has no image")
+}
+
+/// The sequence the finding names: write a program, run it, rewrite it,
+/// restore the mtime, run it again, and the new code runs.
+func rewrite_with_the_mtime_put_back() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    tree.set_now(500, 0)
+    let (c, w) = open_status(&var net, &var core, &var tree, "/prog", CREATE)
+    write_at(&var net, &var core, &var tree, w, 0, 64, 0x41)
+    status_of(&var net, &var core, &var tree, &Request.chmod(0x1ED), "/prog")
+    let (a, x) = open_status(&var net, &var core, &var tree, "/prog", EXEC)
+    let file = core.descs.items[x].file.id
+    let e1 = image(&var net, &var core, &var tree, x)
+    check(net.status(e1) == NsErr.Ok && net.image_len(file) == 64 && net.image_byte(file, 0) == 0x41,
+          "the first run holds the program as written")
+    tree.set_now(600, 0)
+    write_at(&var net, &var core, &var tree, w, 0, 64, 0x42)
+    // The mtime put back to what it was, by a client that can set it.
+    let put = status_of(&var net, &var core, &var tree, &Request.utimens(500, 0, 500, 0), "/prog")
+    check(put == NsErr.Ok, "the times are restored")
+    let e2 = image(&var net, &var core, &var tree, x)
+    check(net.status(e2) == NsErr.Ok && net.image_builds == 2, "the next Image builds again")
+    check(net.image_byte(file, 0) == 0x42 && net.image_byte(file, 63) == 0x42,
+          "the new code is what runs")
+    let e3 = image(&var net, &var core, &var tree, x)
+    check(net.image_builds == 2 && net.image_mints == 3, "and a third Image mints from it")
+}
+
+func a_reused_inode_is_a_new_generation() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (c, w) = open_status(&var net, &var core, &var tree, "/x", CREATE)
+    let id = core.descs.items[w].file
+    let first = tree.gen_of(id)
+    check(first != 0, "a new file has a generation")
+    write_at(&var net, &var core, &var tree, w, 0, 8, 1)
+    check(tree.gen_of(id) != first, "a write moves it")
+    let before = tree.gen_of(id)
+    status_of(&var net, &var core, &var tree, &Request.unlink(0), "/x")
+    core.desc_closed(&var net, &var tree, w)
+    check(not tree.live(id), "the file is freed")
+    let (d, w2) = open_status(&var net, &var core, &var tree, "/y", CREATE)
+    let again = core.descs.items[w2].file
+    check(again == id, "the next file takes the slot")
+    check(tree.gen_of(again) != before && tree.gen_of(again) != first,
+          "and a generation no state of the slot's last file had")
+}
+
+func never_held() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (c, seed) = open_status(&var net, &var core, &var tree, "/prog", CREATE)
+    write_at(&var net, &var core, &var tree, seed, 0, 100, 0x41)
+    status_of(&var net, &var core, &var tree, &Request.chmod(0x1ED), "/prog")
+    let r = open_at(&var net, 0, &var core, &var tree, 1, "/prog", 0)
+    let w = open_at(&var net, 0, &var core, &var tree, 2, "/prog", 1)
+    let i = open_at(&var net, 0, &var core, &var tree, 3, "/prog", EXEC)
+    // A read transfer running: Image is served.
+    let br = send_begin(&var net, 0, r, 100, 0, false, 100)
+    serve(&var net, 0, &var core, &var tree)
+    let during_read = image(&var net, &var core, &var tree, i)
+    check(net.status(during_read) == NsErr.Ok, "Image is served while a read runs")
+    let p = send_read_piece(&var net, 0, r, 100, 0, 100)
+    serve(&var net, 0, &var core, &var tree)
+    // A write transfer running: Image is ETXTBSY, answered, not held.
+    let bw = send_begin(&var net, 0, w, 200, 0, true, 16384)
+    serve(&var net, 0, &var core, &var tree)
+    let during_write = image(&var net, &var core, &var tree, i)
+    check(net.status(during_write) == NsErr.ETXTBSY, "Image is ETXTBSY while a write runs")
+    check(net.violations == 0, "no op outside what was allowed")
+}
+
+/// A file freed by an unlink or a rename-over while no description holds it
+/// has no image kept: the pool's Memory comes back.
+func a_freed_file_loses_its_image() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    var k = 0
+    while k < 2 {
+        var name = "/gone"
+        if k == 1 { name = "/over" }
+        let (c, w) = open_status(&var net, &var core, &var tree, name, CREATE)
+        write_at(&var net, &var core, &var tree, w, 0, 32, 0x41)
+        status_of(&var net, &var core, &var tree, &Request.chmod(0x1ED), name)
+        let (a, x) = open_status(&var net, &var core, &var tree, name, EXEC)
+        let file = core.descs.items[x].file.id
+        let e = image(&var net, &var core, &var tree, x)
+        check(net.status(e) == NsErr.Ok && net.image_slot(file) >= 0, "an image is kept")
+        core.desc_closed(&var net, &var tree, x)
+        core.desc_closed(&var net, &var tree, w)
+        check(net.image_slot(file) >= 0, "a file that has its name keeps it after the close")
+        let drops = net.image_drops
+        if k == 0 {
+            status_of(&var net, &var core, &var tree, &Request.unlink(0), "/gone")
+        } else {
+            let (d, o) = open_status(&var net, &var core, &var tree, "/new", CREATE)
+            core.desc_closed(&var net, &var tree, o)
+            status_of2(&var net, &var core, &var tree, &Request.rename(), "/new", "/over")
+        }
+        check(net.image_slot(file) < 0 && net.image_drops == drops + 1,
+              "the unlink or the rename over it drops the image")
+        k = k + 1
+    }
+}

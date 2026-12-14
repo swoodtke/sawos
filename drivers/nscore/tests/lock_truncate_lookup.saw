@@ -1,0 +1,41 @@
+// A `Lookup` with `O_TRUNC` takes the exclusive side of the file's lock, as a
+// path `Open` does: arriving between two pieces of a write transfer it waits
+// for the transfer, and then truncates. Driven step by step and ordered by
+// what each side does, never by time.
+
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_write_piece, serve}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func main() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let dir = open_at(&var net, 0, &var core, &var fs, 2, "/", 0)
+    let ba = send_begin(&var net, 0, w, 100, 0, true, 16384)
+    let a1 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    let t = net.call(0, Source.Desc(dir), &Request.lookup(0x201, 0), 200, Lent.text("f"),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(t), "an O_TRUNC Lookup waits for the running write")
+    check(fs.size_of(f) == 8192, "and cuts nothing")
+    let a2 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, ba) == 16384, "the write ends whole")
+    check(net.answered(t) && net.status(t) == NsErr.Ok, "the lookup runs when it does")
+    check(fs.size_of(f) == 0, "and truncates the file")
+    check(net.carried(t) >= 0, "and opens it")
+    // A Lookup that does not truncate is not held behind a write.
+    let b2 = send_begin(&var net, 0, w, 100, 0, true, 16384)
+    serve(&var net, 0, &var core, &var fs)
+    let plain = net.call(0, Source.Desc(dir), &Request.lookup(0, 0), 200, Lent.text("f"),
+                         Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(plain), "a Lookup with no O_TRUNC runs beside a write")
+    check(net.violations == 0, "no area op outside what was lent")
+}

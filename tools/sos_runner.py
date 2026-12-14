@@ -3943,6 +3943,45 @@ DEVFS_OUT = [
     'directory opens for reading only',
     'SOS nsclient: the namespace answers on',
 ]
+# What `tests/tmpfs-client` prints, in order, for `tmpfs_basic`.
+TMPFS_BASIC_OUT = [
+    "SOS tmpfsclient: a file made in /tmp reads back the 100 bytes written, "
+    "and no more",
+    "SOS tmpfsclient: /tmp/a is tmpfs's and /a is not; /id is the root's",
+    "SOS tmpfsclient: mkdir, and again EEXIST",
+    "SOS tmpfsclient: readdir fills two areas as one buffer: an entry across "
+    "their boundary",
+    "SOS tmpfsclient: Lookup on a directory opens a name in it, and ENOENT "
+    "for one not there",
+    "SOS tmpfsclient: rename within /tmp, and the open description follows "
+    "the file",
+    "SOS tmpfsclient: rename and link across mounts are EXDEV",
+    "SOS tmpfsclient: a hard link is a second name for the file",
+    "SOS tmpfsclient: both names are removed",
+    "SOS tmpfsclient: and the file, held open, is read and written on",
+    "SOS tmpfsclient: a file of 50 bytes",
+    "SOS tmpfsclient: an O_TRUNC open empties it",
+    "SOS tmpfsclient: an O_APPEND write lands at the end, wherever the other "
+    "description wrote",
+    "SOS tmpfsclient: a write of 20000 bytes is a Begin and three pieces, "
+    "and counts them all",
+    "SOS tmpfsclient: and reads back as one transfer, byte for byte",
+    "SOS tmpfsclient: 8 KiB moves in two areas each way",
+    "SOS tmpfsclient: a program of 64 bytes",
+    "SOS tmpfsclient: Image of a mode-644 file is EACCES, through an open to "
+    "execute",
+    "SOS tmpfsclient: chmod 755",
+    "SOS tmpfsclient: Image through a description not opened to execute is "
+    "EACCES",
+    "SOS tmpfsclient: Image answers a Memory holding the program",
+    "SOS tmpfsclient: rewritten with its times put back, Image holds the new "
+    "bytes",
+    "SOS tmpfsclient: Image while a write transfer runs is ETXTBSY",
+    "SOS tmpfsclient: and served again once it ends, with what it wrote",
+    "SOS tmpfsclient: statfs counts the blocks and the room left",
+    "SOS tmpfsclient: the root namespace still answers",
+]
+
 NS_PORT_OUT = [
     "SOS nsport: an image with no pool is refused",
     "SOS nsport: no image is kept before one is built",
@@ -23839,6 +23878,23 @@ TEST_CASES = [
         "expect_tail": "root: client ended status=65536",
         "expect_clean_exit": True,
     },
+    # tmpfs (`drivers/svc-tmpfs`) at `/tmp` of `namespaced`, and a client
+    # (`tests/tmpfs-client`) that works files, names, transfers and images
+    # through it. Every step is a call the server answers for what the client
+    # did, and the client prints what each answered.
+    {
+        "name": "tmpfs_basic",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "tmpfs_basic.toml",
+                       "riscv32-flat": "tmpfs_basic_flat.toml",
+                       "arm64": "tmpfs_basic_arm64.toml"},
+        "expect_out": ["{banner}"] + TMPFS_BASIC_OUT +
+                      ["root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
     # `svc-net`, the stack as a server of `sockproto`, between the virtio
     # network driver and one application of `tests/sock-client`, against the
     # peer's `svc` script. `svc-net` runs the stack's clock on a Timer, so a
@@ -24963,6 +25019,46 @@ def _imagefs_mutants(cases):
 
 
 TEST_CASES += _imagefs_mutants(TEST_CASES)
+
+
+def _tmpfs_mutants(cases):
+    """`tmpfs_basic`'s checks, each held to a package with one slip (a
+    `("package", ...)` row of `mutate`), red when the case sees it:
+
+    - `tmpfs_basic_mutant_no_pool`: the process gives its port no pool, so
+      `Image` has nowhere to build a Memory.
+    - `tmpfs_basic_mutant_exec_open`: every description is taken for one
+      opened to execute, so `Image` through a plain open is served.
+    - `tmpfs_basic_mutant_stale_image`: a write leaves the file's generation
+      alone, so the image kept for the old bytes is served after a rewrite
+      whose times were put back.
+    """
+    base = {c["name"]: c for c in cases}["tmpfs_basic"]
+    return [
+        dict(base, name="tmpfs_basic_mutant_no_pool", expect_red=True,
+             red_by=["SOS tmpfsclient: Image answers a Memory holding the "
+                     "program"],
+             mutate=[("package", "drivers/svc-tmpfs", "src/main.saw",
+                      "    shell.port.set_pool(move pool)\n", "")]),
+        dict(base, name="tmpfs_basic_mutant_exec_open", expect_red=True,
+             red_by=["SOS tmpfsclient: Image through a description not "
+                     "opened to execute is EACCES"],
+             mutate=[("package", "drivers/nscore", "src/descs.saw",
+                      "self.items[i].exec = (flags & O_EXEC) != 0",
+                      "self.items[i].exec = true")]),
+        dict(base, name="tmpfs_basic_mutant_stale_image", expect_red=True,
+             red_by=["SOS tmpfsclient: rewritten with its times put back, "
+                     "Image holds the new bytes"],
+             mutate=[("package", "drivers/tmpfs", "src/tree.saw",
+                      "        if at + done > self.inodes[i].size { "
+                      "self.inodes[i].size = at + done }\n"
+                      "        self.bump(id)\n",
+                      "        if at + done > self.inodes[i].size { "
+                      "self.inodes[i].size = at + done }\n")]),
+    ]
+
+
+TEST_CASES += _tmpfs_mutants(TEST_CASES)
 
 
 def _dczid_mutants(cases):
@@ -26938,6 +27034,7 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "procserve"),
                 os.path.join(DRIVERS_DIR, "pipeserve"),
                 os.path.join(DRIVERS_DIR, "imagefs"),
+                os.path.join(DRIVERS_DIR, "tmpfs"),
                 NETPEER_DIR,
                 os.path.dirname(SOSRT_DIR)]
 
@@ -27160,6 +27257,90 @@ HOSTED_MUTANTS = [
          new='file: FileId) {\n    }\n',
          test='image',
          why='an open that fails after the tree opened the file does not release it'),
+    dict(name='tmpfs-no-lock-appenders', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='../nscore/src/locks.saw',
+         old='public func admit_arrival(&self, g: Int, exclusive: Bool) -> Bool {\n',
+         new='public func admit_arrival(&self, g: Int, exclusive: Bool) -> Bool {\n        if true { return true }\n',
+         test='lock_appenders',
+         why='no lock: two appends to one file interleave'),
+    dict(name='tmpfs-no-lock-truncate-open', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='../nscore/src/locks.saw',
+         old='public func admit_arrival(&self, g: Int, exclusive: Bool) -> Bool {\n',
+         new='public func admit_arrival(&self, g: Int, exclusive: Bool) -> Bool {\n        if true { return true }\n',
+         test='lock_truncate_open',
+         why='no lock: a truncate cuts a write transfer in the middle'),
+    dict(name='tmpfs-image-no-etxtbsy', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='src/tree.saw',
+         old='        if write_running { return NsErr.ETXTBSY }\n',
+         new='',
+         test='image',
+         why='an Image during a write is served'),
+    dict(name='tmpfs-image-no-exec-bit', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='src/tree.saw',
+         old='        if (self.inodes[i].mode & EXEC_BITS) == 0 { return NsErr.EACCES }\n        if write_running',
+         new='        if write_running',
+         test='image',
+         why='a file with no execute bit has an image'),
+    dict(name='tmpfs-gen-not-bumped', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='src/tree.saw',
+         old='        if at + done > self.inodes[i].size { self.inodes[i].size = at + done }\n        self.bump(id)\n',
+         new='        if at + done > self.inodes[i].size { self.inodes[i].size = at + done }\n',
+         test='image',
+         why='a write leaves the generation alone, so a kept image of the old bytes is served'),
+    dict(name='tmpfs-gen-per-slot', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='src/tree.saw',
+         old='        self.gens = self.gens + 1\n        self.inodes[id - 1].gen = self.gens\n',
+         new='        self.inodes[id - 1].gen = (self.inodes[id - 1].gen % 2) + 1\n',
+         test='image',
+         why="a generation is counted per inode slot, so a reused slot repeats one"),
+    dict(name='tmpfs-open-count-ignored', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='src/tree.saw',
+         old=' && self.inodes[id - 1].opens == 0 {',
+         new=' {',
+         test='tree',
+         why='a file unlinked while open is freed at the unlink'),
+    dict(name='wide-words-open', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='if (req.op == NsOp.Open || req.op == NsOp.Lookup) && (req.a > WORD32 || req.b > WORD32) {',
+         new='if false {',
+         test='wide_words',
+         why='an Open or Lookup word past 32 bits is narrowed, which panics'),
+    dict(name='wide-words-setflags', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='if req.op == NsOp.SetFlags && req.a > WORD32 {',
+         new='if false {',
+         test='wide_words',
+         why='a SetFlags word past 32 bits is narrowed, which panics'),
+    dict(name='lookup-trunc-no-lock', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='if not admitted && ((req.a as UInt32) & O_TRUNC) != 0 {',
+         new='if false {',
+         test='lock_truncate_lookup',
+         why='an O_TRUNC Lookup takes no side of the file lock'),
+    dict(name='tmpfs-lookup-trunc-no-lock', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='../nscore/src/serve.saw',
+         old='if not admitted && ((req.a as UInt32) & O_TRUNC) != 0 {',
+         new='if false {',
+         test='lock_truncate_lookup',
+         why='an O_TRUNC Lookup cuts a write transfer in the middle'),
+    dict(name='tmpfs-freed-image-kept', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='../nscore/src/serve.saw',
+         old='        self.drop_freed(&var port, &var tree)\n        port.reply(inc.ob, &reply)',
+         new='        port.reply(inc.ob, &reply)',
+         test='image',
+         why='the image of a file a path op freed stays in the pool'),
+    dict(name='tmpfs-wide-words', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='src/tree.saw',
+         old='if req.a > WORD32 && (req.op == NsOp.Mkdir',
+         new='if false && (req.op == NsOp.Mkdir',
+         test='wide_words',
+         why='a path op word past 32 bits is narrowed, which panics'),
+    dict(name='tmpfs-removed-dir-created-in', package=os.path.join(DRIVERS_DIR, "tmpfs"),
+         file='src/tree.saw',
+         old='        if not self.linked(dir) { return NsErr.ENOENT }\n        let e = self.find',
+         new='        let e = self.find',
+         test='removed_dir',
+         why='a name is made in a directory that has no name left'),
     dict(name='vendor-other-ports', package=os.path.join(REPO_ROOT, "tools", "vendor"),
          file='src/musl.saw',
          old='if has_directory(path, others.get(i) ?? "") {\n            return false\n        }',

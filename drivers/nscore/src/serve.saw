@@ -187,6 +187,16 @@ extension NsCore {
             self.refuse(&var port, inc.ob, error.status())
             return
         }
+        // The words a request carries as 32 bits are narrowed below: one that
+        // does not fit is refused here, having changed nothing.
+        if (req.op == NsOp.Open || req.op == NsOp.Lookup) && (req.a > WORD32 || req.b > WORD32) {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        if req.op == NsOp.SetFlags && req.a > WORD32 {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
         let class = req.op.class()
         match inc.source {
             case Ns -> {
@@ -331,7 +341,15 @@ extension NsCore {
             self.refuse(&var port, inc.ob, error)
             return
         }
+        self.drop_freed(&var port, &var tree)
         port.reply(inc.ob, &reply)
+    }
+
+    /// The images of the files the tree freed are dropped.
+    func drop_freed<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T) {
+        while let f = tree.take_freed() {
+            port.image_drop(f.id)
+        }
     }
 
     /// Runs a path op that takes a side of `file`'s lock, or holds it in the
@@ -407,6 +425,7 @@ extension NsCore {
     func release_file<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, file: FileId) {
         if self.descs.of_file(file) != 0 { return }
         tree.released(file)
+        self.drop_freed(&var port, &var tree)
         if tree.gone(file) { port.image_drop(file.id) }
     }
 
@@ -643,6 +662,9 @@ extension NsCore {
     }
 }
 
+/// The largest value a 32-bit word of a request holds.
+static WORD32: UInt64 = 0xFFFFFFFF
+
 static PIECE_LIMIT: UInt64 = 8192
 
 /// The largest offset, and the largest transfer, a request may name: far past
@@ -655,7 +677,7 @@ extension NsCore {
     func desc_request<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                          inc: &Incoming, req: &Request, slot: Int) {
         match req.op {
-            case Lookup -> self.do_lookup(&var port, &var tree, &inc, &req, slot),
+            case Lookup -> self.do_lookup(&var port, &var tree, &inc, &req, slot, false),
             case Read -> {
                 if req.has_token() {
                     self.piece(&var port, &var tree, &inc, &req, slot)
@@ -757,8 +779,13 @@ extension NsCore {
 
     // Lookup.
 
+    /// `Lookup`. `admitted` is set when the file's lock has admitted it: an
+    /// `O_TRUNC` lookup of a file that is there takes the exclusive side, as
+    /// the path `Open` does, and one the lock does not admit is held and runs
+    /// again from here when it is.
     func do_lookup<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                      inc: &Incoming, req: &Request, slot: Int) {
+                                      inc: &Incoming, req: &Request, slot: Int,
+                                      admitted: Bool) {
         let d = self.descs.items[slot]
         if d.kind != FileKind.Directory {
             self.refuse(&var port, inc.ob, NsErr.ENOTDIR)
@@ -806,11 +833,51 @@ extension NsCore {
             self.refuse(&var port, inc.ob, NsErr.EXDEV)
             return
         }
+        if not admitted && ((req.a as UInt32) & O_TRUNC) != 0 {
+            if let there = tree.file_at(&target) {
+                if there.kind == FileKind.Regular {
+                    self.lookup_locked(&var port, &var tree, &inc, &req, slot, there.file)
+                    return
+                }
+            }
+        }
         let found = try tree.lookup(d.file, &name, req.a as UInt32, req.b as UInt32) catch {
             self.refuse(&var port, inc.ob, error)
             return
         }
         self.finish_open(&var port, &var tree, &inc, &found, req.a as UInt32, &target)
+    }
+
+    /// Runs an `O_TRUNC` lookup of `file` on the exclusive side of its lock,
+    /// or holds it in the file's queue.
+    func lookup_locked<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
+                                          inc: &Incoming, req: &Request, slot: Int,
+                                          file: FileId) {
+        let g = self.locks.gate(file)
+        if g < 0 {
+            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
+            return
+        }
+        if self.locks.admit_arrival(g, true) {
+            self.locks.enter(g, true)
+            self.do_lookup(&var port, &var tree, &inc, &req, slot, true)
+            self.locks.leave(g, true)
+            self.drain(&var port, &var tree, file)
+            return
+        }
+        let h = self.locks.take_held()
+        if h < 0 {
+            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
+            return
+        }
+        self.locks.held[h].desc = slot
+        self.locks.held[h].file = file
+        self.locks.held[h].inc = inc
+        self.locks.held[h].req = req
+        if not self.locks.push(file, true, QKind.Single, h) {
+            self.locks.held[h].used = false
+            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
+        }
     }
 
     // A request that takes one side of the lock.
@@ -1293,6 +1360,8 @@ extension NsCore {
                 self.locks.enter(g, exclusive)
                 if slot < 0 {
                     self.path_request(&var port, &var tree, &inc, &req, true)
+                } else if req.op == NsOp.Lookup {
+                    self.do_lookup(&var port, &var tree, &inc, &req, slot, true)
                 } else {
                     self.exec_single(&var port, &var tree, &inc, &req, slot)
                 }

@@ -1,0 +1,35 @@
+// A `Lookup` with `O_TRUNC` between two pieces of a write transfer waits for
+// it and then truncates, leaving no hole. Driven step by step and ordered by
+// what each side does, never by time.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_write_piece, serve}
+import nscore.serve.{NsCore}
+import nsproto.{NsErr, Request}
+import tmpfs.harness.{open_status}
+import tmpfs.tree.{TmpTree}
+
+func main() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (c, seed) = open_status(&var net, &var core, &var tree, "/f", 0x42)
+    let w = open_at(&var net, 0, &var core, &var tree, 1, "/f", 1)
+    let dir = open_at(&var net, 0, &var core, &var tree, 2, "/", 0)
+    let ba = send_begin(&var net, 0, w, 100, 0, true, 16384)
+    let a1 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var tree)
+    let t = net.call(0, Source.Desc(dir), &Request.lookup(0x201, 0), 200, Lent.text("f"),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(not net.answered(t), "an O_TRUNC Lookup waits for the running write")
+    let a2 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var tree)
+    check(count_of(&net, ba) == 16384, "the write ends whole")
+    check(net.answered(t) && net.status(t) == NsErr.Ok, "the lookup runs when it does")
+    let s = net.call(0, Source.Desc(w), &Request.fstat(), 100, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.reply(s).word(24) == 0, "and truncates the file")
+    check(net.violations == 0, "no area op outside what was lent")
+}

@@ -1,0 +1,61 @@
+// A truncate by an `O_TRUNC` open, and one by a description, arriving in the
+// middle of a write transfer are held until it ends, and then cut the file.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_write_piece, serve}
+import nscore.serve.{NsCore}
+import nsproto.{NsErr, Request}
+import tmpfs.harness.{open_status, read_at, read_is}
+import tmpfs.tree.{TmpTree}
+
+func main() {
+    truncating_open()
+    truncate_by_a_description()
+}
+
+func truncating_open() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (c, seed) = open_status(&var net, &var core, &var tree, "/f", 0x42)
+    let w = open_at(&var net, 0, &var core, &var tree, 1, "/f", 1)
+    let ba = send_begin(&var net, 0, w, 100, 0, true, 16384)
+    let a1 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var tree)
+    let t = net.call(0, Source.Ns, &Request.open(0x201, 0), 200, Lent.text("/f"), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(not net.answered(t), "an O_TRUNC open waits for the running write")
+    let a2 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var tree)
+    check(count_of(&net, ba) == 16384, "the write ends whole")
+    check(net.answered(t) && net.status(t) == NsErr.Ok, "the open runs when it does")
+    let s = net.call(0, Source.Desc(w), &Request.fstat(), 100, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.reply(s).word(24) == 0, "and truncates the file")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func truncate_by_a_description() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (c, seed) = open_status(&var net, &var core, &var tree, "/f", 0x42)
+    let w = open_at(&var net, 0, &var core, &var tree, 1, "/f", 1)
+    let t = open_at(&var net, 0, &var core, &var tree, 2, "/f", 1)
+    let ba = send_begin(&var net, 0, w, 100, 0, true, 16384)
+    let a1 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var tree)
+    let tt = net.call(0, Source.Desc(t), &Request.truncate(5000), 200, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(not net.answered(tt), "a truncate arriving mid-write waits")
+    let a2 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var tree)
+    check(count_of(&net, ba) == 16384 && net.answered(tt), "it runs when the write ends")
+    let s = net.call(0, Source.Desc(t), &Request.fstat(), 100, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.reply(s).word(24) == 5000, "the file is cut to what it said")
+    let r = read_at(&var net, &var core, &var tree, seed, 4990, 10)
+    check(read_is(&var net, r, 10, 0x41), "and leaves no hole")
+}

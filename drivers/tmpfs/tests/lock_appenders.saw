@@ -1,0 +1,87 @@
+// Appends to one file through two descriptions are each whole: an O_APPEND
+// transfer and a single-request append, from the two, and two transfers.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_write_piece, serve}
+import nscore.serve.{NsCore}
+import nsproto.{NsErr, Request}
+import tmpfs.harness.{open_status, read_at, read_is, write_at}
+import tmpfs.tree.{TmpTree}
+
+func main() {
+    two_transfers()
+    transfer_and_single_append()
+}
+
+/// Whether `[at, at + n)` of the file read through `slot` is all `b`.
+func holds(net: &var Net, core: &var NsCore, tree: &var TmpTree, slot: Int, at: Int, n: Int,
+           b: UInt8) -> Bool {
+    var done = 0
+    while done < n {
+        var chunk = n - done
+        if chunk > 4096 { chunk = 4096 }
+        let r = read_at(&var net, &var core, &var tree, slot, (at + done) as UInt64, chunk)
+        if not read_is(&var net, r, chunk, b) { return false }
+        done = done + chunk
+    }
+    true
+}
+
+func two_transfers() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (c, seed) = open_status(&var net, &var core, &var tree, "/log", 0x42)
+    check(write_at(&var net, &var core, &var tree, seed, 0, 100, 0x2E) == 100,
+          "the file holds 100 bytes")
+    let d1 = open_at(&var net, 0, &var core, &var tree, 1, "/log", 0x401)
+    let d2 = open_at(&var net, 0, &var core, &var tree, 2, "/log", 0x401)
+
+    let ba = send_begin(&var net, 0, d1, 100, 0, true, 16384)
+    let a1 = send_write_piece(&var net, 0, d1, 100, 0, 8192, 0x41)
+    let bb = send_begin(&var net, 0, d2, 200, 0, true, 16384)
+    let b1 = send_write_piece(&var net, 0, d2, 200, 0, 8192, 0x42)
+    serve(&var net, 0, &var core, &var tree)
+    check(not net.answered(bb), "the second appender waits for the first")
+    let a2 = send_write_piece(&var net, 0, d1, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var tree)
+    check(count_of(&net, ba) == 16384, "the first ends whole")
+    let b2 = send_write_piece(&var net, 0, d2, 200, 0, 8192, 0x42)
+    serve(&var net, 0, &var core, &var tree)
+    check(count_of(&net, bb) == 16384, "and the second after it")
+    check(holds(&var net, &var core, &var tree, seed, 100, 16384, 0x41),
+          "A's append is whole and contiguous")
+    check(holds(&var net, &var core, &var tree, seed, 100 + 16384, 16384, 0x42),
+          "B's follows it whole")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func transfer_and_single_append() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (c, seed) = open_status(&var net, &var core, &var tree, "/log", 0x42)
+    let d1 = open_at(&var net, 0, &var core, &var tree, 1, "/log", 0x401)
+    let d2 = open_at(&var net, 0, &var core, &var tree, 2, "/log", 0x401)
+    let ba = send_begin(&var net, 0, d1, 100, 0, true, 16384)
+    let a1 = send_write_piece(&var net, 0, d1, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var tree)
+    // A single-request append from the other description, mid-transfer.
+    let single = net.call(0, Source.Desc(d2), &Request.write(4), 200, Lent.filled(4, 0x43),
+                          Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(not net.answered(single), "a single append arriving mid-transfer is held")
+    let a2 = send_write_piece(&var net, 0, d1, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var tree)
+    check(count_of(&net, ba) == 16384 && net.answered(single), "and runs when the transfer ends")
+    check(holds(&var net, &var core, &var tree, seed, 0, 16384, 0x41),
+          "the transfer is whole at the start")
+    check(holds(&var net, &var core, &var tree, seed, 16384, 4, 0x43),
+          "and the single append follows it")
+    let s = net.call(0, Source.Desc(d1), &Request.fstat(), 100, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.reply(s).word(24) == 16388, "the file is the two together")
+    check(net.violations == 0, "no area op outside what was lent")
+}

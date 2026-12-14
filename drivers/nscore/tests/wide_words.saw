@@ -1,0 +1,55 @@
+// The words of a request that the core narrows to 32 bits: one that does not
+// fit is refused `EINVAL`, having changed nothing, and does not end the
+// server. `Open`'s flags and mode, `Lookup`'s, and `SetFlags`'s.
+
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.path.{Path}
+import nscore.harness.{check, open_at, serve}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+static WIDE: UInt64 = 0x1_0000_0000
+
+func main() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_file("/f", "x")
+    fs.add_dir("/d")
+    let dir = open_at(&var net, 0, &var core, &var fs, 1, "/", 0)
+    let file = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let made = net.conns_made
+
+    var wide_flags = Request.open(0, 0)
+    wide_flags.a = WIDE + 0x42
+    let e1 = net.call(0, Source.Ns, &wide_flags, 7, Lent.text("/f"), Lent.absent())
+    var wide_mode = Request.open(0, 0)
+    wide_mode.b = WIDE + 0x1A4
+    let e2 = net.call(0, Source.Ns, &wide_mode, 7, Lent.text("/f"), Lent.absent())
+    var wide_lookup = Request.lookup(0, 0)
+    wide_lookup.a = WIDE + 0x40
+    let e3 = net.call(0, Source.Desc(dir), &wide_lookup, 7, Lent.text("new"), Lent.absent())
+    var wide_lookup_mode = Request.lookup(0, 0)
+    wide_lookup_mode.b = WIDE
+    let e4 = net.call(0, Source.Desc(dir), &wide_lookup_mode, 7, Lent.text("f"), Lent.absent())
+    var wide_set = Request.set_flags(0)
+    wide_set.a = WIDE + 0x400
+    let e5 = net.call(0, Source.Desc(file), &wide_set, 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e1) == NsErr.EINVAL, "Open with flags past 32 bits is EINVAL")
+    check(net.status(e2) == NsErr.EINVAL, "Open with a mode past 32 bits is EINVAL")
+    check(net.status(e3) == NsErr.EINVAL, "Lookup with flags past 32 bits is EINVAL")
+    check(net.status(e4) == NsErr.EINVAL, "Lookup with a mode past 32 bits is EINVAL")
+    check(net.status(e5) == NsErr.EINVAL, "SetFlags past 32 bits is EINVAL")
+    check(net.conns_made == made && fs.find(&Path.of("/new")) < 0,
+          "and nothing was opened or made")
+    check(not core.descs.items[file].append, "and no flag was set")
+    // A word at the limit is a value.
+    var at_limit = Request.set_flags(0)
+    at_limit.a = 0xFFFFFFFF
+    let e6 = net.call(0, Source.Desc(file), &at_limit, 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e6) == NsErr.Ok, "a word of 32 bits is served")
+    check(net.violations == 0, "no area op outside what was lent")
+}

@@ -1,0 +1,322 @@
+// The tree through the core: files, directories, names, hard links, unlink
+// while open, rename, times and modes, and the bounds.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve}
+import nscore.serve.{NsCore}
+import nsproto.{FileKind, NsErr, Reply, Request}
+import tmpfs.harness.{open_status, path_op, path_op2, read_at, read_is, stat, status_of,
+                      status_of2, write_at}
+import tmpfs.tree.{BLOCKS, BLOCK_BYTES, MAX_FILE, TmpTree}
+
+static CREATE: UInt32 = 0x42
+static EXCL: UInt32 = 0xC2
+
+func main() {
+    files_and_directories()
+    names()
+    links_and_unlink_while_open()
+    renames()
+    times_and_modes()
+    readdir()
+    bounds()
+}
+
+func files_and_directories() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    check(status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/d") == NsErr.Ok,
+          "mkdir")
+    check(status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/d") == NsErr.EEXIST,
+          "mkdir of a name that is there is EEXIST")
+    check(status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/x/y") == NsErr.ENOENT,
+          "mkdir under a missing directory is ENOENT")
+    let (st, d) = open_status(&var net, &var core, &var tree, "/d/f", CREATE)
+    check(st == NsErr.Ok && d >= 0, "create a file in the directory")
+    check(write_at(&var net, &var core, &var tree, d, 0, 11, 0x61) == 11, "write")
+    let r = read_at(&var net, &var core, &var tree, d, 0, 20)
+    check(read_is(&var net, r, 11, 0x61), "reads back what was written, and no more")
+    let s = stat(&var net, &var core, &var tree, "/d/f")
+    check(s.kind == FileKind.Regular && s.size == 11 && s.nlink == 1 && (s.mode & 0xF000) == 0x8000 &&
+          (s.mode & 0xFFF) == 0x1A4, "a file's stat: kind, size, one link, regular, mode")
+    let sd = stat(&var net, &var core, &var tree, "/d")
+    check(sd.kind == FileKind.Directory && (sd.mode & 0xF000) == 0x4000 && sd.nlink == 2,
+          "a directory's stat")
+    check(status_of(&var net, &var core, &var tree, &Request.stat(0), "/d/nope") == NsErr.ENOENT,
+          "stat of a missing name is ENOENT")
+    check(status_of(&var net, &var core, &var tree, &Request.stat(0), "/d/f/x") == NsErr.ENOTDIR,
+          "a path through a file is ENOTDIR")
+    let (e1, _) = open_status(&var net, &var core, &var tree, "/d/f", EXCL)
+    check(e1 == NsErr.EEXIST, "O_CREAT|O_EXCL on a name that is there is EEXIST")
+    let (e2, _) = open_status(&var net, &var core, &var tree, "/d", 1)
+    check(e2 == NsErr.EISDIR, "a directory opened for writing is EISDIR")
+    let (e3, _) = open_status(&var net, &var core, &var tree, "/nope", 0)
+    check(e3 == NsErr.ENOENT, "an open of a missing name is ENOENT")
+    let (e4, _) = open_status(&var net, &var core, &var tree, "/d/f", 0x4000)
+    check(e4 == NsErr.ENOTDIR, "O_DIRECTORY on a file is ENOTDIR")
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0x200), "/d") == NsErr.ENOTEMPTY,
+          "rmdir of a directory with a name in it is ENOTEMPTY")
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0), "/d") == NsErr.EISDIR,
+          "unlink of a directory is EISDIR")
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0x200), "/d/f") == NsErr.ENOTDIR,
+          "rmdir of a file is ENOTDIR")
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0), "/d/f") == NsErr.Ok,
+          "unlink")
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0x200), "/d") == NsErr.Ok,
+          "rmdir of an empty directory")
+    check(status_of(&var net, &var core, &var tree, &Request.stat(0), "/d") == NsErr.ENOENT,
+          "and it is gone")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func names() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (a, da) = open_status(&var net, &var core, &var tree, "/same", CREATE)
+    let (b, db) = open_status(&var net, &var core, &var tree, "/sama", CREATE)
+    check(write_at(&var net, &var core, &var tree, da, 0, 4, 0x41) == 4, "write A")
+    check(write_at(&var net, &var core, &var tree, db, 0, 4, 0x42) == 4, "write B")
+    let r = read_at(&var net, &var core, &var tree, da, 0, 4)
+    check(read_is(&var net, r, 4, 0x41), "names of one length differing in a byte are two files")
+    // The root is a directory that can be opened and listed, not removed.
+    let (er, _) = open_status(&var net, &var core, &var tree, "/", 0)
+    check(er == NsErr.Ok, "the root opens")
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0x200), "/") == NsErr.EBUSY,
+          "the root is not removed")
+    let ee = status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/")
+    check(ee == NsErr.EEXIST, "mkdir of the root is EEXIST")
+}
+
+func links_and_unlink_while_open() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (a, d) = open_status(&var net, &var core, &var tree, "/f", CREATE)
+    check(write_at(&var net, &var core, &var tree, d, 0, 5, 0x71) == 5, "write")
+    check(status_of2(&var net, &var core, &var tree, &Request.link(), "/f", "/g") == NsErr.Ok,
+          "link")
+    let sg = stat(&var net, &var core, &var tree, "/g")
+    let sf0 = stat(&var net, &var core, &var tree, "/f")
+    check(sg.nlink == 2 && sf0.ino == sg.ino, "two names, one inode, two links")
+    check(status_of2(&var net, &var core, &var tree, &Request.link(), "/f", "/g") == NsErr.EEXIST,
+          "link to a name that is there is EEXIST")
+    check(status_of2(&var net, &var core, &var tree, &Request.link(), "/nope", "/h") == NsErr.ENOENT,
+          "link of a missing name is ENOENT")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/dir")
+    check(status_of2(&var net, &var core, &var tree, &Request.link(), "/dir", "/h") == NsErr.EPERM,
+          "link of a directory is EPERM")
+    // Removing a name leaves the other.
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0), "/f") == NsErr.Ok, "unlink")
+    check(stat(&var net, &var core, &var tree, "/g").nlink == 1, "one link left")
+    let (b, g) = open_status(&var net, &var core, &var tree, "/g", 2)
+    let r = read_at(&var net, &var core, &var tree, g, 0, 5)
+    check(read_is(&var net, r, 5, 0x71), "and the bytes are there by it")
+    // Unlink while open: the file lives until its last description closes.
+    let used = tree.blocks_free()
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0), "/g") == NsErr.Ok,
+          "unlink of the last name of an open file")
+    check(status_of(&var net, &var core, &var tree, &Request.stat(0), "/g") == NsErr.ENOENT,
+          "the name is gone")
+    check(tree.blocks_free() == used, "its blocks are not freed while it is open")
+    let r2 = read_at(&var net, &var core, &var tree, g, 0, 5)
+    check(read_is(&var net, r2, 5, 0x71), "and it reads")
+    check(write_at(&var net, &var core, &var tree, g, 5, 3, 0x72) == 3, "and writes")
+    let before = tree.inodes_free()
+    core.desc_closed(&var net, &var tree, d)
+    check(tree.blocks_free() == used, "a description closed while another holds the file frees nothing")
+    core.desc_closed(&var net, &var tree, g)
+    check(tree.blocks_free() == used + 1 && tree.inodes_free() == before + 1,
+          "the last close frees it")
+    // A file unlinked with no description is freed at once.
+    let (c, h) = open_status(&var net, &var core, &var tree, "/h", CREATE)
+    check(write_at(&var net, &var core, &var tree, h, 0, 1, 1) == 1, "write")
+    core.desc_closed(&var net, &var tree, h)
+    let free = tree.blocks_free()
+    status_of(&var net, &var core, &var tree, &Request.unlink(0), "/h")
+    check(tree.blocks_free() == free + 1, "freed at once when no description holds it")
+}
+
+func renames() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a/b")
+    let (x, f) = open_status(&var net, &var core, &var tree, "/a/f", CREATE)
+    write_at(&var net, &var core, &var tree, f, 0, 3, 0x66)
+    let (y, g) = open_status(&var net, &var core, &var tree, "/g", CREATE)
+    write_at(&var net, &var core, &var tree, g, 0, 3, 0x67)
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/a/f", "/a/b/h") == NsErr.Ok,
+          "rename into another directory")
+    let gone = status_of(&var net, &var core, &var tree, &Request.stat(0), "/a/f")
+    let moved = stat(&var net, &var core, &var tree, "/a/b/h")
+    check(gone == NsErr.ENOENT && moved.size == 3, "the name moved, not the bytes")
+    let r = read_at(&var net, &var core, &var tree, f, 0, 3)
+    check(read_is(&var net, r, 3, 0x66), "an open description follows the file")
+    // Over a file: the old file is gone.
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/a/b/h", "/g") == NsErr.Ok,
+          "rename over a file")
+    let r2 = read_at(&var net, &var core, &var tree, g, 0, 3)
+    check(read_is(&var net, r2, 3, 0x67), "the replaced file lives while it is open")
+    let (z, again) = open_status(&var net, &var core, &var tree, "/g", 0)
+    let r3 = read_at(&var net, &var core, &var tree, again, 0, 3)
+    check(read_is(&var net, r3, 3, 0x66), "and the name holds the moved one")
+    // Directories.
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/a", "/a/b/c") == NsErr.EINVAL,
+          "a directory is not moved below itself")
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/a", "/g") == NsErr.ENOTDIR,
+          "a directory over a file is ENOTDIR")
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/g", "/a") == NsErr.EISDIR,
+          "a file over a directory is EISDIR")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/e")
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/e", "/a") == NsErr.ENOTEMPTY,
+          "a directory over one with a name in it is ENOTEMPTY")
+    let mv = status_of2(&var net, &var core, &var tree, &Request.rename(), "/e", "/a2")
+    let a2 = stat(&var net, &var core, &var tree, "/a2")
+    check(mv == NsErr.Ok && a2.kind == FileKind.Directory, "a directory moves")
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/nope", "/x") == NsErr.ENOENT,
+          "rename of a missing name is ENOENT")
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/g", "/g") == NsErr.Ok,
+          "rename of a name to itself does nothing")
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/g", "/nodir/x") == NsErr.ENOENT,
+          "into a missing directory is ENOENT")
+}
+
+func times_and_modes() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    tree.set_now(1000, 5)
+    let (a, d) = open_status(&var net, &var core, &var tree, "/f", CREATE)
+    var s = stat(&var net, &var core, &var tree, "/f")
+    check(s.mtime_sec == 1000 && s.mtime_nsec == 5 && s.ctime_sec == 1000 && s.atime_sec == 1000,
+          "a new file carries the time it was made")
+    tree.set_now(2000, 6)
+    write_at(&var net, &var core, &var tree, d, 0, 4, 1)
+    s = stat(&var net, &var core, &var tree, "/f")
+    check(s.mtime_sec == 2000 && s.mtime_nsec == 6 && s.ctime_sec == 2000 && s.atime_sec == 1000,
+          "a write moves mtime and ctime")
+    check(stat(&var net, &var core, &var tree, "/").mtime_sec == 1000, "and the directory's mtime moved at the create")
+    tree.set_now(3000, 7)
+    let u = status_of(&var net, &var core, &var tree, &Request.utimens(11, 12, 13, 14), "/f")
+    s = stat(&var net, &var core, &var tree, "/f")
+    check(u == NsErr.Ok && s.atime_sec == 11 && s.atime_nsec == 12 && s.mtime_sec == 13 &&
+          s.mtime_nsec == 14 && s.ctime_sec == 3000, "utimens sets both and moves ctime")
+    let omit = status_of(&var net, &var core, &var tree,
+                         &Request.utimens(99, 0x3FFFFFFE, 0, 0x3FFFFFFF), "/f")
+    s = stat(&var net, &var core, &var tree, "/f")
+    check(omit == NsErr.Ok && s.atime_sec == 11 && s.mtime_sec == 3000 && s.mtime_nsec == 7,
+          "UTIME_OMIT leaves a time and UTIME_NOW takes now")
+    check(status_of(&var net, &var core, &var tree, &Request.utimens(0, 2000000000, 0, 0), "/f") ==
+          NsErr.EINVAL, "a nanosecond count past a second is EINVAL")
+    let cm = status_of(&var net, &var core, &var tree, &Request.chmod(0x1FF), "/f")
+    let cs = stat(&var net, &var core, &var tree, "/f")
+    check(cm == NsErr.Ok && (cs.mode & 0xFFF) == 0x1FF, "chmod")
+    check(status_of(&var net, &var core, &var tree, &Request.access(1), "/f") == NsErr.Ok,
+          "execute access to a file with execute bits")
+    status_of(&var net, &var core, &var tree, &Request.chmod(0x180), "/f")
+    check(status_of(&var net, &var core, &var tree, &Request.access(1), "/f") == NsErr.EACCES,
+          "and without them EACCES")
+    check(status_of(&var net, &var core, &var tree, &Request.access(4), "/f") == NsErr.Ok,
+          "read access is not refused to the only user")
+    check(status_of(&var net, &var core, &var tree, &Request.access(0), "/nope") == NsErr.ENOENT,
+          "access of a missing name is ENOENT")
+    let sf = path_op(&var net, &var core, &var tree, &Request.statfs(), "/")
+    let counts = try! Reply.statfs_of(&net.reply(sf))
+    check(counts.block_size == 4096 && counts.blocks == (BLOCKS as UInt64) &&
+          counts.blocks_free == ((BLOCKS - 1) as UInt64) && counts.files_free > 0, "statfs")
+}
+
+func readdir() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/d")
+    open_status(&var net, &var core, &var tree, "/d/aa", CREATE)
+    open_status(&var net, &var core, &var tree, "/d/b", CREATE)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/d/ccc")
+    open_status(&var net, &var core, &var tree, "/other", CREATE)
+    let (a, d) = open_status(&var net, &var core, &var tree, "/d", 0)
+    let r1 = net.call(0, Source.Desc(d), &Request.readdir(0, 64), 9, Lent.sink(64), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    let dr = try! Reply.readdir_of(&net.reply(r1))
+    check(dr.count == 4 + 3 + 5, "the three entries of /d and no other")
+    check(net.byte(r1, 0, 0) == 1 && net.byte(r1, 0, 1) == 2 && net.byte(r1, 0, 2) == 0x61 &&
+          net.byte(r1, 0, 4) == 1 && net.byte(r1, 0, 5) == 1 && net.byte(r1, 0, 7) == 2 &&
+          net.byte(r1, 0, 8) == 3, "kind, length, name, in the order made")
+    // A buffer that holds two of them: the cookie resumes at the third, and
+    // removing a name between two calls moves nothing.
+    let r2 = net.call(0, Source.Desc(d), &Request.readdir(0, 7), 9, Lent.sink(7), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    let d2 = try! Reply.readdir_of(&net.reply(r2))
+    check(d2.count == 7, "two entries fit")
+    status_of(&var net, &var core, &var tree, &Request.unlink(0), "/d/aa")
+    let r3 = net.call(0, Source.Desc(d), &Request.readdir(d2.next, 64), 9, Lent.sink(64),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    let d3 = try! Reply.readdir_of(&net.reply(r3))
+    check(d3.count == 5 && net.byte(r3, 0, 2) == 0x63, "the cookie resumes after the last one, and a removal moves nothing")
+    let r4 = net.call(0, Source.Desc(d), &Request.readdir(d3.next, 64), 9, Lent.sink(64),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check((try! Reply.readdir_of(&net.reply(r4))).count == 0, "and then there is no more")
+    let r5 = net.call(0, Source.Desc(d), &Request.readdir(0, 2), 9, Lent.sink(2), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.status(r5) == NsErr.EINVAL, "a buffer too small for one entry is EINVAL")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func bounds() {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (a, d) = open_status(&var net, &var core, &var tree, "/f", CREATE)
+    // A hole reads zeros, and a lengthening truncate exposes zeros.
+    check(write_at(&var net, &var core, &var tree, d, 10000, 4, 0x55) == 4, "write past the end")
+    let free = tree.blocks_free()
+    check(free == BLOCKS - 1, "only the block written is taken")
+    let h = read_at(&var net, &var core, &var tree, d, 5000, 4)
+    check(read_is(&var net, h, 4, 0), "a hole reads zeros")
+    let t = net.call(0, Source.Desc(d), &Request.truncate(100), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(tree.blocks_free() == BLOCKS, "a shorter file frees its blocks")
+    let t2 = net.call(0, Source.Desc(d), &Request.truncate(10000), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    let z = read_at(&var net, &var core, &var tree, d, 0, 100)
+    check(read_is(&var net, z, 100, 0), "and what a later lengthening exposes is zeros")
+    // The one file's limit.
+    let big = net.call(0, Source.Desc(d), &Request.truncate((MAX_FILE + 1) as UInt64), 7,
+                       Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.status(big) == NsErr.EFBIG, "a size past the file limit is EFBIG")
+    check(write_at(&var net, &var core, &var tree, d, MAX_FILE as UInt64, 1, 1) == 0,
+          "a write past it takes nothing")
+    // The pool: a file takes every block there is, the last write is short,
+    // and the next answers nothing.
+    let (s1, w1) = open_status(&var net, &var core, &var tree, "/p1", CREATE)
+    var at1: UInt64 = 0
+    while at1 < 524288 {
+        let wrote = write_at(&var net, &var core, &var tree, w1, at1, 4096, 0x33)
+        at1 = at1 + wrote
+    }
+    let (s2, w) = open_status(&var net, &var core, &var tree, "/p", CREATE)
+    var at: UInt64 = 0
+    while tree.blocks_free() > 0 {
+        let wrote = write_at(&var net, &var core, &var tree, w, at, 4096, 0x33)
+        check(wrote == 4096, "a block of room takes the whole write")
+        at = at + 4096
+    }
+    check(write_at(&var net, &var core, &var tree, w, at, 4096, 0x33) == 0,
+          "a write with no block left is taken as ENOSPC")
+    let e = net.call(0, Source.Desc(w), &Request.write_at(4096, at), 7, Lent.filled(4096, 1),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.status(e) == NsErr.ENOSPC, "its status is ENOSPC")
+    status_of(&var net, &var core, &var tree, &Request.unlink(0), "/p")
+    core.desc_closed(&var net, &var tree, w)
+    check(tree.blocks_free() > 0, "and removing the file gives the room back")
+    check(net.violations == 0, "no area op outside what was lent")
+}

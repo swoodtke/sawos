@@ -165,10 +165,15 @@ drivers/           # userspace device drivers and the protocol packages their
                    # bytes, read through a `Bytes` trait, and the tree of
                    # files it makes as an `NsTree`, every change `EROFS`),
                    # and svc-imagefs/ the process around it, which maps the
-                   # archive and mounts into its host; svc-devfs/ is devfs
-                   # (`null`, `zero`, `urandom`, an empty `term` for ttyd's
-                   # mount, and the `console` and `tty` aliases nscore
-                   # forwards to `/term/0` with the path inline);
+                   # archive and mounts into its host; tmpfs/ is tmpfs's
+                   # hosted tree (`NsTree` over fixed inode, name and block
+                   # tables, the write generation its images are kept by)
+                   # and svc-tmpfs/ the process around it, mounted at
+                   # `/tmp`, which builds each executable's `Memory` in its
+                   # own pool and stamps changes from its clock; svc-devfs/
+                   # is devfs (`null`, `zero`, `urandom`, an empty `term`
+                   # for ttyd's mount, and the `console` and `tty` aliases
+                   # nscore forwards to `/term/0` with the path inline);
                    # svc-radio-esp32s3/ is the
                    # ESP32-S3's radio as far as its link: Espressif's Wi-Fi,
                    # PHY, coexistence and BLE archives linked windowed behind
@@ -364,7 +369,8 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/sockproto/`, `drivers/netstack/`, `drivers/netserve/`,
 `drivers/virtio/`, `drivers/openeth/`, `drivers/nsproto/`,
 `drivers/nscore/`, `drivers/procproto/`, `drivers/procserve/`,
-`drivers/pipeserve/`, `drivers/imagefs/`, `tools/vendor/`, `posix/rt/`,
+`drivers/pipeserve/`, `drivers/imagefs/`, `drivers/tmpfs/`, `tools/vendor/`,
+`posix/rt/`,
 `tools/netpeer/` and `rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A hosted package

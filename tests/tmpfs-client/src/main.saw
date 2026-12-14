@@ -1,0 +1,490 @@
+//! A client of tmpfs through `namespaced`. It makes path ops on its namespace
+//! connection and works the descriptions they open the way the POSIX backend
+//! will: a path is a `Read` area, a file's bytes an area of the direction,
+//! and a transfer longer than one request a `Begin` and its pieces. A step
+//! that does not come out as expected is a `FAILED` line and exit 1.
+//!
+//! Every wait is a call a server answers for something this program did;
+//! nothing here reads the clock.
+
+import sos.{MapAccess, Memory, PipeAreas, PipeHandles, PipeInlet, PipeMsg, SosStatus,
+            PIPE_BODY_BYTES}
+import nsproto
+import nsproto.{AREA_BYTES, FileKind, Frame, NsStat, NsStatfs, Reply, Request}
+import sosmain
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+static TAG_NS: UInt = 2
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+/// The statuses a reply carries, as the wire numbers them, and the one a call
+/// that never got an answer reports.
+static OK: Int = 0
+static ENOENT: Int = 2
+static EEXIST: Int = 17
+static EXDEV: Int = 18
+static EACCES: Int = 13
+static ETXTBSY: Int = 26
+static NO_ANSWER: Int = 255
+
+static O_RDWR: UInt32 = 2
+static O_WRONLY: UInt32 = 1
+static O_CREAT: UInt32 = 0x40
+static O_TRUNC: UInt32 = 0x200
+static O_APPEND: UInt32 = 0x400
+static O_EXEC: UInt32 = 0x200000
+
+static PATH_BYTES: Int = 256
+static BUF_BYTES: Int = 20480
+
+/// The paths a call lends, and the bytes a write lends and a read has written.
+unsafe static var PATH0: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+unsafe static var PATH1: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+unsafe static var OUT: [UInt8; BUF_BYTES] = [0; BUF_BYTES]
+unsafe static var IN: [UInt8; BUF_BYTES] = [0; BUF_BYTES]
+
+unsafe static var FAILS: Int = 0
+
+func say(ok: Bool, what: String) unsafe {
+    if ok {
+        print("SOS tmpfsclient: {}", what)
+    } else {
+        FAILS = FAILS + 1
+        print("SOS tmpfsclient: FAILED: {}", what)
+    }
+}
+
+func put_text(buf: &var [UInt8; PATH_BYTES], text: String) -> Int {
+    var i = 0
+    while i < text.len() && i < PATH_BYTES {
+        buf[i] = text.byte_at(i)
+        i = i + 1
+    }
+    i
+}
+
+func status_of(r: &Result<PipeMsg, SosStatus>) -> Int {
+    match r {
+        case Ok(msg) -> msg.bytes[0] as Int,
+        case Err(_) -> NO_ANSWER,
+    }
+}
+
+/// A path op on `ns` with the path in area 0.
+func path_op(ns: &PipeInlet, req: &Request, path: String) unsafe -> Int {
+    let n = put_text(&var PATH0, path)
+    let f = req.encode()
+    let r = ns.send_reading(&f.bytes, f.len, &PATH0[0..n])
+    status_of(&r)
+}
+
+/// A path op on `ns` with two paths, in areas 0 and 1.
+func two_paths(ns: &PipeInlet, req: &Request, a: String, b: String) unsafe -> Int {
+    let n0 = put_text(&var PATH0, a)
+    let n1 = put_text(&var PATH1, b)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n0 as UInt)
+    areas.lend_read(1, ((&var PATH1) as UnsafePointer<UInt>) as UInt, n1 as UInt)
+    var none = PipeHandles.none()
+    let f = req.encode()
+    let r = ns.send_areas(&f.bytes, f.len, &var none, &areas)
+    status_of(&r)
+}
+
+func mkdir(ns: &PipeInlet, path: String) unsafe -> Int {
+    path_op(&ns, &Request.mkdir(0x1ED), path)
+}
+
+func stat(ns: &PipeInlet, path: String) unsafe -> NsStat? {
+    let n = put_text(&var PATH0, path)
+    let f = Request.stat(0).encode()
+    let msg = try ns.send_reading(&f.bytes, f.len, &PATH0[0..n]) catch { return None }
+    let fr = Frame(len: msg.len, bytes: msg.bytes)
+    let s = try Reply.stat_of(&fr) catch { return None }
+    s
+}
+
+/// An open description: its status, and its connection.
+struct Opened {
+    status: Int,
+    conn: PipeInlet?,
+}
+
+extension Opened: NoCopy {}
+
+func open(ns: &PipeInlet, path: String, flags: UInt32) unsafe -> Opened {
+    let n = put_text(&var PATH0, path)
+    let f = Request.open(flags, 0x1A4).encode()
+    var msg = try ns.send_reading(&f.bytes, f.len, &PATH0[0..n]) catch {
+        return Opened(status: NO_ANSWER, conn: None)
+    }
+    let status = msg.bytes[0] as Int
+    var conn: PipeInlet? = None
+    if status == OK {
+        if let h = msg.handles[0].take() {
+            match h {
+                case Inlet(i) -> { conn = move i },
+                case _ -> {},
+            }
+        }
+    }
+    Opened(status: status, conn: move conn)
+}
+
+/// Opens `path` and answers its connection, or `None`.
+func opened(ns: &PipeInlet, path: String, flags: UInt32) unsafe -> PipeInlet? {
+    var o = open(&ns, path, flags)
+    o.conn.take()
+}
+
+/// Fills `OUT[from ..< from + n]` with `b`, and `OUT[i]` with `b + i % 7`
+/// when `pattern`.
+func fill_out(from: Int, n: Int, b: UInt8, pattern: Bool) unsafe {
+    var i = 0
+    while i < n {
+        if pattern {
+            OUT[from + i] = b &+ (((from + i) % 7) as UInt8)
+        } else {
+            OUT[from + i] = b
+        }
+        i = i + 1
+    }
+}
+
+/// A `Write` of `n` bytes of `OUT` from `from` at `offset` on `conn`: the
+/// count, or -1.
+func write_at(conn: &PipeInlet, offset: UInt64, from: Int, n: Int) unsafe -> Int {
+    let f = Request.write_at(n as UInt32, offset).encode()
+    let msg = try conn.send_reading(&f.bytes, f.len, &OUT[from..from + n]) catch { return -1 }
+    if msg.bytes[0] != 0 { return -1 }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+/// A `Write` at the description's own offset (or its end, on an append one).
+func write_here(conn: &PipeInlet, n: Int) unsafe -> Int {
+    let f = Request.write(n as UInt32).encode()
+    let msg = try conn.send_reading(&f.bytes, f.len, &OUT[0..n]) catch { return -1 }
+    if msg.bytes[0] != 0 { return -1 }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+/// A `Read` of up to `n` bytes at `offset` into `IN`: the count, or -1.
+func read_at(conn: &PipeInlet, offset: UInt64, n: Int) unsafe -> Int {
+    let f = Request.read_at(n as UInt32, offset).encode()
+    let msg = try conn.send_writing(&f.bytes, f.len, &var IN[0..n]) catch { return -1 }
+    if msg.bytes[0] != 0 { return -1 }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+/// Whether `IN[from ..< from + n]` is `b`, or `b + i % 7` when `pattern`.
+func in_is(from: Int, n: Int, b: UInt8, pattern: Bool) unsafe -> Bool {
+    var i = 0
+    while i < n {
+        var want = b
+        if pattern { want = b &+ (((from + i) % 7) as UInt8) }
+        if IN[from + i] != want { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// A `Lookup` of `name` on the directory `dir`: the status.
+func lookup(dir: &PipeInlet, name: String) unsafe -> Int {
+    let n = put_text(&var PATH0, name)
+    let f = Request.lookup(0, 0).encode()
+    let r = dir.send_reading(&f.bytes, f.len, &PATH0[0..n])
+    status_of(&r)
+}
+
+func size_of(conn: &PipeInlet) unsafe -> Int {
+    let f = Request.fstat().encode()
+    let msg = try conn.send(&f.bytes, f.len) catch { return -1 }
+    let fr = Frame(len: msg.len, bytes: msg.bytes)
+    let s = try Reply.stat_of(&fr) catch { return -1 }
+    s.size as Int
+}
+
+/// A write transfer of `total` bytes of `OUT` as a `Begin` and pieces of
+/// 8 KiB, answering what the `Begin` counted, or -1.
+func write_transfer(conn: &PipeInlet, total: Int) unsafe -> Int {
+    let begin = Request.begin(true, total as UInt64, 0).encode()
+    let claim = try conn.post(&begin.bytes, begin.len) catch { return -1 }
+    var at = 0
+    while at < total {
+        var n = total - at
+        if n > 8192 { n = 8192 }
+        let f = Request.write_piece(n as UInt32, 0).encode()
+        let r = conn.send_reading(&f.bytes, f.len, &OUT[at..at + n])
+        if status_of(&r) != OK { return -1 }
+        at = at + n
+    }
+    let c = move claim
+    match (move c).resolve() {
+        case Ok(msg) -> {
+            if msg.bytes[0] != 0 { return -1 }
+            return Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+        },
+        case Err(_) -> { return -1 },
+    }
+}
+
+/// A read transfer of `total` bytes from the start into `IN`, the same way: a
+/// `pread`, whose `Begin` names its start.
+func read_transfer(conn: &PipeInlet, total: Int) unsafe -> Int {
+    let begin = Request.begin_at(false, total as UInt64, 0, 0).encode()
+    let claim = try conn.post(&begin.bytes, begin.len) catch { return -1 }
+    var at = 0
+    while at < total {
+        var n = total - at
+        if n > 8192 { n = 8192 }
+        let f = Request.read_piece(n as UInt32, 0).encode()
+        let r = conn.send_writing(&f.bytes, f.len, &var IN[at..at + n])
+        if status_of(&r) != OK { return -1 }
+        at = at + n
+    }
+    let c = move claim
+    match (move c).resolve() {
+        case Ok(msg) -> {
+            if msg.bytes[0] != 0 { return -1 }
+            return Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+        },
+        case Err(_) -> { return -1 },
+    }
+}
+
+/// An `Image` on `conn`: its status, and the Memory it carried.
+struct Imaged {
+    status: Int,
+    memory: Memory?,
+}
+
+extension Imaged: NoCopy {}
+
+func image(conn: &PipeInlet) unsafe -> Imaged {
+    let f = Request.image().encode()
+    var msg = try conn.send(&f.bytes, f.len) catch { return Imaged(status: NO_ANSWER, memory: None) }
+    var memory: Memory? = None
+    if let h = msg.handles[0].take() {
+        match h {
+            case Memory(m) -> { memory = move m },
+            case _ -> {},
+        }
+    }
+    Imaged(status: msg.bytes[0] as Int, memory: move memory)
+}
+
+/// Whether the first `n` bytes `memory` maps are all `b`.
+func memory_is(memory: &Memory, n: Int, b: UInt8) unsafe -> Bool {
+    let view = try sosmain.context().process().map(memory: &memory, access: MapAccess.Read) catch {
+        return false
+    }
+    let at = try view.base() catch { return false }
+    var ok = true
+    var i = 0
+    while i < n {
+        if UnsafeMemory<UInt8, Normal>(at + (i as UInt)).read() != b { ok = false }
+        i = i + 1
+    }
+    let _ = view.unmap()
+    ok
+}
+
+/// Whether `Image` of `conn` answers a Memory of `n` bytes all `b`.
+func image_is(conn: &PipeInlet, n: Int, b: UInt8) unsafe -> Bool {
+    var im = image(&conn)
+    guard let m = im.memory.take() else { return false }
+    im.status == OK && memory_is(&m, n, b)
+}
+
+// =============================================================================
+// The scenario
+// =============================================================================
+
+func scenario(ns: &PipeInlet) unsafe {
+    // Files.
+    guard let a = opened(&ns, "/tmp/a", O_CREAT | O_RDWR) else {
+        say(false, "a file is made in /tmp")
+        return
+    }
+    fill_out(0, 100, 0x41, false)
+    say(write_at(&a, 0, 0, 100) == 100 && read_at(&a, 0, 200) == 100 && in_is(0, 100, 0x41, false),
+        "a file made in /tmp reads back the 100 bytes written, and no more")
+    let ino_ok = stat(&ns, "/tmp/a")
+    say(ino_ok.is_some() && ino_ok!.size == 100 && ino_ok!.kind == FileKind.Regular &&
+        stat(&ns, "/a").is_none() && stat(&ns, "/id").is_some(),
+        "/tmp/a is tmpfs's and /a is not; /id is the root's")
+
+    // Names.
+    say(mkdir(&ns, "/tmp/d") == OK && mkdir(&ns, "/tmp/d") == EEXIST,
+        "mkdir, and again EEXIST")
+    let x = opened(&ns, "/tmp/d/x", O_CREAT | O_RDWR)
+    let yy = opened(&ns, "/tmp/d/yy", O_CREAT | O_RDWR)
+    guard let dir = opened(&ns, "/tmp/d", 0) else {
+        say(false, "a directory opens")
+        return
+    }
+    say(readdir_two_areas(&dir), "readdir fills two areas as one buffer: an entry across their boundary")
+    say(lookup(&dir, "x") == OK && lookup(&dir, "nope") == ENOENT,
+        "Lookup on a directory opens a name in it, and ENOENT for one not there")
+    say(two_paths(&ns, &Request.rename(), "/tmp/a", "/tmp/b") == OK && stat(&ns, "/tmp/a").is_none() &&
+        stat(&ns, "/tmp/b").is_some() && read_at(&a, 0, 100) == 100,
+        "rename within /tmp, and the open description follows the file")
+    say(two_paths(&ns, &Request.rename(), "/tmp/b", "/moved") == EXDEV &&
+        two_paths(&ns, &Request.link(), "/tmp/b", "/moved") == EXDEV,
+        "rename and link across mounts are EXDEV")
+    say(two_paths(&ns, &Request.link(), "/tmp/b", "/tmp/l") == OK && stat(&ns, "/tmp/l")!.nlink == 2,
+        "a hard link is a second name for the file")
+    say(path_op(&ns, &Request.unlink(0), "/tmp/b") == OK &&
+        path_op(&ns, &Request.unlink(0), "/tmp/l") == OK && stat(&ns, "/tmp/l").is_none(),
+        "both names are removed")
+    say(read_at(&a, 0, 100) == 100 && in_is(0, 100, 0x41, false) && write_at(&a, 100, 0, 10) == 10 &&
+        size_of(&a) == 110, "and the file, held open, is read and written on")
+
+    // O_TRUNC and O_APPEND.
+    let t = opened(&ns, "/tmp/t", O_CREAT | O_RDWR)
+    fill_out(0, 50, 0x42, false)
+    say(t.is_some() && write_at(&t!, 0, 0, 50) == 50, "a file of 50 bytes")
+    guard let tt = opened(&ns, "/tmp/t", O_RDWR | O_TRUNC) else {
+        say(false, "an O_TRUNC open")
+        return
+    }
+    say(size_of(&tt) == 0 && size_of(&t!) == 0, "an O_TRUNC open empties it")
+    let ap = opened(&ns, "/tmp/log", O_CREAT | O_WRONLY | O_APPEND)
+    let pl = opened(&ns, "/tmp/log", O_RDWR)
+    fill_out(0, 2, 0x61, false)
+    let first = write_here(&ap!, 2)
+    fill_out(0, 3, 0x58, false)
+    let mid = write_here(&pl!, 3)
+    fill_out(0, 2, 0x63, false)
+    let last = write_here(&ap!, 2)
+    say(first == 2 && mid == 3 && last == 2 && size_of(&pl!) == 5 && read_at(&pl!, 0, 8) == 5 &&
+        IN[0] == 0x58 && IN[2] == 0x58 && IN[3] == 0x63 && IN[4] == 0x63,
+        "an O_APPEND write lands at the end, wherever the other description wrote")
+
+    // A transfer.
+    guard let big = opened(&ns, "/tmp/big", O_CREAT | O_RDWR) else {
+        say(false, "a file for a transfer")
+        return
+    }
+    fill_out(0, 20000, 0x30, true)
+    say(write_transfer(&big, 20000) == 20000 && size_of(&big) == 20000,
+        "a write of 20000 bytes is a Begin and three pieces, and counts them all")
+    say(read_transfer(&big, 20000) == 20000 && in_is(0, 20000, 0x30, true),
+        "and reads back as one transfer, byte for byte")
+
+    // Two areas each way.
+    fill_out(0, 8192, 0x50, true)
+    say(write_at(&big, 0, 0, 8192) == 8192 && read_at(&big, 0, 8192) == 8192 &&
+        in_is(0, 8192, 0x50, true), "8 KiB moves in two areas each way")
+
+    // Images.
+    guard let prog = opened(&ns, "/tmp/prog", O_CREAT | O_RDWR) else {
+        say(false, "a program is made")
+        return
+    }
+    fill_out(0, 64, 0x41, false)
+    say(write_at(&prog, 0, 0, 64) == 64, "a program of 64 bytes")
+    let nx = opened(&ns, "/tmp/prog", O_EXEC)
+    say(nx.is_some() && image(&nx!).status == EACCES,
+        "Image of a mode-644 file is EACCES, through an open to execute")
+    say(path_op(&ns, &Request.chmod(0x1ED), "/tmp/prog") == OK, "chmod 755")
+    let plain = opened(&ns, "/tmp/prog", 0)
+    say(plain.is_some() && image(&plain!).status == EACCES,
+        "Image through a description not opened to execute is EACCES")
+    guard let ex = opened(&ns, "/tmp/prog", O_EXEC) else {
+        say(false, "an open to execute")
+        return
+    }
+    say(image_is(&ex, 64, 0x41), "Image answers a Memory holding the program")
+    // Rewritten, the times put back: the new bytes are the image.
+    fill_out(0, 64, 0x42, false)
+    say(write_at(&prog, 0, 0, 64) == 64 &&
+        path_op(&ns, &Request.utimens(1, 0, 1, 0), "/tmp/prog") == OK &&
+        image_is(&ex, 64, 0x42), "rewritten with its times put back, Image holds the new bytes")
+    // A write running: ETXTBSY, answered at once. The first piece's answer
+    // says the `Begin` was admitted, so the `Image` that follows finds the
+    // write running and no clock is asked.
+    let begin = Request.begin(true, 16384, 0).encode()
+    let claim = try prog.post(&begin.bytes, begin.len) catch {
+        say(false, "a write transfer begins")
+        return
+    }
+    fill_out(0, 16384, 0x43, false)
+    var ended = true
+    let piece1 = Request.write_piece(8192, 0).encode()
+    let r1 = prog.send_reading(&piece1.bytes, piece1.len, &OUT[0..8192])
+    if status_of(&r1) != OK { ended = false }
+    say(image(&ex).status == ETXTBSY, "Image while a write transfer runs is ETXTBSY")
+    let piece2 = Request.write_piece(8192, 0).encode()
+    let r2 = prog.send_reading(&piece2.bytes, piece2.len, &OUT[8192..16384])
+    if status_of(&r2) != OK { ended = false }
+    let c = move claim
+    match (move c).resolve() {
+        case Ok(msg) -> {
+            ended = ended && msg.bytes[0] == 0 &&
+                    Frame(len: msg.len, bytes: msg.bytes).word(8) == 16384
+        },
+        case Err(_) -> { ended = false },
+    }
+    say(ended && image_is(&ex, 64, 0x43), "and served again once it ends, with what it wrote")
+
+    // Statfs.
+    let n = put_text(&var PATH0, "/tmp")
+    let sf = Request.statfs().encode()
+    let r = ns.send_reading(&sf.bytes, sf.len, &PATH0[0..n])
+    var counted = false
+    match r {
+        case Ok(msg) -> {
+            let fr = Frame(len: msg.len, bytes: msg.bytes)
+            match Reply.statfs_of(&fr) {
+                case Ok(cnt) -> {
+                    counted = cnt.block_size == 4096 && cnt.blocks > 0 && cnt.blocks_free < cnt.blocks
+                },
+                case Err(_) -> {},
+            }
+        },
+        case Err(_) -> {},
+    }
+    say(counted, "statfs counts the blocks and the room left")
+    say(stat(&ns, "/id").is_some() && stat(&ns, "/nope").is_none(),
+        "the root namespace still answers")
+}
+
+/// Lists `/tmp/d` into two areas, 4 and 60 bytes, whose entries are `x` and
+/// `yy`: kind, length, name, so seven bytes with the second entry across the
+/// boundary.
+func readdir_two_areas(dir: &PipeInlet) unsafe -> Bool {
+    var areas = PipeAreas.none()
+    areas.lend_write(0, ((&var IN) as UnsafePointer<UInt>) as UInt, 4)
+    areas.lend_write(1, (((&var IN) as UnsafePointer<UInt>) as UInt) + 4, 60)
+    var none = PipeHandles.none()
+    let f = Request.readdir(0, 64).encode()
+    let msg = try dir.send_areas(&f.bytes, f.len, &var none, &areas) catch { return false }
+    if msg.bytes[0] != 0 { return false }
+    let fr = Frame(len: msg.len, bytes: msg.bytes)
+    let d = try Reply.readdir_of(&fr) catch { return false }
+    d.count == 7 && IN[0] == 1 && IN[1] == 1 && IN[2] == 0x78 && IN[3] == 1 && IN[4] == 2 &&
+        IN[5] == 0x79 && IN[6] == 0x79
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var rec = set.take(TAG_NS) else {
+        print("SOS tmpfsclient: FAILED: no namespace connection")
+        return EXIT_FAILED
+    }
+    guard let ns = rec.take_inlet() else {
+        print("SOS tmpfsclient: FAILED: no namespace connection")
+        return EXIT_FAILED
+    }
+    unsafe_run(&ns)
+    if unsafe_fails() == 0 { return EXIT_OK }
+    EXIT_FAILED
+}
+
+func unsafe_fails() unsafe -> Int { FAILS }
+
+func unsafe_run(ns: &PipeInlet) unsafe { scenario(&ns) }
