@@ -4600,6 +4600,12 @@ func memory_op_decoded(op: MemoryOp, obj: &MemoryObject, arg0: UInt, arg1: UInt,
                 if pl.base != end || pl.len < len {
                     return op_status(SosStatus.NoMemory)
                 }
+            }
+            // The frontier's bytes hold whatever they held, so they are
+            // cleared as an allocation's are, before the frontier moves, so
+            // the points inside the clear see a pool that has not changed.
+            zero_allocation(end, len)
+            borrow var pl = memories().at(pool) {
                 pl.base = pl.base + len
                 pl.len = pl.len - len
                 pl.out_bytes = pl.out_bytes + len
@@ -4741,6 +4747,30 @@ func pool_granularity(p: ProcessIndex, slot: MemoryIndex, word: UInt) -> UInt {
     word
 }
 
+/// Clear the `len` bytes at physical address `at` that an allocation is about
+/// to own.
+///
+/// Every byte an allocation takes is cleared, whether or not any process held
+/// it before: a pool's bytes may hold what a process of an earlier boot left
+/// when the board's reset kept its RAM, or what the image put there. Bytes the
+/// board cannot give a process (flash an image is used from) are never written
+/// by one and are not touched.
+///
+/// The clearing is at the cut, not where a range comes home: a return can be
+/// reached from the interrupt path and the teardown sweeps, which cannot take
+/// preemption points, and a clear there would hold interrupts off for the
+/// allocation's whole length. Here every `long_zero` stride is a point, and
+/// nothing else can reach the bytes meanwhile (the cut has taken them off the
+/// pool, or `Extend` has found them on the frontier, and the kernel lock is
+/// held). The write goes through the kernel's own view of the bytes, as every
+/// kernel access to pool memory does.
+func zero_allocation(at: UInt, len: UInt) unsafe {
+    if not hal.map_source_ok(at, at + len) {
+        return
+    }
+    long_zero(hal.phys_to_virt(at), len)
+}
+
 /// The Pool object's ops (spec §2.5).
 func pool_op(e: &Entry, raw_op: UInt, obj: &PoolObject, arg0: UInt, arg1: UInt,
              arg2: UInt) -> SyscallResult {
@@ -4837,6 +4867,7 @@ func pool_op_decoded(op: PoolOp, obj: &PoolObject, arg0: UInt, arg1: UInt,
                 free_head: 0, out_bytes: 0, contiguous: contiguous,
                 pinned: false, pinner: 0, pinned_bytes: 0,
                 quarantined_bytes: 0)
+            zero_allocation(base, len)
             quota_charge(p, QuotaKind.Memory)
             op_value(handle)
         },

@@ -1,0 +1,98 @@
+// A pool's bytes that no allocation ever held read zero when allocated, when
+// the machine's RAM held something before the kernel ran (a reset that keeps
+// RAM leaves the last boot's data behind).
+//
+//   SOS pooldirty: back cut over loaded bytes: nonzero bytes 0
+//   SOS pooldirty: extended over loaded bytes: nonzero bytes 0
+//
+// The case's emulator is started with a word of a pattern loaded before the
+// kernel runs at the start of each of the pool's first two pages, at the
+// start of its last two and at its last word (`qemu_args`). Nothing has held
+// the pool's bytes: the
+// first allocation, two pages cut from the back, covers the two words at the
+// pool's end, and a page cut from the front and extended by a second covers
+// the two at its start. Every byte is counted.
+
+import sos.{System, Process, Pool, AllocateFrom, MapAccess, SosStatus}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.Unknown
+
+static PAGE: UInt = 0x1000
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+func poke(at: UInt, mark: UInt8) unsafe {
+    UnsafeMemory<UInt8, Normal>(at).write(mark)
+}
+
+func peek(at: UInt) unsafe -> UInt8 {
+    UnsafeMemory<UInt8, Normal>(at).read()
+}
+
+/// How many of the `len` bytes at `at` are not zero.
+func count_nonzero(at: UInt, len: UInt) unsafe -> UInt {
+    var n: UInt = 0
+    var i: UInt = 0
+    while i < len {
+        if peek(at + i) != 0 {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS pooldirty: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&proc) catch {
+        print("SOS pooldirty: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS pooldirty: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+/// Two pages cut from the back of `pool`, counted.
+func back(proc: &Process, pool: &Pool) -> Result<UInt, SosStatus> {
+    let mem = try pool.allocate(len: 2 * PAGE, from: AllocateFrom.Back)
+    let view = try proc.map(memory: &mem, access: RW)
+    let base = try view.base()
+    let n = count_nonzero(base, 2 * PAGE)
+    try view.unmap()
+    return n
+}
+
+/// A page cut from the front of `pool` and the page an extension adds to it,
+/// counted.
+func extended(proc: &Process, pool: &Pool) -> Result<UInt, SosStatus> {
+    let mem = try pool.allocate(len: PAGE, from: AllocateFrom.Front)
+    let view = try proc.map(memory: &mem, access: RW, room: PAGE)
+    try mem.extend(len: PAGE)
+    try view.grow(len: PAGE)
+    let base = try view.base()
+    let n = count_nonzero(base, 2 * PAGE)
+    try view.unmap()
+    return n
+}
+
+func run(proc: &Process) -> Result<Void, SosStatus> {
+    var pool_rec = try proc.boot_handle_next()
+    guard let pool = pool_rec.take_pool() else { return BUG }
+
+    let b = try back(&proc, &pool)
+    print("SOS pooldirty: back cut over loaded bytes: nonzero bytes {}\n", b)
+    let e = try extended(&proc, &pool)
+    print("SOS pooldirty: extended over loaded bytes: nonzero bytes {}\n", e)
+    return
+}

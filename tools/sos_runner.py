@@ -887,6 +887,16 @@ CHILD_GROW_LEG_PKG = os.path.join(TESTS_DIR, "child-grow-leg")
 RING_SHORT_PKG = os.path.join(TESTS_DIR, "ring-short")
 CHILD_RING_SERVER_PKG = os.path.join(TESTS_DIR, "child-ring-server")
 EXTEND_ISOLATION_PKG = os.path.join(TESTS_DIR, "extend-isolation")
+POOL_ZEROED_PKG = os.path.join(TESTS_DIR, "pool-zeroed")
+POOL_DIRTY_PKG = os.path.join(TESTS_DIR, "pool-dirty")
+# `pool_dirty`: a pattern word loaded into the riscv32 virt machine's RAM
+# before the kernel runs, at the first byte of the pool window's first two
+# pages, at the first byte of its last two pages and at its last word
+# (`pool_base` 0x80280000, `pool_len` 0x40000).
+POOL_DIRTY_QEMU_ARGS = [
+    arg for at in (0x80280000, 0x80281000, 0x802BE000, 0x802BFFF8)
+    for arg in ("-device", f"loader,addr={at:#x},data=0xa5a5a5a5a5a5a5a5,"
+                           "data-len=8")]
 # Pins: an allocation's physical range for a device, the pin that keeps it out
 # of its pool, the contiguous flag a pin needs, and what each refuses.
 MEMORY_PIN_PKG = os.path.join(TESTS_DIR, "memory-pin")
@@ -1422,6 +1432,8 @@ WX_SEGMENT_REFUSED_PKG = os.path.join(TESTS_DIR, "wx-segment-refused")
 IMAGE_HELD_PKG = os.path.join(TESTS_DIR, "image-held")
 FLASH_REGION_PKG = os.path.join(TESTS_DIR, "flash-region")
 IMAGE_ROWS_HELD_PKG = os.path.join(TESTS_DIR, "image-rows-held")
+IMAGE_ROWS_HELD_RAM_PKG = os.path.join(TESTS_DIR, "image-rows-held-ram")
+IMAGE_HELD_RAM_PKG = os.path.join(TESTS_DIR, "image-held-ram")
 INPLACE_LAUNCH_PKG = os.path.join(TESTS_DIR, "inplace-launch")
 STACK_ROW_HELD_PKG = os.path.join(TESTS_DIR, "stack-row-held")
 # Initialized writable data, which the loader copies with its bytes; and an
@@ -1849,7 +1861,7 @@ FLAT_SMOKE = [
     "launch_all", "virtio_probe", "net_ping",
     # images placed in place, limits, and the descriptions the runner
     # builds twice (`FROM_FILES`)
-    "root_image_in_place", "image_held", "image_limits", "board_limits",
+    "root_image_in_place", "image_held_ram", "image_limits", "board_limits",
     "process_walk",
     # the protection seam: sharing, the write-xor-execute refusal, donation
     "share_double_map", "map_wx_refused", "slab_donate", "process_donate",
@@ -11893,7 +11905,7 @@ TEST_CASES = [
         "pool": True,
         "expect_out": ["{banner}",
                        "SOS: boot regions={one}",
-                       "SOS firstfit: labelled, then home: whole=1",
+                       "SOS firstfit: whole pool, then home: whole=1",
                        "SOS firstfit: four holes: free=10 largest=4 pages",
                        "SOS firstfit: five pages: this pool has no free range "
                        "that long",
@@ -12137,25 +12149,26 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
-        # The region table's rows are typed (spec §12). The child's image blob
-        # is typed as a pool by `pool_blobs`, so root drains a pool (13), an
-        # allocation (0) and the RAM pool (13), and a pool's record answers
-        # no allocation. Root allocates the blob pool's longest run, the whole
-        # blob, and runs the child from that allocation, which exits with its
-        # own code (`Exited` and 5).
+        # The region table's rows are typed (spec §12). Root drains the
+        # child's image blob (0), its destination (0) and the RAM pool (13),
+        # and a pool's record answers no allocation. An allocation reads
+        # zero, so root copies the blob's image into an allocation of the
+        # pool and runs the child from that, which exits with its own code
+        # (`Exited` and 5).
         "name": "pool_boot",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": POOL_BOOT_PKG,
         "children": [CHILD_BYE_PKG],
-        "pool_blobs": [0],
+        "page_blobs": [0],
         "pool": True,
         "expect_out": ["{banner}",
                        "SOS: boot regions={three}",
-                       "SOS poolboot: row kinds 13 0 13",
+                       "SOS poolboot: row kinds 0 0 13",
                        "SOS poolboot: the pool row taken as an allocation: "
                        "none=1",
                        "SOS bye: exiting",
-                       "SOS poolboot: run from its blob: status=65541",
+                       "SOS poolboot: run from a pool allocation: "
+                       "status=65541",
                        "SOS poolboot: done"],
         "expect_clean_exit": True,
     },
@@ -13026,6 +13039,139 @@ TEST_CASES = [
         "expect_clean_exit": False,
     },
     {
+        # An allocation's bytes read zero when it is made (spec §2.5). Two
+        # pages of a fresh pool are filled with a pattern and released, and
+        # the pool's next two-page allocation, which takes the same range,
+        # reads zero in every byte; so does the page an `Extend` adds to an
+        # allocation over a range the pattern was laid on again.
+        "name": "pool_zeroed",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POOL_ZEROED_PKG,
+        "pool": True,
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={one}",
+                       "SOS poolzero: allocated over a pattern: nonzero "
+                       "bytes 0",
+                       "SOS poolzero: back allocated over a pattern: nonzero "
+                       "bytes 0",
+                       "SOS poolzero: extended over a pattern: nonzero "
+                       "bytes 0",
+                       "SOS poolzero: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # `pool_zeroed` with the zeroing of an `Allocate` taken out: the
+        # allocation finds the pattern.
+        "name": "pool_zeroed_mutant_allocate",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POOL_ZEROED_PKG,
+        "pool": True,
+        "mutate": [("dispatch.saw",
+                    "            zero_allocation(base, len)\n",
+                    "")],
+        "expect_red": True,
+        "red_by": ["SOS poolzero: allocated over a pattern: nonzero bytes 0"],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={one}",
+                       "SOS poolzero: allocated over a pattern: nonzero "
+                       "bytes 0",
+                       "SOS poolzero: back allocated over a pattern: nonzero "
+                       "bytes 0",
+                       "SOS poolzero: extended over a pattern: nonzero "
+                       "bytes 0",
+                       "SOS poolzero: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # `pool_zeroed` with the zeroing of an `Extend` taken out: the
+        # extension finds the pattern.
+        "name": "pool_zeroed_mutant_extend",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POOL_ZEROED_PKG,
+        "pool": True,
+        "mutate": [("dispatch.saw",
+                    "            zero_allocation(end, len)\n",
+                    "")],
+        "expect_red": True,
+        "red_by": ["SOS poolzero: extended over a pattern: nonzero bytes 0"],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={one}",
+                       "SOS poolzero: allocated over a pattern: nonzero "
+                       "bytes 0",
+                       "SOS poolzero: back allocated over a pattern: nonzero "
+                       "bytes 0",
+                       "SOS poolzero: extended over a pattern: nonzero "
+                       "bytes 0",
+                       "SOS poolzero: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # A pool's bytes no allocation ever held read zero when allocated:
+        # RAM a reset kept holds the last boot's data. The emulator loads a
+        # pattern word at the start of the pool's first two pages and the
+        # last of its last two before the kernel runs, and a back allocation
+        # of two pages and a front page extended by a second, over them,
+        # read zero in every byte.
+        "name": "pool_dirty",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POOL_DIRTY_PKG,
+        "pool": True,
+        "arches": ["riscv32", "riscv32-flat"],
+        "qemu_args": POOL_DIRTY_QEMU_ARGS,
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={one}",
+                       "SOS pooldirty: back cut over loaded bytes: nonzero "
+                       "bytes 0",
+                       "SOS pooldirty: extended over loaded bytes: nonzero "
+                       "bytes 0",
+                       "SOS pooldirty: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # `pool_dirty` with the clear of an `Allocate` taken out.
+        "name": "pool_dirty_mutant_allocate",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POOL_DIRTY_PKG,
+        "pool": True,
+        "arches": ["riscv32", "riscv32-flat"],
+        "qemu_args": POOL_DIRTY_QEMU_ARGS,
+        "mutate": [("dispatch.saw",
+                    "            zero_allocation(base, len)\n",
+                    "")],
+        "expect_red": True,
+        "red_by": ["SOS pooldirty: back cut over loaded bytes: nonzero bytes 0"],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={one}",
+                       "SOS pooldirty: back cut over loaded bytes: nonzero "
+                       "bytes 0",
+                       "SOS pooldirty: extended over loaded bytes: nonzero "
+                       "bytes 0",
+                       "SOS pooldirty: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # `pool_dirty` with the clear of an `Extend` taken out.
+        "name": "pool_dirty_mutant_extend",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POOL_DIRTY_PKG,
+        "pool": True,
+        "arches": ["riscv32", "riscv32-flat"],
+        "qemu_args": POOL_DIRTY_QEMU_ARGS,
+        "mutate": [("dispatch.saw",
+                    "            zero_allocation(end, len)\n",
+                    "")],
+        "expect_red": True,
+        "red_by": ["SOS pooldirty: extended over loaded bytes: nonzero bytes 0"],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={one}",
+                       "SOS pooldirty: back cut over loaded bytes: nonzero "
+                       "bytes 0",
+                       "SOS pooldirty: extended over loaded bytes: nonzero "
+                       "bytes 0",
+                       "SOS pooldirty: done"],
+        "expect_clean_exit": True,
+    },
+    {
         # Installation. Root maps a page into itself and writes it, the inverse
         # of every protection proof above. It is also half the live-domain
         # rule: the scheduler skips equal domains, so a map into the running
@@ -13131,9 +13277,11 @@ TEST_CASES = [
         # release would serve its front again, first fit, and `found` would be
         # 1; root's write through its mapping would then change the child's
         # data and the child would say `pattern changed`. The case asserts the
-        # child's own verdict and its status word, and that after its death a
-        # fresh allocation of the same size is those bytes again (`found=1`):
-        # the range comes home when the rows go.
+        # child's own verdict and its status word, and that after its death
+        # the pool's count of what it could allocate has risen by the
+        # destination's length (`bytes back=1`): the range comes home when the
+        # rows go. A fresh allocation then, served first fit from that range,
+        # reads zero (`found=0`).
         "name": "destination_held",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": DESTINATION_HELD_PKG,
@@ -13146,7 +13294,9 @@ TEST_CASES = [
                        "SOS desthold: while the child lives, witness found=0",
                        "SOS livedata: pattern intact",
                        "SOS desthold: child ended status=65607",
-                       "SOS desthold: after its death, witness found=1",
+                       "SOS desthold: after its death, the pool has its bytes "
+                       "back=1",
+                       "SOS desthold: after its death, witness found=0",
                        "SOS desthold: done"],
         "expect_clean_exit": True,
     },
@@ -13161,8 +13311,9 @@ TEST_CASES = [
         # is a husk and not a free range, so the fresh one is other bytes. A
         # kernel that freed it at the release would serve its range again,
         # first fit, and `shares` would be 1. After the first mapping is
-        # unmapped the husk's bytes come home: an allocation taken then
-        # carries the mark.
+        # unmapped the husk's bytes come home, read from the pool's count of
+        # what it could allocate, and an allocation taken then, served from
+        # them, reads zero: it carries no mark.
         "name": "mapped_bytes_held",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": MAPPED_BYTES_HELD_PKG,
@@ -13172,8 +13323,10 @@ TEST_CASES = [
                        "SOS mapheld: wrote mark",
                        "SOS mapheld: released while mapped",
                        "SOS mapheld: fresh allocation shares the bytes=0",
+                       "SOS mapheld: unmapped, the pool has the husk's bytes "
+                       "back=1",
                        "SOS mapheld: unmapped, a fresh allocation carries the "
-                       "mark=1",
+                       "mark=0",
                        "SOS mapheld: done"],
         "expect_clean_exit": True,
     },
@@ -13477,10 +13630,11 @@ TEST_CASES = [
         # `husk wrote 94 read 94`: every handle on the region is destroyed and
         # its bytes are still there, so the slot survived the handle drop; a
         # kernel counting handles alone would have freed it with a protection
-        # row still reaching those bytes. `recycled read 94`: the unmap takes
+        # row still reaching those bytes. `recycled read 0`: the unmap takes
         # the last row, the range folds back into the pool's frontier, and the
-        # next allocation of the same size is the same page, proven by the
-        # marker written through the first mapping and read through the second.
+        # next allocation of the same size is the same page, proven by a read
+        # at its address, and the marker written through the first mapping is
+        # cleared.
         "name": "mapping_slot_free",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": MAPPING_SLOT_FREE_PKG,
@@ -13489,7 +13643,7 @@ TEST_CASES = [
                        "SOS: boot regions={one}",
                        "SOS mapfree: rounds=12 refused=0",
                        "SOS mapfree: husk wrote 94 read 94",
-                       "SOS mapfree: recycled read 94",
+                       "SOS mapfree: recycled read 0",
                        "SOS mapfree: done",
                        "SOS: process teardown"],
         "expect_clean_exit": True,
@@ -18668,13 +18822,13 @@ TEST_CASES = [
         # `NoMemory`, which the case reports as the pool not coming back
         # instead of printing a smaller number.
         #
-        # `reused read 60` is the second zero across a process boundary: root
+        # `reused read 0` is the second zero across a process boundary: root
         # maps a page into a child and then destroys both of its own objects
         # (the Memory handle and the Mapping), leaving the child's protection
         # row as the only reference to that region. The bytes come home at the
-        # child's teardown, and the mark read back is the child's own
-        # (`{touch_mark}`, the same byte `map_into_child` asserts from the other
-        # side).
+        # child's teardown, and the read at the same address, which only the
+        # same page grants, finds the child's mark (`{touch_mark}`, the byte
+        # `map_into_child` asserts from the other side) cleared.
         #
         # The child is `child-touch`: it writes its mark at the pool base and
         # exits with it, which is exactly the witness this case needs.
@@ -18689,7 +18843,7 @@ TEST_CASES = [
                        "SOS recycle: whole=1",
                        "SOS childtouch: wrote 60 read 60",
                        "SOS: process exit: code={touch_mark} process={one}",
-                       "SOS recycle: reused read 60",
+                       "SOS recycle: reused read 0",
                        "SOS recycle: done"],
         "expect_clean_exit": True,
     },
@@ -21048,7 +21202,7 @@ TEST_CASES = [
         "root_pkg": IMAGE_HELD_PKG,
         "child_asm": "child_inplace.S",
         "pool_blobs": [0],
-        "arches": ["riscv32", "riscv32-flat"],
+        "arches": ["esp32s3"],
         "expect_out": ["{banner}",
                        "SOS: boot regions={two}",
                        "SOS imageheld: launched from the image, its handle "
@@ -21064,27 +21218,63 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
-        # An image allocation a child runs from in place is held by its rows
-        # (spec §2.5, §5.6). The blob's row is a pool. Root launches the child
-        # from the image allocated off its front and releases the image's
-        # handle before the child runs; the child runs, and after its death
-        # the image comes back to the pool. Last, a second child is created
-        # from the image, which is donated, and an allocation a row grants is
-        # no donation: root ends with `BadState`.
-        "name": "image_rows_held",
+        # `image_held` in RAM: a child used in place holds its image's bytes
+        # until its teardown (spec §5.6, §12). An allocation reads zero, so the
+        # image is not the blob's row typed as a pool: the blob is an
+        # allocation, and the child is linked for the RAM pool's first address
+        # (`child_inplace_pool.S`). Root allocates the image off the pool's
+        # front, copies it in from the blob, launches the child from that
+        # allocation,
+        # releases its handle, and allocates again: the pool serves its free
+        # list first, so an allocation holding filler, not the image, says the
+        # bytes are still held while the child runs, and one after the
+        # child's death at the image's address, reading zero, says the
+        # teardown gave them back and the kernel cleared them. The child is
+        # hand-assembled and prints `SOS-H` when it runs.
+        "name": "image_held_ram",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
-        "root_pkg": IMAGE_ROWS_HELD_PKG,
-        "child_asm": "child_inplace.S",
-        "pool_blobs": [0],
+        "root_pkg": IMAGE_HELD_RAM_PKG,
+        "child_asm": "child_inplace_pool.S",
+        "page_blobs": [0],
+        "pool": True,
         "arches": ["riscv32", "riscv32-flat"],
         "expect_out": ["{banner}",
-                       "SOS: boot regions={two}",
+                       "SOS: boot regions={three}",
+                       "SOS imageheld: launched from the image, its handle "
+                       "released",
+                       "SOS imageheld: the next allocation is filler: the "
+                       "bytes are held",
+                       "SOS-H",
+                       "SOS imageheld: the child exited from its image",
+                       "SOS imageheld: after the teardown, the same range, "
+                       "cleared",
+                       "SOS imageheld: done"],
+        "expect_clean_exit": True,
+    },
+    {
+        # An image allocation a child runs from in place is held by its rows
+        # (spec §2.5, §5.6). The image is copied from the blob, an allocation,
+        # into the first allocation of the RAM pool, which the child is linked
+        # for (`child_inplace_pool.S`). Root launches the child from it and
+        # releases the image's handle before the child runs; the child runs, and
+        # after its death the image's range comes back to the pool, cleared.
+        # Last, the next allocation, mapped into root, is donated, and an
+        # allocation a row grants is no donation: root ends with `BadState`.
+        "name": "image_rows_held",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": IMAGE_ROWS_HELD_RAM_PKG,
+        "child_asm": "child_inplace_pool.S",
+        "page_blobs": [0],
+        "pool": True,
+        "arches": ["riscv32", "riscv32-flat"],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
                        "SOS imagerows: launched from the image, its handle "
                        "released",
                        "SOS-H",
                        "SOS imagerows: the child exited from its image",
-                       "SOS imagerows: after its death the image's bytes "
-                       "came back",
+                       "SOS imagerows: after its death the range came "
+                       "back, cleared",
                        "SOS: process fault: object in the wrong state "
                        "process={zero}"],
         "expect_clean_exit": False,
@@ -21390,8 +21580,8 @@ TEST_CASES = [
     },
     {
         # A segment of no bytes loads and records no row (spec §5.6). Root
-        # adds two segments to `child-buffer-rule`'s image, in place in its
-        # blob (a pool, so the image is an allocation it can write): a
+        # copies `child-buffer-rule`'s image from its blob into an allocation
+        # of the RAM pool, which it can write, and adds two segments to it: a
         # zero-filled read-write segment of two pages above the image's last
         # row, and a read-execute segment of no bytes at its second page.
         # The image loads; the child, started, posts a body from a doubleword
@@ -21405,9 +21595,10 @@ TEST_CASES = [
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": EMPTY_SEGMENT_PKG,
         "children": [CHILD_BUFFER_RULE_PKG],
-        "pool_blobs": [0],
+        "page_blobs": [0],
+        "pool": True,
         "expect_out": ["{banner}",
-                       "SOS: boot regions={two}",
+                       "SOS: boot regions={three}",
                        "SOS emptyseg: an executable segment of no bytes "
                        "inside a data segment: loaded",
                        "SOS emptyseg: a body across its address, from the "
@@ -22760,9 +22951,10 @@ TEST_CASES = [
     },
     {
         # A freed share's range is reused from the back. Two shares, the
-        # higher marked and freed; a third of its length reads the mark, so
-        # it took the freed range and not the frontier, and the heap still
-        # grows to within a growth of the second share's front.
+        # higher marked and freed; a third of its length is mapped at the
+        # same address and reads zero, so it took the freed range and not the
+        # frontier and the mark was cleared, and the heap still grows to
+        # within a growth of the second share's front.
         "name": "heap_share_reuse",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": HEAP_SHARE_REUSE_PKG,
@@ -26237,7 +26429,11 @@ def _region_row_specs(case, arch):
     allocations and a launcher cannot allocate a blob out of a pool without
     its length, which is a linker expression here. The pool row is a pool. A
     case that allocates out of a child's blob names that child in
-    `pool_blobs`, and its blob row is typed as a pool instead. A case that
+    `pool_blobs`, and its blob row is typed as a pool instead; what it
+    allocates there reads zero, so a case that runs a child from an allocation
+    in RAM keeps the blob a `Ram` row, names the child in `page_blobs` (the
+    blob is placed on a page and padded to one, which is what a root maps to
+    copy the image out) and asks for the RAM pool. A case that
     allocates a child's destination, and memory beside it, out of the
     child's own region names that child in `pool_destinations`, and its
     destination row is typed as a pool: that is how a case with two children
@@ -26259,6 +26455,11 @@ def _region_row_specs(case, arch):
         raise ToolError(f"case {case['name']!r}: `heap_pools` cuts the pool "
                         "window into rows of its own, so it cannot also ask "
                         "for the whole window as `pool`")
+    page_blobs = case.get("page_blobs", ())
+    for i in page_blobs:
+        if i not in children:
+            raise ToolError(f"case {case['name']!r}: `page_blobs` names child "
+                            f"{i}, which the case does not have")
     pool_blobs = case.get("pool_blobs", ())
     for i in pool_blobs:
         if i not in children:
@@ -26270,6 +26471,10 @@ def _region_row_specs(case, arch):
             rows.append({"what": f"child {i}'s image blob, as a POOL "
                                  "(linker-resolved)",
                          "kind": "pool", "blob": i})
+        elif i in page_blobs:
+            rows.append({"what": f"child {i}'s image blob, on a page "
+                                 "(linker-resolved)",
+                         "kind": "ram", "blob": i, "page": True})
         else:
             rows.append({"what": f"child {i}'s image blob (linker-resolved)",
                          "kind": "ram", "blob": i})
@@ -26463,7 +26668,8 @@ def _stitch_regions(case, arch, clang):
             # A pool row's base is on the protection grain (spec §12), and its
             # length is padded to it, so the pool's longest run is the whole
             # blob: a page is a multiple of every profile's grain.
-            pool_blob = i in case.get("pool_blobs", ())
+            pool_blob = (i in case.get("pool_blobs", ())
+                         or i in case.get("page_blobs", ()))
             if pool_blob:
                 lines.append("    .balign 4096")
             lines += [
@@ -26476,7 +26682,6 @@ def _stitch_regions(case, arch, clang):
                 f"_sos_child{i}_end:",
                 "    .balign 16",
             ]
-
     lines.append("")
     lines += _region_table_section(arch, _region_rows(case, arch),
                                    boot_flags(case))
@@ -38147,7 +38352,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                      "start_print", "thread_run",
                      "thread_take", "pool_back", "pool_back_reuse",
                      "pool_meet", "pool_cut_rights", "pool_odd_len",
-                     "pool_from_bad", "memory_extend",
+                     "pool_from_bad", "pool_zeroed", "memory_extend",
                      "memory_extend_met", "memory_extend_two",
                      "memory_pin", "mapping_len", "mapping_grow_past", "mapping_grow_gone",
                      "map_room_identity", "grow_faults", "ring_short",

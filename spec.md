@@ -1512,6 +1512,14 @@ no more than the pool holds, and what it releases it can allocate again.
   in its frontier, and a returned range that touches the frontier from
   either side folds into it. A boot pool's length is rounded down to the
   grain when it is minted, so the frontier's top is on the grain.
+- **The bytes read zero.** Before the call answers, the kernel clears every
+  byte of the allocation, whether another process held it, an earlier boot
+  left it in RAM a reset kept, or the image put it there. Only bytes the board
+  cannot give a process (flash an image is used from) are left as they are.
+  The clear takes the kernel's preemption points every stride of bytes (§9),
+  so a long allocation does not hold interrupts off for its length. It is done
+  where a range is cut and not where one comes home, which a teardown or an
+  interrupt delivery can reach where no point may be taken.
 - **What it makes.** A new `Memory` over exactly `len` bytes, which records the
   pool it came from and its granularity. It is charged to the caller's
   `QuotaKind.Memory` row (§2.9), whoever's pool it is, and the bytes are charged
@@ -1741,7 +1749,8 @@ message, minted and donated, and it is never cut. It comes from a pool's
   carries `Physical` and has no sibling to pin it through; bytes after the
   allocation that are not the front of the frontier (another `Front`
   allocation, or the back side, took them) or a frontier shorter than `len`
-  is `NoMemory`. Then the allocation's length grows, the frontier's front
+  is `NoMemory`. Then the `len` bytes are cleared, as an allocation's are,
+  the allocation's length grows, the frontier's front
   moves up, and the pool's outstanding bytes grow by `len`, so the whole grown
   range goes home together. An allocation made contiguous grows in place or
   answers `NoMemory`, now and in any future kernel.
@@ -6852,14 +6861,16 @@ reserved.
   destination are allocations, because `process_create` takes allocations and a
   launcher cannot allocate a blob from a pool: it would need the blob's length
   before it holds the blob (§2.5), which the build writes as a linker
-  expression.
-  The pool row is a pool. A case that allocates from a blob or a destination
-  types that row as a pool instead. On the ESP32-S3 the blob rows lie in flash:
-  an allocation there is an image source and nothing else (a `map` of it is
-  `NoResource`, a destination `BadImage`, a donation `BadArg`, §2.5, §5.6,
-  §2.8), a pool there allocates only such allocations, and the segments a
-  child uses in place count on the image allocation they lie in (§2.5), so a
-  launcher may release its image handle while the child runs out of flash.
+  expression. The pool row is a pool. A case that allocates from a blob or a
+  destination types that row as a pool instead, and what it allocates there
+  reads zero (§2.5): a case that runs a child from an allocation in RAM keeps
+  the blob a `Ram` row, allocates from the pool row, and copies the image in. On
+  the ESP32-S3 the blob rows lie in flash: an allocation there is an image
+  source and nothing else (a `map` of it is `NoResource`, a destination
+  `BadImage`, a donation `BadArg`, §2.5, §5.6, §2.8), a pool there allocates
+  only such allocations, and the segments a child uses in place count on the
+  image allocation they lie in (§2.5), so a launcher may release its image
+  handle while the child runs out of flash.
 - **The table of an image built from its description.** The image builder
   (`tools/sosimage`) writes, in this order, which root's config reads as tags:
   one image blob per child, one destination per child, then the image's rows,

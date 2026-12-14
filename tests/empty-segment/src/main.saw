@@ -2,14 +2,14 @@
 // nothing and takes nothing away: a buffer and a stack top across its address
 // are judged by the rows around it alone.
 //
-// Root takes `child-buffer-rule`'s image whole out of its blob, a pool, and
-// adds two segments to it in place: a zero-filled read-write segment of two
-// pages above the image's last row, and inside it, at its second page, a
-// read-execute segment of no bytes. It creates the child from that image and
-// starts it to post a body that runs from a doubleword below the address to a
-// doubleword above it, and reads the status word it ends with. Then it
-// creates the child again and has a thread of it made with its stack top half
-// a word above the address.
+// Root copies `child-buffer-rule`'s image whole from its blob into an
+// allocation of the RAM pool, which reads zero, and adds two segments to it: a
+// zero-filled read-write segment of two pages above the image's last row, and
+// inside it, at its second page, a read-execute segment of no bytes. It creates
+// the child from that image and starts it to post a body that runs from a
+// doubleword below the address to a doubleword above it, and reads the status
+// word it ends with. Then it creates the child again and has a thread of it
+// made with its stack top half a word above the address.
 //
 //   SOS emptyseg: an executable segment of no bytes inside a data segment:
 //                 loaded
@@ -23,11 +23,11 @@
 // printed as its status word, and the thread's create would have been the
 // `BadEntry` fault that ends root.
 //
-// The image grows by two segment records, so the bytes after its table move
-// up by their length and every segment's file offset with them; the blob is
-// padded to a page, which leaves the room. The image's segments link where
-// its destination is on the riscv32 profiles, and at the canonical base on
-// arm64, so the new segments link above the last of them.
+// The image grows by two segment records, so the bytes after its table move up
+// by their length and every segment's file offset with them; the allocation is
+// a page longer than the blob, which leaves the room. The image's segments link
+// where its destination is on the riscv32 profiles, and at the canonical base
+// on arm64, so the new segments link above the last of them.
 
 import sos.{System, Process, Memory, Pool, MapAccess, SosStatus, SystemRight}
 
@@ -107,20 +107,28 @@ func _start(boot_handle: UInt) {
 }
 
 func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
-    // The child's image blob, a pool, then its destination: the table's
+    // The child's image blob, its destination, then the RAM pool: the table's
     // order.
     var blob_rec = try proc.boot_handle_next()
     var ram_rec = try proc.boot_handle_next()
-    guard let blob = blob_rec.take_pool() else { return BUG }
+    var pool_rec = try proc.boot_handle_next()
+    guard let blob = blob_rec.take_memory() else { return BUG }
     guard let ram = ram_rec.take_memory() else { return BUG }
+    guard let pool = pool_rec.take_pool() else { return BUG }
     let word = sizeof<UInt>() as UInt
 
-    let room = try blob.available()
-    let image = try blob.allocate(len: room.largest)
+    let range = try blob.pin()
+    try blob.unpin()
+    let room = (range.len + PAGE - 1) / PAGE * PAGE + PAGE
+    let image = try pool.allocate(len: room)
+    let source = try proc.map(memory: &blob, access: MapAccess.Read)
     let view = try proc.map(memory: &image, access: RW)
     let at = try view.base()
-    let empty = add_segments(at, room.largest)
+    let from = try source.base()
+    copy(at, from, range.len)
+    let empty = add_segments(at, room)
     try view.unmap()
+    try source.unmap()
     if empty == 0 {
         let _ = system.debug_print("SOS emptyseg: no room for two records\n")
         return BUG
@@ -196,6 +204,23 @@ func peek(at: UInt) unsafe -> UInt32 {
 
 func poke(at: UInt, value: UInt32) unsafe {
     UnsafeMemory<UInt32, Device>(at).write(value)
+}
+
+func peek8(at: UInt) unsafe -> UInt8 {
+    UnsafeMemory<UInt8, Normal>(at).read()
+}
+
+func poke8(at: UInt, value: UInt8) unsafe {
+    UnsafeMemory<UInt8, Normal>(at).write(value)
+}
+
+/// Copy `len` bytes from `from` to `at`.
+func copy(at: UInt, from: UInt, len: UInt) unsafe {
+    var i: UInt = 0
+    while i < len {
+        poke8(at + i, peek8(from + i))
+        i = i + 1
+    }
 }
 
 /// Write one segment record at `rec`: zero-filled, `len` bytes at `addr`.

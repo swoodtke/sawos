@@ -1,0 +1,122 @@
+// An allocation's bytes read zero when it is made, whatever the range held
+// before (spec §2.5).
+//
+//   SOS poolzero: allocated over a pattern: nonzero bytes 0
+//   SOS poolzero: back allocated over a pattern: nonzero bytes 0
+//   SOS poolzero: extended over a pattern: nonzero bytes 0
+//
+// Two pages at the front of a fresh pool are allocated, mapped, filled with a
+// pattern and released, so the pool's bytes there hold the pattern and the
+// range folds back into the frontier. The next allocation of two pages takes
+// that range, and every byte of it is counted: a kernel that hands out a pool's
+// bytes as they were finds the pattern. The back of the pool is the same from
+// its top. The same is done for an extension: the pattern is laid over two
+// pages again, a page is allocated from the front and extended by the second,
+// and the two pages are counted through a row grown over both.
+
+import sos.{System, Process, Pool, AllocateFrom, MapAccess, SosStatus}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.Unknown
+
+static PAGE: UInt = 0x1000
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+static PATTERN: UInt8 = 0xA5
+
+func poke(at: UInt, mark: UInt8) unsafe {
+    UnsafeMemory<UInt8, Normal>(at).write(mark)
+}
+
+func peek(at: UInt) unsafe -> UInt8 {
+    UnsafeMemory<UInt8, Normal>(at).read()
+}
+
+/// How many of the `len` bytes at `at` are not zero.
+func count_nonzero(at: UInt, len: UInt) unsafe -> UInt {
+    var n: UInt = 0
+    var i: UInt = 0
+    while i < len {
+        if peek(at + i) != 0 {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS poolzero: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&proc) catch {
+        print("SOS poolzero: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS poolzero: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+/// Leave the pattern over two pages cut from `pool` at `from`, and release
+/// them.
+func dirty(proc: &Process, pool: &Pool, from: AllocateFrom) -> Result<Void, SosStatus> {
+    let mem = try pool.allocate(len: 2 * PAGE, from: from)
+    let view = try proc.map(memory: &mem, access: RW)
+    let base = try view.base()
+    var i: UInt = 0
+    while i < 2 * PAGE {
+        poke(base + i, PATTERN)
+        i = i + 1
+    }
+    try view.unmap()
+    return
+}
+
+/// An allocation of two pages, counted.
+func allocated(proc: &Process, pool: &Pool, from: AllocateFrom) -> Result<UInt, SosStatus> {
+    let mem = try pool.allocate(len: 2 * PAGE, from: from)
+    let view = try proc.map(memory: &mem, access: RW)
+    let base = try view.base()
+    let n = count_nonzero(base, 2 * PAGE)
+    try view.unmap()
+    return n
+}
+
+/// A page and the page an extension adds to it, counted.
+func extended(proc: &Process, pool: &Pool) -> Result<UInt, SosStatus> {
+    let mem = try pool.allocate(len: PAGE, from: AllocateFrom.Front)
+    let view = try proc.map(memory: &mem, access: RW, room: PAGE)
+    try mem.extend(len: PAGE)
+    try view.grow(len: PAGE)
+    let base = try view.base()
+    let n = count_nonzero(base, 2 * PAGE)
+    try view.unmap()
+    return n
+}
+
+func run(proc: &Process) -> Result<Void, SosStatus> {
+    var pool_rec = try proc.boot_handle_next()
+    guard let pool = pool_rec.take_pool() else { return BUG }
+
+    try dirty(&proc, &pool, AllocateFrom.Front)
+    let a = try allocated(&proc, &pool, AllocateFrom.Any)
+    print("SOS poolzero: allocated over a pattern: nonzero bytes {}\n", a)
+
+    try dirty(&proc, &pool, AllocateFrom.Back)
+    let b = try allocated(&proc, &pool, AllocateFrom.Back)
+    print("SOS poolzero: back allocated over a pattern: nonzero bytes {}\n",
+          b)
+
+    try dirty(&proc, &pool, AllocateFrom.Front)
+    let e = try extended(&proc, &pool)
+    print("SOS poolzero: extended over a pattern: nonzero bytes {}\n", e)
+    return
+}
