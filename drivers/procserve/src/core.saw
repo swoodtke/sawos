@@ -30,8 +30,7 @@
 //! before anything is copied or allocated; every area copy is made before the
 //! state it feeds changes, so a copy that finds the client's lend gone leaves
 //! the table whole. A spawn ends one of four ways, and each releases every
-//! handle it holds, the charge for its record and, for an exec, the signals
-//! it held:
+//! handle it holds, its record and, for an exec, the signals it held:
 //!
 //!   - `SpawnGo` makes the process: the handles are the child's;
 //!   - `SpawnGo` fails, or the sequence is misused (`Misuse` below), or a
@@ -77,10 +76,10 @@
 
 import procproto.{ARG_MAX, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
                   FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_SETPGROUP, FLAG_SETSID, ProcRequest,
-                  Reply, SIGNAL_MAX, SPAWN_PENDING_MAX, WAIT_IGNORED, WNOHANG, parse_block,
-                  piece_len, status_signaled}
+                  RECORD_EXEC, RECORD_HEADER_BYTES, RecordHeader, Reply, SIGNAL_MAX,
+                  SPAWN_PENDING_MAX, WAIT_IGNORED, WNOHANG, piece_len, status_signaled}
 import procserve.host.{ChildSpec, CopyError, Handle, Host}
-import procserve.sigset.{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SigSet}
+import procserve.sigset.{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SigSet, bit}
 import procserve.death.{DeathRecord}
 
 /// The most pids: the counter stops here rather than wrap.
@@ -167,8 +166,9 @@ struct Spawn {
     arg_bytes: Int,
     fd_count: Int,
     taken: Int,
-    record: Vector<UInt8>,
-    charged: Int,
+    /// The host's name for the spawn's record, which holds the block from
+    /// `RECORD_HEADER_BYTES` on.
+    record: Int,
     numbers: Vector<Int>,
     inlets: Vector<Handle>,
     fds_started: Bool,
@@ -183,7 +183,7 @@ extension Spawn {
         let none = Handle(id: -1, inlet: false)
         Spawn(active: false, exe: none, ns: none, exec: false, flags: 0, pgroup: 0, blocked: 0,
               ignored: 0, umask: 0, timer_left: 0, timer_interval: 0, length: 0, arg_bytes: 0,
-              fd_count: 0, taken: 0, record: Vector<UInt8>(), charged: 0, numbers: Vector<Int>(),
+              fd_count: 0, taken: 0, record: -1, numbers: Vector<Int>(),
               inlets: Vector<Handle>(), fds_started: false, seq: 0)
     }
 }
@@ -477,8 +477,8 @@ extension Procd<H: Host> {
 
     // -- the spawn ---------------------------------------------------------
 
-    /// Releases a half-built spawn: its handles, the charge for its record,
-    /// and the signals an exec held.
+    /// Releases a half-built spawn: its handles, its record, and the signals
+    /// an exec held.
     func abandon(&var self, c: Int) {
         if not self.spawns[c].active { return }
         self.host.release(self.spawns[c].exe)
@@ -492,13 +492,12 @@ extension Procd<H: Host> {
             let idx = self.find_pid(self.conns[c].pid)
             if idx >= 0 { self.end_hold(idx) }
         }
-        self.host.credit(self.spawns[c].charged)
+        self.host.record_free(self.spawns[c].record)
         self.spawns[c] = Spawn.empty()
     }
 
-    /// Ends a spawn whose handles the child now holds.
+    /// Ends a spawn whose handles and record the child now holds.
     func finish_spawn(&var self, c: Int) {
-        self.host.credit(self.spawns[c].charged)
         self.spawns[c] = Spawn.empty()
     }
 
@@ -570,18 +569,17 @@ extension Procd<H: Host> {
             }
         }
         // A newcomer that finds the cap reached takes the place of the spawn
-        // that has waited longest, before anything is charged for it.
+        // that has waited longest, before anything is allocated for it.
         self.evict_if_full(c)
         // Copy before commit: nothing of the new spawn is installed until
         // its piece is in hand.
         let piece = piece_len(b.length, 0)
-        try self.host.charge(b.length) catch {
+        let record = try self.host.record_alloc(RECORD_HEADER_BYTES + b.length) catch {
             self.release_slice(&handles)
             return refuse(error)
         }
-        var record = Vector<UInt8>()
-        try self.copy_piece(ticket, &areas, piece, &var record) catch {
-            self.host.credit(b.length)
+        try self.copy_piece(ticket, &areas, record, RECORD_HEADER_BYTES, piece) catch {
+            self.host.record_free(record)
             self.release_slice(&handles)
             return refuse(error)
         }
@@ -599,7 +597,7 @@ extension Procd<H: Host> {
                                ignored: b.ignored, umask: b.umask, timer_left: b.timer_left,
                                timer_interval: b.timer_interval, length: b.length,
                                arg_bytes: b.arg_bytes, fd_count: b.fd_count, taken: piece,
-                               record: move record, charged: b.length,
+                               record: record,
                                numbers: Vector<Int>(), inlets: Vector<Handle>(),
                                fds_started: false, seq: self.seq)
         refuse_ok()
@@ -623,21 +621,18 @@ extension Procd<H: Host> {
         }
     }
 
-    /// Copies a piece of `piece` bytes from the request's areas and appends
-    /// it to `out`. A copy that finds nothing to copy is `EIO`.
-    func copy_piece(&var self, ticket: Int, areas: &Areas, piece: Int,
-                    out: &var Vector<UInt8>) -> Result<Void, Errno> {
-        var tmp: [UInt8; 8192] = [0; 8192]
-        try self.host.copy_area(ticket, 0, &var tmp[0..areas.len0]) catch {
+    /// Copies a piece of `piece` bytes from the request's areas into
+    /// `record` at `at`, straight from the client's memory. A copy that finds
+    /// nothing to copy is `EIO`.
+    func copy_piece(&var self, ticket: Int, areas: &Areas, record: Int, at: Int,
+                    piece: Int) -> Result<Void, Errno> {
+        try self.host.copy_area_to_record(ticket, 0, record, at, areas.len0) catch {
             return Errno.EIO
         }
         if areas.count == 2 {
-            try self.host.copy_area(ticket, 1, &var tmp[areas.len0..areas.len0 + areas.len1]) catch {
+            try self.host.copy_area_to_record(ticket, 1, record, at + areas.len0, areas.len1) catch {
                 return Errno.EIO
             }
-        }
-        try out.append(&tmp[0..piece]) catch {
-            return Errno.ENOMEM
         }
         return
     }
@@ -655,16 +650,12 @@ extension Procd<H: Host> {
             self.abandon(c)
             return refuse(Errno.EINVAL)
         }
-        // Into a scratch first: the record changes only once both areas are
-        // copied.
-        var scratch = Vector<UInt8>()
-        try self.copy_piece(ticket, &areas, piece, &var scratch) catch {
+        // A copy that fails abandons the spawn, so the record need not stay
+        // whole.
+        try self.copy_piece(ticket, &areas, self.spawns[c].record, RECORD_HEADER_BYTES + s,
+                            piece) catch {
             self.abandon(c)
             return refuse(error)
-        }
-        try self.spawns[c].record.append(&scratch) catch {
-            self.abandon(c)
-            return refuse(Errno.ENOMEM)
         }
         self.spawns[c].taken = s + piece
         self.spawns[c].seq = self.seq
@@ -729,11 +720,12 @@ extension Procd<H: Host> {
 
     func spawn_go(&var self, c: Int, pending: UInt64) -> Served {
         if not self.spawns[c].active { return refuse(Errno.EINVAL) }
-        if self.spawns[c].taken < self.spawns[c].length {
+        let length = self.spawns[c].length
+        if self.spawns[c].taken < length {
             self.abandon(c)
             return refuse(Errno.EINVAL)
         }
-        let info = try parse_block(&self.spawns[c].record) catch {
+        let info = try self.host.parse_record_block(self.spawns[c].record, length) catch {
             self.abandon(c)
             return refuse(Errno.EINVAL)
         }
@@ -791,16 +783,37 @@ extension Procd<H: Host> {
                 return refuse(error)
             }
         }
+        // The header goes in once the pid, group and session are known, so the
+        // block is never moved or rewritten. A spawn carries no pending set
+        // and no timer.
+        // The reader refuses a set that holds SIGKILL or SIGSTOP and a umask
+        // past 0o777, which no signal mask or umask call can make, so a raw
+        // client's words are cut to what they could mean.
+        let uncatchable = bit(SIGKILL) | bit(SIGSTOP)
+        let blocked = self.spawns[c].blocked & ~uncatchable
+        let ignored = self.spawns[c].ignored & ~uncatchable
+        let umask = self.spawns[c].umask & 0o777
+        let header = RecordHeader(flags: if exec { RECORD_EXEC } else { 0 }, pid: pid,
+                                  ppid: parent, pgid: group.pgid, sid: group.sid,
+                                  umask: umask, block_len: length,
+                                  blocked: blocked, ignored: ignored,
+                                  pending: if exec { pending } else { 0 },
+                                  timer_left: if exec { self.spawns[c].timer_left } else { 0 },
+                                  timer_interval: if exec { self.spawns[c].timer_interval } else { 0 },
+                                  clock_offset: self.host.clock_offset())
+        try self.host.write_record_header(self.spawns[c].record, &header) catch {
+            self.abandon(c)
+            return refuse(error)
+        }
         let conn = self.open_conn(pid)
         let spec = ChildSpec(pid: pid, parent: parent, exec: exec, conn: conn,
                              executable: self.spawns[c].exe, namespace: self.spawns[c].ns,
                              numbers: self.spawns[c].numbers.copy(),
                              inlets: self.spawns[c].inlets.copy(),
-                             block: self.spawns[c].record.copy(), pgid: group.pgid, sid: group.sid,
-                             blocked: self.spawns[c].blocked, ignored: self.spawns[c].ignored,
-                             umask: self.spawns[c].umask, timer_left: self.spawns[c].timer_left,
-                             timer_interval: self.spawns[c].timer_interval,
-                             pending: if exec { pending } else { 0 })
+                             record: self.spawns[c].record, pgid: group.pgid, sid: group.sid,
+                             blocked: blocked, ignored: ignored,
+                             umask: umask, timer_left: header.timer_left,
+                             timer_interval: header.timer_interval, pending: header.pending)
         let kpid = try self.host.create(&spec) catch {
             self.close_conn(conn)
             self.abandon(c)

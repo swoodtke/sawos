@@ -7,7 +7,8 @@
 //! test makes each call fail where the kernel can: an area copy, the charge,
 //! the creation or start of a process, a full signal ring.
 
-import procproto.{Errno}
+import procproto.{BlockError, BlockInfo, Errno, RECORD_HEADER_BYTES, RecordHeader, parse_block,
+                  read_header, write_header}
 import procserve.host.{ChildSpec, CopyError, Handle, Host}
 
 /// What the fake kernel saw `procd` do, in order.
@@ -40,10 +41,37 @@ public struct Made {
     public executable: Handle,
     public namespace: Handle,
     public numbers: Vector<Int>,
-    public block: Vector<UInt8>,
+    /// The record as `create` took it: the header's bytes, then the block.
+    public record: Vector<UInt8>,
 }
 
 extension Made: NoCopy {}
+
+extension Made {
+    /// The spawn block the record holds after its header.
+    public func block(&self) -> Vector<UInt8> {
+        var out = Vector<UInt8>()
+        var i = RECORD_HEADER_BYTES
+        while i < self.record.len() {
+            try! out.push(self.record[i])
+            i = i + 1
+        }
+        move out
+    }
+
+    /// The record's header, read as the child's start-up reads it.
+    public func header(&self) -> RecordHeader {
+        try! read_header(&self.record)
+    }
+}
+
+/// A record `record_alloc` made and nothing has freed or taken.
+struct Rec {
+    id: Int,
+    bytes: Vector<UInt8>,
+}
+
+extension Rec: NoCopy {}
 
 struct Lent {
     ticket: Int,
@@ -58,14 +86,19 @@ public struct FakeHost {
     held: Vector<Int>,
     next_handle: Int,
     lent: Vector<Lent>,
+    records: Vector<Rec>,
+    next_record: Int,
     /// Copies made so far, and the copy (counted from 0) that fails, or -1.
     copies: Int,
     fail_copy_at: Int,
     fail_copy_with: CopyError,
-    /// The pool's charge, and the most it will charge, or -1 for no limit.
+    /// The pool's charge for the records `procd` holds, and the most it will
+    /// charge, or -1 for no limit.
     public charged: Int,
     public charge_limit: Int,
     public made: Vector<Made>,
+    /// What `clock_offset` answers.
+    public offset: Int64,
     next_kpid: Int,
     public events: Vector<Event>,
     /// The errno `create` or `start` fails with, once, when set.
@@ -83,9 +116,11 @@ extension FakeHost: NoCopy {}
 extension FakeHost {
     /// A kernel with nothing in it.
     public static func new() -> FakeHost {
-        FakeHost(held: Vector<Int>(), next_handle: 1, lent: Vector<Lent>(), copies: 0,
+        FakeHost(held: Vector<Int>(), next_handle: 1, lent: Vector<Lent>(), records: Vector<Rec>(),
+                 next_record: 1, copies: 0,
                  fail_copy_at: -1, fail_copy_with: CopyError.NoArea, charged: 0, charge_limit: -1,
-                 made: Vector<Made>(), next_kpid: 100, events: Vector<Event>(),
+                 made: Vector<Made>(), offset: 1_700_000_000_000_000_000,
+                 next_kpid: 100, events: Vector<Event>(),
                  fail_create: Errno.Ok, fail_start: Errno.Ok, ring_room: true,
                  ring_budget: -1)
     }
@@ -132,6 +167,21 @@ extension FakeHost {
     /// Makes the next `start` fail with `errno`.
     public func fail_next_start(&var self, errno: Errno) {
         self.fail_start = errno
+    }
+
+    /// How many records `procd` holds: allocated, neither freed nor given to a
+    /// child.
+    public func records_held(&self) -> Int {
+        self.records.len()
+    }
+
+    func record_index(&self, record: Int) -> Int {
+        var i = 0
+        while i < self.records.len() {
+            if self.records[i].id == record { return i }
+            i = i + 1
+        }
+        panic("fake: record {record} is not held (freed twice, or never made)")
     }
 
     /// The process made with this kernel pid, as an index into `made`, or -1.
@@ -196,6 +246,15 @@ extension FakeHost {
         return -1
     }
 
+    /// The bytes of a record the child takes, which stops being `procd`'s and
+    /// stops counting against the pool.
+    func take_record(&var self, record: Int) -> Vector<UInt8> {
+        let i = self.record_index(record)
+        let bytes = self.records[i].bytes.copy()
+        self.record_free(record)
+        move bytes
+    }
+
     func drop_handle(&var self, handle: Handle) {
         var i = 0
         while i < self.held.len() {
@@ -237,17 +296,72 @@ extension FakeHost: Host {
         panic("fake: request {ticket} lent no area {index}")
     }
 
-    func charge(&var self, bytes: Int) -> Result<Void, Errno> {
+    func record_alloc(&var self, bytes: Int) -> Result<Int, Errno> {
         if self.charge_limit >= 0 && self.charged + bytes > self.charge_limit {
             return Errno.ENOMEM
         }
         self.charged = self.charged + bytes
+        let id = self.next_record
+        self.next_record = id + 1
+        // The pool's bytes are not zero; a core that reads one it did not
+        // write finds this.
+        var fill = Vector<UInt8>()
+        var i = 0
+        while i < bytes {
+            try! fill.push(0xA5)
+            i = i + 1
+        }
+        try! self.records.push(Rec(id: id, bytes: move fill))
+        return id
+    }
+
+    func record_free(&var self, record: Int) {
+        let i = self.record_index(record)
+        self.charged = self.charged - self.records[i].bytes.len()
+        let last = self.records.len() - 1
+        self.records.swap(i, last)
+        let _ = self.records.pop()
+    }
+
+    func copy_area_to_record(&var self, ticket: Int, index: Int, record: Int, offset: Int,
+                             len: Int) -> Result<Void, CopyError> {
+        let r = self.record_index(record)
+        if offset < 0 || len < 0 || offset + len > self.records[r].bytes.len() {
+            panic("fake: a copy of {len} bytes at {offset} leaves record {record}")
+        }
+        var tmp = Vector<UInt8>()
+        var k = 0
+        while k < len {
+            try! tmp.push(0)
+            k = k + 1
+        }
+        try self.copy_area(ticket, index, &var tmp[0..len])
+        k = 0
+        while k < len {
+            self.records[r].bytes[offset + k] = tmp[k]
+            k = k + 1
+        }
         return
     }
 
-    func credit(&var self, bytes: Int) {
-        self.charged = self.charged - bytes
-        if self.charged < 0 { panic("fake: more credited than charged") }
+    func parse_record_block(&self, record: Int, length: Int) -> Result<BlockInfo, BlockError> {
+        let r = self.record_index(record)
+        if RECORD_HEADER_BYTES + length > self.records[r].bytes.len() {
+            panic("fake: a block of {length} bytes leaves record {record}")
+        }
+        parse_block(&self.records[r].bytes[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + length])
+    }
+
+    func write_record_header(&var self, record: Int, header: &RecordHeader) -> Result<Void, Errno> {
+        let r = self.record_index(record)
+        try write_header(&header, &var self.records[r].bytes[0..RECORD_HEADER_BYTES]) catch {
+            return Errno.EINVAL
+        }
+        return
+    }
+
+    func clock_offset(&self) -> Int64 {
+        self.offset
     }
 
     func release(&var self, handle: Handle) {
@@ -275,7 +389,7 @@ extension FakeHost: Host {
                                  timer_left: spec.timer_left, timer_interval: spec.timer_interval,
                                  pending: spec.pending, executable: spec.executable,
                                  namespace: spec.namespace, numbers: spec.numbers.copy(),
-                                 block: spec.block.copy()))
+                                 record: self.take_record(spec.record)))
         try! self.events.push(Event.Created(kpid, spec.pid))
         return kpid
     }

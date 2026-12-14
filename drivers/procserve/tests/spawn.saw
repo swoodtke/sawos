@@ -2,6 +2,7 @@
 // the child's state, the block's pieces, and what a spawn that fails shows.
 
 import procproto.{ARG_MAX, Areas, BLOCK_MAX, BlockBuilder, Errno, FD_ROOM, FLAG_EXEC,
+                  RECORD_EXEC, RECORD_HEADER_BYTES, read_record,
                   FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcRequest, Reply}
 import procserve.bench.{Plan, Rig}
 import procserve.core.{PID_LIMIT, Served}
@@ -39,6 +40,7 @@ func id_of(r: &var Rig, conn: Int, req: ProcRequest) -> Int {
 func clean(r: &Rig, what: String) {
     check(r.core.host.handles_held() == 0, "{what}: no handle left held")
     check(r.core.host.charged == 0, "{what}: no charge left")
+    check(r.core.host.records_held() == 0, "{what}: no record left held")
     check(r.core.spawns_pending() == 0, "{what}: no spawn left half-built")
 }
 
@@ -72,12 +74,12 @@ func the_child_gets_the_state_the_plan_declared() {
     check(r.core.host.made[made].blocked == 0x1234 && r.core.host.made[made].ignored == 0x5678,
           "the signal masks")
     check(r.core.host.made[made].umask == 63, "the umask")
-    check(r.core.host.made[made].timer_left == 777 && r.core.host.made[made].timer_interval == 888,
-          "the timer")
+    check(r.core.host.made[made].timer_left == 0 && r.core.host.made[made].timer_interval == 0,
+          "a spawn carries no timer")
     check(r.core.host.made[made].pending == 0, "a spawn carries no pending set")
     check(r.core.host.made[made].numbers.len() == 3 && r.core.host.made[made].numbers[2] == 2,
           "the fd numbers")
-    check(same_bytes(&r.core.host.made[made].block, &plan.block), "the block as it was sent")
+    check(same_bytes(&r.core.host.made[made].block(), &plan.block), "the block as it was sent")
     check(r.core.host.made[made].conn == r.conn_of(2), "the child's own connection")
     check(r.conn_of(2) != conn, "which is not its parent's")
     clean(&r, "spawn")
@@ -176,7 +178,7 @@ func the_block_is_sent_in_pieces_of_8_kib() {
         let before = r.core.host.made.len()
         let pid = r.spawn_pid(conn, &plan)
         check(r.core.host.made.len() == before + 1, "one process made")
-        check(same_bytes(&r.core.host.made[before].block, &plan.block), "a block of {want} bytes arrives whole")
+        check(same_bytes(&r.core.host.made[before].block(), &plan.block), "a block of {want} bytes arrives whole")
         check(pid == i + 2, "the pid")
         clean(&r, "a block of {want}")
         i = i + 1
@@ -342,9 +344,57 @@ func group_and_session_ops_follow_posix() {
     clean(&r, "groups")
 }
 
+func the_record_holds_the_header_procd_wrote_and_the_block_as_it_came() {
+    var r = Rig.new()
+    let init_pid = r.boot()
+    var plan = Plan.with_fds(2)
+    plan.blocked = 0x1234
+    plan.ignored = 0x5678
+    plan.umask = 63
+    plan.timer_left = 777
+    plan.timer_interval = 888
+    r.core.host.offset = 1_234_567_890
+    let conn = r.conn_of(init_pid)
+    let s = r.spawn(conn, &plan, 0)
+    check(r.reply(&s) == Reply.with_id(2), "pid 2")
+    let made = r.core.host.made.len() - 1
+    check(r.core.host.made[made].record.len() == RECORD_HEADER_BYTES + plan.length(),
+          "the record is the header and the block")
+    let h = r.core.host.made[made].header()
+    check(h.flags == 0 && h.pid == 2 && h.ppid == 1 && h.pgid == 1 && h.sid == 1, "ids and flags")
+    check(h.umask == 63 && h.block_len == plan.length(), "umask and length")
+    check(h.blocked == 0x1234 && h.ignored == 0x5678, "the signal sets")
+    check(h.pending == 0 && h.timer_left == 0 && h.timer_interval == 0,
+          "a spawn writes the exec words as zero")
+    check(h.clock_offset == 1_234_567_890, "the clock offset the host holds")
+    let view = try! read_record(&r.core.host.made[made].record)
+    check(view.header == h && view.block.fd_count == 2, "the child's reader takes the record")
+    clean(&r, "record")
+}
+
+func a_raw_clients_words_are_cut_to_what_a_header_may_hold() {
+    var r = Rig.new()
+    let init_pid = r.boot()
+    var plan = Plan.minimal()
+    plan.blocked = 0xFFFF_FFFF_FFFF_FFFF
+    plan.ignored = 0xFFFF_FFFF_FFFF_FFFF
+    plan.umask = 0xFFFF
+    let conn = r.conn_of(init_pid)
+    let s = r.spawn(conn, &plan, 0)
+    check(r.is_ok(&s), "the spawn is not refused")
+    let made = r.core.host.made.len() - 1
+    let view = try! read_record(&r.core.host.made[made].record)
+    check(view.header.blocked == 0xFFFF_FFFF_FFFB_FEFF, "SIGKILL and SIGSTOP are not blocked")
+    check(view.header.ignored == 0xFFFF_FFFF_FFFB_FEFF, "nor ignored")
+    check(view.header.umask == 0o777, "the umask is a umask")
+    clean(&r, "cut words")
+}
+
 func main() {
     the_first_program_is_pid_one()
     the_child_gets_the_state_the_plan_declared()
+    the_record_holds_the_header_procd_wrote_and_the_block_as_it_came()
+    a_raw_clients_words_are_cut_to_what_a_header_may_hold()
     fds_are_given_four_to_a_message_up_to_the_tables_room()
     pids_count_up_and_the_tree_follows()
     a_connection_no_process_owns_spawns_under_pid_one()
