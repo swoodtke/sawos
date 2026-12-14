@@ -1,0 +1,230 @@
+// procd's budget: at most PROCS_MAX processes, a zombie counting until it is
+// reaped and an exec's old image until its death is read, and at most
+// WAITS_HELD_MAX held waits on a connection.
+
+import procproto.{Errno, FLAG_EXEC, PROCS_MAX, ProcRequest, Reply, WAITS_HELD_MAX, status_exited}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Delivery, Served}
+import procserve.death.{DeathRecord}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func clean(r: &Rig, what: String) {
+    check(r.core.host.handles_held() == 0, "{what}: no handle left held")
+    check(r.core.host.charged == 0, "{what}: no charge left")
+    check(r.core.host.records_held() == 0, "{what}: no record left held")
+    check(r.core.spawns_pending() == 0, "{what}: no spawn left half-built")
+}
+
+func is_held(s: &Served) -> Bool {
+    match s {
+        case Held -> true,
+        case _ -> false,
+    }
+}
+
+/// Pid 1 and enough children of it to be answering for `PROCS_MAX`
+/// processes less `short`.
+func fill(r: &var Rig, short: Int) -> Int {
+    let a = r.boot()
+    while r.core.process_count() < PROCS_MAX - short {
+        let _ = r.child_of(a)
+    }
+    a
+}
+
+func a_spawn_past_the_cap_is_eagain_before_the_host_is_asked() {
+    var r = Rig.new()
+    let a = fill(&var r, 0)
+    check(r.core.process_count() == PROCS_MAX, "the table is full")
+    let ca = r.conn_of(a)
+    let made = r.core.host.made.len()
+    let events = r.core.host.events.len()
+    let s = r.spawn(ca, &Plan.with_fds(2), 0)
+    check(r.errno(&s) == Errno.EAGAIN, "a spawn at the cap is EAGAIN")
+    check(r.core.host.made.len() == made, "the host made nothing")
+    check(r.core.host.events.len() == events, "and was asked for nothing")
+    clean(&r, "past the cap")
+    check(r.core.process_count() == PROCS_MAX, "the table is as it was")
+    // A refused spawn took no pid: the next one is the next in order.
+    r.exit(PROCS_MAX, 0)
+    let w = r.call(ca, ProcRequest.Wait(PROCS_MAX, 0))
+    check(r.reply(&w) == Reply.waited(PROCS_MAX, status_exited(0)), "a child is reaped")
+    check(r.spawn_pid(ca, &Plan.minimal()) == PROCS_MAX + 1, "the pid after the last given")
+}
+
+func a_zombie_counts_until_it_is_reaped() {
+    var r = Rig.new()
+    let a = fill(&var r, 0)
+    let ca = r.conn_of(a)
+    r.exit(5, 3)
+    check(r.core.process(5)!.zombie, "a zombie")
+    let s = r.spawn(ca, &Plan.minimal(), 0)
+    check(r.errno(&s) == Errno.EAGAIN, "a zombie still counts")
+    let w = r.call(ca, ProcRequest.Wait(5, 0))
+    check(r.reply(&w) == Reply.waited(5, status_exited(3)), "reaped")
+    let pid = r.spawn_pid(ca, &Plan.minimal())
+    check(pid == PROCS_MAX + 1, "and the room is given back")
+    clean(&r, "zombie")
+}
+
+func an_exec_past_the_cap_is_eagain_and_leaves_the_caller() {
+    var r = Rig.new()
+    let _ = fill(&var r, 0)
+    let b = 7
+    let cb = r.conn_of(b)
+    let old_kpid = r.kpid_of(b)
+    let made = r.core.host.made.len()
+    let s = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.errno(&s) == Errno.EAGAIN, "an exec at the cap is EAGAIN")
+    check(r.core.host.made.len() == made, "the host made nothing")
+    check(r.core.host.kills(old_kpid) == 0, "the caller is not ended")
+    check(r.core.process(b)!.kpid == old_kpid && r.core.process(b)!.conn == cb, "it is as it was")
+    check(not r.core.process(b)!.holding, "and holds no signals")
+    clean(&r, "exec past the cap")
+}
+
+func an_execs_old_image_counts_until_its_death_is_read() {
+    var r = Rig.new()
+    let a = fill(&var r, 1)
+    let ca = r.conn_of(a)
+    let b = 7
+    let cb = r.conn_of(b)
+    let old_kpid = r.kpid_of(b)
+    let s = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    check(s == Served.Silent, "an exec one below the cap")
+    check(r.core.process_count() == PROCS_MAX - 1, "the table holds one process the less")
+    check(r.core.procs_counted() == PROCS_MAX, "and the old image counts")
+    let over = r.spawn(ca, &Plan.minimal(), 0)
+    check(r.errno(&over) == Errno.EAGAIN, "a spawn finds the cap reached")
+    clean(&r, "old image")
+    r.core.died(old_kpid, &DeathRecord.killed(9))
+    check(r.core.procs_counted() == PROCS_MAX - 1, "its death read, it counts no more")
+    let pid = r.spawn_pid(ca, &Plan.minimal())
+    check(pid == PROCS_MAX, "and the room is given back")
+}
+
+func a_process_whose_start_failed_counts_until_its_death_is_read() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    r.core.host.fail_next_start(Errno.ENOMEM)
+    let s = r.spawn(ca, &Plan.minimal(), 0)
+    check(r.errno(&s) == Errno.ENOMEM, "the start failed")
+    let made = r.core.host.made.len() - 1
+    let kpid = r.core.host.made[made].kpid
+    check(r.core.process_count() == 1, "the table shows no new process")
+    check(r.core.procs_counted() == 2, "but the killed one still counts")
+    r.core.died(kpid, &DeathRecord.killed(9))
+    check(r.core.procs_counted() == 1, "until its death is read")
+}
+
+func four_waits_are_held_and_a_fifth_answers_the_oldest_eintr() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let ca = r.conn_of(a)
+    var tickets = Vector<Int>()
+    var i = 0
+    while i < WAITS_HELD_MAX {
+        let s = r.call(ca, ProcRequest.Wait(b, 0))
+        check(is_held(&s), "wait {i} is held")
+        try! tickets.push(r.last_ticket())
+        i = i + 1
+    }
+    check(r.core.waits_held(ca) == WAITS_HELD_MAX, "four are held")
+    check(r.core.take_answers().len() == 0, "none is answered")
+    let fifth = r.call(ca, ProcRequest.Wait(b, 0))
+    check(is_held(&fifth), "the fifth is held")
+    let fifth_ticket = r.last_ticket()
+    check(r.core.waits_held(ca) == WAITS_HELD_MAX, "still four")
+    let answers = r.core.take_answers()
+    check(answers.len() == 1, "one answer")
+    check(answers[0] == Delivery(ticket: tickets[0], reply: Reply.refused(Errno.EINTR)),
+          "the oldest is answered EINTR")
+    // The others, in their order, and the fifth, are answered by the death.
+    r.exit(b, 2)
+    let done = r.core.take_answers()
+    check(done.len() == WAITS_HELD_MAX, "the four still held are answered")
+    check(done[0].ticket == tickets[1] && done[1].ticket == tickets[2], "in the order they were made")
+    check(done[2].ticket == tickets[3] && done[3].ticket == fifth_ticket, "the newest last")
+    check(done[0].reply == Reply.waited(b, status_exited(2)), "the first reaps")
+}
+
+func the_cap_is_on_a_connection_not_the_server() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    let ca = r.conn_of(a)
+    let cb = r.conn_of(b)
+    var i = 0
+    while i < WAITS_HELD_MAX {
+        let x = r.call(ca, ProcRequest.Wait(b, 0))
+        let y = r.call(cb, ProcRequest.Wait(c, 0))
+        check(is_held(&x) && is_held(&y), "held on each")
+        i = i + 1
+    }
+    check(r.core.take_answers().len() == 0, "neither connection is over its cap")
+}
+
+func a_held_wait_is_dropped_when_its_claim_is_let_go() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let ca = r.conn_of(a)
+    var tickets = Vector<Int>()
+    var i = 0
+    while i < 2 {
+        let s = r.call(ca, ProcRequest.Wait(b, 0))
+        check(is_held(&s), "held")
+        try! tickets.push(r.last_ticket())
+        i = i + 1
+    }
+    r.core.claim_let_go(ca, tickets[0])
+    check(r.core.waits_held(ca) == 1, "one is dropped")
+    r.core.claim_let_go(ca, 9999)
+    r.core.claim_let_go(77, tickets[1])
+    check(r.core.waits_held(ca) == 1, "a ticket not held, or on no connection, is ignored")
+    check(r.core.take_answers().len() == 0, "a dropped wait is not answered")
+    r.exit(b, 1)
+    let done = r.core.take_answers()
+    check(done.len() == 1 && done[0].ticket == tickets[1], "only the other is answered, ever")
+    check(done[0].reply == Reply.waited(b, status_exited(1)), "with the child")
+}
+
+func a_dropped_wait_makes_room_under_the_cap() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let ca = r.conn_of(a)
+    var first = 0
+    var i = 0
+    while i < WAITS_HELD_MAX {
+        let _ = r.call(ca, ProcRequest.Wait(b, 0))
+        if i == 0 { first = r.last_ticket() }
+        i = i + 1
+    }
+    r.core.claim_let_go(ca, first)
+    let s = r.call(ca, ProcRequest.Wait(b, 0))
+    check(is_held(&s), "held")
+    check(r.core.waits_held(ca) == WAITS_HELD_MAX, "four again")
+    check(r.core.take_answers().len() == 0, "nobody was answered EINTR")
+}
+
+func main() {
+    a_spawn_past_the_cap_is_eagain_before_the_host_is_asked()
+    a_zombie_counts_until_it_is_reaped()
+    an_exec_past_the_cap_is_eagain_and_leaves_the_caller()
+    an_execs_old_image_counts_until_its_death_is_read()
+    a_process_whose_start_failed_counts_until_its_death_is_read()
+    four_waits_are_held_and_a_fifth_answers_the_oldest_eintr()
+    the_cap_is_on_a_connection_not_the_server()
+    a_held_wait_is_dropped_when_its_claim_is_let_go()
+    a_dropped_wait_makes_room_under_the_cap()
+}

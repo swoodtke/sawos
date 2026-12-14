@@ -6,7 +6,7 @@ import procproto.{ARG_MAX, Areas, BlockBuilder, Errno, FD_ROOM, FdKind, ProcRequ
                   SPAWN_PENDING_MAX, RECORD_HEADER_BYTES}
 import procserve.bench.{Plan, Rig}
 import procserve.core.{Served}
-import procserve.host.{CopyError, Handle}
+import procserve.host.{CopyError, Handle, HandleKind}
 
 func check(ok: Bool, what: String) {
     if not ok {
@@ -46,7 +46,7 @@ func big_plan(len: Int, fds: Int) -> Plan {
 /// A `SpawnBegin` declaring `length`, lending nothing, with `areas`: a core
 /// that copies from it fails the test.
 func raw_begin(r: &var Rig, conn: Int, length: Int, areas: Areas) -> Errno {
-    let h = r.inlets(2)
+    let h = r.begin_handles()
     let s = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, length, 100, 0), &h, &areas)
     r.errno(&s)
 }
@@ -211,17 +211,29 @@ func an_fd_number_that_cannot_be_is_ebadf() {
     clean(&r, "repeat across")
 }
 
+/// A `SpawnBegin` of `first` and `second`, which lends nothing.
+func begin_with(r: &var Rig, conn: Int, first: Handle, second: Handle) -> Errno {
+    var two = Vector<Handle>()
+    try! two.push(first)
+    try! two.push(second)
+    let s = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, 100, 100, 0), &two,
+                   &Areas.one(100))
+    r.errno(&s)
+}
+
 func a_handle_that_is_not_an_inlet_is_refused() {
     var r = Rig.new()
     let conn = r.external()
-    let other = r.core.host.handle(false)
-    let inlet = r.core.host.handle(true)
-    var two = Vector<Handle>()
-    try! two.push(other)
-    try! two.push(inlet)
-    let b = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, 100, 100, 0), &two, &Areas.one(100))
-    check(r.errno(&b) == Errno.EINVAL, "a SpawnBegin carrying a handle that is not an inlet")
+    let image1 = r.core.host.memory(true, true)
+    let ns1 = r.core.host.handle(false)
+    var e = begin_with(&var r, conn, image1, ns1)
+    check(e == Errno.EINVAL, "a SpawnBegin whose namespace is not an inlet")
     clean(&r, "begin handles")
+    let image2 = r.core.host.memory(true, true)
+    let ns2 = r.core.host.memory(true, true)
+    e = begin_with(&var r, conn, image2, ns2)
+    check(e == Errno.EINVAL, "a SpawnBegin whose namespace is a Memory")
+    clean(&r, "begin namespace memory")
     var one = Vector<Handle>()
     try! one.push(r.core.host.handle(true))
     let few = r.send(conn, &ProcRequest.SpawnBegin(0, 0, 0, 0, 0, 0, 0, 100, 100, 0), &one, &Areas.one(100))
@@ -235,6 +247,34 @@ func a_handle_that_is_not_an_inlet_is_refused() {
     let f = r.send(conn, &ProcRequest.SpawnFds(1, [0, 0, 0, 0]), &bad, &Areas.none())
     check(r.errno(&f) == Errno.EINVAL, "a SpawnFds carrying a handle that is not an inlet")
     clean(&r, "fds handle")
+}
+
+func an_image_that_is_not_a_mappable_transferable_memory_is_refused() {
+    var r = Rig.new()
+    let conn = r.external()
+    let image3 = r.core.host.handle_of(HandleKind.Inlet, true, true)
+    let ns3 = r.core.host.handle(true)
+    var e = begin_with(&var r, conn, image3, ns3)
+    check(e == Errno.EINVAL, "an image that is an inlet")
+    clean(&r, "image inlet")
+    let image4 = r.core.host.handle_of(HandleKind.Other, true, true)
+    let ns4 = r.core.host.handle(true)
+    e = begin_with(&var r, conn, image4, ns4)
+    check(e == Errno.EINVAL, "an image that is another kind")
+    clean(&r, "image other")
+    let image5 = r.core.host.memory(true, false)
+    let ns5 = r.core.host.handle(true)
+    e = begin_with(&var r, conn, image5, ns5)
+    check(e == Errno.EINVAL, "a Memory without Transfer")
+    clean(&r, "image without Transfer")
+    let image6 = r.core.host.memory(false, true)
+    let ns6 = r.core.host.handle(true)
+    e = begin_with(&var r, conn, image6, ns6)
+    check(e == Errno.EINVAL, "a Memory without Map")
+    clean(&r, "image without Map")
+    // And procd serves on: a whole spawn goes through.
+    let pid = r.spawn_pid(conn, &Plan.minimal())
+    check(pid == 1, "the next spawn is served")
 }
 
 func inlets_and_numbers_must_agree() {
@@ -410,7 +450,7 @@ func a_message_that_does_not_decode_releases_the_half_built_spawn() {
     let conn = r.external()
     let s = r.begin(conn, &Plan.with_fds(1), 0)
     check(r.is_ok(&s), "begin")
-    let h = r.inlets(2)
+    let h = r.begin_handles()
     let e = r.core.malformed(conn, &h)
     check(r.errno(&e) == Errno.EINVAL, "EINVAL")
     clean(&r, "malformed")
@@ -527,6 +567,7 @@ func main() {
     a_block_that_is_not_laid_out_is_refused_at_go()
     an_fd_number_that_cannot_be_is_ebadf()
     a_handle_that_is_not_an_inlet_is_refused()
+    an_image_that_is_not_a_mappable_transferable_memory_is_refused()
     inlets_and_numbers_must_agree()
     go_holds_the_inlets_to_the_blocks_numbers()
     any_other_op_while_a_spawn_is_half_built_is_refused_and_not_performed()

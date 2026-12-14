@@ -60,10 +60,31 @@
 //!     `BLOCK_MAX`, or a parsed block that does not count what was declared:
 //!     `E2BIG`;
 //!   - an fd number repeated, negative or not below `FD_ROOM`: `EBADF`;
-//!   - a carried handle that is not a `PipeInlet`, inlets and numbers that
-//!     disagree in count, or a `SpawnGo` whose inlets and block name
+//!   - a carried handle that is not a `PipeInlet`, a `SpawnBegin` whose image
+//!     is not a `Memory` holding `Map` and `Transfer`, inlets and numbers
+//!     that disagree in count, or a `SpawnGo` whose inlets and block name
 //!     different numbers: `EINVAL`;
+//!   - a `SpawnBegin` from a process without the spawn right: `EPERM`, its
+//!     handles released and nothing begun; `FLAG_NOSPAWN` beside `FLAG_EXEC`:
+//!     `EINVAL`;
 //!   - any other op while a spawn is half-built: `EINVAL`, not performed.
+//!
+//! # The budget
+//!
+//! The table answers for at most `PROCS_MAX` processes: each from its create
+//! until it is reaped, a zombie included, and an ended image (an exec's old
+//! one) until `died` reports its death. A `SpawnGo` that finds that many is
+//! `EAGAIN`, the spawn released and the host asked for nothing. A connection
+//! holds at most `WAITS_HELD_MAX` waits: one more answers the oldest `EINTR`
+//! and is held in its place, and `claim_let_go` drops a held wait whose client
+//! no longer waits on it, answering nothing.
+//!
+//! # The spawn right
+//!
+//! Each process has a bit that says whether it may spawn. A child has its
+//! parent's, less what `FLAG_NOSPAWN` takes; an exec keeps the caller's; a
+//! connection no process owns has it. The child's record says when it lacks
+//! it (`RECORD_NOSPAWN`).
 //!
 //! # The tree
 //!
@@ -75,10 +96,11 @@
 //! by `procd` and its death is not reported.
 
 import procproto.{ARG_MAX, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
-                  FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_SETPGROUP, FLAG_SETSID, ProcRequest,
-                  RECORD_EXEC, RECORD_HEADER_BYTES, RecordHeader, Reply, SIGNAL_MAX,
-                  SPAWN_PENDING_MAX, WAIT_IGNORED, WNOHANG, piece_len, status_signaled}
-import procserve.host.{ChildSpec, CopyError, Handle, Host}
+                  FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP,
+                  FLAG_SETSID, PROCS_MAX, ProcRequest, RECORD_EXEC, RECORD_HEADER_BYTES,
+                  RECORD_NOSPAWN, RecordHeader, Reply, SIGNAL_MAX, SPAWN_PENDING_MAX,
+                  WAIT_IGNORED, WAITS_HELD_MAX, WNOHANG, piece_len, status_signaled}
+import procserve.host.{ChildSpec, CopyError, Handle, HandleKind, Host}
 import procserve.sigset.{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SigSet, bit}
 import procserve.death.{DeathRecord}
 
@@ -123,6 +145,8 @@ public struct Proc {
     public live: Bool,
     public zombie: Bool,
     public status: UInt32,
+    /// Whether the process may spawn and exec.
+    public may_spawn: Bool,
     /// Whether an exec is half-built and signals are held.
     public holding: Bool,
     public held: SigSet,
@@ -152,7 +176,7 @@ extension Conn: NoCopy {}
 /// The half-built spawn of one connection.
 struct Spawn {
     active: Bool,
-    exe: Handle,
+    image: Handle,
     ns: Handle,
     exec: Bool,
     flags: UInt32,
@@ -180,8 +204,8 @@ extension Spawn: NoCopy {}
 
 extension Spawn {
     static func empty() -> Spawn {
-        let none = Handle(id: -1, inlet: false)
-        Spawn(active: false, exe: none, ns: none, exec: false, flags: 0, pgroup: 0, blocked: 0,
+        let none = Handle(id: -1, kind: HandleKind.Other, map: false, transfer: false)
+        Spawn(active: false, image: none, ns: none, exec: false, flags: 0, pgroup: 0, blocked: 0,
               ignored: 0, umask: 0, timer_left: 0, timer_interval: 0, length: 0, arg_bytes: 0,
               fd_count: 0, taken: 0, record: -1, numbers: Vector<Int>(),
               inlets: Vector<Handle>(), fds_started: false, seq: 0)
@@ -219,6 +243,9 @@ public struct Procd<H: Host> {
     conns: Vector<Conn>,
     spawns: Vector<Spawn>,
     answers: Vector<Delivery>,
+    /// The kernel pids of images `procd` ended whose deaths are not yet read:
+    /// each still counts against `PROCS_MAX`.
+    retired: Vector<Int>,
     next_pid: Int,
     seq: Int,
     finished: Bool,
@@ -231,7 +258,8 @@ extension Procd<H: Host> {
     /// A server with no process, over `host`.
     public static func new(host: H) -> Procd<H> {
         Procd<H>(host: move host, procs: Vector<Proc>(), conns: Vector<Conn>(),
-                 spawns: Vector<Spawn>(), answers: Vector<Delivery>(), next_pid: 1, seq: 0,
+                 spawns: Vector<Spawn>(), answers: Vector<Delivery>(),
+                 retired: Vector<Int>(), next_pid: 1, seq: 0,
                  finished: false, finished_status: 0)
     }
 
@@ -340,7 +368,8 @@ extension Procd<H: Host> {
             i = i + 1
         }
         try! self.procs.push(Proc(pid: 0, kpid: -1, parent: 0, pgid: 0, sid: 0, conn: -1,
-                                  live: false, zombie: false, status: 0, holding: false,
+                                  live: false, zombie: false, status: 0, may_spawn: false,
+                                  holding: false,
                                   fence_due: false, held: SigSet.empty(),
                                   backlog: SigSet.empty()))
         self.procs.len() - 1
@@ -368,6 +397,12 @@ extension Procd<H: Host> {
             i = i + 1
         }
         return n
+    }
+
+    /// How many processes `PROCS_MAX` counts: the table's, zombies included,
+    /// and the ended images whose deaths are not yet read.
+    public func procs_counted(&self) -> Int {
+        self.process_count() + self.retired.len()
     }
 
     /// How many half-built spawns there are.
@@ -450,6 +485,22 @@ extension Procd<H: Host> {
         }
     }
 
+    /// The client of a held `Wait` no longer waits on it (its claim is let
+    /// go): the wait is dropped and never answered. A ticket not held on the
+    /// connection is ignored.
+    public func claim_let_go(&var self, conn: Int, ticket: Int) {
+        if conn < 0 || conn >= self.conns.len() || not self.conns[conn].open { return }
+        var keep = Vector<HeldWait>()
+        var i = 0
+        while i < self.conns[conn].waits.len() {
+            if self.conns[conn].waits[i].ticket != ticket {
+                try! keep.push(self.conns[conn].waits[i])
+            }
+            i = i + 1
+        }
+        self.conns[conn].waits = move keep
+    }
+
     /// A message that did not decode: it is an op that is none, so a half-built
     /// spawn on the connection is released, and the answer is `EINVAL`.
     public func malformed(&var self, conn: Int, handles: &[Handle]) -> Served {
@@ -481,7 +532,7 @@ extension Procd<H: Host> {
     /// an exec held.
     func abandon(&var self, c: Int) {
         if not self.spawns[c].active { return }
-        self.host.release(self.spawns[c].exe)
+        self.host.release(self.spawns[c].image)
         self.host.release(self.spawns[c].ns)
         var i = 0
         while i < self.spawns[c].inlets.len() {
@@ -525,13 +576,18 @@ extension Procd<H: Host> {
             self.abandon(c)
             return refuse(Errno.EINVAL)
         }
-        if handles.len() != BEGIN_HANDLES || not handles[0].inlet || not handles[1].inlet {
+        if not self.conn_may_spawn(c) {
+            self.release_slice(&handles)
+            return refuse(Errno.EPERM)
+        }
+        if handles.len() != BEGIN_HANDLES || not handles[0].is_image() || not handles[1].is_inlet() {
             self.release_slice(&handles)
             return refuse(Errno.EINVAL)
         }
         let exec = (b.flags & FLAG_EXEC) != 0
-        let known = FLAG_EXEC | FLAG_SETPGROUP | FLAG_SETSID
-        if (b.flags & ~known) != 0 || (exec && (b.flags & (FLAG_SETPGROUP | FLAG_SETSID)) != 0) {
+        let known = FLAG_EXEC | FLAG_SETPGROUP | FLAG_SETSID | FLAG_NOSPAWN
+        let exclusive = FLAG_SETPGROUP | FLAG_SETSID | FLAG_NOSPAWN
+        if (b.flags & ~known) != 0 || (exec && (b.flags & exclusive) != 0) {
             self.release_slice(&handles)
             return refuse(Errno.EINVAL)
         }
@@ -592,7 +648,7 @@ extension Procd<H: Host> {
             self.procs[owner].backlog.clear()
             self.procs[owner].fence_due = not self.host.post_fence(self.procs[owner].kpid)
         }
-        self.spawns[c] = Spawn(active: true, exe: handles[0], ns: handles[1], exec: exec,
+        self.spawns[c] = Spawn(active: true, image: handles[0], ns: handles[1], exec: exec,
                                flags: b.flags, pgroup: b.pgroup, blocked: b.blocked,
                                ignored: b.ignored, umask: b.umask, timer_left: b.timer_left,
                                timer_interval: b.timer_interval, length: b.length,
@@ -679,7 +735,7 @@ extension Procd<H: Host> {
         }
         var i = 0
         while i < count {
-            if not handles[i].inlet {
+            if not handles[i].is_inlet() {
                 self.release_slice(&handles)
                 self.abandon(c)
                 return refuse(Errno.EINVAL)
@@ -765,6 +821,10 @@ extension Procd<H: Host> {
                 return refuse(Errno.ESRCH)
             }
         }
+        if self.procs_counted() >= PROCS_MAX {
+            self.abandon(c)
+            return refuse(Errno.EAGAIN)
+        }
         var pid = self.next_pid
         var parent = 0
         var group = Group(pgid: 0, sid: 0)
@@ -793,7 +853,11 @@ extension Procd<H: Host> {
         let blocked = self.spawns[c].blocked & ~uncatchable
         let ignored = self.spawns[c].ignored & ~uncatchable
         let umask = self.spawns[c].umask & 0o777
-        let header = RecordHeader(flags: if exec { RECORD_EXEC } else { 0 }, pid: pid,
+        let may_spawn = self.conn_may_spawn(c) && (self.spawns[c].flags & FLAG_NOSPAWN) == 0
+        var record_flags: UInt32 = 0
+        if exec { record_flags = record_flags | RECORD_EXEC }
+        if not may_spawn { record_flags = record_flags | RECORD_NOSPAWN }
+        let header = RecordHeader(flags: record_flags, pid: pid,
                                   ppid: parent, pgid: group.pgid, sid: group.sid,
                                   umask: umask, block_len: length,
                                   blocked: blocked, ignored: ignored,
@@ -807,7 +871,7 @@ extension Procd<H: Host> {
         }
         let conn = self.open_conn(pid)
         let spec = ChildSpec(pid: pid, parent: parent, exec: exec, conn: conn,
-                             executable: self.spawns[c].exe, namespace: self.spawns[c].ns,
+                             image: self.spawns[c].image, namespace: self.spawns[c].ns,
                              numbers: self.spawns[c].numbers.copy(),
                              inlets: self.spawns[c].inlets.copy(),
                              record: self.spawns[c].record, pgid: group.pgid, sid: group.sid,
@@ -825,10 +889,12 @@ extension Procd<H: Host> {
             let idx = self.proc_slot()
             self.procs[idx] = Proc(pid: pid, kpid: kpid, parent: parent, pgid: group.pgid,
                                    sid: group.sid, conn: conn, live: true, zombie: false,
-                                   status: 0, holding: false, fence_due: false,
-                                   held: SigSet.empty(), backlog: SigSet.empty())
+                                   status: 0, may_spawn: may_spawn, holding: false,
+                                   fence_due: false, held: SigSet.empty(),
+                                   backlog: SigSet.empty())
             try self.host.start(kpid) catch {
                 self.host.kill(kpid, SIGKILL)
+                try! self.retired.push(kpid)
                 self.procs[idx].live = false
                 self.procs[idx].kpid = -1
                 self.close_conn(conn)
@@ -841,17 +907,28 @@ extension Procd<H: Host> {
         // starts under the old pid.
         let old_kpid = self.procs[caller].kpid
         self.host.kill(old_kpid, SIGKILL)
+        try! self.retired.push(old_kpid)
         self.close_conn(c)
         self.procs[caller].kpid = kpid
         self.procs[caller].conn = conn
         try self.host.start(kpid) catch {
             self.host.kill(kpid, SIGKILL)
+            try! self.retired.push(kpid)
             self.end_hold(caller)
             self.end_process(caller, status_signaled(SIGKILL as UInt32))
             return Served.Silent
         }
         self.end_hold(caller)
         Served.Silent
+    }
+
+    /// Whether what a connection spawns may spawn in turn: a connection no
+    /// process owns may, the image having given its launcher the right.
+    func conn_may_spawn(&self, c: Int) -> Bool {
+        let owner = self.conns[c].pid
+        if owner == 0 { return true }
+        let idx = self.find_pid(owner)
+        return idx >= 0 && self.procs[idx].may_spawn
     }
 
     /// The pid that owns a connection and is a parent to what it spawns: the
@@ -932,6 +1009,18 @@ extension Procd<H: Host> {
         match self.try_wait(caller, who, options) {
             case Some(reply) -> return Served.Now(reply),
             case None -> {},
+        }
+        if self.conns[c].waits.len() >= WAITS_HELD_MAX {
+            // The oldest is answered `EINTR` and the newcomer takes its place.
+            let oldest = self.conns[c].waits[0]
+            try! self.answers.push(Delivery(ticket: oldest.ticket, reply: Reply.refused(Errno.EINTR)))
+            var keep = Vector<HeldWait>()
+            var i = 1
+            while i < self.conns[c].waits.len() {
+                try! keep.push(self.conns[c].waits[i])
+                i = i + 1
+            }
+            self.conns[c].waits = move keep
         }
         try! self.conns[c].waits.push(HeldWait(ticket: ticket, who: who, options: options))
         Served.Held
@@ -1074,10 +1163,19 @@ extension Procd<H: Host> {
 
     // -- ends ----------------------------------------------------------------
 
-    /// A process ended, as the kernel says. A kernel pid the table does not
-    /// know, such as the old image of an exec, is ignored: that death is not
-    /// reported.
+    /// A process ended, as the kernel says. An ended image (an exec's old one)
+    /// stops counting against `PROCS_MAX` and its death is not reported; any
+    /// other kernel pid the table does not know is ignored.
     public func died(&var self, kpid: Int, death: &DeathRecord) {
+        var r = 0
+        while r < self.retired.len() {
+            if self.retired[r] == kpid {
+                self.retired.swap(r, self.retired.len() - 1)
+                let _ = self.retired.pop()
+                return
+            }
+            r = r + 1
+        }
         let idx = self.find_kpid(kpid)
         if idx < 0 { return }
         self.end_process(idx, death.status_word())

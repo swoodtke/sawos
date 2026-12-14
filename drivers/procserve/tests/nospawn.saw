@@ -1,0 +1,155 @@
+// The spawn right: a bit per process, inherited, dropped for a child by
+// SpawnBegin's FLAG_NOSPAWN, kept across an exec, and held by a connection no
+// process owns; and what a process without it is answered.
+
+import procproto.{Areas, Errno, FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETSID, ProcRequest, RECORD_EXEC,
+                  RECORD_NOSPAWN, Reply, read_record}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func clean(r: &Rig, what: String) {
+    check(r.core.host.handles_held() == 0, "{what}: no handle left held")
+    check(r.core.host.charged == 0, "{what}: no charge left")
+    check(r.core.host.records_held() == 0, "{what}: no record left held")
+    check(r.core.spawns_pending() == 0, "{what}: no spawn left half-built")
+}
+
+/// A child of `parent` made with `flags`: its pid.
+func spawn_flagged(r: &var Rig, parent: Int, flags: UInt32) -> Int {
+    let conn = r.conn_of(parent)
+    let s = r.spawn(conn, &Plan.minimal(), flags)
+    r.reply(&s).id
+}
+
+/// The flags of the header of the record of the last process made.
+func last_flags(r: &Rig) -> UInt32 {
+    let made = r.core.host.made.len() - 1
+    let view = try! read_record(&r.core.host.made[made].record)
+    view.header.flags
+}
+
+func a_child_of_a_connection_no_process_owns_has_the_right() {
+    var r = Rig.new()
+    let a = r.boot()
+    check(r.core.process(a)!.may_spawn, "pid 1 may spawn")
+    check(last_flags(&r) == 0, "its record carries no flag")
+    let outside = r.external()
+    let s = r.spawn(outside, &Plan.minimal(), 0)
+    check(r.is_ok(&s), "another first program")
+    check(last_flags(&r) == 0, "with the right too")
+    let dropped = r.spawn(outside, &Plan.minimal(), FLAG_NOSPAWN)
+    check(r.is_ok(&dropped), "a first program without it")
+    check(last_flags(&r) == RECORD_NOSPAWN, "its record carries the flag")
+    check(not r.core.process(3)!.may_spawn, "and the table")
+    clean(&r, "external")
+}
+
+func the_right_is_inherited() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    check(r.core.process(b)!.may_spawn && r.core.process(c)!.may_spawn, "children and grandchildren")
+    check(last_flags(&r) == 0, "no flag in the grandchild's record")
+}
+
+func a_parent_drops_the_right_for_one_child_only() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let s = r.spawn(ca, &Plan.minimal(), FLAG_NOSPAWN)
+    check(r.is_ok(&s), "a spawn that drops the right")
+    check(last_flags(&r) == RECORD_NOSPAWN, "the flag is written when the right is dropped")
+    let b = r.reply(&s).id
+    check(not r.core.process(b)!.may_spawn, "the child lacks it")
+    check(r.core.process(a)!.may_spawn, "the parent keeps it")
+    let sibling = r.child_of(a)
+    check(r.core.process(sibling)!.may_spawn, "a sibling has it")
+    check(last_flags(&r) == 0, "and no flag")
+    clean(&r, "drop")
+}
+
+func a_process_without_the_right_is_answered_eperm_and_nothing_is_allocated() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = spawn_flagged(&var r, a, FLAG_NOSPAWN)
+    let cb = r.conn_of(b)
+    let made = r.core.host.made.len()
+    let events = r.core.host.events.len()
+    let held_before = r.core.host.handles_held()
+    var plan = Plan.with_fds(2)
+    var s = r.begin(cb, &plan, 0)
+    check(r.errno(&s) == Errno.EPERM, "a SpawnBegin is EPERM")
+    check(r.core.host.handles_held() == held_before, "its handles were released")
+    clean(&r, "spawn")
+    s = r.begin(cb, &plan, FLAG_EXEC)
+    check(r.errno(&s) == Errno.EPERM, "an exec is EPERM too")
+    clean(&r, "exec")
+    // The meta is not judged: a request that is wrong in every other way is
+    // still EPERM.
+    var h = r.begin_handles()
+    s = r.send(cb, &ProcRequest.SpawnBegin(0xFFFF, 0, 0, 0, 0, 0, 0, 0, -1, -1), &h, &Areas.none())
+    check(r.errno(&s) == Errno.EPERM, "before its meta is judged")
+    clean(&r, "meta")
+    check(r.core.host.made.len() == made && r.core.host.events.len() == events, "the host was asked nothing")
+    check(r.core.host.charged == 0 && r.core.host.records_held() == 0, "no record was allocated")
+    check(r.core.process(b)!.may_spawn == false, "the right never comes back")
+    // The process is otherwise served.
+    let g = r.call(cb, ProcRequest.GetPgid(0))
+    check(r.is_ok(&g), "its other requests are served")
+}
+
+func an_exec_keeps_the_callers_right() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let s = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    check(s == Served.Silent, "an exec")
+    check(last_flags(&r) == RECORD_EXEC, "no drop in the new image's record")
+    check(r.core.process(b)!.may_spawn, "the table keeps the bit")
+    let again = spawn_flagged(&var r, b, 0)
+    check(again > b, "the new image may spawn")
+}
+
+func an_exec_of_a_process_without_the_right_is_refused() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = spawn_flagged(&var r, a, FLAG_NOSPAWN)
+    let cb = r.conn_of(b)
+    let s = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.errno(&s) == Errno.EPERM, "EPERM")
+    check(r.core.process(b)!.kpid == r.kpid_of(b) && r.core.host.kills(r.kpid_of(b)) == 0, "not ended")
+    clean(&r, "exec without")
+}
+
+func no_spawn_beside_exec_is_einval() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    var s = r.begin(cb, &Plan.minimal(), FLAG_EXEC | FLAG_NOSPAWN)
+    check(r.errno(&s) == Errno.EINVAL, "FLAG_NOSPAWN beside FLAG_EXEC")
+    clean(&r, "nospawn exec")
+    s = r.begin(cb, &Plan.minimal(), FLAG_EXEC | FLAG_SETSID)
+    check(r.errno(&s) == Errno.EINVAL, "FLAG_SETSID beside FLAG_EXEC, as before")
+    clean(&r, "setsid exec")
+    check(r.core.process(b)!.may_spawn, "the caller keeps its right")
+}
+
+func main() {
+    a_child_of_a_connection_no_process_owns_has_the_right()
+    the_right_is_inherited()
+    a_parent_drops_the_right_for_one_child_only()
+    a_process_without_the_right_is_answered_eperm_and_nothing_is_allocated()
+    an_exec_keeps_the_callers_right()
+    an_exec_of_a_process_without_the_right_is_refused()
+    no_spawn_beside_exec_is_einval()
+}
