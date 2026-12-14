@@ -3315,17 +3315,18 @@ a request with its areas needs SO-271 too.
 | U20 | **libc-test's subset** (SO-276's findings, Section 6.7): `tools/vendor` for libc-test with its pin (the commit and the uncompressed tar's SHA-256), the 347 tests sorted as SO-276 sorted them, the five patches, the expected-failure list (42 with the patches, each with its reason, `api/unistd.c` among them), the suite image's environment (`/tmp`, `/dev/null`, `/dev/zero`, `/bin/sh`, `echo`, a time-zone file), its shards. The math tests' rounding modes and flags need no kernel work: the arm64 kernel saves `FPCR` and `FPSR` per thread in its FP area (`hal/arm64/kernel/lib.saw`, `FP_AREA_BYTES`), and U3's helpers honour them. | U3, U18 | the subset green against its list under `--full` on `arm64-hvf`: 305 pass, 42 fail as listed, none hung; each patch's test red without its patch | Q6 |
 | U21 | **toybox's own tests** (layer 4): the `.test` files for the configured commands run by toysh through the runner, their `SUB` testcases, the expected-failure list, its shards and the gate's quick shard. M6's last unit: it lands when the list holds only what M6 chose not to support, with U19's and U20's suites green under `--full`. | U17, U18, U19, U20 | the toybox suite green against its list under `--full` on `arm64-hvf` | Q14 |
 
-U2, U3, U4 and U11 can start at once; U1 and U5 soon after. Once U6 lands,
-U7 to U10 are four independent units. U14a needs only U11 and lands before
-both U12 and U14b; after U14b, U14c and U14f are independent, and after
-U14c, U14d and U14g; U14e follows U14d. The protocol and server cores (U4,
-U10's and U11's cores, U13's line discipline) are hosted and need no board
-and no kernel change. SO-269 to SO-271 must land before U6; SO-272 to
-SO-274 (two cores and the boards, the `sos` API, the profile case) are not on
-M6's path, though the servers use the typed API when it is there. U18's host
-side can be built against fixture transcripts before U16 lands; its guest
-side needs U16. The suites' home profile, `arm64-hvf`, is SO-275's; until it
-lands, U18 to U21 run on TCG arm64.
+U2, U3, U4 and U11 can start at once; U1 and U5 soon after. Once U6 lands, U7
+to U10 are four independent units. U12 is three units: U12a and U12b are
+independent, U12c follows both, and a row that builds on U12 builds on U12c.
+U14a needs only U11 and lands before both U12a and U14b; after U14b, U14c and
+U14f are independent, and after U14c, U14d and U14g; U14e follows U14d. The
+protocol and server cores (U4, U10's and U11's cores, U13's line discipline)
+are hosted and need no board and no kernel change. SO-269 to SO-271 must land
+before U6; SO-272 to SO-274 (two cores and the boards, the `sos` API, the
+profile case) are not on M6's path, though the servers use the typed API when
+it is there. U18's host side can be built against fixture transcripts before
+U16 lands; its guest side needs U16. The suites' home profile, `arm64-hvf`,
+is SO-275's; until it lands, U18 to U21 run on TCG arm64.
 
 ## 8. The owner's rulings
 
