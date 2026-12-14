@@ -3703,6 +3703,12 @@ _SYSTEM_RIGHTS = ("Transfer", "Mint", "Debug", "Shutdown", "ClockGet",
 # rights keeps.
 _CHILD_SYSTEM = ("Transfer", "Debug", "ClockGet", "ProcessSelf")
 
+# The rights `tests/stock-spawner`'s declaration names: `debug`,
+# `process-self` and the spawner's seven.
+_SPAWNER_SYSTEM = ("Debug", "ProcessSelf", "ProcessCreate", "Mint",
+                   "SlabDonate", "TierGet", "StatsRegionMap", "InterruptBind",
+                   "ProcessObserve")
+
 
 def _stock_system(name, held=_CHILD_SYSTEM):
     """What a child of a stock root prints of the System handle it was
@@ -3713,9 +3719,12 @@ def _stock_system(name, held=_CHILD_SYSTEM):
     return f"SOS {name}: its System: {rights}"
 
 
-# What a stock root's client prints of the inlet it was given: every right of
-# `PipeInletRight`, held by the launch convention's mask or withheld.
-_STOCK_INLET = "SOS client: its inlet: Transfer yes, Mint no, Post yes, Wait no"
+# What a stock root's client prints of the inlet it was given when its record
+# names no `rights`: every right of `PipeInletRight`, the kind's whole
+# ceiling, and then that it sent through a sibling it minted.
+_STOCK_INLET = ("SOS client: its inlet: Transfer yes, Mint yes, Post yes, "
+                "Wait yes\n"
+                "SOS client: through a sibling it minted")
 
 # What `tests/stock-band-map` prints under its image's band map: the `Rt1`
 # thread runs before the starts return, the `Rt0` thread, at the starter's
@@ -17236,6 +17245,45 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
 
+    # The image's spawner (`tests/images/stock_spawner.toml`): its System
+    # handle keeps what its declaration names, root's System set less
+    # `Shutdown`, `Console` and `EntropyAdd` beside the launch convention's.
+    {
+        "name": "stock_spawner",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "stock_spawner.toml"},
+        "expect_out": ["{banner}",
+                       _stock_system("spawner", held=_SPAWNER_SYSTEM),
+                       "root: spawner ended status=65536"],
+        "expect_tail": "root: spawner ended status=65536",
+        "expect_clean_exit": True,
+    },
+
+    # A client whose record names `post` and `transfer`
+    # (`tests/images/stock_inlet_narrow.toml`) keeps those alone of its
+    # inlet, and sends through it as it was given; `stock_root`'s client,
+    # whose record names none, keeps the kind's whole ceiling.
+    {
+        "name": "stock_inlet_narrow",
+        "arches": ["riscv32"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "stock_inlet_narrow.toml"},
+        "expect_out": ["{banner}",
+                       "SOS server: record 2 PipeOutlet",
+                       "SOS narrow: record 2 PipeInlet",
+                       _stock_system("narrow"),
+                       "SOS narrow: its inlet: Transfer yes, Mint no, Post "
+                       "yes, Wait no\n"
+                       "SOS server: asked 41",
+                       "SOS narrow: sent 41, answered 42",
+                       "root: client ended status=65536",
+                       "SOS server: no client is left",
+                       "root: server ended status=65536"],
+        "expect_tail": "root: server ended status=65536",
+        "expect_clean_exit": True,
+    },
+
     # Two processes whose rights ceilings come from their declarations'
     # `[ceilings]` (`tests/images/stock_ceilings.toml`), which root narrows
     # before it gives anything. `ceilings` reads its ceiling of each kind
@@ -24993,6 +25041,39 @@ def _ns_mutants(cases):
 TEST_CASES += _ns_mutants(TEST_CASES)
 
 
+def _stock_inlet_mutants(cases):
+    """The stock root's grants of System rights and of client inlets, each
+    held to a copy of the root with one slip (a `("package", ...)` row of
+    `mutate`), red when the case sees it:
+
+    - `stock_root_mutant_fixed_inlet`: root mints every client inlet with
+      `Post` and `Transfer`, whatever its record keeps, so a client with no
+      `rights` reads neither `Mint` nor `Wait`.
+    - `stock_spawner_mutant_plan_name`: root's mask leaves out `SlabDonate`,
+      so the spawner's System handle lacks it.
+    """
+    by = {c["name"]: c for c in cases}
+    main = ("package", "root", "src/main.saw")
+    return [
+        dict(by["stock_root"], name="stock_root_mutant_fixed_inlet",
+             expect_red=True,
+             red_by=["SOS client: its inlet: Transfer yes, Mint no, Post yes, "
+                     "Wait no"],
+             mutate=[(*main,
+                      "r.keep | (PipeInletRight.Transfer as UInt32)",
+                      "(PipeInletRight.Post | PipeInletRight.Transfer)")]),
+        dict(by["stock_spawner"], name="stock_spawner_mutant_plan_name",
+             expect_red=True,
+             red_by=["SlabDonate no"],
+             mutate=[(*main,
+                      "case SlabDonate -> SystemRight.SlabDonate as UInt32,",
+                      "case SlabDonate -> 0,")]),
+    ]
+
+
+TEST_CASES += _stock_inlet_mutants(TEST_CASES)
+
+
 def _posix_start_mutants(cases):
     """The POSIX start-up cases' checks, each held to a copy of the backend
     with one slip (a `("package", ...)` row of `mutate`), red when the case
@@ -28405,30 +28486,30 @@ HOSTED_MUTANTS = [
          new='"-Oz"',
          test='kernel_args',
          why="a kernel is built at -Oz whatever level its board states"),
-    dict(name='process-create-granted-to-all', package=SOSIMAGE_DIR,
+    dict(name='spawner-right-granted-to-all', package=SOSIMAGE_DIR,
          file='src/plan.saw',
-         old='let create_ok = not right.equals("process-create") || is_spawner',
+         old='let create_ok = not holds(&spawner, right) || is_spawner',
          new='let create_ok = true',
          test='console_image',
-         why='the plan gives `process-create` to a process that is not the spawner'),
-    dict(name='process-create-named-anywhere', package=SOSIMAGE_DIR,
+         why='the plan gives the spawner\'s rights to a process that is not the spawner'),
+    dict(name='spawner-right-named-anywhere', package=SOSIMAGE_DIR,
          file='src/imagefile.saw',
-         old='    try process_create_right(&image, &decls)\n',
+         old='    try spawner_right(&image, &decls)\n',
          new='',
          test='console_image',
-         why='a declaration naming `process-create` outside the spawner is bound'),
-    dict(name='process-create-ghost-spawner', package=SOSIMAGE_DIR,
+         why='a declaration naming a spawner\'s right outside the spawner is bound'),
+    dict(name='spawner-right-ghost-spawner', package=SOSIMAGE_DIR,
          file='src/imagefile.saw',
          old='        if find_process(&image, target) == None {\n            return refused(image.file, image.spawner_at,',
          new='        if false {\n            return refused(image.file, image.spawner_at,',
          test='console_image',
          why='a `spawner` that names no process of the image is taken'),
-    dict(name='process-create-hand-written-root', package=SOSIMAGE_DIR,
+    dict(name='spawner-right-hand-written-root', package=SOSIMAGE_DIR,
          file='src/product.saw',
-         old='        if d.names_process_create() {\n            return refused(d.file, d.system_record().at, "the process {p.name}\'s `system` record names `process-create`',
-         new='        if false {\n            return refused(d.file, d.system_record().at, "the process {p.name}\'s `system` record names `process-create`',
+         old='        if let right = d.spawner_right_named() {\n            return refused(d.file, d.system_record().at,',
+         new='        if let right = d.spawner_right_named() {\n            if true { continue }\n            return refused(d.file, d.system_record().at,',
          test='tree_descriptions',
-         why='a hand-written root\'s process naming `process-create` is read clean'),
+         why='a hand-written root\'s process naming a spawner\'s right is read clean'),
     dict(name='archive-path-noncanonical', package=SOSIMAGE_DIR,
          file='src/archive.saw',
          old='    if not fault.is_empty() {\n        return refused(file, where_is(&e, "path"),',

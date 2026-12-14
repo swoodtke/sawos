@@ -16,7 +16,8 @@
 //!   byte it was sent plus one; and ends when its last client's end is gone,
 //!   which it is only once its launcher has let go of its own;
 //! - `ask` prints, for each right of `PipeInletRight` by name, whether its
-//!   inlet has it, sends one byte on its connection and prints the answer;
+//!   inlet has it, sends one byte on its connection, through a sibling it mints
+//!   when the inlet keeps `Mint`, and prints the answer;
 //! - `carve_all` carves its device window again and again until the kernel
 //!   refuses, and prints how many carves it got, which is how many IoMemory
 //!   objects the machine had left;
@@ -29,7 +30,7 @@
 //! `AccessDenied` fault, which ends it.
 
 import sos.{System, Process, BootSet, BootHandleKind, IoMemory, PipeOutlet, Pool,
-            SosStatus, Waiter, QuotaKind, SystemRight, PipeInletRight,
+            SosStatus, Waiter, QuotaKind, SystemRight, PipeInlet, PipeInletRight,
             PIPE_BODY_BYTES}
 
 static EXIT_OK: UInt = 0
@@ -260,7 +261,17 @@ func answer(s: &Started, name: String, outlet: &PipeOutlet, waiter: &Waiter, poo
     let _ = s.proc.exit(EXIT_OK)
 }
 
-/// Send `byte` on the client end `inlet_tag` and print the answer.
+/// Send `byte` on `inlet` and answer the byte the server replied with.
+func exchange(inlet: &PipeInlet, byte: UInt8) -> Result<UInt8, SosStatus> {
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    body[0] = byte
+    let reply = try inlet.send(body: &body, len: 1)
+    return reply.bytes[0]
+}
+
+/// Send `byte` on the client end `inlet_tag` and print the answer. An end
+/// that keeps `Mint` sends through a sibling it mints, as a second holder of
+/// the same connection.
 public func ask(boot_handle: UInt, name: String, inlet_tag: UInt, byte: UInt8) {
     guard var s = begin(boot_handle, name) else { return }
     var record = s.set.take(inlet_tag)!
@@ -270,14 +281,24 @@ public func ask(boot_handle: UInt, name: String, inlet_tag: UInt, byte: UInt8) {
         return
     }
     print("SOS {}: its inlet: {}", name, inlet_rights(rights))
-    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
-    body[0] = byte
-    let reply = try inlet.send(body: &body, len: 1) catch {
-        fail(&s.system, &s.proc, name, "send", error)
-        return
+    var answered: UInt8 = 0
+    if (rights & (PipeInletRight.Mint as UInt32)) != 0 {
+        let sibling = try inlet.mint() catch {
+            fail(&s.system, &s.proc, name, "mint", error)
+            return
+        }
+        print("SOS {}: through a sibling it minted", name)
+        answered = try exchange(&sibling, byte) catch {
+            fail(&s.system, &s.proc, name, "send", error)
+            return
+        }
+    } else {
+        answered = try exchange(&inlet, byte) catch {
+            fail(&s.system, &s.proc, name, "send", error)
+            return
+        }
     }
-    print("SOS {}: sent {}, answered {}", name, byte, reply.bytes[0])
-    let _ = move reply
+    print("SOS {}: sent {}, answered {}", name, byte, answered)
     let _ = s.proc.exit(EXIT_OK)
 }
 

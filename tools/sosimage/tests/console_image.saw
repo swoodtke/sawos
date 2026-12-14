@@ -196,7 +196,7 @@ func console_right() {
     expect(rights_of(&masked, 1), "", "the grant withholds it from a client")
     // An image's default rights cannot name it.
     expect(read_refusal(with_system(join(&image_lines()), "rights = [\"console\"]\n")),
-           "i.toml: line 10, column 11: `rights` in [system] names `console`, which an image may not name: an image's default keeps at most `debug`, `process-self`, `clock-get`, `transfer` and `random`; `console` and `process-create` are named only by the declarations of the image's console and its spawner, and any other System right is its launcher's to give",
+           "i.toml: line 10, column 11: `rights` in [system] names `console`, which an image may not name: an image's default keeps at most `debug`, `process-self`, `clock-get`, `transfer` and `random`; `console` and the spawner's seven are named only by the declarations of the image's console and its spawner, and any other System right is its launcher's to give",
            "the image's default")
 }
 
@@ -214,8 +214,8 @@ func spawning() -> Declaration {
 // elsewhere, a spawner the image has no process of, and the key in a
 // hand-written root.
 func process_create_right() {
-    assert(spawning().names_process_create(), "the spawner names it")
-    assert(not beat().names_process_create(), "beat names none")
+    assert(spawning().spawner_right_named() != None, "the spawner names it")
+    assert(beat().spawner_right_named() == None, "beat names none")
     let named = with_line(6, "console = \"console.uart\"\nspawner = \"beat\"")
     var d = decls()
     d[3] = spawning()
@@ -260,11 +260,116 @@ func process_create_right() {
     // An image's default rights cannot name it, and a hand-written root has
     // no spawner.
     expect(read_refusal(with_system(join(&image_lines()), "rights = [\"process-create\"]\n")),
-           "i.toml: line 10, column 11: `rights` in [system] names `process-create`, which an image may not name: an image's default keeps at most `debug`, `process-self`, `clock-get`, `transfer` and `random`; `console` and `process-create` are named only by the declarations of the image's console and its spawner, and any other System right is its launcher's to give",
+           "i.toml: line 10, column 11: `rights` in [system] names `process-create`, which an image may not name: an image's default keeps at most `debug`, `process-self`, `clock-get`, `transfer` and `random`; `console` and the spawner's seven are named only by the declarations of the image's console and its spawner, and any other System right is its launcher's to give",
            "the image's default")
     expect(read_refusal(with_line(6, "spawner = \"beat\"").replace("package = \"stock\"", "package = \"hand\"")),
            "i.toml: line 6, column 1: `spawner` in [image] is the stock root's: a hand-written root gives its own System handles, and its description says what it gives",
            "a hand-written root")
+}
+
+// The spawner's names, beside `process-create`.
+func spawner_names() -> Vector<String> {
+    ["mint", "slab-donate", "tier-get", "stats-region-map", "interrupt-bind", "process-observe"]
+}
+
+// `beat` naming `rights` in its System record.
+func beat_with(rights: String) -> Declaration {
+    decl(["format = 1", "arena = 0x1000",
+          "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+          "rights = [{rights}]",
+          "[quota]", "handles = 2"],
+         "beat/process.toml")
+}
+
+// The spawner's whole set: root's System set less `shutdown`, `console` and
+// `entropy-add`. The plan gives each name to the image's spawner alone, the
+// builder refuses each by name in another process and `console` and
+// `entropy-add` in the spawner's as before.
+func spawner_set() {
+    let all = "\"process-self\", \"process-create\", \"mint\", \"slab-donate\", \"tier-get\", \"stats-region-map\", \"interrupt-bind\", \"process-observe\""
+    let named = with_line(6, "console = \"console.uart\"\nspawner = \"beat\"")
+    var d = decls()
+    d[3] = beat_with(all)
+    expect(bind_refusal_with(named, &d), "", "the spawner names the set")
+    let plan = planned_with(named, &d)
+    expect(rights_of(&plan, 3),
+           "process-self | process-create | mint | slab-donate | tier-get | stats-region-map | interrupt-bind | process-observe",
+           "the plan gives the spawner the set")
+    let module = plan_module(&plan, "boxed").join("\n")
+    let names: Vector<String> = ["ProcessCreate", "Mint", "SlabDonate", "TierGet", "StatsRegionMap",
+                                 "InterruptBind", "ProcessObserve"]
+    var k = 0
+    while k < names.len() {
+        let n = names.get(k) ?? ""
+        assert(module.contains("    try! rights.push(RightName.{n})"), "the module names {n}")
+        k = k + 1
+    }
+
+    // Each name is refused by name in a process that is not the spawner.
+    var other = decls()
+    k = 0
+    while k < spawner_names().len() {
+        let n = spawner_names().get(k) ?? ""
+        other[3] = beat_with("\"{n}\"")
+        expect(bind_refusal_with(join(&image_lines()), &other),
+               "beat/process.toml: line 3, column 3: the process beat's `system` record names `{n}`, which the stock root gives only to the image's spawner, and the image boxed names no spawner",
+               "{n}, no spawner")
+        expect(bind_refusal_with(with_line(6, "console = \"console.uart\"\nspawner = \"hello\""), &other),
+               "beat/process.toml: line 3, column 3: the process beat's `system` record names `{n}`, which the stock root gives only to the image's spawner, hello",
+               "{n}, another process the spawner")
+        k = k + 1
+    }
+
+    // The grant gives each to the spawner alone, whatever reached the plan.
+    let b = board()
+    let image = try! ImageFile.parse(named, "i.toml", &b, 4)
+    let plain_decls = decls()
+    let bound = try! bind(&image, &b, &plain_decls, 4)
+    var client = decls()
+    client[1] = beat_with(all)
+    let masked = try! plan_image(&image, &b, &client, &bound, 4)
+    expect(rights_of(&masked, 1), "process-self", "the grant withholds the set from a client")
+
+    // `console` stays the console's, and `entropy-add` is refused to every
+    // declaration, the spawner's included.
+    var greedy = decls()
+    greedy[3] = beat_with("\"process-create\", \"console\"")
+    expect(bind_refusal_with(named, &greedy),
+           "beat/process.toml: line 3, column 3: the process beat's `system` record names `console`, which the stock root gives only to the process serving the image's console, console",
+           "console in the spawner's")
+    var entropy_text = Vector<String>()
+    try! entropy_text.push("format = 1")
+    try! entropy_text.push("arena = 0x1000")
+    try! entropy_text.push("[[boot]]")
+    try! entropy_text.push("name = \"system\"")
+    try! entropy_text.push("kind = \"system\"")
+    try! entropy_text.push("tag = 1")
+    try! entropy_text.push("rights = [\"process-create\", \"entropy-add\"]")
+    let refused = match Declaration.parse(join(&entropy_text), "beat/process.toml") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    assert(refused.contains("`rights` names `entropy-add`"), "entropy-add in the spawner's: {refused}")
+
+    // A client's inlet word: a record naming no `rights` carries the
+    // `pipe-inlet` ceiling's whole word, and one
+    // naming its own carries those alone.
+    let whole: UInt32 = 0xffff_ffff
+    var inlets = decls()
+    let narrowed = decl(["format = 1", "arena = 0x1000",
+          "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+          "[[boot]]", "name = \"uart\"", "kind = \"client\"", "protocol = \"uartproto\"", "tag = 2",
+          "rights = [\"post\", \"transfer\"]"],
+         "hello/process.toml")
+    let wide = planned_with(join(&image_lines()), &inlets)
+    borrow let c = wide.children[1] {
+        assert((c.records.get(1)!).keep == whole, "a client with no `rights`: post, wait, transfer, mint")
+    }
+    inlets[1] = move narrowed
+    let narrow = planned_with(join(&image_lines()), &inlets)
+    borrow let c = narrow.children[1] {
+        assert((c.records.get(1)!).keep == 0x101, "a client naming post and transfer: those alone")
+    }
 }
 
 // Root's part of an image that names a console: the plan names the console's
@@ -620,5 +725,6 @@ func main() {
 
     console_right()
     process_create_right()
+    spawner_set()
     console_plan()
 }

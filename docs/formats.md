@@ -119,9 +119,13 @@ The one record of the System handle. Its tag is the start tag.
   `process-self`, `clock-get`, `transfer`, `random`), or in an image that
   names a console the four without `debug`. The rights the process's System
   handle keeps, and exactly those: an empty list gives none. The `console`
-  right is the console driver's alone, and the `process-create` right, the
-  right to make processes, is the image's spawner's alone (`[image] spawner`).
-  Set it to give a process fewer rights than its image's default.
+  right is the console driver's alone. The spawner's seven, `process-create`
+  (the right to make processes), `mint`, `slab-donate`, `tier-get`,
+  `stats-region-map`, `interrupt-bind` and `process-observe`, are the image's
+  spawner's alone (`[image] spawner`): with the launch convention's five they
+  are root's System set less `shutdown`, `console` and `entropy-add`, which no
+  declaration may name. Set it to give a process fewer rights than its image's
+  default.
 
 ### `[[boot]] window`
 
@@ -179,7 +183,11 @@ The client end of a connection.
 - `tag` -- count, required. As for `system`.
 - `protocol` -- name, required. The protocol package's name.
 - `rights` -- list of `pipe-inlet` right names, optional. Default: the whole
-  of the kind's ceiling.
+  of the kind's ceiling (`post`, `wait`, `transfer`, `mint`). The inlet the
+  stock root mints for the record has the keep mask and `transfer`, which the
+  give checks, and the process receives the keep mask. A server that keys its
+  clients by their connection takes a sibling to be the same client, so its
+  clients name `rights` without `mint`.
 
 ### `[[boot]] memory`
 
@@ -435,11 +443,13 @@ package is a hand-written root, whose processes give only `name` and
   `bootplan.CONSOLE_TAG`, so a program written with `main` prints through it,
   and its process alone may name the `console` System right.
 - `spawner` -- process name, optional, stock root only. The process the stock
-  root gives the `process-create` System right, which a declaration names in
-  its `system` record's `rights`. The right is that process's alone: a
-  declaration of any other process that names it is refused, as in an image
-  that names no spawner, and a `spawner` that names no process of the image
-  is refused. An image's `[system] rights` cannot name it.
+  root gives the spawner's seven System rights (`process-create`, `mint`,
+  `slab-donate`, `tier-get`, `stats-region-map`, `interrupt-bind` and
+  `process-observe`), which a declaration names in its `system` record's
+  `rights`. The rights are that process's alone: a declaration of any other
+  process that names one is refused, as in an image that names no spawner,
+  and a `spawner` that names no process of the image is refused. An image's
+  `[system] rights` cannot name them.
 - `arena` -- size, optional, stock root only. The built-in heap of each
   process whose declaration states no `arena`. Set it when most of the
   image's processes need more than 4 KiB.
