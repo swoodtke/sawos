@@ -29,10 +29,13 @@
 //!              one, an interrupt line it binds, a connection's server end or
 //!              an inlet minted from it, each keeping the record's keep word;
 //!              then each of its heaps' pools, keeping `HEAP_POOL_KEEP`;
+//!   attach     make a Waiter and attach every child to it, before any child
+//!              starts: each child holds a handle of its own Process, and a
+//!              Process takes one attachment (spec §2.2);
 //!   start      start every child with its System record's tag;
-//!   supervise  make a Waiter and attach every child to it, release every row
-//!              and connection end root still holds but its inlet of the
-//!              console's connection, and wait for the children's ends.
+//!   supervise  release every row and connection end root still holds but its
+//!              inlet of the console's connection, and wait for the children's
+//!              ends.
 //!
 //! Root is written with `main`: it reaches its System and Process through
 //! `sosmain.context()`, and has no console record, so its lines go through the
@@ -254,6 +257,21 @@ func run(system: &System, proc: &Process, plan: &Plan) -> Result<UInt, Stop> {
         }
         i = i + 1
     }
+    // Every child is attached before the first start: each holds a handle of
+    // its own Process, and a Process takes one attachment, so a child that
+    // attached itself first would fault root's own attach.
+    let waiter = try proc.waiter_create() catch {
+        return stop("supervise", "root", error)
+    }
+    i = 0
+    while i < children.len() {
+        borrow let child = children[i] {
+            try waiter.add(process: &child, key: i as UInt) catch {
+                return stop("supervise", "root", error)
+            }
+        }
+        i = i + 1
+    }
     i = 0
     while i < plan.children.len() {
         borrow let c = plan.children[i] {
@@ -266,7 +284,7 @@ func run(system: &System, proc: &Process, plan: &Plan) -> Result<UInt, Stop> {
         i = i + 1
     }
 
-    let code = try supervise(&proc, &plan, &children, move rows, move ends) catch {
+    let code = try supervise(&proc, move waiter, &plan, &children, move rows, move ends) catch {
         return stop("supervise", "root", error)
     }
     return code
@@ -605,21 +623,13 @@ func give_row(child: &Process, record: &var BootHandle, tag: UInt,
 /// process first, so the claim ends, writes what root holds through the debug
 /// print and stops the watchdog: the error's own line, which `main` prints,
 /// reaches the console.
-func supervise(proc: &Process, plan: &Plan, children: &Vector<Process, Exact>, rows: Rows,
-               ends: Vector<Ends, Exact>) unsafe -> Result<UInt, SosStatus> {
-    let waiter = try proc.waiter_create()
-    var i = 0
-    while i < children.len() {
-        borrow let child = children[i] {
-            try waiter.add(process: &child, key: i as UInt)
-        }
-        i = i + 1
-    }
+func supervise(proc: &Process, waiter: Waiter, plan: &Plan, children: &Vector<Process, Exact>,
+               rows: Rows, ends: Vector<Ends, Exact>) unsafe -> Result<UInt, SosStatus> {
     // What root still holds of the rows and the connections is no child's:
     // releasing it leaves each connection to the ends its children hold, but
-    // for the console's inlet, which root keeps. A child that ended before it
-    // was attached is still reported: attaching a dead Process answers its
-    // death at the first wait. The console's Process sibling and the
+    // for the console's inlet, which root keeps. A child that ended before
+    // root's first wait is still reported: the attachment answers its death at
+    // the first wait. The console's Process sibling and the
     // watchdog's kick are made after the release, which is the step the
     // builder counts them at (`sosimage.plan`'s `console` step).
     var watch = Watch(inlet: None, console: None, kick: None, claims: [None, None, None, None])

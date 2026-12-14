@@ -17219,6 +17219,49 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
 
+    # A child that attaches its own Process to a Waiter of its own at entry
+    # (`tests/images/stock_self_attach*.toml`, `tests/stock-self-attach`),
+    # whose image's band map puts `Normal` above root's level, so root's start
+    # of it preempts root and the attach runs before root's next instruction.
+    # Root attached the child to its Waiter before the start, so the child's
+    # attach is the `BadState` fault (`Faulted` << 16 | 5), which ends the
+    # child alone: root reports it, goes on to the second child and ends with
+    # that child's end.
+    {
+        "name": "stock_self_attach",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "stock_self_attach.toml",
+                       "riscv32-flat": "stock_self_attach_flat.toml",
+                       "arm64": "stock_self_attach_arm64.toml"},
+        "expect_out": ["{banner}",
+                       "SOS selfattach: attaching my own process",
+                       "SOS: process fault: object in the wrong state "
+                       "process={one}",
+                       "root: selfattach ended status=131077",
+                       "root: second ended status=65536"],
+        "expect_tail": "root: second ended status=65536",
+        "expect_clean_exit": True,
+    },
+
+    # The same child placed on core 1 while root runs on core 0
+    # (`tests/images/stock_self_attach_cores*.toml`): root's attachment is
+    # made before the start on this core too, so the child's attach faults it
+    # whichever core runs first.
+    {
+        "name": "stock_self_attach_cores",
+        "arches": ["riscv32", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "stock_self_attach_cores.toml",
+                       "arm64": "stock_self_attach_cores_arm64.toml"},
+        "expect_out": ["{banner}",
+                       "SOS selfattach: attaching my own process",
+                       "SOS: process fault: object in the wrong state "
+                       "process={one}",
+                       "root: selfattach ended status=131077"],
+        "expect_tail": "root: selfattach ended status=131077",
+        "expect_clean_exit": True,
+    },
+
     # A process whose declaration states `bands-alone-above = 3` beside one
     # whose declaration asks for the full band map
     # (`tests/images/refused/stock_band_alone.toml`): the builder refuses the
@@ -24648,6 +24691,37 @@ def _timer_cleared_mutants(cases):
 
 
 TEST_CASES += _timer_cleared_mutants(TEST_CASES)
+
+
+def _stock_attach_mutants(cases):
+    """The stock root's order held to its case: `stock_self_attach_mutant_late`
+    attaches the children after it has started them, so a child whose start
+    preempts root attaches its own Process first, and root's own attach is the
+    `BadState` fault, which ends root and stops the machine."""
+    by = {c["name"]: c for c in cases}
+    attach = ("    i = 0\n"
+              "    while i < children.len() {\n"
+              "        borrow let child = children[i] {\n"
+              "            try waiter.add(process: &child, key: i as UInt) "
+              "catch {\n"
+              "                return stop(\"supervise\", \"root\", error)\n"
+              "            }\n"
+              "        }\n"
+              "        i = i + 1\n"
+              "    }\n")
+    supervise = "    let code = try supervise(&proc, move waiter, "
+    return [
+        dict(by["stock_self_attach"], name="stock_self_attach_mutant_late",
+             expect_red=True,
+             red_by=["SOS: process fault: object in the wrong state "
+                     "process={zero}"],
+             mutate=[("package", "root", "src/main.saw", attach, ""),
+                     ("package", "root", "src/main.saw", supervise,
+                      attach + supervise)]),
+    ]
+
+
+TEST_CASES += _stock_attach_mutants(TEST_CASES)
 
 
 def _ns_mutants(cases):

@@ -1118,7 +1118,11 @@ a reply delivery carries, which is why there is one type and not two — and
   an object that is already attached faults the caller (`BadState`), through
   any holder's handle: the rule binds every holder of the object, so holders
   must agree which of them attaches it, and a giver that attaches an object
-  itself withholds `Wait` when it gives the object on. A claim a wakeable
+  itself withholds `Wait` when it gives the object on. Every child holds a
+  Process handle of itself (`ProcessSelf`) and the default ceiling keeps
+  `Wait`, so a child can attach its own Process: a launcher that attaches its
+  children attaches each one to its Waiter before it starts the child, and
+  an attach by the child after that faults the child. A claim a wakeable
   park holds (§2.1) is refused the same way, `BadState`, whether attached
   borrowing or consuming. `WaiterOp.Add` takes a target, a key and a flags
   word (§5.7).
@@ -6848,12 +6852,16 @@ reserved.
   carve of the register's grain from its device's row, mapped, written, unmapped
   and released; a `set` or a `clear` reads the register first and changes only
   its bits), sets each child's quota rows and band map, narrows its ceilings
-  and gives its records under the launch convention below, starts every
-  child, and supervises. The builder sizes the tables the plan needs, from
-  the plan and the kernel's numbers. Root's table is the most handles root
-  holds at any
-  step, rounded up to whole handle blocks past the body's `MAX_HANDLES`
-  entries; an image's `root-handles`, rounded up the same way, may state it
+  and gives its records under the launch convention below, attaches every
+  child to its one Waiter, starts every child, and supervises. It attaches
+  before it starts because each child holds a Process handle of itself (§2.2,
+  "holders must agree"): a child that attached itself first would fault
+  root's own attach, and one that attaches itself after is the child's fault
+  alone, reported as any child's. The builder sizes the tables the plan
+  needs, from the plan and the kernel's numbers. Root's table is the most
+  handles root holds at any step, rounded up to whole handle blocks past the
+  body's `MAX_HANDLES` entries; an image's `root-handles`, rounded up the
+  same way, may state it
   longer and never shorter.
   The handle blocks the image links are root's and each child's, for its
   `Handle` row past `MAX_HANDLES`; an image's `handle-blocks` may state the
