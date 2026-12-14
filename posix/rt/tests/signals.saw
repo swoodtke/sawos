@@ -1,0 +1,315 @@
+// The core's signal operations over the signal state: `raise_self` of each
+// disposition, a handler that runs once at the operation's return, one that
+// waits for the unblock, the frame writer's mask round trip, `sigaction`'s old
+// action read back, and the signals no action or mask touches.
+
+import sosposix.core.errno.{Errno}
+import sosposix.core.ops.{thread_id}
+import sosposix.core.port.{Port, install}
+import sosposix.core.sigops.{SigHow, raise_self, sigaction, sigaction_of, sigmask}
+import sosposix.core.sigstate.{DEFAULT_ACTION, FLAG_NODEFER, FLAG_RESETHAND, FLAG_RESTART,
+                              SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SIGNALED, SigAction, SigFlags,
+                              SigInfo, SigKind, SigSet, blocked, begin, pending}
+
+static USR1: Int = 10
+static USR2: Int = 12
+static TERM: Int = 15
+
+unsafe static var EXITED: Int = -1
+/// How many times a frame writer ran, the signal and the flags it saw last,
+/// the blocked set it was given and the blocked set in force inside it.
+unsafe static var RUNS: Int = 0
+unsafe static var LAST_SIGNAL: Int = 0
+unsafe static var LAST_FLAGS: UInt = 0
+unsafe static var LAST_HANDLER: UInt = 0
+unsafe static var GIVEN: UInt64 = 0
+unsafe static var DURING: UInt64 = 0
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func fake_exit(code: UInt) unsafe sync {
+    EXITED = Int.from(truncating: code)
+}
+
+func fake_random(at: UInt, len: UInt) sync -> Int {
+    0
+}
+
+func fake_call(fd: Int, call: UInt) sync -> Int {
+    2
+}
+
+func note(handler: UInt, flags: UInt, mask: UInt64, info: UnsafePointer<SigInfo>) unsafe {
+    RUNS = RUNS + 1
+    LAST_SIGNAL = info[0].signo
+    LAST_FLAGS = flags
+    LAST_HANDLER = handler
+    GIVEN = mask
+    DURING = blocked().bits
+}
+
+/// A writer that hands back the mask it was given.
+func keep(handler: UInt, flags: UInt, mask: UInt64, info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    note(handler, flags, mask, info)
+    mask
+}
+
+/// A writer whose handler blocked `SIGUSR2` before it returned.
+func widen(handler: UInt, flags: UInt, mask: UInt64, info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    note(handler, flags, mask, info)
+    mask | 0x800
+}
+
+/// A writer whose handler unblocked everything.
+func clear(handler: UInt, flags: UInt, mask: UInt64, info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    note(handler, flags, mask, info)
+    0
+}
+
+func caught(writer: UInt, mask: SigSet, flags: UInt32) -> SigAction {
+    SigAction(kind: SigKind.Caught, handler: 0x1234, flags: SigFlags(bits: flags), mask: mask,
+              writer: writer)
+}
+
+func ignoring() -> SigAction {
+    SigAction(kind: SigKind.Ignore, handler: 0, flags: SigFlags(bits: 0), mask: SigSet.empty(),
+              writer: 0)
+}
+
+/// A process with nothing blocked, ignored or pending, and no run recorded.
+func fresh() unsafe {
+    begin(0, 0, 0)
+    EXITED = -1
+    RUNS = 0
+    LAST_SIGNAL = 0
+    LAST_FLAGS = 0
+    LAST_HANDLER = 0
+    GIVEN = 0
+    DURING = 0
+}
+
+func raised(signal: Int) unsafe {
+    let _ = try raise_self(signal) catch { panic("raise_self refused {signal}") }
+}
+
+func installed(signal: Int, action: SigAction) unsafe {
+    let _ = try sigaction(signal, action) catch { panic("sigaction refused {signal}") }
+}
+
+func masked(how: SigHow, set: SigSet) unsafe -> SigSet {
+    try sigmask(how, set) catch { panic("sigmask refused") }
+}
+
+/// The error a refused call answered, as its number, or -1.
+func refused(r: Result<SigAction, Errno>) -> Int {
+    match r {
+        case Ok(_) -> -1,
+        case Err(e) -> e as Int,
+    }
+}
+
+func refused_raise(r: Result<Void, Errno>) -> Int {
+    match r {
+        case Ok(_) -> -1,
+        case Err(e) -> e as Int,
+    }
+}
+
+func default_actions() unsafe {
+    fresh()
+    raised(TERM)
+    check(EXITED == (SIGNALED as Int) + TERM, "a default terminate ends with 0x100 | sig")
+    fresh()
+    raised(SIGKILL)
+    check(EXITED == (SIGNALED as Int) + SIGKILL, "SIGKILL raised ends with 0x100 | 9")
+    fresh()
+    raised(SIGCHLD)
+    check(EXITED == -1, "a default-ignore signal is dropped")
+    check(pending().bits == 0, "a dropped signal is not pending")
+    fresh()
+    installed(TERM, ignoring())
+    raised(TERM)
+    check(EXITED == -1 && RUNS == 0, "an ignored signal is dropped")
+    check(pending().bits == 0, "an ignored signal is not pending")
+    installed(TERM, DEFAULT_ACTION)
+    raised(TERM)
+    check(EXITED == (SIGNALED as Int) + TERM, "a default again ends the process")
+    fresh()
+    check(refused_raise(raise_self(SIGSTOP)) == (Errno.EINVAL as Int), "SIGSTOP raised is EINVAL")
+    check(refused_raise(raise_self(SIGTSTP)) == (Errno.EINVAL as Int), "SIGTSTP raised is EINVAL")
+    check(refused_raise(raise_self(SIGCONT)) == (Errno.EINVAL as Int), "SIGCONT raised is EINVAL")
+    check(EXITED == -1 && pending().bits == 0, "and sends nothing")
+    raised(0)
+    check(EXITED == -1, "signal 0 sends nothing")
+    let bad = raise_self(65)
+    check(refused_raise(bad) == (Errno.EINVAL as Int), "a number past the signals is EINVAL")
+}
+
+func handler_runs_once(writer: UInt) unsafe {
+    fresh()
+    installed(USR1, caught(writer, SigSet.empty(), FLAG_RESTART))
+    check(RUNS == 0, "installing runs nothing")
+    raised(USR1)
+    check(RUNS == 1, "a caught signal's handler runs at raise_self's return")
+    check(LAST_SIGNAL == USR1, "the writer is given the signal")
+    check(LAST_HANDLER == 0x1234, "the writer is given the handler")
+    check(LAST_FLAGS == (FLAG_RESTART as UInt), "the writer is given the flags")
+    check(pending().bits == 0, "a delivered signal is not pending")
+    let _ = thread_id()
+    let _ = thread_id()
+    check(RUNS == 1, "a handler is not run again by later operations")
+    raised(USR1)
+    check(RUNS == 2, "a second raise runs it a second time")
+}
+
+func blocked_until_unblocked(writer: UInt) unsafe {
+    fresh()
+    installed(USR1, caught(writer, SigSet.empty(), 0))
+    let before = masked(SigHow.Block, SigSet.of(USR1))
+    check(before.bits == 0, "the old mask is answered")
+    raised(USR1)
+    check(RUNS == 0, "a blocked signal's handler does not run")
+    check(pending().has(USR1), "a blocked signal is pending")
+    let _ = thread_id()
+    check(RUNS == 0, "a blocked signal stays held across operations")
+    let held = masked(SigHow.Unblock, SigSet.of(USR1))
+    check(held.has(USR1), "the mask before the unblock held the signal")
+    check(RUNS == 1, "the unblock runs the handler")
+    check(not pending().has(USR1), "an unblocked, delivered signal is not pending")
+    check(blocked().bits == 0, "the unblock left the mask empty")
+}
+
+func blocked_default_terminate() unsafe {
+    fresh()
+    let _ = masked(SigHow.Block, SigSet.of(TERM))
+    raised(TERM)
+    check(EXITED == -1, "a blocked default signal does not end the process")
+    let _ = masked(SigHow.SetMask, SigSet.empty())
+    check(EXITED == (SIGNALED as Int) + TERM, "the unblock applies the default action")
+}
+
+func masks_during_a_handler(writer: UInt) unsafe {
+    fresh()
+    installed(USR1, caught(writer, SigSet.of(USR2), 0))
+    raised(USR1)
+    check((DURING & 0x200) != 0, "the signal is blocked while its handler runs")
+    check((DURING & 0x800) != 0, "the action's mask is blocked while its handler runs")
+    check(GIVEN == 0, "the writer is given the mask from before the handler")
+    check(blocked().bits == 0, "the blocked set is as it was after the handler")
+
+    fresh()
+    installed(USR1, caught(writer, SigSet.empty(), FLAG_NODEFER))
+    raised(USR1)
+    check((DURING & 0x200) == 0, "NODEFER leaves the signal unblocked in its handler")
+
+    fresh()
+    installed(USR1, caught(writer, SigSet.empty(), FLAG_RESETHAND))
+    raised(USR1)
+    check(RUNS == 1, "RESETHAND runs the handler")
+    let after = try sigaction_of(USR1) catch { panic("action_of refused") }
+    check(after.kind == SigKind.Default, "RESETHAND leaves the default action")
+    raised(USR1)
+    check(EXITED == (SIGNALED as Int) + USR1, "and the next one ends the process")
+}
+
+func mask_round_trip(keeper: UInt, widener: UInt, clearer: UInt) unsafe {
+    fresh()
+    let _ = masked(SigHow.Block, SigSet.of(TERM))
+    installed(USR1, caught(keeper, SigSet.empty(), 0))
+    raised(USR1)
+    check(blocked() == SigSet.of(TERM), "a mask handed back unchanged is the blocked set as it was")
+
+    fresh()
+    installed(USR1, caught(widener, SigSet.empty(), 0))
+    raised(USR1)
+    check(blocked() == SigSet.of(USR2), "a wider mask handed back is left applied")
+    let was = masked(SigHow.Block, SigSet.empty())
+    check(was.has(USR2), "the wider mask is the one sigmask reads")
+
+    fresh()
+    let _ = masked(SigHow.Block, SigSet.of(TERM))
+    raised(TERM)
+    installed(USR1, caught(clearer, SigSet.empty(), 0))
+    raised(USR1)
+    check(blocked().bits == 0, "a narrower mask handed back is applied")
+    check(EXITED == (SIGNALED as Int) + TERM, "and unblocks a held signal at once")
+}
+
+func actions_read_back(writer: UInt) unsafe {
+    fresh()
+    let first = caught(writer, SigSet.of(USR2), FLAG_RESTART)
+    let old = try sigaction(USR1, first) catch { panic("sigaction refused") }
+    check(old == DEFAULT_ACTION, "the first action replaces the default")
+    let second = ignoring()
+    let old2 = try sigaction(USR1, second) catch { panic("sigaction refused") }
+    check(old2 == first, "the old action is read back whole")
+    let now = try sigaction_of(USR1) catch { panic("sigaction_of refused") }
+    check(now == second, "the action installed is the one read")
+
+    check(refused(sigaction(SIGKILL, first)) == (Errno.EINVAL as Int), "SIGKILL's action is EINVAL")
+    check(refused(sigaction(SIGSTOP, first)) == (Errno.EINVAL as Int), "SIGSTOP's action is EINVAL")
+    check(refused(sigaction(0, first)) == (Errno.EINVAL as Int), "signal 0 is EINVAL")
+    check(refused(sigaction(65, first)) == (Errno.EINVAL as Int), "signal 65 is EINVAL")
+    check(refused(sigaction(-1, first)) == (Errno.EINVAL as Int), "a negative signal is EINVAL")
+    let no_writer = caught(0, SigSet.empty(), 0)
+    let no_handler = SigAction(kind: SigKind.Caught, handler: 0, flags: SigFlags(bits: 0),
+                               mask: SigSet.empty(), writer: writer)
+    check(refused(sigaction(USR1, no_writer)) == (Errno.EINVAL as Int),
+          "a caught action with no frame writer is EINVAL")
+    check(refused(sigaction(USR1, no_handler)) == (Errno.EINVAL as Int),
+          "a caught action with no handler is EINVAL")
+    let kept = try sigaction_of(USR1) catch { panic("action_of refused") }
+    check(kept == second, "a refused action leaves the installed one")
+
+    let _ = masked(SigHow.Block, SigSet(bits: (1 << 8) | (1 << 18) | 0x200))
+    check(blocked() == SigSet.of(USR1), "SIGKILL and SIGSTOP are never blocked")
+}
+
+func record_state(writer: UInt) unsafe {
+    // A record's sets: USR1 blocked and pending, USR2 ignored.
+    begin(0x200, 0x800, 0x200)
+    EXITED = -1
+    RUNS = 0
+    check(blocked() == SigSet.of(USR1), "the record's blocked set is the blocked set")
+    check(pending() == SigSet.of(USR1), "the record's pending set is the pending set")
+    let ignored = try sigaction_of(USR2) catch { panic("action_of refused") }
+    check(ignored.kind == SigKind.Ignore, "the record's ignored signal is ignored")
+    let plain = try sigaction_of(TERM) catch { panic("action_of refused") }
+    check(plain.kind == SigKind.Default, "every other signal is default")
+    installed(USR1, caught(writer, SigSet.empty(), 0))
+    check(RUNS == 0, "a blocked pending signal waits for the unblock")
+    let _ = masked(SigHow.Unblock, SigSet.of(USR1))
+    check(RUNS == 1, "an exec's pending signal runs when it is unblocked")
+    // A record's ignored set never holds SIGKILL or SIGSTOP either.
+    begin(0, (1 << 8) | (1 << 18) | 0x800, 0)
+    let kill_action = try sigaction_of(SIGKILL) catch { panic("action_of refused") }
+    let stop_action = try sigaction_of(SIGSTOP) catch { panic("action_of refused") }
+    let usr2_action = try sigaction_of(USR2) catch { panic("action_of refused") }
+    check(kill_action.kind == SigKind.Default && stop_action.kind == SigKind.Default,
+          "the state never ignores SIGKILL or SIGSTOP")
+    check(usr2_action.kind == SigKind.Ignore, "and still ignores the others")
+    // A record that lists SIGKILL and SIGSTOP in its blocked set is held to its
+    // layout by the reader, and the state drops them in any case.
+    begin((1 << 8) | (1 << 18), 0, 0)
+    check(blocked().bits == 0, "the state never blocks SIGKILL or SIGSTOP")
+}
+
+func main() unsafe {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call))
+    let keeper: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = keep
+    let widener: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = widen
+    let clearer: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = clear
+    default_actions()
+    handler_runs_once(keeper.address())
+    blocked_until_unblocked(keeper.address())
+    blocked_default_terminate()
+    masks_during_a_handler(keeper.address())
+    mask_round_trip(keeper.address(), widener.address(), clearer.address())
+    actions_read_back(keeper.address())
+    record_state(keeper.address())
+}

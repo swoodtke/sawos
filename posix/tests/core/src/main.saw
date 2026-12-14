@@ -1,0 +1,114 @@
+//! The core's signal operations on the real thing: a Saw program under musl's
+//! start-up that names no syscall number and calls the core directly.
+//!
+//! It writes each result through `core.write` to fd 1, which is one of the
+//! spawner's sinks. The Linux front end is imported only so that musl's own
+//! start-up has its syscall entry; nothing here calls it.
+//!
+//! Saw cannot export a function named `main`, so a C `main` of a few lines
+//! calls the program's one export, `posix_core_main`.
+//!
+//! The program installs a handler with a frame writer of its own, a Saw
+//! function that counts its runs. A signal it raises runs its handler once, at
+//! the return of the operation; one raised while blocked runs at the
+//! `sigmask` that unblocks it; an ignored and a default-ignored one run
+//! nothing; and the last, a default-terminate signal, ends the process.
+
+import posixport
+import sosposix.linux.decode
+import sosposix.cabi.views.{CBytes, Fd}
+import sosposix.core.io.{write}
+import sosposix.core.sigops.{SigHow, raise_self, sigaction, sigmask}
+import sosposix.core.sigstate.{SIGCHLD, SigAction, SigFlags, SigInfo, SigKind, SigSet}
+
+static USR1: Int = 10
+static USR2: Int = 12
+static TERM: Int = 15
+static KILL: Int = 9
+
+unsafe static var RUNS: Int = 0
+unsafe static var LAST: Int = 0
+/// One line of output.
+unsafe static var LINE: [UInt8; 96] = [0; 96]
+
+/// A frame writer: count the run, note the signal and hand the mask back as it
+/// was given.
+func writer(handler: UInt, flags: UInt, mask: UInt64, info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    RUNS = RUNS + 1
+    LAST = info[0].signo
+    mask
+}
+
+/// Write `text` and a newline to fd 1.
+func say(text: String) unsafe {
+    var i = 0
+    while i < text.len() && i < 95 {
+        LINE[i] = text.byte_at(i) as UInt8
+        i = i + 1
+    }
+    LINE[i] = 10
+    let at = ((&var LINE[0]) as UnsafePointer<UInt8>) as UInt
+    let _ = write(Fd(number: 1), CBytes(addr: at, len: i + 1))
+}
+
+/// Say that `what` held. When it did not, say so and end the process, with the
+/// status of a signal no handler can stop.
+func check(ok: Bool, what: String) unsafe {
+    if ok {
+        say("core: {what}")
+        return
+    }
+    say("core: FAILED {what}")
+    let _ = raise_self(KILL)
+}
+
+func caught() -> SigAction {
+    let w: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = writer
+    SigAction(kind: SigKind.Caught, handler: 7, flags: SigFlags(bits: 0), mask: SigSet.empty(),
+              writer: w.address())
+}
+
+func ignoring() -> SigAction {
+    SigAction(kind: SigKind.Ignore, handler: 0, flags: SigFlags(bits: 0), mask: SigSet.empty(),
+              writer: 0)
+}
+
+func installed(signal: Int, action: SigAction) unsafe -> Bool {
+    match sigaction(signal, action) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+func raised(signal: Int) unsafe -> Bool {
+    match raise_self(signal) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+func masked(how: SigHow, signal: Int) unsafe -> Bool {
+    match sigmask(how, SigSet.of(signal)) {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+@export("posix_core_main")
+func core_main() unsafe -> Int32 {
+    say("core: start")
+    check(installed(USR1, caught()), "handler installed")
+    check(RUNS == 0, "installing runs nothing")
+
+    check(raised(USR1) && RUNS == 1 && LAST == USR1, "a raised signal ran its handler once at return")
+    check(masked(SigHow.Block, USR1) && raised(USR1) && RUNS == 1, "a blocked signal waits")
+    check(masked(SigHow.Unblock, USR1) && RUNS == 2, "the unblock ran the handler")
+
+    check(installed(USR2, ignoring()) && raised(USR2) && RUNS == 2, "an ignored signal ran nothing")
+    check(raised(SIGCHLD) && RUNS == 2, "a default-ignored signal ran nothing")
+
+    say("core: raising SIGTERM")
+    let _ = raised(TERM)
+    say("core: FAILED SIGTERM returned")
+    return 1
+}

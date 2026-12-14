@@ -1,0 +1,70 @@
+//! The core's signal operations: `sigaction`, `sigmask` and `raise_self`, over
+//! the signal state (`sigstate`). Each returns through `finish`.
+
+import sosposix.core.errno.{Errno}
+import sosposix.core.ops.{finish}
+import sosposix.core.sigstate.{SIGCONT, SIGSTOP, SIGTSTP, SigAction, SigSet, action_of, arrive, blocked, is_signal, lower,
+                              set_action}
+
+/// How `sigmask` combines its set with the blocked set.
+public enum SigHow {
+    /// The blocked set gains the set's signals.
+    case Block,
+    /// The blocked set loses them.
+    case Unblock,
+    /// The blocked set becomes the set.
+    case SetMask,
+}
+
+/// Install `action` for `signal` and answer the action it replaced.
+/// `SIGKILL` and `SIGSTOP` are `EINVAL`, as is a number that names no signal.
+public func sigaction(signal: Int, action: SigAction) unsafe -> Result<SigAction, Errno> {
+    finish(set_action(signal, action))
+}
+
+/// The action installed for `signal`.
+public func sigaction_of(signal: Int) unsafe -> Result<SigAction, Errno> {
+    finish(action_of(signal))
+}
+
+/// Change the blocked set by `how` and `set`, and answer the set it was. A
+/// signal pending that the new set unblocks is delivered before the call
+/// returns. `SIGKILL` and `SIGSTOP` are never blocked, and a set that names
+/// them is not refused. An empty set with `Block` reads the mask.
+public func sigmask(how: SigHow, set: SigSet) unsafe -> Result<SigSet, Errno> {
+    finish(change_mask(how, set))
+}
+
+func change_mask(how: SigHow, set: SigSet) unsafe -> Result<SigSet, Errno> {
+    let now = blocked()
+    var next = set
+    match how {
+        case Block -> { next = now.union(set) },
+        case Unblock -> { next = now.minus(set) },
+        case SetMask -> {},
+    }
+    return SigSet(bits: lower(next.bits))
+}
+
+/// Send `signal` to the process from within it, on the main thread, as the
+/// signal thread would a signal from outside: through the same disposition
+/// and blocked-set reads. A default signal that terminates ends the process
+/// with `0x100 | signal`; an ignored one is dropped; a caught or blocked one
+/// is pending, and runs its handler at the return of this call or, when
+/// blocked, at the `sigmask` that unblocks it. Signal 0 only checks that the
+/// process can be signalled. There is no job control, so `SIGSTOP`, `SIGTSTP`
+/// and `SIGCONT` are `EINVAL`.
+public func raise_self(signal: Int) unsafe -> Result<Void, Errno> {
+    finish(raise_checked(signal))
+}
+
+func raise_checked(signal: Int) unsafe -> Result<Void, Errno> {
+    if signal == 0 {
+        return
+    }
+    if not is_signal(signal) || signal == SIGSTOP || signal == SIGTSTP || signal == SIGCONT {
+        return Errno.EINVAL
+    }
+    let _ = arrive(signal)
+    return
+}

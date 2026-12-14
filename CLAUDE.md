@@ -216,11 +216,13 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # record, and the core's calls into the kernel) and tests/
                    # (C programs of its cases: musl-smoke, binary128 with the
                    # vectors `tools/binary128_vectors.py` writes, start,
-                   # hello; spawner/, the test root that launches one POSIX
-                   # program with a spawn record, its arguments and fds the
-                   # build input `spawnconfig`, and prints what the program
-                   # writes to fds 1 and 2; and split-check/, the fixture
-                   # trees of `posix_split`'s red cases)
+                   # hello; core/, a Saw program under musl's start-up that
+                   # calls the core's operations directly; spawner/, the test
+                   # root that launches one POSIX program with a spawn record,
+                   # its arguments and fds the build input `spawnconfig`, and
+                   # prints what the program writes to fds 1 and 2; and
+                   # split-check/, the fixture trees of `posix_split`'s red
+                   # cases)
 root/              # the stock root: it launches an image's processes as
                    # the plan the image builder writes for the image
                    # (`imageplan`) says; bootplan/ holds the plan's types.

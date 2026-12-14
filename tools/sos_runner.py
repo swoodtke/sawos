@@ -1529,6 +1529,7 @@ BINARY128_PKG = os.path.join(POSIX_DIR, "tests", "binary128")
 POSIX_SPAWNER_PKG = os.path.join(POSIX_DIR, "tests", "spawner")
 POSIX_START_PKG = os.path.join(POSIX_DIR, "tests", "start")
 POSIX_HELLO_PKG = os.path.join(POSIX_DIR, "tests", "hello")
+POSIX_CORE_PKG = os.path.join(POSIX_DIR, "tests", "core")
 # The lines `posix_hello` writes in one `write`, as its sink prints them.
 _HELLO_LINES = [f"SOS fd1: line {i:02d} " + "x" * 241 + "\n"
                 for i in range(41)]
@@ -19719,6 +19720,38 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # The core's signal operations, called directly by a Saw program
+        # (`posix/tests/core`) that names no syscall number and writes through
+        # `core.write` to the spawner's sink on fd 1. A signal it raises runs
+        # its handler once, at the operation's return; one raised while blocked
+        # runs at the unblock; an ignored one and a default-ignored one run
+        # nothing; a default-terminate one raised last ends the process with
+        # 0x100 | 15, which the spawner reads as exited 271.
+        "name": "posix_core",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_CORE_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/core.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS fd1: core: start\n",
+                       "SOS fd1: core: handler installed\n",
+                       "SOS fd1: core: installing runs nothing\n",
+                       "SOS fd1: core: a raised signal ran its handler once at return\n",
+                       "SOS fd1: core: a blocked signal waits\n",
+                       "SOS fd1: core: the unblock ran the handler\n",
+                       "SOS fd1: core: an ignored signal ran nothing\n",
+                       "SOS fd1: core: a default-ignored signal ran nothing\n",
+                       "SOS fd1: core: raising SIGTERM\n",
+                       "SOS spawner: exited 271\n",
+                       "SOS spawner: done"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    },
+    {
         # A POSIX package five directories below `posix/` links and runs: the
         # link script finds the board script by name, from the linker's search
         # path, wherever the package is. The program returns 55.
@@ -24802,6 +24835,8 @@ def _posix_start_mutants(cases):
     - `posix_stack_overflow_mutant_fixed`: the stack sized at
       `POSIX_STACK_LEN` alone, so the arguments are on it in place of the
       program's own room, and the second run's recursion faults.
+    - `posix_core_mutant_finish`: `finish` without its handler step, so a
+      raised signal's handler never runs.
     - `posix_hello_mutant_one_area`: a write over 4 KiB that lends one area
       only, so the sink finds the request's bytes short and the 10 KiB
       `write` fails.
@@ -24854,6 +24889,12 @@ def _posix_start_mutants(cases):
              mutate=[("package", "posix/rt", "src/core/io.saw",
                       "            while slot < AREAS && lent < n {\n",
                       "            while slot < 1 && lent < n {\n")]),
+        dict(by["posix_core"], name="posix_core_mutant_finish",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: core: a raised "
+                     "signal ran its handler once at return\\n'"],
+             mutate=[("package", "posix/rt", "src/core/ops.saw",
+                      "    sweep()\n    result\n", "    result\n")]),
     ]
 
 
@@ -27637,6 +27678,83 @@ HOSTED_MUTANTS = [
              '        case Getpid -> 1,\n',
          test='decode',
          why='the decoder has an arm its list and the tests do not name'),
+    dict(name='posix-sigmask-no-reread', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='public func lower_deliver() unsafe {\n    sweep()\n}',
+         new='public func lower_deliver() unsafe {\n}',
+         test='sigsteps',
+         why='a sigmask that does not read the pending set again after its store loses a signal that arrived between'),
+    dict(name='posix-arrival-before-set', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='public func arrive_set(signal: Int) {\n    let _ = PENDING.fetch_or(bit_of(signal))\n}',
+         new='public func arrive_set(signal: Int) {\n}',
+         test='sigsteps',
+         why='an arrival that never sets the signal pending'),
+    dict(name='posix-finish-no-handlers', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/ops.saw',
+         old='    sweep()\n    result\n',
+         new='    result\n',
+         test='signals',
+         why='finish runs no handler'),
+    dict(name='posix-handler-mask-dropped', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='    BLOCKED.store(left & ~UNBLOCKABLE)\n}',
+         new='    BLOCKED.store(before, order: .Release)\n}',
+         test='signals',
+         why='the mask a frame writer hands back is not applied'),
+    dict(name='posix-handler-signal-unblocked', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='        during = during | bit_of(signal)\n',
+         new='',
+         test='signals',
+         why='a signal is not blocked while its own handler runs'),
+    dict(name='posix-sigaction-kill', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='signal == SIGKILL || signal == SIGSTOP {\n        return Errno.EINVAL',
+         new='signal == SIGSTOP {\n        return Errno.EINVAL',
+         test='signals',
+         why='SIGKILL accepts an action'),
+    dict(name='posix-sigmask-unblockable', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='    BLOCKED.swap(blocked & ~UNBLOCKABLE)',
+         new='    BLOCKED.swap(blocked)',
+         test='signals',
+         why='SIGKILL and SIGSTOP can be blocked'),
+    dict(name='posix-arrive-read-before-set', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='    gate.before(0)\n    arrive_set(signal)\n    gate.before(1)\n'
+             '    let blocked = arrive_blocked(signal)\n',
+         new='    gate.before(0)\n    let blocked = arrive_blocked(signal)\n'
+             '    gate.before(1)\n    arrive_set(signal)\n',
+         test='sigsteps',
+         why='an arrival that reads the blocked set before it sets the signal pending'),
+    dict(name='posix-lower-sweep-before-store', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='    gate.before(0)\n    let old = lower_store(blocked)\n'
+             '    gate.before(1)\n    lower_deliver()\n',
+         new='    gate.before(0)\n    lower_deliver()\n'
+             '    gate.before(1)\n    let old = lower_store(blocked)\n',
+         test='sigsteps',
+         why='a lowering that reads the pending set before it stores the new mask'),
+    dict(name='posix-caught-no-writer', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='    if action.kind == SigKind.Caught && (action.handler == 0 || action.writer == 0) {\n'
+             '        return Errno.EINVAL\n    }\n',
+         new='',
+         test='signals',
+         why='a caught action with no handler or no frame writer is accepted'),
+    dict(name='posix-begin-ignores-kill', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='        if ((ignored & ~UNBLOCKABLE) & bit_of(signal)) != 0 {',
+         new='        if (ignored & bit_of(signal)) != 0 {',
+         test='signals',
+         why='the start-up ignores SIGKILL or SIGSTOP when a record lists them'),
+    dict(name='posix-raise-stop', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigops.saw',
+         old='    if not is_signal(signal) || signal == SIGSTOP || signal == SIGTSTP || signal == SIGCONT {',
+         new='    if not is_signal(signal) {',
+         test='signals',
+         why='raise_self accepts SIGSTOP, SIGTSTP and SIGCONT'),
     dict(name='procserve-no-eviction', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
          old='        if self.spawns_pending() < SPAWN_PENDING_MAX { return }',

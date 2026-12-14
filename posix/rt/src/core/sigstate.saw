@@ -1,0 +1,475 @@
+//! The process's signal state: the dispositions, the blocked set and the
+//! pending set, shared by the main thread and the signal thread.
+//!
+//! The two threads meet only here, through atomics:
+//!
+//!   - one word per signal holds its disposition's kind (default, ignore,
+//!     caught). `sigaction` stores it with release after the handler, flags
+//!     and mask are in place, so a reader that loads a kind with acquire
+//!     finds the rest. Only the main thread writes the rest, in `ACTIONS`,
+//!     and only the main thread reads it;
+//!   - one word is the blocked set and one is the pending set.
+//!
+//! # The two sides, as steps
+//!
+//! A signal that arrives while the mask is being lowered must be delivered by
+//! one side or the other, and never lost. Each side is a fixed order of
+//! steps, one atomic access each, and the order is the argument:
+//!
+//! ```text
+//! an arrival   1. set the signal pending
+//!              2. read the blocked set
+//!              3. read the signal's disposition
+//!              4. act: a blocked signal stays pending; a caught one stays
+//!                 pending and the main thread is woken; an ignored one or a
+//!                 default one that is ignored is taken and dropped; a
+//!                 default one that terminates is taken and ends the process
+//! a lowering   1. store the new blocked set
+//!              2. read the pending set again and deliver what the new set
+//!                 leaves unblocked
+//! ```
+//!
+//! Each side writes one word and then reads the other's. With release and
+//! acquire alone both reads may return the values from before the other
+//! side's write (each write waits in its core's store buffer), and then the
+//! arrival sees the old mask and the lowering sees no signal pending, and the
+//! signal is lost. So every access to the blocked and the pending set is
+//! sequentially consistent, Saw's default: the four accesses lie in one total
+//! order over both words. In that order either the arrival's set (1) precedes
+//! the lowering's re-read, which then finds the signal, or the lowering's
+//! store precedes the arrival's read of the mask (2), which then sees the new
+//! mask and acts itself. A signal is taken by clearing its pending bit, and
+//! only the side that finds the bit set takes it, so a signal both sides see
+//! is delivered once.
+//!
+//! The disposition words are a single-location publication, not part of that
+//! argument: release and acquire are enough.
+//!
+//! The steps are public functions, and `arrive_via` and `lower_via` run them
+//! in order through a `Gate` that is called before each one, so that a test
+//! can run the other side's steps between them in every order. `arrive` and
+//! `lower` are those with a gate that does nothing.
+//!
+//! Signal numbers are those of the spawn record's sets: signal n is bit n - 1.
+
+import procproto.{SIGNAL_MAX}
+import sosposix.core.errno.{Errno}
+import sosposix.core.port.{port}
+import sosposix.core.state.{pid}
+
+/// The signals the core names, by the record's numbers.
+public static SIGKILL: Int = 9
+public static SIGCHLD: Int = 17
+public static SIGCONT: Int = 18
+public static SIGSTOP: Int = 19
+public static SIGTSTP: Int = 20
+public static SIGTTIN: Int = 21
+public static SIGTTOU: Int = 22
+public static SIGURG: Int = 23
+public static SIGWINCH: Int = 28
+
+/// What a process killed by a signal reports as its status, with the signal's
+/// number in the low bits: no exit of the process's own makes a status past
+/// 255.
+public static SIGNALED: UInt = 0x100
+
+/// How a signal is disposed of.
+public enum SigKind: UInt8 {
+    /// The signal's default action.
+    case Default = 0,
+    /// Dropped.
+    case Ignore = 1,
+    /// The action's handler runs.
+    case Caught = 2,
+}
+
+@synthesize
+extension SigKind: Equatable {}
+
+/// A set of signals: signal n is bit n - 1.
+public struct SigSet {
+    public bits: UInt64,
+}
+
+@synthesize
+extension SigSet: Equatable {}
+
+extension SigSet {
+    /// No signal.
+    public static func empty() -> SigSet {
+        SigSet(bits: 0)
+    }
+
+    /// The set of `signal` alone. `signal` must be 1 to `SIGNAL_MAX`: the
+    /// caller checks it (`is_signal`).
+    public static func of(signal: Int) -> SigSet {
+        SigSet(bits: bit_of(signal))
+    }
+
+    /// Whether `signal` is in the set. `signal` must be 1 to `SIGNAL_MAX`: the
+    /// caller checks it (`is_signal`).
+    public func has(&self, signal: Int) -> Bool {
+        (self.bits & bit_of(signal)) != 0
+    }
+
+    /// The set and the signals of `other`.
+    public func union(&self, other: SigSet) -> SigSet {
+        SigSet(bits: self.bits | other.bits)
+    }
+
+    /// The set without the signals of `other`.
+    public func minus(&self, other: SigSet) -> SigSet {
+        SigSet(bits: self.bits & ~other.bits)
+    }
+}
+
+/// The flag bits of a `SigAction`, the core's own: a front end builds them
+/// from its C flags.
+public struct SigFlags {
+    public bits: UInt32,
+}
+
+@synthesize
+extension SigFlags: Equatable {}
+
+/// A call interrupted by the signal resumes when its handler returns.
+public static FLAG_RESTART: UInt32 = 1
+/// The signal is not blocked while its own handler runs.
+public static FLAG_NODEFER: UInt32 = 2
+/// The disposition is reset to the default when the handler is entered.
+public static FLAG_RESETHAND: UInt32 = 4
+/// The handler takes the signal's information, which the frame writer lays
+/// out.
+public static FLAG_SIGINFO: UInt32 = 8
+
+extension SigFlags {
+    /// No flag.
+    public static func none() -> SigFlags {
+        SigFlags(bits: 0)
+    }
+
+    /// Whether every flag of `mask` is set.
+    public func has(&self, mask: UInt32) -> Bool {
+        (self.bits & mask) == mask
+    }
+}
+
+/// What a signal does: how it is disposed of and, when it is caught, the
+/// handler the front end that installed it runs.
+public struct SigAction {
+    public kind: SigKind,
+    /// A caught signal's handler, a C function's address the frame writer
+    /// calls. 0 when the signal is not caught.
+    public handler: UInt,
+    public flags: SigFlags,
+    /// The signals blocked while the handler runs, besides the signal itself
+    /// unless `FLAG_NODEFER`.
+    public mask: SigSet,
+    /// The frame writer of the front end that installed the action: the
+    /// address of a C function that takes the handler, the flag bits, the
+    /// blocked set before the handler and a pointer to the `SigInfo`, and
+    /// answers the blocked set the handler left. 0 when the signal is not
+    /// caught.
+    public writer: UInt,
+}
+
+@synthesize
+extension SigAction: Equatable {}
+
+/// The action of a signal that has none installed.
+public static DEFAULT_ACTION: SigAction = SigAction(
+    kind: SigKind.Default, handler: 0, flags: SigFlags(bits: 0),
+    mask: SigSet(bits: 0), writer: 0)
+
+/// The information the core gives a handler's frame.
+public struct SigInfo {
+    public signo: Int,
+    /// The sender's pid.
+    public pid: Int,
+    public uid: Int,
+}
+
+/// The signals no mask holds: `SIGKILL` and `SIGSTOP`.
+static UNBLOCKABLE: UInt64 = (1 << 8) | (1 << 18)
+
+/// Each signal's disposition kind, `SigKind`'s raw number, zero (`Default`)
+/// until `sigaction` stores one.
+static KINDS: [Atomic<UInt8>; 64]
+
+/// The blocked set and the pending set.
+static BLOCKED: Atomic<UInt64> = Atomic(0)
+static PENDING: Atomic<UInt64> = Atomic(0)
+
+/// Each signal's action, written and read by the main thread alone.
+unsafe static var ACTIONS: [SigAction; 64] = [DEFAULT_ACTION; 64]
+
+static_assert(SIGNAL_MAX == 64, "a set holds one bit a signal")
+
+func bit_of(signal: Int) -> UInt64 {
+    (1 as UInt64) << ((signal - 1) as UInt64)
+}
+
+/// Whether `signal` names a signal.
+public func is_signal(signal: Int) -> Bool {
+    signal >= 1 && signal <= SIGNAL_MAX
+}
+
+/// Whether a signal with the default disposition is dropped. The others end
+/// the process. There is no job control, so the stop signals are dropped
+/// too.
+func default_ignored(signal: Int) -> Bool {
+    signal == SIGCHLD || signal == SIGCONT || signal == SIGSTOP || signal == SIGTSTP ||
+        signal == SIGTTIN || signal == SIGTTOU || signal == SIGURG || signal == SIGWINCH
+}
+
+func kind_of(signal: Int) -> SigKind {
+    guard let kind = SigKind.from(raw: KINDS[signal - 1].load(order: .Acquire)) else {
+        return SigKind.Default
+    }
+    kind
+}
+
+/// Take `signal` from the pending set: whether this call found it there. Of
+/// two sides that see one signal, one takes it.
+func take(signal: Int) -> Bool {
+    let was = PENDING.fetch_and(~bit_of(signal))
+    (was & bit_of(signal)) != 0
+}
+
+/// Set the state of a process before its start-up: the blocked, ignored and
+/// pending sets its spawn record carries. Every other signal has its default
+/// disposition. The blocked set never holds `SIGKILL` or `SIGSTOP`, and
+/// neither is ignored.
+public func begin(blocked: UInt64, ignored: UInt64, pending: UInt64) unsafe {
+    var signal = 1
+    while signal <= SIGNAL_MAX {
+        var action = DEFAULT_ACTION
+        if ((ignored & ~UNBLOCKABLE) & bit_of(signal)) != 0 {
+            action.kind = SigKind.Ignore
+        }
+        ACTIONS[signal - 1] = action
+        KINDS[signal - 1].store(action.kind as UInt8, order: .Release)
+        signal = signal + 1
+    }
+    BLOCKED.store(blocked & ~UNBLOCKABLE)
+    PENDING.store(pending)
+}
+
+/// The blocked set.
+public func blocked() -> SigSet {
+    SigSet(bits: BLOCKED.load())
+}
+
+/// The pending set.
+public func pending() -> SigSet {
+    SigSet(bits: PENDING.load())
+}
+
+/// What an arrival's last step did.
+public enum Arrived {
+    /// The signal is blocked: it stays pending, and its delivery is the
+    /// lowering's.
+    case Held,
+    /// The signal is caught: it stays pending and the main thread is to be
+    /// woken, so that it runs the handler.
+    case Wake,
+    /// The signal was dropped.
+    case Dropped,
+    /// The signal ended the process.
+    case Terminated,
+}
+
+@synthesize
+extension Arrived: Equatable {}
+
+/// An arrival's step 1: `signal` is pending.
+public func arrive_set(signal: Int) {
+    let _ = PENDING.fetch_or(bit_of(signal))
+}
+
+/// Its step 2: whether `signal` is blocked.
+public func arrive_blocked(signal: Int) -> Bool {
+    (BLOCKED.load() & bit_of(signal)) != 0
+}
+
+/// Its step 3: `signal`'s disposition.
+public func arrive_kind(signal: Int) -> SigKind {
+    kind_of(signal)
+}
+
+/// Its step 4: act on what steps 2 and 3 read.
+public func arrive_act(signal: Int, blocked: Bool, kind: SigKind) unsafe -> Arrived {
+    if blocked {
+        return Arrived.Held
+    }
+    if kind == SigKind.Caught {
+        return Arrived.Wake
+    }
+    if kind == SigKind.Ignore || default_ignored(signal) {
+        let _ = take(signal)
+        return Arrived.Dropped
+    }
+    if take(signal) {
+        port().exit(SIGNALED | (signal as UInt))
+    }
+    Arrived.Terminated
+}
+
+/// What runs before each step of `arrive_via` and `lower_via`: `step` counts
+/// from 0, and the call with the number of steps follows the last one. A test
+/// runs the other side's steps here.
+public trait Gate {
+    func before(&var self, step: Int) unsafe
+}
+
+/// A gate that does nothing.
+public struct NoGate {}
+
+extension NoGate: Gate {
+    func before(&var self, step: Int) unsafe {}
+}
+
+/// A signal arriving: the four steps in sequence, each after `gate.before`.
+public func arrive_via<G: Gate>(signal: Int, gate: &var G) unsafe -> Arrived {
+    gate.before(0)
+    arrive_set(signal)
+    gate.before(1)
+    let blocked = arrive_blocked(signal)
+    gate.before(2)
+    let kind = arrive_kind(signal)
+    gate.before(3)
+    let arrived = arrive_act(signal, blocked, kind)
+    gate.before(4)
+    arrived
+}
+
+/// A signal arriving.
+public func arrive(signal: Int) unsafe -> Arrived {
+    var gate = NoGate()
+    arrive_via(signal, &var gate)
+}
+
+/// A lowering's step 1: `blocked` is the new blocked set, less the signals no
+/// mask holds. It answers the set it replaced.
+public func lower_store(blocked: UInt64) -> UInt64 {
+    BLOCKED.swap(blocked & ~UNBLOCKABLE)
+}
+
+/// A lowering's step 2: read the pending set again and deliver what the blocked
+/// set leaves unblocked. It runs the handlers of the caught signals, so the
+/// main thread alone calls it.
+public func lower_deliver() unsafe {
+    sweep()
+}
+
+/// Replace the blocked set with `blocked` and deliver what that unblocks: the
+/// two steps in sequence, each after `gate.before`. Answers the set it
+/// replaced.
+public func lower_via<G: Gate>(blocked: UInt64, gate: &var G) unsafe -> UInt64 {
+    gate.before(0)
+    let old = lower_store(blocked)
+    gate.before(1)
+    lower_deliver()
+    gate.before(2)
+    old
+}
+
+/// Replace the blocked set with `blocked` and deliver what that unblocks.
+/// Answers the set it replaced.
+public func lower(blocked: UInt64) unsafe -> UInt64 {
+    var gate = NoGate()
+    lower_via(blocked, &var gate)
+}
+
+func lowest(bits: UInt64) -> Int {
+    var signal = 1
+    while (bits & bit_of(signal)) == 0 {
+        signal = signal + 1
+    }
+    signal
+}
+
+/// Deliver every signal that is pending and not blocked: each is taken, and
+/// then dropped, ends the process, or runs its handler, by its disposition.
+/// The main thread alone runs it. Nothing pending is one atomic load.
+public func sweep() unsafe {
+    while true {
+        let pending = PENDING.load()
+        if pending == 0 {
+            return
+        }
+        let ready = pending & ~BLOCKED.load()
+        if ready == 0 {
+            return
+        }
+        deliver(lowest(ready))
+    }
+}
+
+func deliver(signal: Int) unsafe {
+    if not take(signal) {
+        return
+    }
+    let kind = kind_of(signal)
+    if kind == SigKind.Caught {
+        run_handler(signal)
+        return
+    }
+    if kind == SigKind.Ignore || default_ignored(signal) {
+        return
+    }
+    port().exit(SIGNALED | (signal as UInt))
+}
+
+/// Run `signal`'s handler through the frame writer of its action. The signals
+/// the action's mask names, and the signal itself unless `FLAG_NODEFER`, are
+/// blocked while it runs. The writer hands back the blocked set the handler
+/// left, which becomes the blocked set.
+func run_handler(signal: Int) unsafe {
+    let action = ACTIONS[signal - 1]
+    let before = BLOCKED.load()
+    var during = before | action.mask.bits
+    if not action.flags.has(FLAG_NODEFER) {
+        during = during | bit_of(signal)
+    }
+    BLOCKED.store(during & ~UNBLOCKABLE)
+    if action.flags.has(FLAG_RESETHAND) {
+        ACTIONS[signal - 1] = DEFAULT_ACTION
+        KINDS[signal - 1].store(SigKind.Default as UInt8, order: .Release)
+    }
+    var info = SigInfo(signo: signal, pid: pid(), uid: 0)
+    let at = action.writer as UnsafePointer<UInt8>
+    let writer = FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64>.from_raw(addr: at)
+    let left = writer(action.handler, action.flags.bits as UInt, before,
+                      (&var info) as UnsafePointer<SigInfo>)
+    BLOCKED.store(left & ~UNBLOCKABLE)
+}
+
+/// Install `action` for `signal`, which is 1 to `SIGNAL_MAX` and neither
+/// `SIGKILL` nor `SIGSTOP`, and answer the action it replaces. A caught action
+/// with no handler or no frame writer is `EINVAL`. The action's
+/// parts are in place before its kind is stored with release. A signal that
+/// is now dropped is no longer pending.
+public func set_action(signal: Int, action: SigAction) unsafe -> Result<SigAction, Errno> {
+    if not is_signal(signal) || signal == SIGKILL || signal == SIGSTOP {
+        return Errno.EINVAL
+    }
+    if action.kind == SigKind.Caught && (action.handler == 0 || action.writer == 0) {
+        return Errno.EINVAL
+    }
+    let old = ACTIONS[signal - 1]
+    ACTIONS[signal - 1] = action
+    KINDS[signal - 1].store(action.kind as UInt8, order: .Release)
+    if action.kind == SigKind.Ignore || (action.kind == SigKind.Default && default_ignored(signal)) {
+        let _ = take(signal)
+    }
+    old
+}
+
+/// The action installed for `signal`.
+public func action_of(signal: Int) unsafe -> Result<SigAction, Errno> {
+    if not is_signal(signal) {
+        return Errno.EINVAL
+    }
+    ACTIONS[signal - 1]
+}

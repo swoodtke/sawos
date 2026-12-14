@@ -1,0 +1,173 @@
+// One signal's arrival against one lowering of the mask, in every order. The
+// composed `arrive_via` and `lower_via` are what runs: in one run the arrival
+// is the composition and a gate puts the lowering's two steps between its
+// steps, in the other the lowering is the composition and the gate puts the
+// arrival's four steps between its two. The signal is held by the mask at the
+// start and released by the lowering. It is taken by one side or the other,
+// and by one side only.
+
+import sosposix.core.port.{Port, install}
+import sosposix.core.sigstate.{Arrived, Gate, SigAction, SigFlags, SigInfo, SigKind, SigSet,
+                              arrive_act, arrive_blocked, arrive_kind, arrive_set, arrive_via,
+                              begin, lower_deliver, lower_store, lower_via, pending, set_action,
+                              sweep}
+
+static USR1: Int = 10
+static TERM: Int = 15
+
+unsafe static var EXITS: Int = 0
+unsafe static var RUNS: Int = 0
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func fake_exit(code: UInt) unsafe sync {
+    EXITS = EXITS + 1
+}
+
+func fake_random(at: UInt, len: UInt) sync -> Int {
+    0
+}
+
+func fake_call(fd: Int, call: UInt) sync -> Int {
+    2
+}
+
+func keep(handler: UInt, flags: UInt, mask: UInt64, info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    RUNS = RUNS + 1
+    mask
+}
+
+/// The lowering's steps, run between an arrival's: step `done` of them runs
+/// at gap `first` and `second`.
+struct LowerBetween {
+    first: Int,
+    second: Int,
+    done: Int,
+}
+
+extension LowerBetween: Gate {
+    func before(&var self, step: Int) unsafe {
+        while self.done < 2 {
+            let at = if self.done == 0 { self.first } else { self.second }
+            if at != step {
+                return
+            }
+            if self.done == 0 {
+                let _ = lower_store(0)
+            } else {
+                lower_deliver()
+            }
+            self.done = self.done + 1
+        }
+    }
+}
+
+/// The arrival's steps, run between a lowering's: step `done` of them runs at
+/// gap `gaps[done]`.
+struct ArriveBetween {
+    signal: Int,
+    gaps: [Int; 4],
+    done: Int,
+    blocked: Bool,
+    kind: SigKind,
+    woke: Bool,
+}
+
+extension ArriveBetween: Gate {
+    func before(&var self, step: Int) unsafe {
+        while self.done < 4 && self.gaps[self.done] == step {
+            if self.done == 0 {
+                arrive_set(self.signal)
+            } else if self.done == 1 {
+                self.blocked = arrive_blocked(self.signal)
+            } else if self.done == 2 {
+                self.kind = arrive_kind(self.signal)
+            } else {
+                if arrive_act(self.signal, self.blocked, self.kind) == Arrived.Wake {
+                    self.woke = true
+                }
+            }
+            self.done = self.done + 1
+        }
+    }
+}
+
+/// A process with `signal` blocked and given `kind`.
+func start(signal: Int, kind: SigKind, writer: UInt) unsafe {
+    begin((1 as UInt64) << ((signal - 1) as UInt64), 0, 0)
+    let action = SigAction(kind: kind, handler: 1, flags: SigFlags(bits: 0), mask: SigSet.empty(),
+                           writer: writer)
+    let _ = try set_action(signal, action) catch { panic("set_action refused") }
+    EXITS = 0
+    RUNS = 0
+}
+
+/// What must hold once both sides have run, `woke` being whether the arrival
+/// asked for a wake of the main thread.
+func judge(signal: Int, kind: SigKind, woke: Bool, what: String) unsafe {
+    if kind == SigKind.Default {
+        check(EXITS == 1, "a terminating signal ends the process once {what}")
+        check(not pending().has(signal), "and is not left pending {what}")
+    } else {
+        check(RUNS > 0 || woke, "a caught signal is run or woken {what}")
+        sweep()
+        check(RUNS == 1, "a caught signal's handler runs once {what}")
+    }
+}
+
+func one_kind(signal: Int, kind: SigKind, writer: UInt) unsafe -> Int {
+    var orders = 0
+
+    // The arrival composed, the lowering's two steps in two of its five gaps.
+    var first = 0
+    while first <= 4 {
+        var second = first
+        while second <= 4 {
+            start(signal, kind, writer)
+            var gate = LowerBetween(first: first, second: second, done: 0)
+            let arrived = arrive_via(signal, &var gate)
+            judge(signal, kind, arrived == Arrived.Wake, "(arrival composed, gaps {first} {second})")
+            orders = orders + 1
+            second = second + 1
+        }
+        first = first + 1
+    }
+
+    // The lowering composed, the arrival's four steps in its three gaps.
+    var a = 0
+    while a <= 2 {
+        var b = a
+        while b <= 2 {
+            var c = b
+            while c <= 2 {
+                var d = c
+                while d <= 2 {
+                    start(signal, kind, writer)
+                    var gate = ArriveBetween(signal: signal, gaps: [a, b, c, d], done: 0,
+                                             blocked: false, kind: SigKind.Default, woke: false)
+                    let _ = lower_via(0, &var gate)
+                    judge(signal, kind, gate.woke, "(lowering composed, gaps {a} {b} {c} {d})")
+                    orders = orders + 1
+                    d = d + 1
+                }
+                c = c + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    orders
+}
+
+func main() unsafe {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call))
+    let keeper: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = keep
+    let ended = one_kind(TERM, SigKind.Default, 0)
+    let ran = one_kind(USR1, SigKind.Caught, keeper.address())
+    check(ended == 30 && ran == 30, "every interleaving was run, in both compositions")
+}
