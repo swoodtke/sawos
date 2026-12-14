@@ -4543,7 +4543,7 @@ clamped to the rows its own domain has left after its image (§2.9), so a
 
 SOS is written in Saw, and the exceptions are enumerated rather than tolerated.
 Every surviving line of C states, in the file that holds it, why it is not Saw —
-and there are only two reasons in the whole system:
+and there are only three reasons in the whole system:
 
 1. **An instruction with no Saw spelling.** `ecall` / `svc`, `mret` / `eret`,
    the vector tables, `csrw` / `msr` / `mrs`, `dsb` / `isb` / `tlbi`, `wfi`,
@@ -4569,6 +4569,18 @@ and there are only two reasons in the whole system:
    references them. The arena's heap is taken under std's `SpinLock`, which
    sawlang refuses on a target without atomic instructions, and every kernel
    and process links `sosrt`, so no image for such a part builds.
+
+3. **Code that must never run from flash.** The ESP32-S3's `mspi.c` (the
+   PSRAM's command layer and the switch of the flash's cache reads) and the
+   plain ESP32's `clock.c` (the PLL keys' switch) change the flash or the
+   clock the flash runs at, so no instruction or data of theirs may be
+   fetched through the flash cache while they run, and Saw code runs in place
+   from flash. The rule that holds it, in each file's header: every function
+   is in `.text.iram`, with its literal pool in `.literal.iram`, and there is
+   no `const` data, string, jump table, `memset`/`memcpy` or division, and
+   no call out of the file but the mask ROM's. The smoke's checks hold each
+   object to it (`check_iram`, `check_esp32_clock_iram`) and the linked
+   image's symbols likewise, each with a red case.
 
 The first half of reason 2 is a language gap: it closes the day Saw can name a
 linker symbol.
@@ -5335,15 +5347,17 @@ arm their own.
   The scheduler's state is per core: each core has its running thread, its
   slice and its reschedule flag, its own ready lists and bitmap, its tick's
   next deadline, and its own idle. The riscv32 `virt` board runs the kernel
-  on two harts and the ESP32-S3 boards on their two cores; every other
-  board, and riscv32's flat profile, on one.
+  on two harts, arm64 on two cores and the ESP32-S3 boards on their two
+  cores; every other board (the plain ESP32 runs on its PRO CPU alone), and
+  riscv32's flat profile, on one.
 - **Core 0 brings the other cores up.** It releases each before it loads root
   and waits for it to say it is up, holding the kernel lock, and prints
   `SOS: core N up` before the console's handover. The wait has no bound: a
   released core says it is up before it waits for the lock, so the wait ends,
   and one that never starts hangs the boot. (An ESP32-S3 board image also
   waits, bounded, for the released core to reach its entry, and stops the
-  boot with `SOS: core 1 did not start` if it does not.) A released core sets
+  boot with `SOS: core 1 did not start` if it does not.) arm64 releases a
+  core with PSCI `CPU_ON` over `hvc`. A released core sets
   up its own
   interrupt sources, says it is up, waits for the lock, which the first entry to
   user mode gives back, starts its tick and idles until a thread is placed on
@@ -5402,7 +5416,8 @@ arm their own.
   sent nothing. Once the wait is over the board holds the core
   (`hal.hold_core`): on the ESP32-S3 it is stalled, and on the part the APP
   CPU, if it did not acknowledge, is held in reset as well; on riscv32
-  nothing more is done. On a board of one core there is no other core to signal.
+  and arm64 nothing more is done. On a board of one core there is no other
+  core to signal.
 - **The stop's wait is the one bounded by the clock**, one millisecond per
   core. A host that stalls the other core for longer lets the stop go on
   without its acknowledgement, and the outcome is the same: the stop reads
@@ -6172,9 +6187,8 @@ nothing to the console but what a stop of the machine writes.
   then takes the console back.
 - **The takeover relies on the other cores being stopped.** Nothing else
   runs while the kernel panics: the stop stops every other core first (§7),
-  and on the ESP32-S3, whose kernel runs on one core, the second core is held
-  in reset with its clock gated on the part and polls ROM code on the
-  emulator.
+  and on the plain ESP32, whose kernel runs on the PRO CPU alone, the APP CPU
+  is held in reset.
 
 ## 9b. Kernel sync primitives: the kernel lock
 
@@ -6599,10 +6613,11 @@ included, beside the build-emitted region table and its kind column (§5.6,
 - **Thread waitability** (§8). Attaching a thread is a `NotWaitable` fault. A
   supervisor learns a child died by reading `get_status` through the handle it
   holds, or by being woken through an attachment on the same handle.
-- **The second core beyond riscv32 and the ESP32-S3** (§7). riscv32's
-  `virt` board runs two harts and the ESP32-S3 boards two cores, with
-  placement, the reschedule interrupt and a tick per core. Not built:
-  arm64's second core; Timers and device lines on other cores than core 0;
+- **The second core beyond riscv32, arm64 and the ESP32-S3** (§7).
+  riscv32's `virt` board runs two harts, arm64 two cores and the ESP32-S3
+  boards two cores, with placement, the reschedule interrupt and a tick per
+  core. Not built: the plain ESP32's APP CPU; Timers and device lines on
+  other cores than core 0;
   moving a started thread to another core of its set, and placement the
   kernel chooses; and a cap on which cores a launcher may grant.
 - **`HandlerGroup`** (§10.2): userspace runtime work; a process wires a Waiter
@@ -6697,8 +6712,8 @@ included, beside the build-emitted region table and its kind column (§5.6,
 - An allocation is never cut (§2.5), so the parts of
   one buffer are released together, and an allocation minted at boot (a
   child's image or destination) returns its bytes to no pool when it frees.
-- The kernel runs on one core of every board but riscv32's `virt`, on two
-  (§7).
+- The kernel runs on one core of every board but riscv32's `virt`, arm64
+  and the ESP32-S3, on two (§7).
 
 **The plan.** The standing tail, each item specified in its own section: the
 namespace and its path-attached acceptor object (§2.1), thread waitability
