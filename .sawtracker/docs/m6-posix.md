@@ -777,7 +777,8 @@ futex is a process-local wait queue keyed by address over `PARK_OP` and
 `pthread_create` becomes `ThreadCreate` with a musl TLS block.
 
 **Errors.** The core maps kernel statuses to `Errno` once: `PeerClosed` to
-`EPIPE` (writes) or end of file (reads), `NoResource` and `QuotaExceeded` to
+`EIO` (the server itself is gone: a pipe's gone reader is `piped`'s `EPIPE`
+answer and its gone writers its end of file, Section 3.5), `NoResource` and `QuotaExceeded` to
 `EMFILE` for a handle table and `ENOMEM` for memory, `NoMemory` to `ENOMEM`,
 `WouldBlock` to `EAGAIN`, `Woken` to `EINTR` (through `finish`, rule 4),
 `TimedOut` to `ETIMEDOUT`, `BadImage` to `ENOEXEC`, `Revoked` to `ESRCH` or
