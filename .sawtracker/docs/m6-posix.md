@@ -432,7 +432,7 @@ that musl or toybox already handles by falling back or reporting.
 | memory | `mmap munmap mprotect` | served: anonymous, and private file maps by copy; `PROT_EXEC` refused `EACCES` |
 | memory | `brk` | answered: the break never moves, so `mallocng` uses `mmap` |
 | memory | `mremap` | refused `ENOMEM`; `mallocng` falls back to copy |
-| time | `clock_gettime gettimeofday nanosleep` | served |
+| time | `clock_gettime gettimeofday nanosleep` | served. `clock_gettime` serves every clock Linux always has: `CLOCK_REALTIME` and `CLOCK_REALTIME_COARSE` read the realtime clock, and `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_RAW`, `CLOCK_MONOTONIC_COARSE` and `CLOCK_BOOTTIME` the monotonic one. So do the CPU-time clocks, `CLOCK_PROCESS_CPUTIME_ID` (musl's `clock()`) and `CLOCK_THREAD_CPUTIME_ID`, as a stand-in for a single-threaded process (owner ruling). Any other id is `EINVAL`. `gettimeofday` zeroes a given `tz` |
 | identity | `getuid geteuid getgid getegid` | answered 0 |
 | identity | `setreuid setregid` | `EPERM` unless a no-op |
 | system | `uname sysinfo sched_getaffinity getrlimit prlimit64` | answered (fixed values) |
