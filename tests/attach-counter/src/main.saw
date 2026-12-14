@@ -1,0 +1,52 @@
+// A child that counts its own attachments while its launcher ends another
+// process's (spec §2.9, §2.10).
+//
+// It runs in the record a child that attached to root's Waiter ended in, and
+// attaches one Event of its own: its `Attachment` row holds one. It calls
+// root, which removes the dead child's attachment while this call is parked,
+// and reads its row again. That attachment was disowned when its maker's
+// teardown ran, so its end credits nobody, and the row still holds one:
+//
+//   SOS attachcounter: attachments held before=1 after=1
+//
+// An end that credited the record it was charged to would credit this
+// process, the record's next occupant, and the row would read 0.
+
+import sos.{System, Process, SosStatus, QuotaKind, PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        return
+    }
+    try run(&proc) catch {
+        print("SOS attachcounter: failed: {}\n", error)
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let _ = proc.exit(EXIT_OK)
+}
+
+func run(proc: &Process) -> Result<Void, SosStatus> {
+    var first = try proc.boot_handle_next()
+    guard let launcher = first.take_inlet() else {
+        return SosStatus.Drained
+    }
+    let waiter = try proc.waiter_create()
+    let event = try proc.event_create()
+    try waiter.add(event: &event, key: 1)
+    let before = try proc.quota_get(QuotaKind.Attachment)
+
+    // Parked here while root removes the other attachment.
+    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let _ = try launcher.send(body: &body, len: 0)
+
+    let after = try proc.quota_get(QuotaKind.Attachment)
+    print("SOS attachcounter: attachments held before={} after={}\n",
+          before.used, after.used)
+    return
+}

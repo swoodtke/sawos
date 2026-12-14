@@ -294,6 +294,7 @@ with `main`, and each grown heap's handles).
 - `mappings` -- count. Mappings.
 - `pipes` -- count. Connections.
 - `handles` -- count. The process's handle table.
+- `attachments` -- count. Attachments to Waiters.
 
 ### `[build]`
 
@@ -503,6 +504,7 @@ compiled default. See [Quota keys](#quota-keys) for the meanings.
 - `mappings` -- count.
 - `pipes` -- count.
 - `handles` -- count.
+- `attachments` -- count.
 
 ### `[root]`
 
@@ -588,6 +590,7 @@ states. See [Quota keys](#quota-keys). Each key is an optional count.
 - `mappings` -- count.
 - `pipes` -- count.
 - `handles` -- count.
+- `attachments` -- count.
 
 ### `[[process]] ceilings`
 
@@ -737,7 +740,7 @@ functions for the board's fast memory: `none`, `all`, or group names joined by
 
 ## Quota keys
 
-A quota caps the objects of each kind a process may hold. The same nine keys
+A quota caps the objects of each kind a process may hold. The same ten keys
 appear in a declaration's `[quota]`, in an image's `[[process]] quota` and in
 the `quota` of a `[limits]` table, where they are the defaults.
 
@@ -747,6 +750,8 @@ the `quota` of a `[limits]` table, where they are the defaults.
 - `mappings` counts Mappings, one per window and per mapped heap pool.
 - `pipes` counts connections.
 - `handles` is the process's handle table length.
+- `attachments` counts the attachments the process makes to Waiters, its own
+  or another's, until each ends.
 
 ## Environment inputs
 
@@ -1036,7 +1041,7 @@ fails the build.
 
 ### `[limits.default] quota`
 
-The same nine counts as `[limits] quota` of an image description: the quota
+The same ten counts as `[limits] quota` of an image description: the quota
 defaults each child starts with.
 
 - `threads` -- count.
@@ -1048,6 +1053,7 @@ defaults each child starts with.
 - `mappings` -- count.
 - `pipes` -- count.
 - `handles` -- count.
+- `attachments` -- count.
 
 ### `[keys.NAME]`
 

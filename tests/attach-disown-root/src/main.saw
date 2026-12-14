@@ -1,0 +1,151 @@
+// The attachment quota's teardown disown (spec §2.9, §2.10).
+//
+// Root gives the first child, the giver, a sibling of its Waiter, and the
+// giver attaches an Event of its own to it and ends. The attachment outlives
+// it, on root's Waiter, charged to a process that is gone. Root lets the
+// giver's record go, and starts the second child, the counter, which lands in
+// the same record. The counter attaches one Event of its own and calls root;
+// while the call is parked root removes the giver's attachment, whose credit
+// must reach nobody, since the giver's teardown disowned it. The counter's
+// row still reads one:
+//
+//   SOS attachgiver: an Event given to root's Waiter
+//   SOS: process exit: code=0 process=1
+//   SOS attachdisown: the giver ended status=65536
+//   SOS attachdisown: the giver's attachment removed
+//   SOS attachcounter: attachments held before=1 after=1
+//   SOS: process exit: code=0 process=1
+//   SOS attachdisown: the counter ended status=65536
+//
+// The image arms no tick, so root gives the processor up only at its waits.
+
+import sos.{System, Process, Memory, Waiter, SosStatus, SystemRight,
+            PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// The keys on root's Waiter: each child's Process, the counter's call, and
+/// the giver's attachment, whose key the giver chose.
+static KEY_GIVER: UInt = 1
+static KEY_COUNTER: UInt = 2
+static KEY_CALL: UInt = 3
+static KEY_GIVEN: UInt = 5
+
+/// The tags each child's records travel under: its first record, then its
+/// System handle.
+static TAG_FIRST: UInt = 31
+static TAG_BOOT: UInt = 32
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+/// The status word of a child that exited with code 0.
+static STATUS_EXITED_ZERO: UInt = 65536
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS attachdisown: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS attachdisown: stopped: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = proc.exit(EXIT_OK)
+}
+
+/// The next boot record, a Memory.
+func next_memory(proc: &Process) -> Result<Memory, SosStatus> {
+    var record = try proc.boot_handle_next()
+    guard let memory = record.take_memory() else {
+        return SosStatus.Drained
+    }
+    return move memory
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    // The images first, then the RAM each runs in.
+    let giver_image = try next_memory(&proc)
+    let counter_image = try next_memory(&proc)
+    let giver_ram = try next_memory(&proc)
+    let counter_ram = try next_memory(&proc)
+    let waiter = try proc.waiter_create()
+
+    let giver = try system.process_create(image: &giver_image,
+                                          memory: &giver_ram)
+    try giver.give(waiter: try waiter.mint(), tag: TAG_FIRST) catch {
+        return error.0
+    }
+    try giver.give(system: try system.mint(rights: CHILD_SYSTEM),
+                   tag: TAG_BOOT) catch {
+        return error.0
+    }
+    try waiter.add(process: &giver, key: KEY_GIVER)
+    try giver.start(boot_tag: TAG_BOOT)
+    let ended = try waiter.wait()
+    if ended.key != KEY_GIVER {
+        print("SOS attachdisown: a wake under key {}\n", ended.key)
+        return SosStatus.Unknown
+    }
+    let giver_status = try giver.get_status()
+    print("SOS attachdisown: the giver ended status={}\n", giver_status)
+    // Nothing names the giver's record once its Process is detached and
+    // released, so the counter's create takes it.
+    try waiter.remove(KEY_GIVER)
+    let _ = move giver
+
+    let counter = try system.process_create(image: &counter_image,
+                                            memory: &counter_ram)
+    let (inlet, outlet) = try proc.pipe_create()
+    try counter.give(inlet: move inlet, tag: TAG_FIRST) catch {
+        return error.0
+    }
+    try counter.give(system: try system.mint(rights: CHILD_SYSTEM),
+                     tag: TAG_BOOT) catch {
+        return error.0
+    }
+    try waiter.add(outlet: &outlet, key: KEY_CALL)
+    try waiter.add(process: &counter, key: KEY_COUNTER)
+    try counter.start(boot_tag: TAG_BOOT)
+
+    while {
+        let wake = try waiter.wait()
+        if wake.key == KEY_COUNTER {
+            let status = try counter.get_status()
+            print("SOS attachdisown: the counter ended status={}\n", status)
+            if status != STATUS_EXITED_ZERO || giver_status != STATUS_EXITED_ZERO {
+                return SosStatus.Unknown
+            }
+            return
+        }
+        if wake.key != KEY_CALL {
+            print("SOS attachdisown: a wake under key {}\n", wake.key)
+            return SosStatus.Unknown
+        }
+        // The counter's inlet gone: its death is the next wake.
+        let (_, request) = try outlet.take() catch {
+            if client_gone(error) {
+                try waiter.remove(KEY_CALL)
+                continue
+            }
+            return error
+        }
+        try waiter.remove(KEY_GIVEN)
+        let _ = system.debug_print("SOS attachdisown: the giver's attachment removed\n")
+        let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+        try (move request).reply(body: &body, len: 0)
+    }
+}
+
+/// Whether `status` says the child's inlet is gone.
+func client_gone(status: SosStatus) -> Bool {
+    match status {
+        case PeerClosed -> true,
+        case _ -> false,
+    }
+}

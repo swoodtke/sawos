@@ -145,8 +145,9 @@ import sosimage.fields.{Fields}
 import sosimage.heapsize.{HEAP_CLASS_WORDS, HEAP_CONTROL_FIXED, heap_classes}
 import sosimage.hex.{hex}
 import sosimage.imagefile.{Bindings, ImageFile, ProcessEntry, SetupOp}
-import sosimage.kernel.{KernelFacts, MEMORIES, QUOTA_HANDLE, QUOTA_KINDS,
-                        QUOTA_MAPPING, QUOTA_MEMORY, SLAB_KINDS, THREADS}
+import sosimage.kernel.{ATTACHMENTS, KernelFacts, MEMORIES, QUOTA_ATTACHMENT,
+                        QUOTA_HANDLE, QUOTA_KINDS, QUOTA_MAPPING, QUOTA_MEMORY,
+                        SLAB_KINDS, THREADS}
 import sosimage.limits.{PlanNeeds, QUOTA_UNLIMITED, quota_slab}
 import sosimage.regions.{RegionKind}
 import sosimage.rights.{CEILING_KINDS, ceiling_kind_at, ceiling_kind, right_word}
@@ -370,7 +371,8 @@ public func quota_of(key: String) -> Int {
     if key.equals("iomemories") { return 5 }
     if key.equals("mappings") { return 6 }
     if key.equals("handles") { return 7 }
-    8
+    if key.equals("pipes") { return 8 }
+    9
 }
 
 /// `bootplan.QuotaName`'s case for a `QuotaKind` value.
@@ -384,7 +386,8 @@ func quota_name(kind: Int) -> String {
         case 5 -> "IoMemory",
         case 6 -> "Mapping",
         case 7 -> "Handle",
-        case _ -> "Pipe"
+        case 8 -> "Pipe",
+        case _ -> "Attachment"
     }
 }
 
@@ -1122,7 +1125,7 @@ public func check_plan(plan: &ImagePlan, facts: &KernelFacts, defaults: &Vector<
     while c < plan.children.len() {
         borrow let child = plan.children[c] {
             let row = try check_child(&child, &facts, &defaults, what)
-            add_rows(&var needs, &child)
+            add_rows(&var needs, &child, &defaults)
             try! needs.names.push(child.name)
             try! needs.rows.push(row)
             try! needs.records.push(child.records.len())
@@ -1138,10 +1141,15 @@ public func check_plan(plan: &ImagePlan, facts: &KernelFacts, defaults: &Vector<
 
 /// Adds what `child`'s rows ask of each slab to `needs.summed`: each quota row
 /// that draws on a slab, a Thread row of its own or one for its main thread,
-/// and at least its heaps' Memory objects, which its `Memory` row covers.
-func add_rows(needs: &var PlanNeeds, child: &PlanChild) {
+/// at least its heaps' Memory objects, which its `Memory` row covers, and its
+/// whole `Attachment` row, its own or the one the image's children start with
+/// (`defaults`, by `QuotaKind` value). Every child may fill its attachment row
+/// at once, and the slab holds them all beside root's own.
+func add_rows(needs: &var PlanNeeds, child: &PlanChild,
+            defaults: &Vector<Int>) {
     var threads = 1
     var memories = child.heaps
+    var attachments = defaults.get(QUOTA_ATTACHMENT) ?? 0
     var q = 0
     while q < child.quota.len() {
         let row = child.quota.get(q)!
@@ -1150,7 +1158,9 @@ func add_rows(needs: &var PlanNeeds, child: &PlanChild) {
         if slab < 0 {
             continue
         }
-        if slab == THREADS {
+        if row.kind == QUOTA_ATTACHMENT {
+            attachments = row.limit
+        } else if slab == THREADS {
             threads = row.limit
         } else if slab == MEMORIES {
             if row.limit > memories {
@@ -1162,6 +1172,8 @@ func add_rows(needs: &var PlanNeeds, child: &PlanChild) {
     }
     needs.summed[THREADS] = (needs.summed.get(THREADS) ?? 0) + threads
     needs.summed[MEMORIES] = (needs.summed.get(MEMORIES) ?? 0) + memories
+    needs.summed[ATTACHMENTS] = ((needs.summed.get(ATTACHMENTS) ?? 0)
+                                 + attachments)
 }
 
 /// `check_plan` for one child; answers its `Handle` row.

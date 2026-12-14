@@ -17,8 +17,8 @@
 
 import hal
 import kcore.cpu.{this_core}
-import sosabi.{EventMode, InletLevel, NO_HANDLE, OutletLevel, ReplyLevel,
-               WaitTag, process_status_word}
+import sosabi.{EventMode, InletLevel, NO_HANDLE, OutletLevel, QuotaKind,
+               ReplyLevel, WaitTag, process_status_word}
 import kcore.limits.{
     AttachmentIndex,
     EventIndex,
@@ -37,6 +37,7 @@ import kcore.limits.{
     NO_ATTACHMENT,
     NO_EVENT,
     NO_INTERRUPT,
+    NO_PROCESS,
     NO_THREAD,
     NO_WAITER,
 }
@@ -45,6 +46,7 @@ import kcore.slab.{Slab}
 import kcore.objects.{
     ExchangeState,
     SlotState,
+    credit_shared,
     waiters,
     exchange_body_addr,
     exchange_pipe,
@@ -260,6 +262,11 @@ public(package) struct Attachment {
     /// `oneshot` says what happens to the attachment at delivery; this says who
     /// owns the object while it lives.
     public(package) owns: Bool,
+    /// The process its `QuotaKind.Attachment` row was charged to: the one that
+    /// made the `Add`, whoever holds the Waiter, or `NO_PROCESS` once that
+    /// process's teardown has disowned it (spec §2.9). The free credits it
+    /// (`free_attachment`).
+    public(package) charged: ProcessIndex,
     /// Next attachment on that waiter's list (slot + 1).
     public(package) link: Int,
 }
@@ -401,7 +408,8 @@ extension AttachmentTable {
 unsafe static var ATTACHMENTS: AttachmentTable = AttachmentTable(slab: Slab<Attachment, MAX_ATTACHMENTS>(
     inline: [Attachment(state: SlotState.Free, kind: WaitableKind.Event,
                         target: 0, waiter: 0, key: 0, oneshot: false,
-                        owns: false, link: 0); MAX_ATTACHMENTS],
+                        owns: false, charged: ProcessIndex(0),
+                        link: 0); MAX_ATTACHMENTS],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
@@ -1108,9 +1116,48 @@ public(package) func attached_by_key(w: WaiterIndex,
     NO_ATTACHMENT
 }
 
+/// Return attachment `a`'s slot to the slab, and its charge to the process
+/// that made it (spec §2.9). Every end of an attachment comes here, once its
+/// fields have been read: `detach_attachment` (a `Remove`, a delivery that
+/// ends it, an op that consumes its target), which unlinks it from its
+/// Waiter's list and clears the waitable's back pointer first, and a Waiter's
+/// free cascade and its invalidation, which have taken the list's head and
+/// clear the back pointer after. So each attachment is credited once, at the
+/// one place its slot is freed. A disowned attachment credits nobody
+/// (`credit_shared`).
+public(package) func free_attachment(a: AttachmentIndex) {
+    let charged = attachments().at(a).charged
+    attachments().at(a) = Attachment(state: SlotState.Free,
+                                     kind: WaitableKind.Event, target: 0,
+                                     waiter: 0, key: 0, oneshot: false,
+                                     owns: false, charged: ProcessIndex(0),
+                                     link: 0)
+    credit_shared(charged, QuotaKind.Attachment)
+}
+
+/// Disown every attachment dying process `p` made that outlives it: one on
+/// another process's Waiter, which `p`'s teardown does not take apart. Its
+/// charge goes with the ledger the teardown clears, and its free credits
+/// nobody, so no credit reaches a later occupant of `p`'s record (spec §2.9,
+/// §2.10).
+public(package) func disown_attachments(p: ProcessIndex) {
+    var a = AttachmentIndex(0)
+    while a < attachments().capacity() {
+        borrow var att = attachments().at(a) {
+            match att.state {
+                case Free -> {},
+                case Live -> {
+                    if att.charged == p { att.charged = NO_PROCESS }
+                },
+            }
+        }
+        a = AttachmentIndex(a + 1)
+    }
+}
+
 /// Take attachment `a` off waiter `w`'s list, clear the waitable's back
-/// pointer, and return the slot to the slab. The caller has established that it
-/// is on that list.
+/// pointer, and free the slot (`free_attachment`). The caller has established
+/// that it is on that list.
 public(package) func detach_attachment(w: WaiterIndex,
                                        a: AttachmentIndex) {
     var prev: Int = 0
@@ -1128,11 +1175,7 @@ public(package) func detach_attachment(w: WaiterIndex,
                 (attachment.kind, attachment.target)
             }
             set_waitable_attachment(kind, target, 0)
-            attachments().at(a) = Attachment(state: SlotState.Free,
-                                             kind: WaitableKind.Event,
-                                             target: 0, waiter: 0, key: 0,
-                                             oneshot: false, owns: false,
-                                             link: 0)
+            free_attachment(a)
             return
         }
         prev = cur

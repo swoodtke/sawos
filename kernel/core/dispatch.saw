@@ -3695,7 +3695,9 @@ func waiter_op_decoded(e: &Entry, op: WaiterOp, obj: &WaiterObject, arg0: UInt, 
 ///
 /// A refusal consumes nothing. Every early return above the commit leaves the
 /// caller's handle exactly as it was, which the typed `Waiter.give` rests on
-/// when it hands the object back in its `Err`.
+/// when it hands the object back in its `Err`. Past every fault the two
+/// resource answers come in the order spec §2.9 gives them: `QuotaExceeded`
+/// for a caller at its `Attachment` row, then `NoResource` for a full slab.
 ///
 /// An invalid Waiter answers `Revoked` once the flags and the target have
 /// passed their checks, and before the one-Waiter and duplicate-key checks:
@@ -3742,6 +3744,12 @@ func waiter_add(p: ProcessIndex, w: WaiterIndex, handle: UInt, key: UInt,
         fault_process(p, FaultReason.DuplicateKey)
     }
 
+    // The caller pays, whoever holds the Waiter and whoever owns the target:
+    // its budget first, then the slab (spec §2.9). The attachment records
+    // whom it charged, so the credit at its end reaches that process.
+    if not quota_room(p, QuotaKind.Attachment) {
+        return op_status(SosStatus.QuotaExceeded)
+    }
     let a = alloc_attachment()
     if a == NO_ATTACHMENT {
         return op_status(SosStatus.NoResource)
@@ -3749,8 +3757,9 @@ func waiter_add(p: ProcessIndex, w: WaiterIndex, handle: UInt, key: UInt,
     attachments().at(a) = Attachment(
         state: SlotState.Live, kind: target.kind, target: target.slot,
         waiter: w, key: key, oneshot: (flags & WAITER_ADD_ONESHOT) != 0,
-        owns: (flags & WAITER_ADD_CONSUMING) != 0,
+        owns: (flags & WAITER_ADD_CONSUMING) != 0, charged: p,
         link: waiters().at(w).attached)
+    quota_charge(p, QuotaKind.Attachment)
     waiters().at(w).attached = a + 1
     set_waitable_attachment(target.kind, target.slot, a + 1)
     // An attachment is a reference to the waitable, which keeps an Event alive

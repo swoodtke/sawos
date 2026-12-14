@@ -25,7 +25,10 @@ SLAB_KINDS = ["events", "waiters", "interrupts", "attachments", "timers",
               "memories", "iomemories", "mappings", "free_ranges", "threads",
               "pipes", "processes", "process_records", "handle_blocks"]
 QUOTA_KINDS = ["thread", "event", "waiter", "timer", "memory", "iomemory",
-               "mapping", "handle", "pipe"]
+               "mapping", "handle", "pipe", "attachment"]
+# The header: magic, area count, a quota default per kind, root's handle
+# blocks and a reserved word, each a u32.
+SLAB_HEADER = 4 * (len(QUOTA_KINDS) + 4)
 
 
 def flags_str(f):
@@ -78,19 +81,20 @@ def dump_block(blob, off):
     if rest == 0:
         print("no slab block")
         return
-    if rest < 48:
+    if rest < SLAB_HEADER:
         print(f"slab block cut short: {rest} bytes")
         return
     magic, count = struct.unpack_from("<II", blob, off)
-    quotas = struct.unpack_from("<9I", blob, off + 8)
-    (root_blocks,) = struct.unpack_from("<I", blob, off + 44)
+    quotas = struct.unpack_from(f"<{len(QUOTA_KINDS)}I", blob, off + 8)
+    (root_blocks,) = struct.unpack_from("<I", blob,
+                                        off + 8 + 4 * len(QUOTA_KINDS))
     ok = "ok" if magic == SLAB_MAGIC else f"BAD (want 0x{SLAB_MAGIC:08x})"
     print(f"slab block magic 0x{magic:08x} ({ok})")
     print("quota defaults " + " ".join(
         f"{name}={q}" for name, q in zip(QUOTA_KINDS, quotas)))
     print(f"root's handle blocks {root_blocks}")
     print(f"areas     {count}")
-    off += 48
+    off += SLAB_HEADER
     for i in range(count):
         if len(blob) - off < 24:
             print(f"  area {i}: cut short")

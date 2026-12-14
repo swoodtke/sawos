@@ -22,7 +22,7 @@ func ints(values: &[Int]) -> Vector<Int> {
 
 func kernel() -> KernelFacts {
     let floors: [Int; 14] = [8, 4, 4, 32, 8, 16, 8, 8, 32, 8, 4, 3, 12, 0]
-    let defaults: [Int; 9] = [4, 4, 2, 4, 4, 2, 2, 16, 2]
+    let defaults: [Int; 10] = [4, 4, 2, 4, 4, 2, 2, 16, 2, 16]
     let units: [Int; 14] = [24, 20, 20, 24, 48, 56, 20, 20, 16, 556, 3480, 1276, 104, 516]
     let aligns: [Int; 14] = [16, 16, 16, 16, 16, 16, 16, 16, 16, 512, 16, 16, 16, 16]
     KernelFacts(word: 4, capacity: 1 << 20, thread_slab: 4095, extents: 4, records_per_body: 4,
@@ -339,6 +339,10 @@ func summed_rows() {
     // What the sums raise, the derivations that follow take up: 30 timers,
     // 8 events, 4 interrupts and 12 records are 54 attachments over 32.
     assert(slots_in(none, &summing(4, 30), 3) == 22, "attachments follow")
+    // Attachments: the children's rows, past the 32 every waitable needs.
+    assert(slots_in(none, &summing(3, 50), 3) == 18, "attachments: 50 over 32")
+    assert(slots_in(none, &summing(3, 20), 3) == 0,
+           "attachments: rows under the waitables' 32")
 
     // A sum at or under the floor raises nothing.
     assert(slots_in(none, &summing(0, 8), 0) == 0, "events at the floor")
@@ -362,6 +366,8 @@ func summed_rows() {
                       below_own("pipes", 8, 0, 9))
     expect_refusal_of(&facts, raising("mappings", 31), &summing(7, 40), 2,
                       below_own("mappings", 39, 0, 40))
+    expect_refusal_of(&facts, raising("attachments", 17), &summing(3, 50), 2,
+                      below_own("attachments", 49, 0, 50))
     expect_refusal_of(&facts, raising("memories", 5), &summing(5, 20), 2,
                       below_own("memories", 21, 2, 20))
     let why = "root's main thread and the processes' Thread rows"
@@ -389,6 +395,25 @@ func summed_rows() {
     watched_timers.console = true
     expect_refusal_of(&facts, raising("timers", 22), &watched_timers, 2,
                       below_own("timers", 30, 1, 30))
+    // ...and the attachments its console writer makes: the inlet's room, a
+    // claim per line it has posted and the watchdog's Event and Timer.
+    var watched_attachments = summing(3, 50)
+    watched_attachments.console = true
+    assert(slots_in(none, &watched_attachments, 3) == 25,
+           "attachments: 7 and 50 over 32")
+    expect_refusal_of(&facts, raising("attachments", 24), &watched_attachments,
+                      2, below_own("attachments", 56, 7, 50))
+    // And one on each child's Process, which it supervises.
+    var supervised = summing(3, 50)
+    try! supervised.names.push("a")
+    try! supervised.names.push("b")
+    try! supervised.rows.push(16)
+    try! supervised.rows.push(16)
+    try! supervised.records.push(1)
+    try! supervised.records.push(1)
+    assert(slots_in(none, &supervised, 3) == 20, "attachments: 2 and 50 over 32")
+    expect_refusal_of(&facts, raising("attachments", 19), &supervised, 2,
+                      below_own("attachments", 51, 2, 50))
     var watched_threads = summing(9, 9)
     watched_threads.console = true
     assert(slots_in(none, &watched_threads, 9) == 3, "threads: 2 and 9 over 8")
@@ -449,7 +474,7 @@ func main() {
     let rb = root48.areas.get(root48.areas.len() - 1)!
     assert(rb.kind == 13 && rb.slots == 1, "the HandleBlocks area holds root's")
     let root48_fields = try! encode_block(&root48, 4)
-    assert(root48_fields.get(11)!.bytes == 4 && root48_fields.get(11)!.value == 1,
+    assert(root48_fields.get(12)!.bytes == 4 && root48_fields.get(12)!.value == 1,
            "the header word is root's block count")
     assert(plan("\{\"root-handles\": 33\}").root_blocks == 1, "33: one block")
     assert(plan("\{\"root-handles\": 49\}").root_blocks == 2, "49: two blocks")
@@ -475,35 +500,41 @@ func main() {
     assert(rec.kind == 12 && rec.slots == 10, "records stated above")
 
     // Quota defaults at each edge their bounds allow.
-    let edge = plan("\{\"quotas\": \{\"event\": 7, \"handle\": 31, \"mapping\": 4\}\}")
+    let edge = plan("\{\"quotas\": \{\"event\": 7, \"handle\": 31, \"mapping\": 4, \"attachment\": 31\}\}")
     assert(edge.defaults.get(1)! == 7 && edge.defaults.get(7)! == 31
-           && edge.defaults.get(6)! == 4, "the edges")
+           && edge.defaults.get(6)! == 4 && edge.defaults.get(9)! == 31,
+           "the edges")
+    let edge_stated = stated("\{\"quotas\": \{\"attachment\": 31\}\}")
+    assert(edge_stated.json().equals("\{\"slabs\": \{\}, \"quotas\": \{\"attachment\": 31\}\}"),
+           "the attachment default read back: {edge_stated.json()}")
 
-    // The block's bytes: the header with every default, then each area, its
-    // base left to the linker.
+    // The block's bytes: the header with every default and a reserved word,
+    // then each area, its base left to the linker.
     let fields = try! encode_block(&p, 4)
-    assert(fields.len() == 12 + 5 * 5, "a header of 12 fields, 5 an area")
+    assert(fields.len() == 14 + 5 * 5, "a header of 14 fields, 5 an area")
     let head = fields.get(0)!
     assert(head.bytes == 4 && head.value == 0x4241_4C53, "the magic")
     assert(fields.get(1)!.value == 5, "the area count")
     var q = 0
-    while q < 9 {
+    while q < 10 {
         let d = fields.get(2 + q)!
         assert(d.bytes == 4 && d.value == (p.defaults.get(q)! as UInt64),
                "each quota default")
         q = q + 1
     }
-    assert(fields.get(11)!.bytes == 4 && fields.get(11)!.value == 0,
+    assert(fields.get(12)!.bytes == 4 && fields.get(12)!.value == 0,
            "root's handle blocks: none stated")
-    assert(fields.get(12)!.value == 1, "area 0's kind")
-    assert(fields.get(14)!.symbol.equals("_sos_slab1_start"), "area 0's base")
-    assert(fields.get(15)!.bytes == 4 && fields.get(15)!.value == 0,
+    assert(fields.get(13)!.bytes == 4 && fields.get(13)!.value == 0,
+           "the reserved word")
+    assert(fields.get(14)!.value == 1, "area 0's kind")
+    assert(fields.get(16)!.symbol.equals("_sos_slab1_start"), "area 0's base")
+    assert(fields.get(17)!.bytes == 4 && fields.get(17)!.value == 0,
            "a 32-bit base's high half")
-    assert(fields.get(16)!.bytes == 8 && fields.get(16)!.value == 20,
+    assert(fields.get(18)!.bytes == 8 && fields.get(18)!.value == 20,
            "area 0's length")
     let wide = try! encode_block(&p, 8)
-    assert(wide.len() == 12 + 5 * 4, "a 64-bit base is one field")
-    assert(wide.get(14)!.bytes == 8, "the base's 8 bytes")
+    assert(wide.len() == 14 + 5 * 4, "a 64-bit base is one field")
+    assert(wide.get(16)!.bytes == 8, "the base's 8 bytes")
 
     // Every bound's edge is taken: a total at the ceiling, pipes whose
     // exchanges reach it exactly, bodies filling the domain pool, derived
@@ -554,6 +585,9 @@ func main() {
                    "img: the image's mapping quota default is 14, not below its slab's capacity (14)")
     expect_refusal("\{{raised}, \"quotas\": \{\"pipe\": 5\}\}",
                    "img: the image's pipe quota default is 5, not below its slab's capacity (5)")
+    expect_refusal("\{{raised}, \"quotas\": \{\"attachment\": 40\}\}",
+                   "img: the image's attachment quota default is 40, not below its slab's capacity (40)")
+    expect_refusal("\{{raised}, \"quotas\": \{\"attachment\": 39\}\}", "")
 
     // Each refusal, by name.
     expect_refusal("\{\"slabs\": \{\"waiters\": 1048576\}\}",
@@ -579,6 +613,12 @@ func main() {
                    "img: the image's 257 process bodies pass this board's domain pool (256)")
     expect_refusal("\{\"quotas\": \{\"event\": 3\}\}",
                    "img: the image's event quota default is 3, below the compiled default (4)")
+    expect_refusal("\{\"quotas\": \{\"attachment\": 15\}\}",
+                   "img: the image's attachment quota default is 15, below the compiled default (16)")
+    expect_refusal("\{\"quotas\": \{\"attachment\": 65535\}\}",
+                   "img: the image's attachment quota default is 65535, which the ledger's row cannot hold below its unlimited mark (65535)")
+    expect_refusal("\{\"quotas\": \{\"attachment\": 32\}\}",
+                   "img: the image's attachment quota default is 32, not below its slab's capacity (32)")
     expect_refusal("\{\"quotas\": \{\"event\": 65535\}\}",
                    "img: the image's event quota default is 65535, which the ledger's row cannot hold below its unlimited mark (65535)")
     expect_refusal("\{\"quotas\": \{\"event\": 8\}\}",

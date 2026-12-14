@@ -1077,6 +1077,24 @@ ECHO_CHILD_PKG = os.path.join(TESTS_DIR, "echo-child")
 ECHO_CHILD2_PKG = os.path.join(TESTS_DIR, "echo-child2")
 ECHO_CHILD3_PKG = os.path.join(TESTS_DIR, "echo-child3")
 CHILD_QUOTA_PKG = os.path.join(TESTS_DIR, "child-quota")
+# The attachment quota (spec §2.9): a launcher, a child that fills its row and
+# one whose attachments end with what they watch.
+ATTACH_QUOTA_ROOT_PKG = os.path.join(TESTS_DIR, "attach-quota-root")
+CHILD_ATTACH_FILL_PKG = os.path.join(TESTS_DIR, "attach-fill")
+CHILD_ATTACH_END_PKG = os.path.join(TESTS_DIR, "attach-end")
+# The disown of an attachment whose maker has ended: a launcher, the child
+# that attaches to its Waiter, and the child that takes its record.
+ATTACH_DISOWN_ROOT_PKG = os.path.join(TESTS_DIR, "attach-disown-root")
+CHILD_ATTACH_GIVER_PKG = os.path.join(TESTS_DIR, "attach-giver")
+CHILD_ATTACH_COUNTER_PKG = os.path.join(TESTS_DIR, "attach-counter")
+# Who pays while the maker lives: a child lent root's Waiter, a child whose
+# attachments end with Waiters it does not own, and a child that fills its
+# row twice.
+ATTACH_LEND_ROOT_PKG = os.path.join(TESTS_DIR, "attach-lend-root")
+CHILD_ATTACH_LENDER_PKG = os.path.join(TESTS_DIR, "attach-lender")
+ATTACH_SHARE_ROOT_PKG = os.path.join(TESTS_DIR, "attach-share-root")
+CHILD_ATTACH_SHARER_PKG = os.path.join(TESTS_DIR, "attach-sharer")
+CHILD_ATTACH_REFILL_PKG = os.path.join(TESTS_DIR, "attach-refill")
 # An image that raises what the machine boots with (spec §2.8, §12).
 IMAGE_LIMITS_PKG = os.path.join(TESTS_DIR, "image-limits")
 CHILD_IMAGE_QUOTA_PKG = os.path.join(TESTS_DIR, "child-image-quota")
@@ -3619,7 +3637,7 @@ _WORD_NUMBERS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
 # `QuotaKind`'s order.
 _CHILD_LIMITS = {"threads": 4, "events": 4, "waiters": 2, "timers": 4,
                  "memories": 4, "iomemories": 2, "mappings": 2, "handles": 16,
-                 "pipes": 2}
+                 "pipes": 2, "attachments": 16}
 
 
 def _peak_line(process, limits=None, **peaks):
@@ -6492,11 +6510,181 @@ _EDGE_QUOTAS = {"thread": 8, "event": 9, "waiter": 5, "timer": 10,
                 "memory": 16, "iomemory": 11,
                 "mapping": lambda f: min(f["limits"]["budget"]
                                          - f["limits"]["image_rows"], 12),
-                "handle": lambda f: f["limits"]["handles"] - 1, "pipe": 4}
+                "handle": lambda f: f["limits"]["handles"] - 1, "pipe": 4,
+                "attachment": lambda f: f["slabs"]["attachments"]["floor"] + 11}
 
 # Each quota kind's default at its slab's capacity over `_EDGE_AREAS`: refused.
 _SLAB_QUOTAS = {"thread": 9, "event": 10, "waiter": 6, "timer": 11,
-                "memory": 17, "iomemory": 12, "mapping": 13, "pipe": 5}
+                "memory": 17, "iomemory": 12, "mapping": 13, "pipe": 5,
+                "attachment": lambda f: f["slabs"]["attachments"]["floor"] + 12}
+
+
+def _board_attachment_row(arch):
+    """The `attachments` quota row the profile's board's `[limits.default]`
+    states (`hal/<profile>/board.toml`)."""
+    with open(os.path.join(HAL_DIR, arch["name"], "board.toml"), "rb") as f:
+        return tomllib.load(f)["limits"]["default"]["quota"]["attachments"]
+
+
+# What `attach_quota_disown` prints: the giver's end in record one, root's
+# removal of its attachment, and the counter, in the same record, still
+# holding its own.
+_ATTACH_DISOWN_OUT = [
+    "{banner}",
+    "SOS attachgiver: an Event given to root's Waiter",
+    "SOS: process exit: code={zero} process={one}",
+    "SOS attachdisown: the giver ended status=65536",
+    "SOS attachdisown: the giver's attachment removed",
+    "SOS attachcounter: attachments held before=1 after=1",
+    "SOS: process exit: code={zero} process={one}",
+    "SOS attachdisown: the counter ended status=65536"]
+
+
+# The attachment quota's cases (spec §2.2, §2.9), by name; `TEST_CASES` lists
+# them, and each red case is one of them with a mutant.
+_ATTACH_CASES = {}
+
+
+def _attach_case(name, case):
+    _ATTACH_CASES[name] = dict(case, name=name,
+                               src=os.path.join(KERNEL_DIR, "main.saw"),
+                               expect_clean_exit=True)
+
+
+def _attach_fill_out(row):
+    """What `attach_quota_fill` prints for a child whose `Attachment` row is
+    `row`: the fill refused at the row, root's own attach served beside it,
+    then the full row's refusal and the credit of one `Remove`."""
+    return ["{banner}",
+            "SOS attachroot: started",
+            f"SOS attachfill: attached {row}, then refused: this process is "
+            "at its quota",
+            "SOS attachroot: an attach of root's own beside the full row: ok",
+            "SOS attachfill: at the row: this process is at its quota",
+            "SOS attachfill: one removed, then: ok",
+            "SOS attachroot: child ended status=65536"]
+
+
+# A child on the compiled quota defaults attaches pipe claims and
+# obligations, each given to its one Waiter, until it is refused
+# (`tests/attach-fill`): `QuotaExceeded` at its `Attachment` row, below the
+# slab's size. It calls root and stays parked, its attachments held, while
+# root attaches an Event of its own, which the slab still has room for. Then
+# an add at the full row is refused, and served after one `Remove`, the
+# detach's credit.
+_attach_case("attach_quota_fill", {
+    "root_pkg": ATTACH_QUOTA_ROOT_PKG,
+    "children": [CHILD_ATTACH_FILL_PKG],
+    "expect_out": _attach_fill_out(_CHILD_LIMITS["attachments"])})
+
+# The same child on its board's `[limits.default]`, refused at the board's
+# `attachments` row.
+_attach_case("attach_quota_fill_board", {
+    "root_pkg": ATTACH_QUOTA_ROOT_PKG,
+    "children": [CHILD_ATTACH_FILL_PKG],
+    "limits": BOARD_LIMITS,
+    "expect_out": [
+        lambda arch: _attach_fill_out(_board_attachment_row(arch))]})
+
+# Two children on the board's attachment row each fill it and hold it, under a
+# stock root whose slab the builder sizes for every child's whole row and
+# root's own (`tests/images/attach_quota_two*.toml`): root's line reporting
+# the ender's end, whose claim root attaches while both rows are full,
+# reaches the console, and so do the fillers' ends after it.
+_attach_case("attach_quota_two", {
+    "image_file": {"riscv32": "attach_quota_two.toml",
+                   "riscv32-flat": "attach_quota_two_flat.toml",
+                   "arm64": "attach_quota_two_arm64.toml"},
+    "expect_out": ["{banner}",
+                   lambda arch: [
+                       f"SOS attachfiller: attached "
+                       f"{_board_attachment_row(arch)}, then refused: this "
+                       "process is at its quota"] * 2,
+                   "SOS attachender: took 2 calls; ending",
+                   "root: ender ended status=65536",
+                   "root: a ended status=65536",
+                   "root: b ended status=65536",
+                   "root: console ended status=65536"]})
+
+# A child lent root's Waiter (`tests/attach-lend-root`, `tests/attach-lender`)
+# attaches to it until refused at its own row, since the maker pays and not
+# the holder, whose row has no cap. Root removes each attachment by key, and
+# each removal credits the child, which attaches as many again.
+_attach_case("attach_quota_lent", {
+    "root_pkg": ATTACH_LEND_ROOT_PKG,
+    "children": [CHILD_ATTACH_LENDER_PKG],
+    "expect_out": [
+        "{banner}",
+        f"SOS attachlender: attached {_CHILD_LIMITS['attachments']} to root's "
+        "Waiter, then refused: this process is at its quota",
+        f"SOS attachlend: removed {_CHILD_LIMITS['attachments']} of the "
+        "child's attachments",
+        "SOS attachlender: after root's removals, attached "
+        f"{_CHILD_LIMITS['attachments']}, then refused: this process is at "
+        "its quota",
+        "SOS attachlend: child ended status=65536"]})
+
+# A child whose attachments end with Waiters it does not own
+# (`tests/attach-share-root`, `tests/attach-sharer`): one its sibling owns,
+# which the sibling's teardown invalidates, and one root owns, whose last
+# handle root releases. Each end credits the child that made the attachment.
+_attach_case("attach_quota_waiter_end", {
+    "root_pkg": ATTACH_SHARE_ROOT_PKG,
+    "children": [CHILD_BYE_PKG, CHILD_ATTACH_SHARER_PKG],
+    "expect_out": [
+        "{banner}",
+        "SOS attachshare: started the owner",
+        "SOS bye: exiting",
+        "SOS attachshare: the owner ended status=65541",
+        "SOS attachshare: released root's Waiter",
+        "SOS attachsharer: held 2, after the owner's end 1, after the last "
+        "handle 0",
+        "SOS attachshare: the sharer ended status=65536"]})
+
+# A child that fills its row, drops its Waiter's one handle and fills the row
+# again on a new Waiter (`tests/attach-refill`): the Waiter's free credits
+# every attachment it held.
+_attach_case("attach_quota_refill", {
+    "root_pkg": ATTACH_QUOTA_ROOT_PKG,
+    "children": [CHILD_ATTACH_REFILL_PKG],
+    "expect_out": [
+        "{banner}",
+        "SOS attachroot: started",
+        f"SOS attachrefill: filled {_CHILD_LIMITS['attachments']}, then on a "
+        f"new Waiter {_CHILD_LIMITS['attachments']}",
+        "SOS attachroot: child ended status=65536"]})
+
+# A child whose attachments end with what they watch (`tests/attach-end`):
+# one exchange of its own at a time, the claim given to its Waiter and the
+# obligation attached, twice its row's worth of attachments in all; then as
+# many connections one at a time, each outlet given one-shot. The reply
+# consumes the obligation, which detaches it, the reply's delivery ends the
+# claim's attachment, and an outlet's delivery, the take, ends its own. Each
+# end credits the row, so none is refused and none is held at the end.
+_attach_case("attach_quota_end", {
+    "root_pkg": ATTACH_QUOTA_ROOT_PKG,
+    "children": [CHILD_ATTACH_END_PKG],
+    "expect_out": [
+        "{banner}",
+        "SOS attachroot: started",
+        f"SOS attachend: {_CHILD_LIMITS['attachments'] + 2} exchanges past a "
+        f"row of {_CHILD_LIMITS['attachments']}, attachments held at the end: "
+        "0",
+        f"SOS attachend: {_CHILD_LIMITS['attachments'] + 2} outlets delivered "
+        f"past a row of {_CHILD_LIMITS['attachments']}, attachments held at "
+        "the end: 0",
+        "SOS attachroot: child ended status=65536"]})
+
+# An attachment that outlives its maker is disowned
+# (`tests/attach-disown-root`): a child gives an Event of its own to root's
+# Waiter and ends, its attachment left on that Waiter. A second child takes
+# its record, attaches one Event of its own and calls root, which removes the
+# first child's attachment while the call is parked. That end credits nobody,
+# so the second child's row still holds one.
+_attach_case("attach_quota_disown", {
+    "root_pkg": ATTACH_DISOWN_ROOT_PKG,
+    "children": [CHILD_ATTACH_GIVER_PKG, CHILD_ATTACH_COUNTER_PKG],
+    "expect_out": _ATTACH_DISOWN_OUT})
 
 
 TEST_CASES = [
@@ -13725,6 +13913,100 @@ TEST_CASES = [
                        "SOS quotawall: done"],
         "expect_clean_exit": True,
     },
+    *_ATTACH_CASES.values(),
+    # Each red. A charge the Waiter's holder pays: the lender's attachments
+    # to root's Waiter are root's, whose row has no cap. An `Add` that never
+    # charges: the filler meets the slab. And an end that loses its credit,
+    # one for each way an attachment ends: a delivery that ends it (a reply's,
+    # an outlet's take), an op that consumes its object, the Waiter's
+    # invalidation at its owner's end, and the Waiter's free.
+    dict(_ATTACH_CASES["attach_quota_lent"],
+         name="attach_quota_lent_mutant_holder",
+         mutate=[("dispatch.saw",
+                  "owns: (flags & WAITER_ADD_CONSUMING) != 0, charged: p,",
+                  "owns: (flags & WAITER_ADD_CONSUMING) != 0,\n"
+                  "        charged: ProcessIndex(waiters().at(w).process),"),
+                 ("dispatch.saw",
+                  "    quota_charge(p, QuotaKind.Attachment)\n",
+                  "    quota_charge(ProcessIndex(waiters().at(w).process),\n"
+                  "                 QuotaKind.Attachment)\n")],
+         expect_red=True,
+         red_by=["SOS attachlender: attached "]),
+    dict(_ATTACH_CASES["attach_quota_fill"],
+         name="attach_quota_fill_mutant_nocharge",
+         mutate=[("dispatch.saw",
+                  "    quota_charge(p, QuotaKind.Attachment)\n", "")],
+         expect_red=True,
+         red_by=["SOS attachfill: attached "]),
+    dict(_ATTACH_CASES["attach_quota_end"],
+         name="attach_quota_end_mutant_nocredit",
+         mutate=[("refs.saw",
+                  "    if ends {\n"
+                  "        detach_attachment(waiter, a)\n"
+                  "        unref_waitable(kind, target)\n",
+                  "    if ends {\n"
+                  "        attachments().at(a).charged = NO_PROCESS\n"
+                  "        detach_attachment(waiter, a)\n"
+                  "        unref_waitable(kind, target)\n")],
+         expect_red=True,
+         red_by=["SOS attachend: "]),
+    dict(_ATTACH_CASES["attach_quota_end"],
+         name="attach_quota_end_mutant_outlet",
+         mutate=[("refs.saw",
+                  "    if ends {\n"
+                  "        detach_attachment(waiter, a)\n"
+                  "        unref_waitable(WaitableKind.PipeOutlet, c)\n",
+                  "    if ends {\n"
+                  "        attachments().at(a).charged = NO_PROCESS\n"
+                  "        detach_attachment(waiter, a)\n"
+                  "        unref_waitable(WaitableKind.PipeOutlet, c)\n")],
+         expect_red=True,
+         red_by=[f"SOS attachend: {_CHILD_LIMITS['attachments'] + 2} outlets"]),
+    dict(_ATTACH_CASES["attach_quota_end"],
+         name="attach_quota_end_mutant_consumed",
+         mutate=[("dispatch.saw",
+                  "    let waiter = WaiterIndex(attachments().at(attachment).waiter)\n"
+                  "    detach_attachment(waiter, attachment)\n",
+                  "    let waiter = WaiterIndex(attachments().at(attachment).waiter)\n"
+                  "    attachments().at(attachment).charged = ProcessIndex(-1)\n"
+                  "    detach_attachment(waiter, attachment)\n")],
+         expect_red=True,
+         red_by=[f"SOS attachend: {_CHILD_LIMITS['attachments'] + 2} exchanges"]),
+    dict(_ATTACH_CASES["attach_quota_waiter_end"],
+         name="attach_quota_waiter_end_mutant_invalidated",
+         mutate=[("sched.saw",
+                  "        free_attachment(a)\n"
+                  "        set_waitable_attachment(watched, watched_slot, 0)\n",
+                  "        attachments().at(a).charged = NO_PROCESS\n"
+                  "        free_attachment(a)\n"
+                  "        set_waitable_attachment(watched, watched_slot, 0)\n")],
+         expect_red=True,
+         red_by=["SOS attachsharer: held 2, after the owner's end 1"]),
+    dict(_ATTACH_CASES["attach_quota_waiter_end"],
+         name="attach_quota_waiter_end_mutant_freed",
+         mutate=[("refs.saw",
+                  "                free_attachment(a)\n"
+                  "                set_waitable_attachment(watched, target, 0)\n",
+                  "                attachments().at(a).charged = NO_PROCESS\n"
+                  "                free_attachment(a)\n"
+                  "                set_waitable_attachment(watched, target, 0)\n")],
+         expect_red=True,
+         red_by=["after the last handle 0"]),
+    dict(_ATTACH_CASES["attach_quota_refill"],
+         name="attach_quota_refill_mutant_freed",
+         mutate=[("refs.saw",
+                  "                free_attachment(a)\n"
+                  "                set_waitable_attachment(watched, target, 0)\n",
+                  "                attachments().at(a).charged = NO_PROCESS\n"
+                  "                free_attachment(a)\n"
+                  "                set_waitable_attachment(watched, target, 0)\n")],
+         expect_red=True,
+         red_by=["SOS attachrefill: filled "]),
+    dict(_ATTACH_CASES["attach_quota_disown"],
+         name="attach_quota_disown_mutant_kept",
+         mutate=[("refs.saw", "    disown_attachments(p)\n", "")],
+         expect_red=True,
+         red_by=["SOS attachcounter: attachments held before=1 after=1"]),
     # -------------------------------------------------------------------------
     # The quota door (spec §2.7): `QuotaSet`'s answers in the order they are
     # decided, one case each, then the limits it sets holding, then `QuotaGet`.
@@ -13884,7 +14166,8 @@ TEST_CASES = [
         "expect_out": ["{banner}"] + [
             line
             for kind, own in ((0, 4), (1, 4), (2, 2), (3, 4), (4, 4),
-                              (5, 2), (7, 16), (8, 2))
+                              (5, 2), (7, 16), (8, 2),
+                              (9, _CHILD_LIMITS["attachments"]))
             for line in (
                 f"SOS quotalauncher: kind {kind} at its own {own}: taken",
                 f"SOS quotalauncher: setting kind {kind} one above its own",
@@ -19595,10 +19878,14 @@ TEST_CASES = [
                "the image's process records are fewer than its bodies need"),
     _slab_stop("quota_default_below_compiled", {"quotas": {"event": 3}},
                "a quota default is below its compiled default"),
-    # The first and the last ledger column are both checked.
+    # The first and the last ledger column are both checked, and the pipe's.
     _slab_stop("quota_default_thread_below", {"quotas": {"thread": 3}},
                "a quota default is below its compiled default"),
     _slab_stop("quota_default_pipe_below", {"quotas": {"pipe": 1}},
+               "a quota default is below its compiled default"),
+    _slab_stop("quota_default_attachment_below",
+               {"quotas": {"attachment": lambda f: f["quotas"]["attachment"]
+                           ["default"] - 1}},
                "a quota default is below its compiled default"),
     _slab_stop("quota_default_past_ledger",   # and past its slab
                {"quotas": {"event": 0xFFFF}},
@@ -20712,7 +20999,8 @@ TEST_CASES = [
             "SOS deathrec: exit: handles=3 threads=1 events=0 waiters=0 "
             "interrupts=0 timers=0\n"
             "SOS deathrec: running: status=0 pid=3 cause=Exited printed=0\n"
-            + _death_teardown("five", "one", "one", "two")
+            + _death_teardown("five", "one", "one", "two",
+                              attachments=1)
             + "SOS deathrec: killed: status=196651 pid=3 cause=Killed "
             "printed=1 holder_pid=0 text_len=0\n"
             "SOS deathrec: killed: handles=5 threads=1 events=1 waiters=1 "
@@ -20839,7 +21127,8 @@ TEST_CASES = [
             "SOS consoleclaim: a claim after the claimant's death: Ok\n"
             "SOS: console returned, lines held={zero}, debug bytes "
             "refused={one}\n"
-            + _death_teardown("five", "one", "one", "one")
+            + _death_teardown("five", "one", "one", "one",
+                              attachments=1)
             + "SOS consoleclaim: the debug print beside the parked "
             "claimant: the console is claimed\n"
             "SOS consoleclaim: a claimant killed holding the claim: "
@@ -30118,6 +30407,7 @@ def _slab_block_asm(case, arch, facts):
             raise ToolError(f"case {case['name']!r}: `slab_block` names "
                             f"quotas the kernel has not: {sorted(quotas)}")
         lines.append(f"    .4byte {value(spec.get('root_blocks', 0))}")
+        lines.append("    .4byte 0")
     storage = []
     for i, area in enumerate(areas):
         if "kind" in area:

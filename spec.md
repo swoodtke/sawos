@@ -1125,7 +1125,14 @@ a reply delivery carries, which is why there is one type and not two — and
   an attach by the child after that faults the child. A claim a wakeable
   park holds (§2.1) is refused the same way, `BadState`, whether attached
   borrowing or consuming. `WaiterOp.Add` takes a target, a key and a flags
-  word (§5.7).
+  word (§5.7). Its answers are decided in this order: the faults (a Waiter
+  handle without `WaiterRight.Attach`, a flags word outside the published
+  set, a target that names nothing, is not waitable or lacks its `Wait`
+  right, a consuming flag on an Interrupt, a target already attached or a
+  claim a wakeable park holds, a duplicate key; through an invalid Waiter,
+  `Revoked` comes before the last three), then `QuotaExceeded` for a caller
+  at its `Attachment` row (§2.9), then `NoResource` for a full attachment
+  slab. A refusal attaches nothing and consumes nothing.
 - **One-shot is an opt-in property of the attachment.** `AttachMode.OneShot`
   detaches at delivery — when the record for its key is copied out, never at
   mere readiness — and the delivery is otherwise identical. It is the
@@ -3097,9 +3104,10 @@ names its clients through the sender handle (§2.1), which asks no System right.
 The factory capabilities (§12) decide whether a process may create an object;
 the quota decides how many. The table is three per-process rows, used, limit
 and peak, with one column per `QuotaKind` — `Thread`, `Event`, `Waiter`,
-`Timer`, `Memory`, `IoMemory`, `Mapping`, `Handle` and `Pipe` — stored in the
-process record (`quota_used` / `quota_limit` / `quota_peak`, §2.7), the entry a
-charged object's `process` field (a Mapping's `target`) names, not in the body.
+`Timer`, `Memory`, `IoMemory`, `Mapping`, `Handle`, `Pipe` and `Attachment` —
+stored in the process record (`quota_used` / `quota_limit` / `quota_peak`,
+§2.7), the entry a charged object's `process` field (a Mapping's `target`)
+names, not in the body.
 The `Handle` row is charged inside `mint_handle` and credited inside
 `unbind_handle`. An Interrupt has no column: there is at most one live Interrupt
 per line, and the Interrupt slab bounds the objects (§2.8). Pools and
@@ -3113,8 +3121,8 @@ allocations share the `Memory` column, as they share the Memory slab: an
   edge (`NoResource`). The charge itself is made once every refusal is behind it
   (`quota_room` is the check, `quota_charge` the charge). The exceptions are
   the kinds with no column: `ProcessCreate` (a full record or body table,
-  §2.7's capacity), `InterruptBind` (§2.8) and an attachment (below) answer
-  `NoResource` at a full slab with no quota asked first.
+  §2.7's capacity) and `InterruptBind` (§2.8) answer `NoResource` at a full
+  slab with no quota asked first.
 - **Creator-pays**, against the object's own `process` field, which names a
   process record and which a creation op sets to the process its handle names,
   not always the caller (§2.7). There is one exception: a Mapping charges the
@@ -3159,12 +3167,34 @@ allocations share the `Memory` column, as they share the Memory slab: an
   mints neither, a difference of handle traffic and of nothing else. A
   wakeable `Call` mints the claim at the stage, as a `Post` does, so a table
   with no row for it refuses the call before anything is staged (§2.1).
-- **Attachments have no column.** They are bounded by `MAX_ATTACHMENTS` — a
-  floor, since `Attachments` is a donatable kind — because an attachment
-  already costs the one thing quotas count on this axis: a Waiter to hold it,
-  charged at `QuotaKind.Waiter`. A client that gives its claim to a
-  subscription spends no `Handle` row while the request is outstanding, so
-  its handle table is not the bound on a client's in-flight depth.
+- **`Attachment` counts the attachments a process made.** `WaiterOp.Add` charges
+  its caller, whoever holds the Waiter and whoever owns the target, and the
+  attachment records whom it charged. The charge comes back when the attachment
+  ends, however it ends: a `Remove`, a delivery that detaches it (a one-shot
+  attachment's, or one whose delivery consumes its target, §2.2), an op that
+  consumes its target and so detaches it implicitly, and the Waiter's end, its
+  free or its owner's teardown. Each is the one place the attachment's slot goes
+  back to the slab, so each attachment is credited once. An attachment made to a
+  Waiter another process holds is that holder's to end as much as the maker's:
+  until the holder removes it, or the Waiter ends, the maker's row carries it,
+  and a maker that gives its Waiter handles away lends those holders that much
+  of its row. A caller at its row is told `QuotaExceeded` and a full slab
+  answers `NoResource`, in that order (§2.2). Neither of the other rows bounds
+  an attachment: one Waiter holds any number of them, so the `Waiter` row does
+  not, and a consuming attach releases the handle it spent, so the `Handle` row
+  does not either. A client that gives its claim to a subscription spends no
+  `Handle` row while the request is outstanding, so its handle table is not the
+  bound on a client's in-flight depth, and this row is. Without it a child given
+  a pipe or two can give its claims and its obligations, one attachment each and
+  every one of them in flight, until the machine's slab is full, and its
+  launcher's next attach is refused. The compiled default,
+  `DEFAULT_QUOTA_ATTACHMENTS`, is half of `MAX_ATTACHMENTS`, so no child on it
+  fills the floor's slab alone. A stock root's image is sized for every child at
+  once: the image builder counts each child's whole `Attachment` row, its own or
+  the image's default, and root's own attachments, and makes the Attachment slab
+  at least their sum, so every child may fill its row together and root, whose
+  row is unlimited, still has room to attach beside them. A service that holds
+  more than the default states a row of its own, from its own bounds.
 - **A handle in a staged message is charged to nobody.** The post unbinds the
   entry, which credits the sender at the one place a binding is destroyed, and
   the take or the delivery mints it, which charges the taker; the charge is
@@ -3203,7 +3233,9 @@ allocations share the `Memory` column, as they share the Memory slab: an
   ends (§2.10).
   The books balance and the machine stays bounded because quota <= wall: an
   object that outlives its charge still occupies the slab slot it was charged
-  for.
+  for. An attachment can outlive the process that made it too, on another
+  process's Waiter, and is disowned with the shared kinds: the teardown
+  clears the process the attachment records, and its end credits nobody.
 - Quotas count objects, not bytes, in v1; bytes are the pool's ledger (§2.5).
   A pool held by a process is the byte bound: it can allocate no more than
   the pool holds, while its `Memory` row bounds how many allocations it holds
@@ -3320,6 +3352,8 @@ field:
   table, a staged message or an attachment holds it;
 - the `target` of a Mapping whose target is the dying process, so the husk
   names nobody;
+- the `charged` field of an attachment the dying process made that is on
+  another process's Waiter, which the teardown does not take apart (§2.9);
 - and the record's own link to its body, cleared as the body goes (§2.7).
 
 Without it a reused record would inherit its predecessor's survivors: its
@@ -3372,7 +3406,8 @@ have no field.
 One line follows the teardown line on the console, whenever it is printed,
 with the process's peaks against its limits (§2.9):
 `SOS: process peak threads=N/L events=N/L waiters=N/L timers=N/L memories=N/L
-iomemories=N/L mappings=N/L handles=N/L pipes=N/L stack=N/L process=N`,
+iomemories=N/L mappings=N/L handles=N/L pipes=N/L attachments=N/L stack=N/L
+process=N`,
 written on one line, in `QuotaKind`'s order, each `N` the peak and each `L` the
 limit, both in decimal (a row with no cap reads `QUOTA_UNLIMITED`), and
 `process=` the record's number as the teardown line's is. The `stack=` field is
@@ -3752,8 +3787,9 @@ what it had.
     nothing (`BadHandle`), is not waitable (`NotWaitable`) or lacks its `Wait`
     right (`AccessDenied`), a target already attached to a Waiter or a claim
     a wakeable park holds (`BadState`, §2.1) and a duplicate key
-    (`DuplicateKey`), and answers `NoResource` when the
-    attachment slab is full, having consumed nothing.
+    (`DuplicateKey`), and answers `QuotaExceeded` when the caller is at its
+    `Attachment` row and `NoResource` when the attachment slab is full,
+    having consumed nothing.
   - **What the typed tier does on a status.** A status refusal (`NoResource`,
     `QuotaExceeded`) is a resource condition, and the caller keeps what it had:
     the funnel disarms first, so no path can leave two owners of one word, and
@@ -6952,11 +6988,11 @@ reserved.
 - **After the rows, the image's slab areas.** The table is at version 6. After
   its rows comes nothing, or one whole block: a magic word, the number of
   areas, one quota default for each `QuotaKind` (the rows the image's children
-  start with, §2.9), the number of handle blocks root's table takes, then one
-  entry per area naming a `SlabKind`, the area's base and its length. The
-  build links each area into the kernel's own memory, sized to the image's
-  limits (§2.8). Anything else after the rows stops the boot, a partial block
-  and bytes after the block included. The kernel reads
+  start with, §2.9), the number of handle blocks root's table takes and a
+  reserved word, then one entry per area naming a `SlabKind`, the area's base
+  and its length. The build links each area into the kernel's own memory,
+  sized to the image's limits (§2.8). Anything else after the rows stops the
+  boot, a partial block and bytes after the block included. The kernel reads
   the block before the first process exists, before root's record, body or
   rows are taken, and each of these stops the boot, naming what it found:
   - a kind that is not a `SlabKind`, or a kind two areas name: a kind is

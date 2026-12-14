@@ -1,0 +1,71 @@
+// A child of a stock root that fills its `Attachment` row and holds it
+// (spec §2.9).
+//
+// It gives the claims and the obligations of its own connection to its
+// Waiter until an add is refused, at its row, and prints the count. Then it
+// calls the ender, a sibling that takes the call and ends without answering:
+// the call comes back `PeerClosed` once the ender is gone. Until then every
+// attachment is held. This process runs below root and the console's driver,
+// so root reports the ender's end, a console line whose claim root attaches,
+// while both fillers still hold their rows:
+//
+//   SOS attachfiller: attached N, then refused: this process is at its quota
+//
+// where N is the image's attachment default.
+
+import sos.{SosStatus, Process, Waiter, PipeInlet, PipeOutlet, PIPE_BODY_BYTES}
+import sosmain
+
+/// The ender's connection, as the declaration's `ender` record.
+static TAG_ENDER: UInt = 2
+
+func main() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_ENDER) else {
+        return SosStatus.Drained
+    }
+    guard let ender = record.take_inlet() else {
+        return SosStatus.Drained
+    }
+    borrow let proc = sosmain.context().process() {
+        return run(&proc, &ender)
+    }
+}
+
+/// Fill the row, then call the ender and wait for its end.
+func run(proc: &Process, ender: &PipeInlet) -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (inlet, outlet) = try proc.pipe_create()
+    var made: UInt = 0
+    let refusal = fill(&waiter, &inlet, &outlet, &var made)
+    print("SOS attachfiller: attached {}, then refused: {}", made, refusal)
+
+    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let _ = ender.send(body: &body, len: 0)
+    return
+}
+
+/// Post and take on one connection, giving each claim and each obligation to
+/// `waiter` under the next key, until an add is refused or the ring is full.
+/// Answers the refusal, or `WouldBlock` for a full ring. `made` counts the
+/// attachments made.
+func fill(waiter: &Waiter, inlet: &PipeInlet, outlet: &PipeOutlet,
+          made: &var UInt) -> SosStatus {
+    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    while {
+        let claim = try inlet.post(body: &body, len: 0) catch {
+            return error
+        }
+        try waiter.give(reply: move claim, key: made) catch {
+            return error.0
+        }
+        made = made + 1
+        let (_, request) = try outlet.take() catch {
+            return error
+        }
+        try waiter.give(request: move request, key: made) catch {
+            return error.0
+        }
+        made = made + 1
+    }
+}

@@ -1,0 +1,165 @@
+// The launcher of the attachment quota's Waiter's-end case (spec §2.9,
+// §2.10).
+//
+// Root makes two Waiters: one through the first child's Process handle, so
+// that child owns it, and one of its own. It gives a sibling of each to the
+// second child, the sharer, which attaches to both and drops its handles.
+// When the sharer first calls, root starts the owner, which exits at once:
+// its teardown invalidates the Waiter it owns and takes its attachments
+// apart. When it calls again, root releases its own Waiter's last handle,
+// whose free takes the other apart. Each end credits the sharer, the process
+// that made the attachment (`tests/attach-sharer`).
+//
+//   SOS attachshare: started the owner
+//   SOS bye: exiting
+//   SOS attachshare: the owner ended status=65541
+//   SOS attachshare: released root's Waiter
+//   SOS attachsharer: held 2, after the owner's end 1, after the last handle 0
+//   SOS attachshare: the sharer ended status=65536
+//
+// The image arms no tick, so root gives the processor up only at its waits.
+
+import sos.{System, Process, Memory, Waiter, SosStatus, SystemRight,
+            PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// The keys on root's own Waiter.
+static KEY_CALL: UInt = 1
+static KEY_OWNER: UInt = 2
+static KEY_SHARER: UInt = 3
+
+/// The tags the sharer's records travel under, in its drain's order, and the
+/// System handle each child is started with.
+static TAG_OWNED: UInt = 31
+static TAG_ROOTS: UInt = 32
+static TAG_INLET: UInt = 33
+static TAG_BOOT: UInt = 34
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+/// The status words of a child that exited with code 0, and of the owner,
+/// `tests/child-bye`, which exits with 5.
+static STATUS_EXITED_ZERO: UInt = 65536
+static STATUS_BYE: UInt = 65541
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS attachshare: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS attachshare: stopped: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = proc.exit(EXIT_OK)
+}
+
+/// The next boot record, a Memory.
+func next_memory(proc: &Process) -> Result<Memory, SosStatus> {
+    var record = try proc.boot_handle_next()
+    guard let memory = record.take_memory() else {
+        return SosStatus.Drained
+    }
+    return move memory
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    // The images first, then the RAM each runs in.
+    let owner_image = try next_memory(&proc)
+    let sharer_image = try next_memory(&proc)
+    let owner_ram = try next_memory(&proc)
+    let sharer_ram = try next_memory(&proc)
+
+    let owner = try system.process_create(image: &owner_image,
+                                          memory: &owner_ram)
+    let sharer = try system.process_create(image: &sharer_image,
+                                           memory: &sharer_ram)
+    // A Waiter the owner owns, made through its handle before it runs.
+    let owned = try owner.waiter_create()
+    let own = try proc.waiter_create()
+    let own_sibling = try own.mint()
+    var roots: Waiter? = move own
+    try sharer.give(waiter: try owned.mint(), tag: TAG_OWNED) catch {
+        return error.0
+    }
+    try sharer.give(waiter: move own_sibling, tag: TAG_ROOTS) catch {
+        return error.0
+    }
+    let (inlet, outlet) = try proc.pipe_create()
+    try sharer.give(inlet: move inlet, tag: TAG_INLET) catch {
+        return error.0
+    }
+    try sharer.give(system: try system.mint(rights: CHILD_SYSTEM),
+                    tag: TAG_BOOT) catch {
+        return error.0
+    }
+    try owner.give(system: try system.mint(rights: CHILD_SYSTEM),
+                   tag: TAG_BOOT) catch {
+        return error.0
+    }
+    let waiter = try proc.waiter_create()
+    try waiter.add(outlet: &outlet, key: KEY_CALL)
+    try waiter.add(process: &owner, key: KEY_OWNER)
+    try waiter.add(process: &sharer, key: KEY_SHARER)
+    try sharer.start(boot_tag: TAG_BOOT)
+
+    var calls = 0
+    while {
+        let wake = try waiter.wait()
+        if wake.key == KEY_SHARER {
+            let status = try sharer.get_status()
+            print("SOS attachshare: the sharer ended status={}\n", status)
+            if status != STATUS_EXITED_ZERO {
+                return SosStatus.Unknown
+            }
+            return
+        }
+        // A sharer that has ended, or is ending, has no inlet left: its death
+        // is the next wake.
+        let (_, request) = try outlet.take() catch {
+            if client_gone(error) {
+                try waiter.remove(KEY_CALL)
+                continue
+            }
+            return error
+        }
+        calls = calls + 1
+        if calls == 1 {
+            // The answer waits for the owner's end, which the owner's death
+            // on this Waiter reports.
+            try owner.start(boot_tag: TAG_BOOT)
+            let _ = system.debug_print("SOS attachshare: started the owner\n")
+            let ended = try waiter.wait()
+            if ended.key != KEY_OWNER {
+                print("SOS attachshare: a wake under key {}\n", ended.key)
+                return SosStatus.Unknown
+            }
+            let status = try owner.get_status()
+            print("SOS attachshare: the owner ended status={}\n", status)
+            if status != STATUS_BYE {
+                return SosStatus.Unknown
+            }
+            try waiter.remove(KEY_OWNER)
+        } else {
+            let _ = roots.take()
+            let _ = system.debug_print("SOS attachshare: released root's Waiter\n")
+        }
+        let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+        try (move request).reply(body: &body, len: 0)
+    }
+}
+
+/// Whether `status` says the sharer's inlet is gone.
+func client_gone(status: SosStatus) -> Bool {
+    match status {
+        case PeerClosed -> true,
+        case _ -> false,
+    }
+}

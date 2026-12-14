@@ -1,0 +1,94 @@
+// A child that attaches to its launcher's Waiter (spec §2.9): the maker
+// pays, whoever holds the Waiter, and is credited when the holder removes
+// what it made.
+//
+// Its first boot record is a sibling of root's Waiter, its second an inlet
+// root serves. It gives the claims and the obligations of its own connection
+// to root's Waiter, under keys from 0, until an add is refused: at its row,
+// since the attachments are charged to it and not to root, whose row has no
+// cap. It calls root with the count, and root removes every one of them by
+// key. Each removal credits this process, so it can attach as many again:
+//
+//   SOS attachlender: attached N to root's Waiter, then refused: this process
+//     is at its quota
+//   SOS attachlender: after root's removals, attached N, then refused: this
+//     process is at its quota
+//
+// where N is its row, on one line each.
+
+import sos.{System, Process, Waiter, PipeInlet, PipeOutlet, SosStatus,
+            QuotaKind, PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        return
+    }
+    try run(&proc) catch {
+        print("SOS attachlender: failed: {}\n", error)
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let _ = proc.exit(EXIT_OK)
+}
+
+func run(proc: &Process) -> Result<Void, SosStatus> {
+    var first = try proc.boot_handle_next()
+    guard let lent = first.take_waiter() else {
+        return SosStatus.Drained
+    }
+    var second = try proc.boot_handle_next()
+    guard let launcher = second.take_inlet() else {
+        return SosStatus.Drained
+    }
+    let (inlet, outlet) = try proc.pipe_create()
+
+    var made: UInt = 0
+    let first_refusal = fill(&lent, &inlet, &outlet, 0, &var made)
+    print("SOS attachlender: attached {} to root's Waiter, then refused: {}\n",
+          made, first_refusal)
+
+    // Root removes keys 0 to `made` - 1 while this call is parked.
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    body[0] = UInt8.from(truncating: made)
+    let _ = try launcher.send(body: &body, len: 1)
+
+    var again: UInt = 0
+    let second_refusal = fill(&lent, &inlet, &outlet, 0, &var again)
+    print("SOS attachlender: after root's removals, attached {}, then refused: {}\n",
+          again, second_refusal)
+    let row = try proc.quota_get(QuotaKind.Attachment)
+    if made != (row.limit as UInt) || again != made {
+        return SosStatus.Unknown
+    }
+    return
+}
+
+/// Post and take on one connection, giving each claim and each obligation to
+/// `waiter` under the next key from `base`, until an add is refused or the
+/// ring is full. Answers the refusal, or `WouldBlock` for a full ring. `made`
+/// counts the attachments made.
+func fill(waiter: &Waiter, inlet: &PipeInlet, outlet: &PipeOutlet, base: UInt,
+          made: &var UInt) -> SosStatus {
+    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    while {
+        let claim = try inlet.post(body: &body, len: 0) catch {
+            return error
+        }
+        try waiter.give(reply: move claim, key: base + made) catch {
+            return error.0
+        }
+        made = made + 1
+        let (_, request) = try outlet.take() catch {
+            return error
+        }
+        try waiter.give(request: move request, key: base + made) catch {
+            return error.0
+        }
+        made = made + 1
+    }
+}

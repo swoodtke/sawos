@@ -144,7 +144,6 @@ import kcore.objects.{
 }
 import kcore.time.{TimerSlot, TimerState, reprogram_timer, timers}
 import kcore.waitables.{
-    Attachment,
     EventSlot,
     InterruptSlot,
     InterruptState,
@@ -156,9 +155,11 @@ import kcore.waitables.{
     clear_pending_call,
     tie_call_reply,
     detach_attachment,
+    disown_attachments,
     events,
     interrupts,
     unblock_thread,
+    free_attachment,
     interrupt_names,
     set_waitable_attachment,
     waitable_answer,
@@ -792,21 +793,19 @@ public(package) func free_object(kind: ObjType, slot: Int) {
             revoke_blocked(waiter)
 
             // The one cascade. A Waiter's attachments are references it holds,
-            // so its death releases them, and each release may take a waitable
-            // to zero, which frees and credits through this function. The list
-            // is walked whole rather than through `detach_attachment`, because
-            // there is no list left to unlink from.
+            // so its death frees each, crediting the process that made it
+            // (`free_attachment`), and releases its reference, which may take a
+            // waitable to zero, which frees and credits through this function.
+            // The list is walked whole rather than through
+            // `detach_attachment`, because there is no list left to unlink
+            // from.
             var cur = waiters().at(waiter).attached
             while cur != 0 {
                 let a = AttachmentIndex(cur - 1)
                 let (next, watched, target) = borrow var att = attachments().at(a) {
                     (att.link, att.kind, att.target)
                 }
-                attachments().at(a) = Attachment(state: SlotState.Free,
-                                                 kind: WaitableKind.Event,
-                                                 target: 0, waiter: 0, key: 0,
-                                                 oneshot: false, owns: false,
-                                                 link: 0)
+                free_attachment(a)
                 set_waitable_attachment(watched, target, 0)
                 unref_waitable(watched, target)
                 cur = next
@@ -1033,7 +1032,7 @@ public(package) func free_object(kind: ObjType, slot: Int) {
 // teardown itself (`teardown_process`), which invalidated them.
 
 /// Disown every Event, Memory, IoMemory and Pipe connection still charged to
-/// dying process `p`.
+/// dying process `p`, and every attachment it made that outlives it.
 ///
 /// Called by the teardown after its release, so an object the dying process
 /// alone named has already been freed and has credited its ledger. One freed
@@ -1061,6 +1060,7 @@ public(package) func disown_shared(p: ProcessIndex) {
         disown_pipe(c, p)
         c = PipeIndex(c + 1)
     }
+    disown_attachments(p)
 }
 
 /// Disown region `m` if dying process `p` is still charged for it. A region

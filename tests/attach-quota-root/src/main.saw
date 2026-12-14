@@ -1,0 +1,139 @@
+// The launcher of the attachment quota's cases (spec §2.9).
+//
+// Root starts one child on the image's quota defaults, having set none of
+// its rows, and gives it the inlet of a connection whose outlet root watches.
+// A child that fills its `Attachment` row calls root through that inlet and
+// stays parked in the call, its attachments all held, until root answers.
+// Root makes an attachment of its own first: an Event attached to its Waiter.
+// The child's row is a part of the slab, so the slab still has room and the
+// attach is served:
+//
+//   SOS attachroot: started
+//   SOS attachfill: ...                       <- the child's own lines
+//   SOS attachroot: an attach of root's own beside the full row: ok
+//   SOS attachroot: child ended status=65536
+//
+// A child that never fills its row never calls, and root reads its end
+// alone: the outlet reports the inlet gone, and root stops watching it. An
+// attach of root's refused is printed with its status, and root stops: the
+// machine whose slab a child could fill.
+//
+// The image arms no tick, so root gives the processor up only at its waits,
+// and every order above is made by the waits and the call.
+
+import sos.{System, Process, Waiter, SosStatus, SystemRight, PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// The keys on root's Waiter: the outlet the child calls through, the
+/// child's Process, and root's own Event.
+static KEY_CALL: UInt = 71
+static KEY_CHILD: UInt = 72
+static KEY_OWN: UInt = 73
+
+/// The tags the child's records travel under: the inlet first, then the
+/// System handle, so the inlet is the child's first boot record.
+static TAG_INLET: UInt = 31
+static TAG_BOOT: UInt = 32
+
+/// What the child may ask its System for: print, its own Process (through
+/// which it makes its Waiter and its pipes), and `Transfer`, the bit `give`
+/// checks on what is given.
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+/// The status word of a child that exited with code 0.
+static STATUS_EXITED_ZERO: UInt = 65536
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS attachroot: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let code = try run(&system, &proc) catch {
+        print("SOS attachroot: stopped: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    if code != EXIT_OK {
+        let _ = system.shutdown(code)
+        return
+    }
+    let _ = proc.exit(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<UInt, SosStatus> {
+    var image = try proc.boot_handle_next()
+    var dest = try proc.boot_handle_next()
+    guard let image_mem = image.take_memory() else {
+        return SosStatus.Drained
+    }
+    guard let dest_mem = dest.take_memory() else {
+        return SosStatus.Drained
+    }
+    let child = try system.process_create(image: &image_mem, memory: &dest_mem)
+
+    let (inlet, outlet) = try proc.pipe_create()
+    try child.give(inlet: move inlet, tag: TAG_INLET) catch {
+        return error.0
+    }
+    let for_child = try system.mint(rights: CHILD_SYSTEM)
+    try child.give(system: move for_child, tag: TAG_BOOT) catch {
+        return error.0
+    }
+
+    // Root's attachments are made before the child runs, so the call and the
+    // end are watched whatever the child does to the slab.
+    let waiter = try proc.waiter_create()
+    try waiter.add(outlet: &outlet, key: KEY_CALL)
+    try waiter.add(process: &child, key: KEY_CHILD)
+    try child.start(boot_tag: TAG_BOOT)
+    let _ = system.debug_print("SOS attachroot: started\n")
+
+    while {
+        let wake = try waiter.wait()
+        if wake.key == KEY_CHILD {
+            let status = try child.get_status()
+            print("SOS attachroot: child ended status={}\n", status)
+            if status != STATUS_EXITED_ZERO {
+                return EXIT_FAILED
+            }
+            return EXIT_OK
+        }
+        if wake.key != KEY_CALL {
+            print("SOS attachroot: a wake under key {}\n", wake.key)
+            return EXIT_FAILED
+        }
+        // A child that has ended, or is ending, has no inlet left: its death
+        // is the next wake.
+        let (_, request) = try outlet.take() catch {
+            if client_gone(error) {
+                try waiter.remove(KEY_CALL)
+                continue
+            }
+            return error
+        }
+        let own = try proc.event_create()
+        try waiter.add(event: &own, key: KEY_OWN) catch {
+            print("SOS attachroot: an attach of root's own beside the full row: {}\n",
+                  error)
+            return error
+        }
+        let _ = system.debug_print("SOS attachroot: an attach of root's own beside the full row: ok\n")
+        try waiter.remove(KEY_OWN)
+        let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+        try (move request).reply(body: &body, len: 0)
+    }
+}
+
+/// Whether `status` says the child's inlet is gone.
+func client_gone(status: SosStatus) -> Bool {
+    match status {
+        case PeerClosed -> true,
+        case _ -> false,
+    }
+}

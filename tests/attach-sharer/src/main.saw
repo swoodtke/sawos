@@ -1,0 +1,66 @@
+// A child whose attachments end with Waiters it does not own (spec §2.9,
+// §2.10).
+//
+// Its first boot record is a Waiter its sibling owns, its second one root
+// owns, its third an inlet root serves. It gives an Event of its own to each
+// Waiter and drops its handles onto both: its row holds two. It calls root,
+// which lets the sibling run and end, and the sibling's teardown takes its
+// Waiter apart, crediting this process for the attachment on it. It calls
+// again, and root releases the last handle onto its own Waiter, whose free
+// credits the other:
+//
+//   SOS attachsharer: held 2, after the owner's end 1, after the last handle 0
+
+import sos.{System, Process, SosStatus, AttachMode, QuotaKind, PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        return
+    }
+    try run(&proc) catch {
+        print("SOS attachsharer: failed: {}\n", error)
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let _ = proc.exit(EXIT_OK)
+}
+
+func run(proc: &Process) -> Result<Void, SosStatus> {
+    var first = try proc.boot_handle_next()
+    guard let sibling_owned = first.take_waiter() else {
+        return SosStatus.Drained
+    }
+    var second = try proc.boot_handle_next()
+    guard let root_owned = second.take_waiter() else {
+        return SosStatus.Drained
+    }
+    var third = try proc.boot_handle_next()
+    guard let launcher = third.take_inlet() else {
+        return SosStatus.Drained
+    }
+    try sibling_owned.give(event: try proc.event_create(), key: 1,
+                           mode: AttachMode.Persistent) catch {
+        return error.0
+    }
+    try root_owned.give(event: try proc.event_create(), key: 2,
+                        mode: AttachMode.Persistent) catch {
+        return error.0
+    }
+    let _ = move sibling_owned
+    let _ = move root_owned
+    let held = try proc.quota_get(QuotaKind.Attachment)
+
+    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let _ = try launcher.send(body: &body, len: 0)
+    let after_owner = try proc.quota_get(QuotaKind.Attachment)
+    let _ = try launcher.send(body: &body, len: 0)
+    let after_handle = try proc.quota_get(QuotaKind.Attachment)
+    print("SOS attachsharer: held {}, after the owner's end {}, after the last handle {}\n",
+          held.used, after_owner.used, after_handle.used)
+    return
+}

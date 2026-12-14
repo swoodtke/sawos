@@ -1,0 +1,123 @@
+// A child on its default quotas fills its `Attachment` row (spec §2.9).
+//
+// It makes two connections, its whole `Pipe` row, and on each posts requests
+// and takes them, giving every claim and every obligation to its one Waiter.
+// A given object is the attachment's, so the handle it came in on is free
+// again: neither the `Handle` row nor the `Waiter` row bounds what one Waiter
+// holds. The `Attachment` row does, and the kernel refuses the add past it
+// with `QuotaExceeded`, below the slab's size:
+//
+//   SOS attachfill: attached N, then refused: this process is at its quota
+//
+// where N is the row. A kernel with no such row lets it fill the slab instead,
+// and the refusal is the machine's (`NoResource`).
+//
+// It then calls its launcher through the inlet it was given and stays parked
+// in the call, every attachment held, while root makes one of its own. Once
+// answered, an add at the full row is still refused, and after one `Remove`
+// the same add is served: the detach credited the row.
+//
+//   SOS attachfill: at the row: this process is at its quota
+//   SOS attachfill: one removed, then: ok
+//
+// Each ring holds `PIPE_INFLIGHT` exchanges. A ring that is full before the
+// row answers `WouldBlock`, and the fill goes on to the next connection; a
+// child whose two rings fill first says it was never refused.
+
+import sos.{System, Process, Waiter, PipeInlet, PipeOutlet, SosStatus,
+            PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// The key past every fill key, for the add after the remove.
+static KEY_AGAIN: UInt = 0x1000
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        return
+    }
+    try run(&proc) catch {
+        print("SOS attachfill: failed: {}\n", error)
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let _ = proc.exit(EXIT_OK)
+}
+
+func run(proc: &Process) -> Result<Void, SosStatus> {
+    var first = try proc.boot_handle_next()
+    guard let launcher = first.take_inlet() else {
+        return SosStatus.Drained
+    }
+    let waiter = try proc.waiter_create()
+    let (in_a, out_a) = try proc.pipe_create()
+    let (in_b, out_b) = try proc.pipe_create()
+
+    var made: UInt = 0
+    var refusal = fill(&waiter, &in_a, &out_a, &var made)
+    if ring_full(refusal) {
+        refusal = fill(&waiter, &in_b, &out_b, &var made)
+    }
+    if ring_full(refusal) {
+        print("SOS attachfill: attached {}, never refused\n", made)
+    } else {
+        print("SOS attachfill: attached {}, then refused: {}\n", made, refusal)
+    }
+
+    // Parked here, every attachment held, until root has made its own.
+    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let _ = try launcher.send(body: &body, len: 0)
+
+    // The row is full: an add is refused until something is detached. A
+    // `match`, since the refusal is what is asserted.
+    match waiter.add(outlet: &out_b, key: KEY_AGAIN) {
+        case Ok(_) -> {
+            print("SOS attachfill: at the row: ok\n")
+            return
+        },
+        case Err(status) -> print("SOS attachfill: at the row: {}\n", status),
+    }
+    try waiter.remove(0)
+    try waiter.add(outlet: &out_b, key: KEY_AGAIN) catch {
+        print("SOS attachfill: one removed, then: {}\n", error)
+        return
+    }
+    print("SOS attachfill: one removed, then: ok\n")
+    return
+}
+
+/// Whether `status` is a full ring, the end of one connection's fill.
+func ring_full(status: SosStatus) -> Bool {
+    match status {
+        case WouldBlock -> true,
+        case _ -> false,
+    }
+}
+
+/// Post and take on one connection, giving each claim and each obligation to
+/// `waiter` under the next key, until an add is refused or the ring is full.
+/// Answers the refusal, or `WouldBlock` for a full ring. `made` counts the
+/// attachments made.
+func fill(waiter: &Waiter, inlet: &PipeInlet, outlet: &PipeOutlet,
+          made: &var UInt) -> SosStatus {
+    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    while {
+        let claim = try inlet.post(body: &body, len: 0) catch {
+            return error
+        }
+        try waiter.give(reply: move claim, key: made) catch {
+            return error.0
+        }
+        made = made + 1
+        let (_, request) = try outlet.take() catch {
+            return error
+        }
+        try waiter.give(request: move request, key: made) catch {
+            return error.0
+        }
+        made = made + 1
+    }
+}

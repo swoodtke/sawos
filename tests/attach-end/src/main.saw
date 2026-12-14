@@ -1,0 +1,122 @@
+// A child on its default quotas whose attachments end with what they watch
+// (spec §2.2, §2.9).
+//
+// It is client and server of one connection of its own, and runs one exchange
+// at a time, more of them than its `Attachment` row holds: it posts a request
+// and gives the claim to its Waiter, takes the request and attaches the
+// obligation, replies, and waits. Two attachments each time, and each ends
+// with its object: the reply consumes the obligation, which detaches it, and
+// the delivery of the reply consumes the claim, which ends its attachment
+// there. Each end credits the row, so the row never fills:
+//
+//   SOS attachend: N exchanges past a row of L, attachments held at the end: 0
+//
+// Then it runs as many connections of its own, one at a time, each outlet
+// given to the Waiter to attach one-shot and owning it: a staged request's
+// delivery is the take, and it ends the attachment.
+//
+//   SOS attachend: N outlets delivered past a row of L, attachments held at
+//     the end: 0
+//
+// on one line. An end that did not credit would fill the row within L
+// exchanges or outlets, and the add past it would be refused.
+
+import sos.{System, Process, SosStatus, QuotaKind, AttachMode, PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// The keys: the claim's and the obligation's.
+static KEY_CLAIM: UInt = 1
+static KEY_REQUEST: UInt = 2
+/// The key each outlet is given under.
+static KEY_OUTLET: UInt = 3
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        return
+    }
+    try run(&proc) catch {
+        print("SOS attachend: failed: {}\n", error)
+        let _ = proc.exit(EXIT_FAILED)
+        return
+    }
+    let _ = proc.exit(EXIT_OK)
+}
+
+func run(proc: &Process) -> Result<Void, SosStatus> {
+    // The launcher's inlet, unused here: the launcher gives every child one.
+    var first = try proc.boot_handle_next()
+    let _ = first.take_inlet()
+    let waiter = try proc.waiter_create()
+    let (inlet, outlet) = try proc.pipe_create()
+    let row = try proc.quota_get(QuotaKind.Attachment)
+    // Two attachments an exchange, so this many exchanges make twice the row's
+    // attachments, and some to spare.
+    let exchanges = (row.limit as UInt) + 2
+
+    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    var done: UInt = 0
+    while done < exchanges {
+        let claim = try inlet.post(body: &body, len: 0)
+        try waiter.give(reply: move claim, key: KEY_CLAIM) catch {
+            print("SOS attachend: exchange {}: the claim's attach: {}\n", done,
+                  error.0)
+            return error.0
+        }
+        let (_, obligation) = try outlet.take()
+        try waiter.add(request: &obligation, key: KEY_REQUEST) catch {
+            print("SOS attachend: exchange {}: the obligation's attach: {}\n",
+                  done, error)
+            return error
+        }
+        try (move obligation).reply(body: &body, len: 0)
+        let wake = try waiter.wait()
+        if wake.key != KEY_CLAIM {
+            print("SOS attachend: exchange {}: a wake under key {}\n", done,
+                  wake.key)
+            return SosStatus.Unknown
+        }
+        done = done + 1
+    }
+    let held = try proc.quota_get(QuotaKind.Attachment)
+    print("SOS attachend: {} exchanges past a row of {}, attachments held at the end: {}\n",
+          done, row.limit, held.used)
+
+    var delivered: UInt = 0
+    while delivered < exchanges {
+        let (client, server) = try proc.pipe_create()
+        let claim = try client.post(body: &body, len: 0)
+        try waiter.give(outlet: move server, key: KEY_OUTLET,
+                        mode: AttachMode.OneShot) catch {
+            print("SOS attachend: outlet {}: its attach: {}\n", delivered,
+                  error.0)
+            return error.0
+        }
+        let wake = try waiter.wait()
+        let (key, what) = (move wake).open()
+        if key != KEY_OUTLET {
+            print("SOS attachend: outlet {}: a wake under key {}\n", delivered,
+                  key)
+            return SosStatus.Unknown
+        }
+        match what {
+            case Message(_, request) -> {
+                try (move request).reply(body: &body, len: 0)
+            },
+            case _ -> {
+                print("SOS attachend: outlet {}: not a message\n", delivered)
+                return SosStatus.Unknown
+            },
+        }
+        let _ = try (move claim).resolve()
+        let _ = move client
+        delivered = delivered + 1
+    }
+    let after = try proc.quota_get(QuotaKind.Attachment)
+    print("SOS attachend: {} outlets delivered past a row of {}, attachments held at the end: {}\n",
+          delivered, row.limit, after.used)
+    return
+}

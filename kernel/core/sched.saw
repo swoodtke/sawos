@@ -65,7 +65,6 @@ import kcore.objects.{
     waiters,
     NO_ROW,
     ROW_TARGET_DIED,
-    SlotState,
     clear_boot_handles,
     entry_at,
     free_handle_blocks,
@@ -117,10 +116,10 @@ import kcore.threads.{
 }
 import kcore.time.{TimerState, reprogram_timer, timers}
 import kcore.waitables.{
-    Attachment,
     WaitableKind,
     attachments,
     events,
+    free_attachment,
     interrupts,
     set_waitable_attachment,
     unblock_process,
@@ -925,9 +924,10 @@ func invalidate_thread(t: ThreadIndex, p: ProcessIndex) unsafe {
 /// The threads parked on it were woken with `Revoked` before this runs
 /// (`revoke_blocked`, for every Waiter of `p` at once). What is left is the
 /// charge, which comes back now while `p`'s ledger is live, and the attachment
-/// list, which is taken apart here. Each row is unhooked from the far end and
-/// its reference released (`release_held`), so a waitable this Waiter was the
-/// last to name is freed here. A Waiter can watch an object another process
+/// list, which is taken apart here. Each row is freed, crediting the process
+/// that made it (`free_attachment`), unhooked from the far end and its
+/// reference released (`release_held`), so a waitable this Waiter was the last
+/// to name is freed here. A Waiter can watch an object another process
 /// owns (a supervisor's Waiter attached to a child's process record, or
 /// anything a holder of a given Waiter attached), and that object must see the
 /// reference go. The back pointer is cleared before the release, so the
@@ -959,10 +959,7 @@ func invalidate_waiter(w: WaiterIndex, p: ProcessIndex, is_caller: Bool,
         let (next, watched, watched_slot) = borrow var att = attachments().at(a) {
             (att.link, att.kind, att.target)
         }
-        attachments().at(a) = Attachment(state: SlotState.Free,
-                                         kind: WaitableKind.Event, target: 0,
-                                         waiter: 0, key: 0, oneshot: false,
-                                         owns: false, link: 0)
+        free_attachment(a)
         set_waitable_attachment(watched, watched_slot, 0)
         release_held(waitable_obj_type(watched), watched_slot, p, is_caller,
                      &var counts)
@@ -1694,6 +1691,7 @@ func report_teardown(counts: TeardownCounts, p: ProcessIndex) {
     report_peak(" mappings=", p, QuotaKind.Mapping)
     report_peak(" handles=", p, QuotaKind.Handle)
     report_peak(" pipes=", p, QuotaKind.Pipe)
+    report_peak(" attachments=", p, QuotaKind.Attachment)
     // The first thread's stack, which the teardown measured before taking
     // anything apart; a process no loader placed has none.
     if counts.stack_len != 0 {
