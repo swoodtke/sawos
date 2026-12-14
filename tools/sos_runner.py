@@ -2565,7 +2565,12 @@ ARM64_HVF = dict(
     # hardware accelerator does not emulate (QEMU refuses the pair), so the
     # profile leaves out every such case by its arguments, with this reason.
     exclude_icount="the case's `-icount` counts guest instructions, which a "
-                   "hardware accelerator does not emulate")
+                   "hardware accelerator does not emulate",
+    # Hypervisor.framework does not trap an EL0 read of the performance
+    # monitors under `PMUSERENR_EL0`, so the read completes.
+    exclude={name: "the hypervisor leaves EL0 the performance monitors "
+                   "whatever `PMUSERENR_EL0` says"
+             for name in ("pmu_denied", "pmu_denied_mutant_pmuserenr_en")})
 
 # The profiles `--arch` also names, which the gate's default run does not.
 EXTRA_PROFILES = [ARM64_HVF]
@@ -6817,6 +6822,67 @@ TEST_CASES = [
         # Both HALs report the same name for the same event, which is why one
         # string serves two architectures.
         "expect_out": "fault store-access-fault",
+        "expect_clean_exit": False,
+    },
+    # A process without a clock cannot read the machine's counter itself: the
+    # read is an illegal instruction, on each architecture. The payload
+    # prints one character first, so the fault is the read's and not a
+    # payload that never ran. `counter_denied` reads the virtual counter
+    # (`rdtime` on riscv32) and `counter_denied_alt` the physical one
+    # (`rdcycle`).
+    {
+        "name": "counter_denied",
+        "src": os.path.join(TESTS_DIR, "umode.saw"),
+        "asm": "payload_counter.S",
+        "expect_out": ["SOS M1: entering U-mode", "C",
+                       "fault illegal-instruction"],
+        "expect_regex": [r"\A(?![\s\S]*illegal-instruction[\s\S]*!)"],
+        "expect_clean_exit": False,
+    },
+    {
+        "name": "counter_denied_alt",
+        "src": os.path.join(TESTS_DIR, "umode.saw"),
+        "asm": "payload_counter_alt.S",
+        "expect_out": ["SOS M1: entering U-mode", "C",
+                       "fault illegal-instruction"],
+        "expect_regex": [r"\A(?![\s\S]*illegal-instruction[\s\S]*!)"],
+        "expect_clean_exit": False,
+    },
+    {
+        # `PMUSERENR_EL0` leaves EL0 no performance monitor, and `MDSCR_EL1`
+        # no debug communications channel: a read of each is an illegal
+        # instruction. arm64 only: the registers are its.
+        "name": "pmu_denied",
+        "arches": ["arm64"],
+        "src": os.path.join(TESTS_DIR, "umode.saw"),
+        "asm": "payload_pmu.S",
+        "expect_out": ["SOS M1: entering U-mode", "C",
+                       "fault illegal-instruction"],
+        "expect_regex": [r"\A(?![\s\S]*illegal-instruction[\s\S]*!)"],
+        "expect_clean_exit": False,
+    },
+    {
+        "name": "dcc_denied",
+        "arches": ["arm64"],
+        "src": os.path.join(TESTS_DIR, "umode.saw"),
+        "asm": "payload_dcc.S",
+        "expect_out": ["SOS M1: entering U-mode", "C",
+                       "fault illegal-instruction"],
+        "expect_regex": [r"\A(?![\s\S]*illegal-instruction[\s\S]*!)"],
+        "expect_clean_exit": False,
+    },
+    {
+        # The kernel's own access to a user mapping, by its user address, is
+        # a permission fault: PAN is on. The kernel reaches a process's
+        # memory only through its linear map. arm64 only: riscv32 has no PAN
+        # and M-mode reaches everything.
+        "name": "pan_user_va",
+        "arches": ["arm64"],
+        "src": os.path.join(TESTS_DIR, "pan_user_va.saw"),
+        "asm": "payload_ok.S",
+        "expect_out": ["SOS pan: reading a user mapping by its user address",
+                       "SOS: kernel fault ec=0x0000000000000025 "],
+        "expect_regex": [r"\A(?![\s\S]*SOS pan: read succeeded)"],
         "expect_clean_exit": False,
     },
     {
@@ -25402,10 +25468,74 @@ def _arm64_hal_mutants(cases):
              mutate=[("hal", "lib.saw",
                       "    sos_platform_exit(abort_status(code))\n",
                       "    sos_platform_exit(0)\n")]),
+        dict(by_name["counter_denied"],
+             name="counter_denied_mutant_el0vcten",
+             arches=["arm64"], expect_red=True,
+             red_by=["missing expected output 'fault illegal-instruction'"],
+             mutate=[("hal", "lib.saw",
+                      "static CNTKCTL_EL0_OFF: UInt = 0\n",
+                      "static CNTKCTL_EL0_OFF: UInt = 2\n")]),
+        dict(by_name["counter_denied_alt"],
+             name="counter_denied_alt_mutant_el0pcten",
+             arches=["arm64"], expect_red=True,
+             red_by=["missing expected output 'fault illegal-instruction'"],
+             mutate=[("hal", "lib.saw",
+                      "static CNTKCTL_EL0_OFF: UInt = 0\n",
+                      "static CNTKCTL_EL0_OFF: UInt = 1\n")]),
+        dict(by_name["pmu_denied"],
+             name="pmu_denied_mutant_pmuserenr_en",
+             expect_red=True,
+             red_by=["missing expected output 'fault illegal-instruction'"],
+             mutate=[("hal", "lib.saw",
+                      "static PMUSERENR_EL0_OFF: UInt = 0\n",
+                      "static PMUSERENR_EL0_OFF: UInt = 1\n")]),
+        dict(by_name["dcc_denied"],
+             name="dcc_denied_mutant_tdcc_clear",
+             expect_red=True,
+             red_by=["missing expected output 'fault illegal-instruction'"],
+             mutate=[("hal", "lib.saw",
+                      "static MDSCR_EL0_OFF: UInt = 1 << 12\n",
+                      "static MDSCR_EL0_OFF: UInt = 0\n")]),
+        dict(by_name["pan_user_va"],
+             name="pan_user_va_mutant_pan_off",
+             expect_red=True,
+             red_by=["missing expected output "
+                     "'SOS: kernel fault ec=0x0000000000000025 '"],
+             mutate=[("hal", "lib.saw",
+                      "static PAN_ON: UInt = 1\n",
+                      "static PAN_ON: UInt = 0\n")]),
+    ]
+
+
+def _riscv32_counter_mutants(cases):
+    """`counter_denied`'s and `counter_denied_alt`'s reads, each let through by
+    `mcounteren` and `scounteren` that enable its counter (`mutate`):
+
+    - `counter_denied_mutant_mcounteren_tm`: the `time` counter's bit (1), so
+      the `rdtime` completes and the payload runs on.
+    - `counter_denied_alt_mutant_mcounteren_cy`: the `cycle` counter's bit (0).
+    """
+    by_name = {case["name"]: case for case in cases}
+    return [
+        dict(by_name["counter_denied"],
+             name="counter_denied_mutant_mcounteren_tm",
+             arches=["riscv32"], expect_red=True,
+             red_by=["missing expected output 'fault illegal-instruction'"],
+             mutate=[("hal", "lib.saw",
+                      "    sos_counteren_write(COUNTEREN_U_OFF, COUNTEREN_U_OFF)\n",
+                      "    sos_counteren_write(2, 2)\n")]),
+        dict(by_name["counter_denied_alt"],
+             name="counter_denied_alt_mutant_mcounteren_cy",
+             arches=["riscv32"], expect_red=True,
+             red_by=["missing expected output 'fault illegal-instruction'"],
+             mutate=[("hal", "lib.saw",
+                      "    sos_counteren_write(COUNTEREN_U_OFF, COUNTEREN_U_OFF)\n",
+                      "    sos_counteren_write(1, 1)\n")]),
     ]
 
 
 TEST_CASES += _arm64_hal_mutants(TEST_CASES)
+TEST_CASES += _riscv32_counter_mutants(TEST_CASES)
 
 
 def _childimg_bound_mutants(cases):

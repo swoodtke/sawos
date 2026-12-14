@@ -449,6 +449,38 @@ extern "C" {
     func sos_entry_stacks_bottom() -> UInt
     func sos_entry_stacks_top() -> UInt
     func sos_core_number() -> UInt
+    func sos_el1_harden(cntkctl: UInt, pmuserenr: UInt, mdscr: UInt, pan: UInt)
+}
+
+/// `CNTKCTL_EL1`: every EL0 enable clear (`EL0PCTEN`, `EL0VCTEN`, `EVNTEN`,
+/// `EL0VTEN`, `EL0PTEN`), so a process cannot read either counter or timer, or
+/// the frequency register.
+static CNTKCTL_EL0_OFF: UInt = 0
+
+/// `PMUSERENR_EL0`: no EL0 access to the performance monitors (`EN` clear).
+static PMUSERENR_EL0_OFF: UInt = 0
+
+/// `MDSCR_EL1`: `TDCC` (bit 12) set, which traps EL0's access to the debug
+/// communications channel (`MDCCSR_EL0`, `DBGDTR_EL0`); the debug enables
+/// (`MDE`, `KDE`, `SS`) clear. A clear `TDCC` leaves the channel to EL0.
+/// QEMU models both this trap and `PMUSERENR_EL0`'s, which the cases
+/// `dcc_denied` and `pmu_denied` hold.
+static MDSCR_EL0_OFF: UInt = 1 << 12
+
+/// Nonzero: the kernel runs with PAN set on a core that has it, so it cannot
+/// reach a user mapping by its user address. It reaches user memory only
+/// through its linear map, so a core without PAN runs the same code.
+static PAN_ON: UInt = 1
+
+/// Close the doors EL0 would otherwise have to the machine's time and to its
+/// debug state, and turn PAN on, on the calling core.
+///
+/// `boot.S` calls this on every core, on a stack, before the core can enter
+/// user mode: the registers are per core and unknown at reset, and the clock
+/// is a capability only if no process can read a counter itself.
+@export("sos_core_harden")
+public func core_harden() {
+    sos_el1_harden(CNTKCTL_EL0_OFF, PMUSERENR_EL0_OFF, MDSCR_EL0_OFF, PAN_ON)
 }
 
 /// This target's protection granularity: a translation-table page. Profile A
@@ -1101,6 +1133,7 @@ enum ExceptionClass: UInt {
     case SimdFpTrap = 7,
     case IllegalState = 14,
     case Svc64 = 21,
+    case SysRegTrap = 24,
     case InsnAbortLower = 32,
     case InsnAbortSame = 33,
     case PcAlignment = 34,
@@ -1123,6 +1156,10 @@ extension ExceptionClass {
             case SimdFpTrap -> "fp-access-trap",
             case IllegalState -> "illegal-instruction",
             case Svc64 -> "svc-from-user",
+            // An `mrs` or `msr` EL0 holds no access to: a counter, a debug or
+            // a PMU register, or one the kernel owns. The process asked for
+            // an instruction it does not have, which riscv32 calls the same.
+            case SysRegTrap -> "illegal-instruction",
             case InsnAbortLower -> "instruction-access-fault",
             case InsnAbortSame -> "instruction-access-fault",
             case PcAlignment -> "instruction-address-misaligned",

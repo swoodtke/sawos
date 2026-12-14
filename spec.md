@@ -2063,6 +2063,18 @@ facility. Obtained through `SystemOp.ClockGet` on `SystemRight.ClockGet`; ops
   fails to compile until somebody says what its reading is. `Now` answers
   through a copy-out record, because a nanosecond count is 64 bits and one
   profile's registers are not.
+- **The capability is enforced in hardware too.** Each core, as it boots,
+  turns off every way user mode has to read a counter itself: on arm64 it
+  writes `CNTKCTL_EL1` (no EL0 access to either counter or timer),
+  `PMUSERENR_EL0` (no EL0 access to the performance monitors) and `MDSCR_EL1`
+  (`TDCC` set: no EL0 access to the debug communications channel); on riscv32
+  it writes `mcounteren`, and `scounteren` where there is a supervisor mode,
+  to zero (no `cycle`, `time` or `instret` from U-mode). A process that
+  executes such a read is ended as a fault, named `illegal-instruction`. The
+  reset values of these registers are not promised by the architectures, so
+  nothing relies on them. This is a promise of the isolated tiers only: the
+  Xtensa boards run the Flat tier (§5b.1), which claims no protection from a
+  process, and there `CCOUNT` is readable from a process.
 - **The point of the capability:** strip the right from a child and hand it a
   virtual clock over IPC instead, with no code change on either side. A
   virtual clock is a different animal — separately created and stateful

@@ -52,6 +52,9 @@ _start:
     addi    t0, t0, 4
     j       1b
 2:
+    /* No counter readable from U-mode (`core_harden` in lib.saw). */
+    call    sos_core_harden
+
     /* Enter the Saw kernel. It exits via the SiFive finisher and does not
      * return; if it does, hang rather than execute past the image. */
     call    kmain
@@ -99,6 +102,7 @@ hang:
     mul     t0, t0, t1
     la      sp, _entry_stacks_bottom
     add     sp, sp, t0
+    call    sos_core_harden
     call    sos_core_enter
     la      sp, _stack_top
     call    kcore_secondary

@@ -43,6 +43,11 @@ _start:
     /* We are the kernel: mode witness clear. */
     csrw    mscratch, zero
 
+    /* U-mode may read none of `cycle`, `time` and `instret`, as on the virt
+     * board (`core_harden` in hal/riscv32/kernel/lib.saw). The part has no
+     * supervisor mode, so there is no `scounteren`. */
+    csrw    mcounteren, zero
+
     /* Install the machine trap vector (direct mode: mtvec low bits = 0). */
     la      t0, trap_entry
     csrw    mtvec, t0

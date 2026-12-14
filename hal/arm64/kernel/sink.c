@@ -360,6 +360,58 @@ void sos_timer_ctl_write(u64 v) { __asm__ volatile("msr cntv_ctl_el0, %0" :: "r"
 u64 sos_timer_count(void) { u64 v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
 void sos_timer_set_compare(u64 v) { __asm__ volatile("msr cntv_cval_el0, %0" :: "r"(v)); }
 
+// ---- the per-core registers that close EL0's side doors -------------------
+//
+// C because: `mrs`/`msr` name a system register at assembly time (reason 1).
+// `lib.saw`'s `core_harden` gives the values and each core calls it once, from
+// `boot.S`, before it can enter user mode.
+//
+// `CNTKCTL_EL1` holds the EL0 enables of the physical and virtual counters and
+// timers and of the event stream; `PMUSERENR_EL0` those of the performance
+// monitors; `MDSCR_EL1` the debug enables, and its `TDCC` bit, which when set
+// traps EL0's access to the debug communications channel. Each is
+// architecturally unknown at reset, and each, open, lets a process read the
+// machine's time, or reach a channel, with no right to it.
+//
+// The performance monitors and PAN are optional, and on a core without one
+// its register is undefined: an access is an exception, at boot a kernel
+// fault. So each is written only where the core's ID registers say it is
+// there. `ID_AA64DFR0_EL1.PMUVer` (bits 11:8) is 0 with no PMU and 0xF with
+// an implementation-defined one, whose EL0 access this register does not
+// govern; with no PMU, EL0 has no PMU access to close.
+// `ID_AA64MMFR1_EL1.PAN` (bits 23:20) is 0 on a core without PAN (an ARMv8.0
+// core such as a Cortex-A53), whose `SCTLR_EL1` bit 23 is RES1 and is left so.
+//
+// `pan` nonzero makes the kernel's own accesses stop at user mappings where
+// the core has PAN. `SCTLR_EL1.SPAN` (bit 23) clear makes every exception
+// entry set PSTATE.PAN, and the write to PAN itself (`S3_0_C4_C2_3`, bit 22)
+// sets it for the code that runs before the first entry from EL0. The
+// register form is spelled by encoding, so this file needs no `+pan` target
+// feature.
+
+#define PMUVER(dfr0) (((dfr0) >> 8) & 0xF)
+#define PMUVER_NONE 0x0
+#define PMUVER_IMPDEF 0xF
+#define MMFR1_PAN(mmfr1) (((mmfr1) >> 20) & 0xF)
+
+void sos_el1_harden(u64 cntkctl, u64 pmuserenr, u64 mdscr, u64 pan) {
+    u64 dfr0, mmfr1;
+    __asm__ volatile("mrs %0, id_aa64dfr0_el1" : "=r"(dfr0));
+    __asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+    __asm__ volatile("msr cntkctl_el1, %0" :: "r"(cntkctl) : "memory");
+    if (PMUVER(dfr0) != PMUVER_NONE && PMUVER(dfr0) != PMUVER_IMPDEF) {
+        __asm__ volatile("msr pmuserenr_el0, %0" :: "r"(pmuserenr) : "memory");
+    }
+    __asm__ volatile("msr mdscr_el1, %0\n\tisb" :: "r"(mdscr) : "memory");
+    if (pan && MMFR1_PAN(mmfr1) != 0) {
+        u64 sctlr;
+        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+        sctlr &= ~(1UL << 23);
+        __asm__ volatile("msr sctlr_el1, %0\n\tisb" :: "r"(sctlr) : "memory");
+        __asm__ volatile("msr S3_0_C4_C2_3, %0\n\tisb" :: "r"(1UL << 22) : "memory");
+    }
+}
+
 // ---- the core's interface to the interrupt controller ---------------------
 //
 // C because: `mrs`/`msr` name a system register at assembly time (reason 1);

@@ -205,6 +205,10 @@ _start:
     ldr     x0, =_vectors
     msr     vbar_el1, x0
 
+    /* EL0's counter, PMU and debug access off and PAN on (`core_harden` in
+     * lib.saw), before any table is built or user code can run. */
+    bl      sos_core_harden
+
     /* The real tables, built with translation on. x19/x20 are callee-saved, so
      * they survive the second call. */
     bl      sos_mmu_tables              /* -> the linear map's level-1 base   */
@@ -391,7 +395,8 @@ _vectors:
  *   2. the vector table, and the swap to the real tables core 0 stored in
  *      `_secondary_ttbrs`, TTBR1 from the identity map as core 0 does it and
  *      then TTBR0, the same set 0 core 0 left;
- *   3. its entry stack, where `sos_core_enter` sets up its interrupt sources,
+ *   3. its entry stack, where `sos_core_harden` sets this core's registers
+ *      as core 0's are, and `sos_core_enter` sets up its interrupt sources,
  *      says it is up and takes the kernel lock, which core 0 holds until the
  *      first entry to user mode; then the kernel stack from its top, and
  *      `kcore_secondary`, which goes idle through the trap path's answer
@@ -462,6 +467,7 @@ _secondary_start:
     isb
 
     entry_stack
+    bl      sos_core_harden
     bl      sos_core_enter
     kernel_stack
     bl      kcore_secondary

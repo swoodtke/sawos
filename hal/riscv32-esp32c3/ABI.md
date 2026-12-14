@@ -542,3 +542,10 @@ SOS-C3: kernel fault mcause=0x........      (boot.S, for a kernel-mode trap)
 exits on its own; the harness reads the verdict off the transcript and
 kills QEMU. That inverts one of the gate's habits and is the single most
 important thing to know before writing another case here.
+
+## Counters from U-mode
+
+`boot.S` writes `mcounteren` = 0, as the virt board does, so a process holds
+the clock only through `ClockGet`. The part has no supervisor mode, so there is
+no `scounteren`. This is unverified until the board builds: nothing here has
+run the write, or read a counter from U-mode, on this machine.

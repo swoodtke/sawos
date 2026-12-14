@@ -897,3 +897,10 @@ symbols, the switch's and the windowed-call stub's, included. **The 240 MHz
 voltage is held by the board run alone:** `dig_dbias` reads 4 to 7 on the
 DevKit (this part's `VOL_LEVEL_HP_INV` is 0), and the emulator's `RTC_CNTL_REG`
 reads zero, so no case holds the value `sos_clock_pll` writes there.
+
+## Counters from a process
+
+The ESP32 run the Flat tier (spec §5b.1), which claims no protection from a
+process. `CCOUNT` is readable from a process, and nothing is done to stop it:
+the clock capability (spec §2.6) is a promise of the isolated tiers only, and
+this board makes no such promise.

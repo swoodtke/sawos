@@ -179,6 +179,19 @@ void sos_pmpcfg_write(u32 w0, u32 w1, u32 w2, u32 w3) {
 
 void sos_mie_write(u32 mask) { __asm__ volatile("csrw mie, %0" :: "r"(mask) : "memory"); }
 
+// `mcounteren` is the set of counters (`cycle`, `time`, `instret`, the event
+// counters) a lower privilege mode may read; a clear bit makes the read an
+// illegal instruction. On a hart with supervisor mode (`misa` bit 18) U-mode
+// needs `scounteren`'s bit as well, so the two are written together. Neither
+// reset value is promised, so each hart writes them at boot.
+void sos_counteren_write(u32 m_mask, u32 s_mask) {
+    u32 misa;
+    __asm__ volatile("csrw mcounteren, %0" :: "r"(m_mask) : "memory");
+    __asm__ volatile("csrr %0, misa" : "=r"(misa));
+    if (misa & (1u << 18))
+        __asm__ volatile("csrw scounteren, %0" :: "r"(s_mask) : "memory");
+}
+
 // ---- parking the core while the kernel idles ------------------------------
 //
 // C because: `wfi` is an instruction (reason 1 above).

@@ -7215,3 +7215,10 @@ PSRAM's; `openeth_no_device` is the driver's refusal of a window with no MAC.
 data do not link into the SRAM's range beside the driver's, so its process
 states `ram = "psram"` in the image (`tests/images/net_svc_udp_s3.toml`), and
 the gate's `net_svc_*` and DHCP cases run again as `<case>_r8` through it.
+
+## Counters from a process
+
+The S3 and the R8 run the Flat tier (spec §5b.1), which claims no protection
+from a process. `CCOUNT` is readable from a process, and nothing is done to stop
+it: the clock capability (spec §2.6) is a promise of the isolated tiers only,
+and this board makes no such promise.
