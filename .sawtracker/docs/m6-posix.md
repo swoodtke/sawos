@@ -619,10 +619,12 @@ where this list says plainly that none can:
 
 - **Rule 1, and rule 4 through it: a Saw test calls the core directly**
   (`posix_core`, `posix_core_files` and `posix_core_procs`). Each is a
-  POSIX image whose program is Saw, `@export("main")` under musl's
-  start-up, which imports `sosposix.core` and no front end and names no
-  syscall number. Each installs a handler through `core.sigaction`, with a
-  frame writer of its own (a Saw function exported to C that counts its
+  POSIX image whose program is Saw under musl's start-up (a C `main` of
+  one call into the program's export, since Saw reserves the name `main`),
+  which calls `sosposix.core` and no front end and names no syscall number;
+  it links the Linux decoder only because musl's own start-up calls
+  through it. Each installs a handler through `core.sigaction`, with a
+  frame writer of its own (a Saw function, by its address, that counts its
   calls and hands the mask back unchanged), and the three hold, between
   them, every point at which `finish` runs a handler:
   - `posix_core` (U14g) writes through `core.write`, and holds that a
@@ -1977,14 +1979,19 @@ state, and it is atomic (finding 5):
 - one atomic word per signal holds its disposition's kind (default, ignore,
   caught), stored with release by `sigaction` after the handler and its
   flags are in place, and loaded with acquire by the signal thread;
-- one atomic word holds the blocked set, stored with release by
-  `sigprocmask` (and by `finish` when it applies the mask a handler left),
-  loaded with acquire by the signal thread;
+- one atomic word holds the blocked set, stored by `sigprocmask` (and by
+  `finish` when it applies the mask a handler left) and read by the signal
+  thread;
 - one atomic word holds the pending set. The signal thread sets a signal
-  pending before it reads the blocked set; `sigprocmask`, after its release
-  store of a narrower mask, reads the pending set again and delivers
-  anything now unblocked, so a signal that arrives while the mask is being
-  lowered is delivered by one side or the other and never lost.
+  pending before it reads the blocked set; `sigprocmask`, after its store
+  of a narrower mask, reads the pending set again and delivers anything now
+  unblocked. Each side writes one word and then reads the other, so every
+  access to the two words is sequentially consistent: under release and
+  acquire alone both reads may see the old values, since neither reads the
+  other side's store, and the arrival would hold the signal while the
+  lowering missed it. With one total order over both words, a signal that
+  arrives while the mask is being lowered is delivered by one side or the
+  other and never lost.
 
 The order is the whole argument, so it has a case that tries to break it: a
 toggle-under-kill-storm case, one thread flipping `sigprocmask` and
@@ -2025,7 +2032,8 @@ For each signal it reads:
 
 `SIGKILL` and `SIGSTOP` never reach the process: `procd` uses
 `ProcessOp.Kill(sig)` for `SIGKILL`, and refuses `SIGSTOP`, `SIGTSTP` and
-`SIGCONT` with `EINVAL` in M6 (no job control).
+`SIGCONT` with `EINVAL` in M6 (no job control), and `core.raise_self`
+refuses the same three.
 
 **Why a thread, and not a task on Saw's executor.** Saw's executor is
 cooperative and per thread, and runs a thread's tasks only around that
