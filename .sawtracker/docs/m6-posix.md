@@ -671,26 +671,24 @@ where this list says plainly that none can:
   function, and a `glue/core.c` that calls `getenv`.
 - **Rule 2, in part: every C memory access goes through `sosposix.cabi`.**
   The same check fails when a file under `src/linux/`, or a native export's
-  module, makes a raw pointer by any of the ways the check can name: an
-  unsafe type spelled out (`UnsafePointer`, `UnsafeConstPointer`,
-  `UnsafeMemory`, `UnsafeMmioReg`), an alias of one declared in the
-  backend's trees, `Atomic.pointer()`, or a call to a function of those
-  trees whose return type names one; and it fails when a public function of
-  `src/core/` or `src/cabi/` returns one. The Linux struct writers write
-  through `cabi`'s output views too. Red cases: a decoder arm that walks a
-  path's bytes with a pointer of its own, an alias used in `src/linux/`, a
-  `.pointer()` binding there, and a helper returning a pointer called
-  there without naming its type. The check does not refuse `unsafe` itself:
-  Saw has no unsafe block, so a decoder arm is `unsafe` because the core
-  operations it calls read the port's static, and the effect says nothing
-  about pointers. A pointer reached some other way (a helper outside the
-  backend's trees, say) is review's to catch. Whether a front end adds an
-  argument check of its own beside `cabi`'s (an early `EINVAL` for a
-  length, say) is not something a check can tell from conversion; review
-  holds that part too. The check also requires `src/core/` and
-  `src/linux/` to hold Saw files, so renaming either fails it rather than
-  leaving its rules with nothing to read, and it holds `glue/support.c`'s
-  object as it holds `glue/core.c`'s.
+  module, holds the `unsafe` keyword (an `unsafe` effect, an `unsafe
+  struct`, an `unsafe static var`). Saw requires the marker on every
+  function whose own body or signature names, binds, receives or returns an
+  unsafe-typed value, however the value was reached (a spelled
+  `UnsafePointer`, an alias, `Atomic.pointer()`, a helper's return), and
+  unsafety is not transitive, so a decoder arm that calls an `unsafe` core
+  operation stays safe. A front end with no `unsafe` makes no raw pointer
+  and reads or writes C memory only through `cabi`'s views; the Linux
+  struct writers write through `cabi`'s output views too. The refusal names
+  the unsafe type it finds on the line, when there is one. Red cases: a
+  decoder arm that walks a path's bytes with a pointer of its own, and an
+  `unsafe` arm that binds an `Atomic.pointer()` without naming its type.
+  Whether a front end adds an argument check of its own beside `cabi`'s (an
+  early `EINVAL` for a length, say) is not something a check can tell from
+  conversion; review holds that part. The check also requires `src/core/`
+  and `src/linux/` to hold Saw files, so renaming either fails it rather
+  than leaving its rules with nothing to read, and it holds
+  `glue/support.c`'s object as it holds `glue/core.c`'s.
 - **Rule 1's literals.** A bare integer literal is not something a check can
   tell from any other, so no check holds that the core never spells a Linux
   number as a literal; rule 1 leaves the core no function that takes a
