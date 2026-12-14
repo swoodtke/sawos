@@ -35,10 +35,11 @@ with the guest suites run many to a boot by a single-boot runner (Sections
 > Each is placed with the server it belongs to:
 > 1. **The execute bit is enforced by the file's server, not the parent
 >    (t1).** imagefs and tmpfs refuse `Image` for a file without an execute
->    bit, or through a description not opened `O_EXEC`; `procd` relies on
->    that. Case: a spawn through an `O_RDONLY` connection on a mode-644
->    tmpfs file is `EACCES`, sent by a raw `procproto` client, since the
->    backend always opens `O_EXEC`. (Section 3.3, units U7, U8 and U12.)
+>    bit, or through a description not opened `O_EXEC`; the spawning parent
+>    asks for the image and passes it to `procd`, and both rely on that.
+>    Case: `Image` through an `O_RDONLY` description of a mode-644 tmpfs
+>    file is `EACCES`, asked by a raw client, since the backend always
+>    opens `O_EXEC`. (Section 3.3, units U7, U8 and U12.)
 > 2. **The image cache is keyed by a write generation (t2).** tmpfs keeps a
 >    per-vnode write generation, bumped on every `Write` and `Truncate`,
 >    which no client can set, and drops a cached `Memory` when it moves.
@@ -88,7 +89,7 @@ with the guest suites run many to a boot by a single-boot runner (Sections
 >    Case: `addchdir_np("/bin")` then `./ls` runs `/bin/ls`. (Section 3.6,
 >    unit U16.)
 > 10. **The plan is built once per call (t11).** Every `PATH` candidate
->    reuses it; only the executable's connection changes. Case: an
+>    reuses it; only the executable changes. Case: an
 >    `addopen(O_CREAT|O_EXCL)` with a mode-644 copy first on `PATH` succeeds
 >    with the next entry. (Section 3.6, unit U16.)
 > 11. **argv and envp have a stated bound (t12).** The backend accepts
@@ -204,7 +205,8 @@ needed; the kernel changes are raised limits on arm64.
 - **Pipes are not paths**, so they leave the namespace: a small pipe service,
   `piped`, serves POSIX pipes through the same file ops.
 - **`procd`** is the process server: POSIX pids, `posix_spawn`, exec,
-  `waitpid`, `kill`, signal routing. It holds `SystemRight.ProcessCreate`,
+  `waitpid`, `kill`, signal routing, and which process may spawn. It holds
+  the spawner's System rights, `ProcessCreate` and `Mint` among them,
   delegated by root. **`ttyd`** is the terminal: a line discipline over the
   existing UART driver, minimal termios, Ctrl-C.
 - **No fork and no vfork.** `posix_spawn` is one exchange with `procd`: the
@@ -293,7 +295,7 @@ Who talks to whom:
 | a POSIX process | piped | a shared connection for `pipe2`, then one connection per pipe end |
 | a POSIX process | procd | its own `procproto` connection, made at its spawn |
 | procd | a POSIX process | the process's signal pipe (procd posts, the process serves) |
-| procd | namespaced, imagefs, tmpfs | a lookup of the first program; `Image` on an executable's connection |
+| procd | namespaced, imagefs, tmpfs | a lookup of each first program and its `Image`; never a server a client chose |
 | namespaced | imagefs, tmpfs, devfs | each mounted server's namespace connection, for forwarded lookups |
 | devfs | ttyd | ttyd's namespace connection, mounted at `/term` |
 | a mounted server | its host | its mount handle, a connection to the host bound to its mount point |
@@ -942,7 +944,7 @@ Ops sent on a connection an `Open` made (an open file description):
 | `SetFlags` | `O_APPEND`, `O_NONBLOCK` | status |
 | `Ioctl` | command, argument inline | the result inline; `ENOTTY` from a server that is not a terminal |
 | `Poll` | the events asked | held until one is ready (Section 3.9) |
-| `Image` | - | a `Memory` holding the file, for `procd` (Section 4.1) |
+| `Image` | - | a `Memory` holding the file, with `Map` and `Transfer`, which a spawning parent passes to `procd` (Section 4.1) |
 
 Ops on a mount handle (below): `Mount`, carrying the mounted server's
 namespace inlet; `Covers`, the mounted server's held request for the names
@@ -1070,10 +1072,10 @@ description or by path.
   takes the exclusive side, so it never lands inside a multi-request read.
 - **Neither.** Requests that touch no bytes, size or offset (`Chmod`,
   `Utimens`, `Rename`, `Unlink`, `Link`) are served at once. So is
-  `Image`, because `procd` must never wait on a client's transfer: with a
-  write in progress on the file it answers `ETXTBSY`, as Linux answers an
-  exec of a file open for writing, and otherwise it is served, as a read
-  that changes nothing.
+  `Image`, because a spawn must never wait on another client's transfer:
+  with a write in progress on the file it answers `ETXTBSY`, as Linux
+  answers an exec of a file open for writing, and otherwise it is served,
+  as a read that changes nothing.
 
 **No writer starves, and the order is arrival order.** Each file keeps one
 queue of held requests in the order they arrived. A request is admitted at
@@ -1207,14 +1209,14 @@ client, which resolves `Begin`'s claim at the end.
 - **ttyd** (Section 3.7) is a namespace server too: its tree is its
   terminals, `/0` in M6.
 
-**`Image` and the execute bit** (finding 1). `procd` asks a file's own server
-for its image through the connection the parent opened. imagefs and tmpfs
-refuse `Image` with `EACCES` for a file whose mode has no execute bit, or
-through a description not opened `O_EXEC`, so `procd`, which reads no mode
-bits itself, relies on the file's server for the check. The backend always
+**`Image` and the execute bit** (finding 1). A spawning parent asks a
+file's own server for its image through the description it opened, and
+passes the `Memory` to `procd` (Section 3.6). imagefs and tmpfs refuse
+`Image` with `EACCES` for a file whose mode has no execute bit, or through
+a description not opened `O_EXEC`, so the parent, which reads no mode bits
+itself, relies on the file's server for the check. The backend always
 opens an executable `O_EXEC`, so the second refusal is reached only by a
-client that writes its own `procproto` requests, which is how its case
-reaches it.
+client that writes its own requests, which is how its case reaches it.
 
 **Permissions.** M6 is single-user: every process is uid 0. Modes are stored
 and reported, and enforced only where a program would notice their absence:
@@ -1440,13 +1442,18 @@ into the reader's.
 
 ### 3.6 The process server `procd`
 
-**What it holds.** The System right `ProcessCreate`, delegated by root
-(Section 6.5); a user RAM pool; the RTC's window; inlets to `namespaced`
-(to open the first program and its terminal, `/dev/console`) and to
-`piped`, which it hands on to every child; the Process handle of
-every POSIX process it made, each attached to its Waiter so it learns every
-death; and, per process, the inlet of the process's signal pipe and the
-outlet of its `procproto` connection.
+**What it holds.** The spawner's System rights, delegated by root (Section
+6.5): root's System set less `Shutdown`, `Console` and `EntropyAdd`,
+`ProcessCreate` and `Mint` among them; a user RAM pool, whose allocations
+carry no `Physical`; the RTC's window, until it has read the clock offset;
+inlets to `namespaced` (to open the first programs and their terminal,
+`/dev/console`) and to `piped`, each with `Mint`, since it gives every
+child a sibling of its `piped` inlet and each first program one of its
+`namespaced` inlet; the Process handle of every POSIX process it made, each
+attached to its Waiter before its start so it learns every death; and, per
+process, the inlet of the process's signal pipe, the outlet of its
+`procproto` connection and its spawn right (below). How many of each it
+holds, and its quota rows, is `procd`'s budget, below.
 
 **Pids.** `procd` assigns POSIX pids from its own counter, starting at 1 for
 the first program it runs, and maps each to the kernel's pid. A pid is
@@ -1465,11 +1472,44 @@ M6's toybox). A process whose parent dies is re-parented to pid 1, and
 status, and root's plan stops the machine (`on-exit = "shutdown"`). An exec
 in pid 1 is not pid 1 ending (below).
 
+**The spawn right.** `procd` keeps one bit more for each process: whether
+it may spawn. A `SpawnBegin`, of a spawn or an exec, from a process without
+it answers `EPERM` with its carried handles released, before its meta is
+judged or anything is allocated; the bit never comes back, so such a
+connection never holds a half-built spawn. A child takes its parent's bit
+unless the parent drops it for that child with `SpawnBegin`'s
+`FLAG_NOSPAWN`, so no child gets a bit its parent lacks, and the child's
+own children inherit the drop. An exec keeps the caller's bit, and
+`FLAG_NOSPAWN` beside `FLAG_EXEC` is `EINVAL`. The image decides where the
+bit starts: the programs `procd`'s build input names (Section 6.4), which
+it launches at its start, the shell among them, start with it, and so does
+a child spawned on a connection no process owns, which the image gave a
+launcher. So everything launched from the shell may spawn unless an
+ancestor dropped the bit.
+
+The backend sets `FLAG_NOSPAWN` from `posix_spawnattr`: the overlay's
+`posix_spawnattr_setflags` stands in for musl's and admits
+`POSIX_SPAWN_NOSPAWN_NP` (256, past musl's eight flags, declared in the
+overlay's `sos_spawn.h`), and its `posix_spawn.c` carries the flag into the
+core's `SpawnAttrs.no_spawn`, which a native caller sets directly; no
+environment is involved. The spawn record tells a process its own bit
+(`RECORD_NOSPAWN`), so the core answers `EPERM` to its spawn or exec before
+it plans anything (an `addopen` opens in the parent, and can create or
+truncate a file), and `procd` refuses a client that writes its own requests
+all the same.
+
+The answer is `EPERM` and not `EACCES` because the refusal is about the
+caller, not the file. `EACCES` is the file's answer (its execute bit, a
+directory's search), which the core's `PATH` search remembers and goes past
+(step 3 below), so every entry would be opened and tried and the caller
+told the file is not executable; `EPERM` says the operation is not
+permitted.
+
 **`procproto`**, on each process's own connection:
 
 | op | carries | answers |
 |---|---|---|
-| `SpawnBegin` | the executable's file connection and a sibling of the parent's `namespaced` inlet (carried handles); flags (exec or spawn); the child's state (process group, new session, blocked set, ignored set, umask, and for an exec the real-time timer's time left and interval); the spawn block's length, argv and envp count and fd count; the block's first 8 KiB as one or two `Read` areas. The block holds argv, envp, the cwd and each planned fd's number, kind and, for a directory, its absolute path | status |
+| `SpawnBegin` | the executable's image, the `Memory` its file's server answered the parent's `Image` with, and a sibling of the parent's `namespaced` inlet (carried handles); flags (exec or spawn, and `FLAG_NOSPAWN`: the child starts without the spawn right); the child's state (process group, new session, blocked set, ignored set, umask, and for an exec the real-time timer's time left and interval); the spawn block's length, argv and envp count and fd count; the block's first 8 KiB as one or two `Read` areas. The block holds argv, envp, the cwd and each planned fd's number, kind and, for a directory, its absolute path | status |
 | `SpawnArgs` | the block offset it continues at; the block's next 8 KiB as one or two `Read` areas | status |
 | `SpawnFds` | up to four fd inlets per message with their fd numbers | status |
 | `SpawnGo` | for an exec, the caller's pending set | the pid, or an errno; nothing to a successful exec, whose caller `procd` ends |
@@ -1492,7 +1532,9 @@ it), the `PATH` of the parent's environment (read with musl's `getenv`, as
 `__execvpe` reads it), the array, the attributes, argv and envp. The front
 end turns the array and the attributes into the core's `SpawnAction`s and
 `SpawnAttrs` and calls the core's `spawn`, which reads no `environ` of its
-own. The core then, in this order:
+own. A process without the spawn right (its record's `RECORD_NOSPAWN`)
+answers `EPERM` there, before step 1, so a refused spawn opens, creates
+and truncates nothing. Otherwise the core, in this order:
 
 1. **Bounds argv and envp.** Each string counts its bytes, its NUL and one
    pointer (8 bytes), and each vector one pointer more for its terminator,
@@ -1517,18 +1559,23 @@ own. The core then, in this order:
    of it. The plan's cwd and its fd records, with each directory's path,
    must fit `SPAWN_META_MAX` (64 KiB), and a plan that does not answers
    `ENOMEM` before anything is sent.
-3. **Finds the executable, relative to the plan's cwd.** A path with a `/`,
-   or any path without the search flag, is opened through `namespaced` with
-   `O_EXEC`, a relative one against the plan's cwd, as musl's child resolves
-   it after the actions; the lookup walks the chain to imagefs or tmpfs,
-   which answers the file's connection. With the search flag, the `PATH`
-   the front end passed (the parent's environment's, never `envp`'s) is
-   tried entry by entry, a relative entry against the
-   plan's cwd: `ENOENT` and `ENOTDIR` go on to the next, `EACCES` (at the
-   open, or at `procd`'s `Image`) is remembered and goes on, and any other
-   error ends the search. Every candidate is sent with the same plan; only
-   the executable's connection differs. The answer is the first success,
-   else `EACCES` if an entry gave it, else the last error.
+3. **Finds the executable, relative to the plan's cwd, and asks for its
+   image.** A path with a `/`, or any path without the search flag, is
+   opened through `namespaced` with `O_EXEC`, a relative one against the
+   plan's cwd, as musl's child resolves it after the actions; the lookup
+   walks the chain to imagefs or tmpfs, which answers the file's
+   connection. The core sends `Image` on it, and the file's server answers
+   a `Memory` holding the file (Section 4.1) once its execute-bit check has
+   passed (finding 1), or `ETXTBSY` while a write to the file is in
+   progress; the description is released once `Image` has answered. With
+   the search flag, the `PATH` the front end passed (the parent's
+   environment's, never `envp`'s) is tried entry by entry, a relative entry
+   against the plan's cwd: `ENOENT` and `ENOTDIR` go on to the next,
+   `EACCES` (at the open or at `Image`) is remembered and goes on, and any
+   other error ends the search. The first entry whose `Image` answers a
+   `Memory` is the executable, and the request is sent once, with that
+   image and the one plan; if no entry does, the answer is `EACCES` if an
+   entry gave it, else the last error.
 4. **Computes the child's state from the attributes.** The blocked set is
    `SETSIGMASK`'s mask, else the parent's current set. A caught signal
    becomes default, as at any exec; an ignored one stays ignored unless
@@ -1539,7 +1586,9 @@ own. The core then, in this order:
    holds trivially, every process being uid 0. `SETSCHEDPARAM` and
    `SETSCHEDULER` are accepted and ignored, as `USEVFORK` is (musl's setters
    for the scheduling values themselves answer `ENOSYS`).
-5. **Sends the request**: `SpawnBegin` with the executable's connection, a
+   `POSIX_SPAWN_NOSPAWN_NP` starts the child without the spawn right
+   (`SpawnAttrs.no_spawn`, above).
+5. **Sends the request**: `SpawnBegin` with the executable's image, a
    minted sibling of the parent's `namespaced` inlet (the child's
    namespace), the state and the spawn block's first 8 KiB; a `SpawnArgs`
    for each further 8 KiB of the block; `SpawnFds` with a minted sibling of
@@ -1564,41 +1613,62 @@ status flags (`O_APPEND`, `O_NONBLOCK`) and the offset are the
 description's, kept by its server, so the child shares them by holding the
 connection.
 
-`posix_spawn` then answers 0 and the pid, or the errno: `E2BIG`, `ENOENT`,
-`EACCES` (finding 1's execute-bit check), `ENOEXEC` (a file that is not an
-sosimg), `ENOMEM`, `EBADF`, `EAGAIN` (evicted at `procd`'s cap, below), or
-what an `addopen` answered. A failed spawn
+`posix_spawn` then answers 0 and the pid, or the errno: `EPERM` (the caller
+may not spawn), `E2BIG`, `ENOENT`, `EACCES` (finding 1's execute-bit
+check), `ETXTBSY` (a write to the file in progress), `ENOEXEC` (a file that
+is not an sosimg), `ENOMEM`, `EBADF`, `EAGAIN` (evicted at `procd`'s cap,
+or `procd` answering for `PROCS_MAX` processes, both below), or what an
+`addopen` answered. A failed spawn
 leaves no child, so nothing is left to reap. M6's backend supports every file
 action musl defines, `addopen` and the two `chdir` ones included, because
 each is a few lines over what the backend already does for `open` and
 `chdir`; the patched toybox uses `addclose`, `adddup2` and `addopen`
 (Section 6.4).
 
-**What `procd` does with it:**
+**What `procd` does with it**, once `SpawnGo` has found it answering for
+fewer than `PROCS_MAX` processes (its budget, below; `EAGAIN` otherwise):
 
-1. `Image` on the file's connection, straight to the file's server
-   (imagefs or tmpfs), which checks the execute bit and the `O_EXEC` open
-   (finding 1) and answers a `Memory` holding the file's bytes, cached, so
-   spawning `toybox` again costs one round trip and no copy (Section 4.1).
+1. Take the executable's image: the `Memory` `SpawnBegin` carried, which
+   the parent had from the file's server, cached there, so spawning
+   `toybox` again costs the parent one round trip and no copy (Section
+   4.1). `procd` held it to its kind and rights when it arrived (a `Memory`
+   with `Map` and `Transfer`, read from the handle's word; the misuse table
+   below), so no map or `ProcessCreate` through it can be the
+   `AccessDenied` fault in `procd` (spec §2.7). `procd` makes no call to a
+   server a client chose: a connection a client names could lead to a
+   server that never answers, and `procd` serves every process on one
+   thread. A client that writes its own requests may pass any `Memory` it
+   can map, which gains it nothing: it could write the same bytes to a
+   tmpfs file, mark it executable and spawn that.
 2. Size the destination from the sosimg header (`imgformat`), allocate it
    from the user pool, and `ProcessCreate(image, destination)` with no
-   ceiling source; assign the pid.
-3. Set the child's quota rows (a `Timer` row of one among them, for the
-   backend's interval timer), narrow its ceilings, set its band map (Normal
-   below every server's), record its group and session, create its
-   `procproto` connection and its signal pipe (`PipeCreate` twice), give its
-   System sibling (`Debug` left out, `ProcessSelf`, `ClockGet`, `Random`,
-   `Transfer`), a sibling of `procd`'s own `piped` inlet, a sibling of the
+   ceiling source; assign the pid. A header that sizes no destination is
+   `ENOEXEC`, and so is the create's `BadImage`; the create judges the
+   image from its own copy of the header (spec §8), so bytes changed under
+   `procd` after it read them cost only the spawn. `procd` holds the pool
+   with `Map` and `MapWrite`, so the destination carries the `MapWrite` the
+   create asks of it (spec §2.7); an allocation reads zero (spec §2.5), so
+   `procd` clears nothing it allocates.
+3. Set the child's quota rows (`procd`'s budget, below: a `Timer` row of
+   one among them, for the backend's interval timer, and an `Attachment`
+   row for its signal thread and a `poll` of every fd), narrow its
+   ceilings, set its band map (Normal below every server's), record its
+   group and session, create its `procproto` connection and its signal pipe
+   (`PipeCreate` twice), give its System sibling with an ordinary child's
+   rights, never `procd`'s own (`CHILD_SYSTEM`, the tags below), a sibling
+   of `procd`'s own `piped` inlet, a sibling of the
    user pool (`Allocate | Map | MapWrite | Transfer | Mint`, no `MapExecute`, no
    `Physical`), the spawn record (the half-built spawn's `Memory`, which
    holds the block the parent's messages filled, completed with the signal
    state, pids and the clock offset), the namespace inlet and the fd inlets
    the parent sent, the inlet of its `procproto` connection and the outlet
-   of its signal pipe, each under its tag (below). The executable's
-   connection is `procd`'s alone: it serves `Image` and is released once
-   `ProcessCreate` has answered.
-4. Attach the child's Process handle to its Waiter, `Start` it, and answer
-   `SpawnGo` with the pid.
+   of its signal pipe, each under its tag (below). The executable's image
+   is released once `ProcessCreate` has answered.
+4. Attach the child's Process handle to its Waiter, then `Start` it, and
+   answer `SpawnGo` with the pid. A launcher attaches a child before it
+   starts it (spec §2.2), and only the handle `ProcessCreate` answered
+   carries `ProcessRight.Wait` (spec §2.7), so no other holder can attach
+   the child; `procd` reads its end through the same handle's `Death`.
 
 A failure at any step answers `SpawnGo` with the errno; a process already
 created is killed and released before the answer, and its pid is never
@@ -1617,7 +1687,8 @@ Little-endian, as the block is:
 ```text
 offset  bytes      field
  0      4          version u32: RECORD_VERSION
- 4      4          flags u32: RECORD_EXEC when the image replaces a caller
+ 4      4          flags u32: RECORD_EXEC when the image replaces a caller;
+                   RECORD_NOSPAWN when the process may not spawn
  8      4          pid i32: the process's POSIX pid
 12      4          ppid i32: its parent's pid, 0 for none
 16      4          pgid i32
@@ -1648,7 +1719,11 @@ at its own start (Section 3.9).
 
 `procd` copies each piece of the block to `RECORD_HEADER_BYTES` plus the
 piece's offset, and writes the header at `SpawnGo`, once the pid, the group
-and the session are known, so the block is never moved or rewritten.
+and the session are known, so the block is never moved or rewritten. The
+record is an allocation, so every byte `procd` does not write, the last
+page's tail past the block among them, reads zero (spec §2.5): it holds
+nothing an earlier holder of the memory left, and `procd` clears none of
+it.
 
 **The version word.** `RECORD_VERSION` changes with any change to the header
 or to the block's layout. The reader refuses, each by its field, a record of
@@ -1666,7 +1741,7 @@ sibling's word is the child's boot word:
 
 | tag | name | the handle | rights it keeps | the start-up |
 |---|---|---|---|---|
-| 1 | `TAG_SYSTEM` | the System sibling | `ProcessSelf`, `ClockGet`, `Random`, `Transfer` | needs it |
+| 1 | `TAG_SYSTEM` | the System sibling, an ordinary child's (`CHILD_SYSTEM`) | `ProcessSelf`, `ClockGet`, `Random`, `Transfer` | needs it |
 | 2 | `TAG_RECORD` | the spawn record | `Map` | needs it |
 | 3 | `TAG_POOL` | a sibling of the user pool | `Allocate`, `Map`, `MapWrite`, `Transfer`, `Mint` | needs it |
 | 4 | `TAG_NAMESPACE` | the namespace inlet `SpawnBegin` carried | as carried | keeps it |
@@ -1675,9 +1750,21 @@ sibling's word is the child's boot word:
 | 7 | `TAG_SIGNALS` | the outlet of the process's signal pipe | `Take`, `Wait` | keeps it |
 | 256 + n | `TAG_FD` + n | fd n's inlet, for each fd record of the block (n below `FD_ROOM`) | as carried | needs each the block names |
 
-`TAG_FD` is 256. The namespace and fd inlets keep the rights they were
-carried with, `Mint` and `Transfer` among them, since the core mints
-siblings of both for its own spawns. Every tag lies below
+`TAG_FD` is 256. `CHILD_SYSTEM` is the System set the stock root gives an
+ordinary child in an image that names a console, and the backend spends
+each right of it but `Transfer`: `ProcessSelf` for its Process handle at
+start-up, `ClockGet` for the realtime clock and the signal thread's Timer,
+`Random` for `AT_RANDOM` and `getrandom`. `Transfer` is inert without
+`ProcessCreate`, and `Debug` is left out, since the backend prints through
+its fds. The namespace and fd inlets keep the rights they were carried
+with, `Mint` and `Transfer` among them, since the core mints siblings of
+both for its own spawns. Every namespace inlet in the tree descends from
+one of `procd`'s, and every fd inlet from the server that opened its
+description, which makes the connection with every right and gives the
+inlet whole. `procd`'s `namespaced` and `piped` inlets hold `Mint` because
+the stock root gives a client inlet its record's keep word, whose default
+is the kind's whole ceiling (Section 6.5); `procd` stops at its start if
+either lacks it. Every tag lies below
 `bootplan.RESERVED_TAG_FIRST`, which the backend holds with a static assert
 (`procproto` depends on nothing). A record the start-up needs that is
 missing, or an fd record with no inlet under its tag, is a skew between the
@@ -1738,7 +1825,7 @@ it lands; nothing here depends on it.
 
 **What `procd` holds between them** is the half-built spawn, the only spawn
 state it keeps between messages, one per connection: the executable's
-connection and the namespace sibling `SpawnBegin` carried, the state words,
+image and the namespace sibling `SpawnBegin` carried, the state words,
 the declared lengths and the count of block bytes taken, the spawn record (a
 `Memory` from the user pool, allocated and mapped in `procd` at
 `SpawnBegin` at the declared length plus its own part, and filled as the
@@ -1762,6 +1849,12 @@ are bounded three ways:
   half-built spawns hold at most `SPAWN_PENDING_MAX` of `procd`'s 64 rows,
   and its image, heap and own mappings keep the rest whatever its clients
   do.
+- **Handles.** A half-built spawn holds the image and the namespace inlet
+  `SpawnBegin` carried, its record's `Memory` and `Mapping`, and an inlet
+  for each fd it names, at most `FD_ROOM`: `BEGIN_HANDLES` + 2 + `FD_ROOM`
+  (132) at most, and the half-built spawns at most `SPAWN_PENDING_MAX`
+  times that (1056) of `procd`'s table, for which its budget (below) holds
+  room.
 - **Bytes.** The block's bound is `ARG_MAX` for argv and envp plus
   `SPAWN_META_MAX` (64 KiB) for the cwd and the fd records with their
   directory paths, so a record is at most about 192 KiB and the half-built
@@ -1770,8 +1863,95 @@ are bounded three ways:
   `ENOMEM` at the core's count, before anything is sent.
 
 The case `procd_spawn_stall` holds it: `SPAWN_PENDING_MAX` + 2 raw clients
-each send `SpawnBegin` and stop; a spawn of a Saw child from the archive
-then succeeds, and each evicted client's next message answers `EAGAIN`.
+each send `SpawnBegin` and `SpawnFds` with `FD_ROOM` inlets and stop; a
+spawn of a Saw child from the archive then succeeds, and each evicted
+client's next message answers `EAGAIN`.
+
+**`procd`'s budget.** A delivery that finds the receiver's handle table
+full leaves the message staged and answers the wait `QuotaExceeded` (spec
+§2.9), and a wait delivers the first ready attachment in its list (Section
+5), so a full table would stop `procd` at that one message, where no
+eviction, death or disconnect could reach it. So nothing `procd` holds is
+left unbounded, and each of its rows is a sum of bounds its code names.
+Two caps bound what its clients make:
+
+- **Processes.** `procd` answers for at most `PROCS_MAX` (64) processes: a
+  POSIX process counts from its create until it is reaped, a zombie
+  included, and an exec's old image until its death is read. A `SpawnGo`,
+  of a spawn or an exec, that finds `PROCS_MAX` answers `EAGAIN` before it
+  maps the image, as Linux's `fork` and `execve` answer it at
+  `RLIMIT_NPROC`, which counts zombies too. The one cap bounds the kernel
+  processes whose handles `procd` holds, their attachments and its own
+  tables.
+- **Held `Wait`s.** A connection holds at most `WAITS_HELD_MAX` (4, the
+  child's `Thread` row) `Wait`s. `procd` attaches each held obligation to
+  its Waiter for its abandoned level and drops the `Wait` when the claim is
+  let go (a `wait4` cut by a signal, Section 3.8), so a program's held
+  `Wait`s are its threads blocked in `wait4`. A `Wait` that finds
+  `WAITS_HELD_MAX` held answers the oldest of them `EINTR` and is held in
+  its place; only a client that writes its own requests, or one whose
+  abandoned claims `procd` has not yet read, meets it. A connection no
+  process owns holds none: its `Wait` answers `ECHILD`.
+
+Its `Handle` row is the sum of:
+
+- at rest (`PROCD_BASE`, 9): its System, Process and two Threads, the
+  Waiter, the user pool, its `namespaced` and `piped` inlets and the
+  console's inlet its runtime prints through. The RTC's window and its
+  mapping go once the clock offset is read, and every connection's serving
+  end is given to the Waiter, where it holds no entry;
+- in flight (`PROCD_RESERVE`, 7): one delivery's `PIPE_MSG_HANDLES` + 1, or
+  `SpawnGo`'s create (its obligation, the new Process, its two
+  connections' four ends and the sibling being given), whichever is more;
+- the half-built spawns: `SPAWN_PENDING_MAX` x (`BEGIN_HANDLES` + 2 +
+  `FD_ROOM`), 1056;
+- two for each kernel process, its Process handle and its signal pipe's
+  inlet, until its death is read: 2 x `PROCS_MAX`, 128;
+- one for each held `Wait`'s obligation: `WAITS_HELD_MAX` x `PROCS_MAX`,
+  256.
+
+The sum is 1456, inside arm64's longest table of 2032 (Section 5, K7). Its
+`Attachment` row (SO-317: an attachment is charged to the process that
+makes the `Add`) is the sum of one for each serving end its declaration
+names (`EXTERNAL`, the connections no process owns, 12); for each process
+its connection's serving end, its Process, and the watch on its signal
+pipe's room while the ring is full (3 x `PROCS_MAX`, 192); and one for each
+held `Wait`'s claim (`WAITS_HELD_MAX` x `PROCS_MAX`, 256): 460.
+
+**Its other rows.** A row `procd` sets on a child may not exceed its own
+for any kind but `Mapping`, the attachment kind included (spec §2.7: the
+excess is the `BadArg` fault; SO-317), so each of `procd`'s rows is the
+larger of its own use and the child's row (step 3 above):
+
+| kind | the child's row | `procd`'s own use | `procd`'s row |
+|---|---|---|---|
+| `threads` | 4 | 2 | 4 |
+| `events` | 4 | none | 4 |
+| `waiters` | 4 | 1 | 4 |
+| `timers` | 1 | none | 1 |
+| `memories` | 64 | a record per half-built spawn; for each process its destination, for its life, and its record, until its start-up releases it: `SPAWN_PENDING_MAX` + 2 x `PROCS_MAX` | 136 |
+| `mappings` | 32 | a record per half-built spawn, an image's header, the RTC's window, its runtime's | 16 (a `Mapping` row is not capped by the setter's) |
+| `handles` | 192 | the sum above | 1456 |
+| `pipes` | 8 | none: the two connections it makes for a process are made through that process's handle and charged to it (spec §2.7) | 8 |
+| `attachments` | 2 + `FD_ROOM`: the signal thread's two and a `poll` of every fd | the sum above | 460 |
+
+`procd`'s declaration states each row, its terms in a comment. Its start-up
+reads its own rows (`QuotaGet` through its own Process handle) and stops,
+naming the kind and both numbers, if any is below what its constants need,
+or if its `Handle` use once its start is done is above `PROCD_BASE`; an
+image may raise a row and never lower one, so the declaration's rows hold
+in every image. It stops too, naming what is short, if its System handle
+lacks `ProcessCreate` or `Mint`, its pool lacks `Allocate`, `Map`,
+`MapWrite` or `Mint`, or its `namespaced` or `piped` inlet lacks `Mint`.
+
+**When a bound is met anyway.** A wait that answers `QuotaExceeded` or
+`NoResource`, and an `Add` that answers `QuotaExceeded`, are then faults in
+these bounds, and `procd` stops, printing its counts, rather than retry. An
+`Add` that answers `NoResource` met the machine's attachment slab, which
+every process shares: the create it was part of is undone and answers
+`EAGAIN`, a held `Wait` whose watch it was is answered `EINTR`, and a
+signal ring's room watch is tried again at the next post to that process.
+The M6 image sizes the slab so that none of these happens (Section 6.4).
 
 **An abandoned spawn releases all of it**: the record, unmapped and released
 to the pool; every carried handle; and, for an exec, the held signals,
@@ -1799,6 +1979,8 @@ as above:
 
 | misuse | answer |
 |---|---|
+| a `SpawnBegin` from a process without the spawn right | `EPERM`; its handles released, no spawn begun |
+| a `SpawnBegin` flag `procproto` does not define, or `FLAG_SETPGROUP`, `FLAG_SETSID` or `FLAG_NOSPAWN` beside `FLAG_EXEC` | `EINVAL`; its handles released |
 | a second `SpawnBegin` while one is half-built | `EINVAL`; both spawns released |
 | `SpawnArgs`, `SpawnFds` or `SpawnGo` with no `SpawnBegin` | `EINVAL`; the message's handles released |
 | a `SpawnArgs` whose offset is not the count of block bytes taken, or that comes after the block is whole (it would lend 0 bytes and pass as a no-op) or after `SpawnFds` | `EINVAL`; the spawn released |
@@ -1807,7 +1989,7 @@ as above:
 | `SpawnFds` or `SpawnGo` before the block is whole | `EINVAL`; the spawn released |
 | a declared argv and envp count above `ARG_MAX`, a declared length above the block's bound, or a parsed block that does not count what was declared | `E2BIG`; the spawn released |
 | an fd number repeated (in one `SpawnFds` or across them), negative, or not below the child's handle-table room | `EBADF`; the spawn released |
-| a carried handle that is not a `PipeInlet` (the kernel's kind byte says), in `SpawnFds` or as `SpawnBegin`'s two | `EINVAL`; the spawn released |
+| a carried handle that is not a `PipeInlet` (the kernel's kind byte says), in `SpawnFds` or as `SpawnBegin`'s namespace, or a `SpawnBegin` image that is not a `Memory` holding `Map` and `Transfer` (its kind and rights read from its word before any use) | `EINVAL`; the spawn released |
 | inlets and numbers that disagree in count, or a `SpawnGo` whose inlets and the block's fd metadata name different numbers | `EINVAL`; the spawn released |
 | any other op while a spawn is half-built (`Wait`, `Kill`, ...) | `EINVAL`, the op not performed; the spawn released |
 
@@ -1815,7 +1997,8 @@ as above:
 main path) is the same flow with the exec flag and no file actions: the
 child's fds are the caller's minus the close-on-exec ones, and its state the
 caller's under the exec rule above. The new image takes the caller's pid,
-parent, group and children. What crosses the exec, and how (finding 16):
+parent, group, children and spawn right. What crosses the exec, and how
+(finding 16):
 
 - **The timer.** `SpawnBegin` carries the real-time timer's time left and
   its interval, and the new image's start-up arms its Timer with both, as
@@ -1833,8 +2016,8 @@ parent, group and children. What crosses the exec, and how (finding 16):
 - **The old image ends by `procd`'s hand** (finding 15). At a successful
   exec `SpawnGo`, `procd` creates the new process, kills the caller's kernel
   process with `ProcessOp.Kill` (it holds the handle), drops the caller's
-  `procproto` outlet and signal-pipe inlet, starts the new image and
-  answers nothing. Two kernel processes never stand behind one pid at once,
+  `procproto` outlet and signal-pipe inlet, attaches the new process to its
+  Waiter and then starts it, and answers nothing. Two kernel processes never stand behind one pid at once,
   and a caller that wrote its own requests and kept running is ended all the
   same; requests it had staged after `SpawnGo` are dropped with its
   connection. That death is not reported: no `SIGCHLD`, no `Wait` answer,
@@ -2225,7 +2408,7 @@ chain's length, because the answer comes straight back to its claim.
 | `chdir`, `getcwd` | a `Stat` chain; none | 1; 0 | as `stat`; - | - |
 | `pipe2` | piped | 1 | 5 | - |
 | 4 KiB through a pipe, writer and reader | direct | 1 + 1 | piped 4 (`ReadArea`, `WriteArea`, two `ReplyWait`) | 2 of 4 KiB, by the kernel |
-| `posix_spawn` of toybox with 3 fds, image cached, block under 8 KiB | open: namespaced, imagefs; then `SpawnBegin`, `SpawnFds`, `SpawnGo` to procd | about 10 (open, 4 mints, 3 calls) | namespaced 3, imagefs 5 + 1 (`Image`), procd about 40, the block's one or two `ReadArea` among them | the spawn block once, by the kernel, into the spawn record; the kernel copies the image's segments |
+| `posix_spawn` of toybox with 3 fds, image cached, block under 8 KiB | open: namespaced, imagefs; `Image`: imagefs; then `SpawnBegin`, `SpawnFds`, `SpawnGo` to procd | about 11 (open, `Image`, 4 mints, 3 calls) | namespaced 3, imagefs 5 + 1 (`Image`), procd about 40, the block's one or two `ReadArea` among them | the spawn block once, by the kernel, into the spawn record; the kernel copies the image's segments |
 | each further 8 KiB of the spawn block | a `SpawnArgs` to procd | 1 | procd 3 (2 `ReadArea`, `ReplyWait`) | 8 KiB into the record |
 | the child's start-up, before `main` | none | about 28 (drain, map, stack, wait word, the signal thread, its Waiter and Timer) | - | - |
 | `waitpid` | direct to procd | 1 | 1 at the death | - |
@@ -2268,11 +2451,14 @@ tmpfs) copies the file into a fresh allocation once and keeps it, and
 answers each `Image` with a minted sibling. imagefs keys its cache by file
 alone, since its files never change; tmpfs keys it by file and write
 generation, never by a time a client can set (finding 2). Each checks the
-execute bit first (finding 1). The sibling carries `Map` and `Transfer` but
-not `MemoryRight.MapWrite` (spec §2.5), so a receiver can map it to read and
-never to write, and nothing it does changes what a later spawn loads.
-`ProcessCreate` only reads its image, so one `Memory` serves every spawn of
-`toybox`.
+execute bit first (finding 1). The sibling carries `Map` and `Transfer`
+(`nsport`'s `IMAGE_RIGHTS`, which both servers answer through) but not
+`MemoryRight.MapWrite` (spec §2.5), so a receiver can map it to read and
+hand it on, never write it, and nothing it does changes what a later spawn
+loads. The spawning parent's backend asks for it and passes it to `procd`
+in `SpawnBegin` (Section 3.6). `ProcessCreate` only reads its image, asking
+`Map` of it and `MapWrite` of the destination it writes (spec §2.7), so one
+`Memory` serves every spawn of `toybox`.
 
 ### 4.2 What is in the way, and what grows
 
@@ -2339,6 +2525,10 @@ as it does on any kernel that refuses `brk`.
 - `mmap` hands out page runs inside chunks, first fit; `munmap` gives them
   back. A chunk that is wholly free is unmapped and released, so its bytes
   go home to the pool and another process can have them.
+- An anonymous map reads zero. A run in a fresh chunk does already, since
+  an allocation reads zero (spec §2.5); a run handed out again inside a
+  chunk the core kept holds what the process wrote there, so the core
+  clears it before it answers the map.
 - `MAP_PRIVATE` of a file is an anonymous map filled by a read; `MAP_SHARED`
   of a file is refused `ENODEV` in M6. `mprotect` accepts read and write and
   refuses `PROT_EXEC` (`EACCES`): the pool sibling a POSIX process holds has
@@ -2615,9 +2805,17 @@ links and files) it is not worth a format of our own.
   imagefs, an archive `dir` entry; for devfs, a directory its declaration
   lists), two mounts at one point, and a mount
   whose host is not a namespace server;
-- a `process-create` System right name, which the builder grants only to the
-  process an image names as its `[image] spawner`, as `console` is granted
-  only to the image's console.
+- the spawner's System right names, which with the launch convention's
+  five (`debug`, `process-self`, `clock-get`, `transfer`, `random`) make
+  root's System set less `shutdown`, `console` and `entropy-add`:
+  `process-create`, `mint`, `slab-donate`, `tier-get`, `stats-region-map`,
+  `interrupt-bind` and `process-observe`. A declaration names the ones its
+  process keeps, and the stock root mints its System sibling with exactly
+  those; the builder grants them only to the process an image names as its
+  `[image] spawner`, as `console` is granted only to the image's console,
+  and refuses each by name in any other declaration and in an image with a
+  hand-written root. `console` stays the console's and `entropy-add` stays
+  refused in every declaration. `procd`'s declaration names the whole set.
 
 **The toybox package.** `posix/toybox/` holds the vendored 0.8.15 subset:
 `main.c`, `lib/`, the `toys/*/*.c` files the configuration enables, and
@@ -2854,19 +3052,46 @@ files = [
 ]
 ```
 
-with the limits it needs (Section 5's numbers, a `Pipe` slab of 256, an
-attachment slab above its derivation, handle blocks for 64 long tables), and
-`procd`'s build input naming the first program (`/bin/sh`) and its argv and
-environment (`PATH=/bin`, `HOME=/`, `TERM=vt100`).
+with the limits it needs (Section 5's numbers, a `Pipe` slab of 256, and
+slabs that back every row they can be asked for: attachments for the
+servers' rows, `procd`'s and `PROCS_MAX` children's at `2 + FD_ROOM` each,
+and handle blocks for the servers' tables, `procd`'s and `PROCS_MAX`
+children's `Handle` rows, since `procd` sets those rows where the builder
+sees none of them and the kernel attaches a row's blocks when the row is
+set), and `procd`'s build input naming the first programs, here `/bin/sh`
+alone, each with its argv and environment (`PATH=/bin`, `HOME=/`,
+`TERM=vt100`), which `procd` launches at its start with the spawn right,
+opening each and asking its `Image` through its own `namespaced` inlet
+(Section 3.6).
 
 ### 6.5 Authority, rights and bands
 
-- **Root delegates `ProcessCreate` to `procd`.** §7 already says ordinary
-  processes "ask the launcher service over a pipe", and §12's design test
-  says splitting the launcher out of root must need no kernel change. It
-  does not: `procd` is that split, holding a System sibling with
-  `ProcessCreate`. It is the one new grant of authority in M6, ruled by the
-  owner (question 4).
+- **Root delegates the spawner's System rights to `procd`.** §7 already
+  says ordinary processes "ask the launcher service over a pipe", and §12's
+  design test says splitting the launcher out of root must need no kernel
+  change. It does not: `procd` is that split, holding a System sibling with
+  root's set less `Shutdown`, `Console` and `EntropyAdd`: `ProcessCreate`
+  to make processes, `Mint` to give each one a System sibling (Section 3.6,
+  step 3), and the rest so that a launcher may give a process it makes what
+  root could give a child, short of stopping the machine, claiming the
+  console or crediting the generator with entropy. Physical memory stays
+  out of its reach: `Physical` is an opt-in right of a pool and an
+  allocation, which `procd`'s declaration does not ask. The builder grants
+  the rights beyond an ordinary child's only to the image's `[image]
+  spawner` (Section 6.4), and `procd` gives each process an ordinary
+  child's (Section 3.6's tags). It is the one new grant of authority in
+  M6, ruled by the owner (questions 4 and 19).
+- **A client inlet carries its record's rights.** The stock root mints the
+  inlet of a client, mount or console record with the record's keep word
+  and gives it with that word: a declaration's `rights`, or by default the
+  kind's whole ceiling (`post`, `wait`, `transfer`, `mint`). So `procd`'s
+  `namespaced` and `piped` inlets may be minted from, and the POSIX tree's
+  namespace inlets and every `piped` sibling descend from them. A sibling
+  adds no reach, only another holder of the same connection, which matters
+  to a server that keys a client by its connection: such a server's
+  clients name their `rights` without `mint`. `procd` keys a process by its
+  own connection and makes that inlet itself, with neither `Mint` nor
+  `Transfer`.
 - **`procd` is part of the POSIX trusted base** (finding 4). It holds
   `ProcessCreate`, the Process handle of every POSIX process and the kill
   right over each, so a fault in it is a fault of every POSIX process.
@@ -2929,7 +3154,7 @@ boot of their own run through the single-boot runner (Sections 6.7 and
 |---|---|
 | `ns_*` | `namespaced` with test servers mounted: longest-prefix forwarding, prefix stripping by the forwarded offset into the client's path area, a chain of three, a lookup held until its mount arrives, a mount handle given to a process that exits without mounting, after which a lookup under the point answers `ENXIO` (finding 8), `EXDEV` across mounts, a mounted server killed mid-chain (the client's call answers `PeerClosed`, later lookups `ENXIO`), a mount refused without a handle, a mounted server's `Covers` answered with the points below it and a `Lookup` of a covered name answering `EXDEV` (finding 6), a raw client's path with `.`, `..`, an empty component or a trailing `/` answering `EINVAL` at a server's root and under a mount point (finding 7), a far server's length query before it reads the path, and a raw forwarder's skip past the path answered `EINVAL` to the client with no server ended; and in `nscore`'s hosted tests, `Covers` refused on a namespace connection and the two mutants (`Covers` from any connection, `..` let through) failing, and over the fake transport's two outcomes of a bad area: a server op outside what was lent failing the test, and a client's broken area answering `NoArea` with the request dropped and the server's state whole |
 | `imagefs_*`, `tmpfs_*`, `devfs_*`, `pipe_*` | each server driven by a Saw client through `namespaced`: open, read and write through areas (4 KiB in one area, 8 KiB in two, 64 KiB in 8 requests, a short one inline), stat, readdir into two areas with an entry across their boundary, `Lookup` on a directory and `EXDEV` at a covered name, rename and unlink while open, hard links, `Image` and its execute-bit refusal (finding 1), tmpfs's write generation (finding 2); a client whose sibling thread unmaps a read's buffer while the request is out, which ends with `BadBuffer` while the server's op answers `NoArea` and the server serves the next client with its state whole; pipes and end of file, `PIPE_BUF` in one area, a write over 4 KiB taken in part, and a writer whose buffer is gone at a held write's copy, which ends while the pipe keeps nothing of it and a reader then reads the bytes written before |
-| `procd_*`, `ttyd_*` | spawn of a Saw child from the archive, wait, kill, zombies, orphans, a child ended for a bad buffer read back as killed by `SIGSEGV`; a spawn block of over 8 KiB in `SpawnArgs` pieces; from a raw `procproto` client: a parent killed between `SpawnBegin` and `SpawnGo`, and one killed between two `SpawnArgs`, each leaving no process, pid, record or handle behind (finding 4), a parent whose lent block is unmapped before a `SpawnArgs` copy, which ends with `BadBuffer` while `procd` releases the spawn and serves on, `procd_spawn_stall` (`SPAWN_PENDING_MAX` + 2 raw clients stop after `SpawnBegin`, a normal spawn still succeeds, the evicted clients' next messages answer `EAGAIN`), each misuse of Section 3.6's table answered as it says, `Image` through an `O_RDONLY` connection on a mode-644 tmpfs file answering `EACCES` (finding 1), and an exec whose sender keeps running and posts a `Wait`: it is ended, its `Wait` reaps nothing and is never answered, and the new image runs as its pid (finding 15); an exec in pid 1 leaving the machine up; typed lines, erase, `^C` reaching `procd`, `/dev/console` reached through devfs's alias |
+| `procd_*`, `ttyd_*` | spawn of a Saw child from the archive, wait, kill, zombies, orphans, a child ended for a bad buffer read back as killed by `SIGSEGV`; a spawn block of over 8 KiB in `SpawnArgs` pieces; from a raw `procproto` client: a parent killed between `SpawnBegin` and `SpawnGo`, and one killed between two `SpawnArgs`, each leaving no process, pid, record or handle behind (finding 4), a parent whose lent block is unmapped before a `SpawnArgs` copy, which ends with `BadBuffer` while `procd` releases the spawn and serves on, `procd_spawn_stall` (`SPAWN_PENDING_MAX` + 2 raw clients stop after `SpawnBegin` and `SpawnFds` with `FD_ROOM` inlets, a normal spawn still succeeds, the evicted clients' next messages answer `EAGAIN`), each misuse of Section 3.6's table answered as it says, a raw client's own `Image` through an `O_RDONLY` description of a mode-644 tmpfs file answering `EACCES` (finding 1), a `SpawnBegin` whose image is not a `Memory` with `Map` and `Transfer` (an inlet, a `Memory` narrowed to `Map`) answering `EINVAL` with `procd` serving on, and an exec whose sender keeps running and posts a `Wait`: it is ended, its `Wait` reaps nothing and is never answered, and the new image runs as its pid (finding 15); an exec in pid 1 leaving the machine up; `procd`'s budget (Section 3.6): a spawn past `PROCS_MAX` answering `EAGAIN`, a zombie counted until it is reaped, a fifth held `Wait` answering the oldest `EINTR`, a held `Wait` dropped when its claim is let go, `procd` stopping at its start, naming what is short, on a row below its budget, a System right or a `piped` inlet's `Mint` missing; a raw client without the spawn right answered `EPERM`; typed lines, erase, `^C` reaching `procd`, `/dev/console` reached through devfs's alias |
 | `posix_start` | a C program launched by the test spawner (finding 18) with an argv and an envp its build input names: `argc` and each argv string, `environ`, `getauxval(AT_PAGESZ)`, 16 bytes at `AT_RANDOM` that are not all zero, `AT_UID` to `AT_EGID` 0 and `AT_SECURE` 0, a `_Thread_local` in `.tdata` and one in `.tbss`, constructors run in priority order before `main`, an `atexit` handler run at `exit`, and a native export of the test's own package answering through `cabi.c_ret` (-1 and `errno` `ENOENT`, and `errno` unchanged by an `Ok`); the program exits 55 only when every check held, and the spawner reads it back as exited 55 |
 | `posix_exit_mask` | `posix_start`'s program calling `_exit(258)`, which the spawner reads as exited 2 (finding 3); `posix_exit_mask_mutant`, `exit` built without the `0xff` mask, must fail |
 | `posix_thread_word` | a lock taken in a constructor of the program, at priority 101, and in `main` records the same owner word, and not zero (Section 3.1's thread register); `posix_thread_word_mutant_late`, `sosposix_init` placed with no priority so the program's constructor runs first, must fail |
@@ -2942,6 +3167,7 @@ boot of their own run through the single-boot runner (Sections 6.7 and
 | `posix_spawn_wait` | `posix_spawn`, `waitpid` statuses: exit codes, `_exit(258)` reporting exited 2 (finding 3), killed by signal, faulted; a mode-644 tmpfs file is `EACCES` (finding 1; the `O_RDONLY` half is `procd_*`'s, since the backend always opens `O_EXEC`); write, spawn, rewrite, restore the mtime, spawn again runs the new code (finding 2) |
 | `posix_spawn_actions` | file actions applied in order: `addclose` (and of an fd not open, ignored), `adddup2` (onto itself clearing `FD_CLOEXEC`; `0` to `1` before a pipe to `0`, the swap `xpopen_setup` makes), `addopen` with `O_CREAT` in `/tmp` relative to an `addchdir_np`, `addchdir_np("/bin")` then the path `./ls`, which runs `/bin/ls` (finding 9), `posix_spawnp` with an `addopen(O_CREAT\|O_EXCL)` and a `PATH` whose first entry holds a mode-644 copy of the program, which succeeds with the second entry and creates the file once (finding 10), close-on-exec fds not inherited, a directory fd inherited with its path (the child's `fchdir` to it and `openat` of a plain name under it), the parent's table unchanged after; attributes: `SETPGROUP` (a `kill` of the new group reaches the child alone), `SETSID`, `SETSIGMASK` (a signal sent before the child unblocks it is delivered at the unblock), `SETSIGDEF` (an ignored `SIGTERM` defaulted in the child; a caught one is default in any case) |
 | `posix_spawn_fail` | `posix_spawn` answers `ENOENT`, `ENOEXEC` (a text file), `EBADF` (an `adddup2` from a closed fd) and leaves no child (`waitpid` answers `ECHILD`); argv and envp counted at exactly `sysconf(_SC_ARG_MAX)` spawn, in `SpawnBegin` and as many `SpawnArgs` as the block needs (the guest case asserts no count; layer 1's hosted spawn tests assert the count for fixed argv shapes), and the child sees them whole, and one byte more answers `E2BIG` before anything is sent (finding 11); `posix_spawnp` goes past an `EACCES` entry of `PATH` to a later one; `fork` and `vfork` answer `ENOSYS` |
+| `posix_spawn_nospawn` | a child spawned with `POSIX_SPAWN_NOSPAWN_NP` answers `EPERM` to its own `posix_spawn`, `posix_spawnp` and `execve`, and the `addopen` with `O_CREAT` of its refused spawn creates no file; a child spawned without the flag spawns a grandchild; `posix_spawnattr_setflags` admits the flag and answers `EINVAL` for a bit past it; `posix_spawn_nospawn_mutant_late`, a core that leaves the refusal to `procd`, must fail at the file it creates |
 | `posix_alarm` | a caught `SIGALRM`: `alarm(1)`, then `pause()` until the handler's flag is set, each `pause` answering `EINTR` once the handler has run, whether the signal came before the park or during it (the case waits on the handler, never on the clock); `alarm(1000)` then `alarm(0)` answers more than 0 and at most 1000, and `getitimer` then reads zero (a stall long enough to break the lower bound outlasts the harness's timeout first); `setitimer` with an interval: the handler's count reaches 2, waited on; `ITIMER_VIRTUAL` is `EINVAL`; a negative `tv_sec` and a `tv_usec` of 10^6 are `EINVAL`, and the largest `tv_sec` is accepted and never fires before the case ends; a 1 µs interval with a caught `SIGALRM`, after which the parent's `kill -TERM` ends the child, read as killed by `SIGTERM` (finding 14); default `SIGALRM` ends a child, which its parent reads as killed by `SIGALRM` |
 | `posix_alarm_race` | in an image with no tick, on one core, so the signal thread cannot run while the main thread does: `alarm(1)`, a spin on `clock_gettime` (a syscall that never reschedules) until the deadline has passed, then `alarm(0)` answers 0 and the `SIGALRM` handler runs at its return (finding 13). A stalled host only lengthens the spin. Two-core variant: the signal thread on core 1 is held by a probe hook between its wait's return and its delivery, and released only once the main thread's `alarm(0)` has answered; the handler must run exactly once. A mutant whose disarm raises on the deadline alone, ignoring the count `Disarm` answered, runs it twice |
 | `posix_signals` | a caught `SIGUSR1` interrupting a blocked pipe read (`EINTR`, and `SA_RESTART`), default `SIGTERM`, `SIGKILL`, `SIGPIPE`; `raise` of a caught signal running its handler before `raise` returns, of a blocked one at the unblock, `gettid` equal to `getpid`, and `abort` ending a child killed by `SIGABRT` though a `SIGABRT` handler returns; a blocked `SIGUSR1` left pending across `exec`, delivered when the new image unblocks it, and an interval timer still firing after the `exec` (finding 16) |
@@ -3308,17 +3534,19 @@ a request with its areas needs SO-271 too.
 | U12a | **The spawn record in `procd`'s pool memory** (`procserve`, Section 3.6): the `Host` allocates a half-built spawn's record from the user pool at `SpawnBegin`, charged to `procd`; each piece of the block is copied from the client's areas straight into the record at `RECORD_HEADER_BYTES` plus its offset; at `SpawnGo` the block is held to its layout where it lies and the header is written with `procproto.record`'s writer, with a spawn's pending set and timer words zero; the record is the child's once `ProcessCreate` answers, and every other ending frees it. A raw client's blocked and ignored sets lose `SIGKILL` and `SIGSTOP` and its umask is cut to `0o777` before the header is written, as `sigprocmask` and `umask` cut them, so the child's reader never refuses a header `procd` wrote. Hosted. | U11, U14a | hosted tests over the fake host, whose pool bytes are not zero: the header read back with the child's reader, a later piece at its record offset, the clock offset, a spawn's exec words zero, the cut words, no record held after each ending; a `HOSTED_MUTANTS` row for each | Q4 |
 | U12b | **The `process-create` right and `[image] spawner`** in the image builder (Section 6.4): the System right name, granted only to the process an image names as its spawner, as `console` is granted only to its console; the key in `docs/formats.md`; the builder's refusals of a spawner the image has no process of and of the right asked for by any other process. | U5 | the builder's tests: the right in the spawner's grant and in no other, each refusal by name; `check-tree` over every description | Q4 |
 | U12d | **arm64's longer handle tables (K7).** `HANDLE_INDEX_BITS` 8 to 11; `MAX_TABLE_BLOCKS` moved to each HAL, arm64's 125 and every other board's 13; the comments that name the 8-bit split (`NO_HANDLE`'s "low byte"); the cases that write 240 in read the board's longest table instead. | U1 | on arm64 a child whose row is the longest table holds every entry and one more is refused (`child_blocks_fill`, `handle_blocks_past_longest` at 2032 and 2033); the same cases at 240 on the other boards; `handle_remint` and `handle_malformed_word` unchanged at the new split; the whole suite unchanged on every profile | - |
-| U12c | **`procd`** (`svc-proc`). Opens through `namespaced`, `Image` from the file's server, destination sizing, the spawn block copied by area ops into the record as its pieces come, the record's header written with `procproto.record`'s writer at `SpawnGo` (Section 3.6), gives under the record's tags, signal pipes and the fence, ending the old image at an exec, the RTC offset. | U1, U7, U8, U12a, U12b; SO-270 | `procd_*` cases: spawn a Saw child from the archive, which reads its record with `procproto.record`'s reader and prints its pids and its tags' kinds, wait, kill, zombie, a parent killed mid-request leaving nothing behind, a block over 8 KiB, a parent's block unmapped before a `SpawnArgs` copy, `procd_spawn_stall`, each misuse, the raw exec, pid 1's exec, the `O_RDONLY` `Image` refusal, a bad-buffer death read as `SIGSEGV` | Q4 |
+| U12e | **The spawner's System rights and client inlets' rights** (Sections 6.4 and 6.5). The builder's spawner set, root's System set less `shutdown`, `console` and `entropy-add`: the names `mint`, `slab-donate`, `tier-get`, `stats-region-map`, `interrupt-bind` and `process-observe` beside `process-create`, each granted only to the spawner and refused by name in any other declaration and under a hand-written root, as `process-create` is, with the rules for `console` and `entropy-add` as they are; `bootplan.RightName`'s cases and root's `system_right`, root minting the spawner's sibling with exactly the plan's set; the stock root minting a client, mount or console inlet with its record's keep word (and `Transfer` for its give) in place of a fixed `Post` and `Transfer`; every client record of the tree read for a server that keys its client by its connection, whose record then names its `rights` without `mint`; `docs/formats.md` (the `system` record's names, `[image] spawner`). | U12b | the builder's tests: each spawner name in the spawner's grant, refused by name in another declaration and under a hand-written root, and `console` and `entropy-add` refused in the spawner's as before; a client record without `rights` carrying the `pipe-inlet` ceiling's whole word in the plan, one with `rights` its own; `check-tree` over every description; stock-root cases: the spawner reads its System handle's rights word, root's set less `Shutdown`, `Console` and `EntropyAdd`; a client whose record names no `rights` reads `Post`, `Wait`, `Transfer` and `Mint` on its inlet and posts through a sibling it mints, and one whose record names `post` and `transfer` reads those alone; red: a root that mints every inlet with `Post` and `Transfer` | Q4, Q19 |
+| U12f | **`procd`'s caps, the spawn right and the carried image in the core** (`procproto`, `procserve`; Section 3.6). `PROCS_MAX`: a process counts from its create until it is reaped, an exec's old image until its death is read, and a `SpawnGo` past it answers `EAGAIN` before the `Host` is asked for anything; `WAITS_HELD_MAX`: a `Wait` that finds it held answers the oldest `EINTR` and is held in its place, and the core drops a held `Wait` whose claim the host reports let go; the spawn right: a bit per process, a child taking its parent's (a connection no process owns counting as a parent that has it) less `SpawnBegin`'s `FLAG_NOSPAWN`, an exec keeping the caller's, `FLAG_NOSPAWN` beside `FLAG_EXEC` `EINVAL`, a `SpawnBegin` from a process without it `EPERM` with its handles released and nothing allocated; the header's `RECORD_NOSPAWN` with `RECORD_VERSION` 2, the reader admitting the flag; `SpawnBegin`'s first handle the executable's image: the core's `Handle` says a handle's kind and whether a `Memory` holds `Map` and `Transfer`, `spawn_begin` answers `EINVAL` otherwise, and `ChildSpec` carries the image where it carried the executable's connection, so the `Host` creates from it and asks no server. Hosted. | U11, U12a, U14a | hosted tests over the fake host: a `SpawnGo` past `PROCS_MAX` answering `EAGAIN` with the fake's create never called and the spawn released, a zombie counting until reaped and an exec's old image until its death; four held `Wait`s and a fifth answering the oldest `EINTR`, a held `Wait` dropped at its claim's end and never answered; a spawn from a process without the right answering `EPERM` with the fake's handles and records unchanged, the right inherited, dropped for a child and its grandchild, kept across an exec, `FLAG_NOSPAWN` beside `FLAG_EXEC` refused, a child of a connection no process owns holding it; the header's flag written exactly when the right is dropped and read back by the child's reader; a `SpawnBegin` whose first handle is an inlet, or a `Memory` without `Map` or without `Transfer`, answering `EINVAL`; a `HOSTED_MUTANTS` row for each rule | Q19 |
+| U12c | **`procd`** (`svc-proc`). The executable's image `SpawnBegin` carried, its kind and rights read from its word before any use, and no call to a server a client chose; destination sizing, the spawn block copied by area ops into the record as its pieces come, the record's header written with `procproto.record`'s writer at `SpawnGo` (Section 3.6), gives under the record's tags (the System sibling an ordinary child's), signal pipes and the fence, each process attached before its start, ending the old image at an exec, the RTC offset with the window released after it; the first programs of its build input, each opened and its `Image` asked through `procd`'s own `namespaced` inlet, launched at its start with the spawn right; its budget (Section 3.6): U12f's caps over the kernel, each held `Wait`'s claim watched on the Waiter, its rows declared (`attachments` among them) and checked at its start with its System rights, its pool's rights and its inlets' `Mint`, each child's rows set (`attachments` among them), a full table or an `Attachment` row at its limit a stop. | U1, U7, U8, U12a, U12b, U12d, U12e, U12f; SO-270, SO-314, SO-316, SO-317, SO-318, SO-322 | `procd_*` cases: spawn a Saw child from the archive, which reads its record with `procproto.record`'s reader and prints its pids and its tags' kinds, wait, kill, zombie, a parent killed mid-request leaving nothing behind, a block over 8 KiB, a parent's block unmapped before a `SpawnArgs` copy, `procd_spawn_stall` with `FD_ROOM` inlets in each stalled spawn, each misuse, the raw exec, pid 1's exec, a raw client's own `Image` through an `O_RDONLY` description refused `EACCES`, a bad-buffer death read as `SIGSEGV`; a `SpawnBegin` whose image is not a `Memory` with `Map` and `Transfer` answered `EINVAL`, `procd` serving on; a spawn past `PROCS_MAX` answering `EAGAIN`; a held `Wait` dropped when its claim is let go, and the oldest answered `EINTR` past `WAITS_HELD_MAX`; a child spawning a grandchild through the namespace sibling `procd`'s chain gave it; the first program of the build input running as pid 1 with the spawn right; `procd` stopping at its start, naming what is short, on a row below its budget, a missing System right and a `piped` inlet without `Mint`; a raw client without the spawn right answered `EPERM`; each with its mutant | Q4, Q19 |
 | U13 | **`ttycore` and `ttyd`** (`svc-tty`), mounted on devfs, and the runner's `dialogue`. | U9, U12; SO-270, SO-271 | hosted tests of the line discipline over a fake UART, a line kept for the next reader after a `NoArea`; `ttyd_*` cases typing lines, erase, `^C`, `/dev/console` through the alias | Q7 |
 | U14a | **The spawn record** (`procproto.record`, Section 3.6, finding 17): the header's writer and reader with the version word and each field's refusal, the block's reader that allocates nothing (`BlockView`) with `parse_block` built over it, the table of tags; the unit of `SpawnBegin`'s timer words, nanoseconds, stated in `procproto`'s wire; `procproto.FdKind` given `nsproto.FileKind`'s numbering and its name `CharDevice` for a device, so a kind crosses the record, the block and `nsproto` as one number, with `procserve`'s tests moved with it. Hosted. | U11 | hosted tests: the header's bytes at each offset against a hand-written record, a round trip of every field, each refusal by its field, `BlockView` and `parse_block` agreeing on every block of the block's tests and refusing each bad one with the same error, the header's reader and `BlockView` read a record held in a fixed array, holding no `Vector` and answering none; `HOSTED_MUTANTS` rows: a reader that skips the version check, a writer that swaps two fields' offsets, a `BlockView` that does not hold an fd record's path inside the block | Q1, Q11 |
 | U14b | **The backend's start-up** (`sosposix` and `posixport`): the core, C-boundary and Linux front-end modules under Section 3.1's six rules and their glue files; `_start` (the System, the Process, the boot set, the record read through U14a's reader, the stack sized from the arguments with its guard page, the switch), the fd table built from the record and the inlets under their tags, the record released; `linux/start.c` (`__sos_crt_entry`, the auxiliary vector, `sosposix_init` at its `.init_array` priority); the thread word in `glue/core.c`; `glue/cabi.c` (the errno table and `sos_errno_slot`) with `cabi.c_ret`; the POSIX link script; `finish` as the one epilogue, with nothing yet to run; `__sos_syscall` and `linux.ret` with the arms the start-up and the end reach (`set_tid_address`, `exit`, `exit_group`, the `0xff` mask: finding 3); the test spawner (finding 18), which writes a record and gives its handles as `procd` will, and reads the program's death. | U1, U2, U3, U14a | `posix_start`, `posix_exit_mask` and its mutant, `posix_thread_word` and its mutant, `posix_stack_overflow` and its mutant; layer 1's start-up tests (the record to the core's state and fd table, each missing tag's refusal, the stack's length for given arguments, the exit mask); layer 2's arms, an unknown number's `-ENOSYS` and the arm-walk test | Q1, Q13, Q15 |
 | U14c | **The first write**: `cabi`'s views (buffer views, paths, iovecs, fds); the core's I/O transport trait with its `sos` form and its hosted form over `nscore`'s fake transport; `write` and `write_vec` on a description (the bytes inline when they fit, else one `Read` area or two, a request per 8 KiB, the loop to the count or a short answer, `PIPE_MSG_AREAS` vectors a request in 4 KiB pieces, a `writev` of at most `PIPE_BUF` gathered into one buffer first, `PeerClosed` as `EIO` and a server's `EPIPE` as `EPIPE`); the decoder's `write` and `writev` arms; the test spawner's sink for fds 1 and 2. | U3, U14b; SO-270 | `posix_hello`; layer 1's write tests over the fake transport with `pipeserve` as the server (each request shape at 104, 4096 and 8192 bytes and one past, a 20 KiB write in three requests, a short answer ending the loop with the count so far, a gathered `writev` of three vectors in one area, a 6 KiB vector lent in two pieces, the last reader gone as `EPIPE`), each held by a `HOSTED_MUTANTS` row; layer 2's two arms | Q1, Q2 |
 | U14d | **The C side's layouts and the fixed answers**: the Linux layout tables of every struct Section 6.7 lists, the hosted test that writes them as a header, `posix/tests/layouts.c`; the arms whose answers are fixed or come from the record, the pool and the clock (identity, `getpid`, `getppid`, `uname`, `sysinfo`, `getrlimit`, `prlimit64`, `sched_getaffinity`, `clock_gettime`, `gettimeofday`, `clock_settime`) through the core's second trait (the clock and the pool), and every refusal of Section 2.3 that takes no file or path the backend must resolve. | U14c | `posix_answers`; `layouts.c` and `layouts_mutant`; layer 1's tests of the realtime offset and the ids; layer 2's numbers for its arms | Q1 |
-| U14e | **Memory**: the chunk allocator of Section 4.3 (chunks from the user pool at 256 KiB, doubling, page runs first fit, a request larger than a chunk in a chunk of its own, a wholly free chunk unmapped and released) behind the core's second trait; anonymous `mmap`, `munmap`, `mprotect` (read and write, `PROT_EXEC` `EACCES`), `brk`'s break that never moves, `mremap`'s `ENOMEM`; a map of a file answers `ENODEV` until U15 fills a private one by a read. | U14d | `posix_malloc`; layer 1's allocator tests over the fake (first fit, the doubling, a chunk released whole and only whole, a request larger than a chunk, an `munmap` of part of a run giving back that part alone), each held by a `HOSTED_MUTANTS` row; layer 2's memory numbers | Q13 |
+| U14e | **Memory**: the chunk allocator of Section 4.3 (chunks from the user pool at 256 KiB, doubling, page runs first fit, a run handed out again inside a kept chunk cleared, a request larger than a chunk in a chunk of its own, a wholly free chunk unmapped and released) behind the core's second trait; anonymous `mmap`, `munmap`, `mprotect` (read and write, `PROT_EXEC` `EACCES`), `brk`'s break that never moves, `mremap`'s `ENOMEM`; a map of a file answers `ENODEV` until U15 fills a private one by a read. | U14d | `posix_malloc`; layer 1's allocator tests over the fake (first fit, the doubling, a chunk released whole and only whole, a request larger than a chunk, an `munmap` of part of a run giving back that part alone, a run handed out again inside a kept chunk reading zero and a fresh chunk's run left as the pool gave it), each held by a `HOSTED_MUTANTS` row; layer 2's memory numbers | Q13 |
 | U14f | **`posix_split`**: the runner check of Section 3.1 over `posix/rt/src/`, the glue's objects and musl's defined symbols, after the arm64 build of `posix_start`'s image, and its fixture trees under `posix/tests/split-check/`. | U14b | `posix_split` green on the tree, and its six fixtures each refused by file and name: a core file importing `sosposix.linux`, one naming `LinuxSyscall.Openat`, one declaring a `LinuxStat`, a core file declaring `malloc` as a foreign function, a `glue/core.c` calling `getenv`, and a decoder arm walking a path's bytes with a pointer of its own | Q1 |
 | U14g | **The signal state and `finish`'s handlers**: the signal-state module of Section 3.8 (one atomic disposition word per signal, the atomic blocked and pending sets, both sides written as steps: an arrival's set-pending-then-read-mask and `sigmask`'s store-then-re-read), set up from the record's blocked, ignored and pending sets; `sigaction`, `sigmask` and `raise_self`; `finish` running each caught, pending, unblocked signal's handler through the frame writer that came with its `SigAction` (the core calls the writer through a `FuncPointer` rebuilt from the address the action carries; the call through a pointer a front end's writer makes to the handler stays the glue's) and applying the mask the writer hands back. | U14c | `posix_core` and `posix_core_mutant_finish`; the interleaving test of one arrival against one lowering, every interleaving, with its ordering mutant (a `sigmask` that does not re-read the pending set after its store); layer 1's handler runs, the frame writer's mask round trip and `raise_self` of each disposition | Q11 |
 | U15 | **The backend's files.** The fd table's operations (`close`, `dup`, `dup3`, `fcntl`), the cwd string and lexical `..`, the rest of the `nsproto` client, paths lent as areas, the reads and their 8 KiB loops by fd kind, a regular file's transfer over 8 KiB as a posted `Begin` of its direction on both paths (U14c's write loop gains it), pieces back to back and the resolve of `Begin`'s claim, `readv` in 4 KiB pieces, `getdents64`'s clamp, `Lookup` for plain names and the `EXDEV` retry, every file and name operation and its decoder arm, `fchown` and `fchownat`, `ioctl`, `poll`, pipes, a private map of a file filled by a read; the native `read` fixture. | U7, U8, U9, U10, U13, U14c, U14d, U14e; SO-270 | `posix_files`, `posix_bad_pointer`'s file rows; the file rows of `posix_ipc_costs`; layer 1's file, fd-table and short-answer tests; layer 2's file numbers; `posix_core_files`; `posix_native_read` and its three mutants (once SL-1286 lands); layer 1's transfer tests over the fake transport, which puts a second client's write between two of a transfer's pieces and must find it held until the transfer ends, red under a mutant core that sends a long transfer as plain requests with no `Begin` (a guest case cannot go red reliably on that mutant, since its interleaving needs two writers to meet between pieces, so the red case is the hosted one) | Q17, Q18 |
-| U16 | **The backend's processes and signals.** The `posix_spawn` overlay, `__sos_posix_spawn` and the core's spawn (the `ARG_MAX` bound and `E2BIG`, the fd and cwd plan built once, every file action, the `PATH` search against the plan's cwd, the attributes, the block made 8 KiB at a time in the static staging buffer and sent in `SpawnBegin` and `SpawnArgs`, `SPAWN_META_MAX`, the request), `execve` with the fence, the pending set and the timer carried, `wait4`, `kill`, the decoder's `tkill` of the caller's own id and `gettid` (Section 3.8), the signal thread on its Waiter (Timer first, pipe last), driving the arrival side of U14g's signal state (finding 5), wakeable calls, `finish`'s `Woken` step and `SA_RESTART`, the Linux front end's frame writer, the decoder's `rt_sigaction` and `rt_sigprocmask`, the record's timer armed at start-up, and `alarm`/`setitimer` on the thread's Timer with the value checks and the disarm's raise (findings 13 and 14). | U12, U14g, U15; SO-270 | `posix_spawn_wait`, `posix_spawn_actions`, `posix_spawn_fail`, `posix_signals`, `posix_signal_storm`, `posix_alarm`, `posix_alarm_race`, `posix_bad_pointer`'s spawn and handler rows; `posix_signals`' `raise` rows (a caught signal raised runs its handler before `raise` returns, a blocked one at the unblock, and `abort` ends the process killed by `SIGABRT` even with a `SIGABRT` handler that returns); `posix_core_procs` and `posix_core_procs_mutant_woken`; the rest of `posix_ipc_costs`; layer 1's spawn and signal tests; layer 2's remaining numbers | Q11 |
+| U16 | **The backend's processes and signals.** The `posix_spawn` overlay, `__sos_posix_spawn` and the core's spawn (`EPERM` before anything else when the record says the process may not spawn, and for an exec too; `POSIX_SPAWN_NOSPAWN_NP` through the overlay's `posix_spawnattr_setflags` and `sos_spawn.h` to `SpawnAttrs.no_spawn` and `SpawnBegin`'s `FLAG_NOSPAWN`; the executable's `Image` on its own `O_EXEC` description before `SpawnBegin`, for a spawn and an exec, its `EACCES` moving the `PATH` search on, its `ETXTBSY` the call's answer, the description released and the `Memory` carried in `SpawnBegin`; the `ARG_MAX` bound and `E2BIG`, the fd and cwd plan built once, every file action, the `PATH` search against the plan's cwd, the attributes, the block made 8 KiB at a time in the static staging buffer and sent in `SpawnBegin` and `SpawnArgs`, `SPAWN_META_MAX`, the request), `execve` with the fence, the pending set and the timer carried, `wait4`, `kill`, the decoder's `tkill` of the caller's own id and `gettid` (Section 3.8), the signal thread on its Waiter (Timer first, pipe last), driving the arrival side of U14g's signal state (finding 5), wakeable calls, `finish`'s `Woken` step and `SA_RESTART`, the Linux front end's frame writer, the decoder's `rt_sigaction` and `rt_sigprocmask`, the record's timer armed at start-up, the start-up's refusal of a `TAG_NAMESPACE` inlet without `Mint` or `Transfer` (a skew, as a missing tag is), and `alarm`/`setitimer` on the thread's Timer with the value checks and the disarm's raise (findings 13 and 14). | U12, U14g, U15; SO-270 | `posix_spawn_wait` (a grandchild spawned through its parent's minted namespace opens a file), `posix_spawn_nospawn` and its mutant, `posix_spawn_actions`, `posix_spawn_fail`, `posix_signals`, `posix_signal_storm`, `posix_alarm`, `posix_alarm_race`, `posix_bad_pointer`'s spawn and handler rows; `posix_signals`' `raise` rows (a caught signal raised runs its handler before `raise` returns, a blocked one at the unblock, and `abort` ends the process killed by `SIGABRT` even with a `SIGABRT` handler that returns); `posix_core_procs` and `posix_core_procs_mutant_woken`; the rest of `posix_ipc_costs`; layer 1's spawn and signal tests; layer 2's remaining numbers | Q11 |
 | U17 | **toybox and the M6 image.** `tools/vendor` for toybox with the spawn patch (applied with exact context, its refusal of a hunk that does not apply), the patch itself (`xpopen_setup`, toysh's two spawns, `xargs`, `find`'s reserve; Section 6.4), the package with `TOYBOX_SELF` and `TOYBOX_FLOAT`, toybox's `tests/` vendored beside it, the probe run again on the patched build, the image description, `/etc/m6.sh`, the transcript cases. | U5, U16 | `toybox_script` with the patch's paths and the shell's features, `toybox_shell`; the import tool's refusal of a changed hunk | Q14 |
 | U18 | **The single-boot runner** (Section 6.8): `posixrun`, the `suite` case kind in the runner (parsing, the expected-results file, failures by name, `--test` subsets, shards and the check that every test lies in one shard), the results format. | U16 | the host parser's tests over fixture transcripts (a crash mid-test, a hung test, an `END` count that disagrees, a `SUB` line, a newly passing test); a small suite of C programs whose results it reports exactly, on `arm64-hvf` and TCG arm64: one passing, one failing, one that blocks forever by construction (a read of a pipe nothing writes) and is reported `hung`, and one that spawns a child with `SETSID` which sleeps forever and then exits, after which the next test still runs and the child is gone; red without the kill of every process (with only the test's group killed, the shard stops at the survivor) | - |
 | U19 | **The seam suite** (layer 3's C programs, Section 6.7) in shards, with the archive's `/etc/passwd` and time-zone file, and the gate's quick shard. | U17, U18 | every program green on `arm64-hvf` and TCG arm64; the gate's shard | - |
@@ -3326,8 +3554,9 @@ a request with its areas needs SO-271 too.
 | U21 | **toybox's own tests** (layer 4): the `.test` files for the configured commands run by toysh through the runner, their `SUB` testcases, the expected-failure list, its shards and the gate's quick shard. M6's last unit: it lands when the list holds only what M6 chose not to support, with U19's and U20's suites green under `--full`. | U17, U18, U19, U20 | the toybox suite green against its list under `--full` on `arm64-hvf` | Q14 |
 
 U2, U3, U4 and U11 can start at once; U1 and U5 soon after. Once U6 lands, U7
-to U10 are four independent units. U12 is three units: U12a and U12b are
-independent, U12c follows both, and a row that builds on U12 builds on U12c.
+to U10 are four independent units. U12 is six units: U12a, U12b and U12d
+are independent, U12e follows U12b and U12f follows U12a, U12c follows the
+other five, and a row that builds on U12 builds on U12c.
 U14a needs only U11 and lands before both U12a and U14b; after U14b, U14c and
 U14f are independent, and after U14c, U14d and U14g; U14e follows U14d. The
 protocol and server cores (U4, U10's and U11's cores, U13's line discipline)
@@ -3340,9 +3569,9 @@ is SO-275's; until it lands, U18 to U21 run on TCG arm64.
 
 ## 8. The owner's rulings
 
-The owner has ruled on every question: 1 to 17 and K5 as recommended, and
-18 as option (b) of those laid before him; each entry states the ruled
-design. Where the message-area rulings (SO:msg-areas,
+The owner has ruled on every question: 1 to 17 and K5 as recommended, 18
+as option (b) of those laid before him, and 19 as its entry states; each
+entry states the ruled design. Where the message-area rulings (SO:msg-areas,
 Section 16) or the reusable-core requirement change a question's premise,
 the entry says so, and that ruling wins. Question 8 has no entry, so the
 numbers the units cite stand.
@@ -3473,6 +3702,26 @@ numbers the units cite stand.
     a client writing its own requests that opens a transfer and stops, is
     bounded and accepted for M6 (Section 3.3). SO-268's larger areas remain the
     later answer, which removes multi-request transfers altogether.
+19. **`procd`'s bounds, its rights, the carried image and the spawn
+    right.** *Ruled by the owner.* `procd` answers for at most `PROCS_MAX`
+    (64) processes, zombies counting until reaped, a spawn or exec past it
+    answering `EAGAIN`, and holds at most `WAITS_HELD_MAX` (4) `Wait`s on a
+    connection, the oldest answered `EINTR` past it, each held `Wait`
+    dropped when its claim is let go; arm64's longer handle table (K7)
+    holds the sum, and a `QuotaSet` of the attachment kind is capped by
+    the setter's own row. `procd` holds root's System set less `Shutdown`,
+    `Console` and `EntropyAdd`, `ProcessCreate` and `Mint` among them, and
+    no `Physical` on the memory it holds; the builder grants the spawner's
+    names to the image's spawner alone, and `procd` gives each process an
+    ordinary child's. A client inlet carries its record's rights, by
+    default its kind's whole ceiling. `SpawnBegin` carries the executable
+    as the `Memory` the parent's own `Image` answered, which `procd` holds
+    to its kind and rights (`EINVAL` otherwise), so `procd` calls no server
+    a client chose. `procd` keeps a spawn right per process, held by the
+    first programs it launches, inherited unless a parent drops it for a
+    child at the spawn, and refused with `EPERM`. The backend clears a page
+    run it hands out again inside a chunk it kept (Sections 3.6, 4.3, 6.4
+    and 6.5).
 
 ## Appendix A. The probe, reproducibly
 
