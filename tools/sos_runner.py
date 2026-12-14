@@ -4949,7 +4949,14 @@ def _core_area_cases():
       something other than `Ok`.
     - `core_area_doom_mutant_nodefer`: the end is paid at once under the
       core that still runs the client (riscv32 alone: only there does the
-      other core keep the client's protection entries).
+      other core keep the client's protection entries). It runs under
+      `-icount` like `_held`, and is red by construction: the cores run one
+      at a time, so the client's thread on core 1 stays where it was until
+      core 0 blocks or its time slice ends, and the second child, which keeps
+      reading far more instructions than a slice holds (`CLEAN_READS`), is
+      met by that thread's store before it stops. Under real parallelism the
+      thread's stores could land before the child clears the word, which is
+      why this case does not run so.
     - `core_area_doom_held` and `core_area_doom_mutant_nodoomtest`: the
       same round on an emulator that counts instructions (`-icount`), which
       runs the cores one at a time. Core 1 takes the reschedule interrupt
@@ -4992,7 +4999,7 @@ def _core_area_cases():
         dict(unmap, name="core_area_unmap_mutant_stale_nogen",
              mutate=stale + nogen, expect_red=True,
              red_by=["SOS coreareaunmap: no copy was made after the unmap"]),
-        dict(doom, name="core_area_doom_mutant_nodefer", arches=["riscv32"],
+        dict(held, name="core_area_doom_mutant_nodefer", arches=["riscv32"],
              mutate=[(sched, "    if c >= 0 {\n        DOOM_DEFERRED = true",
                       "    if c >= 0 && false {\n        DOOM_DEFERRED = true")],
              expect_red=True,
