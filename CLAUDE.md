@@ -211,7 +211,8 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # vectors `tools/binary128_vectors.py` writes, start; and
                    # spawner/, the test root that launches one POSIX program
                    # with a spawn record, its arguments and fds the build
-                   # input `spawnconfig`)
+                   # input `spawnconfig`; split-check/, the fixture trees of
+                   # `posix_split`'s red cases)
 root/              # the stock root: it launches an image's processes as
                    # the plan the image builder writes for the image
                    # (`imageplan`) says; bootplan/ holds the plan's types.
@@ -408,7 +409,17 @@ their own must fail it, `_check_signal_reaches_children_red`), and
 `_check_binary128_vectors` holds the vector file of `posix/tests/binary128` to
 what `tools/binary128_vectors.py` writes. The `binary128` case runs the helpers
 in each rounding mode against those vectors, and each `binary128_mutant_*` case
-takes one patch or overlay rule out and must be red. Per profile it writes
+takes one patch or overlay rule out and must be red. The `posix_split` case
+runs `_check_posix_split` after the arm64 build of `posix_start`'s image: only
+`posix/rt/src/linux/` names Linux numbers and layouts or imports
+`sosposix.linux`, no `src/core/` file declares a foreign function musl
+defines, no `src/linux/` file holds `unsafe` (a raw pointer forces it),
+`src/core/` and `src/linux/` each hold a Saw file, and `llvm-nm` on the glue's
+objects shows `glue/core.c` and `glue/support.c` leaving no musl symbol
+undefined and `glue/cabi.c` leaving `__errno_location` alone. Each
+`posix_split_mutant_*` case reads one fixture tree of
+`posix/tests/split-check/` and must see it refused by file and name. Per
+profile it writes
 a profile description (JSON) and calls `sosimage native`, then `sosimage board`
 on the profile's `hal/<profile>/board.toml`,
 then `sosimage package` once for

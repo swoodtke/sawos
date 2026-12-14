@@ -24757,6 +24757,59 @@ def _posix_start_mutants(cases):
 TEST_CASES += _posix_start_mutants(TEST_CASES)
 
 
+def _posix_split_cases(cases):
+    """The split check (`_check_posix_split`) on the backend, and on each
+    fixture tree of `posix/tests/split-check/`, which it must refuse by file
+    and name. The cases build `posix_start`'s image, whose objects the check
+    reads, and boot nothing.
+
+    - `posix_split_mutant_import`: a core file that imports `sosposix.linux`.
+    - `posix_split_mutant_syscall`: a core file that names
+      `LinuxSyscall.Openat`.
+    - `posix_split_mutant_layout`: a core file that declares a `LinuxStat`.
+    - `posix_split_mutant_malloc`: a core file that declares `malloc` as a
+      foreign function.
+    - `posix_split_mutant_getenv`: a `glue/core.c` that calls `getenv`.
+    - `posix_split_mutant_pointer`: a decoder arm that walks a path's bytes
+      with a pointer of its own.
+    - `posix_split_mutant_unsafe`: an `unsafe` function of `src/linux/` that
+      binds a raw pointer from `Data.byte_ptr()` without naming an unsafe type.
+    - `posix_split_mutant_floor`: a tree with no `src/linux/`, which the check
+      refuses where it would read nothing.
+    """
+    base = dict({c["name"]: c for c in cases}["posix_start"],
+                split_check=True)
+    for key in ("expect_out", "expect_clean_exit"):
+        del base[key]
+    rows = [
+        ("import", "core-imports-linux",
+         ["core-imports-linux/src/core/open.saw:3:", "imports sosposix.linux"]),
+        ("syscall", "core-names-syscall",
+         ["core-names-syscall/src/core/open.saw:3:", "LinuxSyscall"]),
+        ("layout", "core-declares-stat",
+         ["core-declares-stat/src/core/stat.saw:2:", "LinuxStat"]),
+        ("malloc", "core-foreign-malloc",
+         ["core-foreign-malloc/src/core/heap.saw:3:",
+          "foreign function malloc"]),
+        ("getenv", "glue-core-getenv",
+         ["posix_split_mutant_getenv/core.o", "undefined symbol getenv"]),
+        ("pointer", "linux-raw-pointer",
+         ["linux-raw-pointer/src/linux/open.saw:3:", "UnsafePointer"]),
+        ("unsafe", "linux-unsafe-pointer",
+         ["linux-unsafe-pointer/src/linux/open.saw:3:", "holds `unsafe`"]),
+    ]
+    floor = dict(base, name="posix_split_mutant_floor", split_floor=True,
+                 split_fixture="no-linux",
+                 expect_text=["no Saw file under", "no-linux/src/linux"])
+    return [dict(base, name="posix_split")] + [
+        dict(base, name=f"posix_split_mutant_{which}", split_fixture=fixture,
+             expect_text=text)
+        for which, fixture, text in rows] + [floor]
+
+
+TEST_CASES += _posix_split_cases(TEST_CASES)
+
+
 def _binary128_mutants(cases):
     """The binary128 helpers' tests, each held to a copy of the package with
     one slip (a `("package", ...)` row of `mutate`), red when the group of
@@ -28045,6 +28098,325 @@ def _check_wipe_volatile():
                         + "".join(f"\n    {line}" for line in plain))
 
 
+POSIX_SPLIT_DIR = os.path.join(POSIX_DIR, "tests", "split-check")
+
+# What the split check reads of the backend: the Saw trees, and the glue and
+# the manifest whose flags compile it.
+POSIX_RT_DIR = os.path.join(POSIX_DIR, "rt")
+POSIX_SPLIT_TREES = [os.path.join(POSIX_RT_DIR, "src"),
+                     os.path.join(POSIX_DIR, "port", "src")]
+
+_SPLIT_IMPORT = re.compile(r"^\s*import\s+sosposix\.linux\b")
+_SPLIT_LINUX_NAME = re.compile(r"\bLinux\w*")
+_SPLIT_NUMBER = re.compile(r"\b(?:SYS_|__NR_)\w*")
+_SPLIT_RAW_MEMORY = re.compile(
+    r"\b(?:UnsafePointer|UnsafeConstPointer|UnsafeMemory|UnsafeMmioReg)\b")
+_SPLIT_EXTERN = re.compile(r'\bextern\s*"C"\s*\{')
+_SPLIT_FUNC = re.compile(r"\bfunc\s+(\w+)")
+
+
+def _split_blank(text):
+    """`text` with its comments and the contents of its string literals
+    replaced by spaces, newlines kept, so a match's line is the source's. The
+    one string whose contents stay is `"C"`, the ABI of an `extern` block."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        two = text[i:i + 2]
+        if two == "//":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif two == "/*":
+            end = text.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            out.extend(c if c == "\n" else " " for c in text[i:end])
+            i = end
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"' and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            body = text[i + 1:j]
+            out.append('"')
+            out.extend(body if body == "C" else
+                       (c if c == "\n" else " " for c in body))
+            out.append('"')
+            i = j + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _split_externs(text):
+    """The functions the `extern "C"` blocks of blanked `text` declare, as
+    (name, position)."""
+    found = []
+    for block in _SPLIT_EXTERN.finditer(text):
+        depth = 1
+        end = block.end()
+        while end < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            end += 1
+        for func in _SPLIT_FUNC.finditer(text, block.end(), end):
+            found.append((func.group(1), func.start(1)))
+    return found
+
+
+_SPLIT_UNSAFE = re.compile(r"\bunsafe\b")
+
+
+def _split_saw_findings(trees, defined):
+    """What the Saw under the `src/` directories `trees` breaks of the split's
+    rules, as (findings, the number of files read), a finding being
+    `path:line: text` with the path relative to the repository.
+
+    A file outside `linux/` must not import `sosposix.linux`, name
+    `LinuxSyscall` or any type beginning `Linux`, or name a `SYS_` or `__NR_`
+    constant; a file of `core/` must not declare a foreign function musl
+    defines (`defined`).
+
+    The Linux front end (`linux/`) and a native export's module reach C
+    memory through `cabi`'s views alone, and the check holds that for a
+    native export's module only when the backend has one, which it does not
+    yet. A function needs `unsafe` when its body or signature names, binds,
+    receives or returns an unsafe-typed value (an `UnsafePointer`, an alias of
+    one, what `Atomic.pointer()` answers) or touches an `unsafe static var`,
+    so a file of `linux/` that holds the keyword `unsafe` anywhere, or spells
+    an unsafe type, is refused; the spelled types are the message's hint.
+    """
+    files = []
+    for tree in trees:
+        for base, _dirs, names in sorted(os.walk(tree)):
+            for name in sorted(names):
+                if name.endswith(".saw"):
+                    path = os.path.join(base, name)
+                    with open(path) as f:
+                        files.append((
+                            path, os.path.relpath(path, tree).split(os.sep)[0],
+                            _split_blank(f.read())))
+    findings = []
+    for path, part, text in files:
+        shown = os.path.relpath(path, REPO_ROOT)
+
+        def say(pos, message):
+            findings.append(
+                f"{shown}:{text.count(chr(10), 0, pos) + 1}: {message}")
+
+        offset = 0
+        for line in text.splitlines(keepends=True):
+            if part != "linux":
+                if _SPLIT_IMPORT.match(line):
+                    say(offset, "imports sosposix.linux, which only "
+                                "src/linux/ may")
+                for m in _SPLIT_LINUX_NAME.finditer(line):
+                    say(offset + m.start(),
+                        f"names {m.group()}, a Linux name outside "
+                        "src/linux/")
+                for m in _SPLIT_NUMBER.finditer(line):
+                    say(offset + m.start(),
+                        f"names {m.group()}, a Linux number outside "
+                        "src/linux/")
+            else:
+                for m in _SPLIT_RAW_MEMORY.finditer(line):
+                    say(offset + m.start(),
+                        f"makes {m.group()}: C memory is reached through "
+                        "cabi's views alone")
+                for m in _SPLIT_UNSAFE.finditer(line):
+                    say(offset + m.start(),
+                        "holds `unsafe`: a raw pointer or an unsafe static "
+                        "(UnsafePointer and the like) is no part of src/"
+                        "linux/, which reaches C memory through cabi's "
+                        "views alone")
+            offset += len(line)
+        if part == "core":
+            for func, pos in _split_externs(text):
+                if func in defined:
+                    say(pos, f"declares the foreign function {func}, "
+                             "which musl defines")
+    return findings, len(files)
+
+
+def _llvm_tool(name, clang):
+    """The LLVM tool `name`: beside `clang`, on PATH, or under a Homebrew
+    prefix, in the order `_find_clang` looks."""
+    for cand in (os.path.join(os.path.dirname(clang), name), name,
+                 f"/opt/homebrew/opt/llvm/bin/{name}",
+                 f"/usr/local/opt/llvm/bin/{name}"):
+        path = shutil.which(cand) or (cand if os.path.exists(cand) else None)
+        if path:
+            return path
+    raise ToolError(f"the split check needs {name} (next to clang, on PATH, "
+                    "or in Homebrew's llvm)")
+
+
+def _split_symbols(nm, flags, objects):
+    """The names `nm` (`llvm-nm`) prints for `objects` under `flags`, as a
+    set, from the POSIX format's first column."""
+    names = set()
+    for chunk in range(0, len(objects), 400):
+        out = _run([nm, "-P", "-g", *flags, *objects[chunk:chunk + 400]])
+        for line in out.stdout.splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and not line.endswith(":"):
+                names.add(fields[0])
+    return names
+
+
+def _split_sawc_clang():
+    """The clang `sawc tools` names, which builds the glue as Blade does."""
+    for line in _run(tc().sawc() + ["tools"]).stdout.splitlines():
+        words = line.split(None, 1)
+        if len(words) == 2 and words[0] == "clang":
+            return words[1].strip()
+    raise ToolError("`sawc tools` names no clang")
+
+
+def _split_glue_object(source, out, clang):
+    """Compile the glue file `source` to the object `out` with the backend's
+    C flags and include directories (`posix/rt/Saw.toml`)."""
+    with open(os.path.join(POSIX_RT_DIR, "Saw.toml"), "rb") as f:
+        native = tomllib.load(f)["native"]["aarch64-unknown-none-elf"]
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    _run([clang, "--target=aarch64-unknown-none-elf", "-ffreestanding",
+          "-fno-builtin", "-O2", *native["c-flags"],
+          *(f"-I{os.path.join(POSIX_RT_DIR, d)}"
+            for d in native["include-dirs"]),
+          "-c", source, "-o", out])
+    return out
+
+
+def _split_glue_findings(objects, defined, nm):
+    """What the C glue's objects (`objects`, by file name without `.c`) break:
+    the symbols `core`'s and `support`'s leave undefined include none that
+    musl defines, and `cabi`'s leave exactly `__errno_location`. A name with
+    no object is not checked."""
+    findings = []
+    for name in ("core", "support"):
+        if objects.get(name) is None:
+            continue
+        shown = os.path.relpath(objects[name], REPO_ROOT)
+        for sym in sorted(_split_symbols(nm, ["-u"], [objects[name]])
+                          & defined):
+            findings.append(f"{shown}: undefined symbol {sym}, which musl "
+                            f"defines: glue/{name}.c names no musl symbol")
+    if objects.get("cabi") is not None:
+        shown = os.path.relpath(objects["cabi"], REPO_ROOT)
+        left = _split_symbols(nm, ["-u"], [objects["cabi"]])
+        for sym in sorted(left - {"__errno_location"}):
+            findings.append(f"{shown}: undefined symbol {sym}: the C "
+                            "boundary names __errno_location and no other")
+        if "__errno_location" not in left:
+            findings.append(f"{shown}: undefined symbol __errno_location is "
+                            "missing: the C boundary's one musl symbol")
+    return findings
+
+
+_GLUE_FILES = ("core", "cabi", "support")
+
+
+def _check_posix_split(native, fixture=None, scratch=None, floor=False):
+    """Hold what a check can of the backend's split: only `sosposix.linux`
+    names Linux numbers and layouts, the core names no musl symbol, and the
+    Linux front end and a native export's module reach C memory through
+    `cabi`'s views (the module part is held once the backend has such a
+    module; `_split_saw_findings` says what the net over raw pointers is).
+
+    `native` is the `native/` directory of the build of `posix_start`'s image,
+    holding musl's objects (`musl/`) and the backend's (`sosposix/`); the
+    names musl defines are read from the first with `llvm-nm`. With no
+    `fixture` the check reads the backend (the Saw under `posix/rt/src/` and
+    `posix/port/src/`, and the objects of `glue/core.c`, `glue/cabi.c` and
+    `glue/support.c` in `native`). `glue/support.c` is held like `core.c`: it
+    is the runtime's C, which names no musl function. With a `fixture`, a
+    directory of `posix/tests/split-check/`, it reads that tree as it reads
+    the backend: its `src/` as the Saw, and the C of its `glue/` compiled to
+    objects under `scratch` with the clang `sawc tools` names.
+
+    On the backend, and on a fixture when `floor` is set, `src/core/` and
+    `src/linux/` must each hold a Saw file, or a renamed or emptied directory
+    would leave its rules reading nothing: a ToolError names the directory.
+    Answers the findings, each naming a file and a line or a symbol, and a
+    line that says how many Saw files and glue objects were read.
+    """
+    clang = _split_sawc_clang()
+    nm = _llvm_tool("llvm-nm", clang)
+    musl = sorted(glob.glob(os.path.join(native, "musl", "*.o")))
+    if not musl:
+        raise ToolError(f"the split check found no musl objects in {native}")
+    defined = _split_symbols(nm, ["--defined-only"], musl)
+    objects = {}
+    if fixture is None:
+        trees = POSIX_SPLIT_TREES
+        for name in _GLUE_FILES:
+            found = glob.glob(os.path.join(native, "sosposix", f"*-{name}.o"))
+            if len(found) != 1:
+                raise ToolError(f"the split check found {len(found)} "
+                                f"objects of glue/{name}.c in {native}")
+            objects[name] = found[0]
+    else:
+        trees = [os.path.join(fixture, "src")]
+        for name in _GLUE_FILES:
+            source = os.path.join(fixture, "glue", f"{name}.c")
+            objects[name] = (_split_glue_object(
+                source, os.path.join(scratch, f"{name}.o"), clang)
+                if os.path.exists(source) else None)
+    for tree in trees:
+        if not os.path.isdir(tree):
+            if fixture is None:
+                raise ToolError(f"the split check found no directory {tree}")
+    if fixture is None or floor:
+        for part in ("core", "linux"):
+            directory = os.path.join(trees[0], part)
+            if not glob.glob(os.path.join(directory, "**", "*.saw"),
+                             recursive=True):
+                raise ToolError(f"the split check found no Saw file under "
+                                f"{os.path.relpath(directory, REPO_ROOT)}")
+    findings, files = _split_saw_findings(
+        [t for t in trees if os.path.isdir(t)], defined)
+    findings += _split_glue_findings(objects, defined, nm)
+    read = sum(1 for o in objects.values() if o is not None)
+    return findings, f"{files} Saw files, {read} glue objects"
+
+
+def _run_split_case(case, arch):
+    """A `split_check` case: the check on the backend (green), or on the
+    fixture `split_fixture` (red, as it must be, with every part of
+    `expect_text` in one finding, or in the refusal of a `split_floor`
+    fixture). Answers what a case answers."""
+    name = case["name"]
+    image = case["_child_images"][arch["name"]][0]
+    native = os.path.join(os.path.splitext(image)[0], "native")
+    fixture = case.get("split_fixture")
+    parts = case.get("expect_text", [])
+    try:
+        findings, read = _check_posix_split(
+            native,
+            None if fixture is None else os.path.join(POSIX_SPLIT_DIR,
+                                                      fixture),
+            os.path.join(REPO_ROOT, ".build", "split-check", name),
+            floor=bool(case.get("split_floor")))
+    except ToolError as e:
+        if case.get("split_floor") and all(p in str(e) for p in parts):
+            return True, f"{CHECK} {name}  (refused, as it must be)", []
+        return (False, f"{CROSS} {name}  (the split check did not run)",
+                [f"    {line}" for line in str(e).splitlines()])
+    if case.get("split_floor"):
+        return (False, f"{CROSS} {name}  (the check read a tree with no "
+                       "linux/ and did not refuse it)", [])
+    if fixture is None:
+        if findings:
+            return (False, f"{CROSS} {name}  (the split is broken)",
+                    [f"    {line}" for line in findings])
+        return True, f"{CHECK} {name}  ({read})", []
+    if not any(all(part in line for part in parts) for line in findings):
+        return (False, f"{CROSS} {name}  (the check did not refuse the "
+                       f"fixture with {parts!r})",
+                [f"    {line}" for line in findings])
+    return True, f"{CHECK} {name}  (refused, as it must be)", []
+
+
 def _run_sosimage(builder, args, env=None):
     """Run the image builder; return what it printed.
 
@@ -30178,6 +30550,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         wrong = _builder_said_wrong(case)
         if wrong:
             return (False, f"{CROSS} {name}  ({wrong})", [])
+        if case.get("split_check"):
+            return _run_split_case(case, arch)
         if not boots(case):
             # Linked and checked; the headline is None, which the report
             # counts and does not print.
