@@ -547,8 +547,8 @@ func system_op_decoded(op: SystemOp, obj: &SystemObject, arg0: UInt, arg1: UInt,
         },
         // Phase one of the two-phase lifecycle. It is asked of the System
         // object because a process is a machine-wide resource (`ProcessSelf` is
-        // the precedent). `arg0` and `arg1` are Memory handles; they spend no
-        // `MemoryRight` of their own (see `memory_arg`).
+        // the precedent). `arg0` and `arg1` are Memory handles, the image and
+        // the destination, held to `Map` and `MapWrite` (`process_create`).
         case ProcessCreate -> {
             if not obj.allows(SystemRight.ProcessCreate) {
                 fault_process(p, FaultReason.AccessDenied)
@@ -1406,17 +1406,16 @@ func process_quota_peak(p: ProcessIndex, target: ProcessIndex, raw: UInt) unsafe
 /// so it is a fault and not a `BadImage` status. The line is between the handle
 /// (authority, caller-checkable) and the bytes (data, reported).
 ///
-/// No `MemoryRight` is spent. The authority to create a process is
-/// `SystemRight.ProcessCreate` on the caller's System handle, already checked;
-/// these handles are the operation's arguments. Ops that do ask what a holder
-/// may do with a region (`Map`) go through `MemoryObject.allows`.
-func memory_arg(p: ProcessIndex, handle: UInt) -> MemoryIndex {
+/// No `MemoryRight` is spent here: the caller of `process_create` asks the
+/// returned object what its handle allows. The authority to create a process
+/// is `SystemRight.ProcessCreate` on the caller's System handle, already
+/// checked.
+func memory_arg(p: ProcessIndex, handle: UInt) -> MemoryObject {
     let entry = lookup_handle(p, handle)
     match entry.obj_type {
         case Memory -> {
-            let mem = MemoryObject(handle: MemoryHandle(handle),
-                                   rights: entry.rights, slot: entry.target)
-            MemoryIndex(mem.slot)
+            MemoryObject(handle: MemoryHandle(handle),
+                         rights: entry.rights, slot: entry.target)
         },
         case Unbound -> fault_process(p, FaultReason.BadHandle),
         case _ -> fault_process(p, FaultReason.BadHandle),
@@ -1620,9 +1619,13 @@ func region_wraps(base: UInt, len: UInt) -> Bool {
 ///   - Device windows are refused (`allow_device: false`). See `check_segment`.
 ///   - The two regions must be disjoint, which also refuses the same Memory
 ///     passed twice. Overlap across separate creates is deliberately not
-///     policed: regions are capabilities, and a root double-spending what it
-///     holds corrupts only what it holds. The quota rows count objects, not
-///     bytes.
+///     policed, and so is the destination's state (mapped, pinned or named by
+///     other handles): the create writes only what the destination handle's
+///     `MapWrite` already lets its caller write by mapping it. The quota rows
+///     count objects, not bytes.
+///   - The image handle must carry `Map` and the destination handle
+///     `MapWrite`, else the `AccessDenied` fault, decided after the three
+///     handle words resolve and before anything else.
 ///   - The destination must be memory the board can give a process
 ///     (`hal.map_source_ok`), so a region over flash is an image and never a
 ///     destination.
@@ -1631,8 +1634,10 @@ func region_wraps(base: UInt, len: UInt) -> Bool {
 ///     translating profile's window is refused rather than met at placement.
 func process_create(p: ProcessIndex, image_handle: UInt, memory_handle: UInt,
                     ceiling_handle: UInt) -> SyscallResult {
-    let img = memory_arg(p, image_handle)
-    let dst = memory_arg(p, memory_handle)
+    let img_obj = memory_arg(p, image_handle)
+    let dst_obj = memory_arg(p, memory_handle)
+    let img = MemoryIndex(img_obj.slot)
+    let dst = MemoryIndex(dst_obj.slot)
     // The ceiling source, if any: a Process handle of any rights. With none the
     // creator stands in, and intersecting its ceilings with themselves changes
     // nothing. A `Gone` source has no ceilings to intersect, so it answers
@@ -1640,6 +1645,16 @@ func process_create(p: ProcessIndex, image_handle: UInt, memory_handle: UInt,
     var source = p
     if ceiling_handle != NO_HANDLE {
         source = process_arg(p, ceiling_handle)
+    }
+    // The create reads the image and writes the destination, so the handles
+    // must say the caller may: `Map` on the image, `MapWrite` on the
+    // destination. Placing segments in place is the create's own authority
+    // and asks nothing more of the image's handle.
+    if not img_obj.allows(MemoryRight.Map) {
+        fault_process(p, FaultReason.AccessDenied)
+    }
+    if not dst_obj.allows(MemoryRight.MapWrite) {
+        fault_process(p, FaultReason.AccessDenied)
     }
     if not has_body(source) {
         return op_status(SosStatus.Revoked)

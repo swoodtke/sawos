@@ -786,6 +786,10 @@ GONE_RECLAIM_TEARDOWN_PKG = os.path.join(TESTS_DIR, "gone-reclaim-teardown")
 UNSTARTED_RELEASED_PKG = os.path.join(TESTS_DIR, "unstarted-released")
 UNSTARTED_LAUNCHER_PKG = os.path.join(TESTS_DIR, "unstarted-launcher")
 CHILD_LAUNCHER_PKG = os.path.join(TESTS_DIR, "child-launcher")
+# `ProcessCreate` is held to its handles' rights: `create-rights` runs
+# `child-create-rights`, a launcher, with handles that cannot be used.
+CREATE_RIGHTS_PKG = os.path.join(TESTS_DIR, "create-rights")
+CHILD_CREATE_RIGHTS_PKG = os.path.join(TESTS_DIR, "child-create-rights")
 # A process is a record and a body. `process-records` holds dead children until
 # the record table refuses and then gives them back; `process-records-donate`
 # moves that wall by donation; the two husk packages map into a child that dies
@@ -3787,6 +3791,69 @@ _STACK_GUARD_OUT = [
     "SOS lifecycle: root survived child status=131089",
     "SOS lifecycle: done",
 ]
+
+
+def _create_rights_cases():
+    """`create_rights` and its two red cases, each taking one of
+    `process_create`'s rights checks out of the kernel: `_mutant_destination`
+    (a create through a destination that cannot be written answers, and
+    destroys root's pattern) and `_mutant_image` (one through an image that
+    cannot be read)."""
+    clean = (
+        {
+            # `ProcessCreate` reads the image and writes the destination only
+            # through handles that may: `Map` on the image and `MapWrite` on the
+            # destination, else the `AccessDenied` fault (Faulted, 2 << 16, plus
+            # the reason, 3), decided before anything is validated. Root runs a
+            # launcher (`child-create-rights`) three times: with a destination
+            # without `MapWrite`, an image without `Map`, and, the third, a
+            # destination that is a handle with `Transfer` alone onto a region
+            # root has mapped writable and filled with a pattern. Root reads the
+            # pattern back after the third and it is as written.
+            "name": "create_rights",
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "root_pkg": CREATE_RIGHTS_PKG,
+            "children": [CHILD_CREATE_RIGHTS_PKG, CHILD_FAULT_PKG],
+            "expect_out": ["{banner}",
+                           "SOS createrights: creating",
+                           "SOS: process fault: access denied process={one}",
+                           "SOS: process teardown handles={four} threads={one} "
+                           "events={zero} waiters={zero} interrupts={zero} "
+                           "timers={zero} process={one}",
+                           "SOS createrights: trial 1 launcher=131075",
+                           "SOS createrights: creating",
+                           "SOS: process fault: access denied process={one}",
+                           "SOS: process teardown handles={four} threads={one} "
+                           "events={zero} waiters={zero} interrupts={zero} "
+                           "timers={zero} process={one}",
+                           "SOS createrights: trial 2 launcher=131075",
+                           "SOS createrights: creating",
+                           "SOS: process fault: access denied process={one}",
+                           "SOS: process teardown handles={four} threads={one} "
+                           "events={zero} waiters={zero} interrupts={zero} "
+                           "timers={zero} process={one}",
+                           "SOS createrights: trial 3 launcher=131075",
+                           "SOS createrights: pattern intact=true",
+                           "SOS createrights: done"],
+            "expect_clean_exit": True,
+        }
+    )
+
+    def mutant(suffix, check, red_by):
+        return dict(clean, name=f"create_rights_mutant_{suffix}",
+                    mutate=[("dispatch.saw",
+                             f"    if not {check} {{\n"
+                             "        fault_process(p, FaultReason.AccessDenied)\n"
+                             "    }\n", "")],
+                    expect_red=True, red_by=[red_by])
+
+    return [
+        clean,
+        mutant("destination", "dst_obj.allows(MemoryRight.MapWrite)",
+               "SOS createrights: trial 1 launcher=131075"),
+        mutant("image", "img_obj.allows(MemoryRight.Map)",
+               "SOS createrights: trial 2 launcher=131075"),
+    ]
 
 
 def _stack_guard_mutants():
@@ -11015,6 +11082,7 @@ TEST_CASES = [
                        "SOS unstartedl: done"],
         "expect_clean_exit": True,
     },
+    *_create_rights_cases(),
     {
         # Dead processes hold records, not bodies. Root runs `child-fault` to
         # its death again and again, keeping every handle, until a create is

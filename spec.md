@@ -2176,6 +2176,27 @@ dead process has to keep is small and what a live one needs is not.
   freed at the teardown (§2.10), which clears that link and frees the handle
   blocks with it, so a `Gone` process holds a record and no body.
 
+- **`ProcessCreate`'s answers, in the order they are decided**, after §5.7's
+  dispatch order (a System word that names nothing is the `BadHandle` fault,
+  and a handle without `SystemRight.ProcessCreate` is `AccessDenied`):
+  1. An image, a destination or a ceiling source word that names nothing, or
+     names a kind other than the one asked for, is the `BadHandle` fault.
+  2. An image handle without `MemoryRight.Map` and a destination handle
+     without `MemoryRight.MapWrite` are the `AccessDenied` fault, the image
+     first. The create reads the one and writes the other, so it asks what a
+     holder of the handle may do. Executing the image's segments in place
+     stays the create's own authority and asks no `MapExecute` (§2.5).
+  3. A ceiling source that is `Gone` answers `Revoked`, with nothing created.
+  4. A refused region or image answers `BadImage`, nothing written (§5.6).
+  5. A full record or body table answers `NoResource`, and a caller at its
+     handle budget answers `QuotaExceeded` (§2.9).
+
+  The destination's state is not asked. A holder of `MapWrite` on it can map
+  it and write every byte of it, so a create through the handle writes
+  nothing its caller could not already write, whether the bytes are mapped
+  elsewhere, pinned or named by other handles; overlap across separate
+  creates is likewise not policed.
+
 `ProcessCreate` takes one record and one body, and either table full answers
 `NoResource`, a status with no quota asked first (§2.9); a create that finds one
 and not the other takes neither. A destination whose rows the profile cannot

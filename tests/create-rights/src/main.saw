@@ -1,0 +1,167 @@
+// `ProcessCreate` reads its image and writes its destination only through
+// handles that may (spec §2.7).
+//
+// Root runs `child-create-rights`, a launcher, three times and hands it a
+// different pair of handles each time. The launcher's create ends it with the
+// `AccessDenied` fault, and root reads its status word, the Faulted kind
+// (2 << 16) and the reason (3):
+//
+//   trial 1   a destination without `MapWrite`, image whole       131075
+//   trial 2   an image without `Map`, destination whole           131075
+//   trial 3   a destination that is root's own region, mapped
+//             writable and filled with a pattern, as a handle with
+//             `Transfer` alone; root reads the pattern after      131075
+//
+// The third is the confused deputy: the launcher holds a name for bytes it
+// has no right to write, and a create through it would have written them.
+// Root reads the pattern back through its own mapping and it is as it left it.
+
+import sos.{System, Process, Memory, MapAccess, MemoryRight, SosStatus,
+            SystemRight}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// Root's config: the tag the launcher's System travels under, and the key
+/// root watches its death under.
+static TAG_BOOT: UInt = 7
+static TAG_IMAGE: UInt = 31
+static TAG_RAM: UInt = 32
+static KEY_LAUNCHER: UInt = 62
+
+/// What the launcher may ask its System object for.
+static LAUNCHER_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                                  | SystemRight.ProcessCreate
+                                  | SystemRight.Transfer)
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// The rights a handle in each trial keeps: `Transfer` so it can be given.
+static NO_WRITE: UInt32 = MemoryRight.Transfer | MemoryRight.Map
+static NO_READ: UInt32 = MemoryRight.Transfer | MemoryRight.MapWrite
+static ALL: UInt32 = 0xFFFF_FFFF
+static ONLY_TRANSFER: UInt32 = MemoryRight.Transfer
+
+/// The words of the pattern root writes and reads back.
+static WORDS: UInt = 64
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.BadImage
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS createrights: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+
+    try run(&system, &proc) catch {
+        print("SOS createrights: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS createrights: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) unsafe -> Result<Void, SosStatus> {
+    // Rows: the launcher's image and the target's, then the RAM of each.
+    var l_image_rec = try proc.boot_handle_next()
+    var t_image_rec = try proc.boot_handle_next()
+    var l_ram_rec = try proc.boot_handle_next()
+    var t_ram_rec = try proc.boot_handle_next()
+    guard let l_image = l_image_rec.take_memory() else { return BUG }
+    guard let t_image = t_image_rec.take_memory() else { return BUG }
+    guard let l_ram = l_ram_rec.take_memory() else { return BUG }
+    guard let t_ram = t_ram_rec.take_memory() else { return BUG }
+
+    // Root's own mapping of the target's RAM, filled before any trial.
+    let mapping = try proc.map(memory: &t_ram, access: RW)
+    let base = try mapping.base()
+    fill(base)
+
+    let one = try trial(&system, &proc, &l_image, &l_ram, &t_image, ALL, &t_ram,
+                        NO_WRITE)
+    print("SOS createrights: trial 1 launcher={}\n", one)
+    let two = try trial(&system, &proc, &l_image, &l_ram, &t_image, NO_READ,
+                        &t_ram, ALL)
+    print("SOS createrights: trial 2 launcher={}\n", two)
+    let three = try trial(&system, &proc, &l_image, &l_ram, &t_image, ALL,
+                          &t_ram, ONLY_TRANSFER)
+    print("SOS createrights: trial 3 launcher={}\n", three)
+    let held = check(base)
+    print("SOS createrights: pattern intact={}\n", held)
+    return
+}
+
+/// One launcher: given `image_rights` of `t_image` and `ram_rights` of `t_ram`
+/// as its image and destination. Answers its §8 status word after its death.
+func trial(system: &System, proc: &Process, l_image: &Memory, l_ram: &Memory,
+           t_image: &Memory, image_rights: UInt32, t_ram: &Memory,
+           ram_rights: UInt32) -> Result<UInt, SosStatus> {
+    let launcher = try system.process_create(image: &l_image, memory: &l_ram)
+    let for_launcher = try system.mint(rights: LAUNCHER_SYSTEM)
+    try launcher.give(system: move for_launcher, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let gift_image = try t_image.mint(rights: image_rights)
+    try launcher.give(memory: move gift_image, tag: TAG_IMAGE) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let gift_ram = try t_ram.mint(rights: ram_rights)
+    try launcher.give(memory: move gift_ram, tag: TAG_RAM) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &launcher, key: KEY_LAUNCHER)
+    try launcher.start(boot_tag: TAG_BOOT)
+
+    let woke = try waiter.wait()
+    if woke.key != KEY_LAUNCHER {
+        return BUG
+    }
+    var status: UInt = 0
+    match woke.what {
+        case Process(word) -> { status = word },
+        case _ -> { return BUG },
+    }
+    try waiter.remove(KEY_LAUNCHER)
+    return status
+}
+
+/// The word `i` of the pattern.
+func pattern(i: UInt) -> UInt {
+    0xC0DE_0000 + i * 7
+}
+
+/// Write the pattern at `base`.
+func fill(base: UInt) unsafe {
+    var i: UInt = 0
+    while i < WORDS {
+        UnsafeMemory<UInt, Normal>(base + i * 8).write(pattern(i))
+        i = i + 1
+    }
+}
+
+/// Whether the pattern at `base` is as it was written.
+func check(base: UInt) unsafe -> Bool {
+    var i: UInt = 0
+    while i < WORDS {
+        let word = UnsafeMemory<UInt, Normal>(base + i * 8).read()
+        if word != pattern(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
