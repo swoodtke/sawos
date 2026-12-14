@@ -2017,9 +2017,9 @@ parent, group, children and spawn right. What crosses the exec, and how
   exec `SpawnGo`, `procd` creates the new process, kills the caller's kernel
   process with `ProcessOp.Kill` (it holds the handle), drops the caller's
   `procproto` outlet and signal-pipe inlet, attaches the new process to its
-  Waiter and then starts it, and answers nothing. Two kernel processes never stand behind one pid at once,
-  and a caller that wrote its own requests and kept running is ended all the
-  same; requests it had staged after `SpawnGo` are dropped with its
+  Waiter and then starts it, and answers nothing. Two kernel processes never
+  stand behind one pid at once, and a caller that wrote its own requests and
+  kept running is ended all the same; requests it had staged after `SpawnGo` are dropped with its
   connection. That death is not reported: no `SIGCHLD`, no `Wait` answer,
   and, in pid 1, not pid 1's end.
 
