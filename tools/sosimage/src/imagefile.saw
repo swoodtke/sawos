@@ -169,6 +169,9 @@ public struct ImageFile {
     /// The console, as PROCESS.RECORD; none when the image names none.
     console: String?
     console_at: TomlPosition
+    /// The spawner, a process's name; none when the image names none.
+    spawner: String?
+    spawner_at: TomlPosition
     /// `[image] arena`: the built-in heap of a process whose declaration
     /// states none.
     arena: UInt64?
@@ -310,6 +313,8 @@ extension ImageFile {
         var tick = false
         var console: String? = None
         var console_at = root.defined_at()
+        var spawner: String? = None
+        var spawner_at = root.defined_at()
         var arena: UInt64? = None
         var heap_ram = ""
         var stock_keys = Vector<TomlPosition>()
@@ -329,6 +334,10 @@ extension ImageFile {
             if i.contains("console") {
                 console = try text(&i, "console", file)
                 console_at = where_is(&i, "console")
+            }
+            if i.contains("spawner") {
+                spawner = try text(&i, "spawner", file)
+                spawner_at = where_is(&i, "spawner")
             }
             arena = try optional_size(&i, "arena", board.word, file, "[image]")
             if i.contains("arena") {
@@ -371,6 +380,10 @@ extension ImageFile {
         if console != None && not stock {
             return refused(file, console_at,
                            "`console` in [image] is the stock root's: a hand-written root gives its own records, and its description says what it gives")
+        }
+        if spawner != None && not stock {
+            return refused(file, spawner_at,
+                           "`spawner` in [image] is the stock root's: a hand-written root gives its own System handles, and its description says what it gives")
         }
         if stock_keys.len() > 0 && not stock {
             return refused(file, stock_keys.get(0)!,
@@ -584,7 +597,8 @@ extension ImageFile {
         }
 
         return ImageFile(file: file, name: name, board: board_name, tick: tick,
-                         console: console, console_at: console_at, arena: arena,
+                         console: console, console_at: console_at,
+                         spawner: spawner, spawner_at: spawner_at, arena: arena,
                          heap_ram: heap_ram, has_limits: has_limits, limits: move limits,
                          keys: move keys,
                          stock: stock,
@@ -625,7 +639,7 @@ public func image_description_keys() -> Vector<String> {
 
 /// The keys of `[image]`.
 public func image_table_keys() -> Vector<String> {
-    ["name", "board", "tick", "console", "arena", "heap-ram"]
+    ["name", "board", "tick", "console", "spawner", "arena", "heap-ram"]
 }
 
 /// The keys of `[root]`.
@@ -1070,6 +1084,7 @@ public func bind(image: &ImageFile, board: &Board, decls: &Vector<Declaration>,
         try console_serve(&image, &decls, target)
     }
     try console_right(&image, &decls)
+    try process_create_right(&image, &decls)
     try bind_archive(&image, &decls)
     let mount_points = try bind_mounts(&image, &decls)
 
@@ -1524,6 +1539,36 @@ func console_right(image: &ImageFile, decls: &Vector<Declaration>) -> Result<Voi
                 return refused(d.file, at, "the process {p.name}'s `system` record names `console`, which the stock root gives only to the process serving the image's console, and the image {image.name} names no console")
             }
             return refused(d.file, at, "the process {p.name}'s `system` record names `console`, which the stock root gives only to the process serving the image's console, {server}")
+        }
+    }
+    return
+}
+
+/// Refuses an image's `spawner` that names no process of the image, and a
+/// declaration of a stock-root image's processes (`decls`, in order) whose
+/// `system` record names `process-create` when its process is not the
+/// image's spawner: the stock root gives the right to that process alone, so
+/// an image that names no spawner gives it to none.
+func process_create_right(image: &ImageFile, decls: &Vector<Declaration>) -> Result<Void, BuildError> {
+    let spawner = image.spawner ?? ""
+    if let target = image.spawner {
+        if find_process(&image, target) == None {
+            return refused(image.file, image.spawner_at, "`spawner` in [image] is `{target}`, which names no process of this image: there is no `{target}`")
+        }
+    }
+    var i = 0
+    while i < image.processes.len() {
+        let p = image.processes.get(i)!
+        i = i + 1
+        borrow let d = decls[i - 1] {
+            if not d.names_process_create() || (image.spawner != None && p.name.equals(spawner)) {
+                continue
+            }
+            let at = d.system_record().at
+            if image.spawner == None {
+                return refused(d.file, at, "the process {p.name}'s `system` record names `process-create`, which the stock root gives only to the image's spawner, and the image {image.name} names no spawner")
+            }
+            return refused(d.file, at, "the process {p.name}'s `system` record names `process-create`, which the stock root gives only to the image's spawner, {spawner}")
         }
     }
     return

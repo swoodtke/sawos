@@ -119,8 +119,9 @@ The one record of the System handle. Its tag is the start tag.
   `process-self`, `clock-get`, `transfer`, `random`), or in an image that
   names a console the four without `debug`. The rights the process's System
   handle keeps, and exactly those: an empty list gives none. The `console`
-  right is the console driver's alone. Set it to give a process fewer rights
-  than its image's default.
+  right is the console driver's alone, and the `process-create` right, the
+  right to make processes, is the image's spawner's alone (`[image] spawner`).
+  Set it to give a process fewer rights than its image's default.
 
 ### `[[boot]] window`
 
@@ -396,7 +397,7 @@ product's root. With `package = "stock"` the root is the stock root, which
 launches the image's processes as the plan the builder writes says; any other
 package is a hand-written root, whose processes give only `name` and
 `package`, and which alone has `[rows]`. Only the stock root has `[system]`,
-`[[setup]]`, `console`, `arena` and `heap-ram`.
+`[[setup]]`, `console`, `spawner`, `arena` and `heap-ram`.
 
 ### `(top level)`
 
@@ -433,6 +434,12 @@ package is a hand-written root, whose processes give only `name` and
   serving it is given an inlet of that connection under
   `bootplan.CONSOLE_TAG`, so a program written with `main` prints through it,
   and its process alone may name the `console` System right.
+- `spawner` -- process name, optional, stock root only. The process the stock
+  root gives the `process-create` System right, which a declaration names in
+  its `system` record's `rights`. The right is that process's alone: a
+  declaration of any other process that names it is refused, as in an image
+  that names no spawner, and a `spawner` that names no process of the image
+  is refused. An image's `[system] rights` cannot name it.
 - `arena` -- size, optional, stock root only. The built-in heap of each
   process whose declaration states no `arena`. Set it when most of the
   image's processes need more than 4 KiB.

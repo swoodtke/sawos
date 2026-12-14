@@ -196,8 +196,75 @@ func console_right() {
     expect(rights_of(&masked, 1), "", "the grant withholds it from a client")
     // An image's default rights cannot name it.
     expect(read_refusal(with_system(join(&image_lines()), "rights = [\"console\"]\n")),
-           "i.toml: line 10, column 11: `rights` in [system] names `console`, which an image may not name: an image's default keeps at most `debug`, `process-self`, `clock-get`, `transfer` and `random`; `console` is named only by the declaration of the image's console, and any other System right is its launcher's to give",
+           "i.toml: line 10, column 11: `rights` in [system] names `console`, which an image may not name: an image's default keeps at most `debug`, `process-self`, `clock-get`, `transfer` and `random`; `console` and `process-create` are named only by the declarations of the image's console and its spawner, and any other System right is its launcher's to give",
            "the image's default")
+}
+
+// `beat` asking for the right to make processes, as an image's spawner does.
+func spawning() -> Declaration {
+    decl(["format = 1", "arena = 0x1000",
+          "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+          "rights = [\"process-self\", \"process-create\"]",
+          "[quota]", "handles = 2"],
+         "beat/process.toml")
+}
+
+// The right to make processes (`process-create`): a declaration may name it,
+// the plan gives it to the image's spawner alone, and the builder refuses it
+// elsewhere, a spawner the image has no process of, and the key in a
+// hand-written root.
+func process_create_right() {
+    assert(spawning().names_process_create(), "the spawner names it")
+    assert(not beat().names_process_create(), "beat names none")
+    let named = with_line(6, "console = \"console.uart\"\nspawner = \"beat\"")
+    var d = decls()
+    d[3] = spawning()
+    expect(bind_refusal_with(named, &d), "", "the spawner names it")
+    let plan = planned_with(named, &d)
+    expect(rights_of(&plan, 3), "process-self | process-create", "the plan gives it")
+    let module = plan_module(&plan, "boxed").join("\n")
+    assert(module.contains("    try! rights.push(RightName.ProcessCreate)"), "the module names it")
+
+    // Refused in a process that is not the spawner, and in an image that
+    // names none.
+    var other = decls()
+    other[3] = spawning()
+    expect(bind_refusal_with(join(&image_lines()), &other),
+           "beat/process.toml: line 3, column 3: the process beat's `system` record names `process-create`, which the stock root gives only to the image's spawner, and the image boxed names no spawner",
+           "no spawner")
+    expect(bind_refusal_with(with_line(6, "console = \"console.uart\"\nspawner = \"hello\""), &other),
+           "beat/process.toml: line 3, column 3: the process beat's `system` record names `process-create`, which the stock root gives only to the image's spawner, hello",
+           "another process the spawner")
+
+    // A spawner the image has no process of.
+    expect(bind_refusal_with(with_line(6, "console = \"console.uart\"\nspawner = \"ghost\""), &d),
+           "i.toml: line 7, column 1: `spawner` in [image] is `ghost`, which names no process of this image: there is no `ghost`",
+           "a spawner with no process")
+
+    // The grant gives it to the spawner alone, whatever reached the plan: a
+    // declaration naming it, planned against bindings made without it, keeps
+    // the rest.
+    let b = board()
+    let image = try! ImageFile.parse(named, "i.toml", &b, 4)
+    let plain_decls = decls()
+    let bound = try! bind(&image, &b, &plain_decls, 4)
+    var claiming = decls()
+    claiming[3] = spawning()
+    let granted = try! plan_image(&image, &b, &claiming, &bound, 4)
+    expect(rights_of(&granted, 3), "process-self | process-create", "the spawner's grant")
+    var client = decls()
+    client[1] = spawning()
+    let masked = try! plan_image(&image, &b, &client, &bound, 4)
+    expect(rights_of(&masked, 1), "process-self", "the grant withholds it from a client")
+
+    // An image's default rights cannot name it, and a hand-written root has
+    // no spawner.
+    expect(read_refusal(with_system(join(&image_lines()), "rights = [\"process-create\"]\n")),
+           "i.toml: line 10, column 11: `rights` in [system] names `process-create`, which an image may not name: an image's default keeps at most `debug`, `process-self`, `clock-get`, `transfer` and `random`; `console` and `process-create` are named only by the declarations of the image's console and its spawner, and any other System right is its launcher's to give",
+           "the image's default")
+    expect(read_refusal(with_line(6, "spawner = \"beat\"").replace("package = \"stock\"", "package = \"hand\"")),
+           "i.toml: line 6, column 1: `spawner` in [image] is the stock root's: a hand-written root gives its own System handles, and its description says what it gives",
+           "a hand-written root")
 }
 
 // Root's part of an image that names a console: the plan names the console's
@@ -552,5 +619,6 @@ func main() {
     assert(root_arena(&plan, 4) >= root_arena(&same_rights, 4), "root's arena")
 
     console_right()
+    process_create_right()
     console_plan()
 }
