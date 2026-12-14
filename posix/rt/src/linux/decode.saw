@@ -1,21 +1,63 @@
 //! The Linux front end's decoder: musl's one entry into the backend.
 
-import sosposix.cabi.views.{bytes, fd, iovecs}
+import sosposix.cabi.views.{bytes, bytes_mut, fd, iovecs, path}
 import sosposix.core.errno.{Errno}
+import sosposix.core.info.{ClockId, RLimit, TimeSpec, clock_get, clock_set, cpu_count, getegid,
+                           geteuid, getgid, getppid, getpid, getuid, rlimit, set_rlimit,
+                           setregid, setreuid, sysinfo, uname}
 import sosposix.core.io.{write, write_vec}
 import sosposix.core.ops.{exit, thread_id, random_fill}
 import sosposix.core.start.{AUX_BYTES}
+import sosposix.linux.layout.{RLIMIT, SYSINFO, TIMESPEC, TIMEVAL, UTSNAME, write_rlimit,
+                              write_sysinfo, write_timespec, write_timeval, write_utsname}
+import sosposix.linux.numbers.{FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
+                               FUTEX_WAKE_BITSET, clock_of, id_of, resource_of}
 import sosposix.linux.ret.{ret, ret_void, ret_errno}
 import sosposix.linux.syscall.{LinuxSyscall}
 
 /// The system calls the decoder has an arm for. The decoder's test calls each
 /// and holds every other number to `-ENOSYS`, so an arm that is added to the
 /// match and not to this list is red.
-public static ARMS: [LinuxSyscall; 5] = [LinuxSyscall.SetTidAddress,
-                                         LinuxSyscall.Exit,
-                                         LinuxSyscall.ExitGroup,
-                                         LinuxSyscall.Write,
-                                         LinuxSyscall.Writev]
+public static ARMS: [LinuxSyscall; 40] = [LinuxSyscall.SetTidAddress,
+                                          LinuxSyscall.Exit,
+                                          LinuxSyscall.ExitGroup,
+                                          LinuxSyscall.Write,
+                                          LinuxSyscall.Writev,
+                                          LinuxSyscall.Getuid,
+                                          LinuxSyscall.Geteuid,
+                                          LinuxSyscall.Getgid,
+                                          LinuxSyscall.Getegid,
+                                          LinuxSyscall.Setreuid,
+                                          LinuxSyscall.Setregid,
+                                          LinuxSyscall.Getpid,
+                                          LinuxSyscall.Getppid,
+                                          LinuxSyscall.Uname,
+                                          LinuxSyscall.Sysinfo,
+                                          LinuxSyscall.Getrlimit,
+                                          LinuxSyscall.Prlimit64,
+                                          LinuxSyscall.SchedGetaffinity,
+                                          LinuxSyscall.ClockGettime,
+                                          LinuxSyscall.Gettimeofday,
+                                          LinuxSyscall.ClockSettime,
+                                          LinuxSyscall.Symlinkat,
+                                          LinuxSyscall.Readlinkat,
+                                          LinuxSyscall.Mknodat,
+                                          LinuxSyscall.Fgetxattr,
+                                          LinuxSyscall.Fsetxattr,
+                                          LinuxSyscall.Flistxattr,
+                                          LinuxSyscall.InotifyInit1,
+                                          LinuxSyscall.InotifyAddWatch,
+                                          LinuxSyscall.CopyFileRange,
+                                          LinuxSyscall.Sendfile,
+                                          LinuxSyscall.TimerCreate,
+                                          LinuxSyscall.TimerSettime,
+                                          LinuxSyscall.TimerGettime,
+                                          LinuxSyscall.TimerDelete,
+                                          LinuxSyscall.Socket,
+                                          LinuxSyscall.Connect,
+                                          LinuxSyscall.Sendmsg,
+                                          LinuxSyscall.Futex,
+                                          LinuxSyscall.Clone]
 
 /// musl's one entry into the backend: a Linux system call by its number, with
 /// its six argument words. It converts the words, calls one core operation and
@@ -40,8 +82,157 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
             let bufs = try iovecs(b, c) catch { return ret_errno(error) }
             ret(write_vec(fd(a), &bufs))
         },
+        case Getuid -> ret(getuid()),
+        case Geteuid -> ret(geteuid()),
+        case Getgid -> ret(getgid()),
+        case Getegid -> ret(getegid()),
+        case Setreuid -> ret_void(setreuid(id_of(a), id_of(b))),
+        case Setregid -> ret_void(setregid(id_of(a), id_of(b))),
+        case Getpid -> ret(getpid()),
+        case Getppid -> ret(getppid()),
+        case Uname -> {
+            let out = try bytes_mut(a, UTSNAME.size) catch { return ret_errno(error) }
+            let names = try uname() catch { return ret_errno(error) }
+            write_utsname(out, &names)
+            0
+        },
+        case Sysinfo -> {
+            let out = try bytes_mut(a, SYSINFO.size) catch { return ret_errno(error) }
+            let info = try sysinfo() catch { return ret_errno(error) }
+            write_sysinfo(out, &info)
+            0
+        },
+        case Getrlimit -> get_rlimit(a, b),
+        case Prlimit64 -> prlimit(a, b, c, d),
+        case SchedGetaffinity -> affinity(a, b, c),
+        case ClockGettime -> {
+            guard let clock = clock_of(a) else { return ret_errno(Errno.EINVAL) }
+            let out = try bytes_mut(b, TIMESPEC.size) catch { return ret_errno(error) }
+            let now = try clock_get(clock) catch { return ret_errno(error) }
+            write_timespec(out, &now)
+            0
+        },
+        case Gettimeofday -> gettimeofday(a, b),
+        case ClockSettime -> {
+            guard let clock = clock_of(a) else { return ret_errno(Errno.EINVAL) }
+            ret_void(clock_set(clock, TimeSpec(sec: 0, nsec: 0)))
+        },
+        case Symlinkat -> ret_errno(Errno.EPERM),
+        case Readlinkat -> {
+            // The name is read, as every name is, and then no name is a link.
+            let _ = try path(b) catch { return ret_errno(error) }
+            ret_errno(Errno.EINVAL)
+        },
+        case Mknodat -> ret_errno(Errno.EPERM),
+        case Fgetxattr -> ret_errno(Errno.ENOTSUP),
+        case Fsetxattr -> ret_errno(Errno.ENOTSUP),
+        case Flistxattr -> ret_errno(Errno.ENOTSUP),
+        case InotifyInit1 -> ret_errno(Errno.ENOSYS),
+        case InotifyAddWatch -> ret_errno(Errno.ENOSYS),
+        case CopyFileRange -> ret_errno(Errno.ENOSYS),
+        case Sendfile -> ret_errno(Errno.ENOSYS),
+        case TimerCreate -> ret_errno(Errno.ENOSYS),
+        case TimerSettime -> ret_errno(Errno.ENOSYS),
+        case TimerGettime -> ret_errno(Errno.ENOSYS),
+        case TimerDelete -> ret_errno(Errno.ENOSYS),
+        case Socket -> ret_errno(Errno.EAFNOSUPPORT),
+        case Connect -> ret_errno(Errno.EAFNOSUPPORT),
+        case Sendmsg -> ret_errno(Errno.EAFNOSUPPORT),
+        case Futex -> futex(b),
+        case Clone -> ret_errno(Errno.ENOSYS),
         case _ -> ret_errno(Errno.ENOSYS),
     }
+}
+
+/// `getrlimit(resource, rlim)`.
+func get_rlimit(resource: Int, out_at: Int) -> Int {
+    guard let which = resource_of(resource) else { return ret_errno(Errno.EINVAL) }
+    let out = try bytes_mut(out_at, RLIMIT.size) catch { return ret_errno(error) }
+    let limit = try rlimit(which) catch { return ret_errno(error) }
+    write_rlimit(out, &limit)
+    0
+}
+
+/// `prlimit64(pid, resource, new, old)`: the caller's own limits, read into
+/// `old` when it is given. A `new` is the core's refusal to change one.
+func prlimit(who: Int, resource: Int, new_at: Int, old_at: Int) -> Int {
+    guard let which = resource_of(resource) else { return ret_errno(Errno.EINVAL) }
+    if not is_self(who) {
+        return ret_errno(Errno.ESRCH)
+    }
+    let limit = try rlimit(which) catch { return ret_errno(error) }
+    if old_at != 0 {
+        let _ = try bytes_mut(old_at, RLIMIT.size) catch { return ret_errno(error) }
+    }
+    // `old` is copied out only on the way to a success, so the refusal of
+    // `new` comes first.
+    if new_at != 0 {
+        return ret_void(set_rlimit(which, RLimit(cur: 0, max: 0)))
+    }
+    if old_at != 0 {
+        let out = try bytes_mut(old_at, RLIMIT.size) catch { return ret_errno(error) }
+        write_rlimit(out, &limit)
+    }
+    0
+}
+
+/// `gettimeofday(tv, tz)`: the realtime clock into `tv`, and zeros into `tz`,
+/// two 32-bit ints, since the time zone is no longer kept. Either may be null.
+/// Both views are checked and the clock read before either is written.
+func gettimeofday(tv_at: Int, tz_at: Int) -> Int {
+    if tz_at != 0 {
+        let _ = try bytes_mut(tz_at, 8) catch { return ret_errno(error) }
+    }
+    if tv_at != 0 {
+        let out = try bytes_mut(tv_at, TIMEVAL.size) catch { return ret_errno(error) }
+        let now = try clock_get(ClockId.Realtime) catch { return ret_errno(error) }
+        write_timeval(out, &now)
+    }
+    if tz_at != 0 {
+        let zone = try bytes_mut(tz_at, 8) catch { return ret_errno(error) }
+        zone.store(0, 8, 0 as UInt64)
+    }
+    0
+}
+
+/// Whether pid `who` names the caller: 0, or its own.
+func is_self(who: Int) -> Bool {
+    let id = Int32.from(truncating: who) as Int
+    if id == 0 {
+        return true
+    }
+    match getpid() {
+        case Ok(me) -> me == id,
+        case Err(_) -> false,
+    }
+}
+
+/// `sched_getaffinity(pid, size, mask)`: the mask is a word of bits, one for
+/// each processor, and the answer is the bytes written.
+func affinity(who: Int, size: Int, mask_at: Int) -> Int {
+    if not is_self(who) {
+        return ret_errno(Errno.ESRCH)
+    }
+    if size < 8 || size % 8 != 0 {
+        return ret_errno(Errno.EINVAL)
+    }
+    let out = try bytes_mut(mask_at, 8) catch { return ret_errno(error) }
+    let cpus = try cpu_count() catch { return ret_errno(error) }
+    out.store(0, 8, ((1 as UInt64) << (cpus as UInt64)) - 1)
+    8
+}
+
+/// `futex(uaddr, op, ...)` of a process with one thread: nothing is ever
+/// waiting to be woken, and a wait would never end, so it does not begin.
+func futex(op: Int) -> Int {
+    let cmd = (Int32.from(truncating: op) as Int) & FUTEX_CMD_MASK
+    if cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET {
+        return 0
+    }
+    if cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET {
+        return ret_errno(Errno.EAGAIN)
+    }
+    ret_errno(Errno.ENOSYS)
 }
 
 /// Fill `len` bytes at `at` with random bytes, for the auxiliary vector's

@@ -30,7 +30,7 @@
 //! the first constructor of the C runtime's `.init_array`, which has the
 //! runtime to allocate the table they are kept in.
 
-import sos.{System, Process, Pool, Memory, Mapping, MapAccess, QuotaKind, SosStatus, BootSet, BootHandleKind,
+import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, QuotaKind, SosStatus, BootSet, BootHandleKind,
             PipeInlet, PipeOutlet, PipeHandles, PipeAreas, HandleInfo, HandleKind, SystemRight,
             ProcessRight,
             BOOT_SET_STORAGE_WORDS, sos_handle_info}
@@ -83,6 +83,7 @@ struct Kept {
     system: System?
     process: Process?
     pool: Pool?
+    clock: Clock?
     namespace: PipeInlet?
     piped: PipeInlet?
     proc: PipeInlet?
@@ -115,6 +116,30 @@ extension Kept {
         try! self.chunks.push(move memory)
         try! self.maps.push(move mapping)
         base
+    }
+
+    /// The monotonic clock's reading in nanoseconds, -1 when the process has no
+    /// clock or the read is refused.
+    func now_ns(&self) -> Int {
+        if self.clock == None {
+            return -1
+        }
+        match self.clock!.now() {
+            case Ok(ns) -> Int.from(truncating: ns),
+            case Err(_) -> -1,
+        }
+    }
+
+    /// The bytes the user pool could allocate now, -1 when the process has no
+    /// pool or it refuses to say.
+    func pool_bytes(&self) -> Int {
+        if self.pool == None {
+            return -1
+        }
+        match self.pool!.available() {
+            case Ok(found) -> Int.from(truncating: found.total),
+            case Err(_) -> -1,
+        }
     }
 
     /// The call `c` describes, made on fd `fd`'s inlet: its body and lends
@@ -274,7 +299,7 @@ func _start(boot: UInt) unsafe -> Never {
     if STARTED.compare_exchange(0, 1).is_err() {
         panic("sosposix: a thread entered the image entry")
     }
-    var kept = Kept(system: None, process: None, pool: None, namespace: None,
+    var kept = Kept(system: None, process: None, pool: None, clock: None, namespace: None,
                     piped: None, proc: None, signals: None, guard_memory: None,
                     guard_map: None, chunks: Vector<Memory>(), maps: Vector<Mapping>(),
                     inlets: Vector<PipeInlet?>())
@@ -298,6 +323,11 @@ func start(boot: UInt, kept: &var Kept, layout: &var Layout) unsafe {
     }
     if (rights & (SystemRight.ProcessSelf as UInt32)) == 0 {
         panic("sosposix: start-up: the System handle lacks ProcessSelf")
+    }
+    if (rights & (SystemRight.ClockGet as UInt32)) != 0 {
+        kept.clock = try system.clock_get() catch {
+            panic("sosposix: start-up: no clock: {}", error)
+        }
     }
     let process = try system.process_self() catch {
         panic("sosposix: start-up: no process handle: {}", error)
@@ -353,7 +383,8 @@ func start(boot: UInt, kept: &var Kept, layout: &var Layout) unsafe {
     try record_map.unmap() catch {
         panic("sosposix: start-up: the spawn record cannot be unmapped: {}", error)
     }
-    install(Port(exit: port_exit, random: port_random, call: port_call))
+    install(Port(exit: port_exit, random: port_random, call: port_call, now: port_now,
+                 pool_total: port_pool))
 }
 
 /// The part of the start-up that reads the record's bytes: how long a stack
@@ -438,6 +469,19 @@ func port_random(at: UInt, len: UInt) unsafe sync -> Int {
 func port_call(fd: Int, call: UInt) unsafe sync -> Int {
     let kept = view().at as UnsafePointer<Kept>
     kept[0].call_fd(fd, call as UnsafePointer<IoCall>)
+}
+
+/// The core's `now`: the monotonic clock in nanoseconds (`ClockOp.Now`).
+func port_now() unsafe sync -> Int {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].now_ns()
+}
+
+/// The core's `pool_total`: what the user pool could allocate
+/// (`PoolOp.Available`).
+func port_pool() unsafe sync -> Int {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].pool_bytes()
 }
 
 /// The first constructor of the C runtime's `.init_array` (`linux/start.c`

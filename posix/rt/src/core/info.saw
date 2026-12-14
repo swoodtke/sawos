@@ -1,0 +1,246 @@
+//! The core's answers that are fixed, or come from the spawn record, the user
+//! pool and the clock: who the process is, what the system is, its limits and
+//! the time.
+//!
+//! Each is one core operation that answers a typed Saw value; a front end
+//! writes it in its own C layout. The clock and the pool are reached through
+//! the port (`now`, `pool_total`), the ids and times from the state the
+//! start-up filled.
+
+import procproto.{FD_ROOM}
+import sosposix.core.errno.{Errno}
+import sosposix.core.ops.{finish}
+import sosposix.core.port.{port}
+import sosposix.core.start.{POSIX_STACK_LEN}
+import sosposix.core.state.{clock_offset, pid, ppid}
+
+/// Nanoseconds in a second.
+public static NANOS: Int = 1_000_000_000
+
+/// A time: whole seconds and the nanoseconds past them, 0 to 999,999,999.
+public struct TimeSpec {
+    public sec: Int64,
+    public nsec: Int64,
+}
+
+/// A clock the core serves.
+public enum ClockId {
+    /// Time since the epoch: the monotonic clock plus the record's offset.
+    case Realtime,
+    /// The kernel's monotonic clock.
+    case Monotonic,
+}
+
+@synthesize
+extension ClockId: Equatable {}
+
+/// What `uname` answers: each field's text.
+public struct UtsName {
+    public sysname: String,
+    public nodename: String,
+    public release: String,
+    public version: String,
+    public machine: String,
+    public domainname: String,
+}
+
+/// What `sysinfo` answers.
+public struct SysInfo {
+    /// Seconds on the monotonic clock.
+    public uptime: Int64,
+    /// Bytes of the user pool, and of them the bytes free.
+    public total_ram: UInt64,
+    public free_ram: UInt64,
+    /// How many processes there are, as far as this one knows: itself.
+    public procs: Int,
+}
+
+/// A resource a limit is kept for.
+public enum Resource {
+    case Cpu,
+    case FSize,
+    case Data,
+    case Stack,
+    case Core,
+    case Rss,
+    case NProc,
+    case NoFile,
+    case MemLock,
+    case As,
+    case Locks,
+    case SigPending,
+    case MsgQueue,
+    case Nice,
+    case RtPrio,
+    case RtTime,
+}
+
+@synthesize
+extension Resource: Equatable {}
+
+/// A limit with no bound.
+public static UNLIMITED: UInt64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A resource's soft and hard limit.
+public struct RLimit {
+    public cur: UInt64,
+    public max: UInt64,
+}
+
+/// The process's id, the one the spawn record gave it.
+public func getpid() unsafe -> Result<Int, Errno> {
+    finish(own_pid())
+}
+
+func own_pid() unsafe -> Result<Int, Errno> {
+    return pid()
+}
+
+/// Its parent's id, 0 for none.
+public func getppid() unsafe -> Result<Int, Errno> {
+    finish(own_ppid())
+}
+
+func own_ppid() unsafe -> Result<Int, Errno> {
+    return ppid()
+}
+
+/// The real user id: every process is user 0.
+public func getuid() -> Result<Int, Errno> {
+    finish(root_id())
+}
+
+/// The effective user id.
+public func geteuid() -> Result<Int, Errno> {
+    finish(root_id())
+}
+
+/// The real group id.
+public func getgid() -> Result<Int, Errno> {
+    finish(root_id())
+}
+
+/// The effective group id.
+public func getegid() -> Result<Int, Errno> {
+    finish(root_id())
+}
+
+func root_id() -> Result<Int, Errno> {
+    return 0
+}
+
+/// Whether an id a caller asks to take is one the process already has: none
+/// (leave it) or 0.
+func keeps(id: Int?) -> Bool {
+    match id {
+        case Some(n) -> n == 0,
+        case None -> true,
+    }
+}
+
+/// Set the real and effective user ids. A process has only 0, so an id that
+/// is none or 0 changes nothing and any other is `EPERM`.
+public func setreuid(real: Int?, effective: Int?) -> Result<Void, Errno> {
+    finish(keep_ids(real, effective))
+}
+
+/// Set the real and effective group ids, on the same terms.
+public func setregid(real: Int?, effective: Int?) -> Result<Void, Errno> {
+    finish(keep_ids(real, effective))
+}
+
+func keep_ids(real: Int?, effective: Int?) -> Result<Void, Errno> {
+    if not keeps(real) || not keeps(effective) {
+        return Errno.EPERM
+    }
+    return
+}
+
+/// The system's names.
+public func uname() -> Result<UtsName, Errno> {
+    finish(names())
+}
+
+func names() -> Result<UtsName, Errno> {
+    return UtsName(sysname: "SOS", nodename: "sos", release: "0.1.0", version: "0.1.0",
+                   machine: "aarch64", domainname: "")
+}
+
+/// The system's totals: its uptime and the user pool's bytes.
+public func sysinfo() unsafe -> Result<SysInfo, Errno> {
+    finish(totals())
+}
+
+func totals() unsafe -> Result<SysInfo, Errno> {
+    let up = port().now()
+    let pool = port().pool_total()
+    if up < 0 || pool < 0 {
+        return Errno.EIO
+    }
+    return SysInfo(uptime: (up / NANOS) as Int64, total_ram: pool as UInt64,
+                   free_ram: pool as UInt64, procs: 1)
+}
+
+/// The limit of `resource`: the fd table's room for the open files, the main
+/// stack's length for the stack, none for the rest.
+public func rlimit(resource: Resource) -> Result<RLimit, Errno> {
+    finish(limit_of(resource))
+}
+
+func limit_of(resource: Resource) -> Result<RLimit, Errno> {
+    match resource {
+        case NoFile -> RLimit(cur: FD_ROOM as UInt64, max: FD_ROOM as UInt64),
+        case Stack -> RLimit(cur: POSIX_STACK_LEN as UInt64, max: POSIX_STACK_LEN as UInt64),
+        case _ -> RLimit(cur: UNLIMITED, max: UNLIMITED),
+    }
+}
+
+/// Change a limit. None can be changed: `EPERM`.
+public func set_rlimit(resource: Resource, limit: RLimit) -> Result<Void, Errno> {
+    finish(refuse_limit())
+}
+
+func refuse_limit() -> Result<Void, Errno> {
+    return Errno.EPERM
+}
+
+/// How many processors the process may run on: one.
+public func cpu_count() -> Result<Int, Errno> {
+    finish(one_cpu())
+}
+
+func one_cpu() -> Result<Int, Errno> {
+    return 1
+}
+
+/// The reading of `clock`.
+public func clock_get(clock: ClockId) unsafe -> Result<TimeSpec, Errno> {
+    finish(read_clock(clock))
+}
+
+func read_clock(clock: ClockId) unsafe -> Result<TimeSpec, Errno> {
+    let mono = port().now()
+    if mono < 0 {
+        return Errno.EIO
+    }
+    var ns = mono
+    if clock == ClockId.Realtime {
+        ns = ns + (clock_offset() as Int)
+    }
+    var sec = ns / NANOS
+    var rem = ns % NANOS
+    if rem < 0 {
+        rem = rem + NANOS
+        sec = sec - 1
+    }
+    return TimeSpec(sec: sec as Int64, nsec: rem as Int64)
+}
+
+/// Set `clock` to `time`. The process may set none: `EPERM`.
+public func clock_set(clock: ClockId, time: TimeSpec) -> Result<Void, Errno> {
+    finish(refuse_set())
+}
+
+func refuse_set() -> Result<Void, Errno> {
+    return Errno.EPERM
+}

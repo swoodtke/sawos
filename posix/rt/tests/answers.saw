@@ -1,0 +1,284 @@
+// The fixed answers and the ones that come from the record, the pool and the
+// clock, through the decoder: the ids the record gives, the realtime clock as
+// the monotonic one plus the record's offset, a clock that cannot be read, the
+// pool's totals, and the bytes each answer writes where its table puts them.
+
+import std.stringbuilder.{StringBuilder}
+import procproto.{BlockBuilder, FD_ROOM, RECORD_HEADER_BYTES, RecordHeader, write_header}
+import sosposix.core.port.{Port, install}
+import sosposix.core.start.{Boot, BootKind, POSIX_STACK_LEN, adopt, measure}
+import sosposix.core.state.{reset}
+import sosposix.linux.decode.{sos_syscall}
+import sosposix.linux.layout.{RLIMIT, SYSINFO, TIMESPEC, TIMEVAL, UTSNAME}
+import sosposix.linux.syscall.{LinuxSyscall}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// What the fake clock and pool answer; a negative number is a failure.
+unsafe static var NOW: Int = 0
+unsafe static var POOL: Int = 0
+unsafe static var BUF: [UInt8; 512] = [0; 512]
+
+func fake_exit(code: UInt) sync {}
+
+func fake_random(at: UInt, len: UInt) sync -> Int {
+    0
+}
+
+func fake_call(fd: Int, call: UInt) sync -> Int {
+    2
+}
+
+func fake_now() unsafe sync -> Int {
+    NOW
+}
+
+func fake_pool() unsafe sync -> Int {
+    POOL
+}
+
+func buf() unsafe -> Int {
+    (((&var BUF[0]) as UnsafePointer<UInt8>) as UInt) as Int
+}
+
+func clear() unsafe {
+    BUF = [0; 512]
+}
+
+func sys(call: LinuxSyscall, a: Int, b: Int, c: Int, d: Int) unsafe -> Int {
+    sos_syscall(call as Int, a, b, c, d, 0, 0)
+}
+
+/// The little-endian word of `width` bytes at `offset` of the scratch buffer.
+func word(offset: Int, width: Int) unsafe -> UInt64 {
+    var v: UInt64 = 0
+    var i = width
+    while i > 0 {
+        i = i - 1
+        v = (v << 8) | (BUF[offset + i] as UInt64)
+    }
+    v
+}
+
+/// The text in the field of `width` bytes at `offset`.
+func text(offset: Int, width: Int) unsafe -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < width && BUF[offset + i] != 0 {
+        try! out.append(Byte(BUF[offset + i]))
+        i = i + 1
+    }
+    out.build()
+}
+
+struct NoBoot {
+    none: Int
+}
+
+extension NoBoot: Boot {
+    func kind(&self, tag: UInt) -> BootKind? { None }
+    func keep_inlet(&var self, tag: UInt) {}
+}
+
+/// A process the start-up's own fill makes: pid, parent and clock offset.
+func process(pid: Int, ppid: Int, offset: Int64) unsafe {
+    reset()
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("p")
+    let block = try! b.finish()
+    let h = RecordHeader(flags: 0, pid: pid, ppid: ppid, pgid: pid, sid: pid, umask: 0o022,
+                         block_len: block.len(), blocked: 0, ignored: 0, pending: 0,
+                         timer_left: 0, timer_interval: 0, clock_offset: offset)
+    var record = Vector<UInt8>()
+    var i = 0
+    while i < RECORD_HEADER_BYTES {
+        try! record.push(0)
+        i = i + 1
+    }
+    try! write_header(&h, &var record)
+    try! record.append(&block)
+    let m = try! measure(&record)
+    var mem = Vector<UInt>()
+    i = 0
+    while i < m.stack_len / 8 {
+        try! mem.push(0)
+        i = i + 1
+    }
+    let top = (((&mem[0]) as UnsafePointer<UInt>) as UInt) + (m.stack_len as UInt)
+    var boot = NoBoot(none: 0)
+    let _ = try! adopt(&record, &var boot, top)
+}
+
+func ids() unsafe {
+    process(12, 3, 0)
+    check(sys(LinuxSyscall.Getpid, 0, 0, 0, 0) == 12, "getpid is the record's pid")
+    check(sys(LinuxSyscall.Getppid, 0, 0, 0, 0) == 3, "getppid is the record's parent")
+    check(sys(LinuxSyscall.SetTidAddress, 0, 0, 0, 0) == 12, "and so is the thread id")
+    process(1, 0, 0)
+    check(sys(LinuxSyscall.Getppid, 0, 0, 0, 0) == 0, "pid 1's parent is 0")
+    check(sys(LinuxSyscall.Getuid, 0, 0, 0, 0) == 0, "uid 0")
+    check(sys(LinuxSyscall.Geteuid, 0, 0, 0, 0) == 0, "euid 0")
+    check(sys(LinuxSyscall.Getgid, 0, 0, 0, 0) == 0, "gid 0")
+    check(sys(LinuxSyscall.Getegid, 0, 0, 0, 0) == 0, "egid 0")
+    check(sys(LinuxSyscall.Setreuid, 0, 0, 0, 0) == 0, "setreuid to the ids it has")
+    check(sys(LinuxSyscall.Setreuid, 0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0) == 0, "setreuid of nothing")
+    check(sys(LinuxSyscall.Setreuid, 1, 0, 0, 0) == -1, "setreuid to another real id is EPERM")
+    check(sys(LinuxSyscall.Setreuid, 0, 1, 0, 0) == -1, "or another effective one")
+    // A word's high half is not the id: 0x1_0000_0000 is the id 0.
+    check(sys(LinuxSyscall.Setreuid, 0x1_0000_0000, 0, 0, 0) == 0, "only the low 32 bits count")
+    check(sys(LinuxSyscall.Setregid, 0, 0xFFFF_FFFF, 0, 0) == 0, "setregid to the ids it has")
+    check(sys(LinuxSyscall.Setregid, 0xFFFF_FFFE, 0, 0, 0) == -1, "setregid past them is EPERM")
+}
+
+func clocks() unsafe {
+    process(1, 0, 1_000_000_000_000)
+    NOW = 5_123_456_789
+    clear()
+    check(sys(LinuxSyscall.ClockGettime, 1, buf(), 0, 0) == 0, "the monotonic clock reads")
+    check(word(TIMESPEC.sec.offset, 8) == 5, "monotonic seconds")
+    check(word(TIMESPEC.nsec.offset, 8) == 123_456_789, "monotonic nanoseconds")
+    clear()
+    check(sys(LinuxSyscall.ClockGettime, 0, buf(), 0, 0) == 0, "the realtime clock reads")
+    check(word(TIMESPEC.sec.offset, 8) == 1005, "realtime seconds: the offset's and the clock's")
+    check(word(TIMESPEC.nsec.offset, 8) == 123_456_789, "realtime nanoseconds")
+    clear()
+    check(sys(LinuxSyscall.Gettimeofday, buf(), 0, 0, 0) == 0, "gettimeofday reads")
+    check(word(TIMEVAL.sec.offset, 8) == 1005, "its seconds are the realtime clock's")
+    check(word(TIMEVAL.usec.offset, 8) == 123_456, "its microseconds are its nanoseconds / 1000")
+    // A later reading is a later time: the offset is added to each.
+    NOW = 6_000_000_001
+    clear()
+    check(sys(LinuxSyscall.ClockGettime, 0, buf(), 0, 0) == 0, "reads again")
+    check(word(TIMESPEC.sec.offset, 8) == 1006, "a second later")
+    check(word(TIMESPEC.nsec.offset, 8) == 1, "and a nanosecond")
+    // An offset behind the monotonic clock puts the realtime clock before it.
+    process(1, 0, 0 - 2_000_000_000)
+    NOW = 5_500_000_000
+    clear()
+    check(sys(LinuxSyscall.ClockGettime, 0, buf(), 0, 0) == 0, "a negative offset")
+    check(word(TIMESPEC.sec.offset, 8) == 3, "seconds behind")
+    check(word(TIMESPEC.nsec.offset, 8) == 500_000_000, "nanoseconds kept")
+    // Below the epoch the seconds are negative and the nanoseconds still
+    // count up to the next second.
+    NOW = 1_250_000_000
+    clear()
+    check(sys(LinuxSyscall.ClockGettime, 0, buf(), 0, 0) == 0, "a time before the epoch")
+    check(word(TIMESPEC.sec.offset, 8) == 0xFFFF_FFFF_FFFF_FFFF, "is second -1")
+    check(word(TIMESPEC.nsec.offset, 8) == 250_000_000 + 0, "and the nanoseconds past it")
+    // A clock that cannot be read is EIO and writes nothing.
+    NOW = -1
+    clear()
+    check(sys(LinuxSyscall.ClockGettime, 1, buf(), 0, 0) == -5, "an unreadable clock is EIO")
+    check(sys(LinuxSyscall.Gettimeofday, buf(), 0, 0, 0) == -5, "for gettimeofday too")
+    check(word(0, 8) == 0, "and nothing was written")
+    check(sys(LinuxSyscall.ClockSettime, 0, buf(), 0, 0) == -1, "clock_settime is EPERM")
+    check(sys(LinuxSyscall.ClockSettime, 1, buf(), 0, 0) == -1, "on either clock")
+    check(sys(LinuxSyscall.ClockSettime, 8, buf(), 0, 0) == -22, "a clock it has not is EINVAL")
+}
+
+/// Linux's always-present clock ids that are the core's two, and the CPU-time
+/// clocks, which stand on the monotonic one.
+func clock_ids() unsafe {
+    process(1, 0, 1_000_000_000_000)
+    NOW = 5_000_000_007
+    for id in 2..8 {
+        if id == 5 {
+            continue
+        }
+        clear()
+        check(sys(LinuxSyscall.ClockGettime, id, buf(), 0, 0) == 0, "a monotonic clock id reads")
+        check(word(TIMESPEC.sec.offset, 8) == 5, "as the monotonic clock")
+    }
+    clear()
+    check(sys(LinuxSyscall.ClockGettime, 5, buf(), 0, 0) == 0, "CLOCK_REALTIME_COARSE reads")
+    check(word(TIMESPEC.sec.offset, 8) == 1005, "as the realtime clock")
+    check(sys(LinuxSyscall.ClockGettime, 8, buf(), 0, 0) == -22, "an id past the set is EINVAL")
+    check(sys(LinuxSyscall.ClockGettime, -1, buf(), 0, 0) == -22, "so is a negative one")
+}
+
+/// `gettimeofday`'s `tz` is zeroed, with `tv` or without it.
+func timezone() unsafe {
+    process(1, 0, 0)
+    NOW = 5_000_000_000
+    BUF = [0xAA; 512]
+    check(sys(LinuxSyscall.Gettimeofday, buf(), buf() + 64, 0, 0) == 0, "gettimeofday with a tz")
+    check(word(64, 8) == 0, "zeroes the tz's eight bytes")
+    check(word(72, 1) == 0xAA, "and no more")
+    check(word(TIMEVAL.sec.offset, 8) == 5, "beside the time")
+    BUF = [0xAA; 512]
+    check(sys(LinuxSyscall.Gettimeofday, 0, buf() + 64, 0, 0) == 0, "a null tv with a tz")
+    check(word(64, 8) == 0, "still zeroes it")
+    check(word(0, 1) == 0xAA, "and writes no time")
+    NOW = -1
+    BUF = [0xAA; 512]
+    check(sys(LinuxSyscall.Gettimeofday, buf(), buf() + 64, 0, 0) == -5, "an unreadable clock is EIO")
+    check(word(64, 8) == 0xAAAA_AAAA_AAAA_AAAA, "and leaves the tz alone")
+}
+
+func system() unsafe {
+    process(1, 0, 0)
+    NOW = 7_900_000_000
+    POOL = 3_145_728
+    clear()
+    check(sys(LinuxSyscall.Sysinfo, buf(), 0, 0, 0) == 0, "sysinfo answers")
+    check(word(SYSINFO.uptime.offset, 8) == 7, "uptime in whole seconds")
+    check(word(SYSINFO.totalram.offset, 8) == 3_145_728, "total ram is the pool's")
+    check(word(SYSINFO.freeram.offset, 8) == 3_145_728, "and so is free ram")
+    check(word(SYSINFO.procs.offset, 2) == 1, "one process")
+    check(word(SYSINFO.mem_unit.offset, 4) == 1, "counted in bytes")
+    POOL = 4096
+    check(sys(LinuxSyscall.Sysinfo, buf(), 0, 0, 0) == 0, "answers again")
+    check(word(SYSINFO.totalram.offset, 8) == 4096, "and follows the pool")
+    POOL = -1
+    check(sys(LinuxSyscall.Sysinfo, buf(), 0, 0, 0) == -5, "a pool that cannot be asked is EIO")
+
+    clear()
+    check(sys(LinuxSyscall.Uname, buf(), 0, 0, 0) == 0, "uname answers")
+    check(text(UTSNAME.sysname.offset, 65).equals("SOS"), "sysname")
+    check(text(UTSNAME.machine.offset, 65).equals("aarch64"), "machine")
+    check(text(UTSNAME.release.offset, 65).len() > 0, "a release")
+    check(text(UTSNAME.version.offset, 65).len() > 0, "a version")
+    check(text(UTSNAME.nodename.offset, 65).len() > 0, "a node name")
+
+    clear()
+    check(sys(LinuxSyscall.Getrlimit, 7, buf(), 0, 0) == 0, "RLIMIT_NOFILE")
+    check(word(RLIMIT.cur.offset, 8) == (FD_ROOM as UInt64), "is the fd table's room")
+    check(word(RLIMIT.max.offset, 8) == (FD_ROOM as UInt64), "soft and hard")
+    clear()
+    check(sys(LinuxSyscall.Prlimit64, 0, 3, 0, buf()) == 0, "RLIMIT_STACK through prlimit64")
+    check(word(RLIMIT.cur.offset, 8) == (POSIX_STACK_LEN as UInt64), "is the main stack's length")
+    clear()
+    check(sys(LinuxSyscall.Prlimit64, 1, 0, 0, buf()) == 0, "the process's own pid")
+    check(word(RLIMIT.cur.offset, 8) == 0xFFFF_FFFF_FFFF_FFFF, "RLIMIT_CPU is unlimited")
+    check(sys(LinuxSyscall.Prlimit64, 0, 15, 0, buf()) == 0, "the last resource, RLIMIT_RTTIME")
+    check(sys(LinuxSyscall.Prlimit64, 0, 16, 0, buf()) == -22, "and none after it")
+    check(sys(LinuxSyscall.Prlimit64, 2, 7, 0, buf()) == -3, "another process is ESRCH")
+    check(sys(LinuxSyscall.Prlimit64, 0, 7, buf(), 0) == -1, "a limit cannot be set")
+    check(sys(LinuxSyscall.Prlimit64, 0, 7, 0, 0) == 0, "asking for nothing is allowed")
+    BUF = [0xAA; 512]
+    check(sys(LinuxSyscall.Prlimit64, 0, 7, buf() + 64, buf()) == -1, "new and old: EPERM")
+    check(word(0, 8) == 0xAAAA_AAAA_AAAA_AAAA, "and old is left as it was")
+
+    clear()
+    check(sys(LinuxSyscall.SchedGetaffinity, 0, 128, buf(), 0) == 8, "the mask is a word")
+    check(word(0, 8) == 1, "of one processor")
+    check(word(8, 8) == 0, "and no more is written")
+    check(sys(LinuxSyscall.SchedGetaffinity, 0, 7, buf(), 0) == -22, "a mask too short is EINVAL")
+    check(sys(LinuxSyscall.SchedGetaffinity, 5, 8, buf(), 0) == -3, "another pid is ESRCH")
+    check(sys(LinuxSyscall.SchedGetaffinity, 1, 8, buf(), 0) == 8, "its own pid is not")
+}
+
+func main() unsafe {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, now: fake_now,
+                 pool_total: fake_pool))
+    ids()
+    clocks()
+    clock_ids()
+    timezone()
+    system()
+}

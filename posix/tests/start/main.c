@@ -181,9 +181,9 @@ static int recurse(int depth)
 }
 
 /* What the process holds once its start-up is over: its System, Process, the
- * pool, the guard page's memory and mapping, and its thread's handle. The two
- * connections under tags nothing names are not among them. */
-#define HANDLES_HELD 6
+ * pool, its clock, the guard page's memory and mapping, and its thread's
+ * handle. The two connections under tags nothing names are not among them. */
+#define HANDLES_HELD 7
 
 static int check_handles(void)
 {

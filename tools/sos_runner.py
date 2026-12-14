@@ -1599,6 +1599,35 @@ POSIX_SPAWNER_PKG = os.path.join(POSIX_DIR, "tests", "spawner")
 POSIX_START_PKG = os.path.join(POSIX_DIR, "tests", "start")
 POSIX_HELLO_PKG = os.path.join(POSIX_DIR, "tests", "hello")
 POSIX_CORE_PKG = os.path.join(POSIX_DIR, "tests", "core")
+POSIX_ANSWERS_PKG = os.path.join(POSIX_DIR, "tests", "answers")
+# The lines `posix_answers` prints, as its sink prints them, in order.
+_ANSWERS_LINES = [f"SOS fd1: {line}\n" for line in [
+    "uname SOS aarch64 0.1.0",
+    "ids 0 0 0 0",
+    "pid 1 ppid 0",
+    "setreuid ok EPERM",
+    "rlimit nofile 128 128",
+    "rlimit stack 262144 262144",
+    "prlimit nofile 128, setrlimit EPERM",
+    "sysinfo procs=1 unit=1 pool=ok",
+    "affinity cpus=1",
+    "clock realtime between monotonic reads",
+    "gettimeofday between monotonic reads",
+    "clock_settime EPERM",
+    "symlink EPERM",
+    "readlink EINVAL",
+    "mknod EPERM",
+    "fsetxattr ENOTSUP",
+    "inotify_init1 ENOSYS",
+    "copy_file_range ENOSYS",
+    "sendfile ENOSYS",
+    "timer_create ENOSYS",
+    "socket EAFNOSUPPORT",
+    "fork ENOSYS",
+    "vfork ENOSYS",
+    "futex wake=0 wait=EAGAIN",
+    "done",
+]]
 # The lines `posix_hello` writes in one `write`, as its sink prints them.
 _HELLO_LINES = [f"SOS fd1: line {i:02d} " + "x" * 241 + "\n"
                 for i in range(41)]
@@ -20567,6 +20596,34 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # The fixed answers of the backend. The test spawner launches a C
+        # program (`posix/tests/answers`) whose record gives pid 1, parent 0
+        # and a clock offset, and whose fds 1 and 2 are sinks. The program
+        # prints each answer and holds it: the ids, the record's pids,
+        # `setreuid` and `setregid` of the ids it has and past them,
+        # `getrlimit` and `prlimit64`, `sysinfo`'s totals from the user pool,
+        # `sched_getaffinity`, the realtime clock and `gettimeofday` between
+        # two monotonic readings plus the offset (an order, never a duration),
+        # `clock_settime`, and each refusal the design gives. A check that
+        # fails prints its number and ends the program with it, so the status
+        # is 55 only when each held. The lines are also held as one exact run.
+        "name": "posix_answers",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_ANSWERS_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/answers.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       *_ANSWERS_LINES,
+                       "SOS spawner: exited 55\n",
+                       "SOS spawner: done"],
+        "expect_regex": [re.escape("".join(_ANSWERS_LINES))],
+        "expect_clean_exit": True,
+    },
+    {
         # A POSIX package five directories below `posix/` links and runs: the
         # link script finds the board script by name, from the linker's search
         # path, wherever the package is. The program returns 55.
@@ -25926,6 +25983,11 @@ def _posix_start_mutants(cases):
     - `posix_hello_mutant_one_area`: a write over 4 KiB that lends one area
       only, so the sink finds the request's bytes short and the 10 KiB
       `write` fails.
+    - `posix_answers_mutant_offset`: the realtime clock read without the
+      record's offset, so it falls below the monotonic reading plus it.
+    - `posix_answers_mutant_pool`: `sysinfo`'s total memory not the pool's.
+    - `posix_answers_mutant_setreuid`: `setreuid` to any id accepted.
+    - `posix_answers_mutant_refusal`: `symlinkat` answering `ENOSYS`.
     """
     by = {c["name"]: c for c in cases}
     return [
@@ -25981,6 +26043,29 @@ def _posix_start_mutants(cases):
                      "signal ran its handler once at return\\n'"],
              mutate=[("package", "posix/rt", "src/core/ops.saw",
                       "    sweep()\n    result\n", "    result\n")]),
+        dict(by["posix_answers"], name="posix_answers_mutant_offset",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: clock realtime "],
+             mutate=[("package", "posix/rt", "src/core/info.saw",
+                      "        ns = ns + (clock_offset() as Int)\n",
+                      "        ns = ns + 0\n")]),
+        dict(by["posix_answers"], name="posix_answers_mutant_pool",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: sysinfo "],
+             mutate=[("package", "posix/rt", "src/core/info.saw",
+                      "total_ram: pool as UInt64,", "total_ram: 0,")]),
+        dict(by["posix_answers"], name="posix_answers_mutant_setreuid",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: setreuid ok "],
+             mutate=[("package", "posix/rt", "src/core/info.saw",
+                      "        case Some(n) -> n == 0,\n",
+                      "        case Some(n) -> true,\n")]),
+        dict(by["posix_answers"], name="posix_answers_mutant_refusal",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: symlink "],
+             mutate=[("package", "posix/rt", "src/linux/decode.saw",
+                      "        case Symlinkat -> ret_errno(Errno.EPERM),\n",
+                      "        case Symlinkat -> ret_errno(Errno.ENOSYS),\n")]),
     ]
 
 
@@ -28770,11 +28855,144 @@ HOSTED_MUTANTS = [
          new='    if count < 0 || count > IOV_MAX + 1 {\n',
          test='cabi',
          why='more than IOV_MAX vectors are accepted'),
+    dict(name='posix-realtime-offset', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/info.saw',
+         old='        ns = ns + (clock_offset() as Int)\n',
+         new='        ns = ns + 0\n',
+         test='answers',
+         why="the realtime clock is the monotonic one, without the record's offset"),
+    dict(name='posix-realtime-floor', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/info.saw',
+         old='    if rem < 0 {\n',
+         new='    if false {\n',
+         test='answers',
+         why='a time before the epoch has negative nanoseconds'),
+    dict(name='posix-setreuid-any', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/info.saw',
+         old='        case Some(n) -> n == 0,\n',
+         new='        case Some(n) -> true,\n',
+         test='answers',
+         why='setreuid to an id the process does not have is accepted'),
+    dict(name='posix-setreuid-none', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/numbers.saw',
+         old='    if id == 0xFFFF_FFFF {\n',
+         new='    if false {\n',
+         test='answers',
+         why='an id of all ones is an id and not `leave it`'),
+    dict(name='posix-sysinfo-pool', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/info.saw',
+         old='total_ram: pool as UInt64,',
+         new='total_ram: 0,',
+         test='answers',
+         why="sysinfo's total memory is not the pool's"),
+    dict(name='posix-sysinfo-uptime', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/info.saw',
+         old='uptime: (up / NANOS) as Int64',
+         new='uptime: up as Int64',
+         test='answers',
+         why="sysinfo's uptime is in nanoseconds"),
+    dict(name='posix-rlimit-nofile', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/info.saw',
+         old='        case NoFile -> RLimit(cur: FD_ROOM as UInt64,',
+         new='        case NoFile -> RLimit(cur: 0,',
+         test='answers',
+         why="the open-file limit is not the fd table's room"),
+    dict(name='posix-affinity-mask', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='<< (cpus as UInt64)) - 1)',
+         new='<< (cpus as UInt64)) - 0)',
+         test='answers',
+         why='the affinity mask holds a processor more than there are'),
+    dict(name='posix-prlimit-set', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='    if new_at != 0 {\n',
+         new='    if false {\n',
+         test='answers',
+         why='prlimit64 accepts a new limit'),
+    dict(name='posix-prlimit-pid', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='    if id == 0 {\n        return true\n',
+         new='    if false {\n        return true\n',
+         test='answers',
+         why='pid 0 is not the caller'),
+    dict(name='posix-timeval-clock', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='clock_get(ClockId.Realtime) catch',
+         new='clock_get(ClockId.Monotonic) catch',
+         test='answers',
+         why='gettimeofday reads the monotonic clock'),
+    dict(name='posix-prlimit-old-first', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='        let _ = try bytes_mut(old_at, RLIMIT.size) catch { return ret_errno(error) }\n',
+         new='        let out = try bytes_mut(old_at, RLIMIT.size) catch { return ret_errno(error) }\n'
+             '        write_rlimit(out, &limit)\n',
+         test='answers',
+         why='a refused prlimit64 has already written old'),
+    dict(name='posix-clock-alias', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/numbers.saw',
+         old='        case 6 -> ClockId.Monotonic,\n',
+         new='',
+         test='answers',
+         why='CLOCK_MONOTONIC_COARSE is not a clock'),
+    dict(name='posix-timezone-zero', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='        zone.store(0, 8, 0 as UInt64)\n',
+         new='',
+         test='answers',
+         why="gettimeofday leaves its tz as it found it"),
+    dict(name='posix-timeval-usec', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/layout.saw',
+         old='(time.nsec / 1000) as UInt64',
+         new='time.nsec as UInt64',
+         test='answers',
+         why="gettimeofday's microseconds are nanoseconds"),
+    dict(name='posix-futex-flag', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='(Int32.from(truncating: op) as Int) & FUTEX_CMD_MASK',
+         new='(Int32.from(truncating: op) as Int)',
+         test='decode',
+         why="a futex's private flag makes it another operation"),
+    dict(name='posix-futex-wait', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='        return ret_errno(Errno.EAGAIN)\n    }\n    ret_errno(Errno.ENOSYS)',
+         new='        return 0\n    }\n    ret_errno(Errno.ENOSYS)',
+         test='decode',
+         why='a futex wait answers success and would be waited on'),
+    dict(name='posix-symlink-arm', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='        case Symlinkat -> ret_errno(Errno.EPERM),\n',
+         new='        case Symlinkat -> ret_errno(Errno.ENOSYS),\n',
+         test='decode',
+         why='symlinkat is not EPERM'),
+    dict(name='posix-socket-arm', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='        case Socket -> ret_errno(Errno.EAFNOSUPPORT),\n',
+         new='        case Socket -> ret_errno(Errno.ENOSYS),\n',
+         test='decode',
+         why='socket is not EAFNOSUPPORT'),
+    dict(name='posix-readlink-path', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='            let _ = try path(b) catch { return ret_errno(error) }\n',
+         new='',
+         test='decode',
+         why='readlinkat does not read its path'),
+    dict(name='posix-eafnosupport', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/ret.saw',
+         old='        case EAFNOSUPPORT -> 97,\n',
+         new='        case EAFNOSUPPORT -> 98,\n',
+         test='decode',
+         why="EAFNOSUPPORT has another number than Linux's"),
+    dict(name='posix-store-byte', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/cabi/views.saw',
+         old='((value >> ((i * 8) as UInt64)) & 0xFF) as UInt8',
+         new='((value >> ((i * 7) as UInt64)) & 0xFF) as UInt8',
+         test='layouts',
+         why="a stored word's bytes are not its own"),
     dict(name='posix-arm-unlisted', package=os.path.join(POSIX_DIR, "rt"),
          file='src/linux/decode.saw',
          old='        case ExitGroup -> ret_void(exit(a)),\n',
          new='        case ExitGroup -> ret_void(exit(a)),\n'
-             '        case Getpid -> 1,\n',
+             '        case Setsid -> 1,\n',
          test='decode',
          why='the decoder has an arm its list and the tests do not name'),
     dict(name='posix-sigmask-no-reread', package=os.path.join(POSIX_DIR, "rt"),
@@ -29849,6 +30067,86 @@ def _check_wipe_volatile():
                         "IR of tests/wipe_volatile.saw at -O2: that store may "
                         "be dropped from a buffer that is never read again"
                         + "".join(f"\n    {line}" for line in plain))
+
+
+LAYOUTS_C = os.path.join(POSIX_DIR, "tests", "layouts.c")
+
+# The mutant of the layout check: one field of `LinuxStat` moved by 8 bytes,
+# to a place no other field of the table holds (the struct's own padding), so
+# the hosted test is green and the C compile is what stops it.
+LAYOUTS_MUTANT = ("src/linux/layout.saw",
+                  "    rdev: LinuxField(offset: 32, width: 8, whole: true),\n",
+                  "    rdev: LinuxField(offset: 40, width: 8, whole: true),\n",
+                  "struct stat.st_rdev: offset")
+
+
+def _check_layouts(blade_bin, mutant=None):
+    """Hold the Linux layout tables of `sosposix.linux.layout` to musl's own
+    structs: the hosted test of `posix/rt` (`tests/layouts.saw`) writes the
+    tables as a C header (`SOS_LAYOUT_HEADER`), and `posix/tests/layouts.c` is
+    compiled for aarch64, with the clang `sawc tools` names, against that
+    header and musl's headers. Its `_Static_assert`s hold every struct's size
+    and every field's offset and width, so a table that is not musl's fails
+    the compile, naming the struct and the member.
+
+    With `mutant`, a row of `(file, old, new, message)`: the same check on a
+    copy of the package with the edit made, which must pass the hosted test
+    and fail the compile with `message` among the compiler's errors."""
+    base = os.path.join(REPO_ROOT, ".build", "layouts")
+    os.makedirs(base, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix="layouts-", dir=base)
+    try:
+        package = _hosted_mutant_copy(POSIX_RT_DIR, scratch)
+        if mutant:
+            name, old, new, _message = mutant
+            path = os.path.join(package, name)
+            with open(path) as f:
+                text = f.read()
+            if text.count(old) != 1:
+                raise ToolError(f"the layout mutant's edit matches "
+                                f"{text.count(old)} times in {name}, not once")
+            with open(path, "w") as f:
+                f.write(text.replace(old, new))
+        tests = os.path.join(package, "tests")
+        for entry in os.listdir(tests):
+            if entry.endswith(".saw") and entry != "layouts.saw":
+                os.remove(os.path.join(tests, entry))
+        header = os.path.join(scratch, "layouts.h")
+        env = _environ()
+        env["SAWC"] = tc().sawc_env_value()
+        env["SOS_LAYOUT_HEADER"] = header
+        proc = _run_no_stdin([blade_bin, "test"], cwd=package, env=env,
+                             timeout=HOSTED_TEST_TIMEOUT_S)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode != 0 or not os.path.exists(header):
+            raise ToolError("the layout tables' hosted test did not write "
+                            f"their header:\n{out}")
+        with open(os.path.join(POSIX_RT_DIR, "Saw.toml"), "rb") as f:
+            native = tomllib.load(f)["native"]["aarch64-unknown-none-elf"]
+        compile_cmd = [
+            _split_sawc_clang(), "--target=aarch64-unknown-none-elf",
+            "-ffreestanding", "-fno-builtin", "-O2", *native["c-flags"],
+            "-Wall", "-Werror", f"-I{scratch}",
+            f"-I{os.path.join(POSIX_DIR, 'musl', 'upstream')}",
+            *(f"-I{os.path.join(POSIX_RT_DIR, d)}"
+              for d in native["include-dirs"]),
+            "-c", LAYOUTS_C, "-o", os.path.join(scratch, "layouts.o")]
+        built = _run_no_stdin(compile_cmd)
+        said = (built.stdout or "") + (built.stderr or "")
+        if not mutant:
+            if built.returncode != 0:
+                raise ToolError("posix/tests/layouts.c does not compile "
+                                f"against the tables' header:\n{said}")
+            return
+        if built.returncode == 0:
+            raise ToolError("the layout check passes with a field of "
+                            "LinuxStat moved: the table is not held")
+        if not re.search(r"static assertion failed.*%s" % re.escape(mutant[3]),
+                         said):
+            raise ToolError("the layout mutant failed, but not at the "
+                            f"assertion that names {mutant[3]!r}:\n{said}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 POSIX_SPLIT_DIR = os.path.join(POSIX_DIR, "tests", "split-check")
@@ -44436,7 +44734,9 @@ def main():
                         dest="mutants",
                         help="run only the named hosted mutant(s), or `all`: "
                              "repeatable, or one comma-separated list. Each "
-                             "must turn its test red (HOSTED_MUTANTS). A "
+                             "must turn its test red (HOSTED_MUTANTS). "
+                             "`layouts` and `layouts_mutant` are the "
+                             "layout check and its red case. A "
                              "DEVELOPMENT convenience: the GATE runs them "
                              "all, with the hosted tests")
     parser.add_argument("--full", action="store_true",
@@ -45152,9 +45452,18 @@ def main():
             # `.sawlang`, which a run of mutants alone must make as a full run
             # does before its hosted phase.
             _link_sawlang()
-            _test_hosted_mutants(
-                _build_blade(shared_build),
-                None if "all" in wanted else wanted)
+            blade_bin = _build_blade(shared_build)
+            checks = [n for n in wanted if n in ("layouts", "layouts_mutant")]
+            if "all" in wanted:
+                checks = ["layouts", "layouts_mutant"]
+            wanted = [n for n in wanted if n not in checks]
+            if "layouts" in checks:
+                _check_layouts(blade_bin)
+            if "layouts_mutant" in checks:
+                _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
+            if wanted or not checks:
+                _test_hosted_mutants(
+                    blade_bin, None if "all" in wanted else wanted)
         except ToolError as e:
             print(f"{CROSS} {e}", file=sys.stderr)
             sys.exit(1)
@@ -45192,6 +45501,8 @@ def main():
                 if not args.cases and not args.arch:
                     _test_sosimage(blade_bin)
                     _test_hosted_mutants(blade_bin)
+                    _check_layouts(blade_bin)
+                    _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
                     _check_wipe_volatile()
                     _check_vendored_musl(blade_bin)
                     _check_vendored_compilerrt(blade_bin)

@@ -1,7 +1,8 @@
-// The decoder's entry: the arms it has (`set_tid_address`, `exit`,
-// `exit_group`), a number with no arm answering `-ENOSYS`, a number that is no
-// call at all, and the arm-walk test, which fails for an arm the decoder's
-// list names and this test does not.
+// The decoder's entry: the arms it has, a number with no arm answering
+// `-ENOSYS`, a number that is no call at all, and the arm-walk test, which
+// fails for an arm the decoder's list names and this test does not. Every arm
+// has a row below: the words it is called with and the number it answers.
+// What the arms that write a struct write is `answers`' to hold.
 
 import procproto.{BlockBuilder, RECORD_HEADER_BYTES, RecordHeader, write_header}
 import sosposix.core.errno.{Errno, ERRNO_COUNT}
@@ -29,37 +30,131 @@ func fake_random(at: UInt, len: UInt) sync -> Int {
     0
 }
 
+func fake_now() sync -> Int {
+    5_000_000_000
+}
+
+func fake_pool() sync -> Int {
+    1_048_576
+}
+
 func fake_call(fd: Int, call: UInt) sync -> Int {
     2
 }
 
 static ENOSYS: Int = -38
 
-/// One call the test makes: the call, its first argument, the answer it must
+/// One call the test makes: the call, its argument words, the answer it must
 /// give and the status the kernel was handed (-1 for none). Every arm of the
-/// decoder has a row, and the rows are what the walks below count.
+/// decoder has a row, and the rows are what the walks below count. An address
+/// is that of the test's scratch buffer.
 struct Row {
     call: LinuxSyscall
     a: Int
+    b: Int
+    c: Int
+    d: Int
     answer: Int
     exited: Int
 }
 
-func row(i: Int) -> Row? {
+unsafe static var SCRATCH: [UInt8; 4200] = [0; 4200]
+
+func fill(n: Int) unsafe {
+    var i = 0
+    while i < n {
+        SCRATCH[i] = 0x78
+        i = i + 1
+    }
+}
+
+func scratch() unsafe -> Int {
+    (((&var SCRATCH[0]) as UnsafePointer<UInt8>) as UInt) as Int
+}
+
+/// A row that answers and ends nothing.
+func plain(call: LinuxSyscall, a: Int, b: Int, c: Int, d: Int, answer: Int) -> Row {
+    Row(call: call, a: a, b: b, c: c, d: d, answer: answer, exited: -1)
+}
+
+static EPERM: Int = -1
+static ESRCH: Int = -3
+static EAGAIN: Int = -11
+static EINVAL: Int = -22
+static ENAMETOOLONG: Int = -36
+static ENOSYS_: Int = -38
+static ENOTSUP: Int = -95
+static EAFNOSUPPORT: Int = -97
+static NONE: Int = 0xFFFF_FFFF
+
+func row(i: Int) unsafe -> Row? {
+    let buf = scratch()
     match i {
-        case 0 -> Row(call: LinuxSyscall.SetTidAddress, a: 0, answer: 7, exited: -1),
-        case 1 -> Row(call: LinuxSyscall.SetTidAddress, a: 4096, answer: 7, exited: -1),
-        case 2 -> Row(call: LinuxSyscall.Exit, a: 3, answer: 0, exited: 3),
-        case 3 -> Row(call: LinuxSyscall.ExitGroup, a: 258, answer: 0, exited: 2),
+        case 0 -> Row(call: LinuxSyscall.SetTidAddress, a: 0, b: 0, c: 0, d: 0, answer: 7, exited: -1),
+        case 1 -> Row(call: LinuxSyscall.SetTidAddress, a: 4096, b: 0, c: 0, d: 0, answer: 7, exited: -1),
+        case 2 -> Row(call: LinuxSyscall.Exit, a: 3, b: 0, c: 0, d: 0, answer: 0, exited: 3),
+        case 3 -> Row(call: LinuxSyscall.ExitGroup, a: 258, b: 0, c: 0, d: 0, answer: 0, exited: 2),
         // No fd 9 is open: `write` and `writev` of nothing answer `EBADF`.
-        case 4 -> Row(call: LinuxSyscall.Write, a: 9, answer: -9, exited: -1),
-        case 5 -> Row(call: LinuxSyscall.Writev, a: 9, answer: -9, exited: -1),
+        case 4 -> plain(LinuxSyscall.Write, 9, 0, 0, 0, -9),
+        case 5 -> plain(LinuxSyscall.Writev, 9, 0, 0, 0, -9),
+        case 6 -> plain(LinuxSyscall.Getuid, 0, 0, 0, 0, 0),
+        case 7 -> plain(LinuxSyscall.Geteuid, 0, 0, 0, 0, 0),
+        case 8 -> plain(LinuxSyscall.Getgid, 0, 0, 0, 0, 0),
+        case 9 -> plain(LinuxSyscall.Getegid, 0, 0, 0, 0, 0),
+        case 10 -> plain(LinuxSyscall.Setreuid, 0, NONE, 0, 0, 0),
+        case 11 -> plain(LinuxSyscall.Setreuid, 5, NONE, 0, 0, EPERM),
+        case 12 -> plain(LinuxSyscall.Setregid, NONE, 0, 0, 0, 0),
+        case 13 -> plain(LinuxSyscall.Setregid, NONE, 5, 0, 0, EPERM),
+        case 14 -> plain(LinuxSyscall.Getpid, 0, 0, 0, 0, 7),
+        case 15 -> plain(LinuxSyscall.Getppid, 0, 0, 0, 0, 1),
+        case 16 -> plain(LinuxSyscall.Uname, buf, 0, 0, 0, 0),
+        case 17 -> plain(LinuxSyscall.Sysinfo, buf, 0, 0, 0, 0),
+        case 18 -> plain(LinuxSyscall.Getrlimit, 7, buf, 0, 0, 0),
+        case 19 -> plain(LinuxSyscall.Getrlimit, 99, buf, 0, 0, EINVAL),
+        case 20 -> plain(LinuxSyscall.Prlimit64, 0, 7, 0, buf, 0),
+        case 21 -> plain(LinuxSyscall.Prlimit64, 0, 7, buf, 0, EPERM),
+        case 22 -> plain(LinuxSyscall.Prlimit64, 8, 7, 0, buf, ESRCH),
+        case 23 -> plain(LinuxSyscall.SchedGetaffinity, 0, 8, buf, 0, 8),
+        case 24 -> plain(LinuxSyscall.SchedGetaffinity, 0, 4, buf, 0, EINVAL),
+        case 25 -> plain(LinuxSyscall.ClockGettime, 1, buf, 0, 0, 0),
+        case 26 -> plain(LinuxSyscall.ClockGettime, 9, buf, 0, 0, EINVAL),
+        case 27 -> plain(LinuxSyscall.Gettimeofday, buf, 0, 0, 0, 0),
+        case 28 -> plain(LinuxSyscall.Gettimeofday, 0, 0, 0, 0, 0),
+        case 29 -> plain(LinuxSyscall.ClockSettime, 0, buf, 0, 0, EPERM),
+        case 30 -> plain(LinuxSyscall.Symlinkat, 0, 0, 0, 0, EPERM),
+        // The name read is the empty string the scratch buffer holds.
+        case 31 -> plain(LinuxSyscall.Readlinkat, 0, buf, 0, 0, EINVAL),
+        case 32 -> plain(LinuxSyscall.Mknodat, 0, 0, 0, 0, EPERM),
+        case 33 -> plain(LinuxSyscall.Fgetxattr, 0, 0, 0, 0, ENOTSUP),
+        case 34 -> plain(LinuxSyscall.Fsetxattr, 0, 0, 0, 0, ENOTSUP),
+        case 35 -> plain(LinuxSyscall.Flistxattr, 0, 0, 0, 0, ENOTSUP),
+        case 36 -> plain(LinuxSyscall.InotifyInit1, 0, 0, 0, 0, ENOSYS_),
+        case 37 -> plain(LinuxSyscall.InotifyAddWatch, 0, 0, 0, 0, ENOSYS_),
+        case 38 -> plain(LinuxSyscall.CopyFileRange, 0, 0, 0, 0, ENOSYS_),
+        case 39 -> plain(LinuxSyscall.Sendfile, 0, 0, 0, 0, ENOSYS_),
+        case 40 -> plain(LinuxSyscall.TimerCreate, 0, 0, 0, 0, ENOSYS_),
+        case 41 -> plain(LinuxSyscall.TimerSettime, 0, 0, 0, 0, ENOSYS_),
+        case 42 -> plain(LinuxSyscall.TimerGettime, 0, 0, 0, 0, ENOSYS_),
+        case 43 -> plain(LinuxSyscall.TimerDelete, 0, 0, 0, 0, ENOSYS_),
+        case 44 -> plain(LinuxSyscall.Socket, 0, 0, 0, 0, EAFNOSUPPORT),
+        case 45 -> plain(LinuxSyscall.Connect, 0, 0, 0, 0, EAFNOSUPPORT),
+        case 46 -> plain(LinuxSyscall.Sendmsg, 0, 0, 0, 0, EAFNOSUPPORT),
+        // Wake answers 0, a wait `EAGAIN`, the private flag changing neither.
+        case 47 -> plain(LinuxSyscall.Futex, 0, 1, 0, 0, 0),
+        case 48 -> plain(LinuxSyscall.Futex, 0, 0, 0, 0, EAGAIN),
+        case 49 -> plain(LinuxSyscall.Futex, 0, 129, 0, 0, 0),
+        case 50 -> plain(LinuxSyscall.Futex, 0, 128, 0, 0, EAGAIN),
+        case 51 -> plain(LinuxSyscall.Futex, 0, 99, 0, 0, ENOSYS_),
+        case 52 -> plain(LinuxSyscall.Clone, 0, 0, 0, 0, ENOSYS_),
+        // A name with no NUL in the first 4096 bytes is too long to read.
+        case 53 -> plain(LinuxSyscall.Readlinkat, 4096, buf, 0, 0, ENAMETOOLONG),
+        case 54 -> plain(LinuxSyscall.Readlinkat, 4095, buf, 0, 0, EINVAL),
         case _ -> None,
     }
 }
 
 /// Whether some row calls `call`.
-func named(call: LinuxSyscall) -> Bool {
+func named(call: LinuxSyscall) unsafe -> Bool {
     var i = 0
     while let r = row(i) {
         if r.call == call { return true }
@@ -68,15 +163,21 @@ func named(call: LinuxSyscall) -> Bool {
     false
 }
 
-func call_of(call: LinuxSyscall, a: Int) unsafe -> Int {
-    sos_syscall(call as Int, a, 0, 0, 0, 0, 0)
+func call_of(r: Row) unsafe -> Int {
+    sos_syscall(r.call as Int, r.a, r.b, r.c, r.d, 0, 0)
 }
 
 func arms() unsafe {
     var i = 0
     while let r = row(i) {
         EXITED = -1
-        check(call_of(r.call, r.a) == r.answer, "an arm answers what its row says")
+        SCRATCH = [0; 4200]
+        // A `readlinkat` row's first word is how many bytes of its name are
+        // not NUL.
+        if r.call == LinuxSyscall.Readlinkat {
+            fill(r.a)
+        }
+        check(call_of(r) == r.answer, "an arm answers what its row says")
         check(EXITED == r.exited, "and ends the process as its row says")
         i = i + 1
     }
@@ -106,7 +207,7 @@ func the_rest() unsafe {
 }
 
 /// The decoder's own list holds exactly the arms this test names.
-func arm_walk() {
+func arm_walk() unsafe {
     var listed = 0
     var i = 0
     while i < ARMS.len() {
@@ -155,7 +256,8 @@ func errno_table() {
 
 func main() unsafe {
     reset()
-    install(Port(exit: fake_exit, random: fake_random, call: fake_call))
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call,
+                  now: fake_now, pool_total: fake_pool))
     set_pid()
     arms()
     the_rest()
@@ -180,7 +282,7 @@ func set_pid() unsafe {
     let block = try! b.finish()
     let h = RecordHeader(flags: 0, pid: 7, ppid: 1, pgid: 7, sid: 7, umask: 0o022,
                          block_len: block.len(), blocked: 0, ignored: 0, pending: 0,
-                         timer_left: 0, timer_interval: 0, clock_offset: 0)
+                         timer_left: 0, timer_interval: 0, clock_offset: 1_000_000_000_000)
     var record = Vector<UInt8>()
     var i = 0
     while i < RECORD_HEADER_BYTES {

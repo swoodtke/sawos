@@ -1,0 +1,144 @@
+// The Linux layout tables: each field lies inside its struct and none shares a
+// byte with another, the writers put each value where its table says, and the
+// tables are written out as the C header the layout check compiles against
+// (`posix/tests/layouts.c`) when `SOS_LAYOUT_HEADER` names the file to write.
+
+import std.data.{Data}
+import std.env.{Env}
+import std.file.{File}
+import std.path.{Path}
+import sosposix.cabi.views.{CBytesMut}
+import sosposix.core.info.{RLimit, SysInfo, TimeSpec, UtsName}
+import sosposix.linux.header.{render}
+import sosposix.linux.layout.{Layout, AUXV, DIRENT64, IOVEC, ITIMERVAL, RLIMIT, SIGACTION,
+                              SIGINFO, STAT, STATFS, SYSINFO, TERMIOS, TIMESPEC, TIMEVAL,
+                              UCONTEXT, UTSNAME, WINSIZE, write_rlimit, write_sysinfo,
+                              write_timespec, write_timeval, write_utsname}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// The table holds: fields have a width, when `disjoint` none overlaps
+/// another, and when `inside` each lies within the size.
+func sound<L: Layout>(layout: &L, inside: Bool, disjoint: Bool = true) {
+    let fields = layout.fields()
+    check(fields.len() > 0, "a layout has fields")
+    var i = 0
+    while i < fields.len() {
+        let a = fields[i].field
+        check(a.offset >= 0 && a.width > 0, "a field has a place")
+        if inside {
+            check(a.offset + a.width <= layout.size(), "a field lies inside its struct")
+        }
+        var j = i + 1
+        while disjoint && j < fields.len() {
+            let b = fields[j].field
+            check(a.offset + a.width <= b.offset || b.offset + b.width <= a.offset,
+                  "two fields share a byte")
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+func tables() {
+    sound(&STAT, true)
+    sound(&DIRENT64, false)
+    sound(&TERMIOS, true)
+    sound(&WINSIZE, true)
+    sound(&SIGACTION, true)
+    // A siginfo's fields after the third are members of a union.
+    sound(&SIGINFO, true, false)
+    sound(&UCONTEXT, true)
+    sound(&UTSNAME, true)
+    sound(&SYSINFO, true)
+    sound(&RLIMIT, true)
+    sound(&TIMESPEC, true)
+    sound(&TIMEVAL, true)
+    sound(&ITIMERVAL, true)
+    sound(&STATFS, true)
+    sound(&IOVEC, true)
+    sound(&AUXV, true)
+}
+
+/// What the byte at `at` of `buf` is.
+func at(buf: &[UInt8], i: Int) -> Int {
+    buf[i] as Int
+}
+
+/// The little-endian word of `width` bytes at `offset`.
+func word(buf: &[UInt8], offset: Int, width: Int) -> UInt64 {
+    var v: UInt64 = 0
+    var i = width
+    while i > 0 {
+        i = i - 1
+        v = (v << 8) | (buf[offset + i] as UInt64)
+    }
+    v
+}
+
+func view_of(buf: &var [UInt8]) unsafe -> CBytesMut {
+    let n = buf.len()
+    CBytesMut(addr: ((&var buf[0]) as UnsafePointer<UInt8>) as UInt, len: n)
+}
+
+func writers() unsafe {
+    var ts_buf: [UInt8; 16] = [0xAA; 16]
+    let ts = TimeSpec(sec: 0x1122_3344_5566, nsec: 987_654_321)
+    write_timespec(view_of(&var ts_buf), &ts)
+    check(word(&ts_buf, TIMESPEC.sec.offset, 8) == 0x1122_3344_5566, "timespec seconds")
+    check(word(&ts_buf, TIMESPEC.nsec.offset, 8) == 987_654_321, "timespec nanoseconds")
+
+    var tv_buf: [UInt8; 16] = [0xAA; 16]
+    write_timeval(view_of(&var tv_buf), &ts)
+    check(word(&tv_buf, TIMEVAL.sec.offset, 8) == 0x1122_3344_5566, "timeval seconds")
+    check(word(&tv_buf, TIMEVAL.usec.offset, 8) == 987_654, "timeval microseconds")
+
+    var rl_buf: [UInt8; 16] = [0xAA; 16]
+    let rl = RLimit(cur: 7, max: 0xFFFF_FFFF_FFFF_FFFF)
+    write_rlimit(view_of(&var rl_buf), &rl)
+    check(word(&rl_buf, RLIMIT.cur.offset, 8) == 7, "rlimit current")
+    check(word(&rl_buf, RLIMIT.max.offset, 8) == 0xFFFF_FFFF_FFFF_FFFF, "rlimit maximum")
+
+    var u_buf: [UInt8; 390] = [0xAA; 390]
+    let names = UtsName(sysname: "SOS", nodename: "n", release: "1.2", version: "v", machine: "m",
+                        domainname: "")
+    write_utsname(view_of(&var u_buf), &names)
+    check(at(&u_buf, UTSNAME.sysname.offset) == 0x53, "sysname starts S")
+    check(at(&u_buf, UTSNAME.sysname.offset + 3) == 0, "sysname ends in a NUL")
+    check(at(&u_buf, UTSNAME.sysname.offset + 64) == 0, "and is NULs to its end")
+    check(at(&u_buf, UTSNAME.nodename.offset) == 0x6E, "nodename")
+    check(at(&u_buf, UTSNAME.release.offset + 2) == 0x32, "release")
+    check(at(&u_buf, UTSNAME.domainname.offset) == 0, "an empty domainname")
+    check(at(&u_buf, 389) == 0, "the last byte is a NUL")
+
+    var s_buf: [UInt8; 112] = [0xAA; 112]
+    let info = SysInfo(uptime: 5, total_ram: 0x1_0000_0000, free_ram: 4096, procs: 1)
+    write_sysinfo(view_of(&var s_buf), &info)
+    check(word(&s_buf, SYSINFO.uptime.offset, 8) == 5, "uptime")
+    check(word(&s_buf, SYSINFO.totalram.offset, 8) == 0x1_0000_0000, "total ram")
+    check(word(&s_buf, SYSINFO.freeram.offset, 8) == 4096, "free ram")
+    check(word(&s_buf, SYSINFO.procs.offset, 2) == 1, "procs")
+    check(word(&s_buf, SYSINFO.mem_unit.offset, 4) == 1, "mem_unit")
+    check(word(&s_buf, SYSINFO.sharedram.offset, 8) == 0, "unset fields are zero")
+    check(word(&s_buf, SYSINFO.totalhigh.offset, 8) == 0, "and so is totalhigh")
+}
+
+func main() unsafe {
+    tables()
+    writers()
+    let text = render()
+    check(text.contains("#define LINUX_STAT_SIZE 128\n"), "the header has the stat size")
+    check(text.contains("X(S, st_ino, 8, 8, 1)"), "and a stat field")
+    if Env.contains("SOS_LAYOUT_HEADER") {
+        let path = try! Env.get("SOS_LAYOUT_HEADER")
+        let file = try! File.create(Path(s: path))
+        let bytes = try! text.to_data()
+        let written = try! file.write(bytes)
+        check(written == bytes.len(), "the header is written whole")
+    }
+}

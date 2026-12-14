@@ -205,10 +205,13 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # rt/ (`sosposix`, the backend, hosted with no `sos`
                    # dependency: core/ (the process's POSIX state, the
                    # start-up that builds it from a spawn record, `finish`,
-                   # `exit`, and `write` over the one `nsproto` client every
-                   # fd's writes go through), cabi/ (the C convention's errors
-                   # and its views of C memory), linux/ (the generated table
-                   # of Linux system call numbers, the decoder
+                   # `exit`, `write` over the one `nsproto` client every
+                   # fd's writes go through, and the answers that are fixed or
+                   # come from the record, the pool and the clock), cabi/ (the
+                   # C convention's errors and its views of C memory), linux/
+                   # (the generated table of Linux system call numbers, the
+                   # layouts of the Linux structs as tables of fields and the
+                   # header they are written out as, the decoder
                    # `__sos_syscall`) and the C that goes with each
                    # (glue/, linux/start.c); posix.ld is the link script of a
                    # POSIX image), port/ (`posixport`, the core on the kernel:
@@ -216,7 +219,8 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # record, and the core's calls into the kernel) and tests/
                    # (C programs of its cases: musl-smoke, binary128 with the
                    # vectors `tools/binary128_vectors.py` writes, start,
-                   # hello; core/, a Saw program under musl's start-up that
+                   # hello, answers; layouts.c, the layout check's C;
+                   # core/, a Saw program under musl's start-up that
                    # calls the core's operations directly; spawner/, the test
                    # root that launches one POSIX program with a spawn record,
                    # its arguments and fds the build input `spawnconfig`, and
@@ -429,8 +433,15 @@ defines, no `src/linux/` file holds `unsafe` (a raw pointer forces it),
 objects shows `glue/core.c` and `glue/support.c` leaving no musl symbol
 undefined and `glue/cabi.c` leaving `__errno_location` alone. Each
 `posix_split_mutant_*` case reads one fixture tree of
-`posix/tests/split-check/` and must see it refused by file and name. Per
-profile it writes
+`posix/tests/split-check/` and must see it refused by file and name.
+`_check_layouts` holds the Linux layout tables to musl's own structs: the
+hosted test of `posix/rt` (`tests/layouts.saw`) writes them as a C header, and
+`posix/tests/layouts.c` is compiled for aarch64 against it and musl's headers,
+its `_Static_assert`s holding every struct's size and every field's offset and
+width; `layouts_mutant` is the same check on a copy with one field of
+`LinuxStat` moved, which must stop at the assertion that names it. Both run
+with the hosted tests, and `--mutant layouts,layouts_mutant` runs them alone.
+Per profile it writes
 a profile description (JSON) and calls `sosimage native`, then `sosimage board`
 on the profile's `hal/<profile>/board.toml`,
 then `sosimage package` once for
