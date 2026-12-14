@@ -1528,6 +1528,10 @@ BINARY128_PKG = os.path.join(POSIX_DIR, "tests", "binary128")
 # the record, twice over.
 POSIX_SPAWNER_PKG = os.path.join(POSIX_DIR, "tests", "spawner")
 POSIX_START_PKG = os.path.join(POSIX_DIR, "tests", "start")
+POSIX_HELLO_PKG = os.path.join(POSIX_DIR, "tests", "hello")
+# The lines `posix_hello` writes in one `write`, as its sink prints them.
+_HELLO_LINES = [f"SOS fd1: line {i:02d} " + "x" * 241 + "\n"
+                for i in range(41)]
 POSIX_DEPTH_PKG = os.path.join(POSIX_DIR, "tests", "depth", "one", "two",
                                "prog")
 POSIX_POOL_BYTES = 0x100000
@@ -19681,6 +19685,40 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # The backend's first write. The test spawner launches a C program
+        # (`posix/tests/hello`) whose fds 1 and 2 are the spawner's sinks, each
+        # printing the lines written to it as `SOS fdN: LINE`. The program
+        # prints through `stdio` (a `writev` at its flush), writes 10 KiB with
+        # one `write`, forty-one numbered lines of 250 bytes, one of which
+        # straddles the 8 KiB boundary of a request, writes a line on fd 2 and
+        # exits 3. The sinks' lines are also held as one exact run
+        # (`expect_regex`), so a line that is missing, repeated or extra, or
+        # out of place, is red.
+        "name": "posix_hello",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_HELLO_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/hello.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       "SOS fd1: hello argc=2 argv1=arg one\n",
+                       "SOS fd1: env HELLO=world\n",
+                       "SOS fd1: long double 1.500000\n",
+                       *_HELLO_LINES,
+                       "SOS fd2: to stderr\n",
+                       "SOS spawner: exited 3\n",
+                       "SOS spawner: done"],
+        "expect_regex": [re.escape("SOS fd1: hello argc=2 argv1=arg one\n"
+                                   "SOS fd1: env HELLO=world\n"
+                                   "SOS fd1: long double 1.500000\n"
+                                   + "".join(_HELLO_LINES)
+                                   + "SOS fd2: to stderr\n")],
+        "expect_clean_exit": True,
+    },
+    {
         # A POSIX package five directories below `posix/` links and runs: the
         # link script finds the board script by name, from the linker's search
         # path, wherever the package is. The program returns 55.
@@ -24764,6 +24802,9 @@ def _posix_start_mutants(cases):
     - `posix_stack_overflow_mutant_fixed`: the stack sized at
       `POSIX_STACK_LEN` alone, so the arguments are on it in place of the
       program's own room, and the second run's recursion faults.
+    - `posix_hello_mutant_one_area`: a write over 4 KiB that lends one area
+      only, so the sink finds the request's bytes short and the 10 KiB
+      `write` fails.
     """
     by = {c["name"]: c for c in cases}
     return [
@@ -24807,6 +24848,12 @@ def _posix_start_mutants(cases):
              mutate=[("package", "posix/rt", "src/core/start.saw",
                       "stack_len: POSIX_STACK_LEN + page_up(arg_len))",
                       "stack_len: POSIX_STACK_LEN)")]),
+        dict(by["posix_hello"], name="posix_hello_mutant_one_area",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: line 00 "],
+             mutate=[("package", "posix/rt", "src/core/io.saw",
+                      "            while slot < AREAS && lent < n {\n",
+                      "            while slot < 1 && lent < n {\n")]),
     ]
 
 
@@ -27461,6 +27508,128 @@ HOSTED_MUTANTS = [
          new='if false { return BlockError.BadPath(number) }',
          test='block',
          why='a directory fd path with a NUL inside it is accepted'),
+    dict(name='posix-write-one-area', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='            while slot < AREAS && lent < n {\n',
+         new='            while slot < 1 && lent < n {\n',
+         test='write',
+         why='a write over 4 KiB never lends a second area'),
+    dict(name='posix-writev-no-gather', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='    if total <= PIPE_BUF {\n',
+         new='    if false {\n',
+         test='write',
+         why='a writev of at most PIPE_BUF bytes is not gathered into one area'),
+    dict(name='posix-write-past-short', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='        if count < n {\n',
+         new='        if false {\n',
+         test='write',
+         why='the write loop goes on past a request that answered short'),
+    dict(name='posix-write-peer-closed', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='    if status == CALL_PEER_CLOSED {\n        return Errno.EIO',
+         new='    if status == CALL_PEER_CLOSED {\n        return Errno.EPIPE',
+         test='write',
+         why='a server that is gone is not EIO'),
+    dict(name='posix-write-epipe', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='case EPIPE -> Errno.EPIPE,',
+         new='case EPIPE -> Errno.EIO,',
+         test='write',
+         why='a pipe with no reader is not EPIPE'),
+    dict(name='posix-path-scan-long', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/cabi/views.saw',
+         old='    while n < PATH_MAX {\n',
+         new='    while n <= PATH_MAX {\n',
+         test='cabi',
+         why='a string whose NUL is past PATH_MAX bytes is a path'),
+    dict(name='posix-iovec-sum', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/cabi/views.saw',
+         old='        if len < 0 || len > Int.max - total {\n',
+         new='        if len < 0 {\n',
+         test='cabi',
+         why='iovec lengths that sum past the largest Int are accepted'),
+    dict(name='posix-write-inline-edge', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='        if n <= MAX_INLINE_DATA {\n',
+         new='        if n < MAX_INLINE_DATA {\n',
+         test='write',
+         why='a request of exactly the inline room is lent'),
+    dict(name='posix-write-request-clamp', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='        if n > PIECE_BYTES {\n',
+         new='        if false {\n',
+         test='write',
+         why='a request is not held to 8 KiB'),
+    dict(name='posix-writev-piece-clamp', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='            if piece > AREA_BYTES {\n                piece = AREA_BYTES\n'
+             '            }\n            lend_read(slot, bufs[vector]',
+         new='            if false {\n                piece = AREA_BYTES\n'
+             '            }\n            lend_read(slot, bufs[vector]',
+         test='write',
+         why='a vector longer than 4 KiB is lent as one area'),
+    dict(name='posix-writev-past-short', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='        if count < asked {\n',
+         new='        if false {\n',
+         test='write',
+         why='the writev loop goes on past a request that answered short'),
+    dict(name='posix-write-partial', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='    if done > 0 {\n        return done',
+         new='    if false {\n        return done',
+         test='write',
+         why='an error after some bytes were written is the error'),
+    dict(name='posix-write-loses-count', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='        done = done + count\n        if count < n {',
+         new='        done = count\n        if count < n {',
+         test='write',
+         why='the write loop forgets the bytes of its earlier requests'),
+    dict(name='posix-write-count-unchecked', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='    if count > (asked as UInt64) {',
+         new='    if false {',
+         test='write',
+         why='a count past what the request asked is accepted'),
+    dict(name='posix-write-count-signed', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='    if count > (asked as UInt64) {',
+         new='    if Int.from(truncating: count) > asked {',
+         test='write',
+         why='a count with its top bit set is compared as a negative Int'),
+    dict(name='posix-write-wrong-fd', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='    return write_loop(number, buf)\n',
+         new='    return write_loop(number + 1, buf)\n',
+         test='write',
+         why='a write is sent on another fd'),
+    dict(name='posix-write-arm-swapped', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='let buf = try bytes(b, c) catch',
+         new='let buf = try bytes(c, b) catch',
+         test='write',
+         why='the write arm swaps the buffer and the length'),
+    dict(name='posix-writev-arm-swapped', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='let bufs = try iovecs(b, c) catch',
+         new='let bufs = try iovecs(c, b) catch',
+         test='write',
+         why='the writev arm swaps the array and the count'),
+    dict(name='posix-view-overflow', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/cabi/views.saw',
+         old='    UInt.from(truncating: len) - 1 <= UInt.max - at\n',
+         new='    true\n',
+         test='cabi',
+         why='a view that runs past the top of the address space is made'),
+    dict(name='posix-iovec-max', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/cabi/views.saw',
+         old='    if count < 0 || count > IOV_MAX {\n',
+         new='    if count < 0 || count > IOV_MAX + 1 {\n',
+         test='cabi',
+         why='more than IOV_MAX vectors are accepted'),
     dict(name='posix-arm-unlisted', package=os.path.join(POSIX_DIR, "rt"),
          file='src/linux/decode.saw',
          old='        case ExitGroup -> ret_void(exit(a)),\n',

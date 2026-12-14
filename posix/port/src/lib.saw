@@ -31,12 +31,14 @@
 //! runtime to allocate the table they are kept in.
 
 import sos.{System, Process, Pool, Memory, Mapping, MapAccess, QuotaKind, SosStatus, BootSet, BootHandleKind,
-            PipeInlet, PipeOutlet, HandleInfo, HandleKind, SystemRight, ProcessRight,
+            PipeInlet, PipeOutlet, PipeHandles, PipeAreas, HandleInfo, HandleKind, SystemRight,
+            ProcessRight,
             BOOT_SET_STORAGE_WORDS, sos_handle_info}
 import sos.rt.{ThreadBlock, enter_thread_block}
 import bootplan.{RESERVED_TAG_FIRST}
 import procproto.{FD_ROOM, TAG_FD, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD,
                   TAG_SIGNALS, fd_tag}
+import sosposix.core.io.{IoCall, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED}
 import sosposix.core.port.{Port, install}
 import sosposix.core.start.{Boot, BootKind, Layout, StartError, adopt, check_system, check_tags,
                             describe, measure,
@@ -113,6 +115,41 @@ extension Kept {
         try! self.chunks.push(move memory)
         try! self.maps.push(move mapping)
         base
+    }
+
+    /// The call `c` describes, made on fd `fd`'s inlet: its body and lends
+    /// sent, the reply copied back. A plain call, which returns only when the
+    /// exchange has ended, so the lends are the caller's again.
+    func call_fd(&self, fd: Int, c: UnsafePointer<IoCall>) unsafe -> Int {
+        if fd < 0 || fd >= self.inlets.len() {
+            return CALL_FAILED
+        }
+        if self.inlets[fd] == None {
+            return CALL_FAILED
+        }
+        var areas = PipeAreas.none()
+        var at = 0
+        while at < c[0].areas.len() {
+            let one = c[0].areas[at]
+            if one.len > 0 {
+                if one.write {
+                    areas.lend_write(at, one.addr, one.len)
+                } else {
+                    areas.lend_read(at, one.addr, one.len)
+                }
+            }
+            at = at + 1
+        }
+        var handles = PipeHandles.none()
+        let sent = self.inlets[fd]!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
+        match sent {
+            case Ok(msg) -> {
+                c[0].reply = msg.bytes
+                c[0].reply_len = msg.len
+                CALL_OK
+            },
+            case Err(status) -> if status == SosStatus.PeerClosed { CALL_PEER_CLOSED } else { CALL_FAILED },
+        }
     }
 
     /// Take the inlet of each fd from the boot set, which holds the ones the
@@ -316,7 +353,7 @@ func start(boot: UInt, kept: &var Kept, layout: &var Layout) unsafe {
     try record_map.unmap() catch {
         panic("sosposix: start-up: the spawn record cannot be unmapped: {}", error)
     }
-    install(Port(exit: port_exit, random: port_random))
+    install(Port(exit: port_exit, random: port_random, call: port_call))
 }
 
 /// The part of the start-up that reads the record's bytes: how long a stack
@@ -395,6 +432,12 @@ func port_random(at: UInt, len: UInt) unsafe sync -> Int {
         }
     }
     failed
+}
+
+/// The core's `call`: the call at `call`, on fd `fd`'s inlet.
+func port_call(fd: Int, call: UInt) unsafe sync -> Int {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].call_fd(fd, call as UnsafePointer<IoCall>)
 }
 
 /// The first constructor of the C runtime's `.init_array` (`linux/start.c`

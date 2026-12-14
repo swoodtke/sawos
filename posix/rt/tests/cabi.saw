@@ -1,0 +1,136 @@
+// The C boundary's views: a pointer and a length, a string, an iovec array and
+// a C int, and each refusal.
+
+import sosposix.cabi.views.{CBytes, IOV_MAX, PATH_MAX, bytes, bytes_mut, fd, iovecs, path}
+import sosposix.core.errno.{Errno}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func err_of<T>(r: Result<T, Errno>) -> Errno? {
+    match r {
+        case Ok(_) -> None,
+        case Err(e) -> e,
+    }
+}
+
+func addr_of(v: &Vector<UInt8>) unsafe -> Int {
+    Int.from(truncating: ((&v[0]) as UnsafePointer<UInt8>) as UInt)
+}
+
+/// A string of `n` bytes of `a` and then a NUL, followed by a byte that is not
+/// one, so a scan that runs past the NUL has something to find.
+func string_of(n: Int) -> Vector<UInt8> {
+    var v = Vector<UInt8>()
+    var i = 0
+    while i < n {
+        try! v.push(0x61)
+        i = i + 1
+    }
+    try! v.push(0)
+    try! v.push(0x62)
+    move v
+}
+
+func main() unsafe {
+    views()
+    fds()
+    paths()
+    vectors()
+    limits()
+}
+
+func views() {
+    let r = try! bytes(4096, 10)
+    check(r.addr == 4096 && r.len == 10, "a pointer and a length")
+    check(r.at(3) == 4099, "an address inside it")
+    let w = try! bytes_mut(4096, 0)
+    check(w.addr == 4096 && w.len == 0, "a view to write, empty")
+    check(err_of(bytes(4096, 0 - 1)) == Errno.EINVAL, "a length with its top bit set")
+}
+
+func fds() {
+    check(fd(3).number == 3, "an fd")
+    check(fd(0 - 1).number == 0 - 1, "a negative fd")
+    // The high half of the argument word is not the int's.
+    check(fd(0x1_0000_0007).number == 7, "only the low 32 bits")
+    check(fd(0xFFFF_FFFF).number == 0 - 1, "a C int of -1 in a zero-extended word")
+}
+
+func paths() unsafe {
+    let longest = string_of(PATH_MAX - 1)
+    let p = try! path(addr_of(&longest))
+    check(p.len == PATH_MAX - 1, "the longest path")
+    let empty = string_of(0)
+    let blank = try! path(addr_of(&empty))
+    check(blank.len == 0, "an empty path")
+    let none = string_of(PATH_MAX)
+    check(err_of(path(addr_of(&none))) == Errno.ENAMETOOLONG, "no NUL in PATH_MAX bytes")
+}
+
+func vectors() unsafe {
+    // Three iovecs: base, length, base, length, ...
+    var words = Vector<Int>()
+    try! words.push(4096)
+    try! words.push(10)
+    try! words.push(8192)
+    try! words.push(0)
+    try! words.push(12288)
+    try! words.push(5000)
+    let at = Int.from(truncating: ((&words[0]) as UnsafePointer<Int>) as UInt)
+    let list = try! iovecs(at, 3)
+    check(list.len() == 3, "three views")
+    check(list[0].addr == 4096 && list[0].len == 10, "the first")
+    check(list[1].len == 0, "an empty one stays")
+    check(list[2].addr == 12288 && list[2].len == 5000, "the third")
+    let nothing = try! iovecs(at, 0)
+    check(nothing.len() == 0, "no vectors")
+    check(err_of(iovecs(at, 0 - 1)) == Errno.EINVAL, "a negative count")
+    check(err_of(iovecs(at, IOV_MAX + 1)) == Errno.EINVAL, "a count past IOV_MAX")
+
+    var bad = Vector<Int>()
+    try! bad.push(4096)
+    try! bad.push(0 - 1)
+    let bad_at = Int.from(truncating: ((&bad[0]) as UnsafePointer<Int>) as UInt)
+    check(err_of(iovecs(bad_at, 1)) == Errno.EINVAL, "a negative length")
+
+    var huge = Vector<Int>()
+    try! huge.push(4096)
+    try! huge.push(Int.max)
+    try! huge.push(8192)
+    try! huge.push(1)
+    let huge_at = Int.from(truncating: ((&huge[0]) as UnsafePointer<Int>) as UInt)
+    check(err_of(iovecs(huge_at, 2)) == Errno.EINVAL, "lengths that sum past the largest Int")
+}
+
+func limits() unsafe {
+    // A view may end at the very top of the address space and no further.
+    let top = 0 - 4096
+    check(err_of(bytes(top, 4096)) == None, "bytes ending at the top")
+    check(err_of(bytes(top, 4097)) == Errno.EFAULT, "bytes past the top")
+    check(err_of(bytes_mut(top, 4096)) == None, "bytes to write ending at the top")
+    check(err_of(bytes_mut(top, 4097)) == Errno.EFAULT, "bytes to write past the top")
+    check(err_of(bytes(0, 0)) == None, "no bytes at 0")
+    var words = Vector<Int>()
+    try! words.push(top)
+    try! words.push(4097)
+    let at = Int.from(truncating: ((&words[0]) as UnsafePointer<Int>) as UInt)
+    check(err_of(iovecs(at, 1)) == Errno.EFAULT, "an iovec past the top")
+
+    // Exactly IOV_MAX vectors are accepted, one more is not.
+    var many = Vector<Int>()
+    var i = 0
+    while i < IOV_MAX + 1 {
+        try! many.push(4096)
+        try! many.push(1)
+        i = i + 1
+    }
+    let many_at = Int.from(truncating: ((&many[0]) as UnsafePointer<Int>) as UInt)
+    let all = try! iovecs(many_at, IOV_MAX)
+    check(all.len() == IOV_MAX, "IOV_MAX vectors")
+    check(err_of(iovecs(many_at, IOV_MAX + 1)) == Errno.EINVAL, "IOV_MAX + 1 vectors")
+}

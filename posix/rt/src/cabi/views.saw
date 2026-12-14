@@ -1,0 +1,144 @@
+//! The C boundary's views: the one place a C argument becomes a Saw value.
+//!
+//! A pointer and a length is a `CBytes` (bytes the core reads) or a
+//! `CBytesMut` (bytes it writes), a NUL-terminated string is a `Path`, an
+//! `iovec` array is a list of views and a C `int` is an `Fd`. Every front end
+//! builds its arguments here, and no front end reads C memory by other means.
+//!
+//! A view does not ask whether its memory is the process's. A buffer it does
+//! not own ends the process at the kernel's send, and a string it does not own
+//! at the first load of the scan for its NUL.
+
+import sosposix.core.errno.{Errno}
+
+/// The most bytes of a path the scan looks at, the NUL among them.
+public static PATH_MAX: Int = 4096
+
+/// The most vectors of an `iovec` array.
+public static IOV_MAX: Int = 1024
+
+/// Bytes the core reads: `len` bytes at `addr`.
+public struct CBytes {
+    public addr: UInt,
+    public len: Int,
+}
+
+/// Bytes the core writes: `len` bytes at `addr`.
+public struct CBytesMut {
+    public addr: UInt,
+    public len: Int,
+}
+
+/// A NUL-terminated string: `len` bytes at `addr` before the NUL.
+public struct Path {
+    public addr: UInt,
+    public len: Int,
+}
+
+/// A file descriptor number, as a C `int` carries it. It may be negative or
+/// past the table; the core answers `EBADF` for those.
+public struct Fd {
+    public number: Int,
+}
+
+@synthesize
+extension Fd: Equatable {}
+
+/// Whether the `len` bytes at `addr` end inside the address space: the address
+/// of their last byte is a number, so no offset into the view overflows.
+func fits(addr: Int, len: Int) -> Bool {
+    if len == 0 {
+        return true
+    }
+    let at = UInt.from(truncating: addr)
+    UInt.from(truncating: len) - 1 <= UInt.max - at
+}
+
+/// The `len` bytes at `addr`, to read. A length with its top bit set, which no
+/// object has, is `EINVAL`, and bytes that run past the top of the address
+/// space are `EFAULT`.
+public func bytes(addr: Int, len: Int) -> Result<CBytes, Errno> {
+    if len < 0 {
+        return Errno.EINVAL
+    }
+    if not fits(addr, len) {
+        return Errno.EFAULT
+    }
+    return CBytes(addr: UInt.from(truncating: addr), len: len)
+}
+
+/// The `len` bytes at `addr`, to write into.
+public func bytes_mut(addr: Int, len: Int) -> Result<CBytesMut, Errno> {
+    if len < 0 {
+        return Errno.EINVAL
+    }
+    if not fits(addr, len) {
+        return Errno.EFAULT
+    }
+    return CBytesMut(addr: UInt.from(truncating: addr), len: len)
+}
+
+/// The C `int` held in the low 32 bits of the argument word `word`.
+public func fd(word: Int) -> Fd {
+    Fd(number: Int32.from(truncating: word) as Int)
+}
+
+/// The string at `addr`: its NUL must lie within the first `PATH_MAX` bytes,
+/// or it is `ENAMETOOLONG`. A path of `PATH_MAX - 1` bytes is the longest.
+public func path(addr: Int) unsafe -> Result<Path, Errno> {
+    let at = UInt.from(truncating: addr)
+    let p = at as UnsafePointer<UInt8>
+    var n = 0
+    while n < PATH_MAX {
+        if p[n] == 0 {
+            return Path(addr: at, len: n)
+        }
+        n = n + 1
+    }
+    return Errno.ENAMETOOLONG
+}
+
+/// The `count` vectors of the `iovec` array at `addr`, as views. A count
+/// below 0 or above `IOV_MAX`, a negative length, or lengths that sum past
+/// the largest `Int` are `EINVAL`.
+public func iovecs(addr: Int, count: Int) unsafe -> Result<Vector<CBytes>, Errno> {
+    if count < 0 || count > IOV_MAX {
+        return Errno.EINVAL
+    }
+    var out = Vector<CBytes>()
+    let words = UInt.from(truncating: addr) as UnsafePointer<Int>
+    var total = 0
+    var i = 0
+    while i < count {
+        let base = words[2 * i]
+        let len = words[2 * i + 1]
+        if len < 0 || len > Int.max - total {
+            return Errno.EINVAL
+        }
+        total = total + len
+        let view = try bytes(base, len)
+        try out.push(view) catch {
+            return Errno.ENOMEM
+        }
+        i = i + 1
+    }
+    return move out
+}
+
+extension CBytes {
+    /// The address of byte `offset`, for a lend.
+    public func at(&self, offset: Int) -> UInt {
+        self.addr + UInt.from(truncating: offset)
+    }
+
+    /// Copy `n` bytes from `offset` to the memory at `dst`.
+    public func copy_to(&self, offset: Int, n: Int, dst: UInt) unsafe {
+        let p = self.addr as UnsafePointer<UInt8>
+        let q = dst as UnsafePointer<UInt8>
+        var i = 0
+        while i < n {
+            q[i] = p[offset + i]
+            i = i + 1
+        }
+    }
+}

@@ -1,0 +1,313 @@
+//! The core's I/O: the one `nsproto` client every fd's transfers go through,
+//! and `write` and `write_vec` over it.
+//!
+//! # The transport
+//!
+//! A request is one plain call on a description's inlet: a body and up to
+//! `AREAS` lent ranges of the caller's memory, each `Read` (the server may read
+//! it) or `Write`, answered by one reply body. The core describes a call in
+//! `IoCall`, one record in its static storage that the kernel side's function
+//! (`Port.call`) reads and answers into, so a call passes two words: the fd and
+//! the record's address. A call is made by the main thread alone, which is why
+//! one record serves.
+//!
+//! # Writes
+//!
+//! A request moves at most `PIECE_BYTES`. Its bytes ride inline in the body
+//! when they fit `MAX_INLINE_DATA`, and otherwise are lent: one `Read` area up
+//! to `AREA_BYTES`, or two adjacent ones. A longer write is a request per
+//! `PIECE_BYTES`, looping until every byte is written or a request answers
+//! short, and the answer is then the count so far.
+//!
+//! `write_vec` lends the vectors' bytes as areas, `AREAS` pieces of at most
+//! `AREA_BYTES` a request, and gathers a total of at most `PIPE_BUF` bytes into
+//! one buffer of the core's static storage first, so a pipe write that must be
+//! atomic is one area.
+
+import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, MAX_INLINE_DATA, PIECE_BYTES, Frame, NsErr, Reply,
+                Request}
+import sosposix.cabi.views.{CBytes, Fd}
+import sosposix.core.errno.{Errno}
+import sosposix.core.ops.{finish}
+import sosposix.core.port.{port}
+import sosposix.core.state.{fd_entry}
+
+/// The most bytes a write is atomic for on a pipe, and so the most a `writev`
+/// gathers into one area.
+public static PIPE_BUF: Int = 4096
+
+/// What `Port.call` answers: the call was answered and `IoCall.reply` holds
+/// the reply; the server end is gone; any other failure.
+public static CALL_OK: Int = 0
+public static CALL_PEER_CLOSED: Int = 1
+public static CALL_FAILED: Int = 2
+
+/// One lent range: `len` bytes at `addr`, for the server to write when
+/// `write`, to read otherwise. A length of 0 is a slot not lent.
+public struct Lend {
+    public addr: UInt,
+    public len: UInt,
+    public write: Bool,
+}
+
+/// A call: the request's body and its lends, and where the reply goes.
+public struct IoCall {
+    public body: [UInt8; BODY_BYTES],
+    public body_len: UInt,
+    public areas: [Lend; AREAS],
+    public reply: [UInt8; BODY_BYTES],
+    public reply_len: UInt,
+}
+
+static NO_LEND: Lend = Lend(addr: 0, len: 0, write: false)
+
+/// The call being made.
+unsafe static var CALL: IoCall = IoCall(
+    body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
+    reply: [0; BODY_BYTES], reply_len: 0)
+
+/// Where a `writev` of at most `PIPE_BUF` bytes is gathered.
+unsafe static var GATHER: [UInt8; PIPE_BUF] = [0; PIPE_BUF]
+
+func call_at() unsafe -> UInt {
+    ((&var CALL) as UnsafePointer<IoCall>) as UInt
+}
+
+func gather_at() unsafe -> UInt {
+    ((&var GATHER[0]) as UnsafePointer<UInt8>) as UInt
+}
+
+/// The core's error for a status a server answered.
+public func errno_of(status: NsErr) -> Errno {
+    match status {
+        case EPERM -> Errno.EPERM,
+        case ENOENT -> Errno.ENOENT,
+        case ESRCH -> Errno.ESRCH,
+        case EINTR -> Errno.EINTR,
+        case ENXIO -> Errno.ENXIO,
+        case E2BIG -> Errno.E2BIG,
+        case ENOEXEC -> Errno.ENOEXEC,
+        case EBADF -> Errno.EBADF,
+        case ECHILD -> Errno.ECHILD,
+        case EAGAIN -> Errno.EAGAIN,
+        case ENOMEM -> Errno.ENOMEM,
+        case EACCES -> Errno.EACCES,
+        case EBUSY -> Errno.EBUSY,
+        case ETXTBSY -> Errno.EBUSY,
+        case EEXIST -> Errno.EEXIST,
+        case EXDEV -> Errno.EXDEV,
+        case ENODEV -> Errno.ENODEV,
+        case ENOTDIR -> Errno.ENOTDIR,
+        case EISDIR -> Errno.EISDIR,
+        case EINVAL -> Errno.EINVAL,
+        case ENFILE -> Errno.ENFILE,
+        case EMFILE -> Errno.EMFILE,
+        case ENOTTY -> Errno.ENOTTY,
+        case EFBIG -> Errno.EFBIG,
+        case ENOSPC -> Errno.ENOSPC,
+        case ESPIPE -> Errno.ESPIPE,
+        case EROFS -> Errno.EROFS,
+        case EMLINK -> Errno.EMLINK,
+        case EPIPE -> Errno.EPIPE,
+        case ERANGE -> Errno.ERANGE,
+        case ENAMETOOLONG -> Errno.ENAMETOOLONG,
+        case ENOSYS -> Errno.ENOSYS,
+        case ENOTEMPTY -> Errno.ENOTEMPTY,
+        case Ok -> Errno.EIO,
+        case EIO -> Errno.EIO,
+    }
+}
+
+func clear_lends() unsafe {
+    CALL.areas = [NO_LEND; AREAS]
+}
+
+func lend_read(slot: Int, addr: UInt, len: Int) unsafe {
+    CALL.areas[slot] = Lend(addr: addr, len: UInt.from(truncating: len), write: false)
+}
+
+/// Send `req` on fd `fd` with the lends in `CALL.areas`, and answer the count
+/// the reply carries. A write that finds no reader is answered `EPIPE` here
+/// and no signal is raised: a signal belongs to the signal state.
+func transact(fd: Int, req: &Request) unsafe -> Result<UInt64, Errno> {
+    let frame = req.encode()
+    CALL.body = frame.bytes
+    CALL.body_len = frame.len
+    let status = port().call(fd, call_at())
+    // The kernel answers `PeerClosed` when the server itself is gone. A pipe
+    // with no reader is the pipe service's own `EPIPE` reply.
+    if status == CALL_PEER_CLOSED {
+        return Errno.EIO
+    }
+    if status != CALL_OK {
+        return Errno.EIO
+    }
+    var reply = Frame.zeroed(CALL.reply_len)
+    reply.bytes = CALL.reply
+    let said = try reply.status() catch {
+        return Errno.EIO
+    }
+    if said != NsErr.Ok {
+        return errno_of(said)
+    }
+    let count = try Reply.counted(&reply) catch {
+        return Errno.EIO
+    }
+    return count
+}
+
+/// The count of a request that asked `asked` bytes: a server cannot have moved
+/// more, and a count too large for an `Int` is more than any request asks.
+func moved(count: UInt64, asked: Int) -> Result<Int, Errno> {
+    if count > (asked as UInt64) {
+        return Errno.EIO
+    }
+    return Int.from(truncating: count)
+}
+
+/// What a write answers when a request fails after `done` bytes were written:
+/// those bytes, or the error when there are none.
+func partial(done: Int, error: Errno) -> Result<Int, Errno> {
+    if done > 0 {
+        return done
+    }
+    return error
+}
+
+/// Write `buf` to fd `fd`, a request per `PIECE_BYTES`.
+func write_loop(fd: Int, buf: CBytes) unsafe -> Result<Int, Errno> {
+    var done = 0
+    while done < buf.len {
+        var n = buf.len - done
+        if n > PIECE_BYTES {
+            n = PIECE_BYTES
+        }
+        clear_lends()
+        var req = Request.write(UInt32.from(truncating: n))
+        if n <= MAX_INLINE_DATA {
+            var inline: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+            buf.copy_to(done, n, ((&var inline[0]) as UnsafePointer<UInt8>) as UInt)
+            req = req.with_inline(&inline, n)
+        } else {
+            var slot = 0
+            var lent = 0
+            while slot < AREAS && lent < n {
+                var piece = n - lent
+                if piece > AREA_BYTES {
+                    piece = AREA_BYTES
+                }
+                lend_read(slot, buf.at(done + lent), piece)
+                lent = lent + piece
+                slot = slot + 1
+            }
+        }
+        let said = try transact(fd, &req) catch {
+            return partial(done, error)
+        }
+        let count = try moved(said, n) catch {
+            return partial(done, error)
+        }
+        done = done + count
+        if count < n {
+            break
+        }
+    }
+    return done
+}
+
+/// The bytes of all the vectors.
+func total_of(bufs: &Vector<CBytes>) -> Int {
+    var total = 0
+    var i = 0
+    while i < bufs.len() {
+        total = total + bufs[i].len
+        i = i + 1
+    }
+    total
+}
+
+/// Write the vectors to fd `fd`, `AREAS` pieces of at most `AREA_BYTES` a
+/// request.
+func write_pieces(fd: Int, bufs: &Vector<CBytes>) unsafe -> Result<Int, Errno> {
+    var done = 0
+    var vector = 0
+    var offset = 0
+    while vector < bufs.len() {
+        clear_lends()
+        var slot = 0
+        var asked = 0
+        while slot < AREAS && vector < bufs.len() {
+            let left = bufs[vector].len - offset
+            if left == 0 {
+                vector = vector + 1
+                offset = 0
+                continue
+            }
+            var piece = left
+            if piece > AREA_BYTES {
+                piece = AREA_BYTES
+            }
+            lend_read(slot, bufs[vector].at(offset), piece)
+            slot = slot + 1
+            asked = asked + piece
+            offset = offset + piece
+        }
+        if asked == 0 {
+            break
+        }
+        let req = Request.write(UInt32.from(truncating: asked))
+        let said = try transact(fd, &req) catch {
+            return partial(done, error)
+        }
+        let count = try moved(said, asked) catch {
+            return partial(done, error)
+        }
+        done = done + count
+        if count < asked {
+            break
+        }
+    }
+    return done
+}
+
+func open_fd(fd: Fd) -> Result<Int, Errno> {
+    if not fd_entry(fd.number).open {
+        return Errno.EBADF
+    }
+    return fd.number
+}
+
+/// Write `buf` to `fd`: every byte, or as many as a request answered before
+/// one answered short.
+public func write(fd: Fd, buf: CBytes) unsafe -> Result<Int, Errno> {
+    finish(write_checked(fd, buf))
+}
+
+func write_checked(fd: Fd, buf: CBytes) unsafe -> Result<Int, Errno> {
+    let number = try open_fd(fd)
+    return write_loop(number, buf)
+}
+
+/// Write the vectors `bufs` to `fd` in order, as `write` does one.
+public func write_vec(fd: Fd, bufs: &Vector<CBytes>) unsafe -> Result<Int, Errno> {
+    finish(write_vec_checked(fd, &bufs))
+}
+
+func write_vec_checked(fd: Fd, bufs: &Vector<CBytes>) unsafe -> Result<Int, Errno> {
+    let number = try open_fd(fd)
+    let total = total_of(&bufs)
+    if total == 0 {
+        return 0
+    }
+    if total <= PIPE_BUF {
+        var at = 0
+        var i = 0
+        while i < bufs.len() {
+            bufs[i].copy_to(0, bufs[i].len, gather_at() + UInt.from(truncating: at))
+            at = at + bufs[i].len
+            i = i + 1
+        }
+        return write_loop(number, CBytes(addr: gather_at(), len: total))
+    }
+    return write_pieces(number, &bufs)
+}

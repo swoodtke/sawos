@@ -10,9 +10,17 @@
 //   TAG_RECORD   the record, Map
 //   TAG_POOL     a sibling of the RAM pool: Allocate, Map, MapWrite, Transfer,
 //                Mint
-//   TAG_FD + n   one end of a pipe it holds the other end of, for each fd
+//   TAG_FD + n   one end of a connection it serves the other end of, for each
+//                fd: a sink
 //
-// It starts the program under `TAG_SYSTEM`, waits for its death and prints it:
+// A sink answers `nsproto`'s `Write` (the bytes inline in the request, or read
+// from each area the request lends, within the lengths its meta gives) with
+// the count written, and any other op with `EINVAL`. Each line written is
+// printed as `SOS fdN: LINE`, a partial line held until its newline or the
+// program's death.
+//
+// It starts the program under `TAG_SYSTEM`, serves the sinks until the program
+// dies and prints its death:
 //
 //   SOS spawner: exited N
 //   SOS spawner: faulted cause=Trap class=0x24      (a hardware fault: the
@@ -25,7 +33,8 @@
 
 import sos.{System, Process, Memory, Pool, Waiter, SosStatus, SystemRight, PoolRight,
             MemoryRight, MapAccess, ProcessDeath, QuotaKind, DeathCause, PipeInlet, PipeOutlet,
-            BootHandle}
+            BootHandle, AttachMode, PipeHandles, PipeMsg, PipeRequest, WaitResult}
+import nsproto.{Frame, NsErr, NsOp, Reply, Request}
 import procproto.{BlockBuilder, RecordHeader, RECORD_HEADER_BYTES,
                   FdKind, TAG_SYSTEM, TAG_RECORD, TAG_POOL, fd_tag, write_header,
                   read_record}
@@ -35,6 +44,8 @@ static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
 
 static KEY_DEATH: UInt = 39
+/// Fd `n`'s sink is attached under `KEY_SINK + n`.
+static KEY_SINK: UInt = 64
 
 /// The record the program is given: the fixed fields of a first process of a
 /// session, as `procd` gives the first program it runs.
@@ -120,15 +131,17 @@ func launch(system: &System, proc: &Process, image: &Memory, dest: &Memory, pool
     let boot = try system.mint(rights: CHILD_SYSTEM)
     try give_system(&child, move boot, TAG_SYSTEM)
 
-    // Each fd is a connection whose far end this process holds until the run
-    // is over.
+    // Each fd is a connection whose far end this process serves as a sink until
+    // the run is over.
     var kept = Vector<PipeOutlet>()
+    var sinks = Vector<Sink>()
     let numbers = fd_numbers(run)
     var i = 0
     while i < numbers.len() {
         let (inlet, outlet) = try proc.pipe_create()
         try give_inlet(&child, move inlet, fd_tag(numbers[i]))
-        try! kept.push(move outlet)
+        try give_outlet(&waiter, move outlet, KEY_SINK + (numbers[i] as UInt))
+        try! sinks.push(Sink(fd: numbers[i], line: StringBuilder()))
         i = i + 1
     }
 
@@ -143,11 +156,169 @@ func launch(system: &System, proc: &Process, image: &Memory, dest: &Memory, pool
     }
 
     try child.start(boot_tag: TAG_SYSTEM)
-    let wake = try waiter.wait()
-    let _ = move wake
+    while true {
+        let wake = try waiter.wait()
+        let key = wake.key
+        if key == KEY_DEATH {
+            break
+        }
+        var s = 0
+        while s < sinks.len() {
+            if KEY_SINK + (sinks[s].fd as UInt) == key {
+                sink_delivery(&var sinks[s], &waiter, move wake)
+                break
+            }
+            s = s + 1
+        }
+    }
     let death = try child.death()
+    var s = 0
+    while s < sinks.len() {
+        sinks[s].flush()
+        s = s + 1
+    }
     show(&death)
     return
+}
+
+// =============================================================================
+// The sinks
+// =============================================================================
+
+/// One fd's sink: the fd's number and the line being written.
+struct Sink {
+    fd: Int
+    line: StringBuilder
+}
+
+extension Sink: NoCopy {}
+
+extension Sink {
+    /// Print the line held, if any.
+    func flush(&var self) {
+        if self.line.len() > 0 {
+            print("SOS fd{}: {}", self.fd, self.line.build())
+            self.line.clear()
+        }
+    }
+
+    /// Take `n` bytes of `SINK_BUF` as written: each newline ends a line.
+    func feed(&var self, n: Int) unsafe {
+        var i = 0
+        while i < n {
+            let b = SINK_BUF[i]
+            if b == 0x0A {
+                self.flush()
+                i = i + 1
+                continue
+            }
+            try! self.line.append(Byte(b))
+            i = i + 1
+        }
+    }
+}
+
+static SINK_BYTES: Int = 8192
+
+/// The bytes of one request, read before they are printed.
+unsafe static var SINK_BUF: [UInt8; SINK_BYTES] = [0; SINK_BYTES]
+
+static KIND_MESSAGE: Int = 0
+static KIND_GONE: Int = 1
+static KIND_OTHER: Int = 2
+
+func kind_of(r: &WaitResult) -> Int {
+    match r.what {
+        case Message(_, _) -> KIND_MESSAGE,
+        case Readable(state) -> match state {
+            case PeerGone -> KIND_GONE,
+            case Msg -> KIND_OTHER,
+        },
+        case _ -> KIND_OTHER,
+    }
+}
+
+/// A delivery on a sink's connection: a request, or the program's last inlet
+/// gone, which ends the attachment.
+func sink_delivery(sink: &var Sink, waiter: &Waiter, wake: WaitResult) unsafe {
+    if kind_of(&wake) == KIND_GONE {
+        let _ = waiter.remove(KEY_SINK + (sink.fd as UInt))
+        return
+    }
+    var w = move wake
+    let (_, what) = (move w).open()
+    match what {
+        case Message(m, r) -> sink_request(&var sink, move m, move r),
+        case _ -> {},
+    }
+}
+
+func answer(request: PipeRequest, f: &Frame) {
+    var handles = PipeHandles.none()
+    var r = move request
+    let _ = (move r).reply_with(&f.bytes, f.len, &var handles)
+}
+
+/// Serve one request: a `Write` is printed and counted, anything else is
+/// `EINVAL`.
+func sink_request(sink: &var Sink, m: PipeMsg, r: PipeRequest) unsafe {
+    var msg = move m
+    let frame = Frame(len: msg.len, bytes: msg.bytes)
+    var lent = [0, 0]
+    var k = 0
+    while k < 2 {
+        match msg.areas[k].access {
+            case Read -> { lent[k] = msg.areas[k].len as Int },
+            case _ -> {},
+        }
+        k = k + 1
+    }
+    // Whatever handles the message carried are released before it is served.
+    let _ = move msg
+    var request = move r
+    let req = try Request.decode(&frame) catch {
+        answer(move request, &Reply.status(NsErr.EINVAL))
+        return
+    }
+    let n = req.a as Int
+    if req.op != NsOp.Write || n > SINK_BYTES {
+        answer(move request, &Reply.status(NsErr.EINVAL))
+        return
+    }
+    if req.is_inline() {
+        if req.inline_len != n {
+            answer(move request, &Reply.status(NsErr.EINVAL))
+            return
+        }
+        var i = 0
+        while i < n {
+            SINK_BUF[i] = req.inline[i]
+            i = i + 1
+        }
+    } else {
+        var at = 0
+        k = 0
+        while k < 2 && at < n {
+            var take = n - at
+            if take > lent[k] {
+                take = lent[k]
+            }
+            if take > 0 {
+                let _ = try request.read_area(k, 0, &var SINK_BUF[at..(at + take)]) catch {
+                    answer(move request, &Reply.status(NsErr.EIO))
+                    return
+                }
+                at = at + take
+            }
+            k = k + 1
+        }
+        if at != n {
+            answer(move request, &Reply.status(NsErr.EINVAL))
+            return
+        }
+    }
+    sink.feed(n)
+    answer(move request, &Reply.count(n as UInt64))
 }
 
 
@@ -267,6 +438,15 @@ func give_pool(child: &Process, pool: Pool, tag: UInt) -> Result<Void, SosStatus
 
 func give_system(child: &Process, system: System, tag: UInt) -> Result<Void, SosStatus> {
     try child.give(system: move system, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_outlet(waiter: &Waiter, outlet: PipeOutlet, key: UInt) -> Result<Void, SosStatus> {
+    try waiter.give(outlet: move outlet, key: key, mode: AttachMode.Persistent) catch {
         let (why, back) = move error
         let _ = move back
         return why

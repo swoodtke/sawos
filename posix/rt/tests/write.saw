@@ -1,0 +1,650 @@
+// The core's `write` and `write_vec` over the fake transport, with the pipe
+// service as the server: each request's shape as the server sees it (inline,
+// or the areas lent and their lengths), the loop over 8 KiB requests, a short
+// answer ending it, a `writev` gathered into one area or lent in pieces, and
+// the errors a write answers.
+
+import nscore.areas.{Incoming, Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{AreaAccess}
+import nsproto.{Frame, NsErr, Reply, Request}
+import pipeserve.core.{PipeCore}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, serve, Ends}
+import pipeserve.ring.{Store}
+import sosposix.cabi.views.{CBytes, Fd}
+import sosposix.core.errno.{Errno}
+import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, IoCall, write, write_vec}
+import sosposix.core.port.{Port, install}
+import sosposix.linux.decode.{sos_syscall}
+import sosposix.linux.syscall.{LinuxSyscall}
+import procproto.{BlockBuilder, FdKind, RECORD_HEADER_BYTES, RecordHeader, write_header}
+import sosposix.core.start.{Boot, BootKind, adopt, measure}
+import sosposix.core.state.{reset}
+
+/// What the server saw of one request.
+struct Seen {
+    inline: Bool
+    asked: Int
+    a0: Int
+    a1: Int
+}
+
+static BLANK: Seen = Seen(inline: false, asked: 0, a0: 0, a1: 0)
+
+unsafe static var NET_AT: UInt = 0
+unsafe static var CORE_AT: UInt = 0
+unsafe static var STORE_AT: UInt = 0
+/// The write end's slot, which every fd of the test is a connection to.
+unsafe static var SLOT: Int = 0
+unsafe static var SEEN: [Seen; 8] = [BLANK; 8]
+unsafe static var SEEN_N: Int = 0
+/// A status `call` answers without sending, or -1.
+unsafe static var FORCE: Int = -1
+/// The request, by its place in the call's sequence, whose answer is replaced
+/// by `OVER`, or -1.
+unsafe static var OVER_AT: Int = -1
+unsafe static var OVER: Frame = Frame(len: 0, bytes: [0; 128])
+/// The only fd the test has open: a call on any other is as a closed fd's.
+static OPEN_FD: Int = 3
+
+func fake_exit(code: UInt) sync {}
+
+func fake_random(at: UInt, len: UInt) sync -> Int {
+    0
+}
+
+/// One request: the server takes it from its inbox as the kernel would hand
+/// it, records what it saw, serves it and gives the answer back.
+func fake_call(fd: Int, call: UInt) unsafe sync -> Int {
+    if fd != OPEN_FD {
+        return CALL_FAILED
+    }
+    if FORCE >= 0 {
+        return FORCE
+    }
+    let c = call as UnsafePointer<IoCall>
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<PipeCore>
+    let store = STORE_AT as UnsafePointer<Store>
+    var body = Frame.zeroed(c[0].body_len)
+    body.bytes = c[0].body
+    let req = try Request.decode(&body) catch {
+        panic("the core sent a body the wire refuses")
+    }
+    var lent = [Lent.absent(); 2]
+    var k = 0
+    while k < 2 {
+        let l = c[0].areas[k]
+        if l.len > 0 {
+            let n = l.len as Int
+            var area = if l.write { Lent.sink(n) } else { Lent.filled(n, 0) }
+            let from = l.addr as UnsafePointer<UInt8>
+            var i = 0
+            while i < n && not l.write {
+                area.bytes[i] = from[i]
+                i = i + 1
+            }
+            lent[k] = area
+        }
+        k = k + 1
+    }
+    let e = net[0].call(0, Source.Desc(SLOT), &req, 1, lent[0], lent[1])
+    guard let inc = net[0].take(0) else {
+        panic("the request did not arrive")
+    }
+    if SEEN_N < 8 {
+        SEEN[SEEN_N] = Seen(inline: req.is_inline(), asked: req.a as Int,
+                            a0: inc.areas[0].len, a1: inc.areas[1].len)
+        check(inc.areas[0].access != AreaAccess.Write && inc.areas[1].access != AreaAccess.Write,
+              "a write lends only areas to read")
+    }
+    let index = SEEN_N
+    SEEN_N = SEEN_N + 1
+    core[0].request(&var net[0], &var store[0], &inc)
+    if not net[0].answered(e) {
+        panic("the request was held")
+    }
+    var reply = net[0].reply(e)
+    if index == OVER_AT {
+        reply = OVER
+    }
+    c[0].reply = reply.bytes
+    c[0].reply_len = reply.len
+    net[0].release(e)
+    CALL_OK
+}
+
+/// A buffer of `n` bytes counting up from 0, wrapping at 251.
+func pattern(n: Int) -> Vector<UInt8> {
+    var v = Vector<UInt8>()
+    var i = 0
+    while i < n {
+        try! v.push((i % 251) as UInt8)
+        i = i + 1
+    }
+    move v
+}
+
+/// `n` bytes that differ from every other `seed`'s.
+func fill(seed: Int, n: Int) -> Vector<UInt8> {
+    var v = Vector<UInt8>()
+    var i = 0
+    while i < n {
+        try! v.push(((i * 7 + seed * 53 + 1) % 251) as UInt8)
+        i = i + 1
+    }
+    move v
+}
+
+/// The first `n` bytes of `v` from `from`, as a new buffer appended to `out`.
+func append(out: &var Vector<UInt8>, v: &Vector<UInt8>, from: Int, n: Int) {
+    var i = 0
+    while i < n {
+        try! out.push(v[from + i])
+        i = i + 1
+    }
+}
+
+func same(a: &Vector<UInt8>, b: &Vector<UInt8>) -> Bool {
+    if a.len() != b.len() { return false }
+    var i = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Read `n` bytes out of the pipe through its read end.
+func read_back(net: &var Net, core: &var PipeCore, store: &var Store, ends: &Ends,
+               n: Int) -> Vector<UInt8> {
+    var out = Vector<UInt8>()
+    while out.len() < n {
+        var ask = n - out.len()
+        if ask > 8192 { ask = 8192 }
+        let e = send_read(&var net, ends.read, 9, ask)
+        serve(&var net, 0, &var core, &var store)
+        let got = count_of(&net, e)
+        check(got > 0, "the pipe holds the bytes")
+        var i = 0
+        while i < got {
+            if i < 4096 {
+                try! out.push(net.byte(e, 0, i))
+            } else {
+                try! out.push(net.byte(e, 1, i - 4096))
+            }
+            i = i + 1
+        }
+        net.release(e)
+    }
+    move out
+}
+
+func addr_of(v: &Vector<UInt8>) unsafe -> Int {
+    Int.from(truncating: ((&v[0]) as UnsafePointer<UInt8>) as UInt)
+}
+
+func view(v: &Vector<UInt8>, from: Int, n: Int) unsafe -> CBytes {
+    CBytes(addr: (((&v[0]) as UnsafePointer<UInt8>) as UInt) + (from as UInt), len: n)
+}
+
+/// The count an answer holds, or minus its error's number.
+func count_of_result(r: Result<Int, Errno>) -> Int {
+    try r catch { 0 - 1000 - (error as Int) }
+}
+
+func failed(r: Result<Int, Errno>, errno: Errno) -> Bool {
+    count_of_result(r) == 0 - 1000 - (errno as Int)
+}
+
+func restart() unsafe {
+    SEEN_N = 0
+    FORCE = -1
+    OVER_AT = -1
+}
+
+/// Request number `at` is answered with a count of `n`, whatever the server
+/// said.
+func answer_count(at: Int, n: UInt64) unsafe {
+    OVER = Reply.count(n)
+    OVER_AT = at
+}
+
+/// Request number `at` is answered with the status `e`.
+func answer_status(at: Int, e: NsErr) unsafe {
+    OVER = Reply.status(e)
+    OVER_AT = at
+}
+
+func seen(i: Int) unsafe -> Seen {
+    SEEN[i]
+}
+
+/// Whether request `i` was `asked` bytes lent as the areas `a0` and `a1`.
+func lent_as(i: Int, asked: Int, a0: Int, a1: Int) unsafe -> Bool {
+    let s = seen(i)
+    not s.inline && s.asked == asked && s.a0 == a0 && s.a1 == a1
+}
+
+/// Whether request `i` was `asked` bytes inline, no area lent.
+func inline_as(i: Int, asked: Int) unsafe -> Bool {
+    let s = seen(i)
+    s.inline && s.asked == asked && s.a0 == 0 && s.a1 == 0
+}
+
+/// Read what a pipe holds, `n` bytes from the pipe's `at`th byte of the
+/// pattern, through the read end, and say whether it is the pattern.
+func holds(net: &var Net, core: &var PipeCore, store: &var Store, ends: &Ends, at: Int,
+           n: Int) -> Bool {
+    var done = 0
+    while done < n {
+        var ask = n - done
+        if ask > 8192 { ask = 8192 }
+        let e = send_read(&var net, ends.read, 9, ask)
+        serve(&var net, 0, &var core, &var store)
+        let got = count_of(&net, e)
+        if got <= 0 { return false }
+        if not counting_is(&net, e, got, ((at + done) % 251) as UInt8) { return false }
+        net.release(e)
+        done = done + got
+    }
+    true
+}
+
+func main() unsafe {
+    reset()
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call))
+    open_pipe_at_3()
+    shapes()
+    twenty_kib()
+    short_answer()
+    gathered()
+    lent_in_pieces()
+    boundary()
+    counts()
+    after_progress()
+    after_progress_pieces()
+    decoder()
+    errors()
+}
+
+func rig(net: &var Net, core: &var PipeCore, store: &var Store, cap: Int) unsafe -> Ends {
+    NET_AT = ((&var net) as UnsafePointer<Net>) as UInt
+    CORE_AT = ((&var core) as UnsafePointer<PipeCore>) as UInt
+    STORE_AT = ((&var store) as UnsafePointer<Store>) as UInt
+    let ends = make_pipe(&var net, &var core, &var store, 7, 0)
+    SLOT = ends.write
+    restart()
+    ends
+}
+
+/// Each request shape at its edges.
+func shapes() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let data = pattern(8200)
+    var sent = 0
+
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 104))) == 104, "104 bytes")
+    check(SEEN_N == 1 && inline_as(0, 104), "104 bytes ride in the body")
+
+    restart()
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 105))) == 105, "105 bytes")
+    check(SEEN_N == 1 && lent_as(0, 105, 105, 0), "105 bytes are one area")
+
+    restart()
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 4096))) == 4096, "4096 bytes")
+    check(SEEN_N == 1 && lent_as(0, 4096, 4096, 0), "4096 bytes are one full area")
+
+    restart()
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 4097))) == 4097, "4097 bytes")
+    check(SEEN_N == 1 && lent_as(0, 4097, 4096, 1), "4097 bytes are two areas")
+
+    restart()
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 8192))) == 8192, "8192 bytes")
+    check(SEEN_N == 1 && lent_as(0, 8192, 4096, 4096), "8192 bytes are two full areas")
+
+    restart()
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 8193))) == 8193, "8193 bytes")
+    check(SEEN_N == 2 && lent_as(0, 8192, 4096, 4096) && inline_as(1, 1),
+          "8193 bytes are a full request and a request of one")
+
+    restart()
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 0))) == 0, "no bytes")
+    check(SEEN_N == 0, "no bytes send nothing")
+    sent = 104 + 105 + 4096 + 4097 + 8192 + 8193
+    check(net.violations == 0, "no area op outside what was lent")
+    check(core.pipes_open() == 1, "one pipe")
+    // Everything arrived, in order: each write began at the pattern's start.
+    var total = 0
+    while total < sent {
+        var piece = 0
+        if total < 104 { piece = 104 }
+        else if total < 209 { piece = 105 }
+        else if total < 4305 { piece = 4096 }
+        else if total < 8402 { piece = 4097 }
+        else if total < 16594 { piece = 8192 }
+        else { piece = 8193 }
+        var at = 0
+        while at < piece {
+            var ask = piece - at
+            if ask > 8192 { ask = 8192 }
+            let e = send_read(&var net, ends.read, 9, ask)
+            serve(&var net, 0, &var core, &var store)
+            let got = count_of(&net, e)
+            check(got > 0, "the pipe holds the bytes")
+            check(counting_is(&net, e, got, (at % 251) as UInt8), "the bytes are the buffer's")
+            net.release(e)
+            at = at + got
+        }
+        total = total + piece
+    }
+}
+
+/// A 20 KiB write is three requests, in order.
+func twenty_kib() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let data = pattern(20480)
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 20480))) == 20480, "20 KiB")
+    check(SEEN_N == 3, "three requests")
+    check(lent_as(0, 8192, 4096, 4096) && lent_as(1, 8192, 4096, 4096) &&
+          lent_as(2, 4096, 4096, 0), "of 8 KiB, 8 KiB and 4 KiB")
+    check(holds(&var net, &var core, &var store, &ends, 0, 20480), "in order")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A request that answers short ends the loop with the count so far.
+func short_answer() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let ends = rig(&var net, &var core, &var store, 8192)
+    let data = pattern(20000)
+    // The pipe holds 5000 bytes, so a longer write is taken in part.
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 5000))) == 5000, "5000 bytes")
+    restart()
+    let answered = count_of_result(write(Fd(number: 3), view(&data, 0, 20000)))
+    check(answered == 3192, "the count of the request that answered short")
+    check(SEEN_N == 1, "the loop went no further")
+    check(holds(&var net, &var core, &var store, &ends, 0, 5000), "the first write's bytes")
+    check(holds(&var net, &var core, &var store, &ends, 0, 3192), "and the front of the second")
+}
+
+/// Three vectors of 1 KiB gather into one area. They are three buffers, listed
+/// in an order other than the one they were made in, so each is read from its
+/// own address.
+func gathered() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let a = fill(1, 1024)
+    let b = fill(2, 1024)
+    let c = fill(3, 1024)
+    var bufs = Vector<CBytes>()
+    try! bufs.push(view(&c, 0, 1024))
+    try! bufs.push(view(&a, 0, 1024))
+    try! bufs.push(view(&b, 0, 1024))
+    check(count_of_result(write_vec(Fd(number: 3), &bufs)) == 3072, "3 KiB of three vectors")
+    check(SEEN_N == 1 && lent_as(0, 3072, 3072, 0), "one request of one area")
+    var want = Vector<UInt8>()
+    append(&var want, &c, 0, 1024)
+    append(&var want, &a, 0, 1024)
+    append(&var want, &b, 0, 1024)
+    let got = read_back(&var net, &var core, &var store, &ends, 3072)
+    check(same(&got, &want), "the vectors' bytes in the list's order")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A vector longer than 4 KiB is lent in pieces, `AREAS` to a request.
+func lent_in_pieces() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let big = fill(4, 6144)
+    let small = fill(5, 1024)
+    var bufs = Vector<CBytes>()
+    try! bufs.push(view(&small, 0, 1024))
+    try! bufs.push(view(&big, 0, 6144))
+    check(count_of_result(write_vec(Fd(number: 3), &bufs)) == 7168, "7 KiB of two vectors")
+    check(SEEN_N == 2, "two requests")
+    check(lent_as(0, 5120, 1024, 4096), "the small vector, then the big one's first piece")
+    check(lent_as(1, 2048, 2048, 0), "then its second")
+    var want = Vector<UInt8>()
+    append(&var want, &small, 0, 1024)
+    append(&var want, &big, 0, 6144)
+    let got = read_back(&var net, &var core, &var store, &ends, 7168)
+    check(same(&got, &want), "the vectors' bytes in the list's order")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A `writev` of exactly `PIPE_BUF` bytes is gathered into one area, and one
+/// byte more is lent as the vectors lie.
+func boundary() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let a = fill(6, 2048)
+    let b = fill(7, 2049)
+    var exact = Vector<CBytes>()
+    try! exact.push(view(&a, 0, 2048))
+    try! exact.push(view(&b, 0, 2048))
+    check(count_of_result(write_vec(Fd(number: 3), &exact)) == 4096, "PIPE_BUF bytes")
+    check(SEEN_N == 1 && lent_as(0, 4096, 4096, 0), "gathered into one area")
+    var want = Vector<UInt8>()
+    append(&var want, &a, 0, 2048)
+    append(&var want, &b, 0, 2048)
+    check(same(&read_back(&var net, &var core, &var store, &ends, 4096), &want), "in order")
+
+    restart()
+    var over = Vector<CBytes>()
+    try! over.push(view(&a, 0, 2048))
+    try! over.push(view(&b, 0, 2049))
+    check(count_of_result(write_vec(Fd(number: 3), &over)) == 4097, "PIPE_BUF + 1 bytes")
+    check(SEEN_N == 1 && lent_as(0, 4097, 2048, 2049), "lent as two areas")
+    var want2 = Vector<UInt8>()
+    append(&var want2, &a, 0, 2048)
+    append(&var want2, &b, 0, 2049)
+    check(same(&read_back(&var net, &var core, &var store, &ends, 4097), &want2), "in order")
+}
+
+/// A count past what a request asked, or one with the top bit set, is `EIO`
+/// and never a count.
+func counts() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let data = pattern(20000)
+    var two = Vector<CBytes>()
+    try! two.push(view(&data, 0, 6144))
+    try! two.push(view(&data, 0, 6144))
+
+    answer_count(0, 51)
+    check(failed(write(Fd(number: 3), view(&data, 0, 50)), Errno.EIO), "inline, one past")
+    restart()
+    answer_count(0, 0xFFFF_FFFF_FFFF_FFFF)
+    check(failed(write(Fd(number: 3), view(&data, 0, 50)), Errno.EIO), "inline, top bit")
+    restart()
+    answer_count(0, 201)
+    check(failed(write(Fd(number: 3), view(&data, 0, 200)), Errno.EIO), "by area, one past")
+    restart()
+    answer_count(0, 0xFFFF_FFFF_FFFF_FFFF)
+    check(failed(write(Fd(number: 3), view(&data, 0, 200)), Errno.EIO), "by area, top bit")
+    restart()
+    answer_count(0, 0x8000_0000_0000_0000)
+    check(failed(write(Fd(number: 3), view(&data, 0, 200)), Errno.EIO), "only the top bit")
+    restart()
+    answer_count(0, 6145)
+    check(failed(write_vec(Fd(number: 3), &two), Errno.EIO), "pieces, one past")
+    restart()
+    answer_count(0, 0xFFFF_FFFF_FFFF_FFFF)
+    check(failed(write_vec(Fd(number: 3), &two), Errno.EIO), "pieces, top bit")
+    restart()
+    // The count asked is fine.
+    answer_count(0, 6144)
+    check(count_of_result(write_vec(Fd(number: 3), &two)) == 12288, "the count asked")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A request that fails or answers short after others went well answers the
+/// bytes written so far.
+func after_progress() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let data = pattern(20480)
+    answer_count(1, 1000)
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 20480))) == 9192,
+          "a short second request: the first's bytes and its own")
+    check(SEEN_N == 2, "and the loop ends")
+    restart()
+    answer_status(1, NsErr.EPIPE)
+    check(count_of_result(write(Fd(number: 3), view(&data, 0, 20480))) == 8192,
+          "a second request that fails: the first's bytes")
+    check(SEEN_N == 2, "and the loop ends")
+    restart()
+    answer_status(0, NsErr.EPIPE)
+    check(failed(write(Fd(number: 3), view(&data, 0, 20480)), Errno.EPIPE),
+          "a first request that fails is the error")
+
+}
+
+/// The same through `write_vec`'s pieces: 6 KiB a request.
+func after_progress_pieces() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let data = pattern(6144)
+    var two = Vector<CBytes>()
+    try! two.push(view(&data, 0, 6144))
+    try! two.push(view(&data, 0, 6144))
+    restart()
+    answer_count(0, 100)
+    check(count_of_result(write_vec(Fd(number: 3), &two)) == 100, "a short first piece request")
+    check(SEEN_N == 1, "ends the loop")
+    restart()
+    answer_count(1, 7)
+    check(count_of_result(write_vec(Fd(number: 3), &two)) == 6151, "a short second")
+    check(SEEN_N == 2, "ends it there")
+    restart()
+    answer_status(1, NsErr.EPIPE)
+    check(count_of_result(write_vec(Fd(number: 3), &two)) == 6144, "a failed second")
+    restart()
+    answer_status(0, NsErr.EPIPE)
+    check(failed(write_vec(Fd(number: 3), &two), Errno.EPIPE), "a failed first")
+    check(net.violations == 0, "no area op outside what was lent")
+    check(ends.read >= 0, "the pipe is whole")
+}
+
+/// The decoder's `write` and `writev` arms, on an open fd with words that
+/// differ: the bytes the server got, and the count written back.
+func decoder() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let data = fill(9, 300)
+    let n = sos_syscall(LinuxSyscall.Write as Int, 3, addr_of(&data) + 17, 200, 0, 0, 0)
+    check(n == 200, "write answers the count")
+    var want = Vector<UInt8>()
+    append(&var want, &data, 17, 200)
+    check(same(&read_back(&var net, &var core, &var store, &ends, 200), &want),
+          "the buffer and length are the words b and c")
+
+    let x = fill(10, 200)
+    let y = fill(11, 100)
+    var words = Vector<Int>()
+    try! words.push(addr_of(&x) + 5)
+    try! words.push(150)
+    try! words.push(addr_of(&y))
+    try! words.push(90)
+    let m = sos_syscall(LinuxSyscall.Writev as Int, 3, Int.from(truncating:
+                        ((&words[0]) as UnsafePointer<Int>) as UInt), 2, 0, 0, 0)
+    check(m == 240, "writev answers the count")
+    var want2 = Vector<UInt8>()
+    append(&var want2, &x, 5, 150)
+    append(&var want2, &y, 0, 90)
+    check(same(&read_back(&var net, &var core, &var store, &ends, 240), &want2),
+          "the vectors are the words b and c")
+    check(sos_syscall(LinuxSyscall.Write as Int, 4, addr_of(&data), 10, 0, 0, 0) == 0 - 9,
+          "write of a fd that is not open")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func errors() unsafe {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65536)
+    let ends = rig(&var net, &var core, &var store, 65536)
+    let data = pattern(100)
+    check(failed(write(Fd(number: 9), view(&data, 0, 10)), Errno.EBADF), "an fd not open")
+    check(failed(write(Fd(number: 0 - 1), view(&data, 0, 10)), Errno.EBADF), "a negative fd")
+    check(failed(write(Fd(number: 100_000), view(&data, 0, 10)), Errno.EBADF), "an fd past the table")
+    check(SEEN_N == 0, "none sent a request")
+    var none = Vector<CBytes>()
+    check(failed(write_vec(Fd(number: 9), &none), Errno.EBADF), "writev of an fd not open")
+
+    FORCE = CALL_PEER_CLOSED
+    check(failed(write(Fd(number: 3), view(&data, 0, 10)), Errno.EIO), "a server that is gone")
+    FORCE = CALL_FAILED
+    check(failed(write(Fd(number: 3), view(&data, 0, 10)), Errno.EIO), "a call that failed")
+    FORCE = -1
+
+    // The last reader gone: the pipe answers EPIPE.
+    core.end_closed(&var net, &var store, ends.read)
+    check(failed(write(Fd(number: 3), view(&data, 0, 10)), Errno.EPIPE), "no reader")
+    check(failed(write(Fd(number: 3), view(&data, 0, 100)), Errno.EPIPE), "no reader, by area")
+    var one = Vector<CBytes>()
+    try! one.push(view(&data, 0, 100))
+    check(failed(write_vec(Fd(number: 3), &one), Errno.EPIPE), "no reader, by writev")
+}
+
+/// A boot set that has an inlet under every tag.
+struct AllInlets {
+    none: Int
+}
+
+extension AllInlets: Boot {
+    func kind(&self, tag: UInt) -> BootKind? { BootKind.Inlet }
+    func keep_inlet(&var self, tag: UInt) {}
+}
+
+/// A process whose fd 3 is a pipe, made by the start-up's own fill of the
+/// state.
+func open_pipe_at_3() unsafe {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("p")
+    try! b.fd(3, FdKind.Pipe, "")
+    let block = try! b.finish()
+    let h = RecordHeader(flags: 0, pid: 7, ppid: 1, pgid: 7, sid: 7, umask: 0o022,
+                         block_len: block.len(), blocked: 0, ignored: 0, pending: 0,
+                         timer_left: 0, timer_interval: 0, clock_offset: 0)
+    var record = Vector<UInt8>()
+    var i = 0
+    while i < RECORD_HEADER_BYTES {
+        try! record.push(0)
+        i = i + 1
+    }
+    try! write_header(&h, &var record)
+    try! record.append(&block)
+    let m = try! measure(&record)
+    var mem = Vector<UInt>()
+    i = 0
+    while i < m.stack_len / 8 {
+        try! mem.push(0)
+        i = i + 1
+    }
+    let top = (((&mem[0]) as UnsafePointer<UInt>) as UInt) + (m.stack_len as UInt)
+    var boot = AllInlets(none: 0)
+    let _ = try! adopt(&record, &var boot, top)
+}
