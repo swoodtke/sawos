@@ -171,7 +171,9 @@ SECTIONS {
     } > RAM
 
     .childimg : ALIGN(16) {
+        _childimg_start = .;
         KEEP(*(.childimg))
+        _childimg_end = .;
     } > RAM
 
     .bss (NOLOAD) : {

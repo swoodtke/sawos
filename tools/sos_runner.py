@@ -3598,9 +3598,10 @@ CROSS = f"{RED}✗{RESET}"
 # status 0) or fail (False). Expected strings are `str.format`ed with
 # `expectations(arch)`.
 
-def _slab_stop(name, spec, reason, arches=None):
+def _slab_stop(name, spec, reason, arches=None, root=False):
     """A case whose hand-made slab block (`slab_block`, `_slab_block_asm`)
-    the kernel refuses before the first process exists, with `reason`."""
+    the kernel refuses before the first process exists, with `reason`; `root`
+    gives it a root image, for a stop that comes after the kernel loads one."""
     case = {"name": name,
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "tick": True,
@@ -3610,6 +3611,8 @@ def _slab_stop(name, spec, reason, arches=None):
             "expect_status": EXIT_BAD_IMAGE}
     if arches is not None:
         case["arches"] = arches
+    if root:
+        case["root_pkg"] = ROOT_PKG
     return case
 
 
@@ -19715,6 +19718,69 @@ TEST_CASES = [
     # would read the same: the kernel takes only its own.
     _slab_stop("region_table_old_version", {"version": 5},
                "region table version is not this build's"),
+
+    # A row that meets the kernel's own RAM, whatever its kind: over its
+    # first byte, and straddling the byte where root's region begins. A row
+    # that begins at that byte is outside it and the boot goes on.
+    _slab_stop("region_over_kernel_ram",
+               {"rows": [{"base": "_sos_slabs_start", "len": 16}]},
+               "boot region meets the kernel's RAM", root=True),
+    _slab_stop("region_pool_over_kernel_ram",
+               {"rows": [{"base": "_sos_slabs_start", "len": 16,
+                          "kind": REGION_KIND_POOL}]},
+               "boot region meets the kernel's RAM", root=True),
+    _slab_stop("region_device_over_kernel_ram",
+               {"rows": [{"base": "_sos_slabs_start", "len": 16,
+                          "kind": REGION_KIND_DEVICE}]},
+               "boot region meets the kernel's RAM", root=True),
+    _slab_stop("region_straddles_root",
+               {"rows": [{"root_offset": -16, "len": 32}]},
+               "boot region meets the kernel's RAM", root=True),
+    {"name": "region_at_root_base",
+     "src": os.path.join(KERNEL_DIR, "main.saw"),
+     "root_pkg": ROOT_PKG,
+     "tick": True,
+     "slab_block": {"rows": [{"root_offset": 0, "len": 16}]},
+     "expect_out": ["{banner}", "SOS: boot regions={one}",
+                    "SOS root: hello from U-mode via a System op"],
+     "expect_clean_exit": True},
+    # The check dropped, and its lower bound moved one byte: the first lets
+    # root have the kernel's RAM, the second refuses the first byte of root's
+    # region.
+    {"name": "region_over_kernel_ram_mutant_nocheck",
+     "src": os.path.join(KERNEL_DIR, "main.saw"),
+     "root_pkg": ROOT_PKG,
+     "tick": True,
+     "slab_block": {"rows": [{"base": "_sos_slabs_start", "len": 16}]},
+     "mutate": [("process.saw",
+                 "if meets_kernel_ram(row_base, row.len as UInt) {",
+                 "if false {")],
+     "expect_out": ["{banner}",
+                    "SOS: bad root image: boot region meets the kernel's RAM"],
+     "expect_clean_exit": False,
+     "expect_status": EXIT_BAD_IMAGE,
+     "expect_red": True,
+     "red_by": ["SOS root: hello from U-mode via a System op"]},
+    # A row that runs from inside the children's images on into the kernel
+    # beyond them stops. (A row on the images exactly is every ordinary
+    # case's blob row; `region_childimg_mutant_nobound` takes the bound
+    # off.)
+    _slab_stop("region_past_childimg",
+               {"rows": [{"base": "_childimg_end - 16", "len": 4096}]},
+               "boot region meets the kernel's RAM", root=True),
+    {"name": "region_at_root_base_mutant_bound",
+     "src": os.path.join(KERNEL_DIR, "main.saw"),
+     "root_pkg": ROOT_PKG,
+     "tick": True,
+     "slab_block": {"rows": [{"root_offset": 0, "len": 16}]},
+     "mutate": [("process.saw",
+                 "if base >= hal.ROOT_LOAD_BASE || top <= hal.KERNEL_RAM_BASE {",
+                 "if base > hal.ROOT_LOAD_BASE || top <= hal.KERNEL_RAM_BASE {")],
+     "expect_out": ["{banner}", "SOS: boot regions={one}",
+                    "SOS root: hello from U-mode via a System op"],
+     "expect_clean_exit": True,
+     "expect_red": True,
+     "red_by": ["SOS: bad root image: boot region meets the kernel's RAM"]},
     _slab_stop("slab_area_kind_twice",        # and past the address space
                {"areas": [{"kind": "waiters"},
                           {"kind": "waiters", "base": 0x1_0000_0000}]},
@@ -25306,6 +25372,25 @@ def _arm64_hal_mutants(cases):
 TEST_CASES += _arm64_hal_mutants(TEST_CASES)
 
 
+def _childimg_bound_mutants(cases):
+    """The bound a boot region row meets the kernel's RAM by: `map_basics`
+    with the children's images no longer let through is refused at its first
+    blob row, on every profile."""
+    by_name = {case["name"]: case for case in cases}
+    return [
+        dict(by_name["map_basics"], name="region_childimg_mutant_nobound",
+             expect_red=True,
+             red_by=["SOS: bad root image: boot region meets the kernel's "
+                     "RAM"],
+             mutate=[("process.saw",
+                      "not (base >= hal.childimg_start() && "
+                      "top <= hal.childimg_end())", "true")]),
+    ]
+
+
+TEST_CASES += _childimg_bound_mutants(TEST_CASES)
+
+
 def _timer_cleared_mutants(cases):
     """`timer_cleared`'s checks, each held to a core with one slip (`mutate`),
     red when the case sees it:
@@ -30344,7 +30429,11 @@ def _slab_block_asm(case, arch, facts):
     The spec (`case["slab_block"]`) is a dict:
 
       `version`  the table's version, when it is not `REGION_TABLE_VERSION`
-      `rows`     zero-length `Ram` rows in the table, before the block
+      `rows`     rows in the table, before the block: a count of zero-length
+                 `Ram` rows, or a list of rows, each a dict with `base` (a
+                 number or a symbol expression) or `root_offset`
+                 (from where root's region begins), `len` and `kind` (a
+                 `REGION_KIND_*` number, `Ram` by default)
       `quotas`   quota defaults by name; the others are the compiled ones
       `root_blocks`  the handle blocks the header gives root's table (0)
       `areas`    a list of areas, each a dict: `kind` (a slab kind's name) or
@@ -30385,16 +30474,21 @@ def _slab_block_asm(case, arch, facts):
         return [f"    .4byte {expr}", "    .4byte 0"]
 
     rows = spec.get("rows", 0)
+    if isinstance(rows, int):
+        rows = [{"base": 0, "len": 0}] * rows
     lines = ["/* GENERATED by tools/sos_runner.py: a hand-made slab block */",
              "    .section .regions, \"a\", @progbits",
              "    .balign 8",
              f"    .4byte {REGION_TABLE_MAGIC:#010x}",
              f"    .2byte {spec.get('version', REGION_TABLE_VERSION)}",
-             f"    .byte  {rows}",
+             f"    .byte  {len(rows)}",
              f"    .byte  {boot_flags(case)}"]
-    for _ in range(rows):
-        lines += word64("0") + word64("0")
-        lines += ["    .byte  0, 0, 0, 0, 0, 0, 0, 0"]
+    for row in rows:
+        base = (arch["root_region"][0] + row["root_offset"]
+                if "root_offset" in row else value(row["base"]))
+        lines += word64(base) + word64(value(row["len"]))
+        lines += [f"    .byte  {row.get('kind', REGION_KIND_RAM)}, "
+                  "0, 0, 0, 0, 0, 0, 0"]
     areas = [] if spec.get("header_only") else spec.get("areas", [])
     lines += [f"    .4byte {value(spec.get('magic', SLAB_BLOCK_MAGIC)):#010x}",
               f"    .4byte {value(spec.get('count', len(areas)))}"]

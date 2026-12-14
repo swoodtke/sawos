@@ -151,6 +151,16 @@ extern unsigned char _payload_end[];
 u64 sos_payload_start(void) { return (u64)_payload_start & SOS_LINMAP_PHYS_MASK; }
 u64 sos_payload_end(void)   { return (u64)_payload_end   & SOS_LINMAP_PHYS_MASK; }
 
+// The child images, in the `.childimg` section virt.ld bounds with
+// `_childimg_start` / `_childimg_end`: the one place in the kernel's RAM a
+// region table row may lie. Physical, as the payload's bounds are.
+
+extern unsigned char _childimg_start[];
+extern unsigned char _childimg_end[];
+
+u64 sos_childimg_start(void) { return (u64)_childimg_start & SOS_LINMAP_PHYS_MASK; }
+u64 sos_childimg_end(void)   { return (u64)_childimg_end   & SOS_LINMAP_PHYS_MASK; }
+
 // ---- the boot region table ------------------------------------------------
 //
 // C because: a linker symbol's address, the same reason and shape as the

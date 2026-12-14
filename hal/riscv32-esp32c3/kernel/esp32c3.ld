@@ -160,7 +160,9 @@ SECTIONS {
     } > FLASH
 
     .childimg : ALIGN(16) {
+        _childimg_start = .;
         KEEP(*(.childimg))
+        _childimg_end = .;
     } > FLASH
 
     /* The one section that moves. VMA in SRAM, LMA in flash: boot.S copies

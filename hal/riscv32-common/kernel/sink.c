@@ -41,6 +41,16 @@ extern unsigned char _payload_end[];
 u32 sos_payload_start(void) { return (u32)(unsigned long)_payload_start; }
 u32 sos_payload_end(void)   { return (u32)(unsigned long)_payload_end; }
 
+// The child images, in the `.childimg` section the linker script bounds with
+// `_childimg_start` / `_childimg_end`: the one place in the kernel's RAM a
+// region table row may lie.
+
+extern unsigned char _childimg_start[];
+extern unsigned char _childimg_end[];
+
+u32 sos_childimg_start(void) { return (u32)(unsigned long)_childimg_start; }
+u32 sos_childimg_end(void)   { return (u32)(unsigned long)_childimg_end; }
+
 // ---- the boot region table ------------------------------------------------
 //
 // C because: a linker symbol's address (reason 2 above), the same reason and

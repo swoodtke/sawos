@@ -184,7 +184,9 @@ SECTIONS {
     } > RAM
 
     .childimg : AT(ADDR(.childimg) - LINMAP_OFFSET) ALIGN(16) {
+        _childimg_start = .;
         KEEP(*(.childimg))
+        _childimg_end = .;
     } > RAM
 
     .bss (NOLOAD) : AT(ADDR(.bss) - LINMAP_OFFSET) ALIGN(4096) {
