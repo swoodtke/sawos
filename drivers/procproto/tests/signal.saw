@@ -1,0 +1,67 @@
+// The signal pipe's messages: each built, read back, and the bytes a signal
+// thread reads, and each body that is not a message refused by name.
+
+import procproto.{BODY_BYTES, KIND_FENCE, KIND_SIGNAL, SIGNAL_MAX, SignalError, SignalMessage}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func refused(body: &[UInt8; BODY_BYTES], len: UInt, want: SignalError) -> Bool {
+    match SignalMessage.decode(&body, len) {
+        case Ok(_) -> false,
+        case Err(e) -> e == want,
+    }
+}
+
+func round_trips(m: SignalMessage) -> Bool {
+    var body: [UInt8; BODY_BYTES] = [0; BODY_BYTES]
+    let n = m.encode(&var body)
+    match SignalMessage.decode(&body, n) {
+        case Ok(got) -> got == m,
+        case Err(_) -> false,
+    }
+}
+
+func every_message_round_trips() {
+    check(round_trips(SignalMessage.Signal(2, 7)), "a signal")
+    check(round_trips(SignalMessage.Signal(SIGNAL_MAX, 0x7FFF_FFFF)), "the largest signal and pid")
+    check(round_trips(SignalMessage.Signal(1, 0)), "a signal from no process")
+    check(round_trips(SignalMessage.Fence), "a fence")
+}
+
+func the_bytes_are_fixed() {
+    var body: [UInt8; BODY_BYTES] = [0; BODY_BYTES]
+    let n = SignalMessage.Signal(15, 0x0102_0304).encode(&var body)
+    check(n == 8, "a signal is eight bytes")
+    check(body[0] == KIND_SIGNAL && body[1] == 15, "kind and number")
+    check(body[4] == 4 && body[5] == 3 && body[6] == 2 && body[7] == 1, "the sender, little-endian")
+    var fence: [UInt8; BODY_BYTES] = [0; BODY_BYTES]
+    check(SignalMessage.Fence.encode(&var fence) == 1 && fence[0] == KIND_FENCE, "a fence is one byte")
+}
+
+func malformed_bodies_are_refused_by_name() {
+    var body: [UInt8; BODY_BYTES] = [0; BODY_BYTES]
+    let _ = SignalMessage.Signal(9, 3).encode(&var body)
+    check(refused(&body, 0, SignalError.Truncated), "no bytes")
+    check(refused(&body, 7, SignalError.Truncated), "a short signal")
+    body[0] = 9
+    check(refused(&body, 8, SignalError.Kind(9)), "an unknown kind")
+    body[0] = KIND_SIGNAL
+    body[1] = 0
+    check(refused(&body, 8, SignalError.Number(0)), "signal 0")
+    body[1] = 65
+    check(refused(&body, 8, SignalError.Number(65)), "a signal past the last")
+    body[1] = 9
+    body[7] = 0x80
+    check(refused(&body, 8, SignalError.Sender(0x8000_0003)), "a sender past the largest pid")
+}
+
+func main() {
+    every_message_round_trips()
+    the_bytes_are_fixed()
+    malformed_bodies_are_refused_by_name()
+}

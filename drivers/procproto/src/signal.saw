@@ -1,0 +1,88 @@
+//! The signal pipe's messages: what `procd` posts to a process's signal
+//! pipe, and what the process's signal thread reads.
+//!
+//! A message is one body: byte 0 the kind, then the payload, integers
+//! little-endian.
+//!
+//! ```text
+//! kind    payload
+//! Signal  1  signal u8 (1 to SIGNAL_MAX) at offset 1, sender at offset 4
+//!            (a pid, 0 to 0x7FFF_FFFF, as four bytes)
+//! Fence   2  -
+//! ```
+//!
+//! A `Fence` is posted behind every signal already in the ring, so the
+//! reader that has taken it has taken each signal posted before it.
+
+import procproto.wire.{BODY_BYTES, SIGNAL_MAX}
+
+/// A signal's kind byte.
+public static KIND_SIGNAL: UInt8 = 1
+
+/// A fence's kind byte.
+public static KIND_FENCE: UInt8 = 2
+
+/// The largest sender a message carries: a pid is never negative.
+static SENDER_MAX: UInt32 = 0x7FFF_FFFF
+
+/// What a signal pipe's message says.
+public enum SignalMessage {
+    /// Signal `signal`, sent by process `sender` (the sender's POSIX pid).
+    case Signal(signal: Int, sender: Int),
+    /// Everything posted before this has been taken.
+    case Fence,
+}
+
+@synthesize
+extension SignalMessage: Equatable {}
+
+/// A body that is none of the above.
+public enum SignalError {
+    case Truncated,
+    case Kind(found: UInt8),
+    case Number(found: Int),
+    case Sender(found: UInt32),
+}
+
+@synthesize
+extension SignalError: Equatable {}
+
+extension SignalMessage {
+    /// Writes the message into `body` and answers its length.
+    public func encode(&self, body: &var [UInt8; BODY_BYTES]) -> UInt {
+        match self {
+            case Signal(signal, sender) -> {
+                body[0] = KIND_SIGNAL
+                body[1] = signal as UInt8
+                body[2] = 0
+                body[3] = 0
+                let s = sender as UInt32
+                body[4] = (s & 0xFF) as UInt8
+                body[5] = ((s >> 8) & 0xFF) as UInt8
+                body[6] = ((s >> 16) & 0xFF) as UInt8
+                body[7] = ((s >> 24) & 0xFF) as UInt8
+                return 8
+            },
+            case Fence -> {
+                body[0] = KIND_FENCE
+                return 1
+            },
+        }
+    }
+
+    /// Reads the `len` bytes of `body` as a message.
+    public static func decode(body: &[UInt8; BODY_BYTES],
+                              len: UInt) -> Result<SignalMessage, SignalError> {
+        if len < 1 { return SignalError.Truncated }
+        if body[0] == KIND_FENCE { return SignalMessage.Fence }
+        if body[0] != KIND_SIGNAL { return SignalError.Kind(body[0]) }
+        if len < 8 { return SignalError.Truncated }
+        let signal = body[1] as Int
+        if signal < 1 || signal > SIGNAL_MAX { return SignalError.Number(signal) }
+        let lo = (body[4] as UInt32) | ((body[5] as UInt32) << 8)
+        let hi = ((body[6] as UInt32) << 16) | ((body[7] as UInt32) << 24)
+        let s = lo | hi
+        if s > SENDER_MAX { return SignalError.Sender(s) }
+        return SignalMessage.Signal(signal, (s as Int32) as Int)
+    }
+}

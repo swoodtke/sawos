@@ -1,0 +1,74 @@
+// conn: the host is told when the core closes a connection, once for each
+// close, so it releases what it held for that connection.
+
+import procproto.{FLAG_EXEC, ProcRequest}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.death.{DeathRecord}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func is_silent(s: &Served) -> Bool {
+    match s {
+        case Silent -> true,
+        case _ -> false,
+    }
+}
+
+func a_process_ending_closes_its_connection_once() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    check(r.core.host.conn_closes(cb) == 0, "open while the process lives")
+    r.exit(b, 0)
+    check(r.core.host.conn_closes(cb) == 1, "closed at its death")
+    r.core.disconnect(cb)
+    check(r.core.host.conn_closes(cb) == 1, "a closed connection is not closed again")
+}
+
+func a_kill_closes_nothing_until_the_death_is_read() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let ca = r.conn_of(a)
+    let s = r.call(ca, ProcRequest.Kill(b, 9))
+    check(r.is_ok(&s), "the kill is accepted")
+    check(r.core.host.kills(r.kpid_of(b)) == 1, "ProcessOp.Kill was sent")
+    check(r.core.host.conn_closes(cb) == 0, "open until the death is read")
+    r.end(b, DeathRecord.killed(9))
+    check(r.core.host.conn_closes(cb) == 1, "and closes at it")
+}
+
+func an_exec_closes_the_old_image_connection() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let old = r.conn_of(b)
+    let s = r.spawn(old, &Plan.minimal(), FLAG_EXEC)
+    check(is_silent(&s), "the exec answers nothing")
+    check(r.core.host.conn_closes(old) == 1, "the old connection is closed")
+    check(r.core.host.conn_closes(r.conn_of(b)) == 0, "the new one is open")
+}
+
+func a_gone_peer_closes_the_connection() {
+    var r = Rig.new()
+    let c = r.external()
+    r.core.disconnect(c)
+    check(r.core.host.conn_closes(c) == 1, "closed")
+    r.core.disconnect(c)
+    check(r.core.host.conn_closes(c) == 1, "once")
+}
+
+func main() {
+    a_process_ending_closes_its_connection_once()
+    a_kill_closes_nothing_until_the_death_is_read()
+    an_exec_closes_the_old_image_connection()
+    a_gone_peer_closes_the_connection()
+}
