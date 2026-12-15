@@ -6,19 +6,21 @@ import sosposix.core.info.{ClockId, RLimit, TimeSpec, clock_get, clock_set, cpu_
                            geteuid, getgid, getppid, getpid, getuid, rlimit, set_rlimit,
                            setregid, setreuid, sysinfo, uname}
 import sosposix.core.io.{write, write_vec}
+import sosposix.core.memory.{map_anonymous, program_break, protect, unmap}
 import sosposix.core.ops.{exit, thread_id, random_fill}
 import sosposix.core.start.{AUX_BYTES}
 import sosposix.linux.layout.{RLIMIT, SYSINFO, TIMESPEC, TIMEVAL, UTSNAME, write_rlimit,
                               write_sysinfo, write_timespec, write_timeval, write_utsname}
 import sosposix.linux.numbers.{FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
-                               FUTEX_WAKE_BITSET, clock_of, id_of, resource_of}
+                               FUTEX_WAKE_BITSET, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
+                               MAP_SHARING_MASK, clock_of, id_of, protection_of, resource_of}
 import sosposix.linux.ret.{ret, ret_void, ret_errno}
 import sosposix.linux.syscall.{LinuxSyscall}
 
 /// The system calls the decoder has an arm for. The decoder's test calls each
 /// and holds every other number to `-ENOSYS`, so an arm that is added to the
 /// match and not to this list is red.
-public static ARMS: [LinuxSyscall; 40] = [LinuxSyscall.SetTidAddress,
+public static ARMS: [LinuxSyscall; 45] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Exit,
                                           LinuxSyscall.ExitGroup,
                                           LinuxSyscall.Write,
@@ -57,7 +59,12 @@ public static ARMS: [LinuxSyscall; 40] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Connect,
                                           LinuxSyscall.Sendmsg,
                                           LinuxSyscall.Futex,
-                                          LinuxSyscall.Clone]
+                                          LinuxSyscall.Clone,
+                                          LinuxSyscall.Brk,
+                                          LinuxSyscall.Mmap,
+                                          LinuxSyscall.Munmap,
+                                          LinuxSyscall.Mprotect,
+                                          LinuxSyscall.Mremap]
 
 /// musl's one entry into the backend: a Linux system call by its number, with
 /// its six argument words. It converts the words, calls one core operation and
@@ -140,7 +147,38 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
         case Sendmsg -> ret_errno(Errno.EAFNOSUPPORT),
         case Futex -> futex(b),
         case Clone -> ret_errno(Errno.ENOSYS),
+        case Brk -> ret(program_break()),
+        case Mmap -> mmap(b, c, d),
+        case Munmap -> ret_void(unmap(UInt.from(truncating: a), UInt.from(truncating: b))),
+        case Mprotect -> {
+            guard let prot = protection_of(c) else { return ret_errno(Errno.EINVAL) }
+            ret_void(protect(UInt.from(truncating: a), UInt.from(truncating: b), prot))
+        },
+        // A map cannot move: nothing is ever found to grow into.
+        case Mremap -> ret_errno(Errno.ENOMEM),
         case _ -> ret_errno(Errno.ENOSYS),
+    }
+}
+
+/// `mmap(addr, len, prot, flags, fd, off)` of anonymous memory: the address
+/// is a hint the core need not take, and the descriptor and offset are not
+/// read. A map at a fixed address cannot be made (`EINVAL`) and a map of a
+/// file answers `ENODEV`.
+func mmap(len: Int, prot_word: Int, flags_word: Int) -> Int {
+    guard let prot = protection_of(prot_word) else { return ret_errno(Errno.EINVAL) }
+    let flags = Int32.from(truncating: flags_word) as Int
+    if (flags & MAP_SHARING_MASK) == 0 {
+        return ret_errno(Errno.EINVAL)
+    }
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0 {
+        return ret_errno(Errno.EINVAL)
+    }
+    if (flags & MAP_ANONYMOUS) == 0 {
+        return ret_errno(Errno.ENODEV)
+    }
+    match map_anonymous(UInt.from(truncating: len), prot) {
+        case Ok(at) -> Int.from(truncating: at),
+        case Err(errno) -> ret_errno(errno),
     }
 }
 

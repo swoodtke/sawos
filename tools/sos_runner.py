@@ -1600,6 +1600,18 @@ POSIX_START_PKG = os.path.join(POSIX_DIR, "tests", "start")
 POSIX_HELLO_PKG = os.path.join(POSIX_DIR, "tests", "hello")
 POSIX_CORE_PKG = os.path.join(POSIX_DIR, "tests", "core")
 POSIX_ANSWERS_PKG = os.path.join(POSIX_DIR, "tests", "answers")
+POSIX_MALLOC_PKG = os.path.join(POSIX_DIR, "tests", "malloc")
+# The lines `posix_malloc` prints, as its sink prints them, in order.
+_MALLOC_LINES = [f"SOS fd1: {line}\n" for line in [
+    "tls 12000 bytes",
+    "brk fixed",
+    "malloc sizes ok",
+    "chunk returned to the pool",
+    "realloc by copy",
+    "mmap refusals",
+    "memset ok",
+    "done",
+]]
 # The lines `posix_answers` prints, as its sink prints them, in order.
 _ANSWERS_LINES = [f"SOS fd1: {line}\n" for line in [
     "uname SOS aarch64 0.1.0",
@@ -1634,6 +1646,9 @@ _HELLO_LINES = [f"SOS fd1: line {i:02d} " + "x" * 241 + "\n"
 POSIX_DEPTH_PKG = os.path.join(POSIX_DIR, "tests", "depth", "one", "two",
                                "prog")
 POSIX_POOL_BYTES = 0x100000
+# The pool `posix_malloc` allocates its chunks from: room for a 3 MiB block
+# beside the stack and the first chunks.
+POSIX_MALLOC_POOL_BYTES = 0x800000
 BINARY128_GROUPS = ["environment", "add", "sub", "mul", "div", "trunc_sf",
                     "trunc_df", "ext_sf", "ext_df", "fix_si", "fix_di",
                     "fixu_si", "float_si", "float_di", "floatu_si", "cmp",
@@ -20624,6 +20639,34 @@ TEST_CASES = [
         "expect_clean_exit": True,
     },
     {
+        # The backend's memory. The test spawner launches a C program
+        # (`posix/tests/malloc`) that holds `mallocng` over the chunk
+        # allocator: a thread-local array larger than musl's built-in room
+        # (mapped by the start-up), a break that never moves, many sizes kept
+        # and freed, a 3 MiB block whose chunk goes back to the pool (the
+        # pool's free bytes, read through `sysinfo`, are the same after its
+        # free), `mremap` refused with `realloc` going on by copy, anonymous
+        # maps reading zero after an `munmap` and a map again, executable
+        # memory refused and a map of a file `ENODEV`, and a 64 KiB `memset`
+        # misaligned at both ends. A check that fails ends the program with
+        # its number, so the status is 55 only when each held.
+        "name": "posix_malloc",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": POSIX_SPAWNER_PKG,
+        "children": [POSIX_MALLOC_PKG],
+        "pool": True,
+        "pool_bytes": POSIX_MALLOC_POOL_BYTES,
+        "inputs": {"spawnconfig": "posix/tests/spawner/config/malloc.saw"},
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={three}",
+                       *_MALLOC_LINES,
+                       "SOS spawner: exited 55\n",
+                       "SOS spawner: done"],
+        "expect_regex": [re.escape("".join(_MALLOC_LINES))],
+        "expect_clean_exit": True,
+    },
+    {
         # A POSIX package five directories below `posix/` links and runs: the
         # link script finds the board script by name, from the linker's search
         # path, wherever the package is. The program returns 55.
@@ -25988,6 +26031,14 @@ def _posix_start_mutants(cases):
     - `posix_answers_mutant_pool`: `sysinfo`'s total memory not the pool's.
     - `posix_answers_mutant_setreuid`: `setreuid` to any id accepted.
     - `posix_answers_mutant_refusal`: `symlinkat` answering `ENOSYS`.
+    - `posix_malloc_mutant_noclear`: a run handed out again inside a kept
+      chunk not cleared, so `mallocng` reads its old metadata from the
+      memory and faults.
+    - `posix_malloc_mutant_keepfree`: a wholly free chunk never released, so
+      the pool's free bytes do not come back.
+    - `posix_malloc_mutant_exec`: executable memory handed out.
+    - `posix_malloc_mutant_tls`: `mmap` answering `ENOSYS`, so a program
+      whose TLS is past musl's built-in room dies at start-up.
     """
     by = {c["name"]: c for c in cases}
     return [
@@ -26066,6 +26117,28 @@ def _posix_start_mutants(cases):
              mutate=[("package", "posix/rt", "src/linux/decode.saw",
                       "        case Symlinkat -> ret_errno(Errno.EPERM),\n",
                       "        case Symlinkat -> ret_errno(Errno.ENOSYS),\n")]),
+        dict(by["posix_malloc"], name="posix_malloc_mutant_noclear",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: brk fixed"],
+             mutate=[("package", "posix/rt", "src/core/memory.saw",
+                      "    if at < dirty_end {\n", "    if false {\n")]),
+        dict(by["posix_malloc"], name="posix_malloc_mutant_keepfree",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: chunk returned"],
+             mutate=[("package", "posix/rt", "src/core/memory.saw",
+                      "        if base < end && top > at && not holds_run(base, top) {\n",
+                      "        if false {\n")]),
+        dict(by["posix_malloc"], name="posix_malloc_mutant_exec",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: mmap refusals"],
+             mutate=[("package", "posix/rt", "src/core/memory.saw",
+                      "    if prot.exec {\n", "    if false {\n")]),
+        dict(by["posix_malloc"], name="posix_malloc_mutant_tls",
+             expect_red=True,
+             red_by=["missing expected output 'SOS fd1: tls"],
+             mutate=[("package", "posix/rt", "src/linux/decode.saw",
+                      "        case Mmap -> mmap(b, c, d),\n",
+                      "        case Mmap -> ret_errno(Errno.ENOSYS),\n")]),
     ]
 
 
@@ -28995,6 +29068,102 @@ HOSTED_MUTANTS = [
              '        case Setsid -> 1,\n',
          test='decode',
          why='the decoder has an arm its list and the tests do not name'),
+    dict(name='posix-chunk-keep-free', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='        if base < end && top > at && not holds_run(base, top) {\n',
+         new='        if false {\n',
+         test='memory',
+         why='a chunk with no run left is never released'),
+    dict(name='posix-chunk-release-held', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='top > at && not holds_run(base, top) {',
+         new='top > at && true {',
+         test='memory',
+         why='a chunk still holding a run is released'),
+    dict(name='posix-chunk-fixed-len', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='        NEXT_LEN = NEXT_LEN * 2\n',
+         new='        NEXT_LEN = NEXT_LEN\n',
+         test='memory',
+         why="every chunk has the first chunk's length"),
+    dict(name='posix-chunk-own-len', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='    if need <= NEXT_LEN {\n',
+         new='    if true {\n',
+         test='memory',
+         why='a request larger than the next chunk is not given a chunk of its own'),
+    dict(name='posix-chunk-no-fallback', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='    if base == 0 && doubling {\n',
+         new='    if false {\n',
+         test='memory',
+         why="a pool that cannot give the next length is not asked for the request's"),
+    dict(name='posix-chunk-first-fit', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='            if RUNS[i].at - cursor >= need {\n',
+         new='            if false {\n',
+         test='memory',
+         why='a gap between two runs is never reused'),
+    dict(name='posix-chunk-no-clear', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='    if at < dirty_end {\n',
+         new='    if false {\n',
+         test='memory',
+         why='a run handed out again inside a kept chunk is not cleared'),
+    dict(name='posix-chunk-clear-fresh', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='    let dirty_end = base + CHUNKS[place.chunk].used\n',
+         new='    let dirty_end = end\n',
+         test='memory',
+         why='a run of a fresh chunk is cleared too'),
+    dict(name='posix-munmap-whole-run', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='        } else if run_end > end {\n            RUNS[i] = Run(at: end, len: run_end - end)\n            i = i + 1\n        } else {\n            remove_run(i)',
+         new='        } else {\n            remove_run(i)',
+         test='memory',
+         why='an munmap over the front of a run gives back the whole run'),
+    dict(name='posix-munmap-unaligned', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='    if at % (PAGE_BYTES as UInt) != 0 || len == 0 {\n',
+         new='    if len == 0 {\n',
+         test='memory',
+         why='an munmap off a page is accepted'),
+    dict(name='posix-release-error', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='            if port().chunk_free(base) != 0 {\n',
+         new='            if false {\n',
+         test='memory',
+         why='a release the port refuses is not an error'),
+    dict(name='posix-map-exec', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='    if prot.exec {\n',
+         new='    if false {\n',
+         test='memory',
+         why='executable memory is handed out'),
+    dict(name='posix-map-wrap', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/memory.saw',
+         old='    if len > UInt.max - (page - 1) {\n',
+         new='    if false {\n',
+         test='memory',
+         why='a length that wraps when rounded is not refused'),
+    dict(name='posix-map-file', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='    if (flags & MAP_ANONYMOUS) == 0 {\n',
+         new='    if false {\n',
+         test='memory',
+         why='a map of a file is a map of anonymous memory'),
+    dict(name='posix-mremap-arm', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='        case Mremap -> ret_errno(Errno.ENOMEM),\n',
+         new='        case Mremap -> ret_errno(Errno.ENOSYS),\n',
+         test='memory',
+         why='mremap is not ENOMEM'),
+    dict(name='posix-map-fixed', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0 {\n',
+         new='    if false {\n',
+         test='memory',
+         why='a map at a fixed address is made elsewhere'),
     dict(name='posix-sigmask-no-reread', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/sigstate.saw',
          old='public func lower_deliver() unsafe {\n    sweep()\n}',

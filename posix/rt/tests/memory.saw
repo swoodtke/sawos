@@ -1,0 +1,532 @@
+// The chunk allocator over a fake pool, and the memory arms of the decoder
+// over the same: first fit across freed runs, the doubling of chunk lengths, a
+// chunk released once it is wholly free and only then, a request larger than a
+// chunk in a chunk of its own, an `munmap` of part of a run giving back that
+// part alone, a run handed out again inside a kept chunk reading zero and a
+// fresh chunk's run left as the pool gave it, and each refusal.
+//
+// The fake pool carves its chunks from one static arena and fills each with a
+// byte the pool never gives, so a run the core clears reads zero and one it
+// leaves reads that byte.
+
+import sosposix.core.errno.{Errno}
+import sosposix.core.memory.{CHUNK_FIRST, Protection, chunk_at, chunk_count, map_anonymous,
+                             memory_reset, next_chunk_len, protect, run_count, unmap}
+import sosposix.core.port.{Port, install}
+import sosposix.linux.decode.{sos_syscall}
+import sosposix.linux.syscall.{LinuxSyscall}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+static PAGE: UInt = 4096
+static PAGE_INT: Int = 4096
+static ARENA_LEN: Int = 8_388_608
+/// What a fresh chunk of the fake pool holds.
+static POISON: UInt8 = 0xAA
+
+unsafe static var ARENA: [UInt8; 8_392_704] = [0; 8_392_704]
+/// How much of the arena is carved, and how many bytes the pool will still
+/// give.
+unsafe static var BUMP: Int = 0
+unsafe static var AVAILABLE: Int = 0
+/// Every `chunk_new` asked: its length. Every one that gave memory: base and
+/// length, so that a free finds what it releases.
+unsafe static var ASKED: [UInt; 64] = [0; 64]
+unsafe static var ASKED_COUNT: Int = 0
+unsafe static var BASES: [UInt; 64] = [0; 64]
+unsafe static var LENS: [UInt; 64] = [0; 64]
+unsafe static var GIVEN: Int = 0
+/// Every `chunk_free`: the base it was asked to release.
+unsafe static var FREED: [UInt; 64] = [0; 64]
+unsafe static var FREED_COUNT: Int = 0
+unsafe static var FREE_FAILS: Bool = false
+/// Whether chunks are addresses with nothing behind them, for a test that
+/// makes more chunks than the arena holds and touches none.
+unsafe static var VIRTUAL: Bool = false
+
+func arena_base() unsafe -> UInt {
+    let at = ((&var ARENA[0]) as UnsafePointer<UInt8>) as UInt
+    (at + PAGE - 1) / PAGE * PAGE
+}
+
+func fake_chunk_new(len: UInt) unsafe sync -> UInt {
+    ASKED[ASKED_COUNT] = len
+    ASKED_COUNT = ASKED_COUNT + 1
+    if len > (AVAILABLE as UInt) || (not VIRTUAL && len > ((ARENA_LEN - BUMP) as UInt)) {
+        return 0
+    }
+    var base = arena_base() + (BUMP as UInt)
+    if VIRTUAL {
+        base = 0x1000_0000 + (BUMP as UInt)
+    }
+    BUMP = BUMP + (len as Int)
+    AVAILABLE = AVAILABLE - (len as Int)
+    if not VIRTUAL {
+        fill(base, len as Int, POISON)
+    }
+    BASES[GIVEN] = base
+    LENS[GIVEN] = len
+    GIVEN = GIVEN + 1
+    base
+}
+
+func fake_chunk_free(base: UInt) unsafe sync -> Int {
+    FREED[FREED_COUNT] = base
+    FREED_COUNT = FREED_COUNT + 1
+    if FREE_FAILS {
+        return 1
+    }
+    var i = 0
+    while i < GIVEN {
+        if BASES[i] == base && LENS[i] != 0 {
+            AVAILABLE = AVAILABLE + (LENS[i] as Int)
+            LENS[i] = 0
+            return 0
+        }
+        i = i + 1
+    }
+    2
+}
+
+func fake_exit(code: UInt) sync {}
+
+func fake_random(at: UInt, len: UInt) sync -> Int {
+    0
+}
+
+func fake_call(fd: Int, call: UInt) sync -> Int {
+    2
+}
+
+func fake_now() sync -> Int {
+    1
+}
+
+func fake_pool() unsafe sync -> Int {
+    AVAILABLE
+}
+
+/// A blank process with a pool of `bytes`.
+func fresh(bytes: Int) unsafe {
+    memory_reset()
+    BUMP = 0
+    AVAILABLE = bytes
+    ASKED_COUNT = 0
+    GIVEN = 0
+    FREED_COUNT = 0
+    FREE_FAILS = false
+    VIRTUAL = false
+}
+
+static RW: Protection = Protection(read: true, write: true, exec: false)
+
+func map(len: UInt) unsafe -> UInt {
+    try! map_anonymous(len, RW)
+}
+
+func unmapped(at: UInt, len: UInt) unsafe {
+    let _ = try unmap(at, len) catch {
+        print("unmap {at} {len} failed")
+        assert(false, "an unmap that should hold")
+        return
+    }
+}
+
+func refused(result: Result<UInt, Errno>, want: Errno) -> Bool {
+    match result {
+        case Ok(_) -> false,
+        case Err(errno) -> errno == want,
+    }
+}
+
+func refused_void(result: Result<Void, Errno>, want: Errno) -> Bool {
+    match result {
+        case Ok(_) -> false,
+        case Err(errno) -> errno == want,
+    }
+}
+
+func succeeded(result: Result<Void, Errno>) -> Bool {
+    match result {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+func byte(at: UInt) unsafe -> UInt8 {
+    (at as UnsafePointer<UInt8>)[0]
+}
+
+func put(at: UInt, value: UInt8) unsafe {
+    (at as UnsafePointer<UInt8>)[0] = value
+}
+
+/// Whether every byte of `[at, at + len)` is `value`.
+func all_are(at: UInt, len: Int, value: UInt8) unsafe -> Bool {
+    let bytes = at as UnsafePointer<UInt8>
+    var i = 0
+    while i < len {
+        if bytes[i] != value {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+func fill(at: UInt, len: Int, value: UInt8) unsafe {
+    let bytes = at as UnsafePointer<UInt8>
+    var i = 0
+    while i < len {
+        bytes[i] = value
+        i = i + 1
+    }
+}
+
+func chunk_len(i: Int) unsafe -> UInt {
+    match chunk_at(i) {
+        case Some(found) -> found.1,
+        case None -> 0,
+    }
+}
+
+func chunk_base(i: Int) unsafe -> UInt {
+    match chunk_at(i) {
+        case Some(found) -> found.0,
+        case None -> 0,
+    }
+}
+
+/// A run is the first gap that holds it, and a freed run's pages come back
+/// before the chunk's tail is used.
+func first_fit() unsafe {
+    fresh(64 * 1024 * 1024)
+    let p0 = map(PAGE)
+    let p1 = map(PAGE)
+    let p2 = map(PAGE)
+    let p3 = map(PAGE)
+    check(p1 == p0 + PAGE && p2 == p1 + PAGE && p3 == p2 + PAGE, "runs are handed out in order")
+    check(chunk_count() == 1 && ASKED_COUNT == 1, "one chunk holds them")
+    unmapped(p1, PAGE)
+    unmapped(p3, PAGE)
+    // Neither gap holds two pages but the tail does, which begins where the
+    // last run ended.
+    let two = map(2 * PAGE)
+    check(two == p3, "a run too long for the gap above p0 goes where it fits")
+    // The lowest gap that holds one page is p1's.
+    let one = map(PAGE)
+    check(one == p1, "a run takes the first gap that holds it")
+    unmapped(p0, PAGE)
+    let back = map(PAGE)
+    check(back == p0, "and the first page of the chunk once it is free")
+    check(run_count() == 4, "the table holds p0, p1, p2 and the two-page run")
+}
+
+/// Chunks start at the first length and each is twice the last.
+func doubling() unsafe {
+    fresh(64 * 1024 * 1024)
+    check(next_chunk_len() == CHUNK_FIRST, "the first chunk is the first length")
+    let whole = map(CHUNK_FIRST)
+    check(chunk_count() == 1 && chunk_len(0) == CHUNK_FIRST, "a run of the whole chunk")
+    check(next_chunk_len() == 2 * CHUNK_FIRST, "the next is twice as long")
+    let second = map(PAGE)
+    check(chunk_count() == 2 && chunk_len(1) == 2 * CHUNK_FIRST, "the second chunk is twice the first")
+    check(second == chunk_base(1), "its first run is at its base")
+    // The second chunk has 508 KiB left, and a request for all of the next
+    // length does not fit it.
+    let third = map(4 * CHUNK_FIRST)
+    check(chunk_count() == 3 && chunk_len(2) == 4 * CHUNK_FIRST, "and the third twice that")
+    check(ASKED[0] == CHUNK_FIRST && ASKED[1] == 2 * CHUNK_FIRST && ASKED[2] == 4 * CHUNK_FIRST,
+          "each chunk was asked of the pool at its length")
+    check(whole == chunk_base(0) && third == chunk_base(2), "runs are in their chunks")
+    check(next_chunk_len() == 8 * CHUNK_FIRST, "and the next is 2 MiB")
+}
+
+/// The doubling stops at its limit.
+func limit() unsafe {
+    fresh(256 * 1024 * 1024)
+    VIRTUAL = true
+    var i = 0
+    while i < 8 {
+        let _ = map(next_chunk_len())
+        i = i + 1
+    }
+    check(next_chunk_len() == 16_777_216, "the doubling stops at 16 MiB")
+    check(chunk_len(7) == 16_777_216, "the chunk before it is as long")
+}
+
+/// A chunk goes back to the pool when its last run does, at that `munmap`
+/// and not before.
+func release_whole() unsafe {
+    fresh(4 * 1024 * 1024)
+    let a = map(PAGE)
+    let b = map(PAGE)
+    let c = map(PAGE)
+    let base = chunk_base(0)
+    check(AVAILABLE == 4 * 1024 * 1024 - (CHUNK_FIRST as Int), "the pool gave the chunk")
+    unmapped(b, PAGE)
+    unmapped(a, PAGE)
+    check(FREED_COUNT == 0 && chunk_count() == 1, "a chunk with a run left is kept")
+    check(AVAILABLE == 4 * 1024 * 1024 - (CHUNK_FIRST as Int), "and the pool has not got it back")
+    unmapped(c, PAGE)
+    check(FREED_COUNT == 1 && FREED[0] == base, "the last run's munmap released the chunk")
+    check(chunk_count() == 0 && run_count() == 0, "and the core forgot it")
+    check(AVAILABLE == 4 * 1024 * 1024, "the pool has it back")
+    // A new map gets a chunk again.
+    let again = map(PAGE)
+    check(chunk_count() == 1 && ASKED_COUNT == 2, "a new map makes a chunk")
+    check(again == chunk_base(0), "at its base")
+}
+
+/// A chunk released does not take the others with it, and a failed release
+/// is an error that leaves the chunk held.
+func release_several() unsafe {
+    fresh(64 * 1024 * 1024)
+    let a = map(CHUNK_FIRST)
+    let b = map(PAGE)
+    let c = map(4 * CHUNK_FIRST)
+    check(chunk_count() == 3, "three chunks")
+    unmapped(a, CHUNK_FIRST)
+    check(FREED_COUNT == 1 && FREED[0] == a && chunk_count() == 2, "the first is released")
+    check(chunk_base(0) == b && chunk_base(1) == c, "the other two stay in order")
+    unmapped(b, PAGE)
+    unmapped(c, 4 * CHUNK_FIRST)
+    check(chunk_count() == 0 && FREED_COUNT == 3, "each at its own last run")
+    fresh(4 * 1024 * 1024)
+    let only = map(PAGE)
+    FREE_FAILS = true
+    check(refused_void(unmap(only, PAGE), Errno.EIO), "a release the port refuses is EIO")
+    check(chunk_count() == 1, "the chunk is still held")
+    FREE_FAILS = false
+    let held = map(PAGE)
+    check(held == only, "and its free page is handed out again")
+}
+
+/// A request larger than the next chunk is a chunk of its own, exactly as
+/// long as the request, which does not move the next length, and goes back
+/// at its `munmap`.
+func own_chunk() unsafe {
+    fresh(64 * 1024 * 1024)
+    let small = map(PAGE)
+    let next = next_chunk_len()
+    let big = map(3 * 1024 * 1024 + 1)
+    check(ASKED[1] == 3 * 1024 * 1024 + PAGE, "the chunk is the request rounded to pages")
+    check(chunk_count() == 2 && chunk_len(1) == 3 * 1024 * 1024 + PAGE, "and it is held at that length")
+    check(next_chunk_len() == next, "the next length is where it was")
+    check(big == chunk_base(1), "the run is the chunk")
+    // A map that fits the first chunk's room does not make another.
+    let more = map(PAGE)
+    check(more == small + PAGE && chunk_count() == 2, "the small chunk still serves")
+    unmapped(big, 3 * 1024 * 1024 + 1)
+    check(FREED_COUNT == 1 && FREED[0] == BASES[1], "the own chunk is released at its munmap")
+    check(chunk_count() == 1 && chunk_base(0) == small, "the other is kept")
+}
+
+/// An `munmap` of part of a run gives back that part and nothing else.
+func part_of_a_run() unsafe {
+    fresh(64 * 1024 * 1024)
+    let run = map(8 * PAGE)
+    check(run_count() == 1, "one run")
+    // The middle: the run is two.
+    unmapped(run + 2 * PAGE, 2 * PAGE)
+    check(run_count() == 2, "a hole in the middle splits the run")
+    fill(run, PAGE_INT, 0x11)
+    fill(run + 4 * PAGE, PAGE_INT, 0x22)
+    // The hole is what the next small map takes, and nothing beside it.
+    let into = map(2 * PAGE)
+    check(into == run + 2 * PAGE, "the hole is handed out")
+    check(byte(run) == 0x11 && byte(run + 4 * PAGE) == 0x22, "the runs beside it are as they were")
+    check(run_count() == 3, "the table holds the head, the hole's run and the tail")
+    // The head's end.
+    unmapped(run + 3 * PAGE, PAGE)
+    check(run_count() == 3, "the end of a run shortens it")
+    unmapped(run + 2 * PAGE, PAGE)
+    check(run_count() == 2, "and the part gone whole is dropped")
+    // The tail's front.
+    unmapped(run + 4 * PAGE, PAGE)
+    check(run_count() == 2, "the front of a run shortens it")
+    // A range over what is left, holes and all.
+    unmapped(run, 8 * PAGE)
+    check(run_count() == 0 && chunk_count() == 0, "a range over everything leaves nothing, and the chunk goes")
+    check(FREED_COUNT == 1, "released once")
+}
+
+/// What an `munmap` asks of its arguments.
+func unmap_arguments() unsafe {
+    fresh(64 * 1024 * 1024)
+    let run = map(2 * PAGE)
+    check(refused_void(unmap(run + 1, PAGE), Errno.EINVAL), "an address off a page is EINVAL")
+    check(refused_void(unmap(run, 0), Errno.EINVAL), "a length of 0 is EINVAL")
+    check(refused_void(unmap(run, UInt.max), Errno.EINVAL), "a length that wraps is EINVAL")
+    check(run_count() == 1, "none of them took anything")
+    // Pages that are not mapped are no error.
+    let _ = try! unmap(run + 64 * PAGE, PAGE)
+    // A length is rounded up: one byte takes the page.
+    unmapped(run, 1)
+    check(run_count() == 1, "a byte gives back its page")
+    unmapped(run + PAGE, PAGE)
+    check(run_count() == 0, "and the other")
+}
+
+/// What a map asks and what refuses it.
+func map_refusals() unsafe {
+    fresh(64 * 1024 * 1024)
+    check(refused(map_anonymous(0, RW), Errno.EINVAL), "a map of nothing is EINVAL")
+    check(refused(map_anonymous(UInt.max, RW), Errno.ENOMEM), "a length past the address space is ENOMEM")
+    check(refused(map_anonymous(PAGE, Protection(read: true, write: true, exec: true)), Errno.EACCES),
+          "executable memory is EACCES")
+    check(refused(map_anonymous(PAGE, Protection(read: true, write: false, exec: true)), Errno.EACCES),
+          "and read-execute")
+    check(ASKED_COUNT == 0 && run_count() == 0, "nothing was asked of the pool")
+    // The read-only and no-access maps are accepted, and are read and write.
+    let ro = try! map_anonymous(PAGE, Protection(read: true, write: false, exec: false))
+    let none = try! map_anonymous(PAGE, Protection(read: false, write: false, exec: false))
+    put(ro, 1)
+    put(none, 1)
+    check(byte(ro) == 1 && byte(none) == 1, "a protection below read and write is read and write")
+}
+
+/// A pool with less than the next chunk gives a chunk of the request's own
+/// length, and with less than that, `ENOMEM`.
+func pool_short() unsafe {
+    fresh(CHUNK_FIRST as Int + 3 * PAGE_INT)
+    let whole = map(CHUNK_FIRST)
+    // The next chunk is twice the first, which the pool cannot give.
+    let tail = map(PAGE)
+    check(ASKED_COUNT == 3 && ASKED[1] == 2 * CHUNK_FIRST && ASKED[2] == PAGE,
+          "the pool was asked for the next length, and then for the request's own")
+    check(chunk_count() == 2 && chunk_len(1) == PAGE, "the chunk is the request's length")
+    check(tail == chunk_base(1) && whole == chunk_base(0), "and holds the run")
+    check(next_chunk_len() == 2 * CHUNK_FIRST, "the next length is still the one that was refused")
+    check(refused(map_anonymous(4 * PAGE, RW), Errno.ENOMEM), "past what the pool has, ENOMEM")
+    check(run_count() == 2 && chunk_count() == 2, "and nothing was kept")
+}
+
+/// A run handed out again inside a chunk the core kept reads zero, and what
+/// of a run was never in one is as the pool gave it.
+func zeroing() unsafe {
+    fresh(64 * 1024 * 1024)
+    let a = map(2 * PAGE)
+    let held = map(PAGE)
+    check(all_are(a, 2 * PAGE_INT, POISON), "a fresh chunk's run is as the pool gave it")
+    fill(a, 2 * PAGE_INT, 0x55)
+    fill(held, PAGE_INT, 0x66)
+    unmapped(a, 2 * PAGE)
+    check(chunk_count() == 1, "the chunk is kept with a run left")
+    let b = map(2 * PAGE)
+    check(b == a, "the freed pages are handed out first")
+    check(all_are(b, 2 * PAGE_INT, 0), "and read zero")
+    check(all_are(held, PAGE_INT, 0x66), "the run beside them is as it was")
+    // Pages past the highest the chunk ever handed out are the pool's.
+    let c = map(4 * PAGE)
+    check(c == held + PAGE, "the tail is next")
+    check(all_are(c, 4 * PAGE_INT, POISON), "and is as the pool gave it")
+    fill(c, 4 * PAGE_INT, 0x77)
+    unmapped(c, 4 * PAGE)
+    // A run across the mark: what was handed out reads zero, the rest is the
+    // pool's.
+    let d = map(6 * PAGE)
+    check(d == c, "the tail again")
+    check(all_are(d, 4 * PAGE_INT, 0), "the pages that were handed out read zero")
+    check(all_are(d + 4 * PAGE, 2 * PAGE_INT, POISON), "the pages that never were are the pool's")
+}
+
+/// What `mprotect` accepts.
+func protection() unsafe {
+    fresh(64 * 1024 * 1024)
+    let run = map(4 * PAGE)
+    let rw = Protection(read: true, write: true, exec: false)
+    check(succeeded(protect(run, 4 * PAGE, rw)), "read and write over a map")
+    check(succeeded(protect(run + PAGE, PAGE, Protection(read: true, write: false, exec: false))),
+          "read alone over part of it")
+    check(succeeded(protect(run, 0, rw)), "a length of 0 over nothing asked")
+    check(refused_void(protect(run, PAGE, Protection(read: true, write: true, exec: true)), Errno.EACCES),
+          "execute is EACCES")
+    check(refused_void(protect(run + 1, PAGE, rw), Errno.EINVAL), "an address off a page is EINVAL")
+    check(refused_void(protect(run, 5 * PAGE, rw), Errno.ENOMEM), "a range past the map is ENOMEM")
+    check(refused_void(protect(run - PAGE, 2 * PAGE, rw), Errno.ENOMEM), "and one that begins below it")
+    // Two runs side by side are one mapped range.
+    let first = map(PAGE)
+    let second = map(PAGE)
+    check(succeeded(protect(first, 2 * PAGE, rw)), "a range over two adjacent runs")
+    unmapped(first, PAGE)
+    check(refused_void(protect(first, 2 * PAGE, rw), Errno.ENOMEM), "but not over a hole")
+    check(second == first + PAGE, "the runs were adjacent")
+}
+
+static MAP_PRIVATE_ANON: Int = 0x22
+static MAP_SHARED_ANON: Int = 0x21
+
+func sys(call: LinuxSyscall, a: Int, b: Int, c: Int, d: Int) unsafe -> Int {
+    sos_syscall(call as Int, a, b, c, d, -1, 0)
+}
+
+/// Every memory arm of the decoder over the same fake: the words it takes and
+/// what it answers.
+func arms() unsafe {
+    fresh(64 * 1024 * 1024)
+    let at = sys(LinuxSyscall.Mmap, 0, 5000, 3, MAP_PRIVATE_ANON)
+    check(at > 0 && (at as UInt) % PAGE == 0, "mmap answers an address on a page")
+    check(chunk_base(0) == (at as UInt), "in a chunk")
+    put(at as UInt, 9)
+    put((at as UInt) + 8191, 9)
+    check(byte(at as UInt) == 9 && byte((at as UInt) + 8191) == 9, "of two pages, read and written")
+    let shared = sys(LinuxSyscall.Mmap, 0, 4096, 3, MAP_SHARED_ANON)
+    check(shared == at + 8192, "a shared anonymous map is a map")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 4, MAP_PRIVATE_ANON) == -13, "PROT_EXEC is EACCES")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 8, MAP_PRIVATE_ANON) == -22, "a prot bit that is none is EINVAL")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x20) == -22, "a map that is neither private nor shared is EINVAL")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x32) == -22, "MAP_FIXED is EINVAL")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x10_0022) == -22, "and MAP_FIXED_NOREPLACE")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x2) == -19, "a map of a file is ENODEV")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x1) == -19, "shared too")
+    check(sys(LinuxSyscall.Mmap, 0, 0, 3, MAP_PRIVATE_ANON) == -22, "a length of 0 is EINVAL")
+    check(sys(LinuxSyscall.Mmap, 0, -4096, 3, MAP_PRIVATE_ANON) == -12, "a length past the space is ENOMEM")
+    // The high half of the words is not the flags.
+    let high = sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x1_0000_0022)
+    check(high > 0, "only the low 32 bits of flags count")
+
+    check(sys(LinuxSyscall.Mprotect, at, 8192, 1, 0) == 0, "mprotect to read")
+    check(sys(LinuxSyscall.Mprotect, at, 8192, 3, 0) == 0, "to read and write")
+    check(sys(LinuxSyscall.Mprotect, at, 8192, 0, 0) == 0, "to none")
+    check(sys(LinuxSyscall.Mprotect, at, 8192, 7, 0) == -13, "to execute is EACCES")
+    check(sys(LinuxSyscall.Mprotect, at, 8192, 8, 0) == -22, "a bit that is none is EINVAL")
+    check(sys(LinuxSyscall.Mprotect, at + 1, 4096, 3, 0) == -22, "an address off a page is EINVAL")
+    check(sys(LinuxSyscall.Mprotect, at + 4 * PAGE_INT * 4, 4096, 3, 0) == -12, "unmapped is ENOMEM")
+
+    check(sys(LinuxSyscall.Brk, 0, 0, 0, 0) == 0, "the break")
+    check(sys(LinuxSyscall.Brk, at + 4096 * 100, 0, 0, 0) == 0, "never moves")
+    check(sys(LinuxSyscall.Mremap, at, 4096, 8192, 1) == -12, "mremap is ENOMEM")
+
+    check(sys(LinuxSyscall.Munmap, at + 1, 4096, 0, 0) == -22, "munmap off a page is EINVAL")
+    check(sys(LinuxSyscall.Munmap, at, 0, 0, 0) == -22, "of nothing is EINVAL")
+    check(sys(LinuxSyscall.Munmap, at, 8192, 0, 0) == 0, "munmap of the first map")
+    check(run_count() == 2, "left the other two")
+    check(sys(LinuxSyscall.Munmap, shared, 4096, 0, 0) == 0, "and of the second")
+    check(sys(LinuxSyscall.Munmap, high, 4096, 0, 0) == 0, "and of the third")
+    check(chunk_count() == 0 && FREED_COUNT == 1, "released the chunk")
+}
+
+func main() unsafe {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, now: fake_now,
+                 pool_total: fake_pool, chunk_new: fake_chunk_new,
+                 chunk_free: fake_chunk_free))
+    first_fit()
+    doubling()
+    limit()
+    release_whole()
+    release_several()
+    own_chunk()
+    part_of_a_run()
+    unmap_arguments()
+    map_refusals()
+    pool_short()
+    zeroing()
+    protection()
+    arms()
+}

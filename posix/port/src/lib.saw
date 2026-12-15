@@ -75,6 +75,10 @@ static_assert(sizeof<ThreadBlock>() == 7 * sizeof<UInt>(),
 /// The address of the start-up's `Kept` once it is published, and zero before.
 unsafe static var KEPT_AT: UInt = 0
 
+/// Set once the main thread's block is entered, from which the Saw heap may be
+/// used.
+static HEAP_READY: Atomic<Int> = Atomic(0)
+
 /// What the process holds for its life: the handles the core's operations
 /// reach the kernel through. The handles the record names that the start-up
 /// keeps may be absent, and then the facility is too: an operation that needs
@@ -93,14 +97,27 @@ struct Kept {
     /// end faults on it.
     guard_memory: Memory?
     guard_map: Mapping?
-    /// Memory the process mapped after its start-up (`map_anonymous`).
-    chunks: Vector<Memory>
-    maps: Vector<Mapping>
+    /// Memory the process mapped after its start-up (`map_anonymous`, and the
+    /// core's chunks), each with the mapping that holds it.
+    held: Vector<Held>
+    /// The chunks mapped before the heap may be used, which cannot be kept in
+    /// `held`.
+    early_a: Held?
+    early_b: Held?
     /// Fd n's inlet, at index n, claimed by `sosposix_init`.
     inlets: Vector<PipeInlet?>
 }
 
 extension Kept: NoCopy {}
+
+/// A chunk of the user pool, with its mapping and the address it is at.
+struct Held {
+    memory: Memory
+    map: Mapping
+    base: UInt
+}
+
+extension Held: NoCopy {}
 
 extension Kept {
     /// Allocate `len` bytes from the pool and map them writable, keeping both
@@ -113,9 +130,41 @@ extension Kept {
         let access = (MapAccess.Read as UInt32) | (MapAccess.Write as UInt32)
         let mapping = try self.process!.map(&memory, access) catch { return 0 }
         let base = try mapping.base() catch { return 0 }
-        try! self.chunks.push(move memory)
-        try! self.maps.push(move mapping)
-        base
+        let chunk = Held(memory: move memory, map: move mapping, base: base)
+        if HEAP_READY.load() != 0 {
+            try! self.held.push(move chunk)
+            return base
+        }
+        // Before the thread block there is no allocating: musl's own start-up
+        // maps the main thread's TLS here, and the process never unmaps it.
+        if self.early_a == None {
+            self.early_a = move chunk
+            return base
+        }
+        if self.early_b == None {
+            self.early_b = move chunk
+            return base
+        }
+        try chunk.map.unmap() catch { return 0 }
+        0
+    }
+
+    /// Unmap the chunk at `base` and release its memory to the pool. 0, or 1
+    /// when no chunk is there or the unmap is refused.
+    func free_chunk(&var self, base: UInt) unsafe -> Int {
+        var at = 0
+        while at < self.held.len() && self.held[at].base != base {
+            at = at + 1
+        }
+        if at == self.held.len() {
+            return 1
+        }
+        self.held.swap(at, self.held.len() - 1)
+        guard let gone = self.held.pop() else {
+            return 1
+        }
+        try gone.map.unmap() catch { return 1 }
+        0
     }
 
     /// The monotonic clock's reading in nanoseconds, -1 when the process has no
@@ -301,7 +350,7 @@ func _start(boot: UInt) unsafe -> Never {
     }
     var kept = Kept(system: None, process: None, pool: None, clock: None, namespace: None,
                     piped: None, proc: None, signals: None, guard_memory: None,
-                    guard_map: None, chunks: Vector<Memory>(), maps: Vector<Mapping>(),
+                    guard_map: None, held: Vector<Held>(), early_a: None, early_b: None,
                     inlets: Vector<PipeInlet?>())
     KEPT_AT = ((&var kept) as UnsafePointer<Kept>) as UInt
     var layout = Layout(sp: 0, argc: 0, argv: 0, envp: 0)
@@ -384,7 +433,8 @@ func start(boot: UInt, kept: &var Kept, layout: &var Layout) unsafe {
         panic("sosposix: start-up: the spawn record cannot be unmapped: {}", error)
     }
     install(Port(exit: port_exit, random: port_random, call: port_call, now: port_now,
-                 pool_total: port_pool))
+                 pool_total: port_pool, chunk_new: port_chunk_new,
+                 chunk_free: port_chunk_free))
 }
 
 /// The part of the start-up that reads the record's bytes: how long a stack
@@ -484,6 +534,19 @@ func port_pool() unsafe sync -> Int {
     kept[0].pool_bytes()
 }
 
+/// The core's `chunk_new`: `len` bytes of the pool, mapped read and write
+/// (`PoolOp.Allocate`, `ProcessOp.Map`), 0 when any step is refused.
+func port_chunk_new(len: UInt) unsafe sync -> UInt {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].map_chunk(len)
+}
+
+/// The core's `chunk_free`: the chunk at `base` unmapped and released.
+func port_chunk_free(base: UInt) unsafe sync -> Int {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].free_chunk(base)
+}
+
 /// The first constructor of the C runtime's `.init_array` (`linux/start.c`
 /// places it at priority 100): musl has its thread pointer, so the thread word
 /// is readable, and no constructor of the program's has run. It makes the
@@ -499,6 +562,7 @@ func sosposix_init() unsafe {
         block[0] = ThreadBlock()
         block[0].keep(move thread)
         enter_thread_block(block)
+        HEAP_READY.store(1)
     }
     let kept = view().at as UnsafePointer<Kept>
     kept[0].claim_inlets(&var set_at()[0])
@@ -514,9 +578,9 @@ func release_rest() unsafe {
 }
 
 /// Map `len` bytes of the user pool, read and write, for the life of the
-/// process, and answer where. It is the chunk the process allocates from
-/// until it is given a better one; 0 when the pool, the quota or the address
-/// space has no room.
+/// process, and answer where: a chunk the core knows nothing of, which no
+/// `munmap` reaches. 0 when the pool, the quota or the address space has no
+/// room.
 public func map_anonymous(len: UInt) unsafe -> UInt {
     let kept = view().at as UnsafePointer<Kept>
     return kept[0].map_chunk(len)

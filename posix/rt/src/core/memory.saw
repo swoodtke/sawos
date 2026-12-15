@@ -1,0 +1,406 @@
+//! The process's memory: the chunk allocator behind anonymous `mmap`,
+//! `munmap` and `mprotect`, and the break that never moves.
+//!
+//! A chunk is one allocation from the user pool, mapped once, which the port
+//! makes (`Port.chunk_new`) and takes back (`Port.chunk_free`). The core
+//! keeps what is in it: a run is a stretch of whole pages handed out to the
+//! program, and the runs of every chunk lie in one table in address order, so
+//! the free space of a chunk is the gaps between its runs.
+//!
+//! - Chunks start at `CHUNK_FIRST` bytes, and each new one is twice the last,
+//!   up to `CHUNK_LIMIT`. A request larger than the next chunk gets a chunk
+//!   of exactly its own length, which does not move the next length.
+//! - A run is the first gap that holds it, searching the chunks in the order
+//!   they were made and each chunk from its start. No gap holds it: a new
+//!   chunk. The pool refusing the next length falls back to a chunk of the
+//!   request's own length.
+//! - `munmap` gives back what it names, whole runs or any part of one, and a
+//!   chunk with no run left is unmapped and released at once.
+//! - An anonymous map reads zero. A fresh chunk does as the pool gave it, so
+//!   its runs are left as they are; a gap inside a chunk the core kept may
+//!   hold what the program wrote there, so the part of a run below the
+//!   chunk's high-water mark (`Chunk.used`) is cleared as it is handed out.
+//!
+//! All of it is fixed tables (`CHUNKS_MAX` chunks, `RUNS_MAX` runs), because
+//! the allocator runs under the C library's own allocator and so cannot
+//! allocate. A table that is full answers `ENOMEM`.
+
+import sosposix.core.errno.{Errno}
+import sosposix.core.ops.{finish}
+import sosposix.core.port.{port}
+import sosposix.core.start.{PAGE_BYTES}
+
+/// The length of the first chunk.
+public static CHUNK_FIRST: UInt = 262_144
+
+/// The length the doubling stops at.
+public static CHUNK_LIMIT: UInt = 16_777_216
+
+/// How many chunks a process holds at most: its grant rows are 64, and the
+/// image and the stack take some.
+public static CHUNKS_MAX: Int = 56
+
+/// How many runs a process holds at most.
+public static RUNS_MAX: Int = 1024
+
+/// The break. It never moves, so a program that asks for more is answered
+/// with the break it already has, which the C library reads as a refusal.
+public static PROGRAM_BREAK: Int = 0
+
+/// The protection a map or `mprotect` asks for.
+public struct Protection {
+    public read: Bool,
+    public write: Bool,
+    public exec: Bool,
+}
+
+/// A chunk: a mapped allocation, whose first `used` bytes have at some time
+/// been in a run.
+struct Chunk {
+    base: UInt,
+    len: UInt,
+    used: UInt,
+}
+
+/// A run of whole pages handed to the program.
+struct Run {
+    at: UInt,
+    len: UInt,
+}
+
+/// Where a request goes: the chunk, the address and the table position of the
+/// run that takes it.
+struct Place {
+    chunk: Int,
+    at: UInt,
+    index: Int,
+}
+
+unsafe static var CHUNKS: [Chunk; CHUNKS_MAX] = [Chunk(base: 0, len: 0, used: 0); CHUNKS_MAX]
+unsafe static var CHUNK_COUNT: Int = 0
+unsafe static var RUNS: [Run; RUNS_MAX] = [Run(at: 0, len: 0); RUNS_MAX]
+unsafe static var RUN_COUNT: Int = 0
+unsafe static var NEXT_LEN: UInt = CHUNK_FIRST
+
+/// Forget every chunk and run: a process before its first map. A test's way
+/// back to a blank process.
+public func memory_reset() unsafe {
+    CHUNKS = [Chunk(base: 0, len: 0, used: 0); CHUNKS_MAX]
+    CHUNK_COUNT = 0
+    RUNS = [Run(at: 0, len: 0); RUNS_MAX]
+    RUN_COUNT = 0
+    NEXT_LEN = CHUNK_FIRST
+}
+
+/// How many chunks the process holds.
+public func chunk_count() unsafe -> Int {
+    CHUNK_COUNT
+}
+
+/// How many runs the process holds.
+public func run_count() unsafe -> Int {
+    RUN_COUNT
+}
+
+/// The base and length of chunk `i`, in the order they were made; none past
+/// the last.
+public func chunk_at(i: Int) unsafe -> (UInt, UInt)? {
+    if i < 0 || i >= CHUNK_COUNT {
+        return None
+    }
+    (CHUNKS[i].base, CHUNKS[i].len)
+}
+
+/// The length the next chunk will have.
+public func next_chunk_len() unsafe -> UInt {
+    NEXT_LEN
+}
+
+/// `len` rounded up to whole pages, none when that overflows.
+func page_up(len: UInt) -> UInt? {
+    let page = PAGE_BYTES as UInt
+    if len > UInt.max - (page - 1) {
+        return None
+    }
+    ((len + (page - 1)) / page) * page
+}
+
+/// Whether `prot` holds only what the process can have: it never has
+/// execute.
+func allowed(prot: Protection) -> Result<Void, Errno> {
+    if prot.exec {
+        return Errno.EACCES
+    }
+    return
+}
+
+/// Map `len` bytes of anonymous memory, read and write whatever `prot` says,
+/// and answer where. The length is rounded up to whole pages. Memory that
+/// can be executed is not to be had: `EACCES`.
+public func map_anonymous(len: UInt, prot: Protection) unsafe -> Result<UInt, Errno> {
+    finish(take_run(len, prot))
+}
+
+func take_run(len: UInt, prot: Protection) unsafe -> Result<UInt, Errno> {
+    try allowed(prot) catch { return error }
+    if len == 0 {
+        return Errno.EINVAL
+    }
+    guard let need = page_up(len) else {
+        return Errno.ENOMEM
+    }
+    if RUN_COUNT == RUNS_MAX {
+        return Errno.ENOMEM
+    }
+    var place = find_gap(need)
+    if place == None {
+        place = try grow(need) catch { return error }
+    }
+    let found = place!
+    hand_out(found, need)
+    return found.at
+}
+
+/// The first gap that holds `need` bytes: the chunks in the order they were
+/// made, each from its start.
+func find_gap(need: UInt) unsafe -> Place? {
+    var c = 0
+    while c < CHUNK_COUNT {
+        let base = CHUNKS[c].base
+        let end = base + CHUNKS[c].len
+        var i = first_run_at_or_after(base)
+        var cursor = base
+        while i < RUN_COUNT && RUNS[i].at < end {
+            if RUNS[i].at - cursor >= need {
+                return Place(chunk: c, at: cursor, index: i)
+            }
+            cursor = RUNS[i].at + RUNS[i].len
+            i = i + 1
+        }
+        if end - cursor >= need {
+            return Place(chunk: c, at: cursor, index: i)
+        }
+        c = c + 1
+    }
+    None
+}
+
+/// The table position of the first run at or above `at`.
+func first_run_at_or_after(at: UInt) unsafe -> Int {
+    var i = 0
+    while i < RUN_COUNT && RUNS[i].at < at {
+        i = i + 1
+    }
+    i
+}
+
+/// Make a chunk that holds `need` bytes and answer the place its run takes:
+/// the next length when that holds it, a chunk of `need` alone when it does
+/// not or when the pool cannot give the next length.
+func grow(need: UInt) unsafe -> Result<Place, Errno> {
+    if CHUNK_COUNT == CHUNKS_MAX {
+        return Errno.ENOMEM
+    }
+    var len = need
+    var doubling = false
+    if need <= NEXT_LEN {
+        len = NEXT_LEN
+        doubling = true
+    }
+    var base = port().chunk_new(len)
+    if base == 0 && doubling {
+        len = need
+        doubling = false
+        base = port().chunk_new(len)
+    }
+    if base == 0 {
+        return Errno.ENOMEM
+    }
+    if doubling && NEXT_LEN < CHUNK_LIMIT {
+        NEXT_LEN = NEXT_LEN * 2
+    }
+    CHUNKS[CHUNK_COUNT] = Chunk(base: base, len: len, used: 0)
+    CHUNK_COUNT = CHUNK_COUNT + 1
+    return Place(chunk: CHUNK_COUNT - 1, at: base, index: first_run_at_or_after(base))
+}
+
+/// Record the run at `place` and clear what the chunk held there before.
+func hand_out(place: Place, need: UInt) unsafe {
+    let at = place.at
+    let end = at + need
+    var i = RUN_COUNT
+    while i > place.index {
+        RUNS[i] = RUNS[i - 1]
+        i = i - 1
+    }
+    RUNS[place.index] = Run(at: at, len: need)
+    RUN_COUNT = RUN_COUNT + 1
+
+    let base = CHUNKS[place.chunk].base
+    let dirty_end = base + CHUNKS[place.chunk].used
+    if at < dirty_end {
+        var stop = end
+        if dirty_end < stop {
+            stop = dirty_end
+        }
+        clear(at, stop - at)
+    }
+    if end - base > CHUNKS[place.chunk].used {
+        CHUNKS[place.chunk].used = end - base
+    }
+}
+
+/// Zero `len` bytes at `at`, whole words: both are whole pages.
+func clear(at: UInt, len: UInt) unsafe {
+    let words = at as UnsafePointer<UInt64>
+    let count = (len / 8) as Int
+    var w = 0
+    while w < count {
+        words[w] = 0
+        w = w + 1
+    }
+}
+
+/// Give back the pages from `at` for `len` bytes (rounded up to whole pages):
+/// whole runs, or any part of one, and pages that are not mapped are no
+/// error. A chunk left with no run is unmapped and released. `at` must be on
+/// a page.
+public func unmap(at: UInt, len: UInt) unsafe -> Result<Void, Errno> {
+    finish(give_back(at, len))
+}
+
+func give_back(at: UInt, len: UInt) unsafe -> Result<Void, Errno> {
+    if at % (PAGE_BYTES as UInt) != 0 || len == 0 {
+        return Errno.EINVAL
+    }
+    guard let span = page_up(len) else {
+        return Errno.EINVAL
+    }
+    if span > UInt.max - at {
+        return Errno.EINVAL
+    }
+    let end = at + span
+
+    // A hole in the middle of one run is the only change that needs a slot.
+    var i = first_run_ending_after(at)
+    if i < RUN_COUNT && RUNS[i].at < at && RUNS[i].at + RUNS[i].len > end && RUN_COUNT == RUNS_MAX {
+        return Errno.ENOMEM
+    }
+    while i < RUN_COUNT && RUNS[i].at < end {
+        let run_end = RUNS[i].at + RUNS[i].len
+        if RUNS[i].at < at && run_end > end {
+            insert_run(i + 1, Run(at: end, len: run_end - end))
+            RUNS[i].len = at - RUNS[i].at
+            i = i + 2
+        } else if RUNS[i].at < at {
+            RUNS[i].len = at - RUNS[i].at
+            i = i + 1
+        } else if run_end > end {
+            RUNS[i] = Run(at: end, len: run_end - end)
+            i = i + 1
+        } else {
+            remove_run(i)
+        }
+    }
+    return release_free(at, end)
+}
+
+/// The table position of the first run that ends above `at`.
+func first_run_ending_after(at: UInt) unsafe -> Int {
+    var i = 0
+    while i < RUN_COUNT && RUNS[i].at + RUNS[i].len <= at {
+        i = i + 1
+    }
+    i
+}
+
+func insert_run(index: Int, run: Run) unsafe {
+    var i = RUN_COUNT
+    while i > index {
+        RUNS[i] = RUNS[i - 1]
+        i = i - 1
+    }
+    RUNS[index] = run
+    RUN_COUNT = RUN_COUNT + 1
+}
+
+func remove_run(index: Int) unsafe {
+    var i = index
+    while i + 1 < RUN_COUNT {
+        RUNS[i] = RUNS[i + 1]
+        i = i + 1
+    }
+    RUN_COUNT = RUN_COUNT - 1
+}
+
+/// Release each chunk in `[at, end)`'s reach that holds no run.
+func release_free(at: UInt, end: UInt) unsafe -> Result<Void, Errno> {
+    var c = 0
+    while c < CHUNK_COUNT {
+        let base = CHUNKS[c].base
+        let top = base + CHUNKS[c].len
+        if base < end && top > at && not holds_run(base, top) {
+            if port().chunk_free(base) != 0 {
+                return Errno.EIO
+            }
+            var j = c
+            while j + 1 < CHUNK_COUNT {
+                CHUNKS[j] = CHUNKS[j + 1]
+                j = j + 1
+            }
+            CHUNK_COUNT = CHUNK_COUNT - 1
+        } else {
+            c = c + 1
+        }
+    }
+    return
+}
+
+/// Whether some run lies in `[base, top)`.
+func holds_run(base: UInt, top: UInt) unsafe -> Bool {
+    let i = first_run_at_or_after(base)
+    i < RUN_COUNT && RUNS[i].at < top
+}
+
+/// Change the protection of the pages from `at` for `len` bytes. Every page
+/// must be mapped (`ENOMEM`). Read and write are what a map has already;
+/// execute is refused: `EACCES`. `at` must be on a page.
+public func protect(at: UInt, len: UInt, prot: Protection) unsafe -> Result<Void, Errno> {
+    finish(check_mapped(at, len, prot))
+}
+
+func check_mapped(at: UInt, len: UInt, prot: Protection) unsafe -> Result<Void, Errno> {
+    if at % (PAGE_BYTES as UInt) != 0 {
+        return Errno.EINVAL
+    }
+    try allowed(prot) catch { return error }
+    if len == 0 {
+        return
+    }
+    guard let span = page_up(len) else {
+        return Errno.ENOMEM
+    }
+    if span > UInt.max - at {
+        return Errno.ENOMEM
+    }
+    let end = at + span
+    var cursor = at
+    var i = first_run_ending_after(at)
+    while cursor < end {
+        if i >= RUN_COUNT || RUNS[i].at > cursor {
+            return Errno.ENOMEM
+        }
+        cursor = RUNS[i].at + RUNS[i].len
+        i = i + 1
+    }
+    return
+}
+
+/// The program break, which never moves.
+public func program_break() -> Result<Int, Errno> {
+    finish(break_now())
+}
+
+func break_now() -> Result<Int, Errno> {
+    return PROGRAM_BREAK
+}
