@@ -995,6 +995,39 @@ HANDLE_BLOCKS_DONATE_PKG = os.path.join(TESTS_DIR, "handle-blocks-donate")
 # rows than the body's entries hold.
 ROOT_BLOCKS_ROWS_PKG = os.path.join(TESTS_DIR, "root-blocks-rows")
 CHILD_BLOCKS_FILL_PKG = os.path.join(TESTS_DIR, "child-blocks-fill")
+
+# The longest handle table of each profile, as the handle-block cases are
+# built with it: `MAX_HANDLES` + `hal.MAX_TABLE_BLOCKS` x `HANDLE_BLOCK`. The
+# cases that raise a row to it and past it hold the number to the kernel's.
+TABLE_BOUND_INPUT = {"tablebound": {
+    "default": "tests/child-blocks-fill/bounds/default.saw",
+    "arm64": "tests/child-blocks-fill/bounds/arm64.saw"}}
+LONGEST_TABLE = {"arm64": 2032}
+
+
+def _longest_table(arch):
+    return LONGEST_TABLE.get(arch["name"], 240)
+
+
+def _longest_table_blocks(arch):
+    return (_longest_table(arch) - 32) // 16
+
+
+def _blocks_past_longest_lines(arch):
+    # The last block is the extra one the image holds, so a row past the
+    # longest table is refused by the bound and not by the slab.
+    longest = _longest_table(arch)
+    return [f"SOS blockslongest: limit {longest + 1}: no room for what was "
+            "asked",
+            "SOS blockslongest: the row still reads limit=16",
+            f"SOS blockslongest: limit {longest} taken, reads "
+            f"limit={longest}",
+            f"SOS blocksfill: held={longest} limit={longest}, the last "
+            "printed=1, then over its quota",
+            "SOS blocksfill: the table is full; releasing the word 0",
+            "SOS: process fault: bad handle process={one}",
+            "SOS blockslongest: child ended status=131073",
+            "SOS blockslongest: done"]
 CHILD_BLOCKS_BOUNDARY_PKG = os.path.join(TESTS_DIR, "child-blocks-boundary")
 CHILD_BLOCKS_ROOM_PKG = os.path.join(TESTS_DIR, "child-blocks-room")
 CHILD_BLOCKS_DRAIN_PKG = os.path.join(TESTS_DIR, "child-blocks-drain")
@@ -2946,8 +2979,10 @@ def _resolve_case(case, arch, packager):
     `devices` names devices of the profile's board, each a device row of the
     case's region table (`_region_row_specs`); a name the board does not have
     is refused. `inputs` maps a build input's name to a file, from the tree's
-    top: each child whose declaration lists the input is built with the file
-    as the module of its name (`sosimage package`). A case states every input
+    top (or to a table of a profile's name to one, with `default` for the
+    rest, for an input that differs by board): each child whose declaration
+    lists the input is built with the file as the module of its name
+    (`sosimage package`). A case states every input
     its children declare, a default included, so a child's input the case
     does not give is refused; so is a file that does not exist, and an input
     no child declares, which no build would read. A test root that
@@ -2976,7 +3011,13 @@ def _resolve_case(case, arch, packager):
             base, length = devices[device]
             rows.append((device, base, length))
         case.setdefault("_device_rows", {})[arch["name"]] = rows
-    given = case.get("inputs", {})
+    given = {}
+    for input_name, path in case.get("inputs", {}).items():
+        # An input may differ by board: a table of the profile's name to its
+        # path, with `default` for every other.
+        if isinstance(path, dict):
+            path = path.get(arch["name"], path["default"])
+        given[input_name] = path
     for input_name, path in given.items():
         if path == ENV_INPUT:
             continue
@@ -3473,6 +3514,8 @@ def expectations(arch):
         "eleven": f"0x{11:0{width}x}",
         "twelve": f"0x{12:0{width}x}",
         "thirteen": f"0x{13:0{width}x}",
+        # The handle blocks a table may link on this board.
+        "table_blocks": f"0x{_longest_table_blocks(arch):0{width}x}",
         "sixteen": f"0x{16:0{width}x}",
         "seventeen": f"0x{17:0{width}x}",
         "twenty_five": f"0x{25:0{width}x}",
@@ -11119,8 +11162,8 @@ TEST_CASES = [
         #
         # `reused=1` is asserted without naming the split; see the source
         # header for the arithmetic. `HANDLE_INDEX_BITS` is configurable, and a
-        # case that hardcoded `0xFF` would silently stop checking anything the
-        # day it moved.
+        # case that hardcoded an index mask would silently stop checking
+        # anything the day it moved.
         "name": "handle_remint",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": HANDLE_REMINT_PKG,
@@ -11197,7 +11240,7 @@ TEST_CASES = [
         "expect_status": EXIT_PROCESS_FAULT,
     },
     {
-        # A lookup regression, pinned. `0x100` is not equal to `NO_HANDLE`, so
+        # A lookup regression, pinned. `0x800` is not equal to `NO_HANDLE`, so
         # a lookup that kept a whole-word test would take it for a handle and
         # index the table with a zero. The rule that refuses it is that the
         # index field is 1-based, so zero is not an index at any generation;
@@ -14357,6 +14400,7 @@ TEST_CASES = [
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": HANDLE_BLOCKS_QUOTA_PKG,
         "children": [CHILD_BLOCKS_FILL_PKG],
+        "inputs": TABLE_BOUND_INPUT,
         "limits": {"slabs": {"handle-blocks": 2}},
         "expect_out": ["{banner}",
                        "SOS: slab area kind={thirteen} slots={two}",
@@ -14375,6 +14419,7 @@ TEST_CASES = [
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": HANDLE_BLOCKS_WIDE_PKG,
         "children": [CHILD_BLOCKS_FILL_PKG],
+        "inputs": TABLE_BOUND_INPUT,
         "limits": {"slabs": {"handle-blocks": 11}},
         "expect_out": ["{banner}",
                        "SOS: slab area kind={thirteen} slots=",
@@ -14409,19 +14454,11 @@ TEST_CASES = [
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": HANDLE_BLOCKS_PAST_LONGEST_PKG,
         "children": [CHILD_BLOCKS_FILL_PKG],
-        "limits": {"slabs": {"handle-blocks": 14}},
-        "expect_out": ["{banner}",
-                       "SOS blockslongest: limit 241: no room for what was "
-                       "asked",
-                       "SOS blockslongest: the row still reads limit=16",
-                       "SOS blockslongest: limit 240 taken, reads limit=240",
-                       "SOS blocksfill: held=240 limit=240, the last "
-                       "printed=1, then over its quota",
-                       "SOS blocksfill: the table is full; releasing the "
-                       "word 0",
-                       "SOS: process fault: bad handle process={one}",
-                       "SOS blockslongest: child ended status=131073",
-                       "SOS blockslongest: done"],
+        "inputs": TABLE_BOUND_INPUT,
+        # One block more than the board's longest table takes.
+        "limits": lambda arch: {"slabs": {"handle-blocks":
+                                          _longest_table_blocks(arch) + 1}},
+        "expect_out": ["{banner}", _blocks_past_longest_lines],
         "expect_clean_exit": True,
     },
     {
@@ -19762,13 +19799,15 @@ TEST_CASES = [
     # slab holds them, and past what the slab holds at boot. Exactly the
     # longest table is taken, and the boot goes on to the root image.
     _slab_stop("slab_block_root_blocks_past_longest",
-               {"root_blocks": 14,
-                "areas": [{"kind": "handle-blocks", "slots": 14}]},
+               {"root_blocks": lambda f: f["limits"]["table_blocks"] + 1,
+                "areas": [{"kind": "handle-blocks",
+                           "slots": lambda f: f["limits"]["table_blocks"] + 1}]},
                "root's handle blocks are more than MAX_TABLE_BLOCKS"),
     _slab_taken("slab_block_root_blocks_longest",
-                {"root_blocks": 13,
-                 "areas": [{"kind": "handle-blocks", "slots": 13}]},
-                [("{thirteen}", "{thirteen}")]),
+                {"root_blocks": lambda f: f["limits"]["table_blocks"],
+                 "areas": [{"kind": "handle-blocks",
+                            "slots": lambda f: f["limits"]["table_blocks"]}]},
+                [("{thirteen}", "{table_blocks}")]),
     _slab_stop("slab_block_root_blocks_past_capacity", {"root_blocks": 1},
                "root's handle blocks are more than the HandleBlocks slab "
                "holds"),
@@ -25446,6 +25485,9 @@ def _arm64_hal_mutants(cases):
       a CPU without `FEAT_RNG` boots unseeded.
     - `umode_bad_calls_mutant_status_zero`: a failing stop says status 0 on
       the console, which the harness must see as the pass it is not.
+    - `handle_blocks_past_longest_mutant_short_table`: the board's table is
+      shorter than the longest one the case's input names, so its row is
+      refused.
     """
     by_name = {case["name"]: case for case in cases}
     return [
@@ -25504,6 +25546,15 @@ def _arm64_hal_mutants(cases):
              mutate=[("hal", "lib.saw",
                       "static PAN_ON: UInt = 1\n",
                       "static PAN_ON: UInt = 0\n")]),
+        # A kernel whose arm64 table stays 240 long refuses the row the
+        # board's longest table is.
+        dict(by_name["handle_blocks_past_longest"],
+             name="handle_blocks_past_longest_mutant_short_table",
+             arches=["arm64"], expect_red=True,
+             red_by=["SOS blockslongest: refused: "],
+             mutate=[("hal", "lib.saw",
+                      "public static MAX_TABLE_BLOCKS: Int = 125\n",
+                      "public static MAX_TABLE_BLOCKS: Int = 13\n")]),
     ]
 
 
@@ -30444,7 +30495,10 @@ def _image_description(case, arch, kernel_obj, output, flash=None,
         if board_limits is not None:
             image["limits"] = board_limits
     elif case.get("limits"):
-        image["limits"] = case["limits"]
+        # A case's limits may be a function of the profile, for numbers that
+        # differ by board.
+        limits = case["limits"]
+        image["limits"] = limits(arch) if callable(limits) else limits
     if link_args:
         image["link_args"] = list(link_args)
     if flash is not None:

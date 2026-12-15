@@ -2958,9 +2958,10 @@ raising a set number raises what is derived from it.
   floors beside its first handles (§12). A process's table is longer by the
   handle blocks it holds (§3), from the `HandleBlocks` slab, whose floor is
   zero: an image raises it with an area, and a donation adds to it.
-  `HANDLE_BLOCK` and `MAX_TABLE_BLOCKS` are the kernel's, the same on every
-  board. The build asserts that the longest table, `MAX_HANDLES` +
-  `MAX_TABLE_BLOCKS` × `HANDLE_BLOCK`, fits the handle word's index field.
+  `HANDLE_BLOCK` is the kernel's, the same on every board; `MAX_TABLE_BLOCKS`
+  is the board's (`hal.MAX_TABLE_BLOCKS`). The build asserts that the longest
+  table, `MAX_HANDLES` + `MAX_TABLE_BLOCKS` × `HANDLE_BLOCK`, fits the handle
+  word's index field.
 - **The slab floors are the kernel's** (`kcore.limits`: `MAX_PROCESSES`,
   `MAX_THREADS` and the rest), compiled into every kernel and the same on
   every board. Each is extent 0 of its slab, what a kind holds before
