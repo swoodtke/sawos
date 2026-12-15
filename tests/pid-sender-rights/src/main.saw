@@ -6,12 +6,13 @@
 // ceilings:
 //
 //   SOS pidrights: default ceilings
-//   SOS pidserver: sender handle rights=1049600
-//                      `Wait | Stats` (1024 + 1048576), the observe set
+//   SOS pidserver: sender handle rights=1048576
+//                      `Stats` (1048576), the observe set
 //   SOS pidrights: a Process ceiling without Stats
-//   SOS pidserver: sender handle rights=1024
-//                      the observe set cut to `Wait`: the ceiling caps the
-//                      handle the op mints
+//   SOS pidserver: sender handle rights=0
+//                      the ceiling keeps `Wait` and not `Stats`, and the
+//                      handle carries nothing: the op mints the observe set
+//                      capped by the ceiling, and `Wait` is not in the set
 //   SOS pidrights: a PipeRequest ceiling without Sender
 //                      the obligation the server takes lacks the right, and
 //                      the ask ends the server with access denied (the §8
@@ -21,10 +22,18 @@
 //   SOS pidserver: sender handle rights=0
 //                      the ask still succeeds, and the handle carries nothing:
 //                      an empty intersection is a handle with no rights
+//   SOS pidrights: a status read and an attach of the sender handle
+//   SOS pidserver: status word read
+//                      `GetStatus` is `Stats`', which the observe set keeps;
+//                      the attach then ends the server with access denied,
+//                      for the observe set has no `Wait`
+//   SOS pidrights: a status read and an attach of a lookup by pid
+//                      the same through the handle `ProcessByPid` answers for
+//                      the sender's pid
 //   SOS pidrights: done
 //
-// Each server keeps `Wait`, `BootHandles` and `Exit` on its Process handle,
-// which it needs to read its boot set and leave.
+// Each server keeps `BootHandles` and `Exit` on its Process handle, which it
+// needs to read its boot set and leave.
 
 import sos.{System, Process, Memory, PipeInlet, PipeOutlet, Waiter, SosStatus,
             SystemRight, ProcessRight, PipeRequestRight, PIPE_BODY_BYTES}
@@ -38,13 +47,16 @@ static BUG: SosStatus = SosStatus.BadImage
 static TAG_BOOT: UInt = 21
 static TAG_OUTLET: UInt = 22
 static TAG_EMPTY: UInt = 23
+static TAG_ATTACH: UInt = 24
+static TAG_BYPID: UInt = 25
 static KEY_DEATH: UInt = 6
 
 static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.ProcessObserve
                                | SystemRight.Transfer)
 
 /// What a server keeps when its Process ceiling is narrowed: enough to drain
-/// its boot set and exit, and `Wait` from the observe set.
+/// its boot set and exit, and `Wait`, which the observe set does not hold.
 static NO_STATS: UInt32 = (ProcessRight.Wait | ProcessRight.BootHandles
                            | ProcessRight.Exit)
 
@@ -100,11 +112,21 @@ func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
 
     let _ = system.debug_print("SOS pidrights: an empty Process ceiling\n")
     try serve(&system, &proc, &image, &ram, 3, ASKED)
+
+    let _ = system.debug_print(
+        "SOS pidrights: a status read and an attach of the sender handle\n")
+    try serve(&system, &proc, &image, &ram, 4, DENIED)
+
+    let _ = system.debug_print(
+        "SOS pidrights: a status read and an attach of a lookup by pid\n")
+    try serve(&system, &proc, &image, &ram, 5, DENIED)
     return
 }
 
 /// Launch one server with the ceiling `narrow` chooses (0 none, 1 Process, 2
-/// PipeRequest, 3 the server empties its own Process ceiling), after staging a
+/// PipeRequest, 3 the server empties its own Process ceiling, 4 and 5 it
+/// reads a status word and attaches the sender handle or a lookup of its pid),
+/// after staging a
 /// tell for it, and require `status` when it ends.
 func serve(system: &System, proc: &Process, image: &Memory, ram: &Memory,
            narrow: Int, status: UInt) -> Result<Void, SosStatus> {
@@ -130,6 +152,12 @@ func serve(system: &System, proc: &Process, image: &Memory, ram: &Memory,
     var tag = TAG_OUTLET
     if narrow == 3 {
         tag = TAG_EMPTY
+    }
+    if narrow == 4 {
+        tag = TAG_ATTACH
+    }
+    if narrow == 5 {
+        tag = TAG_BYPID
     }
     try child.give(outlet: move outlet, tag: tag) catch {
         let (why, back) = move error

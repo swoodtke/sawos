@@ -1380,6 +1380,7 @@ PROCESS_WALK_GATE_PKG = os.path.join(TESTS_DIR, "process-walk-gate")
 CHILD_WALK_IDLE_PKG = os.path.join(TESTS_DIR, "child-walk-idle")
 CHILD_WALK_FAULT_PKG = os.path.join(TESTS_DIR, "child-walk-fault")
 PROCESS_WALK_START_PKG = os.path.join(TESTS_DIR, "process-walk-start")
+PROCESS_WAIT_RIGHTS_PKG = os.path.join(TESTS_DIR, "process-wait-rights")
 
 # `ProcessOp.Kill` (spec §8). `child-kill` does one thing to another process,
 # by role, and links at the first child address; `child-kill-caller` makes one
@@ -11797,7 +11798,7 @@ TEST_CASES = [
         # `INFO_OP` reads a handle's rights and kind. The default sets of an
         # Event, a boot Memory and the Process handle are the bits their kinds
         # mint (1795 is Transfer, Mint and the three Event bits, 13827
-        # Transfer, Mint, Map, MapWrite, MapExecute and Physical, 33554179 the
+        # Transfer, Mint, Map, MapWrite, MapExecute and Physical, 33553155 the
         # Process
         # set); a
         # sibling minted through a keep mask
@@ -11816,7 +11817,7 @@ TEST_CASES = [
                        "SOS: boot regions={two}",
                        "SOS handleinfo: event rights=1795",
                        "SOS handleinfo: memory rights=13827",
-                       "SOS handleinfo: process rights=33554179",
+                       "SOS handleinfo: process rights=33553155",
                        "SOS handleinfo: a narrowed sibling reports exactly "
                        "the narrowed set",
                        "SOS handleinfo: a keep bit the source lacks is not "
@@ -17824,10 +17825,10 @@ TEST_CASES = [
     # (`tests/images/stock_self_attach*.toml`, `tests/stock-self-attach`),
     # whose image's band map puts `Normal` above root's level, so root's start
     # of it preempts root and the attach runs before root's next instruction.
-    # Root attached the child to its Waiter before the start, so the child's
-    # attach is the `BadState` fault (`Faulted` << 16 | 5), which ends the
-    # child alone: root reports it, goes on to the second child and ends with
-    # that child's end.
+    # The child's own Process handle carries no `Wait`, so its attach is the
+    # `AccessDenied` fault (`Faulted` << 16 | 3), which ends the child alone:
+    # root reports it, goes on to the second child and ends with that child's
+    # end.
     {
         "name": "stock_self_attach",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
@@ -17836,9 +17837,8 @@ TEST_CASES = [
                        "arm64": "stock_self_attach_arm64.toml"},
         "expect_out": ["{banner}",
                        "SOS selfattach: attaching my own process",
-                       "SOS: process fault: object in the wrong state "
-                       "process={one}",
-                       "root: selfattach ended status=131077",
+                       "SOS: process fault: access denied process={one}",
+                       "root: selfattach ended status=131075",
                        "root: second ended status=65536"],
         "expect_tail": "root: second ended status=65536",
         "expect_clean_exit": True,
@@ -17846,8 +17846,8 @@ TEST_CASES = [
 
     # The same child placed on core 1 while root runs on core 0
     # (`tests/images/stock_self_attach_cores*.toml`): root's attachment is
-    # made before the start on this core too, so the child's attach faults it
-    # whichever core runs first.
+    # made before the start on this core too, and the child's attach is
+    # refused whichever core runs first.
     {
         "name": "stock_self_attach_cores",
         "arches": ["riscv32", "arm64"],
@@ -17856,10 +17856,9 @@ TEST_CASES = [
                        "arm64": "stock_self_attach_cores_arm64.toml"},
         "expect_out": ["{banner}",
                        "SOS selfattach: attaching my own process",
-                       "SOS: process fault: object in the wrong state "
-                       "process={one}",
-                       "root: selfattach ended status=131077"],
-        "expect_tail": "root: selfattach ended status=131077",
+                       "SOS: process fault: access denied process={one}",
+                       "root: selfattach ended status=131075"],
+        "expect_tail": "root: selfattach ended status=131075",
         "expect_clean_exit": True,
     },
 
@@ -20723,15 +20722,19 @@ TEST_CASES = [
         # What bounds the sender handle. A server takes a staged tell and asks
         # for its sender, under three ceilings root sets through the server's
         # handle first. Default ceilings: the handle carries the observe set,
-        # `Wait | Stats` (1024 + 1048576 = 1049600). A Process ceiling without
-        # `Stats`: it carries `Wait` alone (1024). A PipeRequest ceiling
+        # `Stats` (1048576). A Process ceiling that keeps `Wait` and drops
+        # `Stats`: it carries nothing (0), since `Wait` is not in the observe
+        # set. A PipeRequest ceiling
         # without `Sender`: the obligation the server takes lacks the right,
         # so the ask ends the server with access denied, which root reads in
         # the status word (`Faulted` in the high half, 3 in the low) and the
         # server's own line never prints. Last, a server that empties its own
         # Process ceiling before it asks: the op still succeeds and the handle
         # reads rights 0, since an empty intersection is a handle with no
-        # rights, not a refusal.
+        # rights, not a refusal. Last, two servers that read a status word
+        # through the observe set, which `Stats` allows, and then attach the
+        # process to a Waiter, which it does not: the attach ends each with
+        # access denied, on the sender handle and on a lookup of its pid.
         "name": "pid_sender_rights",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": PID_SENDER_RIGHTS_PKG,
@@ -20739,13 +20742,21 @@ TEST_CASES = [
         "expect_out": ["{banner}",
                        "SOS: boot regions={two}",
                        "SOS pidrights: default ceilings",
-                       "SOS pidserver: sender handle rights=1049600",
+                       "SOS pidserver: sender handle rights=1048576",
                        "SOS pidrights: a Process ceiling without Stats",
-                       "SOS pidserver: sender handle rights=1024",
+                       "SOS pidserver: sender handle rights=0",
                        "SOS pidrights: a PipeRequest ceiling without Sender",
                        "SOS: process fault: access denied",
                        "SOS pidrights: an empty Process ceiling",
                        "SOS pidserver: sender handle rights=0",
+                       "SOS pidrights: a status read and an attach of the "
+                       "sender handle",
+                       "SOS pidserver: status word read",
+                       "SOS: process fault: access denied",
+                       "SOS pidrights: a status read and an attach of a "
+                       "lookup by pid",
+                       "SOS pidserver: status word read",
+                       "SOS: process fault: access denied",
                        "SOS pidrights: done"],
         "expect_clean_exit": True,
     },
@@ -20859,19 +20870,47 @@ TEST_CASES = [
     {
         # The Process ceiling caps what the walk and the lookup mint, on the
         # sender handle's terms: root asks for a handle onto itself by each
-        # under three ceilings it sets on itself. The default ceiling leaves
-        # the observe set (1049600); a ceiling of `Wait | Exit` leaves `Wait`
-        # (1024); an empty ceiling still succeeds and the handles carry
+        # under four ceilings it sets on itself. The default ceiling leaves
+        # the observe set (1048576); a ceiling of `Stats | Wait | Exit` leaves
+        # `Stats`; one of `Wait | Exit` leaves nothing, for the observe set has
+        # no `Wait`; an empty ceiling still succeeds and the handles carry
         # nothing, while the walk's cursor still reads root's pid.
         "name": "process_walk_ceiling",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": PROCESS_WALK_CEILING_PKG,
         "expect_out": ["{banner}",
                        "SOS walkceil: default ceiling",
+                       "SOS walkceil: a ceiling with Stats, Wait and Exit",
                        "SOS walkceil: a ceiling with Wait and Exit",
                        "SOS walkceil: an empty ceiling",
                        "SOS walkceil: done"],
         "expect_clean_exit": True,
+    },
+    {
+        # Which Process handles carry `Wait`: root's own does not, the handle
+        # `ProcessCreate` answers does, a sibling of it that keeps the bit has
+        # it and one that drops it lacks it. Root attaches the child through
+        # the keeping sibling, so waiting is delegated on purpose, and reads
+        # the same status word through the creator's handle. Last, a sibling
+        # that keeps `Wait` and not `Stats` reads the status word, which
+        # `GetStatus` gates on `Stats`: root is ended with access denied.
+        "name": "process_wait_rights",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": PROCESS_WAIT_RIGHTS_PKG,
+        "children": [CHILD_BYE_PKG],
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       "SOS waitrights: root's own handle has no Wait",
+                       "SOS waitrights: the creator's handle has Wait",
+                       "SOS waitrights: a sibling that keeps Wait has it",
+                       "SOS waitrights: a sibling that drops Wait lacks it",
+                       "SOS bye: exiting",
+                       "SOS waitrights: the sibling attaches the child and "
+                       "hears its end",
+                       "SOS waitrights: a Wait-only sibling reads",
+                       "SOS: process fault: access denied process={zero}"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_PROCESS_FAULT,
     },
     {
         # The faults and refusals of the two ops, one child launched per role
@@ -22654,7 +22693,7 @@ TEST_CASES = [
             "00020009 process={one}\n",
             "SOS mainstart: exit ended status=65545\n",
             "SOS mainchild: the System's rights 5377, the Process's "
-            "33554179\n",
+            "33553155\n",
             "SOS mainchild: took the Event under tag 43; a second take found "
             "nothing\n",
             *_panic_fault("{one}", "panic at lib.saw:",
@@ -22984,9 +23023,9 @@ TEST_CASES = [
         #     name;
         #   given back  the child gives a mint of its own Process handle to a
         #     Waiter whose owner has ended (a process root made and dropped
-        #     unstarted); the give answers `Revoked` and hands the wrapper
-        #     back, which still names the caller, and a thread made through
-        #     it joins.
+        #     unstarted). A process's own handles carry no `Wait`, so the give
+        #     is the `AccessDenied` fault, decided before the Waiter's owner
+        #     is looked at.
         #
         # This image arms no tick, so every order in the child is made by the
         # output lock and the one FIFO ready list, and a wait that did not
@@ -23051,11 +23090,8 @@ TEST_CASES = [
                           ": sos: thread_create(run:) needs Start, Mint and "
                           "Control on the new thread's handle"),
             f"SOS threadrun: no control ended status={STATUS_PANICKED}\n",
-            "SOS threadrun: a refused give answered what this call was "
-            "waiting for is gone; through the handle it handed back, a "
-            "thread joined with 8\n"
-            "SOS: process exit: code={zero} process={one}",
-            "SOS threadrun: given back ended status=65536\n",
+            "SOS: process fault: access denied process={one}",
+            "SOS threadrun: given back ended status=131075\n",
             "SOS threadrun: done"],
         "expect_clean_exit": True,
     },
@@ -25421,34 +25457,69 @@ TEST_CASES += _timer_cleared_mutants(TEST_CASES)
 
 
 def _stock_attach_mutants(cases):
-    """The stock root's order held to its case: `stock_self_attach_mutant_late`
-    attaches the children after it has started them, so a child whose start
-    preempts root attaches its own Process first, and root's own attach is the
-    `BadState` fault, which ends root and stops the machine."""
+    """`stock_self_attach_mutant_self_wait` puts `ProcessRight.Wait` back in the
+    set a process's own Process handle is minted from (`sosabi`'s
+    `process_rights()`), so the child's attach of its own Process succeeds:
+    root's attach, made first, then makes the child's the `BadState` fault, and
+    the case's `AccessDenied` lines are not what it sees."""
     by = {c["name"]: c for c in cases}
-    attach = ("    i = 0\n"
-              "    while i < children.len() {\n"
-              "        borrow let child = children[i] {\n"
-              "            try waiter.add(process: &child, key: i as UInt) "
-              "catch {\n"
-              "                return stop(\"supervise\", \"root\", error)\n"
-              "            }\n"
-              "        }\n"
-              "        i = i + 1\n"
-              "    }\n")
-    supervise = "    let code = try supervise(&proc, move waiter, "
     return [
-        dict(by["stock_self_attach"], name="stock_self_attach_mutant_late",
+        dict(by["stock_self_attach"], name="stock_self_attach_mutant_self_wait",
              expect_red=True,
              red_by=["SOS: process fault: object in the wrong state "
-                     "process={zero}"],
-             mutate=[("package", "root", "src/main.saw", attach, ""),
-                     ("package", "root", "src/main.saw", supervise,
-                      attach + supervise)]),
+                     "process={one}"],
+             mutate=[("sosabi", "rights.saw",
+                      "     | (ProcessRight.Exit as UInt32)\n"
+                      "     | (ProcessRight.EventCreate as UInt32)\n",
+                      "     | (ProcessRight.Exit as UInt32)"
+                      " | (ProcessRight.Wait as UInt32)\n"
+                      "     | (ProcessRight.EventCreate as UInt32)\n")]),
     ]
 
 
 TEST_CASES += _stock_attach_mutants(TEST_CASES)
+
+
+def _observe_wait_mutants(cases):
+    """`pid_sender_rights_mutant_observe_wait` puts `ProcessRight.Wait` back in
+    the observe set (`sosabi`'s `process_observe_rights()`): the sender handle
+    then reads 1049600 where the case holds 1048576, and the servers that
+    attach an observed process are no longer ended.
+    `process_wait_rights_mutant_status_by_wait` makes `GetStatus` accept
+    `Wait` as well as `Stats`, so the `Wait`-only sibling reads a status.
+    `process_wait_rights_mutant_create_no_wait` takes `Wait` out of what
+    `ProcessCreate` answers (`process_create_rights()`), so the creator's
+    handle lacks it."""
+    by = {c["name"]: c for c in cases}
+    return [
+        dict(by["pid_sender_rights"],
+             name="pid_sender_rights_mutant_observe_wait", expect_red=True,
+             red_by=["SOS pidserver: sender handle rights=1049600"],
+             mutate=[("sosabi", "rights.saw",
+                      "    (ProcessRight.Stats as UInt32)\n}",
+                      "    ((ProcessRight.Wait as UInt32)"
+                      " | (ProcessRight.Stats as UInt32))\n}")]),
+        dict(by["process_wait_rights"],
+             name="process_wait_rights_mutant_status_by_wait",
+             expect_red=True,
+             red_by=["SOS waitrights: a Wait-only sibling reads"],
+             mutate=[("dispatch.saw",
+                      "        case GetStatus -> {\n"
+                      "            if not obj.allows(ProcessRight.Stats) {",
+                      "        case GetStatus -> {\n"
+                      "            if not obj.allows(ProcessRight.Stats)"
+                      " && not obj.allows(ProcessRight.Wait) {")]),
+        dict(by["process_wait_rights"],
+             name="process_wait_rights_mutant_create_no_wait",
+             expect_red=True,
+             red_by=["SOS waitrights: refused: not a loadable process image"],
+             mutate=[("sosabi", "rights.saw",
+                      "    process_rights() | (ProcessRight.Wait as UInt32)\n",
+                      "    process_rights()\n")]),
+    ]
+
+
+TEST_CASES += _observe_wait_mutants(TEST_CASES)
 
 
 def _ns_mutants(cases):
@@ -30133,8 +30204,9 @@ def _mutant_profile(arch, profile, case):
     copy of the core, and whose `hal` is a copy of the profile's HAL module
     where an edit names it, with the case's `mutate` edits made: a list of
     (file under `kernel/core`, text, replacement) or of (module, file under
-    that module's directory, text, replacement) with the module `kcore` or
-    `hal`, each text found once. A mutant case holds the same expectations as
+    that module's directory, text, replacement) with the module `kcore`,
+    `hal` or `sosabi` (the kernel's copy alone: userspace is built against the
+    tree's), each text found once. A mutant case holds the same expectations as
     the case it mutates and must be red (`expect_red`), which proves the
     expectations see the change. Only a module's Saw is compiled again: an
     edit to the HAL names `lib.saw`, since the native units are the
@@ -30146,10 +30218,14 @@ def _mutant_profile(arch, profile, case):
     for edit in _kernel_mutate(case):
         module, rel, old, new = edit if len(edit) == 4 else ("kcore", *edit)
         if module not in copies:
-            if module != "hal":
+            if module == "hal":
+                source = arch_dirs(arch)["hal_kernel"]
+            elif module == "sosabi":
+                source = SOSABI_DIR
+            else:
                 raise ToolError(f"mutant {case['name']}: no module {module!r}")
-            copies[module] = os.path.join(base, "hal")
-            shutil.copytree(arch_dirs(arch)["hal_kernel"], copies[module])
+            copies[module] = os.path.join(base, module)
+            shutil.copytree(source, copies[module])
         path = os.path.join(copies[module], rel)
         with open(path) as f:
             text = f.read()

@@ -138,6 +138,7 @@ import sosabi.{
     interrupt_rights,
     clock_rights,
     timer_rights,
+    process_create_rights,
     process_rights,
     mapping_rights,
     memory_rights,
@@ -965,9 +966,10 @@ func process_op_decoded(e: &Entry, op: ProcessOp, obj: &ProcessObject,
         },
         // §8's status word: kind in the high bits, code in the low ones. A
         // process asking about itself reads `Running`; the interesting reader
-        // is a supervisor holding another process's handle.
+        // is a supervisor holding another process's handle, or an observer
+        // holding one it may not wait on.
         case GetStatus -> {
-            if not obj.allows(ProcessRight.Wait) {
+            if not obj.allows(ProcessRight.Stats) {
                 fault_process(p, FaultReason.AccessDenied)
             }
             borrow var record = process_records().at(target) {
@@ -1735,12 +1737,14 @@ func process_create(p: ProcessIndex, image_handle: UInt, memory_handle: UInt,
     if slot == NO_PROCESS {
         return op_status(SosStatus.NoResource)
     }
-    // The child's first handle is `process_rights()`, the one Process default
-    // set, capped by the creator's Process ceiling. A launcher keeps this
-    // handle (it supervises the child with it) and the child derives its own
-    // from the masked System handle it was given, so the width here is what a
-    // launcher holds, and what it hands on is a keep mask's business.
-    let handle = mint_capped(p, ObjType.Process, process_rights(), slot)
+    // The creator's handle is `process_create_rights()`, the Process default
+    // set and `Wait`, capped by the creator's Process ceiling. It is the one
+    // handle that can attach the child to a Waiter. A launcher keeps it (it
+    // supervises the child with it) and the child derives its own, without
+    // `Wait`, from the masked System handle it was given, so the width here is
+    // what a launcher holds, and what it hands on is a keep mask's business.
+    let handle = mint_capped(p, ObjType.Process, process_create_rights(),
+                             slot)
     if handle == NO_HANDLE {
         return op_status(mint_refusal(p))
     }
@@ -3536,10 +3540,9 @@ func waitable_slot(p: ProcessIndex, handle: UInt) -> Waitable {
             Waitable(kind: WaitableKind.Timer, slot: entry.target)
         },
         // A Process is waitable (spec §8). The bit it spends is
-        // `ProcessRight.Wait`, the same bit `GetStatus` spends: being woken by
-        // a death and asking about one are one question at two tempos, and a
-        // second bit would let a supervisor poll a death it may not be told
-        // about.
+        // `ProcessRight.Wait`, which only the handle `ProcessCreate` answers
+        // carries: an object has one attached Waiter, so only the creator may
+        // be the one to attach it.
         //
         // A Process may be attached while it is still alive, the ordinary
         // supervisor shape: readiness is `state == Gone`, so an attachment onto

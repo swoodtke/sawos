@@ -146,11 +146,11 @@
 ///
 /// `ProcessObserve` gates the two ops that answer a Process handle onto a
 /// process the caller was never given: the walk (`ProcessNext`) and the lookup
-/// by pid (`ProcessByPid`). Each mints the observe set, `Wait | Stats`, capped
-/// by the caller's Process ceiling, so what the right grants is the ability to
-/// find processes and watch them, and nothing that acts on one. It is in the
-/// root set because root is the machine's first observer, and it is absent from
-/// the ordinary child mask: a server names its clients through the sender
+/// by pid (`ProcessByPid`). Each mints the observe set, `Stats`, capped by the
+/// caller's Process ceiling, so what the right grants is the ability to find
+/// processes and read how they ended, and nothing that acts on one. It is in
+/// the root set because root is the machine's first observer, and it is absent
+/// from the ordinary child mask: a server names its clients through the sender
 /// handle, which asks no System right, and only a system tool (a `ps`, a
 /// debugger) needs to find a process nobody told it about.
 ///
@@ -315,18 +315,17 @@ static_assert((SystemRight.EntropyAdd as UInt32) >= (1 << 8),
 /// caller's).
 ///
 /// `Stats` is an authority to observe. It gates `ProcessOp.Stats`, and reading
-/// three counters and the process's pid is worth a bit of its own rather than
-/// riding `Wait`, the other observation bit. The pid is why the observe set
-/// (`Wait | Stats`) carries it: a handle that may observe a process may match
-/// it against a server's table by pid. `Wait` answers §8's status word, a fact
-/// about whether the process is alive, and nothing more: how it died is
-/// `Death`'s (below). `Stats` answers how many traps it has
-/// taken, a fact about what it has been doing. A supervisor that may learn a
-/// child died need not be able to watch it work, and the separation costs one
-/// bit. It joins the one default set below because self-inspection has to
-/// compose for free (`ProcessSelf` -> `proc.stats()`), and withholding it from
-/// a supervisor is a keep mask on the sibling of the child's handle that
-/// supervisor holds, rather than a second default list.
+/// three counters and the process's pid is worth a bit of its own. The pid is
+/// why the observe set (`Stats`) carries it: a handle that may observe a
+/// process may match it against a server's table by pid. It also gates
+/// `ProcessOp.GetStatus`, §8's status word, a fact about whether the process
+/// is alive and nothing more: how it died is `Death`'s (below), and waiting on
+/// the process is `Wait`'s. `Stats` answers how many traps it has taken, a
+/// fact about what it has been doing. It joins the one default set below
+/// because self-inspection has to compose for free (`ProcessSelf` ->
+/// `proc.stats()`), and withholding it from a supervisor is a keep mask on the
+/// sibling of the child's handle that supervisor holds, rather than a second
+/// default list.
 ///
 /// `Stats` also gates `ProcessOp.Ceiling`, the read of one of the process's
 /// rights ceilings: a ceiling is a fact about the process in the way a trap
@@ -355,15 +354,24 @@ static_assert((SystemRight.EntropyAdd as UInt32) >= (1 << 8),
 /// `QuotaSet`'s reason and is never in the observe set; on a started process
 /// it sets nothing.
 ///
+/// `Wait` is what attaching the Process to a Waiter spends. An object is
+/// attached to at most one Waiter, and a second attach faults the caller, so
+/// the bit is on exactly one mint: the handle `ProcessCreate` answers its
+/// caller (`process_create_rights()`). A process's own handles and the observe
+/// set never carry it, so neither the process nor an observer can attach it
+/// ahead of the launcher that supervises it. A creator hands waiting on by
+/// giving the handle on or minting a sibling that keeps `Wait`, and
+/// derivation is monotonic, so no handle that lacks it can gain it.
+///
 /// `Death` gates `ProcessOp.Death`, the read of the process's death record
 /// (spec §8): how it ended beyond the status word, its panic text, a trap's
 /// registers and whether the kernel printed the death's lines. It is its own
-/// bit and not `Wait`'s because the record says more than whether a process
+/// bit and not `Stats`' because the record says more than whether a process
 /// is alive: a panic's text is the process's own words. It is in the one
 /// default set, so a launcher's handle onto its child carries it and a
 /// supervisor that launched a process reports its end; it is never in the
 /// observe set, so a server's sender handle and a walk's or a lookup's handle
-/// learn that a process died, and not how.
+/// learn that a process ended, and not how.
 public enum ProcessRight: UInt32 {
     case Transfer = 1 << 0,
     case Mint = 1 << 1,
@@ -1161,19 +1169,21 @@ public func root_system_rights() -> UInt32 {
      | (SystemRight.Transfer as UInt32))
 }
 
-/// The Process default set: one set, three minters (§12).
+/// The Process default set: what a process holds of itself (spec §12).
 ///
-/// The three places a Process handle is minted (root's at boot, the one
-/// `SystemOp.ProcessSelf` hands a process for itself, and the one
-/// `SystemOp.ProcessCreate` hands a launcher for its child) all mint this.
-/// There is one list because two lists with nothing distinguishing them would
-/// be a second place to forget a bit.
+/// The two places a process's own Process handle is minted (root's at boot
+/// and the one `SystemOp.ProcessSelf` hands a process for itself) mint this,
+/// and `process_create_rights()` is this plus `Wait`. There is one list for
+/// the shared bits because two lists with nothing distinguishing them would be
+/// a second place to forget a bit.
 ///
 /// What is in it, all named for the op it gates: `ThreadCreate`, `ThreadSelf`,
-/// `Exit`, `Wait`, `EventCreate`, `WaiterCreate`, `Start`,
-/// `BootHandles`, `Give`, `Map`, `PipeCreate`, `Stats`, `RestrictRights`,
-/// `Kill`, `QuotaSet`, `BandMap` and `Death`, plus the two universal bits
-/// `Transfer` and `Mint`.
+/// `Exit`, `EventCreate`, `WaiterCreate`, `Start`, `BootHandles`, `Give`,
+/// `Map`, `PipeCreate`, `Stats`, `RestrictRights`, `Kill`, `QuotaSet`,
+/// `BandMap` and `Death`, plus the two universal bits `Transfer` and `Mint`.
+/// `Wait` is not: an object has at most one attached Waiter, so the bit
+/// belongs only to the handle `ProcessCreate` answers, and a process cannot
+/// attach itself ahead of the launcher that supervises it.
 ///
 /// Some bits read oddly on root's own handle and are harmless there, which is
 /// the price of one list. `Start` on a process that is already `Running` is the
@@ -1190,7 +1200,7 @@ public func root_system_rights() -> UInt32 {
 /// ordinary process, from the handle it derives (spec §9).
 public func process_rights() -> UInt32 {
     ((ProcessRight.ThreadCreate as UInt32) | (ProcessRight.ThreadSelf as UInt32)
-     | (ProcessRight.Exit as UInt32) | (ProcessRight.Wait as UInt32)
+     | (ProcessRight.Exit as UInt32)
      | (ProcessRight.EventCreate as UInt32)
      | (ProcessRight.WaiterCreate as UInt32)
      | (ProcessRight.Start as UInt32)
@@ -1204,6 +1214,16 @@ public func process_rights() -> UInt32 {
      | (ProcessRight.BandMap as UInt32)
      | (ProcessRight.Death as UInt32)
      | (ProcessRight.Transfer as UInt32) | (ProcessRight.Mint as UInt32))
+}
+
+/// What `SystemOp.ProcessCreate` hands its caller for the child: the Process
+/// default set plus `Wait`, the one mint that carries it.
+///
+/// A creator that wants another process to wait on the child mints a sibling
+/// keeping `Wait` (or gives the handle on); derivation is monotonic, so no
+/// other handle on the child can have it.
+public func process_create_rights() -> UInt32 {
+    process_rights() | (ProcessRight.Wait as UInt32)
 }
 
 /// What the kernel mints for a PipeInlet at `ProcessOp.PipeCreate` (spec §2.1).
@@ -1275,7 +1295,7 @@ public func pipe_request_rights() -> UInt32 {
 /// Process ceiling of the table it lands in: the sender handle, and the handles
 /// `SystemOp.ProcessNext` and `SystemOp.ProcessByPid` answer.
 public func process_observe_rights() -> UInt32 {
-    ((ProcessRight.Wait as UInt32) | (ProcessRight.Stats as UInt32))
+    (ProcessRight.Stats as UInt32)
 }
 
 /// What the kernel mints for a boot allocation (spec §2.5): every bit a

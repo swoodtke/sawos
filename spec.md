@@ -711,14 +711,15 @@ kernel minted it to whoever received the message, and it moves only as a
 capability moves, so no System right is asked for.
 
 - **What it mints.** One Process handle in the caller's table, naming the
-  sender's record, carrying the observe set (`ProcessRight.Wait |
-  ProcessRight.Stats`, §2.7) intersected with the caller's Process ceiling, and
+  sender's record, carrying the observe set (`ProcessRight.Stats`, §2.7)
+  intersected with the caller's Process ceiling, and
   charged to the caller's `Handle` row (§2.9). It takes no argument. Every call
   mints a fresh handle, as every getter does (§3). The observe set carries
   neither `Transfer` nor `Mint`, so the handle stays where it was minted; with
-  `Stats` it reads the sender's pid (§2.7), and with `Wait` a server that
-  caches it learns when the sender dies and can release it, since a cached
-  handle holds the record once the sender is `Gone` (§2.10).
+  `Stats` it reads the sender's pid (§2.7) and, through `GetStatus`, whether
+  the sender has ended, so a server that caches it learns when the sender
+  dies and can release it, since a cached handle holds the record once the
+  sender is `Gone` (§2.10). It cannot be attached to a Waiter (§2.2).
 - **Which messages it serves.** Every message a take or a delivery hands over
   comes with an obligation (§2.2), so the op serves every request: a post, a
   fused call, a delivery-as-take, and a tell, whose abandoned obligation the
@@ -1118,11 +1119,14 @@ a reply delivery carries, which is why there is one type and not two — and
   an object that is already attached faults the caller (`BadState`), through
   any holder's handle: the rule binds every holder of the object, so holders
   must agree which of them attaches it, and a giver that attaches an object
-  itself withholds `Wait` when it gives the object on. Every child holds a
-  Process handle of itself (`ProcessSelf`) and the default ceiling keeps
-  `Wait`, so a child can attach its own Process: a launcher that attaches its
-  children attaches each one to its Waiter before it starts the child, and
-  an attach by the child after that faults the child. A claim a wakeable
+  itself withholds `Wait` when it gives the object on. A Process is the case
+  that rule is built for: `ProcessRight.Wait` is on exactly one mint, the
+  handle `ProcessCreate` answers its creator, so the creator alone attaches
+  the process, and the process's own handles (`ProcessSelf`'s and root's) and
+  the observe set (the sender handle, the walk and the lookup) are refused
+  `AccessDenied`, as is any handle derived from one of them. A creator that
+  wants another process to wait gives its handle on or mints a sibling that
+  keeps `Wait`, and the holders agree by that act. A claim a wakeable
   park holds (§2.1) is refused the same way, `BadState`, whether attached
   borrowing or consuming. `WaiterOp.Add` takes a target, a key and a flags
   word (§5.7). Its answers are decided in this order: the faults (a Waiter
@@ -2318,12 +2322,16 @@ three groups:
 
 **The default set.** One Process default set serves the three minters of a
 process's own or its creator's handle (root's, `ProcessSelf`'s and
-`ProcessCreate`'s; the sender handle, and the process walk and the lookup by
-pid, mint the observe set, below), named for its ops
-throughout: `ThreadCreate`, `ThreadSelf`, `Exit`, `Wait`, `EventCreate`,
+`ProcessCreate`'s, which adds `Wait`; the sender handle, and the process
+walk and the lookup by pid, mint the observe set, below), named for its ops
+throughout: `ThreadCreate`, `ThreadSelf`, `Exit`, `EventCreate`,
 `WaiterCreate`, `Start`, `BootHandles`, `Give`, `Map`,
 `PipeCreate`, `Stats`, `RestrictRights`, `QuotaSet` (both below), `BandMap`
-(below), `Kill` and `Death` (§8), plus the universal `Transfer | Mint`. A launcher keeps
+(below), `Kill` and `Death` (§8), plus the universal `Transfer | Mint`.
+`ProcessRight.Wait`, which attaches the process to a Waiter (§2.2), is in no
+set but the creator's: the handle `ProcessCreate` answers carries the default
+set and `Wait`, and root's own handle and the one `ProcessSelf` mints carry
+the default set alone. A launcher keeps
 the child's handle — it is what supervises with — and the child derives its
 own authority from the masked System handle it was given (§12), so supervision
 and self-management are not alternatives.
@@ -2331,8 +2339,9 @@ and self-management are not alternatives.
 supervisor may be handed a sibling that learns whether its child is alive and
 may not watch it work.
 
-**The observe set** is `ProcessRight.Wait | ProcessRight.Stats`: enough to
-learn that a process died and how, what it cost, what its pid is, what its
+**The observe set** is `ProcessRight.Stats`: enough to
+learn that a process ended (`GetStatus`, gated by `Stats`), what it cost,
+what its pid is, what its
 rights ceilings are (`ProcessOp.Ceiling` is gated by `Stats`, below) and what
 its quota rows are (`ProcessOp.QuotaGet`, below), and nothing that acts on
 it or moves the handle on; it never carries `ProcessRight.Kill` (§8). The
@@ -2547,10 +2556,10 @@ handed back unread at the child's drain.
 
 **A Process handle is a waitable**, a member of §2.2's list. Readiness is
 `state == Gone`; the payload is the §8 status word (`WaitTag.Process`,
-`WaitPayload.Process(status:)`); the right it spends is `ProcessRight.Wait`, the
-same bit `GetStatus` spends, because attaching is that question asked
-asynchronously, and a second bit would let a supervisor poll a death it may not
-be woken by. It is a terminal level — a delivery does not consume it — so a
+`WaitPayload.Process(status:)`); the right it spends is `ProcessRight.Wait`,
+which only the handle `ProcessCreate` answers carries (§2.7), so the creator
+alone attaches a process and no process or observer can attach one ahead of
+it. It is a terminal level — a delivery does not consume it — so a
 waiter attaching after the death still wakes, a second wait answers the same
 word, and supervision has no lost-edge race. The attachment is a counted
 reference like every other waitable's, which keeps a dead child's record
@@ -5602,7 +5611,7 @@ reads one word for every such end, and what a panic does is the kernel's.
   with interrupts masked (§9a's reclaim).
 
 **What is built.** The fault rule, whole. `get_status` as
-`ProcessOp.GetStatus`, gated on `ProcessRight.Wait`, answering the one
+`ProcessOp.GetStatus`, gated on `ProcessRight.Stats`, answering the one
 fixed-width word (kind in the high bits — `Running` beside the three below —
 code in the low). Thread `Start`/`Join`/`Exit`/`Yield`; `Start` carries the
 thread's band (§7). Every thread has an ID, and `LOCK_WAIT_OP` and
@@ -5621,9 +5630,10 @@ arm is a scope line rather than a statement about the object.
 
 **The status word has a neighbour.** `get_status` answers whether and how a
 process ended; `ProcessOp.Stats` answers what it cost, in traps, split by cause
-class, and which process it is, by pid (§2.7). The two
-are separate rights on purpose — `ProcessRight.Wait` and `ProcessRight.Stats` —
-so a supervisor that may learn a child died need not be able to watch it work.
+class, and which process it is, by pid (§2.7). Both are gated by
+`ProcessRight.Stats`, so a handle that may read how a process ended may read
+what it cost; how it died beyond the word is `Death`'s (below), and waiting on
+a process is `ProcessRight.Wait`'s, a bit of its own.
 Both survive the death, in the process record (§2.7). The status word is written
 there at the death and the final trap counters are copied there as the teardown
 frees the body, and the `Gone` record lives while some reference names it (a
@@ -5725,9 +5735,8 @@ counters in its body's row until a create reuses the body.
 - **Process handles are waitables** (ready on exit, any cause) — the
   primitive userspace supervision parks a Waiter on, and the existing Process
   object being waitable rather than a new kind (§2.7). §2.2's
-  `waiter.add(handle, key)` takes a Process handle on `ProcessRight.Wait` —
-  the same bit `get_status` spends, because being woken by a death and asking
-  about one are the same question at two tempos. Readiness is the record being
+  `waiter.add(handle, key)` takes a Process handle on `ProcessRight.Wait`,
+  which only the creator's handle carries (§2.7). Readiness is the record being
   `Gone` whatever ended it, and the payload the wait record carries is exactly
   the status word the next bullet defines (`WaitTag.Process`,
   `WaitPayload.Process(status:)`). It adds no vocabulary to this section; it
@@ -5765,14 +5774,14 @@ to say how the process ended beyond the status word, and `ProcessOp.Death`
 answers it through a copy-out record, as `Stats` does (§2.7). It is read
 through a `Gone` process's handle, which is what it is for.
 
-- **The right.** `ProcessRight.Death`, a bit of its own and not `Wait`'s,
+- **The right.** `ProcessRight.Death`, a bit of its own and not `Stats`',
   because the record says more than whether a process is alive: a panic's
   text is the process's own words. It is in the one Process default set
   (§2.7), so a launcher's handle onto its child carries it, root's and the
   handle `ProcessSelf` mints too, and a launcher reports its children's ends.
   It is never in the observe set, so a server's sender handle (§2.1) and the
-  handle a walk or a lookup answers (§2.8) learn that a process died, through
-  `Wait`, and not how. It moves as every right does.
+  handle a walk or a lookup answers (§2.8) learn that a process ended, through
+  `GetStatus`, and not how. It moves as every right does.
 
 - **The record**, sixteen doublewords and then the text: the §8 status word,
   the pid, the cause (`DeathCause`: exited, killed, a fault, a trap, a panic,
@@ -6929,23 +6938,21 @@ reserved.
   source, for a carve the offset and length, and the keep word it is given
   with), the System rights its System record keeps, by name, the tag it is
   started with and its exit policy;
-  the connections; the setup writes; and in an image that names a console,
-  the console's connection and the child serving it. The stock root holds no
-  device code, address or line of its own: it creates every child, makes the setup writes (a
-  carve of the register's grain from its device's row, mapped, written, unmapped
-  and released; a `set` or a `clear` reads the register first and changes only
-  its bits), sets each child's quota rows and band map, narrows its ceilings
-  and gives its records under the launch convention below, attaches every
-  child to its one Waiter, starts every child, and supervises. It attaches
-  before it starts because each child holds a Process handle of itself (§2.2,
-  "holders must agree"): a child that attached itself first would fault
-  root's own attach, and one that attaches itself after is the child's fault
-  alone, reported as any child's. The builder sizes the tables the plan
-  needs, from the plan and the kernel's numbers. Root's table is the most
-  handles root holds at any step, rounded up to whole handle blocks past the
-  body's `MAX_HANDLES` entries; an image's `root-handles`, rounded up the
-  same way, may state it
-  longer and never shorter.
+  the connections; the setup writes; and in an image that names a console, the
+  console's connection and the child serving it. The stock root holds no device
+  code, address or line of its own: it creates every child, makes the setup
+  writes (a carve of the register's grain from its device's row, mapped,
+  written, unmapped and released; a `set` or a `clear` reads the register first
+  and changes only its bits), sets each child's quota rows and band map, narrows
+  its ceilings and gives its records under the launch convention below, attaches
+  every child to its one Waiter, starts every child, and supervises. Only the
+  handle `ProcessCreate` answered carries `Wait` (§2.2), so a child cannot
+  attach itself and root's attach never meets another holder's. The builder
+  sizes the tables the plan needs, from the plan and the kernel's numbers.
+  Root's table is the most handles root holds at any step, rounded up to whole
+  handle blocks past the body's `MAX_HANDLES` entries; an image's
+  `root-handles`, rounded up the same way, may state it longer and never
+  shorter.
   The handle blocks the image links are root's and each child's, for its
   `Handle` row past `MAX_HANDLES`; an image's `handle-blocks` may state the
   total larger and never smaller, and the slab block carries root's count.

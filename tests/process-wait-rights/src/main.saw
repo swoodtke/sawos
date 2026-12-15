@@ -1,0 +1,118 @@
+// Which Process handles carry `ProcessRight.Wait` (spec §2.2, §2.7).
+//
+// An object is attached to at most one Waiter, so only the handle
+// `ProcessCreate` answers carries `Wait`. Root reads the rights of its own
+// handle, of the creator's handle and of two siblings of it, and attaches a
+// sibling in place of the handle itself:
+//
+//   SOS waitrights: root's own handle has no Wait
+//   SOS waitrights: the creator's handle has Wait
+//   SOS waitrights: a sibling that keeps Wait has it
+//   SOS waitrights: a sibling that drops Wait lacks it
+//   SOS waitrights: the sibling attaches the child and hears its end
+//                      the child ends with its code 5 (`Exited` in the high
+//                      half), and the creator's handle is free to read the
+//                      same word
+//   SOS waitrights: a Wait-only sibling reads
+//                      the status word is `Stats`', so the read is an access
+//                      denied fault that ends root, last
+
+import sos.{System, Process, Waiter, SosStatus, SystemRight, ProcessRight,
+            ALL_RIGHTS}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.BadImage
+
+static TAG_BOOT: UInt = 21
+static KEY_DEATH: UInt = 6
+
+/// The child's `Exited` status word with its code 5.
+static ENDED: UInt = 65541
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS waitrights: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+
+    try run(&system, &proc) catch {
+        print("SOS waitrights: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    var image_rec = try proc.boot_handle_next()
+    var ram_rec = try proc.boot_handle_next()
+    guard let image = image_rec.take_memory() else { return BUG }
+    guard let ram = ram_rec.take_memory() else { return BUG }
+
+    let own = try proc.rights()
+    if (own & (ProcessRight.Wait as UInt32)) != 0 { return BUG }
+    let _ = system.debug_print(
+        "SOS waitrights: root's own handle has no Wait\n")
+
+    let child = try system.process_create(image: &image, memory: &ram)
+    let created = try child.rights()
+    if (created & (ProcessRight.Wait as UInt32)) == 0 { return BUG }
+    let _ = system.debug_print(
+        "SOS waitrights: the creator's handle has Wait\n")
+
+    let keeping = try child.mint(rights: ALL_RIGHTS)
+    let kept = try keeping.rights()
+    if (kept & (ProcessRight.Wait as UInt32)) == 0 { return BUG }
+    let _ = system.debug_print(
+        "SOS waitrights: a sibling that keeps Wait has it\n")
+
+    let no_wait: UInt32 = ALL_RIGHTS & ~(ProcessRight.Wait as UInt32)
+    let dropping = try child.mint(rights: no_wait)
+    let dropped = try dropping.rights()
+    if (dropped & (ProcessRight.Wait as UInt32)) != 0 { return BUG }
+    let _ = system.debug_print(
+        "SOS waitrights: a sibling that drops Wait lacks it\n")
+
+    let boot = try system.mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+
+    // The sibling is the one attachment, and the creator's handle reads the
+    // word the attachment delivers.
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &keeping, key: KEY_DEATH)
+    try child.start(boot_tag: TAG_BOOT)
+    let wake = try waiter.wait()
+    let (key, what) = (move wake).open()
+    match what {
+        case Process(ended) -> {
+            if key != KEY_DEATH || ended != ENDED { return BUG }
+        },
+        case _ -> { return BUG },
+    }
+    let word = try child.get_status()
+    if word != ENDED { return BUG }
+    let _ = system.debug_print(
+        "SOS waitrights: the sibling attaches the child and hears its end\n")
+
+    // Waiting is not reading the status word: a sibling that keeps `Wait` and
+    // not `Stats` is refused, and the refusal ends root.
+    let waiting: UInt32 = ProcessRight.Wait | ProcessRight.Transfer
+    let wait_only = try child.mint(rights: waiting)
+    let _ = system.debug_print("SOS waitrights: a Wait-only sibling reads\n")
+    let _ = wait_only.get_status()
+    return BUG
+}

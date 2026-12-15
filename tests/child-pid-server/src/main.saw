@@ -7,11 +7,21 @@
 // selects: the handle it is given then carries no rights. If the obligation it
 // takes lacks the right, the ask ends this process with access denied and it
 // prints nothing more.
+//
+// Two more roles read the status word of a process it was not given the right
+// to wait on, which the observe set allows, and then attach that process to a
+// Waiter of its own, which it does not: the attach is an access denied fault
+// that ends this process. `TAG_ATTACH` does it on the sender handle and
+// `TAG_BYPID` on the handle `ProcessByPid` answers for the sender's pid.
 
 import sos.{System, Process, PipeOutlet, SosStatus}
 
 /// The outlet tag that asks for the Process ceiling to be emptied first.
 static TAG_EMPTY: UInt = 23
+/// The outlet tags that ask for the status read and the attach, on the sender
+/// handle and on a lookup of its pid.
+static TAG_ATTACH: UInt = 24
+static TAG_BYPID: UInt = 25
 
 /// The ask was answered and its rights printed.
 static EXIT_ASKED: UInt = 5
@@ -30,6 +40,7 @@ func _start(boot_handle: UInt) {
 
     var outlet: PipeOutlet? = None
     var empty = false
+    var tag_seen: UInt = 0
     var going = true
     while going {
         match proc.boot_handle_next() {
@@ -39,6 +50,7 @@ func _start(boot_handle: UInt) {
                 if let got = rec.take_outlet() {
                     outlet = move got
                     empty = tag == TAG_EMPTY
+                    tag_seen = tag
                 }
             },
             case Err(_) -> { going = false },
@@ -61,6 +73,16 @@ func _start(boot_handle: UInt) {
     }
     match request.sender() {
         case Ok(named) -> {
+            if tag_seen == TAG_ATTACH || tag_seen == TAG_BYPID {
+                try watch(&system, &proc, &named, tag_seen == TAG_BYPID) catch {
+                    print("SOS pidserver: refused: {}\n", error)
+                    let _ = proc.exit(EXIT_REFUSED)
+                    return
+                }
+                print("SOS pidserver: attached\n")
+                let _ = proc.exit(EXIT_ASKED)
+                return
+            }
             let word = try named.rights() catch {
                 let _ = proc.exit(EXIT_REFUSED)
                 return
@@ -73,4 +95,24 @@ func _start(boot_handle: UInt) {
             let _ = proc.exit(EXIT_REFUSED)
         },
     }
+}
+
+/// Read the status word through `sender`, or through the handle `ProcessByPid`
+/// answers for `sender`'s pid, then attach that handle to a Waiter. The read
+/// is allowed and the attach ends this process.
+func watch(system: &System, proc: &Process, sender: &Process,
+           by_pid: Bool) -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    if by_pid {
+        let stats = try sender.stats()
+        let found = try system.process_by_pid(stats.pid)
+        let _ = try found.get_status()
+        print("SOS pidserver: status word read\n")
+        try waiter.add(process: &found, key: 1)
+    } else {
+        let _ = try sender.get_status()
+        print("SOS pidserver: status word read\n")
+        try waiter.add(process: &sender, key: 1)
+    }
+    return
 }
