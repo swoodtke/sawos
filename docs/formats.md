@@ -244,8 +244,10 @@ mounted once.
 - `name` -- name, required. As for `mounts`.
 - `kind` -- string, required. `"mount"`.
 - `tag` -- count, required. As for `system`.
-- `rights` -- list of `pipe-inlet` right names, optional. Default: the whole
-  of the kind's ceiling.
+- `rights` -- list of `pipe-inlet` right names, required, and never `mint`.
+  The handle is the process's identity at its host, which takes whatever
+  arrives on the connection as this mount's, so no copy of it may exist; a
+  record without `rights`, or one that names `mint`, is refused.
 
 ### `[ceilings]`
 
