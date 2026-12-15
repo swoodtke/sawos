@@ -17372,7 +17372,9 @@ TEST_CASES = [
         # a Timer, keeps a sibling, arms it every 5 ms and dies; root has
         # attached the Timer to its own Waiter and parked. The death fires the
         # attachment with the Timer's ordinary record, zero fires because the
-        # invalidation disarmed it, and the level is terminal: waiting again
+        # invalidation disarmed it (a fire of the period that came first
+        # answers nonzero and root waits again, so the death's answer is the
+        # first zero), and the level is terminal: waiting again
         # reads the same. `Arm` and `Disarm` answer `Revoked`, and after root
         # sleeps 25 ms, past several of the periods the owner armed, the record
         # still reads zero. The owner's teardown line counts no Timer.
@@ -25827,6 +25829,26 @@ def _timer_cleared_mutants(cases):
 
 
 TEST_CASES += _timer_cleared_mutants(TEST_CASES)
+
+
+def _timer_outlive_mutants(cases):
+    """`timer_outlive_mutant_nonzero`: an invalid Timer's record carries a
+    count that is never zero, as one left counting would. Root's waits answer
+    it at once each time until its bound ends them, and the case prints the
+    last count."""
+    by = {c["name"]: c for c in cases}
+    return [
+        dict(by["timer_outlive"], name="timer_outlive_mutant_nonzero",
+             expect_red=True,
+             red_by=["SOS timeroutlive: the parked wait was answered: key=84 "
+                     "fires=1"],
+             mutate=[("waitables.saw",
+                      "payload: timers().at(TimerIndex(slot)).fires,",
+                      "payload: timers().at(TimerIndex(slot)).fires + 1,")]),
+    ]
+
+
+TEST_CASES += _timer_outlive_mutants(TEST_CASES)
 
 
 def _stock_attach_mutants(cases):

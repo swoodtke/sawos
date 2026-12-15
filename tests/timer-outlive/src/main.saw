@@ -27,8 +27,10 @@
 // Timer through its sibling, every `OWNER_PERIOD_NS`, and ends.
 //
 // Its death invalidates the Timer, because root still names it, and the
-// attachment fires: the parked wait is answered with the Timer's ordinary
-// record, and the count is zero because the invalidation disarmed it. The
+// attachment fires: the wait is answered with the Timer's ordinary record,
+// and the count is zero because the invalidation disarmed it. A fire of the
+// owner's period that came first answers with a nonzero count, and root waits
+// again; the death's answer is the first zero. The
 // level is terminal, so waiting again answers the same record at once, and
 // arming, disarming or minting through root's handle answers `Revoked`. Root
 // then sleeps past several of the periods the owner armed and waits once
@@ -73,6 +75,9 @@ static KEY_SLEEP: UInt = 85
 /// long root sleeps after the death: several periods.
 static OWNER_PERIOD_NS: UInt64 = 5_000_000
 static SLEEP_NS: UInt64 = 25_000_000
+
+/// How many answers root takes before it gives up on a zero count.
+static MAX_WAITS: UInt = 64
 
 /// How many Timers a child may hold at once (`DEFAULT_QUOTA_TIMERS`).
 static TIMER_ALLOWANCE: UInt = 4
@@ -192,9 +197,23 @@ func outlive(system: &System, proc: &Process, clock: &Clock, image: &Memory,
     // Timer and ends itself. This thread parks in the wait below before the
     // owner runs again.
     let _ = move request
-    let fired = try watch.wait()
+    // A fire the owner's period delivered before it ended answers with a
+    // nonzero count, which consuming it resets. The death's answer is the
+    // first with a zero count, because the invalidation disarmed the Timer, so
+    // a host that stalls between the arming and the death only adds waits.
+    // A Timer the death left armed never reaches zero, and the bound ends
+    // that wait with its last count.
+    var key = KEY_TIMER
+    var count = UInt.max
+    var waits: UInt = 0
+    while count != 0 && waits < MAX_WAITS {
+        waits += 1
+        let fired = try watch.wait()
+        key = fired.key
+        count = fires_of(&fired.what)
+    }
     print("SOS timeroutlive: the parked wait was answered: key={} fires={}\n",
-          fired.key, fires_of(&fired.what))
+          key, count)
 
     let again = try watch.wait()
     print("SOS timeroutlive: waiting again reads key={} fires={}\n",
