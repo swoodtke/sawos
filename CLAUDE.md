@@ -736,6 +736,23 @@ efficiency) and writes every phase and case to `.build/timing/SUITE.json`
 how long it waited for the lock and gives it to the run as
 `SOS_LOCK_WAITED_S`, which the summary and the file carry.
 
+The summary also profiles the builds: every command a build runs (`_command`
+in `_run` and the builder's runner) is recorded with its kind, label, seconds
+and the case that ran it, and the table gives each kind's count, seconds and
+longest, the commands run again with identical inputs, the package builds
+that were one build under two roles, the dearest commands, the time each pool
+item waited for a job slot and the tree copies of package-row mutants; the
+file's `commands` object carries the same. A phase's lap also records the CPU
+its children used, and the summary prints it as busy cores beside the units'
+sum. A package's roles whose placement, plan and input files are identical
+share one build (`_build_or_share`): the later role takes the first's image,
+the first sharing of each group is built again under a name of its own and
+held to be byte for byte the copy, and roles whose cases observe the build
+(an input from the environment, `input_env`, `sawc_cache`, `secrets`,
+`expect_builder_says`, and `startup_frame` and `fault_pc_in`, which read the
+role's own ELF) are never shared. `_check_build_sharing` holds the
+key's rules, a case for each input that must change it.
+
 The runner is parallel by default: one job per performance core, detected.
 `SOS_JOBS` overrides the detection and `-j N` overrides both; the count is
 printed only in the time summary. The report is printed in case order

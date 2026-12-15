@@ -86,9 +86,11 @@ import concurrent.futures
 import contextlib
 import functools
 import glob
+import hashlib
 import json
 import os
 import re
+import resource
 import select
 import shutil
 import signal
@@ -3123,9 +3125,20 @@ def _resolve_case(case, arch, packager):
     case["_inputs"] = resolved
 
 
-def _resolve_cases(cases, arch, packager):
+def _resolve_cases(cases, arch, packager, jobs=1):
     """`_resolve_case` for each case, before any is built: answers the
-    refusals by case name. A refused case's processes are not built."""
+    refusals by case name. A refused case's processes are not built. The
+    copies of the tree that cases with package rows build against are made
+    `jobs` at a time first (`_case_tree`); a copy that fails is the failure
+    of its case's resolution, below."""
+    def copy_tree(case):
+        try:
+            _case_tree(case)
+        except ToolError:
+            pass
+
+    list(_map_ordered(jobs, [c for c in cases if _package_mutate(c)],
+                      copy_tree))
     errors = {}
     for case in cases:
         try:
@@ -3228,6 +3241,85 @@ def _builder_said_wrong(case):
     if case.get("secrets") or case.get("wifi_module"):
         return _wifi_leaks(case)
     return None
+
+
+# Roles of one package whose builds are one build. A role is built through
+# `sosimage package` from its placement, plan and inputs, and its image is a
+# function of those alone: its name reaches neither the script nor the image.
+# So a package's second role with the same placement, plan and input files as
+# an earlier one takes that one's image (`_share_image`) and is not built.
+# Nothing that reads the build's own products is shared: an input taken from
+# the environment, a variable set for one build, a compiler cache of the
+# case's own, the cases that hold what the builder printed or wrote, and the
+# cases that read the role's own ELF (`startup_frame`, `fault_pc_in`), which a
+# shared role does not have: only its image is copied.
+_SHARED_BUILDS = []             # (group, package, role, role it shared)
+_SHARE_CHECKED = set()          # groups whose shared image was built again
+_SHARE_LOCK = threading.Lock()
+
+
+def _unshared_roles(cases):
+    """The roles whose builds are observed by their case, which is the
+    reason their builds are never shared."""
+    roles = set()
+    for case in cases:
+        if not any(case.get(key) for key in (
+                "expect_builder_says", "secrets", "wifi_module",
+                "sawc_cache", "input_env", "startup_frame", "fault_pc_in")):
+            continue
+        roles.update(role for _pkg, role in _case_processes(case))
+    return roles
+
+
+def _share_key(profile, arch, role, plan, inputs, input_env):
+    """What a role's image is a function of, as a string, or None for a build
+    that is not shared (see above). Two roles with one key build one image."""
+    if input_env or any("env" in i for i in inputs or ()):
+        return None
+    return json.dumps(
+        [_file_digest(profile), _process_placement(arch, role), plan,
+         [[i["name"], _file_digest(i["path"])] for i in inputs or ()]],
+        sort_keys=True)
+
+
+def _same_image(shared, built, what):
+    """Hold the image `shared` copied to the one `built` made by itself, or
+    refuse naming `what`."""
+    with open(shared, "rb") as a, open(built, "rb") as b:
+        if a.read() != b.read():
+            raise ToolError(f"{what}: the image shared from an identical "
+                            "build is not the one built for the role")
+
+
+def _build_or_share(shared, packager, profile, arch, pkg, role, env, plan,
+                    inputs, input_env, unshared):
+    """`_build_process`, or for a role whose `_share_key` is one `shared`
+    holds (a dict of key to role, one package's) the image of that earlier
+    role, copied. The first sharing of each group (`_GROUP`, a profile's
+    phases) is held to the build it
+    stands for: the role built again under a name of its own, which must make
+    the image the copy is. Returns the image's path."""
+    key = (None if role in unshared
+           else _share_key(profile, arch, role, plan, inputs, input_env))
+    if key is None or key not in shared:
+        image = _build_process(packager, profile, arch, pkg, role, env, plan,
+                               inputs, input_env)
+        if key is not None:
+            shared[key] = role
+        return image
+    image = _process_image(pkg, role, arch)
+    shutil.copyfile(_process_image(pkg, shared[key], arch), image)
+    with _SHARE_LOCK:
+        _SHARED_BUILDS.append((_GROUP[0], pkg, role, shared[key]))
+        check = _GROUP[0] not in _SHARE_CHECKED
+        _SHARE_CHECKED.add(_GROUP[0])
+    if check:
+        probe = f"{role}-sharecheck"
+        again = _build_process(packager, profile, arch, pkg, probe, env, plan,
+                               inputs, input_env)
+        _same_image(image, again, f"{os.path.relpath(pkg, REPO_ROOT)} as "
+                                  f"{role}")
+    return image
 
 
 def _build_process(packager, profile, arch, pkg, role, env, plan=None,
@@ -26521,7 +26613,9 @@ def _run(cmd, timeout=None, **kw):
     Its standard input is /dev/null (`_run_no_stdin`)."""
     if kw.get("env") is None:
         kw["env"] = _environ()
-    proc = _run_no_stdin(cmd, timeout=timeout, **kw)
+    with _command(_tool_kind(cmd), " ".join(cmd[1:3])[:70],
+                  (tuple(cmd), kw.get("cwd"))):
+        proc = _run_no_stdin(cmd, timeout=timeout, **kw)
     if proc.returncode != 0:
         out = (proc.stdout or "") + (proc.stderr or "")
         raise ToolError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{out}")
@@ -26547,9 +26641,13 @@ _PHASES = []        # {"group", "name", "seconds", "work_seconds", "detail"}
 _CASE_TIMES = []    # one record per case a worker ran
 _WORK = {}          # (group, phase name) -> summed seconds of the units in it
 _LAP_AT = [_T0]
+_CPU_AT = [0.0]     # children's user + system seconds at the last lap
 _TIMING_DIR = os.path.join(REPO_ROOT, ".build", "timing")
 _GROUP = [""]
 _TIMING_LOCAL = threading.local()
+_COMMANDS = []      # one record per command a build ran (`_command`)
+_WAITS = {}         # pool phase -> [items, seconds queued, longest queued]
+_COPIES = []        # (what, seconds) of each tree copy a mutant builds in
 
 
 def _fmt_secs(secs):
@@ -26564,16 +26662,27 @@ def _fmt_secs(secs):
     return f"{secs // 3600}h{secs % 3600 // 60:02d}m"
 
 
+def _children_cpu():
+    """User and system seconds of every process this run has waited for."""
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return used.ru_utime + used.ru_stime
+
+
 def _timing_reset():
     """Begin a suite's measurements at this moment."""
     global _T0
     with _TIMING_LOCK:
         _T0 = time.monotonic()
         _LAP_AT[0] = _T0
+        _CPU_AT[0] = _children_cpu()
         _GROUP[0] = ""
         _PHASES.clear()
         _CASE_TIMES.clear()
         _WORK.clear()
+        _COMMANDS.clear()
+        _WAITS.clear()
+        _COPIES.clear()
+        _SHARED_BUILDS.clear()
 
 
 def _lap_restart():
@@ -26594,10 +26703,13 @@ def _lap(name, detail=None):
     seconds = now - _LAP_AT[0]
     _LAP_AT[0] = now
     group = _GROUP[0]
+    cpu = _children_cpu()
     with _TIMING_LOCK:
         work = _WORK.pop((group, name), None)
         _PHASES.append({"group": group, "name": name, "seconds": seconds,
-                        "work_seconds": work, "detail": detail})
+                        "work_seconds": work, "detail": detail,
+                        "cpu_seconds": cpu - _CPU_AT[0]})
+        _CPU_AT[0] = cpu
     label = f"{group} {name}" if group else name
     print(f"time: {label} {_fmt_secs(seconds)}", flush=True)
 
@@ -26608,9 +26720,11 @@ def _unit(name):
     its time is added to the sum the phase's lap records beside its wall."""
     group = _GROUP[0]
     began = time.monotonic()
+    _TIMING_LOCAL.unit = name
     try:
         yield
     finally:
+        _TIMING_LOCAL.unit = None
         spent = time.monotonic() - began
         with _TIMING_LOCK:
             _WORK[(group, name)] = _WORK.get((group, name), 0.0) + spent
@@ -26664,6 +26778,133 @@ def _boot_timed(fn):
     return timed
 
 
+def _file_digest(path):
+    """The SHA-1 of a file's bytes, or None for a path that is no file."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha1(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _sosimage_identity(args):
+    """What a builder command is, for the profile: `(label, same, equal)`.
+    `same` is the command's inputs (the files its arguments name by content,
+    its output path left out): two runs with one `same` made the same thing.
+    `equal`, for a process package, is its description with the process's
+    name and output left out, so two roles with one `equal` are one build
+    under two names."""
+    sub = args[0]
+    rest = list(args[1:])
+    if sub == "kernel" and rest:
+        rest = rest[:-1]
+    same = (sub, *((_file_digest(a) if a.endswith(".json") else None) or a
+                   for a in rest))
+    label = f"{sub} {os.path.basename(rest[-1])}" if rest else sub
+    equal = None
+    if sub == "package" and len(args) == 3:
+        try:
+            with open(args[2]) as f:
+                description = json.load(f)
+            label = (f"{os.path.relpath(description['package'], REPO_ROOT)}"
+                     f" as {description['name']}")
+            trimmed = {k: v for k, v in description.items()
+                       if k not in ("name", "out")}
+            inputs = [_file_digest(i.get("path", ""))
+                      for i in description.get("inputs", ())]
+            equal = json.dumps([_file_digest(args[1]), trimmed, inputs],
+                               sort_keys=True)
+        except (OSError, ValueError, KeyError):
+            pass
+    return label, same, equal
+
+
+@contextlib.contextmanager
+def _command(kind, label, same, equal=None):
+    """Record one command a build runs: its kind, what it was and how long it
+    took, against the case and unit that ran it. `same` and `equal` are the
+    identities `_sosimage_identity` explains."""
+    began = time.monotonic()
+    try:
+        yield
+    finally:
+        spent = time.monotonic() - began
+        rec = getattr(_TIMING_LOCAL, "rec", None)
+        with _TIMING_LOCK:
+            _COMMANDS.append({
+                "group": _GROUP[0], "kind": kind, "label": label,
+                "seconds": spent, "same": same, "equal": equal,
+                "case": rec["name"] if rec else None,
+                "unit": getattr(_TIMING_LOCAL, "unit", None)})
+
+
+def _tool_kind(cmd):
+    """The kind a `_run` command is profiled under: the program, and for
+    Blade its subcommand."""
+    name = os.path.basename(cmd[0])
+    if name == "blade" and len(cmd) > 1:
+        return f"blade {cmd[1]}"
+    return name
+
+
+def _command_profile(commands=None):
+    """The profile of `commands` (`_COMMANDS` by default).
+
+    `kinds`: kind -> n, seconds, longest, and the commands that ran again
+    with identical inputs in one profile (`repeats`, and what they cost,
+    `repeat_seconds`). `repeated`: those commands, `{kind, label, runs,
+    seconds}` with the seconds of the runs beyond the first, dearest first.
+    `renamed`: process packages built under several roles with identical
+    inputs, `{label, roles, seconds}` for the builds beyond the first."""
+    commands = _COMMANDS if commands is None else commands
+    kinds = {}
+    seen = set()
+    repeated = {}
+    first = {}
+    renamed = {}
+    for c in commands:
+        k = kinds.setdefault(c["kind"], {"n": 0, "seconds": 0.0,
+                                         "longest": 0.0, "repeats": 0,
+                                         "repeat_seconds": 0.0})
+        k["n"] += 1
+        k["seconds"] += c["seconds"]
+        k["longest"] = max(k["longest"], c["seconds"])
+        key = (c["group"], c["kind"], c["same"])
+        if key in seen:
+            k["repeats"] += 1
+            k["repeat_seconds"] += c["seconds"]
+            r = repeated.setdefault(key, {"kind": c["kind"],
+                                          "label": c["label"], "runs": 1,
+                                          "seconds": 0.0})
+            r["runs"] += 1
+            r["seconds"] += c["seconds"]
+        elif c["equal"] is not None:
+            ekey = (c["group"], c["kind"], c["equal"])
+            if ekey not in first:
+                first[ekey] = c["label"]
+            else:
+                r = renamed.setdefault(ekey, {"label": first[ekey],
+                                              "roles": 1, "seconds": 0.0})
+                r["roles"] += 1
+                r["seconds"] += c["seconds"]
+        seen.add(key)
+    return {"kinds": kinds,
+            "repeated": sorted(repeated.values(),
+                               key=lambda r: -r["seconds"]),
+            "renamed": sorted(renamed.values(),
+                              key=lambda r: -r["seconds"])}
+
+
+def _timed_copy(what, copy):
+    """`copy()`, a tree copy a mutant builds in, timed under `what`."""
+    began = time.monotonic()
+    try:
+        return copy()
+    finally:
+        with _TIMING_LOCK:
+            _COPIES.append((what, time.monotonic() - began))
+
+
 def _busy_wall(recs):
     """The seconds at least one of `recs` was running: the union of their
     intervals."""
@@ -26696,7 +26937,9 @@ def _write_timing(suite, jobs, narrowed):
            "phases": [{"group": p["group"], "name": p["name"],
                        "seconds": p["seconds"],
                        "work_seconds": p["work_seconds"],
+                       "cpu_seconds": p["cpu_seconds"],
                        "detail": p["detail"]} for p in _PHASES],
+           "commands": _profile_document(),
            "cases": [{k: r[k] for k in ("profile", "name", "kind", "build_s",
                                         "boot_s", "total_s", "start_s",
                                         "end_s")} for r in _CASE_TIMES]}
@@ -26706,6 +26949,65 @@ def _write_timing(suite, jobs, narrowed):
         json.dump(doc, f, indent=1)
         f.write("\n")
     return path
+
+
+def _profile_document():
+    """The build profile as the timing file holds it: `_command_profile`, the
+    dearest commands, the job-slot waits and the tree copies."""
+    profile = _command_profile()
+    profile["slowest"] = [
+        {"group": c["group"], "kind": c["kind"], "label": c["label"],
+         "seconds": c["seconds"], "case": c["case"], "unit": c["unit"]}
+        for c in sorted(_COMMANDS, key=lambda c: -c["seconds"])[:30]]
+    profile["waits"] = [
+        {"group": g, "phase": ph, "items": w[0], "queued_s": w[1],
+         "longest_s": w[2]} for (g, ph), w in _WAITS.items()]
+    profile["copies"] = [{"what": w, "seconds": t} for w, t in _COPIES]
+    profile["shared"] = [{"group": g, "package": os.path.relpath(p, REPO_ROOT),
+                          "role": r, "from": f}
+                         for g, p, r, f in _SHARED_BUILDS]
+    return profile
+
+
+def _print_build_profile():
+    """The build profile for a reader: each kind of command with its count,
+    seconds and repeats, the identical builds, the dearest commands, the
+    waits for a job slot and the tree copies."""
+    if not _COMMANDS:
+        return
+    profile = _command_profile()
+    print(f"  {'command':<22}{'n':>6}  {'seconds':>8}  {'longest':>8}  "
+          f"{'repeats':>7}  {'repeat s':>8}")
+    for kind, k in sorted(profile["kinds"].items(),
+                          key=lambda kv: -kv[1]["seconds"]):
+        print(f"  {kind:<22}{k['n']:>6}  {_fmt_secs(k['seconds']):>8}  "
+              f"{_fmt_secs(k['longest']):>8}  {k['repeats']:>7}  "
+              f"{_fmt_secs(k['repeat_seconds']):>8}")
+    renamed = profile["renamed"]
+    if renamed:
+        print(f"  {len(renamed)} package builds repeated under another role, "
+              f"{_fmt_secs(sum(r['seconds'] for r in renamed))}: "
+              + ", ".join(f"{r['label']} x{r['roles'] + 1}"
+                          for r in renamed[:4]))
+    for r in profile["repeated"][:4]:
+        print(f"  repeated {r['runs']}x, {_fmt_secs(r['seconds'])} beyond "
+              f"the first: {r['kind']} {r['label']}")
+    slow = sorted(_COMMANDS, key=lambda c: -c["seconds"])[:8]
+    print("  dearest commands:")
+    for c in slow:
+        where = f" ({c['case']})" if c["case"] else ""
+        print(f"    {_fmt_secs(c['seconds']):>6}  {c['kind']} "
+              f"{c['label'][:44]}{where}")
+    for (group, phase), w in sorted(_WAITS.items()):
+        print(f"  {group or 'shared'} {phase}: {w[0]} items, waited "
+              f"{_fmt_secs(w[1])} for a job slot in all, longest "
+              f"{_fmt_secs(w[2])}")
+    if _SHARED_BUILDS:
+        print(f"  {len(_SHARED_BUILDS)} package builds shared an earlier "
+              "role's identical image and were not run")
+    if _COPIES:
+        print(f"  {len(_COPIES)} tree copies for mutants, "
+              f"{_fmt_secs(sum(t for _, t in _COPIES))} in all")
 
 
 def _print_timing_summary(suite, jobs, narrowed):
@@ -26741,7 +27043,11 @@ def _print_timing_summary_raw(suite, jobs, narrowed):
             text = f"{p['name']} {_fmt_secs(p['seconds'])}"
             if p["work_seconds"] is not None and p["seconds"] > 0:
                 text += (f" (units sum {_fmt_secs(p['work_seconds'])}, "
-                         f"{p['work_seconds'] / p['seconds']:.1f}x)")
+                         f"{p['work_seconds'] / p['seconds']:.1f}x")
+                if p["seconds"] >= 30:
+                    text += (f", cpu {p['cpu_seconds'] / p['seconds']:.1f} "
+                             "busy")
+                text += ")"
             parts.append(text)
         line = f"  {group or 'shared'}:"
         for part in parts:
@@ -26797,10 +27103,11 @@ def _print_timing_summary_raw(suite, jobs, narrowed):
             left, right = cell(build, "build_s"), cell(boot, "boot_s")
             if left or right:
                 print(f"  {left:<40}{right}".rstrip())
+    _print_build_profile()
     print(f"  timing written to {os.path.relpath(path, REPO_ROOT)}")
 
 
-def _map_ordered(jobs, items, work):
+def _map_ordered(jobs, items, work, phase=None):
     """`work(item)` over `items`, `jobs` at a time, yielding in item order.
 
     The ordering is the whole point. A parallel suite that reported in
@@ -26823,13 +27130,29 @@ def _map_ordered(jobs, items, work):
     A consumer that breaks out early (the package phase does, on the first
     failure) cancels whatever has not started; the pool's own shutdown then
     waits only for what is already running.
+
+    `phase`, when given, names the pool for the profile: each item's time
+    between its submission and its start, the wait for a job slot, is
+    recorded under it.
     """
     if jobs <= 1 or len(items) <= 1:
         for item in items:
             yield work(item)
         return
+    submitted = time.monotonic()
+
+    def timed(item):
+        queued = time.monotonic() - submitted
+        with _TIMING_LOCK:
+            w = _WAITS.setdefault((_GROUP[0], phase), [0, 0.0, 0.0])
+            w[0] += 1
+            w[1] += queued
+            w[2] = max(w[2], queued)
+        return work(item)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(work, item) for item in items]
+        futures = [pool.submit(timed if phase else work, item)
+                   for item in items]
         try:
             for fut in futures:
                 yield fut.result()
@@ -30651,8 +30974,11 @@ def _run_sosimage(builder, args, env=None):
 def _run_sosimage_said(builder, args, env=None):
     """`_run_sosimage`, answering what the builder printed on its standard
     output and on its standard error."""
-    proc = subprocess.run([builder, *args], capture_output=True, text=True,
-                          env=_environ() if env is None else env)
+    label, same, equal = _sosimage_identity(args)
+    with _command(f"sosimage {args[0]}", label, same, equal):
+        proc = subprocess.run([builder, *args], capture_output=True,
+                              text=True,
+                              env=_environ() if env is None else env)
     if proc.returncode != 0:
         out = ((proc.stdout or "") + (proc.stderr or "")).strip()
         raise ToolError(out or f"sosimage {args[0]} exited {proc.returncode} "
@@ -30744,6 +31070,7 @@ def _package_mutate(case):
 # The trees `_case_tree` made, by case name, and the lock that makes each once.
 _CASE_TREES = {}
 _CASE_TREES_LOCK = threading.Lock()
+_CASE_TREE_LOCKS = {}
 
 
 def _case_tree(case):
@@ -30760,19 +31087,21 @@ def _case_tree(case):
         return REPO_ROOT
     name = case["name"]
     with _CASE_TREES_LOCK:
+        lock = _CASE_TREE_LOCKS.setdefault(name, threading.Lock())
+    with lock:
         if name in _CASE_TREES:
             return _CASE_TREES[name]
         tree = os.path.join(REPO_ROOT, ".build", "pkg-mutants", name, "tree")
         shutil.rmtree(os.path.dirname(tree), ignore_errors=True)
         os.makedirs(os.path.dirname(tree))
-        shutil.copytree(
+        _timed_copy(f"{name} tree", lambda: shutil.copytree(
             REPO_ROOT, tree, symlinks=True,
             # A checkout's own working state stays behind: `.claude` holds
             # other worktrees and credentials, `.leadwork` working notes.
             ignore=shutil.ignore_patterns(".build", ".blade", ".git",
                                           ".sawtracker", ".toolchains",
                                           ".claude", ".leadwork",
-                                          "__pycache__"))
+                                          "__pycache__")))
         for _, package, rel, old, new in rows:
             where = os.path.join(tree, package, rel)
             if not os.path.isfile(where):
@@ -30928,7 +31257,8 @@ def _build_kernels(builder, profile, arch, cases, jobs):
         except ToolError as e:
             return e
 
-    return dict(zip(entries, _map_ordered(jobs, entries, compile_entry)))
+    return dict(zip(entries, _map_ordered(jobs, entries, compile_entry,
+                                              "kernel compiles")))
 
 
 def _image_description(case, arch, kernel_obj, output, flash=None,
@@ -31322,6 +31652,110 @@ def _is_qemu_seed(arg):
         return False
     name = arg.lstrip("-")
     return name == "seed" or name.startswith("seed=")
+
+
+def _check_build_sharing():
+    """Hold the rules of `_share_key` and `_same_image`, each by a case that
+    must come out as stated: a role's name alone does not change the key;
+    another input file's bytes, another input, a plan, another profile,
+    another placement, an input from the environment and a variable of the
+    build's own each do; a case that reads its role's own ELF keeps its roles
+    unshared; and an image that is not the one a build made is refused."""
+    arch = ARCHES[0]
+    with tempfile.TemporaryDirectory() as scratch:
+        def write(name, text):
+            path = os.path.join(scratch, name)
+            with open(path, "w") as f:
+                f.write(text)
+            return path
+
+        profile = write("profile.json", "{}")
+        other_profile = write("other.json", "{\"x\": 1}")
+        a = write("a.saw", "one")
+        b = write("b.saw", "two")
+        a_again = write("a2.saw", "one")
+
+        def key(role="child0", prof=profile, plan=None, inputs=None,
+                input_env=None):
+            return _share_key(prof, arch, role, plan,
+                              inputs if inputs is not None
+                              else [{"name": "n", "path": a}], input_env)
+
+        must_equal = [
+            ("a role's name", key("child0"), key("child0-other")),
+            ("the same input bytes under another path", key(),
+             key(inputs=[{"name": "n", "path": a_again}])),
+        ]
+        must_differ = [
+            ("another input's bytes", key(),
+             key(inputs=[{"name": "n", "path": b}])),
+            ("another input's name", key(),
+             key(inputs=[{"name": "m", "path": a}])),
+            ("a plan", key(), key(plan={"rows": 1})),
+            ("another profile", key(), key(prof=other_profile)),
+            ("another placement", key("child0"), key("child1")),
+        ]
+        for what, first, second in must_equal:
+            if first is None or first != second:
+                raise ToolError(f"build sharing: {what} changed the key")
+        for what, first, second in must_differ:
+            if first == second:
+                raise ToolError(f"build sharing: {what} did not change the "
+                                "key, so two different builds would share")
+        for what, value in (
+                ("an input from the environment",
+                 key(inputs=[{"name": "n", "path": a, "env": "wifi"}])),
+                ("a variable of the build's own",
+                 key(input_env={"SAWC_CACHE_DIR": scratch}))):
+            if value is not None:
+                raise ToolError(f"build sharing: {what} gave a key, so the "
+                                "build would be shared")
+        for key in ("startup_frame", "fault_pc_in"):
+            reader = {"name": "c", "root_pkg": "pkg", "children": ["kid"],
+                      "_inputs": {0: True}, key: True}
+            if _unshared_roles([reader]) != {"root", "child0-c"}:
+                raise ToolError(f"build sharing: a `{key}` case's roles "
+                                "would be shared, and it reads their ELF")
+        same = write("same.img", "image")
+        copy = write("copy.img", "image")
+        wrong = write("wrong.img", "imagf")
+        _same_image(same, copy, "fixture")
+        try:
+            _same_image(same, wrong, "fixture")
+        except ToolError:
+            return
+        raise ToolError("build sharing: an image other than the one built "
+                        "was accepted as it")
+
+
+def _check_command_profile():
+    """Hold `_command_profile`'s counts on records made by hand: a command
+    run twice with one input is a repeat, one run with another input is not,
+    and a package built under two names with one input is one build."""
+    def rec(kind, same, equal=None, label="x", seconds=1.0, group="g"):
+        return {"group": group, "kind": kind, "label": label,
+                "seconds": seconds, "same": same, "equal": equal,
+                "case": None, "unit": None}
+
+    profile = _command_profile([
+        rec("sosimage kernel", ("kernel", "k")),
+        rec("sosimage kernel", ("kernel", "k")),
+        rec("sosimage kernel", ("kernel", "other")),
+        rec("sosimage package", ("p", "a"), "e", "pkg as r1"),
+        rec("sosimage package", ("p", "b"), "e", "pkg as r2"),
+        rec("sosimage package", ("p", "c"), "different", "pkg as r3"),
+        rec("sosimage kernel", ("kernel", "k"), group="h"),
+    ])
+    kernel = profile["kinds"]["sosimage kernel"]
+    if (kernel["n"], kernel["repeats"]) != (4, 1):
+        raise ToolError("the command profile counted "
+                        f"{kernel['n']} kernel compiles and "
+                        f"{kernel['repeats']} repeats, not 4 and 1 (a "
+                        "command in another profile is no repeat)")
+    renamed = profile["renamed"]
+    if len(renamed) != 1 or renamed[0]["roles"] != 2:
+        raise ToolError(f"the command profile found {renamed!r} for one "
+                        "package built under two names")
 
 
 def _check_timing_unwritable():
@@ -32598,7 +33032,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         _lap("from-files placement")
     refused = {}
     if packager is not None:
-        refused = _resolve_cases(cases, arch, packager)
+        refused = _resolve_cases(cases, arch, packager, jobs)
     _lap("case resolution")
     processes = []
     for case in cases:
@@ -32624,17 +33058,20 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         # as.
         builds = _case_builds(cases)
 
+        unshared = _unshared_roles(cases)
+
         def build_pkg(pkg):
             built = []
+            shared = {}
             for owner, role in processes:
                 if owner != pkg:
                     continue
                 plan, inputs, input_env = builds.get(role, (None, None, None))
                 try:
                     with _unit("package builds"):
-                        image = _build_process(packager, profile, arch, pkg,
-                                               role, env, plan, inputs,
-                                               input_env)
+                        image = _build_or_share(
+                            shared, packager, profile, arch, pkg, role, env,
+                            plan, inputs, input_env, unshared)
                 except ToolError as e:
                     # A build every case that owns it expects to be refused
                     # is recorded, and the package's other roles are still
@@ -32647,7 +33084,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             return built, None
 
         build_error = None
-        for built, err in _map_ordered(jobs, packages, build_pkg):
+        for built, err in _map_ordered(jobs, packages, build_pkg,
+                                    "package builds"):
             for rel, size in built:
                 print(f"  {rel}  ({size} bytes)")
             if err is not None:
@@ -32862,7 +33300,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
               f"(`--case NAME` boots one, `--full` every case)")
     row = 0
     for i, (ok, headline, detail) in enumerate(
-            _map_ordered(jobs, cases, run_case), 1):
+            _map_ordered(jobs, cases, run_case, "cases"), 1):
         if headline is None:
             linked += 1
             continue
@@ -42820,7 +43258,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                           os.path.getsize(image)))
         return built, None
 
-    for built_images, err in _map_ordered(jobs, packages, build_pkg):
+    for built_images, err in _map_ordered(jobs, packages, build_pkg,
+                                                "package builds"):
         for rel, size in built_images:
             print(f"  {rel}  ({size} bytes)")
         if err is not None:
@@ -43825,7 +44264,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                     rec["kind"] = "link-only"
                 return result
 
-    for bad, only, lines in _map_ordered(jobs, cases, run_guarded):
+    for bad, only, lines in _map_ordered(jobs, cases, run_guarded,
+                                                    "cases"):
         for line in lines:
             print(line)
         failed += bad
@@ -45681,6 +46121,8 @@ def main():
                     _check_seed_refusal()
                     _check_case_timeout()
                     _check_timing_unwritable()
+                    _check_build_sharing()
+                    _check_command_profile()
                     _lap("wipe and seed checks")
         except ToolError as e:
             print(f"{CROSS} failed to build or test the image builder, or "
