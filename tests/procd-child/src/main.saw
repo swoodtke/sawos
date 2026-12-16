@@ -1,11 +1,23 @@
-//! A program `procd` spawns: it reads its spawn record, finds which of the
-//! handles `procd` gives every child it was given, and writes one line each
-//! of what it found to fd 1.
+//! A program `procd` spawns from the image's archive. Its second argument says
+//! what it does, and it writes a line to fd 1 for each thing it finds or does:
+//!
+//!   - `hello`: reads its spawn record and says its pids and which of the
+//!     handles `procd` gives every child it was given;
+//!   - `exit N`: says so and exits with `N`;
+//!   - `hang`: says it is ready and waits for ever on its signal pipe;
+//!   - `signal`: says it is ready, waits for a signal, says it and its sender
+//!     and exits with the signal's number;
+//!   - `fault`: says it is ready and reads an address no process has;
+//!   - `badbuf`: says it is ready and lends a buffer it does not own;
+//!   - `bigarg`: says the length and last byte of its third argument.
+//!
+//! A program given no fd 1 says nothing.
 
-import sos.{BootHandle, BootHandleKind, BootSet, MapAccess, PipeInlet, SystemRight}
-import nsproto.{MAX_INLINE_DATA, Request}
-import procproto.{TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
-                  fd_tag, read_record}
+import sos.{AttachMode, BootHandle, BootHandleKind, BootSet, MapAccess, PipeAreas, PipeHandles,
+            PipeInlet, PipeOutlet, SystemRight}
+import procproto.{BlockView, ProcOp, ProcRequest, SignalMessage, TAG_NAMESPACE, TAG_PIPED,
+                  TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
+import procdkit
 import sosmain
 
 static EXIT_OK: Int = 0
@@ -21,20 +33,6 @@ func kind_name(kind: BootHandleKind) -> String {
         case Pool -> "Pool",
         case _ -> "other",
     }
-}
-
-/// One line on fd 1: a `Write` with the bytes inline.
-func say(fd: &PipeInlet, text: String) {
-    var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
-    var n = text.len()
-    if n > MAX_INLINE_DATA { n = MAX_INLINE_DATA }
-    var i = 0
-    while i < n {
-        bytes[i] = text.byte_at(i)
-        i = i + 1
-    }
-    let f = Request.write(n as UInt32).with_inline(&bytes, n).encode()
-    let _ = fd.send(&f.bytes, f.len)
 }
 
 /// ` NAME=KIND` for the record under `tag`, or ` NAME=none`. The record is
@@ -64,50 +62,170 @@ func system_kind() -> String {
     "other"
 }
 
+/// What the record says, as far as the modes read it.
+struct Facts {
+    pid: Int,
+    ppid: Int,
+    pgid: Int,
+    sid: Int,
+    argc: Int,
+    fds: Int,
+    mode: String,
+    /// The number the third argument holds when it is one.
+    number: Int,
+    /// The bytes of the third argument, and its last.
+    third_len: Int,
+    third_last: Int,
+}
+
+/// A signal's number and sender, the first this outlet carries (-1 when its
+/// last client is gone first), or for ever when `forever`.
+func next_signal(out: PipeOutlet, forever: Bool) -> (Int, Int) {
+    let waiter = try sosmain.context().process().waiter_create() catch { return (-1, 0) }
+    try waiter.give(outlet: move out, key: 1, mode: AttachMode.Persistent) catch { return (-1, 0) }
+    while true {
+        let wake = try waiter.wait() catch { return (-1, 0) }
+        if procdkit.kind_gone(&wake) { return (-1, 0) }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                var msg = move m
+                let _ = move r
+                match SignalMessage.decode(&msg.bytes, msg.len) {
+                    case Ok(s) -> match s {
+                        case Signal(signal, sender) -> { if not forever { return (signal, sender) } },
+                        case Fence -> {},
+                    },
+                    case Err(_) -> {},
+                }
+            },
+            case _ -> {},
+        }
+    }
+    (-1, 0)
+}
+
 func main() unsafe -> Int {
     var set = sosmain.take_boot_set()
     guard var rec = set.take(TAG_RECORD) else { return EXIT_FAILED }
     guard let memory = rec.take_memory() else { return EXIT_FAILED }
-    guard var out = set.take(fd_tag(1)) else { return EXIT_FAILED }
-    guard let fd = out.take_inlet() else { return EXIT_FAILED }
+    var fd: PipeInlet? = None
+    if var out = set.take(fd_tag(1)) {
+        fd = out.take_inlet()
+    }
 
     let mapping = try sosmain.context().process().map(&memory, MapAccess.Read as UInt32) catch {
         return EXIT_FAILED
     }
     let base = try mapping.base() catch { return EXIT_FAILED }
     let len = try mapping.len() catch { return EXIT_FAILED }
+    var facts = Facts(pid: 0, ppid: 0, pgid: 0, sid: 0, argc: 0, fds: 0, mode: "hello", number: 0,
+                      third_len: 0, third_last: 0)
+    var refused = false
     borrow let bytes = (base as UnsafePointer<UInt8>)[0..(len as Int)] {
-        let view = try read_record(&bytes) catch {
-            say(&fd, "child: the record is refused")
-            return EXIT_FAILED
+        match read_record(&bytes) {
+            case Ok(view) -> {
+                let h = view.header
+                facts.pid = h.pid
+                facts.ppid = h.ppid
+                facts.pgid = h.pgid
+                facts.sid = h.sid
+                facts.argc = view.block.argc
+                facts.fds = view.block.fd_count
+                if view.block.argc > 1 { facts.mode = procdkit.arg_text(&view, &bytes, 1) }
+                if view.block.argc > 2 {
+                    facts.number = procdkit.number_of(procdkit.arg_text(&view, &bytes, 2))
+                    let (third_len, third_last) = procdkit.arg_size(&view, &bytes, 2)
+                    facts.third_len = third_len
+                    facts.third_last = third_last
+                }
+            },
+            case Err(_) -> { refused = true },
         }
-        let h = view.header
-        var line = StringBuilder()
-        try! line.append("child: pid=")
-        try! line.append(h.pid)
-        try! line.append(" ppid=")
-        try! line.append(h.ppid)
-        try! line.append(" pgid=")
-        try! line.append(h.pgid)
-        try! line.append(" sid=")
-        try! line.append(h.sid)
-        try! line.append(" argc=")
-        try! line.append(view.block.argc)
-        try! line.append(" fds=")
-        try! line.append(view.block.fd_count)
-        say(&fd, line.build())
+    }
+    if refused {
+        procdkit.say(&fd, "child: the record is refused")
+        return EXIT_FAILED
     }
 
-    var held = Vector<BootHandle>()
-    var tags = StringBuilder()
-    try! tags.append("child: tags")
-    try! tags.append(" system=")
-    try! tags.append(system_kind())
-    describe(&var tags, &var set, &var held, "pool", TAG_POOL)
-    describe(&var tags, &var set, &var held, "namespace", TAG_NAMESPACE)
-    describe(&var tags, &var set, &var held, "piped", TAG_PIPED)
-    describe(&var tags, &var set, &var held, "proc", TAG_PROC)
-    describe(&var tags, &var set, &var held, "signals", TAG_SIGNALS)
-    say(&fd, tags.build())
-    EXIT_OK
+    if facts.mode.equals("hello") {
+        var line = StringBuilder()
+        try! line.append("child: pid=")
+        try! line.append(facts.pid)
+        try! line.append(" ppid=")
+        try! line.append(facts.ppid)
+        try! line.append(" pgid=")
+        try! line.append(facts.pgid)
+        try! line.append(" sid=")
+        try! line.append(facts.sid)
+        try! line.append(" argc=")
+        try! line.append(facts.argc)
+        try! line.append(" fds=")
+        try! line.append(facts.fds)
+        procdkit.say(&fd, line.build())
+
+        var held = Vector<BootHandle>()
+        var tags = StringBuilder()
+        try! tags.append("child: tags")
+        try! tags.append(" system=")
+        try! tags.append(system_kind())
+        describe(&var tags, &var set, &var held, "pool", TAG_POOL)
+        describe(&var tags, &var set, &var held, "namespace", TAG_NAMESPACE)
+        describe(&var tags, &var set, &var held, "piped", TAG_PIPED)
+        describe(&var tags, &var set, &var held, "proc", TAG_PROC)
+        describe(&var tags, &var set, &var held, "signals", TAG_SIGNALS)
+        procdkit.say(&fd, tags.build())
+        return EXIT_OK
+    }
+    if facts.mode.equals("exit") {
+        procdkit.say(&fd, "child: exiting")
+        return facts.number
+    }
+    if facts.mode.equals("bigarg") {
+        var line = StringBuilder()
+        try! line.append("child: bigarg len=")
+        try! line.append(facts.third_len)
+        try! line.append(" last=")
+        try! line.append(facts.third_last)
+        procdkit.say(&fd, line.build())
+        return EXIT_OK
+    }
+    procdkit.say(&fd, "child: ready")
+    if facts.mode.equals("fault") {
+        let bad = UnsafeMemory<UInt8, Normal>(0x4000_0000_0000).read()
+        return bad as Int
+    }
+    if facts.mode.equals("badbuf") {
+        guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+        guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+        var handles = PipeHandles.none()
+        var areas = PipeAreas.none()
+        areas.lend_read(0, 0x10, 16)
+        let _ = procdkit.call(&proc, &ProcRequest.SpawnArgs(0), &var handles, &areas)
+        procdkit.say(&fd, "child: the bad buffer was answered")
+        return EXIT_OK
+    }
+    guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
+    guard let signals = sig_rec.take_outlet() else { return EXIT_FAILED }
+    if facts.mode.equals("hang") {
+        let _ = next_signal(move signals, true)
+        return EXIT_FAILED
+    }
+    if facts.mode.equals("signal") {
+        let (signal, sender) = next_signal(move signals, false)
+        var line = StringBuilder()
+        try! line.append("child: signal ")
+        try! line.append(signal)
+        if sender == facts.ppid {
+            try! line.append(" from its parent")
+        } else {
+            try! line.append(" from pid ")
+            try! line.append(sender)
+        }
+        procdkit.say(&fd, line.build())
+        return signal
+    }
+    procdkit.say(&fd, "child: no such mode")
+    EXIT_FAILED
 }

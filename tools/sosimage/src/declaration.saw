@@ -169,7 +169,7 @@ func fragment_lines(t: &TomlTable, key: String, file: String) -> Result<Vector<S
 /// The keys of a declaration's top level.
 public func declaration_keys() -> Vector<String> {
     ["format", "arena", "ram", "boot", "ceilings", "quota", "build", "heap",
-     "bands", "bands-alone-above", "cores", "core", "fragments"]
+     "bands", "bands-alone-above", "cores", "core", "boards", "fragments"]
 }
 
 /// The keys of `[build]`.
@@ -455,6 +455,10 @@ public struct Declaration {
     cores_at: TomlPosition
     /// The core its main thread runs on, one of `cores`; 0 with none.
     core: Int
+    /// The names of the boards it runs on (`boards`); empty when it states
+    /// none, and it runs on every board that has its devices.
+    boards: Vector<String>
+    boards_at: TomlPosition
     /// A program written with `main`, whose start-up holds one handle more.
     main: Bool
     records: Vector<BootRecord>
@@ -844,12 +848,18 @@ extension Declaration {
         }
 
         let fragments = try read_fragments(&root, file)
+        let boards = try strings(&root, "boards", file)
+        if root.contains("boards") && boards.len() == 0 {
+            return refused(file, where_is(&root, "boards"),
+                           "`boards` is empty: it names the boards the process runs on, or is absent for every board")
+        }
 
         let dir = Path(s: file).parent()?.as_string() ?? "."
         return Declaration(file: file, dir: dir, arena: arena, arena_at: where_is(&root, "arena"), fast: fast,
                            bands: bands, alone_above: alone_above,
                            alone_above_at: where_is(&root, "bands-alone-above"), cores: cores,
                            cores_at: where_is(&root, "cores"), core: core,
+                           boards: move boards, boards_at: where_is(&root, "boards"),
                            main: main, records: move records, system_rights: move system_rights,
                            ceilings: move ceilings, has_ceilings: has_ceilings,
                            quota: move quota,
@@ -1163,6 +1173,44 @@ extension Declaration {
             i = i + 1
         }
         None
+    }
+
+    /// Whether `name` is a board the declaration runs on: any, when it states
+    /// no `boards`.
+    public func runs_on_board(&self, name: String) -> Bool {
+        if self.boards.len() == 0 {
+            return true
+        }
+        var i = 0
+        while i < self.boards.len() {
+            if (self.boards.get(i) ?? "").equals(name) {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    /// Refuses a `boards` entry that names none of `names`.
+    public func check_board_names(&self, names: &Vector<String>) -> Result<Void, BuildError> {
+        var i = 0
+        while i < self.boards.len() {
+            let want = self.boards.get(i) ?? ""
+            var known = false
+            var n = 0
+            while n < names.len() {
+                if (names.get(n) ?? "").equals(want) {
+                    known = true
+                }
+                n = n + 1
+            }
+            if not known {
+                return refused(self.file, self.boards_at,
+                               "`boards` names {want}, and no board.toml under hal/ has that name; the boards are {names.join(", ")}")
+            }
+            i = i + 1
+        }
+        return
     }
 
     /// Whether `board` has every core `cores` names.

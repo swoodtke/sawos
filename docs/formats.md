@@ -102,6 +102,11 @@ defaults = { uartpins = "config/pins.saw" }
   (`Thread.start(core:)`). Each must be a core of the board.
 - `core` -- core number, optional, one of `cores`. Default: the lowest of
   `cores`. The core its main thread runs on. It needs `cores`.
+- `boards` -- list of board names, optional. Default: every board that has
+  the devices the process needs. The boards the process runs on, each the
+  `name` of a `board.toml` under `hal/`. The builder refuses a name no board
+  has, and an image for another board that places the process, naming the
+  process and the board.
 - `fragments` -- table, optional. Linker-script lines for the Xtensa process
   script. See `[fragments]`.
 
@@ -454,7 +459,8 @@ package is a hand-written root, whose processes give only `name` and
   and a `spawner` that names no process of the image is refused. An image's
   `[system] rights` cannot name them.
 - `arena` -- size, optional, stock root only. The built-in heap of each
-  process whose declaration states no `arena`. Set it when most of the
+  process whose declaration states no `arena`, and of each program of the
+  archive, which has none. Set it when most of the
   image's processes need more than 4 KiB.
 - `heap-ram` -- string, optional, stock root only. The name of the board's
   RAM range every heap's pool lies in, for a heap with no range of its own

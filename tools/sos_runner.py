@@ -26572,6 +26572,126 @@ def _imagefs_mutants(cases):
 TEST_CASES += _imagefs_mutants(TEST_CASES)
 
 
+def _procd_scenarios():
+    """The cases of the `procd_spawn` image that hold what its raw client and
+    its driver (`tests/procd-parent`, one scenario at a time as a program of
+    its own) print. Each runs the whole image and holds the lines of its own
+    scenario, in order; a line the client or a program reports as FAILED is
+    absent from the passing run.
+
+    - `procd_wait`: `Wait` answers the child's pid and status, then ECHILD.
+    - `procd_zombie`: an ended child stays until it is reaped.
+    - `procd_kill`: SIGKILL, a signal the child reads, and the refusals.
+    - `procd_held`: a `Wait` posted before the child ends is answered by it.
+    - `procd_faults`: a read outside the memory, and a bad buffer, are SIGSEGV.
+    - `procd_nospawn`: a process started without the spawn right gets EPERM.
+    - `procd_limit`: spawns end at `PROCS_MAX` with EAGAIN, zombies counted.
+    - `procd_killed_mid_spawn`: a parent killed with a spawn half built
+      leaves no half-built spawn, handle or record.
+    - `procd_unmapped`: a parent whose lent piece is unmapped before the
+      `SpawnArgs` is ended by the kernel and leaves nothing either.
+    - `procd_block_big`: a block of three pieces reaches the child whole.
+    - `procd_misuse`: each way a spawn goes wrong on a connection no process
+      owns.
+    - `procd_spawn_nomap`: an image that lacks `Map` is `EINVAL`.
+    """
+    fd = "SOS procdclient: fd1: "
+    client = "SOS procdclient: "
+
+    def case(name, lines):
+        return {
+            "name": name,
+            "arches": ["arm64"],
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {"arm64": "procd_spawn_arm64.toml"},
+            "expect_out": ["{banner}"] + lines + ["root: client ended status=65536"],
+            "expect_absent": ["FAILED"],
+            "expect_tail": "root: client ended status=65536",
+            "expect_clean_exit": True,
+        }
+
+    return [
+        case("procd_wait", [
+            fd + "driver: scenario wait",
+            fd + "parent: Wait answers the child's pid and its exit status",
+            fd + "parent: a second Wait is ECHILD",
+            fd + "parent: WNOHANG with no child is ECHILD",
+            fd + "parent: Wait on a pid that is no child is ECHILD",
+            fd + "driver: wait ended with status 0"]),
+        case("procd_zombie", [
+            fd + "driver: scenario zombie",
+            fd + "parent: a child that has ended is there until it is reaped",
+            fd + "parent: a SIGKILL to it is answered Ok",
+            fd + "parent: Wait reaps it with the status it exited with",
+            fd + "parent: after the reap the pid is gone",
+            fd + "parent: a reaped child is not waited twice",
+            fd + "driver: zombie ended with status 0"]),
+        case("procd_kill", [
+            fd + "driver: scenario kill",
+            fd + "parent: WNOHANG with a child still running answers pid 0",
+            fd + "parent: a signal to a pid there is not is ESRCH",
+            fd + "parent: a signal past 64 is EINVAL",
+            fd + "parent: SIGSTOP is EINVAL",
+            fd + "parent: SIGKILL is answered Ok",
+            fd + "parent: Wait reads the SIGKILL as signal 9",
+            fd + "parent: SIGTERM is answered Ok",
+            fd + "child: signal 15 from its parent",
+            fd + "parent: the child read the signal and exited with its number",
+            fd + "driver: kill ended with status 0"]),
+        case("procd_held", [
+            fd + "driver: scenario held",
+            fd + "parent: a Wait held when the child ends is answered by its end",
+            fd + "driver: held ended with status 0"]),
+        case("procd_faults", [
+            fd + "driver: scenario faults",
+            fd + "parent: a read outside the process's memory is read as SIGSEGV",
+            fd + "parent: a bad buffer is read as SIGSEGV",
+            fd + "driver: faults ended with status 0"]),
+        case("procd_nospawn", [
+            fd + "driver: scenario nospawn",
+            fd + "parent: a spawn without the spawn right is EPERM",
+            fd + "parent: Wait still answers without it",
+            fd + "driver: nospawn ended with status 0"]),
+        case("procd_limit", [
+            fd + "driver: scenario limit",
+            fd + "parent: spawns end at the process cap with EAGAIN after 62",
+            fd + "parent: every child is reaped",
+            fd + "parent: a spawn after the reaps is answered Ok",
+            fd + "driver: limit ended with status 0"]),
+        case("procd_killed_mid_spawn", [
+            fd + "driver: scenario stalled",
+            fd + "parent: begun",
+            "SOS procd: ended status=9 spawns=0 handles=0 records=0",
+            fd + "driver: stalled ended with status 9"]),
+        case("procd_unmapped", [
+            fd + "driver: scenario unmapped",
+            fd + "parent: the next piece is lent from memory it has unmapped",
+            "SOS procd: ended status=11 spawns=0 handles=0 records=0",
+            fd + "driver: unmapped ended with status 11"]),
+        case("procd_block_big", [
+            client + "a block of three pieces is spawned",
+            fd + "child: bigarg len=20000 last=122"]),
+        case("procd_misuse", [
+            client + "misuse: SpawnArgs with no spawn begun is EINVAL",
+            client + "misuse: SpawnGo with no spawn begun is EINVAL",
+            client + "misuse: SpawnFds with no spawn begun is EINVAL",
+            client + "misuse: SpawnGo before the block is whole is EINVAL",
+            client + "misuse: SpawnArgs at the wrong offset is EINVAL",
+            client + "misuse: a SpawnBegin over a half-built spawn is EINVAL",
+            client + "misuse: more fds than a child has room for is EBADF",
+            client + "misuse: a block over BLOCK_MAX is E2BIG",
+            client + "misuse: a flag there is not is EINVAL",
+            client + "misuse: an exec from a connection no process owns is EINVAL",
+            client + "misuse: Wait on a connection no process owns is ECHILD",
+            client + "misuse: a signal to a pid there is not is ESRCH"]),
+        case("procd_spawn_nomap", [
+            client + "a SpawnBegin whose image lacks Map is EINVAL"]),
+    ]
+
+
+TEST_CASES += _procd_scenarios()
+
+
 def _procd_mutants(cases):
     """`procd_spawn`'s checks, each held to a package with one slip (a
     `("package", ...)` row of `mutate`), red when the case sees it:
@@ -26604,6 +26724,114 @@ def _procd_mutants(cases):
              mutate=[("package", "drivers/procserve", "src/core.saw",
                       "handles.len() != BEGIN_HANDLES || not handles[0].is_image() || not handles[1].is_inlet()",
                       "handles.len() != BEGIN_HANDLES || not handles[1].is_inlet()")]),
+        dict(by["procd_wait"], name="procd_wait_mutant_status", expect_red=True,
+             red_by=["Wait answers the child's pid and its exit status"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "return Reply.waited(self.procs[found].pid, self.procs[found].status)",
+                      "return Reply.waited(self.procs[found].pid, 0)")]),
+        dict(by["procd_zombie"], name="procd_zombie_mutant_reap", expect_red=True,
+             red_by=["after the reap the pid is gone"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "            self.procs[found].live = false\n            return Reply.waited(",
+                      "            self.procs[found].live = true\n            return Reply.waited(")]),
+        dict(by["procd_kill"], name="procd_kill_mutant_sigkill", expect_red=True,
+             red_by=["Wait reads the SIGKILL as signal 9"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "let _ = self.kids[idx].process!.kill(signal as UInt)",
+                      "let _ = self.kids[idx].process!.kill((signal + 1) as UInt)")]),
+        dict(by["procd_kill"], name="procd_kill_mutant_signal", expect_red=True,
+             red_by=["child: signal 15 from its parent"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "SignalMessage.Signal(signal, sender).encode",
+                      "SignalMessage.Signal(signal + 1, sender).encode")]),
+        dict(by["procd_kill"], name="procd_kill_mutant_sender", expect_red=True,
+             red_by=["child: signal 15 from its parent"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "SignalMessage.Signal(signal, sender).encode",
+                      "SignalMessage.Signal(signal, 0).encode")]),
+        dict(by["procd_held"], name="procd_held_mutant_answer", expect_red=True,
+             red_by=["a Wait held when the child ends is answered by its end"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "case Some(reply) -> try! self.answers.push(Delivery(ticket: w.ticket, reply: reply)),",
+                      "case Some(_) -> try! self.answers.push(Delivery(ticket: w.ticket, reply: Reply.refused(Errno.EINTR))),")]),
+        dict(by["procd_faults"], name="procd_faults_mutant_fault", expect_red=True,
+             red_by=["a bad buffer is read as SIGSEGV"],
+             mutate=[("package", "drivers/procserve", "src/death.saw",
+                      "case Fault -> return status_signaled(SIGSEGV as UInt32),",
+                      "case Fault -> return status_signaled(SIGABRT as UInt32),")]),
+        dict(by["procd_faults"], name="procd_faults_mutant_trap", expect_red=True,
+             red_by=["a read outside the process's memory is read as SIGSEGV"],
+             mutate=[("package", "drivers/procserve", "src/death.saw",
+                      "                return status_signaled(SIGSEGV as UInt32)\n            },\n            case Fault",
+                      "                return status_signaled(SIGBUS as UInt32)\n            },\n            case Fault")]),
+        dict(by["procd_nospawn"], name="procd_nospawn_mutant_right", expect_red=True,
+             red_by=["a spawn without the spawn right is EPERM"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "return idx >= 0 && self.procs[idx].may_spawn",
+                      "return idx >= 0")]),
+        dict(by["procd_limit"], name="procd_limit_mutant_cap", expect_red=True,
+             red_by=["spawns end at the process cap with EAGAIN after 62"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "if self.procs_counted() >= PROCS_MAX {",
+                      "if self.procs_counted() >= PROCS_MAX + 1 {")]),
+        dict(by["procd_killed_mid_spawn"], name="procd_killed_mid_spawn_mutant_abandon",
+             expect_red=True,
+             red_by=["SOS procd: ended status=9 spawns=0 handles=0 records=0"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "        let was_open = self.conns[c].open\n        self.abandon(c)\n",
+                      "        let was_open = self.conns[c].open\n")]),
+        dict(by["procd_killed_mid_spawn"], name="procd_killed_mid_spawn_mutant_record",
+             expect_red=True,
+             red_by=["SOS procd: ended status=9 spawns=0 handles=0 records=0"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "        let _ = self.records[record].memory.take()\n    }",
+                      "        let _ = self.records.len()\n    }")]),
+        dict(by["procd_killed_mid_spawn"], name="procd_killed_mid_spawn_mutant_handles",
+             expect_red=True,
+             red_by=["SOS procd: ended status=9 spawns=0 handles=0 records=0"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "        let _ = self.slots[handle.id].inlet.take()\n    }",
+                      "        let _ = self.slots.len()\n    }")]),
+        dict(by["procd_unmapped"], name="procd_unmapped_mutant_abandon", expect_red=True,
+             red_by=["SOS procd: ended status=11 spawns=0 handles=0 records=0"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "        let was_open = self.conns[c].open\n        self.abandon(c)\n",
+                      "        let was_open = self.conns[c].open\n")]),
+        dict(by["procd_block_big"], name="procd_block_big_mutant_taken", expect_red=True,
+             red_by=["a block of three pieces is spawned"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "self.spawns[c].taken = s + piece\n",
+                      "self.spawns[c].taken = s + piece + 1\n")]),
+        dict(by["procd_block_big"], name="procd_block_big_mutant_second", expect_red=True,
+             red_by=["a block of three pieces is spawned"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "record, at + areas.len0, areas.len1)",
+                      "record, at, areas.len1)")]),
+        dict(by["procd_misuse"], name="procd_misuse_mutant_args", expect_red=True,
+             red_by=["misuse: SpawnArgs with no spawn begun is EINVAL"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "areas: &Areas) -> Served {\n        if not self.spawns[c].active { return refuse(Errno.EINVAL) }\n        let s = self.spawns[c].taken",
+                      "areas: &Areas) -> Served {\n        if not self.spawns[c].active { return refuse_ok() }\n        let s = self.spawns[c].taken")]),
+        dict(by["procd_misuse"], name="procd_misuse_mutant_go", expect_red=True,
+             red_by=["misuse: a block of three pieces is begun again"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "        if self.spawns[c].taken < length {\n            self.abandon(c)\n            return refuse(Errno.EINVAL)\n        }\n        let info",
+                      "        if self.spawns[c].taken < length {\n            return refuse(Errno.EINVAL)\n        }\n        let info")]),
+        dict(by["procd_misuse"], name="procd_misuse_mutant_block_max", expect_red=True,
+             red_by=["misuse: a block over BLOCK_MAX is E2BIG"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "if b.arg_bytes > ARG_MAX || b.length > BLOCK_MAX {",
+                      "if b.arg_bytes > ARG_MAX {")]),
+        dict(by["procd_misuse"], name="procd_misuse_mutant_fd_room", expect_red=True,
+             red_by=["misuse: more fds than a child has room for is EBADF"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "if b.fd_count > FD_ROOM {",
+                      "if b.fd_count > FD_ROOM + 1000 {")]),
+        dict(by["procd_spawn_nomap"], name="procd_spawn_nomap_mutant_map", expect_red=True,
+             red_by=["a SpawnBegin whose image lacks Map is EINVAL"],
+             mutate=[("package", "drivers/procserve", "src/host.saw",
+                      "self.kind == HandleKind.Memory && self.map && self.transfer",
+                      "self.kind == HandleKind.Memory && self.transfer")]),
         dict(by["procd_spawn_eacces"], name="procd_spawn_eacces_mutant_exec",
              expect_red=True,
              red_by=["Image on a description opened read-only is EACCES"],
@@ -30287,6 +30515,24 @@ HOSTED_MUTANTS = [
          new='    if false {',
          test='board_check',
          why="procd's stack length is not held to the HAL's ROOT_STACK_LEN"),
+    dict(name='boards-unknown-name-unchecked', package=SOSIMAGE_DIR,
+         file='src/declaration.saw',
+         old='            if not known {\n                return refused(self.file, self.boards_at,',
+         new='            if false {\n                return refused(self.file, self.boards_at,',
+         test='tree_descriptions',
+         why="a `boards` entry that names no board of the tree is read clean"),
+    dict(name='boards-foreign-image-unchecked', package=SOSIMAGE_DIR,
+         file='src/product.saw',
+         old='        if not d.runs_on_board(board) {',
+         new='        if false {',
+         test='tree_descriptions',
+         why="an image places a process on a board its `boards` does not name"),
+    dict(name='boards-empty-unchecked', package=SOSIMAGE_DIR,
+         file='src/declaration.saw',
+         old='if root.contains("boards") && boards.len() == 0 {',
+         new='if false {',
+         test='process_declaration',
+         why="an empty `boards` is read as every board"),
     dict(name='spawner-right-granted-to-all', package=SOSIMAGE_DIR,
          file='src/plan.saw',
          old='let create_ok = not holds(&spawner, right) || is_spawner',

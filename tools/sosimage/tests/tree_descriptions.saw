@@ -92,7 +92,7 @@ func fixture_with(dir: String, decl: Vector<String>, spi: Vector<String>) {
     try! write_lines("{dir}/drivers/e/process.toml", &spi)
     try! write_lines("{dir}/drivers/d/Saw.toml", &manifest("d"))
     try! write_lines("{dir}/drivers/e/Saw.toml", &manifest("e"))
-    let images: Vector<String> = ["i.toml", "o.toml", "u.toml", "h.toml"]
+    let images: Vector<String> = ["i.toml", "o.toml", "u.toml", "h.toml", "x.toml"]
     var i = 0
     while i < images.len() {
         let path = Path(s: "{dir}/tests/images/{images.get(i) ?? ""}")
@@ -120,6 +120,20 @@ func driver(kind_type: String, inputs: String) -> Vector<String> {
      "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
      "[[boot]]", "name = \"uart\"", "kind = \"window\"", "type = \"{kind_type}\"", "tag = 2",
      "[build]", "inputs = [{inputs}]"]
+}
+
+/// `decl` with a top-level `boards` of `list`.
+func with_boards(decl: Vector<String>, list: String) -> Vector<String> {
+    var out = Vector<String>()
+    var i = 0
+    while i < decl.len() {
+        try! out.push(decl.get(i) ?? "")
+        i = i + 1
+        if i == 2 {
+            try! out.push("boards = [{list}]")
+        }
+    }
+    move out
 }
 
 /// The manifest of a fixture package named `name`, which depends on nothing.
@@ -338,6 +352,35 @@ func main() {
         expect(spawn_refused, "{dir}/drivers/d/process.toml: line 3, column 3: the process d's `system` record names `{right}`, which the stock root gives only to the image's spawner, and the image h has a hand-written root, which names no spawner")
         remove_if("{dir}/tests/images/h.toml")
     }
+
+    // A declaration may name the boards it runs on: it runs on those alone, a
+    // name no board has is refused, and an image that places it on another
+    // board is refused naming the process and the board.
+    fixture(dir, with_boards(driver("uart", "\"pins\""), "\"b\""))
+    let named_boards = match read_tree(dir) {
+        case Ok(t) -> move t,
+        case Err(e) -> panic("{e.message}")
+    }
+    let named_lines = runs_on(&named_boards)
+    assert(has_line(&named_lines, "{dir}/drivers/d/process.toml runs on b"), "boards names b")
+    fixture(dir, with_boards(driver("uart", "\"pins\""), "\"nowhere\""))
+    expect(tree_refusal(dir), "{dir}/drivers/d/process.toml: line 3, column 1: `boards` names nowhere, and no board.toml under hal/ has that name; the boards are b, c")
+    fixture(dir, with_boards(driver("uart", "\"pins\""), ""))
+    expect(tree_refusal(dir), "{dir}/drivers/d/process.toml: line 3, column 1: `boards` is empty: it names the boards the process runs on, or is absent for every board")
+    fixture(dir, with_boards(driver("uart", "\"pins\""), "\"b\""))
+    let on_c: Vector<String> = [
+        "format = 1",
+        "[image]", "name = \"x\"", "board = \"c\"", "tick = false",
+        "[root]", "package = \"stock\"",
+        "[[process]]", "name = \"d\"", "package = \"sawos:drivers/d\""]
+    try! write_lines("{dir}/tests/images/x.toml", &on_c)
+    let board_c = try! Board.parse(try! read_text("{dir}/hal/c/board.toml"), "c.toml")
+    let foreign = match check_images(dir, &board_c, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(foreign, "{dir}/drivers/d/process.toml: line 3, column 1: the process d runs on b alone, and the image x is for the board c")
+    remove_if("{dir}/tests/images/x.toml")
 
     // One board against its kernel's numbers: a declaration that runs on it
     // is held to them, one that runs elsewhere is not, and every image for
