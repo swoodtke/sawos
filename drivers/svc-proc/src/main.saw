@@ -15,6 +15,18 @@
 // off again. A process's Process handle is attached under `KEY_PROC + kpid`
 // before the process starts, so no death is missed.
 //
+// # When a bound is met
+//
+// Every table and row `procd` fills is a sum of bounds its clients cannot pass
+// (`procproto`'s caps; the declaration says each row's terms), so a wait, a
+// take or an `Add` that answers `QuotaExceeded` or `NoResource` means a bound
+// is not held, and nothing `procd` could free would help: a message left staged
+// by a full handle table is waited for again at once. `procd` stops, printing
+// the call, its answer and what it holds. An `Add` that finds the machine's
+// slab out (`NoResource`) is the one answer a client can be given: the
+// create it was part of is undone and answers `EAGAIN`, and a held `Wait`
+// whose claim could not be watched is answered `EINTR`.
+//
 // # The first programs
 //
 // A thread of its own launches each program of `firstprograms` as a client of
@@ -246,6 +258,11 @@ struct KernelHost {
     /// The nanoseconds from the monotonic clock to the realtime one, read
     /// from the RTC once, at the start.
     offset: Int64,
+    /// The kernel calls that answered `QuotaExceeded` or `NoResource` to a
+    /// bound the budget holds, with their answers, in the order they came;
+    /// the loop stops on the first it finds.
+    met_calls: Vector<String>,
+    met_whys: Vector<SosStatus>,
 }
 
 extension KernelHost: NoCopy {}
@@ -256,7 +273,8 @@ extension KernelHost {
                    slots: Vector<Slot>(), requests: Vector<PipeRequest?>(), ops: Vector<ProcOp>(),
                    ticket_conns: Vector<Int>(), watched: Vector<Bool>(),
                    records: Vector<RecordSlot>(), kids: Vector<Kid>(), next_kpid: 1,
-                   outlets: Vector<PipeOutlet?>(), offset: offset)
+                   outlets: Vector<PipeOutlet?>(), offset: offset,
+                   met_calls: Vector<String>(), met_whys: Vector<SosStatus>())
     }
 
     // -- the table of handles -------------------------------------------------
@@ -312,14 +330,33 @@ extension KernelHost {
         self.requests.len() - 1
     }
 
+    /// Records that `call` answered `why`, a fault in the bounds: the loop
+    /// stops at the next delivery.
+    func note(&var self, call: String, why: SosStatus) {
+        try! self.met_calls.push(call)
+        try! self.met_whys.push(why)
+    }
+
+    /// Records `why` when it is the `Attachment` row answering a call the
+    /// budget covers. `NoResource` is the machine's slab, which the caller
+    /// answers as it can.
+    func note_quota(&var self, call: String, why: SosStatus) {
+        if why == SosStatus.QuotaExceeded { self.note(call, why) }
+    }
+
     /// Watches the claim of a request that is held, so that a client that
-    /// lets it go is known at once. False when the Waiter would not take it.
+    /// lets it go is known at once. False when the Waiter would not take it:
+    /// the slab's `NoResource` ends the wait, and the row's `QuotaExceeded`
+    /// is a fault in the bounds.
     func watch_claim(&var self, ticket: Int) -> Bool {
         if ticket < 0 || ticket >= self.requests.len() || self.requests[ticket].is_none() {
             return false
         }
         try self.waiter.add(request: &self.requests[ticket]!, key: KEY_CLAIM + (ticket as UInt),
-                            mode: AttachMode.OneShot) catch { return false }
+                            mode: AttachMode.OneShot) catch {
+            self.note_quota("the Add of a held request's claim", error)
+            return false
+        }
         self.watched[ticket] = true
         true
     }
@@ -571,6 +608,7 @@ extension KernelHost: Host {
         let kpid = self.next_kpid
         try self.waiter.add(process: &child, key: KEY_PROC + (kpid as UInt),
                             mode: AttachMode.OneShot) catch {
+            self.note_quota("the Add of a process's death", error)
             return Errno.EAGAIN
         }
         self.next_kpid = kpid + 1
@@ -594,9 +632,12 @@ extension KernelHost: Host {
         let _ = self.kids[idx].process!.kill(signal as UInt)
     }
 
+    /// Connection `conn` is closed: its serving end goes off the Waiter and
+    /// away. A connection whose create failed before its serving end was
+    /// watched has none, and a key the Waiter does not hold is a fault.
     func conn_closed(&var self, conn: Int) {
-        let _ = self.waiter.remove(KEY_CONN + (conn as UInt))
-        if conn >= 0 && conn < self.outlets.len() {
+        if conn >= 0 && conn < self.outlets.len() && self.outlets[conn].is_some() {
+            let _ = self.waiter.remove(KEY_CONN + (conn as UInt))
             let _ = self.outlets[conn].take()
         }
     }
@@ -701,7 +742,10 @@ extension KernelHost {
     /// under the record's tags. The answer is the inlet of its signal pipe.
     func hand_over(&var self, child: &Process, spec: &ChildSpec) -> Result<PipeInlet, Errno> {
         let (conn_inlet, conn_outlet) = try child.pipe_create() catch { return errno_of(&error) }
-        try self.watch(move conn_outlet, spec.conn) catch { return errno_of(&error) }
+        try self.watch(move conn_outlet, spec.conn) catch {
+            self.note_quota("the Add of a connection's serving end", error)
+            return errno_of(&error)
+        }
         try child.give(inlet: move conn_inlet, tag: TAG_PROC, keep: KEEP_PROC) catch {
             let (why, back) = move error
             let _ = move back
@@ -918,7 +962,11 @@ extension Shell {
                         let (m, r) = move pair
                         self.message(c, move m, move r)
                     },
-                    case Err(_) -> {},
+                    case Err(why) -> {
+                        if temporary(&why) {
+                            self.core.host.note("the take of a connection's message", why)
+                        }
+                    },
                 }
             }
         }
@@ -1325,12 +1373,9 @@ func serve(s: &var Shell, external: Int, launching: Int, pending: &var PipeOutle
     while true {
         let wake = try s.core.host.waiter.wait() catch {
             // A delivery that hands over handles finds the table full, and the
-            // message stays staged: it is waited for again.
-            if temporary(&error) {
-                let me = try sosmain.context().process().thread_self() catch { continue }
-                let _ = me.yield_now()
-                continue
-            }
+            // message stays staged: nothing `procd` can do frees a handle
+            // before it, so a bound the budget counted is not held.
+            if temporary(&error) { return stop(&s, "the Waiter's wait", &error) }
             return failed("wait", &error)
         }
         let key = wake.key
@@ -1351,14 +1396,10 @@ func serve(s: &var Shell, external: Int, launching: Int, pending: &var PipeOutle
                             s.message(conn, move m, move r)
                         },
                         case Err(why) -> {
-                            // A message that hands over handles finds the
-                            // table full and stays staged: it is taken again.
                             if temporary(&why) {
-                                let me = try sosmain.context().process().thread_self() catch { continue }
-                                let _ = me.yield_now()
-                            } else if why == SosStatus.PeerClosed {
-                                gone = true
+                                return stop(&s, "the take of a connection's message", &why)
                             }
+                            if why == SosStatus.PeerClosed { gone = true }
                         },
                     }
                 }
@@ -1376,6 +1417,10 @@ func serve(s: &var Shell, external: Int, launching: Int, pending: &var PipeOutle
                 }
             }
         }
+        if s.core.host.met_calls.len() > 0 {
+            let call = s.core.host.met_calls.get(0) ?? ""
+            return stop(&s, call, &s.core.host.met_whys[0])
+        }
         if launching >= 0 {
             if let status = s.core.ended() { return status as UInt }
         }
@@ -1384,7 +1429,18 @@ func serve(s: &var Shell, external: Int, launching: Int, pending: &var PipeOutle
     EXIT_OK
 }
 
-/// Whether a wait that failed with `why` is to be waited again.
+/// Stops `procd`: a table or a row its budget covers is full, so a bound it
+/// counted is not held. Says which call answered what, and what `procd`
+/// holds.
+func stop(s: &Shell, call: String, why: &SosStatus) -> UInt {
+    let (handles, records) = s.core.host.holds()
+    print("SOS procd: stopped: {} answered {}: it holds {} handles that rode in, {} records and {} processes",
+          call, why, handles, records, s.core.procs_counted())
+    EXIT_FAILED
+}
+
+/// Whether a call that failed with `why` met a bound: the row of its kind, or
+/// the machine's slab.
 func temporary(why: &SosStatus) -> Bool {
     match why {
         case NoResource -> true,

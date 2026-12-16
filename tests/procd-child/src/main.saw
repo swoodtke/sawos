@@ -16,6 +16,19 @@
 //!   - `exec`: begins an exec of `execd` and says so, waits for the fence
 //!     `procd` posts to its signal pipe, lets its parent send it a signal
 //!     (which `procd` holds), and goes on;
+//!   - `nest N`: a member of a chain at depth N, which spawns the next member
+//!     and posts every `Wait` a connection may hold on it, leaves a spawn half
+//!     built with every fd the protocol has room for while N is under
+//!     `SPAWN_PENDING_MAX`, says so, and waits for ever on its signal pipe;
+//!   - `ballast`: makes pipes of its own, stages messages nobody takes, and
+//!     gives each claim to its Waiter, one attachment each, until its pipes
+//!     are full or the machine's slab refuses one; says which, and stays until
+//!     its line is answered, which its parent holds back;
+//!   - `filler`: says it is ready, which its parent answers when it means the
+//!     slab to be taken, then spawns `ballast` programs one at a time until
+//!     one says the machine's slab is full, says so, and stays until that
+//!     line is answered. A process that stays holds its attachments, and ends
+//!     when the line is abandoned, which is when its parent ends;
 //!   - `grand`: spawns `exit 4` through the namespace inlet it was given, with
 //!     its own fd 1, waits for it and says how it ended;
 //!   - `first`: a first program of an image: checks that it is pid 1 with no
@@ -33,8 +46,8 @@
 //! A program given no fd 1 says nothing.
 
 import sos.{AttachMode, BootHandle, BootHandleKind, BootSet, MapAccess, PipeAreas, PipeHandles,
-            PipeInlet, PipeOutlet, PipeReply, SystemRight}
-import procproto.{BlockView, FLAG_EXEC, ProcOp, ProcRequest, RECORD_EXEC, SignalMessage, status_exited,
+            PipeInlet, PipeOutlet, PipeReply, PipeRequest, SosStatus, SystemRight, PIPE_BODY_BYTES}
+import procproto.{BlockView, FD_ROOM, FLAG_EXEC, PROCS_MAX, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcOp, ProcRequest, RECORD_EXEC, SignalMessage, status_exited,
                   TAG_NAMESPACE, TAG_PIPED,
                   TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
 import procdkit
@@ -389,6 +402,173 @@ func mode_grand(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int
     return EXIT_OK
 }
 
+/// `nest`: a member of a chain, each of which spawns the next (its number
+/// the member's depth), posts every `Wait` a connection may hold on it, and
+/// waits for ever; the first `SPAWN_PENDING_MAX` also leave a spawn half built
+/// with every inlet the protocol has room for. The member whose spawn is
+/// refused ends the chain, says so with its depth, and holds nothing.
+@inline(never)
+func mode_nest(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int {
+    guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
+    guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    var next = Vector<String>()
+    try! next.push("/bin/child")
+    try! next.push("nest")
+    var depth = StringBuilder()
+    try! depth.append(facts.number + 1)
+    try! next.push(depth.build())
+    let sibling = try fd!.mint() catch {
+        procdkit.say(&fd, "FAILED: child: a sibling of fd 1 is made")
+        return EXIT_FAILED
+    }
+    var held: PipeInlet? = move sibling
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &next, 0, 0, move held)
+    if errno != 0 {
+        if errno != procdkit.EAGAIN {
+            procdkit.say(&fd, "FAILED: child: the chain ends with EAGAIN")
+            return EXIT_FAILED
+        }
+        procdkit.say(&fd, procdkit.leaf_line(facts.number))
+        return stall_park(&var set)
+    }
+    var claims = Vector<PipeReply>()
+    while claims.len() < WAITS_HELD_MAX {
+        let claim = try procdkit.post_wait(&proc, pid) catch {
+            procdkit.say(&fd, "FAILED: child: a Wait is posted")
+            return EXIT_FAILED
+        }
+        try! claims.push(move claim)
+    }
+    if facts.number < SPAWN_PENDING_MAX {
+        var half = Vector<String>()
+        try! half.push("/bin/child")
+        try! half.push("exit")
+        if procdkit.stall(&ns, &proc, &half, &fd, FD_ROOM) != 0 {
+            procdkit.say(&fd, "FAILED: child: the spawn is left half built")
+            return EXIT_FAILED
+        }
+    }
+    procdkit.say(&fd, "child: nested")
+    // The claims are held until the process ends: a claim let go is a Wait
+    // dropped.
+    let code = stall_park(&var set)
+    let _ = move claims
+    return code
+}
+
+/// `ballast`: the attachments of a child, held until its line is answered.
+@inline(never)
+func mode_ballast(fd: &PipeInlet?) unsafe -> Int {
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        procdkit.say(&fd, "FAILED: child: the Waiter is made")
+        return EXIT_FAILED
+    }
+    var inlets = Vector<PipeInlet>()
+    var outlets = Vector<PipeOutlet>()
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    var held = 0
+    var refused = SosStatus.Ok
+    var made = true
+    while made && refused == SosStatus.Ok {
+        let pair = try sosmain.context().process().pipe_create() catch {
+            made = false
+            continue
+        }
+        let (inlet, outlet) = move pair
+        // Each message stays staged, and its claim is the attachment.
+        while refused == SosStatus.Ok {
+            let claim = try inlet.post(&body, 1) catch { break }
+            try waiter.give(reply: move claim, key: held as UInt) catch {
+                let (why, back) = move error
+                let _ = move back
+                refused = why
+            }
+            held = held + 1
+        }
+        try! inlets.push(move inlet)
+        try! outlets.push(move outlet)
+    }
+    // The filler holds the line back, so this process stays, and its
+    // attachments with it, until the filler ends.
+    if refused == SosStatus.NoResource {
+        procdkit.say(&fd, "child: ballast full")
+    } else {
+        procdkit.say(&fd, "child: ballast held")
+    }
+    let _ = move waiter
+    let _ = move inlets
+    let _ = move outlets
+    return EXIT_OK
+}
+
+/// Spawns a `ballast` with a sibling of `source` as its fd 1: the errno of the
+/// first step to fail.
+@inline(never)
+func spawn_ballast(ns: &PipeInlet, proc: &PipeInlet, source: &PipeInlet) unsafe -> Int {
+    let sibling = try source.mint() catch { return procdkit.NO_ANSWER }
+    var argv = Vector<String>()
+    try! argv.push("/bin/child")
+    try! argv.push("ballast")
+    var given: PipeInlet? = move sibling
+    let (errno, _) = procdkit.spawn(&ns, &proc, &argv, 0, 0, move given)
+    errno
+}
+
+/// The namespace and process inlets of the boot set, taken in a frame of
+/// their own so that their records are not on the stack under the spawns.
+@inline(never)
+func filler_conns(set: &var BootSet) -> (PipeInlet, PipeInlet)? {
+    guard var ns_rec = set.take(TAG_NAMESPACE) else { return None }
+    guard let ns = ns_rec.take_inlet() else { return None }
+    guard var proc_rec = set.take(TAG_PROC) else { return None }
+    guard let proc = proc_rec.take_inlet() else { return None }
+    return (move ns, move proc)
+}
+
+/// `filler`: the machine's attachment slab taken whole, when its parent
+/// answers its first line.
+@inline(never)
+func mode_filler(set: &var BootSet, fd: &PipeInlet?) unsafe -> Int {
+    guard let conns = filler_conns(&var set) else { return EXIT_FAILED }
+    let (ns, proc) = move conns
+    var sink = try procdkit.sink_make() catch {
+        procdkit.say(&fd, "FAILED: child: the sink is made")
+        return EXIT_FAILED
+    }
+    guard var source = sink.inlet.take() else { return EXIT_FAILED }
+    procdkit.say(&fd, "child: ready")
+    // The ballast's lines are held, so that each stays while this does.
+    var held = Vector<PipeRequest?>()
+    var full = false
+    var spawned = 0
+    while not full && spawned < PROCS_MAX {
+        if spawn_ballast(&ns, &proc, &source) != 0 { break }
+        spawned = spawned + 1
+        let (line, request) = procdkit.serve_hold(&sink.waiter)
+        full = line.equals("child: ballast full")
+        try! held.push(move request)
+    }
+    if full {
+        procdkit.say(&fd, "child: filled")
+    } else {
+        procdkit.say(&fd, "FAILED: child: the slab is not full")
+    }
+    let _ = move held
+    return EXIT_OK
+}
+
+/// Waits for ever on the signal pipe, in a frame of its own so that the
+/// record it takes it from is not on the stack under the calls above.
+@inline(never)
+func stall_park(set: &var BootSet) -> Int {
+    guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
+    guard let signals = sig_rec.take_outlet() else { return EXIT_FAILED }
+    let _ = next_signal(move signals, true)
+    return EXIT_FAILED
+}
+
 /// `first`: a first program of the image, which has no fd 1 to say anything
 /// on: its exit status says what it found. 2 when it is not pid 1 with no
 /// parent, 3 when it was not given its two environment strings, 4 when it
@@ -510,6 +690,15 @@ func main() unsafe -> Int {
     }
     if facts.mode.equals("grand") {
         return mode_grand(&facts, &var set, &fd)
+    }
+    if facts.mode.equals("filler") {
+        return mode_filler(&var set, &fd)
+    }
+    if facts.mode.equals("ballast") {
+        return mode_ballast(&fd)
+    }
+    if facts.mode.equals("nest") {
+        return mode_nest(&facts, &var set, &fd)
     }
     if facts.mode.equals("poll") {
         return mode_poll(&var set, &fd)

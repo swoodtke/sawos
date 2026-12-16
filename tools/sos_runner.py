@@ -26603,6 +26603,11 @@ def _procd_scenarios():
     - `procd_misuse`: each way a spawn goes wrong on a connection no process
       owns.
     - `procd_spawn_nomap`: an image that lacks `Map` is `EINVAL`.
+    - `procd_caps`: one client holds every bound `procd` counts at once (a
+      chain of processes, each holding the `Wait`s a connection may on the
+      next, the first of them a spawn half built with every inlet, up to the
+      most the machine can hold alive) with `procd`'s declared rows, and
+      `procd` neither stops nor stops serving.
     """
     fd = "SOS procdclient: fd1: "
     client = "SOS procdclient: "
@@ -26727,6 +26732,15 @@ def _procd_scenarios():
             client + "misuse: a signal to a pid there is not is ESRCH"]),
         case("procd_spawn_nomap", [
             client + "a SpawnBegin whose image lacks Map is EINVAL"]),
+        dict(case("procd_caps", [
+            fd + "driver: scenario caps"] + [
+            fd + "parent: every member of the chain holds Waits and the first ones a spawn half built with every inlet",
+            fd + "parent: spawns end with EAGAIN beside every other bound",
+            fd + "parent: every process of the chain is killed",
+            fd + "parent: the Waits held on the first member are answered by its end",
+            fd + "parent: a spawn after the ends is answered Ok",
+            fd + "driver: caps ended with status 0"]),
+            expect_absent=["FAILED", "stopped"]),
     ]
 
 
@@ -26923,6 +26937,197 @@ def _procd_mutants(cases):
 
 
 TEST_CASES += _procd_mutants(TEST_CASES)
+
+
+def _procd_stops(cases):
+    """`procd` stops when a table or its `Attachment` row fills while serving.
+    A declared row only raises the kernel's floor, and nobody sets a row
+    once a process has started, so each case is `procd_caps` with the row
+    short in `procd`'s declaration and the check of the rows at its start
+    left out, run from the client directly (`caps` as the first program).
+
+    - `procd_stop_handles`: the `Handle` row is short, and the delivery that
+      hands over the inlets of a half-built spawn finds the table full.
+    - `procd_stop_attach`: the `Attachment` row is short, and the `Add` of a
+      process's death answers `QuotaExceeded`.
+    - `procd_stop_handles_mutant_retry`: the wait and the take that find the
+      table full are tried again, as they were, up to a count of retries;
+      the case ends by procd's line `the retry bound is reached`, with no
+      stop line.
+    - `procd_stop_attach_mutant_retry`: the `Add` that finds the row full
+      is answered `EAGAIN` and no more, so the case ends without the stop.
+    - `procd_caps_mutant_handles` and `procd_caps_mutant_attach`: `procd_caps`
+      itself, with the row short, is red by the stop line.
+    - `procd_caps_exact`: `procd_caps` with the `Handle` row at the sum its
+      terms make (a row is a whole number of blocks, so the table is the block
+      above it); the `Attachment` row is that sum already.
+    - `procd_caps_attach_peak`: the `Attachment` row at the most the case
+      holds, which is green; `procd_caps_reach_attach` one below it and
+      `procd_caps_reach_handles` a `Handle` row several blocks below its
+      peak are red, by the case's own lines.
+    - `procd_slab`: an image whose attachment slab is no more than its rows
+      add up to, and children that take all of it. A held `Wait` whose claim
+      the slab will not take is answered `EINTR`, a spawn half built before
+      the slab was full is answered `EAGAIN` at its `SpawnGo`, and `procd`
+      serves on. `procd_slab_mutant_noted` makes `note_quota` record the
+      slab's answer as it does the row's, and is red by the stop line.
+
+    What `procd_caps` drives to its caps, from one client, all at once: a
+    chain of processes each holding `WAITS_HELD_MAX` `Wait`s on the next (a
+    held `Wait` needs a live child, so the last process of a tree holds none,
+    and a chain holds the most the processes allow); `SPAWN_PENDING_MAX`
+    half-built spawns, each of `FD_ROOM` inlets; and the processes the machine
+    has domains for. The terms it cannot drive from a client to their sums:
+
+    - the process count: `PROCS_MAX` counts zombies, but the machine has
+      fewer process domains than that once the image's own processes have
+      theirs, so no chain holds `PROCS_MAX` processes alive and a dead one
+      is a zombie only until its death is read. What `procd` holds per
+      process (its Process handle, its signal inlet, a watch on each) goes
+      when the death is read, so every per-process term is at its worst with
+      the most processes alive, which is the chain; the cap itself is held
+      by `procd_limit`;
+    - a connection's serving end: `procd` holds one in its table for each
+      open connection, the external one and each live process's, so the
+      chain's peak counts one for each process it holds alive; the sum's
+      `1 + PROCS_MAX` is that term at the processes' cap;
+    - the in-flight reserve at its worst: one delivery's handles on top of
+      every other term at its cap, which a client cannot stage: a delivery
+      that carries a half-built spawn's inlets is counted by that term, and
+      the create of a process by the per-process terms.
+
+    A row at exactly its sum (`procd_caps_exact`) holds that the sum is
+    enough for what the case drives; the rows it is below at their peak
+    (`procd_caps_reach_*`) hold that the case does drive what it says.
+    """
+    by = {c["name"]: c for c in cases}
+    caps = by["procd_caps"]
+    pkg = "drivers/svc-proc"
+    main = "src/main.saw"
+    client = "tests/procd-client"
+    unchecked = ("package", pkg, main, "    if not rows_hold() { return EXIT_FAILED }\n", "")
+    handles = [("package", pkg, "process.toml", "handles = 1600", "handles = 400"), unchecked]
+    attach = [("package", pkg, "process.toml", "attachments = 460", "attachments = 140"), unchecked]
+    direct = [
+        ("package", client, main, '    try! argv.push("driver")\n',
+         '    try! argv.push("caps")\n')]
+    stopped = "SOS procd: stopped: "
+    fd = "SOS procdclient: fd1: "
+    full = "no room for what was asked"
+
+    def stop(name, rows, line):
+        return dict(caps, name=name, mutate=rows + direct,
+                    expect_out=["{banner}", stopped + line, "root: procd ended status=65537"],
+                    expect_absent=["the bound is reached"],
+                    expect_tail="root: client ended status=65536",
+                    expect_clean_exit=True)
+
+    # The retry as it was, with a bound that counts retries: a table that
+    # stays full is waited for `RETRY_MAX` times, and then the line says so.
+    retry_decl = (
+        "package", pkg, main, "static EXIT_FAILED: UInt = 1\n",
+        "static EXIT_FAILED: UInt = 1\n"
+        "static RETRIES: Atomic<Int>\n"
+        "static RETRY_MAX: Int = 100000\n")
+    take_again = (
+        "package", pkg, main,
+        "                            if temporary(&why) {\n"
+        "                                return stop(&s, \"the take of a connection's message\", &why)\n"
+        "                            }\n",
+        "                            if temporary(&why) {\n"
+        "                                RETRIES.store(RETRIES.load() + 1)\n"
+        "                                if RETRIES.load() > RETRY_MAX {\n"
+        "                                    print(\"SOS procd: the retry bound is reached\")\n"
+        "                                    return EXIT_FAILED\n"
+        "                                }\n"
+        "                                let me = try sosmain.context().process().thread_self() catch { continue }\n"
+        "                                let _ = me.yield_now()\n"
+        "                            }\n")
+    wait_again = [retry_decl, take_again,
+        ("package", pkg, main,
+         "            if temporary(&error) { return stop(&s, \"the Waiter's wait\", &error) }\n",
+         "            if temporary(&error) {\n"
+         "                RETRIES.store(RETRIES.load() + 1)\n"
+         "                if RETRIES.load() > RETRY_MAX {\n"
+         "                    print(\"SOS procd: the retry bound is reached\")\n"
+         "                    return EXIT_FAILED\n"
+         "                }\n"
+         "                let me = try sosmain.context().process().thread_self() catch { continue }\n"
+         "                let _ = me.yield_now()\n"
+         "                continue\n"
+         "            }\n")]
+    no_stop = [
+        ("package", pkg, main,
+         "        if s.core.host.met_calls.len() > 0 {\n"
+         "            let call = s.core.host.met_calls.get(0) ?? \"\"\n"
+         "            return stop(&s, call, &s.core.host.met_whys[0])\n"
+         "        }\n", "")]
+    handles_stop = stop("procd_stop_handles", handles,
+                        "the take of a connection's message answered " + full)
+    attach_stop = stop("procd_stop_attach", attach,
+                       "the Add of a held request's claim answered this process is at its quota")
+    # The rows at exactly the sums their terms make (`ROW_HANDLES`,
+    # `ROW_ATTACHMENTS`; the declaration's `attachments` is that sum already).
+    exact = [("package", pkg, "process.toml", "handles = 1600", "handles = 1521"), unchecked]
+    # `procd_caps` holds the `Attachment` row to its last attachment and the
+    # `Handle` row to within a block of it, so a row at its peak is green and
+    # one below is red. A `Handle` row is a whole number of blocks and an
+    # `Attachment` row counts one by one.
+    reach_attach_ok = [
+        ("package", pkg, "process.toml", "attachments = 460", "attachments = 341"), unchecked]
+    reach_handles = [("package", pkg, "process.toml", "handles = 1600", "handles = 1344"), unchecked]
+    reach_attach = [("package", pkg, "process.toml", "attachments = 460", "attachments = 340"), unchecked]
+    # A client in the image whose attachment slab is no more than its rows add
+    # up to, running `slab` as its first program.
+    slab = dict(caps, name="procd_slab", image_file={"arm64": "procd_slab_arm64.toml"},
+                mutate=[("package", client, main, '    try! argv.push("driver")\n',
+                         '    try! argv.push("slab")\n')],
+                expect_out=["{banner}",
+                            fd + "parent: the filler is ready",
+                            fd + "parent: ballast has taken the machine's attachment slab",
+                            fd + "parent: a held Wait whose claim the slab will not take is answered EINTR",
+                            fd + "parent: the filler and its ballast are killed",
+                            fd + "parent: every process of the group is read ended",
+                            fd + "parent: the filler is ready",
+                            fd + "parent: a spawn is left half built",
+                            fd + "parent: ballast has taken the machine's attachment slab",
+                            fd + "parent: a spawn the slab will not take is answered EAGAIN",
+                            fd + "parent: the filler and its ballast are killed",
+                            fd + "parent: every process of the group is read ended",
+                            fd + "parent: a spawn after the slab is free again is answered Ok",
+                            "root: client ended status=65536"])
+    # `note_quota` answers the slab's `NoResource` as it does the row's
+    # `QuotaExceeded`: procd stops.
+    slab_noted = ("package", pkg, main,
+                  "        if why == SosStatus.QuotaExceeded { self.note(call, why) }\n",
+                  "        self.note(call, why)\n")
+    return [
+        handles_stop, attach_stop,
+        dict(caps, name="procd_caps_exact", mutate=exact),
+        slab,
+        dict(slab, name="procd_slab_mutant_noted", expect_red=True,
+             red_by=[stopped + "the Add of a held request's claim"],
+             mutate=slab["mutate"] + [slab_noted]),
+        dict(handles_stop, name="procd_stop_handles_mutant_retry", expect_red=True,
+             red_by=["SOS procd: the retry bound is reached"],
+             mutate=handles_stop["mutate"] + wait_again + no_stop),
+        dict(attach_stop, name="procd_stop_attach_mutant_retry", expect_red=True,
+             red_by=[stopped + "the Add of a held request's claim"],
+             mutate=attach_stop["mutate"] + no_stop),
+        dict(caps, name="procd_caps_mutant_handles", expect_red=True,
+             red_by=[stopped + "the take of a connection's message"], mutate=handles + direct),
+        dict(caps, name="procd_caps_mutant_attach", expect_red=True,
+             red_by=[stopped + "the Add of a held request's claim"], mutate=attach + direct),
+        dict(caps, name="procd_caps_attach_peak", mutate=reach_attach_ok),
+        dict(caps, name="procd_caps_reach_handles", expect_red=True,
+             red_by=["parent: spawns end with EAGAIN beside every other bound"],
+             mutate=reach_handles),
+        dict(caps, name="procd_caps_reach_attach", expect_red=True,
+             red_by=["parent: every member of the chain holds Waits"], mutate=reach_attach),
+    ]
+
+
+TEST_CASES += _procd_stops(TEST_CASES)
 
 
 def _procd_budget():

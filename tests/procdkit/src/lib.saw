@@ -10,7 +10,7 @@ import sos.{AttachMode, Memory, PipeAreas, PipeHandles, PipeInlet, PipeMsg, Pipe
 import nsproto
 import nsproto.{Frame, MAX_INLINE_DATA, NsErr, Reply, Request}
 import procproto
-import procproto.{AREA_LEN_MAX, BlockBuilder, FdKind, ProcBody, ProcOp, ProcRequest,
+import procproto.{AREA_LEN_MAX, BlockBuilder, FDS_PER_MESSAGE, FdKind, ProcBody, ProcOp, ProcRequest,
                   RECORD_HEADER_BYTES, RecordView, piece_len}
 import sosmain
 
@@ -245,6 +245,69 @@ public func send_block(proc: &PipeInlet, handles: &var PipeHandles, flags: UInt3
     0
 }
 
+/// The block `argv` makes with `count` fd records, numbered from 0, written
+/// at the front of `BLOCK`.
+func build_fds(argv: &Vector<String>, count: Int) unsafe -> Result<BlockBuilder, SosStatus> {
+    var block = try BlockBuilder("/") catch { return SosStatus.NoResource }
+    var i = 0
+    while i < argv.len() {
+        try block.arg(argv.get(i) ?? "") catch { return SosStatus.NoResource }
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        try block.fd(i, FdKind.CharDevice, "") catch { return SosStatus.NoResource }
+        i = i + 1
+    }
+    let len = block.len()
+    try block.write_into(&var BLOCK[0..len]) catch { return SosStatus.NoResource }
+    return move block
+}
+
+/// A spawn of `argv` left half-built with `count` fds, each a sibling of
+/// `source`: the errno of the first step to fail, `NO_ANSWER` for one this
+/// side could not make.
+public func stall(ns: &PipeInlet, proc: &PipeInlet, argv: &Vector<String>, source: &PipeInlet?,
+                  count: Int) unsafe -> Int {
+    let begun = stall_begin(&ns, &proc, &argv, count)
+    if begun != 0 { return begun }
+    stall_fds(&proc, &source, count)
+}
+
+/// The `SpawnBegin` and `SpawnArgs` of a spawn with `count` fds. Apart from
+/// `stall_fds` so that the two's frames are never on the stack together.
+@inline(never)
+func stall_begin(ns: &PipeInlet, proc: &PipeInlet, argv: &Vector<String>,
+                 count: Int) unsafe -> Int {
+    var handles = PipeHandles.none()
+    if not image_handles(&ns, argv.get(0) ?? "", &var handles) { return NO_ANSWER }
+    let block = try build_fds(&argv, count) catch { return NO_ANSWER }
+    send_block(&proc, &var handles, 0, block.len(), block.arg_bytes(), block.fds_written(), 0)
+}
+
+/// The `SpawnFds` messages of the `count` fds, each a sibling of `source`.
+@inline(never)
+func stall_fds(proc: &PipeInlet, source: &PipeInlet?, count: Int) -> Int {
+    var sent = 0
+    while sent < count {
+        var batch = PipeHandles.none()
+        var numbers = [0, 0, 0, 0]
+        var n = 0
+        while n < FDS_PER_MESSAGE && sent + n < count {
+            let sibling = try source!.mint() catch { return NO_ANSWER }
+            batch.put(n, move sibling)
+            numbers[n] = sent + n
+            n = n + 1
+        }
+        let areas = PipeAreas.none()
+        let r = call(&proc, &ProcRequest.SpawnFds(n, numbers), &var batch, &areas)
+        let errno = answered(&r, ProcOp.SpawnFds).0
+        if errno != 0 { return errno }
+        sent = sent + n
+    }
+    0
+}
+
 /// `SpawnFds` carrying `inlet` as fd 1: the errno.
 public func spawn_fd(proc: &PipeInlet, inlet: PipeInlet) -> Int {
     var handles = PipeHandles.none()
@@ -417,6 +480,144 @@ func serve_with(waiter: &Waiter, who: String, until: String, up: &PipeInlet?) ->
 public func serve_sink(waiter: &Waiter, who: String, until: String) -> Bool {
     let none: PipeInlet? = None
     serve_with(&waiter, who, until, &none)
+}
+
+/// What the end of a chain says: its depth, after this text.
+func leaf_text() -> String {
+    "child: leaf "
+}
+
+/// The line the member at `depth` says when its spawn is refused.
+public func leaf_line(depth: Int) -> String {
+    var line = StringBuilder()
+    try! line.append(leaf_text())
+    try! line.append(depth)
+    line.build()
+}
+
+/// The depth a line says it is the end of the chain at, or -1 when it is not
+/// that line.
+func leaf_depth(line: String) -> Int {
+    let text = leaf_text()
+    let head = text.len()
+    if line.len() <= head { return -1 }
+    var i = 0
+    while i < head {
+        if line.byte_at(i) != text.byte_at(i) { return -1 }
+        i = i + 1
+    }
+    var depth = 0
+    while i < line.len() {
+        let c = line.byte_at(i)
+        if c < 0x30 || c > 0x39 { return -1 }
+        depth = depth * 10 + ((c - 0x30) as Int)
+        i = i + 1
+    }
+    depth
+}
+
+/// The lines of a chain's sink, one from each member: serves until the
+/// member at the end of the chain has said its depth and every member above
+/// it has spoken. The answer is how many members there are, 0 when the
+/// sink's last client went first. A line of a member that failed is said on
+/// `up`.
+public func serve_chain(waiter: &Waiter, up: &PipeInlet?) -> Int {
+    var lines = 0
+    var members = 0
+    while members == 0 || lines < members {
+        let wake = try waiter.wait() catch { return 0 }
+        if kind_gone(&wake) { return 0 }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                let line = sink_write(move m, move r)
+                lines = lines + 1
+                let depth = leaf_depth(line)
+                if depth >= 0 { members = depth + 1 }
+                if line.len() > 0 && line.byte_at(0) == 0x46 { say(&up, line) }
+            },
+            case _ -> {},
+        }
+    }
+    members
+}
+
+/// A line written to fd 1 and the request that answers it, left unanswered;
+/// `None` for a write that was malformed, which is answered at once.
+@inline(never)
+func sink_hold(m: PipeMsg, r: PipeRequest) -> (String, PipeRequest?) {
+    var msg = move m
+    let frame = Frame(len: msg.len, bytes: msg.bytes)
+    let _ = move msg
+    var request = move r
+    let req = try Request.decode(&frame) catch {
+        reply_status(move request, &Reply.status(NsErr.EINVAL))
+        return ("", None)
+    }
+    let n = req.a as Int
+    if req.op != nsproto.NsOp.Write || not req.is_inline() || req.inline_len != n {
+        reply_status(move request, &Reply.status(NsErr.EINVAL))
+        return ("", None)
+    }
+    var line = StringBuilder()
+    var i = 0
+    while i < n {
+        try! line.append(b: Byte(req.inline[i]))
+        i = i + 1
+    }
+    var held: PipeRequest? = move request
+    return (line.build(), move held)
+}
+
+/// The next line of a sink, with the request that is its answer, which the
+/// writer waits for until it is given to `answer_line`; empty and `None` when
+/// the sink's last client is gone first.
+public func serve_hold(waiter: &Waiter) -> (String, PipeRequest?) {
+    while true {
+        let wake = try waiter.wait() catch { return ("", None) }
+        if kind_gone(&wake) { return ("", None) }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                let (line, request) = sink_hold(move m, move r)
+                if request.is_some() { return (line, move request) }
+            },
+            case _ -> {},
+        }
+    }
+    ("", None)
+}
+
+/// Answers the write `serve_hold` held, which is `line`.
+public func answer_line(request: PipeRequest?, line: String) {
+    var held = move request
+    if let r = held.take() {
+        reply_status(move r, &Reply.count(line.len() as UInt64))
+    }
+}
+
+/// The next line of a sink, answered; empty when the sink's last client is
+/// gone first.
+public func serve_one(waiter: &Waiter) -> String {
+    while true {
+        let wake = try waiter.wait() catch { return "" }
+        if kind_gone(&wake) { return "" }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> return sink_write(move m, move r),
+            case _ -> {},
+        }
+    }
+    ""
+}
+
+/// Whether a posted claim has been answered.
+public func answered_yet(claim: &PipeReply) -> Bool {
+    let ready = try claim.ready() catch { return false }
+    ready
 }
 
 /// `serve_with`, saying each line on `up`.

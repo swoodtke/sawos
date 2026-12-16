@@ -26,13 +26,22 @@
 //!   - `fair`: a `Wait` held on a child that is killed is answered while a
 //!     program that began after it asks `procd` questions without pause on
 //!     its own connection;
+//!   - `caps`: every bound `procd` counts at once, from one client: a chain
+//!     of processes, each the parent of the next and each holding
+//!     `WAITS_HELD_MAX` `Wait`s on it, the first `SPAWN_PENDING_MAX` of them
+//!     with a spawn half built with `FD_ROOM` inlets, up to the most the
+//!     machine can hold alive; `procd` serves on, answers the next spawn
+//!     `EAGAIN`, and reads every end when the processes are killed;
+//!   - `slab`: for an image whose attachment slab is the sum of its rows:
+//!     children that hold attachments fill the slab, and a held `Wait` is
+//!     answered `EINTR`, a spawn `EAGAIN`, and `procd` serves on;
 //!   - `fairdriver`: runs `fair` as a program of its own, which is the pid
 //!     the poller watches for;
 //!   - `unmapped`: a piece lent from memory the process has unmapped, which
 //!     the kernel ends it for.
 
-import sos.{MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet, PipeReply, Pool}
-import procproto.{FLAG_NOSPAWN, PROCS_MAX, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
+import sos.{MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet, PipeReply, PipeRequest, Pool}
+import procproto.{FLAG_NOSPAWN, FLAG_SETPGROUP, PROCS_MAX, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
                   TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG, fd_tag, read_record,
                   status_exited, status_signaled}
 import procdkit
@@ -297,6 +306,175 @@ func limit_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
     procdkit.check(&fd, more.0 == 0, "parent: a spawn after the reaps is answered Ok")
 }
 
+/// The members a chain has at least when the machine's process domains are
+/// what end it: the cap less the processes the image and the driver hold.
+static CHAIN_MIN: Int = PROCS_MAX - 16
+
+func caps_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
+    // A chain, each member the parent of the next, every one holding the
+    // `Wait`s a connection may on the next and the first of them a spawn half
+    // built with every inlet, until a spawn is refused. The processes of the
+    // chain are the most there can be alive, and each connection but the last
+    // holds every `Wait` it may.
+    var sink = try procdkit.sink_make() catch {
+        procdkit.check(&fd, false, "parent: the sink is made")
+        return
+    }
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push("nest")
+    try! argv.push("0")
+    // The chain is a group of its own, so that one signal reaches all of it
+    // and neither this process nor its driver.
+    let (errno, head) = procdkit.spawn(&ns, &proc, &argv, FLAG_SETPGROUP, 0, sink.inlet.take())
+    if errno != 0 {
+        procdkit.check(&fd, false, "parent: the chain's first member is spawned")
+        return
+    }
+    var claims = Vector<PipeReply>()
+    while claims.len() < WAITS_HELD_MAX {
+        let claim = try procdkit.post_wait(&proc, head) catch {
+            procdkit.check(&fd, false, "parent: a Wait is posted")
+            return
+        }
+        try! claims.push(move claim)
+    }
+    let members = procdkit.serve_chain(&sink.waiter, &fd)
+    procdkit.check(&fd, members >= CHAIN_MIN,
+                   "parent: every member of the chain holds Waits and the first ones a spawn half built with every inlet")
+    let (more, _, _) = start(&ns, &proc, "hang", "", false)
+    procdkit.check(&fd, more == procdkit.EAGAIN,
+                   "parent: spawns end with EAGAIN beside every other bound")
+    let kerr = procdkit.kill(&proc, -head, SIGKILL)
+    procdkit.check(&fd, kerr == 0,
+                   "parent: every process of the chain is killed")
+    var answered = 0
+    var ended = 0
+    while let claim = claims.pop() {
+        let a = procdkit.resolve_wait(move claim)
+        if a.errno == 0 && a.id == head && a.status == status_signaled(9) { ended = ended + 1 }
+        if a.errno == 0 || a.errno == procdkit.ECHILD { answered = answered + 1 }
+    }
+    procdkit.check(&fd, answered == WAITS_HELD_MAX && ended == 1,
+                   "parent: the Waits held on the first member are answered by its end")
+    // The sink has no client once every member has ended.
+    let _ = procdkit.serve_sink(&sink.waiter, "", "")
+    let after = start(&ns, &proc, "exit", "0", false)
+    procdkit.check(&fd, after.0 == 0, "parent: a spawn after the ends is answered Ok")
+}
+
+/// A filler spawned as the leader of a group of its own, which says it is
+/// ready on `sink` and waits for the answer: its pid, and the line's request.
+@inline(never)
+func start_filler(ns: &PipeInlet, proc: &PipeInlet, sink: &var Sink, fd: &PipeInlet?) unsafe -> (Int, PipeRequest?) {
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push("filler")
+    let (errno, filler) = procdkit.spawn(&ns, &proc, &argv, FLAG_SETPGROUP, 0, sink.inlet.take())
+    if errno != 0 {
+        procdkit.check(&fd, false, "parent: the filler is spawned")
+        return (0, None)
+    }
+    let (line, request) = procdkit.serve_hold(&sink.waiter)
+    procdkit.check(&fd, line.equals("child: ready") && request.is_some(), "parent: the filler is ready")
+    (filler, move request)
+}
+
+/// Lets a filler go and waits for it to say the slab is full. The line is not
+/// answered: the request is the filler's reason to stay, until it is let go.
+@inline(never)
+func fill(sink: &Sink, request: PipeRequest?, fd: &PipeInlet?) -> PipeRequest? {
+    procdkit.answer_line(move request, "child: ready")
+    let (filled, stay) = procdkit.serve_hold(&sink.waiter)
+    procdkit.check(&fd, filled.equals("child: filled"),
+                   "parent: ballast has taken the machine's attachment slab")
+    return move stay
+}
+
+/// Kills the group `filler` leads and waits until `procd` has read every end,
+/// so that the slab is free again.
+@inline(never)
+func empty_slab(proc: &PipeInlet, filler: Int, fd: &PipeInlet?) {
+    procdkit.check(&fd, procdkit.kill(&proc, -filler, SIGKILL) == 0,
+                   "parent: the filler and its ballast are killed")
+    // The filler is reaped, and the ballast its death orphaned is `procd`'s to
+    // reap, which it does as it reads each end, before it serves the next
+    // request: the group is gone from its table once they have all been read.
+    let ended = procdkit.wait(&proc, filler, 0)
+    var asked = 0
+    while procdkit.kill(&proc, -filler, 0) == 0 && asked < SLAB_ASKS_MAX {
+        asked = asked + 1
+    }
+    procdkit.check(&fd, asked < SLAB_ASKS_MAX && ended.errno == 0 && ended.id == filler,
+                   "parent: every process of the group is read ended")
+}
+
+/// `slab`, in an image whose attachment slab is no more than its rows add up
+/// to: a child takes the machine's slab whole, which no row of `procd`'s is.
+/// A held `Wait` whose claim the slab will not take is answered `EINTR`, and
+/// the create of a spawn half built before the slab was full `EAGAIN`.
+func slab_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
+    if slab_wait(&ns, &proc, &fd) {
+        slab_spawn(&ns, &proc, &fd)
+    }
+}
+
+/// The first half of `slab`: false when `procd` is not serving after it.
+@inline(never)
+func slab_wait(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe -> Bool {
+    var first = try procdkit.sink_make() catch {
+        procdkit.check(&fd, false, "parent: the sink is made")
+        return false
+    }
+    let (filler, request) = start_filler(&ns, &proc, &var first, &fd)
+    if filler == 0 { return false }
+    let stay = fill(&first, move request, &fd)
+    // The claim of a held `Wait` is an attachment too. A request on the same
+    // connection is answered after the `Wait`'s answer, so once it is, a
+    // claim that is not ready is held.
+    let claim = try procdkit.post_wait(&proc, filler) catch {
+        procdkit.check(&fd, false, "parent: a Wait is posted")
+        return false
+    }
+    let _ = procdkit.kill(&proc, filler, 0)
+    var interrupted = false
+    if procdkit.answered_yet(&claim) {
+        interrupted = procdkit.resolve_wait(move claim).errno == procdkit.EINTR
+    }
+    procdkit.check(&fd, interrupted,
+                   "parent: a held Wait whose claim the slab will not take is answered EINTR")
+    empty_slab(&proc, filler, &fd)
+    let _ = move stay
+    return interrupted
+}
+
+/// The second half of `slab`.
+@inline(never)
+func slab_spawn(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
+    var second = try procdkit.sink_make() catch {
+        procdkit.check(&fd, false, "parent: the second sink is made")
+        return
+    }
+    let (again, held) = start_filler(&ns, &proc, &var second, &fd)
+    if again == 0 { return }
+    var half = Vector<String>()
+    try! half.push(child_path())
+    try! half.push("exit")
+    let begun = procdkit.begin(&ns, &proc, &half, 0, 0, false, 0)
+    procdkit.check(&fd, begun == 0, "parent: a spawn is left half built")
+    let stay = fill(&second, move held, &fd)
+    let go = procdkit.spawn_go(&proc)
+    procdkit.check(&fd, go.0 == procdkit.EAGAIN,
+                   "parent: a spawn the slab will not take is answered EAGAIN")
+    empty_slab(&proc, again, &fd)
+    let _ = move stay
+    let after = start(&ns, &proc, "exit", "0", false)
+    procdkit.check(&fd, after.0 == 0, "parent: a spawn after the slab is free again is answered Ok")
+}
+
+/// The most requests the wait for a group's ends makes.
+static SLAB_ASKS_MAX: Int = 100000
+
 func nospawn_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
     let (errno, _, _) = start(&ns, &proc, "exit", "0", false)
     procdkit.check(&fd, errno == procdkit.EPERM, "parent: a spawn without the spawn right is EPERM")
@@ -391,6 +569,7 @@ func driver_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
     run_one(&ns, &proc, &fd, "stalled", 0, true)
     run_one(&ns, &proc, &fd, "unmapped", 0, false)
     run_one(&ns, &proc, &fd, "limit", 0, false)
+    run_one(&ns, &proc, &fd, "caps", 0, false)
 }
 
 func main() unsafe -> Int {
@@ -444,6 +623,10 @@ func main() unsafe -> Int {
         faults_scenario(&ns, &proc, &fd)
     } else if scenario.equals("limit") {
         limit_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("caps") {
+        caps_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("slab") {
+        slab_scenario(&ns, &proc, &fd)
     } else if scenario.equals("nospawn") {
         nospawn_scenario(&ns, &proc, &fd)
     } else if scenario.equals("stalled") {
