@@ -61,6 +61,12 @@ unsafe static var OUT: [UInt8; 64] = [0x55; 64]
 
 unsafe static var FAILS: Int = 0
 
+/// How many turns a wait on another process gives it. A yield returns once
+/// every thread runnable at the yield has run until it blocked, so a chain of
+/// wakes the case made before it waits takes a few turns, and a count far past
+/// that says the chain broke; no clock decides it.
+static WAIT_TURNS: Int = 2000
+
 func say(ok: Bool, what: String) unsafe {
     if ok {
         print("SOS nsclient: {}", what)
@@ -306,6 +312,31 @@ func post_stat(ns: &PipeInlet, path: String) unsafe -> Result<PipeReply, SosStat
     ns.post_areas(&f.bytes, f.len, &var none, &areas)
 }
 
+/// Waits, in turns, until `claim` has its answer. False when it has none
+/// after `WAIT_TURNS`.
+func answered(claim: &PipeReply) -> Bool {
+    var i = 0
+    while i < WAIT_TURNS {
+        let ready = try claim.ready() catch { return false }
+        if ready { return true }
+        yield_now()
+        i = i + 1
+    }
+    false
+}
+
+/// Waits, in turns, until a `Stat` of `path` answers `ENXIO`. False when it
+/// has not after `WAIT_TURNS`.
+func answers_enxio(ns: &PipeInlet, path: String) unsafe -> Bool {
+    var i = 0
+    while i < WAIT_TURNS {
+        if stat(&ns, path) == ENXIO { return true }
+        yield_now()
+        i = i + 1
+    }
+    false
+}
+
 /// Waits until the server has taken one message more than `before`.
 func wait_taken(ns: &PipeInlet, before: UInt) -> Bool {
     while true {
@@ -338,7 +369,12 @@ func late(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe {
     var posted = false
     var claim: PipeReply? = None
     var before: UInt = 0
+    var turns = 0
     while not posted {
+        if turns == WAIT_TURNS {
+            return say(false, "a lookup whose client let go is forgotten, and its slot is free again")
+        }
+        turns = turns + 1
         before = try ns.taken() catch { return say(false, "the inlet's count") }
         match post_stat(&ns, "/late/id") {
             case Ok(c) -> {
@@ -358,6 +394,9 @@ func late(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe {
     let g = Request.stat(0).encode()
     let sent = go.send(&g.bytes, g.len)
     say(status_of(&sent) == OK, "the server is told to mount")
+    if not answered(&mine) {
+        return say(false, "the held lookup is answered once the mount arrives")
+    }
     let reply = (move mine).resolve()
     say(status_of(&reply) == OK, "the held lookup is forwarded when the mount arrives, and the server answers it")
     say(reads(&ns, "/late/id", "late"), "and what is mounted answers as any")
@@ -370,6 +409,9 @@ func late(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe {
     let g2 = Request.stat(0).encode()
     let sent2 = go2.send(&g2.bytes, g2.len)
     say(status_of(&sent2) == OK, "that server is told to end without mounting")
+    if not answered(&exits) {
+        return say(false, "the lookup held under a mounter that ends is answered")
+    }
     let ended = (move exits).resolve()
     say(status_of(&ended) == ENXIO,
         "the lookup held when the mounter ends answers ENXIO, and so does every later one")
@@ -390,7 +432,9 @@ func dead(ns: &PipeInlet) unsafe {
         "and one that ends in the middle of a lookup leaves its client PeerClosed")
     // A lookup that meets the end before the host has learned of it is
     // itself answered `PeerClosed`; once the host has, `ENXIO`.
-    while stat(&ns, "/frag/id") != ENXIO { yield_now() }
+    if not answers_enxio(&ns, "/frag/id") {
+        return say(false, "the host learns that the server ended")
+    }
     say(stat(&ns, "/frag") == ENXIO,
         "every later lookup under its point answers ENXIO")
     say(reads(&ns, "/id", "root"), "the rest of the namespace answers on")
@@ -398,7 +442,9 @@ func dead(ns: &PipeInlet) unsafe {
     say(stat(&ns, "/a/b/die") == NO_ANSWER,
         "a server behind another that ends in the middle of a lookup leaves its client PeerClosed")
     // The same, a hop down: the server above it is the host that learns.
-    while stat(&ns, "/a/b/id") != ENXIO { yield_now() }
+    if not answers_enxio(&ns, "/a/b/id") {
+        return say(false, "the host above learns that the server ended")
+    }
     say(true, "later lookups under it answer ENXIO")
     say(reads(&ns, "/a/id", "a") && reads(&ns, "/id", "root") && stat(&ns, "/a/b") == ENXIO,
         "the servers above it answer on")

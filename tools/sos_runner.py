@@ -1850,6 +1850,55 @@ def _case_timeout(case, default):
     suite's `default`."""
     return (case or {}).get("timeout_s", default)
 
+# A mutant's red case ends by the emulator's timeout only when its rule can
+# be shown by nothing else: the broken rule leaves the program with no line to
+# print and nothing it may wait on, because the rule is that the wait never
+# returns. Each case on this list says why; any other `expect_red` case whose
+# boot is killed at its deadline fails the run (`_timeout_red_refusal`), for
+# a mutant that can say why it is red is held to saying it.
+TIMEOUT_RED_ALLOWED = {
+    "area_root_unmapped_mutant_noroot":
+        "root's end is the machine's, so with root's end not the machine's "
+        "nothing is left to run: root's end tears down its children, the "
+        "server that made the copy among them, and the machine idles with no "
+        "process to print or stop it",
+    "core_wake_mutant_no_sgi":
+        "the rule is that a wake reaches a core that has gone to sleep; "
+        "without the interrupt that core never runs again, and anything "
+        "that bounded the wait would bound it by the clock",
+    "net_svc_udp_stalled_standard":
+        "a datagram the stack dropped after its give-up is lost without a "
+        "word, so nothing the client can count tells a lost echo from a "
+        "late one but the clock",
+}
+
+
+def _timeout_red_refusal(case, timed_out, allowed=None):
+    """The refusal for a mutant (`expect_red`) whose boot ended at its
+    timeout and is not on `allowed` (`TIMEOUT_RED_ALLOWED`), or None. A case
+    that `hangs` by its nature is not a mutant's red case."""
+    allowed = TIMEOUT_RED_ALLOWED if allowed is None else allowed
+    if (not timed_out or not case.get("expect_red") or case.get("hangs")
+            or case["name"] in allowed):
+        return None
+    return (f"{case['name']} is red only by running out its timeout; its "
+            f"program must print a line that names the failure and stop the "
+            f"machine, or the case goes on TIMEOUT_RED_ALLOWED with its "
+            f"reason")
+
+
+def _note_timeout(case, rec, allowed=None):
+    """Record on `rec` why the case's boot ended at its timeout, and return
+    `_timeout_red_refusal`."""
+    if not rec["timed_out"]:
+        return None
+    rec["why_timeout"] = ("hangs by its nature" if case.get("hangs")
+                          else "quiet halt" if case.get("quiet_halt")
+                          else "red by the timeout" if case.get("expect_red")
+                          else "hung")
+    return _timeout_red_refusal(case, True, allowed)
+
+
 # =============================================================================
 # The architectures
 # =============================================================================
@@ -4811,7 +4860,8 @@ def _area_ops_mutants(cases):
                [(sched, "if owns_current_thread(r) || r == ROOT_PROCESS {",
                  "if owns_current_thread(r) {")], 0,
                red_by=["SOS: process fault: buffer is outside the process's "
-                       "memory process="]),
+                       "memory process="],
+               timeout_s=10),
     ]
 
 
@@ -25976,12 +26026,13 @@ def _ns_mutants(cases):
                      "answers ENXIO"],
              mutate=[(*hosting, "    core.mount_gone(&var port, i)\n", "")]),
         dict(late, name="ns_late_mutant_not_watched", expect_red=True,
-             red_by=["QEMU hung"],
+             red_by=["SOS nsclient: FAILED: a lookup whose client let go is "
+                     "forgotten, and its slot is free again"],
              mutate=[(*hosting, "    if not core.is_held(ob) { return }",
                       "    if true { return }")]),
         dict(by["ns_dead"], name="ns_dead_mutant_never_dead", expect_red=True,
-             red_by=["QEMU hung", "SOS nsclient: and one that ends in the "
-                     "middle of a lookup leaves its client PeerClosed"],
+             red_by=["SOS nsclient: FAILED: the host learns that the "
+                     "server ended"],
              mutate=[(*hosting, "    core.mount_gone(&var port, i)\n", ""),
                      (*hosting, "    if port.book.gone(i) { port.drop_link(i) }\n", ""),
                      (*port, "case PeerClosed -> { return AreaEnd.Gone },",
@@ -26758,7 +26809,8 @@ class _CaseTimer:
 
     def __init__(self, group, name):
         self.rec = {"profile": group, "name": name, "kind": "link-only",
-                    "boot_s": 0.0, "booted": False, "_depth": 0}
+                    "boot_s": 0.0, "booted": False, "timed_out": False,
+                    "_depth": 0}
 
     def __enter__(self):
         self.began = time.monotonic()
@@ -26793,7 +26845,10 @@ def _boot_timed(fn):
         rec["booted"] = True
         began = time.monotonic()
         try:
-            return fn(*args, **kw)
+            result = fn(*args, **kw)
+            if _boot_ended_at_timeout(fn, result):
+                rec["timed_out"] = True
+            return result
         finally:
             rec["boot_s"] += time.monotonic() - began
             rec["_depth"] = 0
@@ -26927,6 +26982,15 @@ def _timed_copy(what, copy):
             _COPIES.append((what, time.monotonic() - began))
 
 
+def _boot_ended_at_timeout(fn, result):
+    """Whether a boot's result says the emulator was killed at its deadline:
+    `_boot_esp32s3` returns (transcript, status) with no status for a killed
+    run, and the gate's runs return (status, transcript, timed_out, ...)."""
+    if fn.__name__ == "_boot_esp32s3":
+        return result[1] is None
+    return bool(result[2])
+
+
 def _busy_wall(recs):
     """The seconds at least one of `recs` was running: the union of their
     intervals."""
@@ -26964,7 +27028,10 @@ def _write_timing(suite, jobs, narrowed):
            "commands": _profile_document(),
            "cases": [{k: r[k] for k in ("profile", "name", "kind", "build_s",
                                         "boot_s", "total_s", "start_s",
-                                        "end_s")} for r in _CASE_TIMES]}
+                                        "end_s", "timed_out")}
+                     | ({"why_timeout": r["why_timeout"]}
+                        if "why_timeout" in r else {})
+                     for r in _CASE_TIMES]}
     path = os.path.join(_TIMING_DIR, f"{suite}.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -27107,6 +27174,18 @@ def _print_timing_summary_raw(suite, jobs, narrowed):
                   f"{_fmt_secs(p['seconds'])}, sum of case times "
                   f"{_fmt_secs(total)}, {total / p['seconds']:.1f} busy of "
                   f"{jobs} jobs ({eff:.0%}){more}")
+        # The boots the harness had to kill: each ran out its timeout rather
+        # than stopping, so it cost the whole timeout and said nothing about
+        # why. A case that hangs by its nature and a mutant red by the
+        # timeout (which `_guard_timeout_red` holds to its list) are marked.
+        ran_out = sorted((r for r in _CASE_TIMES if r["timed_out"]),
+                         key=lambda r: -r["boot_s"])
+        print(f"  boots ended by their timeout: {len(ran_out)}, "
+              f"{_fmt_secs(sum(r['boot_s'] for r in ran_out))}")
+        for r in ran_out:
+            name = r["name"] + (f"@{r['profile']}" if r["profile"] else "")
+            mark = f"  ({r['why_timeout']})" if r.get("why_timeout") else ""
+            print(f"    {name:<44}{_fmt_secs(r['boot_s']):>7}{mark}")
         top = 15
         by_build = sorted(_CASE_TIMES, key=lambda r: -r["build_s"])[:top]
         by_boot = sorted(_CASE_TIMES, key=lambda r: -r["boot_s"])[:top]
@@ -32059,6 +32138,46 @@ def _check_signal_reaches_children_red():
         os.remove(mutant)
 
 
+def _check_timeout_guard():
+    """Hold `_timeout_red_refusal` to its cases: a mutant whose boot was
+    killed at its deadline is refused by name unless listed, and every other
+    run is let through."""
+    mutant = {"name": "some_mutant", "expect_red": True}
+    wrong = []
+    if _timeout_red_refusal(mutant, True, {}) is None:
+        wrong.append("an unlisted mutant that timed out passed")
+    elif "some_mutant" not in _timeout_red_refusal(mutant, True, {}):
+        wrong.append("the refusal does not name the case")
+    if _timeout_red_refusal(mutant, False, {}) is not None:
+        wrong.append("a mutant that stopped was refused")
+    if _timeout_red_refusal(mutant, True, {"some_mutant": "why"}) is not None:
+        wrong.append("a listed mutant was refused")
+    if _timeout_red_refusal({"name": "plain"}, True, {}) is not None:
+        wrong.append("a case that is no mutant was refused")
+    if _timeout_red_refusal(dict(mutant, hangs=True), True, {}) is not None:
+        wrong.append("a case that hangs by its nature was refused")
+    unreasoned = [n for n, why in TIMEOUT_RED_ALLOWED.items() if not why]
+    if unreasoned:
+        wrong.append(f"{unreasoned} are listed with no reason")
+    if wrong:
+        raise ToolError("the timeout guard misjudges: " + "; ".join(wrong))
+
+
+def _check_timeout_guard_red():
+    """The guard's red case: a case made to hang that is not on the list
+    must fail a run of `_note_timeout` by name, and one on the list must
+    not."""
+    rec = {"timed_out": True}
+    hung = {"name": "made_to_hang", "expect_red": True}
+    refusal = _note_timeout(hung, rec, {})
+    if refusal is None or "made_to_hang" not in refusal:
+        raise ToolError("a mutant made to hang, not on the list, did not "
+                        "fail the run by name")
+    if _note_timeout(hung, {"timed_out": True},
+                     {"made_to_hang": "its rule is a hang"}) is not None:
+        raise ToolError("a mutant on the list was refused")
+
+
 def _check_seed_refusal():
     """Hold `_is_qemu_seed` to every spelling of `-seed`, and to the
     neighbours it must let through."""
@@ -33188,6 +33307,10 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     def run_case(case):
         with _CaseTimer(arch["name"], case["name"]) as rec:
             result = run_case_untimed(case)
+            refusal = _note_timeout(case, rec)
+            if refusal and result[0]:
+                result = (False, f"{CROSS} {case['name']}  ({refusal})",
+                          result[2])
             if case.get("expect_build_error"):
                 rec["kind"] = "refusal"
             elif rec["booted"]:
@@ -44269,6 +44392,12 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         with (gate.alone() if alone else gate.shared()):
             with _CaseTimer(target, case["name"]) as rec:
                 result = run_case(case, tags[case["name"]])
+                refusal = _note_timeout(case, rec)
+                if refusal and result[0]:
+                    refusal = None      # already red for another reason
+                if refusal:
+                    result = (1, result[1], result[2] + [
+                        f"{CROSS} {case['name']}", f"    {refusal}"])
                 if case.get("board_only"):
                     rec["kind"] = "board-only"
                 elif (case.get("espressif") or case.get("radio_link")
@@ -46141,6 +46270,8 @@ def main():
                     _check_signal_reaches_children()
                     _check_signal_reaches_children_red()
                     _check_seed_refusal()
+                    _check_timeout_guard()
+                    _check_timeout_guard_red()
                     _check_case_timeout()
                     _check_timing_unwritable()
                     _check_build_sharing()
