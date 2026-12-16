@@ -1898,8 +1898,7 @@ Its `Handle` row is the sum of:
 - at rest (`PROCD_BASE`, 9): its System, Process and two Threads, the
   Waiter, the user pool, its `namespaced` and `piped` inlets and the
   console's inlet its runtime prints through. The RTC's window and its
-  mapping go once the clock offset is read, and every connection's serving
-  end is given to the Waiter, where it holds no entry;
+  mapping go once the clock offset is read;
 - in flight (`PROCD_RESERVE`, 7): one delivery's `PIPE_MSG_HANDLES` + 1, or
   `SpawnGo`'s create (its obligation, the new Process, its two
   connections' four ends and the sibling being given), whichever is more;
@@ -1908,9 +1907,13 @@ Its `Handle` row is the sum of:
 - two for each kernel process, its Process handle and its signal pipe's
   inlet, until its death is read: 2 x `PROCS_MAX`, 128;
 - one for each held `Wait`'s obligation: `WAITS_HELD_MAX` x `PROCS_MAX`,
-  256.
+  256;
+- the serving end of each connection it keeps, so that it can take
+  messages from each in turn and no connection's stream starves another's
+  or a death (the external one and one per process: 1 + `PROCS_MAX`, 65).
 
-The sum is 1456, inside arm64's longest table of 2032 (Section 5, K7). Its
+The sum is 1521. The row is 1600, room for growth past the sum (owner
+ruling, Dec 16), inside arm64's longest table of 2032 (Section 5, K7). Its
 `Attachment` row (SO-317: an attachment is charged to the process that
 makes the `Add`) is the sum of one for each serving end its declaration
 names (`EXTERNAL`, the connections no process owns, 12); for each process
@@ -1931,7 +1934,7 @@ larger of its own use and the child's row (step 3 above):
 | `timers` | 1 | none | 1 |
 | `memories` | 64 | a record per half-built spawn; for each process its destination, for its life, and its record, until its start-up releases it: `SPAWN_PENDING_MAX` + 2 x `PROCS_MAX` | 136 |
 | `mappings` | 32 | a record per half-built spawn, an image's header, the RTC's window, its runtime's | 16 (a `Mapping` row is not capped by the setter's) |
-| `handles` | 192 | the sum above | 1456 |
+| `handles` | 192 | the sum above, 1521 | 1600 |
 | `pipes` | 8 | none: the two connections it makes for a process are made through that process's handle and charged to it (spec §2.7) | 8 |
 | `attachments` | 2 + `FD_ROOM`: the signal thread's two and a `poll` of every fd | the sum above | 460 |
 
