@@ -4235,6 +4235,18 @@ NS_DEAD_OUT = [
     'SOS nsclient: later lookups under it answer ENXIO',
     'SOS nsclient: the servers above it answer on',
 ]
+PROCD_SPAWN_OUT = [
+    'SOS procdclient: Image on a description opened read-only is EACCES',
+    'SOS procdclient: a SpawnBegin whose image is not a Memory with Map and '
+    'Transfer is EINVAL',
+    'SOS procdclient: SpawnBegin of the executable is answered',
+    'SOS procdclient: SpawnFds carries the sink',
+    'SOS procdclient: SpawnGo answers pid 1',
+    'SOS procdclient: fd1: child: pid=1 ppid=0 pgid=1 sid=1 argc=2 fds=1',
+    'SOS procdclient: fd1: child: tags system=System pool=Pool namespace=Inlet '
+    'piped=Inlet proc=Inlet signals=Outlet',
+]
+
 IMAGEFS_SERVE_OUT = [
     'SOS imagefsclient: the file in the archive reads back: its 15 bytes',
     'SOS imagefsclient: and Fstat says 15',
@@ -25067,6 +25079,48 @@ TEST_CASES = [
         "expect_tail": "root: client ended status=65536",
         "expect_clean_exit": True,
     },
+    # `procd` (`drivers/svc-proc`) beside `namespaced`, `imagefs` and `piped`,
+    # and a raw client (`tests/procd-client`): a refused `Image`, a `SpawnBegin`
+    # whose image is not a `Memory` with `Map` and `Transfer`, and the spawn of
+    # a Saw program from the archive that reads its record and writes what it
+    # found to the fd the client serves. arm64 alone, as `imagefs_serve` is.
+    # Every step is a call a server answers for what the client did.
+    {
+        "name": "procd_spawn",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "procd_spawn_arm64.toml"},
+        "expect_out": ["{banner}"] + PROCD_SPAWN_OUT + ["root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
+    # The same image and client, each case holding one step of it: a
+    # `SpawnBegin` whose image is no `Memory` is `EINVAL` with `procd` serving
+    # on (the client then spawns), and `Image` through a read-only description
+    # is `EACCES`, which `procd` is never asked.
+    {
+        "name": "procd_spawn_einval",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "procd_spawn_arm64.toml"},
+        "expect_out": ["{banner}", PROCD_SPAWN_OUT[1], PROCD_SPAWN_OUT[4],
+                       "root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
+    {
+        "name": "procd_spawn_eacces",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "procd_spawn_arm64.toml"},
+        "expect_out": ["{banner}", PROCD_SPAWN_OUT[0],
+                       "root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
     # devfs (`drivers/svc-devfs`) mounted at `/dev` of `namespaced`, with a
     # test server standing for ttyd mounted on it at `/term` and the ns
     # client's `devfs` scenario: the devices, the `tty` and `console` aliases
@@ -26516,6 +26570,50 @@ def _imagefs_mutants(cases):
 
 
 TEST_CASES += _imagefs_mutants(TEST_CASES)
+
+
+def _procd_mutants(cases):
+    """`procd_spawn`'s checks, each held to a package with one slip (a
+    `("package", ...)` row of `mutate`), red when the case sees it:
+
+    - `procd_spawn_mutant_tag`: the child's sibling of `piped` is given under
+      a tag the record does not name, so the child finds none.
+    - `procd_spawn_mutant_stack`: the destination is the segments' span alone,
+      without the stack the kernel places at its top, so the create refuses
+      the image.
+    - `procd_spawn_einval_mutant_image`: the core takes any handle as the
+      executable's image.
+    - `procd_spawn_eacces_mutant_exec`: `Image` is answered on a description
+      not opened to execute.
+    """
+    by = {c["name"]: c for c in cases}
+    return [
+        dict(by["procd_spawn"], name="procd_spawn_mutant_tag", expect_red=True,
+             red_by=["child: tags"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "child.give(inlet: move piped, tag: TAG_PIPED)",
+                      "child.give(inlet: move piped, tag: TAG_PIPED + 100)")]),
+        dict(by["procd_spawn"], name="procd_spawn_mutant_stack", expect_red=True,
+             red_by=["SpawnGo answers pid 1"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "let dest_len = page_up(span) + STACK_LEN",
+                      "let dest_len = page_up(span)")]),
+        dict(by["procd_spawn_einval"], name="procd_spawn_einval_mutant_image",
+             expect_red=True,
+             red_by=["is not a Memory with Map and Transfer is EINVAL"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "handles.len() != BEGIN_HANDLES || not handles[0].is_image() || not handles[1].is_inlet()",
+                      "handles.len() != BEGIN_HANDLES || not handles[1].is_inlet()")]),
+        dict(by["procd_spawn_eacces"], name="procd_spawn_eacces_mutant_exec",
+             expect_red=True,
+             red_by=["Image on a description opened read-only is EACCES"],
+             mutate=[("package", "drivers/nscore", "src/serve.saw",
+                      "        if not d.exec {\n            self.refuse(&var port, inc.ob, NsErr.EACCES)",
+                      "        if false {\n            self.refuse(&var port, inc.ob, NsErr.EACCES)")]),
+    ]
+
+
+TEST_CASES += _procd_mutants(TEST_CASES)
 
 
 def _tmpfs_mutants(cases):
@@ -30183,6 +30281,12 @@ HOSTED_MUTANTS = [
          new='"-Oz"',
          test='kernel_args',
          why="a kernel is built at -Oz whatever level its board states"),
+    dict(name='procd-stack-unchecked', package=SOSIMAGE_DIR,
+         file='src/boardcheck.saw',
+         old='    if stated != facts.stack_len {',
+         new='    if false {',
+         test='board_check',
+         why="procd's stack length is not held to the HAL's ROOT_STACK_LEN"),
     dict(name='spawner-right-granted-to-all', package=SOSIMAGE_DIR,
          file='src/plan.saw',
          old='let create_ok = not holds(&spawner, right) || is_spawner',

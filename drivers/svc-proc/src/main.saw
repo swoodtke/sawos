@@ -1,0 +1,846 @@
+// svc-proc: the process server, `procd`, as a process.
+//
+// Every decision is `procserve.Procd`'s: pids, the tree, the half-built
+// spawns, what each request is answered with. This file is the process around
+// it: the `Host` over the kernel (area copies, the spawn records, process
+// creation, the connections and signal pipes) and the loop on a Waiter.
+//
+// # The loop
+//
+// One serving thread, and every delivery through the Waiter: a request on a
+// connection (the connection a process was given at its spawn, or the
+// external one the image names), a connection's client end gone, and a
+// process's death. A connection's serving end is given to the Waiter under
+// `KEY_CONN + c`, `c` the core's number for it, and `conn_closed` takes it
+// off again. A process's Process handle is attached under `KEY_PROC + kpid`
+// before the process starts, so no death is missed.
+//
+// # Handles that ride in
+//
+// A request's handles are taken out of the message into a table, and the core
+// names them by their place in it (`Handle.id`). A handle of a kind a request
+// has no use for is released at once, and the core is told it is `Other`. A
+// slot the core releases, or `create` gives to a child, reads empty after, so
+// a release of a slot a failed `create` already gave away does nothing.
+//
+// # The spawn record
+//
+// A record is a `Memory` from the user pool, mapped here while its block
+// fills. Each area copy goes from the client's memory to the record in one
+// kernel copy. `create` unmaps it and gives it to the child.
+//
+// # The end
+//
+// The process ends, exit 0, when pid 1 has ended, or when the external
+// connection has no client end left and no process is live.
+
+import sos.{AttachMode, BootSet, Mapping, MapAccess, Memory, MemoryRight, PipeAreaAccess,
+            PipeHandle, PipeInlet, PipeInletRight, PipeMsg, PipeOutletRight, PipeRequest,
+            PIPE_BODY_BYTES, PIPE_MSG_HANDLES, Pool, PoolRight, Process, QuotaKind, SosStatus, System,
+            SystemRight, WaitResult, Waiter}
+import procproto
+import procproto.{Areas, BlockBuilder, BlockError, BlockInfo, ProcBody, ProcOp, ProcRequest, Errno,
+                  RECORD_HEADER_BYTES, RecordHeader, Reply, SignalMessage, FD_ROOM, BODY_BYTES,
+                  TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
+                  TAG_SYSTEM, fd_tag, parse_block, write_header}
+import procserve
+import procserve.{ChildSpec, CopyError, DeathCause, DeathRecord, Handle, Host, Procd, Served}
+import procserve.host.{HandleKind}
+import sosmain
+
+static_assert(procproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+/// The tags `procd` finds its records under.
+static TAG_EXTERNAL: UInt = 2
+static TAG_PIPES: UInt = 3
+static TAG_USERS: UInt = 4
+
+static KEY_CONN: UInt = 16
+/// A process's death is attached under `KEY_PROC + kpid`.
+static KEY_PROC: UInt = 0x1_0000
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+static PAGE: Int = 4096
+
+// =============================================================================
+// What a child is given
+// =============================================================================
+
+/// What a child's System sibling may do.
+static CHILD_SYSTEM: UInt32 = (SystemRight.ProcessSelf | SystemRight.ClockGet
+                               | SystemRight.Random | SystemRight.Transfer)
+
+/// What a child's sibling of the user pool may do.
+static CHILD_POOL: UInt32 = (PoolRight.Allocate | PoolRight.Map | PoolRight.MapWrite
+                             | PoolRight.Transfer | PoolRight.Mint)
+
+/// What a child's sibling of the `piped` inlet may do.
+static CHILD_PIPED: UInt32 = (PipeInletRight.Post | PipeInletRight.Wait | PipeInletRight.Transfer
+                              | PipeInletRight.Mint)
+
+/// What a child keeps of the inlet of its own connection to `procd`, and of
+/// the outlet of its signal pipe.
+static KEEP_PROC: UInt32 = PipeInletRight.Post | PipeInletRight.Wait
+static KEEP_SIGNALS: UInt32 = PipeOutletRight.Take | PipeOutletRight.Wait
+
+/// What a child keeps of its spawn record.
+static KEEP_RECORD: UInt32 = MemoryRight.Map
+
+/// The bytes of a destination past the image's segments: the stack the kernel
+/// places at its top, which is the HAL's `ROOT_STACK_LEN`. A user process
+/// cannot import the HAL, so the image builder's board check holds the two
+/// equal.
+static STACK_LEN: Int = 0x5000
+
+/// A child's quota rows, in `QuotaKind` order.
+static QUOTA_THREADS: UInt16 = 4
+static QUOTA_EVENTS: UInt16 = 4
+static QUOTA_WAITERS: UInt16 = 4
+static QUOTA_TIMERS: UInt16 = 1
+static QUOTA_MEMORIES: UInt16 = 64
+static QUOTA_MAPPINGS: UInt16 = 32
+static QUOTA_HANDLES: UInt16 = 192
+static QUOTA_PIPES: UInt16 = 8
+/// The signal thread's two, and a `poll` of every fd.
+static QUOTA_ATTACHMENTS: UInt16 = 130
+static_assert((QUOTA_ATTACHMENTS as Int) == 2 + FD_ROOM, "an attachment for each fd and the signal thread's two")
+
+/// The child's band map: Normal and every band above it one level above
+/// Background and Low, below the level a server's Normal has in the simple map.
+static CHILD_BANDS: UInt32 = 0x1111_1100
+
+// =============================================================================
+// The image's header
+// =============================================================================
+
+// The sosimg fields read here, by offset.
+static SOSIMG_MAGIC: UInt64 = 0x4953_4F53
+static SOSIMG_HEADER_BYTES: Int = 24
+static SOSIMG_SEG_BYTES: Int = 24
+static HEADER_SEG_COUNT: Int = 6
+static SEG_LOAD: Int = 0
+static SEG_MEM_LEN: Int = 16
+
+/// The little-endian `width` bytes at `at`.
+func rd(base: UInt, at: Int, width: Int) unsafe -> UInt64 {
+    var v: UInt64 = 0
+    var i = width
+    while i > 0 {
+        i = i - 1
+        v = (v << 8) | (UnsafeMemory<UInt8, Normal>(base + ((at + i) as UInt)).read() as UInt64)
+    }
+    v
+}
+
+/// The bytes from the lowest segment's load address to the end of the highest
+/// segment, or -1 when the header sizes no destination.
+func span_of(base: UInt, len: Int) unsafe -> Int {
+    if len < SOSIMG_HEADER_BYTES { return -1 }
+    if rd(base, 0, 4) != SOSIMG_MAGIC { return -1 }
+    let count = rd(base, HEADER_SEG_COUNT, 1) as Int
+    if count == 0 || SOSIMG_HEADER_BYTES + count * SOSIMG_SEG_BYTES > len { return -1 }
+    var lo: UInt64 = 0
+    var hi: UInt64 = 0
+    var i = 0
+    while i < count {
+        let seg = SOSIMG_HEADER_BYTES + i * SOSIMG_SEG_BYTES
+        let load = rd(base, seg + SEG_LOAD, 8)
+        let mem = rd(base, seg + SEG_MEM_LEN, 4)
+        if load > 0x7FFF_FFFF_FFFF_FFFF { return -1 }
+        if i == 0 || load < lo { lo = load }
+        if load + mem > hi { hi = load + mem }
+        i = i + 1
+    }
+    if hi <= lo || hi - lo > 0x4000_0000 { return -1 }
+    (hi - lo) as Int
+}
+
+/// `len` rounded up to whole pages.
+func page_up(len: Int) -> Int {
+    ((len + PAGE - 1) / PAGE) * PAGE
+}
+
+// =============================================================================
+// The kernel, as `Host`
+// =============================================================================
+
+/// A handle that rode in on a request: one of the two kinds a request uses.
+struct Slot {
+    memory: Memory?,
+    inlet: PipeInlet?,
+}
+
+extension Slot: NoCopy {}
+
+/// A spawn record: its Memory, and while the block fills the mapping that
+/// holds it here.
+struct RecordSlot {
+    memory: Memory?,
+    mapping: Mapping?,
+    base: UInt,
+    len: Int,
+}
+
+extension RecordSlot: NoCopy {}
+
+/// A process `procd` made: its Process handle, and the inlet of its signal
+/// pipe.
+struct Kid {
+    kpid: Int,
+    process: Process?,
+    signal: PipeInlet?,
+    /// The memory the process was made in, held for its life.
+    dest: Memory?,
+}
+
+extension Kid: NoCopy {}
+
+struct KernelHost {
+    waiter: Waiter,
+    pool: Pool,
+    piped: PipeInlet,
+    slots: Vector<Slot>,
+    /// The obligations taken and not yet answered, by ticket, and the op each
+    /// was.
+    requests: Vector<PipeRequest?>,
+    ops: Vector<ProcOp>,
+    records: Vector<RecordSlot>,
+    kids: Vector<Kid>,
+    next_kpid: Int,
+}
+
+extension KernelHost: NoCopy {}
+
+extension KernelHost {
+    static func new(waiter: Waiter, pool: Pool, piped: PipeInlet) -> KernelHost {
+        KernelHost(waiter: move waiter, pool: move pool, piped: move piped,
+                   slots: Vector<Slot>(), requests: Vector<PipeRequest?>(), ops: Vector<ProcOp>(),
+                   records: Vector<RecordSlot>(), kids: Vector<Kid>(), next_kpid: 1)
+    }
+
+    // -- the table of handles -------------------------------------------------
+
+    func add_memory(&var self, memory: Memory) -> Int {
+        var i = 0
+        while i < self.slots.len() {
+            if self.slots[i].memory.is_none() && self.slots[i].inlet.is_none() {
+                self.slots[i].memory = move memory
+                return i
+            }
+            i = i + 1
+        }
+        try! self.slots.push(Slot(memory: move memory, inlet: None))
+        self.slots.len() - 1
+    }
+
+    func add_inlet(&var self, inlet: PipeInlet) -> Int {
+        var i = 0
+        while i < self.slots.len() {
+            if self.slots[i].memory.is_none() && self.slots[i].inlet.is_none() {
+                self.slots[i].inlet = move inlet
+                return i
+            }
+            i = i + 1
+        }
+        try! self.slots.push(Slot(memory: None, inlet: move inlet))
+        self.slots.len() - 1
+    }
+
+    func has_slot(&self, id: Int) -> Bool {
+        id >= 0 && id < self.slots.len()
+    }
+
+    // -- the tickets ------------------------------------------------------------
+
+    func put_request(&var self, request: PipeRequest, op: ProcOp) -> Int {
+        var i = 0
+        while i < self.requests.len() {
+            if self.requests[i].is_none() {
+                self.requests[i] = move request
+                self.ops[i] = op
+                return i
+            }
+            i = i + 1
+        }
+        try! self.requests.push(move request)
+        try! self.ops.push(op)
+        self.requests.len() - 1
+    }
+
+    /// Answers `ticket` with `reply`; the ticket is free after.
+    func answer(&var self, ticket: Int, reply: &Reply) {
+        if ticket < 0 || ticket >= self.requests.len() { return }
+        guard let request = self.requests[ticket].take() else { return }
+        var body = ProcBody.empty()
+        let n = reply.encode(self.ops[ticket], &var body)
+        var r = move request
+        let _ = (move r).reply(&body.bytes, n)
+    }
+
+    /// Drops `ticket`'s obligation without an answer.
+    func drop_request(&var self, ticket: Int) {
+        if ticket < 0 || ticket >= self.requests.len() { return }
+        let _ = self.requests[ticket].take()
+    }
+
+    // -- the kids -------------------------------------------------------------
+
+    func kid_index(&self, kpid: Int) -> Int {
+        var i = 0
+        while i < self.kids.len() {
+            if self.kids[i].kpid == kpid && self.kids[i].process.is_some() { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// The process `kpid` ended: its death as the core reads it, and its
+    /// handles released.
+    func take_death(&var self, kpid: Int) -> DeathRecord? {
+        let idx = self.kid_index(kpid)
+        if idx < 0 { return None }
+        guard let process = self.kids[idx].process.take() else { return None }
+        let _ = self.kids[idx].signal.take()
+        let _ = self.kids[idx].dest.take()
+        let death = try process.death() catch { return DeathRecord.panic() }
+        let code = (death.status & 0xFFFF) as UInt32
+        match death.cause {
+            case Exited -> return DeathRecord.exited(code),
+            case Killed -> return DeathRecord.killed(code as Int),
+            case Trap -> return DeathRecord.trap(death.trap_cause),
+            case Fault -> return DeathRecord.fault(code),
+            case Panic -> return DeathRecord.panic(),
+            case LockOwner -> return DeathRecord.fault(code),
+        }
+    }
+}
+
+/// The errno a refused kernel call is reported as.
+func errno_of(why: &SosStatus) -> Errno {
+    match why {
+        case BadImage -> Errno.ENOEXEC,
+        case NoResource -> Errno.EAGAIN,
+        case QuotaExceeded -> Errno.EAGAIN,
+        case _ -> Errno.ENOMEM,
+    }
+}
+
+/// Copies area `area` of `request`, `len` bytes, into the record's bytes
+/// `at` from `base`.
+func read_into(request: &PipeRequest, area: Int, base: UInt, at: Int,
+               len: Int) unsafe -> Result<UInt, SosStatus> {
+    borrow var dst = (base as UnsafePointer<UInt8>)[at..(at + len)] {
+        return request.read_area(area, 0, &var dst)
+    }
+}
+
+/// The block's layout, read where it lies in the record.
+func parse_at(base: UInt, at: Int, len: Int) unsafe -> Result<BlockInfo, BlockError> {
+    borrow let held = (base as UnsafePointer<UInt8>)[at..(at + len)] {
+        parse_block(&held)
+    }
+}
+
+/// The header, written at the front of the record.
+func write_at(base: UInt, header: &RecordHeader) unsafe -> Result<Void, procproto.RecordError> {
+    borrow var bytes = (base as UnsafePointer<UInt8>)[0..RECORD_HEADER_BYTES] {
+        write_header(&header, &var bytes)
+    }
+}
+
+extension KernelHost: Host {
+    func copy_area(&var self, ticket: Int, index: Int, into: &var [UInt8]) -> Result<Void, CopyError> {
+        if ticket < 0 || ticket >= self.requests.len() || self.requests[ticket].is_none() {
+            return CopyError.Revoked
+        }
+        let _ = try self.requests[ticket]!.read_area(index, 0, &var into) catch {
+            return copy_error(&error)
+        }
+        return
+    }
+
+    func record_alloc(&var self, bytes: Int) -> Result<Int, Errno> {
+        let len = page_up(bytes)
+        let memory = try self.pool.allocate(len: len as UInt) catch { return errno_of(&error) }
+        let access = (MapAccess.Read as UInt32) | (MapAccess.Write as UInt32)
+        let mapping = try sosmain.context().process().map(&memory, access) catch { return errno_of(&error) }
+        let base = try mapping.base() catch { return Errno.ENOMEM }
+        let slot = RecordSlot(memory: move memory, mapping: move mapping, base: base, len: len)
+        var i = 0
+        while i < self.records.len() {
+            if self.records[i].memory.is_none() {
+                self.records[i] = move slot
+                return i
+            }
+            i = i + 1
+        }
+        try! self.records.push(move slot)
+        return self.records.len() - 1
+    }
+
+    func record_free(&var self, record: Int) {
+        if record < 0 || record >= self.records.len() { return }
+        if let mapping = self.records[record].mapping.take() {
+            let _ = mapping.unmap()
+        }
+        let _ = self.records[record].memory.take()
+    }
+
+    func copy_area_to_record(&var self, ticket: Int, index: Int, record: Int, offset: Int,
+                             len: Int) -> Result<Void, CopyError> {
+        if ticket < 0 || ticket >= self.requests.len() || self.requests[ticket].is_none() {
+            return CopyError.Revoked
+        }
+        if record < 0 || record >= self.records.len() || self.records[record].mapping.is_none() {
+            return CopyError.Revoked
+        }
+        if offset < 0 || len < 0 || offset + len > self.records[record].len {
+            return CopyError.Revoked
+        }
+        let base = self.records[record].base
+        let _ = try read_into(&self.requests[ticket]!, index, base, offset, len) catch {
+            return copy_error(&error)
+        }
+        return
+    }
+
+    func parse_record_block(&self, record: Int, length: Int) -> Result<BlockInfo, BlockError> {
+        if record < 0 || record >= self.records.len() || self.records[record].mapping.is_none() {
+            return BlockError.Truncated
+        }
+        return parse_at(self.records[record].base, RECORD_HEADER_BYTES, length)
+    }
+
+    func write_record_header(&var self, record: Int, header: &RecordHeader) -> Result<Void, Errno> {
+        if record < 0 || record >= self.records.len() || self.records[record].mapping.is_none() {
+            return Errno.EINVAL
+        }
+        try write_at(self.records[record].base, &header) catch { return Errno.EINVAL }
+        return
+    }
+
+    func clock_offset(&self) -> Int64 {
+        0
+    }
+
+    func release(&var self, handle: Handle) {
+        if not self.has_slot(handle.id) { return }
+        let _ = self.slots[handle.id].memory.take()
+        let _ = self.slots[handle.id].inlet.take()
+    }
+
+    func create(&var self, spec: &ChildSpec) -> Result<Int, Errno> {
+        if not self.has_slot(spec.image.id) || self.slots[spec.image.id].memory.is_none() {
+            return Errno.EINVAL
+        }
+        // The destination: the segments' span, page-rounded, and the stack.
+        let span = try self.image_span(&self.slots[spec.image.id].memory!) catch { return error }
+        let dest_len = page_up(span) + STACK_LEN
+        let dest = try self.pool.allocate(len: dest_len as UInt) catch { return errno_of(&error) }
+        let child = try sosmain.context().system().process_create(&self.slots[spec.image.id].memory!,
+                                                                 &dest) catch { return errno_of(&error) }
+        try self.budget(&child) catch {
+            return error
+        }
+        let signal = try self.hand_over(&child, &spec) catch {
+            return error
+        }
+        let kpid = self.next_kpid
+        try self.waiter.add(process: &child, key: KEY_PROC + (kpid as UInt),
+                            mode: AttachMode.OneShot) catch {
+            return Errno.EAGAIN
+        }
+        self.next_kpid = kpid + 1
+        try! self.kids.push(Kid(kpid: kpid, process: move child, signal: move signal, dest: move dest))
+        // The destination is the child's own once it is made; the executable's
+        // image is no longer needed.
+        let _ = self.slots[spec.image.id].memory.take()
+        return kpid
+    }
+
+    func start(&var self, kpid: Int) -> Result<Void, Errno> {
+        let idx = self.kid_index(kpid)
+        if idx < 0 { return Errno.ESRCH }
+        try self.kids[idx].process!.start(TAG_SYSTEM) catch { return Errno.EAGAIN }
+        return
+    }
+
+    func kill(&var self, kpid: Int, signal: Int) {
+        let idx = self.kid_index(kpid)
+        if idx < 0 { return }
+        let _ = self.kids[idx].process!.kill(signal as UInt)
+    }
+
+    func conn_closed(&var self, conn: Int) {
+        let _ = self.waiter.remove(KEY_CONN + (conn as UInt))
+    }
+
+    func post_signal(&var self, kpid: Int, signal: Int, sender: Int) -> Bool {
+        let idx = self.kid_index(kpid)
+        if idx < 0 || self.kids[idx].signal.is_none() { return false }
+        var body = ProcBody.empty()
+        let n = SignalMessage.Signal(signal, sender).encode(&var body.bytes)
+        let _ = try self.kids[idx].signal!.post(&body.bytes, n) catch { return false }
+        return true
+    }
+
+    func post_fence(&var self, kpid: Int) -> Bool {
+        let idx = self.kid_index(kpid)
+        if idx < 0 || self.kids[idx].signal.is_none() { return false }
+        var body = ProcBody.empty()
+        let n = SignalMessage.Fence.encode(&var body.bytes)
+        let _ = try self.kids[idx].signal!.post(&body.bytes, n) catch { return false }
+        return true
+    }
+}
+
+func copy_error(why: &SosStatus) -> CopyError {
+    match why {
+        case PeerClosed -> CopyError.PeerClosed,
+        case Revoked -> CopyError.Revoked,
+        case _ -> CopyError.NoArea,
+    }
+}
+
+extension KernelHost {
+    /// The bytes from the lowest segment of the executable's image to the end
+    /// of its highest, read once: bytes changed after this cost only the
+    /// spawn, since `ProcessCreate` judges the image from its own copy.
+    func image_span(&self, image: &Memory) -> Result<Int, Errno> {
+        let mapping = try sosmain.context().process().map(&image, MapAccess.Read as UInt32) catch {
+            return errno_of(&error)
+        }
+        let base = try mapping.base() catch { return Errno.ENOMEM }
+        let len = try mapping.len() catch { return Errno.ENOMEM }
+        let span = span_of(base, len as Int)
+        let _ = mapping.unmap()
+        if span < 0 { return Errno.ENOEXEC }
+        return span
+    }
+
+    /// The child's quota rows and band map.
+    func budget(&self, child: &Process) -> Result<Void, Errno> {
+        try child.quota_set(QuotaKind.Thread, QUOTA_THREADS) catch { return errno_of(&error) }
+        try child.quota_set(QuotaKind.Event, QUOTA_EVENTS) catch { return errno_of(&error) }
+        try child.quota_set(QuotaKind.Waiter, QUOTA_WAITERS) catch { return errno_of(&error) }
+        try child.quota_set(QuotaKind.Timer, QUOTA_TIMERS) catch { return errno_of(&error) }
+        try child.quota_set(QuotaKind.Memory, QUOTA_MEMORIES) catch { return errno_of(&error) }
+        try child.quota_set(QuotaKind.Mapping, QUOTA_MAPPINGS) catch { return errno_of(&error) }
+        try child.quota_set(QuotaKind.Handle, QUOTA_HANDLES) catch { return errno_of(&error) }
+        try child.quota_set(QuotaKind.Pipe, QUOTA_PIPES) catch { return errno_of(&error) }
+        try child.quota_set(QuotaKind.Attachment, QUOTA_ATTACHMENTS) catch {
+            return errno_of(&error)
+        }
+        try child.band_map(CHILD_BANDS) catch { return errno_of(&error) }
+        return
+    }
+
+    /// Makes the child's connection and signal pipe and gives it everything
+    /// under the record's tags. The answer is the inlet of its signal pipe.
+    func hand_over(&var self, child: &Process, spec: &ChildSpec) -> Result<PipeInlet, Errno> {
+        let (conn_inlet, conn_outlet) = try child.pipe_create() catch { return errno_of(&error) }
+        try self.waiter.give(outlet: move conn_outlet, key: KEY_CONN + (spec.conn as UInt),
+                             mode: AttachMode.Persistent) catch {
+            let (why, back) = move error
+            let _ = move back
+            return errno_of(&why)
+        }
+        try child.give(inlet: move conn_inlet, tag: TAG_PROC, keep: KEEP_PROC) catch {
+            let (why, back) = move error
+            let _ = move back
+            return errno_of(&why)
+        }
+        let (signal_inlet, signal_outlet) = try child.pipe_create() catch {
+            return errno_of(&error)
+        }
+        try child.give(outlet: move signal_outlet, tag: TAG_SIGNALS, keep: KEEP_SIGNALS) catch {
+            let (why, back) = move error
+            let _ = move back
+            return errno_of(&why)
+        }
+        let system = try sosmain.context().system().mint(CHILD_SYSTEM) catch { return errno_of(&error) }
+        try child.give(system: move system, tag: TAG_SYSTEM) catch {
+            let (why, back) = move error
+            let _ = move back
+            return errno_of(&why)
+        }
+        let pool = try self.pool.mint(CHILD_POOL) catch { return errno_of(&error) }
+        try child.give(pool: move pool, tag: TAG_POOL) catch {
+            let (why, back) = move error
+            let _ = move back
+            return errno_of(&why)
+        }
+        let piped = try self.piped.mint(CHILD_PIPED) catch { return errno_of(&error) }
+        try child.give(inlet: move piped, tag: TAG_PIPED) catch {
+            let (why, back) = move error
+            let _ = move back
+            return errno_of(&why)
+        }
+        guard let namespace = self.slots[spec.namespace.id].inlet.take() else {
+            return Errno.EINVAL
+        }
+        try child.give(inlet: move namespace, tag: TAG_NAMESPACE) catch {
+            let (why, back) = move error
+            let _ = move back
+            return errno_of(&why)
+        }
+        var i = 0
+        while i < spec.inlets.len() {
+            guard let fd = self.slots[spec.inlets[i].id].inlet.take() else { return Errno.EINVAL }
+            try child.give(inlet: move fd, tag: fd_tag(spec.numbers[i])) catch {
+                let (why, back) = move error
+                let _ = move back
+                return errno_of(&why)
+            }
+            i = i + 1
+        }
+        // The record goes last: the block is whole and its header written.
+        if let mapping = self.records[spec.record].mapping.take() {
+            let _ = mapping.unmap()
+        }
+        guard let record = self.records[spec.record].memory.take() else { return Errno.EINVAL }
+        try child.give(memory: move record, tag: TAG_RECORD, keep: KEEP_RECORD) catch {
+            let (why, back) = move error
+            let _ = move back
+            return errno_of(&why)
+        }
+        return move signal_inlet
+    }
+}
+
+// =============================================================================
+// The serving state
+// =============================================================================
+
+static KIND_GONE: Int = 1
+static KIND_OTHER: Int = 2
+
+func kind_of(r: &WaitResult) -> Int {
+    match r.what {
+        case Readable(state) -> match state {
+            case PeerGone -> KIND_GONE,
+            case Msg -> KIND_OTHER,
+        },
+        case _ -> KIND_OTHER,
+    }
+}
+
+/// The areas a message lends, as the core judges them.
+func areas_of(msg: &PipeMsg) -> Areas {
+    var count = 0
+    var read = true
+    var lens = [0, 0]
+    var k = 0
+    while k < 2 {
+        match msg.areas[k].access {
+            case Read -> {
+                lens[count] = msg.areas[k].len as Int
+                count = count + 1
+            },
+            case Write -> {
+                lens[count] = msg.areas[k].len as Int
+                count = count + 1
+                read = false
+            },
+            case Absent -> {},
+        }
+        k = k + 1
+    }
+    Areas(count: count, read: read, len0: lens[0], len1: lens[1])
+}
+
+/// A `Memory` that rode in, as the core names it.
+func memory_handle(id: Int, rights: UInt32) -> Handle {
+    Handle(id: id, kind: HandleKind.Memory,
+           map: (rights & (MemoryRight.Map as UInt32)) != 0,
+           transfer: (rights & (MemoryRight.Transfer as UInt32)) != 0)
+}
+
+struct Shell {
+    core: Procd<KernelHost>,
+}
+
+extension Shell: NoCopy {}
+
+extension Shell {
+    /// One request on connection `conn`: its handles tabled, then served.
+    func message(&var self, conn: Int, m: PipeMsg, r: PipeRequest) {
+        var msg = move m
+        var handles = Vector<Handle>()
+        var i = 0
+        while i < PIPE_MSG_HANDLES {
+            if let h = msg.handles[i].take() {
+                match h {
+                    case Memory(memory) -> {
+                        let rights = try memory.rights() catch { 0 }
+                        let id = self.core.host.add_memory(move memory)
+                        try! handles.push(memory_handle(id, rights))
+                    },
+                    case Inlet(inlet) -> {
+                        let id = self.core.host.add_inlet(move inlet)
+                        try! handles.push(Handle(id: id, kind: HandleKind.Inlet, map: false,
+                                                 transfer: false))
+                    },
+                    case _ -> {
+                        try! handles.push(Handle(id: -1, kind: HandleKind.Other, map: false,
+                                                 transfer: false))
+                    },
+                }
+            }
+            i = i + 1
+        }
+        let areas = areas_of(&msg)
+        let body = ProcBody(bytes: msg.bytes)
+        let len = msg.len
+        let _ = move msg
+        let decoded = ProcRequest.decode(&body, len)
+        var op = ProcOp.SpawnGo
+        match decoded {
+            case Ok(req) -> { op = req.op() },
+            case Err(_) -> {},
+        }
+        let ticket = self.core.host.put_request(move r, op)
+        var served = Served.Now(Reply.refused(Errno.EINVAL))
+        match decoded {
+            case Ok(req) -> { served = self.core.serve(conn, ticket, &req, &handles, &areas) },
+            case Err(_) -> { served = self.core.malformed(conn, &handles) },
+        }
+        match served {
+            case Now(reply) -> self.core.host.answer(ticket, &reply),
+            case Held -> {},
+            case Silent -> self.core.host.drop_request(ticket),
+        }
+        self.settle()
+    }
+
+    /// Answers whatever the core finished while serving.
+    func settle(&var self) {
+        let answers = self.core.take_answers()
+        var i = 0
+        while i < answers.len() {
+            self.core.host.answer(answers[i].ticket, &answers[i].reply)
+            i = i + 1
+        }
+    }
+
+    /// Process `kpid` ended.
+    func died(&var self, kpid: Int) {
+        guard let death = self.core.host.take_death(kpid) else { return }
+        self.core.died(kpid, &death)
+        self.settle()
+    }
+}
+
+// =============================================================================
+// Start
+// =============================================================================
+
+/// The serving thread's stack: the core is built in frames that copy it, and
+/// a request's tables are on it; the main thread only starts the worker and
+/// joins it.
+static WORK_STACK_WORDS: Int = 65536
+unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
+
+func work_stack_top() unsafe -> UInt {
+    let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+    base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Int {
+    let worker = try sosmain.context().process().thread_create(run: work, arg: 0,
+                                                             stack_top: work_stack_top()) catch {
+        return failed("the worker", &error) as Int
+    }
+    try worker.start() catch { return failed("the worker's start", &error) as Int }
+    let code = try worker.join() catch { return failed("the worker's end", &error) as Int }
+    code as Int
+}
+
+func failed<E: Printable>(what: String, why: &E) -> UInt {
+    print("SOS procd: {}: {}", what, why)
+    EXIT_FAILED
+}
+
+func no_record(kind: String, tag: UInt) -> UInt {
+    print("SOS procd: no {} under tag {}", kind, tag)
+    EXIT_FAILED
+}
+
+/// The process, on the worker's stack.
+func work(arg: UInt) unsafe sync -> UInt {
+    let code = run()
+    try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
+    code
+}
+
+func run() -> UInt {
+    var set = sosmain.take_boot_set()
+    guard var ext_rec = set.take(TAG_EXTERNAL) else { return no_record("PipeOutlet", TAG_EXTERNAL) }
+    guard let external = ext_rec.take_outlet() else { return no_record("PipeOutlet", TAG_EXTERNAL) }
+    guard var piped_rec = set.take(TAG_PIPES) else { return no_record("PipeInlet", TAG_PIPES) }
+    guard let piped = piped_rec.take_inlet() else { return no_record("PipeInlet", TAG_PIPES) }
+    guard var pool_rec = set.take(TAG_USERS) else { return no_record("Pool", TAG_USERS) }
+    guard let pool = pool_rec.take_pool() else { return no_record("Pool", TAG_USERS) }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the Waiter", &error)
+    }
+    var shell = Shell(core: Procd<KernelHost>.new(KernelHost.new(move waiter, move pool,
+                                                                  move piped)))
+    let conn = shell.core.connect_external()
+    try shell.core.host.waiter.give(outlet: move external, key: KEY_CONN + (conn as UInt),
+                                    mode: AttachMode.Persistent) catch {
+        let (why, back) = move error
+        let _ = move back
+        return failed("the external connection's attach", &why)
+    }
+    serve(&var shell, conn)
+}
+
+/// Every delivery, until pid 1 has ended or the external connection's client
+/// is gone and no process is live.
+func serve(s: &var Shell, external: Int) -> UInt {
+    var external_gone = false
+    while true {
+        let wake = try s.core.host.waiter.wait() catch {
+            // A delivery that hands over handles finds the table full, and the
+            // message stays staged: it is waited for again.
+            if temporary(&error) {
+                let me = try sosmain.context().process().thread_self() catch { continue }
+                let _ = me.yield_now()
+                continue
+            }
+            return failed("wait", &error)
+        }
+        let key = wake.key
+        if key >= KEY_PROC {
+            s.died((key - KEY_PROC) as Int)
+        } else if key >= KEY_CONN {
+            let conn = (key - KEY_CONN) as Int
+            if kind_of(&wake) == KIND_GONE {
+                if conn == external { external_gone = true }
+                s.core.disconnect(conn)
+            } else {
+                var w = move wake
+                let (_, what) = (move w).open()
+                match what {
+                    case Message(m, r) -> { s.message(conn, move m, move r) },
+                    case _ -> {},
+                }
+            }
+        }
+        if s.core.ended().is_some() { break }
+        if external_gone && s.core.process_count() == 0 { break }
+    }
+    EXIT_OK
+}
+
+/// Whether a wait that failed with `why` is to be waited again.
+func temporary(why: &SosStatus) -> Bool {
+    match why {
+        case NoResource -> true,
+        case QuotaExceeded -> true,
+        case _ -> false,
+    }
+}

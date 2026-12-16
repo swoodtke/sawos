@@ -1,0 +1,113 @@
+//! A program `procd` spawns: it reads its spawn record, finds which of the
+//! handles `procd` gives every child it was given, and writes one line each
+//! of what it found to fd 1.
+
+import sos.{BootHandle, BootHandleKind, BootSet, MapAccess, PipeInlet, SystemRight}
+import nsproto.{MAX_INLINE_DATA, Request}
+import procproto.{TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
+                  fd_tag, read_record}
+import sosmain
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+/// The kind a record of the boot set is, by name.
+func kind_name(kind: BootHandleKind) -> String {
+    match kind {
+        case Memory -> "Memory",
+        case System -> "System",
+        case PipeInlet -> "Inlet",
+        case PipeOutlet -> "Outlet",
+        case Pool -> "Pool",
+        case _ -> "other",
+    }
+}
+
+/// One line on fd 1: a `Write` with the bytes inline.
+func say(fd: &PipeInlet, text: String) {
+    var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+    var n = text.len()
+    if n > MAX_INLINE_DATA { n = MAX_INLINE_DATA }
+    var i = 0
+    while i < n {
+        bytes[i] = text.byte_at(i)
+        i = i + 1
+    }
+    let f = Request.write(n as UInt32).with_inline(&bytes, n).encode()
+    let _ = fd.send(&f.bytes, f.len)
+}
+
+/// ` NAME=KIND` for the record under `tag`, or ` NAME=none`. The record is
+/// kept, so the handle stays open until the process ends.
+func describe(out: &var StringBuilder, set: &var BootSet, held: &var Vector<BootHandle>,
+              name: String, tag: UInt) {
+    try! out.append(" ")
+    try! out.append(name)
+    try! out.append("=")
+    if let h = set.take(tag) {
+        try! out.append(kind_name(h.kind))
+        try! held.push(move h)
+    } else {
+        try! out.append("none")
+    }
+}
+
+/// What the process's System handle is: `System` when it holds exactly what
+/// an ordinary child is given, and none of the spawner's rights.
+func system_kind() -> String {
+    let rights = try sosmain.context().system().rights() catch { return "unreadable" }
+    let wanted = (SystemRight.ProcessSelf | SystemRight.ClockGet | SystemRight.Random
+                  | SystemRight.Transfer)
+    let spawner = (SystemRight.Debug | SystemRight.Shutdown | SystemRight.ProcessCreate
+                   | SystemRight.Mint)
+    if (rights & wanted) == wanted && (rights & spawner) == 0 { return "System" }
+    "other"
+}
+
+func main() unsafe -> Int {
+    var set = sosmain.take_boot_set()
+    guard var rec = set.take(TAG_RECORD) else { return EXIT_FAILED }
+    guard let memory = rec.take_memory() else { return EXIT_FAILED }
+    guard var out = set.take(fd_tag(1)) else { return EXIT_FAILED }
+    guard let fd = out.take_inlet() else { return EXIT_FAILED }
+
+    let mapping = try sosmain.context().process().map(&memory, MapAccess.Read as UInt32) catch {
+        return EXIT_FAILED
+    }
+    let base = try mapping.base() catch { return EXIT_FAILED }
+    let len = try mapping.len() catch { return EXIT_FAILED }
+    borrow let bytes = (base as UnsafePointer<UInt8>)[0..(len as Int)] {
+        let view = try read_record(&bytes) catch {
+            say(&fd, "child: the record is refused")
+            return EXIT_FAILED
+        }
+        let h = view.header
+        var line = StringBuilder()
+        try! line.append("child: pid=")
+        try! line.append(h.pid)
+        try! line.append(" ppid=")
+        try! line.append(h.ppid)
+        try! line.append(" pgid=")
+        try! line.append(h.pgid)
+        try! line.append(" sid=")
+        try! line.append(h.sid)
+        try! line.append(" argc=")
+        try! line.append(view.block.argc)
+        try! line.append(" fds=")
+        try! line.append(view.block.fd_count)
+        say(&fd, line.build())
+    }
+
+    var held = Vector<BootHandle>()
+    var tags = StringBuilder()
+    try! tags.append("child: tags")
+    try! tags.append(" system=")
+    try! tags.append(system_kind())
+    describe(&var tags, &var set, &var held, "pool", TAG_POOL)
+    describe(&var tags, &var set, &var held, "namespace", TAG_NAMESPACE)
+    describe(&var tags, &var set, &var held, "piped", TAG_PIPED)
+    describe(&var tags, &var set, &var held, "proc", TAG_PROC)
+    describe(&var tags, &var set, &var held, "signals", TAG_SIGNALS)
+    say(&fd, tags.build())
+    EXIT_OK
+}
