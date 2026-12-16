@@ -14,11 +14,25 @@
 //!   - `limit`: spawns until `procd` answers EAGAIN, then kills and reaps;
 //!   - `nospawn`: the process was started without the spawn right;
 //!   - `stalled`: a spawn left half built, and the process parked;
+//!   - `waitcap`: one more `Wait` than a connection holds answers the oldest
+//!     `EINTR`, and the rest are answered by the child's end;
+//!   - `claimdrop`: a `Wait` whose claim is let go is dropped, and the
+//!     child's end is still there for the next `Wait`;
+//!   - `grand`: a child spawns a grandchild through the namespace inlet its
+//!     parent's chain gave it;
+//!   - `exec`: a child execs another image; it keeps its pid, the signal sent
+//!     while the exec is half built reaches the new image, and the old
+//!     image's end is no `Wait`'s answer;
+//!   - `fair`: a `Wait` held on a child that is killed is answered while a
+//!     program that began after it asks `procd` questions without pause on
+//!     its own connection;
+//!   - `fairdriver`: runs `fair` as a program of its own, which is the pid
+//!     the poller watches for;
 //!   - `unmapped`: a piece lent from memory the process has unmapped, which
 //!     the kernel ends it for.
 
-import sos.{MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet, Pool}
-import procproto.{FLAG_NOSPAWN, PROCS_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
+import sos.{MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet, PipeReply, Pool}
+import procproto.{FLAG_NOSPAWN, PROCS_MAX, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
                   TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG, fd_tag, read_record,
                   status_exited, status_signaled}
 import procdkit
@@ -144,6 +158,104 @@ func held_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
                    "parent: a Wait held when the child ends is answered by its end")
 }
 
+func waitcap_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
+    var (errno, pid, sink) = start(&ns, &proc, "hang", "", true)
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    let _ = serve_ready(&sink, &fd)
+    var claims = Vector<PipeReply>()
+    var posted = 0
+    while posted <= WAITS_HELD_MAX {
+        let claim = try procdkit.post_wait(&proc, pid) catch {
+            procdkit.check(&fd, false, "parent: a Wait is posted")
+            return
+        }
+        try! claims.push(move claim)
+        posted = posted + 1
+    }
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGKILL) == 0, "parent: SIGKILL is answered Ok")
+    // The claims come off the end of the vector, the newest first.
+    var oldest = true
+    var answered = 0
+    while let claim = claims.pop() {
+        let a = procdkit.resolve_wait(move claim)
+        if claims.is_empty() {
+            procdkit.check(&fd, a.errno == procdkit.EINTR,
+                           "parent: the oldest of one Wait too many is answered EINTR")
+        } else if a.errno == 0 && a.id == pid && a.status == status_signaled(9) {
+            answered = answered + 1
+        }
+    }
+    procdkit.check(&fd, answered == 1,
+                   "parent: the child's end answers one of the Waits that were held")
+}
+
+func claimdrop_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
+    var (errno, pid, sink) = start(&ns, &proc, "hang", "", true)
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    let _ = serve_ready(&sink, &fd)
+    let claim = try procdkit.post_wait(&proc, pid) catch {
+        procdkit.check(&fd, false, "parent: a Wait is posted")
+        return
+    }
+    // The claim is let go: nothing is waiting for the answer any more.
+    let _ = move claim
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGKILL) == 0, "parent: SIGKILL is answered Ok")
+    let ended = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == pid && ended.status == status_signaled(9),
+                   "parent: a Wait whose claim was let go left the child's end to the next Wait")
+}
+
+func grand_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
+    var (errno, pid, sink) = start(&ns, &proc, "grand", "", true)
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    serve(&sink, "", &fd)
+    let ended = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == pid && ended.status == status_exited(0),
+                   "parent: the child that spawned a grandchild ended")
+}
+
+func exec_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
+    var (errno, pid, sink) = start(&ns, &proc, "exec", "", true)
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    if sink.is_none() { return }
+    if procdkit.serve_up(&sink!.waiter, "child: exec begun", &fd) {
+        procdkit.check(&fd, procdkit.kill(&proc, pid, SIGTERM) == 0,
+                       "parent: SIGTERM to a child with an exec half built is answered Ok")
+    }
+    serve(&sink, "", &fd)
+    let ended = procdkit.wait(&proc, -1, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == pid && ended.status == status_exited(15),
+                   "parent: the exec kept the pid, and Wait reads the new image's end")
+    let more = procdkit.wait(&proc, -1, 0)
+    procdkit.check(&fd, more.errno == procdkit.ECHILD,
+                   "parent: the old image's end was no answer of a Wait")
+}
+
+func fair_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
+    var (errno, pid, sink) = start(&ns, &proc, "hang", "", true)
+    procdkit.check(&fd, errno == 0 && pid == 3, "parent: the child is spawned as pid 3")
+    let _ = serve_ready(&sink, &fd)
+    // The poller's connection is made after pid 3's process is attached, so
+    // it is the newer of the two.
+    var (errno2, pid2, sink2) = start(&ns, &proc, "poll", "", true)
+    procdkit.check(&fd, errno2 == 0 && pid2 == 4, "parent: the poller is spawned as pid 4")
+    if sink2.is_none() { return }
+    if not procdkit.serve_up(&sink2!.waiter, "child: polling", &fd) { return }
+    let claim = try procdkit.post_wait(&proc, pid) catch {
+        procdkit.check(&fd, false, "parent: a Wait is posted")
+        return
+    }
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGKILL) == 0, "parent: SIGKILL is answered Ok")
+    let answered = procdkit.resolve_wait(move claim)
+    procdkit.check(&fd, answered.errno == 0 && answered.id == pid
+                        && answered.status == status_signaled(9),
+                   "parent: a Wait held on a child that ends is answered while another connection polls")
+    serve(&sink2, "", &fd)
+    let ended = procdkit.wait(&proc, pid2, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == pid2 && ended.status == status_exited(0),
+                   "parent: the poller ended after seeing pid 3 reaped")
+}
+
 func faults_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
     var (errno, pid, sink) = start(&ns, &proc, "fault", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -261,11 +373,19 @@ func run_one(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, name: String, fl
     procdkit.check(&fd, ended.errno == 0 && ended.id == pid, line.build())
 }
 
+func fair_driver_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
+    run_one(&ns, &proc, &fd, "fair", 0, false)
+}
+
 func driver_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) unsafe {
     run_one(&ns, &proc, &fd, "wait", 0, false)
     run_one(&ns, &proc, &fd, "zombie", 0, false)
     run_one(&ns, &proc, &fd, "kill", 0, false)
     run_one(&ns, &proc, &fd, "held", 0, false)
+    run_one(&ns, &proc, &fd, "grand", 0, false)
+    run_one(&ns, &proc, &fd, "exec", 0, false)
+    run_one(&ns, &proc, &fd, "waitcap", 0, false)
+    run_one(&ns, &proc, &fd, "claimdrop", 0, false)
     run_one(&ns, &proc, &fd, "faults", 0, false)
     run_one(&ns, &proc, &fd, "nospawn", FLAG_NOSPAWN, false)
     run_one(&ns, &proc, &fd, "stalled", 0, true)
@@ -308,6 +428,18 @@ func main() unsafe -> Int {
         kill_scenario(&ns, &proc, &fd)
     } else if scenario.equals("held") {
         held_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("grand") {
+        grand_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("exec") {
+        exec_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("waitcap") {
+        waitcap_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("claimdrop") {
+        claimdrop_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("fair") {
+        fair_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("fairdriver") {
+        fair_driver_scenario(&ns, &proc, &fd)
     } else if scenario.equals("faults") {
         faults_scenario(&ns, &proc, &fd)
     } else if scenario.equals("limit") {

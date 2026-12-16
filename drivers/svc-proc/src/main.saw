@@ -15,6 +15,16 @@
 // off again. A process's Process handle is attached under `KEY_PROC + kpid`
 // before the process starts, so no death is missed.
 //
+// # The first programs
+//
+// A thread of its own launches each program of `firstprograms` as a client of
+// `procd`, over a connection no process owns that is made for it: it opens the
+// program through the `namespaced` inlet, asks its `Image`, and sends the
+// spawn as any client does, so the program starts with the spawn right and a
+// sibling of that inlet. The real external connection is attached to the
+// Waiter once the thread is done, so every first program's attachments are
+// older than it.
+//
 // # Handles that ride in
 //
 // A request's handles are taken out of the message into a table, and the core
@@ -32,24 +42,30 @@
 // # The end
 //
 // The process ends, exit 0, when the external connection has no client end
-// left and no process is live. Each time a process ends it prints its status
-// word and what the server still holds: the half-built spawns, the handles
-// that rode in and the records. A process that ends with a spawn half built
-// leaves none of them.
+// left and no process is live. When the build input `firstprograms` names
+// programs it is the init: it ends with the status of pid 1, the first of
+// them, when that ends. When the build input `procdlog` says so, each
+// time a process ends it prints its status word and what the server still
+// holds: the half-built spawns, the handles that rode in and the records. A
+// process that ends with a spawn half built leaves none of them.
 
-import sos.{AttachMode, BootSet, Mapping, MapAccess, Memory, MemoryRight, PipeAreaAccess,
-            PipeHandle, PipeInlet, PipeInletRight, PipeMsg, PipeOutletRight, PipeRequest,
+import sos.{AttachMode, BootSet, IoMemory, Mapping, MapAccess, Memory, MemoryRight, PipeAreaAccess,
+            PipeAreas, PipeHandle, PipeHandles, PipeInlet, PipeInletRight, PipeMsg, PipeOutlet, PipeOutletRight, PipeRequest,
             PIPE_BODY_BYTES, PIPE_MSG_HANDLES, Pool, PoolRight, Process, QuotaKind, SosStatus, System,
             SystemRight, WaitResult, Waiter}
+import nsproto
 import procproto
-import procproto.{Areas, BlockBuilder, BlockError, BlockInfo, ProcBody, ProcOp, ProcRequest, Errno,
+import procproto.{AREA_LEN_MAX, Areas, BlockBuilder, BlockError, BlockInfo, ProcBody, ProcOp, ProcRequest, Errno,
                   RECORD_HEADER_BYTES, RecordHeader, Reply, SignalMessage, FD_ROOM, BODY_BYTES,
                   TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
-                  TAG_SYSTEM, fd_tag, parse_block, write_header}
+                  TAG_SYSTEM, fd_tag, parse_block, piece_len, write_header}
 import procserve
 import procserve.{ChildSpec, CopyError, DeathCause, DeathRecord, Handle, Host, Procd, Served}
 import procserve.host.{HandleKind}
+import procserve.turns.{Turns, pass}
 import sosmain
+import procdlog.{per_death}
+import firstprograms.{COUNT, args, envs}
 
 static_assert(procproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
 
@@ -57,10 +73,18 @@ static_assert(procproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the k
 static TAG_EXTERNAL: UInt = 2
 static TAG_PIPES: UInt = 3
 static TAG_USERS: UInt = 4
+static TAG_RTC: UInt = 5
+static TAG_NS: UInt = 6
 
 static KEY_CONN: UInt = 16
 /// A process's death is attached under `KEY_PROC + kpid`.
 static KEY_PROC: UInt = 0x1_0000
+/// A held request's claim is watched under `KEY_CLAIM + ticket`.
+static KEY_CLAIM: UInt = 0x1000_0000
+
+/// The kind of a process's status word sits above its code; a process that
+/// has not ended reads kind 0.
+static STATUS_KIND_SHIFT: UInt = 16
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
@@ -209,18 +233,30 @@ struct KernelHost {
     /// was.
     requests: Vector<PipeRequest?>,
     ops: Vector<ProcOp>,
+    /// The connection each ticket arrived on, and whether its claim is
+    /// watched on the Waiter (a held request's is).
+    ticket_conns: Vector<Int>,
+    watched: Vector<Bool>,
     records: Vector<RecordSlot>,
     kids: Vector<Kid>,
     next_kpid: Int,
+    /// The serving end of each connection, by the core's number for it,
+    /// watched on the Waiter while it is open.
+    outlets: Vector<PipeOutlet?>,
+    /// The nanoseconds from the monotonic clock to the realtime one, read
+    /// from the RTC once, at the start.
+    offset: Int64,
 }
 
 extension KernelHost: NoCopy {}
 
 extension KernelHost {
-    static func new(waiter: Waiter, pool: Pool, piped: PipeInlet) -> KernelHost {
+    static func new(waiter: Waiter, pool: Pool, piped: PipeInlet, offset: Int64) -> KernelHost {
         KernelHost(waiter: move waiter, pool: move pool, piped: move piped,
                    slots: Vector<Slot>(), requests: Vector<PipeRequest?>(), ops: Vector<ProcOp>(),
-                   records: Vector<RecordSlot>(), kids: Vector<Kid>(), next_kpid: 1)
+                   ticket_conns: Vector<Int>(), watched: Vector<Bool>(),
+                   records: Vector<RecordSlot>(), kids: Vector<Kid>(), next_kpid: 1,
+                   outlets: Vector<PipeOutlet?>(), offset: offset)
     }
 
     // -- the table of handles -------------------------------------------------
@@ -257,24 +293,61 @@ extension KernelHost {
 
     // -- the tickets ------------------------------------------------------------
 
-    func put_request(&var self, request: PipeRequest, op: ProcOp) -> Int {
+    func put_request(&var self, request: PipeRequest, op: ProcOp, conn: Int) -> Int {
         var i = 0
         while i < self.requests.len() {
             if self.requests[i].is_none() {
                 self.requests[i] = move request
                 self.ops[i] = op
+                self.ticket_conns[i] = conn
+                self.watched[i] = false
                 return i
             }
             i = i + 1
         }
         try! self.requests.push(move request)
         try! self.ops.push(op)
+        try! self.ticket_conns.push(conn)
+        try! self.watched.push(false)
         self.requests.len() - 1
+    }
+
+    /// Watches the claim of a request that is held, so that a client that
+    /// lets it go is known at once. False when the Waiter would not take it.
+    func watch_claim(&var self, ticket: Int) -> Bool {
+        if ticket < 0 || ticket >= self.requests.len() || self.requests[ticket].is_none() {
+            return false
+        }
+        try self.waiter.add(request: &self.requests[ticket]!, key: KEY_CLAIM + (ticket as UInt),
+                            mode: AttachMode.OneShot) catch { return false }
+        self.watched[ticket] = true
+        true
+    }
+
+    /// Stops watching `ticket`'s claim, when it is watched.
+    func unwatch(&var self, ticket: Int) {
+        if ticket < 0 || ticket >= self.watched.len() || not self.watched[ticket] { return }
+        self.watched[ticket] = false
+        let _ = self.waiter.remove(KEY_CLAIM + (ticket as UInt))
+    }
+
+    /// The claim of `ticket` was let go: its connection, or -1 when no
+    /// request is held under it. The obligation is dropped, unanswered.
+    func claim_gone(&var self, ticket: Int) -> Int {
+        if ticket < 0 || ticket >= self.requests.len() || self.requests[ticket].is_none() {
+            return -1
+        }
+        // A one-shot attachment ends at its delivery.
+        self.watched[ticket] = false
+        let conn = self.ticket_conns[ticket]
+        let _ = self.requests[ticket].take()
+        conn
     }
 
     /// Answers `ticket` with `reply`; the ticket is free after.
     func answer(&var self, ticket: Int, reply: &Reply) {
         if ticket < 0 || ticket >= self.requests.len() { return }
+        self.unwatch(ticket)
         guard let request = self.requests[ticket].take() else { return }
         var body = ProcBody.empty()
         let n = reply.encode(self.ops[ticket], &var body)
@@ -285,6 +358,7 @@ extension KernelHost {
     /// Drops `ticket`'s obligation without an answer.
     func drop_request(&var self, ticket: Int) {
         if ticket < 0 || ticket >= self.requests.len() { return }
+        self.unwatch(ticket)
         let _ = self.requests[ticket].take()
     }
 
@@ -338,6 +412,30 @@ extension KernelHost {
             case LockOwner -> return DeathRecord.fault(code),
         }
     }
+}
+
+/// The RTC's data register: seconds since the epoch.
+struct RtcData {
+    v: ReadOnly<UInt32>,
+}
+
+func rtc_seconds(base: UInt) unsafe -> UInt32 {
+    UnsafeMemory<RtcData, Device>(base).v.read()
+}
+
+static NANOS: Int64 = 1_000_000_000
+
+/// The nanoseconds from the monotonic clock to the realtime one: the RTC's
+/// seconds against the monotonic clock's reading at the same moment. The
+/// window is the caller's to drop; the mapping goes at the return.
+func read_offset(window: &IoMemory) unsafe -> Result<Int64, SosStatus> {
+    let mapping = try sosmain.context().process().map(iomemory: &window)
+    let base = try mapping.base()
+    let clock = try sosmain.context().system().clock_get()
+    let seconds = rtc_seconds(base) as Int64
+    let mono = try clock.now()
+    let _ = mapping.unmap()
+    return seconds * NANOS - (mono as Int64)
 }
 
 /// The errno a refused kernel call is reported as.
@@ -445,7 +543,7 @@ extension KernelHost: Host {
     }
 
     func clock_offset(&self) -> Int64 {
-        0
+        self.offset
     }
 
     func release(&var self, handle: Handle) {
@@ -498,6 +596,9 @@ extension KernelHost: Host {
 
     func conn_closed(&var self, conn: Int) {
         let _ = self.waiter.remove(KEY_CONN + (conn as UInt))
+        if conn >= 0 && conn < self.outlets.len() {
+            let _ = self.outlets[conn].take()
+        }
     }
 
     func post_signal(&var self, kpid: Int, signal: Int, sender: Int) -> Bool {
@@ -528,6 +629,42 @@ func copy_error(why: &SosStatus) -> CopyError {
 }
 
 extension KernelHost {
+    /// Keeps connection `conn`'s serving end and watches it on the Waiter.
+    func watch(&var self, outlet: PipeOutlet, conn: Int) -> Result<Void, SosStatus> {
+        while self.outlets.len() <= conn {
+            try! self.outlets.push(None)
+        }
+        try self.waiter.add(outlet: &outlet, key: KEY_CONN + (conn as UInt),
+                            mode: AttachMode.Persistent)
+        self.outlets[conn] = move outlet
+        return
+    }
+
+    /// The next message staged on connection `conn`.
+    func take_from(&self, conn: Int) -> Result<(PipeMsg, PipeRequest), SosStatus> {
+        if conn < 0 || conn >= self.outlets.len() || self.outlets[conn].is_none() {
+            return SosStatus.Revoked
+        }
+        self.outlets[conn]!.take()
+    }
+
+    /// The kernel pids of the processes that have ended and whose deaths
+    /// have not been read.
+    func ended_kids(&self) -> Vector<Int> {
+        var out = Vector<Int>()
+        var i = 0
+        while i < self.kids.len() {
+            if self.kids[i].process.is_some() {
+                let death = try self.kids[i].process!.death() catch { continue }
+                if (death.status >> STATUS_KIND_SHIFT) != 0 {
+                    try! out.push(self.kids[i].kpid)
+                }
+            }
+            i = i + 1
+        }
+        move out
+    }
+
     /// The bytes from the lowest segment of the executable's image to the end
     /// of its highest, read once: bytes changed after this cost only the
     /// spawn, since `ProcessCreate` judges the image from its own copy.
@@ -564,12 +701,7 @@ extension KernelHost {
     /// under the record's tags. The answer is the inlet of its signal pipe.
     func hand_over(&var self, child: &Process, spec: &ChildSpec) -> Result<PipeInlet, Errno> {
         let (conn_inlet, conn_outlet) = try child.pipe_create() catch { return errno_of(&error) }
-        try self.waiter.give(outlet: move conn_outlet, key: KEY_CONN + (spec.conn as UInt),
-                             mode: AttachMode.Persistent) catch {
-            let (why, back) = move error
-            let _ = move back
-            return errno_of(&why)
-        }
+        try self.watch(move conn_outlet, spec.conn) catch { return errno_of(&error) }
         try child.give(inlet: move conn_inlet, tag: TAG_PROC, keep: KEEP_PROC) catch {
             let (why, back) = move error
             let _ = move back
@@ -683,6 +815,7 @@ func memory_handle(id: Int, rights: UInt32) -> Handle {
 
 struct Shell {
     core: Procd<KernelHost>,
+    turns: Turns,
 }
 
 extension Shell: NoCopy {}
@@ -724,7 +857,7 @@ extension Shell {
             case Ok(req) -> { op = req.op() },
             case Err(_) -> {},
         }
-        let ticket = self.core.host.put_request(move r, op)
+        let ticket = self.core.host.put_request(move r, op, conn)
         var served = Served.Now(Reply.refused(Errno.EINVAL))
         match decoded {
             case Ok(req) -> { served = self.core.serve(conn, ticket, &req, &handles, &areas) },
@@ -732,7 +865,14 @@ extension Shell {
         }
         match served {
             case Now(reply) -> self.core.host.answer(ticket, &reply),
-            case Held -> {},
+            case Held -> {
+                // The claim is watched while the request is held; a Waiter
+                // that cannot take the watch ends the wait instead.
+                if not self.core.host.watch_claim(ticket) {
+                    self.core.claim_let_go(conn, ticket)
+                    self.core.host.answer(ticket, &Reply.refused(Errno.EINTR))
+                }
+            },
             case Silent -> self.core.host.drop_request(ticket),
         }
         self.settle()
@@ -748,15 +888,339 @@ extension Shell {
         }
     }
 
+    /// Reads every process that has ended and whose death is not yet read.
+    /// The loop does this before it serves anything, so a death is taken ahead
+    /// of the next request however the Waiter orders its deliveries.
+    func reap(&var self) {
+        let ended = self.core.host.ended_kids()
+        var i = 0
+        while i < ended.len() {
+            self.died(ended[i])
+            i = i + 1
+        }
+    }
+
+    /// A pass over the connections: each one other than `skip` that has a
+    /// message has one served, in turn from `skip`. The Waiter delivers the
+    /// newest ready attachment first, so a connection that is always ready and
+    /// newer than the rest would be served for ever and nothing older ever
+    /// read; the loop makes this pass whenever one connection wins twice in a
+    /// row.
+    func round(&var self, skip: Int) {
+        let visits = pass(skip, self.core.host.outlets.len())
+        var k = 0
+        while k < visits.len() {
+            let c = visits[k]
+            k = k + 1
+            if c < self.core.host.outlets.len() && self.core.is_open(c) {
+                match self.core.host.take_from(c) {
+                    case Ok(pair) -> {
+                        let (m, r) = move pair
+                        self.message(c, move m, move r)
+                    },
+                    case Err(_) -> {},
+                }
+            }
+        }
+    }
+
+    /// The client of a held request let its claim go: the wait is dropped.
+    func claim_gone(&var self, ticket: Int) {
+        let conn = self.core.host.claim_gone(ticket)
+        if conn >= 0 { self.core.claim_let_go(conn, ticket) }
+    }
+
     /// Process `kpid` ended.
     func died(&var self, kpid: Int) {
         guard let death = self.core.host.take_death(kpid) else { return }
         self.core.died(kpid, &death)
         self.settle()
-        let (handles, records) = self.core.host.holds()
-        print("SOS procd: ended status={} spawns={} handles={} records={}", death.status_word(),
-              self.core.spawns_pending(), handles, records)
+        if per_death() {
+            let (handles, records) = self.core.host.holds()
+            report_end(death.status_word(), self.core.spawns_pending(), handles, records)
+        }
     }
+}
+
+/// The line a process's end leaves in the log: what the server still holds
+/// of it. The leak cases read the server's tables through it; an image that
+/// does not name the build input `procdlog` has no call to it.
+@inline(never)
+func report_end(status: UInt32, spawns: Int, handles: Int, records: Int) {
+    print("SOS procd: ended status={} spawns={} handles={} records={}", status, spawns, handles,
+          records)
+}
+
+// =============================================================================
+// The first programs
+// =============================================================================
+
+/// `open`'s flags for a program to execute, and the mode it is asked with.
+static O_EXEC: UInt32 = 0x200000
+static OPEN_MODE: UInt32 = 0x1A4
+
+static PATH_BYTES: Int = 256
+unsafe static var FIRST_PATH: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+
+/// The spawn block of the program being launched, as its pieces are lent
+/// from it.
+static FIRST_BLOCK_BYTES: Int = 16384
+unsafe static var FIRST_BLOCK: [UInt8; FIRST_BLOCK_BYTES] = [0; FIRST_BLOCK_BYTES]
+
+/// The launching thread's stack.
+static FIRST_STACK_WORDS: Int = 16384
+unsafe static var FIRST_STACK: [UInt; FIRST_STACK_WORDS] = [0; FIRST_STACK_WORDS]
+
+func first_stack_top() unsafe -> UInt {
+    let base = ((&var FIRST_STACK) as UnsafePointer<UInt>) as UInt
+    base + (FIRST_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// What the launching thread is given: the `namespaced` inlet, which the
+/// server keeps, and the inlet of the connection it spawns over, which the
+/// thread takes and lets go of at its end.
+struct Launch {
+    ns: PipeInlet,
+    proc: PipeInlet?,
+}
+
+extension Launch: NoCopy {}
+
+/// Says that first program `path` was not launched; false.
+func first_stop(path: String, why: String) -> Bool {
+    print("SOS procd: stopped: the first program {}: {}", path, why)
+    false
+}
+
+/// `open` of `path` to execute: the description's connection.
+func first_open(ns: &PipeInlet, path: String) unsafe -> PipeInlet? {
+    var n = 0
+    while n < path.len() && n < PATH_BYTES {
+        FIRST_PATH[n] = path.byte_at(n)
+        n = n + 1
+    }
+    let f = nsproto.Request.open(O_EXEC, OPEN_MODE).encode()
+    var msg = try ns.send_reading(&f.bytes, f.len, &FIRST_PATH[0..n]) catch { return None }
+    if msg.bytes[0] != 0 { return None }
+    var conn: PipeInlet? = None
+    if let h = msg.handles[0].take() {
+        match h {
+            case Inlet(i) -> { conn = move i },
+            case _ -> {},
+        }
+    }
+    move conn
+}
+
+/// The `Image` of the file `conn` is open on.
+func first_image(conn: &PipeInlet) -> Memory? {
+    let f = nsproto.Request.image().encode()
+    var msg = try conn.send(&f.bytes, f.len) catch { return None }
+    if msg.bytes[0] != 0 { return None }
+    var memory: Memory? = None
+    if let h = msg.handles[0].take() {
+        match h {
+            case Memory(m) -> { memory = move m },
+            case _ -> {},
+        }
+    }
+    move memory
+}
+
+/// The piece of the block at `at`, `total` bytes, lent as the protocol takes
+/// it: one area up to `AREA_LEN_MAX`, otherwise two.
+func lend_first(areas: &var PipeAreas, at: Int, total: Int) unsafe {
+    let base = ((&var FIRST_BLOCK) as UnsafePointer<UInt>) as UInt
+    var first = total
+    if first > AREA_LEN_MAX { first = AREA_LEN_MAX }
+    areas.lend_read(0, base + (at as UInt), first as UInt)
+    if total > first {
+        areas.lend_read(1, base + ((at + first) as UInt), (total - first) as UInt)
+    }
+}
+
+/// A request sent on `proc` with `handles` and `areas`: its errno (-1 when
+/// no answer came) and id.
+func first_call(proc: &PipeInlet, req: &ProcRequest, op: ProcOp, handles: &var PipeHandles,
+                areas: &PipeAreas) -> (Int, Int) {
+    var body = ProcBody.empty()
+    let n = req.encode(&var body)
+    let r = proc.send_areas(&body.bytes, n, &var handles, &areas)
+    match r {
+        case Ok(msg) -> {
+            let reply = ProcBody(bytes: msg.bytes)
+            match Reply.decode(op, &reply, msg.len) {
+                case Ok(decoded) -> return (decoded.errno as Int, decoded.id),
+                case Err(_) -> return (-1, 0),
+            }
+        },
+        case Err(_) -> return (-1, 0),
+    }
+}
+
+/// Launches first program `run` over `proc`.
+func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
+    let argv = args(run)
+    let path = argv.get(0) ?? ""
+    guard var conn = first_open(&ns, path) else { return first_stop(path, "it cannot be opened") }
+    guard let image = first_image(&conn) else { return first_stop(path, "its Image is refused") }
+    let sibling = try ns.mint() catch { return first_stop(path, "no sibling of its namespace") }
+    var block = try BlockBuilder("/") catch { return first_stop(path, "its block") }
+    var i = 0
+    while i < argv.len() {
+        try block.arg(argv.get(i) ?? "") catch { return first_stop(path, "its block") }
+        i = i + 1
+    }
+    let env = envs(run)
+    i = 0
+    while i < env.len() {
+        try block.env(env.get(i) ?? "") catch { return first_stop(path, "its block") }
+        i = i + 1
+    }
+    let length = block.len()
+    if length > FIRST_BLOCK_BYTES { return first_stop(path, "its block is too long") }
+    try block.write_into(&var FIRST_BLOCK[0..length]) catch { return first_stop(path, "its block") }
+    var handles = PipeHandles.none()
+    handles.put(0, move image)
+    handles.put(1, move sibling)
+    var taken = 0
+    while taken < length {
+        let piece = piece_len(length, taken)
+        var areas = PipeAreas.none()
+        lend_first(&var areas, taken, piece)
+        var errno = 0
+        if taken == 0 {
+            let req = ProcRequest.SpawnBegin(0, 0, 0, 0, 0o022, 0, 0, length, block.arg_bytes(),
+                                             block.fds_written())
+            errno = first_call(&proc, &req, ProcOp.SpawnBegin, &var handles, &areas).0
+        } else {
+            var none = PipeHandles.none()
+            errno = first_call(&proc, &ProcRequest.SpawnArgs(taken), ProcOp.SpawnArgs, &var none,
+                               &areas).0
+        }
+        if errno != 0 { return first_stop(path, "its spawn is refused") }
+        taken = taken + piece
+    }
+    var none = PipeHandles.none()
+    let (errno, pid) = first_call(&proc, &ProcRequest.SpawnGo(0), ProcOp.SpawnGo, &var none,
+                                  &PipeAreas.none())
+    if errno != 0 { return first_stop(path, "it does not start") }
+    print("SOS procd: first program {}: pid {}", path, pid)
+    true
+}
+
+/// 1 once a first program was not launched.
+static FIRST_FAILED: Atomic<Int>
+
+/// The launching thread, handed the address of a `Launch` that outlives it.
+/// It stops the launching at the first program that is not launched.
+func launch_thread(arg: UInt) unsafe sync -> UInt {
+    borrow var held = (arg as UnsafePointer<Launch>)[0..1] {
+        guard let proc = held[0].proc.take() else { return EXIT_FAILED }
+        var run = 0
+        while run < COUNT {
+            if not launch_one(&held[0].ns, &proc, run) {
+                FIRST_FAILED.store(1)
+                return EXIT_FAILED
+            }
+            run = run + 1
+        }
+        return EXIT_OK
+    }
+}
+
+// =============================================================================
+// The budget
+// =============================================================================
+
+// What the server's bounds need of each of its quota rows. Each is a sum of
+// bounds its declaration (`process.toml`) states in a comment.
+static ROW_THREADS: Int = 4
+static ROW_EVENTS: Int = 4
+static ROW_WAITERS: Int = 4
+static ROW_TIMERS: Int = 1
+static ROW_MEMORIES: Int = 136
+static ROW_MAPPINGS: Int = 16
+static ROW_HANDLES: Int = 1521
+static ROW_PIPES: Int = 8
+static ROW_ATTACHMENTS: Int = 460
+
+/// The handles it holds once it has started, beyond the serving ends it
+/// keeps: its System, Process, two Threads, Waiter, user pool, `namespaced`
+/// and `piped` inlets and the console's inlet its runtime prints through.
+static HANDLES_AT_REST: Int = 9
+
+/// Whether the row of `kind` holds at least `need`; when it does not, the
+/// server says which row and both numbers.
+func row_holds(kind: QuotaKind, name: String, need: Int) -> Bool {
+    let row = try sosmain.context().process().quota_get(kind) catch {
+        print("SOS procd: stopped: the {} row is unreadable: {}", name, error)
+        return false
+    }
+    if (row.limit as Int) < need {
+        print("SOS procd: stopped: the {} row is {} and its bounds need {}", name, row.limit, need)
+        return false
+    }
+    true
+}
+
+func rows_hold() -> Bool {
+    row_holds(QuotaKind.Thread, "threads", ROW_THREADS) &&
+        row_holds(QuotaKind.Event, "events", ROW_EVENTS) &&
+        row_holds(QuotaKind.Waiter, "waiters", ROW_WAITERS) &&
+        row_holds(QuotaKind.Timer, "timers", ROW_TIMERS) &&
+        row_holds(QuotaKind.Memory, "memories", ROW_MEMORIES) &&
+        row_holds(QuotaKind.Mapping, "mappings", ROW_MAPPINGS) &&
+        row_holds(QuotaKind.Handle, "handles", ROW_HANDLES) &&
+        row_holds(QuotaKind.Pipe, "pipes", ROW_PIPES) &&
+        row_holds(QuotaKind.Attachment, "attachments", ROW_ATTACHMENTS)
+}
+
+/// Whether a handle's rights hold every bit of `need`; when they do not, the
+/// server says which handle lacks which right.
+func rights_hold(held: Result<UInt32, SosStatus>, what: String, need: UInt32, right: String) -> Bool {
+    let have = try held catch {
+        print("SOS procd: stopped: the rights of {} are unreadable: {}", what, error)
+        return false
+    }
+    if (have & need) != need {
+        print("SOS procd: stopped: {} lacks {}", what, right)
+        return false
+    }
+    true
+}
+
+/// The rights it holds over what it was given: its System handle can create
+/// processes and mint siblings, its pool allocate, map and mint, and its
+/// `namespaced` and `piped` inlets mint.
+func rights_hold_all(pool: &Pool, piped: &PipeInlet, ns: &PipeInlet) -> Bool {
+    let held = try sosmain.context().system().rights() catch { 0 }
+    let system = Result<UInt32, SosStatus>.Ok(held)
+    return rights_hold(system, "its System handle", SystemRight.ProcessCreate as UInt32,
+                       "ProcessCreate") &&
+        rights_hold(system, "its System handle", SystemRight.Mint as UInt32, "Mint") &&
+        rights_hold(pool.rights(), "its pool", PoolRight.Allocate as UInt32, "Allocate") &&
+        rights_hold(pool.rights(), "its pool", PoolRight.Map as UInt32, "Map") &&
+        rights_hold(pool.rights(), "its pool", PoolRight.MapWrite as UInt32, "MapWrite") &&
+        rights_hold(pool.rights(), "its pool", PoolRight.Mint as UInt32, "Mint") &&
+        rights_hold(piped.rights(), "its piped inlet", PipeInletRight.Mint as UInt32, "Mint") &&
+        rights_hold(ns.rights(), "its namespaced inlet", PipeInletRight.Mint as UInt32, "Mint")
+}
+
+/// Whether the handles it holds once started are the ones it was budgeted:
+/// a window it did not release, or any handle it leaks, is over.
+func handles_at_rest(serving_ends: Int) -> Bool {
+    let row = try sosmain.context().process().quota_get(QuotaKind.Handle) catch {
+        print("SOS procd: stopped: the handles row is unreadable: {}", error)
+        return false
+    }
+    let held = (row.used as Int) - serving_ends
+    if held > HANDLES_AT_REST {
+        print("SOS procd: stopped: it holds {} handles at rest and its bounds count {}", held,
+              HANDLES_AT_REST)
+        return false
+    }
+    true
 }
 
 // =============================================================================
@@ -801,32 +1265,62 @@ func work(arg: UInt) unsafe sync -> UInt {
     code
 }
 
-func run() -> UInt {
+func run() unsafe -> UInt {
     var set = sosmain.take_boot_set()
     guard var ext_rec = set.take(TAG_EXTERNAL) else { return no_record("PipeOutlet", TAG_EXTERNAL) }
     guard let external = ext_rec.take_outlet() else { return no_record("PipeOutlet", TAG_EXTERNAL) }
     guard var piped_rec = set.take(TAG_PIPES) else { return no_record("PipeInlet", TAG_PIPES) }
     guard let piped = piped_rec.take_inlet() else { return no_record("PipeInlet", TAG_PIPES) }
+    guard var ns_rec = set.take(TAG_NS) else { return no_record("PipeInlet", TAG_NS) }
+    guard let ns = ns_rec.take_inlet() else { return no_record("PipeInlet", TAG_NS) }
     guard var pool_rec = set.take(TAG_USERS) else { return no_record("Pool", TAG_USERS) }
     guard let pool = pool_rec.take_pool() else { return no_record("Pool", TAG_USERS) }
+    // The RTC's window is read once and released.
+    guard var rtc_rec = set.take(TAG_RTC) else { return no_record("IoMemory", TAG_RTC) }
+    guard let window = rtc_rec.take_iomemory() else { return no_record("IoMemory", TAG_RTC) }
+    let offset = try read_offset(&window) catch { return failed("the clock offset", &error) }
+    let _ = move window
+    if not rows_hold() { return EXIT_FAILED }
+    if not rights_hold_all(&pool, &piped, &ns) { return EXIT_FAILED }
     let waiter = try sosmain.context().process().waiter_create() catch {
         return failed("the Waiter", &error)
     }
     var shell = Shell(core: Procd<KernelHost>.new(KernelHost.new(move waiter, move pool,
-                                                                  move piped)))
+                                                                  move piped, offset)),
+                       turns: Turns.new())
     let conn = shell.core.connect_external()
-    try shell.core.host.waiter.give(outlet: move external, key: KEY_CONN + (conn as UInt),
-                                    mode: AttachMode.Persistent) catch {
-        let (why, back) = move error
-        let _ = move back
-        return failed("the external connection's attach", &why)
+    if not handles_at_rest(1) { return EXIT_FAILED }
+    var pending: PipeOutlet? = move external
+    if COUNT == 0 {
+        try shell.core.host.watch(pending.take()!, conn) catch {
+            return failed("the external connection's attach", &error)
+        }
+        return serve(&var shell, conn, -1, &var pending)
     }
-    serve(&var shell, conn)
+    // The first programs are launched over a connection of their own, and the
+    // external one is attached once the launching is done.
+    let (inlet, outlet) = try sosmain.context().process().pipe_create() catch {
+        return failed("the first programs' connection", &error)
+    }
+    let launching = shell.core.connect_external()
+    try shell.core.host.watch(move outlet, launching) catch {
+        return failed("the first programs' connection's attach", &error)
+    }
+    var launch = Launch(ns: move ns, proc: move inlet)
+    let arg = ((&var launch) as UnsafePointer<Launch>) as UInt
+    let thread = try sosmain.context().process().thread_create(run: launch_thread, arg: arg,
+                                                              stack_top: first_stack_top()) catch {
+        return failed("the launching thread", &error)
+    }
+    try thread.start() catch { return failed("the launching thread's start", &error) }
+    let code = serve(&var shell, conn, launching, &var pending)
+    let _ = move launch
+    code
 }
 
 /// Every delivery, until the external connection's client is gone and no
 /// process is live.
-func serve(s: &var Shell, external: Int) -> UInt {
+func serve(s: &var Shell, external: Int, launching: Int, pending: &var PipeOutlet?) -> UInt {
     var external_gone = false
     while true {
         let wake = try s.core.host.waiter.wait() catch {
@@ -840,21 +1334,50 @@ func serve(s: &var Shell, external: Int) -> UInt {
             return failed("wait", &error)
         }
         let key = wake.key
-        if key >= KEY_PROC {
+        s.reap()
+        if key >= KEY_CLAIM {
+            s.claim_gone((key - KEY_CLAIM) as Int)
+        } else if key >= KEY_PROC {
             s.died((key - KEY_PROC) as Int)
         } else if key >= KEY_CONN {
             let conn = (key - KEY_CONN) as Int
-            if kind_of(&wake) == KIND_GONE {
-                if conn == external { external_gone = true }
-                s.core.disconnect(conn)
-            } else {
-                var w = move wake
-                let (_, what) = (move w).open()
-                match what {
-                    case Message(m, r) -> { s.message(conn, move m, move r) },
-                    case _ -> {},
+            var gone = kind_of(&wake) == KIND_GONE
+            if not gone {
+                if s.turns.won(conn) { s.round(conn) }
+                if s.core.is_open(conn) {
+                    match s.core.host.take_from(conn) {
+                        case Ok(pair) -> {
+                            let (m, r) = move pair
+                            s.message(conn, move m, move r)
+                        },
+                        case Err(why) -> {
+                            // A message that hands over handles finds the
+                            // table full and stays staged: it is taken again.
+                            if temporary(&why) {
+                                let me = try sosmain.context().process().thread_self() catch { continue }
+                                let _ = me.yield_now()
+                            } else if why == SosStatus.PeerClosed {
+                                gone = true
+                            }
+                        },
+                    }
                 }
             }
+            if gone {
+                if conn == external { external_gone = true }
+                s.core.disconnect(conn)
+                if conn == launching {
+                    if FIRST_FAILED.load() != 0 { return EXIT_FAILED }
+                    // The launching thread has let its end go: the external
+                    // connection is served from here.
+                    try s.core.host.watch(pending.take()!, external) catch {
+                        return failed("the external connection's attach", &error)
+                    }
+                }
+            }
+        }
+        if launching >= 0 {
+            if let status = s.core.ended() { return status as UInt }
         }
         if external_gone && s.core.process_count() == 0 { break }
     }

@@ -4242,7 +4242,7 @@ PROCD_SPAWN_OUT = [
     'SOS procdclient: SpawnBegin of the executable is answered',
     'SOS procdclient: SpawnFds carries the sink',
     'SOS procdclient: SpawnGo answers pid 1',
-    'SOS procdclient: fd1: child: pid=1 ppid=0 pgid=1 sid=1 argc=2 fds=1',
+    'SOS procdclient: fd1: child: pid=1 ppid=0 pgid=1 sid=1 argc=3 fds=1',
     'SOS procdclient: fd1: child: tags system=System pool=Pool namespace=Inlet '
     'piped=Inlet proc=Inlet signals=Outlet',
 ]
@@ -26583,6 +26583,15 @@ def _procd_scenarios():
     - `procd_zombie`: an ended child stays until it is reaped.
     - `procd_kill`: SIGKILL, a signal the child reads, and the refusals.
     - `procd_held`: a `Wait` posted before the child ends is answered by it.
+    - `procd_grand`: a child spawns a grandchild through the namespace inlet
+      its parent's chain gave it.
+    - `procd_exec`: a child execs another image, keeping its pid, and a
+      signal sent while the exec is half built reaches the new image; the
+      old image's end is no `Wait`'s answer.
+    - `procd_waitcap`: one more `Wait` than a connection holds answers the
+      oldest `EINTR`.
+    - `procd_claimdrop`: a `Wait` whose claim is let go is dropped, and does
+      not take the child's end from the next `Wait`.
     - `procd_faults`: a read outside the memory, and a bad buffer, are SIGSEGV.
     - `procd_nospawn`: a process started without the spawn right gets EPERM.
     - `procd_limit`: spawns end at `PROCS_MAX` with EAGAIN, zombies counted.
@@ -26642,6 +26651,38 @@ def _procd_scenarios():
             fd + "driver: scenario held",
             fd + "parent: a Wait held when the child ends is answered by its end",
             fd + "driver: held ended with status 0"]),
+        case("procd_grand", [
+            fd + "driver: scenario grand",
+            fd + "child: the grandchild is spawned",
+            fd + "child: the grandchild's end is exited 4",
+            fd + "parent: the child that spawned a grandchild ended",
+            fd + "driver: grand ended with status 0"]),
+        case("procd_rtc", [
+            client + "SpawnGo answers pid 1",
+            fd + "child: the record's clock offset is a date after 2020"]),
+        case("procd_exec", [
+            fd + "driver: scenario exec",
+            fd + "child: before exec",
+            fd + "parent: SIGTERM to a child with an exec half built is answered Ok",
+            fd + "child: the fence is in the ring",
+            fd + "child: execd exec=true",
+            fd + "child: execd got signal 15 held across the exec",
+            fd + "parent: the exec kept the pid, and Wait reads the new image's end",
+            fd + "parent: the old image's end was no answer of a Wait",
+            fd + "driver: exec ended with status 0"]),
+        case("procd_exec_pid1", [
+            client + "SpawnGo answers pid 1",
+            fd + "child: pid=1 ppid=0 pgid=1 sid=1 argc=3 fds=1",
+            fd + "child: execdone pid=1 ppid=0 exec=true"]),
+        case("procd_waitcap", [
+            fd + "driver: scenario waitcap",
+            fd + "parent: the oldest of one Wait too many is answered EINTR",
+            fd + "parent: the child's end answers one of the Waits that were held",
+            fd + "driver: waitcap ended with status 0"]),
+        case("procd_claimdrop", [
+            fd + "driver: scenario claimdrop",
+            fd + "parent: a Wait whose claim was let go left the child's end to the next Wait",
+            fd + "driver: claimdrop ended with status 0"]),
         case("procd_faults", [
             fd + "driver: scenario faults",
             fd + "parent: a read outside the process's memory is read as SIGSEGV",
@@ -26754,6 +26795,46 @@ def _procd_mutants(cases):
              mutate=[("package", "drivers/procserve", "src/core.saw",
                       "case Some(reply) -> try! self.answers.push(Delivery(ticket: w.ticket, reply: reply)),",
                       "case Some(_) -> try! self.answers.push(Delivery(ticket: w.ticket, reply: Reply.refused(Errno.EINTR))),")]),
+        dict(by["procd_grand"], name="procd_grand_mutant_namespace", expect_red=True,
+             red_by=["driver: scenario grand"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "        try child.give(inlet: move namespace, tag: TAG_NAMESPACE) catch {",
+                      "        try child.give(inlet: move namespace, tag: TAG_NAMESPACE + 100) catch {")]),
+        dict(by["procd_rtc"], name="procd_rtc_mutant_offset", expect_red=True,
+             red_by=["FAILED: child: the record's clock offset"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "    return seconds * NANOS - (mono as Int64)\n",
+                      "    return 0 * seconds - (mono as Int64)\n")]),
+        dict(by["procd_exec"], name="procd_exec_mutant_kill", expect_red=True,
+             red_by=["FAILED: child: the exec returned"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "        self.host.kill(old_kpid, SIGKILL)\n        try! self.retired.push(old_kpid)\n",
+                      "        try! self.retired.push(old_kpid)\n")]),
+        dict(by["procd_exec"], name="procd_exec_mutant_fence", expect_red=True,
+             red_by=["FAILED: child: the fence is in the ring"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "self.procs[owner].fence_due = not self.host.post_fence(self.procs[owner].kpid)",
+                      "self.procs[owner].fence_due = false")]),
+        dict(by["procd_exec"], name="procd_exec_mutant_held", expect_red=True,
+             red_by=["FAILED: child: the signal held across the exec did not arrive"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "            self.deliver(idx, signal, sender)\n        }\n    }\n\n    func spawn_begin",
+                      "            let _ = sender\n        }\n    }\n\n    func spawn_begin")]),
+        dict(by["procd_exec_pid1"], name="procd_exec_pid1_mutant_flag", expect_red=True,
+             red_by=["execdone pid=1 ppid=0 exec=true"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "if exec { record_flags = record_flags | RECORD_EXEC }",
+                      "if false { record_flags = record_flags | RECORD_EXEC }")]),
+        dict(by["procd_waitcap"], name="procd_waitcap_mutant_cap", expect_red=True,
+             red_by=["the oldest of one Wait too many is answered EINTR"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "if self.conns[c].waits.len() >= WAITS_HELD_MAX {",
+                      "if self.conns[c].waits.len() >= WAITS_HELD_MAX + 1 {")]),
+        dict(by["procd_claimdrop"], name="procd_claimdrop_mutant_gone", expect_red=True,
+             red_by=["left the child's end to the next Wait"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "            s.claim_gone((key - KEY_CLAIM) as Int)\n",
+                      "            let _ = key\n")]),
         dict(by["procd_faults"], name="procd_faults_mutant_fault", expect_red=True,
              red_by=["a bad buffer is read as SIGSEGV"],
              mutate=[("package", "drivers/procserve", "src/death.saw",
@@ -26842,6 +26923,199 @@ def _procd_mutants(cases):
 
 
 TEST_CASES += _procd_mutants(TEST_CASES)
+
+
+def _procd_budget():
+    """`procd` checks at its start what its bounds need and says what is
+    short, then stops. Each case is the `procd_wait` image with one thing
+    short, held by the line `procd` stops with; the mutant of each leaves its
+    check out, so no line comes.
+
+    - `procd_budget_rows`: a row below what the bounds need (a build whose
+      constant is above the declaration's row).
+    - `procd_budget_system`: a System handle without `Mint`.
+    - `procd_budget_piped`: a `piped` inlet without `Mint`.
+    - `procd_budget_ns`: a `namespaced` inlet without `Mint`.
+    - `procd_budget_window`: the RTC's window is kept past the offset's read,
+      so it holds more handles than it was budgeted.
+    """
+    main = "src/main.saw"
+    pkg = "drivers/svc-proc"
+
+    def case(name, image, line, mutate):
+        return {
+            "name": name,
+            "arches": ["arm64"],
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {"arm64": image},
+            "expect_out": ["{banner}", line],
+            "expect_clean_exit": False,
+            "mutate": mutate,
+        }
+
+    rows = case("procd_budget_rows", "procd_spawn_arm64.toml",
+                "SOS procd: stopped: the handles row is 1600 and its bounds need 5000",
+                [("package", pkg, main, "static ROW_HANDLES: Int = 1521",
+                  "static ROW_HANDLES: Int = 5000")])
+    system = case("procd_budget_system", "procd_spawn_arm64.toml",
+                  "SOS procd: stopped: its System handle lacks Mint",
+                  [("package", pkg, "process.toml", '"process-create", "mint",',
+                    '"process-create",')])
+    piped = case("procd_budget_piped", "procd_budget_piped_arm64.toml",
+                 "SOS procd: stopped: its piped inlet lacks Mint", [])
+    ns = case("procd_budget_ns", "procd_spawn_arm64.toml",
+              "SOS procd: stopped: its namespaced inlet lacks Mint",
+              [("package", pkg, "process.toml", 'protocol = "nsproto"\ntag = 6',
+                'protocol = "nsproto"\ntag = 6\nrights = ["post", "wait", "transfer"]')])
+    window = case("procd_budget_window", "procd_spawn_arm64.toml",
+                  "SOS procd: stopped: it holds 10 handles at rest and its bounds count 9",
+                  [("package", pkg, main, "    let _ = move window\n",
+                    "    var kept = Vector<IoMemory>()\n    try! kept.push(move window)\n")])
+    return [
+        rows, system, piped, ns, window,
+        dict(rows, name="procd_budget_rows_mutant_check", expect_red=True,
+             red_by=["procd: stopped"],
+             mutate=rows["mutate"] + [
+                 ("package", pkg, main, "    if not rows_hold() { return EXIT_FAILED }\n", "")]),
+        dict(system, name="procd_budget_system_mutant_check", expect_red=True,
+             red_by=["procd: stopped"],
+             mutate=system["mutate"] + [
+                 ("package", pkg, main, "    if not rights_hold_all(&pool, &piped, &ns) { return EXIT_FAILED }\n", "")]),
+        dict(piped, name="procd_budget_piped_mutant_check", expect_red=True,
+             red_by=["procd: stopped"],
+             mutate=[("package", pkg, main, "    if not rights_hold_all(&pool, &piped, &ns) { return EXIT_FAILED }\n", "")]),
+        dict(ns, name="procd_budget_ns_mutant_check", expect_red=True,
+             red_by=["procd: stopped"],
+             mutate=ns["mutate"] + [
+                 ("package", pkg, main,
+                  " &&\n        rights_hold(ns.rights(), \"its namespaced inlet\", "
+                  "PipeInletRight.Mint as UInt32, \"Mint\")",
+                  "")]),
+        dict(window, name="procd_budget_window_mutant_check", expect_red=True,
+             red_by=["procd: stopped"],
+             mutate=window["mutate"] + [
+                 ("package", pkg, main, "    if not handles_at_rest(1) { return EXIT_FAILED }\n", "")]),
+    ]
+
+
+TEST_CASES += _procd_budget()
+
+
+def _procd_fair():
+    """`procd_fair`: no source of work starves another. `procd`'s first
+    program, pid 1, hangs; the client's connection is attached after it, so
+    the Waiter delivers that connection first. The client stages a SIGKILL to
+    pid 1 and questions about it behind it, all before `procd` runs, on the
+    core they share. `procd` is the init, so it stops when it has read pid 1's
+    end: a loop that reads it before each request stops with questions
+    unanswered, and one that serves the connection until it is empty answers
+    them all.
+
+    The image gives `procd` no `procdlog`, and the case holds its ELF to have
+    no `report_end`, the function of the per-death line.
+
+    - `procd_log_quiet_red`: the same hold over an image that does give
+      `procdlog`, which must refuse by the symbol.
+    - `procd_fair_mutant_sweep`: the read of the ended processes takes the
+      ones still running for ended, so `procd` stops as the init before it
+      has served the SIGKILL.
+    - `procd_fair_mutant_check`: the loop does not read the ended processes
+      before a request.
+    """
+    case = {
+        "name": "procd_fair",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "procd_fair_arm64.toml"},
+        "expect_out": [
+            "{banner}",
+            "SOS procd: first program /bin/child: pid 1",
+            "SOS procdfair: procd stopped with questions staged",
+            "root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    }
+    case["process_symbols_absent"] = [("procd", "report_end")]
+    check = ("package", "drivers/svc-proc", "src/main.saw", "        s.reap()\n", "")
+    return [
+        case,
+        dict(case, name="procd_fair_mutant_sweep", expect_red=True,
+             red_by=["FAILED"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "if (death.status >> STATUS_KIND_SHIFT) != 0 {",
+                      "if (death.status >> STATUS_KIND_SHIFT) == 0 {")]),
+        dict(case, name="procd_fair_mutant_check", expect_red=True,
+             red_by=["FAILED: procd answered every staged question"],
+             mutate=[check]),
+    ]
+
+
+TEST_CASES += _procd_fair()
+
+
+def _procd_first():
+    """`procd_first`: the stock root launches `procd`, which launches its build
+    input's first program as pid 1, opening it and asking its `Image` through
+    its own `namespaced` inlet. The program checks that it is pid 1 with no
+    parent and was given its environment, spawns a child of its own (so it
+    has the spawn right), reads its end and exits with what it found; `procd`
+    ends with pid 1's status and root stops the machine.
+
+    - `procd_first_mutant_env`: the program is launched without its
+      environment.
+    - `procd_first_mutant_right`: a child of a connection no process owns
+      starts without the spawn right.
+    """
+    case = {
+        "name": "procd_first",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "procd_first_arm64.toml"},
+        "expect_out": [
+            "{banner}",
+            "SOS procd: first program /bin/child: pid 1",
+            "SOS procd: ended status=1536 spawns=0 handles=0 records=0",
+            "SOS procd: ended status=0 spawns=0 handles=0 records=0",
+            "root: procd ended status=65536"],
+        "expect_absent": ["stopped"],
+        "expect_tail": "root: procd ended status=65536",
+        "expect_clean_exit": True,
+    }
+    return [
+        case,
+        dict(case, name="procd_first_mutant_env", expect_red=True,
+             red_by=["ended status=768"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "    let env = envs(run)\n",
+                      "    let env = Vector<String>()\n")]),
+        dict(case, name="procd_first_mutant_right", expect_red=True,
+             red_by=["ended status=1024"],
+             mutate=[("package", "drivers/procserve", "src/core.saw",
+                      "let may_spawn = self.conn_may_spawn(c) &&",
+                      "let may_spawn = false &&")]),
+    ]
+
+
+TEST_CASES += _procd_first()
+
+
+def _procd_log_red(cases):
+    by = {c["name"]: c for c in cases}
+    return [
+        {
+            "name": "procd_log_quiet_red",
+            "arches": ["arm64"],
+            "src": by["procd_wait"]["src"],
+            "image_file": by["procd_wait"]["image_file"],
+            "process_symbols_absent": [("procd", "report_end")],
+            "expect_build_error": "symbols containing 'report_end'",
+            "expect_clean_exit": False,
+        },
+    ]
+
+
+TEST_CASES += _procd_log_red(TEST_CASES)
 
 
 def _tmpfs_mutants(cases):
@@ -30835,6 +31109,18 @@ HOSTED_MUTANTS = [
          new='self.covered.has(&target) ||',
          test='aliases',
          why="a Lookup of an alias's name is not EXDEV"),
+    dict(name='procserve-turns-no-pass', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/turns.saw',
+         old='let again = conn == self.last',
+         new='let again = false',
+         test='turns',
+         why='a connection that wins every delivery is never made to share'),
+    dict(name='procserve-turns-skips-one', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/turns.saw',
+         old='        step = step + 1\n    }\n    move out',
+         new='        step = step + 2\n    }\n    move out',
+         test='turns',
+         why='a pass skips every other connection'),
 ]
 
 # The link the builder's manifest reaches the sawlang checkout's packages
@@ -34039,7 +34325,30 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
         # description of the case it mutates: the image is named for that.
         with open(description, "rb") as f:
             elf = os.path.join(out, f"{tomllib.load(f)['image']['name']}.elf")
+    _check_process_symbols(case, out)
     return elf, printed
+
+
+def _check_process_symbols(case, out):
+    """Hold a described image's processes to the case's
+    `process_symbols_absent`, a list of `(process, text)`: the process's ELF
+    in the image's build directory `out` has no symbol that contains `text`.
+    Code a build input leaves out is shown absent by its symbols."""
+    for process, text in case.get("process_symbols_absent", ()):
+        found = glob.glob(os.path.join(out, process, "*.elf"))
+        if len(found) != 1:
+            raise ToolError(f"{case['name']}: expected one ELF of the process "
+                            f"{process} in {out}, found {found}")
+        nm = _llvm_tool("llvm-nm", _split_sawc_clang())
+        names = set()
+        for line in _run([nm, found[0]]).stdout.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) == 3:
+                names.add(fields[2])
+        has = sorted(name for name in names if text in name)
+        if has:
+            raise ToolError(f"{case['name']}: the process {process} has "
+                            f"symbols containing {text!r}: {', '.join(has)}")
 
 
 def _process_image(pkg, role, arch):
