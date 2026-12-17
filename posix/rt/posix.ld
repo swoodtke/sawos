@@ -30,17 +30,12 @@ INCLUDE user.ld
 /* The writable sections the C runtime reads before it runs a program, put
  * before `.data`, at the end of the read-only segments.
  *
- * lld makes the arrays and the thread-local image read-only after relocation
- * (a GNU_RELRO header), and starts a PT_LOAD where those end. That is
+ * Every POSIX image links with `-z norelro` (its manifest's `link-flags`):
+ * lld would otherwise make the arrays and the thread-local image read-only
+ * after relocation (a GNU_RELRO header) and start a PT_LOAD where those end,
  * mid-page, and the image loader refuses an image in which two segments share
- * a page (`BadImage`). `-z norelro` links the board's order into one writable
- * segment, but a package's manifest and Blade have no way to pass a linker
- * flag, so the layout is made to hold without it: `.sospad`, a byte that
- * begins a page, comes after the arrays and before the thread-local image.
- * Where the image is read-only after relocation the page break is inside its
- * segment, and where it is not (an empty `.tdata`, which lld leaves out of
- * the header) the segment that follows starts at the pad; and `.data`, which
- * the board script starts on a page, begins the next segment either way. */
+ * a page (`BadImage`). Without the header the board's order is one writable
+ * segment. */
 SECTIONS {
     .init_array : ALIGN(8) {
         __init_array_start = .;
@@ -54,10 +49,6 @@ SECTIONS {
         KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
         KEEP(*(.fini_array .dtors))
         __fini_array_end = .;
-    } > IMAGE
-
-    .sospad : ALIGN(4096) {
-        BYTE(0)
     } > IMAGE
 
     .tdata : ALIGN(16) {

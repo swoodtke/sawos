@@ -33,7 +33,6 @@ import kcore.limits.{
     MAX_EVENTS,
     MAX_INTERRUPTS,
     MAX_SLAB_EXTENTS,
-    MAX_WAITERS,
     NO_ATTACHMENT,
     NO_EVENT,
     NO_INTERRUPT,
@@ -59,7 +58,7 @@ import kcore.span.{HeldSpan, NO_HELD_SPAN}
 import kcore.time.{catch_up_timer, saturating_add, timers}
 // Process is a waitable kind, so the per-kind matrix below reads the process
 // slot. `process` must not import this module.
-import kcore.pslot.{process_records, ProcessState}
+import kcore.pslot.{process_records}
 
 /// The kinds that can be attached to a Waiter: the waitable kinds, and only
 /// those.
@@ -101,8 +100,8 @@ public(package) enum WaitableKind: UInt8 {
 
 /// A waitable the dispatch has resolved: which table, which slot.
 public(package) struct Waitable {
-    public(package) kind: WaitableKind,
-    public(package) slot: Int,
+    kind: WaitableKind,
+    slot: Int,
 }
 
 /// One Event (spec §2.4): the accumulating non-blocking notification.
@@ -123,24 +122,24 @@ public(package) struct Waitable {
 /// Slot indices are stored plus one so that zero means "none", which is what a
 /// zeroed static already says.
 public(package) struct EventSlot {
-    public(package) state: SlotState,
+    state: SlotState,
     /// The process charged for this Event, or `NO_PROCESS` once that process
     /// has died and disowned it (spec §2.10). Test for that before using it
     /// as an index.
-    public(package) process: Int,
+    process: Int,
     /// §2.4's per-Event accumulation mode, fixed at creation.
-    public(package) mode: EventMode,
+    mode: EventMode,
     /// The accumulated word. Non-zero = ready.
-    public(package) word: UInt,
+    word: UInt,
     /// The attachment naming this event (slot + 1); 0 = unattached.
-    public(package) attachment: Int,
+    attachment: Int,
     /// Handle entries naming this event, plus its attachment, plus the staged
     /// messages that carry it.
     ///
     /// The attachment counts, so an attached Event cannot reach zero: nothing
     /// frees a waitable out from under the Waiter watching it. The Waiter's own
     /// death detaches first, and that decrement may take this one to zero.
-    public(package) refs: UInt16,
+    refs: UInt16,
 }
 
 /// Where an Interrupt is in its life (spec §2.10).
@@ -176,35 +175,35 @@ public(package) enum InterruptState: UInt8 {
 /// There is no owner. An Interrupt lives as long as its one name, not as long
 /// as the process that bound it, so nothing sweeps the slab by process.
 public(package) struct InterruptSlot {
-    public(package) state: InterruptState,
+    state: InterruptState,
     /// The IRQ line this object is bound to. Meaningful only while it is live:
     /// once it is invalid the line may be bound to another Interrupt, and
     /// nothing reads this field (`waitable_answer`, `interrupt_by_line`).
-    public(package) line: UInt,
+    line: UInt,
     /// Fired and not yet acked. Non-false = ready, in §2.2's sense.
-    public(package) pending: Bool,
+    pending: Bool,
     /// When the kernel claimed the fire that no thread has been given yet, in
     /// `hal.timer_now_ns()` time; 0 when there is none. Delivering the fire to
     /// a thread (`mark_interrupt_latency`) moves it into the thread and
     /// clears it here, so a fire is measured once however many waits find it
     /// pending, and a later claim finds the field free.
-    public(package) fired_at: UInt64,
+    fired_at: UInt64,
     /// When this Interrupt was bound. A thread's mark names a slot, and the
     /// slot can be freed and bound again before the thread runs; a claim
     /// older than the binding belongs to the Interrupt that was there, and
     /// is not counted (`stamp_interrupt_latency`).
-    public(package) bound_at: UInt64,
+    bound_at: UInt64,
     /// Fires measured since the last `InterruptOp.Latency` read.
-    public(package) fires: UInt64,
+    fires: UInt64,
     /// The longest interval measured since that read, in nanoseconds.
-    public(package) worst_ns: UInt64,
+    worst_ns: UInt64,
     /// The attachment naming this interrupt (slot + 1); 0 = unattached.
-    public(package) attachment: Int,
+    attachment: Int,
     /// Handle entries naming this interrupt, plus the staged message that
     /// carries it, plus its attachment. The attachment is not a name: when the
     /// last name goes the Interrupt is destroyed whatever this says
     /// (`interrupt_names`), and the slot is returned when this reaches zero.
-    public(package) refs: UInt16,
+    refs: UInt16,
 }
 
 /// How many of `slot`'s references are its name: handle entries and staged
@@ -236,23 +235,23 @@ public(package) func interrupt_names(slot: InterruptIndex) -> UInt16 {
 /// Each waitable keeps a single `attachment` field, which answers the only
 /// question the signal side asks: who, if anyone, is watching me.
 public(package) struct Attachment {
-    public(package) state: SlotState,
+    state: SlotState,
     /// Which table `target` indexes.
-    public(package) kind: WaitableKind,
+    kind: WaitableKind,
     /// The waitable's slot in that table.
-    public(package) target: Int,
+    target: Int,
     /// The Waiter this attachment belongs to (slot index, 0-based).
-    public(package) waiter: Int,
+    waiter: Int,
     /// The word-sized key the attacher supplied (§2.2). The kernel stores it
     /// and hands it back; it never interprets it.
-    public(package) key: UInt,
+    key: UInt,
     /// Detach at delivery. Set from `WAITER_ADD_ONESHOT` at the attach, and
     /// read once, when a record for this attachment's key is copied out (never
     /// at mere readiness). One-shot is the attacher's choice per attachment,
     /// like the key, which is why it is a field here and not a bit on the
     /// waitable. It is a `Bool` rather than the userspace `AttachMode` enum
     /// because the kernel's question is a yes/no about this attachment.
-    public(package) oneshot: Bool,
+    oneshot: Bool,
     /// The attachment owns the object. Set from `WAITER_ADD_CONSUMING` at the
     /// attach. A persistent-consuming attachment on a `PipeOutlet` is the
     /// completion-queue server, and its delivery is the take itself rather than
@@ -261,14 +260,14 @@ public(package) struct Attachment {
     ///
     /// `oneshot` says what happens to the attachment at delivery; this says who
     /// owns the object while it lives.
-    public(package) owns: Bool,
+    owns: Bool,
     /// The process its `QuotaKind.Attachment` row was charged to: the one that
     /// made the `Add`, whoever holds the Waiter, or `NO_PROCESS` once that
     /// process's teardown has disowned it (spec §2.9). The free credits it
     /// (`free_attachment`).
-    public(package) charged: ProcessIndex,
+    charged: ProcessIndex,
     /// Next attachment on that waiter's list (slot + 1).
-    public(package) link: Int,
+    link: Int,
 }
 
 // Each table wraps a `Slab<T, N>`: the array is extent 0 and `MAX_<KIND>` is
@@ -558,10 +557,10 @@ public(package) func waitable_attachment(kind: WaitableKind, slot: Int) -> Int {
 
 /// Record (or clear, with 0) which attachment names this waitable.
 ///
-/// `unsafe` though it names nothing unsafe: the field is the waitable's only
-/// link to its Waiter, so the caller owes the attachment it names, or a
-/// delivery would reach a Waiter that never attached it.
-public(package) func set_waitable_attachment(kind: WaitableKind, slot: Int, a: Int) unsafe {
+/// The field is the waitable's only link to its Waiter, so the caller must
+/// hold the attachment it names, or a delivery would reach a Waiter that
+/// never attached it.
+public(package) func set_waitable_attachment(kind: WaitableKind, slot: Int, a: Int) {
     match kind {
         case Event -> { events().at(EventIndex(slot)).attachment = a },
         case Interrupt -> { interrupts().at(InterruptIndex(slot)).attachment = a },
@@ -790,10 +789,9 @@ public(package) func waitable_answer(kind: WaitableKind, slot: Int) -> WaitAnswe
 ///     un-dies, so the next wait on the same attachment answers the same §8
 ///     word, and a waiter attaching after the death is told at once.
 ///
-/// `unsafe` though it names nothing unsafe: it spends the level, so the
-/// caller owes a delivery of this waitable's answer, or a word or a reply
-/// would be lost unread.
-public(package) func waitable_consume(kind: WaitableKind, slot: Int) unsafe {
+/// It spends the level, so the caller must be delivering of this waitable's
+/// answer, or a word or a reply would be lost unread.
+public(package) func waitable_consume(kind: WaitableKind, slot: Int) {
     match kind {
         // Read-and-clear is one act: `deliver_attachment` read the word a few
         // lines earlier in the same interrupts-masked region, so no signal can
@@ -843,10 +841,10 @@ public(package) func waitable_consume(kind: WaitableKind, slot: Int) unsafe {
 /// which is a ring slot's body and nothing else. Both zero is the word-payload
 /// case, and the copy-out is sized to the delivery rather than to the buffer.
 public(package) struct WaitAnswer {
-    public(package) tag: WaitTag,
-    public(package) payload: UInt,
-    public(package) body_len: UInt,
-    public(package) body_src: UInt,
+    tag: WaitTag,
+    payload: UInt,
+    body_len: UInt,
+    body_src: UInt,
 }
 
 /// The first attachment of `w` whose waitable is ready, or `NO_ATTACHMENT`.
@@ -900,9 +898,9 @@ public(package) func waiter_ready_attachment(w: WaiterIndex) -> AttachmentIndex 
 /// `p`). A walk with a trailing pointer, as `unjoin_process` does: a thread is
 /// on at most one list.
 ///
-/// `unsafe` though it names nothing unsafe: `p` must be dying, or a thread of a
-/// live process would be left parked on no list, and its wait never answered.
-public(package) func unblock_process(p: ProcessIndex) unsafe {
+/// `p` must be dying, or a thread of a live process would be left parked on
+/// no list, and its wait never answered.
+public(package) func unblock_process(p: ProcessIndex) {
     var w = WaiterIndex(0)
     while w < waiters().capacity() {
         match waiters().at(w).state {
@@ -1036,11 +1034,10 @@ public(package) func block_on_call_room(slot: ThreadIndex, c: PipeIndex,
 /// parked and wants one, and by the room resume, which runs in whichever thread
 /// freed the slot and must not preempt itself for somebody else's park.
 ///
-/// `unsafe` though it names nothing unsafe: the caller owes the claim
-/// reference the tie stands for, and `x` must have no thread tied already, or
-/// a reply would wake the wrong thread.
+/// The caller must hold the claim reference the tie stands for, and `x` must
+/// have no thread tied already, or a reply would wake the wrong thread.
 public(package) func tie_call_reply(slot: ThreadIndex, x: ExchangeIndex,
-                                    dst: HeldSpan, word: UInt) unsafe {
+                                    dst: HeldSpan, word: UInt) {
     borrow var thread = threads().at(slot) {
         thread.state = ThreadState.Blocked
         thread.wait_buf = dst
@@ -1064,10 +1061,10 @@ public(package) func block_on_call_reply(slot: ThreadIndex, x: ExchangeIndex,
 /// does not touch the reference the claim held, nor a borrowed handle; each
 /// caller owns those decisions.
 ///
-/// `unsafe` though it names nothing unsafe: it forgets the tie whatever the
-/// thread is doing, so `slot` must be the thread whose call is over, or a
-/// parked caller would be left with nothing to answer it.
-public(package) func clear_pending_call(slot: ThreadIndex) unsafe {
+/// It forgets the tie whatever the thread is doing, so `slot` must be the
+/// thread whose call is over, or a parked caller would be left with nothing
+/// to answer it.
+public(package) func clear_pending_call(slot: ThreadIndex) {
     borrow var thread = threads().at(slot) {
         if thread.call_claim != 0 {
             exchanges().at(ExchangeIndex(thread.call_claim - 1)).caller = 0

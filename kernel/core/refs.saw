@@ -83,16 +83,13 @@ import sosabi.{EventMode, FaultReason, NO_HANDLE, CALL_NOT_STAGED, ObjType,
                PipeMsgRecord, PipeSendRecord, PipeTakeRecord, WaitBuffer,
                WaitTag,
                pipe_msg_body_offset, pipe_reply_rights, pipe_request_rights,
-               rights_allow_transfer,
-               pipe_msg_record_bytes, wait_meta_end_bytes, wait_prefix_bytes,
-               wait_record_bytes}
+               rights_allow_transfer, wait_meta_end_bytes, wait_prefix_bytes}
 import kcore.limits.{AttachmentIndex, BodyIndex, EventIndex, ExchangeIndex,
-                     InterruptIndex, IoMemoryIndex, MAX_IOMEMORIES,
-                     MAX_MEMORIES, MappingIndex, MemoryIndex, NO_EXCHANGE,
+                     InterruptIndex, IoMemoryIndex, MappingIndex, MemoryIndex, NO_EXCHANGE,
                      NO_PROCESS, NO_THREAD, PIPE_INFLIGHT, PipeIndex,
                      ProcessIndex, ThreadIndex, TimerIndex, WaiterIndex}
 import kcore.diag.{fatal_kernel}
-import kcore.result.{op_ok, op_status, op_status_value, op_value,
+import kcore.result.{op_status, op_status_value, op_value,
                      write_result}
 import kcore.threads.{current_thread, NEED_RESCHED, threads, ThreadState,
                       a_thread_is_running, frame_slot, free_thread_slot,
@@ -124,7 +121,6 @@ import kcore.objects.{
     pipe_idle,
     pipes,
     msg_kind_of,
-    no_staged_ref,
     staged_count,
     take_staged,
     handle_word_index,
@@ -133,7 +129,6 @@ import kcore.objects.{
     mint_handle,
     mint_capped,
     mint_refusal,
-    quota_credit,
     credit_shared,
     stage_peek,
     stage_pop,
@@ -581,7 +576,7 @@ func destroy_interrupt(slot: InterruptIndex) {
 /// raise.
 func settle_exchange(x: ExchangeIndex) {
     let c = exchange_pipe(x)
-    var held = exchange_settle(x)
+    let held = exchange_settle(x)
     release_staged(&held)
     match pipes().at(c).state {
         case Free -> {},
@@ -625,9 +620,9 @@ public(package) func unref_object(kind: ObjType, slot: Int) {
 /// all wait on has ceased to exist, so every one is answered. It is
 /// process-blind, like every wake.
 ///
-/// `unsafe` though it names nothing unsafe: `w` must be ceasing to exist, or
-/// threads parked on a live Waiter are answered `Revoked` for nothing.
-public(package) func revoke_blocked(w: WaiterIndex) unsafe {
+/// `w` must be ceasing to exist, or threads parked on a live Waiter are
+/// answered `Revoked` for nothing.
+public(package) func revoke_blocked(w: WaiterIndex) {
     var cur = borrow var waiter = waiters().at(w) {
         let head = waiter.blocked
         waiter.blocked = 0
@@ -683,7 +678,7 @@ public(package) func revoke_blocked(w: WaiterIndex) unsafe {
 ///
 /// The pair is written here, once, as every wake writes a parked thread's.
 ///
-/// `unsafe` though it names nothing unsafe: `t` must be parked wakeable.
+/// `t` must be parked wakeable.
 public(package) func end_park(t: ThreadIndex, status: SosStatus) unsafe {
     let (holder, room, claim, word) = borrow var thread = threads().at(t) {
         let found = (thread.lock_holder, thread.call_pipe, thread.call_claim,
@@ -1198,8 +1193,8 @@ public(package) func unref_waitable(kind: WaitableKind, slot: Int) {
 /// The handle slots a rendezvous produced in the taker's table: one kind byte
 /// and one word per message slot, both zero for an empty or a dead one.
 public(package) struct StagedHandles {
-    public(package) kinds: [UInt8; PIPE_MSG_HANDLES],
-    public(package) words: [UInt; PIPE_MSG_HANDLES],
+    kinds: [UInt8; PIPE_MSG_HANDLES],
+    words: [UInt; PIPE_MSG_HANDLES],
 }
 
 /// The fixed prefix of a delivered-message record, in kernel memory: everything
@@ -1216,11 +1211,11 @@ public(package) struct StagedHandles {
 /// The handle words end on a doubleword boundary on both word sizes (`sosabi`
 /// asserts it), so the sender follows them with no gap of its own.
 public(package) struct PipeMsgPrefix {
-    public(package) meta: PipeMsgMeta,
-    public(package) pad: [UInt8; MSG_META_PAD],
-    public(package) handles: [UInt; PIPE_MSG_HANDLES],
-    public(package) areas: [UInt; PIPE_MSG_AREAS],
-    public(package) sender: UInt64,
+    meta: PipeMsgMeta,
+    pad: [UInt8; MSG_META_PAD],
+    handles: [UInt; PIPE_MSG_HANDLES],
+    areas: [UInt; PIPE_MSG_AREAS],
+    sender: UInt64,
 }
 
 /// The bytes between the meta (one length byte, one kind byte per handle slot
@@ -1236,8 +1231,8 @@ static_assert((1 + PIPE_MSG_HANDLES + PIPE_MSG_AREAS + MSG_META_PAD)
 /// What a delivered record says of a request's areas: each slot's access and
 /// length, as the stage wrote them into the exchange. Zero for an absent slot.
 public(package) struct LentAreas {
-    public(package) access: [UInt8; PIPE_MSG_AREAS],
-    public(package) lens: [UInt; PIPE_MSG_AREAS],
+    access: [UInt8; PIPE_MSG_AREAS],
+    lens: [UInt; PIPE_MSG_AREAS],
 }
 
 /// No area lent: what every reply, and every message that lends nothing,
@@ -1272,8 +1267,8 @@ static_assert(sizeof<PipeMsgPrefix>() == sizeof<PipeMsgRecord>() - PIPE_BODY_BYT
 /// the word zero-extended to a doubleword is the same bytes with the padding
 /// written as zero and no stack bytes to leak.
 public(package) struct PipeTakePrefix {
-    public(package) request: UInt64,
-    public(package) msg: PipeMsgPrefix,
+    request: UInt64,
+    msg: PipeMsgPrefix,
 }
 
 static_assert(sizeof<PipeTakePrefix>() == sizeof<PipeTakeRecord>() - PIPE_BODY_BYTES,
@@ -1688,7 +1683,7 @@ public(package) func pipe_drop_staged(c: PipeIndex) {
             // The link is read before the settle and the release runs after it,
             // so the walk holds nothing a cascade could invalidate: `cur` is
             // already the next node and `x` is already off the list.
-            var held = exchange_settle(x)
+            let held = exchange_settle(x)
             release_staged(&held)
         }
     }
@@ -2086,10 +2081,10 @@ public(package) func wake_one_waiter(w: WaiterIndex,
 /// ending and a pipe's levels. None of them knows anything about waiters
 /// beyond the attachment field.
 ///
-/// `unsafe` though it names nothing unsafe: the caller must have made the
-/// waitable ready, or the Waiter is woken with a record for a level that is not
-/// raised, and the delivery spends what it carried.
-public(package) func notify_ready(kind: WaitableKind, slot: Int) unsafe {
+/// The caller must have made the waitable ready, or the Waiter is woken with
+/// a record for a level that is not raised, and the delivery spends what it
+/// carried.
+public(package) func notify_ready(kind: WaitableKind, slot: Int) {
     let a = waitable_attachment(kind, slot)
     if a == 0 {
         return
@@ -2526,9 +2521,9 @@ func resume_call_room(t: ThreadIndex, c: PipeIndex) unsafe -> Bool {
 /// (they hold no exchange and no reference), so by the time any reference is
 /// dropped this process has none left for a delivery to find.
 ///
-/// `unsafe` though it names nothing unsafe: `p` must be dying, or its parked
-/// callers would be left parked with nothing to answer them.
-public(package) func release_pending_calls(p: ProcessIndex) unsafe {
+/// `p` must be dying, or its parked callers would be left parked with
+/// nothing to answer them.
+public(package) func release_pending_calls(p: ProcessIndex) {
     var t = ThreadIndex(0)
     while t < threads().capacity() {
         let calling = borrow var thread = threads().at(t) {

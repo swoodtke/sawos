@@ -47,7 +47,7 @@
 
 import sos.{AttachMode, BootHandle, BootHandleKind, BootSet, MapAccess, PipeAreas, PipeHandles,
             PipeInlet, PipeOutlet, PipeReply, PipeRequest, SosStatus, SystemRight, PIPE_BODY_BYTES}
-import procproto.{BlockView, FD_ROOM, FLAG_EXEC, PROCS_MAX, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcOp, ProcRequest, RECORD_EXEC, SignalMessage, status_exited,
+import procproto.{FD_ROOM, FLAG_EXEC, PROCS_MAX, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcRequest, RECORD_EXEC, SignalMessage, status_exited,
                   TAG_NAMESPACE, TAG_PIPED,
                   TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
 import procdkit
@@ -63,7 +63,7 @@ static WATCHED: Int = 3
 /// waits behind every other that is ready, so a server that is fair answers
 /// the question that ends a phase after a few turns of the others'; the limit
 /// is what a server that is not is held to.
-static POLLS_MAX: Int = 100000
+static POLLS_MAX: Int = 100_000
 
 /// Questions kept staged at once, so the connection has one ready whenever
 /// `procd` looks.
@@ -232,7 +232,7 @@ func poll_signal(out: &PipeOutlet, tries: Int) -> Got {
         match out.take() {
             case Ok(pair) -> {
                 let (m, r) = move pair
-                var msg = move m
+                let msg = move m
                 let _ = move r
                 match SignalMessage.decode(&msg.bytes, msg.len) {
                     case Ok(sm) -> match sm {
@@ -258,18 +258,18 @@ func poll_signal(out: &PipeOutlet, tries: Int) -> Got {
 
 /// The most turns a program polls its signal pipe for a message that must
 /// already be there.
-static POLLS: Int = 20000
+static POLLS: Int = 20_000
 
 /// An exec of `mode` with the sink as its fd 1: `NO_ANSWER` for a successful
 /// one, whose caller nothing answers, and the errno of the first step to fail
 /// otherwise.
-func exec_into(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, mode: String) unsafe -> Int {
+func exec_into(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, mode: String) -> Int {
     var argv = Vector<String>()
     try! argv.push("/bin/child")
     try! argv.push(mode)
     if fd.is_none() { return procdkit.NO_ANSWER }
     let sibling = try fd!.mint() catch { return procdkit.NO_ANSWER }
-    var held: PipeInlet? = move sibling
+    let held: PipeInlet? = move sibling
     let (errno, _) = procdkit.spawn(&ns, &proc, &argv, FLAG_EXEC, 0, move held)
     errno
 }
@@ -279,14 +279,14 @@ func exec_into(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, mode: String) 
 func next_signal(out: PipeOutlet, forever: Bool) -> (Int, Int) {
     let waiter = try sosmain.context().process().waiter_create() catch { return (-1, 0) }
     try waiter.give(outlet: move out, key: 1, mode: AttachMode.Persistent) catch { return (-1, 0) }
-    while true {
+    while {
         let wake = try waiter.wait() catch { return (-1, 0) }
         if procdkit.kind_gone(&wake) { return (-1, 0) }
-        var w = move wake
+        let w = move wake
         let (_, what) = (move w).open()
         match what {
             case Message(m, r) -> {
-                var msg = move m
+                let msg = move m
                 let _ = move r
                 match SignalMessage.decode(&msg.bytes, msg.len) {
                     case Ok(s) -> match s {
@@ -299,12 +299,11 @@ func next_signal(out: PipeOutlet, forever: Bool) -> (Int, Int) {
             case _ -> {},
         }
     }
-    (-1, 0)
 }
 
 /// `hello`: what the record says, and for `hello exec` an exec.
 @inline(never)
-func mode_hello(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int {
+func mode_hello(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) -> Int {
     var line = StringBuilder()
     try! line.append("child: pid=")
     try! line.append(facts.pid)
@@ -349,7 +348,7 @@ func mode_hello(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int
 
 /// `execd` and `execdone`: what the image an exec made finds.
 @inline(never)
-func mode_execd(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int {
+func mode_execd(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) -> Int {
     var line = StringBuilder()
     try! line.append("child: ")
     try! line.append(facts.mode)
@@ -382,7 +381,7 @@ func mode_execd(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int
 /// `grand`: a grandchild of the process that spawned this one, spawned through
 /// the namespace inlet this one was given.
 @inline(never)
-func mode_grand(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int {
+func mode_grand(_facts: &Facts, set: &var BootSet, fd: &PipeInlet?) -> Int {
     guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
     guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
     guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
@@ -393,7 +392,7 @@ func mode_grand(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int
     try! argv.push("4")
     if fd.is_none() { return EXIT_FAILED }
     let sibling = try fd!.mint() catch { return EXIT_FAILED }
-    var held: PipeInlet? = move sibling
+    let held: PipeInlet? = move sibling
     let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, 0, 0, move held)
     procdkit.check(&fd, errno == 0, "child: the grandchild is spawned")
     let ended = procdkit.wait(&proc, pid, 0)
@@ -408,7 +407,7 @@ func mode_grand(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int
 /// with every inlet the protocol has room for. The member whose spawn is
 /// refused ends the chain, says so with its depth, and holds nothing.
 @inline(never)
-func mode_nest(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int {
+func mode_nest(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) -> Int {
     guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
     guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
     guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
@@ -423,7 +422,7 @@ func mode_nest(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int 
         procdkit.say(&fd, "FAILED: child: a sibling of fd 1 is made")
         return EXIT_FAILED
     }
-    var held: PipeInlet? = move sibling
+    let held: PipeInlet? = move sibling
     let (errno, pid) = procdkit.spawn(&ns, &proc, &next, 0, 0, move held)
     if errno != 0 {
         if errno != procdkit.EAGAIN {
@@ -460,14 +459,14 @@ func mode_nest(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int 
 
 /// `ballast`: the attachments of a child, held until its line is answered.
 @inline(never)
-func mode_ballast(fd: &PipeInlet?) unsafe -> Int {
+func mode_ballast(fd: &PipeInlet?) -> Int {
     let waiter = try sosmain.context().process().waiter_create() catch {
         procdkit.say(&fd, "FAILED: child: the Waiter is made")
         return EXIT_FAILED
     }
     var inlets = Vector<PipeInlet>()
     var outlets = Vector<PipeOutlet>()
-    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
     var held = 0
     var refused = SosStatus.Ok
     var made = true
@@ -506,12 +505,12 @@ func mode_ballast(fd: &PipeInlet?) unsafe -> Int {
 /// Spawns a `ballast` with a sibling of `source` as its fd 1: the errno of the
 /// first step to fail.
 @inline(never)
-func spawn_ballast(ns: &PipeInlet, proc: &PipeInlet, source: &PipeInlet) unsafe -> Int {
+func spawn_ballast(ns: &PipeInlet, proc: &PipeInlet, source: &PipeInlet) -> Int {
     let sibling = try source.mint() catch { return procdkit.NO_ANSWER }
     var argv = Vector<String>()
     try! argv.push("/bin/child")
     try! argv.push("ballast")
-    var given: PipeInlet? = move sibling
+    let given: PipeInlet? = move sibling
     let (errno, _) = procdkit.spawn(&ns, &proc, &argv, 0, 0, move given)
     errno
 }
@@ -530,7 +529,7 @@ func filler_conns(set: &var BootSet) -> (PipeInlet, PipeInlet)? {
 /// `filler`: the machine's attachment slab taken whole, when its parent
 /// answers its first line.
 @inline(never)
-func mode_filler(set: &var BootSet, fd: &PipeInlet?) unsafe -> Int {
+func mode_filler(set: &var BootSet, fd: &PipeInlet?) -> Int {
     guard let conns = filler_conns(&var set) else { return EXIT_FAILED }
     let (ns, proc) = move conns
     var sink = try procdkit.sink_make() catch {
@@ -575,7 +574,7 @@ func stall_park(set: &var BootSet) -> Int {
 /// could not spawn through the namespace inlet it was given, 5 when the
 /// grandchild's end was not read as `exit 6`, 0 when all is as it should be.
 @inline(never)
-func mode_first(facts: &Facts, set: &var BootSet) unsafe -> Int {
+func mode_first(facts: &Facts, set: &var BootSet) -> Int {
     if facts.pid != 1 || facts.ppid != 0 { return 2 }
     if facts.envc != 2 { return 3 }
     guard var ns_rec = set.take(TAG_NAMESPACE) else { return 4 }
@@ -595,7 +594,7 @@ func mode_first(facts: &Facts, set: &var BootSet) unsafe -> Int {
 
 /// `exec`: an exec begun, the signal sent while it is half built, the fence.
 @inline(never)
-func mode_exec(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int {
+func mode_exec(_facts: &Facts, set: &var BootSet, fd: &PipeInlet?) -> Int {
     guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
     guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
     guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }

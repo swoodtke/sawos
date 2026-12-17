@@ -61,8 +61,7 @@
 //! below, keep the disarm, because `consumes` is a receiver-position effect and
 //! they take their value as a by-value parameter.
 
-import sosabi.{SosStatus, CALL_NOT_STAGED, PipeInletHandle, PipeInletOp, PipeOutletHandle,
-               PipeOutletOp, PipeReplyHandle, PipeRequestHandle, MINT_OP,
+import sosabi.{SosStatus, CALL_NOT_STAGED, PipeInletHandle, PipeInletOp, PipeOutletHandle, PipeReplyHandle, PipeRequestHandle, MINT_OP,
                NO_HANDLE, PIPE_BODY_BYTES, PIPE_MSG_HANDLES, PIPE_MSG_AREAS,
                PipeAreaAccess, PipeAreaRecord, PipeSendAreasRecord,
                PIPE_AREA_LEN_MAX, pipe_send_areas_record_bytes,
@@ -278,6 +277,9 @@ extension PipeHandles {
         owned.handle = EventHandle(NO_HANDLE)
     }
 
+    // A binding named for what it holds shares the name of a module this
+    // file imports; nothing in its scope names the module.
+    @lint(allow=shadowed-qualifier)
     public func put(&var self, at: Int, thread: thread.Thread) {
         self.free_slot(at)
         var owned = move thread
@@ -363,9 +365,9 @@ extension PipeHandles {
 /// One area a request lends, as the record it arrived in describes it.
 public struct PipeAreaInfo {
     /// What the server may do with the area, named from its side.
-    public access: PipeAreaAccess,
+    access: PipeAreaAccess,
     /// The area's length in bytes; 0 for an absent slot.
-    public len: UInt,
+    len: UInt,
 }
 
 /// The memory a request lends its server: up to `PIPE_MSG_AREAS` slots, each
@@ -373,10 +375,10 @@ public struct PipeAreaInfo {
 /// for the server to read or to write (spec §2.1).
 ///
 /// A value, not a capability: it holds addresses and lengths and nothing owns
-/// them. Lending is what is `unsafe`, because the promise that the bytes stay
-/// mapped, with the access lent, until the exchange ends is the caller's and
-/// Saw has no lifetime to carry it. `send_reading` and `send_writing` are the
-/// forms where the call itself is the exchange. The kernel holds nothing in
+/// them. A caller that lends bytes keeps them mapped, with the access lent,
+/// until the exchange ends; Saw has no lifetime to carry that promise.
+/// `send_reading` and `send_writing` are the forms where the call itself is
+/// the exchange. The kernel holds nothing in
 /// place, so a copy that finds the bytes gone ends this process with
 /// `BadBuffer`, as a buffer gone at any late door does.
 ///
@@ -399,15 +401,16 @@ extension PipeAreas {
     /// path, the bytes of a `write`). A slot lent before is replaced. `at`
     /// outside `0 ..< PIPE_MSG_AREAS` panics: the count is published.
     ///
-    /// `unsafe`: the bytes must stay mapped and readable until the exchange
-    /// ends, which is when the reply is written or the claim is dropped or
-    /// given away (spec §2.1).
-    public func lend_read(&var self, at: Int, addr: UInt, len: UInt) unsafe {
+    /// The bytes must stay mapped and readable until the exchange ends, which
+    /// is when the reply is written or the claim is dropped or given away
+    /// (spec §2.1).
+    public func lend_read(&var self, at: Int, addr: UInt, len: UInt) {
         self.put_slot(at, addr, len, PipeAreaAccess.Read)
     }
 
-    /// The same, for the server to write (the buffer of a `read`).
-    public func lend_write(&var self, at: Int, addr: UInt, len: UInt) unsafe {
+    /// The same, for the server to write (the buffer of a `read`): the bytes
+    /// must stay mapped and writable until the exchange ends.
+    public func lend_write(&var self, at: Int, addr: UInt, len: UInt) {
         self.put_slot(at, addr, len, PipeAreaAccess.Write)
     }
 
@@ -464,14 +467,14 @@ extension PipeAreas {
 /// can go stale and no way for a slot to arrive empty that the sender did not
 /// choose.
 public struct PipeMsg {
-    public len: UInt,
-    public handles: [PipeHandle?; PIPE_MSG_HANDLES],
+    len: UInt,
+    handles: [PipeHandle?; PIPE_MSG_HANDLES],
     /// What the request lends its server, slot by slot (spec §2.1): an absent
     /// slot, and every slot of a message that lends nothing, reads
     /// `PipeAreaAccess.Absent` and length 0.
-    public areas: [PipeAreaInfo; PIPE_MSG_AREAS],
-    public sender: UInt64,
-    public bytes: [UInt8; PIPE_BODY_BYTES],
+    areas: [PipeAreaInfo; PIPE_MSG_AREAS],
+    sender: UInt64,
+    bytes: [UInt8; PIPE_BODY_BYTES],
 }
 
 extension PipeMsg: NoCopy {}
@@ -576,8 +579,8 @@ extension WaitPayload: NoCopy {}
 public struct WaitResult {
     /// The word supplied at `add`, handed back unread. A plain read: it is a
     /// word, so looking at it borrows and consumes nothing.
-    public key: UInt,
-    public what: WaitPayload,
+    key: UInt,
+    what: WaitPayload,
 }
 
 extension WaitResult: NoCopy {}
@@ -846,7 +849,7 @@ func wait_into_frame(handle: WaiterHandle) unsafe -> Result<WaitResult, SosStatu
                          areas: [0; PIPE_MSG_AREAS],
                          sender: 0,
                          body: [0; PIPE_BODY_BYTES])
-    while true {
+    while {
         let armed = arm_drive()
         let raw = sos_waiter_wait(handle,
                                   (&var buf.header) as UnsafePointer<UInt>,
@@ -858,7 +861,6 @@ func wait_into_frame(handle: WaiterHandle) unsafe -> Result<WaitResult, SosStatu
         try checked(raw)
         return decode_wait(&buf)
     }
-    panic("sos: a driven wait left its loop")
 }
 
 /// A handle to a PipeInlet, the client end of a connection, where requests flow
@@ -1102,10 +1104,9 @@ extension PipeInlet {
     }
 
     /// Send a message and wait for its answer, lending `from` to the server
-    /// to read: a path, the bytes of a `write`. Safe where `lend_read` is not,
-    /// because the call is the exchange: it returns only once the reply is
-    /// written or the claim is dropped, and `from` is borrowed for exactly
-    /// that.
+    /// to read: a path, the bytes of a `write`. Unlike `lend_read`, the call
+    /// is the exchange: it returns only once the reply is written or the claim
+    /// is dropped, and `from` is borrowed for exactly that.
     ///
     /// A slice longer than `PIPE_AREA_LEN_MAX` is lent as consecutive areas,
     /// from slot 0, and one longer than all of them together,
@@ -1336,7 +1337,7 @@ func call_body(handle: PipeInletHandle, body: &[UInt8; PIPE_BODY_BYTES],
                               bytes: [0; PIPE_BODY_BYTES])
     var value: UInt = 0
     var unbounded = false
-    while true {
+    while {
         // A thread with tasks makes the call wakeable, with the wait word
         // armed. After a full table, the one call that follows is plain.
         let armed = if unbounded { false } else { arm_drive() }
@@ -1382,7 +1383,6 @@ func call_body(handle: PipeInletHandle, body: &[UInt8; PIPE_BODY_BYTES],
         return msg_of(&reply.meta, &reply.handles, &reply.areas, reply.sender,
                       &reply.bytes)
     }
-    panic("sos: a driven send left its loop")
 }
 
 /// Whether a `Call`'s status is the table's refusal of its claim's row.
@@ -1677,7 +1677,7 @@ extension PipeReply {
 /// `consumes` method whose body is the wrapper's teardown on this path, the
 /// handle word is swept by a synthesized drop that does nothing, and this
 /// helper takes the word like every other one in the file.
-func resolve_into_frame(handle: PipeReplyHandle) unsafe -> Result<PipeMsg, SosStatus> {
+func resolve_into_frame(handle: PipeReplyHandle) -> Result<PipeMsg, SosStatus> {
     resolve_claim(handle)
 }
 
@@ -1696,7 +1696,7 @@ func resolve_claim(word: UInt) unsafe -> Result<PipeMsg, SosStatus> {
                             sender: 0,
                             bytes: [0; PIPE_BODY_BYTES])
     var value: UInt = 0
-    while true {
+    while {
         let armed = arm_drive()
         let raw = sos_pipe_reply_resolve(word,
                                          (&var rec) as UnsafePointer<UInt>,
@@ -1709,7 +1709,6 @@ func resolve_claim(word: UInt) unsafe -> Result<PipeMsg, SosStatus> {
         try checked(raw)
         return msg_of(&rec.meta, &rec.handles, &rec.areas, rec.sender, &rec.bytes)
     }
-    panic("sos: a driven resolve left its loop")
 }
 
 /// A handle to a PipeRequest, the server's obligation to send one reply (spec
