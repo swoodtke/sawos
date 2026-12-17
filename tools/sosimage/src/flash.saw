@@ -83,6 +83,7 @@ static ST_NAME: Int = 0
 static ST_VALUE: Int = 4
 static ST_SIZE: Int = 8
 static PT_LOAD: UInt = 1
+static PT_GNU_RELRO: UInt = 0x6474_e552
 static SHT_SYMTAB: UInt = 2
 
 // The sosimg fields read here, by offset (`imgformat`'s `SosimgHeader` and
@@ -228,6 +229,55 @@ public struct LoadSegment {
     vaddr: UInt64
     memsz: UInt64
     writable: Bool
+}
+
+/// Whether `elf`, an ELF32 or an ELF64, little-endian, has a `GNU_RELRO`
+/// program header.
+public func has_relro(elf: &Data, what: String) -> Result<Bool, BuildError> {
+    let wide = (try elf.field(ELF_CLASS, 1, what)) == ELFCLASS64
+    let phoff = if wide { try elf.field(ELF64_PHOFF, 8, what) as Int } else { try elf.field(ELF32_PHOFF, 4, what) as Int }
+    let phnum = try elf.field(if wide { ELF64_PHNUM } else { ELF32_PHNUM }, 2, what) as Int
+    let entry = if wide { ELF64_PHDR_BYTES } else { ELF32_PHDR_BYTES }
+    var i = 0
+    while i < phnum {
+        if (try elf.field(phoff + entry * i + PH_TYPE, 4, what)) == PT_GNU_RELRO {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// The page the image loader places segments on.
+static LOAD_PAGE: UInt64 = 4096
+
+/// What the image loader refuses in a linked image's segments, one line each
+/// naming `name`: a `GNU_RELRO` header (`relro`), which makes lld start a
+/// writable `PT_LOAD` where the relocated arrays end, mid-page; a `PT_LOAD`
+/// that does not begin on a page; two that share one; and no `PT_LOAD` at all.
+public func page_layout_findings(loads: &Vector<LoadSegment>, relro: Bool,
+                                 name: String) -> Vector<String> {
+    var findings = Vector<String>()
+    if relro {
+        try! findings.push("{name}: a GNU_RELRO program header: link the image with `-z norelro`")
+    }
+    if loads.len() == 0 {
+        try! findings.push("{name}: no PT_LOAD segment")
+    }
+    var previous_end: UInt64 = 0
+    var i = 0
+    while i < loads.len() {
+        let seg = loads.get(i)!
+        if seg.vaddr % LOAD_PAGE != 0 {
+            try! findings.push("{name}: the PT_LOAD at {hex(seg.vaddr)} does not begin on a page")
+        }
+        if i > 0 && seg.vaddr / LOAD_PAGE <= (previous_end - 1) / LOAD_PAGE {
+            try! findings.push("{name}: the PT_LOAD at {hex(seg.vaddr)} shares a page with the segment before it")
+        }
+        previous_end = seg.vaddr + seg.memsz
+        i = i + 1
+    }
+    return move findings
 }
 
 /// Every loadable segment of `elf`, an ELF32 or an ELF64, little-endian, in

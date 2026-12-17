@@ -55,6 +55,7 @@ import sosimage.declaration.{Fragments, load_fragments}
 import sosimage.envinput.{ssid_variable, WifiCredentials, env_kinds_listed, is_env_kind,
                           wifi_from_environment, wifi_module}
 import sosimage.failure.{BuildError}
+import sosimage.flash.{has_relro, load_segments, page_layout_findings}
 import sosimage.fields.{Fields}
 import sosimage.hex.{hex}
 import sosimage.layout.{FlashWindows, Placement, Stagger, process_script}
@@ -563,7 +564,32 @@ public func build_process(profile: &Profile, name: String, package: String, out:
         return BuildError(message: "Blade built {dir} as the process {name} and left no {made}")
     }
     try write_file(image, try read_file(made))
-    return Built(image: image, elf: "{blade_out}/{pkg}.elf")
+    let elf_path = "{blade_out}/{pkg}.elf"
+    if script_named.equals("posix.ld") || script_named.ends_with("/posix.ld") {
+        try check_page_layout(elf_path, name, pkg, manifest_named)
+    }
+    return Built(image: image, elf: elf_path)
+}
+
+/// Holds the linked ELF of a process built through `posix.ld` to the layout
+/// the image loader accepts (`page_layout_findings`), refusing it with each
+/// finding and the manifest flag that prevents the first.
+func check_page_layout(elf_path: String, name: String, pkg: String, script: String) -> Result<Void, BuildError> {
+    let elf = try read_file(elf_path)
+    let what = "the process {name}'s ELF ({pkg})"
+    let loads = try load_segments(&elf, what)
+    let relro = try has_relro(&elf, what)
+    let findings = page_layout_findings(&loads, relro, what)
+    if findings.len() == 0 {
+        return
+    }
+    var text = "the process {name} (package {pkg}) is linked through {script} and its image would be refused by the loader (every segment must begin on a page of its own, and `[native.TRIPLE] link-flags = [\"-z\", \"norelro\"]` in its Saw.toml prevents the GNU_RELRO header that breaks that):"
+    var i = 0
+    while i < findings.len() {
+        text = "{text}\n{findings.get(i)!}"
+        i = i + 1
+    }
+    return BuildError(message: text)
 }
 
 /// The header's `prio_map` and `rt_map`, by offset (`imgformat`'s

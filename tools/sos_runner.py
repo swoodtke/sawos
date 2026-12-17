@@ -26819,58 +26819,22 @@ TEST_CASES += _posix_split_cases(TEST_CASES)
 
 
 def _posix_relro_cases(cases):
-    """The program headers of POSIX images (`_check_posix_relro`): the
-    images of `posix_start` and `musl_smoke` (green), and `posix_start`'s
+    """The image builder's check of a process linked through `posix.ld`
+    (`tools/sosimage/src/package.saw`, `check_page_layout`): `posix_start`'s
     package linked without the `-z norelro` its manifest names, which the
-    check must refuse for its `GNU_RELRO`. Its other three stops each have a
-    case that runs the check on a hand-made table of program headers
-    (`RELRO_TABLES`): a writable segment that begins mid-page, two segments
-    that share a page, and no `PT_LOAD`. The cases build the image and boot
-    nothing."""
+    builder must refuse by name for the `GNU_RELRO` header lld then adds,
+    before anything boots. The other rules of the check are the builder's own
+    tests (`tools/sosimage/tests/page_layout.saw`)."""
     by = {c["name"]: c for c in cases}
-    out = []
-    for name, base in (("posix_relro", "posix_start"),
-                       ("posix_relro_musl_smoke", "musl_smoke")):
-        case = dict(by[base], name=name, relro_check=True)
-        for key in ("expect_out", "expect_clean_exit"):
-            del case[key]
-        out.append(case)
-    red = dict(out[0], name="posix_relro_mutant_flag", relro_red=True,
-               expect_text=["GNU_RELRO"],
-               mutate=[("package", "posix/tests/start", "Saw.toml",
-                        'link-flags = ["-z", "norelro"]\n', "")])
-    tables = [dict(out[0], name=f"posix_relro_mutant_{kind}", relro_red=True,
-                   relro_table=kind, expect_text=parts)
-              for kind, parts in RELRO_TABLE_REFUSALS]
-    return out + [red] + tables
-
-
-# Hand-made `llvm-readelf -lW` tables, one for each other stop of
-# `_check_posix_relro`, and the words its finding or refusal must hold.
-RELRO_TABLE_HEAD = (
-    "Program Headers:\n"
-    "  Type  Offset   VirtAddr           PhysAddr           FileSiz  MemSiz"
-    "   Flg Align\n")
-RELRO_TABLES = {
-    "mid_page": RELRO_TABLE_HEAD
-    + "  LOAD  0x010000 0x0000000040200000 0x0000000040200000 0x00f000"
-      " 0x00f000 R E 0x10000\n"
-      "  LOAD  0x01f800 0x000000004020f800 0x000000004020f800 0x001000"
-      " 0x001000 RW  0x10000\n",
-    "shared_page": RELRO_TABLE_HEAD
-    + "  LOAD  0x010000 0x0000000040200000 0x0000000040200000 0x003000"
-      " 0x003000 R E 0x10000\n"
-      "  LOAD  0x012000 0x0000000040202000 0x0000000040202000 0x001000"
-      " 0x001000 RW  0x10000\n",
-    "no_load": RELRO_TABLE_HEAD
-    + "  TLS   0x022030 0x0000000040212030 0x0000000040212030 0x000004"
-      " 0x000018 R   0x10\n",
-}
-RELRO_TABLE_REFUSALS = [
-    ("mid_page", ["does not begin on a page"]),
-    ("shared_page", ["shares a page with the segment before it"]),
-    ("no_load", ["found no PT_LOAD"]),
-]
+    refused = dict({k: v for k, v in by["posix_start"].items()
+                    if k not in ("expect_out", "expect_clean_exit")},
+                   expect_out=[], expect_clean_exit=False)
+    return [dict(refused, name="posix_relro_mutant_flag",
+                 expect_build_error=["posix-start",
+                                     "a GNU_RELRO program header",
+                                     "link-flags"],
+                 mutate=[("package", "posix/tests/start", "Saw.toml",
+                          'link-flags = ["-z", "norelro"]\n', "")])]
 
 
 TEST_CASES += _posix_relro_cases(TEST_CASES)
@@ -31458,6 +31422,30 @@ HOSTED_MUTANTS = [
          new='"-Oz"',
          test='kernel_args',
          why="a kernel is built at -Oz whatever level its board states"),
+    dict(name='page-layout-relro-unflagged', package=SOSIMAGE_DIR,
+         file='src/flash.saw',
+         old='    if relro {',
+         new='    if false {',
+         test='page_layout',
+         why='a POSIX image with a GNU_RELRO header is not refused'),
+    dict(name='page-layout-no-load-unflagged', package=SOSIMAGE_DIR,
+         file='src/flash.saw',
+         old='    if loads.len() == 0 {',
+         new='    if false {',
+         test='page_layout',
+         why='a POSIX image with no PT_LOAD is not refused'),
+    dict(name='page-layout-mid-page-unflagged', package=SOSIMAGE_DIR,
+         file='src/flash.saw',
+         old='        if seg.vaddr % LOAD_PAGE != 0 {',
+         new='        if false {',
+         test='page_layout',
+         why='a PT_LOAD that does not begin on a page is not refused'),
+    dict(name='page-layout-shared-page-unflagged', package=SOSIMAGE_DIR,
+         file='src/flash.saw',
+         old='        if i > 0 && seg.vaddr / LOAD_PAGE <= (previous_end - 1) / LOAD_PAGE {',
+         new='        if false {',
+         test='page_layout',
+         why='a PT_LOAD sharing a page with the one before it is not refused'),
     dict(name='procd-stack-unchecked', package=SOSIMAGE_DIR,
          file='src/boardcheck.saw',
          old='    if stated != facts.stack_len {',
@@ -32537,94 +32525,6 @@ def _check_posix_split(native, fixture=None, scratch=None, floor=False):
     findings += _split_glue_findings(objects, defined, nm)
     read = sum(1 for o in objects.values() if o is not None)
     return findings, f"{files} Saw files, {read} glue objects"
-
-
-PAGE = 4096
-
-
-def _check_posix_relro(elf):
-    """Hold a POSIX image's program headers to what the image loader needs:
-    no `GNU_RELRO` header, which lld adds for the arrays and thread-local
-    image made read-only after relocation and which starts a `PT_LOAD`
-    mid-page, and every `PT_LOAD` beginning on a page of its own, since the
-    loader refuses an image in which two segments share one (`BadImage`).
-    Answers the findings, each naming the ELF, and a line that says how many
-    segments were read."""
-    readelf = _llvm_tool("llvm-readelf", _split_sawc_clang())
-    out = _run([readelf, "-lW", elf]).stdout
-    return _relro_findings(out, os.path.relpath(elf, REPO_ROOT))
-
-
-def _relro_findings(out, name):
-    """`_check_posix_relro` over the text of `llvm-readelf -lW`, `name` the
-    ELF it names in each finding. Raises `ToolError` for a table with no
-    `PT_LOAD`."""
-    findings = []
-    loads = 0
-    previous_end = None
-    for line in out.splitlines():
-        words = line.split()
-        if not words:
-            continue
-        if words[0] == "GNU_RELRO":
-            findings.append(f"{name}: a GNU_RELRO program header: link the "
-                            "image with `-z norelro`")
-        if words[0] != "LOAD":
-            continue
-        loads += 1
-        start = int(words[2], 16)
-        if start % PAGE:
-            findings.append(f"{name}: a PT_LOAD at {start:#x} does not begin "
-                            "on a page")
-        if (previous_end is not None
-                and start // PAGE <= (previous_end - 1) // PAGE):
-            findings.append(f"{name}: the PT_LOAD at {start:#x} shares a page "
-                            "with the segment before it")
-        previous_end = start + int(words[5], 16)
-    if loads == 0:
-        raise ToolError(f"the RELRO check found no PT_LOAD in {name}")
-    return findings, f"{loads} segments"
-
-
-def _run_relro_case(case, arch):
-    """A `relro_check` case: the check on the POSIX program of the case's
-    image (green), or, with `relro_red`, on one linked without `-z norelro`,
-    which must be refused with every part of `expect_text` in one finding.
-    Answers what a case answers."""
-    name = case["name"]
-    if case.get("relro_table"):
-        try:
-            findings, _ = _relro_findings(RELRO_TABLES[case["relro_table"]],
-                                          case["relro_table"])
-        except ToolError as e:
-            findings = str(e).splitlines()
-        parts = case["expect_text"]
-        if not any(all(part in line for part in parts) for line in findings):
-            return (False, f"{CROSS} {name}  (the check did not refuse the "
-                           f"table with {parts!r})",
-                    [f"    {line}" for line in findings])
-        return True, f"{CHECK} {name}  (refused, as it must be)", []
-    image = case["_child_images"][arch["name"]][0]
-    elfs = glob.glob(os.path.join(os.path.splitext(image)[0], "*.elf"))
-    if len(elfs) != 1:
-        return (False, f"{CROSS} {name}  (the RELRO check found "
-                       f"{len(elfs)} ELFs beside the image)", [])
-    try:
-        findings, read = _check_posix_relro(elfs[0])
-    except ToolError as e:
-        return (False, f"{CROSS} {name}  (the RELRO check did not run)",
-                [f"    {line}" for line in str(e).splitlines()])
-    if case.get("relro_red"):
-        parts = case["expect_text"]
-        if not any(all(part in line for part in parts) for line in findings):
-            return (False, f"{CROSS} {name}  (the check did not refuse the "
-                           f"image with {parts!r})",
-                    [f"    {line}" for line in findings])
-        return True, f"{CHECK} {name}  (refused, as it must be)", []
-    if findings:
-        return (False, f"{CROSS} {name}  (the image's program headers)",
-                [f"    {line}" for line in findings])
-    return True, f"{CHECK} {name}  ({read})", []
 
 
 def _run_split_case(case, arch):
@@ -35215,8 +35115,6 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             return (False, f"{CROSS} {name}  ({wrong})", [])
         if case.get("split_check"):
             return _run_split_case(case, arch)
-        if case.get("relro_check"):
-            return _run_relro_case(case, arch)
         if not boots(case):
             # Linked and checked; the headline is None, which the report
             # counts and does not print.
