@@ -1,0 +1,448 @@
+//! A program that talks to the terminal. Its second argument says what it
+//! does, and every line it says goes through the terminal it opened, since a
+//! program `procd` makes holds no debug right:
+//!
+//!   - `lines`: opens `/dev/term/0`, says it is ready, reads two lines and says
+//!     each, then writes one more line of its own;
+//!   - `erase`: opens `/dev/term/0`, says it is ready, reads a line and says
+//!     it;
+//!   - `alias`: opens `/dev/console`, says it is ready, reads a line and says
+//!     it; then opens `/dev/tty` and says so through that;
+//!   - `intr`: opens `/dev/term/0`, spawns `child` with the terminal as its fd 1,
+//!     reads a line, and says whether the child ended once the line was read;
+//!   - `child`: says it is waiting, waits for a signal and says it, and exits
+//!     with its number.
+//!
+//! A line it reads is said as `ttyc: line N is TEXT`.
+
+import sos.{AttachMode, BootSet, MapAccess, PipeInlet, PipeOutlet, PipeReply, SosStatus}
+import nsproto
+import nsproto.{Frame, Reply, Request}
+import procproto.{SignalMessage, TAG_NAMESPACE, TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG,
+                  fd_tag, read_record, status_exited}
+import procdkit
+import sosmain
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+static O_RDWR: UInt32 = 2
+
+/// The most turns the parent of `intr` looks for its child's end once the
+/// signal has been sent: the child is runnable, so it ends in turns, never in
+/// time.
+static POLLS: Int = 20_000
+
+/// Writes `text` and a newline to the terminal `conn`, as one line.
+func tell(conn: &PipeInlet?, text: String) {
+    var sb = StringBuilder()
+    try! sb.append(text)
+    try! sb.append("\n")
+    procdkit.say(&conn, sb.build())
+}
+
+/// The text of `bytes[0..n]` without its newline.
+func text_of(bytes: &[UInt8; 64], n: Int) -> String {
+    var sb = StringBuilder()
+    var i = 0
+    while i < n && bytes[i] != 10 {
+        try! sb.append(b: Byte(bytes[i]))
+        i = i + 1
+    }
+    sb.build()
+}
+
+/// Reads up to 64 bytes from the terminal `conn`: how many, or -1.
+func read_some(conn: &PipeInlet, bytes: &var [UInt8; 64]) -> Int {
+    let f = Request.read(64).encode()
+    let msg = try conn.send_writing(&f.bytes, f.len, &var bytes[0..64]) catch { return -1 }
+    let reply = Frame(len: msg.len, bytes: msg.bytes)
+    let n = try Reply.counted(&reply) catch { return -1 }
+    n as Int
+}
+
+/// Reads a line and says it as line `number`.
+func line(conn: &PipeInlet?, number: Int) -> Bool {
+    var bytes: [UInt8; 64] = [0; 64]
+    let n = read_some(&conn!, &var bytes)
+    if n < 0 {
+        tell(&conn, "ttyc: FAILED: a read of the terminal")
+        return false
+    }
+    var sb = StringBuilder()
+    try! sb.append("ttyc: line ")
+    try! sb.append(number)
+    try! sb.append(" is ")
+    try! sb.append(text_of(&bytes, n))
+    tell(&conn, sb.build())
+    true
+}
+
+/// The terminal at `path`, or none, with the reason said nowhere there is to
+/// say it.
+func open_terminal(ns: &PipeInlet, path: String) -> PipeInlet? {
+    open_terminal_with(&ns, path, O_RDWR)
+}
+
+func open_terminal_with(ns: &PipeInlet, path: String, flags: UInt32) -> PipeInlet? {
+    var opened = procdkit.open(&ns, path, flags)
+    if opened.status != 0 { return None }
+    opened.conn.take()
+}
+
+/// The first message of the signal pipe: its number and sender.
+func next_signal(out: PipeOutlet) -> (Int, Int) {
+    let waiter = try sosmain.context().process().waiter_create() catch { return (-1, 0) }
+    try waiter.give(outlet: move out, key: 1, mode: AttachMode.Persistent) catch { return (-1, 0) }
+    while {
+        let wake = try waiter.wait() catch { return (-1, 0) }
+        if procdkit.kind_gone(&wake) { return (-1, 0) }
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                let msg = move m
+                let _ = move r
+                match SignalMessage.decode(&msg.bytes, msg.len) {
+                    case Ok(s) -> match s {
+                        case Signal(signal, sender) -> { return (signal, sender) },
+                        case Fence -> {},
+                    },
+                    case Err(_) -> {},
+                }
+            },
+            case _ -> {},
+        }
+    }
+}
+
+func mode_lines(ns: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    tell(&term, "ttyc: ready")
+    if not line(&term, 1) { return EXIT_FAILED }
+    if not line(&term, 2) { return EXIT_FAILED }
+    tell(&term, "ttyc: this line was written by the program")
+    EXIT_OK
+}
+
+func mode_erase(ns: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    tell(&term, "ttyc: ready")
+    if not line(&term, 1) { return EXIT_FAILED }
+    EXIT_OK
+}
+
+func mode_alias(ns: &PipeInlet) -> Int {
+    let console = open_terminal(&ns, "/dev/console")
+    if console.is_none() { return EXIT_FAILED }
+    tell(&console, "ttyc: ready through the console alias")
+    if not line(&console, 1) { return EXIT_FAILED }
+    let tty = open_terminal(&ns, "/dev/tty")
+    if tty.is_none() { return EXIT_FAILED }
+    tell(&tty, "ttyc: and through the tty alias")
+    EXIT_OK
+}
+
+func mode_intr(ns: &PipeInlet, proc: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    let sibling = try term!.mint() catch { return EXIT_FAILED }
+    var argv = Vector<String>()
+    try! argv.push("/bin/ttyc")
+    try! argv.push("child")
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, 0, 0, move sibling)
+    if errno != 0 {
+        tell(&term, "ttyc: FAILED: the child's spawn")
+        return EXIT_FAILED
+    }
+    tell(&term, "ttyc: parent ready")
+    if not line(&term, 1) { return EXIT_FAILED }
+    var polls = 0
+    while polls < POLLS {
+        let ended = procdkit.wait(&proc, pid, WNOHANG)
+        if ended.errno == 0 && ended.id == pid {
+            if ended.status == status_exited(2) {
+                tell(&term, "ttyc: the child ended, exited with the signal's number")
+            } else {
+                tell(&term, "ttyc: FAILED: the child ended some other way")
+            }
+            return EXIT_OK
+        }
+        let me = try sosmain.context().process().thread_self() catch { return EXIT_FAILED }
+        let _ = me.yield_now()
+        polls = polls + 1
+    }
+    tell(&term, "ttyc: the child is still running")
+    EXIT_FAILED
+}
+
+static NO_ANSWER: Int = 255
+static EBADF: Int = 9
+static EAGAIN: Int = 11
+static EINVAL: Int = 22
+static ENOTTY: Int = 25
+
+static O_RDONLY: UInt32 = 0
+static O_WRONLY: UInt32 = 1
+static O_NONBLOCK: UInt32 = 0x800
+
+static TCGETS: UInt32 = 0x5401
+static TCSETS: UInt32 = 0x5402
+static TCSETSW: UInt32 = 0x5403
+static TCSETSF: UInt32 = 0x5404
+static TIOCGPGRP: UInt32 = 0x540F
+static TIOCSPGRP: UInt32 = 0x5410
+static TIOCGWINSZ: UInt32 = 0x5413
+static TIOCSWINSZ: UInt32 = 0x5414
+static FIONREAD: UInt32 = 0x541B
+
+static TERMIOS_BYTES: Int = 36
+static ECHO: UInt8 = 8
+
+/// Says `text` as a line that says a check held, or that it did not.
+func check(conn: &PipeInlet?, ok: Bool, text: String) {
+    if ok {
+        tell(&conn, "ttyc: {text}")
+    } else {
+        tell(&conn, "ttyc: FAILED {text}")
+    }
+}
+
+func no_frame() -> Frame {
+    Frame(len: 0, bytes: [0; nsproto.BODY_BYTES])
+}
+
+/// The terminal's answer to `f`, waiting for it: its status (`NO_ANSWER` for
+/// none) and the frame.
+func call(conn: &PipeInlet?, f: &Frame) -> (Int, Frame) {
+    let msg = try conn!.send(&f.bytes, f.len) catch { return (NO_ANSWER, no_frame()) }
+    (msg.bytes[0] as Int, Frame(len: msg.len, bytes: msg.bytes))
+}
+
+/// The answer of a request the terminal answers at once: the status, or
+/// `NO_ANSWER` when it is still held after `POLLS` turns. A request that
+/// would wait for input is thereby bounded by turns, never by time.
+func ask(conn: &PipeInlet?, f: &Frame) -> Int {
+    let claim = try conn!.post(&f.bytes, f.len) catch { return NO_ANSWER }
+    var n = 0
+    while n < POLLS {
+        let done = try claim.ready() catch { true }
+        if done { return settle(move claim) }
+        let me = try sosmain.context().process().thread_self() catch { return NO_ANSWER }
+        let _ = me.yield_now()
+        n = n + 1
+    }
+    NO_ANSWER
+}
+
+func settle(claim: PipeReply) -> Int {
+    let c = move claim
+    let msg = try (move c).resolve() catch { return NO_ANSWER }
+    msg.bytes[0] as Int
+}
+
+func ioc(conn: &PipeInlet?, cmd: UInt32, arg: &[UInt8; nsproto.MAX_INLINE_DATA],
+         n: Int) -> (Int, Frame) {
+    call(&conn, &Request.ioctl(cmd).with_inline(&arg, n).encode())
+}
+
+func noarg() -> [UInt8; nsproto.MAX_INLINE_DATA] { [0; nsproto.MAX_INLINE_DATA] }
+
+/// A reply's inline data, `at` bytes in.
+func data_at(f: &Frame, at: Int) -> UInt8 { f.bytes[nsproto.REPLY_INLINE_AT + at] }
+
+func mode_ioctl(ns: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    tell(&term, "ttyc: ready")
+    // A poll holds until the typed line is complete.
+    let (pst, pf) = call(&term, &Request.poll(1).encode())
+    check(&term, pst == 0 && pf.word(8) == 1, "a poll waited for the line")
+    let (fst, ff) = ioc(&term, FIONREAD, &noarg(), 0)
+    check(&term, fst == 0 && ff.u32(8) == 4, "FIONREAD counted the line")
+    let (gst, gf) = ioc(&term, TCGETS, &noarg(), 0)
+    let lflag = data_at(&gf, 12)
+    check(&term, gst == 0 && (lflag & ECHO) != 0 && data_at(&gf, 19) == 127 && data_at(&gf, 23) == 1,
+          "TCGETS read the settings")
+    var arg = noarg()
+    var i = 0
+    while i < TERMIOS_BYTES {
+        arg[i] = data_at(&gf, i)
+        i = i + 1
+    }
+    arg[12] = arg[12] & 0xF7
+    let (sst, _) = ioc(&term, TCSETS, &arg, TERMIOS_BYTES)
+    let (g2, f2) = ioc(&term, TCGETS, &noarg(), 0)
+    check(&term, sst == 0 && g2 == 0 && (data_at(&f2, 12) & ECHO) == 0, "TCSETS changed them")
+    let (wst, _) = ioc(&term, TCSETSW, &arg, TERMIOS_BYTES)
+    check(&term, wst == 0, "TCSETSW was taken")
+    arg[12] = arg[12] | ECHO
+    let (rst, _) = ioc(&term, TCSETSW, &arg, TERMIOS_BYTES)
+    let (g3, f3) = ioc(&term, TCGETS, &noarg(), 0)
+    check(&term, rst == 0 && g3 == 0 && (data_at(&f3, 12) & ECHO) != 0, "TCSETSW changed them back")
+    let (short, _) = ioc(&term, TCSETS, &arg, 4)
+    check(&term, short == EINVAL, "a short TCSETS is EINVAL")
+    if not line(&term, 1) { return EXIT_FAILED }
+    check(&term, ask(&term, &Request.read(200).encode()) == EINVAL,
+          "a read past what can be answered inline is EINVAL")
+    let (fst2, _) = ioc(&term, TCSETSF, &arg, TERMIOS_BYTES)
+    check(&term, fst2 == 0, "TCSETSF was taken")
+    let (wgs, wg) = ioc(&term, TIOCGWINSZ, &noarg(), 0)
+    check(&term, wgs == 0 && data_at(&wg, 0) == 24 && data_at(&wg, 2) == 80, "TIOCGWINSZ is 24 by 80")
+    var ws = noarg()
+    ws[0] = 30
+    ws[2] = 100
+    let (wss, _) = ioc(&term, TIOCSWINSZ, &ws, 8)
+    let (wg2, wf2) = ioc(&term, TIOCGWINSZ, &noarg(), 0)
+    check(&term, wss == 0 && wg2 == 0 && data_at(&wf2, 0) == 30 && data_at(&wf2, 2) == 100,
+          "TIOCSWINSZ set the size")
+    let (pgs, pg) = ioc(&term, TIOCGPGRP, &noarg(), 0)
+    check(&term, pgs == 0 && data_at(&pg, 0) == 1, "TIOCGPGRP is group 1")
+    var gr = noarg()
+    gr[0] = 7
+    let (pss, _) = ioc(&term, TIOCSPGRP, &gr, 4)
+    let (pg2, pf2) = ioc(&term, TIOCGPGRP, &noarg(), 0)
+    check(&term, pss == 0 && pg2 == 0 && data_at(&pf2, 0) == 7, "TIOCSPGRP set the group")
+    let (zst, _) = ioc(&term, TIOCSPGRP, &noarg(), 4)
+    check(&term, zst == EINVAL, "group 0 is EINVAL")
+    let (ust, _) = ioc(&term, 0x1234, &noarg(), 0)
+    check(&term, ust == ENOTTY, "an unknown ioctl is ENOTTY")
+    EXIT_OK
+}
+
+func mode_refuse(ns: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    tell(&term, "ttyc: ready")
+    let ro = open_terminal_with(&ns, "/dev/term/0", O_RDONLY)
+    let one: [UInt8; nsproto.MAX_INLINE_DATA] = noarg()
+    check(&term, ask(&ro, &Request.write(3).with_inline(&one, 3).encode()) == EBADF,
+          "a write to a read-only description is EBADF")
+    let wo = open_terminal_with(&ns, "/dev/term/0", O_WRONLY)
+    check(&term, ask(&wo, &Request.read(1).encode()) == EBADF,
+          "a read of a write-only description is EBADF")
+    let nb = open_terminal_with(&ns, "/dev/term/0", O_RDWR | O_NONBLOCK)
+    check(&term, ask(&nb, &Request.read(1).encode()) == EAGAIN,
+          "a read that would wait on a non-blocking description is EAGAIN")
+    check(&term, ask(&term, &Request.write(100).with_inline(&one, 3).encode()) == EINVAL,
+          "a write whose length is not its bytes is EINVAL")
+    EXIT_OK
+}
+
+/// A read posted and given up is forgotten: the line goes to the next one.
+func mode_abandon(ns: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    let f = Request.read(64).encode()
+    let given_up = try term!.post(&f.bytes, f.len) catch { return EXIT_FAILED }
+    let _ = move given_up
+    // A read held on a description that is then closed, its claim kept.
+    let other = open_terminal(&ns, "/dev/term/0")
+    if other.is_none() { return EXIT_FAILED }
+    let orphan = try other!.post(&f.bytes, f.len) catch { return EXIT_FAILED }
+    let _ = move other
+    let kept = try term!.post(&f.bytes, f.len) catch { return EXIT_FAILED }
+    tell(&term, "ttyc: ready")
+    let c = move kept
+    let msg = try (move c).resolve() catch { return EXIT_FAILED }
+    let reply = Frame(len: msg.len, bytes: msg.bytes)
+    var sb = StringBuilder()
+    try! sb.append("ttyc: after the read that was given up: ")
+    var i = 0
+    let n = try Reply.data_len(&reply) catch { 0 }
+    while i < n && data_at(&reply, i) != 10 {
+        try! sb.append(b: Byte(data_at(&reply, i)))
+        i = i + 1
+    }
+    tell(&term, sb.build())
+    // The closed description's read ends with the obligation dropped: its
+    // claim settles as `PeerClosed`.
+    var turns = 0
+    var settled = false
+    while turns < POLLS && not settled {
+        settled = try orphan.ready() catch { true }
+        let me = try sosmain.context().process().thread_self() catch { return EXIT_FAILED }
+        let _ = me.yield_now()
+        turns = turns + 1
+    }
+    var closed = false
+    if settled {
+        let o = move orphan
+        match (move o).resolve() {
+            case Err(why) -> { closed = why == SosStatus.PeerClosed },
+            case Ok(_) -> {},
+        }
+    }
+    check(&term, closed, "the read of the closed description ended with PeerClosed")
+    EXIT_OK
+}
+
+/// A parent that spawns a child that ends at once and waits for it.
+func mode_reuse(ns: &PipeInlet, proc: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    let sibling = try term!.mint() catch { return EXIT_FAILED }
+    var argv = Vector<String>()
+    try! argv.push("/bin/ttyc")
+    try! argv.push("quick")
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, 0, 0, move sibling)
+    if errno != 0 { return EXIT_FAILED }
+    let ended = procdkit.wait(&proc, pid, 0)
+    check(&term, ended.errno == 0 && ended.id == pid, "the child that ended at once was waited for")
+    EXIT_OK
+}
+
+func mode_child(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
+    guard let signals = sig_rec.take_outlet() else { return EXIT_FAILED }
+    tell(&fd, "ttyc: child waiting")
+    let (signal, _) = next_signal(move signals)
+    var sb = StringBuilder()
+    try! sb.append("ttyc: child got signal ")
+    try! sb.append(signal)
+    tell(&fd, sb.build())
+    signal
+}
+
+func main() unsafe -> Int {
+    var set = sosmain.take_boot_set()
+    guard var rec = set.take(TAG_RECORD) else { return EXIT_FAILED }
+    guard let memory = rec.take_memory() else { return EXIT_FAILED }
+    var fd: PipeInlet? = None
+    if var out = set.take(fd_tag(1)) {
+        fd = out.take_inlet()
+    }
+    let mapping = try sosmain.context().process().map(&memory, MapAccess.Read as UInt32) catch {
+        return EXIT_FAILED
+    }
+    let base = try mapping.base() catch { return EXIT_FAILED }
+    let len = try mapping.len() catch { return EXIT_FAILED }
+    var mode = "lines"
+    var refused = false
+    borrow let bytes = (base as UnsafePointer<UInt8>)[0..(len as Int)] {
+        match read_record(&bytes) {
+            case Ok(view) -> {
+                if view.block.argc > 1 { mode = procdkit.arg_text(&view, &bytes, 1) }
+            },
+            case Err(_) -> { refused = true },
+        }
+    }
+    if refused { return EXIT_FAILED }
+    if mode.equals("child") { return mode_child(&var set, &fd) }
+    if mode.equals("quick") { return EXIT_OK }
+    guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
+    guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
+    if mode.equals("lines") { return mode_lines(&ns) }
+    if mode.equals("erase") { return mode_erase(&ns) }
+    if mode.equals("alias") { return mode_alias(&ns) }
+    if mode.equals("ioctl") { return mode_ioctl(&ns) }
+    if mode.equals("refuse") { return mode_refuse(&ns) }
+    if mode.equals("abandon") { return mode_abandon(&ns) }
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    if mode.equals("intr") { return mode_intr(&ns, &proc) }
+    if mode.equals("reuse") { return mode_reuse(&ns, &proc) }
+    EXIT_FAILED
+}

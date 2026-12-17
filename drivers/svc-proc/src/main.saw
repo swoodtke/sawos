@@ -61,6 +61,7 @@
 // holds: the half-built spawns, the handles that rode in and the records. A
 // process that ends with a spawn half built leaves none of them.
 
+import sos.rt.{console_attached}
 import sos.{AttachMode, IoMemory, Mapping, MapAccess, Memory, MemoryRight,
             PipeAreas, PipeHandles, PipeInlet, PipeInletRight, PipeMsg, PipeOutlet, PipeOutletRight, PipeRequest,
             PIPE_BODY_BYTES, PIPE_MSG_HANDLES, Pool, PoolRight, Process, QuotaKind, SosStatus,
@@ -1189,13 +1190,16 @@ static ROW_WAITERS: Int = 4
 static ROW_TIMERS: Int = 1
 static ROW_MEMORIES: Int = 136
 static ROW_MAPPINGS: Int = 16
-static ROW_HANDLES: Int = 1521
+static ROW_HANDLES: Int = 1522
 static ROW_PIPES: Int = 8
 static ROW_ATTACHMENTS: Int = 460
 
 /// The handles it holds once it has started, beyond the serving ends it
-/// keeps: its System, Process, two Threads, Waiter, user pool, `namespaced`
-/// and `piped` inlets and the console's inlet its runtime prints through.
+/// keeps: its System, Process, the main thread's Thread, the worker's Thread
+/// twice (the one `thread_create` returns and the Control-only one the thread
+/// holds of itself), Waiter, user pool, and `namespaced` and `piped` inlets.
+/// An image that names a console adds the inlet its runtime prints through,
+/// which a process of an image with none does not hold.
 static HANDLES_AT_REST: Int = 9
 
 /// Whether the row of `kind` holds at least `need`; when it does not, the
@@ -1257,15 +1261,17 @@ func rights_hold_all(pool: &Pool, piped: &PipeInlet, ns: &PipeInlet) -> Bool {
 
 /// Whether the handles it holds once started are the ones it was budgeted:
 /// a window it did not release, or any handle it leaks, is over.
-func handles_at_rest(serving_ends: Int) -> Bool {
+func handles_at_rest(serving_ends: Int) unsafe -> Bool {
+    var limit = HANDLES_AT_REST
+    if console_attached() { limit = limit + 1 }
     let row = try sosmain.context().process().quota_get(QuotaKind.Handle) catch {
         print("SOS procd: stopped: the handles row is unreadable: {}", error)
         return false
     }
     let held = (row.used as Int) - serving_ends
-    if held > HANDLES_AT_REST {
+    if held > limit {
         print("SOS procd: stopped: it holds {} handles at rest and its bounds count {}", held,
-              HANDLES_AT_REST)
+              limit)
         return false
     }
     true
@@ -1407,7 +1413,7 @@ func serve(s: &var Shell, external: Int, launching: Int, pending: &var PipeOutle
             if gone {
                 if conn == external { external_gone = true }
                 s.core.disconnect(conn)
-                if conn == launching {
+                if conn == launching && pending.is_some() {
                     if FIRST_FAILED.load() != 0 { return EXIT_FAILED }
                     // The launching thread has let its end go: the external
                     // connection is served from here.

@@ -190,7 +190,12 @@ drivers/           # userspace device drivers and the protocol packages their
                    # bounds, the spawn block's writer and parser, Linux's
                    # status words) and procserve/ its hosted core: pids, the
                    # tree, half-built spawns, exec, wait and signal routing,
-                   # over a `Host` trait of the kernel and a fake of it
+                   # over a `Host` trait of the kernel and a fake of it;
+                   # svc-proc/ is `procd`, the process server around it;
+                   # svc-tty/ is `ttyd`, the terminal: a UART client and a
+                   # namespace server mounted on devfs at `/term`, which
+                   # sends a terminal's signal characters to its foreground
+                   # group through `procd`
 rt/common/         # `sosrt`: the SOS runtime, arch-free + role-free Saw, and
                    # the generator's crypto: `chacha`, `blake2s`, `drbg` (a
                    # ChaCha20 generator over a BLAKE2s pool) and `wipe`

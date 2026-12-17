@@ -1,0 +1,182 @@
+//! ttyd's tree: a root directory holding its terminals, `0` the first, in the
+//! process's memory.
+//!
+//! A node is a number: 0 is the root and 1 the terminal. Nothing can be made,
+//! removed, renamed or linked: those answer `EROFS`, or `EEXIST` for a name
+//! that is there. A path that goes through the terminal (`/0/x`) answers
+//! `ENOTDIR`. The terminal's reads, writes and ioctls are never the tree's:
+//! the process serves them from the line discipline, so `read` and `write`
+//! here are only what `NsTree` requires.
+
+import nscore.path.{Path}
+import nscore.tree.{Buf, DirChunk, FileId, Found, NsTree}
+import nsproto.{FileKind, Frame, NsErr, NsStat, NsStatfs, Reply, Request}
+
+static NODES: Int = 1
+static N_TERM: Int = 1
+
+static O_ACCMODE: UInt32 = 3
+static O_CREAT: UInt32 = 0x40
+static O_EXCL: UInt32 = 0x80
+
+static S_IFDIR: UInt32 = 0x4000
+static S_IFCHR: UInt32 = 0x2000
+
+/// The name of the terminal.
+func term_name() -> String { "0" }
+
+func node_kind(id: Int) -> FileKind {
+    if id == 0 { return FileKind.Directory }
+    FileKind.Terminal
+}
+
+/// What a path names: a node (0 for the root), or none. A path below the
+/// terminal is `through`.
+struct Walk {
+    id: Int,
+    through: Bool,
+}
+
+func walk(path: &Path) -> Walk {
+    if path.is_root() { return Walk(id: 0, through: false) }
+    let first = path.component(0)
+    var id = -1
+    if path.component_is(first, term_name()) { id = N_TERM }
+    if path.count() == 1 { return Walk(id: id, through: false) }
+    if id >= 1 { return Walk(id: -1, through: true) }
+    Walk(id: -1, through: false)
+}
+
+func missing(w: &Walk) -> NsErr {
+    if w.through { NsErr.ENOTDIR } else { NsErr.ENOENT }
+}
+
+func found(id: Int) -> Found {
+    Found(file: FileId(id: id as UInt64), kind: node_kind(id), size: 0)
+}
+
+func stat_of(id: Int) -> NsStat {
+    var mode = S_IFCHR | 0x190
+    if node_kind(id) == FileKind.Directory { mode = S_IFDIR | 0x1ED }
+    NsStat(kind: node_kind(id), mode: mode, nlink: 1, ino: id as UInt64, size: 0, blocks: 0,
+           atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0,
+           ctime_nsec: 0)
+}
+
+public struct TermTree {}
+
+extension TermTree {
+    public static func new() -> TermTree { TermTree() }
+
+    func refuse_change(&self, path: &Path, create: Bool) -> NsErr {
+        let w = walk(&path)
+        if w.id < 0 {
+            if w.through { return NsErr.ENOTDIR }
+            if create { return NsErr.EROFS }
+            return NsErr.ENOENT
+        }
+        if create { return NsErr.EEXIST }
+        NsErr.EROFS
+    }
+}
+
+extension TermTree: NsTree {
+    func dir_exists(&self, path: &Path) -> Bool { walk(&path).id == 0 }
+
+    func file_at(&self, path: &Path) -> Found? {
+        let w = walk(&path)
+        if w.id < 0 { return None }
+        found(w.id)
+    }
+
+    func open(&var self, path: &Path, flags: UInt32, mode: UInt32) -> Result<Found, NsErr> {
+        let w = walk(&path)
+        if w.id < 0 {
+            if w.through { return NsErr.ENOTDIR }
+            if (flags & O_CREAT) != 0 { return NsErr.EROFS }
+            return NsErr.ENOENT
+        }
+        if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
+        if node_kind(w.id) == FileKind.Directory && (flags & O_ACCMODE) != 0 {
+            return NsErr.EISDIR
+        }
+        return found(w.id)
+    }
+
+    func lookup(&var self, dir: FileId, name: &Path, flags: UInt32,
+                mode: UInt32) -> Result<Found, NsErr> {
+        if dir.id != 0 { return NsErr.ENOTDIR }
+        return self.open(&name, flags, mode)
+    }
+
+    func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr> {
+        match req.op {
+            case Stat -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return Reply.stat(&stat_of(w.id))
+            },
+            case Access -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return Reply.status(NsErr.Ok)
+            },
+            case Utimens -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return Reply.status(NsErr.Ok)
+            },
+            case Statfs -> {
+                return Reply.statfs(&NsStatfs(block_size: 4096, blocks: 0, blocks_free: 0,
+                                              files: NODES as UInt64, files_free: 0))
+            },
+            case Mkdir -> {
+                return self.refuse_change(&a, true)
+            },
+            case _ -> {
+                return self.refuse_change(&a, false)
+            },
+        }
+    }
+
+    func size(&self, file: FileId) -> UInt64 { 0 }
+
+    func read(&self, file: FileId, offset: UInt64, len: Int, into: &var Buf) -> Int { 0 }
+
+    func write(&var self, file: FileId, offset: UInt64, len: Int,
+               from: &Buf) -> Result<Int, NsErr> {
+        return len
+    }
+
+    func truncate(&var self, file: FileId, len: UInt64) -> Result<Void, NsErr> {
+        return NsErr.EINVAL
+    }
+
+    func fstat(&self, file: FileId) -> Result<NsStat, NsErr> { stat_of(file.id as Int) }
+
+    func readdir(&self, file: FileId, cookie: UInt64, len: Int,
+                 into: &var Buf) -> Result<DirChunk, NsErr> {
+        if (file.id as Int) != 0 { return NsErr.ENOTDIR }
+        let name = term_name()
+        if cookie > 0 { return DirChunk(len: 0, next: 1) }
+        if 2 + name.len() > len { return DirChunk(len: 0, next: 0) }
+        into.bytes[0] = node_kind(N_TERM) as UInt8
+        into.bytes[1] = name.len() as UInt8
+        var j = 0
+        while j < name.len() {
+            into.bytes[2 + j] = name.byte_at(j)
+            j = j + 1
+        }
+        return DirChunk(len: 2 + name.len(), next: 1)
+    }
+
+    func other(&var self, req: &Request, file: FileId,
+               write_running: Bool) -> Result<Frame, NsErr> {
+        match req.op {
+            case Ioctl -> NsErr.ENOTTY,
+            case _ -> NsErr.ENOSYS,
+        }
+    }
+
+    func released(&var self, file: FileId) {}
+}

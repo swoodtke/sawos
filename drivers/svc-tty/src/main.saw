@@ -1,0 +1,786 @@
+// svc-tty: ttyd, the terminal, as a process.
+//
+// The line discipline is `ttycore.Tty`'s: what a byte typed does, what a read
+// finds, the echo and the output. The paths, the descriptions and the area
+// copies of a namespace server are `nscore.NsCore`'s over `tree.TermTree`.
+// This file is the process around them: the UART driver as the terminal's
+// device, `nsport`'s `Port` over the kernel, the Waiter, the mount handle to
+// its host (devfs), and what a terminal does that no other file does.
+//
+// # The terminal's ops
+//
+// A description of the terminal is `FileKind.Terminal`, and its `Read`,
+// `Write`, `Ioctl` and `Poll` are this file's: the core would answer a read
+// of a device from the tree at once, and a terminal's reads wait for a line.
+// Every other op on it (`Fstat`, `SetFlags`) and every path op is the core's.
+//
+// A read the line discipline cannot answer is held, with its obligation, and
+// tried again after each byte typed and each tick of the timer a `VTIME` read
+// asks for. A line is consumed only after the copy into the reader's area has
+// landed (`Tty.peek_into`, then `Tty.commit_read`), so a reader that broke its
+// memory while the read was held leaves the line for the next reader. A
+// reader whose claim is dropped is forgotten.
+//
+// A write is never held: its bytes go through the output ring, which is
+// emptied into the driver as often as it fills, and the driver holds a write
+// its transmit ring has no room for.
+//
+// # The driver
+//
+// One `Read` is always posted on the driver, its claim attached to the
+// Waiter, and each byte it answers goes through the discipline. Output is
+// told to the driver as `Write`s of up to `MAX_PAYLOAD` bytes.
+//
+// # Signals
+//
+// A signal character typed is a bit `Tty.take_signals` hands back, and the
+// foreground group is sent that signal through `procd`'s `Kill`. The group is
+// 1, the shell's, until `TIOCSPGRP` sets another. `Kill` takes a group as its
+// negative, and -1 is no group but "every process but the caller and pid 1",
+// which is group 1's reach: pid 1 is the shell, which has no handler for
+// `SIGINT` to lose.
+//
+// # The end
+//
+// The process ends, exit 0, when the host's end of its namespace connection
+// is gone, or when the driver is.
+
+import sos.{AttachMode, PipeInlet, ReplyDelivery, SosStatus, Timer, WaitResult}
+import nscore.{AreaAccess, AreaMeta, Buf, Conn, Incoming, NsCore, Ob, Source, gather, lent_bytes,
+               scatter}
+import nsport
+import nsport.{SosPort}
+import nsproto
+import nsproto.{FileKind, MAX_REPLY_INLINE, NsErr, PIECE_BYTES, Reply, Request}
+import procproto.{ProcBody, ProcRequest}
+import sosmain
+import tree.{TermTree}
+import ttycore.{Link, NCCS, Sink, Termios, Tty, VTIME}
+import uartpipe.{PipeTransport, uart}
+import uartproto
+import uartproto.{Uart, UartBody, UartOp, read_reply}
+
+static TAG_MOUNT: UInt = 2
+static TAG_UART: UInt = 3
+static TAG_PROC: UInt = 4
+
+static KEY_NS: UInt = 1
+static KEY_UART: UInt = 2
+static KEY_TIMER: UInt = 3
+/// The port's description connections.
+static KEY_CONN: UInt = 32
+/// A held request's claim is watched under a key from here up.
+static KEY_HELD: UInt = 1024
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// The input ring and the line being edited, and the output ring.
+static LINE_BYTES: Int = 1024
+static OUT_BYTES: Int = 256
+
+/// How many reads and polls wait at once.
+static HELD_MAX: Int = 8
+
+/// The group `^C` goes to until `TIOCSPGRP` says another.
+static FOREGROUND: Int = 1
+
+static TENTH_NS: UInt64 = 100_000_000
+
+// The ioctl commands, by Linux's numbers.
+static TCGETS: UInt32 = 0x5401
+static TCSETS: UInt32 = 0x5402
+static TCSETSW: UInt32 = 0x5403
+static TCSETSF: UInt32 = 0x5404
+static TIOCSCTTY: UInt32 = 0x540E
+static TIOCGPGRP: UInt32 = 0x540F
+static TIOCSPGRP: UInt32 = 0x5410
+static TIOCGWINSZ: UInt32 = 0x5413
+static TIOCSWINSZ: UInt32 = 0x5414
+static FIONREAD: UInt32 = 0x541B
+static TIOCNOTTY: UInt32 = 0x5422
+
+static POLLIN: UInt64 = 1
+static POLLOUT: UInt64 = 4
+
+/// A termios on the wire: four flag words, the line number and the control
+/// characters, as the kernel's `struct termios`.
+static TERMIOS_BYTES: Int = 36
+static WINSIZE_BYTES: Int = 8
+
+// =============================================================================
+// The terminal's output
+// =============================================================================
+
+/// The bytes of the output ring on their way to the driver, up to what one
+/// `Write` carries.
+struct Wire {
+    uart: Uart<PipeTransport>,
+    bytes: [UInt8; 127],
+    len: Int,
+    gone: Bool,
+}
+
+extension Wire: NoCopy {}
+
+extension Wire: Link {
+    func accept(&var self, b: UInt8) -> Bool {
+        if self.len >= uartproto.MAX_PAYLOAD { return false }
+        self.bytes[self.len] = b
+        self.len = self.len + 1
+        true
+    }
+}
+
+extension Wire {
+    /// Tells the driver the bytes taken so far.
+    func flush(&var self) {
+        if self.len == 0 { return }
+        var body = UartBody.empty()
+        body.bytes[uartproto.OP_BYTE] = UartOp.Write as UInt8
+        var i = 0
+        while i < self.len {
+            body.bytes[uartproto.PAYLOAD_BYTE + i] = self.bytes[i]
+            i = i + 1
+        }
+        let n = (self.len + 1) as UInt
+        self.len = 0
+        try self.uart.transport.tell(&body.bytes, n) catch {
+            if not self.gone { print("SOS ttyd: the driver's Write: {}", error) }
+            self.gone = true
+        }
+    }
+}
+
+// =============================================================================
+// Reads that wait
+// =============================================================================
+
+/// A read or a poll held until the terminal can answer it.
+struct Held {
+    used: Bool,
+    inc: Incoming,
+    slot: Int,
+    /// A read's size, or a poll's events.
+    want: UInt64,
+    poll: Bool,
+    /// A timer is running for the read.
+    timed: Bool,
+}
+
+/// What a read's bytes are put in before they are copied to the reader's area.
+struct Stage {
+    buf: Buf,
+    len: Int,
+}
+
+extension Stage: Sink {
+    func put(&var self, b: UInt8) -> Bool {
+        if self.len >= PIECE_BYTES { return false }
+        self.buf.bytes[self.len] = b
+        self.len = self.len + 1
+        true
+    }
+}
+
+func blank_inc() -> Incoming {
+    Incoming(ob: Ob(id: -1), source: Source.Ns,
+             frame: nsproto.Frame(len: 0, bytes: [0; nsproto.BODY_BYTES]), pid: 0,
+             forwarded: false, areas: [AreaMeta.none(), AreaMeta.none()], carried: None)
+}
+
+func blank_held() -> Held {
+    Held(used: false, inc: blank_inc(), slot: -1, want: 0, poll: false, timed: false)
+}
+
+// =============================================================================
+// The terminal
+// =============================================================================
+
+struct Term {
+    port: SosPort,
+    core: NsCore,
+    tty: Tty<LINE_BYTES, OUT_BYTES>,
+    wire: Wire,
+    proc: PipeInlet,
+    timer: Timer,
+    held: [Held; HELD_MAX],
+    group: Int,
+    rows: UInt16,
+    cols: UInt16,
+}
+
+extension Term: NoCopy {}
+
+static KIND_MESSAGE: Int = 0
+static KIND_GONE: Int = 1
+static KIND_OTHER: Int = 2
+
+func kind_of(r: &WaitResult) -> Int {
+    match r.what {
+        case Message(_, _) -> KIND_MESSAGE,
+        case Readable(state) -> match state {
+            case PeerGone -> KIND_GONE,
+            case Msg -> KIND_OTHER,
+        },
+        case _ -> KIND_OTHER,
+    }
+}
+
+func put32(out: &var [UInt8; MAX_REPLY_INLINE], at: Int, v: UInt32) {
+    out[at] = UInt8.from(truncating: v)
+    out[at + 1] = UInt8.from(truncating: v >> 8)
+    out[at + 2] = UInt8.from(truncating: v >> 16)
+    out[at + 3] = UInt8.from(truncating: v >> 24)
+}
+
+func word32(b: &[UInt8; nsproto.MAX_INLINE_DATA], at: Int) -> UInt32 {
+    let low = (b[at] as UInt32) | ((b[at + 1] as UInt32) << 8)
+    let high = ((b[at + 2] as UInt32) << 16) | ((b[at + 3] as UInt32) << 24)
+    low | high
+}
+
+extension Term {
+    // Output.
+
+    /// Empties the output ring into the driver.
+    func pump(&var self) {
+        while self.tty.pending_out() > 0 {
+            let _ = self.tty.drain(&var self.wire)
+            self.wire.flush()
+        }
+    }
+
+    // Reads and polls.
+
+    func hold(&var self, inc: &Incoming, slot: Int, want: UInt64, poll: Bool, timed: Bool) -> Bool {
+        var i = 0
+        while i < HELD_MAX {
+            if not self.held[i].used {
+                self.held[i] = Held(used: true, inc: inc, slot: slot, want: want, poll: poll,
+                                    timed: timed)
+                if timed {
+                    let ticks = (self.tty.termios.cc[VTIME] as UInt64) * TENTH_NS
+                    try self.timer.arm(after_ns: ticks) catch {
+                        print("SOS ttyd: the Timer: {}", error)
+                    }
+                }
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    func held_at(&self, ob: Ob) -> Int {
+        var i = 0
+        while i < HELD_MAX {
+            if self.held[i].used && self.held[i].inc.ob == ob { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// Answers a read now: its bytes are copied to the reader and only then
+    /// taken from the line. `expired` says the read's timer ran out.
+    func answer_read(&var self, inc: &Incoming, want: Int, expired: Bool) {
+        var stage = Stage(buf: Buf.empty(), len: 0)
+        let n = try self.tty.peek_into(want, expired, &var stage) catch {
+            self.port.reply(inc.ob, &Reply.status(NsErr.EIO))
+            return
+        }
+        if lent_bytes(&inc.areas, AreaAccess.Write) == 0 {
+            var data: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+            var i = 0
+            while i < n {
+                data[i] = stage.buf.bytes[i]
+                i = i + 1
+            }
+            self.tty.commit_read(n)
+            self.port.reply(inc.ob, &Reply.data(&data, n))
+            return
+        }
+        try scatter(&var self.port, inc.ob, &inc.areas, n, &stage.buf) catch {
+            // The reader's memory is gone: the line stays for the next reader.
+            self.port.reply(inc.ob, &Reply.status(NsErr.EIO))
+            return
+        }
+        self.tty.commit_read(n)
+        self.port.reply(inc.ob, &Reply.count(n as UInt64))
+    }
+
+    /// The events of a poll that hold now.
+    func ready_events(&self, events: UInt64) -> UInt64 {
+        var ready = events & POLLOUT
+        if (events & POLLIN) != 0 {
+            match self.tty.poll_read(1) {
+                case Ready(_) -> { ready = ready | POLLIN },
+                case _ -> {},
+            }
+        }
+        ready
+    }
+
+    func serve_read(&var self, inc: &Incoming, req: &Request, slot: Int) {
+        let d = self.core.descs.items[slot]
+        if not d.readable {
+            self.port.reply(inc.ob, &Reply.status(NsErr.EBADF))
+            return
+        }
+        let want = req.a as Int
+        let lent = lent_bytes(&inc.areas, AreaAccess.Write)
+        var limit = lent
+        if lent == 0 { limit = MAX_REPLY_INLINE }
+        if want > limit {
+            self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
+            return
+        }
+        if want == 0 {
+            self.port.reply(inc.ob, &Reply.count(0))
+            return
+        }
+        match self.tty.poll_read(want) {
+            case Ready(_) -> self.answer_read(&inc, want, false),
+            case Hold -> self.wait_or_refuse(&inc, slot, req.a, false, d.nonblock),
+            case HoldTimed -> self.wait_or_refuse(&inc, slot, req.a, true, d.nonblock),
+        }
+    }
+
+    /// Holds a read that cannot answer, or refuses it `EAGAIN` when its
+    /// description does not block or the table is full.
+    func wait_or_refuse(&var self, inc: &Incoming, slot: Int, want: UInt64, timed: Bool,
+                        nonblock: Bool) {
+        if nonblock || not self.hold(&inc, slot, want, false, timed) {
+            self.port.reply(inc.ob, &Reply.status(NsErr.EAGAIN))
+        }
+    }
+
+    func serve_poll(&var self, inc: &Incoming, req: &Request, slot: Int) {
+        let ready = self.ready_events(req.a)
+        if ready != 0 || req.a == 0 {
+            self.port.reply(inc.ob, &Reply.count(ready))
+            return
+        }
+        if not self.hold(&inc, slot, req.a, true, false) {
+            self.port.reply(inc.ob, &Reply.status(NsErr.EAGAIN))
+        }
+    }
+
+    /// Tries every held request again, oldest slot first: after a byte typed,
+    /// a change of settings or a timer's tick.
+    func retry(&var self, expired: Bool) {
+        var i = 0
+        while i < HELD_MAX {
+            if self.held[i].used {
+                let h = self.held[i]
+                if h.poll {
+                    let ready = self.ready_events(h.want)
+                    if ready != 0 {
+                        self.held[i].used = false
+                        self.port.reply(h.inc.ob, &Reply.count(ready))
+                    }
+                } else {
+                    var ready = false
+                    match self.tty.poll_read(h.want as Int) {
+                        case Ready(_) -> { ready = true },
+                        case _ -> { ready = expired && h.timed },
+                    }
+                    if ready {
+                        self.held[i].used = false
+                        self.answer_read(&h.inc, h.want as Int, expired && h.timed)
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    // Writes.
+
+    func serve_write(&var self, inc: &Incoming, req: &Request, slot: Int) {
+        let d = self.core.descs.items[slot]
+        if not d.writable {
+            self.port.reply(inc.ob, &Reply.status(NsErr.EBADF))
+            return
+        }
+        let len = req.a as Int
+        var buf = Buf.empty()
+        if req.is_inline() {
+            if req.inline_len != len {
+                self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
+                return
+            }
+            var i = 0
+            while i < len {
+                buf.bytes[i] = req.inline[i]
+                i = i + 1
+            }
+        } else {
+            if len > lent_bytes(&inc.areas, AreaAccess.Read) {
+                self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
+                return
+            }
+            try gather(&var self.port, inc.ob, &inc.areas, len, &var buf) catch {
+                self.port.reply(inc.ob, &Reply.status(NsErr.EIO))
+                return
+            }
+        }
+        var i = 0
+        while i < len {
+            // A newline takes two bytes of the ring.
+            if self.tty.out_room() < 2 { self.pump() }
+            let _ = self.tty.write_out(buf.bytes[i])
+            i = i + 1
+        }
+        self.pump()
+        self.port.reply(inc.ob, &Reply.count(len as UInt64))
+    }
+
+    // Ioctls.
+
+    func serve_ioctl(&var self, inc: &Incoming, req: &Request) {
+        let cmd = req.a as UInt32
+        var out: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+        if cmd == TCGETS {
+            let t = self.tty.termios
+            put32(&var out, 0, t.iflag)
+            put32(&var out, 4, t.oflag)
+            put32(&var out, 8, t.cflag)
+            put32(&var out, 12, t.lflag)
+            out[16] = t.line
+            var i = 0
+            while i < NCCS {
+                out[17 + i] = t.cc[i]
+                i = i + 1
+            }
+            self.port.reply(inc.ob, &Reply.data(&out, TERMIOS_BYTES))
+        } else if cmd == TCSETS || cmd == TCSETSW || cmd == TCSETSF {
+            if req.inline_len < TERMIOS_BYTES {
+                self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
+                return
+            }
+            var t = Termios.standard()
+            t.iflag = word32(&req.inline, 0)
+            t.oflag = word32(&req.inline, 4)
+            t.cflag = word32(&req.inline, 8)
+            t.lflag = word32(&req.inline, 12)
+            t.line = req.inline[16]
+            var i = 0
+            while i < NCCS {
+                t.cc[i] = req.inline[17 + i]
+                i = i + 1
+            }
+            self.tty.set_termios(&t)
+            if cmd == TCSETSF { self.tty.flush_input() }
+            self.port.reply(inc.ob, &Reply.status(NsErr.Ok))
+            // A change of mode can make what was typed readable.
+            self.retry(false)
+        } else if cmd == TIOCGWINSZ {
+            out[0] = UInt8.from(truncating: self.rows)
+            out[1] = UInt8.from(truncating: self.rows >> 8)
+            out[2] = UInt8.from(truncating: self.cols)
+            out[3] = UInt8.from(truncating: self.cols >> 8)
+            self.port.reply(inc.ob, &Reply.data(&out, WINSIZE_BYTES))
+        } else if cmd == TIOCSWINSZ {
+            if req.inline_len < WINSIZE_BYTES {
+                self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
+                return
+            }
+            self.rows = (req.inline[0] as UInt16) | ((req.inline[1] as UInt16) << 8)
+            self.cols = (req.inline[2] as UInt16) | ((req.inline[3] as UInt16) << 8)
+            self.port.reply(inc.ob, &Reply.status(NsErr.Ok))
+        } else if cmd == TIOCGPGRP {
+            put32(&var out, 0, self.group as UInt32)
+            self.port.reply(inc.ob, &Reply.data(&out, 4))
+        } else if cmd == TIOCSPGRP {
+            if req.inline_len < 4 {
+                self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
+                return
+            }
+            let g = word32(&req.inline, 0) as Int
+            if g <= 0 {
+                self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
+                return
+            }
+            self.group = g
+            self.port.reply(inc.ob, &Reply.status(NsErr.Ok))
+        } else if cmd == TIOCSCTTY || cmd == TIOCNOTTY {
+            self.port.reply(inc.ob, &Reply.status(NsErr.Ok))
+        } else if cmd == FIONREAD {
+            put32(&var out, 0, self.tty.readable() as UInt32)
+            self.port.reply(inc.ob, &Reply.data(&out, 4))
+        } else {
+            self.port.reply(inc.ob, &Reply.status(NsErr.ENOTTY))
+        }
+    }
+
+    // Input.
+
+    /// Sends signal `sig` to the foreground group through `procd`.
+    func kill_group(&var self, sig: Int) {
+        var body = ProcBody.empty()
+        var target = -1
+        if self.group != 1 { target = -self.group }
+        let n = ProcRequest.Kill(target, sig).encode(&var body)
+        let _ = try self.proc.send(&body.bytes, n) catch {
+            print("SOS ttyd: signal {} not sent: {}", sig, error)
+            return
+        }
+    }
+
+    /// A byte the driver delivered.
+    func typed(&var self, b: UInt8) {
+        self.tty.input(b)
+        self.pump()
+        let sigs = self.tty.take_signals()
+        var s = 1
+        while s < 32 {
+            if (sigs & (1u32 << (s as UInt32))) != 0 { self.kill_group(s) }
+            s = s + 1
+        }
+        self.retry(false)
+    }
+
+    // Deliveries.
+
+    /// A request on the namespace connection.
+    func ns_message(&var self, wake: WaitResult) {
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                guard let adm = self.port.admit(Source.Ns, move m, move r) else { return }
+                var tree = TermTree.new()
+                self.core.request(&var self.port, &var tree, &adm.inc)
+                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob, KEY_HELD)
+            },
+            case _ -> {},
+        }
+    }
+
+    /// Serves `inc` when it is a read, write, ioctl or poll of the terminal;
+    /// answers whether it did.
+    func terminal_op(&var self, inc: &Incoming, slot: Int) -> Bool {
+        if not self.core.descs.live(slot) { return false }
+        if self.core.descs.items[slot].kind != FileKind.Terminal { return false }
+        let req = try Request.decode(&inc.frame) catch { return false }
+        match req.op {
+            case Read -> {
+                if req.has_token() { return false }
+                self.serve_read(&inc, &req, slot)
+            },
+            case Write -> {
+                if req.has_token() { return false }
+                self.serve_write(&inc, &req, slot)
+            },
+            case Ioctl -> self.serve_ioctl(&inc, &req),
+            case Poll -> self.serve_poll(&inc, &req, slot),
+            case _ -> { return false },
+        }
+        let at = self.held_at(inc.ob)
+        if at >= 0 {
+            try self.port.watch(inc.ob, KEY_HELD) catch {
+                self.held[at].used = false
+                self.port.release(inc.ob)
+            }
+        }
+        true
+    }
+
+    /// A delivery on description connection `c`: a request on it, or its
+    /// last client gone.
+    func conn(&var self, c: Int, wake: WaitResult) {
+        let slot = self.core.descs.slot_of(Conn(id: c))
+        var tree = TermTree.new()
+        if kind_of(&wake) == KIND_GONE {
+            self.forget_slot(slot)
+            self.core.desc_closed(&var self.port, &var tree, slot)
+            return
+        }
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                guard let adm = self.port.admit(Source.Desc(slot), move m, move r) else { return }
+                if self.terminal_op(&adm.inc, slot) { return }
+                self.core.request(&var self.port, &var tree, &adm.inc)
+                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob, KEY_HELD)
+            },
+            case _ -> {},
+        }
+    }
+
+    /// The reads and polls of description `slot` are given up: its last
+    /// client is gone.
+    func forget_slot(&var self, slot: Int) {
+        var i = 0
+        while i < HELD_MAX {
+            if self.held[i].used && self.held[i].slot == slot {
+                self.held[i].used = false
+                self.port.release(self.held[i].inc.ob)
+            }
+            i = i + 1
+        }
+    }
+
+    /// The claim behind the held request attached under `key` was dropped.
+    func abandoned(&var self, key: UInt) {
+        let at = self.port.by_key(key)
+        if at >= 0 {
+            let i = self.held_at(Ob(id: at))
+            if i >= 0 {
+                self.held[i].used = false
+                self.port.release_abandoned(Ob(id: at))
+                return
+            }
+        }
+        var tree = TermTree.new()
+        nsport.abandoned(&var self.port, &var self.core, &var tree, key)
+    }
+
+    /// Posts the `Read` the driver holds until a byte arrives.
+    func post_read(&var self) -> Result<Void, SosStatus> {
+        var body = UartBody.empty()
+        let n = body.bare(UartOp.Read)
+        let claim = try self.wire.uart.transport.inlet.post(body: &body.bytes, len: n)
+        try self.port.waiter.give(reply: move claim, key: KEY_UART,
+                                  mode: AttachMode.OneShot) catch {
+            let (why, back) = move error
+            let _ = move back
+            return why
+        }
+        return
+    }
+
+    /// The driver answered the posted `Read`: false when it is gone.
+    func uart_answered(&var self, outcome: ReplyDelivery) -> Bool {
+        match outcome {
+            case Data(msg) -> {
+                let f = uartproto.Frame(len: msg.len, bytes: msg.bytes)
+                // A mark of lost or damaged input is no byte; the next `Read`
+                // goes on past it.
+                match read_reply(&f) {
+                    case Ok(b) -> self.typed(b),
+                    case Err(_) -> {},
+                }
+                true
+            },
+            case PeerClosed -> false,
+        }
+    }
+}
+
+// =============================================================================
+// Start
+// =============================================================================
+
+/// The serving thread's stack: the discipline's rings and a request's buffers
+/// are frames; the main thread only starts the worker and joins it.
+static WORK_STACK_WORDS: Int = 65_536
+unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
+
+func work_stack_top() unsafe -> UInt {
+    let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+    base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func main() -> Int {
+    let worker = try sosmain.context().process().thread_create(run: work, arg: 0,
+                                                             stack_top: work_stack_top()) catch {
+        return failed("the worker", &error) as Int
+    }
+    try worker.start() catch { return failed("the worker's start", &error) as Int }
+    let code = try worker.join() catch { return failed("the worker's end", &error) as Int }
+    code as Int
+}
+
+func failed<E: Printable>(what: String, why: &E) -> UInt {
+    print("SOS ttyd: FAILED: {}: {}", what, why)
+    EXIT_FAILED
+}
+
+func no_record(kind: String, tag: UInt) -> UInt {
+    print("SOS ttyd: FAILED: no {} under tag {}", kind, tag)
+    EXIT_FAILED
+}
+
+/// The process, on the worker's stack.
+func work(_arg: UInt) sync -> UInt {
+    let code = run()
+    try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
+    code
+}
+
+func run() -> UInt {
+    var set = sosmain.take_boot_set()
+    guard var mount_rec = set.take(TAG_MOUNT) else { return no_record("mount handle", TAG_MOUNT) }
+    guard let handle = mount_rec.take_inlet() else { return no_record("mount handle", TAG_MOUNT) }
+    guard var uart_rec = set.take(TAG_UART) else { return no_record("driver", TAG_UART) }
+    guard let driver = uart_rec.take_inlet() else { return no_record("driver", TAG_UART) }
+    guard var proc_rec = set.take(TAG_PROC) else { return no_record("process server", TAG_PROC) }
+    guard let procd = proc_rec.take_inlet() else { return no_record("process server", TAG_PROC) }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the Waiter", &error)
+    }
+    let clock = try sosmain.context().system().clock_get() catch {
+        return failed("the clock", &error)
+    }
+    let timer = try clock.timer_create() catch { return failed("the Timer", &error) }
+    try waiter.add(timer: &timer, key: KEY_TIMER) catch {
+        return failed("the Timer's attach", &error)
+    }
+    var term = Term(port: SosPort.new(move waiter, KEY_CONN), core: NsCore.new(false),
+                    tty: Tty<LINE_BYTES, OUT_BYTES>.new(),
+                    wire: Wire(uart: uart(move driver), bytes: [0; 127], len: 0, gone: false),
+                    proc: move procd, timer: move timer,
+                    held: [blank_held(); HELD_MAX], group: FOREGROUND, rows: 24, cols: 80)
+    let (ns_inlet, ns_outlet) = try sosmain.context().process().pipe_create() catch {
+        return failed("the namespace connection", &error)
+    }
+    try term.port.waiter.give(outlet: move ns_outlet, key: KEY_NS,
+                              mode: AttachMode.Persistent) catch {
+        let (why, back) = move error
+        let _ = move back
+        return failed("the namespace connection's attach", &why)
+    }
+    let mounted = nsport.mount(&handle, move ns_inlet)
+    if mounted != NsErr.Ok { return failed("Mount", &(mounted as UInt8)) }
+    try term.post_read() catch { return failed("the driver's Read", &error) }
+    serve(&var term)
+}
+
+/// Every delivery.
+func serve(t: &var Term) -> UInt {
+    while {
+        let wake = try t.port.waiter.wait() catch { return failed("wait", &error) }
+        let key = wake.key
+        let kind = kind_of(&wake)
+        if key == KEY_NS {
+            if kind == KIND_GONE {
+                // The host is gone: nothing can ask this server anything.
+                return EXIT_OK
+            }
+            t.ns_message(move wake)
+        } else if key == KEY_UART {
+            let w = move wake
+            let (_, what) = (move w).open()
+            match what {
+                case Reply(outcome) -> {
+                    if not t.uart_answered(move outcome) {
+                        print("SOS ttyd: the driver is gone")
+                        return EXIT_FAILED
+                    }
+                    try t.post_read() catch { return failed("the driver's Read again", &error) }
+                },
+                case _ -> {},
+            }
+        } else if key == KEY_TIMER {
+            t.retry(true)
+        } else if key >= KEY_HELD {
+            t.abandoned(key)
+        } else {
+            let c = t.port.conn_of(key)
+            if c >= 0 { t.conn(c, move wake) }
+        }
+    }
+}
