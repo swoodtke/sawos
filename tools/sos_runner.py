@@ -25342,6 +25342,42 @@ TEST_CASES = [
         "expect_absent": ["FAILED"],
         "expect_clean_exit": True,
     },
+    # `procd` opens `/dev/console` for its first program and gives it the
+    # terminal as fds 0, 1 and 2: the program reads a line from fd 0 and says
+    # what it read on fd 1, and says something on fd 2, without opening
+    # anything.
+    {
+        "name": "procd_tty_fds",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "procd_tty_fds_arm64.toml"},
+        "dialogue": [{"after": 'ttyc: and on fd 2', "type": 'hello\n'}],
+        "expect_out": ["{banner}",
+                       'ttyc: ready on fd 1',
+                       'ttyc: and on fd 2',
+                       'ttyc: line 1 is hello',
+                       "root: procd ended status=65536"],
+        "expect_absent": ["FAILED", "no terminal"],
+        "expect_clean_exit": True,
+    },
+    # `^C` typed at a first program's terminal reaches the child that program
+    # spawned: the foreground group is the program's.
+    {
+        "name": "procd_tty_shell",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "procd_tty_shell_arm64.toml"},
+        "dialogue": [{"after": 'ttyc: child waiting', "type": '\x03'},
+                     {"after": '^C', "type": 'go\n'}],
+        "expect_out": ["{banner}",
+                       'ttyc: child waiting',
+                       '^C',
+                       'ttyc: child got signal 2',
+                       "ttyc: the child ended, exited with the signal's number",
+                       "root: procd ended status=65536"],
+        "expect_absent": ["FAILED", "no terminal"],
+        "expect_clean_exit": True,
+    },
     # tmpfs (`drivers/svc-tmpfs`) at `/tmp` of `namespaced`, and a client
     # (`tests/tmpfs-client`) that works files, names, transfers and images
     # through it. Every step is a call the server answers for what the client
@@ -26515,6 +26551,24 @@ def _ns_mutants(cases):
              mutate=[("package", "drivers/svc-proc", "src/main.saw",
                       "if conn == launching && pending.is_some() {",
                       "if conn == launching {")]),
+        dict(by["procd_tty_fds"], name="procd_tty_fds_mutant_no_terminal",
+             expect_red=True, dialogue=[],
+             red_by=["missing expected output 'ttyc: ready on fd 1'"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "    var terminal = move console\n",
+                      "    var terminal: PipeInlet? = None\n")]),
+        dict(by["procd_tty_fds"], name="procd_tty_fds_mutant_group_refused",
+             expect_red=True, dialogue=[],
+             red_by=["its terminal is refused"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "static FIRST_GROUP: Int = 1\n",
+                      "static FIRST_GROUP: Int = 0\n")]),
+        dict(by["procd_tty_shell"], name="procd_tty_shell_mutant_group",
+             expect_red=True,
+             red_by=["ttyc: child got signal 2"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      "static FIRST_GROUP: Int = 1\n",
+                      "static FIRST_GROUP: Int = 2\n")]),
         dict(by["child_nullcall"], name="child_nullcall_mutant_package",
              expect_red=True, red_by=["SOS deathnotify: started"],
              mutate=[("package", "tests/death-notify", "src/main.saw",
@@ -27676,6 +27730,10 @@ def _procd_first():
       environment.
     - `procd_first_mutant_right`: a child of a connection no process owns
       starts without the spawn right.
+    - `procd_first_mutant_silent`: a terminal that does not open is not said.
+
+    The image has no `/dev`, so the program starts with no fds and `procd`
+    says why.
     """
     case = {
         "name": "procd_first",
@@ -27684,6 +27742,7 @@ def _procd_first():
         "image_file": {"arm64": "procd_first_arm64.toml"},
         "expect_out": [
             "{banner}",
+            "SOS procd: first program /bin/child: no terminal: open answered 2",
             "SOS procd: first program /bin/child: pid 1",
             "SOS procd: ended status=1536 spawns=0 handles=0 records=0",
             "SOS procd: ended status=0 spawns=0 handles=0 records=0",
@@ -27704,6 +27763,11 @@ def _procd_first():
              mutate=[("package", "drivers/procserve", "src/core.saw",
                       "let may_spawn = self.conn_may_spawn(c) &&",
                       "let may_spawn = false &&")]),
+        dict(case, name="procd_first_mutant_silent", expect_red=True,
+             red_by=["no terminal: open answered 2"],
+             mutate=[("package", "drivers/svc-proc", "src/main.saw",
+                      '        print("SOS procd: first program {}: no terminal: open answered {}", path, status)\n',
+                      "        let _ = status\n")]),
     ]
 
 

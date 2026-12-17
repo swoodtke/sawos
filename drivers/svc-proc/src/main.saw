@@ -37,6 +37,18 @@
 // Waiter once the thread is done, so every first program's attachments are
 // older than it.
 //
+// Each program is given the terminal, `/dev/console` opened through the same
+// inlet, as fds 0, 1 and 2: one description, the connection `open` returned
+// and two siblings of it, sent as the spawn's `SpawnFds`. The first program,
+// pid 1, leads the terminal's foreground group, which `procd` sets with
+// `TIOCSPGRP` on the description before the spawn goes; the group is the
+// program's own pid, which a process with no parent leads. A terminal that does
+// not open (an image with no `/dev`, or no `ttyd`) leaves the program with no
+// fds and a line that says what `open` answered. The launching thread's
+// handles on the way (the file's connection, the terminal and its siblings) are
+// within the allowance of the half-built spawn they become, which the first
+// program's three fds leave nearly all of.
+//
 // # Handles that ride in
 //
 // A request's handles are taken out of the message into a table, and the core
@@ -69,7 +81,7 @@ import sos.{AttachMode, IoMemory, Mapping, MapAccess, Memory, MemoryRight,
 import nsproto
 import procproto
 import procproto.{AREA_LEN_MAX, Areas, BlockBuilder, BlockError, BlockInfo, ProcBody, ProcOp, ProcRequest, Errno,
-                  RECORD_HEADER_BYTES, RecordHeader, Reply, SignalMessage, FD_ROOM,
+                  RECORD_HEADER_BYTES, RecordHeader, Reply, SignalMessage, FD_ROOM, FdKind,
                   TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
                   TAG_SYSTEM, fd_tag, parse_block, piece_len, write_header}
 import procserve
@@ -1008,6 +1020,21 @@ func report_end(status: UInt32, spawns: Int, handles: Int, records: Int) {
 static O_EXEC: UInt32 = 0x20_0000
 static OPEN_MODE: UInt32 = 0x1A4
 
+/// The status of an open that was not answered.
+static NO_ANSWER: Int = 255
+
+/// `open`'s flag for read and write, and the ioctl that sets a terminal's
+/// foreground group.
+static O_RDWR: UInt32 = 2
+static TIOCSPGRP: UInt32 = 0x5410
+
+/// The foreground group the first program leads: it has no parent, so its
+/// group is its own pid, and the first program is pid 1.
+static FIRST_GROUP: Int = 1
+
+/// The fds the terminal is given as.
+static TERMINAL_FDS: Int = 3
+
 static PATH_BYTES: Int = 256
 unsafe static var FIRST_PATH: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
 
@@ -1041,16 +1068,20 @@ func first_stop(path: String, why: String) -> Bool {
     false
 }
 
-/// `open` of `path` to execute: the description's connection.
-func first_open(ns: &PipeInlet, path: String) unsafe -> PipeInlet? {
+/// `open` of `path` with `flags`: the answer's status (`NO_ANSWER` when none
+/// came), the kind the server reported and the description's connection.
+func first_open(ns: &PipeInlet, path: String, flags: UInt32) unsafe -> (Int, UInt8, PipeInlet?) {
     var n = 0
     while n < path.len() && n < PATH_BYTES {
         FIRST_PATH[n] = path.byte_at(n)
         n = n + 1
     }
-    let f = nsproto.Request.open(O_EXEC, OPEN_MODE).encode()
-    var msg = try ns.send_reading(&f.bytes, f.len, &FIRST_PATH[0..n]) catch { return None }
-    if msg.bytes[0] != 0 { return None }
+    let f = nsproto.Request.open(flags, OPEN_MODE).encode()
+    var msg = try ns.send_reading(&f.bytes, f.len, &FIRST_PATH[0..n]) catch {
+        return (NO_ANSWER, 0, None)
+    }
+    let status = msg.bytes[0] as Int
+    if status != 0 { return (status, 0, None) }
     var conn: PipeInlet? = None
     if let h = msg.handles[0].take() {
         match h {
@@ -1058,7 +1089,7 @@ func first_open(ns: &PipeInlet, path: String) unsafe -> PipeInlet? {
             case _ -> {},
         }
     }
-    move conn
+    (status, msg.bytes[1], move conn)
 }
 
 /// The `Image` of the file `conn` is open on.
@@ -1107,13 +1138,49 @@ func first_call(proc: &PipeInlet, req: &ProcRequest, op: ProcOp, handles: &var P
     }
 }
 
+/// Sets the foreground group of the terminal `term` is open on to
+/// `FIRST_GROUP`; whether `ttyd` took it.
+func first_foreground(term: &PipeInlet) -> Bool {
+    var arg: [UInt8; nsproto.MAX_INLINE_DATA] = [0; nsproto.MAX_INLINE_DATA]
+    arg[0] = FIRST_GROUP as UInt8
+    let f = nsproto.Request.ioctl(TIOCSPGRP).with_inline(&arg, 4).encode()
+    let msg = try term.send(&f.bytes, f.len) catch { return false }
+    msg.bytes[0] == 0
+}
+
+/// Gives the spawn on `proc` the terminal `term` is open on as fds 0, 1 and 2,
+/// one description shared by the three (two siblings of its connection). The
+/// program that leads the terminal's foreground group has it set first;
+/// whether the terminal was given.
+func first_give_terminal(proc: &PipeInlet, term: PipeInlet, lead: Bool) -> Bool {
+    let held = move term
+    if lead && not first_foreground(&held) { return false }
+    let one = try held.mint() catch { return false }
+    let two = try held.mint() catch { return false }
+    var handles = PipeHandles.none()
+    handles.put(0, move held)
+    handles.put(1, move one)
+    handles.put(2, move two)
+    let req = ProcRequest.SpawnFds(TERMINAL_FDS, [0, 1, 2, 0])
+    first_call(&proc, &req, ProcOp.SpawnFds, &var handles, &PipeAreas.none()).0 == 0
+}
+
 /// Launches first program `run` over `proc`.
 func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
     let argv = args(run)
     let path = argv.get(0) ?? ""
-    guard var conn = first_open(&ns, path) else { return first_stop(path, "it cannot be opened") }
+    let (_, _, file) = first_open(&ns, path, O_EXEC)
+    guard var conn = move file else { return first_stop(path, "it cannot be opened") }
     guard let image = first_image(&conn) else { return first_stop(path, "its Image is refused") }
     let sibling = try ns.mint() catch { return first_stop(path, "no sibling of its namespace") }
+    // The terminal is the program's when it opens; a program without one
+    // starts with no fds, and the reason is said.
+    let (status, kind, console) = first_open(&ns, "/dev/console", O_RDWR)
+    var terminal = move console
+    if terminal.is_none() {
+        print("SOS procd: first program {}: no terminal: open answered {}", path, status)
+    }
+    let fd_kind = FdKind.from(raw: kind) ?? FdKind.CharDevice
     var block = try BlockBuilder("/") catch { return first_stop(path, "its block") }
     var i = 0
     while i < argv.len() {
@@ -1125,6 +1192,13 @@ func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
     while i < env.len() {
         try block.env(env.get(i) ?? "") catch { return first_stop(path, "its block") }
         i = i + 1
+    }
+    if terminal.is_some() {
+        var fd = 0
+        while fd < TERMINAL_FDS {
+            try block.fd(fd, fd_kind, "") catch { return first_stop(path, "its block") }
+            fd = fd + 1
+        }
     }
     let length = block.len()
     if length > FIRST_BLOCK_BYTES { return first_stop(path, "its block is too long") }
@@ -1149,6 +1223,11 @@ func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
         }
         if errno != 0 { return first_stop(path, "its spawn is refused") }
         taken = taken + piece
+    }
+    if let term = terminal.take() {
+        if not first_give_terminal(&proc, move term, run == 0) {
+            return first_stop(path, "its terminal is refused")
+        }
     }
     var none = PipeHandles.none()
     let (errno, pid) = first_call(&proc, &ProcRequest.SpawnGo(0), ProcOp.SpawnGo, &var none,

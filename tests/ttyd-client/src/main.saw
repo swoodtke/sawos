@@ -10,6 +10,10 @@
 //!     it; then opens `/dev/tty` and says so through that;
 //!   - `intr`: opens `/dev/term/0`, spawns `child` with the terminal as its fd 1,
 //!     reads a line, and says whether the child ended once the line was read;
+//!   - `fds`: given the terminal as fds 0, 1 and 2, says it is ready on fd 1
+//!     and on fd 2, reads a line from fd 0 and says it on fd 1;
+//!   - `shell`: as `intr`, with fd 0 for the line read and fd 1's description
+//!     for everything said and the child's fd 1;
 //!   - `child`: says it is waiting, waits for a signal and says it, and exits
 //!     with its number.
 //!
@@ -61,12 +65,12 @@ func read_some(conn: &PipeInlet, bytes: &var [UInt8; 64]) -> Int {
     n as Int
 }
 
-/// Reads a line and says it as line `number`.
-func line(conn: &PipeInlet?, number: Int) -> Bool {
+/// Reads a line from `input` and says it on `out` as line `number`.
+func line(input: &PipeInlet?, out: &PipeInlet?, number: Int) -> Bool {
     var bytes: [UInt8; 64] = [0; 64]
-    let n = read_some(&conn!, &var bytes)
+    let n = read_some(&input!, &var bytes)
     if n < 0 {
-        tell(&conn, "ttyc: FAILED: a read of the terminal")
+        tell(&out, "ttyc: FAILED: a read of the terminal")
         return false
     }
     var sb = StringBuilder()
@@ -74,7 +78,7 @@ func line(conn: &PipeInlet?, number: Int) -> Bool {
     try! sb.append(number)
     try! sb.append(" is ")
     try! sb.append(text_of(&bytes, n))
-    tell(&conn, sb.build())
+    tell(&out, sb.build())
     true
 }
 
@@ -116,38 +120,70 @@ func next_signal(out: PipeOutlet) -> (Int, Int) {
     }
 }
 
+// Each mode is a function of its own, never inlined: inlined, `main`'s frame
+// holds every mode's locals at once, and the process's 16 KiB stack (the
+// kernel's guard is its lowest 1 KiB) overflows in the modes that spawn.
+@inline(never)
 func mode_lines(ns: &PipeInlet) -> Int {
     let term = open_terminal(&ns, "/dev/term/0")
     if term.is_none() { return EXIT_FAILED }
     tell(&term, "ttyc: ready")
-    if not line(&term, 1) { return EXIT_FAILED }
-    if not line(&term, 2) { return EXIT_FAILED }
+    if not line(&term, &term, 1) { return EXIT_FAILED }
+    if not line(&term, &term, 2) { return EXIT_FAILED }
     tell(&term, "ttyc: this line was written by the program")
     EXIT_OK
 }
 
+@inline(never)
 func mode_erase(ns: &PipeInlet) -> Int {
     let term = open_terminal(&ns, "/dev/term/0")
     if term.is_none() { return EXIT_FAILED }
     tell(&term, "ttyc: ready")
-    if not line(&term, 1) { return EXIT_FAILED }
+    if not line(&term, &term, 1) { return EXIT_FAILED }
     EXIT_OK
 }
 
+@inline(never)
 func mode_alias(ns: &PipeInlet) -> Int {
     let console = open_terminal(&ns, "/dev/console")
     if console.is_none() { return EXIT_FAILED }
     tell(&console, "ttyc: ready through the console alias")
-    if not line(&console, 1) { return EXIT_FAILED }
+    if not line(&console, &console, 1) { return EXIT_FAILED }
     let tty = open_terminal(&ns, "/dev/tty")
     if tty.is_none() { return EXIT_FAILED }
     tell(&tty, "ttyc: and through the tty alias")
     EXIT_OK
 }
 
+@inline(never)
 func mode_intr(ns: &PipeInlet, proc: &PipeInlet) -> Int {
     let term = open_terminal(&ns, "/dev/term/0")
     if term.is_none() { return EXIT_FAILED }
+    run_intr(&ns, &proc, &term, &term)
+}
+
+/// A program given its terminal as fds 0 to 2: it says what it found on each
+/// and reads a line from fd 0 and says it.
+@inline(never)
+func mode_fds(input: &PipeInlet?, out: &PipeInlet?, err: &PipeInlet?) -> Int {
+    if input.is_none() || out.is_none() || err.is_none() { return EXIT_FAILED }
+    tell(&out, "ttyc: ready on fd 1")
+    tell(&err, "ttyc: and on fd 2")
+    if line(&input, &out, 1) { EXIT_OK } else { EXIT_FAILED }
+}
+
+/// A shell: the child's terminal is fd 1's description, and the line is read
+/// from fd 0.
+@inline(never)
+func mode_shell(ns: &PipeInlet, proc: &PipeInlet, input: &PipeInlet?, out: &PipeInlet?) -> Int {
+    if input.is_none() || out.is_none() { return EXIT_FAILED }
+    run_intr(&ns, &proc, &input, &out)
+}
+
+/// Spawns `child` with a sibling of `term` as its fd 1, reads a line from
+/// `input`, and says whether the child ended once the line was read.
+@inline(never)
+func run_intr(ns: &PipeInlet, proc: &PipeInlet, input: &PipeInlet?, term: &PipeInlet?) -> Int {
     let sibling = try term!.mint() catch { return EXIT_FAILED }
     var argv = Vector<String>()
     try! argv.push("/bin/ttyc")
@@ -158,7 +194,7 @@ func mode_intr(ns: &PipeInlet, proc: &PipeInlet) -> Int {
         return EXIT_FAILED
     }
     tell(&term, "ttyc: parent ready")
-    if not line(&term, 1) { return EXIT_FAILED }
+    if not line(&input, &term, 1) { return EXIT_FAILED }
     var polls = 0
     while polls < POLLS {
         let ended = procdkit.wait(&proc, pid, WNOHANG)
@@ -253,6 +289,7 @@ func noarg() -> [UInt8; nsproto.MAX_INLINE_DATA] { [0; nsproto.MAX_INLINE_DATA] 
 /// A reply's inline data, `at` bytes in.
 func data_at(f: &Frame, at: Int) -> UInt8 { f.bytes[nsproto.REPLY_INLINE_AT + at] }
 
+@inline(never)
 func mode_ioctl(ns: &PipeInlet) -> Int {
     let term = open_terminal(&ns, "/dev/term/0")
     if term.is_none() { return EXIT_FAILED }
@@ -284,7 +321,7 @@ func mode_ioctl(ns: &PipeInlet) -> Int {
     check(&term, rst == 0 && g3 == 0 && (data_at(&f3, 12) & ECHO) != 0, "TCSETSW changed them back")
     let (short, _) = ioc(&term, TCSETS, &arg, 4)
     check(&term, short == EINVAL, "a short TCSETS is EINVAL")
-    if not line(&term, 1) { return EXIT_FAILED }
+    if not line(&term, &term, 1) { return EXIT_FAILED }
     check(&term, ask(&term, &Request.read(200).encode()) == EINVAL,
           "a read past what can be answered inline is EINVAL")
     let (fst2, _) = ioc(&term, TCSETSF, &arg, TERMIOS_BYTES)
@@ -312,6 +349,7 @@ func mode_ioctl(ns: &PipeInlet) -> Int {
     EXIT_OK
 }
 
+@inline(never)
 func mode_refuse(ns: &PipeInlet) -> Int {
     let term = open_terminal(&ns, "/dev/term/0")
     if term.is_none() { return EXIT_FAILED }
@@ -332,6 +370,7 @@ func mode_refuse(ns: &PipeInlet) -> Int {
 }
 
 /// A read posted and given up is forgotten: the line goes to the next one.
+@inline(never)
 func mode_abandon(ns: &PipeInlet) -> Int {
     let term = open_terminal(&ns, "/dev/term/0")
     if term.is_none() { return EXIT_FAILED }
@@ -380,6 +419,7 @@ func mode_abandon(ns: &PipeInlet) -> Int {
 }
 
 /// A parent that spawns a child that ends at once and waits for it.
+@inline(never)
 func mode_reuse(ns: &PipeInlet, proc: &PipeInlet) -> Int {
     let term = open_terminal(&ns, "/dev/term/0")
     if term.is_none() { return EXIT_FAILED }
@@ -394,6 +434,7 @@ func mode_reuse(ns: &PipeInlet, proc: &PipeInlet) -> Int {
     EXIT_OK
 }
 
+@inline(never)
 func mode_child(set: &var BootSet, fd: &PipeInlet?) -> Int {
     guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
     guard let signals = sig_rec.take_outlet() else { return EXIT_FAILED }
@@ -410,9 +451,17 @@ func main() unsafe -> Int {
     var set = sosmain.take_boot_set()
     guard var rec = set.take(TAG_RECORD) else { return EXIT_FAILED }
     guard let memory = rec.take_memory() else { return EXIT_FAILED }
+    var fd0: PipeInlet? = None
+    if var inp = set.take(fd_tag(0)) {
+        fd0 = inp.take_inlet()
+    }
     var fd: PipeInlet? = None
     if var out = set.take(fd_tag(1)) {
         fd = out.take_inlet()
+    }
+    var fd2: PipeInlet? = None
+    if var err = set.take(fd_tag(2)) {
+        fd2 = err.take_inlet()
     }
     let mapping = try sosmain.context().process().map(&memory, MapAccess.Read as UInt32) catch {
         return EXIT_FAILED
@@ -432,6 +481,9 @@ func main() unsafe -> Int {
     if refused { return EXIT_FAILED }
     if mode.equals("child") { return mode_child(&var set, &fd) }
     if mode.equals("quick") { return EXIT_OK }
+    if mode.equals("fds") {
+        return mode_fds(&fd0, &fd, &fd2)
+    }
     guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
     guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
     if mode.equals("lines") { return mode_lines(&ns) }
@@ -443,6 +495,9 @@ func main() unsafe -> Int {
     guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
     guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
     if mode.equals("intr") { return mode_intr(&ns, &proc) }
+    if mode.equals("shell") {
+        return mode_shell(&ns, &proc, &fd0, &fd)
+    }
     if mode.equals("reuse") { return mode_reuse(&ns, &proc) }
     EXIT_FAILED
 }
