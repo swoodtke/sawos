@@ -421,7 +421,8 @@ that musl or toybox already handles by falling back or reporting.
 | group | syscalls | M6 |
 |---|---|---|
 | files | `openat close read write readv writev lseek fstat newfstatat getdents64 pipe2 dup dup3 fcntl ioctl` | served |
-| names | `mkdirat unlinkat linkat renameat faccessat faccessat2 fchmod fchmodat fchmodat2 utimensat statfs` | served (tmpfs; imagefs answers `EROFS` to writes; `EXDEV` across mounts) |
+| names | `mkdirat unlinkat linkat renameat faccessat faccessat2 fchmodat fchmodat2 utimensat statfs` | served (tmpfs; imagefs answers `EROFS` to writes; `EXDEV` across mounts) |
+| names | `fchmod`, and `utimensat` with no path (musl's `futimens`) | `ENOTSUP`: `nsproto` carries a mode or time change by path only, never on an open description; toybox's `chmod` and `touch` use the path forms (owner ruling, Dec 17) |
 | names | `symlinkat` | `EPERM`: M6 has no symbolic links (Section 3.3) |
 | names | `readlinkat` | `EINVAL`: M6 has no symbolic links (Section 3.3) |
 | names | `renameat2` | served for flags 0; other flags `EINVAL` |
