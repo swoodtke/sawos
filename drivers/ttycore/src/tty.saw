@@ -1,0 +1,465 @@
+//! The line discipline: what happens to a byte between the console and a
+//! reader, and between a writer and the console.
+//!
+//! # Input
+//!
+//! `input` takes one byte as the UART driver delivered it and applies the
+//! terminal's settings, in this order: `ICRNL`; the signal characters
+//! (`ISIG`); then, in canonical mode, line editing, or in non-canonical mode
+//! the byte's append to the readable bytes. Whatever it echoes goes to the
+//! output ring, and a signal it raises waits for `take_signals`.
+//!
+//! In canonical mode a byte joins the line being edited, which no reader can
+//! see. A newline, or the end-of-file character, completes the line: its
+//! bytes move to the input ring and its length joins a queue of lines. The
+//! end-of-file character on an empty line completes a line of no bytes, which
+//! a read answers as end of file. A completed line that does not fit the ring
+//! or the queue is dropped whole and counted in `dropped`.
+//!
+//! # Reads
+//!
+//! A reader asks `poll_read` what it should do: take bytes now, hold, or hold
+//! with a timer (non-canonical `VTIME`), and `read_into` copies them out
+//! through a `Sink` over the reader's memory. The bytes are consumed only
+//! when every one has been put: a sink that refuses a byte (the reader broke
+//! its memory while the read was held) answers `NoArea` and leaves the line
+//! where it was for the next reader.
+//!
+//! # Output
+//!
+//! `write_out` runs a byte through `OPOST` and `ONLCR` into the output ring,
+//! which echo shares, and `drain` hands the ring's bytes to a `Link` for as
+//! long as it takes them.
+
+import ttycore.termios.{ECHO, ECHOCTL, ECHOE, ECHOK, ECHONL, ICANON, ICRNL, ISIG,
+                        NOFLSH, ONLCR, OPOST, SIGINT, SIGQUIT, Termios, VEOF,
+                        VERASE, VINTR, VKILL, VMIN, VQUIT, VTIME}
+
+/// Where `drain` sends the bytes the terminal owes the console.
+public trait Link {
+    /// Takes one byte, or answers false when it has no room for it.
+    func accept(&var self, b: UInt8) -> Bool
+}
+
+/// Where `read_into` puts the bytes of a read.
+public trait Sink {
+    /// Stores one byte, or answers false when the reader's memory is gone.
+    func put(&var self, b: UInt8) -> Bool
+}
+
+/// What a read does now.
+public enum Readiness {
+    /// Take `n` bytes now. Zero is an answer: end of file, or a `VMIN` of
+    /// zero with nothing to read.
+    case Ready(n: Int),
+    /// Hold the read until a byte arrives.
+    case Hold,
+    /// Hold the read and start a timer of `VTIME` tenths of a second; when it
+    /// expires `read_into` is called with `expired` set.
+    case HoldTimed,
+}
+
+public enum ReadError {
+    /// The read is not ready.
+    case NotReady,
+    /// The sink refused a byte; nothing was consumed.
+    case NoArea,
+}
+
+/// Completed lines the input queue holds.
+static LINES_MAX: Int = 16
+
+/// The backspace, space, backspace that erases a character on the screen.
+static BS: UInt8 = 8
+static SP: UInt8 = 32
+static NL: UInt8 = 10
+static CR: UInt8 = 13
+static TAB: UInt8 = 9
+static DEL: UInt8 = 127
+
+func lesser(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
+/// The terminal. `N` is the size of the input ring and of the line being
+/// edited (a line holds at most `N - 1` typed bytes and its newline), `O` the
+/// output ring's.
+public struct Tty<const N: Int, const O: Int> {
+    public termios: Termios,
+    ring: [UInt8; N],
+    head: Int,
+    count: Int,
+    /// The lengths of the completed canonical lines, oldest first.
+    lens: [Int; LINES_MAX],
+    lhead: Int,
+    lcount: Int,
+    edit: [UInt8; N],
+    elen: Int,
+    out: [UInt8; O],
+    ohead: Int,
+    ocount: Int,
+    sigs: UInt32,
+    /// Lines (canonical) and bytes (non-canonical) dropped for want of room,
+    /// and echo bytes dropped for the same.
+    public dropped: Int,
+    public echo_dropped: Int,
+}
+
+extension Tty<N, O> {
+    public static func new() -> Tty<N, O> {
+        static_assert(N > 1, "a line holds at least one byte and its newline")
+        static_assert(O > 1, "the output ring holds a translated newline")
+        Tty<N, O>(termios: Termios.standard(), ring: [0; N], head: 0, count: 0,
+                  lens: [0; LINES_MAX], lhead: 0, lcount: 0, edit: [0; N], elen: 0,
+                  out: [0; O], ohead: 0, ocount: 0, sigs: 0, dropped: 0,
+                  echo_dropped: 0)
+    }
+
+    // The settings.
+
+    /// Replaces the settings (`TCSETS`). Leaving canonical mode makes the
+    /// line being edited readable as bytes, and the lines already completed
+    /// readable as bytes after it; entering it makes the bytes waiting one
+    /// line.
+    public func set_termios(&var self, t: &Termios) {
+        let was = self.termios.local(ICANON)
+        self.termios = t
+        let now = self.termios.local(ICANON)
+        if was && not now {
+            var i = 0
+            while i < self.elen {
+                self.push_raw(self.edit[i])
+                i = i + 1
+            }
+            self.elen = 0
+            self.lcount = 0
+            self.lhead = 0
+        } else if now && not was {
+            self.elen = 0
+            self.lhead = 0
+            self.lcount = 0
+            if self.count > 0 {
+                self.lens[0] = self.count
+                self.lcount = 1
+            }
+        }
+    }
+
+    /// Discards the input waiting, the line being edited included
+    /// (`TCSETSF`, and a signal character without `NOFLSH`).
+    public func flush_input(&var self) {
+        self.head = 0
+        self.count = 0
+        self.lhead = 0
+        self.lcount = 0
+        self.elen = 0
+    }
+
+    // Input.
+
+    /// A byte from the console.
+    public func input(&var self, c: UInt8) {
+        var b = c
+        if (self.termios.iflag & ICRNL) != 0 && b == CR {
+            b = NL
+        }
+        if self.termios.local(ISIG) {
+            if self.is_char(b, VINTR) {
+                self.signal(SIGINT, b)
+                return
+            }
+            if self.is_char(b, VQUIT) {
+                self.signal(SIGQUIT, b)
+                return
+            }
+        }
+        if not self.termios.local(ICANON) {
+            self.push_raw(b)
+            self.echo_char(b)
+            return
+        }
+        if self.is_char(b, VERASE) || b == BS || b == DEL {
+            self.erase(b)
+        } else if self.is_char(b, VKILL) {
+            self.kill()
+        } else if self.is_char(b, VEOF) {
+            self.complete()
+        } else if b == NL {
+            self.edit[self.elen] = NL
+            self.elen = self.elen + 1
+            if self.termios.local(ECHO) || self.termios.local(ECHONL) {
+                self.emit(NL)
+            }
+            self.complete()
+        } else if self.elen < N - 1 {
+            self.edit[self.elen] = b
+            self.elen = self.elen + 1
+            self.echo_char(b)
+        }
+    }
+
+    /// Whether `b` is the control character at `index`, which is not
+    /// disabled.
+    func is_char(&self, b: UInt8, index: Int) -> Bool {
+        let c = self.termios.cc[index]
+        c != 0 && b == c
+    }
+
+    func push_raw(&var self, b: UInt8) {
+        if self.count >= N {
+            self.dropped = self.dropped + 1
+            return
+        }
+        var at = self.head + self.count
+        if at >= N { at = at - N }
+        self.ring[at] = b
+        self.count = self.count + 1
+    }
+
+    /// The line being edited becomes readable.
+    func complete(&var self) {
+        if self.count + self.elen > N || self.lcount >= LINES_MAX {
+            self.dropped = self.dropped + 1
+            self.elen = 0
+            return
+        }
+        var i = 0
+        while i < self.elen {
+            self.push_raw(self.edit[i])
+            i = i + 1
+        }
+        var at = self.lhead + self.lcount
+        if at >= LINES_MAX { at = at - LINES_MAX }
+        self.lens[at] = self.elen
+        self.lcount = self.lcount + 1
+        self.elen = 0
+    }
+
+    /// Takes the last character off the line, and off the screen.
+    func erase(&var self, b: UInt8) {
+        if self.elen == 0 { return }
+        self.elen = self.elen - 1
+        if not self.termios.local(ECHO) { return }
+        if self.termios.local(ECHOE) {
+            self.rub_out(self.edit[self.elen])
+        } else {
+            self.echo_char(b)
+        }
+    }
+
+    /// Takes the whole line.
+    func kill(&var self) {
+        if self.termios.local(ECHO) && self.termios.local(ECHOE) {
+            while self.elen > 0 {
+                self.elen = self.elen - 1
+                self.rub_out(self.edit[self.elen])
+            }
+        } else {
+            self.elen = 0
+            if self.termios.local(ECHO) && self.termios.local(ECHOK) {
+                self.emit(NL)
+            }
+        }
+    }
+
+    /// Erases the echo of `b` from the screen, a column at a time.
+    func rub_out(&var self, b: UInt8) {
+        var n = self.echo_width(b)
+        while n > 0 {
+            self.emit(BS)
+            self.emit(SP)
+            self.emit(BS)
+            n = n - 1
+        }
+    }
+
+    /// A signal character: echoed, the input flushed unless `NOFLSH`, and the
+    /// signal left for `take_signals`.
+    func signal(&var self, sig: Int, b: UInt8) {
+        self.echo_char(b)
+        if not self.termios.local(NOFLSH) {
+            self.flush_input()
+        }
+        self.sigs = self.sigs | (1u32 << (sig as UInt32))
+    }
+
+    /// The signals raised since the last call, a bit per signal number.
+    public func take_signals(&var self) -> UInt32 {
+        let s = self.sigs
+        self.sigs = 0
+        s
+    }
+
+    // Echo.
+
+    /// Whether `b` echoes as `^` and a letter, which it does with `ECHOCTL`:
+    /// a control character other than newline and tab.
+    func echoes_caret(&self, b: UInt8) -> Bool {
+        self.termios.local(ECHOCTL) && (b < 32 || b == DEL) && b != NL && b != TAB
+    }
+
+    /// The columns the echo of `b` takes.
+    func echo_width(&self, b: UInt8) -> Int {
+        if self.echoes_caret(b) { 2 } else { 1 }
+    }
+
+    /// Echoes a byte as the terminal shows it, when `ECHO` is set.
+    func echo_char(&var self, b: UInt8) {
+        if not self.termios.local(ECHO) {
+            if b == NL && self.termios.local(ECHONL) && self.termios.local(ICANON) {
+                self.emit(NL)
+            }
+            return
+        }
+        if self.echoes_caret(b) {
+            self.emit(94)
+            self.emit(b ^ 64)
+        } else {
+            self.emit(b)
+        }
+    }
+
+    // Output.
+
+    /// Puts a byte in the output ring, after `OPOST` and `ONLCR`. A byte the
+    /// ring has no room for is dropped and counted.
+    func emit(&var self, b: UInt8) {
+        let post = (self.termios.oflag & OPOST) != 0
+        if post && b == NL && (self.termios.oflag & ONLCR) != 0 {
+            if self.out_room() < 2 {
+                self.echo_dropped = self.echo_dropped + 1
+                return
+            }
+            self.put_out(CR)
+            self.put_out(NL)
+            return
+        }
+        if self.out_room() < 1 {
+            self.echo_dropped = self.echo_dropped + 1
+            return
+        }
+        self.put_out(b)
+    }
+
+    func put_out(&var self, b: UInt8) {
+        var at = self.ohead + self.ocount
+        if at >= O { at = at - O }
+        self.out[at] = b
+        self.ocount = self.ocount + 1
+    }
+
+    /// The bytes the output ring has room for.
+    public func out_room(&self) -> Int { O - self.ocount }
+
+    /// The bytes waiting to go to the console.
+    public func pending_out(&self) -> Int { self.ocount }
+
+    /// A byte a writer wrote. A writer checks `out_room` first: it needs two
+    /// bytes of room for a newline, and a byte the ring cannot take is
+    /// answered false.
+    public func write_out(&var self, b: UInt8) -> Bool {
+        var need = 1
+        if b == NL && (self.termios.oflag & OPOST) != 0 && (self.termios.oflag & ONLCR) != 0 {
+            need = 2
+        }
+        if self.out_room() < need {
+            return false
+        }
+        self.emit(b)
+        true
+    }
+
+    /// Sends the output ring's bytes to `link` until it has taken them all or
+    /// has no room for the next; answers how many it took.
+    public func drain<L: Link>(&var self, link: &var L) -> Int {
+        var n = 0
+        while self.ocount > 0 {
+            if not link.accept(self.out[self.ohead]) {
+                break
+            }
+            self.ohead = self.ohead + 1
+            if self.ohead >= O { self.ohead = 0 }
+            self.ocount = self.ocount - 1
+            n = n + 1
+        }
+        n
+    }
+
+    // Reads.
+
+    /// What a read of up to `want` bytes does now.
+    public func poll_read(&self, want: Int) -> Readiness {
+        self.decide(want, false)
+    }
+
+    func decide(&self, want: Int, expired: Bool) -> Readiness {
+        if self.termios.local(ICANON) {
+            if self.lcount == 0 {
+                return Readiness.Hold
+            }
+            return Readiness.Ready(lesser(self.lens[self.lhead], want))
+        }
+        let vmin = self.termios.cc[VMIN] as Int
+        let timed = self.termios.cc[VTIME] != 0
+        let take = lesser(self.count, want)
+        if vmin == 0 {
+            if not timed || self.count > 0 || expired {
+                return Readiness.Ready(take)
+            }
+            return Readiness.HoldTimed
+        }
+        if self.count >= lesser(vmin, want) {
+            return Readiness.Ready(take)
+        }
+        if timed && self.count > 0 {
+            if expired {
+                return Readiness.Ready(take)
+            }
+            return Readiness.HoldTimed
+        }
+        Readiness.Hold
+    }
+
+    /// Takes what a read of up to `want` bytes finds, into `sink`, and
+    /// answers how many bytes that was. `expired` says the timer a
+    /// `HoldTimed` answer asked for has run out. The bytes are consumed once
+    /// all of them are put: a sink that refuses one leaves everything for the
+    /// next reader.
+    public func read_into<S: Sink>(&var self, want: Int, expired: Bool,
+                                   sink: &var S) -> Result<Int, ReadError> {
+        var n = 0
+        match self.decide(want, expired) {
+            case Ready(k) -> { n = k },
+            case _ -> { return ReadError.NotReady },
+        }
+        var i = 0
+        while i < n {
+            var at = self.head + i
+            if at >= N { at = at - N }
+            if not sink.put(self.ring[at]) {
+                return ReadError.NoArea
+            }
+            i = i + 1
+        }
+        self.consume(n)
+        return n
+    }
+
+    /// Drops the `n` bytes a read took.
+    func consume(&var self, n: Int) {
+        self.head = self.head + n
+        if self.head >= N { self.head = self.head - N }
+        self.count = self.count - n
+        if self.termios.local(ICANON) {
+            if n == self.lens[self.lhead] {
+                self.lhead = self.lhead + 1
+                if self.lhead >= LINES_MAX { self.lhead = 0 }
+                self.lcount = self.lcount - 1
+            } else {
+                self.lens[self.lhead] = self.lens[self.lhead] - n
+            }
+        }
+    }
+
+    /// The bytes a read could take: the completed lines' bytes in canonical
+    /// mode, every byte in the other.
+    public func readable(&self) -> Int { self.count }
+}

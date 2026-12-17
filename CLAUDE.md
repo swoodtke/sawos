@@ -155,6 +155,13 @@ drivers/           # userspace device drivers and the protocol packages their
                    # before commit) over that `Port`, and svc-pipe/ the
                    # process around it, serving pipes through message areas
                    # (`MakePipe` in nsproto, then the description ops);
+                   # ttycore/ is the terminal's hosted core: the line
+                   # discipline (`ICRNL`, canonical lines with erase, kill
+                   # and end of file, echo, `^C` and `^\`, non-canonical
+                   # `VMIN` and `VTIME`, `OPOST` with `ONLCR`) over fixed
+                   # rings, a `Link` for the console's output and a `Sink`
+                   # for a read's bytes, whose bytes are consumed only once
+                   # every one is put, with a fake UART and reader's area;
                    # nsport/ is a namespace server's access to the kernel
                    # (`nscore`'s `Port` over `sos`, the admission of a
                    # delivered message, a host's mount handles and a mounted
@@ -387,8 +394,8 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/sockproto/`, `drivers/netstack/`, `drivers/netserve/`,
 `drivers/virtio/`, `drivers/openeth/`, `drivers/nsproto/`,
 `drivers/nscore/`, `drivers/procproto/`, `drivers/procserve/`,
-`drivers/pipeserve/`, `drivers/imagefs/`, `drivers/tmpfs/`, `tools/vendor/`,
-`posix/rt/`,
+`drivers/pipeserve/`, `drivers/ttycore/`, `drivers/imagefs/`, `drivers/tmpfs/`,
+`tools/vendor/`, `posix/rt/`,
 `tools/netpeer/` and `rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A hosted package
@@ -699,7 +706,12 @@ gate's cases that `S3_SMOKE` names, and on the R8 board the PSRAM family and
 `R8_SMOKE`; the rest are built, linked and checked and not booted.
 `--case` narrows it as it does the gate. A case's `stdin` is typed at UART0 as
 the gate's typist types at its boards (`_boot_esp32s3`), and `stdin_after`
-holds the typing until the console has printed that text.
+holds the typing until the console has printed that text. A case's
+`dialogue = [{"after": A, "type": T}, ...]` (gate and ESP32-S3 alike, in place
+of `stdin`, never with it) types each `T` once the console has printed its
+`A`, matched past the previous step's, control bytes included; a run that ends
+before a step's text appeared, or a step typed to a guest that has gone, fails
+naming the step (`dialogue_unmet`) and not by the harness's timeout.
 
 `make sos-smoke-esp32` is the plain ESP32's smoke, `_xtensa_smoke` with
 `--board esp32` (the S3's machinery with the ESP32's profile and its own list,

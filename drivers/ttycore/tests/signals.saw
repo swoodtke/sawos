@@ -1,0 +1,82 @@
+// ISIG: ^C and ^\ are echoed as a caret and a letter, flush the input and
+// raise their signal for the process that owns the terminal's foreground
+// group; without ISIG they are data, and with NOFLSH the input stays.
+
+import ttycore.{ISIG, NOFLSH, SIGINT, SIGQUIT, Tty}
+import ttycore.fake.{FakeUart, reads, shows, type_byte, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func is_hold(t: &Tty<64, 128>) -> Bool {
+    match t.poll_read(64) {
+        case Hold -> true,
+        case _ -> false,
+    }
+}
+
+func interrupt() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    type_text(&var t, "one\ntwo")
+    type_byte(&var t, 3)
+    check(shows(&var t, &var uart, "one\r\ntwo^C"), "the character is echoed as ^C")
+    check(is_hold(&t), "the completed line and the line being edited are flushed")
+    check(t.take_signals() == (1u32 << (SIGINT as UInt32)), "SIGINT is raised")
+    check(t.take_signals() == 0, "and taken once")
+    type_text(&var t, "x\n")
+    check(reads(&var t, 64, "x\n"), "the terminal reads on")
+}
+
+func quit() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    type_byte(&var t, 28)
+    check(shows(&var t, &var uart, "^\\"), "^\\ is echoed")
+    check(t.take_signals() == (1u32 << (SIGQUIT as UInt32)), "SIGQUIT is raised")
+}
+
+func two_signals_together() {
+    var t = Tty<64, 128>.new()
+    type_byte(&var t, 3)
+    type_byte(&var t, 28)
+    type_byte(&var t, 3)
+    check(t.take_signals() == ((1u32 << (SIGINT as UInt32)) | (1u32 << (SIGQUIT as UInt32))),
+          "a set, each signal once")
+}
+
+func without_isig() {
+    var t = Tty<64, 128>.new()
+    var tm = t.termios
+    tm.lflag = tm.lflag & ~ISIG
+    t.set_termios(&tm)
+    type_text(&var t, "a")
+    type_byte(&var t, 3)
+    type_text(&var t, "\n")
+    check(t.take_signals() == 0, "no signal")
+    check(reads(&var t, 64, "a\u{3}\n"), "the character is data")
+}
+
+func without_flush() {
+    var t = Tty<64, 128>.new()
+    var tm = t.termios
+    tm.lflag = tm.lflag | NOFLSH
+    t.set_termios(&tm)
+    type_text(&var t, "abc")
+    type_byte(&var t, 3)
+    type_text(&var t, "\n")
+    check(t.take_signals() != 0, "the signal is raised")
+    check(reads(&var t, 64, "abc\n"), "and the line is kept")
+}
+
+func main() {
+    interrupt()
+    quit()
+    two_signals_together()
+    without_isig()
+    without_flush()
+}

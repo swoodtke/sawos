@@ -1749,6 +1749,14 @@ CHILD_THREAD_TAKE_PKG = os.path.join(TESTS_DIR, "child-thread-take")
 # since the guest's serial input is a pipe rather than a terminal.
 ECHO_INPUT = "Zq7#"
 
+# `ECHO_INPUT` typed as a dialogue (`uart_service_*`): half once root has
+# posted its read, the rest once the client has started, each step waiting on
+# a line the guest printed.
+_UART_SERVICE_DIALOGUE = [
+    {"after": "SOS uartsvc: read posted", "type": ECHO_INPUT[:2]},
+    {"after": "SOS uartsvc: client started", "type": ECHO_INPUT[2:]},
+]
+
 # The network peer's log for a pinger's three pings (`tests/net-ping`): the
 # guest announces its address, asks for the gateway's, and sends three echo
 # requests, each answered.
@@ -18899,7 +18907,7 @@ TEST_CASES = [
         "children": [SVC_UART_NS16550_PKG, SVC_CLIENT_PKG],
         "inputs": NS16550_CONFIG,
         "device": True,
-        "stdin": ECHO_INPUT,
+        "dialogue": _UART_SERVICE_DIALOGUE,
         "expect_out": ["{banner}",
                        "root image ok segments={three}",
                        # Five rows: two image blobs, two destinations, the
@@ -18941,7 +18949,7 @@ TEST_CASES = [
         "children": [SVC_UART_PL011_PKG, SVC_CLIENT_PKG],
         "inputs": PL011_CONFIG,
         "device": True,
-        "stdin": ECHO_INPUT,
+        "dialogue": _UART_SERVICE_DIALOGUE,
         "expect_out": ["{banner}",
                        "root image ok segments={three}",
                        "SOS: boot regions={five}",
@@ -19232,6 +19240,24 @@ TEST_CASES = [
                        "held, every byte sent",
                        "root: console ended status=65536"],
         "expect_clean_exit": True,
+    },
+    {
+        # A dialogue whose second `after` is never printed. `uart_hold` reads
+        # nothing and stops the machine, so the run ends with the step
+        # unmet, and the case is red by the line that names the step, not by
+        # the harness's timeout.
+        "name": "dialogue_unmet",
+        "arches": ["riscv32", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "uart_hold_ns16550.toml",
+                       "arm64": "uart_hold_pl011_arm64.toml"},
+        "dialogue": [{"after": "root: client ended", "type": "ok"},
+                     {"after": "SOS no such line", "type": "x"}],
+        "expect_out": ["{banner}"],
+        "expect_clean_exit": True,
+        "expect_red": True,
+        "red_by": ["dialogue step 2 of 2: 'SOS no such line' was never "
+                   "printed"],
     },
     {
         # A `Sync` is answered only once every byte queued before it has left
@@ -29636,6 +29662,7 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "procproto"),
                 os.path.join(DRIVERS_DIR, "procserve"),
                 os.path.join(DRIVERS_DIR, "pipeserve"),
+                os.path.join(DRIVERS_DIR, "ttycore"),
                 os.path.join(DRIVERS_DIR, "imagefs"),
                 os.path.join(DRIVERS_DIR, "tmpfs"),
                 NETPEER_DIR,
@@ -31355,6 +31382,162 @@ HOSTED_MUTANTS = [
          new='        step = step + 2\n    }\n    move out',
          test='turns',
          why='a pass skips every other connection'),
+    dict(name='ttycore-icrnl', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if (self.termios.iflag & ICRNL) != 0 && b == CR {',
+         new='if false && b == CR {',
+         test='icrnl',
+         why='a carriage return is not made a newline'),
+    dict(name='ttycore-canonical-early', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='            self.edit[self.elen] = b\n            self.elen = self.elen + 1\n            self.echo_char(b)',
+         new='            self.edit[self.elen] = b\n            self.elen = self.elen + 1\n            self.echo_char(b)\n            self.complete()',
+         test='canonical',
+         why='a line is readable before its newline'),
+    dict(name='ttycore-erase-keeps', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='        self.elen = self.elen - 1\n        if not self.termios.local(ECHO) { return }',
+         new='        if not self.termios.local(ECHO) { return }',
+         test='erase',
+         why='an erase leaves the character in the line'),
+    dict(name='ttycore-erase-no-rubout', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='            self.rub_out(self.edit[self.elen])\n        } else {',
+         new='            self.emit(BS)\n        } else {',
+         test='erase',
+         why='an erase takes the cursor back and does not blank the character'),
+    dict(name='ttycore-erase-width', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if self.echoes_caret(b) { 2 } else { 1 }',
+         new='if self.echoes_caret(b) { 1 } else { 1 }',
+         test='erase',
+         why='an erased control character is rubbed out one column short'),
+    dict(name='ttycore-kill-one', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='} else if self.is_char(b, VKILL) {\n            self.kill()',
+         new='} else if self.is_char(b, VKILL) {\n            self.erase(b)',
+         test='kill',
+         why='the kill character takes one character'),
+    dict(name='ttycore-eof-data', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='} else if self.is_char(b, VEOF) {',
+         new='} else if false && self.is_char(b, VEOF) {',
+         test='eof',
+         why='the end-of-file character is a byte of the line'),
+    dict(name='ttycore-echo-caret', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if self.echoes_caret(b) {\n            self.emit(94)',
+         new='if false {\n            self.emit(94)',
+         test='echo',
+         why='a control character is echoed raw'),
+    dict(name='ttycore-onlcr', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if post && b == NL && (self.termios.oflag & ONLCR) != 0 {',
+         new='if false && post {',
+         test='output',
+         why='a newline goes out without its carriage return'),
+    dict(name='ttycore-drain-drops', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='            if not link.accept(self.out[self.ohead]) {\n                break\n            }',
+         new='            if not link.accept(self.out[self.ohead]) {\n                n = n + 0\n            }',
+         test='output',
+         why='a byte the UART refused is dropped from the ring'),
+    dict(name='ttycore-write-room', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if self.out_room() < need {',
+         new='if self.out_room() < 1 {',
+         test='output',
+         why='a newline is taken with room for one byte'),
+    dict(name='ttycore-signal-flush', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if not self.termios.local(NOFLSH) {\n            self.flush_input()',
+         new='if false {\n            self.flush_input()',
+         test='signals',
+         why='a signal character leaves the input in place'),
+    dict(name='ttycore-signal-lost', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='self.sigs = self.sigs | (1u32 << (sig as UInt32))',
+         new='self.sigs = self.sigs',
+         test='signals',
+         why='a signal character raises nothing'),
+    dict(name='ttycore-vmin-ignored', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if self.count >= lesser(vmin, want) {',
+         new='if self.count >= 0 {',
+         test='noncanonical',
+         why='a read is ready before VMIN bytes are there'),
+    dict(name='ttycore-vtime-after-first', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if timed && self.count > 0 {',
+         new='if false && self.count > 0 {',
+         test='noncanonical',
+         why='a read with VMIN bytes wanted and some there holds with no timer'),
+    dict(name='ttycore-vtime-from-call', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if not timed || self.count > 0 || expired {',
+         new='if true {',
+         test='noncanonical',
+         why='a read with VMIN of zero and a timer never holds'),
+    dict(name='ttycore-noarea-partial', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='                return ReadError.NoArea',
+         new='                self.consume(i)\n                return ReadError.NoArea',
+         test='keep_line',
+         why='the bytes put before a sink failed are consumed'),
+    dict(name='ttycore-mode-leave', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if was && not now {',
+         new='if false && was && not now {',
+         test='mode_switch',
+         why='leaving canonical mode drops the line being edited'),
+    dict(name='ttycore-line-without-room', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if self.count + self.elen > N || self.lcount >= LINES_MAX {',
+         new='if self.lcount >= LINES_MAX {',
+         test='line_full',
+         why='a line the ring has no room for is cut instead of dropped'),
+    dict(name='ttycore-nul-is-data', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='c != 0 && b == c',
+         new='b == c',
+         test='disabled_chars',
+         why='a typed NUL matches a disabled control character'),
+    dict(name='ttycore-erase-echo-off', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='        if not self.termios.local(ECHO) { return }\n        if self.termios.local(ECHOE) {',
+         new='        if self.termios.local(ECHOE) {',
+         test='erase',
+         why='an erase with ECHO off still draws on the screen'),
+    dict(name='ttycore-lines-max', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if self.count + self.elen > N || self.lcount >= LINES_MAX {',
+         new='if self.count + self.elen > N {',
+         test='line_full',
+         why="a line past the queue's length overwrites the first"),
+    dict(name='ttycore-raw-full', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='            self.dropped = self.dropped + 1\n            return\n        }\n        var at = self.head + self.count',
+         new='            self.dropped = self.dropped + 1\n        }\n        var at = self.head + self.count',
+         test='line_full',
+         why='a byte past a full ring is counted and stored over the oldest'),
+    dict(name='ttycore-echo-dropped', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='            self.echo_dropped = self.echo_dropped + 1\n            return\n        }\n        self.put_out(b)',
+         new='            return\n        }\n        self.put_out(b)',
+         test='output',
+         why='an echo byte the ring has no room for is not counted'),
+    dict(name='ttycore-echo-dropped-nl', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='                self.echo_dropped = self.echo_dropped + 1\n                return\n            }\n            self.put_out(CR)',
+         new='                return\n            }\n            self.put_out(CR)',
+         test='output',
+         why='an echoed newline the ring has no room for is not counted'),
+    dict(name='ttycore-echonl-raw', package=os.path.join(DRIVERS_DIR, 'ttycore'),
+         file='src/tty.saw',
+         old='if b == NL && self.termios.local(ECHONL) && self.termios.local(ICANON) {',
+         new='if b == NL && self.termios.local(ECHONL) {',
+         test='echo',
+         why='ECHONL shows a newline in non-canonical mode'),
 ]
 
 # The link the builder's manifest reaches the sawlang checkout's packages
@@ -33205,6 +33388,165 @@ def _console_exit(arch, status, out, timed_out):
     return int(found.group(1)) & 0xFF, out[:found.start()]
 
 
+# A case's typed dialogue (`dialogue`): a list of `{"after": A, "type": T}`.
+# Each step waits until the console has printed `A`, looking only past where
+# the previous step's `after` matched, and then types `T` byte by byte behind
+# `SERIAL_TYPE_DELAY_S` (or all at once with `stdin_at_once`). Control bytes
+# are typed as any other. Nothing waits on a clock: a step waits on text the
+# guest printed, and a run that ends before it appeared is the case's failure,
+# named by the step, not the harness's timeout. A case holds a `dialogue` or a
+# `stdin`, not both.
+DIALOGUE_UNMET = "\n\0dialogue step "
+
+
+class _Dialogue:
+    """The typist of a `dialogue`, a thread that owns the write end `fd` of
+    the guest's console input for its whole life, including the closing.
+
+    The run feeds it the console's output with `note` as the output arrives,
+    and ends it with `finish` once the emulator has ended and its last output
+    has been noted; `finish` returns the text a run that ended short of a step
+    adds to its transcript (`DIALOGUE_UNMET`), or "" when every step was
+    typed."""
+
+    def __init__(self, steps, fd, at_once=False):
+        if (not isinstance(steps, (list, tuple)) or not steps
+                or not all(isinstance(s, dict)
+                           and set(s) == {"after", "type"}
+                           and isinstance(s["after"], str)
+                           and isinstance(s["type"], str) for s in steps)):
+            os.close(fd)
+            raise ToolError("a dialogue is a non-empty list of "
+                            "{after: text, type: text} steps")
+        self.steps = steps
+        self.fd = fd
+        self.at_once = at_once
+        self.out = bytearray()
+        self.done = False
+        self.unmet = ""
+        self.cv = threading.Condition()
+        self.thread = threading.Thread(target=self._type, daemon=True)
+        self.thread.start()
+
+    def note(self, chunk):
+        with self.cv:
+            self.out += chunk
+            self.cv.notify_all()
+
+    def finish(self):
+        with self.cv:
+            self.done = True
+            self.cv.notify_all()
+        self.thread.join()
+        return self.unmet
+
+    def _type(self):
+        pos = 0
+        lost = None
+        try:
+            for n, step in enumerate(self.steps, 1):
+                want = step["after"].encode()
+                with self.cv:
+                    while True:
+                        at = self.out.find(want, pos)
+                        if at >= 0 or self.done:
+                            break
+                        self.cv.wait(0.5)
+                    if at < 0:
+                        self.unmet = (f"{DIALOGUE_UNMET}{n} of "
+                                      f"{len(self.steps)}: {step['after']!r} "
+                                      f"was never printed\n")
+                        return
+                    pos = at + len(want)
+                if lost is not None:
+                    continue
+                try:
+                    for ch in step["type"].encode():
+                        if not self.at_once:
+                            time.sleep(SERIAL_TYPE_DELAY_S)
+                        os.write(self.fd, bytes([ch]))
+                except OSError:
+                    lost = n        # the guest stopped before it was typed
+            if lost is not None:
+                self.unmet = (f"{DIALOGUE_UNMET}{lost} of "
+                              f"{len(self.steps)}: the guest ended before "
+                              f"{self.steps[lost - 1]['type']!r} was typed\n")
+        finally:
+            os.close(self.fd)
+
+
+def _check_dialogue_gone(typist=None):
+    """Hold the typist's second refusal without an emulator: a step whose text
+    has been printed, typed into a console the guest has already closed, ends
+    the run with the line that names the step. The pipe's read end is closed
+    before the typist starts, so its first write fails (Python ignores
+    SIGPIPE, so the write raises) whatever the host's speed."""
+    typist = typist or _Dialogue
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    dialogue = typist([{"after": "the last line", "type": "ok"}], write_fd,
+                      at_once=True)
+    dialogue.note(b"the last line\n")
+    said = dialogue.finish()
+    want = ("dialogue step 1 of 1: the guest ended before 'ok' was typed")
+    if want not in said:
+        raise ToolError("the dialogue: a step typed to a closed console "
+                        f"said {said!r}, not {want!r}")
+
+
+def _check_dialogue_gone_red():
+    """`_check_dialogue_gone` refuses a typist that says nothing of a step it
+    could not type."""
+    class Silent(_Dialogue):
+        def finish(self):
+            super().finish()
+            return ""
+
+    try:
+        _check_dialogue_gone(typist=Silent)
+    except ToolError:
+        return
+    raise ToolError("the dialogue's check passed a typist that never names "
+                    "the step it could not type")
+
+
+def _run_qemu_dialogue(cmd, steps, at_once, timeout_s):
+    """`_run_qemu`'s run of a case with a `dialogue`: the same emulator and
+    the same results, the console read as it is printed so each step can
+    wait for its text."""
+    read_fd, write_fd = os.pipe()
+    proc = subprocess.Popen(cmd, stdin=read_fd, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    os.close(read_fd)
+    dialogue = _Dialogue(steps, write_fd, at_once)
+    chunks = []
+
+    def reader():
+        while True:
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                return
+            chunks.append(chunk)
+            dialogue.note(chunk)
+
+    watcher = threading.Thread(target=reader, daemon=True)
+    watcher.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        timed_out = True
+    watcher.join()
+    proc.stdout.close()
+    unmet = dialogue.finish()
+    out = b"".join(chunks).decode(errors="replace")
+    if unmet and not timed_out:
+        out += unmet
+    return (None if timed_out else proc.returncode), out, timed_out
+
+
 @_boot_timed
 def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
     """Run the ELF under QEMU with a hard timeout.
@@ -33242,6 +33584,10 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
     """
     cmd = [qemu, *_qemu_args(arch, case), "-nographic", "-kernel", elf]
     timeout_s = _case_timeout(case, QEMU_TIMEOUT_S)
+    if case and case.get("dialogue"):
+        if feed is not None:
+            raise ToolError("a case holds a dialogue or a stdin, not both")
+        return _run_qemu_dialogue(cmd, case["dialogue"], at_once, timeout_s)
     if feed is None:
         read_fd, write_fd = os.pipe()
         try:
@@ -33962,6 +34308,11 @@ def _judge_boots(case, arch, boot):
     first = None
     for n in range(case.get("boots", 1)):
         status, out, timed_out, peer = boot()
+        if isinstance(out, str) and DIALOGUE_UNMET in out:
+            # The run ended before a step's text was printed: the step is
+            # the failure, whatever else the console shows.
+            step = out[out.index(DIALOGUE_UNMET):].strip("\n\0")
+            return False, step, first if first is not None else out
         status, out = _console_exit(arch, status, out, timed_out)
         if first is None:
             first = out
@@ -35960,7 +36311,7 @@ def _esp32s3_qemu_command(qemu, flash, extra=(), machine="esp32s3"):
 
 @_boot_timed
 def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
-                  feed_after=None, machine="esp32s3"):
+                  feed_after=None, machine="esp32s3", dialogue=None):
     """Boot the flash image `flash` under the Espressif QEMU `qemu` as its
     machine `machine`, with `extra` after the board's own arguments; collect
     the console until the emulator exits, for at most `timeout_s` seconds.
@@ -35975,7 +36326,9 @@ def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
     process holds. With `feed_after`, typing starts only once the console
     has printed that text, for a case whose bytes must not reach the FIFO
     before the program that reads them is up. With no `feed` the emulator's
-    stdin is closed, as it always was.
+    stdin is closed, as it always was. A `dialogue` (`_Dialogue`) types
+    its steps instead, each once the console has printed its text; a run
+    that ends short of one adds `DIALOGUE_UNMET`'s line to the transcript.
     """
     import select
 
@@ -35984,14 +36337,20 @@ def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
                         "entropy sources repeat")
     stdin = subprocess.DEVNULL
     write_fd = None
-    if feed is not None:
+    if dialogue and feed is not None:
+        raise ToolError("a case holds a dialogue or a stdin, not both")
+    if feed is not None or dialogue:
         stdin, write_fd = os.pipe()
     proc = subprocess.Popen(
         _esp32s3_qemu_command(qemu, flash, extra, machine),
         stdin=stdin, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL)
     seen = threading.Event()
-    if feed is not None:
+    typist_of = None
+    if dialogue:
+        os.close(stdin)
+        typist_of = _Dialogue(dialogue, write_fd, at_once)
+    elif feed is not None:
         os.close(stdin)
         if feed_after is None:
             seen.set()
@@ -36022,6 +36381,8 @@ def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
                 chunk = os.read(proc.stdout.fileno(), 4096)
                 if chunk:
                     out += chunk
+                    if typist_of is not None:
+                        typist_of.note(chunk)
                     if (feed_after is not None and not seen.is_set()
                             and feed_after.encode() in out):
                         seen.set()
@@ -36041,6 +36402,8 @@ def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
                     if not chunk:
                         break
                     out += chunk
+                    if typist_of is not None:
+                        typist_of.note(chunk)
                 status = proc.returncode
                 break
     finally:
@@ -36048,7 +36411,12 @@ def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
             proc.kill()
         proc.wait()
         proc.stdout.close()
-    return out.decode("utf-8", "replace"), status
+    text = out.decode("utf-8", "replace")
+    if typist_of is not None:
+        unmet = typist_of.finish()
+        if unmet and status is not None:
+            text += unmet
+    return text, status
 
 
 
@@ -37685,7 +38053,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                                     feed=case.get("stdin"),
                                     at_once=case.get("stdin_at_once", False),
                                     feed_after=case.get("stdin_after"),
-                                    machine=machine)
+                                    machine=machine,
+                                    dialogue=case.get("dialogue"))
         return out, status, None
 
     rom = ESP32_ROM_LINE if esp32 else "ESP-ROM:esp32s3-20210327"
@@ -47286,6 +47655,8 @@ def main():
                     _check_timeout_guard_red()
                     _check_stage_compiler()
                     _check_stage_compiler_red()
+                    _check_dialogue_gone()
+                    _check_dialogue_gone_red()
                     _check_case_timeout()
                     _check_timing_unwritable()
                     _check_build_sharing()

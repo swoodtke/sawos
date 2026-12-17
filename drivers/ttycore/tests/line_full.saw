@@ -1,0 +1,82 @@
+// A line is as long as the ring allows: typed bytes past it are not taken, and
+// a line that finds no room in the ring when it completes is dropped whole
+// and counted, never cut.
+
+import ttycore.{ECHO, ICANON, Tty}
+import ttycore.fake.{FakeArea, reads, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func is_hold(t: &Tty<8, 64>) -> Bool {
+    match t.poll_read(64) {
+        case Hold -> true,
+        case _ -> false,
+    }
+}
+
+func long_line() {
+    var t = Tty<8, 64>.new()
+    type_text(&var t, "abcdefghij\n")
+    check(reads(&var t, 64, "abcdefg\n"), "the line is cut at the ring's size, newline kept")
+    check(t.dropped == 0, "nothing was dropped")
+}
+
+func line_without_room() {
+    var t = Tty<8, 64>.new()
+    type_text(&var t, "abcdefg\n")
+    type_text(&var t, "y\n")
+    check(t.dropped == 1, "the second line is counted dropped")
+    check(reads(&var t, 64, "abcdefg\n"), "the first is whole")
+    check(is_hold(&t), "and nothing of the second is left")
+    type_text(&var t, "z\n")
+    check(reads(&var t, 64, "z\n"), "the ring is usable again")
+}
+
+func type_lines(t: &var Tty<64, 64>, n: Int) {
+    var i = 0
+    while i < n {
+        t.input((97 + i) as UInt8)
+        t.input(10)
+        i = i + 1
+    }
+}
+
+func too_many_lines() {
+    var t = Tty<64, 64>.new()
+    type_lines(&var t, 17)
+    check(t.dropped == 1, "the seventeenth line is dropped and counted")
+    var i = 0
+    while i < 16 {
+        var area = FakeArea.new()
+        let n = try t.read_into(64, false, &var area) catch { -1 }
+        check(n == 2 && area.bytes[0] == ((97 + i) as UInt8) && area.bytes[1] == 10,
+              "the first sixteen lines read back intact, in order")
+        i = i + 1
+    }
+    match t.poll_read(64) {
+        case Hold -> {},
+        case _ -> check(false, "and nothing of the seventeenth is left"),
+    }
+}
+
+func raw_bytes_past_the_ring() {
+    var t = Tty<8, 64>.new()
+    var tm = t.termios
+    tm.lflag = tm.lflag & ~(ICANON | ECHO)
+    t.set_termios(&tm)
+    type_text(&var t, "abcdefghi")
+    check(t.dropped == 1, "the ninth byte is dropped and counted")
+    check(reads(&var t, 64, "abcdefgh"), "the first eight read back, none overwritten")
+}
+
+func main() {
+    long_line()
+    line_without_room()
+    too_many_lines()
+    raw_bytes_past_the_ring()
+}

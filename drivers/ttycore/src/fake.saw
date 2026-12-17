@@ -1,0 +1,135 @@
+//! A fake UART and a typist for hosted tests.
+//!
+//! The UART takes the bytes `Tty.drain` hands it and keeps them, in order, in
+//! `wire`, as the console would send them. It takes only as many as its room
+//! allows (`allow`), so a test can leave bytes waiting in the output ring as a
+//! full transmit queue does. The typist (`type_text`, `type_byte`) is the
+//! console's receive side: it gives the terminal one byte at a time, as the
+//! driver delivers them.
+
+import ttycore.tty.{Link, Sink, Tty}
+
+/// The wire's capacity: a test that overflows it fails loudly.
+static WIRE_MAX: Int = 4096
+
+public struct FakeUart {
+    /// Every byte the UART took, in order.
+    public wire: [UInt8; WIRE_MAX],
+    public wire_len: Int,
+    /// How many more bytes it takes before it is full.
+    room: Int,
+}
+
+extension FakeUart {
+    /// A UART with room for everything.
+    public static func new() -> FakeUart {
+        FakeUart(wire: [0; WIRE_MAX], wire_len: 0, room: WIRE_MAX)
+    }
+
+    /// Limits the bytes it will take from now on to `n`.
+    public func allow(&var self, n: Int) {
+        self.room = n
+    }
+
+    /// Whether what it has taken is exactly `text`; either way it forgets
+    /// it.
+    public func took(&var self, text: String) -> Bool {
+        var same = self.wire_len == text.len()
+        var i = 0
+        while same && i < self.wire_len {
+            same = self.wire[i] == text.byte_at(i)
+            i = i + 1
+        }
+        self.wire_len = 0
+        same
+    }
+}
+
+extension FakeUart: Link {
+    public func accept(&var self, b: UInt8) -> Bool {
+        if self.room <= 0 {
+            return false
+        }
+        if self.wire_len >= WIRE_MAX {
+            panic("the fake wire is full")
+        }
+        self.wire[self.wire_len] = b
+        self.wire_len = self.wire_len + 1
+        self.room = self.room - 1
+        true
+    }
+}
+
+/// A reader's memory: it takes `limit` bytes and then loses them, as a
+/// reader that broke its memory does, and keeps what it took.
+public struct FakeArea {
+    public bytes: [UInt8; 256],
+    public len: Int,
+    limit: Int,
+}
+
+extension FakeArea {
+    public static func new() -> FakeArea {
+        FakeArea(bytes: [0; 256], len: 0, limit: 256)
+    }
+
+    /// An area that is gone after `n` bytes.
+    public static func broken_after(n: Int) -> FakeArea {
+        FakeArea(bytes: [0; 256], len: 0, limit: n)
+    }
+
+    /// Whether the bytes put so far are exactly `text`.
+    public func holds(&self, text: String) -> Bool {
+        var same = self.len == text.len()
+        var i = 0
+        while same && i < self.len {
+            same = self.bytes[i] == text.byte_at(i)
+            i = i + 1
+        }
+        same
+    }
+}
+
+extension FakeArea: Sink {
+    public func put(&var self, b: UInt8) -> Bool {
+        if self.len >= self.limit {
+            return false
+        }
+        self.bytes[self.len] = b
+        self.len = self.len + 1
+        true
+    }
+}
+
+/// Types `text` at the terminal, a byte at a time.
+public func type_text<const N: Int, const O: Int>(tty: &var Tty<N, O>, text: String) {
+    var i = 0
+    while i < text.len() {
+        tty.input(text.byte_at(i))
+        i = i + 1
+    }
+}
+
+/// Types one byte, a control character for example.
+public func type_byte<const N: Int, const O: Int>(tty: &var Tty<N, O>, b: UInt8) {
+    tty.input(b)
+}
+
+/// Drains the terminal's output into `uart`, and answers whether the wire
+/// then holds exactly `text`.
+public func shows<const N: Int, const O: Int>(tty: &var Tty<N, O>, uart: &var FakeUart,
+                                              text: String) -> Bool {
+    let _ = tty.drain(&var uart)
+    uart.took(text)
+}
+
+/// A read of up to `want` bytes into a fresh area; answers whether it read
+/// exactly `text`.
+public func reads<const N: Int, const O: Int>(tty: &var Tty<N, O>, want: Int,
+                                              text: String) -> Bool {
+    var area = FakeArea.new()
+    let n = try tty.read_into(want, false, &var area) catch {
+        return false
+    }
+    n == area.len && area.holds(text)
+}

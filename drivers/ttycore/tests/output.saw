@@ -1,0 +1,103 @@
+// Output: OPOST with ONLCR sends a newline as a carriage return and a
+// newline; the output ring takes a writer's bytes in order and gives them to
+// the UART as it has room, and a byte it has no room for is refused whole.
+
+import ttycore.{ONLCR, OPOST, Tty}
+import ttycore.fake.{FakeUart, shows, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func write_text<const N: Int, const O: Int>(t: &var Tty<N, O>, text: String) -> Bool {
+    var i = 0
+    while i < text.len() {
+        if not t.write_out(text.byte_at(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+func newline_translated() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    check(write_text(&var t, "a\nb"), "the writes fit")
+    check(shows(&var t, &var uart, "a\r\nb"), "a newline goes out as a return and a newline")
+}
+
+func raw_output() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    var tm = t.termios
+    tm.oflag = tm.oflag & ~OPOST
+    t.set_termios(&tm)
+    check(write_text(&var t, "a\nb"), "the writes fit")
+    check(shows(&var t, &var uart, "a\nb"), "without OPOST bytes go as they are")
+}
+
+func no_onlcr() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    var tm = t.termios
+    tm.oflag = tm.oflag & ~ONLCR
+    t.set_termios(&tm)
+    check(write_text(&var t, "a\nb"), "the writes fit")
+    check(shows(&var t, &var uart, "a\nb"), "without ONLCR a newline is one byte")
+}
+
+func a_full_ring() {
+    var t = Tty<64, 4>.new()
+    var uart = FakeUart.new()
+    check(write_text(&var t, "abc"), "three bytes fit")
+    check(t.out_room() == 1, "one byte of room")
+    check(not t.write_out(10), "a newline needs two and is refused")
+    check(t.out_room() == 1, "refused whole, with nothing queued")
+    check(t.write_out(100), "a byte fits")
+    check(shows(&var t, &var uart, "abcd"), "in order")
+}
+
+func a_full_uart() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    check(write_text(&var t, "abcdef"), "the writes fit")
+    uart.allow(2)
+    check(t.drain(&var uart) == 2, "the UART took two")
+    check(t.pending_out() == 4, "four wait")
+    check(uart.took("ab"), "the first two went")
+    uart.allow(100)
+    check(t.drain(&var uart) == 4, "the rest follow")
+    check(uart.took("cdef"), "in order, none lost or twice")
+}
+
+func echo_that_does_not_fit() {
+    var t = Tty<64, 4>.new()
+    var uart = FakeUart.new()
+    type_text(&var t, "abcde")
+    check(t.echo_dropped == 1, "the echo that found no room is counted")
+    check(shows(&var t, &var uart, "abcd"), "the others went")
+    type_text(&var t, "\n")
+    check(shows(&var t, &var uart, "\r\n"), "the ring has room again")
+}
+
+func newline_echo_that_does_not_fit() {
+    var t = Tty<64, 4>.new()
+    var uart = FakeUart.new()
+    type_text(&var t, "abc\n")
+    check(t.echo_dropped == 1, "a newline echo needing two bytes of one is counted")
+    check(shows(&var t, &var uart, "abc"), "and nothing of it went out")
+}
+
+func main() {
+    newline_translated()
+    raw_output()
+    no_onlcr()
+    a_full_ring()
+    a_full_uart()
+    echo_that_does_not_fit()
+    newline_echo_that_does_not_fit()
+}

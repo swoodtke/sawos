@@ -1,0 +1,113 @@
+// Non-canonical reads: bytes are readable as they come, with no editing, and
+// VMIN and VTIME say when a read is ready: at once, after VMIN bytes, or on
+// a timer that starts at the call (VMIN of zero) or after the first byte.
+
+import ttycore.{ECHO, ICANON, Tty, VMIN, VTIME}
+import ttycore.fake.{FakeArea, FakeUart, reads, shows, type_byte, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func raw(t: &var Tty<64, 128>, vmin: UInt8, vtime: UInt8) {
+    var tm = t.termios
+    tm.lflag = tm.lflag & ~(ICANON | ECHO)
+    tm.cc[VMIN] = vmin
+    tm.cc[VTIME] = vtime
+    t.set_termios(&tm)
+}
+
+// What a read finds: the bytes it would take, -1 to hold and -2 to hold
+// with a timer.
+func finds(t: &Tty<64, 128>) -> Int {
+    match t.poll_read(64) {
+        case Ready(n) -> n,
+        case Hold -> -1,
+        case HoldTimed -> -2,
+    }
+}
+
+func bytes_as_they_come() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    raw(&var t, 1, 0)
+    check(finds(&t) == -1, "nothing yet, hold")
+    type_text(&var t, "a")
+    check(finds(&t) == 1, "one byte is a read")
+    check(reads(&var t, 64, "a"), "without a newline")
+    type_byte(&var t, 127)
+    type_byte(&var t, 4)
+    type_byte(&var t, 21)
+    check(reads(&var t, 64, "\u{7f}\u{4}\u{15}"), "editing characters are data")
+    type_text(&var t, "abc")
+    check(reads(&var t, 2, "ab"), "a read takes what it asks")
+    check(reads(&var t, 2, "c"), "and then the rest")
+    check(shows(&var t, &var uart, ""), "echo is off here")
+    type_text(&var t, "\r")
+    check(reads(&var t, 64, "\n"), "ICRNL still applies")
+}
+
+func nothing_is_a_read() {
+    var t = Tty<64, 128>.new()
+    raw(&var t, 0, 0)
+    check(finds(&t) == 0, "VMIN 0, VTIME 0: ready at once with nothing")
+    type_text(&var t, "ab")
+    check(finds(&t) == 2, "or with what there is")
+}
+
+func timer_from_the_call() {
+    var t = Tty<64, 128>.new()
+    raw(&var t, 0, 1)
+    check(finds(&t) == -2, "VMIN 0, VTIME 1: hold with a timer")
+    var area = FakeArea.new()
+    let n = try t.read_into(64, true, &var area) catch { -1 }
+    check(n == 0, "the timer's expiry ends the read with nothing")
+    type_text(&var t, "x")
+    check(finds(&t) == 1, "a byte makes it ready")
+}
+
+func vmin_bytes() {
+    var t = Tty<64, 128>.new()
+    raw(&var t, 3, 0)
+    type_text(&var t, "ab")
+    check(finds(&t) == -1, "two of three is not enough")
+    type_text(&var t, "c")
+    check(finds(&t) == 3, "three is")
+    check(reads(&var t, 64, "abc"), "all of them")
+}
+
+func vmin_with_a_timer() {
+    var t = Tty<64, 128>.new()
+    raw(&var t, 3, 1)
+    check(finds(&t) == -1, "the timer starts after the first byte, not the call")
+    type_text(&var t, "a")
+    check(finds(&t) == -2, "one byte: hold with a timer")
+    var area = FakeArea.new()
+    let n = try t.read_into(64, true, &var area) catch { -1 }
+    check(n == 1, "the timer ends the read with what came")
+    type_text(&var t, "abc")
+    check(finds(&t) == 3, "three bytes need no timer")
+}
+
+func a_short_want() {
+    var t = Tty<64, 128>.new()
+    raw(&var t, 5, 0)
+    type_text(&var t, "ab")
+    check(finds(&t) == -1, "five wanted, two there")
+    match t.poll_read(2) {
+        case Ready(n) -> check(n == 2, "a read of two is satisfied by two"),
+        case _ -> check(false, "a read of two is ready"),
+    }
+}
+
+func main() {
+    bytes_as_they_come()
+    nothing_is_a_read()
+    timer_from_the_call()
+    vmin_bytes()
+    vmin_with_a_timer()
+    a_short_want()
+}
