@@ -2488,6 +2488,7 @@ mechanism to build:
 | grant rows per domain (`GRANT_ROW_BUDGET`, `MAX_GRANT_ROWS`) | 16 | 64 | 48 more rows per body, about 2.3 KiB each body; the buffer rule's walk (`GrantRecord.buffer_row`, which `checked` and every area op run) covers up to 64 rows, a few hundred instructions at most beside a 4 KiB copy, which `posix_ipc_costs` measures |
 | kernel region (board `ram.kernel`, `ROOT_LOAD_BASE`) | 2 MiB | 32 MiB | root's physical region moves up; its virtual base stays `USER_IMAGE_BASE` |
 | board RAM (QEMU `-m`) | 128 MiB | 512 MiB | none in the guest |
+| the kernel's executable block (`KERNEL_IMAGE_BLOCK`) | every byte the kernel image loads, root's image, every child image and the archive included, in the one 2 MiB block executable at EL1 | the kernel's own code and data alone; root's image (`.payload`), the region table's child images and the archive (`.regions`) in a section after `.bss` that the linear map holds read-only and never executable at EL1 | none: the images move within the kernel's 32 MiB region, and no process's bytes are executable to the kernel (owner ruling, Dec 17) |
 
 The table pool grows because it is static: a body's tables come out of a HAL
 pool donation cannot reach (§2.7). The alternative is a shared pool of
