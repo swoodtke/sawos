@@ -134,9 +134,38 @@ def tc():
         except toolchain.ToolchainError as e:
             print(f"\033[1;31merror\033[0m: {e}", file=sys.stderr)
             sys.exit(1)
+        _use_stage_compiler(_TOOLCHAIN)
         for note in _TOOLCHAIN.notes:
             print(note)
     return _TOOLCHAIN
+
+
+def _use_stage_compiler(t):
+    """Run the compiler of a checkout's `bin/sawc` without its shim.
+
+    The shim has `compiler/tools/build.py` check the stages on every call
+    before it execs the stage-2 binary, and every compile and every Blade
+    up-to-date check calls the compiler. One call of the shim here brings the
+    stages up to date, and the binary it execs is the compiler from then on.
+    Only a fetched toolchain switches: its tree is the pin's and cannot change
+    during the run. A checkout named by `SAWLANG_ROOT` may be a live tree that
+    moves under the run, which the shim's check would notice and the binary
+    would not. A compiler the operator named (`SAWC`), a toolchain with no
+    checkout, and a checkout whose shim fails or leaves no stage-2 binary also
+    keep what the resolver answered.
+    """
+    if t.root is None or getattr(t, "source", None) != "fetch":
+        return
+    shim = os.path.join(t.root, "bin", "sawc")
+    if t.sawc_argv != [shim]:
+        return
+    stage = os.path.join(t.root, ".build", "sawc-stage2")
+    try:
+        subprocess.run([shim, "--version"], capture_output=True, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return
+    if os.access(stage, os.X_OK):
+        t.sawc_argv = [stage]
 
 
 # The arch-free kernel module every image shares. It carries the trap handler
@@ -33027,6 +33056,77 @@ def _check_signal_reaches_children_red():
         os.remove(mutant)
 
 
+def _check_stage_compiler(use=None):
+    """Hold `_use_stage_compiler`'s rules on fake checkouts: a fetched checkout
+    whose shim leaves a stage-2 binary runs that binary; a checkout the
+    environment named, a compiler the operator named, a shim that fails and a
+    checkout with no stage-2 binary keep the resolver's answer."""
+    use = use or _use_stage_compiler
+
+    class Fake:
+        def __init__(self, root, argv, source="fetch"):
+            self.root = root
+            self.sawc_argv = list(argv)
+            self.source = source
+
+    with tempfile.TemporaryDirectory() as scratch:
+        def checkout(name, shim_body, stage):
+            root = os.path.join(scratch, name)
+            os.makedirs(os.path.join(root, "bin"))
+            os.makedirs(os.path.join(root, ".build"))
+            shim = os.path.join(root, "bin", "sawc")
+            with open(shim, "w") as f:
+                f.write("#!/bin/sh\n" + shim_body + "\n")
+            os.chmod(shim, 0o755)
+            if stage:
+                path = os.path.join(root, ".build", "sawc-stage2")
+                with open(path, "w") as f:
+                    f.write("#!/bin/sh\nexit 0\n")
+                os.chmod(path, 0o755)
+            return root, shim
+
+        root, shim = checkout("good", "exit 0", True)
+        t = Fake(root, [shim])
+        use(t)
+        stage = os.path.join(root, ".build", "sawc-stage2")
+        if t.sawc_argv != [stage]:
+            raise ToolError("the stage compiler: a checkout with a stage-2 "
+                            f"binary still runs {t.sawc_argv}")
+        live = Fake(root, [shim], source="SAWLANG_ROOT")
+        use(live)
+        if live.sawc_argv != [shim]:
+            raise ToolError("the stage compiler: a checkout the environment "
+                            "named, which may move during the run, was "
+                            "given its stage-2 binary")
+        named = Fake(root, ["/opt/my/sawc"])
+        use(named)
+        if named.sawc_argv != ["/opt/my/sawc"]:
+            raise ToolError("the stage compiler: a compiler the operator "
+                            "named was replaced")
+        root, shim = checkout("failing", "exit 1", True)
+        t = Fake(root, [shim])
+        use(t)
+        if t.sawc_argv != [shim]:
+            raise ToolError("the stage compiler: a shim that fails was "
+                            "passed over")
+        root, shim = checkout("bare", "exit 0", False)
+        t = Fake(root, [shim])
+        use(t)
+        if t.sawc_argv != [shim]:
+            raise ToolError("the stage compiler: a checkout with no stage-2 "
+                            "binary was given one")
+
+
+def _check_stage_compiler_red():
+    """`_check_stage_compiler` refuses a rule that leaves the shim in place."""
+    try:
+        _check_stage_compiler(use=lambda t: None)
+    except ToolError:
+        return
+    raise ToolError("the stage compiler's check passed a rule that never "
+                    "switches to the stage-2 binary")
+
+
 def _check_timeout_guard():
     """Hold `_timeout_red_refusal` to its cases: a mutant whose boot was
     killed at its deadline is refused by name unless listed, and every other
@@ -47184,6 +47284,8 @@ def main():
                     _check_seed_refusal()
                     _check_timeout_guard()
                     _check_timeout_guard_red()
+                    _check_stage_compiler()
+                    _check_stage_compiler_red()
                     _check_case_timeout()
                     _check_timing_unwritable()
                     _check_build_sharing()

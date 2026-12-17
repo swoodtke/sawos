@@ -306,6 +306,15 @@ Otherwise the refusal names all three. A kernel build needs a checkout
 against, and Blade's sources when no `blade` binary is supplied, live inside
 one, and a `$PATH` toolchain supplies executables only.
 
+The runner runs a fetched toolchain's compiler without its `bin/sawc` shim: it
+calls the shim once, which brings the stages up to date, and then runs
+`.build/sawc-stage2` directly (`_use_stage_compiler`), since the shim checks
+the stages on every call and a run calls the compiler for every compile and
+every up-to-date check. A fetched tree is the pin's and cannot change during
+the run. A checkout `SAWLANG_ROOT` names may be a live tree, so it keeps the
+shim, as do a compiler named by `SAWC` and a checkout whose shim fails or
+leaves no stage-2 binary.
+
 Bump `sawlang.pin`'s two lines together, rigorously. A `$PATH` sawc is checked
 by version only, while a fetch is checked by SHA, so a version line that
 doesn't belong to its sha lets a `$PATH` compiler pass that the pin never
