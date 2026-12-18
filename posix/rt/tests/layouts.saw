@@ -8,12 +8,15 @@ import std.env.{Env}
 import std.file.{File}
 import std.path.{Path}
 import sosposix.cabi.views.{CBytesMut}
+import nsproto.{FileKind}
+import sosposix.core.files.{DirEntry, Stat}
 import sosposix.core.info.{RLimit, SysInfo, TimeSpec, UtsName}
 import sosposix.linux.header.{render}
 import sosposix.linux.layout.{Layout, AUXV, DIRENT64, IOVEC, ITIMERVAL, RLIMIT, SIGACTION,
                               SIGINFO, STAT, STATFS, SYSINFO, TERMIOS, TIMESPEC, TIMEVAL,
-                              UCONTEXT, UTSNAME, WINSIZE, write_rlimit, write_sysinfo,
-                              write_timespec, write_timeval, write_utsname}
+                              UCONTEXT, UTSNAME, WINSIZE, write_dirents, write_rlimit,
+                              write_stat, write_sysinfo, write_timespec, write_timeval,
+                              write_utsname}
 
 func check(ok: Bool, what: String) {
     if not ok {
@@ -128,9 +131,44 @@ func writers() {
     check(word(&s_buf, SYSINFO.totalhigh.offset, 8) == 0, "and so is totalhigh")
 }
 
+/// `struct stat`'s fields where the table puts them, and `linux_dirent64`'s
+/// records: each one's own size, the kinds' types and the name's NUL.
+func stat_and_dirents() {
+    var st_buf: [UInt8; 128] = [0xAA; 128]
+    let record = Stat(kind: FileKind.Pipe, mode: 0o010644, nlink: 3, ino: 4, size: 5, blocks: 6,
+                      atime_sec: 7, atime_nsec: 8, mtime_sec: 9, mtime_nsec: 10, ctime_sec: 11,
+                      ctime_nsec: 12)
+    write_stat(view_of(&var st_buf), &record)
+    check(word(&st_buf, STAT.mode.offset, 4) == 0o010644 && word(&st_buf, STAT.nlink.offset, 4) == 3, "st_mode and st_nlink")
+    check(word(&st_buf, STAT.ino.offset, 8) == 4 && word(&st_buf, STAT.fsize.offset, 8) == 5, "st_ino and st_size")
+    check(word(&st_buf, STAT.blocks.offset, 8) == 6, "st_blocks")
+    check(word(&st_buf, STAT.atim_sec.offset, 8) == 7 && word(&st_buf, STAT.atim_nsec.offset, 8) == 8, "the access time")
+    check(word(&st_buf, STAT.mtim_sec.offset, 8) == 9 && word(&st_buf, STAT.mtim_nsec.offset, 8) == 10, "the modification time")
+    check(word(&st_buf, STAT.ctim_sec.offset, 8) == 11 && word(&st_buf, STAT.ctim_nsec.offset, 8) == 12, "the change time")
+
+    var entries = Vector<DirEntry>()
+    try! entries.push(DirEntry(kind: FileKind.Regular, ino: 1, off: 1, name: "eeeee"))
+    try! entries.push(DirEntry(kind: FileKind.Pipe, ino: 2, off: 2, name: "z"))
+    try! entries.push(DirEntry(kind: FileKind.Terminal, ino: 3, off: 3, name: "t"))
+    try! entries.push(DirEntry(kind: FileKind.Directory, ino: 4, off: 4, name: "d"))
+    try! entries.push(DirEntry(kind: FileKind.CharDevice, ino: 5, off: 5, name: "c"))
+    var buf: [UInt8; 200] = [0xAA; 200]
+    let n = write_dirents(view_of(&var buf), &entries)
+    check(n == 32 + 24 * 4, "the records' sizes add up")
+    check(word(&buf, DIRENT64.reclen.offset, 2) == 32 && at(&buf, DIRENT64.dtype.offset) == 8, "a 5-byte name is a record of 32, a regular file")
+    check(at(&buf, DIRENT64.name.offset + 5) == 0, "its name ends in a NUL")
+    check(word(&buf, 32 + DIRENT64.ino.offset, 8) == 2 && word(&buf, 32 + DIRENT64.off.offset, 8) == 2, "the second record is 32 bytes on")
+    check(at(&buf, 32 + DIRENT64.name.offset) == 0x7A && word(&buf, 32 + DIRENT64.reclen.offset, 2) == 24, "with its own name and size")
+    check(at(&buf, 32 + DIRENT64.dtype.offset) == 1, "a pipe is DT_FIFO")
+    check(at(&buf, 56 + DIRENT64.dtype.offset) == 2, "a terminal is DT_CHR")
+    check(at(&buf, 80 + DIRENT64.dtype.offset) == 4, "a directory is DT_DIR")
+    check(at(&buf, 104 + DIRENT64.dtype.offset) == 2, "a character device is DT_CHR")
+}
+
 func main() {
     tables()
     writers()
+    stat_and_dirents()
     let text = render()
     check(text.contains("#define LINUX_STAT_SIZE 128\n"), "the header has the stat size")
     check(text.contains("X(S, st_ino, 8, 8, 1)"), "and a stat field")

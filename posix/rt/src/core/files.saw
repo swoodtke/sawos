@@ -1,0 +1,556 @@
+//! The core's file operations: `open_at`, the reads, `write_at`, `seek`, the
+//! stat calls and `read_dir`, over the `nsproto` client.
+//!
+//! # Reads
+//!
+//! A read of a regular file loops over requests of at most `PIECE_BYTES`, each
+//! lending the caller's buffer as one `Write` area up to `AREA_BYTES` or two
+//! adjacent ones, until the count is met or a request answers short (end of
+//! file). A read of a pipe, a terminal or a character device is one request:
+//! it answers whatever the first answer holds, so a reader is never held for
+//! bytes nobody has written.
+//!
+//! # Directories
+//!
+//! A server answers `Readdir` in its own packed form (the kind, the name's
+//! length and the name) and the core hands the entries on as `DirEntry`s. The
+//! core keeps each directory's cookie, so `seek` to 0 rewinds one. A request
+//! asks for an eighth of what the caller has room for, the most a packed entry
+//! grows by in a `linux_dirent64`-sized record, and never more than 8 KiB of
+//! the caller's room, so a batch always fits and a long directory is several
+//! answers, which POSIX allows.
+
+import nsproto.{AREA_BYTES, AREAS, DirRead, FileKind, Frame, NAME_MAX, NsErr, NsStat, PIECE_BYTES, Reply,
+                Request}
+import procproto.{FdKind}
+import sosposix.cabi.views.{CBytes, CBytesMut, Fd, Path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.io.{NAMESPACE, NO_ADOPT, clear_lends, lend_read, lend_write, moved, partial,
+                         transact}
+import sosposix.core.ns.{Dir, built_at, exchange, is_plain, lend_path, path_op, resolve}
+import sosposix.core.ops.{finish}
+import sosposix.core.state.{FdEntry, STATE}
+import sosposix.core.work.{DIR_WIRE_AT, work_at}
+import sosposix.core.table.{Mode, OpenFlags, W_ACCMODE, W_APPEND, W_NONBLOCK, drop_conn,
+                           fresh_conn, free_conn, keep_dir_path, lowest_free, open_entry,
+                           wire_flags}
+
+/// `lseek`'s origins.
+public enum Whence {
+    case Set,
+    case Cur,
+    case End,
+}
+
+/// What `stat` answers. `mode` is the type bits of the kind with the
+/// permission bits the server gave, whether or not the server's own mode also
+/// carried a type.
+public struct Stat {
+    kind: FileKind,
+    mode: UInt32,
+    nlink: UInt32,
+    ino: UInt64,
+    size: UInt64,
+    blocks: UInt64,
+    atime_sec: UInt64,
+    atime_nsec: UInt32,
+    mtime_sec: UInt64,
+    mtime_nsec: UInt32,
+    ctime_sec: UInt64,
+    ctime_nsec: UInt32,
+}
+
+/// The type bits of a mode, by kind.
+public static S_IFREG: UInt32 = 0o100000
+public static S_IFDIR: UInt32 = 0o040000
+public static S_IFCHR: UInt32 = 0o020000
+public static S_IFIFO: UInt32 = 0o010000
+
+/// The permission bits of a mode: the low twelve.
+public static PERM_BITS: UInt32 = 0o7777
+
+/// One name of a directory, with the position it was answered at.
+public struct DirEntry {
+    kind: FileKind,
+    /// Numbers an entry among the directory's, from 1: the servers name no
+    /// inode here.
+    ino: UInt64,
+    /// The position of the entry after this one.
+    off: UInt64,
+    name: String,
+}
+
+/// The most bytes of the caller's room one `read_dir` answers.
+public static DIR_ANSWER_MAX: Int = 8192
+
+/// A `Stat` of the server's record.
+public func stat_of(s: &NsStat) -> Stat {
+    var bits = S_IFREG
+    match s.kind {
+        case Regular -> {},
+        case Directory -> { bits = S_IFDIR },
+        case CharDevice -> { bits = S_IFCHR },
+        case Pipe -> { bits = S_IFIFO },
+        case Terminal -> { bits = S_IFCHR },
+    }
+    Stat(kind: s.kind, mode: bits | (s.mode & PERM_BITS), nlink: s.nlink, ino: s.ino,
+         size: s.size, blocks: s.blocks, atime_sec: s.atime_sec, atime_nsec: s.atime_nsec,
+         mtime_sec: s.mtime_sec, mtime_nsec: s.mtime_nsec, ctime_sec: s.ctime_sec,
+         ctime_nsec: s.ctime_nsec)
+}
+
+/// The mode a file made now gets: the caller's, less the umask.
+public func made_mode(mode: Mode) unsafe -> UInt32 {
+    (mode.bits & ~STATE.umask) & PERM_BITS
+}
+
+/// Open `path` taken from `dir`. A plain name taken from a directory is a
+/// `Lookup` on that directory's own server, and an `EXDEV` answer (the name is
+/// a mount point) is retried as an absolute path through the namespace; any
+/// other path goes to the namespace server absolute. The answer is the new
+/// descriptor.
+public func open_at(dir: Dir, path: Path, flags: OpenFlags, mode: Mode) -> Result<Int, Errno> {
+    finish(open_checked(dir, path, flags, mode))
+}
+
+func open_checked(dir: Dir, path: Path, flags: OpenFlags, mode: Mode) unsafe -> Result<Int, Errno> {
+    let fd = try lowest_free(0)
+    let conn = try free_conn()
+    let wire = wire_flags(&flags)
+    let wire_mode = made_mode(mode)
+    var found = false
+    var reply = Reply.status(NsErr.Ok)
+    var plain_dir = -1
+    match dir {
+        case Fd(d) -> {
+            if is_plain(path) {
+                let entry = try open_entry(d)
+                if entry.kind != (FdKind.Directory as UInt8) {
+                    return Errno.ENOTDIR
+                }
+                if path.len > NAME_MAX {
+                    return Errno.ENAMETOOLONG
+                }
+                plain_dir = entry.conn
+            }
+        },
+        case Cwd -> {},
+    }
+    if plain_dir >= 0 {
+        clear_lends()
+        lend_read_path(0, path)
+        let lookup = Request.lookup(wire, wire_mode)
+        match exchange(plain_dir, &lookup, conn) {
+            case Ok(r) -> {
+                reply = r
+                found = true
+            },
+            case Err(e) -> {
+                // A mount point: the server cannot walk into it.
+                if e != Errno.EXDEV {
+                    return e
+                }
+            },
+        }
+    }
+    var abs_len = 0
+    if not found {
+        abs_len = try resolve(dir, path, 0)
+        clear_lends()
+        lend_path(0, 0, abs_len)
+        let open = Request.open(wire, wire_mode)
+        reply = try exchange(NAMESPACE, &open, conn)
+    }
+    let opened = try Reply.opened_of(&reply) catch {
+        drop_conn(conn)
+        return Errno.EIO
+    }
+    // Not every server holds `O_DIRECTORY` to a directory, so the core does.
+    if flags.directory && opened.kind != FileKind.Directory {
+        drop_conn(conn)
+        return Errno.ENOTDIR
+    }
+    var entry = open_entry_for(opened.kind, conn, flags.cloexec)
+    fresh_conn(conn, wire & (W_ACCMODE | W_APPEND | W_NONBLOCK))
+    if opened.kind == FileKind.Directory {
+        if found {
+            // The path of a directory a `Lookup` opened is made from the
+            // directory it was taken from.
+            abs_len = try resolve(dir, path, 0) catch {
+                drop_conn(conn)
+                return error
+            }
+        }
+        let at = try keep_dir_path(conn, built_path(), abs_len) catch {
+            drop_conn(conn)
+            return error
+        }
+        entry.path_at = at
+        entry.path_len = abs_len
+    }
+    STATE.fds[fd] = entry
+    return fd
+}
+
+func lend_read_path(slot: Int, path: Path) {
+    lend_read(slot, path.addr, path.len)
+}
+
+func built_path() -> UInt {
+    built_at(0)
+}
+
+func open_entry_for(kind: FileKind, conn: Int, cloexec: Bool) -> FdEntry {
+    FdEntry(open: true, kind: kind as UInt8, cloexec: cloexec, path_at: 0,
+                                path_len: 0, conn: conn)
+}
+
+/// Lend `n` bytes of the caller's buffer at `at` to write into: one area up
+/// to `AREA_BYTES`, or two adjacent ones.
+func lend_into(at: UInt, n: Int) {
+    var slot = 0
+    var lent = 0
+    while slot < AREAS && lent < n {
+        var piece = n - lent
+        if piece > AREA_BYTES {
+            piece = AREA_BYTES
+        }
+        lend_write(slot, at + UInt.from(truncating: lent), piece)
+        lent = lent + piece
+        slot = slot + 1
+    }
+}
+
+/// Read into `buf` from `fd`, from the description's offset.
+public func read(fd: Fd, buf: CBytesMut) -> Result<Int, Errno> {
+    finish(read_checked(fd, buf, false, 0))
+}
+
+/// Read into `buf` from `fd` at `offset`, moving no offset.
+public func read_at(fd: Fd, buf: CBytesMut, offset: Int) -> Result<Int, Errno> {
+    finish(read_checked(fd, buf, true, offset))
+}
+
+func read_checked(fd: Fd, buf: CBytesMut, explicit: Bool, offset: Int) -> Result<Int, Errno> {
+    let entry = try open_entry(fd)
+    if entry.kind == (FdKind.Directory as UInt8) {
+        return Errno.EISDIR
+    }
+    if explicit && offset < 0 {
+        return Errno.EINVAL
+    }
+    let regular = entry.kind == (FdKind.Regular as UInt8)
+    var done = 0
+    while done < buf.len {
+        var n = buf.len - done
+        if n > PIECE_BYTES {
+            n = PIECE_BYTES
+        }
+        clear_lends()
+        lend_into(buf.addr + UInt.from(truncating: done), n)
+        var req = Request.read(UInt32.from(truncating: n))
+        if explicit {
+            req = Request.read_at(UInt32.from(truncating: n), UInt64.from(truncating: offset + done))
+        }
+        let said = try transact(entry.conn, &req) catch {
+            return partial(done, error)
+        }
+        let count = try moved(said, n) catch {
+            return partial(done, error)
+        }
+        done = done + count
+        if count < n || not regular {
+            break
+        }
+    }
+    return done
+}
+
+/// Write `buf` to `fd` at `offset`, moving no offset: every byte, or as many
+/// as a request answered before one answered short.
+public func write_at(fd: Fd, buf: CBytes, offset: Int) -> Result<Int, Errno> {
+    finish(write_at_checked(fd, buf, offset))
+}
+
+func write_at_checked(fd: Fd, buf: CBytes, offset: Int) -> Result<Int, Errno> {
+    let entry = try open_entry(fd)
+    if entry.kind == (FdKind.Directory as UInt8) {
+        return Errno.EISDIR
+    }
+    if offset < 0 {
+        return Errno.EINVAL
+    }
+    var done = 0
+    while done < buf.len {
+        var n = buf.len - done
+        if n > PIECE_BYTES {
+            n = PIECE_BYTES
+        }
+        clear_lends()
+        var slot = 0
+        var lent = 0
+        while slot < AREAS && lent < n {
+            var piece = n - lent
+            if piece > AREA_BYTES {
+                piece = AREA_BYTES
+            }
+            lend_read(slot, buf.addr + UInt.from(truncating: done + lent), piece)
+            lent = lent + piece
+            slot = slot + 1
+        }
+        let req = Request.write_at(UInt32.from(truncating: n), UInt64.from(truncating: offset + done))
+        let said = try transact(entry.conn, &req) catch {
+            return partial(done, error)
+        }
+        let count = try moved(said, n) catch {
+            return partial(done, error)
+        }
+        done = done + count
+        if count < n {
+            break
+        }
+    }
+    return done
+}
+
+/// Move `fd`'s offset, and answer the new one. A directory can only be
+/// rewound, with `Set` to 0.
+public func seek(fd: Fd, offset: Int, whence: Whence) -> Result<Int, Errno> {
+    finish(seek_checked(fd, offset, whence))
+}
+
+func seek_checked(fd: Fd, offset: Int, whence: Whence) unsafe -> Result<Int, Errno> {
+    let entry = try open_entry(fd)
+    if entry.kind == (FdKind.Directory as UInt8) {
+        if whence != Whence.Set || offset != 0 {
+            return Errno.EINVAL
+        }
+        STATE.dir_cookie[entry.conn] = 0
+        STATE.dir_pos[entry.conn] = 0
+        return 0
+    }
+    var origin: UInt32 = 0
+    match whence {
+        case Set -> {},
+        case Cur -> { origin = 1 },
+        case End -> { origin = 2 },
+    }
+    clear_lends()
+    let req = Request.seek(UInt64.from(truncating: offset), origin)
+    let reply = try exchange(entry.conn, &req, NO_ADOPT)
+    let at = try Reply.counted(&reply) catch {
+        return Errno.EIO
+    }
+    return Int.from(truncating: at)
+}
+
+/// The record of `fd`'s file.
+public func stat_fd(fd: Fd) -> Result<Stat, Errno> {
+    finish(stat_fd_checked(fd))
+}
+
+func stat_fd_checked(fd: Fd) -> Result<Stat, Errno> {
+    let entry = try open_entry(fd)
+    clear_lends()
+    let reply = try exchange(entry.conn, &Request.fstat(), NO_ADOPT)
+    return try stat_from(&reply)
+}
+
+func stat_from(reply: &Frame) -> Result<Stat, Errno> {
+    let record = try Reply.stat_of(&reply) catch {
+        return Errno.EIO
+    }
+    return stat_of(&record)
+}
+
+/// The record of the file `path` names, taken from `dir`.
+public func stat_at(dir: Dir, path: Path, follow: Bool) -> Result<Stat, Errno> {
+    finish(stat_at_checked(dir, path, follow))
+}
+
+static AT_NOFOLLOW: UInt32 = 0x100
+
+public(package) func stat_at_checked(dir: Dir, path: Path, follow: Bool) -> Result<Stat, Errno> {
+    let len = try resolve(dir, path, 0)
+    var flags: UInt32 = 0
+    if not follow {
+        flags = AT_NOFOLLOW
+    }
+    let reply = try path_op(&Request.stat(flags), len)
+    return try stat_from(&reply)
+}
+
+/// The access mode and status flags of `fd`'s description, set: only the two
+/// status flags change.
+public func set_status_flags(fd: Fd, flags: OpenFlags) -> Result<Void, Errno> {
+    finish(set_status_checked(fd, flags))
+}
+
+func set_status_checked(fd: Fd, flags: OpenFlags) unsafe -> Result<Void, Errno> {
+    let entry = try open_entry(fd)
+    var bits: UInt32 = 0
+    if flags.append {
+        bits = bits | W_APPEND
+    }
+    if flags.nonblock {
+        bits = bits | W_NONBLOCK
+    }
+    clear_lends()
+    let _ = try exchange(entry.conn, &Request.set_flags(bits), NO_ADOPT)
+    STATE.conn_flags[entry.conn] = (STATE.conn_flags[entry.conn] & W_ACCMODE) | bits
+    return
+}
+
+/// The next entries of the directory `fd` holds, those that fit in `room`
+/// bytes of the caller's buffer as one record each (`record_bytes` of the
+/// front end's `header` and a name's length), at most `DIR_ANSWER_MAX` bytes
+/// of the room; none at the end. A directory with entries left but none that
+/// fits the room is `EINVAL`, never an empty answer.
+public func read_dir(fd: Fd, room: Int, header: Int) -> Result<Vector<DirEntry>, Errno> {
+    finish(read_dir_checked(fd, room, header))
+}
+
+/// The bytes one entry takes in a record a front end lays out: a header of
+/// `header` bytes, the name and its NUL, to a multiple of 8.
+public func record_bytes(header: Int, name_len: Int) -> Int {
+    (header + name_len + 1 + 7) & ~7
+}
+
+/// The most bytes one packed entry takes: its kind, its length and a name of
+/// `NAME_MAX` bytes.
+static ENTRY_MAX: Int = 2 + NAME_MAX
+
+/// How many times a directory read asks again for the entries that fit.
+static REASKS_MAX: Int = 4
+
+/// One `Readdir` of `want` bytes from `cookie`, its answer left in the wire
+/// buffer.
+func dir_request(conn: Int, cookie: UInt64, want: Int) -> Result<DirRead, Errno> {
+    clear_lends()
+    lend_write(0, work_at(DIR_WIRE_AT), want)
+    let req = Request.readdir(cookie, UInt32.from(truncating: want))
+    let reply = try exchange(conn, &req, NO_ADOPT)
+    let answer = try Reply.readdir_of(&reply) catch {
+        return Errno.EIO
+    }
+    if answer.count > (want as UInt64) {
+        return Errno.EIO
+    }
+    return answer
+}
+
+/// The entries the `len` bytes of the wire buffer hold, numbered from
+/// `pos` + 1.
+func dir_entries(len: Int, pos: UInt64) unsafe -> Result<Vector<DirEntry>, Errno> {
+    let wire = work_at(DIR_WIRE_AT) as UnsafePointer<UInt8>
+    var out = Vector<DirEntry>()
+    var at = 0
+    var n = pos
+    while at < len {
+        if len - at < 3 {
+            return Errno.EIO
+        }
+        let kind = FileKind.from(raw: wire[at])
+        let size = wire[at + 1] as Int
+        if kind == None || size == 0 || at + 2 + size > len {
+            return Errno.EIO
+        }
+        var name = StringBuilder()
+        var i = 0
+        while i < size {
+            try name.append(Byte(wire[at + 2 + i])) catch {
+                return Errno.ENOMEM
+            }
+            i = i + 1
+        }
+        n = n + 1
+        try out.push(DirEntry(kind: kind!, ino: n, off: n, name: name.build())) catch {
+            return Errno.ENOMEM
+        }
+        at = at + 2 + size
+    }
+    return move out
+}
+
+/// A `Readdir` of `want` bytes from `cookie`. A server refuses it when the next
+/// entry is longer than that, and it is then asked for the longest entry there
+/// is. Past that length the refusal is for another reason, and is the answer.
+func ask_dir(conn: Int, cookie: UInt64, want: Int) -> Result<DirRead, Errno> {
+    match dir_request(conn, cookie, want) {
+        case Ok(a) -> { return a },
+        case Err(e) -> {
+            if e != Errno.EINVAL || want >= ENTRY_MAX {
+                return e
+            }
+        },
+    }
+    return dir_request(conn, cookie, ENTRY_MAX)
+}
+
+func read_dir_checked(fd: Fd, room: Int, header: Int) unsafe -> Result<Vector<DirEntry>, Errno> {
+    let entry = try open_entry(fd)
+    if entry.kind != (FdKind.Directory as UInt8) {
+        return Errno.ENOTDIR
+    }
+    var limit = room
+    if limit > DIR_ANSWER_MAX {
+        limit = DIR_ANSWER_MAX
+    }
+    // An eighth of the room holds entries whose records all fit it, since a
+    // record is at most eight times its packed entry.
+    let want = limit / 8
+    if want < 3 {
+        return Errno.EINVAL
+    }
+    let cookie = STATE.dir_cookie[entry.conn]
+    let pos = STATE.dir_pos[entry.conn]
+    var answer = try ask_dir(entry.conn, cookie, want)
+    var out = try dir_entries(answer.count as Int, pos)
+    // What does not fit the room waits for the next call: the entries that do
+    // are asked for again, alone, so the answer's cookie follows them. The
+    // directory may have changed since, and what the second request answers
+    // is taken when its records all fit, and fitted again when they do not;
+    // a directory that changes under every request is `EIO` at the fifth.
+    var asked = 0
+    while {
+        let fit = fitting(&out, header, limit)
+        if fit.kept == out.len() {
+            break
+        }
+        if fit.kept == 0 {
+            return Errno.EINVAL
+        }
+        if asked == REASKS_MAX {
+            return Errno.EIO
+        }
+        asked = asked + 1
+        answer = try ask_dir(entry.conn, cookie, fit.packed)
+        out = try dir_entries(answer.count as Int, pos)
+    }
+    STATE.dir_cookie[entry.conn] = answer.next
+    STATE.dir_pos[entry.conn] = pos + (out.len() as UInt64)
+    return move out
+}
+
+/// How many entries of `out` the room holds, as records of `header` bytes
+/// and a name, and the packed bytes of those.
+struct Fit {
+    kept: Int,
+    packed: Int,
+}
+
+func fitting(out: &Vector<DirEntry>, header: Int, limit: Int) -> Fit {
+    var used = 0
+    var packed = 0
+    var kept = 0
+    while kept < out.len() {
+        let record = record_bytes(header, out[kept].name.len())
+        if used + record > limit {
+            break
+        }
+        used = used + record
+        packed = packed + 2 + out[kept].name.len()
+        kept = kept + 1
+    }
+    Fit(kept: kept, packed: packed)
+}

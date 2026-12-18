@@ -1,0 +1,75 @@
+//! Runs the POSIX program its arguments name: `argv[1]` is the program's path
+//! and the rest are its arguments. The program's fd 1 is a sink this program
+//! serves, and each line it writes is written on this program's own fd 1; then
+//! `procd` is asked how the program ended and the answer's status word is
+//! written as `posixrun: PROGRAM [ARG] status N`.
+
+import sos.{MapAccess, PipeInlet}
+import procproto.{TAG_NAMESPACE, TAG_PROC, TAG_RECORD, fd_tag, read_record}
+import procdkit
+import sosmain
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+func main() unsafe -> Int {
+    var set = sosmain.take_boot_set()
+    guard var rec = set.take(TAG_RECORD) else { return EXIT_FAILED }
+    guard let memory = rec.take_memory() else { return EXIT_FAILED }
+    var fd: PipeInlet? = None
+    if var out = set.take(fd_tag(1)) {
+        fd = out.take_inlet()
+    }
+    guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
+    guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+
+    let mapping = try sosmain.context().process().map(&memory, MapAccess.Read as UInt32) catch {
+        return EXIT_FAILED
+    }
+    let base = try mapping.base() catch { return EXIT_FAILED }
+    let len = try mapping.len() catch { return EXIT_FAILED }
+    var argv = Vector<String>()
+    borrow let bytes = (base as UnsafePointer<UInt8>)[0..(len as Int)] {
+        match read_record(&bytes) {
+            case Ok(view) -> {
+                var i = 1
+                while i < view.block.argc {
+                    try! argv.push(procdkit.arg_text(&view, &bytes, i))
+                    i = i + 1
+                }
+            },
+            case Err(_) -> {},
+        }
+    }
+    if argv.len() == 0 {
+        procdkit.say(&fd, "posixrun: FAILED: no program")
+        return EXIT_FAILED
+    }
+    run(&ns, &proc, &fd, &argv)
+    EXIT_OK
+}
+
+func run(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, argv: &Vector<String>) {
+    var sink = try procdkit.sink_make() catch {
+        procdkit.say(&fd, "posixrun: FAILED: the sink is not made")
+        return
+    }
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, 0, 0, sink.inlet.take())
+    if errno != 0 {
+        procdkit.say(&fd, "posixrun: FAILED: the spawn of {argv[0]} is {errno}")
+        return
+    }
+    let _ = procdkit.serve_up(&sink.waiter, "", &fd)
+    let ended = procdkit.wait(&proc, pid, 0)
+    if ended.errno != 0 {
+        procdkit.say(&fd, "posixrun: FAILED: the wait for {argv[0]} is {ended.errno}")
+        return
+    }
+    if argv.len() > 1 {
+        procdkit.say(&fd, "posixrun: {argv[0]} {argv[1]} status {ended.status}")
+    } else {
+        procdkit.say(&fd, "posixrun: {argv[0]} status {ended.status}")
+    }
+}

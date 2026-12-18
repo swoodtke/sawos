@@ -1,0 +1,622 @@
+// The file calls of the Linux decoder's, by their numbers, over the fake
+// transport with `NsCore` over the test tree as the server: the words each arm
+// takes (the descriptor word's low 32 bits, `AT_FDCWD`, the flag and command
+// numbers), the structs it writes (`struct stat`, `linux_dirent64`, `struct
+// statfs`) and what it answers. The operations' own rules are `files`'.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{Conn}
+import nscore.serve.{NsCore}
+import nscore.testfs.{TestFs}
+import nscore.tree.{FileId}
+import nsproto.{FileKind, Frame, NsErr, NsOp, Request}
+import sosposix.cabi.views.{Path}
+import sosposix.core.io.{CALL_OK, CALL_PEER_CLOSED, IoCall, NAMESPACE}
+import sosposix.core.port.{Port, install}
+import sosposix.linux.decode.{sos_syscall}
+import sosposix.linux.syscall.{LinuxSyscall}
+import sosposix.core.state.{fd_entry, reset}
+import procproto.{FdKind}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+unsafe static var NET_AT: UInt = 0
+unsafe static var CORE_AT: UInt = 0
+unsafe static var FS_AT: UInt = 0
+
+/// The description slot of each connection the core adopted.
+unsafe static var SLOT_OF: [Int; 128] = [-1; 128]
+
+/// What the server saw of each request, in order.
+struct Seen {
+    op: NsOp
+    asked: Int
+    a0: Int
+    a1: Int
+    conn: Int
+}
+
+/// The words of the last request.
+struct Last {
+    op: NsOp
+    flags: UInt8
+    a: UInt64
+    b: UInt64
+    c: UInt64
+    d: UInt64
+}
+
+static BLANK: Seen = Seen(op: NsOp.Stat, asked: 0, a0: 0, a1: 0, conn: 0)
+
+unsafe static var SEEN: [Seen; 64] = [BLANK; 64]
+unsafe static var SEEN_N: Int = 0
+/// The request, last of all, and the call number (from 0) that fails as a
+/// server that is gone, or -1.
+unsafe static var LAST: Last = Last(op: NsOp.Stat, flags: 0, a: 0, b: 0, c: 0, d: 0)
+unsafe static var FAIL_AT: Int = -1
+/// The connections the core released.
+unsafe static var CLOSED_N: Int = 0
+unsafe static var CLOSED_LAST: Int = -1
+
+func fake_exit(_code: UInt) sync {}
+
+func fake_random(_at: UInt, _len: UInt) sync -> Int {
+    0
+}
+
+func fake_now() sync -> Int {
+    0
+}
+
+func fake_pool() sync -> Int {
+    0
+}
+
+func fake_chunk_new(_len: UInt) sync -> UInt {
+    0
+}
+
+func fake_chunk_free(_base: UInt) sync -> Int {
+    0
+}
+
+/// A connection released: the server's description is closed.
+func fake_close(conn: Int) unsafe sync {
+    CLOSED_N = CLOSED_N + 1
+    CLOSED_LAST = conn
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<NsCore>
+    let fs = FS_AT as UnsafePointer<TestFs>
+    core[0].desc_closed(&var net[0], &var fs[0], SLOT_OF[conn])
+    SLOT_OF[conn] = -1
+}
+
+/// One request: the server takes it from its inbox as the kernel would hand it
+/// over, serves it, and the answer, the bytes of its write areas and the inlet
+/// it carries come back.
+func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
+    let c = call as UnsafePointer<IoCall>
+    let number = SEEN_N
+    SEEN_N = SEEN_N + 1
+    if number == FAIL_AT {
+        return CALL_PEER_CLOSED
+    }
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<NsCore>
+    let fs = FS_AT as UnsafePointer<TestFs>
+    var body = Frame.zeroed(c[0].body_len)
+    body.bytes = c[0].body
+    let req = try Request.decode(&body) catch {
+        panic("the core sent a body the wire refuses")
+    }
+    LAST = Last(op: req.op, flags: req.flags, a: req.a, b: req.b, c: req.c, d: req.d)
+    var lent = [Lent.absent(); 2]
+    var k = 0
+    var a0 = 0
+    var a1 = 0
+    while k < 2 {
+        let l = c[0].areas[k]
+        if l.len > 0 {
+            let n = l.len as Int
+            if k == 0 { a0 = n } else { a1 = n }
+            var area = if l.write { Lent.sink(n) } else { Lent.filled(n, 0) }
+            let from = l.addr as UnsafePointer<UInt8>
+            var i = 0
+            while i < n && not l.write {
+                area.bytes[i] = from[i]
+                i = i + 1
+            }
+            lent[k] = area
+        }
+        k = k + 1
+    }
+    if number < 64 {
+        SEEN[number] = Seen(op: req.op, asked: Int.from(truncating: req.a), a0: a0, a1: a1, conn: conn)
+    }
+    var source = Source.Ns
+    if conn != NAMESPACE {
+        source = Source.Desc(SLOT_OF[conn])
+    }
+    let e = net[0].call(0, source, &req, 1, lent[0], lent[1])
+    guard let inc = net[0].take(0) else {
+        panic("the request did not arrive")
+    }
+    core[0].request(&var net[0], &var fs[0], &inc)
+    if not net[0].answered(e) {
+        panic("the request was held")
+    }
+    let reply = net[0].reply(e)
+    c[0].reply = reply.bytes
+    c[0].reply_len = reply.len
+    k = 0
+    while k < 2 {
+        let l = c[0].areas[k]
+        if l.len > 0 && l.write {
+            let into = l.addr as UnsafePointer<UInt8>
+            var i = 0
+            while i < (l.len as Int) {
+                into[i] = net[0].byte(e, k, i)
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+    if c[0].adopt >= 0 && net[0].status(e) == NsErr.Ok && net[0].carried(e) >= 0 {
+        SLOT_OF[c[0].adopt] = core[0].descs.slot_of(Conn(id: net[0].carried(e)))
+    }
+    net[0].release(e)
+    CALL_OK
+}
+
+/// A byte buffer of the test's memory.
+unsafe static var TEXT0: [UInt8; 5000] = [0; 5000]
+unsafe static var TEXT1: [UInt8; 5000] = [0; 5000]
+unsafe static var DATA: [UInt8; 40_000] = [0; 40_000]
+
+/// `text` as a C string in the test's memory, `which` choosing the buffer.
+func cstr(which: Int, text: String) unsafe -> Path {
+    let p = if which == 0 { (&var TEXT0[0]) as UnsafePointer<UInt8> } else { (&var TEXT1[0]) as UnsafePointer<UInt8> }
+    var i = 0
+    while i < text.len() {
+        p[i] = text.byte_at(i)
+        i = i + 1
+    }
+    p[i] = 0
+    Path(addr: p as UInt, len: text.len())
+}
+
+func data_at() unsafe -> UInt {
+    ((&var DATA[0]) as UnsafePointer<UInt8>) as UInt
+}
+
+func clear_data(n: Int) unsafe {
+    var i = 0
+    while i < n {
+        DATA[i] = 0
+        i = i + 1
+    }
+}
+
+func rig(net: &var Net, core: &var NsCore, fs: &var TestFs) unsafe {
+    NET_AT = ((&var net) as UnsafePointer<Net>) as UInt
+    CORE_AT = ((&var core) as UnsafePointer<NsCore>) as UInt
+    FS_AT = ((&var fs) as UnsafePointer<TestFs>) as UInt
+    reset()
+    SEEN_N = 0
+    FAIL_AT = -1
+    CLOSED_N = 0
+    CLOSED_LAST = -1
+    var i = 0
+    while i < 128 {
+        SLOT_OF[i] = -1
+        i = i + 1
+    }
+}
+
+
+static AT_FDCWD: Int = -100
+static EBADF: Int = -9
+static EINVAL: Int = -22
+static EPERM: Int = -1
+static ENOENT: Int = -2
+func call(c: LinuxSyscall, a: Int, b: Int, c_: Int, d: Int, e: Int) -> Int {
+    sos_syscall(c as Int, a, b, c_, d, e, 0)
+}
+
+func addr(p: Path) -> Int {
+    p.addr as Int
+}
+
+func data_addr() -> Int {
+    data_at() as Int
+}
+
+func word(offset: Int, width: Int) unsafe -> UInt64 {
+    var v: UInt64 = 0
+    var i = width - 1
+    while i >= 0 {
+        v = (v << 8) | (DATA[offset + i] as UInt64)
+        i = i - 1
+    }
+    v
+}
+
+func put_word(offset: Int, width: Int, v: UInt64) unsafe {
+    var i = 0
+    while i < width {
+        DATA[offset + i] = ((v >> ((i * 8) as UInt64)) & 0xFF) as UInt8
+        i = i + 1
+    }
+}
+
+func main() {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, close: fake_close,
+                 now: fake_now, pool_total: fake_pool, chunk_new: fake_chunk_new,
+                 chunk_free: fake_chunk_free))
+    opened()
+    fcntls()
+    stat_struct()
+    dirents()
+    names_by_number()
+    times()
+    cwd_and_mask()
+    owners_by_number()
+    stray_flags()
+    words_of_the_calls()
+    open_flag_words()
+}
+
+/// A file of `n` bytes counting up, in the tree at `path`.
+func make_file(fs: &var TestFs, path: String, n: Int) -> FileId {
+    let id = fs.add_file(path, "")
+    var i = 0
+    while i < n {
+        fs.nodes[id.id as Int - 1].data[i] = ((i * 7 + 3) % 251) as UInt8
+        i = i + 1
+    }
+    fs.nodes[id.id as Int - 1].size = n
+    id
+}
+
+/// `openat`, `read`, `pread64`, `lseek`, `close` and the flag words.
+func opened() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 100)
+    let _ = fs.add_dir("/d")
+    let path = addr(cstr(0, "/f"))
+    let buf = data_addr()
+
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, 0, 0, 0) == 0, "openat of a file is fd 0")
+    check(call(LinuxSyscall.Read, 0, buf, 10, 0, 0) == 10 && DATA[0] == 3 && DATA[1] == 10,
+          "read 10 bytes")
+    check(call(LinuxSyscall.Pread64, 0, buf, 5, 50, 0) == 5 && DATA[0] == (((50) * 7 + 3) % 251) as UInt8,
+          "pread64 at 50")
+    check(call(LinuxSyscall.Lseek, 0, 0, 2, 0, 0) == 100, "lseek to the end answers the size")
+    check(call(LinuxSyscall.Lseek, 0, 10, 0, 0, 0) == 10, "lseek set")
+    check(call(LinuxSyscall.Lseek, 0, 10, 3, 0, 0) == EINVAL, "lseek of a whence there is not is EINVAL")
+    check(call(LinuxSyscall.Close, 0, 0, 0, 0, 0) == 0, "close")
+    check(call(LinuxSyscall.Close, 0, 0, 0, 0, 0) == EBADF, "close of a closed fd is EBADF")
+    check(call(LinuxSyscall.Read, 0, buf, 10, 0, 0) == EBADF, "read of a closed fd is EBADF")
+
+    // The word's low 32 bits are the descriptor: a high half is ignored.
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, 0, 0, 0) == 0, "openat again")
+    check(call(LinuxSyscall.Read, 0x1_0000_0000, buf, 4, 0, 0) == 4, "the descriptor is an int")
+
+    // The flags.
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, 3, 0, 0) == EINVAL, "an access mode of 3 is EINVAL")
+    let created = addr(cstr(1, "/new"))
+    let fd = call(LinuxSyscall.Openat, AT_FDCWD, created, 0x42 | 0x8_0000, 0o644, 0)
+    check(fd == 1, "O_RDWR | O_CREAT | O_CLOEXEC opens")
+    check(LAST.a == (2 | 0x40) && LAST.b == 0o644, "the wire has the access, O_CREAT and the mode")
+    check(call(LinuxSyscall.Fcntl, fd, 1, 0, 0, 0) == 1, "F_GETFD says close-on-exec")
+    check(call(LinuxSyscall.Fcntl, fd, 3, 0, 0, 0) == 2, "F_GETFL says O_RDWR")
+    let excl = call(LinuxSyscall.Openat, AT_FDCWD, created, 0x40 | 0x80, 0, 0)
+    check(LAST.a == (0x40 | 0x80), "O_EXCL goes on the wire with O_CREAT")
+    check(excl < 0 || call(LinuxSyscall.Close, excl, 0, 0, 0, 0) == 0, "whatever the server made of it")
+    check(call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(0, "/d")), 0x4000, 0, 0) == 2, "O_DIRECTORY opens a directory")
+    check(fd_entry(2).kind == (FdKind.Directory as UInt8), "as one")
+}
+
+/// `fcntl`'s commands, `dup` and `dup3`.
+func fcntls() {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 10)
+    let fd = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(0, "/f")), 0, 0, 0)
+    check(fd == 0, "openat")
+    check(call(LinuxSyscall.Fcntl, fd, 0, 10, 0, 0) == 10, "F_DUPFD from 10")
+    check(call(LinuxSyscall.Fcntl, fd, 1030, 10, 0, 0) == 11, "F_DUPFD_CLOEXEC from 10")
+    check(call(LinuxSyscall.Fcntl, 11, 1, 0, 0, 0) == 1 && call(LinuxSyscall.Fcntl, 10, 1, 0, 0, 0) == 0,
+          "F_GETFD of each")
+    check(call(LinuxSyscall.Fcntl, 10, 2, 1, 0, 0) == 0 && call(LinuxSyscall.Fcntl, 10, 1, 0, 0, 0) == 1,
+          "F_SETFD")
+    check(call(LinuxSyscall.Fcntl, 10, 2, 0, 0, 0) == 0 && call(LinuxSyscall.Fcntl, 10, 1, 0, 0, 0) == 0,
+          "F_SETFD clears it")
+    check(call(LinuxSyscall.Fcntl, fd, 3, 0, 0, 0) == 0, "F_GETFL of a read-only open")
+    check(call(LinuxSyscall.Fcntl, fd, 4, 0x400 | 0x800, 0, 0) == 0, "F_SETFL")
+    check(call(LinuxSyscall.Fcntl, fd, 3, 0, 0, 0) == (0x400 | 0x800), "F_GETFL has O_APPEND and O_NONBLOCK")
+    check(call(LinuxSyscall.Fcntl, 10, 3, 0, 0, 0) == (0x400 | 0x800), "a dup shares them")
+    check(call(LinuxSyscall.Fcntl, fd, 4, 0x2, 0, 0) == 0 && call(LinuxSyscall.Fcntl, fd, 3, 0, 0, 0) == 0,
+          "F_SETFL changes no access mode")
+    check(call(LinuxSyscall.Fcntl, fd, 99, 0, 0, 0) == EINVAL, "a command there is not is EINVAL")
+    check(call(LinuxSyscall.Fcntl, 77, 1, 0, 0, 0) == EBADF, "a closed fd is EBADF")
+    check(call(LinuxSyscall.Dup, fd, 0, 0, 0, 0) == 1, "dup is the lowest fd")
+    check(call(LinuxSyscall.Dup3, fd, 5, 0x8_0000, 0, 0) == 5 && call(LinuxSyscall.Fcntl, 5, 1, 0, 0, 0) == 1,
+          "dup3 with O_CLOEXEC")
+    check(call(LinuxSyscall.Dup3, fd, fd, 0, 0, 0) == EINVAL, "dup3 onto itself is EINVAL")
+    check(call(LinuxSyscall.Dup3, fd, 6, 0x4, 0, 0) == EINVAL, "dup3 with another flag is EINVAL")
+    check(call(LinuxSyscall.Dup3, fd, 0x1_0000_0006, 0, 0, 0) == 6, "the new fd is an int")
+}
+
+/// `fstat` and `newfstatat`: the struct's bytes.
+func stat_struct() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 123)
+    let buf = data_addr()
+    let fd = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(0, "/f")), 0, 0, 0)
+    clear_data(200)
+    check(call(LinuxSyscall.Fstat, fd, buf, 0, 0, 0) == 0, "fstat")
+    check(word(16, 4) == 0o100644, "st_mode is S_IFREG and 0644")
+    check(word(20, 4) == 1 && word(24, 4) == 0 && word(28, 4) == 0, "st_nlink 1, uid and gid 0")
+    check(word(48, 8) == 123, "st_size")
+    check(word(56, 4) == 4096, "st_blksize")
+    check(word(8, 8) != 0, "st_ino")
+    check(call(LinuxSyscall.Fstat, 55, buf, 0, 0, 0) == EBADF, "fstat of a closed fd is EBADF")
+
+    clear_data(200)
+    check(call(LinuxSyscall.Newfstatat, AT_FDCWD, addr(cstr(0, "/f")), buf, 0, 0) == 0, "newfstatat")
+    check(word(48, 8) == 123 && LAST.a == 0, "the same record, following links")
+    check(call(LinuxSyscall.Newfstatat, AT_FDCWD, addr(cstr(0, "/f")), buf, 0x100, 0) == 0
+          && LAST.a == 0x100, "AT_SYMLINK_NOFOLLOW is the wire's no-follow")
+    clear_data(200)
+    let empty = addr(cstr(1, ""))
+    check(call(LinuxSyscall.Newfstatat, fd, empty, buf, 0x1000, 0) == 0 && word(48, 8) == 123,
+          "AT_EMPTY_PATH and an empty path is fstat")
+    check(call(LinuxSyscall.Newfstatat, fd, empty, buf, 0, 0) == ENOENT, "an empty path without it is ENOENT")
+    check(call(LinuxSyscall.Newfstatat, AT_FDCWD, addr(cstr(0, "/none")), buf, 0, 0) == ENOENT,
+          "a missing file is ENOENT")
+}
+
+/// `getdents64`: the records, 8-aligned, ending in the name and its NUL.
+func dirents() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/a", "")
+    let _ = fs.add_dir("/bb")
+    let _ = fs.add_node("/ccc", FileKind.CharDevice)
+    let buf = data_addr()
+    let fd = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(0, "/")), 0x4000, 0, 0)
+    clear_data(500)
+    let n = call(LinuxSyscall.Getdents64, fd, buf, 4096, 0, 0)
+    check(n == 72, "three records of 24")
+    check(word(16, 2) == 24 && DATA[18] == 8 && DATA[19] == 0x61 && DATA[20] == 0, "the first: a, a regular file")
+    check(word(0, 8) == 1 && word(8, 8) == 1, "d_ino and d_off")
+    check(word(40, 2) == 24 && DATA[42] == 4 && DATA[43] == 0x62 && DATA[44] == 0x62 && DATA[45] == 0,
+          "the second: bb, a directory")
+    check(word(64, 2) == 24 && DATA[66] == 2 && DATA[67] == 0x63, "the third: ccc, a character device")
+    check(call(LinuxSyscall.Getdents64, fd, buf, 4096, 0, 0) == 0, "then end of directory is 0")
+    check(call(LinuxSyscall.Lseek, fd, 0, 0, 0, 0) == 0, "rewinddir")
+    check(call(LinuxSyscall.Getdents64, fd, buf, 4096, 0, 0) == 72, "reads it again")
+    check(call(LinuxSyscall.Getdents64, fd, buf, 16, 0, 0) == EINVAL, "a buffer too small is EINVAL")
+    check(call(LinuxSyscall.Getdents64, 33, buf, 4096, 0, 0) == EBADF, "a closed fd is EBADF")
+}
+
+/// The name calls' words reach the right request, absolute.
+func names_by_number() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_file("/d/f", "")
+    let dirfd = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(0, "/d")), 0x4000, 0, 0)
+    check(dirfd == 0, "a directory")
+    let name = addr(cstr(0, "n"))
+    let other = addr(cstr(1, "m"))
+
+    check(call(LinuxSyscall.Mkdirat, dirfd, name, 0o755, 0, 0) == 0, "mkdirat")
+    check(fs.last_op == NsOp.Mkdir && fs.last_a.is_text("/d/n"), "Mkdir of /d/n")
+    check(call(LinuxSyscall.Unlinkat, dirfd, name, 0x200, 0, 0) == 0 && LAST.a == 0x200, "unlinkat AT_REMOVEDIR")
+    check(call(LinuxSyscall.Unlinkat, dirfd, name, 0, 0, 0) == 0 && LAST.a == 0, "unlinkat")
+    check(call(LinuxSyscall.Unlinkat, dirfd, name, 0x100, 0, 0) == EINVAL, "unlinkat of another flag is EINVAL")
+    check(call(LinuxSyscall.Renameat, dirfd, name, AT_FDCWD, other, 0) == 0, "renameat")
+    check(fs.last_op == NsOp.Rename && fs.last_a.is_text("/d/n") && fs.last_b.is_text("/m"),
+          "from the directory to the cwd")
+    check(call(LinuxSyscall.Renameat2, dirfd, name, dirfd, other, 0) == 0, "renameat2 with flags 0")
+    check(call(LinuxSyscall.Renameat2, dirfd, name, dirfd, other, 1) == EINVAL, "renameat2 with another flag is EINVAL")
+    check(call(LinuxSyscall.Linkat, dirfd, name, dirfd, other, 0) == 0 && fs.last_op == NsOp.Link, "linkat")
+    check(call(LinuxSyscall.Faccessat, dirfd, name, 4, 0, 0) == 0 && LAST.a == 4, "faccessat")
+    check(call(LinuxSyscall.Faccessat2, dirfd, name, 2, 0, 0) == 0 && LAST.a == 2, "faccessat2")
+    check(call(LinuxSyscall.Fchmodat, dirfd, name, 0o644, 0, 0) == 0 && LAST.a == 0o644, "fchmodat")
+    check(call(LinuxSyscall.Fchmodat2, dirfd, name, 0o600, 0, 0) == 0 && LAST.a == 0o600, "fchmodat2")
+    check(call(LinuxSyscall.Fchmod, dirfd, 0o600, 0, 0, 0) == (0 - 95), "fchmod has no wire op: ENOTSUP")
+    check(call(LinuxSyscall.Statfs, addr(cstr(0, "/d")), data_addr() as Int, 0, 0, 0) == 0, "statfs")
+    check(word(8, 8) == 4096 && word(16, 8) == 9 && word(24, 8) == 3 && word(32, 8) == 3
+          && word(40, 8) == 6 && word(48, 8) == 2 && word(64, 8) == 255 && word(72, 8) == 4096,
+          "its counts: bsize, blocks, bfree, bavail, files, ffree, namelen, frsize")
+}
+
+/// `utimensat`: the two timespecs, or the clock for both.
+func times() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/f", "")
+    let path = addr(cstr(0, "/f"))
+    let buf = data_addr()
+    put_word(0, 8, 11)
+    put_word(8, 8, 22)
+    put_word(16, 8, 33)
+    put_word(24, 8, 0x3FFF_FFFE)
+    check(call(LinuxSyscall.Utimensat, AT_FDCWD, path, buf, 0, 0) == 0, "utimensat")
+    check(fs.last_op == NsOp.Utimens && LAST.a == 11 && LAST.b == 22 && LAST.c == 33
+          && LAST.d == 0x3FFF_FFFE, "the four words, UTIME_OMIT among them")
+    check(call(LinuxSyscall.Utimensat, AT_FDCWD, path, 0, 0, 0) == 0, "utimensat with no times")
+    check(LAST.b == 0x3FFF_FFFF && LAST.d == 0x3FFF_FFFF, "is UTIME_NOW twice")
+    check(call(LinuxSyscall.Utimensat, AT_FDCWD, 0, 0, 0, 0) == (0 - 95), "a null path is futimens: ENOTSUP")
+}
+
+func cwd_and_mask() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let buf = data_addr()
+    check(call(LinuxSyscall.Getcwd, buf, 100, 0, 0, 0) == 2 && DATA[0] == 0x2F && DATA[1] == 0,
+          "getcwd answers its length with the NUL")
+    check(call(LinuxSyscall.Chdir, addr(cstr(0, "/d")), 0, 0, 0, 0) == 0, "chdir")
+    check(call(LinuxSyscall.Getcwd, buf, 100, 0, 0, 0) == 3 && DATA[1] == 0x64 && DATA[2] == 0, "/d")
+    check(call(LinuxSyscall.Getcwd, buf, 2, 0, 0, 0) == (0 - 34), "a buffer too small is ERANGE")
+    let fd = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(0, "/")), 0x4000, 0, 0)
+    check(call(LinuxSyscall.Fchdir, fd, 0, 0, 0, 0) == 0 && call(LinuxSyscall.Getcwd, buf, 100, 0, 0, 0) == 2,
+          "fchdir to the root")
+    check(call(LinuxSyscall.Umask, 0o27, 0, 0, 0, 0) == 0, "umask answers the old mask")
+    check(call(LinuxSyscall.Umask, 0o77777, 0, 0, 0, 0) == 0o27, "which is the one set")
+    check(call(LinuxSyscall.Umask, 0, 0, 0, 0, 0) == 0o777, "and a mask keeps nine bits")
+}
+
+func owners_by_number() {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/f", "")
+    let path = addr(cstr(0, "/f"))
+    let fd = call(LinuxSyscall.Openat, AT_FDCWD, path, 0, 0, 0)
+    check(call(LinuxSyscall.Fchown, fd, 0, 0, 0, 0) == 0, "fchown to 0 and 0")
+    check(call(LinuxSyscall.Fchown, fd, 0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0) == 0, "to -1 and -1 changes nothing")
+    check(call(LinuxSyscall.Fchown, fd, 5, 0xFFFF_FFFF, 0, 0) == EPERM, "to another uid is EPERM")
+    check(call(LinuxSyscall.Fchownat, AT_FDCWD, path, 0, 5, 0) == EPERM, "fchownat to another gid is EPERM")
+    check(call(LinuxSyscall.Fchownat, AT_FDCWD, path, 0, 0, 0) == 0, "fchownat to 0 and 0")
+    check(call(LinuxSyscall.Fchownat, AT_FDCWD, addr(cstr(0, "/none")), 0, 0, 0) == ENOENT, "a missing file")
+}
+
+/// A flags word with a bit no call here takes is `EINVAL`, and one of the bits
+/// a call takes is not.
+func stray_flags() {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/f", "")
+    let path = addr(cstr(0, "/f"))
+    let other = addr(cstr(1, "/g"))
+    let buf = data_addr()
+    let stray = 0x1000_0000
+    put_word(0, 8, 1)
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, stray, 0, 0) == EINVAL, "openat takes no stray flag")
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, 0x100 | 0x8000, 0, 0) >= 0, "but its no-ops")
+    check(call(LinuxSyscall.Linkat, AT_FDCWD, path, AT_FDCWD, other, stray) == EINVAL, "linkat takes no stray flag")
+    check(call(LinuxSyscall.Linkat, AT_FDCWD, path, AT_FDCWD, other, 0x400) == 0, "but AT_SYMLINK_FOLLOW")
+    check(call(LinuxSyscall.Faccessat2, AT_FDCWD, path, 0, stray, 0) == EINVAL, "faccessat2 takes no stray flag")
+    check(call(LinuxSyscall.Faccessat2, AT_FDCWD, path, 0, 0x200 | 0x100, 0) == 0, "but AT_EACCESS and AT_SYMLINK_NOFOLLOW")
+    check(call(LinuxSyscall.Fchmodat2, AT_FDCWD, path, 0o644, stray, 0) == EINVAL, "fchmodat2 takes no stray flag")
+    check(call(LinuxSyscall.Fchmodat2, AT_FDCWD, path, 0o644, 0x100, 0) == 0, "but AT_SYMLINK_NOFOLLOW")
+    check(call(LinuxSyscall.Fchownat, AT_FDCWD, path, 0, 0, stray) == EINVAL, "fchownat takes no stray flag")
+    check(call(LinuxSyscall.Fchownat, AT_FDCWD, path, 0, 0, 0x100) == 0, "but AT_SYMLINK_NOFOLLOW")
+    check(call(LinuxSyscall.Utimensat, AT_FDCWD, path, 0, stray, 0) == EINVAL, "utimensat takes no stray flag")
+    check(call(LinuxSyscall.Utimensat, AT_FDCWD, path, 0, 0x100, 0) == 0, "but AT_SYMLINK_NOFOLLOW")
+    check(call(LinuxSyscall.Newfstatat, AT_FDCWD, path, buf, stray, 0) == EINVAL, "newfstatat takes no stray flag")
+    check(call(LinuxSyscall.Newfstatat, AT_FDCWD, path, buf, 0x800, 0) == 0, "but AT_NO_AUTOMOUNT")
+    check(call(LinuxSyscall.Unlinkat, AT_FDCWD, path, stray, 0, 0) == EINVAL, "unlinkat takes no stray flag")
+    check(call(LinuxSyscall.Dup3, 9, 10, stray, 0, 0) == EINVAL, "dup3 takes no stray flag")
+    check(call(LinuxSyscall.Renameat2, AT_FDCWD, path, AT_FDCWD, other, stray) == EINVAL, "renameat2 takes no stray flag")
+}
+
+/// The words each call's arguments are read from: the directory descriptor of
+/// `openat`, `linkat`'s two, `pwrite64`'s offset, `mkdirat`'s mode, `fchown`'s
+/// group, `fcntl`'s command and argument as ints, `F_SETFD`'s one bit, an
+/// `AT_FDCWD` of 32 bits, `SEEK_CUR` and a descriptor that is not there.
+func words_of_the_calls() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let f = make_file(&var fs, "/f", 10)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_file("/d/f", "q")
+    let _ = fs.add_dir("/e")
+    let buf = data_addr()
+    let dir = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(0, "/d")), 0x4000, 0, 0)
+    let other = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(0, "/e")), 0x4000, 0, 0)
+    check(dir == 0 && other == 1, "two directories")
+
+    let g = call(LinuxSyscall.Openat, dir, addr(cstr(0, "f")), 0, 0, 0)
+    check(g >= 0 && LAST.op == NsOp.Lookup, "openat takes its directory from the descriptor")
+    check(call(LinuxSyscall.Linkat, dir, addr(cstr(0, "f")), other, addr(cstr(1, "g")), 0) == 0
+          && fs.last_a.is_text("/d/f") && fs.last_b.is_text("/e/g"), "linkat's old and new directories")
+    check(call(LinuxSyscall.Mkdirat, dir, addr(cstr(0, "n")), 0o750, 0, 0) == 0 && LAST.a == 0o750,
+          "mkdirat's mode")
+
+    let rw = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(0, "/f")), 2, 0, 0)
+    DATA[0] = 9
+    DATA[1] = 9
+    DATA[2] = 9
+    DATA[3] = 9
+    check(call(LinuxSyscall.Pwrite64, rw, buf, 4, 5, 0) == 4 && fs.byte(f, 5) == 9 && fs.byte(f, 8) == 9
+          && fs.byte(f, 4) == (((4) * 7 + 3) % 251) as UInt8 && fs.byte(f, 0) == 3, "pwrite64's offset")
+    check(call(LinuxSyscall.Fchown, rw, 0, 5, 0, 0) == EPERM, "fchown's group")
+    check(call(LinuxSyscall.Fchown, rw, 0, 0, 0, 0) == 0, "and the same to 0")
+
+    check(call(LinuxSyscall.Fcntl, rw, 0x1_0000_0001, 0, 0, 0) == 0, "fcntl's command is an int")
+    check(call(LinuxSyscall.Fcntl, rw, 0, 0x1_0000_0014, 0, 0) == 20, "and its argument")
+    check(call(LinuxSyscall.Fcntl, rw, 2, 2, 0, 0) == 0 && call(LinuxSyscall.Fcntl, rw, 1, 0, 0, 0) == 0,
+          "F_SETFD of 2 sets no close-on-exec")
+    check(call(LinuxSyscall.Fcntl, rw, 2, 3, 0, 0) == 0 && call(LinuxSyscall.Fcntl, rw, 1, 0, 0, 0) == 1,
+          "F_SETFD of 3 does")
+    check(call(LinuxSyscall.Fcntl, 77, 2, 1, 0, 0) == EBADF, "F_SETFD of a closed fd is EBADF")
+    check(call(LinuxSyscall.Fcntl, 100_000, 2, 1, 0, 0) == EBADF, "and of one past the table")
+    check(call(LinuxSyscall.Dup3, rw, 0 - 1, 0, 0, 0) == EBADF, "dup3 onto a negative fd is EBADF")
+
+    check(call(LinuxSyscall.Chdir, addr(cstr(0, "/")), 0, 0, 0, 0) == 0, "chdir to the root")
+    check(call(LinuxSyscall.Openat, 0x1_FFFF_FF9C, addr(cstr(0, "f")), 0, 0, 0) >= 0,
+          "AT_FDCWD is an int: the cwd")
+    check(call(LinuxSyscall.Lseek, rw, 10, 0, 0, 0) == 10 && call(LinuxSyscall.Lseek, rw, 5, 1, 0, 0) == 15,
+          "SEEK_CUR is 1")
+}
+
+/// The open flags' words, as the server is sent them, the status flags
+/// `fcntl` reads back, and the flags that do nothing.
+func open_flag_words() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 10)
+    let _ = fs.add_dir("/d")
+    let path = addr(cstr(0, "/f"))
+
+    let w = call(LinuxSyscall.Openat, AT_FDCWD, path, 1 | 0x200 | 0x400 | 0x800, 0, 0)
+    check(w >= 0 && LAST.a == (1 | 0x200 | 0x400 | 0x800), "O_WRONLY, O_TRUNC, O_APPEND and O_NONBLOCK reach the wire")
+    check(call(LinuxSyscall.Fcntl, w, 3, 0, 0, 0) == (1 | 0x400 | 0x800), "F_GETFL has the access mode and the status flags")
+    let d = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(1, "/d")), 2 | 0x4000 | 0x20_0000, 0, 0)
+    check(LAST.a == (2 | 0x4000 | 0x20_0000), "O_DIRECTORY and O_PATH reach the wire")
+    let _ = d
+    let rw = call(LinuxSyscall.Openat, AT_FDCWD, path, 2 | 0x400, 0, 0)
+    check(call(LinuxSyscall.Fcntl, rw, 4, 0x800, 0, 0) == 0 && call(LinuxSyscall.Fcntl, rw, 3, 0, 0, 0) == (2 | 0x800),
+          "F_SETFL replaces the status flags and keeps the access mode")
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, 0x2_0000, 0, 0) >= 0, "O_LARGEFILE does nothing")
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, 0x100, 0, 0) >= 0, "nor does O_NOCTTY")
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, 0x8000, 0, 0) >= 0, "nor O_NOFOLLOW")
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, 0x1_0000_0000, 0, 0) >= 0, "a flag above the int is not read")
+    check(call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(1, "/d")), 0x4000, 0, 0) >= 0, "O_DIRECTORY of a directory")
+    check(call(LinuxSyscall.Openat, AT_FDCWD, path, 0x4000, 0, 0) == (0 - 20), "of a file is ENOTDIR")
+}

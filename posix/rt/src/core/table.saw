@@ -1,0 +1,317 @@
+//! The fd table's operations: allocating a descriptor, `close`, `dup`,
+//! `dup3`'s and `fcntl`'s, and what the table keeps beside each descriptor (a
+//! directory's path, the working directory's string).
+//!
+//! An fd is an index into the state's table. The entry names the connection
+//! that holds its description (`FdEntry.conn`), and two entries that `dup`
+//! made name the same one, so `dup` costs no call into the kernel and a
+//! connection is released when the last entry that names it is closed.
+//!
+//! # Directory paths
+//!
+//! A directory's absolute path is kept for `fchdir` and for an `openat` of
+//! anything but a plain name. Opened directories keep theirs in a fixed store
+//! of `DIR_SLOTS` blocks of `DIR_PATH_BYTES`, one for each connection, which
+//! `dup` shares and the last `close` frees; a directory whose path does not
+//! fit a block, or one opened with no block free, is not opened.
+
+import procproto.{FD_ROOM}
+import sosposix.cabi.views.{Fd}
+import sosposix.core.errno.{Errno}
+import sosposix.core.ops.{finish}
+import sosposix.core.port.{port}
+import sosposix.core.state.{CLOSED, DIR_PATH_BYTES, DIR_SLOTS, FdEntry, STATE, fd_entry}
+import sosposix.core.work.{CWD_AT, DIR_STORE_AT, work_at}
+
+/// How a description is opened.
+public enum Access {
+    case ReadOnly,
+    case WriteOnly,
+    case ReadWrite,
+}
+
+@synthesize
+extension Access: Equatable {}
+
+/// `open`'s flags, and the status flags of an open description.
+public struct OpenFlags {
+    access: Access,
+    create: Bool,
+    excl: Bool,
+    trunc: Bool,
+    append: Bool,
+    nonblock: Bool,
+    /// The descriptor is closed by an exec or a spawn.
+    cloexec: Bool,
+    /// The path must name a directory.
+    directory: Bool,
+    /// The description is opened to execute, which a spawn needs of an image.
+    exec: Bool,
+}
+
+extension OpenFlags {
+    /// Flags that open for `access` and ask for nothing else.
+    public static func of(access: Access) -> OpenFlags {
+        OpenFlags(access: access, create: false, excl: false, trunc: false, append: false,
+                  nonblock: false, cloexec: false, directory: false, exec: false)
+    }
+}
+
+/// A file's permission bits: the low 12 bits of a mode.
+public struct Mode {
+    bits: UInt32,
+}
+
+/// The bits the wire's `Open` flags and `SetFlags` carry.
+public static W_WRONLY: UInt32 = 1
+public static W_RDWR: UInt32 = 2
+public static W_ACCMODE: UInt32 = 3
+public static W_CREAT: UInt32 = 0x40
+public static W_EXCL: UInt32 = 0x80
+public static W_TRUNC: UInt32 = 0x200
+public static W_APPEND: UInt32 = 0x400
+public static W_NONBLOCK: UInt32 = 0x800
+public static W_DIRECTORY: UInt32 = 0x4000
+public static W_EXEC: UInt32 = 0x20_0000
+
+/// The wire's flag word for `flags`.
+public func wire_flags(flags: &OpenFlags) -> UInt32 {
+    var w: UInt32 = 0
+    match flags.access {
+        case ReadOnly -> {},
+        case WriteOnly -> { w = W_WRONLY },
+        case ReadWrite -> { w = W_RDWR },
+    }
+    if flags.create { w = w | W_CREAT }
+    if flags.excl { w = w | W_EXCL }
+    if flags.trunc { w = w | W_TRUNC }
+    if flags.append { w = w | W_APPEND }
+    if flags.nonblock { w = w | W_NONBLOCK }
+    if flags.directory { w = w | W_DIRECTORY }
+    if flags.exec { w = w | W_EXEC }
+    w
+}
+
+/// The flags a wire word holds: the access mode and the two status flags.
+public func status_of(word: UInt32) -> OpenFlags {
+    var flags = OpenFlags.of(Access.ReadOnly)
+    let access = word & W_ACCMODE
+    if access == W_WRONLY {
+        flags.access = Access.WriteOnly
+    } else if access == W_RDWR {
+        flags.access = Access.ReadWrite
+    }
+    flags.append = (word & W_APPEND) != 0
+    flags.nonblock = (word & W_NONBLOCK) != 0
+    flags
+}
+
+/// `FD_CLOEXEC`'s fcntl and `dup3`'s flag are the decoder's.
+/// The entry of `fd`, or `EBADF` when it is not open.
+public func open_entry(fd: Fd) -> Result<FdEntry, Errno> {
+    let entry = fd_entry(fd.number)
+    if not entry.open {
+        return Errno.EBADF
+    }
+    return entry
+}
+
+/// The lowest closed fd from `from`, or `EMFILE`.
+public func lowest_free(from: Int) unsafe -> Result<Int, Errno> {
+    var n = from
+    if n < 0 {
+        n = 0
+    }
+    while n < FD_ROOM {
+        if not STATE.fds[n].open {
+            return n
+        }
+        n = n + 1
+    }
+    return Errno.EMFILE
+}
+
+/// Whether an open entry holds connection `conn`.
+func holds(conn: Int) unsafe -> Bool {
+    var n = 0
+    while n < FD_ROOM {
+        if STATE.fds[n].open && STATE.fds[n].conn == conn {
+            return true
+        }
+        n = n + 1
+    }
+    false
+}
+
+/// The lowest connection no open entry holds, or `EMFILE`.
+public func free_conn() -> Result<Int, Errno> {
+    var c = 0
+    while c < FD_ROOM {
+        if not holds(c) {
+            return c
+        }
+        c = c + 1
+    }
+    return Errno.EMFILE
+}
+
+/// Set up the state kept for a connection that is just opened, with `flags`.
+public func fresh_conn(conn: Int, flags: UInt32) unsafe {
+    STATE.conn_flags[conn] = flags
+    STATE.dir_cookie[conn] = 0
+    STATE.dir_pos[conn] = 0
+    STATE.path_slot[conn] = -1
+}
+
+/// Keep the `len` bytes at `at` as the path of directory connection `conn`,
+/// NUL-terminated, and answer where they are kept.
+public func keep_dir_path(conn: Int, at: UInt, len: Int) unsafe -> Result<UInt, Errno> {
+    if len + 1 > DIR_PATH_BYTES {
+        return Errno.ENAMETOOLONG
+    }
+    var slot = 0
+    while slot < DIR_SLOTS && STATE.path_used[slot] {
+        slot = slot + 1
+    }
+    if slot == DIR_SLOTS {
+        return Errno.EMFILE
+    }
+    STATE.path_used[slot] = true
+    STATE.path_slot[conn] = slot
+    let to = work_at(DIR_STORE_AT + slot * DIR_PATH_BYTES)
+    let dst = to as UnsafePointer<UInt8>
+    let src = at as UnsafePointer<UInt8>
+    var i = 0
+    while i < len {
+        dst[i] = src[i]
+        i = i + 1
+    }
+    dst[len] = 0
+    return to
+}
+
+/// Take back connection `conn` when no entry holds it: its inlet is released
+/// and the block of its directory path is free again.
+public func drop_conn(conn: Int) unsafe {
+    if holds(conn) {
+        return
+    }
+    port().close(conn)
+    let slot = STATE.path_slot[conn]
+    if slot >= 0 {
+        STATE.path_used[slot] = false
+        STATE.path_slot[conn] = -1
+    }
+}
+
+/// Make the working directory the `len` bytes at `at`, a canonical absolute
+/// path no longer than the store.
+public func set_cwd(at: UInt, len: Int) unsafe {
+    // The working directory is kept where the store has room for it, and a
+    // path of the spawn record is on the stack.
+    let dst = work_at(CWD_AT) as UnsafePointer<UInt8>
+    let src = at as UnsafePointer<UInt8>
+    var i = 0
+    while i < len {
+        dst[i] = src[i]
+        i = i + 1
+    }
+    dst[len] = 0
+    STATE.cwd_at = (dst as UInt)
+    STATE.cwd_len = len
+}
+
+/// Close `fd`: the entry is free at once, and the description's connection is
+/// released when no other entry holds it.
+public func close(fd: Fd) -> Result<Void, Errno> {
+    finish(close_checked(fd))
+}
+
+func close_checked(fd: Fd) unsafe -> Result<Void, Errno> {
+    let entry = try open_entry(fd)
+    STATE.fds[fd.number] = CLOSED
+    drop_conn(entry.conn)
+    return
+}
+
+/// Make `fd` open the same description as `entry` does.
+func share(to: Int, entry: FdEntry, cloexec: Bool) unsafe {
+    var copy = entry
+    copy.cloexec = cloexec
+    STATE.fds[to] = copy
+}
+
+/// A new fd, the lowest not below `min`, for the description `fd` holds. It
+/// shares the offset and the status flags and is close-on-exec when `cloexec`.
+public func dup_from(fd: Fd, min: Int, cloexec: Bool) -> Result<Int, Errno> {
+    finish(dup_checked(fd, min, cloexec))
+}
+
+func dup_checked(fd: Fd, min: Int, cloexec: Bool) -> Result<Int, Errno> {
+    let entry = try open_entry(fd)
+    if min < 0 || min >= FD_ROOM {
+        return Errno.EINVAL
+    }
+    let to = try lowest_free(min)
+    share(to, entry, cloexec)
+    return to
+}
+
+/// `dup_from` of the lowest fd.
+public func dup(fd: Fd) -> Result<Int, Errno> {
+    dup_from(fd, 0, false)
+}
+
+/// Make fd `to` the same description as `fd`, closing what `to` held. `to`
+/// equal to `fd` is `EINVAL`, and one outside the table `EBADF`.
+public func dup_to(fd: Fd, to: Int, cloexec: Bool) -> Result<Int, Errno> {
+    finish(dup_to_checked(fd, to, cloexec))
+}
+
+func dup_to_checked(fd: Fd, to: Int, cloexec: Bool) unsafe -> Result<Int, Errno> {
+    let entry = try open_entry(fd)
+    if to == fd.number {
+        return Errno.EINVAL
+    }
+    if to < 0 || to >= FD_ROOM {
+        return Errno.EBADF
+    }
+    let old = STATE.fds[to]
+    share(to, entry, cloexec)
+    if old.open {
+        drop_conn(old.conn)
+    }
+    return to
+}
+
+/// Whether `fd` is closed by an exec or a spawn.
+public func fd_cloexec(fd: Fd) -> Result<Bool, Errno> {
+    finish(cloexec_of(fd))
+}
+
+func cloexec_of(fd: Fd) -> Result<Bool, Errno> {
+    let entry = try open_entry(fd)
+    return entry.cloexec
+}
+
+/// Set whether `fd` is closed by an exec or a spawn. Only this descriptor's
+/// own entry changes.
+public func set_fd_cloexec(fd: Fd, cloexec: Bool) -> Result<Void, Errno> {
+    finish(set_cloexec_checked(fd, cloexec))
+}
+
+func set_cloexec_checked(fd: Fd, cloexec: Bool) unsafe -> Result<Void, Errno> {
+    let _ = try open_entry(fd)
+    STATE.fds[fd.number].cloexec = cloexec
+    return
+}
+
+/// The access mode and status flags of the description `fd` holds.
+public func status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
+    finish(status_checked(fd))
+}
+
+func status_checked(fd: Fd) unsafe -> Result<OpenFlags, Errno> {
+    let entry = try open_entry(fd)
+    return status_of(STATE.conn_flags[entry.conn])
+}

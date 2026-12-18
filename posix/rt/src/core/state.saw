@@ -29,11 +29,16 @@ public struct FdEntry {
     /// and 0 for every other kind.
     path_at: UInt,
     path_len: Int,
+    /// The connection the entry's description is held by: an index into the
+    /// kernel side's inlets. Entries that `dup` made share one, so the
+    /// connection is released when no open entry names it. -1 on a closed
+    /// entry.
+    conn: Int,
 }
 
 /// A closed entry.
 public static CLOSED: FdEntry = FdEntry(open: false, kind: 0, cloexec: false,
-                                        path_at: 0, path_len: 0)
+                                        path_at: 0, path_len: 0, conn: -1)
 
 extension FdEntry {
     /// The entry's kind, none when it is closed.
@@ -67,21 +72,45 @@ public struct State {
     /// Whether the process was made by an exec.
     exec: Bool,
     fds: [FdEntry; FD_ROOM],
+    /// What the core keeps of each connection, by its index: the access mode
+    /// and status flags the description was opened with (as the wire has
+    /// them), a directory's read position (the cookie of its next `Readdir`
+    /// and the count of entries answered so far), and the slot of the path
+    /// store that holds a directory's path, -1 for none.
+    conn_flags: [UInt32; FD_ROOM],
+    dir_cookie: [UInt64; FD_ROOM],
+    dir_pos: [UInt64; FD_ROOM],
+    path_slot: [Int; FD_ROOM],
+    /// Which blocks of the path store are taken.
+    path_used: [Bool; DIR_SLOTS],
 }
+
+/// How many directories can be open at once, and the longest path one keeps,
+/// the NUL included: the path store's blocks.
+public static DIR_SLOTS: Int = 16
+public static DIR_PATH_BYTES: Int = 1024
+
+/// The flags of a connection nothing is known of (one a spawn inherited):
+/// read and write.
+public static FLAGS_INHERITED: UInt32 = 2
 
 /// A state with nothing in it: no process, no fds.
 public func empty_state() -> State {
     State(pid: 0, ppid: 0, pgid: 0, sid: 0, umask: 0, clock_offset: 0,
           cwd_at: 0, cwd_len: 0, blocked: 0, ignored: 0, pending: 0,
           timer_left: 0, timer_interval: 0, exec: false,
-          fds: [CLOSED; FD_ROOM])
+          fds: [CLOSED; FD_ROOM], conn_flags: [FLAGS_INHERITED; FD_ROOM],
+          dir_cookie: [0; FD_ROOM], dir_pos: [0; FD_ROOM], path_slot: [-1; FD_ROOM],
+          path_used: [false; DIR_SLOTS])
 }
 
 /// The process's state.
 public(package) unsafe static var STATE: State = State(
     pid: 0, ppid: 0, pgid: 0, sid: 0, umask: 0, clock_offset: 0, cwd_at: 0,
     cwd_len: 0, blocked: 0, ignored: 0, pending: 0, timer_left: 0,
-    timer_interval: 0, exec: false, fds: [CLOSED; FD_ROOM])
+    timer_interval: 0, exec: false, fds: [CLOSED; FD_ROOM],
+    conn_flags: [FLAGS_INHERITED; FD_ROOM], dir_cookie: [0; FD_ROOM], dir_pos: [0; FD_ROOM],
+    path_slot: [-1; FD_ROOM], path_used: [false; DIR_SLOTS])
 
 /// The process's pid, the one the spawn record gave it.
 public func pid() unsafe -> Int {

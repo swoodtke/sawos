@@ -218,22 +218,28 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # dependency: core/ (the process's POSIX state, the
                    # start-up that builds it from a spawn record, `finish`,
                    # `exit`, `write` over the one `nsproto` client every
-                   # fd's writes go through, and the answers that are fixed or
-                   # come from the record, the pool and the clock), cabi/ (the
-                   # C convention's errors and its views of C memory), linux/
-                   # (the generated table of Linux system call numbers, the
-                   # layouts of the Linux structs as tables of fields and the
-                   # header they are written out as, the decoder
-                   # `__sos_syscall`) and the C that goes with each
+                   # fd's writes go through, the fd table's operations (table),
+                   # the client's paths made absolute and its calls (ns), the
+                   # file operations (files) and the name operations and the
+                   # working directory (names), and the answers that are fixed
+                   # or come from the record, the pool and the clock), cabi/
+                   # (the C convention's errors and its views of C memory),
+                   # linux/ (the generated table of Linux system call
+                   # numbers, the layouts of the Linux structs as tables of
+                   # fields and the header they are written out as, the
+                   # decoder `__sos_syscall`) and the C that goes with each
                    # (glue/, linux/start.c); posix.ld is the link script of a
                    # POSIX image), port/ (`posixport`, the core on the kernel:
                    # `_start`, which makes the process's stack from the spawn
                    # record, and the core's calls into the kernel) and tests/
                    # (C programs of its cases: musl-smoke, binary128 with the
                    # vectors `tools/binary128_vectors.py` writes, start,
-                   # hello, answers; layouts.c, the layout check's C;
-                   # core/, a Saw program under musl's start-up that
-                   # calls the core's operations directly; spawner/, the test
+                   # hello, answers, files (the files through musl, run
+                   # by `procd`); layouts.c, the layout check's C;
+                   # core/, corefiles/ and ipccosts/, Saw programs under
+                   # musl's start-up that call the core's operations directly
+                   # (the last reads its own trap count around each);
+                   # spawner/, the test
                    # root that launches one POSIX program with a spawn record,
                    # its arguments and fds the build input `spawnconfig`, and
                    # prints what the program writes to fds 1 and 2; and
@@ -248,7 +254,10 @@ formats templates/product/ # the product template `tools/product.py new` copies:
 a
                    # product's tools/sawos.py, a process package and an image
                    # (its README says how a product builds)
-tests/             # kernel entries, test packages, hand-assembled payloads;
+tests/             # kernel entries, test packages, hand-assembled payloads
+                   # (posix-run/ and posix-driver/ run a POSIX program of an
+                   # image's archive through `procd` and print its lines and
+                   # its status word, for the `posix_files` family);
                    # images/ holds hand-written image descriptions (TOML,
                    # docs/formats.md); product/ the gate's
                    # product fixture; xtensa-esp32/probe/ the plain ESP32's

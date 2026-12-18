@@ -1,0 +1,267 @@
+//! The core's name operations (`make_dir_at`, `unlink_at`, `rename_at`,
+//! `link_at`, `access_at`, `chmod_at`, `times_at`, `chown_at`, `statfs_at`)
+//! and the working directory's (`chdir`, `chdir_fd`, `cwd`, `umask`).
+//!
+//! Each takes its paths from a `Dir`, makes them absolute and sends the one
+//! path op to the namespace server. A server's refusal is the answer as it
+//! gives it: `EXDEV` for a `Rename` or `Link` across mounts, `EROFS` for the
+//! archive.
+
+import nsproto.{FileKind, Reply, Request}
+import sosposix.cabi.views.{CBytesMut, Fd, Path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.files.{PERM_BITS, made_mode, stat_at_checked}
+import sosposix.core.info.{TimeSpec}
+import sosposix.core.ns.{Dir, built_at, path2_op, path_op, resolve}
+import sosposix.core.ops.{finish}
+import sosposix.core.state.{STATE}
+import sosposix.core.table.{Mode, open_entry, set_cwd}
+import procproto.{FdKind}
+
+/// A time of a `times_at` that stands for the clock's reading, and one that
+/// leaves the time as it is, as a `TimeSpec`'s nanoseconds.
+public static UTIME_NOW: Int64 = 0x3FFF_FFFF
+public static UTIME_OMIT: Int64 = 0x3FFF_FFFE
+
+/// `unlink`'s flag that removes a directory, as the wire has it.
+static W_REMOVEDIR: UInt32 = 0x200
+
+/// What `statfs` answers.
+public struct FsStat {
+    block_size: UInt64,
+    blocks: UInt64,
+    blocks_free: UInt64,
+    files: UInt64,
+    files_free: UInt64,
+}
+
+/// Make the directory `path`, with `mode` less the umask.
+public func make_dir_at(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+    finish(make_dir_checked(dir, path, mode))
+}
+
+func make_dir_checked(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+    let len = try resolve(dir, path, 0)
+    let _ = try path_op(&Request.mkdir(made_mode(mode)), len)
+    return
+}
+
+/// Remove the name `path`, or the empty directory it names when `directory`.
+public func unlink_at(dir: Dir, path: Path, directory: Bool) -> Result<Void, Errno> {
+    finish(unlink_checked(dir, path, directory))
+}
+
+func unlink_checked(dir: Dir, path: Path, directory: Bool) -> Result<Void, Errno> {
+    let len = try resolve(dir, path, 0)
+    var flags: UInt32 = 0
+    if directory {
+        flags = W_REMOVEDIR
+    }
+    let _ = try path_op(&Request.unlink(flags), len)
+    return
+}
+
+/// Rename `old`, taken from `old_dir`, to `new`, taken from `new_dir`.
+public func rename_at(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<Void, Errno> {
+    finish(rename_checked(old_dir, old, new_dir, new))
+}
+
+func rename_checked(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<Void, Errno> {
+    let old_len = try resolve(old_dir, old, 0)
+    let new_len = try resolve(new_dir, new, 1)
+    let _ = try path2_op(&Request.rename(), old_len, new_len)
+    return
+}
+
+/// Make `new`, taken from `new_dir`, another name of the file `old` names.
+public func link_at(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<Void, Errno> {
+    finish(link_checked(old_dir, old, new_dir, new))
+}
+
+func link_checked(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<Void, Errno> {
+    let old_len = try resolve(old_dir, old, 0)
+    let new_len = try resolve(new_dir, new, 1)
+    let _ = try path2_op(&Request.link(), old_len, new_len)
+    return
+}
+
+/// Whether the file `path` names exists and may be accessed as `mode` says,
+/// its bits read 4, write 2 and execute 1 (0 for existence alone).
+public func access_at(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+    finish(access_checked(dir, path, mode))
+}
+
+func access_checked(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+    if (mode.bits & ~7) != 0 {
+        return Errno.EINVAL
+    }
+    let len = try resolve(dir, path, 0)
+    let _ = try path_op(&Request.access(mode.bits), len)
+    return
+}
+
+/// Set the permission bits of the file `path` names.
+public func chmod_at(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+    finish(chmod_checked(dir, path, mode))
+}
+
+func chmod_checked(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+    let len = try resolve(dir, path, 0)
+    let _ = try path_op(&Request.chmod(mode.bits & PERM_BITS), len)
+    return
+}
+
+/// Set the permission bits of the file `fd` holds. No description op names
+/// the file's path or changes its mode, so none can be made.
+public func chmod_fd(fd: Fd, _mode: Mode) -> Result<Void, Errno> {
+    finish(chmod_fd_checked(fd))
+}
+
+func chmod_fd_checked(fd: Fd) -> Result<Void, Errno> {
+    let _ = try open_entry(fd)
+    return Errno.ENOTSUP
+}
+
+/// Set the access and modification times of the file `path` names. A time of
+/// `UTIME_NOW` is the clock's, and one of `UTIME_OMIT` is left as it is.
+public func times_at(dir: Dir, path: Path, atime: TimeSpec,
+                     mtime: TimeSpec) -> Result<Void, Errno> {
+    finish(times_checked(dir, path, atime, mtime))
+}
+
+func times_checked(dir: Dir, path: Path, atime: TimeSpec,
+                   mtime: TimeSpec) -> Result<Void, Errno> {
+    let len = try resolve(dir, path, 0)
+    let req = Request.utimens(UInt64.from(truncating: atime.sec), UInt64.from(truncating: atime.nsec),
+                              UInt64.from(truncating: mtime.sec), UInt64.from(truncating: mtime.nsec))
+    let _ = try path_op(&req, len)
+    return
+}
+
+/// Whether giving a file the owner `uid` and the group `gid` (none leaves it)
+/// is a change the process may make: every file's is 0.
+func owner_kept(uid: Int?, gid: Int?) -> Bool {
+    var kept = true
+    if let u = uid {
+        kept = kept && u == 0
+    }
+    if let g = gid {
+        kept = kept && g == 0
+    }
+    kept
+}
+
+/// Give the file `path` names the owner `uid` and group `gid`: every file's is
+/// 0, so only that, or no change, is accepted.
+public func chown_at(dir: Dir, path: Path, uid: Int?, gid: Int?) -> Result<Void, Errno> {
+    finish(chown_checked(dir, path, uid, gid))
+}
+
+func chown_checked(dir: Dir, path: Path, uid: Int?, gid: Int?) -> Result<Void, Errno> {
+    let _ = try stat_at_checked(dir, path, true)
+    if not owner_kept(uid, gid) {
+        return Errno.EPERM
+    }
+    return
+}
+
+/// `chown_at` of the file `fd` holds.
+public func chown_fd(fd: Fd, uid: Int?, gid: Int?) -> Result<Void, Errno> {
+    finish(chown_fd_checked(fd, uid, gid))
+}
+
+func chown_fd_checked(fd: Fd, uid: Int?, gid: Int?) -> Result<Void, Errno> {
+    let _ = try open_entry(fd)
+    if not owner_kept(uid, gid) {
+        return Errno.EPERM
+    }
+    return
+}
+
+/// The counts of the file system holding `path`.
+public func statfs_at(dir: Dir, path: Path) -> Result<FsStat, Errno> {
+    finish(statfs_checked(dir, path))
+}
+
+func statfs_checked(dir: Dir, path: Path) -> Result<FsStat, Errno> {
+    let len = try resolve(dir, path, 0)
+    let reply = try path_op(&Request.statfs(), len)
+    let counts = try Reply.statfs_of(&reply) catch {
+        return Errno.EIO
+    }
+    return FsStat(block_size: counts.block_size, blocks: counts.blocks,
+                  blocks_free: counts.blocks_free, files: counts.files,
+                  files_free: counts.files_free)
+}
+
+/// Make `path` the working directory: it must name a directory.
+public func chdir(path: Path) -> Result<Void, Errno> {
+    finish(chdir_checked(path))
+}
+
+func chdir_checked(path: Path) -> Result<Void, Errno> {
+    let record = try stat_at_checked(Dir.Cwd, path, true)
+    if record.kind != FileKind.Directory {
+        return Errno.ENOTDIR
+    }
+    let len = try resolve(Dir.Cwd, path, 0)
+    set_cwd(built_at(0), len)
+    return
+}
+
+/// The directory `fd` holds becomes the working directory.
+public func chdir_fd(fd: Fd) -> Result<Void, Errno> {
+    finish(chdir_fd_checked(fd))
+}
+
+func chdir_fd_checked(fd: Fd) -> Result<Void, Errno> {
+    let entry = try open_entry(fd)
+    if entry.kind != (FdKind.Directory as UInt8) {
+        return Errno.ENOTDIR
+    }
+    set_cwd(entry.path_at, entry.path_len)
+    return
+}
+
+/// The working directory's path and its NUL, written into `out`: the bytes
+/// written. `ERANGE` when they do not fit.
+public func cwd(out: CBytesMut) -> Result<Int, Errno> {
+    finish(cwd_into(out))
+}
+
+func cwd_into(out: CBytesMut) unsafe -> Result<Int, Errno> {
+    if STATE.cwd_len == 0 {
+        // A process that was never given a directory is at the root.
+        if out.len < 2 {
+            return Errno.ERANGE
+        }
+        let to = out.addr as UnsafePointer<UInt8>
+        to[0] = 0x2F
+        to[1] = 0
+        return 2
+    }
+    let n = STATE.cwd_len
+    if n + 1 > out.len {
+        return Errno.ERANGE
+    }
+    let from = STATE.cwd_at as UnsafePointer<UInt8>
+    let to = out.addr as UnsafePointer<UInt8>
+    var i = 0
+    while i < n {
+        to[i] = from[i]
+        i = i + 1
+    }
+    to[n] = 0
+    return n + 1
+}
+
+/// Set the file creation mask to the permission bits of `mask`: the old one.
+public func umask(mask: Mode) -> Result<UInt32, Errno> {
+    finish(swap_umask(mask))
+}
+
+func swap_umask(mask: Mode) unsafe -> Result<UInt32, Errno> {
+    let old = STATE.umask
+    STATE.umask = mask.bits & 0o777
+    return old
+}

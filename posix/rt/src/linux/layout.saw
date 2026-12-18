@@ -12,8 +12,11 @@
 //! not is a prefix of a larger C member (the kernel's 19 control characters of
 //! musl's 32, a directory entry's name).
 
+import nsproto.{FileKind}
 import sosposix.cabi.views.{CBytesMut}
+import sosposix.core.files.{DirEntry, Stat, record_bytes}
 import sosposix.core.info.{RLimit, SysInfo, TimeSpec, UtsName}
+import sosposix.core.names.{FsStat}
 
 /// Where a field is.
 public struct LinuxField {
@@ -649,4 +652,89 @@ public func write_sysinfo(out: CBytesMut, info: &SysInfo) {
     put(out, SYSINFO.freeram, info.free_ram)
     put(out, SYSINFO.procs, info.procs as UInt64)
     put(out, SYSINFO.mem_unit, 1)
+}
+
+/// The block size `stat` reports.
+static BLOCK_SIZE: UInt64 = 4096
+
+/// The longest name of a file, which `statfs` reports.
+static NAME_LIMIT: UInt64 = 255
+
+/// Write `stat` as a `struct stat`: `out` is `LinuxStat.size` bytes. Every
+/// owner is 0 and the device is none.
+public func write_stat(out: CBytesMut, stat: &Stat) {
+    out.zero()
+    put(out, STAT.ino, stat.ino)
+    put(out, STAT.mode, stat.mode as UInt64)
+    put(out, STAT.nlink, stat.nlink as UInt64)
+    put(out, STAT.fsize, stat.size)
+    put(out, STAT.blksize, BLOCK_SIZE)
+    put(out, STAT.blocks, stat.blocks)
+    put(out, STAT.atim_sec, stat.atime_sec)
+    put(out, STAT.atim_nsec, stat.atime_nsec as UInt64)
+    put(out, STAT.mtim_sec, stat.mtime_sec)
+    put(out, STAT.mtim_nsec, stat.mtime_nsec as UInt64)
+    put(out, STAT.ctim_sec, stat.ctime_sec)
+    put(out, STAT.ctim_nsec, stat.ctime_nsec as UInt64)
+}
+
+/// Write `counts` as a `struct statfs`.
+public func write_statfs(out: CBytesMut, counts: &FsStat) {
+    out.zero()
+    put(out, STATFS.bsize, counts.block_size)
+    put(out, STATFS.blocks, counts.blocks)
+    put(out, STATFS.bfree, counts.blocks_free)
+    put(out, STATFS.bavail, counts.blocks_free)
+    put(out, STATFS.files, counts.files)
+    put(out, STATFS.ffree, counts.files_free)
+    put(out, STATFS.namelen, NAME_LIMIT)
+    put(out, STATFS.frsize, counts.block_size)
+}
+
+/// `d_type`s.
+static DT_FIFO: UInt64 = 1
+static DT_CHR: UInt64 = 2
+static DT_DIR: UInt64 = 4
+static DT_REG: UInt64 = 8
+
+func dtype_of(kind: FileKind) -> UInt64 {
+    match kind {
+        case Regular -> DT_REG,
+        case Directory -> DT_DIR,
+        case CharDevice -> DT_CHR,
+        case Pipe -> DT_FIFO,
+        case Terminal -> DT_CHR,
+    }
+}
+
+/// The bytes the records of `entries` take in a buffer.
+public func dirents_bytes(entries: &Vector<DirEntry>) -> Int {
+    var total = 0
+    var i = 0
+    while i < entries.len() {
+        total = total + record_bytes(DIRENT64.size, entries[i].name.len())
+        i = i + 1
+    }
+    total
+}
+
+/// Write `entries` as `linux_dirent64` records, one after the other, from the
+/// start of `out`, which holds at least `dirents_bytes` bytes: the bytes
+/// written.
+public func write_dirents(out: CBytesMut, entries: &Vector<DirEntry>) -> Int {
+    var at = 0
+    var i = 0
+    while i < entries.len() {
+        let size = record_bytes(DIRENT64.size, entries[i].name.len())
+        let rec = CBytesMut(addr: out.addr + UInt.from(truncating: at), len: size)
+        rec.zero()
+        put(rec, DIRENT64.ino, entries[i].ino)
+        put(rec, DIRENT64.off, entries[i].off)
+        put(rec, DIRENT64.reclen, size as UInt64)
+        put(rec, DIRENT64.dtype, dtype_of(entries[i].kind))
+        rec.store_text(DIRENT64.name.offset, size - DIRENT64.name.offset, &entries[i].name)
+        at = at + size
+        i = i + 1
+    }
+    at
 }

@@ -1,0 +1,79 @@
+//! A client of `procd` that runs the POSIX programs of the image's archive in
+//! turn. A raw client's connection owns no process, so it cannot wait for one:
+//! for each run of its build input it spawns the driver (`tests/posix-driver`)
+//! with the run's argv after the driver's own path, serves the driver's fd 1
+//! and prints each line the driver writes as `SOS posixrun: fd1: LINE`. The
+//! driver spawns the program, forwards the program's lines and says how it
+//! ended.
+//!
+//! Every wait is a call a server answers for something the driver did, or the
+//! death of the driver's last handle to its sink; nothing here reads the
+//! clock.
+
+import sos.{PipeInlet}
+import procdkit
+import sosmain
+import posixruns.{RUNS, args}
+
+static TAG_NS: UInt = 2
+static TAG_PROC: UInt = 3
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+func who() -> String {
+    "posixrun"
+}
+
+func main() unsafe -> Int {
+    var set = sosmain.take_boot_set()
+    guard var ns_rec = set.take(TAG_NS) else {
+        print("SOS posixrun: FAILED: no namespace connection")
+        return EXIT_FAILED
+    }
+    guard let ns = ns_rec.take_inlet() else {
+        print("SOS posixrun: FAILED: no namespace connection")
+        return EXIT_FAILED
+    }
+    guard var proc_rec = set.take(TAG_PROC) else {
+        print("SOS posixrun: FAILED: no process server connection")
+        return EXIT_FAILED
+    }
+    guard let proc = proc_rec.take_inlet() else {
+        print("SOS posixrun: FAILED: no process server connection")
+        return EXIT_FAILED
+    }
+    var run = 0
+    var failed = 0
+    while run < RUNS {
+        if not one(&ns, &proc, run) {
+            failed = failed + 1
+        }
+        run = run + 1
+    }
+    if failed == 0 { EXIT_OK } else { EXIT_FAILED }
+}
+
+/// Run `run`: spawn the driver with its argv and serve its sink until it is
+/// gone.
+func one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
+    var sink = try procdkit.sink_make() catch {
+        print("SOS posixrun: FAILED: the sink is not made")
+        return false
+    }
+    var argv = Vector<String>()
+    try! argv.push("/bin/posixdriver")
+    let program = args(run)
+    var i = 0
+    while i < program.len() {
+        try! argv.push(program[i])
+        i = i + 1
+    }
+    let (errno, _) = procdkit.spawn(&ns, &proc, &argv, 0, 0, sink.inlet.take())
+    if errno != 0 {
+        print("SOS posixrun: FAILED: the spawn of the driver is {}", errno)
+        return false
+    }
+    let _ = procdkit.serve_sink(&sink.waiter, who(), "")
+    true
+}

@@ -31,14 +31,14 @@
 //! runtime to allocate the table they are kept in.
 
 import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, QuotaKind, SosStatus, BootSet, BootHandleKind,
-            PipeInlet, PipeOutlet, PipeHandles, PipeAreas, HandleInfo, HandleKind, SystemRight,
+            PipeInlet, PipeOutlet, PipeHandles, PipeAreas, PipeMsg, HandleInfo, HandleKind, SystemRight,
             ProcessRight,
             BOOT_SET_STORAGE_WORDS, sos_handle_info}
 import sos.rt.{ThreadBlock, enter_thread_block}
 import bootplan.{RESERVED_TAG_FIRST}
 import procproto.{FD_ROOM, TAG_FD, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD,
                   TAG_SIGNALS, fd_tag}
-import sosposix.core.io.{IoCall, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED}
+import sosposix.core.io.{IoCall, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED, NAMESPACE}
 import sosposix.core.port.{Port, install}
 import sosposix.core.start.{Boot, BootKind, Layout, StartError, adopt, check_system, check_tags,
                             describe, measure,
@@ -191,14 +191,23 @@ extension Kept {
         }
     }
 
-    /// The call `c` describes, made on fd `fd`'s inlet: its body and lends
-    /// sent, the reply copied back. A plain call, which returns only when the
-    /// exchange has ended, so the lends are the caller's again.
-    func call_fd(&self, fd: Int, c: UnsafePointer<IoCall>) unsafe -> Int {
-        if fd < 0 || fd >= self.inlets.len() {
+    /// The call `c` describes, made on connection `conn`'s inlet (the
+    /// namespace server's for `NAMESPACE`): its body and lends sent, the reply
+    /// copied back. A plain call, which returns only when the exchange has
+    /// ended, so the lends are the caller's again. When the call asks to adopt
+    /// the inlet its reply carries, an `Ok` reply's inlet is kept as the
+    /// connection `adopt`, and an `Ok` reply with none is a failure.
+    func call_conn(&var self, conn: Int, c: UnsafePointer<IoCall>) unsafe -> Int {
+        if conn != NAMESPACE && (conn < 0 || conn >= self.inlets.len()) {
             return CALL_FAILED
         }
-        if self.inlets[fd] == None {
+        if conn == NAMESPACE && self.namespace == None {
+            return CALL_FAILED
+        }
+        if conn != NAMESPACE && self.inlets[conn] == None {
+            return CALL_FAILED
+        }
+        if c[0].adopt >= self.inlets.len() {
             return CALL_FAILED
         }
         var areas = PipeAreas.none()
@@ -215,14 +224,40 @@ extension Kept {
             at = at + 1
         }
         var handles = PipeHandles.none()
-        let sent = self.inlets[fd]!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
+        var sent: Result<PipeMsg, SosStatus> = SosStatus.Unknown
+        if conn == NAMESPACE {
+            sent = self.namespace!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
+        } else {
+            sent = self.inlets[conn]!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
+        }
         match sent {
-            case Ok(msg) -> {
+            case Ok(delivered) -> {
+                var msg = move delivered
                 c[0].reply = msg.bytes
                 c[0].reply_len = msg.len
+                if c[0].adopt >= 0 && msg.bytes[0] == 0 {
+                    var carried: PipeInlet? = None
+                    if let h = msg.handles[0].take() {
+                        match h {
+                            case Inlet(i) -> { carried = move i },
+                            case _ -> {},
+                        }
+                    }
+                    if carried == None {
+                        return CALL_FAILED
+                    }
+                    self.inlets[c[0].adopt] = move carried
+                }
                 CALL_OK
             },
             case Err(status) -> if status == SosStatus.PeerClosed { CALL_PEER_CLOSED } else { CALL_FAILED },
+        }
+    }
+
+    /// Release connection `conn`'s inlet.
+    func release_conn(&var self, conn: Int) {
+        if conn >= 0 && conn < self.inlets.len() {
+            self.inlets[conn] = None
         }
     }
 
@@ -432,8 +467,8 @@ func start(boot: UInt, kept: &var Kept, layout: &var Layout) unsafe {
     try record_map.unmap() catch {
         panic("sosposix: start-up: the spawn record cannot be unmapped: {}", error)
     }
-    install(Port(exit: port_exit, random: port_random, call: port_call, now: port_now,
-                 pool_total: port_pool, chunk_new: port_chunk_new,
+    install(Port(exit: port_exit, random: port_random, call: port_call, close: port_close,
+                 now: port_now, pool_total: port_pool, chunk_new: port_chunk_new,
                  chunk_free: port_chunk_free))
 }
 
@@ -515,10 +550,16 @@ func port_random(at: UInt, len: UInt) unsafe sync -> Int {
     failed
 }
 
-/// The core's `call`: the call at `call`, on fd `fd`'s inlet.
-func port_call(fd: Int, call: UInt) unsafe sync -> Int {
+/// The core's `call`: the call at `call`, on connection `conn`'s inlet.
+func port_call(conn: Int, call: UInt) unsafe sync -> Int {
     let kept = view().at as UnsafePointer<Kept>
-    kept[0].call_fd(fd, call as UnsafePointer<IoCall>)
+    kept[0].call_conn(conn, call as UnsafePointer<IoCall>)
+}
+
+/// The core's `close`: release connection `conn`'s inlet.
+func port_close(conn: Int) unsafe sync {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].release_conn(conn)
 }
 
 /// The core's `now`: the monotonic clock in nanoseconds (`ClockOp.Now`).
@@ -593,5 +634,17 @@ public func handles_held() -> Int {
             panic("sosposix: the handle quota cannot be read: {}", error)
         }
         return row.used as Int
+    }
+}
+
+/// The syscalls this process has taken so far, its own trap count
+/// (`ProcessOp.Stats`), which a measurement reads before and after a window and
+/// subtracts. -1 when the process may not read its own counters.
+public func traps() -> Int {
+    borrow let process = view().process_ref() {
+        match process.stats() {
+            case Ok(s) -> return Int.from(truncating: s.syscalls),
+            case Err(_) -> return -1,
+        }
     }
 }

@@ -1,26 +1,40 @@
 //! The Linux front end's decoder: musl's one entry into the backend.
 
-import sosposix.cabi.views.{bytes, bytes_mut, fd, iovecs, path}
+import nsproto.{FileKind}
+import sosposix.cabi.views.{CBytes, bytes, bytes_mut, fd, iovecs, path}
 import sosposix.core.errno.{Errno}
+import sosposix.core.files.{Stat, open_at, read, read_at, read_dir, seek, set_status_flags,
+                            stat_at, stat_fd, write_at}
 import sosposix.core.info.{ClockId, RLimit, TimeSpec, clock_get, clock_set, cpu_count, getegid,
                            geteuid, getgid, getppid, getpid, getuid, rlimit, set_rlimit,
                            setregid, setreuid, sysinfo, uname}
 import sosposix.core.io.{write, write_vec}
 import sosposix.core.memory.{map_anonymous, program_break, protect, unmap}
+import sosposix.core.names.{UTIME_NOW, access_at, chdir, chdir_fd, chmod_at, chmod_fd, chown_at,
+                           chown_fd, cwd, link_at, make_dir_at, rename_at, statfs_at, times_at,
+                           umask, unlink_at}
+import sosposix.core.ns.{Dir}
 import sosposix.core.ops.{exit, thread_id, random_fill}
 import sosposix.core.start.{AUX_BYTES}
-import sosposix.linux.layout.{RLIMIT, SYSINFO, TIMESPEC, TIMEVAL, UTSNAME, write_rlimit,
-                              write_sysinfo, write_timespec, write_timeval, write_utsname}
-import sosposix.linux.numbers.{FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
+import sosposix.core.table.{close, dup, dup_from, dup_to, fd_cloexec, set_fd_cloexec, status_flags}
+import sosposix.linux.layout.{DIRENT64, RLIMIT, STAT, STATFS, SYSINFO, TIMESPEC, TIMEVAL, UTSNAME,
+                              dirents_bytes, write_dirents, write_rlimit, write_stat,
+                              write_statfs, write_sysinfo, write_timespec, write_timeval,
+                              write_utsname}
+import sosposix.linux.numbers.{AT_EACCESS, AT_NO_AUTOMOUNT, AT_SYMLINK_FOLLOW, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_NOOPS, O_PATH, O_TRUNC, only, AT_EMPTY_PATH, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, F_DUPFD,
+                               F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
+                               FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
                                FUTEX_WAKE_BITSET, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
-                               MAP_SHARING_MASK, clock_of, id_of, protection_of, resource_of}
+                               MAP_SHARING_MASK, O_CLOEXEC, clock_of, dir_of, id_of, mode_of,
+                               open_flags_of, owner_of, protection_of, resource_of,
+                               status_flags_of, status_word, whence_of}
 import sosposix.linux.ret.{ret, ret_void, ret_errno}
 import sosposix.linux.syscall.{LinuxSyscall}
 
 /// The system calls the decoder has an arm for. The decoder's test calls each
 /// and holds every other number to `-ENOSYS`, so an arm that is added to the
 /// match and not to this list is red.
-public static ARMS: [LinuxSyscall; 45] = [LinuxSyscall.SetTidAddress,
+public static ARMS: [LinuxSyscall; 75] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Exit,
                                           LinuxSyscall.ExitGroup,
                                           LinuxSyscall.Write,
@@ -64,7 +78,37 @@ public static ARMS: [LinuxSyscall; 45] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Mmap,
                                           LinuxSyscall.Munmap,
                                           LinuxSyscall.Mprotect,
-                                          LinuxSyscall.Mremap]
+                                          LinuxSyscall.Mremap,
+                                          LinuxSyscall.Close,
+                                          LinuxSyscall.Dup,
+                                          LinuxSyscall.Dup3,
+                                          LinuxSyscall.Fcntl,
+                                          LinuxSyscall.Openat,
+                                          LinuxSyscall.Read,
+                                          LinuxSyscall.Pread64,
+                                          LinuxSyscall.Pwrite64,
+                                          LinuxSyscall.Lseek,
+                                          LinuxSyscall.Fstat,
+                                          LinuxSyscall.Newfstatat,
+                                          LinuxSyscall.Getdents64,
+                                          LinuxSyscall.Mkdirat,
+                                          LinuxSyscall.Unlinkat,
+                                          LinuxSyscall.Linkat,
+                                          LinuxSyscall.Renameat,
+                                          LinuxSyscall.Renameat2,
+                                          LinuxSyscall.Faccessat,
+                                          LinuxSyscall.Faccessat2,
+                                          LinuxSyscall.Fchmod,
+                                          LinuxSyscall.Fchmodat,
+                                          LinuxSyscall.Fchmodat2,
+                                          LinuxSyscall.Fchown,
+                                          LinuxSyscall.Fchownat,
+                                          LinuxSyscall.Utimensat,
+                                          LinuxSyscall.Chdir,
+                                          LinuxSyscall.Fchdir,
+                                          LinuxSyscall.Getcwd,
+                                          LinuxSyscall.Umask,
+                                          LinuxSyscall.Statfs]
 
 /// musl's one entry into the backend: a Linux system call by its number, with
 /// its six argument words. It converts the words, calls one core operation and
@@ -156,6 +200,103 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
         },
         // A map cannot move: nothing is ever found to grow into.
         case Mremap -> ret_errno(Errno.ENOMEM),
+        case Close -> ret_void(close(fd(a))),
+        case Dup -> ret(dup(fd(a))),
+        case Dup3 -> dup3(a, b, c),
+        case Fcntl -> fcntl(a, b, c),
+        case Openat -> openat(a, b, c, d),
+        case Read -> {
+            let buf = try bytes_mut(b, c) catch { return ret_errno(error) }
+            ret(read(fd(a), buf))
+        },
+        case Pread64 -> {
+            let buf = try bytes_mut(b, c) catch { return ret_errno(error) }
+            ret(read_at(fd(a), buf, d))
+        },
+        case Pwrite64 -> {
+            let data = try bytes(b, c) catch { return ret_errno(error) }
+            ret(write_at(fd(a), data, d))
+        },
+        case Lseek -> {
+            guard let whence = whence_of(c) else { return ret_errno(Errno.EINVAL) }
+            ret(seek(fd(a), b, whence))
+        },
+        case Fstat -> {
+            let out = try bytes_mut(b, STAT.size) catch { return ret_errno(error) }
+            let record = try stat_fd(fd(a)) catch { return ret_errno(error) }
+            write_stat(out, &record)
+            0
+        },
+        case Newfstatat -> newfstatat(a, b, c, d),
+        case Getdents64 -> getdents(a, b, c),
+        case Mkdirat -> {
+            let p = try path(b) catch { return ret_errno(error) }
+            ret_void(make_dir_at(dir_of(a), p, mode_of(c)))
+        },
+        case Unlinkat -> {
+            let p = try path(b) catch { return ret_errno(error) }
+            if (c & ~AT_REMOVEDIR) != 0 { return ret_errno(Errno.EINVAL) }
+            ret_void(unlink_at(dir_of(a), p, (c & AT_REMOVEDIR) != 0))
+        },
+        case Linkat -> {
+            let old = try path(b) catch { return ret_errno(error) }
+            let new = try path(d) catch { return ret_errno(error) }
+            if not only(e, AT_SYMLINK_FOLLOW) { return ret_errno(Errno.EINVAL) }
+            ret_void(link_at(dir_of(a), old, dir_of(c), new))
+        },
+        case Renameat -> renameat(a, b, c, d),
+        case Renameat2 -> {
+            if e != 0 { return ret_errno(Errno.EINVAL) }
+            renameat(a, b, c, d)
+        },
+        case Faccessat -> {
+            let p = try path(b) catch { return ret_errno(error) }
+            ret_void(access_at(dir_of(a), p, mode_of(c)))
+        },
+        case Faccessat2 -> {
+            let p = try path(b) catch { return ret_errno(error) }
+            if not only(d, AT_EACCESS | AT_SYMLINK_NOFOLLOW) { return ret_errno(Errno.EINVAL) }
+            ret_void(access_at(dir_of(a), p, mode_of(c)))
+        },
+        case Fchmod -> ret_void(chmod_fd(fd(a), mode_of(b))),
+        case Fchmodat -> {
+            let p = try path(b) catch { return ret_errno(error) }
+            ret_void(chmod_at(dir_of(a), p, mode_of(c)))
+        },
+        case Fchmodat2 -> {
+            let p = try path(b) catch { return ret_errno(error) }
+            if not only(d, AT_SYMLINK_NOFOLLOW) { return ret_errno(Errno.EINVAL) }
+            ret_void(chmod_at(dir_of(a), p, mode_of(c)))
+        },
+        case Fchown -> ret_void(chown_fd(fd(a), owner_of(b), owner_of(c))),
+        case Fchownat -> {
+            let p = try path(b) catch { return ret_errno(error) }
+            if not only(e, AT_SYMLINK_NOFOLLOW) { return ret_errno(Errno.EINVAL) }
+            ret_void(chown_at(dir_of(a), p, owner_of(c), owner_of(d)))
+        },
+        case Utimensat -> utimensat(a, b, c, d),
+        case Chdir -> {
+            let p = try path(a) catch { return ret_errno(error) }
+            ret_void(chdir(p))
+        },
+        case Fchdir -> ret_void(chdir_fd(fd(a))),
+        case Getcwd -> {
+            let out = try bytes_mut(a, b) catch { return ret_errno(error) }
+            ret(cwd(out))
+        },
+        case Umask -> {
+            match umask(mode_of(a)) {
+                case Ok(old) -> old as Int,
+                case Err(errno) -> ret_errno(errno),
+            }
+        },
+        case Statfs -> {
+            let p = try path(a) catch { return ret_errno(error) }
+            let out = try bytes_mut(b, STATFS.size) catch { return ret_errno(error) }
+            let counts = try statfs_at(Dir.Cwd, p) catch { return ret_errno(error) }
+            write_statfs(out, &counts)
+            0
+        },
         case _ -> ret_errno(Errno.ENOSYS),
     }
 }
@@ -288,4 +429,123 @@ public func sosposix_random(at: UInt, len: UInt) -> Int {
 @export("sosposix_aux_bytes")
 public func sosposix_aux_bytes() -> Int {
     AUX_BYTES
+}
+
+/// `dup3(old, new, flags)`: `O_CLOEXEC` is the one flag.
+func dup3(old: Int, new: Int, flags: Int) -> Int {
+    if (flags & ~O_CLOEXEC) != 0 {
+        return ret_errno(Errno.EINVAL)
+    }
+    ret(dup_to(fd(old), fd(new).number, (flags & O_CLOEXEC) != 0))
+}
+
+/// `fcntl(fd, cmd, arg)` of the commands the table has.
+func fcntl(handle: Int, cmd: Int, arg: Int) -> Int {
+    let number = Int32.from(truncating: cmd) as Int
+    let low = fd(arg).number
+    if number == F_DUPFD {
+        return ret(dup_from(fd(handle), low, false))
+    }
+    if number == F_DUPFD_CLOEXEC {
+        return ret(dup_from(fd(handle), low, true))
+    }
+    if number == F_GETFD {
+        match fd_cloexec(fd(handle)) {
+            case Ok(on) -> return if on { FD_CLOEXEC } else { 0 },
+            case Err(errno) -> return ret_errno(errno),
+        }
+    }
+    if number == F_SETFD {
+        return ret_void(set_fd_cloexec(fd(handle), (low & FD_CLOEXEC) != 0))
+    }
+    if number == F_GETFL {
+        match status_flags(fd(handle)) {
+            case Ok(flags) -> return status_word(&flags),
+            case Err(errno) -> return ret_errno(errno),
+        }
+    }
+    if number == F_SETFL {
+        return ret_void(set_status_flags(fd(handle), status_flags_of(arg)))
+    }
+    ret_errno(Errno.EINVAL)
+}
+
+/// `openat(dirfd, path, flags, mode)`.
+func openat(dirfd: Int, path_at: Int, flags_word: Int, mode_word: Int) -> Int {
+    let p = try path(path_at) catch { return ret_errno(error) }
+    // The honoured flags are in `open_flags_of`; `O_NOOPS` are accepted and
+    // do nothing.
+    if not only(flags_word, O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK
+                            | O_DIRECTORY | O_CLOEXEC | O_PATH | O_NOOPS) {
+        return ret_errno(Errno.EINVAL)
+    }
+    guard let flags = open_flags_of(flags_word) else { return ret_errno(Errno.EINVAL) }
+    ret(open_at(dir_of(dirfd), p, flags, mode_of(mode_word)))
+}
+
+/// `newfstatat(dirfd, path, buf, flags)`: with `AT_EMPTY_PATH` and an empty
+/// path the descriptor's own file.
+func newfstatat(dirfd: Int, path_at: Int, out_at: Int, flags: Int) -> Int {
+    let p = try path(path_at) catch { return ret_errno(error) }
+    let out = try bytes_mut(out_at, STAT.size) catch { return ret_errno(error) }
+    // `AT_SYMLINK_NOFOLLOW` is honoured as an lstat, `AT_EMPTY_PATH` as an
+    // fstat, and `AT_NO_AUTOMOUNT` is a no-op.
+    if not only(flags, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT) {
+        return ret_errno(Errno.EINVAL)
+    }
+    var record: Stat = Stat(kind: FileKind.Regular, mode: 0, nlink: 0, ino: 0, size: 0,
+                            blocks: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0,
+                            ctime_sec: 0, ctime_nsec: 0)
+    if p.len == 0 && (flags & AT_EMPTY_PATH) != 0 {
+        record = try stat_fd(fd(dirfd)) catch { return ret_errno(error) }
+    } else {
+        record = try stat_at(dir_of(dirfd), p, (flags & AT_SYMLINK_NOFOLLOW) == 0) catch {
+            return ret_errno(error)
+        }
+    }
+    write_stat(out, &record)
+    0
+}
+
+/// `getdents64(fd, buf, count)`: the records of the entries one request
+/// answered. A buffer too small for them is `EINVAL`.
+func getdents(handle: Int, buf_at: Int, count: Int) -> Int {
+    let out = try bytes_mut(buf_at, count) catch { return ret_errno(error) }
+    let entries = try read_dir(fd(handle), count, DIRENT64.size) catch { return ret_errno(error) }
+    if dirents_bytes(&entries) > count {
+        return ret_errno(Errno.EINVAL)
+    }
+    write_dirents(out, &entries)
+}
+
+/// `renameat(olddirfd, old, newdirfd, new)`.
+func renameat(old_dir: Int, old_at: Int, new_dir: Int, new_at: Int) -> Int {
+    let old = try path(old_at) catch { return ret_errno(error) }
+    let new = try path(new_at) catch { return ret_errno(error) }
+    ret_void(rename_at(dir_of(old_dir), old, dir_of(new_dir), new))
+}
+
+/// `utimensat(dirfd, path, times, flags)`: no `times` is the clock's reading
+/// for both. A null path is `futimens`, which names no file the core can
+/// reach.
+func utimensat(dirfd: Int, path_at: Int, times_word: Int, flags: Int) -> Int {
+    if path_at == 0 {
+        return ret_errno(Errno.ENOTSUP)
+    }
+    let p = try path(path_at) catch { return ret_errno(error) }
+    // `AT_SYMLINK_NOFOLLOW` is a no-op with no symbolic links.
+    if not only(flags, AT_SYMLINK_NOFOLLOW) { return ret_errno(Errno.EINVAL) }
+    var atime = TimeSpec(sec: 0, nsec: UTIME_NOW)
+    var mtime = TimeSpec(sec: 0, nsec: UTIME_NOW)
+    if times_word != 0 {
+        let pair = try bytes(times_word, TIMESPEC.size * 2) catch { return ret_errno(error) }
+        atime = read_time(pair, 0)
+        mtime = read_time(pair, TIMESPEC.size)
+    }
+    ret_void(times_at(dir_of(dirfd), p, atime, mtime))
+}
+
+func read_time(from: CBytes, at: Int) -> TimeSpec {
+    TimeSpec(sec: Int64.from(truncating: from.load(at + TIMESPEC.sec.offset, TIMESPEC.sec.width)),
+             nsec: Int64.from(truncating: from.load(at + TIMESPEC.nsec.offset, TIMESPEC.nsec.width)))
 }

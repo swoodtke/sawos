@@ -1,0 +1,1617 @@
+// The core's file operations over the fake transport, with `NsCore` over the
+// test tree as the server: the paths the client builds and sends, the
+// descriptors' table under `dup` and `close`, the reads' loops by kind, the
+// records a stat and a directory read answer, the name operations' requests,
+// the working directory, and what a failed call leaves behind.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.mounts.{Point}
+import nscore.port.{Conn}
+import nscore.serve.{NsCore}
+import nscore.testfs.{TestFs}
+import nscore.tree.{FileId}
+import nsproto.{DirRead, FileKind, Frame, NsErr, NsOp, NsStat, Reply, Request}
+import sosposix.cabi.views.{CBytes, CBytesMut, Fd, Path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.files.{DIR_ANSWER_MAX, Whence, open_at, read, read_at, read_dir, seek,
+                            set_status_flags, stat_at, stat_fd, stat_of, write_at}
+import sosposix.core.info.{TimeSpec}
+import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, IoCall, NAMESPACE, write}
+import sosposix.core.names.{UTIME_NOW, access_at, chdir, chdir_fd, chmod_at, chmod_fd,
+                            chown_at, chown_fd, cwd, link_at, make_dir_at, rename_at, statfs_at,
+                            times_at, umask, unlink_at}
+import sosposix.core.ns.{Dir}
+import sosposix.core.port.{Port, install}
+import sosposix.core.state.{DIR_SLOTS, fd_entry, reset}
+import sosposix.core.table.{Access, Mode, OpenFlags, close, dup, dup_from, dup_to, fd_cloexec,
+                            set_fd_cloexec, status_flags}
+import procproto.{FD_ROOM, FdKind}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+unsafe static var NET_AT: UInt = 0
+unsafe static var CORE_AT: UInt = 0
+unsafe static var FS_AT: UInt = 0
+
+/// The description slot of each connection the core adopted.
+unsafe static var SLOT_OF: [Int; 128] = [-1; 128]
+
+/// What the server saw of each request, in order.
+struct Seen {
+    op: NsOp
+    asked: Int
+    a0: Int
+    a1: Int
+    conn: Int
+}
+
+/// The words of the last request.
+struct Last {
+    op: NsOp
+    flags: UInt8
+    a: UInt64
+    b: UInt64
+    c: UInt64
+    d: UInt64
+}
+
+static BLANK: Seen = Seen(op: NsOp.Stat, asked: 0, a0: 0, a1: 0, conn: 0)
+
+unsafe static var SEEN: [Seen; 64] = [BLANK; 64]
+unsafe static var SEEN_N: Int = 0
+/// The request, last of all, and the call number (from 0) that fails as a
+/// server that is gone, or -1.
+unsafe static var LAST: Last = Last(op: NsOp.Stat, flags: 0, a: 0, b: 0, c: 0, d: 0)
+unsafe static var FAIL_AT: Int = -1
+/// The call number that fails as a call the kernel could not make, or -1.
+unsafe static var BAD_AT: Int = -1
+/// The call number whose answer is `OVER` in place of the server's, with the
+/// `STAMP_N` bytes of `STAMP` written into its first area, or -1.
+unsafe static var OVER_AT: Int = -1
+unsafe static var OVER: Frame = Frame(len: 0, bytes: [0; 128])
+unsafe static var STAMP: [UInt8; 16] = [0; 16]
+unsafe static var STAMP_N: Int = 0
+/// From this call number on every answer is a count of 0, or -1.
+unsafe static var ZERO_FROM: Int = -1
+/// Before this call number is served the tree changes: its first node is
+/// removed, and a file `/xyz` is made in its place when `HOOK_ADD`, or -1.
+unsafe static var HOOK_AT: Int = -1
+unsafe static var HOOK_ADD: Bool = false
+/// From this call number on, before each call, the first node is renamed to a
+/// name of the next of `HOOK_LENS` bytes, while there are any, or -1.
+unsafe static var HOOK_FROM: Int = -1
+unsafe static var HOOK_LENS: [Int; 8] = [0; 8]
+unsafe static var HOOK_N: Int = 0
+unsafe static var HOOK_I: Int = 0
+/// The connections the core released.
+unsafe static var CLOSED_N: Int = 0
+unsafe static var CLOSED_LAST: Int = -1
+
+func fake_exit(_code: UInt) sync {}
+
+func fake_random(_at: UInt, _len: UInt) sync -> Int {
+    0
+}
+
+func fake_now() sync -> Int {
+    0
+}
+
+func fake_pool() sync -> Int {
+    0
+}
+
+func fake_chunk_new(_len: UInt) sync -> UInt {
+    0
+}
+
+func fake_chunk_free(_base: UInt) sync -> Int {
+    0
+}
+
+/// A connection released: the server's description is closed.
+func fake_close(conn: Int) unsafe sync {
+    CLOSED_N = CLOSED_N + 1
+    CLOSED_LAST = conn
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<NsCore>
+    let fs = FS_AT as UnsafePointer<TestFs>
+    core[0].desc_closed(&var net[0], &var fs[0], SLOT_OF[conn])
+    SLOT_OF[conn] = -1
+}
+
+/// One request: the server takes it from its inbox as the kernel would hand it
+/// over, serves it, and the answer, the bytes of its write areas and the inlet
+/// it carries come back.
+func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
+    let c = call as UnsafePointer<IoCall>
+    let number = SEEN_N
+    SEEN_N = SEEN_N + 1
+    if number == FAIL_AT {
+        return CALL_PEER_CLOSED
+    }
+    if number == BAD_AT {
+        return CALL_FAILED
+    }
+    if number > 500 {
+        panic("a loop that does not end")
+    }
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<NsCore>
+    let fs = FS_AT as UnsafePointer<TestFs>
+    if HOOK_FROM >= 0 && number >= HOOK_FROM && HOOK_I < HOOK_N {
+        var renamed = StringBuilder()
+        try! renamed.append("/")
+        var k = 0
+        while k < HOOK_LENS[HOOK_I] {
+            try! renamed.append(Byte(0x6E))
+            k = k + 1
+        }
+        fs[0].nodes[0].path = Point.of(renamed.build())
+        HOOK_I = HOOK_I + 1
+    }
+    if number == HOOK_AT {
+        fs[0].nodes[0].used = false
+        if HOOK_ADD {
+            let _ = fs[0].add_file("/xyz", "")
+        }
+    }
+    var body = Frame.zeroed(c[0].body_len)
+    body.bytes = c[0].body
+    let req = try Request.decode(&body) catch {
+        panic("the core sent a body the wire refuses")
+    }
+    LAST = Last(op: req.op, flags: req.flags, a: req.a, b: req.b, c: req.c, d: req.d)
+    var lent = [Lent.absent(); 2]
+    var k = 0
+    var a0 = 0
+    var a1 = 0
+    while k < 2 {
+        let l = c[0].areas[k]
+        if l.len > 0 {
+            let n = l.len as Int
+            if k == 0 { a0 = n } else { a1 = n }
+            var area = if l.write { Lent.sink(n) } else { Lent.filled(n, 0) }
+            let from = l.addr as UnsafePointer<UInt8>
+            var i = 0
+            while i < n && not l.write {
+                area.bytes[i] = from[i]
+                i = i + 1
+            }
+            lent[k] = area
+        }
+        k = k + 1
+    }
+    if number < 64 {
+        SEEN[number] = Seen(op: req.op, asked: Int.from(truncating: req.a), a0: a0, a1: a1, conn: conn)
+    }
+    var source = Source.Ns
+    if conn != NAMESPACE {
+        source = Source.Desc(SLOT_OF[conn])
+    }
+    let e = net[0].call(0, source, &req, 1, lent[0], lent[1])
+    guard let inc = net[0].take(0) else {
+        panic("the request did not arrive")
+    }
+    core[0].request(&var net[0], &var fs[0], &inc)
+    if not net[0].answered(e) {
+        panic("the request was held")
+    }
+    let reply = net[0].reply(e)
+    c[0].reply = reply.bytes
+    c[0].reply_len = reply.len
+    k = 0
+    while k < 2 {
+        let l = c[0].areas[k]
+        if l.len > 0 && l.write {
+            let into = l.addr as UnsafePointer<UInt8>
+            var i = 0
+            while i < (l.len as Int) {
+                into[i] = net[0].byte(e, k, i)
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+    if number == OVER_AT {
+        c[0].reply = OVER.bytes
+        c[0].reply_len = OVER.len
+        let into = c[0].areas[0].addr as UnsafePointer<UInt8>
+        var i = 0
+        while i < STAMP_N {
+            into[i] = STAMP[i]
+            i = i + 1
+        }
+    }
+    if ZERO_FROM >= 0 && number >= ZERO_FROM {
+        let zero = Reply.count(0)
+        c[0].reply = zero.bytes
+        c[0].reply_len = zero.len
+    }
+    // The kernel side's contract: a call that is to adopt the inlet its reply
+    // carries, and whose reply carries none, has failed.
+    if c[0].adopt >= 0 && c[0].reply[0] == 0 && net[0].carried(e) < 0 {
+        net[0].release(e)
+        return CALL_FAILED
+    }
+    if c[0].adopt >= 0 && net[0].status(e) == NsErr.Ok && net[0].carried(e) >= 0 {
+        SLOT_OF[c[0].adopt] = core[0].descs.slot_of(Conn(id: net[0].carried(e)))
+    }
+    net[0].release(e)
+    CALL_OK
+}
+
+/// A byte buffer of the test's memory.
+unsafe static var TEXT0: [UInt8; 5000] = [0; 5000]
+unsafe static var TEXT1: [UInt8; 5000] = [0; 5000]
+unsafe static var DATA: [UInt8; 40_000] = [0; 40_000]
+
+/// `text` as a C string in the test's memory, `which` choosing the buffer.
+func cstr(which: Int, text: String) unsafe -> Path {
+    let p = if which == 0 { (&var TEXT0[0]) as UnsafePointer<UInt8> } else { (&var TEXT1[0]) as UnsafePointer<UInt8> }
+    var i = 0
+    while i < text.len() {
+        p[i] = text.byte_at(i)
+        i = i + 1
+    }
+    p[i] = 0
+    Path(addr: p as UInt, len: text.len())
+}
+
+/// A path of `n` bytes, each `fill`.
+func long_path(which: Int, n: Int, fill: UInt8) unsafe -> Path {
+    let p = if which == 0 { (&var TEXT0[0]) as UnsafePointer<UInt8> } else { (&var TEXT1[0]) as UnsafePointer<UInt8> }
+    var i = 0
+    while i < n {
+        p[i] = fill
+        i = i + 1
+    }
+    p[0] = 0x2F
+    p[n] = 0
+    Path(addr: p as UInt, len: n)
+}
+
+func data_at() unsafe -> UInt {
+    ((&var DATA[0]) as UnsafePointer<UInt8>) as UInt
+}
+
+func buf_mut(len: Int) -> CBytesMut {
+    CBytesMut(addr: data_at(), len: len)
+}
+
+func buf_in(len: Int) -> CBytes {
+    CBytes(addr: data_at(), len: len)
+}
+
+func fill_data(n: Int, seed: Int) unsafe {
+    var i = 0
+    while i < n {
+        DATA[i] = ((i * 7 + seed) % 251) as UInt8
+        i = i + 1
+    }
+}
+
+func clear_data(n: Int) unsafe {
+    var i = 0
+    while i < n {
+        DATA[i] = 0
+        i = i + 1
+    }
+}
+
+func errno_of<T>(r: Result<T, Errno>) -> Int {
+    match r {
+        case Ok(_) -> 0 - 1,
+        case Err(e) -> e as Int,
+    }
+}
+
+func fails<T>(r: Result<T, Errno>, errno: Errno) -> Bool {
+    errno_of(r) == (errno as Int)
+}
+
+func count_of(r: Result<Int, Errno>) -> Int {
+    try r catch { 0 - 1000 - (error as Int) }
+}
+
+func flags(access: Access) -> OpenFlags {
+    OpenFlags.of(access)
+}
+
+func rig(net: &var Net, core: &var NsCore, fs: &var TestFs) unsafe {
+    NET_AT = ((&var net) as UnsafePointer<Net>) as UInt
+    CORE_AT = ((&var core) as UnsafePointer<NsCore>) as UInt
+    FS_AT = ((&var fs) as UnsafePointer<TestFs>) as UInt
+    reset()
+    SEEN_N = 0
+    FAIL_AT = -1
+    BAD_AT = -1
+    OVER_AT = -1
+    STAMP_N = 0
+    ZERO_FROM = -1
+    HOOK_AT = -1
+    HOOK_ADD = false
+    HOOK_FROM = -1
+    HOOK_N = 0
+    HOOK_I = 0
+    CLOSED_N = 0
+    CLOSED_LAST = -1
+    var i = 0
+    while i < 128 {
+        SLOT_OF[i] = -1
+        i = i + 1
+    }
+}
+
+func main() {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, close: fake_close,
+                 now: fake_now, pool_total: fake_pool, chunk_new: fake_chunk_new,
+                 chunk_free: fake_chunk_free))
+    paths()
+    opening()
+    table()
+    directory_slots()
+    reads()
+    short_answers()
+    positional()
+    seeking()
+    stats()
+    directories()
+    lookups()
+    names()
+    working_directory()
+    owners()
+    failures()
+    refusals_before_requests()
+    long_names()
+    partial_rooms()
+    room_edges()
+    changed_directory()
+    refused_reask()
+    reask_bound()
+    refusal_past_the_longest()
+    hostile_answers()
+    transfers_that_stop()
+    broken_calls()
+    fresh_connections()
+    open_modes()
+    shared_writes()
+    stat_records()
+    root_and_dot()
+    store_overlap()
+}
+
+/// A stat of `text` from the working directory, whatever it answers.
+func stat(text: String) -> Bool {
+    stat_at(Dir.Cwd, cstr(0, text), true).is_ok()
+}
+
+/// What the server's tree was last asked a path op of.
+func last_path_is(fs: &TestFs, text: String) -> Bool {
+    fs.last_a.is_text(text)
+}
+
+/// Absolute paths: the working directory and the directory descriptor a
+/// relative path is taken from, `.` and `..` resolved lexically, slashes
+/// collapsed, and the refusals.
+func paths() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/dir")
+    let _ = fs.add_dir("/dir/sub")
+    let _ = fs.add_file("/dir/sub/f", "x")
+
+    check(stat("/dir/sub/f"), "the path is answered, not refused as not canonical")
+    check(last_path_is(&fs, "/dir/sub/f"), "an absolute path is sent as it is")
+    check(stat("//dir///sub/./f"), "the path is answered, not refused as not canonical")
+    check(last_path_is(&fs, "/dir/sub/f"), "slashes collapse and . is dropped")
+    check(stat("/dir/sub/../sub/f"), "the path is answered, not refused as not canonical")
+    check(last_path_is(&fs, "/dir/sub/f"), ".. takes the last component off")
+    check(stat("/../../dir/sub"), "the path is answered, not refused as not canonical")
+    check(last_path_is(&fs, "/dir/sub"), ".. at the root stays at the root")
+    check(stat("/dir/sub/"), "the path is answered, not refused as not canonical")
+    check(last_path_is(&fs, "/dir/sub"), "a trailing slash is dropped")
+    check(stat("/dir/.."), "the path is answered, not refused as not canonical")
+    check(fs.last_a.is_root(), "the root is the empty path of the server")
+
+    // The working directory.
+    check(chdir(cstr(0, "/dir/sub")).is_ok(), "chdir to a directory")
+    check(stat("f"), "the path is answered, not refused as not canonical")
+    check(last_path_is(&fs, "/dir/sub/f"), "a relative path is taken from the cwd")
+    check(stat("../sub/./f"), "the path is answered, not refused as not canonical")
+    check(last_path_is(&fs, "/dir/sub/f"), ".. and . in a relative path")
+    check(stat("../.."), "the path is answered, not refused as not canonical")
+    check(fs.last_a.is_root(), ".. past the cwd's parents ends at the root")
+    check(stat("/dir/sub/f"), "the path is answered, not refused as not canonical")
+    check(last_path_is(&fs, "/dir/sub/f"), "an absolute path ignores the cwd")
+
+    // The refusals.
+    check(fails(stat_at(Dir.Cwd, cstr(0, ""), true), Errno.ENOENT), "an empty path is ENOENT")
+    let name256 = long_path(0, 257, 0x61)
+    let sent = SEEN_N
+    check(fails(stat_at(Dir.Cwd, name256, true), Errno.ENAMETOOLONG),
+          "a component over NAME_MAX bytes is ENAMETOOLONG")
+    check(SEEN_N == sent, "and nothing is sent")
+    let name255 = long_path(0, 256, 0x61)
+    check(not fails(stat_at(Dir.Cwd, name255, true), Errno.ENAMETOOLONG),
+          "a component of NAME_MAX bytes is not")
+    // 4095 bytes: 16 components of 255 and a slash each, and a rest.
+    var i = 0
+    let big = long_path(0, 4095, 0x61)
+    while i < 4095 {
+        if i % 256 == 0 { TEXT0[i] = 0x2F }
+        i = i + 1
+    }
+    check(not fails(stat_at(Dir.Cwd, big, true), Errno.ENAMETOOLONG),
+          "a path of PATH_MAX - 1 bytes is not too long")
+    let bigger = long_path(0, 4096, 0x61)
+    i = 0
+    while i < 4096 {
+        if i % 256 == 0 { TEXT0[i] = 0x2F }
+        i = i + 1
+    }
+    let sent_big = SEEN_N
+    check(fails(stat_at(Dir.Cwd, bigger, true), Errno.ENAMETOOLONG),
+          "a path of PATH_MAX bytes is ENAMETOOLONG")
+    check(SEEN_N == sent_big, "and nothing is sent")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Opening: the flags' bits, the mode less the umask, what a refusal leaves.
+func opening() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let file = fs.add_file("/a", "hello")
+
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/a"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(fd == 0, "the lowest fd is 0")
+    let entry = fd_entry(0)
+    check(entry.open && entry.kind == (FdKind.Regular as UInt8) && not entry.cloexec,
+          "the entry has the server's kind")
+    check(SEEN[0].op == NsOp.Open && SEEN[0].conn == NAMESPACE, "an Open goes to the namespace")
+    check(SEEN[0].a0 == 2 && SEEN[0].a1 == 0, "its path is area 0, the two bytes of /a")
+
+    var cloexec = flags(Access.ReadOnly)
+    cloexec.cloexec = true
+    let fd1 = try! open_at(Dir.Cwd, cstr(0, "/a"), cloexec, Mode(bits: 0))
+    check(fd1 == 1 && fd_entry(1).cloexec, "O_CLOEXEC is the entry's")
+    check(fd_entry(1).conn != fd_entry(0).conn, "each open is a connection of its own")
+
+    // A created file's mode is the caller's less the umask.
+    check(umask(Mode(bits: 0o077)).is_ok(), "umask")
+    var create = flags(Access.ReadWrite)
+    create.create = true
+    let made = try! open_at(Dir.Cwd, cstr(0, "/b"), create, Mode(bits: 0o666))
+    check(made == 2, "a created file opens")
+    check(LAST.b == 0o600, "the mode sent is 0666 less the umask 077")
+    check(try! umask(Mode(bits: 0o022)) == 0o077, "umask answers the old mask")
+    check(LAST.a == (2 | 0x40), "the flags sent are ReadWrite and O_CREAT")
+
+    // A refusal leaves nothing behind.
+    let closed = CLOSED_N
+    check(fails(open_at(Dir.Cwd, cstr(0, "/nope"), flags(Access.ReadOnly), Mode(bits: 0)),
+                Errno.ENOENT), "a missing file is ENOENT")
+    check(not fd_entry(3).open, "and no fd is taken")
+    let again = try! open_at(Dir.Cwd, cstr(0, "/a"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(again == 3, "the next open takes the fd the refusal did not")
+    check(CLOSED_N == closed, "a refusal releases nothing, for nothing was kept")
+
+    FAIL_AT = SEEN_N
+    check(fails(open_at(Dir.Cwd, cstr(0, "/a"), flags(Access.ReadOnly), Mode(bits: 0)), Errno.EIO),
+          "a server that is gone is EIO")
+    check(not fd_entry(4).open, "and no fd is taken for it")
+
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    check(try! open_at(Dir.Cwd, cstr(0, "/"), dirf, Mode(bits: 0)) == 4, "the root opens as a directory")
+    check(fd_entry(4).kind == (FdKind.Directory as UInt8) && fd_entry(4).path_len == 1,
+          "a directory entry keeps its path")
+    let _ = file
+}
+
+/// The table: the lowest fd, `dup`'s shared connection and its count, `dup3`,
+/// `F_DUPFD`'s minimum, and the flags.
+func table() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/a", "hello")
+    let _ = fs.add_file("/b", "world")
+    let ro = flags(Access.ReadOnly)
+
+    let a = try! open_at(Dir.Cwd, cstr(0, "/a"), ro, Mode(bits: 0))
+    let b = try! open_at(Dir.Cwd, cstr(0, "/b"), ro, Mode(bits: 0))
+    check(a == 0 && b == 1, "two opens")
+    let d = try! dup(Fd(number: a))
+    check(d == 2 && fd_entry(2).conn == fd_entry(0).conn, "dup is the lowest fd, on the same connection")
+    check(SEEN_N == 2, "dup makes no request")
+    check(core.descs.count() == 2, "and no description")
+
+    check(close(Fd(number: a)).is_ok(), "close")
+    check(CLOSED_N == 0, "closing one of two entries of a connection releases nothing")
+    check(not fd_entry(0).open && fd_entry(2).open, "the other entry stays open")
+    check(fails(close(Fd(number: a)), Errno.EBADF), "close of a closed fd is EBADF")
+    check(fails(close(Fd(number: 0 - 1)), Errno.EBADF), "close of fd -1 is EBADF")
+    check(fails(close(Fd(number: FD_ROOM)), Errno.EBADF), "close of an fd past the table is EBADF")
+    let low = try! dup(Fd(number: 1))
+    check(low == 0, "dup takes the lowest fd, which close freed")
+    check(close(Fd(number: 2)).is_ok(), "close the last entry of a connection")
+    check(CLOSED_N == 1 && CLOSED_LAST >= 0, "the connection is released with it")
+    check(core.descs.count() == 1, "and the server's description is closed")
+
+    // dup3: over an open fd, which is closed first.
+    let c = try! open_at(Dir.Cwd, cstr(0, "/a"), ro, Mode(bits: 0))
+    check(c == 2, "an open")
+    let closed = CLOSED_N
+    check(try! dup_to(Fd(number: c), 0, true) == 0, "dup_to onto fd 0")
+    check(fd_entry(0).cloexec && fd_entry(0).conn == fd_entry(2).conn, "its entry shares the connection")
+    check(CLOSED_N == closed, "fd 0 shared a connection with fd 1, so nothing was released")
+    check(fails(dup_to(Fd(number: c), c, false), Errno.EINVAL), "dup_to onto itself is EINVAL")
+    check(fails(dup_to(Fd(number: c), FD_ROOM, false), Errno.EBADF), "dup_to past the table is EBADF")
+    check(fails(dup_to(Fd(number: 9), 10, false), Errno.EBADF), "dup_to of a closed fd is EBADF")
+    check(close(Fd(number: c)).is_ok() && CLOSED_N == closed, "fd 0 still holds the open's connection")
+    check(try! dup_to(Fd(number: 1), 0, false) == 0 && CLOSED_N == closed + 1,
+          "dup_to over the last entry of a connection releases it")
+
+    // F_DUPFD: the lowest fd at or past a minimum.
+    check(try! dup_from(Fd(number: 1), 20, false) == 20, "dup_from takes fd 20")
+    check(try! dup_from(Fd(number: 1), 20, true) == 21 && fd_entry(21).cloexec,
+          "and the next, close-on-exec")
+    check(fails(dup_from(Fd(number: 1), FD_ROOM, false), Errno.EINVAL), "a minimum past the table is EINVAL")
+    check(fails(dup_from(Fd(number: 1), 0 - 1, false), Errno.EINVAL), "a negative minimum is EINVAL")
+
+    // The flags.
+    check(not (try! fd_cloexec(Fd(number: 1))), "FD_CLOEXEC is off")
+    check(set_fd_cloexec(Fd(number: 1), true).is_ok() && (try! fd_cloexec(Fd(number: 1))), "set")
+    check(not fd_entry(0).cloexec || fd_entry(0).conn != fd_entry(1).conn,
+          "it is the entry's own, not the description's")
+    check(fails(fd_cloexec(Fd(number: 7)), Errno.EBADF), "FD_CLOEXEC of a closed fd is EBADF")
+
+    var status = try! status_flags(Fd(number: 1))
+    check(status.access == Access.ReadOnly && not status.append && not status.nonblock,
+          "the status flags are the open's")
+    status.append = true
+    status.nonblock = true
+    check(set_status_flags(Fd(number: 1), status).is_ok(), "set the status flags")
+    check(LAST.op == NsOp.SetFlags && LAST.a == (0x400 | 0x800), "the server is sent both")
+    let seen = try! status_flags(Fd(number: 1))
+    check(seen.append && seen.nonblock && seen.access == Access.ReadOnly,
+          "they are read back with the access mode kept")
+    let dupe = try! dup(Fd(number: 1))
+    check((try! status_flags(Fd(number: dupe))).append, "a dup shares the status flags")
+
+    // A table with no room.
+    var n = 0
+    var last = 0 - 1
+    while n < FD_ROOM {
+        match dup(Fd(number: 1)) {
+            case Ok(fd) -> { last = fd },
+            case Err(_) -> break,
+        }
+        n = n + 1
+    }
+    check(last == FD_ROOM - 1, "dup fills the table")
+    check(fails(dup(Fd(number: 1)), Errno.EMFILE), "dup with no fd free is EMFILE")
+    check(fails(open_at(Dir.Cwd, cstr(0, "/a"), ro, Mode(bits: 0)), Errno.EMFILE),
+          "so is an open")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A directory keeps its path in a block of a fixed store, which the last
+/// close of it frees, so more directories than blocks can be opened one after
+/// the other; and that many at once is refused.
+func directory_slots() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    var n = 0
+    while n < 3 * DIR_SLOTS {
+        let fd = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+        check(fd == 0 && close(Fd(number: fd)).is_ok(), "a directory opens and closes")
+        n = n + 1
+    }
+    var held = 0
+    while held < DIR_SLOTS {
+        let _ = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+        held = held + 1
+    }
+    let released = CLOSED_N
+    check(fails(open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0)), Errno.EMFILE),
+          "a directory past the store's room is EMFILE")
+    check(CLOSED_N == released + 1, "and the connection it made is released")
+    check(not fd_entry(DIR_SLOTS).open, "and takes no fd")
+    // A second fd of the same description needs no block of its own.
+    check(try! dup(Fd(number: 0)) == DIR_SLOTS, "a dup of a directory")
+    check(fd_entry(DIR_SLOTS).path_at == fd_entry(0).path_at, "shares its path")
+}
+
+/// A file of `n` bytes counting up, in the tree at `path`.
+func make_file(fs: &var TestFs, path: String, n: Int) -> FileId {
+    let id = fs.add_file(path, "")
+    var i = 0
+    while i < n {
+        fs.nodes[id.id as Int - 1].data[i] = ((i * 7 + 3) % 251) as UInt8
+        i = i + 1
+    }
+    fs.nodes[id.id as Int - 1].size = n
+    id
+}
+
+/// The loop of a read of a regular file: each request at most 8 KiB, its
+/// buffer lent as one area up to 4 KiB or two, and the loop's end.
+func reads() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/big", 20_000)
+    let ro = flags(Access.ReadOnly)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/big"), ro, Mode(bits: 0))
+    SEEN_N = 1
+
+    clear_data(40_000)
+    check(count_of(read(Fd(number: fd), buf_mut(0))) == 0, "a read of nothing is 0")
+    check(SEEN_N == 1, "and sends nothing")
+    check(count_of(read(Fd(number: fd), buf_mut(100))) == 100, "100 bytes")
+    check(SEEN_N == 2 && SEEN[1].asked == 100 && SEEN[1].a0 == 100 && SEEN[1].a1 == 0,
+          "one area of 100 bytes")
+    check(count_of(read(Fd(number: fd), buf_mut(4096))) == 4096, "4096 bytes")
+    check(SEEN[2].a0 == 4096 && SEEN[2].a1 == 0, "one full area")
+    check(count_of(read(Fd(number: fd), buf_mut(4097))) == 4097, "4097 bytes")
+    check(SEEN[3].a0 == 4096 && SEEN[3].a1 == 1, "two areas")
+    check(count_of(read(Fd(number: fd), buf_mut(8192))) == 8192, "8192 bytes")
+    check(SEEN[4].a0 == 4096 && SEEN[4].a1 == 4096 && SEEN_N == 5, "two full areas, one request")
+
+    // 20000 bytes in all: so far 100 + 4096 + 4097 + 8192 = 16485, and 3515
+    // are left.
+    let rest = count_of(read(Fd(number: fd), buf_mut(20_000)))
+    check(rest == 3515, "a read longer than the file is the file's rest")
+    check(SEEN_N == 6 && SEEN[5].asked == 8192, "its one request asked 8 KiB")
+    check(count_of(read(Fd(number: fd), buf_mut(100))) == 0, "at the end of the file a read is 0")
+
+    // A long read loops by 8 KiB.
+    check(seek(Fd(number: fd), 0, Whence.Set).is_ok(), "rewind")
+    let before = SEEN_N
+    clear_data(40_000)
+    check(count_of(read(Fd(number: fd), buf_mut(20_000))) == 20_000, "20000 bytes whole")
+    check(SEEN_N == before + 3, "in three requests")
+    check(SEEN[before].asked == 8192 && SEEN[before + 1].asked == 8192
+          && SEEN[before + 2].asked == 3616, "of 8192, 8192 and 3616")
+    check(data_is_counting(20_000), "the bytes are the file's, in order")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func data_is_counting(n: Int) unsafe -> Bool {
+    var i = 0
+    while i < n {
+        if DATA[i] != ((i * 7 + 3) % 251) as UInt8 { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Short answers: the end of a file ends the loop; a device's read is one
+/// request; a request that fails after bytes were read answers the bytes.
+func short_answers() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 12_000)
+    let dev = fs.add_node("/dev", FileKind.CharDevice)
+    var i = 0
+    while i < 10_000 {
+        fs.nodes[dev.id as Int - 1].data[i] = ((i * 7 + 3) % 251) as UInt8
+        i = i + 1
+    }
+    fs.nodes[dev.id as Int - 1].size = 10_000
+    let _ = fs.add_dir("/d")
+    let ro = flags(Access.ReadOnly)
+
+    let f = try! open_at(Dir.Cwd, cstr(0, "/f"), ro, Mode(bits: 0))
+    let before = SEEN_N
+    check(count_of(read(Fd(number: f), buf_mut(30_000))) == 12_000, "a file read to its end")
+    check(SEEN_N == before + 2 && SEEN[before + 1].asked == 8192, "its second request answered short")
+
+    let g = try! open_at(Dir.Cwd, cstr(0, "/dev"), ro, Mode(bits: 0))
+    check(fd_entry(g).kind == (FdKind.CharDevice as UInt8), "a character device")
+    let start = SEEN_N
+    check(count_of(read(Fd(number: g), buf_mut(30_000))) == 8192, "a device answers its first request's bytes")
+    check(SEEN_N == start + 1, "and sends one")
+    check(count_of(read(Fd(number: g), buf_mut(30_000))) == 1808, "then the rest, the same way")
+    check(count_of(read(Fd(number: g), buf_mut(30_000))) == 0, "and end of file as 0")
+
+    // After progress, a failure is the bytes; with none it is the error.
+    check(seek(Fd(number: f), 0, Whence.Set).is_ok(), "rewind")
+    FAIL_AT = SEEN_N + 1
+    check(count_of(read(Fd(number: f), buf_mut(20_000))) == 8192,
+          "a server that goes after the first request leaves its 8192 bytes")
+    FAIL_AT = SEEN_N
+    check(fails(read(Fd(number: f), buf_mut(20_000)), Errno.EIO),
+          "and with nothing read it is EIO")
+
+    let d = try! open_at(Dir.Cwd, cstr(0, "/d"), ro, Mode(bits: 0))
+    check(fails(read(Fd(number: d), buf_mut(10)), Errno.EISDIR), "a directory is EISDIR")
+    check(fails(read(Fd(number: 9), buf_mut(10)), Errno.EBADF), "a closed fd is EBADF")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// `pread` and `pwrite`: the explicit offset, and no shared offset moved.
+func positional() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let file = make_file(&var fs, "/f", 20_000)
+    let rw = flags(Access.ReadWrite)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/f"), rw, Mode(bits: 0))
+
+    clear_data(40_000)
+    check(count_of(read_at(Fd(number: fd), buf_mut(10_000), 5000)) == 10_000, "pread 10000 at 5000")
+    check((LAST.flags & 1) != 0, "the request carries an explicit offset")
+    var i = 0
+    var ok = true
+    while i < 10_000 {
+        if DATA[i] != (((5000 + i) * 7 + 3) % 251) as UInt8 { ok = false }
+        i = i + 1
+    }
+    check(ok, "the bytes are those from 5000")
+    check(count_of(read(Fd(number: fd), buf_mut(10))) == 10, "a plain read")
+    check(DATA[0] == 3, "starts at 0: the pread moved no offset")
+
+    fill_data(10_000, 11)
+    check(count_of(write_at(Fd(number: fd), buf_in(10_000), 100)) == 10_000, "pwrite 10000 at 100")
+    var good = true
+    i = 0
+    while i < 10_000 {
+        if fs.byte(file, 100 + i) != ((i * 7 + 11) % 251) as UInt8 { good = false }
+        i = i + 1
+    }
+    check(good, "the file holds the bytes from 100")
+    check(fs.byte(file, 99) == (((99) * 7 + 3) % 251) as UInt8, "and not before them")
+    check(fails(read_at(Fd(number: fd), buf_mut(10), 0 - 1), Errno.EINVAL), "a negative offset is EINVAL")
+    check(fails(write_at(Fd(number: fd), buf_in(10), 0 - 1), Errno.EINVAL), "so is a pwrite's")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func seeking() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 100)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(count_of(seek(Fd(number: fd), 10, Whence.Set)) == 10, "SEEK_SET")
+    check(count_of(seek(Fd(number: fd), 5, Whence.Cur)) == 15, "SEEK_CUR")
+    check(count_of(seek(Fd(number: fd), 0 - 10, Whence.End)) == 90, "SEEK_END with a negative offset")
+    check(LAST.op == NsOp.Seek && LAST.b == 2, "the origin is the wire's 2")
+    check(fails(seek(Fd(number: fd), 0 - 200, Whence.Cur), Errno.EINVAL), "before the start is EINVAL")
+    check(fails(seek(Fd(number: 9), 0, Whence.Set), Errno.EBADF), "a closed fd is EBADF")
+}
+
+func stats() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 123)
+    let _ = fs.add_dir("/d")
+    let typed = make_file(&var fs, "/typed", 1)
+    fs.nodes[typed.id as Int - 1].mode = 0x81A4
+    let node = fs.add_node("/n", FileKind.CharDevice)
+    // A server whose mode names another type than its kind: the kind's wins.
+    fs.nodes[node.id as Int - 1].mode = 0x81A4
+
+    let f = try! stat_at(Dir.Cwd, cstr(0, "/f"), true)
+    check(f.kind == FileKind.Regular && f.size == 123, "a regular file's size")
+    check(f.mode == (0o100000 | 0x1A4), "its mode is S_IFREG and its permissions")
+    check(f.nlink == 1 && f.ino != 0, "its links and inode")
+    let t = try! stat_at(Dir.Cwd, cstr(0, "/typed"), true)
+    check(t.mode == 0o100644, "a server that ORed the type bits in is not taken twice")
+    let d = try! stat_at(Dir.Cwd, cstr(0, "/d"), true)
+    check(d.mode == (0o040000 | 0x1A4), "a directory's type bits are the kind's")
+    let n = try! stat_at(Dir.Cwd, cstr(0, "/n"), true)
+    check(n.mode == 0o020644, "a character device's, whatever type bits the server's mode has")
+    check(LAST.a == 0, "a stat follows links")
+    let _ = try! stat_at(Dir.Cwd, cstr(0, "/f"), false)
+    check(LAST.a == 0x100, "an lstat sets the no-follow flag")
+    check(fails(stat_at(Dir.Cwd, cstr(0, "/missing"), true), Errno.ENOENT), "a missing file is ENOENT")
+
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadOnly), Mode(bits: 0))
+    let s = try! stat_fd(Fd(number: fd))
+    check(s.size == 123 && s.mode == (0o100000 | 0x1A4), "fstat is the open file's")
+    check(fails(stat_fd(Fd(number: 9)), Errno.EBADF), "fstat of a closed fd is EBADF")
+}
+
+/// A directory's entries, a request at a time, and the rewind.
+func directories() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/a", "")
+    let _ = fs.add_file("/bb", "")
+    let _ = fs.add_dir("/ccc")
+    let _ = fs.add_file("/dddd", "")
+    let _ = fs.add_file("/eeeee", "")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+    let start = SEEN_N
+
+    // Room for a request of 4 bytes: two entries need 3 and 4.
+    let first = try! read_dir(Fd(number: fd), 32, 19)
+    check(SEEN[start].op == NsOp.Readdir && LAST.b == 4, "an eighth of the room is asked")
+    check(first.len() == 1 && first[0].name == "a" && first[0].kind == FileKind.Regular,
+          "the entries that fit the answer")
+    check(first[0].ino == 1 && first[0].off == 1, "numbered from 1")
+    let second = try! read_dir(Fd(number: fd), 80, 19)
+    check(second.len() == 2 && second[0].name == "bb" && second[1].name == "ccc"
+          && second[1].kind == FileKind.Directory, "the next call goes on from the cookie")
+    check(second[1].ino == 3 && second[1].off == 3, "numbering goes on")
+
+    let asked = SEEN_N
+    check(fails(read_dir(Fd(number: fd), 16, 19), Errno.EINVAL), "a room too small for an entry is EINVAL")
+    check(SEEN_N == asked, "and nothing is sent")
+    let everything = try! read_dir(Fd(number: fd), 100_000, 19)
+    check(LAST.op == NsOp.Readdir && LAST.b == 1024, "the room is clamped: 8 KiB, an eighth of it")
+    check(everything.len() == 2 && everything[0].name == "dddd" && everything[1].name == "eeeee",
+          "the rest")
+    check((try! read_dir(Fd(number: fd), 100_000, 19)).len() == 0, "none at the end")
+
+    check(count_of(seek(Fd(number: fd), 0, Whence.Set)) == 0, "rewinddir is a seek to 0")
+    let again = try! read_dir(Fd(number: fd), 100_000, 19)
+    check(again.len() == 5 && again[0].name == "a" && again[0].ino == 1, "it starts again")
+    check(fails(seek(Fd(number: fd), 10, Whence.Set), Errno.EINVAL), "any other seek is EINVAL")
+    check(fails(seek(Fd(number: fd), 0, Whence.End), Errno.EINVAL), "from the end too")
+
+    let plain = try! open_at(Dir.Cwd, cstr(0, "/a"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(fails(read_dir(Fd(number: plain), 100, 19), Errno.ENOTDIR), "a file is ENOTDIR")
+    check(fails(read_dir(Fd(number: 9), 100, 19), Errno.EBADF), "a closed fd is EBADF")
+    check(DIR_ANSWER_MAX == 8192, "an answer is at most 8 KiB")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A name longer than an eighth of the room, and what a short room does.
+func long_names() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    var name = StringBuilder()
+    var i = 0
+    while i < 255 {
+        try! name.append(Byte(0x6E))
+        i = i + 1
+    }
+    let big = name.build()
+    let _ = fs.add_file("/{big}", "")
+    let _ = fs.add_file("/z", "")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+    let start = SEEN_N
+    // The room is 2048, as musl's directory buffer is: 256 bytes are asked,
+    // which the 255-byte name's 257 do not fit, and the server says so.
+    let one = try! read_dir(Fd(number: fd), 2048, 19)
+    check(one.len() == 1 && one[0].name == big, "the 255-byte name is listed")
+    check(SEEN_N == start + 2 && SEEN[start].a0 == 256 && SEEN[start + 1].a0 == 257,
+          "asked again for the longest entry there is")
+    check(SEEN[start].op == NsOp.Readdir && SEEN[start + 1].op == NsOp.Readdir, "both Readdirs")
+    let two = try! read_dir(Fd(number: fd), 2048, 19)
+    check(two.len() == 1 && two[0].name == "z" && two[0].ino == 2, "and the entry after it")
+    check((try! read_dir(Fd(number: fd), 2048, 19)).len() == 0, "then the end")
+
+    // A room that holds no record of the name is EINVAL, never an empty
+    // answer that reads as the end.
+    check(count_of(seek(Fd(number: fd), 0, Whence.Set)) == 0, "rewind")
+    // Were the entry asked for again, a server that answers an empty chunk
+    // would make the directory's end of it.
+    OVER = Reply.readdir(&DirRead(count: 0, next: 0))
+    OVER_AT = SEEN_N + 2
+    check(fails(read_dir(Fd(number: fd), 200, 19), Errno.EINVAL), "a room under the record is EINVAL")
+    OVER_AT = -1
+    let after = try! read_dir(Fd(number: fd), 2048, 19)
+    check(after.len() == 1 && after[0].name == big, "and the directory is where it was")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A room that holds the long name's record and no more: the entries after it
+/// in the answer wait, and the cookie follows the one that was taken.
+func partial_rooms() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    var name = StringBuilder()
+    var i = 0
+    while i < 100 {
+        try! name.append(Byte(0x6E))
+        i = i + 1
+    }
+    let mid = name.build()
+    let _ = fs.add_file("/{mid}", "")
+    let _ = fs.add_file("/a", "")
+    let _ = fs.add_file("/b", "")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+    let before = SEEN_N
+    // 130 bytes of room: 16 are asked and the 102 of the name are refused;
+    // 257 are asked and the answer holds all three, of which one record fits.
+    let alone = try! read_dir(Fd(number: fd), 130, 19)
+    check(alone.len() == 1 && alone[0].name == mid, "a room of one record lists the long name")
+    check(SEEN_N == before + 3 && SEEN[before + 2].a0 == 102 && LAST.a == 0,
+          "and the entries are asked for again, alone, from the cookie they came with")
+    let rest = try! read_dir(Fd(number: fd), 130, 19)
+    check(rest.len() == 2 && rest[0].name == "a" && rest[1].name == "b" && rest[1].ino == 3,
+          "the entries that did not fit come next")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// `openat` of a directory: a plain name is one `Lookup` on its own server,
+/// a covered name's `EXDEV` is retried absolute, and anything else is an
+/// absolute `Open`.
+func lookups() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_file("/d/x", "xx")
+    let _ = fs.add_dir("/d/m")
+    let _ = fs.add_file("/d/m/y", "yy")
+    let _ = try! core.learn_cover("/d/m")
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let dir = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+    check(fd_entry(dir).path_len == 2, "the directory keeps its path")
+    let ro = flags(Access.ReadOnly)
+
+    let before = SEEN_N
+    let x = try! open_at(Dir.Fd(Fd(number: dir)), cstr(0, "x"), ro, Mode(bits: 0))
+    check(SEEN_N == before + 1 && SEEN[before].op == NsOp.Lookup, "a plain name is a Lookup")
+    check(SEEN[before].conn == fd_entry(dir).conn, "on the directory's own connection")
+    check(SEEN[before].a0 == 1, "its name is area 0")
+    check(fd_entry(x).kind == (FdKind.Regular as UInt8), "the file opens")
+
+    // A subdirectory opened by name keeps the path made of the two.
+    let _ = fs.add_dir("/d/sub")
+    var d2 = flags(Access.ReadOnly)
+    d2.directory = true
+    let sub = try! open_at(Dir.Fd(Fd(number: dir)), cstr(0, "sub"), d2, Mode(bits: 0))
+    check(fd_entry(sub).path_len == 6, "a directory opened by name keeps /d/sub")
+
+    // Anything but a plain name goes to the namespace, absolute.
+    let before2 = SEEN_N
+    let deep = try! open_at(Dir.Fd(Fd(number: dir)), cstr(0, "m/y"), ro, Mode(bits: 0))
+    check(SEEN[before2].op == NsOp.Open && SEEN[before2].conn == NAMESPACE, "a name with / is an Open")
+    check(fd_entry(deep).open, "it opens")
+    let before3 = SEEN_N
+    let _ = open_at(Dir.Fd(Fd(number: dir)), cstr(0, ".."), ro, Mode(bits: 0))
+    check(SEEN[before3].op == NsOp.Open, ".. is not a plain name: an Open")
+
+    // A covered name.
+    let before4 = SEEN_N
+    let m = try! open_at(Dir.Fd(Fd(number: dir)), cstr(0, "m"), d2, Mode(bits: 0))
+    check(SEEN_N == before4 + 2 && SEEN[before4].op == NsOp.Lookup && SEEN[before4 + 1].op == NsOp.Open,
+          "a covered name's EXDEV is retried as an Open")
+    check(SEEN[before4 + 1].conn == NAMESPACE, "through the namespace")
+    check(fd_entry(m).path_len == 4, "the directory it opens is /d/m")
+
+    // The directory descriptor is held to be one.
+    check(fails(open_at(Dir.Fd(Fd(number: x)), cstr(0, "y"), ro, Mode(bits: 0)), Errno.ENOTDIR),
+          "a file is not a directory: ENOTDIR")
+    check(fails(open_at(Dir.Fd(Fd(number: 99)), cstr(0, "y"), ro, Mode(bits: 0)), Errno.EBADF),
+          "a closed fd is EBADF")
+    check(not fails(open_at(Dir.Fd(Fd(number: x)), cstr(0, "/d/x"), ro, Mode(bits: 0)), Errno.ENOTDIR),
+          "an absolute path needs no directory")
+    check(fails(open_at(Dir.Fd(Fd(number: dir)), long_path(0, 257, 0x61), ro, Mode(bits: 0)),
+                Errno.ENAMETOOLONG), "a path over NAME_MAX bytes is refused")
+
+    // Relative to the directory, any op.
+    let _ = try! stat_at(Dir.Fd(Fd(number: dir)), cstr(0, "x"), true)
+    check(last_path_is(&fs, "/d/x"), "a stat of a name is taken from the directory's path")
+    check(fails(stat_at(Dir.Fd(Fd(number: x)), cstr(0, "x"), true), Errno.ENOTDIR), "a file is ENOTDIR")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Each name operation sends its one request with the paths made absolute.
+func names() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    check(chdir(cstr(0, "/d")).is_ok(), "chdir")
+    let at = Dir.Cwd
+
+    check(umask(Mode(bits: 0o022)).is_ok(), "umask")
+    check(make_dir_at(at, cstr(0, "n"), Mode(bits: 0o777)).is_ok(), "mkdir")
+    check(fs.last_op == NsOp.Mkdir && last_path_is(&fs, "/d/n"), "Mkdir, absolute")
+    check(LAST.a == 0o755, "its mode is the caller's less the umask")
+
+    check(unlink_at(at, cstr(0, "n"), false).is_ok(), "unlink")
+    check(fs.last_op == NsOp.Unlink && LAST.a == 0, "Unlink with no flags")
+    check(unlink_at(at, cstr(0, "n"), true).is_ok(), "rmdir")
+    check(LAST.a == 0x200, "Unlink with AT_REMOVEDIR")
+
+    check(rename_at(at, cstr(0, "a"), at, cstr(1, "../b/c")).is_ok(), "rename")
+    check(fs.last_op == NsOp.Rename && last_path_is(&fs, "/d/a") && fs.last_b.is_text("/b/c"),
+          "Rename, both absolute, in areas 0 and 1")
+    check(SEEN[SEEN_N - 1].a0 == 4 && SEEN[SEEN_N - 1].a1 == 4, "two areas of the paths' lengths")
+    check(link_at(at, cstr(0, "a"), at, cstr(1, "l")).is_ok(), "link")
+    check(fs.last_op == NsOp.Link && fs.last_b.is_text("/d/l"), "Link")
+
+    check(access_at(at, cstr(0, "a"), Mode(bits: 4)).is_ok(), "access")
+    check(fs.last_op == NsOp.Access && LAST.a == 4, "Access with the mode's bits")
+    check(fails(access_at(at, cstr(0, "a"), Mode(bits: 8)), Errno.EINVAL), "a bit that is not r, w or x is EINVAL")
+    check(chmod_at(at, cstr(0, "a"), Mode(bits: 0o4755)).is_ok(), "chmod")
+    check(fs.last_op == NsOp.Chmod && LAST.a == 0o4755, "Chmod keeps the permission bits")
+    check(chmod_at(at, cstr(0, "a"), Mode(bits: 0o100755)).is_ok() && LAST.a == 0o755,
+          "and drops what is not one")
+
+    check(times_at(at, cstr(0, "a"), TimeSpec(sec: 5, nsec: 6), TimeSpec(sec: 7, nsec: UTIME_NOW)).is_ok(),
+          "utimens")
+    check(fs.last_op == NsOp.Utimens && LAST.a == 5 && LAST.b == 6 && LAST.c == 7
+          && LAST.d == 0x3FFF_FFFF, "Utimens carries the four words")
+
+    let counts = try! statfs_at(at, cstr(0, "a"))
+    check(counts.block_size == 4096 && counts.blocks == 9 && counts.blocks_free == 3
+          && counts.files == 6 && counts.files_free == 2, "Statfs's counts")
+
+    // A server's refusal is the answer.
+    let fd = try! open_at(at, cstr(0, "/d"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(fails(make_dir_at(Dir.Fd(Fd(number: 99)), cstr(0, "x"), Mode(bits: 0)), Errno.EBADF),
+          "a closed directory fd is EBADF")
+    check(fails(make_dir_at(at, cstr(0, ""), Mode(bits: 0)), Errno.ENOENT), "an empty name is ENOENT")
+    let _ = fd
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// `chdir`, `fchdir`, `getcwd`.
+func working_directory() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_dir("/d/e")
+    let _ = fs.add_file("/f", "")
+
+    check(fails(cwd(buf_mut(1)), Errno.ERANGE), "a buffer of one byte cannot hold the root and its NUL")
+    check(try! cwd(buf_mut(100)) == 2 && DATA[0] == 0x2F && DATA[1] == 0, "the root before any chdir")
+    check(chdir(cstr(0, "/d/e")).is_ok(), "chdir")
+    check(try! cwd(buf_mut(100)) == 5, "getcwd answers the bytes with the NUL")
+    check(DATA[0] == 0x2F && DATA[1] == 0x64 && DATA[3] == 0x65 && DATA[4] == 0, "/d/e")
+    check(fails(cwd(buf_mut(4)), Errno.ERANGE), "a buffer one short is ERANGE")
+    check(try! cwd(buf_mut(5)) == 5, "and one that fits")
+    check(chdir(cstr(0, "..")).is_ok() && try! cwd(buf_mut(100)) == 3, "chdir .. is /d")
+    check(fails(chdir(cstr(0, "/f")), Errno.ENOTDIR), "a file is ENOTDIR")
+    check(fails(chdir(cstr(0, "/nope")), Errno.ENOENT), "a missing directory is ENOENT")
+    check(try! cwd(buf_mut(100)) == 3, "and the cwd is as it was")
+
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let e = try! open_at(Dir.Cwd, cstr(0, "e"), dirf, Mode(bits: 0))
+    check(chdir_fd(Fd(number: e)).is_ok(), "fchdir")
+    check(try! cwd(buf_mut(100)) == 5, "to /d/e")
+    check(chdir(cstr(0, "/")).is_ok() && try! cwd(buf_mut(100)) == 2, "back to the root")
+    let f = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(fails(chdir_fd(Fd(number: f)), Errno.ENOTDIR), "fchdir of a file is ENOTDIR")
+    check(fails(chdir_fd(Fd(number: 90)), Errno.EBADF), "fchdir of a closed fd is EBADF")
+    check(fails(chmod_fd(Fd(number: f), Mode(bits: 0)), Errno.ENOTSUP), "fchmod has no wire op")
+    check(fails(chmod_fd(Fd(number: 90), Mode(bits: 0)), Errno.EBADF), "of a closed fd, EBADF")
+}
+
+func owners() {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/f", "")
+    let at = Dir.Cwd
+    check(chown_at(at, cstr(0, "/f"), 0, 0).is_ok(), "chown to 0 and 0")
+    check(chown_at(at, cstr(0, "/f"), None, None).is_ok(), "to no change")
+    check(fails(chown_at(at, cstr(0, "/f"), 5, None), Errno.EPERM), "to another uid is EPERM")
+    check(fails(chown_at(at, cstr(0, "/f"), None, 5), Errno.EPERM), "to another gid is EPERM")
+    check(fails(chown_at(at, cstr(0, "/nope"), 0, 0), Errno.ENOENT), "a missing file is ENOENT")
+    let fd = try! open_at(at, cstr(0, "/f"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(chown_fd(Fd(number: fd), 0, None).is_ok(), "fchown")
+    check(fails(chown_fd(Fd(number: fd), 1, None), Errno.EPERM), "fchown to another is EPERM")
+    check(fails(chown_fd(Fd(number: 9), 0, None), Errno.EBADF), "of a closed fd, EBADF")
+}
+
+/// A server that is gone, and what the core's state is after.
+func failures() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    FAIL_AT = SEEN_N
+    check(fails(stat_at(Dir.Cwd, cstr(0, "/d"), true), Errno.EIO), "a path op's server gone is EIO")
+    FAIL_AT = SEEN_N
+    check(fails(make_dir_at(Dir.Cwd, cstr(0, "/x"), Mode(bits: 0)), Errno.EIO), "so is a mkdir's")
+    FAIL_AT = SEEN_N
+    check(fails(chdir(cstr(0, "/d")), Errno.EIO), "and a chdir's")
+    check(try! cwd(buf_mut(10)) == 2, "which leaves the cwd as it was")
+}
+
+/// What the core refuses before it asks a server: the same answers the server
+/// would give, with no request made.
+func refusals_before_requests() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/f", "x")
+    let _ = fs.add_dir("/d")
+    let ro = flags(Access.ReadOnly)
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let f = try! open_at(Dir.Cwd, cstr(0, "/f"), ro, Mode(bits: 0))
+    let d = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+    var sent = SEEN_N
+
+    check(fails(open_at(Dir.Fd(Fd(number: f)), cstr(0, "x"), ro, Mode(bits: 0)), Errno.ENOTDIR),
+          "a plain name from a file is ENOTDIR")
+    check(SEEN_N == sent, "and nothing is sent")
+    check(fails(open_at(Dir.Fd(Fd(number: d)), plain_name(256), ro, Mode(bits: 0)), Errno.ENAMETOOLONG),
+          "a plain name over NAME_MAX is ENAMETOOLONG")
+    check(SEEN_N == sent, "and nothing is sent")
+    check(fails(open_at(Dir.Fd(Fd(number: d)), plain_name(255), ro, Mode(bits: 0)), Errno.ENOENT),
+          "one of NAME_MAX bytes is asked of the server")
+    check(SEEN_N == sent + 1, "with a request")
+    sent = SEEN_N
+    check(fails(read(Fd(number: d), buf_mut(10)), Errno.EISDIR), "read of a directory is EISDIR")
+    check(fails(read_at(Fd(number: d), buf_mut(10), 0), Errno.EISDIR), "so is a pread")
+    check(fails(write_at(Fd(number: d), buf_in(10), 0), Errno.EISDIR), "and a pwrite")
+    check(SEEN_N == sent, "and nothing is sent")
+    check(fails(read_dir(Fd(number: f), 100, 19), Errno.ENOTDIR), "read_dir of a file is ENOTDIR")
+    check(SEEN_N == sent, "and nothing is sent")
+}
+
+/// The name of `n` bytes with no slash.
+func plain_name(n: Int) unsafe -> Path {
+    let p = (&var TEXT0[0]) as UnsafePointer<UInt8>
+    var i = 0
+    while i < n {
+        p[i] = 0x61
+        i = i + 1
+    }
+    p[n] = 0
+    Path(addr: p as UInt, len: n)
+}
+
+/// A server's answer that the core cannot take is `EIO`, and the entries it
+/// holds are not read past the bytes there are.
+func hostile_answers() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/a", "")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+
+    // More bytes than were asked.
+    // Two entries of seven bytes, to a request of thirteen: their records
+    // fit the room, so only the length of the answer is wrong.
+    var i = 0
+    while i < 2 {
+        STAMP[i * 7] = 1
+        STAMP[i * 7 + 1] = 5
+        var j = 0
+        while j < 5 {
+            STAMP[i * 7 + 2 + j] = 0x61
+            j = j + 1
+        }
+        i = i + 1
+    }
+    STAMP_N = 14
+    OVER = Reply.readdir(&DirRead(count: 14, next: 1))
+    OVER_AT = SEEN_N
+    check(fails(read_dir(Fd(number: fd), 104, 19), Errno.EIO), "an answer longer than asked is EIO")
+
+    // A well-formed stamped answer is read; each malformed one is EIO.
+    stamp(3, 1, 1, 0x61)
+    let good = try! read_dir(Fd(number: fd), 8192, 19)
+    check(good.len() == 1 && good[0].name == "a", "an entry stamped in the answer is read")
+    stamp(2, 1, 1, 0x61)
+    check(fails(read_dir(Fd(number: fd), 8192, 19), Errno.EIO), "an entry of two bytes is EIO")
+    stamp(3, 1, 0, 0x61)
+    // A well-formed entry after it, so the name's length alone is wrong.
+    STAMP[2] = 1
+    STAMP[3] = 1
+    STAMP[4] = 0x61
+    STAMP_N = 5
+    OVER = Reply.readdir(&DirRead(count: 5, next: 1))
+    check(fails(read_dir(Fd(number: fd), 8192, 19), Errno.EIO), "a nameless entry is EIO")
+    stamp(3, 1, 5, 0x61)
+    check(fails(read_dir(Fd(number: fd), 8192, 19), Errno.EIO), "a name past the answer is EIO")
+    stamp(3, 9, 1, 0x61)
+    check(fails(read_dir(Fd(number: fd), 8192, 19), Errno.EIO), "a kind there is not is EIO")
+    OVER_AT = -1
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// The next `Readdir` is answered `count` bytes: a kind, a name's length and
+/// a byte of it.
+func stamp(count: Int, kind: UInt8, size: UInt8, name: UInt8) unsafe {
+    OVER = Reply.readdir(&DirRead(count: count as UInt64, next: 1))
+    STAMP[0] = kind
+    STAMP[1] = size
+    STAMP[2] = name
+    STAMP_N = 3
+    OVER_AT = SEEN_N
+}
+
+/// A positional write that is answered short stops, and one that fails after
+/// bytes were moved answers them; a read's over-long answer later in a loop
+/// leaves the bytes before it.
+func transfers_that_stop() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 20_000)
+    let rw = flags(Access.ReadWrite)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/f"), rw, Mode(bits: 0))
+
+    fill_data(20_000, 5)
+    let start = SEEN_N
+    ZERO_FROM = SEEN_N
+    check(count_of(write_at(Fd(number: fd), buf_in(20_000), 0)) == 0, "a pwrite answered 0 is 0")
+    check(SEEN_N == start + 1, "and goes no further")
+    ZERO_FROM = -1
+
+    FAIL_AT = SEEN_N + 1
+    check(count_of(write_at(Fd(number: fd), buf_in(20_000), 0)) == 8192, "a pwrite that fails after 8192 answers them")
+    FAIL_AT = -1
+
+    OVER = Reply.count(9000)
+    OVER_AT = SEEN_N + 1
+    check(count_of(read(Fd(number: fd), buf_mut(20_000))) == 8192, "a read whose second request over-answers keeps the first")
+    OVER_AT = -1
+}
+
+/// A call the kernel could not make is `EIO`, and its reply is not the one
+/// before it.
+func broken_calls() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/a", "hello")
+    check(stat_at(Dir.Cwd, cstr(0, "/a"), true).is_ok(), "a stat")
+    BAD_AT = SEEN_N
+    check(fails(open_at(Dir.Cwd, cstr(0, "/a"), flags(Access.ReadOnly), Mode(bits: 0)), Errno.EIO),
+          "a call that failed is EIO, not the reply before")
+    check(not fd_entry(0).open, "and no fd is taken")
+    BAD_AT = -1
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/a"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(count_of(read(Fd(number: fd), buf_mut(5))) == 5, "a read after an open adopts nothing")
+}
+
+/// A connection made again starts a directory from its first entry.
+func fresh_connections() {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/a", "")
+    let _ = fs.add_file("/b", "")
+    let _ = fs.add_file("/c", "")
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let first = try! open_at(Dir.Cwd, cstr(0, "/"), dirf, Mode(bits: 0))
+    check((try! read_dir(Fd(number: first), 4096, 19)).len() == 3, "a directory read to its end")
+    check(close(Fd(number: first)).is_ok(), "closed")
+    let again = try! open_at(Dir.Cwd, cstr(0, "/"), dirf, Mode(bits: 0))
+    let list = try! read_dir(Fd(number: again), 4096, 19)
+    check(list.len() == 3 && list[0].name == "a" && list[0].ino == 1 && list[2].ino == 3,
+          "opened again it lists every entry, numbered from 1")
+}
+
+/// The flags an open sends and keeps.
+func open_modes() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/a", "")
+    let _ = fs.add_dir("/d")
+    var f = flags(Access.WriteOnly)
+    f.trunc = true
+    f.append = true
+    f.nonblock = true
+    let w = try! open_at(Dir.Cwd, cstr(0, "/a"), f, Mode(bits: 0))
+    check(LAST.a == (1 | 0x200 | 0x400 | 0x800), "write-only, truncate, append and non-blocking reach the wire")
+    let kept = try! status_flags(Fd(number: w))
+    check(kept.access == Access.WriteOnly && kept.append && kept.nonblock && not kept.trunc,
+          "the open's access and status flags are kept")
+    let before = status_flags(Fd(number: w))
+    check(before.is_ok(), "read back")
+    var g = flags(Access.ReadWrite)
+    g.directory = true
+    g.exec = true
+    check(errno_of(open_at(Dir.Cwd, cstr(0, "/d"), g, Mode(bits: 0))) != 0 - 2, "a directory opened for execute")
+    check(LAST.a == (2 | 0x4000 | 0x20_0000), "O_DIRECTORY and the execute flag reach the wire")
+
+    // F_SETFL changes the status flags and keeps the access mode.
+    var set = flags(Access.ReadOnly)
+    set.nonblock = true
+    check(set_status_flags(Fd(number: w), set).is_ok(), "set the status flags")
+    let now = try! status_flags(Fd(number: w))
+    check(now.access == Access.WriteOnly && now.nonblock && not now.append,
+          "the access mode is kept and the flags are the new ones")
+
+    // A directory is asked for, and a file is refused for it.
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let held = CLOSED_N
+    check(fails(open_at(Dir.Cwd, cstr(0, "/a"), dirf, Mode(bits: 0)), Errno.ENOTDIR),
+          "O_DIRECTORY of a regular file is ENOTDIR")
+    check(CLOSED_N == held + 1, "and its connection is released")
+    let ok = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+    check(fd_entry(ok).kind == (FdKind.Directory as UInt8), "a directory opens under it")
+
+    // A created file keeps the permission bits of its mode.
+    var c = flags(Access.ReadWrite)
+    c.create = true
+    let _ = try! open_at(Dir.Cwd, cstr(0, "/n"), c, Mode(bits: 0o100644))
+    check(LAST.b == 0o644, "a created file's mode keeps the permission bits")
+}
+
+/// A write goes to the connection of the entry it names, not of the same
+/// number.
+func shared_writes() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/a", "")
+    let _ = fs.add_file("/b", "")
+    let rw = flags(Access.ReadWrite)
+    let a = try! open_at(Dir.Cwd, cstr(0, "/a"), rw, Mode(bits: 0))
+    let b = try! open_at(Dir.Cwd, cstr(0, "/b"), rw, Mode(bits: 0))
+    let d = try! dup(Fd(number: b))
+    check(a == 0 && b == 1 && d == 2, "three fds, two connections")
+    fill_data(5, 1)
+    check(count_of(write(Fd(number: d), buf_in(5))) == 5, "a write to the dup")
+    check(SEEN[SEEN_N - 1].conn == fd_entry(b).conn && fd_entry(b).conn != d,
+          "goes to the connection of the description it shares")
+}
+
+/// A pipe's and a terminal's type, and every field of a stat.
+func stat_records() {
+    let base = NsStat(kind: FileKind.Pipe, mode: 0o170644, nlink: 3, ino: 4, size: 5, blocks: 6,
+                      atime_sec: 7, atime_nsec: 8, mtime_sec: 9, mtime_nsec: 10, ctime_sec: 11,
+                      ctime_nsec: 12)
+    let pipe = stat_of(&base)
+    check(pipe.mode == 0o010644, "a pipe is S_IFIFO and its permissions")
+    check(pipe.nlink == 3 && pipe.ino == 4 && pipe.size == 5 && pipe.blocks == 6, "its links, inode, size and blocks")
+    check(pipe.atime_sec == 7 && pipe.atime_nsec == 8 && pipe.mtime_sec == 9 && pipe.mtime_nsec == 10
+          && pipe.ctime_sec == 11 && pipe.ctime_nsec == 12, "and its times")
+    var tty = base
+    tty.kind = FileKind.Terminal
+    check(stat_of(&tty).mode == 0o020644, "a terminal is S_IFCHR")
+    var dev = base
+    dev.kind = FileKind.CharDevice
+    check(stat_of(&dev).mode == 0o020644, "so is a device")
+}
+
+/// The root adds no prefix to a relative path, and `.` is not a plain name.
+func root_and_dot() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_dir("/d/sub")
+    check(chdir(cstr(0, "/")).is_ok(), "chdir to the root")
+    check(stat("d"), "a relative path from the root")
+    check(last_path_is(&fs, "/d"), "is /d, not //d")
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let d = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+    let before = SEEN_N
+    let same = try! open_at(Dir.Fd(Fd(number: d)), cstr(0, "."), dirf, Mode(bits: 0))
+    check(SEEN[before].op == NsOp.Open && SEEN[before].conn == NAMESPACE, ". is an Open through the namespace")
+    check(fd_entry(same).path_len == 2, "of the same directory")
+}
+
+/// A directory read does not disturb the paths built after it.
+func store_overlap() {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_file("/d/x", "")
+    let _ = fs.add_file("/d/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "")
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let d = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+    check((try! read_dir(Fd(number: d), 8192, 19)).len() == 2, "the directory is read")
+    let _ = try! stat_at(Dir.Fd(Fd(number: d)), cstr(0, "x"), true)
+    check(last_path_is(&fs, "/d/x"), "the path made from its own is /d/x")
+}
+
+/// A directory of a 100-byte name and `a`, whose records (120 and 24 bytes)
+/// are listed by a room that holds both and by one a byte short of them.
+func room_edges() {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    var name = StringBuilder()
+    var i = 0
+    while i < 100 {
+        try! name.append(Byte(0x6E))
+        i = i + 1
+    }
+    let mid = name.build()
+    let _ = fs.add_file("/{mid}", "")
+    let _ = fs.add_file("/a", "")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+    let both = try! read_dir(Fd(number: fd), 144, 19)
+    check(both.len() == 2 && both[0].name == mid && both[1].name == "a", "a room of two records' sum lists both")
+    check(count_of(seek(Fd(number: fd), 0, Whence.Set)) == 0, "rewind")
+    let one = try! read_dir(Fd(number: fd), 143, 19)
+    check(one.len() == 1 && one[0].name == mid, "a byte less lists the first")
+    let rest = try! read_dir(Fd(number: fd), 143, 19)
+    check(rest.len() == 1 && rest[0].name == "a", "and the other comes next")
+}
+
+/// The directory changes between the request and the one that asks again: the
+/// answer of the second is the directory as it is. With `add` a file is made
+/// in the removed name's place.
+func changed(add: Bool) unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    var name = StringBuilder()
+    var i = 0
+    while i < 100 {
+        try! name.append(Byte(0x6E))
+        i = i + 1
+    }
+    let mid = name.build()
+    let _ = fs.add_file("/{mid}", "")
+    let _ = fs.add_file("/a", "")
+    let _ = fs.add_file("/b", "")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+    // Room 130: the long name's record fits alone. The requests are the
+    // eighth, which refuses it, the longest entry, and the second ask.
+    HOOK_AT = SEEN_N + 2
+    HOOK_ADD = add
+    let got = try! read_dir(Fd(number: fd), 130, 19)
+    check(SEEN_N == HOOK_AT + 1, "the second ask was made")
+    if add {
+        check(got.len() == 3 && got[0].name == "xyz" && got[1].name == "a" && got[2].name == "b",
+              "a name made in between is listed with the rest")
+    } else {
+        check(got.len() == 2 && got[0].name == "a" && got[1].name == "b",
+              "an entry removed in between is not listed, and the rest are")
+    }
+    check((try! read_dir(Fd(number: fd), 130, 19)).len() == 0, "and the directory goes on from them")
+}
+
+func changed_directory() {
+    changed(false)
+    changed(true)
+}
+
+/// A name of `n` bytes, as a file of the root.
+func long_file(fs: &var TestFs, n: Int) {
+    var name = StringBuilder()
+    var i = 0
+    while i < n {
+        try! name.append(Byte(0x6E))
+        i = i + 1
+    }
+    let _ = fs.add_file("/{name.build()}", "")
+}
+
+/// The entry that fits the room is removed between the requests, and the one
+/// that comes first now is longer than the second ask: that ask is refused,
+/// and is made again for the longest entry there is.
+func refused_reask() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    long_file(&var fs, 60)
+    let tall = plain(150)
+    let _ = fs.add_file("/{tall}", "")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+    // Room 200: the 60-byte name's record is 80 and the 150-byte name's 176.
+    // The asks are 25, 257 (both names) and 62 (the first alone).
+    HOOK_AT = SEEN_N + 2
+    let got = try! read_dir(Fd(number: fd), 200, 19)
+    check(SEEN_N == HOOK_AT + 2, "the refused ask is made again")
+    check(SEEN[HOOK_AT + 1].a0 == 257, "for the longest entry there is")
+    check(got.len() == 1 && got[0].name == tall, "and the entry that is first now is listed")
+}
+
+/// A name of `n` bytes.
+func plain(n: Int) -> String {
+    var name = StringBuilder()
+    var i = 0
+    while i < n {
+        try! name.append(Byte(0x6F))
+        i = i + 1
+    }
+    name.build()
+}
+
+/// A directory that changes before each of the asks: the room holds the long
+/// name's record alone until the name is short enough for it and `a` both. The
+/// name is 100 bytes at first, and then 97, `second`, 91 and 88, as many of
+/// them as `hooks`. The answer is the number of asks made.
+func reask_case(second: Int, hooks: Int) unsafe -> Int {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    long_file(&var fs, 100)
+    let _ = fs.add_file("/a", "")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+    HOOK_LENS = [97, second, 91, 88, 0, 0, 0, 0]
+    HOOK_N = hooks
+    HOOK_FROM = SEEN_N + 2
+    let before = SEEN_N
+    var listed = 0
+    var last_is_a = false
+    var errno = 0 - 1
+    match read_dir(Fd(number: fd), 130, 19) {
+        case Ok(list) -> {
+            listed = list.len()
+            last_is_a = list[list.len() - 1].name == "a"
+        },
+        case Err(e) -> { errno = e as Int },
+    }
+    let asks = SEEN_N - before
+    if hooks == 4 {
+        check(errno == (Errno.EIO as Int), "a directory that changes under every ask is EIO")
+    } else {
+        check(listed == 2 && last_is_a, "two asks are enough when the directory has shrunk")
+    }
+    asks
+}
+
+/// Each ask is answered with a name too long for the room beside `a`, three
+/// bytes shorter than the one before it: the fifth ask is not made.
+func reask_bound() {
+    // Two asks begin it: the eighth and the longest entry.
+    check(reask_case(94, 4) == 6, "four asks after the two that begin it")
+    check(reask_case(70, 2) == 4, "and two are all that were made when it shrinks")
+}
+
+/// A refusal of an ask as long as the longest entry is the answer.
+func refusal_past_the_longest() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/a", "")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+    let before = SEEN_N
+    OVER = Reply.status(NsErr.EINVAL)
+    OVER_AT = before
+    // A room of 2056 asks for 257 bytes, the most an entry takes.
+    check(fails(read_dir(Fd(number: fd), 2056, 19), Errno.EINVAL), "a refusal at the longest ask is the answer")
+    check(SEEN_N == before + 1, "and is not asked again")
+    OVER_AT = -1
+}

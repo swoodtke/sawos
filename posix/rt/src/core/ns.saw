@@ -1,0 +1,199 @@
+//! The core's `nsproto` client: a request on a connection, the reply read
+//! back, and the paths a request lends.
+//!
+//! # Paths
+//!
+//! Every server takes a canonical absolute path, so the client makes each path
+//! one before it sends it: a relative path is joined to the working directory
+//! (or to the path the fd table keeps for a directory) and its `.` and `..`
+//! components are resolved lexically, which is sound because no name is a
+//! symbolic link. The result is built in one of two static buffers (two
+//! paths ride a `Rename` or a `Link`) and lent as a `Read` area, so a path is
+//! never more than `PATH_MAX - 1` bytes and one area.
+
+import nsproto.{Frame, NAME_MAX, NsErr, Request}
+import sosposix.cabi.views.{Fd, PATH_MAX, Path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.io.{CALL, CALL_OK, CALL_PEER_CLOSED, NAMESPACE, NO_ADOPT, call_at,
+                         clear_lends, errno_of, lend_read}
+import sosposix.core.port.{port}
+import sosposix.core.state.{STATE, fd_entry}
+import sosposix.core.work.{PATH_A_AT, PATH_B_AT, work_at}
+import procproto.{FdKind}
+
+/// The directory a relative path is taken from.
+public enum Dir {
+    /// The working directory.
+    case Cwd,
+    /// The directory the descriptor holds.
+    case Fd(fd: Fd),
+}
+
+static SLASH: UInt8 = 0x2F
+static DOT: UInt8 = 0x2E
+
+/// The address of path buffer `which` (0 or 1): one buffer for each path of a
+/// request.
+public func built_at(which: Int) -> UInt {
+    if which == 0 {
+        return work_at(PATH_A_AT)
+    }
+    work_at(PATH_B_AT)
+}
+
+/// The absolute path of `rel` taken from the directory whose canonical path is
+/// the `base_len` bytes at `base`, built in buffer `which`: its length. A
+/// component over `NAME_MAX` bytes or a result over `PATH_MAX - 1` bytes is
+/// `ENAMETOOLONG`. A `..` at the root stays there.
+public func build(which: Int, base: UInt, base_len: Int, rel: Path) unsafe -> Result<Int, Errno> {
+    let out = built_at(which) as UnsafePointer<UInt8>
+    let r = rel.addr as UnsafePointer<UInt8>
+    var len = 0
+    if r[0] != SLASH {
+        let b = base as UnsafePointer<UInt8>
+        // The root is the empty prefix: every component adds its own slash.
+        if base_len > 1 {
+            if base_len > PATH_MAX - 1 {
+                return Errno.ENAMETOOLONG
+            }
+            while len < base_len {
+                out[len] = b[len]
+                len = len + 1
+            }
+        }
+    }
+    var i = 0
+    while i < rel.len {
+        while i < rel.len && r[i] == SLASH {
+            i = i + 1
+        }
+        if i >= rel.len {
+            break
+        }
+        var j = i
+        while j < rel.len && r[j] != SLASH {
+            j = j + 1
+        }
+        let n = j - i
+        if n == 1 && r[i] == DOT {
+            // The directory itself.
+        } else if n == 2 && r[i] == DOT && r[i + 1] == DOT {
+            while len > 0 && out[len - 1] != SLASH {
+                len = len - 1
+            }
+            if len > 0 {
+                len = len - 1
+            }
+        } else {
+            if n > NAME_MAX || len + 1 + n > PATH_MAX - 1 {
+                return Errno.ENAMETOOLONG
+            }
+            out[len] = SLASH
+            var k = 0
+            while k < n {
+                out[len + 1 + k] = r[i + k]
+                k = k + 1
+            }
+            len = len + 1 + n
+        }
+        i = j
+    }
+    if len == 0 {
+        out[0] = SLASH
+        len = 1
+    }
+    return len
+}
+
+/// The absolute path of `rel` taken from `dir`, built in buffer `which`.
+/// A path that begins with `/` needs no directory, and an empty one is
+/// `ENOENT` whatever the directory is.
+public func resolve(dir: Dir, rel: Path, which: Int) unsafe -> Result<Int, Errno> {
+    if rel.len == 0 {
+        return Errno.ENOENT
+    }
+    if rel.len > 0 && (rel.addr as UnsafePointer<UInt8>)[0] == SLASH {
+        return build(which, 0, 0, rel)
+    }
+    match dir {
+        case Cwd -> build(which, STATE.cwd_at, STATE.cwd_len, rel),
+        case Fd(fd) -> {
+            let entry = fd_entry(fd.number)
+            if not entry.open {
+                return Errno.EBADF
+            }
+            if entry.kind != (FdKind.Directory as UInt8) {
+                return Errno.ENOTDIR
+            }
+            build(which, entry.path_at, entry.path_len, rel)
+        },
+    }
+}
+
+/// Whether `rel` is one plain name: no `/`, not `.` or `..`, not empty.
+public func is_plain(rel: Path) unsafe -> Bool {
+    if rel.len == 0 {
+        return false
+    }
+    let r = rel.addr as UnsafePointer<UInt8>
+    var i = 0
+    while i < rel.len {
+        if r[i] == SLASH {
+            return false
+        }
+        i = i + 1
+    }
+    if rel.len == 1 && r[0] == DOT {
+        return false
+    }
+    not (rel.len == 2 && r[0] == DOT && r[1] == DOT)
+}
+
+/// Lend `len` bytes of path buffer `which` as the request's area `slot`.
+public func lend_path(slot: Int, which: Int, len: Int) {
+    lend_read(slot, built_at(which), len)
+}
+
+/// Send `req` on connection `conn` with the lends in the call record, and
+/// answer the reply once its status is `Ok`. The reply's own status is the
+/// error otherwise. A server that is gone and any other failure of the call
+/// are `EIO`. When `adopt` is not `NO_ADOPT` the connection the reply carries
+/// is kept as that connection.
+public func exchange(conn: Int, req: &Request, adopt: Int) unsafe -> Result<Frame, Errno> {
+    let frame = req.encode()
+    CALL.body = frame.bytes
+    CALL.body_len = frame.len
+    CALL.adopt = adopt
+    let status = port().call(conn, call_at())
+    if status == CALL_PEER_CLOSED {
+        return Errno.EIO
+    }
+    if status != CALL_OK {
+        return Errno.EIO
+    }
+    var reply = Frame.zeroed(CALL.reply_len)
+    reply.bytes = CALL.reply
+    let said = try reply.status() catch {
+        return Errno.EIO
+    }
+    if said != NsErr.Ok {
+        return errno_of(said)
+    }
+    return reply
+}
+
+/// A path op: `req` with the path of buffer 0, `len` bytes, as area 0, on the
+/// namespace server's connection.
+public func path_op(req: &Request, len: Int) -> Result<Frame, Errno> {
+    clear_lends()
+    lend_path(0, 0, len)
+    exchange(NAMESPACE, &req, NO_ADOPT)
+}
+
+/// A path op on two paths, buffers 0 and 1, as areas 0 and 1.
+public func path2_op(req: &Request, len_a: Int, len_b: Int) -> Result<Frame, Errno> {
+    clear_lends()
+    lend_path(0, 0, len_a)
+    lend_path(1, 1, len_b)
+    exchange(NAMESPACE, &req, NO_ADOPT)
+}

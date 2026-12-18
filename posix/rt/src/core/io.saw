@@ -1,5 +1,5 @@
-//! The core's I/O: the one `nsproto` client every fd's transfers go through,
-//! and `write` and `write_vec` over it.
+//! The core's I/O: the transport every call goes through, and `write` and
+//! `write_vec` over it.
 //!
 //! # The transport
 //!
@@ -7,9 +7,9 @@
 //! `AREAS` lent ranges of the caller's memory, each `Read` (the server may read
 //! it) or `Write`, answered by one reply body. The core describes a call in
 //! `IoCall`, one record in its static storage that the kernel side's function
-//! (`Port.call`) reads and answers into, so a call passes two words: the fd and
-//! the record's address. A call is made by the main thread alone, which is why
-//! one record serves.
+//! (`Port.call`) reads and answers into, so a call passes two words: the
+//! connection (`NAMESPACE` or a description's) and the record's address. A
+//! call is made by the main thread alone, which is why one record serves.
 //!
 //! # Writes
 //!
@@ -57,19 +57,27 @@ public struct IoCall {
     areas: [Lend; AREAS],
     reply: [UInt8; BODY_BYTES],
     reply_len: UInt,
+    /// The connection to keep the inlet of the reply under, or `NO_ADOPT`.
+    adopt: Int,
 }
+
+/// The connection of the namespace server, in place of a descriptor's.
+public static NAMESPACE: Int = -1
+
+/// An `IoCall.adopt` that keeps nothing.
+public static NO_ADOPT: Int = -1
 
 static NO_LEND: Lend = Lend(addr: 0, len: 0, write: false)
 
 /// The call being made.
-unsafe static var CALL: IoCall = IoCall(
+public(package) unsafe static var CALL: IoCall = IoCall(
     body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
-    reply: [0; BODY_BYTES], reply_len: 0)
+    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT)
 
 /// Where a `writev` of at most `PIPE_BUF` bytes is gathered.
 unsafe static var GATHER: [UInt8; PIPE_BUF] = [0; PIPE_BUF]
 
-func call_at() unsafe -> UInt {
+public(package) func call_at() unsafe -> UInt {
     ((&var CALL) as UnsafePointer<IoCall>) as UInt
 }
 
@@ -118,22 +126,27 @@ public func errno_of(status: NsErr) -> Errno {
     }
 }
 
-func clear_lends() unsafe {
+public(package) func clear_lends() unsafe {
     CALL.areas = [NO_LEND; AREAS]
+    CALL.adopt = NO_ADOPT
 }
 
-func lend_read(slot: Int, addr: UInt, len: Int) unsafe {
+public(package) func lend_write(slot: Int, addr: UInt, len: Int) unsafe {
+    CALL.areas[slot] = Lend(addr: addr, len: UInt.from(truncating: len), write: true)
+}
+
+public(package) func lend_read(slot: Int, addr: UInt, len: Int) unsafe {
     CALL.areas[slot] = Lend(addr: addr, len: UInt.from(truncating: len), write: false)
 }
 
-/// Send `req` on fd `fd` with the lends in `CALL.areas`, and answer the count
-/// the reply carries. A write that finds no reader is answered `EPIPE` here
-/// and no signal is raised: a signal belongs to the signal state.
-func transact(fd: Int, req: &Request) unsafe -> Result<UInt64, Errno> {
+/// Send `req` on connection `conn` with the lends in `CALL.areas`, and answer
+/// the count the reply carries. A write that finds no reader is answered
+/// `EPIPE` here and no signal is raised: a signal belongs to the signal state.
+public(package) func transact(conn: Int, req: &Request) unsafe -> Result<UInt64, Errno> {
     let frame = req.encode()
     CALL.body = frame.bytes
     CALL.body_len = frame.len
-    let status = port().call(fd, call_at())
+    let status = port().call(conn, call_at())
     // The kernel answers `PeerClosed` when the server itself is gone. A pipe
     // with no reader is the pipe service's own `EPIPE` reply.
     if status == CALL_PEER_CLOSED {
@@ -158,7 +171,7 @@ func transact(fd: Int, req: &Request) unsafe -> Result<UInt64, Errno> {
 
 /// The count of a request that asked `asked` bytes: a server cannot have moved
 /// more, and a count too large for an `Int` is more than any request asks.
-func moved(count: UInt64, asked: Int) -> Result<Int, Errno> {
+public(package) func moved(count: UInt64, asked: Int) -> Result<Int, Errno> {
     if count > (asked as UInt64) {
         return Errno.EIO
     }
@@ -167,7 +180,7 @@ func moved(count: UInt64, asked: Int) -> Result<Int, Errno> {
 
 /// What a write answers when a request fails after `done` bytes were written:
 /// those bytes, or the error when there are none.
-func partial(done: Int, error: Errno) -> Result<Int, Errno> {
+public(package) func partial(done: Int, error: Errno) -> Result<Int, Errno> {
     if done > 0 {
         return done
     }
@@ -270,11 +283,13 @@ func write_pieces(fd: Int, bufs: &Vector<CBytes>) -> Result<Int, Errno> {
     return done
 }
 
+/// The connection the description of `fd` is held by.
 func open_fd(fd: Fd) -> Result<Int, Errno> {
-    if not fd_entry(fd.number).open {
+    let entry = fd_entry(fd.number)
+    if not entry.open {
         return Errno.EBADF
     }
-    return fd.number
+    return entry.conn
 }
 
 /// Write `buf` to `fd`: every byte, or as many as a request answered before

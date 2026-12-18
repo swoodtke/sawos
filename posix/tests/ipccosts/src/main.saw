@@ -1,0 +1,196 @@
+//! What the file operations cost the process that makes them, in traps.
+//!
+//! A Saw program under musl's start-up that calls the core's operations
+//! directly and reads its own trap count (`posixport.traps`, `ProcessOp.Stats`)
+//! before and after each. A reading is itself a trap and is counted before the
+//! answer is made, so an operation's cost is the second reading less the first
+//! less one. Each line says `ipccosts: WHAT N`, the number of traps the client
+//! makes for the operation, and the case holds each exactly: one trap for a
+//! call whatever the chain's length, none for what the fd table does alone.
+//!
+//! Saw cannot export a function named `main`, so a C `main` of a few lines
+//! calls the program's one export, `posix_ipccosts_main`.
+
+import posixport.{traps}
+import sosposix.linux.decode as _
+import sosposix.cabi.views.{CBytes, CBytesMut, Fd, Path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.files.{Whence, open_at, read, read_dir, seek, stat_at}
+import sosposix.core.io.{write}
+import sosposix.core.names.{chdir, cwd, make_dir_at, unlink_at}
+import sosposix.core.ns.{Dir}
+import sosposix.core.table.{Access, Mode, OpenFlags, close, dup, set_fd_cloexec}
+
+unsafe static var LINE: [UInt8; 100] = [0; 100]
+unsafe static var PATH0: [UInt8; 100] = [0; 100]
+unsafe static var DATA: [UInt8; 8192] = [0; 8192]
+
+/// Write `text` and a newline to fd 1.
+func say(text: String) unsafe {
+    let at = ((&var LINE[0]) as UnsafePointer<UInt8>)
+    var n = 0
+    while n < text.len() && n < 99 {
+        at[n] = text.byte_at(n)
+        n = n + 1
+    }
+    at[n] = 10
+    let _ = write(Fd(number: 1), CBytes(addr: at as UInt, len: n + 1))
+}
+
+/// `text` as a path.
+func cstr(text: String) unsafe -> Path {
+    let at = ((&var PATH0[0]) as UnsafePointer<UInt8>)
+    var n = 0
+    while n < text.len() && n < 99 {
+        at[n] = text.byte_at(n)
+        n = n + 1
+    }
+    at[n] = 0
+    Path(addr: at as UInt, len: n)
+}
+
+func data() unsafe -> UInt {
+    ((&var DATA[0]) as UnsafePointer<UInt8>) as UInt
+}
+
+func fd_of(r: Result<Int, Errno>) -> Int {
+    try r catch { 0 - 1 }
+}
+
+func ro() -> OpenFlags {
+    OpenFlags.of(Access.ReadOnly)
+}
+
+func create() -> OpenFlags {
+    var f = OpenFlags.of(Access.ReadWrite)
+    f.create = true
+    f
+}
+
+func directory() -> OpenFlags {
+    var f = OpenFlags.of(Access.ReadOnly)
+    f.directory = true
+    f
+}
+
+/// Say what the window between two readings cost.
+func cost(what: String, first: Int, second: Int) {
+    say("ipccosts: {what} {second - first - 1}")
+}
+
+@export("posix_ipccosts_main")
+func ipccosts_main() -> Int32 {
+    let m = Mode(bits: 0o644)
+    let at = Dir.Cwd
+
+    var a = traps()
+    let archive = fd_of(open_at(at, cstr("/etc/motd"), ro(), m))
+    var b = traps()
+    cost("open of an archive file", a, b)
+
+    a = traps()
+    let made = fd_of(open_at(at, cstr("/tmp/x"), create(), m))
+    b = traps()
+    cost("open of a file in tmpfs", a, b)
+
+    a = traps()
+    let _ = stat_at(at, cstr("/tmp/x"), true)
+    b = traps()
+    cost("stat of a file in tmpfs", a, b)
+
+    a = traps()
+    let _ = write(Fd(number: made), CBytes(addr: data(), len: 100))
+    b = traps()
+    cost("write of 100 bytes", a, b)
+
+    a = traps()
+    let _ = write(Fd(number: made), CBytes(addr: data(), len: 8192))
+    b = traps()
+    cost("write of 8 KiB", a, b)
+
+    a = traps()
+    let _ = seek(Fd(number: made), 0, Whence.Set)
+    b = traps()
+    cost("lseek", a, b)
+
+    a = traps()
+    let _ = read(Fd(number: made), CBytesMut(addr: data(), len: 4096))
+    b = traps()
+    cost("read of 4 KiB from a file", a, b)
+
+    a = traps()
+    let _ = read(Fd(number: made), CBytesMut(addr: data(), len: 4096))
+    b = traps()
+    cost("read of the next 4 KiB", a, b)
+
+    let _ = seek(Fd(number: made), 0, Whence.Set)
+    a = traps()
+    let _ = read(Fd(number: made), CBytesMut(addr: data(), len: 8192))
+    b = traps()
+    cost("read of 8 KiB from a file", a, b)
+
+    a = traps()
+    let copy = fd_of(dup(Fd(number: made)))
+    b = traps()
+    cost("dup", a, b)
+
+    a = traps()
+    let _ = set_fd_cloexec(Fd(number: copy), true)
+    b = traps()
+    cost("fcntl F_SETFD", a, b)
+
+    a = traps()
+    let _ = close(Fd(number: copy))
+    b = traps()
+    cost("close of an fd whose description another holds", a, b)
+
+    a = traps()
+    let _ = close(Fd(number: made))
+    b = traps()
+    cost("close of the last fd of a description", a, b)
+
+    let _ = close(Fd(number: archive))
+
+    let _ = make_dir_at(at, cstr("/tmp/d"), Mode(bits: 0o755))
+    let dir = fd_of(open_at(at, cstr("/tmp/d"), directory(), Mode(bits: 0)))
+    a = traps()
+    let plain = fd_of(open_at(Dir.Fd(Fd(number: dir)), cstr("name"), create(), m))
+    b = traps()
+    cost("openat of a plain name in a directory", a, b)
+    let _ = close(Fd(number: plain))
+
+    a = traps()
+    let _ = read_dir(Fd(number: dir), 4096, 19)
+    b = traps()
+    cost("one read of a directory", a, b)
+
+    let root = fd_of(open_at(at, cstr("/"), directory(), Mode(bits: 0)))
+    a = traps()
+    let tmp = fd_of(open_at(Dir.Fd(Fd(number: root)), cstr("tmp"), directory(), Mode(bits: 0)))
+    b = traps()
+    cost("openat of a mount point, its Lookup answered EXDEV", a, b)
+    let _ = close(Fd(number: tmp))
+    let _ = close(Fd(number: root))
+
+    a = traps()
+    let _ = chdir(cstr("/tmp/d"))
+    b = traps()
+    cost("chdir", a, b)
+
+    a = traps()
+    let _ = cwd(CBytesMut(addr: data(), len: 100))
+    b = traps()
+    cost("getcwd", a, b)
+
+    a = traps()
+    let _ = unlink_at(at, cstr("name"), false)
+    b = traps()
+    cost("unlink of a name relative to the cwd", a, b)
+
+    let _ = close(Fd(number: dir))
+    let _ = chdir(cstr("/"))
+    let _ = unlink_at(at, cstr("/tmp/x"), false)
+    let _ = unlink_at(at, cstr("/tmp/d"), true)
+    say("ipccosts: done")
+    return 55
+}

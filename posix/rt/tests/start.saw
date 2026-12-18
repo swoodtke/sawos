@@ -9,7 +9,13 @@ import procproto.{BlockBuilder, FdKind, FD_ROOM, RECORD_HEADER_BYTES, RECORD_EXE
                   write_header}
 import sosposix.core.start.{AUX_BYTES, Boot, BootKind, Measure, POSIX_STACK_LEN, StartError,
                             adopt, check_system, check_tags, describe, measure, page_up, tag_name}
-import sosposix.core.state.{FdEntry, fd_entry, pid, ppid, reset, snapshot, umask, clock_offset}
+import sosposix.cabi.views.{Fd, Path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.files.{stat_at}
+import sosposix.core.ns.{Dir, built_at}
+import sosposix.core.state.{DIR_SLOTS, FLAGS_INHERITED, FdEntry, fd_entry, pid, ppid, reset, snapshot,
+                            umask, clock_offset}
+import sosposix.core.table.{Access, status_flags}
 
 func check(ok: Bool, what: String) {
     if not ok {
@@ -428,7 +434,83 @@ func stack_lengths() {
     check(with_paths.stack_len <= at_max.stack_len + 65_536 + 8192, "by at most their length")
 }
 
+/// What the state is before anything has run and after `reset`: no fd open, no
+/// connection holding a directory's path, every connection read and write.
+func blank_state() {
+    var i = 0
+    let s = snapshot()
+    while i < FD_ROOM {
+        check(not s.fds[i].open, "no fd is open")
+        check(s.path_slot[i] == -1, "no connection holds a path block")
+        check(s.conn_flags[i] == FLAGS_INHERITED, "each connection is read and write")
+        check(s.dir_cookie[i] == 0 && s.dir_pos[i] == 0, "and at the start of its directory")
+        i = i + 1
+    }
+    i = 0
+    while i < DIR_SLOTS {
+        check(not s.path_used[i], "no path block is taken")
+        i = i + 1
+    }
+}
+
+/// An inherited descriptor's connection is read and write, since nothing says
+/// otherwise, and a directory's path the record gave is held to `PATH_MAX`
+/// when a path is taken from it.
+func inherited() unsafe {
+    reset()
+    let record = standard_record()
+    var boot = boot_with(&all_tags())
+    let m = try! measure(&record)
+    var mem = region(m.stack_len)
+    let top = address(&var mem) + (m.stack_len as UInt)
+    let _ = try! adopt(&record, &var boot, top)
+    let st = try! status_flags(Fd(number: 3))
+    check(st.access == Access.ReadWrite, "an inherited descriptor is read and write")
+
+    reset()
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("p")
+    var long = StringBuilder()
+    try! long.append("/")
+    var i = 0
+    while i < 4099 {
+        try! long.append(Byte(0x61))
+        i = i + 1
+    }
+    try! b.fd(3, FdKind.Directory, long.build())
+    let block = try! b.finish()
+    let long_record = record_of(&header(block.len()), &block)
+    var long_boot = boot_with(&all_tags())
+    let lm = try! measure(&long_record)
+    var lmem = region(lm.stack_len)
+    let ltop = address(&var lmem) + (lm.stack_len as UInt)
+    let _ = try! adopt(&long_record, &var long_boot, ltop)
+    check(fd_entry(3).path_len == 4100, "a directory path of 4100 bytes is inherited")
+    let x = (&var X_NAME[0]) as UnsafePointer<UInt8>
+    x[0] = 0x78
+    x[1] = 0
+    // The second path buffer follows the first, so a base copied past the end
+    // of the first overwrites it.
+    let second = built_at(1) as UnsafePointer<UInt8>
+    var k = 0
+    while k < 8 {
+        second[k] = 0x42
+        k = k + 1
+    }
+    match stat_at(Dir.Fd(Fd(number: 3)), Path(addr: x as UInt, len: 1), true) {
+        case Ok(_) -> check(false, "a path taken from one over PATH_MAX is refused"),
+        case Err(e) -> check(e == Errno.ENAMETOOLONG, "a path taken from one over PATH_MAX is ENAMETOOLONG"),
+    }
+    check(second[0] == 0x42 && second[7] == 0x42, "and nothing was written past the first path buffer")
+}
+
+unsafe static var X_NAME: [UInt8; 4] = [0; 4]
+
 func main() {
+    blank_state()
+    reset()
+    blank_state()
+    inherited()
     record_to_state()
     exec_state()
     refusals()
