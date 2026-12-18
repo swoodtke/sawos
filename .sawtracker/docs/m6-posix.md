@@ -944,7 +944,7 @@ Ops sent on a connection an `Open` made (an open file description):
 | `Truncate` | length | status |
 | `SetFlags` | `O_APPEND`, `O_NONBLOCK` | status |
 | `Ioctl` | command, argument inline | the result inline; `ENOTTY` from a server that is not a terminal |
-| `Poll` | the events asked | held until one is ready (Section 3.9) |
+| `Poll` | the events asked, and a wait: 0 or not | a wait of 0 is answered at once with the events ready at that moment, none included; any other wait is held until one is ready (Section 3.9). The wait is a timeout's field, and a server today treats every nonzero value as "until ready" |
 | `Image` | - | a `Memory` holding the file, with `Map` and `Transfer`, which a spawning parent passes to `procd` (Section 4.1) |
 
 Ops on a mount handle (below): `Mount`, carrying the mounted server's
@@ -2364,7 +2364,7 @@ want (Section 5).
 | uids and gids | all 0 |
 | `getrlimit` | the real numbers: fd table room, the main stack's length |
 | `sysinfo` | totals from the user pool's `Available` |
-| `poll`/`ppoll` | one `Poll` call per fd that is not ready at once, each claim attached to a backend Waiter, then one wait, with the timeout as the wait word |
+| `poll`/`ppoll` | one `Poll` call per fd that is not ready at once, each claim attached to a backend Waiter, then one wait, with the timeout as the wait word; a zero timeout sends each `Poll` with a wait of 0 and waits for every answer, with no Timer, so it is exact whatever the host's speed (owner ruling, Dec 18) |
 | interval timers | `alarm`, `setitimer` and `getitimer` for `ITIMER_REAL`, on the signal thread's Timer (Section 3.8) |
 | `/proc` | none; toybox's self re-exec names `/bin/toybox` (Section 3.6) |
 
