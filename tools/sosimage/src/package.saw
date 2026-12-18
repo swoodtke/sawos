@@ -63,7 +63,7 @@ import sosimage.mounts.{MountPoint, mount_config}
 import sosimage.plan.{ImagePlan, plan_module, root_arena}
 import sosimage.profile.{Profile}
 import sosimage.rules.{refused}
-import sosimage.tool.{read_file, read_text, run_tool, write_file, write_lines, write_private_file}
+import sosimage.tool.{read_file, read_text, run_tool, tool_said, write_file, write_lines, write_private_file}
 
 public static PROCESS_VERSION: Int = 1
 
@@ -149,6 +149,26 @@ extension Extras {
 public struct Built {
     image: String
     elf: String
+}
+
+/// Prints, as `blade: NAME: LINE`, the lines of Blade's output `said` that
+/// say what it did to the process `name`'s image: `Compiling` the package
+/// (`(sosimg`), `Linking` it with its objects up to date, `Finished` it up
+/// to date, and its `note:` lines. The runner reads them to hold that a
+/// moved placement is a relink and a changed input a compile.
+func print_blade_said(name: String, said: String) {
+    let lines = try! said.split("\n")
+    var i = 0
+    while i < lines.len() {
+        let line = (lines.get(i) ?? "").trim()
+        var kept = line.starts_with("Compiling ") && line.contains("(sosimg")
+        kept = kept || line.starts_with("Linking ") || line.starts_with("note:")
+        kept = kept || (line.starts_with("Finished ") && line.contains("(up to date)"))
+        if kept {
+            print("blade: {name}: {line}")
+        }
+        i = i + 1
+    }
 }
 
 extension ProcessSpec {
@@ -463,7 +483,11 @@ func write_fragment(path: String, lines: &Vector<String>) -> Result<Void, BuildE
 /// after the stagger (`sosimage.build.stagger_slot`, by `p.stagger`), and a
 /// link that fails for want of that room is refused naming the image's bytes.
 /// The image a previous build left is removed first, so a build that fails
-/// leaves none to be taken for this one's.
+/// leaves none to be taken for this one's. Blade is not forced: a package
+/// built again into the same `out` under the same `name` is compiled when a
+/// compile input changed, linked again from its objects when only the script
+/// did (a moved placement), and left alone when nothing did. What Blade said
+/// of the image is printed (`print_blade_said`).
 public func build_process(profile: &Profile, name: String, package: String, out: String,
                           p: &Placement, extras: &Extras) -> Result<Built, BuildError> {
     if profile.blade.is_empty() {
@@ -509,7 +533,6 @@ public func build_process(profile: &Profile, name: String, package: String, out:
     }
     try! argv.push(profile.blade)
     try! argv.push("build")
-    try! argv.push("--force")
     try! argv.push("--optimize")
     try! argv.push(optimize_word(extras.optimize))
     try! argv.push("--target")
@@ -532,7 +555,7 @@ public func build_process(profile: &Profile, name: String, package: String, out:
         try! argv.push("{module.name}={module.dir}")
         m = m + 1
     }
-    try run_tool(&argv) catch {
+    let said = try tool_said(&argv) catch {
         // Whether the stagger is what the link lacks room for: the same link
         // in the whole slot, whose image is then measured.
         let refused_link = error.message
@@ -564,6 +587,7 @@ public func build_process(profile: &Profile, name: String, package: String, out:
         return BuildError(message: "Blade built {dir} as the process {name} and left no {made}")
     }
     try write_file(image, try read_file(made))
+    print_blade_said(name, said)
     let elf_path = "{blade_out}/{pkg}.elf"
     if script_named.equals("posix.ld") || script_named.ends_with("/posix.ld") {
         try check_page_layout(elf_path, name, pkg, manifest_named)

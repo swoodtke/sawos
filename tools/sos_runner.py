@@ -3341,6 +3341,7 @@ def _builder_said_wrong(case):
 # shared role does not have: only its image is copied.
 _SHARED_BUILDS = []             # (group, package, role, role it shared)
 _SHARE_CHECKED = set()          # groups whose shared image was built again
+_LINK_CHECKED = set()           # groups whose linked image was built again
 _SHARE_LOCK = threading.Lock()
 
 
@@ -3377,19 +3378,106 @@ def _same_image(shared, built, what):
                             "build is not the one built for the role")
 
 
+# The facts of a profile a process's compile reads. The rest of a profile
+# (the kernel's modules, objects and script) reaches no process, so two
+# profiles that agree on these compile a process alike.
+_PROCESS_FACTS = ("triple", "word_bytes", "sawc", "clang", "lld", "cc_args",
+                  "target_cpu", "features", "blade")
+
+
+def _compile_key(profile, plan, inputs, input_env):
+    """What the compile of a role's package is a function of, as a string, or
+    None for a build that does not share an output directory (see below). The
+    placement is left out: it reaches the linker script alone, so a package
+    built at two placements with one key is compiled once and linked twice."""
+    if input_env or any("env" in i for i in inputs or ()):
+        return None
+    with open(profile) as f:
+        described = json.load(f)
+    return json.dumps(
+        [[described.get(k) for k in _PROCESS_FACTS], plan,
+         [[i["name"], _file_digest(i["path"])] for i in inputs or ()]],
+        sort_keys=True)
+
+
+def _build_name(key):
+    """The name a build with the compile key `key` is made under: it names
+    the output directory Blade keeps the package's objects in, so every role
+    with this key, and every run, builds into one."""
+    return "build-" + hashlib.sha1(key.encode()).hexdigest()[:12]
+
+
+def _clear_build(pkg, arch, name):
+    """Remove what an earlier build made under `name` in the package's build
+    directory for `arch`: its process description, script, inputs, image and
+    Blade's directory, so the next build of the name compiles."""
+    out = os.path.join(pkg, ".build", arch["triple"])
+    for entry in glob.glob(os.path.join(out, f"{name}.*")) + [
+            os.path.join(out, name)]:
+        if os.path.isdir(entry):
+            shutil.rmtree(entry)
+        elif os.path.exists(entry):
+            os.remove(entry)
+
+
+def _build_apart(packager, profile, arch, pkg, role, env, plan, inputs,
+                 input_env, clear=True):
+    """`_build_process` of `role` into a directory no other build uses, made
+    empty first (`_clear_build`), which must compile: the build a shared or
+    linked image is held to. A build that only links, or does nothing, is
+    refused, since it would be held to objects as old as the ones it checks.
+    `clear` false leaves what an earlier build of the role made."""
+    if clear:
+        _clear_build(pkg, arch, role)
+    image = _build_process(packager, profile, arch, pkg, role, env, plan,
+                           inputs, input_env)
+    said = _blade_said(pkg, role)
+    if not any(line.startswith("Compiling") for line in said):
+        raise ToolError(f"{os.path.relpath(pkg, REPO_ROOT)} as {role} was "
+                        f"built to be held to, and Blade did not compile "
+                        f"it: {json.dumps(said)}")
+    return image
+
+
 def _build_or_share(shared, packager, profile, arch, pkg, role, env, plan,
                     inputs, input_env, unshared):
     """`_build_process`, or for a role whose `_share_key` is one `shared`
     holds (a dict of key to role, one package's) the image of that earlier
     role, copied. The first sharing of each group (`_GROUP`, a profile's
-    phases) is held to the build it
-    stands for: the role built again under a name of its own, which must make
-    the image the copy is. Returns the image's path."""
+    phases) is held to the build it stands for: the role built again under a
+    name of its own, which must make the image the copy is.
+
+    A role that is built is built under the name of its `_compile_key`, so
+    the roles of one package with one key, and the profiles that run one after
+    another, share an output directory: Blade compiles the package once and
+    each later placement is a link of the objects it left. The image and ELF
+    are copied to the role's own names. The first such link of each group is
+    held to a build of the role in a directory of its own, which compiles and
+    must make the image the link made. Returns the image's path."""
     key = (None if role in unshared
            else _share_key(profile, arch, role, plan, inputs, input_env))
     if key is None or key not in shared:
+        into = None
+        if key is not None:
+            ckey = _compile_key(profile, plan, inputs, input_env)
+            into = _build_name(ckey) if ckey is not None else None
+        out = os.path.join(pkg, ".build", arch["triple"])
+        linked = into is not None and os.path.exists(
+            os.path.join(out, f"{into}.sosimg"))
         image = _build_process(packager, profile, arch, pkg, role, env, plan,
-                               inputs, input_env)
+                               inputs, input_env, into)
+        if linked:
+            with _SHARE_LOCK:
+                check = _GROUP[0] not in _LINK_CHECKED
+                _LINK_CHECKED.add(_GROUP[0])
+            if check:
+                again = _build_apart(packager, profile, arch, pkg,
+                                     f"{role}-linkcheck", env, plan, inputs,
+                                     input_env)
+                _same_image(image, again,
+                            f"{os.path.relpath(pkg, REPO_ROOT)} as {role}, "
+                            "linked from the objects of an earlier "
+                            "placement,")
         if key is not None:
             shared[key] = role
         return image
@@ -3401,15 +3489,15 @@ def _build_or_share(shared, packager, profile, arch, pkg, role, env, plan,
         _SHARE_CHECKED.add(_GROUP[0])
     if check:
         probe = f"{role}-sharecheck"
-        again = _build_process(packager, profile, arch, pkg, probe, env, plan,
-                               inputs, input_env)
+        again = _build_apart(packager, profile, arch, pkg, probe, env, plan,
+                             inputs, input_env)
         _same_image(image, again, f"{os.path.relpath(pkg, REPO_ROOT)} as "
                                   f"{role}")
     return image
 
 
 def _build_process(packager, profile, arch, pkg, role, env, plan=None,
-                   inputs=None, input_env=None):
+                   inputs=None, input_env=None, into=None):
     """Have the builder build the package `pkg` as the process `role` of a
     test image (`sosimage package`); return its image's path. `plan` is a
     stock root's plan, which the builder writes as its `imageplan`; `inputs`
@@ -3421,25 +3509,162 @@ def _build_process(packager, profile, arch, pkg, role, env, plan=None,
 
     Its outputs land under the package's `.build/<triple>/`: the process
     description `<role>.process.json`, the script `<role>.ld`, Blade's own
-    directory `<role>/` and the image, `<role>.sosimg`.
+    directory `<role>/` and the image, `<role>.sosimg`. With `into`, the
+    build is made under that name (`_build_name`), whose directory Blade
+    keeps between builds, and the image and the ELFs are copied to the
+    role's own paths.
     """
     out = os.path.join(pkg, ".build", arch["triple"])
-    description = dict(version=SOSIMAGE_SCHEMA_VERSION, name=role,
+    name = into or role
+    description = dict(version=SOSIMAGE_SCHEMA_VERSION, name=name,
                        package=pkg, out=out,
                        **_process_placement(arch, role))
     if plan is not None:
         description["plan"] = plan
     if inputs:
         description["inputs"] = inputs
-    path = os.path.join(out, f"{role}.process.json")
+    path = os.path.join(out, f"{name}.process.json")
     _write_json(path, description)
     if input_env:
         env = {**env, **input_env}
-    # Modules an earlier build wrote for this role are not this build's.
-    shutil.rmtree(os.path.join(out, f"{role}.inputs"), ignore_errors=True)
+    # Modules an earlier build wrote for this name are not this build's.
+    shutil.rmtree(os.path.join(out, f"{name}.inputs"), ignore_errors=True)
     said = _run_sosimage_said(packager, ["package", profile, path], env=env)
     _BUILDER_SAID[(pkg, role)] = (*said, out)
+    if into:
+        shutil.copyfile(os.path.join(out, f"{into}.sosimg"),
+                        os.path.join(out, f"{role}.sosimg"))
+        os.makedirs(os.path.join(out, role), exist_ok=True)
+        for elf in glob.glob(os.path.join(out, into, "*.elf")):
+            shutil.copyfile(elf, os.path.join(out, role,
+                                              os.path.basename(elf)))
     return os.path.join(out, f"{role}.sosimg")
+
+
+def _blade_said(pkg, role):
+    """The lines Blade said of the last build of `role` (`sosimage package`
+    prints each as `blade: NAME: LINE`)."""
+    stdout = _BUILDER_SAID[(pkg, role)][0]
+    return [line.split(": ", 2)[2] for line in stdout.splitlines()
+            if line.startswith("blade: ")]
+
+
+def _judge_freshness(steps, moves=True):
+    """Why four builds of one package into one build directory are not what
+    Blade's freshness rules make of them, or None. Each step is the lines
+    Blade said and the image the build made: the first, at a placement, must
+    compile; the second, at another placement, must only link the objects
+    and make another image; the third, the second again, must do neither and
+    make the same image; the fourth, with another input, must compile and
+    make another image. A board whose processes run at one address
+    (`moves` false) makes the same image at both placements."""
+    names = ("the first build", "the build at another placement",
+             "the build at the same placement again",
+             "the build with another input")
+    def says(i, word):
+        return any(line.startswith(word) for line in steps[i][0])
+    if not says(0, "Compiling"):
+        return f"{names[0]} did not compile"
+    if says(1, "Compiling"):
+        return f"{names[1]} compiled again"
+    if not says(1, "Linking"):
+        return f"{names[1]} did not link"
+    if moves and steps[1][1] == steps[0][1]:
+        return f"{names[1]} kept the image of the first placement"
+    if not moves and steps[1][1] != steps[0][1]:
+        return f"{names[1]} changed an image that has no address to move"
+    if says(2, "Compiling") or says(2, "Linking"):
+        return f"{names[2]} built again"
+    if steps[2][1] != steps[1][1]:
+        return f"{names[2]} changed the image"
+    if not says(3, "Compiling"):
+        return f"{names[3]} did not compile"
+    if steps[3][1] == steps[2][1]:
+        return f"{names[3]} kept the image of the first input"
+    return None
+
+
+def _check_freshness_judge():
+    """Hold `_judge_freshness` on steps made by hand: the sequence it
+    expects passes, and each way a build can be wrong is refused."""
+    compiled = (["Compiling x v0.1.0 (sosimg, t)"], b"a")
+    linked = (["Linking x (objects up to date)"], b"b")
+    same = (["Finished x (up to date)"], b"b")
+    other = (["Compiling x v0.1.0 (sosimg, t)"], b"c")
+    if _judge_freshness([compiled, linked, same, other]) is not None:
+        raise ToolError("the freshness judge refused the expected builds")
+    refused = {
+        "a first build that does not compile":
+            [(linked[0], b"a"), linked, same, other],
+        "a moved placement that compiles":
+            [compiled, (compiled[0] + linked[0], b"b"), same, other],
+        "a moved placement that keeps the old image":
+            [compiled, (linked[0], b"a"), (same[0], b"a"), other],
+        "a moved placement that says nothing":
+            [compiled, ([], b"b"), same, other],
+        "a repeat that compiles":
+            [compiled, linked, (compiled[0], b"b"), other],
+        "a repeat that links":
+            [compiled, linked, (linked[0], b"b"), other],
+        "a repeat that changes the image":
+            [compiled, linked, (same[0], b"x"), other],
+        "a changed input that only links":
+            [compiled, linked, same, (linked[0], b"c")],
+        "a changed input that keeps the old image":
+            [compiled, linked, same, (other[0], b"b")],
+    }
+    for what, steps in refused.items():
+        if _judge_freshness(steps) is None:
+            raise ToolError(f"the freshness judge accepted {what}")
+    if _judge_freshness([compiled, (linked[0], b"a"), (same[0], b"a"),
+                         other], moves=False) is not None:
+        raise ToolError("the freshness judge refused a board whose image "
+                        "does not move")
+    if _judge_freshness([compiled, linked, same, other],
+                        moves=False) is None:
+        raise ToolError("the freshness judge accepted an image that moved "
+                        "on a board whose does not")
+
+
+def _check_blade_freshness(packager, profile, arch, env):
+    """Hold that Blade's freshness rules are what the builder's reuse of an
+    output directory relies on, on a package that takes a build input
+    (`_judge_freshness`): a package built at one placement and again at
+    another is linked and not compiled, built at the same placement again it
+    is left alone, and built with another input it is compiled."""
+    pkg = os.path.join(TESTS_DIR, "child-area-send")
+    trials = [{"name": "areatrial",
+               "path": os.path.join(pkg, "trials", f"{trial}.saw")}
+              for trial in ("refused_long", "meta")]
+    into = "freshness"
+    _clear_build(pkg, arch, into)
+    steps = []
+    for role, trial in (("child0", 0), ("child1", 0), ("child1", 0),
+                        ("child1", 1)):
+        role = f"{role}-freshness"
+        image = _build_process(packager, profile, arch, pkg, role, env, None,
+                               [trials[trial]], None, into)
+        with open(image, "rb") as f:
+            steps.append((_blade_said(pkg, role), f.read()))
+    with open(os.path.join(HAL_DIR, arch["name"], "board.toml"), "rb") as f:
+        moves = tomllib.load(f)["board"]["placement"] != "translated"
+    why = _judge_freshness(steps, moves)
+    if why is not None:
+        raise ToolError("Blade's freshness rules: " + why + ": "
+                        + json.dumps([lines for lines, _image in steps]))
+    # A check build whose directory is not cleared is built a second time
+    # from the objects of the first, and `_build_apart` must refuse it.
+    role = "child0-freshred"
+    _build_apart(packager, profile, arch, pkg, role, env, None, [trials[0]],
+                 None)
+    try:
+        _build_apart(packager, profile, arch, pkg, role, env, None,
+                     [trials[0]], None, clear=False)
+    except ToolError:
+        return
+    raise ToolError("a check build that was not cleared compiled again, or "
+                    "was not refused for not compiling")
+
 
 # The boot region table's wire format (version 6), frozen: an 8-byte header
 # (magic, version u16, count u8, boot flags u8) then `count` rows of {base: u64,
@@ -32133,6 +32358,8 @@ def _build_sosimage(blade_bin):
         os.remove(binary)
     env = _environ()
     env["SAWC"] = tc().sawc_env_value()
+    # Forced: a few seconds buys not trusting a stamp for a tool whose
+    # verdicts the whole run rests on.
     _run([blade_bin, "build", "--force"], cwd=SOSIMAGE_DIR, env=env)
     if not os.path.exists(binary):
         raise ToolError(f"blade built the image builder and left no {binary}")
@@ -33567,6 +33794,8 @@ def _check_vendored_musl(blade_bin):
 
     env = _environ()
     env["SAWC"] = tc().sawc_env_value()
+    # Forced: a few seconds buys not trusting a stamp for a tool whose
+    # verdicts the whole run rests on.
     _run([blade_bin, "build", "--force"], cwd=VENDOR_DIR, env=env)
     vendor = os.path.join(VENDOR_DIR, ".build", "host", "vendor")
     if not os.path.exists(vendor):
@@ -33604,6 +33833,8 @@ def _check_vendored_compilerrt(blade_bin):
 
     env = _environ()
     env["SAWC"] = tc().sawc_env_value()
+    # Forced: a few seconds buys not trusting a stamp for a tool whose
+    # verdicts the whole run rests on.
     _run([blade_bin, "build", "--force"], cwd=VENDOR_DIR, env=env)
     vendor = os.path.join(VENDOR_DIR, ".build", "host", "vendor")
     if not os.path.exists(vendor):
@@ -34525,6 +34756,8 @@ def _netpeer_binary(blade_bin):
         os.remove(binary)
     env = _environ()
     env["SAWC"] = tc().sawc_env_value()
+    # Forced: a few seconds buys not trusting a stamp for a tool whose
+    # verdicts the whole run rests on.
     _run([blade_bin, "build", "--force"], cwd=NETPEER_DIR, env=env)
     if not os.path.exists(binary):
         raise ToolError(f"blade built the network peer and left no {binary}")
@@ -35073,6 +35306,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             if pkg not in packages:
                 packages.append(pkg)
         env = _blade_env_under(clang, cases)
+        _check_blade_freshness(packager, profile, arch, env)
         # A stock root's plan and a child's inputs, by the role it is built
         # as.
         builds = _case_builds(cases)
@@ -48198,6 +48432,7 @@ def main():
                     _check_case_timeout()
                     _check_timing_unwritable()
                     _check_build_sharing()
+                    _check_freshness_judge()
                     _check_command_profile()
                     _lap("wipe and seed checks")
         except ToolError as e:

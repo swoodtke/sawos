@@ -489,6 +489,31 @@ images and regions their description's build placed. `src/profile.saw`,
 `src/image.saw` and `src/package.saw` state the three schemas. A builder
 failure is the case's build error, with the builder's message.
 
+**Process builds are not forced.** Blade's own freshness check decides what a
+process build does: it compiles the package when a compile input changed
+(sources, generated modules, flags, target, an INCLUDEd script, the compiler),
+links the objects again when only the linker script did, and leaves it alone
+when nothing did. The runner builds each role under the name of its compile
+key (`_compile_key`: the profile's process facts, the plan and the input
+files' bytes; not the placement), so the roles of one package that differ only
+in placement, and the profiles that run one after another, share one output
+directory: one compile, a link for each placement, and the image and ELFs
+copied to the role's own paths (`_build_process`'s `into`). A package's roles
+are built one after another, as before, and different packages in parallel.
+The first such link of each profile phase is held to a build of the role in a
+directory of its own (`-linkcheck`, as the sharing check's is `-sharecheck`),
+emptied first and held to have compiled (`_build_apart`), and the image of the
+link must be the one it made. `_check_blade_freshness` builds one package at a
+placement, at another, at the other again and with another input, and holds
+what Blade said of each (`_judge_freshness`, with its own red cases in
+`_check_freshness_judge`); it also holds that a check build whose directory is
+not emptied is refused. `sosimage` prints those lines as `blade: NAME:
+LINE`. The runner calls the compiler's stage-2 binary, not the `bin/sawc`
+shim, which has the compiler's builder check its stages on every call
+(`_use_stage_compiler`). `--force` stays on the builds of the image builder,
+the vendor tool and the network peer: tools whose verdicts the whole run
+rests on, a few seconds each.
+
 `sosimage board` holds a board file to the tree (`hal` is the file's own
 directory), to the profile (triple, C flags, the processor and the target
 features, every module but the kernel's own both ways, the flash's length,
