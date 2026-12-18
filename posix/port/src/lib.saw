@@ -31,14 +31,14 @@
 //! runtime to allocate the table they are kept in.
 
 import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, QuotaKind, SosStatus, BootSet, BootHandleKind,
-            PipeInlet, PipeOutlet, PipeHandles, PipeAreas, PipeMsg, HandleInfo, HandleKind, SystemRight,
+            PipeInlet, PipeOutlet, PipeReply, PipeHandles, PipeAreas, PipeMsg, HandleInfo, HandleKind, SystemRight,
             ProcessRight,
             BOOT_SET_STORAGE_WORDS, sos_handle_info}
 import sos.rt.{ThreadBlock, enter_thread_block}
 import bootplan.{RESERVED_TAG_FIRST}
 import procproto.{FD_ROOM, TAG_FD, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD,
                   TAG_SIGNALS, fd_tag}
-import sosposix.core.io.{IoCall, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED, NAMESPACE}
+import sosposix.core.io.{IoCall, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED, CALL_PENDING, NAMESPACE}
 import sosposix.core.port.{Port, install}
 import sosposix.core.start.{Boot, BootKind, Layout, StartError, adopt, check_system, check_tags,
                             describe, measure,
@@ -106,6 +106,9 @@ struct Kept {
     early_b: Held?
     /// Fd n's inlet, at index n, claimed by `sosposix_init`.
     inlets: Vector<PipeInlet?>
+    /// The claim of the request `post_conn` left unanswered: a transfer's
+    /// `Begin`, kept until it is resolved or dropped.
+    claim: PipeReply?
 }
 
 extension Kept: NoCopy {}
@@ -254,6 +257,58 @@ extension Kept {
         }
     }
 
+    /// Post the request `c` describes on connection `conn`'s inlet, with no
+    /// lends, and keep its claim in place of waiting for the answer. A claim
+    /// already kept is dropped.
+    func post_conn(&var self, conn: Int, c: UnsafePointer<IoCall>) unsafe -> Int {
+        if conn < 0 || conn >= self.inlets.len() || self.inlets[conn] == None {
+            return CALL_FAILED
+        }
+        self.claim = None
+        match self.inlets[conn]!.post(&c[0].body, c[0].body_len) {
+            case Ok(claim) -> {
+                self.claim = move claim
+                CALL_OK
+            },
+            case Err(status) -> if status == SosStatus.PeerClosed { CALL_PEER_CLOSED } else { CALL_FAILED },
+        }
+    }
+
+    /// The answer of the kept claim, copied into the reply of `c`, and the
+    /// claim spent. Without `wait` an answer not yet there is `CALL_PENDING`,
+    /// and the claim stays.
+    func resolve_claim(&var self, c: UnsafePointer<IoCall>, wait: Int) unsafe -> Int {
+        if self.claim == None {
+            return CALL_FAILED
+        }
+        if wait == 0 {
+            match self.claim!.ready() {
+                case Ok(arrived) -> if not arrived { return CALL_PENDING },
+                case Err(_) -> {
+                    self.claim = None
+                    return CALL_PEER_CLOSED
+                },
+            }
+        }
+        guard let claim = self.claim.take() else {
+            return CALL_FAILED
+        }
+        match (move claim).resolve() {
+            case Ok(delivered) -> {
+                var msg = move delivered
+                c[0].reply = msg.bytes
+                c[0].reply_len = msg.len
+                CALL_OK
+            },
+            case Err(status) -> if status == SosStatus.PeerClosed { CALL_PEER_CLOSED } else { CALL_FAILED },
+        }
+    }
+
+    /// Let go of the kept claim, if there is one.
+    func drop_claim(&var self) {
+        self.claim = None
+    }
+
     /// Release connection `conn`'s inlet.
     func release_conn(&var self, conn: Int) {
         if conn >= 0 && conn < self.inlets.len() {
@@ -386,7 +441,7 @@ func _start(boot: UInt) unsafe -> Never {
     var kept = Kept(system: None, process: None, pool: None, clock: None, namespace: None,
                     piped: None, proc: None, signals: None, guard_memory: None,
                     guard_map: None, held: Vector<Held>(), early_a: None, early_b: None,
-                    inlets: Vector<PipeInlet?>())
+                    inlets: Vector<PipeInlet?>(), claim: None)
     KEPT_AT = ((&var kept) as UnsafePointer<Kept>) as UInt
     var layout = Layout(sp: 0, argc: 0, argv: 0, envp: 0)
     start(boot, &var kept, &var layout)
@@ -468,6 +523,7 @@ func start(boot: UInt, kept: &var Kept, layout: &var Layout) unsafe {
         panic("sosposix: start-up: the spawn record cannot be unmapped: {}", error)
     }
     install(Port(exit: port_exit, random: port_random, call: port_call, close: port_close,
+                 post: port_post, resolve: port_resolve, drop_claim: port_drop_claim,
                  now: port_now, pool_total: port_pool, chunk_new: port_chunk_new,
                  chunk_free: port_chunk_free))
 }
@@ -554,6 +610,25 @@ func port_random(at: UInt, len: UInt) unsafe sync -> Int {
 func port_call(conn: Int, call: UInt) unsafe sync -> Int {
     let kept = view().at as UnsafePointer<Kept>
     kept[0].call_conn(conn, call as UnsafePointer<IoCall>)
+}
+
+/// The core's `post`: the request at `call`, posted on connection `conn`'s
+/// inlet with its claim kept.
+func port_post(conn: Int, call: UInt) unsafe sync -> Int {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].post_conn(conn, call as UnsafePointer<IoCall>)
+}
+
+/// The core's `resolve`: the kept claim's answer into the record at `call`.
+func port_resolve(call: UInt, wait: Int) unsafe sync -> Int {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].resolve_claim(call as UnsafePointer<IoCall>, wait)
+}
+
+/// The core's `drop_claim`: let go of the kept claim.
+func port_drop_claim() unsafe sync {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].drop_claim()
 }
 
 /// The core's `close`: release connection `conn`'s inlet.

@@ -6,18 +6,22 @@
 
 import nscore.areas.{Source}
 import nscore.fake.{Lent, Net}
+import nscore.descs.{O_APPEND}
+import nscore.harness.{open_at as server_open, serve}
 import nscore.mounts.{Point}
-import nscore.port.{Conn}
+import nscore.port.{Conn, Ob}
 import nscore.serve.{NsCore}
 import nscore.testfs.{TestFs}
 import nscore.tree.{FileId}
-import nsproto.{DirRead, FileKind, Frame, NsErr, NsOp, NsStat, Reply, Request}
+import nsproto.{DirRead, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, NsErr, NsOp, NsStat, Reply,
+                Request}
 import sosposix.cabi.views.{CBytes, CBytesMut, Fd, Path}
 import sosposix.core.errno.{Errno}
-import sosposix.core.files.{DIR_ANSWER_MAX, Whence, open_at, read, read_at, read_dir, seek,
+import sosposix.core.files.{DIR_ANSWER_MAX, Whence, open_at, read, read_at, read_dir, read_vec, seek,
                             set_status_flags, stat_at, stat_fd, stat_of, write_at}
 import sosposix.core.info.{TimeSpec}
-import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, IoCall, NAMESPACE, write}
+import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, CALL_PENDING, IoCall, NAMESPACE,
+                         write, write_vec}
 import sosposix.core.names.{UTIME_NOW, access_at, chdir, chdir_fd, chmod_at, chmod_fd,
                             chown_at, chown_fd, cwd, link_at, make_dir_at, rename_at, statfs_at,
                             times_at, umask, unlink_at}
@@ -49,6 +53,8 @@ struct Seen {
     a0: Int
     a1: Int
     conn: Int
+    flags: UInt8
+    b: UInt64
 }
 
 /// The words of the last request.
@@ -61,7 +67,7 @@ struct Last {
     d: UInt64
 }
 
-static BLANK: Seen = Seen(op: NsOp.Stat, asked: 0, a0: 0, a1: 0, conn: 0)
+static BLANK: Seen = Seen(op: NsOp.Stat, asked: 0, a0: 0, a1: 0, conn: 0, flags: 0, b: 0)
 
 unsafe static var SEEN: [Seen; 64] = [BLANK; 64]
 unsafe static var SEEN_N: Int = 0
@@ -79,6 +85,12 @@ unsafe static var STAMP: [UInt8; 16] = [0; 16]
 unsafe static var STAMP_N: Int = 0
 /// From this call number on every answer is a count of 0, or -1.
 unsafe static var ZERO_FROM: Int = -1
+/// The resolve of the kept claim answers that the server dropped its
+/// obligation.
+unsafe static var RESOLVE_GONE: Bool = false
+/// The resolve of the kept claim answers that the answer is not there yet
+/// when it is not asked to wait.
+unsafe static var RESOLVE_LATE: Bool = false
 /// Before this call number is served the tree changes: its first node is
 /// removed, and a file `/xyz` is made in its place when `HOOK_ADD`, or -1.
 unsafe static var HOOK_AT: Int = -1
@@ -89,6 +101,16 @@ unsafe static var HOOK_FROM: Int = -1
 unsafe static var HOOK_LENS: [Int; 8] = [0; 8]
 unsafe static var HOOK_N: Int = 0
 unsafe static var HOOK_I: Int = 0
+/// The claim of the posted request, or -1, and how many claims the core let go.
+unsafe static var CLAIM_E: Int = -1
+unsafe static var DROPPED_N: Int = 0
+/// A second client's write of 100 bytes to be put on description
+/// `INJECT_SLOT` as the server's inbox after call number `INJECT_AT` (or -1),
+/// its exchange, and whether the server held it.
+unsafe static var INJECT_AT: Int = -1
+unsafe static var INJECT_SLOT: Int = 0
+unsafe static var INJECT_E: Int = -1
+unsafe static var INJECT_HELD: Bool = false
 /// The connections the core released.
 unsafe static var CLOSED_N: Int = 0
 unsafe static var CLOSED_LAST: Int = -1
@@ -189,7 +211,8 @@ func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
         k = k + 1
     }
     if number < 64 {
-        SEEN[number] = Seen(op: req.op, asked: Int.from(truncating: req.a), a0: a0, a1: a1, conn: conn)
+        SEEN[number] = Seen(op: req.op, asked: Int.from(truncating: req.a), a0: a0, a1: a1,
+                            conn: conn, flags: req.flags, b: req.b)
     }
     var source = Source.Ns
     if conn != NAMESPACE {
@@ -244,7 +267,118 @@ func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
         SLOT_OF[c[0].adopt] = core[0].descs.slot_of(Conn(id: net[0].carried(e)))
     }
     net[0].release(e)
+    if number == INJECT_AT {
+        inject(net, core, fs)
+    }
     CALL_OK
+}
+
+/// A second client's write arrives at the server between two requests of the
+/// core's.
+func inject(net: UnsafePointer<Net>, core: UnsafePointer<NsCore>,
+            fs: UnsafePointer<TestFs>) unsafe {
+    INJECT_E = net[0].call(0, Source.Desc(INJECT_SLOT), &Request.write(100), 2,
+                           Lent.filled(100, 0x5A), Lent.absent())
+    while let inc = net[0].take(0) {
+        core[0].request(&var net[0], &var fs[0], &inc)
+    }
+    INJECT_HELD = not net[0].answered(INJECT_E)
+}
+
+/// A request posted: the server takes it, and the core keeps its claim. The
+/// server may hold it.
+func fake_post(conn: Int, call: UInt) unsafe sync -> Int {
+    let c = call as UnsafePointer<IoCall>
+    let number = SEEN_N
+    SEEN_N = SEEN_N + 1
+    if number == FAIL_AT {
+        return CALL_PEER_CLOSED
+    }
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<NsCore>
+    let fs = FS_AT as UnsafePointer<TestFs>
+    var body = Frame.zeroed(c[0].body_len)
+    body.bytes = c[0].body
+    let req = try Request.decode(&body) catch {
+        panic("the core sent a body the wire refuses")
+    }
+    LAST = Last(op: req.op, flags: req.flags, a: req.a, b: req.b, c: req.c, d: req.d)
+    if number < 64 {
+        SEEN[number] = Seen(op: req.op, asked: Int.from(truncating: req.a), a0: 0, a1: 0,
+                            conn: conn, flags: req.flags, b: req.b)
+    }
+    if CLAIM_E >= 0 {
+        panic("the core posted a second request with a claim kept")
+    }
+    CLAIM_E = net[0].call(0, Source.Desc(SLOT_OF[conn]), &req, 1, Lent.absent(), Lent.absent())
+    guard let inc = net[0].take(0) else {
+        panic("the request did not arrive")
+    }
+    core[0].request(&var net[0], &var fs[0], &inc)
+    CALL_OK
+}
+
+/// The kept claim's answer, as a resolve takes it. A resolve that waits for an
+/// answer the server never made would not return, and is a failure.
+func fake_resolve(call: UInt, wait: Int) unsafe sync -> Int {
+    let c = call as UnsafePointer<IoCall>
+    let net = NET_AT as UnsafePointer<Net>
+    if CLAIM_E < 0 {
+        return CALL_FAILED
+    }
+    if RESOLVE_GONE {
+        let core = CORE_AT as UnsafePointer<NsCore>
+        let fs = FS_AT as UnsafePointer<TestFs>
+        net[0].drop_claim(CLAIM_E)
+        core[0].abandoned(&var net[0], &var fs[0], Ob(id: CLAIM_E))
+        net[0].release(CLAIM_E)
+        CLAIM_E = -1
+        return CALL_PEER_CLOSED
+    }
+    if RESOLVE_LATE && wait == 0 {
+        return CALL_PENDING
+    }
+    if not net[0].answered(CLAIM_E) && ZERO_FROM >= 0 {
+        // The pieces were answered by the test, so the server's transfer is
+        // still open: its end is the test's too, and the count it moved is 0.
+        let core = CORE_AT as UnsafePointer<NsCore>
+        let fs = FS_AT as UnsafePointer<TestFs>
+        net[0].drop_claim(CLAIM_E)
+        core[0].abandoned(&var net[0], &var fs[0], Ob(id: CLAIM_E))
+        net[0].release(CLAIM_E)
+        CLAIM_E = -1
+        let zero = Reply.count(0)
+        c[0].reply = zero.bytes
+        c[0].reply_len = zero.len
+        return CALL_OK
+    }
+    if not net[0].answered(CLAIM_E) {
+        if wait == 0 {
+            return CALL_PENDING
+        }
+        panic("the core waits for an answer the server never makes")
+    }
+    let reply = net[0].reply(CLAIM_E)
+    c[0].reply = reply.bytes
+    c[0].reply_len = reply.len
+    net[0].release(CLAIM_E)
+    CLAIM_E = -1
+    CALL_OK
+}
+
+/// The claim let go: the server is told, as the kernel tells it.
+func fake_drop() unsafe sync {
+    if CLAIM_E < 0 {
+        return
+    }
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<NsCore>
+    let fs = FS_AT as UnsafePointer<TestFs>
+    net[0].drop_claim(CLAIM_E)
+    core[0].abandoned(&var net[0], &var fs[0], Ob(id: CLAIM_E))
+    net[0].release(CLAIM_E)
+    CLAIM_E = -1
+    DROPPED_N = DROPPED_N + 1
 }
 
 /// A byte buffer of the test's memory.
@@ -335,6 +469,8 @@ func rig(net: &var Net, core: &var NsCore, fs: &var TestFs) unsafe {
     OVER_AT = -1
     STAMP_N = 0
     ZERO_FROM = -1
+    RESOLVE_GONE = false
+    RESOLVE_LATE = false
     HOOK_AT = -1
     HOOK_ADD = false
     HOOK_FROM = -1
@@ -342,6 +478,11 @@ func rig(net: &var Net, core: &var NsCore, fs: &var TestFs) unsafe {
     HOOK_I = 0
     CLOSED_N = 0
     CLOSED_LAST = -1
+    CLAIM_E = -1
+    DROPPED_N = 0
+    INJECT_AT = -1
+    INJECT_E = -1
+    INJECT_HELD = false
     var i = 0
     while i < 128 {
         SLOT_OF[i] = -1
@@ -351,6 +492,7 @@ func rig(net: &var Net, core: &var NsCore, fs: &var TestFs) unsafe {
 
 func main() {
     install(Port(exit: fake_exit, random: fake_random, call: fake_call, close: fake_close,
+                 post: fake_post, resolve: fake_resolve, drop_claim: fake_drop,
                  now: fake_now, pool_total: fake_pool, chunk_new: fake_chunk_new,
                  chunk_free: fake_chunk_free))
     paths()
@@ -360,6 +502,9 @@ func main() {
     reads()
     short_answers()
     positional()
+    transfers()
+    vectors()
+    held()
     seeking()
     stats()
     directories()
@@ -369,6 +514,9 @@ func main() {
     owners()
     failures()
     refusals_before_requests()
+    first_piece_fails()
+    claim_gone()
+    claim_late()
     long_names()
     partial_rooms()
     room_edges()
@@ -681,17 +829,18 @@ func reads() unsafe {
     // are left.
     let rest = count_of(read(Fd(number: fd), buf_mut(20_000)))
     check(rest == 3515, "a read longer than the file is the file's rest")
-    check(SEEN_N == 6 && SEEN[5].asked == 8192, "its one request asked 8 KiB")
+    check(SEEN_N == 7 && SEEN[5].op == NsOp.Begin && SEEN[5].asked == 20_000
+          && SEEN[6].asked == 8192, "a Begin of the 20000 asked for, and a piece of 8 KiB")
     check(count_of(read(Fd(number: fd), buf_mut(100))) == 0, "at the end of the file a read is 0")
 
-    // A long read loops by 8 KiB.
+    // A long read is a transfer, its pieces 8 KiB each.
     check(seek(Fd(number: fd), 0, Whence.Set).is_ok(), "rewind")
     let before = SEEN_N
     clear_data(40_000)
     check(count_of(read(Fd(number: fd), buf_mut(20_000))) == 20_000, "20000 bytes whole")
-    check(SEEN_N == before + 3, "in three requests")
-    check(SEEN[before].asked == 8192 && SEEN[before + 1].asked == 8192
-          && SEEN[before + 2].asked == 3616, "of 8192, 8192 and 3616")
+    check(SEEN_N == before + 4 && SEEN[before].op == NsOp.Begin, "a Begin and three pieces")
+    check(SEEN[before + 1].asked == 8192 && SEEN[before + 2].asked == 8192
+          && SEEN[before + 3].asked == 3616, "of 8192, 8192 and 3616")
     check(data_is_counting(20_000), "the bytes are the file's, in order")
     check(net.violations == 0, "no area op outside what was lent")
 }
@@ -726,7 +875,8 @@ func short_answers() unsafe {
     let f = try! open_at(Dir.Cwd, cstr(0, "/f"), ro, Mode(bits: 0))
     let before = SEEN_N
     check(count_of(read(Fd(number: f), buf_mut(30_000))) == 12_000, "a file read to its end")
-    check(SEEN_N == before + 2 && SEEN[before + 1].asked == 8192, "its second request answered short")
+    check(SEEN_N == before + 3 && SEEN[before + 2].asked == 8192, "its second piece answered short")
+    check(CLAIM_E == -1 && DROPPED_N == 0, "and the claim of its Begin was resolved")
 
     let g = try! open_at(Dir.Cwd, cstr(0, "/dev"), ro, Mode(bits: 0))
     check(fd_entry(g).kind == (FdKind.CharDevice as UInt8), "a character device")
@@ -738,9 +888,10 @@ func short_answers() unsafe {
 
     // After progress, a failure is the bytes; with none it is the error.
     check(seek(Fd(number: f), 0, Whence.Set).is_ok(), "rewind")
-    FAIL_AT = SEEN_N + 1
+    FAIL_AT = SEEN_N + 2
     check(count_of(read(Fd(number: f), buf_mut(20_000))) == 8192,
-          "a server that goes after the first request leaves its 8192 bytes")
+          "a server that goes after the first piece leaves its 8192 bytes")
+    check(CLAIM_E == -1 && DROPPED_N == 1, "a transfer that was cut lets its claim go")
     FAIL_AT = SEEN_N
     check(fails(read(Fd(number: f), buf_mut(20_000)), Errno.EIO),
           "and with nothing read it is EIO")
@@ -763,7 +914,12 @@ func positional() unsafe {
 
     clear_data(40_000)
     check(count_of(read_at(Fd(number: fd), buf_mut(10_000), 5000)) == 10_000, "pread 10000 at 5000")
-    check((LAST.flags & 1) != 0, "the request carries an explicit offset")
+    let begin = SEEN_N - 3
+    check(SEEN[begin].op == NsOp.Begin && SEEN[begin].asked == 10_000, "a Begin of 10000")
+    check((SEEN[begin].flags & 1) != 0 && SEEN[begin].b == 5000, "it carries the explicit start")
+    check((SEEN[begin + 1].flags & 1) == 0 && (SEEN[begin + 1].flags & 2) != 0
+          && SEEN[begin + 1].asked == 8192 && SEEN[begin + 2].asked == 1808,
+          "its pieces carry the token and no offset")
     var i = 0
     var ok = true
     while i < 10_000 {
@@ -771,11 +927,19 @@ func positional() unsafe {
         i = i + 1
     }
     check(ok, "the bytes are those from 5000")
+    check(count_of(read_at(Fd(number: fd), buf_mut(100), 7000)) == 100, "pread of 100 at 7000")
+    check(SEEN[SEEN_N - 1].op == NsOp.Read && (SEEN[SEEN_N - 1].flags & FLAG_OFFSET) != 0
+          && SEEN[SEEN_N - 1].b == 7000, "is one request that carries the offset")
     check(count_of(read(Fd(number: fd), buf_mut(10))) == 10, "a plain read")
     check(DATA[0] == 3, "starts at 0: the pread moved no offset")
 
     fill_data(10_000, 11)
     check(count_of(write_at(Fd(number: fd), buf_in(10_000), 100)) == 10_000, "pwrite 10000 at 100")
+    let wbegin = SEEN_N - 3
+    check(is_begin(wbegin, true, 10_000) && (SEEN[wbegin].flags & FLAG_OFFSET) != 0
+          && SEEN[wbegin].b == 100, "a Begin of 10000 with its start")
+    check(is_piece(wbegin + 1, NsOp.Write, 8192) && is_piece(wbegin + 2, NsOp.Write, 1808),
+          "and pieces that carry the token and no offset")
     var good = true
     i = 0
     while i < 10_000 {
@@ -784,9 +948,283 @@ func positional() unsafe {
     }
     check(good, "the file holds the bytes from 100")
     check(fs.byte(file, 99) == (((99) * 7 + 3) % 251) as UInt8, "and not before them")
+    check(count_of(write_at(Fd(number: fd), buf_in(50), 3000)) == 50, "pwrite of 50 at 3000")
+    check(SEEN[SEEN_N - 1].op == NsOp.Write && (SEEN[SEEN_N - 1].flags & FLAG_OFFSET) != 0
+          && SEEN[SEEN_N - 1].b == 3000, "is one request that carries the offset")
     check(fails(read_at(Fd(number: fd), buf_mut(10), 0 - 1), Errno.EINVAL), "a negative offset is EINVAL")
     check(fails(write_at(Fd(number: fd), buf_in(10), 0 - 1), Errno.EINVAL), "so is a pwrite's")
     check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Whether request `at` is a `Begin` of `total` bytes, a write when `write`.
+func is_begin(at: Int, write: Bool, total: Int) unsafe -> Bool {
+    let is_write = (SEEN[at].flags & FLAG_WRITE) != 0
+    SEEN[at].op == NsOp.Begin && SEEN[at].asked == total && is_write == write
+}
+
+/// Whether request `at` is a piece of `len` bytes, of a transfer's token and
+/// with no offset of its own.
+func is_piece(at: Int, op: NsOp, len: Int) unsafe -> Bool {
+    let marks = SEEN[at].flags & (FLAG_TOKEN | FLAG_OFFSET)
+    SEEN[at].op == op && SEEN[at].asked == len && marks == FLAG_TOKEN
+}
+
+/// Whether the first `n` bytes of the test's memory are the file's from byte
+/// `start`, in the pattern `make_file` writes.
+func data_is_file_from(start: Int, n: Int) unsafe -> Bool {
+    var i = 0
+    while i < n {
+        if DATA[i] != (((start + i) * 7 + 3) % 251) as UInt8 { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Whether file bytes `from` to `from + n` are `fill_data(_, seed)`'s first
+/// `n`.
+func file_is_data(fs: &TestFs, f: FileId, from: Int, n: Int, seed: Int) -> Bool {
+    var i = 0
+    while i < n {
+        if fs.byte(f, from + i) != ((i * 7 + seed) % 251) as UInt8 { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// A write of 100 bytes by a second client on `slot`, and whether the server
+/// answered it at once.
+func second_write_answered(net: &var Net, core: &var NsCore, fs: &var TestFs,
+                           slot: Int) -> Bool {
+    let e = net.call(0, Source.Desc(slot), &Request.write(100), 2, Lent.filled(100, 0x5A),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    net.answered(e)
+}
+
+/// A request of more than 8 KiB on a regular file is a posted `Begin` and
+/// pieces that carry its token, whichever call makes it, and its claim is
+/// resolved at the end; one of 8 KiB or less is one plain request.
+func transfers() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let file = make_file(&var fs, "/f", 30_000)
+    let out = fs.add_file("/w", "")
+    let rw = flags(Access.ReadWrite)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/f"), rw, Mode(bits: 0))
+    SEEN_N = 1
+
+    // Reads.
+    clear_data(40_000)
+    check(count_of(read(Fd(number: fd), buf_mut(8192))) == 8192, "8192 bytes")
+    check(SEEN_N == 2 && SEEN[1].op == NsOp.Read && (SEEN[1].flags & FLAG_TOKEN) == 0,
+          "are one plain request and no Begin")
+    check(count_of(read(Fd(number: fd), buf_mut(8193))) == 8193, "8193 bytes")
+    check(SEEN_N == 5 && is_begin(2, false, 8193) && is_piece(3, NsOp.Read, 8192)
+          && is_piece(4, NsOp.Read, 1), "are a read Begin and two pieces")
+    check(CLAIM_E == -1 && DROPPED_N == 0, "and its claim is resolved, not let go")
+    check(data_is_file_from(8192, 8193), "the bytes are the file's from the offset")
+    check(count_of(seek(Fd(number: fd), 0, Whence.Cur)) == 16_385, "the offset is after them")
+
+    // A transfer is one only on a regular file.
+    let dev = fs.add_node("/dev", FileKind.CharDevice)
+    fs.nodes[dev.id as Int - 1].size = 20_000
+    let g = try! open_at(Dir.Cwd, cstr(0, "/dev"), flags(Access.ReadOnly), Mode(bits: 0))
+    let at_dev = SEEN_N
+    check(count_of(read(Fd(number: g), buf_mut(20_000))) == 8192, "a device's read")
+    check(SEEN_N == at_dev + 1 && SEEN[at_dev].op == NsOp.Read, "is a request, never a Begin")
+
+    // Writes.
+    let w = try! open_at(Dir.Cwd, cstr(0, "/w"), rw, Mode(bits: 0))
+    fill_data(30_000, 5)
+    let before = SEEN_N
+    check(count_of(write(Fd(number: w), buf_in(8192))) == 8192, "a write of 8192 bytes")
+    check(SEEN_N == before + 1 && SEEN[before].op == NsOp.Write
+          && (SEEN[before].flags & FLAG_TOKEN) == 0, "is one plain request")
+    check(count_of(write(Fd(number: w), buf_in(20_000))) == 20_000, "a write of 20000")
+    check(SEEN_N == before + 5 && is_begin(before + 1, true, 20_000)
+          && is_piece(before + 2, NsOp.Write, 8192) && is_piece(before + 3, NsOp.Write, 8192)
+          && is_piece(before + 4, NsOp.Write, 3616), "is a write Begin and three pieces")
+    check(CLAIM_E == -1 && DROPPED_N == 0, "its claim is resolved")
+    check(fs.size_of(out) == 28_192, "28192 bytes are written")
+    check(count_of(seek(Fd(number: w), 0, Whence.Cur)) == 28_192, "the offset is after them")
+    check(file_is_data(&fs, out, 8192, 20_000, 5), "the bytes are the caller's, in order")
+
+    // A transfer in a direction the description was not opened for is refused
+    // by its Begin, and the call answers the Begin's error.
+    let ro_fd = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadOnly), Mode(bits: 0))
+    let wo_fd = try! open_at(Dir.Cwd, cstr(0, "/w"), flags(Access.WriteOnly), Mode(bits: 0))
+    let writes = fs.writes
+    check(fails(write(Fd(number: ro_fd), buf_in(20_000)), Errno.EBADF),
+          "a long write to a read-only description is EBADF")
+    check(fails(read(Fd(number: wo_fd), buf_mut(20_000)), Errno.EBADF),
+          "a long read of a write-only one is EBADF")
+    check(fs.writes == writes && CLAIM_E == -1, "nothing was written, and no claim is kept")
+
+    // A Begin that cannot be posted sends no piece.
+    let posted = SEEN_N
+    FAIL_AT = SEEN_N
+    check(fails(write(Fd(number: w), buf_in(20_000)), Errno.EIO), "a Begin the server is gone for is EIO")
+    check(SEEN_N == posted + 1 && CLAIM_E == -1, "and no piece follows it")
+    FAIL_AT = -1
+    check(fs.size_of(file) == 30_000, "the other file is as it was")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// `readv` and `writev` over a transfer, in pieces of up to two areas of at
+/// most 4 KiB.
+func vectors() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 30_000)
+    let out = fs.add_file("/w", "")
+    let rw = flags(Access.ReadWrite)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/f"), rw, Mode(bits: 0))
+    let w = try! open_at(Dir.Cwd, cstr(0, "/w"), rw, Mode(bits: 0))
+    SEEN_N = 1
+
+    // Three vectors of 22100 bytes: a Begin, and pieces of two areas.
+    var bufs = Vector<CBytesMut>()
+    try! bufs.push(CBytesMut(addr: data_at(), len: 100))
+    try! bufs.push(CBytesMut(addr: data_at() + 100, len: 9000))
+    try! bufs.push(CBytesMut(addr: data_at() + 9100, len: 13_000))
+    clear_data(40_000)
+    check(count_of(read_vec(Fd(number: fd), &bufs)) == 22_100, "a readv of 22100 bytes")
+    check(SEEN_N == 6 && is_begin(1, false, 22_100), "is a Begin")
+    check(is_piece(2, NsOp.Read, 4196) && SEEN[2].a0 == 100 && SEEN[2].a1 == 4096,
+          "and a piece of the first vector and 4 KiB of the next")
+    check(is_piece(3, NsOp.Read, 4904) && SEEN[3].a0 == 4096 && SEEN[3].a1 == 808, "then the rest of it")
+    check(is_piece(4, NsOp.Read, 8192) && SEEN[4].a0 == 4096 && SEEN[4].a1 == 4096,
+          "then two 4 KiB areas of the last")
+    check(is_piece(5, NsOp.Read, 4808), "and its rest")
+    check(data_is_file_from(0, 22_100), "the bytes are the file's, in order, across the vectors")
+    check(CLAIM_E == -1 && DROPPED_N == 0, "and the claim is resolved")
+
+    // A readv of 8192 bytes or less is one plain request.
+    var small = Vector<CBytesMut>()
+    try! small.push(CBytesMut(addr: data_at(), len: 100))
+    try! small.push(CBytesMut(addr: data_at() + 100, len: 100))
+    let at = SEEN_N
+    check(count_of(read_vec(Fd(number: fd), &small)) == 200, "a readv of 200 bytes")
+    check(SEEN_N == at + 1 && SEEN[at].op == NsOp.Read && SEEN[at].a0 == 100 && SEEN[at].a1 == 100
+          && (SEEN[at].flags & FLAG_TOKEN) == 0, "is one request with an area for each")
+
+    // The end of the file ends the transfer, and its claim is still resolved.
+    check(count_of(seek(Fd(number: fd), 28_000, Whence.Set)) == 28_000, "seek near the end")
+    var tail = Vector<CBytesMut>()
+    try! tail.push(CBytesMut(addr: data_at(), len: 5000))
+    try! tail.push(CBytesMut(addr: data_at() + 5000, len: 5000))
+    let end_at = SEEN_N
+    check(count_of(read_vec(Fd(number: fd), &tail)) == 2000, "a readv across the end of the file")
+    check(SEEN_N == end_at + 2 && is_begin(end_at, false, 10_000),
+          "is a Begin and the piece that came up short")
+    check(CLAIM_E == -1 && DROPPED_N == 0, "whose claim is resolved")
+
+    // Nothing to read, a directory, a closed fd, a device.
+    let none = Vector<CBytesMut>()
+    let idle = SEEN_N
+    check(count_of(read_vec(Fd(number: fd), &none)) == 0 && SEEN_N == idle, "no vectors send nothing")
+    let _ = fs.add_dir("/d")
+    let d = try! open_at(Dir.Cwd, cstr(0, "/d"), flags(Access.ReadOnly), Mode(bits: 0))
+    let before_dir = SEEN_N
+    check(fails(read_vec(Fd(number: d), &small), Errno.EISDIR), "a readv of a directory is EISDIR")
+    check(SEEN_N == before_dir, "and nothing is sent")
+    check(fails(read_vec(Fd(number: 40), &small), Errno.EBADF), "of a closed fd EBADF")
+    let dev = fs.add_node("/dev", FileKind.CharDevice)
+    fs.nodes[dev.id as Int - 1].size = 20_000
+    let g = try! open_at(Dir.Cwd, cstr(0, "/dev"), flags(Access.ReadOnly), Mode(bits: 0))
+    var big = Vector<CBytesMut>()
+    try! big.push(CBytesMut(addr: data_at(), len: 20_000))
+    let at_dev = SEEN_N
+    check(count_of(read_vec(Fd(number: g), &big)) == 8192, "a device's readv answers its first request")
+    check(SEEN_N == at_dev + 1, "and sends one")
+
+    // A writev of three vectors, 22000 bytes.
+    fill_data(40_000, 9)
+    var chunks = Vector<CBytes>()
+    try! chunks.push(CBytes(addr: data_at(), len: 5000))
+    try! chunks.push(CBytes(addr: data_at() + 5000, len: 10_000))
+    try! chunks.push(CBytes(addr: data_at() + 15_000, len: 7000))
+    let wbefore = SEEN_N
+    check(count_of(write_vec(Fd(number: w), &chunks)) == 22_000, "a writev of 22000 bytes")
+    check(SEEN_N == wbefore + 5 && is_begin(wbefore, true, 22_000), "is a Begin")
+    check(is_piece(wbefore + 1, NsOp.Write, 5000) && is_piece(wbefore + 2, NsOp.Write, 8192)
+          && is_piece(wbefore + 3, NsOp.Write, 5904) && is_piece(wbefore + 4, NsOp.Write, 2904),
+          "and pieces of at most two 4 KiB areas")
+    check(fs.size_of(out) == 22_000 && file_is_data(&fs, out, 0, 22_000, 9),
+          "the file holds the vectors' bytes in order")
+    check(CLAIM_E == -1 && DROPPED_N == 0, "and the claim is resolved")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A transfer holds its file against a second client's write from its first
+/// piece to its end, in either direction, and a transfer cut short lets go.
+func held() unsafe {
+    // A long write.
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let shared = fs.add_file("/s", "")
+    let rw = flags(Access.ReadWrite)
+    let a = try! open_at(Dir.Cwd, cstr(0, "/s"), rw, Mode(bits: 0))
+    let b = server_open(&var net, 0, &var core, &var fs, 2, "/s", 1 | O_APPEND)
+    SEEN_N = 1
+    fill_data(20_000, 5)
+    INJECT_SLOT = b
+    INJECT_AT = 2
+    check(count_of(write(Fd(number: a), buf_in(20_000))) == 20_000, "a write of 20000")
+    check(INJECT_HELD, "a second client's write between two of its pieces is held")
+    check(net.answered(INJECT_E) && count_of_reply(&net, INJECT_E) == 100,
+          "and is answered once the transfer ends")
+    check(fs.size_of(shared) == 20_100 && file_is_data(&fs, shared, 0, 20_000, 5)
+          && fs.all(shared, 20_000, 100, 0x5A), "it lands after the whole write")
+    check(net.violations == 0, "no area op outside what was lent")
+
+    // A long read.
+    var net2 = Net.new()
+    var core2 = NsCore.new(false)
+    var fs2 = TestFs.new()
+    rig(&var net2, &var core2, &var fs2)
+    let source = make_file(&var fs2, "/s", 20_000)
+    let r = try! open_at(Dir.Cwd, cstr(0, "/s"), flags(Access.ReadOnly), Mode(bits: 0))
+    let b2 = server_open(&var net2, 0, &var core2, &var fs2, 2, "/s", 1 | O_APPEND)
+    SEEN_N = 1
+    INJECT_SLOT = b2
+    INJECT_AT = 2
+    clear_data(40_000)
+    check(count_of(read(Fd(number: r), buf_mut(20_000))) == 20_000, "a read of 20000")
+    check(INJECT_HELD, "a second client's write between two of its pieces is held")
+    check(net2.answered(INJECT_E), "and is answered once the transfer ends")
+    check(data_is_file_from(0, 20_000), "the read saw the file as it was")
+    check(fs2.size_of(source) == 20_100, "and the write landed after it")
+    check(net2.violations == 0, "no area op outside what was lent")
+
+    // A transfer cut short after a piece lets its hold go.
+    var net3 = Net.new()
+    var core3 = NsCore.new(false)
+    var fs3 = TestFs.new()
+    rig(&var net3, &var core3, &var fs3)
+    let cut = fs3.add_file("/s", "")
+    let c = try! open_at(Dir.Cwd, cstr(0, "/s"), rw, Mode(bits: 0))
+    let b3 = server_open(&var net3, 0, &var core3, &var fs3, 2, "/s", 1 | O_APPEND)
+    SEEN_N = 1
+    FAIL_AT = 3
+    check(count_of(write(Fd(number: c), buf_in(20_000))) == 8192,
+          "a server that goes after a piece leaves it")
+    FAIL_AT = -1
+    check(DROPPED_N == 1 && CLAIM_E == -1, "the core let go of the claim")
+    check(second_write_answered(&var net3, &var core3, &var fs3, b3),
+          "and the file takes a second client's write at once")
+    check(fs3.size_of(cut) == 8292, "the piece placed stays")
+    check(net3.violations == 0, "no area op outside what was lent")
+}
+
+func count_of_reply(net: &Net, e: Int) -> UInt64 {
+    net.reply(e).word(8)
 }
 
 func seeking() unsafe {
@@ -1271,15 +1709,15 @@ func transfers_that_stop() unsafe {
     let start = SEEN_N
     ZERO_FROM = SEEN_N
     check(count_of(write_at(Fd(number: fd), buf_in(20_000), 0)) == 0, "a pwrite answered 0 is 0")
-    check(SEEN_N == start + 1, "and goes no further")
+    check(SEEN_N == start + 2, "after the Begin, and goes no further")
     ZERO_FROM = -1
 
-    FAIL_AT = SEEN_N + 1
+    FAIL_AT = SEEN_N + 2
     check(count_of(write_at(Fd(number: fd), buf_in(20_000), 0)) == 8192, "a pwrite that fails after 8192 answers them")
     FAIL_AT = -1
 
     OVER = Reply.count(9000)
-    OVER_AT = SEEN_N + 1
+    OVER_AT = SEEN_N + 2
     check(count_of(read(Fd(number: fd), buf_mut(20_000))) == 8192, "a read whose second request over-answers keeps the first")
     OVER_AT = -1
 }
@@ -1614,4 +2052,60 @@ func refusal_past_the_longest() unsafe {
     check(fails(read_dir(Fd(number: fd), 2056, 19), Errno.EINVAL), "a refusal at the longest ask is the answer")
     check(SEEN_N == before + 1, "and is not asked again")
     OVER_AT = -1
+}
+
+/// A transfer whose first piece fails with an error of its own: the error is
+/// the answer, the claim of its `Begin`, still pending, is let go, and the
+/// file is not held against the next request.
+func first_piece_fails() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 20_000)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadWrite), Mode(bits: 0))
+    fill_data(20_000, 3)
+    OVER = Reply.status(NsErr.ENOSPC)
+    OVER_AT = SEEN_N + 1
+    check(fails(write(Fd(number: fd), buf_in(20_000)), Errno.ENOSPC), "the first piece's error is the answer")
+    OVER_AT = -1
+    check(DROPPED_N == 1 && CLAIM_E == -1, "and the claim of the Begin was let go")
+    check(count_of(read(Fd(number: fd), buf_mut(10))) == 10, "so the file answers the next request")
+}
+
+/// The server dropped its obligation: the transfer's claim is a failed one,
+/// not the answer of a transfer before it.
+func claim_gone() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 20_000)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadWrite), Mode(bits: 0))
+    fill_data(20_000, 3)
+    check(count_of(write(Fd(number: fd), buf_in(20_000))) == 20_000, "a transfer that completes")
+    ZERO_FROM = SEEN_N
+    RESOLVE_GONE = true
+    check(fails(write(Fd(number: fd), buf_in(20_000)), Errno.EIO), "a write whose claim the server dropped is EIO")
+    check(CLAIM_E == -1, "and no claim is kept")
+    check(count_of(seek(Fd(number: fd), 0, Whence.Set)) == 0, "rewind")
+    ZERO_FROM = SEEN_N
+    check(fails(read(Fd(number: fd), buf_mut(20_000)), Errno.EIO), "so is a read's")
+}
+
+/// The answer of the `Begin` is not there when the last piece is done, and is
+/// waited for: the claim is spent, and the next transfer may post its own.
+func claim_late() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 20_000)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadWrite), Mode(bits: 0))
+    fill_data(20_000, 3)
+    RESOLVE_LATE = true
+    check(count_of(write(Fd(number: fd), buf_in(20_000))) == 20_000, "a write whose claim answers late")
+    check(CLAIM_E == -1, "spends its claim")
+    check(count_of(seek(Fd(number: fd), 0, Whence.Set)) == 0, "rewind")
+    check(count_of(write(Fd(number: fd), buf_in(20_000))) == 20_000, "and the next one posts its own")
 }

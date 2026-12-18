@@ -1,5 +1,5 @@
-//! The core's I/O: the transport every call goes through, and `write` and
-//! `write_vec` over it.
+//! The core's I/O: the transport every call goes through, the transfers that
+//! carry a long request, and `write` and `write_vec` over them.
 //!
 //! # The transport
 //!
@@ -23,9 +23,28 @@
 //! `AREA_BYTES` a request, and gathers a total of at most `PIPE_BUF` bytes into
 //! one buffer of the core's static storage first, so a pipe write that must be
 //! atomic is one area.
+//!
+//! # Transfers
+//!
+//! A request of at most `PIECE_BYTES` is whole as the server handles it. A
+//! longer one on a regular file is a transfer: the core posts `Begin` (its
+//! direction, its total and, for `pread` and `pwrite`, its start) and keeps the
+//! claim, sends the pieces back to back as the requests it would have sent
+//! alone but for the token they carry, and then resolves the claim, which the
+//! server answers at the transfer's end with the count moved. The server holds
+//! the file against every other request from `Begin`'s admission to that end.
+//! The core makes one transfer at a time, so its token is 0 and its one claim
+//! is kept by the kernel side.
+//!
+//! A loop that ends with a count may have ended on a failed request after some
+//! bytes moved, which leaves the transfer open and its claim unanswered, or on
+//! its last piece or a short one, which end it and answer the claim. `partial`
+//! marks the first kind, and `end_transfer` waits for the answer of the second
+//! and lets the first go.
 
 import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, MAX_INLINE_DATA, PIECE_BYTES, Frame, NsErr, Reply,
                 Request}
+import procproto.{FdKind}
 import sosposix.cabi.views.{CBytes, Fd}
 import sosposix.core.errno.{Errno}
 import sosposix.core.ops.{finish}
@@ -41,6 +60,9 @@ public static PIPE_BUF: Int = 4096
 public static CALL_OK: Int = 0
 public static CALL_PEER_CLOSED: Int = 1
 public static CALL_FAILED: Int = 2
+/// What `Port.resolve` answers, asked not to wait, while the claim has no
+/// answer.
+public static CALL_PENDING: Int = 3
 
 /// One lent range: `len` bytes at `addr`, for the server to write when
 /// `write`, to read otherwise. A length of 0 is a slot not lent.
@@ -61,6 +83,9 @@ public struct IoCall {
     adopt: Int,
 }
 
+/// The token of the core's one transfer at a time.
+static TRANSFER_TOKEN: UInt8 = 0
+
 /// The connection of the namespace server, in place of a descriptor's.
 public static NAMESPACE: Int = -1
 
@@ -73,6 +98,15 @@ static NO_LEND: Lend = Lend(addr: 0, len: 0, write: false)
 public(package) unsafe static var CALL: IoCall = IoCall(
     body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
     reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT)
+
+/// The posted `Begin` of a transfer, and its answer.
+unsafe static var BEGIN: IoCall = IoCall(
+    body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
+    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT)
+
+/// Set when a loop's request failed, and cleared when a transfer begins: the
+/// transfer a loop ended on may still be open.
+unsafe static var CUT: Bool = false
 
 /// Where a `writev` of at most `PIPE_BUF` bytes is gathered.
 unsafe static var GATHER: [UInt8; PIPE_BUF] = [0; PIPE_BUF]
@@ -155,8 +189,13 @@ public(package) func transact(conn: Int, req: &Request) unsafe -> Result<UInt64,
     if status != CALL_OK {
         return Errno.EIO
     }
-    var reply = Frame.zeroed(CALL.reply_len)
-    reply.bytes = CALL.reply
+    return counted(CALL.reply, CALL.reply_len)
+}
+
+/// The count the reply of `len` bytes holds, or the errno it answers.
+func counted(bytes: [UInt8; BODY_BYTES], len: UInt) -> Result<UInt64, Errno> {
+    var reply = Frame.zeroed(len)
+    reply.bytes = bytes
     let said = try reply.status() catch {
         return Errno.EIO
     }
@@ -178,17 +217,100 @@ public(package) func moved(count: UInt64, asked: Int) -> Result<Int, Errno> {
     return Int.from(truncating: count)
 }
 
-/// What a write answers when a request fails after `done` bytes were written:
-/// those bytes, or the error when there are none.
-public(package) func partial(done: Int, error: Errno) -> Result<Int, Errno> {
+/// What a loop answers when a request fails after `done` bytes moved: those
+/// bytes, or the error when there are none.
+public(package) func partial(done: Int, error: Errno) unsafe -> Result<Int, Errno> {
+    CUT = true
     if done > 0 {
         return done
     }
     return error
 }
 
-/// Write `buf` to fd `fd`, a request per `PIECE_BYTES`.
-func write_loop(fd: Int, buf: CBytes) unsafe -> Result<Int, Errno> {
+/// Whether a request of `total` bytes on a description of kind `kind` is a
+/// transfer: more than one request's bytes of a regular file.
+public(package) func is_transfer(kind: UInt8, total: Int) -> Bool {
+    kind == (FdKind.Regular as UInt8) && total > PIECE_BYTES
+}
+
+/// The request that moves the next `n` bytes of a transfer, in its direction.
+public(package) func piece_req(write: Bool, n: Int) -> Request {
+    let len = UInt32.from(truncating: n)
+    if write {
+        return Request.write_piece(len, TRANSFER_TOKEN)
+    }
+    Request.read_piece(len, TRANSFER_TOKEN)
+}
+
+/// Open a transfer of `total` bytes on connection `conn`: post its `Begin`,
+/// from `start` when `explicit`, and keep the claim. A `Begin` the server
+/// refuses is found at the end, from its claim.
+public(package) func begin_transfer(conn: Int, write: Bool, total: Int, explicit: Bool,
+                                    start: Int) unsafe -> Result<Void, Errno> {
+    CUT = false
+    let size = UInt64.from(truncating: total)
+    var req = Request.begin(write, size, TRANSFER_TOKEN)
+    if explicit {
+        req = Request.begin_at(write, size, TRANSFER_TOKEN, UInt64.from(truncating: start))
+    }
+    let frame = req.encode()
+    BEGIN.body = frame.bytes
+    BEGIN.body_len = frame.len
+    BEGIN.areas = [NO_LEND; AREAS]
+    BEGIN.adopt = NO_ADOPT
+    let status = port().post(conn, begin_call_at())
+    if status != CALL_OK {
+        return Errno.EIO
+    }
+    return
+}
+
+/// The count a resolve that answered `status` left in `BEGIN`'s reply, or the
+/// errno it answers.
+func claim_answer(status: Int) unsafe -> Result<UInt64, Errno> {
+    if status != CALL_OK {
+        return Errno.EIO
+    }
+    return counted(BEGIN.reply, BEGIN.reply_len)
+}
+
+func begin_call_at() unsafe -> UInt {
+    ((&var BEGIN) as UnsafePointer<IoCall>) as UInt
+}
+
+/// End the transfer whose loop answered `result`, and answer what the
+/// transfer moved.
+///
+/// A loop that ran to the end of its bytes or to a short answer ended the
+/// transfer, whose `Begin` the server answers. One cut by a failed
+/// request leaves the transfer open and the claim unanswered, so the claim is
+/// let go, which releases the server's hold. With no byte moved, a `Begin` the
+/// server refused is answered by then, and its error is the call's.
+public(package) func end_transfer(result: Result<Int, Errno>) unsafe -> Result<Int, Errno> {
+    let done = try result catch {
+        let status = port().resolve(begin_call_at(), 0)
+        if status == CALL_PENDING {
+            port().drop_claim()
+            return error
+        }
+        let _ = try claim_answer(status) catch {
+            return error
+        }
+        return error
+    }
+    if CUT {
+        port().drop_claim()
+        return done
+    }
+    let _ = try claim_answer(port().resolve(begin_call_at(), 1)) catch {
+        return partial(done, error)
+    }
+    return done
+}
+
+/// Write `buf` to fd `fd`, a request per `PIECE_BYTES`, each a piece of the
+/// open transfer when `transfer`.
+func write_loop(fd: Int, buf: CBytes, transfer: Bool) unsafe -> Result<Int, Errno> {
     var done = 0
     while done < buf.len {
         var n = buf.len - done
@@ -197,6 +319,9 @@ func write_loop(fd: Int, buf: CBytes) unsafe -> Result<Int, Errno> {
         }
         clear_lends()
         var req = Request.write(UInt32.from(truncating: n))
+        if transfer {
+            req = piece_req(true, n)
+        }
         if n <= MAX_INLINE_DATA {
             var inline: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
             buf.copy_to(done, n, ((&var inline[0]) as UnsafePointer<UInt8>) as UInt)
@@ -240,8 +365,8 @@ func total_of(bufs: &Vector<CBytes>) -> Int {
 }
 
 /// Write the vectors to fd `fd`, `AREAS` pieces of at most `AREA_BYTES` a
-/// request.
-func write_pieces(fd: Int, bufs: &Vector<CBytes>) -> Result<Int, Errno> {
+/// request, each a piece of the open transfer when `transfer`.
+func write_pieces(fd: Int, bufs: &Vector<CBytes>, transfer: Bool) -> Result<Int, Errno> {
     var done = 0
     var vector = 0
     var offset = 0
@@ -268,7 +393,10 @@ func write_pieces(fd: Int, bufs: &Vector<CBytes>) -> Result<Int, Errno> {
         if asked == 0 {
             break
         }
-        let req = Request.write(UInt32.from(truncating: asked))
+        var req = Request.write(UInt32.from(truncating: asked))
+        if transfer {
+            req = piece_req(true, asked)
+        }
         let said = try transact(fd, &req) catch {
             return partial(done, error)
         }
@@ -300,7 +428,12 @@ public func write(fd: Fd, buf: CBytes) -> Result<Int, Errno> {
 
 func write_checked(fd: Fd, buf: CBytes) -> Result<Int, Errno> {
     let number = try open_fd(fd)
-    return write_loop(number, buf)
+    let transfer = is_transfer(fd_entry(fd.number).kind, buf.len)
+    if transfer {
+        try begin_transfer(number, true, buf.len, false, 0)
+        return end_transfer(write_loop(number, buf, true))
+    }
+    return write_loop(number, buf, false)
 }
 
 /// Write the vectors `bufs` to `fd` in order, as `write` does one.
@@ -322,7 +455,11 @@ func write_vec_checked(fd: Fd, bufs: &Vector<CBytes>) -> Result<Int, Errno> {
             at = at + bufs[i].len
             i = i + 1
         }
-        return write_loop(number, CBytes(addr: gather_at(), len: total))
+        return write_loop(number, CBytes(addr: gather_at(), len: total), false)
     }
-    return write_pieces(number, &bufs)
+    if is_transfer(fd_entry(fd.number).kind, total) {
+        try begin_transfer(number, true, total, false, 0)
+        return end_transfer(write_pieces(number, &bufs, true))
+    }
+    return write_pieces(number, &bufs, false)
 }

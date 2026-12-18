@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static int checks;
@@ -182,11 +183,46 @@ static void tmpfs(void)
 	/* A read that stops where the file does. */
 	fd = open("/tmp/d/f", O_RDWR);
 	fill(buf, 20000, 5);
-	check(write(fd, buf, 20000) == 20000, "write 20000 bytes in three requests");
+	check(write(fd, buf, 20000) == 20000, "write 20000 bytes in a transfer");
 	check(lseek(fd, 0, SEEK_SET) == 0 && read(fd, other, 30000) == 20000 && same(buf, other, 20000),
 	      "a read of 30000 answers the 20000 there are");
 	check(read(fd, other, 10) == 0, "and then end of file");
 	close(fd);
+}
+
+/* A transfer past 8 KiB, which the core sends as a `Begin` and pieces:
+ * `writev` and `readv` of three vectors, `pwrite` and `pread`, and stdio's
+ * `fread`, which musl makes a `readv` of the caller's buffer and its own. */
+static void transfers(void)
+{
+	struct iovec w[3] = {{buf, 5000}, {buf + 5000, 7000}, {buf + 12000, 8000}};
+	struct iovec r[3] = {{other, 3000}, {other + 3000, 9000}, {other + 12000, 8000}};
+	int fd = open("/tmp/d/t", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	FILE *f;
+
+	fill(buf, 20000, 3);
+	check(fd >= 0 && writev(fd, w, 3) == 20000, "writev of three vectors, 20000 bytes");
+	memset(other, 0, sizeof other);
+	check(lseek(fd, 0, SEEK_SET) == 0 && readv(fd, r, 3) == 20000 && same(buf, other, 20000),
+	      "readv of three vectors, 20000 bytes");
+	fill(buf, 20000, 9);
+	check(pwrite(fd, buf, 20000, 100) == 20000 && lseek(fd, 0, SEEK_CUR) == 20000,
+	      "pwrite of 20000 at 100 moves no offset");
+	memset(other, 0, sizeof other);
+	check(pread(fd, other, 20000, 100) == 20000 && same(buf, other, 20000), "pread of 20000 at 100");
+	close(fd);
+
+	memset(other, 0, sizeof other);
+	f = fopen("/tmp/d/t", "r");
+	check(f && fseek(f, 100, SEEK_SET) == 0 && fread(other, 1, 20000, f) == 20000
+	          && same(buf, other, 20000),
+	      "fread of 20000 through stdio");
+	check(f && fread(other, 1, 10, f) == 0 && feof(f), "and end of file");
+	if (f)
+		fclose(f);
+	check(unlink("/tmp/d/t") == 0, "unlink the transfers' file");
+	/* `names` compares what it reads with the bytes `tmpfs` wrote. */
+	fill(buf, 20000, 5);
 }
 
 /* Names: rename, link, unlink while open, access, chmod, umask. */
@@ -412,6 +448,7 @@ int main(int argc, char **argv)
 	archive();
 	descriptors();
 	tmpfs();
+	transfers();
 	names();
 	directories();
 	paths();

@@ -8,7 +8,13 @@
 //! adjacent ones, until the count is met or a request answers short (end of
 //! file). A read of a pipe, a terminal or a character device is one request:
 //! it answers whatever the first answer holds, so a reader is never held for
-//! bytes nobody has written.
+//! bytes nobody has written. A read of a regular file of more than 8 KiB is a
+//! transfer (`io`): its requests are the pieces of a posted `Begin`, so the
+//! file is held against every other request until the last of them.
+//!
+//! `read_vec` is the same over a list of buffers: each request lends up to
+//! `AREAS` ranges of at most `AREA_BYTES`, the bytes of one vector or of
+//! several in turn.
 //!
 //! # Directories
 //!
@@ -25,8 +31,8 @@ import nsproto.{AREA_BYTES, AREAS, DirRead, FileKind, Frame, NAME_MAX, NsErr, Ns
 import procproto.{FdKind}
 import sosposix.cabi.views.{CBytes, CBytesMut, Fd, Path}
 import sosposix.core.errno.{Errno}
-import sosposix.core.io.{NAMESPACE, NO_ADOPT, clear_lends, lend_read, lend_write, moved, partial,
-                         transact}
+import sosposix.core.io.{NAMESPACE, NO_ADOPT, begin_transfer, clear_lends, end_transfer,
+                         is_transfer, lend_read, lend_write, moved, partial, piece_req, transact}
 import sosposix.core.ns.{Dir, built_at, exchange, is_plain, lend_path, path_op, resolve}
 import sosposix.core.ops.{finish}
 import sosposix.core.state.{FdEntry, STATE}
@@ -240,6 +246,17 @@ func read_checked(fd: Fd, buf: CBytesMut, explicit: Bool, offset: Int) -> Result
         return Errno.EINVAL
     }
     let regular = entry.kind == (FdKind.Regular as UInt8)
+    if is_transfer(entry.kind, buf.len) {
+        try begin_transfer(entry.conn, false, buf.len, explicit, offset)
+        return end_transfer(read_loop(entry, buf, regular, true, explicit, offset))
+    }
+    return read_loop(entry, buf, regular, false, explicit, offset)
+}
+
+/// The requests of a read into `buf` from `entry`'s description, each a piece
+/// of the open transfer when `transfer`.
+func read_loop(entry: FdEntry, buf: CBytesMut, regular: Bool, transfer: Bool, explicit: Bool,
+               offset: Int) -> Result<Int, Errno> {
     var done = 0
     while done < buf.len {
         var n = buf.len - done
@@ -252,6 +269,9 @@ func read_checked(fd: Fd, buf: CBytesMut, explicit: Bool, offset: Int) -> Result
         if explicit {
             req = Request.read_at(UInt32.from(truncating: n), UInt64.from(truncating: offset + done))
         }
+        if transfer {
+            req = piece_req(false, n)
+        }
         let said = try transact(entry.conn, &req) catch {
             return partial(done, error)
         }
@@ -260,6 +280,88 @@ func read_checked(fd: Fd, buf: CBytesMut, explicit: Bool, offset: Int) -> Result
         }
         done = done + count
         if count < n || not regular {
+            break
+        }
+    }
+    return done
+}
+
+/// The bytes of all the buffers.
+func total_of(bufs: &Vector<CBytesMut>) -> Int {
+    var total = 0
+    var i = 0
+    while i < bufs.len() {
+        total = total + bufs[i].len
+        i = i + 1
+    }
+    total
+}
+
+/// Read into the buffers `bufs` in order from `fd`, as `read` does one: a
+/// request fills up to `AREAS` ranges of at most `AREA_BYTES`.
+public func read_vec(fd: Fd, bufs: &Vector<CBytesMut>) -> Result<Int, Errno> {
+    finish(read_vec_checked(fd, &bufs))
+}
+
+func read_vec_checked(fd: Fd, bufs: &Vector<CBytesMut>) -> Result<Int, Errno> {
+    let entry = try open_entry(fd)
+    if entry.kind == (FdKind.Directory as UInt8) {
+        return Errno.EISDIR
+    }
+    let total = total_of(&bufs)
+    if total == 0 {
+        return 0
+    }
+    let regular = entry.kind == (FdKind.Regular as UInt8)
+    if is_transfer(entry.kind, total) {
+        try begin_transfer(entry.conn, false, total, false, 0)
+        return end_transfer(read_pieces(entry.conn, &bufs, regular, true))
+    }
+    return read_pieces(entry.conn, &bufs, regular, false)
+}
+
+/// The requests of a read into the buffers, each a piece of the open transfer
+/// when `transfer`.
+func read_pieces(conn: Int, bufs: &Vector<CBytesMut>, regular: Bool,
+                 transfer: Bool) -> Result<Int, Errno> {
+    var done = 0
+    var vector = 0
+    var offset = 0
+    while vector < bufs.len() {
+        clear_lends()
+        var slot = 0
+        var asked = 0
+        while slot < AREAS && vector < bufs.len() {
+            let left = bufs[vector].len - offset
+            if left == 0 {
+                vector = vector + 1
+                offset = 0
+                continue
+            }
+            var span = left
+            if span > AREA_BYTES {
+                span = AREA_BYTES
+            }
+            lend_write(slot, bufs[vector].addr + UInt.from(truncating: offset), span)
+            slot = slot + 1
+            asked = asked + span
+            offset = offset + span
+        }
+        if asked == 0 {
+            break
+        }
+        var req = Request.read(UInt32.from(truncating: asked))
+        if transfer {
+            req = piece_req(false, asked)
+        }
+        let said = try transact(conn, &req) catch {
+            return partial(done, error)
+        }
+        let count = try moved(said, asked) catch {
+            return partial(done, error)
+        }
+        done = done + count
+        if count < asked || not regular {
             break
         }
     }
@@ -280,6 +382,16 @@ func write_at_checked(fd: Fd, buf: CBytes, offset: Int) -> Result<Int, Errno> {
     if offset < 0 {
         return Errno.EINVAL
     }
+    if is_transfer(entry.kind, buf.len) {
+        try begin_transfer(entry.conn, true, buf.len, true, offset)
+        return end_transfer(write_at_loop(entry.conn, buf, offset, true))
+    }
+    return write_at_loop(entry.conn, buf, offset, false)
+}
+
+/// The requests of a write of `buf` at `offset` to connection `conn`, each a
+/// piece of the open transfer when `transfer`.
+func write_at_loop(conn: Int, buf: CBytes, offset: Int, transfer: Bool) -> Result<Int, Errno> {
     var done = 0
     while done < buf.len {
         var n = buf.len - done
@@ -299,7 +411,8 @@ func write_at_checked(fd: Fd, buf: CBytes, offset: Int) -> Result<Int, Errno> {
             slot = slot + 1
         }
         let req = Request.write_at(UInt32.from(truncating: n), UInt64.from(truncating: offset + done))
-        let said = try transact(entry.conn, &req) catch {
+        let sent = if transfer { piece_req(true, n) } else { req }
+        let said = try transact(conn, &sent) catch {
             return partial(done, error)
         }
         let count = try moved(said, n) catch {

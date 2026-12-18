@@ -220,7 +220,9 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # `exit`, `write` over the one `nsproto` client every
                    # fd's writes go through, the fd table's operations (table),
                    # the client's paths made absolute and its calls (ns), the
-                   # file operations (files) and the name operations and the
+                   # file operations (files, whose reads and writes over 8 KiB
+                   # are a transfer, a posted `Begin` and its pieces, over the
+                   # transport in io) and the name operations and the
                    # working directory (names), and the answers that are fixed
                    # or come from the record, the pool and the clock), cabi/
                    # (the C convention's errors and its views of C memory),
@@ -231,7 +233,8 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # (glue/, linux/start.c); posix.ld is the link script of a
                    # POSIX image), port/ (`posixport`, the core on the kernel:
                    # `_start`, which makes the process's stack from the spawn
-                   # record, and the core's calls into the kernel) and tests/
+                   # record, and the core's calls into the kernel, a transfer's
+                   # kept claim among them) and tests/
                    # (C programs of its cases: musl-smoke, binary128 with the
                    # vectors `tools/binary128_vectors.py` writes, start,
                    # hello, answers, files (the files through musl, run
