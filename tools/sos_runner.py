@@ -3243,6 +3243,9 @@ def _resolve_cases(cases, arch, packager, jobs=1):
 # output and its standard error, and the directory it built into, which
 # `_wifi_leaks` reads.
 _BUILDER_SAID = {}
+# Image path -> the directory of the build whose compile made the image (what
+# `_build_process` recorded, `<out>/<name>`), under which Blade keeps `native/`.
+_BUILD_DIRS = {}
 
 
 def _wifi_cache_dir(case):
@@ -3488,6 +3491,7 @@ def _build_or_share(shared, packager, profile, arch, pkg, role, env, plan,
         return image
     image = _process_image(pkg, role, arch)
     shutil.copyfile(_process_image(pkg, shared[key], arch), image)
+    _BUILD_DIRS[image] = _BUILD_DIRS[_process_image(pkg, shared[key], arch)]
     with _SHARE_LOCK:
         _SHARED_BUILDS.append((_GROUP[0], pkg, role, shared[key]))
         check = _GROUP[0] not in _SHARE_CHECKED
@@ -3536,6 +3540,7 @@ def _build_process(packager, profile, arch, pkg, role, env, plan=None,
     shutil.rmtree(os.path.join(out, f"{name}.inputs"), ignore_errors=True)
     said = _run_sosimage_said(packager, ["package", profile, path], env=env)
     _BUILDER_SAID[(pkg, role)] = (*said, out)
+    _BUILD_DIRS[os.path.join(out, f"{role}.sosimg")] = os.path.join(out, name)
     if into:
         shutil.copyfile(os.path.join(out, f"{into}.sosimg"),
                         os.path.join(out, f"{role}.sosimg"))
@@ -34362,7 +34367,12 @@ def _run_split_case(case, arch):
     fixture). Answers what a case answers."""
     name = case["name"]
     image = case["_child_images"][arch["name"]][0]
-    native = os.path.join(os.path.splitext(image)[0], "native")
+    built = _BUILD_DIRS.get(image)
+    if built is None or not os.path.isdir(built):
+        return (False, f"{CROSS} {name}  (the split check did not run)",
+                [f"    the build directory of {image} is "
+                 f"{'not recorded' if built is None else built + ' (gone)'}"])
+    native = os.path.join(built, "native")
     fixture = case.get("split_fixture")
     parts = case.get("expect_text", [])
     try:
@@ -35084,6 +35094,28 @@ def _is_qemu_seed(arg):
         return False
     name = arg.lstrip("-")
     return name == "seed" or name.startswith("seed=")
+
+
+def _check_split_build_dir():
+    """Hold `_run_split_case` to reading only a build directory a build
+    recorded: an image no build recorded, and one whose recorded directory
+    is gone, are each refused by name before anything is read."""
+    with tempfile.TemporaryDirectory() as scratch:
+        image = os.path.join(scratch, "child0.sosimg")
+        case = {"name": "split-dir-check",
+                "_child_images": {"arm64": [image]}}
+        for recorded, want in ((None, "not recorded"),
+                               (os.path.join(scratch, "build-gone"),
+                                "(gone)")):
+            if recorded is not None:
+                _BUILD_DIRS[image] = recorded
+            try:
+                passed, _row, lines = _run_split_case(case, {"name": "arm64"})
+            finally:
+                _BUILD_DIRS.pop(image, None)
+            if passed or not any(want in line for line in lines):
+                raise ToolError("the split check read a build directory "
+                                f"that is {want}")
 
 
 def _check_build_sharing():
@@ -49897,6 +49929,7 @@ def main():
                     _check_case_timeout()
                     _check_timing_unwritable()
                     _check_build_sharing()
+                    _check_split_build_dir()
                     _check_freshness_judge()
                     _check_command_profile()
                     _lap("wipe and seed checks")
