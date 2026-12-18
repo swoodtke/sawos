@@ -477,11 +477,14 @@ extern "C" {
     func sos_childimg_end() -> UInt
     func sos_region_table_start() -> UInt
     func sos_region_table_end() -> UInt
+    func sos_images_start() -> UInt
+    func sos_images_end() -> UInt
     func sos_kernel_slabs_start() -> UInt
     func sos_kernel_slabs_end() -> UInt
     func sos_kernel_stack_bottom() -> UInt
     func sos_kernel_stack_top() -> UInt
     func sos_stack_pointer() -> UInt
+    func sos_call_address(addr: UInt)
     func sos_entry_stacks_bottom() -> UInt
     func sos_entry_stacks_top() -> UInt
     func sos_core_number() -> UInt
@@ -1006,6 +1009,19 @@ public func region_table_end() unsafe -> UInt {
     sos_region_table_end()
 }
 
+/// First byte of the images section, `.images`: root's image, the region table
+/// and the child images and archive, page-aligned. Physical. The linear map
+/// holds these pages read-only and never executable at EL1.
+public func images_start() unsafe -> UInt {
+    sos_images_start()
+}
+
+/// One past the last page of the images section. Equal to `images_start()` in
+/// an image built with none.
+public func images_end() unsafe -> UInt {
+    sos_images_end()
+}
+
 /// First byte of the kernel's slab region, physical: the board script's
 /// `_sos_slabs_start`, where the `.bss.sos_slab*` input sections begin. An
 /// image's slab areas are linked there, and the kernel installs only an area
@@ -1031,6 +1047,12 @@ public func kernel_stack_bottom() unsafe -> UInt {
 /// where the stack pointer starts.
 public func kernel_stack_top() unsafe -> UInt {
     sos_kernel_stack_top()
+}
+
+/// Branch to the code at `addr`, a virtual address, and return when it does.
+/// For a harness kernel that holds the linear map to its refusals.
+public func call_address(addr: UInt) unsafe {
+    sos_call_address(addr)
 }
 
 /// The stack pointer as it stands inside this call, an address below the
@@ -1453,12 +1475,18 @@ public func kernel_fault(esr: UInt, elr: UInt, far: UInt) unsafe {
 //          never executable at either level
 //     [1]  RAM's gigabyte      -> a level 2 of 2 MiB Normal blocks over
 //          `RAM_LEN`, EL1 RW, never executable at EL0, and never executable at
-//          EL1 except the one block holding the kernel image
+//          EL1 except the one block holding the kernel's own code and data
 //          (`KERNEL_IMAGE_BLOCK`)
+//   level 3 (`LINMAP_IMAGE_TABLES` tables, one per block the images section
+//   touches)
+//          the block is a table; the section's pages are EL1 read-only and
+//          never executable at either level, the block's other pages keep
+//          what a block of that number has
 //
-// There is no level 3 in the linear map: page granularity is a property of the
-// user windows, which live in the per-process sets. The sets do not repeat the
-// EL1 half.
+// Page granularity in the linear map is the images section's alone, the one
+// part of RAM that holds bytes the kernel reads and never runs. The grant
+// windows' page granularity is a property of the user windows, which live in
+// the per-process sets. The sets do not repeat the EL1 half.
 //
 // The RAM grant window is the first `GRANT_PAGES` pages of RAM. It has to cover
 // the kernel image as well as the root region, because the harness's cases
@@ -1535,15 +1563,20 @@ public static PROT_DOMAIN_SLOTS: Int = 64
 static_assert(PROT_DOMAIN_SLOTS <= 256,
               "the ASID is the process body index and TCR_EL1.AS=0 gives it 8 bits")
 
-/// The kernel's own tables: the linear map, which exists once. Three tables: a
-/// level 1, a level 2 over the device gigabyte, and a level 2 over RAM's
-/// gigabyte. There is no level 3 anywhere, because nothing in the kernel's own
-/// map is granted a page at a time; page granularity is a property of the user
-/// windows, which live in TTBR0 and in the per-process sets above.
+/// The kernel's own tables: the linear map, which exists once. A level 1, a
+/// level 2 over the device gigabyte, a level 2 over RAM's gigabyte and
+/// `LINMAP_IMAGE_TABLES` level 3 tables, one for each 2 MiB block the images
+/// section touches. The level 3 tables follow the first three in that order.
 ///
 /// The per-process sets do not repeat the EL1 half: TTBR1 is walked, so kernel
 /// mappings live here, once.
-static LINMAP_DESCRIPTORS: Int = 512 + 512 + 512
+static LINMAP_DESCRIPTORS: Int = 512 + 512 + 512 + 512 * LINMAP_IMAGE_TABLES
+
+/// The blocks of the kernel's region: the most the images section can touch,
+/// since `virt.ld` ends it below `ROOT_LOAD_BASE`.
+static LINMAP_IMAGE_TABLES: Int = 16
+static_assert((LINMAP_IMAGE_TABLES as UInt) << (BLOCK_SHIFT as UInt) == KERNEL_REGION_LEN,
+              "a level 3 table for every block of the kernel's region")
 
 /// The pool: one set per process body, back to back, then the linear map, plus
 /// one table's worth of alignment slack for the run-time round-up.
@@ -1841,9 +1874,9 @@ func linmap_base() -> UInt {
     pool_base() + (PROT_DOMAIN_SLOTS as UInt) * PT_SET_BYTES
 }
 
-/// Which 2 MiB block of RAM the kernel image occupies: the one block the linear
-/// map leaves executable. Zero, and `virt.ld`'s assert on the end of the loaded
-/// image keeps it so; see `linmap_build`.
+/// Which 2 MiB block of RAM the kernel's own code and data occupy: the one
+/// block the linear map leaves executable. Zero, and `virt.ld`'s assert on the
+/// start of `.bss` keeps it so; see `linmap_build`.
 static KERNEL_IMAGE_BLOCK: UInt = 0
 
 /// This HAL's second failure code: the linker script and this file disagree
@@ -1890,15 +1923,21 @@ func linmap_offset_probe() unsafe {
 /// filling the level-1 entry's whole gigabyte.
 ///
 /// PXN is set everywhere the kernel's own text is not: exactly one 2 MiB block
-/// is kernel-executable, the one the image occupies. The device half is PXN and
-/// UXN throughout, since registers are not instructions.
+/// is kernel-executable, the one the kernel's code occupies. The device half is
+/// PXN and UXN throughout, since registers are not instructions.
 ///
-/// "Exactly one block" holds because `virt.ld` requires everything the kernel
-/// loads (text, read-only data, data, the payload and the child images) to end
-/// within RAM's first 2 MiB block, and `.bss`, which nothing executes, to end
-/// below `ROOT_LOAD_BASE`, so it cannot overrun root's load address. The linker
-/// script's ceiling and this carve-out are one number; an image that outgrew
+/// "Exactly one block" holds because `virt.ld` requires the kernel's own
+/// sections (text, read-only data, data) to end within RAM's first 2 MiB block,
+/// and `.bss`, which nothing executes, and `.images` to end below
+/// `ROOT_LOAD_BASE`, so neither can overrun root's load address. The linker
+/// script's ceiling and this carve-out are one number; a kernel that outgrew
 /// the block stops the build rather than silently running non-executable.
+///
+/// The images section (root's image, the region table, the child images) is
+/// bytes the kernel reads and copies into a process's memory and never runs.
+/// Each block it touches is a level 3 table instead of a block: the section's
+/// pages are EL1 read-only and never executable at either level, and the other
+/// pages of the block keep what a block of that number has.
 ///
 /// Per-section W^X inside that block (`.text` RX, `.rodata` RO, `.data`/`.bss`
 /// RW) is not done: it wants a level-3 table and page-aligned section bounds
@@ -1947,7 +1986,102 @@ func linmap_build() -> UInt {
         put_desc(ram_level2, i, block)
         i = i + 1
     }
+    linmap_images_build(ram_level2)
     level1
+}
+
+/// The attributes of a RAM page or block of the linear map that is not the
+/// images section's: Normal cacheable, inner shareable, EL1 read/write, never
+/// executable at EL0, and never executable at EL1 outside the kernel's block.
+func linmap_ram_attrs(block: UInt) -> UInt64 {
+    var attrs = (MemoryType.Normal.attr_index() | ATTR_AF | ATTR_SH_INNER
+                 | (AccessPerm.El1Rw as UInt64) | ATTR_UXN)
+    if block != KERNEL_IMAGE_BLOCK {
+        attrs = attrs | ATTR_PXN
+    }
+    attrs
+}
+
+/// What the linear map gives a page of the images section: Normal, inner
+/// shareable, EL1 read-only, and never executable at EL1 or EL0.
+func linmap_images_attrs() -> UInt64 {
+    (MemoryType.Normal.attr_index() | ATTR_AF | ATTR_SH_INNER
+     | (AccessPerm.El1Ro as UInt64) | ATTR_PXN | ATTR_UXN)
+}
+
+/// Where level 3 table `k` of the linear map sits: after the level 1 and the
+/// two level 2 tables `linmap_build` starts with.
+func linmap_image_table(k: UInt) -> UInt {
+    linmap_base() + 3 * PAGE_SIZE + k * PAGE_SIZE
+}
+
+/// Replace each block the images section touches with a level 3 table: the
+/// section's pages as `linmap_images_attrs` has them, every other page of the
+/// block as `linmap_ram_attrs` has it. `virt.ld` keeps the section below
+/// `ROOT_LOAD_BASE`, which the tables cover.
+func linmap_images_build(ram_level2: UInt) {
+    let first = images_start()
+    let end = images_end()
+    if first >= end {
+        return
+    }
+    let low = (first - RAM_BASE) >> (BLOCK_SHIFT as UInt)
+    let high = (end - 1 - RAM_BASE) >> (BLOCK_SHIFT as UInt)
+    if high - low >= (LINMAP_IMAGE_TABLES as UInt) {
+        report_str("SOS: the images section outgrew the linear map's tables\n")
+        exit_fail(ABORT_LINMAP_OFFSET)
+    }
+    var block = low
+    while block <= high {
+        let level3 = linmap_image_table(block - low)
+        let base = RAM_BASE + (block << (BLOCK_SHIFT as UInt))
+        var p: UInt = 0
+        while p < PT_ENTRIES {
+            let pa = base + p * PAGE_SIZE
+            var desc = (pa as UInt64) | DESC_VALID | DESC_PAGE
+            if pa >= first && pa < end {
+                desc = desc | linmap_images_attrs()
+            } else {
+                desc = desc | linmap_ram_attrs(block)
+            }
+            put_desc(level3, p, desc)
+            p = p + 1
+        }
+        put_desc(ram_level2, block, (level3 as UInt64) | DESC_VALID | DESC_TABLE)
+        block = block + 1
+    }
+}
+
+/// Bits 47:12 of a table descriptor: the next table's physical address.
+static PT_ADDRESS_MASK: UInt64 = 0x0000_FFFF_FFFF_F000
+
+/// The linear map's descriptor for the RAM page at physical `pa`: the level 3
+/// page descriptor when the block is a table, else the block's.
+func linmap_descriptor(pa: UInt) unsafe -> UInt64 {
+    let index = (pa - RAM_BASE) >> (BLOCK_SHIFT as UInt)
+    let level2 = linmap_base() + LEVEL3_OFFSET
+    let top = UnsafeMemory<UInt64, Normal>(phys_to_virt(level2 + index * DESC_BYTES)).read()
+    if (top & DESC_TABLE) == 0 {
+        return top
+    }
+    let level3 = (top & PT_ADDRESS_MASK) as UInt
+    let page = ((pa - RAM_BASE) >> (PAGE_SHIFT as UInt)) & (PT_ENTRIES - 1)
+    UnsafeMemory<UInt64, Normal>(phys_to_virt(level3 + page * DESC_BYTES)).read()
+}
+
+/// Is the linear map's mapping of the page at `pa` never executable at EL1?
+public func linmap_page_pxn(pa: UInt) -> Bool {
+    (linmap_descriptor(pa) & ATTR_PXN) != 0
+}
+
+/// Is the linear map's mapping of the page at `pa` never executable at EL0?
+public func linmap_page_uxn(pa: UInt) -> Bool {
+    (linmap_descriptor(pa) & ATTR_UXN) != 0
+}
+
+/// Is the linear map's mapping of the page at `pa` read-only at EL1?
+public func linmap_page_read_only(pa: UInt) -> Bool {
+    (linmap_descriptor(pa) & (AccessPerm.El1Ro as UInt64)) != 0
 }
 
 /// Build the per-process table sets and hand back set 0's base, which is what

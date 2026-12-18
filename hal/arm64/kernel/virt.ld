@@ -13,8 +13,9 @@
  * ---------------------------------------------------------------------------
  *   0x0800_0000  GIC distributor / CPU interface
  *   0x0900_0000  PL011 UART                       (the board's device window)
- *   0x4000_0000  kernel image: .text .rodata .data .payload, then .bss
- *                (the stack, the arena and the page-table pool live in .bss)
+ *   0x4000_0000  kernel image: .text .rodata .data, then .bss (the stack, the
+ *                arena and the page-table pool live in .bss), then .images
+ *                (root's image, the region table, the child images)
  *   0x4200_0000  root region base: 32 MiB in, above the kernel's region, and a
  *                level-2 boundary so root's pages come out of the grant
  *                window whole; root's segments load here
@@ -37,9 +38,8 @@
  * pages are EL1 read/write/execute.
  *
  * The grant window is the first 64 MiB of RAM at page granularity. It has to
- * cover the kernel image as well as the root region, because the harness's
- * payload cases grant a payload that executes in place inside the appended
- * `.payload` section.
+ * cover `.images` as well as the root region, because the harness's payload
+ * cases grant a payload that executes in place inside `.payload`.
  */
 
 /* ---------------------------------------------------------------------------
@@ -121,6 +121,14 @@ MEMORY {
     RAM (rwxa) : ORIGIN = 0x40000000 + 0xFFFFFF8000000000, LENGTH = 512M
 }
 
+/* Two segments: the kernel's own sections with `.bss`, and `.images` after it.
+ * Apart, the ELF does not carry `.bss`'s zeros to reach the images, which
+ * would make every ELF as large as the kernel's `.bss`. */
+PHDRS {
+    kernel PT_LOAD FLAGS(7);
+    images PT_LOAD FLAGS(6);
+}
+
 SECTIONS {
     . = 0x40000000 + LINMAP_OFFSET;
 
@@ -128,7 +136,7 @@ SECTIONS {
         KEEP(*(.text.boot))
         KEEP(*(.text.vectors))
         *(.text .text.*)
-    } > RAM
+    } > RAM :kernel
 
     /* The ELF entry: `_start`'s load address, where the reset PC has to land
      * because the MMU is off there. `boot.S` runs a handful of instructions at
@@ -137,57 +145,12 @@ SECTIONS {
 
     .rodata : AT(ADDR(.rodata) - LINMAP_OFFSET) {
         *(.rodata .rodata.*)
-    } > RAM
+    } > RAM :kernel
 
     .data : AT(ADDR(.data) - LINMAP_OFFSET) {
         *(.data .data.*)
-    } > RAM
-
-    /* The appended root image: a blob the harness pulls in with `.incbin`,
-     * bounded by linker symbols the kernel reads through the HAL's
-     * `sos_payload_start`/`sos_payload_end` accessors (sink.c; Saw cannot name
-     * a linker symbol). The harness's user-mode payloads ride the same slot as
-     * raw code, which is why this section is executable. Empty (start == end)
-     * in an image built without a payload.
-     *
-     * Page-aligned at both ends, which is load-bearing on this profile:
-     * protection granularity here is the page, so a payload sharing a page with
-     * kernel code would grant EL0 that code. Rounding the end up keeps the
-     * grant from spilling into `.bss`. */
-    .payload : AT(ADDR(.payload) - LINMAP_OFFSET) ALIGN(4096) {
-        _payload_start = .;
-        KEEP(*(.payload))
-        . = ALIGN(4096);
-        _payload_end = .;
-    } > RAM
-
-    /* The boot region table and the child images it points at. Both come from
-     * a stub the harness generates per case: the table's blob rows name the
-     * child sections' own symbols, so the linker fills in the bases.
-     *
-     * The kernel reads the table through the HAL's `sos_region_table_*`
-     * accessors, as it reads `.payload`'s bounds. An image built with no
-     * children has neither input section, so start == end and the kernel sees
-     * zero regions.
-     *
-     * 8-aligned because the table's rows are pairs of 64-bit fields, which
-     * lets the kernel overlay a struct on them instead of assembling bytes.
-     *
-     * No page alignment: neither section is ever granted to EL0. A child image
-     * is read by the kernel at EL1 during the copy, so the grant window's page
-     * granularity does not reach it, and the blob is dead bytes once the copy
-     * is done. `.payload` above is page-aligned because it is granted. */
-    .regions : AT(ADDR(.regions) - LINMAP_OFFSET) ALIGN(8) {
-        _region_table_start = .;
-        KEEP(*(.regions))
-        _region_table_end = .;
-    } > RAM
-
-    .childimg : AT(ADDR(.childimg) - LINMAP_OFFSET) ALIGN(16) {
-        _childimg_start = .;
-        KEEP(*(.childimg))
-        _childimg_end = .;
-    } > RAM
+        *(.got .got.*)
+    } > RAM :kernel
 
     .bss (NOLOAD) : AT(ADDR(.bss) - LINMAP_OFFSET) ALIGN(4096) {
         _bss_start = .;
@@ -222,7 +185,59 @@ SECTIONS {
 
         . = ALIGN(16);
         _bss_end = .;
-    } > RAM
+    } > RAM :kernel
+
+    /* The images: root's image, the boot region table and the child images and
+     * archive it points at, none of which the kernel executes. It loads them
+     * into each process's own memory, where they run at EL0, so this section
+     * sits after `.bss`, outside the block the linear map leaves executable at
+     * EL1, and the linear map holds its pages read-only and never executable.
+     *
+     * The three parts are bounded by linker symbols the kernel reads through
+     * the HAL's `sos_payload_*`, `sos_region_table_*`, `sos_childimg_*` and
+     * `sos_images_*` accessors (sink.c; Saw cannot name a linker symbol). An
+     * image built without a part leaves its bounds equal.
+     *
+     * `.payload` is root's image, and the harness's user-mode payloads ride
+     * the same slot as raw code, granted to EL0 and run in place. Its pages
+     * are granted, so protection granularity decides the layout: the section
+     * is page-aligned at both ends and `.payload` fills whole pages. The
+     * region table is 8-aligned because its rows are pairs of 64-bit fields,
+     * which lets the kernel overlay a struct on them. The build-emitted table
+     * and the child images come from a stub the harness generates per case:
+     * the table's blob rows name the child sections' own symbols, so the
+     * linker fills in the bases. */
+    .images : AT(ADDR(.images) - LINMAP_OFFSET) ALIGN(4096) {
+        _images_start = .;
+        _payload_start = .;
+        KEEP(*(.payload))
+        . = ALIGN(4096);
+        _payload_end = .;
+
+        . = ALIGN(8);
+        _region_table_start = .;
+        KEEP(*(.regions))
+        _region_table_end = .;
+
+        . = ALIGN(16);
+        _childimg_start = .;
+        KEEP(*(.childimg))
+        _childimg_ro_end = .;
+
+        . = ALIGN(4096);
+        _images_end = .;
+    } > RAM :images
+
+    /* A child's blob that a case types as a pool is memory the kernel writes,
+     * so it is not in `.images`, whose pages the linear map holds read-only.
+     * It follows `.images` on pages of its own, and the child images' bounds
+     * run across both, which is the one place a region table row may lie. */
+    .imagedata : AT(ADDR(.imagedata) - LINMAP_OFFSET) ALIGN(4096) {
+        KEEP(*(.childimg.data))
+        _imagedata_end = .;
+        . = ALIGN(4096);
+    } > RAM :images
+    _childimg_end = SIZEOF(.imagedata) > 0 ? _imagedata_end : _childimg_ro_end;
 
 /* The slab region is a span of `.bss`, ahead of the arena. */
 ASSERT(_bss_start <= _sos_slabs_start && _sos_slabs_start <= _sos_slabs_end
@@ -249,10 +264,12 @@ ASSERT(_bss_start <= _sos_slabs_start && _sos_slabs_start <= _sos_slabs_end
      *
      * The second bound is the executable block. The linear map leaves exactly
      * one 2 MiB block of RAM executable at EL1 (`KERNEL_IMAGE_BLOCK` in
-     * lib.saw), the first, and every other block PXN. Everything the image
-     * loads, text included, has to lie in it, which is where `.bss` begins:
-     * `.bss` itself is data and may run past it. Widening this bound means
-     * widening the carve-out there too.
+     * lib.saw), the first, and every other block PXN. The kernel's own code
+     * and data have to lie in it, which is where `.bss` begins: `.bss` itself
+     * is data and may run past it. Widening this bound means widening the
+     * carve-out there too.
+     *
+     * The third is `.images`, which ends below root's region as `.bss` does.
      *
      * Compared on the load address: the symbols are high, and what has to stay
      * below is where the bytes land. */
@@ -260,4 +277,6 @@ ASSERT(_bss_start <= _sos_slabs_start && _sos_slabs_start <= _sos_slabs_end
            "kernel .bss overruns ROOT_LOAD_BASE (0x42000000) -- see PROT_DOMAIN_SLOTS")
     ASSERT(_bss_start - LINMAP_OFFSET <= 0x40200000,
            "the loaded kernel image outgrew the one executable 2 MiB block (KERNEL_IMAGE_BLOCK)")
+    ASSERT(_childimg_end - LINMAP_OFFSET <= 0x42000000,
+           ".images (root's image, the region table, the child images and the archive) overruns ROOT_LOAD_BASE (0x42000000)")
 }

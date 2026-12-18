@@ -138,9 +138,9 @@ void sos_platform_exit(u64 code) {
 // ---- the appended payload -------------------------------------------------
 //
 // C because: a linker symbol's address (reason 2 above). The root image rides
-// after the kernel in the same ELF, in the `.payload` section virt.ld bounds
-// with `_payload_start` / `_payload_end`. An image with no payload gets an
-// empty section and start == end.
+// after the kernel's own sections in the same ELF, in the `.payload` part of
+// `.images` that virt.ld bounds with `_payload_start` / `_payload_end`. An
+// image with no payload gets an empty part and start == end.
 
 extern unsigned char _payload_start[];
 extern unsigned char _payload_end[];
@@ -151,7 +151,7 @@ extern unsigned char _payload_end[];
 u64 sos_payload_start(void) { return (u64)_payload_start & SOS_LINMAP_PHYS_MASK; }
 u64 sos_payload_end(void)   { return (u64)_payload_end   & SOS_LINMAP_PHYS_MASK; }
 
-// The child images, in the `.childimg` section virt.ld bounds with
+// The child images, in the `.childimg` part of `.images` virt.ld bounds with
 // `_childimg_start` / `_childimg_end`: the one place in the kernel's RAM a
 // region table row may lie. Physical, as the payload's bounds are.
 
@@ -164,9 +164,9 @@ u64 sos_childimg_end(void)   { return (u64)_childimg_end   & SOS_LINMAP_PHYS_MAS
 // ---- the boot region table ------------------------------------------------
 //
 // C because: a linker symbol's address, the same reason and shape as the
-// payload bounds. The build-emitted region table lands in the `.regions`
-// section virt.ld bounds; an image built with no children gets an empty
-// section and start == end, which the kernel reads as zero regions.
+// payload bounds. The build-emitted region table lands in the `.regions` part
+// of `.images` virt.ld bounds; an image built with no children gets an empty
+// part and start == end, which the kernel reads as zero regions.
 //
 // The table's rows carry blob bases the linker resolved when it placed the
 // generated stub, so no per-child symbol has to be nameable here.
@@ -182,6 +182,17 @@ extern unsigned char _region_table_end[];
 // literals.
 u64 sos_region_table_start(void) { return (u64)_region_table_start & SOS_LINMAP_PHYS_MASK; }
 u64 sos_region_table_end(void)   { return (u64)_region_table_end   & SOS_LINMAP_PHYS_MASK; }
+
+// The whole `.images` section, `[_images_start, _images_end)`: the payload, the
+// region table and the child images, page-aligned at both ends. The linear map
+// holds exactly these pages read-only and never executable. Physical, as the
+// parts' bounds are.
+
+extern unsigned char _images_start[];
+extern unsigned char _images_end[];
+
+u64 sos_images_start(void) { return (u64)_images_start & SOS_LINMAP_PHYS_MASK; }
+u64 sos_images_end(void)   { return (u64)_images_end   & SOS_LINMAP_PHYS_MASK; }
 
 // The kernel's slab region, `[_sos_slabs_start, _sos_slabs_end)`: the
 // `.bss.sos_slab*` input sections, where the build links an image's slab
@@ -204,6 +215,11 @@ extern unsigned char _stack_top[];
 
 u64 sos_kernel_stack_bottom(void) { return (u64)_stack_bottom; }
 u64 sos_kernel_stack_top(void)    { return (u64)_stack_top; }
+
+// Call the code at `addr` and return when it does. The kernel never runs
+// anything it did not link; this leaf is how a harness kernel branches to an
+// address the linear map is supposed to refuse.
+void sos_call_address(u64 addr) { ((void (*)(void))addr)(); }
 
 u64 sos_stack_pointer(void) {
     u64 sp;

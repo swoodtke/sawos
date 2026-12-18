@@ -7164,6 +7164,71 @@ TEST_CASES = [
         "expect_clean_exit": False,
     },
     {
+        # The linear map holds the images section (root's image, the region
+        # table, the child images) read-only and never executable, and the
+        # kernel's stack, in `.bss`, writable. arm64 only: the other boards
+        # have no linear map.
+        "name": "linmap_images",
+        "arches": ["arm64"],
+        "src": os.path.join(TESTS_DIR, "linmap_images.saw"),
+        "asm": "payload_ok.S",
+        "expect_out": [
+            "SOS linmap: images first page pxn=yes uxn=yes read-only=yes",
+            "SOS linmap: images last page pxn=yes uxn=yes read-only=yes",
+            "SOS linmap: kernel stack page pxn=yes uxn=yes read-only=no"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The same with an images section of three megabytes, past the one
+        # 2 MiB block the kernel's own code leaves executable.
+        "name": "linmap_images_big",
+        "arches": ["arm64"],
+        "src": os.path.join(TESTS_DIR, "linmap_images.saw"),
+        "asm": "payload_big.S",
+        "expect_out": [
+            "SOS linmap: images first page pxn=yes uxn=yes read-only=yes",
+            "SOS linmap: images last page pxn=yes uxn=yes read-only=yes",
+            "SOS linmap: kernel stack page pxn=yes uxn=yes read-only=no"],
+        "expect_clean_exit": True,
+    },
+    {
+        # The CPU's refusal, not only the descriptor: a branch from EL1 to
+        # the images section is an instruction abort (EC 0x21). The payload
+        # is a `ret`, so a page that could be fetched from comes back.
+        "name": "linmap_images_exec",
+        "arches": ["arm64"],
+        "src": os.path.join(TESTS_DIR, "linmap_images_exec.saw"),
+        "asm": "payload_ret.S",
+        "expect_out": ["SOS linmap: branching to the images section",
+                       "SOS: kernel fault ec=0x0000000000000021 "],
+        "expect_regex": [r"\A(?![\s\S]*SOS linmap: the images section ran)"],
+        "expect_clean_exit": False,
+    },
+    {
+        # A kernel store to the images section is a data abort (EC 0x25).
+        "name": "linmap_images_write",
+        "arches": ["arm64"],
+        "src": os.path.join(TESTS_DIR, "linmap_images_write.saw"),
+        "asm": "payload_ok.S",
+        "expect_out": ["SOS linmap: storing to the images section",
+                       "SOS: kernel fault ec=0x0000000000000025 "],
+        "expect_regex": [r"\A(?![\s\S]*SOS linmap: the images section took "
+                         r"the store)"],
+        "expect_clean_exit": False,
+    },
+    {
+        # An images section that would end above `ROOT_LOAD_BASE` stops the
+        # link at the script's assert.
+        "name": "images_overrun",
+        "arches": ["arm64"],
+        "src": os.path.join(TESTS_DIR, "linmap_images.saw"),
+        "asm": "payload_huge.S",
+        "expect_build_error": ".images (root's image, the region table, the "
+                              "child images and the archive) overruns "
+                              "ROOT_LOAD_BASE (0x42000000)",
+        "expect_clean_exit": False,
+    },
+    {
         # A caller's mistake is a fault, not a status. The payload makes a good
         # call (the '!' proves the round trip resumed) and then an op the
         # System object does not have, which terminates it. The transcript is
@@ -7423,14 +7488,15 @@ TEST_CASES = [
     {
         # The same image on the board that uses nothing in place, its
         # addresses the physical ones the kernel holds the payload's bytes at:
-        # copied, and judged against root's region, which the kernel's own
-        # memory is below. Used in place, it would be granted the payload's
-        # own page and run, printing `SOS-I`.
+        # copied, and judged against the virtual window root is linked into,
+        # which the payload's physical address is above: the images follow
+        # the kernel's `.bss`, past the window's top. Used in place, it would
+        # be granted the payload's own page and run, printing `SOS-I`.
         "name": "root_image_in_place_copied",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "asm": "payload_inplace.S",
         "arches": ["arm64"],
-        "expect_out": "bad root image: segment loads below the root region",
+        "expect_out": "bad root image: segment loads above the root region",
         "expect_clean_exit": False,
     },
     {
@@ -26083,6 +26149,67 @@ def _arm64_hal_mutants(cases):
              mutate=[("hal", "lib.saw",
                       "static PAN_ON: UInt = 1\n",
                       "static PAN_ON: UInt = 0\n")]),
+        # A linear map that leaves the images section's pages executable at
+        # EL1 shows it in the probe's line.
+        dict(by_name["linmap_images"],
+             name="linmap_images_mutant_executable",
+             expect_red=True,
+             red_by=["missing expected output "
+                     "'SOS linmap: images first page pxn=yes uxn=yes "
+                     "read-only=yes'"],
+             mutate=[("hal", "lib.saw",
+                      "     | (AccessPerm.El1Ro as UInt64) | ATTR_PXN | ATTR_UXN)\n}",
+                      "     | (AccessPerm.El1Ro as UInt64) | ATTR_UXN)\n}")]),
+        # A page left writable, executable by EL0 or executable by EL1 shows
+        # in the probe's line and in the CPU's refusal.
+        dict(by_name["linmap_images"],
+             name="linmap_images_mutant_writable",
+             expect_red=True,
+             red_by=["missing expected output "
+                     "'SOS linmap: images first page pxn=yes uxn=yes "
+                     "read-only=yes'"],
+             mutate=[("hal", "lib.saw",
+                      "     | (AccessPerm.El1Ro as UInt64) | ATTR_PXN | ATTR_UXN)\n}",
+                      "     | (AccessPerm.El1Rw as UInt64) | ATTR_PXN | ATTR_UXN)\n}")]),
+        dict(by_name["linmap_images"],
+             name="linmap_images_mutant_uxn",
+             expect_red=True,
+             red_by=["missing expected output "
+                     "'SOS linmap: images first page pxn=yes uxn=yes "
+                     "read-only=yes'"],
+             mutate=[("hal", "lib.saw",
+                      "     | (AccessPerm.El1Ro as UInt64) | ATTR_PXN | ATTR_UXN)\n}",
+                      "     | (AccessPerm.El1Ro as UInt64) | ATTR_PXN)\n}")]),
+        dict(by_name["linmap_images_exec"],
+             name="linmap_images_exec_mutant_pxn",
+             expect_red=True,
+             red_by=["missing expected output "
+                     "'SOS: kernel fault ec=0x0000000000000021 '"],
+             mutate=[("hal", "lib.saw",
+                      "     | (AccessPerm.El1Ro as UInt64) | ATTR_PXN | ATTR_UXN)\n}",
+                      "     | (AccessPerm.El1Ro as UInt64) | ATTR_UXN)\n}")]),
+        dict(by_name["linmap_images_write"],
+             name="linmap_images_write_mutant_writable",
+             expect_red=True,
+             red_by=["missing expected output "
+                     "'SOS: kernel fault ec=0x0000000000000025 '"],
+             mutate=[("hal", "lib.saw",
+                      "     | (AccessPerm.El1Ro as UInt64) | ATTR_PXN | ATTR_UXN)\n}",
+                      "     | (AccessPerm.El1Rw as UInt64) | ATTR_PXN | ATTR_UXN)\n}")]),
+        # A written blob in the read-only images section stops the kernel:
+        # `pool_lifetime` types its child's blob as a pool, so the blob lies
+        # in the writable part after `.images`, and a linear map that holds
+        # that part read-only too takes a data abort at the first write.
+        dict(by_name["pool_lifetime"],
+             name="pool_lifetime_mutant_blob_read_only",
+             arches=["arm64"], expect_red=True,
+             red_by=["missing expected output "
+                     "'SOS poollife: the slab filled: no room for what was "
+                     "asked'"],
+             mutate=[("hal", "lib.saw",
+                      "    let end = images_end()\n    if first >= end {",
+                      "    let end = align_up(childimg_end(), PAGE_SIZE)\n"
+                      "    if first >= end {")]),
         # A kernel whose arm64 table stays 240 long refuses the row the
         # board's longest table is.
         dict(by_name["handle_blocks_past_longest"],
@@ -29116,6 +29243,13 @@ def _stitch_regions(case, arch, clang):
             # blob: a page is a multiple of every profile's grain.
             pool_blob = (i in case.get("pool_blobs", ())
                          or i in case.get("page_blobs", ()))
+            # A blob typed as a pool is memory the kernel writes, so on arm64,
+            # where the linear map holds `.images` read-only, it is a
+            # writable section the script places after it.
+            writable = (arch["name"].startswith("arm64")
+                        and i in case.get("pool_blobs", ()))
+            if writable:
+                lines.append("    .section .childimg.data, \"aw\", @progbits")
             if pool_blob:
                 lines.append("    .balign 4096")
             lines += [
@@ -29128,6 +29262,8 @@ def _stitch_regions(case, arch, clang):
                 f"_sos_child{i}_end:",
                 "    .balign 16",
             ]
+            if writable:
+                lines.append("    .section .childimg, \"a\", @progbits")
     lines.append("")
     lines += _region_table_section(arch, _region_rows(case, arch),
                                    boot_flags(case))

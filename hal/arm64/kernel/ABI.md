@@ -136,15 +136,17 @@ The Saw surface is the riscv32 HAL's, and these are the differences:
 | `sos_tlbi_asid(asid)` | sink.c | Drop every cached translation carrying this ASID — the maintenance behind a grant install, a revocation, and a domain clear. Shifts the argument into bits 63:48 itself. | `tlbi` is a maintenance instruction and the fences are barriers. |
 | `sos_timer_freq()` / `sos_timer_ctl_read()` / `sos_timer_ctl_write(v)` / `sos_timer_count()` / `sos_timer_set_compare(v)` | sink.c | The core's virtual timer: its frequency, its control register (enabled / masked / fired), the free-running 64-bit counter, and the 64-bit absolute deadline it is compared against. | `mrs`/`msr` name a system register at assembly time. One instruction each; the nanosecond arithmetic, the tick policy and the deadline composition are Saw. |
 | `sos_payload_start()` / `sos_payload_end()` | sink.c | Bounds of the appended payload, **masked to physical**: the symbol is a high link address, but these bounds are granted to EL0 and read as an image base, which are both physical readings. | A linker symbol's address, which Saw cannot name. |
+| `sos_images_start()` / `sos_images_end()` | sink.c | Bounds of `.images`, the section holding the payload, the region table and the child images, **masked to physical**; page-aligned at both ends. The linear map's level 3 tables hold exactly these pages. | A linker symbol's address, which Saw cannot name. |
 | `sos_region_table_start()` / `sos_region_table_end()` | sink.c | Bounds of the `.regions` section — the boot region table. The table's blob rows carry bases the linker resolved when it placed the generated stub, so no per-child symbol has to be nameable here. | Same reason. |
 | `sos_kernel_slabs_start()` / `sos_kernel_slabs_end()` | sink.c | `_sos_slabs_start` and `_sos_slabs_end`, **masked to physical**: the kernel's slab region, where an image's slab areas must lie, compared with an area's base after `hal.virt_to_phys`. | Same reason. |
 | `sos_kernel_stack_bottom()` / `sos_kernel_stack_top()` / `sos_stack_pointer()` | sink.c | `_stack_bottom` and `_stack_top`, the kernel stack's bounds (high addresses, **not** masked: the kernel reads and writes the stack through them), and `sp` as it stands inside the call. `kcore.stackdepth` paints the stack below the caller's frame at boot and reads the deepest use back (`hal.kernel_stack_bottom`, `kernel_stack_top`, `stack_pointer`). | A linker symbol's address, and a register Saw cannot name. |
+| `sos_call_address(addr)` | sink.c | Calls the code at `addr` and returns when it does; a harness kernel's way to branch to an address the linear map should refuse (`hal.call_address`). | An indirect call through a raw address, which Saw cannot make. |
 | `sos_entry_stacks_bottom()` / `sos_entry_stacks_top()` / `sos_core_number()` | sink.c | `_entry_stacks_bottom` and `_entry_stacks_top`, the entry stacks' bounds (high addresses, one `ENTRY_STACK_SIZE` stack per core from core 0's up), and `MPIDR_EL1`'s first affinity field, by which `boot.S` finds a core's own entry stack too (`hal.entry_stacks_bottom`, `entry_stacks_top`, `core_id`). | Linker symbols' addresses, and a register Saw cannot name. |
 | `_secondary_start` | boot.S | The entry of every core but 0, which PSCI `CPU_ON` releases (`start_core`) at this label's physical address, at EL1 with the MMU off and the core's number in x0. It sets FP access, MAIR and TCR as core 0 did, brings the MMU up on the boot table, branches high, installs the vectors and the TTBR1 and TTBR0 bases core 0 stored in `_secondary_ttbrs`, and enters the kernel on its own entry stack (`sos_core_enter`, then `kcore_secondary` on the kernel stack). Its invalidations are local: the TLB holds nothing but what this sequence put there. | The relocation window again, and `msr`. |
 | `sos_secondary_entry()` / `sos_psci_cpu_on(target, entry, context)` | sink.c | `_secondary_start` masked to physical, and PSCI `CPU_ON` (function 0xC4000003) over the `hvc` conduit, which is what the device tree's `/psci` node names on `-M virt` with no `virtualization` or `secure` (the kernel runs at EL1, there is no EL2 or EL3, and QEMU answers the call itself). Answers PSCI's status. `start_core` stops the machine on a refusal. | `hvc` is an instruction with its arguments pinned, and a label's address is a linker symbol's. |
 | `sos_wait_for_irq()` | sink.c | Park the core until an interrupt is pending, behind `wait_for_irq`. | `wfi` is an instruction. |
 | `sos_thread_register_read()` / `sos_thread_register_write(v)` | sink.c | The user thread register, `TPIDR_EL0`, which a switch saves into the outgoing thread's area and loads from the incoming thread's ("Thread contexts"). | `mrs`/`msr` name a system register at assembly time. |
-| `virt.ld` | — | Links the image at `0x4000_0000 + LINMAP_OFFSET` and loads it at 0x4000_0000 (one VMA cursor, a per-section `AT(ADDR(.x) - LINMAP_OFFSET)`), bounds the appended payload on page boundaries, and exports `LINMAP_PHYS_MASK` as an absolute symbol for `boot.S`. Asserts `_bss_end` below `ROOT_LOAD_BASE` — which is also the top of the one RAM block the linear map leaves executable. | Not a program. |
+| `virt.ld` | — | Links the image at `0x4000_0000 + LINMAP_OFFSET` and loads it at 0x4000_0000 (one VMA cursor, a per-section `AT(ADDR(.x) - LINMAP_OFFSET)`), puts the kernel's code and data and `.bss` in one segment and `.images` (the payload, the region table, the child images; page-aligned at both ends) after it in another, and exports `LINMAP_PHYS_MASK` as an absolute symbol for `boot.S`. Asserts `_bss_end` and `_images_end` below `ROOT_LOAD_BASE`, and `_bss_start` inside the one RAM block the linear map leaves executable. | Not a program. |
 
 `sos_rt_write` (check-free by construction so the panic path cannot re-enter
 it), `sos_rt_abort`, `sos_kernel_fault` with its `report_str`/`report_hex`,
@@ -297,9 +299,10 @@ entered once has no storage a second thread could have.
     `DEVICE_LEVEL2_OFFSET` and `DEVICE_LEVEL3_OFFSET`, the device level 3s one
     table apart in the order of `DEVICE_WINDOW_BASES`. A set is what
     `TTBR0_EL1` selects, with the body index as the ASID.
-  - the kernel's linear map, `LINMAP_DESCRIPTORS` long and built once: three
-    tables (a level 1, a level 2 over the device gigabyte, a level 2 over
-    RAM's gigabyte), with no level 3. `TTBR1_EL1` points at it.
+  - the kernel's linear map, `LINMAP_DESCRIPTORS` long and built once: a
+    level 1, a level 2 over the device gigabyte, a level 2 over RAM's
+    gigabyte and `LINMAP_IMAGE_TABLES` level 3 tables, one for each block the
+    images section touches. `TTBR1_EL1` points at it.
   - one table (512 descriptors) of alignment slack, which covers the
     round-up of the base to a page whatever the number of sets. Adding a table
     to a set, or to the linear map, means re-checking the slack.
@@ -321,7 +324,7 @@ entered once has no storage a second thread could have.
   | Level | Covers | State |
   |---|---|---|
   | 1 `[0]` | the device gigabyte | table -> level 2 of 2 MiB blocks, EL1 RW, nGnRnE, never executable |
-  | 1 `[1]` | RAM's gigabyte | table -> level 2 of 2 MiB blocks over `RAM_LEN`, Normal inner-shareable, EL1 RW, `UXN`; `PXN` on every block except the one holding the kernel image (`KERNEL_IMAGE_BLOCK`) |
+  | 1 `[1]` | RAM's gigabyte | table -> level 2 of 2 MiB blocks over `RAM_LEN`, Normal inner-shareable, EL1 RW, `UXN`; `PXN` on every block except the one holding the kernel's own code and data (`KERNEL_IMAGE_BLOCK`); a block the images section touches is a level 3 table, whose pages of that section are EL1 read-only, `PXN` and `UXN` |
 
   EL0 default-deny is the same property PMP gives for free: a page EL0 was
   never granted is absent from its set, so an access is a translation fault,
