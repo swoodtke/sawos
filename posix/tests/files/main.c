@@ -12,6 +12,8 @@
  *   bad-write-unmapped  a `write` of 200 bytes, which are lent, from an
  *                       address nothing maps
  *   bad-stat-path       a `stat` of a path that is not in the process's memory
+ *   bad-pipe-broken     a `write` to a pipe whose reader is closed, which
+ *                       raises SIGPIPE
  */
 
 #define _GNU_SOURCE
@@ -19,12 +21,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <termios.h>
 #include <unistd.h>
 
 static int checks;
@@ -414,6 +420,119 @@ static void paths(void)
 	check(fails_with(open("", O_RDONLY), ENOENT), "an empty path is ENOENT");
 }
 
+/* Control requests, pipes, poll and a private map of a file. */
+static void devices(void)
+{
+	struct termios t;
+	struct pollfd pf[3];
+	int p[2], q[2], fd, got, total;
+	char *m;
+
+	fd = open("/etc/motd", O_RDONLY);
+	errno = 0;
+	check(fd >= 0 && isatty(fd) == 0 && errno == ENOTTY, "isatty of a file is 0 with ENOTTY");
+	check(fails_with(tcgetattr(fd, &t), ENOTTY), "tcgetattr of a file is ENOTTY");
+	check(fails_with(ioctl(fd, 0x1234, 0), ENOTTY), "an ioctl no server knows is ENOTTY");
+	check(fails_with(ioctl(77, TCGETS, &t), EBADF), "an ioctl of a closed fd is EBADF");
+	close(fd);
+
+	check(pipe(p) == 0 && p[0] >= 0 && p[1] > p[0], "pipe makes two descriptors");
+	check(write(p[1], "abc", 3) == 3 && read(p[0], other, 10) == 3 && memcmp(other, "abc", 3) == 0,
+	      "a pipe carries bytes");
+	check((fcntl(p[0], F_GETFL) & O_ACCMODE) == O_RDONLY && (fcntl(p[1], F_GETFL) & O_ACCMODE) == O_WRONLY,
+	      "its ends are read-only and write-only");
+	fill(buf, 20000, 11);
+	total = 0;
+	while (total < 20000) {
+		int n = write(p[1], buf + total, 20000 - total);
+
+		if (n <= 0)
+			break;
+		total += n;
+	}
+	check(total == 20000, "a write of 20000 bytes to a pipe");
+	memset(other, 0, sizeof other);
+	total = 0;
+	while (total < 20000) {
+		got = read(p[0], other + total, 20000 - total);
+		if (got <= 0)
+			break;
+		total += got;
+	}
+	check(total == 20000 && same(buf, other, 20000), "and its 20000 bytes read back");
+
+	/* Poll: an empty read end times out; a byte makes it ready. */
+	pf[0].fd = p[0];
+	pf[0].events = POLLIN;
+	pf[0].revents = 0;
+	check(poll(pf, 1, 0) == 0 && pf[0].revents == 0, "poll of an empty pipe with no wait is 0");
+	check(poll(pf, 1, 50) == 0 && pf[0].revents == 0, "poll of an empty pipe times out");
+	check(poll(NULL, 0, 20) == 0, "poll of no descriptors waits and answers 0");
+	check(write(p[1], "x", 1) == 1 && poll(pf, 1, 0) == 1 && pf[0].revents == POLLIN,
+	      "poll of a pipe with a byte and no wait is POLLIN");
+	pf[0].revents = 0;
+	check(poll(pf, 1, 20000) == 1 && pf[0].revents == POLLIN, "poll of a pipe with a byte is POLLIN");
+	pf[0].fd = p[1];
+	pf[0].events = POLLOUT;
+	check(poll(pf, 1, 20000) == 1 && pf[0].revents == POLLOUT, "poll of a write end is POLLOUT");
+	fd = open("/etc/motd", O_RDONLY);
+	pf[0].fd = fd;
+	pf[0].events = POLLIN;
+	pf[1].fd = 99;
+	pf[1].events = POLLIN;
+	pf[2].fd = -1;
+	pf[2].events = POLLIN;
+	check(poll(pf, 3, 0) == 2 && pf[0].revents == POLLIN && pf[1].revents == POLLNVAL && pf[2].revents == 0,
+	      "poll of a file, a closed fd and a negative one");
+	close(fd);
+
+	/* The write end closed: what is left, then the end of file and POLLHUP. */
+	check(read(p[0], other, 1) == 1, "the byte read");
+	close(p[1]);
+	pf[0].fd = p[0];
+	pf[0].events = POLLIN;
+	check(poll(pf, 1, 20000) == 1 && (pf[0].revents & POLLHUP), "poll of a pipe with no writer is POLLHUP");
+	check(read(p[0], other, 1) == 0, "and its read is the end of file");
+	close(p[0]);
+
+	check(pipe2(q, O_NONBLOCK | O_CLOEXEC) == 0 && fcntl(q[0], F_GETFD) == FD_CLOEXEC,
+	      "pipe2 with flags is close-on-exec");
+	check(fails_with(read(q[0], other, 1), EAGAIN), "and its empty read is EAGAIN");
+	check(fails_with(pipe2(q, 0x10), EINVAL), "pipe2 of a flag it does not honour is EINVAL");
+	close(q[0]);
+	close(q[1]);
+
+	/* A private map of a file. */
+	fd = open("/etc/motd", O_RDONLY);
+	m = mmap(NULL, 15, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	check(m != MAP_FAILED && memcmp(m, "hello, archive\n", 15) == 0, "a private map of a file holds it");
+	check(m != MAP_FAILED && m[15] == 0 && m[4095] == 0, "and zeros past its end");
+	if (m != MAP_FAILED) {
+		m[0] = 'J';
+		check(pread(fd, other, 15, 0) == 15 && memcmp(other, "hello, archive\n", 15) == 0,
+		      "a store to it does not reach the file");
+		check(munmap(m, 15) == 0, "unmap it");
+	}
+	check(mmap(NULL, 15, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENODEV,
+	      "a shared map of a file is ENODEV");
+	check(mmap(NULL, 15, PROT_READ, MAP_PRIVATE, fd, 100) == MAP_FAILED && errno == EINVAL,
+	      "a map at an offset off a page is EINVAL");
+	close(fd);
+	fill(buf, 10000, 13);
+	fd = open("/tmp/map", O_RDWR | O_CREAT | O_TRUNC, 0644);
+	check(fd >= 0 && write(fd, buf, 10000) == 10000, "a file of 10000 bytes in tmpfs");
+	m = mmap(NULL, 6000, PROT_READ, MAP_PRIVATE, fd, 4096);
+	check(m != MAP_FAILED && same(m, buf + 4096, 5904) && m[5904] == 0, "mapped from offset 4096");
+	if (m != MAP_FAILED)
+		munmap(m, 6000);
+	close(fd);
+	unlink("/tmp/map");
+	check(pipe(p) == 0 && mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, p[0], 0) == MAP_FAILED && errno == ENODEV,
+	      "a pipe cannot be mapped");
+	close(p[0]);
+	close(p[1]);
+}
+
 static void bad(const char *what)
 {
 	int fd;
@@ -435,6 +554,13 @@ static void bad(const char *what)
 
 		say("files: stat of a path nothing maps\n");
 		stat((const char *)0x10, &st);
+	} else if (strcmp(what, "bad-pipe-broken") == 0) {
+		int p[2];
+
+		pipe(p);
+		close(p[0]);
+		say("files: writing to a pipe with no reader\n");
+		write(p[1], "x", 1);
 	}
 	say("files: FAILED the process was not ended\n");
 }
@@ -452,6 +578,7 @@ int main(int argc, char **argv)
 	names();
 	directories();
 	paths();
+	devices();
 	say(failures ? "files: FAILED\n" : "files: every check held\n");
 	return failures ? 1 : 55;
 }

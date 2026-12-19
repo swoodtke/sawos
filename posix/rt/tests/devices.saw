@@ -1,0 +1,813 @@
+// `ioctl`, `pipe2`, `poll`, a private map of a file and the signal of a broken
+// pipe, through the Linux decoder over a fake transport: the namespace is a
+// stub that opens a terminal and a file, the terminal answers the commands a
+// terminal server does, the file answers reads from a pattern, and the pipe
+// service is `pipeserve` itself, so a pipe's ends are the real ones.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{Conn, Ob}
+import nsproto.{FileKind, Frame, MAX_REPLY_INLINE, NsErr, NsOp, OpenedFile, Reply,
+                Request}
+import pipeserve.core.{PipeCore}
+import pipeserve.ring.{Store}
+import procproto.{BlockBuilder, RECORD_HEADER_BYTES, RecordHeader, write_header}
+import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, IoCall, NAMESPACE, PIPED}
+import sosposix.core.memory.{run_count}
+import sosposix.core.poll.{POLL_TIMED_OUT, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollCall,
+                           PollItem, SLOT_ANSWERED, poll}
+import sosposix.core.errno.{Errno}
+import sosposix.core.port.{Port, install}
+import sosposix.core.sigops.{sigaction}
+import sosposix.core.sigstate.{DEFAULT_ACTION, SigKind}
+import sosposix.core.start.{Boot, BootKind, adopt, measure}
+import sosposix.core.state.{fd_entry, reset}
+import sosposix.linux.decode.{sos_syscall}
+import sosposix.linux.syscall.{LinuxSyscall}
+import procproto.{FD_ROOM, FdKind}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+static TTY: Int = 2
+static DATA: Int = 3
+static PIPE_END: Int = 1
+
+unsafe static var NET_AT: UInt = 0
+unsafe static var CORE_AT: UInt = 0
+unsafe static var STORE_AT: UInt = 0
+/// What each connection the core adopted is, and a pipe end's slot.
+unsafe static var KIND_OF: [Int; 64] = [0; 64]
+unsafe static var SLOT_OF: [Int; 64] = [-1; 64]
+unsafe static var EXITED: Int = -1
+/// The last ioctl the terminal saw: its command, the inline bytes' length and
+/// the first of them, and how many requests it has seen.
+unsafe static var TTY_CMD: UInt64 = 0
+unsafe static var TTY_INLINE: Int = -1
+unsafe static var TTY_FIRST: UInt8 = 0
+unsafe static var TTY_CALLS: Int = 0
+/// A terminal answer replaced by one that is too short.
+unsafe static var TTY_SHORT: Bool = false
+/// The file's requests: how many reads, and the largest offset asked.
+unsafe static var DATA_READS: Int = 0
+/// The `PollCall` the core made last.
+unsafe static var POLL_COUNT: Int = -1
+unsafe static var POLL_TIMEOUT: Int = -2
+unsafe static var POLLS: Int = 0
+/// The port's poll fails, and the terminal answers a `Poll` with an error.
+unsafe static var POLL_FAIL: Bool = false
+unsafe static var POLL_ERR_REPLY: Bool = false
+/// The events of the last `Poll` request the terminal was asked.
+unsafe static var POLL_ASKED: UInt64 = 0
+/// The file server answers as one that is gone.
+unsafe static var DATA_FAIL: Bool = false
+
+static FILE_BYTES: Int = 6000
+
+func fake_exit(code: UInt) unsafe sync {
+    EXITED = Int.from(truncating: code)
+}
+
+func fake_random(_at: UInt, _len: UInt) sync -> Int {
+    0
+}
+
+func fake_now() sync -> Int {
+    0
+}
+
+func fake_pool() sync -> Int {
+    0
+}
+
+func fake_chunk_free(_base: UInt) sync -> Int {
+    0
+}
+
+func fake_post(_conn: Int, _call: UInt) sync -> Int {
+    panic("a transfer was begun")
+}
+
+func fake_resolve(_call: UInt, _wait: Int) sync -> Int {
+    panic("a transfer's claim was resolved")
+}
+
+func fake_drop() sync {}
+
+/// A connection released: a pipe end's last descriptor is closed.
+func fake_close(conn: Int) unsafe sync {
+    if KIND_OF[conn] == PIPE_END {
+        let net = NET_AT as UnsafePointer<Net>
+        let core = CORE_AT as UnsafePointer<PipeCore>
+        let store = STORE_AT as UnsafePointer<Store>
+        core[0].end_closed(&var net[0], &var store[0], SLOT_OF[conn])
+    }
+    KIND_OF[conn] = 0
+    SLOT_OF[conn] = -1
+}
+
+func set_reply(c: UnsafePointer<IoCall>, f: &Frame) unsafe {
+    c[0].reply = f.bytes
+    c[0].reply_len = f.len
+}
+
+/// The byte `i` of the file.
+func file_byte(i: Int) -> UInt8 {
+    ((i * 7 + 3) % 251) as UInt8
+}
+
+/// The terminal's answer to the command in `req`.
+func tty_answer(req: &Request) unsafe -> Frame {
+    TTY_CMD = req.a
+    TTY_INLINE = req.inline_len
+    TTY_FIRST = req.inline[0]
+    var out: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+    var n = 0
+    match req.a {
+        case 0x5401 -> {
+            n = 36
+            var i = 0
+            while i < n {
+                out[i] = (i + 1) as UInt8
+                i = i + 1
+            }
+        },
+        case 0x5413 -> {
+            n = 8
+            out[0] = 24
+            out[2] = 80
+        },
+        case 0x541B -> {
+            n = 4
+            out[0] = 7
+        },
+        case 0x540F -> {
+            n = 4
+            out[0] = 5
+        },
+        case 0x5402 -> { return Reply.status(NsErr.Ok) },
+        case 0x5410 -> { return Reply.status(NsErr.Ok) },
+        case _ -> { return Reply.status(NsErr.ENOTTY) },
+    }
+    if TTY_SHORT {
+        n = n - 1
+    }
+    Reply.data(&out, n)
+}
+
+/// A request on the file: a read answers the pattern from its offset, to
+/// the end of the file; anything else is the file server's refusal.
+func data_call(c: UnsafePointer<IoCall>, req: &Request) unsafe {
+    if req.op == NsOp.Ioctl {
+        set_reply(c, &Reply.status(NsErr.ENOTTY))
+        return
+    }
+    if req.op == NsOp.Seek {
+        // The description's own offset, which a map never moves.
+        set_reply(c, &Reply.count(0))
+        return
+    }
+    check(req.op == NsOp.Read && req.explicit_offset(), "a map reads at an offset")
+    DATA_READS = DATA_READS + 1
+    var at = Int.from(truncating: req.b)
+    let want = Int.from(truncating: req.a)
+    var moved = 0
+    var k = 0
+    while k < 2 {
+        let l = c[0].areas[k]
+        let n = l.len as Int
+        var i = 0
+        while i < n && moved < want && at < FILE_BYTES {
+            let into = l.addr as UnsafePointer<UInt8>
+            into[i] = file_byte(at)
+            at = at + 1
+            moved = moved + 1
+            i = i + 1
+        }
+        k = k + 1
+    }
+    set_reply(c, &Reply.count(moved as UInt64))
+}
+
+/// The namespace: it opens the terminal, the file and nothing else.
+func open_call(c: UnsafePointer<IoCall>) unsafe {
+    let l = c[0].areas[0]
+    let p = l.addr as UnsafePointer<UInt8>
+    var kind = FileKind.Regular
+    var which = 0
+    if l.len == 4 && p[1] == 0x74 && p[2] == 0x74 && p[3] == 0x79 {
+        kind = FileKind.Terminal
+        which = TTY
+    } else if l.len == 5 && p[1] == 0x64 && p[2] == 0x61 {
+        which = DATA
+    } else {
+        set_reply(c, &Reply.status(NsErr.ENOENT))
+        return
+    }
+    KIND_OF[c[0].adopt] = which
+    set_reply(c, &Reply.opened(&OpenedFile(kind: kind, size: FILE_BYTES as UInt64)))
+}
+
+/// A `MakePipe`: the service makes the pipe and the core keeps its two ends.
+func pipe_call(c: UnsafePointer<IoCall>, req: &Request) unsafe {
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<PipeCore>
+    let store = STORE_AT as UnsafePointer<Store>
+    let e = net[0].call(0, Source.Ns, &req, 7, Lent.absent(), Lent.absent())
+    while let inc = net[0].take(0) {
+        core[0].request(&var net[0], &var store[0], &inc)
+    }
+    check(net[0].answered(e), "the MakePipe was answered")
+    if net[0].status(e) == NsErr.Ok {
+        check(c[0].adopt >= 0 && c[0].adopt2 >= 0, "both ends are to be kept")
+        KIND_OF[c[0].adopt] = PIPE_END
+        KIND_OF[c[0].adopt2] = PIPE_END
+        SLOT_OF[c[0].adopt] = core[0].end_of(Conn(id: net[0].carried(e)))
+        SLOT_OF[c[0].adopt2] = core[0].end_of(Conn(id: net[0].carried2(e)))
+    }
+    set_reply(c, &net[0].reply(e))
+    net[0].release(e)
+}
+
+/// A request on a pipe's end, as the server takes it and answers it.
+func end_call(conn: Int, c: UnsafePointer<IoCall>, req: &Request) unsafe {
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<PipeCore>
+    let store = STORE_AT as UnsafePointer<Store>
+    var lent = [Lent.absent(); 2]
+    var k = 0
+    while k < 2 {
+        let l = c[0].areas[k]
+        if l.len > 0 {
+            let n = l.len as Int
+            var area = if l.write { Lent.sink(n) } else { Lent.filled(n, 0) }
+            let from = l.addr as UnsafePointer<UInt8>
+            var i = 0
+            while i < n && not l.write {
+                area.bytes[i] = from[i]
+                i = i + 1
+            }
+            lent[k] = area
+        }
+        k = k + 1
+    }
+    let e = net[0].call(0, Source.Desc(SLOT_OF[conn]), &req, 7, lent[0], lent[1])
+    while let inc = net[0].take(0) {
+        core[0].request(&var net[0], &var store[0], &inc)
+    }
+    check(net[0].answered(e), "the request was answered, not held")
+    set_reply(c, &net[0].reply(e))
+    k = 0
+    while k < 2 {
+        let l = c[0].areas[k]
+        if l.len > 0 && l.write {
+            let into = l.addr as UnsafePointer<UInt8>
+            var i = 0
+            while i < (l.len as Int) {
+                into[i] = net[0].byte(e, k, i)
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+    net[0].release(e)
+}
+
+func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
+    let c = call as UnsafePointer<IoCall>
+    var body = Frame.zeroed(c[0].body_len)
+    body.bytes = c[0].body
+    let req = try Request.decode(&body) catch {
+        panic("the core sent a body the wire refuses")
+    }
+    if conn == NAMESPACE {
+        open_call(c)
+        return CALL_OK
+    }
+    if conn == PIPED {
+        pipe_call(c, &req)
+        return CALL_OK
+    }
+    let kind = KIND_OF[conn]
+    if DATA_FAIL && kind == DATA {
+        return CALL_PEER_CLOSED
+    }
+    if kind == TTY {
+        TTY_CALLS = TTY_CALLS + 1
+        set_reply(c, &tty_answer(&req))
+    } else if kind == DATA {
+        data_call(c, &req)
+    } else if kind == PIPE_END {
+        end_call(conn, c, &req)
+    } else {
+        return CALL_FAILED
+    }
+    CALL_OK
+}
+
+/// A poll: each slot's request is made on its pipe end or answered by the
+/// terminal at once, and what the servers hold is let go. With nothing
+/// answered the call times out, and one with no limit would never return. A
+/// call with a timeout of 0 is for requests of wait 0, every one of which a
+/// server answers: one held is a failure, and so is a wait that is not 0.
+func fake_poll(call: UInt) unsafe sync -> Int {
+    let p = call as UnsafePointer<PollCall>
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<PipeCore>
+    let store = STORE_AT as UnsafePointer<Store>
+    POLLS = POLLS + 1
+    if POLL_FAIL {
+        return CALL_FAILED
+    }
+    POLL_COUNT = p[0].count
+    POLL_TIMEOUT = p[0].timeout_ns
+    var held: [Int; 8] = [-1; 8]
+    var any = false
+    var i = 0
+    while i < p[0].count {
+        var body = Frame.zeroed(24)
+        var b = 0
+        while b < 24 {
+            body.bytes[b] = p[0].slots[i].body[b]
+            b = b + 1
+        }
+        let req = try Request.decode(&body) catch {
+            panic("the core sent a poll the wire refuses")
+        }
+        let conn = p[0].slots[i].conn
+        check((req.b == 0) == (p[0].timeout_ns == 0), "a wait of 0 is sent exactly when the timeout is 0")
+        if KIND_OF[conn] == TTY {
+            POLL_ASKED = req.a
+            let ready = Reply.count(req.a & 5)
+            p[0].slots[i].reply = [0; 16]
+            var r = 0
+            while r < 16 {
+                p[0].slots[i].reply[r] = ready.bytes[r]
+                r = r + 1
+            }
+            if POLL_ERR_REPLY {
+                p[0].slots[i].reply[0] = NsErr.EIO as UInt8
+            }
+            p[0].slots[i].reply_len = 16
+            p[0].slots[i].state = SLOT_ANSWERED
+            any = true
+        } else {
+            let e = net[0].call(0, Source.Desc(SLOT_OF[conn]), &req, 7, Lent.absent(), Lent.absent())
+            while let inc = net[0].take(0) {
+                core[0].request(&var net[0], &var store[0], &inc)
+            }
+            if net[0].answered(e) {
+                let reply = net[0].reply(e)
+                var r = 0
+                while r < 16 {
+                    p[0].slots[i].reply[r] = reply.bytes[r]
+                    r = r + 1
+                }
+                p[0].slots[i].reply_len = reply.len
+                p[0].slots[i].state = SLOT_ANSWERED
+                net[0].release(e)
+                any = true
+            } else {
+                check(p[0].timeout_ns != 0, "a request of wait 0 was answered, not held")
+                held[i] = e
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        if held[i] >= 0 {
+            net[0].drop_claim(held[i])
+            core[0].abandoned(&var net[0], &var store[0], Ob(id: held[i]))
+            net[0].release(held[i])
+        }
+        i = i + 1
+    }
+    if any {
+        return CALL_OK
+    }
+    if p[0].timeout_ns < 0 {
+        panic("a poll with no limit and nothing ready never returns")
+    }
+    POLL_TIMED_OUT
+}
+
+struct NoBoot {
+    none: Int
+}
+
+extension NoBoot: Boot {
+    func kind(&self, tag: UInt) -> BootKind? { None }
+    func keep_inlet(&var self, tag: UInt) {}
+}
+
+unsafe static var STACK: [UInt; 40_000] = [0; 40_000]
+unsafe static var BUF: [UInt8; 9000] = [0; 9000]
+
+/// A process with pid 7 and no descriptors open.
+func start_process() unsafe {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("p")
+    let block = try! b.finish()
+    let h = RecordHeader(flags: 0, pid: 7, ppid: 1, pgid: 7, sid: 7, umask: 0o022,
+                         block_len: block.len(), blocked: 0, ignored: 0, pending: 0,
+                         timer_left: 0, timer_interval: 0, clock_offset: 0)
+    var record = Vector<UInt8>()
+    var i = 0
+    while i < RECORD_HEADER_BYTES {
+        try! record.push(0)
+        i = i + 1
+    }
+    try! write_header(&h, &var record)
+    try! record.append(&block)
+    let m = try! measure(&record)
+    check(m.stack_len / 8 <= 40_000, "the test's stack holds the argument block")
+    let top = (((&var STACK[0]) as UnsafePointer<UInt>) as UInt) + (m.stack_len as UInt)
+    var boot = NoBoot(none: 0)
+    let _ = try! adopt(&record, &var boot, top)
+}
+
+func buf() unsafe -> Int {
+    (((&var BUF[0]) as UnsafePointer<UInt8>) as UInt) as Int
+}
+
+/// A C string of the test's memory.
+unsafe static var NAME: [UInt8; 16] = [0; 16]
+
+func name(text: String) unsafe -> Int {
+    var i = 0
+    while i < text.len() {
+        NAME[i] = text.byte_at(i)
+        i = i + 1
+    }
+    NAME[i] = 0
+    (((&var NAME[0]) as UnsafePointer<UInt8>) as UInt) as Int
+}
+
+func sys(call: LinuxSyscall, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
+    sos_syscall(call as Int, a, b, c, d, e, f)
+}
+
+func open_file(path: String) -> Int {
+    sys(LinuxSyscall.Openat, -100, name(path), 0, 0, 0, 0)
+}
+
+static ENOTTY: Int = -25
+static EIO: Int = -5
+static EBADF: Int = -9
+static EAGAIN: Int = -11
+static EINVAL: Int = -22
+static EPIPE: Int = -32
+static ENODEV: Int = -19
+static O_NONBLOCK: Int = 0x800
+static O_CLOEXEC: Int = 0x8_0000
+static IOCTL: LinuxSyscall = LinuxSyscall.Ioctl
+
+func ioctl(fd: Int, cmd: Int, arg: Int) -> Int {
+    sys(IOCTL, fd, cmd, arg, 0, 0, 0)
+}
+
+/// The terminal's commands, by their sizes, and what `isatty` asks of any
+/// description.
+func terminal() unsafe {
+    let tty = open_file("/tty")
+    check(tty == 0, "the terminal opens at fd 0")
+    check(fd_entry(tty).kind == (FdKind.Terminal as UInt8), "as a terminal")
+    let data = open_file("/data")
+    check(data == 1, "the file opens at fd 1")
+
+    // TCGETS: 36 bytes out, nothing in.
+    var i = 0
+    while i < 40 {
+        BUF[i] = 0xEE
+        i = i + 1
+    }
+    check(ioctl(tty, 0x5401, buf()) == 0, "TCGETS")
+    check(TTY_CMD == 0x5401 && TTY_INLINE == 0, "sends the command and no argument")
+    check(BUF[0] == 1 && BUF[35] == 36, "the 36 bytes of the result are in the buffer")
+    check(BUF[36] == 0xEE, "and no more")
+
+    // TCSETS: 36 bytes in, nothing out.
+    i = 0
+    while i < 36 {
+        BUF[i] = (100 + i) as UInt8
+        i = i + 1
+    }
+    check(ioctl(tty, 0x5402, buf()) == 0, "TCSETS")
+    check(TTY_CMD == 0x5402 && TTY_INLINE == 36 && TTY_FIRST == 100,
+          "carries the 36 bytes of the argument inline")
+
+    // TIOCGWINSZ is `isatty`.
+    check(ioctl(tty, 0x5413, buf()) == 0, "TIOCGWINSZ on the terminal answers")
+    check(BUF[0] == 24 && BUF[2] == 80, "24 rows by 80 columns")
+    check(ioctl(data, 0x5413, buf()) == ENOTTY, "on a file it is ENOTTY")
+    check(ioctl(tty, 0x541B, buf()) == 0 && BUF[0] == 7, "FIONREAD")
+    check(ioctl(tty, 0x540F, buf()) == 0 && BUF[0] == 5, "TIOCGPGRP")
+    check(ioctl(tty, 0x5410, buf()) == 0 && TTY_INLINE == 4, "TIOCSPGRP sends 4 bytes")
+
+    // A command with no layout is not sent; a descriptor that is not open is
+    // found first.
+    let calls = TTY_CALLS
+    check(ioctl(tty, 0x1234, buf()) == ENOTTY, "an unknown command is ENOTTY")
+    check(TTY_CALLS == calls, "and never sent")
+    check(ioctl(9, 0x1234, buf()) == EBADF, "on a closed fd it is EBADF")
+    check(ioctl(9, 0x5413, buf()) == EBADF, "whatever the command")
+
+    // A result that is not the size the command gives is a skew, not data.
+    TTY_SHORT = true
+    check(ioctl(tty, 0x5413, buf()) == EIO, "a short result is EIO")
+    TTY_SHORT = false
+
+    // A buffer the process does not own is the view's, not the core's.
+    check(ioctl(tty, 0x5413, -4) == -14, "a result past the address space is EFAULT")
+    check(sys(LinuxSyscall.Close, tty, 0, 0, 0, 0, 0) == 0, "close the terminal")
+    check(sys(LinuxSyscall.Close, data, 0, 0, 0, 0, 0) == 0, "and the file")
+}
+
+/// `pipe2`: its descriptors, their flags, the bytes through them and the end
+/// of the file and the broken pipe.
+func pipes() unsafe {
+    var fds: [Int32; 2] = [0; 2]
+    let at = ((&var fds[0]) as UnsafePointer<Int32>) as UInt
+    check(sys(LinuxSyscall.Pipe2, at as Int, 0, 0, 0, 0, 0) == 0, "pipe2")
+    check(fds[0] == 0 && fds[1] == 1, "the two lowest descriptors, the read end first")
+    check(fd_entry(0).kind == (FdKind.Pipe as UInt8) && fd_entry(1).kind == (FdKind.Pipe as UInt8),
+          "both are pipes")
+    check(not fd_entry(0).cloexec && not fd_entry(1).cloexec, "not close-on-exec")
+    check(sys(LinuxSyscall.Fcntl, 0, 3, 0, 0, 0, 0) == 0, "the read end is O_RDONLY")
+    check(sys(LinuxSyscall.Fcntl, 1, 3, 0, 0, 0, 0) == 1, "and the write end O_WRONLY")
+
+    BUF[0] = 0x61
+    BUF[1] = 0x62
+    BUF[2] = 0x63
+    check(sys(LinuxSyscall.Write, 1, buf(), 3, 0, 0, 0) == 3, "three bytes in")
+    BUF[0] = 0
+    BUF[1] = 0
+    BUF[2] = 0
+    check(sys(LinuxSyscall.Read, 0, buf(), 8, 0, 0, 0) == 3, "three bytes out")
+    check(BUF[0] == 0x61 && BUF[2] == 0x63, "the same bytes")
+
+    // The write end closed: what is left, then the end of the file.
+    check(sys(LinuxSyscall.Write, 1, buf(), 2, 0, 0, 0) == 2, "two more")
+    check(sys(LinuxSyscall.Close, 1, 0, 0, 0, 0, 0) == 0, "close the write end")
+    check(sys(LinuxSyscall.Read, 0, buf(), 8, 0, 0, 0) == 2, "what is left")
+    check(sys(LinuxSyscall.Read, 0, buf(), 8, 0, 0, 0) == 0, "then the end of the file")
+    check(sys(LinuxSyscall.Close, 0, 0, 0, 0, 0, 0) == 0, "close the read end")
+
+    // Flags: non-blocking and close-on-exec, on both ends.
+    check(sys(LinuxSyscall.Pipe2, at as Int, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0) == 0, "pipe2 with flags")
+    check(fd_entry(fds[0] as Int).cloexec && fd_entry(fds[1] as Int).cloexec, "both close-on-exec")
+    check(sys(LinuxSyscall.Fcntl, fds[0] as Int, 3, 0, 0, 0, 0) == O_NONBLOCK, "the read end is non-blocking")
+    check(sys(LinuxSyscall.Fcntl, fds[1] as Int, 3, 0, 0, 0, 0) == (O_NONBLOCK | 1),
+          "and the write end")
+    check(sys(LinuxSyscall.Read, fds[0] as Int, buf(), 8, 0, 0, 0) == EAGAIN, "an empty pipe is EAGAIN")
+    check(sys(LinuxSyscall.Pipe2, at as Int, 0x10, 0, 0, 0, 0) == EINVAL, "a flag it does not honour is EINVAL")
+
+    // Every reader gone: EPIPE, and the signal that ends the process.
+    let read_end = fds[0] as Int
+    let write_end = fds[1] as Int
+    check(sys(LinuxSyscall.Close, read_end, 0, 0, 0, 0, 0) == 0, "close the read end")
+    EXITED = -1
+    check(sys(LinuxSyscall.Write, write_end, buf(), 1, 0, 0, 0) == EPIPE, "a write with no reader is EPIPE")
+    check(EXITED == (0x100 | 13), "and ends the process with SIGPIPE")
+
+    // Ignored, it only fails.
+    var ignore = DEFAULT_ACTION
+    ignore.kind = SigKind.Ignore
+    let _ = try! sigaction(13, ignore)
+    EXITED = -1
+    check(sys(LinuxSyscall.Write, write_end, buf(), 1, 0, 0, 0) == EPIPE, "with SIGPIPE ignored, EPIPE")
+    check(EXITED == -1, "and the process goes on")
+    let _ = try! sigaction(13, DEFAULT_ACTION)
+    check(sys(LinuxSyscall.Close, write_end, 0, 0, 0, 0, 0) == 0, "close the write end")
+}
+
+/// The list `ppoll` reads: a `pollfd` is an int and two shorts, `fd`,
+/// `events` and `revents`, so each entry is two words here.
+unsafe static var PFDS: [Int32; 16] = [0; 16]
+
+func pf_at() unsafe -> Int {
+    (((&var PFDS[0]) as UnsafePointer<Int32>) as UInt) as Int
+}
+
+func pf_set(n: Int, fd: Int, events: Int) unsafe {
+    PFDS[n * 2] = fd as Int32
+    PFDS[n * 2 + 1] = events as Int32
+}
+
+func pf_rev(n: Int) unsafe -> Int {
+    ((PFDS[n * 2 + 1] as Int) >> 16) & 0xFFFF
+}
+
+unsafe static var TIMES: [Int64; 2] = [0; 2]
+
+func times_at() unsafe -> Int {
+    (((&var TIMES[0]) as UnsafePointer<Int64>) as UInt) as Int
+}
+
+func ppoll(n: Int, timed: Bool) -> Int {
+    var when = 0
+    if timed {
+        when = times_at()
+    }
+    sys(LinuxSyscall.Ppoll, pf_at(), n, when, 0, 8, 0)
+}
+
+/// `ppoll`: what each kind of description answers, the wait's arguments and
+/// what is let go.
+func polling() unsafe {
+    let tty = open_file("/tty")
+    let data = open_file("/data")
+    var ends: [Int32; 2] = [0; 2]
+    let at = ((&var ends[0]) as UnsafePointer<Int32>) as UInt
+    check(sys(LinuxSyscall.Pipe2, at as Int, 0, 0, 0, 0, 0) == 0, "pipe2")
+    let r = ends[0] as Int
+    let w = ends[1] as Int
+
+    // A file is ready for anything, with no request made; a closed one is
+    // POLLNVAL; a negative one is skipped.
+    pf_set(0, data, 5)
+    pf_set(1, 77, 1)
+    pf_set(2, -1, 1)
+    POLLS = 0
+    check(ppoll(3, false) == 2, "a file and a closed fd are ready")
+    check(pf_rev(0) == 5 && pf_rev(1) == (POLLNVAL as Int) && pf_rev(2) == 0, "by their events")
+    check(POLLS == 0, "and nothing was asked of a server")
+
+    // An empty pipe's read end is not ready: the wait times out, with the
+    // timeout in nanoseconds.
+    TIMES[0] = 3
+    TIMES[1] = 500
+    pf_set(0, r, 1)
+    check(ppoll(1, true) == 0, "nothing is ready")
+    check(POLL_COUNT == 1 && POLL_TIMEOUT == 3_000_000_500, "the timeout is 3 s and 500 ns")
+    check(pf_rev(0) == 0, "and no event is reported")
+    // A timeout of 0 asks the servers what holds now, and waits for every
+    // answer: the empty read end reports nothing, at once.
+    TIMES[0] = 0
+    TIMES[1] = 0
+    check(ppoll(1, true) == 0 && POLL_TIMEOUT == 0 && POLL_COUNT == 1, "a timeout of 0 asks and does not wait")
+    TIMES[0] = 3
+    TIMES[1] = 500
+    // Its write end is ready to be written.
+    pf_set(0, w, 4)
+    check(ppoll(1, true) == 1, "the write end is ready")
+    check(pf_rev(0) == (POLLOUT as Int), "to write")
+
+    // Bytes in the pipe: the read end is ready. The terminal answers at once
+    // beside it.
+    BUF[0] = 1
+    check(sys(LinuxSyscall.Write, w, buf(), 1, 0, 0, 0) == 1, "a byte in")
+    pf_set(0, r, 1)
+    pf_set(1, tty, 1)
+    pf_set(2, data, 1)
+    check(ppoll(3, false) == 3, "three ready, no limit")
+    check(pf_rev(0) == (POLLIN as Int) && pf_rev(1) == (POLLIN as Int) && pf_rev(2) == 1,
+          "each by its own server")
+    check(POLL_TIMEOUT == 0 && POLL_COUNT == 2,
+          "files already ready make the servers' requests wait 0, and the file was not asked")
+
+    // A timeout of 0 with a byte there: the answer is its event.
+    TIMES[0] = 0
+    TIMES[1] = 0
+    pf_set(0, r, 1)
+    check(ppoll(1, true) == 1 && pf_rev(0) == (POLLIN as Int), "a timeout of 0 reports a ready read end")
+    // The write end closed and the byte read: the read end is at its end.
+    check(sys(LinuxSyscall.Read, r, buf(), 1, 0, 0, 0) == 1, "the byte out")
+    check(sys(LinuxSyscall.Close, w, 0, 0, 0, 0, 0) == 0, "close the write end")
+    pf_set(0, r, 1)
+    check(ppoll(1, false) == 1, "the read end reports")
+    check(pf_rev(0) == (POLLHUP as Int), "its hang-up")
+
+    // Arguments.
+    TIMES[0] = -1
+    check(ppoll(1, true) == EINVAL, "a negative time is EINVAL")
+    TIMES[0] = 0
+    TIMES[1] = 1_000_000_000
+    check(ppoll(1, true) == EINVAL, "a nanosecond count past a second is EINVAL")
+    check(sys(LinuxSyscall.Ppoll, pf_at(), 1, 0, pf_at(), 8, 0) == -38, "a signal mask is not applied")
+    check(sys(LinuxSyscall.Ppoll, pf_at(), 241, 0, 0, 8, 0) == EINVAL, "more fds than a table holds")
+    check(sys(LinuxSyscall.Ppoll, -4, 1, 0, 0, 8, 0) == -14, "a list past the address space is EFAULT")
+    check(POLLERR == 8, "POLLERR is Linux's")
+
+    // More items than the table holds are refused by `poll` itself, before
+    // any is read.
+    var many = Vector<PollItem>()
+    var n = 0
+    while n <= FD_ROOM {
+        try! many.push(PollItem(fd: -1, events: 0, revents: 0))
+        n = n + 1
+    }
+    let too_many = match poll(&var many, 0) {
+        case Err(errno) -> errno == Errno.EINVAL,
+        case Ok(_) -> false,
+    }
+    check(too_many, "a poll of more items than the table holds is EINVAL")
+
+    // POLLPRI is asked of the server along with the other events.
+    TIMES[0] = 0
+    TIMES[1] = 0
+    pf_set(0, tty, 3)
+    POLL_ASKED = 0
+    check(ppoll(1, true) == 1, "the terminal is asked for a read and a priority event")
+    check(POLL_ASKED == 3, "POLLPRI reaches the server's request")
+
+    // A poll the port could not make is an I/O error, whatever the slots say.
+    POLL_FAIL = true
+    pf_set(0, tty, 1)
+    check(ppoll(1, true) == EIO, "a failed port poll is EIO")
+    POLL_FAIL = false
+
+    // A server that answers a `Poll` with an error reports POLLERR, and not
+    // the count word of its reply.
+    POLL_ERR_REPLY = true
+    check(ppoll(1, true) == 1 && pf_rev(0) == (POLLERR as Int), "an error reply is POLLERR")
+    POLL_ERR_REPLY = false
+}
+
+/// The memory the fake pool gives: one block, zero, on a page, given again
+/// each time it is asked for after it was released.
+unsafe static var POOL_AT: UInt = 0
+
+func fake_chunk_new(len: UInt) unsafe sync -> UInt {
+    if POOL_AT == 0 {
+        guard let block = GlobalAllocator().alloc((262_144 + 4096) as Int, 16) else {
+            return 0
+        }
+        POOL_AT = ((((block as UnsafePointer<UInt8>) as UInt) + 4095)) & ~(4095 as UInt)
+    }
+    if len > 262_144 {
+        return 0
+    }
+    let bytes = POOL_AT as UnsafePointer<UInt8>
+    var i = 0
+    while i < (len as Int) {
+        bytes[i] = 0
+        i = i + 1
+    }
+    POOL_AT
+}
+
+/// A private map of a file: anonymous memory filled by a read at the offset.
+func mapping() unsafe {
+    let data = open_file("/data")
+    check(data >= 0, "the file opens")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x2, data, 100) == EINVAL, "an offset off a page is EINVAL")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x1, data, 0) == ENODEV, "a shared map is ENODEV")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x2, 77, 0) == EBADF, "an fd that is not open is EBADF")
+    var ends: [Int32; 2] = [0; 2]
+    let at = ((&var ends[0]) as UnsafePointer<Int32>) as UInt
+    check(sys(LinuxSyscall.Pipe2, at as Int, 0, 0, 0, 0, 0) == 0, "pipe2")
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x2, ends[0] as Int, 0) == ENODEV, "a pipe cannot be mapped")
+
+    // Two pages from the start: the file's 6000 bytes, then zeros.
+    DATA_READS = 0
+    let map = sys(LinuxSyscall.Mmap, 0, 8192, 3, 0x2, data, 0)
+    check(map > 0, "the map is made")
+    let m = (map as UInt) as UnsafePointer<UInt8>
+    check(m[0] == file_byte(0) && m[5999] == file_byte(5999), "it holds the file's bytes")
+    check(m[6000] == 0 && m[8191] == 0, "and zeros past the file's end")
+    check(DATA_READS == 1, "read in one request")
+    m[0] = 0x55
+    check(sys(LinuxSyscall.Munmap, map, 8192, 0, 0, 0, 0) == 0, "unmap it")
+
+    // From a page offset: the file's bytes from there.
+    let tail = sys(LinuxSyscall.Mmap, 0, 4096, 1, 0x2, data, 4096)
+    check(tail > 0, "a map from offset 4096")
+    let t = (tail as UInt) as UnsafePointer<UInt8>
+    check(t[0] == file_byte(4096) && t[1903] == file_byte(5999) && t[1904] == 0,
+          "holds the file from there, and zeros after")
+    // The file position did not move.
+    check(sys(LinuxSyscall.Lseek, data, 0, 1, 0, 0, 0) == 0, "the offset of the description is where it was")
+    check(sys(LinuxSyscall.Munmap, tail, 4096, 0, 0, 0, 0) == 0, "unmap it")
+
+    // A read that fails gives the run back.
+    let held = run_count()
+    DATA_FAIL = true
+    check(sys(LinuxSyscall.Mmap, 0, 4096, 3, 0x2, data, 0) == EIO, "a server that fails is EIO")
+    DATA_FAIL = false
+    check(run_count() == held, "and the map is not kept")
+}
+
+func main() unsafe {
+    reset()
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, post: fake_post,
+                 resolve: fake_resolve, drop_claim: fake_drop, poll: fake_poll, now: fake_now,
+                 pool_total: fake_pool, chunk_new: fake_chunk_new, chunk_free: fake_chunk_free,
+                 close: fake_close))
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(65_536)
+    NET_AT = ((&var net) as UnsafePointer<Net>) as UInt
+    CORE_AT = ((&var core) as UnsafePointer<PipeCore>) as UInt
+    STORE_AT = ((&var store) as UnsafePointer<Store>) as UInt
+    start_process()
+    terminal()
+    pipes()
+    polling()
+    mapping()
+}

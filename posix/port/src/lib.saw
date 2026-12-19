@@ -30,15 +30,18 @@
 //! the first constructor of the C runtime's `.init_array`, which has the
 //! runtime to allocate the table they are kept in.
 
-import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, QuotaKind, SosStatus, BootSet, BootHandleKind,
-            PipeInlet, PipeOutlet, PipeReply, PipeHandles, PipeAreas, PipeMsg, HandleInfo, HandleKind, SystemRight,
-            ProcessRight,
+import sos.{PIPE_BODY_BYTES, System, Process, Pool, Clock, Memory, Mapping, MapAccess, QuotaKind,
+            SosStatus, BootSet, BootHandleKind, PipeInlet, PipeOutlet, PipeReply, PipeHandles,
+            PipeAreas, PipeMsg, HandleInfo, HandleKind, SystemRight, ProcessRight,
             BOOT_SET_STORAGE_WORDS, sos_handle_info}
 import sos.rt.{ThreadBlock, enter_thread_block}
 import bootplan.{RESERVED_TAG_FIRST}
 import procproto.{FD_ROOM, TAG_FD, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD,
                   TAG_SIGNALS, fd_tag}
-import sosposix.core.io.{IoCall, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED, CALL_PENDING, NAMESPACE}
+import sosposix.core.io.{IoCall, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED, CALL_PENDING, NAMESPACE,
+                         NO_ADOPT, PIPED}
+import sosposix.core.poll.{POLL_BODY_BYTES, POLL_REPLY_BYTES, POLL_TIMED_OUT, PollCall, SLOT_ANSWERED, SLOT_CLOSED, SLOT_HELD,
+                           SLOT_FAILED}
 import sosposix.core.port.{Port, install}
 import sosposix.core.start.{Boot, BootKind, Layout, StartError, adopt, check_system, check_tags,
                             describe, measure,
@@ -56,6 +59,9 @@ extern "C" {
     // The C runtime's entry (`linux/start.c`).
     func __sos_crt_entry(argc: Int, argv: UInt, envp: UInt)
 }
+
+/// The key of a poll's timer on its Waiter, past every slot's.
+static POLL_TIMER_KEY: UInt = 1 << 20
 
 /// Set by the start-up's first act. A second thread made at the image entry
 /// finds it set.
@@ -201,16 +207,20 @@ extension Kept {
     /// the inlet its reply carries, an `Ok` reply's inlet is kept as the
     /// connection `adopt`, and an `Ok` reply with none is a failure.
     func call_conn(&var self, conn: Int, c: UnsafePointer<IoCall>) unsafe -> Int {
-        if conn != NAMESPACE && (conn < 0 || conn >= self.inlets.len()) {
+        let service = conn == NAMESPACE || conn == PIPED
+        if not service && (conn < 0 || conn >= self.inlets.len()) {
             return CALL_FAILED
         }
         if conn == NAMESPACE && self.namespace == None {
             return CALL_FAILED
         }
-        if conn != NAMESPACE && self.inlets[conn] == None {
+        if conn == PIPED && self.piped == None {
             return CALL_FAILED
         }
-        if c[0].adopt >= self.inlets.len() {
+        if not service && self.inlets[conn] == None {
+            return CALL_FAILED
+        }
+        if c[0].adopt >= self.inlets.len() || c[0].adopt2 >= self.inlets.len() {
             return CALL_FAILED
         }
         var areas = PipeAreas.none()
@@ -230,6 +240,8 @@ extension Kept {
         var sent: Result<PipeMsg, SosStatus> = SosStatus.Unknown
         if conn == NAMESPACE {
             sent = self.namespace!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
+        } else if conn == PIPED {
+            sent = self.piped!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
         } else {
             sent = self.inlets[conn]!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
         }
@@ -239,17 +251,18 @@ extension Kept {
                 c[0].reply = msg.bytes
                 c[0].reply_len = msg.len
                 if c[0].adopt >= 0 && msg.bytes[0] == 0 {
-                    var carried: PipeInlet? = None
-                    if let h = msg.handles[0].take() {
-                        match h {
-                            case Inlet(i) -> { carried = move i },
-                            case _ -> {},
-                        }
-                    }
+                    var carried = take_carried(&var msg, 0)
                     if carried == None {
                         return CALL_FAILED
                     }
                     self.inlets[c[0].adopt] = move carried
+                    if c[0].adopt2 != NO_ADOPT {
+                        var second = take_carried(&var msg, 1)
+                        if second == None {
+                            return CALL_FAILED
+                        }
+                        self.inlets[c[0].adopt2] = move second
+                    }
                 }
                 CALL_OK
             },
@@ -304,6 +317,95 @@ extension Kept {
         }
     }
 
+    /// The poll `c` describes: each slot's request posted on its connection's
+    /// inlet and its claim given to a Waiter. With a timeout above 0 a Timer
+    /// joins them and one wait delivers the first answer or the time's end;
+    /// with a negative one there is no Timer. With a timeout of 0 the servers
+    /// answer at once, no Timer is made, and a wait is made for every claim.
+    /// A slot delivered holds its reply; the Waiter's end lets the claims not
+    /// answered go.
+    func poll_slots(&var self, c: UnsafePointer<PollCall>) unsafe -> Int {
+        if self.process == None {
+            return CALL_FAILED
+        }
+        let waiter = try self.process!.waiter_create() catch { return CALL_FAILED }
+        var timed = false
+        if c[0].timeout_ns > 0 {
+            if self.clock == None {
+                return CALL_FAILED
+            }
+            let timer = try self.clock!.timer_create() catch { return CALL_FAILED }
+            try timer.arm(after_ns: UInt64.from(truncating: c[0].timeout_ns)) catch {
+                return CALL_FAILED
+            }
+            try waiter.give(timer: move timer, key: POLL_TIMER_KEY) catch { return CALL_FAILED }
+            timed = true
+        }
+        var posted = 0
+        var i = 0
+        while i < c[0].count {
+            c[0].slots[i].state = SLOT_FAILED
+            let conn = c[0].slots[i].conn
+            if conn >= 0 && conn < self.inlets.len() && self.inlets[conn] != None {
+                var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+                var b = 0
+                while b < POLL_BODY_BYTES {
+                    body[b] = c[0].slots[i].body[b]
+                    b = b + 1
+                }
+                match self.inlets[conn]!.post(&body, POLL_BODY_BYTES as UInt) {
+                    case Ok(claim) -> {
+                        try waiter.give(reply: move claim, key: (i as UInt)) catch {
+                            i = i + 1
+                            continue
+                        }
+                        c[0].slots[i].state = SLOT_HELD
+                        posted = posted + 1
+                    },
+                    case Err(_) -> {},
+                }
+            }
+            i = i + 1
+        }
+        if posted == 0 && not timed && c[0].count > 0 {
+            return CALL_OK
+        }
+        var left = 1
+        if c[0].timeout_ns == 0 {
+            left = posted
+        }
+        var status = CALL_OK
+        while left > 0 {
+            let woke = try waiter.wait() catch { return CALL_FAILED }
+            let (key, what) = (move woke).open()
+            match what {
+                case Reply(outcome) -> {
+                    let slot = key as Int
+                    if slot < c[0].count {
+                        if outcome.arrived() {
+                            var b = 0
+                            while b < POLL_REPLY_BYTES {
+                                c[0].slots[slot].reply[b] = outcome.byte(b)
+                                b = b + 1
+                            }
+                            c[0].slots[slot].reply_len = outcome.len()
+                            c[0].slots[slot].state = SLOT_ANSWERED
+                        } else {
+                            c[0].slots[slot].state = SLOT_CLOSED
+                        }
+                    }
+                },
+                case Timer(_) -> {
+                    status = POLL_TIMED_OUT
+                    left = 1
+                },
+                case _ -> { return CALL_FAILED },
+            }
+            left = left - 1
+        }
+        status
+    }
+
     /// Let go of the kept claim, if there is one.
     func drop_claim(&var self) {
         self.claim = None
@@ -325,6 +427,18 @@ extension Kept {
             n = n + 1
         }
     }
+}
+
+/// The inlet a message carries in handle slot `slot`, none when that slot
+/// holds anything else.
+func take_carried(msg: &var PipeMsg, slot: Int) -> PipeInlet? {
+    if let h = msg.handles[slot].take() {
+        match h {
+            case Inlet(i) -> { return move i },
+            case _ -> {},
+        }
+    }
+    None
 }
 
 /// The process's kept handles, by their address. Copy it freely.
@@ -523,7 +637,7 @@ func start(boot: UInt, kept: &var Kept, layout: &var Layout) unsafe {
         panic("sosposix: start-up: the spawn record cannot be unmapped: {}", error)
     }
     install(Port(exit: port_exit, random: port_random, call: port_call, close: port_close,
-                 post: port_post, resolve: port_resolve, drop_claim: port_drop_claim,
+                 post: port_post, resolve: port_resolve, drop_claim: port_drop_claim, poll: port_poll,
                  now: port_now, pool_total: port_pool, chunk_new: port_chunk_new,
                  chunk_free: port_chunk_free))
 }
@@ -623,6 +737,12 @@ func port_post(conn: Int, call: UInt) unsafe sync -> Int {
 func port_resolve(call: UInt, wait: Int) unsafe sync -> Int {
     let kept = view().at as UnsafePointer<Kept>
     kept[0].resolve_claim(call as UnsafePointer<IoCall>, wait)
+}
+
+/// The core's `poll`: the poll at `call`, waited for.
+func port_poll(call: UInt) unsafe sync -> Int {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].poll_slots(call as UnsafePointer<PollCall>)
 }
 
 /// The core's `drop_claim`: let go of the kept claim.

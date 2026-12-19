@@ -25,7 +25,7 @@ import sosposix.core.table.{Access, Mode, OpenFlags, close, dup, status_flags}
 import nsproto.{BODY_BYTES, FileKind, Request}
 import procproto.{FD_ROOM}
 import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PENDING, IoCall, Lend, NAMESPACE,
-                         NO_ADOPT}
+                         NO_ADOPT, PIPED}
 import sosposix.core.state.{fd_entry}
 import sosposix.core.port.{port}
 
@@ -321,7 +321,7 @@ func directories() unsafe {
 /// A call record for `body`'s bytes, lending no area, adopting nothing.
 func record(body: &[UInt8; BODY_BYTES], len: UInt) -> IoCall {
     IoCall(body: body, body_len: len, areas: [Lend(addr: 0, len: 0, write: false); 2],
-           reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT)
+           reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT)
 }
 
 /// The calls the kernel side refuses before it sends anything, and what it
@@ -329,21 +329,37 @@ func record(body: &[UInt8; BODY_BYTES], len: UInt) -> IoCall {
 /// into a connection that does not exist, a reply that carries no inlet to
 /// adopt, and the release of a connection that is not one.
 func kernel_calls() unsafe {
-    var frame = Request.stat(0).encode()
+    let frame = Request.stat(0).encode()
     var rec = record(&frame.bytes, frame.len)
     let at = ((&var rec) as UnsafePointer<IoCall>) as UInt
     check(port().call(0 - 3, at) == CALL_FAILED, "a call on a connection below the table is refused")
     check(port().call(FD_ROOM + 4, at) == CALL_FAILED, "and one past it")
     check(port().call(FD_ROOM - 1, at) == CALL_FAILED, "and one that holds no inlet")
-    rec.adopt = FD_ROOM + 3
-    check(port().call(NAMESPACE, at) == CALL_FAILED, "an adoption past the table is refused")
-    rec.adopt = NO_ADOPT
     let path = cstr(0, "/etc/motd")
     rec.areas[0] = Lend(addr: path.addr, len: path.len as UInt, write: false)
     check(port().call(NAMESPACE, at) == CALL_OK && rec.reply[0] == 0, "a Stat of the archive's file answers")
     rec.adopt = FD_ROOM - 2
     check(port().call(NAMESPACE, at) == CALL_FAILED, "a reply with no inlet to adopt is a failed call")
     rec.adopt = NO_ADOPT
+
+    // An Open's reply carries one inlet and the pipe service's two, which an
+    // adoption into a connection outside the table must not reach.
+    let open = Request.open(0, 0).encode()
+    var opening = record(&open.bytes, open.len)
+    opening.areas[0] = Lend(addr: path.addr, len: path.len as UInt, write: false)
+    let opening_at = ((&var opening) as UnsafePointer<IoCall>) as UInt
+    opening.adopt = FD_ROOM + 3
+    check(port().call(NAMESPACE, opening_at) == CALL_FAILED, "an adoption past the table is refused")
+    let make = Request.make_pipe(0).encode()
+    var making = record(&make.bytes, make.len)
+    making.adopt = FD_ROOM - 2
+    making.adopt2 = FD_ROOM + 3
+    let making_at = ((&var making) as UnsafePointer<IoCall>) as UInt
+    check(port().call(PIPED, making_at) == CALL_FAILED, "an adoption of a second inlet past the table is refused")
+    opening.adopt = FD_ROOM - 2
+    opening.adopt2 = FD_ROOM - 3
+    check(port().call(NAMESPACE, opening_at) == CALL_FAILED, "a reply with one inlet for two adoptions is a failed call")
+    port().close(FD_ROOM - 2)
     port().close(FD_ROOM + 7)
     port().close(0 - 5)
     check(true, "releasing a connection that is not one touches nothing")

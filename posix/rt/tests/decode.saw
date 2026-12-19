@@ -86,6 +86,7 @@ static EAGAIN: Int = -11
 static ENOMEM: Int = -12
 static EACCES: Int = -13
 static ENODEV: Int = -19
+static EIO: Int = -5
 static EINVAL: Int = -22
 static ENAMETOOLONG: Int = -36
 static ENOSYS_: Int = -38
@@ -160,7 +161,9 @@ func row(i: Int) -> Row? {
         case 55 -> plain(LinuxSyscall.Brk, 0, 0, 0, 0, 0),
         case 56 -> plain(LinuxSyscall.Mmap, 0, 4096, 3, 0x22, ENOMEM),
         case 57 -> plain(LinuxSyscall.Mmap, 0, 4096, 4, 0x22, EACCES),
-        case 58 -> plain(LinuxSyscall.Mmap, 0, 4096, 3, 0x2, ENODEV),
+        // A private map of a file reads it, and no fd 0 is open; a shared one
+        // is refused before that.
+        case 58 -> plain(LinuxSyscall.Mmap, 0, 4096, 3, 0x2, EBADF),
         case 59 -> plain(LinuxSyscall.Munmap, 8192, 4096, 0, 0, 0),
         case 60 -> plain(LinuxSyscall.Munmap, 8193, 4096, 0, 0, EINVAL),
         case 61 -> plain(LinuxSyscall.Mprotect, 8192, 4096, 3, 0, ENOMEM),
@@ -205,6 +208,20 @@ func row(i: Int) -> Row? {
         case 98 -> plain(LinuxSyscall.Statfs, buf, buf, 0, 0, ENOENT),
         // No fd 9 is open: `readv` of nothing answers `EBADF`.
         case 99 -> plain(LinuxSyscall.Readv, 9, 0, 0, 0, EBADF),
+        case 100 -> plain(LinuxSyscall.Mmap, 0, 4096, 3, 0x1, ENODEV),
+        // No fd 9 is open: `ioctl` answers `EBADF` whatever the command.
+        case 101 -> plain(LinuxSyscall.Ioctl, 9, 0x5413, buf, 0, EBADF),
+        case 102 -> plain(LinuxSyscall.Ioctl, 9, 0x1234, buf, 0, EBADF),
+        // A flag `pipe2` does not honour; and a pipe with no service to make
+        // it.
+        case 103 -> plain(LinuxSyscall.Pipe2, buf, 4, 0, 0, EINVAL),
+        case 104 -> plain(LinuxSyscall.Pipe2, buf, 0, 0, 0, EIO),
+        // The scratch's first `pollfd` names fd 0, which is not open: it is
+        // answered `POLLNVAL` with no wait. A mask is not applied, and more
+        // descriptors than a table holds are too many.
+        case 105 -> plain(LinuxSyscall.Ppoll, buf, 1, 0, 0, 1),
+        case 106 -> plain(LinuxSyscall.Ppoll, buf, 1, 0, buf, ENOSYS_),
+        case 107 -> plain(LinuxSyscall.Ppoll, buf, 100_000, 0, 0, EINVAL),
         case _ -> None,
     }
 }
@@ -322,7 +339,7 @@ func fake_chunk_free(_base: UInt) sync -> Int {
 func main() {
     reset()
     install(Port(exit: fake_exit, random: fake_random, call: fake_call, post: fake_post, resolve: fake_resolve,
-                 drop_claim: fake_drop,
+                 drop_claim: fake_drop, poll: fake_poll,
                   now: fake_now, pool_total: fake_pool, chunk_new: fake_chunk_new,
                  chunk_free: fake_chunk_free, close: fake_close))
     set_pid()
@@ -383,3 +400,8 @@ func fake_resolve(_call: UInt, _wait: Int) sync -> Int {
 }
 
 func fake_drop() sync {}
+
+/// No test of this file polls.
+func fake_poll(_call: UInt) sync -> Int {
+    panic("a poll was made")
+}

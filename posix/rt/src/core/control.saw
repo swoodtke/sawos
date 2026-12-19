@@ -1,0 +1,57 @@
+//! `ioctl`: a device's control request, sent to the server that holds the
+//! description.
+//!
+//! The core knows no command. The front end names the command word the server
+//! knows (a terminal server serves Linux's terminal commands) and gives the
+//! bytes of argument the command takes in and the room for what it gives out.
+//! The argument rides inline in the request and the result inline in the
+//! reply; a server that is not a terminal answers `ENOTTY`, and the core
+//! passes the answer on as the server gives it.
+
+import nsproto.{MAX_INLINE_DATA, MAX_REPLY_INLINE, REPLY_INLINE_AT, Reply, Request}
+import sosposix.cabi.views.{CBytes, CBytesMut, Fd}
+import sosposix.core.errno.{Errno}
+import sosposix.core.io.{NO_ADOPT, clear_lends}
+import sosposix.core.ns.{exchange}
+import sosposix.core.ops.{finish}
+import sosposix.core.table.{open_entry}
+
+/// Send `command` on the description `fd` holds, with `input` as its argument
+/// and the answer's inline bytes copied into `output`, which they must fill
+/// exactly. An `output` of no bytes takes none: the reply need carry no data.
+public func ioctl(fd: Fd, command: UInt32, input: CBytes,
+                  output: CBytesMut) -> Result<Void, Errno> {
+    finish(ioctl_checked(fd, command, input, output))
+}
+
+func ioctl_checked(fd: Fd, command: UInt32, input: CBytes,
+                   output: CBytesMut) unsafe -> Result<Void, Errno> {
+    let entry = try open_entry(fd)
+    if input.len > MAX_INLINE_DATA || output.len > MAX_REPLY_INLINE {
+        return Errno.EINVAL
+    }
+    var req = Request.ioctl(command)
+    if input.len > 0 {
+        var inline: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+        input.copy_to(0, input.len, ((&var inline[0]) as UnsafePointer<UInt8>) as UInt)
+        req = req.with_inline(&inline, input.len)
+    }
+    clear_lends()
+    let reply = try exchange(entry.conn, &req, NO_ADOPT)
+    if output.len == 0 {
+        return
+    }
+    let n = try Reply.data_len(&reply) catch {
+        return Errno.EIO
+    }
+    if n != output.len {
+        return Errno.EIO
+    }
+    let dst = output.addr as UnsafePointer<UInt8>
+    var i = 0
+    while i < n {
+        dst[i] = reply.bytes[REPLY_INLINE_AT + i]
+        i = i + 1
+    }
+    return
+}

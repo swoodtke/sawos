@@ -49,6 +49,7 @@ import sosposix.cabi.views.{CBytes, Fd}
 import sosposix.core.errno.{Errno}
 import sosposix.core.ops.{finish}
 import sosposix.core.port.{port}
+import sosposix.core.sigstate.{arrive}
 import sosposix.core.state.{fd_entry}
 
 /// The most bytes a write is atomic for on a pipe, and so the most a `writev`
@@ -81,6 +82,9 @@ public struct IoCall {
     reply_len: UInt,
     /// The connection to keep the inlet of the reply under, or `NO_ADOPT`.
     adopt: Int,
+    /// For a reply that carries two inlets, the connection to keep the second
+    /// under, or `NO_ADOPT`. It is read only when `adopt` is not `NO_ADOPT`.
+    adopt2: Int,
 }
 
 /// The token of the core's one transfer at a time.
@@ -88,6 +92,9 @@ static TRANSFER_TOKEN: UInt8 = 0
 
 /// The connection of the namespace server, in place of a descriptor's.
 public static NAMESPACE: Int = -1
+
+/// The connection of the pipe service, which makes pipes.
+public static PIPED: Int = -2
 
 /// An `IoCall.adopt` that keeps nothing.
 public static NO_ADOPT: Int = -1
@@ -97,12 +104,12 @@ static NO_LEND: Lend = Lend(addr: 0, len: 0, write: false)
 /// The call being made.
 public(package) unsafe static var CALL: IoCall = IoCall(
     body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
-    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT)
+    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT)
 
 /// The posted `Begin` of a transfer, and its answer.
 unsafe static var BEGIN: IoCall = IoCall(
     body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
-    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT)
+    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT)
 
 /// Set when a loop's request failed, and cleared when a transfer begins: the
 /// transfer a loop ended on may still be open.
@@ -163,6 +170,7 @@ public func errno_of(status: NsErr) -> Errno {
 public(package) func clear_lends() unsafe {
     CALL.areas = [NO_LEND; AREAS]
     CALL.adopt = NO_ADOPT
+    CALL.adopt2 = NO_ADOPT
 }
 
 public(package) func lend_write(slot: Int, addr: UInt, len: Int) unsafe {
@@ -175,7 +183,7 @@ public(package) func lend_read(slot: Int, addr: UInt, len: Int) unsafe {
 
 /// Send `req` on connection `conn` with the lends in `CALL.areas`, and answer
 /// the count the reply carries. A write that finds no reader is answered
-/// `EPIPE` here and no signal is raised: a signal belongs to the signal state.
+/// `EPIPE` here; the signal is the write's (`sigpipe`).
 public(package) func transact(conn: Int, req: &Request) unsafe -> Result<UInt64, Errno> {
     let frame = req.encode()
     CALL.body = frame.bytes
@@ -258,6 +266,7 @@ public(package) func begin_transfer(conn: Int, write: Bool, total: Int, explicit
     BEGIN.body_len = frame.len
     BEGIN.areas = [NO_LEND; AREAS]
     BEGIN.adopt = NO_ADOPT
+    BEGIN.adopt2 = NO_ADOPT
     let status = port().post(conn, begin_call_at())
     if status != CALL_OK {
         return Errno.EIO
@@ -420,10 +429,26 @@ func open_fd(fd: Fd) -> Result<Int, Errno> {
     return entry.conn
 }
 
+/// The signal a write to a pipe with no reader raises.
+static SIGPIPE: Int = 13
+
+/// `result`, after the signal a write that found no reader raises in the
+/// process: the one the write answers `EPIPE` for, which is raised before the
+/// call returns and so is delivered by `finish`.
+func sigpipe(result: Result<Int, Errno>) -> Result<Int, Errno> {
+    let value = try result catch {
+        if error == Errno.EPIPE {
+            let _ = arrive(SIGPIPE)
+        }
+        return error
+    }
+    return value
+}
+
 /// Write `buf` to `fd`: every byte, or as many as a request answered before
 /// one answered short.
 public func write(fd: Fd, buf: CBytes) -> Result<Int, Errno> {
-    finish(write_checked(fd, buf))
+    finish(sigpipe(write_checked(fd, buf)))
 }
 
 func write_checked(fd: Fd, buf: CBytes) -> Result<Int, Errno> {
@@ -438,7 +463,7 @@ func write_checked(fd: Fd, buf: CBytes) -> Result<Int, Errno> {
 
 /// Write the vectors `bufs` to `fd` in order, as `write` does one.
 public func write_vec(fd: Fd, bufs: &Vector<CBytes>) -> Result<Int, Errno> {
-    finish(write_vec_checked(fd, &bufs))
+    finish(sigpipe(write_vec_checked(fd, &bufs)))
 }
 
 func write_vec_checked(fd: Fd, bufs: &Vector<CBytes>) -> Result<Int, Errno> {

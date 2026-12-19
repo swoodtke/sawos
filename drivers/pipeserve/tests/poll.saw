@@ -10,7 +10,12 @@ import pipeserve.harness.{check, count_of, make_pipe, send_read, send_write, ser
 import pipeserve.ring.{Store}
 
 func poll(net: &var Net, slot: Int, events: UInt32) -> Int {
-    net.call(0, Source.Desc(slot), &Request.poll(events), 8, Lent.absent(), Lent.absent())
+    net.call(0, Source.Desc(slot), &Request.poll(events, 1), 8, Lent.absent(), Lent.absent())
+}
+
+/// A poll that does not wait: answered at once with what holds now.
+func poll_now(net: &var Net, slot: Int, events: UInt32) -> Int {
+    net.call(0, Source.Desc(slot), &Request.poll(events, 0), 8, Lent.absent(), Lent.absent())
 }
 
 func main() {
@@ -18,6 +23,7 @@ func main() {
     write_end()
     hang_up_and_error()
     abandoned_poll()
+    wait_zero()
 }
 
 func read_end() {
@@ -115,4 +121,36 @@ func abandoned_poll() {
     serve(&var net, 0, &var core, &var store)
     check(count_of(&net, w) == 5 && not net.answered(a) && net.status(w) == NsErr.Ok,
           "and a write answers nothing to it")
+}
+
+/// A poll with wait 0 is never held: it answers the events that hold now, an
+/// empty set included, and the pipe is left as it was.
+func wait_zero() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = poll_now(&var net, p.read, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 0 && core.held_count() == 0, "an empty pipe: answered at once, no events")
+    let z = poll_now(&var net, p.read, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, z) == 0 && core.held_count() == 0, "asking for nothing: answered at once, none")
+    let w = poll_now(&var net, p.write, 4)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == (POLLOUT as Int), "a write end with room: POLLOUT")
+    let full = send_write(&var net, p.write, 7, 5, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, full) == 5, "five bytes in")
+    let b = poll_now(&var net, p.read, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, b) == (POLLIN as Int) && core.held_count() == 0, "with bytes in: POLLIN")
+    let c = poll_now(&var net, p.read, 4)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, c) == 0 && core.held_count() == 0, "an event not asked for: none, not held")
+    core.end_closed(&var net, &var store, p.write)
+    let d = poll_now(&var net, p.read, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, d) == ((POLLIN | POLLHUP) as Int), "the writer gone: POLLIN and POLLHUP")
+    check(net.violations == 0, "no area op outside what was lent")
 }

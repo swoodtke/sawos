@@ -25,10 +25,14 @@
 //! the allocator runs under the C library's own allocator and so cannot
 //! allocate. A table that is full answers `ENOMEM`.
 
+import procproto.{FdKind}
+import sosposix.cabi.views.{CBytesMut, Fd}
 import sosposix.core.errno.{Errno}
+import sosposix.core.files.{read_at}
 import sosposix.core.ops.{finish}
 import sosposix.core.port.{port}
 import sosposix.core.start.{PAGE_BYTES}
+import sosposix.core.table.{open_entry}
 
 /// The length of the first chunk.
 public static CHUNK_FIRST: UInt = 262_144
@@ -159,6 +163,35 @@ func take_run(len: UInt, prot: Protection) unsafe -> Result<UInt, Errno> {
     let found = place!
     hand_out(found, need)
     return found.at
+}
+
+/// Map `len` bytes of the regular file `fd` holds from `offset`, a private
+/// copy: anonymous memory filled by a read of the file, so the program's
+/// writes never reach it and the file's later changes never reach the program.
+/// A file shorter than the map leaves the rest zero. `offset` must be on a
+/// page. A description that is not a regular file cannot be mapped: `ENODEV`.
+public func map_file(len: UInt, prot: Protection, fd: Fd, offset: Int) -> Result<UInt, Errno> {
+    finish(fill_run(len, prot, fd, offset))
+}
+
+func fill_run(len: UInt, prot: Protection, fd: Fd, offset: Int) -> Result<UInt, Errno> {
+    let entry = try open_entry(fd)
+    if offset < 0 || (offset as UInt) % (PAGE_BYTES as UInt) != 0 {
+        return Errno.EINVAL
+    }
+    if entry.kind != (FdKind.Regular as UInt8) {
+        return Errno.ENODEV
+    }
+    if len > (Int.max as UInt) {
+        return Errno.ENOMEM
+    }
+    let at = try take_run(len, prot)
+    let buf = CBytesMut(addr: at, len: Int.from(truncating: len))
+    let _ = try read_at(fd, buf, offset) catch {
+        let _ = give_back(at, len)
+        return error
+    }
+    return at
 }
 
 /// The first gap that holds `need` bytes: the chunks in the order they were

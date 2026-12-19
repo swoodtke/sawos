@@ -222,8 +222,11 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # the client's paths made absolute and its calls (ns), the
                    # file operations (files, whose reads and writes over 8 KiB
                    # are a transfer, a posted `Begin` and its pieces, over the
-                   # transport in io) and the name operations and the
-                   # working directory (names), and the answers that are fixed
+                   # transport in io), the name operations and the
+                   # working directory (names), `ioctl` (control), `pipe2`
+                   # (pipes), `poll` (poll, over one `Port.poll` that waits
+                   # on every request at once), a private map of a file
+                   # (memory), and the answers that are fixed
                    # or come from the record, the pool and the clock), cabi/
                    # (the C convention's errors and its views of C memory),
                    # linux/ (the generated table of Linux system call
@@ -238,7 +241,9 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # (C programs of its cases: musl-smoke, binary128 with the
                    # vectors `tools/binary128_vectors.py` writes, start,
                    # hello, answers, files (the files through musl, run
-                   # by `procd`); layouts.c, the layout check's C;
+                   # by `procd`), nativeread (a native `read` in Saw, linked
+                   # ahead of musl's archive, beside `fread` on one fd);
+                   # layouts.c, the layout check's C;
                    # core/, corefiles/ and ipccosts/, Saw programs under
                    # musl's start-up that call the core's operations directly
                    # (the last reads its own trap count around each);

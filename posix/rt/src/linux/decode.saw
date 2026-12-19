@@ -1,6 +1,7 @@
 //! The Linux front end's decoder: musl's one entry into the backend.
 
 import nsproto.{FileKind}
+import procproto.{FD_ROOM}
 import sosposix.cabi.views.{CBytes, bytes, bytes_mut, fd, iovecs, iovecs_mut, path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{Stat, open_at, read, read_at, read_dir, read_vec, seek, set_status_flags,
@@ -8,25 +9,31 @@ import sosposix.core.files.{Stat, open_at, read, read_at, read_dir, read_vec, se
 import sosposix.core.info.{ClockId, RLimit, TimeSpec, clock_get, clock_set, cpu_count, getegid,
                            geteuid, getgid, getppid, getpid, getuid, rlimit, set_rlimit,
                            setregid, setreuid, sysinfo, uname}
+import sosposix.core.control.{ioctl}
 import sosposix.core.io.{write, write_vec}
-import sosposix.core.memory.{map_anonymous, program_break, protect, unmap}
+import sosposix.core.memory.{map_anonymous, map_file, program_break, protect, unmap}
 import sosposix.core.names.{UTIME_NOW, access_at, chdir, chdir_fd, chmod_at, chmod_fd, chown_at,
                            chown_fd, cwd, link_at, make_dir_at, rename_at, statfs_at, times_at,
                            umask, unlink_at}
 import sosposix.core.ns.{Dir}
 import sosposix.core.ops.{exit, thread_id, random_fill}
+import sosposix.core.pipes.{make_pipe}
+import sosposix.core.poll.{PollItem, poll}
 import sosposix.core.start.{AUX_BYTES}
 import sosposix.core.table.{close, dup, dup_from, dup_to, fd_cloexec, set_fd_cloexec, status_flags}
 import sosposix.linux.layout.{DIRENT64, RLIMIT, STAT, STATFS, SYSINFO, TIMESPEC, TIMEVAL, UTSNAME,
                               dirents_bytes, write_dirents, write_rlimit, write_stat,
                               write_statfs, write_sysinfo, write_timespec, write_timeval,
                               write_utsname}
-import sosposix.linux.numbers.{AT_EACCESS, AT_NO_AUTOMOUNT, AT_SYMLINK_FOLLOW, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_NOOPS, O_PATH, O_TRUNC, only, AT_EMPTY_PATH, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, F_DUPFD,
-                               F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC,
-                               FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
-                               FUTEX_WAKE_BITSET, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
-                               MAP_SHARING_MASK, O_CLOEXEC, clock_of, dir_of, id_of, mode_of,
-                               open_flags_of, owner_of, protection_of, resource_of,
+import sosposix.linux.numbers.{AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_REMOVEDIR,
+                               AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, F_DUPFD, F_DUPFD_CLOEXEC,
+                               F_GETFD, F_GETFL, F_SETFD, F_SETFL, FD_CLOEXEC, FUTEX_CMD_MASK,
+                               FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET,
+                               INT_BYTES, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
+                               MAP_PRIVATE, MAP_SHARING_MASK, O_ACCMODE, O_APPEND, O_CLOEXEC,
+                               O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_NOOPS, O_PATH, O_TRUNC,
+                               PIPE_FLAGS, POLLFD_BYTES, clock_of, dir_of, id_of, ioctl_shape,
+                               mode_of, only, open_flags_of, owner_of, protection_of, resource_of,
                                status_flags_of, status_word, whence_of}
 import sosposix.linux.ret.{ret, ret_void, ret_errno}
 import sosposix.linux.syscall.{LinuxSyscall}
@@ -34,7 +41,7 @@ import sosposix.linux.syscall.{LinuxSyscall}
 /// The system calls the decoder has an arm for. The decoder's test calls each
 /// and holds every other number to `-ENOSYS`, so an arm that is added to the
 /// match and not to this list is red.
-public static ARMS: [LinuxSyscall; 76] = [LinuxSyscall.SetTidAddress,
+public static ARMS: [LinuxSyscall; 79] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Exit,
                                           LinuxSyscall.ExitGroup,
                                           LinuxSyscall.Write,
@@ -84,6 +91,9 @@ public static ARMS: [LinuxSyscall; 76] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Dup,
                                           LinuxSyscall.Dup3,
                                           LinuxSyscall.Fcntl,
+                                          LinuxSyscall.Ioctl,
+                                          LinuxSyscall.Pipe2,
+                                          LinuxSyscall.Ppoll,
                                           LinuxSyscall.Openat,
                                           LinuxSyscall.Read,
                                           LinuxSyscall.Pread64,
@@ -197,7 +207,7 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
         case Futex -> futex(b),
         case Clone -> ret_errno(Errno.ENOSYS),
         case Brk -> ret(program_break()),
-        case Mmap -> mmap(b, c, d),
+        case Mmap -> mmap(b, c, d, e, f),
         case Munmap -> ret_void(unmap(UInt.from(truncating: a), UInt.from(truncating: b))),
         case Mprotect -> {
             guard let prot = protection_of(c) else { return ret_errno(Errno.EINVAL) }
@@ -209,6 +219,9 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
         case Dup -> ret(dup(fd(a))),
         case Dup3 -> dup3(a, b, c),
         case Fcntl -> fcntl(a, b, c),
+        case Ioctl -> ioctl_call(a, b, c),
+        case Pipe2 -> pipe2(a, b),
+        case Ppoll -> ppoll(a, b, c, d, e),
         case Openat -> openat(a, b, c, d),
         case Read -> {
             let buf = try bytes_mut(b, c) catch { return ret_errno(error) }
@@ -306,11 +319,11 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
     }
 }
 
-/// `mmap(addr, len, prot, flags, fd, off)` of anonymous memory: the address
-/// is a hint the core need not take, and the descriptor and offset are not
-/// read. A map at a fixed address cannot be made (`EINVAL`) and a map of a
-/// file answers `ENODEV`.
-func mmap(len: Int, prot_word: Int, flags_word: Int) -> Int {
+/// `mmap(addr, len, prot, flags, fd, off)`: the address is a hint the core need
+/// not take. A map at a fixed address cannot be made (`EINVAL`). An anonymous
+/// map ignores the descriptor and offset; a private map of a file is anonymous
+/// memory filled by a read of it, and a shared one cannot be made (`ENODEV`).
+func mmap(len: Int, prot_word: Int, flags_word: Int, fd_word: Int, offset: Int) -> Int {
     guard let prot = protection_of(prot_word) else { return ret_errno(Errno.EINVAL) }
     let flags = Int32.from(truncating: flags_word) as Int
     if (flags & MAP_SHARING_MASK) == 0 {
@@ -320,12 +333,82 @@ func mmap(len: Int, prot_word: Int, flags_word: Int) -> Int {
         return ret_errno(Errno.EINVAL)
     }
     if (flags & MAP_ANONYMOUS) == 0 {
-        return ret_errno(Errno.ENODEV)
+        if (flags & MAP_SHARING_MASK) != MAP_PRIVATE {
+            return ret_errno(Errno.ENODEV)
+        }
+        match map_file(UInt.from(truncating: len), prot, fd(fd_word), offset) {
+            case Ok(at) -> return Int.from(truncating: at),
+            case Err(errno) -> return ret_errno(errno),
+        }
     }
     match map_anonymous(UInt.from(truncating: len), prot) {
         case Ok(at) -> Int.from(truncating: at),
         case Err(errno) -> ret_errno(errno),
     }
+}
+
+/// `ioctl(fd, command, arg)`: a command with a layout the core sends is sent
+/// to the description's server, with `arg` as the bytes it takes in and gives
+/// out. Any other command is `ENOTTY`, after the descriptor is found open.
+func ioctl_call(handle: Int, command: Int, arg: Int) -> Int {
+    let _ = try status_flags(fd(handle)) catch { return ret_errno(error) }
+    guard let shape = ioctl_shape(command) else { return ret_errno(Errno.ENOTTY) }
+    let input = try bytes(arg, shape.input) catch { return ret_errno(error) }
+    let output = try bytes_mut(arg, shape.output) catch { return ret_errno(error) }
+    ret_void(ioctl(fd(handle), UInt32.from(truncating: command), input, output))
+}
+
+/// `pipe2(fds, flags)`: the two ends' numbers written to `fds`.
+func pipe2(fds_at: Int, flags_word: Int) -> Int {
+    if not only(flags_word, PIPE_FLAGS) { return ret_errno(Errno.EINVAL) }
+    let out = try bytes_mut(fds_at, 2 * INT_BYTES) catch { return ret_errno(error) }
+    let ends = try make_pipe((flags_word & O_NONBLOCK) != 0, (flags_word & O_CLOEXEC) != 0) catch {
+        return ret_errno(error)
+    }
+    out.store(0, INT_BYTES, UInt64.from(truncating: ends.read))
+    out.store(INT_BYTES, INT_BYTES, UInt64.from(truncating: ends.write))
+    0
+}
+
+/// `ppoll(fds, nfds, timeout, sigmask, sigsetsize)`: the `pollfd`s read, the
+/// core's poll, the `revents` written back. No `timeout` waits without limit.
+/// A signal mask would have to be applied for the wait alone, which the core
+/// does not do: `ENOSYS`.
+func ppoll(fds_at: Int, count: Int, timeout_at: Int, mask_at: Int, _mask_size: Int) -> Int {
+    if mask_at != 0 { return ret_errno(Errno.ENOSYS) }
+    if count < 0 || count > FD_ROOM { return ret_errno(Errno.EINVAL) }
+    let fds = try bytes_mut(fds_at, count * POLLFD_BYTES) catch { return ret_errno(error) }
+    let fds_in = CBytes(addr: fds.addr, len: fds.len)
+    var timeout = 0 - 1
+    if timeout_at != 0 {
+        let pair = try bytes(timeout_at, TIMESPEC.size) catch { return ret_errno(error) }
+        let when = read_time(pair, 0)
+        if when.sec < 0 || when.nsec < 0 || when.nsec >= 1_000_000_000 {
+            return ret_errno(Errno.EINVAL)
+        }
+        // A wait of centuries is no wait at all.
+        if when.sec < 100_000_000_000 {
+            timeout = Int.from(truncating: when.sec) * 1_000_000_000 + Int.from(truncating: when.nsec)
+        }
+    }
+    var items = Vector<PollItem>()
+    var i = 0
+    while i < count {
+        let at = i * POLLFD_BYTES
+        let number = Int32.from(truncating: fds_in.load(at, 4)) as Int
+        let events = UInt32.from(truncating: fds_in.load(at + 4, 2))
+        try items.push(PollItem(fd: number, events: events, revents: 0)) catch {
+            return ret_errno(Errno.ENOMEM)
+        }
+        i = i + 1
+    }
+    let ready = try poll(&var items, timeout) catch { return ret_errno(error) }
+    i = 0
+    while i < count {
+        fds.store(i * POLLFD_BYTES + 6, 2, UInt64.from(truncating: items[i].revents))
+        i = i + 1
+    }
+    ready
 }
 
 /// `getrlimit(resource, rlim)`.

@@ -1,0 +1,52 @@
+//! `pipe2`: a pipe made by the pipe service, whose two ends are descriptors
+//! like any other.
+//!
+//! One `MakePipe` on the service's connection answers with both ends' inlets,
+//! the read end's first, and the core keeps them as two connections. Each end
+//! is a description of kind `Pipe`: the service holds its status flags, and
+//! the core keeps the access mode beside them, as for a file.
+
+import nsproto.{FileKind, Request}
+import sosposix.core.errno.{Errno}
+import sosposix.core.files.{open_entry_for}
+import sosposix.core.io.{CALL, NO_ADOPT, PIPED, clear_lends}
+import sosposix.core.ns.{exchange}
+import sosposix.core.ops.{finish}
+import sosposix.core.state.{STATE}
+import sosposix.core.table.{W_NONBLOCK, W_WRONLY, free_conn, free_conn_from, fresh_conn,
+                            lowest_free}
+
+/// The two descriptors of a pipe.
+public struct PipeFds {
+    read: Int,
+    write: Int,
+}
+
+/// Make a pipe whose ends are the two lowest free descriptors, non-blocking
+/// when `nonblock` and closed by an exec or a spawn when `cloexec`.
+public func make_pipe(nonblock: Bool, cloexec: Bool) -> Result<PipeFds, Errno> {
+    finish(make_pipe_checked(nonblock, cloexec))
+}
+
+func make_pipe_checked(nonblock: Bool, cloexec: Bool) unsafe -> Result<PipeFds, Errno> {
+    let read_fd = try lowest_free(0)
+    let write_fd = try lowest_free(read_fd + 1)
+    let read_conn = try free_conn()
+    let write_conn = try free_conn_from(read_conn + 1)
+    var wire: UInt32 = 0
+    if nonblock {
+        wire = W_NONBLOCK
+    }
+    clear_lends()
+    CALL.adopt2 = write_conn
+    let _ = try exchange(PIPED, &Request.make_pipe(wire), read_conn) catch {
+        CALL.adopt2 = NO_ADOPT
+        return error
+    }
+    CALL.adopt2 = NO_ADOPT
+    fresh_conn(read_conn, wire)
+    fresh_conn(write_conn, wire | W_WRONLY)
+    STATE.fds[read_fd] = open_entry_for(FileKind.Pipe, read_conn, cloexec)
+    STATE.fds[write_fd] = open_entry_for(FileKind.Pipe, write_conn, cloexec)
+    return PipeFds(read: read_fd, write: write_fd)
+}
