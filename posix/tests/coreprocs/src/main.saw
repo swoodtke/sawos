@@ -1,0 +1,249 @@
+//! The core's process operations on the real servers: a Saw program under
+//! musl's start-up that names no syscall number and calls the core directly.
+//! It spawns the C program of `posix/tests/procs` in its `child-` modes
+//! (`procd` runs it from the image's archive), waits for each, kills one, sets
+//! a spawn's attributes through the core's own type, and holds the answers of
+//! a spawn and of an exec that fail.
+//!
+//! It writes one line for each check through `core.write` to fd 1, which is a
+//! sink its parent serves: `coreprocs: WHAT`, or `coreprocs: FAILED WHAT`. The
+//! Linux front end is imported only so that musl's own start-up has its
+//! syscall entry; nothing here calls it.
+//!
+//! Saw cannot export a function named `main`, so a C `main` of a few lines
+//! calls the program's one export, `posix_coreprocs_main`, which answers 55
+//! when every check held.
+
+import posixport
+import sosposix.linux.decode
+import sosposix.cabi.views.{CBytes, Fd, Path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.info.{getpid}
+import sosposix.core.io.{write}
+import sosposix.core.pipes.{make_pipe}
+import sosposix.core.procs.{kill, wait}
+import sosposix.core.spawn.{SpawnAction, SpawnAttrs, exec, spawn}
+import sosposix.core.table.{Access, Mode, OpenFlags, close}
+
+unsafe static var FAILED: Int = 0
+
+/// One line of output.
+unsafe static var LINE: [UInt8; 100] = [0; 100]
+
+/// The strings of the call being made, each with its NUL, and where the next
+/// goes.
+unsafe static var STRINGS: [UInt8; 2048] = [0; 2048]
+unsafe static var STRINGS_AT: Int = 0
+
+/// One string of more than `ARG_MAX` bytes.
+unsafe static var BIG: [UInt8; 140_000] = [0; 140_000]
+
+func put(to: UnsafePointer<UInt8>, from: String, at: Int, limit: Int) unsafe -> Int {
+    var i = 0
+    var n = at
+    while i < from.len() && n < limit {
+        to[n] = from.byte_at(i)
+        i = i + 1
+        n = n + 1
+    }
+    n
+}
+
+/// Write `text` and a newline to fd 1.
+func say(text: String) unsafe {
+    let at = ((&var LINE[0]) as UnsafePointer<UInt8>)
+    let n = put(at, text, 0, 99)
+    at[n] = 10
+    let _ = write(Fd(number: 1), CBytes(addr: at as UInt, len: n + 1))
+}
+
+/// Say that `what` held, or that it did not.
+func check(ok: Bool, what: String) unsafe {
+    if ok {
+        say("coreprocs: {what}")
+        return
+    }
+    FAILED = FAILED + 1
+    say("coreprocs: FAILED {what}")
+}
+
+/// `text` as a string of the call being made.
+func str(text: String) unsafe -> Path {
+    let at = ((&var STRINGS[0]) as UnsafePointer<UInt8>)
+    let start = STRINGS_AT
+    let end = put(at, text, start, 2000)
+    at[end] = 0
+    STRINGS_AT = end + 1
+    Path(addr: (at as UInt) + (start as UInt), len: end - start)
+}
+
+func ok<T>(r: Result<T, Errno>) -> Bool {
+    match r {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+func fails<T>(r: Result<T, Errno>, errno: Errno) -> Bool {
+    match r {
+        case Ok(_) -> false,
+        case Err(e) -> e == errno,
+    }
+}
+
+/// The pid a spawn answered, or minus one thousand and its error's number.
+func pid_of(r: Result<Int, Errno>) -> Int {
+    try r catch { 0 - 1000 - (error as Int) }
+}
+
+/// What a wait answered, as the status word and the pid of the child, or
+/// minus one.
+struct Ended {
+    pid: Int,
+    status: UInt32,
+}
+
+func ended(who: Int, options: UInt32) -> Ended {
+    match wait(who, options) {
+        case Ok(w) -> Ended(pid: w.pid, status: w.status),
+        case Err(_) -> Ended(pid: 0 - 1, status: 0),
+    }
+}
+
+/// The code a process that exited with `code` has as a status word.
+func exited(code: Int) -> UInt32 {
+    (code as UInt32) << 8
+}
+
+/// Spawn `/bin/procs` with `mode` and `arg` and the actions and attributes
+/// given, in no environment: the pid, or the error as `pid_of` has it.
+func start(mode: String, arg: String, actions: &Vector<SpawnAction>, attrs: &SpawnAttrs) unsafe -> Int {
+    let program = str("/bin/procs")
+    var argv = Vector<Path>()
+    try! argv.push(program)
+    try! argv.push(str(mode))
+    if arg.len() > 0 {
+        try! argv.push(str(arg))
+    }
+    let envp = Vector<Path>()
+    pid_of(spawn(program, false, str("/bin"), &actions, &attrs, &argv, &envp))
+}
+
+func plain(mode: String, arg: String) unsafe -> Int {
+    let actions = Vector<SpawnAction>()
+    start(mode, arg, &actions, &SpawnAttrs.none())
+}
+
+func flags(access: Access) -> OpenFlags {
+    OpenFlags.of(access)
+}
+
+/// A child's exit code, its status word and no child left.
+func spawn_and_wait() unsafe {
+    STRINGS_AT = 0
+    let pid = plain("child-exit", "7")
+    check(pid > 0, "spawn answers the child's pid")
+    let e = ended(pid, 0)
+    check(e.pid == pid && e.status == exited(7), "wait answers the pid and the exit code as a status word")
+    check(fails(wait(0 - 1, 0), Errno.ECHILD), "with no child left, wait is ECHILD")
+    check(fails(wait(0 - 1, 0x10), Errno.EINVAL), "a wait option no server takes is EINVAL")
+    check(pid_of(getpid()) > 0, "the process has a pid")
+    let again = ended(0 - 1, 0)
+    check(again.pid == 0 - 1, "and a second wait for it finds none")
+}
+
+/// The attributes through the core's own type: a child that may not spawn.
+func attributes() unsafe {
+    STRINGS_AT = 0
+    var attrs = SpawnAttrs.none()
+    attrs.no_spawn = true
+    let actions = Vector<SpawnAction>()
+    let pid = start("child-nospawn", "", &actions, &attrs)
+    let e = ended(pid, 0)
+    check(pid > 0 && e.status == exited(33), "a native caller sets no_spawn directly")
+}
+
+/// The file actions through the core's own type.
+func actions() unsafe {
+    STRINGS_AT = 0
+    let fds = try! make_pipe(false, false)
+    var list = Vector<SpawnAction>()
+    try! list.push(SpawnAction.Close(fds.write))
+    try! list.push(SpawnAction.Dup2(fds.read, 40))
+    let pid = start("child-probe", "open:40", &list, &SpawnAttrs.none())
+    check(pid > 0 && ended(pid, 0).status == exited(0), "Dup2 gives the child the pipe's end")
+    let _ = close(Fd(number: fds.read))
+    let _ = close(Fd(number: fds.write))
+
+    var opens = Vector<SpawnAction>()
+    try! opens.push(SpawnAction.Open(41, str("/etc/motd"), flags(Access.ReadOnly), Mode(bits: 0)))
+    let opened = start("child-probe", "read:41:hello, archive\n", &opens, &SpawnAttrs.none())
+    check(opened > 0 && ended(opened, 0).status == exited(0), "Open puts a file at the number")
+
+    var bad = Vector<SpawnAction>()
+    try! bad.push(SpawnAction.Dup2(99, 5))
+    check(start("child-exit", "", &bad, &SpawnAttrs.none()) == 0 - 1000 - (Errno.EBADF as Int),
+          "Dup2 from an fd not open is EBADF")
+    check(fails(wait(0 - 1, 0), Errno.ECHILD), "and a spawn that fails leaves no child")
+}
+
+/// A child killed, and one that is not yet ended.
+func killing() unsafe {
+    STRINGS_AT = 0
+    let fds = try! make_pipe(false, false)
+    var list = Vector<SpawnAction>()
+    try! list.push(SpawnAction.Dup2(fds.read, 0))
+    let pid = start("child-block", "", &list, &SpawnAttrs.none())
+    check(pid > 0, "a child that blocks")
+    check(ended(pid, 1).pid == 0, "WNOHANG finds it not ended")
+    check(ok(kill(pid, 9)), "kill it")
+    let e = ended(pid, 0)
+    check(e.pid == pid && e.status == 9, "it ended killed by 9")
+    check(fails(kill(30_000, 15), Errno.ESRCH), "a signal to no process is ESRCH")
+    check(fails(kill(pid, 65), Errno.EINVAL), "a signal past 64 is EINVAL")
+    let _ = close(Fd(number: fds.read))
+    let _ = close(Fd(number: fds.write))
+}
+
+/// A spawn that fails, and an exec that does: the process goes on.
+func failures() unsafe {
+    STRINGS_AT = 0
+    var i = 0
+    while i < 131_100 {
+        BIG[i] = 0x78
+        i = i + 1
+    }
+    BIG[131_100] = 0
+    var argv = Vector<Path>()
+    try! argv.push(str("/bin/procs"))
+    try! argv.push(Path(addr: ((&var BIG[0]) as UnsafePointer<UInt8>) as UInt, len: 131_100))
+    let envp = Vector<Path>()
+    let actions = Vector<SpawnAction>()
+    check(fails(spawn(str("/bin/procs"), false, str("/bin"), &actions, &SpawnAttrs.none(), &argv, &envp),
+                Errno.E2BIG), "argv past ARG_MAX is E2BIG")
+    var small = Vector<Path>()
+    try! small.push(str("/bin/nonesuch"))
+    check(fails(spawn(str("/bin/nonesuch"), false, str("/bin"), &actions, &SpawnAttrs.none(), &small,
+                      &envp), Errno.ENOENT), "a missing program is ENOENT")
+    check(fails(spawn(str("nonesuch"), true, str("/bin:/etc"), &actions, &SpawnAttrs.none(), &small, &envp),
+                Errno.ENOENT), "a search that finds nothing is ENOENT")
+    check(fails(exec(str("/bin/nonesuch"), &small, &envp), Errno.ENOENT), "an exec of a missing program is ENOENT")
+    check(fails(exec(str("/etc/motd"), &small, &envp), Errno.EACCES), "an exec of a file that is not executable is EACCES")
+    check(ok(getpid()), "and the process that exec failed in goes on")
+}
+
+@export("posix_coreprocs_main")
+func coreprocs_main() unsafe -> Int32 {
+    say("coreprocs: start")
+    spawn_and_wait()
+    attributes()
+    actions()
+    killing()
+    failures()
+    if FAILED == 0 {
+        say("coreprocs: every check held")
+        return 55
+    }
+    say("coreprocs: FAILED")
+    return 1
+}

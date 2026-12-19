@@ -16,7 +16,11 @@ aarch64. `VENDOR.toml` is the pin; `tools/vendor` holds the tree to it.
   `__syscall6` calls of `__sos_syscall`, the one function a program answers
   every system call through; the other files stand in for the assembly and the
   source that would make a clone or a signal return, which a process here
-  cannot. Each says what it does.
+  cannot. `posix_spawn.c` reads musl's file actions and attributes into the two
+  structs of `sos_spawn.h` and calls the backend's `__sos_posix_spawn`, and
+  `posix_spawnattr_setflags.c` also admits `POSIX_SPAWN_NOSPAWN_NP` (declared in
+  `sos_spawn.h`, which a program that spawns with it includes through the
+  `sos` directory). Each says what it does.
 - `Saw.toml`: the sources, by directory. The block between the `vendor:` marker
   lines is the tool's.
 - `src/lib.saw`: the Saw file a package has to have, empty.

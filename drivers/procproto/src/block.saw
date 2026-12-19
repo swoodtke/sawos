@@ -7,11 +7,15 @@
 //! argv     argc strings, each its bytes and a NUL
 //! envp     envc strings, each its bytes and a NUL
 //! cwd      cwd_len bytes and a NUL
-//! fds      fd_count records: number i32, kind u8, path_len u32, path bytes
+//! fds      fd_count records: number i32, kind u8, path_len u32, flags u32,
+//!          path bytes
 //! ```
 //!
 //! An fd record's path is the absolute path of a directory, and is empty for
-//! every other kind; the cwd holds no NUL of its own. The block is sent in
+//! every other kind; the cwd holds no NUL of its own. Its flags are the access
+//! mode and the status flags of the description, as the namespace protocol's
+//! `Open` has them (`FD_ACCESS_MASK`, `FD_APPEND`, `FD_NONBLOCK`), so the
+//! child's `fcntl(F_GETFL)` says what the parent opened. The block is sent in
 //! pieces of `SPAWN_PIECE` bytes (`SpawnBegin`, then `SpawnArgs`), so a reader
 //! never sees it whole until `SpawnGo`; `parse_block` is what holds it to its
 //! layout then.
@@ -24,7 +28,18 @@
 public static BLOCK_HEADER_BYTES: Int = 16
 
 /// The bytes of an fd record before its path.
-public static FD_RECORD_BYTES: Int = 9
+public static FD_RECORD_BYTES: Int = 13
+
+/// The bits of an fd record's flags: the access mode (0 read-only, 1
+/// write-only, 2 read and write), `O_APPEND` and `O_NONBLOCK`, as the
+/// namespace protocol carries them.
+public static FD_ACCESS_MASK: UInt32 = 3
+public static FD_APPEND: UInt32 = 0x400
+public static FD_NONBLOCK: UInt32 = 0x800
+
+/// The flags an fd record of a description opened for reading and writing,
+/// with no status flag, carries.
+public static FD_FLAGS_RDWR: UInt32 = 2
 
 /// The bytes each argument or environment string costs beside its own: one
 /// pointer.
@@ -60,6 +75,9 @@ public enum BlockError {
     case CwdNul,
     /// A directory record whose path is empty or not absolute.
     case BadPath(number: Int),
+    /// An fd record whose flags are not an access mode and the two status
+    /// flags.
+    case BadFlags(number: Int, flags: UInt32),
 }
 
 @synthesize
@@ -75,6 +93,8 @@ public struct BlockInfo {
     numbers: Vector<Int>,
     /// Each record's kind, in the same order.
     kinds: Vector<UInt8>,
+    /// Each record's flags, in the same order.
+    flags: Vector<UInt32>,
 }
 
 extension BlockInfo: NoCopy {}
@@ -116,6 +136,8 @@ extension StringAt {
 public struct FdAt {
     number: Int,
     kind: FdKind,
+    /// The description's access mode and status flags.
+    flags: UInt32,
     /// Where the path's bytes begin, and how many there are.
     path_at: Int,
     path_len: Int,
@@ -206,6 +228,11 @@ extension BlockView {
                 return BlockError.PathOnNonDirectory(number)
             }
             if path_len > bytes.len() - pos - FD_RECORD_BYTES { return BlockError.Truncated }
+            let flags = word_unsigned(&bytes, pos + 9)
+            if (flags & ~(FD_ACCESS_MASK | FD_APPEND | FD_NONBLOCK)) != 0 ||
+                (flags & FD_ACCESS_MASK) == FD_ACCESS_MASK {
+                return BlockError.BadFlags(number, flags)
+            }
             if kind == FdKind.Directory && (path_len == 0 || bytes[pos + FD_RECORD_BYTES] != 0x2F) {
                 return BlockError.BadPath(number)
             }
@@ -266,7 +293,9 @@ extension BlockView {
         let number = Int32.from(truncating: (word_unsigned(&bytes, offset))) as Int
         let kind = FdKind.from(raw: bytes[offset + 4]) ?? FdKind.Regular
         let path_len = word(&bytes, offset + 5) ?? 0
-        FdAt(number: number, kind: kind, path_at: offset + FD_RECORD_BYTES, path_len: path_len,
+        let flags = word_unsigned(&bytes, offset + 9)
+        FdAt(number: number, kind: kind, flags: flags, path_at: offset + FD_RECORD_BYTES,
+             path_len: path_len,
              next: offset + FD_RECORD_BYTES + path_len)
     }
 
@@ -288,17 +317,19 @@ public func parse_block(bytes: &[UInt8]) -> Result<BlockInfo, BlockError> {
     let view = try BlockView(&bytes)
     var numbers = Vector<Int>()
     var kinds = Vector<UInt8>()
+    var flags = Vector<UInt32>()
     var at = view.fds_at
     var i = 0
     while i < view.fd_count {
         let record = view.fd_at(&bytes, at)
         try! numbers.push(record.number)
         try! kinds.push(record.kind as UInt8)
+        try! flags.push(record.flags)
         at = record.next
         i = i + 1
     }
     return BlockInfo(argc: view.argc, envc: view.envc, arg_bytes: view.arg_bytes,
-                     numbers: move numbers, kinds: move kinds)
+                     numbers: move numbers, kinds: move kinds, flags: move flags)
 }
 
 func word_unsigned(bytes: &[UInt8], at: Int) -> UInt32 {
@@ -395,11 +426,20 @@ extension BlockBuilder {
         return
     }
 
-    /// Appends an fd record; `path` is for a directory and empty otherwise.
+    /// Appends an fd record of a description opened for reading and writing;
+    /// `path` is for a directory and empty otherwise.
     public func fd(&var self, number: Int, kind: FdKind, path: String) -> Result<Void, AllocError> {
+        self.fd_flags(number, kind, path, FD_FLAGS_RDWR)
+    }
+
+    /// Appends an fd record whose description has the access mode and status
+    /// flags `flags`.
+    public func fd_flags(&var self, number: Int, kind: FdKind, path: String,
+                         flags: UInt32) -> Result<Void, AllocError> {
         try push_u32(&var self.fds, UInt64.from(truncating: number))
         try self.fds.push(kind as UInt8)
         try push_u32(&var self.fds, path.len() as UInt64)
+        try push_u32(&var self.fds, flags as UInt64)
         try push_text(&var self.fds, path)
         self.fd_count = self.fd_count + 1
         return

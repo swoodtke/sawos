@@ -30,6 +30,7 @@ static const int values[] = {
 	EISDIR, EINVAL, ENFILE, EMFILE, ENOTTY, EFBIG, ENOSPC, ESPIPE, EROFS,
 	EMLINK, EPIPE, EDOM, ERANGE, ENAMETOOLONG, ENOSYS, ENOTEMPTY, ELOOP,
 	EOVERFLOW, ETIMEDOUT, ENOTSUP, EAFNOSUPPORT,
+	ETXTBSY,
 };
 
 /* The C value of the `Errno` whose raw number is `index`; `EINVAL` for a

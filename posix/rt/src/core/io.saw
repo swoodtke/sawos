@@ -64,6 +64,9 @@ public static CALL_FAILED: Int = 2
 /// What `Port.resolve` answers, asked not to wait, while the claim has no
 /// answer.
 public static CALL_PENDING: Int = 3
+/// What `Port.call` answers for a connection the process was not given: the
+/// facility is absent, which the core answers `ENOSYS`.
+public static CALL_ABSENT: Int = 4
 
 /// One lent range: `len` bytes at `addr`, for the server to write when
 /// `write`, to read otherwise. A length of 0 is a slot not lent.
@@ -85,6 +88,13 @@ public struct IoCall {
     /// For a reply that carries two inlets, the connection to keep the second
     /// under, or `NO_ADOPT`. It is read only when `adopt` is not `NO_ADOPT`.
     adopt2: Int,
+    /// What the call carries to the process server, or keeps from the reply:
+    /// `CARRY_NONE`, `CARRY_KEEP_IMAGE`, `CARRY_BEGIN` or `CARRY_FDS`.
+    carry: Int,
+    /// For `CARRY_FDS`, the connections each of whose inlets a sibling rides
+    /// (the first `carry_count` of them, in message order).
+    carry_conns: [Int; 4],
+    carry_count: Int,
 }
 
 /// The token of the core's one transfer at a time.
@@ -96,6 +106,20 @@ public static NAMESPACE: Int = -1
 /// The connection of the pipe service, which makes pipes.
 public static PIPED: Int = -2
 
+/// The connection of the process server, the process's own.
+public static PROC: Int = -3
+
+/// What a call carries beside its body (`IoCall.carry`). Nothing: the usual
+/// call. `CARRY_KEEP_IMAGE`: the `Memory` an `Image` reply carries is kept by
+/// the kernel side as the executable's image, in place of one it kept before.
+/// `CARRY_BEGIN`: the kept image and a sibling of the namespace inlet ride a
+/// `SpawnBegin`, the image consumed. `CARRY_FDS`: a sibling of each of
+/// `carry_conns`' first `carry_count` inlets rides a `SpawnFds`.
+public static CARRY_NONE: Int = 0
+public static CARRY_KEEP_IMAGE: Int = 1
+public static CARRY_BEGIN: Int = 2
+public static CARRY_FDS: Int = 3
+
 /// An `IoCall.adopt` that keeps nothing.
 public static NO_ADOPT: Int = -1
 
@@ -104,12 +128,14 @@ static NO_LEND: Lend = Lend(addr: 0, len: 0, write: false)
 /// The call being made.
 public(package) unsafe static var CALL: IoCall = IoCall(
     body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
-    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT)
+    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT,
+    carry: CARRY_NONE, carry_conns: [NO_ADOPT; 4], carry_count: 0)
 
 /// The posted `Begin` of a transfer, and its answer.
 unsafe static var BEGIN: IoCall = IoCall(
     body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
-    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT)
+    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT,
+    carry: CARRY_NONE, carry_conns: [NO_ADOPT; 4], carry_count: 0)
 
 /// Set when a loop's request failed, and cleared when a transfer begins: the
 /// transfer a loop ended on may still be open.
@@ -142,7 +168,7 @@ public func errno_of(status: NsErr) -> Errno {
         case ENOMEM -> Errno.ENOMEM,
         case EACCES -> Errno.EACCES,
         case EBUSY -> Errno.EBUSY,
-        case ETXTBSY -> Errno.EBUSY,
+        case ETXTBSY -> Errno.ETXTBSY,
         case EEXIST -> Errno.EEXIST,
         case EXDEV -> Errno.EXDEV,
         case ENODEV -> Errno.ENODEV,
@@ -171,6 +197,8 @@ public(package) func clear_lends() unsafe {
     CALL.areas = [NO_LEND; AREAS]
     CALL.adopt = NO_ADOPT
     CALL.adopt2 = NO_ADOPT
+    CALL.carry = CARRY_NONE
+    CALL.carry_count = 0
 }
 
 public(package) func lend_write(slot: Int, addr: UInt, len: Int) unsafe {

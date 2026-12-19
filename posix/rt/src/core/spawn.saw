@@ -1,0 +1,702 @@
+//! `spawn` and `exec`: a new process, or the caller's own replaced, made by
+//! one exchange with the process server.
+//!
+//! Nothing runs on the child's behalf in this process: the core plans what
+//! the child inherits, asks the file's server for the executable's image,
+//! sends the child's state and its block to the process server, and answers
+//! the pid it gives. In order:
+//!
+//!  1. A process that may not spawn (`State.nospawn`) answers `EPERM`, before
+//!     anything is opened or created.
+//!  2. argv and envp are bounded by `ARG_MAX`, counted as a program counts
+//!     them (`E2BIG`).
+//!  3. The child's fds and working directory are planned once, as a value
+//!     local to the call (`Plan`): the table and directory are the process's
+//!     own copied, each action edits them in order, and the entries still
+//!     close-on-exec are dropped, as an exec drops them. While the plan is
+//!     made the process's own table is kept aside and `State.plan_held`
+//!     names its connections, so the table the operations a plan uses read
+//!     is the plan, and a connection the plan closed is still held by the
+//!     process; at the end of the call the table is the process's again and
+//!     the descriptions the plan opened are released, whatever the answer, so
+//!     a child holds the only reference to each.
+//!  4. The executable is opened (`O_EXEC`) relative to the plan's directory,
+//!     searched along `PATH` when asked, and its `Image` is kept by the
+//!     kernel side. `EACCES` moves a search on, `ETXTBSY` is the answer.
+//!  5. The request goes in a short sequence of calls: `SpawnBegin` with the
+//!     first piece of the block, `SpawnArgs` for each further piece, `SpawnFds`
+//!     for a sibling of each planned inlet, `SpawnGo` for the pid.
+//!
+//! The block is never whole in this process. argv and envp lie scattered in
+//! the caller's memory, and a lent area is one range, so the block is made one
+//! `SPAWN_PIECE` at a time in a fixed buffer, lent as it fills, and refilled
+//! once the call that lent it has returned.
+
+import nsproto.{NAME_MAX, Request}
+import procproto.{ARG_MAX, BLOCK_HEADER_BYTES, FD_RECORD_BYTES, FD_ROOM, FDS_PER_MESSAGE,
+                  FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP, FLAG_SETSID, ProcRequest,
+                  POINTER_BYTES, SPAWN_META_MAX, SPAWN_PIECE, AREA_LEN_MAX}
+import sosposix.cabi.views.{Fd, PATH_MAX, Path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.files.{open_new, stat_at_checked}
+import sosposix.core.io.{CALL, CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE, NAMESPACE, NO_ADOPT,
+                         clear_lends, lend_read}
+import sosposix.core.ns.{Dir, built_at, exchange, lend_path, resolve}
+import sosposix.core.ops.{finish}
+import sosposix.core.procs.{proc_call}
+import sosposix.core.sigstate.{SigSet, blocked, holdable, ignored, pending}
+import sosposix.core.state.{CLOSED, FdEntry, STATE}
+import sosposix.core.table.{Mode, OpenFlags, W_EXEC, drop_conn, free_conn, lowest_free,
+                            open_entry, set_cwd, share}
+import sosposix.core.work.{CANDIDATE_AT, CWD_AT, PLAN_AT, SAVED_CWD_BYTES_AT, work_at}
+import nsproto.{FileKind}
+
+/// One file action of a spawn, in the order the caller added them.
+public enum SpawnAction {
+    /// Close `fd`; an fd that is not open is ignored.
+    case Close(fd: Int),
+    /// Make `to` the description `from` holds, with `FD_CLOEXEC` clear; `to`
+    /// equal to `from` only clears the flag. `EBADF` when `from` is not open.
+    case Dup2(from: Int, to: Int),
+    /// Open `path` in this process, taken from the plan's directory, and put
+    /// the description at `fd`.
+    case Open(fd: Int, path: Path, flags: OpenFlags, mode: Mode),
+    /// Make `path` the plan's directory.
+    case Chdir(path: Path),
+    /// Make the directory `fd` holds the plan's directory.
+    case Fchdir(fd: Int),
+}
+
+/// What a spawn's attributes ask for.
+public struct SpawnAttrs {
+    /// The child joins group `pgroup`, or leads a new one for 0.
+    set_pgroup: Bool,
+    pgroup: Int,
+    /// The child leads a new session and group.
+    new_session: Bool,
+    /// The child's blocked set is `mask`, and not this process's.
+    set_mask: Bool,
+    mask: SigSet,
+    /// The signals of `default_set` are default in the child, ignored or not.
+    set_default: Bool,
+    default_set: SigSet,
+    /// The child starts without the right to spawn, as do its own children.
+    no_spawn: Bool,
+}
+
+extension SpawnAttrs {
+    /// Attributes that ask for nothing.
+    public static func none() -> SpawnAttrs {
+        SpawnAttrs(set_pgroup: false, pgroup: 0, new_session: false, set_mask: false,
+                   mask: SigSet.empty(), set_default: false, default_set: SigSet.empty(),
+                   no_spawn: false)
+    }
+}
+
+/// The request, as `SpawnBegin` has it, and what of the block has been made.
+struct Block {
+    flags: UInt32,
+    pgroup: Int,
+    blocked: UInt64,
+    ignored: UInt64,
+    umask: UInt32,
+    timer_left: UInt64,
+    timer_interval: UInt64,
+    /// The block's bytes in all, its argv and envp counted as `ARG_MAX` counts
+    /// them, and its fd count.
+    length: Int,
+    arg_bytes: Int,
+    fd_count: Int,
+    /// The bytes in the staging buffer, the bytes already sent, and whether
+    /// `SpawnBegin` has been.
+    staged: Int,
+    sent: Int,
+    begun: Bool,
+}
+
+/// The staging buffer: the piece of the block being made, lent as two halves.
+unsafe static var STAGE: [UInt8; SPAWN_PIECE] = [0; SPAWN_PIECE]
+
+unsafe static var BLOCK: Block = Block(
+    flags: 0, pgroup: 0, blocked: 0, ignored: 0, umask: 0, timer_left: 0, timer_interval: 0,
+    length: 0, arg_bytes: 0, fd_count: 0, staged: 0, sent: 0, begun: false)
+
+/// Where the working directory's string was while a plan edits it.
+unsafe static var SAVED_CWD_AT: UInt = 0
+unsafe static var SAVED_CWD_LEN: Int = 0
+
+/// The connections the plan opened.
+unsafe static var OPENED: [Bool; FD_ROOM] = [false; FD_ROOM]
+
+static SLASH: UInt8 = 0x2F
+static COLON: UInt8 = 0x3A
+
+/// Spawn the executable `path` as a new process and answer its pid. `search`
+/// finds a `path` with no `/` along `pathenv`, a `PATH`'s text, as musl's
+/// `execvpe` does; otherwise `path` is taken as it is, from the plan's
+/// working directory when relative. `actions` are applied in order to the
+/// child's fds and directory, then `attrs` to its state.
+public func spawn(path: Path, search: Bool, pathenv: Path, actions: &Vector<SpawnAction>,
+                  attrs: &SpawnAttrs, argv: &Vector<Path>,
+                  envp: &Vector<Path>) -> Result<Int, Errno> {
+    finish(launch(path, search, pathenv, &actions, &attrs, &argv, &envp, false))
+}
+
+/// Replace the process with the executable `path`, taken as it is. It answers
+/// only a failure: a process the server has replaced never sees the reply.
+public func exec(path: Path, argv: &Vector<Path>, envp: &Vector<Path>) -> Result<Void, Errno> {
+    finish(exec_checked(path, &argv, &envp))
+}
+
+func exec_checked(path: Path, argv: &Vector<Path>, envp: &Vector<Path>) -> Result<Void, Errno> {
+    let none = Vector<SpawnAction>()
+    let _ = try launch(path, false, path, &none, &SpawnAttrs.none(), &argv, &envp, true)
+    // The server ends the caller when it answers an exec; an answer means it
+    // did not.
+    return Errno.EIO
+}
+
+func launch(path: Path, search: Bool, pathenv: Path, actions: &Vector<SpawnAction>,
+            attrs: &SpawnAttrs, argv: &Vector<Path>, envp: &Vector<Path>,
+            replaces: Bool) unsafe -> Result<Int, Errno> {
+    if STATE.nospawn {
+        return Errno.EPERM
+    }
+    let arg_bytes = try count_args(&argv, &envp)
+    begin_plan()
+    let made = plan_and_send(path, search, pathenv, &actions, &attrs, &argv, &envp, arg_bytes, replaces)
+    end_plan()
+    return made
+}
+
+/// What argv and envp cost, a string its bytes, its NUL and a pointer and
+/// each vector a pointer for its end: `E2BIG` past `ARG_MAX`.
+func count_args(argv: &Vector<Path>, envp: &Vector<Path>) -> Result<Int, Errno> {
+    var total = 2 * POINTER_BYTES
+    var i = 0
+    while i < argv.len() {
+        total = total + argv[i].len + 1 + POINTER_BYTES
+        if total > ARG_MAX {
+            return Errno.E2BIG
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < envp.len() {
+        total = total + envp[i].len + 1 + POINTER_BYTES
+        if total > ARG_MAX {
+            return Errno.E2BIG
+        }
+        i = i + 1
+    }
+    return total
+}
+
+// =============================================================================
+// The plan
+// =============================================================================
+
+/// Make the table and the working directory the plan, keeping the process's
+/// own aside.
+func begin_plan() unsafe {
+    let saved = work_at(PLAN_AT) as UnsafePointer<FdEntry>
+    var n = 0
+    while n < FD_ROOM {
+        saved[n] = STATE.fds[n]
+        STATE.plan_held[n] = false
+        n = n + 1
+    }
+    n = 0
+    while n < FD_ROOM {
+        if STATE.fds[n].open {
+            STATE.plan_held[STATE.fds[n].conn] = true
+        }
+        n = n + 1
+    }
+    STATE.planning = true
+    SAVED_CWD_AT = STATE.cwd_at
+    SAVED_CWD_LEN = STATE.cwd_len
+    let from = STATE.cwd_at as UnsafePointer<UInt8>
+    let saved_cwd = work_at(SAVED_CWD_BYTES_AT) as UnsafePointer<UInt8>
+    var i = 0
+    while i < STATE.cwd_len {
+        saved_cwd[i] = from[i]
+        i = i + 1
+    }
+    OPENED = [false; FD_ROOM]
+}
+
+/// Make the process's table and directory its own again, and release what the
+/// plan opened that the process does not hold.
+func end_plan() unsafe {
+    let saved = work_at(PLAN_AT) as UnsafePointer<FdEntry>
+    var n = 0
+    while n < FD_ROOM {
+        STATE.fds[n] = saved[n]
+        STATE.plan_held[n] = false
+        n = n + 1
+    }
+    STATE.planning = false
+    // A chdir of the plan wrote the directory's own buffer.
+    if SAVED_CWD_AT == work_at(CWD_AT) {
+        let to = SAVED_CWD_AT as UnsafePointer<UInt8>
+        let saved_cwd = work_at(SAVED_CWD_BYTES_AT) as UnsafePointer<UInt8>
+        var i = 0
+        while i < SAVED_CWD_LEN {
+            to[i] = saved_cwd[i]
+            i = i + 1
+        }
+        to[SAVED_CWD_LEN] = 0
+    }
+    STATE.cwd_at = SAVED_CWD_AT
+    STATE.cwd_len = SAVED_CWD_LEN
+    var c = 0
+    while c < FD_ROOM {
+        if OPENED[c] {
+            OPENED[c] = false
+            drop_conn(c)
+        }
+        c = c + 1
+    }
+}
+
+func plan_and_send(path: Path, search: Bool, pathenv: Path, actions: &Vector<SpawnAction>,
+                   attrs: &SpawnAttrs, argv: &Vector<Path>, envp: &Vector<Path>,
+                   arg_bytes: Int, replaces: Bool) -> Result<Int, Errno> {
+    var i = 0
+    while i < actions.len() {
+        try apply(&actions[i])
+        i = i + 1
+    }
+    drop_cloexec()
+    let meta = meta_bytes()
+    if meta > SPAWN_META_MAX {
+        return Errno.ENOMEM
+    }
+    try find_image(path, search, pathenv)
+    start_block(&attrs, &argv, &envp, arg_bytes, meta, replaces)
+    try write_block(&argv, &envp)
+    try send_fds()
+    // An exec carries the signals this process holds pending, as the state
+    // has them; none is in flight that the state has not taken, since nothing
+    // in this process reads the old signal pipe to a fence yet.
+    let pending_set = if replaces { pending().bits } else { 0 }
+    clear_lends()
+    let reply = try proc_call(&ProcRequest.SpawnGo(pending_set))
+    return reply.id
+}
+
+/// Apply one file action to the plan.
+func apply(action: &SpawnAction) unsafe -> Result<Void, Errno> {
+    match action {
+        case Close(fd) -> {
+            if fd >= 0 && fd < FD_ROOM && STATE.fds[fd].open {
+                let conn = STATE.fds[fd].conn
+                STATE.fds[fd] = CLOSED
+                drop_conn(conn)
+            }
+            return
+        },
+        case Dup2(from, to) -> {
+            let entry = try open_entry(Fd(number: from))
+            if to < 0 || to >= FD_ROOM {
+                return Errno.EBADF
+            }
+            if from == to {
+                STATE.fds[to].cloexec = false
+                return
+            }
+            let old = STATE.fds[to]
+            share(to, entry, false)
+            if old.open {
+                drop_conn(old.conn)
+            }
+            return
+        },
+        case Open(fd, path, flags, mode) -> {
+            if fd < 0 || fd >= FD_ROOM {
+                return Errno.EBADF
+            }
+            // The child's `open` takes the lowest fd, and keeps the flag only
+            // if that is the fd the action names, as `dup2` clears it.
+            let at_lowest = match lowest_free(0) {
+                case Ok(lowest) -> lowest == fd,
+                case Err(_) -> false,
+            }
+            var entry = try open_new(Dir.Cwd, path, flags, mode)
+            OPENED[entry.conn] = true
+            entry.cloexec = flags.cloexec && at_lowest
+            let old = STATE.fds[fd]
+            STATE.fds[fd] = entry
+            if old.open {
+                drop_conn(old.conn)
+            }
+            return
+        },
+        case Chdir(path) -> {
+            let record = try stat_at_checked(Dir.Cwd, path, true)
+            if record.kind != FileKind.Directory {
+                return Errno.ENOTDIR
+            }
+            let len = try resolve(Dir.Cwd, path, 0)
+            set_cwd(built_at(0), len)
+            return
+        },
+        case Fchdir(fd) -> {
+            let entry = try open_entry(Fd(number: fd))
+            if entry.kind != (FileKind.Directory as UInt8) {
+                return Errno.ENOTDIR
+            }
+            set_cwd(entry.path_at, entry.path_len)
+            return
+        },
+    }
+}
+
+/// Drop the plan's entries that are close-on-exec, as an exec drops them.
+func drop_cloexec() unsafe {
+    var n = 0
+    while n < FD_ROOM {
+        if STATE.fds[n].open && STATE.fds[n].cloexec {
+            STATE.fds[n] = CLOSED
+        }
+        n = n + 1
+    }
+}
+
+/// The bytes of the block beside argv's and envp's strings: its header, the
+/// working directory and the fd records with their paths.
+func meta_bytes() unsafe -> Int {
+    var total = BLOCK_HEADER_BYTES + cwd_len() + 1
+    var n = 0
+    while n < FD_ROOM {
+        if STATE.fds[n].open {
+            total = total + FD_RECORD_BYTES + STATE.fds[n].path_len
+        }
+        n = n + 1
+    }
+    total
+}
+
+/// The working directory's length: a process never given one is at the root.
+func cwd_len() unsafe -> Int {
+    if STATE.cwd_len == 0 {
+        return 1
+    }
+    STATE.cwd_len
+}
+
+func plan_fd_count() unsafe -> Int {
+    var count = 0
+    var n = 0
+    while n < FD_ROOM {
+        if STATE.fds[n].open {
+            count = count + 1
+        }
+        n = n + 1
+    }
+    count
+}
+
+// =============================================================================
+// The executable
+// =============================================================================
+
+/// Find the executable and keep its image. A name searched along `pathenv`
+/// goes on past `ENOENT`, `ENOTDIR` and `EACCES`, and ends on any other
+/// error; with none found the answer is `EACCES` if an entry gave it, else
+/// the last error.
+func find_image(path: Path, search: Bool, pathenv: Path) unsafe -> Result<Void, Errno> {
+    if not search || has_slash(path) {
+        return try_image(path)
+    }
+    if path.len == 0 {
+        return Errno.ENOENT
+    }
+    if path.len > NAME_MAX {
+        return Errno.ENAMETOOLONG
+    }
+    let list = pathenv.addr as UnsafePointer<UInt8>
+    let file = path.addr as UnsafePointer<UInt8>
+    let out = work_at(CANDIDATE_AT) as UnsafePointer<UInt8>
+    var seen_eacces = false
+    var last = Errno.ENOENT
+    var at = 0
+    while at <= pathenv.len {
+        var end = at
+        while end < pathenv.len && list[end] != COLON {
+            end = end + 1
+        }
+        let entry = end - at
+        // An empty entry is the working directory: the name alone.
+        let slash = if entry > 0 { 1 } else { 0 }
+        if entry + slash + path.len < PATH_MAX {
+            var n = 0
+            while n < entry {
+                out[n] = list[at + n]
+                n = n + 1
+            }
+            if entry > 0 {
+                out[n] = SLASH
+                n = n + 1
+            }
+            var k = 0
+            while k < path.len {
+                out[n + k] = file[k]
+                k = k + 1
+            }
+            out[n + k] = 0
+            match try_image(Path(addr: out as UInt, len: n + k)) {
+                case Ok(_) -> { return },
+                case Err(e) -> {
+                    if e == Errno.EACCES {
+                        seen_eacces = true
+                        last = e
+                    } else if e == Errno.ENOENT || e == Errno.ENOTDIR {
+                        last = e
+                    } else {
+                        return e
+                    }
+                },
+            }
+        }
+        at = end + 1
+    }
+    if seen_eacces {
+        return Errno.EACCES
+    }
+    return last
+}
+
+func has_slash(path: Path) unsafe -> Bool {
+    let p = path.addr as UnsafePointer<UInt8>
+    var i = 0
+    while i < path.len {
+        if p[i] == SLASH {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Open `path` to execute, from the plan's directory, ask its server for the
+/// image and let the description go: the kernel side keeps the `Memory`.
+func try_image(path: Path) unsafe -> Result<Void, Errno> {
+    let abs_len = try resolve(Dir.Cwd, path, 0)
+    let conn = try free_conn()
+    clear_lends()
+    lend_path(0, 0, abs_len)
+    let open = Request.open(W_EXEC, 0)
+    let _ = try exchange(NAMESPACE, &open, conn)
+    clear_lends()
+    CALL.carry = CARRY_KEEP_IMAGE
+    let image = Request.image()
+    let asked = exchange(conn, &image, NO_ADOPT)
+    drop_conn(conn)
+    let _ = try asked
+    return
+}
+
+// =============================================================================
+// The block
+// =============================================================================
+
+/// Set up the request: its state from the attributes and the process, and its
+/// lengths, which the block's first piece is made against.
+func start_block(attrs: &SpawnAttrs, argv: &Vector<Path>, envp: &Vector<Path>, arg_bytes: Int,
+                 meta: Int, replaces: Bool) unsafe {
+    var flags: UInt32 = 0
+    var blocked_set = blocked().bits
+    var ignored_set = ignored().bits
+    var left: UInt64 = 0
+    var interval: UInt64 = 0
+    if replaces {
+        flags = FLAG_EXEC
+        // The interval timer's time left and interval are the words the
+        // process was started with: this process arms no timer of its own.
+        left = STATE.timer_left
+        interval = STATE.timer_interval
+    } else {
+        if attrs.set_mask {
+            blocked_set = attrs.mask.bits
+        }
+        if attrs.set_default {
+            ignored_set = ignored_set & ~attrs.default_set.bits
+        }
+        if attrs.set_pgroup {
+            flags = flags | FLAG_SETPGROUP
+        }
+        if attrs.new_session {
+            flags = flags | FLAG_SETSID
+        }
+        if attrs.no_spawn {
+            flags = flags | FLAG_NOSPAWN
+        }
+    }
+    var strings = 0
+    var i = 0
+    while i < argv.len() {
+        strings = strings + argv[i].len + 1
+        i = i + 1
+    }
+    i = 0
+    while i < envp.len() {
+        strings = strings + envp[i].len + 1
+        i = i + 1
+    }
+    BLOCK = Block(flags: flags, pgroup: attrs.pgroup, blocked: holdable(blocked_set),
+                  ignored: holdable(ignored_set), umask: STATE.umask, timer_left: left,
+                  timer_interval: interval, length: meta + strings, arg_bytes: arg_bytes,
+                  fd_count: plan_fd_count(), staged: 0, sent: 0, begun: false)
+}
+
+/// Write the whole block through the staging buffer, then the last piece.
+func write_block(argv: &Vector<Path>, envp: &Vector<Path>) unsafe -> Result<Void, Errno> {
+    try put_u32(UInt32.from(truncating: argv.len()))
+    try put_u32(UInt32.from(truncating: envp.len()))
+    try put_u32(UInt32.from(truncating: BLOCK.fd_count))
+    try put_u32(UInt32.from(truncating: cwd_len()))
+    var i = 0
+    while i < argv.len() {
+        try put_string(argv[i])
+        i = i + 1
+    }
+    i = 0
+    while i < envp.len() {
+        try put_string(envp[i])
+        i = i + 1
+    }
+    if STATE.cwd_len == 0 {
+        try put(SLASH)
+    } else {
+        try put_from(STATE.cwd_at, STATE.cwd_len)
+    }
+    try put(0)
+    var n = 0
+    while n < FD_ROOM {
+        let entry = STATE.fds[n]
+        if entry.open {
+            try put_u32(UInt32.from(truncating: n))
+            try put(entry.kind)
+            try put_u32(UInt32.from(truncating: entry.path_len))
+            try put_u32(STATE.conn_flags[entry.conn])
+            if entry.path_len > 0 {
+                try put_from(entry.path_at, entry.path_len)
+            }
+        }
+        n = n + 1
+    }
+    return try flush()
+}
+
+func put(byte: UInt8) unsafe -> Result<Void, Errno> {
+    if BLOCK.staged == SPAWN_PIECE {
+        try flush()
+    }
+    STAGE[BLOCK.staged] = byte
+    BLOCK.staged = BLOCK.staged + 1
+    return
+}
+
+func put_u32(value: UInt32) -> Result<Void, Errno> {
+    var v = value
+    var i = 0
+    while i < 4 {
+        try put(UInt8.from(truncating: v))
+        v = v >> 8
+        i = i + 1
+    }
+    return
+}
+
+/// Copy `n` bytes of the caller's memory at `at` into the block.
+func put_from(at: UInt, n: Int) unsafe -> Result<Void, Errno> {
+    let from = at as UnsafePointer<UInt8>
+    var done = 0
+    while done < n {
+        if BLOCK.staged == SPAWN_PIECE {
+            try flush()
+        }
+        var take = n - done
+        if take > SPAWN_PIECE - BLOCK.staged {
+            take = SPAWN_PIECE - BLOCK.staged
+        }
+        var i = 0
+        while i < take {
+            STAGE[BLOCK.staged + i] = from[done + i]
+            i = i + 1
+        }
+        BLOCK.staged = BLOCK.staged + take
+        done = done + take
+    }
+    return
+}
+
+/// A string of argv or envp and its NUL.
+func put_string(text: Path) -> Result<Void, Errno> {
+    try put_from(text.addr, text.len)
+    return try put(0)
+}
+
+/// Send the staged bytes as the next piece: `SpawnBegin` with the request's
+/// state for the first, `SpawnArgs` for the rest. The call has returned when
+/// this does, so the buffer is the core's again.
+func flush() unsafe -> Result<Void, Errno> {
+    let n = BLOCK.staged
+    if n == 0 {
+        return
+    }
+    let base = ((&var STAGE[0]) as UnsafePointer<UInt8>) as UInt
+    clear_lends()
+    if n > AREA_LEN_MAX {
+        lend_read(0, base, AREA_LEN_MAX)
+        lend_read(1, base + (AREA_LEN_MAX as UInt), n - AREA_LEN_MAX)
+    } else {
+        lend_read(0, base, n)
+    }
+    if BLOCK.begun {
+        let _ = try proc_call(&ProcRequest.SpawnArgs(BLOCK.sent))
+    } else {
+        CALL.carry = CARRY_BEGIN
+        let _ = try proc_call(&ProcRequest.SpawnBegin(
+            BLOCK.flags, BLOCK.pgroup, BLOCK.blocked, BLOCK.ignored, BLOCK.umask,
+            BLOCK.timer_left, BLOCK.timer_interval, BLOCK.length, BLOCK.arg_bytes,
+            BLOCK.fd_count))
+        BLOCK.begun = true
+    }
+    BLOCK.sent = BLOCK.sent + n
+    BLOCK.staged = 0
+    return
+}
+
+/// Send a sibling of each planned fd's inlet at its number, four to a message.
+func send_fds() unsafe -> Result<Void, Errno> {
+    var n = 0
+    var numbers: [Int; 4] = [0; 4]
+    var count = 0
+    while n < FD_ROOM {
+        if STATE.fds[n].open {
+            CALL.carry_conns[count] = STATE.fds[n].conn
+            numbers[count] = n
+            count = count + 1
+            if count == FDS_PER_MESSAGE {
+                try send_batch(count, numbers)
+                count = 0
+            }
+        }
+        n = n + 1
+    }
+    if count > 0 {
+        try send_batch(count, numbers)
+    }
+    return
+}
+
+func send_batch(count: Int, numbers: [Int; 4]) unsafe -> Result<Void, Errno> {
+    clear_lends()
+    CALL.carry = CARRY_FDS
+    CALL.carry_count = count
+    let _ = try proc_call(&ProcRequest.SpawnFds(count, numbers))
+    return
+}

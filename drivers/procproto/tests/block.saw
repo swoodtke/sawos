@@ -2,7 +2,8 @@
 // and envp are counted, and each shape the parser refuses.
 
 import procproto.{ARG_MAX, BLOCK_HEADER_BYTES, BlockBuilder, BlockError, BlockView,
-                  FD_RECORD_BYTES, FdKind, SPAWN_META_MAX, parse_block, status_exit_code, status_exited, status_is_exited,
+                  FD_ACCESS_MASK, FD_APPEND, FD_FLAGS_RDWR, FD_NONBLOCK, FD_RECORD_BYTES, FdKind,
+                  SPAWN_META_MAX, parse_block, status_exit_code, status_exited, status_is_exited,
                   status_signal, status_signaled, StringAt}
 
 func check(ok: Bool, what: String) {
@@ -56,7 +57,7 @@ func a_block_is_laid_out_as_documented() {
     check(bytes[0] == 2 && bytes[4] == 1 && bytes[8] == 2 && bytes[12] == 4, "the header's counts")
     check(bytes[16] == 0x6C && bytes[17] == 0x73 && bytes[18] == 0, "argv's first string")
     check(bytes[19] == 0x2D, "the next string follows its NUL")
-    check(bytes.len() == 16 + 3 + 3 + 4 + 5 + 9 + 9 + 4, "the block's length")
+    check(bytes.len() == 16 + 3 + 3 + 4 + 5 + 13 + 13 + 4, "the block's length")
     check(bytes[bytes.len() - 4] == 0x2F && bytes[bytes.len() - 3] == 0x62, "the last path")
 }
 
@@ -234,7 +235,7 @@ func each_malformed_block_is_refused_by_name() {
     // The header, the cwd and its NUL, the fd's fixed part, then "/u".
     hole[16 + 2 + FD_RECORD_BYTES + 2] = 0
     check(is_refused(&hole, BlockError.BadPath(4)), "a NUL inside a directory's path")
-    check(FD_RECORD_BYTES == 9, "an fd record's fixed part")
+    check(FD_RECORD_BYTES == 13, "an fd record's fixed part")
 }
 
 func a_block_is_written_into_a_buffer() {
@@ -261,6 +262,35 @@ func a_block_is_written_into_a_buffer() {
     var short = Vector<UInt8>()
     try! short.push(0)
     check(is_truncated(b.write_into(&var short)), "a buffer too short is refused")
+}
+
+// A record carries its description's access mode and status flags, which both
+// readers give back, and a word that is not those is refused by fd and value.
+func an_fd_record_carries_its_flags() {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.fd(0, FdKind.Pipe, "")
+    try! b.fd_flags(1, FdKind.Pipe, "", 0)
+    try! b.fd_flags(2, FdKind.Regular, "", 1 | FD_APPEND)
+    try! b.fd_flags(3, FdKind.Terminal, "", 2 | FD_NONBLOCK)
+    let bytes = try! b.finish()
+    let info = try! parse_block(&bytes)
+    check(info.flags[0] == FD_FLAGS_RDWR, "fd() is read and write")
+    check(info.flags[1] == 0 && info.flags[2] == (1 | FD_APPEND), "the flags in order")
+    check(info.flags[3] == (2 | FD_NONBLOCK), "a status flag beside the mode")
+    let view = try! BlockView(&bytes)
+    check(view.fd(&bytes, 2).flags == (1 | FD_APPEND), "the view's record")
+    check(FD_ACCESS_MASK == 3 && FD_APPEND == 0x400 && FD_NONBLOCK == 0x800, "the bits")
+    // The flags are the last fixed field: the word after the path's length.
+    check(bytes[view.fd(&bytes, 3).path_at - 4] == 0x02 &&
+              bytes[view.fd(&bytes, 3).path_at - 3] == 0x08, "on the wire")
+    var mode3 = try! BlockBuilder(cwd: "/")
+    try! mode3.fd_flags(4, FdKind.Pipe, "", 3)
+    let m3 = try! mode3.finish()
+    check(is_refused(&m3, BlockError.BadFlags(4, 3)), "access mode 3 is none")
+    var stray = try! BlockBuilder(cwd: "/")
+    try! stray.fd_flags(5, FdKind.Pipe, "", 0x4000)
+    let sbytes = try! stray.finish()
+    check(is_refused(&sbytes, BlockError.BadFlags(5, 0x4000)), "a flag that is not carried")
 }
 
 func is_truncated(r: Result<Void, BlockError>) -> Bool {
@@ -290,5 +320,6 @@ func main() {
     an_empty_block_is_a_block()
     each_malformed_block_is_refused_by_name()
     a_block_is_written_into_a_buffer()
+    an_fd_record_carries_its_flags()
     status_words_are_linuxs()
 }

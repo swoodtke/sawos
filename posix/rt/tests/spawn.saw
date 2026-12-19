@@ -1,0 +1,1642 @@
+// The core's `spawn`, `exec`, `wait` and `kill` over a fake namespace and a
+// fake process server. The fake records every request: the namespace's opens,
+// and the server's ops with the fields of `SpawnBegin`, the pieces of the block
+// as they are lent, the connections each `SpawnFds` carries a sibling of, and
+// `SpawnGo`'s pending set. A block is held to `procproto`'s own reader.
+
+import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, OpenedFile, Reply as NsReply, Request}
+import procproto.{BlockView, Errno as ProcErrno, FLAG_EXEC, FLAG_NOSPAWN,
+                  FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest,
+                  RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_NOSPAWN, RecordHeader,
+                  Reply as ProcReply, SPAWN_PIECE, BlockBuilder, write_header}
+import sosposix.cabi.views.{CBytesMut, Fd, Path, cstrings}
+import sosposix.core.errno.{Errno}
+import sosposix.core.io.{CALL_ABSENT, CALL_OK, CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE,
+                         CARRY_NONE, IoCall, NAMESPACE, NO_ADOPT, PROC}
+import sosposix.core.names.{cwd}
+import sosposix.core.port.{Port, install}
+import sosposix.core.procs.{kill, wait}
+import sosposix.core.sigops.{sigaction, sigmask, SigHow}
+import sosposix.core.sigstate.{SigAction, SigFlags, SigInfo, SigKind, SigSet, arrive}
+import sosposix.core.spawn.{SpawnAction, SpawnAttrs, exec, spawn}
+import sosposix.core.start.{Boot, BootKind, adopt, measure}
+import sosposix.core.state.{fd_entry, reset}
+import sosposix.core.table.{Access, Mode, OpenFlags, set_fd_cloexec}
+import sosposix.linux.decode.{sos_syscall}
+import sosposix.linux.spawn.{sos_posix_spawn}
+import sosposix.linux.syscall.{LinuxSyscall}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+// =============================================================================
+// The fakes
+// =============================================================================
+
+/// The namespace's files: a path, its kind, and what an `Image` of it answers.
+static FILES: Int = 12
+
+/// The paths the fake namespace knows, in the order of `FILE_KIND` and
+/// `FILE_IMAGE`: the answer of `Image` is `NsErr` as a number, 0 for `Ok`.
+func file_path(n: Int) -> String {
+    match n {
+        case 0 -> "/bin/prog",
+        case 1 -> "/c/prog",
+        case 2 -> "/a/noexec",
+        case 3 -> "/b/noexec",
+        case 4 -> "/a/busy",
+        case 5 -> "/b/busy",
+        case 6 -> "/data/f",
+        case 7 -> "/d",
+        case 8 -> "/d/sub",
+        case 9 -> "/d/sub/f2",
+        case 10 -> "/bin/bad",
+        case _ -> "/d/prog",
+    }
+}
+
+func file_kind(n: Int) -> FileKind {
+    if n == 7 || n == 8 {
+        return FileKind.Directory
+    }
+    FileKind.Regular
+}
+
+func file_image(n: Int) -> NsErr {
+    match n {
+        case 2 -> NsErr.EACCES,
+        case 3 -> NsErr.EACCES,
+        case 4 -> NsErr.ETXTBSY,
+        case 5 -> NsErr.ETXTBSY,
+        case 10 -> NsErr.ENOEXEC,
+        case _ -> NsErr.Ok,
+    }
+}
+
+/// What the namespace was asked, in order: the absolute path of each `Open`
+/// and its flags word, packed into one buffer.
+unsafe static var OPEN_BYTES: [UInt8; 16_384] = [0; 16_384]
+unsafe static var OPEN_AT: [Int; 64] = [0; 64]
+unsafe static var OPEN_LEN: [Int; 64] = [0; 64]
+unsafe static var OPEN_FLAGS: [Int; 64] = [0; 64]
+unsafe static var OPEN_MODE: [Int; 64] = [0; 64]
+unsafe static var OPENS: Int = 0
+unsafe static var OPEN_USED: Int = 0
+/// Which file each connection the namespace opened is, by connection.
+unsafe static var FILE_OF: [Int; 128] = [0 - 1; 128]
+/// How many times each connection was released, and how many namespace calls
+/// had been made when it was first.
+unsafe static var RELEASED: [Int; 128] = [0; 128]
+unsafe static var RELEASE_AT: [Int; 128] = [0 - 1; 128]
+unsafe static var NS_CALLS: Int = 0
+
+/// The images kept and the images a `SpawnBegin` carried.
+unsafe static var KEPT: Int = 0
+unsafe static var USED: Int = 0
+
+/// The process server's requests.
+unsafe static var P_OPS: [Int; 128] = [0; 128]
+unsafe static var P_COUNT: Int = 0
+unsafe static var B_FLAGS: UInt32 = 0
+unsafe static var B_PGROUP: Int = 0
+unsafe static var B_BLOCKED: UInt64 = 0
+unsafe static var B_IGNORED: UInt64 = 0
+unsafe static var B_UMASK: UInt32 = 0
+unsafe static var B_LEFT: UInt64 = 0
+unsafe static var B_INTERVAL: UInt64 = 0
+unsafe static var B_LENGTH: Int = 0
+unsafe static var B_ARG_BYTES: Int = 0
+unsafe static var B_FD_COUNT: Int = 0
+/// The block as the pieces made it, the offset each `SpawnArgs` said, and the
+/// length of each piece.
+unsafe static var BLOCK: [UInt8; 200_000] = [0; 200_000]
+unsafe static var GOT: Int = 0
+unsafe static var ARGS_AT: [Int; 32] = [0; 32]
+unsafe static var PIECE_LEN: [Int; 32] = [0; 32]
+unsafe static var PIECES: Int = 0
+/// The fds sent, in order: number and the connection a sibling of which rode.
+unsafe static var FD_NUMBER: [Int; 128] = [0; 128]
+unsafe static var FD_CONN: [Int; 128] = [0; 128]
+unsafe static var FDS: Int = 0
+unsafe static var GO_PENDING: UInt64 = 0
+/// What the server answers a `SpawnGo`, a `Wait` and a `Kill`: an errno byte,
+/// 0 for none.
+unsafe static var GO_ERRNO: UInt8 = 0
+unsafe static var WAIT_ERRNO: UInt8 = 0
+unsafe static var LAST_WAIT_WHO: Int = 0
+unsafe static var LAST_WAIT_OPTIONS: UInt32 = 0
+unsafe static var LAST_KILL_PID: Int = 0
+unsafe static var LAST_KILL_SIGNAL: Int = 0
+unsafe static var PROC_ABSENT: Bool = false
+unsafe static var EXITED: Int = -1
+/// A status the process server's call answers in place of making it, 0 for
+/// none.
+unsafe static var PROC_STATUS: Int = 0
+/// The op at which the fake raises a signal in the process, and which.
+unsafe static var P_ARRIVE_OP: Int = -1
+unsafe static var P_ARRIVE_SIGNAL: Int = 0
+/// A `Wait` that finds no child ended, and a `SpawnBegin` the server refuses.
+unsafe static var WAIT_NONE: Bool = false
+unsafe static var BEGIN_ERRNO: UInt8 = 0
+/// How many times a handler's frame writer ran.
+unsafe static var HANDLED: Int = 0
+
+func fake_exit(code: UInt) unsafe sync {
+    EXITED = Int.from(truncating: code)
+}
+
+func fake_random(_at: UInt, _len: UInt) sync -> Int {
+    0
+}
+
+func fake_now() sync -> Int {
+    0
+}
+
+func fake_pool() sync -> Int {
+    0
+}
+
+func fake_chunk_new(_len: UInt) sync -> UInt {
+    0
+}
+
+func fake_chunk_free(_base: UInt) sync -> Int {
+    0
+}
+
+func fake_post(_conn: Int, _call: UInt) sync -> Int {
+    panic("a transfer was begun")
+}
+
+func fake_resolve(_call: UInt, _wait: Int) sync -> Int {
+    panic("a transfer's claim was resolved")
+}
+
+func fake_drop() sync {}
+
+func fake_poll(_call: UInt) sync -> Int {
+    panic("a poll was made")
+}
+
+func fake_close(conn: Int) unsafe sync {
+    if RELEASED[conn] == 0 {
+        RELEASE_AT[conn] = NS_CALLS
+    }
+    RELEASED[conn] = RELEASED[conn] + 1
+}
+
+func set_ns_reply(c: UnsafePointer<IoCall>, f: &Frame) unsafe {
+    c[0].reply = f.bytes
+    c[0].reply_len = f.len
+}
+
+/// The index of the file whose path is the `len` bytes at `at`, or -1.
+func find_file(at: UInt, len: Int) unsafe -> Int {
+    let p = at as UnsafePointer<UInt8>
+    var n = 0
+    while n < FILES {
+        let want = file_path(n)
+        if want.len() == len {
+            var same = true
+            var i = 0
+            while i < len {
+                if p[i] != want.byte_at(i) {
+                    same = false
+                }
+                i = i + 1
+            }
+            if same {
+                return n
+            }
+        }
+        n = n + 1
+    }
+    -1
+}
+
+/// Whether the path is below `/data/f`, which is a file.
+func through_file(at: UInt, len: Int) unsafe -> Bool {
+    let p = at as UnsafePointer<UInt8>
+    let head = "/data/f/"
+    if len <= head.len() {
+        return false
+    }
+    var i = 0
+    while i < head.len() {
+        if p[i] != head.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// A namespace request: `Open` of a path, and `Stat` of one.
+func ns_call(c: UnsafePointer<IoCall>, req: &Request) unsafe {
+    NS_CALLS = NS_CALLS + 1
+    check(c[0].carry == CARRY_NONE, "a namespace call carries nothing")
+    let l = c[0].areas[0]
+    let found = find_file(l.addr, l.len as Int)
+    if req.op == NsOp.Open {
+        let p = l.addr as UnsafePointer<UInt8>
+        var i = 0
+        while i < (l.len as Int) && OPEN_USED + i < 16_384 {
+            OPEN_BYTES[OPEN_USED + i] = p[i]
+            i = i + 1
+        }
+        OPEN_AT[OPENS] = OPEN_USED
+        OPEN_LEN[OPENS] = l.len as Int
+        OPEN_FLAGS[OPENS] = req.a as Int
+        OPEN_MODE[OPENS] = req.b as Int
+        OPEN_USED = OPEN_USED + (l.len as Int)
+        OPENS = OPENS + 1
+        if through_file(l.addr, l.len as Int) {
+            set_ns_reply(c, &NsReply.status(NsErr.ENOTDIR))
+            return
+        }
+        if found < 0 {
+            set_ns_reply(c, &NsReply.status(NsErr.ENOENT))
+            return
+        }
+        FILE_OF[c[0].adopt] = found
+        set_ns_reply(c, &NsReply.opened(&OpenedFile(kind: file_kind(found), size: 100)))
+        return
+    }
+    check(req.op == NsOp.Stat, "the namespace is asked to open and to stat")
+    if found < 0 {
+        set_ns_reply(c, &NsReply.status(NsErr.ENOENT))
+        return
+    }
+    let st = NsStat(kind: file_kind(found), mode: 0o755, nlink: 1, ino: 1, size: 100, blocks: 1,
+                    atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0,
+                    ctime_nsec: 0)
+    set_ns_reply(c, &NsReply.stat(&st))
+}
+
+/// An `Image` on the connection of an opened file.
+func image_call(c: UnsafePointer<IoCall>, conn: Int) unsafe {
+    check(c[0].carry == CARRY_KEEP_IMAGE, "an Image asks the kernel side to keep the memory")
+    let file = FILE_OF[conn]
+    check(file >= 0, "an Image is asked of a description the namespace opened")
+    let answer = file_image(file)
+    if answer != NsErr.Ok {
+        set_ns_reply(c, &NsReply.status(answer))
+        return
+    }
+    KEPT = KEPT + 1
+    set_ns_reply(c, &NsReply.count(100))
+}
+
+func proc_reply(c: UnsafePointer<IoCall>, op: ProcOp, reply: &ProcReply) unsafe {
+    var body = ProcBody.empty()
+    let n = reply.encode(op, &var body)
+    c[0].reply = body.bytes
+    c[0].reply_len = n
+}
+
+func proc_errno(byte: UInt8) -> ProcErrno {
+    match byte {
+        case 2 -> ProcErrno.ENOENT,
+        case 3 -> ProcErrno.ESRCH,
+        case 4 -> ProcErrno.EINTR,
+        case 5 -> ProcErrno.EIO,
+        case 7 -> ProcErrno.E2BIG,
+        case 8 -> ProcErrno.ENOEXEC,
+        case 9 -> ProcErrno.EBADF,
+        case 22 -> ProcErrno.EINVAL,
+        case 10 -> ProcErrno.ECHILD,
+        case 11 -> ProcErrno.EAGAIN,
+        case 12 -> ProcErrno.ENOMEM,
+        case 13 -> ProcErrno.EACCES,
+        case _ -> ProcErrno.EPERM,
+    }
+}
+
+/// A request of the process server: recorded, and answered by its op.
+func proc_call(c: UnsafePointer<IoCall>) unsafe {
+    let body = ProcBody(bytes: c[0].body)
+    let req = try ProcRequest.decode(&body, c[0].body_len) catch {
+        panic("the core sent a request the wire refuses")
+    }
+    P_OPS[P_COUNT] = req.op() as Int
+    P_COUNT = P_COUNT + 1
+    if P_ARRIVE_OP == (req.op() as Int) {
+        let _ = arrive(P_ARRIVE_SIGNAL)
+    }
+    match req {
+        case SpawnBegin(flags, pgroup, blocked, ignored, umask, left, interval, length, arg_bytes,
+                        fd_count) -> {
+            check(c[0].carry == CARRY_BEGIN, "SpawnBegin carries the image and the namespace")
+            check(KEPT == USED + 1, "and one image is kept for it")
+            USED = USED + 1
+            B_FLAGS = flags
+            B_PGROUP = pgroup
+            B_BLOCKED = blocked
+            B_IGNORED = ignored
+            B_UMASK = umask
+            B_LEFT = left
+            B_INTERVAL = interval
+            B_LENGTH = length
+            B_ARG_BYTES = arg_bytes
+            B_FD_COUNT = fd_count
+            take_pieces(c, 0, length)
+            if BEGIN_ERRNO != 0 {
+                proc_reply(c, ProcOp.SpawnBegin, &ProcReply.refused(proc_errno(BEGIN_ERRNO)))
+                return
+            }
+            proc_reply(c, ProcOp.SpawnBegin, &ProcReply.ok())
+        },
+        case SpawnArgs(offset) -> {
+            check(offset == GOT, "SpawnArgs continues where the block stopped")
+            ARGS_AT[PIECES] = offset
+            take_pieces(c, offset, B_LENGTH)
+            proc_reply(c, ProcOp.SpawnArgs, &ProcReply.ok())
+        },
+        case SpawnFds(count, numbers) -> {
+            check(c[0].carry == CARRY_FDS && c[0].carry_count == count, "SpawnFds carries a sibling of each")
+            var i = 0
+            while i < count {
+                FD_NUMBER[FDS] = numbers[i]
+                FD_CONN[FDS] = c[0].carry_conns[i]
+                FDS = FDS + 1
+                i = i + 1
+            }
+            proc_reply(c, ProcOp.SpawnFds, &ProcReply.ok())
+        },
+        case SpawnGo(pending) -> {
+            check_nothing_carried(c)
+            GO_PENDING = pending
+            check(GOT == B_LENGTH, "SpawnGo comes once the block is whole")
+            if GO_ERRNO != 0 {
+                proc_reply(c, ProcOp.SpawnGo, &ProcReply.refused(proc_errno(GO_ERRNO)))
+            } else {
+                proc_reply(c, ProcOp.SpawnGo, &ProcReply.with_id(42))
+            }
+        },
+        case Wait(who, options) -> {
+            check_nothing_carried(c)
+            LAST_WAIT_WHO = who
+            LAST_WAIT_OPTIONS = options
+            if WAIT_ERRNO != 0 {
+                proc_reply(c, ProcOp.Wait, &ProcReply.refused(proc_errno(WAIT_ERRNO)))
+            } else if WAIT_NONE {
+                proc_reply(c, ProcOp.Wait, &ProcReply.waited(0, 0x77))
+            } else {
+                proc_reply(c, ProcOp.Wait, &ProcReply.waited(42, 0x0700))
+            }
+        },
+        case Kill(pid, signal) -> {
+            check_nothing_carried(c)
+            LAST_KILL_PID = pid
+            LAST_KILL_SIGNAL = signal
+            if WAIT_ERRNO != 0 {
+                proc_reply(c, ProcOp.Kill, &ProcReply.refused(proc_errno(WAIT_ERRNO)))
+            } else {
+                proc_reply(c, ProcOp.Kill, &ProcReply.ok())
+            }
+        },
+        case _ -> panic("the core sent a request it has no reason to"),
+    }
+}
+
+/// A request that sends no handle and lends no area is made on a record
+/// that holds none of an earlier call's.
+func check_nothing_carried(c: UnsafePointer<IoCall>) unsafe {
+    check(c[0].carry == CARRY_NONE && c[0].carry_count == 0, "the call carries nothing")
+    check(c[0].areas[0].len == 0 && c[0].areas[1].len == 0, "and lends nothing")
+    check(c[0].adopt == NO_ADOPT && c[0].adopt2 == NO_ADOPT, "and adopts nothing")
+}
+
+/// Take the piece the call lent into the block at `at`, held to the shape of
+/// a piece: one area up to 4 KiB or two, the first of 4 KiB, together exactly
+/// what remains up to `SPAWN_PIECE`.
+func take_pieces(c: UnsafePointer<IoCall>, at: Int, length: Int) unsafe {
+    let l0 = c[0].areas[0]
+    let l1 = c[0].areas[1]
+    let total = (l0.len as Int) + (l1.len as Int)
+    var want = length - at
+    if want > SPAWN_PIECE {
+        want = SPAWN_PIECE
+    }
+    check(total == want, "a piece is what remains of the block, at most 8 KiB")
+    check(not l0.write && not l1.write, "and is lent to be read")
+    check(((l0.len as Int) == total || (l0.len as Int) == 4096) && (l0.len as Int) <= 4096 &&
+              (l1.len as Int) <= 4096, "in one area up to 4 KiB or two, the first of 4 KiB")
+    var i = 0
+    let p0 = l0.addr as UnsafePointer<UInt8>
+    while i < (l0.len as Int) {
+        BLOCK[at + i] = p0[i]
+        i = i + 1
+    }
+    let p1 = l1.addr as UnsafePointer<UInt8>
+    var k = 0
+    while k < (l1.len as Int) {
+        BLOCK[at + i + k] = p1[k]
+        k = k + 1
+    }
+    GOT = at + total
+    PIECE_LEN[PIECES] = total
+    PIECES = PIECES + 1
+}
+
+func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
+    let c = call as UnsafePointer<IoCall>
+    if conn == PROC {
+        if PROC_ABSENT {
+            return CALL_ABSENT
+        }
+        if PROC_STATUS != 0 {
+            return PROC_STATUS
+        }
+        proc_call(c)
+        return CALL_OK
+    }
+    var body = Frame.zeroed(c[0].body_len)
+    body.bytes = c[0].body
+    let req = try Request.decode(&body) catch {
+        panic("the core sent a body the wire refuses")
+    }
+    if conn == NAMESPACE {
+        ns_call(c, &req)
+        return CALL_OK
+    }
+    check(req.op == NsOp.Image, "a file's description is asked its image and nothing else")
+    NS_CALLS = NS_CALLS + 1
+    image_call(c, conn)
+    CALL_OK
+}
+
+// =============================================================================
+// The process
+// =============================================================================
+
+struct FdTags {
+    none: Int
+}
+
+extension FdTags: Boot {
+    func kind(&self, tag: UInt) -> BootKind? { BootKind.Inlet }
+    func keep_inlet(&var self, tag: UInt) {}
+}
+
+unsafe static var STACK: [UInt; 70_000] = [0; 70_000]
+
+/// A process with pid 7, umask 0o022, the working directory `/d` and three
+/// inherited fds: 3 a directory `/d`, 4 a file opened for reading and 5 the
+/// write end of a pipe. `flags` is the record's flags word; `exec` makes it
+/// an exec's record, with a pending set and a timer.
+func start_process(flags: UInt32) {
+    var b = try! BlockBuilder(cwd: "/d")
+    try! b.arg("p")
+    try! b.fd_flags(3, FdKind.Directory, "/d", 0)
+    try! b.fd_flags(4, FdKind.Regular, "", 0)
+    try! b.fd_flags(5, FdKind.Pipe, "", 1)
+    let block = try! b.finish()
+    start_with(flags, &block)
+}
+
+/// A process whose record's block is `block`.
+func start_with(flags: UInt32, block: &Vector<UInt8>) unsafe {
+    reset()
+    OPENS = 0
+    OPEN_USED = 0
+    NS_CALLS = 0
+    var h = RecordHeader(flags: flags, pid: 7, ppid: 1, pgid: 7, sid: 7, umask: 0o022,
+                         block_len: block.len(), blocked: 0, ignored: 0, pending: 0,
+                         timer_left: 0, timer_interval: 0, clock_offset: 0)
+    if (flags & RECORD_EXEC) != 0 {
+        h.pending = 1 << 16
+        h.blocked = 1 << 16
+        h.timer_left = 5_000_000
+        h.timer_interval = 7_000_000
+    }
+    var record = Vector<UInt8>()
+    var i = 0
+    while i < RECORD_HEADER_BYTES {
+        try! record.push(0)
+        i = i + 1
+    }
+    try! write_header(&h, &var record)
+    try! record.append(&block)
+    let m = try! measure(&record)
+    check(m.stack_len / 8 <= 70_000, "the test's stack holds the argument block")
+    let top = (((&var STACK[0]) as UnsafePointer<UInt>) as UInt) + (m.stack_len as UInt)
+    var boot = FdTags(none: 0)
+    let _ = try! adopt(&record, &var boot, top)
+    forget()
+}
+
+/// Forget what the fakes have seen.
+func forget() unsafe {
+    OPENS = 0
+    OPEN_USED = 0
+    NS_CALLS = 0
+    P_COUNT = 0
+    GOT = 0
+    PIECES = 0
+    FDS = 0
+    KEPT = 0
+    USED = 0
+    GO_ERRNO = 0
+    WAIT_ERRNO = 0
+    PROC_ABSENT = false
+    PROC_STATUS = 0
+    P_ARRIVE_OP = -1
+    WAIT_NONE = false
+    BEGIN_ERRNO = 0
+    HANDLED = 0
+    FILE_OF = [0 - 1; 128]
+    RELEASED = [0; 128]
+    RELEASE_AT = [0 - 1; 128]
+}
+
+// =============================================================================
+// Strings
+// =============================================================================
+
+unsafe static var STRINGS: [UInt8; 2048] = [0; 2048]
+unsafe static var STRINGS_AT: Int = 0
+unsafe static var BIG: [UInt8; 140_000] = [0; 140_000]
+
+/// `text` as a string of the call being made.
+func str(text: String) unsafe -> Path {
+    let at = ((&var STRINGS[0]) as UnsafePointer<UInt8>)
+    let start = STRINGS_AT
+    var n = 0
+    while n < text.len() {
+        at[start + n] = text.byte_at(n)
+        n = n + 1
+    }
+    at[start + n] = 0
+    STRINGS_AT = start + n + 1
+    Path(addr: (at as UInt) + (start as UInt), len: n)
+}
+
+/// A string of `len` bytes of `fill` in the big buffer.
+func big(len: Int, fill: UInt8) unsafe -> Path {
+    var i = 0
+    while i < len {
+        BIG[i] = fill
+        i = i + 1
+    }
+    BIG[len] = 0
+    Path(addr: ((&var BIG[0]) as UnsafePointer<UInt8>) as UInt, len: len)
+}
+
+func strings() -> Vector<Path> {
+    Vector<Path>()
+}
+
+/// A spawn of `/bin/prog` with argv `p a` and envp `X=1`.
+func plain_spawn(actions: &Vector<SpawnAction>, attrs: &SpawnAttrs) -> Result<Int, Errno> {
+    var argv = Vector<Path>()
+    try! argv.push(str("p"))
+    try! argv.push(str("a"))
+    var envp = Vector<Path>()
+    try! envp.push(str("X=1"))
+    spawn(str("/bin/prog"), false, str("/bin"), &actions, &attrs, &argv, &envp)
+}
+
+func no_actions() -> Vector<SpawnAction> {
+    Vector<SpawnAction>()
+}
+
+func fails<T>(r: Result<T, Errno>, errno: Errno) -> Bool {
+    match r {
+        case Ok(_) -> false,
+        case Err(e) -> e == errno,
+    }
+}
+
+func ok_pid(r: Result<Int, Errno>) -> Int {
+    try r catch { 0 - 1 }
+}
+
+/// Whether the `n`th path the namespace was asked to open is `want`.
+func open_is(n: Int, want: String) unsafe -> Bool {
+    if OPEN_LEN[n] != want.len() {
+        return false
+    }
+    var i = 0
+    while i < want.len() {
+        if OPEN_BYTES[OPEN_AT[n] + i] != want.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// The block's view, over the bytes the pieces made.
+func block_view() unsafe -> BlockView {
+    try! BlockView(&BLOCK[0..GOT])
+}
+
+/// Whether the block holds `want` at `at`.
+func bytes_are(at: Int, want: String) unsafe -> Bool {
+    var i = 0
+    while i < want.len() {
+        if BLOCK[at + i] != want.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+func text_at(at: Int, len: Int, want: String) unsafe -> Bool {
+    if want.len() != len {
+        return false
+    }
+    var i = 0
+    while i < len {
+        if BLOCK[at + i] != want.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    BLOCK[at + len] == 0
+}
+
+// =============================================================================
+// The cases
+// =============================================================================
+
+/// A process that may not spawn is `EPERM` before anything is opened, sent or
+/// created, a spawn and an exec alike.
+func no_spawn_right() unsafe {
+    start_process(RECORD_NOSPAWN)
+    STRINGS_AT = 0
+    var actions = no_actions()
+    try! actions.push(SpawnAction.Open(9, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    check(fails(plain_spawn(&actions, &SpawnAttrs.none()), Errno.EPERM), "a spawn is EPERM")
+    var argv = Vector<Path>()
+    try! argv.push(str("p"))
+    check(fails(exec(str("/bin/prog"), &argv, &strings()), Errno.EPERM), "an exec is EPERM")
+    check(NS_CALLS == 0 && P_COUNT == 0 && OPENS == 0, "and nothing was opened or sent")
+    check(not fd_entry(9).open, "or put in the table")
+}
+
+/// The block: the layout, the flags each fd carries, the state, and the fds'
+/// siblings by connection.
+func the_request() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    check(ok_pid(plain_spawn(&no_actions(), &SpawnAttrs.none())) == 42, "a spawn answers the pid")
+    check(P_COUNT == 3 && P_OPS[0] == (ProcOp.SpawnBegin as Int) && P_OPS[1] == (ProcOp.SpawnFds as Int) &&
+              P_OPS[2] == (ProcOp.SpawnGo as Int), "SpawnBegin, SpawnFds, SpawnGo")
+    check(OPENS == 1 && open_is(0, "/bin/prog") && OPEN_FLAGS[0] == 0x20_0000,
+          "the executable is opened to execute")
+    check(RELEASED[0] == 1, "and its description, on the first free connection, is released once")
+    check(KEPT == 1 && USED == 1, "its image was kept and carried")
+    check(B_FLAGS == 0 && B_PGROUP == 0 && B_BLOCKED == 0 && B_IGNORED == 0 && B_UMASK == 0o022,
+          "the child's state is the parent's")
+    check(B_LEFT == 0 && B_INTERVAL == 0, "a spawn carries no timer")
+    check(B_FD_COUNT == 3 && B_ARG_BYTES == 16 + (1 + 1 + 8) + (1 + 1 + 8) + (3 + 1 + 8), "the counts")
+    let view = block_view()
+    check(view.argc == 2 && view.envc == 1 && view.fd_count == 3, "the block's own counts")
+    check(B_LENGTH == GOT, "the length declared is the length made")
+    check(text_at(view.cwd().offset, view.cwd().len, "/d"), "the cwd")
+    let first = view.arg(&BLOCK[0..GOT], 0)
+    check(text_at(first.offset, first.len, "p"), "argv")
+    let env = view.env(&BLOCK[0..GOT], 0)
+    check(text_at(env.offset, env.len, "X=1"), "envp")
+    let d = view.fd(&BLOCK[0..GOT], 0)
+    check(d.number == 3 && d.kind == FdKind.Directory && d.flags == 0 && d.path_len == 2, "fd 3, a directory")
+    check(bytes_are(d.path_at, "/d"), "with its path")
+    let f = view.fd(&BLOCK[0..GOT], 1)
+    check(f.number == 4 && f.kind == FdKind.Regular && f.flags == 0, "fd 4, read-only")
+    let p = view.fd(&BLOCK[0..GOT], 2)
+    check(p.number == 5 && p.kind == FdKind.Pipe && p.flags == 1, "fd 5, write-only")
+    check(FDS == 3 && FD_NUMBER[0] == 3 && FD_NUMBER[1] == 4 && FD_NUMBER[2] == 5, "the fds' numbers")
+    check(FD_CONN[0] == 3 && FD_CONN[1] == 4 && FD_CONN[2] == 5, "each a sibling of its own connection")
+    check(RELEASED[3] == 0 && RELEASED[4] == 0 && RELEASED[5] == 0, "and the process's own are not released")
+    check(GO_PENDING == 0, "a spawn sends no pending set")
+}
+
+/// ARG_MAX: the count, the bound exactly, and a block of many pieces.
+func the_bound() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    var argv = Vector<Path>()
+    try! argv.push(big(131_048, 0x61))
+    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
+                      &strings()), Errno.E2BIG), "one byte over ARG_MAX is E2BIG")
+    check(NS_CALLS == 0 && P_COUNT == 0, "before anything is asked")
+    argv = Vector<Path>()
+    try! argv.push(big(131_047, 0x61))
+    check(ok_pid(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
+                       &strings())) == 42, "at ARG_MAX it is sent")
+    let pieces = (B_LENGTH + 8191) / 8192
+    check(PIECES == pieces && P_COUNT == pieces + 2, "in a piece for each 8 KiB of the block")
+    check(ARGS_AT[0] == 0 && ARGS_AT[1] == 8192 && ARGS_AT[2] == 16_384, "each SpawnArgs at the bytes taken")
+    check(PIECE_LEN[0] == 8192 && PIECE_LEN[1] == 8192 && PIECE_LEN[pieces - 1] == B_LENGTH - 8192 * (pieces - 1),
+          "of 8 KiB, the last what remains")
+    let view = block_view()
+    check(view.argc == 1 && view.arg(&BLOCK[0..GOT], 0).len == 131_047, "the argument is whole")
+    check(BLOCK[view.arg(&BLOCK[0..GOT], 0).offset + 100_000] == 0x61, "to its last bytes")
+
+    // A block that is exactly two pieces sends no third.
+    start_process(0)
+    STRINGS_AT = 0
+    // 16 header + argv string + NUL + cwd "/d" and its NUL + 3 fd records
+    // (13 + 2 for the directory's path, 13, 13).
+    let fixed = 16 + 1 + 3 + 15 + 13 + 13
+    argv = Vector<Path>()
+    try! argv.push(big(16_384 - fixed, 0x62))
+    check(ok_pid(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
+                       &strings())) == 42, "a block of two whole pieces")
+    check(B_LENGTH == 16_384 && PIECES == 2 && P_OPS[1] == (ProcOp.SpawnArgs as Int) &&
+              P_OPS[2] == (ProcOp.SpawnFds as Int), "is a SpawnBegin and a SpawnArgs, and no empty one after")
+}
+
+/// The plan: each action in order, the parent's table and directory as they
+/// were, and each description the plan opened released.
+func the_plan() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    var actions = no_actions()
+    try! actions.push(SpawnAction.Close(5))
+    try! actions.push(SpawnAction.Close(77))
+    try! actions.push(SpawnAction.Dup2(4, 9))
+    try! actions.push(SpawnAction.Open(7, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    try! actions.push(SpawnAction.Chdir(str("/d/sub")))
+    try! actions.push(SpawnAction.Open(8, str("f2"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    check(ok_pid(plain_spawn(&actions, &SpawnAttrs.none())) == 42, "a spawn with actions")
+    check(OPENS == 3 && open_is(0, "/data/f") && open_is(1, "/d/sub/f2") &&
+              open_is(2, "/bin/prog"), "opened in order, a relative name against the plan's directory")
+    let view = block_view()
+    check(view.fd_count == 5, "five fds are the child's")
+    check(text_at(view.cwd().offset, view.cwd().len, "/d/sub"), "in the plan's directory")
+    check(view.fd(&BLOCK[0..GOT], 0).number == 3 && view.fd(&BLOCK[0..GOT], 1).number == 4 &&
+              view.fd(&BLOCK[0..GOT], 2).number == 7 && view.fd(&BLOCK[0..GOT], 3).number == 8 &&
+              view.fd(&BLOCK[0..GOT], 4).number == 9, "fd 5 closed, 7, 8 and 9 added")
+    check(FD_CONN[1] == 4 && FD_CONN[4] == 4, "a dup2 is the same connection")
+    check(FD_CONN[2] != 3 && FD_CONN[2] != 4 && FD_CONN[2] != 5 && FD_CONN[3] != FD_CONN[2],
+          "an open is a connection of its own")
+    check(RELEASED[5] == 0, "a connection the plan closed, which the process holds, is not released")
+    check(RELEASED[FD_CONN[2]] == 1 && RELEASED[FD_CONN[3]] == 1, "the ones it opened are released after")
+    check(fd_entry(5).open && fd_entry(3).open && fd_entry(4).open, "the process's own fds are as they were")
+    check(not fd_entry(7).open && not fd_entry(8).open && not fd_entry(9).open, "and no plan's are among them")
+    var here: [UInt8; 16] = [0; 16]
+    let at = ((&var here[0]) as UnsafePointer<UInt8>) as UInt
+    check(ok_pid(cwd(CBytesMut(addr: at, len: 16))) == 3 && here[0] == 0x2F && here[1] == 0x64 && here[2] == 0,
+          "and its directory is where it was")
+
+    // FD_CLOEXEC drops an entry, and dup2 onto itself keeps it.
+    start_process(0)
+    STRINGS_AT = 0
+    let _ = set_fd_cloexec(Fd(number: 4), true)
+    let _ = set_fd_cloexec(Fd(number: 5), true)
+    var keep = no_actions()
+    try! keep.push(SpawnAction.Dup2(5, 5))
+    check(ok_pid(plain_spawn(&keep, &SpawnAttrs.none())) == 42, "a spawn")
+    let v2 = block_view()
+    check(v2.fd_count == 2 && v2.fd(&BLOCK[0..GOT], 0).number == 3 && v2.fd(&BLOCK[0..GOT], 1).number == 5,
+          "a close-on-exec fd is dropped, and one dup2'd onto itself is kept")
+    check(RELEASED[4] == 0, "though the process still holds it")
+
+    // A failing action ends the spawn with its errno: nothing is sent, and
+    // what the plan opened is released.
+    start_process(0)
+    STRINGS_AT = 0
+    var bad = no_actions()
+    try! bad.push(SpawnAction.Open(7, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    try! bad.push(SpawnAction.Open(8, str("/nope"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    check(fails(plain_spawn(&bad, &SpawnAttrs.none()), Errno.ENOENT), "an open of a missing file is ENOENT")
+    check(P_COUNT == 0 && KEPT == 0, "the server is never asked")
+    var released = 0
+    var c = 0
+    while c < 128 {
+        if c != 3 && c != 4 && c != 5 {
+            released = released + RELEASED[c]
+        }
+        c = c + 1
+    }
+    check(released == 1, "the one description the plan opened is released")
+    check(RELEASED[3] + RELEASED[4] + RELEASED[5] == 0, "and none of the process's")
+    var ebadf = no_actions()
+    try! ebadf.push(SpawnAction.Dup2(99, 5))
+    check(fails(plain_spawn(&ebadf, &SpawnAttrs.none()), Errno.EBADF), "dup2 of an fd not open is EBADF")
+    var past = no_actions()
+    try! past.push(SpawnAction.Open(200, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    check(fails(plain_spawn(&past, &SpawnAttrs.none()), Errno.EBADF), "an open at a number past the table is EBADF")
+    var to = no_actions()
+    try! to.push(SpawnAction.Dup2(4, 128))
+    check(fails(plain_spawn(&to, &SpawnAttrs.none()), Errno.EBADF), "a dup2 to a number past the table is EBADF")
+    var file_dir = no_actions()
+    try! file_dir.push(SpawnAction.Chdir(str("/data/f")))
+    check(fails(plain_spawn(&file_dir, &SpawnAttrs.none()), Errno.ENOTDIR), "a chdir to a file is ENOTDIR")
+    var fchdir = no_actions()
+    try! fchdir.push(SpawnAction.Fchdir(4))
+    check(fails(plain_spawn(&fchdir, &SpawnAttrs.none()), Errno.ENOTDIR), "an fchdir to a file is ENOTDIR")
+    var fchdir_ok = no_actions()
+    try! fchdir_ok.push(SpawnAction.Fchdir(3))
+    check(ok_pid(plain_spawn(&fchdir_ok, &SpawnAttrs.none())) == 42, "an fchdir to a directory")
+}
+
+/// The search along PATH: each entry in order, against the plan's directory;
+/// `ENOENT`, `ENOTDIR` and `EACCES` go on, `EACCES` is the answer when nothing
+/// is found and an entry gave it, and any other error ends it.
+func the_search() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    var argv = Vector<Path>()
+    try! argv.push(str("prog"))
+    let envp = strings()
+    let actions = no_actions()
+    check(ok_pid(spawn(str("prog"), true, str("/a:rel::/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+          "a name along a PATH is found")
+    check(OPENS == 3 && open_is(0, "/a/prog") && open_is(1, "/d/rel/prog") && open_is(2, "/d/prog"),
+          "each entry is tried, a relative one and an empty one against the plan's directory")
+    forget()
+    check(ok_pid(spawn(str("prog"), true, str("/a:rel:/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+          "the first entry that has it")
+    check(OPENS == 3 && open_is(2, "/c/prog"), "is the third, and none is tried after it")
+    // A path with a slash is not searched.
+    forget()
+    check(ok_pid(spawn(str("/bin/prog"), true, str("/a:/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+          "a name with a slash")
+    check(OPENS == 1 && open_is(0, "/bin/prog"), "is opened as it is")
+
+    // A path through a file, ENOTDIR, goes on.
+    forget()
+    check(ok_pid(spawn(str("prog"), true, str("/data/f:/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+          "a search goes on past an entry that is a file")
+    check(OPENS == 2 && open_is(0, "/data/f/prog") && open_is(1, "/c/prog"), "after trying it")
+
+    // EACCES goes on and is the answer when nothing is found; a later entry
+    // that has the file wins.
+    forget()
+    check(fails(spawn(str("noexec"), true, str("/a:/c"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.EACCES),
+          "a search that met EACCES and found nothing answers EACCES")
+    check(OPENS == 2, "after trying both")
+    forget()
+    check(ok_pid(spawn(str("prog"), true, str("/a:/b:/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+          "a search goes on past two entries that do not have the name")
+    // ETXTBSY ends the search.
+    forget()
+    check(fails(spawn(str("busy"), true, str("/a:/b"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.ETXTBSY),
+          "ETXTBSY is the answer")
+    check(OPENS == 1, "and ends the search")
+    // ENOEXEC from an Image is an error that ends it too.
+    forget()
+    check(fails(spawn(str("/bin/bad"), false, str("/"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.ENOEXEC),
+          "an Image that answers ENOEXEC is ENOEXEC")
+    check(P_COUNT == 0 && RELEASED[0] == 1, "the server is not asked, and the description is released")
+    // A name past NAME_MAX and the empty name.
+    forget()
+    check(fails(spawn(str(""), true, str("/a"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.ENOENT),
+          "the empty name is ENOENT")
+    forget()
+    check(fails(spawn(big(300, 0x61), true, str("/a"), &actions, &SpawnAttrs.none(), &argv, &envp),
+                Errno.ENAMETOOLONG), "a name past NAME_MAX is ENAMETOOLONG")
+    check(OPENS == 0, "before any entry is tried")
+    // A directory that is not a program and a file with no execute rights.
+    forget()
+    check(fails(spawn(str("/a/noexec"), false, str("/"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.EACCES),
+          "a file that is not executable is EACCES")
+    forget()
+    check(fails(spawn(str("/nonesuch"), false, str("/"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.ENOENT),
+          "a missing path is ENOENT")
+}
+
+/// The attributes become the child's state.
+func the_state() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    let _ = sigaction(10, SigAction(kind: SigKind.Ignore, handler: 0, flags: SigFlags(bits: 0),
+                                    mask: SigSet.empty(), writer: 0))
+    let _ = sigaction(12, SigAction(kind: SigKind.Ignore, handler: 0, flags: SigFlags(bits: 0),
+                                    mask: SigSet.empty(), writer: 0))
+    let _ = sigmask(SigHow.Block, SigSet.of(2))
+    var attrs = SpawnAttrs.none()
+    check(ok_pid(plain_spawn(&no_actions(), &attrs)) == 42, "a spawn")
+    check(B_BLOCKED == 2 && B_IGNORED == ((1 << 9) | (1 << 11)),
+          "the child's blocked set is the parent's, and an ignored signal stays ignored")
+    check(B_FLAGS == 0, "with no flag")
+
+    forget()
+    attrs.set_mask = true
+    attrs.mask = SigSet(bits: 0x30 | (1 << 8) | (1 << 18))
+    attrs.set_default = true
+    attrs.default_set = SigSet.of(12)
+    attrs.set_pgroup = true
+    attrs.pgroup = 9
+    attrs.new_session = true
+    attrs.no_spawn = true
+    check(ok_pid(plain_spawn(&no_actions(), &attrs)) == 42, "a spawn with attributes")
+    check(B_BLOCKED == 0x30, "SETSIGMASK's mask, less SIGKILL and SIGSTOP")
+    check(B_IGNORED == (1 << 9), "SETSIGDEF takes a signal back to its default")
+    check(B_FLAGS == (FLAG_SETPGROUP | FLAG_SETSID | FLAG_NOSPAWN) && B_PGROUP == 9,
+          "the group, the session and the right to spawn")
+}
+
+/// `exec`: its flag, the timer and the pending set of the caller, and what the
+/// server answers.
+func the_exec() unsafe {
+    start_process(RECORD_EXEC)
+    STRINGS_AT = 0
+    let _ = set_fd_cloexec(Fd(number: 4), true)
+    var argv = Vector<Path>()
+    try! argv.push(str("p"))
+    GO_ERRNO = 11
+    check(fails(exec(str("/bin/prog"), &argv, &strings()), Errno.EAGAIN), "an exec the server refuses answers its errno")
+    check(B_FLAGS == FLAG_EXEC, "SpawnBegin carries the exec flag and no other")
+    check(B_BLOCKED == (1 << 16), "and the caller's blocked set")
+    check(B_LEFT == 5_000_000 && B_INTERVAL == 7_000_000, "the timer's time left and interval")
+    check(GO_PENDING == (1 << 16), "SpawnGo carries the pending set")
+    check(block_view().fd_count == 2, "a close-on-exec fd is not carried")
+    check(fd_entry(4).open && fd_entry(3).open && fd_entry(5).open, "and the caller's table is as it was")
+    forget()
+    check(fails(exec(str("/bin/prog"), &argv, &strings()), Errno.EIO),
+          "an exec the server answers Ok to was not ended: EIO")
+    forget()
+    check(fails(exec(str("/nonesuch"), &argv, &strings()), Errno.ENOENT), "an exec of a missing file is ENOENT")
+    check(P_COUNT == 0, "and sends nothing")
+}
+
+/// The errors a server answers, and a process with no server.
+func the_answers() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    GO_ERRNO = 8
+    check(fails(plain_spawn(&no_actions(), &SpawnAttrs.none()), Errno.ENOEXEC), "SpawnGo's ENOEXEC")
+    forget()
+    GO_ERRNO = 12
+    check(fails(plain_spawn(&no_actions(), &SpawnAttrs.none()), Errno.ENOMEM), "SpawnGo's ENOMEM")
+    forget()
+    GO_ERRNO = 1
+    check(fails(plain_spawn(&no_actions(), &SpawnAttrs.none()), Errno.EPERM), "SpawnGo's EPERM")
+    forget()
+    PROC_ABSENT = true
+    check(fails(plain_spawn(&no_actions(), &SpawnAttrs.none()), Errno.ENOSYS), "no server is ENOSYS")
+    check(fails(wait(0 - 1, 0), Errno.ENOSYS) && fails(kill(7, 0), Errno.ENOSYS), "for a wait and a kill too")
+}
+
+/// `wait` and `kill`.
+func wait_and_kill() unsafe {
+    start_process(0)
+    forget()
+    match wait(0 - 1, 1) {
+        case Ok(w) -> check(w.pid == 42 && w.status == 0x0700, "a wait answers the pid and the status"),
+        case Err(_) -> check(false, "a wait"),
+    }
+    check(LAST_WAIT_WHO == 0 - 1 && LAST_WAIT_OPTIONS == 1, "with the pid and options as given")
+    let _ = wait(0 - 5, 0)
+    check(LAST_WAIT_WHO == 0 - 5, "a group")
+    WAIT_ERRNO = 10
+    check(fails(wait(0 - 1, 0), Errno.ECHILD), "ECHILD is the server's")
+    check(fails(wait(0 - 1, 0x10), Errno.EINVAL), "an option nobody takes is EINVAL")
+    check(fails(wait(0 - 1, 1 | 0x4000_0000 | 8), Errno.ECHILD), "the options the server ignores are passed")
+    WAIT_ERRNO = 0
+    check(kill_pid(0 - 1, 9) == 0, "a kill")
+    check(LAST_KILL_PID == 0 - 1 && LAST_KILL_SIGNAL == 9, "sends the pid and the signal")
+    check(fails(kill(7, 65), Errno.EINVAL) && fails(kill(7, 0 - 1), Errno.EINVAL), "a signal outside 0 to 64 is EINVAL")
+    WAIT_ERRNO = 3
+    check(fails(kill(7, 9), Errno.ESRCH), "ESRCH is the server's")
+}
+
+func kill_pid(pid: Int, signal: Int) -> Int {
+    match kill(pid, signal) {
+        case Ok(_) -> 0,
+        case Err(_) -> 1,
+    }
+}
+
+
+// =============================================================================
+// The rules the first cases above leave to these
+// =============================================================================
+
+unsafe static var ENTRY: [UInt8; 8192] = [0; 8192]
+unsafe static var SCRATCH: [UInt8; 512] = [0; 512]
+unsafe static var PTRS_A: [UInt; 64] = [0; 64]
+unsafe static var PTRS_E: [UInt; 16] = [0; 16]
+unsafe static var ATTR: [UInt8; 32] = [0; 32]
+unsafe static var OPS: [UInt8; 256] = [0; 256]
+
+func base_of(p: UnsafePointer<UInt8>) unsafe -> UInt {
+    p as UInt
+}
+
+func scratch_at() unsafe -> UInt {
+    base_of((&var SCRATCH[0]) as UnsafePointer<UInt8>)
+}
+
+func attr_at() unsafe -> UInt {
+    base_of((&var ATTR[0]) as UnsafePointer<UInt8>)
+}
+
+func ops_at() unsafe -> UInt {
+    base_of((&var OPS[0]) as UnsafePointer<UInt8>)
+}
+
+func ptrs_a() unsafe -> Int {
+    Int.from(truncating: ((&var PTRS_A[0]) as UnsafePointer<UInt>) as UInt)
+}
+
+func ptrs_e() unsafe -> Int {
+    Int.from(truncating: ((&var PTRS_E[0]) as UnsafePointer<UInt>) as UInt)
+}
+
+/// Store the low `width` bytes of `value` at `at` of the memory at `base`,
+/// little-endian.
+func put_le(base: UInt, at: Int, width: Int, value: UInt64) unsafe {
+    let q = base as UnsafePointer<UInt8>
+    var i = 0
+    while i < width {
+        q[at + i] = UInt8.from(truncating: value >> ((i * 8) as UInt64))
+        i = i + 1
+    }
+}
+
+/// The attribute record `posix_spawn` hands the front end.
+func set_attr(flags: UInt64, pgrp: Int, sigdefault: UInt64, sigmask: UInt64, search: Int,
+              nops: Int) {
+    put_le(attr_at(), 0, 4, flags)
+    put_le(attr_at(), 4, 4, UInt64.from(truncating: pgrp))
+    put_le(attr_at(), 8, 8, sigdefault)
+    put_le(attr_at(), 16, 8, sigmask)
+    put_le(attr_at(), 24, 4, UInt64.from(truncating: search))
+    put_le(attr_at(), 28, 4, UInt64.from(truncating: nops))
+}
+
+/// File action `i` of the array.
+func set_op(i: Int, op: UInt64, fd: Int, srcfd: Int, oflag: UInt64, mode: UInt64, path: UInt) {
+    put_le(ops_at(), i * 32, 4, op)
+    put_le(ops_at(), i * 32 + 4, 4, UInt64.from(truncating: fd))
+    put_le(ops_at(), i * 32 + 8, 4, UInt64.from(truncating: srcfd))
+    put_le(ops_at(), i * 32 + 12, 4, oflag)
+    put_le(ops_at(), i * 32 + 16, 4, mode)
+    put_le(ops_at(), i * 32 + 24, 8, path as UInt64)
+}
+
+/// The arrays of a call with argv `p a` and envp `X=1`.
+func plain_arrays() unsafe {
+    PTRS_A[0] = str("p").addr
+    PTRS_A[1] = str("a").addr
+    PTRS_A[2] = 0
+    PTRS_E[0] = str("X=1").addr
+    PTRS_E[1] = 0
+}
+
+/// `__sos_posix_spawn` of `/bin/prog` with the arrays and attributes set.
+func front_spawn(name: Path, pathenv: Path) -> Int {
+    sos_posix_spawn(Int.from(truncating: name.addr), Int.from(truncating: pathenv.addr),
+                    Int.from(truncating: ops_at()), Int.from(truncating: attr_at()), ptrs_a(),
+                    ptrs_e())
+}
+
+/// An absolute entry of `len` bytes, made of names of 99 bytes, and `tail`,
+/// in the entry buffer.
+func entry_path(len: Int, tail: String) unsafe -> Path {
+    var i = 0
+    while i < len {
+        ENTRY[i] = if i % 100 == 0 { 0x2F } else { 0x61 }
+        i = i + 1
+    }
+    var k = 0
+    while k < tail.len() {
+        ENTRY[len + k] = tail.byte_at(k)
+        k = k + 1
+    }
+    ENTRY[len + k] = 0
+    Path(addr: ((&var ENTRY[0]) as UnsafePointer<UInt8>) as UInt, len: len + k)
+}
+
+/// A directory fd's absolute path of `len` bytes.
+func dir_path(len: Int) -> String {
+    var b = StringBuilder()
+    try! b.append("/")
+    var i = 1
+    while i < len {
+        try! b.append(Byte(0x61))
+        i = i + 1
+    }
+    b.build()
+}
+
+/// A process whose record has `count` directory fds, numbered from 3, of
+/// `len` bytes of path each but the last, which has `last`, and the directory
+/// `/`.
+func start_dirs(count: Int, len: Int, last: Int) {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("p")
+    var n = 0
+    while n < count {
+        let at = if n == count - 1 { last } else { len }
+        try! b.fd_flags(3 + n, FdKind.Directory, dir_path(at), 0)
+        n = n + 1
+    }
+    let block = try! b.finish()
+    start_with(0, &block)
+}
+
+/// The bytes the block carries for fd records and the rest, `SPAWN_META_MAX`
+/// at most: a spawn of one byte over is refused before anything is asked, and
+/// one at it is sent.
+func meta_bound() unsafe {
+    // 16 + the directory and its NUL (2) + 13 and the path for each fd.
+    start_dirs(16, 4094, 3900)
+    STRINGS_AT = 0
+    check(ok_pid(plain_spawn(&no_actions(), &SpawnAttrs.none())) == 42,
+          "a block of SPAWN_META_MAX beside its strings is sent")
+    start_dirs(16, 4094, 3901)
+    STRINGS_AT = 0
+    check(fails(plain_spawn(&no_actions(), &SpawnAttrs.none()), Errno.ENOMEM),
+          "one byte over is ENOMEM")
+    check(NS_CALLS == 0 && P_COUNT == 0, "before anything is asked")
+}
+
+/// A working directory the record never gave is the root, in the block too.
+func empty_cwd() unsafe {
+    var b = try! BlockBuilder(cwd: "")
+    try! b.arg("p")
+    let block = try! b.finish()
+    start_with(0, &block)
+    STRINGS_AT = 0
+    check(ok_pid(plain_spawn(&no_actions(), &SpawnAttrs.none())) == 42, "a spawn from no directory")
+    let view = block_view()
+    check(B_LENGTH == GOT && view.cwd().len == 1 && text_at(view.cwd().offset, 1, "/"),
+          "the block's directory is the root")
+    check(OPENS == 1 && open_is(0, "/bin/prog"), "and a path is taken from it")
+}
+
+/// The environment's half of `ARG_MAX`, exactly.
+func env_bound() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    var argv = Vector<Path>()
+    try! argv.push(str("p"))
+    var envp = Vector<Path>()
+    try! envp.push(big(131_038, 0x65))
+    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
+                      &envp), Errno.E2BIG), "an environment one byte over ARG_MAX is E2BIG")
+    check(NS_CALLS == 0 && P_COUNT == 0, "before anything is asked")
+    envp = Vector<Path>()
+    try! envp.push(big(131_037, 0x65))
+    check(ok_pid(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
+                       &envp)) == 42, "one at ARG_MAX is sent")
+}
+
+/// A close of an fd outside the table is nothing, and a dup2 or an open to
+/// one is `EBADF`.
+func fd_bounds() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    var close = no_actions()
+    try! close.push(SpawnAction.Close(0 - 1))
+    try! close.push(SpawnAction.Close(128))
+    try! close.push(SpawnAction.Close(100_000))
+    check(ok_pid(plain_spawn(&close, &SpawnAttrs.none())) == 42, "a close outside the table is ignored")
+    forget()
+    var low = no_actions()
+    try! low.push(SpawnAction.Dup2(4, 0 - 1))
+    check(fails(plain_spawn(&low, &SpawnAttrs.none()), Errno.EBADF), "a dup2 to a negative number is EBADF")
+    var open = no_actions()
+    try! open.push(SpawnAction.Open(0 - 1, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    check(fails(plain_spawn(&open, &SpawnAttrs.none()), Errno.EBADF), "an open at a negative number is EBADF")
+    check(OPENS == 0, "and opens nothing")
+}
+
+/// A description the plan drops is released when it is dropped, not at the
+/// call's end.
+func drops_release_at_once() unsafe {
+    // A close.
+    start_process(0)
+    STRINGS_AT = 0
+    var a = no_actions()
+    try! a.push(SpawnAction.Open(7, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    try! a.push(SpawnAction.Close(7))
+    check(ok_pid(plain_spawn(&a, &SpawnAttrs.none())) == 42, "an open and a close of it")
+    check(RELEASE_AT[0] == 1, "the close releases the description at once")
+    // A dup2 over it.
+    start_process(0)
+    STRINGS_AT = 0
+    var b = no_actions()
+    try! b.push(SpawnAction.Open(7, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    try! b.push(SpawnAction.Dup2(4, 7))
+    check(ok_pid(plain_spawn(&b, &SpawnAttrs.none())) == 42, "an open and a dup2 over it")
+    check(RELEASE_AT[0] == 1, "the dup2 releases what it replaces at once")
+    // An open over it.
+    start_process(0)
+    STRINGS_AT = 0
+    var c = no_actions()
+    try! c.push(SpawnAction.Open(7, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    try! c.push(SpawnAction.Open(7, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    check(ok_pid(plain_spawn(&c, &SpawnAttrs.none())) == 42, "two opens at one number")
+    check(RELEASE_AT[0] == 2, "the second releases the first at once")
+    // What the process holds is not released by any of them.
+    start_process(0)
+    STRINGS_AT = 0
+    var d = no_actions()
+    try! d.push(SpawnAction.Close(4))
+    try! d.push(SpawnAction.Dup2(3, 5))
+    try! d.push(SpawnAction.Open(3, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0)))
+    check(ok_pid(plain_spawn(&d, &SpawnAttrs.none())) == 42, "a close, a dup2 and an open over its own")
+    check(RELEASED[3] + RELEASED[4] + RELEASED[5] == 0, "release none of the process's connections")
+}
+
+/// A close-on-exec open keeps the flag only at the lowest free fd, as the
+/// child's `open` and `dup2` would.
+func cloexec_opens() unsafe {
+    var flags = OpenFlags.of(Access.ReadOnly)
+    flags.cloexec = true
+    start_process(0)
+    STRINGS_AT = 0
+    var low = no_actions()
+    try! low.push(SpawnAction.Open(0, str("/data/f"), flags, Mode(bits: 0)))
+    check(ok_pid(plain_spawn(&low, &SpawnAttrs.none())) == 42, "an open at the lowest free fd")
+    check(block_view().fd_count == 3, "keeps close-on-exec, so the child has none there")
+    start_process(0)
+    STRINGS_AT = 0
+    var high = no_actions()
+    try! high.push(SpawnAction.Open(7, str("/data/f"), flags, Mode(bits: 0)))
+    check(ok_pid(plain_spawn(&high, &SpawnAttrs.none())) == 42, "an open at another fd")
+    let view = block_view()
+    check(view.fd_count == 4 && view.fd(&BLOCK[0..GOT], 3).number == 7, "clears it, so the child has it")
+}
+
+/// The search's edges: the name, the entries and the candidate's length.
+func search_edges() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    var argv = Vector<Path>()
+    try! argv.push(str("prog"))
+    let envp = strings()
+    let actions = no_actions()
+    let none = SpawnAttrs.none()
+    // Without the search flag a name is taken as it is, whatever the PATH.
+    check(ok_pid(spawn(str("prog"), false, str("/c"), &actions, &none, &argv, &envp)) == 42,
+          "a plain spawn of a name")
+    check(OPENS == 1 && open_is(0, "/d/prog"), "is opened from the directory, not searched")
+    // The empty name asks nothing.
+    forget()
+    check(fails(spawn(str(""), true, str("/a"), &actions, &none, &argv, &envp), Errno.ENOENT),
+          "the empty name is ENOENT")
+    check(OPENS == 0, "and opens nothing")
+    // NAME_MAX exactly.
+    forget()
+    check(fails(spawn(big(255, 0x62), true, str("/a"), &actions, &none, &argv, &envp), Errno.ENOENT),
+          "a name of NAME_MAX bytes is searched")
+    check(OPENS == 1, "and tried")
+    forget()
+    check(fails(spawn(big(256, 0x62), true, str("/a"), &actions, &none, &argv, &envp),
+                Errno.ENAMETOOLONG), "one byte more is ENAMETOOLONG")
+    check(OPENS == 0, "before any entry")
+    // A trailing empty entry is the directory.
+    forget()
+    check(ok_pid(spawn(str("prog"), true, str("/a:"), &actions, &none, &argv, &envp)) == 42,
+          "a PATH that ends in a colon")
+    check(OPENS == 2 && open_is(0, "/a/prog") && open_is(1, "/d/prog"), "ends with the directory")
+    forget()
+    check(ok_pid(spawn(str("prog"), true, str(""), &actions, &none, &argv, &envp)) == 42,
+          "an empty PATH")
+    check(OPENS == 1 && open_is(0, "/d/prog"), "is the directory alone")
+    // The answer when the only entry is a file, and when every entry is
+    // skipped.
+    forget()
+    check(fails(spawn(str("prog"), true, str("/data/f"), &actions, &none, &argv, &envp), Errno.ENOTDIR),
+          "a PATH of one entry that is a file answers ENOTDIR")
+    // A name with a slash is not searched, whatever the flag.
+    forget()
+    check(ok_pid(spawn(str("/bin/prog"), true, str("/a:/c"), &actions, &none, &argv, &envp)) == 42,
+          "a searched name with a slash")
+    check(OPENS == 1 && open_is(0, "/bin/prog"), "is opened as it is")
+    // A file in the PATH is passed over, and is the answer only if it is the
+    // last error.
+    forget()
+    check(ok_pid(spawn(str("prog"), true, str("/data/f:/c"), &actions, &none, &argv, &envp)) == 42,
+          "a PATH entry that is a file is passed over")
+    check(OPENS == 2 && open_is(1, "/c/prog"), "to the next entry")
+    forget()
+    check(fails(spawn(str("prog"), true, str("/nope:/data/f"), &actions, &none, &argv, &envp),
+                Errno.ENOTDIR), "the last error, ENOTDIR, is the answer")
+    // The candidate's length: PATH_MAX - 1 is tried, PATH_MAX is not.
+    forget()
+    check(ok_pid(spawn(str("prog"), true, entry_path(4090, ":/c"), &actions, &none, &argv, &envp)) == 42,
+          "an entry that makes a candidate of PATH_MAX - 1 bytes")
+    check(OPENS == 2 && OPEN_LEN[0] == 4095, "is tried")
+    forget()
+    check(ok_pid(spawn(str("prog"), true, entry_path(4091, ":/c"), &actions, &none, &argv, &envp)) == 42,
+          "one that makes it PATH_MAX")
+    check(OPENS == 1 && open_is(0, "/c/prog"), "is skipped, and the search goes on")
+    forget()
+    check(fails(spawn(str("prog"), true, entry_path(4091, ""), &actions, &none, &argv, &envp), Errno.ENOENT),
+          "a PATH whose every entry is skipped is ENOENT")
+    check(OPENS == 0, "having opened nothing")
+}
+
+/// A signal that arrives while the core makes a call runs its handler before
+/// the operation returns.
+func count_writer(_handler: UInt, _flags: UInt, before: UInt64, _info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    HANDLED = HANDLED + 1
+    before
+}
+
+func finish_runs_handlers() unsafe {
+    let writer: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = count_writer
+    start_process(0)
+    STRINGS_AT = 0
+    let caught = SigAction(kind: SigKind.Caught, handler: 1, flags: SigFlags(bits: 0), mask: SigSet.empty(),
+                           writer: writer.address())
+    let _ = sigaction(10, caught)
+    P_ARRIVE_OP = ProcOp.SpawnGo as Int
+    P_ARRIVE_SIGNAL = 10
+    check(ok_pid(plain_spawn(&no_actions(), &SpawnAttrs.none())) == 42, "a spawn a signal arrives in")
+    check(HANDLED == 1, "runs the handler before it returns")
+    HANDLED = 0
+    HANDLED = 0
+    var argv = Vector<Path>()
+    try! argv.push(str("p"))
+    check(fails(exec(str("/bin/prog"), &argv, &strings()), Errno.EIO) && HANDLED == 1, "and an exec")
+    HANDLED = 0
+    P_ARRIVE_OP = ProcOp.Wait as Int
+    check(not fails(wait(0 - 1, 0), Errno.EIO) && HANDLED == 1, "and so does a wait")
+    HANDLED = 0
+    P_ARRIVE_OP = ProcOp.Kill as Int
+    check(kill_pid(7, 0) == 0 && HANDLED == 1, "and a kill")
+    P_ARRIVE_OP = 0 - 1
+}
+
+/// The ends of the process server's answers: a call that fails leaves no old
+/// reply to be read, every errno it has maps to the core's, and a failed
+/// spawn leaves nothing for the next call.
+func proc_answers() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    match wait(0 - 1, 0) {
+        case Ok(w) -> check(w.pid == 42, "a wait answers pid 42"),
+        case Err(_) -> check(false, "a wait"),
+    }
+    PROC_STATUS = 2
+    check(fails(wait(0 - 1, 0), Errno.EIO), "a call that fails is EIO, not the last reply")
+    check(fails(Result<Void, Errno>.Err(Errno.EIO), Errno.EIO) && kill_pid(7, 9) == 1, "for a kill too")
+    PROC_STATUS = 1
+    check(fails(wait(0 - 1, 0), Errno.EIO), "a server that is gone is EIO")
+    PROC_STATUS = 0
+    // Each errno of the server, as the core's.
+    WAIT_ERRNO = 2
+    check(fails(wait(0 - 1, 0), Errno.ENOENT), "ENOENT")
+    WAIT_ERRNO = 4
+    check(fails(wait(0 - 1, 0), Errno.EINTR), "EINTR")
+    WAIT_ERRNO = 5
+    check(fails(wait(0 - 1, 0), Errno.EIO), "EIO")
+    WAIT_ERRNO = 7
+    check(fails(wait(0 - 1, 0), Errno.E2BIG), "E2BIG")
+    WAIT_ERRNO = 9
+    check(fails(wait(0 - 1, 0), Errno.EBADF), "EBADF")
+    WAIT_ERRNO = 22
+    check(fails(wait(0 - 1, 0), Errno.EINVAL), "EINVAL")
+    WAIT_ERRNO = 13
+    check(fails(wait(0 - 1, 0), Errno.EACCES), "EACCES")
+    WAIT_ERRNO = 0
+    check(kill_pid(7, 64) == 0 && kill_pid(7, 0) == 0, "signals 0 and 64 are sent")
+    // A spawn the server refuses leaves the record carrying the begin; a wait
+    // and a kill after it carry nothing.
+    start_process(0)
+    STRINGS_AT = 0
+    BEGIN_ERRNO = 12
+    check(fails(plain_spawn(&no_actions(), &SpawnAttrs.none()), Errno.ENOMEM), "a SpawnBegin the server refuses")
+    match wait(0 - 1, 0) {
+        case Ok(w) -> check(w.pid == 42, "is followed by a wait with nothing stale"),
+        case Err(_) -> check(false, "a wait after it"),
+    }
+    BEGIN_ERRNO = 12
+    start_process(0)
+    BEGIN_ERRNO = 12
+    STRINGS_AT = 0
+    check(fails(plain_spawn(&no_actions(), &SpawnAttrs.none()), Errno.ENOMEM), "and again")
+    check(kill_pid(7, 9) == 0, "with a kill after it")
+}
+
+/// Signals 1 and 64 are in the set a child keeps ignored.
+func ignored_edges() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    let ignore = SigAction(kind: SigKind.Ignore, handler: 0, flags: SigFlags(bits: 0), mask: SigSet.empty(),
+                           writer: 0)
+    let _ = sigaction(1, ignore)
+    let _ = sigaction(64, ignore)
+    check(ok_pid(plain_spawn(&no_actions(), &SpawnAttrs.none())) == 42, "a spawn")
+    check(B_IGNORED == (1 | (1 << 63)), "signals 1 and 64 stay ignored")
+}
+
+/// `wait4` and `execve` through the decoder, with what they write and how
+/// they read their arguments.
+func sys(call: LinuxSyscall, a: Int, b: Int, c: Int, d: Int) -> Int {
+    sos_syscall(call as Int, a, b, c, d, 0, 0)
+}
+
+func fill_scratch() unsafe {
+    var i = 0
+    while i < 512 {
+        SCRATCH[i] = 0xAA
+        i = i + 1
+    }
+}
+
+func decoder_wait_and_exec() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    let st = Int.from(truncating: scratch_at())
+    let ru = st + 8
+    fill_scratch()
+    check(sys(LinuxSyscall.Wait4, 0xFFFF_FFFF, st, 0, ru) == 42, "wait4 answers the child's pid")
+    check(LAST_WAIT_WHO == 0 - 1, "its pid argument is a C int")
+    check(SCRATCH[0] == 0x00 && SCRATCH[1] == 0x07 && SCRATCH[2] == 0 && SCRATCH[3] == 0 &&
+              SCRATCH[4] == 0xAA, "it writes the status word, four bytes")
+    var zeros = true
+    var i = 0
+    while i < 144 {
+        if SCRATCH[8 + i] != 0 {
+            zeros = false
+        }
+        i = i + 1
+    }
+    check(zeros && SCRATCH[8 + 144] == 0xAA, "and zeroes the 144 bytes of the usage")
+    check(sys(LinuxSyscall.Wait4, 5, 0, 0, 0) == 42 && LAST_WAIT_WHO == 5, "a pid is passed")
+    check(sys(LinuxSyscall.Wait4, 0 - 5, 0, 0, 0) == 42 && LAST_WAIT_WHO == 0 - 5, "and a group")
+    check(sys(LinuxSyscall.Wait4, 0x1_0000_0005, 0, 0, 0) == 42 && LAST_WAIT_WHO == 5,
+          "only its low 32 bits")
+    fill_scratch()
+    WAIT_NONE = true
+    check(sys(LinuxSyscall.Wait4, 0 - 1, st, 1, 0) == 0, "WNOHANG finds none ended")
+    check(SCRATCH[0] == 0xAA && SCRATCH[1] == 0xAA && SCRATCH[2] == 0xAA && SCRATCH[3] == 0xAA,
+          "and writes no status")
+    WAIT_NONE = false
+
+    // execve: the arrays are argv then envp, and an answer is a refusal.
+    PTRS_A[0] = str("p").addr
+    PTRS_A[1] = 0
+    PTRS_E[0] = str("X=1").addr
+    PTRS_E[1] = str("Y=2").addr
+    PTRS_E[2] = 0
+    let prog = Int.from(truncating: str("/bin/prog").addr)
+    check(sys(LinuxSyscall.Execve, prog, ptrs_a(), ptrs_e(), 0) == 0 - 5, "execve a server answered Ok to is EIO")
+    let view = block_view()
+    check(view.argc == 1 && view.envc == 2, "its first array is argv, its second envp")
+    let e1 = view.env(&BLOCK[0..GOT], 1)
+    check(text_at(e1.offset, e1.len, "Y=2"), "each string whole")
+    forget()
+    GO_ERRNO = 11
+    check(sys(LinuxSyscall.Execve, prog, ptrs_a(), ptrs_e(), 0) == 0 - 11, "and the server's refusal is its errno")
+}
+
+/// `__sos_posix_spawn`: the attributes, the actions, the PATH.
+func front_end() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    plain_arrays()
+    set_attr(0, 0, 0, 0, 0, 0)
+    let prog = str("/bin/prog")
+    // A PATH longer than a path is not read by a spawn that does not search.
+    check(front_spawn(prog, big(5000, 0x78)) == 42, "a spawn that does not search ignores a long PATH")
+    forget()
+    check(front_spawn(prog, Path(addr: 0, len: 0)) == 42, "and one given no PATH at all")
+    let view = block_view()
+    check(view.argc == 2 && view.envc == 1, "argv and envp are read as arrays")
+    let a1 = view.arg(&BLOCK[0..GOT], 1)
+    check(text_at(a1.offset, a1.len, "a"), "string by string")
+    // One that searches finds its program past an entry that is too long.
+    forget()
+    set_attr(0, 0, 0, 0, 1, 0)
+    check(front_spawn(str("prog"), entry_path(5000, ":/c")) == 42, "a search along a PATH of more than PATH_MAX bytes")
+    check(OPENS == 1 && open_is(0, "/c/prog"), "finds its program")
+    forget()
+    check(front_spawn(str("prog"), big(131_072, 0x78)) == 0 - 2, "a PATH of ARG_MAX bytes is read")
+    forget()
+    check(front_spawn(str("prog"), big(131_073, 0x78)) == 0 - 7, "one of more is E2BIG")
+
+    // The attributes, one flag at a time.
+    start_process(0)
+    STRINGS_AT = 0
+    plain_arrays()
+    let ignore = SigAction(kind: SigKind.Ignore, handler: 0, flags: SigFlags(bits: 0), mask: SigSet.empty(),
+                           writer: 0)
+    let _ = sigaction(10, ignore)
+    set_attr(2, 9, 1 << 9, 0x30, 0, 0)
+    check(front_spawn(prog, prog) == 42, "SETPGROUP")
+    check(B_FLAGS == FLAG_SETPGROUP && B_PGROUP == 9, "joins the group")
+    check(B_BLOCKED == 0 && B_IGNORED == (1 << 9), "and nothing else, the other fields unread")
+    forget()
+    set_attr(2, 0, 0, 0, 0, 0)
+    check(front_spawn(prog, prog) == 42 && B_FLAGS == FLAG_SETPGROUP && B_PGROUP == 0, "SETPGROUP of 0")
+    forget()
+    set_attr(128, 9, 0, 0, 0, 0)
+    check(front_spawn(prog, prog) == 42 && B_FLAGS == FLAG_SETSID && B_PGROUP == 0, "SETSID, whose group field is not read")
+    forget()
+    set_attr(8, 0, 1 << 9, 0x30, 0, 0)
+    check(front_spawn(prog, prog) == 42 && B_FLAGS == 0, "SETSIGMASK")
+    check(B_BLOCKED == 0x30 && B_IGNORED == (1 << 9), "takes the mask and not the default set")
+    forget()
+    set_attr(4, 0, 1 << 9, 0x30, 0, 0)
+    check(front_spawn(prog, prog) == 42 && B_FLAGS == 0, "SETSIGDEF")
+    check(B_BLOCKED == 0 && B_IGNORED == 0, "takes the default set and not the mask")
+    forget()
+    set_attr(256, 0, 0, 0, 0, 0)
+    check(front_spawn(prog, prog) == 42 && B_FLAGS == FLAG_NOSPAWN, "NOSPAWN_NP")
+    forget()
+    set_attr(1 | 16 | 32 | 64, 5, 0, 0, 0, 0)
+    check(front_spawn(prog, prog) == 42 && B_FLAGS == 0 && B_PGROUP == 0 && B_BLOCKED == 0,
+          "the flags that hold trivially do nothing")
+
+    // The file actions, in the order they were added.
+    start_process(0)
+    STRINGS_AT = 0
+    plain_arrays()
+    set_attr(0, 0, 0, 0, 0, 5)
+    set_op(0, 1, 5, 0, 0, 0, 0)
+    set_op(1, 2, 9, 4, 0, 0, 0)
+    set_op(2, 3, 7, 0, 0x41, 0o666, str("/data/f").addr)
+    set_op(3, 4, 0, 0, 0, 0, str("/d/sub").addr)
+    set_op(4, 5, 3, 0, 0, 0, 0)
+    check(front_spawn(prog, prog) == 42, "five file actions")
+    check(OPENS == 2 && open_is(0, "/data/f") && OPEN_FLAGS[0] == 0x41 && OPEN_MODE[0] == 0o644,
+          "an open is its path, its flags and its mode less the umask")
+    let v2 = block_view()
+    check(v2.fd_count == 4, "fds 3, 4, 7 and 9: fd 5 is closed")
+    check(v2.fd(&BLOCK[0..GOT], 2).number == 7 && v2.fd(&BLOCK[0..GOT], 3).number == 9, "the dup2's fd is its target")
+    check(FD_CONN[3] == 4, "and its source is the connection")
+    check(text_at(v2.cwd().offset, v2.cwd().len, "/d"), "the fchdir to fd 3's directory is the last")
+    // The refusals.
+    forget()
+    set_attr(0, 0, 0, 0, 0, 1)
+    set_op(0, 9, 0, 0, 0, 0, 0)
+    check(front_spawn(prog, prog) == 0 - 22, "an action nobody defined is EINVAL")
+    set_op(0, 3, 7, 0, 0x1000_0000, 0, str("/data/f").addr)
+    check(front_spawn(prog, prog) == 0 - 22, "an open of a flag nothing honours is EINVAL")
+    set_op(0, 3, 7, 0, 3, 0, str("/data/f").addr)
+    check(front_spawn(prog, prog) == 0 - 22, "and one of access mode 3")
+    set_attr(0, 0, 0, 0, 0, 0 - 1)
+    check(front_spawn(prog, prog) == 0 - 22, "a count of actions below 0")
+    set_attr(0, 0, 0, 0, 0, 1)
+    set_op(0, 3, 7, 0, 0, 0, str("/nope").addr)
+    check(front_spawn(prog, prog) == 0 - 2, "a failed open is its errno, negated")
+}
+
+/// `cstrings` over real arrays.
+func cs_count(at: Int, limit: Int) -> Int {
+    match cstrings(at, limit) {
+        case Ok(v) -> v.len(),
+        case Err(e) -> 0 - 1000 - (e as Int),
+    }
+}
+
+func string_arrays() unsafe {
+    STRINGS_AT = 0
+    PTRS_A[0] = str("ab").addr
+    PTRS_A[1] = str("c").addr
+    PTRS_A[2] = 0
+    check(cs_count(ptrs_a(), 29) == 2, "an array of two strings at its cost")
+    check(cs_count(ptrs_a(), 28) == 0 - 1000 - (Errno.E2BIG as Int), "is E2BIG one byte under")
+    match cstrings(ptrs_a(), 100) {
+        case Ok(v) -> check(v[0].len == 2 && v[1].len == 1 && v.len() == 2, "each string is its length"),
+        case Err(_) -> check(false, "cstrings"),
+    }
+    check(cs_count(0, 10) == 0, "no array at all is none")
+    let empty = str("").addr
+    var i = 0
+    while i < 40 {
+        PTRS_A[i] = empty
+        i = i + 1
+    }
+    PTRS_A[40] = 0
+    check(cs_count(ptrs_a(), 100) == 0 - 1000 - (Errno.E2BIG as Int), "an array with more pointers than the limit holds is E2BIG")
+    check(cs_count(ptrs_a(), 1000) == 40, "and is whole under a larger one")
+}
+
+func main() {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, post: fake_post,
+                 resolve: fake_resolve, drop_claim: fake_drop, poll: fake_poll, now: fake_now,
+                 pool_total: fake_pool, chunk_new: fake_chunk_new, chunk_free: fake_chunk_free,
+                 close: fake_close))
+    no_spawn_right()
+    the_request()
+    the_bound()
+    the_plan()
+    the_search()
+    the_state()
+    the_exec()
+    the_answers()
+    wait_and_kill()
+    meta_bound()
+    empty_cwd()
+    env_bound()
+    fd_bounds()
+    drops_release_at_once()
+    cloexec_opens()
+    search_edges()
+    finish_runs_handlers()
+    proc_answers()
+    ignored_edges()
+    decoder_wait_and_exec()
+    front_end()
+    string_arrays()
+}

@@ -1,0 +1,100 @@
+//! The core's calls to the process server (`procd`), on the process's own
+//! connection, and `wait` and `kill` over them.
+//!
+//! A request is one plain call: the body `procproto` encodes, answered by one
+//! reply. `Wait` is held by the server until a child has ended, so the call
+//! returns when it does. A spawn's requests carry handles and areas
+//! (`spawn`); the kernel side makes them from `IoCall.carry`.
+
+import procproto.{Errno as ProcErrno, ProcBody, ProcRequest, Reply, SIGNAL_MAX, WAIT_IGNORED,
+                  WNOHANG}
+import sosposix.core.errno.{Errno}
+import sosposix.core.io.{CALL, CALL_ABSENT, CALL_OK, PROC, call_at, clear_lends}
+import sosposix.core.ops.{finish}
+import sosposix.core.port.{port}
+
+/// The core's error for the errno a reply of the process server carries.
+public func errno_of_proc(errno: ProcErrno) -> Errno {
+    match errno {
+        case Ok -> Errno.EIO,
+        case EPERM -> Errno.EPERM,
+        case ENOENT -> Errno.ENOENT,
+        case ESRCH -> Errno.ESRCH,
+        case EINTR -> Errno.EINTR,
+        case EIO -> Errno.EIO,
+        case E2BIG -> Errno.E2BIG,
+        case ENOEXEC -> Errno.ENOEXEC,
+        case EBADF -> Errno.EBADF,
+        case ECHILD -> Errno.ECHILD,
+        case EAGAIN -> Errno.EAGAIN,
+        case ENOMEM -> Errno.ENOMEM,
+        case EACCES -> Errno.EACCES,
+        case EINVAL -> Errno.EINVAL,
+    }
+}
+
+/// Make the request `req` on the process server's connection with the lends
+/// and carries the call record already holds, and answer its reply. A process
+/// given no connection to the server answers `ENOSYS`; a server that is gone
+/// or a call that fails is `EIO`; a refusal is the server's own errno.
+public(package) func proc_call(req: &ProcRequest) unsafe -> Result<Reply, Errno> {
+    var body = ProcBody.empty()
+    let n = req.encode(&var body)
+    CALL.body = body.bytes
+    CALL.body_len = n
+    let status = port().call(PROC, call_at())
+    if status == CALL_ABSENT {
+        return Errno.ENOSYS
+    }
+    if status != CALL_OK {
+        return Errno.EIO
+    }
+    let answer = ProcBody(bytes: CALL.reply)
+    let reply = try Reply.decode(req.op(), &answer, CALL.reply_len) catch {
+        return Errno.EIO
+    }
+    if reply.errno != ProcErrno.Ok {
+        return errno_of_proc(reply.errno)
+    }
+    return reply
+}
+
+/// What `wait` answers: the child's pid, 0 when `WNOHANG` found none ended,
+/// and its Linux status word.
+public struct Waited {
+    pid: Int,
+    status: UInt32,
+}
+
+/// Wait for a child to end. `who` is a pid, 0 for any child of the process's
+/// group, -1 for any child, or less than -1 for any child of the group it
+/// names; `options` is `WNOHANG` and the bits the server accepts and ignores.
+/// A process with no such child is `ECHILD`.
+public func wait(who: Int, options: UInt32) -> Result<Waited, Errno> {
+    finish(wait_checked(who, options))
+}
+
+func wait_checked(who: Int, options: UInt32) -> Result<Waited, Errno> {
+    if (options & ~(WNOHANG | WAIT_IGNORED)) != 0 {
+        return Errno.EINVAL
+    }
+    clear_lends()
+    let reply = try proc_call(&ProcRequest.Wait(who, options))
+    return Waited(pid: reply.id, status: reply.status)
+}
+
+/// Send `signal` to the process `pid`: a pid, 0 for the process's own group,
+/// -1 for every process but the caller, or less than -1 for the group it
+/// names. Signal 0 only asks whether there is one to send to.
+public func kill(pid: Int, signal: Int) -> Result<Void, Errno> {
+    finish(kill_checked(pid, signal))
+}
+
+func kill_checked(pid: Int, signal: Int) -> Result<Void, Errno> {
+    if signal < 0 || signal > SIGNAL_MAX {
+        return Errno.EINVAL
+    }
+    clear_lends()
+    let _ = try proc_call(&ProcRequest.Kill(pid, signal))
+    return
+}

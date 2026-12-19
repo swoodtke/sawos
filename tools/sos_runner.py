@@ -4744,6 +4744,162 @@ POSIX_BAD_POINTER_OUT = [
     'SOS posixrun: fd1: posixrun: /bin/files bad-stat-path status 11\n',
     'SOS posixrun: fd1: files: writing to a pipe with no reader\n',
     'SOS posixrun: fd1: posixrun: /bin/files bad-pipe-broken status 13\n',
+    'SOS posixrun: fd1: procs: spawning a path nothing maps\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs bad-spawn-path status 11\n',
+    'SOS posixrun: fd1: procs: spawning with an argument nothing maps\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs bad-spawn-argv status 11\n',
+    'SOS posixrun: fd1: procs: spawning with an environment string nothing maps\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs bad-spawn-envp status 11\n',
+    'SOS posixrun: fd1: procs: spawning with an argument vector nothing maps\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs bad-spawn-argv-vector status 11\n',
+]
+
+# The lines the `posix_spawn_*` cases print: the C program's, forwarded by the
+# driver, and the status word.
+POSIX_CORE_PROCS_OUT = [
+    'SOS posixrun: fd1: coreprocs: start\n',
+    "SOS posixrun: fd1: coreprocs: spawn answers the child's pid\n",
+    'SOS posixrun: fd1: coreprocs: wait answers the pid and the exit code as a status word\n',
+    'SOS posixrun: fd1: coreprocs: with no child left, wait is ECHILD\n',
+    'SOS posixrun: fd1: coreprocs: a wait option no server takes is EINVAL\n',
+    'SOS posixrun: fd1: coreprocs: the process has a pid\n',
+    'SOS posixrun: fd1: coreprocs: and a second wait for it finds none\n',
+    'SOS posixrun: fd1: child: a spawn is EPERM\n',
+    'SOS posixrun: fd1: child: a spawn along PATH is EPERM\n',
+    'SOS posixrun: fd1: child: a spawn with an addopen is EPERM\n',
+    'SOS posixrun: fd1: child: and the addopen created nothing\n',
+    'SOS posixrun: fd1: child: an exec is EPERM\n',
+    'SOS posixrun: fd1: coreprocs: a native caller sets no_spawn directly\n',
+    'SOS posixrun: fd1: child: the descriptor is open\n',
+    "SOS posixrun: fd1: coreprocs: Dup2 gives the child the pipe's end\n",
+    'SOS posixrun: fd1: child: the descriptor reads the file\n',
+    'SOS posixrun: fd1: coreprocs: Open puts a file at the number\n',
+    'SOS posixrun: fd1: coreprocs: Dup2 from an fd not open is EBADF\n',
+    'SOS posixrun: fd1: coreprocs: and a spawn that fails leaves no child\n',
+    'SOS posixrun: fd1: coreprocs: a child that blocks\n',
+    'SOS posixrun: fd1: coreprocs: WNOHANG finds it not ended\n',
+    'SOS posixrun: fd1: coreprocs: kill it\n',
+    'SOS posixrun: fd1: coreprocs: it ended killed by 9\n',
+    'SOS posixrun: fd1: coreprocs: a signal to no process is ESRCH\n',
+    'SOS posixrun: fd1: coreprocs: a signal past 64 is EINVAL\n',
+    'SOS posixrun: fd1: coreprocs: argv past ARG_MAX is E2BIG\n',
+    'SOS posixrun: fd1: coreprocs: a missing program is ENOENT\n',
+    'SOS posixrun: fd1: coreprocs: a search that finds nothing is ENOENT\n',
+    'SOS posixrun: fd1: coreprocs: an exec of a missing program is ENOENT\n',
+    'SOS posixrun: fd1: coreprocs: an exec of a file that is not executable is EACCES\n',
+    'SOS posixrun: fd1: coreprocs: and the process that exec failed in goes on\n',
+    'SOS posixrun: fd1: coreprocs: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/coreprocs status 14080\n',
+]
+POSIX_SPAWN_WAIT_OUT = [
+    "SOS posixrun: fd1: procs: a spawned child's exit code is its status word\n",
+    'SOS posixrun: fd1: procs: with no child left, wait is ECHILD\n',
+    'SOS posixrun: fd1: procs: the grandchild read /etc/motd\n',
+    "SOS posixrun: fd1: procs: a grandchild spawned through the child's namespace opens a file\n",
+    "SOS posixrun: fd1: procs: the child's parent is this process\n",
+    'SOS posixrun: fd1: procs: a pipe for a child that blocks\n',
+    'SOS posixrun: fd1: procs: spawn a child that blocks on its input\n',
+    'SOS posixrun: fd1: procs: WNOHANG finds the running child not ended\n',
+    'SOS posixrun: fd1: procs: kill it\n',
+    'SOS posixrun: fd1: procs: it ended by SIGKILL\n',
+    'SOS posixrun: fd1: procs: a signal to no process is ESRCH\n',
+    'SOS posixrun: fd1: procs: signal 0 to this process finds it\n',
+    'SOS posixrun: fd1: procs: posix_spawnp goes on past a missing entry and finds the name\n',
+    'SOS posixrun: fd1: procs: argv and envp reach the child\n',
+    'SOS posixrun: fd1: procs: every child was reaped\n',
+    'SOS posixrun: fd1: procs: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs wait status 14080\n',
+]
+POSIX_SPAWN_NOSPAWN_OUT = [
+    'SOS posixrun: fd1: procs: setflags admits POSIX_SPAWN_NOSPAWN_NP\n',
+    'SOS posixrun: fd1: procs: and still refuses a flag nothing defines\n',
+    'SOS posixrun: fd1: child: a spawn is EPERM\n',
+    'SOS posixrun: fd1: child: a spawn along PATH is EPERM\n',
+    'SOS posixrun: fd1: child: a spawn with an addopen is EPERM\n',
+    'SOS posixrun: fd1: child: and the addopen created nothing\n',
+    'SOS posixrun: fd1: child: an exec is EPERM\n',
+    'SOS posixrun: fd1: procs: a child without the right to spawn is refused every way it tries\n',
+    'SOS posixrun: fd1: procs: and this process, which has the right, still spawns\n',
+    'SOS posixrun: fd1: procs: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs nospawn status 14080\n',
+]
+POSIX_SPAWN_ACTIONS_OUT = [
+    'SOS posixrun: fd1: procs: an archive file and a directory to inherit\n',
+    'SOS posixrun: fd1: child: the descriptor is open\n',
+    'SOS posixrun: fd1: procs: an open descriptor is inherited and reads its file\n',
+    'SOS posixrun: fd1: child: the descriptor is closed\n',
+    'SOS posixrun: fd1: procs: a close-on-exec descriptor is not\n',
+    'SOS posixrun: fd1: child: the descriptor is open\n',
+    'SOS posixrun: fd1: procs: dup2 onto itself clears the flag and the child has it\n',
+    "SOS posixrun: fd1: procs: this process's own flag is as it was\n",
+    'SOS posixrun: fd1: child: the descriptor is closed\n',
+    'SOS posixrun: fd1: procs: addclose closes the fd, and a close of one not open is ignored\n',
+    'SOS posixrun: fd1: procs: and this process still reads its own\n',
+    'SOS posixrun: fd1: child: the descriptor reads the file\n',
+    'SOS posixrun: fd1: procs: adddup2 makes a number the child reads the file at\n',
+    "SOS posixrun: fd1: procs: and the child's read moved the shared offset\n",
+    'SOS posixrun: fd1: child: the descriptor reads the file\n',
+    'SOS posixrun: fd1: procs: addopen opens the file at the number\n',
+    'SOS posixrun: fd1: procs: and this process has none there\n',
+    'SOS posixrun: fd1: procs: addopen creates a file\n',
+    'SOS posixrun: fd1: procs: which is there\n',
+    "SOS posixrun: fd1: child: the directory is the plan's\n",
+    "SOS posixrun: fd1: procs: addchdir_np makes the child's directory\n",
+    'SOS posixrun: fd1: child: the descriptor reads the file\n',
+    "SOS posixrun: fd1: procs: an addopen after it is relative to the plan's directory\n",
+    "SOS posixrun: fd1: child: the directory is the plan's\n",
+    "SOS posixrun: fd1: procs: addfchdir_np makes the directory a descriptor holds the child's\n",
+    "SOS posixrun: fd1: procs: this process's directory is where it was\n",
+    'SOS posixrun: fd1: procs: a chdir to a file is ENOTDIR\n',
+    'SOS posixrun: fd1: procs: a chdir to a missing directory is ENOENT\n',
+    'SOS posixrun: fd1: procs: an fchdir to a file is ENOTDIR\n',
+    "SOS posixrun: fd1: procs: a relative PATH entry is taken from the plan's directory\n",
+    "SOS posixrun: fd1: procs: and from this process's, where it is not there\n",
+    "SOS posixrun: fd1: child: the directory is the plan's\n",
+    "SOS posixrun: fd1: procs: a plan's directory is not this process's own\n",
+    'SOS posixrun: fd1: procs: which is the one it had changed to\n',
+    'SOS posixrun: fd1: child: the descriptor is closed\n',
+    'SOS posixrun: fd1: procs: the actions run in the order they were added\n',
+    'SOS posixrun: fd1: procs: the signal attributes and the ones that hold trivially are accepted\n',
+    'SOS posixrun: fd1: procs: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs actions status 14080\n',
+]
+POSIX_SPAWN_FAIL_OUT = [
+    'SOS posixrun: fd1: procs: a missing program is ENOENT\n',
+    'SOS posixrun: fd1: procs: a path through a file is ENOTDIR\n',
+    'SOS posixrun: fd1: procs: a file with no execute bit is EACCES\n',
+    'SOS posixrun: fd1: procs: a directory is not an executable\n',
+    'SOS posixrun: fd1: procs: a search that meets a file it may not execute answers EACCES\n',
+    'SOS posixrun: fd1: procs: a search goes on past an entry that is a file, ENOTDIR\n',
+    'SOS posixrun: fd1: procs: a search that finds nothing is ENOENT\n',
+    'SOS posixrun: fd1: procs: a file that is not an image is ENOEXEC\n',
+    'SOS posixrun: fd1: procs: an empty executable is ENOEXEC\n',
+    'SOS posixrun: fd1: procs: a tmpfs file with no execute bit is EACCES\n',
+    'SOS posixrun: fd1: procs: dup2 from a descriptor not open is EBADF\n',
+    'SOS posixrun: fd1: procs: an addopen of a negative number is refused when it is added\n',
+    'SOS posixrun: fd1: procs: an addopen at a number past the table is EBADF\n',
+    'SOS posixrun: fd1: procs: an addopen of a missing file is ENOENT\n',
+    'SOS posixrun: fd1: procs: 300 failed spawns that opened a file each still fail as they should\n',
+    "SOS posixrun: fd1: procs: and this process's descriptors are as they were\n",
+    'SOS posixrun: fd1: procs: a failed spawn leaves no child to reap\n',
+    'SOS posixrun: fd1: procs: an argv at ARG_MAX is spawned and the child reads every byte\n',
+    'SOS posixrun: fd1: procs: one byte more is E2BIG\n',
+    'SOS posixrun: fd1: procs: a spawn refused for E2BIG opens and creates nothing\n',
+    'SOS posixrun: fd1: procs: an environment past the bound is E2BIG\n',
+    'SOS posixrun: fd1: procs: every child was reaped\n',
+    'SOS posixrun: fd1: procs: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs fail status 14080\n',
+]
+POSIX_SPAWN_FLAGS_OUT = [
+    'SOS posixrun: fd1: procs: descriptors of each access mode\n',
+    'SOS posixrun: fd1: child: a read-only descriptor is read-only\n',
+    'SOS posixrun: fd1: child: a write-only descriptor is write-only\n',
+    'SOS posixrun: fd1: child: a read-and-write descriptor keeps its flags\n',
+    'SOS posixrun: fd1: child: a read-only descriptor is read-only\n',
+    'SOS posixrun: fd1: child: a write-only descriptor is write-only\n',
+    'SOS posixrun: fd1: procs: an inherited descriptor answers F_GETFL with what this process opened\n',
+    'SOS posixrun: fd1: procs: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs flags status 14080\n',
 ]
 
 # The lines `posix_native_read` prints: the C program's, and its status word.
@@ -4760,7 +4916,11 @@ POSIX_NATIVE_READ_OUT = [
 # The lines `posix_ipc_costs` prints: what each operation cost the process, in
 # traps, and the status word: one trap for a call whatever the chain it reaches
 # (an `openat` of a mount point makes two calls), none for what the fd table
-# does alone.
+# does alone. A spawn is a trap for the image's open, its `Image` and the
+# description's release, one for each message of the request and one to make
+# the sibling of each handle it carries (the namespace, each fd): `SpawnBegin`,
+# a `SpawnArgs` for each piece of the block past the first, a `SpawnFds` for
+# each four fds, and `SpawnGo`.
 POSIX_IPC_COSTS_OUT = [
     'SOS posixrun: fd1: ipccosts: open of an archive file 1\n',
     'SOS posixrun: fd1: ipccosts: open of a file in tmpfs 1\n',
@@ -4786,6 +4946,11 @@ POSIX_IPC_COSTS_OUT = [
     'SOS posixrun: fd1: ipccosts: ioctl of a file, which answers ENOTTY 1\n',
     'SOS posixrun: fd1: ipccosts: poll of a file 0\n',
     'SOS posixrun: fd1: ipccosts: pipe2 1\n',
+    'SOS posixrun: fd1: ipccosts: spawn with fd 1 alone 8\n',
+    'SOS posixrun: fd1: ipccosts: wait for a child 1\n',
+    'SOS posixrun: fd1: ipccosts: spawn with five descriptors 13\n',
+    'SOS posixrun: fd1: ipccosts: spawn with a block of three pieces 10\n',
+    'SOS posixrun: fd1: ipccosts: kill 1\n',
     'SOS posixrun: fd1: ipccosts: done\n',
     'SOS posixrun: fd1: posixrun: /bin/ipccosts status 14080\n',
 ]
@@ -25810,6 +25975,76 @@ TEST_CASES = [
         "expect_absent": ["FAILED"],
         "expect_clean_exit": True,
     },
+    # The backend's processes on the real servers
+    # (`tests/images/posix_spawn_*_arm64.toml`): the C program of
+    # `posix/tests/procs`, which spawns itself through musl's `posix_spawn`,
+    # `posix_spawnp` and `waitpid` in the mode its image's input names.
+    #
+    # `posix_spawn_wait` spawns, waits, kills and reads the ids; a grandchild
+    # spawned through the child's namespace opens a file.
+    {
+        "name": "posix_spawn_wait",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_spawn_wait_arm64.toml"},
+        "expect_out": ["{banner}", *POSIX_SPAWN_WAIT_OUT],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    },
+    # A child spawned with `POSIX_SPAWN_NOSPAWN_NP` may not spawn or exec, and
+    # a spawn it is refused opens and creates nothing.
+    {
+        "name": "posix_spawn_nospawn",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_spawn_nospawn_arm64.toml"},
+        "expect_out": ["{banner}", *POSIX_SPAWN_NOSPAWN_OUT],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    },
+    # Every file action, the plan's directory and what a child inherits.
+    {
+        "name": "posix_spawn_actions",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_spawn_actions_arm64.toml"},
+        "expect_out": ["{banner}", *POSIX_SPAWN_ACTIONS_OUT],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    },
+    # Each answer a spawn has but success, a spawn that fails leaving the
+    # parent as it was, and the bound on argv and envp.
+    {
+        "name": "posix_spawn_fail",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_spawn_fail_arm64.toml"},
+        "expect_out": ["{banner}", *POSIX_SPAWN_FAIL_OUT],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    },
+    # An inherited descriptor answers `F_GETFL` with what the parent opened.
+    {
+        "name": "posix_spawn_flags",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_spawn_flags_arm64.toml"},
+        "expect_out": ["{banner}", *POSIX_SPAWN_FLAGS_OUT],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    },
+    # The core's process operations, called from Saw under musl's start-up
+    # (`posix/tests/coreprocs`): spawn and wait, the attributes through the
+    # core's own type, kill, and the answers of a spawn and an exec that fail.
+    {
+        "name": "posix_core_procs",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_core_procs_arm64.toml"},
+        "expect_out": ["{banner}", *POSIX_CORE_PROCS_OUT],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    },
     # A native `read` written in Saw, linked ahead of musl's (which musl's
     # archive link leaves unpulled), beside musl's `open`, `fread` and `lseek`
     # on one descriptor: the answers are the file's bytes, and the export's
@@ -27447,6 +27682,35 @@ def _posix_start_mutants(cases):
       reports unasked (`POLLHUP`).
     - `posix_bad_pointer_mutant_sigpipe`: a write to a pipe with no reader
       that raises no signal, so the process is not ended.
+    - `posix_spawn_nospawn_mutant`: a spawn that does not ask first whether
+      the process may, so an `addopen` creates its file before the process
+      server refuses it.
+    - `posix_spawn_flags_mutant`: every inherited fd recorded as read and write.
+    - `posix_spawn_wait_mutant_status`: a wait that answers a status word of 0.
+    - `posix_spawn_fail_mutant_e2big`: a bound on argv and envp that is twice
+      `ARG_MAX`, which the server holds to alone, after an `addopen` has
+      created its file.
+    - `posix_spawn_fail_mutant_pieces`: a `SpawnArgs` that names a byte past
+      where the block stopped.
+    - `posix_spawn_fail_mutant_eacces`: a search that does not remember `EACCES`.
+    - `posix_spawn_actions_mutant_cloexec`: the entries still close-on-exec kept
+      in the plan.
+    - `posix_spawn_actions_mutant_dup2self`: `dup2` onto itself that leaves the
+      flag set.
+    - `posix_spawn_actions_mutant_close`: `addclose` that leaves the entry.
+    - `posix_spawn_actions_mutant_table`: the plan's table left as the
+      process's own.
+    - `posix_spawn_actions_mutant_plancwd`: a plan's `chdir` left as the
+      process's directory.
+    - `posix_spawn_actions_mutant_relative`: `addchdir_np` that changes nothing,
+      so a relative `PATH` entry and `addopen` are taken from the process's.
+    - `posix_core_procs_mutant_wait`: a wait that answers a status word of 0.
+    - `posix_core_procs_mutant_nospawn_attr`: `SpawnAttrs.no_spawn` that is
+      never sent as the flag.
+    - `posix_ipc_costs_mutant_fds`: a `SpawnFds` message for each fd, which
+      costs a trap more for each fd past the first.
+    - `posix_bad_pointer_mutant_spawnscan`: an argument string that is not
+      scanned, so a pointer nothing maps is never loaded.
     """
     by = {c["name"]: c for c in cases}
     return [
@@ -27726,6 +27990,71 @@ def _posix_start_mutants(cases):
              mutate=[("package", "posix/rt", "src/core/files.saw",
                       "        lend_write(slot, at + UInt.from(truncating: lent), piece)\n",
                       "        lend_write(slot, at + UInt.from(truncating: lent), 0)\n")]),
+        dict(by['posix_spawn_nospawn'], name='posix_spawn_nospawn_mutant',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: child: and the addopen created nothing\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '    if STATE.nospawn {\n        return Errno.EPERM\n    }\n    let arg_bytes', '    let arg_bytes')]),
+        dict(by['posix_spawn_flags'], name='posix_spawn_flags_mutant',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: child: a read-only descriptor is read-only\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '            try put_u32(STATE.conn_flags[entry.conn])\n', '            try put_u32(2)\n')]),
+        dict(by['posix_spawn_wait'], name='posix_spawn_wait_mutant_status',
+             expect_red=True,
+             red_by=['missing expected output "SOS posixrun: fd1: procs: a spawned child\'s exit code is its status word\\n"'],
+             mutate=[('package', 'posix/rt', 'src/core/procs.saw', 'return Waited(pid: reply.id, status: reply.status)', 'return Waited(pid: reply.id, status: 0)')]),
+        dict(by['posix_spawn_fail'], name='posix_spawn_fail_mutant_e2big',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: procs: a spawn refused for E2BIG opens and creates nothing\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '        total = total + argv[i].len + 1 + POINTER_BYTES\n        if total > ARG_MAX {', '        total = total + argv[i].len + 1 + POINTER_BYTES\n        if total > 2 * ARG_MAX {'),
+                     ('package', 'posix/rt', 'src/core/spawn.saw', '        total = total + envp[i].len + 1 + POINTER_BYTES\n        if total > ARG_MAX {', '        total = total + envp[i].len + 1 + POINTER_BYTES\n        if total > 2 * ARG_MAX {')]),
+        dict(by['posix_spawn_fail'], name='posix_spawn_fail_mutant_pieces',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: procs: an argv at ARG_MAX is spawned and the child reads every byte\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '        let _ = try proc_call(&ProcRequest.SpawnArgs(BLOCK.sent))', '        let _ = try proc_call(&ProcRequest.SpawnArgs(BLOCK.sent + 1))')]),
+        dict(by['posix_spawn_fail'], name='posix_spawn_fail_mutant_eacces',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: procs: a search that meets a file it may not execute answers EACCES\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '                        seen_eacces = true\n', '')]),
+        dict(by['posix_spawn_actions'], name='posix_spawn_actions_mutant_cloexec',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: procs: a close-on-exec descriptor is not\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '        if STATE.fds[n].open && STATE.fds[n].cloexec {\n', '        if false {\n')]),
+        dict(by['posix_spawn_actions'], name='posix_spawn_actions_mutant_dup2self',
+             expect_red=True,
+             red_by=["out of order expected output 'SOS posixrun: fd1: child: the descriptor is open\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '                STATE.fds[to].cloexec = false\n', '')]),
+        dict(by['posix_spawn_actions'], name='posix_spawn_actions_mutant_close',
+             expect_red=True,
+             red_by=["out of order expected output 'SOS posixrun: fd1: child: the descriptor is closed\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '                let conn = STATE.fds[fd].conn\n                STATE.fds[fd] = CLOSED\n                drop_conn(conn)\n', '                let conn = STATE.fds[fd].conn\n                drop_conn(conn)\n')]),
+        dict(by['posix_spawn_actions'], name='posix_spawn_actions_mutant_table',
+             expect_red=True,
+             red_by=["out of order expected output 'SOS posixrun: fd1: child: the descriptor is open\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '        STATE.fds[n] = saved[n]\n', '')]),
+        dict(by['posix_spawn_actions'], name='posix_spawn_actions_mutant_plancwd',
+             expect_red=True,
+             red_by=['missing expected output "SOS posixrun: fd1: procs: this process\'s directory is where it was\\n"'],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '    STATE.cwd_at = SAVED_CWD_AT\n    STATE.cwd_len = SAVED_CWD_LEN\n', '')]),
+        dict(by['posix_spawn_actions'], name='posix_spawn_actions_mutant_relative',
+             expect_red=True,
+             red_by=['missing expected output "SOS posixrun: fd1: procs: addchdir_np makes the child\'s directory\\n"'],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '            let record = try stat_at_checked(Dir.Cwd, path, true)\n            if record.kind != FileKind.Directory {\n                return Errno.ENOTDIR\n            }\n            let len = try resolve(Dir.Cwd, path, 0)\n            set_cwd(built_at(0), len)\n            return\n', '            return\n')]),
+        dict(by['posix_core_procs'], name='posix_core_procs_mutant_wait',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: coreprocs: wait answers the pid and the exit code as a status word\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/procs.saw', 'return Waited(pid: reply.id, status: reply.status)', 'return Waited(pid: reply.id, status: 0)')]),
+        dict(by['posix_core_procs'], name='posix_core_procs_mutant_nospawn_attr',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: child: a spawn is EPERM\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '        if attrs.no_spawn {\n            flags = flags | FLAG_NOSPAWN\n        }\n', '')]),
+        dict(by['posix_ipc_costs'], name='posix_ipc_costs_mutant_fds',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: ipccosts: spawn with five descriptors 13\\n'"],
+             mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '            if count == FDS_PER_MESSAGE {', '            if count == 1 {')]),
+        dict(by['posix_bad_pointer'], name='posix_bad_pointer_mutant_spawnscan',
+             expect_red=True,
+             red_by=["missing expected output 'SOS posixrun: fd1: posixrun: /bin/procs bad-spawn-argv status 11\\n'"],
+             mutate=[('package', 'posix/rt', 'src/cabi/views.saw', '        while p[n] != 0 {\n            n = n + 1\n            if n > limit {', '        while false && p[n] != 0 {\n            n = n + 1\n            if n > limit {')]),
     ]
 
 
@@ -33584,8 +33913,8 @@ HOSTED_MUTANTS = [
          why='a call that failed takes the reply before it'),
     dict(name='posix-clear-adopt', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/io.saw',
-         old='    CALL.areas = [NO_LEND; AREAS]\n    CALL.adopt = NO_ADOPT\n    CALL.adopt2 = NO_ADOPT\n}',
-         new='    CALL.areas = [NO_LEND; AREAS]\n    CALL.adopt2 = NO_ADOPT\n}',
+         old='    CALL.areas = [NO_LEND; AREAS]\n    CALL.adopt = NO_ADOPT\n    CALL.adopt2 = NO_ADOPT\n    CALL.carry = CARRY_NONE',
+         new='    CALL.areas = [NO_LEND; AREAS]\n    CALL.adopt2 = NO_ADOPT\n    CALL.carry = CARRY_NONE',
          test='files',
          why='the next call adopts an inlet the last one asked for'),
     dict(name='posix-dir-path-leak', package=os.path.join(POSIX_DIR, "rt"),
@@ -33632,14 +33961,14 @@ HOSTED_MUTANTS = [
          why='a base over PATH_MAX is built on'),
     dict(name='posix-state-static-slots', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/state.saw',
-         old='    path_slot: [-1; FD_ROOM], path_used: [false; DIR_SLOTS])\n\n/// The process',
-         new='    path_slot: [0; FD_ROOM], path_used: [false; DIR_SLOTS])\n\n/// The process',
+         old='    path_slot: [-1; FD_ROOM], path_used: [false; DIR_SLOTS], planning: false,',
+         new='    path_slot: [0; FD_ROOM], path_used: [false; DIR_SLOTS], planning: false,',
          test='start',
          why="the process's state starts with every connection holding a path block"),
     dict(name='posix-state-empty-slots', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/state.saw',
-         old='dir_pos: [0; FD_ROOM], path_slot: [-1; FD_ROOM],\n          path_used',
-         new='dir_pos: [0; FD_ROOM], path_slot: [0; FD_ROOM],\n          path_used',
+         old='dir_pos: [0; FD_ROOM], path_slot: [-1; FD_ROOM],\n          path_used: [false; DIR_SLOTS], planning',
+         new='dir_pos: [0; FD_ROOM], path_slot: [0; FD_ROOM],\n          path_used: [false; DIR_SLOTS], planning',
          test='start',
          why='a blank state has every connection holding a path block'),
     dict(name='posix-inherited-flags', package=os.path.join(POSIX_DIR, "rt"),
@@ -34098,6 +34427,534 @@ HOSTED_MUTANTS = [
          new='    if false {\n',
          test='devices',
          why='a pipe is mapped'),
+    dict(name='posix-spawn-nospawn', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='    if STATE.nospawn {\n        return Errno.EPERM\n    }\n    let arg_bytes',
+         new='    let arg_bytes',
+         test='spawn',
+         why='a process that may not spawn spawns, or opens and creates before it is refused'),
+    dict(name='posix-spawn-arg-max', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='        total = total + argv[i].len + 1 + POINTER_BYTES\n        if total > ARG_MAX {',
+         new='        total = total + argv[i].len + 1 + POINTER_BYTES\n        if total > ARG_MAX + 1 {',
+         test='spawn',
+         why='an argv one byte past ARG_MAX is sent'),
+    dict(name='posix-spawn-plan-holds', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/table.saw',
+         old='    if STATE.planning && conn >= 0 && conn < FD_ROOM && STATE.plan_held[conn] {\n        return true\n    }\n',
+         new='',
+         test='spawn',
+         why='a close in a plan releases the connection the process still holds'),
+    dict(name='posix-spawn-plan-release', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='            OPENED[c] = false\n            drop_conn(c)\n',
+         new='            OPENED[c] = false\n',
+         test='spawn',
+         why='the descriptions a plan opened are kept after the call'),
+    dict(name='posix-spawn-plan-cwd', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='    STATE.cwd_at = SAVED_CWD_AT\n    STATE.cwd_len = SAVED_CWD_LEN\n',
+         new='',
+         test='spawn',
+         why="a plan's chdir leaves the process's own directory changed"),
+    dict(name='posix-spawn-cloexec', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='        if STATE.fds[n].open && STATE.fds[n].cloexec {\n',
+         new='        if false {\n',
+         test='spawn',
+         why='a close-on-exec fd is given to the child'),
+    dict(name='posix-spawn-fd-flags', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='            try put_u32(STATE.conn_flags[entry.conn])\n',
+         new='            try put_u32(2)\n',
+         test='spawn',
+         why='every inherited fd is recorded as read and write'),
+    dict(name='posix-spawn-eacces', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='                        seen_eacces = true\n',
+         new='',
+         test='spawn',
+         why='a search that met EACCES and found nothing answers the last error'),
+    dict(name='posix-spawn-enotdir', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='} else if e == Errno.ENOENT || e == Errno.ENOTDIR {',
+         new='} else if e == Errno.ENOENT {',
+         test='spawn',
+         why='a search stops at an entry that is a file'),
+    dict(name='posix-spawn-search-stop', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='                    } else {\n                        return e\n                    }',
+         new='                    } else {\n                        last = e\n                    }',
+         test='spawn',
+         why='a search goes on past an error that ends it'),
+    dict(name='posix-spawn-pending', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='let pending_set = if replaces { pending().bits } else { 0 }',
+         new='let pending_set: UInt64 = 0',
+         test='spawn',
+         why='an exec leaves the pending set behind'),
+    dict(name='posix-spawn-exec-flag', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='        flags = FLAG_EXEC\n',
+         new='        flags = 0\n',
+         test='spawn',
+         why='an exec asks for a new process'),
+    dict(name='posix-spawn-piece-areas', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='lend_read(1, base + (AREA_LEN_MAX as UInt), n - AREA_LEN_MAX)',
+         new='lend_read(1, base + (AREA_LEN_MAX as UInt), n - AREA_LEN_MAX - 1)',
+         test='spawn',
+         why="a piece's second area is a byte short"),
+    dict(name='posix-spawn-mask-unholdable', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='blocked: holdable(blocked_set)',
+         new='blocked: blocked_set',
+         test='spawn',
+         why="SIGKILL and SIGSTOP are in the child's blocked set"),
+    dict(name='posix-spawn-sigdefault', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='ignored_set = ignored_set & ~attrs.default_set.bits',
+         new='ignored_set = ignored_set',
+         test='spawn',
+         why='SETSIGDEF leaves a signal ignored'),
+    dict(name='posix-wait-options', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='    if (options & ~(WNOHANG | WAIT_IGNORED)) != 0 {',
+         new='    if false {',
+         test='spawn',
+         why='a wait option nobody takes is sent'),
+    dict(name='posix-kill-range', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='    if signal < 0 || signal > SIGNAL_MAX {',
+         new='    if false {',
+         test='spawn',
+         why='a signal past 64 is sent'),
+    dict(name='posix-spawn-env-max', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='total = total + envp[i].len + 1 + POINTER_BYTES\n        if total > ARG_MAX {',
+         new='total = total + envp[i].len + 1 + POINTER_BYTES\n        if total > ARG_MAX + 1 {',
+         test='spawn',
+         why='an environment one byte past ARG_MAX is sent'),
+    dict(name='posix-spawn-close-range', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if fd >= 0 && fd < FD_ROOM && STATE.fds[fd].open {',
+         new='if STATE.fds[fd].open {',
+         test='spawn',
+         why='a close of an fd outside the table reads past it'),
+    dict(name='posix-spawn-dup2-range', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if to < 0 || to >= FD_ROOM {',
+         new='if to >= FD_ROOM {',
+         test='spawn',
+         why='a dup2 to a negative number is made'),
+    dict(name='posix-spawn-open-range', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='case Open(fd, path, flags, mode) -> {\n            if fd < 0 || fd >= FD_ROOM {',
+         new='case Open(fd, path, flags, mode) -> {\n            if fd >= FD_ROOM {',
+         test='spawn',
+         why='an open at a negative number is made'),
+    dict(name='posix-spawn-open-cloexec', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='entry.cloexec = flags.cloexec && at_lowest',
+         new='entry.cloexec = flags.cloexec',
+         test='spawn',
+         why='a close-on-exec open keeps the flag away from the lowest fd'),
+    dict(name='posix-spawn-dup2-release', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='share(to, entry, false)\n            if old.open {\n                drop_conn(old.conn)\n            }',
+         new='share(to, entry, false)',
+         test='spawn',
+         why='a dup2 over a plan fd does not release what it replaces'),
+    dict(name='posix-spawn-open-release', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='STATE.fds[fd] = entry\n            if old.open {\n                drop_conn(old.conn)\n            }',
+         new='STATE.fds[fd] = entry',
+         test='spawn',
+         why='an open over a plan fd does not release what it replaces'),
+    dict(name='posix-spawn-close-release', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='STATE.fds[fd] = CLOSED\n                drop_conn(conn)',
+         new='STATE.fds[fd] = CLOSED',
+         test='spawn',
+         why='a close does not release the description'),
+    dict(name='posix-spawn-meta-max', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if meta > SPAWN_META_MAX {',
+         new='if meta > SPAWN_META_MAX + 1 {',
+         test='spawn',
+         why='a block of meta one byte past SPAWN_META_MAX is sent'),
+    dict(name='posix-spawn-meta-path', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='total = total + FD_RECORD_BYTES + STATE.fds[n].path_len',
+         new='total = total + FD_RECORD_BYTES',
+         test='spawn',
+         why="an fd's path is left out of the block's meta"),
+    dict(name='posix-spawn-meta-root', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if STATE.cwd_len == 0 {\n        return 1\n    }',
+         new='if STATE.cwd_len == 0 {\n        return 0\n    }',
+         test='spawn',
+         why='a process with no directory sends a block whose directory is empty'),
+    dict(name='posix-spawn-search-empty', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if path.len == 0 {\n        return Errno.ENOENT\n    }',
+         new='',
+         test='spawn',
+         why='an empty name is searched'),
+    dict(name='posix-spawn-search-name-max', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if path.len > NAME_MAX {',
+         new='if path.len >= NAME_MAX {',
+         test='spawn',
+         why='a name of NAME_MAX bytes is refused'),
+    dict(name='posix-spawn-search-trailing', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='while at <= pathenv.len {',
+         new='while at < pathenv.len {',
+         test='spawn',
+         why="a PATH's trailing empty entry is not the directory"),
+    dict(name='posix-spawn-search-candidate', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if entry + slash + path.len < PATH_MAX {',
+         new='if entry + slash + path.len <= PATH_MAX {',
+         test='spawn',
+         why='a candidate of PATH_MAX bytes is tried'),
+    dict(name='posix-spawn-search-candidate-low', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if entry + slash + path.len < PATH_MAX {',
+         new='if entry + slash + path.len < PATH_MAX - 1 {',
+         test='spawn',
+         why='a candidate of PATH_MAX - 1 bytes is skipped'),
+    dict(name='posix-wait-clear', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='    clear_lends()\n    let reply = try proc_call(&ProcRequest.Wait(who, options))',
+         new='    let reply = try proc_call(&ProcRequest.Wait(who, options))',
+         test='spawn',
+         why='a wait carries the lends of the call before it'),
+    dict(name='posix-kill-clear', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='    clear_lends()\n    let _ = try proc_call(&ProcRequest.Kill(pid, signal))',
+         new='    let _ = try proc_call(&ProcRequest.Kill(pid, signal))',
+         test='spawn',
+         why='a kill carries the lends of the call before it'),
+    dict(name='posix-proc-call-status', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='    if status != CALL_OK {\n        return Errno.EIO\n    }',
+         new='',
+         test='spawn',
+         why='a call that fails reads the last reply'),
+    dict(name='posix-proc-errno-enoent', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='case ENOENT -> Errno.ENOENT,',
+         new='case ENOENT -> Errno.EIO,',
+         test='spawn',
+         why="the server's ENOENT is not ENOENT"),
+    dict(name='posix-proc-errno-eintr', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='case EINTR -> Errno.EINTR,',
+         new='case EINTR -> Errno.EIO,',
+         test='spawn',
+         why="the server's EINTR is not EINTR"),
+    dict(name='posix-proc-errno-e2big', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='case E2BIG -> Errno.E2BIG,',
+         new='case E2BIG -> Errno.EIO,',
+         test='spawn',
+         why="the server's E2BIG is not E2BIG"),
+    dict(name='posix-proc-errno-ebadf', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='case EBADF -> Errno.EBADF,',
+         new='case EBADF -> Errno.EIO,',
+         test='spawn',
+         why="the server's EBADF is not EBADF"),
+    dict(name='posix-proc-errno-einval', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='case EINVAL -> Errno.EINVAL,',
+         new='case EINVAL -> Errno.EIO,',
+         test='spawn',
+         why="the server's EINVAL is not EINVAL"),
+    dict(name='posix-proc-errno-eacces', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='case EACCES -> Errno.EACCES,',
+         new='case EACCES -> Errno.EIO,',
+         test='spawn',
+         why="the server's EACCES is not EACCES"),
+    dict(name='posix-finish-sweep', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/ops.saw',
+         old='public func finish<T>(result: Result<T, Errno>) unsafe -> Result<T, Errno> {\n    sweep()',
+         new='public func finish<T>(result: Result<T, Errno>) unsafe -> Result<T, Errno> {',
+         test='spawn',
+         why='a call does not deliver the signals that arrived in it'),
+    dict(name='posix-spawn-front-pathenv', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='long_string(pathenv_at, ARG_MAX)',
+         new='path(pathenv_at)',
+         test='spawn',
+         why='a PATH is bounded as a path is'),
+    dict(name='posix-spawn-front-search-read', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='    if search {\n        pathenv = try',
+         new='    if true {\n        pathenv = try',
+         test='spawn',
+         why='a spawn that does not search reads the PATH'),
+    dict(name='posix-spawn-front-pathenv-max', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='long_string(pathenv_at, ARG_MAX)',
+         new='long_string(pathenv_at, ARG_MAX + 1)',
+         test='spawn',
+         why='a PATH one byte past ARG_MAX is read'),
+    dict(name='posix-long-string-limit', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/cabi/views.saw',
+         old='n = n + 1\n        if n > limit {\n            return Errno.E2BIG\n        }\n    }\n    return Path(',
+         new='n = n + 1\n        if n >= limit {\n            return Errno.E2BIG\n        }\n    }\n    return Path(',
+         test='spawn',
+         why='a string of exactly the limit is refused'),
+    dict(name='posix-spawn-front-setpgroup', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='static SPAWN_SETPGROUP: UInt64 = 2',
+         new='static SPAWN_SETPGROUP: UInt64 = 1',
+         test='spawn',
+         why='SETPGROUP is not read'),
+    dict(name='posix-spawn-front-setsigdef', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='static SPAWN_SETSIGDEF: UInt64 = 4',
+         new='static SPAWN_SETSIGDEF: UInt64 = 1',
+         test='spawn',
+         why='SETSIGDEF is not read'),
+    dict(name='posix-spawn-front-setsigmask', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='static SPAWN_SETSIGMASK: UInt64 = 8',
+         new='static SPAWN_SETSIGMASK: UInt64 = 1',
+         test='spawn',
+         why='SETSIGMASK is not read'),
+    dict(name='posix-spawn-front-setsid', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='static SPAWN_SETSID: UInt64 = 128',
+         new='static SPAWN_SETSID: UInt64 = 1',
+         test='spawn',
+         why='SETSID is not read'),
+    dict(name='posix-spawn-front-nospawn', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='static SPAWN_NOSPAWN_NP: UInt64 = 256',
+         new='static SPAWN_NOSPAWN_NP: UInt64 = 1',
+         test='spawn',
+         why='NOSPAWN_NP is not read'),
+    dict(name='posix-spawn-front-sigmask-field', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='attrs.mask = SigSet(bits: attr_view.load(SPAWN_ATTR.sigmask.offset,',
+         new='attrs.mask = SigSet(bits: attr_view.load(SPAWN_ATTR.sigdefault.offset,',
+         test='spawn',
+         why='the mask is read from the default set'),
+    dict(name='posix-spawn-cwd-measure', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='try check_cwd(&view)\n    let end = RECORD_HEADER_BYTES + view.header.block_len\n    borrow let block = record[RECORD_HEADER_BYTES..end] {\n        let found',
+         new='let end = RECORD_HEADER_BYTES + view.header.block_len\n    borrow let block = record[RECORD_HEADER_BYTES..end] {\n        let found',
+         test='start',
+         why='a record directory of PATH_MAX bytes is measured'),
+    dict(name='posix-spawn-cwd-adopt', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='try check_cwd(&view)\n    let end = RECORD_HEADER_BYTES + view.header.block_len\n    borrow let block = record[RECORD_HEADER_BYTES..end] {\n        return adopt_block',
+         new='let end = RECORD_HEADER_BYTES + view.header.block_len\n    borrow let block = record[RECORD_HEADER_BYTES..end] {\n        return adopt_block',
+         test='start',
+         why='a record directory of PATH_MAX bytes is adopted'),
+    dict(name='posix-spawn-cwd-bound', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='if view.block.cwd_len >= PATH_MAX {',
+         new='if view.block.cwd_len > PATH_MAX {',
+         test='start',
+         why='a record directory of PATH_MAX bytes is taken'),
+    dict(name='posix-layout-spawn-op', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/layout.saw',
+         old='srcfd: LinuxField(offset: 8, width: 4, whole: true),\n    oflag',
+         new='srcfd: LinuxField(offset: 4, width: 4, whole: true),\n    oflag',
+         test='layouts',
+         why='two fields of the spawn op share bytes'),
+    dict(name='posix-layout-spawn-attr', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/layout.saw',
+         old='sigdefault: LinuxField(offset: 8, width: 8, whole: true),',
+         new='sigdefault: LinuxField(offset: 4, width: 8, whole: true),',
+         test='layouts',
+         why='two fields of the spawn attributes share bytes'),
+    dict(name='posix-cstrings-cost', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/cabi/views.saw',
+         old='cost = cost + n + 1 + POINTER_COST\n        if cost > limit {',
+         new='cost = cost + n + 1 + POINTER_COST\n        if cost > limit + 1 {',
+         test='spawn',
+         why='an array one byte past the limit is read'),
+    dict(name='posix-decode-wait4-status', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='if got.pid != 0 && status_at != 0 {',
+         new='if status_at != 0 {',
+         test='spawn',
+         why='a WNOHANG that found none writes a status'),
+    dict(name='posix-decode-wait4-rusage', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='    if rusage_at != 0 {\n        zeros.zero()\n    }',
+         new='',
+         test='spawn',
+         why='a wait4 leaves the usage unwritten'),
+    dict(name='posix-decode-execve-env', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='let env = try cstrings(envp_at, ARG_MAX) catch { return ret_errno(error) }\n    ret_void(exec(',
+         new='let env = try cstrings(argv_at, ARG_MAX) catch { return ret_errno(error) }\n    ret_void(exec(',
+         test='spawn',
+         why="execve's environment is its argv"),
+    dict(name='posix-spawn-search-flag', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if not search || has_slash(path) {',
+         new='if has_slash(path) {',
+         test='spawn',
+         why='a spawn that does not search along the PATH searches'),
+    dict(name='posix-spawn-search-slash', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if not search || has_slash(path) {',
+         new='if not search {',
+         test='spawn',
+         why='a name with a slash is searched'),
+    dict(name='posix-spawn-search-notdir-skip', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='else if e == Errno.ENOENT || e == Errno.ENOTDIR {',
+         new='else if e == Errno.ENOENT {',
+         test='spawn',
+         why='a PATH entry that is a file ends the search'),
+    dict(name='posix-spawn-search-notdir-last', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='else if e == Errno.ENOENT || e == Errno.ENOTDIR {\n                        last = e',
+         new='else if e == Errno.ENOENT || e == Errno.ENOTDIR {\n                        last = Errno.ENOENT',
+         test='spawn',
+         why='the last error ENOTDIR is answered as ENOENT'),
+    dict(name='posix-spawn-search-none', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='var last = Errno.ENOENT\n    var at = 0',
+         new='var last = Errno.EIO\n    var at = 0',
+         test='spawn',
+         why='a PATH whose every entry is skipped answers EIO'),
+    dict(name='posix-spawn-finish-spawn', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='finish(launch(path, search, pathenv, &actions, &attrs, &argv, &envp, false))',
+         new='launch(path, search, pathenv, &actions, &attrs, &argv, &envp, false)',
+         test='spawn',
+         why='a spawn does not deliver the signals that arrived in it'),
+    dict(name='posix-spawn-finish-exec', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='finish(exec_checked(path, &argv, &envp))',
+         new='exec_checked(path, &argv, &envp)',
+         test='spawn',
+         why='an exec does not deliver the signals that arrived in it'),
+    dict(name='posix-wait-finish', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='finish(wait_checked(who, options))',
+         new='wait_checked(who, options)',
+         test='spawn',
+         why='a wait does not deliver the signals that arrived in it'),
+    dict(name='posix-kill-finish', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='finish(kill_checked(pid, signal))',
+         new='kill_checked(pid, signal)',
+         test='spawn',
+         why='a kill does not deliver the signals that arrived in it'),
+    dict(name='posix-spawn-cwd-block-len', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='try put_u32(UInt32.from(truncating: cwd_len()))',
+         new='try put_u32(UInt32.from(truncating: STATE.cwd_len))',
+         test='spawn',
+         why="a block's directory length is 0 for a process with none"),
+    dict(name='posix-spawn-cwd-block-root', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/spawn.saw',
+         old='if STATE.cwd_len == 0 {\n        try put(SLASH)',
+         new='if false {\n        try put(SLASH)',
+         test='spawn',
+         why="a block's directory is empty for a process with none"),
+    dict(name='posix-proc-errno-eio', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='case EIO -> Errno.EIO,',
+         new='case EIO -> Errno.EINVAL,',
+         test='spawn',
+         why="the server's EIO is not EIO"),
+    dict(name='posix-kill-signal-max', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='if signal < 0 || signal > SIGNAL_MAX {',
+         new='if signal < 0 || signal >= SIGNAL_MAX {',
+         test='spawn',
+         why='signal 64 is refused'),
+    dict(name='posix-ignored-first', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='var signal = 1\n    while signal <= SIGNAL_MAX {\n        if kind_of(signal) == SigKind.Ignore {',
+         new='var signal = 2\n    while signal <= SIGNAL_MAX {\n        if kind_of(signal) == SigKind.Ignore {',
+         test='spawn',
+         why='signal 1 is not in the ignored set'),
+    dict(name='posix-ignored-last', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='var signal = 1\n    while signal <= SIGNAL_MAX {\n        if kind_of(signal) == SigKind.Ignore {',
+         new='var signal = 1\n    while signal < SIGNAL_MAX {\n        if kind_of(signal) == SigKind.Ignore {',
+         test='spawn',
+         why='signal 64 is not in the ignored set'),
+    dict(name='posix-start-badflags-text', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='are not an access mode and the status flags',
+         new='are fine',
+         test='start',
+         why="a refused fd's flags are not described"),
+    dict(name='posix-decode-rusage-short', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='bytes_mut(rusage_at, RUSAGE_BYTES)',
+         new='bytes_mut(rusage_at, RUSAGE_BYTES - 1)',
+         test='spawn',
+         why='the usage is zeroed a byte short'),
+    dict(name='posix-decode-rusage-long', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/decode.saw',
+         old='bytes_mut(rusage_at, RUSAGE_BYTES)',
+         new='bytes_mut(rusage_at, RUSAGE_BYTES + 1)',
+         test='spawn',
+         why='the usage is zeroed a byte long'),
+    dict(name='posix-spawn-front-oflag', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='if not only(word,',
+         new='if false && not only(word,',
+         test='spawn',
+         why='an open flag nothing honours is taken'),
+    dict(name='posix-spawn-front-mode', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/linux/spawn.saw',
+         old='ops.load(base + SPAWN_OP.mode.offset,',
+         new='ops.load(base + SPAWN_OP.fd.offset,',
+         test='spawn',
+         why='an open takes its mode from the wrong field'),
+    dict(name='posix-proc-absent', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/procs.saw',
+         old='    if status == CALL_ABSENT {\n        return Errno.ENOSYS',
+         new='    if status == CALL_ABSENT {\n        return Errno.EIO',
+         test='spawn',
+         why='a process with no server answers EIO and not ENOSYS'),
+    dict(name='posix-start-namespace-mint', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='    if (rights & INLET_MINT) == 0 {',
+         new='    if false {',
+         test='start',
+         why='a namespace inlet without Mint is taken'),
+    dict(name='posix-start-namespace-transfer', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='    if (rights & INLET_TRANSFER) == 0 {',
+         new='    if false {',
+         test='start',
+         why='a namespace inlet without Transfer is taken'),
+    dict(name='posix-start-fd-flags', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/start.saw',
+         old='        flags[number] = record_at.flags\n',
+         new='',
+         test='start',
+         why='an inherited fd answers read and write whatever its record says'),
+    dict(name='procproto-fd-flags-check', package=os.path.join(DRIVERS_DIR, 'procproto'),
+         file='src/block.saw',
+         old='            if (flags & ~(FD_ACCESS_MASK | FD_APPEND | FD_NONBLOCK)) != 0 ||\n                (flags & FD_ACCESS_MASK) == FD_ACCESS_MASK {',
+         new='            if false {',
+         test='block',
+         why='an fd record with flags that are not an access mode and the status flags is taken'),
+    dict(name='procproto-fd-flags-write', package=os.path.join(DRIVERS_DIR, 'procproto'),
+         file='src/block.saw',
+         old='        try push_u32(&var self.fds, flags as UInt64)\n',
+         new='        try push_u32(&var self.fds, 2)\n',
+         test='block',
+         why='the builder writes every fd as read and write'),
 ]
 
 # The link the builder's manifest reaches the sawlang checkout's packages
@@ -34384,6 +35241,7 @@ def _check_layouts(blade_bin, mutant=None):
             "-ffreestanding", "-fno-builtin", "-O2", *native["c-flags"],
             "-Wall", "-Werror", f"-I{scratch}",
             f"-I{os.path.join(POSIX_DIR, 'musl', 'upstream')}",
+            f"-I{os.path.join(POSIX_DIR, 'musl', 'sos')}",
             *(f"-I{os.path.join(POSIX_RT_DIR, d)}"
               for d in native["include-dirs"]),
             "-c", LAYOUTS_C, "-o", os.path.join(scratch, "layouts.o")]
@@ -35443,6 +36301,69 @@ def _check_split_build_dir():
             if passed or not any(want in line for line in lines):
                 raise ToolError("the split check read a build directory "
                                 f"that is {want}")
+
+
+# The regions the cases that link a POSIX program at a fixed region are placed
+# in, by profile: a POSIX image (musl, the backend and the Saw runtime's arena)
+# is larger than the default child region holds. The profile's own numbers
+# stay the gate's everywhere else, so a case that is not a spawner-based POSIX
+# case is placed exactly as before. The pool moves with the region, to the
+# first address past it.
+POSIX_REGIONS = {
+    "arm64": {"child_region_len": 0x60000, "pool_base": 0x420A0000},
+}
+
+
+def _posix_region_case(case):
+    """Whether `case` links its POSIX program into the profile's fixed child
+    region (the test spawner's cases), and so takes `POSIX_REGIONS`."""
+    # A mutant's package is the copy of the tree's under its own directory.
+    root = case.get("root_pkg") or ""
+    return os.path.normpath(root).endswith(
+        os.path.join("posix", "tests", "spawner"))
+
+
+def _arch_with_region(arch, regions, children):
+    """`arch` with the child region and pool of `regions` for its profile, or
+    `arch` itself when `regions` has none. The `children` regions it holds
+    must end before the pool begins, or the run is refused naming both."""
+    over = regions.get(arch["name"])
+    if over is None:
+        return arch
+    derived = dict(arch, **over)
+    base = derived["child_region_base"]
+    length = _child_region_len(derived)
+    if base + max(children, 1) * length > derived["pool_base"]:
+        raise ToolError(
+            f"{arch['name']}: {max(children, 1)} child region(s) of "
+            f"{length:#x} bytes from {base:#x} reach the pool at "
+            f"{derived['pool_base']:#x}")
+    return derived
+
+
+def _check_arch_regions():
+    """Hold `_arch_with_region` to its rule: the POSIX regions of every
+    profile that has them fit one child before the pool, and a region that
+    would overlap the pool is refused, naming the pool."""
+    for arch in ARCHES:
+        derived = _arch_with_region(arch, POSIX_REGIONS, 1)
+        if arch["name"] in POSIX_REGIONS and \
+                derived["pool_base"] == arch["pool_base"]:
+            raise ToolError(f"{arch['name']}: the POSIX regions did not "
+                            "move the pool")
+        if arch["name"] not in POSIX_REGIONS and derived is not arch:
+            raise ToolError(f"{arch['name']}: a profile with no POSIX "
+                            "regions was changed")
+    for name, over in POSIX_REGIONS.items():
+        arch = next(a for a in ARCHES if a["name"] == name)
+        try:
+            _arch_with_region(arch, {name: dict(over, pool_base=over["pool_base"] - 1)}, 1)
+        except ToolError as e:
+            if "reach the pool" not in str(e):
+                raise ToolError(f"{name}: an overlapping region was refused "
+                                f"without naming the pool: {e}")
+            continue
+        raise ToolError(f"{name}: a region that overlaps the pool was taken")
 
 
 def _check_build_sharing():
@@ -37026,6 +37947,26 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         (runnable if need is None or need == arch["tier"] else excluded).append(case)
     cases = runnable
 
+    # The spawner-based POSIX cases link into their own regions
+    # (`POSIX_REGIONS`); everything else, the kernel and the profile's setup
+    # included, is the profile's. `arch_of` is the placement a case's processes,
+    # its region rows and its expectations are made against.
+    region_cases = [c for c in cases if _posix_region_case(c)]
+    placed_arch = None
+    if region_cases and arch["name"] in POSIX_REGIONS:
+        try:
+            placed_arch = _arch_with_region(
+                arch, POSIX_REGIONS,
+                max(len(c.get("children", ())) for c in region_cases))
+        except ToolError as e:
+            print(f"{CROSS} {e}", file=sys.stderr)
+            return 0, len(cases)
+
+    def arch_of(case):
+        if placed_arch is not None and _posix_region_case(case):
+            return placed_arch
+        return arch
+
     # A profile may also name cases it cannot run, each with its reason
     # (`ARM64_HVF`'s `exclude`). They are printed with the rows, never dropped
     # silently.
@@ -37108,7 +38049,12 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         _lap("from-files placement")
     refused = {}
     if packager is not None:
-        refused = _resolve_cases(cases, arch, packager, jobs)
+        for placement in (arch, placed_arch):
+            if placement is None:
+                continue
+            refused.update(_resolve_cases(
+                [c for c in cases if arch_of(c) is placement], placement,
+                packager, jobs))
     _lap("case resolution")
     processes = []
     for case in cases:
@@ -37137,6 +38083,16 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
 
         unshared = _unshared_roles(cases)
 
+        # The placement each package is built for: a package is one kind of
+        # case's alone, or the two kinds would want two builds of one role.
+        package_arch = {}
+        for case in cases:
+            for pkg, _role in _case_processes(case):
+                if package_arch.setdefault(pkg, arch_of(case)) is not arch_of(case):
+                    print(f"{CROSS} {pkg} is a process of cases placed in "
+                          "different regions", file=sys.stderr)
+                    return 0, len(cases)
+
         def build_pkg(pkg):
             built = []
             shared = {}
@@ -37147,7 +38103,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 try:
                     with _unit("package builds"):
                         image = _build_or_share(
-                            shared, packager, profile, arch, pkg, role, env,
+                            shared, packager, profile, package_arch[pkg], pkg, role, env,
                             plan, inputs, input_env, unshared)
                 except ToolError as e:
                     # A build every case that owns it expects to be refused
@@ -37181,7 +38137,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         for case in cases:
             if case["name"] in from_files or case["name"] in refused:
                 continue
-            images = [_process_image(pkg, role, arch)
+            images = [_process_image(pkg, role, arch_of(case))
                       for pkg, role in _case_processes(case)]
             if case.get("root_pkg"):
                 holder = case.setdefault("_root_image", {})
@@ -37257,6 +38213,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
 
     def run_case_untimed(case):
         name = case["name"]
+        carch = arch_of(case)
         refusal = case.get("expect_build_error")
         try:
             if name in refused:
@@ -37267,24 +38224,24 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             if case.get("image_file"):
                 # A mutant of a described image builds its kernel from the
                 # changed copy of the core.
-                use = (_mutant_profile(arch, profile, case)
+                use = (_mutant_profile(carch, profile, case)
                        if _kernel_mutate(case) else profile)
-                elf, _printed = _build_image_file(packager, use, arch,
+                elf, _printed = _build_image_file(packager, use, carch,
                                                   case, _blade_env(clang))
             elif builder is None:
-                elf = _build_elf(case, arch, shared_objs, lld, clang)
+                elf = _build_elf(case, carch, shared_objs, lld, clang)
             else:
                 failure = kernel_failures[_case_kernel_key(case)]
                 if failure is not None:
                     raise failure
                 elf = os.path.join(dirs["build"], f"{name}.elf")
-                _link_image(builder, profile, case, arch, elf)
-                if arch.get("kernel_fp_free"):
+                _link_image(builder, profile, case, carch, elf)
+                if carch.get("kernel_fp_free"):
                     _check_kernel_fp_free(elf, clang)
             frames = []
             if case.get("startup_frame"):
                 frames = [f"    {line}" for line in _startup_frame_lines(
-                    case, arch, dirs["build"], clang)]
+                    case, carch, dirs["build"], clang)]
         except ToolError as e:
             # A case that asserts the build's refusal passes on it, and only
             # on it: its text must be in what the build said.
@@ -37308,23 +38265,23 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         if wrong:
             return (False, f"{CROSS} {name}  ({wrong})", [])
         if case.get("split_check"):
-            return _run_split_case(case, arch)
+            return _run_split_case(case, carch)
         if not boots(case):
             # Linked and checked; the headline is None, which the report
             # counts and does not print.
             return True, None, []
         if case.get("net"):
             def boot():
-                return _run_net_qemu(qemu, arch, elf, case["net"], netpeer,
-                                     _net_bus(case, arch), case)
+                return _run_net_qemu(qemu, carch, elf, case["net"], netpeer,
+                                     _net_bus(case, carch), case)
         else:
             def boot():
                 status, out, timed_out = _run_qemu(
-                    qemu, arch, elf, case.get("stdin"),
+                    qemu, carch, elf, case.get("stdin"),
                     case.get("stdin_at_once", False), case)
                 return status, out, timed_out, None
         try:
-            ok, reason, out = _judge_boots(case, arch, boot)
+            ok, reason, out = _judge_boots(case, carch, boot)
         except ToolError as e:
             return (False, f"{CROSS} {name}  "
                            f"({'network start-up' if case.get('net') else 'QEMU start'})",
@@ -37337,7 +38294,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                                f"expectations do not see its change)", frames)
             # And red for the reason the mutant was made for: `red_by`
             # lists text the transcript the judge refused must hold.
-            fmt = expectations(arch)
+            fmt = expectations(carch)
             for text in case.get("red_by", ()):
                 if text.format(**fmt) not in reason:
                     return (False, f"{CROSS} {name}  (red, but not by "
@@ -50258,6 +51215,7 @@ def main():
                     _check_build_sharing()
                     _check_split_build_dir()
                     _check_freshness_judge()
+                    _check_arch_regions()
                     _check_command_profile()
                     _lap("wipe and seed checks")
         except ToolError as e:

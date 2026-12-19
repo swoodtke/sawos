@@ -27,6 +27,9 @@
 #include <time.h>
 #include <ucontext.h>
 
+/* The overlay's two structs `posix_spawn` hands the backend. */
+#include "sos_spawn.h"
+
 /* The kernel's `sigaction` is musl's `k_sigaction`, an internal header. */
 #define hidden __attribute__((__visibility__("hidden")))
 #include "src/internal/ksigaction.h"
@@ -60,6 +63,8 @@ LINUX_ITIMERVAL_FIELDS(FIELD, struct itimerval)
 LINUX_STATFS_FIELDS(FIELD, struct statfs)
 LINUX_IOVEC_FIELDS(FIELD, struct iovec)
 LINUX_AUXV_FIELDS(FIELD, Elf64_auxv_t)
+LINUX_SPAWN_OP_FIELDS(FIELD, struct sos_spawn_op)
+LINUX_SPAWN_ATTR_FIELDS(FIELD, struct sos_spawn_attr)
 
 #define SIZE(S, name) \
 	_Static_assert(sizeof(S) == name##_SIZE, #S ": size")
@@ -77,6 +82,8 @@ SIZE(struct itimerval, LINUX_ITIMERVAL);
 SIZE(struct statfs, LINUX_STATFS);
 SIZE(struct iovec, LINUX_IOVEC);
 SIZE(Elf64_auxv_t, LINUX_AUXV);
+SIZE(struct sos_spawn_op, LINUX_SPAWN_OP);
+SIZE(struct sos_spawn_attr, LINUX_SPAWN_ATTR);
 
 /* A directory entry is its header and a name: the header ends where the name
  * begins. */

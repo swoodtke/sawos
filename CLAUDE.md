@@ -232,7 +232,9 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # linux/ (the generated table of Linux system call
                    # numbers, the layouts of the Linux structs as tables of
                    # fields and the header they are written out as, the
-                   # decoder `__sos_syscall`) and the C that goes with each
+                   # decoder `__sos_syscall`, `__sos_posix_spawn`, which the
+                   # musl overlay's `posix_spawn` calls) and the C that goes
+                   # with each
                    # (glue/, linux/start.c); posix.ld is the link script of a
                    # POSIX image), port/ (`posixport`, the core on the kernel:
                    # `_start`, which makes the process's stack from the spawn
@@ -241,11 +243,15 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # (C programs of its cases: musl-smoke, binary128 with the
                    # vectors `tools/binary128_vectors.py` writes, start,
                    # hello, answers, files (the files through musl, run
-                   # by `procd`), nativeread (a native `read` in Saw, linked
+                   # by `procd`), procs (processes through musl: spawn, wait,
+                   # kill, the file actions and what a child inherits, which
+                   # spawns itself in its `child-` modes), nativeread (a
+                   # native `read` in Saw, linked
                    # ahead of musl's archive, beside `fread` on one fd);
                    # layouts.c, the layout check's C;
-                   # core/, corefiles/ and ipccosts/, Saw programs under
-                   # musl's start-up that call the core's operations directly
+                   # core/, corefiles/, coreprocs/ and ipccosts/, Saw programs
+                   # under musl's start-up that call the core's operations
+                   # directly
                    # (the last reads its own trap count around each);
                    # spawner/, the test
                    # root that launches one POSIX program with a spawn record,

@@ -31,24 +31,28 @@
 //! runtime to allocate the table they are kept in.
 
 import sos.{PIPE_BODY_BYTES, System, Process, Pool, Clock, Memory, Mapping, MapAccess, QuotaKind,
-            SosStatus, BootSet, BootHandleKind, PipeInlet, PipeOutlet, PipeReply, PipeHandles,
+            SosStatus, BootSet, BootHandleKind, PipeInlet, PipeInletRight, PipeOutlet, PipeReply,
+            PipeHandles,
             PipeAreas, PipeMsg, HandleInfo, HandleKind, SystemRight, ProcessRight,
             BOOT_SET_STORAGE_WORDS, sos_handle_info}
 import sos.rt.{ThreadBlock, enter_thread_block}
 import bootplan.{RESERVED_TAG_FIRST}
 import procproto.{FD_ROOM, TAG_FD, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD,
                   TAG_SIGNALS, fd_tag}
-import sosposix.core.io.{IoCall, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED, CALL_PENDING, NAMESPACE,
-                         NO_ADOPT, PIPED}
+import sosposix.core.io.{IoCall, CALL_ABSENT, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED, CALL_PENDING,
+                         CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE, NAMESPACE, NO_ADOPT, PIPED, PROC}
 import sosposix.core.poll.{POLL_BODY_BYTES, POLL_REPLY_BYTES, POLL_TIMED_OUT, PollCall, SLOT_ANSWERED, SLOT_CLOSED, SLOT_HELD,
                            SLOT_FAILED}
 import sosposix.core.port.{Port, install}
-import sosposix.core.start.{Boot, BootKind, Layout, StartError, adopt, check_system, check_tags,
-                            describe, measure,
+import sosposix.core.start.{Boot, BootKind, INLET_MINT, INLET_TRANSFER, Layout, StartError, adopt,
+                            check_namespace_rights, check_system, check_tags, describe, measure,
                             PAGE_BYTES}
 
 static_assert(TAG_FD + (FD_ROOM as UInt) < RESERVED_TAG_FIRST,
               "the fd tags lie below the runtime's reserved tags")
+static_assert(INLET_MINT == (PipeInletRight.Mint as UInt32) &&
+                  INLET_TRANSFER == (PipeInletRight.Transfer as UInt32),
+              "the core's inlet rights are the kernel's")
 
 // The C of `sosposix`'s `glue/core.c` and of the front end that owns start-up.
 extern "C" {
@@ -115,6 +119,9 @@ struct Kept {
     /// The claim of the request `post_conn` left unanswered: a transfer's
     /// `Begin`, kept until it is resolved or dropped.
     claim: PipeReply?
+    /// The executable's image, the `Memory` an `Image` answered, kept until a
+    /// `SpawnBegin` carries it.
+    image: Memory?
 }
 
 extension Kept: NoCopy {}
@@ -207,9 +214,12 @@ extension Kept {
     /// the inlet its reply carries, an `Ok` reply's inlet is kept as the
     /// connection `adopt`, and an `Ok` reply with none is a failure.
     func call_conn(&var self, conn: Int, c: UnsafePointer<IoCall>) unsafe -> Int {
-        let service = conn == NAMESPACE || conn == PIPED
+        let service = conn == NAMESPACE || conn == PIPED || conn == PROC
         if not service && (conn < 0 || conn >= self.inlets.len()) {
             return CALL_FAILED
+        }
+        if conn == PROC && self.proc == None {
+            return CALL_ABSENT
         }
         if conn == NAMESPACE && self.namespace == None {
             return CALL_FAILED
@@ -237,9 +247,14 @@ extension Kept {
             at = at + 1
         }
         var handles = PipeHandles.none()
+        if not self.carry_handles(&var handles, c) {
+            return CALL_FAILED
+        }
         var sent: Result<PipeMsg, SosStatus> = SosStatus.Unknown
         if conn == NAMESPACE {
             sent = self.namespace!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
+        } else if conn == PROC {
+            sent = self.proc!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
         } else if conn == PIPED {
             sent = self.piped!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
         } else {
@@ -250,6 +265,12 @@ extension Kept {
                 var msg = move delivered
                 c[0].reply = msg.bytes
                 c[0].reply_len = msg.len
+                if c[0].carry == CARRY_KEEP_IMAGE && msg.bytes[0] == 0 {
+                    self.image = take_memory(&var msg, 0)
+                    if self.image == None {
+                        return CALL_FAILED
+                    }
+                }
                 if c[0].adopt >= 0 && msg.bytes[0] == 0 {
                     var carried = take_carried(&var msg, 0)
                     if carried == None {
@@ -268,6 +289,36 @@ extension Kept {
             },
             case Err(status) -> if status == SosStatus.PeerClosed { CALL_PEER_CLOSED } else { CALL_FAILED },
         }
+    }
+
+    /// Put in `handles` what the call `c` carries to the process server: for a
+    /// `SpawnBegin` the kept image, which is consumed, and a sibling of the
+    /// namespace inlet; for a `SpawnFds` a sibling of each inlet it names.
+    /// Whether every handle was made.
+    func carry_handles(&var self, handles: &var PipeHandles, c: UnsafePointer<IoCall>) unsafe -> Bool {
+        if c[0].carry == CARRY_BEGIN {
+            guard let image = self.image.take() else {
+                return false
+            }
+            if self.namespace == None {
+                return false
+            }
+            let sibling = try self.namespace!.mint() catch { return false }
+            handles.put(0, move image)
+            handles.put(1, move sibling)
+        } else if c[0].carry == CARRY_FDS {
+            var i = 0
+            while i < c[0].carry_count && i < 4 {
+                let at = c[0].carry_conns[i]
+                if at < 0 || at >= self.inlets.len() || self.inlets[at] == None {
+                    return false
+                }
+                let sibling = try self.inlets[at]!.mint() catch { return false }
+                handles.put(i, move sibling)
+                i = i + 1
+            }
+        }
+        true
     }
 
     /// Post the request `c` describes on connection `conn`'s inlet, with no
@@ -441,6 +492,18 @@ func take_carried(msg: &var PipeMsg, slot: Int) -> PipeInlet? {
     None
 }
 
+/// The memory a message carries in handle slot `slot`, none when that slot
+/// holds anything else.
+func take_memory(msg: &var PipeMsg, slot: Int) -> Memory? {
+    if let h = msg.handles[slot].take() {
+        match h {
+            case Memory(m) -> { return move m },
+            case _ -> {},
+        }
+    }
+    None
+}
+
 /// The process's kept handles, by their address. Copy it freely.
 struct View {
     at: UInt
@@ -555,7 +618,7 @@ func _start(boot: UInt) unsafe -> Never {
     var kept = Kept(system: None, process: None, pool: None, clock: None, namespace: None,
                     piped: None, proc: None, signals: None, guard_memory: None,
                     guard_map: None, held: Vector<Held>(), early_a: None, early_b: None,
-                    inlets: Vector<PipeInlet?>(), claim: None)
+                    inlets: Vector<PipeInlet?>(), claim: None, image: None)
     KEPT_AT = ((&var kept) as UnsafePointer<Kept>) as UInt
     var layout = Layout(sp: 0, argc: 0, argv: 0, envp: 0)
     start(boot, &var kept, &var layout)
@@ -622,6 +685,14 @@ func start(boot: UInt, kept: &var Kept, layout: &var Layout) unsafe {
 
     // The handles the record names that the process keeps.
     kept.namespace = take_inlet(&var set[0], TAG_NAMESPACE, "TAG_NAMESPACE")
+    if kept.namespace != None {
+        let held = try kept.namespace!.rights() catch {
+            panic("sosposix: start-up: the namespace inlet's rights cannot be read: {}", error)
+        }
+        try check_namespace_rights(held) catch {
+            refuse(&error)
+        }
+    }
     kept.piped = take_inlet(&var set[0], TAG_PIPED, "TAG_PIPED")
     kept.proc = take_inlet(&var set[0], TAG_PROC, "TAG_PROC")
     if var signals = set[0].take(TAG_SIGNALS) {

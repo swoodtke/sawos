@@ -4,11 +4,12 @@
 // block is laid as the Linux initial stack is, and every refusal names its
 // field or its tag.
 
-import procproto.{BlockBuilder, FdKind, FD_ROOM, RECORD_HEADER_BYTES, RECORD_EXEC,
-                  RecordError, RecordHeader, TAG_FD, TAG_POOL, TAG_RECORD, TAG_SYSTEM, fd_tag,
-                  write_header}
-import sosposix.core.start.{AUX_BYTES, Boot, BootKind, Measure, POSIX_STACK_LEN, StartError,
-                            adopt, check_system, check_tags, describe, measure, page_up, tag_name}
+import procproto.{BlockBuilder, BlockError, FdKind, FD_ROOM, RECORD_HEADER_BYTES, RECORD_EXEC,
+                  RecordError, RecordHeader, TAG_FD, TAG_NAMESPACE, TAG_POOL, TAG_RECORD,
+                  TAG_SYSTEM, fd_tag, write_header}
+import sosposix.core.start.{AUX_BYTES, Boot, BootKind, INLET_MINT, INLET_TRANSFER, Measure,
+                            POSIX_STACK_LEN, StartError, adopt, check_namespace_rights,
+                            check_system, check_tags, describe, measure, page_up, tag_name}
 import sosposix.cabi.views.{Fd, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{stat_at}
@@ -442,7 +443,7 @@ func blank_state() {
     while i < FD_ROOM {
         check(not s.fds[i].open, "no fd is open")
         check(s.path_slot[i] == -1, "no connection holds a path block")
-        check(s.conn_flags[i] == FLAGS_INHERITED, "each connection is read and write")
+        check(s.conn_flags[i] == 2 && FLAGS_INHERITED == 2, "each connection is read and write")
         check(s.dir_cookie[i] == 0 && s.dir_pos[i] == 0, "and at the start of its directory")
         i = i + 1
     }
@@ -453,9 +454,9 @@ func blank_state() {
     }
 }
 
-/// An inherited descriptor's connection is read and write, since nothing says
-/// otherwise, and a directory's path the record gave is held to `PATH_MAX`
-/// when a path is taken from it.
+/// An inherited descriptor whose record gives it no flags (`fd()`) is read and
+/// write, and a directory's path the record gave is held to `PATH_MAX` when a
+/// path is taken from it.
 func inherited() unsafe {
     reset()
     let record = standard_record()
@@ -506,11 +507,128 @@ func inherited() unsafe {
 
 unsafe static var X_NAME: [UInt8; 4] = [0; 4]
 
+/// The namespace inlet the core's own spawns spend `Mint` and `Transfer` of: an
+/// inlet that lacks either is refused, naming the tag and the right.
+func namespace_rights() {
+    check(INLET_TRANSFER == 1 && INLET_MINT == 2, "the kernel's bits")
+    match check_namespace_rights(INLET_MINT | INLET_TRANSFER | 0x300) {
+        case Ok(_) -> {},
+        case Err(_) -> check(false, "an inlet with both is taken"),
+    }
+    match check_namespace_rights(INLET_TRANSFER | 0x300) {
+        case Err(e) -> {
+            check(e == StartError.MissingRight(TAG_NAMESPACE, "Mint"), "without Mint")
+            check(describe(&e) == "the handle under TAG_NAMESPACE lacks Mint",
+                  "refused by its tag and right")
+        },
+        case Ok(_) -> check(false, "an inlet without Mint is refused"),
+    }
+    match check_namespace_rights(INLET_MINT | 0x300) {
+        case Err(e) -> check(e == StartError.MissingRight(TAG_NAMESPACE, "Transfer"), "without Transfer"),
+        case Ok(_) -> check(false, "an inlet without Transfer is refused"),
+    }
+    match check_namespace_rights(0) {
+        case Err(e) -> check(e == StartError.MissingRight(TAG_NAMESPACE, "Mint"), "with neither, Mint is named"),
+        case Ok(_) -> check(false, "an inlet with no rights is refused"),
+    }
+}
+
+/// The access mode and status flags an fd answers, as the wire has them.
+func flags_of(fd: Int) -> UInt32 {
+    match status_flags(Fd(number: fd)) {
+        case Ok(f) -> {
+            var w: UInt32 = 0
+            match f.access {
+                case ReadOnly -> {},
+                case WriteOnly -> { w = 1 },
+                case ReadWrite -> { w = 2 },
+            }
+            if f.append { w = w | 0x400 }
+            if f.nonblock { w = w | 0x800 }
+            w
+        },
+        case Err(_) -> 0xFFFF,
+    }
+}
+
+/// An fd record's flags reach the state: each inherited descriptor answers
+/// the access mode and status flags its record carries.
+func inherited_flags() {
+    reset()
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.fd_flags(3, FdKind.Regular, "", 0)
+    try! b.fd_flags(4, FdKind.Pipe, "", 1)
+    try! b.fd_flags(5, FdKind.Terminal, "", 2 | 0x800)
+    try! b.fd_flags(6, FdKind.Regular, "", 1 | 0x400)
+    try! b.fd(7, FdKind.Pipe, "")
+    let block = try! b.finish()
+    let h = header(block.len())
+    let record = record_of(&h, &block)
+    var boot = boot_with(&[TAG_RECORD, TAG_POOL, fd_tag(3), fd_tag(4), fd_tag(5), fd_tag(6),
+                           fd_tag(7)])
+    let m = try! measure(&record)
+    var mem = region(m.stack_len)
+    let top = address(&var mem) + (m.stack_len as UInt)
+    let _ = try! adopt(&record, &var boot, top)
+    check(flags_of(3) == 0 && flags_of(4) == 1 && flags_of(5) == (2 | 0x800) && flags_of(6) == (1 | 0x400),
+          "each fd answers the flags its record carries")
+    check(flags_of(7) == 2, "one made with fd() is read and write")
+}
+
+/// A working directory of `len` bytes, as a record.
+func record_cwd(len: Int) -> Vector<UInt8> {
+    var cwd = StringBuilder()
+    try! cwd.append("/")
+    var i = 1
+    while i < len {
+        try! cwd.append(Byte(0x61))
+        i = i + 1
+    }
+    var b = try! BlockBuilder(cwd: cwd.build())
+    try! b.arg("p")
+    let block = try! b.finish()
+    let h = header(block.len())
+    record_of(&h, &block)
+}
+
+/// The core keeps a working directory in a buffer of `PATH_MAX` bytes, so a
+/// record's is shorter than that.
+func cwd_length() {
+    reset()
+    let fits = record_cwd(4095)
+    var boot = boot_with(&[TAG_RECORD, TAG_POOL])
+    let m = try! measure(&fits)
+    var mem = region(m.stack_len)
+    let top = address(&var mem) + (m.stack_len as UInt)
+    let _ = try! adopt(&fits, &var boot, top)
+    let long = record_cwd(4096)
+    match measure(&long) {
+        case Ok(_) -> check(false, "a directory of PATH_MAX bytes is refused by measure"),
+        case Err(e) -> check(e == StartError.CwdLength(4096), "measure names the length"),
+    }
+    var boot2 = boot_with(&[TAG_RECORD, TAG_POOL])
+    var mem2 = region(m.stack_len)
+    let top2 = address(&var mem2) + (m.stack_len as UInt)
+    match adopt(&long, &var boot2, top2) {
+        case Ok(_) -> check(false, "a directory of PATH_MAX bytes is refused by adopt"),
+        case Err(e) -> check(e == StartError.CwdLength(4096), "adopt names the length"),
+    }
+    check(describe(&StartError.CwdLength(4096))
+          == "the spawn record's working directory of 4096 bytes is not shorter than PATH_MAX",
+          "the refusal names the length")
+    check(describe(&StartError.Record(RecordError.Block(BlockError.BadFlags(5, 7))))
+          == "the spawn record's block is not laid out as its layout says: the flags of fd 5, 7, are not an access mode and the status flags",
+          "a refused fd's flags are named")
+}
+
 func main() {
     blank_state()
     reset()
     blank_state()
     inherited()
+    namespace_rights()
+    inherited_flags()
+    cwd_length()
     record_to_state()
     exec_state()
     refusals()

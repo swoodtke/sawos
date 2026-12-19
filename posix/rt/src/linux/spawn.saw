@@ -1,0 +1,139 @@
+//! `__sos_posix_spawn`: the Linux front end's `posix_spawn`.
+//!
+//! The musl overlay's `posix_spawn.c` reads musl's file-action list and
+//! attribute block, whose layouts are musl's internal ones, into two plain
+//! arrays (`posix/musl/sos/sos_spawn.h`): the file actions in the order they
+//! were added, and one attribute record that also carries the count of
+//! actions and whether the name is searched along `PATH`. This reads those
+//! through `cabi`'s views, turns them into the core's `SpawnAction`s and
+//! `SpawnAttrs`, and calls the core's `spawn`. It answers the pid or the
+//! negated errno, which the overlay turns into `posix_spawn`'s own answer.
+
+import procproto.{ARG_MAX}
+import sosposix.cabi.views.{CBytes, Path, bytes, cstrings, long_string, path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.sigstate.{SigSet}
+import sosposix.core.spawn.{SpawnAction, SpawnAttrs, spawn}
+import sosposix.linux.layout.{SPAWN_ATTR, SPAWN_OP}
+import sosposix.linux.numbers.{O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL,
+                               O_NOOPS, O_NONBLOCK, O_PATH, O_TRUNC, mode_of, only,
+                               open_flags_of}
+import sosposix.linux.ret.{ret, ret_errno}
+
+/// The file actions' numbers, musl's `FDOP_*`.
+static OP_CLOSE: UInt64 = 1
+static OP_DUP2: UInt64 = 2
+static OP_OPEN: UInt64 = 3
+static OP_CHDIR: UInt64 = 4
+static OP_FCHDIR: UInt64 = 5
+
+/// The attribute flags `posix_spawn` acts on, musl's, and the one this
+/// backend adds.
+static SPAWN_SETPGROUP: UInt64 = 2
+static SPAWN_SETSIGDEF: UInt64 = 4
+static SPAWN_SETSIGMASK: UInt64 = 8
+static SPAWN_SETSID: UInt64 = 128
+static SPAWN_NOSPAWN_NP: UInt64 = 256
+
+/// The overlay's `__sos_posix_spawn(path, pathenv, ops, attr, argv, envp)`:
+/// the executable's path, the `PATH` to search, the file actions (`attr`'s
+/// count of them), the attributes, argv and envp. It answers the pid, or
+/// `-errno`.
+@export("__sos_posix_spawn")
+public func sos_posix_spawn(path_at: Int, pathenv_at: Int, ops_at: Int, attr_at: Int,
+                            argv_at: Int, envp_at: Int) -> Int {
+    let file = try path(path_at) catch { return ret_errno(error) }
+    let attr_view = try bytes(attr_at, SPAWN_ATTR.size) catch { return ret_errno(error) }
+    let search = attr_view.load(SPAWN_ATTR.search.offset, SPAWN_ATTR.search.width) != 0
+    // The `PATH` is read only to search along it, and is not a path: it may
+    // be longer than one.
+    var pathenv = Path(addr: 0, len: 0)
+    if search {
+        pathenv = try long_string(pathenv_at, ARG_MAX) catch { return ret_errno(error) }
+    }
+    let flags = attr_view.load(SPAWN_ATTR.flags.offset, SPAWN_ATTR.flags.width)
+    var attrs = SpawnAttrs.none()
+    if (flags & SPAWN_SETPGROUP) != 0 {
+        attrs.set_pgroup = true
+        attrs.pgroup = Int32.from(truncating: attr_view.load(SPAWN_ATTR.pgrp.offset,
+                                                             SPAWN_ATTR.pgrp.width)) as Int
+    }
+    if (flags & SPAWN_SETSID) != 0 {
+        attrs.new_session = true
+    }
+    if (flags & SPAWN_SETSIGMASK) != 0 {
+        attrs.set_mask = true
+        attrs.mask = SigSet(bits: attr_view.load(SPAWN_ATTR.sigmask.offset,
+                                                 SPAWN_ATTR.sigmask.width))
+    }
+    if (flags & SPAWN_SETSIGDEF) != 0 {
+        attrs.set_default = true
+        attrs.default_set = SigSet(bits: attr_view.load(SPAWN_ATTR.sigdefault.offset,
+                                                        SPAWN_ATTR.sigdefault.width))
+    }
+    attrs.no_spawn = (flags & SPAWN_NOSPAWN_NP) != 0
+    let nops = Int32.from(truncating: attr_view.load(SPAWN_ATTR.nops.offset,
+                                                     SPAWN_ATTR.nops.width)) as Int
+    let actions = try actions_of(ops_at, nops) catch { return ret_errno(error) }
+    let argv = try cstrings(argv_at, ARG_MAX) catch { return ret_errno(error) }
+    let envp = try cstrings(envp_at, ARG_MAX) catch { return ret_errno(error) }
+    ret(spawn(file, search, pathenv, &actions, &attrs, &argv, &envp))
+}
+
+/// The `count` file actions of the array at `at`, in order.
+func actions_of(at: Int, count: Int) -> Result<Vector<SpawnAction>, Errno> {
+    var out = Vector<SpawnAction>()
+    if count == 0 {
+        return move out
+    }
+    if count < 0 {
+        return Errno.EINVAL
+    }
+    let ops = try bytes(at, count * SPAWN_OP.size)
+    var i = 0
+    while i < count {
+        let action = try action_at(&ops, i * SPAWN_OP.size)
+        try out.push(action) catch {
+            return Errno.ENOMEM
+        }
+        i = i + 1
+    }
+    return move out
+}
+
+/// The file action whose record begins at `base` in `ops`.
+func action_at(ops: &CBytes, base: Int) -> Result<SpawnAction, Errno> {
+    let op = ops.load(base + SPAWN_OP.op.offset, SPAWN_OP.op.width)
+    let fd = Int32.from(truncating: ops.load(base + SPAWN_OP.fd.offset, SPAWN_OP.fd.width)) as Int
+    let src = Int32.from(truncating: ops.load(base + SPAWN_OP.srcfd.offset,
+                                              SPAWN_OP.srcfd.width)) as Int
+    if op == OP_CLOSE {
+        return SpawnAction.Close(fd)
+    }
+    if op == OP_DUP2 {
+        return SpawnAction.Dup2(src, fd)
+    }
+    if op == OP_FCHDIR {
+        return SpawnAction.Fchdir(fd)
+    }
+    if op != OP_OPEN && op != OP_CHDIR {
+        return Errno.EINVAL
+    }
+    let name = try path(Int.from(truncating: ops.load(base + SPAWN_OP.path.offset,
+                                                      SPAWN_OP.path.width)))
+    if op == OP_CHDIR {
+        return SpawnAction.Chdir(name)
+    }
+    let word = Int32.from(truncating: ops.load(base + SPAWN_OP.oflag.offset,
+                                               SPAWN_OP.oflag.width)) as Int
+    if not only(word, O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK |
+                      O_DIRECTORY | O_CLOEXEC | O_PATH | O_NOOPS) {
+        return Errno.EINVAL
+    }
+    guard let flags = open_flags_of(word) else {
+        return Errno.EINVAL
+    }
+    let mode = mode_of(Int.from(truncating: ops.load(base + SPAWN_OP.mode.offset,
+                                                     SPAWN_OP.mode.width)))
+    return SpawnAction.Open(fd, name, flags, mode)
+}

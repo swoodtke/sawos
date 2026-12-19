@@ -24,11 +24,17 @@ import sosposix.core.names.{chdir, cwd, make_dir_at, unlink_at}
 import sosposix.core.ns.{Dir}
 import sosposix.core.pipes.{make_pipe}
 import sosposix.core.poll.{POLLIN, PollItem, poll}
+import sosposix.core.procs.{kill, wait}
+import sosposix.core.spawn.{SpawnAction, SpawnAttrs, spawn}
 import sosposix.core.table.{Access, Mode, OpenFlags, close, dup, set_fd_cloexec}
 
 unsafe static var LINE: [UInt8; 100] = [0; 100]
 unsafe static var PATH0: [UInt8; 100] = [0; 100]
 unsafe static var DATA: [UInt8; 65_536] = [0; 65_536]
+
+/// The strings of a spawn's argv, and one long one.
+unsafe static var STRINGS: [UInt8; 256] = [0; 256]
+unsafe static var LONG: [UInt8; 20_000] = [0; 20_000]
 
 /// Write `text` and a newline to fd 1.
 func say(text: String) unsafe {
@@ -52,6 +58,18 @@ func cstr(text: String) unsafe -> Path {
     }
     at[n] = 0
     Path(addr: at as UInt, len: n)
+}
+
+/// `text` as a string of a spawn, at `at` in the strings.
+func string_at(at: Int, text: String) unsafe -> Path {
+    let base = ((&var STRINGS[0]) as UnsafePointer<UInt8>)
+    var n = 0
+    while n < text.len() {
+        base[at + n] = text.byte_at(n)
+        n = n + 1
+    }
+    base[at + n] = 0
+    Path(addr: (base as UInt) + (at as UInt), len: n)
 }
 
 func data() unsafe -> UInt {
@@ -239,6 +257,69 @@ func ipccosts_main() -> Int32 {
     let _ = chdir(cstr("/"))
     let _ = unlink_at(at, cstr("/tmp/x"), false)
     let _ = unlink_at(at, cstr("/tmp/d"), true)
+    spawns(at, m)
     say("ipccosts: done")
     return 55
+}
+
+/// A spawn of `/bin/procs`'s `child-exit` with `argv` and the descriptors this
+/// process holds: the traps it costs, and its pid.
+func spawn_cost(what: String, extra: Path?) unsafe -> Int {
+    let program = string_at(0, "/bin/procs")
+    var argv = Vector<Path>()
+    try! argv.push(program)
+    try! argv.push(string_at(16, "child-exit"))
+    try! argv.push(string_at(32, "0"))
+    if let more = extra {
+        try! argv.push(more)
+    }
+    let envp = Vector<Path>()
+    let actions = Vector<SpawnAction>()
+    let a = traps()
+    let made = spawn(program, false, string_at(48, "/bin"), &actions, &SpawnAttrs.none(), &argv, &envp)
+    let b = traps()
+    cost(what, a, b)
+    match made {
+        case Ok(pid) -> pid,
+        case Err(_) -> 0 - 1,
+    }
+}
+
+/// What a process costs: a spawn with the one descriptor this process holds
+/// (an image's open, its `Image` and the description's release, the request's
+/// `SpawnBegin`, `SpawnFds` and `SpawnGo`, each a call, and a sibling made for
+/// the namespace and each fd), the same with more descriptors, with a block of
+/// three pieces, the wait and the kill.
+func spawns(at: Dir, m: Mode) unsafe {
+    let first = spawn_cost("spawn with fd 1 alone", None)
+    var a = traps()
+    let _ = wait(first, 0)
+    var b = traps()
+    cost("wait for a child", a, b)
+
+    let f0 = fd_of(open_at(at, cstr("/etc/motd"), ro(), m))
+    let f1 = fd_of(open_at(at, cstr("/etc/motd"), ro(), m))
+    let f2 = fd_of(open_at(at, cstr("/etc/motd"), ro(), m))
+    let f3 = fd_of(open_at(at, cstr("/etc/motd"), ro(), m))
+    let second = spawn_cost("spawn with five descriptors", None)
+    let _ = wait(second, 0)
+    let _ = close(Fd(number: f0))
+    let _ = close(Fd(number: f1))
+    let _ = close(Fd(number: f2))
+    let _ = close(Fd(number: f3))
+
+    var i = 0
+    while i < 19_999 {
+        LONG[i] = 0x78
+        i = i + 1
+    }
+    LONG[19_999] = 0
+    let third = spawn_cost("spawn with a block of three pieces",
+                           Path(addr: ((&var LONG[0]) as UnsafePointer<UInt8>) as UInt, len: 19_999))
+    let _ = wait(third, 0)
+
+    a = traps()
+    let _ = kill(0 - 1000, 0)
+    b = traps()
+    cost("kill", a, b)
 }

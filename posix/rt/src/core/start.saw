@@ -30,12 +30,13 @@
 //! reads (`argc`, `argv`, `envp`, then the auxiliary vector).
 
 import procproto.{BlockError, RecordError, RecordView, BlockView, FdKind, FD_ROOM,
-                  RECORD_HEADER_BYTES, RECORD_EXEC, RECORD_VERSION, TAG_SYSTEM, TAG_RECORD, TAG_POOL,
+                  RECORD_HEADER_BYTES, RECORD_EXEC, RECORD_NOSPAWN, RECORD_VERSION, TAG_SYSTEM, TAG_RECORD, TAG_POOL,
                   TAG_NAMESPACE, TAG_PIPED, TAG_PROC, TAG_SIGNALS, TAG_FD, fd_tag,
                   read_record}
 import nsproto.{FileKind}
+import sosposix.cabi.views.{PATH_MAX}
 import sosposix.core.sigstate.{begin}
-import sosposix.core.state.{STATE, FdEntry, CLOSED}
+import sosposix.core.state.{STATE, FdEntry, CLOSED, FLAGS_INHERITED}
 
 static_assert((FdKind.Regular as UInt8) == (FileKind.Regular as UInt8),
               "a regular file is one number in the record and in nsproto")
@@ -71,6 +72,12 @@ public enum StartError {
     case FdNumber(number: Int),
     /// Two fd records of one number.
     case FdTwice(number: Int),
+    /// A working directory of `len` bytes, which is not below `PATH_MAX`, so
+    /// no absolute path can be made from it.
+    case CwdLength(len: Int),
+    /// A handle under a tag that lacks a right the core spends, by the tag
+    /// and the right's name.
+    case MissingRight(tag: UInt, right: String),
 }
 
 @synthesize
@@ -163,6 +170,8 @@ public func describe(error: &StartError) -> String {
         case NotKind(tag, want) -> "the handle under {tag_name(tag)} is not {kind_name(want)}",
         case FdNumber(number) -> "fd {number} is outside the fd table",
         case FdTwice(number) -> "the spawn record names fd {number} twice",
+        case CwdLength(len) -> "the spawn record's working directory of {len} bytes is not shorter than PATH_MAX",
+        case MissingRight(tag, right) -> "the handle under {tag_name(tag)} lacks {right}",
     }
 }
 
@@ -176,6 +185,7 @@ func describe_block(error: &BlockError) -> String {
         case Negative -> "a count or length has its top bit set",
         case CwdNul -> "the working directory holds a NUL or does not end at one",
         case BadPath(number) -> "the path of fd {number} is not an absolute path with no NUL",
+        case BadFlags(number, flags) -> "the flags of fd {number}, {flags}, are not an access mode and the status flags",
     }
 }
 
@@ -208,6 +218,26 @@ public func check_system(word: UInt, kind: BootKind) -> Result<Void, StartError>
     }
     if kind != BootKind.System {
         return StartError.NotKind(TAG_SYSTEM, BootKind.System)
+    }
+    return
+}
+
+/// The rights of an inlet the core spends on the namespace's: the kernel's
+/// `PipeInletRight.Transfer` and `PipeInletRight.Mint` bits, which the kernel
+/// side holds equal to its own.
+public static INLET_TRANSFER: UInt32 = 1
+public static INLET_MINT: UInt32 = 2
+
+/// Check that the namespace inlet, whose rights word is `rights`, carries the
+/// two rights the core's spawns spend: `Mint`, to make the child's namespace a
+/// sibling of it, and `Transfer`, to send that sibling. An inlet without
+/// them is a skew with the launcher, as a missing tag is.
+public func check_namespace_rights(rights: UInt32) -> Result<Void, StartError> {
+    if (rights & INLET_MINT) == 0 {
+        return StartError.MissingRight(TAG_NAMESPACE, "Mint")
+    }
+    if (rights & INLET_TRANSFER) == 0 {
+        return StartError.MissingRight(TAG_NAMESPACE, "Transfer")
     }
     return
 }
@@ -282,12 +312,22 @@ func places(view: &BlockView, totals: &Totals, top: UInt) -> Places {
            vectors_at: sp, vector_bytes: vector_bytes, sp: sp)
 }
 
+/// The record's working directory is shorter than `PATH_MAX`: the core keeps
+/// it in a buffer of that length, and no path made from a longer one fits.
+func check_cwd(view: &RecordView) -> Result<Void, StartError> {
+    if view.block.cwd_len >= PATH_MAX {
+        return StartError.CwdLength(view.block.cwd_len)
+    }
+    return
+}
+
 /// Read `record` and say how long a stack its arguments need. The record is
 /// held to its layout here, so `adopt` finds it sound.
 public func measure(record: &[UInt8]) -> Result<Measure, StartError> {
     let view = try read_record(&record) catch {
         return StartError.Record(error)
     }
+    try check_cwd(&view)
     let end = RECORD_HEADER_BYTES + view.header.block_len
     borrow let block = record[RECORD_HEADER_BYTES..end] {
         let found = totals(&view.block, &block)
@@ -331,6 +371,7 @@ public func adopt<B: Boot>(record: &[UInt8], boot: &var B,
     let view = try read_record(&record) catch {
         return StartError.Record(error)
     }
+    try check_cwd(&view)
     let end = RECORD_HEADER_BYTES + view.header.block_len
     borrow let block = record[RECORD_HEADER_BYTES..end] {
         return adopt_block(&view, &block, &var boot, top)
@@ -377,6 +418,7 @@ func adopt_block<B: Boot>(view: &RecordView, block: &[UInt8], boot: &var B,
     let _ = put_string(at.cwd_at, &block, cwd.offset, cwd.len)
 
     var table = empty_table()
+    var flags: [UInt32; FD_ROOM] = [FLAGS_INHERITED; FD_ROOM]
     var path_at = at.paths_at
     var fd_cursor = view.block.fds_at
     var n = 0
@@ -400,6 +442,7 @@ func adopt_block<B: Boot>(view: &RecordView, block: &[UInt8], boot: &var B,
                                  record_at.path_len)
         }
         table[number] = entry
+        flags[number] = record_at.flags
         fd_cursor = record_at.next
         n = n + 1
     }
@@ -415,12 +458,14 @@ func adopt_block<B: Boot>(view: &RecordView, block: &[UInt8], boot: &var B,
     STATE.blocked = header.blocked
     STATE.ignored = header.ignored
     STATE.exec = (header.flags & RECORD_EXEC) != 0
+    STATE.nospawn = (header.flags & RECORD_NOSPAWN) != 0
     // An exec's pending set and timer words are the caller's; a spawn's are
     // zero in the record, and are kept as they are.
     STATE.pending = header.pending
     STATE.timer_left = header.timer_left
     STATE.timer_interval = header.timer_interval
     STATE.fds = table
+    STATE.conn_flags = flags
     begin(header.blocked, header.ignored, header.pending)
     Layout(sp: at.sp, argc: view.block.argc, argv: argv, envp: envp)
 }

@@ -17,6 +17,9 @@ public static PATH_MAX: Int = 4096
 /// The most vectors of an `iovec` array.
 public static IOV_MAX: Int = 1024
 
+/// What a pointer costs in an argument vector.
+static POINTER_COST: Int = 8
+
 /// Bytes the core reads: `len` bytes at `addr`.
 public struct CBytes {
     addr: UInt,
@@ -96,6 +99,58 @@ public func path(addr: Int) unsafe -> Result<Path, Errno> {
         n = n + 1
     }
     return Errno.ENAMETOOLONG
+}
+
+/// The string at `addr` whose NUL lies within `limit` bytes: `E2BIG` when the
+/// scan has read that many and found none. It is the string a `PATH` is, which
+/// may be longer than a path is allowed to be.
+public func long_string(addr: Int, limit: Int) unsafe -> Result<Path, Errno> {
+    let at = UInt.from(truncating: addr)
+    let p = at as UnsafePointer<UInt8>
+    var n = 0
+    while p[n] != 0 {
+        n = n + 1
+        if n > limit {
+            return Errno.E2BIG
+        }
+    }
+    return Path(addr: at, len: n)
+}
+
+/// The strings of the null-terminated array of C strings at `addr` (an `argv`
+/// or an `envp`), in order, none for an array at address 0. Each string costs
+/// its bytes, its NUL and a pointer, and the array one pointer for its
+/// terminator, as a program counts its arguments; an array that costs more
+/// than `limit` is `E2BIG`, found before the scan has read further than that
+/// many bytes.
+public func cstrings(addr: Int, limit: Int) unsafe -> Result<Vector<Path>, Errno> {
+    var out = Vector<Path>()
+    if addr == 0 {
+        return move out
+    }
+    let words = UInt.from(truncating: addr) as UnsafePointer<UInt>
+    var cost = POINTER_COST
+    var i = 0
+    while words[i] != 0 {
+        let at = words[i]
+        let p = at as UnsafePointer<UInt8>
+        var n = 0
+        while p[n] != 0 {
+            n = n + 1
+            if n > limit {
+                return Errno.E2BIG
+            }
+        }
+        cost = cost + n + 1 + POINTER_COST
+        if cost > limit {
+            return Errno.E2BIG
+        }
+        try out.push(Path(addr: at, len: n)) catch {
+            return Errno.ENOMEM
+        }
+        i = i + 1
+    }
+    return move out
 }
 
 /// The `count` vectors of the `iovec` array at `addr`, as views. A count

@@ -2,7 +2,8 @@
 
 import nsproto.{FileKind}
 import procproto.{FD_ROOM}
-import sosposix.cabi.views.{CBytes, bytes, bytes_mut, fd, iovecs, iovecs_mut, path}
+import procproto.{ARG_MAX}
+import sosposix.cabi.views.{CBytes, bytes, bytes_mut, cstrings, fd, iovecs, iovecs_mut, path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{Stat, open_at, read, read_at, read_dir, read_vec, seek, set_status_flags,
                             stat_at, stat_fd, write_at}
@@ -18,7 +19,9 @@ import sosposix.core.names.{UTIME_NOW, access_at, chdir, chdir_fd, chmod_at, chm
 import sosposix.core.ns.{Dir}
 import sosposix.core.ops.{exit, thread_id, random_fill}
 import sosposix.core.pipes.{make_pipe}
+import sosposix.core.procs.{kill, wait}
 import sosposix.core.poll.{PollItem, poll}
+import sosposix.core.spawn.{exec}
 import sosposix.core.start.{AUX_BYTES}
 import sosposix.core.table.{close, dup, dup_from, dup_to, fd_cloexec, set_fd_cloexec, status_flags}
 import sosposix.linux.layout.{DIRENT64, RLIMIT, STAT, STATFS, SYSINFO, TIMESPEC, TIMEVAL, UTSNAME,
@@ -32,16 +35,17 @@ import sosposix.linux.numbers.{AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RE
                                INT_BYTES, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
                                MAP_PRIVATE, MAP_SHARING_MASK, O_ACCMODE, O_APPEND, O_CLOEXEC,
                                O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_NOOPS, O_PATH, O_TRUNC,
-                               PIPE_FLAGS, POLLFD_BYTES, clock_of, dir_of, id_of, ioctl_shape,
+                               PIPE_FLAGS, POLLFD_BYTES, RUSAGE_BYTES, clock_of, dir_of, id_of, ioctl_shape,
                                mode_of, only, open_flags_of, owner_of, protection_of, resource_of,
                                status_flags_of, status_word, whence_of}
 import sosposix.linux.ret.{ret, ret_void, ret_errno}
+import sosposix.linux.spawn as _
 import sosposix.linux.syscall.{LinuxSyscall}
 
 /// The system calls the decoder has an arm for. The decoder's test calls each
 /// and holds every other number to `-ENOSYS`, so an arm that is added to the
 /// match and not to this list is red.
-public static ARMS: [LinuxSyscall; 79] = [LinuxSyscall.SetTidAddress,
+public static ARMS: [LinuxSyscall; 82] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Exit,
                                           LinuxSyscall.ExitGroup,
                                           LinuxSyscall.Write,
@@ -119,7 +123,10 @@ public static ARMS: [LinuxSyscall; 79] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Fchdir,
                                           LinuxSyscall.Getcwd,
                                           LinuxSyscall.Umask,
-                                          LinuxSyscall.Statfs]
+                                          LinuxSyscall.Statfs,
+                                          LinuxSyscall.Wait4,
+                                          LinuxSyscall.Kill,
+                                          LinuxSyscall.Execve]
 
 /// musl's one entry into the backend: a Linux system call by its number, with
 /// its six argument words. It converts the words, calls one core operation and
@@ -206,6 +213,10 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
         case Sendmsg -> ret_errno(Errno.EAFNOSUPPORT),
         case Futex -> futex(b),
         case Clone -> ret_errno(Errno.ENOSYS),
+        case Wait4 -> wait4(a, b, c, d),
+        case Kill -> ret_void(kill(Int32.from(truncating: a) as Int,
+                                   Int32.from(truncating: b) as Int)),
+        case Execve -> execve(a, b, c),
         case Brk -> ret(program_break()),
         case Mmap -> mmap(b, c, d, e, f),
         case Munmap -> ret_void(unmap(UInt.from(truncating: a), UInt.from(truncating: b))),
@@ -317,6 +328,33 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
         },
         case _ -> ret_errno(Errno.ENOSYS),
     }
+}
+
+/// `wait4(pid, status, options, rusage)`: the child's pid, its status word
+/// written where `status` points when there is one, and a `rusage` of zeros.
+func wait4(who_word: Int, status_at: Int, options_word: Int, rusage_at: Int) -> Int {
+    let who = Int32.from(truncating: who_word) as Int
+    let options = UInt32.from(truncating: options_word)
+    let status = if status_at != 0 { bytes_mut(status_at, INT_BYTES) } else { bytes_mut(0, 0) }
+    let usage = if rusage_at != 0 { bytes_mut(rusage_at, RUSAGE_BYTES) } else { bytes_mut(0, 0) }
+    let out = try status catch { return ret_errno(error) }
+    let zeros = try usage catch { return ret_errno(error) }
+    let got = try wait(who, options) catch { return ret_errno(error) }
+    if got.pid != 0 && status_at != 0 {
+        out.store(0, INT_BYTES, got.status as UInt64)
+    }
+    if rusage_at != 0 {
+        zeros.zero()
+    }
+    got.pid
+}
+
+/// `execve(path, argv, envp)`: only a failure returns.
+func execve(path_at: Int, argv_at: Int, envp_at: Int) -> Int {
+    let file = try path(path_at) catch { return ret_errno(error) }
+    let args = try cstrings(argv_at, ARG_MAX) catch { return ret_errno(error) }
+    let env = try cstrings(envp_at, ARG_MAX) catch { return ret_errno(error) }
+    ret_void(exec(file, &args, &env))
 }
 
 /// `mmap(addr, len, prot, flags, fd, off)`: the address is a hint the core need
