@@ -35,8 +35,8 @@
 import nsproto.{NAME_MAX, Request}
 import procproto.{ARG_MAX, BLOCK_HEADER_BYTES, FD_RECORD_BYTES, FD_ROOM, FDS_PER_MESSAGE,
                   FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP, FLAG_SETSID, ProcRequest,
-                  POINTER_BYTES, SPAWN_META_MAX, SPAWN_PIECE, AREA_LEN_MAX}
-import sosposix.cabi.views.{Fd, PATH_MAX, Path}
+                  SPAWN_META_MAX, SPAWN_PIECE, AREA_LEN_MAX}
+import sosposix.cabi.views.{CStrings, Fd, PATH_MAX, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{open_new, stat_at_checked}
 import sosposix.core.io.{CALL, CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE, NAMESPACE, NO_ADOPT,
@@ -107,6 +107,10 @@ struct Block {
     length: Int,
     arg_bytes: Int,
     fd_count: Int,
+    /// The bytes of argv's and envp's strings with their NULs that `length`
+    /// holds, and how many of them the copy has put in the block.
+    text: Int,
+    text_put: Int,
     /// The bytes in the staging buffer, the bytes already sent, and whether
     /// `SpawnBegin` has been.
     staged: Int,
@@ -119,7 +123,7 @@ unsafe static var STAGE: [UInt8; SPAWN_PIECE] = [0; SPAWN_PIECE]
 
 unsafe static var BLOCK: Block = Block(
     flags: 0, pgroup: 0, blocked: 0, ignored: 0, umask: 0, timer_left: 0, timer_interval: 0,
-    length: 0, arg_bytes: 0, fd_count: 0, staged: 0, sent: 0, begun: false)
+    length: 0, arg_bytes: 0, fd_count: 0, text: 0, text_put: 0, staged: 0, sent: 0, begun: false)
 
 /// Where the working directory's string was while a plan edits it.
 unsafe static var SAVED_CWD_AT: UInt = 0
@@ -137,18 +141,18 @@ static COLON: UInt8 = 0x3A
 /// working directory when relative. `actions` are applied in order to the
 /// child's fds and directory, then `attrs` to its state.
 public func spawn(path: Path, search: Bool, pathenv: Path, actions: &Vector<SpawnAction>,
-                  attrs: &SpawnAttrs, argv: &Vector<Path>,
-                  envp: &Vector<Path>) -> Result<Int, Errno> {
+                  attrs: &SpawnAttrs, argv: &CStrings,
+                  envp: &CStrings) -> Result<Int, Errno> {
     finish(launch(path, search, pathenv, &actions, &attrs, &argv, &envp, false))
 }
 
 /// Replace the process with the executable `path`, taken as it is. It answers
 /// only a failure: a process the server has replaced never sees the reply.
-public func exec(path: Path, argv: &Vector<Path>, envp: &Vector<Path>) -> Result<Void, Errno> {
+public func exec(path: Path, argv: &CStrings, envp: &CStrings) -> Result<Void, Errno> {
     finish(exec_checked(path, &argv, &envp))
 }
 
-func exec_checked(path: Path, argv: &Vector<Path>, envp: &Vector<Path>) -> Result<Void, Errno> {
+func exec_checked(path: Path, argv: &CStrings, envp: &CStrings) -> Result<Void, Errno> {
     let none = Vector<SpawnAction>()
     let _ = try launch(path, false, path, &none, &SpawnAttrs.none(), &argv, &envp, true)
     // The server ends the caller when it answers an exec; an answer means it
@@ -157,7 +161,7 @@ func exec_checked(path: Path, argv: &Vector<Path>, envp: &Vector<Path>) -> Resul
 }
 
 func launch(path: Path, search: Bool, pathenv: Path, actions: &Vector<SpawnAction>,
-            attrs: &SpawnAttrs, argv: &Vector<Path>, envp: &Vector<Path>,
+            attrs: &SpawnAttrs, argv: &CStrings, envp: &CStrings,
             replaces: Bool) unsafe -> Result<Int, Errno> {
     if STATE.nospawn {
         return Errno.EPERM
@@ -170,24 +174,12 @@ func launch(path: Path, search: Bool, pathenv: Path, actions: &Vector<SpawnActio
 }
 
 /// What argv and envp cost, a string its bytes, its NUL and a pointer and
-/// each vector a pointer for its end: `E2BIG` past `ARG_MAX`.
-func count_args(argv: &Vector<Path>, envp: &Vector<Path>) -> Result<Int, Errno> {
-    var total = 2 * POINTER_BYTES
-    var i = 0
-    while i < argv.len() {
-        total = total + argv[i].len + 1 + POINTER_BYTES
-        if total > ARG_MAX {
-            return Errno.E2BIG
-        }
-        i = i + 1
-    }
-    i = 0
-    while i < envp.len() {
-        total = total + envp[i].len + 1 + POINTER_BYTES
-        if total > ARG_MAX {
-            return Errno.E2BIG
-        }
-        i = i + 1
+/// each vector a pointer for its end: `E2BIG` past `ARG_MAX`. The two views
+/// hold their costs, which the scan that made them counted.
+func count_args(argv: &CStrings, envp: &CStrings) -> Result<Int, Errno> {
+    let total = argv.cost + envp.cost
+    if total > ARG_MAX {
+        return Errno.E2BIG
     }
     return total
 }
@@ -261,7 +253,7 @@ func end_plan() unsafe {
 }
 
 func plan_and_send(path: Path, search: Bool, pathenv: Path, actions: &Vector<SpawnAction>,
-                   attrs: &SpawnAttrs, argv: &Vector<Path>, envp: &Vector<Path>,
+                   attrs: &SpawnAttrs, argv: &CStrings, envp: &CStrings,
                    arg_bytes: Int, replaces: Bool) -> Result<Int, Errno> {
     var i = 0
     while i < actions.len() {
@@ -504,7 +496,7 @@ func try_image(path: Path) unsafe -> Result<Void, Errno> {
 
 /// Set up the request: its state from the attributes and the process, and its
 /// lengths, which the block's first piece is made against.
-func start_block(attrs: &SpawnAttrs, argv: &Vector<Path>, envp: &Vector<Path>, arg_bytes: Int,
+func start_block(attrs: &SpawnAttrs, argv: &CStrings, envp: &CStrings, arg_bytes: Int,
                  meta: Int, replaces: Bool) unsafe {
     var flags: UInt32 = 0
     var blocked_set = blocked().bits
@@ -534,38 +526,38 @@ func start_block(attrs: &SpawnAttrs, argv: &Vector<Path>, envp: &Vector<Path>, a
             flags = flags | FLAG_NOSPAWN
         }
     }
-    var strings = 0
-    var i = 0
-    while i < argv.len() {
-        strings = strings + argv[i].len + 1
-        i = i + 1
-    }
-    i = 0
-    while i < envp.len() {
-        strings = strings + envp[i].len + 1
-        i = i + 1
-    }
+    let strings = argv.text_bytes() + envp.text_bytes()
     BLOCK = Block(flags: flags, pgroup: attrs.pgroup, blocked: holdable(blocked_set),
                   ignored: holdable(ignored_set), umask: STATE.umask, timer_left: left,
                   timer_interval: interval, length: meta + strings, arg_bytes: arg_bytes,
-                  fd_count: plan_fd_count(), staged: 0, sent: 0, begun: false)
+                  fd_count: plan_fd_count(), text: strings, text_put: 0,
+                  staged: 0, sent: 0, begun: false)
 }
 
-/// Write the whole block through the staging buffer, then the last piece.
-func write_block(argv: &Vector<Path>, envp: &Vector<Path>) unsafe -> Result<Void, Errno> {
+/// Write the whole block through the staging buffer, then the last piece. The
+/// strings are read from the caller's memory as they are copied, and the
+/// length the request announced was counted from them earlier, so each is held
+/// to what is left of it and the copy as a whole to all of it: a string that
+/// has changed length since the count fails the call with `EFAULT`, as memory
+/// that is not what the caller promised does, before a byte past the announced
+/// length is sent.
+func write_block(argv: &CStrings, envp: &CStrings) unsafe -> Result<Void, Errno> {
     try put_u32(UInt32.from(truncating: argv.len()))
     try put_u32(UInt32.from(truncating: envp.len()))
     try put_u32(UInt32.from(truncating: BLOCK.fd_count))
     try put_u32(UInt32.from(truncating: cwd_len()))
     var i = 0
     while i < argv.len() {
-        try put_string(argv[i])
+        try put_entry(&argv, i)
         i = i + 1
     }
     i = 0
     while i < envp.len() {
-        try put_string(envp[i])
+        try put_entry(&envp, i)
         i = i + 1
+    }
+    if BLOCK.text_put != BLOCK.text {
+        return Errno.EFAULT
     }
     if STATE.cwd_len == 0 {
         try put(SLASH)
@@ -633,10 +625,28 @@ func put_from(at: UInt, n: Int) unsafe -> Result<Void, Errno> {
     return
 }
 
-/// A string of argv or envp and its NUL.
-func put_string(text: Path) -> Result<Void, Errno> {
-    try put_from(text.addr, text.len)
-    return try put(0)
+/// String `i` of `list` and its NUL. The string is read from the caller's
+/// memory now: it must still be as long as the strings counted leave room for,
+/// and each of its bytes read again as it is copied must be one that is not
+/// the NUL, or the call is `EFAULT`.
+func put_entry(list: &CStrings, i: Int) unsafe -> Result<Void, Errno> {
+    let text = try list.get(i, ARG_MAX)
+    if BLOCK.text_put + text.len + 1 > BLOCK.text {
+        return Errno.EFAULT
+    }
+    let from = text.addr as UnsafePointer<UInt8>
+    var k = 0
+    while k < text.len {
+        let byte = from[k]
+        if byte == 0 {
+            return Errno.EFAULT
+        }
+        try put(byte)
+        k = k + 1
+    }
+    try put(0)
+    BLOCK.text_put = BLOCK.text_put + text.len + 1
+    return
 }
 
 /// Send the staged bytes as the next piece: `SpawnBegin` with the request's

@@ -416,6 +416,11 @@ static void child_probe(int argc, char **argv)
 
 static char big[140000];
 
+/* The arguments of the spawn of many: the program, its mode, the count and
+ * MANY_ARGS strings. */
+#define MANY_ARGS 12000
+static char *many[MANY_ARGS + 4];
+
 static void fails(void)
 {
 	posix_spawn_file_actions_t fa;
@@ -554,7 +559,40 @@ static void fails(void)
 			check(err == E2BIG, "an environment past the bound is E2BIG");
 		}
 	}
+
+	/* Many short arguments: each costs two bytes and a pointer, so
+	 * MANY_ARGS of them are under ARG_MAX, and the child counts them and
+	 * reads each. */
+	{
+		char count[8];
+		char *noenv[1] = { 0 };
+		int n = 0;
+
+		snprintf(count, sizeof count, "%d", MANY_ARGS);
+		many[n++] = self;
+		many[n++] = "child-many";
+		many[n++] = count;
+		for (int i = 0; i < MANY_ARGS; i++)
+			many[n++] = "x";
+		many[n] = 0;
+		err = posix_spawn(&pid, self, 0, 0, many, noenv);
+		st = -1;
+		if (err == 0 && waitpid(pid, &st, 0) != pid)
+			st = -1;
+		check(err == 0 && exited(st, 0), "an argv of thousands of short arguments reaches the child whole");
+	}
 	check(waitpid(-1, &st, 0) == -1 && errno == ECHILD, "every child was reaped");
+}
+
+/* The child of the many-arguments spawn: `argv[2]` more arguments, each `x`. */
+static void child_many(int argc, char **argv)
+{
+	int n = atoi(argv[2]);
+	int ok = argc == n + 3;
+
+	for (int i = 0; ok && i < n; i++)
+		ok = strcmp(argv[3 + i], "x") == 0;
+	exit(ok ? 0 : 1);
 }
 
 /* The child of `fails`: its third argument is `big`'s first `argv[2]` bytes. */
@@ -684,6 +722,8 @@ int main(int argc, char **argv)
 		child_probe(argc, argv);
 	if (strcmp(mode, "child-len") == 0)
 		child_len(argv);
+	if (strcmp(mode, "child-many") == 0)
+		child_many(argc, argv);
 	if (strcmp(mode, "child-flags") == 0)
 		child_flags(argc, argv);
 

@@ -16,7 +16,7 @@
 
 import posixport
 import sosposix.linux.decode
-import sosposix.cabi.views.{CBytes, Fd, Path}
+import sosposix.cabi.views.{CBytes, CStrings, Fd, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.info.{getpid}
 import sosposix.core.io.{write}
@@ -34,6 +34,28 @@ unsafe static var LINE: [UInt8; 100] = [0; 100]
 /// goes.
 unsafe static var STRINGS: [UInt8; 2048] = [0; 2048]
 unsafe static var STRINGS_AT: Int = 0
+
+/// A pointer's bytes in the cost of an argument.
+static POINTER: Int = 8
+
+/// The pointers of the two arrays a call is given, argv's first.
+unsafe static var VIEW_PTRS: [UInt; 32] = [0; 32]
+
+/// `paths` as the array of C strings a call takes, its pointers in slot
+/// `slot` of `VIEW_PTRS` (0 or 1), with what it costs as a program counts it.
+func cs(paths: &Vector<Path>, slot: Int) unsafe -> CStrings {
+    let base = slot * 16
+    var cost = POINTER
+    var i = 0
+    while i < paths.len() {
+        VIEW_PTRS[base + i] = paths[i].addr
+        cost = cost + paths[i].len + 1 + POINTER
+        i = i + 1
+    }
+    VIEW_PTRS[base + i] = 0
+    let at = ((&var VIEW_PTRS[base]) as UnsafePointer<UInt>) as UInt
+    CStrings(addr: at, count: paths.len(), cost: cost)
+}
 
 /// One string of more than `ARG_MAX` bytes.
 unsafe static var BIG: [UInt8; 140_000] = [0; 140_000]
@@ -117,7 +139,7 @@ func exited(code: Int) -> UInt32 {
 
 /// Spawn `/bin/procs` with `mode` and `arg` and the actions and attributes
 /// given, in no environment: the pid, or the error as `pid_of` has it.
-func start(mode: String, arg: String, actions: &Vector<SpawnAction>, attrs: &SpawnAttrs) unsafe -> Int {
+func start(mode: String, arg: String, actions: &Vector<SpawnAction>, attrs: &SpawnAttrs) -> Int {
     let program = str("/bin/procs")
     var argv = Vector<Path>()
     try! argv.push(program)
@@ -126,10 +148,10 @@ func start(mode: String, arg: String, actions: &Vector<SpawnAction>, attrs: &Spa
         try! argv.push(str(arg))
     }
     let envp = Vector<Path>()
-    pid_of(spawn(program, false, str("/bin"), &actions, &attrs, &argv, &envp))
+    pid_of(spawn(program, false, str("/bin"), &actions, &attrs, &cs(&argv, 0), &cs(&envp, 1)))
 }
 
-func plain(mode: String, arg: String) unsafe -> Int {
+func plain(mode: String, arg: String) -> Int {
     let actions = Vector<SpawnAction>()
     start(mode, arg, &actions, &SpawnAttrs.none())
 }
@@ -219,16 +241,16 @@ func failures() unsafe {
     try! argv.push(Path(addr: ((&var BIG[0]) as UnsafePointer<UInt8>) as UInt, len: 131_100))
     let envp = Vector<Path>()
     let actions = Vector<SpawnAction>()
-    check(fails(spawn(str("/bin/procs"), false, str("/bin"), &actions, &SpawnAttrs.none(), &argv, &envp),
+    check(fails(spawn(str("/bin/procs"), false, str("/bin"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &cs(&envp, 1)),
                 Errno.E2BIG), "argv past ARG_MAX is E2BIG")
     var small = Vector<Path>()
     try! small.push(str("/bin/nonesuch"))
-    check(fails(spawn(str("/bin/nonesuch"), false, str("/bin"), &actions, &SpawnAttrs.none(), &small,
-                      &envp), Errno.ENOENT), "a missing program is ENOENT")
-    check(fails(spawn(str("nonesuch"), true, str("/bin:/etc"), &actions, &SpawnAttrs.none(), &small, &envp),
+    check(fails(spawn(str("/bin/nonesuch"), false, str("/bin"), &actions, &SpawnAttrs.none(), &cs(&small, 0),
+                      &cs(&envp, 1)), Errno.ENOENT), "a missing program is ENOENT")
+    check(fails(spawn(str("nonesuch"), true, str("/bin:/etc"), &actions, &SpawnAttrs.none(), &cs(&small, 0), &cs(&envp, 1)),
                 Errno.ENOENT), "a search that finds nothing is ENOENT")
-    check(fails(exec(str("/bin/nonesuch"), &small, &envp), Errno.ENOENT), "an exec of a missing program is ENOENT")
-    check(fails(exec(str("/etc/motd"), &small, &envp), Errno.EACCES), "an exec of a file that is not executable is EACCES")
+    check(fails(exec(str("/bin/nonesuch"), &cs(&small, 0), &cs(&envp, 1)), Errno.ENOENT), "an exec of a missing program is ENOENT")
+    check(fails(exec(str("/etc/motd"), &cs(&small, 0), &cs(&envp, 1)), Errno.EACCES), "an exec of a file that is not executable is EACCES")
     check(ok(getpid()), "and the process that exec failed in goes on")
 }
 

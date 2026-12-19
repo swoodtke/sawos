@@ -117,23 +117,72 @@ public func long_string(addr: Int, limit: Int) unsafe -> Result<Path, Errno> {
     return Path(addr: at, len: n)
 }
 
-/// The strings of the null-terminated array of C strings at `addr` (an `argv`
-/// or an `envp`), in order, none for an array at address 0. Each string costs
-/// its bytes, its NUL and a pointer, and the array one pointer for its
-/// terminator, as a program counts its arguments; an array that costs more
-/// than `limit` is `E2BIG`, found before the scan has read further than that
-/// many bytes.
-public func cstrings(addr: Int, limit: Int) unsafe -> Result<Vector<Path>, Errno> {
-    var out = Vector<Path>()
-    if addr == 0 {
-        return move out
+/// The strings of a null-terminated array of C strings (an `argv` or an
+/// `envp`), kept where the caller has them: the array's address, how many
+/// strings it holds and what they cost. The view holds no copy of an entry, so
+/// its size is the same however long the array is.
+public struct CStrings {
+    addr: UInt,
+    count: Int,
+    /// Each string's bytes, its NUL and a pointer, and one pointer for the
+    /// array's terminator, as a program counts its arguments.
+    cost: Int,
+}
+
+extension CStrings {
+    /// The array that holds no strings.
+    public static func none() -> CStrings {
+        CStrings(addr: 0, count: 0, cost: POINTER_COST)
     }
-    let words = UInt.from(truncating: addr) as UnsafePointer<UInt>
+
+    /// The number of strings.
+    public func len(&self) -> Int {
+        self.count
+    }
+
+    /// The bytes the strings take in all, each with its NUL.
+    public func text_bytes(&self) -> Int {
+        self.cost - POINTER_COST - self.count * POINTER_COST
+    }
+
+    /// String `i`, read from the caller's memory now. The array and its
+    /// strings are the caller's and may have changed since the scan that made
+    /// the view, so a pointer that has become null or a string with no NUL
+    /// within `limit` bytes is `EFAULT`, and the caller holds the lengths it
+    /// reads to what the scan counted. `i` must be below `len()`.
+    public func get(&self, i: Int, limit: Int) unsafe -> Result<Path, Errno> {
+        let words = self.addr as UnsafePointer<UInt>
+        let at = words[i]
+        if at == 0 {
+            return Errno.EFAULT
+        }
+        let p = at as UnsafePointer<UInt8>
+        var n = 0
+        while n <= limit {
+            if p[n] == 0 {
+                return Path(addr: at, len: n)
+            }
+            n = n + 1
+        }
+        return Errno.EFAULT
+    }
+}
+
+/// The strings of the null-terminated array of C strings at `addr` (an `argv`
+/// or an `envp`), none for an array at address 0. Each string costs its bytes,
+/// its NUL and a pointer, and the array one pointer for its terminator, as a
+/// program counts its arguments; an array that costs more than `limit` is
+/// `E2BIG`, found before the scan has read further than that many bytes.
+public func cstrings(addr: Int, limit: Int) unsafe -> Result<CStrings, Errno> {
+    if addr == 0 {
+        return CStrings.none()
+    }
+    let base = UInt.from(truncating: addr)
+    let words = base as UnsafePointer<UInt>
     var cost = POINTER_COST
     var i = 0
     while words[i] != 0 {
-        let at = words[i]
-        let p = at as UnsafePointer<UInt8>
+        let p = words[i] as UnsafePointer<UInt8>
         var n = 0
         while p[n] != 0 {
             n = n + 1
@@ -145,12 +194,9 @@ public func cstrings(addr: Int, limit: Int) unsafe -> Result<Vector<Path>, Errno
         if cost > limit {
             return Errno.E2BIG
         }
-        try out.push(Path(addr: at, len: n)) catch {
-            return Errno.ENOMEM
-        }
         i = i + 1
     }
-    return move out
+    return CStrings(addr: base, count: i, cost: cost)
 }
 
 /// The `count` vectors of the `iovec` array at `addr`, as views. A count

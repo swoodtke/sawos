@@ -15,7 +15,7 @@
 
 import posixport.{traps}
 import sosposix.linux.decode as _
-import sosposix.cabi.views.{CBytes, CBytesMut, Fd, Path}
+import sosposix.cabi.views.{CBytes, CBytesMut, CStrings, Fd, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{Whence, open_at, read, read_dir, seek, stat_at}
 import sosposix.core.control.{ioctl}
@@ -35,6 +35,28 @@ unsafe static var DATA: [UInt8; 65_536] = [0; 65_536]
 /// The strings of a spawn's argv, and one long one.
 unsafe static var STRINGS: [UInt8; 256] = [0; 256]
 unsafe static var LONG: [UInt8; 20_000] = [0; 20_000]
+
+/// A pointer's bytes in the cost of an argument.
+static POINTER: Int = 8
+
+/// The pointers of the two arrays a call is given, argv's first.
+unsafe static var VIEW_PTRS: [UInt; 32] = [0; 32]
+
+/// `paths` as the array of C strings a call takes, its pointers in slot
+/// `slot` of `VIEW_PTRS` (0 or 1), with what it costs as a program counts it.
+func cs(paths: &Vector<Path>, slot: Int) unsafe -> CStrings {
+    let base = slot * 16
+    var cost = POINTER
+    var i = 0
+    while i < paths.len() {
+        VIEW_PTRS[base + i] = paths[i].addr
+        cost = cost + paths[i].len + 1 + POINTER
+        i = i + 1
+    }
+    VIEW_PTRS[base + i] = 0
+    let at = ((&var VIEW_PTRS[base]) as UnsafePointer<UInt>) as UInt
+    CStrings(addr: at, count: paths.len(), cost: cost)
+}
 
 /// Write `text` and a newline to fd 1.
 func say(text: String) unsafe {
@@ -264,7 +286,7 @@ func ipccosts_main() -> Int32 {
 
 /// A spawn of `/bin/procs`'s `child-exit` with `argv` and the descriptors this
 /// process holds: the traps it costs, and its pid.
-func spawn_cost(what: String, extra: Path?) unsafe -> Int {
+func spawn_cost(what: String, extra: Path?) -> Int {
     let program = string_at(0, "/bin/procs")
     var argv = Vector<Path>()
     try! argv.push(program)
@@ -276,7 +298,7 @@ func spawn_cost(what: String, extra: Path?) unsafe -> Int {
     let envp = Vector<Path>()
     let actions = Vector<SpawnAction>()
     let a = traps()
-    let made = spawn(program, false, string_at(48, "/bin"), &actions, &SpawnAttrs.none(), &argv, &envp)
+    let made = spawn(program, false, string_at(48, "/bin"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &cs(&envp, 1))
     let b = traps()
     cost(what, a, b)
     match made {

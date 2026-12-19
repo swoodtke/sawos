@@ -8,8 +8,8 @@ import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, OpenedFile, Reply as NsRep
 import procproto.{BlockView, Errno as ProcErrno, FLAG_EXEC, FLAG_NOSPAWN,
                   FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest,
                   RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_NOSPAWN, RecordHeader,
-                  Reply as ProcReply, SPAWN_PIECE, BlockBuilder, write_header}
-import sosposix.cabi.views.{CBytesMut, Fd, Path, cstrings}
+                  Reply as ProcReply, SPAWN_PIECE, POINTER_BYTES, BlockBuilder, write_header}
+import sosposix.cabi.views.{CBytesMut, CStrings, Fd, Path, cstrings}
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{CALL_ABSENT, CALL_OK, CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE,
                          CARRY_NONE, IoCall, NAMESPACE, NO_ADOPT, PROC}
@@ -345,6 +345,7 @@ func proc_call(c: UnsafePointer<IoCall>) unsafe {
             B_ARG_BYTES = arg_bytes
             B_FD_COUNT = fd_count
             take_pieces(c, 0, length)
+            rewrite_late()
             if BEGIN_ERRNO != 0 {
                 proc_reply(c, ProcOp.SpawnBegin, &ProcReply.refused(proc_errno(BEGIN_ERRNO)))
                 return
@@ -401,6 +402,31 @@ func proc_call(c: UnsafePointer<IoCall>) unsafe {
             }
         },
         case _ -> panic("the core sent a request it has no reason to"),
+    }
+}
+
+/// The caller's string that changes while the block is being made: `LATE`
+/// holds it, and when the first piece goes out the fake makes it `LATE_LEN`
+/// bytes of `z`. A length of -1 leaves it be.
+unsafe static var LATE: [UInt8; 30_000] = [0; 30_000]
+unsafe static var LATE_LEN: Int = 0 - 1
+/// A word of the caller's array of pointers to make null when the first piece
+/// goes out, or 0 for none.
+unsafe static var NULL_WORD: UInt = 0
+
+func rewrite_late() unsafe {
+    if NULL_WORD != 0 {
+        (NULL_WORD as UnsafePointer<UInt>)[0] = 0
+        NULL_WORD = 0
+    }
+    if LATE_LEN >= 0 {
+        var i = 0
+        while i < LATE_LEN {
+            LATE[i] = 0x7A
+            i = i + 1
+        }
+        LATE[LATE_LEN] = 0
+        LATE_LEN = 0 - 1
     }
 }
 
@@ -588,8 +614,28 @@ func big(len: Int, fill: UInt8) unsafe -> Path {
     Path(addr: ((&var BIG[0]) as UnsafePointer<UInt8>) as UInt, len: len)
 }
 
-func strings() -> Vector<Path> {
-    Vector<Path>()
+func strings() -> CStrings {
+    CStrings.none()
+}
+
+/// The pointer arrays `cs` builds, one for each of the call's two arrays.
+unsafe static var VIEW_PTRS: [UInt; 128] = [0; 128]
+
+/// `paths` as the array of C strings a call has: each pointer in the slot
+/// `slot` (0 for argv, 1 for envp), the array ended by a null, and what it
+/// costs.
+func cs(paths: &Vector<Path>, slot: Int) unsafe -> CStrings {
+    let base = slot * 64
+    var cost = POINTER_BYTES
+    var i = 0
+    while i < paths.len() {
+        VIEW_PTRS[base + i] = paths[i].addr
+        cost = cost + paths[i].len + 1 + POINTER_BYTES
+        i = i + 1
+    }
+    VIEW_PTRS[base + i] = 0
+    let at = ((&var VIEW_PTRS[base]) as UnsafePointer<UInt>) as UInt
+    CStrings(addr: at, count: paths.len(), cost: cost)
 }
 
 /// A spawn of `/bin/prog` with argv `p a` and envp `X=1`.
@@ -599,7 +645,7 @@ func plain_spawn(actions: &Vector<SpawnAction>, attrs: &SpawnAttrs) -> Result<In
     try! argv.push(str("a"))
     var envp = Vector<Path>()
     try! envp.push(str("X=1"))
-    spawn(str("/bin/prog"), false, str("/bin"), &actions, &attrs, &argv, &envp)
+    spawn(str("/bin/prog"), false, str("/bin"), &actions, &attrs, &cs(&argv, 0), &cs(&envp, 1))
 }
 
 func no_actions() -> Vector<SpawnAction> {
@@ -677,7 +723,7 @@ func no_spawn_right() unsafe {
     check(fails(plain_spawn(&actions, &SpawnAttrs.none()), Errno.EPERM), "a spawn is EPERM")
     var argv = Vector<Path>()
     try! argv.push(str("p"))
-    check(fails(exec(str("/bin/prog"), &argv, &strings()), Errno.EPERM), "an exec is EPERM")
+    check(fails(exec(str("/bin/prog"), &cs(&argv, 0), &strings()), Errno.EPERM), "an exec is EPERM")
     check(NS_CALLS == 0 && P_COUNT == 0 && OPENS == 0, "and nothing was opened or sent")
     check(not fd_entry(9).open, "or put in the table")
 }
@@ -725,12 +771,12 @@ func the_bound() unsafe {
     STRINGS_AT = 0
     var argv = Vector<Path>()
     try! argv.push(big(131_048, 0x61))
-    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
+    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &cs(&argv, 0),
                       &strings()), Errno.E2BIG), "one byte over ARG_MAX is E2BIG")
     check(NS_CALLS == 0 && P_COUNT == 0, "before anything is asked")
     argv = Vector<Path>()
     try! argv.push(big(131_047, 0x61))
-    check(ok_pid(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
+    check(ok_pid(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &cs(&argv, 0),
                        &strings())) == 42, "at ARG_MAX it is sent")
     let pieces = (B_LENGTH + 8191) / 8192
     check(PIECES == pieces && P_COUNT == pieces + 2, "in a piece for each 8 KiB of the block")
@@ -749,7 +795,7 @@ func the_bound() unsafe {
     let fixed = 16 + 1 + 3 + 15 + 13 + 13
     argv = Vector<Path>()
     try! argv.push(big(16_384 - fixed, 0x62))
-    check(ok_pid(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
+    check(ok_pid(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &cs(&argv, 0),
                        &strings())) == 42, "a block of two whole pieces")
     check(B_LENGTH == 16_384 && PIECES == 2 && P_OPS[1] == (ProcOp.SpawnArgs as Int) &&
               P_OPS[2] == (ProcOp.SpawnFds as Int), "is a SpawnBegin and a SpawnArgs, and no empty one after")
@@ -850,59 +896,59 @@ func the_search() unsafe {
     try! argv.push(str("prog"))
     let envp = strings()
     let actions = no_actions()
-    check(ok_pid(spawn(str("prog"), true, str("/a:rel::/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), true, str("/a:rel::/c"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp)) == 42,
           "a name along a PATH is found")
     check(OPENS == 3 && open_is(0, "/a/prog") && open_is(1, "/d/rel/prog") && open_is(2, "/d/prog"),
           "each entry is tried, a relative one and an empty one against the plan's directory")
     forget()
-    check(ok_pid(spawn(str("prog"), true, str("/a:rel:/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), true, str("/a:rel:/c"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp)) == 42,
           "the first entry that has it")
     check(OPENS == 3 && open_is(2, "/c/prog"), "is the third, and none is tried after it")
     // A path with a slash is not searched.
     forget()
-    check(ok_pid(spawn(str("/bin/prog"), true, str("/a:/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("/bin/prog"), true, str("/a:/c"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp)) == 42,
           "a name with a slash")
     check(OPENS == 1 && open_is(0, "/bin/prog"), "is opened as it is")
 
     // A path through a file, ENOTDIR, goes on.
     forget()
-    check(ok_pid(spawn(str("prog"), true, str("/data/f:/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), true, str("/data/f:/c"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp)) == 42,
           "a search goes on past an entry that is a file")
     check(OPENS == 2 && open_is(0, "/data/f/prog") && open_is(1, "/c/prog"), "after trying it")
 
     // EACCES goes on and is the answer when nothing is found; a later entry
     // that has the file wins.
     forget()
-    check(fails(spawn(str("noexec"), true, str("/a:/c"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.EACCES),
+    check(fails(spawn(str("noexec"), true, str("/a:/c"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp), Errno.EACCES),
           "a search that met EACCES and found nothing answers EACCES")
     check(OPENS == 2, "after trying both")
     forget()
-    check(ok_pid(spawn(str("prog"), true, str("/a:/b:/c"), &actions, &SpawnAttrs.none(), &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), true, str("/a:/b:/c"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp)) == 42,
           "a search goes on past two entries that do not have the name")
     // ETXTBSY ends the search.
     forget()
-    check(fails(spawn(str("busy"), true, str("/a:/b"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.ETXTBSY),
+    check(fails(spawn(str("busy"), true, str("/a:/b"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp), Errno.ETXTBSY),
           "ETXTBSY is the answer")
     check(OPENS == 1, "and ends the search")
     // ENOEXEC from an Image is an error that ends it too.
     forget()
-    check(fails(spawn(str("/bin/bad"), false, str("/"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.ENOEXEC),
+    check(fails(spawn(str("/bin/bad"), false, str("/"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp), Errno.ENOEXEC),
           "an Image that answers ENOEXEC is ENOEXEC")
     check(P_COUNT == 0 && RELEASED[0] == 1, "the server is not asked, and the description is released")
     // A name past NAME_MAX and the empty name.
     forget()
-    check(fails(spawn(str(""), true, str("/a"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.ENOENT),
+    check(fails(spawn(str(""), true, str("/a"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp), Errno.ENOENT),
           "the empty name is ENOENT")
     forget()
-    check(fails(spawn(big(300, 0x61), true, str("/a"), &actions, &SpawnAttrs.none(), &argv, &envp),
+    check(fails(spawn(big(300, 0x61), true, str("/a"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp),
                 Errno.ENAMETOOLONG), "a name past NAME_MAX is ENAMETOOLONG")
     check(OPENS == 0, "before any entry is tried")
     // A directory that is not a program and a file with no execute rights.
     forget()
-    check(fails(spawn(str("/a/noexec"), false, str("/"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.EACCES),
+    check(fails(spawn(str("/a/noexec"), false, str("/"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp), Errno.EACCES),
           "a file that is not executable is EACCES")
     forget()
-    check(fails(spawn(str("/nonesuch"), false, str("/"), &actions, &SpawnAttrs.none(), &argv, &envp), Errno.ENOENT),
+    check(fails(spawn(str("/nonesuch"), false, str("/"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp), Errno.ENOENT),
           "a missing path is ENOENT")
 }
 
@@ -946,7 +992,7 @@ func the_exec() unsafe {
     var argv = Vector<Path>()
     try! argv.push(str("p"))
     GO_ERRNO = 11
-    check(fails(exec(str("/bin/prog"), &argv, &strings()), Errno.EAGAIN), "an exec the server refuses answers its errno")
+    check(fails(exec(str("/bin/prog"), &cs(&argv, 0), &strings()), Errno.EAGAIN), "an exec the server refuses answers its errno")
     check(B_FLAGS == FLAG_EXEC, "SpawnBegin carries the exec flag and no other")
     check(B_BLOCKED == (1 << 16), "and the caller's blocked set")
     check(B_LEFT == 5_000_000 && B_INTERVAL == 7_000_000, "the timer's time left and interval")
@@ -954,10 +1000,10 @@ func the_exec() unsafe {
     check(block_view().fd_count == 2, "a close-on-exec fd is not carried")
     check(fd_entry(4).open && fd_entry(3).open && fd_entry(5).open, "and the caller's table is as it was")
     forget()
-    check(fails(exec(str("/bin/prog"), &argv, &strings()), Errno.EIO),
+    check(fails(exec(str("/bin/prog"), &cs(&argv, 0), &strings()), Errno.EIO),
           "an exec the server answers Ok to was not ended: EIO")
     forget()
-    check(fails(exec(str("/nonesuch"), &argv, &strings()), Errno.ENOENT), "an exec of a missing file is ENOENT")
+    check(fails(exec(str("/nonesuch"), &cs(&argv, 0), &strings()), Errno.ENOENT), "an exec of a missing file is ENOENT")
     check(P_COUNT == 0, "and sends nothing")
 }
 
@@ -1017,6 +1063,10 @@ func kill_pid(pid: Int, signal: Int) -> Int {
 unsafe static var ENTRY: [UInt8; 8192] = [0; 8192]
 unsafe static var SCRATCH: [UInt8; 512] = [0; 512]
 unsafe static var PTRS_A: [UInt; 64] = [0; 64]
+/// One-byte arguments, as many as `ARG_MAX` holds: each costs two bytes and a
+/// pointer.
+static MANY: Int = 13_000
+unsafe static var PTRS_BIG: [UInt; 13_001] = [0; 13_001]
 unsafe static var PTRS_E: [UInt; 16] = [0; 16]
 unsafe static var ATTR: [UInt8; 32] = [0; 32]
 unsafe static var OPS: [UInt8; 256] = [0; 256]
@@ -1176,13 +1226,13 @@ func env_bound() unsafe {
     try! argv.push(str("p"))
     var envp = Vector<Path>()
     try! envp.push(big(131_038, 0x65))
-    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
-                      &envp), Errno.E2BIG), "an environment one byte over ARG_MAX is E2BIG")
+    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &cs(&argv, 0),
+                      &cs(&envp, 1)), Errno.E2BIG), "an environment one byte over ARG_MAX is E2BIG")
     check(NS_CALLS == 0 && P_COUNT == 0, "before anything is asked")
     envp = Vector<Path>()
     try! envp.push(big(131_037, 0x65))
-    check(ok_pid(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &argv,
-                       &envp)) == 42, "one at ARG_MAX is sent")
+    check(ok_pid(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(), &cs(&argv, 0),
+                       &cs(&envp, 1))) == 42, "one at ARG_MAX is sent")
 }
 
 /// A close of an fd outside the table is nothing, and a dup2 or an open to
@@ -1273,62 +1323,62 @@ func search_edges() unsafe {
     let actions = no_actions()
     let none = SpawnAttrs.none()
     // Without the search flag a name is taken as it is, whatever the PATH.
-    check(ok_pid(spawn(str("prog"), false, str("/c"), &actions, &none, &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), false, str("/c"), &actions, &none, &cs(&argv, 0), &envp)) == 42,
           "a plain spawn of a name")
     check(OPENS == 1 && open_is(0, "/d/prog"), "is opened from the directory, not searched")
     // The empty name asks nothing.
     forget()
-    check(fails(spawn(str(""), true, str("/a"), &actions, &none, &argv, &envp), Errno.ENOENT),
+    check(fails(spawn(str(""), true, str("/a"), &actions, &none, &cs(&argv, 0), &envp), Errno.ENOENT),
           "the empty name is ENOENT")
     check(OPENS == 0, "and opens nothing")
     // NAME_MAX exactly.
     forget()
-    check(fails(spawn(big(255, 0x62), true, str("/a"), &actions, &none, &argv, &envp), Errno.ENOENT),
+    check(fails(spawn(big(255, 0x62), true, str("/a"), &actions, &none, &cs(&argv, 0), &envp), Errno.ENOENT),
           "a name of NAME_MAX bytes is searched")
     check(OPENS == 1, "and tried")
     forget()
-    check(fails(spawn(big(256, 0x62), true, str("/a"), &actions, &none, &argv, &envp),
+    check(fails(spawn(big(256, 0x62), true, str("/a"), &actions, &none, &cs(&argv, 0), &envp),
                 Errno.ENAMETOOLONG), "one byte more is ENAMETOOLONG")
     check(OPENS == 0, "before any entry")
     // A trailing empty entry is the directory.
     forget()
-    check(ok_pid(spawn(str("prog"), true, str("/a:"), &actions, &none, &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), true, str("/a:"), &actions, &none, &cs(&argv, 0), &envp)) == 42,
           "a PATH that ends in a colon")
     check(OPENS == 2 && open_is(0, "/a/prog") && open_is(1, "/d/prog"), "ends with the directory")
     forget()
-    check(ok_pid(spawn(str("prog"), true, str(""), &actions, &none, &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), true, str(""), &actions, &none, &cs(&argv, 0), &envp)) == 42,
           "an empty PATH")
     check(OPENS == 1 && open_is(0, "/d/prog"), "is the directory alone")
     // The answer when the only entry is a file, and when every entry is
     // skipped.
     forget()
-    check(fails(spawn(str("prog"), true, str("/data/f"), &actions, &none, &argv, &envp), Errno.ENOTDIR),
+    check(fails(spawn(str("prog"), true, str("/data/f"), &actions, &none, &cs(&argv, 0), &envp), Errno.ENOTDIR),
           "a PATH of one entry that is a file answers ENOTDIR")
     // A name with a slash is not searched, whatever the flag.
     forget()
-    check(ok_pid(spawn(str("/bin/prog"), true, str("/a:/c"), &actions, &none, &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("/bin/prog"), true, str("/a:/c"), &actions, &none, &cs(&argv, 0), &envp)) == 42,
           "a searched name with a slash")
     check(OPENS == 1 && open_is(0, "/bin/prog"), "is opened as it is")
     // A file in the PATH is passed over, and is the answer only if it is the
     // last error.
     forget()
-    check(ok_pid(spawn(str("prog"), true, str("/data/f:/c"), &actions, &none, &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), true, str("/data/f:/c"), &actions, &none, &cs(&argv, 0), &envp)) == 42,
           "a PATH entry that is a file is passed over")
     check(OPENS == 2 && open_is(1, "/c/prog"), "to the next entry")
     forget()
-    check(fails(spawn(str("prog"), true, str("/nope:/data/f"), &actions, &none, &argv, &envp),
+    check(fails(spawn(str("prog"), true, str("/nope:/data/f"), &actions, &none, &cs(&argv, 0), &envp),
                 Errno.ENOTDIR), "the last error, ENOTDIR, is the answer")
     // The candidate's length: PATH_MAX - 1 is tried, PATH_MAX is not.
     forget()
-    check(ok_pid(spawn(str("prog"), true, entry_path(4090, ":/c"), &actions, &none, &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), true, entry_path(4090, ":/c"), &actions, &none, &cs(&argv, 0), &envp)) == 42,
           "an entry that makes a candidate of PATH_MAX - 1 bytes")
     check(OPENS == 2 && OPEN_LEN[0] == 4095, "is tried")
     forget()
-    check(ok_pid(spawn(str("prog"), true, entry_path(4091, ":/c"), &actions, &none, &argv, &envp)) == 42,
+    check(ok_pid(spawn(str("prog"), true, entry_path(4091, ":/c"), &actions, &none, &cs(&argv, 0), &envp)) == 42,
           "one that makes it PATH_MAX")
     check(OPENS == 1 && open_is(0, "/c/prog"), "is skipped, and the search goes on")
     forget()
-    check(fails(spawn(str("prog"), true, entry_path(4091, ""), &actions, &none, &argv, &envp), Errno.ENOENT),
+    check(fails(spawn(str("prog"), true, entry_path(4091, ""), &actions, &none, &cs(&argv, 0), &envp), Errno.ENOENT),
           "a PATH whose every entry is skipped is ENOENT")
     check(OPENS == 0, "having opened nothing")
 }
@@ -1355,7 +1405,7 @@ func finish_runs_handlers() unsafe {
     HANDLED = 0
     var argv = Vector<Path>()
     try! argv.push(str("p"))
-    check(fails(exec(str("/bin/prog"), &argv, &strings()), Errno.EIO) && HANDLED == 1, "and an exec")
+    check(fails(exec(str("/bin/prog"), &cs(&argv, 0), &strings()), Errno.EIO) && HANDLED == 1, "and an exec")
     HANDLED = 0
     P_ARRIVE_OP = ProcOp.Wait as Int
     check(not fails(wait(0 - 1, 0), Errno.EIO) && HANDLED == 1, "and so does a wait")
@@ -1597,7 +1647,12 @@ func string_arrays() unsafe {
     check(cs_count(ptrs_a(), 29) == 2, "an array of two strings at its cost")
     check(cs_count(ptrs_a(), 28) == 0 - 1000 - (Errno.E2BIG as Int), "is E2BIG one byte under")
     match cstrings(ptrs_a(), 100) {
-        case Ok(v) -> check(v[0].len == 2 && v[1].len == 1 && v.len() == 2, "each string is its length"),
+        case Ok(v) -> {
+            let first = try! v.get(0, 100)
+            let second = try! v.get(1, 100)
+            check(first.len == 2 && second.len == 1 && v.len() == 2 && v.cost == 29,
+                  "each string is its length")
+        },
         case Err(_) -> check(false, "cstrings"),
     }
     check(cs_count(0, 10) == 0, "no array at all is none")
@@ -1610,6 +1665,108 @@ func string_arrays() unsafe {
     PTRS_A[40] = 0
     check(cs_count(ptrs_a(), 100) == 0 - 1000 - (Errno.E2BIG as Int), "an array with more pointers than the limit holds is E2BIG")
     check(cs_count(ptrs_a(), 1000) == 40, "and is whole under a larger one")
+}
+
+/// An argv and an envp of one-byte strings that together cost the most
+/// `ARG_MAX` allows reach the server whole, through the spawn front end and
+/// through `execve`: no part of the call is held in memory that grows with the
+/// number of arguments.
+func many_arguments() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    let one = str("a").addr
+    let env = str("e").addr
+    var i = 0
+    while i < MANY {
+        PTRS_BIG[i] = one
+        i = i + 1
+    }
+    PTRS_BIG[MANY] = 0
+    PTRS_E[0] = env
+    PTRS_E[1] = 0
+    set_attr(0, 0, 0, 0, 0, 0)
+    let prog = str("/bin/prog")
+    let big_at = Int.from(truncating: ((&var PTRS_BIG[0]) as UnsafePointer<UInt>) as UInt)
+    check(sos_posix_spawn(Int.from(truncating: prog.addr), Int.from(truncating: prog.addr),
+                          Int.from(truncating: ops_at()), Int.from(truncating: attr_at()), big_at,
+                          ptrs_e()) == 42, "a spawn with thousands of arguments is sent")
+    check_many()
+    forget()
+    check(sys(LinuxSyscall.Execve, Int.from(truncating: prog.addr), big_at, ptrs_e(), 0) == 0 - 5,
+          "and an execve of them is answered Ok, which is EIO")
+    check_many()
+}
+
+/// A string that is not the length it was counted at when it is copied fails
+/// the call with `EFAULT`, and the server is sent nothing past the length the
+/// request announced. The first argument is long enough that the first piece
+/// goes out before the second is read; the fake then rewrites the second.
+func strings_that_change() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    LATE[0] = 0x71
+    LATE[1] = 0
+    var argv = Vector<Path>()
+    try! argv.push(big(9000, 0x61))
+    try! argv.push(Path(addr: ((&var LATE[0]) as UnsafePointer<UInt8>) as UInt, len: 1))
+    LATE_LEN = 20_000
+    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(),
+                      &cs(&argv, 0), &strings()), Errno.EFAULT), "a string that grew is EFAULT")
+    check(P_COUNT >= 1 && GOT <= B_LENGTH && PIECES >= 1,
+          "after the first piece, and nothing past the announced length is sent")
+
+    start_process(0)
+    STRINGS_AT = 0
+    LATE[0] = 0x71
+    LATE[1] = 0x71
+    LATE[2] = 0
+    argv = Vector<Path>()
+    try! argv.push(big(9000, 0x61))
+    try! argv.push(Path(addr: ((&var LATE[0]) as UnsafePointer<UInt8>) as UInt, len: 2))
+    LATE_LEN = 0
+    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(),
+                      &cs(&argv, 0), &strings()), Errno.EFAULT), "a string that shrank is EFAULT")
+    check(P_COUNT >= 1 && GOT <= B_LENGTH, "and nothing past the announced length is sent")
+
+    // The string being copied is the one that is cut short: its NUL moves in
+    // under the copy.
+    start_process(0)
+    STRINGS_AT = 0
+    var i = 0
+    while i < 9000 {
+        LATE[i] = 0x61
+        i = i + 1
+    }
+    LATE[9000] = 0
+    argv = Vector<Path>()
+    try! argv.push(Path(addr: ((&var LATE[0]) as UnsafePointer<UInt8>) as UInt, len: 9000))
+    LATE_LEN = 8500
+    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(),
+                      &cs(&argv, 0), &strings()), Errno.EFAULT), "a string cut short as it is copied is EFAULT")
+    check(P_COUNT >= 1 && GOT <= B_LENGTH, "and nothing past the announced length is sent")
+
+    // The array's second pointer becomes null after the scan.
+    start_process(0)
+    STRINGS_AT = 0
+    argv = Vector<Path>()
+    try! argv.push(big(9000, 0x61))
+    try! argv.push(str("q"))
+    NULL_WORD = ((&var VIEW_PTRS[1]) as UnsafePointer<UInt>) as UInt
+    check(fails(spawn(str("/bin/prog"), false, str("/bin"), &no_actions(), &SpawnAttrs.none(),
+                      &cs(&argv, 0), &strings()), Errno.EFAULT), "a pointer that became null is EFAULT")
+    check(P_COUNT >= 1 && GOT <= B_LENGTH, "and nothing past the announced length is sent")
+}
+
+/// The block holds `MANY` arguments, each `a`, then one environment string.
+func check_many() unsafe {
+    let view = block_view()
+    check(view.argc == MANY && view.envc == 1, "the block holds every argument")
+    let first = view.arg(&BLOCK[0..GOT], 0)
+    let last = view.arg(&BLOCK[0..GOT], MANY - 1)
+    check(text_at(first.offset, first.len, "a") && text_at(last.offset, last.len, "a"),
+          "the first and the last whole")
+    let e = view.env(&BLOCK[0..GOT], 0)
+    check(text_at(e.offset, e.len, "e"), "and the environment after them")
 }
 
 func main() {
@@ -1639,4 +1796,6 @@ func main() {
     decoder_wait_and_exec()
     front_end()
     string_arrays()
+    many_arguments()
+    strings_that_change()
 }
