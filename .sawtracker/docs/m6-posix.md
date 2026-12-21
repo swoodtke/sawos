@@ -2254,7 +2254,8 @@ from the signal thread. It waits on one Waiter with two attachments: the
 signal pipe's outlet, and a Timer the core creates from the process's
 Clock at start-up, disarmed (`procd` gives each POSIX process a `Timer`
 quota row of two: this one and a timed `poll`'s). Two sources on one Waiter
-is the kernel's own multi-source wait, so the second job needs no executor and no new mechanism.
+is the kernel's own multi-source wait, so the second job needs no executor
+and no new mechanism.
 
 - **The pipe is looked at first** (finding 14). The Timer is attached first
   and the pipe last: `Waiter.Add` puts a new attachment at the head of the
