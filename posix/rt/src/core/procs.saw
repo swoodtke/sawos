@@ -9,9 +9,8 @@
 import procproto.{Errno as ProcErrno, ProcBody, ProcRequest, Reply, SIGNAL_MAX, WAIT_IGNORED,
                   WNOHANG}
 import sosposix.core.errno.{Errno}
-import sosposix.core.io.{CALL, CALL_ABSENT, CALL_OK, PROC, call_at, clear_lends}
+import sosposix.core.io.{CALL, CALL_ABSENT, CALL_OK, PROC, call_on, clear_lends}
 import sosposix.core.ops.{finish}
-import sosposix.core.port.{port}
 
 /// The core's error for the errno a reply of the process server carries.
 public func errno_of_proc(errno: ProcErrno) -> Errno {
@@ -37,12 +36,18 @@ public func errno_of_proc(errno: ProcErrno) -> Errno {
 /// and carries the call record already holds, and answer its reply. A process
 /// given no connection to the server answers `ENOSYS`; a server that is gone
 /// or a call that fails is `EIO`; a refusal is the server's own errno.
-public(package) func proc_call(req: &ProcRequest) unsafe -> Result<Reply, Errno> {
+public(package) func proc_call(req: &ProcRequest) -> Result<Reply, Errno> {
+    proc_call_in(&req, false)
+}
+
+/// `proc_call`, which a wake may end when `wakeable` (`io.call_on`): the
+/// request the server holds until something happens.
+public(package) func proc_call_in(req: &ProcRequest, wakeable: Bool) unsafe -> Result<Reply, Errno> {
     var body = ProcBody.empty()
     let n = req.encode(&var body)
     CALL.body = body.bytes
     CALL.body_len = n
-    let status = port().call(PROC, call_at())
+    let status = try call_on(PROC, wakeable)
     if status == CALL_ABSENT {
         return Errno.ENOSYS
     }
@@ -66,10 +71,11 @@ public struct Waited {
     status: UInt32,
 }
 
-/// Wait for a child to end. `who` is a pid, 0 for any child of the process's
-/// group, -1 for any child, or less than -1 for any child of the group it
-/// names; `options` is `WNOHANG` and the bits the server accepts and ignores.
-/// A process with no such child is `ECHILD`.
+/// Wait for a child to end, which a signal's handler can cut short (`EINTR`)
+/// or, installed with `SA_RESTART`, cannot. `who` is a pid, 0 for any child of
+/// the process's group, -1 for any child, or less than -1 for any child of the
+/// group it names; `options` is `WNOHANG` and the bits the server accepts and
+/// ignores. A process with no such child is `ECHILD`.
 public func wait(who: Int, options: UInt32) -> Result<Waited, Errno> {
     finish(wait_checked(who, options))
 }
@@ -79,7 +85,7 @@ func wait_checked(who: Int, options: UInt32) -> Result<Waited, Errno> {
         return Errno.EINVAL
     }
     clear_lends()
-    let reply = try proc_call(&ProcRequest.Wait(who, options))
+    let reply = try proc_call_in(&ProcRequest.Wait(who, options), true)
     return Waited(pid: reply.id, status: reply.status)
 }
 

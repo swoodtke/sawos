@@ -7,7 +7,7 @@
 
 import sosposix.core.errno.{Errno}
 import sosposix.core.port.{port}
-import sosposix.core.sigstate.{sweep}
+import sosposix.core.sigstate.{sweep, take_handled}
 import sosposix.core.state.{pid}
 
 /// The bits of an exit status that reach the parent: `exit(258)` is 2.
@@ -19,10 +19,43 @@ public static EXIT_MASK: UInt = 0xFF
 /// returns, and then the answer. It runs the handler of every caught signal
 /// that is pending and not blocked, and the default action of any other
 /// signal that is (`sigstate.sweep`), which is one atomic load when nothing
-/// is pending.
+/// is pending. A call that a wake ended runs them through `woken` first.
 public func finish<T>(result: Result<T, Errno>) unsafe -> Result<T, Errno> {
     sweep()
     result
+}
+
+/// What a wake that ended a call asks of the call.
+public enum Woke {
+    /// No handler ran: the wake was latched from an earlier signal that an
+    /// operation already took, or was one the thread had nothing to do with.
+    /// The call goes on as it was.
+    case Spurious,
+    /// Handlers ran and every one was installed with `SA_RESTART`.
+    case Restart,
+    /// A handler ran that was not, and the call is `EINTR`.
+    case Interrupt,
+}
+
+@synthesize
+extension Woke: Equatable {}
+
+/// The step of `finish` for a call a wake ended: run the handlers of the
+/// signals that arrived, and say what the call does. A call that was
+/// restartable resolves its claim again; the others let it go and answer
+/// `EINTR`.
+public func woken() -> Woke {
+    // Handlers that ran before this wake are not its.
+    let _ = take_handled()
+    sweep()
+    let seen = take_handled()
+    if seen.ran == 0 {
+        return Woke.Spurious
+    }
+    if seen.restart {
+        return Woke.Restart
+    }
+    Woke.Interrupt
 }
 
 /// End the process with the low eight bits of `code`. It does not return in a

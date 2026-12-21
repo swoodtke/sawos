@@ -87,7 +87,7 @@ import sos.floor.{ALL_RIGHTS, call_value, checked, polled_ok,
                   sos_pipe_request_read_area, sos_pipe_request_write_area,
                   sos_waiter_wait, handle_rights}
 import sosrt.areasplit.{area_pieces, area_piece_len}
-import sos.exec.{arm_drive, disarm_drive, ended_early, count_send_fallback}
+import sos.exec.{arm_drive, disarm_drive, ended_early, count_send_fallback, wake_arm, wake_disarm}
 import sos.waiter.{AttachMode, Waiter, mode_flag}
 import sos.memory.{Memory}
 import sos.pool.{Pool}
@@ -863,6 +863,40 @@ func wait_into_frame(handle: WaiterHandle) unsafe -> Result<WaitResult, SosStatu
     }
 }
 
+extension Waiter {
+    /// `wait`, ended by a wake: the calling thread's park is wakeable with no
+    /// deadline for the length of the call, and another thread's
+    /// `sos_thread_wake` ends it `Err(SosStatus.Woken)`. Nothing was consumed
+    /// then, so the same `Waiter` can be waited on again. A wake that came
+    /// while the thread was not parked is latched and ends the next wakeable
+    /// park at once, so a caller that gets `Woken` with nothing to act on waits
+    /// again.
+    ///
+    /// It drives no task: the thread runs none, and a thread that does uses
+    /// `wait`. A thread with no block cannot be woken, and parks plain.
+    public func wait_wakeable(&self) -> Result<WaitResult, SosStatus> {
+        wait_wakeably(self.handle)
+    }
+}
+
+/// The `unsafe` half of `Waiter.wait_wakeable`, as `wait_into_frame` is of
+/// `wait`, with the wait word set to wake and no tasks driven.
+func wait_wakeably(handle: WaiterHandle) unsafe -> Result<WaitResult, SosStatus> {
+    var buf = WaitBuffer(header: [0; WAIT_HEADER_WORDS],
+                         meta: PipeMsgMeta(len: 0, kinds: [0; PIPE_MSG_HANDLES],
+                                           areas: [0; PIPE_MSG_AREAS]),
+                         handles: [NO_HANDLE; WAIT_HANDLE_SLOTS],
+                         areas: [0; PIPE_MSG_AREAS],
+                         sender: 0,
+                         body: [0; PIPE_BODY_BYTES])
+    let armed = wake_arm()
+    let raw = sos_waiter_wait(handle, (&var buf.header) as UnsafePointer<UInt>,
+                              wait_record_bytes() as UInt)
+    wake_disarm(armed)
+    try checked(raw)
+    return decode_wait(&buf)
+}
+
 /// A handle to a PipeInlet, the client end of a connection, where requests flow
 /// in (spec §2.1).
 ///
@@ -1391,6 +1425,84 @@ func is_claim_refusal(raw: UInt) -> Bool {
         raw == (SosStatus.NoResource as UInt)
 }
 
+/// What `PipeInlet.call_wakeable` answered.
+public enum Called {
+    /// The exchange ended: the reply is here.
+    case Answered(msg: PipeMsg),
+    /// A wake ended the park after the message was staged. The claim is the
+    /// caller's, to resolve again (`PipeReply.resolve_wakeable`) or let go,
+    /// which tells the server its client no longer waits. The carried handles
+    /// and the lent areas went out with the message.
+    case Woken(claim: PipeReply),
+}
+
+extension Called: NoCopy {}
+
+extension PipeInlet {
+    /// The fused call, ended by a wake. `send_areas`'s terms hold, with the
+    /// calling thread's park wakeable with no deadline for the call's length:
+    /// another thread's `sos_thread_wake` ends the wait for the reply with
+    /// `Ok(Called.Woken(claim))` once the message is staged, and the claim is
+    /// the caller's. A wake that ends the wait for room, before anything is
+    /// staged, is `Err(SosStatus.Woken)`: the handles are still the caller's,
+    /// and the same call can be made again.
+    ///
+    /// A thread at its handle quota has no row for the claim, and its call is
+    /// made plain: it cannot be woken, and answers as `send_areas` does.
+    /// A thread with no block parks plain too.
+    public func call_wakeable(&self, body: &[UInt8; PIPE_BODY_BYTES], len: UInt,
+                              handles: &var PipeHandles,
+                              areas: &PipeAreas) -> Result<Called, SosStatus> {
+        call_wakeably(self.handle, &body, len, &var handles, &areas)
+    }
+}
+
+/// The `unsafe` half of `PipeInlet.call_wakeable`, as `call_body` is of
+/// `send_areas`.
+func call_wakeably(handle: PipeInletHandle, body: &[UInt8; PIPE_BODY_BYTES],
+                   len: UInt, handles: &var PipeHandles,
+                   areas: &PipeAreas) unsafe -> Result<Called, SosStatus> {
+    var staged: [UInt64; PIPE_STAGE_DWORDS] = [0; PIPE_STAGE_DWORDS]
+    var args = send_areas_record(
+        send_record(body_addr_for_kernel(&body, &var staged), len, &handles),
+        &areas)
+    var reply = PipeMsgRecord(meta: PipeMsgMeta(len: 0,
+                                                kinds: [0; PIPE_MSG_HANDLES],
+                                                areas: [0; PIPE_MSG_AREAS]),
+                              handles: [NO_HANDLE; PIPE_MSG_HANDLES],
+                              areas: [0; PIPE_MSG_AREAS],
+                              sender: 0,
+                              bytes: [0; PIPE_BODY_BYTES])
+    var value: UInt = 0
+    var plain = false
+    while {
+        let armed = if plain { false } else { wake_arm() }
+        value = 0
+        let raw = sos_pipe_inlet_call(handle,
+                                      (&var args) as UnsafePointer<UInt>,
+                                      send_bytes(true),
+                                      (&var reply) as UnsafePointer<UInt>,
+                                      (&var value) as UnsafePointer<UInt>)
+        wake_disarm(armed)
+        if armed && ended_early(raw) {
+            if value == NO_HANDLE {
+                return SosStatus.Woken
+            }
+            handles.handed_over()
+            return Called.Woken(PipeReply(handle: PipeReplyHandle(value)))
+        }
+        if armed && is_claim_refusal(raw) && value == CALL_NOT_STAGED {
+            count_send_fallback()
+            plain = true
+            continue
+        }
+        handles.handed_over()
+        try checked(raw)
+        return Called.Answered(msg_of(&reply.meta, &reply.handles, &reply.areas,
+                                      reply.sender, &reply.bytes))
+    }
+}
+
 /// A handle to a PipeOutlet, the server end of a connection, where requests
 /// come out (spec §2.1).
 ///
@@ -1650,6 +1762,18 @@ extension PipeReply {
         resolve_into_frame(self.handle)
     }
 
+    /// `resolve`, ended by a wake, on a claim the caller keeps. The calling
+    /// thread's park is wakeable with no deadline for the call's length, and
+    /// another thread's `sos_thread_wake` ends it `Err(SosStatus.Woken)`, which
+    /// consumes nothing: the claim is still the caller's, and the same call
+    /// can be made again. Every other answer spends the claim, whether it is
+    /// the reply or a failure, and leaves this wrapper empty.
+    ///
+    /// It drives no task, as `Waiter.wait_wakeable` does not.
+    public func resolve_wakeable(&var self) -> Result<PipeMsg, SosStatus> {
+        resolve_wakeably(&var self.handle)
+    }
+
     /// Mint a sibling of this claim, narrowed by a keep mask: the universal
     /// `MINT_OP`, on `PipeInlet.mint`'s exact terms, except that here it cannot
     /// succeed.
@@ -1709,6 +1833,33 @@ func resolve_claim(word: UInt) unsafe -> Result<PipeMsg, SosStatus> {
         try checked(raw)
         return msg_of(&rec.meta, &rec.handles, &rec.areas, rec.sender, &rec.bytes)
     }
+}
+
+/// The `unsafe` half of `PipeReply.resolve_wakeable`: `Resolve` on the claim
+/// `handle` names with the wait word wakeable. A `Woken` answer leaves the
+/// claim in place; any other spends it, and the word is replaced with
+/// `NO_HANDLE`.
+func resolve_wakeably(handle: &var PipeReplyHandle) unsafe -> Result<PipeMsg, SosStatus> {
+    var rec = PipeMsgRecord(meta: PipeMsgMeta(len: 0,
+                                              kinds: [0; PIPE_MSG_HANDLES],
+                                              areas: [0; PIPE_MSG_AREAS]),
+                            handles: [NO_HANDLE; PIPE_MSG_HANDLES],
+                            areas: [0; PIPE_MSG_AREAS],
+                            sender: 0,
+                            bytes: [0; PIPE_BODY_BYTES])
+    var value: UInt = 0
+    let armed = wake_arm()
+    let raw = sos_pipe_reply_resolve(handle,
+                                     (&var rec) as UnsafePointer<UInt>,
+                                     pipe_msg_record_bytes() as UInt,
+                                     (&var value) as UnsafePointer<UInt>)
+    wake_disarm(armed)
+    if armed && ended_early(raw) {
+        return SosStatus.Woken
+    }
+    handle = PipeReplyHandle(NO_HANDLE)
+    try checked(raw)
+    return msg_of(&rec.meta, &rec.handles, &rec.areas, rec.sender, &rec.bytes)
 }
 
 /// A handle to a PipeRequest, the server's obligation to send one reply (spec

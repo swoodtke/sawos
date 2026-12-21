@@ -22,7 +22,10 @@ import sosposix.core.info.{getpid}
 import sosposix.core.io.{write}
 import sosposix.core.pipes.{make_pipe}
 import sosposix.core.procs.{kill, wait}
+import sosposix.core.sigops.{sigaction}
+import sosposix.core.sigstate.{FLAG_RESTART, SigAction, SigFlags, SigInfo, SigKind, SigSet}
 import sosposix.core.spawn.{SpawnAction, SpawnAttrs, exec, spawn}
+import sosposix.core.timers.{ITIMER_REAL, ITimer, TimeVal, set_timer}
 import sosposix.core.table.{Access, Mode, OpenFlags, close}
 
 unsafe static var FAILED: Int = 0
@@ -227,6 +230,121 @@ func killing() unsafe {
     let _ = close(Fd(number: fds.write))
 }
 
+/// What the handler of the wake cases does: it counts its runs, and kills the
+/// child it is told to, a call to the process server while the restarted wait
+/// is held there, so the wait has an end to go on to.
+unsafe static var RUNS: Int = 0
+unsafe static var KILL_ON_RUN: Int = 0
+
+func wake_writer(_handler: UInt, _flags: UInt, mask: UInt64, _info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    RUNS = RUNS + 1
+    if KILL_ON_RUN > 0 {
+        let _ = kill(KILL_ON_RUN, 9)
+    }
+    mask
+}
+
+/// `SIGALRM`'s action with the test's writer, restartable or not.
+func alarm_action(flags: UInt32) unsafe {
+    let writer: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = wake_writer
+    let _ = sigaction(14, SigAction(kind: SigKind.Caught, handler: 0x1234, flags: SigFlags(bits: flags),
+                                    mask: SigSet.empty(), writer: writer.address()))
+}
+
+/// A timer that fires after `usec` microseconds.
+func after(usec: Int) -> ITimer {
+    ITimer(value: TimeVal(sec: 0, usec: usec), interval: TimeVal(sec: 0, usec: 0))
+}
+
+/// How many times an attempt is made before the case gives up, and the delay
+/// of the first, which doubles for each.
+static ATTEMPTS: Int = 10
+static FIRST_DELAY: Int = 5000
+
+/// A child that blocks on a read of the pipe's end, made again for each
+/// attempt of a case: `pipe_read` is the end it is given as fd 0.
+func blocker(pipe_read: Int) unsafe -> Int {
+    var list = Vector<SpawnAction>()
+    try! list.push(SpawnAction.Dup2(pipe_read, 0))
+    start("child-block", "", &list, &SpawnAttrs.none())
+}
+
+/// A wait a signal wakes: a handler without `SA_RESTART` ends it `EINTR`, and
+/// one with it goes on to the child's end, which the handler brought about.
+///
+/// The handler runs on this thread at the end of the next core call after the
+/// timer fires, so a timer that fires before the wait is made runs it in an
+/// earlier call, and the wait is then not the call the handler cut short. The
+/// timer is the last thing armed before the wait, no core call lies between
+/// them, and `RUNS` is read just before the wait: if the handler has already
+/// run, the timer fired in `set_timer`'s own call, the attempt is made again
+/// with a longer delay and a fresh child, and nothing is printed for it. A
+/// timer that fires after that read and before the wait parks leaves a wake
+/// latched, which ends the wait `Woken` as one that arrives in it does. A slow
+/// host only costs attempts.
+func waking() unsafe {
+    STRINGS_AT = 0
+    let fds = try! make_pipe(false, false)
+    var pid = blocker(fds.read)
+    check(pid > 0, "a child that blocks, waited for")
+
+    var armed = false
+    var interrupted = false
+    var ran = 0
+    var delay = FIRST_DELAY
+    var tries = 0
+    while tries < ATTEMPTS {
+        RUNS = 0
+        KILL_ON_RUN = 0
+        alarm_action(0)
+        let set = set_timer(ITIMER_REAL, after(delay))
+        if RUNS == 0 {
+            let w = wait(pid, 0)
+            armed = ok(set)
+            interrupted = fails(w, Errno.EINTR)
+            ran = RUNS
+            break
+        }
+        delay = delay * 2
+        tries = tries + 1
+    }
+    check(armed, "a timer is armed")
+    check(interrupted && ran == 1, "a wait a handler ends without SA_RESTART is EINTR")
+    check(ended(pid, 1).pid == 0, "and the child is still there")
+
+    var again = false
+    var through = false
+    var finished = Ended(pid: 0 - 1, status: 0)
+    ran = 0
+    tries = 0
+    while tries < ATTEMPTS {
+        RUNS = 0
+        KILL_ON_RUN = pid
+        alarm_action(FLAG_RESTART)
+        let set = set_timer(ITIMER_REAL, after(delay))
+        if RUNS == 0 {
+            finished = ended(pid, 0)
+            again = ok(set)
+            ran = RUNS
+            through = true
+            break
+        }
+        // The handler killed the child before the wait: reap it, and make
+        // another for a longer delay.
+        let _ = ended(pid, 0)
+        KILL_ON_RUN = 0
+        pid = blocker(fds.read)
+        delay = delay * 2
+        tries = tries + 1
+    }
+    check(again, "a timer is armed again")
+    check(through && finished.pid == pid && finished.status == 9 && ran == 1,
+          "a wait a handler ends with SA_RESTART goes on to the child's end")
+    KILL_ON_RUN = 0
+    let _ = close(Fd(number: fds.read))
+    let _ = close(Fd(number: fds.write))
+}
+
 /// A spawn that fails, and an exec that does: the process goes on.
 func failures() unsafe {
     STRINGS_AT = 0
@@ -261,6 +379,7 @@ func coreprocs_main() unsafe -> Int32 {
     attributes()
     actions()
     killing()
+    waking()
     failures()
     if FAILED == 0 {
         say("coreprocs: every check held")

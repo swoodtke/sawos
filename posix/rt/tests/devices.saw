@@ -19,9 +19,9 @@ import sosposix.core.poll.{POLL_TIMED_OUT, POLLERR, POLLHUP, POLLIN, POLLNVAL, P
 import sosposix.core.errno.{Errno}
 import sosposix.core.port.{Port, install}
 import sosposix.core.sigops.{sigaction}
-import sosposix.core.sigstate.{DEFAULT_ACTION, SigKind}
+import sosposix.core.sigstate.{DEFAULT_ACTION, SigAction, SigFlags, SigInfo, SigKind, SigSet}
 import sosposix.core.start.{Boot, BootKind, adopt, measure}
-import sosposix.core.state.{fd_entry, reset}
+import sosposix.core.state.{fd_entry, pid, reset}
 import sosposix.linux.decode.{sos_syscall}
 import sosposix.linux.syscall.{LinuxSyscall}
 import procproto.{FD_ROOM, FdKind}
@@ -582,8 +582,22 @@ func pipes() unsafe {
     EXITED = -1
     check(sys(LinuxSyscall.Write, write_end, buf(), 1, 0, 0, 0) == EPIPE, "with SIGPIPE ignored, EPIPE")
     check(EXITED == -1, "and the process goes on")
+    // Caught, its frame names the writer as the sender.
+    let framer: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = pipe_writer
+    let _ = try! sigaction(13, SigAction(kind: SigKind.Caught, handler: 0x1234, flags: SigFlags(bits: 0),
+                                         mask: SigSet.empty(), writer: framer.address()))
+    PIPE_SENDER = -1
+    check(sys(LinuxSyscall.Write, write_end, buf(), 1, 0, 0, 0) == EPIPE, "with SIGPIPE caught, EPIPE")
+    check(PIPE_SENDER == pid(), "and its handler is told the writer sent it")
     let _ = try! sigaction(13, DEFAULT_ACTION)
     check(sys(LinuxSyscall.Close, write_end, 0, 0, 0, 0, 0) == 0, "close the write end")
+}
+
+unsafe static var PIPE_SENDER: Int = -1
+
+func pipe_writer(_handler: UInt, _flags: UInt, mask: UInt64, info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    PIPE_SENDER = info[0].pid
+    mask
 }
 
 /// The list `ppoll` reads: a `pollfd` is an int and two shorts, `fd`,

@@ -18,6 +18,7 @@
  *   flags        an inherited descriptor answers F_GETFL with what the parent
  *                opened
  *   bad-spawn-*  a spawn whose pointer is not the process's, which ends it
+ *   sig-*        the backend's signals, in signals.c
  *
  * Each line is "procs: WHAT", or "procs: FAILED WHAT" when the check did not
  * hold, and the program exits 55 only when every one held.
@@ -38,6 +39,9 @@
 #include <sos_spawn.h>
 
 extern char **environ;
+
+/* The signal modes, in signals.c. */
+int signals_main(const char *mode, int argc, char **argv);
 
 static int failures;
 
@@ -694,8 +698,13 @@ int main(int argc, char **argv)
 		bad(mode);
 		return 1;
 	}
+	if (strncmp(mode, "sig-", 4) == 0)
+		return signals_main(mode, argc, argv);
 	if (strcmp(mode, "child-exit") == 0)
 		return argc > 2 ? atoi(argv[2]) : 0;
+	if (strcmp(mode, "child-wait") == 0)
+		for (;;)
+			pause();
 	if (strcmp(mode, "child-spawn") == 0)
 		child_spawn();
 	if (strcmp(mode, "grandchild") == 0)

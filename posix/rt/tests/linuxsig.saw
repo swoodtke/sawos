@@ -1,0 +1,455 @@
+// The Linux front end's signal calls over the core on a fake clock: the action
+// `rt_sigaction` installs and reads back flag by flag, `rt_sigprocmask`'s
+// three changes and its refusals, the interval timer's two calls over the
+// `itimerval` they read and write, and `clock_nanosleep`'s sleeps: the time it
+// refuses, the cutoff it treats as no limit, an absolute time, and the time
+// left it writes when a handler ends the sleep.
+
+import sosposix.core.io.{CALL_WOKEN}
+import sosposix.core.poll.{POLL_TIMED_OUT, PollCall}
+import sosposix.core.port.{Port, SigPort, install, install_signals}
+import sosposix.core.sigstate.{SigInfo, arrive_from, begin}
+import sosposix.linux.decode.{sos_syscall}
+import sosposix.linux.syscall.{LinuxSyscall}
+import sosposix.linux.signals.{clock_nanosleep, getitimer, rt_sigaction, rt_sigprocmask, set_frame_writer,
+                              setitimer}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+static EINVAL_: Int = -22
+static EINTR_: Int = -4
+
+static SA_SIGINFO: Int = 0x4
+static SA_RESTART: Int = 0x1000_0000
+static SA_NODEFER: Int = 0x4000_0000
+static SA_RESETHAND: Int = 0x8000_0000
+
+static USR1: Int = 10
+
+/// The fake clock, what the last poll was asked, and how a poll ends.
+unsafe static var NOW: Int = 0
+unsafe static var POLLS: Int = 0
+unsafe static var LAST_TIMEOUT: Int = 0
+/// The time that passes in a poll, and the signal raised in it (0 for none).
+unsafe static var ELAPSE: Int = 0
+unsafe static var RAISE: Int = 0
+unsafe static var RUNS: Int = 0
+
+unsafe static var BUF_A: [UInt8; 64] = [0; 64]
+unsafe static var BUF_B: [UInt8; 64] = [0; 64]
+
+func fake_exit(_code: UInt) sync {}
+
+func fake_random(_at: UInt, _len: UInt) sync -> Int {
+    0
+}
+
+func fake_now() unsafe sync -> Int {
+    NOW
+}
+
+func fake_pool() sync -> Int {
+    0
+}
+
+func fake_call(_conn: Int, _call: UInt) sync -> Int {
+    2
+}
+
+func fake_post(_conn: Int, _call: UInt) sync -> Int {
+    panic("a transfer was begun")
+}
+
+func fake_resolve(_call: UInt, _wait: Int) sync -> Int {
+    panic("a claim was resolved")
+}
+
+func fake_drop() sync {}
+
+/// A poll that waits for nothing: time passes, a signal may arrive, and the
+/// wait ends by its time, or woken when a signal arrived.
+func fake_poll(call: UInt) unsafe sync -> Int {
+    let record = call as UnsafePointer<PollCall>
+    POLLS = POLLS + 1
+    LAST_TIMEOUT = record[0].timeout_ns
+    NOW = NOW + ELAPSE
+    if RAISE != 0 {
+        let _ = arrive_from(RAISE, 5)
+        RAISE = 0
+        return CALL_WOKEN
+    }
+    POLL_TIMED_OUT
+}
+
+func fake_close(_conn: Int) sync {}
+
+func fake_chunk_new(_len: UInt) sync -> UInt {
+    0
+}
+
+func fake_chunk_free(_base: UInt) sync -> Int {
+    0
+}
+
+func fake_sig_wait(_at: UInt) sync {}
+
+func fake_wake_main() sync {}
+
+func fake_park() sync {}
+
+func fake_timer_arm(_after: UInt, _interval: UInt) sync -> Int {
+    0
+}
+
+func fake_timer_disarm() sync -> Int {
+    0
+}
+
+/// The frame writer of the test's handlers: it counts its runs.
+func writer(_handler: UInt, _flags: UInt, mask: UInt64, _info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    RUNS = RUNS + 1
+    mask
+}
+
+func a() unsafe -> Int {
+    (((&var BUF_A[0]) as UnsafePointer<UInt8>) as UInt) as Int
+}
+
+func b() unsafe -> Int {
+    (((&var BUF_B[0]) as UnsafePointer<UInt8>) as UInt) as Int
+}
+
+/// Store `value` as `width` little-endian bytes at `at` of `buf`.
+func put(buf: Int, at: Int, width: Int, value: UInt64) unsafe {
+    let p = (buf as UInt) as UnsafePointer<UInt8>
+    var i = 0
+    while i < width {
+        p[at + i] = UInt8.from(truncating: value >> ((i * 8) as UInt64))
+        i = i + 1
+    }
+}
+
+func get(buf: Int, at: Int, width: Int) unsafe -> UInt64 {
+    let p = (buf as UInt) as UnsafePointer<UInt8>
+    var v: UInt64 = 0
+    var i = width
+    while i > 0 {
+        i = i - 1
+        v = (v << 8) | UInt64.from(truncating: p[at + i])
+    }
+    v
+}
+
+func wipe() unsafe {
+    BUF_B = [0xAA; 64]
+}
+
+func fresh() unsafe {
+    begin(0, 0, 0)
+    NOW = 10 * 1_000_000_000
+    POLLS = 0
+    LAST_TIMEOUT = -2
+    ELAPSE = 0
+    RAISE = 0
+    RUNS = 0
+    set_frame_writer(((writer_ptr()) as UInt))
+    BUF_A = [0xAA; 64]
+    wipe()
+}
+
+func writer_ptr() -> UInt {
+    let w: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = writer
+    w.address()
+}
+
+/// A kernel `sigaction` of `handler`, `flags` and `mask`, at `buf`.
+func action(buf: Int, handler: UInt64, flags: Int, mask: UInt64) {
+    put(buf, 0, 8, handler)
+    put(buf, 8, 8, UInt64.from(truncating: flags))
+    put(buf, 16, 8, 0)
+    put(buf, 24, 8, mask)
+}
+
+/// What `rt_sigaction` installs and reads back, flag by flag.
+func actions() unsafe {
+    fresh()
+    // A caught handler with every flag, read back with every flag.
+    action(a(), 0x1234, SA_SIGINFO | SA_RESTART | SA_NODEFER | SA_RESETHAND, 0x30)
+    check(rt_sigaction(USR1, a(), 0, 8) == 0, "an action is installed")
+    check(rt_sigaction(USR1, 0, b(), 8) == 0, "and read back")
+    check(get(b(), 0, 8) == 0x1234 && get(b(), 24, 8) == 0x30, "its handler and its mask")
+    check(get(b(), 8, 8) == UInt64.from(truncating: SA_SIGINFO | SA_RESTART | SA_NODEFER | SA_RESETHAND),
+          "and each of its four flags")
+    // Each flag alone.
+    var flag = 0
+    while flag < 4 {
+        let bit = if flag == 0 { SA_SIGINFO } else if flag == 1 { SA_RESTART } else if flag == 2 { SA_NODEFER } else { SA_RESETHAND }
+        action(a(), 0x1234, bit, 0)
+        check(rt_sigaction(USR1, a(), 0, 8) == 0, "an action of one flag")
+        wipe()
+        check(rt_sigaction(USR1, 0, b(), 8) == 0 && get(b(), 8, 8) == UInt64.from(truncating: bit),
+              "reads back that flag alone")
+        flag = flag + 1
+    }
+    // The old action is written when the new one is installed.
+    action(a(), 0x1234, SA_RESTART, 0x30)
+    let _ = rt_sigaction(USR1, a(), 0, 8)
+    action(a(), 1, 0, 0x40)
+    wipe()
+    check(rt_sigaction(USR1, a(), b(), 8) == 0, "an action replaced")
+    check(get(b(), 0, 8) == 0x1234 && get(b(), 8, 8) == UInt64.from(truncating: SA_RESTART) && get(b(), 24, 8) == 0x30,
+          "answers the old one")
+    check(get(b(), 16, 8) == 0, "with no restorer")
+    wipe()
+    check(rt_sigaction(USR1, 0, b(), 8) == 0 && get(b(), 0, 8) == 1 && get(b(), 24, 8) == 0x40,
+          "ignore is handler 1")
+    RUNS = 0
+    let _ = arrive_from(USR1, 5)
+    let _ = rt_sigprocmask(0, 0, b(), 8)
+    check(RUNS == 0, "and the signal is dropped, not caught")
+    action(a(), 0, 0, 0)
+    let _ = rt_sigaction(USR1, a(), 0, 8)
+    wipe()
+    let _ = rt_sigaction(USR1, 0, b(), 8)
+    check(get(b(), 0, 8) == 0, "and default is handler 0")
+    // The size is the kernel sigset's.
+    check(rt_sigaction(USR1, a(), 0, 16) == EINVAL_, "a sigset size of 16 is EINVAL")
+    check(rt_sigaction(USR1, a(), 0, 7) == EINVAL_, "so is 7")
+    check(rt_sigaction(USR1, a(), 0, 0) == EINVAL_, "and 0")
+    // The signal is a C int, and SIGKILL cannot be caught.
+    check(rt_sigaction(9, a(), 0, 8) == EINVAL_, "SIGKILL is EINVAL")
+    check(rt_sigaction(0, a(), 0, 8) == EINVAL_, "so is signal 0")
+    check(rt_sigaction(65, a(), 0, 8) == EINVAL_, "and signal 65")
+    action(a(), 1, 0, 0)
+    check(rt_sigaction(USR1 | (1 << 32), a(), 0, 8) == 0, "only the low 32 bits of the signal are read")
+    // A caught action with no frame writer is refused.
+    set_frame_writer(0)
+    action(a(), 0x1234, 0, 0)
+    check(rt_sigaction(USR1, a(), 0, 8) == EINVAL_, "a handler with no frame writer is EINVAL")
+}
+
+/// `rt_sigprocmask`'s changes and its answer.
+func masks() {
+    fresh()
+    put(a(), 0, 8, 0x30)
+    check(rt_sigprocmask(0, a(), b(), 8) == 0 && get(b(), 0, 8) == 0, "block, the old set is empty")
+    put(a(), 0, 8, 0x40)
+    wipe()
+    check(rt_sigprocmask(0, a(), b(), 8) == 0 && get(b(), 0, 8) == 0x30, "a second block answers the first")
+    put(a(), 0, 8, 0x10)
+    check(rt_sigprocmask(1, a(), b(), 8) == 0 && get(b(), 0, 8) == 0x70, "unblock removes only its bits")
+    put(a(), 0, 8, 0x200)
+    check(rt_sigprocmask(2, a(), b(), 8) == 0 && get(b(), 0, 8) == 0x60, "setmask replaces the set")
+    check(rt_sigprocmask(0, 0, b(), 8) == 0 && get(b(), 0, 8) == 0x200, "no set only reads, and `how` is not read")
+    check(rt_sigprocmask(3, a(), b(), 8) == EINVAL_, "a `how` that is none is EINVAL")
+    check(rt_sigprocmask(0 - 4_294_967_296 + 2, a(), b(), 8) == 0, "`how` is a C int")
+    check(rt_sigprocmask(0, a(), b(), 16) == EINVAL_, "a sigset size of 16 is EINVAL")
+    check(rt_sigprocmask(0, a(), b(), 4) == EINVAL_, "and 4")
+    put(a(), 0, 8, 0x100)
+    check(rt_sigprocmask(2, a(), 0, 8) == 0, "a mask with SIGKILL's bit")
+    check(rt_sigprocmask(0, 0, b(), 8) == 0 && get(b(), 0, 8) == 0, "holds no SIGKILL")
+}
+
+/// `setitimer` and `getitimer` over the `itimerval`.
+func timers() {
+    fresh()
+    // new: interval 7 s 8 us, value 3 s 4 us.
+    put(a(), 0, 8, 7)
+    put(a(), 8, 8, 8)
+    put(a(), 16, 8, 3)
+    put(a(), 24, 8, 4)
+    check(setitimer(0, a(), 0) == 0, "setitimer arms")
+    wipe()
+    check(getitimer(0, b()) == 0, "getitimer reads")
+    check(get(b(), 0, 8) == 7 && get(b(), 8, 8) == 8 && get(b(), 16, 8) == 3 && get(b(), 24, 8) == 4,
+          "each field from its own")
+    // The old schedule is written when asked for.
+    put(a(), 0, 8, 0)
+    put(a(), 8, 8, 0)
+    put(a(), 16, 8, 0)
+    put(a(), 24, 8, 0)
+    wipe()
+    check(setitimer(0, a(), b()) == 0, "a disarm")
+    check(get(b(), 0, 8) == 7 && get(b(), 8, 8) == 8 && get(b(), 16, 8) == 3 && get(b(), 24, 8) == 4,
+          "answers the old schedule")
+    check(setitimer(1, a(), 0) == EINVAL_, "ITIMER_VIRTUAL is EINVAL")
+    check(getitimer(1, b()) == EINVAL_, "and getitimer of it")
+    check(setitimer(0 | (1 << 32), a(), 0) == 0, "`which` is a C int")
+    check(getitimer(0 | (1 << 32), b()) == 0, "and so for getitimer")
+}
+
+func sleeps() unsafe {
+    fresh()
+    // The refusals.
+    put(a(), 0, 8, 1)
+    put(a(), 8, 8, 0)
+    check(clock_nanosleep(9, 0, a(), 0) == EINVAL_, "a clock that is none is EINVAL")
+    put(a(), 8, 8, 1_000_000_000)
+    check(clock_nanosleep(1, 0, a(), 0) == EINVAL_, "a tv_nsec of 10^9 is EINVAL")
+    put(a(), 8, 8, 999_999_999)
+    check(clock_nanosleep(1, 0, a(), 0) == 0, "and 10^9 - 1 is a sleep")
+    check(LAST_TIMEOUT == 1_999_999_999, "of that many nanoseconds")
+    put(a(), 0, 8, UInt64.from(truncating: -1))
+    put(a(), 8, 8, 0)
+    check(clock_nanosleep(1, 0, a(), 0) == EINVAL_, "a negative tv_sec is EINVAL")
+    put(a(), 0, 8, 1)
+    put(a(), 8, 8, UInt64.from(truncating: -1))
+    check(clock_nanosleep(1, 0, a(), 0) == EINVAL_, "a negative tv_nsec is EINVAL")
+    put(a(), 8, 8, 0)
+    POLLS = 0
+    put(a(), 0, 8, 0)
+    check(clock_nanosleep(1, 0, a(), 0) == 0 && POLLS == 0, "a sleep of no time does not poll")
+
+    // The cutoff: the largest count of nanoseconds that fits, and then no
+    // limit.
+    put(a(), 0, 8, 9_223_372_035)
+    put(a(), 8, 8, 999_999_999)
+    check(clock_nanosleep(1, 0, a(), 0) == 0 && LAST_TIMEOUT == 9_223_372_035_999_999_999,
+          "9,223,372,035 s and nanoseconds is a count")
+    put(a(), 0, 8, 9_223_372_036)
+    put(a(), 8, 8, 999_999_999)
+    check(clock_nanosleep(1, 0, a(), 0) == 0 && LAST_TIMEOUT == -1, "9,223,372,036 s is no limit")
+    put(a(), 0, 8, 9_223_372_037)
+    check(clock_nanosleep(1, 0, a(), 0) == 0 && LAST_TIMEOUT == -1, "9,223,372,037 s is no limit")
+    put(a(), 0, 8, 10_000_000_000)
+    put(a(), 8, 8, 0)
+    check(clock_nanosleep(1, 0, a(), 0) == 0 && LAST_TIMEOUT == -1, "10^10 s is no limit")
+
+    // An absolute time: past is no sleep, later is the difference.
+    put(a(), 0, 8, 10)
+    put(a(), 8, 8, 0)
+    POLLS = 0
+    check(clock_nanosleep(1, 1, a(), 0) == 0 && POLLS == 0, "an absolute time that is now does not poll")
+    put(a(), 0, 8, 9)
+    check(clock_nanosleep(1, 1, a(), 0) == 0 && POLLS == 0, "nor one that has passed")
+    put(a(), 0, 8, 12)
+    put(a(), 8, 8, 500)
+    check(clock_nanosleep(1, 1, a(), 0) == 0 && LAST_TIMEOUT == 2_000_000_500,
+          "a later one sleeps the difference")
+    put(a(), 0, 8, 10)
+    put(a(), 8, 8, 1)
+    check(clock_nanosleep(1, 1, a(), 0) == 0 && LAST_TIMEOUT == 1, "one nanosecond later is one nanosecond")
+    put(a(), 0, 8, 12)
+    put(a(), 8, 8, 0)
+    check(clock_nanosleep(0, 1, a(), 0) == 0 && POLLS >= 1, "the real-time clock has an absolute time too")
+}
+
+/// The time left a handler's end of a sleep writes.
+func remaining() unsafe {
+    fresh()
+    let caught = 0x1234
+    action(b(), UInt64.from(truncating: caught), 0, 0)
+    let _ = rt_sigaction(USR1, b(), 0, 8)
+    wipe()
+    // A 5 s sleep ended after 2 s and 100 ns.
+    put(a(), 0, 8, 5)
+    put(a(), 8, 8, 0)
+    ELAPSE = 2_000_000_100
+    RAISE = USR1
+    check(clock_nanosleep(1, 0, a(), b()) == EINTR_, "a sleep a handler ended is EINTR")
+    check(get(b(), 0, 8) == 2 && get(b(), 8, 8) == 999_999_900, "with the time left, nanoseconds and all")
+    check(RUNS == 1, "after the handler ran")
+    // After more than the sleep: none left, clamped.
+    put(a(), 0, 8, 1)
+    ELAPSE = 3_000_000_000
+    RAISE = USR1
+    wipe()
+    put(a(), 0, 8, 1)
+    put(a(), 8, 8, 0)
+    check(clock_nanosleep(1, 0, a(), b()) == EINTR_, "a sleep ended late")
+    check(get(b(), 0, 8) == 0 && get(b(), 8, 8) == 0, "has none left, not a negative time")
+    // The retry idiom: one struct as request and remainder, relative.
+    wipe()
+    put(a(), 0, 8, 5)
+    put(a(), 8, 8, 0)
+    ELAPSE = 2_000_000_000
+    RAISE = USR1
+    check(clock_nanosleep(1, 0, a(), a()) == EINTR_ && get(a(), 0, 8) == 3, "a relative sleep writes the time left")
+    // An absolute sleep ended writes nothing, so one struct as both stays.
+    wipe()
+    put(a(), 0, 8, 20)
+    put(a(), 8, 8, 0)
+    ELAPSE = 2_000_000_000
+    RAISE = USR1
+    check(clock_nanosleep(1, 1, a(), a()) == EINTR_, "an absolute sleep a handler ended")
+    check(get(a(), 0, 8) == 20 && get(a(), 8, 8) == 0, "leaves the time it was given")
+    // No remainder asked for.
+    ELAPSE = 1
+    RAISE = USR1
+    put(a(), 0, 8, 5)
+    check(clock_nanosleep(1, 0, a(), 0) == EINTR_, "and none given is none written")
+    // A sleep that ends by its time is 0 and writes nothing.
+    ELAPSE = 0
+    wipe()
+    put(a(), 0, 8, 1)
+    put(a(), 8, 8, 0)
+    check(clock_nanosleep(1, 0, a(), b()) == 0 && get(b(), 0, 8) == 0xAAAA_AAAA_AAAA_AAAA, "a whole sleep leaves the remainder")
+}
+
+func sys(call: LinuxSyscall, a1: Int, b1: Int, c1: Int, d1: Int, e1: Int) -> Int {
+    sos_syscall(call as Int, a1, b1, c1, d1, e1, 0)
+}
+
+/// The decoder's two sleeps: `nanosleep` is a relative sleep on the real-time
+/// clock that writes the time left, and `ppoll` with no descriptors is a sleep
+/// whose time is held to the same cutoff.
+func decoded() unsafe {
+    fresh()
+    let caught = 0x1234
+    action(b(), UInt64.from(truncating: caught), 0, 0)
+    let _ = rt_sigaction(USR1, b(), 0, 8)
+    wipe()
+    put(a(), 0, 8, 5)
+    put(a(), 8, 8, 0)
+    ELAPSE = 2_000_000_000
+    RAISE = USR1
+    check(sys(LinuxSyscall.Nanosleep, a(), b(), 0, 0, 0) == EINTR_, "nanosleep ended by a handler")
+    check(get(b(), 0, 8) == 3 && get(b(), 8, 8) == 0, "writes the time left to its second argument")
+    ELAPSE = 0
+    POLLS = 0
+    put(a(), 0, 8, 1)
+    check(sys(LinuxSyscall.Nanosleep, a(), 0, 0, 0, 0) == 0 && LAST_TIMEOUT == 1_000_000_000, "and sleeps a second")
+
+    // An absolute time is not a relative one: one before the clock's is no
+    // wait.
+    POLLS = 0
+    put(a(), 0, 8, 9)
+    put(a(), 8, 8, 0)
+    check(sys(LinuxSyscall.ClockNanosleep, 1, 1, a(), 0, 0) == 0 && POLLS == 0,
+          "clock_nanosleep through the decoder with TIMER_ABSTIME and a time that has passed")
+    put(a(), 0, 8, 1)
+
+    // ppoll of no descriptors for a time.
+    check(sys(LinuxSyscall.Ppoll, b(), 0, a(), 0, 8) == 0 && LAST_TIMEOUT == 1_000_000_000, "ppoll of a second")
+    put(a(), 0, 8, 9_223_372_035)
+    put(a(), 8, 8, 999_999_999)
+    check(sys(LinuxSyscall.Ppoll, b(), 0, a(), 0, 8) == 0 && LAST_TIMEOUT == 9_223_372_035_999_999_999,
+          "the longest time that is a count")
+    put(a(), 0, 8, 9_223_372_036)
+    check(sys(LinuxSyscall.Ppoll, b(), 0, a(), 0, 8) == 0 && LAST_TIMEOUT == -1, "9,223,372,036 s is no limit")
+    put(a(), 0, 8, 9_223_372_037)
+    check(sys(LinuxSyscall.Ppoll, b(), 0, a(), 0, 8) == 0 && LAST_TIMEOUT == -1, "9,223,372,037 s is no limit")
+    put(a(), 0, 8, 10_000_000_000)
+    put(a(), 8, 8, 0)
+    check(sys(LinuxSyscall.Ppoll, b(), 0, a(), 0, 8) == 0 && LAST_TIMEOUT == -1, "10^10 s is no limit")
+}
+
+func main() {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, post: fake_post,
+                 resolve: fake_resolve, drop_claim: fake_drop, poll: fake_poll, now: fake_now,
+                 pool_total: fake_pool, chunk_new: fake_chunk_new, chunk_free: fake_chunk_free,
+                 close: fake_close))
+    install_signals(SigPort(wait: fake_sig_wait, wake_main: fake_wake_main, park: fake_park,
+                            timer_arm: fake_timer_arm, timer_disarm: fake_timer_disarm))
+    actions()
+    masks()
+    timers()
+    sleeps()
+    remaining()
+    decoded()
+}

@@ -45,6 +45,8 @@ import sosposix.core.ns.{Dir, built_at, exchange, lend_path, resolve}
 import sosposix.core.ops.{finish}
 import sosposix.core.procs.{proc_call}
 import sosposix.core.sigstate.{SigSet, blocked, holdable, ignored, pending}
+import sosposix.core.sigthread.{await_fence, fence_mark}
+import sosposix.core.timers.{carried}
 import sosposix.core.state.{CLOSED, FdEntry, STATE}
 import sosposix.core.table.{Mode, OpenFlags, W_EXEC, drop_conn, free_conn, lowest_free,
                             open_entry, set_cwd, share}
@@ -267,11 +269,16 @@ func plan_and_send(path: Path, search: Bool, pathenv: Path, actions: &Vector<Spa
     }
     try find_image(path, search, pathenv)
     start_block(&attrs, &argv, &envp, arg_bytes, meta, replaces)
+    // An exec's `SpawnBegin` makes the process server post a fence behind the
+    // signals in the signal pipe's ring, and hold the ones that come after it.
+    let mark = fence_mark()
     try write_block(&argv, &envp)
     try send_fds()
-    // An exec carries the signals this process holds pending, as the state
-    // has them; none is in flight that the state has not taken, since nothing
-    // in this process reads the old signal pipe to a fence yet.
+    // An exec carries the signals this process holds pending, which hold every
+    // signal posted before the exec once the signal thread has read the fence.
+    if replaces {
+        await_fence(mark)
+    }
     let pending_set = if replaces { pending().bits } else { 0 }
     clear_lends()
     let reply = try proc_call(&ProcRequest.SpawnGo(pending_set))
@@ -505,10 +512,11 @@ func start_block(attrs: &SpawnAttrs, argv: &CStrings, envp: &CStrings, arg_bytes
     var interval: UInt64 = 0
     if replaces {
         flags = FLAG_EXEC
-        // The interval timer's time left and interval are the words the
-        // process was started with: this process arms no timer of its own.
-        left = STATE.timer_left
-        interval = STATE.timer_interval
+        // The interval timer's time left and interval, as the thread's Timer
+        // stands now, which the new image arms its own Timer with.
+        let (kept_left, kept_interval) = carried()
+        left = kept_left
+        interval = kept_interval
     } else {
         if attrs.set_mask {
             blocked_set = attrs.mask.bits

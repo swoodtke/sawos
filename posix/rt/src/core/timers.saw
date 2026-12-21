@@ -1,0 +1,213 @@
+//! The real-time interval timer: `setitimer` and `getitimer` over the
+//! thread's Timer, and the time left and interval an exec carries.
+//!
+//! The Timer is attached to the signal thread's Waiter, so the signal thread
+//! learns of a deadline without being told, and raises `SIGALRM` for the fires
+//! its wait takes (`sigthread`). The main thread arms and disarms the Timer,
+//! and keeps what it armed (the first expiry on the monotonic clock and the
+//! interval), from which `getitimer` and an exec's carried words are computed.
+//!
+//! Arming and disarming clear a Timer's fire count, and the signal thread may
+//! not have run since a fire, so the kernel answers each with the count it
+//! cleared and the main thread raises `SIGALRM` itself for a count above zero,
+//! through the same arrival steps as the thread. Each fire has one owner: the
+//! wait that took it, or the arm or disarm that cleared it.
+
+import sosposix.core.errno.{Errno}
+import sosposix.core.ops.{finish}
+import sosposix.core.port.{port, sig_port}
+import sosposix.core.sigstate.{arrive_from}
+import sosposix.core.sigthread.{SIGALRM}
+import sosposix.core.state.{STATE}
+
+/// The timer `setitimer` and `getitimer` serve: the only one the core has.
+public static ITIMER_REAL: Int = 0
+
+static NS_PER_SEC: Int = 1_000_000_000
+static NS_PER_USEC: Int = 1_000
+static USEC_PER_SEC: Int = 1_000_000
+
+/// A time as `struct timeval` holds it.
+public struct TimeVal {
+    sec: Int,
+    usec: Int,
+}
+
+/// An interval timer's two times: the time to its first expiry (zero disarms
+/// it) and the interval between the expiries after it.
+public struct ITimer {
+    value: TimeVal,
+    interval: TimeVal,
+}
+
+/// Whether the thread's Timer holds a schedule, its first expiry on the
+/// monotonic clock and its interval. An expiry so far off that no clock reaches
+/// it is the largest `UInt64`.
+unsafe static var ARMED: Bool = false
+unsafe static var FIRST_AT: UInt64 = 0
+unsafe static var INTERVAL_NS: UInt64 = 0
+
+/// `usec` and `sec` as nanoseconds, saturating at the largest `UInt64`, when
+/// both fields are in range: a `tv_usec` of 0 to 999,999 and a `sec` that is
+/// not negative.
+func time_ns(time: TimeVal) -> Result<UInt64, Errno> {
+    if time.sec < 0 || time.usec < 0 || time.usec >= USEC_PER_SEC {
+        return Errno.EINVAL
+    }
+    let sec = time.sec as UInt64
+    let rest = (time.usec as UInt64) * (NS_PER_USEC as UInt64)
+    let room = (UInt64.max - rest) / (NS_PER_SEC as UInt64)
+    if sec > room {
+        return UInt64.max
+    }
+    return sec * (NS_PER_SEC as UInt64) + rest
+}
+
+/// `ns` as a time, rounded up to the microsecond so a time left that is not
+/// yet zero is never reported as zero.
+func ns_time(ns: UInt64) -> TimeVal {
+    let sec = ns / (NS_PER_SEC as UInt64)
+    let rest = ns % (NS_PER_SEC as UInt64)
+    var usec = rest / (NS_PER_USEC as UInt64)
+    if rest % (NS_PER_USEC as UInt64) != 0 {
+        usec = usec + 1
+    }
+    if usec >= (USEC_PER_SEC as UInt64) {
+        return TimeVal(sec: Int.from(truncating: sec) + 1, usec: 0)
+    }
+    TimeVal(sec: Int.from(truncating: sec), usec: Int.from(truncating: usec))
+}
+
+/// `a` and `b` added, at most the largest `UInt64`.
+func saturating_add(a: UInt64, b: UInt64) -> UInt64 {
+    if b > UInt64.max - a {
+        return UInt64.max
+    }
+    a + b
+}
+
+/// The monotonic clock's reading, or `ENOSYS` for a process that cannot read
+/// one.
+func clock_now() -> Result<UInt64, Errno> {
+    let now = port().now()
+    if now < 0 {
+        return Errno.ENOSYS
+    }
+    return now as UInt64
+}
+
+/// The time to the timer's next expiry as of `now`: 0 for a timer that is not
+/// armed and for a one-shot whose time has passed, and for one that repeats
+/// the time to the expiry after the last that has passed.
+func left_ns(now: UInt64) unsafe -> UInt64 {
+    if not ARMED {
+        return 0
+    }
+    if now < FIRST_AT {
+        return FIRST_AT - now
+    }
+    if INTERVAL_NS == 0 {
+        return 0
+    }
+    let since = now - FIRST_AT
+    INTERVAL_NS - (since % INTERVAL_NS)
+}
+
+/// The timer as `getitimer` answers it as of `now`.
+func timer_at(now: UInt64) unsafe -> ITimer {
+    ITimer(value: ns_time(left_ns(now)), interval: ns_time(INTERVAL_NS))
+}
+
+/// The time left and the interval the next process image takes over: an exec
+/// carries both, and arms its Timer from them (`start_timer`).
+public func carried() unsafe -> (UInt64, UInt64) {
+    let now = port().now()
+    if now < 0 {
+        return (0, 0)
+    }
+    let left = left_ns(now as UInt64)
+    if left == 0 {
+        return (0, 0)
+    }
+    (left, INTERVAL_NS)
+}
+
+/// Arm the thread's Timer with the time left and interval the spawn record
+/// carries, as the start-up's last act before the program runs. A time left of
+/// zero is no timer, whatever the interval.
+public func start_timer() unsafe {
+    ARMED = false
+    INTERVAL_NS = 0
+    let left = STATE.timer_left
+    if left == 0 {
+        return
+    }
+    guard let calls = sig_port() else {
+        return
+    }
+    let now = port().now()
+    if now < 0 {
+        return
+    }
+    let fires = calls.timer_arm(left as UInt, STATE.timer_interval as UInt)
+    if fires < 0 {
+        return
+    }
+    ARMED = true
+    FIRST_AT = saturating_add(now as UInt64, left)
+    INTERVAL_NS = STATE.timer_interval
+}
+
+/// The timer `which` as it stands. Only `ITIMER_REAL` is kept: the process's
+/// CPU time is not a clock the core has, so the others are `EINVAL`.
+public func get_timer(which: Int) -> Result<ITimer, Errno> {
+    finish(read_timer(which))
+}
+
+func read_timer(which: Int) -> Result<ITimer, Errno> {
+    if which != ITIMER_REAL {
+        return Errno.EINVAL
+    }
+    let now = try clock_now()
+    return timer_at(now)
+}
+
+/// Set the timer `which` to `new`, and answer what it was. A zero `value`
+/// disarms it. A `tv_usec` outside 0 to 999,999 or a negative `tv_sec`, in
+/// either time, is `EINVAL`, before anything is changed. A time too long for
+/// the clock is the longest it has, and never comes. The fires the replaced
+/// schedule had counted and no wait had taken raise `SIGALRM` before the call
+/// returns.
+public func set_timer(which: Int, new: ITimer) -> Result<ITimer, Errno> {
+    finish(change_timer(which, new))
+}
+
+func change_timer(which: Int, new: ITimer) unsafe -> Result<ITimer, Errno> {
+    if which != ITIMER_REAL {
+        return Errno.EINVAL
+    }
+    let after = try time_ns(new.value)
+    let interval = try time_ns(new.interval)
+    guard let calls = sig_port() else {
+        return Errno.ENOSYS
+    }
+    let now = try clock_now()
+    let old = timer_at(now)
+    var fires = 0
+    if after == 0 {
+        fires = calls.timer_disarm()
+    } else {
+        fires = calls.timer_arm(after as UInt, interval as UInt)
+    }
+    if fires < 0 {
+        return Errno.EIO
+    }
+    ARMED = after != 0
+    FIRST_AT = saturating_add(now, after)
+    // A disarm leaves no interval to read back.
+    INTERVAL_NS = if after == 0 { 0 } else { interval }
+    if fires > 0 {
+        let _ = arrive_from(SIGALRM, 0)
+    }
+    return old
+}

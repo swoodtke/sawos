@@ -55,7 +55,6 @@
 import procproto.{SIGNAL_MAX}
 import sosposix.core.errno.{Errno}
 import sosposix.core.port.{port}
-import sosposix.core.state.{pid}
 
 /// The signals the core names, by the record's numbers.
 public static SIGKILL: Int = 9
@@ -200,6 +199,17 @@ static KINDS: [Atomic<UInt8>; 64]
 static BLOCKED: Atomic<UInt64> = Atomic(0)
 static PENDING: Atomic<UInt64> = Atomic(0)
 
+/// The sender of each signal's last arrival, stored before the signal is set
+/// pending, so the handler that takes the signal reads the sender of an
+/// arrival at or after the one it takes. A signal that coalesces keeps the
+/// last.
+static SENDERS: [Atomic<Int>; 64]
+
+/// The handlers the main thread ran since `take_handled` last answered, and
+/// how many of them were installed without `FLAG_RESTART`.
+unsafe static var HANDLED: Int = 0
+unsafe static var UNRESTARTED: Int = 0
+
 /// Each signal's action, written and read by the main thread alone.
 unsafe static var ACTIONS: [SigAction; 64] = [DEFAULT_ACTION; 64]
 
@@ -253,6 +263,8 @@ public func begin(blocked: UInt64, ignored: UInt64, pending: UInt64) unsafe {
     }
     BLOCKED.store(blocked & ~UNBLOCKABLE)
     PENDING.store(pending)
+    HANDLED = 0
+    UNRESTARTED = 0
 }
 
 /// The blocked set.
@@ -369,6 +381,13 @@ public func arrive(signal: Int) -> Arrived {
     arrive_via(signal, &var gate)
 }
 
+/// A signal arriving from process `sender`: the sender is noted for the
+/// handler's frame, and then the four steps run.
+public func arrive_from(signal: Int, sender: Int) -> Arrived {
+    SENDERS[signal - 1].store(sender)
+    arrive(signal)
+}
+
 /// A lowering's step 1: `blocked` is the new blocked set, less the signals no
 /// mask holds. It answers the set it replaced.
 public func lower_store(blocked: UInt64) -> UInt64 {
@@ -457,12 +476,33 @@ func run_handler(signal: Int) unsafe {
         ACTIONS[signal - 1] = DEFAULT_ACTION
         KINDS[signal - 1].store(SigKind.Default as UInt8, order: .Release)
     }
-    var info = SigInfo(signo: signal, pid: pid(), uid: 0)
+    HANDLED = HANDLED + 1
+    if not action.flags.has(FLAG_RESTART) {
+        UNRESTARTED = UNRESTARTED + 1
+    }
+    var info = SigInfo(signo: signal, pid: SENDERS[signal - 1].load(), uid: 0)
     let at = action.writer as UnsafePointer<UInt8>
     let writer = FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64>.from_raw(addr: at)
     let left = writer(action.handler, action.flags.bits as UInt, before,
                       (&var info) as UnsafePointer<SigInfo>)
     BLOCKED.store(left & ~UNBLOCKABLE)
+}
+
+/// What the handlers the main thread ran since the last answer came to.
+public struct Handled {
+    /// How many ran.
+    ran: Int,
+    /// Whether every one of them was installed with `FLAG_RESTART`.
+    restart: Bool,
+}
+
+/// The handlers run since the last call, and then none: the main thread's
+/// account of what a wake that ended a call has made of it.
+public func take_handled() unsafe -> Handled {
+    let seen = Handled(ran: HANDLED, restart: UNRESTARTED == 0)
+    HANDLED = 0
+    UNRESTARTED = 0
+    seen
 }
 
 /// Install `action` for `signal`, which is 1 to `SIGNAL_MAX` and neither

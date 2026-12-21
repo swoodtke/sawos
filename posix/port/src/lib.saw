@@ -30,20 +30,25 @@
 //! the first constructor of the C runtime's `.init_array`, which has the
 //! runtime to allocate the table they are kept in.
 
-import sos.{PIPE_BODY_BYTES, System, Process, Pool, Clock, Memory, Mapping, MapAccess, QuotaKind,
+import sos.{PIPE_BODY_BYTES, System, Process, Pool, Clock, Memory, Mapping, MapAccess, QuotaKind, Called, Timer, Waiter, AttachMode,
+            OutletLevel, WaitPayload,
             SosStatus, BootSet, BootHandleKind, PipeInlet, PipeInletRight, PipeOutlet, PipeReply,
             PipeHandles,
             PipeAreas, PipeMsg, HandleInfo, HandleKind, SystemRight, ProcessRight,
-            BOOT_SET_STORAGE_WORDS, sos_handle_info}
+            BOOT_SET_STORAGE_WORDS, sos_handle_info, sos_park, sos_thread_id, sos_thread_wake}
 import sos.rt.{ThreadBlock, enter_thread_block}
 import bootplan.{RESERVED_TAG_FIRST}
 import procproto.{FD_ROOM, TAG_FD, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD,
-                  TAG_SIGNALS, fd_tag}
+                  TAG_SIGNALS, SignalMessage, fd_tag}
 import sosposix.core.io.{IoCall, CALL_ABSENT, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED, CALL_PENDING,
+                         CALL_WOKEN, CALL_WOKEN_UNSENT, RESOLVE_NOW, RESOLVE_STASH, RESOLVE_UNSTASH,
+                         RESOLVE_WAKEABLE,
                          CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE, NAMESPACE, NO_ADOPT, PIPED, PROC}
 import sosposix.core.poll.{POLL_BODY_BYTES, POLL_REPLY_BYTES, POLL_TIMED_OUT, PollCall, SLOT_ANSWERED, SLOT_CLOSED, SLOT_HELD,
                            SLOT_FAILED}
-import sosposix.core.port.{Port, install}
+import sosposix.core.port.{Port, SigPort, install, install_signals}
+import sosposix.core.sigthread.{SigWait, WAIT_CLOSED, WAIT_FENCE, WAIT_NONE, WAIT_SIGNAL, WAIT_TIMER, signal_step, thread_started}
+import sosposix.core.timers.{start_timer}
 import sosposix.core.start.{Boot, BootKind, INLET_MINT, INLET_TRANSFER, Layout, StartError, adopt,
                             check_namespace_rights, check_system, check_tags, describe, measure,
                             PAGE_BYTES}
@@ -66,6 +71,15 @@ extern "C" {
 
 /// The key of a poll's timer on its Waiter, past every slot's.
 static POLL_TIMER_KEY: UInt = 1 << 20
+
+/// The keys of the signal thread's Waiter: the interval Timer and the signal
+/// pipe.
+static SIGNAL_TIMER_KEY: UInt = 1
+static SIGNAL_PIPE_KEY: UInt = 2
+
+/// The signal thread's stack. It runs floor operations and the arrival steps
+/// and nothing that recurses, so a few pages hold every frame it makes.
+static SIGNAL_STACK_BYTES: UInt = 16384
 
 /// Set by the start-up's first act. A second thread made at the image entry
 /// finds it set.
@@ -119,9 +133,19 @@ struct Kept {
     /// The claim of the request `post_conn` left unanswered: a transfer's
     /// `Begin`, kept until it is resolved or dropped.
     claim: PipeReply?
+    /// The claims of calls that handlers interrupted, the innermost last: each
+    /// is put back as `claim` when the handlers it waited for are done.
+    stashed: Vector<PipeReply?>
     /// The executable's image, the `Memory` an `Image` answered, kept until a
     /// `SpawnBegin` carries it.
     image: Memory?
+    /// The signal thread's Waiter, with the interval Timer attached first and
+    /// the signal pipe last.
+    waiter: Waiter?
+    /// A sibling of the Timer the Waiter holds, which the main thread arms.
+    timer: Timer?
+    /// The main thread's id, which the signal thread wakes it by.
+    main_id: UInt
 }
 
 extension Kept: NoCopy {}
@@ -250,6 +274,9 @@ extension Kept {
         if not self.carry_handles(&var handles, c) {
             return CALL_FAILED
         }
+        if c[0].wakeable {
+            return self.call_wakeable_conn(conn, c, &var handles, &areas)
+        }
         var sent: Result<PipeMsg, SosStatus> = SosStatus.Unknown
         if conn == NAMESPACE {
             sent = self.namespace!.send_areas(&c[0].body, c[0].body_len, &var handles, &areas)
@@ -288,6 +315,48 @@ extension Kept {
                 CALL_OK
             },
             case Err(status) -> if status == SosStatus.PeerClosed { CALL_PEER_CLOSED } else { CALL_FAILED },
+        }
+    }
+
+    /// The call `c` describes, made wakeable: the carrying of a plain call is
+    /// not asked of it, as a read and a wait carry nothing. A reply is copied
+    /// into the record; a wake that ended the park after the request was staged
+    /// keeps the claim (`CALL_WOKEN`), and one before it staged nothing
+    /// (`CALL_WOKEN_UNSENT`).
+    func call_wakeable_conn(&var self, conn: Int, c: UnsafePointer<IoCall>, handles: &var PipeHandles,
+                            areas: &PipeAreas) unsafe -> Int {
+        var made: Result<Called, SosStatus> = SosStatus.Unknown
+        if conn == PIPED {
+            made = self.piped!.call_wakeable(&c[0].body, c[0].body_len, &var handles, &areas)
+        } else if conn == PROC {
+            made = self.proc!.call_wakeable(&c[0].body, c[0].body_len, &var handles, &areas)
+        } else if conn == NAMESPACE {
+            made = self.namespace!.call_wakeable(&c[0].body, c[0].body_len, &var handles, &areas)
+        } else {
+            made = self.inlets[conn]!.call_wakeable(&c[0].body, c[0].body_len, &var handles, &areas)
+        }
+        match made {
+            case Ok(called) -> match called {
+                case Answered(delivered) -> {
+                    var msg = move delivered
+                    c[0].reply = msg.bytes
+                    c[0].reply_len = msg.len
+                    return CALL_OK
+                },
+                case Woken(claim) -> {
+                    self.claim = move claim
+                    return CALL_WOKEN
+                },
+            },
+            case Err(status) -> {
+                if status == SosStatus.Woken {
+                    return CALL_WOKEN_UNSENT
+                }
+                if status == SosStatus.PeerClosed {
+                    return CALL_PEER_CLOSED
+                }
+                return CALL_FAILED
+            },
         }
     }
 
@@ -342,10 +411,49 @@ extension Kept {
     /// claim spent. Without `wait` an answer not yet there is `CALL_PENDING`,
     /// and the claim stays.
     func resolve_claim(&var self, c: UnsafePointer<IoCall>, wait: Int) unsafe -> Int {
+        if wait == RESOLVE_STASH {
+            // Room first, so a refusal leaves the claim where it is.
+            let at = self.stashed.len()
+            try self.stashed.push(None) catch {
+                return CALL_FAILED
+            }
+            self.stashed[at] = self.claim.take()
+            return CALL_OK
+        }
+        if wait == RESOLVE_UNSTASH {
+            guard let back = self.stashed.pop() else {
+                return CALL_FAILED
+            }
+            self.claim = move back
+            return CALL_OK
+        }
         if self.claim == None {
             return CALL_FAILED
         }
-        if wait == 0 {
+        if wait == RESOLVE_WAKEABLE {
+            // A wake ends the park and leaves the claim kept; any other answer
+            // has spent it.
+            match self.claim!.resolve_wakeable() {
+                case Ok(delivered) -> {
+                    var msg = move delivered
+                    self.claim = None
+                    c[0].reply = msg.bytes
+                    c[0].reply_len = msg.len
+                    return CALL_OK
+                },
+                case Err(status) -> {
+                    if status == SosStatus.Woken {
+                        return CALL_WOKEN
+                    }
+                    self.claim = None
+                    if status == SosStatus.PeerClosed {
+                        return CALL_PEER_CLOSED
+                    }
+                    return CALL_FAILED
+                },
+            }
+        }
+        if wait == RESOLVE_NOW {
             match self.claim!.ready() {
                 case Ok(arrived) -> if not arrived { return CALL_PENDING },
                 case Err(_) -> {
@@ -421,13 +529,33 @@ extension Kept {
         if posted == 0 && not timed && c[0].count > 0 {
             return CALL_OK
         }
+        // A wait for no descriptor and no time has nothing to end it but a
+        // wake; one that asks for no wait answers at once.
+        if posted == 0 && not timed {
+            if c[0].timeout_ns < 0 {
+                let _ = sos_park()
+                return CALL_WOKEN
+            }
+            return CALL_OK
+        }
         var left = 1
         if c[0].timeout_ns == 0 {
             left = posted
         }
         var status = CALL_OK
         while left > 0 {
-            let woke = try waiter.wait() catch { return CALL_FAILED }
+            // A call that waits for an answer or the time's end is cut short by
+            // a wake; one that asks for answers at once waits for each of them.
+            let woke = if c[0].timeout_ns == 0 {
+                try waiter.wait() catch { return CALL_FAILED }
+            } else {
+                try waiter.wait_wakeable() catch {
+                    if error == SosStatus.Woken {
+                        return CALL_WOKEN
+                    }
+                    return CALL_FAILED
+                }
+            }
             let (key, what) = (move woke).open()
             match what {
                 case Reply(outcome) -> {
@@ -466,6 +594,120 @@ extension Kept {
     func release_conn(&var self, conn: Int) {
         if conn >= 0 && conn < self.inlets.len() {
             self.inlets[conn] = None
+        }
+    }
+
+    /// Start the signal thread, when the process was given a signal pipe: its
+    /// Waiter takes the interval Timer first and the pipe last (the Waiter
+    /// delivers the first ready attachment of its list, and an attachment is
+    /// put at the head, so the pipe is looked at first and a Timer that is
+    /// ready at every wait cannot keep `^C` from acting). The main thread
+    /// keeps a sibling of the Timer, to arm it.
+    func start_signals(&var self) unsafe {
+        if self.signals == None || self.process == None {
+            return
+        }
+        self.main_id = sos_thread_id()
+        let waiter = try self.process!.waiter_create() catch {
+            panic("sosposix: start-up: the signal thread's Waiter: {}", error)
+        }
+        if self.clock != None {
+            let timer = try self.clock!.timer_create() catch {
+                panic("sosposix: start-up: the interval Timer: {}", error)
+            }
+            let sibling = try timer.mint() catch {
+                panic("sosposix: start-up: a sibling of the interval Timer: {}", error)
+            }
+            try waiter.give(timer: move timer, key: SIGNAL_TIMER_KEY, mode: AttachMode.Persistent) catch {
+                panic("sosposix: start-up: the Timer on the signal thread's Waiter: {}", error.0)
+            }
+            self.timer = move sibling
+        }
+        try waiter.add(outlet: &self.signals!, key: SIGNAL_PIPE_KEY) catch {
+            panic("sosposix: start-up: the signal pipe on the signal thread's Waiter: {}", error)
+        }
+        self.waiter = move waiter
+        let base = self.map_chunk(SIGNAL_STACK_BYTES)
+        if base == 0 {
+            panic("sosposix: start-up: no room for the signal thread's stack")
+        }
+        let run: FuncPointer<(UInt) sync -> UInt> = signal_main
+        let thread = try self.process!.thread_create(run: run, arg: 0, stack_top: base + SIGNAL_STACK_BYTES) catch {
+            panic("sosposix: start-up: the signal thread: {}", error)
+        }
+        install_signals(SigPort(wait: sig_wait, wake_main: sig_wake_main, park: sig_park,
+                                timer_arm: sig_timer_arm, timer_disarm: sig_timer_disarm))
+        thread_started()
+        try thread.start() catch {
+            panic("sosposix: start-up: the signal thread's start: {}", error)
+        }
+    }
+
+    /// One wait of the signal thread: what its Waiter delivered, in `found`.
+    func wait_signals(&var self, found: UnsafePointer<SigWait>) unsafe {
+        found[0].kind = WAIT_CLOSED
+        if self.waiter == None {
+            return
+        }
+        let woke = try self.waiter!.wait() catch { return }
+        let (_key, what) = (move woke).open()
+        match what {
+            case Timer(fires) -> {
+                found[0].kind = WAIT_TIMER
+                found[0].fires = fires
+            },
+            case Readable(state) -> {
+                if state == OutletLevel.Msg {
+                    self.take_signal(found)
+                }
+            },
+            case _ -> {},
+        }
+    }
+
+    /// Take the message the signal pipe holds, and say what it is.
+    func take_signal(&self, found: UnsafePointer<SigWait>) unsafe {
+        let (message, request) = try self.signals!.take() catch {
+            if error == SosStatus.WouldBlock {
+                found[0].kind = WAIT_NONE
+            }
+            return
+        }
+        // The sender asks for no answer: its claim is already let go.
+        let _ = move request
+        found[0].kind = WAIT_NONE
+        let said = try SignalMessage.decode(&message.bytes, message.len) catch { return }
+        match said {
+            case Signal(signal, sender) -> {
+                found[0].kind = WAIT_SIGNAL
+                found[0].signal = signal
+                found[0].sender = sender
+            },
+            case Fence -> {
+                found[0].kind = WAIT_FENCE
+            },
+        }
+    }
+
+    /// Arm the interval Timer, and answer the fires it had counted, or -1.
+    func arm_timer(&self, after: UInt, interval: UInt) -> Int {
+        if self.timer == None {
+            return -1
+        }
+        match self.timer!.arm_fires(after_ns: after as UInt64, interval_ns: interval as UInt64) {
+            case Ok(fires) -> Int.from(truncating: fires),
+            case Err(_) -> -1,
+        }
+    }
+
+    /// Disarm the interval Timer, and answer the fires it cleared, or -1.
+    func disarm_timer(&self) -> Int {
+        if self.timer == None {
+            return -1
+        }
+        match self.timer!.disarm_fires() {
+            case Ok(fires) -> Int.from(truncating: fires),
+            case Err(_) -> -1,
         }
     }
 
@@ -618,7 +860,8 @@ func _start(boot: UInt) unsafe -> Never {
     var kept = Kept(system: None, process: None, pool: None, clock: None, namespace: None,
                     piped: None, proc: None, signals: None, guard_memory: None,
                     guard_map: None, held: Vector<Held>(), early_a: None, early_b: None,
-                    inlets: Vector<PipeInlet?>(), claim: None, image: None)
+                    inlets: Vector<PipeInlet?>(), claim: None, stashed: Vector<PipeReply?>(), image: None, waiter: None, timer: None,
+                    main_id: 0)
     KEPT_AT = ((&var kept) as UnsafePointer<Kept>) as UInt
     var layout = Layout(sp: 0, argc: 0, argv: 0, envp: 0)
     start(boot, &var kept, &var layout)
@@ -822,6 +1065,42 @@ func port_drop_claim() unsafe sync {
     kept[0].drop_claim()
 }
 
+/// The signal thread's entry: it takes turns until nothing can arrive again.
+func signal_main(_arg: UInt) unsafe sync -> UInt {
+    while signal_step() { }
+    0
+}
+
+/// The core's `SigPort.wait`: the signal thread's wait, filling the record.
+func sig_wait(at: UInt) unsafe sync {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].wait_signals(at as UnsafePointer<SigWait>)
+}
+
+/// The core's `SigPort.wake_main`: end the main thread's wakeable park, or
+/// latch a wake for its next one.
+func sig_wake_main() unsafe sync {
+    let kept = view().at as UnsafePointer<Kept>
+    let _ = sos_thread_wake(kept[0].main_id)
+}
+
+/// The core's `SigPort.park`: park the main thread until a wake.
+func sig_park() unsafe sync {
+    let _ = sos_park()
+}
+
+/// The core's `SigPort.timer_arm`.
+func sig_timer_arm(after: UInt, interval: UInt) unsafe sync -> Int {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].arm_timer(after, interval)
+}
+
+/// The core's `SigPort.timer_disarm`.
+func sig_timer_disarm() unsafe sync -> Int {
+    let kept = view().at as UnsafePointer<Kept>
+    kept[0].disarm_timer()
+}
+
 /// The core's `close`: release connection `conn`'s inlet.
 func port_close(conn: Int) unsafe sync {
     let kept = view().at as UnsafePointer<Kept>
@@ -874,6 +1153,8 @@ func sosposix_init() unsafe {
     let kept = view().at as UnsafePointer<Kept>
     kept[0].claim_inlets(&var set_at()[0])
     release_rest()
+    kept[0].start_signals()
+    start_timer()
 }
 
 /// Release what the boot set still holds: the handles under tags nothing names.

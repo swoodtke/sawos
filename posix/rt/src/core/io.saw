@@ -47,10 +47,10 @@ import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, MAX_INLINE_DATA, PIECE_BYTES, Fra
 import procproto.{FdKind}
 import sosposix.cabi.views.{CBytes, Fd}
 import sosposix.core.errno.{Errno}
-import sosposix.core.ops.{finish}
+import sosposix.core.ops.{Woke, finish, woken}
 import sosposix.core.port.{port}
-import sosposix.core.sigstate.{arrive}
-import sosposix.core.state.{fd_entry}
+import sosposix.core.sigstate.{arrive_from}
+import sosposix.core.state.{fd_entry, pid}
 
 /// The most bytes a write is atomic for on a pipe, and so the most a `writev`
 /// gathers into one area.
@@ -67,6 +67,23 @@ public static CALL_PENDING: Int = 3
 /// What `Port.call` answers for a connection the process was not given: the
 /// facility is absent, which the core answers `ENOSYS`.
 public static CALL_ABSENT: Int = 4
+/// What `Port.call` and `Port.resolve` (asked to wait wakeably) answer when a
+/// wake ended the park: `CALL_WOKEN` after the request was staged, with its
+/// claim kept by the kernel side, and `CALL_WOKEN_UNSENT` before it was.
+/// `Port.poll` answers `CALL_WOKEN` for a wake that ended its wait.
+public static CALL_WOKEN: Int = 5
+public static CALL_WOKEN_UNSENT: Int = 6
+
+/// What `Port.resolve` is asked: not to wait, to wait, or to wait for a wake
+/// to end it.
+public static RESOLVE_NOW: Int = 0
+public static RESOLVE_WAIT: Int = 1
+public static RESOLVE_WAKEABLE: Int = 2
+/// Put the kept claim aside, so that a call the handlers make has the keeping
+/// to itself, and take it back once they have run. They nest as the handlers
+/// do.
+public static RESOLVE_STASH: Int = 3
+public static RESOLVE_UNSTASH: Int = 4
 
 /// One lent range: `len` bytes at `addr`, for the server to write when
 /// `write`, to read otherwise. A length of 0 is a slot not lent.
@@ -95,6 +112,9 @@ public struct IoCall {
     /// (the first `carry_count` of them, in message order).
     carry_conns: [Int; 4],
     carry_count: Int,
+    /// Whether a wake may end the call: the kernel side then parks wakeable
+    /// and answers `CALL_WOKEN` or `CALL_WOKEN_UNSENT` for one.
+    wakeable: Bool,
 }
 
 /// The token of the core's one transfer at a time.
@@ -129,13 +149,13 @@ static NO_LEND: Lend = Lend(addr: 0, len: 0, write: false)
 public(package) unsafe static var CALL: IoCall = IoCall(
     body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
     reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT,
-    carry: CARRY_NONE, carry_conns: [NO_ADOPT; 4], carry_count: 0)
+    carry: CARRY_NONE, carry_conns: [NO_ADOPT; 4], carry_count: 0, wakeable: false)
 
 /// The posted `Begin` of a transfer, and its answer.
 unsafe static var BEGIN: IoCall = IoCall(
     body: [0; BODY_BYTES], body_len: 0, areas: [NO_LEND; AREAS],
     reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT,
-    carry: CARRY_NONE, carry_conns: [NO_ADOPT; 4], carry_count: 0)
+    carry: CARRY_NONE, carry_conns: [NO_ADOPT; 4], carry_count: 0, wakeable: false)
 
 /// Set when a loop's request failed, and cleared when a transfer begins: the
 /// transfer a loop ended on may still be open.
@@ -194,6 +214,7 @@ public func errno_of(status: NsErr) -> Errno {
 }
 
 public(package) func clear_lends() unsafe {
+    CALL.wakeable = false
     CALL.areas = [NO_LEND; AREAS]
     CALL.adopt = NO_ADOPT
     CALL.adopt2 = NO_ADOPT
@@ -209,14 +230,67 @@ public(package) func lend_read(slot: Int, addr: UInt, len: Int) unsafe {
     CALL.areas[slot] = Lend(addr: addr, len: UInt.from(truncating: len), write: false)
 }
 
+/// Make the call `CALL` describes on connection `conn`, which a wake may end
+/// when `wakeable`. A wake runs the handlers of the signals that arrived
+/// (`woken`) and then the call goes on: from its claim when the request was
+/// staged, so nothing is sent twice and the lent areas stay lent, or again
+/// when it was not. It ends instead when a handler ran that was not installed
+/// with `SA_RESTART`: the claim is let go, which tells the server its client no
+/// longer waits, and the call is `EINTR`. A wake no handler answers is nothing.
+/// Answers the status of the call that ended.
+public func call_on(conn: Int, wakeable: Bool) unsafe -> Result<Int, Errno> {
+    CALL.wakeable = wakeable
+    var status = port().call(conn, call_at())
+    while status == CALL_WOKEN || status == CALL_WOKEN_UNSENT {
+        let staged = status == CALL_WOKEN
+        // The handlers make core calls of their own, which rewrite the record
+        // and take the one kept claim. The call they interrupted has both back
+        // when they are done.
+        let interrupted = CALL
+        if staged && port().resolve(call_at(), RESOLVE_STASH) != CALL_OK {
+            // There is no room to put the claim aside, and the handlers
+            // would take it: the call ends and the claim is let go.
+            port().drop_claim()
+            CALL.wakeable = false
+            return Errno.ENOMEM
+        }
+        let outcome = woken()
+        if staged {
+            let _ = port().resolve(call_at(), RESOLVE_UNSTASH)
+        }
+        CALL = interrupted
+        if outcome == Woke.Interrupt {
+            if staged {
+                port().drop_claim()
+            }
+            CALL.wakeable = false
+            return Errno.EINTR
+        }
+        if staged {
+            status = port().resolve(call_at(), RESOLVE_WAKEABLE)
+        } else {
+            status = port().call(conn, call_at())
+        }
+    }
+    CALL.wakeable = false
+    return status
+}
+
 /// Send `req` on connection `conn` with the lends in `CALL.areas`, and answer
 /// the count the reply carries. A write that finds no reader is answered
 /// `EPIPE` here; the signal is the write's (`sigpipe`).
-public(package) func transact(conn: Int, req: &Request) unsafe -> Result<UInt64, Errno> {
+public(package) func transact(conn: Int, req: &Request) -> Result<UInt64, Errno> {
+    transact_in(conn, &req, false)
+}
+
+/// `transact`, which a wake may end when `wakeable`: the request of a read of a
+/// description that can hold the caller until something arrives.
+public(package) func transact_in(conn: Int, req: &Request,
+                                 wakeable: Bool) unsafe -> Result<UInt64, Errno> {
     let frame = req.encode()
     CALL.body = frame.bytes
     CALL.body_len = frame.len
-    let status = port().call(conn, call_at())
+    let status = try call_on(conn, wakeable)
     // The kernel answers `PeerClosed` when the server itself is gone. A pipe
     // with no reader is the pipe service's own `EPIPE` reply.
     if status == CALL_PEER_CLOSED {
@@ -466,7 +540,7 @@ static SIGPIPE: Int = 13
 func sigpipe(result: Result<Int, Errno>) -> Result<Int, Errno> {
     let value = try result catch {
         if error == Errno.EPIPE {
-            let _ = arrive(SIGPIPE)
+            let _ = arrive_from(SIGPIPE, pid())
         }
         return error
     }

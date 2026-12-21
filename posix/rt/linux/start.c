@@ -56,6 +56,9 @@ extern int __libc_start_main(int (*)(int, char **, char **), int, char **,
 extern word sosposix_random(word at, word len);
 extern word sosposix_aux_bytes(void);
 extern void sosposix_init(void);
+extern void sosposix_set_frame_writer(word at);
+extern unsigned long long sosposix_frame_writer(word handler, word flags, unsigned long long blocked,
+                                                const void *info);
 
 /* The one program header table musl reads, which a static image has no ELF
  * header to find. */
@@ -76,6 +79,8 @@ void __sos_crt_entry(long argc, char **argv, char **envp)
 	random = (unsigned char *)aux + sosposix_aux_bytes() - RANDOM_LEN;
 	if (sosposix_random((word)random, RANDOM_LEN) != 0)
 		__builtin_trap();
+
+	sosposix_set_frame_writer((word)sosposix_frame_writer);
 
 	tls_phdr.p_type = PT_TLS;
 	tls_phdr.p_flags = 4;

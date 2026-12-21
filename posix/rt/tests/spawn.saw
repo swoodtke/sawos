@@ -9,18 +9,22 @@ import procproto.{BlockView, Errno as ProcErrno, FLAG_EXEC, FLAG_NOSPAWN,
                   FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest,
                   RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_NOSPAWN, RecordHeader,
                   Reply as ProcReply, SPAWN_PIECE, POINTER_BYTES, BlockBuilder, write_header}
-import sosposix.cabi.views.{CBytesMut, CStrings, Fd, Path, cstrings}
+import sosposix.cabi.views.{CBytes, CBytesMut, CStrings, Fd, Path, cstrings}
 import sosposix.core.errno.{Errno}
-import sosposix.core.io.{CALL_ABSENT, CALL_OK, CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE,
+import sosposix.core.io.{CALL_ABSENT, CALL_FAILED, CALL_OK, CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE,
                          CARRY_NONE, IoCall, NAMESPACE, NO_ADOPT, PROC}
 import sosposix.core.names.{cwd}
-import sosposix.core.port.{Port, install}
+import sosposix.core.port.{Port, SigPort, install, install_signals}
 import sosposix.core.procs.{kill, wait}
-import sosposix.core.sigops.{sigaction, sigmask, SigHow}
+import sosposix.core.sigops.{sigaction, sigmask, SigHow, tkill}
 import sosposix.core.sigstate.{SigAction, SigFlags, SigInfo, SigKind, SigSet, arrive}
+import sosposix.core.sigthread.{SigWait, WAIT_FENCE, signal_step, thread_started}
 import sosposix.core.spawn.{SpawnAction, SpawnAttrs, exec, spawn}
 import sosposix.core.start.{Boot, BootKind, adopt, measure}
 import sosposix.core.state.{fd_entry, reset}
+import sosposix.core.timers.{start_timer}
+import sosposix.core.files.{open_at, read, read_vec, write_at}
+import sosposix.core.ns.{Dir}
 import sosposix.core.table.{Access, Mode, OpenFlags, set_fd_cloexec}
 import sosposix.linux.decode.{sos_syscall}
 import sosposix.linux.spawn.{sos_posix_spawn}
@@ -101,6 +105,14 @@ unsafe static var USED: Int = 0
 /// The process server's requests.
 unsafe static var P_OPS: [Int; 128] = [0; 128]
 unsafe static var P_COUNT: Int = 0
+/// Whether each of the process server's calls was wakeable, and what a call on
+/// a file description's connection was (its op, and whether it was).
+unsafe static var P_WAKEABLE: [Bool; 128] = [false; 128]
+unsafe static var FILE_OPS: [Int; 16] = [0; 16]
+unsafe static var FILE_WAKEABLE: [Bool; 16] = [false; 16]
+unsafe static var FILE_COUNT: Int = 0
+/// Whether the calls on the namespace connection were all plain.
+unsafe static var NS_WAKEABLE: Bool = false
 unsafe static var B_FLAGS: UInt32 = 0
 unsafe static var B_PGROUP: Int = 0
 unsafe static var B_BLOCKED: UInt64 = 0
@@ -153,8 +165,11 @@ func fake_random(_at: UInt, _len: UInt) sync -> Int {
     0
 }
 
-func fake_now() sync -> Int {
-    0
+/// The clock the fake answers, negative for a process that cannot read one.
+unsafe static var CLOCK_NOW: Int = 0
+
+func fake_now() unsafe sync -> Int {
+    CLOCK_NOW
 }
 
 func fake_pool() sync -> Int {
@@ -479,7 +494,10 @@ func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
         if PROC_STATUS != 0 {
             return PROC_STATUS
         }
+        let wakeable = c[0].wakeable
+        let at = P_COUNT
         proc_call(c)
+        P_WAKEABLE[at] = wakeable
         return CALL_OK
     }
     var body = Frame.zeroed(c[0].body_len)
@@ -488,8 +506,17 @@ func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
         panic("the core sent a body the wire refuses")
     }
     if conn == NAMESPACE {
+        if c[0].wakeable {
+            NS_WAKEABLE = true
+        }
         ns_call(c, &req)
         return CALL_OK
+    }
+    if req.op == NsOp.Read || req.op == NsOp.Write {
+        FILE_OPS[FILE_COUNT] = req.op as Int
+        FILE_WAKEABLE[FILE_COUNT] = c[0].wakeable
+        FILE_COUNT = FILE_COUNT + 1
+        return CALL_FAILED
     }
     check(req.op == NsOp.Image, "a file's description is asked its image and nothing else")
     NS_CALLS = NS_CALLS + 1
@@ -554,11 +581,45 @@ func start_with(flags: UInt32, block: &Vector<UInt8>) unsafe {
     let top = (((&var STACK[0]) as UnsafePointer<UInt>) as UInt) + (m.stack_len as UInt)
     var boot = FdTags(none: 0)
     let _ = try! adopt(&record, &var boot, top)
+    start_timer()
     forget()
+}
+
+/// The signal calls: no signal thread runs, and the Timer's arming is noted.
+unsafe static var ARMED_AFTER: UInt = 0
+unsafe static var ARMED_INTERVAL: UInt = 0
+
+/// The signal thread has the exec's fence to read at each of its turns, and
+/// the main thread's park is what lets it take one.
+unsafe static var PARKS: Int = 0
+
+func fake_sig_wait(at: UInt) unsafe sync {
+    let found = at as UnsafePointer<SigWait>
+    found[0] = SigWait(kind: WAIT_FENCE, signal: 0, sender: 0, fires: 0)
+}
+
+func fake_wake_main() sync {}
+
+func fake_park() unsafe sync {
+    PARKS = PARKS + 1
+    let _ = signal_step()
+}
+
+func fake_timer_arm(after: UInt, interval: UInt) unsafe sync -> Int {
+    ARMED_AFTER = after
+    ARMED_INTERVAL = interval
+    0
+}
+
+func fake_timer_disarm() sync -> Int {
+    0
 }
 
 /// Forget what the fakes have seen.
 func forget() unsafe {
+    FILE_COUNT = 0
+    NS_WAKEABLE = false
+    P_WAKEABLE = [false; 128]
     OPENS = 0
     OPEN_USED = 0
     NS_CALLS = 0
@@ -992,11 +1053,15 @@ func the_exec() unsafe {
     var argv = Vector<Path>()
     try! argv.push(str("p"))
     GO_ERRNO = 11
+    thread_started()
+    PARKS = 0
     check(fails(exec(str("/bin/prog"), &cs(&argv, 0), &strings()), Errno.EAGAIN), "an exec the server refuses answers its errno")
     check(B_FLAGS == FLAG_EXEC, "SpawnBegin carries the exec flag and no other")
     check(B_BLOCKED == (1 << 16), "and the caller's blocked set")
+    check(ARMED_AFTER == 5_000_000 && ARMED_INTERVAL == 7_000_000, "the start-up armed the Timer from the record")
     check(B_LEFT == 5_000_000 && B_INTERVAL == 7_000_000, "the timer's time left and interval")
     check(GO_PENDING == (1 << 16), "SpawnGo carries the pending set")
+    check(PARKS == 1, "after the signal thread read the exec's fence")
     check(block_view().fd_count == 2, "a close-on-exec fd is not carried")
     check(fd_entry(4).open && fd_entry(3).open && fd_entry(5).open, "and the caller's table is as it was")
     forget()
@@ -1413,6 +1478,13 @@ func finish_runs_handlers() unsafe {
     P_ARRIVE_OP = ProcOp.Kill as Int
     check(kill_pid(7, 0) == 0 && HANDLED == 1, "and a kill")
     P_ARRIVE_OP = 0 - 1
+
+    // `tkill` is a call like the others.
+    HANDLED = 0
+    let _ = arrive(10)
+    check(HANDLED == 0, "a signal is pending")
+    let _ = tkill(7, 0)
+    check(HANDLED == 1, "tkill runs the handler before it returns")
 }
 
 /// The ends of the process server's answers: a call that fails leaves no old
@@ -1769,11 +1841,76 @@ func check_many() unsafe {
     check(text_at(e.offset, e.len, "e"), "and the environment after them")
 }
 
+/// Which calls a wake may end: only the ones that wait for something to happen
+/// (a wait, and a read of a description that is not a regular file); every
+/// other is plain, and a reading of a regular file is plain too.
+func wakeable_calls() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+    var room = Vector<UInt8>()
+    var k = 0
+    while k < 64 {
+        try! room.push(0)
+        k = k + 1
+    }
+    let view = CBytesMut(addr: ((&var room[0]) as UnsafePointer<UInt8>) as UInt, len: 16)
+    forget()
+    let _ = read(Fd(number: 4), view)
+    check(FILE_COUNT == 1 && FILE_OPS[0] == (NsOp.Read as Int) && not FILE_WAKEABLE[0],
+          "a read of a regular file is plain")
+    let _ = read(Fd(number: 5), view)
+    check(FILE_COUNT == 2 && FILE_WAKEABLE[1], "a read of a pipe is wakeable")
+    var vec = Vector<CBytesMut>()
+    try! vec.push(view)
+    let _ = read_vec(Fd(number: 4), &vec)
+    check(FILE_COUNT == 3 && FILE_OPS[2] == (NsOp.Read as Int) && not FILE_WAKEABLE[2],
+          "a readv of a regular file is plain")
+    let _ = read_vec(Fd(number: 5), &vec)
+    check(FILE_COUNT == 4 && FILE_WAKEABLE[3], "a readv of a pipe is wakeable")
+    let _ = write_at(Fd(number: 5), CBytes(addr: view.addr, len: 4), 0)
+    check(FILE_COUNT == 5 && FILE_OPS[4] == (NsOp.Write as Int) && not FILE_WAKEABLE[4], "a write is plain")
+    let _ = open_at(Dir.Cwd, str("/data/f"), OpenFlags.of(Access.ReadOnly), Mode(bits: 0))
+    check(not NS_WAKEABLE, "so is a call on the namespace")
+
+    // Spawn's requests, a kill and a wait: the wait alone is wakeable.
+    forget()
+    STRINGS_AT = 0
+    let pid = ok_pid(plain_spawn(&no_actions(), &SpawnAttrs.none()))
+    check(pid == 42 && P_COUNT >= 3, "a spawn made its calls")
+    var plain = true
+    var at = 0
+    while at < P_COUNT {
+        if P_WAKEABLE[at] {
+            plain = false
+        }
+        at = at + 1
+    }
+    check(plain, "none of a spawn's calls is wakeable")
+    let first = P_COUNT
+    let _ = kill(7, 0)
+    let _ = wait(0 - 1, 0)
+    check(P_COUNT == first + 2 && not P_WAKEABLE[first] && P_WAKEABLE[first + 1],
+          "a kill is plain and a wait is wakeable")
+}
+
+/// A start-up with a time left arms the Timer only when it can read a clock.
+func clockless_start() unsafe {
+    ARMED_AFTER = 0
+    CLOCK_NOW = 0 - 1
+    start_process(RECORD_EXEC)
+    check(ARMED_AFTER == 0, "a start-up with no clock arms no Timer")
+    CLOCK_NOW = 0
+    start_process(RECORD_EXEC)
+    check(ARMED_AFTER == 5_000_000 && ARMED_INTERVAL == 7_000_000, "with a clock it arms from the record")
+}
+
 func main() {
     install(Port(exit: fake_exit, random: fake_random, call: fake_call, post: fake_post,
                  resolve: fake_resolve, drop_claim: fake_drop, poll: fake_poll, now: fake_now,
                  pool_total: fake_pool, chunk_new: fake_chunk_new, chunk_free: fake_chunk_free,
                  close: fake_close))
+    install_signals(SigPort(wait: fake_sig_wait, wake_main: fake_wake_main, park: fake_park,
+                            timer_arm: fake_timer_arm, timer_disarm: fake_timer_disarm))
     no_spawn_right()
     the_request()
     the_bound()
@@ -1798,4 +1935,6 @@ func main() {
     string_arrays()
     many_arguments()
     strings_that_change()
+    wakeable_calls()
+    clockless_start()
 }

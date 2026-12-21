@@ -1,0 +1,485 @@
+// A wake that ends a call: `io.call_on`'s and `poll`'s handling of what the
+// kernel side answers when a signal's arrival woke the main thread. The fake
+// kernel side answers a call `CALL_WOKEN` or `CALL_WOKEN_UNSENT` and raises
+// signals as the signal thread would, and notes what the core did next: the
+// claim resolved again, a call made again, a claim let go.
+
+import sosposix.core.errno.{Errno}
+import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_WOKEN, CALL_WOKEN_UNSENT, IoCall,
+                         RESOLVE_STASH, RESOLVE_UNSTASH, RESOLVE_WAIT, RESOLVE_WAKEABLE, call_on}
+import sosposix.core.pipes.{make_pipe}
+import sosposix.core.procs.{Waited, kill, wait}
+import sosposix.core.poll.{POLLIN, PollItem, poll}
+import sosposix.core.port.{Port, install, port}
+import sosposix.core.sigops.{sigaction}
+import sosposix.core.sigstate.{FLAG_RESTART, SigAction, SigFlags, SigInfo, SigKind, SigSet, arrive_from, begin}
+
+static USR1: Int = 10
+static USR2: Int = 12
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// What the fake kernel side answers each call, resolve and poll in turn, and
+/// which signals it raises (as the signal thread does, from outside the main
+/// thread's operation) as it answers a wake.
+unsafe static var CALL_ANSWERS: [Int; 8] = [0; 8]
+unsafe static var RESOLVE_ANSWERS: [Int; 8] = [0; 8]
+unsafe static var POLL_ANSWERS: [Int; 8] = [0; 8]
+unsafe static var RAISE_FIRST: Int = 0
+unsafe static var RAISE_SECOND: Int = 0
+unsafe static var CALLS: Int = 0
+unsafe static var RESOLVES: Int = 0
+unsafe static var POLLS: Int = 0
+unsafe static var DROPS: Int = 0
+unsafe static var LAST_RESOLVE_WAIT: Int = -1
+unsafe static var RUNS: Int = 0
+
+/// What each call made saw of the record: its connection, `wakeable`, body
+/// length and a sum of the body's bytes, and the record's address.
+unsafe static var MADE: [Int; 8] = [0; 8]
+unsafe static var MADE_WAKEABLE: [Bool; 8] = [false; 8]
+unsafe static var MADE_LEN: [Int; 8] = [0; 8]
+unsafe static var MADE_SUM: [Int; 8] = [0; 8]
+unsafe static var RECORD: UInt = 0
+
+/// The kept claim as the kernel side keeps it: the number of the claim kept
+/// (0 for none), the ones set aside, how many were made, and the claim each
+/// wakeable resolve found.
+unsafe static var KEPT: Int = 0
+unsafe static var ASIDE: [Int; 4] = [0; 4]
+unsafe static var ASIDES: Int = 0
+unsafe static var CLAIMS: Int = 0
+unsafe static var FOUND: [Int; 8] = [0; 8]
+unsafe static var FOUNDS: Int = 0
+
+/// What the test's handler does when it runs: 0 nothing, 1 a plain call, 2 a
+/// transfer (a post and its resolve), 3 a wakeable call that is woken once.
+unsafe static var HANDLER_DOES: Int = 0
+/// A kernel side with no room to put a claim aside.
+unsafe static var STASH_REFUSED: Bool = false
+
+func fake_exit(_code: UInt) sync {}
+
+func fake_random(_at: UInt, _len: UInt) sync -> Int {
+    0
+}
+
+func fake_now() sync -> Int {
+    0
+}
+
+func fake_pool() sync -> Int {
+    0
+}
+
+/// A wake as the signal thread makes it: the signals have arrived.
+func wake() unsafe {
+    if RAISE_FIRST != 0 {
+        let _ = arrive_from(RAISE_FIRST, 5)
+        RAISE_FIRST = 0
+    }
+    if RAISE_SECOND != 0 {
+        let _ = arrive_from(RAISE_SECOND, 5)
+        RAISE_SECOND = 0
+    }
+}
+
+func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
+    let answer = CALL_ANSWERS[CALLS]
+    let record = call as UnsafePointer<IoCall>
+    MADE[CALLS] = conn
+    MADE_WAKEABLE[CALLS] = record[0].wakeable
+    MADE_LEN[CALLS] = record[0].body_len as Int
+    var sum = 0
+    var k = 0
+    while k < 16 {
+        sum = (sum * 31 + (record[0].body[k] as Int)) % 1_000_003
+        k = k + 1
+    }
+    MADE_SUM[CALLS] = sum
+    RECORD = call
+    CALLS = CALLS + 1
+    if answer == CALL_WOKEN {
+        CLAIMS = CLAIMS + 1
+        KEPT = CLAIMS
+    }
+    if answer == CALL_WOKEN || answer == CALL_WOKEN_UNSENT {
+        wake()
+    }
+    answer
+}
+
+func fake_resolve(_call: UInt, wait: Int) unsafe sync -> Int {
+    if wait == RESOLVE_STASH && STASH_REFUSED {
+        return CALL_FAILED
+    }
+    if wait == RESOLVE_STASH {
+        ASIDE[ASIDES] = KEPT
+        ASIDES = ASIDES + 1
+        KEPT = 0
+        return CALL_OK
+    }
+    if wait == RESOLVE_UNSTASH {
+        ASIDES = ASIDES - 1
+        KEPT = ASIDE[ASIDES]
+        return CALL_OK
+    }
+    if wait == RESOLVE_WAIT {
+        // A transfer's resolve spends the claim its post kept.
+        KEPT = 0
+        return CALL_OK
+    }
+    LAST_RESOLVE_WAIT = wait
+    FOUND[FOUNDS] = KEPT
+    FOUNDS = FOUNDS + 1
+    let answer = RESOLVE_ANSWERS[RESOLVES]
+    RESOLVES = RESOLVES + 1
+    if answer == CALL_WOKEN {
+        wake()
+    } else {
+        KEPT = 0
+    }
+    answer
+}
+
+func fake_poll(_call: UInt) unsafe sync -> Int {
+    let answer = POLL_ANSWERS[POLLS]
+    POLLS = POLLS + 1
+    if answer == CALL_WOKEN {
+        wake()
+    }
+    answer
+}
+
+func fake_drop() unsafe sync {
+    DROPS = DROPS + 1
+    KEPT = 0
+}
+
+/// A post keeps its own claim and lets the one kept go, as the kernel side
+/// does.
+func fake_post(_conn: Int, _call: UInt) unsafe sync -> Int {
+    CLAIMS = CLAIMS + 1
+    KEPT = CLAIMS
+    CALL_OK
+}
+
+func fake_close(_conn: Int) sync {}
+
+func fake_chunk_new(_len: UInt) sync -> UInt {
+    0
+}
+
+func fake_chunk_free(_base: UInt) sync -> Int {
+    0
+}
+
+/// The frame writer of the test's handlers: it counts its runs.
+func writer(_handler: UInt, _flags: UInt, mask: UInt64, _info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    RUNS = RUNS + 1
+    let does = HANDLER_DOES
+    HANDLER_DOES = 0
+    if does == 1 {
+        let _ = kill(42, 0)
+    } else if does == 2 {
+        let _ = port().post(9, RECORD)
+        let _ = port().resolve(RECORD, RESOLVE_WAIT)
+    } else if does == 3 {
+        let _ = wait(8, 0)
+    } else if does == 4 {
+        let _ = make_pipe(false, false)
+    }
+    mask
+}
+
+func install_handler(signal: Int, flags: UInt32) {
+    let w: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = writer
+    let _ = try sigaction(signal, SigAction(kind: SigKind.Caught, handler: 0x1234,
+                                           flags: SigFlags(bits: flags), mask: SigSet.empty(),
+                                           writer: w.address())) catch {
+        panic("sigaction refused {signal}")
+    }
+}
+
+/// A process with a handler on each of two signals, and nothing recorded.
+func fresh(first_flags: UInt32, second_flags: UInt32) unsafe {
+    begin(0, 0, 0)
+    install_handler(USR1, first_flags)
+    install_handler(USR2, second_flags)
+    CALL_ANSWERS = [0; 8]
+    RESOLVE_ANSWERS = [0; 8]
+    POLL_ANSWERS = [0; 8]
+    RAISE_FIRST = 0
+    RAISE_SECOND = 0
+    CALLS = 0
+    RESOLVES = 0
+    POLLS = 0
+    DROPS = 0
+    LAST_RESOLVE_WAIT = -1
+    RUNS = 0
+    MADE = [0; 8]
+    MADE_WAKEABLE = [false; 8]
+    MADE_LEN = [0; 8]
+    MADE_SUM = [0; 8]
+    KEPT = 0
+    ASIDE = [0; 4]
+    ASIDES = 0
+    CLAIMS = 0
+    FOUND = [0; 8]
+    FOUNDS = 0
+    HANDLER_DOES = 0
+    STASH_REFUSED = false
+}
+
+func error_of(r: Result<Int, Errno>) -> Int {
+    match r {
+        case Ok(_) -> -1,
+        case Err(e) -> e as Int,
+    }
+}
+
+func status_of(r: Result<Int, Errno>) -> Int {
+    match r {
+        case Ok(status) -> status,
+        case Err(_) -> -1,
+    }
+}
+
+/// A call whose handler was installed without `SA_RESTART` is cut short: its
+/// claim is let go, and nothing is resolved.
+func interrupted_call() unsafe {
+    fresh(0, 0)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    RAISE_FIRST = USR1
+    let result = call_on(3, true)
+    check(error_of(result) == (Errno.EINTR as Int), "a wake whose handler is not SA_RESTART ends the call EINTR")
+    check(RUNS == 1, "after the handler ran")
+    check(DROPS == 1 && RESOLVES == 0 && CALLS == 1, "the claim is let go, and nothing is resolved or sent again")
+}
+
+/// A call whose handlers all have `SA_RESTART` resolves the same claim again,
+/// waiting wakeably, and answers what that gives.
+func restarted_call() unsafe {
+    fresh(FLAG_RESTART, FLAG_RESTART)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    RESOLVE_ANSWERS[0] = CALL_OK
+    RAISE_FIRST = USR1
+    RAISE_SECOND = USR2
+    let result = call_on(3, true)
+    check(status_of(result) == CALL_OK, "a wake whose handlers all have SA_RESTART goes on to the answer")
+    check(RUNS == 2, "after both handlers ran")
+    check(RESOLVES == 1 && LAST_RESOLVE_WAIT == RESOLVE_WAKEABLE, "the same claim is resolved again, wakeably")
+    check(CALLS == 1 && DROPS == 0, "nothing is sent twice and no claim is let go")
+
+    // A resolve that is woken again goes round once more.
+    fresh(FLAG_RESTART, FLAG_RESTART)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    RESOLVE_ANSWERS[0] = CALL_WOKEN
+    RESOLVE_ANSWERS[1] = CALL_OK
+    RAISE_FIRST = USR1
+    let again = call_on(3, true)
+    check(status_of(again) == CALL_OK && RESOLVES == 2 && RUNS == 1, "a resolve that is woken again is resolved again")
+}
+
+/// One handler that is not restartable among restartable ones ends the call.
+func mixed_call() unsafe {
+    fresh(FLAG_RESTART, 0)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    RAISE_FIRST = USR1
+    RAISE_SECOND = USR2
+    let result = call_on(3, true)
+    check(error_of(result) == (Errno.EINTR as Int) && RUNS == 2, "one handler without SA_RESTART ends the call")
+    check(DROPS == 1 && RESOLVES == 0, "and the claim is let go")
+}
+
+/// A wake no handler answers is not the call's end.
+func spurious_wake() unsafe {
+    fresh(0, 0)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    RESOLVE_ANSWERS[0] = CALL_OK
+    let result = call_on(3, true)
+    check(status_of(result) == CALL_OK && RUNS == 0, "a wake with no signal behind it goes on")
+    check(RESOLVES == 1 && DROPS == 0, "the claim is resolved again")
+
+    fresh(0, 0)
+    CALL_ANSWERS[0] = CALL_WOKEN_UNSENT
+    CALL_ANSWERS[1] = CALL_OK
+    let unsent = call_on(3, true)
+    check(status_of(unsent) == CALL_OK && CALLS == 2 && RESOLVES == 0, "a wake before the request was staged sends it again")
+}
+
+/// A wake before anything was staged, with a handler that is not restartable,
+/// is `EINTR` and has no claim to let go.
+func unsent_wake() unsafe {
+    fresh(0, 0)
+    CALL_ANSWERS[0] = CALL_WOKEN_UNSENT
+    RAISE_FIRST = USR1
+    let result = call_on(3, true)
+    check(error_of(result) == (Errno.EINTR as Int) && RUNS == 1, "an unsent call a handler ended is EINTR")
+    check(DROPS == 0 && CALLS == 1, "with no claim to let go")
+
+    fresh(FLAG_RESTART, 0)
+    CALL_ANSWERS[0] = CALL_WOKEN_UNSENT
+    CALL_ANSWERS[1] = CALL_OK
+    RAISE_FIRST = USR1
+    let restarted = call_on(3, true)
+    check(status_of(restarted) == CALL_OK && CALLS == 2, "with SA_RESTART it is sent again")
+}
+
+/// A call that is not wakeable is made as it always was: its status is
+/// whatever the kernel side said.
+func plain_call() unsafe {
+    fresh(0, 0)
+    CALL_ANSWERS[0] = CALL_FAILED
+    check(status_of(call_on(3, false)) == CALL_FAILED && CALLS == 1, "a plain call answers its status")
+}
+
+/// A `poll` a handler ends is `EINTR` whatever the handler's flags; one a
+/// latched wake ended is made again.
+func polled() unsafe {
+    var items = Vector<PollItem>()
+    try! items.push(PollItem(fd: 0 - 1, events: POLLIN, revents: 0))
+
+    fresh(FLAG_RESTART, FLAG_RESTART)
+    POLL_ANSWERS[0] = CALL_WOKEN
+    RAISE_FIRST = USR1
+    check(error_of(poll(&var items, 0 - 1)) == (Errno.EINTR as Int) && RUNS == 1,
+          "a poll a handler ended is EINTR, even for SA_RESTART")
+    check(POLLS == 1, "and is not made again")
+
+    fresh(0, 0)
+    POLL_ANSWERS[0] = CALL_WOKEN
+    POLL_ANSWERS[1] = CALL_OK
+    check(status_of(poll(&var items, 0 - 1)) == 0 && POLLS == 2 && RUNS == 0,
+          "a poll a wake with no signal behind it ended is made again")
+
+    fresh(0, 0)
+    POLL_ANSWERS[0] = CALL_WOKEN
+    POLL_ANSWERS[1] = CALL_WOKEN
+    POLL_ANSWERS[2] = CALL_OK
+    check(status_of(poll(&var items, 0 - 1)) == 0 && POLLS == 3,
+          "and a second wake in a row is made again too")
+}
+
+/// A handler that ran before the wake is not the wake's: a latched wake after
+/// it is spurious, and the call goes on.
+func earlier_handler() unsafe {
+    fresh(0, 0)
+    let _ = arrive_from(USR1, 5)
+    CALL_ANSWERS[0] = CALL_OK
+    CALL_ANSWERS[1] = CALL_WOKEN
+    RESOLVE_ANSWERS[0] = CALL_OK
+    let _ = kill(42, 0)
+    check(RUNS == 1, "a signal ran its handler in an earlier call")
+    let _ = wait(9, 0)
+    check(RESOLVES == 1 && DROPS == 0, "a wake after it with no signal of its own goes on")
+}
+
+
+/// A handler's own core call rewrites the record and takes the kept claim; the
+/// call it interrupted goes on as itself, with its own claim. The calls are
+/// `wait` (wakeable) and `kill` (plain), whose requests differ.
+func handlers_calls() unsafe {
+    // An unsent call is sent again with its own request, wakeably.
+    fresh(FLAG_RESTART, FLAG_RESTART)
+    CALL_ANSWERS[0] = CALL_WOKEN_UNSENT
+    CALL_ANSWERS[1] = CALL_OK
+    CALL_ANSWERS[2] = CALL_OK
+    RAISE_FIRST = USR1
+    HANDLER_DOES = 1
+    let _ = wait(9, 0)
+    check(CALLS == 3 && RUNS == 1, "an unsent call whose handler made a call")
+    check(not MADE_WAKEABLE[1] && MADE_SUM[1] != MADE_SUM[0], "the handler's call was its own")
+    check(MADE[2] == MADE[0] && MADE_WAKEABLE[2] && MADE_LEN[2] == MADE_LEN[0] && MADE_SUM[2] == MADE_SUM[0],
+          "and the interrupted call is sent again as itself, wakeable")
+
+    // A staged call whose handler posts a transfer resolves its own claim.
+    fresh(FLAG_RESTART, FLAG_RESTART)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    RESOLVE_ANSWERS[0] = CALL_OK
+    RAISE_FIRST = USR1
+    HANDLER_DOES = 2
+    let _ = wait(9, 0)
+    check(RUNS == 1 && RESOLVES == 1, "a staged call whose handler posts a transfer")
+    check(FOUNDS == 1 && FOUND[0] == 1, "resolves the claim it staged, not the transfer's")
+    check(ASIDES == 0 && KEPT == 0, "with nothing left aside")
+
+    // A handler whose own call is woken keeps its claim to itself.
+    fresh(FLAG_RESTART, FLAG_RESTART)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    CALL_ANSWERS[1] = CALL_WOKEN
+    RESOLVE_ANSWERS[0] = CALL_OK
+    RESOLVE_ANSWERS[1] = CALL_OK
+    RAISE_FIRST = USR1
+    HANDLER_DOES = 3
+    let _ = wait(9, 0)
+    check(RUNS == 1 && RESOLVES == 2, "a staged call whose handler's call is woken")
+    check(FOUNDS == 2 && FOUND[0] == 2 && FOUND[1] == 1,
+          "the handler's claim resolves first, then the interrupted call's own")
+
+    // The claim a handler ended the call on is the call's own, and is let go.
+    fresh(0, 0)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    RAISE_FIRST = USR1
+    HANDLER_DOES = 2
+    let ended = wait(9, 0)
+    check(error_of_wait(ended) == (Errno.EINTR as Int) && DROPS == 1 && KEPT == 0,
+          "an interrupted call lets its claim go")
+}
+
+/// A call a handler makes while the interrupted one is wakeable goes out
+/// plain: the namespace exchanges do not go through `call_on`, so it is the
+/// reset of the record that says so.
+func handler_exchange_is_plain() unsafe {
+    fresh(FLAG_RESTART, FLAG_RESTART)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    CALL_ANSWERS[1] = CALL_FAILED
+    RESOLVE_ANSWERS[0] = CALL_OK
+    RAISE_FIRST = USR1
+    HANDLER_DOES = 4
+    let _ = wait(9, 0)
+    check(CALLS == 2 && RUNS == 1, "a handler made a call of its own in a woken wait")
+    check(MADE_WAKEABLE[0] && not MADE_WAKEABLE[1], "the wait was wakeable and the handler's exchange was plain")
+}
+
+/// A claim that cannot be put aside is let go with the call, and the call says
+/// why: no handler ran.
+func no_room_for_the_claim() unsafe {
+    fresh(FLAG_RESTART, FLAG_RESTART)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    RAISE_FIRST = USR1
+    STASH_REFUSED = true
+    let ended = wait(9, 0)
+    check(error_of_wait(ended) == (Errno.ENOMEM as Int), "a claim with no room to be put aside ends the call ENOMEM")
+    check(DROPS == 1 && RESOLVES == 0 && KEPT == 0, "the claim is let go, and nothing is resolved")
+}
+
+func error_of_wait(r: Result<Waited, Errno>) -> Int {
+    match r {
+        case Ok(_) -> -1,
+        case Err(e) -> e as Int,
+    }
+}
+
+func main() {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, post: fake_post,
+                 resolve: fake_resolve, drop_claim: fake_drop, poll: fake_poll, now: fake_now,
+                 pool_total: fake_pool, chunk_new: fake_chunk_new, chunk_free: fake_chunk_free,
+                 close: fake_close))
+    interrupted_call()
+    restarted_call()
+    mixed_call()
+    spurious_wake()
+    unsent_wake()
+    plain_call()
+    polled()
+    handlers_calls()
+    earlier_handler()
+    no_room_for_the_claim()
+    handler_exchange_is_plain()
+}

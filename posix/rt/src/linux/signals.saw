@@ -1,0 +1,293 @@
+//! The Linux front end's signals: `rt_sigaction`, `rt_sigprocmask`, the
+//! interval timer's two calls, `clock_nanosleep` and the frame writer that runs
+//! a handler.
+//!
+//! The front end only converts. `rt_sigaction`'s kernel `sigaction` and
+//! `rt_sigprocmask`'s 8-byte sigset become a core `SigAction` and `SigSet`, and
+//! the old values are written back the same way. The handlers, the blocked and
+//! pending sets and the timer are the core's.
+//!
+//! A handler is run by the frame writer that was installed with it
+//! (`SigAction.writer`), which is C (`linux/frame.c`): it lays out musl's
+//! `siginfo_t` and `ucontext_t` from musl's own headers, calls the handler as
+//! the C convention has it, and hands back the blocked set the handler left in
+//! `uc_sigmask`, which the core applies.
+
+import sosposix.cabi.views.{CBytes, CBytesMut, bytes, bytes_mut}
+import sosposix.core.errno.{Errno}
+import sosposix.core.info.{ClockId, NANOS, TimeSpec, clock_get}
+import sosposix.core.poll.{PollItem, poll}
+import sosposix.core.sigops.{SigHow, sigaction, sigaction_of, sigmask}
+import sosposix.core.sigstate.{FLAG_NODEFER, FLAG_RESETHAND, FLAG_RESTART, FLAG_SIGINFO, SigAction,
+                              SigFlags, SigKind, SigSet}
+import sosposix.core.timers.{ITimer, TimeVal, get_timer, set_timer}
+import sosposix.linux.layout.{ITIMERVAL, SIGACTION, TIMESPEC}
+import sosposix.linux.numbers.{SLEEP_SEC_LIMIT, clock_of}
+import sosposix.linux.ret.{ret_errno}
+
+/// The kernel `sigaction`'s flag bits that mean something to the core: the
+/// others are accepted and have no effect (`SA_NOCLDSTOP`, `SA_NOCLDWAIT`,
+/// `SA_ONSTACK`, `SA_RESTORER`: a handler runs on the thread's own stack and
+/// returns to the core, not through a restorer).
+static SA_SIGINFO: UInt64 = 0x4
+static SA_RESTART: UInt64 = 0x1000_0000
+static SA_NODEFER: UInt64 = 0x4000_0000
+static SA_RESETHAND: UInt64 = 0x8000_0000
+
+/// A handler word that is no function: the default action and ignore.
+static SIG_DFL: UInt64 = 0
+static SIG_IGN: UInt64 = 1
+
+/// `rt_sigprocmask`'s `how`.
+static SIG_BLOCK: Int = 0
+static SIG_UNBLOCK: Int = 1
+static SIG_SETMASK: Int = 2
+
+/// The size of the kernel's sigset, which every call states.
+static SIGSET_BYTES: Int = 8
+
+/// `clock_nanosleep`'s flag for an absolute time.
+static TIMER_ABSTIME: Int = 1
+
+
+/// The address of the frame writer, `linux/frame.c`'s `sosposix_frame_writer`,
+/// which the C runtime's entry hands over (`__sos_crt_entry`) before any
+/// handler is installed. A handler installed before then has no writer, and the
+/// core refuses it.
+static FRAME_WRITER: Atomic<UInt> = Atomic(0)
+
+@export("sosposix_set_frame_writer")
+public func set_frame_writer(at: UInt) {
+    FRAME_WRITER.store(at)
+}
+
+/// The core's flags for the kernel's.
+func core_flags(linux: UInt64) -> SigFlags {
+    var bits: UInt32 = 0
+    if (linux & SA_SIGINFO) != 0 {
+        bits = bits | FLAG_SIGINFO
+    }
+    if (linux & SA_RESTART) != 0 {
+        bits = bits | FLAG_RESTART
+    }
+    if (linux & SA_NODEFER) != 0 {
+        bits = bits | FLAG_NODEFER
+    }
+    if (linux & SA_RESETHAND) != 0 {
+        bits = bits | FLAG_RESETHAND
+    }
+    SigFlags(bits: bits)
+}
+
+/// The kernel's flags for the core's.
+func linux_flags(flags: SigFlags) -> UInt64 {
+    var word: UInt64 = 0
+    if flags.has(FLAG_SIGINFO) {
+        word = word | SA_SIGINFO
+    }
+    if flags.has(FLAG_RESTART) {
+        word = word | SA_RESTART
+    }
+    if flags.has(FLAG_NODEFER) {
+        word = word | SA_NODEFER
+    }
+    if flags.has(FLAG_RESETHAND) {
+        word = word | SA_RESETHAND
+    }
+    word
+}
+
+/// The action the kernel `sigaction` at `act` describes.
+func action_of(act: CBytes) -> SigAction {
+    let handler = act.load(SIGACTION.handler.offset, SIGACTION.handler.width)
+    let flags = act.load(SIGACTION.flags.offset, SIGACTION.flags.width)
+    let mask = SigSet(bits: act.load(SIGACTION.mask.offset, SIGACTION.mask.width))
+    if handler == SIG_DFL {
+        return SigAction(kind: SigKind.Default, handler: 0, flags: core_flags(flags), mask: mask, writer: 0)
+    }
+    if handler == SIG_IGN {
+        return SigAction(kind: SigKind.Ignore, handler: 0, flags: core_flags(flags), mask: mask, writer: 0)
+    }
+    SigAction(kind: SigKind.Caught, handler: UInt.from(truncating: handler), flags: core_flags(flags),
+              mask: mask, writer: FRAME_WRITER.load())
+}
+
+/// Write `action` as a kernel `sigaction`.
+func write_action(out: CBytesMut, action: &SigAction) {
+    out.zero()
+    var handler = SIG_DFL
+    if action.kind == SigKind.Ignore {
+        handler = SIG_IGN
+    }
+    if action.kind == SigKind.Caught {
+        handler = UInt64.from(truncating: action.handler)
+    }
+    out.store(SIGACTION.handler.offset, SIGACTION.handler.width, handler)
+    out.store(SIGACTION.flags.offset, SIGACTION.flags.width, linux_flags(action.flags))
+    out.store(SIGACTION.mask.offset, SIGACTION.mask.width, action.mask.bits)
+}
+
+/// `rt_sigaction(signal, act, old, size)`: install the action at `act` when
+/// there is one, and write the action it replaces to `old` when there is one.
+/// Both views are checked before anything changes.
+public func rt_sigaction(signal: Int, act_at: Int, old_at: Int, size: Int) -> Int {
+    if size != SIGSET_BYTES {
+        return ret_errno(Errno.EINVAL)
+    }
+    var act = CBytes(addr: 0, len: 0)
+    if act_at != 0 {
+        act = try bytes(act_at, SIGACTION.size) catch { return ret_errno(error) }
+    }
+    var old = CBytesMut(addr: 0, len: 0)
+    if old_at != 0 {
+        old = try bytes_mut(old_at, SIGACTION.size) catch { return ret_errno(error) }
+    }
+    let number = Int32.from(truncating: signal) as Int
+    let was = if act_at != 0 {
+        try sigaction(number, action_of(act)) catch { return ret_errno(error) }
+    } else {
+        try sigaction_of(number) catch { return ret_errno(error) }
+    }
+    if old_at != 0 {
+        write_action(old, &was)
+    }
+    0
+}
+
+/// `rt_sigprocmask(how, set, old, size)`: change the blocked set by `how` and
+/// the set at `set` when there is one, and write the set it was to `old` when
+/// there is one. A signal pending that the change unblocks runs its handler
+/// before the call returns.
+public func rt_sigprocmask(how: Int, set_at: Int, old_at: Int, size: Int) -> Int {
+    if size != SIGSET_BYTES {
+        return ret_errno(Errno.EINVAL)
+    }
+    var set = CBytes(addr: 0, len: 0)
+    if set_at != 0 {
+        set = try bytes(set_at, SIGSET_BYTES) catch { return ret_errno(error) }
+    }
+    var old = CBytesMut(addr: 0, len: 0)
+    if old_at != 0 {
+        old = try bytes_mut(old_at, SIGSET_BYTES) catch { return ret_errno(error) }
+    }
+    var change = SigHow.Block
+    var wanted = SigSet.empty()
+    if set_at != 0 {
+        let word = Int32.from(truncating: how) as Int
+        if word == SIG_BLOCK {
+            change = SigHow.Block
+        } else if word == SIG_UNBLOCK {
+            change = SigHow.Unblock
+        } else if word == SIG_SETMASK {
+            change = SigHow.SetMask
+        } else {
+            return ret_errno(Errno.EINVAL)
+        }
+        wanted = SigSet(bits: set.load(0, SIGSET_BYTES))
+    }
+    let was = try sigmask(change, wanted) catch { return ret_errno(error) }
+    if old_at != 0 {
+        old.store(0, SIGSET_BYTES, was.bits)
+    }
+    0
+}
+
+/// `ITimer` read from the `struct itimerval` at `view`.
+func read_itimerval(view: CBytes) -> ITimer {
+    ITimer(value: TimeVal(sec: Int.from(truncating: view.load(ITIMERVAL.value_sec.offset, ITIMERVAL.value_sec.width)),
+                          usec: Int.from(truncating: view.load(ITIMERVAL.value_usec.offset,
+                                                               ITIMERVAL.value_usec.width))),
+           interval: TimeVal(sec: Int.from(truncating: view.load(ITIMERVAL.interval_sec.offset,
+                                                                 ITIMERVAL.interval_sec.width)),
+                             usec: Int.from(truncating: view.load(ITIMERVAL.interval_usec.offset,
+                                                                  ITIMERVAL.interval_usec.width))))
+}
+
+/// Write `timer` as a `struct itimerval`.
+func write_itimerval(out: CBytesMut, timer: &ITimer) {
+    out.zero()
+    out.store(ITIMERVAL.interval_sec.offset, ITIMERVAL.interval_sec.width, UInt64.from(truncating: timer.interval.sec))
+    out.store(ITIMERVAL.interval_usec.offset, ITIMERVAL.interval_usec.width,
+              UInt64.from(truncating: timer.interval.usec))
+    out.store(ITIMERVAL.value_sec.offset, ITIMERVAL.value_sec.width, UInt64.from(truncating: timer.value.sec))
+    out.store(ITIMERVAL.value_usec.offset, ITIMERVAL.value_usec.width, UInt64.from(truncating: timer.value.usec))
+}
+
+/// `setitimer(which, new, old)`: the timer's new schedule, and its old one
+/// written to `old` when there is one. `new` is required.
+public func setitimer(which: Int, new_at: Int, old_at: Int) -> Int {
+    let new = try bytes(new_at, ITIMERVAL.size) catch { return ret_errno(error) }
+    var old = CBytesMut(addr: 0, len: 0)
+    if old_at != 0 {
+        old = try bytes_mut(old_at, ITIMERVAL.size) catch { return ret_errno(error) }
+    }
+    let was = try set_timer(Int32.from(truncating: which) as Int, read_itimerval(new)) catch {
+        return ret_errno(error)
+    }
+    if old_at != 0 {
+        write_itimerval(old, &was)
+    }
+    0
+}
+
+/// `getitimer(which, cur)`: the timer's schedule as it stands.
+public func getitimer(which: Int, cur_at: Int) -> Int {
+    let out = try bytes_mut(cur_at, ITIMERVAL.size) catch { return ret_errno(error) }
+    let timer = try get_timer(Int32.from(truncating: which) as Int) catch { return ret_errno(error) }
+    write_itimerval(out, &timer)
+    0
+}
+
+/// `clock_nanosleep(clock, flags, req, rem)`: a wait of no descriptors, which a
+/// signal's handler ends with `EINTR` and the time left written to `rem`.
+public func clock_nanosleep(clock_word: Int, flags: Int, req_at: Int, rem_at: Int) -> Int {
+    guard let clock = clock_of(clock_word) else { return ret_errno(Errno.EINVAL) }
+    let req = try bytes(req_at, TIMESPEC.size) catch { return ret_errno(error) }
+    var rem = CBytesMut(addr: 0, len: 0)
+    if rem_at != 0 {
+        rem = try bytes_mut(rem_at, TIMESPEC.size) catch { return ret_errno(error) }
+    }
+    let sec = Int64.from(truncating: req.load(TIMESPEC.sec.offset, TIMESPEC.sec.width))
+    let nsec = Int64.from(truncating: req.load(TIMESPEC.nsec.offset, TIMESPEC.nsec.width))
+    if sec < 0 || nsec < 0 || nsec >= (NANOS as Int64) {
+        return ret_errno(Errno.EINVAL)
+    }
+    // A wait of centuries is no wait at all, as it is for `ppoll`.
+    var wait = 0 - 1
+    if sec < SLEEP_SEC_LIMIT {
+        wait = Int.from(truncating: sec) * NANOS + Int.from(truncating: nsec)
+    }
+    if (flags & TIMER_ABSTIME) != 0 && wait >= 0 {
+        let now = try clock_get(clock) catch { return ret_errno(error) }
+        let have = Int.from(truncating: now.sec) * NANOS + Int.from(truncating: now.nsec)
+        if wait <= have {
+            return 0
+        }
+        wait = wait - have
+    }
+    if wait == 0 {
+        return 0
+    }
+    let began = try clock_get(ClockId.Monotonic) catch { return ret_errno(error) }
+    var none = Vector<PollItem>()
+    let slept = poll(&var none, wait)
+    match slept {
+        case Ok(_) -> return 0,
+        case Err(errno) -> {
+            if errno == Errno.EINTR && rem_at != 0 && (flags & TIMER_ABSTIME) == 0 {
+                let ended = try clock_get(ClockId.Monotonic) catch { return ret_errno(error) }
+                let gone = (Int.from(truncating: ended.sec) - Int.from(truncating: began.sec)) * NANOS +
+                    (Int.from(truncating: ended.nsec) - Int.from(truncating: began.nsec))
+                var left = wait - gone
+                if left < 0 {
+                    left = 0
+                }
+                let leftover = TimeSpec(sec: (left / NANOS) as Int64, nsec: (left % NANOS) as Int64)
+                rem.zero()
+                rem.store(TIMESPEC.sec.offset, TIMESPEC.sec.width, UInt64.from(truncating: leftover.sec))
+                rem.store(TIMESPEC.nsec.offset, TIMESPEC.nsec.width, UInt64.from(truncating: leftover.nsec))
+            }
+            return ret_errno(errno)
+        },
+    }
+}

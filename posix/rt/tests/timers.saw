@@ -1,0 +1,350 @@
+// The interval timer's operations over a fake clock and a fake Timer: the
+// value checks, the arithmetic of what is left, the rounding up, the
+// saturation, the fires an arm or a disarm clears and the `SIGALRM` they
+// raise, and what an exec carries.
+
+import sosposix.core.errno.{Errno}
+import sosposix.core.port.{Port, SigPort, clear_signals, install, install_signals}
+import sosposix.core.sigops.{sigaction}
+import sosposix.core.sigstate.{SigAction, SigFlags, SigInfo, SigKind, SigSet, arrive_from, begin}
+import sosposix.core.timers.{ITIMER_REAL, ITimer, TimeVal, carried, get_timer, set_timer}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// The fake clock, and what the fake Timer was last told.
+unsafe static var NOW: Int = 0
+unsafe static var ARMS: Int = 0
+unsafe static var DISARMS: Int = 0
+unsafe static var ARMED_AFTER: UInt = 0
+unsafe static var ARMED_INTERVAL: UInt = 0
+/// The fires the next arm and the next disarm answer, -1 for a Timer that
+/// cannot be armed.
+unsafe static var ARM_FIRES: Int = 0
+unsafe static var DISARM_FIRES: Int = 0
+unsafe static var RUNS: Int = 0
+unsafe static var LAST_SENDER: Int = -1
+
+func fake_exit(_code: UInt) sync {}
+
+func fake_random(_at: UInt, _len: UInt) sync -> Int {
+    0
+}
+
+func fake_now() unsafe sync -> Int {
+    NOW
+}
+
+func fake_pool() sync -> Int {
+    0
+}
+
+func fake_call(_conn: Int, _call: UInt) sync -> Int {
+    2
+}
+
+func fake_post(_conn: Int, _call: UInt) sync -> Int {
+    panic("a transfer was begun")
+}
+
+func fake_resolve(_call: UInt, _wait: Int) sync -> Int {
+    panic("a claim was resolved")
+}
+
+func fake_drop() sync {}
+
+func fake_poll(_call: UInt) sync -> Int {
+    panic("a poll was made")
+}
+
+func fake_close(_conn: Int) sync {}
+
+func fake_chunk_new(_len: UInt) sync -> UInt {
+    0
+}
+
+func fake_chunk_free(_base: UInt) sync -> Int {
+    0
+}
+
+func fake_sig_wait(_at: UInt) sync {}
+
+func fake_wake_main() sync {}
+
+func fake_park() sync {}
+
+func fake_timer_arm(after: UInt, interval: UInt) unsafe sync -> Int {
+    ARMS = ARMS + 1
+    ARMED_AFTER = after
+    ARMED_INTERVAL = interval
+    ARM_FIRES
+}
+
+func fake_timer_disarm() unsafe sync -> Int {
+    DISARMS = DISARMS + 1
+    DISARM_FIRES
+}
+
+/// The frame writer of the `SIGALRM` handler: it counts runs and notes the
+/// sender the frame carries.
+func writer(_handler: UInt, _flags: UInt, mask: UInt64, info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    RUNS = RUNS + 1
+    LAST_SENDER = info[0].pid
+    mask
+}
+
+func fresh() unsafe {
+    begin(0, 0, 0)
+    NOW = 1_000_000
+    ARMS = 0
+    DISARMS = 0
+    ARMED_AFTER = 0
+    ARMED_INTERVAL = 0
+    ARM_FIRES = 0
+    DISARM_FIRES = 0
+    RUNS = 0
+    LAST_SENDER = -1
+    let w: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = writer
+    let _ = try sigaction(14, SigAction(kind: SigKind.Caught, handler: 0x1234, flags: SigFlags(bits: 0),
+                                       mask: SigSet.empty(), writer: w.address())) catch {
+        panic("sigaction refused SIGALRM")
+    }
+    // An earlier test's timer is disarmed.
+    let _ = try set_timer(ITIMER_REAL, none()) catch { panic("a disarm was refused") }
+    ARMS = 0
+    DISARMS = 0
+    RUNS = 0
+}
+
+func time(sec: Int, usec: Int) -> TimeVal {
+    TimeVal(sec: sec, usec: usec)
+}
+
+func none() -> ITimer {
+    ITimer(value: time(0, 0), interval: time(0, 0))
+}
+
+func timer(value: TimeVal, interval: TimeVal) -> ITimer {
+    ITimer(value: value, interval: interval)
+}
+
+func set_ok(which: Int, new: ITimer) -> ITimer {
+    try set_timer(which, new) catch { panic("setitimer refused") }
+}
+
+func get_ok() -> ITimer {
+    try get_timer(ITIMER_REAL) catch { panic("getitimer refused") }
+}
+
+func refused(r: Result<ITimer, Errno>) -> Int {
+    match r {
+        case Ok(_) -> -1,
+        case Err(e) -> e as Int,
+    }
+}
+
+/// An armed timer: what the Timer is told, what was replaced, and what is left
+/// as the clock moves, rounded up.
+func arming() unsafe {
+    fresh()
+    let old = set_ok(ITIMER_REAL, timer(time(1, 500_000), time(0, 250)))
+    check(old.value.sec == 0 && old.value.usec == 0 && old.interval.usec == 0, "a first arm replaces no timer")
+    check(ARMS == 1 && ARMED_AFTER == 1_500_000_000 && ARMED_INTERVAL == 250_000,
+          "the Timer is armed with the value and the interval in nanoseconds")
+    NOW = 1_000_000 + 400_000_000
+    let cur = get_ok()
+    check(cur.value.sec == 1 && cur.value.usec == 100_000 && cur.interval.usec == 250, "what is left, and the interval")
+    NOW = 1_000_000 + 1_499_999_500
+    check(get_ok().value.sec == 0 && get_ok().value.usec == 1, "a time left of 500 ns is a microsecond, never zero")
+    let replaced = set_ok(ITIMER_REAL, none())
+    check(replaced.value.sec == 0 && replaced.value.usec == 1 && replaced.interval.usec == 250,
+          "setitimer answers the timer it replaced")
+    check(DISARMS == 1, "a zero value disarms the Timer")
+}
+
+/// A one-shot that has passed has no time left, and an interval timer's time
+/// left is the time to the next expiry.
+func passing() unsafe {
+    fresh()
+    let _ = set_ok(ITIMER_REAL, timer(time(0, 1000), time(0, 0)))
+    NOW = 1_000_000 + 999_999
+    check(get_ok().value.usec == 1, "a one-shot with a nanosecond left")
+    NOW = 1_000_000 + 1_000_000
+    check(get_ok().value.sec == 0 && get_ok().value.usec == 0, "a one-shot that has passed has none left")
+    NOW = 1_000_000
+    let _ = set_ok(ITIMER_REAL, timer(time(0, 1000), time(0, 400)))
+    NOW = 3_100_000
+    check(get_ok().value.usec == 100, "an interval timer's time left is the time to its next expiry")
+    NOW = 3_600_000
+    check(get_ok().value.usec == 400, "and a whole interval when one has just passed")
+}
+
+/// A value that is no time is `EINVAL`, in either field and in either time,
+/// before the Timer is touched.
+func bounds() unsafe {
+    fresh()
+    check(refused(set_timer(ITIMER_REAL, timer(time(0, 1_000_000), time(0, 0)))) == (Errno.EINVAL as Int),
+          "a tv_usec of a million")
+    check(refused(set_timer(ITIMER_REAL, timer(time(0, -1), time(0, 0)))) == (Errno.EINVAL as Int),
+          "a negative tv_usec")
+    check(refused(set_timer(ITIMER_REAL, timer(time(-1, 0), time(0, 0)))) == (Errno.EINVAL as Int),
+          "a negative tv_sec")
+    check(refused(set_timer(ITIMER_REAL, timer(time(1, 0), time(0, 1_000_000)))) == (Errno.EINVAL as Int),
+          "the interval is held to the same bounds")
+    check(refused(set_timer(ITIMER_REAL, timer(time(1, 0), time(-1, 0)))) == (Errno.EINVAL as Int),
+          "a negative interval")
+    check(refused(set_timer(1, timer(time(1, 0), time(0, 0)))) == (Errno.EINVAL as Int), "ITIMER_VIRTUAL")
+    check(refused(set_timer(2, timer(time(1, 0), time(0, 0)))) == (Errno.EINVAL as Int), "ITIMER_PROF")
+    check(refused(get_timer(1)) == (Errno.EINVAL as Int), "and getitimer of them")
+    check(ARMS == 0 && DISARMS == 0, "no refusal touched the Timer")
+}
+
+/// A time too long for the clock is the longest it has: the conversion does
+/// not trap, and the schedule never comes.
+func saturating() unsafe {
+    fresh()
+    let _ = set_ok(ITIMER_REAL, timer(time(0x7fff_ffff_ffff_ffff, 999_999), time(0x7fff_ffff_ffff_ffff, 0)))
+    check(ARMED_AFTER == (UInt64.max as UInt) && ARMED_INTERVAL == (UInt64.max as UInt),
+          "a time past the largest nanosecond count is the largest")
+    check(get_ok().value.sec > 0, "and it is still time left")
+}
+
+/// The fires an arm or a disarm clears raise `SIGALRM` once, whatever their
+/// number, and none raise nothing.
+func clearing() unsafe {
+    fresh()
+    DISARM_FIRES = 1
+    let _ = set_ok(ITIMER_REAL, none())
+    check(RUNS == 1, "a disarm that cleared a fire raised SIGALRM before it returned")
+    check(LAST_SENDER == 0, "from no process")
+
+    ARM_FIRES = 3
+    let _ = set_ok(ITIMER_REAL, timer(time(1, 0), time(0, 0)))
+    check(RUNS == 2, "a re-arm that cleared three raised it once")
+
+    ARM_FIRES = 0
+    DISARM_FIRES = 0
+    let _ = set_ok(ITIMER_REAL, timer(time(1, 0), time(0, 0)))
+    let _ = set_ok(ITIMER_REAL, none())
+    check(RUNS == 2, "an arm and a disarm that cleared none raised none")
+
+    ARM_FIRES = 0 - 1
+    check(refused(set_timer(ITIMER_REAL, timer(time(1, 0), time(0, 0)))) == (Errno.EIO as Int),
+          "a Timer that cannot be armed is EIO")
+}
+
+/// With no signal pipe there is no Timer.
+func absent() {
+    fresh()
+    clear_signals()
+    check(refused(set_timer(ITIMER_REAL, timer(time(1, 0), time(0, 0)))) == (Errno.ENOSYS as Int),
+          "a process with no signal pipe cannot arm a timer")
+    check(refused(set_timer(1, timer(time(1, 0), time(0, 0)))) == (Errno.EINVAL as Int),
+          "but a timer it has none of is still EINVAL")
+    install_signals(sig_port_calls())
+}
+
+/// What an exec carries: the time left and the interval, as the Timer stands.
+func carrying() unsafe {
+    fresh()
+    let none_left = carried()
+    check(none_left.0 == 0 && none_left.1 == 0, "no timer carries nothing")
+    let _ = set_ok(ITIMER_REAL, timer(time(0, 5000), time(0, 7000)))
+    NOW = 1_000_000 + 1_000_000
+    let held = carried()
+    check(held.0 == 4_000_000 && held.1 == 7_000_000, "an armed timer carries its time left and interval")
+    NOW = 1_000_000 + 9_000_000
+    let past = carried()
+    check(past.0 == 3_000_000 && past.1 == 7_000_000, "an interval timer carries the time to its next expiry")
+    let _ = set_ok(ITIMER_REAL, timer(time(0, 1000), time(0, 0)))
+    NOW = 1_000_000 + 9_000_000 + 1_000_000
+    let passed = carried()
+    check(passed.0 == 0 && passed.1 == 0, "a one-shot that has passed carries nothing")
+}
+
+/// A disarm leaves no interval: it reads back zero, and so does the old value
+/// of the next set.
+func disarming() {
+    fresh()
+    let _ = set_ok(ITIMER_REAL, timer(time(1, 0), time(5, 0)))
+    let replaced = set_ok(ITIMER_REAL, timer(time(0, 0), time(5, 0)))
+    check(replaced.interval.sec == 5, "a disarm answers the interval it replaced")
+    let cur = get_ok()
+    check(cur.value.sec == 0 && cur.value.usec == 0 && cur.interval.sec == 0 && cur.interval.usec == 0,
+          "a disarmed timer has no interval to read back")
+    let next = set_ok(ITIMER_REAL, timer(time(1, 0), time(0, 0)))
+    check(next.interval.sec == 0 && next.interval.usec == 0, "and the next set's old value has none")
+}
+
+/// The edges of the arithmetic: the largest time that is not saturated, one
+/// that is by its microseconds, a time left that rounds up to a whole second,
+/// and an expiry at the very instant.
+func edges() unsafe {
+    fresh()
+    let _ = set_ok(ITIMER_REAL, timer(time(18_446_744_073, 0), time(0, 0)))
+    check(ARMED_AFTER == UInt.from(truncating: 18_446_744_073_000_000_000u64), "the largest whole second count is not saturated")
+    let _ = set_ok(ITIMER_REAL, timer(time(18_446_744_073, 999_999), time(0, 0)))
+    check(ARMED_AFTER == (UInt64.max as UInt), "one with microseconds that would not fit is saturated")
+
+    fresh()
+    let _ = set_ok(ITIMER_REAL, timer(time(1, 0), time(0, 0)))
+    NOW = 1_000_000 + 500
+    let whole = get_ok()
+    check(whole.value.sec == 1 && whole.value.usec == 0, "999,999,500 ns left reads as one second")
+
+    fresh()
+    let _ = set_ok(ITIMER_REAL, timer(time(0, 1000), time(0, 400)))
+    NOW = 1_000_000 + 1_000_000
+    check(get_ok().value.usec == 400, "an interval timer at its first expiry has a whole interval left")
+    let none_armed = get_ok()
+    check(none_armed.interval.usec == 400, "and still its interval")
+}
+
+/// A process that cannot read a clock has no timer to read or carry.
+func clockless() unsafe {
+    fresh()
+    let _ = set_ok(ITIMER_REAL, timer(time(1, 0), time(0, 7)))
+    NOW = -1
+    check(refused(get_timer(ITIMER_REAL)) == (Errno.ENOSYS as Int), "getitimer without a clock is ENOSYS")
+    check(refused(set_timer(ITIMER_REAL, timer(time(1, 0), time(0, 0)))) == (Errno.ENOSYS as Int),
+          "so is setitimer")
+    let held = carried()
+    check(held.0 == 0 && held.1 == 0, "and an exec carries nothing")
+}
+
+/// A signal that arrived is delivered before `getitimer` returns.
+func reading_delivers() unsafe {
+    fresh()
+    let _ = arrive_from(14, 0)
+    check(RUNS == 0, "a signal is pending")
+    let _ = get_ok()
+    check(RUNS == 1, "getitimer runs its handler before it returns")
+}
+
+func sig_port_calls() -> SigPort {
+    SigPort(wait: fake_sig_wait, wake_main: fake_wake_main, park: fake_park, timer_arm: fake_timer_arm,
+            timer_disarm: fake_timer_disarm)
+}
+
+func main() {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, post: fake_post,
+                 resolve: fake_resolve, drop_claim: fake_drop, poll: fake_poll, now: fake_now,
+                 pool_total: fake_pool, chunk_new: fake_chunk_new, chunk_free: fake_chunk_free,
+                 close: fake_close))
+    install_signals(sig_port_calls())
+    arming()
+    passing()
+    bounds()
+    saturating()
+    clearing()
+    absent()
+    carrying()
+    disarming()
+    edges()
+    clockless()
+    reading_delivers()
+}

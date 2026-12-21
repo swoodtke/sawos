@@ -10,10 +10,22 @@
 //! and for a transfer one for `Begin`'s post, one a piece and one for the
 //! resolve of its claim.
 //!
+//! The signal thread runs on the process's own trap count, so a window holds
+//! what it does while the window is open: its start-up and first wait are
+//! behind the first reading (the program waits until the thread says it is
+//! about to make that wait, and parks once more so that a thread caught
+//! before the trap makes it), a child that ends posts `SIGCHLD` for it to
+//! take, and so the spawn rows hold their child alive until after the window,
+//! and the row of a wait that ends a child by a kill, which the signal posted
+//! at the child's end reaches, is printed (`ipccosts-printed`) and not held.
+//! The row of a wait for a child that ended earlier is held: the program waits
+//! for the `SIGCHLD` the child's end posted to be taken before it reads.
+//!
 //! Saw cannot export a function named `main`, so a C `main` of a few lines
 //! calls the program's one export, `posix_ipccosts_main`.
 
 import posixport.{traps}
+import sosposix.core.sigthread.{thread_alive, thread_idle}
 import sosposix.linux.decode as _
 import sosposix.cabi.views.{CBytes, CBytesMut, CStrings, Fd, Path}
 import sosposix.core.errno.{Errno}
@@ -25,6 +37,9 @@ import sosposix.core.ns.{Dir}
 import sosposix.core.pipes.{make_pipe}
 import sosposix.core.poll.{POLLIN, PollItem, poll}
 import sosposix.core.procs.{kill, wait}
+import sosposix.core.sigops.{SigHow, raise_self, sigaction, sigmask}
+import sosposix.core.sigstate.{SigAction, SigFlags, SigInfo, SigKind, SigSet}
+import sosposix.core.timers.{ITIMER_REAL, ITimer, TimeVal, get_timer, set_timer}
 import sosposix.core.spawn.{SpawnAction, SpawnAttrs, spawn}
 import sosposix.core.table.{Access, Mode, OpenFlags, close, dup, set_fd_cloexec}
 
@@ -123,10 +138,22 @@ func cost(what: String, first: Int, second: Int) {
     say("ipccosts: {what} {second - first - 1}")
 }
 
+/// Say what a window cost that a signal the thread takes may reach: printed,
+/// and not held.
+func printed(what: String, first: Int, second: Int) {
+    say("ipccosts-printed: {what} {second - first - 1}")
+}
+
 @export("posix_ipccosts_main")
 func ipccosts_main() -> Int32 {
     let m = Mode(bits: 0o644)
     let at = Dir.Cwd
+
+    // The signal thread's first turn is its first wait. It counts the wait
+    // just before making it, and the loop ends when it has: the thread's
+    // start-up is not in any window. The poll only gives the thread the
+    // processor; a process whose thread has ended has nothing to wait for.
+    settle(0)
 
     var a = traps()
     let archive = fd_of(open_at(at, cstr("/etc/motd"), ro(), m))
@@ -280,17 +307,19 @@ func ipccosts_main() -> Int32 {
     let _ = unlink_at(at, cstr("/tmp/x"), false)
     let _ = unlink_at(at, cstr("/tmp/d"), true)
     spawns(at, m)
+    signals()
     say("ipccosts: done")
     return 55
 }
 
-/// A spawn of `/bin/procs`'s `child-exit` with `argv` and the descriptors this
-/// process holds: the traps it costs, and its pid.
+/// A spawn of `/bin/procs`'s `child-wait` (a child that lives until it is
+/// killed) with `argv` and the descriptors this process holds: the traps it
+/// costs, and its pid.
 func spawn_cost(what: String, extra: Path?) -> Int {
     let program = string_at(0, "/bin/procs")
     var argv = Vector<Path>()
     try! argv.push(program)
-    try! argv.push(string_at(16, "child-exit"))
+    try! argv.push(string_at(16, "child-wait"))
     try! argv.push(string_at(32, "0"))
     if let more = extra {
         try! argv.push(more)
@@ -307,16 +336,73 @@ func spawn_cost(what: String, extra: Path?) -> Int {
     }
 }
 
+/// How many times the `SIGCHLD` handler ran.
+unsafe static var CHLD: Int = 0
+
+func chld_writer(_handler: UInt, _flags: UInt, mask: UInt64, _info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    CHLD = CHLD + 1
+    mask
+}
+
+/// Wait until the signal thread has taken `ended` children's `SIGCHLD`s, run
+/// the handler on this thread, and made its next wait: its traps for those
+/// signals are over, so that a window opened after this holds none of them.
+///
+/// The thread counts a wait just before its trap, so seeing the count leaves
+/// the thread possibly between the two. The case places nothing, so this
+/// thread and the signal thread share one core and one level, and the image
+/// has no tick: a thread that is ready runs until it blocks, and a wake does
+/// not preempt at one level. One more poll that parks this thread therefore
+/// runs the signal thread, if it was ready, to the trap that blocks it.
+func settle(ended: Int) unsafe {
+    var idle = Vector<PollItem>()
+    while thread_alive() && (CHLD < ended || not thread_idle()) {
+        let _ = poll(&var idle, 1_000_000)
+    }
+    let _ = poll(&var idle, 1_000_000)
+}
+
+/// The pid of a child that ends at once, spawned outside any window.
+func spawn_quick() unsafe -> Int {
+    let program = string_at(0, "/bin/procs")
+    var argv = Vector<Path>()
+    try! argv.push(program)
+    try! argv.push(string_at(16, "child-exit"))
+    try! argv.push(string_at(32, "0"))
+    let envp = Vector<Path>()
+    let actions = Vector<SpawnAction>()
+    match spawn(program, false, string_at(48, "/bin"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &cs(&envp, 1)) {
+        case Ok(pid) -> pid,
+        case Err(_) -> 0 - 1,
+    }
+}
+
 /// What a process costs: a spawn with the one descriptor this process holds
 /// (an image's open, its `Image` and the description's release, the request's
 /// `SpawnBegin`, `SpawnFds` and `SpawnGo`, each a call, and a sibling made for
 /// the namespace and each fd), the same with more descriptors, with a block of
 /// three pieces, the wait and the kill.
 func spawns(at: Dir, m: Mode) unsafe {
+    // Each child's end posts one `SIGCHLD`, which the handler counts, so that
+    // `settle` knows how many the thread has taken whatever the host's speed.
+    let chld: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = chld_writer
+    let _ = sigaction(17, SigAction(kind: SigKind.Caught, handler: 0x1234, flags: SigFlags.none(),
+                                    mask: SigSet.empty(), writer: chld.address()))
+    CHLD = 0
     let first = spawn_cost("spawn with fd 1 alone", None)
     var a = traps()
+    let _ = kill(first, 9)
     let _ = wait(first, 0)
     var b = traps()
+    printed("kill and wait for a child", a, b)
+
+    // A child that has ended and whose `SIGCHLD` the signal thread has taken:
+    // the thread's turns are over, and the wait is the one call.
+    let quick = spawn_quick()
+    settle(2)
+    a = traps()
+    let _ = wait(quick, 0)
+    b = traps()
     cost("wait for a child", a, b)
 
     let f0 = fd_of(open_at(at, cstr("/etc/motd"), ro(), m))
@@ -324,7 +410,9 @@ func spawns(at: Dir, m: Mode) unsafe {
     let f2 = fd_of(open_at(at, cstr("/etc/motd"), ro(), m))
     let f3 = fd_of(open_at(at, cstr("/etc/motd"), ro(), m))
     let second = spawn_cost("spawn with five descriptors", None)
+    let _ = kill(second, 9)
     let _ = wait(second, 0)
+    settle(3)
     let _ = close(Fd(number: f0))
     let _ = close(Fd(number: f1))
     let _ = close(Fd(number: f2))
@@ -338,10 +426,52 @@ func spawns(at: Dir, m: Mode) unsafe {
     LONG[19_999] = 0
     let third = spawn_cost("spawn with a block of three pieces",
                            Path(addr: ((&var LONG[0]) as UnsafePointer<UInt8>) as UInt, len: 19_999))
+    let _ = kill(third, 9)
     let _ = wait(third, 0)
+    settle(4)
 
     a = traps()
     let _ = kill(0 - 1000, 0)
     b = traps()
     cost("kill", a, b)
+    let _ = sigaction(17, SigAction(kind: SigKind.Default, handler: 0, flags: SigFlags.none(),
+                                    mask: SigSet.empty(), writer: 0))
+}
+
+/// What the signal operations cost: the state is the process's own, so an
+/// action, a mask and a raise are none; an interval timer reads the clock and
+/// asks the kernel to arm or disarm its Timer.
+func signals() unsafe {
+    let action = SigAction(kind: SigKind.Ignore, handler: 0, flags: SigFlags.none(), mask: SigSet.empty(),
+                           writer: 0)
+    var a = traps()
+    let _ = sigaction(10, action)
+    var b = traps()
+    cost("sigaction", a, b)
+
+    a = traps()
+    let _ = sigmask(SigHow.Block, SigSet.of(12))
+    b = traps()
+    cost("sigprocmask", a, b)
+
+    a = traps()
+    let _ = raise_self(10)
+    b = traps()
+    cost("raise of an ignored signal", a, b)
+
+    let long = ITimer(value: TimeVal(sec: 100_000, usec: 0), interval: TimeVal(sec: 0, usec: 0))
+    a = traps()
+    let _ = set_timer(ITIMER_REAL, long)
+    b = traps()
+    cost("setitimer that arms", a, b)
+
+    a = traps()
+    let _ = get_timer(ITIMER_REAL)
+    b = traps()
+    cost("getitimer", a, b)
+
+    a = traps()
+    let _ = set_timer(ITIMER_REAL, ITimer(value: TimeVal(sec: 0, usec: 0), interval: TimeVal(sec: 0, usec: 0)))
+    b = traps()
+    cost("setitimer that disarms", a, b)
 }

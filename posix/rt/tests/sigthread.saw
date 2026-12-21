@@ -1,0 +1,256 @@
+// The signal thread's turn over a scripted wait: what each delivery of its
+// Waiter does to the signal state and to the main thread, the sender a handler
+// is told, the fence an exec waits for, and the end of the thread.
+
+import sosposix.core.port.{Port, SigPort, install, install_signals}
+import sosposix.core.sigops.{SigHow, sigaction, sigmask}
+import sosposix.core.sigstate.{SIGNALED, SigAction, SigFlags, SigInfo, SigKind, SigSet, begin, pending, sweep}
+import sosposix.core.sigthread.{SigWait, WAIT_CLOSED, WAIT_FENCE, WAIT_NONE, WAIT_SIGNAL, WAIT_TIMER,
+                               await_fence, fence_mark, signal_step, thread_alive, thread_idle,
+                               thread_started}
+
+static USR1: Int = 10
+static TERM: Int = 15
+static CHLD: Int = 17
+static ALRM: Int = 14
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// The deliveries the fake wait makes, in order: kind, signal, sender, fires.
+unsafe static var KINDS: [Int; 16] = [0; 16]
+unsafe static var SIGNALS: [Int; 16] = [0; 16]
+unsafe static var SENDERS: [Int; 16] = [0; 16]
+unsafe static var FIRES: [UInt; 16] = [0; 16]
+unsafe static var NEXT: Int = 0
+unsafe static var WAKES: Int = 0
+unsafe static var PARKS: Int = 0
+/// What each run of the test's handler was told.
+unsafe static var RUNS: Int = 0
+unsafe static var LAST_SIGNAL: Int = 0
+unsafe static var LAST_SENDER: Int = -1
+unsafe static var EXITED: Int = -1
+/// How many parks pass before the fake wait delivers a fence to a thread parked
+/// for one: the park itself is what lets the thread run.
+unsafe static var FENCE_AT_PARK: Int = 0
+
+func fake_exit(code: UInt) unsafe sync {
+    EXITED = Int.from(truncating: code)
+}
+
+func fake_random(_at: UInt, _len: UInt) sync -> Int {
+    0
+}
+
+func fake_now() sync -> Int {
+    0
+}
+
+func fake_pool() sync -> Int {
+    0
+}
+
+func fake_call(_conn: Int, _call: UInt) sync -> Int {
+    2
+}
+
+func fake_post(_conn: Int, _call: UInt) sync -> Int {
+    panic("a transfer was begun")
+}
+
+func fake_resolve(_call: UInt, _wait: Int) sync -> Int {
+    panic("a claim was resolved")
+}
+
+func fake_drop() sync {}
+
+func fake_poll(_call: UInt) sync -> Int {
+    panic("a poll was made")
+}
+
+func fake_close(_conn: Int) sync {}
+
+func fake_chunk_new(_len: UInt) sync -> UInt {
+    0
+}
+
+func fake_chunk_free(_base: UInt) sync -> Int {
+    0
+}
+
+/// Whether the thread said it was idle while it was in its wait.
+unsafe static var IDLE_SEEN: Bool = false
+
+func fake_wait(at: UInt) unsafe sync {
+    IDLE_SEEN = thread_idle()
+    let found = at as UnsafePointer<SigWait>
+    found[0] = SigWait(kind: KINDS[NEXT], signal: SIGNALS[NEXT], sender: SENDERS[NEXT], fires: FIRES[NEXT])
+    NEXT = NEXT + 1
+}
+
+func fake_wake_main() unsafe sync {
+    WAKES = WAKES + 1
+}
+
+/// A park lets the thread run: it takes the turn the script has next, which
+/// for `await_fence` is the fence.
+func fake_park() unsafe sync {
+    PARKS = PARKS + 1
+    if PARKS > FENCE_AT_PARK {
+        let _ = signal_step()
+    }
+}
+
+func fake_timer_arm(_after: UInt, _interval: UInt) sync -> Int {
+    0
+}
+
+func fake_timer_disarm() sync -> Int {
+    0
+}
+
+func writer(_handler: UInt, _flags: UInt, mask: UInt64, info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    RUNS = RUNS + 1
+    LAST_SIGNAL = info[0].signo
+    LAST_SENDER = info[0].pid
+    mask
+}
+
+func script(at: Int, kind: Int, signal: Int, sender: Int, fires: UInt) unsafe {
+    KINDS[at] = kind
+    SIGNALS[at] = signal
+    SENDERS[at] = sender
+    FIRES[at] = fires
+}
+
+func fresh() unsafe {
+    begin(0, 0, 0)
+    KINDS = [0; 16]
+    NEXT = 0
+    WAKES = 0
+    PARKS = 0
+    RUNS = 0
+    LAST_SIGNAL = 0
+    LAST_SENDER = -1
+    EXITED = -1
+    FENCE_AT_PARK = 0
+    let w: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = writer
+    let caught = SigAction(kind: SigKind.Caught, handler: 0x1234, flags: SigFlags(bits: 0),
+                           mask: SigSet.empty(), writer: w.address())
+    let _ = try sigaction(USR1, caught) catch { panic("sigaction refused") }
+    let _ = try sigaction(ALRM, caught) catch { panic("sigaction refused") }
+}
+
+/// A signal that is caught is left pending and the main thread woken; the
+/// handler runs on the main thread, and is told the sender the pipe carried.
+func caught() unsafe {
+    fresh()
+    script(0, WAIT_SIGNAL, USR1, 31, 0)
+    check(signal_step(), "a turn that took a signal goes on")
+    check(pending().has(USR1), "a caught signal is pending")
+    check(WAKES == 1 && RUNS == 0, "the main thread was woken and no handler ran on this thread")
+    sweep()
+    check(RUNS == 1 && LAST_SIGNAL == USR1 && LAST_SENDER == 31, "the main thread's handler is told the sender")
+}
+
+/// A blocked signal waits, an ignored one is dropped, and a default one that
+/// ends the process does at once, from this thread, with the signal in the
+/// status.
+func blocked_ignored_and_default() unsafe {
+    fresh()
+    let _ = try sigmask(SigHow.Block, SigSet.of(USR1)) catch { panic("sigmask refused") }
+    script(0, WAIT_SIGNAL, USR1, 4, 0)
+    script(1, WAIT_SIGNAL, CHLD, 4, 0)
+    script(2, WAIT_SIGNAL, TERM, 4, 0)
+    check(signal_step() && pending().has(USR1) && WAKES == 0, "a blocked signal waits, and wakes nothing")
+    check(signal_step() && not pending().has(CHLD) && WAKES == 0 && EXITED == -1,
+          "a signal whose default is to be ignored is dropped")
+    check(signal_step() && EXITED == Int.from(truncating: SIGNALED | (TERM as UInt)), "a default signal ends the process with its number")
+    check(WAKES == 0, "and wakes nothing")
+}
+
+/// A timer's fires are one `SIGALRM`, and none is none.
+func timer() unsafe {
+    fresh()
+    script(0, WAIT_TIMER, 0, 0, 5)
+    script(1, WAIT_TIMER, 0, 0, 0)
+    check(signal_step() && pending().has(ALRM) && WAKES == 1, "fires of the timer raise SIGALRM once")
+    sweep()
+    check(RUNS == 1 && LAST_SENDER == 0, "its handler runs once, sent by no process")
+    check(signal_step() && RUNS == 1 && not pending().has(ALRM) && WAKES == 1, "a wait that took no fire raises nothing")
+}
+
+/// A delivery that is nothing is a turn and nothing more; a closed pipe ends
+/// the thread and wakes the main thread, which a wait for a fence is parked on.
+func nothing_and_closed() unsafe {
+    fresh()
+    thread_started()
+    script(0, WAIT_NONE, 0, 0, 0)
+    script(1, WAIT_CLOSED, 0, 0, 0)
+    check(signal_step() && thread_alive() && WAKES == 0, "a turn that found nothing goes on")
+    check(not signal_step(), "a closed pipe ends the thread")
+    check(not thread_alive() && WAKES == 1, "which is no longer alive, and the main thread is woken")
+}
+
+/// The thread is idle from the count made before its wait until the wait
+/// returns, and not before its first wait or while it acts on a delivery.
+func idle() unsafe {
+    fresh()
+    thread_started()
+    script(0, WAIT_NONE, 0, 0, 0)
+    check(not thread_idle(), "a thread that has made no wait is not idle")
+    IDLE_SEEN = false
+    check(signal_step(), "a turn")
+    check(IDLE_SEEN, "the thread is idle in its wait")
+    check(not thread_idle(), "and is not once the wait has returned")
+}
+
+/// The fence: `await_fence` parks until the thread has read one, and a thread
+/// that is not running has none to wait for.
+func fence() unsafe {
+    fresh()
+    thread_started()
+    script(0, WAIT_FENCE, 0, 0, 0)
+    let mark = fence_mark()
+    FENCE_AT_PARK = 1
+    await_fence(mark)
+    check(PARKS == 2 && fence_mark() == mark + 1, "the main thread is parked until the fence is read")
+    check(WAKES == 1, "and the thread woke it")
+
+    fresh()
+    script(0, WAIT_CLOSED, 0, 0, 0)
+    let before = fence_mark()
+    let _ = signal_step()
+    await_fence(before)
+    check(PARKS == 0, "a thread that has ended has no fence to wait for")
+}
+
+/// A turn that read the fence goes on, and wakes the main thread.
+func fence_turn() unsafe {
+    fresh()
+    thread_started()
+    script(0, WAIT_FENCE, 0, 0, 0)
+    let mark = fence_mark()
+    check(signal_step(), "a turn that read a fence goes on")
+    check(fence_mark() == mark + 1 && WAKES == 1, "the fence is counted and the main thread woken")
+}
+
+func main() {
+    install(Port(exit: fake_exit, random: fake_random, call: fake_call, post: fake_post,
+                 resolve: fake_resolve, drop_claim: fake_drop, poll: fake_poll, now: fake_now,
+                 pool_total: fake_pool, chunk_new: fake_chunk_new, chunk_free: fake_chunk_free,
+                 close: fake_close))
+    install_signals(SigPort(wait: fake_wait, wake_main: fake_wake_main, park: fake_park,
+                            timer_arm: fake_timer_arm, timer_disarm: fake_timer_disarm))
+    caught()
+    blocked_ignored_and_default()
+    timer()
+    nothing_and_closed()
+    idle()
+    fence_turn()
+    fence()
+}

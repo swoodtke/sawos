@@ -1,0 +1,145 @@
+//! The signal thread's turn, and what the main thread waits for from it.
+//!
+//! The thread waits on its Waiter, which has the interval timer attached first
+//! and the signal pipe last (`SigPort.wait`), and does one thing for each
+//! delivery: it takes a signal through the arrival steps of the signal state
+//! (`sigstate.arrive_from`), reads the fence `procd` posts behind the signals
+//! of an exec, or raises `SIGALRM` for the fires its wait took. It does only
+//! the kernel side's floor operations and the atomics of the signal state: no
+//! lock, no allocation and nothing of musl's, so it runs while the main
+//! thread computes.
+//!
+//! A signal whose handler is to run is left pending and the main thread is
+//! woken (`SigPort.wake_main`); the handler runs on the main thread, where
+//! the next core operation ends (`finish`) or a wakeable call is cut short
+//! (`ops.woken`).
+
+import sosposix.core.port.{sig_port}
+import sosposix.core.sigstate.{Arrived, arrive_from, is_signal}
+
+/// What a turn of the thread's wait found.
+public static WAIT_NONE: Int = 0
+/// A signal from the pipe: `signal` and its `sender`.
+public static WAIT_SIGNAL: Int = 1
+/// The pipe's fence.
+public static WAIT_FENCE: Int = 2
+/// The interval timer, with the count of `fires` the wait took.
+public static WAIT_TIMER: Int = 3
+/// Nothing can arrive again: the pipe is closed, or the wait failed.
+public static WAIT_CLOSED: Int = 4
+
+/// `SIGALRM`, which the interval timer raises.
+public static SIGALRM: Int = 14
+
+/// The record `SigPort.wait` fills.
+public struct SigWait {
+    kind: Int,
+    signal: Int,
+    sender: Int,
+    fires: UInt,
+}
+
+unsafe static var WAIT: SigWait = SigWait(kind: WAIT_NONE, signal: 0, sender: 0, fires: 0)
+
+/// The fences the thread has read, and whether it still runs. The main thread
+/// reads both.
+static FENCES: Atomic<Int> = Atomic(0)
+static ALIVE: Atomic<Int> = Atomic(0)
+
+/// The waits the thread has begun and the turns it has begun taking: it counts
+/// a wait just before it makes it, and a turn as the wait returns.
+static WAITS: Atomic<Int> = Atomic(0)
+static TURNS: Atomic<Int> = Atomic(0)
+
+/// The address of the record the wait fills.
+public func wait_at() unsafe -> UInt {
+    ((&var WAIT) as UnsafePointer<SigWait>) as UInt
+}
+
+/// Note that the signal thread is running, before it takes its first turn.
+public func thread_started() {
+    ALIVE.store(1)
+}
+
+/// Whether the signal thread has begun a wait that no delivery has returned
+/// from: it is blocked in it, or is about to be, since the count is made just
+/// before the wait's trap and its start-up and every turn's work are behind
+/// it. A program that reads its own trap count waits for this, after the
+/// delivery it expects has been acted on, so that the thread's traps are not
+/// in a window it measures.
+public func thread_idle() -> Bool {
+    let turns = TURNS.load()
+    WAITS.load() > turns
+}
+
+/// Whether the signal thread is still taking turns.
+public func thread_alive() -> Bool {
+    ALIVE.load() != 0
+}
+
+/// Take one turn: wait for a delivery and act on it. Answers whether another
+/// turn can follow, which is not once the pipe is closed or the wait cannot
+/// go on; the main thread is woken then, so a wait for the fence ends.
+public func signal_step() unsafe -> Bool {
+    guard let calls = sig_port() else {
+        return false
+    }
+    WAIT = SigWait(kind: WAIT_NONE, signal: 0, sender: 0, fires: 0)
+    let _ = WAITS.fetch_add(1)
+    calls.wait(wait_at())
+    let _ = TURNS.fetch_add(1)
+    let found = WAIT
+    if found.kind == WAIT_SIGNAL {
+        if is_signal(found.signal) {
+            raised(found.signal, found.sender)
+        }
+        return true
+    }
+    if found.kind == WAIT_TIMER {
+        if found.fires > 0 {
+            raised(SIGALRM, 0)
+        }
+        return true
+    }
+    if found.kind == WAIT_FENCE {
+        let _ = FENCES.fetch_add(1)
+        calls.wake_main()
+        return true
+    }
+    if found.kind == WAIT_NONE {
+        return true
+    }
+    ALIVE.store(0)
+    calls.wake_main()
+    false
+}
+
+/// Take `signal`, sent by `sender`, through the arrival steps; the main thread
+/// is woken when its handler is to run.
+func raised(signal: Int, sender: Int) {
+    let arrived = arrive_from(signal, sender)
+    if arrived == Arrived.Wake {
+        guard let calls = sig_port() else {
+            return
+        }
+        calls.wake_main()
+    }
+}
+
+/// How many fences the thread has read.
+public func fence_mark() -> Int {
+    FENCES.load()
+}
+
+/// Wait until the thread has read a fence after `mark`, which makes every
+/// signal posted before the fence one the thread has taken: it is pending, or
+/// it ran its default action, or it was dropped. A process whose thread is not
+/// running has no fence to wait for.
+public func await_fence(mark: Int) {
+    guard let calls = sig_port() else {
+        return
+    }
+    while thread_alive() && FENCES.load() == mark {
+        calls.park()
+    }
+}

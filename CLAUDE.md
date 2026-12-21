@@ -239,13 +239,14 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # POSIX image), port/ (`posixport`, the core on the kernel:
                    # `_start`, which makes the process's stack from the spawn
                    # record, and the core's calls into the kernel, a transfer's
-                   # kept claim among them) and tests/
+                   # kept claim among them, and the signal thread's) and tests/
                    # (C programs of its cases: musl-smoke, binary128 with the
                    # vectors `tools/binary128_vectors.py` writes, start,
                    # hello, answers, files (the files through musl, run
                    # by `procd`), procs (processes through musl: spawn, wait,
                    # kill, the file actions and what a child inherits, which
-                   # spawns itself in its `child-` modes), nativeread (a
+                   # spawns itself in its `child-` modes, and in signals.c
+                   # the signals: `sig-` modes), nativeread (a
                    # native `read` in Saw, linked
                    # ahead of musl's archive, beside `fread` on one fd);
                    # layouts.c, the layout check's C;

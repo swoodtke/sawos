@@ -468,6 +468,12 @@ static void devices(void)
 	check(poll(pf, 1, 0) == 0 && pf[0].revents == 0, "poll of an empty pipe with no wait is 0");
 	check(poll(pf, 1, 50) == 0 && pf[0].revents == 0, "poll of an empty pipe times out");
 	check(poll(NULL, 0, 20) == 0, "poll of no descriptors waits and answers 0");
+	check(poll(NULL, 0, 0) == 0, "poll of no descriptors with no wait answers 0 at once");
+	pf[0].fd = -1;
+	pf[0].events = POLLIN;
+	pf[0].revents = 0;
+	check(poll(pf, 1, 0) == 0 && pf[0].revents == 0, "poll of one descriptor of -1 with no wait answers 0");
+	pf[0].fd = p[0];
 	check(write(p[1], "x", 1) == 1 && poll(pf, 1, 0) == 1 && pf[0].revents == POLLIN,
 	      "poll of a pipe with a byte and no wait is POLLIN");
 	pf[0].revents = 0;
@@ -565,6 +571,56 @@ static void bad(const char *what)
 	say("files: FAILED the process was not ended\n");
 }
 
+/* A poll of every fd with a timeout holds an attachment for each fd, beside
+ * the signal thread's two and the poll's own timer. The table is filled with
+ * dups of the ends of several pipes, the ends at the top, so that no server is
+ * asked to hold more polls than it will, and no fd reports an error. */
+static void every_fd(void)
+{
+	enum { PIPES = 7, ENDS = 2 * PIPES, TOP = 128 - ENDS };
+	struct pollfd all[128];
+	int ends[2];
+	int fd;
+	int n = 0;
+	int bad = 0;
+	int k;
+
+	for (k = 0; k < PIPES; k++) {
+		if (pipe(ends) != 0)
+			bad++;
+		if (fcntl(ends[0], F_DUPFD, TOP + 2 * k) != TOP + 2 * k)
+			bad++;
+		if (fcntl(ends[1], F_DUPFD, TOP + 2 * k + 1) != TOP + 2 * k + 1)
+			bad++;
+		close(ends[0]);
+		close(ends[1]);
+	}
+	check(bad == 0, "the ends of seven pipes at the top of the table");
+	for (fd = 0; fd < TOP; fd++) {
+		if (fd == 1)
+			continue;
+		close(fd);
+		if (dup2(TOP + (fd % ENDS), fd) != fd)
+			bad++;
+	}
+	check(bad == 0, "and dups of them below");
+	for (fd = 0; fd < 128; fd++) {
+		all[n].fd = fd;
+		/* A write end is asked what it can take. */
+		all[n].events = (((fd >= TOP ? fd - TOP : fd % ENDS) & 1) != 0) ? POLLOUT : POLLIN;
+		all[n].revents = 0;
+		n++;
+	}
+	check(poll(all, n, 20) >= 0, "a poll of every fd with a timeout");
+	bad = 0;
+	for (fd = 0; fd < 128; fd++)
+		if (fd != 1 && (all[fd].revents & (POLLERR | POLLNVAL)))
+			bad++;
+	check(bad == 0, "answers no fd with an error");
+	for (fd = 3; fd < 128; fd++)
+		close(fd);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1) {
@@ -579,6 +635,7 @@ int main(int argc, char **argv)
 	directories();
 	paths();
 	devices();
+	every_fd();
 	say(failures ? "files: FAILED\n" : "files: every check held\n");
 	return failures ? 1 : 55;
 }

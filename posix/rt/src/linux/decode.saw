@@ -20,6 +20,7 @@ import sosposix.core.ns.{Dir}
 import sosposix.core.ops.{exit, thread_id, random_fill}
 import sosposix.core.pipes.{make_pipe}
 import sosposix.core.procs.{kill, wait}
+import sosposix.core.sigops.{tkill}
 import sosposix.core.poll.{PollItem, poll}
 import sosposix.core.spawn.{exec}
 import sosposix.core.start.{AUX_BYTES}
@@ -35,17 +36,18 @@ import sosposix.linux.numbers.{AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RE
                                INT_BYTES, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
                                MAP_PRIVATE, MAP_SHARING_MASK, O_ACCMODE, O_APPEND, O_CLOEXEC,
                                O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_NOOPS, O_PATH, O_TRUNC,
-                               PIPE_FLAGS, POLLFD_BYTES, RUSAGE_BYTES, clock_of, dir_of, id_of, ioctl_shape,
+                               PIPE_FLAGS, POLLFD_BYTES, RUSAGE_BYTES, SLEEP_SEC_LIMIT, clock_of, dir_of, id_of, ioctl_shape,
                                mode_of, only, open_flags_of, owner_of, protection_of, resource_of,
                                status_flags_of, status_word, whence_of}
 import sosposix.linux.ret.{ret, ret_void, ret_errno}
+import sosposix.linux.signals.{clock_nanosleep, getitimer, rt_sigaction, rt_sigprocmask, setitimer}
 import sosposix.linux.spawn as _
 import sosposix.linux.syscall.{LinuxSyscall}
 
 /// The system calls the decoder has an arm for. The decoder's test calls each
 /// and holds every other number to `-ENOSYS`, so an arm that is added to the
 /// match and not to this list is red.
-public static ARMS: [LinuxSyscall; 82] = [LinuxSyscall.SetTidAddress,
+public static ARMS: [LinuxSyscall; 90] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Exit,
                                           LinuxSyscall.ExitGroup,
                                           LinuxSyscall.Write,
@@ -126,7 +128,15 @@ public static ARMS: [LinuxSyscall; 82] = [LinuxSyscall.SetTidAddress,
                                           LinuxSyscall.Statfs,
                                           LinuxSyscall.Wait4,
                                           LinuxSyscall.Kill,
-                                          LinuxSyscall.Execve]
+                                          LinuxSyscall.Execve,
+                                          LinuxSyscall.Gettid,
+                                          LinuxSyscall.Tkill,
+                                          LinuxSyscall.RtSigaction,
+                                          LinuxSyscall.RtSigprocmask,
+                                          LinuxSyscall.Setitimer,
+                                          LinuxSyscall.Getitimer,
+                                          LinuxSyscall.ClockNanosleep,
+                                          LinuxSyscall.Nanosleep]
 
 /// musl's one entry into the backend: a Linux system call by its number, with
 /// its six argument words. It converts the words, calls one core operation and
@@ -217,6 +227,14 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
         case Kill -> ret_void(kill(Int32.from(truncating: a) as Int,
                                    Int32.from(truncating: b) as Int)),
         case Execve -> execve(a, b, c),
+        case Gettid -> ret(thread_id()),
+        case Tkill -> ret_void(tkill(Int32.from(truncating: a) as Int, Int32.from(truncating: b) as Int)),
+        case RtSigaction -> rt_sigaction(a, b, c, d),
+        case RtSigprocmask -> rt_sigprocmask(a, b, c, d),
+        case Setitimer -> setitimer(a, b, c),
+        case Getitimer -> getitimer(a, b),
+        case ClockNanosleep -> clock_nanosleep(a, b, c, d),
+        case Nanosleep -> clock_nanosleep(0, 0, a, b),
         case Brk -> ret(program_break()),
         case Mmap -> mmap(b, c, d, e, f),
         case Munmap -> ret_void(unmap(UInt.from(truncating: a), UInt.from(truncating: b))),
@@ -425,7 +443,7 @@ func ppoll(fds_at: Int, count: Int, timeout_at: Int, mask_at: Int, _mask_size: I
             return ret_errno(Errno.EINVAL)
         }
         // A wait of centuries is no wait at all.
-        if when.sec < 100_000_000_000 {
+        if when.sec < SLEEP_SEC_LIMIT {
             timeout = Int.from(truncating: when.sec) * 1_000_000_000 + Int.from(truncating: when.nsec)
         }
     }

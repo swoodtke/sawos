@@ -1,0 +1,162 @@
+// `PipeInlet.call_wakeable` and `PipeReply.resolve_wakeable` (spec §2.1, §7)
+// on one thread. A wake sent to the thread itself latches, and the thread's
+// next wakeable park ends at once, so each end of the call is made by
+// construction and no clock decides any of them:
+//
+//   a  the ring is full and a wake is latched: the call parks for room and
+//      is woken before anything is staged, `Err(Woken)`, with the handles it
+//      carried still the caller's
+//   b  the ring has room and a wake is latched: the request is staged, the
+//      park for the reply is woken, and the caller holds the claim. The thread
+//      is the connection's server too, and takes the request. A resolve of the
+//      claim with a wake latched is woken once more and keeps the claim; the
+//      server replies, and the next resolve is answered
+//   c  the thread's table is full, so its call has no row for a claim and
+//      goes out plain, answered by a second thread that serves the
+//      connection (the one row it needs is freed first). One fallback is
+//      counted
+
+import sos.{PipeAreas, Process, PipeHandles, PipeInlet, PipeOutlet, PipeReply, Called,
+            SosStatus, PIPE_BODY_BYTES, sos_thread_id, sos_thread_wake}
+import sosmain
+
+extern "C" {
+    func sos_exec_send_fallbacks() -> Int
+}
+
+/// The server thread's stack, and what it serves.
+static STACK_WORDS: Int = 2048
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// What the server thread is given: the outlet to serve and the siblings of the
+/// inlet it frees a row from.
+struct Serving {
+    outlet: PipeOutlet,
+    spare: Vector<PipeInlet>,
+}
+
+extension Serving: NoCopy {}
+
+func top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// Latch a wake for the calling thread: its next wakeable park ends at once.
+func wake_self() unsafe {
+    let _ = sos_thread_wake(sos_thread_id())
+}
+
+func body_of(n: UInt8) -> [UInt8; PIPE_BODY_BYTES] {
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    body[0] = n
+    body
+}
+
+/// The server thread: frees one row of the process's table, takes one
+/// request and answers it with its first byte plus one.
+func serve(arg: UInt) unsafe sync -> UInt {
+    let serving = arg as UnsafePointer<Serving>
+    let _ = serving[0].spare.pop()
+    let (msg, request) = try serving[0].outlet.take() catch {
+        print("SOS wakecall: the server took nothing: {}", error)
+        return 1
+    }
+    let answer = body_of(msg.bytes[0] + 1)
+    let _ = (move request).reply(&answer, 1)
+    0
+}
+
+func main() -> Result<Void, SosStatus> {
+    borrow let proc = sosmain.context().process() {
+        try full_ring(&proc)
+        try with_room(&proc)
+        try at_quota(&proc)
+    }
+    print("SOS wakecall: done")
+    return
+}
+
+/// a: the ring is full, and a wake is latched.
+func full_ring(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let (inlet, outlet) = try proc.pipe_create()
+    let one = body_of(1)
+    while {
+        let claim = try inlet.post(body: &one, len: 1) catch {
+            break
+        }
+        let _ = move claim
+    }
+    wake_self()
+    var handles = PipeHandles.none()
+    let areas = PipeAreas.none()
+    let two = body_of(2)
+    match inlet.call_wakeable(&two, 1, &var handles, &areas) {
+        case Ok(_) -> print("SOS wakecall: a, a full ring and a wake: not woken"),
+        case Err(status) -> print("SOS wakecall: a, a full ring and a wake: {}", status),
+    }
+    let _ = move outlet
+    return
+}
+
+/// b: room, a wake, and a claim resolved with wakes.
+func with_room(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let (inlet, outlet) = try proc.pipe_create()
+    wake_self()
+    var handles = PipeHandles.none()
+    let areas = PipeAreas.none()
+    let seven = body_of(7)
+    let called = try inlet.call_wakeable(&seven, 1, &var handles, &areas)
+    match called {
+        case Answered(_) -> {
+            print("SOS wakecall: b, room and a wake: answered")
+            return
+        },
+        case Woken(claim) -> {
+            var held = move claim
+            print("SOS wakecall: b, room and a wake: staged, the claim is mine")
+            let (msg, request) = try outlet.take()
+            print("SOS wakecall: b, the server took {}", msg.bytes[0])
+            wake_self()
+            match held.resolve_wakeable() {
+                case Ok(_) -> print("SOS wakecall: b, resolved with a wake: answered"),
+                case Err(status) -> print("SOS wakecall: b, resolved with a wake: {}", status),
+            }
+            let answer = body_of(msg.bytes[0] + 1)
+            let _ = (move request).reply(&answer, 1)
+            let done = try held.resolve_wakeable()
+            print("SOS wakecall: b, resolved again: answered {}", done.bytes[0])
+        },
+    }
+    return
+}
+
+/// c: the table is full, and the call goes out plain.
+func at_quota(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let (inlet, outlet) = try proc.pipe_create()
+    var serving = Serving(outlet: move outlet, spare: Vector())
+    let thread = try proc.thread_create(run: serve, arg: ((&var serving) as UnsafePointer<Serving>) as UInt,
+                                        stack_top: top())
+    while {
+        let sibling = try inlet.mint() catch {
+            break
+        }
+        try serving.spare.push(move sibling) catch {
+            return SosStatus.NoResource
+        }
+    }
+    let before = sos_exec_send_fallbacks()
+    try thread.start()
+    wake_self()
+    var handles = PipeHandles.none()
+    let areas = PipeAreas.none()
+    let body = body_of(40)
+    let called = try inlet.call_wakeable(&body, 1, &var handles, &areas)
+    match called {
+        case Answered(msg) -> print("SOS wakecall: c, a full table: answered {}, fallbacks={}",
+                                    msg.bytes[0], sos_exec_send_fallbacks() - before),
+        case Woken(_) -> print("SOS wakecall: c, a full table: staged, the claim is mine"),
+    }
+    let _ = try thread.join()
+    return
+}
