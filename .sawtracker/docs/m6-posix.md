@@ -2066,6 +2066,32 @@ re-executes `/bin/toybox`, the same build. toysh's `$BASH`, which upstream
 reads from `/proc/self/exe`, falls back to `$_` as upstream does on a system
 without `/proc`.
 
+**Where toybox here differs from upstream.** The patch makes these changes:
+
+- A failed spawn is a status, not a dead child. `xspawn` returns minus the
+  status the child would have ended with (126, or 127 for a missing command
+  or a failed re-run), and `xwaitpid` of that negative pid hands it back as
+  the wait's answer; upstream's vfork child ended with `_exit` instead.
+- A subshell knows it is one by the `@PPID` marker in its environment, where
+  upstream's is `@PID,PPID`; the child no longer closes the script sources
+  it inherited and relies on their `FD_CLOEXEC`.
+- `find -exec ... {} +` keeps 4096 bytes of `ARG_MAX` back for the
+  command's own words, which it does not count, as `xargs` does; a batch
+  over `ARG_MAX` would be `E2BIG`.
+- Every child takes `SIGINT` by default (the table below).
+
+Upstream behaviour that a script here meets, unchanged:
+
+- toysh never sets `$!`, so `wait $!` does not work; `wait -n` waits for
+  the background job.
+- A `$( )`'s re-executed shell is not waited for by the substitution. The
+  sweep after the next foreground pipeline reaps it, and that sweep can
+  take a finished background job too, after which `wait -n` answers 127.
+- `<( )` names `/proc/self/fd/N`, which M6 does not have, so it fails with
+  `ENOENT`.
+- `[` is an applet; the image links `/bin/[` to `/bin/toybox`, as every
+  command is, since M6 has no symlinks.
+
 **`waitpid` and exit status.** `wait4` is a `Wait` call, held by `procd`
 until a matching child ends. `procd` turns the kernel's status word into
 Linux's, reading the child's `Process.Death` record (`DeathRecord`) for a
@@ -3190,7 +3216,7 @@ boot of their own run through the single-boot runner (Sections 6.7 and
 | `posix_core_procs` | `posix_core`'s shape over processes and wakes: spawns a child and waits for it through core operations; a blocked core `read` of a pipe interrupted by a `SIGUSR1` the child sends answers `EINTR` with the handler run once, and with `SA_RESTART` the same read resumes and answers the bytes the child writes after (Section 3.1); `posix_core_procs_mutant_woken` must fail |
 | `posix_split` | the runner check of Section 3.1 over `posix/rt/src/`, the glue's objects and musl's defined symbols, with its six mutant trees refused by file and name |
 | `posix_native_read` | the native `read` fixture beside musl's `fread` on one fd, its call counter at exactly the program's own `read` calls (Section 3.1); `_mutant_table`, `_mutant_noexport` and `_mutant_wholemusl` must fail |
-| `toybox_script` | `sh /etc/m6.sh`: the commands of the transcript below, non-interactive, output asserted line for line, plus the spawn patch's paths and the shell's features without fork: `( ... )` and `$( ... )` (the re-exec of `/bin/toybox`, with a variable set before it read inside); `sh -c 'exit 4' & wait $!; echo $?` printing 4; `{ echo a; echo b; } \| cat` (a compound command in a non-last segment, a subshell) printing `a` and `b`; a here-doc (`cat <<EOF`, kept by toysh in an unlinked `/tmp` file); a missing command (127); a script without `#!` run through `sh --`; a file without its execute bit run through `find -exec` (126); `xargs` running a command with `/dev/null` as its stdin, and splitting a long input into more than one command with none refused; process substitution (`cat <(echo x)`) failing with `ENOENT`, as M6 cuts it (Section 6.4) |
+| `toybox_script` | `sh /etc/m6.sh`: the commands of the transcript below, non-interactive, output asserted line for line, plus the spawn patch's paths and the shell's features without fork: `( ... )` and `$( ... )` (the re-exec of `/bin/toybox`, with a variable set before it read inside); `sh -c 'exit 4' & wait -n; echo $?` printing 4, before any `$( )`; `{ echo a; echo b; } \| cat` (a compound command in a non-last segment, a subshell) printing `a` and `b`; a here-doc (`cat <<EOF`, kept by toysh in an unlinked `/tmp` file); a missing command (127); a script without `#!` run through `sh --`; a file without its execute bit run through `find -exec` (126); `xargs` running a command with `/dev/null` as its stdin, and splitting a long input into more than one command with none refused; process substitution (`cat <(echo x)`) failing with `ENOENT`, as M6 cuts it (Section 6.4) |
 | `toybox_shell` | the interactive transcript below, typed as a dialogue |
 
 **The first transcript** (`toybox_shell`; lines the case types follow the
@@ -3235,7 +3261,8 @@ holds regardless, since a non-interactive toysh sets `SIGINT` to default
 itself at start-up. After `exit 3`, pid 1 has ended, `procd` ends with its
 status, and root's plan stops the machine; the case asserts the stop's
 status. `ls /bin` prints in columns because its output is a terminal
-(`TIOCGWINSZ` answers 80 columns); the exact layout is asserted.
+(`TIOCGWINSZ` answers 80 columns); the exact layout is asserted, and `[`
+is its first name.
 
 ### 6.7 Test strategy: four layers
 
