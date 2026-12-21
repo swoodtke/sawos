@@ -1651,8 +1651,9 @@ fewer than `PROCS_MAX` processes (its budget, below; `EAGAIN` otherwise):
    create asks of it (spec §2.7); an allocation reads zero (spec §2.5), so
    `procd` clears nothing it allocates.
 3. Set the child's quota rows (`procd`'s budget, below: a `Timer` row of
-   one among them, for the backend's interval timer, and an `Attachment`
-   row for its signal thread and a `poll` of every fd), narrow its
+   two among them, for the backend's interval timer and a timed `poll`'s
+   Timer, which can be live at once, and an `Attachment` row for its signal
+   thread and a `poll` of every fd with its Timer), narrow its
    ceilings, set its band map (Normal below every server's), record its
    group and session, create its `procproto` connection and its signal pipe
    (`PipeCreate` twice), give its System sibling with an ordinary child's
@@ -1935,12 +1936,12 @@ larger of its own use and the child's row (step 3 above):
 | `threads` | 4 | 2 | 4 |
 | `events` | 4 | none | 4 |
 | `waiters` | 4 | 1 | 4 |
-| `timers` | 1 | none | 1 |
+| `timers` | 2: the interval timer and a timed `poll`'s | none | 2 |
 | `memories` | 64 | a record per half-built spawn; for each process its destination, for its life, and its record, until its start-up releases it: `SPAWN_PENDING_MAX` + 2 x `PROCS_MAX` | 136 |
 | `mappings` | 32 | a record per half-built spawn, an image's header, the RTC's window, its runtime's | 16 (a `Mapping` row is not capped by the setter's) |
 | `handles` | 192 | the sum above, 1522 | 1600 |
 | `pipes` | 8 | none: the two connections it makes for a process are made through that process's handle and charged to it (spec §2.7) | 8 |
-| `attachments` | 2 + `FD_ROOM`: the signal thread's two and a `poll` of every fd | the sum above | 460 |
+| `attachments` | 3 + `FD_ROOM`: the signal thread's two, and a `poll` of every fd with its Timer | the sum above | 460 |
 
 `procd`'s declaration states each row, its terms in a comment. Its start-up
 reads its own rows (`QuotaGet` through its own Process handle) and stops,
@@ -2041,7 +2042,9 @@ actions, attributes, argv and envp, and calls `posix_spawn` (Section 6.4).
 
 **The toybox image for a subshell's re-exec is `/bin/toybox`.** toysh runs a
 subshell on no-MMU by re-executing its own program, upstream through
-`/proc/self/exe`, with its state sent down a pipe on fd 254. M6 names the
+`/proc/self/exe`, with its state sent down a pipe on fd 254. A process here
+has `FD_ROOM` fds, so the patch's `SUBSHELL_FD` is `FD_ROOM` - 1, 127, and
+upstream's 254 is not used (owner ruling, Dec 21). M6 names the
 image with a fixed path in the archive instead: the patch spawns
 `TOYBOX_SELF`, which the package defines as `/bin/toybox` (upstream's
 default stays `/proc/self/exe`). Three places could have served the name:
@@ -2250,8 +2253,8 @@ signal is blocked, and unblocks it, which ends the process killed by
 from the signal thread. It waits on one Waiter with two attachments: the
 signal pipe's outlet, and a Timer the core creates from the process's
 Clock at start-up, disarmed (`procd` gives each POSIX process a `Timer`
-quota row of one). Two sources on one Waiter is the kernel's own
-multi-source wait, so the second job needs no executor and no new mechanism.
+quota row of two: this one and a timed `poll`'s). Two sources on one Waiter
+is the kernel's own multi-source wait, so the second job needs no executor and no new mechanism.
 
 - **The pipe is looked at first** (finding 14). The Timer is attached first
   and the pipe last: `Waiter.Add` puts a new attachment at the head of the
@@ -2364,7 +2367,7 @@ want (Section 5).
 | uids and gids | all 0 |
 | `getrlimit` | the real numbers: fd table room, the main stack's length |
 | `sysinfo` | totals from the user pool's `Available` |
-| `poll`/`ppoll` | one `Poll` call per fd that is not ready at once, each claim attached to a backend Waiter, then one wait, with the timeout as the wait word; a zero timeout sends each `Poll` with a wait of 0 and waits for every answer, with no Timer, so it is exact whatever the host's speed (owner ruling, Dec 18) |
+| `poll`/`ppoll` | one `Poll` call per fd that is not ready at once, each claim attached to a backend Waiter, then one wait; a timeout above 0 arms a Timer attached to the same Waiter, and a negative one waits with no Timer; a zero timeout sends each `Poll` with a wait of 0 and waits for every answer, with no Timer, so it is exact whatever the host's speed (owner ruling, Dec 18) |
 | interval timers | `alarm`, `setitimer` and `getitimer` for `ITIMER_REAL`, on the signal thread's Timer (Section 3.8) |
 | `/proc` | none; toybox's self re-exec names `/bin/toybox` (Section 3.6) |
 
