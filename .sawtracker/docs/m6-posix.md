@@ -3451,6 +3451,11 @@ itself a seam test), the first program `procd` runs in a suite image, pid 1.
 Its tests are listed in an archive file the shard's image description
 names, `/etc/posixrun.list`: each a name, the program and its argv (for a
 toybox test, `sh` and the `.test` file).
+The list is text, one directive to a line, with blank lines and lines that
+start with `#` skipped: `shard NAME`, `guard SECONDS` (the hang guard of
+step 3) and `test NAME PROGRAM [ARG...]`. So the list holds everything the
+guest needs to know of its shard, and the host checks the same file (owner
+ruling, Dec 21).
 It reads one line from its stdin, the console, after printing its ready
 line: the names to run, or `*` for all of the shard. So rerunning one test
 types a different line into the same image and rebuilds nothing. For each
@@ -3510,7 +3515,12 @@ every line of a test's output:
 ```
 
 `RESULT` carries `exit=N` or `signal=NAME` from `waitpid`'s status, or
-`hung`. A test that reports parts of itself (toybox's `runtest.sh` prints
+`hung`, or `error=WHAT` when the runner itself could not run the test:
+`error=mkdir` (no working directory), `error=spawn:N` (`posix_spawn`'s
+error number) or `error=wait`. The host judges an `error=` as a failure
+(owner ruling, Dec 21).
+
+A test that reports parts of itself (toybox's `runtest.sh` prints
 `PASS: name` and `FAIL: name` per testcase) has those lines lifted by the
 runner into `SUB` lines under its name, which the expected-results file can
 name one by one. A libc-test test reports no parts: it is judged whole, by
@@ -3532,7 +3542,16 @@ way the case is red, with the tests after it reported as not run.
   say), and its entry says what the construction is; a test that is merely
   slow may never be expected `hung`, since the same test can hang on TCG
   and pass on `arm64-hvf`, and an outcome that flips with the host's speed
-  is no expectation;
+  is no expectation.
+  The file is an array of `[[test]]` entries, each a `name`, optionally a
+  `sub` (one testcase of the test), an `outcome` of `fail` with its `reason`
+  or `hung` with its `construction`. An entry that says `pass` is refused:
+  every entry is an exception that says why (owner ruling, Dec 21);
+- judges a test that reports testcases by them: `runtest.sh` exits 1 when any
+  testcase fails, so the test may end with a nonzero `exit=N` when it has a
+  failing testcase and every failing testcase is expected to fail. A
+  `signal=`, `hung` or `error=` is never explained by testcases (owner
+  ruling, Dec 21);
 - reports each failure by name, with its output lines;
 - takes a subset: `--case NAME --test T1,T2` boots the shard holding them
   and types their names, which is how one test is rerun.
