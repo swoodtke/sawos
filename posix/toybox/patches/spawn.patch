@@ -203,6 +203,15 @@ diff -ru a/lib/xwrap.c b/lib/xwrap.c
 diff -ru a/toys/pending/sh.c b/toys/pending/sh.c
 --- a/toys/pending/sh.c
 +++ b/toys/pending/sh.c
+@@ -427,7 +427,7 @@
+   long long SECONDS;
+   char *isexec, *wcpat, *argv0, *traps[NSIG+2];
+   unsigned options, jobcnt;
+-  int hfd, pid, bangpid, recursion;
++  int hfd, pid, bangpid, recursion, subexit; // subexit: last $( )'s status
+   struct double_list *nextsig;
+   jmp_buf forkchild;
+ 
 @@ -1408,19 +1408,21 @@
    *urd = 0;
  }
@@ -233,7 +242,17 @@ diff -ru a/toys/pending/sh.c b/toys/pending/sh.c
  }
  
  // TODO what happens when you background a function?
-@@ -1597,23 +1599,31 @@
+@@ -1553,6 +1555,9 @@
+   while (pop_block());
+   free(ff->blk);
+   free_function(ff->function);
++  // The command is over, or runs in a child with filehandles of its own: undo
++  // its redirects now, not when its process is reaped.
++  if (ff->pp) unredirect(&ff->pp->urd);
+   free_process(ff->pp);
+ 
+   // Unblock signal we just finished handling
+@@ -1597,23 +1602,31 @@
      struct sh_vars **vv;
  
      // open pipe to child
@@ -271,7 +290,58 @@ diff -ru a/toys/pending/sh.c b/toys/pending/sh.c
      // TODO: need ff->name and ff->source's lineno
      dprintf(pipes[1], "%lld %u %ld %u %u\n", TT.SECONDS,
        TT.options, get_lineno(0), TT.pid, TT.bangpid);
-@@ -3098,6 +3108,78 @@
+@@ -1634,7 +1647,8 @@
+ }
+ 
+ // Call subshell with either stdin/stdout redirected, return other end of pipe
+-static int pipe_subshell(char *s, int len, int out)
++// and save what run_subshell() returned in *pid.
++static int pipe_subshell(char *s, int len, int out, int *pid)
+ {
+   int pipes[2], *uu = 0, in = !out;
+ 
+@@ -1649,7 +1663,7 @@
+   save_redirect(&uu, pipes[in], in);
+   close(pipes[in]);
+   fcntl(pipes[!in], F_SETFD, FD_CLOEXEC);
+-  run_subshell(s, len);
++  *pid = run_subshell(s, len);
+   fcntl(pipes[!in], F_SETFD, 0);
+   unredirect(&uu);
+ 
+@@ -2200,6 +2214,8 @@
+         ii += kk-1;
+         push_arg(delete, ifs = xmprintf("%lld", ll));
+       } else {
++        int pid = -1;
++
+         // Run subshell and trim trailing newlines
+         s += (jj = 1+(cc == '$'));
+         ii += --kk;
+@@ -2225,10 +2241,12 @@
+ 
+ // TODO what does \ in `` mean? What is echo `printf %s \$x` supposed to do?
+         // This has to be async so pipe buffer doesn't fill up
+-        if (!ss) jj = pipe_subshell(s, kk, 0); // TODO $(true &&) syntax_err()
++        // TODO $(true &&) syntax_err()
++        if (!ss) jj = pipe_subshell(s, kk, 0, &pid);
+         if ((ifs = readfd(jj, 0, &pp)))
+           for (kk = strlen(ifs); kk && ifs[kk-1]=='\n'; ifs[--kk] = 0);
+         close(jj);
++        if (!ss) TT.subexit = xwaitpid(pid);
+       }
+     } else if (!str[ii]) new[oo++] = cc;
+     else if (cc=='\\') {
+@@ -2858,7 +2876,7 @@
+ 
+     // Handle <() >() redirectionss
+     if ((*s == '<' || *s == '>') && s[1] == '(') {
+-      int new = pipe_subshell(s+2, strlen(s+2)-1, *s == '>');
++      int pid, new = pipe_subshell(s+2, strlen(s+2)-1, *s == '>', &pid);
+ 
+       // Grab subshell data
+       if (new == -1) goto qfail;
+@@ -3098,6 +3116,78 @@
    return sl;
  }
  
@@ -350,7 +420,29 @@ diff -ru a/toys/pending/sh.c b/toys/pending/sh.c
  // Call binary, or run script via xexec("sh --")
  static void sh_exec(char **argv)
  {
-@@ -3296,8 +3378,10 @@
+@@ -3174,6 +3264,7 @@
+   // Create new function context after resolving variables (for shift)
+   (add_fcall()->pp = pp)->refcount = 2;
+   pp->raw = arg;
++  TT.subexit = 0;
+ 
+   // Count leading !
+   for (ii = 0; ii<arg->c && !strcmp(arg->v[ii], "!"); ii++);
+@@ -3237,8 +3328,11 @@
+ 
+   // If variable expansion or assignment errored, do nothing
+   if (pp->exit) goto done;
+-  // If nothing to do after assignments, blank $_
+-  else if (!pp->arg.c) TT.ff->_ = "";
++  // If nothing to do after assignments, blank $_ and exit as last $( ) did
++  else if (!pp->arg.c) {
++    TT.ff->_ = "";
++    pp->exit = TT.subexit;
++  }
+   // ((math))
+   else if (skiplen && *s=='(') {
+     long long ll;
+@@ -3296,8 +3390,10 @@
        if (ii==2) goto command;
  
      // Run command in new child process
@@ -363,7 +455,35 @@ diff -ru a/toys/pending/sh.c b/toys/pending/sh.c
    }
  
  done:
-@@ -3959,13 +4043,31 @@
+@@ -3930,6 +4026,8 @@
+   for (i = 0; i<TT.jobs.c; i++) {
+     struct sh_process *pp = (void *)TT.jobs.v[i];
+ 
++    // a block has no words, nor do assignments and redirects alone
++    if (!pp->arg.c) continue;
+     if (strstart(&s, *pp->arg.v)) return i;
+     if (*s != '?' || !s[1]) continue;
+     for (j = 0; j<pp->arg.c; j++) if (strstr(pp->arg.v[j], s+1)) return i;
+@@ -3947,11 +4045,13 @@
+ // TODO Terminated (Exited)
+   if (pp->exit<0) s = "Stop";
+   else if (pp->exit>126) s = "Kill";
+-  else if (pp->exit>0) s = "Done";
+-  for (i = len = len2 = 0;; i++) {
+-    len += snprintf(buf, len2, "[%d]%c  %-6s", pp->job, dash, s);
+-    for (j = 0; j<pp->raw->c; j++)
+-      len += snprintf(buf, len2, " %s"+!j, pp->raw->v[j]);
++  else if (pp->exit>0 || !pp->pid) s = "Done";
++  for (i = len2 = 0;; i++) {
++    len = snprintf(buf, len2, "[%d]%c  %-6s", pp->job, dash, s);
++    // a block runs in a subshell, and its text was not kept
++    if (!pp->raw) len += snprintf(buf+len, buf ? len2-len : 0, "( ... )");
++    else for (j = 0; j<pp->raw->c; j++)
++      len += snprintf(buf+len, buf ? len2-len : 0, " %s"+!j, pp->raw->v[j]);
+     if (!i) buf = xmalloc(len2 = len+1);
+     else break;
+   }
+@@ -3959,33 +4059,50 @@
    return buf;
  }
  
@@ -380,35 +500,52 @@ diff -ru a/toys/pending/sh.c b/toys/pending/sh.c
 +}
 +
  // Wait for pid to exit and remove from jobs table, returning process or 0.
++// With nohang a script's job stays in the table when it has ended, with no
++// process and its exit status, for wait to take. An interactive shell's is
++// returned, for the prompt to report.
  static struct sh_process *wait_job(int pid, int nohang)
  {
    struct sh_process *pp QUIET;
 -  int ii, status, minus, plus;
-+  int ii, status;
++  int ii, status, child, keep = nohang && !dashi();
  
    if (TT.jobs.c<1) return 0;
 +
 +  // A job with no process has ended, with the exit status it holds: a command
 +  // or subshell that did not start, or a builtin. No waitpid() returns it.
-+  if (pid<1) for (ii = 0; ii<TT.jobs.c; ii++)
++  if (pid<1 && !keep) for (ii = 0; ii<TT.jobs.c; ii++)
 +    if (!((struct sh_process *)TT.jobs.v[ii])->pid) return take_job(ii);
 +
    for (;;) {
      errno = 0;
-     if (1>(pid = waitpid(pid, &status, nohang ? WNOHANG : 0))) {
-@@ -3980,10 +4082,8 @@
-     if (pid<1) return 0;
-     if (!WIFSTOPPED(status) && !WIFCONTINUED(status)) break;
+-    if (1>(pid = waitpid(pid, &status, nohang ? WNOHANG : 0))) {
++    if (1>(child = waitpid(pid, &status, nohang ? WNOHANG : 0))) {
+       if (!nohang && errno==EINTR && !toys.signal) continue;
+       return 0;
+     }
+     for (ii = 0; ii<TT.jobs.c; ii++) {
+       pp = (void *)TT.jobs.v[ii];
+-      if (pp->pid == pid) break;
++      if (pp->pid == child) break;
+     }
+     if (ii == TT.jobs.c) continue;
+-    if (pid<1) return 0;
+-    if (!WIFSTOPPED(status) && !WIFCONTINUED(status)) break;
++    if (WIFSTOPPED(status) || WIFCONTINUED(status)) continue;
++    pp->exit = WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status)+128;
++    pp->pid = 0;
++    if (!keep) return take_job(ii);
    }
 -  plus = find_plus_minus(&minus);
 -  memmove(TT.jobs.v+ii, TT.jobs.v+ii+1, (TT.jobs.c--)-ii);
-+  pp = take_job(ii);
-   pp->exit = WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status)+128;
+-  pp->exit = WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status)+128;
 -  pp->dash = is_plus_minus(ii, plus, minus);
- 
-   return pp;
+-
+-  return pp;
  }
-@@ -4232,6 +4332,11 @@
+ 
+ // wait for every process in a pipeline to end
+@@ -4232,6 +4349,11 @@
  
            continue;
          }
@@ -420,7 +557,7 @@ diff -ru a/toys/pending/sh.c b/toys/pending/sh.c
          TT.ff->pl = TT.ff->pl->end;
          pop_block();
          dlist_add_nomalloc((void *)&pplist, (void *)pp);
-@@ -4525,18 +4630,18 @@
+@@ -4525,18 +4647,18 @@
    unsigned long ll;
    char *s = 0;
  
@@ -444,7 +581,7 @@ diff -ru a/toys/pending/sh.c b/toys/pending/sh.c
  
    // But first, we have to marshall context across the pipe into child
  
-@@ -5454,7 +5559,13 @@
+@@ -5454,7 +5576,13 @@
          error_msg("%s: bad pid/job", toys.optargs[ii]);
          continue;
        }

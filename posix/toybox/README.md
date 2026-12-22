@@ -12,7 +12,7 @@ tree to it.
   build's scripts and `kconfig/`, `lib/`, every command's source under
   `toys/`, toybox's own `tests/`, and the entry point, its headers and the
   licence. `upstream.sha256` has the SHA-256 of each file.
-- `patches/spawn.patch`: the one change this tree makes to toybox, held by
+- `patches/spawn.patch`: everything this tree changes in toybox, held by
   its digest and by the files it changes. toybox is built for no-MMU
   (`CONFIG_TOYBOX_FORCE_NOMMU`), where every child is a `vfork` and then code
   run in the child, and a process here has no `vfork` (nor `fork`). The patch
@@ -50,6 +50,27 @@ tree to it.
   default as it starts (`toy_exec_which` in `main.c`), so the rule shows only
   on a program that is not one: `posix/tests/sigprobe`, which `toybox_sigint`
   runs.
+
+  The patch also mends faults of upstream's toysh, with no-MMU or without, that
+  a script or a prompt meets:
+  - A block in the background (`( ... ) &`) is a job with no words, which
+    `jobs`, the prompt's report of an ended job and `wait NAME` read through a
+    null pointer. It is listed as `( ... )`, and a wait by name passes over it.
+    A listing is the whole line (upstream's `jobs` prints its last word alone),
+    and a job that has ended with status 0 says `Done`, not `Run`.
+  - A command's redirections are undone in the shell once the command has run
+    or its process is started (`end_fcall`). Upstream undoes them when the
+    process is reaped, so the shell's own output went to the file of a
+    background command until then, and stayed there for good after two such
+    jobs were reaped in the order they started; and `cmd > file | cat` waited
+    on itself for ever, the shell holding the pipe's write end.
+  - The shell of a `$( )` is waited for as it ends, and is no zombie. Its
+    status is `$?` after a command that is only assignments and redirections,
+    as POSIX has it; upstream's is 0.
+  - A script's background job that ends before the script waits for it stays in
+    the job table with its status until `wait` takes it. Upstream reaps it
+    after the next command and drops the status. A prompt reports it and lets
+    it go, as upstream does.
 - `patched/`: `upstream/` less `tests/`, with the patch applied. It is the tree
   the package compiles, and the tree toybox's scripts read. Never edit it:
   change the patch and run the import.

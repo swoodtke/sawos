@@ -4906,6 +4906,25 @@ TOYBOX_SCRIPT_OUT = (
     'm6: end\n'
 )
 
+# What `/etc/jobs.sh` prints on the terminal of `toybox_jobs`.
+TOYBOX_JOBS_OUT = (
+    'jobs: a background subshell is listed, running and ended\r\n'
+    '[1]+  Run   ( ... )\r\n'
+    'wait: nosuchjob: bad pid/job\r\n'
+    '[1]+  Done  ( ... )\r\n'
+    'jobs: the background subshell is 5\r\n'
+    "jobs: a background command's redirections are its own\r\n"
+    'jobs: on the terminal\r\n'
+    'jobs: past the wait, in the first file, in the second file\r\n'
+    'jobs: two, one\r\n'
+    'jobs: four, three\r\n'
+    'jobs: more substitutions than there are processes\r\n'
+    'jobs: the last says 64\r\n'
+    "jobs: a substitution's status is 6\r\n"
+    "jobs: a plain assignment's after it is 0\r\n"
+    'jobs: a job that ended during a substitution is 4\r\n'
+)
+
 TOYBOX_SHELL_OUT = (
     'SOS procd: first program /bin/sh: pid 1\n$ ls /bin\r\n'
     '[         cut      fgrep  md5sum    readlink  sha1sum  touch   wc\r\n'
@@ -26838,6 +26857,36 @@ TEST_CASES = [
         "expect_clean_exit": False,
         "expect_status": EXIT_ROOT_STOPPED,
     },
+    # The shell's jobs. A subshell in the background at the prompt: the shell
+    # reports the job when it has ended, and runs the next command. The loop
+    # ends once no job is listed as running, by which the report is out. Then
+    # `/etc/jobs.sh` (`posix/tests/jobs.sh`), by a shell that is not
+    # interactive.
+    {
+        "name": "toybox_jobs",
+        "arches": ["arm64"],
+        # As `toybox_script`'s: its boot makes about as many processes.
+        "timeout_s": 120,
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "toybox_shell_arm64.toml"},
+        "stdin_at_once": True,
+        "dialogue": [
+            {"after": "$ ", "type": "( echo sub ) &\n"},
+            {"after": "sub\r\n", "type": "while jobs | grep -q Run; do "
+                                         "sleep 0.1; done; echo on $((1+1))\n"},
+            {"after": "on 2\r\n",
+             "type": "sh /etc/jobs.sh; echo st $?; exit 3\n"},
+        ],
+        "expect_out": ["{banner}", "$ ( echo sub ) &\r\n", "sub\r\n",
+                       "[1]+  Done  ( ... )\r\n", "on 2\r\n",
+                       *TOYBOX_JOBS_OUT.splitlines(keepends=True),
+                       "st 7\r\n",
+                       "root: procd ended status=66304\n"],
+        "expect_groups": [[TOYBOX_JOBS_OUT]],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_ROOT_STOPPED,
+    },
     # A program the interactive shell spawns has `SIGINT` by default, though
     # the shell ignores it and a spawn keeps an ignored signal ignored.
     # `sigprobe` is no toybox command: toybox sets every signal to default
@@ -28139,11 +28188,10 @@ def _ns_mutants(cases):
                       "tick = true\n", "tick = false\n")]),
         # A background command or subshell that does not start is a job with
         # no process that has ended. The first two each leave one site's job
-        # with minus its status as its pid, which no wait takes: a command's
-        # is still listed, and a subshell's has no words to list, so `jobs`
-        # ends the shell with `SIGSEGV`. The third takes no job without a
-        # process, and the fourth moves the jobs after the one it takes by
-        # bytes and not by entries.
+        # with minus its status as its pid, which no wait takes, so `jobs`
+        # still lists it. The third takes no job without a process, and the
+        # fourth moves the jobs after the one it takes by bytes and not by
+        # entries.
         dict(by["toybox_script"], name="toybox_script_mutant_command_job",
              expect_red=True,
              red_by=["m6: the job is left"],
@@ -28151,7 +28199,7 @@ def _ns_mutants(cases):
                       "      pp->exit = -pp->pid;\n      pp->pid = 0;\n", "")]),
         dict(by["toybox_script"], name="toybox_script_mutant_subshell_job",
              expect_red=True,
-             red_by=["root: procd ended status=65547"],
+             red_by=["m6: the job is left"],
              mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
                       "          pp->exit = -pp->pid;\n"
                       "          pp->pid = 0;\n", "")]),
@@ -28167,6 +28215,57 @@ def _ns_mutants(cases):
              mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
                       "(--TT.jobs.c-ii)*sizeof(*TT.jobs.v)",
                       "--TT.jobs.c-ii")]),
+        # A job of a block has no words: `jobs` and a wait for a job by name
+        # each read through a null pointer without the check for it, and
+        # `SIGSEGV` ends the shell: the prompt's, whose report of the job
+        # lists it, and the script's (128 + 11). The first types no more than
+        # the line the shell ends in, so that what it says is how it ended.
+        dict(by["toybox_jobs"], name="toybox_jobs_mutant_block_listed",
+             dialogue=by["toybox_jobs"]["dialogue"][:2],
+             expect_red=True,
+             red_by=["root: procd ended status=65547"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "    if (!pp->raw) len +=", "    if (0) len +=")]),
+        dict(by["toybox_jobs"], name="toybox_jobs_mutant_block_named",
+             expect_red=True,
+             red_by=["st 139"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "    if (!pp->arg.c) continue;\n", "")]),
+        # A background command's redirections stay on the shell until its job
+        # is reaped, so the shell's next line goes to the command's file.
+        dict(by["toybox_jobs"], name="toybox_jobs_mutant_redirect",
+             expect_red=True,
+             red_by=["missing expected output 'jobs: on the terminal\\r\\n'"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "  if (ff->pp) unredirect(&ff->pp->urd);\n", "")]),
+        # A substitution's shell left a zombie fills `procd`'s table; its
+        # status not taken leaves `$?` 0, and one kept past its own command is
+        # the next plain assignment's; and a script's ended job dropped as
+        # the shell reaps it leaves `jobs` nothing to list (the line it misses
+        # is only the prompt's, before the script) and `wait` no status.
+        dict(by["toybox_jobs"], name="toybox_jobs_mutant_reap",
+             expect_red=True,
+             red_by=["missing expected output 'jobs: the last says 64\\r\\n'"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "        if (!ss) TT.subexit = xwaitpid(pid);\n", "")]),
+        dict(by["toybox_jobs"], name="toybox_jobs_mutant_subst_status",
+             expect_red=True,
+             red_by=["missing expected output "
+                     "\"jobs: a substitution's status is 6\\r\\n\""],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "    pp->exit = TT.subexit;\n", "")]),
+        dict(by["toybox_jobs"], name="toybox_jobs_mutant_subst_kept",
+             expect_red=True,
+             red_by=["missing expected output "
+                     "\"jobs: a plain assignment's after it is 0\\r\\n\""],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "  TT.subexit = 0;\n", "")]),
+        dict(by["toybox_jobs"], name="toybox_jobs_mutant_job_status",
+             expect_red=True,
+             red_by=["out of order expected output "
+                     "'[1]+  Done  ( ... )\\r\\n'"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      ", keep = nohang && !dashi();\n", ", keep = 0;\n")]),
         dict(by["toybox_script"], name="toybox_script_mutant_subshell",
              expect_red=True,
              red_by=["missing expected output 'm6: subshell sees outer\\n'"],

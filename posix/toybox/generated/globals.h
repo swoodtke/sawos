@@ -37,7 +37,7 @@ struct sh_data {
   long long SECONDS;
   char *isexec, *wcpat, *argv0, *traps[NSIG+2];
   unsigned options, jobcnt;
-  int hfd, pid, bangpid, recursion;
+  int hfd, pid, bangpid, recursion, subexit; // subexit: last $( )'s status
   struct double_list *nextsig;
   jmp_buf forkchild;
 

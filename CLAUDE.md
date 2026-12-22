@@ -228,12 +228,14 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # share; VENDOR.toml and upstream.sha256 are its pin),
                    # toybox/ (toybox 0.8.15, the program of the M6 image:
                    # upstream/ byte for byte, patches/spawn.patch that
-                   # replaces its vfork sites with `posix_spawn`, patched/
-                   # the tree it compiles, `miniconfig` and the headers
+                   # replaces its vfork sites with `posix_spawn` and mends
+                   # toysh's background jobs, patched/ the tree it
+                   # compiles, `miniconfig` and the headers
                    # toybox's scripts make of it in generated/;
                    # VENDOR.toml and upstream.sha256 are its pin, its README
                    # says how it is taken; tests/m6.sh is the script
-                   # `toybox_script` runs in it),
+                   # `toybox_script` runs in it, and tests/jobs.sh the one
+                   # `toybox_jobs` runs),
                    # rt/ (`sosposix`, the backend, hosted with no `sos`
                    # dependency: core/ (the process's POSIX state, the
                    # start-up that builds it from a spawn record, `finish`,
