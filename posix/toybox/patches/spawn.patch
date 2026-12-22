@@ -1,0 +1,533 @@
+diff -ru a/lib/lib.h b/lib/lib.h
+--- a/lib/lib.h
++++ b/lib/lib.h
+@@ -123,7 +123,10 @@
+ void xputc(char c);
+ void xvdaemon(void);
+ void xexec(char **argv);
+-pid_t xpopen_setup(char **argv, int *pipes, void (*callback)(char **argv));
++pid_t xspawn(char **argv, posix_spawn_file_actions_t *fa,
++  posix_spawnattr_t *attr, char **envp);
++pid_t xpopen_setup(char **argv, int *pipes,
++  pid_t (*spawn)(char **argv, posix_spawn_file_actions_t *fa));
+ pid_t xpopen_both(char **argv, int *pipes);
+ int xwaitpid(pid_t pid);
+ int xpclose_both(pid_t pid, int *pipes);
+diff -ru a/lib/xwrap.c b/lib/xwrap.c
+--- a/lib/xwrap.c
++++ b/lib/xwrap.c
+@@ -237,83 +237,115 @@
+   xexit();
+ }
+ 
++// The path this program is installed at, which a build for a system whose
++// processes cannot name themselves gives as -DTOYBOX_SELF.
++#ifndef TOYBOX_SELF
++#define TOYBOX_SELF "/proc/self/exe"
++#endif
++
++// Spawn argv[] as xexec() would run it, with no child to run any code in:
++// the file actions and attributes are the whole of what the child does first.
++// argv: command to spawn, searched for in $PATH. If null, run this program
++//       again at TOYBOX_SELF with the high bit of its first letter set, as the
++//       vfork code did with /proc/self/exe.
++// fa, attr, envp: as posix_spawn()'s, attr and envp may be 0 (the environment)
++// return: pid of the child, or on failure after saying why (as xexec() does)
++//         minus the exit status xexec() would have ended with: 126, or 127
++//         for a missing command or a failed re-run of this program.
++pid_t xspawn(char **argv, posix_spawn_file_actions_t *fa,
++  posix_spawnattr_t *attr, char **envp)
++{
++  char **av = argv, *name = argv ? *argv : TOYBOX_SELF;
++  int err, status, ii;
++  pid_t pid;
++
++  if (!envp) envp = environ;
++  if (argv) err = posix_spawnp(&pid, *argv, fa, attr, argv, envp);
++  else {
++    int ac;
++
++    for (ac = 0; toys.argv[ac]; ac++);
++    memcpy(av = xmalloc((ac+1)*sizeof(char *)), toys.argv,
++      (ac+1)*sizeof(char *));
++    *av = xstrdup(*av);
++    **av |= 0x80;
++    err = posix_spawn(&pid, TOYBOX_SELF, fa, attr, av, envp);
++    free(*av);
++    free(av);
++  }
++  if (!err) return pid;
++
++  status = argv ? 126+(err == ENOENT) : 127;
++  // Said as the child would have, which could not change this process's status
++  errno = err;
++  ii = toys.exitval;
++  perror_msg("exec %s", name);
++  toys.exitval = ii;
++
++  return -status;
++}
++
+ // Spawn child process, capturing stdin/stdout.
+-// argv[]: command to exec. If null, child re-runs original program with
+-//         toys.stacktop zeroed.
++// argv[]: command to run. If null, child re-runs original program (xspawn).
+ // pipes[2]: Filehandle to move to stdin/stdout of new process.
+ //           If -1, replace with pipe handle connected to stdin/stdout.
+ //           NULL treated as {0, 1}, I.E. leave stdin/stdout as is
+-// return: pid of child process
+-pid_t xpopen_setup(char **argv, int *pipes, void (*callback)(char **argv))
++// spawn(argv, fa): starts the child, with the redirections as file actions
++//           of fa, and returns what xspawn() does. NULL calls xspawn().
++// return: pid of child, or minus the exit status of one that did not start
++pid_t xpopen_setup(char **argv, int *pipes,
++  pid_t (*spawn)(char **argv, posix_spawn_file_actions_t *fa))
+ {
+-  int cestnepasun[4], pid;
++  posix_spawn_file_actions_t fa;
++  int cestnepasun[4], in = 0, out = 1, extra = -1, ii;
++  pid_t pid;
+ 
+   // Make the pipes?
+   memset(cestnepasun, 0, sizeof(cestnepasun));
+-  if (pipes) for (pid = 0; pid < 2; pid++)
+-    if (pipes[pid]==-1 && pipe(cestnepasun+(2*pid))) perror_exit("pipe");
++  if (pipes) for (ii = 0; ii < 2; ii++)
++    if (pipes[ii]==-1 && pipe(cestnepasun+(2*ii))) perror_exit("pipe");
+ 
+-  if (!(pid = CFG_TOYBOX_FORK ? xfork() : XVFORK())) {
+-    // Child process: Dance of the stdin/stdout redirection.
+-    // cestnepasun[1]->cestnepasun[0] and cestnepasun[3]->cestnepasun[2]
+-    if (pipes) {
+-      // if we had no stdin/out, pipe handles could overlap, so test for it
+-      // and free up potentially overlapping pipe handles before reuse
++  // The child's dance of the stdin/stdout redirection as file actions,
++  // cestnepasun[1]->cestnepasun[0] and cestnepasun[3]->cestnepasun[2]
++  posix_spawn_file_actions_init(&fa);
++  if (pipes) {
++    in = pipes[0];
++    out = pipes[1];
+ 
+-      // in child, close read end of output pipe, use write end as new stdout
+-      if (cestnepasun[2]) {
+-        close(cestnepasun[2]);
+-        pipes[1] = cestnepasun[3];
+-      }
++    // if we had no stdin/out, pipe handles could overlap, so test for it
++    // and free up potentially overlapping pipe handles before reuse
+ 
+-      // in child, close write end of input pipe, use read end as new stdin
+-      if (cestnepasun[1]) {
+-        close(cestnepasun[1]);
+-        pipes[0] = cestnepasun[0];
+-      }
++    // in child, close read end of output pipe, use write end as new stdout
++    if (cestnepasun[2]) {
++      posix_spawn_file_actions_addclose(&fa, cestnepasun[2]);
++      out = cestnepasun[3];
++    }
+ 
+-      // If swapping stdin/stdout, dup a filehandle that gets closed before use
+-      if (!pipes[1]) pipes[1] = dup(0);
++    // in child, close write end of input pipe, use read end as new stdin
++    if (cestnepasun[1]) {
++      posix_spawn_file_actions_addclose(&fa, cestnepasun[1]);
++      in = cestnepasun[0];
++    }
+ 
+-      // Are we redirecting stdin?
+-      if (pipes[0]) {
+-        dup2(pipes[0], 0);
+-        close(pipes[0]);
+-      }
++    // If swapping stdin/stdout, dup a filehandle that gets closed before use
++    if (!out) extra = out = dup(0);
+ 
+-      // Are we redirecting stdout?
+-      if (pipes[1] != 1) {
+-        dup2(pipes[1], 1);
+-        close(pipes[1]);
+-      }
++    // Are we redirecting stdin?
++    if (in) {
++      posix_spawn_file_actions_adddup2(&fa, in, 0);
++      posix_spawn_file_actions_addclose(&fa, in);
+     }
+-    if (callback) callback(argv);
+-    if (argv) xexec(argv);
+ 
+-    // In fork() case, force recursion because we know it's us.
+-    if (CFG_TOYBOX_FORK) {
+-      toy_init(toys.which, toys.argv);
+-      toys.stacktop = 0;
+-      toys.which->toy_main();
+-      xexit();
+-    // In vfork() case, exec /proc/self/exe with high bit of first letter set
+-    // to tell main() we reentered.
+-    } else {
+-      char *s = "/proc/self/exe";
+-
+-      // We did a nommu-friendly vfork but must exec to continue.
+-      // setting high bit of argv[0][0] to let new process know
+-      **toys.argv |= 0x80;
+-      execv(s, toys.argv);
+-      if ((s = getenv("_"))) execv(s, toys.argv);
+-      perror_msg_raw(s);
+-
+-      _exit(127);
++    // Are we redirecting stdout?
++    if (out != 1) {
++      posix_spawn_file_actions_adddup2(&fa, out, 1);
++      posix_spawn_file_actions_addclose(&fa, out);
+     }
+   }
+ 
+-  // Parent process: vfork had a shared environment, clean up.
+-  if (!CFG_TOYBOX_FORK) **toys.argv &= 0x7f;
++  pid = spawn ? spawn(argv, &fa) : xspawn(argv, &fa, 0, 0);
++  posix_spawn_file_actions_destroy(&fa);
++  if (extra != -1) close(extra);
+ 
+   if (pipes) {
+     if (cestnepasun[1]) {
+@@ -339,6 +371,9 @@
+ int xwaitpid(pid_t pid)
+ {
+   int status = 127<<8;
++
++  // A child that did not start: xpopen_setup() returned its exit status
++  if (pid < 0) return -pid;
+ 
+   while (-1 == waitpid(pid, &status, 0) && errno == EINTR) errno = 0;
+ 
+diff -ru a/toys/pending/sh.c b/toys/pending/sh.c
+--- a/toys/pending/sh.c
++++ b/toys/pending/sh.c
+@@ -1408,19 +1408,21 @@
+   *urd = 0;
+ }
+ 
++// The fd a subshell's state comes through. A process here has room for 128
++// fds, so this is the last of those and not 254.
++#define SUBSHELL_FD 127
++
+ // TODO: waitpid(WNOHANG) to clean up zombies and catch background& ending
+-static void subshell_callback(char **argv)
++// The child is not left the filehandles of scripts being read: they are open
++// with FD_CLOEXEC, or have no filehandle.
++static pid_t subshell_spawn(char **argv, posix_spawn_file_actions_t *fa)
+ {
+-  struct sh_fcall *ff;
+-
+-  // Don't leave open filehandles to scripts in children
+-  for (ff = TT.ff; ff!=TT.ff->prev; ff = ff->next)
+-    if (ff->source) fclose(ff->source);
+-
+   // This depends on environ having been replaced by caller
+-  environ[1] = xmprintf("@%d,%d", getpid(), getppid());
++  environ[1] = xmprintf("@%d", getpid());
+   environ[2] = xmprintf("$=%d", TT.pid);
+ // TODO: test $$ in (nommu)
++
++  return xspawn(0, fa, 0, environ);
+ }
+ 
+ // TODO what happens when you background a function?
+@@ -1597,23 +1599,31 @@
+     struct sh_vars **vv;
+ 
+     // open pipe to child
+-    if (pipe(pipes) || 254 != dup2(pipes[0], 254)) return 1;
++    if (pipe(pipes) || SUBSHELL_FD != dup2(pipes[0], SUBSHELL_FD)) return -127;
+     close(pipes[0]);
+     fcntl(pipes[1], F_SETFD, FD_CLOEXEC);
+ 
+-    // vfork child with clean environment
++    // spawn child with clean environment
+     environ = xzalloc(4*sizeof(char *));
+     *environ = getvar("PATH") ? : "PATH=";
+-    pid = xpopen_setup(0, 0, subshell_callback);
+-// TODO what if pid -1? Handle process exhaustion.
+-    // free entries added to end of environment by callback (shared heap)
++    pid = xpopen_setup(0, 0, subshell_spawn);
++    // free entries added to end of environment by callback
+     free(environ[1]);
+     free(environ[2]);
+     free(environ);
+     environ = oldenv;
+ 
++    // No child to marshall context to: pid is minus its exit status.
++    if (pid<0) {
++      close(SUBSHELL_FD);
++      close(pipes[1]);
++      if (!str) free(ss);
++
++      return pid;
++    }
++
+     // marshall context to child
+-    close(254);
++    close(SUBSHELL_FD);
+     // TODO: need ff->name and ff->source's lineno
+     dprintf(pipes[1], "%lld %u %ld %u %u\n", TT.SECONDS,
+       TT.options, get_lineno(0), TT.pid, TT.bangpid);
+@@ -3098,6 +3108,78 @@
+   return sl;
+ }
+ 
++// Spawn binary, or script via xspawn("sh --"), with the file actions fa. This
++// does in the parent what sh_exec() does in a child, but for running a
++// builtin, which a child could not either (toys.stacktop was 0 there).
++// Returns the pid, or minus the exit status of a command that did not start.
++static pid_t sh_spawn(char **argv, posix_spawn_file_actions_t *fa)
++{
++  char *ss = *argv, **sss = 0, **oldenv = environ, **argv2, *pp;
++  struct string_list *sl = 0;
++  pid_t pid = -127;
++  int ok = 0;
++
++  errno = ENOENT;
++  if (strchr(ss, '/')) {
++    if (access(ss, X_OK)) ss = 0;
++  } else
++    for (sl = find_in_shpath(ss); sl || (ss = 0); free(llist_pop(&sl)))
++      if (!access(ss = sl->str, X_OK)) break;
++
++  if (ss) {
++    struct sh_vars **vv = visible_vars(1);
++    posix_spawnattr_t attr;
++    struct sh_arg aa;
++    unsigned argc;
++    sigset_t set;
++    int err;
++
++    // convert vars in-place and use original sh_arg alloc to add one more
++    aa.v = environ = (void *)vv;
++    for (aa.c = 0; vv[aa.c]; aa.c++) {
++      if (*(pp = vv[aa.c]->str)=='_' && pp[1]=='=') sss = aa.v+aa.c;
++      vv[aa.c] = (void *)pp;
++    }
++    if (!sss) {
++      arg_add(&aa, 0);
++      sss = aa.v+aa.c-1;
++    }
++    *sss = xmprintf("_=%s", ss);
++
++    // Every child takes SIGINT by default, not as an interactive shell has it
++    posix_spawnattr_init(&attr);
++    sigemptyset(&set);
++    sigaddset(&set, SIGINT);
++    posix_spawnattr_setsigdefault(&attr, &set);
++    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
++
++    // Spawn binary, or call shell script without #! via xspawn("sh --")
++    err = posix_spawn(&pid, ss, fa, &attr, argv, environ);
++    if (err == ENOEXEC) {
++      for (argc = 0; argv[argc]; argc++);
++      argv2 = xmalloc((argc+3)*sizeof(char *));
++      memcpy(argv2+3, argv+1, argc*sizeof(char *));
++      argv2[0] = "sh";
++      argv2[1] = "--";
++      argv2[2] = ss;
++      pid = xspawn(argv2, fa, &attr, environ);
++      free(argv2);
++      err = 0;
++      ok = 1;
++    }
++    posix_spawnattr_destroy(&attr);
++    environ = oldenv;
++    free(*sss);
++    free(aa.v);
++    if (!err) ok = 1;
++    else errno = err;
++  }
++  if (!ok) sherror_msg("%s", *argv);
++  llist_traverse(sl, free);
++
++  return pid;
++}
++
+ // Call binary, or run script via xexec("sh --")
+ static void sh_exec(char **argv)
+ {
+@@ -3296,8 +3378,10 @@
+       if (ii==2) goto command;
+ 
+     // Run command in new child process
+-    } else if (-1==(pp->pid = xpopen_setup(pp->arg.v, 0, sh_exec)))
+-        perror_msg("%s: vfork", *pp->arg.v);
++    } else if ((pp->pid = xpopen_setup(pp->arg.v, 0, sh_spawn))<0) {
++      pp->exit = -pp->pid;
++      pp->pid = 0;
++    }
+   }
+ 
+ done:
+@@ -3959,13 +4043,31 @@
+   return buf;
+ }
+ 
++// Remove job ii from jobs table, returning its process.
++static struct sh_process *take_job(int ii)
++{
++  struct sh_process *pp = (void *)TT.jobs.v[ii];
++  int minus, plus = find_plus_minus(&minus);
++
++  memmove(TT.jobs.v+ii, TT.jobs.v+ii+1, (--TT.jobs.c-ii)*sizeof(*TT.jobs.v));
++  pp->dash = is_plus_minus(ii, plus, minus);
++
++  return pp;
++}
++
+ // Wait for pid to exit and remove from jobs table, returning process or 0.
+ static struct sh_process *wait_job(int pid, int nohang)
+ {
+   struct sh_process *pp QUIET;
+-  int ii, status, minus, plus;
++  int ii, status;
+ 
+   if (TT.jobs.c<1) return 0;
++
++  // A job with no process has ended, with the exit status it holds: a command
++  // or subshell that did not start, or a builtin. No waitpid() returns it.
++  if (pid<1) for (ii = 0; ii<TT.jobs.c; ii++)
++    if (!((struct sh_process *)TT.jobs.v[ii])->pid) return take_job(ii);
++
+   for (;;) {
+     errno = 0;
+     if (1>(pid = waitpid(pid, &status, nohang ? WNOHANG : 0))) {
+@@ -3980,10 +4082,8 @@
+     if (pid<1) return 0;
+     if (!WIFSTOPPED(status) && !WIFCONTINUED(status)) break;
+   }
+-  plus = find_plus_minus(&minus);
+-  memmove(TT.jobs.v+ii, TT.jobs.v+ii+1, (TT.jobs.c--)-ii);
++  pp = take_job(ii);
+   pp->exit = WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status)+128;
+-  pp->dash = is_plus_minus(ii, plus, minus);
+ 
+   return pp;
+ }
+@@ -4232,6 +4332,11 @@
+ 
+           continue;
+         }
++        // A subshell that did not start has ended: it has no process
++        if (pp->pid<0) {
++          pp->exit = -pp->pid;
++          pp->pid = 0;
++        }
+         TT.ff->pl = TT.ff->pl->end;
+         pop_block();
+         dlist_add_nomalloc((void *)&pplist, (void *)pp);
+@@ -4525,18 +4630,18 @@
+   unsigned long ll;
+   char *s = 0;
+ 
+-  // Sanity check
+-  if (!fstat(254, &st) && S_ISFIFO(st.st_mode)) {
++  // Sanity check: the environment names the shell that spawned this one
++  if (!fstat(SUBSHELL_FD, &st) && S_ISFIFO(st.st_mode)) {
+     for (ii = len = 0; (s = environ[ii]); ii++) {
+       if (*s!='@') continue;
+-      sscanf(s, "@%u,%u%n", &pid, &ppid, &len);
++      sscanf(s, "@%u%n", &ppid, &len);
+       break;
+     }
+   }
+-  if (!s || s[len] || pid!=getpid() || ppid!=getppid()) error_exit(0);
++  if (!s || s[len] || ppid!=getppid()) error_exit(0);
+ 
+   // NOMMU subshell commands come from pipe from parent
+-  TT.ff->source = fdopen(254, "r");
++  TT.ff->source = fdopen(SUBSHELL_FD, "r");
+ 
+   // But first, we have to marshall context across the pipe into child
+ 
+@@ -5454,7 +5559,13 @@
+         error_msg("%s: bad pid/job", toys.optargs[ii]);
+         continue;
+       }
+-      ll = ((struct sh_process *)TT.jobs.v[jj])->pid;
++      // A job with no process has ended, with the exit status it holds
++      if (!(ll = ((struct sh_process *)TT.jobs.v[jj])->pid)) {
++        pp = take_job(jj);
++        toys.exitval = pp->exit;
++        free_process(pp);
++        continue;
++      }
+     }
+     if (!(pp = wait_job(ll, 0))) {
+       if (toys.signal) toys.exitval = 128+toys.signal;
+diff -ru a/toys/posix/find.c b/toys/posix/find.c
+--- a/toys/posix/find.c
++++ b/toys/posix/find.c
+@@ -700,7 +700,9 @@
+   char **ss = (char *[]){"."};
+ 
+   TT.topdir = -1;
+-  TT.max_bytes = sysconf(_SC_ARG_MAX) - environ_bytes();
++  // Keep room, as xargs does, for the words of the command that are not
++  // counted: its name and the arguments around the names that -exec adds.
++  TT.max_bytes = sysconf(_SC_ARG_MAX) - environ_bytes() - 4096;
+ 
+   // Distinguish paths from filters
+   for (len = 0; toys.optargs[len]; len++)
+diff -ru a/toys/posix/xargs.c b/toys/posix/xargs.c
+--- a/toys/posix/xargs.c
++++ b/toys/posix/xargs.c
+@@ -128,7 +128,8 @@
+ void xargs_main(void)
+ {
+   struct double_list *dlist = 0, *dtemp;
+-  int entries, bytes, slot, done = 0;
++  int entries, bytes, slot, done = 0, st;
++  posix_spawn_file_actions_t fa;
+   char *data = 0, **out = 0;
+   pid_t pid = 0;
+   FILE *args_fp = TT.a ? xfopen(TT.a, "re") : stdin;
+@@ -219,16 +220,26 @@
+       } else fprintf(stderr, "\n");
+     }
+ 
+-    TT.np++;
+     for (slot = 0; slot < TT.P && TT.pids[slot]; ++slot);
+ 
+-    if (!(pid = XVFORK())) {
+-      if (!TT.a) close(0);
+-      if (TT.process_slot_var)
+-        xsetenv(xmprintf("%s=%d", TT.process_slot_var, slot), 0);
+-      xopen_stdio(FLAG(o) ? "/dev/tty" : "/dev/null", O_RDONLY|O_CLOEXEC);
+-      xexec(out);
++    // The child's stdin is /dev/null (or /dev/tty for -o), unless -a read the
++    // arguments from a file and left stdin alone.
++    posix_spawn_file_actions_init(&fa);
++    if (!TT.a) posix_spawn_file_actions_addopen(&fa, 0,
++      FLAG(o) ? "/dev/tty" : "/dev/null", O_RDONLY, 0);
++    if (TT.process_slot_var)
++      xsetenv(xmprintf("%s=%d", TT.process_slot_var, slot), 0);
++    pid = xspawn(out, &fa, 0, 0);
++    posix_spawn_file_actions_destroy(&fa);
++    if (pid<0) {
++      // Record what waitchild() would have for a child that failed to exec,
++      // which is not running.
++      st = -pid;
++      if ((st|1)==127) toys.exitval = st;
++      else if (st) toys.exitval = 123;
++      continue;
+     }
++    TT.np++;
+     if (TT.pids) TT.pids[slot] = pid;
+   }
+   while (TT.np) waitchild(0);
+diff -ru a/toys.h b/toys.h
+--- a/toys.h
++++ b/toys.h
+@@ -23,6 +23,7 @@
+ #include <sched.h>
+ #include <setjmp.h>
+ #include <signal.h>
++#include <spawn.h>
+ #include <stdarg.h>
+ #include <stddef.h>
+ #include <stdint.h>

@@ -224,6 +224,14 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # flags in FPSR, builtins/ the patched tree it compiles,
                    # overlay/ the rounding and flag raising the patches
                    # share; VENDOR.toml and upstream.sha256 are its pin),
+                   # toybox/ (toybox 0.8.15, the program of the M6 image:
+                   # upstream/ byte for byte, patches/spawn.patch that
+                   # replaces its vfork sites with `posix_spawn`, patched/
+                   # the tree it compiles, `miniconfig` and the headers
+                   # toybox's scripts make of it in generated/;
+                   # VENDOR.toml and upstream.sha256 are its pin, its README
+                   # says how it is taken; tests/m6.sh is the script
+                   # `toybox_script` runs in it),
                    # rt/ (`sosposix`, the backend, hosted with no `sos`
                    # dependency: core/ (the process's POSIX state, the
                    # start-up that builds it from a spawn record, `finish`,
@@ -306,7 +314,10 @@ tools/vendor/      # the re-import tool for vendored C, a hosted Saw package:
                    # vendored tree to the pin and writes what is generated
                    # from it; `vendor compilerrt pin|import|check` does so
                    # for compiler-rt and applies its patches with the host's
-                   # `patch`, no fuzz; hosted tests in tests/
+                   # `patch`, no fuzz; `vendor toybox pin|import|check` does
+                   # so for toybox, whose one patch it holds by its digest and
+                   # the files it changes, and whose headers it makes by
+                   # toybox's own scripts; hosted tests in tests/
 tools/netpeer/     # the network peer a `net` case boots beside QEMU: a hosted
                    # Saw package that answers the guest's frames over a
                    # loopback stream (ARP, ICMP echo, the scripts of
@@ -460,7 +471,8 @@ edits that make the case a mutant, which also sets `expect_red` and `red_by`
 (text the judge's reason must hold). A row is `(file, old, new)` or
 `(module, file, old, new)` for the kernel (`kcore` or `hal`, compiled again
 from a changed copy), or `("package", "PATH", "file", old, new)` for a
-package of the tree, `PATH` its directory under the tree and `file` one in it.
+package of the tree, `PATH` its directory under the tree and `file` one in it,
+or for an image description (`PATH` is then `tests/images`).
 A case with package rows is built against a copy of the whole tree made under
 `.build/pkg-mutants/NAME/`, so every process that reaches the package by a
 `path` dependency builds the changed copy, for a described image (`image_file`)
@@ -477,6 +489,11 @@ edited must be refused by name. `_check_vendored_compilerrt` does the same
 for compiler-rt (`vendor compilerrt check`: upstream/ to its digests, builtins/
 to what the patches make, with an edited upstream file, an edited patched file
 and a patch whose context is not the file's each refused by name),
+`_check_vendored_toybox` for toybox (`vendor toybox check`: upstream/ to its
+digests, the patch to its digest and the files it changes, patched/ to what the
+patch makes and generated/ to what toybox's scripts make on the host, with an
+edited upstream file, patched file and header and a hunk that does not fit
+each refused by name; `--mutant vendored_toybox` runs it alone),
 `_check_signal_reaches_children` holds that a TERM sent to the runner's process
 group ends the commands `_run` started (a `sleep` under a driver in a session
 of its own, watched with `pgrep`; a runner whose commands start in sessions of

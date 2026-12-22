@@ -1,0 +1,525 @@
+// The toybox commands, end to end, on a release and a package made here: the
+// pin, the import with a patch, the check, and each way a release, a package
+// or the patch can differ from what the pin says, which the tool refuses
+// naming the file or the patch. The headers are made by stub scripts laid out
+// as toybox's are; the runner's check of the real package runs toybox's own.
+// The release is a directory made here, so nothing is fetched. The test runs in
+// the package's directory, two below the tree's top.
+
+import vendor.commands.{dispatch}
+import vendor.failure.{VendorError}
+import vendor.tool.{files_under, read_text, tool_stdout, write_text}
+import vendor.toybox.{changed_files, check_toybox, import_toybox, pin_toybox}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// What a command refused with, or "" when it succeeded.
+func said(r: Result<Void, VendorError>) -> String {
+    match r {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func ran(argv: Vector<String>) {
+    let _ = try! tool_stdout(&argv)
+}
+
+func put(path: String, text: String) {
+    try! write_text(path, text)
+}
+
+/// The library file of the release.
+func lib() -> String {
+    return "one\ntwo\nthree\nfour\nfive\nsix\nseven\n"
+}
+
+/// The patch, which changes the fourth line of `lib/a.c`, whose context is the
+/// lines about it.
+func patch() -> String {
+    return "--- a/lib/a.c\n+++ b/lib/a.c\n@@ -2,5 +2,5 @@\n two\n three\n-four\n+FOUR\n five\n six\n"
+}
+
+/// A release of a licence, an entry point, a header whose name begins as a
+/// directory's does, a library file, a command and a test. In byte order
+/// `LICENSE` is its first file and `toys/posix/ls.c` its last.
+func make_release(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/LICENSE", "terms\n")
+    put("{dir}/main.c", "main\n")
+    put("{dir}/toys.h", "header\n")
+    put("{dir}/lib/a.c", lib())
+    put("{dir}/toys/posix/ls.c", "ls\n")
+    put("{dir}/tests/ls.test", "test\n")
+}
+
+/// The pin of a package, with `sha` the patch's digest and `touches` the files
+/// it says the patch changes.
+func manifest(sha: String, touches: String) -> String {
+    return "[release]\nname = \"fake\"\nversion = \"1\"\ndirs = [\"lib\", \"toys\", \"tests\"]\nfiles = [\"LICENSE\", \"toys.h\", \"main.c\"]\n\n[patched]\nomit = [\"tests\"]\n\n[patch]\npath = \"patches/spawn.patch\"\nsha256 = \"{sha}\"\nreason = \"changes the fourth line\"\ntouches = [{touches}]\n"
+}
+
+/// The SHA-256 of the file at `path`.
+func digest(path: String) -> String {
+    let argv: Vector<String> = ["shasum", "-a", "256", path]
+    let out = try! tool_stdout(&argv)
+    return out.substring(0, 64)
+}
+
+/// A package at `dir` that takes the release and patches its library file.
+func make_package(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/patches/spawn.patch", patch())
+    put("{dir}/VENDOR.toml", manifest(digest("{dir}/patches/spawn.patch"), "\"lib/a.c\""))
+}
+
+/// Pins `text` as the package's patch: the file, and its digest in the pin.
+func use_patch(dir: String, text: String, touches: String) {
+    put("{dir}/patches/spawn.patch", text)
+    put("{dir}/VENDOR.toml", manifest(digest("{dir}/patches/spawn.patch"), touches))
+}
+
+/// Pins `text` as the package's patch and holds that the check and the import
+/// both refuse it, saying each of `words`.
+func refused_patch(release: String, dir: String, text: String, touches: String, words: &Vector<String>, what: String) {
+    use_patch(dir, text, touches)
+    let checked = said(check_toybox(dir))
+    let imported = said(import_toybox(release, dir))
+    var i = 0
+    while i < words.len() {
+        let word = words.get(i) ?? ""
+        i = i + 1
+        check(checked.contains(word), "{what}: the check says {word}: {checked}")
+        check(imported.contains(word), "{what}: the import says {word}: {imported}")
+    }
+}
+
+/// Holds that the check refuses the package while its file at `path` holds
+/// `text`, naming the file and saying `words`, and then puts back what was
+/// there.
+func refused_file(dir: String, path: String, text: String, words: String) {
+    let at = "{dir}/{path}"
+    let was = try read_text(at) catch { "" }
+    put(at, text)
+    let checked = said(check_toybox(dir))
+    check(checked.contains(path) && checked.contains(words), "{path} as {text}: {checked}")
+    if was.is_empty() {
+        ran(["rm", at])
+    } else {
+        put(at, was)
+    }
+}
+
+/// Holds that the check refuses the package while its file at `path` is gone.
+func refused_missing(dir: String, path: String, words: String) {
+    let at = "{dir}/{path}"
+    let was = try! read_text(at)
+    ran(["rm", at])
+    let checked = said(check_toybox(dir))
+    check(checked.contains(path) && checked.contains(words), "{path} missing: {checked}")
+    put(at, was)
+}
+
+/// Holds that the check refuses the pin with `old` replaced by `new`, saying
+/// `words`, and puts the pin back.
+func refused_pin(dir: String, old: String, new: String, words: String) {
+    let pinned = try! read_text("{dir}/VENDOR.toml")
+    check(pinned.contains(old), "the pin has {old}")
+    put("{dir}/VENDOR.toml", pinned.replace(old, new))
+    let checked = said(check_toybox(dir))
+    check(checked.contains(words), "the pin with {new} for {old}: {checked}")
+    put("{dir}/VENDOR.toml", pinned)
+}
+
+/// The files in which one tree differs from another: added, changed and
+/// removed, the first and the last among them.
+func test_changed(top: String) {
+    let before: Vector<String> = ["b", "c", "d", "e", "x", "y"]
+    let after: Vector<String> = ["a", "b", "c", "d", "w", "z"]
+    var i = 0
+    while i < before.len() {
+        put("{top}/before/{before.get(i) ?? ""}", "same\n")
+        put("{top}/after/{after.get(i) ?? ""}", "same\n")
+        i = i + 1
+    }
+    put("{top}/after/b", "changed\n")
+    put("{top}/after/d", "changed\n")
+    let changed = try! changed_files(&before, "{top}/before", "{top}/after")
+    check(changed.join(" ").equals("a b d e w x y z"), "the files that differ: {changed.join(" ")}")
+}
+
+/// The files a patch changes are read off the trees, so each way a patch can
+/// name a file is held to `touches`, whichever file it is.
+func test_touches(release: String, package: String) {
+    let main_c: Vector<String> = ["changes main.c", "touches does not list"]
+    let a = "\"lib/a.c\""
+    refused_patch(release, package, "{patch()}--- a/main.c\n+++ c/main.c\n@@ -1 +1 @@\n-main\n+MAIN\n", a, &main_c,
+                  "a file under another prefix")
+    refused_patch(release, package, "{patch()}--- a/main.c\n+++ /dev/null\n@@ -1 +0,0 @@\n-main\n", a, &main_c,
+                  "a deletion")
+    refused_patch(release, package,
+                  "{patch()}*** a/main.c\n--- b/main.c\n***************\n*** 1 ****\n! main\n--- 1 ----\n! MAIN\n", a,
+                  &main_c, "a hunk in the context format")
+
+    // The first file and the last, changed and not listed, then listed and
+    // not changed.
+    let first: Vector<String> = ["changes LICENSE", "touches does not list"]
+    refused_patch(release, package, "{patch()}--- a/LICENSE\n+++ b/LICENSE\n@@ -1 +1 @@\n-terms\n+TERMS\n", a, &first,
+                  "the first file")
+    let last: Vector<String> = ["changes toys/posix/ls.c", "touches does not list"]
+    refused_patch(release, package, "{patch()}--- a/toys/posix/ls.c\n+++ b/toys/posix/ls.c\n@@ -1 +1 @@\n-ls\n+LS\n", a,
+                  &last, "the last file")
+    let idle_first: Vector<String> = ["touches lists LICENSE", "does not change"]
+    refused_patch(release, package, patch(), "\"lib/a.c\", \"LICENSE\"", &idle_first, "the first file listed")
+    let idle_last: Vector<String> = ["touches lists toys/posix/ls.c", "does not change"]
+    refused_patch(release, package, patch(), "\"toys/posix/ls.c\", \"lib/a.c\"", &idle_last, "the last file listed")
+
+    // A file the patch makes is a file it changes.
+    let made = "{patch()}--- /dev/null\n+++ b/lib/new.c\n@@ -0,0 +1 @@\n+new\n"
+    let unlisted: Vector<String> = ["changes lib/new.c", "touches does not list"]
+    refused_patch(release, package, made, a, &unlisted, "a file the patch makes")
+    use_patch(package, made, "\"lib/a.c\", \"lib/new.c\"")
+    let both = said(import_toybox(release, package))
+    check(both.is_empty(), "a file the patch makes, listed: {both}")
+    check((try! read_text("{package}/patched/lib/new.c")).equals("new\n"), "the file the patch makes is in patched")
+    check(said(check_toybox(package)).is_empty(), "and the check agrees")
+    use_patch(package, patch(), a)
+    check(said(import_toybox(release, package)).is_empty(), "the patch restored imports again")
+}
+
+/// A hunk fits only where every line of its context is the file's, the
+/// outermost too, though it may lie at another line than it says.
+func test_context(release: String, package: String) {
+    let unfit: Vector<String> = ["patches/spawn.patch", "does not apply"]
+    refused_patch(release, package, "--- a/lib/a.c\n+++ b/lib/a.c\n@@ -2,5 +2,5 @@\n TWO\n three\n-four\n+FOUR\n five\n six\n",
+                  "\"lib/a.c\"", &unfit, "the first line of context")
+    refused_patch(release, package, "--- a/lib/a.c\n+++ b/lib/a.c\n@@ -2,5 +2,5 @@\n two\n three\n-four\n+FOUR\n five\n SIX\n",
+                  "\"lib/a.c\"", &unfit, "the last line of context")
+
+    // A hunk that lies a line off applies, and `patch` leaves no copy of the
+    // file it changed.
+    use_patch(package, "--- a/lib/a.c\n+++ b/lib/a.c\n@@ -1,5 +1,5 @@\n two\n three\n-four\n+FOUR\n five\n six\n", "\"lib/a.c\"")
+    let moved = said(import_toybox(release, package))
+    check(moved.is_empty(), "a hunk a line off: {moved}")
+    check((try! read_text("{package}/patched/lib/a.c")).equals("one\ntwo\nthree\nFOUR\nfive\nsix\nseven\n"), "changes the line its context finds")
+    let below = try! files_under("{package}/patched/lib")
+    check(below.join(" ").equals("a.c"), "and leaves nothing beside it: {below.join(" ")}")
+    use_patch(package, patch(), "\"lib/a.c\"")
+    check(said(import_toybox(release, package)).is_empty(), "the patch restored imports again")
+}
+
+/// The first file and the last are held as every other is.
+func test_ends(package: String) {
+    let ends: Vector<String> = ["LICENSE", "toys/posix/ls.c"]
+    var i = 0
+    while i < ends.len() {
+        let name = ends.get(i) ?? ""
+        i = i + 1
+        refused_file(package, "upstream/{name}", "edited\n", "not the file the pin names")
+        refused_file(package, "patched/{name}", "edited\n", "is not what the patch makes of it")
+        refused_missing(package, "patched/{name}", "is missing: the patch makes it")
+    }
+    refused_file(package, "patched/AAA.c", "new\n", "is no file the patch makes")
+    refused_file(package, "patched/zzz.c", "new\n", "is no file the patch makes")
+    check(said(check_toybox(package)).is_empty(), "each put back, the check agrees")
+}
+
+/// Each field of the pin is one it must state, of the type it must have.
+func test_pin(release: String, package: String) {
+    refused_pin(package, "version = \"1\"\n", "", "version")
+    refused_pin(package, "dirs = [\"lib\", \"toys\", \"tests\"]\n", "", "has no `dirs` list")
+    refused_pin(package, "files = [\"LICENSE\", \"toys.h\", \"main.c\"]\n", "", "has no `files` list")
+    refused_pin(package, "touches = [\"lib/a.c\"]\n", "", "has no `touches` list")
+    refused_pin(package, "path = \"patches/spawn.patch\"\n", "", "patch: ")
+    refused_pin(package, "sha256 = ", "digest = ", "patch patches/spawn.patch: ")
+    refused_pin(package, "omit = [\"tests\"]", "omit = [1]", "omit 0: ")
+    refused_pin(package, "omit = [\"tests\"]", "omit = \"tests\"", "has no `omit` list")
+    // `toys.h` is not a file of the directory `toys`.
+    refused_pin(package, "\"toys.h\", ", "", "upstream.sha256 lists toys.h, which VENDOR.toml does not have")
+    refused_pin(package, ", \"tests\"]\nfiles", "]\nfiles", "upstream.sha256 lists tests/ls.test, which VENDOR.toml does not have")
+    refused_pin(package, "[\"lib\", \"toys\"", "[\"toys\"", "upstream.sha256 lists lib/a.c, which VENDOR.toml does not have")
+
+    // `omit` leaves out what lies under the directory it names, and no file
+    // whose name only begins as it does; without it nothing is left out.
+    let pinned = try! read_text("{package}/VENDOR.toml")
+    put("{package}/VENDOR.toml", pinned.replace("omit = [\"tests\"]", "omit = [\"tests\", \"toys\"]"))
+    check(said(import_toybox(release, package)).is_empty(), "two directories left out")
+    let kept = try! files_under("{package}/patched")
+    check(kept.join(" ").equals("LICENSE lib/a.c main.c toys.h"), "patched is the rest: {kept.join(" ")}")
+    put("{package}/VENDOR.toml", pinned.replace("[patched]\nomit = [\"tests\"]\n", ""))
+    check(said(import_toybox(release, package)).is_empty(), "a pin with no [patched]")
+    let whole = try! files_under("{package}/patched")
+    check(whole.join(" ").equals("LICENSE lib/a.c main.c tests/ls.test toys.h toys/posix/ls.c"), "patched is every file: {whole.join(" ")}")
+    put("{package}/VENDOR.toml", pinned)
+    check(said(import_toybox(release, package)).is_empty(), "the pin restored imports again")
+
+    // A release that is not there, and one that lacks a listed directory.
+    let nowhere = said(pin_toybox("{release}/none", package))
+    check(nowhere.contains("release/none is not a directory"), "no release: {nowhere}")
+    ran(["rm", "-r", "{release}/tests"])
+    let lacking = said(pin_toybox(release, package))
+    check(lacking.contains("release/tests is not in the release") && lacking.contains("the directory tests"), "a listed directory the release lacks: {lacking}")
+    put("{release}/tests/ls.test", "test\n")
+}
+
+/// The commands by their names, on the release and a package that holds only
+/// its pin and its patch.
+func test_commands(release: String, dir: String) {
+    make_package(dir)
+    let pin: Vector<String> = ["vendor", "toybox", "pin", release, dir]
+    let importing: Vector<String> = ["vendor", "toybox", "import", release, dir]
+    let checking: Vector<String> = ["vendor", "toybox", "check", dir]
+    let pinned = said(dispatch(&pin))
+    check(pinned.is_empty(), "vendor toybox pin: {pinned}")
+    let sum = digest("{release}/lib/a.c")
+    check((try! read_text("{dir}/upstream.sha256")).contains("{sum}  lib/a.c\n"), "writes the digests")
+    let imported = said(dispatch(&importing))
+    check(imported.is_empty(), "vendor toybox import: {imported}")
+    check((try! read_text("{dir}/patched/lib/a.c")).contains("FOUR"), "writes the patched tree")
+    let checked = said(dispatch(&checking))
+    check(checked.is_empty(), "vendor toybox check: {checked}")
+    put("{dir}/patched/main.c", "edited\n")
+    check(said(dispatch(&checking)).contains("patched/main.c is not what the patch makes"), "refuses an edited file")
+
+    // A command with an argument missing or left over, or no command at all.
+    let short_pin: Vector<String> = ["vendor", "toybox", "pin", release]
+    let short_import: Vector<String> = ["vendor", "toybox", "import", release]
+    let short_check: Vector<String> = ["vendor", "toybox", "check"]
+    let long_pin: Vector<String> = ["vendor", "toybox", "pin", release, dir, dir]
+    let long_import: Vector<String> = ["vendor", "toybox", "import", release, dir, dir]
+    let long_check: Vector<String> = ["vendor", "toybox", "check", dir, dir]
+    let other: Vector<String> = ["vendor", "toybox", "fetch", dir]
+    let unknown: Vector<String> = ["vendor", "busybox", "check", dir]
+    check(said(dispatch(&short_pin)).starts_with("usage: "), "a pin of no package")
+    check(said(dispatch(&short_import)).starts_with("usage: "), "an import into no package")
+    check(said(dispatch(&short_check)).starts_with("usage: "), "a check of no package")
+    check(said(dispatch(&long_pin)).starts_with("usage: "), "a pin of two packages")
+    check(said(dispatch(&long_import)).starts_with("usage: "), "an import into two packages")
+    check(said(dispatch(&long_check)).starts_with("usage: "), "a check of two packages")
+    check(said(dispatch(&other)).starts_with("usage: "), "a command there is none of")
+    check(said(dispatch(&unknown)).starts_with("usage: "), "a release the tool does not know")
+}
+
+/// Adds to the release at `dir` the scripts the headers are made by, at the
+/// paths toybox has them, each a stub that writes what it was run with. The
+/// first makes the program whose `sed` the others use, or fails when the
+/// release has `lib/broken.c`; the second takes the configuration, and writes
+/// beside it where it ran; the third writes one header from the patched tree
+/// and one through that `sed`.
+func add_scripts(dir: String) {
+    put("{dir}/scripts/prereq/build.sh", "if test -f lib/broken.c; then echo the stub is broken; exit 1; fi\nprintf '#!/bin/sh\\nshift\\necho from the prerequisite\\nexec sed \"$@\"\\n' > toybox-prereq\nchmod +x toybox-prereq\n")
+    put("{dir}/scripts/genconfig.sh", "test \"$1\" = -n || exit 1\npwd > \"$KCONFIG_ALLCONFIG.ran\"\nmkdir -p generated\ncp \"$KCONFIG_ALLCONFIG\" generated/config.h\n")
+    put("{dir}/scripts/make.sh", "test \"$NOBUILD\" = 1 || exit 1\ncp lib/a.c generated/flags.h\necho \"stub $CC $HOSTCC\" | \"$SED\" s/stub/with/ > generated/tags.h\n")
+}
+
+/// Holds that the directory the scripts last ran in for the package is gone.
+func test_scratch(dir: String) {
+    let at = (try! read_text("{dir}/miniconfig.ran")).trim()
+    let argv: Vector<String> = ["sh", "-c", "if test -d \"$0\"; then echo there; fi", at]
+    check(not at.is_empty() && (try! tool_stdout(&argv)).is_empty(), "the scratch directory {at} is removed")
+}
+
+/// The headers toybox's scripts make: written by the import, held by the
+/// check, and refused by the pin that leaves out what they are made by.
+func test_headers(release: String, dir: String) {
+    make_release(release)
+    // A directory whose files are the first in byte order.
+    put("{release}/ABOUT/notes", "notes\n")
+    add_scripts(release)
+    make_package(dir)
+    put("{dir}/miniconfig", "CONFIG_LS=y\n")
+    let listed = (try! read_text("{dir}/VENDOR.toml")).replace("\"tests\"]\nfiles", "\"tests\", \"scripts\", \"ABOUT\"]\nfiles")
+    put("{dir}/VENDOR.toml", "{listed}\n[generate]\nconfig = \"miniconfig\"\nheaders = [\"config.h\", \"flags.h\", \"tags.h\"]\n")
+    check(said(pin_toybox(release, dir)).is_empty(), "the release with scripts is pinned")
+    put("{dir}/generated/stale.h", "stale\n")
+    let imported = said(import_toybox(release, dir))
+    check(imported.is_empty(), "the import makes the headers: {imported}")
+    test_scratch(dir)
+    let made = try! files_under("{dir}/generated")
+    check(made.join(" ").equals("config.h flags.h tags.h"), "generated is the headers: {made.join(" ")}")
+    check((try! read_text("{dir}/generated/config.h")).equals("CONFIG_LS=y\n"), "from the configuration")
+    check((try! read_text("{dir}/generated/flags.h")).contains("FOUR"), "from the patched tree")
+    let tags = try! read_text("{dir}/generated/tags.h")
+    check(tags.equals("from the prerequisite\nwith cc cc\n"), "through the program the scripts build first: {tags}")
+    let patched = try! files_under("{dir}/patched")
+    check(patched.join(" ").equals("ABOUT/notes LICENSE lib/a.c main.c scripts/genconfig.sh scripts/make.sh scripts/prereq/build.sh toys.h toys/posix/ls.c"),
+          "the scripts leave nothing in patched: {patched.join(" ")}")
+    let clean = said(check_toybox(dir))
+    check(clean.is_empty(), "the check agrees with the import: {clean}")
+    test_scratch(dir)
+    refused_pin(dir, ", \"ABOUT\"]", "]", "upstream.sha256 lists ABOUT/notes, which VENDOR.toml does not have")
+
+    refused_file(dir, "generated/config.h", "edited\n", "is not what toybox's scripts make of it")
+    refused_file(dir, "generated/flags.h", "edited\n", "is not what toybox's scripts make of it")
+    refused_file(dir, "generated/tags.h", "edited\n", "is not what toybox's scripts make of it")
+    refused_file(dir, "generated/aaa.h", "new\n", "is no file toybox's scripts make")
+    refused_file(dir, "generated/zzz.h", "new\n", "is no file toybox's scripts make")
+    refused_missing(dir, "generated/config.h", "is missing: toybox's scripts make it")
+    refused_missing(dir, "generated/tags.h", "is missing: toybox's scripts make it")
+    put("{dir}/miniconfig", "CONFIG_CAT=y\n")
+    let other = said(check_toybox(dir))
+    check(other.contains("generated/config.h is not what toybox's scripts make of it"), "another configuration: {other}")
+    put("{dir}/miniconfig", "CONFIG_LS=y\n")
+
+    refused_pin(dir, "config = \"miniconfig\"\n", "", "generate: ")
+    refused_pin(dir, "config = \"miniconfig\"\n", "config = \"\"\n", "generate: config names no file")
+    refused_pin(dir, "headers = [\"config.h\", \"flags.h\", \"tags.h\"]\n", "", "has no `headers` list")
+    refused_pin(dir, ", \"tags.h\"]", "]", "generated/tags.h is no file toybox's scripts make")
+    refused_pin(dir, "\"tags.h\"]", "\"tags.h\", \"help.h\"]", "cp: generated/help.h: ")
+    refused_pin(dir, "config = \"miniconfig\"\n", "config = \"other\"\n", "could not make the headers for other")
+
+    // Scripts that fail are refused with what they said, before the import
+    // replaces anything.
+    put("{release}/lib/broken.c", "broken\n")
+    check(said(pin_toybox(release, dir)).is_empty(), "the broken release is pinned")
+    let broken = said(import_toybox(release, dir))
+    check(broken.contains("could not make the headers for miniconfig") && broken.contains("the stub is broken"), "scripts that fail: {broken}")
+    let kept = try! files_under("{dir}/upstream/lib")
+    check(kept.join(" ").equals("a.c"), "the package is as it was: {kept.join(" ")}")
+}
+
+func main() {
+    let top = "../../.build/vendor-tests/toybox"
+    ran(["rm", "-rf", top])
+    let release = "{top}/release"
+    let package = "{top}/package"
+    make_release(release)
+    make_package(package)
+
+    // The pin, then the import: the files are copied, the patch applied, the
+    // tests kept out of the compiled tree, and the check agrees.
+    check(said(pin_toybox(release, package)).is_empty(), "the pin")
+    let digests = try! read_text("{package}/upstream.sha256")
+    check(digests.ends_with("  toys/posix/ls.c\n"), "in byte order: {digests}")
+    check(digests.contains("  LICENSE\n") && digests.contains("  lib/a.c\n") && digests.contains("  tests/ls.test\n")
+          && digests.contains("  toys/posix/ls.c\n") && digests.contains("  main.c\n"), "the pin lists the files: {digests}")
+    let imported = said(import_toybox(release, package))
+    check(imported.is_empty(), "the import: {imported}")
+    check((try! read_text("{package}/upstream/lib/a.c")).equals(lib()), "upstream is byte for byte")
+    check((try! read_text("{package}/patched/lib/a.c")).equals("one\ntwo\nthree\nFOUR\nfive\nsix\nseven\n"), "the patch is applied to patched")
+    check((try! read_text("{package}/patched/main.c")).equals("main\n"), "a file no patch names is copied")
+    check((try! read_text("{package}/upstream/tests/ls.test")).equals("test\n"), "the tests are taken")
+    let clean = said(check_toybox(package))
+    check(clean.is_empty(), "the check agrees with the import: {clean}")
+    let omitted = said(import_toybox(release, package))
+    check(omitted.is_empty(), "a second import: {omitted}")
+    let listing: Vector<String> = ["ls", "{package}/patched"]
+    let names = try! tool_stdout(&listing)
+    check(not names.contains("tests"), "the tests are left out of patched")
+
+    // A second import leaves nothing of an earlier one.
+    put("{package}/patched/stale.c", "stale\n")
+    put("{package}/upstream/stale.c", "stale\n")
+    check(said(import_toybox(release, package)).is_empty(), "a third import")
+    check(said(check_toybox(package)).is_empty(), "leaves what the check agrees with")
+
+    // The release that is not the pinned one, each way, refused by file.
+    put("{release}/lib/a.c", "one\ntwo\nthree\nfour\nfive\nsix\nseven!\n")
+    let changed = said(import_toybox(release, package))
+    check(changed.contains("release/lib/a.c") && changed.contains("not the file the pin names"), "a changed file: {changed}")
+    put("{release}/lib/a.c", lib())
+    ran(["rm", "{release}/toys/posix/ls.c"])
+    let lost = said(import_toybox(release, package))
+    check(lost.contains("toys/posix/ls.c") && lost.contains("does not have"), "a file the release lost: {lost}")
+    put("{release}/toys/posix/ls.c", "ls\n")
+    put("{release}/toys/posix/extra.c", "extra\n")
+    let more = said(import_toybox(release, package))
+    check(more.contains("toys/posix/extra.c") && more.contains("upstream.sha256 does not list it"), "a file the release gained: {more}")
+    ran(["rm", "{release}/toys/posix/extra.c"])
+    ran(["rm", "{release}/main.c"])
+    let entry = said(import_toybox(release, package))
+    check(entry.contains("release/main.c") && entry.contains("is not in the release"), "a listed file the release lacks: {entry}")
+    put("{release}/main.c", "main\n")
+    check(said(import_toybox(release, package)).is_empty(), "the release restored imports again")
+
+    // The package that is not what the import wrote, each way.
+    put("{package}/upstream/lib/a.c", "one\ntwo\nthree\nfour\nfive\nsix\nseven?\n")
+    let edited = said(check_toybox(package))
+    check(edited.contains("package/upstream/lib/a.c") && edited.contains("not the file the pin names"), "an upstream file edited: {edited}")
+    put("{package}/upstream/lib/a.c", lib())
+
+    put("{package}/upstream/lib/extra.c", "extra\n")
+    let extra = said(check_toybox(package))
+    check(extra.contains("extra.c") && extra.contains("upstream.sha256 does not list it"), "a file added: {extra}")
+    ran(["rm", "{package}/upstream/lib/extra.c"])
+
+    put("{package}/patched/lib/a.c", "one\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\n")
+    let patched = said(check_toybox(package))
+    check(patched.contains("package/patched/lib/a.c") && patched.contains("not what the patch makes"), "a patched file edited: {patched}")
+    check(said(import_toybox(release, package)).is_empty(), "the import writes it back")
+
+    put("{package}/patched/lib/new.c", "new\n")
+    let added = said(check_toybox(package))
+    check(added.contains("patched/lib/new.c") && added.contains("no file the patch makes"), "a patched file added: {added}")
+    ran(["rm", "{package}/patched/lib/new.c"])
+
+    ran(["rm", "{package}/patched/main.c"])
+    let missing = said(check_toybox(package))
+    check(missing.contains("patched/main.c") && missing.contains("is missing"), "a patched file removed: {missing}")
+    check(said(import_toybox(release, package)).is_empty(), "the import writes it back")
+
+    // The patch, held by its digest and by the files it changes.
+    put("{package}/patches/spawn.patch", "{patch()}\n")
+    let swapped = said(check_toybox(package))
+    check(swapped.contains("patches/spawn.patch") && swapped.contains("is not the patch VENDOR.toml pins"), "a patch edited: {swapped}")
+    let again = said(import_toybox(release, package))
+    check(again.contains("patches/spawn.patch") && again.contains("is not the patch VENDOR.toml pins"), "the import refuses it too: {again}")
+    use_patch(package, patch(), "\"lib/a.c\", \"main.c\"")
+    let unlisted = said(check_toybox(package))
+    check(unlisted.contains("main.c") && unlisted.contains("which") && unlisted.contains("does not change"), "a file the pin lists and the patch does not change: {unlisted}")
+    use_patch(package, "{patch()}--- a/main.c\n+++ b/main.c\n@@ -1 +1 @@\n-main\n+MAIN\n", "\"lib/a.c\"")
+    let unnamed = said(check_toybox(package))
+    check(unnamed.contains("changes main.c") && unnamed.contains("touches does not list"), "a file the patch changes and the pin does not list: {unnamed}")
+
+    // A hunk that no longer fits the file it changes is refused by the patch's
+    // name, by the check and by the import alike, whether the patch or the
+    // release changed under it.
+    use_patch(package, "--- a/lib/a.c\n+++ b/lib/a.c\n@@ -2,5 +2,5 @@\n two\n three\n-FOUR\n+four\n five\n six\n", "\"lib/a.c\"")
+    let context = said(check_toybox(package))
+    check(context.contains("patches/spawn.patch") && context.contains("does not apply"), "a patch that does not apply: {context}")
+    let hunk = said(import_toybox(release, package))
+    check(hunk.contains("patches/spawn.patch") && hunk.contains("does not apply"), "the import refuses it too: {hunk}")
+    use_patch(package, patch(), "\"lib/a.c\"")
+    check(said(import_toybox(release, package)).is_empty(), "the patch restored imports again")
+    put("{release}/lib/a.c", "one\ntwo\nthree\nfive\nsix\nseven\n")
+    check(said(pin_toybox(release, package)).is_empty(), "the new release is pinned")
+    let drifted = said(import_toybox(release, package))
+    check(drifted.contains("patches/spawn.patch") && drifted.contains("does not apply"), "a release the hunk no longer fits: {drifted}")
+    put("{release}/lib/a.c", lib())
+    check(said(pin_toybox(release, package)).is_empty(), "the first release is pinned again")
+    check(said(import_toybox(release, package)).is_empty(), "and imports")
+
+    test_changed(top)
+    test_touches(release, package)
+    test_context(release, package)
+    test_ends(package)
+    test_pin(release, package)
+    test_commands(release, "{top}/commands")
+    test_headers("{top}/scripted", "{top}/headers")
+
+    // The files VENDOR.toml lists are the files the digests are for.
+    let pinned = try! read_text("{package}/VENDOR.toml")
+    put("{package}/VENDOR.toml", pinned.replace("\"main.c\"]", "\"main.c\", \"other.c\"]"))
+    let listed = said(check_toybox(package))
+    check(listed.contains("other.c") && listed.contains("upstream.sha256 does not list it"), "a file only VENDOR.toml lists: {listed}")
+    put("{package}/VENDOR.toml", pinned.replace("\"main.c\"]", "]"))
+    let unheld = said(check_toybox(package))
+    check(unheld.contains("main.c") && unheld.contains("which VENDOR.toml does not have"), "a file only the digests list: {unheld}")
+    put("{package}/VENDOR.toml", pinned)
+
+    // A pin that is not a pin.
+    put("{package}/VENDOR.toml", pinned.replace("reason = \"changes the fourth line\"\n", ""))
+    let reasonless = said(check_toybox(package))
+    check(reasonless.contains("states no reason"), "a patch with no reason: {reasonless}")
+    put("{package}/VENDOR.toml", "[release]\nversion = \"1\"\ndirs = []\nfiles = []\n")
+    let patchless = said(check_toybox(package))
+    check(patchless.contains("has no [patch]"), "no patch: {patchless}")
+    put("{package}/VENDOR.toml", "[other]\n")
+    let none = said(check_toybox(package))
+    check(none.contains("has no [release]"), "no release: {none}")
+}

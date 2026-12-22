@@ -1896,6 +1896,11 @@ def _case_timeout(case, default):
 # boot is killed at its deadline fails the run (`_timeout_red_refusal`), for
 # a mutant that can say why it is red is held to saying it.
 TIMEOUT_RED_ALLOWED = {
+    "toybox_sigint_compute_mutant_notick":
+        "the rule is that the tick takes the core from a program computing in "
+        "memory; without it nothing at the program's level runs again, the "
+        "thread that would end it on `^C` and the shell among them, and the "
+        "program makes no system call to say so",
     "posix_core_files_mutant_resolve_pending":
         "the rule is that a resolve asked not to wait answers while the "
         "server still holds the request; without it the resolve waits for an "
@@ -4809,6 +4814,109 @@ POSIX_CORE_PROCS_OUT = [
     'SOS posixrun: fd1: coreprocs: every check held\n',
     'SOS posixrun: fd1: posixrun: /bin/coreprocs status 14080\n',
 ]
+# The console of `toybox_script`, from the first program's line to the
+# script's last: each line of `posix/tests/m6.sh`'s output, the commands'
+# own among them, as the terminal printed it, and the same for
+# `toybox_shell`, which the dialogue types and the terminal echoes. A case
+# expects each line in turn, so that a slip is named by the line it loses, and
+# the whole in one piece, so that no line is added between them.
+TOYBOX_SCRIPT_OUT = (
+    'SOS procd: first program /bin/sh: pid 1\n'
+    'm6: the transcript\n'
+    '[         cut      fgrep  md5sum    readlink  sha1sum  touch   wc\n'
+    'basename  date     find   mkdir     realpath  sleep    toybox  which\n'
+    'cat       dirname  grep   mv        rm        sort     tr      xargs\n'
+    'chmod     echo     head   od        rmdir     stat     true    yes\n'
+    'clear     egrep    kill   printenv  sed       tail     tty\n'
+    'cmp       env      ln     printf    seq       tee      uname\n'
+    'cp        false    ls     pwd       sh        test     uniq\n'
+    'hi\n'
+    'hello\n'
+    '2\n'
+    'm6: false is 1\n'
+    'm6: exit 7 is 7\n'
+    "m6: a background command's status\n"
+    'm6: background exit is 4\n'
+    "m6: a subshell and a command substitution see the shell's variables\n"
+    'm6: subshell sees outer\n'
+    'm6: subshell sets inner\n'
+    'm6: after the subshell outer\n'
+    'm6: substitution sees outer\n'
+    'm6: a compound command in a pipeline\n'
+    'a\n'
+    'b\n'
+    'm6: a here-document\n'
+    'm6: line one of outer\n'
+    'm6: line two\n'
+    'm6: a missing command\n'
+    '/etc/m6.sh: line 36: sh: nosuchcommand\n'
+    'm6: missing is 127\n'
+    'm6: a script with no #! runs through sh\n'
+    'm6: plain script says args\n'
+    'm6: plain script status 0\n'
+    'm6: a file with no execute bit under find -exec\n'
+    'find: exec /tmp/noexec: Permission denied\n'
+    'm6: find -exec status 126\n'
+    'm6: xargs\n'
+    'm6: xargs says one two three\n'
+    'm6: xargs stdin is empty\n'
+    'm6: xargs splits a long input and refuses none\n'
+    'm6: more than one command\n'
+    'm6: 40000 words\n'
+    'm6: a spawn with thousands of arguments\n'
+    '5000\n'
+    'm6: a missing background command\n'
+    '/etc/m6.sh: line 67: sh: nosuchcommand\n'
+    'm6: wait -n says 127\n'
+    '/etc/m6.sh: line 72: sh: nosuchcommand\n'
+    'm6: wait went on past the command\n'
+    '/etc/m6.sh: line 75: sh: nosuchone\n'
+    '/etc/m6.sh: line 75: sh: nosuchtwo\n'
+    '/etc/m6.sh: line 75: sh: nosuchthree\n'
+    'm6: wait by name says 127\n'
+    'm6: a background subshell that does not start\n'
+    'sh: exec /bin/toybox: Argument list too long\n'
+    'm6: wait -n says 127\n'
+    'sh: exec /bin/toybox: Argument list too long\n'
+    'm6: wait went on past the subshell\n'
+    'm6: process substitution is cut\n'
+    'cat: /proc/self/fd/3: No such file or directory\n'
+    'm6: process substitution status 1\n'
+    'm6: end\n'
+)
+
+TOYBOX_SHELL_OUT = (
+    'SOS procd: first program /bin/sh: pid 1\n$ ls /bin\r\n'
+    '[         cut      fgrep  md5sum    readlink  sha1sum  touch   wc\r\n'
+    'basename  date     find   mkdir     realpath  sleep    toybox  which\r\n'
+    'cat       dirname  grep   mv        rm        sort     tr      xargs\r\n'
+    'chmod     echo     head   od        rmdir     stat     true    yes\r\n'
+    'clear     egrep    kill   printenv  sed       tail     tty\r\n'
+    'cmp       env      ln     printf    seq       tee      uname\r\n'
+    'cp        false    ls     pwd       sh        test     uniq\r\n'
+    '$ echo hi | cat\r\n'
+    'hi\r\n'
+    '$ echo hello > /tmp/greeting\r\n'
+    '$ cat /tmp/greeting\r\n'
+    'hello\r\n'
+    '$ seq 1 10 | grep 1 | wc -l\r\n'
+    '2\r\n'
+    '$ false; echo $?\r\n'
+    '1\r\n'
+    "$ sh -c 'exit 7'; echo $?\r\n"
+    '7\r\n'
+    "$ sh -c 'echo started; exec yes > /dev/null'\r\n"
+    'started\r\n'
+    '^C$ echo $?\r\n'
+    '130\r\n'
+    '$ cat\r\n'
+    'hi\r\n'
+    'hi\r\n'
+    '^C$ echo $?\r\n'
+    '130\r\n'
+    '$ exit 3\r\n'
+)
+
 POSIX_SPAWN_WAIT_OUT = [
     "SOS posixrun: fd1: procs: a spawned child's exit code is its status word\n",
     'SOS posixrun: fd1: procs: with no child left, wait is ECHILD\n',
@@ -26107,6 +26215,10 @@ TEST_CASES = [
     {
         "name": "posix_files",
         "arches": ["arm64"],
+        # Its boot, and those of the cases made from it, take more of a
+        # loaded host than the suite's default clears: the deadline is four
+        # times the slowest there (see `QEMU_TIMEOUT_S`).
+        "timeout_s": 120,
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "image_file": {"arm64": "posix_files_arm64.toml"},
         "expect_out": ["{banner}", *POSIX_FILES_OUT],
@@ -26484,6 +26596,114 @@ TEST_CASES = [
                        "root: procd ended status=65536"],
         "expect_absent": ["FAILED", "no terminal"],
         "expect_clean_exit": True,
+    },
+    # toybox's shell (`posix/toybox`) on the stock M6 image
+    # (`tests/images/toybox_*_arm64.toml`): `toybox_script` runs `/etc/m6.sh`
+    # non-interactively, and `toybox_shell` types the session of the first
+    # transcript at an interactive prompt. Each ends with `exit 3`, the
+    # first program's status, which `procd`'s `on-exit = "shutdown"` makes
+    # the root stop the machine for: the console says `procd ended
+    # status=66304` (3 << 8 with the exit bit 1 << 16) and the machine's exit
+    # is the root's `EXIT_ROOT_STOPPED`. The typist sends the dialogue at
+    # once: a step waits on the text before it, and typing a byte at a time
+    # would outlast the case's timeout.
+    {
+        "name": "toybox_script",
+        "arches": ["arm64"],
+        # Its boot, and those of the cases made from it, take more of a
+        # loaded host than the suite's default clears: the deadline is four
+        # times the slowest there (see `QEMU_TIMEOUT_S`).
+        "timeout_s": 120,
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "toybox_script_arm64.toml"},
+        "expect_out": ["{banner}", *TOYBOX_SCRIPT_OUT.splitlines(keepends=True),
+                       "root: procd ended status=66304\n"],
+        "expect_groups": [[TOYBOX_SCRIPT_OUT]],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_ROOT_STOPPED,
+    },
+    {
+        "name": "toybox_shell",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "toybox_shell_arm64.toml"},
+        "stdin_at_once": True,
+        "dialogue": [
+            {"after": "$ ", "type": "ls /bin\n"},
+            {"after": "$ ", "type": "echo hi | cat\n"},
+            {"after": "$ ", "type": "echo hello > /tmp/greeting\n"},
+            {"after": "$ ", "type": "cat /tmp/greeting\n"},
+            {"after": "$ ", "type": "seq 1 10 | grep 1 | wc -l\n"},
+            {"after": "$ ", "type": "false; echo $?\n"},
+            {"after": "$ ", "type": "sh -c 'exit 7'; echo $?\n"},
+            {"after": "$ ", "type": "sh -c 'echo started; exec yes > /dev/null'\n"},
+            {"after": "started\r\n", "type": "\x03"},
+            {"after": "$ ", "type": "echo $?\n"},
+            {"after": "$ ", "type": "cat\n"},
+            {"after": "cat\r\n", "type": "hi\n"},
+            {"after": "hi\r\nhi\r\n", "type": "\x03"},
+            {"after": "$ ", "type": "echo $?\n"},
+            {"after": "$ ", "type": "exit 3\n"},
+        ],
+        "expect_out": ["{banner}", *TOYBOX_SHELL_OUT.splitlines(keepends=True),
+                       "root: procd ended status=66304\n"],
+        "expect_groups": [[TOYBOX_SHELL_OUT]],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_ROOT_STOPPED,
+    },
+    # A program the interactive shell spawns has `SIGINT` by default, though
+    # the shell ignores it and a spawn keeps an ignored signal ignored.
+    # `sigprobe` is no toybox command: toybox sets every signal to default
+    # before it runs a command (`toy_exec_which`), so a command of it cannot
+    # tell the shell's ignore from the default. `^C` then ends it.
+    {
+        "name": "toybox_sigint",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "toybox_shell_arm64.toml"},
+        "stdin_at_once": True,
+        "dialogue": [
+            {"after": "$ ", "type": "/usr/bin/sigprobe\n"},
+            {"after": "sigprobe: ", "type": "\x03\n"},
+            {"after": "$ ", "type": "echo st $?\n"},
+            {"after": "$ ", "type": "exit 3\n"},
+        ],
+        # The newline after `^C` ends a program that went on reading, and is an
+        # empty command for the shell otherwise, so which prompts the echoes
+        # fall between is not fixed: the lines that tell the two apart are.
+        "expect_out": ["{banner}", "$ /usr/bin/sigprobe\r\n",
+                       "sigprobe: default\r\n", "st 130\r\n",
+                       "root: procd ended status=66304\n"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_ROOT_STOPPED,
+    },
+    # `^C` ends a program that computes in memory and makes no system call.
+    # What ends it is its own signal thread, which runs at the computing
+    # thread's level on the same core, so only the tick, which the image arms,
+    # gives it the core.
+    {
+        "name": "toybox_sigint_compute",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "toybox_shell_arm64.toml"},
+        "stdin_at_once": True,
+        "dialogue": [
+            {"after": "$ ", "type": "/usr/bin/sigprobe spin\n"},
+            {"after": "sigprobe: spinning\r\n", "type": "\x03"},
+            {"after": "$ ", "type": "echo st $?\n"},
+            {"after": "$ ", "type": "exit 3\n"},
+        ],
+        "expect_out": ["{banner}", "$ /usr/bin/sigprobe spin\r\n",
+                       "sigprobe: default\r\n", "sigprobe: spinning\r\n",
+                       "^C$ echo st $?\r\n",
+                       "st 130\r\n",
+                       "root: procd ended status=66304\n"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_ROOT_STOPPED,
     },
     # `^C` typed at a first program's terminal reaches the child that program
     # spawned: the foreground group is the program's.
@@ -27635,6 +27855,80 @@ def _ns_mutants(cases):
              mutate=[("package", "posix/rt", "src/linux/numbers.saw",
                       "return IoctlShape(input: TERMIOS.size, output: 0)",
                       "return IoctlShape(input: 0, output: 0)")]),
+        # The spawn patch's own rules, each one edited out of the patched tree
+        # (a copy of the tree is built): a spawn that fails answers minus the
+        # status `xexec` would have ended with, `xwaitpid` of that returns it,
+        # toysh runs a file with no `#!` through `sh --`, and a subshell takes
+        # the state its parent sends.
+        dict(by["toybox_script"], name="toybox_script_mutant_exec_status",
+             expect_red=True,
+             red_by=["missing expected output 'm6: find -exec status 126\\n'"],
+             mutate=[("package", "posix/toybox", "patched/lib/xwrap.c",
+                      "  status = argv ? 126+(err == ENOENT) : 127;\n",
+                      "  status = 1;\n")]),
+        dict(by["toybox_script"], name="toybox_script_mutant_wait_negative",
+             expect_red=True,
+             red_by=["missing expected output 'm6: find -exec status 126\\n'"],
+             mutate=[("package", "posix/toybox", "patched/lib/xwrap.c",
+                      "  if (pid < 0) return -pid;\n", "")]),
+        dict(by["toybox_script"], name="toybox_script_mutant_enoexec",
+             expect_red=True,
+             red_by=["missing expected output 'm6: plain script says args\\n'"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "    if (err == ENOEXEC) {\n", "    if (0) {\n")]),
+        # Without `POSIX_SPAWN_SETSIGDEF` the shell's ignored `SIGINT` is the
+        # program's: it says `ignored`, and `^C` does not end it (the newline
+        # typed after it does, with status 0).
+        dict(by["toybox_sigint"], name="toybox_sigint_mutant_setsigdef",
+             expect_red=True,
+             red_by=["missing expected output 'sigprobe: default\\r\\n'"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);\n",
+                      "")]),
+        # With the image's tick off, `^C` reaches the program's signal thread
+        # and the thread never runs.
+        dict(by["toybox_sigint_compute"],
+             name="toybox_sigint_compute_mutant_notick",
+             expect_red=True,
+             red_by=["QEMU hung", "sigprobe: spinning"],
+             mutate=[("package", "tests/images", "toybox_shell_arm64.toml",
+                      "tick = true\n", "tick = false\n")]),
+        # A background command or subshell that does not start is a job with
+        # no process that has ended. The first two each leave one site's job
+        # with minus its status as its pid, which no wait takes: a command's
+        # is still listed, and a subshell's has no words to list, so `jobs`
+        # ends the shell with `SIGSEGV`. The third takes no job without a
+        # process, and the fourth moves the jobs after the one it takes by
+        # bytes and not by entries.
+        dict(by["toybox_script"], name="toybox_script_mutant_command_job",
+             expect_red=True,
+             red_by=["m6: the job is left"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "      pp->exit = -pp->pid;\n      pp->pid = 0;\n", "")]),
+        dict(by["toybox_script"], name="toybox_script_mutant_subshell_job",
+             expect_red=True,
+             red_by=["root: procd ended status=65547"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "          pp->exit = -pp->pid;\n"
+                      "          pp->pid = 0;\n", "")]),
+        dict(by["toybox_script"], name="toybox_script_mutant_ended_job",
+             expect_red=True,
+             red_by=["m6: the job is left"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "->pid) return take_job(ii);\n",
+                      "->pid) break;\n")]),
+        dict(by["toybox_script"], name="toybox_script_mutant_take_job",
+             expect_red=True,
+             red_by=["bad pid/job"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "(--TT.jobs.c-ii)*sizeof(*TT.jobs.v)",
+                      "--TT.jobs.c-ii")]),
+        dict(by["toybox_script"], name="toybox_script_mutant_subshell",
+             expect_red=True,
+             red_by=["missing expected output 'm6: subshell sees outer\\n'"],
+             mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
+                      "  if (!s || s[len] || ppid!=getppid()) error_exit(0);\n",
+                      "  if (1) error_exit(0);\n")]),
         dict(by["ttyd_ioctl"], name="ttyd_ioctl_mutant_poll_wait_zero",
              expect_red=True,
              red_by=['ttyc: FAILED a poll with wait 0 and nothing typed answers at once'],
@@ -32057,6 +32351,108 @@ HOSTED_MUTANTS = [
          old='if not have.equals(want) {',
          new='if false {',
          test='compilerrt',
+         why='an upstream file is not held to its digest'),
+    dict(name='toybox-hunk-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='    let _ = try tool_stdout(&argv) catch {\n        return VendorError(message: "{pin.patch} does not apply to the files it patches: {error.message}")\n    }',
+         new='    let _ = try tool_stdout(&argv) catch {\n        ""\n    }',
+         test='toybox',
+         why='a hunk of the patch that does not fit its file is accepted'),
+    dict(name='toybox-patch-reversed', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='"-F", "0", "-N", ',
+         new='"-F", "0", ',
+         test='toybox',
+         why='a patch whose change is already in the file, or reversed, is accepted'),
+    dict(name='toybox-patch-digest-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='if not have.equals(pin.patch_sha) {',
+         new='if false {',
+         test='toybox',
+         why='a patch other than the pinned one is applied'),
+    dict(name='toybox-touches-unlisted', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='if not contains(&listed, name) {',
+         new='if false {',
+         test='toybox',
+         why='a file the patch changes and the pin does not list passes'),
+    dict(name='toybox-touches-unchanged', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='if not contains(&touched, name) {',
+         new='if false {',
+         test='toybox',
+         why='a file the pin lists and the patch does not change passes'),
+    dict(name='toybox-patched-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='if not (want_sums.get(i) ?? "").equals(have_sums.get(i) ?? "") {',
+         new='if false {',
+         test='toybox',
+         why='a patched file edited by hand is not found'),
+    dict(name='toybox-patched-extra', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='if not contains(&wanted, name) {',
+         new='if false {',
+         test='toybox',
+         why='a file the patch does not make is allowed in patched/'),
+    dict(name='toybox-patched-missing', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='if not contains(&found, name) {',
+         new='if false {',
+         test='toybox',
+         why='a file the patch makes may be missing from patched/'),
+    dict(name='toybox-fuzz', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='"-p1", "-F", "0", ',
+         new='"-p1", "-F", "1", ',
+         test='toybox',
+         why='a hunk whose outermost line of context is not the file\'s is applied'),
+    dict(name='toybox-backups', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='"--no-backup-if-mismatch", ',
+         new='',
+         test='toybox',
+         why='`patch` leaves a copy of a file whose hunk lay a line off'),
+    dict(name='toybox-touches-unread', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='    let touched = try changed_files(&kept, source, into)\n',
+         new='    let touched = pin.touches.copy()\n',
+         test='toybox',
+         why='what the patch changes is taken from the pin and not from the trees'),
+    dict(name='toybox-headers-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='    same_tree("{scratch}/generated", "{package}/generated", "toybox\'s scripts make")\n',
+         new='    return\n',
+         test='toybox',
+         why='a header edited by hand is not found'),
+    dict(name='toybox-config-empty', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='if config.is_empty() {',
+         new='if false {',
+         test='toybox',
+         why='a [generate] that names no configuration turns the headers off'),
+    dict(name='toybox-dir-prefix', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='if name.starts_with("{dirs.get(i) ?? ""}/") {',
+         new='if name.starts_with("{dirs.get(i) ?? ""}") {',
+         test='toybox',
+         why='toys.h passes for a file of the directory toys'),
+    dict(name='toybox-pin-command', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/commands.saw',
+         old='            return pin_toybox(args.get(3) ?? "", args.get(4) ?? "")\n',
+         new='            return\n',
+         test='toybox',
+         why='`vendor toybox pin` does nothing and says it did'),
+    dict(name='toybox-list-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='    try same_files(&listed, &pinned, "VENDOR.toml")\n',
+         new='',
+         test='toybox',
+         why='a file only VENDOR.toml lists, or only the digests list, passes the check'),
+    dict(name='toybox-digest-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='if not have.equals(want) {',
+         new='if false {',
+         test='toybox',
          why='an upstream file is not held to its digest'),
     dict(name='image-no-exec', package=os.path.join(DRIVERS_DIR, "nscore"),
          file='src/serve.saw',
@@ -37689,6 +38085,81 @@ def _check_vendored_compilerrt(blade_bin):
             "does not apply", "a patch whose context is not the file's")
 
 
+TOYBOX_DIR = os.path.join(POSIX_DIR, "toybox")
+
+
+def _check_vendored_toybox(blade_bin):
+    """Hold the vendored toybox to its pin: `vendor toybox check` finds every
+    file of `upstream/` as `upstream.sha256` states it, the patch as
+    `VENDOR.toml` pins it, `patched/` as the patch makes it from them and
+    `generated/` as toybox's own scripts make it from `patched/` and
+    `miniconfig` (so this needs the host's `cc` and `sh`). Then a copy of the
+    package with one slip must be refused, naming the file: an upstream file
+    edited, a patched one edited, a generated header edited, and a hunk of the
+    patch whose context is not the file's, with the patch's digest kept in step
+    so that only the hunk is wrong.
+    """
+    import hashlib
+    import shutil
+    import tempfile
+
+    env = _environ()
+    env["SAWC"] = tc().sawc_env_value()
+    # Forced: a few seconds buys not trusting a stamp for a tool whose
+    # verdicts the whole run rests on.
+    _run([blade_bin, "build", "--force"], cwd=VENDOR_DIR, env=env)
+    vendor = os.path.join(VENDOR_DIR, ".build", "host", "vendor")
+    if not os.path.exists(vendor):
+        raise ToolError(f"blade built the vendor tool and left no {vendor}")
+    _run([vendor, "toybox", "check", TOYBOX_DIR])
+
+    def refused(rel, edit, text, what):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = os.path.join(tmp, "toybox")
+            shutil.copytree(TOYBOX_DIR, copy,
+                            ignore=shutil.ignore_patterns(".build"))
+            edit(copy, os.path.join(copy, rel))
+            proc = subprocess.run([vendor, "toybox", "check", copy],
+                                  capture_output=True, text=True,
+                                  env=_environ())
+        said = proc.stdout + proc.stderr
+        if proc.returncode == 0 or rel not in said or text not in said:
+            raise ToolError("`vendor toybox check` did not refuse "
+                            f"{what} ({rel}): {proc.returncode}, {said}")
+
+    def append(copy, path):
+        with open(path, "a") as f:
+            f.write("/* edited */\n")
+
+    def other_context(copy, path):
+        with open(path) as f:
+            body = f.read()
+        was = hashlib.sha256(body.encode()).hexdigest()
+        # The first hunk's context line `void xexec(char **argv);` with a
+        # trailing space, so the hunk no longer fits `lib/lib.h`.
+        body = body.replace(" void xexec(char **argv);\n",
+                            " void xexec(char **argv); \n", 1)
+        now = hashlib.sha256(body.encode()).hexdigest()
+        with open(path, "w") as f:
+            f.write(body)
+        manifest = os.path.join(copy, "VENDOR.toml")
+        with open(manifest) as f:
+            pin = f.read()
+        if was not in pin:
+            raise ToolError(f"{manifest} does not pin the digest of {path}")
+        with open(manifest, "w") as f:
+            f.write(pin.replace(was, now))
+
+    refused("upstream/lib/lib.c", append, "not the file the pin names",
+            "an upstream file edited")
+    refused("patched/lib/xwrap.c", append, "not what the patch makes",
+            "a patched file edited")
+    refused("generated/flags.h", append, "not what toybox's scripts make",
+            "a generated header edited")
+    refused("patches/spawn.patch", other_context, "does not apply",
+            "a hunk whose context is not the file's")
+
+
 def _differs(have, want):
     return have != want
 
@@ -39560,7 +40031,8 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
     `sosimage flash`, which links it with the profile's `board_link_args`;
     return the ELF it linked and what the builder printed. A flash board's
     flash image is beside the ELF (`<name>.flash.bin`); the description's
-    image is named for the case.
+    image is named for the case. A mutant's description is its tree's copy, so
+    a package row may edit it (`_case_tree`).
 
     A build key is stated in one place: a description that states `[keys]`
     for a case that names a key too (`"clock"`, `"flash_key"` or
@@ -39573,8 +40045,10 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
         # The case's package reads Espressif's pinned files through
         # `.espressif`.
         _radio_espressif()
-    description = os.path.join(TESTS_DIR, "images",
-                               case["image_file"][arch["name"]])
+    tree = _case_tree(case)
+    description = _in_tree(os.path.join(TESTS_DIR, "images",
+                                        case["image_file"][arch["name"]]),
+                           tree)
     named = [k for k in ("clock", "flash_key", "console", "console_stall",
                          "prof", "hot")
              if k in case]
@@ -39594,7 +40068,6 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
     if src and os.path.realpath(src) != os.path.realpath(
             os.path.join(KERNEL_DIR, "main.saw")):
         env = dict(env, SOSIMAGE_KERNEL=os.path.relpath(src, REPO_ROOT))
-    tree = _case_tree(case)
     if tree != REPO_ROOT:
         profile = _profile_in_tree(profile, tree, case)
     printed = _run_sosimage(packager, [
@@ -51506,7 +51979,9 @@ def main():
                              "repeatable, or one comma-separated list. Each "
                              "must turn its test red (HOSTED_MUTANTS). "
                              "`layouts` and `layouts_mutant` are the "
-                             "layout check and its red case. A "
+                             "layout check and its red case, and "
+                             "`vendored_toybox` the check of the vendored "
+                             "toybox and its refusals. A "
                              "DEVELOPMENT convenience: the GATE runs them "
                              "all, with the hosted tests")
     parser.add_argument("--full", action="store_true",
@@ -52223,14 +52698,17 @@ def main():
             # does before its hosted phase.
             _link_sawlang()
             blade_bin = _build_blade(shared_build)
-            checks = [n for n in wanted if n in ("layouts", "layouts_mutant")]
+            checks = [n for n in wanted
+                      if n in ("layouts", "layouts_mutant", "vendored_toybox")]
             if "all" in wanted:
-                checks = ["layouts", "layouts_mutant"]
+                checks = ["layouts", "layouts_mutant", "vendored_toybox"]
             wanted = [n for n in wanted if n not in checks]
             if "layouts" in checks:
                 _check_layouts(blade_bin)
             if "layouts_mutant" in checks:
                 _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
+            if "vendored_toybox" in checks:
+                _check_vendored_toybox(blade_bin)
             if wanted or not checks:
                 _test_hosted_mutants(
                     blade_bin, None if "all" in wanted else wanted)
@@ -52276,6 +52754,7 @@ def main():
                     _check_wipe_volatile()
                     _check_vendored_musl(blade_bin)
                     _check_vendored_compilerrt(blade_bin)
+                    _check_vendored_toybox(blade_bin)
                     _check_binary128_vectors()
                     _check_signal_reaches_children()
                     _check_signal_reaches_children_red()
