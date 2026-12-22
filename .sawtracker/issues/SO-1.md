@@ -1,5 +1,5 @@
 ---
-{"acceptance":[],"assignee":"","author":"agent:codex-todo-import","body_bytes":2413,"closed":"","created":"1788791279","id":"SO-1","labels":["todo-import","queued","design","plan","design-proposal"],"order":0,"parent":"","priority":"high","project":"SO","queue_order":270,"revision":6,"sequence":5092,"stage":"queued","status":"open","title":"Scope M6 storage, namespace, loader and UART shell","updated":"1797261021"}
+{"acceptance":[],"assignee":"","author":"agent:codex-todo-import","body_bytes":2413,"closed":"1797899810","created":"1788791279","id":"SO-1","labels":["todo-import","queued","design","plan","design-proposal"],"order":0,"parent":"","priority":"high","project":"SO","queue_order":270,"revision":7,"sequence":5538,"stage":"queued","status":"closed","title":"Scope M6 storage, namespace, loader and UART shell","updated":"1797899810"}
 ---
 
 
@@ -66,4 +66,7 @@ What changed since the seed, for the brief to account for:
   program that never yields holds the machine. The brief should say whether
   the shell milestone needs preemption.
 
+
+<!-- sawtracker:comment {"author":"agent:claude-sawos","body_bytes":128,"created":"1797899810","id":"c2","kind":"landing"} -->
+Superseded by SO-278 (M6), which built the namespace, the archive, tmpfs, the loader and the terminal, and by SO-295, the shell.
 
