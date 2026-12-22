@@ -281,8 +281,13 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # its arguments and fds the build input `spawnconfig`, and
                    # prints what the program writes to fds 1 and 2;
                    # depth/, a program at another depth in the tree, for the
-                   # link's paths; and split-check/, the fixture trees of
-                   # `posix_split`'s red cases)
+                   # link's paths; split-check/, the fixture trees of
+                   # `posix_split`'s red cases; and suite/, the small suite
+                   # the single-boot runner's own case runs, with its list and
+                   # `expected.toml`), and runner/ (`posixrun`, the
+                   # single-boot runner's guest side: pid 1 of a suite image,
+                   # it runs each test its list names and prints the results
+                   # `tools/posixsuite.py` judges)
 root/              # the stock root: it launches an image's processes as
                    # the plan the image builder writes for the image
                    # (`imageplan`) says; bootplan/ holds the plan's types.
@@ -312,7 +317,10 @@ tools/             # sos_runner.py (the harness: packages, cases, QEMU, every
                    # `.sawos` link, and `new`) + sosimg_dump.py +
                    # espressif.py (the fetch of Espressif's files by
                    # `espressif.pin`, as toolchain.py is of sawlang's) +
-                   # radiolink.py (the radio link's checks)
+                   # radiolink.py (the radio link's checks) +
+                   # posixsuite.py (the host side of a `suite` case: the
+                   # transcript of a single-boot run held to its
+                   # `expected.toml` and shard lists, with its fixtures)
 tools/vendor/      # the re-import tool for vendored C, a hosted Saw package:
                    # `vendor musl pin|import|check` holds a release or the
                    # vendored tree to the pin and writes what is generated

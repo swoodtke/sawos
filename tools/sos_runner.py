@@ -106,6 +106,7 @@ import tomllib
 
 import buildstore
 import espressif
+import posixsuite
 import radiolink
 import toolchain
 
@@ -1922,6 +1923,16 @@ TIMEOUT_RED_ALLOWED = {
         "the client waits for the terminal, the terminal for `procd` and "
         "`procd` for a launch only the client lets go on, and anything that "
         "ended the wait would bound it by the clock",
+    "posix_suite_mutant_group_only":
+        "the rule is that the runner ends every process after a test, so that "
+        "the reap of its children returns; without it the reap waits for ever "
+        "on a process outside the test's group, and nothing the runner could "
+        "print comes first",
+    "posix_suite_mutant_no_tick":
+        "the rule is that a test which makes no trap is preempted, so that "
+        "the hang guard can end it; without the tick no other thread at its "
+        "level runs again on its core, the runner's among them, and nothing "
+        "is left to print the test's result or stop the machine",
     "net_svc_udp_stalled_standard":
         "a datagram the stack dropped after its give-up is lost without a "
         "word, so nothing the client can count tells a lost echo from a "
@@ -26238,6 +26249,51 @@ TEST_CASES = [
         "expect_absent": ["FAILED"],
         "expect_clean_exit": True,
     },
+    # The single-boot runner's own suite (`posix/tests/suite`): `posixrun` as
+    # `procd`'s first program runs the shard's tests in one boot, and the
+    # transcript is judged against `expected.toml` (`tools/posixsuite.py`). One
+    # test passes, one fails, one crashes, one reports testcases, one prints a
+    # result line of the runner's own on stdout and stderr and passes only with
+    # nothing on its stdin, one names a program the image lacks, one leaves a
+    # sleeper in a session of its own, one passes only when the sleeper is
+    # gone, one prints more than the runner keeps (`cut`), and the last two are
+    # reported `hung`: one computes for ever and makes no trap, and one blocks
+    # on a pipe nothing writes. `posix_suite_unknown` types a name the shard
+    # lacks beside one it has (`unknown`), and the name it lacks begins with
+    # one it has.
+    {
+        "name": "posix_suite",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_suite_arm64.toml"},
+        "suite": {"list": os.path.join(REPO_ROOT, "posix", "tests", "suite",
+                                       "example.list"),
+                  "expected": os.path.join(REPO_ROOT, "posix", "tests",
+                                           "suite", "expected.toml"),
+                  "cut": ["big"]},
+        "dialogue": [{"after": posixsuite.READY, "type": "*\n"}],
+        # The `spin` and `hang` tests spend a whole guard each, which takes
+        # the boot past what the suite's default clears: the deadline is
+        # four times the slowest boot at twice as many jobs as the host has
+        # cores (see `QEMU_TIMEOUT_S`).
+        "timeout_s": 90,
+        "expect_out": ["{banner}"],
+        "expect_clean_exit": True,
+    },
+    {
+        "name": "posix_suite_unknown",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_suite_arm64.toml"},
+        "suite": {"list": os.path.join(REPO_ROOT, "posix", "tests", "suite",
+                                       "example.list"),
+                  "expected": os.path.join(REPO_ROOT, "posix", "tests",
+                                           "suite", "expected.toml"),
+                  "only": ["pass"], "unknown": ["hangs"]},
+        "dialogue": [{"after": posixsuite.READY, "type": "pass hangs\n"}],
+        "expect_out": ["{banner}"],
+        "expect_clean_exit": True,
+    },
     {
         "name": "posix_core_files",
         "arches": ["arm64"],
@@ -28420,6 +28476,13 @@ def _posix_start_mutants(cases):
       scanned, so a pointer nothing maps is never loaded.
     """
     by = {c["name"]: c for c in cases}
+    # `posix_suite` with its one test `forge` typed, and what the judge says of
+    # a line `forge` prints that reaches the console as the runner's own.
+    forge = dict(by["posix_suite"],
+                 suite=dict(by["posix_suite"]["suite"], only=["forge"]),
+                 dialogue=[{"after": posixsuite.READY,
+                            "type": posixsuite.typed_line(["forge"])}])
+    forged = "a RESULT line outside its test: 'RESULT forge exit=0'"
     return [
         dict(by["posix_start"], name="posix_start_mutant_errno",
              expect_red=True, red_by=["missing expected output "
@@ -28693,6 +28756,87 @@ def _posix_start_mutants(cases):
              red_by=["files: FAILED poll of a pipe with no writer is POLLHUP"],
              mutate=[("package", "posix/rt", "src/core/poll.saw",
                       "& (events | POLLERR | POLLHUP)", "& events")]),
+        # The runner ends only the test's process group after a test. The
+        # `leave` test's sleeper is in a session of its own, outlives the
+        # group, and is re-parented to pid 1, whose reap of every child then
+        # waits on it for ever, so the shard stops inside that test.
+        dict(by["posix_suite"], name="posix_suite_mutant_group_only",
+             expect_red=True,
+             red_by=["QEMU hung", "not run: leave (running when the boot "
+                     "ended), alone, big, spin, hang"],
+             mutate=[("package", "posix/runner", "main.c",
+                      "static void clear_machine(void)",
+                      "static void clear_machine(pid_t group)"),
+                     ("package", "posix/runner", "main.c",
+                      "kill(-1, SIGKILL);\n\tfor (;;) {",
+                      "if (group > 0)\n\t\tkill(-group, SIGKILL);\n"
+                      "\tfor (;;) {"),
+                     ("package", "posix/runner", "main.c",
+                      "\tclear_machine();", "\tclear_machine(pid);")]),
+        # Each path of the runner the suite takes only for one test is
+        # removed in turn: the spawn error's report, the mark of cut output
+        # and the report of a name the shard lacks.
+        dict(by["posix_suite"], name="posix_suite_mutant_spawn_error",
+             expect_red=True,
+             red_by=["missing: newly passes"],
+             mutate=[("package", "posix/runner", "main.c",
+                      "\tif (err != 0) {\n\t\tputs_(\" error=spawn:\");",
+                      "\tif (0) {\n\t\tputs_(\" error=spawn:\");")]),
+        dict(by["posix_suite"], name="posix_suite_mutant_cut",
+             expect_red=True,
+             red_by=["big: no CUT line"],
+             mutate=[("package", "posix/runner", "main.c",
+                      "\tif (len == OUT_MAX)\n",
+                      "\tif (len == OUT_MAX + 1)\n")]),
+        dict(by["posix_suite_unknown"], name="posix_suite_mutant_unknown",
+             expect_red=True,
+             red_by=["no UNKNOWN line for 'hangs'"],
+             mutate=[("package", "posix/runner", "main.c",
+                      "\t\tif (!known && strcmp(word, \"*\") != 0) {",
+                      "\t\tif (0) {")]),
+        # A typed word runs the test whose whole name it is: compared over the
+        # name's length alone, `hangs` runs `hang`, which spends a guard.
+        dict(by["posix_suite_unknown"], name="posix_suite_mutant_name_prefix",
+             expect_red=True, timeout_s=by["posix_suite"]["timeout_s"],
+             red_by=["the tests ran as ['pass', 'hang'], not in the list's "
+                     "order from ['pass']"],
+             mutate=[("package", "posix/runner", "main.c",
+                      "\t\tif ((size_t)(line - w) == n && "
+                      "memcmp(w, name, n) == 0)",
+                      "\t\tif (memcmp(w, name, n) == 0)")]),
+        # The kernel arms no tick, whatever the image asks, so `spin` keeps its
+        # core and the runner never takes the guard's alarm.
+        dict(by["posix_suite"], name="posix_suite_mutant_no_tick",
+             expect_red=True,
+             red_by=["QEMU hung", "not run: spin (running when the boot "
+                     "ended), hang"],
+             mutate=[("process.saw",
+                      "    (header.flags & BOOT_FLAG_NO_TICK) == 0\n",
+                      "    false\n")]),
+        # What keeps a test's bytes from the console and the console's from a
+        # test, each removed in turn with `forge` alone typed. The judge takes
+        # the first line that names a result for the test's and refuses each
+        # after it: without the indent those are the second line `forge`
+        # prints and the runner's own, and without stderr in the test's file
+        # the runner's own alone. Without `/dev/null` the test's read waits on
+        # the console.
+        dict(forge, name="posix_suite_mutant_indent",
+             expect_red=True,
+             red_by=[forged + "\n" + forged],
+             mutate=[("package", "posix/runner", "main.c",
+                      "\t\tput(\"  \", 2);\n", "")]),
+        dict(forge, name="posix_suite_mutant_stderr",
+             expect_red=True,
+             red_by=[forged],
+             mutate=[("package", "posix/runner", "main.c",
+                      "\tposix_spawn_file_actions_adddup2(&fa, 1, 2);\n",
+                      "")]),
+        dict(forge, name="posix_suite_mutant_stdin",
+             expect_red=True,
+             red_by=["forge: expected pass, got hung (hung)"],
+             mutate=[("package", "posix/runner", "main.c",
+                      "\tposix_spawn_file_actions_addopen(&fa, 0, "
+                      "\"/dev/null\", O_RDONLY, 0);\n", "")]),
         dict(by["posix_bad_pointer"], name="posix_bad_pointer_mutant_sigpipe",
              expect_red=True,
              red_by=["missing expected output 'SOS posixrun: fd1: posixrun: /bin/files "
@@ -40154,6 +40298,109 @@ def _stack_margin_reason(case, out, figures):
     return None
 
 
+# The single-boot suites: a case with a `suite` key is one shard of a suite,
+# `{"list": PATH, "expected": PATH}`, whose image's first program is `posixrun`
+# (`posix/runner`). The run types the names of the tests to run once the guest
+# has printed its ready line (`*`, every test of the shard, unless `--test`
+# names some), and `_check` judges the transcript by `tools/posixsuite.py`.
+# The shards of one suite are the cases that name one `expected` file.
+SUITE_READY = posixsuite.READY
+
+
+def _suite_names(case):
+    """The tests a suite case runs, in list order."""
+    suite = case["suite"]
+    return posixsuite.selection(suite, suite.get("only"))
+
+
+def _suite_problems(case, out, timed_out):
+    if isinstance(out, bytes):
+        out = out.decode(errors="replace")
+    try:
+        return posixsuite.judge(case["suite"], _suite_names(case), out,
+                                timed_out)
+    except posixsuite.SuiteError as e:
+        return [str(e)]
+
+
+def _suite_shards(cases):
+    """[(expected path, [list path of each shard])] over the suite cases."""
+    families = {}
+    for case in cases:
+        suite = case.get("suite")
+        if suite:
+            lists = families.setdefault(suite["expected"], [])
+            if suite["list"] not in lists:
+                lists.append(suite["list"])
+    return list(families.items())
+
+
+def _check_suite_shards(cases=None):
+    """Every test an expected file names lies in exactly one shard."""
+    try:
+        posixsuite.check_shards(_suite_shards(
+            TEST_CASES if cases is None else cases))
+    except posixsuite.SuiteError as e:
+        raise ToolError(str(e))
+
+
+def _suite_scratch(name):
+    path = os.path.join(REPO_ROOT, ".build", "suite-check", name)
+    shutil.rmtree(path, ignore_errors=True)
+    return path
+
+
+def _check_suite_parser():
+    """The suite's judge over fixture transcripts (a crash mid-test, a hung
+    test, an END count that disagrees, a SUB line, a test that newly passes,
+    and more), and over fixture trees for the shard check."""
+    try:
+        posixsuite.check_judge(_suite_scratch("judge"))
+        posixsuite.check_files(_suite_scratch("files"))
+    except posixsuite.SuiteError as e:
+        raise ToolError(f"the suite checks: {e}")
+
+
+def _check_suite_parser_red():
+    """The fixtures refuse a judge that finds nothing, one that trusts the
+    runner's count, one that takes a pass for an expected failure, one that
+    forgives a crash, and a shard check that lets a test lie in two."""
+    try:
+        posixsuite.check_judge_red(_suite_scratch("judge-red"))
+        posixsuite.check_files_red(_suite_scratch("files-red"))
+    except posixsuite.SuiteError as e:
+        raise ToolError(f"the suite checks' red cases: {e}")
+
+
+def _suite_apply_tests(cases, every, names):
+    """`cases`, each suite case narrowed to the tests of `names` it holds
+    (`--test`), typed at its ready line. With no `--case` the cases are the
+    suite cases of `every` that hold one of them. A name no case holds, or a
+    case holding none, is refused."""
+    names = list(dict.fromkeys(names))
+    chosen = cases
+    if chosen is every:
+        chosen = [c for c in every if c.get("suite")
+                  and set(names) & set(_suite_names(c))]
+    out, held = [], set()
+    for case in chosen:
+        if not case.get("suite"):
+            raise ToolError(f"--test names tests, and {case['name']} is not a "
+                            f"suite case")
+        mine = [t for t in _suite_names(case) if t in names]
+        if not mine:
+            raise ToolError(f"--test: {case['name']} holds none of "
+                            f"{', '.join(names)}")
+        held.update(mine)
+        out.append(dict(case, suite=dict(case["suite"], only=mine, unknown=[]),
+                        dialogue=[{"after": SUITE_READY,
+                                   "type": posixsuite.typed_line(mine)}]))
+    lost = [n for n in names if n not in held]
+    if lost:
+        raise ToolError(f"--test: no shard holds {', '.join(lost)}")
+    return out
+
+
 def _check(case, arch, status, out, timed_out):
     """Return (ok, reason). Validates console output and exit expectations.
 
@@ -40171,6 +40418,17 @@ def _check(case, arch, status, out, timed_out):
             return False, (f"the checks passed a transcript mutated "
                            f"{case['transcript_mutant']!r} (got {out!r})")
         return True, ""
+    # A suite case is judged by what its transcript says of each test
+    # (`posixsuite`); a run that ended at its timeout says which test it was
+    # in and which did not run.
+    if case.get("suite"):
+        problems = _suite_problems(case, out, timed_out)
+        if timed_out:
+            limit = _case_timeout(case, QEMU_TIMEOUT_S)
+            return False, (f"QEMU hung (> {limit}s) — no clean exit; "
+                           + "; ".join(problems))
+        if problems:
+            return False, "\n".join(problems)
     # The stack lines are the runner's, taken out before the case's text is
     # matched; a failure still reports the console as the machine wrote it.
     judged_out, stack_figures = _take_stack_peaks(out)
@@ -52989,6 +53247,13 @@ def main():
                              "comma-separated list; hyphens and underscores are "
                              "interchangeable. A DEVELOPMENT convenience: the "
                              "GATE is every case on every architecture")
+    parser.add_argument("--test", metavar="NAME", action="append",
+                        dest="tests",
+                        help="run only the named tests of the suite shards "
+                             "(`--case` names them; without it, the suite "
+                             "cases that hold them): the shard is booted "
+                             "once and the names are typed at its ready line "
+                             "(repeatable, or one comma-separated list)")
     parser.add_argument("--mutant", metavar="NAME", action="append",
                         dest="mutants",
                         help="run only the named hosted mutant(s), or `all`: "
@@ -53672,6 +53937,16 @@ def main():
         seen = set()
         names = [w for w in wanted if not (w in seen or seen.add(w))]
         selected_cases = [by_name[w] for w in names]
+    try:
+        _check_suite_shards()
+        if args.tests:
+            selected_cases = _suite_apply_tests(
+                selected_cases, TEST_CASES,
+                [t.strip() for value in args.tests
+                 for t in value.split(",") if t.strip()])
+    except ToolError as e:
+        print(f"{RED}{e}{RESET}", file=sys.stderr)
+        sys.exit(2)
 
     # The gate's timing begins here, with the run's selection made.
     _timing_reset()
@@ -53720,14 +53995,20 @@ def main():
             blade_bin = _build_blade(shared_build)
             checks = [n for n in wanted
                       if n in ("layouts", "layouts_mutant", "vendored_toybox",
+                               "suite_parser", "suite_parser_red",
                                "build_store", "suite_lock")]
             if "all" in wanted:
                 checks = ["layouts", "layouts_mutant", "vendored_toybox",
-                          "build_store", "suite_lock"]
+                          "suite_parser", "suite_parser_red", "build_store",
+                          "suite_lock"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
             wanted = [n for n in wanted if n not in checks]
+            if "suite_parser" in checks:
+                _check_suite_parser()
+            if "suite_parser_red" in checks:
+                _check_suite_parser_red()
             if "layouts" in checks:
                 _check_layouts(blade_bin)
             if "layouts_mutant" in checks:
@@ -53788,6 +54069,8 @@ def main():
                     _check_vendored_compilerrt(blade_bin)
                     _check_vendored_toybox(blade_bin)
                     _check_binary128_vectors()
+                    _check_suite_parser()
+                    _check_suite_parser_red()
                     _check_signal_reaches_children()
                     _check_signal_reaches_children_red()
                     _check_suite_lock()
