@@ -573,12 +573,14 @@ and a wait scans, is replaced by this:
 >   of what was there. The wait then takes the first attachment. One that is no
 >   longer ready is dropped from the list and the next is taken. With none
 >   left the thread parks.
-> - *A parked thread.* When a level rises, the attachment joins, or keeps its
->   place if it is on the list, and in either case the first ready attachment
->   on the list goes to one parked thread, if there is one. So a second
->   message on a connection whose first is not yet taken wakes a second
->   thread. A Timer that another thread's wait finds due is a level that rises
->   there, and wakes a parked thread as its interrupt would.
+> - *A parked thread.* When a level rises, or an attachment is made on an
+>   object already ready, the attachment joins, or keeps its place if it is on
+>   the list, and in either case the first ready attachment on the list goes
+>   to one parked thread, if there is one. So a second message on a connection
+>   whose first is not yet taken wakes a second thread, and so does another
+>   thread's attach of something ready. A Timer that another thread's wait
+>   finds due is a level that rises there, and wakes a parked thread as its
+>   interrupt would. Joining after a delivery or a refusal wakes nobody.
 > - *A refused delivery* (§2.9) answers the wait with its status and spends
 >   nothing. The attachment goes to the end, so the next wait is offered what
 >   follows it, and is offered it again only when its turn comes round.
