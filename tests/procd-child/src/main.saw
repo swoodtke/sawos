@@ -29,6 +29,21 @@
 //!     one says the machine's slab is full, says so, and stays until that
 //!     line is answered. A process that stays holds its attachments, and ends
 //!     when the line is abandoned, which is when its parent ends;
+//!   - `deaf`: lets its signal pipe go, says it is ready, and stays until that
+//!     line is answered;
+//!   - `ceilings`: says whether each of its rights ceilings leaves out what a
+//!     process of `procd`'s may not have, and what a mint under them carries;
+//!   - `keep`: says it is ready, keeps the claim the answer carries and says
+//!     so, and waits for ever on its signal pipe;
+//!   - `lend`: spawns `hang`, posts a `Wait` on it, gives its parent the claim
+//!     and exits;
+//!   - `late`: says it is ready, which its parent answers when it has sent
+//!     more signals than the signal pipe holds, takes them all and says so,
+//!     then takes the last of them, sent again;
+//!   - `lateexec`: as `late`, but execs `execdrain` with the signals still
+//!     untaken, taking those before the fence as it waits for it;
+//!   - `execdrain`: what `lateexec` becomes: takes the signals held across the
+//!     exec to the last;
 //!   - `grand`: spawns `exit 4` through the namespace inlet it was given, with
 //!     its own fd 1, waits for it and says how it ended;
 //!   - `first`: a first program of an image: checks that it is pid 1 with no
@@ -45,8 +60,9 @@
 //!
 //! A program given no fd 1 says nothing.
 
-import sos.{AttachMode, BootHandle, BootHandleKind, BootSet, MapAccess, PipeAreas, PipeHandles,
-            PipeInlet, PipeOutlet, PipeReply, PipeRequest, SosStatus, SystemRight, PIPE_BODY_BYTES}
+import sos.{AttachMode, BootHandle, BootHandleKind, BootSet, MapAccess, MemoryRight, PipeAreas, PipeHandles,
+            PipeInlet, PipeOutlet, PipeReply, PipeRequest, PoolRight, ProcessRight, SosStatus, SystemRight,
+            PIPE_BODY_BYTES}
 import procproto.{FD_ROOM, FLAG_EXEC, PROCS_MAX, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcRequest, RECORD_EXEC, SignalMessage, status_exited,
                   TAG_NAMESPACE, TAG_PIPED,
                   TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
@@ -259,6 +275,180 @@ func poll_signal(out: &PipeOutlet, tries: Int) -> Got {
 /// The most turns a program polls its signal pipe for a message that must
 /// already be there.
 static POLLS: Int = 20_000
+
+/// The last signal of the flood `late` and `lateexec` are sent, and how many
+/// it holds, each a different one (`tests/procd-parent`'s `flood`).
+static FLOOD_LAST: Int = 60
+static FLOOD_COUNT: Int = 40
+
+/// `late`: every signal of a flood longer than the ring, taken once each.
+@inline(never)
+func mode_late(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
+    guard let signals = sig_rec.take_outlet() else { return EXIT_FAILED }
+    procdkit.say(&fd, "child: ready")
+    var seen: UInt64 = 0
+    var taken = 0
+    while taken < FLOOD_COUNT {
+        let got = poll_signal(&signals, POLLS)
+        if got.kind != 1 {
+            procdkit.say(&fd, "FAILED: child: a signal past the {taken} taken never came")
+            return EXIT_FAILED
+        }
+        let bit = (1 as UInt64) << ((got.signal - 1) as UInt64)
+        if (seen & bit) != 0 {
+            procdkit.say(&fd, "FAILED: child: signal {got.signal} came twice")
+            return EXIT_FAILED
+        }
+        seen = seen | bit
+        taken = taken + 1
+    }
+    procdkit.say(&fd, "child: took every signal of the flood")
+    let again = poll_signal(&signals, POLLS)
+    procdkit.check(&fd, again.kind == 1 && again.signal == FLOOD_LAST,
+                   "child: took the last signal again")
+    if again.kind != 1 { return EXIT_FAILED }
+    EXIT_OK
+}
+
+/// `lateexec`: an exec begun while the ring is full, so the fence has no room
+/// until this process has taken a signal.
+@inline(never)
+func mode_lateexec(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard let conns = filler_conns(&var set) else { return EXIT_FAILED }
+    let (ns, proc) = move conns
+    guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
+    guard let signals = sig_rec.take_outlet() else { return EXIT_FAILED }
+    procdkit.say(&fd, "child: ready")
+    var argv = Vector<String>()
+    try! argv.push("/bin/child")
+    try! argv.push("execdrain")
+    if procdkit.begin(&ns, &proc, &argv, FLAG_EXEC, 0, true, 0) != 0 {
+        procdkit.say(&fd, "FAILED: child: the exec is begun")
+        return EXIT_FAILED
+    }
+    var taken = 0
+    while {
+        let got = poll_signal(&signals, POLLS)
+        if got.kind == 2 { break }
+        if got.kind == 0 {
+            procdkit.say(&fd, "FAILED: child: the fence never came after the ring's signals")
+            return EXIT_FAILED
+        }
+        taken = taken + 1
+    }
+    procdkit.check(&fd, taken > 0 && taken < FLOOD_COUNT,
+                   "child: the fence came behind the signals a full ring held")
+    let sibling = try fd!.mint() catch { return EXIT_FAILED }
+    if procdkit.spawn_fd(&proc, move sibling) != 0 {
+        procdkit.say(&fd, "FAILED: child: the exec's fds are carried")
+        return EXIT_FAILED
+    }
+    let go = procdkit.spawn_go(&proc)
+    procdkit.say(&fd, "FAILED: child: the exec returned {go.0}")
+    EXIT_FAILED
+}
+
+/// `execdrain`: the signals held across the exec, more than a ring holds,
+/// to the last.
+@inline(never)
+func mode_execdrain(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
+    guard let signals = sig_rec.take_outlet() else { return EXIT_FAILED }
+    while {
+        let got = poll_signal(&signals, POLLS)
+        if got.kind != 1 {
+            procdkit.say(&fd, "FAILED: child: a signal held across the exec never came")
+            return EXIT_FAILED
+        }
+        if got.signal == FLOOD_LAST { break }
+    }
+    procdkit.say(&fd, "child: execdrain took the last signal held across the exec")
+    EXIT_OK
+}
+
+/// `deaf`: its signal pipe let go, in a frame of its own.
+@inline(never)
+func mode_deaf(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    let _ = set.take(TAG_SIGNALS)
+    procdkit.say(&fd, "child: ready")
+    EXIT_OK
+}
+
+/// Whether a ceiling holds every bit of `kept` and none of `out`.
+func ceiling_is(held: Result<UInt32, SosStatus>, kept: UInt32, out: UInt32) -> Bool {
+    let word = try held catch { return false }
+    (word & kept) == kept && (word & out) == 0
+}
+
+/// `ceilings`: the ceilings the process was given, read through its own
+/// Process handle, which was minted under one of them, and an allocation of
+/// a pool, which is minted under another.
+@inline(never)
+func mode_ceilings(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    let spawner = (SystemRight.ProcessCreate | SystemRight.Mint | SystemRight.Shutdown
+                   | SystemRight.SlabDonate)
+    let own = ProcessRight.Exit | ProcessRight.Map | ProcessRight.PipeCreate | ProcessRight.Stats
+    let kept = (MemoryRight.Map | MemoryRight.MapWrite | MemoryRight.Extend | MemoryRight.Mint
+                | MemoryRight.Transfer)
+    let left_out = MemoryRight.MapExecute as UInt32
+    borrow let me = sosmain.context().process() {
+        procdkit.check(&fd, ceiling_is(me.system_ceiling(), SystemRight.ProcessSelf as UInt32, spawner),
+                       "child: its System ceiling holds no right of a spawner")
+        procdkit.check(&fd, ceiling_is(me.process_ceiling(), own, ProcessRight.Kill as UInt32),
+                       "child: its Process ceiling holds no Kill")
+        procdkit.check(&fd, ceiling_is(me.rights(), own, ProcessRight.Kill as UInt32),
+                       "child: nor does its own Process handle")
+        procdkit.check(&fd, ceiling_is(me.memory_ceiling(), kept, left_out),
+                       "child: its Memory ceiling holds no MapExecute")
+        procdkit.check(&fd, ceiling_is(me.pool_ceiling(), kept | (PoolRight.Allocate as UInt32), left_out),
+                       "child: nor does its Pool ceiling")
+    }
+    guard var pool_rec = set.take(TAG_POOL) else { return EXIT_FAILED }
+    guard let pool = pool_rec.take_pool() else { return EXIT_FAILED }
+    let memory = try pool.allocate(len: 4096) catch {
+        procdkit.say(&fd, "FAILED: child: memory is allocated")
+        return EXIT_FAILED
+    }
+    procdkit.check(&fd, ceiling_is(memory.rights(), MemoryRight.Map | MemoryRight.MapWrite, left_out),
+                   "child: nor does an allocation of its pool")
+    EXIT_OK
+}
+
+/// `keep`: the claim the parent gives it, held until it ends.
+@inline(never)
+func mode_keep(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard let claim = procdkit.say_for_claim(&fd, "child: ready") else {
+        procdkit.say(&fd, "FAILED: child: a claim is given with the answer")
+        return EXIT_FAILED
+    }
+    procdkit.say(&fd, "child: kept")
+    let code = stall_park(&var set)
+    let _ = move claim
+    code
+}
+
+/// `lend`: a `Wait` posted on a child that does not end, whose claim another
+/// process holds when this one ends.
+@inline(never)
+func mode_lend(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard let conns = filler_conns(&var set) else { return EXIT_FAILED }
+    let (ns, proc) = move conns
+    var argv = Vector<String>()
+    try! argv.push("/bin/child")
+    try! argv.push("hang")
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, 0, 0, None)
+    if errno != 0 {
+        procdkit.say(&fd, "FAILED: child: its own child is spawned")
+        return EXIT_FAILED
+    }
+    let claim = try procdkit.post_wait(&proc, pid) catch {
+        procdkit.say(&fd, "FAILED: child: a Wait is posted")
+        return EXIT_FAILED
+    }
+    procdkit.say_with_claim(&fd, "child: lent", move claim)
+    EXIT_OK
+}
 
 /// An exec of `mode` with the sink as its fd 1: `NO_ANSWER` for a successful
 /// one, whose caller nothing answers, and the errno of the first step to fail
@@ -689,6 +879,27 @@ func main() unsafe -> Int {
     }
     if facts.mode.equals("grand") {
         return mode_grand(&facts, &var set, &fd)
+    }
+    if facts.mode.equals("deaf") {
+        return mode_deaf(&var set, &fd)
+    }
+    if facts.mode.equals("ceilings") {
+        return mode_ceilings(&var set, &fd)
+    }
+    if facts.mode.equals("keep") {
+        return mode_keep(&var set, &fd)
+    }
+    if facts.mode.equals("lend") {
+        return mode_lend(&var set, &fd)
+    }
+    if facts.mode.equals("late") {
+        return mode_late(&var set, &fd)
+    }
+    if facts.mode.equals("lateexec") {
+        return mode_lateexec(&var set, &fd)
+    }
+    if facts.mode.equals("execdrain") {
+        return mode_execdrain(&var set, &fd)
     }
     if facts.mode.equals("filler") {
         return mode_filler(&var set, &fd)

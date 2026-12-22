@@ -18,7 +18,8 @@
 //!     for d in core.take_answers(): answer d.ticket with d.reply
 //! when a process ends:        core.died(kernel pid, death record)
 //! when a connection's peer is gone: core.disconnect(c)
-//! when a signal pipe has room again: core.ring_has_room(kernel pid)
+//! when a signal pipe the core asked the host to watch has room again:
+//!     core.ring_has_room(kernel pid)
 //! when core.ended() is Some: pid 1 ended with that status; stop
 //! ```
 //!
@@ -152,7 +153,9 @@ public struct Proc {
     held: SigSet,
     /// Signals a full ring has not taken yet.
     backlog: SigSet,
-    /// Whether the exec's fence is still to be posted: the ring was full.
+    /// Whether an exec's fence is still to be posted: the ring was full. The
+    /// caller waits for it before anything else, so it is owed even when the
+    /// exec is abandoned first.
     fence_due: Bool,
 }
 
@@ -559,7 +562,6 @@ extension Procd<H: Host> {
     /// started.
     func end_hold(&var self, idx: Int) {
         self.procs[idx].holding = false
-        self.procs[idx].fence_due = false
         if self.procs[idx].zombie || not self.procs[idx].live {
             self.procs[idx].held.clear()
             return
@@ -649,6 +651,7 @@ extension Procd<H: Host> {
             self.procs[owner].held = self.procs[owner].backlog
             self.procs[owner].backlog.clear()
             self.procs[owner].fence_due = not self.host.post_fence(self.procs[owner].kpid)
+            if self.procs[owner].fence_due { self.host.watch_room(self.procs[owner].kpid) }
         }
         self.spawns[c] = Spawn(active: true, image: handles[0], ns: handles[1], exec: exec,
                                flags: b.flags, pgroup: b.pgroup, blocked: b.blocked,
@@ -912,6 +915,7 @@ extension Procd<H: Host> {
         try! self.retired.push(old_kpid)
         self.close_conn(c)
         self.procs[caller].kpid = kpid
+        self.procs[caller].fence_due = false
         self.procs[caller].conn = conn
         try self.host.start(kpid) catch {
             self.host.kill(kpid, SIGKILL)
@@ -1089,36 +1093,46 @@ extension Procd<H: Host> {
     }
 
     /// Posts `signal` to the process at table index `idx`: held across an
-    /// exec, kept as a pending bit while the ring is full, else posted.
+    /// exec, kept as a pending bit while the ring is full, else posted. The
+    /// host is asked again to watch a full ring for each signal kept, since it
+    /// may not have been able to before.
     func deliver(&var self, idx: Int, signal: Int, sender: Int) {
         if not self.procs[idx].live || self.procs[idx].zombie { return }
         if self.procs[idx].holding {
             self.procs[idx].held.add(signal, sender)
+            if self.procs[idx].fence_due { self.host.watch_room(self.procs[idx].kpid) }
             return
         }
         if self.procs[idx].backlog.has(signal) {
             self.procs[idx].backlog.add(signal, sender)
+            self.host.watch_room(self.procs[idx].kpid)
             return
         }
         if not self.host.post_signal(self.procs[idx].kpid, signal, sender) {
             self.procs[idx].backlog.add(signal, sender)
+            self.host.watch_room(self.procs[idx].kpid)
         }
     }
 
-    /// The process's signal pipe has room again: the signals a full ring
-    /// kept as pending bits are posted, lowest first, until it fills.
+    /// The process's signal pipe has room again: a fence still due is posted,
+    /// and then the signals a full ring kept as pending bits, lowest first,
+    /// until it fills, when the host is asked to watch it again.
     public func ring_has_room(&var self, kpid: Int) {
         let idx = self.find_kpid(kpid)
         if idx < 0 { return }
-        if self.procs[idx].holding {
+        if self.procs[idx].holding || self.procs[idx].fence_due {
             if self.procs[idx].fence_due && self.host.post_fence(kpid) {
                 self.procs[idx].fence_due = false
             }
-            return
+            if self.procs[idx].fence_due { self.host.watch_room(kpid) }
+            if self.procs[idx].holding || self.procs[idx].fence_due { return }
         }
         while let signal = self.procs[idx].backlog.first() {
             let sender = self.procs[idx].backlog.sender(signal)
-            if not self.host.post_signal(kpid, signal, sender) { return }
+            if not self.host.post_signal(kpid, signal, sender) {
+                self.host.watch_room(kpid)
+                return
+            }
             self.procs[idx].backlog.remove(signal)
         }
     }
@@ -1190,6 +1204,7 @@ extension Procd<H: Host> {
         self.procs[idx].status = status
         self.procs[idx].kpid = -1
         self.procs[idx].holding = false
+        self.procs[idx].fence_due = false
         self.procs[idx].held.clear()
         self.procs[idx].backlog.clear()
         if self.procs[idx].conn >= 0 { self.close_conn(self.procs[idx].conn) }

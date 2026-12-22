@@ -26056,6 +26056,10 @@ TEST_CASES = [
     {
         "name": "procd_spawn",
         "arches": ["arm64"],
+        # Its boot, and those of the cases made from it, take more of a
+        # loaded host than the suite's default clears: the deadline is four
+        # times the slowest there (see `QEMU_TIMEOUT_S`).
+        "timeout_s": 120,
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "image_file": {"arm64": "procd_spawn_arm64.toml"},
         "expect_out": ["{banner}"] + PROCD_SPAWN_OUT + ["root: client ended status=65536"],
@@ -26070,6 +26074,7 @@ TEST_CASES = [
     {
         "name": "procd_spawn_einval",
         "arches": ["arm64"],
+        "timeout_s": 120,
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "image_file": {"arm64": "procd_spawn_arm64.toml"},
         "expect_out": ["{banner}", PROCD_SPAWN_OUT[1], PROCD_SPAWN_OUT[4],
@@ -26081,6 +26086,7 @@ TEST_CASES = [
     {
         "name": "procd_spawn_eacces",
         "arches": ["arm64"],
+        "timeout_s": 120,
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "image_file": {"arm64": "procd_spawn_arm64.toml"},
         "expect_out": ["{banner}", PROCD_SPAWN_OUT[0],
@@ -28624,6 +28630,7 @@ def _procd_scenarios():
             "arches": ["arm64"],
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "image_file": {"arm64": "procd_spawn_arm64.toml"},
+            "timeout_s": 120,
             "expect_out": ["{banner}"] + lines + ["root: client ended status=65536"],
             "expect_absent": ["FAILED"],
             "expect_tail": "root: client ended status=65536",
@@ -29337,6 +29344,224 @@ def _procd_log_red(cases):
 
 
 TEST_CASES += _procd_log_red(TEST_CASES)
+
+
+def _procd_life(cases):
+    """What `procd` keeps of its clients ends with them, and what they are
+    owed comes.
+
+    The scenarios of `tests/procd-parent`, in the `procd_spawn` image:
+
+    - `procd_letgo`: a third process holds the claim of a `Wait`, and one
+      SIGKILL ends it and the child waited for, both in one turn of `procd`'s
+      loop, so its next wait delivers a claim let go while the child's death
+      is unread. `procd` serves on, and the next `Wait` answers the child.
+    - `procd_orphanwait`: a process ends with a `Wait` held whose claim another
+      process has: the obligation goes with the process, so the claim is
+      told and does not wait for ever.
+    - `procd_ring`: a process is sent more signals than its pipe holds before
+      it takes any; it takes each once, and one of them again when it is sent
+      again.
+    - `procd_ringexec`: an exec begun with the ring full has its fence once
+      there is room, and the new image, whose own ring the held signals fill,
+      takes them to the last.
+    - `procd_ringkill`: two processes whose rings are full, each watched for
+      room, end in one turn of the loop.
+    - `procd_ringclosed`: a process lets its signal pipe go and is sent
+      signals: a pipe nobody takes from is not watched, since its level is
+      ready for ever.
+    - `procd_ceilings`: a child reads its own rights ceilings: no `MapExecute`
+      of a Memory or a Pool, no right of a spawner, and no `Kill`, its own
+      Process handle's included.
+
+    And two images of their own:
+
+    - `procd_churn`: a first program spawns and reaps more children than the
+      tables of `procd`'s arena have rows for.
+    - `procd_slot`: a new process takes the slot of one whose death `procd` has
+      read and the Waiter not yet delivered.
+
+    `procd_stop_post` is a build whose post of a signal answers
+    `QuotaExceeded`, which the budget does not allow: `procd` stops and says
+    so. `procd_stop_room` is `procd_ring`'s scenario, run from the client
+    directly, in a build whose `Add` of a pipe's room answers the same.
+
+    The mutants, each of one rule:
+
+    - `procd_letgo_mutant_late`: a claim's delivery is acted on after the
+      deaths are read, so its wait is answered first and the key it is then
+      taken off under is gone.
+    - `procd_orphanwait_mutant_kept`: a connection's requests outlive it.
+    - `procd_ring_mutant_unwatched`: the host does not watch a full ring.
+    - `procd_ring_mutant_unread`: the loop does not act on the room.
+    - `procd_ringexec_mutant_unwatched`: as the first, for the fence.
+    - `procd_ringkill_mutant_delivered`: the delivery of room is not recorded
+      before the deaths are read.
+    - `procd_ringclosed_mutant_kept` and `procd_stop_post_mutant_unsaid`: the
+      inlet of a pipe nobody takes from is kept, and the post's refusal is not
+      recorded. Either way the watch for room is ready each time it is made,
+      which a count of its deliveries turns into a line.
+    - `procd_stop_room_mutant_unsaid`: the refused `Add` is not recorded, so
+      `procd` goes on and the rest of the flood never comes.
+    - `procd_ceilings_mutant_wide`: a child is not narrowed.
+    - `procd_churn_mutant_rows`: a slot is not taken again.
+    - `procd_slot_mutant_attached`: a death read ahead of its delivery stays
+      attached.
+    - `procd_slot_mutant_delivered`: a death's delivery is not recorded.
+    """
+    fd = "SOS procdclient: fd1: "
+    by = {c["name"]: c for c in cases}
+
+    def edit(old, new):
+        return ("package", "drivers/svc-proc", "src/main.saw", old, new)
+
+    def mutant(name, suffix, red_by, *edits):
+        base = green[name]
+        return dict(base, name=f"{name}_mutant_{suffix}", expect_red=True,
+                    red_by=[red_by], mutate=base.get("mutate", []) + list(edits))
+
+    def scenario(name, lines):
+        return dict(by["procd_wait"], name=f"procd_{name}",
+                    expect_out=["{banner}", fd + f"driver: scenario {name}"]
+                    + [fd + line for line in lines]
+                    + [fd + f"driver: {name} ended with status 0",
+                       "root: client ended status=65536"],
+                    expect_absent=["FAILED", "stopped"])
+
+    def image(name, lines, tail):
+        return {
+            "name": name,
+            "arches": ["arm64"],
+            "src": os.path.join(KERNEL_DIR, "main.saw"),
+            "image_file": {"arm64": f"{name}_arm64.toml"},
+            "expect_out": ["{banner}"] + lines + [tail],
+            "expect_absent": ["FAILED", "stopped"],
+            "expect_tail": tail,
+            "expect_clean_exit": True,
+        }
+
+    made = [
+        scenario("letgo", [
+            "child: kept",
+            "parent: one SIGKILL ends the claim's keeper and the child",
+            "parent: a Wait let go as the child ended left its end to the next Wait",
+            "parent: the keeper is reaped"]),
+        scenario("orphanwait", [
+            "parent: the child that posted the Wait ended",
+            "parent: a Wait whose process has ended is dropped, and its claim says so",
+            "parent: the child it waited for is killed"]),
+        scenario("ring", [
+            "parent: every signal of the flood is answered Ok",
+            "child: took every signal of the flood",
+            "parent: the last signal is sent again",
+            "child: took the last signal again",
+            "parent: the child took it again and ended"]),
+        scenario("ringexec", [
+            "parent: every signal of the flood is answered Ok",
+            "child: the fence came behind the signals a full ring held",
+            "child: execdrain took the last signal held across the exec",
+            "parent: the exec with a full ring ended, and the new image took the rest"]),
+        scenario("ringkill", [
+            "parent: every signal of both floods is answered Ok",
+            "parent: one SIGKILL ends two children whose rings are full",
+            "parent: both are reaped"]),
+        scenario("ringclosed", [
+            "parent: signals to a child that let its pipe go are answered Ok",
+            "parent: and procd serves on",
+            "parent: the child that let its pipe go is reaped"]),
+        scenario("ceilings", [
+            "child: its System ceiling holds no right of a spawner",
+            "child: its Process ceiling holds no Kill",
+            "child: nor does its own Process handle",
+            "child: its Memory ceiling holds no MapExecute",
+            "child: nor does its Pool ceiling",
+            "child: nor does an allocation of its pool",
+            "parent: the child that read its ceilings ended"]),
+        # Its boot is the longest of the `procd` cases: a process made and
+        # ended for each child.
+        dict(image("procd_churn", ["SOS procd: first program /bin/parent: pid 1"],
+                   "root: procd ended status=65536"), timeout_s=300),
+        image("procd_slot", [
+            "SOS procd: first program /bin/child: pid 2",
+            "SOS procdslot: a slot is taken again as its process's end is read"],
+              "root: client ended status=65536"),
+        dict(by["procd_wait"], name="procd_stop_post",
+             expect_out=["{banner}",
+                         "SOS procd: stopped: the post of a signal answered "
+                         "this process is at its quota"],
+             expect_absent=[],
+             expect_tail="root: client ended status=65537",
+             expect_clean_exit=False,
+             mutate=[edit("let _ = try self.kids[idx].signal!.post(&body.bytes, n) catch {",
+                          "let _ = try Result<UInt, SosStatus>.Err(SosStatus.QuotaExceeded) catch {")]),
+        dict(by["procd_wait"], name="procd_stop_room",
+             expect_out=["{banner}",
+                         "SOS procd: stopped: the Add of a signal pipe's room "
+                         "answered this process is at its quota"],
+             expect_absent=[],
+             mutate=[("package", "tests/procd-client", "src/main.saw",
+                      '    try! argv.push("driver")\n', '    try! argv.push("ring")\n'),
+                     edit("try self.waiter.add(inlet: &self.kids[idx].signal!, key: KEY_ROOM + (idx as UInt),\n"
+                          "                            mode: AttachMode.OneShot) catch {",
+                          "try Result<Void, SosStatus>.Err(SosStatus.QuotaExceeded) catch {")]),
+    ]
+    green = {c["name"]: c for c in made}
+    unwatched = edit("        self.kids[idx].room_watched = true\n    }\n",
+                     "        self.kids[idx].room_watched = true\n"
+                     "        self.unwatch_room(idx)\n    }\n")
+    # A watch that is ready each time it is made keeps the loop from ever
+    # waiting, so its deliveries are counted and a line ends the run.
+    counted = [
+        edit("static EXIT_FAILED: UInt = 1\n",
+             "static EXIT_FAILED: UInt = 1\n"
+             "static ROOMS: Atomic<Int>\n"
+             "static ROOMS_MAX: Int = 100000\n"),
+        edit("            s.room((key - KEY_ROOM) as Int)\n",
+             "            s.room((key - KEY_ROOM) as Int)\n"
+             "            ROOMS.store(ROOMS.load() + 1)\n"
+             "            if ROOMS.load() > ROOMS_MAX {\n"
+             "                print(\"SOS procd: room is delivered without end\")\n"
+             "                return EXIT_FAILED\n"
+             "            }\n")]
+    endless = "SOS procd: room is delivered without end"
+    return made + [
+        mutant("procd_letgo", "late", "SOS: process fault: object in the wrong state",
+               edit("            s.claim_gone((key - KEY_CLAIM) as Int)\n",
+                    "            let _ = key\n"),
+               edit("            // Its wait is dropped above.\n",
+                    "            s.claim_gone((key - KEY_CLAIM) as Int)\n")),
+        mutant("procd_orphanwait", "kept", "SOS: deadlock",
+               edit("            if self.requests[t].is_some() && self.ticket_conns[t] == conn { self.drop_request(t) }\n",
+                    "")),
+        mutant("procd_ring", "unwatched", "taken never came",
+               unwatched),
+        mutant("procd_ring", "unread", "taken never came",
+               edit("            s.room((key - KEY_ROOM) as Int)\n", "            let _ = key\n")),
+        mutant("procd_ringexec", "unwatched",
+               "FAILED: child: the fence never came after the ring's signals", unwatched),
+        mutant("procd_ringkill", "delivered", "SOS: process fault: object in the wrong state",
+               edit("            if slot < self.kids.len() { self.kids[slot].room_watched = false }\n",
+                    "            let _ = slot\n")),
+        mutant("procd_ringclosed", "kept", endless,
+               edit("if error == SosStatus.PeerClosed {", "if false {"), *counted),
+        mutant("procd_stop_post", "unsaid", endless,
+               edit("                self.note(\"the post of a signal\", error)\n", ""), *counted),
+        mutant("procd_stop_room", "unsaid", "taken never came",
+               edit("            self.note_quota(\"the Add of a signal pipe's room\", error)\n", "")),
+        mutant("procd_ceilings", "wide", "FAILED: child: its Memory ceiling",
+               edit("        try self.narrow(&child) catch { return errno_of(&error) }\n", "")),
+        mutant("procd_churn", "rows", "SOS: process fault: the program panicked",
+               edit("            if self.kids[i].process.is_none() { return i }\n", "")),
+        mutant("procd_slot", "attached",
+               "SOS: process fault: an attachment already uses that key",
+               edit("        self.unwatch_death(idx)\n", "")),
+        mutant("procd_slot", "delivered", "SOS: process fault: object in the wrong state",
+               edit("            if slot < self.kids.len() { self.kids[slot].death_watched = false }\n",
+                    "            let _ = slot\n")),
+    ]
+
+
+TEST_CASES += _procd_life(TEST_CASES)
 
 
 def _tmpfs_mutants(cases):
@@ -33168,6 +33393,60 @@ HOSTED_MUTANTS = [
          new='            if false { return i }',
          test='tables',
          why="a reaped process's row is never reused, so the table only grows"),
+    dict(name='procserve-ring-refusal-unwatched', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='            self.host.watch_room(self.procs[idx].kpid)\n        }\n    }\n',
+         new='        }\n    }\n',
+         test='signals',
+         why='a signal a full ring refuses is kept and the host never asked to watch the ring'),
+    dict(name='procserve-ring-kept-unwatched', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='            self.host.watch_room(self.procs[idx].kpid)\n            return\n',
+         new='            return\n',
+         test='signals',
+         why='a watch the host could not make is not asked for again by a signal already kept'),
+    dict(name='procserve-ring-refilled-unwatched', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='            if not self.host.post_signal(kpid, signal, sender) {\n                self.host.watch_room(kpid)\n',
+         new='            if not self.host.post_signal(kpid, signal, sender) {\n',
+         test='signals',
+         why='a ring that fills again before every kept signal is posted is not watched again'),
+    dict(name='procserve-fence-refusal-unwatched', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='            if self.procs[owner].fence_due { self.host.watch_room(self.procs[owner].kpid) }\n',
+         new='',
+         test='exec',
+         why='a full ring that refused a fence is not watched for room'),
+    dict(name='procserve-fence-held-unwatched', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='            if self.procs[idx].fence_due { self.host.watch_room(self.procs[idx].kpid) }\n',
+         new='',
+         test='exec',
+         why='a watch the host could not make for a fence is not asked for again by a held signal'),
+    dict(name='procserve-fence-refilled-unwatched', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='            if self.procs[idx].fence_due { self.host.watch_room(kpid) }\n',
+         new='',
+         test='exec',
+         why='a fence refused a second time is not watched for again'),
+    dict(name='procserve-fence-dropped-with-the-exec', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        self.procs[idx].holding = false\n        if self.procs[idx].zombie',
+         new='        self.procs[idx].holding = false\n        self.procs[idx].fence_due = false\n        if self.procs[idx].zombie',
+         test='exec',
+         why='an exec evicted with its fence due is never posted it, and its caller waits for ever'),
+    dict(name='procserve-fence-to-the-new-image', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        self.procs[caller].fence_due = false\n',
+         new='',
+         test='exec',
+         why='a fence still due at the exec is posted to the new image'),
+    dict(name='procserve-signals-lost-behind-the-fence', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='            if self.procs[idx].holding || self.procs[idx].fence_due { return }\n',
+         new='            return\n',
+         test='exec',
+         why='the signals kept behind an evicted exec\'s fence are never posted'),
     dict(name='procserve-no-evict-before-charge', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
          old='        self.evict_if_full(c)\n        // Copy before commit:',

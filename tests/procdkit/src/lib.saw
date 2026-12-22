@@ -165,6 +165,20 @@ public func post_kill(proc: &PipeInlet, pid: Int, signal: Int) -> Result<PipeRep
     proc.post(&body.bytes, n)
 }
 
+/// A `SpawnGo` posted and not yet answered.
+public func post_go(proc: &PipeInlet) -> Result<PipeReply, SosStatus> {
+    var body = ProcBody.empty()
+    let n = ProcRequest.SpawnGo(0).encode(&var body)
+    proc.post(&body.bytes, n)
+}
+
+/// The errno and pid of a posted `SpawnGo`'s answer.
+public func resolve_go(claim: PipeReply) -> (Int, Int) {
+    let c = move claim
+    let r = (move c).resolve()
+    answered(&r, ProcOp.SpawnGo)
+}
+
 /// The errno of a posted `Kill`'s answer.
 public func resolve_kill(claim: PipeReply) -> Int {
     let c = move claim
@@ -357,6 +371,28 @@ public func begin(ns: &PipeInlet, proc: &PipeInlet, argv: &Vector<String>, flags
     var handles = PipeHandles.none()
     if not image_handles(&ns, argv.get(0) ?? "", &var handles) { return NO_ANSWER }
     begin_with(&proc, &var handles, &argv, flags, extra, with_fd, pieces)
+}
+
+/// `begin_with` posted and not yet answered, for a block of one piece, which
+/// is lent until it is. `handles` are `image_handles`', asked for beforehand
+/// by a client that must not wait for another server here.
+public func post_begin(proc: &PipeInlet, handles: &var PipeHandles,
+                       argv: &Vector<String>) -> Result<PipeReply, SosStatus> {
+    let block = try build_block(&argv, 0, false)
+    var areas = PipeAreas.none()
+    lend_piece(&var areas, 0, block.len())
+    let req = ProcRequest.SpawnBegin(0, 0, 0, 0, 0o022, 0, 0, block.len(), block.arg_bytes(),
+                                     block.fds_written())
+    var body = ProcBody.empty()
+    let n = req.encode(&var body)
+    proc.post_areas(&body.bytes, n, &var handles, &areas)
+}
+
+/// The errno of a posted `SpawnBegin`'s answer.
+public func resolve_begin(claim: PipeReply) -> Int {
+    let c = move claim
+    let r = (move c).resolve()
+    answered(&r, ProcOp.SpawnBegin).0
 }
 
 /// A `SpawnArgs` at `offset` lending the `total` bytes of the block at `at`.
@@ -597,6 +633,45 @@ public func answer_line(request: PipeRequest?, line: String) {
     }
 }
 
+/// Answers the write `serve_hold` held, which is `line`, and gives the writer
+/// `claim` with the answer (`say_for_claim` is its end of it).
+public func answer_line_with(request: PipeRequest?, line: String, claim: PipeReply) {
+    var held = move request
+    var handles = PipeHandles.none()
+    handles.put(0, move claim)
+    if let r = held.take() {
+        let f = Reply.count(line.len() as UInt64)
+        let owned = move r
+        let _ = (move owned).reply_with(&f.bytes, f.len, &var handles)
+    }
+}
+
+/// The next line of a sink, answered, and the claim it carried; empty and
+/// `None` when the sink's last client is gone first.
+public func serve_claim(waiter: &Waiter) -> (String, PipeReply?) {
+    while true {
+        let wake = try waiter.wait() catch { return ("", None) }
+        if kind_gone(&wake) { return ("", None) }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                var msg = move m
+                var claim: PipeReply? = None
+                if let h = msg.handles[0].take() {
+                    match h {
+                        case Reply(c) -> { claim = move c },
+                        case _ -> {},
+                    }
+                }
+                return (sink_write(move msg, move r), move claim)
+            },
+            case _ -> {},
+        }
+    }
+    ("", None)
+}
+
 /// The next line of a sink, answered; empty when the sink's last client is
 /// gone first.
 public func serve_one(waiter: &Waiter) -> String {
@@ -628,9 +703,8 @@ public func serve_up(waiter: &Waiter, until: String, up: &PipeInlet?) -> Bool {
 // What a program of the cases does with its own end
 // =============================================================================
 
-/// One line on `fd`, when there is one: a `Write` with the bytes inline.
-public func say(fd: &PipeInlet?, text: String) {
-    if fd.is_none() { return }
+/// The `Write` of a line, its bytes inline.
+func line_frame(text: String) -> Frame {
     var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
     var n = text.len()
     if n > MAX_INLINE_DATA { n = MAX_INLINE_DATA }
@@ -639,8 +713,37 @@ public func say(fd: &PipeInlet?, text: String) {
         bytes[i] = text.byte_at(i)
         i = i + 1
     }
-    let f = Request.write(n as UInt32).with_inline(&bytes, n).encode()
+    Request.write(n as UInt32).with_inline(&bytes, n).encode()
+}
+
+/// One line on `fd`, when there is one.
+public func say(fd: &PipeInlet?, text: String) {
+    if fd.is_none() { return }
+    let f = line_frame(text)
     let _ = fd!.send(&f.bytes, f.len)
+}
+
+/// One line on `fd`, which carries `claim`.
+public func say_with_claim(fd: &PipeInlet?, text: String, claim: PipeReply) {
+    if fd.is_none() { return }
+    let f = line_frame(text)
+    var handles = PipeHandles.none()
+    handles.put(0, move claim)
+    let _ = fd!.send_with(&f.bytes, f.len, &var handles)
+}
+
+/// One line on `fd`, answered with a claim: the claim, when one came.
+public func say_for_claim(fd: &PipeInlet?, text: String) -> PipeReply? {
+    if fd.is_none() { return None }
+    let f = line_frame(text)
+    var msg = try fd!.send(&f.bytes, f.len) catch { return None }
+    if let h = msg.handles[0].take() {
+        match h {
+            case Reply(c) -> return move c,
+            case _ -> {},
+        }
+    }
+    None
 }
 
 /// A line that says a check held, or that it did not.

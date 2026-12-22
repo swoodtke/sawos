@@ -37,11 +37,29 @@
 //!     answered `EINTR`, a spawn `EAGAIN`, and `procd` serves on;
 //!   - `fairdriver`: runs `fair` as a program of its own, which is the pid
 //!     the poller watches for;
+//!   - `letgo`: another process holds the claim of this one's `Wait`, and
+//!     one SIGKILL ends it and the child waited for, so the claim is let go
+//!     and the child ended before `procd` looks again: the child's end is
+//!     still there for the next `Wait`;
+//!   - `orphanwait`: a child gives this process the claim of a `Wait` it posted
+//!     and ends: the claim is answered by nobody, and says so;
+//!   - `ring`: a child is sent more signals than its signal pipe holds before
+//!     it takes any, takes them all, and takes one of them again when it is
+//!     sent again;
+//!   - `ringexec`: a child whose signal pipe is full execs: the fence comes
+//!     once the ring has room, and the new image takes the signals held;
+//!   - `ringkill`: two children whose signal pipes are full are ended by one
+//!     SIGKILL, and `procd` serves on;
+//!   - `ringclosed`: a child that has let its signal pipe go is sent signals,
+//!     and `procd` serves on;
+//!   - `ceilings`: a child reads the rights ceilings it was given;
+//!   - `churn`: spawns and reaps `CHURN` children, one at a time, and exits
+//!     with what it found;
 //!   - `unmapped`: a piece lent from memory the process has unmapped, which
 //!     the kernel ends it for.
 
 import sos.{MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet, PipeReply, PipeRequest, Pool}
-import procproto.{FLAG_NOSPAWN, FLAG_SETPGROUP, PROCS_MAX, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
+import procproto.{FLAG_NOSPAWN, FLAG_SETPGROUP, PROCS_MAX, ProcOp, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
                   TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG, fd_tag, read_record,
                   status_exited, status_signaled}
 import procdkit
@@ -518,6 +536,196 @@ func unmapped_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, pool: 
     procdkit.say(&fd, "parent: the unmapped piece was answered")
 }
 
+/// The signals a child is sent before it takes any: more than a signal pipe
+/// holds, each a different one, so that none coalesces with another.
+static FLOOD_FIRST: Int = 21
+static FLOOD_LAST: Int = 60
+
+/// Spawns `/bin/child` in mode `mode` with `flags`, whose first line is held:
+/// its pid (0 when it did not start), its sink and that line's request.
+@inline(never)
+func start_held(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, mode: String,
+                flags: UInt32) -> (Int, Sink?, PipeRequest?) {
+    var sink = try procdkit.sink_make() catch {
+        procdkit.check(&fd, false, "parent: the sink is made")
+        return (0, None, None)
+    }
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push(mode)
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, flags, 0, sink.inlet.take())
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    if errno != 0 { return (0, None, None) }
+    let (_, request) = procdkit.serve_hold(&sink.waiter)
+    procdkit.check(&fd, request.is_some(), "parent: the child is ready")
+    let held: Sink? = move sink
+    return (pid, move held, move request)
+}
+
+/// Sends `pid` each signal of the flood, while it takes none.
+func flood(proc: &PipeInlet, pid: Int) -> Bool {
+    var signal = FLOOD_FIRST
+    while signal <= FLOOD_LAST {
+        if procdkit.kill(&proc, pid, signal) != 0 { return false }
+        signal = signal + 1
+    }
+    true
+}
+
+func letgo_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    // The keeper leads a group, and the child waited for joins it, so that
+    // one SIGKILL ends both and not this process.
+    let (keeper, sink, request) = start_held(&ns, &proc, &fd, "keep", FLAG_SETPGROUP)
+    if keeper == 0 { return }
+    let (errno, child, _) = start(&ns, &proc, "hang", "", false)
+    procdkit.check(&fd, errno == 0, "parent: the child to wait for is spawned")
+    let joined = procdkit.ask(&proc, &ProcRequest.SetPgid(child, keeper), ProcOp.SetPgid).errno
+    procdkit.check(&fd, joined == 0, "parent: the child joins the keeper's group")
+    let claim = try procdkit.post_wait(&proc, child) catch {
+        procdkit.check(&fd, false, "parent: a Wait is posted")
+        return
+    }
+    procdkit.answer_line_with(move request, "child: ready", move claim)
+    let _ = procdkit.serve_up(&sink!.waiter, "child: kept", &fd)
+    // `procd` ends both while it serves this one request: its next wait finds
+    // the claim let go and the child ended.
+    procdkit.check(&fd, procdkit.kill(&proc, -keeper, SIGKILL) == 0,
+                   "parent: one SIGKILL ends the claim's keeper and the child")
+    let ended = procdkit.wait(&proc, child, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == child && ended.status == status_signaled(9),
+                   "parent: a Wait let go as the child ended left its end to the next Wait")
+    let kept = procdkit.wait(&proc, keeper, 0)
+    procdkit.check(&fd, kept.errno == 0 && kept.id == keeper, "parent: the keeper is reaped")
+}
+
+func orphanwait_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    var sink = try procdkit.sink_make() catch {
+        procdkit.check(&fd, false, "parent: the sink is made")
+        return
+    }
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push("lend")
+    let (errno, lender) = procdkit.spawn(&ns, &proc, &argv, FLAG_SETPGROUP, 0, sink.inlet.take())
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    if errno != 0 { return }
+    var (_, held) = procdkit.serve_claim(&sink.waiter)
+    guard let claim = held.take() else {
+        procdkit.check(&fd, false, "parent: the child's claim is given")
+        return
+    }
+    let _ = procdkit.serve_up(&sink.waiter, "", &fd)
+    let ended = procdkit.wait(&proc, lender, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.status == status_exited(0),
+                   "parent: the child that posted the Wait ended")
+    let answer = procdkit.resolve_wait(move claim)
+    procdkit.check(&fd, answer.errno == procdkit.NO_ANSWER,
+                   "parent: a Wait whose process has ended is dropped, and its claim says so")
+    // The child it waited for is in its group still.
+    procdkit.check(&fd, procdkit.kill(&proc, -lender, SIGKILL) == 0,
+                   "parent: the child it waited for is killed")
+}
+
+func ring_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (pid, sink, request) = start_held(&ns, &proc, &fd, "late", 0)
+    if pid == 0 { return }
+    procdkit.check(&fd, flood(&proc, pid), "parent: every signal of the flood is answered Ok")
+    procdkit.answer_line(move request, "child: ready")
+    if procdkit.serve_up(&sink!.waiter, "child: took every signal of the flood", &fd) {
+        procdkit.check(&fd, procdkit.kill(&proc, pid, FLOOD_LAST) == 0,
+                       "parent: the last signal is sent again")
+        let _ = procdkit.serve_up(&sink!.waiter, "", &fd)
+    }
+    let ended = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.status == status_exited(0),
+                   "parent: the child took it again and ended")
+}
+
+func ringexec_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (pid, sink, request) = start_held(&ns, &proc, &fd, "lateexec", 0)
+    if pid == 0 { return }
+    procdkit.check(&fd, flood(&proc, pid), "parent: every signal of the flood is answered Ok")
+    procdkit.answer_line(move request, "child: ready")
+    let _ = procdkit.serve_up(&sink!.waiter, "", &fd)
+    let ended = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == pid && ended.status == status_exited(0),
+                   "parent: the exec with a full ring ended, and the new image took the rest")
+}
+
+func ringkill_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (first, sink, request) = start_held(&ns, &proc, &fd, "late", FLAG_SETPGROUP)
+    if first == 0 { return }
+    let (second, sink2, request2) = start_held(&ns, &proc, &fd, "late", 0)
+    if second == 0 { return }
+    let joined = procdkit.ask(&proc, &ProcRequest.SetPgid(second, first), ProcOp.SetPgid).errno
+    procdkit.check(&fd, joined == 0, "parent: the second child joins the first's group")
+    procdkit.check(&fd, flood(&proc, first) && flood(&proc, second),
+                   "parent: every signal of both floods is answered Ok")
+    procdkit.check(&fd, procdkit.kill(&proc, -first, SIGKILL) == 0,
+                   "parent: one SIGKILL ends two children whose rings are full")
+    let one = procdkit.wait(&proc, first, 0)
+    let two = procdkit.wait(&proc, second, 0)
+    procdkit.check(&fd, one.errno == 0 && one.status == status_signaled(9)
+                        && two.errno == 0 && two.status == status_signaled(9),
+                   "parent: both are reaped")
+    let _ = move request
+    let _ = move request2
+    let _ = move sink
+    let _ = move sink2
+}
+
+/// Spawns a child that exits with 3 and reaps it: whether both went well.
+@inline(never)
+func spawns_and_reaps(ns: &PipeInlet, proc: &PipeInlet) -> Bool {
+    let (errno, pid, _) = start(&ns, &proc, "exit", "3", false)
+    if errno != 0 { return false }
+    let ended = procdkit.wait(&proc, pid, 0)
+    ended.errno == 0 && ended.status == status_exited(3)
+}
+
+func ringclosed_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (deaf, sink, request) = start_held(&ns, &proc, &fd, "deaf", 0)
+    if deaf == 0 { return }
+    procdkit.check(&fd, flood(&proc, deaf),
+                   "parent: signals to a child that let its pipe go are answered Ok")
+    procdkit.check(&fd, spawns_and_reaps(&ns, &proc), "parent: and procd serves on")
+    procdkit.check(&fd, procdkit.kill(&proc, deaf, SIGKILL) == 0, "parent: SIGKILL is answered Ok")
+    let killed = procdkit.wait(&proc, deaf, 0)
+    procdkit.check(&fd, killed.errno == 0 && killed.status == status_signaled(9),
+                   "parent: the child that let its pipe go is reaped")
+    let _ = move request
+    let _ = move sink
+}
+
+func ceilings_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, pid, sink) = start(&ns, &proc, "ceilings", "", true)
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    serve(&sink, "", &fd)
+    let ended = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.status == status_exited(0),
+                   "parent: the child that read its ceilings ended")
+}
+
+/// How many children `churn` spawns and reaps: more rows than a table in
+/// `procd`'s arena has room for when each child leaves one, since the table
+/// doubles as it fills.
+static CHURN: Int = 1_200
+
+/// Spawns and reaps `CHURN` children, one at a time. The exit code says what
+/// went wrong, since a first program of an image without a terminal has no
+/// fd to say it on: 2 a spawn, 3 a wait.
+func churn_scenario(ns: &PipeInlet, proc: &PipeInlet) -> Int {
+    var done = 0
+    while done < CHURN {
+        let (errno, pid, _) = start(&ns, &proc, "exit", "5", false)
+        if errno != 0 { return 2 }
+        let ended = procdkit.wait(&proc, pid, 0)
+        if ended.errno != 0 || ended.id != pid || ended.status != status_exited(5) { return 3 }
+        done = done + 1
+    }
+    EXIT_OK
+}
+
 /// Runs the scenario `name` as a child (started with `flags`), serves its
 /// sink and waits for it. With `killer` it is killed at the line "parent:
 /// begun".
@@ -569,6 +777,13 @@ func driver_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     run_one(&ns, &proc, &fd, "unmapped", 0, false)
     run_one(&ns, &proc, &fd, "limit", 0, false)
     run_one(&ns, &proc, &fd, "caps", 0, false)
+    run_one(&ns, &proc, &fd, "letgo", 0, false)
+    run_one(&ns, &proc, &fd, "orphanwait", 0, false)
+    run_one(&ns, &proc, &fd, "ring", 0, false)
+    run_one(&ns, &proc, &fd, "ringexec", 0, false)
+    run_one(&ns, &proc, &fd, "ringkill", 0, false)
+    run_one(&ns, &proc, &fd, "ringclosed", 0, false)
+    run_one(&ns, &proc, &fd, "ceilings", 0, false)
 }
 
 func main() unsafe -> Int {
@@ -626,6 +841,22 @@ func main() unsafe -> Int {
         caps_scenario(&ns, &proc, &fd)
     } else if scenario.equals("slab") {
         slab_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("letgo") {
+        letgo_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("orphanwait") {
+        orphanwait_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("ring") {
+        ring_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("ringexec") {
+        ringexec_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("ringkill") {
+        ringkill_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("ringclosed") {
+        ringclosed_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("ceilings") {
+        ceilings_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("churn") {
+        return churn_scenario(&ns, &proc)
     } else if scenario.equals("nospawn") {
         nospawn_scenario(&ns, &proc, &fd)
     } else if scenario.equals("stalled") {

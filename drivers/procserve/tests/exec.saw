@@ -3,7 +3,8 @@
 // pipe held, the old image is ended by procd and its death is not reported,
 // and a failed exec leaves the caller as it was.
 
-import procproto.{Errno, FLAG_EXEC, RECORD_EXEC, ProcRequest, Reply, status_exited, status_signaled}
+import procproto.{Errno, FLAG_EXEC, RECORD_EXEC, ProcRequest, Reply, SPAWN_PENDING_MAX, status_exited,
+                  status_signaled}
 import procserve.bench.{Plan, Rig}
 import procserve.core.{Served}
 import procserve.death.{DeathRecord}
@@ -221,6 +222,14 @@ func an_exec_whose_fence_the_ring_cannot_take_goes_on_and_posts_it_later() {
     check(r.core.process(b)!.holding && r.core.process(b)!.held.has(10), "the kept signal joined the held set")
     check(r.core.process(b)!.backlog.is_empty(), "nothing is kept beside it")
     check(r.core.host.fences(old_kpid) == 0, "no fence yet")
+    let asks = r.core.host.room_asks(old_kpid)
+    check(asks == 2, "the ring is watched for the kept signal and for the fence")
+    let more = call_as(&var r, a, ProcRequest.Kill(b, 12))
+    check(r.is_ok(&more) && r.core.host.room_asks(old_kpid) == asks + 1,
+          "and a signal held meanwhile asks again")
+    r.core.ring_has_room(old_kpid)
+    check(r.core.host.fences(old_kpid) == 0 && r.core.host.room_asks(old_kpid) == asks + 2,
+          "a fence refused again is watched for again")
     r.core.host.ring_room = true
     r.core.ring_has_room(old_kpid)
     check(r.core.host.fences(old_kpid) == 1, "the fence is posted once the ring has room")
@@ -231,6 +240,50 @@ func an_exec_whose_fence_the_ring_cannot_take_goes_on_and_posts_it_later() {
     check(r.core.host.posts(r.kpid_of(b), 10) == 1 && r.core.host.posts(old_kpid, 10) == 0,
           "the signal goes to the new image")
     clean(&r, "fence later")
+}
+
+func an_exec_evicted_before_its_fence_has_room_is_owed_it() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let kpid = r.kpid_of(b)
+    r.core.host.ring_room = false
+    let s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "begin")
+    var i = 0
+    while i < SPAWN_PENDING_MAX {
+        let c = r.external()
+        let o = r.begin(c, &Plan.minimal(), 0)
+        check(r.is_ok(&o), "another spawn {i}")
+        i = i + 1
+    }
+    check(not r.core.has_spawn(cb) && not r.core.process(b)!.holding, "the exec is evicted")
+    let k = call_as(&var r, a, ProcRequest.Kill(b, 10))
+    check(r.is_ok(&k) && r.core.process(b)!.backlog.has(10), "a signal sent now is kept")
+    r.core.host.ring_room = true
+    r.core.ring_has_room(kpid)
+    check(r.core.host.fences(kpid) == 1, "its caller, which waits for the fence, is posted it")
+    check(r.core.host.posts(kpid, 10) == 1, "and the signal kept behind the fence is posted too")
+    check(r.core.host.position(Event.Fenced(kpid)) < r.core.host.position(Event.Posted(kpid, 10, a)),
+          "after it")
+    let go = r.go(cb, 0)
+    check(r.errno(&go) == Errno.EAGAIN, "and the caller is told of the eviction")
+}
+
+func an_exec_that_goes_with_its_fence_due_leaves_the_new_image_none() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    r.core.host.ring_room = false
+    let s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "begin")
+    let go = r.go(cb, 0)
+    check(is_silent(&go), "a caller that did not wait for its fence execs")
+    r.core.host.ring_room = true
+    r.core.ring_has_room(r.kpid_of(b))
+    check(r.core.host.fences(r.kpid_of(b)) == 0, "the new image is posted no fence")
 }
 
 func two_signals_held_across_an_exec_coalesce() {
@@ -307,6 +360,8 @@ func main() {
     a_caller_that_dies_in_an_exec_takes_its_held_signals_with_it()
     signals_a_full_ring_kept_join_the_held_set()
     an_exec_whose_fence_the_ring_cannot_take_goes_on_and_posts_it_later()
+    an_exec_evicted_before_its_fence_has_room_is_owed_it()
+    an_exec_that_goes_with_its_fence_due_leaves_the_new_image_none()
     two_signals_held_across_an_exec_coalesce()
     an_exec_that_cannot_be_asked_for_is_einval()
     an_exec_keeps_the_children_and_their_waits()
