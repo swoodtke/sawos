@@ -167,7 +167,9 @@ drivers/           # userspace device drivers and the protocol packages their
                    # `VMIN` and `VTIME`, `OPOST` with `ONLCR`) over fixed
                    # rings, a `Link` for the console's output and a `Sink`
                    # for a read's bytes, whose bytes are consumed only once
-                   # every one is put, with a fake UART and reader's area;
+                   # every one is put, with a fake UART and reader's area, and
+                   # a read's answer over `nscore`'s `Port`, which takes the
+                   # line only once the reply has landed;
                    # nsport/ is a namespace server's access to the kernel
                    # (`nscore`'s `Port` over `sos`, the admission of a
                    # delivered message, a host's mount handles and a mounted

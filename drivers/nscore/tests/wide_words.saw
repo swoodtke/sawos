@@ -1,17 +1,24 @@
-// The words of a request that the core narrows to 32 bits: one that does not
-// fit is refused `EINVAL`, having changed nothing, and does not end the
-// server. `Open`'s flags and mode, `Lookup`'s, and `SetFlags`'s.
+// The words of a request that a server narrows: one that does not fit is
+// refused `EINVAL`, having changed nothing, and does not end the server.
+// `Open`'s flags and mode, `Lookup`'s, and `SetFlags`'s, each on what it would
+// have changed; then every word of every op, sent wider than any op's 32-bit
+// words and lengths.
 
 import nscore.{NsCore, Source}
 import nscore.fake.{Lent, Net}
 import nscore.path.{Path}
-import nscore.harness.{check, open_at, serve}
+import nscore.harness.{check, every_op, is_narrow, open_at, send_op, serve, wide_words, with_word}
 import nscore.testfs.{TestFs}
-import nsproto.{NsErr, Request}
+import nsproto.{FileKind, NsErr, NsOp, Request}
 
 static WIDE: UInt64 = 0x1_0000_0000
 
 func main() {
+    flags_and_modes()
+    every_word()
+}
+
+func flags_and_modes() {
     var net = Net.new()
     var fs = TestFs.new()
     var core = NsCore.new(false)
@@ -52,4 +59,43 @@ func main() {
     serve(&var net, 0, &var core, &var fs)
     check(net.status(e6) == NsErr.Ok, "a word of 32 bits is served")
     check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Every word of every op, on a description of a file, a directory and a
+/// terminal when it is an op of one.
+func every_word() {
+    let ops = every_op()
+    let wide = wide_words()
+    for i in 0..ops.len() {
+        for w in 0..ops[i].words() {
+            for k in 0..wide.len() {
+                one(ops[i], w, wide[k], "/f")
+                one(ops[i], w, wide[k], "/d")
+                one(ops[i], w, wide[k], "/tty")
+            }
+        }
+    }
+}
+
+/// Word `w` of `op` set to `v`, on `path`.
+func one(op: NsOp, w: Int, v: UInt64, path: String) {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let _ = try! core.declare("/m")
+    let f = fs.add_file("/f", "text")
+    fs.add_dir("/d")
+    fs.add_node("/tty", FileKind.Terminal)
+    var flags: UInt32 = 2
+    if path.equals("/d") { flags = 0 }
+    let slot = open_at(&var net, 0, &var core, &var fs, 1, path, flags)
+    let nodes = fs.path_ops
+    let e = send_op(&var net, &var core, &var fs, &with_word(op, w, v), slot, path, "new")
+    check(net.violations == 0, "op {op as UInt8} word {w}: no area op outside what was lent")
+    if is_narrow(op, w) {
+        check(net.answered(e) && net.status(e) == NsErr.EINVAL,
+              "op {op as UInt8} word {w} on {path}: past its bits is EINVAL")
+        check(fs.path_ops == nodes, "op {op as UInt8} word {w}: the tree is not asked")
+    }
+    check(fs.size_of(f) == 4, "op {op as UInt8} word {w}: the file is as it was")
 }

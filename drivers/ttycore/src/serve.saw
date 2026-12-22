@@ -1,0 +1,61 @@
+//! A read's bytes on their way from the line to the client that asked.
+//!
+//! The bytes are taken from the line only once the reply has landed. A client
+//! can end at any point before that, held or not: its memory gone when the
+//! bytes are copied, its claim gone when the reply is made, or, on another
+//! core, its claim gone between the two. Each leaves the terminal as if the
+//! read had never come, and the line, an end of file included, is the next
+//! reader's.
+
+import nscore.areas.{Incoming, lent_bytes, scatter}
+import nscore.port.{AreaAccess, Port}
+import nscore.tree.{Buf}
+import nsproto.{MAX_REPLY_INLINE, NsErr, PIECE_BYTES, Reply}
+import ttycore.tty.{Sink, Tty}
+
+/// What a read's bytes are put in before they are copied to the reader.
+struct Stage {
+    buf: Buf,
+    len: Int,
+}
+
+extension Stage: Sink {
+    func put(&var self, b: UInt8) -> Bool {
+        if self.len >= PIECE_BYTES { return false }
+        self.buf.bytes[self.len] = b
+        self.len = self.len + 1
+        true
+    }
+}
+
+/// Answers a read of up to `want` bytes now: into the areas the request lent
+/// to write, or in the reply when it lent none. `want` is held to one or the
+/// other by the caller. `expired` says the read's timer ran out.
+public func answer_read<P: Port, const N: Int, const O: Int>(port: &var P, tty: &var Tty<N, O>,
+                                                             inc: &Incoming, want: Int,
+                                                             expired: Bool) {
+    var stage = Stage(buf: Buf.empty(), len: 0)
+    let n = try tty.peek_into(want, expired, &var stage) catch {
+        port.reply(inc.ob, &Reply.status(NsErr.EIO))
+        return
+    }
+    if lent_bytes(&inc.areas, AreaAccess.Write) == 0 {
+        var data: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+        var i = 0
+        while i < n {
+            data[i] = stage.buf.bytes[i]
+            i = i + 1
+        }
+        if port.reply_landed(inc.ob, &Reply.data(&data, n)) {
+            tty.commit_read(n)
+        }
+        return
+    }
+    try scatter(&var port, inc.ob, &inc.areas, n, &stage.buf) catch {
+        port.reply(inc.ob, &Reply.status(NsErr.EIO))
+        return
+    }
+    if port.reply_landed(inc.ob, &Reply.count(n as UInt64)) {
+        tty.commit_read(n)
+    }
+}

@@ -45,7 +45,8 @@
 //!
 //! A request's bytes are copied before the ring moves. A write gathers its
 //! areas into a buffer and only then pushes it; a read peeks the ring into a
-//! buffer, scatters it into the areas and only then discards. A copy that
+//! buffer, scatters it into the areas, replies, and discards once the reply has
+//! landed: a client can end between the copy and the reply. A copy that
 //! answers `AreaEnd.Gone` (the client's memory is gone, or its claim) drops
 //! the request and leaves the pipe exactly as it was: nothing is taken from a
 //! pipe a reader never received, and nothing is added from a writer whose
@@ -417,8 +418,10 @@ extension PipeCore {
     }
 
     /// Answers a read that can be: the bytes the pipe holds, up to the
-    /// length, or 0 at end of file. The bytes are copied out before the ring
-    /// moves.
+    /// length, or 0 at end of file. The ring moves only once the reply has
+    /// landed, so one that does not leaves the pipe as if the read had never
+    /// come: the bytes are there for the next reader, and no room was made for
+    /// a held write or a poll.
     func answer_read<P: Port>(&var self, port: &var P, store: &var Store, inc: &Incoming,
                               req: &Request, slot: Int) {
         let p = self.ends[slot].pipe
@@ -449,8 +452,13 @@ extension PipeCore {
             self.drop(&var port, inc.ob)
             return
         }
-        self.pipes[p].ring.discard(n)
-        port.reply(inc.ob, &Reply.count(n as UInt64))
+        // As for the inline form: a client that ended after the copy never
+        // learns it has the bytes, and they are the next reader's.
+        if port.reply_landed(inc.ob, &Reply.count(n as UInt64)) {
+            self.pipes[p].ring.discard(n)
+        } else {
+            self.dropped = self.dropped + 1
+        }
     }
 
     // Writes.

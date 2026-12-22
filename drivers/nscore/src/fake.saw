@@ -21,8 +21,11 @@
 //!     nothing is a violation.
 //!
 //! A claim the client dropped (`drop_claim`) answers `Gone` at the next area
-//! op too, and a server that died (`kill_server`) answers every request it
-//! held as peer-closed, which the client's backend reports as `EIO`.
+//! op too. One dropped at the moment of the reply (`drop_claim_at_reply`), as a
+//! client that ends on another core drops it, answers every area op before it,
+//! and the reply is what does not land. And a server that died (`kill_server`)
+//! answers every request it held as peer-closed, which the client's backend
+//! reports as `EIO`.
 
 import nscore.areas.{Incoming, Source}
 import nscore.port.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Link, Ob, Port}
@@ -114,6 +117,8 @@ public struct Exch {
     peer_closed: Bool,
     /// The client let go of its claim.
     abandoned: Bool,
+    /// The claim goes as the server replies.
+    drops_at_reply: Bool,
     /// The file whose image the reply carried a sibling of, or 0.
     memory: UInt64,
 }
@@ -153,7 +158,8 @@ extension Net {
     public static func new() -> Net {
         let blank_exch = Exch(used: false, pid: 0, areas: [Lent.absent(); AREAS], holder: -1,
                               answered: false, reply: Frame.zeroed(0), carried: -1,
-                              carried2: -1, peer_closed: false, abandoned: false, memory: 0)
+                              carried2: -1, peer_closed: false, abandoned: false,
+                              drops_at_reply: false, memory: 0)
         let blank_img = Image(used: false, file: 0, gen: 0, len: 0, seq: 0,
                               bytes: [0; IMAGE_BYTES])
         let blank_inc = Incoming(ob: Ob(id: -1), source: Source.Ns, frame: Frame.zeroed(0),
@@ -181,11 +187,20 @@ extension Net {
     /// sends numbers the far server must not trust.
     public func call_forwarded(&var self, server: Int, req: &Request, pid: UInt32, a0: Lent,
                                a1: Lent) -> Int {
-        let e = self.send(server, Source.Ns, req.encode(), pid, a0, a1, None)
+        self.call_forged(server, Source.Ns, &req, pid, a0, a1, [AreaMeta.none(); AREAS])
+    }
+
+    /// A request that reaches `server` on `source` as a message carrying an
+    /// obligation, whose own areas are `outer`: the kernel hands the server the
+    /// message's meta, and the obligation it answers is of an exchange that
+    /// lent `a0` and `a1`. A sender chooses both, so nothing says they agree.
+    public func call_forged(&var self, server: Int, source: Source, req: &Request, pid: UInt32,
+                            a0: Lent, a1: Lent, outer: [AreaMeta; AREAS]) -> Int {
+        let e = self.send(server, source, req.encode(), pid, a0, a1, None)
         // `send` queued it as a direct request; make it a forwarded one.
         let at = server * INBOX + ((self.head[server] + self.count[server] - 1) % INBOX)
         self.inbox[at].forwarded = true
-        self.inbox[at].areas = [AreaMeta.none(); AREAS]
+        self.inbox[at].areas = outer
         e
     }
 
@@ -217,6 +232,7 @@ extension Net {
         self.exch[e].carried2 = -1
         self.exch[e].peer_closed = false
         self.exch[e].abandoned = false
+        self.exch[e].drops_at_reply = false
         self.exch[e].memory = 0
         let metas = [AreaMeta(access: a0.access, len: a0.len),
                      AreaMeta(access: a1.access, len: a1.len)]
@@ -253,6 +269,20 @@ extension Net {
     public func release(&var self, e: Int) { self.exch[e].used = false }
 
     public func answered(&self, e: Int) -> Bool { self.exch[e].answered }
+
+    /// How many requests `server` holds that it has not answered: each keeps a
+    /// slot of the port's table of obligations.
+    public func owed(&self, server: Int) -> Int {
+        var n = 0
+        var e = 0
+        while e < MAX_EXCH {
+            if self.exch[e].used && self.exch[e].holder == server && not self.exch[e].answered {
+                n = n + 1
+            }
+            e = e + 1
+        }
+        n
+    }
 
     public func peer_closed(&self, e: Int) -> Bool { self.exch[e].peer_closed }
 
@@ -301,6 +331,10 @@ extension Net {
     /// The client drops its claim: the next area op on the request answers
     /// `Gone`.
     public func drop_claim(&var self, e: Int) { self.exch[e].abandoned = true }
+
+    /// The client drops its claim after the server's last area op and before
+    /// its reply, which does not land.
+    public func drop_claim_at_reply(&var self, e: Int) { self.exch[e].drops_at_reply = true }
 
     /// The client's memory under area `a` is gone: the server's next copy
     /// finds it, and the client is ended.
@@ -436,6 +470,7 @@ extension Net: Port {
     }
 
     func reply_landed(&var self, ob: Ob, f: &Frame) -> Bool {
+        if self.live(ob) && self.exch[ob.id].drops_at_reply { self.exch[ob.id].abandoned = true }
         let landed = self.live(ob) && not self.gone(ob)
         self.reply(ob, &f)
         landed

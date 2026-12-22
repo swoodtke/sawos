@@ -1,0 +1,112 @@
+// A read whose reply does not land takes nothing from the pipe, in each form a
+// read has: its bytes in the reply, in one area and in two. The pipe is as if
+// the read had never come: the next reader gets the bytes, a write held for
+// room stays held, a poll for room is not answered, and an end of file comes
+// after what is left.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nsproto.{NsErr, Reply, Request}
+import pipeserve.core.{PipeCore, POLLOUT}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{Store}
+
+/// The lengths read: with 0 areas lent, one, and two.
+static FORMS: Int = 3
+static LENGTHS: [Int; FORMS] = [100, 4096, 6000]
+
+func main() {
+    for form in 0..FORMS {
+        a_full_pipe(form)
+        a_held_read(form)
+        an_end_of_file(form)
+    }
+}
+
+/// A read of the form's length: its exchange, not served.
+func send(net: &var Net, slot: Int, pid: UInt32, form: Int) -> Int {
+    if form == 0 {
+        return net.call(0, Source.Desc(slot), &Request.read(LENGTHS[0] as UInt32), pid,
+                        Lent.absent(), Lent.absent())
+    }
+    send_read(&var net, slot, pid, LENGTHS[form])
+}
+
+/// Whether read `e` answered `n` bytes counting up from `first`.
+func got(net: &Net, e: Int, form: Int, n: Int, first: UInt8) -> Bool {
+    if form != 0 { return count_of(&net, e) == n && counting_is(&net, e, n, first) }
+    if not net.answered(e) || net.status(e) != NsErr.Ok { return false }
+    let f = net.reply(e)
+    let len = try Reply.data_len(&f) catch { return false }
+    if len != n { return false }
+    var i = 0
+    while i < n {
+        if f.bytes[8 + i] != ((((first as Int) + i) % 251) as UInt8) { return false }
+        i = i + 1
+    }
+    true
+}
+
+func a_full_pipe(form: Int) {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let fill = send_write(&var net, p.write, 7, 8192, 0)
+    let held = send_write(&var net, p.write, 8, 50, 200)
+    let poll = net.call(0, Source.Desc(p.write), &Request.poll(POLLOUT as UInt32, 1), 9,
+                        Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, fill) == 8192 && core.held_count() == 2,
+          "the pipe is full, a write and a poll wait for room")
+    let dead = send(&var net, p.read, 10, form)
+    net.drop_claim_at_reply(dead)
+    serve(&var net, 0, &var core, &var store)
+    check(core.pipes[0].ring.count == 8192, "the read that did not land took nothing")
+    check(not net.answered(held) && not net.answered(poll) && core.held_count() == 2,
+          "and made no room for the write or the poll")
+    let next = send(&var net, p.read, 11, form)
+    serve(&var net, 0, &var core, &var store)
+    check(got(&net, next, form, LENGTHS[form], 0), "the next reader gets the first bytes")
+    check(count_of(&net, held) == 50, "whose room the held write takes")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A held read whose reply does not land when the bytes arrive, and one behind
+/// it.
+func a_held_read(form: Int) {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let dead = send(&var net, p.read, 8, form)
+    let live = send(&var net, p.read, 9, form)
+    serve(&var net, 0, &var core, &var store)
+    check(core.held_count() == 2, "two reads are held")
+    net.drop_claim_at_reply(dead)
+    let w = send_write(&var net, p.write, 7, 40, 5)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 40 && got(&net, live, form, 40, 5),
+          "the read behind the one that did not land gets every byte")
+    check(core.held_count() == 0 && core.pipes[0].ring.count == 0, "and nothing is left")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func an_end_of_file(form: Int) {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let _w = send_write(&var net, p.write, 7, 40, 5)
+    serve(&var net, 0, &var core, &var store)
+    core.end_closed(&var net, &var store, p.write)
+    let dead = send(&var net, p.read, 8, form)
+    net.drop_claim_at_reply(dead)
+    serve(&var net, 0, &var core, &var store)
+    let next = send(&var net, p.read, 9, form)
+    let end = send(&var net, p.read, 9, form)
+    serve(&var net, 0, &var core, &var store)
+    check(got(&net, next, form, 40, 5), "what is left is the next reader's")
+    check(got(&net, end, form, 0, 0), "and then the end of file")
+    check(net.violations == 0, "no area op outside what was lent")
+}

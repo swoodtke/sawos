@@ -1,0 +1,111 @@
+// A message that carries an obligation says nothing true about what that
+// obligation's exchange lent: its sender chose both. On a description's
+// connection, where nothing forwards, every op refuses one `EINVAL` before it
+// looks at it. On the namespace connection, and a mount handle, an op reads
+// and writes by what the carried exchange says it lent. An op that went by the
+// message's own lengths would name bytes nobody lent, for which the kernel ends
+// the server: the fake counts it in `violations`.
+
+import nscore.{AreaAccess, NsCore, Path, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, every_op, open_at, serve, shape_of, whole}
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind, NsErr, NsOp, OpClass, Request}
+
+func main() {
+    desc_ops()
+    path_ops()
+    covers()
+}
+
+/// Every op a description takes, forged at a file, a directory and a device,
+/// with a message that lent two whole areas for either direction and an
+/// exchange that lent none.
+func desc_ops() {
+    let ops = every_op()
+    for i in 0..ops.len() {
+        let op = ops[i]
+        if op.class() == OpClass.Desc {
+            desc_op(op, "/f")
+            desc_op(op, "/d")
+            desc_op(op, "/dev")
+        }
+    }
+}
+
+func desc_op(op: NsOp, path: String) {
+    for way in 0..2 {
+        let access = if way == 0 { AreaAccess.Read } else { AreaAccess.Write }
+        var net = Net.new()
+        var fs = TestFs.new()
+        var core = NsCore.new(false)
+        let f = fs.add_filled("/f", 10_000, 0x52)
+        fs.add_dir("/d")
+        fs.add_node("/dev", FileKind.CharDevice)
+        var flags: UInt32 = 0x20_0002
+        if path.equals("/d") { flags = 0 }
+        let slot = open_at(&var net, 0, &var core, &var fs, 1, path, flags)
+        var req = Request(op: op)
+        // A length, or a flag: enough to name bytes past what was lent.
+        req.a = 200
+        if op == NsOp.Readdir { req.b = 200 }
+        let ops = net.area_ops
+        let e = net.call_forged(0, Source.Desc(slot), &req, 7, Lent.absent(), Lent.absent(),
+                                whole(access))
+        serve(&var net, 0, &var core, &var fs)
+        check(net.violations == 0, "op {op as UInt8} on {path}: no area op the exchange did not lend")
+        check(net.answered(e) && net.status(e) == NsErr.EINVAL,
+              "op {op as UInt8} on {path}: a forwarded request on a description is EINVAL")
+        check(net.area_ops == ops, "op {op as UInt8} on {path}: and no area is touched")
+        check(fs.writes == 0 && fs.size_of(f) == 10_000 && core.descs.items[slot].offset == 0,
+              "op {op as UInt8} on {path}: the file and the offset are as they were")
+        // The description goes on.
+        let st = net.call(0, Source.Desc(slot), &Request.fstat(), 7, Lent.absent(), Lent.absent())
+        serve(&var net, 0, &var core, &var fs)
+        check(net.status(st) == NsErr.Ok, "op {op as UInt8} on {path}: its owner is served after it")
+    }
+}
+
+/// Every path op, forwarded by a message that lent two whole areas while the
+/// exchange lent its short paths: the paths are read by their own lengths.
+func path_ops() {
+    let ops = every_op()
+    for i in 0..ops.len() {
+        let op = ops[i]
+        if op.class() == OpClass.Path {
+            for way in 0..2 {
+                let access = if way == 0 { AreaAccess.Read } else { AreaAccess.Write }
+                var net = Net.new()
+                var fs = TestFs.new()
+                var core = NsCore.new(false)
+                fs.add_file("/f", "x")
+                let (_s, a0, a1) = shape_of(&Request(op: op), 0, "/f", "f")
+                let e = net.call_forged(0, Source.Ns, &Request(op: op), 7, a0, a1, whole(access))
+                serve(&var net, 0, &var core, &var fs)
+                check(net.violations == 0, "path op {op as UInt8}: nothing past its path is read")
+                check(net.status(e) == NsErr.Ok, "path op {op as UInt8}: it is served")
+                // One that lent no path is refused.
+                let none = net.call_forged(0, Source.Ns, &Request(op: op), 7, Lent.absent(),
+                                           Lent.absent(), whole(access))
+                serve(&var net, 0, &var core, &var fs)
+                check(net.violations == 0 && net.status(none) == NsErr.EINVAL,
+                      "path op {op as UInt8}: with no path lent it is EINVAL")
+            }
+        }
+    }
+}
+
+/// `Covers` on a mount handle, forwarded by a message that lent a whole area
+/// while the exchange lent none: the names have no room.
+func covers() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    let top = try! core.declare("")
+    let _ = try! core.declare("/tmp")
+    let e = net.call_forged(0, Source.Mount(top), &Request.covers(), 7, Lent.absent(),
+                            Lent.absent(), whole(AreaAccess.Write))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.violations == 0, "a forwarded Covers writes nothing its exchange did not lend")
+    check(net.status(e) == NsErr.E2BIG, "and answers that the names do not fit")
+}

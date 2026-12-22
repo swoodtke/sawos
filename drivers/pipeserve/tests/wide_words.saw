@@ -1,0 +1,52 @@
+// Every word of every op, sent to both ends of a pipe and to the service wider
+// than any op's 32-bit words and lengths: none is narrowed before it is
+// bounded, which would end the service, and none moves a byte of the pipe.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{every_op, shape_of, wide_words, with_word}
+import nsproto.{NsErr, NsOp}
+import pipeserve.{PipeCore, RING_BYTES}
+import pipeserve.harness.{check, count_of, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{Store}
+
+func main() {
+    let ops = every_op()
+    let wide = wide_words()
+    for i in 0..ops.len() {
+        for w in 0..ops[i].words() {
+            for k in 0..wide.len() {
+                one(ops[i], w, wide[k], true)
+                one(ops[i], w, wide[k], false)
+            }
+        }
+    }
+}
+
+/// Word `w` of `op` set to `v`, on the read end of a pipe that holds 5 bytes,
+/// or on its write end.
+func one(op: NsOp, w: Int, v: UInt64, read_end: Bool) {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(RING_BYTES)
+    let ends = make_pipe(&var net, &var core, &var store, 1, 0)
+    let put = send_write(&var net, ends.write, 1, 5, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, put) == 5, "the pipe holds 5 bytes")
+    let slot = if read_end { ends.read } else { ends.write }
+    let req = with_word(op, w, v)
+    let (source, a0, a1) = shape_of(&req, slot, "/p", "p")
+    let e = net.call(0, source, &req, 7, a0, a1)
+    serve(&var net, 0, &var core, &var store)
+    check(net.violations == 0, "op {op as UInt8} word {w}: no area op outside what was lent")
+    let length = w == 0 && ((op == NsOp.Read && read_end) || (op == NsOp.Write && not read_end))
+    if length || op == NsOp.MakePipe {
+        check(net.answered(e) && net.status(e) == NsErr.EINVAL,
+              "op {op as UInt8} word {w}: past its bits is EINVAL")
+    }
+    let got = send_read(&var net, ends.read, 2, 64)
+    serve(&var net, 0, &var core, &var store)
+    if not (op == NsOp.Read && w == 1) {
+        check(count_of(&net, got) == 5, "op {op as UInt8} word {w}: the pipe is as it was")
+    }
+}

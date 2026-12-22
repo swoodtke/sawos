@@ -14,12 +14,18 @@
 //!     and on fd 2, reads a line from fd 0 and says it on fd 1;
 //!   - `shell`: as `intr`, with fd 0 for the line read and fd 1's description
 //!     for everything said and the child's fd 1;
+//!   - `hostile`: sends each namespace server a request that carries another's
+//!     obligation and requests whose words are too wide, and spawns `served`;
+//!   - `served`: opens a file of each namespace server and works it;
+//!   - `reader`: posts a read that lends no area on fd 1, says so by the
+//!     terminal's size, and waits for it until `tests/ttyd-killer` kills it;
 //!   - `child`: says it is waiting, waits for a signal and says it, and exits
 //!     with its number.
 //!
 //! A line it reads is said as `ttyc: line N is TEXT`.
 
-import sos.{AttachMode, BootSet, MapAccess, PipeInlet, PipeOutlet, PipeReply, SosStatus}
+import sos.{AttachMode, BootSet, MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet,
+            PipeReply, SosStatus}
 import nsproto
 import nsproto.{Frame, Reply, Request}
 import procproto.{SignalMessage, TAG_NAMESPACE, TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG,
@@ -360,6 +366,9 @@ func mode_ioctl(ns: &PipeInlet) -> Int {
     check(&term, pss == 0 && pg2 == 0 && data_at(&pf2, 0) == 7, "TIOCSPGRP set the group")
     let (zst, _) = ioc(&term, TIOCSPGRP, &noarg(), 4)
     check(&term, zst == EINVAL, "group 0 is EINVAL")
+    let minus: [UInt8; nsproto.MAX_INLINE_DATA] = [0xFF; nsproto.MAX_INLINE_DATA]
+    let (mst, _) = ioc(&term, TIOCSPGRP, &minus, 4)
+    check(&term, mst == EINVAL, "and so is group -1")
     let (ust, _) = ioc(&term, 0x1234, &noarg(), 0)
     check(&term, ust == ENOTTY, "an unknown ioctl is ENOTTY")
     EXIT_OK
@@ -385,14 +394,24 @@ func mode_refuse(ns: &PipeInlet) -> Int {
     EXIT_OK
 }
 
-/// A read posted and given up is forgotten: the line goes to the next one.
+/// More reads than the terminal holds at once.
+static GIVEN_UP: Int = 9
+
+/// A read posted and given up is forgotten: its place is another read's, and
+/// the line goes to the next one.
 @inline(never)
 func mode_abandon(ns: &PipeInlet) -> Int {
     let term = open_terminal(&ns, "/dev/term/0")
     if term.is_none() { return EXIT_FAILED }
     let f = Request.read(64).encode()
-    let given_up = try term!.post(&f.bytes, f.len) catch { return EXIT_FAILED }
-    let _ = move given_up
+    // The terminal runs above this program, so it has taken each read, and
+    // heard of its claim, before the next is posted.
+    var i = 0
+    while i < GIVEN_UP {
+        let given_up = try term!.post(&f.bytes, f.len) catch { return EXIT_FAILED }
+        let _ = move given_up
+        i = i + 1
+    }
     // A read held on a description that is then closed, its claim kept.
     let other = open_terminal(&ns, "/dev/term/0")
     if other.is_none() { return EXIT_FAILED }
@@ -405,7 +424,7 @@ func mode_abandon(ns: &PipeInlet) -> Int {
     let reply = Frame(len: msg.len, bytes: msg.bytes)
     var sb = StringBuilder()
     try! sb.append("ttyc: after the read that was given up: ")
-    var i = 0
+    i = 0
     let n = try Reply.data_len(&reply) catch { 0 }
     while i < n && data_at(&reply, i) != 10 {
         try! sb.append(b: Byte(data_at(&reply, i)))
@@ -432,6 +451,217 @@ func mode_abandon(ns: &PipeInlet) -> Int {
     }
     check(&term, closed, "the read of the closed description ended with PeerClosed")
     EXIT_OK
+}
+
+// =============================================================================
+// What a server must survive
+// =============================================================================
+
+/// The namespace servers, each by a file it serves and by its root.
+static SERVERS: Int = 4
+
+func server_name(i: Int) -> String {
+    if i == 0 { return "tmpfs" }
+    if i == 1 { return "imagefs" }
+    if i == 2 { return "devfs" }
+    "ttyd"
+}
+
+func server_file(i: Int) -> String {
+    if i == 0 { return "/tmp/f" }
+    if i == 1 { return "/bin/ttyc" }
+    if i == 2 { return "/dev/zero" }
+    "/dev/term/0"
+}
+
+func server_root(i: Int) -> String {
+    if i == 0 { return "/tmp" }
+    if i == 1 { return "/" }
+    if i == 2 { return "/dev" }
+    "/dev/term"
+}
+
+static O_CREAT: UInt32 = 0x40
+
+/// The flags `server_file(i)` is opened with: the archive's to read.
+func server_flags(i: Int) -> UInt32 {
+    if i == 0 { return O_RDWR | O_CREAT }
+    if i == 1 { return O_RDONLY }
+    O_RDWR
+}
+
+static WIDE: UInt64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The memory a forged message lends.
+static LENT_BYTES: Int = 64
+unsafe static var LENT: [UInt8; LENT_BYTES] = [0x61; LENT_BYTES]
+
+/// Sends `f` on `conn` in a message that lends an area and carries the
+/// obligation of an exchange of this program's own, which lent none: what the
+/// server answered that exchange.
+@inline(never)
+func forge(conn: &PipeInlet, f: &Frame, writes: Bool) unsafe -> Int {
+    let (inlet, outlet) = try sosmain.context().process().pipe_create() catch { return NO_ANSWER }
+    let own = Request.fstat().encode()
+    let claim = try inlet.post(&own.bytes, own.len) catch { return NO_ANSWER }
+    let (m, r) = try outlet.take() catch { return NO_ANSWER }
+    let _ = move m
+    var handles = PipeHandles.none()
+    handles.put(0, move r)
+    var areas = PipeAreas.none()
+    let at = ((&var LENT) as UnsafePointer<UInt>) as UInt
+    if writes {
+        areas.lend_read(0, at, LENT_BYTES as UInt)
+    } else {
+        areas.lend_write(0, at, LENT_BYTES as UInt)
+    }
+    // The message's own obligation goes unanswered: this call ends with
+    // `PeerClosed`, whatever the server made of it.
+    match conn.send_areas(&f.bytes, f.len, &var handles, &areas) {
+        case Ok(_) -> { return NO_ANSWER },
+        case Err(_) -> {},
+    }
+    settle(move claim)
+}
+
+/// The status `req` answers on `conn`.
+func wide(conn: &PipeInlet?, req: Request) -> Int { ask(&conn, &req.encode()) }
+
+@inline(never)
+func hostile_forged(ns: &PipeInlet, term: &PipeInlet?, i: Int) -> Bool {
+    let conn = open_terminal_with(&ns, server_file(i), server_flags(i))
+    if conn.is_none() { return false }
+    let n = LENT_BYTES as UInt32
+    let w = forge(&conn!, &Request.write(n).encode(), true)
+    let r = forge(&conn!, &Request.read(n).encode(), false)
+    let name = server_name(i)
+    check(&term, w == EINVAL && r == EINVAL,
+          "{name} refuses a write and a read that carry another's obligation")
+    true
+}
+
+@inline(never)
+func hostile_wide(ns: &PipeInlet, term: &PipeInlet?, i: Int) -> Bool {
+    let conn = open_terminal_with(&ns, server_file(i), server_flags(i))
+    let root = open_terminal_with(&ns, server_root(i), O_RDONLY)
+    if conn.is_none() || root.is_none() { return false }
+    var readdir = Request.readdir(0, 0)
+    readdir.b = WIDE
+    var read = Request.read(0)
+    read.a = WIDE
+    var write = Request.write(0)
+    write.a = WIDE
+    var ioctl = Request.ioctl(0)
+    ioctl.a = WIDE
+    let ok = wide(&root, readdir) == EINVAL && wide(&conn, read) == EINVAL &&
+             wide(&conn, write) == EINVAL && wide(&conn, ioctl) == EINVAL
+    let name = server_name(i)
+    check(&term, ok, "{name} refuses words too wide for a Readdir, a Read, a Write and an Ioctl")
+    true
+}
+
+/// Sends each server what only a client that writes its own requests can, and
+/// has another program use every one of them after it.
+@inline(never)
+func mode_hostile(ns: &PipeInlet, proc: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    var i = 0
+    while i < SERVERS {
+        if not hostile_forged(&ns, &term, i) || not hostile_wide(&ns, &term, i) {
+            tell(&term, "ttyc: FAILED: a server's files do not open")
+            return EXIT_FAILED
+        }
+        i = i + 1
+    }
+    var access = Request.access(0)
+    access.a = WIDE
+    check(&term, forge(&ns, &Request.stat(0).encode(), true) == EINVAL &&
+          wide_path(&ns, access) == EINVAL,
+          "namespaced reads a forwarded path by its own exchange, and refuses a wide word")
+    let sibling = try term!.mint() catch { return EXIT_FAILED }
+    var argv = Vector<String>()
+    try! argv.push("/bin/ttyc")
+    try! argv.push("served")
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, 0, 0, move sibling)
+    if errno != 0 {
+        tell(&term, "ttyc: FAILED: the other client's spawn")
+        return EXIT_FAILED
+    }
+    let ended = procdkit.wait(&proc, pid, 0)
+    check(&term, ended.errno == 0 && ended.status == status_exited(0), "the other client is done")
+    EXIT_OK
+}
+
+/// The status of a path op on `/tmp/f`.
+func wide_path(ns: &PipeInlet, req: Request) unsafe -> Int {
+    let path = "/tmp/f"
+    var i = 0
+    while i < path.len() {
+        LENT[i] = path.byte_at(i)
+        i = i + 1
+    }
+    let f = req.encode()
+    let msg = try ns.send_reading(&f.bytes, f.len, &LENT[0..path.len()]) catch { return NO_ANSWER }
+    msg.bytes[0] as Int
+}
+
+/// The client that comes after `hostile`.
+@inline(never)
+func mode_served(ns: &PipeInlet, out: &PipeInlet?) -> Int {
+    if out.is_none() { return EXIT_FAILED }
+    var ok = true
+    let text: [UInt8; nsproto.MAX_INLINE_DATA] = noarg()
+    let tmp = open_terminal_with(&ns, "/tmp/f", O_RDWR)
+    ok = ok && tmp.is_some()
+    if ok {
+        let (st, _) = call(&tmp, &Request.write(5).with_inline(&text, 5).encode())
+        let (back, f) = call(&tmp, &Request.read_at(5, 0).encode())
+        ok = st == 0 && back == 0 && f.u32(4) == 5
+    }
+    let image = open_terminal_with(&ns, "/bin/ttyc", O_RDONLY)
+    ok = ok && image.is_some()
+    if ok {
+        let (st, f) = call(&image, &Request.read(8).encode())
+        ok = st == 0 && f.u32(4) == 8
+    }
+    let zero = open_terminal_with(&ns, "/dev/zero", O_RDWR)
+    ok = ok && zero.is_some()
+    if ok {
+        let (st, f) = call(&zero, &Request.read(8).encode())
+        ok = st == 0 && f.u32(4) == 8
+    }
+    let tty = open_terminal(&ns, "/dev/term/0")
+    ok = ok && tty.is_some()
+    if ok {
+        let (st, _) = ioc(&tty, TIOCGWINSZ, &noarg(), 0)
+        ok = st == 0
+    }
+    check(&out, ok, "another client is served by tmpfs, imagefs, devfs and ttyd")
+    if ok { EXIT_OK } else { EXIT_FAILED }
+}
+
+// =============================================================================
+// A reader that is killed
+// =============================================================================
+
+/// The rows the reader sets once its read is held.
+static HELD_ROWS: UInt8 = 31
+
+/// Posts a read whose bytes would ride the reply, and waits for it. The size
+/// is set by a request behind the read on the one connection, so whoever sees
+/// it knows the read is held.
+@inline(never)
+func mode_reader(fd: &PipeInlet?) -> Int {
+    if fd.is_none() { return EXIT_FAILED }
+    let f = Request.read(64).encode()
+    let claim = try fd!.post(&f.bytes, f.len) catch { return EXIT_FAILED }
+    var size = noarg()
+    size[0] = HELD_ROWS
+    size[2] = 80
+    let _ = ioc(&fd, TIOCSWINSZ, &size, 8)
+    let _ = settle(move claim)
+    EXIT_FAILED
 }
 
 /// A parent that spawns a child that ends at once and waits for it.
@@ -497,6 +727,7 @@ func main() unsafe -> Int {
     if refused { return EXIT_FAILED }
     if mode.equals("child") { return mode_child(&var set, &fd) }
     if mode.equals("quick") { return EXIT_OK }
+    if mode.equals("reader") { return mode_reader(&fd) }
     if mode.equals("fds") {
         return mode_fds(&fd0, &fd, &fd2)
     }
@@ -508,6 +739,7 @@ func main() unsafe -> Int {
     if mode.equals("ioctl") { return mode_ioctl(&ns) }
     if mode.equals("refuse") { return mode_refuse(&ns) }
     if mode.equals("abandon") { return mode_abandon(&ns) }
+    if mode.equals("served") { return mode_served(&ns, &fd) }
     guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
     guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
     if mode.equals("intr") { return mode_intr(&ns, &proc) }
@@ -515,5 +747,6 @@ func main() unsafe -> Int {
         return mode_shell(&ns, &proc, &fd0, &fd)
     }
     if mode.equals("reuse") { return mode_reuse(&ns, &proc) }
+    if mode.equals("hostile") { return mode_hostile(&ns, &proc) }
     EXIT_FAILED
 }

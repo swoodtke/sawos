@@ -1917,6 +1917,11 @@ TIMEOUT_RED_ALLOWED = {
         "the rule is that a wake reaches a core that has gone to sleep; "
         "without the interrupt that core never runs again, and anything "
         "that bounded the wait would bound it by the clock",
+    "ttyd_launch_mutant_call":
+        "the rule is that the terminal never waits for `procd`; without it "
+        "the client waits for the terminal, the terminal for `procd` and "
+        "`procd` for a launch only the client lets go on, and anything that "
+        "ended the wait would bound it by the clock",
     "net_svc_udp_stalled_standard":
         "a datagram the stack dropped after its give-up is lost without a "
         "word, so nothing the client can count tells a lost echo from a "
@@ -4483,6 +4488,8 @@ NS_MOUNTS_OUT = [
     'mounts',
     'SOS nsclient: a skip past the path, from a forwarder that '
     'lies, is EINVAL to the client',
+    'SOS nsclient: a skip past any path a client could lend is '
+    'EINVAL',
     'SOS nsclient: the namespace still answers after what a '
     'client may not do',
 ]
@@ -26512,6 +26519,7 @@ TEST_CASES = [
                        'ttyc: TIOCGPGRP is group 1',
                        'ttyc: TIOCSPGRP set the group',
                        'ttyc: group 0 is EINVAL',
+                       'ttyc: and so is group -1',
                        'ttyc: an unknown ioctl is ENOTTY',
                        "root: procd ended status=65536"],
         "expect_absent": ["FAILED"],
@@ -27834,9 +27842,9 @@ def _ns_mutants(cases):
         dict(by["ttyd_lines"], name="ttyd_lines_mutant_keep",
              expect_red=True,
              red_by=["ttyc: line 2 is second line"],
-             mutate=[("package", "drivers/svc-tty", "src/main.saw",
-                      "        self.tty.commit_read(n)\n        self.port.reply(inc.ob, &Reply.count(n as UInt64))",
-                      "        self.port.reply(inc.ob, &Reply.count(n as UInt64))")]),
+             mutate=[("package", "drivers/ttycore", "src/serve.saw",
+                      "    if port.reply_landed(inc.ob, &Reply.count(n as UInt64)) {\n        tty.commit_read(n)\n    }\n",
+                      "    port.reply(inc.ob, &Reply.count(n as UInt64))\n")]),
         dict(by["ttyd_erase"], name="ttyd_erase_mutant_no_erase",
              expect_red=True,
              red_by=["ttyc: line 1 is abd"],
@@ -27989,6 +27997,12 @@ def _ns_mutants(cases):
              mutate=[("package", "drivers/svc-tty", "src/main.saw",
                       '            if g <= 0 {',
                       '            if g < 0 {')]),
+        dict(by["ttyd_ioctl"], name="ttyd_ioctl_mutant_pgrp_wide",
+             expect_red=True,
+             red_by=['ttyc: and so is group -1'],
+             mutate=[("package", "drivers/svc-tty", "src/main.saw",
+                      "Int32.from(truncating: word32(&req.inline, 0)) as Int",
+                      "word32(&req.inline, 0) as Int")]),
         dict(by["ttyd_ioctl"], name="ttyd_ioctl_mutant_fionread",
              expect_red=True,
              red_by=['ttyc: FIONREAD counted the line'],
@@ -28094,6 +28108,158 @@ def _ns_mutants(cases):
 
 
 TEST_CASES += _ns_mutants(TEST_CASES)
+
+
+def _unstopped_cases(cases):
+    """The namespace servers and the terminal against what a client that
+    writes its own requests can send, and against a `procd` that serves the
+    terminal nothing yet, each with the rule it holds taken out of a copy of
+    the package (`mutate`). arm64 alone, as `procd_first` is, but for the row
+    of `ns_mounts`.
+
+    - `ttyd_hostile`: tmpfs, imagefs, devfs and ttyd are each sent a write
+      and a read that carry the obligation of an exchange that lent nothing,
+      and requests whose words are too wide; another program is served by all
+      four afterwards. `_mutant_forged` serves a forwarded request on a
+      description, `_mutant_wide` narrows a length it has not bounded, and
+      `_mutant_ttyd` has ttyd read a request without the core's check of it.
+    - `ttyd_launch`: `procd`'s launch waits at `namespaced` for a server that
+      is told to mount only once a client has read the terminal. The runner
+      types `^C` until the ring of ttyd's connection to `procd`, which takes
+      nothing meanwhile, is full, and one more, which is dropped with a line;
+      then the line the client reads. `_mutant_call` has ttyd call `procd`,
+      which leaves the three waiting on each other. The open of the first
+      program is held twice on its way, at `namespaced` and then at the server
+      it is forwarded to, whose own mount has yet to be served;
+      `_mutant_watched` forwards it still attached to `namespaced`'s Waiter,
+      which ends the second server when it watches the request.
+    - `ttyd_killed`: a reader is killed as the line its read waits for becomes
+      readable (`tests/ttyd-killer`), and the next reader gets the line.
+      `_mutant_commit` takes the line before the reply is known to have
+      landed.
+    - `ns_mounts_mutant_skip`: a skip is narrowed before it is bounded, which
+      ends `namespaced` where an `Int` is 32 bits.
+    """
+    by = {c["name"]: c for c in cases}
+    serve = ("package", "drivers/nscore", "src/serve.saw")
+    ttyd = ("package", "drivers/svc-tty", "src/main.saw")
+    # The `Kill`s ttyd's connection to `procd` holds: the kernel's
+    # `PIPE_INFLIGHT`.
+    ring = 16
+    hostile = {
+        "name": "ttyd_hostile",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "ttyd_hostile_arm64.toml"},
+        "expect_out": ["{banner}"] + [
+            line for name in ("tmpfs", "imagefs", "devfs", "ttyd")
+            for line in (
+                f"ttyc: {name} refuses a write and a read that carry "
+                "another's obligation",
+                f"ttyc: {name} refuses words too wide for a Readdir, a Read, "
+                "a Write and an Ioctl")] + [
+            "ttyc: namespaced reads a forwarded path by its own exchange, "
+            "and refuses a wide word",
+            "ttyc: another client is served by tmpfs, imagefs, devfs and "
+            "ttyd",
+            "ttyc: the other client is done",
+            "root: procd ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    }
+    launch = {
+        "name": "ttyd_launch",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "ttyd_launch_arm64.toml"},
+        "dialogue": [
+            {"after": "the first program is yet to be launched",
+             "type": "\x03" * (ring + 1)},
+            {"after": "SOS ttyd: signal 2 not sent", "type": "go\n"},
+            {"after": "ttyc: and on fd 2", "type": "hello\n"}],
+        "expect_out": [
+            "{banner}",
+            "SOS nsclient: the terminal is open, and the first program is "
+            "yet to be launched",
+            "SOS ttyd: signal 2 not sent",
+            "SOS nsclient: a line typed after the signals is read while the "
+            "launch waits",
+            "SOS nsclient: the launch is let go on",
+            "ttyc: ready on fd 1",
+            "ttyc: and on fd 2",
+            "ttyc: line 1 is hello",
+            "root: procd ended status=65536"],
+        "expect_absent": ["FAILED", "no terminal"],
+        "expect_clean_exit": True,
+    }
+    killed = {
+        "name": "ttyd_killed",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "ttyd_killed_arm64.toml"},
+        "dialogue": [{"after": "SOS ttykill: ready", "type": "kept\n"}],
+        "expect_out": ["{banner}",
+                       "SOS ttykill: ready",
+                       "SOS ttykill: the reader is killed as its read can be "
+                       "answered",
+                       "SOS ttykill: the line it did not get is still there",
+                       "SOS ttykill: and the next reader gets it",
+                       "root: killer ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    }
+    return [
+        hostile, launch, killed,
+        dict(hostile, name="ttyd_hostile_mutant_forged", expect_red=True,
+             red_by=["ttyc: tmpfs refuses a write and a read that carry "
+                     "another's obligation"],
+             mutate=[(*serve, "case Desc(_) -> { return NsErr.EINVAL },",
+                      "case Desc(_) -> {},")]),
+        dict(hostile, name="ttyd_hostile_mutant_wide", expect_red=True,
+             red_by=["ttyc: tmpfs refuses words too wide for a Readdir, a "
+                     "Read, a Write and an Ioctl"],
+             mutate=[(*serve, "case Readdir -> req.b <= PIECE_LIMIT,",
+                      "case Readdir -> true,")]),
+        dict(hostile, name="ttyd_hostile_mutant_ttyd", expect_red=True,
+             red_by=["ttyc: ttyd refuses a write and a read that carry "
+                     "another's obligation"],
+             mutate=[(*ttyd,
+                      "let req = try checked_request(&inc) catch "
+                      "{ return false }",
+                      "let req = try Request.decode(&inc.frame) catch "
+                      "{ return false }")]),
+        dict(launch, name="ttyd_launch_mutant_call", expect_red=True,
+             red_by=["QEMU hung", "the first program is yet to be launched"],
+             mutate=[(*ttyd, "try self.proc.post(&body.bytes, n)",
+                      "try self.proc.send(&body.bytes, n)")]),
+        dict(launch, name="ttyd_launch_mutant_watched", expect_red=True,
+             dialogue=[],
+             red_by=["root: devfs ended status=131077"],
+             mutate=[("package", "drivers/nsport", "src/port.saw",
+                      "        self.unwatch(ob)\n"
+                      "        guard let request = self.take_request(ob) "
+                      "else { return AreaEnd.Gone }\n",
+                      "        guard let request = self.take_request(ob) "
+                      "else { return AreaEnd.Gone }\n")]),
+        dict(killed, name="ttyd_killed_mutant_commit", expect_red=True,
+             red_by=["SOS ttykill: the line it did not get is still there"],
+             mutate=[("package", "drivers/ttycore", "src/serve.saw",
+                      "        if port.reply_landed(inc.ob, "
+                      "&Reply.data(&data, n)) {\n"
+                      "            tty.commit_read(n)\n"
+                      "        }\n",
+                      "        tty.commit_read(n)\n"
+                      "        port.reply(inc.ob, &Reply.data(&data, n))\n")]),
+        dict(by["ns_mounts"], name="ns_mounts_mutant_skip",
+             arches=["riscv32"], expect_red=True,
+             red_by=["cast to Int out of range: 4294967295"],
+             mutate=[(*serve,
+                      "    if req.skip > (PATH_MAX as UInt32) "
+                      "{ return false }\n", "")]),
+    ]
+
+
+TEST_CASES += _unstopped_cases(TEST_CASES)
 
 
 def _stock_inlet_mutants(cases):
@@ -32637,9 +32803,9 @@ HOSTED_MUTANTS = [
          test='image',
          why='the image of a file a path op freed stays in the pool'),
     dict(name='tmpfs-wide-words', package=os.path.join(DRIVERS_DIR, "tmpfs"),
-         file='src/tree.saw',
-         old='if req.a > WORD32 && (req.op == NsOp.Mkdir',
-         new='if false && (req.op == NsOp.Mkdir',
+         file='../nscore/src/serve.saw',
+         old='case Chmod -> req.a <= WORD32,',
+         new='case Chmod -> true,',
          test='wide_words',
          why='a path op word past 32 bits is narrowed, which panics'),
     dict(name='tmpfs-removed-dir-created-in', package=os.path.join(DRIVERS_DIR, "tmpfs"),
@@ -34161,8 +34327,8 @@ HOSTED_MUTANTS = [
          why='a push past the end of the ring does not wrap to its start'),
     dict(name='pipe-read-uncopied', package=os.path.join(DRIVERS_DIR, "pipeserve"),
          file='src/core.saw',
-         old='        try scatter(&var port, inc.ob, &inc.areas, n, &buf) catch {\n            self.drop(&var port, inc.ob)\n            return\n        }\n        self.pipes[p].ring.discard(n)',
-         new='        let _ = scatter(&var port, inc.ob, &inc.areas, n, &buf)\n        self.pipes[p].ring.discard(n)',
+         old='        try scatter(&var port, inc.ob, &inc.areas, n, &buf) catch {\n            self.drop(&var port, inc.ob)\n            return\n        }\n',
+         new='        let _ = scatter(&var port, inc.ob, &inc.areas, n, &buf)\n        self.pipes[p].ring.discard(n)\n',
          test='noarea',
          why='a read whose copy failed still takes its bytes from the pipe'),
     dict(name='pipe-write-uncopied', package=os.path.join(DRIVERS_DIR, "pipeserve"),
@@ -36507,6 +36673,128 @@ HOSTED_MUTANTS = [
          new='        try push_u32(&var self.fds, 2)\n',
          test='block',
          why='the builder writes every fd as read and write'),
+    dict(name='forged-desc-served', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='case Desc(_) -> { return NsErr.EINVAL },',
+         new='case Desc(_) -> {},',
+         test='forged_forward',
+         why="a forwarded request on a description goes by its message's areas"),
+    dict(name='forged-path-meta', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/areas.saw',
+         old='    if inc.forwarded {\n        return try port.area_len(',
+         new='    if false {\n        return try port.area_len(',
+         test='forged_forward',
+         why="a forwarded path is read by its message's areas"),
+    dict(name='forged-covers-meta', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='        if inc.forwarded {\n            room = ',
+         new='        if false {\n            room = ',
+         test='forged_forward',
+         why="a forwarded Covers writes by its message's areas"),
+    dict(name='wide-words-readdir', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='case Readdir -> req.b <= PIECE_LIMIT,',
+         new='case Readdir -> true,',
+         test='wide_words',
+         why="a Readdir's length is narrowed before it is bounded, which panics"),
+    dict(name='wide-words-read', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='case Read -> req.a <= PIECE_LIMIT,',
+         new='case Read -> true,',
+         test='wide_words',
+         why="a Read's length is narrowed before it is bounded, which panics"),
+    dict(name='wide-words-write', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='case Write -> req.a <= PIECE_LIMIT,',
+         new='case Write -> true,',
+         test='wide_words',
+         why="a Write's length is narrowed before it is bounded, which panics"),
+    dict(name='wide-words-ioctl', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='case Ioctl -> req.a <= WORD32,',
+         new='case Ioctl -> true,',
+         test='wide_words',
+         why='an Ioctl command past 32 bits reaches the server that narrows it'),
+    dict(name='imagefs-wide-access', package=os.path.join(DRIVERS_DIR, "imagefs"),
+         file='../nscore/src/serve.saw',
+         old='case Access -> req.a <= WORD32,',
+         new='case Access -> true,',
+         test='wide_words',
+         why="an Access mode past 32 bits is narrowed, which panics"),
+    dict(name='pipe-wide-read', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        if req.has_token() || req.a > (PIECE_BYTES as UInt64) {\n'
+             '            self.refuse(&var port, inc.ob, NsErr.EINVAL)\n'
+             '            return\n        }\n'
+             '        let want = req.a as Int\n        let lent',
+         new='        let want = req.a as Int\n        let lent',
+         test='wide_words',
+         why="a read's length is narrowed before it is bounded, which panics"),
+    dict(name='pipe-wide-write', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        if req.has_token() || req.a > (PIECE_BYTES as UInt64) {\n'
+             '            self.refuse(&var port, inc.ob, NsErr.EINVAL)\n'
+             '            return\n        }\n'
+             '        let want = req.a as Int\n        if req.is_inline()',
+         new='        let want = req.a as Int\n        if req.is_inline()',
+         test='wide_words',
+         why="a write's length is narrowed before it is bounded, which panics"),
+    dict(name='closed-keeps-held', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='                self.drop(&var port, self.locks.held[h].inc.ob)\n',
+         new='',
+         test='closed_releases',
+         why="a closed description's held request keeps its obligation"),
+    dict(name='closed-keeps-begin', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='                self.drop(&var port, self.locks.xfers[x].ob)\n',
+         new='',
+         test='closed_releases',
+         why="a closed description's transfer keeps its Begin's obligation"),
+    dict(name='abandoned-keeps-piece', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='                self.refuse(&var port, self.locks.pieces[p].inc.ob, NsErr.EINVAL)\n',
+         new='',
+         test='closed_releases',
+         why='a piece whose transfer was given up is never answered'),
+    dict(name='pipe-lent-discard-first', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        if port.reply_landed(inc.ob, &Reply.count(n as UInt64)) {\n'
+             '            self.pipes[p].ring.discard(n)\n        } else {\n'
+             '            self.dropped = self.dropped + 1\n        }\n',
+         new='        self.pipes[p].ring.discard(n)\n'
+             '        port.reply(inc.ob, &Reply.count(n as UInt64))\n',
+         test='unlanded_read',
+         why='a read into areas takes its bytes from the pipe before its reply has landed'),
+    dict(name='pipe-inline-unlanded', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='            if port.reply_landed(inc.ob, &Reply.data(&data, n)) {\n',
+         new='            if port.reply_landed(inc.ob, &Reply.data(&data, n)) || true {\n',
+         test='unlanded_read',
+         why='an inline read whose reply did not land takes its bytes from the pipe'),
+    dict(name='ttycore-lent-commit-first', package=os.path.join(DRIVERS_DIR, "ttycore"),
+         file='src/serve.saw',
+         old='    if port.reply_landed(inc.ob, &Reply.count(n as UInt64)) {\n'
+             '        tty.commit_read(n)\n    }\n',
+         new='    tty.commit_read(n)\n'
+             '    port.reply(inc.ob, &Reply.count(n as UInt64))\n',
+         test='unlanded_read',
+         why='a read into areas takes the line before its reply has landed'),
+    dict(name='ttycore-inline-commit-first', package=os.path.join(DRIVERS_DIR, "ttycore"),
+         file='src/serve.saw',
+         old='        if port.reply_landed(inc.ob, &Reply.data(&data, n)) {\n'
+             '            tty.commit_read(n)\n        }\n',
+         new='        tty.commit_read(n)\n'
+             '        port.reply(inc.ob, &Reply.data(&data, n))\n',
+         test='unlanded_read',
+         why='an inline read takes the line before its reply has landed'),
+    dict(name='ttycore-lent-uncopied', package=os.path.join(DRIVERS_DIR, "ttycore"),
+         file='src/serve.saw',
+         old='        port.reply(inc.ob, &Reply.status(NsErr.EIO))\n        return\n    }\n    if port',
+         new='        tty.commit_read(n)\n'
+             '        port.reply(inc.ob, &Reply.status(NsErr.EIO))\n        return\n    }\n    if port',
+         test='unlanded_read',
+         why='a read whose copy failed still takes the line'),
 ]
 
 # The link the builder's manifest reaches the sawlang checkout's packages

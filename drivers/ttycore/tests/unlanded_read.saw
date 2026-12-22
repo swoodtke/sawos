@@ -1,0 +1,117 @@
+// A read whose reply does not land takes nothing from the terminal, in each
+// form a read has: its bytes in the reply, and its bytes in the areas it lent.
+// The next reader gets the line whole, and an end of file.
+
+import nscore.{Source}
+import nscore.fake.{Lent, Net}
+import nsproto.{NsErr, Reply, Request}
+import ttycore.{ICANON, Tty, VMIN, answer_read}
+import ttycore.fake.{type_byte, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func main() {
+    let forms: [Bool; 2] = [false, true]
+    for i in 0..forms.len() {
+        a_line(forms[i])
+        a_short_read(forms[i])
+        an_end_of_file(forms[i])
+        raw_bytes(forms[i])
+    }
+    lost_memory()
+}
+
+/// A read of up to 64 bytes, lending an area when `lent`, whose claim goes as
+/// it is answered when `dies`: its exchange, served.
+func read(net: &var Net, tty: &var Tty<64, 128>, want: Int, lent: Bool, dies: Bool) -> Int {
+    var area = Lent.absent()
+    if lent { area = Lent.sink(64) }
+    let e = net.call(0, Source.Desc(0), &Request.read(want as UInt32), 7, area, Lent.absent())
+    if dies { net.drop_claim_at_reply(e) }
+    guard let inc = net.take(0) else {
+        check(false, "the read arrives")
+        return e
+    }
+    answer_read(&var net, &var tty, &inc, want, false)
+    check(net.violations == 0, "no area op outside what was lent")
+    e
+}
+
+/// Whether read `e` answered exactly `text`.
+func got(net: &Net, e: Int, lent: Bool, text: String) -> Bool {
+    if not net.answered(e) || net.status(e) != NsErr.Ok { return false }
+    let f = net.reply(e)
+    let n = if lent { f.word(8) as Int } else { try Reply.data_len(&f) catch { return false } }
+    if n != text.len() { return false }
+    var i = 0
+    while i < n {
+        let b = if lent { net.byte(e, 0, i) } else { f.bytes[8 + i] }
+        if b != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+func a_line(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    type_text(&var tty, "hello\nnext\n")
+    let _ = read(&var net, &var tty, 64, lent, true)
+    check(tty.readable() == 11, "the read that did not land took nothing")
+    let e = read(&var net, &var tty, 64, lent, false)
+    check(got(&net, e, lent, "hello\n"), "the next reader gets the line")
+    let e2 = read(&var net, &var tty, 64, lent, false)
+    check(got(&net, e2, lent, "next\n"), "and the one after it the next")
+}
+
+func a_short_read(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    type_text(&var tty, "hello\n")
+    let _ = read(&var net, &var tty, 2, lent, true)
+    let e = read(&var net, &var tty, 64, lent, false)
+    check(got(&net, e, lent, "hello\n"), "a part of a line that did not land is not cut from it")
+}
+
+func an_end_of_file(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    type_byte(&var tty, 4)
+    type_text(&var tty, "after\n")
+    let _ = read(&var net, &var tty, 64, lent, true)
+    let e = read(&var net, &var tty, 64, lent, false)
+    check(got(&net, e, lent, ""), "an end of file that did not land is the next reader's")
+    let e2 = read(&var net, &var tty, 64, lent, false)
+    check(got(&net, e2, lent, "after\n"), "and the line after it follows")
+}
+
+func raw_bytes(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    var t = tty.termios
+    t.lflag = t.lflag & ~ICANON
+    t.cc[VMIN] = 1
+    tty.set_termios(&t)
+    type_text(&var tty, "abc")
+    let _ = read(&var net, &var tty, 64, lent, true)
+    let e = read(&var net, &var tty, 64, lent, false)
+    check(got(&net, e, lent, "abc"), "bytes out of canonical mode stay as a line does")
+}
+
+/// A reader whose memory is gone at the copy.
+func lost_memory() {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    type_text(&var tty, "hello\n")
+    let e = net.call(0, Source.Desc(0), &Request.read(64), 8, Lent.sink(64), Lent.absent())
+    net.break_area(e, 0)
+    if let inc = net.take(0) { answer_read(&var net, &var tty, &inc, 64, false) }
+    check(net.status(e) == NsErr.EIO, "a read whose memory is gone is EIO")
+    let next = read(&var net, &var tty, 64, true, false)
+    check(got(&net, next, true, "hello\n"), "and the next reader gets the line")
+}

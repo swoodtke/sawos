@@ -14,7 +14,9 @@
 //!   - `dead`: a server that ends in the middle of a lookup;
 //!   - `devfs`: devfs mounted at `/dev`, with a server of the test's mounted on
 //!     it at `/term`: its devices, the aliases that forward to the server at
-//!     `/term`, and what a path through a device answers.
+//!     `/term`, and what a path through a device answers;
+//!   - `launch`: the terminal opened and read while `procd`'s launch of its
+//!     first program waits, which this program then lets go on.
 //!
 //! Every wait is a call a server answers for something this program did, or a
 //! retry of one until the answer is the one a server's death makes; nothing
@@ -213,6 +215,9 @@ func mounts(ns: &PipeInlet) {
         "a second Mount on a mounted point is refused EBUSY, and the first stays")
     refusals(&ns)
     liar(&ns)
+    say(path_op(&ns, &Request.stat(0).skipping(0xFFFF_FFFF), "/id") == EINVAL &&
+        path_op(&ns, &Request.stat(0).skipping(0x8000_0000), "/a/c") == EINVAL,
+        "a skip past any path a client could lend is EINVAL")
     say(reads(&ns, "/id", "root") && reads(&ns, "/a/b/c", "b-c"),
         "the namespace still answers after what a client may not do")
 }
@@ -599,6 +604,27 @@ func devfs(ns: &PipeInlet) unsafe {
 }
 
 // =============================================================================
+// launch
+// =============================================================================
+
+/// Reads the terminal while the launch waits, and lets the launch go on once
+/// it has. A terminal that waited for `procd`, which serves it nothing until
+/// the launch is done, would never answer the read.
+func launch(ns: &PipeInlet, go: &PipeInlet) unsafe {
+    var term = open_flags(&ns, "/dev/term/0", 2)
+    guard let conn = term.conn.take() else {
+        say(false, "/dev/term/0 opens")
+        return
+    }
+    say(true, "the terminal is open, and the first program is yet to be launched")
+    say(in_is(read(&conn), "go\n"),
+        "a line typed after the signals is read while the launch waits")
+    let g = Request.stat(0).encode()
+    let sent = go.send(&g.bytes, g.len)
+    say(status_of(&sent) == OK, "the launch is let go on")
+}
+
+// =============================================================================
 // start
 // =============================================================================
 
@@ -641,6 +667,8 @@ func run(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe -> Int {
         dead(&ns)
     } else if which.equals("devfs") {
         devfs(&ns)
+    } else if which.equals("launch") {
+        launch(&ns, &go)
     } else {
         print("SOS nsclient: FAILED: no scenario {}", which)
         return EXIT_FAILED

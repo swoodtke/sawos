@@ -19,12 +19,14 @@
 //!
 //! `forward` posts the message on the link carrying the obligation, and
 //! lets go of the claim the post gives: the forwarder holds nothing
-//! afterwards. A link whose far end is gone refuses, which the core takes for
-//! a dead mount; the kernel released the obligation the post carried, so that
-//! client's call answers `PeerClosed`, and the lookups after it `ENXIO`. A far
-//! ring with no room, or a table with no room for the post's claim, leaves the
-//! obligation in the carrier: the port answers the client `EAGAIN` itself and
-//! the link stays.
+//! afterwards. A request that was held is taken off the Waiter first: an
+//! exchange has one attachment at most, so one left behind would end the far
+//! server when it holds the request in its turn and watches it. A link whose
+//! far end is gone refuses, which the core takes for a dead mount; the kernel
+//! released the obligation the post carried, so that client's call answers
+//! `PeerClosed`, and the lookups after it `ENXIO`. A far ring with no room, or
+//! a table with no room for the post's claim, leaves the obligation in the
+//! carrier: the port answers the client `EAGAIN` itself and the link stays.
 //!
 //! # Held requests
 //!
@@ -214,15 +216,22 @@ extension SosPort {
         -1
     }
 
+    /// Takes the watch of `ob`'s claim off the Waiter, when it has one that has
+    /// not fired: a request handed on or dropped is not this port's to watch.
+    func unwatch(&var self, ob: Ob) {
+        if self.live(ob) && self.keys[ob.id] != 0 {
+            let _ = self.waiter.remove(self.keys[ob.id])
+            self.keys[ob.id] = 0
+        }
+    }
+
     /// Drops obligation `ob`, which is unanswered: its client has let go, or
     /// its description is gone. The watch of its claim is removed first,
     /// since an attachment is a count of the obligation's own, and one left
     /// on a dropped handle keeps the exchange from being abandoned: the
     /// client's claim would never settle.
     public func release(&var self, ob: Ob) {
-        if self.live(ob) && self.keys[ob.id] != 0 {
-            let _ = self.waiter.remove(self.keys[ob.id])
-        }
+        self.unwatch(ob)
         let _ = self.take_request(ob)
     }
 
@@ -338,6 +347,7 @@ extension SosPort: Port {
         if to.id < 0 || to.id >= LINK_SLOTS || self.links[to.id].is_none() {
             return AreaEnd.Gone
         }
+        self.unwatch(ob)
         guard let request = self.take_request(ob) else { return AreaEnd.Gone }
         var handles = PipeHandles.none()
         handles.put(0, move request)

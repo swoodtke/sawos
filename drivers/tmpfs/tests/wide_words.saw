@@ -1,10 +1,12 @@
-// The words of a path op that tmpfs narrows to 32 bits: one that does not fit
-// is refused `EINVAL`, having changed nothing, and does not end the server.
+// The words of a request that are narrowed on the way to tmpfs: one that does
+// not fit is refused `EINVAL`, having changed nothing, and does not end the
+// server. Each path op's on what it would have changed; then every word of
+// every op.
 
 import nscore.fake.{Net}
 import nscore.serve.{NsCore}
-import nsproto.{NsErr, Request}
-import nscore.harness.{check}
+import nsproto.{NsErr, NsOp, Request}
+import nscore.harness.{check, every_op, is_narrow, send_op, wide_words, with_word}
 import tmpfs.harness.{open_status, stat, status_of}
 import tmpfs.tree.{TmpTree}
 
@@ -17,6 +19,11 @@ func wide(req: Request) -> Request {
 }
 
 func main() {
+    path_op_words()
+    every_word()
+}
+
+func path_op_words() {
     var net = Net.new()
     var tree = TmpTree.new()
     var core = NsCore.new(true)
@@ -39,4 +46,36 @@ func main() {
     check(status_of(&var net, &var core, &var tree, &Request.chmod(0xFFF), "/f") == NsErr.Ok,
           "a word that fits is served")
     check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Every word of every op, sent wider than any op's 32-bit words and lengths:
+/// one the protocol gives fewer bits is `EINVAL`, and none ends the server.
+func every_word() {
+    let ops = every_op()
+    let wide = wide_words()
+    for i in 0..ops.len() {
+        for w in 0..ops[i].words() {
+            for k in 0..wide.len() {
+                one(ops[i], w, wide[k], "/f", 0x42)
+                one(ops[i], w, wide[k], "/", 0)
+            }
+        }
+    }
+}
+
+/// Word `w` of `op` set to `v`, on `path`, opened with `flags`.
+func one(op: NsOp, w: Int, v: UInt64, path: String, flags: UInt32) {
+    var net = Net.new()
+    var tree = TmpTree.new()
+    var core = NsCore.new(true)
+    let (_c, _d) = open_status(&var net, &var core, &var tree, "/f", 0x42)
+    let (_e, slot) = open_status(&var net, &var core, &var tree, path, flags)
+    let e = send_op(&var net, &var core, &var tree, &with_word(op, w, v), slot, path, "new")
+    check(net.violations == 0, "op {op as UInt8} word {w}: no area op outside what was lent")
+    if is_narrow(op, w) {
+        check(net.answered(e) && net.status(e) == NsErr.EINVAL,
+              "op {op as UInt8} word {w} on {path}: past its bits is EINVAL")
+    }
+    check(stat(&var net, &var core, &var tree, "/f").size == 0,
+          "op {op as UInt8} word {w}: the server serves on, and the file is as it was")
 }

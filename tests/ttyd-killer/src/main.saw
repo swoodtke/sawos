@@ -1,0 +1,182 @@
+//! Kills a reader of the terminal as the line its read waits for becomes
+//! readable, and reads the line itself.
+//!
+//! The reader is `/bin/ttyc reader` (`tests/ttyd-client`), pid 1: its read
+//! lends no area, so the line would ride the reply. The line is there while the
+//! read still waits, since the terminal is out of canonical mode with `VMIN`
+//! past the line's length, and a `VMIN` of 1 makes the read answerable.
+//!
+//! The order is made, not timed. This process, `procd` and the terminal run at
+//! one level on one core with no tick, and each server waits. The `Kill` is
+//! posted first and the new settings second, so `procd` is made ready ahead of
+//! the terminal, and neither runs until this process waits: then `procd` ends
+//! the reader, whose claim goes with it, and after it the terminal takes the
+//! settings and answers a read that nobody claims.
+//!
+//! What it waits for before that, the typed line and the reader's read, it
+//! looks for between rests on a Timer: the reader runs a level below this
+//! process, so it runs only while this one is parked. How long a rest is
+//! decides nothing.
+
+import sos.{PipeInlet, PipeReply, SosStatus, Timer, Waiter}
+import nsproto
+import nsproto.{Frame, Reply, Request}
+import procdkit
+import sosmain
+
+static TAG_NS: UInt = 2
+static TAG_PROC: UInt = 3
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+static O_RDWR: UInt32 = 2
+static TCGETS: UInt32 = 0x5401
+static TCSETS: UInt32 = 0x5402
+static TIOCGWINSZ: UInt32 = 0x5413
+static FIONREAD: UInt32 = 0x541B
+
+/// A termios on the wire: `c_lflag` from byte 12, `VMIN` among the control
+/// characters from byte 17.
+static TERMIOS_BYTES: Int = 36
+static LFLAG_AT: Int = 12
+static VMIN_AT: Int = 23
+static ICANON: UInt8 = 2
+
+static READER: Int = 1
+static SIGKILL: Int = 9
+/// The rows the reader sets once its read is held.
+static HELD_ROWS: UInt8 = 31
+/// The bytes the runner types: `kept` and its newline.
+static LINE_BYTES: UInt32 = 5
+
+static REST_NS: UInt64 = 1_000_000
+
+/// Parks this process for a while.
+struct Rest {
+    waiter: Waiter,
+    timer: Timer,
+}
+
+extension Rest: NoCopy {}
+
+extension Rest {
+    static func new() -> Result<Rest, SosStatus> {
+        let waiter = try sosmain.context().process().waiter_create()
+        let clock = try sosmain.context().system().clock_get()
+        let timer = try clock.timer_create()
+        try waiter.add(timer: &timer, key: 1)
+        return Rest(waiter: move waiter, timer: move timer)
+    }
+
+    func take(&self) {
+        try self.timer.arm(after_ns: REST_NS) catch { panic("the Timer: {}", error) }
+        let _ = try self.waiter.wait() catch { panic("the Waiter: {}", error) }
+    }
+}
+
+func say(ok: Bool, what: String) -> Bool {
+    if ok {
+        print("SOS ttykill: {}", what)
+    } else {
+        print("SOS ttykill: FAILED: {}", what)
+    }
+    ok
+}
+
+/// The terminal's answer to an ioctl, its status in byte 0; one of
+/// `NO_ANSWER` when none came.
+func ioc(term: &PipeInlet, req: &Request) -> Frame {
+    let f = req.encode()
+    let msg = try term.send(&f.bytes, f.len) catch {
+        var none = Frame.zeroed(1)
+        none.bytes[0] = procdkit.NO_ANSWER as UInt8
+        return none
+    }
+    Frame(len: msg.len, bytes: msg.bytes)
+}
+
+/// The `TCSETS` that takes the terminal out of canonical mode, a read waiting
+/// for `vmin` bytes.
+func raw(term: &PipeInlet, vmin: UInt8) -> Request {
+    let now = ioc(&term, &Request.ioctl(TCGETS))
+    var arg: [UInt8; nsproto.MAX_INLINE_DATA] = [0; nsproto.MAX_INLINE_DATA]
+    var i = 0
+    while i < TERMIOS_BYTES {
+        arg[i] = now.bytes[nsproto.REPLY_INLINE_AT + i]
+        i = i + 1
+    }
+    arg[LFLAG_AT] = arg[LFLAG_AT] & ~ICANON
+    arg[VMIN_AT] = vmin
+    Request.ioctl(TCSETS).with_inline(&arg, TERMIOS_BYTES)
+}
+
+/// How many typed bytes the terminal holds.
+func waiting(term: &PipeInlet) -> UInt32 {
+    let f = ioc(&term, &Request.ioctl(FIONREAD))
+    if f.bytes[0] != 0 { return 0 }
+    f.u32(nsproto.REPLY_INLINE_AT)
+}
+
+/// The status a posted request was answered with.
+func settled(claim: PipeReply) -> Int {
+    let c = move claim
+    let msg = try (move c).resolve() catch { return procdkit.NO_ANSWER }
+    msg.bytes[0] as Int
+}
+
+/// Whether a read of the terminal answers `text`.
+func reads(term: &PipeInlet, text: String) -> Bool {
+    let f = Request.read(64).encode()
+    let msg = try term.send(&f.bytes, f.len) catch { return false }
+    let reply = Frame(len: msg.len, bytes: msg.bytes)
+    let n = try Reply.data_len(&reply) catch { return false }
+    if reply.bytes[0] != 0 || n != text.len() { return false }
+    var i = 0
+    while i < n {
+        if reply.bytes[nsproto.REPLY_INLINE_AT + i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+func run(ns: &PipeInlet, proc: &PipeInlet) -> Bool {
+    var opened = procdkit.open(&ns, "/dev/term/0", O_RDWR)
+    guard let term = opened.conn.take() else { return say(false, "the terminal opens") }
+    let long = ioc(&term, &raw(&term, 64))
+    // `procd` answers once it has launched the reader, so the `Kill` below is
+    // taken at once.
+    let live = procdkit.kill(&proc, READER, 0)
+    if not say(long.bytes[0] == 0 && live == 0, "ready") { return false }
+    let rest = try Rest.new() catch { return say(false, "a Timer to rest on") }
+    while waiting(&term) != LINE_BYTES { rest.take() }
+    // The size is set by a request behind the read on the reader's connection.
+    while ioc(&term, &Request.ioctl(TIOCGWINSZ)).bytes[nsproto.REPLY_INLINE_AT] != HELD_ROWS {
+        rest.take()
+    }
+    let short = raw(&term, 1).encode()
+    let kill = try procdkit.post_kill(&proc, READER, SIGKILL) catch {
+        return say(false, "the Kill is posted")
+    }
+    let change = try term.post(&short.bytes, short.len) catch {
+        return say(false, "the settings are posted")
+    }
+    let killed = procdkit.resolve_kill(move kill)
+    let set = settled(move change)
+    if not say(killed == 0 && set == 0, "the reader is killed as its read can be answered") {
+        return false
+    }
+    if not say(waiting(&term) == LINE_BYTES, "the line it did not get is still there") {
+        return false
+    }
+    say(reads(&term, "kept\n"), "and the next reader gets it")
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var ns_rec = set.take(TAG_NS) else { return EXIT_FAILED }
+    guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    if run(&ns, &proc) { EXIT_OK } else { EXIT_FAILED }
+}

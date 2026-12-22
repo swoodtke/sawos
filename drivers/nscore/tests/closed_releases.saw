@@ -1,0 +1,96 @@
+// A description that closes gives back every request the server holds for it,
+// and so does a transfer whose `Begin` is given up: each held request keeps a
+// slot of the port's table of obligations until it is answered, whether or not
+// its client still holds the claim.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, send_begin, send_write_piece, serve}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func main() {
+    held_requests()
+    queued_transfer()
+    running_transfer()
+    abandoned_begin()
+}
+
+/// A write and an `O_TRUNC` lookup queued on the lock, on descriptions that
+/// close.
+func held_requests() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_filled("/f", 16_384, 0x52)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let w = open_at(&var net, 0, &var core, &var fs, 2, "/f", 1)
+    let d = open_at(&var net, 0, &var core, &var fs, 3, "/", 0)
+    let br = send_begin(&var net, 0, r, 100, 0, false, 16_384)
+    let ww = net.call(0, Source.Desc(w), &Request.write_at(4, 0), 200, Lent.filled(4, 0x4E),
+                      Lent.absent())
+    let look = net.call(0, Source.Desc(d), &Request.lookup(0x201, 0), 300, Lent.text("f"),
+                        Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.owed(0) == 3, "a running read, and a write and a lookup held behind it")
+    core.desc_closed(&var net, &var fs, w)
+    check(net.answered(ww) && net.status(ww) == NsErr.EIO, "the closed description's write is let go")
+    core.desc_closed(&var net, &var fs, d)
+    check(net.answered(look) && net.status(look) == NsErr.EIO, "and the closed directory's lookup")
+    check(net.owed(0) == 1 && not net.answered(br), "the running read's Begin alone is held")
+    check(fs.writes == 0 && net.violations == 0, "and nothing was written")
+}
+
+/// A transfer still queued, with a piece waiting behind its `Begin`.
+func queued_transfer() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_filled("/f", 16_384, 0x52)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let w = open_at(&var net, 0, &var core, &var fs, 2, "/f", 1)
+    let _br = send_begin(&var net, 0, r, 100, 0, false, 16_384)
+    let bw = send_begin(&var net, 0, w, 200, 0, true, 16_384)
+    let piece = send_write_piece(&var net, 0, w, 200, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.owed(0) == 3, "a running read, a queued write and its piece")
+    core.desc_closed(&var net, &var fs, w)
+    check(net.answered(bw) && net.answered(piece), "the closed description's Begin and piece are let go")
+    check(net.owed(0) == 1, "and their slots are free")
+    check(fs.writes == 0 && net.violations == 0, "and nothing was written")
+}
+
+/// A transfer that runs when its description closes.
+func running_transfer() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_filled("/f", 16_384, 0x52)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let br = send_begin(&var net, 0, r, 100, 0, false, 16_384)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.owed(0) == 1, "the transfer runs")
+    core.desc_closed(&var net, &var fs, r)
+    check(net.answered(br) && net.owed(0) == 0, "its Begin is let go with the description")
+    check(net.violations == 0, "no obligation is answered twice")
+}
+
+/// A queued transfer whose client gives up `Begin` and keeps its piece's
+/// claim: the piece names no transfer any more.
+func abandoned_begin() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = NsCore.new(false)
+    fs.add_filled("/f", 16_384, 0x52)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let w = open_at(&var net, 0, &var core, &var fs, 2, "/f", 1)
+    let _br = send_begin(&var net, 0, r, 100, 0, false, 16_384)
+    let bw = send_begin(&var net, 0, w, 200, 0, true, 16_384)
+    let piece = send_write_piece(&var net, 0, w, 200, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    net.drop_claim(bw)
+    core.abandoned(&var net, &var fs, Ob(id: bw))
+    check(net.answered(piece) && net.status(piece) == NsErr.EINVAL,
+          "a piece whose transfer was given up is EINVAL")
+    check(not net.answered(bw), "and the Begin is the driver's to let go")
+}

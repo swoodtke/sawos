@@ -3,10 +3,10 @@
 
 import nscore.areas.{Source}
 import nscore.fake.{Lent, Net}
-import nscore.port.{Conn}
+import nscore.port.{AreaAccess, AreaMeta, Conn}
 import nscore.serve.{NsCore}
 import nscore.tree.{NsTree}
-import nsproto.{NsErr, Request}
+import nsproto.{AREAS, AREA_BYTES, NsErr, NsOp, OpClass, Request}
 
 /// Serves every request in `server`'s inbox, and answers how many.
 public func serve<T: NsTree>(net: &var Net, server: Int, core: &var NsCore,
@@ -100,4 +100,83 @@ public func open_at<T: NsTree>(net: &var Net, server: Int, core: &var NsCore, tr
     let got = net.status(e)
     check(got == NsErr.Ok, "the Open of {path} succeeded, not {got as UInt8}")
     core.descs.slot_of(Conn(id: net.carried(e)))
+}
+
+/// Every op of the protocol.
+public static OPS: Int = 26
+
+public func every_op() -> [NsOp; OPS] {
+    [NsOp.Open, NsOp.Stat, NsOp.Mkdir, NsOp.Unlink, NsOp.Access, NsOp.Chmod, NsOp.Utimens,
+     NsOp.Rename, NsOp.Link, NsOp.Statfs, NsOp.Lookup, NsOp.Read, NsOp.Write, NsOp.Begin,
+     NsOp.Seek, NsOp.Fstat, NsOp.Readdir, NsOp.Truncate, NsOp.SetFlags, NsOp.Ioctl, NsOp.Poll,
+     NsOp.Image, NsOp.Mount, NsOp.Covers, NsOp.Unmount, NsOp.MakePipe]
+}
+
+/// Words a client can send that no op's narrower word holds: past 32 bits by
+/// one, past a signed 64-bit number, and every bit set.
+public static WIDE_WORDS: Int = 3
+
+public func wide_words() -> [UInt64; WIDE_WORDS] {
+    [0x1_0000_0000, 1 << 63, 0xFFFF_FFFF_FFFF_FFFF]
+}
+
+/// A request of `op` whose word `word` (0 for `a`, 3 for `d`) is `v` and the
+/// others zero.
+public func with_word(op: NsOp, word: Int, v: UInt64) -> Request {
+    var r = Request(op: op)
+    if word == 0 { r.a = v }
+    if word == 1 { r.b = v }
+    if word == 2 { r.c = v }
+    if word == 3 { r.d = v }
+    r
+}
+
+/// Whether word `word` of `op` is one the protocol gives fewer than 64 bits,
+/// so that a wide one names nothing and is refused. The others are offsets,
+/// lengths of a file, times and a poll's wait.
+public func is_narrow(op: NsOp, word: Int) -> Bool {
+    match op {
+        case Open -> true,
+        case Lookup -> true,
+        case Readdir -> word == 1,
+        case Utimens -> word == 1 || word == 3,
+        case Seek -> word == 1,
+        case Begin -> false,
+        case Truncate -> false,
+        case _ -> word == 0,
+    }
+}
+
+/// Sends `req` as client 7 the way its op is sent, serves it, and answers its
+/// exchange: a path op on the namespace connection with `path` as its path, and
+/// a description's op on `slot`, lending two whole areas of its direction (a
+/// `Lookup`, the name `name`). An op of a mount handle comes from mount 0's,
+/// and a service's on the namespace connection.
+public func send_op<T: NsTree>(net: &var Net, core: &var NsCore, tree: &var T, req: &Request,
+                               slot: Int, path: String, name: String) -> Int {
+    let (source, a0, a1) = shape_of(&req, slot, path, name)
+    let e = net.call(0, source, &req, 7, a0, a1)
+    serve(&var net, 0, &var core, &var tree)
+    e
+}
+
+/// The connection an op goes on and the areas a client lends it.
+public func shape_of(req: &Request, slot: Int, path: String,
+                     name: String) -> (Source, Lent, Lent) {
+    match req.op.class() {
+        case Path -> (Source.Ns, Lent.text(path), Lent.text(path)),
+        case Desc -> match req.op {
+            case Lookup -> (Source.Desc(slot), Lent.text(name), Lent.absent()),
+            case Write -> (Source.Desc(slot), Lent.filled(AREA_BYTES, 0x57),
+                           Lent.filled(AREA_BYTES, 0x57)),
+            case _ -> (Source.Desc(slot), Lent.sink(AREA_BYTES), Lent.sink(AREA_BYTES)),
+        },
+        case Mount -> (Source.Mount(0), Lent.sink(AREA_BYTES), Lent.absent()),
+        case Service -> (Source.Ns, Lent.absent(), Lent.absent()),
+    }
+}
+
+/// The meta of a message that lent two whole areas for `access`.
+public func whole(access: AreaAccess) -> [AreaMeta; AREAS] {
+    [AreaMeta(access: access, len: AREA_BYTES); AREAS]
 }

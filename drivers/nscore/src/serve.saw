@@ -92,7 +92,7 @@ import nscore.path.{Path}
 import nscore.port.{AreaAccess, AreaDir, AreaMeta, Chunk, Ob, Port}
 import nscore.tree.{Buf, FileId, Found, NsTree}
 import nsproto.{AREAS, AREA_BYTES, DirRead, FileKind, Frame, MAX_INLINE_DATA, MAX_REPLY_INLINE,
-                NAME_MAX, NsErr, NsOp, OpClass, OpenedFile, PATH_MAX, Reply, Request}
+                NAME_MAX, NsErr, NsOp, OpClass, OpenedFile, PATH_MAX, PIECE_BYTES, Reply, Request}
 
 /// How many lookups are held, across every point not yet mounted.
 public static MAX_PATH_HELD: Int = 16
@@ -183,18 +183,8 @@ extension NsCore {
     /// Serves one request.
     public func request<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                             inc: &Incoming) {
-        let req = try Request.decode(&inc.frame) catch {
-            self.refuse(&var port, inc.ob, error.status())
-            return
-        }
-        // The words a request carries as 32 bits are narrowed below: one that
-        // does not fit is refused here, having changed nothing.
-        if (req.op == NsOp.Open || req.op == NsOp.Lookup) && (req.a > WORD32 || req.b > WORD32) {
-            self.refuse(&var port, inc.ob, NsErr.EINVAL)
-            return
-        }
-        if req.op == NsOp.SetFlags && req.a > WORD32 {
-            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+        let req = try checked_request(&inc) catch {
+            self.refuse(&var port, inc.ob, error)
             return
         }
         let class = req.op.class()
@@ -662,10 +652,65 @@ extension NsCore {
     }
 }
 
+/// The request `inc` holds, or the status that refuses it before any op looks
+/// at it. Every request of a server goes through here, the ones it serves
+/// itself (a terminal's reads) and the core's alike, so no op and no tree has
+/// a word to bound before it narrows it.
+///
+/// Refused are a malformed message, and `EINVAL`:
+///
+///   - a forwarded request on a description's connection. Nothing forwards
+///     there, and the areas the message lent are its sender's own: they say
+///     nothing of what the exchange it carries lent, which is what the server
+///     would answer and copy through;
+///   - a word past what the protocol gives it (`words_fit`).
+public func checked_request(inc: &Incoming) -> Result<Request, NsErr> {
+    let req = try Request.decode(&inc.frame) catch { return error.status() }
+    if inc.forwarded {
+        match inc.source {
+            case Desc(_) -> { return NsErr.EINVAL },
+            case _ -> {},
+        }
+    }
+    if not words_fit(&req) { return NsErr.EINVAL }
+    return req
+}
+
+/// Whether each word of `req` that names fewer than 64 bits fits what it
+/// names, so that narrowing it cannot fail: flags, modes, commands, events and
+/// nanoseconds 32 bits, a length what one request moves, and a skip a path.
+/// The words left out are compared, or bounded, where they are used: offsets,
+/// a file's length, a transfer's total, seconds, `Seek`'s whence and a poll's
+/// wait.
+func words_fit(req: &Request) -> Bool {
+    if req.skip > (PATH_MAX as UInt32) { return false }
+    if (req.op == NsOp.Open || req.op == NsOp.Lookup) && (req.a > WORD32 || req.b > WORD32) {
+        return false
+    }
+    if req.op == NsOp.SetFlags && req.a > WORD32 {
+        return false
+    }
+    match req.op {
+        case Stat -> req.a <= WORD32,
+        case Mkdir -> req.a <= WORD32,
+        case Unlink -> req.a <= WORD32,
+        case Access -> req.a <= WORD32,
+        case Chmod -> req.a <= WORD32,
+        case Utimens -> req.b <= WORD32 && req.d <= WORD32,
+        case Ioctl -> req.a <= WORD32,
+        case Poll -> req.a <= WORD32,
+        case Read -> req.a <= PIECE_LIMIT,
+        case Write -> req.a <= PIECE_LIMIT,
+        case Readdir -> req.b <= PIECE_LIMIT,
+        case _ -> true,
+    }
+}
+
 /// The largest value a 32-bit word of a request holds.
 static WORD32: UInt64 = 0xFFFF_FFFF
 
-static PIECE_LIMIT: UInt64 = 8192
+/// The most bytes one request moves.
+static PIECE_LIMIT: UInt64 = PIECE_BYTES as UInt64
 
 /// The largest offset, and the largest transfer, a request may name: far past
 /// any file, and low enough that adding one to the other cannot overflow.
@@ -895,10 +940,6 @@ extension NsCore {
                     self.refuse(&var port, inc.ob, NsErr.EISDIR)
                     return
                 }
-                if req.a > PIECE_LIMIT {
-                    self.refuse(&var port, inc.ob, NsErr.EINVAL)
-                    return
-                }
             },
             case Write -> {
                 if not d.writable {
@@ -907,10 +948,6 @@ extension NsCore {
                 }
                 if d.kind == FileKind.Directory {
                     self.refuse(&var port, inc.ob, NsErr.EISDIR)
-                    return
-                }
-                if req.a > PIECE_LIMIT {
-                    self.refuse(&var port, inc.ob, NsErr.EINVAL)
                     return
                 }
             },
@@ -1111,7 +1148,7 @@ extension NsCore {
             return
         }
         let want = req.b as Int
-        if req.b > PIECE_LIMIT || want > lent_bytes(&inc.areas, AreaAccess.Write) {
+        if want > lent_bytes(&inc.areas, AreaAccess.Write) {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
             return
         }
@@ -1249,7 +1286,7 @@ extension NsCore {
             return
         }
         let write = req.op == NsOp.Write
-        if self.locks.xfers[x].write != write || req.a > PIECE_LIMIT {
+        if self.locks.xfers[x].write != write {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
             return
         }
@@ -1461,8 +1498,9 @@ extension NsCore {
         }
     }
 
-    /// A transfer whose client is gone: its side and key are released and no
-    /// answer is made.
+    /// A transfer whose client is gone: its side and key are released, and
+    /// the pieces that waited with it name no transfer any more, `EINVAL`. Its
+    /// `Begin` is the caller's to let go.
     func abandon_xfer<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, x: Int) {
         let file = self.locks.xfers[x].file
         let write = self.locks.xfers[x].write
@@ -1481,6 +1519,7 @@ extension NsCore {
         while p < MAX_PIECES {
             if self.locks.pieces[p].used && self.locks.pieces[p].xfer == x {
                 self.locks.pieces[p].used = false
+                self.refuse(&var port, self.locks.pieces[p].inc.ob, NsErr.EINVAL)
             }
             p = p + 1
         }
@@ -1489,13 +1528,15 @@ extension NsCore {
     }
 
     /// The last inlet of description `slot` is gone: its transfers end, its
-    /// held requests are forgotten and its slot is free.
+    /// held requests are answered, which gives their obligations back whether
+    /// or not a client still holds the claims, and its slot is free.
     public func desc_closed<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                                 slot: Int) {
         if not self.descs.live(slot) { return }
         var x = 0
         while x < MAX_XFERS {
             if self.locks.xfers[x].used && self.locks.xfers[x].desc == slot {
+                self.drop(&var port, self.locks.xfers[x].ob)
                 self.abandon_xfer(&var port, &var tree, x)
             }
             x = x + 1
@@ -1505,6 +1546,7 @@ extension NsCore {
             if self.locks.held[h].used && self.locks.held[h].desc == slot {
                 let held_file = self.locks.held[h].file
                 self.locks.held[h].used = false
+                self.drop(&var port, self.locks.held[h].inc.ob)
                 self.unqueue(QKind.Single, h)
                 self.drain(&var port, &var tree, held_file)
             }

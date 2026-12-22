@@ -16,10 +16,10 @@
 //
 // A read the line discipline cannot answer is held, with its obligation, and
 // tried again after each byte typed and each tick of the timer a `VTIME` read
-// asks for. A line is consumed only after the copy into the reader's area has
-// landed (`Tty.peek_into`, then `Tty.commit_read`), so a reader that broke its
-// memory while the read was held leaves the line for the next reader. A
-// reader whose claim is dropped is forgotten.
+// asks for. A line is consumed only after the reply has landed
+// (`ttycore.answer_read`), so a reader that broke its memory or let go of its
+// claim while the read was held leaves the line for the next reader. A reader
+// whose claim is dropped is forgotten.
 //
 // A write is never held: its bytes go through the output ring, which is
 // emptied into the driver as often as it fills, and the driver holds a write
@@ -40,22 +40,29 @@
 // which is group 1's reach: pid 1 is the shell, which has no handler for
 // `SIGINT` to lose.
 //
+// `procd` is told a `Kill` and never called: it opens the terminal for the
+// programs it launches at its start, and takes nothing from this connection
+// until they are launched, so a call would leave the two waiting on each other
+// for good. A `Kill` told meanwhile stays in the connection's ring and is
+// served after the launch. When the ring is full of them the signal is dropped,
+// with a line that says so.
+//
 // # The end
 //
 // The process ends, exit 0, when the host's end of its namespace connection
 // is gone, or when the driver is.
 
 import sos.{AttachMode, PipeInlet, ReplyDelivery, SosStatus, Timer, WaitResult}
-import nscore.{AreaAccess, AreaMeta, Buf, Conn, Incoming, NsCore, Ob, Source, gather, lent_bytes,
-               scatter}
+import nscore.{AreaAccess, AreaMeta, Buf, Conn, Incoming, NsCore, Ob, Source, checked_request,
+               gather, lent_bytes}
 import nsport
 import nsport.{SosPort}
 import nsproto
-import nsproto.{FileKind, MAX_REPLY_INLINE, NsErr, PIECE_BYTES, Reply, Request}
+import nsproto.{FileKind, MAX_REPLY_INLINE, NsErr, Reply, Request}
 import procproto.{ProcBody, ProcRequest}
 import sosmain
 import tree.{TermTree}
-import ttycore.{Link, NCCS, Sink, Termios, Tty, VTIME}
+import ttycore.{Link, NCCS, Termios, Tty, VTIME, answer_read}
 import uartpipe.{PipeTransport, uart}
 import uartproto
 import uartproto.{Uart, UartBody, UartOp, read_reply}
@@ -168,21 +175,6 @@ struct Held {
     timed: Bool,
 }
 
-/// What a read's bytes are put in before they are copied to the reader's area.
-struct Stage {
-    buf: Buf,
-    len: Int,
-}
-
-extension Stage: Sink {
-    func put(&var self, b: UInt8) -> Bool {
-        if self.len >= PIECE_BYTES { return false }
-        self.buf.bytes[self.len] = b
-        self.len = self.len + 1
-        true
-    }
-}
-
 func blank_inc() -> Incoming {
     Incoming(ob: Ob(id: -1), source: Source.Ns,
              frame: nsproto.Frame(len: 0, bytes: [0; nsproto.BODY_BYTES]), pid: 0,
@@ -281,32 +273,9 @@ extension Term {
         -1
     }
 
-    /// Answers a read now: its bytes are copied to the reader and only then
-    /// taken from the line. `expired` says the read's timer ran out.
+    /// Answers a read now. `expired` says the read's timer ran out.
     func answer_read(&var self, inc: &Incoming, want: Int, expired: Bool) {
-        var stage = Stage(buf: Buf.empty(), len: 0)
-        let n = try self.tty.peek_into(want, expired, &var stage) catch {
-            self.port.reply(inc.ob, &Reply.status(NsErr.EIO))
-            return
-        }
-        if lent_bytes(&inc.areas, AreaAccess.Write) == 0 {
-            var data: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
-            var i = 0
-            while i < n {
-                data[i] = stage.buf.bytes[i]
-                i = i + 1
-            }
-            self.tty.commit_read(n)
-            self.port.reply(inc.ob, &Reply.data(&data, n))
-            return
-        }
-        try scatter(&var self.port, inc.ob, &inc.areas, n, &stage.buf) catch {
-            // The reader's memory is gone: the line stays for the next reader.
-            self.port.reply(inc.ob, &Reply.status(NsErr.EIO))
-            return
-        }
-        self.tty.commit_read(n)
-        self.port.reply(inc.ob, &Reply.count(n as UInt64))
+        answer_read(&var self.port, &var self.tty, &inc, want, expired)
     }
 
     /// The events of a poll that hold now.
@@ -498,7 +467,8 @@ extension Term {
                 self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
                 return
             }
-            let g = word32(&req.inline, 0) as Int
+            // The wire's group is a signed 32-bit number, as `pid_t` is.
+            let g = Int32.from(truncating: word32(&req.inline, 0)) as Int
             if g <= 0 {
                 self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
                 return
@@ -517,16 +487,21 @@ extension Term {
 
     // Input.
 
-    /// Sends signal `sig` to the foreground group through `procd`.
+    /// Tells `procd` to send signal `sig` to the foreground group. It never
+    /// waits: `procd` may be waiting on this process. A post finds no room when
+    /// the ring holds only `Kill`s `procd` has yet to take, and this one is
+    /// dropped.
     func kill_group(&var self, sig: Int) {
         var body = ProcBody.empty()
         var target = -1
         if self.group != 1 { target = -self.group }
         let n = ProcRequest.Kill(target, sig).encode(&var body)
-        let _ = try self.proc.send(&body.bytes, n) catch {
+        let claim = try self.proc.post(&body.bytes, n) catch {
             print("SOS ttyd: signal {} not sent: {}", sig, error)
             return
         }
+        // Whether the group had anyone in it is nothing to this process.
+        let _ = move claim
     }
 
     /// A byte the driver delivered.
@@ -564,7 +539,8 @@ extension Term {
     func terminal_op(&var self, inc: &Incoming, slot: Int) -> Bool {
         if not self.core.descs.live(slot) { return false }
         if self.core.descs.items[slot].kind != FileKind.Terminal { return false }
-        let req = try Request.decode(&inc.frame) catch { return false }
+        // One that is refused is the core's to refuse, for the same reason.
+        let req = try checked_request(&inc) catch { return false }
         match req.op {
             case Read -> {
                 if req.has_token() { return false }

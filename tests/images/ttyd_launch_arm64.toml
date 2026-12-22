@@ -1,0 +1,116 @@
+# ttyd (`drivers/svc-tty`) mounted on devfs at `/term`, and a `procd` whose
+# launch of its first program is held until a client of the terminal lets it
+# go: `namespaced`'s `/` is a test server (`tests/ns-server`) that mounts only
+# when it is told to, with the archive's server behind it at `/a`, so the
+# open of `/a/bin/ttyc` waits at `namespaced`. The client (`tests/ns-client`)
+# opens the terminal, which is under `/dev`, reads the line the runner types
+# there and then tells the server. The PL011 driver is the image's console. The
+# gate's `ttyd_launch` case builds it with `sosimage build`.
+#
+# arm64 alone, as `procd_first` is.
+format = 1
+
+[image]
+name = "ttyd_launch"
+board = "arm64-virt"
+tick = false
+spawner = "procd"
+arena = 0x20000
+console = "console.uart"
+
+[limits]
+processes = 64
+threads = 128
+pipes = 128
+memories = 512
+mappings = 512
+attachments = 1024
+handle-blocks = 256
+
+[root]
+package = "stock"
+
+# The pool the file server's images are allocated from, and the pool the
+# processes `procd` makes are.
+[[pool]]
+name = "images"
+len = 0x100000
+
+[[pool]]
+name = "users"
+len = 0x1800000
+
+[[process]]
+name = "console"
+package = "sawos:drivers/svc-uart-pl011"
+device = { uart = "UART0" }
+
+[[process]]
+name = "namespaced"
+package = "sawos:drivers/svc-namespace"
+
+[[process]]
+name = "gate"
+package = "sawos:tests/ns-server"
+inputs = { nsscript = "tests/images/ttyd/gate.saw" }
+
+[[process]]
+name = "imagefs"
+package = "sawos:drivers/svc-imagefs"
+pools = { images = "images" }
+
+[[process]]
+name = "piped"
+package = "sawos:drivers/svc-pipe"
+
+# Its end is the machine's: what waits for it is not told, when a request it
+# held is still watched elsewhere.
+[[process]]
+name = "devfs"
+package = "sawos:drivers/svc-devfs"
+on-exit = "shutdown"
+
+[[process]]
+name = "procd"
+package = "sawos:drivers/svc-proc"
+clients = { pipes = "piped.pipes", ns = "namespaced.ns" }
+pools = { users = "users" }
+on-exit = "shutdown"
+inputs = { firstprograms = "tests/images/ttyd/first_launch.saw" }
+
+[[process]]
+name = "ttyd"
+package = "sawos:drivers/svc-tty"
+clients = { uart = "console.uart", proc = "procd.proc" }
+
+[[process]]
+name = "client"
+package = "sawos:tests/ns-client"
+clients = { ns = "namespaced.ns", go = "gate.go", go2 = "gate.go" }
+inputs = { nscase = "tests/images/ns/case_launch.saw" }
+
+[[mount]]
+host = "namespaced"
+at = "/"
+server = "gate"
+
+[[mount]]
+host = "gate"
+at = "/a"
+server = "imagefs"
+
+[[mount]]
+host = "namespaced"
+at = "/dev"
+server = "devfs"
+
+[[mount]]
+host = "devfs"
+at = "/term"
+server = "ttyd"
+
+[archive]
+files = [
+  { path = "/bin/ttyc", package = "sawos:tests/ttyd-client" },
+  { path = "/dev", dir = true, mode = 0o755 },
+]
