@@ -3028,30 +3028,37 @@ package = "stock"
 [[process]]
 name = "uart"
 package = "sawos:drivers/svc-uart-pl011"
+on-exit = "shutdown"
 
 [[process]]
 name = "ttyd"
 package = "sawos:drivers/svc-tty"
+on-exit = "shutdown"
 
 [[process]]
 name = "namespaced"
 package = "sawos:drivers/svc-namespace"
+on-exit = "shutdown"
 
 [[process]]
 name = "imagefs"
 package = "sawos:drivers/svc-imagefs"
+on-exit = "shutdown"
 
 [[process]]
 name = "tmpfs"
 package = "sawos:drivers/svc-tmpfs"
+on-exit = "shutdown"
 
 [[process]]
 name = "devfs"
 package = "sawos:drivers/svc-devfs"
+on-exit = "shutdown"
 
 [[process]]
 name = "piped"
 package = "sawos:drivers/svc-pipe"
+on-exit = "shutdown"
 
 [[process]]
 name = "procd"
@@ -3780,6 +3787,18 @@ numbers the units cite stand.
     child at the spawn, and refused with `EPERM`. The backend clears a page
     run it hands out again inside a chunk it kept (Sections 3.6, 4.3, 6.4
     and 6.5).
+20. **A server's end stops the machine.** *Ruled by the owner, Dec 21.* There
+    is one of each server, and nothing restarts one or mounts it again. So
+    every server of a POSIX image is `on-exit = "shutdown"`: a server that
+    faults or ends stops the machine with its report and a status that is not
+    success, and the system never goes on without its files, its terminal or
+    its pipes. An image whose subject is a server's death says `report` for
+    that server. Restarting a server, and what its clients then see, is
+    designed after M6 (Section 6.4).
+21. **The servers' limits and fairness.** *Ruled by the owner, Dec 21:* one
+    client must not be able to stall or fill a server for the others, and the
+    limits must suit ordinary scripts. The design is its own document, and is
+    built before U21.
 
 ## Appendix A. The probe, reproducibly
 
