@@ -2353,9 +2353,12 @@ park with `Woken`, and `finish` runs the handlers, then:
 
 - for a wakeable `Call`, which hands back its claim, resolves the same claim
   again when every handler it ran has `SA_RESTART` (the request was already
-  staged, so nothing is sent twice, and its areas are still lent), or drops
-  the claim and answers `EINTR`; the server sees the abandoned level and
-  cancels the held read;
+  staged, so nothing is sent twice, and its areas are still lent), or stops
+  waiting: it takes the answer if one has come and answers `EINTR` if none
+  has, letting the claim go, both in one trap (`Resolve` asked to give up,
+  spec §2.1), since a call that fails with `EINTR` has consumed nothing. The
+  server then sees the abandoned level and cancels the held read, or its
+  reply does not land and it puts back what it took;
 - for a `PARK_OP` sleep, answers `EINTR` with the time left.
 
 The core builds a `SigInfo` and calls the frame writer that came with the
