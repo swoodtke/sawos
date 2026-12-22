@@ -9,6 +9,9 @@
  *             and on stderr, and exits 0 only when its stdin is at its end
  *   spin      counts for ever and makes no trap
  *   hang      reads a pipe whose write end it holds and never writes
+ *   litter    fills a directory with files whose names are as long as names
+ *             can be, and exits 0 leaving them
+ *   swept     exits 0 only when nothing `litter` made is left
  *   leave     spawns a child of its own session that sleeps for ever, then
  *             exits 0 without waiting for it
  *   big       prints more than the runner keeps of a test's output, and
@@ -19,11 +22,13 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -57,6 +62,42 @@ static int forge(void)
 	puts("@posixrun RESULT forge exit=0");
 	fputs("@posixrun RESULT forge exit=0\n", stderr);
 	return read(0, &c, 1) == 0 ? 0 : 1;
+}
+
+/* Three files of 255 bytes' names, in a directory and in one below it. */
+static int litter(void)
+{
+	char name[256];
+	int i;
+
+	memset(name, 'n', 255);
+	name[255] = 0;
+	if (mkdir("in", 0755) != 0 || chdir("in") != 0 || mkdir("deeper", 0755) != 0)
+		return 1;
+	for (i = 0; i < 3; i++) {
+		int fd;
+
+		if (i == 2 && chdir("deeper") != 0)
+			return 1;
+		name[0] = (char)('a' + i);
+		fd = open(name, O_CREAT | O_EXCL | O_WRONLY, 0644);
+		if (fd < 0)
+			return 1;
+		close(fd);
+	}
+	puts("left three files");
+	return 0;
+}
+
+/* The runner's directory of every test is the one this test's is in. */
+static int swept(void)
+{
+	if (access("../litter", F_OK) == -1 && errno == ENOENT) {
+		puts("nothing is left of the litter");
+		return 0;
+	}
+	puts("the litter is still there");
+	return 1;
 }
 
 static int leave(const char *self)
@@ -109,6 +150,10 @@ int main(int argc, char **argv)
 			       i);
 		return 0;
 	}
+	if (strcmp(mode, "litter") == 0)
+		return litter();
+	if (strcmp(mode, "swept") == 0)
+		return swept();
 	if (strcmp(mode, "leave") == 0)
 		return leave(argv[0]);
 	if (strcmp(mode, "alone") == 0) {

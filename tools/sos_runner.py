@@ -4926,6 +4926,7 @@ TOYBOX_JOBS_OUT = (
     "jobs: a substitution's status is 6\r\n"
     "jobs: a plain assignment's after it is 0\r\n"
     'jobs: a job that ended during a substitution is 4\r\n'
+    'jobs: 20 of 20 wait at once\r\n'
 )
 
 TOYBOX_SHELL_OUT = (
@@ -26428,16 +26429,17 @@ TEST_CASES = [
     },
     # The single-boot runner's own suite (`posix/tests/suite`): `posixrun` as
     # `procd`'s first program runs the shard's tests in one boot, and the
-    # transcript is judged against `expected.toml` (`tools/posixsuite.py`). One
-    # test passes, one fails, one crashes, one reports testcases, one prints a
-    # result line of the runner's own on stdout and stderr and passes only with
-    # nothing on its stdin, one names a program the image lacks, one leaves a
-    # sleeper in a session of its own, one passes only when the sleeper is
-    # gone, one prints more than the runner keeps (`cut`), and the last two are
-    # reported `hung`: one computes for ever and makes no trap, and one blocks
-    # on a pipe nothing writes. `posix_suite_unknown` types a name the shard
-    # lacks beside one it has (`unknown`), and the name it lacks begins with
-    # one it has.
+    # transcript is judged against `expected.toml` (`tools/posixsuite.py`).
+    # One test passes, one fails, one crashes, one reports testcases, one
+    # prints a result line of the runner's own on stdout and stderr and passes
+    # only with nothing on its stdin, one names a program the image lacks
+    # (`errors`), one leaves files with the longest names there are and the
+    # next passes only when they are gone, one leaves a sleeper in a session
+    # of its own, one passes only when the sleeper is gone, one prints more
+    # than the runner keeps (`cut`), and the last two are reported `hung`: one
+    # computes for ever and makes no trap, and one blocks on a pipe nothing
+    # writes. `posix_suite_unknown` types a name the shard lacks beside one it
+    # has (`unknown`), and the name it lacks begins with one it has.
     {
         "name": "posix_suite",
         "arches": ["arm64"],
@@ -26447,7 +26449,7 @@ TEST_CASES = [
                                        "example.list"),
                   "expected": os.path.join(REPO_ROOT, "posix", "tests",
                                            "suite", "expected.toml"),
-                  "cut": ["big"]},
+                  "cut": ["big"], "errors": {"missing": "spawn:2"}},
         "dialogue": [{"after": posixsuite.READY, "type": "*\n"}],
         # The `spin` and `hang` tests spend a whole guard each, which takes
         # the boot past what the suite's default clears: the deadline is
@@ -26468,6 +26470,25 @@ TEST_CASES = [
                                            "suite", "expected.toml"),
                   "only": ["pass"], "unknown": ["hangs"]},
         "dialogue": [{"after": posixsuite.READY, "type": "pass hangs\n"}],
+        "expect_out": ["{banner}"],
+        "expect_clean_exit": True,
+    },
+    # The seam suite (`posix/tests/seam`): C programs written against the POSIX
+    # API that hold the C library where it meets the backend, all in one boot
+    # through the single-boot runner. `main.c` there names them.
+    {
+        "name": "posix_seam",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_seam_arm64.toml"},
+        "suite": {"list": os.path.join(REPO_ROOT, "posix", "tests", "seam",
+                                       "seam.list"),
+                  "expected": os.path.join(REPO_ROOT, "posix", "tests",
+                                           "seam", "expected.toml")},
+        "dialogue": [{"after": posixsuite.READY, "type": "*\n"}],
+        # Four times the slowest boot at twice as many jobs as the host has
+        # cores (see `QEMU_TIMEOUT_S`).
+        "timeout_s": 120,
         "expect_out": ["{banner}"],
         "expect_clean_exit": True,
     },
@@ -28317,6 +28338,14 @@ def _ns_mutants(cases):
                      "\"jobs: a plain assignment's after it is 0\\r\\n\""],
              mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
                       "  TT.subexit = 0;\n", "")]),
+        # An image with the board's own number of timers has none for most of
+        # the jobs that wait.
+        dict(by["toybox_jobs"], name="toybox_jobs_mutant_timers",
+             expect_red=True,
+             red_by=["missing expected output "
+                     "'jobs: 20 of 20 wait at once\\r\\n'"],
+             mutate=[("package", "tests/images", "toybox_shell_arm64.toml",
+                      "timers = 128\n", "")]),
         dict(by["toybox_jobs"], name="toybox_jobs_mutant_job_status",
              expect_red=True,
              red_by=["out of order expected output "
@@ -29244,7 +29273,8 @@ def _posix_start_mutants(cases):
         # and the report of a name the shard lacks.
         dict(by["posix_suite"], name="posix_suite_mutant_spawn_error",
              expect_red=True,
-             red_by=["missing: newly passes"],
+             red_by=["missing: the suite says the guest cannot run it "
+                     "(error=spawn:2), and it ended exit=0"],
              mutate=[("package", "posix/runner", "main.c",
                       "\tif (err != 0) {\n\t\tputs_(\" error=spawn:\");",
                       "\tif (0) {\n\t\tputs_(\" error=spawn:\");")]),
@@ -29254,6 +29284,20 @@ def _posix_start_mutants(cases):
              mutate=[("package", "posix/runner", "main.c",
                       "\tif (len == OUT_MAX)\n",
                       "\tif (len == OUT_MAX + 1)\n")]),
+        # A test's directory cleared by paths of a fixed length, which the
+        # longest names do not fit.
+        dict(by["posix_suite"], name="posix_suite_mutant_litter",
+             suite=dict(by["posix_suite"]["suite"], only=["litter", "swept"]),
+             dialogue=[{"after": posixsuite.READY,
+                        "type": posixsuite.typed_line(["litter", "swept"])}],
+             expect_red=True,
+             red_by=["swept: expected pass, got fail (exit=1)",
+                     "the litter is still there"],
+             mutate=[("package", "posix/runner", "main.c",
+                      "\t\t\tif (e->d_type == DT_DIR && depth < 8)\n",
+                      "\t\t\tif (strlen(e->d_name) > 150)\n"
+                      "\t\t\t\tcontinue;\n"
+                      "\t\t\tif (e->d_type == DT_DIR && depth < 8)\n")]),
         dict(by["posix_suite_unknown"], name="posix_suite_mutant_unknown",
              expect_red=True,
              red_by=["no UNKNOWN line for 'hangs'"],
@@ -29303,6 +29347,57 @@ def _posix_start_mutants(cases):
              mutate=[("package", "posix/runner", "main.c",
                       "\tposix_spawn_file_actions_addopen(&fa, 0, "
                       "\"/dev/null\", O_RDONLY, 0);\n", "")]),
+        # One rule broken for each family of the seam suite, all in one image:
+        # each is a file of its own and shows in a test of its family, whose
+        # lines `red_by` names. In order: a seek from here taken from the
+        # start; a listing that loses the entry at an answer's end; a chunk
+        # kept by a process that has freed it; the bytes at `AT_RANDOM` never
+        # drawn; SETSIGDEF dropped; a handler not told who sent its signal;
+        # musl's own `__map_file`, which leaves a zone file unread and every
+        # time UTC; a socket's refusal that says there are no sockets at all,
+        # which musl does not take for a name service that is not there; and
+        # ESPIPE answered as another number.
+        dict(by["posix_seam"], name="posix_seam_mutant_rules",
+             expect_red=True,
+             red_by=["stdio_seek: expected pass, got fail (exit=1)",
+                     "dirent_large: expected pass, got fail (exit=1)",
+                     "malloc_exhaust: expected pass, got fail (exit=1)",
+                     "startup_random: expected pass, got fail (exit=1)",
+                     "spawn_signals: expected pass, got fail (exit=1)",
+                     "signal_info: expected pass, got fail (exit=1)",
+                     "time_zone: expected pass, got fail (exit=1)",
+                     "0 is 1970-01-01 00:00:00 UTC +0000, dst 0, not "
+                     "1970-01-01 01:30:00 OLD +0130",
+                     "1768478400 is 2026-01-15 12:00:00 UTC +0000, dst 0, "
+                     "not 2026-01-15 08:30:00 NEW -0330",
+                     "passwd_missing: expected pass, got fail (exit=1)",
+                     "errno_failures: expected pass, got fail (exit=1)"],
+             mutate=[("package", "posix/rt", "src/core/files.saw",
+                      "case Cur -> { origin = 1 },",
+                      "case Cur -> { origin = 0 },"),
+                     ("package", "drivers/tmpfs", "src/tree.saw",
+                      "return DirChunk(len: at, next: e as UInt64)",
+                      "return DirChunk(len: at, next: (e + 1) as UInt64)"),
+                     ("package", "posix/rt", "src/core/memory.saw",
+                      "if base < end && top > at && "
+                      "not holds_run(base, top) {",
+                      "if false {"),
+                     ("package", "posix/rt", "linux/start.c",
+                      "if (sosposix_random((word)random, RANDOM_LEN) != 0)",
+                      "if (0)"),
+                     ("package", "posix/rt", "src/core/spawn.saw",
+                      "            ignored_set = ignored_set & "
+                      "~attrs.default_set.bits\n", ""),
+                     ("package", "posix/rt", "linux/frame.c",
+                      "\tsi.si_pid = (pid_t)info->pid;\n", ""),
+                     ("package", "posix/musl", "sos/map_file.c",
+                      "PROT_READ, MAP_PRIVATE, fd",
+                      "PROT_READ, MAP_SHARED, fd"),
+                     ("package", "posix/rt", "src/linux/decode.saw",
+                      "case Socket -> ret_errno(Errno.EAFNOSUPPORT),",
+                      "case Socket -> ret_errno(Errno.ENOSYS),"),
+                     ("package", "posix/rt", "src/linux/ret.saw",
+                      "case ESPIPE -> 29,", "case ESPIPE -> 22,")]),
         dict(by["posix_bad_pointer"], name="posix_bad_pointer_mutant_sigpipe",
              expect_red=True,
              red_by=["missing expected output 'SOS posixrun: fd1: posixrun: /bin/files "
@@ -33337,6 +33432,12 @@ HOSTED_MUTANTS = [
          new='            return\n',
          test='toybox',
          why='`vendor toybox pin` does nothing and says it did'),
+    dict(name='zone-byte-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/zone.saw',
+         old='        if made[i] != have[i] {\n',
+         new='        if false {\n',
+         test='zone',
+         why='a time-zone file of the right length is taken whatever it holds'),
     dict(name='toybox-list-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
          file='src/toybox.saw',
          old='    try same_files(&listed, &pinned, "VENDOR.toml")\n',
@@ -39683,6 +39784,37 @@ def _check_vendored_musl(blade_bin):
 COMPILERRT_DIR = os.path.join(POSIX_DIR, "compiler-rt")
 BINARY128_VECTORS = os.path.join(BINARY128_PKG, "vectors.inc")
 
+# The seam suite's time zone: the text it is made from, and the file.
+SEAM_ZONE_TEXT = os.path.join(POSIX_DIR, "tests", "seam", "zone", "test.zone")
+SEAM_ZONE_FILE = os.path.join(POSIX_DIR, "tests", "seam", "zone", "test")
+
+
+def _check_zone_file(blade_bin):
+    """Hold the time-zone file of the seam suite's archive to the text it is
+    made from (`vendor zone check`), and a copy one bit off must be refused by
+    its byte. The build is not forced: in a full run the vendor tool's own
+    checks have just forced it, and Blade then finds nothing to do.
+    """
+    env = _environ()
+    env["SAWC"] = tc().sawc_env_value()
+    _run([blade_bin, "build"], cwd=VENDOR_DIR, env=env)
+    vendor = os.path.join(VENDOR_DIR, ".build", "host", "vendor")
+    _run([vendor, "zone", "check", SEAM_ZONE_TEXT, SEAM_ZONE_FILE])
+    with open(SEAM_ZONE_FILE, "rb") as f:
+        body = bytearray(f.read())
+    at = len(body) // 2
+    body[at] ^= 1
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "test")
+        with open(copy, "wb") as f:
+            f.write(body)
+        proc = subprocess.run([vendor, "zone", "check", SEAM_ZONE_TEXT, copy],
+                              capture_output=True, text=True, env=_environ())
+    said = proc.stdout + proc.stderr
+    if proc.returncode == 0 or f"byte {at} differs" not in said:
+        raise ToolError("`vendor zone check` did not refuse a zone file one "
+                        f"bit off at byte {at}: {proc.returncode}, {said}")
+
 
 def _check_vendored_compilerrt(blade_bin):
     """Hold the vendored compiler-rt to its pin: `vendor compilerrt check`
@@ -40887,7 +41019,10 @@ def _stack_margin_reason(case, out, figures):
 # (`posix/runner`). The run types the names of the tests to run once the guest
 # has printed its ready line (`*`, every test of the shard, unless `--test`
 # names some), and `_check` judges the transcript by `tools/posixsuite.py`.
-# The shards of one suite are the cases that name one `expected` file.
+# The shards of one suite are the cases that name one `expected` file. A suite
+# may also name words typed that are no test (`unknown`), tests whose output is
+# cut (`cut`) and tests the guest cannot run, each with what it then says
+# (`errors`).
 SUITE_READY = posixsuite.READY
 
 
@@ -53846,7 +53981,8 @@ def main():
                              "`layouts` and `layouts_mutant` are the "
                              "layout check and its red case, and "
                              "`vendored_toybox` the check of the vendored "
-                             "toybox and its refusals, `build_store` "
+                             "toybox and its refusals, `zone_file` that of "
+                             "the seam suite's time zone, `build_store` "
                              "the build store's checks, and `suite_lock` "
                              "those of `tools/suite_lock.sh`. A "
                              "DEVELOPMENT convenience: the GATE runs them "
@@ -54579,12 +54715,12 @@ def main():
             blade_bin = _build_blade(shared_build)
             checks = [n for n in wanted
                       if n in ("layouts", "layouts_mutant", "vendored_toybox",
-                               "suite_parser", "suite_parser_red",
+                               "zone_file", "suite_parser", "suite_parser_red",
                                "build_store", "suite_lock")]
             if "all" in wanted:
                 checks = ["layouts", "layouts_mutant", "vendored_toybox",
-                          "suite_parser", "suite_parser_red", "build_store",
-                          "suite_lock"]
+                          "zone_file", "suite_parser", "suite_parser_red",
+                          "build_store", "suite_lock"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
@@ -54599,6 +54735,8 @@ def main():
                 _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
             if "vendored_toybox" in checks:
                 _check_vendored_toybox(blade_bin)
+            if "zone_file" in checks:
+                _check_zone_file(blade_bin)
             if "build_store" in checks and _STORE is not None:
                 _check_build_sharing()
                 _check_build_store()
@@ -54652,6 +54790,7 @@ def main():
                     _check_vendored_musl(blade_bin)
                     _check_vendored_compilerrt(blade_bin)
                     _check_vendored_toybox(blade_bin)
+                    _check_zone_file(blade_bin)
                     _check_binary128_vectors()
                     _check_suite_parser()
                     _check_suite_parser_red()

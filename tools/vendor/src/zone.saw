@@ -1,0 +1,226 @@
+//! `vendor zone`: the time-zone file a test's archive holds, made from a text
+//! the tree holds.
+//!
+//! The file is TZif version 2 (RFC 8536), what `localtime` reads through `TZ`.
+//! The text has one directive to a line (blank lines and lines that start with
+//! `#` are skipped) and says what one small zone needs and no more:
+//!
+//!     type NAME SECONDS std|dst   a local time: its name and its offset, in
+//!                                 seconds east of UTC
+//!     at TIME NAME                from TIME, in seconds since the epoch, that
+//!                                 type holds; the times go up
+//!     rule TEXT                   the POSIX `TZ` string that holds after the
+//!                                 last TIME
+//!
+//! Before the first TIME the first type holds.
+
+import std.data.{Data}
+import vendor.failure.{VendorError}
+import vendor.musl.{lines_of}
+import vendor.tool.{read_file, read_text, write_file}
+
+/// The bytes of a TZif header after its version byte that are not used.
+static HEADER_UNUSED: Int = 15
+
+/// A type's index and an abbreviation's offset are one byte each.
+static BYTE_LIMIT: Int = 256
+
+/// The words of `line`, which blanks separate.
+func words_of(line: String) -> Vector<String> {
+    let parts = try! line.split(" ")
+    var out = Vector<String>()
+    var i = 0
+    while i < parts.len() {
+        let part = parts.get(i) ?? ""
+        i = i + 1
+        if not part.is_empty() {
+            try! out.push(part)
+        }
+    }
+    return move out
+}
+
+/// Appends the low `width` bytes of `value`, the highest first.
+func put_big(out: &var Data, value: Int, width: Int) {
+    var shift = (width - 1) * 8
+    while shift >= 0 {
+        try! out.push(UInt8.from(truncating: value >> shift))
+        shift = shift - 8
+    }
+}
+
+func put_text(out: &var Data, text: String) {
+    var i = 0
+    while i < text.len() {
+        try! out.push(text.byte_at(i))
+        i = i + 1
+    }
+}
+
+/// Appends a header: the magic, version 2 and the counts, of which the leap
+/// seconds and the two sets of indicators are always none.
+func put_header(out: &var Data, times: Int, types: Int, chars: Int) {
+    put_text(&var out, "TZif2")
+    var i = 0
+    while i < HEADER_UNUSED {
+        try! out.push(0)
+        i = i + 1
+    }
+    put_big(&var out, 0, 4)
+    put_big(&var out, 0, 4)
+    put_big(&var out, 0, 4)
+    put_big(&var out, times, 4)
+    put_big(&var out, types, 4)
+    put_big(&var out, chars, 4)
+}
+
+/// Appends a type's record.
+func put_type(out: &var Data, seconds: Int, dst: Int, name_at: Int) {
+    put_big(&var out, seconds, 4)
+    put_big(&var out, dst, 1)
+    put_big(&var out, name_at, 1)
+}
+
+/// The TZif file of the zone `text` describes. A line that is no directive,
+/// a time not after the one before it, a time of a type that is not declared
+/// and a text with no type or no rule are refused, naming the line.
+public func zone_bytes(text: String) -> Result<Data, VendorError> {
+    var names = Vector<String>()
+    var offsets = Vector<Int>()
+    var dsts = Vector<Int>()
+    var times = Vector<Int>()
+    var held = Vector<Int>()
+    var rule = ""
+    let lines = lines_of(text)
+    var l = 0
+    while l < lines.len() {
+        let line = lines.get(l) ?? ""
+        l = l + 1
+        let words = words_of(line)
+        let kind = words.get(0) ?? "#"
+        if kind.starts_with("#") {
+            continue
+        }
+        if kind.equals("type") && words.len() == 4 {
+            let dst = words.get(3) ?? ""
+            guard let seconds = (words.get(2) ?? "").to_int() else {
+                return VendorError(message: "line {l}: not a number of seconds: {line}")
+            }
+            if not (dst.equals("std") || dst.equals("dst")) {
+                return VendorError(message: "line {l}: a type is `std` or `dst`: {line}")
+            }
+            try! names.push(words.get(1) ?? "")
+            try! offsets.push(seconds)
+            try! dsts.push(if dst.equals("dst") { 1 } else { 0 })
+        } else if kind.equals("at") && words.len() == 3 {
+            guard let time = (words.get(1) ?? "").to_int() else {
+                return VendorError(message: "line {l}: not a time: {line}")
+            }
+            if times.len() > 0 && time <= (times.get(times.len() - 1) ?? time) {
+                return VendorError(message: "line {l}: not after the time before it: {line}")
+            }
+            guard let at = index_of(&names, words.get(2) ?? "") else {
+                return VendorError(message: "line {l}: no such type above it: {line}")
+            }
+            try! times.push(time)
+            try! held.push(at)
+        } else if kind.equals("rule") && words.len() == 2 && rule.is_empty() {
+            rule = words.get(1) ?? ""
+        } else {
+            return VendorError(message: "line {l}: not a directive of a zone: {line}")
+        }
+    }
+    if names.len() == 0 || rule.is_empty() {
+        return VendorError(message: "a zone has a `type` and a `rule`")
+    }
+
+    // The names, each with a NUL, and where each begins.
+    var chars = Data()
+    var starts = Vector<Int>()
+    var i = 0
+    while i < names.len() {
+        try! starts.push(chars.len())
+        put_text(&var chars, names.get(i) ?? "")
+        try! chars.push(0)
+        i = i + 1
+    }
+    if chars.len() > BYTE_LIMIT || names.len() > BYTE_LIMIT {
+        return VendorError(message: "a zone's types and their names do not fit a byte's index")
+    }
+
+    // The version 1 block comes first and nothing reads it: one type, whose
+    // name is empty. The version 2 block has the zone, its times 64 bits long.
+    var out = Data()
+    put_header(&var out, 0, 1, 1)
+    put_type(&var out, 0, 0, 0)
+    try! out.push(0)
+    put_header(&var out, times.len(), names.len(), chars.len())
+    i = 0
+    while i < times.len() {
+        put_big(&var out, times.get(i) ?? 0, 8)
+        i = i + 1
+    }
+    i = 0
+    while i < held.len() {
+        put_big(&var out, held.get(i) ?? 0, 1)
+        i = i + 1
+    }
+    i = 0
+    while i < names.len() {
+        put_type(&var out, offsets.get(i) ?? 0, dsts.get(i) ?? 0, starts.get(i) ?? 0)
+        i = i + 1
+    }
+    i = 0
+    while i < chars.len() {
+        try! out.push(chars[i])
+        i = i + 1
+    }
+    put_text(&var out, "\n{rule}\n")
+    return out
+}
+
+/// Where `name` is in `names`.
+func index_of(names: &Vector<String>, name: String) -> Int? {
+    var i = 0
+    while i < names.len() {
+        if (names.get(i) ?? "").equals(name) {
+            return i
+        }
+        i = i + 1
+    }
+    None
+}
+
+/// The zone of the text at `source`, a refusal naming it.
+func made_from(source: String) -> Result<Data, VendorError> {
+    let text = try read_text(source)
+    let made = try zone_bytes(text) catch {
+        return VendorError(message: "{source}: {error}")
+    }
+    return made
+}
+
+/// Writes the file `path` from the text at `source`.
+public func write_zone(source: String, path: String) -> Result<Void, VendorError> {
+    let made = try made_from(source)
+    write_file(path, made)
+}
+
+/// Holds the file `path` to what `write_zone` would write there, naming the
+/// first byte that differs.
+public func check_zone(source: String, path: String) -> Result<Void, VendorError> {
+    let made = try made_from(source)
+    let have = try read_file(path)
+    var i = 0
+    while i < made.len() && i < have.len() {
+        if made[i] != have[i] {
+            return VendorError(message: "{path} is not the zone of {source}: byte {i} differs")
+        }
+        i = i + 1
+    }
+    if made.len() != have.len() {
+        return VendorError(message: "{path} is not the zone of {source}: {have.len()} bytes, not {made.len()}")
+    }
+    print("{path} is the zone of {source}")
+    return
+}

@@ -14,9 +14,12 @@ aarch64. `VENDOR.toml` is the pin; `tools/vendor` holds the tree to it.
   `bits/syscall.h`, `version.h`), written by `tools/vendor` by musl's own rules.
 - `sos/`: the overlay. `syscall_arch.h` makes musl's `__syscall0` to
   `__syscall6` calls of `__sos_syscall`, the one function a program answers
-  every system call through; the other files stand in for the assembly and the
-  source that would make a clone or a signal return, which a process here
-  cannot. `posix_spawn.c` reads musl's file actions and attributes into the two
+  every system call through; `clone.c`, `restore.c`, `syscall_cp.c` and
+  `unmapself.c` stand in for the assembly and the source that would make a
+  clone or a signal return, which a process here cannot. `map_file.c` maps the
+  files musl reads itself (a time zone, a locale, a catalogue) privately, where
+  musl's asks for a shared map, which a process here cannot have.
+  `posix_spawn.c` reads musl's file actions and attributes into the two
   structs of `sos_spawn.h` and calls the backend's `__sos_posix_spawn`, and
   `posix_spawnattr_setflags.c` also admits `POSIX_SPAWN_NOSPAWN_NP` (declared in
   `sos_spawn.h`, which a program that spawns with it includes through the

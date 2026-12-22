@@ -42,4 +42,11 @@ sh -c 'exit 4' &
 while jobs | grep -q Run; do last=$(echo again); done
 wait -n
 echo "jobs: a job that ended during a substitution is $?"
+
+# Many jobs that wait at once, each with a timer and a waiter of its own. They
+# sleep for longer than a boot may last, so one that is not running could not
+# wait. They end with the machine.
+for i in $(seq 1 20); do sleep 1000 & done
+jobs | grep -c Run > /tmp/count
+echo "jobs: $(cat /tmp/count) of 20 wait at once"
 exit 7

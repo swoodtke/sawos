@@ -1,0 +1,96 @@
+// The time-zone file: the bytes of a small zone, each line the text's reader
+// refuses, and a file held to its text, one byte off among them. The test runs
+// in the package's directory.
+
+import std.data.{Data}
+import vendor.failure.{VendorError}
+import vendor.tool.{read_file, write_file, write_text}
+import vendor.zone.{check_zone, write_zone, zone_bytes}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func hex(bytes: &Data, from: Int, to: Int) -> String {
+    let digits = "0123456789abcdef"
+    var out = StringBuilder()
+    var i = from
+    while i < to {
+        let byte = bytes[i] as Int
+        try! out.append(digits.substring(byte / 16, byte / 16 + 1))
+        try! out.append(digits.substring(byte % 16, byte % 16 + 1))
+        i = i + 1
+    }
+    out.build()
+}
+
+/// What `text` is refused with, or "" when it is a zone.
+func refusal(text: String) -> String {
+    match zone_bytes(text) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func said(r: Result<Void, VendorError>) -> String {
+    match r {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func layout() {
+    let made = try! zone_bytes("# a zone\n\ntype AA 3600 std\ntype BB -60 dst\nat -1 BB\nat 4294967296 AA\nrule AA-1\n")
+    let unused = "000000000000000000000000000000"
+    let none = "000000000000000000000000"
+    // The version 1 block: one type of no name.
+    check(hex(&made, 0, 44).equals("545a696632{unused}{none}000000000000000100000001"), "the first header: {hex(&made, 0, 44)}")
+    check(hex(&made, 44, 51).equals("00000000000000"), "and its one type")
+    // The version 2 block: two times, two types, six bytes of names.
+    check(hex(&made, 51, 95).equals("545a696632{unused}{none}000000020000000200000006"), "the second header: {hex(&made, 51, 95)}")
+    check(hex(&made, 95, 111).equals("ffffffffffffffff0000000100000000"), "the times, 64 bits each")
+    check(hex(&made, 111, 113).equals("0100"), "the type from each")
+    check(hex(&made, 113, 125).equals("00000e100000ffffffc40103"), "the types")
+    check(hex(&made, 125, 131).equals("414100424200"), "their names")
+    check(hex(&made, 131, made.len()).equals("0a41412d310a"), "and the rule between two newlines")
+}
+
+func refusals() {
+    let zone = "type AA 0 std\nrule AA0\n"
+    check(refusal(zone).is_empty(), "the least zone")
+    check(refusal("type AA 0 std\n").contains("a `type` and a `rule`"), "no rule")
+    check(refusal("rule AA0\n").contains("a `type` and a `rule`"), "no type")
+    check(refusal("{zone}rule BB0\n").contains("line 3: not a directive"), "a second rule")
+    check(refusal("{zone}leap 5\n").contains("line 3: not a directive"), "a word that is no directive")
+    check(refusal("type AA zero std\n").contains("line 1: not a number of seconds"), "an offset that is no number")
+    check(refusal("type AA 0 summer\n").contains("line 1: a type is"), "a type neither std nor dst")
+    check(refusal("{zone}at 5 BB\n").contains("line 3: no such type"), "a time of no type")
+    check(refusal("{zone}at 5 AA\nat 5 AA\n").contains("line 4: not after"), "a time that does not go up")
+}
+
+func held() {
+    let text = ".build/zone-test/zone.txt"
+    let file = ".build/zone-test/zone"
+    try! write_text(text, "type AA 3600 std\nrule AA-1\n")
+    check(said(write_zone(text, file)).is_empty(), "the file is written")
+    check(said(check_zone(text, file)).is_empty(), "and is its text's")
+    var bytes = try! read_file(file)
+    let last = bytes.len() - 2
+    try! bytes.set(last, 50)
+    try! write_file(file, bytes)
+    check(said(check_zone(text, file)).contains("byte {last} differs"), "one byte off is refused")
+    try! write_zone(text, file)
+    var longer = try! read_file(file)
+    try! longer.push(10)
+    try! write_file(file, longer)
+    check(said(check_zone(text, file)).contains("bytes, not"), "and so is one byte more")
+}
+
+func main() {
+    layout()
+    refusals()
+    held()
+}

@@ -284,9 +284,15 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # prints what the program writes to fds 1 and 2;
                    # depth/, a program at another depth in the tree, for the
                    # link's paths; split-check/, the fixture trees of
-                   # `posix_split`'s red cases; and suite/, the small suite
+                   # `posix_split`'s red cases; suite/, the small suite
                    # the single-boot runner's own case runs, with its list and
-                   # `expected.toml`), and runner/ (`posixrun`, the
+                   # `expected.toml`; and seam/, the seam suite: C programs
+                   # against the POSIX API alone that hold the C library where
+                   # it meets the backend, a file to a family (stdio, dirent,
+                   # malloc, start-up, spawn, signals, time, passwd, errno),
+                   # one image whose first argument names the test, with the
+                   # archive's `passwd` and time zone (zone/)), and runner/
+                   # (`posixrun`, the
                    # single-boot runner's guest side: pid 1 of a suite image,
                    # it runs each test its list names and prints the results
                    # `tools/posixsuite.py` judges)
@@ -331,7 +337,9 @@ tools/vendor/      # the re-import tool for vendored C, a hosted Saw package:
                    # `patch`, no fuzz; `vendor toybox pin|import|check` does
                    # so for toybox, whose one patch it holds by its digest and
                    # the files it changes, and whose headers it makes by
-                   # toybox's own scripts; hosted tests in tests/
+                   # toybox's own scripts; `vendor zone write|check` makes a
+                   # time-zone file from a text and holds it to that text;
+                   # hosted tests in tests/
 tools/netpeer/     # the network peer a `net` case boots beside QEMU: a hosted
                    # Saw package that answers the guest's frames over a
                    # loopback stream (ARP, ICMP echo, the scripts of
@@ -513,6 +521,8 @@ digests, the patch to its digest and the files it changes, patched/ to what the
 patch makes and generated/ to what toybox's scripts make on the host, with an
 edited upstream file, patched file and header and a hunk that does not fit
 each refused by name; `--mutant vendored_toybox` runs it alone),
+`_check_zone_file` holds the seam suite's time zone to its text (`vendor zone
+check`) and a copy one bit off must be refused (`--mutant zone_file`),
 `_check_signal_reaches_children` holds that a TERM sent to the runner's process
 group ends the commands `_run` started (a `sleep` under a driver in a session
 of its own, watched with `pgrep`; a runner whose commands start in sessions of

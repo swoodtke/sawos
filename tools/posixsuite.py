@@ -30,12 +30,22 @@ The expected file is TOML, a `[[test]]` array of entries:
     outcome = "fail"          `fail` or `hung`; a test not named passes
     reason = "..."            a `fail`'s reason
     construction = "..."      what keeps a `hung` test from ending
+    end = "exit=1"            how a `fail`'s test ends, `exit=N` or
+                              `signal=NAME`; a `hung` test's outcome says it
+    line = "..."              text that a line of the test's output holds, or
+                              "" for a test that prints nothing
+
+An entry is met only by a test that ends as it says and prints what it says,
+so a test that fails for another reason is reported. A test the runner could
+not run (`error=`) meets no entry; the suite's case names one that is to end
+so (`errors`).
 
 A test that reports testcases is judged by them: its own status may be a
 failure only when it has a failing testcase and every failing testcase is
 expected to fail.
 """
 
+import collections
 import os
 import re
 import tomllib
@@ -43,6 +53,11 @@ import tomllib
 PREFIX = "@posixrun "
 READY = "@posixrun ready"
 OUTCOMES = ("fail", "hung")
+# The ends a `fail` entry may state.
+ENDS = re.compile(r"exit=[1-9]\d*|signal=\w+")
+# One entry of an expected file: `why` is its reason or its construction, and
+# `end` the RESULT it is met by.
+Entry = collections.namedtuple("Entry", "outcome why end line")
 # How many argv entries a test has, its program included: `ARGS_MAX` of
 # posix/runner/main.c, which refuses a longer line by the same number.
 ARGS_MAX = 16
@@ -102,13 +117,13 @@ def read_expected(path):
         outcome = entry.get("outcome")
         who = f"{path}: {name!r}" + (f" testcase {sub!r}" if sub else "")
         extra = set(entry) - {"name", "sub", "outcome", "reason",
-                              "construction"}
+                              "construction", "end", "line"}
         if not isinstance(name, str):
             raise SuiteError(f"{who}: an entry has a `name`")
         if extra:
             raise SuiteError(f"{who}: an entry has `sub`, `outcome`, "
-                             f"`reason` and `construction` besides its "
-                             f"`name`, not {sorted(extra)}")
+                             f"`reason`, `construction`, `end` and `line` "
+                             f"besides its `name`, not {sorted(extra)}")
         if outcome not in OUTCOMES:
             raise SuiteError(f"{who}: outcome {outcome!r} is not one of "
                              f"{OUTCOMES}; a test that passes has no entry")
@@ -120,9 +135,23 @@ def read_expected(path):
                              f"and nothing of `{other}`")
         if outcome == "hung" and sub:
             raise SuiteError(f"{who}: a testcase is never `hung`")
+        end, line = entry.get("end"), entry.get("line")
+        if outcome == "hung":
+            if end is not None:
+                raise SuiteError(f"{who}: a `hung` entry states no `end`: its "
+                                 f"outcome is one")
+            end = "hung"
+        elif not isinstance(end, str) or not ENDS.fullmatch(end):
+            raise SuiteError(f"{who}: a `fail` entry states its `end`, "
+                             f"`exit=N` above 0 or `signal=NAME`, not {end!r}")
+        if not isinstance(line, str) or "\n" in line or (
+                line and not line.strip()):
+            raise SuiteError(f"{who}: an entry states a `line` of the test's "
+                             f"output, or \"\" for a test that prints "
+                             f"nothing, not {line!r}")
         if (name, sub) in out:
             raise SuiteError(f"{who}: named twice")
-        out[(name, sub)] = (outcome, why)
+        out[(name, sub)] = Entry(outcome, why, end, line)
     return out
 
 
@@ -241,9 +270,10 @@ def _shown(test):
 def judge(suite, selected, text, timed_out, expected=None, listing=None):
     """The problems of one boot's transcript, as a list of strings (empty when
     it is as the suite says). `suite` holds the paths `list` and `expected`,
-    and may hold `unknown`, the typed words that are no test, and `cut`, the
-    tests whose output is longer than the guest keeps; `selected` is the test
-    names typed, in list order."""
+    and may hold `unknown`, the typed words that are no test, `cut`, the tests
+    whose output is longer than the guest keeps, and `errors`, what the guest
+    says of each test it is to be unable to run ({name: WHAT}); `selected` is
+    the test names typed, in list order."""
     listing = listing if listing is not None else read_list(suite["list"])
     expected = expected if expected is not None else read_expected(
         suite["expected"])
@@ -280,8 +310,17 @@ def judge(suite, selected, text, timed_out, expected=None, listing=None):
         problems.append("not run: " + ", ".join(
             [f"{n} (running when the boot ended)" for n in unfinished]
             + missing))
+    errors = suite.get("errors", {})
     for test in results:
-        problems += _judge_test(test, expected)
+        if test["name"] in errors:
+            want = f"error={errors[test['name']]}"
+            if test["result"] != want:
+                problems.append(
+                    f"{test['name']}: the suite says the guest cannot run it "
+                    f"({want}), and it ended {test['result']}\n"
+                    + "\n".join(_shown(test)))
+        else:
+            problems += _judge_test(test, expected)
         cut = test["name"] in suite.get("cut", [])
         if cut != test["cut"]:
             problems.append(f"{test['name']}: " + (
@@ -294,9 +333,9 @@ def _judge_test(test, expected):
     name = test["name"]
     actual = _status(test["result"])
     own = expected.get((name, None))
-    want = own[0] if own else "pass"
-    subs = {sub: (outcome, why) for (t, sub), (outcome, why)
-            in expected.items() if t == name and sub is not None}
+    want = own.outcome if own else "pass"
+    subs = {sub: entry for (t, sub), entry in expected.items()
+            if t == name and sub is not None}
     out = []
     seen = {}
     for verdict, sub in test["subs"]:
@@ -313,14 +352,18 @@ def _judge_test(test, expected):
         pass
     elif actual != want:
         out.append(_mismatch(name, want, own, actual, test, test["result"]))
+    elif own is not None:
+        out += _unmet(name, own, test)
     for sub, verdict in seen.items():
         got = "pass" if verdict == "PASS" else "fail"
         entry = subs.get(sub)
-        exp = entry[0] if entry else "pass"
+        exp = entry.outcome if entry else "pass"
         if got != exp:
             out.append(_mismatch(f"{name}: testcase {sub!r}", exp, entry, got,
                                  test, verdict))
-    for sub, (_outcome, _why) in subs.items():
+        elif entry is not None:
+            out += _unmet(f"{name}: testcase {sub!r}", entry, test)
+    for sub in subs:
         if sub not in seen:
             out.append(f"{name}: testcase {sub!r} is expected to fail and "
                        f"was not reported at all (the test's result is "
@@ -328,9 +371,24 @@ def _judge_test(test, expected):
     return out
 
 
+def _unmet(who, entry, test):
+    """What of `entry` the test, which has the entry's outcome, does not
+    meet: its end, and the line of its output."""
+    out = []
+    if test["result"] != entry.end:
+        out.append(f"{who}: its entry says it ends {entry.end}, and it ended "
+                   f"{test['result']}")
+    if entry.line and not any(entry.line in line for line in test["out"]):
+        out.append(f"{who}: no line of its output holds {entry.line!r}, "
+                   f"which its entry says")
+    if not entry.line and test["out"]:
+        out.append(f"{who}: its entry says it prints nothing, and it did")
+    return [head + "\n" + "\n".join(_shown(test)) for head in out]
+
+
 def _mismatch(who, want, entry, actual, test, detail):
     if want != "pass" and actual == "pass":
-        head = (f"{who}: newly passes (expected {want}: {entry[1]!r}); "
+        head = (f"{who}: newly passes (expected {want}: {entry.why!r}); "
                 f"its entry must go")
     else:
         head = f"{who}: expected {want}, got {actual} ({detail})"
@@ -362,17 +420,22 @@ _EXPECTED = """
 name = "b"
 outcome = "fail"
 reason = "r"
+end = "exit=1"
+line = "broken"
 
 [[test]]
 name = "c"
 sub = "second"
 outcome = "fail"
 reason = "r"
+end = "exit=1"
+line = "FAIL: second"
 
 [[test]]
 name = "d"
 outcome = "hung"
 construction = "blocks on a pipe nothing writes"
+line = ""
 """
 _GOOD = """\
 SOS: some kernel line
@@ -397,8 +460,8 @@ SOS: some kernel line
 
 def _fixtures():
     """(label, transcript, timed out, selected, the text or texts every
-    problem list must hold, or None for none[, the suite's `unknown` and
-    `cut`]). The suite is `_LIST` with `_EXPECTED`."""
+    problem list must hold, or None for none[, the suite's `unknown`, `cut`
+    and `errors`]). The suite is `_LIST` with `_EXPECTED`."""
     names = ["a", "b", "c", "d"]
 
     def swap(old, new, text=_GOOD):
@@ -488,7 +551,7 @@ def _fixtures():
         ("a failing testcase of a test whose own entry says it hangs",
          _GOOD, False, names, "c: expected hung, got fail (exit=1)",
          {"expected_more": '\n[[test]]\nname = "c"\noutcome = "hung"\n'
-                           'construction = "x"\n'}),
+                           'construction = "x"\nline = "x"\n'}),
         ("a second END line", _GOOD + "@posixrun END run=4\n", False, names,
          "a second one"),
         ("a malformed END line", swap("END run=4", "END run=x"), False, names,
@@ -502,6 +565,45 @@ def _fixtures():
         ("a word the runner does not know",
          swap("@posixrun END", "@posixrun BOGUS x\n@posixrun END"), False,
          names, "does not know"),
+        ("an expected failure that ends by a signal",
+         swap("@posixrun RESULT b exit=1", "@posixrun RESULT b signal=SIGSEGV"),
+         False, names,
+         "b: its entry says it ends exit=1, and it ended signal=SIGSEGV"),
+        ("an expected failure that ends with another status",
+         swap("@posixrun RESULT b exit=1", "@posixrun RESULT b exit=2"),
+         False, names, "b: its entry says it ends exit=1, and it ended exit=2"),
+        ("an expected failure that says something else",
+         swap("  broken\n", "  No space left on device\n"), False, names,
+         "b: no line of its output holds 'broken'"),
+        ("an expected failure that says nothing", swap("  broken\n", ""),
+         False, names, "b: no line of its output holds 'broken'"),
+        ("an expected failure the runner could not run",
+         swap("@posixrun RESULT b exit=1", "@posixrun RESULT b error=spawn:12"),
+         False, names,
+         "b: its entry says it ends exit=1, and it ended error=spawn:12"),
+        ("an expected hang that prints where its entry says nothing",
+         swap("@posixrun RESULT d hung", "  stuck early\n"
+              "@posixrun RESULT d hung"), False, names,
+         "d: its entry says it prints nothing"),
+        ("an expected hang that ends", swap("@posixrun RESULT d hung",
+                                            "@posixrun RESULT d exit=1"),
+         False, names, "d: expected hung, got fail (exit=1)"),
+        ("an expected testcase in a test that ends otherwise",
+         swap("@posixrun RESULT c exit=1", "@posixrun RESULT c exit=3"),
+         False, names, "c: testcase 'second': its entry says it ends exit=1"),
+        ("an expected testcase whose line is not there",
+         swap("  FAIL: second\n", ""), False, names,
+         "c: testcase 'second': no line of its output holds"),
+        ("a test the suite says cannot be run",
+         swap("@posixrun RESULT a exit=0", "@posixrun RESULT a error=spawn:2"),
+         False, names, None, {"errors": {"a": "spawn:2"}}),
+        ("a test the suite says cannot be run, for another reason",
+         swap("@posixrun RESULT a exit=0", "@posixrun RESULT a error=mkdir"),
+         False, names, "a: the suite says the guest cannot run it",
+         {"errors": {"a": "spawn:2"}}),
+        ("a test the suite says cannot be run, which ran", _GOOD, False, names,
+         "a: the suite says the guest cannot run it",
+         {"errors": {"a": "spawn:2"}}),
         ("a testcase reported twice",
          swap("@posixrun SUB c PASS first\n",
               "@posixrun SUB c PASS first\n@posixrun SUB c PASS first\n"),
@@ -537,6 +639,7 @@ def _fixtures():
 
 
 _ENTRY = '[[test]]\nname = "a"\n'
+_FAIL = 'outcome = "fail"\nreason = "x"\n'
 _BAD_EXPECTED = [
     ("a top-level key but `test`", '[other]\nx = 1\n', "only `[[test]]`"),
     ("an entry with a key it does not know",
@@ -566,8 +669,25 @@ _BAD_EXPECTED = [
     ("a hung testcase",
      _ENTRY + 'sub = "s"\noutcome = "hung"\nconstruction = "y"\n',
      "never `hung`"),
-    ("an entry named twice", (_ENTRY + 'outcome = "fail"\nreason = "x"\n') * 2,
-     "named twice"),
+    ("a fail with no end", _ENTRY + _FAIL + 'line = "x"\n', "states its `end`"),
+    ("a fail that ends well", _ENTRY + _FAIL + 'end = "exit=0"\nline = "x"\n',
+     "states its `end`"),
+    ("a fail the runner could not run",
+     _ENTRY + _FAIL + 'end = "error=spawn:2"\nline = "x"\n',
+     "states its `end`"),
+    ("a fail that hangs", _ENTRY + _FAIL + 'end = "hung"\nline = "x"\n',
+     "states its `end`"),
+    ("a fail with no line", _ENTRY + _FAIL + 'end = "exit=1"\n',
+     "states a `line`"),
+    ("a fail with a blank line",
+     _ENTRY + _FAIL + 'end = "exit=1"\nline = "  "\n', "states a `line`"),
+    ("a hang with an end",
+     _ENTRY + 'outcome = "hung"\nconstruction = "y"\nend = "hung"\n'
+     'line = "x"\n', "states no `end`"),
+    ("a hang with no line",
+     _ENTRY + 'outcome = "hung"\nconstruction = "y"\n', "states a `line`"),
+    ("an entry named twice",
+     (_ENTRY + _FAIL + 'end = "exit=1"\nline = "x"\n') * 2, "named twice"),
 ]
 _LIST_HEAD = "shard s\nguard 5\n"
 _BAD_LISTS = [
@@ -655,9 +775,8 @@ def _no_end_count(suite, selected, text, timed_out):
 def _no_newly_passing(suite, selected, text, timed_out):
     """A comparison that reads a pass of a test with a `fail` entry as the
     failure the entry expects."""
-    for (name, sub), (outcome, _why) in read_expected(
-            suite["expected"]).items():
-        if outcome != "fail":
+    for (name, sub), entry in read_expected(suite["expected"]).items():
+        if entry.outcome != "fail":
             continue
         if sub is None:
             text = text.replace(f"RESULT {name} exit=0",
@@ -685,6 +804,42 @@ def _any_failure_explained(suite, selected, text, timed_out):
     return judge(suite, selected, text, timed_out)
 
 
+def _any_end(suite, selected, text, timed_out):
+    """A judge that takes any failing end of a test with a `fail` entry for
+    the one the entry states."""
+    for (name, _sub), entry in read_expected(suite["expected"]).items():
+        if entry.outcome == "fail":
+            text = re.sub(rf"(RESULT {name}) (?!exit=0)\S+",
+                          rf"\1 {entry.end}", text)
+    return judge(suite, selected, text, timed_out)
+
+
+def _error_is_failure(suite, selected, text, timed_out):
+    """A judge that takes a test the guest could not run for one that failed
+    as its entry says."""
+    for (name, _sub), entry in read_expected(suite["expected"]).items():
+        if entry.outcome == "fail":
+            text = re.sub(rf"(RESULT {name}) error=\S+", rf"\1 {entry.end}",
+                          text)
+    return judge(suite, selected, text, timed_out)
+
+
+def _any_line(suite, selected, text, timed_out):
+    """A judge that does not look for the entries' lines."""
+    expected = {key: entry._replace(line="|")
+                for key, entry in read_expected(suite["expected"]).items()}
+    text = re.sub(r"^(@posixrun RESULT)", r"  |\n\1", text, flags=re.M)
+    return judge(suite, selected, text, timed_out, expected=expected)
+
+
+def _no_errors_rule(suite, selected, text, timed_out):
+    """A judge that takes a test the suite says cannot be run however it
+    ends."""
+    for name, what in suite.get("errors", {}).items():
+        text = re.sub(rf"(RESULT {name}) \S+", rf"\1 error={what}", text)
+    return judge(suite, selected, text, timed_out)
+
+
 def _no_cut_rule(suite, selected, text, timed_out):
     """A judge that does not look for the CUT lines."""
     text = text.replace("@posixrun CUT\n", "")
@@ -700,7 +855,9 @@ def _no_unknown_rule(suite, selected, text, timed_out):
 def check_judge_red(scratch):
     """Each broken judge must be refused by `check_judge`."""
     for broken in (_lenient, _no_end_count, _no_newly_passing, _crash_forgiven,
-                   _any_failure_explained, _no_cut_rule, _no_unknown_rule):
+                   _any_failure_explained, _any_end, _error_is_failure,
+                   _any_line, _no_errors_rule, _no_cut_rule,
+                   _no_unknown_rule):
         try:
             check_judge(scratch, broken)
         except SuiteError:

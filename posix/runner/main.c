@@ -227,33 +227,30 @@ static const char *signal_name(int sig)
 	return 0;
 }
 
-/* Removes `path`, a directory, and everything under it. */
-static void remove_tree(const char *path, int depth)
+/* Removes the directory `name` of the directory `at`, and everything under it.
+ * Each name is taken from the directory that holds it, so none is too long to
+ * be removed: what a test leaves takes room the tests after it need. */
+static void remove_tree(int at, const char *name, int depth)
 {
-	char child[DIR_PATH_MAX];
-	DIR *d = opendir(path);
+	int fd = openat(at, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	DIR *d = fd >= 0 ? fdopendir(fd) : 0;
 	struct dirent *e;
 
 	if (d) {
 		while ((e = readdir(d)) != 0) {
-			size_t a = strlen(path), b = strlen(e->d_name);
-
 			if (strcmp(e->d_name, ".") == 0 ||
 			    strcmp(e->d_name, "..") == 0)
 				continue;
-			if (a + b + 2 > sizeof child)
-				continue;
-			memcpy(child, path, a);
-			child[a] = '/';
-			memcpy(child + a + 1, e->d_name, b + 1);
 			if (e->d_type == DT_DIR && depth < 8)
-				remove_tree(child, depth + 1);
+				remove_tree(fd, e->d_name, depth + 1);
 			else
-				unlink(child);
+				unlinkat(fd, e->d_name, 0);
 		}
 		closedir(d);
+	} else if (fd >= 0) {
+		close(fd);
 	}
-	rmdir(path);
+	unlinkat(at, name, AT_REMOVEDIR);
 }
 
 /* The end of the line that starts at `i`, not counting its '\n' or the '\r'
@@ -396,7 +393,7 @@ static void run_test(const struct test *t)
 	flush();
 	mkdir(WORK_ROOT, 0755);
 	snprintf(dir, sizeof dir, "%s/%s", WORK_ROOT, t->name);
-	remove_tree(dir, 0);
+	remove_tree(AT_FDCWD, dir, 0);
 	if (mkdir(dir, 0755) != 0) {
 		puts_("@posixrun RESULT ");
 		puts_(t->name);
@@ -431,7 +428,7 @@ static void run_test(const struct test *t)
 		putu((unsigned)WEXITSTATUS(st));
 	}
 	put("\n", 1);
-	remove_tree(dir, 0);
+	remove_tree(AT_FDCWD, dir, 0);
 	flush();
 }
 
