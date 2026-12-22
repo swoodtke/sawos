@@ -1,6 +1,6 @@
 # The servers' limits and fairness
 
-For the owner's review; nothing is built from it before then. It answers
+Approved by the owner on Dec 22, but for question 7 (Section 9). It answers
 SO-345 and carries out ruling 21 of SO:m6-posix (Section 8), and is to be
 built before M6's U21. Written against main at `2132f2fd7`. SO-337 and SO-338
 are taken as done. A server that dies, and restarting one, are out of scope
@@ -632,7 +632,7 @@ In order. Each lands alone, with the suite green.
 | L3 | **One held table, the share rule, tables sized by rows, refuse before changing, tmpfs's copies by words**: `nscore`, `nsport`, their servers, `ttycore`'s process; `client` in the forward; `arena` on `[[process]]` | SO-337 | hosted: the rule at every table, with clients that come in sequence, together, and come and go, each always able to take its first; each op of an open refused at each step with the tree unchanged. Guest: `hog_held` and `hog_open` (below). A server with a row too short stops by its name |
 | L4 | **A connection for each process**: `Serve`, `namespaced`, `piped`, `procd`, the backend | L3 | `hog_ring`: a process with sixteen uncollected `stat`s and another with sixteen `MakePipe`s, beside which a program opens, execs and pipes. Its second half: forty lookups at once under a mount whose server is busy, and forty held under a mount that comes late, each answered. `Serve` on a process's own connection is `EINVAL`, and one that is refused is the spawn's `EAGAIN` with no child started. `posix_ipc_costs` holds the spawn rows at one trap less, and the open, read and stat rows as they are. Red: the shared inlet given in place of the child's own; a forward refused for room answered `EAGAIN`; a refused `Serve` ignored |
 | L5 | **tmpfs's and `piped`'s storage in pools**, names by hash | L3 | the pool's length read back by `df`; a full `/tmp` in which `rm` works and a write then goes through; 1000 files made, listed and removed |
-| L6 | **The terminal's key** (question 7, if so ruled), in ttyd | SO-337 | a background program that ignores `^C`, clears `ISIG` and fills the terminal's ring; the key is typed, and the shell's prompt comes back. Red without the key |
+| L6 | Dropped: the terminal's key was not taken (Section 9, question 7) | - | - |
 | L7 | **The POSIX images' limits, and the measured work as a case**: `posix_limits`, a script of the loops, pipelines and copies of Section 3 | L2, L4, L5 | the script's transcript; red at today's rows |
 
 **The greedy clients** (`hog_*`) are one raw client that takes all it can,
@@ -643,6 +643,12 @@ L1 and L2 touch the kernel and `svc-proc`, and L3 to L5 the namespace servers,
 so two agents can work at once. L1 is the most delicate and L3 the largest.
 
 ## 9. Questions for the owner
+
+**Ruled, Dec 22:** 1 to 6 as recommended. 7 is not: there is no such key. The
+owner wants `^Z` to suspend the program in front, after which the shell can
+end it with `kill -9`. That is job control, whose design is its own document
+(SO-366), and unit L6 below is dropped. Until it is built, a program can still
+take the terminal, which M6 accepts.
 
 1. **A connection for each process to `namespaced` and `piped`, made by
    `procd`** (4.2). *Recommended.* Otherwise the namespace stays open to one
