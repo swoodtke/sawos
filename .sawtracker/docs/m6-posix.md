@@ -1469,7 +1469,10 @@ kernel pid every message carries; `procd` alone translates.
 session: inherited, or set by a spawn's `SETPGROUP` and `SETSID` attributes
 (the `setpgid` and `setsid` calls, recorded as asked, are made by nothing in
 M6's toybox). A process whose parent dies is re-parented to pid 1, and
-`procd` reaps orphan zombies itself. When pid 1 ends, `procd` ends with its
+`procd` reaps orphan zombies itself. A `Wait` reaps the child it answers only
+once its reply has landed: one that went to a claim already let go, by a
+caught signal (Section 3.8), leaves the child a zombie, with its status, for
+the next `Wait` that matches it. When pid 1 ends, `procd` ends with its
 status, and root's plan stops the machine (`on-exit = "shutdown"`). An exec
 in pid 1 is not pid 1 ending (below).
 
