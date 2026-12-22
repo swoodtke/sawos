@@ -81,6 +81,7 @@ path), `_run_qemu`'s own stdin, and `main`'s eager `tc()`.
 
 import argparse
 import ast
+import atexit
 import bisect
 import concurrent.futures
 import contextlib
@@ -103,6 +104,7 @@ import threading
 import time
 import tomllib
 
+import buildstore
 import espressif
 import radiolink
 import toolchain
@@ -3136,12 +3138,13 @@ def _resolve_case(case, arch, packager):
     case's `input_env` is the environment of that build alone.
     """
     name = case["name"]
-    tree = _case_tree(case)
-    if tree != REPO_ROOT:
+    if case.get("root_pkg") or case.get("children"):
+        tree = _case_tree(case)
         if case.get("root_pkg"):
             case["root_pkg"] = _in_tree(case["root_pkg"], tree)
         if case.get("children"):
-            case["children"] = [_in_tree(pkg, tree) for pkg in case["children"]]
+            case["children"] = [_in_tree(pkg, tree)
+                                for pkg in case["children"]]
     wanted = case.get("devices", ())
     if wanted:
         devices = _board_devices(packager, arch)
@@ -3228,14 +3231,16 @@ def _resolve_cases(cases, arch, packager, jobs=1):
     refusals by case name. A refused case's processes are not built. The
     copies of the tree that cases with package rows build against are made
     `jobs` at a time first (`_case_tree`); a copy that fails is the failure
-    of its case's resolution, below."""
+    of its case's resolution, below. A described image names no package to
+    resolve, and its copy is made when it is built."""
     def copy_tree(case):
         try:
             _case_tree(case)
         except ToolError:
             pass
 
-    list(_map_ordered(jobs, [c for c in cases if _package_mutate(c)],
+    list(_map_ordered(jobs, [c for c in cases if _package_mutate(c) and
+                             (c.get("root_pkg") or c.get("children"))],
                       copy_tree))
     errors = {}
     for case in cases:
@@ -3444,8 +3449,8 @@ def _build_apart(packager, profile, arch, pkg, role, env, plan, inputs,
     `clear` false leaves what an earlier build of the role made."""
     if clear:
         _clear_build(pkg, arch, role)
-    image = _build_process(packager, profile, arch, pkg, role, env, plan,
-                           inputs, input_env)
+    image = _build_process(packager, profile, arch, pkg, role, _apart(env),
+                           plan, inputs, input_env)
     said = _blade_said(pkg, role)
     if not any(line.startswith("Compiling") for line in said):
         raise ToolError(f"{os.path.relpath(pkg, REPO_ROOT)} as {role} was "
@@ -3542,7 +3547,7 @@ def _build_process(packager, profile, arch, pkg, role, env, plan=None,
     path = os.path.join(out, f"{name}.process.json")
     _write_json(path, description)
     if input_env:
-        env = {**env, **input_env}
+        env = {**_apart(env), **input_env}
     # Modules an earlier build wrote for this name are not this build's.
     shutil.rmtree(os.path.join(out, f"{name}.inputs"), ignore_errors=True)
     said = _run_sosimage_said(packager, ["package", profile, path], env=env)
@@ -3649,6 +3654,7 @@ def _check_blade_freshness(packager, profile, arch, env):
     (`_judge_freshness`): a package built at one placement and again at
     another is linked and not compiled, built at the same placement again it
     is left alone, and built with another input it is compiled."""
+    env = _apart(env)
     pkg = os.path.join(TESTS_DIR, "child-area-send")
     trials = [{"name": "areatrial",
                "path": os.path.join(pkg, "trials", f"{trial}.saw")}
@@ -30380,10 +30386,41 @@ def _write_timing(suite, jobs, narrowed):
     return path
 
 
+def _store_log():
+    """What the build store answered, in the lines of its log (`Store.note`):
+    `[tool, how, what, seconds, seconds waited for another build]` each. `how`
+    is `built` from nothing, `from objects` an earlier build left, `built for a
+    mutant` its edit reaches, or `taken` whole from an earlier build."""
+    if _STORE is None:
+        return []
+    try:
+        with open(os.path.join(_STORE, "log")) as f:
+            return [json.loads(line) for line in f]
+    except FileNotFoundError:
+        return []
+
+
+def _store_counts():
+    """The store's answers by tool and how each was made: `{(tool, how): [n,
+    seconds, seconds waited]}`."""
+    counts = {}
+    for tool, how, _what, seconds, waited in _store_log():
+        count = counts.setdefault((tool, how), [0, 0.0, 0.0])
+        count[0] += 1
+        count[1] += seconds
+        count[2] += waited
+    return counts
+
+
 def _profile_document():
     """The build profile as the timing file holds it: `_command_profile`, the
-    dearest commands, the job-slot waits and the tree copies."""
+    dearest commands, the job-slot waits, the tree copies and what the build
+    store answered."""
     profile = _command_profile()
+    profile["store"] = [
+        {"tool": tool, "how": how, "what": what, "seconds": seconds,
+         "waited_s": waited}
+        for tool, how, what, seconds, waited in _store_log()]
     profile["slowest"] = [
         {"group": c["group"], "kind": c["kind"], "label": c["label"],
          "seconds": c["seconds"], "case": c["case"], "unit": c["unit"]}
@@ -30434,6 +30471,17 @@ def _print_build_profile():
     if _SHARED_BUILDS:
         print(f"  {len(_SHARED_BUILDS)} package builds shared an earlier "
               "role's identical image and were not run")
+    counts = _store_counts()
+    for tool, what in (("process", "process builds"),
+                       ("kernel", "kernel compiles")):
+        parts = [f"{counts[(tool, how)][0]} {how} "
+                 f"({_fmt_secs(counts[(tool, how)][1])}, "
+                 f"{_fmt_secs(counts[(tool, how)][2])} of it waiting)"
+                 for how in ("taken", "from objects", "built for a mutant",
+                             "built")
+                 if (tool, how) in counts]
+        if parts:
+            print(f"  build store, {what}: {', '.join(parts)}")
     if _COPIES:
         print(f"  {len(_COPIES)} tree copies for mutants, "
               f"{_fmt_secs(sum(t for _, t in _COPIES))} in all")
@@ -30828,10 +30876,42 @@ def _scrub(env):
     return env
 
 
+# The store of what this run's builds made (`tools/buildstore.py`), or None: a
+# run that builds an image to be flashed, and one started with
+# `SOS_BUILD_STORE=off`, keep nothing and build every process and kernel where
+# it is asked for.
+_STORE = None
+
+
+def _start_store():
+    """Make this run's build store, which lasts as long as the run does. From
+    here a profile names the store's programs as its Blade and its sawc."""
+    global _STORE
+    asked = os.environ.pop(buildstore.STORE_ENV, None)
+    if asked not in (None, "", "on", "off"):
+        print(f"{RED}{buildstore.STORE_ENV} must be `on` or `off` "
+              f"(got {asked!r}){RESET}", file=sys.stderr)
+        sys.exit(2)
+    if asked == "off":
+        return
+    _STORE = buildstore.make_store(os.path.join(REPO_ROOT, ".build", "store"))
+    atexit.register(shutil.rmtree, _STORE, ignore_errors=True)
+
+
+def _apart(env):
+    """`env` without the build store: a build in it is made from nothing by
+    the tools themselves, and nothing of it is kept."""
+    return {k: v for k, v in env.items() if k != buildstore.STORE_ENV}
+
+
 def _environ():
     """The environment a build tool of this run is started with: this
-    process's, less the Wi-Fi variables when this run is the gate."""
-    return _scrub(dict(os.environ))
+    process's, less the Wi-Fi variables when this run is the gate, and with
+    the run's build store."""
+    env = _scrub(dict(os.environ))
+    if _STORE is not None:
+        env[buildstore.STORE_ENV] = _STORE
+    return env
 
 
 def _blade_env(clang, lld=None):
@@ -36494,10 +36574,12 @@ def _build_sosimage(blade_bin):
 
 def _hosted_mutant_copy(package, scratch):
     """Copies `package` and the packages it reaches by path into `scratch`,
-    at their places under the tree, and answers the copy of `package`. A
-    package that reaches the sawlang checkout through `.sawlang` finds the
-    same checkout through a link in `scratch`."""
+    at their places under the tree, and answers the copy of `package`; each is
+    a clone of the run's own copy of the tree (`_pristine_tree`). A package
+    that reaches the sawlang checkout through `.sawlang` finds the same
+    checkout through a link in `scratch`."""
     copies = {}
+    pristine = _pristine_tree()
 
     def visit(directory):
         directory = os.path.realpath(directory)
@@ -36507,8 +36589,8 @@ def _hosted_mutant_copy(package, scratch):
         if rel.startswith(".."):
             raise ToolError(f"hosted package {directory} lies outside the tree")
         dest = os.path.join(scratch, rel)
-        shutil.copytree(directory, dest,
-                        ignore=shutil.ignore_patterns(".build", ".blade"))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        buildstore.clone(os.path.join(pristine, rel), dest)
         copies[directory] = dest
         with open(os.path.join(directory, "Saw.toml"), "rb") as f:
             manifest = tomllib.load(f)
@@ -36570,43 +36652,73 @@ def _check_hosted_mutant(blade_bin, mutant):
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-def _test_hosted_mutants(blade_bin, names=None):
-    """Runs the hosted mutants (all of them, or those named); prints nothing
-    when each is red as it must be."""
+def _hosted_mutants_named(names=None):
+    """The rows of `HOSTED_MUTANTS` that `names` names, or all of them."""
     known = [m["name"] for m in HOSTED_MUTANTS]
     if len(set(known)) != len(known):
         raise ToolError("two hosted mutants share a name")
-    chosen = HOSTED_MUTANTS
-    if names is not None:
-        for n in names:
-            if n not in known:
-                raise ToolError(f"no hosted mutant {n}; they are: "
-                                + ", ".join(known))
-        chosen = [m for m in HOSTED_MUTANTS if m["name"] in names]
+    if names is None:
+        return HOSTED_MUTANTS
+    for n in names:
+        if n not in known:
+            raise ToolError(f"no hosted mutant {n}; they are: "
+                            + ", ".join(known))
+    return [m for m in HOSTED_MUTANTS if m["name"] in names]
+
+
+def _run_hosted(units, jobs, phase):
+    """Runs `units`, `(name, work)` each, `jobs` at a time as the phase
+    `phase`, and raises the first failure in their order. None prints when it
+    passes, and none needs an emulator."""
     detail = {}
-    for m in chosen:
+
+    def run(unit):
         began = time.monotonic()
-        _check_hosted_mutant(blade_bin, m)
-        detail[m["name"]] = time.monotonic() - began
-    _lap("hosted mutants", detail)
+        with _unit(phase):
+            unit[1]()
+        detail[unit[0]] = time.monotonic() - began
+
+    for _ in _map_ordered(jobs, units, run, phase):
+        pass
+    _lap(phase, {name: detail[name] for name, _work in units})
 
 
-def _test_sosimage(blade_bin):
+def _test_hosted_mutants(blade_bin, names, jobs):
+    """Runs the hosted mutants (all of them, or those named); prints nothing
+    when each is red as it must be."""
+    _run_hosted([(m["name"],
+                  functools.partial(_check_hosted_mutant, blade_bin, m))
+                 for m in _hosted_mutants_named(names)], jobs,
+                "hosted mutants")
+
+
+def _test_hosted(blade_bin, packager, jobs):
     """`blade test` the image builder's own tests (its description readers'
     refusals, the region table's bytes and the in-place check) and each
-    package of `HOSTED_TESTS`, none of which needs an emulator."""
+    package of `HOSTED_TESTS`, and run every hosted mutant. A package is
+    tested where it lies and its mutants in copies of the tree as the run
+    found it, so the two run side by side, and the build store's checks, which
+    take as long as many mutants do, run beside both."""
     env = _environ()
     env["SAWC"] = tc().sawc_env_value()
-    detail = {}
-    for package in [SOSIMAGE_DIR, *HOSTED_TESTS]:
-        began = time.monotonic()
+
+    def test(package):
         _run([blade_bin, "test"], cwd=package, env=env,
              timeout=HOSTED_TEST_TIMEOUT_S)
-        detail[os.path.relpath(package, REPO_ROOT)] = time.monotonic() - began
-        if package == SOSIMAGE_DIR:
-            _lap("image builder tests", detail)
-            detail = {}
-    _lap("hosted package tests", detail)
+
+    _pristine_tree()
+    units = [(os.path.relpath(package, REPO_ROOT),
+              functools.partial(test, package))
+             for package in [SOSIMAGE_DIR, *HOSTED_TESTS]]
+    if _STORE is not None:
+        units += [("the build store", _check_build_store),
+                  ("the build store's images",
+                   functools.partial(_check_store_images, blade_bin, packager,
+                                     min(jobs, 4)))]
+    units += [(m["name"], functools.partial(_check_hosted_mutant, blade_bin,
+                                            m))
+              for m in _hosted_mutants_named()]
+    _run_hosted(units, jobs, "hosted tests and mutants")
 
 
 def _check_wipe_volatile():
@@ -37096,12 +37208,20 @@ def _profile_description(arch, clang, lld, native, linker_script,
                          module_paths, kernel_c_args=(), flash=None,
                          blade=None):
     """A profile description: every fact about the board an image needs, and
-    the Blade that builds its processes' packages."""
+    the Blade that builds its processes' packages. In a run with a build
+    store the Blade and the sawc it names are the store's, over the run's."""
+    sawc = tc().sawc()
+    if _STORE is not None:
+        sawc = buildstore.sawc_command(sawc)
+        if blade is not None:
+            stub = os.path.join(REPO_ROOT, ".build", "store", "blade")
+            buildstore.write_stub(stub, blade)
+            blade = stub
     profile = {
         "version": SOSIMAGE_SCHEMA_VERSION,
         "triple": arch["triple"],
         "word_bytes": 4 if arch["hex_width"] == 8 else 8,
-        "sawc": tc().sawc(),
+        "sawc": sawc,
         "clang": clang,
         "lld": lld,
         "cc_args": list(arch["cc_args"]),
@@ -37166,7 +37286,34 @@ def _package_mutate(case):
     return [row for row in case.get("mutate", ()) if row[0] == "package"]
 
 
-# The trees `_case_tree` made, by case name, and the lock that makes each once.
+# The copy of the tree every changed copy is a clone of (`_pristine_tree`).
+_PRISTINE = []
+_PRISTINE_LOCK = threading.Lock()
+
+
+def _pristine_tree():
+    """A copy of the tree as this run found it, without what builds write in
+    it, made once a run: a mutant's copy is a clone of it, one call and no
+    bytes, and no build changes it under a copy being made."""
+    with _PRISTINE_LOCK:
+        if not _PRISTINE:
+            tree = os.path.join(REPO_ROOT, ".build", "pristine")
+            shutil.rmtree(tree, ignore_errors=True)
+            os.makedirs(os.path.dirname(tree), exist_ok=True)
+            _timed_copy("the tree", lambda: shutil.copytree(
+                REPO_ROOT, tree, symlinks=True, copy_function=buildstore.clone,
+                # A checkout's own working state stays behind: `.claude` holds
+                # other worktrees and credentials, `.leadwork` working notes.
+                ignore=shutil.ignore_patterns(".build", ".blade", ".git",
+                                              ".sawtracker", ".toolchains",
+                                              ".claude", ".leadwork",
+                                              "__pycache__")))
+            _PRISTINE.append(tree)
+        return _PRISTINE[0]
+
+
+# The trees `_case_tree` made, by case name, or the refusal of one it could not
+# make, and the lock that makes each once.
 _CASE_TREES = {}
 _CASE_TREES_LOCK = threading.Lock()
 _CASE_TREE_LOCKS = {}
@@ -37188,34 +37335,61 @@ def _case_tree(case):
     with _CASE_TREES_LOCK:
         lock = _CASE_TREE_LOCKS.setdefault(name, threading.Lock())
     with lock:
-        if name in _CASE_TREES:
-            return _CASE_TREES[name]
-        tree = os.path.join(REPO_ROOT, ".build", "pkg-mutants", name, "tree")
-        shutil.rmtree(os.path.dirname(tree), ignore_errors=True)
-        os.makedirs(os.path.dirname(tree))
-        _timed_copy(f"{name} tree", lambda: shutil.copytree(
-            REPO_ROOT, tree, symlinks=True,
-            # A checkout's own working state stays behind: `.claude` holds
-            # other worktrees and credentials, `.leadwork` working notes.
-            ignore=shutil.ignore_patterns(".build", ".blade", ".git",
-                                          ".sawtracker", ".toolchains",
-                                          ".claude", ".leadwork",
-                                          "__pycache__")))
-        for _, package, rel, old, new in rows:
-            where = os.path.join(tree, package, rel)
-            if not os.path.isfile(where):
-                raise ToolError(f"mutant {name}: {package}/{rel} is no file "
-                                "of the tree")
-            with open(where) as f:
-                text = f.read()
-            if text.count(old) != 1:
-                raise ToolError(f"mutant {name}: {package}/{rel} holds "
-                                f"{text.count(old)} copies of {old!r}, not "
-                                "one")
-            with open(where, "w") as f:
-                f.write(text.replace(old, new))
-        _CASE_TREES[name] = tree
-        return tree
+        if name not in _CASE_TREES:
+            try:
+                _CASE_TREES[name] = _changed_tree(name, rows)
+            except ToolError as e:
+                _CASE_TREES[name] = e
+    made = _CASE_TREES[name]
+    if isinstance(made, ToolError):
+        raise made
+    return made
+
+
+def _changed_tree(name, rows):
+    """Make the copy of the tree the mutant `name` builds against, with the
+    edits of its package rows `rows` made, and answer its path."""
+    tree = os.path.join(REPO_ROOT, ".build", "pkg-mutants", name, "tree")
+    pristine = _pristine_tree()
+    shutil.rmtree(os.path.dirname(tree), ignore_errors=True)
+    os.makedirs(os.path.dirname(tree))
+    _timed_copy(f"{name} tree", lambda: buildstore.clone(pristine, tree))
+    for _, package, rel, old, new in rows:
+        where = os.path.join(tree, package, rel)
+        if not os.path.isfile(where):
+            raise ToolError(f"mutant {name}: {package}/{rel} is no file "
+                            "of the tree")
+        with open(where) as f:
+            text = f.read()
+        if text.count(old) != 1:
+            raise ToolError(f"mutant {name}: {package}/{rel} holds "
+                            f"{text.count(old)} copies of {old!r}, not "
+                            "one")
+        with open(where, "w") as f:
+            f.write(text.replace(old, new))
+    # What the build store decides by which processes the edits reach.
+    _write_json(os.path.join(os.path.dirname(tree), "edits.json"),
+                sorted({os.path.normpath(os.path.join(package, rel))
+                        for _, package, rel, _old, _new in rows}))
+    return tree
+
+
+def _case_passed(case, arch):
+    """Delete what was built for `case` alone, which passed: a mutant's copy of
+    the tree with every process built in it, made again if a later profile runs
+    the case, and a described image's build directory. Kept until the run's end
+    they are most of what it writes. A case that failed keeps both, to be
+    looked at."""
+    name = case["name"]
+    if _package_mutate(case):
+        # A refused edit leaves a tree too.
+        with _CASE_TREES_LOCK:
+            _CASE_TREES.pop(name, None)
+        shutil.rmtree(os.path.join(REPO_ROOT, ".build", "pkg-mutants", name),
+                      ignore_errors=True)
+    if case.get("image_file"):
+        shutil.rmtree(os.path.join(arch_dirs(arch)["build"], "images", name),
+                      ignore_errors=True)
 
 
 def _in_tree(path, tree):
@@ -37230,7 +37404,8 @@ def _profile_in_tree(profile, tree, case):
     """A copy of the profile description `profile` that names the places of
     the tree (the HAL, the runtime, the root) as the same places of `tree`,
     beside the tree, and its path. What lies under the tree's `.build` stays,
-    as the kernel's objects do."""
+    as the kernel's objects do, and so do the programs that build (`blade`,
+    `sawc`), which are the run's."""
     with open(profile) as f:
         description = json.load(f)
     build = os.path.join(REPO_ROOT, ".build")
@@ -37250,7 +37425,8 @@ def _profile_in_tree(profile, tree, case):
 
     out = os.path.join(os.path.dirname(tree),
                        f"{os.path.basename(profile)}")
-    _write_json(out, move(description))
+    _write_json(out, {key: value if key in ("blade", "sawc") else move(value)
+                      for key, value in description.items()})
     return out
 
 
@@ -37912,6 +38088,460 @@ def _check_build_sharing():
                         "was accepted as it")
 
 
+# What stands where Blade and sawc do in `_check_build_store`, `mode` beside it
+# saying how it ends. As Blade it makes a package's image of the bytes of its
+# source and of each package it depends on, of the script and the modules its
+# command names, of the header its source names, which only the depfile it
+# writes says was read, and of the C of a package that archives it, compiled or
+# given; as sawc, an object of the bytes its command names. Both add what the
+# file `unnamed` holds, which nothing says was read. `runs` gets a line for
+# each run and for each compile of C.
+_STORE_FIXTURE = """
+import json, os, signal, sys, time, tomllib
+base = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+def read(path):
+    with open(path) as f:
+        return f.read()
+def ran(what):
+    with open(os.path.join(base, "runs"), "a") as f:
+        f.write(what + "\\n")
+def source(package):
+    return read(os.path.join(package, "src", "lib.saw"))
+ran("run")
+mode = read(os.path.join(base, "mode"))
+made = read(os.path.join(base, "unnamed"))
+if args[0] == "build":
+    out = args[args.index("--out-dir") + 1]
+    os.makedirs(out, exist_ok=True)
+    made += read(args[args.index("--linker-script") + 1])
+    todo = [os.getcwd()]
+    while todo:
+        package = todo.pop(0)
+        manifest = tomllib.loads(read(os.path.join(package, "Saw.toml")))
+        made += source(package)
+        native = manifest.get("native", {}).get("t", {})
+        if "c-sources" in native:
+            kept = os.path.join(out, "native", manifest["package"]["name"])
+            os.makedirs(kept, exist_ok=True)
+            ran("compiled C")
+            with open(os.path.join(kept, "archive.a"), "w") as f:
+                f.write(read(os.path.join(package, "c.c")))
+            made += read(os.path.join(kept, "archive.a"))
+        for archive in native.get("archives", []):
+            made += read(archive)
+        todo += [os.path.normpath(os.path.join(package, d["path"]))
+                 for d in manifest.get("dependencies", {}).values()]
+    header = os.path.join(os.getcwd(), "..", "..", "shared",
+                          source(os.getcwd()).split()[-1])
+    made += read(header)
+    with open(os.path.join(out, "p.o.d"), "w") as f:
+        f.write("p.o: \\\\\\n  " + header + "\\n")
+    path = os.path.join(out, "p.sosimg")
+else:
+    path = args[args.index("-o") + 1]
+    made += read(args[0])
+    made += read(os.path.join(os.path.dirname(args[0]), "beside.saw"))
+    made += os.path.basename(path)
+made += " ".join(a for a in args if a.startswith("--opt"))
+for at, word in enumerate(args):
+    if word == "--module-path":
+        name, _, where = args[at + 1].partition("=")
+        made += name + read(os.path.join(where, "lib.saw"))
+made += os.environ.get("STORE_FIXTURE", "")
+print("   Compiling p (sosimg, t)", flush=True)
+time.sleep(0.1)
+with open(path, "w") as f:
+    f.write(made if mode == "whole" else "half")
+if mode == "killed":
+    os.kill(os.getppid(), signal.SIGKILL)
+sys.exit(1 if mode == "fails" else 0)
+"""
+
+
+def _check_build_store():
+    """Hold the build store's rules (`tools/buildstore.py`), each by builds
+    that must come out as stated, in a small tree of the check's own with
+    `_STORE_FIXTURE` in place of Blade and of sawc.
+
+    One build asked for four times at once runs once, and once more for the
+    build it is held to; each thing a build's command, directory or
+    environment names makes another build when it changes, and where an output,
+    a script or a module lies does not; a build with credentials in its
+    environment or the compiler's caches off leaves nothing; a build that
+    fails and one that is killed leave nothing for the next, which is whole;
+    and a build that reads what nothing says it read is refused by the first
+    answer that would hide it.
+
+    In a mutant's copy of the tree, a process is the tree's own when the edit
+    is in no package it is made of and in no file its depfiles name, and is
+    built there otherwise, with each of two mutants built at once seeing its
+    own edit; archived C is compiled there once, by the build the first gift
+    of its archive is held to, and by each mutant that edits it; and a copy
+    that does not say what was changed is refused."""
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch = os.path.realpath(scratch)
+
+        def write(name, text):
+            path = os.path.join(scratch, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+            return path
+
+        def package(name, header, *deps, native=""):
+            write(f"pkg/{name}/Saw.toml",
+                  f'[package]\nname = "{name}"\n[dependencies]\n'
+                  + "".join(f'{d} = {{ path = "../{d}" }}\n' for d in deps)
+                  + native)
+            write(f"pkg/{name}/src/lib.saw", f"{name} {header}")
+            write(f"shared/{header}", f"header {header}")
+
+        def reset():
+            write("mode", "whole")
+            write("unnamed", "")
+            write("runs", "")
+            for name in ("a.ld", "a2.ld"):
+                write(name, "script a")
+            write("b.ld", "script b")
+            for name in ("m", "m2"):
+                write(f"{name}/lib.saw", "module one")
+            write("n/lib.saw", "module two")
+            for name in ("k", "k2"):
+                write(f"{name}/main.saw", "entry")
+                write(f"{name}/beside.saw", "beside")
+            write("k3/main.saw", "entry")
+            write("k3/beside.saw", "changed")
+            write("k4/main.saw", "changed")
+            write("k4/beside.saw", "beside")
+            return buildstore.make_store(os.path.join(scratch, "stores"))
+
+        # `one` reaches `leaf` through `middle`, and the C of `clib`.
+        package("one", "one.h", "middle", "clib")
+        package("middle", "middle.h", "leaf")
+        package("leaf", "leaf.h")
+        package("two", "two.h")
+        package("clib", "clib.h", native='[native.t]\narchive = true\n'
+                                         'c-sources = [\n    "c.c",\n]\n')
+        write("pkg/clib/c.c", "the C")
+        os.makedirs(os.path.join(scratch, "tools"))
+        tool = [sys.executable, "-S", "-E",
+                shutil.copy(os.path.join(REPO_ROOT, "tools", "buildstore.py"),
+                            os.path.join(scratch, "tools"))]
+        fixture = write("fixture.py", _STORE_FIXTURE)
+        stub = write("fixture", f"#!/bin/sh\nexec '{sys.executable}' -S -E "
+                                f"'{fixture}' \"$@\"\n")
+        os.chmod(stub, 0o755)
+
+        def runs(what="run"):
+            with open(os.path.join(scratch, "runs")) as f:
+                return f.read().splitlines().count(what)
+
+        def process(out, package="one", script="a.ld", module="m", name="m",
+                    flag="--opt=1", tree="", **env):
+            path = os.path.join(scratch, "out", out)
+            return [*tool, "blade", stub, "build", flag, "--target", "t",
+                    "--linker-script", os.path.join(scratch, script),
+                    "--out-dir", path, "--module-path",
+                    f"{name}={os.path.join(scratch, module)}"], \
+                os.path.join(scratch, tree, "pkg", package), env, \
+                os.path.join(path, "p.sosimg")
+
+        def kernel(out, entry="k", module="m", name="m", flag="--opt=1",
+                   file="k.o", **env):
+            path = os.path.join(scratch, "out", out, file)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            return [*tool, "sawc", stub,
+                    os.path.join(scratch, entry, "main.saw"), "-o", path,
+                    flag, "--runtime-provider", "--module-path",
+                    f"{name}={os.path.join(scratch, module)}"], \
+                REPO_ROOT, env, path
+
+        def ask(store, command):
+            """The status, what was said and what was made of one build."""
+            argv, cwd, env, path = command
+            env = {**_environ(), buildstore.STORE_ENV: store, **env}
+            ran = subprocess.run(argv, cwd=cwd, env=env, text=True,
+                                 capture_output=True)
+            made = None
+            if os.path.exists(path):
+                with open(path) as f:
+                    made = f.read()
+            return ran.returncode, ran.stdout + ran.stderr, made
+
+        def need(held, what):
+            if not held:
+                raise ToolError(f"build store: {what}")
+
+        for tool_name, build, changes, same in (
+                ("Blade", process,
+                 [("another package", {"package": "two"}, 1),
+                  # Built from the first one's objects, which the first such
+                  # build of a package is held for.
+                  ("another script", {"script": "b.ld"}, 2),
+                  ("another module's bytes", {"module": "n"}, 1),
+                  ("another module's name", {"name": "o"}, 1),
+                  ("another flag", {"flag": "--opt=2"}, 1),
+                  ("another environment", {"STORE_FIXTURE": "x"}, 2)],
+                 [("the script's place", {"script": "a2.ld"}),
+                  ("the module's place", {"module": "m2"})]),
+                ("sawc", kernel,
+                 [("another entry", {"entry": "k4"}, 1),
+                  ("another module beside the entry", {"entry": "k3"}, 1),
+                  ("another module's bytes", {"module": "n"}, 1),
+                  ("another module's name", {"name": "o"}, 1),
+                  ("another flag", {"flag": "--opt=2"}, 1),
+                  ("another name of its output", {"file": "o.o"}, 1),
+                  ("another environment", {"STORE_FIXTURE": "x"}, 1)],
+                 [("the entry's place", {"entry": "k2"}),
+                  ("the module's place", {"module": "m2"})])):
+            store = reset()
+            answers = list(_map_ordered(4, range(4), lambda i: ask(
+                store, build(f"first{i}"))))
+            need(all(a[0] == 0 and a[2] == answers[0][2] and a[2]
+                     for a in answers),
+                 f"one {tool_name} build asked for four times at once was "
+                 f"answered {answers}")
+            need(runs() == 2, f"one {tool_name} build asked for four times ran "
+                              f"{runs()} times, not once and once to hold it")
+            first = answers[0][2]
+            for what, change, most in changes:
+                before = runs()
+                status, said, made = ask(store, build("changed", **change))
+                need(status == 0 and made and made != first,
+                     f"{tool_name} with {what} was answered with the first "
+                     f"build: {status} {said}")
+                need(1 <= runs() - before <= most,
+                     f"{tool_name} with {what} ran {runs() - before} times, "
+                     f"not {most} at most")
+            for what, change in same:
+                before = runs()
+                status, said, made = ask(store, build("same", **change))
+                need((status, made, runs()) == (0, first, before),
+                     f"{what} made another {tool_name} build: {status} {said}")
+            # Nothing kept of a build that may hold a secret.
+            for name, value in (("SAWC_FRONT_CACHE", "off"),
+                                ("SAWC_OBJECT_CACHE", "off"),
+                                ("SAWOS_WIFI_SSID", "sawos-test-ssid")):
+                store = reset()
+                for _ in range(2):
+                    need(ask(store, build("secret", **{name: value}))[0] == 0,
+                         f"a {tool_name} build with {name} set failed")
+                kept = [f for d, _s, fs in os.walk(store) for f in fs]
+                need(runs() == 2 and not kept,
+                     f"a {tool_name} build with {name} set was kept: {kept}")
+            for mode in ("fails", "killed"):
+                store = reset()
+                write("mode", mode)
+                need(ask(store, build(mode))[0] != 0,
+                     f"a {tool_name} build that {mode} was a success")
+                write("mode", "whole")
+                status, said, made = ask(store, build(mode))
+                need(status == 0 and made == first,
+                     f"after a {tool_name} build that {mode} the next made "
+                     f"{made!r}: {status} {said}")
+            store = reset()
+            ask(store, build("before"))
+            write("unnamed", "read, and named by nothing")
+            status, said, _made = ask(store, build("after"))
+            need(status == 3 and "misses something" in said,
+                 f"a {tool_name} build that read what nothing names was taken "
+                 f"from the store: {status} {said}")
+
+        def mutant(name, edits):
+            """A changed copy of the tree: `edits` is `{file: text}`."""
+            at = os.path.join(".build", "pkg-mutants", name)
+            for part in ("pkg", "shared"):
+                shutil.copytree(os.path.join(scratch, part),
+                                os.path.join(scratch, at, "tree", part))
+            for file, text in edits.items():
+                write(os.path.join(at, "tree", file), text)
+            write(os.path.join(at, "edits.json"), json.dumps(sorted(edits)))
+            return os.path.join(at, "tree")
+
+        store = reset()
+        own = {name: ask(store, process(f"own-{name}", name))[2]
+               for name in ("one", "two")}
+        again = process("own-again", "one")
+        need(ask(store, again)[2] == own["one"] and
+             os.path.exists(os.path.join(os.path.dirname(again[3]), "native",
+                                         "clib", "archive.a")),
+             "a build taken from the store does not hold its C objects")
+        # Once for the build, and once for the one it is held to.
+        need(runs("compiled C") == 2, "the tree's own builds compiled the C "
+                                      f"{runs('compiled C')} times")
+        leaf = "pkg/leaf/src/lib.saw"
+        trees = {name: mutant(name, edits) for name, edits in (
+            ("leaf-a", {leaf: "edit-a leaf.h"}),
+            ("leaf-b", {leaf: "edit-b leaf.h"}),
+            ("header", {"shared/one.h": "edit-h"}),
+            ("elsewhere", {"shared/two.h": "edit-e"}),
+            ("own-c", {"pkg/clib/c.c": "edit-c"}))}
+        asked = [(tree, name) for tree in trees for name in ("one", "two")]
+        answers = dict(zip(asked, _map_ordered(6, asked, lambda a: ask(
+            store, process(f"{a[0]}-{a[1]}", a[1], tree=trees[a[0]])))))
+        edit = {"leaf-a": "edit-a", "leaf-b": "edit-b", "header": "edit-h",
+                "elsewhere": "edit-e", "own-c": "edit-c"}
+        for (tree, name), (status, said, made) in answers.items():
+            sees = (name == "two") == (tree == "elsewhere")
+            wrong = [e for e in edit.values() if made and e in made
+                     and not (sees and e == edit[tree])]
+            need(status == 0 and not wrong
+                 and (edit[tree] in made if sees else made == own[name]),
+                 f"`{name}` in the mutant {tree} was made {made!r}, where the "
+                 f"tree's is {own[name]!r}: {status} {said}")
+        # The C: once in the mutant that edits it, and once by the build the
+        # gift of its archive is held to.
+        need(runs("compiled C") == 4, "the mutants compiled the C "
+                                      f"{runs('compiled C') - 2} times, not 2")
+        before = runs()
+        for tree, name in (("elsewhere", "one"), ("leaf-a", "two")):
+            need(ask(store, process("again", name, tree=trees[tree]))[2]
+                 == own[name] and runs() == before,
+                 f"`{name}`, which the mutant {tree} does not reach, was "
+                 "built again")
+        # A mutant built before the tree is leaves the tree's build its own.
+        store = reset()
+        for name in ("one", "middle"):
+            theirs = ask(store, process("before", name,
+                                        tree=trees["leaf-b"]))[2]
+            ours = ask(store, process("after", name))[2]
+            need("edit-b" in theirs and "edit-b" not in ours,
+                 f"`{name}` built in a mutant first was {theirs!r}, and then "
+                 f"the tree's was {ours!r}")
+        os.remove(os.path.join(scratch, ".build", "pkg-mutants", "leaf-a",
+                               "edits.json"))
+        status, said, _made = ask(store, process("unsaid", "one",
+                                                 tree=trees["leaf-a"]))
+        need(status == 3 and "what was changed" in said,
+             f"a changed tree that does not say its changes was built: "
+             f"{status} {said}")
+
+
+# The edits of the two mutants `_check_store_images` builds beside the tree's
+# own image, each to the package every process of the image but root reaches
+# only through another's dependency or its own, and the image.
+STORE_IMAGE = "ns_mounts"
+STORE_LEAF = ("drivers/nsproto", "src/lib.saw",
+              "public static REPLY_INLINE_AT: Int = 8")
+STORE_EDITS = {"store-first": "public static REPLY_INLINE_AT: Int = 16",
+               "store-second": "public static REPLY_INLINE_AT: Int = 24"}
+
+
+def _judge_store_images(shared, apart, compiled):
+    """Why images built side by side from the build store are wrong, or None.
+    `shared` and `apart` are `{tree: {file: bytes}}`, the images of each
+    tree's processes and the whole image's ELF, built with the store and
+    without it; `compiled` is `{tree: processes Blade compiled}` of the first.
+    The tree's own is "tree"; the others are mutants of one leaf that every
+    process but root reaches."""
+    for tree, files in apart.items():
+        if sorted(files) != sorted(shared[tree]):
+            return f"{tree}: the two builds made different files"
+        for name, data in files.items():
+            if shared[tree][name] != data:
+                return (f"{tree}: {name} from the store is not the one a "
+                        "build without it makes")
+    trees = sorted(apart)
+    # A process may be made of the leaf and hold nothing of what the edits
+    # change, but some must tell every tree from the others.
+    made = {name: len({files[name] for files in apart.values()})
+            for name in apart["tree"]}
+    if made["root.sosimg"] != 1:
+        return "root reaches no edited package, and its image changed"
+    if sum(n == len(trees) for name, n in made.items()
+           if name.endswith(".sosimg")) < 2:
+        return "the edits are not seen in two processes' images"
+    for tree in trees:
+        reached = {name.partition(".")[0] for name in apart[tree]
+                   if name.endswith(".sosimg")} - {"root"}
+        if tree != "tree" and compiled[tree] != reached:
+            return (f"{tree}: Blade compiled {sorted(compiled[tree])}, and "
+                    f"the edit reaches {sorted(reached)}")
+    return None
+
+
+def _check_store_images(blade_bin, packager, jobs):
+    """Hold a described image built with the build store to the same image
+    built without it, for the tree and for two mutants of a package its
+    processes reach through others, the mutants and the tree built side by
+    side: each tree's images are its own, a process is compiled in a mutant
+    when the edit reaches it and not otherwise, and no build sees another's
+    edit."""
+    arch = ARCHES[0]
+    _qemus, lld, clang = _probe_tools([arch])
+    base = os.path.join(REPO_ROOT, ".build", "store-check")
+    shutil.rmtree(base, ignore_errors=True)
+    os.makedirs(base)
+    profile = _gate_profile(arch, clang, lld, blade_bin, base)
+    _run_sosimage(packager, ["native", profile])
+    package, rel, old = STORE_LEAF
+    trees = {"tree": REPO_ROOT}
+    for name, new in STORE_EDITS.items():
+        trees[name] = _changed_tree(name, [("package", package, rel, old,
+                                            new)])
+
+    def build(work):
+        name, stored = work
+        # The tree is built a second time, beside the mutants.
+        tree = trees[name.partition(" ")[0]]
+        out = os.path.join(base, f"{name.replace(' ', '-')}-"
+                                 f"{'store' if stored else 'apart'}")
+        use = (profile if tree == REPO_ROOT
+               else _profile_in_tree(profile, tree, None))
+        env = _blade_env(clang)
+        said = _run_sosimage(packager, [
+            "build", use, tree, tree,
+            os.path.join(tree, "tests", "images", f"{STORE_IMAGE}.toml"),
+            out], env=env if stored else _apart(env))
+        files = {}
+        for path in glob.glob(os.path.join(out, "*.sosimg")) + [
+                os.path.join(out, f"{STORE_IMAGE}.elf")]:
+            with open(path, "rb") as f:
+                files[os.path.basename(path)] = f.read()
+        return files, {line.split(": ")[1] for line in said.splitlines()
+                       if line.startswith("blade: ")
+                       and ": Compiling " in line}
+
+    # The tree's build comes first, so that what a mutant compiles is what its
+    # edit reaches and not what no build had made yet.
+    made = {("tree", True): build(("tree", True))}
+    works = [("tree again", True), *((name, True) for name in STORE_EDITS),
+             *((name, False) for name in trees)]
+    made.update(zip(works, _map_ordered(jobs, works, build)))
+    if made[("tree again", True)][0] != made[("tree", True)][0]:
+        raise ToolError("build store: the tree's image, built again beside "
+                        "its mutants, is another")
+    shared = {name: made[(name, True)][0] for name in trees}
+    apart = {name: made[(name, False)][0] for name in trees}
+    compiled = {name: made[(name, True)][1] for name in trees}
+    why = _judge_store_images(shared, apart, compiled)
+    if why:
+        raise ToolError(f"build store: {why}")
+    # What the judge must refuse: a mutant given the tree's image of one
+    # process, and one whose edit reached nothing.
+    first, second = STORE_EDITS
+    victim = next(n for n in sorted(shared[first])
+                  if n.endswith(".sosimg")
+                  and shared[first][n] != shared["tree"][n])
+    stale = {**shared, first: {**shared[first],
+                               victim: shared["tree"][victim]}}
+    for what, wrong in (
+            ("the tree's image of a process the edit reaches",
+             (stale, apart, compiled)),
+            ("edits no process saw",
+             ({tree: shared["tree"] for tree in shared},
+              {tree: apart["tree"] for tree in apart}, compiled)),
+            ("a process compiled that the edit does not reach",
+             (shared, apart, {**compiled,
+                              second: compiled[second] | {"root"}}))):
+        if _judge_store_images(*wrong) is None:
+            raise ToolError(f"build store: the judge accepted {what}")
+    shutil.rmtree(base)
+    for name in STORE_EDITS:
+        shutil.rmtree(os.path.dirname(trees[name]))
+
+
 def _check_command_profile():
     """Hold `_command_profile`'s counts on records made by hand: a command
     run twice with one input is a repeat, one run with another input is not,
@@ -38298,6 +38928,100 @@ def _check_signal_reaches_children_red():
                         "start in sessions of their own")
     finally:
         os.remove(mutant)
+
+
+SUITE_LOCK = os.path.join(REPO_ROOT, "tools", "suite_lock.sh")
+
+
+def _check_suite_lock(script=SUITE_LOCK):
+    """Hold `tools/suite_lock.sh` to its lock's rules, on a lock directory of
+    the check's own: a command runs under a lock of its own, which is gone when
+    it ends; a lock whose owner is no process is cleared; one whose owner is
+    alive and may not be signalled (pid 1, for any user but root) is waited on
+    and left as it is; and a lock whose owner changed while the command ran is
+    not released. `script` is the script, or a copy with one rule broken."""
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    with tempfile.TemporaryDirectory() as scratch:
+        lock = os.path.join(scratch, "lock")
+        owner = os.path.join(lock, "owner")
+
+        def held_by():
+            try:
+                with open(owner) as f:
+                    return f.read().strip()
+            except FileNotFoundError:
+                return None
+
+        def take(pid):
+            os.mkdir(lock)
+            with open(owner, "w") as f:
+                f.write(f"{pid}\n")
+
+        def run(command):
+            return subprocess.run(["/bin/bash", script, "--lock", lock,
+                                   "/bin/sh", "-c", command],
+                                  capture_output=True, text=True, timeout=60)
+
+        ran = run(f"cat '{owner}'")
+        if not ran.stdout.strip().isdigit() or os.path.exists(lock):
+            raise ToolError("suite lock: a command did not run under a lock "
+                            f"that was gone after it: {ran.stdout}"
+                            f"{ran.stderr}")
+        take(gone.pid)
+        ran = run("echo ran")
+        if ran.stdout.strip() != "ran" or "is dead; clearing" not in \
+                ran.stderr:
+            raise ToolError("suite lock: a lock whose owner is no process was "
+                            f"not cleared: {ran.stdout}{ran.stderr}")
+        take(1)
+        waiter = subprocess.Popen(["/bin/bash", script, "--lock", lock,
+                                   "/bin/sh", "-c", "echo ran"],
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, text=True)
+        try:
+            # The script's first line says which it does.
+            said = waiter.stderr.readline()
+        finally:
+            waiter.kill()
+            waiter.wait()
+            waiter.stderr.close()
+        if "waiting for the suite lock (owner 1)" not in said or \
+                held_by() != "1":
+            raise ToolError("suite lock: a lock whose owner is alive and may "
+                            f"not be signalled was not waited on: {said}")
+        shutil.rmtree(lock)
+        run(f"echo 1 > '{owner}'")
+        if held_by() != "1":
+            raise ToolError("suite lock: a command released a lock whose "
+                            "owner was no longer its script")
+
+
+def _check_suite_lock_red():
+    """The check's red cases: a script that takes every owner it may not
+    signal for dead, and one that releases a lock that is not its own, must
+    each fail `_check_suite_lock` by the rule it breaks."""
+    with open(SUITE_LOCK) as f:
+        text = f.read()
+    for old, new, want in (
+            ('kill -0 "$owner" 2>&1 | grep -q "No such process"',
+             '! kill -0 "$owner" 2>/dev/null', "was not waited on"),
+            ('    [ "$(cat "$LOCK/owner" 2>/dev/null)" = "$$" ] || return 0\n',
+             "", "no longer its script")):
+        if text.count(old) != 1:
+            raise ToolError(f"the suite lock's red case does not find {old!r}")
+        with tempfile.TemporaryDirectory() as scratch:
+            broken = os.path.join(scratch, "suite_lock.sh")
+            with open(broken, "w") as f:
+                f.write(text.replace(old, new))
+            try:
+                _check_suite_lock(broken)
+            except ToolError as e:
+                if want not in str(e):
+                    raise
+                continue
+        raise ToolError("the suite lock's check passed a script without "
+                        f"{old!r}")
 
 
 def _check_stage_compiler(use=None):
@@ -39756,6 +40480,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 rec["kind"] = "net" if case.get("net") else "booted"
             else:
                 rec["kind"] = "link-only"
+            if result[0]:
+                _case_passed(case, arch_of(case))
             return result
 
     def run_case_untimed(case):
@@ -42255,7 +42981,7 @@ def _radio_env_build(packager, profile, clang, lld, name, variables):
                     {"name": "radiostage", "path": RADIO_STAGE}])
         path = os.path.join(out, f"{role}.process.json")
         _write_json(path, description)
-        env = _blade_env(clang, lld)
+        env = _apart(_blade_env(clang, lld))
         env["SAWC_CACHE_DIR"] = cache
         env.update(variables)
         shutil.rmtree(os.path.join(out, f"{role}.inputs"), ignore_errors=True)
@@ -50896,6 +51622,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                                    "net" if case.get("net") else "booted")
                 else:
                     rec["kind"] = "link-only"
+                if not result[0] and emit is None:
+                    _case_passed(case, variant_arch(variant(case)))
                 return result
 
     for bad, only, lines in _map_ordered(jobs, cases, run_guarded,
@@ -51981,7 +52709,9 @@ def main():
                              "`layouts` and `layouts_mutant` are the "
                              "layout check and its red case, and "
                              "`vendored_toybox` the check of the vendored "
-                             "toybox and its refusals. A "
+                             "toybox and its refusals, `build_store` "
+                             "the build store's checks, and `suite_lock` "
+                             "those of `tools/suite_lock.sh`. A "
                              "DEVELOPMENT convenience: the GATE runs them "
                              "all, with the hosted tests")
     parser.add_argument("--full", action="store_true",
@@ -52056,6 +52786,8 @@ def main():
     # does. Every other run is the gate and builds stubs.
     if args.emit_flash is not None:
         _GATE = False
+    elif args.emit_set is None:
+        _start_store()
 
     if args.emit_set is not None:
         if args.board != "esp32s3" or args.out_dir is None:
@@ -52699,9 +53431,14 @@ def main():
             _link_sawlang()
             blade_bin = _build_blade(shared_build)
             checks = [n for n in wanted
-                      if n in ("layouts", "layouts_mutant", "vendored_toybox")]
+                      if n in ("layouts", "layouts_mutant", "vendored_toybox",
+                               "build_store", "suite_lock")]
             if "all" in wanted:
-                checks = ["layouts", "layouts_mutant", "vendored_toybox"]
+                checks = ["layouts", "layouts_mutant", "vendored_toybox",
+                          "build_store", "suite_lock"]
+            if "suite_lock" in checks:
+                _check_suite_lock()
+                _check_suite_lock_red()
             wanted = [n for n in wanted if n not in checks]
             if "layouts" in checks:
                 _check_layouts(blade_bin)
@@ -52709,9 +53446,17 @@ def main():
                 _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
             if "vendored_toybox" in checks:
                 _check_vendored_toybox(blade_bin)
+            if "build_store" in checks and _STORE is not None:
+                _check_build_sharing()
+                _check_build_store()
+                _check_store_images(blade_bin, _build_sosimage(blade_bin),
+                                    args.jobs)
+            if checks:
+                _lap("named checks")
             if wanted or not checks:
                 _test_hosted_mutants(
-                    blade_bin, None if "all" in wanted else wanted)
+                    blade_bin, None if "all" in wanted else wanted,
+                    args.jobs)
         except ToolError as e:
             print(f"{CROSS} {e}", file=sys.stderr)
             sys.exit(1)
@@ -52747,8 +53492,7 @@ def main():
             if not python_path:
                 builder = packager
                 if not args.cases and not args.arch:
-                    _test_sosimage(blade_bin)
-                    _test_hosted_mutants(blade_bin)
+                    _test_hosted(blade_bin, packager, args.jobs)
                     _check_layouts(blade_bin)
                     _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
                     _check_wipe_volatile()
@@ -52758,6 +53502,8 @@ def main():
                     _check_binary128_vectors()
                     _check_signal_reaches_children()
                     _check_signal_reaches_children_red()
+                    _check_suite_lock()
+                    _check_suite_lock_red()
                     _check_seed_refusal()
                     _check_timeout_guard()
                     _check_timeout_guard_red()

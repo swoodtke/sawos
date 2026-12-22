@@ -303,7 +303,9 @@ tests/             # kernel entries, test packages, hand-assembled payloads
                    # script, not cases of the suite (its README);
                    # radio-link/ the radio link's fixtures, one slip each
 tools/             # sos_runner.py (the harness: packages, cases, QEMU, every
-                   # profile) + toolchain.py (the sawlang resolver) +
+                   # profile) + buildstore.py (the run's build store: what
+                   # Blade and sawc are run through, each distinct build
+                   # once) + toolchain.py (the sawlang resolver) +
                    # product.py (a product's commands, run through its
                    # `.sawos` link, and `new`) + sosimg_dump.py +
                    # espressif.py (the fetch of Espressif's files by
@@ -457,12 +459,14 @@ which need no emulator and print nothing when they pass. A hosted package
 shows that a check it makes can fail through `HOSTED_MUTANTS`, not through a
 test-only branch in its code: each row names a package, a file in it, an exact
 text edit that breaks one rule (it must match once) and the test that must go
-red. The runner copies the package and what it reaches by path to a scratch
+red. The runner clones the package and what it reaches by path to a scratch
 directory, applies the edit, keeps only that test, and fails the run, naming
 the mutant, unless `blade test` reports the test failed (a mutant that passes,
 that does not compile, or whose edit matches no or several places is a
 failure); a mutant red as it must be prints nothing. They run with
-`HOSTED_TESTS` in an unnarrowed `make sos-test`; `--mutant NAME` (repeatable,
+`HOSTED_TESTS` in an unnarrowed `make sos-test`, `-j N` at a time in one pool
+(`_test_hosted`), the first failure in the rows' order ending the run;
+`--mutant NAME` (repeatable,
 comma-separated, or `all`) runs some alone. A package's scenarios are tests
 that pass on its real code, and each rule one holds gets a row.
 
@@ -474,7 +478,10 @@ from a changed copy), or `("package", "PATH", "file", old, new)` for a
 package of the tree, `PATH` its directory under the tree and `file` one in it,
 or for an image description (`PATH` is then `tests/images`).
 A case with package rows is built against a copy of the whole tree made under
-`.build/pkg-mutants/NAME/`, so every process that reaches the package by a
+`.build/pkg-mutants/NAME/`, a clone of the one copy the run makes of the tree
+(`_pristine_tree`) and deleted when the case passes, as a described image's
+build directory is (`_case_passed`; a case that fails keeps both), so every
+process that reaches the package by a
 `path` dependency builds the changed copy, for a described image (`image_file`)
 and for a case built by the runner (`root_pkg`, `children`) alike; the tree
 itself is never touched. Each edit must match once, or the case fails naming
@@ -569,6 +576,54 @@ shim, which has the compiler's builder check its stages on every call
 (`_use_stage_compiler`). `--force` stays on the builds of the image builder,
 the vendor tool and the network peer: tools whose verdicts the whole run
 rests on, a few seconds each.
+
+**A run makes each thing once.** Every process and kernel the image builder
+builds, for a case, a described image or a mutant alike, goes through the run's
+build store (`tools/buildstore.py`): a profile names it where it would name
+Blade and sawc, so it sees each build's whole command, its directory and its
+environment, and `SOS_BUILD_STORE` in the builder's environment names the
+store. What a build is known by is taken from that command and never from a
+list of files kept by hand: for a process the package's directory, Blade's
+arguments (the script and each `--module-path` directory by their bytes, the
+output directory left out) and the environment, and for a kernel sawc's
+arguments with the Saw below the entry's directory and each module's by their
+bytes. A process asked for again is given the first one's files, and a kernel
+its object. A process that differs in its script alone starts from the first
+one's objects, and Blade links them again. The C of a package others depend on
+(musl) is compiled once for each set of flags and lent to every build that
+reaches it, each object held by Blade to its source, arguments and headers.
+- A process in a mutant's tree is the tree's own when its build read none of
+  the files the mutant changed (`edits.json` beside the copy): none in a
+  package it is made of, by the manifests' `path` dependencies, and none that a
+  depfile of its C compiles or its link names (`what_was_read`). Any other is
+  built in the mutant's tree. Blade knows a dependency's objects by their
+  absolute paths, so none is lent there, but a package that archives its C and
+  holds no edit is given there as the archive the tree's build made: the
+  copy's manifest names it in `archives` in place of its `c-sources`.
+- One build of a kind compiles and the others wait for it (`flock`, which a
+  killed build cannot leave held), and a build is published by a rename, so one
+  that is killed or fails leaves nothing. The store is one run's: it is made
+  empty (`_start_store`) and removed at the end.
+- The first process taken of each package, for the tree and for a mutant, the
+  first link of another build's objects, the first use of an archive and the
+  first kernel taken for each entry and target are each held, byte for byte, to
+  a build made apart, and a difference fails the case.
+- A build that takes credentials from the environment, runs the compiler with
+  its caches off or has variables of its own (`input_env`) goes to the tools
+  directly and is not kept, as do the builds other builds are held to
+  (`_apart`). `SOS_BUILD_STORE=off` in the runner's environment builds
+  everything where it is asked for, as a product's build and `--emit-flash` do.
+
+`_check_build_store` holds the store's rules in a small tree of its own with a
+stand-in for the two tools: each thing that must make another build and each
+that must not, four askers at once, a failed and a killed build, a secret, an
+input nothing names (which the first answer must refuse), and mutants whose
+edits lie in a leaf reached through another package, in a header only a
+depfile names, in archived C and in nothing the process reads.
+`_check_store_images` builds a described image of the tree and of two mutants
+of a leaf package side by side, with the store and without it, and holds the
+two byte for byte and Blade's compiles to the processes the edit reaches.
+`--mutant build_store` runs both alone.
 
 `sosimage board` holds a board file to the tree (`hal` is the file's own
 directory), to the profile (triple, C flags, the processor and the target
@@ -848,7 +903,9 @@ in `_run` and the builder's runner) is recorded with its kind, label, seconds
 and the case that ran it, and the table gives each kind's count, seconds and
 longest, the commands run again with identical inputs, the package builds
 that were one build under two roles, the dearest commands, the time each pool
-item waited for a job slot and the tree copies of package-row mutants; the
+item waited for a job slot, the tree copies of package-row mutants and what the
+build store answered (`taken` from an earlier build, built `from objects` of
+one, `built for a mutant` its edit reaches, or `built` from nothing); the
 file's `commands` object carries the same. A phase's lap also records the CPU
 its children used, and the summary prints it as busy cores beside the units'
 sum. A package's roles whose placement, plan and input files are identical
@@ -945,9 +1002,13 @@ path from sawlang's `saw-suite-lock`, so the two repos' gates never queue
 on each other. Same protocol as sawlang's: acquire + gate + release in
 foreground steps, never background the wait or the gate, clear only
 verified-dead. `tools/suite_lock.sh COMMAND...` takes the lock, runs the
-command and releases it. It clears the lock only when its `owner` file names
-a pid that is dead; a lock with no `owner` is waited on, and a person clears it
-once it is verified dead. The server's run goes through it
+command and releases it, unless its `owner` is by then another's. It clears the
+lock only when no process has the pid its `owner` file names; an owner it may
+not signal, as a sandboxed shell may not the server's, is alive. A lock with no
+`owner` is waited on, and a person clears it once it is verified dead.
+`_check_suite_lock` holds these rules on a lock of its own (`--lock DIR`), with
+a script broken in each of two ways as its red cases (`--mutant suite_lock`).
+The server's run goes through it
 (`.sawtracker/tests.json`'s command is `tools/suite_lock.sh make sos-test
 sos-smoke-esp32s3 sos-smoke-esp32`), so a local run and the server's queue on
 one lock.
