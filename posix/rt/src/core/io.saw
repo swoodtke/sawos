@@ -61,8 +61,8 @@ public static PIPE_BUF: Int = 4096
 public static CALL_OK: Int = 0
 public static CALL_PEER_CLOSED: Int = 1
 public static CALL_FAILED: Int = 2
-/// What `Port.resolve` answers, asked not to wait, while the claim has no
-/// answer.
+/// What `Port.resolve` answers, asked not to wait, when the claim had no
+/// answer: it is let go.
 public static CALL_PENDING: Int = 3
 /// What `Port.call` answers for a connection the process was not given: the
 /// facility is absent, which the core answers `ENOSYS`.
@@ -74,9 +74,10 @@ public static CALL_ABSENT: Int = 4
 public static CALL_WOKEN: Int = 5
 public static CALL_WOKEN_UNSENT: Int = 6
 
-/// What `Port.resolve` is asked: not to wait, to wait, or to wait for a wake
-/// to end it.
-public static RESOLVE_NOW: Int = 0
+/// What `Port.resolve` is asked: to take the answer if it is there and let the
+/// claim go if it is not, to wait, or to wait for a wake to end it. The first
+/// is one step, so an answer the server was told landed is never let go.
+public static RESOLVE_OR_DROP: Int = 0
 public static RESOLVE_WAIT: Int = 1
 public static RESOLVE_WAKEABLE: Int = 2
 /// Put the kept claim aside, so that a call the handlers make has the keeping
@@ -233,11 +234,11 @@ public(package) func lend_read(slot: Int, addr: UInt, len: Int) unsafe {
 /// Make the call `CALL` describes on connection `conn`, which a wake may end
 /// when `wakeable`. A wake runs the handlers of the signals that arrived
 /// (`woken`) and then the call goes on: from its claim when the request was
-/// staged, so nothing is sent twice and the lent areas stay lent, or again
-/// when it was not. It ends instead when a handler ran that was not installed
-/// with `SA_RESTART`: the claim is let go, which tells the server its client no
-/// longer waits, and the call is `EINTR`. A wake no handler answers is nothing.
-/// Answers the status of the call that ended.
+/// staged, so nothing is sent twice and the lent areas stay lent, or again when
+/// it was not. It ends instead when a handler ran that was not installed with
+/// `SA_RESTART`: with its answer, if that came meanwhile, or `EINTR`
+/// (`stop_waiting`). A wake no handler answers is nothing. Answers the status
+/// of the call that ended.
 public func call_on(conn: Int, wakeable: Bool) unsafe -> Result<Int, Errno> {
     CALL.wakeable = wakeable
     var status = port().call(conn, call_at())
@@ -249,10 +250,8 @@ public func call_on(conn: Int, wakeable: Bool) unsafe -> Result<Int, Errno> {
         let interrupted = CALL
         if staged && port().resolve(call_at(), RESOLVE_STASH) != CALL_OK {
             // There is no room to put the claim aside, and the handlers
-            // would take it: the call ends and the claim is let go.
-            port().drop_claim()
-            CALL.wakeable = false
-            return Errno.ENOMEM
+            // would take it: the call ends before they run.
+            return stop_waiting(Errno.ENOMEM)
         }
         let outcome = woken()
         if staged {
@@ -261,7 +260,7 @@ public func call_on(conn: Int, wakeable: Bool) unsafe -> Result<Int, Errno> {
         CALL = interrupted
         if outcome == Woke.Interrupt {
             if staged {
-                port().drop_claim()
+                return stop_waiting(Errno.EINTR)
             }
             CALL.wakeable = false
             return Errno.EINTR
@@ -273,6 +272,22 @@ public func call_on(conn: Int, wakeable: Bool) unsafe -> Result<Int, Errno> {
         }
     }
     CALL.wakeable = false
+    return status
+}
+
+/// End the staged call `CALL` describes without waiting for it. An answer that
+/// is there is the call's, as if nothing had ended it: the server has given up
+/// what it holds for the caller (a child's status, a pipe's bytes), and a call
+/// that fails must have consumed nothing. With none the claim is let go, which
+/// tells the server its client no longer waits, and the call fails with `why`.
+/// The look and the drop are one step of the kernel side, so no answer lands
+/// between them.
+func stop_waiting(why: Errno) unsafe -> Result<Int, Errno> {
+    CALL.wakeable = false
+    let status = port().resolve(call_at(), RESOLVE_OR_DROP)
+    if status == CALL_PENDING {
+        return why
+    }
     return status
 }
 
@@ -396,12 +411,12 @@ func begin_call_at() unsafe -> UInt {
 /// transfer, whose `Begin` the server answers. One cut by a failed
 /// request leaves the transfer open and the claim unanswered, so the claim is
 /// let go, which releases the server's hold. With no byte moved, a `Begin` the
-/// server refused is answered by then, and its error is the call's.
+/// server refused is answered by then, and its error is the call's. With some
+/// moved the answer is not looked at: each piece's reply gave its count.
 public(package) func end_transfer(result: Result<Int, Errno>) unsafe -> Result<Int, Errno> {
     let done = try result catch {
-        let status = port().resolve(begin_call_at(), 0)
+        let status = port().resolve(begin_call_at(), RESOLVE_OR_DROP)
         if status == CALL_PENDING {
-            port().drop_claim()
             return error
         }
         let _ = try claim_answer(status) catch {

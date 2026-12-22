@@ -230,16 +230,20 @@ func killing() unsafe {
     let _ = close(Fd(number: fds.write))
 }
 
-/// What the handler of the wake cases does: it counts its runs, and kills the
-/// child it is told to, a call to the process server while the restarted wait
-/// is held there, so the wait has an end to go on to.
+/// What the handler of the wake cases does: it counts its runs, and writes to
+/// the pipe end it is told to the byte the child waited for ends at, so the
+/// wait has an end to go on to. The child ends after the handler has returned:
+/// the image has one core and no tick, and this thread next parks in the wait
+/// it goes on with.
 unsafe static var RUNS: Int = 0
-unsafe static var KILL_ON_RUN: Int = 0
+unsafe static var WRITE_ON_RUN: Int = 0 - 1
+unsafe static var BYTE: [UInt8; 1] = [0x78]
 
 func wake_writer(_handler: UInt, _flags: UInt, mask: UInt64, _info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
     RUNS = RUNS + 1
-    if KILL_ON_RUN > 0 {
-        let _ = kill(KILL_ON_RUN, 9)
+    if WRITE_ON_RUN >= 0 {
+        let _ = write(Fd(number: WRITE_ON_RUN),
+                      CBytes(addr: ((&var BYTE[0]) as UnsafePointer<UInt8>) as UInt, len: 1))
     }
     mask
 }
@@ -270,7 +274,9 @@ func blocker(pipe_read: Int) unsafe -> Int {
 }
 
 /// A wait a signal wakes: a handler without `SA_RESTART` ends it `EINTR`, and
-/// one with it goes on to the child's end, which the handler brought about.
+/// one with it goes on to the child's end, which the handler brought about and
+/// which has not come when the handler returns, so only a wait made again gets
+/// it.
 ///
 /// The handler runs on this thread at the end of the next core call after the
 /// timer fires, so a timer that fires before the wait is made runs it in an
@@ -295,7 +301,7 @@ func waking() unsafe {
     var tries = 0
     while tries < ATTEMPTS {
         RUNS = 0
-        KILL_ON_RUN = 0
+        WRITE_ON_RUN = 0 - 1
         alarm_action(0)
         let set = set_timer(ITIMER_REAL, after(delay))
         if RUNS == 0 {
@@ -319,7 +325,7 @@ func waking() unsafe {
     tries = 0
     while tries < ATTEMPTS {
         RUNS = 0
-        KILL_ON_RUN = pid
+        WRITE_ON_RUN = fds.write
         alarm_action(FLAG_RESTART)
         let set = set_timer(ITIMER_REAL, after(delay))
         if RUNS == 0 {
@@ -329,18 +335,18 @@ func waking() unsafe {
             through = true
             break
         }
-        // The handler killed the child before the wait: reap it, and make
+        // The handler ended the child before the wait: reap it, and make
         // another for a longer delay.
         let _ = ended(pid, 0)
-        KILL_ON_RUN = 0
+        WRITE_ON_RUN = 0 - 1
         pid = blocker(fds.read)
         delay = delay * 2
         tries = tries + 1
     }
     check(again, "a timer is armed again")
-    check(through && finished.pid == pid && finished.status == 9 && ran == 1,
+    check(through && finished.pid == pid && finished.status == exited(1) && ran == 1,
           "a wait a handler ends with SA_RESTART goes on to the child's end")
-    KILL_ON_RUN = 0
+    WRITE_ON_RUN = 0 - 1
     let _ = close(Fd(number: fds.read))
     let _ = close(Fd(number: fds.write))
 }

@@ -14,6 +14,12 @@
  *   sig-restart,     a handler that ends a blocked `read`: with `SA_RESTART`
  *   sig-norestart    the read goes on and gets what the handler wrote, without
  *                    it the read is `EINTR`
+ *   sig-answer-wait, a handler without `SA_RESTART` that does what the call it
+ *   sig-answer-read  ended waits for, a child's end or a pipe's byte, and goes
+ *                    on until the server has answered: the call answers it
+ *   sig-after-wait,  the same with the program doing it after the call: the
+ *   sig-after-read   call is `EINTR` and the next one gets it
+ *   sig-restart-wait a handler with `SA_RESTART` that ends the child waited for
  *   sig-alarm        the interval timer: its value checks, `alarm`, a one-shot
  *                    and an interval, a sleep and a pause that a signal ends
  *   sig-race-disarm, a timeout that expired without the signal thread having
@@ -32,6 +38,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <spawn.h>
@@ -408,6 +415,105 @@ static void restarting(int restart)
 	}
 }
 
+static pid_t kid;
+static volatile sig_atomic_t in_call;
+
+/* End the child and wait until the process server has given its status to the
+ * wait that is held for it: a child that has ended is still there for `kill`
+ * until its status is taken. A handler that runs before the call is made does
+ * nothing, and the arming is made again. */
+static void on_alarm_end(int sig)
+{
+	(void)sig;
+	hits++;
+	if (!in_call)
+		return;
+	kill(kid, SIGKILL);
+	while (kill(kid, 0) == 0)
+		;
+}
+
+/* Write the byte and wait until the pipe's server has given it to the read that
+ * is held for it: the server is done with one request before it takes the
+ * next, which the poll is. */
+static void on_alarm_fill(int sig)
+{
+	struct pollfd p = { pipe_fds[1], POLLOUT, 0 };
+
+	(void)sig;
+	hits++;
+	if (!in_call)
+		return;
+	write(pipe_fds[1], "x", 1);
+	poll(&p, 1, 0);
+}
+
+static void spawn_kid(void)
+{
+	char *av[3] = { self, "sig-idle-child", 0 };
+
+	check(posix_spawn(&kid, self, 0, 0, av, environ) == 0, "a child that never ends is spawned");
+}
+
+/* `waitpid` of the child, ended by the handler, which has ended the child
+ * unless `after`: the program does then. */
+static void answering_wait(int flags, int after)
+{
+	int st = 0, armed, err, h;
+	pid_t n;
+
+	spawn_kid();
+	check(install(SIGALRM, after ? on_signal : on_alarm_end, flags) == 0, "a SIGALRM handler is installed");
+	in_call = 0;
+	armed = arm_for_next_call(5000, 0);
+	in_call = 1;
+	n = waitpid(kid, &st, 0);
+	err = errno;
+	h = hits;
+	in_call = 0;
+	check(armed, "a timer is armed");
+	if (after) {
+		check(n == -1 && err == EINTR && h == 1, "a wait the handler ended is EINTR");
+		kill(kid, SIGKILL);
+		n = waitpid(kid, &st, 0);
+		check(n == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "and the next wait gets the child's status");
+	} else {
+		check(n == kid && h == 1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL,
+		      flags ? "a wait restarted after the handler ended the child gets its status"
+			    : "a wait the handler ended, and answered, gets the child's status");
+	}
+	check(waitpid(kid, &st, 0) == -1 && errno == ECHILD, "which is given once");
+}
+
+/* The same for a read of a pipe. */
+static void answering_read(int after)
+{
+	char c = 0;
+	int armed, err, h;
+	ssize_t n;
+
+	check(pipe(pipe_fds) == 0, "a pipe");
+	check(install(SIGALRM, after ? on_signal : on_alarm_fill, 0) == 0, "a SIGALRM handler is installed");
+	in_call = 0;
+	armed = arm_for_next_call(5000, 0);
+	in_call = 1;
+	n = read(pipe_fds[0], &c, 1);
+	err = errno;
+	h = hits;
+	in_call = 0;
+	check(armed, "a timer is armed");
+	if (after) {
+		check(n == -1 && err == EINTR && h == 1, "a read the handler ended is EINTR");
+		write(pipe_fds[1], "x", 1);
+		n = read(pipe_fds[0], &c, 1);
+		check(n == 1 && c == 'x', "and the next read gets the byte");
+	} else {
+		check(n == 1 && c == 'x' && h == 1, "a read the handler ended, and answered, gets the byte");
+	}
+	fcntl(pipe_fds[0], F_SETFL, O_NONBLOCK);
+	check(read(pipe_fds[0], &c, 1) == -1 && errno == EAGAIN, "which is given once");
+}
+
 static void alarms(void)
 {
 	struct itimerval t, old;
@@ -672,6 +778,9 @@ int signals_main(const char *mode, int argc, char **argv)
 		storm_child(argc > 2 ? atoi(argv[2]) : 0);
 	if (strcmp(mode, "sig-exec-child") == 0)
 		exec_child();
+	if (strcmp(mode, "sig-idle-child") == 0)
+		for (;;)
+			pause();
 	if (strcmp(mode, "sig-abort") == 0)
 		aborting();
 	else if (strcmp(mode, "sig-term") == 0)
@@ -704,6 +813,16 @@ int signals_main(const char *mode, int argc, char **argv)
 			restarting(1);
 		else if (strcmp(mode, "sig-norestart") == 0)
 			restarting(0);
+		else if (strcmp(mode, "sig-answer-wait") == 0)
+			answering_wait(0, 0);
+		else if (strcmp(mode, "sig-answer-read") == 0)
+			answering_read(0);
+		else if (strcmp(mode, "sig-after-wait") == 0)
+			answering_wait(0, 1);
+		else if (strcmp(mode, "sig-after-read") == 0)
+			answering_read(1);
+		else if (strcmp(mode, "sig-restart-wait") == 0)
+			answering_wait(SA_RESTART, 0);
 		else if (strcmp(mode, "sig-alarm") == 0)
 			alarms();
 		else if (strcmp(mode, "sig-race-disarm") == 0)

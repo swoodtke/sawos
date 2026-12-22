@@ -41,7 +41,7 @@ import bootplan.{RESERVED_TAG_FIRST}
 import procproto.{FD_ROOM, TAG_FD, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD,
                   TAG_SIGNALS, SignalMessage, fd_tag}
 import sosposix.core.io.{IoCall, CALL_ABSENT, CALL_OK, CALL_PEER_CLOSED, CALL_FAILED, CALL_PENDING,
-                         CALL_WOKEN, CALL_WOKEN_UNSENT, RESOLVE_NOW, RESOLVE_STASH, RESOLVE_UNSTASH,
+                         CALL_WOKEN, CALL_WOKEN_UNSENT, RESOLVE_OR_DROP, RESOLVE_STASH, RESOLVE_UNSTASH,
                          RESOLVE_WAKEABLE,
                          CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE, NAMESPACE, NO_ADOPT, PIPED, PROC}
 import sosposix.core.poll.{POLL_BODY_BYTES, POLL_REPLY_BYTES, POLL_TIMED_OUT, PollCall, SLOT_ANSWERED, SLOT_CLOSED, SLOT_HELD,
@@ -408,8 +408,8 @@ extension Kept {
     }
 
     /// The answer of the kept claim, copied into the reply of `c`, and the
-    /// claim spent. Without `wait` an answer not yet there is `CALL_PENDING`,
-    /// and the claim stays.
+    /// claim spent. Asked not to wait, an answer not yet there is
+    /// `CALL_PENDING`, and the claim is let go by the op that looked.
     func resolve_claim(&var self, c: UnsafePointer<IoCall>, wait: Int) unsafe -> Int {
         if wait == RESOLVE_STASH {
             // Room first, so a refusal leaves the claim where it is.
@@ -453,26 +453,26 @@ extension Kept {
                 },
             }
         }
-        if wait == RESOLVE_NOW {
-            match self.claim!.ready() {
-                case Ok(arrived) -> if not arrived { return CALL_PENDING },
-                case Err(_) -> {
-                    self.claim = None
-                    return CALL_PEER_CLOSED
-                },
-            }
-        }
         guard let claim = self.claim.take() else {
             return CALL_FAILED
         }
-        match (move claim).resolve() {
+        let answer = if wait == RESOLVE_OR_DROP {
+            (move claim).resolve_or_drop()
+        } else {
+            (move claim).resolve()
+        }
+        match move answer {
             case Ok(delivered) -> {
                 var msg = move delivered
                 c[0].reply = msg.bytes
                 c[0].reply_len = msg.len
                 CALL_OK
             },
-            case Err(status) -> if status == SosStatus.PeerClosed { CALL_PEER_CLOSED } else { CALL_FAILED },
+            case Err(status) -> match status {
+                case PeerClosed -> CALL_PEER_CLOSED,
+                case WouldBlock -> CALL_PENDING,
+                case _ -> CALL_FAILED,
+            },
         }
     }
 

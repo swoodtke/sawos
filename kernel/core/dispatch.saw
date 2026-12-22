@@ -116,6 +116,7 @@ import sosabi.{
     pipe_take_body_offset,
     pipe_take_record_bytes,
     pipe_reply_wait_record_bytes,
+    ResolvePending,
     ReplyWaitLeg,
     process_stats_record_bytes,
     PROCESS_STATS_SYSCALLS_SLOT,
@@ -5977,21 +5978,24 @@ func pipe_take(p: ProcessIndex, b: BodyIndex, slot: PipeIndex, rec_dst: UserAddr
 
 /// The PipeReply's ops: the client's claim (spec §2.1).
 func pipe_reply_op(e: &Entry, raw_op: UInt, obj: &PipeReplyObject, arg0: UInt,
-                   arg1: UInt) -> SyscallResult {
+                   arg1: UInt, arg2: UInt) -> SyscallResult {
     let p = e.process
     guard let op = PipeReplyOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }
-    return pipe_reply_op_decoded(&e, op, &obj, arg0, arg1, p)
+    return pipe_reply_op_decoded(&e, op, &obj, arg0, arg1, arg2, p)
 }
 
 func pipe_reply_op_decoded(e: &Entry, op: PipeReplyOp, obj: &PipeReplyObject, arg0: UInt,
-                           arg1: UInt, p: ProcessIndex) -> SyscallResult {
+                           arg1: UInt, arg2: UInt, p: ProcessIndex) -> SyscallResult {
     match op {
         case Resolve -> {
             if not obj.allows(PipeReplyRight.Resolve) {
                 fault_process(p, FaultReason.AccessDenied)
             }
+            guard let pending = ResolvePending.from(raw: arg2) else {
+                fault_process(p, FaultReason.BadArg)
+            }
             pipe_resolve(&e, p, obj.handle, ExchangeIndex(obj.slot),
-                         UserAddr(word: arg0), arg1)
+                         UserAddr(word: arg0), arg1, pending)
         },
         // The level question spends `Wait`, not `Resolve`. Asking whether the
         // answer has arrived is the same question attaching this claim to a
@@ -6007,13 +6011,14 @@ func pipe_reply_op_decoded(e: &Entry, op: PipeReplyOp, obj: &PipeReplyObject, ar
     }
 }
 
-/// Take the reply, parking until it is there, and consume the claim on every
-/// path (spec §2.1).
+/// Take the reply, and consume the claim on every path (spec §2.1).
 ///
-/// A pending exchange parks the calling thread on the claim's ready level and
-/// finishes, on the wake, whichever of the two remaining arms the level turned
-/// out to be; `WouldBlock` is never returned. Because the op consumes on every
-/// path it can be a `consumes` method upstairs, so a second resolve is a
+/// `pending` says what a pending exchange does. `Park` parks the calling thread
+/// on the claim's ready level and finishes, on the wake, whichever of the two
+/// remaining arms the level turned out to be. `GiveUp` spends the claim where
+/// `Park` would park and answers `WouldBlock`, in this same kernel entry, so no
+/// reply can land between the look and the drop. Because the op consumes on
+/// every path it can be a `consumes` method upstairs, so a second resolve is a
 /// compile error rather than a `BadHandle` fault, and a consumed wrapper whose
 /// kernel entry survived a `WouldBlock` would have been a leaked reference. The
 /// poll is `PipeReplyOp.Ready`.
@@ -6026,9 +6031,10 @@ func pipe_reply_op_decoded(e: &Entry, op: PipeReplyOp, obj: &PipeReplyObject, ar
 ///     length is the value. The consume frees the ring slot when the obligation
 ///     has already gone, the ordinary end of an exchange.
 ///   - Pending (the message is staged or taken and no reply has been written):
-///     the caller parks. `park_resolve` takes its entry on the way down, so the
-///     claim is spent from that moment and the reference it held is the parked
-///     thread's; the wake arm is the fused call's.
+///     the caller parks, or gives up (`pend_resolve`). `park_resolve` takes its
+///     entry on the way down, so the claim is spent from that moment and the
+///     reference it held is the parked thread's; the wake arm is the fused
+///     call's.
 ///   - Abandoned by the server (`Taken` with no obligation left, or `Staged`
 ///     with no outlet left): `PeerClosed`, and the claim is consumed exactly as
 ///     a delivered reply consumes it. Nothing un-closes: the columns only fall.
@@ -6044,7 +6050,8 @@ func pipe_reply_op_decoded(e: &Entry, op: PipeReplyOp, obj: &PipeReplyObject, ar
 /// claim bound under the same word (`park_resolve`). While that park holds it,
 /// another thread's `Resolve` of it is the `BadState` fault.
 func pipe_resolve(e: &Entry, p: ProcessIndex, word: UInt, x: ExchangeIndex,
-                  dst: UserAddr, cap: UInt) unsafe -> SyscallResult {
+                  dst: UserAddr, cap: UInt,
+                  pending: ResolvePending) unsafe -> SyscallResult {
     if cap < (pipe_msg_record_bytes() as UInt) {
         fault_process(p, FaultReason.BadArg)
     }
@@ -6101,14 +6108,14 @@ func pipe_resolve(e: &Entry, p: ProcessIndex, word: UInt, x: ExchangeIndex,
                 consume_entry(p, word, ObjType.PipeReply, x)
                 return op_status(SosStatus.PeerClosed)
             }
-            park_resolve(&e, p, b, word, x, out.held())
+            pend_resolve(&e, p, b, word, x, out.held(), pending)
         },
         case Staged -> {
             if pipes().at(exchange_pipe(x)).outlet_refs == 0 {
                 consume_entry(p, word, ObjType.PipeReply, x)
                 return op_status(SosStatus.PeerClosed)
             }
-            park_resolve(&e, p, b, word, x, out.held())
+            pend_resolve(&e, p, b, word, x, out.held(), pending)
         },
         // The answer already went out through a wait. A `Waiter` delivery is a
         // resolve (the record carried the bytes), so there is nothing here for
@@ -6140,7 +6147,26 @@ func pipe_resolve(e: &Entry, p: ProcessIndex, word: UInt, x: ExchangeIndex,
     }
 }
 
-/// Spend the claim and park on it: the pending arm of `Resolve`.
+/// The pending arm of `Resolve`: park on the claim, or give up on it.
+///
+/// Giving up is a release of the claim that says so: the entry goes the way
+/// every consuming op's does (`consume_entry`), which abandons the exchange,
+/// and a server holding it is told by the level it watches or at its own reply.
+/// The wait word is not read, so a wake already latched stays for the thread's
+/// next wakeable park, and no thread is needed, since nothing parks.
+func pend_resolve(e: &Entry, p: ProcessIndex, b: BodyIndex, word: UInt,
+                  x: ExchangeIndex, dst: HeldSpan,
+                  pending: ResolvePending) -> SyscallResult {
+    match pending {
+        case Park -> park_resolve(&e, p, b, word, x, dst),
+        case GiveUp -> {
+            consume_entry(p, word, ObjType.PipeReply, x)
+            op_status(SosStatus.WouldBlock)
+        },
+    }
+}
+
+/// Spend the claim and park on it: `Resolve`'s park.
 ///
 /// The entry is taken here and its reference is not dropped, which is why no
 /// new wake protocol is needed. `consume_entry` is detach, unbind, unref; this
@@ -6913,7 +6939,7 @@ func dispatch(e: &Entry, handle: UInt, op: UInt,
         case PipeReply -> {
             let obj = PipeReplyObject(handle: PipeReplyHandle(handle),
                                       rights: entry.rights, slot: entry.target)
-            pipe_reply_op(&e, op, &obj, arg0, arg1)
+            pipe_reply_op(&e, op, &obj, arg0, arg1, arg2)
         },
         case PipeRequest -> {
             let obj = PipeRequestObject(handle: PipeRequestHandle(handle),

@@ -1,0 +1,78 @@
+// A `Resolve` told something other than to park or to give up faults the
+// process (spec §2.1, §5.7). The two values are published, so a third is a
+// mistake the caller could have checked:
+//
+//   SOS giveupbad: resolving with 2
+//   SOS: process fault: argument outside its domain
+//
+// The message is staged and nobody has taken it, so a kernel that read the
+// word as either value would park for ever or answer. The typed surface has a
+// method for each value, so only the C altitude can pass a third.
+
+import sos.{System, PIPE_MSG_HANDLES,
+            sos_process_pipe_create, sos_system_process_self,
+            sos_pipe_inlet_post}
+
+extern "C" {
+    func sos_syscall3(handle: UInt, op: UInt, arg0: UInt, arg1: UInt, arg2: UInt,
+                      value_out: UnsafePointer<UInt>) -> UInt
+}
+
+static EXIT_FAILED: UInt = 1
+
+/// Every right the source holds.
+static KEEP_ALL: UInt = 0xFFFF_FFFF
+
+/// `PipeReplyOp.Resolve`, which is kernel-internal.
+static OP_RESOLVE: UInt = 0
+
+/// One past the values `Resolve`'s third argument takes.
+static BAD_PENDING: UInt = 2
+
+/// Room for a reply record on every profile.
+static REC_WORDS: Int = 128
+
+/// A send record's words: body address, length, then the handle words.
+static SEND_WORDS: Int = 2 + PIPE_MSG_HANDLES
+
+unsafe static var REC: [UInt; REC_WORDS] = [0; REC_WORDS]
+
+func word_bytes() -> UInt {
+    sizeof<UInt>() as UInt
+}
+
+/// A claim on a message posted to a connection of the process's own, or 0.
+func make_claim(boot: UInt) unsafe -> UInt {
+    var proc: UInt = 0
+    var ends: [UInt; 2] = [0; 2]
+    var args: [UInt; SEND_WORDS] = [0; SEND_WORDS]
+    var claim: UInt = 0
+    let _ = sos_system_process_self(boot, KEEP_ALL,
+                                    (&var proc) as UnsafePointer<UInt>)
+    let _ = sos_process_pipe_create(proc, (&var ends) as UnsafePointer<UInt>,
+                                    2 * word_bytes())
+    let _ = sos_pipe_inlet_post(ends[0], (&var args) as UnsafePointer<UInt>,
+                                (SEND_WORDS as UInt) * word_bytes(),
+                                (&var claim) as UnsafePointer<UInt>)
+    claim
+}
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+    let claim = make_claim(boot_handle)
+    if claim == 0 {
+        let _ = system.debug_print("SOS giveupbad: no claim\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    print("SOS giveupbad: resolving with {}\n", BAD_PENDING)
+
+    // This does not return: the kernel refuses the word and ends the process.
+    var value: UInt = 0
+    let _ = sos_syscall3(claim, OP_RESOLVE, ((&var REC) as UnsafePointer<UInt>) as UInt,
+                         (REC_WORDS as UInt) * word_bytes(), BAD_PENDING,
+                         (&var value) as UnsafePointer<UInt>)
+    let _ = system.debug_print("SOS giveupbad: a third value was taken\n")
+    let _ = system.shutdown(EXIT_FAILED)
+}

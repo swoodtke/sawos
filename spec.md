@@ -288,9 +288,10 @@ client, read literally).
 **Single use is the ledger and the compiler both.** `Reply` and `Resolve`
 destroy the caller's entry (a wakeable `Resolve` at the end that answers it,
 below), so the kernel's check stands for a raw-altitude caller; above it
-`PipeRequest.reply`, `reply_with`, `reply_wait`, `reply_wait_with` and
-`PipeReply.resolve` are all `consumes` methods whose callers spell `(move …)`,
-so a second use is a compile error before the ledger is ever asked. Both
+`PipeRequest.reply`, `reply_with`, `reply_wait`, `reply_wait_with`,
+`PipeReply.resolve` and `resolve_or_drop` are all `consumes` methods whose
+callers spell `(move …)`, so a second use is a compile error before the ledger
+is ever asked. Both
 one-shots are transferable — the delegation primitive — and the zero-copy
 example runs end to end.
 
@@ -340,6 +341,23 @@ claim is dropped rather than resolved. A wakeable `Resolve` that ends early,
 with `TimedOut` or `Woken`, is not answered: it consumes nothing and leaves the
 claim bound under the same word (below). That is the only end of a `Resolve`
 that does not consume its claim.
+
+**`Resolve` can give up instead of parking.** Its third argument
+(`ResolvePending`) says what a pending exchange does. `Park` (0) parks, as
+above, wait word and all. `GiveUp` (1) never parks and does not read the wait
+word: the claim is spent and an attachment of it detached, the exchange is
+abandoned as a release of the claim abandons it, and the answer is `WouldBlock`,
+which here says that no answer had come and none will. Any other value is the
+`BadArg` fault. Every other state answers alike under both: a reply that is
+there is delivered, with the same refusals, an exchange that can never be
+answered or was answered through a wait is `PeerClosed`, and a claim that a
+wakeable park holds is the `BadState` fault (below). The look and the drop are
+one kernel entry, so a server's `reply()` comes before it, answers `Ok` and is
+delivered, or comes after it and answers `Err(PeerClosed)`. A caller that must
+stop waiting without losing an answer already sent ends its wait this way:
+`Ready` and then a release are two entries, and a reply that lands between them
+is told `Ok` and lost. The typed spelling is `PipeReply.resolve_or_drop`, a
+`consumes` method as `resolve` is.
 
 **`send(msg)` is one kernel call.** `PipeInletOp.Call` is post, park and
 resolve behind one trap — the composition run without returning to userspace,
@@ -4407,7 +4425,7 @@ the plain record alone:
   `BadArg` before anything is copied or staged, as a record gone by then is
   owed `BadBuffer` (§2.2), and the process ends at the next switch point.
 - **`Resolve` parks rather than answering `WouldBlock`**: a pending exchange is
-  not a status it returns.
+  not a status it returns, unless its caller asked it to give up on one (§2.1).
 
 ### 5.8 One-way send
 

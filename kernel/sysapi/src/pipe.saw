@@ -82,7 +82,7 @@ import sosabi.{SosStatus, CALL_NOT_STAGED, PipeInletHandle, PipeInletOp, PipeOut
 import sos.floor.{ALL_RIGHTS, call_value, checked, polled_ok,
                   sos_handle_release, sos_pipe_inlet_call, sos_pipe_inlet_post,
                   sos_pipe_outlet_take, sos_pipe_reply_ready,
-                  sos_pipe_reply_resolve,
+                  sos_pipe_reply_resolve, sos_pipe_reply_resolve_or_drop,
                   sos_pipe_request_reply, sos_pipe_request_reply_wait,
                   sos_pipe_request_read_area, sos_pipe_request_write_area,
                   sos_waiter_wait, handle_rights}
@@ -1774,6 +1774,25 @@ extension PipeReply {
         resolve_wakeably(&var self.handle)
     }
 
+    /// Take the reply if it is there, and let the claim go if it is not.
+    /// Requires `PipeReplyRight.Resolve`.
+    ///
+    /// It never parks. `Err(SosStatus.WouldBlock)` says no answer had come and
+    /// none will: the claim is spent and the server is told, as when a claim is
+    /// dropped. Do not ask again, as another op's `WouldBlock` invites. Every
+    /// other answer is `resolve`'s, a reply whose handles find no room among
+    /// them.
+    ///
+    /// This is how a caller stops waiting without losing an answer already
+    /// sent. The look and the drop are one kernel entry, so a server whose
+    /// `reply` answered `Ok` has its reply delivered here, and one that replies
+    /// later is told `PeerClosed` and can put back what it took. Asking
+    /// `ready` and then dropping the claim leaves a gap in which a reply is
+    /// sent, answered `Ok` and lost.
+    public func resolve_or_drop(&var self) consumes -> Result<PipeMsg, SosStatus> {
+        resolve_or_let_go(self.handle)
+    }
+
     /// Mint a sibling of this claim, narrowed by a keep mask: the universal
     /// `MINT_OP`, on `PipeInlet.mint`'s exact terms, except that here it cannot
     /// succeed.
@@ -1858,6 +1877,25 @@ func resolve_wakeably(handle: &var PipeReplyHandle) unsafe -> Result<PipeMsg, So
         return SosStatus.Woken
     }
     handle = PipeReplyHandle(NO_HANDLE)
+    try checked(raw)
+    return msg_of(&rec.meta, &rec.handles, &rec.areas, rec.sender, &rec.bytes)
+}
+
+/// The `unsafe` half of `PipeReply.resolve_or_drop`. The claim is spent on
+/// every path, so there is no word to hand back.
+func resolve_or_let_go(handle: PipeReplyHandle) unsafe -> Result<PipeMsg, SosStatus> {
+    var rec = PipeMsgRecord(meta: PipeMsgMeta(len: 0,
+                                              kinds: [0; PIPE_MSG_HANDLES],
+                                              areas: [0; PIPE_MSG_AREAS]),
+                            handles: [NO_HANDLE; PIPE_MSG_HANDLES],
+                            areas: [0; PIPE_MSG_AREAS],
+                            sender: 0,
+                            bytes: [0; PIPE_BODY_BYTES])
+    var value: UInt = 0
+    let raw = sos_pipe_reply_resolve_or_drop(handle,
+                                             (&var rec) as UnsafePointer<UInt>,
+                                             pipe_msg_record_bytes() as UInt,
+                                             (&var value) as UnsafePointer<UInt>)
     try checked(raw)
     return msg_of(&rec.meta, &rec.handles, &rec.areas, rec.sender, &rec.bytes)
 }

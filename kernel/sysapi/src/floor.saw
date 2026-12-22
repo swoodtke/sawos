@@ -18,7 +18,7 @@ import sosabi.{pipe_area_count, SosStatus, SystemOp, ProcessOp, ThreadOp, Priori
                WaiterOp,
                InterruptOp, ClockOp, TimerOp, MemoryOp, PoolOp, IoMemoryOp,
                MappingOp,
-               PipeInletOp, PipeOutletOp, PipeReplyOp, PipeRequestOp,
+               PipeInletOp, PipeOutletOp, PipeReplyOp, PipeRequestOp, ResolvePending,
                RELEASE_OP, MINT_OP, INFO_OP, PANIC_OP, THREAD_ID_OP,
                LOCK_WAIT_OP, LOCK_HAND_OFF_OP, WAIT_WORD_OP, THREAD_WAKE_OP,
                PARK_OP, SECTION_WORD_OP, CORE_OP, NO_HANDLE, HandleInfo,
@@ -1571,9 +1571,10 @@ public func sos_pipe_outlet_take(handle: UInt, rec: UnsafePointer<UInt>,
 /// It parks and never answers `WouldBlock`. A pending exchange blocks the
 /// calling thread on the claim's ready level and resumes with one of the two
 /// answers below; the non-blocking question is `sos_pipe_reply_ready` beside
-/// it. A claim attached to a Waiter is a third door that uses neither: the
-/// reply arrives in the wait record, so a claim whose answer was delivered that
-/// way answers `PeerClosed` here.
+/// it, and `sos_pipe_reply_resolve_or_drop` gives up instead of parking. A
+/// claim attached to a Waiter is a third door that uses neither: the reply
+/// arrives in the wait record, so a claim whose answer was delivered that way
+/// answers `PeerClosed` here.
 ///
 /// `rec` receives a delivered-message record (`PipeMsgRecord`), and `cap` is
 /// its size in bytes, which must be at least `pipe_msg_record_bytes()`: a
@@ -1605,8 +1606,30 @@ public func sos_pipe_outlet_take(handle: UInt, rec: UnsafePointer<UInt>,
 public func sos_pipe_reply_resolve(handle: UInt, rec: UnsafePointer<UInt>,
                                    cap: UInt,
                                    value_out: UnsafePointer<UInt>) unsafe -> UInt {
-    sos_syscall3(handle, PipeReplyOp.Resolve as UInt, rec as UInt, cap, 0,
-                 value_out)
+    sos_syscall3(handle, PipeReplyOp.Resolve as UInt, rec as UInt, cap,
+                 ResolvePending.Park as UInt, value_out)
+}
+
+/// Resolve, giving up where `sos_pipe_reply_resolve` would park: take the reply
+/// if it is there, and let the claim go if it is not. Requires
+/// `PipeReplyRight.Resolve`, and takes the same arguments.
+///
+/// It never parks and does not read the wait word. An exchange still pending is
+/// abandoned, as a release of the claim abandons it, and answers
+/// `SosStatus.WouldBlock`: no answer had come and none will. Every other answer
+/// is `sos_pipe_reply_resolve`'s. The claim is consumed on every path, and an
+/// attached one is detached.
+///
+/// The look and the drop are one kernel entry, so a server's reply either is
+/// delivered here, having answered its server `Ok`, or comes later and answers
+/// it `SosStatus.PeerClosed`. `sos_pipe_reply_ready` and then a release are
+/// two, and a reply that lands between them is lost.
+@export("sos_pipe_reply_resolve_or_drop")
+public func sos_pipe_reply_resolve_or_drop(handle: UInt, rec: UnsafePointer<UInt>,
+                                           cap: UInt,
+                                           value_out: UnsafePointer<UInt>) unsafe -> UInt {
+    sos_syscall3(handle, PipeReplyOp.Resolve as UInt, rec as UInt, cap,
+                 ResolvePending.GiveUp as UInt, value_out)
 }
 
 /// Ready: has the answer arrived? Requires `PipeReplyRight.Wait` (the level

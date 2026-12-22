@@ -714,6 +714,8 @@ DEADLINE_PARK_PKG = os.path.join(TESTS_DIR, "deadline-park")
 THREAD_WAKE_PKG = os.path.join(TESTS_DIR, "thread-wake")
 CALL_WAKEABLE_PKG = os.path.join(TESTS_DIR, "call-wakeable")
 CALL_WAKEABLE_ROOT_PKG = os.path.join(TESTS_DIR, "call-wakeable-root")
+PIPE_GIVE_UP_PKG = os.path.join(TESTS_DIR, "pipe-give-up")
+PIPE_GIVE_UP_BAD_PKG = os.path.join(TESTS_DIR, "pipe-give-up-bad")
 PARK_RECORD_PKG = os.path.join(TESTS_DIR, "park-record")
 DEADLINE_TIMER_PKG = os.path.join(TESTS_DIR, "deadline-timer")
 DEADLINE_CALL_PKG = os.path.join(TESTS_DIR, "deadline-call")
@@ -5110,6 +5112,61 @@ POSIX_SIGNALS_OUT = [
     'SOS posixrun: fd1: signals: the signal pending at the exec ran at the unblock\n',
     'SOS posixrun: fd1: signals: every check held\n',
     'SOS posixrun: fd1: posixrun: /bin/procs sig-exec status 14080\n',
+]
+
+# The arm of `pend_resolve` that gives up on a pending exchange, which the
+# `pipe_give_up` mutants change.
+GIVE_UP_ARM = (
+    "        case GiveUp -> {\n"
+    "            consume_entry(p, word, ObjType.PipeReply, x)\n"
+    "            op_status(SosStatus.WouldBlock)\n"
+    "        },\n")
+
+# The backend's end of a call a handler cut short, and one that lets the claim
+# go without asking for its answer.
+DROP_UNASKED = (
+    "    let status = port().resolve(call_at(), RESOLVE_OR_DROP)\n",
+    "    port().drop_claim()\n    let status = CALL_PENDING\n")
+
+# The lines `posix_signal_answers` prints.
+POSIX_SIGNAL_ANSWERS_OUT = [
+    'SOS posixrun: fd1: signals: a child that never ends is spawned\n',
+    'SOS posixrun: fd1: signals: a SIGALRM handler is installed\n',
+    'SOS posixrun: fd1: signals: a timer is armed\n',
+    "SOS posixrun: fd1: signals: a wait the handler ended, and answered, gets the child's status\n",
+    'SOS posixrun: fd1: signals: which is given once\n',
+    'SOS posixrun: fd1: signals: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs sig-answer-wait status 14080\n',
+    'SOS posixrun: fd1: signals: a pipe\n',
+    'SOS posixrun: fd1: signals: a SIGALRM handler is installed\n',
+    'SOS posixrun: fd1: signals: a timer is armed\n',
+    'SOS posixrun: fd1: signals: a read the handler ended, and answered, gets the byte\n',
+    'SOS posixrun: fd1: signals: which is given once\n',
+    'SOS posixrun: fd1: signals: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs sig-answer-read status 14080\n',
+    'SOS posixrun: fd1: signals: a child that never ends is spawned\n',
+    'SOS posixrun: fd1: signals: a SIGALRM handler is installed\n',
+    'SOS posixrun: fd1: signals: a timer is armed\n',
+    'SOS posixrun: fd1: signals: a wait the handler ended is EINTR\n',
+    "SOS posixrun: fd1: signals: and the next wait gets the child's status\n",
+    'SOS posixrun: fd1: signals: which is given once\n',
+    'SOS posixrun: fd1: signals: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs sig-after-wait status 14080\n',
+    'SOS posixrun: fd1: signals: a pipe\n',
+    'SOS posixrun: fd1: signals: a SIGALRM handler is installed\n',
+    'SOS posixrun: fd1: signals: a timer is armed\n',
+    'SOS posixrun: fd1: signals: a read the handler ended is EINTR\n',
+    'SOS posixrun: fd1: signals: and the next read gets the byte\n',
+    'SOS posixrun: fd1: signals: which is given once\n',
+    'SOS posixrun: fd1: signals: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs sig-after-read status 14080\n',
+    'SOS posixrun: fd1: signals: a child that never ends is spawned\n',
+    'SOS posixrun: fd1: signals: a SIGALRM handler is installed\n',
+    'SOS posixrun: fd1: signals: a timer is armed\n',
+    'SOS posixrun: fd1: signals: a wait restarted after the handler ended the child gets its status\n',
+    'SOS posixrun: fd1: signals: which is given once\n',
+    'SOS posixrun: fd1: signals: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs sig-restart-wait status 14080\n',
 ]
 
 # The lines `posix_signal_storm` prints.
@@ -10711,6 +10768,52 @@ TEST_CASES = [
         ],
         "expect_clean_exit": True,
     },
+    # `PipeReply.resolve_or_drop` in every state an exchange can be in
+    # (`tests/pipe-give-up`): the answer if it is there, else the claim let go
+    # in the same kernel entry, which the server's reply is told.
+    {
+        "name": "pipe_give_up",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": PIPE_GIVE_UP_PKG,
+        "expect_out": [
+            "{banner}",
+            "SOS giveup: staged: nothing yet",
+            "SOS giveup: staged: the reply was told: closed",
+            "SOS giveup: taken: nothing yet",
+            "SOS giveup: taken: the reply was told: closed",
+            "SOS giveup: replied: the reply landed",
+            "SOS giveup: replied: answered 13",
+            "SOS giveup: handles: answered 14, an inlet with it: true",
+            "SOS giveup: no room: no room",
+            "SOS giveup: no room: rows free after: 1",
+            "SOS giveup: no room: the inlet: closed",
+            "SOS giveup: dropped: closed",
+            "SOS giveup: delivered: the reply landed",
+            "SOS giveup: delivered: closed",
+            "SOS giveup: attached: nothing yet",
+            "SOS giveup: attached: the reply was told: closed",
+            "SOS giveup: attached: the key is free",
+            "SOS giveup: woken: nothing yet",
+            "SOS giveup: woken: the wake was kept: true",
+            "SOS giveup: woken: the reply was told: closed",
+            "SOS giveup: done",
+        ],
+        "expect_clean_exit": True,
+    },
+    {
+        # `Resolve`'s third argument past its two values, which are published:
+        # the caller's mistake. `tests/pipe-give-up-bad` says how it is passed.
+        "name": "pipe_give_up_bad",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": PIPE_GIVE_UP_BAD_PKG,
+        "expect_out": ["{banner}",
+                       "SOS giveupbad: resolving with 2",
+                       "SOS: process fault: argument outside its domain "
+                       "process={zero}",
+                       "SOS: process teardown handles="],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_PROCESS_FAULT,
+    },
     # The task executor (spec §10.1): `sos.exec`'s seams under std's
     # cooperative executor, in programs written with `main`. Every image arms
     # no tick, so every switch is one a thread makes, and each order is made
@@ -11112,10 +11215,10 @@ TEST_CASES = [
     {
         # A claim a wakeable park holds is the parked thread's: attaching it
         # (under a used key, so the claim's `BadState` comes before the key's
-        # `DuplicateKey`), giving it to a Waiter, carrying it and resolving
-        # it from another thread are each `BadState` (status 131077), and an
-        # early end after another thread released it leaves a word that is
-        # `BadHandle` (131073). The `call` rounds make the first four on the
+        # `DuplicateKey`), giving it to a Waiter, carrying it, resolving it and
+        # letting it go from another thread are each `BadState` (status 131077),
+        # and an early end after another thread released it leaves a word that
+        # is `BadHandle` (131073). The `call` rounds make the first four on the
         # claim a wakeable `Call` parks on. `tests/deadline-claims-child` says
         # how each is made.
         "name": "deadline_claim_refusals",
@@ -11136,6 +11239,9 @@ TEST_CASES = [
             "SOS deadlineclaim: resolve: the main thread resolves it",
             "SOS: process fault: object in the wrong state process={one}",
             "SOS deadlineclaims: resolve ended status=131077",
+            "SOS deadlineclaim: give up: the main thread lets it go",
+            "SOS: process fault: object in the wrong state process={one}",
+            "SOS deadlineclaims: give up ended status=131077",
             "SOS deadlineclaim: released: release Ok, wake A Ok",
             "SOS deadlineclaim: A's resolve: Woken",
             "SOS deadlineclaim: A resolves the word again",
@@ -26398,6 +26504,20 @@ TEST_CASES = [
         "expect_absent": ["FAILED"],
         "expect_clean_exit": True,
     },
+    # A `waitpid` and a pipe's `read` that a handler without `SA_RESTART` ends
+    # once the server has answered them: the answer is the call's. Beside them,
+    # the same with the program acting after the `EINTR`, and a wait that is
+    # restarted. The handler goes on until the server has answered, so the order
+    # is made and not timed.
+    {
+        "name": "posix_signal_answers",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_signal_answers_arm64.toml"},
+        "expect_out": ["{banner}", *POSIX_SIGNAL_ANSWERS_OUT],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    },
     # Signals posted by another process against a loop that blocks, unblocks
     # and installs handlers: the last of them is handled, and no handler runs
     # while its signal is blocked.
@@ -27860,6 +27980,65 @@ def _ns_mutants(cases):
              mutate=[("package", "kernel/sysapi", "src/pipe.saw",
                       "        if armed && is_claim_refusal(raw) && value == CALL_NOT_STAGED {\n            count_send_fallback()\n            plain = true\n            continue\n        }\n        handles.handed_over()\n        try checked(raw)\n        return Called.Answered(msg_of(&reply.meta, &reply.handles, &reply.areas,\n                                      reply.sender, &reply.bytes))",
                       "        handles.handed_over()\n        try checked(raw)\n        return Called.Answered(msg_of(&reply.meta, &reply.handles, &reply.areas,\n                                      reply.sender, &reply.bytes))")]),
+        # `Resolve` giving up, a rule each: a pending exchange never parks, the
+        # claim is spent, an attachment of it is detached, a reply that is
+        # there is delivered, an exchange nobody can answer is closed, the wait
+        # word is not read, and a third value is refused.
+        dict(by["pipe_give_up"], name="pipe_give_up_mutant_parks",
+             expect_red=True,
+             red_by=["SOS giveup: staged: nothing yet"],
+             mutate=[("dispatch.saw", GIVE_UP_ARM,
+                      "        case GiveUp -> park_resolve(&e, p, b, word, x, dst),\n")]),
+        dict(by["pipe_give_up"], name="pipe_give_up_mutant_kept",
+             expect_red=True,
+             red_by=["SOS giveup: staged: the reply was told: closed"],
+             mutate=[("dispatch.saw", GIVE_UP_ARM,
+                      "        case GiveUp -> op_status(SosStatus.WouldBlock),\n")]),
+        dict(by["pipe_give_up"], name="pipe_give_up_mutant_attached",
+             expect_red=True,
+             red_by=["SOS giveup: attached: the reply was told: closed"],
+             mutate=[("dispatch.saw", GIVE_UP_ARM,
+                      GIVE_UP_ARM.replace(
+                          "consume_entry(p, word, ObjType.PipeReply, x)",
+                          "unbind_handle(p, handle_word_index(word))\n"
+                          "            unref_object(ObjType.PipeReply, x)"))]),
+        dict(by["pipe_give_up"], name="pipe_give_up_mutant_unasked",
+             expect_red=True,
+             red_by=["SOS giveup: replied: answered 13"],
+             mutate=[("dispatch.saw",
+                      "    let (state, len, request_refs) = borrow var ex = exchanges().at(x) {\n",
+                      "    match pending {\n        case Park -> {},\n"
+                      "        case GiveUp -> {\n"
+                      "            consume_entry(p, word, ObjType.PipeReply, x)\n"
+                      "            return op_status(SosStatus.WouldBlock)\n"
+                      "        },\n    }\n"
+                      "    let (state, len, request_refs) = borrow var ex = exchanges().at(x) {\n")]),
+        dict(by["pipe_give_up"], name="pipe_give_up_mutant_dropped",
+             expect_red=True,
+             red_by=["SOS giveup: dropped: closed"],
+             mutate=[("dispatch.saw",
+                      "            if request_refs == 0 {\n"
+                      "                consume_entry(p, word, ObjType.PipeReply, x)\n",
+                      "            if false {\n"
+                      "                consume_entry(p, word, ObjType.PipeReply, x)\n")]),
+        dict(by["pipe_give_up"], name="pipe_give_up_mutant_word",
+             expect_red=True,
+             red_by=["SOS giveup: woken: nothing yet"],
+             mutate=[("dispatch.saw", GIVE_UP_ARM,
+                      GIVE_UP_ARM.replace(
+                          "            consume_entry(",
+                          "            let _ = try park_plan(p, b, e.thread, false) catch {\n"
+                          "                return op_status_value(error, word)\n"
+                          "            }\n"
+                          "            consume_entry("))]),
+        dict(by["pipe_give_up_bad"], name="pipe_give_up_bad_mutant_taken",
+             expect_red=True,
+             red_by=["SOS: process fault: argument outside its domain"],
+             mutate=[("dispatch.saw",
+                      "            guard let pending = ResolvePending.from(raw: arg2) else {\n"
+                      "                fault_process(p, FaultReason.BadArg)\n"
+                      "            }\n",
+                      "            let pending = ResolvePending.from(raw: arg2) ?? ResolvePending.GiveUp\n")]),
         dict(by["ring_short"], name="ring_short_mutant_map_only",
              expect_red=True,
              red_by=["SOS ringshort: unwritable ring: refused: the rights "
@@ -28442,6 +28621,8 @@ def _posix_start_mutants(cases):
     - `posix_spawn_wait_mutant_status`: a wait that answers a status word of 0.
     - `posix_core_procs_mutant_woken`: a wake whose handler is restartable that
       ends the call all the same, `EINTR`.
+    - `posix_signal_answers_mutant_wait` and `_read`: a call a handler ended that
+      lets its claim go without asking for the answer.
     - `posix_signals_mutant_restart`: `SA_RESTART` not carried to the core.
     - `posix_signals_mutant_sender`: a handler's frame that holds no sender.
     - `posix_signals_mutant_uc_in` and `_uc_out`: a handler's ucontext that holds
@@ -28650,13 +28831,12 @@ def _posix_start_mutants(cases):
              red_by=["missing expected output 'SOS posixrun: fd1: corefiles: a resolve with no claim kept is a failed call\\n'"],
              mutate=[("package", "posix/port", "src/lib.saw",
                       '        if self.claim == None {\n            return CALL_FAILED\n        }\n        if wait == RESOLVE_WAKEABLE {',
-                      '        if wait == RESOLVE_WAKEABLE {')]),
+                      '        if self.claim == None {\n            return CALL_OK\n        }\n        if wait == RESOLVE_WAKEABLE {')]),
         dict(by["posix_core_files"], name="posix_core_files_mutant_resolve_pending",
              expect_red=True,
              red_by=["missing expected output 'SOS posixrun: fd1: corefiles: its answer is pending while the transfer is open\\n'"],
              mutate=[("package", "posix/port", "src/lib.saw",
-                      'case Ok(arrived) -> if not arrived { return CALL_PENDING },',
-                      'case Ok(_) -> {},')]),
+                      '                case WouldBlock -> CALL_PENDING,\n', '')]),
         dict(by["posix_core_files"], name="posix_core_files_mutant_conn_range",
              expect_red=True,
              red_by=["missing expected output 'SOS posixrun: fd1: corefiles: a call on a connection below the table is refused\\n'"],
@@ -28902,6 +29082,19 @@ def _posix_start_mutants(cases):
              expect_red=True,
              red_by=["missing expected output \"SOS posixrun: fd1: signals: the interval timer's time left and interval were carried\\n\""],
              mutate=[('package', 'posix/rt', 'src/core/timers.saw', '    (left, INTERVAL_NS)', '    (0, 0)')]),
+        # A call a handler ended lets its claim go and asks nothing: the wait's
+        # child and the read's byte are gone. The read's row is judged by the
+        # read's line alone, since the wait's comes first.
+        dict(by['posix_signal_answers'], name='posix_signal_answers_mutant_wait',
+             expect_red=True,
+             red_by=["a wait the handler ended, and answered, gets the child's status"],
+             mutate=[('package', 'posix/rt', 'src/core/io.saw', *DROP_UNASKED)]),
+        dict(by['posix_signal_answers'], name='posix_signal_answers_mutant_read',
+             expect_red=True,
+             expect_out=["{banner}", 'SOS posixrun: fd1: signals: a read the handler ended, and answered, gets the byte\n'],
+             expect_absent=[],
+             red_by=['a read the handler ended, and answered, gets the byte'],
+             mutate=[('package', 'posix/rt', 'src/core/io.saw', *DROP_UNASKED)]),
         dict(by['posix_signal_storm'], name='posix_signal_storm_mutant_sweep',
              expect_red=True,
              red_by=["missing expected output 'SOS posixrun: fd1: signals: no handler ran while its signal was blocked\\n'"],
@@ -35119,15 +35312,33 @@ HOSTED_MUTANTS = [
          new='        // A process that was never given a directory is at the root.\n',
          test='files',
          why='getcwd at the root writes past a buffer of one byte'),
-    dict(name='posix-transfer-pending-nodrop', package=os.path.join(POSIX_DIR, "rt"),
+    dict(name='posix-transfer-drop-unasked', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/io.saw',
-         old='        if status == CALL_PENDING {\n            port().drop_claim()\n            return error\n        }',
-         new='        if status == CALL_PENDING {\n            return error\n        }',
+         old='        let status = port().resolve(begin_call_at(), RESOLVE_OR_DROP)\n',
+         new='        port().drop_claim()\n        let status = CALL_PENDING\n',
          test='files',
-         why='a transfer that failed with its Begin pending keeps its claim'),
+         why='a transfer that failed lets its claim go without its answer'),
+    dict(name='posix-woken-unasked', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old=DROP_UNASKED[0],
+         new=DROP_UNASKED[1],
+         test='woken',
+         why='a call a handler ended loses the answer already there'),
+    dict(name='posix-woken-server-gone', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='    if status == CALL_PENDING {\n        return why\n    }\n    return status\n',
+         new='    if status != CALL_OK {\n        return why\n    }\n    return status\n',
+         test='woken',
+         why='a call whose server went is answered as one cut short'),
+    dict(name='posix-stash-unasked', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='            return stop_waiting(Errno.ENOMEM)\n',
+         new='            port().drop_claim()\n            CALL.wakeable = false\n            return Errno.ENOMEM\n',
+         test='woken',
+         why='a call with no room to put its claim aside loses the answer already there'),
     dict(name='posix-transfer-pending-branch', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/io.saw',
-         old='        if status == CALL_PENDING {\n            port().drop_claim()\n            return error\n        }\n',
+         old='        if status == CALL_PENDING {\n            return error\n        }\n',
          new='',
          test='files',
          why="a transfer that failed with its Begin pending answers its claim's error"),
@@ -36687,7 +36898,7 @@ HOSTED_MUTANTS = [
          why='the decoder passes clock_nanosleep no flags'),
     dict(name='posix-stash-answer', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/io.saw',
-         old='        if staged && port().resolve(call_at(), RESOLVE_STASH) != CALL_OK {\n            // There is no room to put the claim aside, and the handlers\n            // would take it: the call ends and the claim is let go.\n            port().drop_claim()\n            CALL.wakeable = false\n            return Errno.ENOMEM\n        }\n',
+         old='        if staged && port().resolve(call_at(), RESOLVE_STASH) != CALL_OK {\n            // There is no room to put the claim aside, and the handlers\n            // would take it: the call ends before they run.\n            return stop_waiting(Errno.ENOMEM)\n        }\n',
          new='        if staged {\n            let _ = port().resolve(call_at(), RESOLVE_STASH)\n        }\n',
          test='woken',
          why='a claim with no room to be put aside is taken by the handlers'),
@@ -36729,7 +36940,7 @@ HOSTED_MUTANTS = [
          why='a wake before the request was staged resolves a claim there is none of'),
     dict(name='posix-woken-claim', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/io.saw',
-         old='            if staged {\n                port().drop_claim()\n            }\n',
+         old='            if staged {\n                return stop_waiting(Errno.EINTR)\n            }\n',
          new='',
          test='woken',
          why='a call a handler ended leaves its claim with the server'),

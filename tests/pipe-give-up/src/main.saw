@@ -1,0 +1,270 @@
+// `PipeReply.resolve_or_drop` (spec §2.1): the answer if it is there, and the
+// claim let go if it is not, in one kernel entry. Root is both ends of every
+// exchange, so each state is made by construction and nothing waits:
+//
+//   staged     the message is not taken yet: nothing has come, and the message
+//              is still the server's to take, whose reply is told the client
+//              went
+//   taken      the server holds the request: the same
+//   replied    the reply is there: it is delivered, and its server was told Ok
+//   handles    the reply carries an inlet, which arrives with it
+//   no room    the reply's inlet finds a full table: refused, the claim spent
+//              (its row is free again) and the inlet gone with the reply
+//   dropped    the server let its request go: closed, as `resolve` says
+//   delivered  a wait took the answer: closed
+//   attached   a pending claim a Waiter watches: let go whole, so its key is
+//              free and the server's reply is told the client went
+//   woken      a wake is latched and the wait word armed: the word is not read,
+//              and the wake is still there for the thread's next park
+//
+// A server's reply after each claim let go is what shows the exchange was
+// abandoned: `closed` is a server that knows its client went without the
+// answer, and can keep what it would have given.
+
+import sos.{System, Process, PipeInlet, PipeOutlet, PipeReply, PipeRequest,
+            PipeHandles, PipeMsg, Waiter, AttachMode, SosStatus,
+            PIPE_BODY_BYTES, sos_park, sos_thread_id, sos_thread_wake,
+            sos_wait_word}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+static KEY: UInt = 7
+
+/// A wait word that parks wakeable and names no instant.
+static NEVER: UInt64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The main thread's wait word.
+unsafe static var WORD: UInt64 = 0
+
+/// What the table is filled with: a comfortable upper bound on a process's
+/// rows, since the kernel does not say how many there are.
+static FILL_SLOTS: Int = 32
+
+struct Filler {
+    slots: [PipeInlet?; FILL_SLOTS],
+}
+
+extension Filler: NoCopy {}
+
+extension Filler {
+    static func empty() -> Filler {
+        Filler(slots: [None, None, None, None, None, None, None, None,
+                       None, None, None, None, None, None, None, None,
+                       None, None, None, None, None, None, None, None,
+                       None, None, None, None, None, None, None, None])
+    }
+}
+
+func body_of(n: UInt8) -> [UInt8; PIPE_BODY_BYTES] {
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    body[0] = n
+    body
+}
+
+func name_of(status: SosStatus) -> String {
+    match status {
+        case WouldBlock -> "nothing yet",
+        case PeerClosed -> "closed",
+        case NoResource -> "no room",
+        case QuotaExceeded -> "no room",
+        case Woken -> "woken",
+        case Ok -> "Ok",
+        case _ -> "unexpected",
+    }
+}
+
+/// Post one message whose first byte is `n`.
+func post_one(inlet: &PipeInlet, n: UInt8) -> Result<PipeReply, SosStatus> {
+    let body = body_of(n)
+    inlet.post(body: &body, len: 1)
+}
+
+/// Take the message staged.
+func take_one(outlet: &PipeOutlet) -> Result<PipeRequest, SosStatus> {
+    let got = try outlet.take()
+    let (_, request) = move got
+    return move request
+}
+
+/// Ask for the claim's answer, let it go if there is none, and print which.
+func ask(step: String, claim: PipeReply) {
+    let c = move claim
+    match (move c).resolve_or_drop() {
+        case Ok(msg) -> print("SOS giveup: {}: answered {}\n", step, msg.bytes[0]),
+        case Err(status) -> print("SOS giveup: {}: {}\n", step, name_of(status)),
+    }
+}
+
+/// Reply `n` to `request`, and print what the server is told.
+func answer(step: String, request: PipeRequest, n: UInt8) {
+    let r = move request
+    let body = body_of(n)
+    match (move r).reply(body: &body, len: 1) {
+        case Ok(_) -> print("SOS giveup: {}: the reply landed\n", step),
+        case Err(status) -> print("SOS giveup: {}: the reply was told: {}\n", step, name_of(status)),
+    }
+}
+
+func pending(inlet: &PipeInlet, outlet: &PipeOutlet) -> Result<Void, SosStatus> {
+    let staged = try post_one(&inlet, 1)
+    ask("staged", move staged)
+    let late = try take_one(&outlet)
+    answer("staged", move late, 11)
+
+    let held = try post_one(&inlet, 2)
+    let request = try take_one(&outlet)
+    ask("taken", move held)
+    answer("taken", move request, 12)
+    return
+}
+
+func there(proc: &Process, inlet: &PipeInlet, outlet: &PipeOutlet) -> Result<Void, SosStatus> {
+    let claim = try post_one(&inlet, 3)
+    let request = try take_one(&outlet)
+    answer("replied", move request, 13)
+    ask("replied", move claim)
+
+    let (spare_in, spare_out) = try proc.pipe_create()
+    let second = try post_one(&inlet, 4)
+    let other = try take_one(&outlet)
+    var carrying = PipeHandles.none()
+    carrying.put(0, inlet: move spare_in)
+    let body = body_of(14)
+    try (move other).reply_with(body: &body, len: 1, handles: &var carrying)
+    let got = try (move second).resolve_or_drop()
+    print("SOS giveup: handles: answered {}, an inlet with it: {}\n",
+          got.bytes[0], carried_inlet(move got))
+    let _ = move spare_out
+    return
+}
+
+func carried_inlet(msg: PipeMsg) -> Bool {
+    var m = move msg
+    guard let carried = m.handles[0].take() else { return false }
+    match carried {
+        case Inlet(i) -> {
+            let _ = move i
+            true
+        },
+        case _ -> false,
+    }
+}
+
+func no_room(proc: &Process, inlet: &PipeInlet, outlet: &PipeOutlet) -> Result<Void, SosStatus> {
+    let (spare_in, spare_out) = try proc.pipe_create()
+    let claim = try post_one(&inlet, 5)
+    let request = try take_one(&outlet)
+    var carrying = PipeHandles.none()
+    carrying.put(0, inlet: move spare_in)
+    let body = body_of(15)
+    try (move request).reply_with(body: &body, len: 1, handles: &var carrying)
+
+    var held = Filler.empty()
+    var n = 0
+    while n < FILL_SLOTS {
+        let sibling = try inlet.mint() catch { break }
+        held.slots[n] = move sibling
+        n = n + 1
+    }
+    if n == FILL_SLOTS {
+        // The table is deeper than the filler, so nothing below would be
+        // refused.
+        return SosStatus.NoResource
+    }
+    ask("no room", move claim)
+    // The claim's row is the one row free.
+    var rows = 0
+    while n < FILL_SLOTS {
+        let sibling = try inlet.mint() catch { break }
+        held.slots[n] = move sibling
+        n = n + 1
+        rows = rows + 1
+    }
+    print("SOS giveup: no room: rows free after: {}\n", rows)
+    match spare_out.take() {
+        case Ok(_) -> print("SOS giveup: no room: the inlet lives\n"),
+        case Err(status) -> print("SOS giveup: no room: the inlet: {}\n", name_of(status)),
+    }
+    return
+}
+
+func over(inlet: &PipeInlet, outlet: &PipeOutlet, waiter: &Waiter) -> Result<Void, SosStatus> {
+    let claim = try post_one(&inlet, 6)
+    let request = try take_one(&outlet)
+    let _ = move request
+    ask("dropped", move claim)
+
+    let second = try post_one(&inlet, 7)
+    let other = try take_one(&outlet)
+    try waiter.add(reply: &second, key: KEY, mode: AttachMode.OneShot)
+    answer("delivered", move other, 17)
+    let woke = try waiter.wait()
+    let _ = move woke
+    ask("delivered", move second)
+    return
+}
+
+func attached(inlet: &PipeInlet, outlet: &PipeOutlet, waiter: &Waiter) -> Result<Void, SosStatus> {
+    let claim = try post_one(&inlet, 8)
+    let request = try take_one(&outlet)
+    try waiter.add(reply: &claim, key: KEY, mode: AttachMode.OneShot)
+    ask("attached", move claim)
+    answer("attached", move request, 18)
+
+    // A key still in use is a fault, which ends the process here.
+    let next = try post_one(&inlet, 9)
+    try waiter.add(reply: &next, key: KEY, mode: AttachMode.OneShot)
+    print("SOS giveup: attached: the key is free\n")
+    let _ = move next
+    let _ = try take_one(&outlet)
+    return
+}
+
+func woken(inlet: &PipeInlet, outlet: &PipeOutlet) unsafe -> Result<Void, SosStatus> {
+    let claim = try post_one(&inlet, 10)
+    let request = try take_one(&outlet)
+    let _ = sos_wait_word(((&var WORD) as UnsafePointer<UInt64>) as UInt, 0)
+    let _ = sos_thread_wake(sos_thread_id())
+    WORD = NEVER
+    let answer_now = (move claim).resolve_or_drop()
+    let parked = sos_park()
+    WORD = 0
+    match answer_now {
+        case Ok(_) -> print("SOS giveup: woken: answered\n"),
+        case Err(status) -> print("SOS giveup: woken: {}\n", name_of(status)),
+    }
+    print("SOS giveup: woken: the wake was kept: {}\n",
+          parked == ((SosStatus.Woken as UInt8) as UInt))
+    answer("woken", move request, 20)
+    return
+}
+
+func run(proc: &Process) -> Result<Void, SosStatus> {
+    let (inlet, outlet) = try proc.pipe_create()
+    let waiter = try proc.waiter_create()
+    try pending(&inlet, &outlet)
+    try there(&proc, &inlet, &outlet)
+    try no_room(&proc, &inlet, &outlet)
+    try over(&inlet, &outlet, &waiter)
+    try attached(&inlet, &outlet, &waiter)
+    try woken(&inlet, &outlet)
+    return
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS giveup: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&proc) catch {
+        print("SOS giveup: a step was refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS giveup: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
