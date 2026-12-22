@@ -133,6 +133,73 @@ func hello_claiming() -> Declaration {
          "hello/process.toml")
 }
 
+// A spawner that serves a connection of its own.
+func serving_spawner() -> Declaration {
+    decl(["format = 1", "arena = 0x1000",
+          "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+          "[[boot]]", "name = \"proc\"", "kind = \"serve\"", "protocol = \"procproto\"", "tag = 2"],
+         "beat/process.toml")
+}
+
+// Whether a process whose one record beside `system` is of `kind` is a
+// server.
+func serves(kind: String, more: String) -> Bool {
+    decl(["format = 1", "arena = 0x1000",
+          "[[boot]]", "name = \"system\"", "kind = \"system\"", "tag = 1",
+          "[[boot]]", "name = \"r\"", "kind = \"{kind}\"", "tag = 2", more],
+         "r/process.toml").is_server()
+}
+
+// What a server's end does in an image that names a spawner: the image must
+// say, and the plan marks the server whose end stops the machine as one the
+// image cannot do without.
+func server_ends() {
+    assert(serves("serve", "protocol = \"p\""), "a serve record's")
+    assert(serves("mounts", "count = 1\n[build]\ninputs = [\"mountconfig\"]"), "a host's")
+    assert(serves("mount", "rights = [\"post\"]"), "a mounted server's")
+    assert(not serves("client", "protocol = \"p\""), "a client is none")
+
+    let stops = "on-exit = \"shutdown\""
+    let goes_on = "on-exit = \"report\""
+    var d = decls()
+    d[3] = serving_spawner()
+    // The spawner serves too, and states nothing.
+    expect(bind_refusal_with(spawned(stops, goes_on), &d), "", "every server says")
+    expect(bind_refusal_with(spawned("", stops), &d),
+           "i.toml: line 11, column 1: the process console is a server of an image that names a spawner, and states no `on-exit`: `on-exit = \"shutdown\"` stops the machine when it ends, and `on-exit = \"report\"` lets the image go on without it",
+           "the console leaves it out")
+    expect(bind_refusal_with(spawned(stops, ""), &d),
+           "i.toml: line 20, column 1: the process logger is a server of an image that names a spawner, and states no `on-exit`: `on-exit = \"shutdown\"` stops the machine when it ends, and `on-exit = \"report\"` lets the image go on without it",
+           "the logger leaves it out")
+    // An image that names no spawner may leave it out.
+    expect(bind_refusal(join(&image_lines())), "", "no spawner")
+
+    let text = "{spawned(stops, goes_on)}on-exit = \"shutdown\"\n"
+    let plan = planned_with(text, &d)
+    expect(vital(&plan), "true false false false", "the console, and not the spawner")
+    let module = plan_module(&plan, "boxed").join("\n")
+    assert(module.contains("shutdown: true,\n          vital_server: true)"), "the console's mark")
+    assert(module.contains("shutdown: true,\n          vital_server: false)"), "the spawner's")
+    let plain = planned_with(with_line(11, "package = \"driver\"\n{stops}"), &d)
+    expect(vital(&plain), "false false false false", "no spawner, no mark")
+    let program = planned_with(spawned(stops, stops).replace("package = \"hello\"",
+                                                             "package = \"hello\"\n{stops}"), &d)
+    expect(vital(&program), "true false true false", "a program is no server")
+}
+
+// Each child's mark, in order.
+func vital(plan: &ImagePlan) -> String {
+    var out = Vector<String>()
+    var c = 0
+    while c < plan.children.len() {
+        borrow let child = plan.children[c] {
+            try! out.push("{child.vital_server}")
+        }
+        c = c + 1
+    }
+    out.join(" ")
+}
+
 // What binding the image's text `text` with the processes `d` says; "" when
 // it binds.
 func bind_refusal_with(text: String, d: &Vector<Declaration>) -> String {
@@ -216,7 +283,7 @@ func spawning() -> Declaration {
 func process_create_right() {
     assert(spawning().spawner_right_named() != None, "the spawner names it")
     assert(beat().spawner_right_named() == None, "beat names none")
-    let named = with_line(6, "console = \"console.uart\"\nspawner = \"beat\"")
+    let named = spawned("on-exit = \"shutdown\"", "on-exit = \"shutdown\"")
     var d = decls()
     d[3] = spawning()
     expect(bind_refusal_with(named, &d), "", "the spawner names it")
@@ -287,7 +354,7 @@ func beat_with(rights: String) -> Declaration {
 // `entropy-add` in the spawner's as before.
 func spawner_set() {
     let all = "\"process-self\", \"process-create\", \"mint\", \"slab-donate\", \"tier-get\", \"stats-region-map\", \"interrupt-bind\", \"process-observe\""
-    let named = with_line(6, "console = \"console.uart\"\nspawner = \"beat\"")
+    let named = spawned("on-exit = \"shutdown\"", "on-exit = \"shutdown\"")
     var d = decls()
     d[3] = beat_with(all)
     expect(bind_refusal_with(named, &d), "", "the spawner names the set")
@@ -439,6 +506,16 @@ func image_lines() -> Vector<String> {
 func with_line(n: Int, with: String) -> String {
     var lines = image_lines()
     lines[n - 1] = with
+    join(&lines)
+}
+
+// The image with `beat` its spawner, and the lines `console` and `logger` in
+// its two servers' processes.
+func spawned(console: String, logger: String) -> String {
+    var lines = image_lines()
+    lines[5] = "console = \"console.uart\"\nspawner = \"beat\""
+    lines[10] = "package = \"driver\"\n{console}"
+    lines[18] = "package = \"logger\"\n{logger}"
     join(&lines)
 }
 
@@ -726,5 +803,6 @@ func main() {
     console_right()
     process_create_right()
     spawner_set()
+    server_ends()
     console_plan()
 }

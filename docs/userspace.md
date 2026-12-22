@@ -19,7 +19,10 @@ every process of the image, gives each one the handles its `process.toml`
 declares (and, in an image with a console, gives each of the others a client end
 of it, below), starts them all, and then supervises: it reports a process that
 ends, and stops the machine when one marked `on-exit = "shutdown"` does or when
-none is left. It serves nothing.
+none is left. It serves nothing. Nothing restarts a server, so in an image that
+runs POSIX programs every server is marked, and one that ends while they run
+stops the machine with a status that is not success (`on-exit` in
+`docs/formats.md`).
 
 What a process can do is decided by the handles it holds, and it starts with:
 

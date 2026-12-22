@@ -266,6 +266,9 @@ STOCK_ROOT_PKG = os.path.join(REPO_ROOT, "root")
 # A stock root's child that carves its window until the kernel refuses
 # (`tests/stockkit`).
 STOCK_CARVER_PKG = os.path.join(TESTS_DIR, "stock-carver")
+# A stock root's child that prints its System rights and exits 0
+# (`tests/stockkit`).
+STOCK_MUTE_PKG = os.path.join(TESTS_DIR, "stock-mute")
 # Stock-root children that print one word of a device's window under the
 # name their build input gives (`tests/stockkit`): the riscv32 `virt` board's
 # RTC, and the ESP32-S3's timer group 1.
@@ -7741,6 +7744,18 @@ _NO_KERNEL_LINE_UNDER_CLAIM = (r"(?s)SOS: console handover\n(?:(?!SOS: ).)*"
 # What a stock root's plan gives a child it only starts: its System record.
 _STOCK_START = {"name": "first", "image": 0, "destination": 1, "start": 1,
                 "records": [{"tag": 1, "source": "system"}]}
+
+# A band map with every band at level 3, above root's main thread.
+_ABOVE_ROOT = 0x3333_3333
+
+# One with every band at level 1, below it.
+_BELOW_ROOT = 0x1111_1111
+
+# The first of two children, a server the image cannot do without, which runs
+# above root.
+_VITAL_SERVER = {"name": "server", "image": 0, "destination": 2, "start": 1,
+                 "shutdown": True, "vital-server": True, "bands": _ABOVE_ROOT,
+                 "records": [{"tag": 1, "source": "system"}]}
 
 # `stock_root_heap`'s plan: `_HEAP_CHILDREN` children (`tests/child-bye`)
 # of `_HEAP_RECORDS` records each, over `_HEAP_CONNECTIONS` connections. Each
@@ -19925,6 +19940,48 @@ TEST_CASES = [
                 "root: first ended status=", EXIT_ROOT_STOPPED,
                 children=[CHILD_BYE_PKG], spare_rows=1),
 
+    # A server the image cannot do without (`vital-server`) that exits 0. Its
+    # band map puts it above root's main thread, so it has run and ended by
+    # the time root has started it, before root's first wait.
+    #
+    # Another child runs for ever: the machine fails, and root says why. A
+    # program at `report` has ended by then too, which is not the image's end.
+    _stock_stop("stock_server_ended",
+                {"children": [dict(_VITAL_SERVER, destination=3),
+                              dict(_STOCK_START, name="other", image=1,
+                                   destination=4),
+                              dict(_STOCK_START, name="early", image=2,
+                                   destination=5, bands=_ABOVE_ROOT)]},
+                ["root: server ended status=65536\n"
+                 "root: server ended while the image was running"],
+                children=[STOCK_MUTE_PKG, CHILD_SPIN_PKG, CHILD_BYE_PKG],
+                limits=BOARD_LIMITS),
+    # A code of its own is the status, as of any child that stops the machine.
+    _stock_stop("stock_server_code",
+                {"children": [_VITAL_SERVER,
+                              dict(_STOCK_START, name="other", image=1,
+                                   destination=3)]},
+                "root: server ended status=65541", 5,
+                children=[CHILD_BYE_PKG, CHILD_SPIN_PKG]),
+    # Both ends are there at root's first wait, the program's first
+    # (`tests/child-bye`, 5) and then the server's, and the wait answers the
+    # row attached last, the server's: root reads the server's end first, and
+    # the status is the program's.
+    _stock_stop("stock_server_ended_after",
+                {"children": [dict(_STOCK_START, shutdown=True,
+                                   bands=_ABOVE_ROOT, destination=2),
+                              dict(_VITAL_SERVER, image=1, destination=3)]},
+                ["SOS bye: exiting",
+                 "root: server ended status=65536\n"
+                 "root: first ended status=65541"], 5,
+                children=[CHILD_BYE_PKG, STOCK_MUTE_PKG]),
+    # Nothing is left to run: the server's 0 is the machine's.
+    _stock_stop("stock_server_last",
+                {"children": [dict(_VITAL_SERVER, destination=1)]},
+                "root: server ended status=65536", 0,
+                children=[STOCK_MUTE_PKG],
+                expect_tail="root: server ended status=65536"),
+
     # A plan that names a row the region table does not hold as it says is a
     # skew between the two, and root panics naming it: its fault line carries
     # the message, its teardown line follows, and the machine stops with the
@@ -28624,6 +28681,141 @@ def _stock_inlet_mutants(cases):
 TEST_CASES += _stock_inlet_mutants(TEST_CASES)
 
 
+def _server_end_cases(cases):
+    """A server whose end stops the machine, by each way it ends, and each
+    rule root holds of it taken out of a copy.
+
+    `server_*` are toybox's shell on its image (`toybox_shell`) with one
+    server that ends at a request the typed line makes: tmpfs panics at a
+    `Write`, `piped` at a `MakePipe` and ttyd at a `Read`, and `piped` exits 0
+    at a `MakePipe` (`server_exits_zero`). The console shows root's report of
+    the server's end and after it only the kernel's line about the claim, and
+    the status is 1. Each `_mutant_report` states `report` for that server, so
+    the shell goes on without it, to its own end: an `exit` typed at the next
+    prompt, or ttyd's end of the terminal it reads.
+
+    `server_killed` is `console_stall` with the stalled claimant, a server
+    root's watchdog kills, at `shutdown`.
+
+    The `stock_server_*` mutants are of root: one that takes a server's 0 for
+    the image's orderly end, one that does not ask whether the image has ended
+    already, one that counts a program at `report` as the image's end, one
+    that gives 1 for a server's own code, and one that calls a server's end a
+    failure with nothing left to run; and `server_killed_mutant_code` takes a
+    kill's code for the status.
+    """
+    by = {c["name"]: c for c in cases}
+    root = ("package", "root", "src/main.saw")
+    image = ("package", "tests/images", "toybox_shell_arm64.toml")
+
+    def ends(name, server, package, line, edit, last):
+        case = dict(by["toybox_shell"], name=name,
+                    dialogue=([{"after": "$ ", "type": line}]
+                              if line else []),
+                    expect_out=["{banner}", f"root: {server} ended status="],
+                    expect_groups=[],
+                    expect_regex=[last + r"\nSOS: console returned, "
+                                         r"[^\n]*\n\Z"],
+                    expect_status=EXIT_ROOT_STOPPED,
+                    # As `toybox_script`'s, for a loaded host.
+                    timeout_s=120,
+                    mutate=[edit])
+        stated = f'package = "sawos:drivers/{package}"\non-exit = '
+        return [case,
+                dict(case, name=f"{name}_mutant_report", expect_red=True,
+                     dialogue=([{"after": "$ ", "type": line},
+                                {"after": "$ ", "type": "exit 3\n"}]
+                               if line else []),
+                     red_by=[f"root: {server} ended status=",
+                             "root: procd ended status="],
+                     mutate=[edit, (*image, stated + '"shutdown"',
+                                    stated + '"report"')])]
+
+    def panicked(server):
+        return (rf"root: {server} ended status={STATUS_PANICKED} text=panic at "
+                rf"\w+\.saw:\d+: a chosen request\n"
+                rf"root: {server} teardown [^\n]*")
+
+    def pipes(does):
+        return ("package", "drivers/svc-pipe", "src/main.saw",
+                "case Message(m, r) -> { s.message(&var store, Source.Ns, "
+                "move m, move r) },",
+                f"case Message(_, _) -> {{ {does} }},")
+
+    killed = dict(by["console_stall"], name="server_killed",
+                  arches=["riscv32", "arm64"],
+                  expect_clean_exit=False, expect_status=EXIT_ROOT_STOPPED,
+                  expect_tail=f"root: console ended status={_CONSOLE_STALLED_STATUS}",
+                  mutate=[("package", "tests/images", f"{name}.toml",
+                           'package = "sawos:tests/console-staller"\n',
+                           'package = "sawos:tests/console-staller"\n'
+                           'on-exit = "shutdown"\n')
+                          for name in ("console_stall", "console_stall_arm64")])
+    return [
+        *ends("server_panics_tmpfs", "tmpfs", "svc-tmpfs",
+              "echo hello > /tmp/greeting\n",
+              ("package", "drivers/tmpfs", "src/tree.saw",
+               "               from: &Buf) -> Result<Int, NsErr> {\n",
+               "               from: &Buf) -> Result<Int, NsErr> {\n"
+               '        if len > 0 { panic("a chosen request") }\n'),
+              panicked("tmpfs")),
+        *ends("server_panics_piped", "piped", "svc-pipe", "echo hi | cat\n",
+              pipes('panic("a chosen request")'), panicked("piped")),
+        *ends("server_panics_ttyd", "ttyd", "svc-tty", "",
+              ("package", "drivers/svc-tty", "src/main.saw",
+               "        let d = self.core.descs.items[slot]\n"
+               "        if not d.readable {\n",
+               "        let d = self.core.descs.items[slot]\n"
+               '        if d.readable { panic("a chosen request") }\n'
+               "        if not d.readable {\n"),
+              panicked("ttyd")),
+        *ends("server_exits_zero", "piped", "svc-pipe", "echo hi | cat\n",
+              pipes("return EXIT_OK"),
+              "root: piped ended status=65536\n"
+              "root: piped ended while the image was running"),
+        killed,
+        dict(killed, name="server_killed_mutant_code", arches=["riscv32"],
+             expect_red=True, red_by=["expected exit status 1, got 90"],
+             mutate=killed["mutate"] + [
+                 (*root, "code = if (word >> REASON_SHIFT) == REASON_EXITED {",
+                  "code = if true {")]),
+        dict(by["stock_server_ended"], name="stock_server_ended_mutant_mark",
+             expect_red=True,
+             red_by=["root: server ended while the image was running"],
+             mutate=[(*root, "let zero = c.vital_server && live > 0 &&",
+                      "let zero = false &&")]),
+        # The machine goes on without the server, so the other child here is
+        # one that ends (`tests/child-bye`), to stop it. It runs below root,
+        # after root has read the two ends that were there at its first wait.
+        dict(by["stock_server_ended"], name="stock_server_ended_mutant_report",
+             root_plan={"children": [
+                 dict(c, image=2, bands=_BELOW_ROOT)
+                 if c["name"] == "other" else c
+                 for c in by["stock_server_ended"]["root_plan"]["children"]]},
+             expect_red=True,
+             red_by=["root: server ended while the image was running"],
+             mutate=[(*root, "if c.shutdown && not c.vital_server {",
+                      "if not c.vital_server {")]),
+        dict(by["stock_server_code"], name="stock_server_code_mutant_zero",
+             expect_red=True, red_by=["expected exit status 5, got 1"],
+             mutate=[(*root, " && live > 0 && word == EXITED_ZERO",
+                      " && live > 0")]),
+        dict(by["stock_server_ended_after"],
+             name="stock_server_ended_after_mutant_guard", expect_red=True,
+             red_by=["root: first ended status=65541"],
+             mutate=[(*root, "if not (try image_ended(&plan, &children)) {",
+                      "if true {")]),
+        dict(by["stock_server_last"], name="stock_server_last_mutant_live",
+             expect_red=True,
+             red_by=["the console does not end with"],
+             mutate=[(*root, "let zero = c.vital_server && live > 0 &&",
+                      "let zero = c.vital_server &&")]),
+    ]
+
+
+TEST_CASES += _server_end_cases(TEST_CASES)
+
+
 def _posix_start_mutants(cases):
     """The POSIX start-up cases' checks, each held to a copy of the backend
     with one slip (a `("package", ...)` row of `mutate`), red when the case
@@ -29932,8 +30124,9 @@ def _procd_stops(cases):
         return dict(caps, name=name, mutate=rows + direct,
                     expect_out=["{banner}", stopped + line, "root: procd ended status=65537"],
                     expect_absent=["the bound is reached"],
-                    expect_tail="root: client ended status=65536",
-                    expect_clean_exit=True)
+                    expect_tail="root: procd ended status=65537",
+                    expect_clean_exit=False,
+                    expect_status=EXIT_ROOT_STOPPED)
 
     # The retry as it was, with a bound that counts retries: a table that
     # stays full is waited for `RETRY_MAX` times, and then the line says so.
@@ -30405,8 +30598,9 @@ def _procd_life(cases):
                          "SOS procd: stopped: the post of a signal answered "
                          "this process is at its quota"],
              expect_absent=[],
-             expect_tail="root: client ended status=65537",
+             expect_tail="root: procd ended status=65537",
              expect_clean_exit=False,
+             expect_status=EXIT_ROOT_STOPPED,
              mutate=[edit("let _ = try self.kids[idx].signal!.post(&body.bytes, n) catch {",
                           "let _ = try Result<UInt, SosStatus>.Err(SosStatus.QuotaExceeded) catch {")]),
         dict(by["procd_wait"], name="procd_stop_room",
@@ -30414,6 +30608,9 @@ def _procd_life(cases):
                          "SOS procd: stopped: the Add of a signal pipe's room "
                          "answered this process is at its quota"],
              expect_absent=[],
+             expect_tail="root: procd ended status=65537",
+             expect_clean_exit=False,
+             expect_status=EXIT_ROOT_STOPPED,
              mutate=[("package", "tests/procd-client", "src/main.saw",
                       '    try! argv.push("driver")\n', '    try! argv.push("ring")\n'),
                      edit("try self.waiter.add(inlet: &self.kids[idx].signal!, key: KEY_ROOM + (idx as UInt),\n"
@@ -34957,6 +35154,42 @@ HOSTED_MUTANTS = [
          new='',
          test='console_image',
          why='a declaration naming a spawner\'s right outside the spawner is bound'),
+    dict(name='server-end-unstated', package=SOSIMAGE_DIR,
+         file='src/imagefile.saw',
+         old='    try servers_end_stated(&image, &decls)\n',
+         new='',
+         test='console_image',
+         why='a server of an image with a spawner states no `on-exit` and is taken'),
+    dict(name='server-end-spawner-refused', package=SOSIMAGE_DIR,
+         file='src/imagefile.saw',
+         old='p.on_exit.is_empty() && not p.name.equals(spawner)',
+         new='p.on_exit.is_empty()',
+         test='console_image',
+         why='the spawner is asked for an `on-exit` as another server is'),
+    dict(name='server-mount-no-server', package=SOSIMAGE_DIR,
+         file='src/declaration.saw',
+         old='RecordKind.Mounts) != None ||\n            self.first_record(RecordKind.Mount) != None\n',
+         new='RecordKind.Mounts) != None\n',
+         test='console_image',
+         why='a mounted server is not taken for a server'),
+    dict(name='vital-server-no-spawner', package=SOSIMAGE_DIR,
+         file='src/plan.saw',
+         old='guard let spawner = image.spawner else { return false }\n    d.is_server()',
+         new='let spawner = image.spawner ?? ""\n    d.is_server()',
+         test='console_image',
+         why='a server is marked vital in an image that names no spawner'),
+    dict(name='vital-server-spawner', package=SOSIMAGE_DIR,
+         file='src/plan.saw',
+         old=' && not process.name.equals(spawner)\n}',
+         new='\n}',
+         test='console_image',
+         why="the spawner's orderly end is a failure"),
+    dict(name='vital-server-program', package=SOSIMAGE_DIR,
+         file='src/plan.saw',
+         old='    d.is_server() && process.on_exit.equals("shutdown")',
+         new='    process.on_exit.equals("shutdown")',
+         test='console_image',
+         why='a program that ends the run is marked a server'),
     dict(name='spawner-right-ghost-spawner', package=SOSIMAGE_DIR,
          file='src/imagefile.saw',
          old='        if find_process(&image, target) == None {\n            return refused(image.file, image.spawner_at,',

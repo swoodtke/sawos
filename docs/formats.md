@@ -569,9 +569,22 @@ peripheral's clock. Exactly one of `set`, `clear` and `write` is given.
   range the heap's pool lies in. Default: the image's `heap-ram`, else the
   board's `[ram.default] pool`. The range must take atomics.
 - `on-exit` -- string, optional, `"report"` or `"shutdown"`. Default
-  `"report"`. What the stock root does when the process ends: report it, or
-  stop the machine with the process's exit code. Set `"shutdown"` for a
-  process whose end ends the run.
+  `"report"`. What the stock root does when the process ends. Either way the
+  console says `root: NAME ended status=WORD`. `"report"` does no more, and the
+  machine stops with status 0 once every process has ended. `"shutdown"` stops
+  the machine: with the low byte of the process's exit code (1 if the code is
+  not 0 and that byte is), or with 1 if it faulted or was killed. Set
+  `"shutdown"` for a process whose end ends the run.
+
+  A server is a process whose declaration has a `serve`, `mounts` or `mount`
+  record. In an image that names a `spawner`, every server but the spawner
+  must state `on-exit`; one that leaves it out is refused, so that the image
+  does not go on without a server by oversight. A server there that says
+  `"shutdown"` cannot end the run well: if it exits 0 while other processes
+  run, the console adds `root: NAME ended while the image was running` and the
+  machine's status is 1. If the program or the spawner that ends the run has
+  ended already, the server ended because its clients were gone, and the
+  status is that process's.
 - `ceilings` -- table, optional. Narrows the process's declaration's
   ceilings for the kinds it lists: the effective ceiling is their
   intersection, and an opt-in right is in it only when the declaration asks

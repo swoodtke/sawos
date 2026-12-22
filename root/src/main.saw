@@ -58,6 +58,14 @@
 //! exit code if it exited and 1 if it did not, and with 0 when every child has
 //! ended.
 //!
+//! The end of a server the image cannot do without (`Child.vital_server`) is
+//! never the image's orderly end. One that exits 0 while other children run
+//! stops the machine with status 1, and root says so in a line after its
+//! `ended` one: `root: NAME ended while the image was running`. A server ends
+//! that way too once its clients are gone, so root first asks whether a child
+//! that decides the image's status has ended already (`image_ended`), and if
+//! one has, its end decides, though root read the server's first.
+//!
 //! A plan that gives one connection's server end twice, names a row root's
 //! boot set does not hold, or holds as another kind, or uses a row after
 //! giving it whole, is a skew between the plan and the region table the
@@ -88,8 +96,9 @@ import std.spinlock.{SpinLock}
 
 /// The machine's status when every child has ended.
 static EXIT_OK: UInt = 0
-/// The machine's status when a step fails, or a `shutdown` child ends other
-/// than by exiting.
+/// The machine's status when a step fails, a `shutdown` child ends other than
+/// by exiting, or a server the image cannot do without exits 0 while the
+/// image runs.
 static EXIT_STOPPED: UInt = 1
 
 /// A heap's pool, as the launch convention gives it (spec §12): the runtime
@@ -104,6 +113,8 @@ static HEAP_POOL_KEEP: UInt32 = (PoolRight.Allocate | PoolRight.Map
 static REASON_EXITED: UInt = 1
 static REASON_SHIFT: UInt = 16
 static CODE_MASK: UInt = 0xFFFF
+/// The status word of a process that exited with code 0.
+static EXITED_ZERO: UInt = REASON_EXITED << REASON_SHIFT
 
 // The bookkeeping's elements, held to the words the builder sizes the arena
 // with (`bootplan`).
@@ -697,7 +708,16 @@ func serve(out: &var Out, waiter: &Waiter, watch: &var Watch, plan: &Plan,
             borrow let child = children[index] {
                 borrow let c = plan.children[index] {
                     try report(&var out, &waiter, &var watch, &child, c.name, word)
-                    if c.shutdown && not stopping {
+                    let zero = c.vital_server && live > 0 && word == EXITED_ZERO
+                    if c.shutdown && not stopping && zero {
+                        if not (try image_ended(&plan, &children)) {
+                            stopping = true
+                            code = EXIT_STOPPED
+                            var why = named(c.name)
+                            why.text(" ended while the image was running")
+                            try out.say(&why, &waiter, &var watch)
+                        }
+                    } else if c.shutdown && not stopping {
                         stopping = true
                         code = if (word >> REASON_SHIFT) == REASON_EXITED {
                             word & CODE_MASK
@@ -731,6 +751,27 @@ func serve(out: &var Out, waiter: &Waiter, watch: &var Watch, plan: &Plan,
         }
     }
     return code
+}
+
+/// Whether a child whose end is the image's own has ended: one that stops the
+/// machine and is no server the image needs, a program or the spawner. The
+/// Waiter answers a wait with any ready row, not the one that was ready first,
+/// so a server that ended because this child had may be read before it.
+func image_ended(plan: &Plan, children: &Vector<Process, Exact>) -> Result<Bool, SosStatus> {
+    var i = 0
+    while i < children.len() {
+        borrow let c = plan.children[i] {
+            if c.shutdown && not c.vital_server {
+                borrow let child = children[i] {
+                    if (try child.get_status()) != STATUS_RUNNING {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return false
 }
 
 /// The §8 status word out of a delivery of a child's end: root attaches its
