@@ -77,7 +77,24 @@ static CR: UInt8 = 13
 static TAB: UInt8 = 9
 static DEL: UInt8 = 127
 
+/// The columns from one tab stop to the next.
+static TAB_STOP: Int = 8
+
 func lesser(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
+/// The columns a tab takes from column `column`.
+func tab_width(column: Int) -> Int { TAB_STOP - column % TAB_STOP }
+
+/// The column `b` leaves the cursor in, from `column`. The width of the
+/// screen is not known here, and an escape sequence is counted as the text
+/// it is made of, so a program's own cursor movement is not followed.
+func column_after(column: Int, b: UInt8) -> Int {
+    if b == CR { return 0 }
+    if b == TAB { return column + tab_width(column) }
+    if b == BS { return if column > 0 { column - 1 } else { 0 } }
+    if b < SP || b == DEL { return column }
+    column + 1
+}
 
 /// The terminal. `N` is the size of the input ring and of the line being
 /// edited (a line holds at most `N - 1` typed bytes and its newline), `O` the
@@ -96,6 +113,10 @@ public struct Tty<const N: Int, const O: Int> {
     out: [UInt8; O],
     ohead: Int,
     ocount: Int,
+    /// The column the output leaves the cursor in, and the one it was in when
+    /// the line being edited began: what a tab's width is worked out from.
+    column: Int,
+    line_column: Int,
     sigs: UInt32,
     /// Lines (canonical) and bytes (non-canonical) dropped for want of room,
     /// and echo bytes dropped for the same.
@@ -109,8 +130,8 @@ extension Tty<N, O> {
         static_assert(O > 1, "the output ring holds a translated newline")
         Tty<N, O>(termios: Termios.standard(), ring: [0; N], head: 0, count: 0,
                   lens: [0; LINES_MAX], lhead: 0, lcount: 0, edit: [0; N], elen: 0,
-                  out: [0; O], ohead: 0, ocount: 0, sigs: 0, dropped: 0,
-                  echo_dropped: 0)
+                  out: [0; O], ohead: 0, ocount: 0, column: 0, line_column: 0,
+                  sigs: 0, dropped: 0, echo_dropped: 0)
     }
 
     // The settings.
@@ -190,6 +211,7 @@ extension Tty<N, O> {
             }
             self.complete()
         } else if self.elen < N - 1 {
+            if self.elen == 0 { self.line_column = self.column }
             self.edit[self.elen] = b
             self.elen = self.elen + 1
             self.echo_char(b)
@@ -260,8 +282,18 @@ extension Tty<N, O> {
         }
     }
 
-    /// Erases the echo of `b` from the screen, a column at a time.
+    /// Erases the echo of `b`, the byte just taken off the line, from the
+    /// screen, a column at a time. A tab wrote nothing where it passed, so the
+    /// cursor only goes back over it.
     func rub_out(&var self, b: UInt8) {
+        if b == TAB {
+            var back = tab_width(self.line_end())
+            while back > 0 {
+                self.emit(BS)
+                back = back - 1
+            }
+            return
+        }
         var n = self.echo_width(b)
         while n > 0 {
             self.emit(BS)
@@ -269,6 +301,18 @@ extension Tty<N, O> {
             self.emit(BS)
             n = n - 1
         }
+    }
+
+    /// The column the echo of the line being edited ends in.
+    func line_end(&self) -> Int {
+        var c = self.line_column
+        var i = 0
+        while i < self.elen {
+            let b = self.edit[i]
+            c = c + if b == TAB { tab_width(c) } else { self.echo_width(b) }
+            i = i + 1
+        }
+        c
     }
 
     /// A signal character: echoed, the input flushed unless `NOFLSH`, and the
@@ -344,6 +388,7 @@ extension Tty<N, O> {
         if at >= O { at = at - O }
         self.out[at] = b
         self.ocount = self.ocount + 1
+        self.column = column_after(self.column, b)
     }
 
     /// The bytes the output ring has room for.
