@@ -11,6 +11,14 @@ need), 4.1 and 4.3 (what a client is owed), 4.2 (the namespace connection), 6
 (where limits live), 4.4 (turns), 7 (the kernel), and 8 and 9 (units and
 rulings).
 
+*Revision 2* answers the review of r1: the share rule keeps places back for
+newcomers (4.3), a full mount connection holds a lookup and does not fail it
+(4.2), a refused `Serve` fails the spawn (4.2), K8 is written out to be built
+from (Section 7), and the terminal is a question (Section 9).
+
+The case for the design is Sections 1, 4 and 9. Sections 5 to 8 and the
+appendices are what the units are built from.
+
 ## 1. Summary
 
 **What is wrong.** One client can stall every path lookup, fill a file
@@ -33,32 +41,34 @@ it says:
    `piped`.** `procd` makes both when it makes the process, as it already
    makes the process's connection to `procd`. An `open`, a `read` and a
    `stat` cost no trap more. A spawn costs its parent one trap less and the
-   servers fifteen more.
-2. **One rule shares every table: a client may take a place while it holds
-   fewer than are left.** One greedy process stops at half; a newcomer always
-   finds room. The rule is one comparison and needs no reserve and no second
-   limit.
+   servers thirteen more.
+2. **One rule shares every table: half of it is kept for clients that hold
+   nothing there, and the other half goes to whoever holds fewer than are left
+   of it.** One greedy process stops at a quarter, however many there are every
+   living process can have one place, and the rule is one comparison with no
+   number to choose.
 3. **The limits are rows the image already states** (`pipes`, `attachments`,
    `handles`, a pool's `len`), and each server makes its tables that long at
-   its start. The numbers go up (Section 5): 256 open files in tmpfs instead
-   of 16, 64 pipes instead of 8, 16 MiB of `/tmp` instead of 1.
+   its start. The numbers go up (Section 5): 512 open files in tmpfs instead
+   of 16, 128 pipes instead of 8, 16 MiB of `/tmp` instead of 1.
 4. **The kernel's Waiter delivers what is ready in the order it became so.**
-   Today a wait walks every attachment from the newest, at about 300
+   Today a wait walks every attachment from the newest, at about 150
    instructions each, and delivers the first ready one. A ready list gives
-   every server and every driver turns, for no trap, and makes a wait cost the
-   same with 5 files open and with 500, without which the longer tables would
-   be a way to slow everyone.
+   every server and every driver turns, for no trap, and a wait, an open, a
+   close and a held request then cost nearly the same with 5 files open and with
+   500. Without that the longer tables would be a way to slow everyone. I have
+   built it in scratch, and every case I ran on it passes.
 5. **Zombies are counted apart from processes**, in 16 bytes each, with room
-   for 8192.
+   for 16,384.
 
-**What it costs.** On the arm64 POSIX image, about 5.5 MB more of the kernel's
-memory (2.4 MB of it page tables for more processes) and 20 MB of the 480 MB
+**What it costs.** On the arm64 POSIX image, about 9 MB more of the kernel's
+memory (2.4 MB of it page tables for more processes) and 25 MB of the 480 MB
 that processes have, nearly all of it `/tmp` and pipe buffers. Small boards
-pay a few bytes for each attachment: a declaration's rows stay as they are,
-and a server's own memory there goes down (Section 6).
+pay about 2 KB of kernel memory, a declaration's rows stay as they are, and a
+server's own memory there goes down (Section 6).
 
-**What it asks.** One kernel change and one kernel number (Section 7), five
-units of work and one of cases (Section 8), and six rulings (Section 9).
+**What it asks.** One kernel change and one kernel number (Section 7), six
+units of work and one of cases (Section 8), and seven rulings (Section 9).
 
 ## 2. The findings, checked
 
@@ -132,38 +142,46 @@ for each fd of a `poll`.
 
 ### 4.1 What a server owes a client
 
-Whatever the other clients do:
+Whatever one other client does, and, but for the limits stated below,
+whatever any number of them do:
 
-1. **Its requests are looked at in turn.** Between two looks at one client,
-   every other client with something ready gets one (4.4).
+1. **Its connections get turns.** Between two deliveries from one connection,
+   every other connection with something ready is delivered from once (4.4). A
+   turn is a connection's and not a client's: 4.4 says how long that can be.
 2. **A held request takes room only from its own client**: a slot of that
    client's own connection, and a place of that client's share of the
    server's table.
-3. **It can always take a first thing.** While a table has a free place, a
-   client that holds none gets it (4.3).
+3. **It can always take a first thing.** A living process that holds nothing
+   in a table gets a place in it (4.3).
 4. **A refusal comes before anything has changed** (4.5), and says whether
-   the client or the server is full:
+   the client or the server is full. No request that asked to wait fails
+   because a queue on its way was full (4.2):
 
 | what ran out | a program sees |
 |---|---|
 | the client's share of descriptions or pipes | `EMFILE` |
 | the server's whole table | `ENFILE` |
-| the client's share of held requests | `ENOMEM`. Through the backend only a `poll` of a hundred pipes, while others do the same, can meet it |
+| the client's share of held requests | `ENOMEM`. Through the backend only a `poll` of many pipes, while others hold much of `piped`'s table, can meet it |
 | processes | `EAGAIN` from the spawn, as now |
 | space in `/tmp` | `ENOSPC`, as now |
 
-Three things stay shared, and I propose to leave them so:
+What this does not cover, and I propose to leave so for M6:
 
 - **A description between the processes that inherited it.** They share its
-  ring, so a child can stall its parent's terminal reads. On Linux it could
-  take the parent's input or move its offset just as well. `^C` ends it. A
-  program that ignores `^C` can keep the terminal from its shell for as long
-  as it runs; the kernel rule in 4.2 is what would stop that.
+  ring, so a child can fill it and stall its parent. For a file or a pipe that
+  is a program harming its own parent. For the terminal it takes the prompt
+  away, which is question 7.
 - **A file under a stalled transfer.** Everything on that file waits, a
   `stat` included, as SO:m6-posix §3.3 accepted; what this design restores is
   the rest of that sentence, that every other file and the namespace go on.
 - **Space**: the pool of `/tmp` and the users' memory pool (ruling 13). A
-  process can fill either, as on Linux; `rm` and `kill` still work.
+  process can fill either, as on Linux.
+- **A tree of processes built to take places.** A description counts against
+  the process that opened it. A process can open one, hand it to a child that
+  lives, and end, and the next can do the same, so a table of T places fills
+  after T such spawns. No count of processes can prevent it, since a server
+  cannot see who holds a connection. It ends when the children are killed,
+  which question 7's key can always do.
 
 ### 4.2 A connection for each process
 
@@ -174,9 +192,13 @@ child. It makes two more the same way, and hands the serving ends over:
 - **The child's `Pipe` row** goes from 8 to 4, exactly what `procd` makes for
   it, so no program can use up the connections the servers count on.
 - **`Serve`**, a new op of `nsproto`, carries a `PipeOutlet` and means "serve
-  this connection as you serve the one it came on". `procd` posts one to
-  `namespaced` and one to `piped` and gives the child the two inlets, under
-  the tags it uses now.
+  this connection as you serve the one it came on". `procd` calls
+  `namespaced` and then `piped` with one each, waits for the answer, and gives
+  the child the two inlets, under the tags it uses now.
+- **A `Serve` that is refused fails the spawn** with `EAGAIN`, before the
+  child is started, as any other step of `SpawnGo` does. `procd` may wait for
+  these two because neither ever waits for `procd`, and no client can fill the
+  connection it calls on. Such a wait lasts one round of the server's turns.
 - **Only the shared connection takes `Serve`.** On a process's connection it
   answers `EINVAL`. The shared one stays with `procd` and the image's own
   clients, so a POSIX process cannot make connections.
@@ -194,6 +216,25 @@ faults the next one to attach it (spec §2.2). A client could attach the end
 to its own Waiter first, and the server's attach would end the server. Only
 a sender the server trusts may hand one over, and `procd` is that.
 
+**A full connection between servers holds a lookup; it does not fail it.** All
+lookups under `/tmp` go through `namespaced`'s one connection to tmpfs, whose
+ring has 16 slots. Today `SosPort.forward` answers the client `EAGAIN` when
+that ring is full, which 16 shared slots never brought about and 64
+connections would. Instead:
+
+- `namespaced` keeps the lookup in its held table, watches its claim, and
+  watches the connection's client end for room, which the kernel already
+  reports (spec §2.2, `PipeInlet`);
+- lookups for that mount that come after it join the queue, so none overtakes;
+- when room comes it forwards the oldest and watches again if any are left.
+
+One client has at most its own ring's 16 in the queue, so a lookup waits
+behind no more than 16 of each other client's. `release_holds`, which forwards
+everything that waited for a late mount, does the same and stops losing the
+seventeenth. A lookup that finds room costs nothing more. One that is held
+costs `namespaced` about three traps more: the two watches and the delivery.
+It is `nsport`'s, so devfs's forwards to ttyd are held the same way.
+
 **The prices**, against the shared connection with a bound on held requests:
 
 | | shared, with a bound | one for each process |
@@ -201,7 +242,7 @@ a sender the server trusts may hand one over, and `procd` is that.
 | stops the attack | no: a client needs nothing held | yes, for any number of clients |
 | a lookup (`open`, `stat`, exec) | 1 client trap, 3 in `namespaced` | the same |
 | a spawn, in its parent | 8 traps | 7: the mint of the namespace inlet goes |
-| a spawn, in the servers | - | 15 more: `procd` 5, `namespaced` and `piped` 3 each, and 2 each at the process's end |
+| a spawn, in the servers | - | 13 more: `procd` 3, `namespaced` and `piped` 3 each, and 2 each at the process's end |
 | kernel memory for a process | 0 | two connections and their attachments, 9.2 KB; the connections are charged to the process |
 | handles | 0 | 0: the servers give the outlets to their Waiters |
 | attachment rows | 0 | one in each server for each process |
@@ -211,20 +252,38 @@ and a copy of the image (SO:m6-posix §3.10).
 
 **A third way, a kernel rule that no sender may fill more than its part of a
 ring,** would also protect shared descriptions and cost no memory. I do not
-recommend it. A ring has 16 slots, so it stops one greedy process and not a
-tree of them. "Is there room to post" would come to depend on who asks,
+recommend it for these. A ring has 16 slots, so it cannot keep one for each
+of 64 processes. "Is there room to post" would come to depend on who asks,
 which the inlet's level and its attachment cannot say today. And every lone
 client would lose half its ring.
 
 ### 4.3 One rule for every table
 
-> A client may take a place in a server's table while it holds fewer places
-> than are left.
+> Half of a table is kept for clients that hold nothing in it. Of the other
+> half, a client may take a place while it holds fewer than are left.
 
-With T places, one client that takes all it can stops at T/2. Two stop at
-T/3 each and leave T/3. Whoever comes next finds places free and holds none,
-so it is served. There is no reserve to size and no second number per client.
-The cost is a count over the table, made when something is opened or held.
+As a test, with T places and `left` of them free, a client that holds `held`
+may take one when `held == 0`, or when `held < left - T/2`.
+
+- **Every living process can have one.** Nobody's second place is granted
+  unless more than half the table is free, so half stays for first places, and
+  64 processes need at most 64. A table of 128 or more keeps the promise
+  whatever the others do and in whatever order they come.
+- **One greedy client stops at T/4.** Those that come after it take half of
+  what it left of the shared half, then half of that.
+- **Nothing to choose and little to compute**: no reserve to state and no
+  number of clients. It is a count over the table when something is opened or
+  held.
+
+| T | one alone | one after another | fewest any of 64 gets |
+|---|---|---|---|
+| 128 | 32 | 32, 16, 8, 4, 2, 1, 1, ... | 1 |
+| 256 | 64 | 64, 32, 16, 8, 4, 2, 1, ... | 1 |
+| 512 | 128 | 128, 64, 32, 16, 8, 4, 2, 1, ... | 1 |
+
+Appendix A has the simulation, with clients that come together and that come
+and go. r1's rule, "fewer than are left" of the whole table, let nine clients
+one after another take all 256 places.
 
 - **Who a client is.** The process the kernel stamped on the message. A
   lookup reaches its file server by a forward, whose stamp is the
@@ -235,11 +294,13 @@ The cost is a count over the table, made when something is opened or held.
 - **A description counts against the process that opened it** until it
   closes, so a shell that opens twenty redirections holds twenty.
 - **It covers** descriptions, held requests and pipes in the servers, and
-  living children in `procd` (4.6).
-- **Table lengths follow from it.** For one process to reach its own
-  `FD_ROOM` (128) in tmpfs, tmpfs needs 256 places. For the 64 processes to
-  each hold two requests beside one that takes all it can, the held table
-  needs 256: the greedy one stops at 128, and the others need 126.
+  zombies in `procd`. In the table of held requests the first *two* are
+  granted always (`held < 2`), since a `read` or `write` over 8 KiB holds two.
+  Living processes need a rule of their own (4.6).
+- **Table lengths follow from it.** 128 is the shortest that keeps the
+  promise, 256 for held requests. For one program to reach its own `FD_ROOM`
+  (128) in tmpfs, tmpfs needs 512, and for it to `poll` 128 pipes `piped` must
+  be able to hold 512 requests.
 
 **One held table in place of six.** Each held thing has exactly one
 obligation, so the file servers' tables of requests, transfers, pieces,
@@ -253,56 +314,101 @@ rule watches, and a request is never dropped for want of a place.
 **What a wait does today.** It walks the Waiter's list from the newest
 attachment until it finds a ready one, with interrupts masked. That has two
 faults. Whoever is newest and always ready is served for ever. And the walk
-is paid on every request: I measured a call and its answer against a server
-with idle connections beside the busy one (Appendix A).
-
-| idle attachments | instructions, call to answer |
-|---|---|
-| 0 | 15,127 |
-| 16 | 17,022 |
-| 64 | 29,799 |
-| 128 | 49,383 |
-| 256 | 88,551 |
-
-So with today's Waiter, a client that takes its half of tmpfs's new tables
-(128 files, 128 held requests) would make every other client's request cost
-six times as much. Longer tables need a wait that does not walk them.
+is paid on every request, by everyone: beside 256 idle connections a call and
+its answer cost three and a half times what they cost alone (the table below).
+One program may hold 128 files of tmpfs's new table, so longer tables need a
+wait that does not walk them.
 
 **A ready list in the Waiter.** Whatever makes something ready already tells
-its Waiter, since a thread may be parked there (`notify_if_ready`,
-`kernel/core/refs.saw`). It now also puts the attachment on the Waiter's
-ready list, once, at the end. A wait takes the first:
+its Waiter, since a thread may be parked there (`notify_ready`,
+`kernel/core/refs.saw`). It now also puts the attachment at the end of the
+Waiter's ready list. A wait takes the first, delivers it, and puts it back at
+the end if it is still ready. Section 7 has the rules.
 
-- it delivers it, and if it is still ready (a second message, a death) puts
-  it back at the end;
-- one whose level has ended since, because another thread took the message, is
-  dropped and the next one taken.
+**And no walk to find an attachment.** An `Add` walks the list today to refuse
+a key that is in use, and the slab to find a free slot. A `Remove` walks to
+its key and again to unlink it, and an answer to a watched request walks to
+its watch. So:
 
-A Timer's readiness is a matter of the clock, so a Waiter's Timers are asked
-at each wait, as now. Few Waiters have more than one.
+- the list is linked both ways, so what ends an attachment unlinks it at once;
+- attachments are found by key through 64 buckets, so a duplicate, or the
+  attachment to remove, is looked for among the few that share its bucket;
+- freed slots are kept in a list.
 
-Anything ready is then delivered after at most one delivery of each other
-attachment, and a wait costs the same whatever is open.
+I built this in scratch and measured both kernels:
+
+| instructions, on arm64 | today, alone | today, beside 256 idle | ready list, alone | ready list, beside 256 idle |
+|---|---|---|---|---|
+| a call and its answer | 15,262 | 52,674 | 15,535 | 15,534 |
+| `Remove`, of the oldest (a close) | 802 | 22,762 | 890 | 1,510 |
+| `Add` (an open) | 992 | 12,566 | 1,010 | 1,422 |
+| watching a held request | 976 | 12,595 | 994 | 1,458 |
+| the answer that ends the watch | 1,970 | 2,676 | 2,024 | 2,783 |
+
+A wait no longer depends on what is open. An open and a close still do a
+little, by the four attachments that share a bucket at 256.
+
+**One walk is left, of handles.** A delivery looks twice for the lowest free
+entry of the server's handle table, at about 140 instructions for each handle
+in the way. Open files cost no handle. Held requests cost one each, so 64
+that one program holds at tmpfs would add 9,000 instructions to everyone's
+request. The kernel can remember below which entry none is free, start both
+walks there, and give out the same entries as now. It is a few lines in
+`mint_handle`, `table_room` and `unbind_handle`, and part of L1. I have not
+built that.
+
+**How long a turn can take.** Anything ready is delivered after at most one
+delivery from each other connection that has something ready. That is bounded,
+where today it is not, and it is the number of busy connections and not of
+clients:
+
+- One process may hold 128 files of tmpfs. If it keeps a request of 8 KiB
+  staged on every one, a neighbour's `read` waits for 128 of them. I measured
+  a `read` of 8 KiB at 346,000 instructions, so that is 44 million, some 20 to
+  40 ms on a core of one to two instructions a nanosecond.
+- Every lookup under `/tmp` comes over the one connection from `namespaced`,
+  which has one turn like any file's. With 16 of the busy client's own lookups
+  ahead of it, an `open` waits seventeen rounds: 750 million, or 0.4 to 0.8 s.
+
+The server copies each byte twice in loops of its own (`TmpTree.read` and
+`scatter`), beside the kernel's one copy, and I expect most of the 346,000 is
+there. L3 makes both copy by words, and measures it again.
+
+With that I think the bound is good enough. A server that wanted turns by
+client knows the pid of every request and could pass one over, at the price
+of the trap in the table below, for every request of every client.
 
 | where turns could live | traps a message | it reaches | the walk |
 |---|---|---|---|
 | **a ready list in the Waiter** | 0 | every server and every driver, the interrupts among them | gone |
-| a Waiter that moves what it delivers to the end of its list | 0, and 2 instructions | the same | stays |
+| a Waiter that moves what it delivers to the end of its list | 0 | the same | stays |
 | `nsport` | 1 more on every request: a server would have to borrow its connections and `take`, as `procd` does, instead of being handed the message | the servers over it, at a handle for each connection | stays |
 | each server | the same | what each remembers to do | stays |
 
-I built the second in a scratch tree to see what rests on the present order.
-Nothing I ran does: 49 cases pass on it, the kernel's of waits, timers,
-interrupts and pipes, the drivers', the servers', and toybox's script and
-shell. The mutant `procd_fair_mutant_check`, which takes `procd`'s sweep out
-and is red today, passes too: the kernel's turns do the sweep's work. The
-first form gives the same order, so it should break no more. I have not built
-it.
+**What I ran.** On the first form 53 cases pass: 38 at main and 15 at U17's
+commit, of waits, timers, interrupts, pipes, two cores, drivers and servers,
+toybox's script and shell among them. They include the 49 that r1 rested on,
+which had run on the second form, whose order is not the same. The mutant
+`procd_fair_mutant_check`, which takes `procd`'s sweep out and is red today,
+passes too, so the kernel's turns do the sweep's work. Three connections with
+three messages each are delivered 1 2 3 1 2 3 1 2 3. I found no case with two
+threads on one Waiter and a second message, or with a Timer always due beside
+a message. L1 adds them.
 
-**A full handle table stops being a trap.** A delivery the server has no
-handles for is refused and stays staged. Today the same one is offered again
-at every wait. It now goes to the end, so the server hears of the death or
-the close that frees a handle.
+**A driver's interrupt waits its turn too.** Today an interrupt that was
+attached first is looked at last, behind any client that is always ready. With
+the smaller form an attachment long idle stays near the front and is taken at
+once. With the ready list it goes behind what is already queued, so an
+interrupt waits for at most one request from each connection its driver
+serves. That is one or two for the drivers there are.
+
+**A full handle table no longer hides the rest.** A delivery the server has no
+handles for is refused, and the wait answers the status, as today. But today
+the same one is refused again at every wait. Now it goes to the end, so a
+server that waits again is given what comes next, which may be the close or
+the death that frees a handle. `namespaced`, imagefs and devfs wait again
+already; L3 has the others do so. `procd` goes on stopping there, since its
+budget says it cannot happen.
 
 **`procd` stops asking.** Its `Turns`, `round` and the sweep before each
 message go: a death is delivered in its turn, after at most one request from
@@ -327,16 +433,21 @@ nothing but a changed split of `NsTree.open` into finding and changing.
 
 ### 4.6 `procd`
 
-- **Living processes** stay at most `PROCS_MAX` (64). A parent may have
-  another child while it has fewer living children than there are places
-  left. One parent stops at 32, and the shell at the prompt can still run
-  `kill`.
+- **Living processes** stay at most `PROCS_MAX` (64). Half cannot be kept for
+  newcomers here, since every child is itself a process that may want a
+  child. So the last four places are kept for the children of pid 1, the
+  shell at the prompt. Any other parent may have another child while it has
+  fewer living than are left beyond those four, so one stops at 30. pid 1 is
+  held only to the table. A tree of processes can take the sixty, and other
+  scripts then get `EAGAIN`, but the shell can still run `kill`, if it can
+  still open it (4.1, question 7).
 - **Zombies move to a table of their own**: pid, parent, group and status, 16
   bytes. Today a zombie keeps a whole row of the process table, 1,112 bytes,
-  most of it signal state. `ZOMBIES_MAX` is 8192, 128 KiB of `procd`'s heap.
-  A spawn also asks the share rule of this table, counting the parent's
+  most of it signal state. `ZOMBIES_MAX` is 16,384, 256 KiB of `procd`'s
+  heap. A spawn also asks the share rule of this table, counting the parent's
   children living and dead, since each may come to need a place. A shell can
-  leave 4096 unreaped.
+  leave 4096 unreaped. A zombie always has a living parent, since `procd`
+  reaps those whose parent has ended, so here a tree gains nothing.
 - **The patch to toysh should reap a substitution's shell as it ends** as
   well. That is U17's, and it does not replace the room: any program may
   reap late.
@@ -345,33 +456,36 @@ nothing but a changed split of `NsTree.open` into finding and changing.
 
 For the POSIX images on arm64.
 
-| limit | today | proposed | memory |
-|---|---|---|---|
-| descriptions, tmpfs | 16 | 256 | 1.17 MB in the kernel, 78 KB of its own |
-| descriptions, imagefs | 16 | 128 | 0.59 MB |
-| descriptions, devfs and ttyd | 7 and 16 | 64 each | 0.29 MB each |
-| pipes | 8 | 64 | 0.58 MB in the kernel, 4 MiB of rings |
-| held requests, tmpfs and `piped` | 40 and 32 | 256 each | 86 KB each |
-| held requests, imagefs and ttyd | 40 and 8 | 128 each | 43 KB each |
-| processes' connections, `namespaced` and `piped` | shared | one each | 9.2 KB a process |
-| living processes | 64, of which 55 can exist | 64 | 2.3 MiB (K9) |
-| zombies | counted in the 64 | 8192 | 128 KiB |
-| space in `/tmp` | 1 MiB | 16 MiB | itself |
-| files and directories in `/tmp` | 128 | 1024 | in the 16 MiB |
-| names in `/tmp` | 256 | 2048 | in the 16 MiB |
+| limit | today | proposed | one program alone | memory |
+|---|---|---|---|---|
+| descriptions, tmpfs | 16 | 512 | 128 | 2.32 MB in the kernel, 156 KB of its own |
+| descriptions, imagefs | 16 | 256 | 64 | 1.16 MB |
+| descriptions, devfs and ttyd | 7 and 16 | 128 each | 32 | 0.58 MB each |
+| pipes | 8 | 128 | 32 | 1.16 MB in the kernel, 8 MiB of rings |
+| held requests, `piped` | 32 | 512 | 128 | 172 KB |
+| held requests, the file servers and ttyd | 40 and 8 | 256 each | 64 | 86 KB each |
+| held lookups, `namespaced` | 16 | 128 | 16, its ring | 43 KB |
+| processes' connections, `namespaced` and `piped` | shared | one each | 1 | 9.2 KB a process |
+| living processes | 64, of which 55 can exist | 64 | 30 children | 2.3 MiB (K9) |
+| zombies | counted in the 64 | 16,384 | 4096 | 256 KiB |
+| space in `/tmp` | 1 MiB | 16 MiB | all | itself |
+| files and directories in `/tmp` | 128 | 1024 | all | in the 16 MiB |
+| names in `/tmp` | 256 | 2048 | all | in the 16 MiB |
 
-Half of 256 is `FD_ROOM`, so one program alone runs out of its own fds before
-tmpfs refuses it. 1024 files and 2048 names are five and ten times the
-measured need, and hold the directory of some hundreds of entries that U19's
-`dirent` test makes.
+So one program alone runs out of its own fds before tmpfs refuses it, and with
+every table full of greedy clients, each process can still have a file open at
+each server and one pipe. A pipeline of three commands needs two pipes from
+one shell, so it can fail then; with one greedy process it does not. 1024
+files and 2048 names are five and ten times the measured need, and hold the
+directory of some hundreds of entries that U19's `dirent` test makes.
 
-Not raised, each with room to spare: 8 kept images, devfs's and `namespaced`'s
-held tables (40), `procd`'s four `Wait`s a connection and eight half-built
+Not raised, each with room to spare: 8 kept images, devfs's held table (40;
+nothing there waits), `procd`'s four `Wait`s a connection and eight half-built
 spawns, and a file's longest length (1 MiB; the longest file measured was 0.2).
 
-**Processes.** With K9 the 64 are real, and by the share rule one parent may
-have 32 children living at once. The measured work had 15 processes alive, and
-twenty background commands with their shells would make 22.
+**Processes.** With K9 the 64 are real. The measured work had 15 alive, and
+twenty background commands with their shells would make 22, under the 30 one
+parent may have and well under what the shell at the prompt may.
 
 ## 6. Where a limit lives
 
@@ -386,7 +500,7 @@ short for the server's fixed part stops it with the row's name.
 | held requests | its `attachments` row, less its connections and its fixed ones |
 | pipes | half of what `piped`'s `pipes` row allows, one ring each in the pool `rings` |
 | `/tmp`'s space, files and names | the length of the pool `files` |
-| processes' connections to `namespaced` and `piped` | `PROCS_MAX`, which they share with `procd`, and some room (Appendix B) |
+| processes' connections to `namespaced` and `piped` | twice `PROCS_MAX`, which they share with `procd` (Appendix B) |
 
 ```toml
 [[pool]]
@@ -397,8 +511,8 @@ len = 0x1000000
 name = "tmpfs"
 package = "sawos:drivers/svc-tmpfs"
 pools = { images = "tmpimages", files = "tmpfiles" }
-quota = { pipes = 257, attachments = 514, handles = 290 }
-arena = 0x40000
+quota = { pipes = 513, attachments = 770, handles = 290 }
+arena = 0x60000
 ```
 
 The builder already sums the rows of an image's processes into the kernel's
@@ -428,27 +542,69 @@ structures (Appendix B):
 | tmpfs's files | 1 MiB, always | the pool the image gives it |
 
 The stack is the surprise. Each server builds its core by value and gives its
-thread 65,536 words to do it on, 256 KiB on a 32-bit part. With the tables on
-the heap, the stack need hold only a request's paths and buffers, 4 and 8 KiB
-each. L3 measures it. No small board runs a namespace server today, and an
-ESP32-S3 without PSRAM could not: all its processes share 252 KiB. None runs
-`procd` either, so the connections for each process cost them nothing.
+thread 65,536 words to do it on, 256 KiB on a 32-bit part (imagefs four times
+that, for its index). With the tables on the heap, the stack need hold only a
+request's paths and buffers, 4 and 8 KiB each. L3 measures it. No small board
+runs a namespace server today, and an ESP32-S3 without PSRAM could not: all its
+processes share 252 KiB. None runs `procd` either, so the connections for each
+process cost them nothing.
+
+Two things do reach those boards. The share rule at the declared 16
+descriptions gives one client 4 where it could take all 16, so an image or a
+test with one busy client raises the row. And K8 adds 16 bytes to each
+attachment and one table of 256 bytes, about 1.9 KB on a board that holds a
+hundred.
 
 ## 7. The kernel changes
 
 **K8. A Waiter delivers in the order things became ready** (spec §2.2). The
 paragraph "Level-triggered is an absence", which says that nothing is recorded
-and a wait scans, is replaced: "A Waiter keeps its ready attachments in the
-order they became ready. A wait delivers the first. An attachment still ready
-after its delivery, or whose delivery was refused, goes to the end, so of
-several that stay ready each is delivered once before any is delivered again.
-One that is no longer ready when its turn comes is passed over. A wait asks
-its Timers the time first." What a program may rely on stays: a signal before
-anyone waits is not lost, a level still raised is delivered again, and
-attaching something ready reports it at once.
+and a wait scans, is replaced by this:
 
-It costs an attachment 8 bytes and a Waiter two words. `Add` and `Remove` go
-on walking the list to find a key, once for an open or a held request.
+> **A ready attachment waits its turn.** A Waiter keeps a list of its ready
+> attachments, and an attachment is on it at most once.
+>
+> - *Joining.* An attachment joins at the end when its object's level rises,
+>   when it is made on an object already ready, when it is still ready after a
+>   delivery of it, and when a delivery of it was refused. One already on the
+>   list keeps its place.
+> - *A wait* first brings each of the Waiter's Timers up to the clock, and one
+>   that is due joins at the end like any other: it is never delivered ahead
+>   of what was there. The wait then takes the first attachment. One that is no
+>   longer ready is dropped from the list and the next is taken. With none
+>   left the thread parks.
+> - *A parked thread.* When a level rises, the attachment joins, or keeps its
+>   place if it is on the list, and in either case the first ready attachment
+>   on the list goes to one parked thread, if there is one. So a second
+>   message on a connection whose first is not yet taken wakes a second
+>   thread. A Timer that another thread's wait finds due is a level that rises
+>   there, and wakes a parked thread as its interrupt would.
+> - *A refused delivery* (§2.9) answers the wait with its status and spends
+>   nothing. The attachment goes to the end, so the next wait is offered what
+>   follows it, and is offered it again only when its turn comes round.
+> - *Leaving.* Whatever ends an attachment takes it off the list: a `Remove`,
+>   a one-shot's delivery, an op that consumes its object, the Waiter's last
+>   release and its owner's death. A Waiter that is invalid, or is being taken
+>   apart, takes no attachment onto its list.
+>
+> So of the attachments that stay ready, each is delivered once before any is
+> delivered again.
+
+What a program may rely on today it still may: a signal before anyone waits
+is not lost, a level still raised is delivered again, attaching something
+ready reports it at once, and one level wakes one thread.
+
+For the unit that builds it:
+
+- `free_attachment` is where every attachment's slot goes back, so the unlink
+  from the ready list and from the key's bucket belongs there and nowhere
+  else.
+- A Waiter's Timers are a list of their own, so a wait finds them without
+  passing the rest.
+- An attachment has five links where it has one. As 32-bit numbers on arm64
+  and on the small boards alike they add 16 bytes, to 72 and 44. The key's 64
+  buckets are one table for the kernel, 256 bytes.
+- `Add` keeps its `DuplicateKey` fault, now a look in one bucket.
 
 **K9. 80 process bodies on arm64** (`PROT_DOMAIN_SLOTS`, 64 today; spec §2.7
 names it and gives no number). Ruling 19 gives `procd` 64 processes, but the
@@ -469,12 +625,13 @@ In order. Each lands alone, with the suite green.
 
 | # | unit | depends on | cases, and what turns each red |
 |---|---|---|---|
-| L1 | **The Waiter's ready list** (K8), in the kernel and the spec, and K9; `procd` loses `Turns`, `round` and the sweep | SO-338 | `waiter_turns`: three connections with three messages each, delivered 1 2 3 1 2 3 1 2 3; red when a delivered attachment goes to the front. `waiter_turns_stale`: a message taken by another thread before its turn. `waiter_turns_refused`: a delivery the handle row refuses, then the death behind it. `driver_irq_turn`: a client on core 1 that never pauses, and an interrupt still served. `procd_fair` green without the sweep. `armprof_ipc` with idle connections, printed |
-| L2 | **`procd`: zombies apart, children shared out** | L1, SO-338 | a script loop of 200 `$( )`; a parent that spawns until refused, beside which another still spawns; `ZOMBIES_MAX` met in a hosted test. Red: zombies counted as processes; the rule always true |
-| L3 | **One held table, the share rule, tables sized by rows, refuse before changing**: `nscore`, `nsport`, their servers, `ttycore`'s process; `client` in the forward; `arena` on `[[process]]` | SO-337 | hosted: the rule at every table, each op of an open refused at each step with the tree unchanged. Guest: `hog_held` and `hog_open` (below). A server with a row too short stops by its name |
-| L4 | **A connection for each process**: `Serve`, `namespaced`, `piped`, `procd`, the backend | L3 | `hog_ring`: a process with sixteen uncollected `stat`s and another with sixteen `MakePipe`s, beside which a program opens, execs and pipes. `Serve` on a process's own connection is `EINVAL`. `posix_ipc_costs` holds the spawn rows at one trap less, and the open, read and stat rows as they are. Red: the shared inlet given in place of the child's own |
+| L1 | **The Waiter's ready list** (K8) with the handle table's lower bound (4.4), in the kernel and the spec, and K9; `procd` loses `Turns`, `round` and the sweep | SO-338 | Each rule of K8 has a case, and a mutant that drops it. `waiter_turns`: three connections with three messages each, delivered 1 2 3 1 2 3 1 2 3. `waiter_turns_stale`: a message taken by another thread before its turn. `waiter_turns_threads`: two threads parked and two messages on one connection, and both wake; a Timer one thread's wait finds due goes to the other. `waiter_turns_timer`: an interval Timer always due beside a message, which is delivered. `waiter_turns_refused`: a delivery the handle row refuses, then the death behind it. `waiter_turns_ends`: each way an attachment ends while it is queued. `driver_irq_turn`: an interrupt beside clients on core 1 that never pause, served after at most one request from each, counted. `procd_fair` green without the sweep. `armprof_ipc` prints a call, an open, a close and a held request, alone and beside 256 idle connections |
+| L2 | **`procd`: zombies apart, children shared out** | L1, SO-338 | a script loop of 200 `$( )`; a chain of parents that spawn until refused, after which a child of pid 1 still starts; `ZOMBIES_MAX` met in a hosted test. Red: zombies counted as processes; the last four places given to anyone |
+| L3 | **One held table, the share rule, tables sized by rows, refuse before changing, tmpfs's copies by words**: `nscore`, `nsport`, their servers, `ttycore`'s process; `client` in the forward; `arena` on `[[process]]` | SO-337 | hosted: the rule at every table, with clients that come in sequence, together, and come and go, each always able to take its first; each op of an open refused at each step with the tree unchanged. Guest: `hog_held` and `hog_open` (below). A server with a row too short stops by its name |
+| L4 | **A connection for each process**: `Serve`, `namespaced`, `piped`, `procd`, the backend | L3 | `hog_ring`: a process with sixteen uncollected `stat`s and another with sixteen `MakePipe`s, beside which a program opens, execs and pipes. Its second half: forty lookups at once under a mount whose server is busy, and forty held under a mount that comes late, each answered. `Serve` on a process's own connection is `EINVAL`, and one that is refused is the spawn's `EAGAIN` with no child started. `posix_ipc_costs` holds the spawn rows at one trap less, and the open, read and stat rows as they are. Red: the shared inlet given in place of the child's own; a forward refused for room answered `EAGAIN`; a refused `Serve` ignored |
 | L5 | **tmpfs's and `piped`'s storage in pools**, names by hash | L3 | the pool's length read back by `df`; a full `/tmp` in which `rm` works and a write then goes through; 1000 files made, listed and removed |
-| L6 | **The POSIX images' limits, and the measured work as a case**: `posix_limits`, a script of the loops, pipelines and copies of Section 3 | L2, L4, L5 | the script's transcript; red at today's rows |
+| L6 | **The terminal's key** (question 7, if so ruled), in ttyd | SO-337 | a background program that ignores `^C`, clears `ISIG` and fills the terminal's ring; the key is typed, and the shell's prompt comes back. Red without the key |
+| L7 | **The POSIX images' limits, and the measured work as a case**: `posix_limits`, a script of the loops, pipelines and copies of Section 3 | L2, L4, L5 | the script's transcript; red at today's rows |
 
 **The greedy clients** (`hog_*`) are one raw client that takes all it can,
 says so on a pipe and waits; the second program starts only once it has read
@@ -490,22 +647,25 @@ so two agents can work at once. L1 is the most delicate and L3 the largest.
    client: no bound in a server helps, so the choice is this, the kernel rule
    of 4.2 that stops one greedy process and not several, or accepting the
    stall.
-2. **The share rule, "fewer than are left", for every table** (4.3).
-   *Recommended.* A fixed share for each client is the alternative. It
-   promises each its places whatever the rest do, but 64 processes with 128
-   descriptions each cannot be backed by memory, so it needs a low share and
-   a lone program would meet it.
+2. **The share rule, half kept for first places** (4.3). *Recommended.*
+   Without the half that is kept, a few greedy programs one after another take
+   everything. A fixed share for each client is the other way. 64 processes
+   with 128 descriptions each cannot be backed by memory, so the share would
+   have to be low, and a lone program would meet it.
 3. **80 process bodies on arm64** (K9), so that the 64 processes of ruling 19
    exist. *Recommended.* Otherwise lower `PROCS_MAX` to 55, or a spawn can be
    refused by the kernel while `procd` still counts places. 96 bodies and a
    `PROCS_MAX` of 80 would give one parent 40 children, for 2.3 MiB more and a
    longer handle row for `procd`; I see no script that needs it before the
    page tables on demand that ruling 5 puts first after M6.
-4. **A ready list in the Waiter** (4.4, K8). *Recommended.* The smaller form
-   only moves what is delivered to the end of the list. It is ten lines, and I
-   have run it; it gives the turns and keeps the walk, so I would then keep
-   tmpfs at 64 descriptions and 128 held requests. Leaving the Waiter as it is
-   costs a trap on every request and leaves the drivers unfair.
+4. **A ready list in the Waiter** (4.4, K8). *Recommended.* It is built in
+   scratch: about 250 lines in the kernel, and the cases of 4.4 pass on it.
+   L1's own cases, for each rule of Section 7, are not written. The smaller
+   form only moves what is delivered to the end of the list. It is ten lines
+   and gives the turns, but every wait, open and close still walks the list, so
+   I would then keep every table at 128 and one program would have 32 files
+   open at a server. Leaving the Waiter as it is costs a trap on every request
+   and leaves the drivers unfair.
 5. **Images a client keeps** (Section 2). *I recommend accepting it for M6*:
    it stops only programs run from `/tmp`, until the client dies. A server
    cannot tell when a client has let go of an image, so a bound needs a
@@ -514,11 +674,32 @@ so two agents can work at once. L1 is the most delicate and L3 the largest.
 6. **How large `/tmp` is.** *I recommend 16 MiB*, sixteen times today's and
    twenty times what the measured work used. It is one number in the image,
    from the 480 MiB the board gives processes.
+7. **A program that takes the terminal.** Every process of a session shares
+   the terminal's one description, and so its ring of 16. A background program
+   that ignores `^C` and posts 16 reads keeps the shell from its own prompt
+   for as long as it runs, and there is no second terminal to `kill` it from.
+   A program can also switch `^C` off, as one can on Linux. The choices:
+   - **a key that ends everything but the shell**, whatever a program has set.
+     ttyd looks for one byte before the line discipline does and asks `procd`
+     to kill every process but pid 1, as Linux's SysRq-i does. The image names
+     the byte, and none is taken unless it does. *Recommended.* It is a few
+     lines in ttyd, and it ends every other abuse this design leaves open. It
+     does not prevent the stall, so ruling 21 is kept in the remedy and not to
+     the letter.
+   - **a connection for each process to each description it inherits.** The
+     parent asks the server for one more where it mints a sibling today, for
+     no trap more; the server spends 3 and later 2 on each. A session of 64
+     processes would hold about 200 connections for its terminal alone, 0.9 MB,
+     and the tables of ttyd and `piped` would need to be four times as long.
+     It keeps the ruling to the letter and touches every server and the spawn,
+     so it is a unit as large as L4. I would do it after M6 if at all.
+   - **the kernel rule of 4.2.** It stops one such program and not several,
+     for no memory, and halves the ring of every client that is alone.
 
 ## Appendix A. What was measured
 
 All on TCG arm64 (`--arch arm64`), in a scratch copy of commit `619803908`
-(U17's image, on U16). Nothing was committed.
+(U17's image, on U16) or of main. Nothing was committed.
 
 **The high marks (Section 3).** Every table was made longer than its use (128
 descriptions, 200 obligations, 32 pipes, 2048 blocks, 512 files, and a cap on
@@ -557,19 +738,42 @@ a connection: post, take and answer until a post is refused. Sixteen posts
 went, all answered. The next was refused, and one went as soon as a claim was
 dropped.
 
-**The walk (Section 4.4).** `armprof_ipc` under `-icount shift=0`, so a
-nanosecond of the guest's clock is one instruction. Its server waits, takes
-and replies; I gave its Waiter idle connections beside the client's. An idle
-attachment costs about 120 instructions among the kernel's compiled slots
-and about 300 past them.
+**The walks (Section 4.4).** `armprof_ipc` under `-icount shift=0`, so a
+nanosecond of the guest's clock is one instruction, on main's kernel and on the
+ready list's. Its server times 64 of each `Add` and `Remove`, always of the
+oldest of its idle connections, and 64 of each watch and answer of a held
+request. It then keeps no handle for the idle connections while the client's
+calls are timed. r1 gave 88,551 for the call beside 256 of them. That server
+held a handle for each, and 36,000 of it was the walk of the handle table.
 
-**Turns (Section 4.4).** The second form of the table, `Add` at the end and a
-delivery moved to the end, over the same servers. Three connections with
-three messages each were delivered 1 2 3 1 2 3 1 2 3. A round trip cost 2
-instructions more. The cases of Section 4.4 ran on that kernel.
+**A `read` of 8 KiB (Section 4.4)**: 64 of them from a file in tmpfs, with an
+`lseek` before each whose own cost is taken off, in `posix_ipc_costs` under the
+same clock. It is the whole trip, the client's part included. A `stat` by path
+is 88,000.
 
-**Not measured:** the ready list itself, the length of a server's stack once
-its tables are on the heap, and anything on a board.
+**The ready list (Section 4.4)** is Section 7's rules in full, with 64-bit
+links in place of 32-bit ones. The second form, which r1 measured, moves what
+it delivers to the end of the list and adds 2 instructions to a call.
+
+**The share rule (Section 4.3), simulated** with 64 clients: one that takes
+all it can and then the next; all taking one at a time in turn; and twenty
+runs of 20,000 steps in which clients at random take, let go, and end, each
+ended one replaced by another. In all of them, for tables of 128, 256 and 512,
+a client that held nothing was never refused, and with two promised (held
+requests, 256 and 512) none that held fewer than two was.
+
+| T | one after another | left | together | left | fewest left, coming and going |
+|---|---|---|---|---|---|
+| 128 | 32, 16, 8, 4, 2, then 1 each | 7 | 1 each | 64 | 48 |
+| 256 | 64, 32, 16, 8, 4, 2, then 1 each | 72 | 1 or 2 each | 129 | 122 |
+| 512 | 128, 64, 32, 16, 8, 4, 2, then 1 each | 201 | 3 or 4 each | 259 | 253 |
+
+A chain that opens one, hands it to a child that lives and ends fills a table
+of 128 after 128 spawns. In `procd`, parents one after another get 30, 15, 7,
+4, 2 and 1 children, and four places are left for pid 1.
+
+**Not measured:** the length of a server's stack once its tables are on the
+heap, and anything on a board.
 
 ## Appendix B. The arithmetic
 
@@ -579,37 +783,39 @@ kernel, the servers' from `sizeof` for each target.
 | thing | arm64 | 32-bit |
 |---|---|---|
 | a connection with its 16 ring slots | 4536 | 3740 |
-| an attachment | 56 | 28 |
+| an attachment today | 56 | 28 |
 | 16 handles (a handle block) | 904 | 516 |
 | an open description in `nscore` | 304, 264 of it a directory's path | 296 |
 | a held request today | 392 | 344 |
 | an entry of the one held table | 336: the message 216, a transfer's words 96, the queue's 24 | 280 |
 | `NsCore` today | 41,600 | 37,800 |
-| a namespace server's stack today | 524,288 | 262,144 |
+| a namespace server's stack today (imagefs's is four times this) | 524,288 | 262,144 |
 | a row of `procd`'s process table | 1,112 | - |
 
 **Rows** (fixed parts, then what the image chooses):
 
-- tmpfs: `pipes` 1 + 256; `attachments` 2 + 256 + 256; `handles` 256 held, 1
+- tmpfs: `pipes` 1 + 512; `attachments` 2 + 512 + 256; `handles` 256 held, 1
   being served, 5 in a delivery, about 25 of its own.
-- imagefs: `pipes` 1 + 128; `attachments` 2 + 128 + 128.
-- devfs: `pipes` 1 + 64; `attachments` 11 + 64 + 40.
-- ttyd: `pipes` 1 + 64; `attachments` 3 + 64 + 128.
-- `piped`: `pipes` 128; `attachments` 1 + 80 + 128 + 256.
-- `namespaced`: `attachments` 9 + 80 + 40.
+- imagefs: `pipes` 1 + 256; `attachments` 2 + 256 + 256.
+- devfs: `pipes` 1 + 128; `attachments` 11 + 128 + 40.
+- ttyd: `pipes` 1 + 128; `attachments` 3 + 128 + 256.
+- `piped`: `pipes` 256; `attachments` 1 + 128 + 256 + 512.
+- `namespaced`: `attachments` 9 + 128 + 128, and one for each mount's room.
 
-The 80 are places for processes' connections: `PROCS_MAX` (64) and room for
-those that have ended and whose turn has not come. All the closed ones are
-seen in the pass that brings one new `Serve`, so the room is never used up.
+Of the 128 for processes' connections, 64 are for the living. A dead client's
+connection goes once its staged messages, 16 at most, and then its end have
+had their turns, 17 in all. The shared connection has one turn a round, so 17
+new `Serve`s can come meanwhile: 81 at the worst.
 
-**Connections in the kernel**: tmpfs 257, imagefs 129, devfs 65, ttyd 65,
-`piped` 128, four for each of 64 processes 256, the image's own 16: 916, at
-4536 bytes 4.2 MB, where the image states 256 today (1.2 MB). Attachments and
-handle blocks for the servers' longer rows add about 0.1 MB.
+**Connections in the kernel**: tmpfs 513, imagefs 257, devfs 129, ttyd 129,
+`piped` 256, four for each of 64 processes and as many again for 16 on their
+way out 320, the image's own 16: 1620, at 4536 bytes 7.3 MB, where the image
+states 256 today (1.2 MB). The servers' longer rows of attachments and handles,
+and the longer attachment, add about 0.3 MB.
 
-**The servers' own memory**: tmpfs 256 descriptions and 257 held entries, 78
-and 86 KB; the others less than half of that each. `/tmp` 16 MiB, `piped`'s
-rings 64 at 64 KiB, 4 MiB, zombies 128 KiB.
+**The servers' own memory**: tmpfs 512 descriptions and 257 held entries, 156
+and 86 KB; `piped` 172 KB of held entries; the others less than tmpfs. `/tmp`
+16 MiB, `piped`'s rings 128 at 64 KiB, 8 MiB, zombies 256 KiB.
 
 **tmpfs's pool of 16 MiB**: 1024 inodes at 608 bytes and 2048 names at 288
 take 1.2 MB, 7%.
@@ -617,11 +823,10 @@ take 1.2 MB, 7%.
 **`procd`'s handles.** `SpawnBegin` carries one handle in place of two, so its
 sum (SO:m6-posix §3.6) falls by 8, to 1514, inside its row of 1600.
 
-**The traps of a spawn.** `procd`: two `PipeCreate`s, two posts, two claims
-let go, and one mint fewer (of its `piped` inlet): 5. `namespaced` and
-`piped`: the delivery, the `give` to the Waiter and the answer, 3 each, and at
-the process's end the delivery and the `remove`, 2 each. The parent: one mint
-fewer.
+**The traps of a spawn.** `procd`: two `PipeCreate`s and two calls, and one
+mint fewer (of its `piped` inlet): 3. `namespaced` and `piped`: the delivery,
+the `give` to the Waiter and the answer, 3 each, and at the process's end the
+delivery and the `remove`, 2 each. The parent: one mint fewer.
 
 **The servers' traps for a request** are one more today than SO:m6-posix §3.10
 counts: `nsport` answers and then waits, where the table has `ReplyWait` do
